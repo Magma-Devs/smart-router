@@ -156,13 +156,13 @@ func TestJSONRPCListener_ABatchWithAFailedElementIsFlaggedAndNotCached(t *testin
 
 // storedBatchCache is a cache tier that already holds a batch reply under every key, as a router from
 // before MAG-5061 wrote a mixed batch: no node-error label, since the batch was not a node error. It
-// serves as the primary (CacheBackend) or the secondary (CacheReader) and counts the lookups.
+// serves as the primary (CacheBackend) or the secondary (CacheReader), counts the lookups and records
+// every write, so a primary-tier test sees what the router wrote back into it.
 type storedBatchCache struct {
+	recordingCacheBackend
 	gets atomic.Int32
 	data string
 }
-
-func (c *storedBatchCache) CacheActive() bool { return true }
 
 // GetEntry returns a fresh entry on every call, because the lookup rewrites the reply it gets.
 func (c *storedBatchCache) GetEntry(context.Context, *pairingtypes.RelayCacheGet) (*pairingtypes.CacheRelayReply, error) {
@@ -170,29 +170,29 @@ func (c *storedBatchCache) GetEntry(context.Context, *pairingtypes.RelayCacheGet
 	return &pairingtypes.CacheRelayReply{Reply: &pairingtypes.RelayReply{Data: []byte(c.data)}, StatusCode: http.StatusOK}, nil
 }
 
-func (c *storedBatchCache) SetEntry(context.Context, *pairingtypes.RelayCacheSet) error { return nil }
-func (c *storedBatchCache) Flush(context.Context) error                                 { return nil }
-func (c *storedBatchCache) Close() error                                                { return nil }
-
 // The read half of MAG-5061 item 3 (Part I R-O: "cached only if every element is a non-null C1"). This
 // router never writes a batch with a failed element, but a tier can still hold one: written by a router
 // from before the rule, or by another zone's writer. Such an entry is passed over as a miss on either
 // tier, so the request reaches a node; served, it would go out without the node-error header and, from
-// the secondary, be backfilled into the primary. A clean stored batch is still served from the cache,
-// which shows the harness reaches the read.
+// the secondary, be backfilled into the primary. The node's own answer is then written as any answer
+// is: a clean one replaces the passed-over entry, and one with a failed element is not written either.
+// A clean stored batch is still served from the cache, which shows the harness reaches the read.
 func TestJSONRPCListener_ACachedBatchWithAFailedElementIsNotServed(t *testing.T) {
 	rand.InitRandomSeed()
 	mixed := "[" + fmt.Sprintf(answeredElement, 1, 5) + "," + internalErrorElement + "," + fmt.Sprintf(answeredElement, 3, 7) + "]"
 	clean := "[" + fmt.Sprintf(answeredElement, 1, 5) + "," + fmt.Sprintf(answeredElement, 2, 6) + "," + fmt.Sprintf(answeredElement, 3, 7) + "]"
 	fresh := "[" + fmt.Sprintf(answeredElement, 1, 8) + "," + fmt.Sprintf(answeredElement, 2, 9) + "," + fmt.Sprintf(answeredElement, 3, 10) + "]"
+	freshMixed := "[" + fmt.Sprintf(answeredElement, 1, 8) + "," + internalErrorElement + "," + fmt.Sprintf(answeredElement, 3, 10) + "]"
 	for _, tier := range []string{common.CacheTierPrimary, common.CacheTierSecondary} {
 		for _, tc := range []struct {
 			name       string
 			stored     string
+			node       string
 			wantServed bool
 		}{
-			{"a stored batch with a failed element", mixed, false},
-			{"a stored clean batch", clean, true},
+			{"a stored batch with a failed element", mixed, fresh, false},
+			{"a stored batch with a failed element, and the node's answer has one too", mixed, freshMixed, false},
+			{"a stored clean batch", clean, fresh, true},
 		} {
 			t.Run(tier+"/"+tc.name, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -203,21 +203,25 @@ func TestJSONRPCListener_ACachedBatchWithAFailedElementIsNotServed(t *testing.T)
 					calls.Add(1)
 					w.Header().Set("Content-Type", "application/json")
 					w.WriteHeader(http.StatusOK)
-					_, _ = w.Write([]byte(fresh))
+					_, _ = w.Write([]byte(tc.node))
 				}))
 				t.Cleanup(upstream.Close)
 
 				stored := &storedBatchCache{data: tc.stored}
-				// The primary records every write, so a backfill of the secondary's entry shows.
-				primary := &recordingCacheBackend{}
+				// written is the router's primary: the stored tier itself, or a recorder in front of the
+				// stored secondary, where a backfill of the secondary's entry would show.
 				var address string
+				var written func() []*pairingtypes.RelayCacheSet
 				if tier == common.CacheTierPrimary {
 					address = startETHBatchRouter(t, ctx, []string{upstream.URL}, stored)
+					written = stored.recorded
 				} else {
+					primary := &recordingCacheBackend{}
 					address = startETHBatchRouter(t, ctx, []string{upstream.URL}, primary, func(server *RPCSmartRouterServer) {
 						server.secondaryCache = stored
 						server.secondaryCacheTimeout = time.Second
 					})
+					written = primary.recorded
 				}
 
 				response, body := postToRouter(t, ctx, address, threeBalances())
@@ -229,12 +233,27 @@ func TestJSONRPCListener_ACachedBatchWithAFailedElementIsNotServed(t *testing.T)
 					return
 				}
 				require.Equal(t, int32(1), calls.Load(), "the entry is passed over and a node is asked")
-				require.JSONEq(t, fresh, string(body), "the node's answer is served, not the stored failed element")
-				require.Empty(t, response.Header.Get(common.IDENTIFIED_NODE_ERROR_HEADER))
-				for _, set := range primary.recorded() {
-					require.NotNil(t, set.Response)
-					require.NotContains(t, string(set.Response.Data), "internal error", "the stored batch is never backfilled into the primary")
+				require.JSONEq(t, tc.node, string(body), "the node's answer is served, not the stored failed element")
+				holdsAFailedElement := func() bool {
+					for _, set := range written() {
+						if set.Response == nil || strings.Contains(string(set.Response.Data), "internal error") {
+							return true
+						}
+					}
+					return false
 				}
+				if tc.node == fresh {
+					require.Empty(t, response.Header.Get(common.IDENTIFIED_NODE_ERROR_HEADER))
+					require.Eventually(t, func() bool {
+						sets := written()
+						return len(sets) == 1 && sets[0].Response != nil && string(sets[0].Response.Data) == fresh
+					}, 3*time.Second, 20*time.Millisecond, "the node's clean answer is written to the primary, so the harness reaches the write")
+					require.False(t, holdsAFailedElement(), "the stored batch is never written back into the primary")
+					return
+				}
+				require.Equal(t, "true", response.Header.Get(common.IDENTIFIED_NODE_ERROR_HEADER))
+				require.Never(t, holdsAFailedElement, capTestNoWriteWindow, 20*time.Millisecond,
+					"neither the stored batch nor the node's batch with a failed element is written to the primary")
 			})
 		}
 	}
