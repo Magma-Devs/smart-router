@@ -192,6 +192,8 @@ func TestJSONRPCListener_ACachedBatchWithAFailedElementIsNotServed(t *testing.T)
 		}{
 			{"a stored batch with a failed element", mixed, fresh, false},
 			{"a stored batch with a failed element, and the node's answer has one too", mixed, freshMixed, false},
+			// Part I R-O: a reply with fewer elements than the request is C5, never a cached answer.
+			{"a stored batch with fewer elements than the request", "[" + fmt.Sprintf(answeredElement, 1, 5) + "," + fmt.Sprintf(answeredElement, 2, 6) + "]", fresh, false},
 			{"a stored clean batch", clean, fresh, true},
 		} {
 			t.Run(tier+"/"+tc.name, func(t *testing.T) {
@@ -330,6 +332,79 @@ func TestCacheWrite_SkipsABatchWithAFailedElement(t *testing.T) {
 				return
 			}
 			require.Never(t, func() bool { return len(backend.recorded()) > 0 }, capTestNoWriteWindow, 20*time.Millisecond)
+		})
+	}
+}
+
+// A batch reply whose element count differs from its request's is never written (Part I R-O: "a batch
+// reply with fewer or more elements than the request, or foreign ids, is C5"). Only the count is read:
+// which element answers which request is ticket 5279's id pairing (#957). The reply with the right
+// count is written, so the harness reaches the write.
+func TestCacheWrite_SkipsABatchReplyWhoseCountDiffers(t *testing.T) {
+	elements := func(n int) string {
+		parts := make([]string, n)
+		for i := range parts {
+			parts[i] = fmt.Sprintf(answeredElement, i+1, i+5)
+		}
+		return "[" + strings.Join(parts, ",") + "]"
+	}
+	for _, tc := range []struct {
+		name        string
+		reply       string
+		wantWritten bool
+	}{
+		{"one element per request", elements(3), true},
+		{"fewer elements than requests", elements(2), false},
+		{"more elements than requests", elements(4), false},
+		{"no element at all", `[]`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chainParser := ethJsonRPCParser(t)
+			backend := &recordingCacheBackend{}
+			rpcss := ethCacheTestServer(chainParser, nil)
+			rpcss.cache = backend
+			withTip := chainstate.New("ETH1", chainstate.DefaultConfig(12*time.Second))
+			withTip.SetLatestBlock(batchFailedElementTip)
+			rpcss.chainState = withTip
+			msg := ethProtocolMessage(t, chainParser, threeBalances(), batchFailedElementTip)
+			rpcss.tryCacheWrite(context.Background(), msg, &common.RelayResult{
+				Reply:      &pairingtypes.RelayReply{Data: []byte(tc.reply), LatestBlock: batchFailedElementTip},
+				StatusCode: http.StatusOK,
+			})
+			if tc.wantWritten {
+				require.Eventually(t, func() bool { return len(backend.recorded()) == 1 }, 3*time.Second, 20*time.Millisecond)
+				return
+			}
+			require.Never(t, func() bool { return len(backend.recorded()) > 0 }, capTestNoWriteWindow, 20*time.Millisecond)
+		})
+	}
+}
+
+// uncachedReplyReason holds a batch reply to its request's element count on the walk that reads the
+// empty results. A reply it cannot count (truncated, or not an array) is left to the other gates, and
+// a request that is no batch is read as emptyResultReason reads it.
+func TestUncachedReplyReason_ABatchReplyIsHeldToItsRequestCount(t *testing.T) {
+	msg := ethProtocolMessage(t, ethJsonRPCParser(t), threeBalances(), batchFailedElementTip)
+	single := ethProtocolMessage(t, ethJsonRPCParser(t), `{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}`, batchFailedElementTip)
+	two := "[" + fmt.Sprintf(answeredElement, 1, 5) + "," + fmt.Sprintf(answeredElement, 2, 6) + "]"
+	three := "[" + fmt.Sprintf(answeredElement, 1, 5) + "," + fmt.Sprintf(answeredElement, 2, 6) + "," + fmt.Sprintf(answeredElement, 3, 7) + "]"
+	for _, tc := range []struct {
+		name    string
+		message chainlib.ChainMessageForSend
+		reply   string
+		want    string
+	}{
+		{"one element per request", msg, three, ""},
+		{"fewer elements", msg, two, "the batch reply holds 2 elements for 3 requests"},
+		{"no element", msg, `[]`, "the batch reply holds 0 elements for 3 requests"},
+		{"an empty result is named first", msg, `[{"jsonrpc":"2.0","id":1,"result":null}]`, "element 1's result is null"},
+		{"truncated", msg, `[` + fmt.Sprintf(answeredElement, 1, 5), ""},
+		{"not an array", msg, `{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request"}}`, ""},
+		{"a request that is no batch", single, two, ""},
+		{"no request known", nil, two, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, uncachedReplyReason(tc.message, spectypes.APIInterfaceJsonRPC, []byte(tc.reply)))
 		})
 	}
 }

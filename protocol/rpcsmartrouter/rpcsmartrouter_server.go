@@ -3152,10 +3152,12 @@ func primaryLookupVerdict(cacheError error, cacheReply *pairingtypes.CacheRelayR
 }
 
 // cachedEntryPassOverReason names why a cache entry of either tier is passed over as a miss though its
-// bytes are a reply this router could serve, or returns "". Both are replies this router never writes
+// bytes are a reply this router could serve, or returns "". Each is a reply this router never writes
 // (tryCacheWriteResolved), so a hit on one must come from a router before the rule or from another
 // writer, and serving it would replay what the rule keeps out of the cache:
 //   - a JSON-RPC or Tendermint RPC result of null or [] (emptyResultReason, MAG-5249);
+//   - a batch reply whose element count differs from the request's (uncachedReplyReason, MAG-5061;
+//     Part I R-O). Which element answers which request, the ids, is ticket 5279's (#957);
 //   - a batch with an element its chain's rule reads as failed beside an answer, which the router
 //     serves but never caches (MAG-5061 item 3; Part I R-O, "cached only if every element is a
 //     non-null C1"). The entry would otherwise be served without the node-error header and, from
@@ -3165,7 +3167,7 @@ func primaryLookupVerdict(cacheError error, cacheReply *pairingtypes.CacheRelayR
 // chainMessage is the request the entry answers; a message that is not a batch is not read again.
 // recordedStatus is the status the entry's writer recorded, zero read as 200.
 func cachedEntryPassOverReason(chainMessage chainlib.ChainMessage, apiInterface string, data []byte, recordedStatus int) string {
-	if why := emptyResultReason(apiInterface, data); why != "" {
+	if why := uncachedReplyReason(chainMessage, apiInterface, data); why != "" {
 		return why
 	}
 	if recordedStatus == 0 {
@@ -6195,9 +6197,11 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 	// A JSON-RPC or Tendermint result of null or [], in a single reply or in any element of a batch,
 	// can be a lagging node's miss as easily as the chain's answer, and the cache cannot tell the two
 	// apart. Written, it would be replayed to every caller as "not there" for the entry's lifetime
-	// (MAG-5249, MAG-4124, MAG-5201). The caller that drew it still gets it; only the replay is refused.
-	if why := emptyResultReason(apiInterface, relayResult.Reply.Data); why != "" {
-		utils.FormatDebug("cache write skipped: the reply answers with nothing",
+	// (MAG-5249, MAG-4124, MAG-5201). A batch reply with more or fewer elements than the request is no
+	// whole answer either (MAG-5061, Part I R-O). The caller that drew either still gets it; only the
+	// replay is refused.
+	if why := uncachedReplyReason(protocolMessage, apiInterface, relayResult.Reply.Data); why != "" {
+		utils.FormatDebug("cache write skipped: the reply is not an answer the cache keeps",
 			utils.LogAttr("chainId", chainId),
 			utils.LogAttr("api", apiName),
 			utils.LogAttr("why", why),

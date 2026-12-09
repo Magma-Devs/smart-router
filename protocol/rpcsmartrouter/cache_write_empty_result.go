@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/tidwall/gjson"
@@ -33,6 +34,35 @@ import (
 // answers with nothing would be replayed to every caller of the batch. Only the result member is
 // read. An error reply is not an answer either, but the node-error gate refuses it first.
 func emptyResultReason(apiInterface string, data []byte) string {
+	return replyCacheRefusal(apiInterface, data, -1)
+}
+
+// uncachedReplyReason is emptyResultReason with a batch's reply also held to its request: a batch reply
+// whose element count differs from the request's is never written to the cache, and one already there
+// is never served (MAG-5061; Part I R-O: "a batch reply with fewer or more elements than the request,
+// or foreign ids, is C5", and a batch is "cached only if every element is a non-null C1"). The count is
+// taken on the walk that reads the empty results, so it costs no second read.
+//
+// Only the count is read here. Which element answers which request, the ids, is the id pairing of
+// ticket 5279 (#957), which the sender applies before a reply reaches the cache; a reply with the
+// right count under foreign ids is not caught here. A reply that is not an array, a server's refusal
+// of the whole batch, is left to the node-error gate, as #957 leaves it unpaired. The count is the
+// request's whole, so a batch holding a notification, which a node answers with no element, is not
+// cached either: that costs a cache hit, never a wrong reply.
+//
+// chainMessage is the request the reply answers; one that is no batch, or nil, is read as
+// emptyResultReason reads it.
+func uncachedReplyReason(chainMessage chainlib.ChainMessageForSend, apiInterface string, data []byte) string {
+	requested := -1
+	if elements, isBatch := chainlib.BatchElements(chainMessage); isBatch {
+		requested = len(elements)
+	}
+	return replyCacheRefusal(apiInterface, data, requested)
+}
+
+// replyCacheRefusal is emptyResultReason and uncachedReplyReason's one read of data. requested is the
+// batch request's element count, or negative when the request is no batch or is not known.
+func replyCacheRefusal(apiInterface string, data []byte, requested int) string {
 	switch apiInterface {
 	case spectypes.APIInterfaceJsonRPC, spectypes.APIInterfaceTendermintRPC:
 	default:
@@ -43,7 +73,7 @@ func emptyResultReason(apiInterface string, data []byte) string {
 		return ""
 	}
 	if trimmed[0] == '[' {
-		return batchEmptyResultReason(trimmed)
+		return batchReplyRefusal(trimmed, requested)
 	}
 	if what := emptyResult(trimmed); what != "" {
 		return "the result is " + what
@@ -51,24 +81,33 @@ func emptyResultReason(apiInterface string, data []byte) string {
 	return ""
 }
 
-// batchEmptyResultReason walks a batch reply element by element and names the first one whose
-// result is null or [], or returns "" when every element carries an answer. The walk skips each
-// element in place (SkipJSONValue), so a batch of block-sized replies is read once and copied never.
-// A batch that is not well-formed JSON is left to the restorable-reply check, which refuses it.
-func batchEmptyResultReason(batch []byte) string {
+// batchReplyRefusal walks a batch reply element by element and names the first one whose result is
+// null or [], then, when requested is not negative, a count of elements other than requested. It
+// returns "" when every element carries an answer and the count is right. The walk skips each element
+// in place (SkipJSONValue), so a batch of block-sized replies is read once and copied never. A batch
+// that is not well-formed JSON is left to the restorable-reply check, which refuses it.
+func batchReplyRefusal(batch []byte, requested int) string {
 	i := rpcInterfaceMessages.SkipJSONWhitespace(batch, 1)
-	for n := 1; i < len(batch) && batch[i] != ']'; n++ {
+	elements := 0
+	for i < len(batch) && batch[i] != ']' {
 		end, err := rpcInterfaceMessages.SkipJSONValue(batch, i)
 		if err != nil {
 			return ""
 		}
+		elements++
 		if what := emptyResult(batch[i:end]); what != "" {
-			return fmt.Sprintf("element %d's result is %s", n, what)
+			return fmt.Sprintf("element %d's result is %s", elements, what)
 		}
 		i = rpcInterfaceMessages.SkipJSONWhitespace(batch, end)
 		if i < len(batch) && batch[i] == ',' {
 			i = rpcInterfaceMessages.SkipJSONWhitespace(batch, i+1)
 		}
+	}
+	if i >= len(batch) {
+		return "" // truncated: no closing bracket, so no count to trust
+	}
+	if requested >= 0 && elements != requested {
+		return fmt.Sprintf("the batch reply holds %d elements for %d requests", elements, requested)
 	}
 	return ""
 }

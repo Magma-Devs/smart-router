@@ -25,7 +25,11 @@ func TestBatchFailedElement_ReadsEachElementByTheChainsRule(t *testing.T) {
 		{"one failed element beside two answers", common.ChainFamilyUnknown, "[" + ok + "," + internalError + `,{"jsonrpc":"2.0","id":3,"result":null}]`, true, true},
 		{"every element answers", common.ChainFamilyUnknown, "[" + ok + `,{"jsonrpc":"2.0","id":2,"result":"0x0"}]`, false, true},
 		{"an element with neither result nor error", common.ChainFamilyUnknown, "[" + ok + `,{"jsonrpc":"2.0","id":2}]`, true, true},
-		{"an empty batch", common.ChainFamilyUnknown, `[]`, false, true},
+		// No element to fail, so clean here, but only as an empty request's reply: this layer reads the
+		// elements a reply holds and knows nothing of the request. Against a request with elements, []
+		// is a count mismatch (C5, Part I R-O), which the cache gate refuses (rpcsmartrouter
+		// uncachedReplyReason); which element answers which request is ticket 5279's id pairing (#957).
+		{"an empty batch, as an empty request's reply", common.ChainFamilyUnknown, `[]`, false, true},
 		{"every element failed", common.ChainFamilyUnknown, "[" + internalError + "]", true, false},
 		{"not a batch array", common.ChainFamilyUnknown, `[` + ok, true, false},
 		// MAG-5049: on an XRP Ledger chain an element whose result says "status":"error" failed.
