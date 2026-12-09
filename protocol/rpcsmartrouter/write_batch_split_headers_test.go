@@ -6,9 +6,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/utils/rand"
 )
 
@@ -100,4 +102,32 @@ func TestWriteBatchSplit_ReturnedToClientIsReadPerPart(t *testing.T) {
 			require.Equal(t, tc.returned, returned, "returned_to_client by part")
 		})
 	}
+}
+
+// A split batch is one client request: one end-to-end latency sample, under the batch's method, not
+// one per part.
+func TestWriteBatchSplit_TheRequestIsOneLatencySample(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	registry := prometheus.NewRegistry()
+	b := batchInterfaces[0]
+	upstreams := []*recordingUpstream{newRecordingUpstream(t, recordedAnswer), newRecordingUpstream(t, recordedAnswer)}
+	iface := writeIface("jsonrpc batch", b.chainID, b.apiInterface, http.MethodPost, "/", b.body([]batchRequest{{id: `"r"`}, {write: true, id: `"w"`}}))
+	iface.metrics = metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{Registry: registry})
+	read := startFailedReplyRouter(t, iface, upstreams[0].url, upstreams[1].url)()
+	require.Equal(t, http.StatusOK, read.status, read.body)
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	samples := uint64(0)
+	for _, family := range families {
+		if family.GetName() != "smartrouter_end_to_end_latency_milliseconds" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			samples += metric.GetHistogram().GetSampleCount()
+		}
+	}
+	require.EqualValues(t, 1, samples, "one sample for the client's request")
 }

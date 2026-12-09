@@ -65,6 +65,8 @@ type failedReplyInterface struct {
 	// optimizer, when set, is the session manager's optimizer, so a test can count the samples the
 	// relays hand it.
 	optimizer routersession.ProviderOptimizer
+	// metrics, when set, is the router's metrics manager, so a test can read what it records.
+	metrics *metrics.SmartRouterMetricsManager
 }
 
 func failedReplyInterfaces() []failedReplyInterface {
@@ -161,6 +163,9 @@ func startFailedReplyListener(t *testing.T, iface failedReplyInterface, upstream
 		chainParser: parser, sessionManager: sessionManager, listenEndpoint: rpcEndpoint,
 		rpcSmartRouterLogs: logs,
 		consistencyConfig:  relaycore.DefaultConsistencyValidationConfig(),
+	}
+	if iface.metrics != nil {
+		server.smartRouterEndpointMetrics = iface.metrics
 	}
 	if iface.staleUpstreams {
 		server.chainState = seedChainTip(200)

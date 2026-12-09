@@ -27,6 +27,13 @@ func withRelayEndHold(ctx context.Context) (context.Context, *relayEndHold) {
 	return context.WithValue(ctx, relayEndHoldKey{}, hold), hold
 }
 
+// isSplitPart reports whether ctx is a split batch's part (withRelayEndHold): a relay, not a client
+// request, which the request counts once for both parts (open relays, end-to-end latency).
+func isSplitPart(ctx context.Context) bool {
+	hold, _ := ctx.Value(relayEndHoldKey{}).(*relayEndHold)
+	return hold != nil
+}
+
 // splitRelayOutcomeRank orders relay_end's outcomes worst first, for the one event of a split batch:
 // R-O's worst element decides how a composite is counted. The router's unknown write element ranks
 // worst (R-D: it "makes the batch's outcome router:OUTCOME_UNKNOWN"). Then a part the router answered

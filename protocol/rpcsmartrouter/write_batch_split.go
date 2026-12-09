@@ -158,6 +158,9 @@ type partOutcome struct {
 // analytics merge into the request's, which the listener counts once.
 func (rpcss *RPCSmartRouterServer) sendWriteBatchSplit(ctx context.Context, analytics *metrics.RelayMetrics, protocolMessage chainlib.ProtocolMessage, split *writeBatchSplit) (relayResult *common.RelayResult, errRet error) {
 	start := time.Now()
+	// The request is one open relay and one end-to-end latency sample, whatever its parts (isSplitPart).
+	rpcss.openRelays.Add(1)
+	defer rpcss.openRelays.Add(-1)
 	relayPart := func(part writeBatchPart) partOutcome {
 		var partAnalytics *metrics.RelayMetrics
 		if analytics != nil {
@@ -195,6 +198,11 @@ func (rpcss *RPCSmartRouterServer) sendWriteBatchSplit(ctx context.Context, anal
 		err = reads.err
 	}
 	mergePartAnalytics(analytics, protocolMessage, reads.analytics, writes.analytics, err == nil)
+	if err == nil && analytics != nil && rpcss.smartRouterEndpointMetrics != nil {
+		// As SendParsedRelay records a served request's: once, under the batch's method.
+		rpcss.smartRouterEndpointMetrics.RecordRouterEndToEndLatency(rpcss.listenEndpoint.ChainID, rpcss.listenEndpoint.ApiInterface,
+			protocolMessage.GetApi().GetName(), float64(time.Since(start).Milliseconds()))
+	}
 	return rpcss.writeBatchReply(ctx, split, reads, writes, err), err
 }
 

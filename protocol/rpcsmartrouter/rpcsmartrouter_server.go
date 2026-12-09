@@ -2410,8 +2410,13 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 
 	relaySentTime := time.Now()
 
-	rpcss.openRelays.Add(1)
-	defer rpcss.openRelays.Add(-1)
+	// A split batch's part is a relay, not a client request: the request counts itself once for both
+	// parts (sendWriteBatchSplit).
+	splitPart := isSplitPart(ctx)
+	if !splitPart {
+		rpcss.openRelays.Add(1)
+		defer rpcss.openRelays.Add(-1)
+	}
 
 	// Every return below ends the relay, so the event is written once, here, from what it returned.
 	// cause is the error the relay's processing ended with, before the unclear-write substitution.
@@ -2526,9 +2531,9 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 		// any provider is asked, so its reply says the write was never sent, as the listener's other
 		// refusals of a GraphQL write do (MAG-3800; Part I R-Q, Part II Q8). The listener writes the
 		// refusal, an HTTP 400 (GraphQL's REQUEST_REFUSED; on JSON-RPC and Tendermint RPC, -32000
-		// "Selected provider is not configured"), the one router reply to a write that is not HTTP 200
-		// (MAG-5232), and passes this reply's headers on; only this function knows the request is a
-		// write.
+		// "Selected provider is not configured"), one of the two router replies to a write that are not
+		// HTTP 200 (MAG-5232; the other is the add-on refusal of a batch, refusedWriteBatchReply), and
+		// passes this reply's headers on; only this function knows the request is a write.
 		if (isGraphQLWrite(protocolMessage) || statesWriteOutcome(protocolMessage)) && errors.Is(err, routersession.SelectedProviderNotConfiguredError) {
 			refused, ok := refusedBeforeDispatch()
 			if !ok {
@@ -2785,7 +2790,7 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 		analytics.Latency = currentLatency.Milliseconds()
 		api := protocolMessage.GetApi()
 		analytics.ComputeUnits = api.ComputeUnits
-		if rpcss.smartRouterEndpointMetrics != nil {
+		if rpcss.smartRouterEndpointMetrics != nil && !splitPart {
 			rpcss.smartRouterEndpointMetrics.RecordRouterEndToEndLatency(
 				rpcss.listenEndpoint.ChainID,
 				rpcss.listenEndpoint.ApiInterface,
