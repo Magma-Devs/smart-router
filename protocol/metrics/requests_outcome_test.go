@@ -113,6 +113,11 @@ func TestRequestsOutcome_CountsEachRequestOnceByItsOutcome(t *testing.T) {
 			rm.Success = false
 			return rm
 		}, map[string]string{"outcome": "router:REQUEST_REFUSED", "method": UnparsedRequestMethod}},
+		{"a gRPC call the gate refused for a method the spec lists keeps the method", func() *RelayMetrics {
+			rm := outcomeRequest("", RequestOutcomeRequestRefused)
+			rm.Success, rm.RefusedMethod = false, "cosmos.bank.v1beta1.Query/Balance"
+			return rm
+		}, map[string]string{"outcome": "router:REQUEST_REFUSED", "method": "cosmos.bank.v1beta1.Query/Balance"}},
 		{"an unlisted api named by URL is withheld", func() *RelayMetrics {
 			rm := outcomeRequest("Default-/cosmos/bank/v1beta1/balances/cosmos1secret", RequestOutcomeCannotServe)
 			rm.MethodWithheld = true

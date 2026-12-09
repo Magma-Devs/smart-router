@@ -68,7 +68,8 @@ const (
 
 // UnparsedRequestMethod is the method label, on smartrouter_requests_outcome_total, of a request the
 // router refused before it could read its method (a body that is not JSON, an empty batch, a batch
-// over the limit).
+// over the limit), and of a gRPC call the listener's gate refused for a method the chain spec does
+// not list (RelayMetrics.RefusedMethod).
 const UnparsedRequestMethod = "unparsed"
 
 // DefaultMethodRedacted is the method label, on smartrouter_requests_outcome_total, of an unlisted
@@ -100,7 +101,13 @@ type RelayMetrics struct {
 	ClientGone bool
 	// MethodWithheld marks an unlisted api the request named by URL: its method label is
 	// DefaultMethodRedacted.
-	MethodWithheld      bool
+	MethodWithheld bool
+	// RefusedMethod is, for a request a listener refused before the relay parsed it (ApiMethod
+	// empty), the method it named when the chain spec lists it: a gRPC call the listener's gate
+	// refused. It is the request's method label on smartrouter_requests_outcome_total in place of
+	// UnparsedRequestMethod. ApiMethod stays empty, so the customer families count the request no
+	// more than before.
+	RefusedMethod       string
 	ComputeUnits        uint64
 	Origin              string
 	ApiMethod           string

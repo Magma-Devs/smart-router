@@ -549,8 +549,13 @@ evidence. `customer` and `method` are normalized as on
 `smartrouter_customer_requests_total`, except an unlisted api a request named
 by URL (REST, Tendermint URI), which is `method="Default-REDACTED"` as in
 `relay_end.method`, and a request refused before its method could be read,
-which is `method="unparsed"`. Cross-validated, subscribe and unsubscribe
-requests are not counted here. Nor is a REST request the web framework refuses
+which is `method="unparsed"`. A gRPC call the listener's gate refuses keeps
+its method when the spec lists it (a method the spec switches off), and is
+`method="unparsed"` when the spec does not (a stream the router does not
+serve): the caller writes the name, and only the spec's names are a bounded
+set. Cross-validated, subscribe and unsubscribe requests are not counted here,
+nor a gRPC subscription the gate refuses because the listener serves none.
+Nor is a REST request the web framework refuses
 before the router reads it: a body or a header block over the limit, a request
 it cannot read, and a method it does not know (each a 400 or 405
 `REQUEST_REFUSED`), nor `/favicon.ico` in a method other than GET or HEAD,

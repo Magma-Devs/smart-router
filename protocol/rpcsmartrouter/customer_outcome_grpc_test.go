@@ -51,31 +51,55 @@ func TestCustomerOutcome_GRPCMethodNoProviderDescribesCountsCannotServeOnJSONAnd
 }
 
 // A request a listener refuses itself and never hands to the relay is counted once, as a request
-// refused while it was parsed is: router:REQUEST_REFUSED under the unparsed method (R-C, the
-// ticket's Expected 3). Through the real gRPC listener, a call its gate refuses: a method the spec
-// switches off and a two-way stream, each answered UNIMPLEMENTED with REQUEST_REFUSED. Before, the
-// gate wrote relay_end and counted nothing.
+// refused while it was parsed is: router:REQUEST_REFUSED (R-C, the ticket's Expected 3), and on no
+// customer family. Through the real gRPC listener, a call its gate refuses, each answered
+// UNIMPLEMENTED with REQUEST_REFUSED. The gate reads the method before it refuses, so a method the
+// spec lists keeps its name as the label: the switched-off EmptyCall. A two-way stream the spec does
+// not list is "unparsed", as a name the caller made up must spend no label. A subscription the
+// listener serves none of is not counted, as no subscribe is (docs/METRICS.md).
 func TestCustomerOutcome_AGRPCCallTheGateRefusesIsCountedRefused(t *testing.T) {
-	for name, call := range map[string]func(*callShapeRouter) (metadata.MD, error){
-		"switched off": func(router *callShapeRouter) (metadata.MD, error) {
-			var trailer metadata.MD
-			_, err := testgrpc.NewTestServiceClient(router.client).EmptyCall(callCtx(t), &testgrpc.Empty{}, grpc.Trailer(&trailer))
-			return trailer, err
-		},
-		"two-way stream": func(router *callShapeRouter) (metadata.MD, error) { return twoWayStreamWaiting(t, router.client) },
+	switchedOff := func(router *callShapeRouter) (metadata.MD, error) {
+		var trailer metadata.MD
+		_, err := testgrpc.NewTestServiceClient(router.client).EmptyCall(callCtx(t), &testgrpc.Empty{}, grpc.Trailer(&trailer))
+		return trailer, err
+	}
+	for _, tc := range []struct {
+		name   string
+		call   func(*callShapeRouter) (metadata.MD, error)
+		method string
+	}{
+		{"switched off, listed in the spec", switchedOff, callShapeSwitchedOff},
+		{"two-way stream the spec does not list", func(router *callShapeRouter) (metadata.MD, error) {
+			return twoWayStreamWaiting(t, router.client)
+		}, metrics.UnparsedRequestMethod},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			_, addr := startCountingTestNode(t, true)
 			router := startCallShapeRouter(t, true, addr)
 			counters := newOutcomeCounters(t)
 			router.server.smartRouterEndpointMetrics = counters.manager
-			trailer, err := call(router)
+			trailer, err := tc.call(router)
 			requireRefused(t, trailer, err)
 			counters.requireCountedOnce(t, counted{outcome: string(metrics.RequestOutcomeRequestRefused), notFound: "false"})
-			require.Equal(t, 1.0, counters.sum(t, "smartrouter_requests_outcome_total", map[string]string{"method": metrics.UnparsedRequestMethod, "apiInterface": "grpc"}))
-			require.Zero(t, counters.sum(t, "smartrouter_customer_requests_total", nil), "the customer families count no request without a method")
+			require.Equal(t, 1.0, counters.sum(t, "smartrouter_requests_outcome_total", map[string]string{"method": tc.method, "apiInterface": "grpc"}))
+			require.Zero(t, counters.sum(t, "smartrouter_customer_requests_total", nil), "the customer families count no request the relay did not parse")
 		})
 	}
+
+	t.Run("a subscription the listener serves none of", func(t *testing.T) {
+		_, addr := startCountingTestNode(t, true)
+		router := startCallShapeRouterNamingASubscription(t, true, addr)
+		counters := newOutcomeCounters(t)
+		router.server.smartRouterEndpointMetrics = counters.manager
+		_, trailer, err := serverStreamOf(t, router.client)
+		requireRefused(t, trailer, err)
+		require.Zero(t, counters.sum(t, "smartrouter_requests_outcome_total", nil), "a subscribe is not counted")
+
+		trailer, err = switchedOff(router)
+		requireRefused(t, trailer, err)
+		require.Equal(t, 1.0, counters.sum(t, "smartrouter_requests_outcome_total", map[string]string{"method": callShapeSwitchedOff}),
+			"the same router counts the gate's other refusals")
+	})
 }
 
 // The WebSocket manager reports a frame that does not parse through ReportRejectedRelay, and
