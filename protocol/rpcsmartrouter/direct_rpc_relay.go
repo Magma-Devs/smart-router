@@ -726,6 +726,8 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 				utils.LogAttr("error", err.Error()),
 			)
 			if chainlib.GetStateful(chainMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS {
+				// C5, the provider's fault; NODE_MALFORMED_REPLY once ticket 5248's code is on main
+				// (markUnpairedReply).
 				return nil, common.NewRouterErrorWrapping(common.RouterErrorNodeServerError, err)
 			}
 			unpaired = err
@@ -802,6 +804,11 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 // C5): the provider's fault, NODE_SERVER_ERROR, whatever its elements say. The reply stays the node's,
 // to serve when no provider answers (Part IV §3.7). Only the sender holds the ids it sent, so the
 // results manager takes this verdict instead of reading the reply's bytes (common.RelayResult.UnpairedReply).
+//
+// NODE_SERVER_ERROR is the C5 code main has. Ticket 5248 registers NODE_MALFORMED_REPLY for a reply
+// whose element count or ids do not match the request, which is this reply: once both are on main,
+// this verdict, the write copy's below (ErrReplyIDMismatch) and the results manager's for an unpaired
+// reply take that code.
 func markUnpairedReply(result *common.RelayResult, mismatch error) {
 	result.IsNodeError = true
 	result.UnpairedReply = mismatch

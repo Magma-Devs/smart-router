@@ -288,6 +288,7 @@ func ClassifyAttemptError(err error, chainID string, protocolMessage chainlib.Pr
 		return common.RouterErrorNodeURLRefused
 	}
 	if errors.Is(err, routersession.ErrReplyIDMismatch) {
+		// C5 (Part I §1); NODE_MALFORMED_REPLY once ticket 5248's code is on main.
 		return common.RouterErrorNodeServerError
 	}
 	classified := common.ClassifyError(common.DetectConnectionError(err), common.ChainFamilyUnknown, common.TransportGRPC, 0, err.Error())
@@ -486,6 +487,8 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 			nodeClassified = common.RouterErrorNodeDataNotHeld
 		}
 		if unpaired != nil {
+			// C5 (Part I §1), as the sender filed it; NODE_MALFORMED_REPLY once ticket 5248's code
+			// is on main.
 			nodeClassified = common.RouterErrorNodeServerError
 		}
 		if rowReader, ok := protocolMessage.GetRPCMessage().(chainRowVerdictReader); ok && nodeClassified == nil {
