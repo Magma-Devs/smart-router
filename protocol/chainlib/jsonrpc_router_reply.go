@@ -532,9 +532,30 @@ func everyProviderThrottled(relayResult *common.RelayResult) bool {
 // JSON-RPC or Tendermint RPC route runs, and on an error a route returns (the 405 of a method the
 // listener does not serve): jsonRPCFrameworkErrorHandler.
 func jsonRPCListenerOptions(cmdFlags common.ConsumerCmdFlags, chainID string) listenerAppOption {
-	return listenerAppOption{configure: func(config *fiber.Config) {
-		config.ErrorHandler = jsonRPCFrameworkErrorHandler(cmdFlags, chainID)
-	}}
+	return listenerAppOption{
+		configure: func(config *fiber.Config) {
+			config.ErrorHandler = jsonRPCFrameworkErrorHandler(cmdFlags, chainID)
+		},
+		// Any method on /favicon.ico but GET and HEAD reaches refuseOtherFaviconMethodsJSONRPC, as on
+		// REST, rather than the favicon route's bare 405.
+		faviconGetOnly: true,
+	}
+}
+
+// refuseOtherFaviconMethodsJSONRPC answers /favicon.ico in a method other than GET, HEAD and OPTIONS,
+// which the favicon route leaves to the listener (listenerAppOption.faviconGetOnly): the router's 405
+// with the favicon route's methods in Allow (GET, HEAD), REQUEST_REFUSED and Router-Guid, through
+// jsonRPCFrameworkErrorHandler, as REST refuses it (refuseOtherFaviconMethods). The favicon route used
+// to answer it with a bare 405 and an empty body. No provider is asked.
+func refuseOtherFaviconMethodsJSONRPC(app *fiber.App) {
+	app.Use(faviconPath, func(fiberCtx *fiber.Ctx) error {
+		method := fiberCtx.Method()
+		if fiberCtx.Path() != faviconPath || method == fiber.MethodGet || method == fiber.MethodHead || method == fiber.MethodOptions {
+			return fiberCtx.Next()
+		}
+		fiberCtx.Set(fiber.HeaderAllow, strings.Join(faviconMethods, ", "))
+		return fiber.ErrMethodNotAllowed
+	})
 }
 
 // jsonRPCFrameworkErrorHandler answers what the web framework refuses before any JSON-RPC or

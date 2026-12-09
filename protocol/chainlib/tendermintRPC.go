@@ -274,6 +274,7 @@ func (apil *TendermintRpcChainListener) Serve(ctx context.Context, cmdFlags comm
 	// router's JSON-RPC error as the body (MAG-5247).
 	app := createAndSetupBaseAppListener(cmdFlags, apil.endpoint.HealthCheckPath, apil.healthReporter, true, jsonRPCListenerOptions(cmdFlags, apil.endpoint.ChainID))
 	refuseUnknownMethodsJSONRPC(app, cmdFlags, apil.endpoint.ChainID, tendermintRPCServedMethods)
+	refuseOtherFaviconMethodsJSONRPC(app)
 
 	// ConnectionType "": ParseMsg looks a Tendermint subscription method up without one.
 	wsUpgradeMiddleware, websocketCallbackWithDappID := apil.websocketRoutes(ctx, app, &apil.chainListenerBase, cmdFlags, "tendermintrpc", "", tendermintRPCServedMethods, tendermintRPCFailedRelay)

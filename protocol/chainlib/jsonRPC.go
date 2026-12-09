@@ -253,6 +253,7 @@ func (apil *JsonRPCChainListener) Serve(ctx context.Context, cmdFlags common.Con
 	// refuses, and the 405s below, are answered with the router's JSON-RPC error (MAG-5247).
 	app := createAndSetupBaseAppListener(cmdFlags, apil.endpoint.HealthCheckPath, apil.healthReporter, true, jsonRPCListenerOptions(cmdFlags, apil.endpoint.ChainID))
 	refuseUnknownMethodsJSONRPC(app, cmdFlags, apil.endpoint.ChainID, jsonRPCServedMethods)
+	refuseOtherFaviconMethodsJSONRPC(app)
 
 	// ConnectionType POST: ParseMsg needs it to find the subscription method in the spec.
 	wsUpgradeMiddleware, websocketCallbackWithDappID := apil.websocketRoutes(ctx, app, &apil.chainListenerBase, cmdFlags, "jsonrpc", fiber.MethodPost, jsonRPCServedMethods, jsonRPCFailedRelay)
