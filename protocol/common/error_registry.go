@@ -861,6 +861,9 @@ func isASCIIDigits(text string) bool {
 	return true
 }
 
+// HTTPStatusInRange returns a matcher for an HTTP status from low to high, both included, where the
+// router wrote the status at the start of the message (httpStatusRangeMatcher). It is the last row of
+// a status table, for every status of a class the rows above it do not name.
 func HTTPStatusInRange(low, high int) ErrorMatcher {
 	return httpStatusRangeMatcher{low: low, high: high}
 }

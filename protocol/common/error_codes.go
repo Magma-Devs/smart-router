@@ -424,15 +424,17 @@ var (
 	// (MAG-5449): a java-tron servlet error whose exception class no Tron row names, and
 	// GetBlockServlet's "id must be legal block hash.", which a node behind the others also answers
 	// for a new block. On a REST read (MAG-5254, RESTReadVerdict): a bare 409, a 407, 426 or 451, a
-	// 4xx no status row names, and any reply no row reads. The router cannot tell whether the caller
-	// or this provider is wrong, so it asks another provider and does not blame this one: when
-	// unsure, retry without blame. The not-at-fault part rides on SubCategoryNodeCapability;
-	// UNKNOWN_ERROR cannot carry it, because the availability gate still counts that against the
-	// endpoint.
+	// 4xx no status row names, and any reply no row reads. On JSON-RPC and Tendermint RPC (MAG-5248,
+	// JSONRPCReplyVerdict): a 1xx or a 3xx whatever its body, an error no row reads under a 2xx, and a
+	// 409 or other 4xx no row or status row names. The router cannot tell whether the caller or this
+	// provider is wrong, so it asks another provider and does not blame this one: when unsure, retry
+	// without blame. The not-at-fault part rides on SubCategoryNodeCapability; UNKNOWN_ERROR cannot
+	// carry it, because the availability gate still counts that against the endpoint. The reply is not
+	// scored at all, neither way (UnscoredUnknown).
 	RouterErrorNodeUnrecognizedError = registerError(&RouterError{
 		Code: 2020, Name: "NODE_UNRECOGNIZED_ERROR", Category: CategoryExternal,
 		SubCategory: SubCategoryNodeCapability,
-		Description: "Node answered an error the router has no row for (GraphQL, a REST read, a Tron servlet error); another provider may serve it", Retryable: true,
+		Description: "Node answered an error the router has no row for (GraphQL, a REST read, JSON-RPC and Tendermint RPC, a Tron servlet error); another provider may serve it", Retryable: true,
 	})
 	// NODE_URL_REFUSED (MAG-5121): the endpoint's url does not serve the interface. GraphQL sends
 	// every request to one url, so an HTTP 404 or 405 there, or a redirect, says the url is wrong

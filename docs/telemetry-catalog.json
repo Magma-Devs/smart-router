@@ -3644,7 +3644,7 @@
       "category": "external",
       "sub_category": "node_capability",
       "retryable": true,
-      "description": "Node answered an error the router has no row for (GraphQL, a REST read, a Tron servlet error); another provider may serve it"
+      "description": "Node answered an error the router has no row for (GraphQL, a REST read, JSON-RPC and Tendermint RPC, a Tron servlet error); another provider may serve it"
     },
     {
       "code": 2021,
