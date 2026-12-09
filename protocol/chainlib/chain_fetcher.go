@@ -540,18 +540,21 @@ func (a ProviderAdmission) Retries() []CheckID {
 	return ids
 }
 
-// FailedAs is the name this pass published a failure of id under, when it is not id's
+// FailedAs is the name a failure of id was charged to in this pass, when it is not id's
 // own (MAG-5729): a check that measures from the node's head fails as latest-block when
-// the head read failed, so the gauge and the logs name that, while its retry re-runs the
-// check by its own name (Retries). Empty when the check did not fail, or failed under its
-// own name, at every url.
+// the head read failed, and that is the check the gauge and the logs name when this
+// failure is the one they publish, while its retry re-runs the check by its own name
+// (Retries). It describes the check, not the url: a url refused first under an earlier
+// check is published under that one. Empty when the check did not fail, failed under its
+// own name, or its verdict was inconclusive (a rate limit, or the deadline), which is
+// never published as a failure, at every url.
 func (a ProviderAdmission) FailedAs(id CheckID) string {
 	if id.WholePass() || id.Name == CheckConnect {
 		return ""
 	}
 	for _, outcome := range a.pass {
 		for _, check := range outcome.checks {
-			if check.err == nil || checkIDOf(check.verification) != id {
+			if check.err == nil || inconclusive(check.err) || checkIDOf(check.verification) != id {
 				continue
 			}
 			if name := FailedCheck(check.err); name != "" && name != id.Name {

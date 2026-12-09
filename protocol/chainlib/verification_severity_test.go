@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -193,6 +194,17 @@ func TestFailedAs_IsTheNameAFailureWasPublishedUnder(t *testing.T) {
 	require.Empty(t, admission.FailedAs(CheckID{}), "the whole pass")
 	require.Empty(t, admission.FailedAs(CheckID{Name: CheckConnect}), "a dial")
 	require.Empty(t, ProviderAdmission{}.FailedAs(CheckID{Name: pruning.Name}), "no pass, nothing failed")
+
+	// An inconclusive verdict is never published as a failure: a head read a rate limit
+	// refused leaves the url throttled, and a check the deadline cut off ran nothing.
+	throttled, _ := admissionFrom([]nodeUrlOutcome{
+		{url: a, served: a, checks: []checkOutcome{
+			{verification: chainID, err: errCheckNotRun},
+			{verification: pruning, err: chargedTo(pruning.Name, &VerificationFailure{Check: CheckLatestBlock, Err: fmt.Errorf("latest block unavailable: %w", common.StatusCodeError429)})},
+		}},
+	})
+	require.Empty(t, throttled.FailedAs(CheckID{Name: pruning.Name}), "a rate-limited head read is not published as latest-block")
+	require.Empty(t, throttled.FailedAs(CheckID{Name: chainID.Name}), "a check the deadline cut off")
 }
 
 // What a retry of a pass re-runs (MAG-3950): every check that failed or that a rate
