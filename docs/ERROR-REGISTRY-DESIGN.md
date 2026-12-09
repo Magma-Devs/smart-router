@@ -1457,4 +1457,6 @@ provider only when that node refuses the method: -32601, a "not supported" row, 
 interface"). Each other "retried: yes" row above asks another provider there too, because it does not
 say the method is not served: 2016 and 2018 refuse the router (a C6 "is retried elsewhere like any
 C6"), 2020 is an unknown reply, and 2026 is a request this node rejects that another may accept
-(`ResultsSummary.HasNodeCapabilityRefusal`).
+(`ResultsSummary.HasNodeCapabilityRefusal`). Alchemy's -32600 "Unsupported method: <m> on <NETWORK>"
+is a 2026 like any -32600: main's vendor row read it as not supported and ended the request there;
+with the row removed, every provider is asked.

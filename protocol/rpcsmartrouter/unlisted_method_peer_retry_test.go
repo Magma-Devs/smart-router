@@ -54,6 +54,10 @@ func TestUnlistedMethod_OnlyTheNodeRefusingTheMethodEndsIt_MAG5248(t *testing.T)
 		// -32600 and a bare 413 for a request the router parsed: C3, this node rejects what another
 		// accepts (Part IV §1), not a refusal of the method.
 		{"200 with -32600", refusalReply{http.StatusOK, `{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"Invalid Request"}}`}},
+		// Alchemy's -32600 for a method it does not serve. Main read it by a vendor row as "not
+		// supported" and ended the request here; that row was removed (decided 12 Nov, section 3.3),
+		// so it is a -32600 like any other, and every provider is asked.
+		{"200 with Alchemy's -32600 Unsupported method", refusalReply{http.StatusOK, `{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"Unsupported method: debug_customVendorThing on ETH_MAINNET"}}`}},
 		{"bare 413", refusalReply{http.StatusRequestEntityTooLarge, `too large`}},
 		// A 400, 409 or 422 whose body a row reads as the node's fault is the node's fault (C5), not
 		// "a 4xx no row recognises" (round 5): retried like any fault. The sender used to add the
