@@ -14,7 +14,7 @@ import (
 // MAG-5061 item 3: the batch a parser builds carries its chain's failed-element check, and a
 // ProtocolMessage around it answers through it, so the router can tell a batch with a failed element
 // beside a success from a clean one. A single request is never such a batch.
-func TestHasFailedBatchElement_TheParsersWireTheChainsRule(t *testing.T) {
+func TestCheckBatchResponse_TheParsersWireTheChainsRule(t *testing.T) {
 	const mixedJSONRPC = `[{"jsonrpc":"2.0","id":1,"result":"0x1"},{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"internal error"}}]`
 	const cleanJSONRPC = `[{"jsonrpc":"2.0","id":1,"result":"0x1"},{"jsonrpc":"2.0","id":2,"result":"0x2"}]`
 
@@ -33,10 +33,21 @@ func TestHasFailedBatchElement_TheParsersWireTheChainsRule(t *testing.T) {
 	wrapped := NewProtocolMessage(batch, nil, nil, "dapp", "127.0.0.1")
 	require.True(t, HasFailedBatchElement(wrapped, []byte(mixedJSONRPC), http.StatusOK), "read through the ProtocolMessage the router holds")
 
+	// One walk gives the sender both answers: CheckResponseError's verdict and the failed element.
+	for _, reply := range []string{mixedJSONRPC, cleanJSONRPC, `[{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"internal error"}}]`, `[{"jsonrpc"`} {
+		hasErr, msg, _, isBatch := CheckBatchResponse(wrapped, []byte(reply), http.StatusOK)
+		require.True(t, isBatch)
+		wantErr, wantMsg := wrapped.CheckResponseError([]byte(reply), http.StatusOK)
+		require.Equal(t, wantErr, hasErr, reply)
+		require.Equal(t, wantMsg, msg, reply)
+	}
+
 	single, err := ethParser.ParseMsg("", []byte(`{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}`), http.MethodPost, nil, extensionslib.ExtensionInfo{})
 	require.NoError(t, err)
 	require.False(t, HasFailedBatchElement(single, []byte(mixedJSONRPC), http.StatusOK), "a single request is not a batch")
 	require.False(t, HasFailedBatchElement(nil, []byte(mixedJSONRPC), http.StatusOK))
+	_, _, _, isBatch := CheckBatchResponse(single, []byte(mixedJSONRPC), http.StatusOK)
+	require.False(t, isBatch, "a single request's reply is left to CheckResponseError")
 
 	spec, err := specutils.GetSpecFromLocalDirs([]string{"../../specs/"}, "COSMOSHUB")
 	require.NoError(t, err)

@@ -35,9 +35,12 @@ func TestBatchFailedElement_ReadsEachElementByTheChainsRule(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.wantFailed, JsonrpcBatchFailedElementChecker(tc.family)([]byte(tc.reply), http.StatusOK))
-			hasErr, _ := JsonrpcBatchResponseErrorChecker(tc.family)([]byte(tc.reply), http.StatusOK)
-			require.Equal(t, tc.wantMasked, !hasErr, "the batch check is unchanged")
+			hasErr, msg, failed := JsonrpcBatchResponseChecker(tc.family)([]byte(tc.reply), http.StatusOK)
+			require.Equal(t, tc.wantFailed, failed)
+			wantErr, wantMsg := JsonrpcBatchResponseErrorChecker(tc.family)([]byte(tc.reply), http.StatusOK)
+			require.Equal(t, tc.wantMasked, !wantErr, "the batch check is unchanged")
+			require.Equal(t, wantErr, hasErr, "one walk gives the batch check's verdict")
+			require.Equal(t, wantMsg, msg)
 		})
 	}
 }
@@ -47,10 +50,13 @@ func TestBatchFailedElement_ReadsEachElementByTheChainsRule(t *testing.T) {
 func TestTendermintBatchFailedElement_ReadsTheAppError(t *testing.T) {
 	const appError = `{"jsonrpc":"2.0","id":1,"result":{"response":{"code":22,"log":"account not found"}}}`
 	const clean = `{"jsonrpc":"2.0","id":2,"result":{"response":{"code":0,"value":"AQ=="}}}`
-	require.True(t, TendermintBatchHasFailedElement([]byte("["+appError+","+clean+"]"), http.StatusOK))
-	require.False(t, TendermintBatchHasFailedElement([]byte("["+clean+","+clean+"]"), http.StatusOK))
-	hasErr, _ := CheckResponseErrorForTendermintBatch([]byte("["+appError+","+clean+"]"), http.StatusOK)
-	require.False(t, hasErr, "the batch check still lets the answer mask the app error")
+	hasErr, _, failed := CheckTendermintBatchResponse([]byte("["+appError+","+clean+"]"), http.StatusOK)
+	require.True(t, failed)
+	require.False(t, hasErr, "the answer still masks the app error")
+	_, _, failed = CheckTendermintBatchResponse([]byte("["+clean+","+clean+"]"), http.StatusOK)
+	require.False(t, failed)
+	wantErr, _ := CheckResponseErrorForTendermintBatch([]byte("["+appError+","+clean+"]"), http.StatusOK)
+	require.False(t, wantErr, "the batch check still lets the answer mask the app error")
 }
 
 // --batch-node-error-on-any makes the batch check itself report the failed element; the failed-element
@@ -61,9 +67,12 @@ func TestBatchFailedElement_IndependentOfBatchNodeErrorOnAny(t *testing.T) {
 	t.Cleanup(func() { BatchNodeErrorOnAny = saved })
 	for _, onAny := range []bool{false, true} {
 		BatchNodeErrorOnAny = onAny
-		require.True(t, JsonrpcBatchFailedElementChecker(common.ChainFamilyUnknown)(reply, http.StatusOK))
+		oneWalkErr, oneWalkMsg, failed := JsonrpcBatchResponseChecker(common.ChainFamilyUnknown)(reply, http.StatusOK)
+		require.True(t, failed)
 		hasErr, msg := CheckResponseErrorForJsonRpcBatch(reply, http.StatusOK)
 		require.Equal(t, onAny, hasErr)
+		require.Equal(t, hasErr, oneWalkErr)
+		require.Equal(t, msg, oneWalkMsg)
 		if onAny {
 			require.Contains(t, msg, "internal error")
 		}

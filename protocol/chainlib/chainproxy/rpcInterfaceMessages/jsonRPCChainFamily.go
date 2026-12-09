@@ -56,13 +56,13 @@ func JsonrpcBatchResponseErrorChecker(family common.ChainFamily) func([]byte, in
 	}
 }
 
-// JsonrpcBatchFailedElementChecker reports whether a batch reply on a chain of the given family holds
-// an element JsonrpcBatchResponseErrorChecker reads as failed, whether or not a sibling's success
-// masks it (batchHasFailedElement).
-func JsonrpcBatchFailedElementChecker(family common.ChainFamily) func([]byte, int) bool {
+// JsonrpcBatchResponseChecker is JsonrpcBatchResponseErrorChecker's verdict together with whether the
+// reply holds an element the family's rule reads as failed, a sibling's success masking it or not, from
+// one walk of the reply (checkBatchResponse).
+func JsonrpcBatchResponseChecker(family common.ChainFamily) func([]byte, int) (hasError bool, errorMessage string, hasFailedElement bool) {
 	element := jsonrpcBatchElementCheck(family)
-	return func(data []byte, _ int) bool {
-		return batchHasFailedElement(data, element)
+	return func(data []byte, _ int) (bool, string, bool) {
+		return checkBatchResponse(data, element)
 	}
 }
 

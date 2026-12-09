@@ -698,8 +698,13 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 		)
 	}
 
-	// STEP 4: Check response for errors using chainMessage (with actual HTTP status)
-	hasError, errorMessage := chainMessage.CheckResponseError(responseData, statusCode)
+	// STEP 4: Check response for errors using chainMessage (with actual HTTP status). A batch reply is
+	// walked once for both its verdict and whether an element failed beside a success (MAG-5810,
+	// MAG-5061 item 3); any other reply is read by CheckResponseError alone.
+	hasError, errorMessage, hasFailedBatchElement, isBatch := chainlib.CheckBatchResponse(chainMessage, responseData, statusCode)
+	if !isBatch {
+		hasError, errorMessage = chainMessage.CheckResponseError(responseData, statusCode)
+	}
 	if hasError {
 		utils.FormatDebug("RPC response contains error",
 			utils.LogAttr("endpoint", endpointIdentifier),
@@ -742,8 +747,7 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 		IsNodeError: isNodeError,
 		// A batch a success keeps from being a node error, but that holds a failed element, still
 		// carries the node-error header and is never cached (MAG-5061 item 3).
-		HasFailedBatchElement: !hasError && statusCode != http.StatusTooManyRequests &&
-			chainlib.HasFailedBatchElement(chainMessage, responseData, statusCode),
+		HasFailedBatchElement: !hasError && statusCode != http.StatusTooManyRequests && hasFailedBatchElement,
 	}
 	if hasError {
 		classifyJSONRPCNodeErrorWithSpecRows(result, d.chainScope(), specRowsRequestOf(d.chainID, apiInterfaceOfMessage(chainMessage), chainMessage), statusCode, responseData, errorMessage)

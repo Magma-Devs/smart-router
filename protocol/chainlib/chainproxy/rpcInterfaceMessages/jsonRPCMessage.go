@@ -373,10 +373,11 @@ func CheckResponseErrorForTendermintBatch(data []byte, httpStatusCode int) (hasE
 	return checkResponseErrorForBatch(data, TendermintrpcMessage{}.checkScannedResponse)
 }
 
-// TendermintBatchHasFailedElement reports whether a Tendermint RPC batch reply holds an element that
-// CheckResponseErrorForTendermintBatch reads as failed, whether or not a sibling's success masks it.
-func TendermintBatchHasFailedElement(data []byte, _ int) bool {
-	return batchHasFailedElement(data, TendermintrpcMessage{}.checkScannedResponse)
+// CheckTendermintBatchResponse is CheckResponseErrorForTendermintBatch's verdict together with whether
+// the reply holds an element that rule reads as failed, a sibling's success masking it or not, from one
+// walk of the reply (checkBatchResponse).
+func CheckTendermintBatchResponse(data []byte, _ int) (hasError bool, errorMessage string, hasFailedElement bool) {
+	return checkBatchResponse(data, TendermintrpcMessage{}.checkScannedResponse)
 }
 
 // batchElementCheck reads one element of a batch reply, given the envelope scan the walk made of it,
@@ -417,30 +418,34 @@ func walkBatchElements(data []byte, elementCheck batchElementCheck) (found batch
 // checkResponseErrorForBatch walks a batch reply and classifies every element with elementCheck.
 // Default mode: a single success masks any sibling faults; BatchNodeErrorOnAny flips that.
 func checkResponseErrorForBatch(data []byte, elementCheck batchElementCheck) (hasError bool, errorMessage string) {
+	hasError, errorMessage, _ = checkBatchResponse(data, elementCheck)
+	return hasError, errorMessage
+}
+
+// checkBatchResponse walks a batch reply once and gives both answers the router needs of it: the
+// batch's node-error verdict (checkResponseErrorForBatch) and whether it holds at least one element
+// elementCheck reads as failed, a success beside it or not, or is not a batch array at all.
+//
+// The verdict lets a success mask its siblings, so that the batch is not sent again and its provider
+// is not blamed for one element (which may be the caller's own, e.g. a reverted eth_call). The
+// failed-element answer is the other half of the rule (MAG-5061 item 3, Part I R-O): such a batch is
+// still not a clean answer, so it carries the node-error header and is never cached. Both come from
+// the one walk, so a batch reply is read once however large it is (MAG-5810).
+func checkBatchResponse(data []byte, elementCheck batchElementCheck) (hasError bool, errorMessage string, hasFailedElement bool) {
 	found, walkErr := walkBatchElements(data, elementCheck)
 	if walkErr != nil {
 		utils.FormatWarning("malformed JSON-RPC batch response", walkErr, utils.LogAttr("data", truncateForLog(data)))
-		return true, fmt.Sprintf("malformed JSON-RPC batch response: %v", walkErr)
+		return true, fmt.Sprintf("malformed JSON-RPC batch response: %v", walkErr), true
 	}
+	hasFailedElement = found.faults > 0
 
 	// Default mode: a single success masks any sibling faults.
 	if !BatchNodeErrorOnAny && found.anySuccess {
-		return false, ""
+		return false, "", hasFailedElement
 	}
 	if len(found.messages) == 0 {
 		// No successes and no faults — typically the empty-batch case.
-		return false, ""
+		return false, "", hasFailedElement
 	}
-	return true, found.messages
-}
-
-// batchHasFailedElement reports whether a batch reply holds at least one element elementCheck reads
-// as failed, a success beside it or not, or is not a batch array at all. checkResponseErrorForBatch
-// lets a success mask its siblings, so that the batch is not sent again and its provider is not
-// blamed for one element (which may be the caller's own, e.g. a reverted eth_call). This is the
-// other half of the rule (MAG-5061 item 3): such a batch still is not a clean answer, so it carries
-// the node-error header and is never cached.
-func batchHasFailedElement(data []byte, elementCheck batchElementCheck) bool {
-	found, walkErr := walkBatchElements(data, elementCheck)
-	return walkErr != nil || found.faults > 0
+	return true, found.messages, hasFailedElement
 }
