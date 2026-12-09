@@ -473,10 +473,13 @@ func partReplyStatus(outcome partOutcome) int {
 // its object (restoreCallerIDs), so a request's id is matched as the caller wrote it. Each object
 // answers the first request not yet answered that has its id: the sender paired the reply by its own
 // ids, which are distinct, and put a reply to a part that repeats an id in the part's order
-// (byRequestOrder), so two reads under the same id each get their own answer. An object under an id
-// no request of the part has, which the sender already failed as the provider's (C5), answers none.
+// (byRequestOrder), so two reads under the same id each get their own answer. That holds for a
+// request the caller sent under id null too: the node answered it under the router's id, and the
+// sender wrote the caller's null back, so an object under null answers a request with id null first
+// (answerByID). An object under an id no request of the part has, which the sender already failed as
+// the provider's (C5), answers none.
 //
-// An object with no id, or a null one, names no request:
+// An object with no id, or a null one no request with id null is left to take, names no request:
 //
 //   - a part of one request went as that request alone, so such an object is the node's answer to it
 //     (decision 2 of the PR: forwarded, not the provider's fault, until Part I is amended);
@@ -508,7 +511,7 @@ func partReplyObjects(body []byte, status int, elements []chainlib.BatchElement)
 	case parsed.IsObject():
 		candidates = []gjson.Result{parsed}
 	}
-	var unnamed []byte // the first JSON-RPC object with no id, or a null one
+	var unnamed []byte // the first JSON-RPC object with no id, or a null one no request took
 	unnamedIsError := false
 	for _, member := range candidates {
 		raw := []byte(member.Raw)
@@ -516,23 +519,31 @@ func partReplyObjects(body []byte, status int, elements []chainlib.BatchElement)
 			continue
 		}
 		id, _, _, found := objectID(member)
-		if !found || id.Type == gjson.Null {
-			if unnamed == nil {
-				unnamed, unnamedIsError = raw, member.Get("error").IsObject()
-			}
+		if found && answerByID(objects, elements, id, raw) {
 			continue
 		}
-		for i, element := range elements {
-			if objects[i] == nil && element.ID != nil && bytes.Equal(bytes.TrimSpace(element.ID), []byte(id.Raw)) {
-				objects[i] = raw
-				break
-			}
+		if (!found || id.Type == gjson.Null) && unnamed == nil {
+			unnamed, unnamedIsError = raw, member.Get("error").IsObject()
 		}
 	}
 	if unnamed != nil && (len(elements) == 1 || unnamedIsError) {
 		fillUnanswered(objects, elements, unnamed)
 	}
 	return objects
+}
+
+// answerByID puts raw, a node's object under id, at the first request of elements not yet answered
+// whose id is id, as the caller wrote it, null included: the sender wrote each request's own id back
+// onto its object (restoreCallerIDs), so the node's answer to a request the caller sent under id null
+// comes back under null. It reports whether a request took it.
+func answerByID(objects [][]byte, elements []chainlib.BatchElement, id gjson.Result, raw []byte) bool {
+	for i, element := range elements {
+		if objects[i] == nil && element.ID != nil && bytes.Equal(bytes.TrimSpace(element.ID), []byte(id.Raw)) {
+			objects[i] = raw
+			return true
+		}
+	}
+	return false
 }
 
 // fillUnanswered puts object, a node's JSON-RPC object that stands for several requests, at each
