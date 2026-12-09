@@ -262,7 +262,10 @@ func bestUpstreamAnswerClass(attempts relayEndAttempts, verdictOf func(*relayEnd
 // chosenUpstreamReply is the upstream's error status the client got: the reply the relay processor
 // picked and handed the listener as is (result.ClientFacing), as an attempt carrying that reply's
 // status and body and the verdict of the attempt that sent it. It is nil when the client got no
-// upstream's error status.
+// upstream's error status, and when no attempt answered with that status: the router's own write
+// replies on REST and GraphQL carry their status in ClientFacing too (a 502 or 504 for a write no
+// copy served, ticket 5256's REST replies; graphQLNotSentWriteStatus), and those are the router's
+// reply, counted by its code below, not an answer no row recognises.
 func chosenUpstreamReply(result *common.RelayResult, attempts relayEndAttempts) *relayEndAttempt {
 	if result == nil || result.ClientFacing == nil || result.ClientFacing.UpstreamStatus < 400 {
 		return nil
@@ -278,11 +281,10 @@ func chosenUpstreamReply(result *common.RelayResult, attempts relayEndAttempts) 
 			sender = attempt
 		}
 	}
-	chosen := &relayEndAttempt{transport: true, statusCode: reply.UpstreamStatus, statusBody: reply.UpstreamBody}
-	if sender != nil {
-		chosen.routerError = sender.routerError
+	if sender == nil {
+		return nil
 	}
-	return chosen
+	return &relayEndAttempt{transport: true, statusCode: reply.UpstreamStatus, statusBody: reply.UpstreamBody, routerError: sender.routerError}
 }
 
 // upstreamAnswerVerdict is the verdict an upstream's error status, attempt, is counted by. On
