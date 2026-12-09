@@ -3587,7 +3587,7 @@
       "category": "external",
       "sub_category": "none",
       "retryable": true,
-      "description": "Bad gateway (HTTP 502 from provider)"
+      "description": "Bad gateway (HTTP 502 from provider, or a REST read's 2xx that is not JSON on a chain that declares plain_text)"
     },
     {
       "code": 2016,
@@ -3627,7 +3627,7 @@
       "category": "external",
       "sub_category": "node_capability",
       "retryable": true,
-      "description": "Node answered an error the router has no row for (GraphQL, a Tron servlet error); another provider may serve it"
+      "description": "Node answered an error the router has no row for (GraphQL, a REST read, a Tron servlet error); another provider may serve it"
     },
     {
       "code": 2021,
@@ -3635,7 +3635,7 @@
       "category": "external",
       "sub_category": "none",
       "retryable": true,
-      "description": "Endpoint url does not serve this interface (HTTP 404/405 or a redirect on GraphQL's one url)"
+      "description": "Endpoint url does not serve this interface (HTTP 404/405 or a redirect on GraphQL's one url, a REST redirect the router does not follow)"
     },
     {
       "code": 2022,
