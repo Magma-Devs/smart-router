@@ -13,8 +13,9 @@ import (
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 )
 
-// lavaSpecsMainDir holds lava-specs main's solana.json as of lava-specs 966e7f6, unchanged: SOLANA
-// and the two chains that import it in the same file, SOLANAT and SOLANAD.
+// lavaSpecsMainDir holds lava-specs main's solana.json, near.json, starknet.json and btc.json as of
+// lava-specs 966e7f6, unchanged: each chain with the chains that import it in the same file (SOLANAT
+// and SOLANAD; NEART; STRKS; BTCT, BTCT4 and BTCS).
 const lavaSpecsMainDir = "testdata/lava-specs-main"
 
 // missingLongTermRowIDs are lava-specs main's two rows naming CHAIN_SOLANA_MISSING_LONG_TERM, Solana's
@@ -132,6 +133,52 @@ func TestStaticSpecLoadKeepsNEARAndStarknetSectionsWhoseRowsPredateTheRuling(t *
 				require.False(t, common.IsNotFoundRow(verdict), "row %s is no longer read as a not-found row", row.ID)
 			}
 			require.Len(t, seen, len(pendingNotFoundRowIDs[owner]), "every pending row is in the section: %v", seen)
+		})
+	}
+}
+
+// bitcoinOtherMinus5RowID is lava-specs main's row naming CHAIN_BITCOIN_INVALID_ADDRESS_OR_KEY,
+// bitcoind's other -5 (lava-specs 966e7f6, btc.json, unchanged). It gives C3 not_found, written while
+// the router declared that.
+const bitcoinOtherMinus5RowID = "bitcoin.invalid_address_or_key"
+
+// MAG-5279 keeps bitcoind's other -5 failing over, C3 pruned and not a not-found row, until the
+// product question on it is answered, and lava-specs main's row still gives C3 not_found until the
+// lava-specs change that follows the router. Booting on lava-specs main's real BTC spec keeps the
+// section for BTC and for the three chains that import it: no fallback, and the row resolves to the
+// router's own verdict, which is not a not-found row. Without the entry in
+// common.RowClassesPendingInLavaSpecs the row fails §4.1, BTC falls back on rule_violation and its
+// importers on dependency_invalid.
+func TestStaticSpecLoadKeepsBitcoinSectionWhoseOtherMinus5RowPredatesTheChange(t *testing.T) {
+	for _, chainID := range []string{"BTC", "BTCT", "BTCT4", "BTCS"} {
+		t.Run(chainID, func(t *testing.T) {
+			inner, err := chainlib.NewChainParser(spectypes.APIInterfaceJsonRPC)
+			require.NoError(t, err)
+			parser := &recordingParser{ChainParser: inner}
+			report, err := Load(context.Background(), parser, []string{lavaSpecsMainDir},
+				routersession.RPCEndpoint{ChainID: chainID, ApiInterface: spectypes.APIInterfaceJsonRPC}, "", "")
+			require.NoError(t, err)
+			require.Len(t, parser.set, 1)
+			spec := parser.set[0]
+
+			require.False(t, report.Policy.Fallback(), "the section is kept: reason %q, findings %v", report.Policy.Reason, report.Policy.Findings)
+			require.False(t, spec.Errors.Refused())
+
+			policy := common.NewChainErrorPolicy(chainID, spec.Errors, false)
+			require.NotNil(t, policy)
+			found := false
+			for _, row := range spec.Errors.Rows {
+				if row.ID != bitcoinOtherMinus5RowID {
+					continue
+				}
+				found = true
+				require.Equal(t, spectypes.ErrorClassC3, row.Class)
+				require.Equal(t, spectypes.ErrorReasonNotFound, row.Reason, "lava-specs main's row still gives not_found")
+				verdict := policy.VerdictOf(row)
+				require.Same(t, common.RouterErrorChainBitcoinInvalidAddressOrKey, verdict, "a row naming a registered verdict resolves to the router's own")
+				require.False(t, common.IsNotFoundRow(verdict), "bitcoind's other -5 is not read as a not-found row")
+			}
+			require.True(t, found, "the row is in the section")
 		})
 	}
 }

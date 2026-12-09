@@ -21,7 +21,7 @@ func TestResultsSummary_NotFoundRows(t *testing.T) {
 		starknetTxNotFound = `{"jsonrpc":"2.0","error":{"code":29,"message":"Transaction hash not found"},"id":"rf"}`
 		starknetBlock      = `{"jsonrpc":"2.0","error":{"code":24,"message":"Block not found"},"id":"rf"}`
 		// gettxoutproof's -5 for a transaction no block holds yet (bitcoind v28.1 src/rpc/txoutproof.cpp:89),
-		// which no narrower Bitcoin row reads.
+		// which no narrower Bitcoin row reads: a node without -txindex, which another may answer.
 		bitcoindOtherMinus5 = `{"jsonrpc":"2.0","error":{"code":-5,"message":"Transaction not yet in block"},"id":"rf"}`
 		evmBlockNotFound    = `{"jsonrpc":"2.0","error":{"code":-32000,"message":"block not found"},"id":"rf"}`
 	)
@@ -35,10 +35,10 @@ func TestResultsSummary_NotFoundRows(t *testing.T) {
 		want      int
 	}{
 		{"Solana -32009", "SOLANA", getRawTransaction, Stateless, solanaLongTerm, solanaLongTerm, 2},
-		{"bitcoind's other -5 inside a 200, a transaction not yet in a block", "BTC", getRawTransaction, Stateless, bitcoindOtherMinus5, bitcoindOtherMinus5, 2},
 
 		{"Solana -32007 is pruned, not not-found", "SOLANA", getRawTransaction, Stateless, solanaLedgerJump, solanaLedgerJump, 0},
 		{"Starknet transaction hash and block not found are behind, not not-found", "STRK", getRawTransaction, Stateless, starknetTxNotFound, starknetBlock, 0},
+		{"bitcoind's other -5 is pruned, not not-found", "BTC", getRawTransaction, Stateless, bitcoindOtherMinus5, bitcoindOtherMinus5, 0},
 		{"the router's own block not found is not", "ETH1", getRawTransaction, Stateless, evmBlockNotFound, evmBlockNotFound, 0},
 		{"a write's is not", "SOLANA", sendRawTransaction, Stateful, solanaLongTerm, solanaLongTerm, 0},
 		{"a write's is not, whatever its selection", "STRK", sendRawTransaction, Stateless, starknetTxNotFound, starknetTxNotFound, 0},

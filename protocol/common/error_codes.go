@@ -925,11 +925,19 @@ var (
 	// and the endpoint is not blamed. Its Description must not hold a phrase a caller's-mistake text
 	// row matches ("invalid address"): ShouldRetryError re-reads a wrapped error's text, which
 	// carries the Description, and would end the relay.
+	//
+	// It is C3 pruned, not a not-found row (MAG-5279), so it keeps failing over up to the error
+	// limit: what this node does not hold, another may. gettxoutproof's "Transaction not yet in
+	// block" comes from a node without -txindex (bitcoind v28.1 src/rpc/txoutproof.cpp:26-29), which
+	// a node with the index answers, and getblock's "block height not in best chain" from a node
+	// that has not reached the height. pruned is the reason for data this node does not keep, as the
+	// -txindex rows above read NODE_DATA_NOT_HELD; behind would claim a sync height the code alone
+	// cannot tell. Whether it should be a not-found row is an open product question.
 	RouterErrorChainBitcoinInvalidAddressOrKey = registerError(&RouterError{
 		Code: 3346, Name: "CHAIN_BITCOIN_INVALID_ADDRESS_OR_KEY", Category: CategoryExternal,
 		SubCategory: SubCategoryDataScope,
 		Description: "A key, address or object this node rejects or does not hold (RPC_INVALID_ADDRESS_OR_KEY, Bitcoin -5); another provider may answer", Retryable: true,
-		Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonNotFound,
+		Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonPruned,
 		WriteAnswerForwarded: true,
 	})
 	// CHAIN_BITCOIN_DESERIALIZATION_ERROR: RPC_DESERIALIZATION_ERROR (-22), raw data the request

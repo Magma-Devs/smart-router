@@ -30,13 +30,22 @@ const (
 	solanaSlotLedgerJump = `{"jsonrpc":"2.0","error":{"code":-32007,"message":"Slot 397535724 was skipped, or missing due to ledger jump to recent snapshot"},"id":7}`
 	solanaBlock          = `{"jsonrpc":"2.0","result":{"blockHeight":1,"blockTime":1,"blockhash":"x","parentSlot":397535723,"previousBlockhash":"y","transactions":[]},"id":7}`
 
-	// bitcoind's other -5, a not-found no narrower Bitcoin row reads: gettxoutproof's for a transaction
-	// no block holds yet (bitcoind v28.1 src/rpc/txoutproof.cpp:89), under the 500 bitcoind answers a
-	// JSON-RPC 1.0 request with, and inside the 200 it answers a JSON-RPC 2.0 request with.
+	// bitcoind's other -5, an RPC_INVALID_ADDRESS_OR_KEY no narrower Bitcoin row reads: gettxoutproof's
+	// for a transaction no block holds (bitcoind v28.1 src/rpc/txoutproof.cpp:89), which a node with
+	// no transaction index raises and one with it answers (txoutproof.cpp:26-29), under the 500
+	// bitcoind answers a JSON-RPC 1.0 request with, and inside the 200 it answers a JSON-RPC 2.0
+	// request with. A proof is that node's answer.
 	bitcoindGetTxOutProof10   = `{"jsonrpc":"1.0","id":"rf","method":"gettxoutproof","params":[["4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b"]]}`
 	bitcoindGetTxOutProof20   = `{"jsonrpc":"2.0","id":"rf","method":"gettxoutproof","params":[["4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b"]]}`
 	bitcoindTxNotYetInBlock   = `{"result":null,"error":{"code":-5,"message":"Transaction not yet in block"},"id":"rf"}`
 	bitcoindTxNotYetInBlockV2 = `{"jsonrpc":"2.0","error":{"code":-5,"message":"Transaction not yet in block"},"id":"rf"}`
+	bitcoindTxOutProof        = `{"jsonrpc":"2.0","result":"0100000000000000","id":"rf"}`
+
+	// getblock's -5 from a node that has not reached the block's height, and the block from one that
+	// has: the shape production shows for this verdict, served by the next provider.
+	bitcoindGetBlockByHash       = `{"jsonrpc":"2.0","id":"b","method":"getblock","params":["00000000000000000001f8a35d3f1c1e5bd1b3d5c8b0d6b4c9e2c5e9c2f1a0b0",1]}`
+	bitcoindHeightNotInBestChain = `{"jsonrpc":"2.0","error":{"code":-5,"message":"block height not in best chain"},"id":"b"}`
+	bitcoindBlockByHash          = `{"jsonrpc":"2.0","result":{"hash":"00000000000000000001f8a35d3f1c1e5bd1b3d5c8b0d6b4c9e2c5e9c2f1a0b0","height":3657358},"id":"b"}`
 )
 
 // Ticket test 1: every provider answers Solana's -32009, a not-found row. Exactly two providers are
@@ -94,14 +103,42 @@ func TestNotFoundRow_SolanaLedgerJumpStillAsksEveryProvider(t *testing.T) {
 	require.Equal(t, int64(3), hits.Load(), "every provider is asked")
 }
 
-// bitcoind's other -5, an RPC_INVALID_ADDRESS_OR_KEY no narrower Bitcoin row reads, is a not-found row
-// (CHAIN_BITCOIN_INVALID_ADDRESS_OR_KEY). bitcoind answers a JSON-RPC 1.0 request's error with HTTP 500
-// and a JSON-RPC 2.0 request's inside a 200, and the body's code decides whatever the status (rulebook
-// Part I section 1, "Which decides the class"). Either way one more provider is asked, then the
+// A not-found row is read by the body's code whatever the HTTP status (rulebook Part I section 1,
+// "Which decides the class"): Solana's -32009 under a 500 is asked of one more provider, then the
 // client, through the real listener, gets the node's reply with router-identified-node-error: true,
-// which the client contract puts "also on a forwarded not-found row". Before, the one inside a 500
-// went to every provider and reached the client with no node-error header.
-func TestNotFoundRow_BitcoindOtherMinus5IsOneInsideA500Too(t *testing.T) {
+// which the client contract puts "also on a forwarded not-found row".
+func TestNotFoundRow_SolanaMinus32009IsOneInsideA500Too(t *testing.T) {
+	rand.InitRandomSeed()
+	benchAfter(t, 1) // one strike would disable an endpoint
+	hits := &atomic.Int64{}
+	upstream := func() string {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(solanaSlotLongTerm))
+		}))
+		t.Cleanup(server.Close)
+		return server.URL
+	}
+	send, _ := startFailedReplyRouterWithEndpoints(t, failedReplyInterface{
+		name: "Solana -32009 inside a 500", chainID: "SOLANA", apiInterface: spectypes.APIInterfaceJsonRPC, parser: lavaSpecWriteParser("SOLANA", spectypes.APIInterfaceJsonRPC),
+		method: http.MethodPost, path: "/", body: solanaGetBlock, jsonRpcShape: true,
+	}, upstream(), upstream(), upstream())
+
+	read := send()
+
+	require.Equal(t, int64(2), hits.Load(), "one more provider is asked, not a third")
+	require.Equal(t, http.StatusInternalServerError, read.status, "the client gets the node's status")
+	require.Equal(t, int64(-32009), gjson.Get(read.body, "error.code").Int(), "and its reply: %s", read.body)
+	require.Equal(t, "true", read.nodeError, "a forwarded not-found row carries the node-error header")
+}
+
+// bitcoind's other -5 (CHAIN_BITCOIN_INVALID_ADDRESS_OR_KEY) is not a not-found row: it keeps failing
+// over up to the error limit, as on main, until the product question on it is answered (MAG-5279).
+// bitcoind answers a JSON-RPC 1.0 request's error with HTTP 500 and a JSON-RPC 2.0 request's inside a
+// 200; either way every provider is asked, and when none has it the client gets the node's -5.
+func TestBitcoindOtherMinus5_KeepsFailingOverInsideA500Too(t *testing.T) {
 	rand.InitRandomSeed()
 	for _, tc := range []struct {
 		name    string
@@ -131,14 +168,50 @@ func TestNotFoundRow_BitcoindOtherMinus5IsOneInsideA500Too(t *testing.T) {
 
 			read := send()
 
-			require.Equal(t, int64(2), hits.Load(), "one more provider is asked, not a third")
-			require.Equal(t, tc.reply.status, read.status, "the client gets the node's status")
-			require.Equal(t, int64(-5), gjson.Get(read.body, "error.code").Int(), "and its reply: %s", read.body)
+			require.Equal(t, int64(3), hits.Load(), "every provider is asked")
+			require.Equal(t, int64(-5), gjson.Get(read.body, "error.code").Int(), "the client gets the node's reply: %s", read.body)
 			require.Equal(t, "Transaction not yet in block", gjson.Get(read.body, "error.message").String())
-			require.Equal(t, "true", read.nodeError, "a forwarded not-found row carries the node-error header")
 		})
 	}
-	require.True(t, common.IsNotFoundRow(common.RouterErrorChainBitcoinInvalidAddressOrKey))
+	require.False(t, common.IsNotFoundRow(common.RouterErrorChainBitcoinInvalidAddressOrKey))
+}
+
+// The two shapes of bitcoind's other -5 that another provider answers. Two providers lack the data
+// and the third has it: the third is asked and its answer reaches the client. As a not-found row the
+// read stopped after two providers and the client got the -5.
+func TestBitcoindOtherMinus5_AProviderThatHoldsTheDataIsReached(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		request string
+		lacks   string
+		answer  string
+	}{
+		// gettxoutproof on nodes without -txindex, then one with it (bitcoind v28.1
+		// src/rpc/txoutproof.cpp:26-29, :89).
+		{"a node with a transaction index", bitcoindGetTxOutProof20, bitcoindTxNotYetInBlockV2, bitcoindTxOutProof},
+		// getblock on nodes that have not reached the height, then one that has.
+		{"a node that has reached the height", bitcoindGetBlockByHash, bitcoindHeightNotInBestChain, bitcoindBlockByHash},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rand.InitRandomSeed()
+			benchAfter(t, 1)
+			spy := newScoringSpy("BTC")
+			server, hits, endpoints := threeProviderRouter(t, "BTC", spy, func(request int64) upstreamReply {
+				if request <= 2 {
+					return upstreamReply{http.StatusOK, tc.lacks}
+				}
+				return upstreamReply{http.StatusOK, tc.answer}
+			})
+
+			result, _, err := sendThroughRouter(t, server, "BTC", tc.request)
+
+			require.Equal(t, int64(3), hits.Load(), "the provider that holds the data is asked")
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.JSONEq(t, tc.answer, string(result.GetReply().GetData()), "its answer reaches the client")
+			requireNoProviderBlamed(t, spy, endpoints)
+		})
+	}
 }
 
 // testdataSpecRouter serves chainID over JSON-RPC from providers providers, its spec read from

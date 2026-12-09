@@ -25,6 +25,8 @@ func TestIsNotFoundAnswer_BitcoindMinus5NotFoundRowsOnly(t *testing.T) {
 		// The other -5 and -8 rows keep failing over up to the error limit.
 		{"-5 no transaction index", ChainFamilyBitcoin, -5, "No such mempool transaction. Use -txindex or provide a block hash to enable blockchain transaction queries. Use gettransaction for wallet transactions.", false},
 		{"-5 a key or descriptor", ChainFamilyBitcoin, -5, "Unknown filtertype", false},
+		{"-5 a transaction no block holds on this node (no -txindex)", ChainFamilyBitcoin, -5, "Transaction not yet in block", false},
+		{"-5 a height this node has not reached", ChainFamilyBitcoin, -5, "block height not in best chain", false},
 		{"-5 invalid address", ChainFamilyBitcoin, -5, "Invalid address", false},
 		{"-8 height past this node's tip, the behind row", ChainFamilyBitcoin, -8, "Block height out of range", false},
 		{"-8 target height after the tip", ChainFamilyBitcoin, -8, "Target block height 900000 after current tip 870000", false},

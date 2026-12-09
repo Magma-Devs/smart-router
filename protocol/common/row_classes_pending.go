@@ -45,6 +45,16 @@ var RowClassesPendingInLavaSpecs = map[string]RowClassPending{
 	"CHAIN_NEAR_UNKNOWN_CHUNK":         nearAndStarknetRowsPending,
 	"CHAIN_STARKNET_BLOCK_NOT_FOUND":   nearAndStarknetRowsPending,
 	"CHAIN_STARKNET_TX_HASH_NOT_FOUND": nearAndStarknetRowsPending,
+	// MAG-5279: bitcoind's other -5 keeps failing over until the product question on it is answered,
+	// so it is C3 pruned and not a not-found row. lava-specs main's bitcoin.invalid_address_or_key row
+	// still gives not_found until the same lava-specs change moves it, after the router.
+	"CHAIN_BITCOIN_INVALID_ADDRESS_OR_KEY": {
+		Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonNotFound,
+		Change: "MAG-5279 declares bitcoind's other -5 (CHAIN_BITCOIN_INVALID_ADDRESS_OR_KEY) C3 pruned, so it keeps failing over, " +
+			"and a lava-specs change gives bitcoin.invalid_address_or_key that reason; " +
+			"with the entry, delete protocol/staticspec/row_class_pending_boot_test.go's Bitcoin test and " +
+			"protocol/staticspec/testdata/lava-specs-main/btc.json, which boot that row from before the change",
+	},
 }
 
 // nearAndStarknetRowsPending is the entry of NEAR's two rows and Starknet's two, moved from not_found

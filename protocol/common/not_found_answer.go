@@ -30,11 +30,12 @@ func IsNotFoundAnswer(family ChainFamily, code int, verdict *RouterError) bool {
 
 // IsNotFoundRow reports whether verdict is a not-found row (rulebook Part I R-F, Part IV section
 // 3.4; MAG-5279): class C3 with reason not_found, as a chain's spec row or the registry declares it
-// (Solana's -32009, bitcoind's other -5). Every provider gives the same answer for a record that is
-// not there, so the router asks one more provider and then gives the client the node's reply. A C3 of
-// any other reason (behind, pruned, method_off, limit, version) is a provider that cannot serve the
-// request, which another may: NEAR's UNKNOWN_BLOCK and UNKNOWN_CHUNK are pruned rows and Starknet's
-// codes 24 and 29 behind rows (R&D ruling 12-09).
+// (Solana's -32009). Every provider gives the same answer for a record that is not there, so the
+// router asks one more provider and then gives the client the node's reply. A C3 of any other reason
+// (behind, pruned, method_off, limit, version) is a provider that cannot serve the request, which
+// another may: NEAR's UNKNOWN_BLOCK and UNKNOWN_CHUNK are pruned rows and Starknet's codes 24 and 29
+// behind rows (R&D ruling 12-09), and bitcoind's other -5 is a pruned row until the product question
+// on it is answered.
 //
 // The router's own CHAIN_BLOCK_NOT_FOUND, CHAIN_TX_NOT_FOUND, CHAIN_RECEIPT_NOT_FOUND and
 // NODE_DATA_NOT_HELD declare no reason: their rows also read a node that is behind ("height must be

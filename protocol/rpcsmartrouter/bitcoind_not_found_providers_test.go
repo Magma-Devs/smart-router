@@ -295,11 +295,9 @@ func TestBitcoindNotFound_AWriteIsNotAnsweredWithIt(t *testing.T) {
 	require.Equal(t, http.StatusInternalServerError, result.GetClientFacing().UpstreamStatus)
 }
 
-// Every other -5 and -8 reply that is not a not-found row keeps #748's handling: asked of every
-// provider up to the error limit, nothing held against any, and the relay ends as a failure with the
-// node's reply forwarded. That includes the -8 height past the tip, which is the behind row and not
-// a not-found. The -5 no narrower row reads (CHAIN_BITCOIN_INVALID_ADDRESS_OR_KEY) is a not-found row
-// (MAG-5279, TestNotFoundRow_BitcoindOtherMinus5IsOneInsideA500Too).
+// Every other -5 and -8 reply keeps #748's handling: asked of every provider up to the error limit,
+// nothing held against any, and the relay ends as a failure with the node's reply forwarded. That
+// includes the -8 height past the tip, which is the behind row and not a not-found.
 func TestBitcoindOtherMinus5AndMinus8_StillAskEveryProvider(t *testing.T) {
 	rand.InitRandomSeed()
 	for _, tc := range []struct {
@@ -308,6 +306,7 @@ func TestBitcoindOtherMinus5AndMinus8_StillAskEveryProvider(t *testing.T) {
 		body    string
 	}{
 		{"-5 no transaction index", bitcoindGetRawTransaction, bitcoindNoTxIndex},
+		{"-5 a key or descriptor", bitcoindGetRawTransaction, bitcoindUnknownFilterType},
 		{"-8 height past the tip", bitcoindGetBlockHashNegated, bitcoindHeightOutOfRange},
 		{"-8 a parameter", bitcoindGetRawTransaction, bitcoindInvalidParameter},
 		{"-8 block not found (Zebra)", bitcoindGetBlock, zebraMinus8BlockNotFound},

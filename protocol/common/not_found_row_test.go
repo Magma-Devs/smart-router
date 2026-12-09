@@ -18,7 +18,6 @@ func TestIsNotFoundRow(t *testing.T) {
 		want    bool
 	}{
 		{"Solana -32009", RouterErrorChainSolanaMissingLongTerm, true},
-		{"bitcoind's other -5", RouterErrorChainBitcoinInvalidAddressOrKey, true},
 		{"a chain's own not-found row", chainOwnVerdict("CHAIN_X_NOT_THERE", spectypes.ErrorClassC3, spectypes.ErrorReasonNotFound), true},
 
 		{"Solana -32007, pruned", RouterErrorChainSolanaLedgerJump, false},
@@ -29,6 +28,8 @@ func TestIsNotFoundRow(t *testing.T) {
 		{"NEAR UNKNOWN_CHUNK, pruned", RouterErrorChainNEARUnknownChunk, false},
 		{"Solana -32014, behind", RouterErrorChainSolanaBlockStatusUnavailable, false},
 		{"bitcoind -8, method_off", RouterErrorChainBitcoinInvalidParameter, false},
+		// MAG-5279: kept failing over until the product question on it is answered.
+		{"bitcoind's other -5, pruned", RouterErrorChainBitcoinInvalidAddressOrKey, false},
 		{"a chain's own behind row", chainOwnVerdict("CHAIN_X_BEHIND", spectypes.ErrorClassC3, spectypes.ErrorReasonBehind), false},
 		{"the router's own block not found: also a height past the tip", RouterErrorChainBlockNotFound, false},
 		{"the router's own transaction not found", RouterErrorChainTxNotFound, false},

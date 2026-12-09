@@ -15,7 +15,7 @@ import (
 // read's failure on a JSON-RPC 5xx whose body is a not-found the not-found rule treats as the answer
 // (rulebook R-F), and nil for anything else: one of bitcoind's -5 transaction and block not-founds
 // (common.IsNotFoundAnswer, MAG-4448), or a not-found row (common.IsNotFoundRow, MAG-5279), such as
-// bitcoind's other -5. A well-formed JSON-RPC error is read by its code and message whatever the
+// Solana's -32009. A well-formed JSON-RPC error is read by its code and message whatever the
 // HTTP status (rulebook Part I section 1, "Which decides the class"), and bitcoind answers every
 // error to a JSON-RPC 1.0 request with HTTP 500; the same reply inside a 200 (bitcoind 28 and later,
 // to a JSON-RPC 2.0 request) already reaches the processor as the node's reply. A body with no
