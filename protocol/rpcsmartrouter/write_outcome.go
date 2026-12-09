@@ -734,7 +734,7 @@ func readInBatchReply(verdict writeVerdict, cause error, dispatched int) (chainl
 // appendHeadersToRelayResult knows no upstream answered.
 func (rpcss *RPCSmartRouterServer) writeOutcomeReply(ctx context.Context, protocolMessage chainlib.ProtocolMessage, base *common.RelayResult, verdict writeVerdict, cause error, dispatched int) (reply *common.RelayResult, txHash string) {
 	guid := requestGUID(ctx)
-	txHash = rpcss.writeTxHash(protocolMessage)
+	txHash = rpcss.writeTxHash(protocolMessage, nil) // the router's own reply names no hash
 	if isRESTWrite(protocolMessage) {
 		status, body := restWriteOutcomeReply(verdict, cause, dispatched, txHash, guid)
 		return clientFacingWriteReply(base, status, body), txHash
@@ -914,16 +914,29 @@ var evmRawTxMethods = map[string]struct{}{
 //
 //   - EVM, evmRawTxMethods: keccak-256 of the raw transaction, 0x-hex, as the node reports it, and
 //     none for a ZKsync EIP-712 transaction, whose hash is not that (zkSyncEIP712TxType);
-//   - Solana, sendTransaction: the transaction's first signature, in base58.
+//   - Solana, sendTransaction: the transaction's first signature, in base58;
+//   - a REST submit: the hash reply names, when the client gets a node's reply that names one (a
+//     rejected write's best-ranked reply: java-tron's txid, Horizon's hash, a Cosmos txhash), and
+//     otherwise its chain's formula for the submit's path (restSubmitTxHash, MAG-5257), as relay_end
+//     names it.
 //
-// Every other chain has no formula here yet, and its reply carries the no-hash sentence.
-func (rpcss *RPCSmartRouterServer) writeTxHash(protocolMessage chainlib.ProtocolMessage) string {
+// reply is the node's reply the client gets, nil when the router makes the reply itself (an unknown
+// or not-sent write). Only a REST submit reads it. Every other chain has no formula here yet, and its
+// reply carries the no-hash sentence.
+func (rpcss *RPCSmartRouterServer) writeTxHash(protocolMessage chainlib.ProtocolMessage, reply []byte) string {
 	if protocolMessage.IsBatch() {
 		return ""
 	}
 	api := protocolMessage.GetApi()
 	if api == nil {
 		return ""
+	}
+	if collection := protocolMessage.GetApiCollection(); collection != nil && collection.CollectionData.ApiInterface == spectypes.APIInterfaceRest {
+		var chainID string
+		if rpcss.listenEndpoint != nil {
+			chainID = rpcss.listenEndpoint.ChainID
+		}
+		return restSubmitTxHash(chainID, protocolMessage, reply)
 	}
 	_, evmRawTx := evmRawTxMethods[api.Name]
 	switch {

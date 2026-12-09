@@ -135,11 +135,17 @@ type verificationDebugCheck struct {
 // verificationDebugRetry is one check of a provider on the retry schedule: the spec
 // verification's name and the add-on and extension its value covers, or wholePass for a
 // failure no single check owns (a url that could not be dialed), which re-runs them all.
+// FailedAs is the name its failure was charged to when it is not the check's own
+// (chainlib.ProviderAdmission.FailedAs): latest-block, for a check that measures from the
+// node's head when the head read failed (MAG-5729). The gauge's check label and the logs
+// give that name when this failure is the one they publish; a url refused first under an
+// earlier check is published under that one.
 type verificationDebugRetry struct {
 	Check        string    `json:"check,omitempty"`
 	Addon        string    `json:"addon,omitempty"`
 	Extension    string    `json:"extension,omitempty"`
 	WholePass    bool      `json:"wholePass,omitempty"`
+	FailedAs     string    `json:"failedAs,omitempty"`
 	Attempts     int       `json:"attempts"`
 	PendingSince time.Time `json:"pendingSince"`
 	NextRetryAt  time.Time `json:"nextRetryAt"`
@@ -173,6 +179,19 @@ type verificationDebugDark struct {
 	Passes         int        `json:"passes"`
 	PassInProgress bool       `json:"passInProgress"`
 	NextPassAt     *time.Time `json:"nextPassAt,omitempty"`
+}
+
+// keptVerdicts is the pass a provider's retry keeps its other verdicts from: the one that
+// refused it, out of the pairing or serving under the demote grace (lastPass), else the
+// admission it serves on. Callers hold RPCSmartRouter.mu.
+func (inputs *chainReverifyInputs) keptVerdicts(tier reverifyTier, p *routersession.RPCStaticProviderEndpoint) chainlib.ProviderAdmission {
+	if pass, ok := inputs.lastPass[retryKey(tier, p.Name)]; ok {
+		return pass
+	}
+	if inputs.admissionFor != nil {
+		return inputs.admissionFor(p)
+	}
+	return chainlib.ProviderAdmission{}
 }
 
 // verificationDebugState is GET /debug/verification (MAG-3950): per chain, what each
@@ -231,9 +250,11 @@ func (rpsr *RPCSmartRouter) verificationDebugState() map[string]any {
 					}
 					return strings.Compare(a.check.Name+"\x00"+a.check.Addon+"\x00"+a.check.Extension, b.check.Name+"\x00"+b.check.Addon+"\x00"+b.check.Extension)
 				})
+				verdicts := inputs.keptVerdicts(tier.tier, p)
 				for _, entry := range entries {
 					row.Retries = append(row.Retries, verificationDebugRetry{
 						Check: entry.check.Name, Addon: entry.check.Addon, Extension: entry.check.Extension, WholePass: entry.check.WholePass(),
+						FailedAs: verdicts.FailedAs(entry.check),
 						Attempts: entry.attempts, PendingSince: entry.since, NextRetryAt: entry.due,
 					})
 				}

@@ -40,6 +40,10 @@ func RecordsFromReply(policy *spectypes.ErrorsSection, apiInterface, method stri
 			InSuccess: kind == common.ReplyAnswer && common.IsSuccessStatus(status),
 		}}
 	case spectypes.APIInterfaceRest:
+		// plainText is false whatever the chain's plain_text says, and reads nothing wrong: records are
+		// built only for a reply its checker already found to be an error (RestMessage.CheckResponseError),
+		// and a 2xx that is not JSON is one only where the list does not name the method
+		// (IsNotTheNodesAnswer, MAG-5254). A listed method's plain-text 2xx never gets here.
 		kind, records := common.ReadRESTReply(policyShapes(policy), method, false, status, body)
 		if kind == common.ReplyWellFormedError {
 			return records

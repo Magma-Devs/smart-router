@@ -4299,7 +4299,8 @@ func freshenTier(
 // every second of delay is downtime: the whole failed list is retried from
 // retryDarkBaseInterval, backing off to retryMaxInterval, which keeps recovery
 // near-immediate for the common case (a brief all-down window at boot) without pinning
-// a chain to a 2s poll forever. Package-level vars, not consts, so tests can shorten them.
+// a chain to a 2s poll forever. Package-level vars, not consts, so tests can shorten them;
+// a chain's retry schedule reads them once, when the schedule is made (retryIntervals).
 var (
 	retryDarkBaseInterval = 2 * time.Second
 	retryMaxInterval      = 3 * time.Minute // same as SpecValidator's disabled-chain interval
@@ -4701,6 +4702,7 @@ func (batch failedTierProbes) applyLocked(inputs *chainReverifyInputs, rpcEndpoi
 			}
 			inputs.countRefusals(tier, provider, result.admission)
 			delete(inputs.lastPass, retryKey(tier, provider.Name))
+			delete(inputs.configOnlyRefused, retryKey(tier, provider.Name))
 			// One back with something still failing, a url still refused, stays on the
 			// schedule for what still fails.
 			inputs.retries.reconcile(tier, provider.Name, result.ran, inputs.retriesOf(provider, result.admission, nil),

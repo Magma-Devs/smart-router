@@ -303,6 +303,166 @@ type HTTPRequestParams struct {
 	Body        []byte                  // Request body (nil for GET)
 	Headers     []pairingtypes.Metadata // Preserves delete semantics (empty value = delete)
 	ContentType string                  // Content-Type (only for requests with body)
+	// Redirects is which redirects the request follows (CheckRedirect): Go's default for the zero
+	// value; the REST sender and poller set their own (MAG-5254).
+	Redirects RedirectPolicy
+}
+
+// RedirectPolicy is which redirects a request follows (HTTPRequestParams.Redirects, CheckRedirect).
+// A redirect a request does not follow is its reply. A REST request's is RESTRedirects', on a relay and
+// on a check alike (chainlib's REST proxy sends the checks), so a url the relays cannot use fails its
+// checks too.
+type RedirectPolicy int
+
+const (
+	// RedirectsFollowed follows redirects anywhere, up to Go's own limit (ten requests in all), which
+	// JSON-RPC, Tendermint RPC and GraphQL keep.
+	RedirectsFollowed RedirectPolicy = iota
+	// RedirectsSameSite is a REST read's, a REST check's and the REST poller's (rulebook Part V row 11,
+	// MAG-5254; Avi, 2026-12-06: a read follows a redirect to the url's own site only).
+	// It follows up to maxSameSiteRedirects hops, each to the configured url's own host or a subdomain
+	// of it (the hostname, the port ignored), http to https allowed and never https to http, and each
+	// hop carries the url's auth-query as the first request did. A chain's gateway can answer a read by
+	// redirecting to a subdomain of its own (Arweave serves each transaction's data from a subdomain),
+	// and only the site the operator configured may answer for it: a redirect anywhere else, the url's
+	// headers with it, is not followed. A GET or HEAD follows any such redirect. A read of another
+	// method (Tron's HTTP API reads by POST) follows a 307 or 308 only, which Go sends again with its
+	// method and body; a 301, 302 or 303 would turn it into a GET without its body, another request
+	// than the one the client sent (followsRedirect).
+	RedirectsSameSite
+	// RedirectsSameSiteResend is a REST write's and broadcast's (RESTRedirects; Avi, 2026-12-08). It
+	// follows a redirect as RedirectsSameSite does, to the url's own site only, but a 307 or 308 only,
+	// whatever the request's method: Go sends that hop again with the same method and body, and the
+	// server that answered it did not take the request, so the transaction is delivered once. A 301,
+	// 302 or 303 would turn the write into a GET without its body, and a redirect off the url's own
+	// site would send the signed transaction somewhere the operator did not configure: neither is
+	// followed (followsRedirect).
+	RedirectsSameSiteResend
+)
+
+// ErrRedirectNotFollowed is the cause of an attempt the REST sender ends on a redirect its policy
+// did not follow (MAG-5254): the request got no answer. Its text is the sentence of the router's own
+// 502 and names no provider and nothing the redirect pointed to.
+var ErrRedirectNotFollowed = errors.New("the url answered with a redirect, which the router does not follow")
+
+// RESTRedirects is the RedirectPolicy of a REST request, by whether it is a read (RestMessage.IsRead):
+// RedirectsSameSite for a read, RedirectsSameSiteResend for a write or a broadcast. The relay sender
+// and chainlib's REST proxy, which sends the checks, both take it from here.
+func RESTRedirects(isRead bool) RedirectPolicy {
+	if isRead {
+		return RedirectsSameSite
+	}
+	return RedirectsSameSiteResend
+}
+
+// WithRedirectPolicy returns ctx carrying the redirect policy CheckRedirect applies to a request sent
+// with it, and the url's auth-query (common.AuthConfig.AuthQuery), which a followed same-site hop
+// carries as the first request did.
+func WithRedirectPolicy(ctx context.Context, policy RedirectPolicy, authQuery string) context.Context {
+	return context.WithValue(ctx, redirectPolicyKey{}, redirectRule{policy: policy, authQuery: authQuery})
+}
+
+// RedirectOrInformational reports whether an HTTP status is a 1xx or a 3xx: no answer to a request.
+// A REST request gets one only from a redirect its policy did not follow (CheckRedirect), which ends
+// the request as ErrRedirectNotFollowed.
+func RedirectOrInformational(status int) bool {
+	return (status >= 100 && status < 200) || (status >= 300 && status < 400)
+}
+
+// redirectPolicyKey carries a request's redirectRule in its context, for CheckRedirect.
+type redirectPolicyKey struct{}
+
+// redirectRule is what CheckRedirect reads of a request: its policy, and the url's auth-query
+// (common.AuthConfig.AuthQuery), which a followed same-site hop carries as the first request did.
+type redirectRule struct {
+	policy    RedirectPolicy
+	authQuery string
+}
+
+// maxFollowedRedirects is how many requests a RedirectsFollowed request may make: Go's own limit.
+const maxFollowedRedirects = 10
+
+// maxSameSiteRedirects is how many redirects a RedirectsSameSite request may follow.
+const maxSameSiteRedirects = 10
+
+// CheckRedirect is the redirect policy of an HTTP direct connection and of chainlib's HTTP proxies, by
+// the policy the request's context carries (WithRedirectPolicy, HTTPRequestParams.Redirects). A
+// request that carries none follows redirects as Go's default client does. A redirect it does not
+// follow is the request's reply (http.ErrUseLastResponse).
+func CheckRedirect(request *http.Request, via []*http.Request) error {
+	rule, _ := request.Context().Value(redirectPolicyKey{}).(redirectRule)
+	switch rule.policy {
+	case RedirectsSameSite, RedirectsSameSiteResend:
+		// via holds every request already made, the first one included: len(via) redirects so far.
+		if !followsRedirect(via[0].Method, request.Response, rule.policy == RedirectsSameSiteResend) || len(via) > maxSameSiteRedirects ||
+			!sameSite(via[0].URL, request.URL) || downgrades(via[len(via)-1].URL, request.URL) {
+			return http.ErrUseLastResponse
+		}
+		withAuthQuery(request.URL, rule.authQuery)
+		return nil
+	}
+	if len(via) >= maxFollowedRedirects {
+		return fmt.Errorf("stopped after %d redirects", maxFollowedRedirects)
+	}
+	return nil
+}
+
+// followsRedirect reports whether a request first sent with method may follow the same-site redirect
+// answered by redirect (the hop's http.Request.Response). A request that must be sent again unchanged
+// (resendOnly: a write, RedirectsSameSiteResend) and a read of another method than GET or HEAD follow
+// a 307 or 308 only; a GET or HEAD read follows any redirect. Go sends a 307's or 308's hop with the
+// first request's method and body (http.NewRequestWithContext sets GetBody for the bytes readers
+// every sender here uses); a 301, 302 or 303 would turn it into a GET without its body.
+func followsRedirect(method string, redirect *http.Response, resendOnly bool) bool {
+	if !resendOnly && (method == http.MethodGet || method == http.MethodHead) {
+		return true
+	}
+	return redirect != nil && (redirect.StatusCode == http.StatusTemporaryRedirect || redirect.StatusCode == http.StatusPermanentRedirect)
+}
+
+// withAuthQuery adds the url's auth-query to a followed hop's url, as AuthConfig.AddAuthPath adds it
+// to the first request's: each of its parameters the hop does not already carry, as the auth-query
+// writes it, so a parameter the redirect kept is not sent twice. Only a same-site hop gets it: no
+// other is followed.
+func withAuthQuery(hop *url.URL, authQuery string) {
+	if authQuery == "" {
+		return
+	}
+	missing := authQuery
+	if _, err := url.ParseQuery(authQuery); err == nil {
+		present := hop.Query()
+		var pairs []string
+		for _, pair := range strings.Split(authQuery, "&") {
+			key, _, _ := strings.Cut(pair, "=")
+			if name, err := url.QueryUnescape(key); pair != "" && (err != nil || !present.Has(name)) {
+				pairs = append(pairs, pair)
+			}
+		}
+		missing = strings.Join(pairs, "&")
+	} else if strings.Contains(hop.RawQuery, authQuery) {
+		missing = ""
+	}
+	if missing == "" {
+		return
+	}
+	if hop.RawQuery == "" {
+		hop.RawQuery = missing
+	} else {
+		hop.RawQuery += "&" + missing
+	}
+}
+
+// sameSite reports whether target's host is configured's host or a subdomain of it, by hostname, the
+// port ignored and the letter case too.
+func sameSite(configured, target *url.URL) bool {
+	host := strings.ToLower(configured.Hostname())
+	targetHost := strings.ToLower(target.Hostname())
+	return host != "" && (targetHost == host || strings.HasSuffix(targetHost, "."+host))
+}
+
+// downgrades reports whether a redirect from from to to leaves https for http.
+func downgrades(from, to *url.URL) bool {
+	return strings.EqualFold(from.Scheme, "https") && !strings.EqualFold(to.Scheme, "https")
 }
 
 // HTTPDirectRPCDoer is an HTTP-only extension interface for REST support (Phase 4)
@@ -902,10 +1062,12 @@ func NewDirectRPCConnection(
 		// Per-request deadlines still come from the caller's context via
 		// http.NewRequestWithContext; the client's own 5-minute timeout is a
 		// safety backstop.
+		client := common.OptimizedHttpClient()
+		client.CheckRedirect = CheckRedirect
 		conn := &HTTPDirectRPCConnection{
 			nodeUrl:  nodeUrl,
 			protocol: protocol,
-			client:   common.OptimizedHttpClient(),
+			client:   client,
 		}
 		return conn, nil
 
@@ -1159,6 +1321,7 @@ func (h *HTTPDirectRPCConnection) DoHTTPRequest(
 	params HTTPRequestParams,
 ) (*HTTPDirectRPCResponse, error) {
 	// Don't return error for 4xx/5xx - client needs the response
+	ctx = WithRedirectPolicy(ctx, params.Redirects, h.nodeUrl.AuthConfig.AuthQuery)
 	return h.do(ctx, params.Method, params.URL, params.Body, params.ContentType, params.Headers)
 }
 

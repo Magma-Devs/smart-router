@@ -194,7 +194,7 @@ var ErrInvalidCrossValidationHeaders = errors.New("invalid cross-validation head
 
 // crossValidationHeaderError is one reason the caller's cross-validation headers cannot be used,
 // worded as before: a refusal of a value the caller must fix (common.NewCallerRefusal), which the
-// gRPC listener answers INVALID_ARGUMENT (MAG-5837), and an ErrInvalidCrossValidationHeaders, which
+// gRPC listener answers INVALID_ARGUMENT, and an ErrInvalidCrossValidationHeaders, which
 // the REST listener answers 400 REQUEST_REFUSED (MAG-5255).
 func crossValidationHeaderError(text string) error {
 	return invalidCrossValidationHeader{refusal: common.NewCallerRefusal(text)}
