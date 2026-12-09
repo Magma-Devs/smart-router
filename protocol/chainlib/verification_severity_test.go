@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -168,6 +169,42 @@ func TestAdmissionFrom_AWarningIsKeptApartFromRefusals(t *testing.T) {
 		require.Empty(t, undecided.KeepingThrottledFrom(ProviderAdmission{}).Warnings(), "%s does not invent one", name)
 	}
 	require.Empty(t, ProviderAdmission{}.KeepingThrottledFrom(failed).Warnings(), "a check that passed clears it")
+}
+
+// The name a failure of a check was published under, when it is not the check's own
+// (MAG-5729): a check that measures from the head fails as latest-block when the head read
+// failed, while its retry re-runs it by its own name. A check that failed under its own
+// name, passed, or is the whole pass or a dial has none.
+func TestFailedAs_IsTheNameAFailureWasPublishedUnder(t *testing.T) {
+	a, b := common.NodeUrl{Url: "https://a"}, common.NodeUrl{Url: "https://b", Addons: []string{"archive"}}
+	chainID, pruning, archive := baseCollectionOnly("chain-id"), baseCollectionOnly("pruning"), archiveOnBaseCollection()
+	admission, _ := admissionFrom([]nodeUrlOutcome{
+		{url: a, served: a, checks: []checkOutcome{
+			{verification: chainID},
+			{verification: pruning, err: chargedTo(pruning.Name, &VerificationFailure{Check: CheckLatestBlock, Err: errors.New("head read failed")})},
+		}},
+		{url: b, served: b, checks: []checkOutcome{
+			{verification: chainID},
+			{verification: archive, err: chargedTo(archive.Name, errors.New("pruned"))},
+		}},
+	})
+	require.Equal(t, CheckLatestBlock, admission.FailedAs(CheckID{Name: pruning.Name}), "the head read failed: published as latest-block")
+	require.Empty(t, admission.FailedAs(CheckID{Name: archive.Name, Extension: "archive"}), "failed under its own name")
+	require.Empty(t, admission.FailedAs(CheckID{Name: chainID.Name}), "passed")
+	require.Empty(t, admission.FailedAs(CheckID{}), "the whole pass")
+	require.Empty(t, admission.FailedAs(CheckID{Name: CheckConnect}), "a dial")
+	require.Empty(t, ProviderAdmission{}.FailedAs(CheckID{Name: pruning.Name}), "no pass, nothing failed")
+
+	// An inconclusive verdict is never published as a failure: a head read a rate limit
+	// refused leaves the url throttled, and a check the deadline cut off ran nothing.
+	throttled, _ := admissionFrom([]nodeUrlOutcome{
+		{url: a, served: a, checks: []checkOutcome{
+			{verification: chainID, err: errCheckNotRun},
+			{verification: pruning, err: chargedTo(pruning.Name, &VerificationFailure{Check: CheckLatestBlock, Err: fmt.Errorf("latest block unavailable: %w", common.StatusCodeError429)})},
+		}},
+	})
+	require.Empty(t, throttled.FailedAs(CheckID{Name: pruning.Name}), "a rate-limited head read is not published as latest-block")
+	require.Empty(t, throttled.FailedAs(CheckID{Name: chainID.Name}), "a check the deadline cut off")
 }
 
 // What a retry of a pass re-runs (MAG-3950): every check that failed or that a rate

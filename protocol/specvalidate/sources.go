@@ -15,7 +15,9 @@ import (
 // specification. Seeded with the origins the Step 1 rows cite (lava-specs ad845f2, MAG-5607); MAG-4898
 // adds each node software it researches, in the router, so a release carries the list it validates.
 // Blockfrost's API definition is Cardano's REST node software's (MAG-5345): its error bodies and the
-// not-found reply the Cardano spec's row reads.
+// not-found reply the Cardano spec's row reads. polkadot-sdk is the Substrate node's, whose author RPC
+// answers a JSON-RPC submit, and substrate-api-sidecar is the REST service in front of it, which wraps
+// the same refusal in its own error body (MAG-4898): the rows the Polkadot Asset Hub spec reads.
 var SourceOrigins = []string{
 	"github.com/XRPLF/rippled",
 	"github.com/anza-xyz/agave",
@@ -24,6 +26,8 @@ var SourceOrigins = []string{
 	"github.com/cometbft/cometbft",
 	"github.com/cosmos/cosmos-sdk",
 	"github.com/near/nearcore",
+	"github.com/paritytech/polkadot-sdk",
+	"github.com/paritytech/substrate-api-sidecar",
 	"github.com/starkware-libs/starknet-specs",
 }
 
