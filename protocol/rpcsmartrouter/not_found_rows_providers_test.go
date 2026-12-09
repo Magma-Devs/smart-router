@@ -3,6 +3,7 @@ package rpcsmartrouter
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
@@ -112,11 +114,11 @@ func TestNotFoundRow_SolanaMinus32009IsOneInsideA500Too(t *testing.T) {
 	benchAfter(t, 1) // one strike would disable an endpoint
 	hits := &atomic.Int64{}
 	upstream := func() string {
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			hits.Add(1)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusInternalServerError)
-			_, _ = w.Write([]byte(solanaSlotLongTerm))
+			_, _ = w.Write(replyUnderRequestID(r, solanaSlotLongTerm))
 		}))
 		t.Cleanup(server.Close)
 		return server.URL
@@ -152,11 +154,11 @@ func TestBitcoindOtherMinus5_KeepsFailingOverInsideA500Too(t *testing.T) {
 			benchAfter(t, 1) // one strike would disable an endpoint
 			hits := &atomic.Int64{}
 			upstream := func() string {
-				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					hits.Add(1)
 					w.Header().Set("Content-Type", "application/json")
 					w.WriteHeader(tc.reply.status)
-					_, _ = w.Write([]byte(tc.reply.body))
+					_, _ = w.Write(replyUnderRequestID(r, tc.reply.body))
 				}))
 				t.Cleanup(server.Close)
 				return server.URL
@@ -232,11 +234,11 @@ func testdataSpecRouter(t *testing.T, chainID string, providers int, answer func
 	hits := &atomic.Int64{}
 	sessions := map[uint64]*routersession.ConsumerSessionsWithProvider{}
 	for i := range providers {
-		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			reply := answer(hits.Add(1))
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(reply.status)
-			_, _ = w.Write([]byte(reply.body))
+			_, _ = w.Write(replyUnderRequestID(r, reply.body))
 		}))
 		t.Cleanup(upstream.Close)
 		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL}, 5, "")
@@ -307,4 +309,25 @@ func TestNotFoundRow_NEARUnknownBlockAndStarknet24KeepFailingOver(t *testing.T) 
 			require.JSONEq(t, chain.answer, string(result.GetReply().GetData()), "the archive or caught-up node's answer is served")
 		})
 	}
+}
+
+// replyUnderRequestID is a fake upstream's canned body with its "id" set to the id the request
+// carried, as a real node echoes the id it is sent. The bodies here are written under the caller's
+// id; a router that sends a request upstream under an id it assigns (open PR #957) reads any other id
+// as the provider's fault, so a fixed id would test that instead of the not-found row. A body with no
+// id, and a request with none (a batch), go as they are.
+func replyUnderRequestID(r *http.Request, body string) []byte {
+	request, err := io.ReadAll(r.Body)
+	if err != nil {
+		return []byte(body)
+	}
+	id := gjson.GetBytes(request, "id")
+	if !id.Exists() || !gjson.Get(body, "id").Exists() {
+		return []byte(body)
+	}
+	reply, err := sjson.SetRawBytes([]byte(body), "id", []byte(id.Raw))
+	if err != nil {
+		return []byte(body)
+	}
+	return reply
 }
