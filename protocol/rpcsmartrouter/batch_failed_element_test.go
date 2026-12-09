@@ -343,25 +343,25 @@ func TestJSONRPCListener_ACachedBatchWithAFailedElementIsNotServed(t *testing.T)
 	}
 }
 
-// The sender marks a batch with a failed element so the header and the cache skip hold, whether the
-// batch is a node error or an answer masks the failed element (HasFailedBatchElement then carries it).
-// What the failed element does to its provider is not pinned here: R-0.3 keeps a C2 element from ever
-// counting against it, and R-O's per-class side effects of the others (worst element first) are
-// ticket 5248's (Part IV Appendix C row 29). A batch where every element failed is a node error, as
-// on main.
+// The sender marks a batch with a failed element so the header and the cache skip hold. On this tree a
+// failed element beside an answer is not a node error (the answer masks it in the batch check, as on
+// main, with --batch-node-error-on-any off) and HasFailedBatchElement carries it; a batch where every
+// element failed is a node error, as on main, and the flag stays off, since IsNodeError already gives
+// the header and the skip. What the failed element does to its provider is not pinned here: R-0.3
+// keeps a C2 element from ever counting against it, and R-O's per-class side effects of the others
+// (worst element first) are ticket 5248's (Part IV Appendix C row 29).
 func TestDirectRPCRelaySender_ABatchWithAFailedElementIsFlagged(t *testing.T) {
 	mixed := "[" + fmt.Sprintf(answeredElement, 1, 5) + "," + internalErrorElement + "," + fmt.Sprintf(answeredElement, 3, 7) + "]"
 	allFailed := `[{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"internal error"}},` + internalErrorElement + `,{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"internal error"}}]`
 	for _, tc := range []struct {
-		name          string
-		reply         string
-		wantFlagged   bool
-		pinNodeError  bool // only where main decides it alone: every element failed, or none did
-		wantNodeError bool
+		name              string
+		reply             string
+		wantNodeError     bool
+		wantFailedElement bool
 	}{
-		{"one failed element", mixed, true, false, false},
-		{"every element failed", allFailed, true, true, true},
-		{"every element answers", "[" + fmt.Sprintf(answeredElement, 1, 5) + "," + fmt.Sprintf(answeredElement, 2, 6) + "," + fmt.Sprintf(answeredElement, 3, 7) + "]", false, true, false},
+		{"one failed element", mixed, false, true},
+		{"every element failed", allFailed, true, false},
+		{"every element answers", "[" + fmt.Sprintf(answeredElement, 1, 5) + "," + fmt.Sprintf(answeredElement, 2, 6) + "," + fmt.Sprintf(answeredElement, 3, 7) + "]", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -379,12 +379,9 @@ func TestDirectRPCRelaySender_ABatchWithAFailedElementIsFlagged(t *testing.T) {
 			msg := ethProtocolMessage(t, ethJsonRPCParser(t), threeBalances(), batchFailedElementTip)
 			result, err := sender.SendDirectRelay(ctx, msg, 5*time.Second)
 			require.NoError(t, err)
-			require.Equal(t, tc.wantFlagged, result.IsNodeError || result.HasFailedBatchElement)
-			require.False(t, result.IsNodeError && result.HasFailedBatchElement, "the flag marks only a batch that is not a node error anyway")
-			if tc.pinNodeError {
-				require.Equal(t, tc.wantNodeError, result.IsNodeError)
-			}
-			require.Equal(t, tc.wantFlagged, identifiedNodeError(msg, result), "a flagged batch carries the node-error header")
+			require.Equal(t, tc.wantNodeError, result.IsNodeError)
+			require.Equal(t, tc.wantFailedElement, result.HasFailedBatchElement, "the flag marks only a batch that is not a node error anyway")
+			require.Equal(t, tc.wantNodeError || tc.wantFailedElement, identifiedNodeError(msg, result), "a flagged batch carries the node-error header")
 		})
 	}
 }
