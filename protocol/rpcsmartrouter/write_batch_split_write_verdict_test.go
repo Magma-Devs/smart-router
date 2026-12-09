@@ -661,6 +661,10 @@ func TestWriteBatchSplit_AWriteRejectedFromOneObjectLogsItAsALoneWriteDoes(t *te
 	}{
 		{"insufficient funds", http.StatusOK, "insufficient funds for gas * price + value"},
 		{"insufficient funds that names a url with a key", http.StatusOK, "insufficient funds for gas * price + value (via https://node.example/v3/k3y0123456789abcdef)"},
+		// No literal code: a 401, 402 or 403 is decided by its status whatever the body (Part I), which
+		// ticket 5248's PR (#956) makes the refusal verdict ahead of spec rows. Main still reads this
+		// body (NODE_SERVER_ERROR); the split's code is asserted equal to a lone write's for the same
+		// reply, so the row follows the lone write at that merge.
 		{"a JSON-RPC error under a 403", http.StatusForbidden, "forbidden"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
