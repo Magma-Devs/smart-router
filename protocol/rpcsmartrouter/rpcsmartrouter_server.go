@@ -8804,10 +8804,18 @@ func httpStatusRelayError(statusCode int, reply *pairingtypes.RelayReply) error 
 // forwarded without it. The body read is the one the client gets: a read's 5xx the relay failed by
 // its status (a 502, a 504, a 5xx no row names) goes back as the upstream's own body, from the failed
 // relay's client-facing verdict and not from a reply. A write's goes back as the router's own
-// unclear-write reply (withUnclearWriteStatus), which is no node's answer. Other interfaces are
-// unchanged.
+// unclear-write reply (withUnclearWriteStatus), which is no node's answer.
+//
+// On every interface, a vendor's 401, 402, 403 or 429 never carries it, whatever the body holds: the
+// gateway speaking, not the node (rulebook Part I, the header table: "Never on a vendor's 429, 401,
+// 402 or 403 [...]: one rule on every interface (Omer, 16 Nov; Part IV decision 2 and J-D2)"). That
+// ruling replaces MAG-5072's, which kept the header on a node's JSON-RPC error under one of them.
+// A gRPC status is 0 to 16 and never one of these.
 func identifiedNodeError(protocolMessage chainlib.ProtocolMessage, relayResult *common.RelayResult) bool {
 	if relayResult == nil || !relayResult.IsNodeError {
+		return false
+	}
+	if common.RESTStatusRefusesRouter(relayResult.StatusCode) || relayResult.StatusCode == http.StatusTooManyRequests {
 		return false
 	}
 	if protocolMessage == nil || protocolMessage.GetApiCollection() == nil {
@@ -8823,7 +8831,7 @@ func identifiedNodeError(protocolMessage chainlib.ProtocolMessage, relayResult *
 				body = cf.UpstreamBody
 			}
 		}
-		return !common.RESTStatusRefusesRouter(relayResult.StatusCode) && isJSONErrorDocument(body)
+		return isJSONErrorDocument(body)
 	}
 	return true
 }
