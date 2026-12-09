@@ -277,9 +277,11 @@ func (bcp *BaseChainParser) SeparateAddonsExtensions(ctx context.Context, suppor
 				extensions = append(extensions, supportedToCheck)
 				continue
 			}
-			// Neither is an error, but not one to log here: the url serves without the name,
-			// and the pass warns about it, so an ERROR line per name on every pass overstated
-			// it (MAG-5731).
+			// Neither is an error, but not one to log here, on every call: the caller decides
+			// what it costs (MAG-5731). Verification warns about a node url's name once per
+			// pass ("ignoring a node url add-on this spec does not define"), and the url
+			// serves without it. The relay-time extension-override header logs a name it
+			// drops at debug. Other callers return the error.
 			err = utils.FormatErrorSilent("invalid supported to check, is neither an addon or an extension", err,
 				utils.Attribute{Key: "spec", Value: bcp.spec.Index},
 				utils.Attribute{Key: "supported", Value: supportedToCheck})
