@@ -98,32 +98,82 @@ func TestMetrics_429sDuringAHoldoffAreCounted(t *testing.T) {
 }
 
 // A provider-wide escalation holds every url of the entry off, the urls that never answered 429
-// themselves included (HeldOff, ReadyAt). A 429 from one of those arrives while its endpoint is
-// already held off, so it is counted as suppressed too. What it does to the hold-off is
-// unchanged: the url had no hold-off of its own, so the 429 starts one, a recorded hold-off as
-// before (MAG-5061 item 6).
-func TestMetrics_429DuringAProviderEscalationIsCounted(t *testing.T) {
+// themselves included (HeldOff, ReadyAt). A 429 from one of those arrives while the provider is
+// already paused, so Part I R-H applies to it as to any other: "C4 replies that arrive while the
+// provider is already paused add no strike and do not restart or extend the pause. They are
+// counted (smartrouter_rate_limit_holdoffs_total{event="suppressed"}), not punished." Main gave
+// such a url a strike and a hold-off of its own (MAG-5061 item 6).
+func TestRH_A429DuringAProviderEscalationIsSuppressed(t *testing.T) {
 	r, now := newTestRegistry(t0)
 	recorded := eventCount(t, "vendorEscalated", eventRecorded)
-	during := eventCount(t, "vendorEscalated", eventSuppressed)
+	suppressed := eventCount(t, "vendorEscalated", eventSuppressed)
 
 	r.RecordRateLimit("vendorEscalated", "a", 0)
 	*now = t0.Add(time.Second)
 	r.RecordRateLimit("vendorEscalated", "b", 0)
-	require.True(t, r.HeldOff("vendorEscalated", "c"), "two held urls escalate to the provider entry")
-	require.Equal(t, during, eventCount(t, "vendorEscalated", eventSuppressed), "neither 429 arrived during a hold-off")
+	escalationEnd := t0.Add(time.Second + InitialHoldoff)
+	require.Equal(t, escalationEnd, r.ReadyAt("vendorEscalated", "c"), "two held urls escalate to the provider entry")
+	require.Equal(t, suppressed, eventCount(t, "vendorEscalated", eventSuppressed), "neither 429 arrived during a pause")
 
 	*now = t0.Add(2 * time.Second)
-	r.RecordRateLimit("vendorEscalated", "c", 0)
-	require.Equal(t, during+1, eventCount(t, "vendorEscalated", eventSuppressed), "c was held off by the escalation when its 429 arrived")
-	require.Equal(t, recorded+3, eventCount(t, "vendorEscalated", eventRecorded), "c's own hold-off is recorded, as before")
-	require.Equal(t, t0.Add(2*time.Second+InitialHoldoff), r.ReadyAt("vendorEscalated", "c"), "counting does not move the hold-off")
+	held := r.RecordRateLimit("vendorEscalated", "c", 0)
+	require.Equal(t, suppressed+1, eventCount(t, "vendorEscalated", eventSuppressed), "c was paused by the escalation when its 429 arrived")
+	require.Equal(t, recorded+2, eventCount(t, "vendorEscalated", eventRecorded), "no hold-off of c's own is recorded")
+	require.Equal(t, escalationEnd.Sub(*now), held, "the return is what is left of the pause")
+	require.Equal(t, escalationEnd, r.ReadyAt("vendorEscalated", "c"), "the pause neither restarts nor extends")
 
-	// Once an answer drops the escalation, a 429 from a url with no hold-off of its own is not one.
-	r.RecordAnswer("vendorEscalated", "a")
-	r.RecordAnswer("vendorEscalated", "b")
-	r.RecordAnswer("vendorEscalated", "c")
-	*now = t0.Add(3 * time.Second)
-	r.RecordRateLimit("vendorEscalated", "d", 0)
-	require.Equal(t, during+1, eventCount(t, "vendorEscalated", eventSuppressed))
+	// Past the escalation c is free, and its next 429 is its first hold-off: the suppressed one
+	// added no strike.
+	*now = escalationEnd.Add(time.Second)
+	require.False(t, r.HeldOff("vendorEscalated", "c"))
+	require.Equal(t, InitialHoldoff, r.RecordRateLimit("vendorEscalated", "c", 0), "no strike from the suppressed 429")
+}
+
+// R-H's one exception: a Retry-After longer than the remaining pause extends it, bounded at 1 h, and
+// the extension is recorded ("an extension by Retry-After is recorded"). It still adds no strike, and
+// it holds during an escalation as during the url's own hold-off.
+func TestRH_ALongerRetryAfterDuringAnEscalationExtendsThePause(t *testing.T) {
+	r, now := newTestRegistry(t0)
+	recorded := eventCount(t, "vendorEscalatedRA", eventRecorded)
+	suppressed := eventCount(t, "vendorEscalatedRA", eventSuppressed)
+
+	r.RecordRateLimit("vendorEscalatedRA", "a", 0)
+	r.RecordRateLimit("vendorEscalatedRA", "b", 0)
+	*now = t0.Add(time.Second)
+	held := r.RecordRateLimit("vendorEscalatedRA", "c", 5*time.Minute)
+	require.Equal(t, 5*time.Minute, held)
+	require.Equal(t, suppressed+1, eventCount(t, "vendorEscalatedRA", eventSuppressed))
+	require.Equal(t, recorded+3, eventCount(t, "vendorEscalatedRA", eventRecorded), "the extension is recorded")
+	require.Equal(t, t0.Add(time.Second+5*time.Minute), r.ReadyAt("vendorEscalatedRA", "c"))
+
+	// An ask past the 1 h bound is held to it.
+	*now = t0.Add(2 * time.Second)
+	require.Equal(t, maxUpstreamHoldoff, r.RecordRateLimit("vendorEscalatedRA", "d", 3*time.Hour))
+
+	// Past c's extended pause, c's next 429 is its first hold-off: the extension was no strike.
+	*now = t0.Add(time.Second + 5*time.Minute + time.Second)
+	r.RecordAnswer("vendorEscalatedRA", "d") // drops the escalation d's hour kept up
+	require.Equal(t, InitialHoldoff, r.RecordRateLimit("vendorEscalatedRA", "c", 0))
+}
+
+// Part I R-H's acceptance case: "Given a provider answers 28 × 429 within one second, When the router
+// records them, Then one 30 s pause, no strike; smartrouter_rate_limit_holdoffs_total{event="recorded"}
+// +1, {event="suppressed"} +27". The registry has no strike event (the rulebook's {event="strike"} +0 is
+// not on main); no strike shows as the next pause: the first reply after the pause ends is a 429 again,
+// and that is the first doubling, 60 s ("Given the first reply after the pause ends is a 429 again,
+// Then strike 1 (the first doubling) and a 60 s pause").
+func TestRH_Acceptance_28429sInOneSecondAreOnePauseAndNoStrike(t *testing.T) {
+	r, now := newTestRegistry(t0)
+	recorded := eventCount(t, "vendorRH", eventRecorded)
+	suppressed := eventCount(t, "vendorRH", eventSuppressed)
+	for i := 0; i < 28; i++ {
+		*now = t0.Add(time.Duration(i) * 35 * time.Millisecond)
+		r.RecordRateLimit("vendorRH", "u", 0)
+	}
+	require.Equal(t, recorded+1, eventCount(t, "vendorRH", eventRecorded))
+	require.Equal(t, suppressed+27, eventCount(t, "vendorRH", eventSuppressed))
+	require.Equal(t, t0.Add(InitialHoldoff), r.ReadyAt("vendorRH", "u"), "one 30 s pause")
+
+	*now = t0.Add(InitialHoldoff + time.Millisecond)
+	require.Equal(t, 2*InitialHoldoff, r.RecordRateLimit("vendorRH", "u", 0), "the first doubling: the burst added no strike")
 }
