@@ -210,26 +210,38 @@ func restReplyTxHash(chainID, path string, reply []byte) string {
 }
 
 // restSubmitTxHash is the hash a REST submit names, reply first: the hash reply, the reply the client
-// got, names (a Cosmos SDK tx_response.txhash on any chain, or the chain's reader, restReplyTxHash),
-// and where it names none, the hash the chain's formula computes from the request
-// (restRequestTxHash). reply is nil when the client got none from a node, and is not read over
-// relayEndTxReplyLimit: a submit's answer is small. relay_end and a write's stated verdict
-// (writeTxHash) both name this hash, so the header and the log never disagree.
+// got, names (restReplyNamedTxHash), and where it names none, the hash the chain's formula computes
+// from the request (restRequestTxHash). reply is nil when the client got none from a node. relay_end
+// and a write's stated verdict (writeTxHash) both name this hash for the same reply. relay_end also
+// reads a write no copy served by its copies' answers (relayEnd.readFailedRESTWriteTxHash); a verdict
+// that should name the same hash passes the answer that names it.
 func restSubmitTxHash(chainID string, protocolMessage chainlib.ProtocolMessage, reply []byte) string {
-	if protocolMessage == nil {
+	if hash := restReplyNamedTxHash(chainID, protocolMessage, reply); hash != "" {
+		return hash
+	}
+	return restRequestTxHash(chainID, protocolMessage)
+}
+
+// restReplyNamedTxHash is the hash the answer reply, to the REST submit protocolMessage carries, names:
+// a Cosmos SDK tx_response's txhash on any chain, or the chain's reader (restReplyTxHash). Each reads
+// a field its node software computes, never one it echoes from the request. It is "" for an answer
+// that names none, and for one over relayEndTxReplyLimit: a submit's answer is small. reply may be a
+// failed copy's answer (relayEnd.readFailedRESTWriteTxHash): Horizon names the transaction in its
+// timeout problem.
+func restReplyNamedTxHash(chainID string, protocolMessage chainlib.ProtocolMessage, reply []byte) string {
+	if protocolMessage == nil || len(reply) == 0 || len(reply) > relayEndTxReplyLimit {
 		return ""
 	}
-	if api := protocolMessage.GetApi(); api != nil && len(reply) > 0 && len(reply) <= relayEndTxReplyLimit {
-		if _, submit := cosmosTxSubmitMethods[strings.TrimPrefix(api.Name, "/")]; submit {
-			if _, hash, _ := cosmosTxOutcome(reply); isCosmosTxHash(hash) {
-				return hash
-			}
-		}
-		if hash := restReplyTxHash(chainID, api.Name, reply); hash != "" {
+	api := protocolMessage.GetApi()
+	if api == nil {
+		return ""
+	}
+	if _, submit := cosmosTxSubmitMethods[strings.TrimPrefix(api.Name, "/")]; submit {
+		if _, hash, _ := cosmosTxOutcome(reply); isCosmosTxHash(hash) {
 			return hash
 		}
 	}
-	return restRequestTxHash(chainID, protocolMessage)
+	return restReplyTxHash(chainID, api.Name, reply)
 }
 
 // restRequestTxHash is restWriteTxHash of the REST request protocolMessage carries: its spec path

@@ -169,6 +169,15 @@ func TestRelayEnd_TransactionFields(t *testing.T) {
 			node: relayEndReply(200, `{"tx_response":{"height":"0","txhash":"`+restTxCosmosHubHash+`","codespace":"","code":0,"data":"","raw_log":"[]"}}`, 0),
 			url:  "/cosmos/tx/v1beta1/txs", body: restTxCosmosBody(restTxCosmosHubTxBytes),
 		},
+		{
+			// The reply and the formula name different hashes: the extrinsic carries a byte past its call,
+			// which Sidecar drops when it submits it, and Sidecar's reply names the node's hash. The event
+			// names the reply's (MAG-5257: reply first).
+			name: "rest_tx_hash_reply_over_formula", chainID: "POLKADOTASSETHUB", apiInterface: spectypes.APIInterfaceRest,
+			parser: func(t *testing.T) chainlib.ChainParser { return restTxParser(t, "POLKADOTASSETHUB") },
+			node:   relayEndReply(200, `{"hash":"`+restTxPolkadotAssetHubHash+`"}`, 0),
+			url:    "/transaction", body: restTxSidecarBody(restTxSubstratePastTheCallHex(t)),
+		},
 	}
 
 	for _, tc := range cases {

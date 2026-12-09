@@ -56,6 +56,33 @@ var cosmosTxSubmitMethods = map[string]struct{}{
 	"cosmos/tx/v1beta1/txs": {},
 }
 
+// readFailedRESTWriteTxHash names a REST write no copy served by the hash one of its copies' answers
+// names, ahead of the formula's (MAG-5257). Such a write ends in an error, so readTransaction had no
+// reply to read; yet a node that answered with an error status may still name the transaction it
+// holds: Horizon's timeout problem names it in extras.hash, a write the router reads as one that may
+// have run. Only the fields each node software computes are read (restReplyNamedTxHash), never one it
+// echoes from the request, such as Horizon's envelope_xdr or Sidecar's transaction. The copies are the
+// same transaction, so the first answer that names one is taken; a copy the router never sent answered
+// nothing. Nothing else changes: the event's reply fields still describe the reply the client got.
+func (e *relayEnd) readFailedRESTWriteTxHash(protocolMessage chainlib.ProtocolMessage) {
+	if e.apiInterface != spectypes.APIInterfaceRest || !e.stateful || e.isBatch || protocolMessage == nil {
+		return
+	}
+	for _, attempt := range e.attempts {
+		if attempt.outcome == attemptOutcomeNotSent {
+			continue
+		}
+		body := attempt.statusBody
+		if attempt.reply != nil {
+			body = attempt.reply.Data
+		}
+		if hash := restReplyNamedTxHash(e.chain, protocolMessage, body); hash != "" {
+			e.txHash = hash
+			return
+		}
+	}
+}
+
 // readTransaction fills the transaction fields from the reply the client got, nil when it got none or
 // one over relayEndTxReplyLimit, and for an EVM submit from the signed transaction it sends. A REST
 // submit's hash is the one its reply names, and with none, the one its chain's formula computes from
@@ -107,12 +134,14 @@ func (e *relayEnd) readTransaction(protocolMessage chainlib.ProtocolMessage, rep
 					e.txLog = relayEndText(cmp.Or(tx.Log, tx.RawLog))
 				}
 			}
-			if _, submit := cosmosTxSubmitMethods[strings.TrimPrefix(api.Name, "/")]; submit && isCosmosTxHash(hash) {
+			if _, submit := cosmosTxSubmitMethods[strings.TrimPrefix(api.Name, "/")]; submit && isCosmosTxHash(hash) && e.apiInterface == spectypes.APIInterfaceTendermintRPC {
 				e.txHash = hash
 			}
 		}
-		// A REST submit's hash is the one its reply names, the node's own word on the transaction it
-		// took, and with none, the one the chain's formula computes from the request (MAG-5257).
+		// A REST submit's hash is the one its reply names (a Cosmos SDK tx_response's txhash included),
+		// the node's own word on the transaction it took, and with none, the one the chain's formula
+		// computes from the request (MAG-5257). A write no copy served has no reply here: its copies'
+		// answers are read after (readFailedRESTWriteTxHash).
 		if e.apiInterface == spectypes.APIInterfaceRest {
 			e.txHash = restSubmitTxHash(e.chain, protocolMessage, reply)
 		}

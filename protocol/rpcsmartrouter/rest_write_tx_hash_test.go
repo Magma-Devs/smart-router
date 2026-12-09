@@ -24,7 +24,9 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	"github.com/magma-Devs/smart-router/utils"
 	"github.com/magma-Devs/smart-router/utils/keeper"
+	"github.com/magma-Devs/smart-router/utils/rand"
 )
 
 // Real transactions, each with the hash its chain's own software reported for it, read on 5 December
@@ -741,6 +743,102 @@ func TestRESTWriteTxHash_SubstrateBytesPastTheCallAreAKnownResidual(t *testing.T
 	protocolMessage, err := server.ParseRelay(context.Background(), "/transaction", restTxSidecarBody(paddedHex), http.MethodPost, relayEndNoCustomerID, "", nil)
 	require.NoError(t, err)
 	require.Equal(t, restTxPolkadotAssetHubHash, server.writeTxHash(protocolMessage, []byte(`{"hash":"`+restTxPolkadotAssetHubHash+`"}`)))
+}
+
+// restTxSubstratePastTheCallHex is the real Polkadot Asset Hub extrinsic with one byte added inside its
+// stated length, past its call: the first Substrate residual. Sidecar drops the byte when it encodes the
+// extrinsic again, so the node's hash is restTxPolkadotAssetHubHash, while the formula hashes the byte.
+func restTxSubstratePastTheCallHex(t *testing.T) string {
+	t.Helper()
+	raw, err := hex.DecodeString(strings.TrimPrefix(restTxPolkadotAssetHubExtrinsic, "0x"))
+	require.NoError(t, err)
+	length, prefix, ok := scaleCompactLength(raw)
+	require.True(t, ok)
+	require.Equal(t, 2, prefix, "the case under test: a two-byte prefix, so one more byte keeps its mode")
+	padded := binary.LittleEndian.AppendUint16(nil, uint16(length+1)<<2|1)
+	padded = append(append(padded, raw[prefix:]...), 0x00)
+	return "0x" + hex.EncodeToString(padded)
+}
+
+// A REST write no copy served is named by the hash one of its copies' answers names, ahead of its
+// chain's formula (MAG-5257). Horizon answers a submit it timed out on with a 504 problem whose
+// extras.hash names the transaction; the router reads the write as one that may have run, so the
+// relay ends in an error and the client gets no node reply. Each case goes through a real relay to
+// relay_end (buildRelayEnd), not through readTransaction alone.
+func TestRelayEnd_AFailedRESTWriteIsNamedByItsCopiesAnswer(t *testing.T) {
+	rand.InitRandomSeed()
+	stellarEnvelope, err := base64.StdEncoding.DecodeString(restTxStellarMainnetTxEnvelope)
+	require.NoError(t, err)
+	v0Envelope := base64.StdEncoding.EncodeToString(append([]byte{0, 0, 0, 0}, stellarEnvelope[4:]...))
+	_, hasFormula := restWriteTxHash("XLM", "/transactions", []byte(restTxStellarForm(v0Envelope)))
+	require.False(t, hasFormula, "the case under test: a v0 envelope has no formula")
+	formula, hasFormula := restWriteTxHash("XLM", "/transactions", []byte(restTxStellarForm(restTxStellarMainnetTxEnvelope)))
+	require.True(t, hasFormula)
+	require.Equal(t, restTxStellarMainnetTxHash, formula)
+	page := relayEndReply(http.StatusServiceUnavailable, `<html><body>503 Service Unavailable</body></html>`, 0)
+
+	cases := []struct {
+		name  string
+		body  string
+		nodes []relayEndNode
+		want  string // "" when the event names no transaction
+	}{
+		{
+			// Another hash than the formula's, so the event shows which one it read.
+			name:  "a_timeout_problem_names_its_hash_over_the_formula",
+			body:  restTxStellarForm(restTxStellarMainnetTxEnvelope),
+			nodes: []relayEndNode{{"node-a", relayEndReply(http.StatusGatewayTimeout, restTxHorizonTimeout(restTxStellarMainnetFeeBumpHash), 0)}},
+			want:  restTxStellarMainnetFeeBumpHash,
+		},
+		{
+			name:  "a_timeout_problem_names_a_v0_envelope_no_formula_reads",
+			body:  restTxStellarForm(v0Envelope),
+			nodes: []relayEndNode{{"node-a", relayEndReply(http.StatusGatewayTimeout, restTxHorizonTimeout(restTxStellarMainnetTxHash), 0)}},
+			want:  restTxStellarMainnetTxHash,
+		},
+		{
+			// The other copy's page names nothing; the timeout problem does.
+			name:  "the_copy_whose_answer_names_it",
+			body:  restTxStellarForm(v0Envelope),
+			nodes: []relayEndNode{{"node-a", page}, {"node-b", relayEndReply(http.StatusGatewayTimeout, restTxHorizonTimeout(restTxStellarMainnetTxHash), 0)}},
+			want:  restTxStellarMainnetTxHash,
+		},
+		{
+			// No copy's answer names one (a gateway's page), so the formula names it, as before.
+			name:  "answers_that_name_none_leave_the_formula",
+			body:  restTxStellarForm(restTxStellarMainnetTxEnvelope),
+			nodes: []relayEndNode{{"node-a", page}, {"node-b", page}},
+			want:  restTxStellarMainnetTxHash,
+		},
+		{
+			// The problem echoes the envelope it was sent; an echo is never read as the hash.
+			name: "an_echoed_envelope_names_nothing",
+			body: restTxStellarForm(v0Envelope),
+			nodes: []relayEndNode{{"node-a", relayEndReply(http.StatusGatewayTimeout,
+				`{"type":"https://stellar.org/horizon-errors/transaction_submission_timeout","status":504,"extras":{"envelope_xdr":"`+v0Envelope+`"}}`, 0)}},
+			want: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			read := captureRelayEnds(t)
+			server := newRelayEndServer(t, "XLM", spectypes.APIInterfaceRest, restTxParser(t, "XLM"), tc.nodes...)
+			guid := relayEndCaseGUID(tc.name)
+			ctx, cancel := context.WithTimeout(utils.WithUniqueIdentifier(context.Background(), guid), relayEndShortWait)
+			defer cancel()
+			_, err := server.SendRelay(ctx, "/transactions", tc.body, http.MethodPost, relayEndNoCustomerID, "", nil, nil)
+			require.Error(t, err, "the case under test: no copy served the write")
+			var event map[string]any
+			require.NoError(t, json.Unmarshal([]byte(onlyRelayEnd(t, read(), guid)), &event))
+			require.NotEqual(t, "ok", event["outcome"])
+			require.NotContains(t, event, "reply_bytes", "the event's reply fields still describe the client's reply: none")
+			if tc.want == "" {
+				require.NotContains(t, event, "tx_hash")
+				return
+			}
+			require.Equal(t, tc.want, event["tx_hash"])
+		})
+	}
 }
 
 // The second Substrate residual: a compact integer inside the extrinsic written longer than it needs.

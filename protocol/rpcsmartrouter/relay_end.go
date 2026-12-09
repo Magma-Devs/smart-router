@@ -482,6 +482,9 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 		end.replyBytes = len(reply)
 	}
 	end.readTransaction(in.protocolMessage, reply)
+	if !served {
+		end.readFailedRESTWriteTxHash(in.protocolMessage)
+	}
 	if end.apiInterface == spectypes.APIInterfaceGrpc && end.stateful {
 		for _, md := range in.result.GetReply().GetMetadata() {
 			if strings.EqualFold(md.Name, common.TX_HASH_HEADER_NAME) && end.txHash == "" {
