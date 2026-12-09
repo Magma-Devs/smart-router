@@ -740,8 +740,14 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 		responseData = restored
 	}
 
-	// STEP 4: Check response for errors using chainMessage (with actual HTTP status)
-	hasError, errorMessage := chainMessage.CheckResponseError(responseData, statusCode)
+	// STEP 4: Check response for errors using chainMessage (with actual HTTP status). A request of
+	// notifications alone asks for no reply (wireRequest.onlyNotifications): a 2xx with an empty body is
+	// the node's answer to it, not a malformed reply, so it scores no node error and is not asked again.
+	hasError, errorMessage := false, ""
+	answeredNotifications := wire.onlyNotifications() && statusCode >= 200 && statusCode < 300 && len(bytes.TrimSpace(responseData)) == 0
+	if !answeredNotifications {
+		hasError, errorMessage = chainMessage.CheckResponseError(responseData, statusCode)
+	}
 	if hasError {
 		utils.FormatDebug("RPC response contains error",
 			utils.LogAttr("endpoint", endpointIdentifier),
@@ -796,6 +802,8 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 		if uriGET && statusCode == http.StatusInternalServerError {
 			result.IsChainClaimedServerError = true
 		}
+	} else if answeredNotifications {
+		result.MarkEmptyReplyAnswered()
 	} else {
 		// The results manager asks the same question of the same bytes, and a block reply is
 		// megabytes: it takes this answer instead of reading the reply again (MAG-5810).

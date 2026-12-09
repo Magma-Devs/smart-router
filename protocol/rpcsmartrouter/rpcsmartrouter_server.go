@@ -6160,8 +6160,10 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 		return
 	}
 
-	// Skip if no reply data
-	if relayResult.Reply == nil {
+	// Skip if no reply data. An empty reply is a node's answer to a notification, which asks for none
+	// (common.RelayResult.MarkEmptyReplyAnswered): the cache key leaves the request's id out, so,
+	// written, it would answer the same request sent with an id with nothing.
+	if relayResult.Reply == nil || len(bytes.TrimSpace(relayResult.Reply.Data)) == 0 {
 		utils.FormatDebug("cache write skipped: no reply data",
 			utils.LogAttr("GUID", ctx),
 		)

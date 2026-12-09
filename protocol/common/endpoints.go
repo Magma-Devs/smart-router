@@ -1,6 +1,7 @@
 package common
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/url"
@@ -854,6 +855,9 @@ type CleanReplyCheck struct {
 	first      *byte
 	length     int
 	statusCode int
+	// emptyAnswer records an empty reply its sender took as the node's answer to a request that asks
+	// for none (MarkEmptyReplyAnswered).
+	emptyAnswer bool
 }
 
 // MarkReplyCheckedClean records that the request's CheckResponseError read this result's reply
@@ -865,9 +869,24 @@ func (rr *RelayResult) MarkReplyCheckedClean() {
 	rr.ReplyCheck = CleanReplyCheck{first: &rr.Reply.Data[0], length: len(rr.Reply.Data), statusCode: rr.StatusCode}
 }
 
+// MarkEmptyReplyAnswered records that this result's reply, empty or white space, is the node's answer to a request
+// that asks for none: a JSON-RPC notification, or a batch of them ("The Server MUST NOT reply to a
+// Notification"). Only the request's sender knows the request held no id, and CheckResponseError
+// reads an empty reply as malformed, so the results manager takes this record instead of reading the
+// reply. A reply that is not empty is not recorded.
+func (rr *RelayResult) MarkEmptyReplyAnswered() {
+	if rr == nil || rr.Reply == nil || len(bytes.TrimSpace(rr.Reply.Data)) != 0 {
+		return
+	}
+	rr.ReplyCheck = CleanReplyCheck{statusCode: rr.StatusCode, emptyAnswer: true}
+}
+
 // ReplyCheckedClean reports whether the reply and status code this result holds now are the ones
-// MarkReplyCheckedClean recorded.
+// MarkReplyCheckedClean or MarkEmptyReplyAnswered recorded.
 func (rr *RelayResult) ReplyCheckedClean() bool {
+	if rr != nil && rr.ReplyCheck.emptyAnswer {
+		return rr.Reply != nil && len(bytes.TrimSpace(rr.Reply.Data)) == 0 && rr.StatusCode == rr.ReplyCheck.statusCode
+	}
 	if rr == nil || rr.ReplyCheck.first == nil || rr.Reply == nil || len(rr.Reply.Data) == 0 {
 		return false
 	}

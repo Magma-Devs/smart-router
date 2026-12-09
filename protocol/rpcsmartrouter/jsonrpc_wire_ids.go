@@ -69,6 +69,14 @@ type wireRequest struct {
 	repeatedCallerID bool
 }
 
+// onlyNotifications reports whether r holds requests and none of them has an id: a notification, or a
+// batch of notifications. Such a request asks for no reply (JSON-RPC 2.0: "The Server MUST NOT reply
+// to a Notification"; to a batch of them "the Server should return nothing at all"), so a 2xx with an
+// empty body is its node's answer.
+func (r *wireRequest) onlyNotifications() bool {
+	return r != nil && len(r.elements) > 0 && r.ids == 0
+}
+
 // splice is one id value replaced: body[start:end] becomes with.
 type splice struct {
 	start, end int

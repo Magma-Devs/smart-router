@@ -57,8 +57,8 @@ type writeBatchSplit struct {
 	elements      []chainlib.BatchElement
 	reads, writes writeBatchPart
 	// readsRouterOnly and writesRouterOnly are set by writeBatchReply: every object of that part in the
-	// client's reply is the router's own (partFallbackObject), so no attempt of the part was returned
-	// to the client (splitRelayEnd).
+	// client's reply is the router's own (partFallbackObject), or the part holds notifications alone and
+	// has none, so no attempt of the part was returned to the client (splitRelayEnd).
 	readsRouterOnly, writesRouterOnly bool
 }
 
@@ -297,21 +297,18 @@ func (rpcss *RPCSmartRouterServer) fillPartObjects(ctx context.Context, objects 
 	return routers
 }
 
-// allRouterObjects reports whether every request of part that has an id got the router's own object in
-// the client's reply (routers, fillPartObjects's result), and part has one: none of its node replies
-// reached the client.
+// allRouterObjects reports whether none of part's node replies reached the client: every request of
+// part that has an id got the router's own object in the client's reply (routers, fillPartObjects's
+// result). A part of notifications alone puts nothing in the client's reply, so none of its replies
+// reached the client either (Part I R-O: "A write element sent as a notification (no id) gets no
+// reply element").
 func allRouterObjects(split *writeBatchSplit, part writeBatchPart, routers map[int]bool) bool {
-	withID := 0
 	for _, position := range part.positions {
-		if split.elements[position].ID == nil {
-			continue
-		}
-		withID++
-		if !routers[position] {
+		if split.elements[position].ID != nil && !routers[position] {
 			return false
 		}
 	}
-	return withID > 0
+	return true
 }
 
 // writeValues is what a split batch's write part stated for each of its writes, by the write's
