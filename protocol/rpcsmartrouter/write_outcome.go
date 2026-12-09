@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"math/big"
 	"net/http"
@@ -342,9 +343,6 @@ func unknownWriteMessage(txHash string) string {
 // error the relay ended with. One plain sentence, naming no provider and no transport. The code is
 // chainlib.NotServedRouterReplyCode's, the reading the gRPC listener's own reply takes too.
 func notSentWriteReply(cause error, dispatched int) (chainlib.RouterReplyCode, string) {
-	if errors.Is(cause, errBatchHoldsAWriteAndAnAddOnRequest) {
-		return chainlib.RouterReplyRequestRefused, "This batch holds a write and a request that needs an add-on: send the transaction in its own request - this transaction was not sent."
-	}
 	switch code := chainlib.NotServedRouterReplyCode(cause, dispatched == 0); code {
 	case chainlib.RouterReplyProviderUnavailable:
 		return code, "The selected provider cannot be asked - this transaction was not sent."
@@ -361,8 +359,7 @@ var errBatchHoldsAWriteAndAnAddOnRequest = errors.New("a batch that holds a writ
 
 // refusesWriteBatchForAddOn reports whether protocolMessage is a JSON-RPC or Tendermint RPC batch that
 // holds a write and takes an add-on, one a request in it needs, that no write in it needs. Such a
-// batch is refused before anything is sent (MAG-5953): the write gets the router's not-sent reply,
-// and each request in it a refusal that tells the client to send the write in its own request.
+// batch is refused before anything is sent (MAG-5953), with refusedWriteBatchReply.
 //
 // Each request is read as the parser recorded it when it parsed the batch (BatchElements): no
 // request is parsed again.
@@ -384,6 +381,70 @@ func (rpcss *RPCSmartRouterServer) refusesWriteBatchForAddOn(protocolMessage cha
 		}
 	}
 	return true
+}
+
+// refusedWriteBatchSentence is the one sentence of refusedWriteBatchReply.
+const refusedWriteBatchSentence = "This batch holds a write and a request that needs an add-on, so nothing in it was sent: send the write in its own request."
+
+// refusedWriteBatchReply is the router's refusal of a batch refusesWriteBatchForAddOn refuses, in the
+// shape Part I R-C gives a refused batch (Avi's ruling of 12-09 on ticket 5953, which supersedes the
+// shape of 12-01: HTTP 200, an object per request). R-C: "REQUEST_REFUSED stays 400", and "A refused
+// batch gets one JSON-RPC error object (not an array), id: null, with data.write_outcome: not_sent
+// when it holds a write; Lava-Write-Outcome then carries one value per element, not_sent for each write
+// element". So: HTTP 400, one object under id null, REQUEST_REFUSED with write_outcome not_sent and the
+// request's guid in error.data, and Router-Write-Outcome with one value per request of the batch
+// (writeOutcomeList). The batch is read from its parse (BatchElements): no request is parsed again.
+func refusedWriteBatchReply(ctx context.Context, protocolMessage chainlib.ProtocolMessage) *common.RelayResult {
+	data := map[string]string{
+		"router_error":  chainlib.RouterReplyRequestRefused.Name,
+		"write_outcome": writeOutcomeNotSent,
+	}
+	if guid := requestGUID(ctx); guid != "" {
+		data["guid"] = guid
+	}
+	body, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      nil,
+		"error":   map[string]any{"code": chainlib.RouterReplyRequestRefused.Code, "message": refusedWriteBatchSentence, "data": data},
+	})
+	if err != nil {
+		body = []byte(`{"jsonrpc":"2.0","id":null,"error":{"code":-32094,"message":"Failed to marshal error response"}}`)
+	}
+	elements, _ := chainlib.BatchElements(protocolMessage)
+	reply := &common.RelayResult{
+		StatusCode: http.StatusBadRequest,
+		Finalized:  true,
+		ClientFacing: &common.ClientFacingError{
+			UpstreamStatus:      http.StatusBadRequest,
+			UpstreamBody:        body,
+			UpstreamContentType: common.JSONContentType,
+		},
+		Reply: &pairingtypes.RelayReply{},
+	}
+	ensureWriteOutcomeHeader(reply, writeOutcomeList(elements, writeOutcomeNotSent))
+	return reply
+}
+
+// maxWriteOutcomeValues is how many values a per-request Router-Write-Outcome carries: Part I R-O,
+// "Each list holds at most 100 values; a longer batch carries the first 100 and then see-log".
+const maxWriteOutcomeValues = 100
+
+// writeOutcomeList is Router-Write-Outcome for a batch, one value per request in the batch's order,
+// notifications included (Part I R-O): writeOutcome for a write and "-" for a read, comma-separated.
+func writeOutcomeList(elements []chainlib.BatchElement, writeOutcome string) string {
+	values := make([]string, 0, min(len(elements), maxWriteOutcomeValues)+1)
+	for i, element := range elements {
+		if i == maxWriteOutcomeValues {
+			values = append(values, "see-log")
+			break
+		}
+		if element.Write {
+			values = append(values, writeOutcome)
+		} else {
+			values = append(values, "-")
+		}
+	}
+	return strings.Join(values, ", ")
 }
 
 // noAttempt is the header builder's view of a request refused before any attempt: nothing was
@@ -410,9 +471,6 @@ func (noAttempt) GetDegradedExtensions() []string  { return nil }
 func readInBatchReply(verdict writeVerdict, cause error, dispatched int) (chainlib.RouterReplyCode, string) {
 	if verdict.outcome != writeOutcomeNotSent {
 		return notServedReadReply(nil, false)
-	}
-	if errors.Is(cause, errBatchHoldsAWriteAndAnAddOnRequest) {
-		return chainlib.RouterReplyRequestRefused, "This batch holds a write and a request that needs an add-on: send the write in its own request."
 	}
 	return notServedReadReply(cause, dispatched == 0)
 }

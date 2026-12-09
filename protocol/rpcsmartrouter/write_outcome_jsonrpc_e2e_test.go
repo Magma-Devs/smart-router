@@ -80,6 +80,27 @@ type routerWriteReply struct {
 	} `json:"error"`
 }
 
+// requireRefusedWriteBatch asserts Part I R-C's refusal of a batch that holds a write (Avi's ruling of
+// 12-09 on ticket 5953): HTTP 400, one JSON-RPC error object, not an array, under id null, with
+// REQUEST_REFUSED, its one sentence, and write_outcome not_sent and the guid Router-Guid carries in
+// error.data; Router-Write-Outcome is outcomes, one value per request of the batch.
+func requireRefusedWriteBatch(t *testing.T, read failedReplyClientRead, outcomes string) {
+	t.Helper()
+	require.Equal(t, http.StatusBadRequest, read.status, read.body)
+	require.Equal(t, outcomes, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+	var reply routerWriteReply
+	require.NoError(t, json.Unmarshal([]byte(read.body), &reply), "one object, not an array: %s", read.body)
+	require.Equal(t, "2.0", reply.JSONRPC)
+	require.Equal(t, "null", string(reply.ID))
+	require.Equal(t, chainlib.RouterReplyRequestRefused.Code, reply.Error.Code)
+	require.Equal(t, refusedWriteBatchSentence, reply.Error.Message)
+	require.Equal(t, map[string]string{
+		"router_error":  chainlib.RouterReplyRequestRefused.Name,
+		"write_outcome": writeOutcomeNotSent,
+		"guid":          read.guid,
+	}, reply.Error.Data)
+}
+
 // requireRouterWriteReply asserts the router's own reply to a write (MAG-5232 Expected 4 to 6): HTTP
 // 200, a JSON-RPC error object with code's code, the id, router_error, write_outcome, tx_hash when
 // there is one, the guid Router-Guid carries, and the outcome and hash headers. It returns the reply.
@@ -699,9 +720,8 @@ func TestJSONRPCWrite_ABatchWithAByteOrderMarkGetsABatchReply(t *testing.T) {
 }
 
 // A batch that holds a write and a request that needs an add-on no write in it needs is refused before
-// anything is sent: no upstream is asked, the write's reply says it was not sent, and each request's
-// reply tells the client to send the write in its own request. A batch whose reads need no add-on,
-// and a write alone, are sent as before.
+// anything is sent: no upstream is asked, and the refusal is Part I R-C's for a refused batch
+// (requireRefusedWriteBatch). A batch whose reads need no add-on, and a write alone, are sent as before.
 func TestJSONRPCWrite_ABatchWithAWriteAndAnAddOnRequestIsRefused(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
@@ -735,18 +755,7 @@ func TestJSONRPCWrite_ABatchWithAWriteAndAnAddOnRequestIsRefused(t *testing.T) {
 		t.Run("refused: a write beside "+c.name, func(t *testing.T) {
 			read, hits := send(t, "["+c.read+","+write+"]")
 			require.Zero(t, hits, "nothing is sent")
-			require.Equal(t, http.StatusOK, read.status, read.body)
-			require.Equal(t, writeOutcomeNotSent, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
-			var replies []routerWriteReply
-			require.NoError(t, json.Unmarshal([]byte(read.body), &replies), "a batch reply is an array: %s", read.body)
-			require.Len(t, replies, 2)
-			require.JSONEq(t, `7`, string(replies[0].ID))
-			require.Equal(t, chainlib.RouterReplyRequestRefused.Code, replies[0].Error.Code)
-			require.Equal(t, "This batch holds a write and a request that needs an add-on: send the write in its own request.", replies[0].Error.Message)
-			require.JSONEq(t, `"w1"`, string(replies[1].ID))
-			require.Equal(t, chainlib.RouterReplyRequestRefused.Code, replies[1].Error.Code)
-			require.Equal(t, writeOutcomeNotSent, replies[1].Error.Data["write_outcome"])
-			require.Equal(t, "This batch holds a write and a request that needs an add-on: send the transaction in its own request - this transaction was not sent.", replies[1].Error.Message)
+			requireRefusedWriteBatch(t, read, "-, not_sent")
 		})
 	}
 	t.Run("sent: a write beside a read that needs no add-on", func(t *testing.T) {

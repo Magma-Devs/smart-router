@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -269,15 +270,16 @@ func TestWriteBatchReply_ABatchWithNoIDGetsNoBody(t *testing.T) {
 }
 
 // The body alone triggers the add-on refusal: a batch that holds a write and a request that needs an
-// add-on no write in it needs is refused before any provider is asked, and every request with an id
-// is answered under its id: the write with its full not-sent reply, each read, the ones that need the
-// add-on and the ones that do not, with a compact refusal that tells the client to send the write in
-// its own request.
-func TestWriteBatchReply_TheAddOnRefusalAnswersEveryRequestUnderItsID(t *testing.T) {
+// add-on no write in it needs is refused before any provider is asked. The refusal is Part I R-C's
+// for a refused batch (Avi's ruling of 12-09 on ticket 5953): HTTP 400, one REQUEST_REFUSED object
+// under id null with write_outcome not_sent, and Router-Write-Outcome with one value per request of
+// the batch, the notification included: not_sent for the write, - for each read.
+func TestWriteBatchReply_TheAddOnRefusalIsOneObjectUnderIDNull(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}
 	shortWriteBudget(t)
+	relayEnds := captureRelayEnds(t)
 	const traceGet = `"method":"trace_get","params":["0x5f2bb6b8d2d4fb3e2f69c2b6b0f4f5f2bb6b8d2d4fb3e2f69c2b6b0f4f5f2bb6",["0x0"]]}`
 	body := `[` +
 		`{"jsonrpc":"2.0","id":1,` + traceGet + `,` +
@@ -291,18 +293,12 @@ func TestWriteBatchReply_TheAddOnRefusalAnswersEveryRequestUnderItsID(t *testing
 	read := startFailedReplyRouter(t, iface, countingUpstream(t, &hits), countingUpstream(t, &hits))()
 	time.Sleep(100 * time.Millisecond)
 	require.Zero(t, hits.Load(), "nothing is sent")
-	require.Equal(t, http.StatusOK, read.status, read.body)
-	require.Equal(t, writeOutcomeNotSent, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
-	const readRefusal = "This batch holds a write and a request that needs an add-on: send the write in its own request."
-	objects := batchReplyObjects(t, read)
-	require.Len(t, objects, 5, "every request with an id, and not the notification: %s", read.body)
-	requireCompactReadObject(t, objects[0], `1`, chainlib.RouterReplyRequestRefused, readRefusal)
-	requireCompactReadObject(t, objects[1], `2`, chainlib.RouterReplyRequestRefused, readRefusal)
-	requireFullWriteObject(t, objects[2], `"w"`, chainlib.RouterReplyRequestRefused,
-		"This batch holds a write and a request that needs an add-on: send the transaction in its own request - this transaction was not sent.",
-		writeOutcomeNotSent, read.guid)
-	requireCompactReadObject(t, objects[3], `"t"`, chainlib.RouterReplyRequestRefused, readRefusal)
-	requireCompactReadObject(t, objects[4], `"b"`, chainlib.RouterReplyRequestRefused, readRefusal)
+	requireRefusedWriteBatch(t, read, "-, -, not_sent, -, -, -")
+	guid, err := strconv.ParseUint(read.guid, 10, 64)
+	require.NoError(t, err)
+	event := relayEndOfGUID(t, relayEnds, guid)
+	require.EqualValues(t, http.StatusBadRequest, event["status"], "relay_end records the status the client got")
+	require.Equal(t, relayOutcomeRejectedBeforeDispatch, event["outcome"])
 }
 
 // A regression pin, which main passes too: through the router's real boot, a batch that holds a write
@@ -389,6 +385,11 @@ func TestWriteBatchReply_NoRequestOfTheBatchIsParsedAgain(t *testing.T) {
 			counting.parses.Store(0)
 
 			require.Equal(t, c.refused, rpcss.refusesWriteBatchForAddOn(protocolMessage))
+			if c.refused {
+				refusal := refusedWriteBatchReply(utils.WithUniqueIdentifier(context.Background(), 7), protocolMessage)
+				require.Zero(t, counting.parses.Load(), "the refusal parsed a request of the batch again")
+				require.Equal(t, "-, not_sent, -", writeOutcomeHeader(t, refusal))
+			}
 			reply, _ := rpcss.writeOutcomeReply(utils.WithUniqueIdentifier(context.Background(), 7), protocolMessage, nil, writeVerdict{outcome: writeOutcomeNotSent}, nil, 0)
 			require.Zero(t, counting.parses.Load(), "a request of the batch was parsed again")
 

@@ -2410,15 +2410,14 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 	}()
 
 	// A batch that holds a write and a request that needs an add-on no write in it needs is refused
-	// before anything is sent (MAG-5953): the write's reply says it was not sent, and each request's
-	// tells the client to send the write in its own request.
+	// before anything is sent (MAG-5953), as Part I R-C refuses a batch: HTTP 400, one REQUEST_REFUSED
+	// object under id null, and not_sent for each write in Router-Write-Outcome
+	// (refusedWriteBatchReply).
 	if rpcss.refusesWriteBatchForAddOn(protocolMessage) {
 		cause = errBatchHoldsAWriteAndAnAddOnRequest
-		notSent := writeVerdict{outcome: writeOutcomeNotSent}
-		reply, txHash := rpcss.writeOutcomeReply(ctx, protocolMessage, nil, notSent, cause, 0)
+		reply := refusedWriteBatchReply(ctx, protocolMessage)
 		rpcss.appendHeadersToRelayResult(ctx, reply, 0, noAttempt{}, protocolMessage, protocolMessage.GetApi().GetName(), analytics, false)
-		stampWriteOutcome(reply, writeOutcomeNotSent, txHash)
-		return reply, writeOutcomeReplyError(notSent, cause)
+		return reply, cause
 	}
 
 	// Idle mode: this is a client relay. Stamp it, and if it ends an idle period hold it (capped)
