@@ -11,11 +11,10 @@ import (
 )
 
 // The regular expressions RedactGraphQLSignedBytes and RedactRESTSignedBytes ran before MAG-6268,
-// kept as the rule redactSignedBytesRuns must follow. The JSON escape's backslash is written apart
-// from its u00 so that the pattern reads as main had it.
+// kept as the rule redactSignedBytesRuns must follow.
 var (
-	graphQLSignedBytesRunRegexp = regexp.MustCompile(`(?:[A-Za-z0-9+/=]|\\/|\\` + `u00(?:2[bBfF]|3[dD])){67,}`)
-	restSignedBytesRunRegexp    = regexp.MustCompile(`(?:[A-Za-z0-9+/=]|\\/|\\` + `u00(?:2[bBfF]|3[dD])|%(?:2[bBfF]|3[dD])){67,}`)
+	graphQLSignedBytesRunRegexp = regexp.MustCompile(`(?:[A-Za-z0-9+/=]|\\/|\\u00(?:2[bBfF]|3[dD])){67,}`)
+	restSignedBytesRunRegexp    = regexp.MustCompile(`(?:[A-Za-z0-9+/=]|\\/|\\u00(?:2[bBfF]|3[dD])|%(?:2[bBfF]|3[dD])){67,}`)
 )
 
 // redactSignedBytesRunsByRegexp is redactSignedBytesRuns as the two redactors wrote it before
@@ -81,23 +80,43 @@ func TestRedactSignedBytesRuns_TakesOutWhatTheRegexpDid(t *testing.T) {
 		"a backslash last":           base64Run(70) + `\`,
 		"non-ASCII between runs":     base64Run(70) + "é" + base64Run(70),
 		"a form":                     "tx=" + strings.ReplaceAll(base64Run(120), "+", "%2B") + "&memo=hi",
-		"63 units from a JSON escape, 67 from its u":      jsonEscaped("2b") + base64Run(62),
-		"62 units from a JSON escape, 66 from its u":      jsonEscaped("2B") + base64Run(61),
-		"66 units from a percent escape, 67 from its 2":   "%2B" + base64Run(65),
-		"65 units from a percent escape, 66 from its 2":   "%2b" + base64Run(64),
-		"a short chain, then an escape that starts a run": base64Run(3) + jsonEscaped("3D") + base64Run(60),
+		"63 units from a JSON escape, 67 from its u":                  jsonEscaped("2b") + base64Run(62),
+		"62 units from a JSON escape, 66 from its u":                  jsonEscaped("2B") + base64Run(61),
+		"66 units from a percent escape, 67 from its 2":               "%2B" + base64Run(65),
+		"65 units from a percent escape, 66 from its 2":               "%2b" + base64Run(64),
+		"66 units from 3 characters and a JSON escape, 67 from its u": base64Run(3) + jsonEscaped("3D") + base64Run(62),
+		"65 units from 2 characters and a JSON escape, 67 from its u": base64Run(2) + jsonEscaped("2f") + base64Run(62),
+		"64 units from 1 character and a JSON escape, 67 from its u":  base64Run(1) + jsonEscaped("2B") + base64Run(62),
+		"66 units from 3 characters and a JSON escape, 66 from its u": base64Run(3) + jsonEscaped("3D") + base64Run(61),
 	} {
 		t.Run(name, func(t *testing.T) { requireRedactedAsTheRegexp(t, text) })
 	}
 
-	// The two edges a chain-at-a-time scan gets wrong, spelled out. A chain of 63 units from an escape's
-	// backslash is a run of 67 from its u, and one of 66 from a %2B is a run of 67 from its 2.
+	// The edges a chain-at-a-time scan gets wrong, spelled out. A chain of 63 units from an escape's
+	// backslash is a run of 67 from its u, and one of 66 from a %2B is a run of 67 from its 2. A JSON
+	// escape read from its u gains four units, so it can start a run from as far as the fourth unit of a
+	// chain of 66 (k = 3, after 62 + 4 = 66); a percent escape gains one, so only as the chain's first.
 	require.Equal(t, `\[REDACTED:67]`, redactSignedBytesRuns(jsonEscaped("2b")+base64Run(62), false))
 	require.Equal(t, `%[REDACTED:67]`, redactSignedBytesRuns("%2B"+base64Run(65), true))
+	require.Equal(t, base64Run(3)+`\[REDACTED:67]`, redactSignedBytesRuns(base64Run(3)+jsonEscaped("3D")+base64Run(62), false))
 	// A percent escape is part of a REST run only.
 	text := base64Run(40) + "%3D" + base64Run(30)
 	require.Equal(t, "[REDACTED:73]", redactSignedBytesRuns(text, true))
 	require.Equal(t, text, redactSignedBytesRuns(text, false))
+}
+
+// A text with no run is returned as it came, not copied: the regular expressions copied every text
+// twice, a run or not, and walked 67 copies of their pattern for each byte of it, seconds for a 4 MiB
+// body under -race (MAG-6268). Either redactor that goes back to one allocates here.
+func TestRedactSignedBytes_ReturnsATextWithNoRunUncopied(t *testing.T) {
+	body := strings.Repeat("a", 4<<20)
+	words := strings.Repeat("refused at height 12, tx 0xAb12 ", 1<<12)
+	for name, redact := range map[string]func(string) string{"REST": RedactRESTSignedBytes, "GraphQL": RedactGraphQLSignedBytes} {
+		for _, text := range []string{body, words} {
+			require.Equal(t, text, redact(text), name)
+			require.Zero(t, testing.AllocsPerRun(3, func() { _ = redact(text) }), "%s allocates for a text with no run", name)
+		}
+	}
 }
 
 // The same on generated text, mostly base64 with escapes, broken escapes and separators between, the
