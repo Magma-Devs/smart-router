@@ -97,6 +97,11 @@ var (
 	scopes        = []string{spectypes.ErrorRowScopeRead, spectypes.ErrorRowScopeWrite, spectypes.ErrorRowScopeBoth}
 	fields        = []string{spectypes.ErrorRowFieldText, spectypes.ErrorRowFieldDetail}
 	rowIDPattern  = regexp.MustCompile(`^[a-z][a-z0-9]*\.[a-z0-9]+(_[a-z0-9]+)*$`)
+	// plainTextMethodPattern is a plain_text entry: a REST method as a row's methods name one
+	// (common.ErrorRowMethod), "VERB name": the verb, one space, then the api's name as the spec
+	// writes it, which may hold spaces (CONCORDIUM's "/v0/accBalance/{account address}") or start
+	// without a slash (ARWEAVE's POST "transaction").
+	plainTextMethodPattern = regexp.MustCompile(`^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) \S.*$`)
 )
 
 // Section checks spec's own `errors` section. served is every interface the spec serves, its
@@ -123,6 +128,13 @@ func Section(spec spectypes.Spec, served map[string]bool) []Finding {
 	}
 	v.unique("", "2.1/write_rows", section.WriteRows)
 	v.unique("", "2.1/plain_text", section.PlainText)
+	// plain_text matches a read's method exactly, so a malformed entry would leave the read it meant
+	// JSON-only (MAG-5254); whether it names an api the chain declares is plainTextAPIs'.
+	for _, method := range section.PlainText {
+		if !plainTextMethodPattern.MatchString(method) {
+			v.add("", "2.1/plain_text", ReasonRuleViolation, "%q is not a REST method: \"VERB name\", the verb, one space and the api's name, as a row's methods name one", method)
+		}
+	}
 	shapeIDs := map[string]bool{}
 	for _, shape := range section.Shapes {
 		if shape == nil {
@@ -146,6 +158,41 @@ func Section(spec spectypes.Spec, served map[string]bool) []Finding {
 		v.row(row)
 	}
 	return v.findings
+}
+
+// plainTextAPIs checks spec index's own plain_text against the REST apis it serves (PRD §2.1,
+// MAG-5254): each method names an api of an enabled REST collection the spec or one of its imports
+// declares, as common.ErrorRowMethod names it ("GET /blocks/{height}"). The list matches a read's
+// method exactly, so an entry that names no api leaves the read it meant JSON-only. The caller runs it
+// only when every import was read. A malformed entry is Section's finding already.
+func plainTextAPIs(specs map[string]spectypes.Spec, index string) []Finding {
+	section := specs[index].Errors
+	if section == nil || len(section.PlainText) == 0 {
+		return nil
+	}
+	declared := map[string]bool{}
+	for _, candidate := range append([]string{index}, imported(specs, index)...) {
+		for _, collection := range specs[candidate].ApiCollections {
+			if collection == nil || !collection.Enabled || collection.CollectionData.ApiInterface != spectypes.APIInterfaceRest {
+				continue
+			}
+			for _, api := range collection.Apis {
+				if api != nil && api.Enabled {
+					declared[common.ErrorRowMethod(spectypes.APIInterfaceRest, collection.CollectionData.Type, api.Name)] = true
+				}
+			}
+		}
+	}
+	var findings []Finding
+	for _, method := range section.PlainText {
+		if plainTextMethodPattern.MatchString(method) && !declared[method] {
+			findings = append(findings, Finding{
+				Spec: index, Rule: "2.1/plain_text", Reason: ReasonRuleViolation,
+				Detail: fmt.Sprintf("%q names no REST api the spec or its imports declare", method),
+			})
+		}
+	}
+	return findings
 }
 
 // ServedInterfaces is every interface the spec index serves: an enabled collection of its own or,

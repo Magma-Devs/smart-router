@@ -485,8 +485,8 @@ func familyRowDifferences(t *testing.T, catalog map[string]spectypes.Spec) []str
 			codes, texts, detailTexts := probeInputs(t, family, resolved.rows, apiInterface, reaches)
 			compare := func(record ErrorRecord, context probeContext, ctx ReplyContext) {
 				replies++
-				withRows := ClassifyInOrder(policy, family, record, ctx)
-				familyOnly := ClassifyInOrder(nil, family, record, ctx)
+				withRows := RESTReadOnTop(ClassifyInOrder(policy, family, record, ctx), record, ctx)
+				familyOnly := RESTReadOnTop(ClassifyInOrder(nil, family, record, ctx), record, ctx)
 				if verdictKey(withRows) != verdictKey(familyOnly) {
 					decidedBy := "the router"
 					if withRows.Row != nil {
@@ -498,7 +498,7 @@ func familyRowDifferences(t *testing.T, catalog map[string]spectypes.Spec) []str
 				}
 			}
 			for _, context := range contexts {
-				ctx := ReplyContext{Method: context.method, IsWrite: context.isWrite}
+				ctx := ReplyContext{Method: context.method, IsWrite: context.isWrite, RESTRead: IsRESTReadMethod(apiInterface, context.method, context.isWrite)}
 				for _, code := range codes {
 					for _, text := range texts {
 						compare(probeRecord(apiInterface, code, text, context), context, ctx)
@@ -548,18 +548,18 @@ func familyRowDifferences(t *testing.T, catalog map[string]spectypes.Spec) []str
 					probeTexts = []string{"family check probe"}
 				}
 				for _, context := range contexts {
-					ctx := ReplyContext{Method: context.method, IsWrite: context.isWrite}
+					ctx := ReplyContext{Method: context.method, IsWrite: context.isWrite, RESTRead: IsRESTReadMethod(apiInterface, context.method, context.isWrite)}
 					for _, text := range probeTexts {
 						record := probeRecord(apiInterface, recordCode, text, context)
 						replies++
 						if _, rowCode, rowMessage := routerRowInputs(record); !mapping.Matcher.Matches(rowCode, rowMessage) {
 							continue // a variant this family row doesn't read (an anchored row and text before it)
 						}
-						familyOnly := ClassifyInOrder(nil, family, record, ctx)
+						familyOnly := RESTReadOnTop(ClassifyInOrder(nil, family, record, ctx), record, ctx)
 						if familyOnly.Classified() != mapping.RouterError {
 							continue // an earlier row decides this reply on main; not this family row's
 						}
-						withRows := ClassifyInOrder(policy, family, record, ctx)
+						withRows := RESTReadOnTop(ClassifyInOrder(policy, family, record, ctx), record, ctx)
 						if withRows.Stage != StageSpecRow || withRows.TookIt != familyOnly.TookIt {
 							noteKeyed(fmt.Sprintf("%s|%s|family row %d", index, apiInterface, position),
 								"%s %s: the %s family's row %d (%s) has no spec row (for example %s, reply %s)",

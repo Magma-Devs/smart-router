@@ -16,22 +16,21 @@ import (
 // The wait before a failing provider's next retry: 30s, doubling per pass that still
 // finds it failing, capped at 15m, and extended, never shortened, by up to 20% jitter
 // (MAG-3950).
-func TestVerificationRetryDelayFor(t *testing.T) {
+func TestRetryIntervals_DelayFor(t *testing.T) {
+	defaults := retryIntervals{delay: defaultVerificationRetryDelay, maxDelay: defaultVerificationRetryMaxDelay}
 	for attempts, want := range map[int]time.Duration{
 		1: 30 * time.Second, 2: time.Minute, 3: 2 * time.Minute, 4: 4 * time.Minute,
 		5: 8 * time.Minute, 6: 15 * time.Minute, 20: 15 * time.Minute,
 	} {
-		require.Equal(t, want, verificationRetryDelayFor(attempts, 0), "attempt %d", attempts)
+		require.Equal(t, want, defaults.delayFor(attempts, 0), "attempt %d", attempts)
 	}
-	require.Equal(t, 36*time.Second, verificationRetryDelayFor(1, 1), "jitter extends the wait by up to 20%")
-	require.Equal(t, 18*time.Minute, verificationRetryDelayFor(20, 1))
+	require.Equal(t, 36*time.Second, defaults.delayFor(1, 1), "jitter extends the wait by up to 20%")
+	require.Equal(t, 18*time.Minute, defaults.delayFor(20, 1))
 
-	prevDelay, prevMax := VerificationRetryDelay, VerificationRetryMaxDelay
-	t.Cleanup(func() { VerificationRetryDelay, VerificationRetryMaxDelay = prevDelay, prevMax })
-	VerificationRetryDelay, VerificationRetryMaxDelay = 20*time.Minute, 15*time.Minute
-	require.Equal(t, 20*time.Minute, verificationRetryDelayFor(3, 0), "the cap never shortens the first delay")
-	VerificationRetryDelay = 0
-	require.Equal(t, 30*time.Second, verificationRetryDelayFor(1, 0), "a delay of zero falls back to the default")
+	require.Equal(t, 20*time.Minute, retryIntervals{delay: 20 * time.Minute, maxDelay: 15 * time.Minute}.delayFor(3, 0),
+		"the cap never shortens the first delay")
+	require.Equal(t, 30*time.Second, retryIntervals{maxDelay: 15 * time.Minute}.delayFor(1, 0),
+		"a delay of zero falls back to the default")
 }
 
 // failingWhole puts a provider on the schedule for its whole pass, as a pass with no

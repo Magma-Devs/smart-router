@@ -142,6 +142,13 @@ func (apip *RestChainParser) ParseMsg(urlPath string, data []byte, connectionTyp
 	// Set before newParsedChainMessage below: it keeps restMessage.CheckResponseError as a method
 	// value, which copies restMessage at that point.
 	restMessage.IsWrite = api.Category.Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS
+	// Where the chain declared plain_text and the list does not name this read (MAG-5254), a 2xx
+	// that is not JSON is not the node's answer. A reply to a HEAD has no body by protocol, so a HEAD
+	// read never is. Set before newParsedChainMessage below, for the same reason.
+	if restMessage.IsRead() && connectionType != http.MethodHead {
+		restMessage.JSONAnswersOnly = common.ReadsJSONAnswersOnly(apip.chainID(),
+			common.ErrorRowMethod(spectypes.APIInterfaceRest, apiCollection.CollectionData.Type, api.Name))
+	}
 	parsedInput := parser.NewParsedInput()
 	if overwriteReqBlock == "" {
 		// Fetch requested block, it is used for data reliability
@@ -177,6 +184,13 @@ func isRESTBroadcast(api *spectypes.Api, connectionType, path string) bool {
 		return true
 	}
 	return connectionType == http.MethodPost && strings.TrimSuffix(path, "/") == rpcInterfaceMessages.CosmosRESTBroadcastPath
+}
+
+// chainID is the chain the parser's spec is for: its index.
+func (apip *RestChainParser) chainID() string {
+	apip.rwLock.RLock()
+	defer apip.rwLock.RUnlock()
+	return apip.spec.Index
 }
 
 func (apip *RestChainParser) getApiCollection(connectionType, internalPath, addon string) (*spectypes.ApiCollection, error) {
@@ -597,6 +611,9 @@ func (rcp *RestChainProxy) SendNodeMsg(ctx context.Context, chainMessage ChainMe
 	// set context with timeout
 	connectCtx, cancel := rcp.CapTimeoutForSend(ctx, chainMessage)
 	defer cancel()
+	// A check follows redirects as a relay of the same request does (MAG-5254): a read's to the url's
+	// own site only, a write's to its own site's 307 or 308 only.
+	connectCtx = routersession.WithRedirectPolicy(connectCtx, routersession.RESTRedirects(nodeMessage.IsRead()), rcp.NodeUrl.AuthConfig.AuthQuery)
 
 	req, err := http.NewRequestWithContext(connectCtx, connectionTypeSlected, rcp.NodeUrl.AuthConfig.AddAuthPath(urlPath), msgBuffer)
 	if err != nil {
@@ -617,6 +634,11 @@ func (rcp *RestChainProxy) SendNodeMsg(ctx context.Context, chainMessage ChainMe
 	})
 	if err != nil {
 		return nil, err
+	}
+	// A redirect the policy did not follow is no answer, as on a relay (sendRESTRelay): the check
+	// fails, and nothing was sent to the place it points to.
+	if routersession.RedirectOrInformational(res.status) {
+		return nil, common.NewRouterErrorWrapping(common.RouterErrorNodeURLRefused, routersession.ErrRedirectNotFollowed)
 	}
 
 	reply := &RelayReplyWrapper{
