@@ -16,7 +16,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/endpointtip"
 	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
@@ -272,7 +271,7 @@ func TestRESTRead_ProviderRepliesReadByTheChaptersOrder_MAG5254(t *testing.T) {
 		})
 
 		// A write follows its own site's 307 or 308 only (Avi, 2026-12-08): Go sends it again with the
-		// same method and body, and the server that answered it did not take it, so each copy reaches
+		// same method and body, and the server that answered it says it did not take it, so each copy reaches
 		// the target once. A 301, 302 or 303 would turn it into a GET without its body, and a redirect
 		// off the url's own site would send the signed transaction somewhere the operator did not
 		// configure: neither is followed, and no 3xx reaches the client. Each copy's strike counts at
@@ -323,12 +322,10 @@ func TestRESTRead_ProviderRepliesReadByTheChaptersOrder_MAG5254(t *testing.T) {
 				require.EqualValues(t, 2, arrivals.Load(), "the write goes to every provider once")
 				require.False(t, read.status >= 300 && read.status < 400, "no 3xx reaches the client, got %d", read.status)
 				require.Empty(t, read.header.Get("Location"))
-				// The router's unclear-write reply (MAG-6236), in Part I's envelope with Part I's sentence
-				// (MAG-5255): its reason is the router's log's (relay_end), not the client's.
-				require.Equal(t, http.StatusInternalServerError, read.status, read.body)
-				code, message := restRouterError(t, read)
-				require.Equal(t, chainlib.RouterReplyOutcomeUnknown.Name, code, "the copy may have run: the router's unclear-write reply, never no answer")
-				require.Equal(t, unknownWriteMessage(""), message)
+				// Every provider received the write and none answered it, so it may have run (MAG-5256,
+				// MAG-6236): the client gets the router's unknown-write reply, not a 502. Its reason is the
+				// router's log's (relay_end), not the client's.
+				requireRESTUnknownWrite(t, read)
 				require.Eventually(t, func() bool { return slices.Equal(blamed(endpoints), []uint64{1, 1}) }, 5*time.Second, 10*time.Millisecond,
 					"each provider that redirected the write is struck at once, got %v", blamed(endpoints))
 				guid, err := strconv.ParseUint(read.guid, 10, 64)
@@ -356,9 +353,7 @@ func TestRESTRead_ProviderRepliesReadByTheChaptersOrder_MAG5254(t *testing.T) {
 			require.EqualValues(t, 1, redirects.Load())
 			require.EqualValues(t, 1, refusals.Load())
 			require.Zero(t, targetHits.Load())
-			require.Equal(t, http.StatusInternalServerError, read.status, read.body)
-			code, _ := restRouterError(t, read)
-			require.Equal(t, chainlib.RouterReplyOutcomeUnknown.Name, code, "the write is open")
+			requireRESTUnknownWrite(t, read)
 			require.NotContains(t, read.body, "tx parse error", "the refusal is not forwarded while another copy may have run")
 		})
 	})
