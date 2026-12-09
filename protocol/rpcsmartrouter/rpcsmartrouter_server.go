@@ -7581,7 +7581,12 @@ func (rpcss *RPCSmartRouterServer) getExtensionsFromDirectiveHeaders(directiveHe
 	if ok {
 		utils.FormatTrace("[Archive Debug] Found extension override header", utils.LogAttr("extensionsStr", extensionsStr))
 		extensions := strings.Split(extensionsStr, ",")
-		_, extensions, _ = rpcss.chainParser.SeparateAddonsExtensions(context.Background(), extensions)
+		var unknownErr error
+		_, extensions, unknownErr = rpcss.chainParser.SeparateAddonsExtensions(context.Background(), extensions)
+		if unknownErr != nil {
+			// The relay goes on without the name: say which one was dropped (MAG-5731).
+			utils.FormatDebugErr("ignoring an extension override name this spec does not define", unknownErr)
+		}
 		utils.FormatTrace("[Archive Debug] Processed extensions", utils.LogAttr("extensions", extensions))
 		if len(extensions) == 1 && extensions[0] == "none" {
 			// none eliminates existing extensions
