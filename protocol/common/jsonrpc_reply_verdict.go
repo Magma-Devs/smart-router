@@ -92,10 +92,17 @@ func JSONRPCReplyMissing(request, body []byte) bool {
 	return !reply.Get("result").Exists() && !reply.Get("error").Exists()
 }
 
-// JSONRPCBatchReplyMismatch reports whether body, a reply to the JSON-RPC batch request, answers
-// another batch (MAG-5248 item 8, rulebook Part IV Appendix C row 41): a reply array that holds an
-// element whose id the request does not carry (or carries fewer times), or whose element count is not
-// the request's. The count is owed exactly when every request element carries an id; when some do
+// JSONRPCBatchReplyMismatch reports whether body, a node's reply to the JSON-RPC batch sentRequest,
+// answers another batch (MAG-5248 item 8, rulebook Part IV Appendix C row 41): a reply array that
+// holds an element whose id the request does not carry (or carries fewer times), or whose element
+// count is not the request's.
+//
+// sentRequest must be the bytes that went upstream, and body the reply exactly as the node sent it.
+// Once the router sends its own ids in place of the client's (MAG-5279 item 2), the client's bytes
+// carry other ids than the node answers, and comparing them finds every batch reply mismatched: each
+// would be filed NODE_MALFORMED_REPLY and blame its provider. Comparing the client's bytes with the
+// reply after the client's ids are put back is no substitute: a node that answered under a client's
+// id the router never sent would pass. The count is owed exactly when every request element carries an id; when some do
 // not, a JSON-RPC 2.0 node answers none of those (notifications) and some chains' nodes answer each
 // (rippled), so the reply may only not be longer than the request. A reply element with no id (a
 // JSON-RPC 1.0 or rippled reply) or with id null is counted, its id not checked: JSON-RPC 2.0 answers
@@ -109,8 +116,8 @@ func JSONRPCReplyMissing(request, body []byte) bool {
 // (go-ethereum rpc/handler.go, respondWithBatchTooLarge), and R-O reads "a batch reply with fewer or
 // more elements than the request" as not the protocol's shape, C5 at once (Part I §1's bare table and
 // the protocol-shape glossary, Q142).
-func JSONRPCBatchReplyMismatch(request, body []byte) bool {
-	trimmedRequest := bytes.TrimLeft(request, " \t\r\n")
+func JSONRPCBatchReplyMismatch(sentRequest, body []byte) bool {
+	trimmedRequest := bytes.TrimLeft(sentRequest, " \t\r\n")
 	trimmed := bytes.TrimLeft(body, " \t\r\n")
 	if len(trimmedRequest) == 0 || trimmedRequest[0] != '[' || len(trimmed) == 0 || trimmed[0] != '[' {
 		return false

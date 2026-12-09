@@ -719,9 +719,11 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	// A 2xx that holds no JSON-RPC reply to a request owed one (an empty body, {}, an object with
 	// neither result nor error), or a batch reply whose element count or ids do not match the batch
 	// sent, is no answer: a provider fault, retried and blamed (rulebook Part IV, Appendix C rows 15
-	// and 41; MAG-5248 items 6 and 8).
+	// and 41; MAG-5248 items 6 and 8). The batch check compares the bytes that went upstream
+	// (httpParams.Body) with the reply as the node sent it, never the client's bytes: see
+	// JSONRPCBatchReplyMismatch.
 	if statusCode >= 200 && statusCode < 300 && !uriGET &&
-		(common.JSONRPCReplyMissing(requestData, responseData) || common.JSONRPCBatchReplyMismatch(requestData, responseData)) {
+		(common.JSONRPCReplyMissing(requestData, responseData) || common.JSONRPCBatchReplyMismatch(httpParams.Body, responseData)) {
 		utils.FormatDebug("direct RPC response holds no JSON-RPC reply to the request",
 			utils.LogAttr("endpoint", endpointIdentifier),
 			utils.LogAttr("status_code", statusCode),
