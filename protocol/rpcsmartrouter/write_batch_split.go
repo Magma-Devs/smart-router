@@ -68,6 +68,9 @@ type writeBatchSplit struct {
 	// client's reply is the router's own (partFallbackObject), or the part holds notifications alone and
 	// has none, so no attempt of the part was returned to the client (splitRelayEnd).
 	readsRouterOnly, writesRouterOnly bool
+	// unknownWrite is set by writeBatchReply when a write's object in the client's reply is the router's
+	// OUTCOME_UNKNOWN element, which makes the request's outcome unknown (splitRelayEnd).
+	unknownWrite bool
 }
 
 // holdsAWriteAndARead reports whether protocolMessage is a JSON-RPC or Tendermint RPC batch that holds
@@ -244,6 +247,9 @@ func (rpcss *RPCSmartRouterServer) writeBatchReply(ctx context.Context, apiName 
 	routerWrites := rpcss.fillPartObjects(ctx, objects, split, split.writes, writes, &stated)
 	split.readsRouterOnly = allRouterObjects(split, split.reads, routerReads)
 	split.writesRouterOnly = allRouterObjects(split, split.writes, routerWrites)
+	for _, verdict := range routerWrites {
+		split.unknownWrite = split.unknownWrite || verdict == writeOutcomeUnknown
+	}
 	var body []byte
 	answered := 0
 	for _, object := range objects {

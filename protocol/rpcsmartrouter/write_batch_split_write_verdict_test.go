@@ -215,3 +215,42 @@ func TestWriteBatchSplit_EachWritesHashIsAtItsOwnPlace(t *testing.T) {
 		})
 	}
 }
+
+// A write its part's reply holds no element for gets the router's OUTCOME_UNKNOWN element, and that
+// makes the request's relay_end write_unknown (R-D: the router's unknown write element "makes the
+// batch's outcome router:OUTCOME_UNKNOWN"), so relay_end says what the client is told. A part of two
+// writes answered 200 by one result under id null, or with no id, says nothing of which write it
+// answers. Before, relay_end took the write part's own outcome, ok, while the client was told both
+// writes may have run.
+func TestWriteBatchSplit_ARouterUnknownWriteElementMakesRelayEndWriteUnknown(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	twoWrites := "[" + sendRawTransactionRequest(`"w1"`, evmRawTx) + "," + chainIDRequest + "," + sendRawTransactionRequest(`"w2"`, evmOtherRawTx) + "]"
+	for _, node := range []string{
+		`{"jsonrpc":"2.0","id":null,"result":"0x1234"}`,
+		`{"jsonrpc":"2.0","result":"0x1234"}`,
+	} {
+		t.Run(node, func(t *testing.T) {
+			relayEnds := captureRelayEnds(t)
+			read := startFailedReplyRouter(t, writeIface("jsonrpc batch", "ETH1", "jsonrpc", http.MethodPost, "/", twoWrites),
+				writeVerdictUpstream(t, http.StatusOK, node), writeVerdictUpstream(t, http.StatusOK, node))()
+			require.Equal(t, http.StatusOK, read.status, read.body)
+			objects := batchReplyObjects(t, read)
+			require.Len(t, objects, 3, read.body)
+			for i, position := range []int{0, 2} {
+				var write routerWriteReply
+				require.NoError(t, json.Unmarshal(objects[position], &write), string(objects[position]))
+				require.Equal(t, chainlib.RouterReplyOutcomeUnknown.Code, write.Error.Code, string(objects[position]))
+				require.Equal(t, writeOutcomeUnknown, write.Error.Data["write_outcome"])
+				require.Equal(t, []string{evmRawTxHash0, evmOtherRawTxHash}[i], write.Error.Data["tx_hash"])
+			}
+			require.Equal(t, "unknown, -, unknown", read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+			require.Equal(t, evmRawTxHash0+", -, "+evmOtherRawTxHash, read.header.Get(common.TX_HASH_HEADER_NAME))
+			lines := relayEnds()
+			require.Len(t, lines, 1)
+			require.Equal(t, relayOutcomeWriteUnknown, gjson.Get(lines[0], "outcome").String(), lines[0])
+		})
+	}
+}

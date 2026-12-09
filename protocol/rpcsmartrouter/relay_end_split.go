@@ -120,6 +120,11 @@ func worseRelayEnd(writes, reads *relayEnd) *relayEnd {
 // (worseRelayEnd). The selection and the transaction's fields are the write part's. served_by names
 // the write part's upstream, or the read part's when the write's got no reply.
 //
+// A write whose object in the client's reply is the router's OUTCOME_UNKNOWN element makes the
+// request's outcome write_unknown, whatever its part's relay ended with (R-D: the router's unknown
+// write element "makes the batch's outcome router:OUTCOME_UNKNOWN"): a part whose node answered with
+// no element for a write ends ok or node_error, and the client is told the write may have run.
+//
 // The client's reply is put back together from both parts (Part I R-O), so returned_to_client is read
 // per part: each part's attempt whose reply supplied the part's objects keeps it, one per part at most,
 // and a part whose objects in the client's reply are all the router's own (split.readsRouterOnly,
@@ -135,6 +140,13 @@ func (rpcss *RPCSmartRouterServer) splitRelayEnd(ctx context.Context, protocolMe
 	}
 	end.outcome, end.stopReason = decisive.outcome, decisive.stopReason
 	end.errorCode, end.errorText = decisive.errorCode, decisive.errorText
+	if split != nil && split.unknownWrite && end.outcome != relayOutcomeWriteUnknown {
+		end.outcome = relayOutcomeWriteUnknown
+		if w != nil {
+			end.errorCode = w.errorCode
+		}
+		end.errorText = relayEndText("the node's reply to the batch's writes holds no element for a write, so its outcome is unknown")
+	}
 	end.status = decisive.status
 	if result != nil {
 		end.status = result.StatusCode
