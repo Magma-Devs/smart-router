@@ -15,6 +15,7 @@ import (
 	"github.com/jhump/protoreflect/desc"
 	"github.com/jhump/protoreflect/grpcreflect"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
+	"github.com/magma-Devs/smart-router/protocol/chainlib/grpcproxy/dyncodec"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/utils"
@@ -41,8 +42,24 @@ var errDescriptorBorrowFailed = errors.New("gRPC get connection failed")
 // errLookupNotMade is a lookup the resolver did not make: for the whole of its wait, another lookup
 // of a name the node's service list does not hold was asking the node's reflection (askNode). It says
 // nothing about the node, so it is neither remembered nor held off, and the request gets no
-// definition from this node (it is tried on another provider).
-var errLookupNotMade = errors.New("gRPC descriptor lookup not made, the node's reflection was answering another lookup")
+// definition from this node (it is tried on another provider). A reflection snapshot reads it as a
+// lookup not sent (dyncodec.ErrLookupNotSent), not as the node's failure.
+var errLookupNotMade error = &markedError{
+	text:   "gRPC descriptor lookup not made, the node's reflection was answering another lookup",
+	marker: dyncodec.ErrLookupNotSent,
+}
+
+// markedError is an error with its own text that errors.Is also matches to marker, a sentinel of a
+// package that reads the error (dyncodec), and whose chain goes on with wrapped.
+type markedError struct {
+	text    string
+	marker  error
+	wrapped error
+}
+
+func (e *markedError) Error() string        { return e.text }
+func (e *markedError) Is(target error) bool { return target == e.marker }
+func (e *markedError) Unwrap() error        { return e.wrapped }
 
 // errNoReflectionRemembered answers a lookup without asking the node, for one reflection-timeout
 // after the node's own reflection answered that it serves none (reflectionHeldOff). It reads as that
@@ -114,6 +131,9 @@ type GRPCDescriptorResolver struct {
 	// and a request's JSON conversion (lookupSymbol), keyed as undescribed is (undescribedKey). As in
 	// inflight, an entry lives while its lookup runs. resolveMu guards it.
 	symbols map[string]*symbolResolution
+	// extensionReads holds the one running read of the extensions the node declares of a type
+	// (readNodeExtensions), keyed and kept as symbols is. resolveMu guards it.
+	extensionReads map[string]*symbolResolution
 
 	// place is the node's reflection, held by one lookup at a time of a name the node's service list
 	// does not hold (askNode): the resolver asks such names one at a time, as it reads the node's list
@@ -165,6 +185,9 @@ type GRPCDescriptorResolver struct {
 	// undescribedSymbols is the same for a symbol looked up by name (lookupSymbol): a message, an enum
 	// or a service the node said it does not describe, kept and bounded as undescribed is.
 	undescribedSymbols map[string]time.Time
+	// extensionsRead is when the node last answered which extensions it declares of a type
+	// (readNodeExtensions), kept and bounded as undescribed is.
+	extensionsRead map[string]time.Time
 	// noReflectionSince is when the node began answering that it serves no reflection, zero while its
 	// reflection answers. A service remembered as undescribed from then on is remembered for that
 	// reason (rememberedNotDescribed): a node that serves no reflection says nothing about a method,
@@ -265,6 +288,8 @@ func NewGRPCDescriptorResolver(
 
 		heldExtensions:     map[string]map[string][]*desc.FieldDescriptor{},
 		undescribedSymbols: map[string]time.Time{},
+		extensionReads:     map[string]*symbolResolution{},
+		extensionsRead:     map[string]time.Time{},
 	}
 }
 
@@ -775,9 +800,11 @@ func (r *GRPCDescriptorResolver) fromDescriptorSet(name string) (descriptor desc
 // counts.
 //
 // A service the node lists is not bounded this way: its lookups are bounded by the list. So that the
-// list can say so wherever it does not decide (a "hybrid" url with a descriptor set), the first lookup
-// to have its place reads it, on a session of its own, until a read succeeds; it is never used to
-// refuse there. A lookup waiting for its turn is let through as soon as a list read names it.
+// list can say so wherever it does not decide (a "hybrid" url with a descriptor set), a lookup that has
+// its place reads it, on a session of its own, when no read was made within the last
+// reflection-timeout, so a service the node lists later is named within about one reflection-timeout;
+// it is never used to refuse there. A lookup waiting for its turn is let through as soon as a list
+// read names it.
 func (r *GRPCDescriptorResolver) askNode(name string, ask func(ctx context.Context, node grpcurl.DescriptorSource) error) error {
 	if r.reflectionHeldOff() {
 		return errNoReflectionRemembered
@@ -821,7 +848,7 @@ func (r *GRPCDescriptorResolver) askNode(name string, ask func(ctx context.Conte
 	}
 	defer release()
 
-	if !r.listDecides() && r.listNeverRead() {
+	if !r.listDecides() && r.listLapsed() {
 		answered := r.readListToVouch(conn, name)
 		if r.reflectionHeldOff() {
 			return errNoReflectionRemembered
@@ -923,13 +950,14 @@ func (r *GRPCDescriptorResolver) listReadSignal() <-chan struct{} {
 	return r.listRead
 }
 
-// listNeverRead reports whether no read of the node's list has succeeded, and none failed within the
-// last reflection-timeout.
-func (r *GRPCDescriptorResolver) listNeverRead() bool {
+// listLapsed reports whether no read of the node's list, successful or failed, was made within the
+// last reflection-timeout: the list held, if any, is older than that, and is read again (askNode), as
+// it is where the list decides (nodeListsService).
+func (r *GRPCDescriptorResolver) listLapsed() bool {
 	memory := r.memoryFor()
 	r.memoryMu.Lock()
 	defer r.memoryMu.Unlock()
-	return r.listed == nil && (r.listedAt.IsZero() || time.Since(r.listedAt) >= memory)
+	return r.listedAt.IsZero() || time.Since(r.listedAt) >= memory
 }
 
 // readListToVouch reads the node's service list on conn, on a session and a reflection-timeout of its
@@ -1066,9 +1094,13 @@ func (r *GRPCDescriptorResolver) findSymbol(name string) (protoreflect.FileDescr
 
 // errSymbolNotDescribedRemembered answers a symbol the node said, within the last reflection-timeout,
 // that it does not describe. It reads as that answer did (nodeDoesNotDescribe): not described, with
-// the NotFound status.
-var errSymbolNotDescribedRemembered = fmt.Errorf("%w: %w", errNotDescribed,
-	status.Error(codes.NotFound, "the node answered within the last reflection-timeout that it does not describe the symbol"))
+// the NotFound status, and, for a reflection snapshot, as the node finding nothing
+// (dyncodec.ErrUpstreamSaidNotDescribed), not as a failed lookup.
+var errSymbolNotDescribedRemembered error = func() error {
+	answer := fmt.Errorf("%w: %w", errNotDescribed,
+		status.Error(codes.NotFound, "the node answered within the last reflection-timeout that it does not describe the symbol"))
+	return &markedError{text: answer.Error(), marker: dyncodec.ErrUpstreamSaidNotDescribed, wrapped: answer}
+}()
 
 // symbolRememberedNotDescribed reports whether the node said, within the last reflection-timeout, that
 // it does not describe name.
@@ -1215,6 +1247,104 @@ func (r *GRPCDescriptorResolver) setExtensionsOf(typeName string) []*desc.FieldD
 		return nil
 	}
 	return extensions
+}
+
+// readNodeExtensions asks the node which extensions of typeName it declares, and holds the files that
+// declare them (hold), so heldExtensionsOf reads them: an extension a node file other than the type's
+// own declares is read with the type, as when a conversion read the node's reflection directly. Only a
+// message with an extension range can have extensions, so a type without one, every proto3 message
+// among them, asks the node nothing. The read keeps the resolver's rules: one running read per type is
+// shared by everyone who asks meanwhile, it goes through askNode's bounds, and the node's answer is
+// remembered for one reflection-timeout, a type the node does not describe included. ctx bounds the
+// wait, not the read, which keeps running for the others.
+func (r *GRPCDescriptorResolver) readNodeExtensions(ctx context.Context, typeName string) {
+	if !r.mayHaveExtensions(typeName) {
+		return
+	}
+	key := undescribedKey(typeName)
+	if r.extensionsReadLately(key) {
+		return
+	}
+	r.resolveMu.Lock()
+	read, running := r.extensionReads[key]
+	if !running {
+		read = &symbolResolution{done: make(chan struct{})}
+		key = strings.Clone(key)
+		r.extensionReads[key] = read
+	}
+	r.resolveMu.Unlock()
+	if !running {
+		go r.runExtensionRead(key, strings.Clone(typeName), read)
+	}
+	select {
+	case <-read.done:
+	case <-ctx.Done():
+	}
+}
+
+// mayHaveExtensions reports whether typeName, as the descriptor set or a held file describes it, is a
+// message with an extension range: only such a message can have extensions.
+func (r *GRPCDescriptorResolver) mayHaveExtensions(typeName string) bool {
+	descriptor, answered, err := r.fromDescriptorSet(typeName)
+	if !answered || err != nil {
+		var held bool
+		if descriptor, held = r.fromHeld(typeName); !held {
+			return false
+		}
+	}
+	message, isMessage := descriptor.(*desc.MessageDescriptor)
+	return isMessage && len(message.GetExtensionRanges()) > 0
+}
+
+// runExtensionRead performs one shared read of the extensions the node declares of typeName, and
+// publishes it, dropping it from extensionReads first so a caller that arrives after it starts a fresh
+// one.
+func (r *GRPCDescriptorResolver) runExtensionRead(key, typeName string, read *symbolResolution) {
+	if read.err = r.grpcConfig.ValidateReflectionTimeout(); read.err == nil {
+		read.err = r.askNode(typeName, func(_ context.Context, node grpcurl.DescriptorSource) error {
+			extensions, err := node.AllExtensionsForType(typeName)
+			if err != nil {
+				return err
+			}
+			for _, extension := range extensions {
+				r.hold(extension.GetFile())
+			}
+			return nil
+		})
+		if read.err == nil || nodeDoesNotDescribe(read.err, typeName) {
+			r.noteExtensionsRead(key)
+		}
+	}
+	r.resolveMu.Lock()
+	if r.extensionReads[key] == read {
+		delete(r.extensionReads, key)
+	}
+	r.resolveMu.Unlock()
+	close(read.done)
+}
+
+// extensionsReadLately reports whether the node answered, within the last reflection-timeout, which
+// extensions it declares of the type key names.
+func (r *GRPCDescriptorResolver) extensionsReadLately(key string) bool {
+	now, memory := time.Now(), r.memoryFor()
+	r.memoryMu.Lock()
+	defer r.memoryMu.Unlock()
+	r.pruneLocked(now, memory)
+	at, found := r.extensionsRead[key]
+	return found && now.Sub(at) < memory
+}
+
+// noteExtensionsRead records the node's answer about the extensions of the type key names, bounded as
+// rememberNotDescribed bounds the record of services.
+func (r *GRPCDescriptorResolver) noteExtensionsRead(key string) {
+	now, memory := time.Now(), r.memoryFor()
+	r.memoryMu.Lock()
+	defer r.memoryMu.Unlock()
+	r.pruneLocked(now, memory)
+	if _, found := r.extensionsRead[key]; !found && len(r.extensionsRead) >= undescribedLimit {
+		r.extensionsRead = make(map[string]time.Time)
+	}
+	r.extensionsRead[key] = now
 }
 
 // debugError logs description and err at debug and returns the error FormatError would, without its
@@ -1608,6 +1738,11 @@ func (r *GRPCDescriptorResolver) pruneLocked(now time.Time, memory time.Duration
 	for name, at := range r.undescribedSymbols {
 		if now.Sub(at) >= memory {
 			delete(r.undescribedSymbols, name)
+		}
+	}
+	for name, at := range r.extensionsRead {
+		if now.Sub(at) >= memory {
+			delete(r.extensionsRead, name)
 		}
 	}
 	r.prunedAt = now

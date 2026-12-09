@@ -12,6 +12,7 @@ import (
 
 	"github.com/jhump/protoreflect/desc"
 	"github.com/jhump/protoreflect/dynamic"
+	"github.com/magma-Devs/smart-router/protocol/chainlib/grpcproxy/dyncodec"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -23,6 +24,7 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/descriptorpb"
+	"google.golang.org/protobuf/types/dynamicpb"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
@@ -382,25 +384,126 @@ type noServicesNode struct{}
 
 func (noServicesNode) GetServiceInfo() map[string]grpc.ServiceInfo { return nil }
 
-// A JSON request's conversion reads a type's extensions from the files the resolver holds: an extension
-// the node's file declares, of a message an Any names, is converted, not dropped.
-func TestGRPCParseInputMessage_TheNodesExtensionsOfATypeAreRead(t *testing.T) {
-	nodeFiles := new(protoregistry.Files)
-	require.NoError(t, nodeFiles.RegisterFile(extendedFile(t)))
-	server := grpc.NewServer()
+// nodeFile builds the file text describes against files, and registers it there.
+func nodeFile(t *testing.T, files *protoregistry.Files, text string) protoreflect.FileDescriptor {
+	t.Helper()
+	fdp := &descriptorpb.FileDescriptorProto{}
+	require.NoError(t, prototext.Unmarshal([]byte(text), fdp))
+	fd, err := protodesc.NewFile(fdp, files)
+	require.NoError(t, err)
+	require.NoError(t, files.RegisterFile(fd))
+	return fd
+}
+
+// startExtensionNode serves reflection over files, with the extensions of extensionFile, lists no
+// service, and counts the reflection streams it is asked on.
+func startExtensionNode(t *testing.T, files *protoregistry.Files, extensionFile protoreflect.FileDescriptor) (*grpc.ClientConn, *atomic.Int32) {
+	t.Helper()
+	types := new(protoregistry.Types)
+	if extensionFile != nil {
+		for i := range extensionFile.Extensions().Len() {
+			require.NoError(t, types.RegisterExtension(dynamicpb.NewExtensionType(extensionFile.Extensions().Get(i))))
+		}
+	}
+	var streams atomic.Int32
+	server := grpc.NewServer(grpc.StreamInterceptor(func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		if strings.Contains(info.FullMethod, "ServerReflectionInfo") {
+			streams.Add(1)
+		}
+		return handler(srv, ss)
+	}))
 	reflectionv1.RegisterServerReflectionServer(server, reflection.NewServerV1(reflection.ServerOptions{
 		Services:           noServicesNode{},
-		DescriptorResolver: nodeFiles,
-		ExtensionResolver:  new(protoregistry.Types),
+		DescriptorResolver: files,
+		ExtensionResolver:  types,
 	}))
-	g := newGRPCConnOverServer(t, &slowReflectionServer{conn: serveOverBufconn(t, server)})
-	body := []byte(`{"detail":{"@type":"type.googleapis.com/routertest.extended.v1.Base","id":"IDVALUE","[routertest.extended.v1.note]":"NOTEVALUE"}}`)
+	return serveOverBufconn(t, server), &streams
+}
+
+// A JSON request's conversion reads the extensions the node declares of a message an Any names, under
+// the resolver's rules: an extension the type's own file declares, and one another of the node's files
+// declares, are converted, not dropped. The node's answer is remembered: a second conversion of the type
+// within the reflection-timeout asks the node nothing.
+func TestGRPCParseInputMessage_TheNodesExtensionsOfATypeAreRead(t *testing.T) {
+	for name, nodeFiles := range map[string]func(t *testing.T) (*protoregistry.Files, protoreflect.FileDescriptor, string){
+		"declared in the type's own file": func(t *testing.T) (*protoregistry.Files, protoreflect.FileDescriptor, string) {
+			files := new(protoregistry.Files)
+			file := extendedFile(t)
+			require.NoError(t, files.RegisterFile(file))
+			return files, file, "routertest.extended.v1"
+		},
+		"declared in another file of the node's": func(t *testing.T) (*protoregistry.Files, protoreflect.FileDescriptor, string) {
+			files := new(protoregistry.Files)
+			nodeFile(t, files, `name: "routertest/xbase.proto" package: "routertest.xbase.v1" syntax: "proto2"
+message_type { name: "Base" field { name: "id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING } extension_range { start: 100 end: 200 } }`)
+			extensions := nodeFile(t, files, `name: "routertest/xext.proto" package: "routertest.xext.v1" syntax: "proto2"
+dependency: "routertest/xbase.proto"
+extension { name: "note" number: 100 label: LABEL_OPTIONAL type: TYPE_STRING extendee: ".routertest.xbase.v1.Base" }`)
+			return files, extensions, "routertest.xbase.v1"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			files, extensionFile, basePackage := nodeFiles(t)
+			conn, streams := startExtensionNode(t, files, extensionFile)
+			g := newGRPCConnOverServer(t, &slowReflectionServer{conn: conn})
+			extension := extensionFile.Extensions().Get(0).FullName()
+			body := []byte(fmt.Sprintf(`{"detail":{"@type":"type.googleapis.com/%s.Base","id":"IDVALUE","[%s]":"NOTEVALUE"}}`, basePackage, extension))
+			convert := func() []byte {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				msg := dynamic.NewMessage(anyHolder())
+				require.NoError(t, g.parseInputMessage(ctx, body, msg))
+				raw, err := msg.Marshal()
+				require.NoError(t, err)
+				return raw
+			}
+
+			raw := convert()
+			require.True(t, bytes.Contains(raw, []byte("IDVALUE")), "the type's own field")
+			require.True(t, bytes.Contains(raw, []byte("NOTEVALUE")), "the extension the node declares")
+			asked := streams.Load()
+			raw = convert()
+			require.True(t, bytes.Contains(raw, []byte("NOTEVALUE")))
+			require.Equal(t, asked, streams.Load(), "the type and its extensions are not asked again within the reflection-timeout")
+		})
+	}
+}
+
+// Only a message with an extension range can have extensions, so a conversion of a type without one, as
+// every proto3 message is, asks the node for the type alone.
+func TestGRPCParseInputMessage_ATypeWithoutAnExtensionRangeAsksTheNodeForNoExtensions(t *testing.T) {
+	files := new(protoregistry.Files)
+	nodeFile(t, files, `name: "routertest/plain.proto" package: "routertest.plain.v1" syntax: "proto3"
+message_type { name: "Plain" field { name: "id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "id" } }`)
+	conn, streams := startExtensionNode(t, files, nil)
+	g := newGRPCConnOverServer(t, &slowReflectionServer{conn: conn})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	msg := dynamic.NewMessage(anyHolder())
-	require.NoError(t, g.parseInputMessage(ctx, body, msg))
-	raw, err := msg.Marshal()
-	require.NoError(t, err)
-	require.True(t, bytes.Contains(raw, []byte("IDVALUE")), "the type's own field")
-	require.True(t, bytes.Contains(raw, []byte("NOTEVALUE")), "the extension the node's file declares")
+	require.NoError(t, g.parseInputMessage(ctx, []byte(`{"detail":{"@type":"type.googleapis.com/routertest.plain.v1.Plain","id":"IDVALUE"}}`), msg))
+	require.Equal(t, int32(1), streams.Load(), "the type's lookup only")
+}
+
+// The resolver's memory of a symbol the node said it does not describe reads, for the router's
+// reflection snapshot, as the node's own answer did: the name was not found, not a lookup that failed.
+// A lookup the resolver did not make reads as not sent, not as the node's failure.
+func TestReflectionSnapshot_ARememberedNotDescribedAnswerIsNoFailedLookup(t *testing.T) {
+	conn, _ := startStreamCountingNode(t, true, 0)
+	g := newGRPCConnOverServer(t, &slowReflectionServer{conn: conn})
+	snapshot := takeSnapshot(t, g)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	const unknown = "routertest.unknown.v1.Message"
+	body := []byte(fmt.Sprintf(`{"detail":{"@type":"type.googleapis.com/%s","a":1}}`, unknown))
+	require.ErrorIs(t, g.parseInputMessage(ctx, body, dynamic.NewMessage(anyHolder())), ErrGRPCRequestNotValidJSON)
+
+	_, err := snapshot.LookupDescriptor(ctx, unknown)
+	require.Error(t, err)
+	require.True(t, dyncodec.LookupFoundNothing(err), "the remembered answer is the node's: %v", err)
+	require.False(t, snapshot.LookupFailedLately(unknown), "not recorded as a failed lookup")
+
+	require.ErrorIs(t, errLookupNotMade, dyncodec.ErrLookupNotSent)
+	require.False(t, dyncodec.LookupFoundNothing(errLookupNotMade), "the node said nothing")
+	require.Equal(t, "gRPC descriptor lookup not made, the node's reflection was answering another lookup", errLookupNotMade.Error())
 }

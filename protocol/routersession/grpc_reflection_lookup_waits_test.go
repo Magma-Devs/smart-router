@@ -380,3 +380,30 @@ func TestDescriptorResolver_AListReadTheNodeDoesNotAnswerIsTheFirstLookupsOnlySt
 	require.Error(t, err)
 	require.Equal(t, int32(1), streams.total.Load(), "the list read only")
 }
+
+// In "hybrid" mode the node's list is read again once the read held is older than one
+// reflection-timeout, as where the list decides: a service the node lists after the first read is
+// named by the list within about one reflection-timeout, not held to the one-at-a-time turn for the
+// connection's life. A read within the reflection-timeout is not repeated.
+func TestDescriptorResolver_InHybridModeAListOlderThanTheReflectionTimeoutIsReadAgain(t *testing.T) {
+	const memory = 300 * time.Millisecond
+	conn, streams := startStreamCountingNode(t, true, 0)
+	g := newGRPCConnOverServer(t, &slowReflectionServer{conn: conn})
+	g.nodeUrl.GrpcConfig.DescriptorSource = common.GrpcDescriptorSourceHybrid
+	g.nodeUrl.GrpcConfig.DescriptorSetPath = writeDescriptorSet(t, timestamppb.File_google_protobuf_timestamp_proto)
+	g.nodeUrl.GrpcConfig.ReflectionTimeout = memory
+
+	// The first read, before the node served the health service.
+	g.resolver.noteServiceList([]string{"routertest.other.v1.Other"})
+	time.Sleep(memory + 100*time.Millisecond)
+	before := streams.total.Load()
+
+	_, err := g.resolver.MethodDescriptor(context.Background(), "grpc.health.v1.Health", "Check")
+	require.NoError(t, err)
+	require.True(t, g.resolver.nodeListed("grpc.health.v1.Health"), "the lapsed list was read again")
+	require.Equal(t, before+2, streams.total.Load(), "the list read and the lookup")
+
+	_, err = g.resolver.lookupSymbol(context.Background(), "routertest.unknown.v1.Message")
+	require.True(t, NodeSaysNotDescribed(err), "%v", err)
+	require.Equal(t, before+3, streams.total.Load(), "within the reflection-timeout the list is not read again")
+}

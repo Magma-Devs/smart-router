@@ -2423,8 +2423,10 @@ func (s resolverSource) FindSymbol(fullyQualifiedName string) (desc.Descriptor, 
 
 // AllExtensionsForType returns the extensions of typeName a "hybrid" url's descriptor set declares and
 // those the resolver's held files declare, each once. The type was found first (FindSymbol), so its file
-// and imports are among them.
+// and imports are among them; the node is asked which extensions of the type it declares, under the
+// resolver's rules (readNodeExtensions), so an extension another node file declares is held too.
 func (s resolverSource) AllExtensionsForType(typeName string) ([]*desc.FieldDescriptor, error) {
+	s.resolver.readNodeExtensions(s.ctx, typeName)
 	extensions := s.resolver.setExtensionsOf(typeName)
 	seen := make(map[string]struct{}, len(extensions))
 	for _, extension := range extensions {
