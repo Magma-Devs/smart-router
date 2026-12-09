@@ -222,7 +222,8 @@ func TestWriteBatchSplit_EachWritesHashIsAtItsOwnPlace(t *testing.T) {
 // reads as RELAY-END-EVENT.md's write_unknown does: an error_code by the write_unknown rules, never
 // empty (the write part's node error, else NODE_SERVER_ERROR: the reply holds no element for the
 // write), the error "transaction status unclear: …", and the write part's stop_reason, never the read
-// part's beside a write's code. A part of two writes answered 200 by results under id null, or with no
+// part's beside a write's code; has_reply false, no reply_bytes and an empty served_by, as a lone
+// write_unknown. A part of two writes answered 200 by results under id null, or with no
 // id, says nothing of which write they answer; one result for two writes does not pair (C5).
 //
 // Before round 7, relay_end took the write part's own outcome, ok, while the client was told both
@@ -285,6 +286,12 @@ func TestWriteBatchSplit_ARouterUnknownWriteElementMakesRelayEndWriteUnknown(t *
 			require.Equal(t, tc.code, event.Get("error_code").String(), lines[0])
 			require.True(t, strings.HasPrefix(event.Get("error").String(), "transaction status unclear: "), lines[0])
 			require.Equal(t, tc.stopReason, event.Get("stop_reason").String(), lines[0])
+			// has_reply is true exactly on ok and node_error, reply_bytes is absent when the client
+			// got an error, write_unknown included, and served_by empty then (RELAY-END-EVENT.md).
+			require.False(t, event.Get("has_reply").Bool(), lines[0])
+			require.True(t, event.Get("has_reply").Exists(), lines[0])
+			require.False(t, event.Get("reply_bytes").Exists(), lines[0])
+			require.Empty(t, event.Get("served_by").String(), lines[0])
 		})
 	}
 }

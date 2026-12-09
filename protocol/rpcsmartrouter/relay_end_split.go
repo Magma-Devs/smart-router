@@ -134,7 +134,8 @@ func worseRelayEnd(writes, reads *relayEnd) *relayEnd {
 // no element for a write ends ok or node_error, and the client is told the write may have run. The
 // event then reads as a write_unknown does: error "transaction status unclear: …"
 // (errUnclearWriteNoElement), error_code by the write_unknown rules (splitWriteUnknownCode) and the
-// write part's stop_reason, never the read part's beside a write's code.
+// write part's stop_reason, never the read part's beside a write's code. As on a lone write_unknown,
+// has_reply is false, reply_bytes absent and served_by empty.
 //
 // A write whose object is the router's rejected element (NODE_REPLY_UNFRAMED), told so from one object
 // the write part's node answered (not an array), reads as a lone write a node refused with that object
@@ -206,6 +207,12 @@ func (rpcss *RPCSmartRouterServer) splitRelayEnd(ctx context.Context, protocolMe
 			}
 			end.attempts = append(end.attempts, attempt)
 		}
+	}
+	// A write_unknown is an error the client got, whatever the reply's other objects: has_reply is true
+	// exactly on ok and node_error, reply_bytes is absent when the client got an error, write_unknown
+	// included, and served_by is empty then (RELAY-END-EVENT.md), as on a lone write_unknown.
+	if end.outcome == relayOutcomeWriteUnknown {
+		end.hasReply, end.replyBytes, end.servedBy = false, -1, ""
 	}
 	if w != nil {
 		end.selection = w.selection
