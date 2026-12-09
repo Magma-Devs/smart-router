@@ -92,18 +92,6 @@ func (apip *JsonRPCChainParser) ParseMsg(url string, data []byte, connectionType
 	if err != nil {
 		return nil, err
 	}
-	// Check batch size limit
-	if MaxBatchRequestSize > 0 && len(msgs) > MaxBatchRequestSize {
-		return nil, utils.FormatWarning("batch request size exceeded", ErrBatchRequestSizeExceeded,
-			utils.LogAttr("batchSize", len(msgs)),
-			utils.LogAttr("maxAllowed", MaxBatchRequestSize),
-		)
-	}
-	if isBatch {
-		if err := rpcInterfaceMessages.CheckJsonrpcBatch(apip.chainFamily(), msgs); err != nil {
-			return nil, utils.FormatWarning("JSON-RPC batch refused", err, utils.LogAttr("batchSize", len(msgs)))
-		}
-	}
 	internalPath := ""
 	if apip.isValidInternalPath(url) {
 		internalPath = url
@@ -113,6 +101,18 @@ func (apip *JsonRPCChainParser) ParseMsg(url string, data []byte, connectionType
 		// went there; a method it does not list now does too, as a read (section 1, "Unknown methods").
 		if served := apip.baseCollectionPaths(connectionType); len(served) == 1 {
 			internalPath = served[0]
+		}
+	}
+	// Check batch size limit
+	if MaxBatchRequestSize > 0 && len(msgs) > MaxBatchRequestSize {
+		return nil, apip.withRequestWrites(utils.FormatWarning("batch request size exceeded", ErrBatchRequestSizeExceeded,
+			utils.LogAttr("batchSize", len(msgs)),
+			utils.LogAttr("maxAllowed", MaxBatchRequestSize),
+		), msgs, connectionType, internalPath)
+	}
+	if isBatch {
+		if err := rpcInterfaceMessages.CheckJsonrpcBatch(apip.chainFamily(), msgs); err != nil {
+			return nil, apip.withRequestWrites(utils.FormatWarning("JSON-RPC batch refused", err, utils.LogAttr("batchSize", len(msgs))), msgs, connectionType, internalPath)
 		}
 	}
 	walk, err := apip.BaseChainParser.walkRPCMessages(msgs, connectionType, internalPath, metadata, isBatch, true, &extensionInfo)

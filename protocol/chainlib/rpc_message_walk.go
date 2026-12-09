@@ -42,7 +42,8 @@ func (apip *BaseChainParser) walkRPCMessages(msgs []rpcInterfaceMessages.Jsonrpc
 		parsedInput := parser.NewParsedInput()
 		apiCont, err := apip.getSupportedApi(ApiKey{Name: msg.Method, ConnectionType: connectionType, InternalPath: internalPath})
 		if err != nil {
-			return nil, err
+			// A method the spec switches off: a write in the request is refused unsent.
+			return nil, apip.withRequestWrites(err, msgs, connectionType, internalPath)
 		}
 
 		apiCollectionForMessage, err := apip.getApiCollection(connectionType, apiCont.collectionKey.InternalPath, apiCont.collectionKey.Addon)
@@ -141,9 +142,9 @@ func (apip *BaseChainParser) walkRPCMessages(msgs []rpcInterfaceMessages.Jsonrpc
 			category = category.Combine(apiCont.api.GetCategory())
 			if apiCollectionForMessage.CollectionData.AddOn != "" && apiCollectionForMessage.CollectionData.AddOn != apiCollection.CollectionData.AddOn {
 				if apiCollection.CollectionData.AddOn != "" {
-					return nil, utils.FormatError("unable to parse batch request with api from multiple addons", ErrBatchSpansAddOns,
+					return nil, apip.withRequestWrites(utils.FormatError("unable to parse batch request with api from multiple addons", ErrBatchSpansAddOns,
 						utils.Attribute{Key: "first addon", Value: apiCollection.CollectionData.AddOn},
-						utils.Attribute{Key: "second addon", Value: apiCollectionForMessage.CollectionData.AddOn})
+						utils.Attribute{Key: "second addon", Value: apiCollectionForMessage.CollectionData.AddOn}), msgs, connectionType, internalPath)
 				}
 				apiCollection = apiCollectionForMessage // overwrite apiColleciton to take the addon
 			}
@@ -184,4 +185,38 @@ func newRPCBatchChainMessage(serviceApi *spectypes.Api, requestedBlock, earliest
 		earliestRequestedBlock: earliestRequestedBlock, requestedBlockHashes: hashes,
 		msg: &batch, resultErrorParsingMethod: checkError, usedDefaultValue: usedDefault, parseDirective: directive,
 	}, nil
+}
+
+// RequestWritesError is a request the router refused while parsing it, before any provider was
+// asked, that holds a write: Writes says, per request in the client's order, which is one (a single
+// request has one entry). The listener's refusal states the outcome every reply to a write states
+// (Part I R-C, "A refused batch gets one JSON-RPC error object ... with data.write_outcome: not_sent
+// when it holds a write; Lava-Write-Outcome then carries one value per element"): not_sent, since no
+// byte of it left the router. It is the error it wraps.
+type RequestWritesError struct {
+	Writes []bool
+	err    error
+}
+
+func (e *RequestWritesError) Error() string { return e.err.Error() }
+
+func (e *RequestWritesError) Unwrap() error { return e.err }
+
+// withRequestWrites is err, a refusal of msgs, as a RequestWritesError when the spec makes any of msgs
+// a write (Category.Stateful CONSISTENCY_SELECT_ALL_PROVIDERS), looked up under the key the walk reads
+// each with, a method the spec switches off included; err itself otherwise. A method the spec does
+// not list is no write (Part I section 1, "Unknown methods").
+func (apip *BaseChainParser) withRequestWrites(err error, msgs []rpcInterfaceMessages.JsonrpcMessage, connectionType, internalPath string) error {
+	writes := make([]bool, len(msgs))
+	anyWrite := false
+	for idx := range msgs {
+		api, _, ok := apip.specEntry(ApiKey{Name: msgs[idx].Method, ConnectionType: connectionType, InternalPath: internalPath})
+		if ok && api.GetCategory().Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS {
+			writes[idx], anyWrite = true, true
+		}
+	}
+	if !anyWrite {
+		return err
+	}
+	return &RequestWritesError{Writes: writes, err: err}
 }

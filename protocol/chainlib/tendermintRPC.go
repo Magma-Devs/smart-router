@@ -145,10 +145,10 @@ func (apip *TendermintChainParser) ParseMsg(urlPath string, data []byte, connect
 	}
 	// Check batch size limit
 	if MaxBatchRequestSize > 0 && msgsLength > MaxBatchRequestSize {
-		return nil, utils.FormatWarning("batch request size exceeded", ErrBatchRequestSizeExceeded,
+		return nil, apip.withRequestWrites(utils.FormatWarning("batch request size exceeded", ErrBatchRequestSizeExceeded,
 			utils.LogAttr("batchSize", msgsLength),
 			utils.LogAttr("maxAllowed", MaxBatchRequestSize),
-		)
+		), msgs, connectionType, "")
 	}
 
 	walk, err := apip.BaseChainParser.walkRPCMessages(msgs, connectionType, "", metadata, isBatch, false, &extensionInfo)

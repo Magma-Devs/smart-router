@@ -17,6 +17,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
+	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	"github.com/magma-Devs/smart-router/utils"
 )
 
@@ -59,7 +60,10 @@ import (
 // no refusal: it is relayed as a read on any path a collection serves (Part I section 1, "Unknown
 // methods"), and a node's refusal of it is forwarded. A write refused so is still a 400 (Part
 // I: REQUEST_REFUSED is 400 everywhere, write or not), and its error.data also carries write_outcome
-// not_sent and its tx_hash (refusedWriteFields). A write whose router-providers-block excludes every
+// not_sent and its tx_hash (refusedWriteFields). A request refused while it was parsed states it too
+// when the parser knows it holds a write (a batch across add-ons, a method the spec switches off, a
+// batch over the size limit or one the chain does not take): write_outcome not_sent, and
+// Router-Write-Outcome with one value per request (RequestWritesError). A write whose router-providers-block excludes every
 // provider is the exception: it gets the router's 200 not-sent write reply (jsonRPCRefusalFor).
 // [2] The methods the listener serves: GET, HEAD, POST.
 // [3] The status the relay chose when it chose one, as before; 500 otherwise.
@@ -165,6 +169,9 @@ type jsonRPCRouterReply struct {
 	// fields are put in error.data beside router_error and the guid: a refused write's outcome and
 	// hash (refusedWriteFields).
 	fields map[string]string
+	// headers are the reply's own headers: a refused request's Router-Write-Outcome when no relay
+	// result carries one (parsedRequestWriteOutcome).
+	headers []pairingtypes.Metadata
 }
 
 // errorCode is the code r's error object carries.
@@ -207,6 +214,7 @@ func (r jsonRPCRouterReply) failedRelayReply(requestBody []byte, guid string, ur
 		contentType:    fiber.MIMEApplicationJSONCharsetUTF8,
 		guid:           guid,
 		listenerAnswer: r.listenerAnswer,
+		headers:        r.headers,
 	}
 }
 
@@ -323,10 +331,50 @@ func jsonRPCRefusalFor(relayResult *common.RelayResult, err error) (reply jsonRP
 		return jsonRPCRouterReply{}, false
 	}
 	reply, ok = jsonRPCRefusal(err)
-	if ok {
-		reply.fields = refusedWriteFields(relayResult)
+	if !ok {
+		return reply, false
 	}
-	return reply, ok
+	reply.fields = refusedWriteFields(relayResult)
+	if reply.fields == nil {
+		// Refused while it was parsed, so no relay result carries the outcome: the parser says which
+		// requests are writes (RequestWritesError).
+		if outcome, writes := parsedRequestWriteOutcome(err); writes {
+			reply.fields = map[string]string{"write_outcome": jsonRPCWriteOutcomeNotSent}
+			reply.headers = []pairingtypes.Metadata{{Name: common.WRITE_OUTCOME_HEADER_NAME, Value: outcome}}
+		}
+	}
+	return reply, true
+}
+
+// maxWriteOutcomeValues is the most values a batch's Router-Write-Outcome lists before it ends with
+// writeOutcomeSeeLog (Part I R-O: "Each list holds at most 100 values; a longer batch carries the
+// first 100 and then see-log").
+const (
+	maxWriteOutcomeValues = 100
+	writeOutcomeSeeLog    = "see-log"
+)
+
+// parsedRequestWriteOutcome is the Router-Write-Outcome of a request the parser refused, and whether
+// it holds a write: not_sent for each write and "-" for each read, in the client's order,
+// comma-separated (Part I R-O), a single request's one value alone.
+func parsedRequestWriteOutcome(err error) (outcome string, holdsWrite bool) {
+	var writesErr *RequestWritesError
+	if !errors.As(err, &writesErr) {
+		return "", false
+	}
+	values := make([]string, 0, min(len(writesErr.Writes), maxWriteOutcomeValues)+1)
+	for idx, write := range writesErr.Writes {
+		if idx == maxWriteOutcomeValues {
+			values = append(values, writeOutcomeSeeLog)
+			break
+		}
+		if write {
+			values = append(values, jsonRPCWriteOutcomeNotSent)
+		} else {
+			values = append(values, "-")
+		}
+	}
+	return strings.Join(values, ", "), true
 }
 
 // carriesNotSentWriteReply reports whether a failed relay's result carries the router's own reply to a
