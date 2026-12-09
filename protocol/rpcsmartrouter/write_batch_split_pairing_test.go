@@ -92,6 +92,17 @@ func TestWriteBatchSplit_ANodesObjectAnswersOnlyTheReadWhoseIDItCarries(t *testi
 			noAnswer,
 		},
 		{
+			"one error with no id member",
+			func([]string) string {
+				return `{"jsonrpc":"2.0","error":{"code":-32600,"message":"batch too large"}}`
+			},
+			func(t *testing.T, object json.RawMessage, id string) {
+				require.JSONEq(t, `{"jsonrpc":"2.0","id":`+id+`,"error":{"code":-32600,"message":"batch too large"}}`, string(object),
+					"the node's refusal of the whole batch, under the read's own id, so the client can pair it (decision 11)")
+			},
+			nil,
+		},
+		{
 			"one error under id null",
 			func([]string) string {
 				return `{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"batch too large"}}`

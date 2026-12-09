@@ -615,9 +615,10 @@ func answerByID(objects [][]byte, elements []chainlib.BatchElement, id gjson.Res
 }
 
 // fillUnanswered puts object, a node's JSON-RPC object that stands for several requests, at each
-// request with an id that objects holds nothing for, under that request's id in place of the
-// object's own (left as it is when the object has no id member). With readsOnly, a write is left
-// for the router's object (partReplyObjects).
+// request with an id that objects holds nothing for, under that request's id: in place of the
+// object's own, or, when it has no id member, as a new first member (withIDMember), so the client can
+// pair every object it gets. Every other byte is the node's. With readsOnly, a write is left for the
+// router's object (partReplyObjects).
 func fillUnanswered(objects [][]byte, elements []chainlib.BatchElement, object []byte, readsOnly bool) {
 	_, start, end, found := objectID(gjson.ParseBytes(object))
 	for i, element := range elements {
@@ -627,9 +628,25 @@ func fillUnanswered(objects [][]byte, elements []chainlib.BatchElement, object [
 		if found {
 			objects[i] = applySplices(object, []splice{{start, end, element.ID}})
 		} else {
-			objects[i] = object
+			objects[i] = withIDMember(object, element.ID)
 		}
 	}
+}
+
+// withIDMember is object, a JSON object with no id member, with "id": id as its first member.
+func withIDMember(object, id []byte) []byte {
+	trimmed, _ := trimmedJSON(object)
+	if len(trimmed) < 2 || trimmed[0] != '{' {
+		return object
+	}
+	rest := trimmed[1:]
+	out := make([]byte, 0, len(trimmed)+len(id)+7)
+	out = append(out, `{"id":`...)
+	out = append(out, bytes.TrimSpace(id)...)
+	if members := bytes.TrimLeft(rest, " \t\r\n"); len(members) > 0 && members[0] != '}' {
+		out = append(out, ',')
+	}
+	return append(out, rest...)
 }
 
 // partFallbackObject is the router's own object for a request its part's reply holds none for, under
