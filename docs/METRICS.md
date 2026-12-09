@@ -521,11 +521,11 @@ those are retired, kept or dual-written is a release step.
 | `answer` | A node's answer (C1), a null or empty one and a cache hit included. A forwarded not-found reply too, with `not_found="true"`: a chain's not-found row (a C3 verdict whose reason is `not_found`), or an answer the router reads as "this provider does not hold the record" (a JSON-RPC null for a block named by its number, bitcoind's -5, Sui's null transaction). | success |
 | `caller_error` | The caller's mistake (C2, reason `invalid`), such as `execution reverted`. | outside |
 | `over_limit` | The caller's request over a limit every node enforces (C2, reason `over_limit`): a chain row that declares the reason, or a bare REST 413. | outside |
-| `cannot_serve` | C3 other than a not-found row: pruned, behind the block asked for, method off, a bare REST 404, 405, 410 or 501. A gRPC method no provider describes, sent as JSON or binary (see below). | failure |
+| `cannot_serve` | C3 other than a not-found row: pruned, behind the block asked for, method off, a bare REST 404, 405, 410 or 501, a 4xx no row recognises. A gRPC method no provider describes, sent as JSON or binary (see below). | failure |
 | `throttled` | A provider's rate limit (C4). | failure |
 | `provider_fault` | A provider fault (C5): a 5xx, a node that is syncing or broken. | failure |
 | `access_refused` | A provider refusing the router's key or plan (C6: 401, 402, 403). | failure |
-| `unknown` | An error no row recognises (Part I R-G). | failure |
+| `unknown` | An error no row recognises (Part I R-G): inside a 2xx reply, or a 1xx or 3xx. Under a 4xx it is `cannot_serve`. | failure |
 | `router:REQUEST_REFUSED`, `router:CLIENT_RATE_LIMITED` | The router refused the client's own request (a body that is not JSON, a batch over the limit, a `router-select-provider` name the router does not have, headers it cannot use, a WebSocket frame that does not parse, a gRPC call the listener's gate refuses (a method the spec switches off, a stream it does not serve)). | outside |
 | `router:NO_PROVIDERS`, `router:NO_PROVIDER_ANSWER`, `router:OUTCOME_UNKNOWN`, `router:ROUTER_FAULT`, `router:PROVIDER_UNAVAILABLE` | The router's own reply. | failure |
 

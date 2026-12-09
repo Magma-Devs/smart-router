@@ -124,11 +124,16 @@ const (
 	// A code and a message no rule reads. On an EVM chain an unmatched -32000 is still the node
 	// software's server error, a provider fault (NODE_SERVER_ERROR), until ticket 5248 item 2 makes it
 	// unknown; outside EVM it is unknown already (NEAR's case below).
-	outcomeNoRuleKnows  = `{"jsonrpc":"2.0","id":1,"error":{"code":-32050,"message":"the frobnicator is out of sprockets"}}`
-	nearNoRuleKnows     = `{"jsonrpc":"2.0","error":{"name":"HANDLER_ERROR","cause":{"name":"FROBNICATOR_OUT_OF_SPROCKETS"},"code":-32000,"message":"Server error"},"id":"1"}`
-	outcomeNullBlock    = `{"jsonrpc":"2.0","id":1,"result":null}`
-	outcomeServiceBusy  = `<html><body>503 Service Temporarily Unavailable</body></html>`
-	outcomeEthWaitShort = 5 * time.Second
+	outcomeNoRuleKnows = `{"jsonrpc":"2.0","id":1,"error":{"code":-32050,"message":"the frobnicator is out of sprockets"}}`
+	nearNoRuleKnows    = `{"jsonrpc":"2.0","error":{"name":"HANDLER_ERROR","cause":{"name":"FROBNICATOR_OUT_OF_SPROCKETS"},"code":-32000,"message":"Server error"},"id":"1"}`
+	outcomeNullBlock   = `{"jsonrpc":"2.0","id":1,"result":null}`
+	// outcomeNodeInternal is a provider fault (C5) under a 200 before and after ticket 5248, the
+	// control a caller's error is told apart from.
+	outcomeNodeInternal = `{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"internal error"}}`
+	// outcomeGraphQLNoRuleKnows is a GraphQL error whose code no row names.
+	outcomeGraphQLNoRuleKnows = `{"errors":[{"message":"the frobnicator is out of sprockets","extensions":{"code":"FROBNICATOR_EMPTY"}}]}`
+	outcomeServiceBusy        = `<html><body>503 Service Temporarily Unavailable</body></html>`
+	outcomeEthWaitShort       = 5 * time.Second
 )
 
 // The ticket's tests 1 to 7 on JSON-RPC, and the router's own replies, each through the real router.
@@ -239,7 +244,7 @@ func TestCustomerOutcome_ACallersErrorCountsAgainstNoProvider(t *testing.T) {
 		callerError bool
 	}{
 		{"a revert", outcomeReverted, true},
-		{"the control: a node error no rule makes the caller's", outcomeNoRuleKnows, false},
+		{"the control: a provider fault", outcomeNodeInternal, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			counters := newOutcomeCounters(t)
@@ -446,6 +451,18 @@ func TestCustomerOutcome_EveryInterface(t *testing.T) {
 			nodes: []relayEndNode{{"node-a", relayEndReply(http.StatusOK, `{"data":{"executeTransaction":{"effects":{"status":"SUCCESS","digest":"`+relayEndSuiDigest+`"}}}}`, 0)}},
 			body:  relayEndSuiGraphQLSubmit, connection: http.MethodPost,
 			want: counted{outcome: "answer", notFound: "false"},
+		},
+		{
+			// R-G: a 2xx reply carrying an error no row recognises is unknown, not C3, though its
+			// verdict (NODE_UNRECOGNIZED_ERROR) rides on the node-capability subcategory to be
+			// retried without blame.
+			name: "GraphQL: an error no row recognises inside a 200 is unknown", chainID: "SUI", apiInterface: spectypes.APIInterfaceGraphQL, parser: relayEndSuiGraphQLParser,
+			nodes: []relayEndNode{
+				{"node-a", relayEndReply(http.StatusOK, outcomeGraphQLNoRuleKnows, 0)},
+				{"node-b", relayEndReply(http.StatusOK, outcomeGraphQLNoRuleKnows, 0)},
+			},
+			body: `{"query":"query { chainIdentifier }"}`, connection: http.MethodPost,
+			want: counted{outcome: "unknown", notFound: "false"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

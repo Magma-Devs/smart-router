@@ -107,6 +107,12 @@ func TestClassOfAnswer(t *testing.T) {
 		{"a node at fault", http.StatusOK, common.RouterErrorChainNEARNotSyncedYet, common.RelayResult{}, AnswerClassProviderFault},
 		{"the sender's at-fault verdict", http.StatusOK, nil, common.RelayResult{IsNodeAtFault: true}, AnswerClassProviderFault},
 		{"an error no rule recognises", http.StatusOK, common.RouterErrorUnknown, common.RelayResult{}, AnswerClassUnknown},
+		// NODE_UNRECOGNIZED_ERROR is two of Part I's rows by its status: unknown under a 2xx, a 1xx or
+		// a 3xx (R-G), C3 under a 4xx no row recognises.
+		{"an error no row recognises inside a 200", http.StatusOK, common.RouterErrorNodeUnrecognizedError, common.RelayResult{}, AnswerClassUnknown},
+		{"the same inside a 200, flagged capability by the sender", http.StatusOK, common.RouterErrorNodeUnrecognizedError, common.RelayResult{IsNodeCapability: true}, AnswerClassUnknown},
+		{"a redirect no row recognises", http.StatusMovedPermanently, common.RouterErrorNodeUnrecognizedError, common.RelayResult{}, AnswerClassUnknown},
+		{"a 4xx no row recognises", http.StatusConflict, common.RouterErrorNodeUnrecognizedError, common.RelayResult{}, AnswerClassCannotServe},
 		{"no verdict at all", http.StatusOK, nil, common.RelayResult{}, AnswerClassUnknown},
 	} {
 		require.Equal(t, tc.want, ClassOfAnswer(tc.status, tc.verdict, tc.result), tc.name)

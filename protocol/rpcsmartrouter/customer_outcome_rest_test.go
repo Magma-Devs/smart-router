@@ -64,6 +64,12 @@ func TestCustomerOutcome_REST(t *testing.T) {
 			counted{outcome: "cannot_serve", notFound: "false"},
 		},
 		{
+			// Part I's C3 row: "a 4xx no row recognises" (a 409 with no chain row). Its verdict,
+			// NODE_UNRECOGNIZED_ERROR, is R-G's unknown only below a 4xx.
+			"a bare 409 no row names is cannot serve", both(http.StatusConflict, ""), outcomeCosmosBalance,
+			counted{outcome: "cannot_serve", notFound: "false"},
+		},
+		{
 			// "REST: 413 C2, reason over_limit": R-D's over_limit.
 			"a bare 413 is over_limit", both(http.StatusRequestEntityTooLarge, ""), outcomeCosmosBalance,
 			counted{outcome: "over_limit", notFound: "false"},
