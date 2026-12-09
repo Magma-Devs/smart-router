@@ -135,9 +135,11 @@ type verificationDebugCheck struct {
 // verificationDebugRetry is one check of a provider on the retry schedule: the spec
 // verification's name and the add-on and extension its value covers, or wholePass for a
 // failure no single check owns (a url that could not be dialed), which re-runs them all.
-// FailedAs is the name its failure is published under when it is not the check's own, as
-// the gauge's check label and the logs give it: latest-block, for a check that measures
-// from the node's head when the head read failed (MAG-5729).
+// FailedAs is the name its failure was charged to when it is not the check's own
+// (chainlib.ProviderAdmission.FailedAs): latest-block, for a check that measures from the
+// node's head when the head read failed (MAG-5729). The gauge's check label and the logs
+// give that name when this failure is the one they publish; a url refused first under an
+// earlier check is published under that one.
 type verificationDebugRetry struct {
 	Check        string    `json:"check,omitempty"`
 	Addon        string    `json:"addon,omitempty"`
