@@ -55,7 +55,8 @@ func readPartUpstream(t *testing.T, readPart func(ids []string) string) string {
 // under the first read's id, the second read gets the router's object, not a copy of the first's
 // answer under its own id; an object under an id neither read has answers neither (C5). Only an error
 // object under no id, a node's refusal of the whole batch, stands for every read, each under its own
-// id (decision 11 of the PR); a result under no id cannot say which read it answers, and answers none.
+// id (pending a product decision: Part I R-O says nothing of a read element answered by a reply that
+// is not its own element); a result under no id cannot say which read it answers, and answers none.
 func TestWriteBatchSplit_ANodesObjectAnswersOnlyTheReadWhoseIDItCarries(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
@@ -98,7 +99,7 @@ func TestWriteBatchSplit_ANodesObjectAnswersOnlyTheReadWhoseIDItCarries(t *testi
 			},
 			func(t *testing.T, object json.RawMessage, id string) {
 				require.JSONEq(t, `{"jsonrpc":"2.0","id":`+id+`,"error":{"code":-32600,"message":"batch too large"}}`, string(object),
-					"the node's refusal of the whole batch, under the read's own id, so the client can pair it (decision 11)")
+					"the node's refusal of the whole batch, under the read's own id, so the client can pair it")
 			},
 			nil,
 		},
