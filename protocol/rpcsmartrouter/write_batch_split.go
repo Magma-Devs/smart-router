@@ -59,10 +59,10 @@ type writeBatchSplit struct {
 	elements      []chainlib.BatchElement
 	reads, writes writeBatchPart
 	// writeHashes is each write's hash by its position in the batch, computed from the write alone
-	// with its chain's formula (writeTxHash), for a write part of several writes: the router computes
-	// no hash for a batch, and Part I R-O wants one per element ("Lava-Write-Outcome and Lava-Tx-Hash
-	// ... one value per element"; "Both router elements carry router_error, guid and tx_hash in
-	// data"). A write part of one write states its own hash.
+	// with its chain's formula (writeTxHash): the router computes no hash for a batch, and a write the
+	// part's reply holds no element for gets the router's, which carries one (Part I R-O: "Both router
+	// elements carry router_error, guid and tx_hash in data"; "Lava-Write-Outcome and Lava-Tx-Hash ...
+	// one value per element"). A write part of one write that states its own hash keeps it.
 	writeHashes map[int]string
 	// readsRouterOnly and writesRouterOnly are set by writeBatchReply: every object of that part in the
 	// client's reply is the router's own (partFallbackObject), or the part holds notifications alone and
@@ -147,14 +147,16 @@ func (rpcss *RPCSmartRouterServer) splitWriteBatch(ctx context.Context, protocol
 	if chainlib.GetStateful(split.reads.message) == common.CONSISTENCY_SELECT_ALL_PROVIDERS || !statesWriteOutcome(split.writes.message) {
 		return nil, false
 	}
-	if len(writeMembers) > 1 {
-		split.writeHashes = make(map[int]string, len(writeMembers))
-		for _, position := range split.writes.positions {
-			if write, err := parse(ctx, members[position]); err == nil {
-				if hash := rpcss.writeTxHash(write, nil); hash != "" {
-					split.writeHashes[position] = hash
-				}
+	split.writeHashes = make(map[int]string, len(writeMembers))
+	for _, position := range split.writes.positions {
+		write := split.writes.message
+		if len(writeMembers) > 1 {
+			if write, err = parse(ctx, members[position]); err != nil {
+				continue
 			}
+		}
+		if hash := rpcss.writeTxHash(write, nil); hash != "" {
+			split.writeHashes[position] = hash
 		}
 	}
 	return split, true
@@ -236,7 +238,6 @@ func (rpcss *RPCSmartRouterServer) sendWriteBatchSplit(ctx context.Context, anal
 func (rpcss *RPCSmartRouterServer) writeBatchReply(ctx context.Context, apiName string, split *writeBatchSplit, reads, writes partOutcome, err error) *common.RelayResult {
 	objects := make([][]byte, len(split.elements))
 	stated := statedWriteValues(split, writes.result)
-	stated.addComputedHashes(split.writeHashes)
 	routerReads := rpcss.fillPartObjects(ctx, objects, split, split.reads, reads, nil)
 	routerWrites := rpcss.fillPartObjects(ctx, objects, split, split.writes, writes, &stated)
 	split.readsRouterOnly = allRouterObjects(split, split.reads, routerReads)
@@ -311,41 +312,108 @@ func mergedPartMetadata(writes, reads *common.RelayResult) []pairingtypes.Metada
 // fillPartObjects puts each of part's requests with an id its object in objects, at its position in
 // the batch: the one the part's reply holds for it, or, when the reply holds none, the router's own
 // (partFallbackObject). stated is the write part's stated values (statedWriteValues), nil for the
-// read part. It returns the positions that got the router's own object.
-func (rpcss *RPCSmartRouterServer) fillPartObjects(ctx context.Context, objects [][]byte, split *writeBatchSplit, part writeBatchPart, outcome partOutcome, stated *writeValues) map[int]bool {
+// read part; a write that gets the router's element gets its hash there too, so Router-Tx-Hash names
+// what the element carries. It returns the positions whose object is the router's own, each with the
+// write outcome that object states ("" for a read).
+func (rpcss *RPCSmartRouterServer) fillPartObjects(ctx context.Context, objects [][]byte, split *writeBatchSplit, part writeBatchPart, outcome partOutcome, stated *writeValues) map[int]string {
 	elements := make([]chainlib.BatchElement, len(part.positions))
 	for i, position := range part.positions {
 		elements[i] = split.elements[position]
 	}
-	replies := partReplyObjects(partReplyBody(outcome), partReplyStatus(outcome), elements)
-	routers := map[int]bool{}
+	status := partReplyStatus(outcome)
+	replies, unnamed := partReplyObjects(partReplyBody(outcome), status, elements)
+	routers := map[int]string{}
 	guid := requestGUID(ctx)
 	for i, position := range part.positions {
 		if elements[i].ID == nil {
 			continue
 		}
+		if stated == nil {
+			if replies[i] != nil {
+				objects[position] = replies[i]
+				continue
+			}
+			objects[position] = rpcss.partFallbackObject(ctx, elements[i], outcome, false, "", "")
+			routers[position] = ""
+			continue
+		}
+		hash := statedValue(stated.hashes, position)
+		if hash == "" {
+			hash = split.writeHashes[position]
+		}
 		if replies[i] != nil {
 			objects[position] = replies[i]
-			if stated != nil && statedValue(stated.hashes, position) != "" && routerElementWithoutHash(replies[i], guid) {
-				// The write part's reply to a batch of writes is the router's own element (an unknown
-				// or not-sent write), built with no hash: the router computes none for a batch. It is
-				// built again with the hash computed for this write (writeBatchSplit.writeHashes), as
-				// every router element carries one (R-O).
-				objects[position] = rpcss.partFallbackObject(ctx, elements[i], outcome, stated, position)
+			if verdict, own := routerWriteElement(replies[i], guid); own {
+				// The write part's own reply is the router's element (an unknown or not-sent write).
+				// One built with no hash, as the router computes none for a batch, is built again with
+				// the hash computed for this write, as every router element carries one (R-O).
+				if gjson.GetBytes(replies[i], "error.data.tx_hash").String() == "" && hash != "" {
+					objects[position] = rpcss.partFallbackObject(ctx, elements[i], outcome, true, verdict, hash)
+					stated.hashes[position] = hash
+				}
+				routers[position] = verdict
 			}
 			continue
 		}
-		objects[position] = rpcss.partFallbackObject(ctx, elements[i], outcome, stated, position)
-		routers[position] = true
+		verdict := rpcss.unansweredWriteVerdict(statedValue(stated.outcomes, position), status, unnamed)
+		objects[position] = rpcss.partFallbackObject(ctx, elements[i], outcome, true, verdict, hash)
+		if hash != "" {
+			stated.hashes[position] = hash
+		}
+		routers[position] = verdict
 	}
 	return routers
 }
 
-// routerElementWithoutHash reports whether object is the router's own element of this request (Part I
-// §2: "it is the router's only when that guid equals the reply's Lava-Guid") with no hash in its data.
-func routerElementWithoutHash(object []byte, guid string) bool {
+// routerWriteElement reports whether object is the router's own element of this request (Part I §2:
+// "it is the router's only when that guid equals the reply's Lava-Guid"), and the write outcome it
+// states.
+func routerWriteElement(object []byte, guid string) (verdict string, own bool) {
 	data := gjson.GetBytes(object, "error.data")
-	return guid != "" && data.Get("router_error").Exists() && data.Get("guid").String() == guid && data.Get("tx_hash").String() == ""
+	if guid == "" || !data.Get("router_error").Exists() || data.Get("guid").String() != guid {
+		return "", false
+	}
+	return data.Get("write_outcome").String(), true
+}
+
+// unansweredWriteVerdict is the outcome of a write its part's reply holds no element for, which gets
+// the router's element (Part I R-O: a write element is "the copy R-L picks for that transaction"):
+//
+//   - the verdict its part stated for it, rejected, not_sent or unknown, the one R-L gives its copies;
+//   - else, when the part forwarded its node's answer with no verdict, the verdict of the object in
+//     that answer that names no request (unnamed: under id null, no id or an id the part did not
+//     send), read by the row that reads the same reply to a lone write: a node's error under a 2xx, or
+//     one the registry flags as the node's answer under any other status (readJSONRPCAnswer), or a
+//     401, 402 or 403, is the node refusing the whole part, so rejected. Its element is
+//     NODE_REPLY_UNFRAMED (R-O: "A write element rejected for which no copy returned an array element
+//     that rejects it ... gets the router's NODE_REPLY_UNFRAMED element");
+//   - else unknown: no row gives a definite verdict, and a write the router cannot place may have run
+//     (Part I R-L). A transaction the node already holds is not a refusal, and a write the part stated
+//     accepted has no element of the router's that says so, so both are unknown too.
+func (rpcss *RPCSmartRouterServer) unansweredWriteVerdict(stated string, status int, unnamed []byte) string {
+	switch stated {
+	case writeOutcomeRejected, writeOutcomeNotSent, writeOutcomeUnknown:
+		return stated
+	case writeOutcomeAccepted:
+		return writeOutcomeUnknown
+	}
+	if unnamed == nil || !gjson.GetBytes(unnamed, "error").IsObject() || !rpcInterfaceMessages.IsJsonrpcReply(unnamed) {
+		return writeOutcomeUnknown
+	}
+	if statusEvidence(status) == copyRefused {
+		return writeOutcomeRejected
+	}
+	scope := rpcss.directRelayChainScope()
+	switch readJSONRPCAnswer(status, unnamed, scope, false) {
+	case answerUnder2xx, nodesVerdictUnderStatus:
+		verdict, _ := classifyDirectRPCErrorIn(&routersession.HTTPStatusError{StatusCode: status, Body: unnamed}, scope, common.TransportJsonRPC)
+		if alreadyKnownVerdict(verdict) {
+			return writeOutcomeUnknown
+		}
+		return writeOutcomeRejected
+	default:
+		return writeOutcomeUnknown
+	}
 }
 
 // allRouterObjects reports whether none of part's node replies reached the client: every request of
@@ -353,9 +421,9 @@ func routerElementWithoutHash(object []byte, guid string) bool {
 // result). A part of notifications alone puts nothing in the client's reply, so none of its replies
 // reached the client either (Part I R-O: "A write element sent as a notification (no id) gets no
 // reply element").
-func allRouterObjects(split *writeBatchSplit, part writeBatchPart, routers map[int]bool) bool {
+func allRouterObjects(split *writeBatchSplit, part writeBatchPart, routers map[int]string) bool {
 	for _, position := range part.positions {
-		if split.elements[position].ID != nil && !routers[position] {
+		if _, router := routers[position]; split.elements[position].ID != nil && !router {
 			return false
 		}
 	}
@@ -409,16 +477,6 @@ func statedWriteValues(split *writeBatchSplit, writes *common.RelayResult) write
 	}
 }
 
-// addComputedHashes gives each write the part stated no hash of its own the hash the router computed
-// for it (writeBatchSplit.writeHashes).
-func (v writeValues) addComputedHashes(computed map[int]string) {
-	for position, hash := range computed {
-		if statedValue(v.hashes, position) == "" {
-			v.hashes[position] = hash
-		}
-	}
-}
-
 // statedValue is a write's stated value, "" for none: "-" states nothing either.
 func statedValue(values map[int]string, position int) string {
 	if value := values[position]; value != "-" {
@@ -430,11 +488,11 @@ func statedValue(values map[int]string, position int) string {
 // splitWriteOutcomeHeaders is metadata with Router-Write-Outcome and Router-Tx-Hash as a batch carries
 // them: one value per request, in the batch's order, "-" for a read (Part I §2, "on a batch, one value
 // per element in the client's element order, - for a read element", and R-O, Q113). Each write gets
-// what the write part stated for it (statedWriteValues). A write the part's reply held no object for
-// gets the router's unknown object (partFallbackObject), so its value is unknown when the part stated
-// none; a write forwarded without a verdict reads "-". Router-Tx-Hash is left out when no write has a
+// what the write part stated for it (statedWriteValues). A write whose object is the router's own
+// (routerWrites, fillPartObjects's result) gets the outcome that object states; a write forwarded
+// with its node's element and no verdict reads "-". Router-Tx-Hash is left out when no write has a
 // hash.
-func splitWriteOutcomeHeaders(metadata []pairingtypes.Metadata, split *writeBatchSplit, stated writeValues, routerWrites map[int]bool) []pairingtypes.Metadata {
+func splitWriteOutcomeHeaders(metadata []pairingtypes.Metadata, split *writeBatchSplit, stated writeValues, routerWrites map[int]string) []pairingtypes.Metadata {
 	withMissing := func(values map[int]string, missing func(position int) string) (map[int]string, bool) {
 		byPosition := make(map[int]string, len(values))
 		anyValue := false
@@ -447,12 +505,13 @@ func splitWriteOutcomeHeaders(metadata []pairingtypes.Metadata, split *writeBatc
 		}
 		return byPosition, anyValue
 	}
-	outcomes, anyOutcome := withMissing(stated.outcomes, func(position int) string {
-		if routerWrites[position] {
-			return writeOutcomeUnknown
+	outcomes, anyOutcome := withMissing(stated.outcomes, func(int) string { return "-" })
+	for position, verdict := range routerWrites {
+		if _, write := outcomes[position]; write && verdict != "" {
+			outcomes[position] = verdict
+			anyOutcome = true
 		}
-		return "-"
-	})
+	}
 	hashes, anyHash := withMissing(stated.hashes, func(int) string { return "-" })
 
 	kept := make([]pairingtypes.Metadata, 0, len(metadata)+2)
@@ -530,36 +589,41 @@ func partReplyStatus(outcome partOutcome) int {
 //
 // An object with no id, or a null one no request with id null is left to take, names no request:
 //
-//   - a part of one request holds one request, so such an object is the node's answer to it
-//     (decision 2 of the PR: forwarded, not the provider's fault, until Part I is amended);
-//   - in a part of several, only an error object can stand for them all: a node's refusal of the whole
-//     batch it could not read. It answers each request with an id that no object answered, under that
-//     request's id. A result under no id answers none of them: it cannot say which it answers.
+//   - a read part of one read holds one read, so such an object is the node's answer to it (pending a
+//     product decision: forwarded, not the provider's fault, until Part I is amended);
+//   - in a read part of several, only an error object can stand for them all: a node's refusal of the
+//     whole batch it could not read. It answers each read with an id that no object answered, under
+//     that read's id. A result under no id answers none of them: it cannot say which it answers.
 //
-// A reply under an error status (status, outside 2xx) that is one JSON-RPC error object refuses the
-// whole part, whatever id it carries, as a vendor's 429 does: it answers every read of the part with
-// an id, under that read's id. Part I R-O says nothing of a read element answered by a copy's non-array
-// reply; filling a read from it is decision 11, for Omer.
+// A reply under an error status (status, outside 2xx) that is one JSON-RPC error object answers the
+// request whose id it carries, a write included, and refuses the rest of the part, as a vendor's 429
+// does: it answers every other read of the part with an id, under that read's id. Part I R-O says
+// nothing of a read element answered by a copy's non-array reply; filling a read from it is pending a
+// product decision.
 //
-// A write is never answered by an object that does not carry its own id: not by an error under an
-// error status, and not by an error that stands for a part of several requests. Part I R-O gives a
-// write element "the copy R-L picks for that transaction", and "A write element rejected for which no
-// copy returned an array element that rejects it (only non-array replies, such as a copy's bare 429 /
-// 401 / 402 / 403) gets the router's NODE_REPLY_UNFRAMED element". Such a write gets the router's
-// object for the verdict its part stated (partFallbackObject): NODE_REPLY_UNFRAMED when rejected (a
-// 401, 402 or 403, whatever its body), OUTCOME_UNKNOWN when it may have run (a 429, ticket 5232; a
-// 5xx). A part of one request still takes an object under no id or id null as its answer (decision 2).
-func partReplyObjects(body []byte, status int, elements []chainlib.BatchElement) [][]byte {
-	objects := make([][]byte, len(elements))
+// A write is answered by the object that carries its own id, whatever the reply's status: that object
+// is the node's element for that write (Part I R-O: "matching node elements to request elements by
+// id"; a write element is "the copy R-L picks for that transaction"), untouched, with the verdict its
+// part stated, the one R-L gives the same reply to a lone write. It is never answered by an object
+// that does not carry its own id: "A write element rejected for which no copy returned an array element
+// that rejects it (only non-array replies, such as a copy's bare 429 / 401 / 402 / 403) gets the
+// router's NODE_REPLY_UNFRAMED element". Such a write gets the router's object for its verdict
+// (unansweredWriteVerdict, partFallbackObject), and unnamed, the object that names no request, is
+// returned for that verdict.
+func partReplyObjects(body []byte, status int, elements []chainlib.BatchElement) (objects [][]byte, unnamed []byte) {
+	objects = make([][]byte, len(elements))
 	trimmed, _ := trimmedJSON(body)
 	if len(trimmed) == 0 || !json.Valid(trimmed) {
-		return objects
+		return objects, nil
 	}
 	parsed := gjson.ParseBytes(trimmed)
 	if (status < http.StatusOK || status >= http.StatusMultipleChoices) && parsed.IsObject() &&
 		parsed.Get("error").IsObject() && rpcInterfaceMessages.IsJsonrpcReply(trimmed) {
+		if id, _, _, found := objectID(parsed); !found || !answerByID(objects, elements, id, trimmed) {
+			unnamed = trimmed
+		}
 		fillUnanswered(objects, elements, trimmed, true)
-		return objects
+		return objects, unnamed
 	}
 	var candidates []gjson.Result
 	switch {
@@ -568,7 +632,7 @@ func partReplyObjects(body []byte, status int, elements []chainlib.BatchElement)
 	case parsed.IsObject():
 		candidates = []gjson.Result{parsed}
 	}
-	var unnamed []byte // the first JSON-RPC object with no id, or a null one no request took
+	// unnamed is the first JSON-RPC object with no id, or a null one no request took.
 	unnamedIsError := false
 	var foreign []byte // the first JSON-RPC object under an id no request of the part has
 	for _, member := range candidates {
@@ -587,10 +651,7 @@ func partReplyObjects(body []byte, status int, elements []chainlib.BatchElement)
 			foreign = raw
 		}
 	}
-	switch {
-	case unnamed != nil && len(elements) == 1:
-		fillUnanswered(objects, elements, unnamed, false)
-	case unnamed != nil && unnamedIsError:
+	if unnamed != nil && (len(elements) == 1 || unnamedIsError) {
 		fillUnanswered(objects, elements, unnamed, true)
 	}
 	if foreign != nil && len(elements) == 1 && objects[0] == nil && elements[0].ID != nil && !elements[0].Write {
@@ -600,7 +661,10 @@ func partReplyObjects(body []byte, status int, elements []chainlib.BatchElement)
 		// already failed it as the provider's (C5), and no other provider answered.
 		objects[0] = foreign
 	}
-	return objects
+	if unnamed == nil {
+		unnamed = foreign
+	}
+	return objects, unnamed
 }
 
 // answerByID puts raw, a node's object under id, at the first request of elements not yet answered
@@ -653,10 +717,10 @@ func withIDMember(object, id []byte) []byte {
 }
 
 // partFallbackObject is the router's own object for a request its part's reply holds none for, under
-// the request's id. stated is the write part's stated values (statedWriteValues), nil for a read.
+// the request's id. A write's verdict is unansweredWriteVerdict's, and txHash its hash.
 //
-// A write's object follows the outcome the write part stated for it, and carries its hash and the
-// guid in data (Part I R-O: "Both router elements carry router_error, guid and tx_hash in data"):
+// A write's object follows that verdict, and carries its hash and the guid in data (Part I R-O: "Both
+// router elements carry router_error, guid and tx_hash in data"):
 //
 //   - rejected: NODE_REPLY_UNFRAMED, with write_outcome rejected and the rejection's HTTP status in
 //     node_status. The node did answer, with a reply that is not an array and so has no element to
@@ -673,15 +737,13 @@ func withIDMember(object, id []byte) []byte {
 // could serve it, else NO_PROVIDER_ANSWER. A read's object is compact, as a read's is in the router's
 // reply to a batch that holds a write (writeOutcomeReply): its code, a short sentence, and
 // router_error alone in data, and the guid too on a WebSocket frame, which has no Router-Guid header.
-func (rpcss *RPCSmartRouterServer) partFallbackObject(ctx context.Context, element chainlib.BatchElement, outcome partOutcome, stated *writeValues, position int) []byte {
+func (rpcss *RPCSmartRouterServer) partFallbackObject(ctx context.Context, element chainlib.BatchElement, outcome partOutcome, write bool, verdict, txHash string) []byte {
 	err := outcome.err
 	guid := requestGUID(ctx)
-	write := stated != nil
 	var replyElement chainlib.RouterReplyElement
 	if write {
-		txHash := statedValue(stated.hashes, position)
 		fields := map[string]string{"guid": guid, "tx_hash": txHash}
-		switch statedValue(stated.outcomes, position) {
+		switch verdict {
 		case writeOutcomeRejected:
 			fields["write_outcome"] = writeOutcomeRejected
 			fields["node_status"] = strconv.Itoa(nodeReplyStatus(outcome.result))

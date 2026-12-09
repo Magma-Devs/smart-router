@@ -1,0 +1,175 @@
+package rpcsmartrouter
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+
+	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/utils/rand"
+)
+
+// evmOtherRawTx is a second signed EVM transaction, other than evmRawTx, so each write of a batch has
+// a hash of its own.
+const evmOtherRawTx = "0x02f86c0180843b9aca00825208940000000000000000000000000000000000000001880de0b6b3a764000080c0"
+
+var evmOtherRawTxHash = hexutil.Encode(crypto.Keccak256(evmSignedTransaction(hexutil.MustDecode(evmOtherRawTx))))
+
+// writeVerdictUpstream answers a read with its recorded answer, a batch's reads with an array of them,
+// and any request that holds a write with status and body, where {id} is the id of the request's first
+// element as the router sent it.
+func writeVerdictUpstream(t *testing.T, status int, body string) string {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		request, _ := io.ReadAll(r.Body)
+		parsed := gjson.ParseBytes(request)
+		requests := []gjson.Result{parsed}
+		if parsed.IsArray() {
+			requests = parsed.Array()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(string(request), "eth_sendRawTransaction") {
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(strings.ReplaceAll(body, "{id}", requests[0].Get("id").Raw)))
+			return
+		}
+		var replies []string
+		for _, request := range requests {
+			replies = append(replies, `{"jsonrpc":"2.0","id":`+request.Get("id").Raw+`,"result":`+recordedAnswer(request.Get("method").String())+`}`)
+		}
+		if parsed.IsArray() {
+			_, _ = w.Write([]byte("[" + strings.Join(replies, ",") + "]"))
+			return
+		}
+		_, _ = w.Write([]byte(replies[0]))
+	}))
+	t.Cleanup(server.Close)
+	return server.URL
+}
+
+func sendRawTransactionRequest(id, raw string) string {
+	return `{"jsonrpc":"2.0","id":` + id + `,"method":"eth_sendRawTransaction","params":["` + raw + `"]}`
+}
+
+const chainIDRequest = `{"jsonrpc":"2.0","id":"r","method":"eth_chainId","params":[]}`
+
+// A write's own JSON-RPC error under an error status is the node's element for that write (Part I R-O:
+// "matching node elements to request elements by id"), forwarded untouched with the verdict R-L gives
+// the same reply to a lone write: a nonce too low under HTTP 400 is the node's answer, forwarded with
+// no Router-Write-Outcome, and relay_end files it CHAIN_NONCE_TOO_LOW. Before, the split put the
+// router's unknown-outcome object, "may have been broadcast", in its place, and said unknown.
+func TestWriteBatchSplit_AWritesOwnErrorUnderAnErrorStatusIsItsNodesElement(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	nodeError := `{"jsonrpc":"2.0","id":{id},"error":{"code":-32000,"message":"nonce too low"}}`
+	asCaller := `{"jsonrpc":"2.0","id":"w","error":{"code":-32000,"message":"nonce too low"}}`
+	for _, tc := range []struct {
+		name, body string
+		split      bool
+	}{
+		{"split [read, write]", "[" + chainIDRequest + "," + sendRawTransactionRequest(`"w"`, evmRawTx) + "]", true},
+		{"the same write alone", sendRawTransactionRequest(`"w"`, evmRawTx), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			relayEnds := captureRelayEnds(t)
+			reply := startFailedReplyRouter(t, writeIface("jsonrpc", "ETH1", "jsonrpc", http.MethodPost, "/", tc.body),
+				writeVerdictUpstream(t, http.StatusBadRequest, nodeError), writeVerdictUpstream(t, http.StatusBadRequest, nodeError))()
+			write := []byte(reply.body)
+			if tc.split {
+				require.Equal(t, http.StatusOK, reply.status, reply.body)
+				objects := batchReplyObjects(t, reply)
+				require.Len(t, objects, 2, reply.body)
+				require.JSONEq(t, `{"jsonrpc":"2.0","id":"r","result":`+recordedAnswer("eth_chainId")+`}`, string(objects[0]))
+				write = objects[1]
+			} else {
+				require.Equal(t, http.StatusBadRequest, reply.status, reply.body)
+			}
+			require.JSONEq(t, asCaller, string(write), "the node's element for the write, untouched")
+			require.Empty(t, reply.header.Get(common.WRITE_OUTCOME_HEADER_NAME), "the node's own answer is forwarded with no verdict")
+			require.Empty(t, reply.header.Get(common.TX_HASH_HEADER_NAME))
+			lines := relayEnds()
+			require.Len(t, lines, 1)
+			require.Equal(t, relayOutcomeNodeError, gjson.Get(lines[0], "outcome").String(), lines[0])
+			require.Equal(t, "CHAIN_NONCE_TOO_LOW", gjson.Get(lines[0], "error_code").String(), lines[0])
+			returned := false
+			for _, attempt := range gjson.Get(lines[0], "attempts").Array() {
+				if attempt.Get("part").String() != "read" && attempt.Get("returned_to_client").Bool() {
+					returned = true
+				}
+			}
+			require.True(t, returned, "a write attempt's reply reached the client: %s", lines[0])
+		})
+	}
+}
+
+// A write no object of its part's reply names, answered by an error object under id null, gets the
+// router's NODE_REPLY_UNFRAMED element with the verdict the row gives that object (Part I R-O: "A write
+// element rejected for which no copy returned an array element that rejects it ... gets the router's
+// NODE_REPLY_UNFRAMED element"): a node's -32600 under a 200, or its -32602 under a 400, is the node
+// refusing the whole part, so rejected, with the reply's status in node_status and the write's own hash
+// in tx_hash. Router-Write-Outcome and Router-Tx-Hash name what each element says, and relay_end files
+// the node's error. Before, each such write got the router's OUTCOME_UNKNOWN object, "may have been
+// broadcast", and the one-write part's element carried no hash.
+func TestWriteBatchSplit_AWriteNoObjectNamesGetsTheRowsVerdict(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	twoWrites := "[" + sendRawTransactionRequest(`"w1"`, evmRawTx) + "," + chainIDRequest + "," + sendRawTransactionRequest(`"w2"`, evmOtherRawTx) + "]"
+	oneWrite := "[" + sendRawTransactionRequest(`"w1"`, evmRawTx) + "," + chainIDRequest + "]"
+	for _, reply := range []struct {
+		status    int
+		body      string
+		errorCode string
+	}{
+		{http.StatusOK, `{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request"}}`, "USER_INVALID_REQUEST"},
+		{http.StatusBadRequest, `{"jsonrpc":"2.0","id":null,"error":{"code":-32602,"message":"invalid params"}}`, "USER_INVALID_PARAMS"},
+	} {
+		for _, tc := range []struct {
+			name, body        string
+			writes            map[int]string // position -> the write's hash
+			outcome, txHashes string
+		}{
+			{"two writes", twoWrites, map[int]string{0: evmRawTxHash0, 2: evmOtherRawTxHash}, "rejected, -, rejected", evmRawTxHash0 + ", -, " + evmOtherRawTxHash},
+			{"one write", oneWrite, map[int]string{0: evmRawTxHash0}, "rejected, -", evmRawTxHash0 + ", -"},
+		} {
+			t.Run(http.StatusText(reply.status)+", "+tc.name, func(t *testing.T) {
+				relayEnds := captureRelayEnds(t)
+				read := startFailedReplyRouter(t, writeIface("jsonrpc batch", "ETH1", "jsonrpc", http.MethodPost, "/", tc.body),
+					writeVerdictUpstream(t, reply.status, reply.body), writeVerdictUpstream(t, reply.status, reply.body))()
+				require.Equal(t, http.StatusOK, read.status, read.body)
+				objects := batchReplyObjects(t, read)
+				require.JSONEq(t, `{"jsonrpc":"2.0","id":"r","result":`+recordedAnswer("eth_chainId")+`}`, string(objects[1]), "the read keeps its answer")
+				for position, hash := range tc.writes {
+					var write routerWriteReply
+					require.NoError(t, json.Unmarshal(objects[position], &write), string(objects[position]))
+					require.JSONEq(t, `"w`+string(rune('1'+position/2))+`"`, string(write.ID))
+					require.Equal(t, chainlib.RouterReplyNodeReplyUnframed.Code, write.Error.Code, string(objects[position]))
+					require.Equal(t, chainlib.RouterReplyNodeReplyUnframed.Name, write.Error.Data["router_error"])
+					require.Equal(t, writeOutcomeRejected, write.Error.Data["write_outcome"])
+					require.Equal(t, strconv.Itoa(reply.status), write.Error.Data["node_status"])
+					require.Equal(t, hash, write.Error.Data["tx_hash"], "the write's own hash")
+					require.Equal(t, read.guid, write.Error.Data["guid"])
+				}
+				require.Equal(t, tc.outcome, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+				require.Equal(t, tc.txHashes, read.header.Get(common.TX_HASH_HEADER_NAME))
+				lines := relayEnds()
+				require.Len(t, lines, 1)
+				require.Equal(t, relayOutcomeNodeError, gjson.Get(lines[0], "outcome").String(), lines[0])
+				require.Equal(t, reply.errorCode, gjson.Get(lines[0], "error_code").String(), lines[0])
+			})
+		}
+	}
+}
