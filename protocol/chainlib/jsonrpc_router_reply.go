@@ -144,7 +144,8 @@ func (e *JSONRPCPathNotServedError) sentence() string {
 // element in the client's order, an element that is no request object read as one with no method:
 // the caller looks up which of them are writes, so the refusal states their outcome (Part I R-C, "A
 // refused batch gets one JSON-RPC error object ... with data.write_outcome: not_sent when it holds a
-// write"; withRequestWrites). Only an element with no method cannot be told to be a write.
+// write"; withRequestWrites). That holds for a body that is no array too, and for a request whose other
+// members the parser cannot read: only an element that names no method cannot be told to be a write.
 func parseJsonRPCRequests(data []byte) (msgs []rpcInterfaceMessages.JsonrpcMessage, isBatch bool, err error) {
 	msgs, isBatch, err = rpcInterfaceMessages.ParseJsonRPCMsgWithBatchFlag(data)
 	if err != nil {
@@ -165,22 +166,37 @@ func parseJsonRPCRequests(data []byte) (msgs []rpcInterfaceMessages.JsonrpcMessa
 	return msgs, isBatch, nil
 }
 
-// readableRequests is each element of a batch body the parser refused as a whole, read on its own: an
-// element that is no request object (a number, a string, null) is one with no method. It is nil for a
-// body that is no array.
+// readableRequests is each request of a body the parser refused as a whole, read on its own: each
+// element of a batch, or the one body that is no array. An element whose other members the parser
+// cannot read ("jsonrpc": 2.0, a string "error") still names its method; an element that is no request
+// object (a number, a string, null), or whose method is no string, is one with no method.
 func readableRequests(data []byte) []rpcInterfaceMessages.JsonrpcMessage {
+	body := rpcInterfaceMessages.TrimUTF8BOM(data)
 	var elements []json.RawMessage
-	if json.Unmarshal(rpcInterfaceMessages.TrimUTF8BOM(data), &elements) != nil {
-		return nil
+	if json.Unmarshal(body, &elements) != nil {
+		elements = []json.RawMessage{body}
 	}
 	msgs := make([]rpcInterfaceMessages.JsonrpcMessage, len(elements))
 	for idx, element := range elements {
-		var msg rpcInterfaceMessages.JsonrpcMessage
-		if json.Unmarshal(element, &msg) == nil {
-			msgs[idx] = msg
-		}
+		msgs[idx] = readableRequest(element)
 	}
 	return msgs
+}
+
+// readableRequest is element read as the parser reads a request when it can; otherwise only its method,
+// which is all the refusal needs to tell a write (withRequestWrites).
+func readableRequest(element json.RawMessage) rpcInterfaceMessages.JsonrpcMessage {
+	var msg rpcInterfaceMessages.JsonrpcMessage
+	if json.Unmarshal(element, &msg) == nil {
+		return msg
+	}
+	var named struct {
+		Method string `json:"method"`
+	}
+	if json.Unmarshal(element, &named) == nil {
+		return rpcInterfaceMessages.JsonrpcMessage{Method: named.Method}
+	}
+	return rpcInterfaceMessages.JsonrpcMessage{}
 }
 
 // jsonRPCRouterReply is one reply the JSON-RPC or Tendermint RPC listener writes itself.

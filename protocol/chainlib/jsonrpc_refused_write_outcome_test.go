@@ -73,6 +73,14 @@ func TestJSONRPCRefusal_ARefusedWriteStatesNotSent(t *testing.T) {
 		{"a batch of a write and null", "[" + request("1", "send_tx") + ",null]", "null", "Every request must name a method.", "not_sent, -"},
 		{"a batch of a write and a number", "[" + request("1", "send_tx") + ",5]", "null", "The request body is not a JSON-RPC request object or a batch of them.", "not_sent, -"},
 		{"a batch of a read and a number", "[" + request("1", "read_block") + ",5]", "null", "The request body is not a JSON-RPC request object or a batch of them.", ""},
+		// A request whose other members the parser cannot read still names its method, as a single
+		// body or in a batch: the router can tell the write (2b r4 on #955).
+		{"a write whose jsonrpc is a number", `{"jsonrpc":2.0,"id":1,"method":"send_tx","params":[]}`, "1", "The request body is not a JSON-RPC request object or a batch of them.", "not_sent"},
+		{"a batch of a write whose jsonrpc is a number", `[{"jsonrpc":2.0,"id":1,"method":"send_tx","params":[]}]`, "null", "The request body is not a JSON-RPC request object or a batch of them.", "not_sent"},
+		{"a batch of that write and a request with no method", `[{"jsonrpc":2.0,"id":1,"method":"send_tx","params":[]},{"id":2}]`, "null", "The request body is not a JSON-RPC request object or a batch of them.", "not_sent, -"},
+		{"a write with a string error member", `{"jsonrpc":"2.0","id":1,"method":"send_tx","params":[],"error":"x"}`, "1", "The request body is not a JSON-RPC request object or a batch of them.", "not_sent"},
+		{"a batch of a write and a read with a string error member", "[" + request("1", "send_tx") + `,{"jsonrpc":"2.0","id":2,"method":"read_block","error":"x"}]`, "null", "The request body is not a JSON-RPC request object or a batch of them.", "not_sent, -"},
+		{"a read whose jsonrpc is a number", `{"jsonrpc":2.0,"id":1,"method":"read_block"}`, "1", "The request body is not a JSON-RPC request object or a batch of them.", ""},
 	}
 	for _, iface := range []struct{ apiInterface, connectionType string }{
 		{spectypes.APIInterfaceJsonRPC, http.MethodPost},
