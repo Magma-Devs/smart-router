@@ -50,15 +50,15 @@ func TestRequestNamedByURL(t *testing.T) {
 	}
 }
 
-// MAG-5422: GET /debug/relay-errors names a request as relay_end does, end to end through the relay,
-// for a node error and for a protocol error alike. An unlisted REST path, which is the caller's own
-// path and may carry a credential, is counted as Default-REDACTED; a listed one loses its leading
-// slash. Before, both kept the path as written.
 // debugRouteNodeError, under a 404, is a node error the tally counts against the provider: one that
 // does not serve what was asked. The caller's mistake (a 400, Cosmos code 3) is no provider's node
 // error and stays off the tally (MAG-5250, Part I R-0.3).
 const debugRouteNodeError = `{"code":5,"message":"block not found"}`
 
+// MAG-5422: GET /debug/relay-errors names a request as relay_end does, end to end through the relay,
+// for a node error and for a protocol error alike. An unlisted REST path, which is the caller's own
+// path and may carry a credential, is counted as Default-REDACTED; a listed one loses its leading
+// slash. Before, both kept the path as written.
 func TestDebugRelayErrors_NameARequestAsRelayEndDoes(t *testing.T) {
 	rand.InitRandomSeed()
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })

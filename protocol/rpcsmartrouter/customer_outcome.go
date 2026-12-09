@@ -148,7 +148,7 @@ func customerOutcomeOf(in relayEndInput, end *relayEnd, returned *relayEndAttemp
 				status = returned.statusCode
 			}
 		}
-		return outcomeOfAnswer(relaycore.ClassOfAnswer(status, verdict, *in.result), verdict)
+		return outcomeOfAnswer(relaycore.ClassOfAnswer(status, verdict, *in.result), verdict, end.apiInterface)
 	case relayOutcomeWriteUnknown:
 		return outcomeOf(metrics.RequestOutcomeOutcomeUnknown)
 	case relayOutcomeRouterError:
@@ -157,14 +157,15 @@ func customerOutcomeOf(in relayEndInput, end *relayEnd, returned *relayEndAttemp
 	return outcomeOfFailedRelay(in, end)
 }
 
-// outcomeOfAnswer is the outcome of a request whose reply is a provider's answer of class class,
-// classified as verdict.
-func outcomeOfAnswer(class relaycore.AnswerClass, verdict *common.RouterError) customerOutcome {
+// outcomeOfAnswer is the outcome of a request on apiInterface whose reply is a provider's answer of
+// class class, classified as verdict.
+func outcomeOfAnswer(class relaycore.AnswerClass, verdict *common.RouterError, apiInterface string) customerOutcome {
 	switch class {
 	case relaycore.AnswerClassCallersMistake:
 		// A C2 whose reason is over_limit is its own number (R-D): a chain row's declared reason, or
-		// the bare REST 413 (Part I, the bare-status table).
-		if verdict != nil && (verdict.Reason == spectypes.ErrorReasonOverLimit || verdict == common.RouterErrorUserRequestTooLarge) {
+		// a bare REST 413, the one bare status Part I's table reads as C2 over_limit.
+		if verdict != nil && (verdict.Reason == spectypes.ErrorReasonOverLimit ||
+			(verdict == common.RouterErrorUserRequestTooLarge && apiInterface == spectypes.APIInterfaceRest)) {
 			return outcomeOverLimit
 		}
 		return outcomeCallerError
@@ -215,12 +216,12 @@ func outcomeOfFailedRelay(in relayEndInput, end *relayEnd) customerOutcome {
 	if chosen := chosenUpstreamReply(in.result, end.attempts); chosen != nil {
 		// The upstream's error status the client got, the relay processor's pick (Part I R-K).
 		verdict := upstreamAnswerVerdict(in, end.chain, chosen)
-		return outcomeOfAnswer(relaycore.ClassOfAnswer(chosen.statusCode, verdict, common.RelayResult{}), verdict)
+		return outcomeOfAnswer(relaycore.ClassOfAnswer(chosen.statusCode, verdict, common.RelayResult{}), verdict, end.apiInterface)
 	}
 	if class, verdict, answered := bestUpstreamAnswerClass(end.attempts, func(attempt *relayEndAttempt) *common.RouterError {
 		return upstreamAnswerVerdict(in, end.chain, attempt)
 	}); answered {
-		return outcomeOfAnswer(class, verdict)
+		return outcomeOfAnswer(class, verdict, end.apiInterface)
 	}
 	if end.outcome == relayOutcomeNoAnswer || errors.Is(err, context.DeadlineExceeded) || len(end.attempts) > end.attempts.notSent() {
 		return outcomeOf(metrics.RequestOutcomeNoProviderAnswer)

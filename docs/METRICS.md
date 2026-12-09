@@ -547,7 +547,10 @@ row matches is still read as the node software's server error, so it counts as
 `provider_fault`, not `unknown`. A verdict that declares no reason (such as
 `CHAIN_BLOCK_NOT_FOUND`) is `cannot_serve`, not a not-found row, and the
 router's own C2 verdicts declare no reason, so only a chain row's or a bare
-REST 413 counts `over_limit`. A chain's spec rows act only once the spec-rows
+REST 413 counts `over_limit`. A bare 413 on JSON-RPC or Tendermint RPC never
+does: it counts as today's verdict for any bare 4xx there, which is
+`caller_error` (the reply is marked not retryable). Part I R-E makes it C3,
+`cannot_serve`, and it counts so once that verdict is built. A chain's spec rows act only once the spec-rows
 stage reads them (`reads` or `all`; the default is `shadow`): until then
 Cardano's Blockfrost not-found 404 counts `cannot_serve`, not a not-found
 answer, so don't read Cardano's rate before the stage moves. A batch counts

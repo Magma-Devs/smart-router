@@ -27,7 +27,7 @@ import (
 // MAG-5250 end to end: one success-rate rule on every interface. Each case sends one client request
 // through the real router (SendRelay, real parser, real sender, real session manager, real
 // upstreams), hands its analytics to the metrics the way a listener does (AddMetricForHttp), and
-// reads the counters: the request moves exactly one outcome by exactly 1, and nothing else.
+// reads smartrouter_requests_outcome_total: the request moves exactly one of its series, by exactly 1.
 
 // outcomeCounters is a metrics manager on its own registry, with the listener's logger over it.
 type outcomeCounters struct {

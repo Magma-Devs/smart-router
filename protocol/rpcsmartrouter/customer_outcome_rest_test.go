@@ -61,6 +61,11 @@ func TestCustomerOutcome_REST(t *testing.T) {
 			"a bare 501 is cannot serve", both(http.StatusNotImplemented, ""), outcomeCosmosBalance,
 			counted{outcome: "cannot_serve", notFound: "false"},
 		},
+		{
+			// "REST: 413 C2, reason over_limit": R-D's over_limit.
+			"a bare 413 is over_limit", both(http.StatusRequestEntityTooLarge, ""), outcomeCosmosBalance,
+			counted{outcome: "over_limit", notFound: "false"},
+		},
 		// A redirect the router does not follow (ticket 5254) is no answer: the client gets the
 		// router's own 502, and the request counts what the client got. Part I's bare-status table
 		// reads a 3xx as unknown; on REST the router never forwards one, so no REST read counts unknown
@@ -160,4 +165,19 @@ func TestCustomerOutcome_RESTNotFoundRow(t *testing.T) {
 			counters.requireCountedOnce(t, tc.want)
 		})
 	}
+}
+
+// Part I's bare-status table reads a 413 as C2 over_limit on REST only: on JSON-RPC every bare 4xx is
+// C3 (R-E). So a JSON-RPC bare 413 never counts over_limit. Today the router reads a bare JSON-RPC 4xx
+// as not retryable, so it counts caller_error until the C3 verdict is built; this test pins only that
+// it is not over_limit.
+func TestCustomerOutcome_AJSONRPCBare413IsNotOverLimit(t *testing.T) {
+	rand.InitRandomSeed()
+	counters := newOutcomeCounters(t)
+	server := counters.on(newRelayEndServer(t, "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t),
+		relayEndNode{"node-a", relayEndReply(http.StatusRequestEntityTooLarge, "<html><body>413 Request Entity Too Large</body></html>", 0)},
+		relayEndNode{"node-b", relayEndReply(http.StatusRequestEntityTooLarge, "<html><body>413 Request Entity Too Large</body></html>", 0)}))
+	_, _, _ = counters.sendCounted(t, server, "", relayEndRead, http.MethodPost, outcomeEthWaitShort)
+	require.Equal(t, 1.0, counters.sum(t, "smartrouter_requests_outcome_total", nil), "exactly one request counted")
+	require.Zero(t, counters.sum(t, "smartrouter_requests_outcome_total", map[string]string{"outcome": "over_limit"}))
 }
