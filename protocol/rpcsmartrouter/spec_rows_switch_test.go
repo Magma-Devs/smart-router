@@ -80,7 +80,7 @@ func TestTheSwitchLetsSpecRowsDecideInTheJSONRPCSender(t *testing.T) {
 // verdict decides a 5xx's retry as it does a 2xx's, whether the family row or the spec row gives it
 // (TestClassifyDirectRPCError_A5xxWithAChainRowDecidesByTheBody): Solana's -32009 row decides the
 // read as under a 2xx. Solana's -32010 keeps main's reading inside a 5xx until its ruling
-// (statusDecidesInsideA5xx), from a spec row as from the family row: the read fails over.
+// (common.ChainRowPendingInsideA5xx), from a spec row as from the family row: the read fails over.
 func TestA5xxCallersMistakeEndsTheReadAlsoWhenASpecRowNamesIt(t *testing.T) {
 	const chainID = "MAG5609RETRY"
 	registerSwitchChain(t, chainID, "SOLANA", true,

@@ -1507,6 +1507,27 @@ func ChainRowVerdictIn(scope ChainScope, errorCode int, errorMessage string) *Ro
 	return nil
 }
 
+// rowsPendingInsideA5xx are the chain rows whose reading inside a JSON-RPC 5xx still waits for a
+// ruling (ChainRowPendingInsideA5xx). Solana's -32010: a node that excludes the key from its account
+// secondary indexes, where a provider that indexes it may answer.
+var rowsPendingInsideA5xx = map[ChainFamily][]ErrorMatcher{
+	ChainFamilySolana: {CodeEquals(-32010)},
+}
+
+// ChainRowPendingInsideA5xx reports whether the chain's row for an error's code and message is one
+// whose reading inside a JSON-RPC 5xx waits for a ruling (MAG-5248): there the status decides the
+// retry, as on main, so the relay fails over. Under a 2xx the row decides, as on main. The row is
+// named by its code, as its family's table names it, so the verdict stays the chain's own.
+func ChainRowPendingInsideA5xx(scope ChainScope, errorCode int, errorMessage string) bool {
+	loweredMessage := strings.ToLower(errorMessage)
+	for _, matcher := range rowsPendingInsideA5xx[scope.Family] {
+		if matchMapping(matcher, errorCode, errorMessage, loweredMessage) {
+			return true
+		}
+	}
+	return false
+}
+
 // ClassifyErrorIn classifies an error into a RouterError for internal use (logging, metrics, endpoint health).
 // The original error always passes through unchanged to the user (transparent hop).
 //

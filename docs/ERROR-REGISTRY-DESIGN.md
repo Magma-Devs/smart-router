@@ -1430,7 +1430,7 @@ results manager alike, and the prediction tools read it through `common.JSONRPCR
 | An error no row reads, under any other status | the status rows below | | |
 | A node's -32700 | 2027 (C5) | yes | yes |
 | A node's -32600 | 2026 (C3) | yes | no |
-| A chain row's verdict inside a 5xx (family rows, spec rows), except Solana's -32010, which keeps main's reading by the status until its ruling (`statusDecidesInsideA5xx`) | the row's, for the retry too | by the verdict | by the verdict |
+| A chain row's verdict inside a 5xx (family rows, spec rows), except Solana's -32010, which keeps main's reading by the status until its ruling (`common.ChainRowPendingInsideA5xx`) | the row's, for the retry too | by the verdict | by the verdict |
 | A bare 400, 404, 405, 409 (no chain row), 413, 501 and any other 4xx | 2020 / 2009 / 2010 / 2026 / 2008 (C3) | yes | no |
 | A bare 408, 500, 502, 503, 504 and any other 5xx | 2006 / 2003 / 2015 / 2006 / 2014 / 2022 (C5) | yes | yes |
 | A 2xx with no JSON-RPC reply to a request with an id (empty, `{}`, no result and no error) | 2028 (C5) | yes | yes |

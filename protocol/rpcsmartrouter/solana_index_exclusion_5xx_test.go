@@ -15,7 +15,7 @@ import (
 
 // TestSolanaMinus32010InsideA5xx_ThePeerIsAsked_MAG5248: Solana's -32010 (a node that excludes the
 // key from its account secondary indexes) inside a 5xx keeps main's reading until its ruling
-// (statusDecidesInsideA5xx): the status decides the retry, so the peer is asked and its answer
+// (common.ChainRowPendingInsideA5xx): the status decides the retry, so the peer is asked and its answer
 // served. Under a 2xx the row decides, as on main: the read ends with the node's reply.
 func TestSolanaMinus32010InsideA5xx_ThePeerIsAsked_MAG5248(t *testing.T) {
 	rand.InitRandomSeed()
