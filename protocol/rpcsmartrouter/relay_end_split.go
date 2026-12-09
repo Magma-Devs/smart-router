@@ -10,6 +10,7 @@ import (
 	"github.com/tidwall/gjson"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
@@ -135,9 +136,11 @@ func worseRelayEnd(writes, reads *relayEnd) *relayEnd {
 // (errUnclearWriteNoElement), error_code by the write_unknown rules (splitWriteUnknownCode) and the
 // write part's stop_reason, never the read part's beside a write's code.
 //
-// A write whose object is the router's rejected element (NODE_REPLY_UNFRAMED) in a request that would
-// otherwise end ok ends node_error, as a lone write a node refused does, with the error the write
-// part's reply carries (splitRejectedWriteError) and the write part's stop_reason.
+// A write whose object is the router's rejected element (NODE_REPLY_UNFRAMED), told so from one object
+// the write part's node answered (not an array), reads as a lone write a node refused with that object
+// does: its write part ends node_error (the node's one object is not the batch's array), and the
+// event carries the object's registry verdict as error_code and the node's message, masked, as error
+// (splitRejectedWriteError), not the write part's own "malformed JSON-RPC batch response".
 //
 // The client's reply is put back together from both parts (Part I R-O), so returned_to_client is read
 // per part: each part's attempt whose reply supplied the part's objects keeps it, one per part at most,
@@ -160,9 +163,10 @@ func (rpcss *RPCSmartRouterServer) splitRelayEnd(ctx context.Context, protocolMe
 		end.outcome, end.stopReason = relayOutcomeWriteUnknown, w.stopReason
 		end.errorCode = splitWriteUnknownCode(w, writes.err)
 		end.errorText = relayEndText(errUnclearWriteNoElement.Error())
-	case split.rejectedWrite && !split.unknownWrite && end.outcome == relayOutcomeOK:
-		end.outcome, end.stopReason = relayOutcomeNodeError, w.stopReason
-		end.errorCode, end.errorText = rpcss.splitRejectedWriteError(writes)
+	case split.rejectedWrite && !split.unknownWrite && decisive == w && end.outcome == relayOutcomeNodeError:
+		if code, text, ok := rpcss.splitRejectedWriteError(writes, chainlib.SignedBytesRedactor(protocolMessage)); ok {
+			end.errorCode, end.errorText = code, text
+		}
 	}
 	// The write part's own write_unknown can name no code (a copy whose reply did not pair, C5); the
 	// request's names one by the same rules.
@@ -233,28 +237,22 @@ func splitWriteUnknownCode(w *relayEnd, cause error) string {
 	return common.RouterErrorNodeServerError.Name
 }
 
-// splitRejectedWriteError is the error_code and error of a split batch whose write got the router's
-// rejected element while the request would otherwise end ok: those of a lone write a node refused,
-// the node error the client would have got. That is the first JSON-RPC error object of the write
-// part's reply, read by the registry under the reply's status, with its message. A reply that holds
-// none is read whole (UNKNOWN_ERROR when the registry has no verdict), with the element's sentence.
-func (rpcss *RPCSmartRouterServer) splitRejectedWriteError(writes partOutcome) (code, text string) {
-	status, body := partReplyStatus(writes), partReplyBody(writes)
-	answer, text := body, nodeReplyUnframedMessage
-	parsed := gjson.ParseBytes(body)
-	members := []gjson.Result{parsed}
-	if parsed.IsArray() {
-		members = arrayMembers(parsed)
+// splitRejectedWriteError is the error_code and error of a split batch whose writes the router told
+// rejected from one JSON-RPC error object the write part's node answered (not an array): those a lone
+// write the node refused with that object gets, the object's verdict by the registry under the reply's
+// status, and the node's message, masked as every message the event writes is (logged: a write's
+// signed bytes never reach the line). ok is false when the part's reply is not one such object (an
+// array, or no JSON-RPC error): the write part's own error stands.
+func (rpcss *RPCSmartRouterServer) splitRejectedWriteError(writes partOutcome, logged func(string) string) (code, text string, ok bool) {
+	status := partReplyStatus(writes)
+	object, _ := trimmedJSON(partReplyBody(writes))
+	if len(object) == 0 || object[0] != '{' || !gjson.GetBytes(object, "error").IsObject() || !rpcInterfaceMessages.IsJsonrpcReply(object) {
+		return "", "", false
 	}
-	for _, member := range members {
-		if member.Get("error").IsObject() {
-			answer = []byte(member.Raw)
-			if message := member.Get("error.message").String(); message != "" {
-				text = message
-			}
-			break
-		}
+	text = gjson.GetBytes(object, "error.message").String()
+	if text == "" {
+		text = nodeReplyUnframedMessage
 	}
-	verdict, _ := classifyDirectRPCErrorIn(&routersession.HTTPStatusError{StatusCode: status, Body: answer}, rpcss.directRelayChainScope(), common.TransportJsonRPC)
-	return relayEndCode(verdict), relayEndText(text)
+	verdict, _ := classifyDirectRPCErrorIn(&routersession.HTTPStatusError{StatusCode: status, Body: object}, rpcss.directRelayChainScope(), common.TransportJsonRPC)
+	return relayEndCode(verdict), relayEndTextOf(text, logged), true
 }

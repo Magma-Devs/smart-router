@@ -1,7 +1,6 @@
 package rpcsmartrouter
 
 import (
-	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -18,8 +17,6 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
-	"github.com/magma-Devs/smart-router/protocol/routersession"
-	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	"github.com/magma-Devs/smart-router/utils/rand"
 )
 
@@ -290,26 +287,6 @@ func TestWriteBatchSplit_ARouterUnknownWriteElementMakesRelayEndWriteUnknown(t *
 			require.Equal(t, tc.stopReason, event.Get("stop_reason").String(), lines[0])
 		})
 	}
-}
-
-// A write whose object is the router's rejected element (NODE_REPLY_UNFRAMED) does not leave the
-// request's relay_end ok with no error_code: it ends node_error, as a lone write a node refused does,
-// with the registry's verdict of the write part's reply, the node's message and the write part's
-// stop_reason. Before, a part whose relay ended ok kept ok and an empty error_code beside a client
-// told its write was rejected.
-func TestSplitRelayEnd_ARouterRejectedWriteElementIsANodeError(t *testing.T) {
-	rpcss := &RPCSmartRouterServer{listenEndpoint: &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"}}
-	reply := `[{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"insufficient funds for gas * price + value"}}]`
-	writes := partOutcome{
-		result:   &common.RelayResult{StatusCode: http.StatusOK, Reply: &pairingtypes.RelayReply{Data: []byte(reply)}},
-		relayEnd: &relayEnd{outcome: relayOutcomeOK, stopReason: "Success"},
-	}
-	reads := partOutcome{relayEnd: &relayEnd{outcome: relayOutcomeOK, stopReason: "Success"}}
-	end := rpcss.splitRelayEnd(context.Background(), nil, &writeBatchSplit{rejectedWrite: true}, time.Now(), reads, writes, nil, nil)
-	require.Equal(t, relayOutcomeNodeError, end.outcome)
-	require.Equal(t, common.RouterErrorChainInsufficientFunds.Name, end.errorCode)
-	require.Equal(t, "insufficient funds for gas * price + value", end.errorText)
-	require.Equal(t, "Success", end.stopReason)
 }
 
 // A write no object names is told it was rejected only when the lone write's reader reads the object
@@ -595,6 +572,54 @@ func TestWriteBatchSplit_AWriteNoElementNamesIsReadAcrossEveryCopy(t *testing.T)
 				require.Len(t, lines, 1)
 				require.Equal(t, relayOutcome, gjson.Get(lines[0], "outcome").String(), "run %d: %s", run, lines[0])
 			}
+		})
+	}
+}
+
+// A split batch whose writes the router told rejected from one object its node answered (not an
+// array), "insufficient funds" under null on every copy, writes the relay_end a lone write refused with
+// the same object writes: node_error, the object's registry verdict as error_code, and the node's
+// message as error, masked as a lone write's is (a url's path withheld). Before,
+// it carried the write part's own NODE_SERVER_ERROR and "malformed JSON-RPC batch response: expected
+// '[' ...", a code and a sentence about the batch's shape beside a client told the node refused it.
+func TestWriteBatchSplit_AWriteRejectedFromOneObjectLogsItAsALoneWriteDoes(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	twoWrites := "[" + sendRawTransactionRequest(`"w1"`, evmRawTx) + "," + chainIDRequest + "," + sendRawTransactionRequest(`"w2"`, evmOtherRawTx) + "]"
+	loneWrite := sendRawTransactionRequest(`1`, evmRawTx)
+	for _, tc := range []struct {
+		name    string
+		status  int
+		message string
+	}{
+		{"insufficient funds", http.StatusOK, "insufficient funds for gas * price + value"},
+		{"insufficient funds that names a url with a key", http.StatusOK, "insufficient funds for gas * price + value (via https://node.example/v3/k3y0123456789abcdef)"},
+		{"a JSON-RPC error under a 403", http.StatusForbidden, "forbidden"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node := `{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"` + tc.message + `"}}`
+			relayEnds := captureRelayEnds(t)
+			startFailedReplyRouter(t, writeIface("jsonrpc", "ETH1", "jsonrpc", http.MethodPost, "/", loneWrite),
+				writeVerdictUpstream(t, tc.status, node), writeVerdictUpstream(t, tc.status, node))()
+			lines := relayEnds()
+			require.Len(t, lines, 1)
+			lone := gjson.Parse(lines[0])
+
+			relayEnds = captureRelayEnds(t)
+			read := startFailedReplyRouter(t, writeIface("jsonrpc batch", "ETH1", "jsonrpc", http.MethodPost, "/", twoWrites),
+				writeVerdictUpstream(t, tc.status, node), writeVerdictUpstream(t, tc.status, node))()
+			require.Equal(t, "rejected, -, rejected", read.header.Get(common.WRITE_OUTCOME_HEADER_NAME), read.body)
+			lines = relayEnds()
+			require.Len(t, lines, 1)
+			split := gjson.Parse(lines[0])
+			require.Equal(t, relayOutcomeNodeError, split.Get("outcome").String(), lines[0])
+			require.Equal(t, lone.Get("outcome").String(), split.Get("outcome").String())
+			require.Equal(t, lone.Get("error_code").String(), split.Get("error_code").String(), lines[0])
+			require.Equal(t, lone.Get("error").String(), split.Get("error").String(), lines[0])
+			require.NotContains(t, split.Get("error").String(), "k3y0123456789abcdef", "a url's path is masked as in every node message the event writes")
+			require.NotContains(t, split.Get("error").String(), "malformed")
 		})
 	}
 }
