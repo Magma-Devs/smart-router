@@ -421,10 +421,9 @@ var (
 	// NODE_UNRECOGNIZED_ERROR (MAG-5121): the node answered with an error the router has no row
 	// for. On GraphQL, which reads its replies by its own rows only: an error with no code or an
 	// unknown code inside a 200, or a 4xx status no row names (400, 413, 415, 422, ...). On Tron
-	// (MAG-5449): a java-tron servlet error whose exception class no Tron row names, and
-	// GetBlockServlet's "id must be legal block hash.", which a node behind the others also answers
-	// for a new block (that row names RouterErrorNodeUnrecognizedErrorNamedByRow, this verdict as a
-	// row recognises it). On a REST read (MAG-5254, RESTReadVerdict): a bare 409, a 407, 426 or 451, a
+	// (MAG-5449): a java-tron servlet error whose exception class no Tron row names (GetBlockServlet's
+	// "id must be legal block hash.", which a row does name, is CHAIN_TRON_BLOCK_HASH_NOT_HELD). On a
+	// REST read (MAG-5254, RESTReadVerdict): a bare 409, a 407, 426 or 451, a
 	// 4xx no status row names, and any reply no row reads. The router cannot tell whether the caller
 	// or this provider is wrong, so it asks another provider and does not blame this one: when
 	// unsure, retry without blame. The not-at-fault part rides on SubCategoryNodeCapability;
@@ -435,20 +434,6 @@ var (
 		SubCategory: SubCategoryNodeCapability,
 		Description: "Node answered an error the router has no row for (GraphQL, a REST read, a Tron servlet error); another provider may serve it", Retryable: true,
 	})
-	// RouterErrorNodeUnrecognizedErrorNamedByRow is NODE_UNRECOGNIZED_ERROR where a row recognises the
-	// reply and names the verdict on purpose, because the reply is either the caller's mistake or a
-	// node behind the others and the router cannot tell which: Tron's GetBlockServlet "id must be
-	// legal block hash.", an id that is no block hash, or a new block's hash asked of a node that has
-	// not reached it (MAG-5449). To every reader it is NODE_UNRECOGNIZED_ERROR: a copy, the same in
-	// every field, so the same code, name and flags, errors.Is, log line and metric label, retry, score
-	// and hold-off. Only the reply's rulebook class tells the two apart (relaycore.failureKindOf):
-	// inside a 2xx an error no row recognises is R-G's unknown, while this reply is Part I's C3, "a row
-	// saying this node is behind the block or slot the caller asked for". It is not registered: the
-	// registry holds the verdict once, and a spec row naming NODE_UNRECOGNIZED_ERROR gets the original.
-	RouterErrorNodeUnrecognizedErrorNamedByRow = func() *RouterError {
-		named := *RouterErrorNodeUnrecognizedError
-		return &named
-	}()
 	// NODE_URL_REFUSED (MAG-5121): the endpoint's url does not serve the interface. GraphQL sends
 	// every request to one url, so an HTTP 404 or 405 there, or a redirect, says the url is wrong
 	// (a bad path in the config, or something else in front of it), not that one record or method
@@ -991,6 +976,26 @@ var (
 		Code: 3363, Name: "CHAIN_NEAR_NOT_SYNCED_YET", Category: CategoryExternal,
 		Description: "Node still syncing (NOT_SYNCED_YET)", Retryable: true,
 		Class: spectypes.ErrorClassC5,
+	})
+
+	// Tron-specific (3380-3399) — Tier 2
+	// Source: java-tron's GetBlockServlet, which writes Wallet.getBlock's IllegalArgumentException
+	// message alone (fillResponse).
+	//
+	// CHAIN_TRON_BLOCK_HASH_NOT_HELD (MAG-5449, MAG-5250): "id must be legal block hash.", an id that
+	// is no block hash, or a well-formed hash whose block number (its first 8 bytes, BlockId) is above
+	// this node's head: a node behind the others, asked for a new block. The router cannot tell which,
+	// so another provider is asked and this one is not blamed. Its flags are the ones
+	// NODE_UNRECOGNIZED_ERROR gave this row before it had its own verdict (node capability, retried,
+	// not scored as a fault), so retry, scoring and hold-off are as they were; only the name and code
+	// say what the row recognises. A row recognises the reply, so it is Part I's C3, "a row saying
+	// this node is behind the block or slot the caller asked for", and never R-G's unknown, which is
+	// an error no row recognises. It declares no class: Tron's table is not in the specs yet
+	// (familiesNotYetInSpecs), so it is no Step 1 family's own verdict (SpecRowFamilies).
+	RouterErrorChainTronBlockHashNotHeld = registerError(&RouterError{
+		Code: 3380, Name: "CHAIN_TRON_BLOCK_HASH_NOT_HELD", Category: CategoryExternal,
+		SubCategory: SubCategoryNodeCapability,
+		Description: "Tron: no block this node holds has the id (\"id must be legal block hash.\"): an id that is no block hash, or a new block on a node behind the others; another provider may serve it", Retryable: true,
 	})
 )
 

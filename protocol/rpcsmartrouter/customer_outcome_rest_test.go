@@ -124,9 +124,10 @@ func TestCustomerOutcome_AProvidersBlockOfEveryProviderCountsTheReplyTheClientGo
 // TRX's REST servlet errors inside a 200 (MAG-5449), through the real router on the Tron mock spec, four
 // providers answering alike. A NullPointerException is a servlet error no row recognises (the class
 // catch-all names it NODE_UNRECOGNIZED_ERROR): R-G's unknown. GetBlockServlet's "id must be legal block
-// hash." is a row's on purpose, a node behind the others or an id no block has: Part I's C3 "behind",
-// cannot_serve. Both are NODE_UNRECOGNIZED_ERROR to every other reader: asked of another provider, and
-// the reply is the node's own.
+// hash." is a row's on purpose, a node behind the others or an id no block has, and has its own
+// verdict, CHAIN_TRON_BLOCK_HASH_NOT_HELD: Part I's C3 "behind", cannot_serve. That verdict carries
+// NODE_UNRECOGNIZED_ERROR's flags, so both are asked of another provider, and the reply is the node's
+// own.
 func TestCustomerOutcome_TronServletErrors(t *testing.T) {
 	rand.InitRandomSeed()
 	for _, tc := range []struct{ name, body, want string }{

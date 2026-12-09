@@ -105,6 +105,9 @@ var faultAxisTable = []faultAxisCase{
 	{2022, "NODE_UNLISTED_SERVER_ERROR", SubCategoryNone, true, "REST: a 5xx no status row names; a provider fault (MAG-5490)"},
 	{2023, "NODE_SUBSCRIPTION_LIMIT", SubCategoryNodeCapability, true, "CometBFT subscribe: the connection's cap, or already subscribed; the node's truthful limit"},
 	{2024, "NODE_SUBSCRIPTION_CAPACITY", SubCategoryNodeCapability, true, "CometBFT subscribe: the node serves as many subscribing clients as it allows; held off for subscriptions only"},
+	// Tron's "id must be legal block hash.": an id no block has, or a node behind the others. It had
+	// NODE_UNRECOGNIZED_ERROR's flags before it had its own verdict, and keeps them (MAG-5250).
+	{3380, "CHAIN_TRON_BLOCK_HASH_NOT_HELD", SubCategoryNodeCapability, true, "Tron: no block with this id here, or behind; another provider is asked without blame"},
 	{3001, "CHAIN_NONCE_TOO_LOW", SubCategoryNone, false, ""},
 	{3002, "CHAIN_NONCE_TOO_HIGH", SubCategoryNone, false, ""},
 	{3003, "CHAIN_INSUFFICIENT_FUNDS", SubCategoryNone, false, ""},
