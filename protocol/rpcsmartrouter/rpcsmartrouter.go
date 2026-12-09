@@ -4702,6 +4702,7 @@ func (batch failedTierProbes) applyLocked(inputs *chainReverifyInputs, rpcEndpoi
 			}
 			inputs.countRefusals(tier, provider, result.admission)
 			delete(inputs.lastPass, retryKey(tier, provider.Name))
+			delete(inputs.configOnlyRefused, retryKey(tier, provider.Name))
 			// One back with something still failing, a url still refused, stays on the
 			// schedule for what still fails.
 			inputs.retries.reconcile(tier, provider.Name, result.ran, inputs.retriesOf(provider, result.admission, nil),
