@@ -9,8 +9,11 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/common"
 )
 
-// readFaultHolder holds, for one client request, the endpoint strikes of the GraphQL read faults
-// its attempts got from errors documents (MAG-5417, rpcInterfaceMessages.ReadFaultInErrorsDocument).
+// readFaultHolder holds, for one client request, the endpoint strikes of the read faults its attempts
+// got that another provider may answer: a GraphQL read's fault from an errors document (MAG-5417,
+// rpcInterfaceMessages.ReadFaultInErrorsDocument), and a REST read's 2xx that is not the node's
+// answer, and a redirect the REST sender did not follow (MAG-5254; heldReadFault,
+// routersession.ErrRedirectNotFollowed).
 //
 // Such a fault counts toward --bench-after only once another provider has answered the same
 // request: then this provider failed a read another one served, which is what the count is for.
@@ -73,8 +76,25 @@ func readFaultHolderOf(ctx context.Context) *readFaultHolder {
 	return holder
 }
 
+// heldReadFault reports whether a node error result is a read fault a readFaultHolder holds: a GraphQL
+// read's fault from an errors document, or a REST read's 2xx that is not the node's answer
+// (rpcInterfaceMessages.RestMessage.IsNotTheNodesAnswer, MAG-5254). A redirect the REST sender did not
+// follow is held on the relay's error path instead.
+func heldReadFault(chainMessage chainlib.ChainMessage, result *common.RelayResult) bool {
+	return readFaultInErrorsDocument(chainMessage, result) || restReadNotTheNodesAnswer(chainMessage, result)
+}
+
+// restReadNotTheNodesAnswer reports whether result is a REST read's 2xx that is not the node's answer.
+func restReadNotTheNodesAnswer(chainMessage chainlib.ChainMessage, result *common.RelayResult) bool {
+	if chainMessage == nil || result == nil || result.Reply == nil {
+		return false
+	}
+	restMessage, ok := chainMessage.GetRPCMessage().(*rpcInterfaceMessages.RestMessage)
+	return ok && restMessage.IsNotTheNodesAnswer(result.Reply.GetData(), result.StatusCode)
+}
+
 // readFaultInErrorsDocument reports whether result is a GraphQL read's fault read from an errors
-// document, the one kind of fault a readFaultHolder holds.
+// document.
 func readFaultInErrorsDocument(chainMessage chainlib.ChainMessage, result *common.RelayResult) bool {
 	if chainMessage == nil || result == nil || result.Reply == nil {
 		return false

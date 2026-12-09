@@ -390,8 +390,13 @@ func (cp *tendermintRpcChainProxy) SendURI(ctx context.Context, nodeMessage *rpc
 	// appending hashed url
 	grpc.SetTrailer(ctx, metadata.Pairs(RPCProviderNodeAddressHash, cp.conn.GetUrlHash()))
 
-	// construct the url by concatenating the node url with the path variable
-	url := cp.NodeUrl.Url + "/" + nodeMessage.Path
+	// The node url and the URI are joined as the Tendermint RPC relay joins them
+	// (common.NodeUrl.RequestURL on the URI without a bare trailing "?"), so a provider's checks ask the
+	// node for the path and query its relays ask for (MAG-5259).
+	url, err := cp.NodeUrl.RequestURL(strings.TrimSuffix(nodeMessage.Path, "?"))
+	if err != nil {
+		return nil, err
+	}
 
 	// set context with timeout
 	connectCtx, cancel := cp.CapTimeoutForSend(ctx, chainMessage)

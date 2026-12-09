@@ -137,6 +137,8 @@ var configFlagVisibility = map[string]flagVisibility{
 	"use-static-spec":                                flagWithheld,
 	"verification-retry-delay":                       flagWritten,
 	"verification-retry-max-delay":                   flagWritten,
+	"verifications-interval":                         flagWritten,
+	"verifications-jitter":                           flagWritten,
 	"websocket-keep-alive-interval":                  flagWritten,
 	"websocket-trusted-proxies":                      flagWritten,
 	"websocket-upstream-connections-per-url":         flagWritten,
@@ -174,6 +176,8 @@ var configFlagsFromCommandLine = map[string]bool{
 	"test-mode":                                    true,
 	"verification-retry-delay":                     true,
 	"verification-retry-max-delay":                 true,
+	"verifications-interval":                       true,
+	"verifications-jitter":                         true,
 }
 
 // configEffective is the event's body. Every field is built from allowlisted values: no url, path,
