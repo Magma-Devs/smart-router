@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 
 	"github.com/gofiber/fiber/v2"
 
@@ -40,33 +39,16 @@ func (refusal *subscriptionInWriteBatch) Error() string {
 
 func (refusal *subscriptionInWriteBatch) Unwrap() error { return ErrSubscriptionInWriteBatchOverHTTP }
 
-// maxWriteOutcomeValues is how many values a batch's Router-Write-Outcome lists before see-log
-// (rulebook Part I R-O: "Each list holds at most 100 values").
-const maxWriteOutcomeValues = 100
-
 // subscriptionBatchWriteOutcomes is the Router-Write-Outcome of a refused batch that holds a write
 // (rulebook Part I R-C: "Lava-Write-Outcome then carries one value per element, not_sent for each
-// write element"): one value per request in the batch's order, not_sent for a write and - for any
-// other (R-O), comma-separated; past 100 values, the first 100 and then see-log. Empty for any
+// write element"): WriteOutcomeList, not_sent for a write and - for any other request. Empty for any
 // other error: a refused read is no write reply, and carries none.
 func subscriptionBatchWriteOutcomes(err error) string {
 	var refusal *subscriptionInWriteBatch
 	if !errors.As(err, &refusal) || len(refusal.writes) == 0 {
 		return ""
 	}
-	values := make([]string, 0, min(len(refusal.writes), maxWriteOutcomeValues)+1)
-	for i, write := range refusal.writes {
-		if i == maxWriteOutcomeValues {
-			values = append(values, "see-log")
-			break
-		}
-		if write {
-			values = append(values, "not_sent")
-		} else {
-			values = append(values, "-")
-		}
-	}
-	return strings.Join(values, ", ")
+	return WriteOutcomeList(refusal.writes, "not_sent")
 }
 
 // SubscriptionOverHTTPStatus is the HTTP status of the router's refusal of a subscription method over
