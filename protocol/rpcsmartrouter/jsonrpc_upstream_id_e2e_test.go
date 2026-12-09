@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -151,61 +152,122 @@ func TestUpstreamID_TheNodeSeesTheRoutersIDAndTheCallerGetsItsOwnBack(t *testing
 }
 
 // MAG-5279 item 2, ticket test 2: a provider that answers under an id the router did not send is at
-// fault, and the read is asked of another provider, whose answer the client gets under its own id. A
-// batch is never asked again (stop reason BatchDisabled, as before): one whose reply names an id the
-// router did not send ends without an answer, and the client never gets objects paired with the wrong
-// requests.
+// fault (Part I §1, C5). Its endpoint is struck, and relay_end files the attempt under
+// NODE_SERVER_ERROR, the verdict endpoint health reads (R-B). A read is asked of another provider, and
+// the client gets that provider's answer under its own id. A batch is never asked again (R-O; stop
+// reason BatchDisabled), so its client gets the node's reply (Part IV §3.7: "If any provider replied,
+// the client gets that reply"). An element under one of the router's ids gets its caller's id back.
+// An element under an id the router did not send keeps that id, so no object is paired with the wrong
+// request.
 func TestUpstreamID_AReplyUnderAnotherIDIsTheProvidersFault(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}
 	eth := ethJsonRPCParser(t)
 	cases := []struct {
-		name, body, wrong, want string
+		name, body string
+		// wrong is what the provider at fault answers to the body it was sent.
+		wrong func(sent gjson.Result) string
+		want  string
+		// from is the provider whose reply the client gets; the peer is asked only when it answers.
+		from string
 	}{
 		{
 			"a single request",
 			`{"jsonrpc":"2.0","id":"c","method":"eth_chainId","params":[]}`,
-			`{"jsonrpc":"2.0","id":424242,"result":"0xbad"}`,
+			func(gjson.Result) string { return `{"jsonrpc":"2.0","id":424242,"result":"0xbad"}` },
 			`{"jsonrpc":"2.0","id":"c","result":"0x1"}`,
+			"good",
 		},
 		{
 			"a batch",
 			`[{"jsonrpc":"2.0","id":"a","method":"eth_chainId","params":[]},{"jsonrpc":"2.0","id":"b","method":"eth_chainId","params":[]}]`,
-			`[{"jsonrpc":"2.0","id":424242,"result":"0xbad"},{"jsonrpc":"2.0","id":424243,"result":"0xbad"}]`,
-			"",
+			func(sent gjson.Result) string {
+				return `[{"jsonrpc":"2.0","id":` + sent.Array()[0].Get("id").Raw + `,"result":"0x1"},{"jsonrpc":"2.0","id":424243,"result":"0xbad"}]`
+			},
+			`[{"jsonrpc":"2.0","id":"a","result":"0x1"},{"jsonrpc":"2.0","id":424243,"result":"0xbad"}]`,
+			"wrong-ids",
 		},
 	}
-	for _, tc := range cases {
+	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var wrongHits int
 			var mu sync.Mutex
 			wrong := func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
 				mu.Lock()
 				wrongHits++
 				mu.Unlock()
 				w.Header().Set("Content-Type", "application/json")
 				w.Header().Set(keepIDsHeader, "true")
-				_, _ = w.Write([]byte(tc.wrong))
+				_, _ = w.Write([]byte(tc.wrong(gjson.ParseBytes(body))))
 			}
 			good := newRecordingUpstream(t, recordedAnswer)
 			server, _ := newRelayEndServerWithBackups(t, "ETH1", spectypes.APIInterfaceJsonRPC, eth,
 				[]relayEndNode{{"wrong-ids", wrong}},
 				[]relayEndNode{{"good", func(w http.ResponseWriter, r *http.Request) { proxyTo(w, r, good.url) }}})
-			result, err := sendRelayEnd(t, server, 7500, relayEndShortWait, "", tc.body)
-			if tc.want == "" {
-				require.Error(t, err, "a batch is not asked again")
-				require.NotContains(t, string(result.GetReply().GetData()), "0xbad", "the wrong reply never reaches the client")
-			} else {
-				require.NoError(t, err)
-				require.JSONEq(t, tc.want, string(result.Reply.Data))
-				require.Equal(t, "good", result.ProviderInfo.ProviderAddress, "another provider answers")
-			}
+			relayEnds := captureRelayEnds(t)
+			guid := uint64(7500 + i)
+			result, err := sendRelayEnd(t, server, guid, relayEndShortWait, "", tc.body)
+			require.NoError(t, err)
+			require.JSONEq(t, tc.want, string(result.Reply.Data))
+			require.Equal(t, tc.from, result.ProviderInfo.ProviderAddress)
 			mu.Lock()
-			require.Equal(t, 1, wrongHits, "the provider that answered under another id was asked")
+			require.Equal(t, 1, wrongHits, "the provider that answered under another id was asked once")
 			mu.Unlock()
+			require.Equal(t, tc.from == "good", len(good.postsOf()) > 0, "only a read is asked of another provider")
+			for _, endpoint := range server.sessionManager.GetAllDirectRPCEndpoints() {
+				if endpoint.ProviderAddress == "wrong-ids" {
+					require.Equal(t, uint64(1), endpoint.Endpoint.ConnectionRefusals, "the provider's endpoint is struck")
+				}
+			}
+			require.Equal(t, common.RouterErrorNodeServerError.Name, relayEndAttemptErrorCode(t, relayEndOfGUID(t, relayEnds, guid), "wrong-ids"),
+				"relay_end files the attempt under the verdict endpoint health reads")
 		})
 	}
+}
+
+// A read that every provider answers under an id the router did not send gets the reply of one of
+// them (Part IV §3.7), not the router's no-answer reply.
+func TestUpstreamID_AReadEveryProviderAnswersUnderAnotherIDGetsANodesReply(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	hits := map[string]*atomic.Int32{"first": {}, "second": {}}
+	wrong := func(name string) relayEndNode {
+		return relayEndNode{name, func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			hits[name].Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set(keepIDsHeader, "true")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":424242,"result":"0xbad"}`))
+		}}
+	}
+	server, _ := newRelayEndServerWithBackups(t, "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t),
+		[]relayEndNode{wrong("first")}, []relayEndNode{wrong("second")})
+	result, err := sendRelayEnd(t, server, 7510, relayEndShortWait, "", `{"jsonrpc":"2.0","id":"c","method":"eth_chainId","params":[]}`)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"jsonrpc":"2.0","id":424242,"result":"0xbad"}`, string(result.Reply.Data), "the node's reply, as it sent it")
+	require.True(t, result.IsNodeError, "served as a node's error")
+	for name, count := range hits {
+		require.Equal(t, int32(1), count.Load(), "%s was asked once", name)
+	}
+}
+
+// relayEndAttemptErrorCode is the error_code of the attempt asked of upstream in event, a decoded
+// relay_end.
+func relayEndAttemptErrorCode(t *testing.T, event map[string]any, upstream string) string {
+	t.Helper()
+	attempts, _ := event["attempts"].([]any)
+	for _, attempt := range attempts {
+		fields, _ := attempt.(map[string]any)
+		if fields["upstream"] == upstream {
+			code, _ := fields["error_code"].(string)
+			return code
+		}
+	}
+	require.Failf(t, "no attempt", "relay_end has no attempt asked of %s: %v", upstream, event["attempts"])
+	return ""
 }
 
 // proxyTo forwards r to url and copies the answer back.

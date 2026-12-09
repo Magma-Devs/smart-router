@@ -711,9 +711,13 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	}
 
 	// The caller's ids go back onto a 2xx in place of the router's. A reply that answers ids the router
-	// did not send, answers a request twice or not at all, or holds more replies than requests is not
-	// the answer to this request: the provider is at fault, and a read is asked of another provider
-	// (Part IV row 30). A write is never sent again, and such a copy may have run.
+	// did not send, answers a request twice or not at all, or holds more replies than requests does not
+	// pair with this request: the provider is at fault (Part I §1, C5; Part IV row 30). A read's such
+	// reply is still the node's reply (markUnpairedReply): a single read is asked of another provider, a
+	// batch is not asked again (R-O), and the client gets the node's reply when no provider answers
+	// (Part IV §3.7). A write's copy so answered may have run and its reply cannot be read for the
+	// outcome, so it stays a failed attempt, never sent again.
+	var unpaired error
 	if statusCode >= 200 && statusCode < 300 {
 		restored, err := wire.restoreCallerIDs(responseData, true)
 		if err != nil {
@@ -721,7 +725,10 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 				utils.LogAttr("endpoint", endpointIdentifier),
 				utils.LogAttr("error", err.Error()),
 			)
-			return nil, common.NewRouterErrorWrapping(common.RouterErrorNodeServerError, err)
+			if chainlib.GetStateful(chainMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS {
+				return nil, common.NewRouterErrorWrapping(common.RouterErrorNodeServerError, err)
+			}
+			unpaired = err
 		}
 		responseData = restored
 	}
@@ -769,7 +776,9 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 		},
 		IsNodeError: isNodeError,
 	}
-	if hasError {
+	if unpaired != nil {
+		markUnpairedReply(result, unpaired)
+	} else if hasError {
 		classifyJSONRPCNodeErrorWithSpecRows(result, d.chainScope(), specRowsRequestOf(d.chainID, apiInterfaceOfMessage(chainMessage), chainMessage), statusCode, responseData, errorMessage)
 		// CometBFT answers a client's Tendermint GET with the JSON-RPC error a POST gets inside a
 		// 200, under a 500 (uriServerErrorIsNodeReply kept it as the node's reply). Its session is
@@ -787,6 +796,16 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	}
 
 	return result, nil
+}
+
+// markUnpairedReply files a read's reply that does not pair with the ids the router sent (Part I §1,
+// C5): the provider's fault, NODE_SERVER_ERROR, whatever its elements say. The reply stays the node's,
+// to serve when no provider answers (Part IV §3.7). Only the sender holds the ids it sent, so the
+// results manager takes this verdict instead of reading the reply's bytes (common.RelayResult.UnpairedReply).
+func markUnpairedReply(result *common.RelayResult, mismatch error) {
+	result.IsNodeError = true
+	result.UnpairedReply = mismatch
+	result.ApplyRouterErrorClassification(common.RouterErrorNodeServerError)
 }
 
 // tendermintURIRequestURL is the URL a client's Tendermint GET goes to: the client's path under the

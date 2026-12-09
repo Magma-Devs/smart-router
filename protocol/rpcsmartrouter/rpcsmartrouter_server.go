@@ -7504,6 +7504,7 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 	relayResult.IsDataScope = result.IsDataScope
 	relayResult.IsNodeCapability = result.IsNodeCapability
 	relayResult.IsNotFoundAnswer = result.IsNotFoundAnswer
+	relayResult.UnpairedReply = result.UnpairedReply
 	relayResult.IsNodeAtFault = result.IsNodeAtFault
 	// The session release reads it: a chain's error claimed under a REST 5xx, and the node's error
 	// that answered a client's Tendermint GET under a 500, are scored by their verdict, not by their

@@ -377,6 +377,13 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 			errorMessage = "the provider answered null for a block named by its number"
 		}
 	}
+	// A JSON-RPC reply that does not pair with the request ids the router sent (MAG-5279) is the
+	// provider's fault whatever its elements say (Part I §1, C5), and only its sender holds the ids it
+	// sent: the verdict is the sender's (common.RelayResult.UnpairedReply).
+	unpaired := response.RelayResult.UnpairedReply
+	if unpaired != nil {
+		foundError, errorMessage = true, unpaired.Error()
+	}
 	if foundError {
 		// The checker's own words, before the fallbacks below stand the body in for a missing message:
 		// the record reads the body itself, so a body is never its text. A gRPC checker names no
@@ -470,6 +477,9 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 		if nullNotFound {
 			nodeClassified = common.RouterErrorNodeDataNotHeld
 		}
+		if unpaired != nil {
+			nodeClassified = common.RouterErrorNodeServerError
+		}
 		if rowReader, ok := protocolMessage.GetRPCMessage().(chainRowVerdictReader); ok && nodeClassified == nil {
 			nodeClassified = rowReader.ChainRowVerdict(response.RelayResult.Reply.Data)
 		}
@@ -504,7 +514,7 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 		}
 		// A batch whose every element is a rate limit by its own code and message is one, as the
 		// sender read it (common.JSONRPCBatchRateLimit, MAG-5487): its joined text keeps no code.
-		if transport == common.TransportJsonRPC && !nodeClassified.IsRateLimited() {
+		if transport == common.TransportJsonRPC && unpaired == nil && !nodeClassified.IsRateLimited() {
 			if verdict := common.JSONRPCBatchRateLimit(chainFamily, apiInterfaceOf(protocolMessage), response.RelayResult.StatusCode, response.RelayResult.Reply.Data); verdict != nil {
 				nodeClassified = verdict
 			}

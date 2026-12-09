@@ -229,23 +229,37 @@ func namesWireID(id gjson.Result, wire string) bool {
 }
 
 // restoreCallerIDs is reply, the node's answer to the request, with the caller's ids written back in
-// place of the router's. With check, a reply the router cannot pair with what it sent is
-// errReplyIDMismatch:
+// place of the router's: every element under one of the router's ids gets the caller's id of that
+// request, and an element under any other id keeps it as the node sent it. With check, a reply the
+// router cannot pair with what it sent is also errReplyIDMismatch, returned beside the restored reply:
 //
 //   - a single request's reply whose id is not null and not the router's id;
 //   - a batch reply element whose id is not null and not one of the router's ids, or one the reply
 //     already answered; a request with an id that no element answers, unless a null-id element (a
 //     server's answer to a request it could not read) stands for it; more elements than requests.
 //
+// Such a reply is still the node's reply, and the client gets it when no other provider answers (Part
+// IV §3.7): restored where it pairs, so no object carries the id of a request it does not answer.
+//
 // A reply the router cannot read as one, such as an empty body, a body that is not JSON, or a single
 // object answering a batch (a server's refusal of the whole batch), goes back as it is. So does a
 // reply with no id member at all: some servers never echo the id, and the router has nothing to
-// compare or restore. Without check, the ids that pair are restored and the rest left as they are:
-// the reply is already a failure, read by its status.
+// compare or restore. Without check, a failed reply already read by its status, the mismatch is not
+// reported.
 func (r *wireRequest) restoreCallerIDs(reply []byte, check bool) ([]byte, error) {
 	if r == nil || r.ids == 0 {
 		return reply, nil
 	}
+	restored, mismatch := r.restore(reply)
+	if check && mismatch != nil {
+		return restored, mismatch
+	}
+	return restored, nil
+}
+
+// restore is restoreCallerIDs: the reply with the caller's ids written back, and why it does not pair
+// with the request, nil when it does.
+func (r *wireRequest) restore(reply []byte) ([]byte, error) {
 	trimmed, offset := trimmedJSON(reply)
 	parsed := gjson.ParseBytes(trimmed)
 	if !r.batch {
@@ -258,10 +272,7 @@ func (r *wireRequest) restoreCallerIDs(reply []byte, check bool) ([]byte, error)
 		}
 		element := r.elements[0]
 		if !namesWireID(value, element.wire) {
-			if check {
-				return nil, fmt.Errorf("%w: sent %s, the reply names %.64s", errReplyIDMismatch, element.wire, value.Raw)
-			}
-			return reply, nil
+			return reply, fmt.Errorf("%w: sent %s, the reply names %.64s", errReplyIDMismatch, element.wire, value.Raw)
 		}
 		return applySplices(reply, []splice{{offset + start, offset + end, element.caller}}), nil
 	}
@@ -275,8 +286,9 @@ func (r *wireRequest) restoreCallerIDs(reply []byte, check bool) ([]byte, error)
 		}
 	}
 	members := arrayMembers(parsed)
-	if check && len(members) > len(r.elements) {
-		return nil, fmt.Errorf("%w: %d requests, %d replies", errReplyIDMismatch, len(r.elements), len(members))
+	var mismatch error
+	if len(members) > len(r.elements) {
+		mismatch = fmt.Errorf("%w: %d requests, %d replies", errReplyIDMismatch, len(r.elements), len(members))
 	}
 	answered := make(map[int]bool, r.ids)
 	unpaired := 0
@@ -289,18 +301,20 @@ func (r *wireRequest) restoreCallerIDs(reply []byte, check bool) ([]byte, error)
 		}
 		index, known := r.wireIndex(value, byWire)
 		if !known || answered[index] {
-			if check {
-				return nil, fmt.Errorf("%w: a reply names %.64s", errReplyIDMismatch, value.Raw)
+			if mismatch == nil {
+				mismatch = fmt.Errorf("%w: a reply names %.64s", errReplyIDMismatch, value.Raw)
 			}
-			continue
+			if !known {
+				continue
+			}
 		}
 		answered[index] = true
 		splices = append(splices, splice{offset + start, offset + end, r.elements[index].caller})
 	}
-	if check && len(answered)+unpaired < r.ids {
-		return nil, fmt.Errorf("%w: %d requests with an id, %d answered", errReplyIDMismatch, r.ids, len(answered)+unpaired)
+	if mismatch == nil && len(answered)+unpaired < r.ids {
+		mismatch = fmt.Errorf("%w: %d requests with an id, %d answered", errReplyIDMismatch, r.ids, len(answered)+unpaired)
 	}
-	return applySplices(reply, splices), nil
+	return applySplices(reply, splices), mismatch
 }
 
 // wireIndex is the request a reply's id names, by the router's ids in byWire.

@@ -134,30 +134,34 @@ func TestRestoreCallerIDs_TheCallersIDComesBackByteForByte(t *testing.T) {
 	})
 }
 
-// A reply the router cannot pair with what it sent is the provider's fault.
+// A reply the router cannot pair with what it sent is the provider's fault. It is still the node's
+// reply, which the client gets when no other provider answers (Part IV §3.7): every element under one
+// of the router's ids gets its caller's id back, a request answered twice included, and an element
+// under an id the router did not send keeps it.
 func TestRestoreCallerIDs_AReplyThatDoesNotPairIsAMismatch(t *testing.T) {
 	single := withWireIDs([]byte(`{"id":"c","method":"m"}`))
 	batch := withWireIDs([]byte(`[{"id":1,"method":"m"},{"id":2,"method":"n"},{"method":"o"}]`))
 	w := func(i int) string { return batch.elements[i].wire }
 	for _, tc := range []struct {
-		name    string
-		request *wireRequest
-		reply   string
+		name        string
+		request     *wireRequest
+		reply, want string
 	}{
-		{"a single reply under an id the router did not send", single, replyTo(`"c"`)},
-		{"a single reply under another number", single, replyTo(`0`)},
-		{"a batch element under an id the router did not send", batch, `[` + replyTo(w(0)) + `,` + replyTo(`"x"`) + `]`},
-		{"a request answered twice", batch, `[` + replyTo(w(0)) + `,` + replyTo(w(0)) + `]`},
-		{"a request left unanswered", batch, `[` + replyTo(w(1)) + `]`},
-		{"more replies than requests", batch, `[` + replyTo(w(0)) + `,` + replyTo(w(1)) + `,{"id":null},{"id":null}]`},
+		{"a single reply under an id the router did not send", single, replyTo(`"c"`), replyTo(`"c"`)},
+		{"a single reply under another number", single, replyTo(`0`), replyTo(`0`)},
+		{"a batch element under an id the router did not send", batch, `[` + replyTo(w(0)) + `,` + replyTo(`"x"`) + `]`, `[` + replyTo(`1`) + `,` + replyTo(`"x"`) + `]`},
+		{"a request answered twice", batch, `[` + replyTo(w(0)) + `,` + replyTo(w(0)) + `]`, `[` + replyTo(`1`) + `,` + replyTo(`1`) + `]`},
+		{"a request left unanswered", batch, `[` + replyTo(w(1)) + `]`, `[` + replyTo(`2`) + `]`},
+		{"more replies than requests", batch, `[` + replyTo(w(0)) + `,` + replyTo(w(1)) + `,{"id":null},{"id":null}]`, `[` + replyTo(`1`) + `,` + replyTo(`2`) + `,{"id":null},{"id":null}]`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := tc.request.restoreCallerIDs([]byte(tc.reply), true)
+			reply, err := tc.request.restoreCallerIDs([]byte(tc.reply), true)
 			require.ErrorIs(t, err, errReplyIDMismatch)
+			require.Equal(t, tc.want, string(reply), "the node's reply, restored where it pairs")
 			// Without the check (a reply already read as a failure) nothing is refused.
-			reply, err := tc.request.restoreCallerIDs([]byte(tc.reply), false)
+			reply, err = tc.request.restoreCallerIDs([]byte(tc.reply), false)
 			require.NoError(t, err)
-			require.NotEmpty(t, reply)
+			require.Equal(t, tc.want, string(reply))
 		})
 	}
 }

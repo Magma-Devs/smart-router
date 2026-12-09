@@ -803,6 +803,13 @@ type RelayResult struct {
 	// may have run, is never refused, and the write is not sent again. Set on a write's copies only;
 	// a read keeps its verdict and never reads it.
 	IsSlotAlreadyUsed bool
+	// UnpairedReply is why the sender found that this JSON-RPC read's reply does not pair with the
+	// request ids the router sent (MAG-5279): an id the router did not send, a request answered twice
+	// or not at all, more replies than requests. Part I §1 makes that C5, the provider's fault, whatever
+	// the reply's elements say, and only the sender holds the ids it sent, so the results manager files
+	// it under NODE_SERVER_ERROR without reading the bytes. The reply is still the node's, served when
+	// no provider answers (Part IV §3.7). Nil on every other reply.
+	UnpairedReply error
 	// ErrorRecords are the reply's errors as the rows see them (ErrorRecord, PRD §3.1; MAG-5595),
 	// one per batch element or GraphQL error, built by the reader that classified the reply from the
 	// same body and status. Nil on an answer and on a result no reader built one for. The flags
