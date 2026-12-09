@@ -1131,7 +1131,7 @@ func TestCreateAndSetupBaseAppListener_HandlesLargeHeaders(t *testing.T) {
 		CDNCacheDuration: "86400",
 	}
 
-	app := createAndSetupBaseAppListener(cmdFlags, "/health", alwaysHealthyReporter{}, false, false)
+	app := createAndSetupBaseAppListener(cmdFlags, "/health", alwaysHealthyReporter{}, false)
 	app.Get("/", func(c *fiber.Ctx) error {
 		return c.SendString("ok")
 	})
@@ -1632,7 +1632,7 @@ func TestCreateAndSetupBaseAppListener_CORSOriginList(t *testing.T) {
 				MethodsFlag:      "GET,POST,OPTIONS",
 				CDNCacheDuration: "86400",
 			}
-			app := createAndSetupBaseAppListener(cmdFlags, "/health", alwaysHealthyReporter{}, false, false)
+			app := createAndSetupBaseAppListener(cmdFlags, "/health", alwaysHealthyReporter{}, false)
 			app.Get("/", func(c *fiber.Ctx) error { return c.SendString("ok") })
 
 			req := httptest.NewRequest(tc.method, "/", nil)

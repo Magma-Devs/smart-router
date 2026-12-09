@@ -7,12 +7,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	"github.com/magma-Devs/smart-router/utils"
 	specutils "github.com/magma-Devs/smart-router/utils/keeper"
 	"github.com/stretchr/testify/require"
 )
@@ -252,4 +255,35 @@ func TestRetries_AreTheChecksThatFailed(t *testing.T) {
 	require.True(t, kept.Ran("enabled"))
 	require.False(t, kept.Ran(archive.Name))
 	require.True(t, kept.Ran(CheckConnect), "a check no verification owns always ran")
+}
+
+// A pass says a url failed its checks, never that it is refused: whether the refusal takes
+// effect is the router's to decide, which keeps a url that served under a grace for its first
+// failed pass and logs the refusal once it takes effect (MAG-5731). The deadline cutting a url's
+// checks off is said so too.
+func TestAdmit_SaysAURLFailedItsChecksNotThatItIsRefused(t *testing.T) {
+	utils.EnableDebugLogBuffer(10000)
+	t.Cleanup(utils.DisableDebugLogBuffer)
+	a, b := common.NodeUrl{Url: "https://a.example"}, common.NodeUrl{Url: "https://b.example"}
+	chainID := baseCollectionOnly("chain-id")
+	admission, _ := admissionFrom([]nodeUrlOutcome{
+		{url: a, served: a, provider: "p", checks: []checkOutcome{{verification: chainID}}},
+		{url: b, served: b, provider: "p", checks: []checkOutcome{{verification: chainID, err: errors.New("0x89")}}},
+	})
+	require.True(t, admission.URLRefused(1))
+	// The ring is the process's, so it also holds lines of goroutines other tests left
+	// running: only lines naming one of this pass's urls count.
+	endpoints := []string{nodeUrlOutcome{url: a, provider: "p"}.logName(), nodeUrlOutcome{url: b, provider: "p"}.logName()}
+	var failed []string
+	for _, raw := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 0) {
+		var line struct{ Message, Endpoint string }
+		if json.Unmarshal(raw, &line) != nil || !slices.Contains(endpoints, line.Endpoint) {
+			continue
+		}
+		require.NotEqual(t, "refusing node url", line.Message)
+		if line.Message == "node url failed its checks" {
+			failed = append(failed, line.Endpoint)
+		}
+	}
+	require.Equal(t, []string{endpoints[1]}, failed)
 }

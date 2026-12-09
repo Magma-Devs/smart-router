@@ -47,7 +47,13 @@ func NewChainListener(
 	case spectypes.APIInterfaceTendermintRPC:
 		return NewTendermintRpcChainListener(ctx, listenEndpoint, relaySender, healthReporter, rpcConsumerLogs, refererData, wsSubscriptionManager), nil
 	case spectypes.APIInterfaceRest:
-		return NewRestChainListener(ctx, listenEndpoint, relaySender, healthReporter, rpcConsumerLogs), nil
+		listener := NewRestChainListener(ctx, listenEndpoint, relaySender, healthReporter, rpcConsumerLogs)
+		if restParser, ok := chainParser.(interface {
+			MethodRefusal(method, path string) error
+		}); ok {
+			listener.methodRefusal = restParser.MethodRefusal
+		}
+		return listener, nil
 	case spectypes.APIInterfaceGrpc:
 		return NewGrpcChainListener(ctx, listenEndpoint, relaySender, healthReporter, rpcConsumerLogs, chainParser), nil
 	case spectypes.APIInterfaceGraphQL:

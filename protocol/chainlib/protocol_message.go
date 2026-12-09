@@ -2,6 +2,7 @@ package chainlib
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"strconv"
 	"strings"
@@ -211,6 +212,31 @@ func PartParserOf(protocolMessage ProtocolMessage) PartParser {
 	return nil
 }
 
+// ErrInvalidCrossValidationHeaders marks the caller's cross-validation headers the router cannot use:
+// one of the two missing, a value that is not a positive integer, or a threshold above the
+// participants. The REST listener refuses such a request with 400 and REQUEST_REFUSED (MAG-5255).
+var ErrInvalidCrossValidationHeaders = errors.New("invalid cross-validation headers")
+
+// crossValidationHeaderError is one reason the caller's cross-validation headers cannot be used,
+// worded as before: a refusal of a value the caller must fix (common.NewCallerRefusal), which the
+// gRPC listener answers INVALID_ARGUMENT, and an ErrInvalidCrossValidationHeaders, which
+// the REST listener answers 400 REQUEST_REFUSED (MAG-5255).
+func crossValidationHeaderError(text string) error {
+	return invalidCrossValidationHeader{refusal: common.NewCallerRefusal(text)}
+}
+
+// invalidCrossValidationHeader is crossValidationHeaderError's error. It is not a
+// common.RouterSentence itself, so the sentence a listener finds is the caller refusal it wraps.
+type invalidCrossValidationHeader struct{ refusal error }
+
+func (e invalidCrossValidationHeader) Error() string { return e.refusal.Error() }
+
+func (e invalidCrossValidationHeader) Unwrap() error { return e.refusal }
+
+func (e invalidCrossValidationHeader) Is(target error) bool {
+	return target == ErrInvalidCrossValidationHeaders
+}
+
 // GetCrossValidationParameters parses cross-validation headers from the request.
 // Returns (params, headersPresent, error).
 // - headersPresent is true if any cross-validation header was found (used by state machine to set Selection)
@@ -233,24 +259,24 @@ func (bpm *BaseProtocolMessage) GetCrossValidationParameters() (common.CrossVali
 	if maxPresent {
 		maxParticipants, err = strconv.Atoi(maxParticipantsStr)
 		if err != nil || maxParticipants < 1 {
-			return common.CrossValidationParams{}, true, common.NewCallerRefusal("invalid cross-validation max-participants: must be a positive integer")
+			return common.CrossValidationParams{}, true, crossValidationHeaderError("invalid cross-validation max-participants: must be a positive integer")
 		}
 	} else {
-		return common.CrossValidationParams{}, true, common.NewCallerRefusal("cross-validation max-participants header is required when using cross-validation")
+		return common.CrossValidationParams{}, true, crossValidationHeaderError("cross-validation max-participants header is required when using cross-validation")
 	}
 
 	if thresholdPresent {
 		agreementThreshold, err = strconv.Atoi(agreementThresholdStr)
 		if err != nil || agreementThreshold < 1 {
-			return common.CrossValidationParams{}, true, common.NewCallerRefusal("invalid cross-validation agreement-threshold: must be a positive integer")
+			return common.CrossValidationParams{}, true, crossValidationHeaderError("invalid cross-validation agreement-threshold: must be a positive integer")
 		}
 	} else {
-		return common.CrossValidationParams{}, true, common.NewCallerRefusal("cross-validation agreement-threshold header is required when using cross-validation")
+		return common.CrossValidationParams{}, true, crossValidationHeaderError("cross-validation agreement-threshold header is required when using cross-validation")
 	}
 
 	// Validate that agreementThreshold <= maxParticipants
 	if agreementThreshold > maxParticipants {
-		return common.CrossValidationParams{}, true, common.NewCallerRefusal("cross-validation agreement-threshold cannot be greater than max-participants")
+		return common.CrossValidationParams{}, true, crossValidationHeaderError("cross-validation agreement-threshold cannot be greater than max-participants")
 	}
 
 	utils.FormatDebug("CrossValidation parameters parsed",
