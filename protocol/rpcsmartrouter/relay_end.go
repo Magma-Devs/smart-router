@@ -67,14 +67,17 @@ const relayEndTextLimit = 512
 const relayEndCachedUpstream = "Cached"
 
 // routerFault marks a failure of the router's own machinery, as opposed to the request, the
-// provider pool or an upstream. A relay that ends on one is reported as router_error.
+// provider pool or an upstream (common.RouterFault). A relay that ends on one is reported as
+// router_error, and a gRPC read that ends on one is answered INTERNAL, ROUTER_FAULT (MAG-5131).
 type routerFault struct{ error }
 
 func (f routerFault) Unwrap() error { return f.error }
 
+// RouterFault marks f as the router's own failure (common.RouterFault).
+func (routerFault) RouterFault() {}
+
 func isRouterFault(err error) bool {
-	var fault routerFault
-	return errors.As(err, &fault)
+	return common.IsRouterFault(err)
 }
 
 type relayEnd struct {

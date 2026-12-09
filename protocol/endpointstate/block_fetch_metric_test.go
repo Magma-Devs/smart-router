@@ -95,7 +95,7 @@ func TestOnBlockFetch_OnlyWithForkDetection(t *testing.T) {
 				defer mu.Unlock()
 				urls[endpointURL]++
 			},
-			OnTrackerRequest: func(_, kind string) {
+			OnTrackerRequest: func(_, kind string, _ error) {
 				mu.Lock()
 				defer mu.Unlock()
 				if kind == "block_hash" {

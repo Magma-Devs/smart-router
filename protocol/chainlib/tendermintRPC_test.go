@@ -342,6 +342,9 @@ func TestTendermintURIParsesAsTheMethodTheNodeIsAskedFor(t *testing.T) {
 		{url: "./status?", method: "status", uri: "status"},
 		{url: "%2e/status?", method: "status", uri: "status"},
 		{url: "/block?height=5", method: "block", uri: "block?height=5"}, // a GET of "//block?height=5"
+		// Encoded leading slashes are leading slashes too (MAG-5259): the decoded path's are trimmed.
+		{url: "%2Fblock?height=5", method: "block", uri: "block?height=5"},
+		{url: "%2f%2F/status?", method: "status", uri: "status"},
 	} {
 		chainMessage, err := chainParser.ParseMsg(tc.url, nil, "", nil, extensionslib.ExtensionInfo{})
 		require.NoError(t, err, tc.url)
