@@ -78,7 +78,11 @@ func classifyDirectRPCErrorWithSpecRows(err error, scope common.ChainScope, requ
 				ctx.Body = httpErr.Body
 				if verdict, acts := policy.ActingVerdict(common.ChainScopeOf(request.chainID), records[0], ctx); acts {
 					classified := verdict.Classified()
-					return classified, common.NewRouterErrorWrapping(classified, err)
+					retry := classified
+					if statusDecidesInsideA5xx(classified) {
+						retry = retryVerdict(err, classified, scope, transport)
+					}
+					return classified, common.NewRouterErrorWrapping(retry, err)
 				}
 			}
 		}
@@ -98,7 +102,8 @@ func classifyDirectRPCErrorWithSpecRows(err error, scope common.ChainScope, requ
 //   - the caller's own request (callersMistake): every provider answers it the same;
 //   - a verdict the chain's own rows gave (common.ChainRowVerdictIn; a spec row's, in
 //     classifyDirectRPCErrorWithSpecRows): the chain says what its node meant, under any status
-//     (MAG-5248 item 5, MAG-4448).
+//     (MAG-5248 item 5, MAG-4448). Except a row whose reading inside a 5xx waits for a ruling
+//     (statusDecidesInsideA5xx), which keeps main's reading by its status.
 //
 // Both hold under any 5xx, a gateway's 502 or 504 included: a well-formed JSON-RPC error in the body
 // decides whatever the status, and only 429, 401, 402 and 403 are read by their status alone (Part
@@ -109,7 +114,7 @@ func retryVerdict(err error, classified *common.RouterError, scope common.ChainS
 	if !ok || httpErr == nil || len(httpErr.Body) == 0 || !endsRelay(classified, err) {
 		return classified
 	}
-	if callersMistake(classified, httpErr.Body) || chainRowRead(err, classified, scope) {
+	if callersMistake(classified, httpErr.Body) || (chainRowRead(err, classified, scope) && !statusDecidesInsideA5xx(classified)) {
 		return classified
 	}
 	statusOnly, _, _ := chainlib.ClassifyNodeErrorWithDetailsIn(
@@ -151,6 +156,16 @@ func callersMistake(classified *common.RouterError, body []byte) bool {
 func chainRowRead(err error, classified *common.RouterError, scope common.ChainScope) bool {
 	errorCode, errorMessage := chainlib.ExtractNodeErrorDetails(err)
 	return classified != nil && common.ChainRowVerdictIn(scope, errorCode, errorMessage) == classified
+}
+
+// statusDecidesInsideA5xx reports whether classified is a chain row whose reading inside a JSON-RPC
+// 5xx still waits for a ruling, so that the status decides its retry there, as on main: the relay
+// fails over and another provider is asked. Under a 2xx the row decides, as on main. Solana's -32010
+// is the one: a node that excludes the key from its account secondary indexes, where a provider that
+// indexes it may answer. Solana's -32009 is not held here: MAG-5279 makes it a retryable not-found
+// row, which fails over by its own verdict.
+func statusDecidesInsideA5xx(classified *common.RouterError) bool {
+	return classified == common.RouterErrorChainSolanaExcludedFromIndex
 }
 
 // endsRelay reports whether an attempt failing with err under verdict stops the relay: the
