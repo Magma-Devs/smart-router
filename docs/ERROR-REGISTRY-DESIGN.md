@@ -185,7 +185,7 @@ Uses a **tiered classification system** (see Section 3 for details):
 | 3362 | `CHAIN_NEAR_INVALID_SHARD_ID` | Shard ID does not exist (INVALID_SHARD_ID) | No | NEAR |
 | 3363 | `CHAIN_NEAR_NOT_SYNCED_YET` | Node still syncing (NOT_SYNCED_YET) | Yes | NEAR |
 | **Tron-Specific (3380-3399) — Tier 2** |||||
-| 3380 | `CHAIN_TRON_BLOCK_HASH_NOT_HELD` | GetBlockServlet's `id must be legal block hash.` (MAG-5449, MAG-5250): an id that is no block hash, or a new block's hash asked of a node behind the others, which the router cannot tell apart. Another provider is asked and none is blamed: the flags 2020 `NODE_UNRECOGNIZED_ERROR` gave the row before it had its own verdict (node capability, retried). A row recognises the reply, so the success rate counts it C3 (`cannot_serve`, "behind"), never R-G's unknown | Yes | Tron |
+| 3380 | `CHAIN_TRON_BLOCK_HASH_NOT_HELD` | GetBlockServlet's `id must be legal block hash.` (MAG-5449, MAG-5250): an id that is no block hash, or a new block's hash asked of a node behind the others, which the router cannot tell apart. Another provider is asked and none is blamed: the flags 2020 `NODE_UNRECOGNIZED_ERROR` gave the row before it had its own verdict (node capability, retried). A row recognises the reply, so the success rate counts it C3 (`cannot_serve`, "behind"), never R-G's unknown. The condition, a block this node does not hold, reads as the DataScope contract above (as 3360 does). The node-capability flags are kept on purpose so retry and scoring stay as they were. Moving it to DataScope would stop the availability sample, so it is a follow-up | Yes | Tron |
 
 ### Layer D: User Errors (`USER_*` — range 4000-4999) — Category: External
 Errors caused by malformed or invalid client requests — classified by nature of error, regardless of where caught (pre-forwarding by the router or returned by node).
@@ -762,7 +762,7 @@ _Blocked on protocol upgrade: sdkerrors carry ABCI codes used in the gRPC wire f
 | **Aptos** | Partial — custom REST error format | No (generic codes sufficient) | Error format differs but semantics map to generic codes |
 | **Stellar** | Yes — typed error URIs + result_codes | No (generic codes sufficient) | Horizon is REST-based, HTTP codes sufficient for retry decisions. Stellar RPC's `sendTransaction` answers inside a 200: PENDING and DUPLICATE are successes (the transaction is in the network); TRY_AGAIN_LATER is a node error, `CHAIN_MEMPOOL_FULL`, not at fault and not held off (stellar-core's queue declined it now: an account's pending transaction, a full queue's fee floor, or a hash applied within the last ten ledgers); ERROR is `CHAIN_INVALID_SEQUENCE` for txBAD_SEQ, else `CHAIN_TX_REJECTED` (MAG-5448) |
 | **Cosmos SDK** | Standard — tx_response.code | No (generic codes sufficient) | Standard patterns, well-covered by generic tier. A broadcast refusal is classified by its code (§10) |
-| **Tron** | Partial — a broadcast's response code inside a 200 | No (generic codes sufficient) | §10 |
+| **Tron** | Partial — a broadcast's response code inside a 200, and java-tron servlet errors inside a 200 | Yes (1 code, range 3380-3399) | §10; §9.4: GetBlockServlet's `id must be legal block hash.` is 3380 `CHAIN_TRON_BLOCK_HASH_NOT_HELD` (MAG-5250) |
 
 ## 9. REST replies: any status outside 2xx is a node error
 

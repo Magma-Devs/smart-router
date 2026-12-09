@@ -992,6 +992,14 @@ var (
 	// this node is behind the block or slot the caller asked for", and never R-G's unknown, which is
 	// an error no row recognises. It declares no class: Tron's table is not in the specs yet
 	// (familiesNotYetInSpecs), so it is no Step 1 family's own verdict (SpecRowFamilies).
+	//
+	// Its condition, a block this node does not hold, reads as the registry's DataScope contract
+	// ("the answer you want is not here", docs/ERROR-REGISTRY-DESIGN.md). NEAR's 3360
+	// CHAIN_NEAR_UNKNOWN_BLOCK is DataScope. The node-capability flags are kept on purpose: they are
+	// the old NODE_UNRECOGNIZED_ERROR row's, so the reply is retried and scored as before. DataScope
+	// would change scoring: OnSessionDataNotHeld releases the session without sampling availability
+	// or latency. That move is a follow-up with its own ticket, not part of a metrics change (MAG-5250).
+	// It goes with Part I's C3 "Score sample: none", which the node-capability C3s do not follow yet.
 	RouterErrorChainTronBlockHashNotHeld = registerError(&RouterError{
 		Code: 3380, Name: "CHAIN_TRON_BLOCK_HASH_NOT_HELD", Category: CategoryExternal,
 		SubCategory: SubCategoryNodeCapability,
