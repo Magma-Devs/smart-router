@@ -4299,7 +4299,8 @@ func freshenTier(
 // every second of delay is downtime: the whole failed list is retried from
 // retryDarkBaseInterval, backing off to retryMaxInterval, which keeps recovery
 // near-immediate for the common case (a brief all-down window at boot) without pinning
-// a chain to a 2s poll forever. Package-level vars, not consts, so tests can shorten them.
+// a chain to a 2s poll forever. Package-level vars, not consts, so tests can shorten them;
+// a chain's retry schedule reads them once, when the schedule is made (retryIntervals).
 var (
 	retryDarkBaseInterval = 2 * time.Second
 	retryMaxInterval      = 3 * time.Minute // same as SpecValidator's disabled-chain interval
