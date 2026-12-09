@@ -329,16 +329,26 @@ func TestWriteBatchSplit_APartOfOneWriteTakesItsNodesOneObjectAsALoneWriteDoes(t
 		outcome      string // the lone write's Router-Write-Outcome
 		relayOutcome string
 	}{
-		{"a result under null", http.StatusOK, `[{"jsonrpc":"2.0","id":null,"result":"` + evmRawTxHash0 + `"}]`,
-			`{"jsonrpc":"2.0","id":"w","result":"` + evmRawTxHash0 + `"}`, writeOutcomeAccepted, relayOutcomeOK},
-		{"a result with no id", http.StatusOK, `[{"jsonrpc":"2.0","result":"` + evmRawTxHash0 + `"}]`,
-			`{"id":"w","jsonrpc":"2.0","result":"` + evmRawTxHash0 + `"}`, writeOutcomeAccepted, relayOutcomeOK},
-		{"already known under null", http.StatusOK, `{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"already known"}}`,
-			`{"jsonrpc":"2.0","id":"w","error":{"code":-32000,"message":"already known"}}`, writeOutcomeAccepted, relayOutcomeNodeError},
-		{"a -32600 under null", http.StatusOK, `{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request"}}`,
-			`{"jsonrpc":"2.0","id":"w","error":{"code":-32600,"message":"invalid request"}}`, "", relayOutcomeNodeError},
-		{"a -32602 under null, HTTP 400", http.StatusBadRequest, `{"jsonrpc":"2.0","id":null,"error":{"code":-32602,"message":"invalid params"}}`,
-			`{"jsonrpc":"2.0","id":"w","error":{"code":-32602,"message":"invalid params"}}`, "", relayOutcomeNodeError},
+		{
+			"a result under null", http.StatusOK, `[{"jsonrpc":"2.0","id":null,"result":"` + evmRawTxHash0 + `"}]`,
+			`{"jsonrpc":"2.0","id":"w","result":"` + evmRawTxHash0 + `"}`, writeOutcomeAccepted, relayOutcomeOK,
+		},
+		{
+			"a result with no id", http.StatusOK, `[{"jsonrpc":"2.0","result":"` + evmRawTxHash0 + `"}]`,
+			`{"id":"w","jsonrpc":"2.0","result":"` + evmRawTxHash0 + `"}`, writeOutcomeAccepted, relayOutcomeOK,
+		},
+		{
+			"already known under null", http.StatusOK, `{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"already known"}}`,
+			`{"jsonrpc":"2.0","id":"w","error":{"code":-32000,"message":"already known"}}`, writeOutcomeAccepted, relayOutcomeNodeError,
+		},
+		{
+			"a -32600 under null", http.StatusOK, `{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request"}}`,
+			`{"jsonrpc":"2.0","id":"w","error":{"code":-32600,"message":"invalid request"}}`, "", relayOutcomeNodeError,
+		},
+		{
+			"a -32602 under null, HTTP 400", http.StatusBadRequest, `{"jsonrpc":"2.0","id":null,"error":{"code":-32602,"message":"invalid params"}}`,
+			`{"jsonrpc":"2.0","id":"w","error":{"code":-32602,"message":"invalid params"}}`, "", relayOutcomeNodeError,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// The lone write is answered with the same object, unwrapped from the array where it came in one.
