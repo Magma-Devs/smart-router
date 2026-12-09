@@ -669,8 +669,10 @@ func TestJSONRPCWrite_AStatusThatMayHaveReachedTheNodeIsUnknown(t *testing.T) {
 
 // A batch with a null member holds something that is no request: the router refuses the batch as a
 // whole before any provider is asked (MAG-5247: a request with no method is not relayed), so the
-// write is never sent. 400 and REQUEST_REFUSED under id null. Before, the parser kept the null member
-// and the whole batch went to every provider as a write.
+// write is never sent. 400 and REQUEST_REFUSED under id null, stating the write's outcome (Part I
+// R-C: a refused batch that holds a write carries data.write_outcome not_sent and one
+// Router-Write-Outcome value per element, not_sent for the write, - for the null member). Before, the
+// parser kept the null member and the whole batch went to every provider as a write.
 func TestJSONRPCWrite_ABatchWithANullMemberGetsABatchReply(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
@@ -685,7 +687,8 @@ func TestJSONRPCWrite_ABatchWithANullMemberGetsABatchReply(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(read.body), &reply), "one refusal of the whole batch: %s", read.body)
 	require.JSONEq(t, `null`, string(reply.ID))
 	require.Equal(t, chainlib.RouterReplyRequestRefused.Code, reply.Error.Code)
-	require.Empty(t, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME), "a refused request states no write outcome")
+	require.Equal(t, "not_sent", reply.Error.Data["write_outcome"], "the refusal states the write's outcome: %s", read.body)
+	require.Equal(t, "not_sent, -", read.header.Get(common.WRITE_OUTCOME_HEADER_NAME), "one value per element, in order")
 }
 
 // A batch with a UTF-8 byte order mark in front is read as the parser reads it, the mark dropped: a
