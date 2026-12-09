@@ -952,21 +952,19 @@ func TestRelayEnd_WriteUnknownCodeComesFromATransportError(t *testing.T) {
 	require.Equal(t, common.RouterErrorContextDeadline.Name, relayEndWriteUnknownCode(nil, relayEndAttempts{nodeReply, reset}, true))
 }
 
-// A REST write's copy that met a redirect the router did not follow, other than a 307 or 308, may
-// have run (MAG-6236), so NODE_URL_REFUSED names why the write is unknown. A 307 or 308 did not take
-// the write and names nothing.
-func TestRelayEnd_WriteUnknownCodeNamesARedirectThatMayHaveRun(t *testing.T) {
-	redirected := func(status int) relayEndAttempt {
+// A REST write's copy that met a redirect the router did not follow may have run (MAG-6236), so
+// NODE_URL_REFUSED names why the write is unknown. It is named by the redirect, not by the code: a
+// GraphQL url's 404 is NODE_URL_REFUSED too and leaves no write open.
+func TestRelayEnd_WriteUnknownCodeNamesARedirectNotFollowed(t *testing.T) {
+	refused := func(cause error) relayEndAttempt {
 		return relayEndProtocolErrorAttempt(relaycore.RelayError{
-			Err:          common.NewRouterErrorWrapping(common.RouterErrorNodeURLRefused, &routersession.RedirectNotFollowedError{StatusCode: status}),
+			Err:          common.NewRouterErrorWrapping(common.RouterErrorNodeURLRefused, cause),
 			RouterError:  common.RouterErrorNodeURLRefused,
 			ProviderInfo: common.ProviderInfo{ProviderAddress: "node-a"},
 		}, false, nil)
 	}
-	require.Equal(t, common.RouterErrorNodeURLRefused.Name, relayEndWriteUnknownCode(nil, relayEndAttempts{redirected(http.StatusFound)}, false))
-	require.Equal(t, common.RouterErrorNodeURLRefused.Name, relayEndWriteUnknownCode(nil, relayEndAttempts{redirected(http.StatusSeeOther)}, false))
-	require.Empty(t, relayEndWriteUnknownCode(nil, relayEndAttempts{redirected(http.StatusTemporaryRedirect)}, false))
-	require.Empty(t, relayEndWriteUnknownCode(nil, relayEndAttempts{redirected(http.StatusPermanentRedirect)}, false))
+	require.Equal(t, common.RouterErrorNodeURLRefused.Name, relayEndWriteUnknownCode(nil, relayEndAttempts{refused(routersession.ErrRedirectNotFollowed)}, false))
+	require.Empty(t, relayEndWriteUnknownCode(nil, relayEndAttempts{refused(errors.New("the url answered 404"))}, false))
 }
 
 func TestRelayEnd_AttemptOutcomes(t *testing.T) {

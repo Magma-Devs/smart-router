@@ -140,9 +140,9 @@ type relayEndAttempt struct {
 	statusBody  []byte // the body of an upstream's error status on a transport attempt (a gateway's 503), read the same way
 	routerError *common.RouterError
 	transport   bool // a protocol error: no node reply came back
-	// redirectMayHaveRun: a write's copy that ended on a redirect the REST sender did not follow,
-	// other than a 307 or 308 (routersession.RedirectNotFollowedError.MayHaveRun, MAG-6236).
-	redirectMayHaveRun bool
+	// redirectNotFollowed: the attempt ended on a redirect the REST sender did not follow
+	// (routersession.ErrRedirectNotFollowed). On a write it may have run (MAG-6236).
+	redirectNotFollowed bool
 	// notSentVerdict is the router's verdict on an attempt it never sent (requestNeverSent), which
 	// the attempt's own error_code leaves out: the relay's error_code reads it (notSentCode).
 	notSentVerdict *common.RouterError
@@ -771,10 +771,7 @@ func relayEndProtocolErrorAttempt(protocolError relaycore.RelayError, ranOutOfRo
 		attempt.statusCode = httpErr.StatusCode
 		attempt.statusBody = httpErr.Body
 	}
-	var redirect *routersession.RedirectNotFollowedError
-	if errors.As(protocolError.Err, &redirect) {
-		attempt.redirectMayHaveRun = redirect.MayHaveRun()
-	}
+	attempt.redirectNotFollowed = errors.Is(protocolError.Err, routersession.ErrRedirectNotFollowed)
 	// The router gave up on the request before it reached the upstream (requestNeverSent): no
 	// transport fault, and nothing against the upstream. Read by type, since the error's text names
 	// no cause the shape rows read. A request it could not build for want of a method definition
@@ -886,10 +883,10 @@ func relayEndWriteUnknownCode(cause error, attempts relayEndAttempts, ranOutOfRo
 			return attempts[i].errorCode
 		}
 	}
-	// A REST write's copy that met a redirect the router did not follow, other than a 307 or 308,
-	// may have run (MAG-6236, unclearWriteOutcomeFor): NODE_URL_REFUSED is why the outcome is open.
+	// A REST write's copy that met a redirect the router did not follow may have run (MAG-6236,
+	// unclearWriteOutcomeFor): NODE_URL_REFUSED is why the outcome is open.
 	for i := range attempts {
-		if attempts[i].redirectMayHaveRun {
+		if attempts[i].redirectNotFollowed {
 			return attempts[i].errorCode
 		}
 	}

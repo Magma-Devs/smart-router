@@ -408,11 +408,9 @@ request, so the transaction is delivered once. A redirect anywhere else, a 301, 
 write or on a read of another method, is no answer: `NODE_URL_REFUSED` (`C5`).
 On a read, its endpoint strike counts only once another provider answered the same request, while the
 provider's score takes the failure at once; when none answers, the client gets the router's own 502 and nothing of the redirect.
-On a write, a copy that ends on any status but a 307 or 308 (a 301, 302 or 303, on the url's own
-site or off it) may have run, since the node received the transaction: the client gets the router's
-unclear-write reply (MAG-6236; Avi, 2026-12-08, ticket 5256). A write's 307 or 308 off its own site
-is no answer, as a read's, and a broadcast that is not a write keeps the 502. A write's or a
-broadcast's strike counts at once. The REST endpoint poller
+On a write the copy may have run, whatever the redirect's status, since the write reached the url:
+the client gets the router's unclear-write reply (MAG-6236; Avi, 2026-12-08, ticket 5256). A
+broadcast that is not a write keeps the 502. A write's or a broadcast's strike counts at once. The REST endpoint poller
 and a url's REST checks (boot verification, the spec re-verifier, `smart-router health`,
 `smart-router test`) follow the same rule.
 The cache tiers classify a cached reply through the same record (`classifyCachedEntry`); what they

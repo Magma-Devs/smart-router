@@ -64,7 +64,7 @@ var noAnswerFailures = map[uint32]noAnswerFailure{
 	// A REST redirect the router does not follow (MAG-5254, routersession.ErrRedirectNotFollowed): a
 	// read's off the configured url's own site, a write's other than its own site's 307 or 308. The url
 	// answered, with nothing the client may have: the sentence names no place the redirect pointed to.
-	// A write whose copy may have run gets the unclear-write reply instead (MAG-6236).
+	// A write gets the unclear-write reply instead: its copy may have run (MAG-6236).
 	RouterErrorNodeURLRefused.Code: {kind: "the url answered with a redirect, which the router does not follow"},
 }
 

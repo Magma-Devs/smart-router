@@ -1685,8 +1685,8 @@ var (
 	// errUnclearWriteMayHaveRun: every endpoint came back before a deadline, none with an answer,
 	// and at least one answered with an error that the chain's write rows read as "may have run"
 	// (MAG-4909): the network refused it after submission, two transactions competed for an object,
-	// or the node failed after it may have sent it. A REST write's redirect the router did not follow,
-	// other than a 307 or 308, is one too (MAG-6236). Nothing timed out and no connection broke.
+	// or the node failed after it may have sent it. A REST write's redirect the router did not follow
+	// is one too (MAG-6236). Nothing timed out and no connection broke.
 	errUnclearWriteMayHaveRun = &unclearWriteError{reason: "a node's answer does not show whether the transaction ran"}
 	// errUnclearWriteNoAnswer: every endpoint came back before a deadline, none with an answer, and
 	// what leaves the outcome open is neither a timeout nor a broken connection: a cancellation, or
@@ -1813,12 +1813,10 @@ func unclearWriteOutcomeFor(protocolMessage chainlib.ProtocolMessage, relayProce
 			continue
 		}
 		// A redirect the REST sender did not follow (MAG-5254: a same-site 301, 302 or 303, or any
-		// redirect off the url's own site): the node received the write and answered with a redirect,
-		// which does not say whether it ran the transaction first, so the copy may have run (MAG-6236).
-		// A 307 or 308 is the exception: the server did not take the request, the reason a same-site
-		// one is followed (RedirectNotFollowedError.MayHaveRun).
-		var redirect *routersession.RedirectNotFollowedError
-		if errors.As(protocolError.Err, &redirect) && redirect.MayHaveRun() {
+		// redirect off the url's own site): the write reached the url, and a redirect, whatever its
+		// status, does not prove the node behind it did not run the transaction first, so the copy may
+		// have run (MAG-6236).
+		if errors.Is(protocolError.Err, routersession.ErrRedirectNotFollowed) {
 			cutOffMidDelivery = true
 			cutOffs.mayHaveRun++
 		}
@@ -2074,8 +2072,7 @@ type writeCutOffs struct {
 	// the node may hold the transaction and its answer did not come back.
 	lost int
 	// mayHaveRun: the endpoint answered with an error the chain's write rows read as "may have run"
-	// (writeCopyMayHaveRun), or a REST write's redirect the router did not follow, other than a 307
-	// or 308 (MAG-6236).
+	// (writeCopyMayHaveRun), or a REST write's redirect the router did not follow (MAG-6236).
 	mayHaveRun int
 }
 

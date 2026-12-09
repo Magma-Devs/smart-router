@@ -1,11 +1,13 @@
 package rpcsmartrouter
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -273,12 +275,11 @@ func TestRESTRead_ProviderRepliesReadByTheChaptersOrder_MAG5254(t *testing.T) {
 		// the target once. A 301, 302 or 303 would turn it into a GET without its body, and a redirect
 		// off the url's own site would send the signed transaction somewhere the operator did not
 		// configure: neither is followed, and no 3xx reaches the client. Each copy's strike counts at
-		// once, not held as a read's is (MAG-6236). The node received the write and answered with a
-		// redirect: a 301, 302 or 303 does not say whether it ran the transaction first, so the copy
-		// may have run and the client gets the router's unclear-write reply, never "no answer" (Avi,
-		// 2026-12-08, ticket 5256: a 301-303 hop stays "may have run"). A 307 or 308 says the server
-		// did not take the request, the reason a same-site one is followed, so off the url's site it is
-		// no answer, as on main.
+		// once, not held as a read's is (MAG-6236). The write reached the url, and a redirect, whatever
+		// its status, does not prove the node behind it did not run the transaction first, so the copy
+		// may have run and the client gets the router's unclear-write reply, never "no answer"
+		// (MAG-6236; Avi, 2026-12-08, ticket 5256: a 301-303 hop stays "may have run"). relay_end
+		// names the redirect: write_unknown, NODE_URL_REFUSED.
 		write := rest
 		write.method, write.path, write.body = http.MethodPost, "/cosmos/tx/v1beta1/txs", `{"tx_bytes":"CpIBCo8B","mode":"BROADCAST_MODE_SYNC"}`
 		for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
@@ -308,9 +309,12 @@ func TestRESTRead_ProviderRepliesReadByTheChaptersOrder_MAG5254(t *testing.T) {
 			{"a write's 302 to the url's own host", onSite, http.StatusFound},
 			{"a write's 303 to the url's own host", onSite, http.StatusSeeOther},
 			{"a write's 303 to another site", offSite, http.StatusSeeOther},
+			{"a write's 307 to another site", offSite, http.StatusTemporaryRedirect},
+			{"a write's 308 to another site", offSite, http.StatusPermanentRedirect},
 		} {
 			t.Run(tc.name+" is followed nowhere and may have run", func(t *testing.T) {
 				reset()
+				ends := captureRelayEnds(t)
 				var arrivals atomic.Int32
 				send, endpoints := startFailedReplyRouterWithEndpoints(t, write, redirecting(tc.to, tc.status, &arrivals), redirecting(tc.to, tc.status, &arrivals))
 				read := send()
@@ -326,22 +330,16 @@ func TestRESTRead_ProviderRepliesReadByTheChaptersOrder_MAG5254(t *testing.T) {
 				require.NotContains(t, read.body, "ended without an answer")
 				require.Eventually(t, func() bool { return slices.Equal(blamed(endpoints), []uint64{1, 1}) }, 5*time.Second, 10*time.Millisecond,
 					"each provider that redirected the write is struck at once, got %v", blamed(endpoints))
-			})
-		}
-		for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
-			t.Run(fmt.Sprintf("a write's %d to another site is followed nowhere and is no answer", status), func(t *testing.T) {
-				reset()
-				var arrivals atomic.Int32
-				send, endpoints := startFailedReplyRouterWithEndpoints(t, write, redirecting(offSite, status, &arrivals), redirecting(offSite, status, &arrivals))
-				read := send()
-				require.Zero(t, targetHits.Load(), "the place a write's redirect points to is never asked")
-				require.EqualValues(t, 2, arrivals.Load(), "the write goes to every provider once")
-				require.Empty(t, read.header.Get("Location"))
-				require.Equal(t, http.StatusBadGateway, read.status, read.body)
-				require.Equal(t, "no answer from upstream: the url answered with a redirect, which the router does not follow",
-					routerErrorMessage(t, write, read.body))
-				require.Eventually(t, func() bool { return slices.Equal(blamed(endpoints), []uint64{1, 1}) }, 5*time.Second, 10*time.Millisecond,
-					"each provider that redirected the write is struck at once, got %v", blamed(endpoints))
+				guid, err := strconv.ParseUint(read.guid, 10, 64)
+				require.NoError(t, err, "the reply's Router-Guid %q", read.guid)
+				mine := `"GUID":"` + read.guid + `"`
+				require.Eventually(t, func() bool {
+					return slices.ContainsFunc(ends(), func(line string) bool { return strings.Contains(line, mine) })
+				}, 5*time.Second, 10*time.Millisecond, "the write's relay_end line is written")
+				var event map[string]any
+				require.NoError(t, json.Unmarshal([]byte(onlyRelayEnd(t, ends(), guid)), &event))
+				require.Equal(t, "write_unknown", event["outcome"])
+				require.Equal(t, common.RouterErrorNodeURLRefused.Name, event["error_code"], "relay_end names the redirect that left the write open")
 			})
 		}
 		// A copy that may have run keeps the write open beside another node's refusal (Avi, 2026-12-08,
@@ -392,6 +390,29 @@ func TestRESTRead_ProviderRepliesReadByTheChaptersOrder_MAG5254(t *testing.T) {
 			_, asked, _ := ask(t, broadcast, status, `{"code":5,"message":"Not Found"}`, "application/json")
 			require.EqualValues(t, 2, asked, "HTTP %d: every provider is asked", status)
 		}
+		// A broadcast is not stateful, so it has no unclear-write reply: when every provider redirects
+		// it, the client gets the router's 502 as on main. Its strike is not held as a read's is: it
+		// counts at once (MAG-6236).
+		t.Run("a 302 to the url's own host is no answer, and its strike counts at once", func(t *testing.T) {
+			var arrivals atomic.Int32
+			redirect := func() string {
+				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					arrivals.Add(1)
+					w.Header().Set("Location", "/elsewhere")
+					w.WriteHeader(http.StatusFound)
+				}))
+				t.Cleanup(upstream.Close)
+				return upstream.URL
+			}
+			send, endpoints := startFailedReplyRouterWithEndpoints(t, broadcast, redirect(), redirect())
+			read := send()
+			require.EqualValues(t, 2, arrivals.Load(), "every provider is asked")
+			require.Equal(t, http.StatusBadGateway, read.status, read.body)
+			require.Equal(t, "no answer from upstream: the url answered with a redirect, which the router does not follow",
+				routerErrorMessage(t, broadcast, read.body))
+			require.Eventually(t, func() bool { return slices.Equal(blamed(endpoints), []uint64{1, 1}) }, 5*time.Second, 10*time.Millisecond,
+				"each provider that redirected the broadcast is struck at once, got %v", blamed(endpoints))
+		})
 	})
 	t.Run("a listed path's 404 still asks the next provider", func(t *testing.T) {
 		_, asked, strikes := ask(t, rest, http.StatusNotFound, `{"code":5,"message":"not found"}`, "application/json")
