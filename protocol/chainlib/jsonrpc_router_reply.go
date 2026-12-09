@@ -38,9 +38,11 @@ import (
 //	method the spec switches off, a named provider not configured,
 //	unusable cross-validation headers, a router-providers-block
 //	that excludes every provider                                   400   REQUEST_REFUSED [1]
-//	GET without a WebSocket upgrade, HEAD, PUT, PATCH, DELETE, a
-//	method the web framework does not know (JSON-RPC)              405   REQUEST_REFUSED, Allow: POST
+//	GET without a WebSocket upgrade, HEAD, PUT, PATCH, DELETE,
+//	TRACE, CONNECT, a method the web framework does not know
+//	(JSON-RPC)                                                     405   REQUEST_REFUSED, Allow: POST
 //	DELETE, PUT, PATCH, an unknown method (Tendermint RPC)         405   REQUEST_REFUSED, Allow [2]
+//	/ws or /websocket without a WebSocket upgrade                  405   REQUEST_REFUSED, the Allow above
 //	A body or a header block over the size limit                   400   REQUEST_REFUSED
 //	The pinned provider cannot be asked or has already failed      [3]   PROVIDER_UNAVAILABLE
 //	No provider can serve the request, cross-validation cannot
@@ -462,12 +464,13 @@ func jsonRPCListenerOptions(cmdFlags common.ConsumerCmdFlags, chainID string) li
 // object under id null (the body is not read), Router-Guid, and the CORS headers the listener's other
 // replies carry, since the CORS middleware may not have run.
 //
-//   - A method the listener does not serve (fiber.ErrMethodNotAllowed): 405 and REQUEST_REFUSED. The
-//     route that refused it, or fiber's router, has set Allow.
+//   - A method the listener does not serve (fiber.ErrMethodNotAllowed), and a request to /ws or
+//     /websocket that is not a WebSocket upgrade (errWebSocketUpgradeRequired): 405 and
+//     REQUEST_REFUSED. The route that refused it, or fiber's router, has set Allow.
 //   - A body over the size limit, or a header block over the read buffer: 400 and REQUEST_REFUSED.
 //     The framework answered 413 and 431 with plain text.
-//   - Any other 4xx the framework gives (a request it cannot read, an upgrade it requires): its
-//     status, REQUEST_REFUSED.
+//   - Any other 4xx the framework gives: its status, REQUEST_REFUSED; the sentence says the router
+//     could not read the request only for a 400.
 //   - Anything else: ROUTER_FAULT, at the framework's 5xx or 500.
 func jsonRPCFrameworkErrorHandler(cmdFlags common.ConsumerCmdFlags, chainID string) fiber.ErrorHandler {
 	return func(fiberCtx *fiber.Ctx, err error) error {
@@ -498,6 +501,8 @@ func jsonRPCFrameworkErrorReply(fiberCtx *fiber.Ctx, err error) jsonRPCRouterRep
 		return jsonRPCRouterReply{status: status, code: RouterReplyRequestRefused, message: message, wholeRequest: true}
 	}
 	switch {
+	case errors.Is(err, errWebSocketUpgradeRequired):
+		return refused(http.StatusMethodNotAllowed, "This path serves only WebSocket upgrades: an HTTP GET with Upgrade: websocket.")
 	case errors.Is(err, fiber.ErrMethodNotAllowed):
 		return refused(http.StatusMethodNotAllowed, jsonRPCMethodNotServedMessage(fiberCtx.Method()))
 	case errors.Is(err, fiber.ErrRequestEntityTooLarge):
@@ -507,7 +512,12 @@ func jsonRPCFrameworkErrorReply(fiberCtx *fiber.Ctx, err error) jsonRPCRouterRep
 	}
 	var fiberErr *fiber.Error
 	if errors.As(err, &fiberErr) && fiberErr.Code >= 400 && fiberErr.Code < 500 {
-		return refused(fiberErr.Code, "The router could not read this request.")
+		// Only a 400 is a request the framework could not read; any other 4xx it gives is a request
+		// it read and refused.
+		if fiberErr.Code == http.StatusBadRequest {
+			return refused(fiberErr.Code, "The router could not read this request.")
+		}
+		return refused(fiberErr.Code, "The router refused this request.")
 	}
 	status := http.StatusInternalServerError
 	if fiberErr != nil && fiberErr.Code >= 500 {
@@ -565,6 +575,12 @@ func refuseUnknownMethodsJSONRPC(app *fiber.App, cmdFlags common.ConsumerCmdFlag
 		})
 	}
 }
+
+// errWebSocketUpgradeRequired is a request to a listener's WebSocket path (/ws, /websocket) that is
+// not a WebSocket upgrade: refused with 405, REQUEST_REFUSED and the listener's Allow, as the
+// listener refuses any other method it does not serve, rather than the framework's 426. It is
+// fiber.ErrMethodNotAllowed.
+var errWebSocketUpgradeRequired = fmt.Errorf("%w: the WebSocket path serves only an upgrade", fiber.ErrMethodNotAllowed)
 
 // The methods each listener serves outside a WebSocket upgrade, for the Allow of its 405.
 var (

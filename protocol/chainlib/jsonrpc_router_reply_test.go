@@ -14,6 +14,7 @@ import (
 	"github.com/gofiber/fiber/v2"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
+	"github.com/valyala/fasthttp"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
 	"github.com/magma-Devs/smart-router/protocol/common"
@@ -231,7 +232,8 @@ func TestJSONRPCRouterReplies_AMethodTheListenerDoesNotServeIs405(t *testing.T) 
 		methods      []string
 		allow        string
 	}{
-		{spectypes.APIInterfaceJsonRPC, []string{http.MethodGet, http.MethodHead, http.MethodPut, http.MethodPatch, http.MethodDelete, "PROPFIND"}, "POST"},
+		// TRACE got fiber's Allow of every method with a route (GET, HEAD, POST) before round 3.
+		{spectypes.APIInterfaceJsonRPC, []string{http.MethodGet, http.MethodHead, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodTrace, "PROPFIND"}, "POST"},
 		{spectypes.APIInterfaceTendermintRPC, []string{http.MethodPut, http.MethodPatch, http.MethodDelete, "PROPFIND"}, "GET, HEAD, POST"},
 	} {
 		relay := &recordingRelaySender{send: answeringWith(nil, nil)}
@@ -255,6 +257,62 @@ func TestJSONRPCRouterReplies_AMethodTheListenerDoesNotServeIs405(t *testing.T) 
 				require.Empty(t, relay.sends(), "nothing is relayed")
 			})
 		}
+	}
+}
+
+// MAG-5247: a request to the WebSocket path (/ws, /websocket) that is not a WebSocket upgrade is a
+// method the listener does not serve there, so it gets the 405 every other such method gets, with
+// the listener's Allow (POST on JSON-RPC; GET, HEAD, POST on Tendermint RPC), REQUEST_REFUSED and
+// Router-Guid, not the framework's 426 with "could not read". Nothing is relayed.
+func TestJSONRPCRouterReplies_TheWebSocketPathWithoutAnUpgradeIs405(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	for _, listener := range []struct{ apiInterface, allow string }{
+		{spectypes.APIInterfaceJsonRPC, "POST"},
+		{spectypes.APIInterfaceTendermintRPC, "GET, HEAD, POST"},
+	} {
+		relay := &recordingRelaySender{send: answeringWith(nil, nil)}
+		addr := serveGoldenListener(t, ctx, listener.apiInterface, relay)
+		for _, path := range []string{"/ws", "/websocket"} {
+			for _, method := range []string{http.MethodGet, http.MethodHead} {
+				t.Run(listener.apiInterface+path+"/"+method, func(t *testing.T) {
+					req, err := http.NewRequestWithContext(ctx, method, "http://"+addr+path, nil)
+					require.NoError(t, err)
+					resp, err := http.DefaultClient.Do(req)
+					require.NoError(t, err)
+					body, err := io.ReadAll(resp.Body)
+					require.NoError(t, err)
+					require.NoError(t, resp.Body.Close())
+
+					require.Equal(t, http.StatusMethodNotAllowed, resp.StatusCode, "%s", body)
+					require.Equal(t, listener.allow, resp.Header.Get(fiber.HeaderAllow))
+					require.NotEmpty(t, resp.Header.Get(common.GUID_HEADER_NAME))
+					if method == http.MethodGet {
+						requireJSONRPCRouterRefusal(t, resp.Header, body, path)
+						require.Equal(t, "This path serves only WebSocket upgrades: an HTTP GET with Upgrade: websocket.", gjson.GetBytes(body, "error.message").String())
+					}
+					require.Empty(t, relay.sends(), "nothing is relayed")
+				})
+			}
+		}
+	}
+}
+
+// MAG-5247: the framework's catch-all says the router could not read the request only for a 400; any
+// other 4xx is a request it read and refused.
+func TestJSONRPCFrameworkErrorReply_SaysCouldNotReadOnlyForA400(t *testing.T) {
+	app := fiber.New()
+	fiberCtx := app.AcquireCtx(&fasthttp.RequestCtx{})
+	defer app.ReleaseCtx(fiberCtx)
+	require.Equal(t, "The router could not read this request.", jsonRPCFrameworkErrorReply(fiberCtx, fiber.ErrBadRequest).message)
+	for _, err := range []*fiber.Error{fiber.ErrUpgradeRequired, fiber.ErrLengthRequired, fiber.ErrRequestTimeout, fiber.ErrNotFound} {
+		reply := jsonRPCFrameworkErrorReply(fiberCtx, err)
+		require.Equal(t, err.Code, reply.status, err.Message)
+		require.Equal(t, RouterReplyRequestRefused, reply.code, err.Message)
+		require.Equal(t, "The router refused this request.", reply.message, err.Message)
 	}
 }
 

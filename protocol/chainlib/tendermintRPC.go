@@ -271,7 +271,7 @@ func (apil *TendermintRpcChainListener) Serve(ctx context.Context, cmdFlags comm
 	refuseUnknownMethodsJSONRPC(app, cmdFlags, apil.endpoint.ChainID, tendermintRPCServedMethods)
 
 	// ConnectionType "": ParseMsg looks a Tendermint subscription method up without one.
-	wsUpgradeMiddleware, websocketCallbackWithDappID := apil.websocketRoutes(ctx, app, &apil.chainListenerBase, cmdFlags, "tendermintrpc", "", tendermintRPCFailedRelay)
+	wsUpgradeMiddleware, websocketCallbackWithDappID := apil.websocketRoutes(ctx, app, &apil.chainListenerBase, cmdFlags, "tendermintrpc", "", tendermintRPCServedMethods, tendermintRPCFailedRelay)
 
 	testMode := common.IsTestMode(ctx)
 	handlerPost := apil.relayHTTP(httpRelaySpec{

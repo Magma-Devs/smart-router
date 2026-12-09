@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -256,7 +257,10 @@ func newWSListenerBase(refererData *RefererData, wsSubscriptionManager WSSubscri
 // callback, for a listener that also hands a bare-URL upgrade to them. name prefixes the
 // opened/closed log lines; connectionType is what ParseMsg looks the subscription method up with;
 // failed is how the listener's HTTP handler answers a failed request, which its frames answer by too.
-func (wsl *wsListenerBase) websocketRoutes(ctx context.Context, app *fiber.App, base *chainListenerBase, cmdFlags common.ConsumerCmdFlags, name, connectionType string, failed failedRelayShape) (upgrade, callback fiber.Handler) {
+//
+// allow is the methods the listener serves outside a WebSocket upgrade: a request to /ws or /websocket
+// that is not an upgrade is refused with 405 and that Allow (errWebSocketUpgradeRequired).
+func (wsl *wsListenerBase) websocketRoutes(ctx context.Context, app *fiber.App, base *chainListenerBase, cmdFlags common.ConsumerCmdFlags, name, connectionType string, allow []string, failed failedRelayShape) (upgrade, callback fiber.Handler) {
 	// wsWG.Add must run synchronously inside the request handler so that
 	// app.ShutdownWithContext (which waits for in-flight handlers but stops
 	// tracking hijacked WS connections) is guaranteed to observe the Add
@@ -271,7 +275,8 @@ func (wsl *wsListenerBase) websocketRoutes(ctx context.Context, app *fiber.App, 
 		// IsWebSocketUpgrade returns true if the client
 		// requested upgrade to the WebSocket protocol.
 		if !websocket.IsWebSocketUpgrade(c) {
-			return fiber.ErrUpgradeRequired
+			c.Set(fiber.HeaderAllow, strings.Join(allow, ", "))
+			return errWebSocketUpgradeRequired
 		}
 		wsl.wsWG.Add(1)
 		wsl.openWebSockets.Add(1)
