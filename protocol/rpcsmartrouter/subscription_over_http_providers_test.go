@@ -143,3 +143,37 @@ func TestSubscriptionOverHTTP_ABatchIsRefusedWhole(t *testing.T) {
 		})
 	}
 }
+
+// The refusal's relay_end records what the client got: rejected before dispatch, HTTP 400, and the
+// caller's error as its error_code (USER_INVALID_REQUEST, the code a 400 REQUEST_REFUSED the
+// router answers carries in the event). Before, it recorded status 0 and no error_code.
+func TestSubscriptionOverHTTP_RelayEndRecordsTheRefusal(t *testing.T) {
+	rand.InitRandomSeed()
+	for _, tc := range []struct {
+		name, chainID, apiInterface, url, body, connectionType string
+		batch                                                  bool
+	}{
+		{"eth_subscribe over POST", "ETH1", spectypes.APIInterfaceJsonRPC, "", `{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newHeads"]}`, http.MethodPost, false},
+		{"a JSON-RPC batch holding eth_subscribe", "ETH1", spectypes.APIInterfaceJsonRPC, "", `[{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]},{"jsonrpc":"2.0","id":2,"method":"eth_subscribe","params":["newHeads"]}]`, http.MethodPost, true},
+		{"Tendermint subscribe as a URI GET", "COSMOSHUB", spectypes.APIInterfaceTendermintRPC, "subscribe?query=%22tm.event%3D%27NewBlock%27%22", "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			read := captureRelayEnds(t)
+			server, _ := providerRouterOn(t, tc.chainID, tc.apiInterface)
+			const guid = 5279
+			ctx, cancel := context.WithTimeout(utils.WithUniqueIdentifier(context.Background(), guid), 10*time.Second)
+			defer cancel()
+			analytics := metrics.NewRelayAnalytics(relayEndNoCustomerID, tc.chainID, tc.apiInterface)
+
+			_, err := server.SendRelay(ctx, tc.url, tc.body, tc.connectionType, relayEndNoCustomerID, "", analytics, nil)
+			require.ErrorIs(t, err, chainlib.ErrSubscriptionOverHTTP)
+
+			event := relayEndOfGUID(t, read, guid)
+			require.Equal(t, "rejected_before_dispatch", event["outcome"])
+			require.EqualValues(t, http.StatusBadRequest, event["status"], "the status the client got")
+			require.Equal(t, common.RouterErrorUserInvalidRequest.Name, event["error_code"])
+			require.Equal(t, tc.batch, event["is_batch"])
+			require.Equal(t, false, event["has_reply"])
+		})
+	}
+}
