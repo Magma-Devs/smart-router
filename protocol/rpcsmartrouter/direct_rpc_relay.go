@@ -542,6 +542,11 @@ func (d *DirectRPCRelaySender) sendForInterface(
 	apiCollection *spectypes.ApiCollection,
 	attemptBudget time.Duration,
 ) (*common.RelayResult, error) {
+	// A write's HTTP sender reads an answer from a later hop of a redirect as one that may have run
+	// (routersession.WithWriteRequest, MAG-5256).
+	if chainlib.GetStateful(chainMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS {
+		ctx = routersession.WithWriteRequest(ctx)
+	}
 	switch apiCollection.CollectionData.ApiInterface {
 	case spectypes.APIInterfaceJsonRPC, spectypes.APIInterfaceTendermintRPC:
 		return d.sendJSONRPCRelay(ctx, chainMessage, attemptBudget)
@@ -1147,7 +1152,8 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	if hasError && errorMessage != "" {
 		utils.FormatDebug("REST response contains error",
 			utils.LogAttr("endpoint", d.logName()),
-			utils.LogAttr("error", errorMessage),
+			// A node can echo a write's signed bytes (MAG-5256).
+			utils.LogAttr("error", chainlib.RedactSignedBytesForLog(chainMessage, errorMessage)),
 		)
 	}
 

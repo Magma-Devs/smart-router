@@ -847,6 +847,83 @@ var ErrTypeLookupFailed = errors.New("this node's lookup of a type the request n
 // send time finds the rest, and then nothing was sent to the node (MAG-5676).
 var ErrGRPCRequestNotValidJSON = errors.New("the request message is not valid JSON for the method")
 
+// ErrFailedAfterRedirect marks a request that a server received and answered with a redirect, whose
+// next hop then failed: Go's client follows a 301, 302, 303, 307 or 308 itself, and the error it
+// returns is the failed hop's. A refused dial on that hop reads the same as a request that never left
+// the router, so this mark says a server had it: a write so failed may have run (MAG-5256). On a
+// write (WithWriteRequest) a later hop's answer is this error too, whatever its status, when a hop on
+// the way was a 301, 302 or 303: Go sends the next hop a GET without the body, so that answer is not
+// about the transaction. After 307 and 308 hops alone the last hop's answer is the write's own
+// (redirectsKeptTheRequest).
+var ErrFailedAfterRedirect = errors.New("a server answered the request with a redirect, and the next hop failed")
+
+// writeRequestKey is the context key WithWriteRequest sets.
+type writeRequestKey struct{}
+
+// WithWriteRequest marks ctx as a write's send (MAG-5256): the HTTP sender returns
+// ErrFailedAfterRedirect for an answer from a later hop of a redirect that changed the request,
+// rather than that answer (redirectsKeptTheRequest).
+func WithWriteRequest(ctx context.Context) context.Context {
+	return context.WithValue(ctx, writeRequestKey{}, true)
+}
+
+// isWriteRequest reports whether ctx was marked by WithWriteRequest.
+func isWriteRequest(ctx context.Context) bool {
+	write, _ := ctx.Value(writeRequestKey{}).(bool)
+	return write
+}
+
+// answeredAfterRedirect reports whether resp, the answer to req, came from a later hop of a redirect:
+// Go's client made the request it sent last for a redirect (http.Request.Response), or that request is
+// not req's URL.
+func answeredAfterRedirect(req *http.Request, resp *http.Response) bool {
+	if req == nil || req.URL == nil || resp == nil || resp.Request == nil {
+		return false
+	}
+	return resp.Request.Response != nil || (resp.Request.URL != nil && resp.Request.URL.String() != req.URL.String())
+}
+
+// redirectsKeptTheRequest reports whether every redirect on the way to resp was a 307 or a 308, after
+// which Go's client sends the next hop the same method and body (RFC 9110 sections 15.4.8 and
+// 15.4.9): the server that answered such a redirect did not take the request, and the last hop's
+// answer is the request's own. A 301, 302 or 303 on the way, or a hop Go recorded no redirect for,
+// reports false. A write follows a same-site 307 or 308 (MAG-5254, Avi 2026-12-08), and is read by
+// the answer it gets.
+func redirectsKeptTheRequest(resp *http.Response) bool {
+	if resp == nil || resp.Request == nil || resp.Request.Response == nil {
+		return false
+	}
+	for hop := resp.Request; hop != nil && hop.Response != nil; hop = hop.Response.Request {
+		switch hop.Response.StatusCode {
+		case http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// failedAfterRedirect reports whether err, which sending req returned, is a later hop's: the
+// *url.Error Go's client returns names the URL of the request that failed, written as the client
+// writes it (urlInClientError), and a redirect's URL is not req's own. A redirect to req's own URL
+// cannot be told apart, and reads as req's.
+func failedAfterRedirect(req *http.Request, err error) bool {
+	var urlErr *url.Error
+	if req == nil || req.URL == nil || !errors.As(err, &urlErr) {
+		return false
+	}
+	return urlErr.URL != urlInClientError(req.URL)
+}
+
+// urlInClientError is u as net/http's client writes it into the *url.Error it returns: u.String(),
+// with a password replaced by "***".
+func urlInClientError(u *url.URL) string {
+	if _, passwordSet := u.User.Password(); passwordSet {
+		return strings.Replace(u.String(), u.User.String()+"@", u.User.Username()+":***@", 1)
+	}
+	return u.String()
+}
+
 // RequestNeverSent reports whether err is an attempt the router gave up on before the request reached
 // the node: a JSON gRPC request this node gave no method definition for (ErrNoMethodDescriptor), one
 // whose type lookup this node failed (ErrTypeLookupFailed), or one that is not JSON the method's
@@ -1317,9 +1394,19 @@ func (h *HTTPDirectRPCConnection) do(
 
 	resp, err := h.client.Do(req)
 	if err != nil {
+		if failedAfterRedirect(req, err) {
+			return nil, fmt.Errorf("http request failed: %w: %w", ErrFailedAfterRedirect, err)
+		}
 		return nil, fmt.Errorf("http request failed: %w", err)
 	}
 	defer resp.Body.Close()
+	if isWriteRequest(ctx) && answeredAfterRedirect(req, resp) && !redirectsKeptTheRequest(resp) {
+		// The server the write went to answered with a redirect that changed the request, and the
+		// answer is a later hop's: after a 301, 302 or 303 a GET without the body, so its status says
+		// nothing of the transaction the first server may have run (MAG-5256). After 307 and 308 hops
+		// alone the same request went on, and the answer is the write's own.
+		return nil, fmt.Errorf("http request failed: %w: a later hop answered %d", ErrFailedAfterRedirect, resp.StatusCode)
+	}
 	h.observeStatus(resp.StatusCode)
 
 	respBody, err := readHTTPResponseBody(resp)
