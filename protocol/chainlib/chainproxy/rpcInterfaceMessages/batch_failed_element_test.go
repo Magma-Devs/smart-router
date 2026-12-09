@@ -13,6 +13,11 @@ import (
 // each element with the same rule as the batch check does, ignores the masking, and says whether
 // any element failed. It never changes what the batch check says.
 func TestBatchFailedElement_ReadsEachElementByTheChainsRule(t *testing.T) {
+	// wantMasked is --batch-node-error-on-any=false's verdict, main's default until ticket 5248 (#956)
+	// makes it true; TestBatchFailedElement_IndependentOfBatchNodeErrorOnAny covers both values.
+	saved := BatchNodeErrorOnAny
+	t.Cleanup(func() { BatchNodeErrorOnAny = saved })
+	BatchNodeErrorOnAny = false
 	const ok = `{"jsonrpc":"2.0","id":1,"result":"0x1"}`
 	const internalError = `{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"internal error"}}`
 	cases := []struct {
@@ -52,6 +57,9 @@ func TestBatchFailedElement_ReadsEachElementByTheChainsRule(t *testing.T) {
 // A Tendermint RPC batch is read element by element with the single-reply Tendermint rule, so an
 // abci_query app error beside an answer is a failed element.
 func TestTendermintBatchFailedElement_ReadsTheAppError(t *testing.T) {
+	saved := BatchNodeErrorOnAny // the masking asserted below is --batch-node-error-on-any=false's
+	t.Cleanup(func() { BatchNodeErrorOnAny = saved })
+	BatchNodeErrorOnAny = false
 	const appError = `{"jsonrpc":"2.0","id":1,"result":{"response":{"code":22,"log":"account not found"}}}`
 	const clean = `{"jsonrpc":"2.0","id":2,"result":{"response":{"code":0,"value":"AQ=="}}}`
 	hasErr, _, failed := CheckTendermintBatchResponse([]byte("["+appError+","+clean+"]"), http.StatusOK)

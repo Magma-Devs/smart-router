@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	specutils "github.com/magma-Devs/smart-router/utils/keeper"
@@ -15,6 +16,11 @@ import (
 // ProtocolMessage around it answers through it, so the router can tell a batch with a failed element
 // beside a success from a clean one. A single request is never such a batch.
 func TestCheckBatchResponse_TheParsersWireTheChainsRule(t *testing.T) {
+	// The masking asserted below is --batch-node-error-on-any=false's, main's default until ticket
+	// 5248 (#956) makes it true. The failed-element answer holds under either value.
+	saved := rpcInterfaceMessages.BatchNodeErrorOnAny
+	t.Cleanup(func() { rpcInterfaceMessages.BatchNodeErrorOnAny = saved })
+	rpcInterfaceMessages.BatchNodeErrorOnAny = false
 	failedElement := func(msg ChainMessage, reply string) bool {
 		_, _, hasFailedElement, _ := CheckBatchResponse(msg, []byte(reply), http.StatusOK)
 		return hasFailedElement
