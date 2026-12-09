@@ -1011,12 +1011,13 @@ func TestRESTWrite_RelayEndWithholdsTheSignedBytes(t *testing.T) {
 	}
 }
 
-// A write whose server answered with a 301, 302 or 303, and whose answer came from the redirect's
-// target, may have run whatever that answer says (MAG-5256): Go sent the target a GET without the
-// body, so its 401 or 403 does not refuse the transaction the first server had, and its 200 is not
-// that server's acceptance. So the outcome is unknown, never rejected, forwarded or accepted, on REST,
-// JSON-RPC and GraphQL alike: every stateful request is marked a write (sendForInterface), whatever its
-// interface.
+// A write whose server answered with a 301, 302 or 303 may have run, whatever comes after
+// (MAG-5256). On JSON-RPC and GraphQL the answer comes from the redirect's target: Go sent the target
+// a GET without the body, so its 401 or 403 does not refuse the transaction the first server had, and
+// its 200 is not that server's acceptance. A REST write follows no 301, 302 or 303 (MAG-5254: only
+// its own site's 307 or 308), so its target is never asked. Either way the outcome is unknown, never
+// rejected, forwarded or accepted: every stateful request is marked a write (sendForInterface),
+// whatever its interface.
 func TestWrite_AnAnswerAfterARedirectThatChangedTheRequestMayHaveRun(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
@@ -1044,13 +1045,14 @@ func TestWrite_AnAnswerAfterARedirectThatChangedTheRequestMayHaveRun(t *testing.
 		targetStatus int
 		targetBody   string
 		unknown      func(t *testing.T, read failedReplyClientRead)
+		followed     bool // false on REST, which follows no 301, 302 or 303 (MAG-5254)
 	}{
-		{"rest: 303 to a 403", restWrite, http.StatusSeeOther, http.StatusForbidden, `{"message":"forbidden"}`, rest},
-		{"rest: 302 to a 200", restWrite, http.StatusFound, http.StatusOK, `{"tx_response":{"code":0,"txhash":"ABC"}}`, rest},
-		{"rest: 301 to a 401", restWrite, http.StatusMovedPermanently, http.StatusUnauthorized, `{"message":"unauthorized"}`, rest},
-		{"jsonrpc: 303 to a 200", evmWrite, http.StatusSeeOther, http.StatusOK, `{"jsonrpc":"2.0","id":77,"result":"0xabc"}`, jsonrpc},
-		{"graphql: 302 to a 200", graphQLWrite, http.StatusFound, http.StatusOK, `{"data":{"executeTransaction":{"digest":"D1"}}}`, graphql},
-		{"graphql: 303 to a 403", graphQLWrite, http.StatusSeeOther, http.StatusForbidden, `{"message":"forbidden"}`, graphql},
+		{"rest: 303 to a 403", restWrite, http.StatusSeeOther, http.StatusForbidden, `{"message":"forbidden"}`, rest, false},
+		{"rest: 302 to a 200", restWrite, http.StatusFound, http.StatusOK, `{"tx_response":{"code":0,"txhash":"ABC"}}`, rest, false},
+		{"rest: 301 to a 401", restWrite, http.StatusMovedPermanently, http.StatusUnauthorized, `{"message":"unauthorized"}`, rest, false},
+		{"jsonrpc: 303 to a 200", evmWrite, http.StatusSeeOther, http.StatusOK, `{"jsonrpc":"2.0","id":77,"result":"0xabc"}`, jsonrpc, true},
+		{"graphql: 302 to a 200", graphQLWrite, http.StatusFound, http.StatusOK, `{"data":{"executeTransaction":{"digest":"D1"}}}`, graphql, true},
+		{"graphql: 303 to a 403", graphQLWrite, http.StatusSeeOther, http.StatusForbidden, `{"message":"forbidden"}`, graphql, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			var first, second, target atomic.Int32
@@ -1060,7 +1062,11 @@ func TestWrite_AnAnswerAfterARedirectThatChangedTheRequestMayHaveRun(t *testing.
 			c.unknown(t, read)
 			require.EqualValues(t, 1, first.Load(), "the first server received the write")
 			require.EqualValues(t, 1, second.Load(), "the second server received the write")
-			require.EqualValues(t, 2, target.Load(), "each copy's redirect reached the target")
+			if c.followed {
+				require.EqualValues(t, 2, target.Load(), "each copy's redirect reached the target")
+			} else {
+				require.Zero(t, target.Load(), "a REST write follows no 301, 302 or 303 (MAG-5254)")
+			}
 		})
 	}
 }
