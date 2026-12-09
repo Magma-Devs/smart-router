@@ -128,14 +128,19 @@ func TestJSONRPCListener_ABatchWithAFailedElementIsFlaggedAndNotCached(t *testin
 	clean := "[" + fmt.Sprintf(answeredElement, 1, 5) + "," + fmt.Sprintf(answeredElement, 2, 6) + "," + fmt.Sprintf(answeredElement, 3, 7) + "]"
 	for _, tc := range []struct {
 		name        string
+		onAny       bool // --batch-node-error-on-any
 		reply       string
 		wantFlag    bool
 		wantWritten bool
 	}{
-		{"one C5 element beside two answers", mixed, true, false},
-		{"every element answers", clean, false, true},
+		{"one C5 element beside two answers", false, mixed, true, false},
+		{"every element answers", false, clean, false, true},
+		// Ticket 5248's default (#956): the batch is a node error, so IsNodeError carries the header
+		// and the skip.
+		{"one C5 element beside two answers, on any", true, mixed, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			withBatchNodeErrorOnAny(t, tc.onAny)
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 			var calls atomic.Int32
@@ -398,11 +403,12 @@ func TestCachedEntryRead_ABatchIsReadOnceOnLookup(t *testing.T) {
 	require.Equal(t, "a batch element failed", read.passOver, "the log line's reason comes from the lookup's read")
 }
 
-// The sender marks a batch with a failed element so the header and the cache skip hold. On this tree a
-// failed element beside an answer is not a node error (the answer masks it in the batch check, as on
-// main, with --batch-node-error-on-any off) and HasFailedBatchElement carries it; a batch where every
-// element failed is a node error, as on main, and the flag stays off, since IsNodeError already gives
-// the header and the skip. What the failed element does to its provider is not pinned here: R-0.3
+// The sender marks a batch with a failed element so the header and the cache skip hold, under either
+// value of --batch-node-error-on-any. Off (main's default): a failed element beside an answer is not
+// a node error (the answer masks it in the batch check) and HasFailedBatchElement carries it; a batch
+// where every element failed is a node error and the flag stays off, since IsNodeError already gives
+// the header and the skip. On (ticket 5248's default, #956): any failed element makes the batch a
+// node error, so IsNodeError carries both. What the failed element does to its provider is not pinned here: R-0.3
 // keeps a C2 element from ever counting against it, and R-O's per-class side effects of the others
 // (worst element first) are ticket 5248's (Part IV Appendix C row 29).
 func TestDirectRPCRelaySender_ABatchWithAFailedElementIsFlagged(t *testing.T) {
@@ -410,15 +416,20 @@ func TestDirectRPCRelaySender_ABatchWithAFailedElementIsFlagged(t *testing.T) {
 	allFailed := `[{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"internal error"}},` + internalErrorElement + `,{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"internal error"}}]`
 	for _, tc := range []struct {
 		name              string
+		onAny             bool // --batch-node-error-on-any
 		reply             string
 		wantNodeError     bool
 		wantFailedElement bool
 	}{
-		{"one failed element", mixed, false, true},
-		{"every element failed", allFailed, true, false},
-		{"every element answers", "[" + fmt.Sprintf(answeredElement, 1, 5) + "," + fmt.Sprintf(answeredElement, 2, 6) + "," + fmt.Sprintf(answeredElement, 3, 7) + "]", false, false},
+		{"one failed element", false, mixed, false, true},
+		{"every element failed", false, allFailed, true, false},
+		{"every element answers", false, "[" + fmt.Sprintf(answeredElement, 1, 5) + "," + fmt.Sprintf(answeredElement, 2, 6) + "," + fmt.Sprintf(answeredElement, 3, 7) + "]", false, false},
+		// Ticket 5248's default (#956): one failed element makes the batch a node error.
+		{"one failed element, on any", true, mixed, true, false},
+		{"every element failed, on any", true, allFailed, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			withBatchNodeErrorOnAny(t, tc.onAny)
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusOK)

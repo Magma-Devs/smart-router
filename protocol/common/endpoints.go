@@ -782,11 +782,13 @@ type RelayResult struct {
 	// any other reply does.
 	IsNotFoundAnswer bool
 	// HasFailedBatchElement — the reply is a batch with at least one element its chain's rule reads
-	// as failed, beside an element that succeeded, so it is not a node error (a success masks its
-	// siblings unless --batch-node-error-on-any) and is not sent again (Part I R-O). It is served as
-	// the node sent it, with the node-error header, and never cached (MAG-5061 item 3). The flag
-	// moves nothing on the provider: R-O's per-class side effects of a failed element are ticket
-	// 5248's, and R-0.3 keeps a C2 element from ever counting against it.
+	// as failed, and the batch check did not make it a node error: with --batch-node-error-on-any
+	// off (main's default until ticket 5248 makes it on), a success masks its siblings. With the
+	// flag on such a batch is a node error and IsNodeError carries it instead. It is not sent again
+	// (Part I R-O), and is served as the node sent it, with the node-error header, and never cached
+	// (MAG-5061 item 3). The flag moves nothing on the provider and nothing reads it for counting:
+	// R-O's per-class side effects of a failed element are ticket 5248's, and R-0.3 keeps a C2
+	// element from ever counting against it.
 	HasFailedBatchElement bool
 	// IsNodeAtFault — positive evidence the endpoint itself is broken or unable to serve, as
 	// opposed to answering truthfully about a request it cannot satisfy. This is what the
