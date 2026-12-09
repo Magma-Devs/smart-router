@@ -265,6 +265,7 @@ func TestJSONRPCListener_ACachedBatchWithAFailedElementIsNotServed(t *testing.T)
 	clean := "[" + fmt.Sprintf(answeredElement, 1, 5) + "," + fmt.Sprintf(answeredElement, 2, 6) + "," + fmt.Sprintf(answeredElement, 3, 7) + "]"
 	fresh := "[" + fmt.Sprintf(answeredElement, 1, 8) + "," + fmt.Sprintf(answeredElement, 2, 9) + "," + fmt.Sprintf(answeredElement, 3, 10) + "]"
 	freshMixed := "[" + fmt.Sprintf(answeredElement, 1, 8) + "," + internalErrorElement + "," + fmt.Sprintf(answeredElement, 3, 10) + "]"
+	allFailed := `[{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"internal error"}},` + internalErrorElement + `,{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"internal error"}}]`
 	for _, tier := range []string{common.CacheTierPrimary, common.CacheTierSecondary} {
 		for _, tc := range []struct {
 			name       string
@@ -274,6 +275,9 @@ func TestJSONRPCListener_ACachedBatchWithAFailedElementIsNotServed(t *testing.T)
 		}{
 			{"a stored batch with a failed element", mixed, fresh, false},
 			{"a stored batch with a failed element, and the node's answer has one too", mixed, freshMixed, false},
+			// Every element failed: a cached node error, served as one with the header, from the
+			// lookup's own read of the batch (classifyCachedEntry reuses it).
+			{"a stored batch where every element failed", allFailed, fresh, true},
 			// Part I R-O: a reply with fewer elements than the request is C5, never a cached answer.
 			{"a stored batch with fewer elements than the request", "[" + fmt.Sprintf(answeredElement, 1, 5) + "," + fmt.Sprintf(answeredElement, 2, 6) + "]", fresh, false},
 			{"a stored clean batch", clean, fresh, true},
@@ -312,8 +316,13 @@ func TestJSONRPCListener_ACachedBatchWithAFailedElementIsNotServed(t *testing.T)
 				require.Equal(t, http.StatusOK, response.StatusCode, string(body))
 				require.Equal(t, int32(1), stored.gets.Load(), "the tier is asked")
 				if tc.wantServed {
-					require.JSONEq(t, tc.stored, string(body), "a clean stored batch is served from the cache")
+					require.JSONEq(t, tc.stored, string(body), "the stored batch is served from the cache")
 					require.Equal(t, int32(0), calls.Load())
+					if tc.stored == allFailed {
+						require.Equal(t, "true", response.Header.Get(common.IDENTIFIED_NODE_ERROR_HEADER), "served as the cached node error it is")
+					} else {
+						require.Empty(t, response.Header.Get(common.IDENTIFIED_NODE_ERROR_HEADER))
+					}
 					return
 				}
 				require.Equal(t, int32(1), calls.Load(), "the entry is passed over and a node is asked")
@@ -341,6 +350,35 @@ func TestJSONRPCListener_ACachedBatchWithAFailedElementIsNotServed(t *testing.T)
 			})
 		}
 	}
+}
+
+// A batch entry is read once on lookup (readCachedEntry): the batch check's verdict on its elements is
+// carried to classifyCachedEntry, which takes it instead of walking the elements a second time. The
+// carried verdict decides here against the bytes, which shows the walk is not repeated; a zero read
+// still reads the bytes. The primary tier's pass-over log reads the same verdict's reason.
+func TestCachedEntryRead_ABatchIsReadOnceOnLookup(t *testing.T) {
+	msg := ethProtocolMessage(t, ethJsonRPCParser(t), threeBalances(), batchFailedElementTip)
+	clean := "[" + fmt.Sprintf(answeredElement, 1, 5) + "," + fmt.Sprintf(answeredElement, 2, 6) + "," + fmt.Sprintf(answeredElement, 3, 7) + "]"
+	mixed := "[" + fmt.Sprintf(answeredElement, 1, 5) + "," + internalErrorElement + "," + fmt.Sprintf(answeredElement, 3, 7) + "]"
+	cacheReply := &pairingtypes.CacheRelayReply{Reply: &pairingtypes.RelayReply{Data: []byte(clean)}, StatusCode: http.StatusOK}
+
+	read := readCachedEntry(msg, spectypes.APIInterfaceJsonRPC, []byte(clean), http.StatusOK)
+	require.Equal(t, cachedEntryRead{batchRead: true}, read, "a clean batch: read, served, no node error")
+	read = readCachedEntry(msg, spectypes.APIInterfaceJsonRPC, []byte(mixed), 0)
+	require.Equal(t, "a batch element failed beside an answer", read.passOver)
+	require.True(t, read.batchRead)
+	require.False(t, read.batchSaysError, "the answer masks the failed element in the batch check")
+
+	carried := cachedEntryRead{batchRead: true, batchSaysError: true, batchErrorMessage: "carried"}
+	isNodeError, _ := classifyCachedEntry(context.Background(), msg, metrics.CacheTierPrimary, cacheReply, []byte(clean), carried)
+	require.True(t, isNodeError, "the carried verdict decides; the clean bytes are not walked again")
+	isNodeError, _ = classifyCachedEntry(context.Background(), msg, metrics.CacheTierPrimary, cacheReply, []byte(clean), cachedEntryRead{})
+	require.False(t, isNodeError, "with no read carried, the bytes are read here")
+
+	hit, unusable, _, read := primaryLookupVerdict(nil, &pairingtypes.CacheRelayReply{Reply: &pairingtypes.RelayReply{Data: []byte(mixed)}}, spectypes.APIInterfaceJsonRPC, msg)
+	require.False(t, hit)
+	require.False(t, unusable)
+	require.Equal(t, "a batch element failed beside an answer", read.passOver, "the log line's reason comes from the lookup's read")
 }
 
 // The sender marks a batch with a failed element so the header and the cache skip hold. On this tree a
