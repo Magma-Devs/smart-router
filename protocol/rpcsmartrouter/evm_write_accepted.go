@@ -97,11 +97,11 @@ func evmAcceptedCopy(relayProcessor *relaycore.RelayProcessor, result *common.Re
 }
 
 // evmAcceptedTxHash is Router-Tx-Hash on an accepted EVM write: the hash computed from the request
-// (writeTxHash), or else the hash a served copy's result holds. That covers a ZKsync EIP-712
-// transaction, whose hash the router does not compute (zkSyncEIP712TxType). It is "" when neither
-// exists.
+// (writeTxHash, handed the reply the client gets, which only a REST submit reads), or else the hash
+// a served copy's result holds. That covers a ZKsync EIP-712 transaction, whose hash the router does
+// not compute (zkSyncEIP712TxType). It is "" when neither exists.
 func (rpcss *RPCSmartRouterServer) evmAcceptedTxHash(protocolMessage chainlib.ProtocolMessage, result *common.RelayResult) string {
-	if hash := rpcss.writeTxHash(protocolMessage); hash != "" {
+	if hash := rpcss.writeTxHash(protocolMessage, result.GetReply().GetData()); hash != "" {
 		return hash
 	}
 	if result == nil || result.Reply == nil {
