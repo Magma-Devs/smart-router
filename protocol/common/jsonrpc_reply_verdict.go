@@ -20,6 +20,9 @@ import (
 //     Another provider is asked; this one is not blamed, and the refusal is counted
 //     (smartrouter_errors_total under NODE_UNAUTHORIZED or NODE_ACCESS_DENIED), which the refusal
 //     alert reads;
+//   - a 1xx or a 3xx: unknown, whatever a row made of the body (rulebook R-A; round 2). A redirect is
+//     never followed, and it is the node's reply, never an answer: NODE_UNRECOGNIZED_ERROR, asked of
+//     another provider and not counted against this one;
 //   - a reply no row reads, under a non-2xx: the status decides (item 2), by the JSON-RPC table's
 //     status rows (jsonRPCStatusMessageMappings);
 //   - a reply no row reads, under a 2xx: unknown (items 2 and 3). It is asked of another provider and
@@ -32,6 +35,8 @@ func JSONRPCReplyVerdict(rowsVerdict *RouterError, status int) *RouterError {
 	switch {
 	case RESTStatusRefusesRouter(status):
 		return JSONRPCRefusalVerdict(status)
+	case (status >= 100 && status < 200) || (status >= 300 && status < 400):
+		return RouterErrorNodeUnrecognizedError
 	case rowsVerdict != nil && rowsVerdict != RouterErrorUnknown:
 		return rowsVerdict
 	case status >= 200 && status < 300:

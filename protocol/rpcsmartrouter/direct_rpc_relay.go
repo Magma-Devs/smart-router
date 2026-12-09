@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"time"
 
@@ -661,13 +662,8 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	statusCode := response.StatusCode
 	responseData := response.Body
 
-	// A redirect got no answer (RedirectsNever, MAG-5248 item 7). As on REST, nothing of it reaches
-	// the client: when every provider answers so, the client gets the router's own 502 sentence. The
-	// fault is the url's (NODE_URL_REFUSED), and a read's counts against a provider only once another
-	// provider answered the same request (readFaultHolder). A write's copy that ends so is no answer.
-	if routersession.RedirectOrInformational(statusCode) {
-		return nil, common.NewRouterErrorWrapping(common.RouterErrorNodeURLRefused, routersession.ErrRedirectNotFollowed)
-	}
+	// A redirect is never followed (RedirectsNever, MAG-5248 item 7), and it is the node's reply
+	// (rulebook R-A): read below as a node error, unknown whatever its body, never its Location.
 
 	// Handle HTTP error status codes. A client's Tendermint GET that the node answered with its
 	// JSON-RPC error is the exception (uriServerErrorIsNodeReply): that 5xx is the node's reply, and
@@ -738,6 +734,12 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	if !hasError && common.RESTStatusRefusesRouter(statusCode) {
 		hasError, errorMessage = true, http.StatusText(statusCode)
 	}
+	// A 1xx or a 3xx is the node's reply and never an answer (rulebook R-A; MAG-5248 round 2): a node
+	// error whatever its body, read below as unknown.
+	redirect := routersession.RedirectOrInformational(statusCode)
+	if !hasError && redirect {
+		hasError, errorMessage = true, http.StatusText(statusCode)
+	}
 	if hasError {
 		utils.FormatDebug("RPC response contains error",
 			utils.LogAttr("endpoint", endpointIdentifier),
@@ -756,6 +758,13 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	// Convert response headers to metadata (same as REST path)
 	// This enables Provider-Latest-Block, router-identified-node-error, and upstream hints
 	responseMetadata := convertHTTPHeadersToMetadata(response.Headers)
+	if redirect {
+		// A redirect's Location is not passed on (rulebook R-A): the client gets the node's reply, not
+		// the place it points to.
+		responseMetadata = slices.DeleteFunc(responseMetadata, func(md pairingtypes.Metadata) bool {
+			return http.CanonicalHeaderKey(md.Name) == "Location"
+		})
+	}
 
 	// A 429 is not a node error whatever its body says, as on REST and GraphQL: the upstream refused
 	// for rate before any node answered, and relayInnerDirect fails the attempt on the status alone.
@@ -801,6 +810,12 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 			result.IsChainClaimedServerError = true
 		}
 		answerFailedABCIQuery(result, chainMessage, statusCode, responseData, errorMessage)
+		// A redirect is unknown whatever a row made of its body (rulebook R-A; Part I, the unknown
+		// row): asked of another provider, never scored, and served as it came only when every
+		// provider failed (R-K). The 502 and the strike it got before were a reply no node sent.
+		if redirect {
+			result.ApplyRouterErrorClassification(common.RouterErrorNodeUnrecognizedError)
+		}
 	} else {
 		// The results manager asks the same question of the same bytes, and a block reply is
 		// megabytes: it takes this answer instead of reading the reply again (MAG-5810).

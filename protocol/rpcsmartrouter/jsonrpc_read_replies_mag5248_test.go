@@ -80,9 +80,11 @@ func TestJSONRPCRead_RepliesReadInTheChaptersOrder_MAG5248(t *testing.T) {
 	}
 }
 
-// Item 7: a JSON-RPC url that answers with a redirect is not followed. The request goes to the peer,
-// the place the redirect points to is never asked, and the redirecting url takes a strike once the
-// peer answered (readFaultHolder), as a REST url's off-site redirect does.
+// Item 7: a JSON-RPC url that answers with a redirect is not followed, and the redirect is the node's
+// reply (rulebook R-A, MAG-5248 round 2): unknown. The request goes to the peer, the place the redirect
+// points to is never asked, and the redirecting url is never struck (R-G: an unknown is not scored).
+// When every provider redirects, the client gets a node's redirect as it came, without its Location
+// (R-K), not the router's 502.
 func TestJSONRPCRead_ARedirectIsNotFollowed_MAG5248(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
@@ -96,21 +98,21 @@ func TestJSONRPCRead_ARedirectIsNotFollowed_MAG5248(t *testing.T) {
 	require.NoError(t, err)
 
 	for _, status := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
-		t.Run(http.StatusText(status), func(t *testing.T) {
-			var targetHits atomic.Int64
-			target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				targetHits.Add(1)
-				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x99"}`))
-			}))
-			t.Cleanup(target.Close)
-			redirecting := func(w http.ResponseWriter, r *http.Request) {
-				http.Redirect(w, r, target.URL, status)
-			}
-			peer := func(w http.ResponseWriter, _ *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(refusalPeerAnswer))
-			}
+		var targetHits atomic.Int64
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			targetHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x99"}`))
+		}))
+		t.Cleanup(target.Close)
+		redirecting := func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL, status)
+		}
+		peer := func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(refusalPeerAnswer))
+		}
+		t.Run(http.StatusText(status)+": the peer answers", func(t *testing.T) {
 			hits, server, endpoints := newHandlerTestServer(t, chainParser, logs, redirecting, peer)
 
 			result, sendErr := sendRefusalTestRequest(t, ctx, chainParser, server)
@@ -118,7 +120,39 @@ func TestJSONRPCRead_ARedirectIsNotFollowed_MAG5248(t *testing.T) {
 			require.JSONEq(t, refusalPeerAnswer, string(result.Reply.Data), "the read is answered by the peer")
 			require.Equal(t, [2]int64{1, 1}, loadRefusalHits(hits))
 			require.Zero(t, targetHits.Load(), "the redirect is not followed")
-			require.Equal(t, uint64(1), endpoints[0].ConnectionRefusals, "the redirecting url takes a strike once the peer answered")
+			require.Zero(t, endpoints[0].ConnectionRefusals, "an unknown is never scored")
+			require.Zero(t, endpoints[1].ConnectionRefusals)
+		})
+		t.Run(http.StatusText(status)+": a body that looks like an answer is not served", func(t *testing.T) {
+			answerLike := func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Location", target.URL)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x1"}`))
+			}
+			hits, server, endpoints := newHandlerTestServer(t, chainParser, logs, answerLike, peer)
+
+			result, sendErr := sendRefusalTestRequest(t, ctx, chainParser, server)
+			require.NoError(t, sendErr)
+			require.JSONEq(t, refusalPeerAnswer, string(result.Reply.Data), "the read is answered by the peer")
+			require.Equal(t, [2]int64{1, 1}, loadRefusalHits(hits))
+			require.Zero(t, endpoints[0].ConnectionRefusals, "an unknown is never scored")
+		})
+		t.Run(http.StatusText(status)+": every provider redirects", func(t *testing.T) {
+			hits, server, endpoints := newHandlerTestServer(t, chainParser, logs, redirecting, redirecting)
+
+			result, _ := sendRefusalTestRequest(t, ctx, chainParser, server)
+			require.NotNil(t, result, "a node's reply, not the router's 502")
+			require.NotNil(t, result.Reply)
+			require.Equal(t, status, result.StatusCode, "the node's redirect goes back as it came")
+			require.True(t, result.IsNodeError)
+			for _, md := range result.Reply.Metadata {
+				require.NotEqual(t, "Location", http.CanonicalHeaderKey(md.Name), "the place the redirect points to is not passed on")
+			}
+			require.Equal(t, [2]int64{1, 1}, loadRefusalHits(hits))
+			require.Zero(t, targetHits.Load(), "the redirect is not followed")
+			require.Zero(t, endpoints[0].ConnectionRefusals, "an unknown is never scored")
+			require.Zero(t, endpoints[1].ConnectionRefusals)
 		})
 	}
 }

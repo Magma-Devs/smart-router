@@ -340,13 +340,15 @@ const (
 	RedirectsSameSiteResend
 	// RedirectsNever follows no redirect: a JSON-RPC or Tendermint RPC request's, on a relay, a check
 	// and a poll alike (rulebook Part IV, Appendix C row 16; MAG-5248 item 7). The redirect is the
-	// request's reply, which the sender ends as ErrRedirectNotFollowed: a POST behind a 301, 302 or
-	// 303 would become a GET without its body, and a JSON-RPC url is configured to answer itself.
+	// request's reply: a POST behind a 301, 302 or 303 would become a GET without its body, and a
+	// JSON-RPC url is configured to answer itself. On a relay it is the node's reply, read as unknown
+	// (rulebook R-A); a check and a poll end on it as ErrRedirectNotFollowed.
 	RedirectsNever
 )
 
-// ErrRedirectNotFollowed is the cause of an attempt the REST, JSON-RPC or Tendermint RPC sender ends
-// on a redirect its policy did not follow (MAG-5254, MAG-5248): the request got no answer. Its text is the sentence of the router's own
+// ErrRedirectNotFollowed is the cause of an attempt the REST sender ends on a redirect its policy
+// did not follow (MAG-5254), and of a JSON-RPC or Tendermint RPC check or poll a url answered with a
+// redirect (MAG-5248): the request got no answer. Its text is the sentence of the router's own
 // 502 and names no provider and nothing the redirect pointed to.
 var ErrRedirectNotFollowed = errors.New("the url answered with a redirect, which the router does not follow")
 

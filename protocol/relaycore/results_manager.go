@@ -198,9 +198,8 @@ func (rp *ResultsManagerInst) setErrorResponse(response *RelayResponse, protocol
 	// names the router's own lookup or the request, so the rows read it as UNKNOWN_ERROR, or a
 	// lookup's timeout as the attempt's, and the endpoint was asked nothing (MAG-5134).
 	//
-	// A REST, JSON-RPC or Tendermint RPC request the node url answered with a redirect the router does
-	// not follow is filed by its sender's verdict too, NODE_URL_REFUSED
-	// (routersession.ErrRedirectNotFollowed, MAG-5254, MAG-5248):
+	// A REST request the node url answered with a redirect the router does not follow is filed by
+	// its sender's verdict too, NODE_URL_REFUSED (routersession.ErrRedirectNotFollowed, MAG-5254):
 	// the request got no answer, and the client's reply is the router's own 502
 	// (clientFacingFromProtocolError).
 	var classified *common.RouterError
@@ -367,7 +366,10 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 	// A JSON-RPC or Tendermint RPC reply under 401, 402 or 403 is the provider refusing the router,
 	// whatever its body holds, as its sender read it (MAG-5248 item 1): a body that looks like an
 	// answer is not served.
-	if apiInterface := apiInterfaceOf(protocolMessage); !foundError && common.RESTStatusRefusesRouter(response.RelayResult.StatusCode) &&
+	// So is a reply under a 1xx or a 3xx: the node's reply, never an answer (rulebook R-A; MAG-5248
+	// round 2).
+	if apiInterface := apiInterfaceOf(protocolMessage); !foundError &&
+		(common.RESTStatusRefusesRouter(response.RelayResult.StatusCode) || routersession.RedirectOrInformational(response.RelayResult.StatusCode)) &&
 		(apiInterface == spectypes.APIInterfaceJsonRPC || apiInterface == spectypes.APIInterfaceTendermintRPC) {
 		foundError, errorMessage = true, http.StatusText(response.RelayResult.StatusCode)
 	}

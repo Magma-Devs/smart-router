@@ -169,6 +169,9 @@ func TestReadJSONRPCAnswer(t *testing.T) {
 		{"an error no row reads under a 404", evm, http.StatusNotFound, unread, false, not},
 		{"an error no row reads under a 405", evm, http.StatusMethodNotAllowed, unread, false, not},
 		{"the caller's invalid params under a 413", evm, http.StatusRequestEntityTooLarge, invalidParams, false, verdict},
+		// A 3xx to a write copy may have run, whatever its body (rulebook R-A).
+		{"-32601 under a 307", evm, http.StatusTemporaryRedirect, noMethod, false, not},
+		{"a slot-already-used reply under a 308", evm, http.StatusPermanentRedirect, ethNonce, true, not},
 		{"a string error under a 200", evm, http.StatusOK, stringError, false, not},
 		{"a JSON-RPC error under a 401", evm, http.StatusUnauthorized, ethNonce, false, not},
 		{"a JSON-RPC error under a 402", evm, http.StatusPaymentRequired, ethNonce, false, not},

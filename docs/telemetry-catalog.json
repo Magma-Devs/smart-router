@@ -3652,7 +3652,7 @@
       "category": "external",
       "sub_category": "none",
       "retryable": true,
-      "description": "Endpoint url does not serve this interface (HTTP 404/405 or a redirect on GraphQL's one url, a REST redirect the router does not follow, any JSON-RPC or Tendermint RPC redirect)"
+      "description": "Endpoint url does not serve this interface (HTTP 404/405 or a redirect on GraphQL's one url, a REST redirect the router does not follow)"
     },
     {
       "code": 2022,

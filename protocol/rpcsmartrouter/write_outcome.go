@@ -253,7 +253,9 @@ func protocolErrorAnswer(protocolError relaycore.RelayError, scope common.ChainS
 // status the registry reads as one that may have reached the node
 // (rpcInterfaceMessages.ServerStatusMayHaveReachedNode).
 func readJSONRPCAnswer(status int, body []byte, scope common.ChainScope, slotAlreadyUsed bool) jsonRPCAnswer {
-	if status == http.StatusTooManyRequests || statusEvidence(status) == copyRefused || rpcInterfaceMessages.ServerStatusMayHaveReachedNode(status) || !rpcInterfaceMessages.IsJsonrpcReply(body) {
+	// A 1xx or a 3xx to a write copy may have run (rulebook R-A), whatever its body.
+	if status == http.StatusTooManyRequests || statusEvidence(status) == copyRefused || rpcInterfaceMessages.ServerStatusMayHaveReachedNode(status) ||
+		routersession.RedirectOrInformational(status) || !rpcInterfaceMessages.IsJsonrpcReply(body) {
 		return notTheNodesAnswer
 	}
 	if status >= http.StatusOK && status < http.StatusMultipleChoices {

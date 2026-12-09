@@ -61,10 +61,9 @@ var noAnswerFailures = map[uint32]noAnswerFailure{
 	RouterErrorNetworkUnreachable.Code: {kind: "network unreachable"},
 	// A gRPC call the router's own client could not deliver (MAG-4355).
 	RouterErrorProviderUnavailable.Code: {kind: "provider unavailable"},
-	// A redirect the router does not follow (routersession.ErrRedirectNotFollowed): a REST read's off
-	// the configured url's own site, a REST write's other than its own site's 307 or 308 (MAG-5254),
-	// and any a JSON-RPC or Tendermint RPC url answers (MAG-5248). The url answered, with nothing the
-	// client may have: the sentence names no place the redirect pointed to.
+	// A REST redirect the router does not follow (MAG-5254, routersession.ErrRedirectNotFollowed): a
+	// read's off the configured url's own site, a write's other than its own site's 307 or 308. The url
+	// answered, with nothing the client may have: the sentence names no place the redirect pointed to.
 	RouterErrorNodeURLRefused.Code: {kind: "the url answered with a redirect, which the router does not follow"},
 }
 

@@ -311,8 +311,8 @@ func endpointCancellationIsExempt(isClientCancel bool, budgetExpired func() bool
 //     endpoint failing. The one refusal that does get wrapped, an HTTP request DoHTTPRequest could
 //     not build, carries routersession.ErrBuildHTTPRequest and is left out by name.
 //   - The upstream did not answer. An HTTP status the JSON-RPC sender turned into an error is an
-//     answer, so it is a node or gateway fault, not a protocol one. So is a redirect a sender did not
-//     follow (routersession.ErrRedirectNotFollowed, MAG-5254, MAG-5248): the url answered, with a
+//     answer, so it is a node or gateway fault, not a protocol one. So is a redirect the REST sender
+//     did not follow (routersession.ErrRedirectNotFollowed, MAG-5254): the url answered, with a
 //     redirect. Every other REST status takes relayInnerDirect's status branch and never reaches this
 //     test.
 //   - The router did not cut it short inside its window. An attempt cancelled before its window

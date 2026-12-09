@@ -444,7 +444,7 @@ var (
 	// that answers with one does not serve the interface as configured.
 	RouterErrorNodeURLRefused = registerError(&RouterError{
 		Code: 2021, Name: "NODE_URL_REFUSED", Category: CategoryExternal,
-		Description: "Endpoint url does not serve this interface (HTTP 404/405 or a redirect on GraphQL's one url, a REST redirect the router does not follow, any JSON-RPC or Tendermint RPC redirect)", Retryable: true,
+		Description: "Endpoint url does not serve this interface (HTTP 404/405 or a redirect on GraphQL's one url, a REST redirect the router does not follow)", Retryable: true,
 	})
 	// NODE_UNLISTED_SERVER_ERROR (MAG-5490): a REST 5xx that no status row names (505-511, 528,
 	// 529, 531-599). Every 5xx but 501 is a provider fault (rulebook Part I 1; Part V 3.1 P8):

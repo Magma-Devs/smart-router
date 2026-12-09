@@ -7273,7 +7273,7 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		// The router's own protocol-error count (MAG-4718). Recorded here, in the branch where the
 		// sender itself failed, because this is the one place every cut isProtocolFailure makes is
 		// structural: an upstream status reaches this branch only as the JSON-RPC sender's
-		// HTTPStatusError or a redirect a sender did not follow, both answers isProtocolFailure
+		// HTTPStatusError or a redirect the REST sender did not follow, both answers isProtocolFailure
 		// leaves out (other REST statuses take the status branch below), and the refusals above return
 		// before any sender runs. Two kinds of attempt stay out, as they do for node errors (review
 		// 626-5): the router's own health check, which is not a client request, and a write (the
@@ -7285,7 +7285,7 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 				relayEndMethod(chainMessage.GetApi().Name, requestNamedByURL(rpcss.listenEndpoint.ApiInterface, originalRequestData)))
 		}
 
-		// Apply health tracking based on error classification. A redirect a sender did not
+		// Apply health tracking based on error classification. A redirect the REST sender did not
 		// follow counts against the provider only once another provider answered the same request
 		// (readFaultHolder, MAG-5254); every other failure counts at once.
 		if shouldMarkUnhealthy && targetEndpoint != nil {

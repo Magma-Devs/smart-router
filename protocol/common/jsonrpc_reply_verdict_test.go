@@ -31,6 +31,10 @@ func TestJSONRPCReplyVerdict(t *testing.T) {
 		{"unknown under a 503", RouterErrorUnknown, 503, RouterErrorNodeServiceUnavailable},
 		{"unknown under a 505", RouterErrorUnknown, 505, RouterErrorNodeUnlistedServerError},
 		{"unknown under a 522", RouterErrorUnknown, 522, RouterErrorNodeUnlistedServerError},
+		// A 1xx or a 3xx is unknown whatever the rows made of its body (rulebook R-A; round 2).
+		{"a row's verdict under a 307", RouterErrorNodeMethodNotFound, 307, RouterErrorNodeUnrecognizedError},
+		{"unknown under a 301", RouterErrorUnknown, 301, RouterErrorNodeUnrecognizedError},
+		{"no verdict under a 308", nil, 308, RouterErrorNodeUnrecognizedError},
 		// A row's verdict stands.
 		{"a row's verdict under a 200", RouterErrorChainExecutionReverted, 200, RouterErrorChainExecutionReverted},
 		{"a row's verdict under a 500", RouterErrorNodeMethodNotFound, 500, RouterErrorNodeMethodNotFound},
