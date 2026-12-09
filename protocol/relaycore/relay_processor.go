@@ -1628,7 +1628,7 @@ func (rp *RelayProcessor) processNonCrossValidationResult(
 
 // onlyRateLimited reports whether at least one attempt failed and every failure was an
 // upstream rate limit — a typed 429 protocol error, or a node error the classifier flagged
-// IsRateLimited.
+// IsRateLimited (a batch reply only when every element is one).
 //
 // Pure over the slices handed to it: it takes no lock of its own, and it does not depend on
 // rp.lock. Callers pass the results they already read via GetResultsData, which snapshots
@@ -1639,7 +1639,10 @@ func onlyRateLimited(nodeErrorResults []common.RelayResult, protocolErrorResults
 		return false
 	}
 	for _, result := range nodeErrorResults {
-		if !result.IsRateLimited {
+		// A batch whose worst element is a rate limit beside answers or other errors was not refused
+		// for rate as a whole: it is not sent again (rulebook Part I R-O, "a read batch whose every
+		// attempt was rate-limited is retried on another provider, as on main"; MAG-5248 item 8).
+		if !result.IsRateLimited || result.BatchReading.Mixed() {
 			return false
 		}
 	}

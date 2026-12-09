@@ -789,7 +789,13 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 		IsNodeError: isNodeError,
 	}
 	if hasError {
-		classifyJSONRPCNodeErrorWithSpecRows(result, d.chainScope(), specRowsRequestOf(d.chainID, apiInterfaceOfMessage(chainMessage), chainMessage), statusCode, responseData, errorMessage)
+		rows := specRowsRequestOf(d.chainID, apiInterfaceOfMessage(chainMessage), chainMessage)
+		classifyJSONRPCNodeErrorWithSpecRows(result, d.chainScope(), rows, statusCode, responseData, errorMessage)
+		// A batch reply is read element by element, and its worst element is the attempt's kind
+		// (rulebook Part I R-O; MAG-5248 item 8): the rows above read only the elements' joined text.
+		if !uriGET {
+			fileBatchReplyByElements(result, chainMessage, d.chainScope(), rows, statusCode, requestData, responseData)
+		}
 		// CometBFT answers a client's Tendermint GET with the JSON-RPC error a POST gets inside a
 		// 200, under a 500 (uriServerErrorIsNodeReply kept it as the node's reply). Its session is
 		// scored by that verdict, as the same answer inside a 200 is, not by the status
@@ -910,19 +916,29 @@ func specRowsRequestOf(chainID, apiInterface string, chainMessage chainlib.Chain
 // calls it where its router rows decided, so a spec row takes the family rows' place in that sender's
 // order and what runs after the rows today still runs after it.
 func actOnSpecRows(result *common.RelayResult, request specRowsRequest, status int, body []byte, checkerText string) {
+	if verdict, acts := specRowsVerdict(request, status, body, checkerText); acts {
+		result.ApplyRouterErrorClassification(verdict)
+	}
+}
+
+// specRowsVerdict is the verdict the chain's spec rows give a reply, and whether they act on it
+// (actOnSpecRows).
+func specRowsVerdict(request specRowsRequest, status int, body []byte, checkerText string) (*common.RouterError, bool) {
 	policy := common.ChainErrorPolicyOf(request.chainID)
 	if !policy.ActsOn(request.ctx.IsWrite) {
-		return
+		return nil, false
 	}
 	records := chainlib.RecordsFromReply(policy.Section(), request.apiInterface, request.ctx.Method, status, body, checkerText)
 	if len(records) == 0 {
-		return
+		return nil, false
 	}
 	ctx := request.ctx
 	ctx.Body = body
-	if verdict, acts := policy.ActingVerdict(common.ChainScopeOf(request.chainID), records[0], ctx); acts {
-		result.ApplyRouterErrorClassification(verdict.Classified())
+	verdict, acts := policy.ActingVerdict(common.ChainScopeOf(request.chainID), records[0], ctx)
+	if !acts {
+		return nil, false
 	}
+	return verdict.Classified(), true
 }
 
 // classifyJSONRPCNodeErrorWithSpecRows is classifyJSONRPCNodeError with the chain's spec rows in the

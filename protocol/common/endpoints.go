@@ -829,6 +829,14 @@ type RelayResult struct {
 	// (MAG-5248 item 10). The application said no, which is an answer, but another moment's state may
 	// say yes.
 	NeverCached bool
+	// BatchReading is a JSON-RPC or Tendermint RPC read batch's reply read element by element, each
+	// by its own verdict (rulebook Part I R-O; MAG-5248 item 8), when an element failed. The flags
+	// above are its worst element's verdict, the attempt's kind. The results manager files the reply
+	// under that verdict, as its sender read it, and the classes the other elements hold add their
+	// side effects once: a provider fault beside a rate limit still counts toward N
+	// (BatchReading.HoldsProviderFault), and a rate limit among answers is no attempt refused for rate,
+	// so the batch is not sent again for it (BatchReading.Mixed). Nil on every other reply.
+	BatchReading *BatchReading
 	// ReplyCheck is the sender's record that it read Reply.Data for a node error and found none,
 	// so the results manager does not read a multi-megabyte reply a second time (MAG-5810). Set it
 	// with MarkReplyCheckedClean and read it with ReplyCheckedClean; a code path that copies a

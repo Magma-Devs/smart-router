@@ -689,6 +689,8 @@ func TestTendermintBatchParsedMessage_SeesTheAppErrorASingleReplySees(t *testing
 	require.Contains(t, msg, "account not found")
 
 	clean := `{"jsonrpc":"2.0","id":2,"result":{"response":{"code":0,"value":"AQ=="}}}`
+	// A successful sibling no longer masks the fault (Part I R-O; MAG-5248 item 8): the batch is read
+	// element by element by its sender, where an abci_query's application no is an answer.
 	hasErr, _ = chainMessage.CheckResponseError([]byte("["+fmt.Sprintf(appError, 1)+","+clean+"]"), http.StatusOK)
-	require.False(t, hasErr, "default mode: a successful sibling masks the fault")
+	require.True(t, hasErr, "a successful sibling does not mask the fault")
 }

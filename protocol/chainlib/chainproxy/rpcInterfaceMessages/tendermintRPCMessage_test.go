@@ -383,7 +383,14 @@ func TestCheckResponseErrorForTendermintBatch_SeesTheAppErrorASingleReplySees(t 
 	hasErr, _ = CheckResponseErrorForTendermintBatch([]byte("["+clean+"]"), 200)
 	require.False(t, hasErr)
 
-	// Default mode: a successful sibling masks the fault, exactly as for JSON-RPC batches.
+	// By default a successful sibling does not mask the fault, exactly as for JSON-RPC batches (Part I
+	// R-O; MAG-5248 item 8): the sender then reads each element, and an abci_query's application no
+	// is an answer there. --batch-node-error-on-any=false keeps main's masking.
+	hasErr, _ = CheckResponseErrorForTendermintBatch([]byte("["+appError+","+clean+"]"), 200)
+	require.True(t, hasErr)
+	masking := BatchNodeErrorOnAny
+	BatchNodeErrorOnAny = false
+	t.Cleanup(func() { BatchNodeErrorOnAny = masking })
 	hasErr, _ = CheckResponseErrorForTendermintBatch([]byte("["+appError+","+clean+"]"), 200)
 	require.False(t, hasErr)
 

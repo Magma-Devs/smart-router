@@ -527,6 +527,12 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 				nodeClassified = verdict
 			}
 		}
+		// A read batch's reply its sender read element by element is filed under its worst element's
+		// verdict, the attempt's kind (common.RelayResult.BatchReading; rulebook Part I R-O, MAG-5248
+		// item 8): the steps above read only the elements' joined text.
+		if batch := response.RelayResult.BatchReading; batch != nil && batch.Worst != nil {
+			nodeClassified = batch.Worst
+		}
 		// A write's copy whose reply says the slot is already used may be this very transaction landed
 		// (PRD §5.2, MAG-5593). Read beside the row, not from it: whatever the row says, the copy is
 		// never refused and the write is not sent again (relaypolicy.Decide). The client still gets the
