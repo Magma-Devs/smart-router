@@ -15,10 +15,13 @@ package common
 // it router-owned (TestFamilyOnlyVerdictsDeclareTheirClass), and this list changes nothing it does.
 // An entry goes once lava-specs main's rows give the class: TestLavaSpecRowsMatchTheRouterFamilies,
 // in the lava-specs chain families workflow, fails while an entry has no class-less row left in
-// lava-specs main to cover.
+// lava-specs main to cover, and its message quotes the entry. Each entry names the change that gives
+// the class and what else goes with it. The list may be empty: its tests do not need an entry.
 var RowClassesPendingInLavaSpecs = map[string]string{
 	// MAG-5279: -32009 is a not-found row from this router version. lava-specs #257 gives Solana's two
 	// rows C3 not_found, and merges after the router: lava-specs CI validates against a router
 	// release, which rejects a class on a verdict that declares none until it carries this change.
-	"CHAIN_SOLANA_MISSING_LONG_TERM": "MAG-5279 declares it C3 not_found; lava-specs #257 gives Solana's two -32009 rows the class",
+	"CHAIN_SOLANA_MISSING_LONG_TERM": "MAG-5279 declares it C3 not_found and lava-specs #257 gives Solana's two -32009 rows the class; " +
+		"with the entry, delete protocol/staticspec/row_class_pending_boot_test.go and protocol/staticspec/testdata/lava-specs-main/solana.json, " +
+		"which boot Solana's rows from before the class",
 }

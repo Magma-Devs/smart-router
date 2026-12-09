@@ -11,7 +11,6 @@ import (
 // An entry is a verdict that declares a class, with the lava-specs change that gives its rows the
 // class: one that declares none takes no class-less allowance, since its rows give none already.
 func TestRowClassesPendingInLavaSpecsDeclareAClass(t *testing.T) {
-	require.NotEmpty(t, RowClassesPendingInLavaSpecs)
 	for name, reason := range RowClassesPendingInLavaSpecs {
 		routerError, registered := RouterErrorByName(name)
 		require.True(t, registered, "%s is a registered verdict", name)
@@ -20,19 +19,22 @@ func TestRowClassesPendingInLavaSpecsDeclareAClass(t *testing.T) {
 	}
 }
 
-// The lava-specs check reports an entry once no class-less row naming it is left, and only then.
+// The lava-specs check reports an entry once no class-less row naming it is left, and only then. It
+// reads its own list, so the test holds when RowClassesPendingInLavaSpecs is empty.
 func TestStaleRowClassesPending(t *testing.T) {
-	name := RouterErrorChainSolanaMissingLongTerm.Name
-	catalog := func(rows ...*spectypes.ErrorRow) map[string]spectypes.Spec {
+	const name = "CHAIN_SOLANA_MISSING_LONG_TERM"
+	pending := map[string]string{name: "a lava-specs change"}
+	pendingCatalog := func(rows ...*spectypes.ErrorRow) map[string]spectypes.Spec {
 		return map[string]spectypes.Spec{"SOLANA": {Index: "SOLANA", Errors: &spectypes.ErrorsSection{SchemaVersion: 1, Rows: rows}}}
 	}
 
-	require.Empty(t, staleRowClassesPending(catalog(
+	require.Empty(t, staleRowClassesPending(pendingCatalog(
 		&spectypes.ErrorRow{ID: "solana.a", Error: name},
 		&spectypes.ErrorRow{ID: "solana.b", Error: name, Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonNotFound},
-	)), "one class-less row is left: the entry still covers it")
-	require.Equal(t, []string{name}, staleRowClassesPending(catalog(
+	), pending), "one class-less row is left: the entry still covers it")
+	require.Equal(t, []string{name}, staleRowClassesPending(pendingCatalog(
 		&spectypes.ErrorRow{ID: "solana.a", Error: name, Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonNotFound},
-	)), "every row gives the class: the entry goes")
-	require.Equal(t, []string{name}, staleRowClassesPending(catalog()), "no row names it")
+	), pending), "every row gives the class: the entry goes")
+	require.Equal(t, []string{name}, staleRowClassesPending(pendingCatalog(), pending), "no row names it")
+	require.Empty(t, staleRowClassesPending(pendingCatalog(), nil), "an empty list has nothing to report")
 }
