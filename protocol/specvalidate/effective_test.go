@@ -39,6 +39,11 @@ func TestSourceMustBeAPinnedDefinitionOnTheAllowlist(t *testing.T) {
 		"https://github.com/blockfrost/openapi/tree/v0.1.93/src/responses/errors":                         "",
 		"https://github.com/blockfrost/openapi/blob/master/src/responses/errors/404.yaml":                 "not a tag or commit",
 		"https://blockfrost.dev/start-building/errors":                                                    "not on the router's allowlist",
+		"https://github.com/paritytech/polkadot-sdk/blob/ab6dc25243abd566abec27f3024e80b104759edc/x.rs":   "",
+		"https://github.com/paritytech/substrate-api-sidecar/tree/v20.14.1/src/services/transaction":      "",
+		"https://github.com/paritytech/polkadot-sdk/blob/polkadot-v1.26.0/x.rs":                           "",                    // the version tag on the same commit as polkadot-stable2611
+		"https://github.com/paritytech/polkadot-sdk/tree/polkadot-stable2506/substrate/client/rpc-api":    "not a tag or commit", // no version number in the name: cite its polkadot-vX.Y.Z tag or commit
+		"https://github.com/paritytech/substrate-api-sidecar/tree/master/src/services/transaction":        "not a tag or commit",
 		"https://github.com/anza-xyz/agave/blob/master/rpc-client-api/src/custom_error.rs":                "not a tag or commit",
 		"https://github.com/anza-xyz/agave/blob/main/x.rs":                                                "not a tag or commit",
 		"https://github.com/anza-xyz/agave":                                                               "cites a file or folder at a tag or commit",
