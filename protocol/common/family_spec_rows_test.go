@@ -69,12 +69,24 @@ var interfaceTablesNotYetInSpecs = map[ChainFamily]map[TransportType]string{
 }
 
 // declaredDifferences are the differences PRD §8.2 lets stand once declared, keyed by the start of
-// the difference's line, with the reason (Appendix B's row) as the value. Appendix B's differences
-// are closed at Step 1 (STRKS imports STRK; NAMTSE, THORCHAIN and the four jsonrpc Cosmos chains
-// carry their own rows; CANTO stops inheriting), except its five disabled Cosmos roots, which no
-// router serves and the check leaves out. A declaration that no longer matches a difference fails,
-// so the list can't go stale.
-var declaredDifferences = map[string]string{}
+// the difference's line, with the reason as the value. Appendix B's differences are closed at Step 1
+// (STRKS imports STRK; NAMTSE, THORCHAIN and the four jsonrpc Cosmos chains carry their own rows;
+// CANTO stops inheriting), except its five disabled Cosmos roots, which no router serves and the
+// check leaves out. What is declared here now is a difference a lava-specs change makes on purpose,
+// with that change as its reason. A key runs through the family's verdict and the " (for example"
+// that follows it, so it covers that verdict and no longer one. A declaration that no longer matches
+// a difference fails, so the list can't go stale.
+var declaredDifferences = map[string]string{
+	"CARDANO rest: spec row blockfrost.not_found gives class C3/not_found where the Cardano family gives NODE_DATA_NOT_HELD (for example":  blockfrostNotFoundDifference,
+	"CARDANOT rest: spec row blockfrost.not_found gives class C3/not_found where the Cardano family gives NODE_DATA_NOT_HELD (for example": blockfrostNotFoundDifference,
+}
+
+// blockfrostNotFoundDifference is lava-specs #246's: CARDANO, and CARDANOT through its import, read
+// Blockfrost's documented not-found 404 as the data's absence, where the Cardano family reads the bare
+// 404 as a node that does not hold the data. The row ships at the shadow stage, so the router's
+// verdict changes only when Cardano moves to the reads stage.
+const blockfrostNotFoundDifference = "lava-specs #246: Blockfrost's documented not-found 404 is CHAIN_CARDANO_NOT_FOUND " +
+	"(C3, not_found), not NODE_DATA_NOT_HELD; the router acts on it from the reads stage on"
 
 // applyDeclaredDifferences drops the differences a declaration covers, and returns the declarations
 // that covered none.
@@ -743,7 +755,7 @@ func TestLavaSpecRowsMatchTheRouterFamilies(t *testing.T) {
 	differences, stale := applyDeclaredDifferences(familyRowDifferences(t, catalog), declaredDifferences)
 	if len(differences) > 0 {
 		t.Errorf("%d differences between lava-specs error rows and the rows each chain's family gives it on main (PRD §8.2). "+
-			"Fix the spec rows or the family table, or declare the difference in declaredDifferences with its Appendix B reason:\n  %s",
+			"Fix the spec rows or the family table, or declare the difference in declaredDifferences with its reason (the lava-specs change that makes it):\n  %s",
 			len(differences), strings.Join(differences, "\n  "))
 	}
 	if len(stale) > 0 {
