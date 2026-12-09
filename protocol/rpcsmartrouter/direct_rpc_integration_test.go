@@ -520,10 +520,15 @@ func TestDirectRPCRelaySender_HTTPStatusPrefixSkippedOn2xx(t *testing.T) {
 // registry. MAG-2771 made 401, 404 and 405 retryable — a node's claim about its
 // own credentials, routes and verbs, which another provider may not share — so
 // for those the second pass now agrees with the body code and the request goes
-// to another provider. 413 still escalates and is what keeps the override
-// covered. The second pass still marks a 401, 404 or 405 as the node's refusal
-// (IsNodeCapability), which keeps the reply out of the availability score as
-// the escalation used to.
+// to another provider. Since MAG-5248 item 6 a 413 is retryable too, so no
+// status escalates. The second pass used to mark a 401, 404 or 405 as the
+// node's refusal (IsNodeCapability), which kept a blaming body code out of the
+// availability score; since MAG-5248 round 5 it takes nothing from the status
+// but terminality. A 401 stays out of the score as a refusal, by its status; a
+// 404, 405 or 413 whose body a row reads follows the row, and -32603 is the
+// node's fault (rulebook Part I, "Which decides the class": a well-formed error's
+// code and message decide "whatever the HTTP status"). A body no row reads, or
+// one a row reads as the node's capability, still stays out.
 //
 // The MAG-1666 test (TestDirectRPCRelaySender_HTTPStatusPrefixReachesClassifier_MAG1666)
 // uses error.code=-1 specifically to dodge code matchers, which is why it
@@ -534,19 +539,25 @@ func TestDirectRPCRelaySender_HTTPStatusOverridesRetryableBodyCode_MAG1870(t *te
 		statusCode       int
 		bodyCode         int // a REGISTERED retryable code in genericErrorMappings[JsonRPC]
 		wantNonRetryable bool
+		// wantScored: the reply counts against the endpoint's availability.
+		wantScored bool
 	}{
 		// A 413 was the override's case: a terminal status over a retryable body code. Since MAG-5248
-		// item 6 a 413 is the node's own size limit, retryable, so nothing escalates.
-		{name: "HTTP 413 + body -32603", statusCode: 413, bodyCode: -32603},
+		// item 6 a 413 is the node's own size limit, retryable, so nothing escalates; the body's
+		// -32603 decides, and blames the node (round 5).
+		{name: "HTTP 413 + body -32603", statusCode: 413, bodyCode: -32603, wantScored: true},
 		// MAG-2771: 401, 404 and 405 are the node's refusal and retryable, so nothing escalates
 		// and the request goes to another provider. HTTP 401 was named in the duplicate MAG-1858
-		// and is covered because the same simulator test cluster hits it.
+		// and is covered because the same simulator test cluster hits it. A 401 is a refusal of the
+		// router whatever the body: not scored.
 		{name: "HTTP 401 + body -32603 (NODE_UNAUTHORIZED, retryable)", statusCode: 401, bodyCode: -32603},
-		{name: "HTTP 404 + body -32603 (NODE_INTERNAL_ERROR)", statusCode: 404, bodyCode: -32603},
-		{name: "HTTP 405 + body -32603", statusCode: 405, bodyCode: -32603},
-		{name: "HTTP 404 + body -32000 (NODE_SERVER_ERROR, server-defined)", statusCode: 404, bodyCode: -32000},
+		// A 404 or 405 whose body -32603 reads: the node's fault, scored (MAG-5248 round 5).
+		{name: "HTTP 404 + body -32603 (NODE_INTERNAL_ERROR)", statusCode: 404, bodyCode: -32603, wantScored: true},
+		{name: "HTTP 405 + body -32603", statusCode: 405, bodyCode: -32603, wantScored: true},
+		// No row reads -32000 with this text: the 404 decides, the node cannot serve it here.
+		{name: "HTTP 404 + body -32000 (no row reads it)", statusCode: 404, bodyCode: -32000},
 		// -32601 is NODE_METHOD_NOT_FOUND, retryable since MAG-2771, so the second pass runs and
-		// the 404 agrees with it.
+		// the 404 agrees with it: the node's capability, not scored.
 		{name: "HTTP 404 + body -32601 (NODE_METHOD_NOT_FOUND, retryable)", statusCode: 404, bodyCode: -32601},
 	}
 
@@ -608,13 +619,10 @@ func TestDirectRPCRelaySender_HTTPStatusOverridesRetryableBodyCode_MAG1870(t *te
 				"HTTP %d with body code %d: a terminal HTTP status must not be masked by a "+
 					"retryable body code, and a retryable one must not be made terminal",
 				tt.statusCode, tt.bodyCode)
-			// No row is scored, before MAG-2771 or after: a 413 is excused as non-retryable, and a
-			// 401, 404 or 405 as the node's refusal. Those three used to be excused by escalating
-			// to non-retryable, so without the capability flag the retryable body code would start
-			// counting them against the endpoint's availability.
-			assert.False(t, shouldFailSessionForResult(nil, result),
-				"HTTP %d with body code %d must stay out of the availability score, as before MAG-2771",
-				tt.statusCode, tt.bodyCode)
+			assert.Equal(t, tt.wantScored, shouldFailSessionForResult(nil, result),
+				"HTTP %d with body code %d: scored against the endpoint's availability", tt.statusCode, tt.bodyCode)
+			assert.False(t, result.IsNodeCapability && result.IsNodeAtFault,
+				"HTTP %d with body code %d: the node's capability and its fault at once", tt.statusCode, tt.bodyCode)
 		})
 	}
 }

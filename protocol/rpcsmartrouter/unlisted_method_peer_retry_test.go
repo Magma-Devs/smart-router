@@ -55,8 +55,15 @@ func TestUnlistedMethod_OnlyTheNodeRefusingTheMethodEndsIt_MAG5248(t *testing.T)
 		// accepts (Part IV §1), not a refusal of the method.
 		{"200 with -32600", refusalReply{http.StatusOK, `{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"Invalid Request"}}`}},
 		{"bare 413", refusalReply{http.StatusRequestEntityTooLarge, `too large`}},
+		// A 400, 409 or 422 whose body a row reads as the node's fault is the node's fault (C5), not
+		// "a 4xx no row recognises" (round 5): retried like any fault. The sender used to add the
+		// status's node-capability flag to the row's verdict, which ended the request here.
+		{"400 with -32603", faultUnder(http.StatusBadRequest)},
+		{"409 with -32603", faultUnder(http.StatusConflict)},
+		{"422 with -32603", faultUnder(http.StatusUnprocessableEntity)},
+		{"400 with -32700", refusalReply{http.StatusBadRequest, `{"jsonrpc":"2.0","id":1,"error":{"code":-32700,"message":"Parse error"}}`}},
 		// Control: a fault was always retried.
-		{"control: 500 with -32603", refusalReply{http.StatusInternalServerError, `{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"internal error"}}`}},
+		{"control: 500 with -32603", faultUnder(http.StatusInternalServerError)},
 	}
 	endsIt := []struct {
 		name     string

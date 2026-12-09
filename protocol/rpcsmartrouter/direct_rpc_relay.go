@@ -950,7 +950,8 @@ func specRowsVerdict(request specRowsRequest, status int, body []byte, checkerTe
 
 // classifyJSONRPCNodeErrorWithSpecRows is classifyJSONRPCNodeError with the chain's spec rows in the
 // family rows' place where the switch lets them act: the body's verdict, then the batch's rate limit,
-// then the MAG-1870 status pass, as on main.
+// then the MAG-1870 status pass, which may make a 4xx or a 5xx terminal and takes nothing else from the
+// status.
 func classifyJSONRPCNodeErrorWithSpecRows(result *common.RelayResult, scope common.ChainScope, request specRowsRequest, statusCode int, responseData []byte, errorMessage string) {
 	// JSON-RPC node errors come back as HTTP 200 with the real code inside
 	// error.code. Prefer the body code over the HTTP status so registry
@@ -986,53 +987,27 @@ func classifyJSONRPCNodeErrorWithSpecRows(result *common.RelayResult, scope comm
 		result.ApplyRouterErrorClassification(verdict)
 	}
 
-	// MAG-1870 — HTTP status must be authoritative for 4xx-class transport
-	// errors. (Since MAG-5248 item 6 no JSON-RPC status row is terminal: a bare
-	// 413, the case this pass was written for, is the node's own size limit,
-	// NODE_REFUSED_REQUEST, retryable. The pass still carries a status's
-	// node-capability flag, and escalates should a terminal row return.)
-	// The single-pass classification above iterates matchers in
-	// declaration order: code-based matchers first, message-based after.
-	// When the body carries a registered RETRYABLE code (e.g. -32603
-	// NODE_INTERNAL_ERROR, -32000 NODE_SERVER_ERROR) AND the upstream
-	// returned a non-retryable HTTP status (413), the body-code matcher
-	// fires first and HTTPStatusContains never runs — so the retryable
-	// body code masks the non-retryable HTTP verdict and the router retries
-	// pointlessly. 401, 404 and 405 were in that list until MAG-2771 made
-	// them retryable: each is this node's own refusal, which another
-	// provider may not share, so this pass leaves them alone.
+	// MAG-1870 — a second pass over a 4xx or a 5xx, with the status for a code, may make the reply
+	// terminal: the pass above reads code rows before text rows, so a retryable code row (-32603
+	// NODE_INTERNAL_ERROR) hid a terminal text row in the same body. The pass only escalates, never
+	// demotes, and only IsNonRetryable: since MAG-5248 item 6 no JSON-RPC status row is terminal, so
+	// only a body's text can make it so. The statusCode != errorCode guard skips the pass for a bare
+	// body, which the pass above already read with the status for a code.
 	//
-	// A second classification pass with the raw HTTP statusCode as the
-	// errorCode resolves the conflict: when the HTTP layer says the
-	// upstream rejected the request shape itself (not a node-internal
-	// hiccup), trust that verdict. We only escalate to non-retryable —
-	// never demote — so 2xx body errors keep their existing semantics
-	// and 5xx (which already map to retryable RouterErrors) are unaffected.
-	//
-	// The statusCode != errorCode guard skips the redundant pass in the
-	// bare-body fallback case where ExtractJSONRPCErrorCode returned 0
-	// and the first pass already ran with errorCode = statusCode.
-	//
-	// Only IsNonRetryable escalates here, plus IsNodeCapability when the
-	// status is the node's own refusal. The other fault-axis flags
-	// (IsUnsupportedMethod, IsRateLimited, IsNodeAtFault) keep the first
-	// pass's verdict: the body code is the authoritative statement of
-	// *what* went wrong, and this pass exists to override *retryability*.
-	//
-	// IsNodeCapability is the exception because of what escalating used to
-	// do on the side. A 401, 404 or 405 escalated to non-retryable, and
-	// shouldFailSessionForResult excuses a non-retryable reply, so such a
-	// reply stayed out of the availability score even when its body code
-	// was a retryable one that blames the endpoint. MAG-2771 made those
-	// statuses retryable and so removed that excuse; the capability
-	// carve-out is what keeps the reply out of the score now, so the
-	// endpoint is scored exactly as it was before.
-	if !result.IsNonRetryable && (statusCode < 200 || statusCode >= 300) && statusCode != errorCode {
-		statusVerdict := common.ClassifyNodeErrorForRetryIn(scope, common.TransportJsonRPC, statusCode, classifierMessage)
-		result.IsNonRetryable = statusVerdict.IsNonRetryable
-		if statusVerdict.IsNodeCapability {
-			result.IsNodeCapability = true
-		}
+	// It takes nothing else from the status. The verdict above already carries the status where the
+	// status decides (common.JSONRPCReplyVerdict, MAG-5248): a 401, 402 or 403 whatever the body, so
+	// this pass skips them, and a reply whose body no row reads, by the status rows. A body a row reads
+	// keeps that row's flags, whatever the status (rulebook Part I, "Which decides the class": "when
+	// the body is a well-formed error of the interface, its code and message decide, through a row of
+	// the table, whatever the HTTP status"; the C3 row: "a 4xx no row recognises"). Until MAG-5248
+	// round 5 this pass also copied the status's node-capability flag on top of a row's verdict, so a
+	// 400, 409 or 422 whose body a row reads as the node's fault (-32603, -32700) was both the node's
+	// capability and its fault: it ended a method the spec does not list on the first provider, and the
+	// availability gate excused it as an answer. MAG-2771 had added the copy to keep a 401, 404 or 405
+	// with a blaming body code out of the score; a 401 stays out as a refusal, by its status, and a 404
+	// or a 405 whose body a row reads now follows the row.
+	if !result.IsNonRetryable && statusCode >= 400 && !common.RESTStatusRefusesRouter(statusCode) && statusCode != errorCode {
+		result.IsNonRetryable = common.ClassifyNodeErrorForRetryIn(scope, common.TransportJsonRPC, statusCode, classifierMessage).IsNonRetryable
 	}
 }
 

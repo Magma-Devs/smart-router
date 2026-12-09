@@ -119,18 +119,31 @@ func consecutiveErrors(provider *routersession.ConsumerSessionsWithProvider) int
 // optimizer that scores both.
 func newFaultThenReplyTestServer(t *testing.T, chainParser chainlib.ChainParser, logs *metrics.RPCConsumerLogs, reply, peer refusalReply) (*RPCSmartRouterServer, *routersession.ConsumerSessionsWithProvider, *provideroptimizer.ProviderOptimizer) {
 	t.Helper()
+	fault := refusalReply{http.StatusInternalServerError, `{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"internal error"}}`}
+	return newFirstThenReplyTestServer(t, "ETH1", spectypes.APIInterfaceJsonRPC, chainParser, logs, fault, reply, peer, nil)
+}
+
+// newFirstThenReplyTestServer is newFaultThenReplyTestServer on chainID's apiInterface, whose
+// refuser answers its first request with first instead of a fault. beforeReply, when set, runs as
+// the refuser is about to send reply, with the refuser's URL.
+func newFirstThenReplyTestServer(t *testing.T, chainID, apiInterface string, chainParser chainlib.ChainParser, logs *metrics.RPCConsumerLogs, first, reply, peer refusalReply, beforeReply func(url string)) (*RPCSmartRouterServer, *routersession.ConsumerSessionsWithProvider, *provideroptimizer.ProviderOptimizer) {
+	t.Helper()
 	ctx := context.Background()
-	rpcEndpoint := &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC}
-	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "ETH1")
+	rpcEndpoint := &routersession.RPCEndpoint{ChainID: chainID, ApiInterface: apiInterface}
+	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, chainID)
 	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 	var refuserHits atomic.Int64
+	var refuserURL string
 	handlers := []http.HandlerFunc{
 		func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			if refuserHits.Add(1) == 1 {
-				w.WriteHeader(http.StatusInternalServerError)
-				_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"internal error"}}`))
+				w.WriteHeader(first.status)
+				_, _ = w.Write([]byte(first.body))
 				return
+			}
+			if beforeReply != nil {
+				beforeReply(refuserURL)
 			}
 			w.WriteHeader(reply.status)
 			_, _ = w.Write([]byte(reply.body))
@@ -146,6 +159,9 @@ func newFaultThenReplyTestServer(t *testing.T, chainParser chainlib.ChainParser,
 	for i, name := range []string{"refuser", "peer"} {
 		upstream := httptest.NewServer(handlers[i])
 		t.Cleanup(upstream.Close)
+		if i == 0 {
+			refuserURL = upstream.URL
+		}
 		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL}, 5, "")
 		require.NoError(t, err)
 		endpoint := &routersession.Endpoint{NetworkAddress: upstream.URL, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}

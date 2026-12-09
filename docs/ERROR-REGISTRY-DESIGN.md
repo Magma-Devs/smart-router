@@ -1428,6 +1428,7 @@ results manager alike, and the prediction tools read it through `common.JSONRPCR
 | 401 / 402 / 403, whatever the body (also ahead of spec rows, `ClassifyPrefix`) | 2016 / 2018, refuses us (C6) | yes | no |
 | An error no row reads, under a 2xx (an unmatched -32000, any unknown code) | 2020, unknown | yes | no |
 | An error no row reads, under any other status | the status rows below | | |
+| An error a row reads, under any other status (rulebook Part I: its code and message decide "whatever the HTTP status"). A 400, 404, 405, 409, 413 or 422 with -32603 or -32700 is the node's fault (C5): until MAG-5248 round 5 the sender added the status's node-capability flag to the row's verdict, which excused it and ended a method the spec does not list | the row's, every flag; the MAG-1870 status pass may only make it terminal | by the verdict | by the verdict |
 | A node's -32700 | 2027 (C5) | yes | yes |
 | A node's -32600 | 2026 (C3) | yes | no |
 | A chain row's verdict inside a 5xx (family rows, spec rows), except Solana's -32010, which keeps main's reading by the status until its ruling (`common.ChainRowPendingInsideA5xx`) | the row's, for the retry too | by the verdict | by the verdict |
