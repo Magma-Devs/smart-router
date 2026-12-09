@@ -117,9 +117,11 @@ func outcomeOfAnswer(class relaycore.AnswerClass, verdict *common.RouterError) c
 // outcomeOfFailedRelay is the outcome of a request that ended with an error and no provider's answer
 // to forward as it came: refused before a provider was asked, or with no answer the router could
 // forward. In order: the caller's request refused; cross-validation that could not be staffed, or
-// whose providers did not agree; the pinned provider; no provider to ask; an upstream's error
-// status, the best one by Part I R-K, since that is what the client is shown; and otherwise no
-// answer, or the router's own failure when no provider was ever asked.
+// whose providers did not agree; the pinned provider, or no provider to ask, read as the router's
+// own replies read them (chainlib.NotServedRouterReplyCode): no_providers only when the request was
+// sent to no provider, since once one was asked the same error is no answer (Avi's ruling 919-7);
+// an upstream's error status, the best one by Part I R-K, since that is what the client is shown;
+// and otherwise no answer, or the router's own failure when no provider was ever asked.
 func outcomeOfFailedRelay(in relayEndInput, end *relayEnd) customerOutcome {
 	if refusedForTheRequest(in.err) || refusedForTheRequest(in.cause) {
 		return outcomeCallerError
@@ -134,13 +136,15 @@ func outcomeOfFailedRelay(in relayEndInput, end *relayEnd) customerOutcome {
 		}
 	}
 	err := in.err
-	switch {
-	case errors.Is(err, routersession.SelectedProviderUnavailableError), errors.Is(err, routersession.SelectedProviderAlreadyFailedError):
+	// Only the codes the error names itself are read here; NO_PROVIDER_ANSWER, its fallback, is
+	// decided below from what the upstreams answered.
+	switch chainlib.NotServedRouterReplyCode(err, len(end.attempts) == end.attempts.notSent()) {
+	case chainlib.RouterReplyProviderUnavailable:
 		return outcomeFailure(metrics.FailureReasonProviderUnavailable)
-	case errors.Is(err, routersession.PairingListEmptyError), errors.Is(err, routersession.AllProviderEndpointsDisabledError),
-		errors.Is(err, routersession.ConsistencyPreValidationError):
+	case chainlib.RouterReplyNoProviders:
 		return outcomeFailure(metrics.FailureReasonNoProviders)
-	case errors.Is(err, common.GRPCMethodNotDescribedError):
+	}
+	if errors.Is(err, common.GRPCMethodNotDescribedError) {
 		// Every provider asked says it does not describe the method: the method is off on every
 		// provider asked, "cannot serve here".
 		return outcomeFailure(metrics.FailureReasonCannotServe)
@@ -148,7 +152,7 @@ func outcomeOfFailedRelay(in relayEndInput, end *relayEnd) customerOutcome {
 	if class, answered := bestUpstreamAnswerClass(end.attempts); answered {
 		return outcomeOfAnswer(class, nil)
 	}
-	if end.outcome == relayOutcomeNoAnswer || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, common.GRPCRequestNotSentError) {
+	if end.outcome == relayOutcomeNoAnswer || errors.Is(err, context.DeadlineExceeded) || len(end.attempts) > end.attempts.notSent() {
 		return outcomeFailure(metrics.FailureReasonNoProviderAnswer)
 	}
 	return outcomeFailure(metrics.FailureReasonRouterFault)

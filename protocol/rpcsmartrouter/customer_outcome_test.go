@@ -449,3 +449,38 @@ func TestCustomerOutcome_AnUpstreamsErrorStatusByItsClass(t *testing.T) {
 		})
 	}
 }
+
+// The router's no-providers and no-answer replies by Avi's ruling 919-7, read the way the
+// router's own replies read them (chainlib.NotServedRouterReplyCode): NO_PROVIDERS only when the
+// request was sent to no provider; once a provider was asked, the same error is no answer.
+func TestCustomerOutcome_NoProvidersOnlyWhenNothingWasSent(t *testing.T) {
+	sent := relayEndAttempts{{upstream: "node-a", outcome: attemptOutcomeTransportError, transport: true, sent: true}}
+	notSent := relayEndAttempts{{upstream: "node-a", outcome: attemptOutcomeNotSent}}
+	for _, tc := range []struct {
+		name     string
+		err      error
+		attempts relayEndAttempts
+		want     customerOutcome
+	}{
+		{"the pool emptied before any provider was asked", routersession.PairingListEmptyError, nil, outcomeFailure(metrics.FailureReasonNoProviders)},
+		{"the pool emptied after a provider was asked", routersession.PairingListEmptyError, sent, outcomeFailure(metrics.FailureReasonNoProviderAnswer)},
+		{"every endpoint disabled after a provider was asked", routersession.AllProviderEndpointsDisabledError, sent, outcomeFailure(metrics.FailureReasonNoProviderAnswer)},
+		{"every provider too far behind, after a provider was asked", routersession.ConsistencyPreValidationError, sent, outcomeFailure(metrics.FailureReasonNoProviderAnswer)},
+		{"the pool emptied after an attempt that was never sent", routersession.PairingListEmptyError, notSent, outcomeFailure(metrics.FailureReasonNoProviders)},
+		// A JSON gRPC request the router could build for no provider says itself that no node got it.
+		{"a gRPC request built for no provider", common.GRPCRequestNotSentError, notSent, outcomeFailure(metrics.FailureReasonNoProviders)},
+		{"a pinned provider that already failed this request", routersession.SelectedProviderAlreadyFailedError, sent, outcomeFailure(metrics.FailureReasonProviderUnavailable)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			end := &relayEnd{outcome: relayOutcomeNoAnswer, attempts: tc.attempts}
+			require.Equal(t, tc.want, customerOutcomeOf(relayEndInput{err: tc.err, cause: tc.err}, end, nil))
+			// The counter and the reply name the failure alike.
+			code := chainlib.NotServedRouterReplyCode(tc.err, len(tc.attempts) == tc.attempts.notSent())
+			require.Equal(t, map[string]string{
+				chainlib.RouterReplyNoProviders.Name:         metrics.FailureReasonNoProviders,
+				chainlib.RouterReplyNoProviderAnswer.Name:    metrics.FailureReasonNoProviderAnswer,
+				chainlib.RouterReplyProviderUnavailable.Name: metrics.FailureReasonProviderUnavailable,
+			}[code.Name], tc.want.reason)
+		})
+	}
+}
