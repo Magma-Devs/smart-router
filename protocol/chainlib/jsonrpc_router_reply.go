@@ -43,6 +43,8 @@ import (
 //	(JSON-RPC)                                                     405   REQUEST_REFUSED, Allow: POST
 //	DELETE, PUT, PATCH, an unknown method (Tendermint RPC)         405   REQUEST_REFUSED, Allow [2]
 //	/ws or /websocket without a WebSocket upgrade                  405   REQUEST_REFUSED, the Allow above
+//	GET or HEAD to /ws or /websocket without a WebSocket upgrade
+//	(Tendermint RPC, which serves GET)                             426   REQUEST_REFUSED, Upgrade: websocket
 //	A body or a header block over the size limit                   400   REQUEST_REFUSED
 //	The pinned provider cannot be asked or has already failed, a
 //	router-providers-block that excludes every provider            [3]   PROVIDER_UNAVAILABLE [5]
@@ -541,8 +543,10 @@ func jsonRPCListenerOptions(cmdFlags common.ConsumerCmdFlags, chainID string) li
 // replies carry, since the CORS middleware may not have run.
 //
 //   - A method the listener does not serve (fiber.ErrMethodNotAllowed), and a request to /ws or
-//     /websocket that is not a WebSocket upgrade (errWebSocketUpgradeRequired): 405 and
-//     REQUEST_REFUSED. The route that refused it, or fiber's router, has set Allow.
+//     /websocket that is not a WebSocket upgrade in such a method (errWebSocketUpgradeRequired): 405
+//     and REQUEST_REFUSED. The route that refused it, or fiber's router, has set Allow.
+//   - A GET or HEAD to /ws or /websocket that is not a WebSocket upgrade, on a listener that serves
+//     GET (errWebSocketUpgradeMissing): 426 and REQUEST_REFUSED, with Upgrade: websocket.
 //   - A body over the size limit, or a header block over the read buffer: 400 and REQUEST_REFUSED.
 //     The framework answered 413 and 431 with plain text.
 //   - Any other 4xx the framework gives: its status, REQUEST_REFUSED; the sentence says the router
@@ -578,7 +582,9 @@ func jsonRPCFrameworkErrorReply(fiberCtx *fiber.Ctx, err error) jsonRPCRouterRep
 	}
 	switch {
 	case errors.Is(err, errWebSocketUpgradeRequired):
-		return refused(http.StatusMethodNotAllowed, "This path serves only WebSocket upgrades: an HTTP GET with Upgrade: websocket.")
+		return refused(http.StatusMethodNotAllowed, webSocketUpgradeOnlyMessage)
+	case errors.Is(err, errWebSocketUpgradeMissing):
+		return refused(http.StatusUpgradeRequired, webSocketUpgradeOnlyMessage)
 	case errors.Is(err, fiber.ErrMethodNotAllowed):
 		return refused(http.StatusMethodNotAllowed, jsonRPCMethodNotServedMessage(fiberCtx.Method()))
 	case errors.Is(err, fiber.ErrRequestEntityTooLarge):
@@ -601,6 +607,10 @@ func jsonRPCFrameworkErrorReply(fiberCtx *fiber.Ctx, err error) jsonRPCRouterRep
 	}
 	return jsonRPCRouterReply{status: status, code: RouterReplyRouterFault, message: "The router could not complete this request.", wholeRequest: true}
 }
+
+// webSocketUpgradeOnlyMessage is the sentence of the refusal of a request to the WebSocket path that is
+// not a WebSocket upgrade.
+const webSocketUpgradeOnlyMessage = "This path serves only WebSocket upgrades: an HTTP GET with Upgrade: websocket."
 
 // jsonRPCMethodNotServedMessage is the sentence of the 405 of a request in HTTP method.
 func jsonRPCMethodNotServedMessage(method string) string {
@@ -653,10 +663,16 @@ func refuseUnknownMethodsJSONRPC(app *fiber.App, cmdFlags common.ConsumerCmdFlag
 }
 
 // errWebSocketUpgradeRequired is a request to a listener's WebSocket path (/ws, /websocket) that is
-// not a WebSocket upgrade: refused with 405, REQUEST_REFUSED and the listener's Allow, as the
-// listener refuses any other method it does not serve, rather than the framework's 426. It is
+// not a WebSocket upgrade, in a method the listener does not serve: refused with 405, REQUEST_REFUSED
+// and the listener's Allow, as the listener refuses any other method it does not serve. It is
 // fiber.ErrMethodNotAllowed.
 var errWebSocketUpgradeRequired = fmt.Errorf("%w: the WebSocket path serves only an upgrade", fiber.ErrMethodNotAllowed)
+
+// errWebSocketUpgradeMissing is a GET or HEAD to a listener's WebSocket path, on a listener that
+// serves GET (Tendermint RPC), that is not a WebSocket upgrade: only the upgrade is missing, so it is
+// refused with 426 Upgrade Required, Upgrade: websocket and REQUEST_REFUSED. It is
+// fiber.ErrUpgradeRequired.
+var errWebSocketUpgradeMissing = fmt.Errorf("%w: the WebSocket path serves only an upgrade", fiber.ErrUpgradeRequired)
 
 // The methods each listener serves outside a WebSocket upgrade, for the Allow of its 405.
 var (

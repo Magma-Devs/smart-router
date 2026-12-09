@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -283,8 +284,10 @@ func newWSListenerBase(refererData *RefererData, wsSubscriptionManager WSSubscri
 // opened/closed log lines; connectionType is what ParseMsg looks the subscription method up with;
 // failed is how the listener's HTTP handler answers a failed request, which its frames answer by too.
 //
-// allow is the methods the listener serves outside a WebSocket upgrade: a request to /ws or /websocket
-// that is not an upgrade is refused with 405 and that Allow (errWebSocketUpgradeRequired).
+// allow is the methods the listener serves outside a WebSocket upgrade. A request to /ws or /websocket
+// that is not an upgrade is refused: a GET or HEAD the listener serves (Tendermint RPC) with 426
+// Upgrade Required and Upgrade: websocket, since only the upgrade is missing
+// (errWebSocketUpgradeMissing); any other method with 405 and that Allow (errWebSocketUpgradeRequired).
 func (wsl *wsListenerBase) websocketRoutes(ctx context.Context, app *fiber.App, base *chainListenerBase, cmdFlags common.ConsumerCmdFlags, name, connectionType string, allow []string, failed failedRelayShape) (upgrade, callback fiber.Handler) {
 	// wsWG.Add must run synchronously inside the request handler so that
 	// app.ShutdownWithContext (which waits for in-flight handlers but stops
@@ -300,6 +303,14 @@ func (wsl *wsListenerBase) websocketRoutes(ctx context.Context, app *fiber.App, 
 		// IsWebSocketUpgrade returns true if the client
 		// requested upgrade to the WebSocket protocol.
 		if !websocket.IsWebSocketUpgrade(c) {
+			if (c.Method() == fiber.MethodGet || c.Method() == fiber.MethodHead) && slices.Contains(allow, fiber.MethodGet) {
+				// The listener serves GET, so a 405 whose Allow lists GET would contradict itself: the
+				// request lacks only the upgrade (RFC 9110 section 15.5.22: a 426 names the protocol
+				// in Upgrade).
+				c.Set(fiber.HeaderUpgrade, "websocket")
+				c.Set(fiber.HeaderConnection, fiber.HeaderUpgrade)
+				return errWebSocketUpgradeMissing
+			}
 			c.Set(fiber.HeaderAllow, strings.Join(allow, ", "))
 			return errWebSocketUpgradeRequired
 		}

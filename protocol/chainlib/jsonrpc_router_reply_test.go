@@ -260,24 +260,30 @@ func TestJSONRPCRouterReplies_AMethodTheListenerDoesNotServeIs405(t *testing.T) 
 	}
 }
 
-// MAG-5247: a request to the WebSocket path (/ws, /websocket) that is not a WebSocket upgrade is a
-// method the listener does not serve there, so it gets the 405 every other such method gets, with
-// the listener's Allow (POST on JSON-RPC; GET, HEAD, POST on Tendermint RPC), REQUEST_REFUSED and
-// Router-Guid, not the framework's 426 with "could not read". Nothing is relayed.
+// MAG-5247: a request to the WebSocket path (/ws, /websocket) that is not a WebSocket upgrade is
+// refused with REQUEST_REFUSED and Router-Guid, not the framework's bare 426 with "could not read".
+// On JSON-RPC, whose listener serves POST alone, a GET or HEAD there is a method the listener does
+// not serve: 405 with Allow: POST. On Tendermint RPC, which serves GET, a 405 whose Allow lists GET
+// would contradict itself, so a GET or HEAD lacks only the upgrade: 426 Upgrade Required with
+// Upgrade: websocket (2b r3 on #955: round 3 answered it 405 with Allow: GET, HEAD, POST). A method
+// neither listener serves there stays 405 with the listener's Allow. Nothing is relayed.
 func TestJSONRPCRouterReplies_TheWebSocketPathWithoutAnUpgradeIs405(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	for _, listener := range []struct{ apiInterface, allow string }{
-		{spectypes.APIInterfaceJsonRPC, "POST"},
-		{spectypes.APIInterfaceTendermintRPC, "GET, HEAD, POST"},
+	for _, listener := range []struct {
+		apiInterface, allow string
+		getStatus           int
+	}{
+		{spectypes.APIInterfaceJsonRPC, "POST", http.StatusMethodNotAllowed},
+		{spectypes.APIInterfaceTendermintRPC, "GET, HEAD, POST", http.StatusUpgradeRequired},
 	} {
 		relay := &recordingRelaySender{send: answeringWith(nil, nil)}
 		addr := serveGoldenListener(t, ctx, listener.apiInterface, relay)
 		for _, path := range []string{"/ws", "/websocket"} {
-			for _, method := range []string{http.MethodGet, http.MethodHead} {
+			for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodPut} {
 				t.Run(listener.apiInterface+path+"/"+method, func(t *testing.T) {
 					req, err := http.NewRequestWithContext(ctx, method, "http://"+addr+path, nil)
 					require.NoError(t, err)
@@ -287,8 +293,17 @@ func TestJSONRPCRouterReplies_TheWebSocketPathWithoutAnUpgradeIs405(t *testing.T
 					require.NoError(t, err)
 					require.NoError(t, resp.Body.Close())
 
-					require.Equal(t, http.StatusMethodNotAllowed, resp.StatusCode, "%s", body)
-					require.Equal(t, listener.allow, resp.Header.Get(fiber.HeaderAllow))
+					wantStatus := listener.getStatus
+					if method == http.MethodPut {
+						wantStatus = http.StatusMethodNotAllowed
+					}
+					require.Equal(t, wantStatus, resp.StatusCode, "%s", body)
+					if wantStatus == http.StatusUpgradeRequired {
+						require.Equal(t, "websocket", resp.Header.Get(fiber.HeaderUpgrade))
+						require.Empty(t, resp.Header.Get(fiber.HeaderAllow), "a 426 lists no Allow")
+					} else {
+						require.Equal(t, listener.allow, resp.Header.Get(fiber.HeaderAllow))
+					}
 					require.NotEmpty(t, resp.Header.Get(common.GUID_HEADER_NAME))
 					if method == http.MethodGet {
 						requireJSONRPCRouterRefusal(t, resp.Header, body, path)
