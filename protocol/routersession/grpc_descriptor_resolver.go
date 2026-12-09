@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -48,6 +49,13 @@ var errLookupNotMade = errors.New("gRPC descriptor lookup not made, the node's r
 // answer did: grpcurl.ErrReflectionNotSupported, with the Unimplemented status.
 var errNoReflectionRemembered = fmt.Errorf("%w: %w", grpcurl.ErrReflectionNotSupported,
 	status.Error(codes.Unimplemented, "the node answered within the last reflection-timeout that it serves none"))
+
+// errReflectionFailedFirst is a lookup whose session met a passing failure (the node unavailable, a
+// stream cut, a deadline) before the Unimplemented it returned (reflectionTrailers.saysNoReflection).
+// That Unimplemented can be grpcreflect's next request, on the v1alpha service a v1-only node does not
+// serve, so it says nothing about the reflection the node serves. The lookup reads as the passing
+// failure it met: neither the node nor the name is remembered as serving or describing nothing.
+var errReflectionFailedFirst = status.Error(codes.Unavailable, "the node's reflection failed before it answered that it serves none")
 
 // descriptorResolution is a single in-flight service-descriptor lookup, shared by
 // every relay that asks for the same service while it runs.
@@ -849,6 +857,10 @@ func (r *GRPCDescriptorResolver) askNode(name string, ask func(ctx context.Conte
 		// The node's reflection answered that it does not describe the name. errNotDescribed is the
 		// resolver's own reading (the node's list), which says nothing new.
 		r.noteReflectionServed(true)
+	case servesNoReflection(err) && trailers.metPassingFailure():
+		// The Unimplemented followed a passing failure in this session (saysNoReflection): the lookup
+		// fails as that passing failure did, and its text is kept for the log alone.
+		err = fmt.Errorf("%w (then: %v)", errReflectionFailedFirst, err)
 	case servesNoReflection(err):
 		r.noteNodeServesNoReflection()
 	}
@@ -1242,13 +1254,18 @@ func (r *GRPCDescriptorResolver) cacheServiceMethods(serviceDescriptor *desc.Ser
 // (grpc-retry-pushback-ms, or retry-after from a fronting proxy), and so whether the session tried
 // to open a stream at all (attempted). It also keeps the first error a request of the session
 // returned (note, failed): how the session counts on rpc_endpoint_internal_operations_total
-// (MAG-4563).
+// (MAG-4563). And it keeps whether a stream of the session failed for a passing reason
+// (metPassingFailure), which the node's answer that it serves no reflection must not follow
+// (saysNoReflection).
 type reflectionTrailers struct {
 	grpc.ClientConnInterface
 
 	mu      sync.Mutex
 	trailer *metadata.MD
 	failure error
+	// passing is set once a stream of the session failed with a status other than Unimplemented or
+	// NotFound: the node unavailable, the stream cut, a deadline.
+	passing bool
 }
 
 func (t *reflectionTrailers) NewStream(ctx context.Context, streamDesc *grpc.StreamDesc, method string, opts ...grpc.CallOption) (grpc.ClientStream, error) {
@@ -1256,7 +1273,77 @@ func (t *reflectionTrailers) NewStream(ctx context.Context, streamDesc *grpc.Str
 	t.mu.Lock()
 	t.trailer = trailer
 	t.mu.Unlock()
-	return t.ClientConnInterface.NewStream(ctx, streamDesc, method, append(opts, grpc.Trailer(trailer))...)
+	stream, err := t.ClientConnInterface.NewStream(ctx, streamDesc, method, append(opts, grpc.Trailer(trailer))...)
+	if err != nil {
+		t.noteStreamFailure(err)
+		return nil, err
+	}
+	return sessionStream{ClientStream: stream, session: t}, nil
+}
+
+// sessionStream is a stream of a reflection session that tells the session how it failed
+// (noteStreamFailure). grpcreflect's client sends a request again on a new stream after a stream
+// fails, on the v1alpha service when the v1 stream failed Unimplemented or Unavailable, so the
+// error a lookup returns can be a later stream's: a v1-only node that was briefly unavailable then
+// answers the v1alpha request Unimplemented.
+type sessionStream struct {
+	grpc.ClientStream
+	session *reflectionTrailers
+}
+
+func (s sessionStream) SendMsg(m any) error {
+	err := s.ClientStream.SendMsg(m)
+	if err != nil && err != io.EOF {
+		s.session.noteStreamFailure(err)
+	}
+	return err
+}
+
+func (s sessionStream) RecvMsg(m any) error {
+	err := s.ClientStream.RecvMsg(m)
+	if err != nil && err != io.EOF {
+		s.session.noteStreamFailure(err)
+	}
+	return err
+}
+
+// noteStreamFailure records how a stream of the session failed. Unimplemented (the node serves no
+// such reflection service) and NotFound are answers about reflection; any other failure is passing
+// (metPassingFailure).
+func (t *reflectionTrailers) noteStreamFailure(err error) {
+	switch status.Code(err) {
+	case codes.Unimplemented, codes.NotFound:
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.passing = true
+}
+
+// metPassingFailure reports whether a stream of the session failed for a passing reason
+// (noteStreamFailure).
+func (t *reflectionTrailers) metPassingFailure() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.passing
+}
+
+// saysNoReflection reports whether err, an error a request of the session returned, is the node
+// answering that it serves no reflection (servesNoReflection), with no stream of the session having
+// failed for a passing reason before it. After a passing failure, an Unimplemented can be the
+// v1alpha service a v1-only node does not serve (sessionStream), which says nothing about the
+// reflection the node does serve, so the resolver does not remember it.
+func (t *reflectionTrailers) saysNoReflection(err error) bool {
+	return servesNoReflection(err) && !t.metPassingFailure()
+}
+
+// sessionSaysNoReflection is saysNoReflection for err, an error node returned, when node runs on a
+// reflection session (notingNodeSource); for any other source, servesNoReflection.
+func sessionSaysNoReflection(node grpcurl.DescriptorSource, err error) bool {
+	if noting, ok := node.(notingNodeSource); ok && noting.session != nil {
+		return noting.session.saysNoReflection(err)
+	}
+	return servesNoReflection(err)
 }
 
 // attempted reports whether the session tried to open a stream on the node. One that tried none
@@ -1629,9 +1716,10 @@ func (r *GRPCDescriptorResolver) nodeListsService(ctx context.Context, node grpc
 
 		if err != nil {
 			// The node's answer that it serves no reflection is recorded as the warm-up sweep's is
-			// (askNode then asks it nothing more for one reflection-timeout); any other failure leaves
-			// the symbol to be looked up.
-			if servesNoReflection(err) {
+			// (askNode then asks it nothing more for one reflection-timeout), unless a stream of the
+			// session failed for a passing reason first (sessionSaysNoReflection); any other failure
+			// leaves the symbol to be looked up.
+			if sessionSaysNoReflection(node, err) {
 				r.noteNodeServesNoReflection()
 			}
 			utils.FormatDebug("gRPC service list not read",

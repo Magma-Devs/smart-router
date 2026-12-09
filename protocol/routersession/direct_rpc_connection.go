@@ -1752,8 +1752,9 @@ func (g *GRPCDirectRPCConnection) warmDescriptorCache() {
 		// configuration ("file"/"hybrid" with a protoset), and one that is merely
 		// slow or unreachable right now still resolves on demand later. A node that
 		// answered that it serves no reflection is not asked again for one
-		// reflection-timeout (askNode).
-		if servesNoReflection(err) {
+		// reflection-timeout (askNode), unless a stream of the sweep failed for a
+		// passing reason first (saysNoReflection).
+		if session.saysNoReflection(err) {
 			g.resolver.noteNodeServesNoReflection()
 		}
 		utils.FormatDebug("gRPC descriptor warm-up could not list services",
