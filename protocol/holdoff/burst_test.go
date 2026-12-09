@@ -70,51 +70,52 @@ func TestMetrics_BurstRecordsOneHoldoff(t *testing.T) {
 
 // The 429s that land inside a standing hold-off change nothing, but they are counted: they show
 // how hard the vendor kept refusing while the router was already backing off (MAG-5061 item 6).
-// 28 429s within one second are one hold-off and 27 arrivals during it. An extending Retry-After
+// 28 429s within one second are one hold-off and 27 suppressed, as Part I R-H's acceptance case
+// says ({event="recorded"} +1, {event="suppressed"} +27). An extending Retry-After
 // inside the window is one more arrival during it and one more recorded hold-off.
 func TestMetrics_429sDuringAHoldoffAreCounted(t *testing.T) {
 	r, now := newTestRegistry(t0)
 	recorded := eventCount(t, "vendorPushback", eventRecorded)
-	during := eventCount(t, "vendorPushback", eventDuringHoldoff)
+	during := eventCount(t, "vendorPushback", eventSuppressed)
 
 	for i := 0; i < 28; i++ {
 		*now = t0.Add(time.Duration(i) * 35 * time.Millisecond) // 28 within 945 ms
 		r.RecordRateLimit("vendorPushback", "u", 0)
 	}
 	require.Equal(t, recorded+1, eventCount(t, "vendorPushback", eventRecorded), "one hold-off")
-	require.Equal(t, during+27, eventCount(t, "vendorPushback", eventDuringHoldoff), "the 27 that arrived during it")
+	require.Equal(t, during+27, eventCount(t, "vendorPushback", eventSuppressed), "the 27 that arrived during it")
 	require.Equal(t, t0.Add(InitialHoldoff), r.ReadyAt("vendorPushback", "u"), "counting does not move the hold-off")
 
 	r.RecordRateLimit("vendorPushback", "u", 10*time.Minute)
 	require.Equal(t, recorded+2, eventCount(t, "vendorPushback", eventRecorded), "an extension is a hold-off applied")
-	require.Equal(t, during+28, eventCount(t, "vendorPushback", eventDuringHoldoff), "and an arrival during the one it extends")
+	require.Equal(t, during+28, eventCount(t, "vendorPushback", eventSuppressed), "and an arrival during the one it extends")
 
 	// Past the hold-off, the next 429 starts a new one and is not an arrival during one.
 	*now = r.ReadyAt("vendorPushback", "u").Add(time.Second)
 	r.RecordRateLimit("vendorPushback", "u", 0)
 	require.Equal(t, recorded+3, eventCount(t, "vendorPushback", eventRecorded))
-	require.Equal(t, during+28, eventCount(t, "vendorPushback", eventDuringHoldoff))
+	require.Equal(t, during+28, eventCount(t, "vendorPushback", eventSuppressed))
 }
 
 // A provider-wide escalation holds every url of the entry off, the urls that never answered 429
 // themselves included (HeldOff, ReadyAt). A 429 from one of those arrives while its endpoint is
-// already held off, so it is counted as during_holdoff too. What it does to the hold-off is
+// already held off, so it is counted as suppressed too. What it does to the hold-off is
 // unchanged: the url had no hold-off of its own, so the 429 starts one, a recorded hold-off as
 // before (MAG-5061 item 6).
 func TestMetrics_429DuringAProviderEscalationIsCounted(t *testing.T) {
 	r, now := newTestRegistry(t0)
 	recorded := eventCount(t, "vendorEscalated", eventRecorded)
-	during := eventCount(t, "vendorEscalated", eventDuringHoldoff)
+	during := eventCount(t, "vendorEscalated", eventSuppressed)
 
 	r.RecordRateLimit("vendorEscalated", "a", 0)
 	*now = t0.Add(time.Second)
 	r.RecordRateLimit("vendorEscalated", "b", 0)
 	require.True(t, r.HeldOff("vendorEscalated", "c"), "two held urls escalate to the provider entry")
-	require.Equal(t, during, eventCount(t, "vendorEscalated", eventDuringHoldoff), "neither 429 arrived during a hold-off")
+	require.Equal(t, during, eventCount(t, "vendorEscalated", eventSuppressed), "neither 429 arrived during a hold-off")
 
 	*now = t0.Add(2 * time.Second)
 	r.RecordRateLimit("vendorEscalated", "c", 0)
-	require.Equal(t, during+1, eventCount(t, "vendorEscalated", eventDuringHoldoff), "c was held off by the escalation when its 429 arrived")
+	require.Equal(t, during+1, eventCount(t, "vendorEscalated", eventSuppressed), "c was held off by the escalation when its 429 arrived")
 	require.Equal(t, recorded+3, eventCount(t, "vendorEscalated", eventRecorded), "c's own hold-off is recorded, as before")
 	require.Equal(t, t0.Add(2*time.Second+InitialHoldoff), r.ReadyAt("vendorEscalated", "c"), "counting does not move the hold-off")
 
@@ -124,5 +125,5 @@ func TestMetrics_429DuringAProviderEscalationIsCounted(t *testing.T) {
 	r.RecordAnswer("vendorEscalated", "c")
 	*now = t0.Add(3 * time.Second)
 	r.RecordRateLimit("vendorEscalated", "d", 0)
-	require.Equal(t, during+1, eventCount(t, "vendorEscalated", eventDuringHoldoff))
+	require.Equal(t, during+1, eventCount(t, "vendorEscalated", eventSuppressed))
 }

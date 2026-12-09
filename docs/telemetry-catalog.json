@@ -1331,7 +1331,7 @@
     {
       "name": "smartrouter_rate_limit_holdoffs_total",
       "type": "counter",
-      "help": "Rate-limit hold-off registry events: recorded (a 429 held an endpoint off), escalated (a vendor's hold-off widened to the whole provider entry: its name on one chain and api-interface), cleared (an answer dropped the penalty), during_holdoff (a 429 arrived while its endpoint was already held off, by its own hold-off or its provider's escalation).",
+      "help": "Rate-limit hold-off registry events: recorded (a 429 held an endpoint off), escalated (a vendor's hold-off widened to the whole provider entry: its name on one chain and api-interface), cleared (an answer dropped the penalty), suppressed (a 429 arrived while its endpoint was already held off, by its own hold-off or its provider's escalation).",
       "labels": [
         "provider",
         "event"

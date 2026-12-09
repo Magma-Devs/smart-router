@@ -687,7 +687,7 @@ signal that an upstream is refusing us for load.
 
 | Metric | Type | Labels | Description |
 | --- | --- | --- | --- |
-| `smartrouter_rate_limit_holdoffs_total` | Counter | `provider`, `event` | Registry events. `event` is the closed set `recorded` (a 429 held an endpoint off — a new hold-off, or a Retry-After that extended one; a 429 inside a standing hold-off changes nothing and is not counted here, so a burst counts once), `escalated` (the hold-off widened to the whole provider entry — the provider on one chain and api-interface, not the same name on others (MAG-4732); counted once on the transition, not per refresh), `cleared` (an answer dropped a standing penalty — not counted when there was nothing to clear), `during_holdoff` (a 429 that arrived while its endpoint was already held off, by its own hold-off or by its provider entry's escalation: the requests already in flight when the hold-off began, and any sent past it. One per such 429, an extending one included, which is also `recorded`, as is one from a URL the escalation held that had no hold-off of its own. Read beside `recorded` to tell how hard a vendor keeps refusing: 28 429s in one second are 1 `recorded` and 27 `during_holdoff` (MAG-5061)). |
+| `smartrouter_rate_limit_holdoffs_total` | Counter | `provider`, `event` | Registry events. `event` is the closed set `recorded` (a 429 held an endpoint off — a new hold-off, or a Retry-After that extended one; a 429 inside a standing hold-off changes nothing and is not counted here, so a burst counts once), `escalated` (the hold-off widened to the whole provider entry — the provider on one chain and api-interface, not the same name on others (MAG-4732); counted once on the transition, not per refresh), `cleared` (an answer dropped a standing penalty — not counted when there was nothing to clear), `suppressed` (a 429 that arrived while its endpoint was already held off, by its own hold-off or by its provider entry's escalation: the requests already in flight when the hold-off began, and any sent past it. One per such 429, an extending one included, which is also `recorded`, as is one from a URL the escalation held that had no hold-off of its own. Read beside `recorded` to tell how hard a vendor keeps refusing: 28 429s in one second are 1 `recorded` and 27 `suppressed`, the name Part I R-H gives it (MAG-5061)). |
 | `smartrouter_rate_limit_holdoff_seconds` | Histogram | `provider` | Applied hold-off duration per `recorded` event, in **seconds** (buckets `15, 30, 60, 120, 300, 600, 1800, 3600` — not the shared millisecond latency buckets). Shows upstream `Retry-After` magnitudes against the exponential default. |
 
 `provider` is the configured provider name on the relay / probe / re-verify paths, summed
@@ -710,7 +710,7 @@ histogram_quantile(0.9,
   sum by (provider, le) (rate(smartrouter_rate_limit_holdoff_seconds_bucket[1h])))
 
 # 429s a vendor sent while already held off, per hold-off it caused (how far over its plan the traffic is)
-sum by (provider) (increase(smartrouter_rate_limit_holdoffs_total{event="during_holdoff"}[1h]))
+sum by (provider) (increase(smartrouter_rate_limit_holdoffs_total{event="suppressed"}[1h]))
   / sum by (provider) (increase(smartrouter_rate_limit_holdoffs_total{event="recorded"}[1h]))
 ```
 
