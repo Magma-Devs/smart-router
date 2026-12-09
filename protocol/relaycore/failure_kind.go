@@ -57,7 +57,9 @@ func failureKindOf(status int, routerError *common.RouterError, result common.Re
 		// Under a 4xx it is "a 4xx no row recognises", C3, the case below. Under any status below 400
 		// it is R-G's unknown, "a 2xx reply carrying an error no row recognises (including the -32000
 		// catch-all with an unmatched message), or a 1xx / 3xx", which R-K ranks with C5: a C3 from
-		// another provider is the reply, whichever arrived first.
+		// another provider is the reply, whichever arrived first. Its copy a row names on purpose
+		// (common.RouterErrorNodeUnrecognizedErrorNamedByRow, Tron's "id must be legal block hash.")
+		// is a reply that row recognises, so it stays C3 below.
 		return kindProviderFault
 	case result.IsDataScope, result.IsNodeCapability,
 		routerError != nil && (routerError.SubCategory.IsDataScope() || routerError.SubCategory.IsNodeCapability()):

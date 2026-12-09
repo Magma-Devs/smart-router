@@ -1760,6 +1760,32 @@ func TestTronServletErrorClassRows(t *testing.T) {
 	require.True(t, RouterErrorNodeUnrecognizedError.Retryable, "another provider is asked")
 }
 
+// "id must be legal block hash." is a reply a row recognises on purpose (a node behind the others, or
+// an id no block has), so the row names NODE_UNRECOGNIZED_ERROR's copy for such a reply: the same
+// verdict to every reader, every field equal and errors.Is either way, but not the registered pointer,
+// which only an error no row recognises gets (the class catch-all). relaycore.failureKindOf reads
+// which one it is: C3 for the copy, R-G's unknown for the original inside a 2xx.
+func TestTronBlockHashRowNamesNodeUnrecognizedErrorAsARowRecognisesIt(t *testing.T) {
+	for _, message := range []string{"id must be legal block hash.", "HTTP 200: id must be legal block hash."} {
+		named := ClassifyError(nil, ChainFamilyTron, TransportREST, 200, message)
+		require.Same(t, RouterErrorNodeUnrecognizedErrorNamedByRow, named, message)
+	}
+	named := RouterErrorNodeUnrecognizedErrorNamedByRow
+	require.NotSame(t, RouterErrorNodeUnrecognizedError, named)
+	require.Equal(t, *RouterErrorNodeUnrecognizedError, *named, "every field, so whatever reads a field reads the same verdict")
+	require.ErrorIs(t, named, RouterErrorNodeUnrecognizedError)
+	require.ErrorIs(t, RouterErrorNodeUnrecognizedError, named)
+	require.Same(t, RouterErrorNodeUnrecognizedError,
+		ClassifyError(nil, ChainFamilyTron, TransportREST, 200, "class java.lang.NullPointerException : null"),
+		"a servlet error whose class no row names is an error no row recognises")
+	registered, ok := RouterErrorByName(RouterErrorNodeUnrecognizedError.Name)
+	require.True(t, ok)
+	require.Same(t, RouterErrorNodeUnrecognizedError, registered, "a spec row naming the verdict gets the registered one")
+	for _, verdict := range RegisteredRouterErrors() {
+		require.NotSame(t, named, verdict, "the copy is not registered")
+	}
+}
+
 // The class is read where java-tron writes it, first. The message after it is the request's text
 // as often as not, and decides nothing: not another class named in it, and not the words the
 // generic rows read.

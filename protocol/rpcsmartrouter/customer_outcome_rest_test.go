@@ -4,11 +4,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
@@ -117,6 +119,33 @@ func TestCustomerOutcome_AProvidersBlockOfEveryProviderCountsTheReplyTheClientGo
 		require.ErrorIs(t, err, routersession.ProvidersBlockedByCallerError)
 		counters.requireCountedOnce(t, counted{outcome: "router:NO_PROVIDERS", notFound: "false"})
 	})
+}
+
+// TRX's REST servlet errors inside a 200 (MAG-5449), through the real router on the Tron mock spec, four
+// providers answering alike. A NullPointerException is a servlet error no row recognises (the class
+// catch-all names it NODE_UNRECOGNIZED_ERROR): R-G's unknown. GetBlockServlet's "id must be legal block
+// hash." is a row's on purpose, a node behind the others or an id no block has: Part I's C3 "behind",
+// cannot_serve. Both are NODE_UNRECOGNIZED_ERROR to every other reader: asked of another provider, and
+// the reply is the node's own.
+func TestCustomerOutcome_TronServletErrors(t *testing.T) {
+	rand.InitRandomSeed()
+	for _, tc := range []struct{ name, body, want string }{
+		{"a servlet error no row recognises is unknown", `{"Error":"class java.lang.NullPointerException : null"}`, "unknown"},
+		{"a block hash the node has not reached is cannot serve", `{"Error":"id must be legal block hash."}`, "cannot_serve"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			counters := newOutcomeCounters(t)
+			optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "TRXT")
+			server, hits, _ := tronServletErrorRouter(t, optimizer, tc.body)
+			counters.on(server)
+			const blockID = "0000000004c4b40fabcdef0123456789abcdef0123456789abcdef0123456789"
+			_, result, _ := counters.sendCounted(t, server, "/wallet/getblock", `{"id_or_num":"`+blockID+`","detail":false}`, http.MethodPost, outcomeEthWaitShort)
+			counters.requireCountedOnce(t, counted{outcome: tc.want, notFound: "false"})
+			require.Greater(t, hits.Load(), int64(1), "asked of another provider")
+			require.NotNil(t, result)
+			require.JSONEq(t, tc.body, string(result.GetReply().GetData()), "the node's reply")
+		})
+	}
 }
 
 // An unlisted api a request names by URL is counted under method="Default-REDACTED", as relay_end

@@ -113,6 +113,9 @@ func TestClassOfAnswer(t *testing.T) {
 		{"the same inside a 200, flagged capability by the sender", http.StatusOK, common.RouterErrorNodeUnrecognizedError, common.RelayResult{IsNodeCapability: true}, AnswerClassUnknown},
 		{"a redirect no row recognises", http.StatusMovedPermanently, common.RouterErrorNodeUnrecognizedError, common.RelayResult{}, AnswerClassUnknown},
 		{"a 4xx no row recognises", http.StatusConflict, common.RouterErrorNodeUnrecognizedError, common.RelayResult{}, AnswerClassCannotServe},
+		// The same verdict as a row names it on purpose (Tron's "id must be legal block hash.", a node
+		// behind the others) is a reply that row recognises: C3, "behind", under any status.
+		{"the verdict a row names on purpose, inside a 200", http.StatusOK, common.RouterErrorNodeUnrecognizedErrorNamedByRow, common.RelayResult{IsNodeCapability: true}, AnswerClassCannotServe},
 		{"no verdict at all", http.StatusOK, nil, common.RelayResult{}, AnswerClassUnknown},
 	} {
 		require.Equal(t, tc.want, ClassOfAnswer(tc.status, tc.verdict, tc.result), tc.name)

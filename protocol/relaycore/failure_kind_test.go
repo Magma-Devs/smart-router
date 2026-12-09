@@ -139,6 +139,7 @@ func TestFailureKind(t *testing.T) {
 		{"an error no row recognises inside a 200", http.StatusOK, common.RelayResult{IsNodeCapability: true}, common.RouterErrorNodeUnrecognizedError, kindProviderFault},
 		{"an error no row recognises under a redirect", http.StatusMovedPermanently, common.RelayResult{IsNodeCapability: true}, common.RouterErrorNodeUnrecognizedError, kindProviderFault},
 		{"a 4xx no row recognises", http.StatusConflict, common.RelayResult{IsNodeCapability: true}, common.RouterErrorNodeUnrecognizedError, kindCannotServeHere},
+		{"the same verdict a row names on purpose, inside a 200", http.StatusOK, common.RelayResult{IsNodeCapability: true}, common.RouterErrorNodeUnrecognizedErrorNamedByRow, kindCannotServeHere},
 		{"a provider fault", http.StatusServiceUnavailable, common.RelayResult{IsNodeAtFault: true}, nil, kindProviderFault},
 		{"unclassified", http.StatusOK, common.RelayResult{}, nil, kindProviderFault},
 	} {
