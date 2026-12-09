@@ -4055,7 +4055,9 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 					outcome = metrics.RelayOutcomeError
 				case isClientCancel, unservedCall, neverSent:
 					outcome = metrics.RelayOutcomeCancelled
-				case err != nil && notFound == nil:
+				case err != nil && notFound == nil && !callersMistakeInStatusError(err, common.ChainScopeOf(rpcss.listenEndpoint.ChainID)):
+					// A caller's mistake inside a 5xx is the node's answer, as inside a 2xx: no
+					// endpoint error (Part I R-0.3, MAG-5250).
 					outcome = metrics.RelayOutcomeError
 				}
 				rpcss.smartRouterEndpointMetrics.RecordDirectRelayEnd(

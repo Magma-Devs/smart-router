@@ -529,6 +529,17 @@ func TestCustomerOutcome_ACallersMistakeInsideA5xxIsTheCallersError(t *testing.T
 				relayEndNode{"node-b", relayEndReply(http.StatusInternalServerError, tc.reply, 0)}))
 			_, _, _ = counters.sendCounted(t, server, "", tc.body, http.MethodPost, outcomeEthWaitShort)
 			counters.requireCountedOnce(t, tc.want)
+			// Ticket test 5 and R-0.3: no provider failure metric moves for the caller's mistake, the
+			// ones infra's provider-failing alert reads included.
+			errored := counters.sum(t, "rpc_endpoint_total_errored", nil)
+			failed := counters.sum(t, "smartrouter_requests_failed_total", nil)
+			if tc.want.outcome == "caller_error" {
+				require.Zero(t, errored, "a caller's mistake is no endpoint error")
+				require.Zero(t, failed, "a caller's mistake is no provider's failed request")
+				return
+			}
+			require.Positive(t, errored, "the control's provider fault is an endpoint error")
+			require.Positive(t, failed, "and a provider's failed request")
 		})
 	}
 }

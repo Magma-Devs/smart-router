@@ -143,6 +143,18 @@ func callersMistake(classified *common.RouterError, body []byte) bool {
 	return false
 }
 
+// callersMistakeInStatusError reports whether err is an upstream's error status whose JSON-RPC body
+// is the caller's own mistake (callersMistake), read as endpoint health reads it (healthVerdictIn).
+// Such an attempt is the node's answer, the same from every provider, and Part I R-0.3 counts it
+// against no provider: the per-endpoint metrics count it as they count the same error under a 2xx.
+func callersMistakeInStatusError(err error, scope common.ChainScope) bool {
+	var httpErr *routersession.HTTPStatusError
+	if !errors.As(err, &httpErr) || httpErr == nil || len(httpErr.Body) == 0 {
+		return false
+	}
+	return callersMistake(healthVerdictIn(httpErr, scope, common.TransportJsonRPC), httpErr.Body)
+}
+
 // endsRelay reports whether an attempt failing with err under verdict stops the relay: the
 // relay processor's own test for a permanent protocol error (GetResultsSummary).
 func endsRelay(verdict *common.RouterError, err error) bool {
