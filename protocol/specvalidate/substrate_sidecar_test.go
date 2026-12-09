@@ -14,8 +14,9 @@ import (
 // POLKADOTASSETHUB (MAG-4898), which its testnets inherit: substrate-api-sidecar's transaction error
 // body as a shape, its two refusals of a submit as REST rows, and two of polkadot-sdk's author RPC rows
 // for a JSON-RPC submit, a specific one ahead of the catch-all. Each cites its node software pinned:
-// polkadot-sdk at a commit (its polkadot-stable release tags carry no version number), sidecar at a
-// release tag.
+// polkadot-sdk at a commit, sidecar at a release tag. A polkadot-stableYYMM tag carries no version
+// number, so the source check does not take it as a tag; polkadot-sdk tags the same commit
+// polkadot-vX.Y.Z (ab6dc252 is polkadot-stable2611 and polkadot-v1.26.0), which it does take.
 const polkadotAssetHubErrorsSection = `{"schema_version": 1,
 	"shapes": [{"id": "sidecar.tx_error", "interface": "rest",
 		"methods": ["POST /transaction", "POST /rc/transaction", "POST /transaction/dry-run",
@@ -76,10 +77,15 @@ func TestPolkadotAssetHubSectionPassesTheBootCheck(t *testing.T) {
 
 // MAG-4898 Expected: sidecar's error body is read through the shape, its code from /code and its
 // message from /error, so the two submit refusals are told apart: a transaction sidecar can't parse is
-// the caller's (C2), and one the node refused is CHAIN_TX_REJECTED. Sidecar's other refusals, a
-// dry-run's for one, are in the shape but on no row's method, and a body without sidecar's fields stays
-// bare: the router's own rows read both, as before. On JSON-RPC the specific 1010 row reads the error's
-// data ahead of the catch-all. Sidecar's bodies are as its txErrorMiddleware sends them at v20.14.1.
+// the caller's (C2), and one sidecar failed to submit is CHAIN_TX_REJECTED. "Failed to submit
+// transaction." is not only the node's refusal: at v20.14.1 sidecar sends it for any failure of
+// api.rpc.author.submitExtrinsic (TransactionSubmitService.ts L53-L62), so a lost or timed-out node
+// connection and a transaction the pool already holds get the same body, told apart only by its
+// cause, which no row reads. The row is pinned here as lava-specs proposes it. Sidecar's other
+// refusals, a dry-run's for one, are in the shape but on no row's method, and a body without sidecar's
+// fields stays bare: the router's own rows read both, as before. On JSON-RPC the specific 1010 row
+// reads the error's data ahead of the catch-all. Sidecar's bodies are as its txErrorMiddleware sends
+// them at v20.14.1.
 func TestSubstrateSubmitRefusalsReadTheirRows(t *testing.T) {
 	section := spectypes.ResolveErrors(polkadotAssetHubCatalog(t, polkadotAssetHubErrorsSection), "POLKADOTASSETHUBT")
 	policy := common.NewChainErrorPolicy("POLKADOTASSETHUBT", section, true)
@@ -101,7 +107,7 @@ func TestSubstrateSubmitRefusalsReadTheirRows(t *testing.T) {
 		wantError    string
 	}{
 		{
-			name: "sidecar's refusal of a submit the node refused", apiInterface: rest, api: "/transaction", isWrite: true, status: 400,
+			name: "sidecar's failure to submit, here the node's payment refusal", apiInterface: rest, api: "/transaction", isWrite: true, status: 400,
 			body:     `{"code":400,"error":"Failed to submit transaction.","transaction":"0x2d02","cause":"1010: Invalid Transaction: Inability to pay some fees (e.g. account balance too low)","stack":"Error: 1010: Invalid Transaction"}`,
 			wantKind: common.ReplyWellFormedError, wantText: "Failed to submit transaction.",
 			wantRow: "substrate.sidecar_submit_refused", wantError: "CHAIN_TX_REJECTED",
