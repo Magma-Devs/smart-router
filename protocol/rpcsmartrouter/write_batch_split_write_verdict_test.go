@@ -591,7 +591,8 @@ func TestWriteBatchSplit_AWriteNoElementNamesIsReadAcrossEveryCopy(t *testing.T)
 		{"A already known, B insufficient funds", answer{status: http.StatusOK, body: alreadyKnown}, answer{status: http.StatusOK, body: insufficientFunds}, writeOutcomeUnknown, "", common.RouterErrorNodeServerError.Name, true, 10},
 		{"A 403, B insufficient funds", answer{status: http.StatusForbidden, body: forbidden}, answer{status: http.StatusOK, body: insufficientFunds}, writeOutcomeRejected, "200", common.RouterErrorChainInsufficientFunds.Name, true, 10},
 		{"A 403 array, B insufficient funds", answer{status: http.StatusForbidden, body: "[" + forbidden + "]"}, answer{status: http.StatusOK, body: insufficientFunds}, writeOutcomeRejected, "200", common.RouterErrorChainInsufficientFunds.Name, true, 10},
-		{"A 403, B 503", answer{status: http.StatusForbidden, body: forbidden}, answer{status: http.StatusServiceUnavailable, body: "no healthy upstream"}, writeOutcomeUnknown, "", "", true, 10},
+		// The 503's code names why the write may have run; the 403 refused it.
+		{"A 403, B 503", answer{status: http.StatusForbidden, body: forbidden}, answer{status: http.StatusServiceUnavailable, body: "no healthy upstream"}, writeOutcomeUnknown, "", common.RouterErrorNodeServiceUnavailable.Name, true, 10},
 		{"A insufficient funds, B timeout", answer{status: http.StatusOK, body: insufficientFunds}, answer{hangs: true}, writeOutcomeUnknown, "", common.RouterErrorContextDeadline.Name, false, 5},
 		{"A insufficient funds, B insufficient funds", answer{status: http.StatusOK, body: insufficientFunds}, answer{status: http.StatusOK, body: insufficientFunds}, writeOutcomeRejected, "200", common.RouterErrorChainInsufficientFunds.Name, false, 10},
 		// The part's own code for two 403 arrays is main's reading of the body, which ticket 5248's

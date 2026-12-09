@@ -234,10 +234,15 @@ func (rpcss *RPCSmartRouterServer) splitRelayEnd(ctx context.Context, protocolMe
 // (relayEndWriteUnknownCode: the budget, a transport error that may have reached the node, an attempt
 // that may have run, the connection-level code of its error); else the write part's own error_code
 // when it names a verdict, the node's error that names no write; else the code of the write part's
-// first attempt that names one, a node error or an upstream's error status with a body; else
-// NODE_SERVER_ERROR: the node answered and its reply holds no element for the write, the batch-shape
-// row of Part I §1 (C5). UNKNOWN_ERROR names no verdict (the registry read none, as for a result under
-// null): the node's reply to the batch is the wrong shape, which C5 names.
+// first attempt that names one, a node error or an upstream's error status with a body, an attempt
+// whose copy may have run ahead of one that refused the write (a 401, 402 or 403) or was never sent;
+// else NODE_SERVER_ERROR: the node answered and its reply holds no element for the write, the
+// batch-shape row of Part I §1 (C5). UNKNOWN_ERROR names no verdict (the registry read none, as for a
+// result under null): the node's reply to the batch is the wrong shape, which C5 names.
+//
+// A copy that refused the write is not why its outcome is unknown, so a 403 beside a 503 names the
+// 503's code, whichever was dispatched first (attempts are in dispatch order, which is the order the
+// providers were picked in).
 func splitWriteUnknownCode(w *relayEnd, cause error) string {
 	if code := relayEndWriteUnknownCode(cause, w.attempts, requestRanOutOfRoad(w.stopReason)); code != "" {
 		return code
@@ -246,9 +251,17 @@ func splitWriteUnknownCode(w *relayEnd, cause error) string {
 	if namesAVerdict(w.errorCode) {
 		return w.errorCode
 	}
-	for i := range w.attempts {
-		if namesAVerdict(w.attempts[i].errorCode) {
-			return w.attempts[i].errorCode
+	settled := func(attempt relayEndAttempt) bool {
+		return statusEvidence(attempt.statusCode) == copyRefused || attempt.outcome == attemptOutcomeNotSent
+	}
+	for _, mayHaveRunOnly := range []bool{true, false} {
+		for i := range w.attempts {
+			if mayHaveRunOnly && settled(w.attempts[i]) {
+				continue
+			}
+			if namesAVerdict(w.attempts[i].errorCode) {
+				return w.attempts[i].errorCode
+			}
 		}
 	}
 	return common.RouterErrorNodeServerError.Name
