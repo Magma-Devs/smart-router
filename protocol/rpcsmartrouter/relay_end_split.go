@@ -225,19 +225,22 @@ func (rpcss *RPCSmartRouterServer) splitRelayEnd(ctx context.Context, protocolMe
 // splitWriteUnknownCode is the error_code of a split batch that ends write_unknown, w its write part's
 // relay_end and cause that part's error: the write_unknown rules on the write part
 // (relayEndWriteUnknownCode: the budget, a transport error that may have reached the node, an attempt
-// that may have run, the connection-level code of its error); else the write part's own error_code,
-// the node's error that names no write; else the code of the write part's first attempt that has one,
-// a node error or an upstream's error status with a body; else NODE_SERVER_ERROR: the node answered
-// and its reply holds no element for the write, the batch-shape row of Part I §1 (C5).
+// that may have run, the connection-level code of its error); else the write part's own error_code
+// when it names a verdict, the node's error that names no write; else the code of the write part's
+// first attempt that names one, a node error or an upstream's error status with a body; else
+// NODE_SERVER_ERROR: the node answered and its reply holds no element for the write, the batch-shape
+// row of Part I §1 (C5). UNKNOWN_ERROR names no verdict (the registry read none, as for a result under
+// null): the node's reply to the batch is the wrong shape, which C5 names.
 func splitWriteUnknownCode(w *relayEnd, cause error) string {
 	if code := relayEndWriteUnknownCode(cause, w.attempts, requestRanOutOfRoad(w.stopReason)); code != "" {
 		return code
 	}
-	if w.errorCode != "" {
+	namesAVerdict := func(code string) bool { return code != "" && code != common.RouterErrorUnknown.Name }
+	if namesAVerdict(w.errorCode) {
 		return w.errorCode
 	}
 	for i := range w.attempts {
-		if w.attempts[i].errorCode != "" {
+		if namesAVerdict(w.attempts[i].errorCode) {
 			return w.attempts[i].errorCode
 		}
 	}

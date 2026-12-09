@@ -221,14 +221,17 @@ func TestWriteBatchSplit_EachWritesHashIsAtItsOwnPlace(t *testing.T) {
 // batch's outcome router:OUTCOME_UNKNOWN"), so relay_end says what the client is told. The event then
 // reads as RELAY-END-EVENT.md's write_unknown does: an error_code by the write_unknown rules, never
 // empty (the write part's node error, else NODE_SERVER_ERROR: the reply holds no element for the
-// write), the error "transaction status unclear: …", and the write part's stop_reason, never the read
+// write, Part I §1's batch-shape row C5, which a result under null or with no id is too, never
+// UNKNOWN_ERROR), the error "transaction status unclear: …", and the write part's stop_reason, never the read
 // part's beside a write's code; has_reply false, no reply_bytes and an empty served_by, as a lone
 // write_unknown. A part of two writes answered 200 by results under id null, or with no
 // id, says nothing of which write they answer; one result for two writes does not pair (C5).
 //
 // Before round 7, relay_end took the write part's own outcome, ok, while the client was told both
 // writes may have run; round 7 left error_code empty on an array, wrote an error of its own, and took
-// the read part's stop_reason when the read part failed.
+// the read part's stop_reason when the read part failed; round 8 wrote UNKNOWN_ERROR for one result
+// under null or with no id, the write part's code for a reply the registry read no verdict in, where
+// the documented code is C5's, and kept has_reply and reply_bytes.
 func TestWriteBatchSplit_ARouterUnknownWriteElementMakesRelayEndWriteUnknown(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
@@ -257,11 +260,11 @@ func TestWriteBatchSplit_ARouterUnknownWriteElementMakesRelayEndWriteUnknown(t *
 		upstream         func(string) string
 		code, stopReason string
 	}{
-		{"one result under null", nullResult, answering, common.RouterErrorUnknown.Name, "Stateful"},
-		{"one result with no id", `{"jsonrpc":"2.0","result":"0x1234"}`, answering, common.RouterErrorUnknown.Name, "Stateful"},
+		{"one result under null", nullResult, answering, common.RouterErrorNodeServerError.Name, "Stateful"},
+		{"one result with no id", `{"jsonrpc":"2.0","result":"0x1234"}`, answering, common.RouterErrorNodeServerError.Name, "Stateful"},
 		{"an array of two results under null", "[" + nullResult + "," + nullResult + "]", answering, common.RouterErrorNodeServerError.Name, "Success"},
 		{"an array of one result under null for two writes", "[" + nullResult + "]", answering, common.RouterErrorNodeServerError.Name, "Stateful"},
-		{"one result under null, every read refused", nullResult, failingReads, common.RouterErrorUnknown.Name, "Stateful"},
+		{"one result under null, every read refused", nullResult, failingReads, common.RouterErrorNodeServerError.Name, "Stateful"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			relayEnds := captureRelayEnds(t)
