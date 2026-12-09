@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -13,10 +14,10 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
-	"github.com/magma-Devs/smart-router/utils"
 )
 
 // The ticket's Expected 4 on gRPC, through the real gRPC listener. A JSON request for a method no
@@ -102,17 +103,40 @@ func TestCustomerOutcome_AGRPCCallTheGateRefusesIsCountedRefused(t *testing.T) {
 	})
 }
 
-// The WebSocket manager reports a frame that does not parse through ReportRejectedRelay, and
-// answers it itself with the POST handler's answer: it is counted there once, as the same request
-// over HTTP is (TestCustomerOutcome_AnUnparsedRefusalIsCountedAsUnparsed).
-func TestCustomerOutcome_AFrameTheListenerRefusesIsCountedRefused(t *testing.T) {
+// The WebSocket manager parses every frame before it picks a path. A frame that does not parse
+// never reaches the relay: the manager reports it through ReportRejectedRelay and answers it itself
+// with the POST handler's answer. Through the real JSON-RPC listener and its WebSocket manager, a
+// frame that is not JSON is counted once, router:REQUEST_REFUSED under the unparsed method, as the
+// same request over HTTP is (TestCustomerOutcome_AnUnparsedRefusalIsCountedAsUnparsed).
+func TestCustomerOutcome_AFrameTheWebSocketManagerRefusesIsCountedRefused(t *testing.T) {
 	counters := newOutcomeCounters(t)
 	server := counters.on(newRelayEndServer(t, "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t),
 		relayEndNode{"node-a", relayEndReply(http.StatusOK, relayEndBalance, 0)}))
-	ctx := utils.WithUniqueIdentifier(context.Background(), utils.GenerateUniqueIdentifier())
-	_, parseErr := server.ParseRelay(ctx, "", "not json", "", "acme", "", nil)
-	require.Error(t, parseErr)
-	server.ReportRejectedRelay(ctx, time.Now(), "acme", parseErr)
+	server.listenEndpoint.NetworkAddress = "127.0.0.1:0"
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	listener, err := chainlib.NewChainListener(ctx, server.listenEndpoint, server, nil, counters.logs, server.chainParser, nil,
+		NewNoOpWSSubscriptionManager("ETH1", spectypes.APIInterfaceJsonRPC))
+	require.NoError(t, err)
+	go listener.Serve(ctx, common.ConsumerCmdFlags{})
+	t.Cleanup(func() {
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer shutdownCancel()
+		_ = listener.Shutdown(shutdownCtx)
+	})
+	require.Eventually(t, func() bool { return listener.GetListeningAddress() != "" }, 3*time.Second, time.Millisecond)
+
+	client, _, err := websocket.DefaultDialer.Dial("ws://"+listener.GetListeningAddress()+"/ws", http.Header{"customer-id": {"acme"}})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	require.NoError(t, client.WriteMessage(websocket.TextMessage, []byte("not json")))
+	require.NoError(t, client.SetReadDeadline(time.Now().Add(5*time.Second)))
+	_, reply, err := client.ReadMessage()
+	require.NoError(t, err)
+	require.Contains(t, string(reply), `"error"`, "the manager answers the frame itself")
+
 	counters.requireCountedOnce(t, counted{outcome: string(metrics.RequestOutcomeRequestRefused), notFound: "false"})
-	require.Equal(t, 1.0, counters.sum(t, "smartrouter_requests_outcome_total", map[string]string{"method": metrics.UnparsedRequestMethod}))
+	require.Equal(t, 1.0, counters.sum(t, "smartrouter_requests_outcome_total",
+		map[string]string{"method": metrics.UnparsedRequestMethod, "apiInterface": spectypes.APIInterfaceJsonRPC}))
+	require.Zero(t, counters.sum(t, "smartrouter_customer_requests_total", nil), "the customer families count no frame that does not parse")
 }
