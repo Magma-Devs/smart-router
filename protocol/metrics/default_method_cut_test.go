@@ -93,13 +93,25 @@ func TestAnUnlistedMethodLabelIsCutTo64BytesWithControlCharactersEscaped(t *test
 		require.Equal(t, BatchMethodPrefix+madeUp[:maxUnlistedMethodLabelBytes]+batchSignatureElementSeparator+"eth_chainId", label)
 	})
 
-	t.Run("REST and Tendermint RPC keep their own rules", func(t *testing.T) {
+	t.Run("Tendermint RPC is cut as JSON-RPC is", func(t *testing.T) {
 		m := newTestMetricsManager(t)
-		// Tendermint RPC: a URI and a body give one api name, and the URI keeps main's label.
-		uri := defaultName("consensus_params/cosmos1vqpjljwsynsn58dugz0w8ut7kun7t8ls2qkmsq")
-		require.Greater(t, len(uri), maxUnlistedMethodLabelBytes)
-		require.Equal(t, uri, m.normalizeMethodLabelFor("COSMOSHUB", spectypes.APIInterfaceTendermintRPC, uri))
-		require.Equal(t, uri[:maxUnlistedMethodLabelBytes], m.normalizeMethodLabelFor("COSMOSHUB", jsonrpc, uri), "on JSON-RPC the same name is cut")
+		// Part I line 904 exempts Tendermint URI, not Tendermint RPC. A body's name is cut. A URI's is
+		// Default-REDACTED on smartrouter_requests_outcome_total before it reaches the normaliser
+		// (RelayMetrics.MethodWithheld). On the families that keep main's name it is cut too.
+		tendermint := spectypes.APIInterfaceTendermintRPC
+		name := defaultName("consensus_params/cosmos1vqpjljwsynsn58dugz0w8ut7kun7t8ls2qkmsq")
+		require.Greater(t, len(name), maxUnlistedMethodLabelBytes)
+		require.Equal(t, name[:maxUnlistedMethodLabelBytes], m.normalizeMethodLabelFor("COSMOSHUB", tendermint, name))
+		require.Equal(t, name[:maxUnlistedMethodLabelBytes], m.normalizeMethodLabelFor("COSMOSHUB", jsonrpc, name), "the same as on JSON-RPC")
+		madeUp := defaultName("unlisted\n_" + strings.Repeat("x", 60*1024))
+		label := m.normalizeMethodLabelFor("COSMOSHUB", tendermint, madeUp)
+		require.Len(t, label, maxUnlistedMethodLabelBytes)
+		require.True(t, strings.HasPrefix(label, defaultName(`unlisted\n_x`)), "the control character is escaped: %q", label)
+		require.Equal(t, label, m.normalizeMethodLabelFor("COSMOSHUB", tendermint, label), "normalised again, the label is the label")
+	})
+
+	t.Run("REST keeps its path shape", func(t *testing.T) {
+		m := newTestMetricsManager(t)
 		// REST: the path's shape, each segment of 16 or more characters a value, uncut.
 		path := defaultName("/cosmos/bank/v1beta1/balances/cosmos1vqpjljwsynsn58dugz0w8ut7kun7t8ls2qkmsq/by_denom")
 		require.Equal(t, defaultName("/cosmos/bank/v1beta1/balances/{}/by_denom"), m.normalizeMethodLabelFor("COSMOSHUB", spectypes.APIInterfaceRest, path))

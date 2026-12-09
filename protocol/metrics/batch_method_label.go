@@ -184,8 +184,8 @@ func (r *batchSignatureRegistry) admit(spec, signature string) bool {
 // hands it the names not given by URL, so an unmatched REST name follows the 16-character rule
 // (MAG-5258). It was normalizeMethodLabel(spec, method); that name is gone so that a new recorder
 // written against it fails to build instead of keeping a REST path's long segments. An unlisted
-// name is cut to maxUnlistedMethodLabelBytes, as on JSON-RPC, gRPC and GraphQL
-// (normalizeBodyNamedLabel).
+// name is cut to maxUnlistedMethodLabelBytes, as on every interface but REST
+// (normalizeBodyNamedLabel, cutsUnlistedMethodLabel).
 func (m *SmartRouterMetricsManager) normalizeBodyNamedMethodLabel(spec, method string) string {
 	return m.normalizeBodyNamedLabel(spec, method, true)
 }

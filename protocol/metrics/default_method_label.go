@@ -39,7 +39,10 @@ const (
 	// smartrouter_default_method_overflow_total" (line 184). Nothing else bounds the name a caller
 	// makes up: the gRPC server sets no header limit, so a method can be tens of kilobytes, and a
 	// label value is kept in every series that carries it. A listed name is the spec's and is
-	// never cut. REST and Tendermint RPC keep their own rules (cutsUnlistedMethodLabel).
+	// never cut. REST keeps its path shape (urlMethodShape). A Tendermint URI's unlisted name is
+	// Default-REDACTED on smartrouter_requests_outcome_total (RelayMetrics.MethodWithheld). On the
+	// families that keep main's name it keeps main's shape and is cut like any other
+	// (cutsUnlistedMethodLabel).
 	maxUnlistedMethodLabelBytes = 64
 
 	// defaultMethodIDPlaceholder stands in for a path segment that carries a concrete

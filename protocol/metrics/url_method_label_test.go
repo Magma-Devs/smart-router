@@ -49,11 +49,13 @@ func TestOnlyRESTNamesReplaceSegmentsOf16OrMoreCharacters(t *testing.T) {
 	}
 }
 
-// Tendermint RPC keeps main's rule for every name, whichever way the request named its method: a
+// Tendermint RPC keeps main's shape for every name, whichever way the request named its method: a
 // URI GET's unlisted name ("Default-unlisted_method/x") is the one a JSON-RPC body gives, and a
 // "Default-/" name is a body's too (a batch whose first method is written as a path), so nothing
-// in a Tendermint name says it came by URL. Main's rule there is uncut: Part I line 904 exempts the
-// Tendermint URI from the 64-byte cut, and the URI cannot be told from the body.
+// in a Tendermint name says it came by URL. Its rule is a body-named name's, the 64-byte cut
+// included: Part I line 904 exempts only the Tendermint URI, whose unlisted name
+// smartrouter_requests_outcome_total writes Default-REDACTED before the normaliser
+// (RelayMetrics.MethodWithheld).
 func TestATendermintNameKeepsMainsRule(t *testing.T) {
 	m := newTestMetricsManager(t)
 	// A registration for Tendermint RPC changes nothing: no Tendermint name is read as a path.
@@ -66,7 +68,7 @@ func TestATendermintNameKeepsMainsRule(t *testing.T) {
 		defaultName("/x") + batchMethodSeparator + "status" + batchMethodSeparator + "abci_info",
 		"status" + batchMethodSeparator + defaultName("not_a_method_of_twenty_two"),
 	} {
-		require.Equal(t, m.normalizeBodyNamedLabel("COSMOSHUB", name, false),
+		require.Equal(t, m.normalizeBodyNamedMethodLabel("COSMOSHUB", name),
 			m.normalizeMethodLabelFor("COSMOSHUB", spectypes.APIInterfaceTendermintRPC, name), name)
 	}
 }

@@ -38,12 +38,19 @@ func methodNamedByURL(apiInterface string) bool {
 }
 
 // cutsUnlistedMethodLabel reports whether an unlisted method's label on apiInterface is cut to
-// maxUnlistedMethodLabelBytes. Part I line 904 cuts it everywhere but REST and Tendermint URI. A
-// REST name follows urlMethodShape instead. Tendermint RPC keeps main's rule whole: its URI GET
-// and a JSON-RPC body give a method the same api name, and no label rule may read from the name
-// which one it came by (methodNamedByURL), so the URI's exception covers the interface.
+// maxUnlistedMethodLabelBytes. Part I line 904 cuts it everywhere but REST and Tendermint URI, where
+// it is Default-REDACTED. A REST name follows urlMethodShape instead, so REST is the one interface
+// left out here. Tendermint RPC is cut, whichever form named the method:
+//   - A JSON-RPC body (POST or WebSocket) is the "elsewhere" line 904 cuts.
+//   - A URI GET never reaches here on smartrouter_requests_outcome_total. The router marks a
+//     Tendermint request with no body as named by URL (requestNamedByURL in rpcsmartrouter), and that
+//     family writes such an unlisted name Default-REDACTED (RelayMetrics.MethodWithheld), as Part I
+//     line 687 says of the request counter.
+//   - On the families that keep main's name (smartrouter_customer_requests_total, the per-endpoint
+//     families) a URI name keeps main's shape. It is cut too: the name is the same as a body's
+//     (methodNamedByURL), and main left it as long as the path.
 func cutsUnlistedMethodLabel(apiInterface string) bool {
-	return apiInterface != spectypes.APIInterfaceRest && apiInterface != spectypes.APIInterfaceTendermintRPC
+	return apiInterface != spectypes.APIInterfaceRest
 }
 
 // normalizeMethodLabelFor is the method label of a recorder's name, which every recorder reads with
