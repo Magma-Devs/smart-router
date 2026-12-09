@@ -1,0 +1,122 @@
+package rpcsmartrouter
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+
+	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/utils/rand"
+)
+
+// readPartUpstream answers a batch of reads alone, a split batch's read part, with readPart(ids), ids
+// being the part's request ids as the router sent them, under HTTP 200. It answers every other request,
+// alone or in a batch, with recordedAnswer under the request's own id.
+func readPartUpstream(t *testing.T, readPart func(ids []string) string) string {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		parsed := gjson.ParseBytes(body)
+		w.Header().Set("Content-Type", "application/json")
+		answer := func(request gjson.Result) string {
+			return `{"jsonrpc":"2.0","id":` + request.Get("id").Raw + `,"result":` + recordedAnswer(request.Get("method").String()) + `}`
+		}
+		if !parsed.IsArray() {
+			if parsed.Get("id").Exists() {
+				_, _ = w.Write([]byte(answer(parsed)))
+			}
+			return
+		}
+		var ids, replies []string
+		reads := true
+		for _, request := range parsed.Array() {
+			ids = append(ids, request.Get("id").Raw)
+			replies = append(replies, answer(request))
+			reads = reads && request.Get("method").String() != "eth_sendRawTransaction"
+		}
+		if reads {
+			_, _ = w.Write([]byte(readPart(ids)))
+			return
+		}
+		_, _ = w.Write([]byte("[" + strings.Join(replies, ",") + "]"))
+	}))
+	t.Cleanup(server.Close)
+	return server.URL
+}
+
+// A node's object answers the read whose id it carries, and no other (Part I R-O: "Every element is a
+// node's own element, untouched"). When the node answers a split batch's two reads with one object,
+// under the first read's id, the second read gets the router's object, not a copy of the first's
+// answer under its own id; an object under an id neither read has answers neither (C5). Only an error
+// object under no id, a node's refusal of the whole batch, stands for every read, each under its own
+// id (decision 11 of the PR); a result under no id cannot say which read it answers, and answers none.
+func TestWriteBatchSplit_ANodesObjectAnswersOnlyTheReadWhoseIDItCarries(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	b := batchInterfaces[0]
+	requests := []batchRequest{{id: `"a"`}, {id: `"b"`}, {write: true, id: `"w"`}}
+	noAnswer := func(t *testing.T, object json.RawMessage, id string) {
+		requireCompactReadObject(t, object, id, chainlib.RouterReplyNoProviderAnswer, "No provider answered this request.")
+	}
+	for _, tc := range []struct {
+		name     string
+		readPart func(ids []string) string
+		a, b     func(t *testing.T, object json.RawMessage, id string)
+	}{
+		{
+			"one result under the first read's id",
+			func(ids []string) string { return `{"jsonrpc":"2.0","id":` + ids[0] + `,"result":"0xAAAA"}` },
+			func(t *testing.T, object json.RawMessage, id string) {
+				require.JSONEq(t, `{"jsonrpc":"2.0","id":`+id+`,"result":"0xAAAA"}`, string(object), "the node's answer to a")
+			},
+			noAnswer,
+		},
+		{
+			"one result under an id no read has",
+			func([]string) string { return `{"jsonrpc":"2.0","id":999999,"result":"0xAAAA"}` },
+			noAnswer,
+			noAnswer,
+		},
+		{
+			"one result under id null",
+			func([]string) string { return `{"jsonrpc":"2.0","id":null,"result":"0xAAAA"}` },
+			noAnswer,
+			noAnswer,
+		},
+		{
+			"one error under id null",
+			func([]string) string {
+				return `{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"batch too large"}}`
+			},
+			func(t *testing.T, object json.RawMessage, id string) {
+				require.JSONEq(t, `{"jsonrpc":"2.0","id":`+id+`,"error":{"code":-32600,"message":"batch too large"}}`, string(object),
+					"the node's refusal of the whole batch, under the read's own id")
+			},
+			nil,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			read := startFailedReplyRouter(t, writeIface("jsonrpc batch", b.chainID, b.apiInterface, http.MethodPost, "/", b.body(requests)),
+				readPartUpstream(t, tc.readPart), readPartUpstream(t, tc.readPart))()
+			require.Equal(t, http.StatusOK, read.status, read.body)
+			objects := batchReplyObjects(t, read)
+			require.Len(t, objects, 3, read.body)
+			tc.a(t, objects[0], `"a"`)
+			second := tc.b
+			if second == nil {
+				second = tc.a
+			}
+			second(t, objects[1], `"b"`)
+			require.NotContains(t, string(objects[1]), "0xAAAA", "b never gets the answer the node gave for another id")
+			require.JSONEq(t, `{"jsonrpc":"2.0","id":"w","result":`+recordedAnswer("eth_sendRawTransaction")+`}`, string(objects[2]))
+		})
+	}
+}
