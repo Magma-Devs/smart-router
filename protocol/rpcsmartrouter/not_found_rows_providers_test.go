@@ -22,6 +22,14 @@ const (
 	solanaSlotLongTerm   = `{"jsonrpc":"2.0","error":{"code":-32009,"message":"Slot 397535724 was skipped, or missing in long-term storage"},"id":7}`
 	solanaSlotLedgerJump = `{"jsonrpc":"2.0","error":{"code":-32007,"message":"Slot 397535724 was skipped, or missing due to ledger jump to recent snapshot"},"id":7}`
 	solanaBlock          = `{"jsonrpc":"2.0","result":{"blockHeight":1,"blockTime":1,"blockhash":"x","parentSlot":397535723,"previousBlockhash":"y","transactions":[]},"id":7}`
+
+	// bitcoind's other -5, a not-found no narrower Bitcoin row reads: gettxoutproof's for a transaction
+	// no block holds yet (bitcoind v28.1 src/rpc/txoutproof.cpp:89), under the 500 bitcoind answers a
+	// JSON-RPC 1.0 request with, and inside the 200 it answers a JSON-RPC 2.0 request with.
+	bitcoindGetTxOutProof10   = `{"jsonrpc":"1.0","id":"rf","method":"gettxoutproof","params":[["4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b"]]}`
+	bitcoindGetTxOutProof20   = `{"jsonrpc":"2.0","id":"rf","method":"gettxoutproof","params":[["4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b"]]}`
+	bitcoindTxNotYetInBlock   = `{"result":null,"error":{"code":-5,"message":"Transaction not yet in block"},"id":"rf"}`
+	bitcoindTxNotYetInBlockV2 = `{"jsonrpc":"2.0","error":{"code":-5,"message":"Transaction not yet in block"},"id":"rf"}`
 )
 
 // Ticket test 1: every provider answers Solana's -32009, a not-found row. Exactly two providers are
@@ -88,18 +96,13 @@ func TestNotFoundRow_SolanaLedgerJumpStillAsksEveryProvider(t *testing.T) {
 // went to every provider and reached the client with no node-error header.
 func TestNotFoundRow_BitcoindOtherMinus5IsOneInsideA500Too(t *testing.T) {
 	rand.InitRandomSeed()
-	const (
-		getBlockFilter10 = `{"jsonrpc":"1.0","id":"rf","method":"getblockfilter","params":["000000000000000000000000000000000000000000000000000000000000beef","nobasic"]}`
-		getBlockFilter20 = `{"jsonrpc":"2.0","id":"rf","method":"getblockfilter","params":["000000000000000000000000000000000000000000000000000000000000beef","nobasic"]}`
-		unknownFilter20  = `{"jsonrpc":"2.0","error":{"code":-5,"message":"Unknown filtertype"},"id":"rf"}`
-	)
 	for _, tc := range []struct {
 		name    string
 		request string
 		reply   upstreamReply
 	}{
-		{"JSON-RPC 1.0, inside a 500", getBlockFilter10, upstreamReply{http.StatusInternalServerError, bitcoindUnknownFilterType}},
-		{"JSON-RPC 2.0, inside a 200", getBlockFilter20, upstreamReply{http.StatusOK, unknownFilter20}},
+		{"JSON-RPC 1.0, inside a 500", bitcoindGetTxOutProof10, upstreamReply{http.StatusInternalServerError, bitcoindTxNotYetInBlock}},
+		{"JSON-RPC 2.0, inside a 200", bitcoindGetTxOutProof20, upstreamReply{http.StatusOK, bitcoindTxNotYetInBlockV2}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			benchAfter(t, 1) // one strike would disable an endpoint
@@ -124,7 +127,7 @@ func TestNotFoundRow_BitcoindOtherMinus5IsOneInsideA500Too(t *testing.T) {
 			require.Equal(t, int64(2), hits.Load(), "one more provider is asked, not a third")
 			require.Equal(t, tc.reply.status, read.status, "the client gets the node's status")
 			require.Equal(t, int64(-5), gjson.Get(read.body, "error.code").Int(), "and its reply: %s", read.body)
-			require.Equal(t, "Unknown filtertype", gjson.Get(read.body, "error.message").String())
+			require.Equal(t, "Transaction not yet in block", gjson.Get(read.body, "error.message").String())
 			require.Equal(t, "true", read.nodeError, "a forwarded not-found row carries the node-error header")
 		})
 	}

@@ -50,16 +50,16 @@ func TestNotFoundAnswerInStatusError_ReadsTheBodysCode(t *testing.T) {
 		chainMessage chainlib.ChainMessage
 		read         bool
 	}{
-		{"bitcoind's other -5 inside a 500", senderErr(500, bitcoindUnknownFilterType), relaycore.Stateless, single, true},
+		{"bitcoind's other -5 inside a 500", senderErr(500, bitcoindTxNotYetInBlock), relaycore.Stateless, single, true},
 		{"bitcoind's transaction not found inside a 500", senderErr(500, bitcoindTxNotFound), relaycore.Stateless, single, true},
-		{"a not-found row inside a 503", senderErr(503, bitcoindUnknownFilterType), relaycore.Stateless, single, true},
+		{"a not-found row inside a 503", senderErr(503, bitcoindTxNotYetInBlock), relaycore.Stateless, single, true},
 
 		{"a not-found row's verdict under a gateway's page", common.NewRouterErrorWrapping(common.RouterErrorChainBitcoinInvalidAddressOrKey,
 			statusErr(500, "<html><body>500 Internal Server Error</body></html>")), relaycore.Stateless, single, false},
 		{"bitcoind's -8, a C3 that is not a not-found row", senderErr(500, bitcoindInvalidParameter), relaycore.Stateless, single, false},
 		{"bitcoind's -5 without txindex, a node that does not hold the data", senderErr(500, bitcoindNoTxIndex), relaycore.Stateless, single, false},
-		{"a not-found row inside a batch's 500", senderErr(500, bitcoindUnknownFilterType), relaycore.Stateless, batch, false},
-		{"a not-found row under cross-validation", senderErr(500, bitcoindUnknownFilterType), relaycore.CrossValidation, single, false},
+		{"a not-found row inside a batch's 500", senderErr(500, bitcoindTxNotYetInBlock), relaycore.Stateless, batch, false},
+		{"a not-found row under cross-validation", senderErr(500, bitcoindTxNotYetInBlock), relaycore.CrossValidation, single, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := notFoundAnswerInStatusError(tc.err, btc, tc.selection, tc.chainMessage)
