@@ -51,7 +51,7 @@ const (
 // startETHBatchRouter serves an ETH1 JSON-RPC listener over the given upstreams through the real
 // parser, session manager, state machine, sender and cache write, writing into cache. It returns the
 // listener's address.
-func startETHBatchRouter(t *testing.T, ctx context.Context, upstreams []string, cache performance.CacheBackend) string {
+func startETHBatchRouter(t *testing.T, ctx context.Context, upstreams []string, cache performance.CacheBackend, configure ...func(*RPCSmartRouterServer)) string {
 	t.Helper()
 	providers := map[uint64]*routersession.ConsumerSessionsWithProvider{}
 	for i, url := range upstreams {
@@ -78,6 +78,9 @@ func startETHBatchRouter(t *testing.T, ctx context.Context, upstreams []string, 
 		cache:                      cache,
 		chainState:                 withTip,
 		smartRouterEndpointMetrics: metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{}),
+	}
+	for _, apply := range configure {
+		apply(server)
 	}
 	listener := chainlib.NewJrpcChainListener(ctx, rpcEndpoint, server, nil, logs, nil, nil)
 	listenerDone := make(chan struct{})
@@ -148,6 +151,92 @@ func TestJSONRPCListener_ABatchWithAFailedElementIsFlaggedAndNotCached(t *testin
 			require.Never(t, func() bool { return len(backend.recorded()) > 0 }, capTestNoWriteWindow, 20*time.Millisecond,
 				"a batch with a failed element must not reach the cache")
 		})
+	}
+}
+
+// storedBatchCache is a cache tier that already holds a batch reply under every key, as a router from
+// before MAG-5061 wrote a mixed batch: no node-error label, since the batch was not a node error. It
+// serves as the primary (CacheBackend) or the secondary (CacheReader) and counts the lookups.
+type storedBatchCache struct {
+	gets atomic.Int32
+	data string
+}
+
+func (c *storedBatchCache) CacheActive() bool { return true }
+
+// GetEntry returns a fresh entry on every call, because the lookup rewrites the reply it gets.
+func (c *storedBatchCache) GetEntry(context.Context, *pairingtypes.RelayCacheGet) (*pairingtypes.CacheRelayReply, error) {
+	c.gets.Add(1)
+	return &pairingtypes.CacheRelayReply{Reply: &pairingtypes.RelayReply{Data: []byte(c.data)}, StatusCode: http.StatusOK}, nil
+}
+
+func (c *storedBatchCache) SetEntry(context.Context, *pairingtypes.RelayCacheSet) error { return nil }
+func (c *storedBatchCache) Flush(context.Context) error                                 { return nil }
+func (c *storedBatchCache) Close() error                                                { return nil }
+
+// The read half of MAG-5061 item 3 (Part I R-O: "cached only if every element is a non-null C1"). This
+// router never writes a batch with a failed element, but a tier can still hold one: written by a router
+// from before the rule, or by another zone's writer. Such an entry is passed over as a miss on either
+// tier, so the request reaches a node; served, it would go out without the node-error header and, from
+// the secondary, be backfilled into the primary. A clean stored batch is still served from the cache,
+// which shows the harness reaches the read.
+func TestJSONRPCListener_ACachedBatchWithAFailedElementIsNotServed(t *testing.T) {
+	rand.InitRandomSeed()
+	mixed := "[" + fmt.Sprintf(answeredElement, 1, 5) + "," + internalErrorElement + "," + fmt.Sprintf(answeredElement, 3, 7) + "]"
+	clean := "[" + fmt.Sprintf(answeredElement, 1, 5) + "," + fmt.Sprintf(answeredElement, 2, 6) + "," + fmt.Sprintf(answeredElement, 3, 7) + "]"
+	fresh := "[" + fmt.Sprintf(answeredElement, 1, 8) + "," + fmt.Sprintf(answeredElement, 2, 9) + "," + fmt.Sprintf(answeredElement, 3, 10) + "]"
+	for _, tier := range []string{common.CacheTierPrimary, common.CacheTierSecondary} {
+		for _, tc := range []struct {
+			name       string
+			stored     string
+			wantServed bool
+		}{
+			{"a stored batch with a failed element", mixed, false},
+			{"a stored clean batch", clean, true},
+		} {
+			t.Run(tier+"/"+tc.name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				var calls atomic.Int32
+				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.Copy(io.Discard, r.Body)
+					calls.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(fresh))
+				}))
+				t.Cleanup(upstream.Close)
+
+				stored := &storedBatchCache{data: tc.stored}
+				// The primary records every write, so a backfill of the secondary's entry shows.
+				primary := &recordingCacheBackend{}
+				var address string
+				if tier == common.CacheTierPrimary {
+					address = startETHBatchRouter(t, ctx, []string{upstream.URL}, stored)
+				} else {
+					address = startETHBatchRouter(t, ctx, []string{upstream.URL}, primary, func(server *RPCSmartRouterServer) {
+						server.secondaryCache = stored
+						server.secondaryCacheTimeout = time.Second
+					})
+				}
+
+				response, body := postToRouter(t, ctx, address, threeBalances())
+				require.Equal(t, http.StatusOK, response.StatusCode, string(body))
+				require.Equal(t, int32(1), stored.gets.Load(), "the tier is asked")
+				if tc.wantServed {
+					require.JSONEq(t, tc.stored, string(body), "a clean stored batch is served from the cache")
+					require.Equal(t, int32(0), calls.Load())
+					return
+				}
+				require.Equal(t, int32(1), calls.Load(), "the entry is passed over and a node is asked")
+				require.JSONEq(t, fresh, string(body), "the node's answer is served, not the stored failed element")
+				require.Empty(t, response.Header.Get(common.IDENTIFIED_NODE_ERROR_HEADER))
+				for _, set := range primary.recorded() {
+					require.NotNil(t, set.Response)
+					require.NotContains(t, string(set.Response.Data), "internal error", "the stored batch is never backfilled into the primary")
+				}
+			})
+		}
 	}
 }
 

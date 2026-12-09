@@ -3132,16 +3132,16 @@ func (rpcss *RPCSmartRouterServer) classifyCachedNodeError(protocolMessage chain
 // by a fleet mid-rollout can hold one (MAG-3597). The request then proceeds as on a
 // miss: to the secondary tier if there is one, and to a provider, whose answer replaces
 // the entry through the ordinary write.
-func primaryLookupVerdict(cacheError error, cacheReply *pairingtypes.CacheRelayReply, apiInterface string) (hit bool, unusable bool, outcome string) {
+func primaryLookupVerdict(cacheError error, cacheReply *pairingtypes.CacheRelayReply, apiInterface string, chainMessage chainlib.ChainMessage) (hit bool, unusable bool, outcome string) {
 	hit = cacheError == nil && cacheReply != nil && cacheReply.GetReply() != nil
 	if hit && !usableCachedReply(apiInterface, cacheReply.GetReply().Data) {
 		hit, unusable = false, true
 	}
-	// An entry that answers with nothing, written by a router from before MAG-5249 or by another
-	// writer, is no hit either: it is passed over as a miss, so the request goes to a node, whose
-	// answer then takes the entry's place. A miss, not an error, because the entry is a well-formed
-	// reply that this router simply does not serve.
-	if hit && emptyResultReason(apiInterface, cacheReply.GetReply().Data) != "" {
+	// An entry this router would not have written, by a router from before MAG-5249 or MAG-5061 or by
+	// another writer, is no hit either: it is passed over as a miss (cachedEntryPassOverReason), so the
+	// request goes to a node, whose answer then takes the entry's place. A miss, not an error, because
+	// the entry is a well-formed reply that this router simply does not serve from the cache.
+	if hit && cachedEntryPassOverReason(chainMessage, apiInterface, cacheReply.GetReply().Data, cacheReply.GetStatusCode()) != "" {
 		hit = false
 	}
 	outcome = metrics.ClassifyCacheLookupOutcome(cacheError, hit)
@@ -3149,6 +3149,32 @@ func primaryLookupVerdict(cacheError error, cacheReply *pairingtypes.CacheRelayR
 		outcome = metrics.CacheOutcomeError
 	}
 	return hit, unusable, outcome
+}
+
+// cachedEntryPassOverReason names why a cache entry of either tier is passed over as a miss though its
+// bytes are a reply this router could serve, or returns "". Both are replies this router never writes
+// (tryCacheWriteResolved), so a hit on one must come from a router before the rule or from another
+// writer, and serving it would replay what the rule keeps out of the cache:
+//   - a JSON-RPC or Tendermint RPC result of null or [] (emptyResultReason, MAG-5249);
+//   - a batch with an element its chain's rule reads as failed beside an answer, which the router
+//     serves but never caches (MAG-5061 item 3; Part I R-O, "cached only if every element is a
+//     non-null C1"). The entry would otherwise be served without the node-error header and, from
+//     the secondary tier, backfilled into the primary. A batch that is a node error by its contents
+//     keeps being served as the cached node error it is (classifyCachedEntry).
+//
+// chainMessage is the request the entry answers; a message that is not a batch is not read again.
+// recordedStatus is the status the entry's writer recorded, zero read as 200.
+func cachedEntryPassOverReason(chainMessage chainlib.ChainMessage, apiInterface string, data []byte, recordedStatus int) string {
+	if why := emptyResultReason(apiInterface, data); why != "" {
+		return why
+	}
+	if recordedStatus == 0 {
+		recordedStatus = http.StatusOK
+	}
+	if hasError, _, hasFailedElement, isBatch := chainlib.CheckBatchResponse(chainMessage, data, recordedStatus); isBatch && !hasError && hasFailedElement {
+		return "a batch element failed beside an answer"
+	}
+	return ""
 }
 
 // cachedRelayResult is the relay result a cache hit of either tier is served as.
@@ -6745,7 +6771,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 							latencyMs := float64(time.Since(cacheStart).Milliseconds())
 							// A hit whose bytes are not a reply is no hit (MAG-3597): recorded as an
 							// error, and the request proceeds as on a miss.
-							cacheHit, unusable, outcome := primaryLookupVerdict(cacheError, cacheReply, apiInterface)
+							cacheHit, unusable, outcome := primaryLookupVerdict(cacheError, cacheReply, apiInterface, protocolMessage)
 							tracing.RecordCacheResult(ctx, cacheSpan, metrics.CacheTierPrimary, outcome, cacheHit, latencyMs)
 							return latencyMs, outcome, unusable, cacheHit
 						}()
@@ -6786,11 +6812,11 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 						}
 						rpcss.smartRouterEndpointMetrics.RecordCacheResult(chainId, apiInterface, protocolMessage.GetApi().GetName(), metrics.CacheTierPrimary, primaryOutcome, cacheLatencyMs)
 						if cacheError == nil && reply != nil && !unusable && !cacheHit {
-							// The entry answers with nothing (primaryLookupVerdict): recorded as a miss,
-							// and the request proceeds to a node (MAG-5249).
-							utils.FormatDebug("cache hit passed over: the entry answers with nothing",
+							// The entry is one this router never writes (primaryLookupVerdict): recorded
+							// as a miss, and the request proceeds to a node (MAG-5249, MAG-5061).
+							utils.FormatDebug("cache hit passed over: the router does not serve the entry from the cache",
 								utils.LogAttr("GUID", ctx),
-								utils.LogAttr("why", emptyResultReason(apiInterface, reply.Data)),
+								utils.LogAttr("why", cachedEntryPassOverReason(protocolMessage, apiInterface, reply.Data, cacheReply.GetStatusCode())),
 							)
 						}
 						// handle cache reply: primaryOutcome is a hit exactly on this branch

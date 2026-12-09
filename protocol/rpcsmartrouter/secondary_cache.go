@@ -153,15 +153,19 @@ func (rpcss *RPCSmartRouterServer) trySecondaryCacheLookup(
 		unusable = true
 	}
 
-	// An entry that answers with nothing (a null or [] result, MAG-5249) is passed over as a miss:
-	// a foreign tier may hold one from a writer that keeps such replies, and this router serves
-	// none. The request proceeds to a node, whose answer is backfilled in the entry's place.
-	if hit && emptyResultReason(apiInterface, copyReply.Data) != "" {
-		utils.FormatDebug("secondary cache hit passed over: the entry answers with nothing",
-			utils.LogAttr("GUID", ctx),
-			utils.LogAttr("why", emptyResultReason(apiInterface, copyReply.Data)),
-		)
-		hit = false
+	// An entry this router never writes (cachedEntryPassOverReason: a null or [] result, MAG-5249,
+	// or a batch with a failed element beside an answer, MAG-5061) is passed over as a miss: a
+	// foreign tier may hold one from a writer that keeps such replies, and this router serves none
+	// from the cache, nor backfills one into the primary. The request proceeds to a node, whose
+	// answer is backfilled in the entry's place when it may be.
+	if hit {
+		if why := cachedEntryPassOverReason(protocolMessage, apiInterface, copyReply.Data, cacheReply.GetStatusCode()); why != "" {
+			utils.FormatDebug("secondary cache hit passed over: the router does not serve the entry from the cache",
+				utils.LogAttr("GUID", ctx),
+				utils.LogAttr("why", why),
+			)
+			hit = false
+		}
 	}
 
 	outcome := metrics.ClassifyCacheLookupOutcome(cacheError, hit)
