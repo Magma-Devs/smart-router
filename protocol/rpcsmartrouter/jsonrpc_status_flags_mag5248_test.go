@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
+	specutils "github.com/magma-Devs/smart-router/utils/keeper"
 )
 
 // replyFlags are the policy flags a classification leaves on a relay result.
@@ -37,6 +38,16 @@ func verdictFlags(verdict *common.RouterError) replyFlags {
 // node-capability flag to it, so a 400, 409 or 422 whose body a row reads as the node's fault was the
 // node's capability and its fault at once.
 func TestClassifyJSONRPCNodeError_TheStatusAddsNoFlagToABodyARowReads_MAG5248(t *testing.T) {
+	// The router reads a chain's family from the catalog it loaded, as it does in production. Without
+	// it a chain that imports its family's root, as COSMOSHUB does, has none when this test runs alone.
+	catalog, err := specutils.GetAllSpecsFromLocalDir("../../specs/")
+	require.NoError(t, err)
+	common.RegisterChainFamilies(catalog)
+	families := map[string]common.ChainFamily{"ETH1": common.ChainFamilyEVM, "COSMOSHUB": common.ChainFamilyCosmosSDK, "SOLANA": common.ChainFamilySolana}
+	for chainID, family := range families {
+		require.Equal(t, family, common.ChainScopeOf(chainID).Family, "setup: %s's family", chainID)
+	}
+
 	type body struct {
 		code    int
 		message string
