@@ -1,6 +1,7 @@
 package rpcsmartrouter
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -246,4 +247,85 @@ func TestUpstreamID_ACachedReadComesBackUnderTheNextCallersID(t *testing.T) {
 		require.Equal(t, `{"jsonrpc":"2.0","id":987654321987654321987,"result":"0x10"}`, string(repeat.Reply.Data), "the next caller's own id, byte for byte")
 		return true
 	}, 3*time.Second, 50*time.Millisecond, "the repeat is served from the cache")
+}
+
+// encodingJSONEchoUpstream answers each request under the id Go's encoding/json reads from it, as a
+// go-ethereum node does: a member name is matched case-insensitively and the last match wins, so
+// {"id":1,"ID":2} and {"id":1,"id":2} are both read as id 2. bodies records each body it got.
+func encodingJSONEchoUpstream(t *testing.T, bodies *[]string, mu *sync.Mutex) func(http.ResponseWriter, *http.Request) {
+	t.Helper()
+	type gethRequest struct {
+		ID     json.RawMessage `json:"id,omitempty"`
+		Method string          `json:"method"`
+	}
+	reply := func(request gethRequest) string {
+		return `{"jsonrpc":"2.0","id":` + string(request.ID) + `,"result":` + recordedAnswer(request.Method) + `}`
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		*bodies = append(*bodies, string(body))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set(keepIDsHeader, "true")
+		var batch []gethRequest
+		if json.Unmarshal(body, &batch) == nil {
+			replies := make([]string, len(batch))
+			for i, request := range batch {
+				replies[i] = reply(request)
+			}
+			_, _ = w.Write([]byte("[" + joinStrings(replies, ",") + "]"))
+			return
+		}
+		var single gethRequest
+		_ = json.Unmarshal(body, &single)
+		_, _ = w.Write([]byte(reply(single)))
+	}
+}
+
+// MAG-5279 item 2: a request that holds more than one member a node may read as its id, a second "id"
+// or one that differs only in case ("ID", "Id"), goes as the caller sent it: the router cannot tell
+// which of them a node reads (Go's encoding/json, which go-ethereum uses, takes the last, matched
+// case-insensitively), so it assigns none and does not pair the reply, as before this change: Part I's
+// id check is for an id the router assigned. A batch with one such request goes whole as sent. The node's
+// answer reaches the client and the provider is not at fault.
+func TestUpstreamID_ARequestWithAnAmbiguousIDGoesAsTheCallerSentIt(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	eth := ethJsonRPCParser(t)
+	cases := []struct {
+		name, body, want string
+	}{
+		{
+			"a case variant of id",
+			`{"jsonrpc":"2.0","id":1,"ID":2,"method":"eth_chainId","params":[]}`,
+			`{"jsonrpc":"2.0","id":2,"result":"0x1"}`,
+		},
+		{
+			"id twice",
+			`{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[],"id":2}`,
+			`{"jsonrpc":"2.0","id":2,"result":"0x1"}`,
+		},
+		{
+			"a batch with one such request",
+			`[{"jsonrpc":"2.0","id":"a","Id":"z","method":"eth_chainId","params":[]},{"jsonrpc":"2.0","id":"b","method":"eth_chainId","params":[]}]`,
+			`[{"jsonrpc":"2.0","id":"z","result":"0x1"},{"jsonrpc":"2.0","id":"b","result":"0x1"}]`,
+		},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var bodies []string
+			var mu sync.Mutex
+			server := newRelayEndServer(t, "ETH1", spectypes.APIInterfaceJsonRPC, eth,
+				relayEndNode{"geth", encodingJSONEchoUpstream(t, &bodies, &mu)})
+			result, err := sendRelayEnd(t, server, uint64(7520+i), relayEndShortWait, "", tc.body)
+			require.NoError(t, err, "the node's answer is not read as a reply under another id")
+			require.JSONEq(t, tc.want, string(result.Reply.Data))
+			require.Equal(t, "geth", result.ProviderInfo.ProviderAddress)
+			mu.Lock()
+			defer mu.Unlock()
+			require.Equal(t, []string{tc.body}, bodies, "the request goes as the caller sent it, asked once")
+		})
+	}
 }

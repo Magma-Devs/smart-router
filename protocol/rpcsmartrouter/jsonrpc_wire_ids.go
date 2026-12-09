@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync/atomic"
 
 	"github.com/tidwall/gjson"
@@ -22,6 +23,12 @@ import (
 // Only the id members change. Every other byte of the request and of the reply goes as it came, and
 // a request with no id, a notification, gets none: an id would turn it into a request the node
 // answers.
+//
+// A request whose id a node may read differently from the router (ambiguousID: a second "id", or a
+// member named "ID" or "Id") gets no router id, and neither does any other request of its batch: the
+// body goes as the caller sent it and the reply is not paired, as before router ids. Part I's id check
+// (C5: a reply whose id differs from the id the router assigned) is for an id the router assigned; a
+// request it sends with none is not checked, as a Tendermint URI request is not.
 
 // maxWireID keeps the router's ids inside a 32-bit signed integer, the narrowest id type a JSON-RPC
 // server is known to parse ids into.
@@ -102,6 +109,28 @@ func objectID(obj gjson.Result) (value gjson.Result, start, end int, found bool)
 	return value, start, end, found
 }
 
+// ambiguousID reports whether obj, a JSON object, holds a member a node may read as its id other than
+// one "id": a second "id", or a name that differs from it only in case ("ID", "Id"), with or without
+// an "id" beside it. Go's encoding/json, which go-ethereum uses, matches a member name to the id case-
+// insensitively and keeps the last match, so such a node can answer under a value the router never
+// replaced, and a reply under the caller's own value would read as the provider's fault.
+func ambiguousID(obj gjson.Result) bool {
+	if !obj.IsObject() {
+		return false
+	}
+	idLike, exact := 0, 0
+	obj.ForEach(func(key, _ gjson.Result) bool {
+		if strings.EqualFold(key.Str, "id") {
+			idLike++
+			if key.Str == "id" {
+				exact++
+			}
+		}
+		return true
+	})
+	return idLike > 1 || idLike != exact
+}
+
 // arrayMembers is a JSON array's members with their offsets in the whole body (gjson's Array does not
 // keep them).
 func arrayMembers(array gjson.Result) []gjson.Result {
@@ -125,11 +154,15 @@ func trimmedJSON(body []byte) (trimmed []byte, offset int) {
 
 // withWireIDs is body, a JSON-RPC request or batch, with each request's id replaced by one the router
 // assigns. A body that is neither an object nor an array, such as an empty one, goes as it is and
-// restoreCallerIDs leaves its reply alone.
+// restoreCallerIDs leaves its reply alone. So does a request whose id a node may read differently
+// from the router (ambiguousID), and a batch that holds one.
 func withWireIDs(body []byte) *wireRequest {
 	trimmed, offset := trimmedJSON(body)
 	parsed := gjson.ParseBytes(trimmed)
 	request := &wireRequest{body: body}
+	if holdsAmbiguousID(parsed) {
+		return request
+	}
 	var splices []splice
 	switch {
 	case parsed.IsObject():
@@ -162,6 +195,20 @@ func withWireIDs(body []byte) *wireRequest {
 	}
 	request.body = applySplices(body, splices)
 	return request
+}
+
+// holdsAmbiguousID reports whether parsed, a request or a batch, holds a request with an ambiguous id
+// (ambiguousID).
+func holdsAmbiguousID(parsed gjson.Result) bool {
+	if parsed.IsArray() {
+		for _, member := range arrayMembers(parsed) {
+			if ambiguousID(member) {
+				return true
+			}
+		}
+		return false
+	}
+	return ambiguousID(parsed)
 }
 
 // namesWireID reports whether a reply's id is the router's id wire: the same number, or that number

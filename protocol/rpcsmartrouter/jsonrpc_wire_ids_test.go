@@ -161,3 +161,32 @@ func TestRestoreCallerIDs_AReplyThatDoesNotPairIsAMismatch(t *testing.T) {
 		})
 	}
 }
+
+// A request whose id a node may read differently from the router (a second "id", or a member whose
+// name differs from "id" only in case) gets no router id, and neither does the rest of its batch: the
+// body goes as the caller sent it, and its reply is not paired.
+func TestWithWireIDs_AnAmbiguousIDLeavesTheRequestAsSent(t *testing.T) {
+	for _, body := range []string{
+		`{"jsonrpc":"2.0","id":1,"ID":2,"method":"eth_chainId"}`,
+		`{"jsonrpc":"2.0","id":1,"method":"eth_chainId","id":2}`,
+		`{"jsonrpc":"2.0","Id":5,"method":"eth_chainId"}`,
+		`[{"jsonrpc":"2.0","id":1,"method":"a"},{"jsonrpc":"2.0","iD":2,"method":"b"}]`,
+		`[{"jsonrpc":"2.0","id":1,"method":"a"},{"jsonrpc":"2.0","method":"b","ID":3}]`,
+	} {
+		t.Run(body, func(t *testing.T) {
+			request := withWireIDs([]byte(body))
+			require.Equal(t, body, string(request.body), "the request goes as the caller sent it")
+			require.Zero(t, request.ids)
+			reply := []byte(`[{"jsonrpc":"2.0","id":99,"result":"0x1"}]`)
+			restored, err := request.restoreCallerIDs(reply, true)
+			require.NoError(t, err, "its reply is not paired")
+			require.Equal(t, string(reply), string(restored))
+		})
+	}
+	t.Run("an escaped id is the id", func(t *testing.T) {
+		body := []byte(`{"jsonrpc":"2.0","\u0069d":"c","method":"eth_chainId"}`)
+		request := withWireIDs(body)
+		require.Equal(t, 1, request.ids, "a name that unescapes to id is the one id: %s", request.body)
+		require.NotContains(t, string(request.body), `"c"`, "and it is replaced")
+	})
+}
