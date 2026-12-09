@@ -2352,6 +2352,11 @@
               "always": false
             },
             {
+              "name": "part",
+              "type": "string",
+              "always": false
+            },
+            {
               "name": "latency_ms",
               "type": "number",
               "always": false
