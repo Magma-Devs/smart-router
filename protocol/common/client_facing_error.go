@@ -41,6 +41,10 @@ var noAnswerFailures = map[uint32]noAnswerFailure{
 	RouterErrorNetworkUnreachable.Code: {},
 	// A gRPC call the router's own client could not deliver (MAG-4355).
 	RouterErrorProviderUnavailable.Code: {},
+	// A REST redirect the router does not follow (MAG-5254, routersession.ErrRedirectNotFollowed): a
+	// read's off the configured url's own site, a write's other than its own site's 307 or 308. The url
+	// answered, with nothing the client may have.
+	RouterErrorNodeURLRefused.Code: {},
 }
 
 // NoAnswerFailure reports whether the registry code means that no upstream answered, and whether
