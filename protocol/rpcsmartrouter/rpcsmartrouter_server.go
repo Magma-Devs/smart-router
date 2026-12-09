@@ -1811,6 +1811,13 @@ func unclearWriteOutcomeFor(protocolMessage chainlib.ProtocolMessage, relayProce
 		if requestNeverSent(protocolError.Err) {
 			continue
 		}
+		// A redirect the REST sender did not follow (MAG-5254: a same-site 301, 302 or 303, or any
+		// redirect off the url's own site): the node received the write and answered with a redirect,
+		// which says nothing about whether it ran the transaction first. The copy may have run.
+		if errors.Is(protocolError.Err, routersession.ErrRedirectNotFollowed) {
+			cutOffMidDelivery = true
+			cutOffs.mayHaveRun++
+		}
 		var httpErr *routersession.HTTPStatusError
 		isStatus := errors.As(protocolError.Err, &httpErr)
 		if isStatus {
@@ -7278,11 +7285,11 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		}
 
 		// Apply health tracking based on error classification. A redirect the REST sender did not
-		// follow counts against the provider only once another provider answered the same request
-		// (readFaultHolder, MAG-5254); every other failure counts at once.
+		// follow on a read counts against the provider only once another provider answered the same
+		// request (readFaultHolder, MAG-5254); a write's counts at once, as every other failure does.
 		if shouldMarkUnhealthy && targetEndpoint != nil {
 			strike := func() { targetEndpoint.MarkUnhealthy(endpointDisableReasonFor(classified)) }
-			if routerHealthCheck || !errors.Is(err, routersession.ErrRedirectNotFollowed) || !readFaultHolderOf(ctx).hold(strike) {
+			if routerHealthCheck || !restReadRedirectNotFollowed(chainMessage, err) || !readFaultHolderOf(ctx).hold(strike) {
 				strike()
 			}
 		}

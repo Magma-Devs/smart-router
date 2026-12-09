@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -269,7 +270,10 @@ func TestRESTRead_ProviderRepliesReadByTheChaptersOrder_MAG5254(t *testing.T) {
 		// same method and body, and the server that answered it did not take it, so each copy reaches
 		// the target once. A 301, 302 or 303 would turn it into a GET without its body, and a redirect
 		// off the url's own site would send the signed transaction somewhere the operator did not
-		// configure: neither is followed, and no 3xx reaches the client.
+		// configure: neither is followed, and no 3xx reaches the client. The node received the write
+		// and answered with a redirect, which does not say whether it ran the transaction first, so
+		// such a copy may have run: the client gets the router's unclear-write reply, never "no
+		// answer" (Avi, 2026-12-09), and each copy's strike counts at once, not held as a read's is.
 		write := rest
 		write.method, write.path, write.body = http.MethodPost, "/cosmos/tx/v1beta1/txs", `{"tx_bytes":"CpIBCo8B","mode":"BROADCAST_MODE_SYNC"}`
 		for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
@@ -299,17 +303,21 @@ func TestRESTRead_ProviderRepliesReadByTheChaptersOrder_MAG5254(t *testing.T) {
 			{"a write's 303 to the url's own host", onSite, http.StatusSeeOther},
 			{"a write's 307 to another site", offSite, http.StatusTemporaryRedirect},
 		} {
-			t.Run(tc.name+" is followed nowhere and is no answer", func(t *testing.T) {
+			t.Run(tc.name+" is followed nowhere and may have run", func(t *testing.T) {
 				reset()
 				var arrivals atomic.Int32
-				read := startFailedReplyRouter(t, write, redirecting(tc.to, tc.status, &arrivals), redirecting(tc.to, tc.status, &arrivals))()
+				send, endpoints := startFailedReplyRouterWithEndpoints(t, write, redirecting(tc.to, tc.status, &arrivals), redirecting(tc.to, tc.status, &arrivals))
+				read := send()
 				require.Zero(t, targetHits.Load(), "the place a write's redirect points to is never asked")
 				require.EqualValues(t, 2, arrivals.Load(), "the write goes to every provider once")
 				require.False(t, read.status >= 300 && read.status < 400, "no 3xx reaches the client, got %d", read.status)
 				require.Empty(t, read.header.Get("Location"))
-				require.Equal(t, http.StatusBadGateway, read.status, read.body)
-				require.Equal(t, "no answer from upstream: the url answered with a redirect, which the router does not follow",
-					routerErrorMessage(t, write, read.body))
+				require.Equal(t, http.StatusInternalServerError, read.status, read.body)
+				require.Contains(t, read.body, "transaction status unclear", "the copy may have run: the router's unclear-write reply")
+				require.Contains(t, read.body, "verify on-chain before resubmitting")
+				require.NotContains(t, read.body, "no answer from upstream")
+				require.Eventually(t, func() bool { return slices.Equal(blamed(endpoints), []uint64{1, 1}) }, 5*time.Second, 10*time.Millisecond,
+					"each provider that redirected the write is struck at once, got %v", blamed(endpoints))
 			})
 		}
 	})

@@ -2,11 +2,13 @@ package rpcsmartrouter
 
 import (
 	"context"
+	"errors"
 	"sync"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 )
 
 // readFaultHolder holds, for one client request, the endpoint strikes of the read faults its attempts
@@ -79,9 +81,21 @@ func readFaultHolderOf(ctx context.Context) *readFaultHolder {
 // heldReadFault reports whether a node error result is a read fault a readFaultHolder holds: a GraphQL
 // read's fault from an errors document, or a REST read's 2xx that is not the node's answer
 // (rpcInterfaceMessages.RestMessage.IsNotTheNodesAnswer, MAG-5254). A redirect the REST sender did not
-// follow is held on the relay's error path instead.
+// follow on a read is held on the relay's error path instead (restReadRedirectNotFollowed).
 func heldReadFault(chainMessage chainlib.ChainMessage, result *common.RelayResult) bool {
 	return readFaultInErrorsDocument(chainMessage, result) || restReadNotTheNodesAnswer(chainMessage, result)
+}
+
+// restReadRedirectNotFollowed reports whether err ends a REST read's attempt on a redirect the sender
+// did not follow (routersession.ErrRedirectNotFollowed, MAG-5254): a read fault the holder holds. A
+// write's or a broadcast's redirect is not held: the node received the transaction, so the copy may
+// have run (unclearWriteOutcomeFor) and the strike counts at once.
+func restReadRedirectNotFollowed(chainMessage chainlib.ChainMessage, err error) bool {
+	if chainMessage == nil || !errors.Is(err, routersession.ErrRedirectNotFollowed) {
+		return false
+	}
+	restMessage, ok := chainMessage.GetRPCMessage().(*rpcInterfaceMessages.RestMessage)
+	return ok && restMessage.IsRead()
 }
 
 // restReadNotTheNodesAnswer reports whether result is a REST read's 2xx that is not the node's answer.

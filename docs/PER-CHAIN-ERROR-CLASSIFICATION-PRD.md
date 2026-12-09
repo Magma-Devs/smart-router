@@ -406,8 +406,10 @@ again with its method and body. A write or a broadcast follows its own site's 30
 2026-12-08): Go sends it again unchanged, and the server that answered it did not take the
 request, so the transaction is delivered once. A redirect anywhere else, a 301, 302 or 303 on a
 write or on a read of another method, is no answer: `NODE_URL_REFUSED` (`C5`).
-Its endpoint strike counts only once another provider answered the same request, while the
-provider's score takes the failure at once; when none answers, the client gets the router's own 502 and nothing of the redirect. The REST endpoint poller
+On a read, its endpoint strike counts only once another provider answered the same request, while the
+provider's score takes the failure at once; when none answers, the client gets the router's own 502 and nothing of the redirect.
+On a write or a broadcast the node received the transaction, so the copy may have run: the client
+gets the router's unclear-write reply, and the strike counts at once (Avi, 2026-12-09). The REST endpoint poller
 and a url's REST checks (boot verification, the spec re-verifier, `smart-router health`,
 `smart-router test`) follow the same rule.
 The cache tiers classify a cached reply through the same record (`classifyCachedEntry`); what they
