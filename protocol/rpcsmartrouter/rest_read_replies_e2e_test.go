@@ -16,6 +16,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/endpointtip"
 	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
@@ -217,7 +218,7 @@ func TestRESTRead_ProviderRepliesReadByTheChaptersOrder_MAG5254(t *testing.T) {
 			require.EqualValues(t, 2, arrivals.Load(), "the other provider is asked")
 			require.Equal(t, []uint64{0, 0}, blamed(endpoints), "no provider answered the request")
 			require.Equal(t, http.StatusBadGateway, read.status)
-			require.Equal(t, "no answer from upstream: the url answered with a redirect, which the router does not follow",
+			require.Equal(t, "No provider answered this request.",
 				routerErrorMessage(t, rest, read.body))
 			require.Empty(t, read.header.Get("Location"))
 			require.NotContains(t, read.body, strings.TrimPrefix(offSite, "http://"), "nothing the redirect pointed to reaches the client")
@@ -266,7 +267,7 @@ func TestRESTRead_ProviderRepliesReadByTheChaptersOrder_MAG5254(t *testing.T) {
 			require.EqualValues(t, 2, arrivals.Load(), "the other provider is asked")
 			require.Equal(t, []uint64{0, 0}, blamed(endpoints), "a read's redirect is held, and no provider answered the request")
 			require.Equal(t, http.StatusBadGateway, read.status, read.body)
-			require.Equal(t, "no answer from upstream: the url answered with a redirect, which the router does not follow",
+			require.Equal(t, "No provider answered this request.",
 				routerErrorMessage(t, post, read.body))
 		})
 
@@ -322,12 +323,12 @@ func TestRESTRead_ProviderRepliesReadByTheChaptersOrder_MAG5254(t *testing.T) {
 				require.EqualValues(t, 2, arrivals.Load(), "the write goes to every provider once")
 				require.False(t, read.status >= 300 && read.status < 400, "no 3xx reaches the client, got %d", read.status)
 				require.Empty(t, read.header.Get("Location"))
+				// The router's unclear-write reply (MAG-6236), in Part I's envelope with Part I's sentence
+				// (MAG-5255): its reason is the router's log's (relay_end), not the client's.
 				require.Equal(t, http.StatusInternalServerError, read.status, read.body)
-				require.Contains(t, read.body, "transaction status unclear: a node's answer does not show whether the transaction ran",
-					"the copy may have run: the router's unclear-write reply, with the may-have-run reason")
-				require.Contains(t, read.body, "verify on-chain before resubmitting")
-				require.NotContains(t, read.body, "no answer from upstream")
-				require.NotContains(t, read.body, "ended without an answer")
+				code, message := restRouterError(t, read)
+				require.Equal(t, chainlib.RouterReplyOutcomeUnknown.Name, code, "the copy may have run: the router's unclear-write reply, never no answer")
+				require.Equal(t, unknownWriteMessage(""), message)
 				require.Eventually(t, func() bool { return slices.Equal(blamed(endpoints), []uint64{1, 1}) }, 5*time.Second, 10*time.Millisecond,
 					"each provider that redirected the write is struck at once, got %v", blamed(endpoints))
 				guid, err := strconv.ParseUint(read.guid, 10, 64)
@@ -340,6 +341,9 @@ func TestRESTRead_ProviderRepliesReadByTheChaptersOrder_MAG5254(t *testing.T) {
 				require.NoError(t, json.Unmarshal([]byte(onlyRelayEnd(t, ends(), guid)), &event))
 				require.Equal(t, "write_unknown", event["outcome"])
 				require.Equal(t, common.RouterErrorNodeURLRefused.Name, event["error_code"], "relay_end names the redirect that left the write open")
+				reason, _ := event["error"].(string)
+				require.Contains(t, reason, "a node's answer does not show whether the transaction ran", "relay_end carries the may-have-run reason")
+				require.NotContains(t, reason, "ended without an answer")
 			})
 		}
 		// A copy that may have run keeps the write open beside another node's refusal (Avi, 2026-12-08,
@@ -353,7 +357,8 @@ func TestRESTRead_ProviderRepliesReadByTheChaptersOrder_MAG5254(t *testing.T) {
 			require.EqualValues(t, 1, refusals.Load())
 			require.Zero(t, targetHits.Load())
 			require.Equal(t, http.StatusInternalServerError, read.status, read.body)
-			require.Contains(t, read.body, "transaction status unclear: a node's answer does not show whether the transaction ran")
+			code, _ := restRouterError(t, read)
+			require.Equal(t, chainlib.RouterReplyOutcomeUnknown.Name, code, "the write is open")
 			require.NotContains(t, read.body, "tx parse error", "the refusal is not forwarded while another copy may have run")
 		})
 	})
@@ -408,7 +413,7 @@ func TestRESTRead_ProviderRepliesReadByTheChaptersOrder_MAG5254(t *testing.T) {
 			read := send()
 			require.EqualValues(t, 2, arrivals.Load(), "every provider is asked")
 			require.Equal(t, http.StatusBadGateway, read.status, read.body)
-			require.Equal(t, "no answer from upstream: the url answered with a redirect, which the router does not follow",
+			require.Equal(t, "No provider answered this request.",
 				routerErrorMessage(t, broadcast, read.body))
 			require.Eventually(t, func() bool { return slices.Equal(blamed(endpoints), []uint64{1, 1}) }, 5*time.Second, 10*time.Millisecond,
 				"each provider that redirected the broadcast is struck at once, got %v", blamed(endpoints))

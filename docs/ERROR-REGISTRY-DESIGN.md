@@ -1157,9 +1157,9 @@ redirect (an error) and a non-JSON 2xx (a retryable node error no carve-out excu
 read is still retried. A write's or a broadcast's redirect not followed is not held: its strike
 counts at once.
 
-**What the client gets when no provider's redirect was followed** on a read, and on a broadcast that is not a write, is the router's own 502, with main's
-sentence for no answer: `no answer from upstream: the url answered with a redirect, which the router
-does not follow`. Nothing of the redirect reaches the client: no `Location`, no body. The REST endpoint
+**What the client gets when no provider's redirect was followed** on a read, and on a broadcast that is not a write, is the router's own 502, in Part I's
+envelope with the sentence for no answer (MAG-5255): `NO_PROVIDER_ANSWER`, `No provider answered this
+request.` Nothing of the redirect reaches the client: no `Location`, no body. The REST endpoint
 poller follows the same rule as a read and fails its poll on a redirect it did not follow, so a url's
 polls and relays agree.
 
