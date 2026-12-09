@@ -620,12 +620,13 @@ func partReplyStatus(outcome partOutcome) int {
 // A write is answered by the object that carries its own id, whatever the reply's status: that object
 // is the node's element for that write (Part I R-O: "matching node elements to request elements by
 // id"; a write element is "the copy R-L picks for that transaction"), untouched, with the verdict its
-// part stated, the one R-L gives the same reply to a lone write. It is never answered by an object
-// that does not carry its own id: "A write element rejected for which no copy returned an array element
-// that rejects it (only non-array replies, such as a copy's bare 429 / 401 / 402 / 403) gets the
-// router's NODE_REPLY_UNFRAMED element". Such a write gets the router's object for its verdict
-// (unansweredWriteVerdict, partFallbackObject), and unnamed, the object that names no request, is
-// returned for that verdict.
+// part stated, the one R-L gives the same reply to a lone write. A part of one write also takes the
+// one object its node answered with under id null or no id (answerLoneWrite): it went alone. Otherwise
+// a write is never answered by an object that does not carry its own id: "A write element rejected for
+// which no copy returned an array element that rejects it (only non-array replies, such as a copy's
+// bare 429 / 401 / 402 / 403) gets the router's NODE_REPLY_UNFRAMED element". Such a write gets the
+// router's object for its verdict (unansweredWriteVerdict, partFallbackObject), and unnamed, the object
+// that names no request, is returned for that verdict.
 func partReplyObjects(body []byte, status int, elements, batch []chainlib.BatchElement, answers []int) (objects [][]byte, unnamed []byte) {
 	objects = make([][]byte, len(elements))
 	trimmed, _ := trimmedJSON(body)
@@ -656,7 +657,7 @@ func partReplyObjects(body []byte, status int, elements, batch []chainlib.BatchE
 	}
 	if (status < http.StatusOK || status >= http.StatusMultipleChoices) && parsed.IsObject() &&
 		parsed.Get("error").IsObject() && rpcInterfaceMessages.IsJsonrpcReply(trimmed) {
-		if id, _, _, found := objectID(parsed); !answer(0, id, found, trimmed) {
+		if id, _, _, found := objectID(parsed); !answer(0, id, found, trimmed) && !answerLoneWrite(objects, elements, trimmed) {
 			unnamed = trimmed
 		}
 		fillUnanswered(objects, elements, trimmed)
@@ -682,6 +683,9 @@ func partReplyObjects(body []byte, status int, elements, batch []chainlib.BatchE
 			foreign, foreignID = raw, id
 		}
 	}
+	if unnamed != nil && len(candidates) == 1 && answerLoneWrite(objects, elements, unnamed) {
+		unnamed = nil
+	}
 	if unnamed != nil && (len(elements) == 1 || unnamedIsError) {
 		fillUnanswered(objects, elements, unnamed)
 	}
@@ -696,6 +700,28 @@ func partReplyObjects(body []byte, status int, elements, batch []chainlib.BatchE
 		unnamed = foreign
 	}
 	return objects, unnamed
+}
+
+// answerLoneWrite puts object, the one object of a node's reply to a part of one write, under that
+// write's id when it names no request: under id null (spliced over it) or with no id member (added as
+// its first member, withIDMember). The write went alone, as a one-element batch, and the node answered
+// one object, so that object is its answer, with the verdict its part stated, the one a lone write's
+// reply gets (pending a product decision: Part I R-O matches elements by id). An object under any
+// other id is not the write's (its part's reply then names no write). It reports whether it placed it.
+func answerLoneWrite(objects [][]byte, elements []chainlib.BatchElement, object []byte) bool {
+	if len(elements) != 1 || !elements[0].Write || elements[0].ID == nil || objects[0] != nil {
+		return false
+	}
+	id, start, end, found := objectID(gjson.ParseBytes(object))
+	switch {
+	case !found:
+		objects[0] = withIDMember(object, elements[0].ID)
+	case id.Type == gjson.Null:
+		objects[0] = applySplices(object, []splice{{start, end, elements[0].ID}})
+	default:
+		return false
+	}
+	return true
 }
 
 // namesARequest reports whether id, a node's object's id, is the id of a request of batch as the client
