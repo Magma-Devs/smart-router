@@ -214,7 +214,7 @@ func TestRESTRead_ProviderRepliesReadByTheChaptersOrder_MAG5254(t *testing.T) {
 			require.EqualValues(t, 2, arrivals.Load(), "the other provider is asked")
 			require.Equal(t, []uint64{0, 0}, blamed(endpoints), "no provider answered the request")
 			require.Equal(t, http.StatusBadGateway, read.status)
-			require.Equal(t, "no answer from upstream: the url answered with a redirect, which the router does not follow",
+			require.Equal(t, "No provider answered this request.",
 				routerErrorMessage(t, rest, read.body))
 			require.Empty(t, read.header.Get("Location"))
 			require.NotContains(t, read.body, strings.TrimPrefix(offSite, "http://"), "nothing the redirect pointed to reaches the client")
@@ -261,7 +261,7 @@ func TestRESTRead_ProviderRepliesReadByTheChaptersOrder_MAG5254(t *testing.T) {
 			require.Zero(t, targetHits.Load(), "the place the redirect points to is never asked")
 			require.EqualValues(t, 2, arrivals.Load(), "the other provider is asked")
 			require.Equal(t, http.StatusBadGateway, read.status, read.body)
-			require.Equal(t, "no answer from upstream: the url answered with a redirect, which the router does not follow",
+			require.Equal(t, "No provider answered this request.",
 				routerErrorMessage(t, post, read.body))
 		})
 
@@ -308,7 +308,7 @@ func TestRESTRead_ProviderRepliesReadByTheChaptersOrder_MAG5254(t *testing.T) {
 				require.False(t, read.status >= 300 && read.status < 400, "no 3xx reaches the client, got %d", read.status)
 				require.Empty(t, read.header.Get("Location"))
 				require.Equal(t, http.StatusBadGateway, read.status, read.body)
-				require.Equal(t, "no answer from upstream: the url answered with a redirect, which the router does not follow",
+				require.Equal(t, "No provider answered this request.",
 					routerErrorMessage(t, write, read.body))
 			})
 		}
