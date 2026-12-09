@@ -404,8 +404,10 @@ func TestRESTRead_ProviderRepliesReadByTheChaptersOrder_MAG5254(t *testing.T) {
 
 // A REST read's 4xx no status row names, here a 418, is "cannot serve here" (MAG-5254 item 6): it was
 // UNKNOWN_ERROR, retried and counted against the provider's availability, and is now
-// NODE_UNRECOGNIZED_ERROR, retried and not counted. A spy on the optimizer sees what each release
-// reports: no failure sample, and the error metric names the new verdict.
+// NODE_UNRECOGNIZED_ERROR, retried and not counted. Since MAG-5248 round 3 it is not credited either:
+// C3 is scored "none", the score untouched (rulebook Part I, the class table and the glossary), where
+// the release used to sample a success. A spy on the optimizer sees what each release reports: no
+// sample at all, and the error metric names the new verdict.
 func TestRESTRead_ABare4xxIsNotScored_MAG5254(t *testing.T) {
 	rand.InitRandomSeed()
 	spy := &scoringSpyOptimizer{
@@ -438,10 +440,10 @@ func TestRESTRead_ABare4xxIsNotScored_MAG5254(t *testing.T) {
 	result := sendCosmosREST(t, server, 5_254_101, http.MethodGet, "/cosmos/base/tendermint/v1beta1/blocks/17", "")
 	require.Equal(t, http.StatusTeapot, result.StatusCode, "the node's reply goes back as it came")
 	require.EqualValues(t, 2, hits.Load(), "the other provider is asked")
-	// A release that scores the provider as failed sends a failure sample in place of these.
-	require.Eventually(t, func() bool { return spy.successes.Load()+spy.syncs.Load() >= 2 }, 5*time.Second, 10*time.Millisecond,
-		"each release excuses the provider (%d failure samples)", spy.failures.Load())
-	require.Zero(t, spy.failures.Load(), "no failure sample: the provider answered about what it serves")
+	// A release that scored the reply would sample within milliseconds (the success arm did, before
+	// MAG-5248 round 3); a second is ample to see one.
+	require.Never(t, func() bool { return spy.successes.Load()+spy.failures.Load()+spy.syncs.Load() > 0 }, time.Second, 10*time.Millisecond,
+		"a release scored the provider (%d successes, %d failures, %d syncs)", spy.successes.Load(), spy.failures.Load(), spy.syncs.Load())
 	mu.Lock()
 	defer mu.Unlock()
 	require.Contains(t, named, common.RouterErrorNodeUnrecognizedError.Name)
