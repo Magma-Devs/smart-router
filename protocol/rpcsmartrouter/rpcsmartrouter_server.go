@@ -351,8 +351,11 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 		// effect of --enable-fork-detection visible: rpc_endpoint_fetch_latest_{success,fails}
 		// count EVENTS (new block detected / latest-block fetch failed), not requests, so
 		// neither of them moves when request volume changes.
-		OnTrackerRequest: func(endpointURL, kind string) {
+		// rpc_endpoint_internal_operations_total counts the same requests by outcome, and replaces
+		// the tracker metric after a release of both (MAG-4563).
+		OnTrackerRequest: func(endpointURL, kind string, err error) {
 			rpcss.smartRouterEndpointMetrics.RecordTrackerRequest(listenEndpoint.ChainID, listenEndpoint.ApiInterface, endpointURL, kind)
+			rpcss.smartRouterEndpointMetrics.RecordInternalOperation(listenEndpoint.ChainID, listenEndpoint.ApiInterface, endpointURL, kind, err)
 		},
 		// Each block-by-number fetch (fork detection's block hashes) and whether it got the hash:
 		// rpc_endpoint_fetch_block_{success,fails}. A failed one fails the poll cycle without
@@ -1636,19 +1639,6 @@ func takesNoExtension(chainMessage chainlib.ChainMessage) bool {
 	return chainlib.GetStateful(chainMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS
 }
 
-// requestIsWrite reports whether one request is a write by the spec, read as the listener reads it,
-// and whether the parser could read it at all.
-func (rpcss *RPCSmartRouterServer) requestIsWrite(url, connectionType string, request []byte) (isWrite, read bool) {
-	if rpcss.chainParser == nil {
-		return false, false
-	}
-	chainMessage, err := rpcss.chainParser.ParseMsg(url, request, connectionType, nil, extensionslib.ExtensionInfo{})
-	if err != nil {
-		return false, false
-	}
-	return chainlib.GetStateful(chainMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS, true
-}
-
 // extensionsNotTaken lists the extensions a request that holds a write was served without that it
 // would have taken, named by its router-extension or added by the router, as ParseRelay recorded
 // them. The reply names them in Router-Extension-Unavailable, as it names an extension no node
@@ -2434,7 +2424,7 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 	if rpcss.refusesWriteBatchForAddOn(protocolMessage) {
 		cause = errBatchHoldsAWriteAndAnAddOnRequest
 		notSent := writeVerdict{outcome: writeOutcomeNotSent}
-		reply, txHash := rpcss.writeOutcomeReply(requestGUID(ctx), protocolMessage, nil, notSent, cause, 0)
+		reply, txHash := rpcss.writeOutcomeReply(ctx, protocolMessage, nil, notSent, cause, 0)
 		rpcss.appendHeadersToRelayResult(ctx, reply, 0, noAttempt{}, protocolMessage, protocolMessage.GetApi().GetName(), analytics, false)
 		stampWriteOutcome(reply, writeOutcomeNotSent, txHash)
 		return reply, writeOutcomeReplyError(notSent, cause)
@@ -2564,7 +2554,7 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 				// No node received this write, so router-fast-tx-participants names none (MAG-5076).
 				relayProcessor.SetStatefulRelayTargets(nil)
 			}
-			reply, txHash := rpcss.writeOutcomeReply(requestGUID(ctx), protocolMessage, nil, verdict, err, dispatched)
+			reply, txHash := rpcss.writeOutcomeReply(ctx, protocolMessage, nil, verdict, err, dispatched)
 			rpcss.appendHeadersToRelayResult(ctx, reply, relayProcessor.ProtocolErrors(), relayProcessor, protocolMessage, protocolMessage.GetApi().GetName(), analytics, false)
 			stampWriteOutcome(reply, verdict.outcome, txHash)
 			return reply, writeOutcomeReplyError(verdict, err)
@@ -2648,6 +2638,14 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 			returnedResult, err, grpcWriteAccepted = acceptedCopy, nil, true
 		}
 	}
+	// So is an EVM transaction send that a copy shows the node holds (MAG-5242): the copy that
+	// served it, or else one that answered "already known", which beats every other copy.
+	evmWriteAccepted := false
+	if readsEVMWriteAcceptance(protocolMessage) {
+		if acceptedCopy, ok := evmAcceptedCopy(relayProcessor, returnedResult, err); ok {
+			returnedResult, err, evmWriteAccepted = acceptedCopy, nil, true
+		}
+	}
 	if err != nil {
 		if refusal := conversionRefusal(relayProcessor); refusal != nil {
 			err = refusal
@@ -2710,6 +2708,9 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 
 	pendingProviders := rpcss.appendHeadersToRelayResult(ctx, returnedResult, relayProcessor.ProtocolErrors(), relayProcessor, protocolMessage, protocolMessage.GetApi().GetName(), analytics, err == nil)
 	accepted := err == nil && rpcss.setGraphQLWriteAccepted(returnedResult, protocolMessage)
+	if evmWriteAccepted {
+		stampWriteOutcome(returnedResult, writeOutcomeAccepted, rpcss.evmAcceptedTxHash(protocolMessage, returnedResult))
+	}
 
 	// Start the async straggler watcher AFTER the headers snapshot (MAG-2187): it becomes the responses
 	// channel's sole reader and resolves the exact pending set the header just reported. No-op when
@@ -2727,15 +2728,16 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 	//
 	// A JSON-RPC, Tendermint RPC or REST write states its verdict (MAG-5232, MAG-5256): an unknown or
 	// not-sent write gets the router's reply, and a rejected one the node's best-ranked reply as it
-	// came, with Router-Write-Outcome and Router-Tx-Hash.
-	if verdict, ok := verdictOfWrite(); ok {
+	// came, with Router-Write-Outcome and Router-Tx-Hash. An accepted EVM write has its verdict already
+	// (MAG-5242): accepted beats unknown, so a copy still silent beside it changes nothing.
+	if verdict, ok := verdictOfWrite(); ok && !evmWriteAccepted {
 		if verdict.outcome == writeOutcomeRejected {
 			stampWriteOutcome(returnedResult, writeOutcomeRejected, rpcss.writeTxHash(protocolMessage))
 		} else {
 			if analytics != nil {
 				analytics.Success = false
 			}
-			reply, txHash := rpcss.writeOutcomeReply(requestGUID(ctx), protocolMessage, returnedResult, verdict, err, relayProcessor.GetUsedProviders().SessionsDispatched())
+			reply, txHash := rpcss.writeOutcomeReply(ctx, protocolMessage, returnedResult, verdict, err, relayProcessor.GetUsedProviders().SessionsDispatched())
 			stampWriteOutcome(reply, verdict.outcome, txHash)
 			return reply, writeOutcomeReplyError(verdict, err)
 		}
@@ -3583,9 +3585,10 @@ func relayProvesEndpointHealthy(relayResult *common.RelayResult) bool {
 // request has its answer (MAG-4032). Long enough for any healthy upstream: a submission is answered
 // in well under a second, and one still silent this long after another upstream accepted the write
 // is either hung or will see the transaction by gossip first. Short enough to bound what a hung
-// upstream costs: a write's attempt budget is 180 s (it is stateful and a hanging API), and without
-// this a vendor that accepts the connection but never answers would hold a session that long per
-// write, filling the default cap of 1000 sessions at about 6 writes a second. At 5 s it takes 200.
+// upstream costs: a write's copy may live its copy budget (common.WriteCopyBudget: its window, at
+// least 60 s unless the processing budget is shorter), and without this a vendor that accepts the
+// connection but never answers would hold a session that long per write, filling the default cap
+// of 1000 sessions at about 17 writes a second at 60 s. At 5 s it takes 200.
 const statefulDeliveryLinger = 5 * time.Second
 
 // relayContext returns the context one relay of a batch runs under, and the cancel that ends it.
@@ -3684,9 +3687,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 	// attempt was killed the instant the next was dispatched — and a method slower than the window
 	// could never succeed anywhere. The provider-side proxies never had this (CapTimeoutForSend has
 	// always used the processing budget).
-	_, averageBlockTime, _, _ := rpcss.chainParser.ChainBlockStats()
-	relayTimeout := chainlib.GetRelayTimeout(protocolMessage, averageBlockTime)
-	attemptBudget := common.GetTimeoutForProcessing(relayTimeout, chainlib.GetTimeoutInfo(protocolMessage))
+	relayTimeout, attemptBudget := rpcss.attemptClocks(protocolMessage)
 
 	utils.FormatDebug("sending direct RPC relay",
 		utils.LogAttr("num_endpoints", len(sessions)),
@@ -3874,7 +3875,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 	// MaxSessionsAllowedPerProvider, so a dead provider self-limits (it stops being granted new
 	// sessions and is excluded) without a second CV-specific cap to keep in sync. A stateful delivery
 	// does get its own bound, statefulDeliveryLinger: cross-validation is opt-in per method, while
-	// every write on every chain takes this path, at a write's 180 s attempt budget.
+	// every write on every chain takes this path, at a write's copy budget (common.WriteCopyBudget).
 	if selection == relaycore.CrossValidation {
 		// Re-snapshot the queried-providers set to the post-filter survivors. The pre-filter
 		// snapshot in sendRelayToEndpoint includes consistency-filtered endpoints that were
@@ -5635,8 +5636,8 @@ func (rpcss *RPCSmartRouterServer) publishBlockTracking(endpointURL string) {
 // chainTrackerReconcileInterval is how often initializeChainTrackers re-walks the live pairing
 // looking for direct-RPC endpoints that have no ChainTracker. It is deliberately short relative to
 // the paths that ADMIT an endpoint after startup (the verification retry loop: 2s–3m while a chain
-// is dark, else 30s doubling to 15m; the ~15m
-// epoch re-verify), because it is the only thing standing between a late-admitted endpoint and
+// is dark, else 30s doubling to 15m; the periodic full
+// re-verify), because it is the only thing standing between a late-admitted endpoint and
 // permanent silence — a reconcile pass is a map lookup per endpoint when nothing is missing, so the
 // cost of running it often is nil. Package-level var, not a const, so tests can shorten it.
 var chainTrackerReconcileInterval = 15 * time.Second
@@ -5649,7 +5650,7 @@ var chainTrackerReconcileInterval = 15 * time.Second
 // three points AFTER this function's first pass, and none of them registered a tracker:
 //
 //	runVerificationRetries an upstream out of the pairing recovers (its retry backoff, MAG-3950)
-//	applyReverification promote  a demoted provider passes re-verification (epoch tick)
+//	applyReverification promote  a demoted provider passes re-verification (full pass)
 //	rebuildPairingFromConfig     /debug/reset-pairing re-admits cold
 //
 // All three build fresh DirectRPCConnections, so the endpoint is fully usable and shows up in
@@ -5671,12 +5672,12 @@ var chainTrackerReconcileInterval = 15 * time.Second
 // correctly — an endpoint that goes down AFTER its tracker exists backs off and recovers cleanly.
 // This loop simply guarantees the tracker exists so that machinery can apply.
 //
-// Relationship to MAG-2445 (a brief outage across an epoch boundary costing ~15 minutes) — this
-// closes HALF of it, and it matters which half. That bug runs: epoch re-verify sees a 503 and
+// Relationship to MAG-2445 (a brief outage across one pass costing ~15 minutes) — this
+// closes HALF of it, and it matters which half. That bug runs: a full re-verify sees a 503 and
 // DEMOTES the endpoint out of the pairing (applyReverification) → cleanupStaleTrackers drops its
-// row → the endpoint heals → a later epoch's re-verify PROMOTES it back into the pairing.
+// row → the endpoint heals → a later pass's re-verify PROMOTES it back into the pairing.
 //
-//	exclusion (demote → promote, up to one epoch)   NOT fixed here, and must not be: this loop
+//	exclusion (demote → promote, up to one pass)    NOT fixed here, and must not be: this loop
 //	                                                reconciles against the LIVE PAIRING, so a
 //	                                                demoted endpoint is correctly invisible to it.
 //	                                                Polling an upstream the re-verifier deliberately
@@ -7541,6 +7542,40 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 	)
 
 	return relayLatency, nil
+}
+
+// attemptClocks returns a direct relay's window and its attempt budget, how long one attempt may
+// live.
+//
+// The window is chainlib.GetRelayTimeout's, as it always was on the send path. The session's
+// expected latency (CalculateExpectedLatency, half the window) and the gRPC reflection pre-check in
+// relayInnerDirect read it.
+//
+// The attempt budget is the processing budget from GetProcessingTimeout, the one the state machine
+// runs on, except for a copy of a write. That copy gets common.WriteCopyBudget, computed from the
+// state machine's window and that budget, so a silent node no longer holds the caller for the whole
+// processing budget (MAG-4067). The state machine's window is GetProcessingTimeout's, not the one
+// above: it pins Sui's gRPC ExecuteTransaction at 80s, so those copies keep 80s instead of the
+// floor. The pin reaches nothing else here: a Sui execute's latency is scored, and its pre-check
+// bounded, by the same window as before.
+//
+// A copy that never answers ends at its attempt budget plus the url's own timeout
+// (LowerContextTimeoutWithDuration), counted from after any gRPC reflection pre-check.
+//
+// A batch that holds a write is a write: its category is the strictest of its requests', so its
+// copies get the copy budget, the reads in it included. A read that would get more than
+// max(window, 60s) as a request of its own gets only that much in such a batch. On ETH1 the reads
+// this reaches are the base collection's heavy ones, eth_estimateGas (CU 100, a 180s processing
+// budget alone) for one: a write batched with a read that needs an add-on (debug_*, trace_*) is
+// refused before it is sent (refusesWriteBatchForAddOn, MAG-5953).
+func (rpcss *RPCSmartRouterServer) attemptClocks(chainMessage chainlib.ChainMessage) (window, attemptBudget time.Duration) {
+	_, averageBlockTime, _, _ := rpcss.chainParser.ChainBlockStats()
+	window = chainlib.GetRelayTimeout(chainMessage, averageBlockTime)
+	processingTimeout, stateMachineWindow := rpcss.GetProcessingTimeout(chainMessage)
+	if chainlib.GetStateful(chainMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS {
+		return window, common.WriteCopyBudget(stateMachineWindow, processingTimeout)
+	}
+	return window, processingTimeout
 }
 
 func (rpcss *RPCSmartRouterServer) GetProcessingTimeout(chainMessage chainlib.ChainMessage) (processingTimeout time.Duration, relayTimeout time.Duration) {

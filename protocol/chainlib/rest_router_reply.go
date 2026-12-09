@@ -41,8 +41,8 @@ import (
 //	Any method, on a spec with no enabled REST collection [2]       400          REQUEST_REFUSED
 //	A write whose outcome is unknown                                500          OUTCOME_UNKNOWN
 //	The pinned provider cannot be asked or has already failed       500 [1]      PROVIDER_UNAVAILABLE
-//	No provider can serve the request, cross-validation cannot
-//	be staffed                                                      503          NO_PROVIDERS
+//	No provider can serve the request and none was asked,
+//	cross-validation cannot be staffed                              503          NO_PROVIDERS
 //	No provider answered: refused, dropped (an unclassified broken
 //	connection included), or nothing to forward                    502          NO_PROVIDER_ANSWER
 //	No provider answered: timed out                                 504          NO_PROVIDER_ANSWER
@@ -58,7 +58,9 @@ import (
 // Allow lists only the methods the request's path is served with (RFC 9110 §15.5.6): a path no
 // method is served on gets the path's 400 in every method, never a 405 naming methods that would be
 // refused there too. A request refused for its method or its path is the caller's: a debug line and
-// one count, smartrouter_errors_total{error_name="USER_INVALID_REQUEST", source="client"}.
+// one count, smartrouter_errors_total{error_name="USER_INVALID_REQUEST", source="client"}. The
+// path's 400 also writes the relay handler's error-level "http in/out" line, as the 501 it replaces
+// did; the 405 writes the debug line only.
 // relay_end records the status of each of these replies (RESTFailedRelayStatus).
 //
 // A HEAD of a path the spec serves with GET is relayed as that GET and answered without the body
@@ -199,7 +201,8 @@ func restRefusal(err error) (reply restRouterReply, ok bool) {
 //   - the pinned provider cannot be asked, or has already failed: PROVIDER_UNAVAILABLE at the relay's
 //     status;
 //   - no provider can serve the request (none left in the pool, every endpoint disabled, every one
-//     too far behind the chain tip): NO_PROVIDERS, 503;
+//     too far behind the chain tip) and none was asked: NO_PROVIDERS, 503. After a provider was
+//     asked, the same causes fall to the rows below, as on gRPC (grpcRelayFailedReply);
 //   - the request's budget ran out before an attempt came back: NO_PROVIDER_ANSWER, 504;
 //   - a provider was asked and none gave an answer the router could forward (the reply names one, or
 //     the result carries a provider's status), or a provider attempt failed in transport in a way
@@ -229,12 +232,17 @@ func restRouterReplyFor(relayResult *common.RelayResult, err error) restRouterRe
 			return restRouterReply{status: failedRelayStatus(relayResult), code: RouterReplyNoProviderAnswer, message: "Too few providers answered to cross-validate this request."}
 		}
 	}
+	// The pin, and a pool with nothing to ask, are named as gRPC names them (notServedNamedCode): an
+	// empty pool is NO_PROVIDERS only when no provider was asked. Once one was, the request ran out
+	// of providers after an attempt, and the rows below read it as NO_PROVIDER_ANSWER.
+	nothingSent := !providerWasAsked(relayResult) && !carriesProviderStatus(relayResult)
+	if routerError, named := notServedNamedCode(err, nothingSent); named {
+		if routerError == RouterReplyProviderUnavailable {
+			return restRouterReply{status: failedRelayStatus(relayResult), code: routerError, message: "The selected provider cannot be asked."}
+		}
+		return restRouterReply{status: http.StatusServiceUnavailable, code: routerError, message: "No provider can serve this request."}
+	}
 	switch {
-	case errors.Is(err, routersession.SelectedProviderUnavailableError), errors.Is(err, routersession.SelectedProviderAlreadyFailedError):
-		return restRouterReply{status: failedRelayStatus(relayResult), code: RouterReplyProviderUnavailable, message: "The selected provider cannot be asked."}
-	case errors.Is(err, routersession.PairingListEmptyError), errors.Is(err, routersession.AllProviderEndpointsDisabledError),
-		errors.Is(err, routersession.ConsistencyPreValidationError):
-		return restRouterReply{status: http.StatusServiceUnavailable, code: RouterReplyNoProviders, message: "No provider can serve this request."}
 	case errors.Is(err, context.DeadlineExceeded):
 		// The budget ran out, waiting to select a provider included: the relay ends with its
 		// context's own error, and GetSessions' selection-lock error never reaches a listener.
@@ -410,7 +418,8 @@ func sendRESTRouterReply(fiberCtx *fiber.Ctx, guid string, reply restRouterReply
 //     will not read with 400, as it does every refusal but a method the path is not served with.
 //   - Any other 4xx the framework gives (a request it cannot read, a read that timed out): its
 //     status, REQUEST_REFUSED.
-//   - Anything else: ROUTER_FAULT, at the framework's 5xx or 500.
+//   - Anything else: ROUTER_FAULT, 500, a 5xx of the framework's included (its 502 for a network
+//     error reading the request): ROUTER_FAULT is always 500, and 502 is NO_PROVIDER_ANSWER's.
 func restFrameworkErrorHandler(cmdFlags common.ConsumerCmdFlags, chainID string) fiber.ErrorHandler {
 	return func(fiberCtx *fiber.Ctx, err error) error {
 		guid := strconv.FormatUint(utils.GenerateUniqueIdentifier(), 10)
@@ -444,11 +453,7 @@ func restFrameworkErrorReply(fiberCtx *fiber.Ctx, err error) restRouterReply {
 	if errors.As(err, &fiberErr) && fiberErr.Code >= 400 && fiberErr.Code < 500 {
 		return refused(fiberErr.Code, "The router could not read this request.")
 	}
-	status := http.StatusInternalServerError
-	if fiberErr != nil && fiberErr.Code >= 500 {
-		status = fiberErr.Code
-	}
-	return restRouterReply{status: status, code: RouterReplyRouterFault, message: "The router could not complete this request."}
+	return restRouterReply{status: http.StatusInternalServerError, code: RouterReplyRouterFault, message: "The router could not complete this request."}
 }
 
 // refuseUnknownMethods puts the router's own reply on a request in a method the web framework does not

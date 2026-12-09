@@ -20,7 +20,14 @@ const UnixSocketPrefix = "unix:"
 //
 // The query goes after the base URL's own query, which stays as configured: a pair whose name the
 // base URL's query already sets is left out (MAG-5699). Like every path, the path is decoded here
-// and re-encoded by String(), so "%2F" leaves as "/".
+// and re-encoded by String(), so "%2F" leaves as "/": the router matches the spec api on the
+// decoded path, and the node gets that same path.
+//
+// The base URL's own path goes exactly as net/http sends the node url itself, the way the JSON-RPC
+// sender, health and the provider checks send it (configuredBasePath): the router never matches it
+// against the spec, and a node must be relayed on the path it was checked on. An encoded slash in it
+// (a key, say) is part of its segment, not a separator, a trailing one included: ".../KEY%2F" with
+// "/x" is ".../KEY%2F/x" (MAG-5259).
 func JoinURLPath(base, path string) (string, error) {
 	return joinURLPath(base, path, "")
 }
@@ -66,13 +73,14 @@ func joinURLPath(base, path, reservedQuery string) (string, error) {
 	// root, not the base path, so the result is a path under the base path whatever they say, and
 	// the node gets none to resolve itself.
 	relPath := resolveDotSegments("/" + strings.TrimPrefix(pathURL.Path, "/"))
-	basePath := strings.TrimSuffix(baseURL.Path, "/")
+	basePath, baseRawPath := configuredBasePath(baseURL)
 	if relPath == "/" {
-		baseURL.Path = basePath
+		baseURL.Path, baseURL.RawPath = basePath, baseRawPath
 	} else {
 		baseURL.Path = basePath + relPath
+		baseURL.RawPath = baseRawPath + (&url.URL{Path: relPath}).EscapedPath()
 	}
-	baseURL.RawPath = "" // let EscapedPath() derive from Path
+	// String() sends RawPath, as it is a valid encoding of Path.
 
 	// The base URL's query goes as configured and the path's after it, without the names the base
 	// URL's query or the reserved query set.
@@ -86,6 +94,43 @@ func joinURLPath(base, path, reservedQuery string) (string, error) {
 	return baseURL.String(), nil
 }
 
+// configuredBasePath is baseURL's path as the join puts the request path under it: the path net/http
+// writes on the request line for the node url itself (EscapedPath: the configured escapes when Go
+// reads them as a valid encoding, and otherwise the decoded path encoded afresh), and that path
+// decoded, each without the trailing literal slash. A trailing "%2F" is no literal slash: it is part
+// of the last segment, and stays.
+func configuredBasePath(baseURL *url.URL) (path, rawPath string) {
+	path, rawPath = baseURL.Path, baseURL.EscapedPath()
+	if strings.HasSuffix(rawPath, "/") { // a literal "/" is a "/" in the decoded path too
+		path, rawPath = strings.TrimSuffix(path, "/"), strings.TrimSuffix(rawPath, "/")
+	}
+	return path, rawPath
+}
+
+// NodeURLWithInternalPath is the url a node url serves a spec's internal path on, when the node url
+// declares none: internalPath under the node url's own path, one slash between them, and the node
+// url's query after the whole path, as JoinURLPath joins a request path. The relays' endpoint list
+// and the chain router's per-path proxies both build it here, so a provider is relayed on the url it
+// was checked on (MAG-5259). Appending the path as text put it inside a node url's query
+// (".../KEY?network=mainnet/api/v3") or after its trailing slash (".../KEY//rpc/v0_8"). A node url
+// with no host to put a path under (a gRPC host:port) gets internalPath appended as text, as before.
+func NodeURLWithInternalPath(nodeURL, internalPath string) string {
+	if parsed, err := url.Parse(nodeURL); err != nil || parsed.Host == "" {
+		return nodeURL + internalPath
+	}
+	joined, err := JoinURLPath(nodeURL, internalPath)
+	if err != nil {
+		return nodeURL + internalPath
+	}
+	return joined
+}
+
+// CollapseLeadingSlashes is path with its leading slashes, however many, made one: "//x" and "x"
+// are "/x". The REST listener and parser read a client's path with one leading slash.
+func CollapseLeadingSlashes(path string) string {
+	return "/" + strings.TrimLeft(path, "/")
+}
+
 // ResolveDotSegments is path, a decoded request path as url.URL.Path holds it, with its "." and ".."
 // segments resolved as JoinURLPath resolves them before the join, so a parser reads the request
 // off the path the node gets. A ".." that climbs to the root can leave the path starting with "//",
@@ -94,7 +139,7 @@ func joinURLPath(base, path, reservedQuery string) (string, error) {
 func ResolveDotSegments(path string) string {
 	for _, segment := range strings.Split(path, "/") {
 		if segment == "." || segment == ".." {
-			return "/" + strings.TrimLeft(resolveDotSegments("/"+strings.TrimPrefix(path, "/")), "/")
+			return CollapseLeadingSlashes(resolveDotSegments("/" + strings.TrimPrefix(path, "/")))
 		}
 	}
 	return path

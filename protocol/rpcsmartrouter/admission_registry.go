@@ -16,7 +16,7 @@ import (
 type admissionRegistry struct {
 	mu         sync.RWMutex
 	admissions map[*routersession.RPCStaticProviderEndpoint]chainlib.ProviderAdmission
-	// strikes counts, per provider and node-url position, the epoch passes in a
+	// strikes counts, per provider and node-url position, the full passes in a
 	// row that refused a url admitted before them.
 	strikes map[*routersession.RPCStaticProviderEndpoint]map[int]int
 }
@@ -59,7 +59,7 @@ func (r *admissionRegistry) record(provider *routersession.RPCStaticProviderEndp
 
 // recordReverified gives a url the grace a whole provider gets (MAG-2445): one that
 // fails for the first time keeps its place until it has failed
-// reverifyDemoteThreshold passes running, epoch passes and the retries that re-ran
+// reverifyDemoteThreshold passes running, full passes and the retries that re-ran
 // what refuses it.
 func (r *admissionRegistry) recordReverified(provider *routersession.RPCStaticProviderEndpoint, admission chainlib.ProviderAdmission) bool {
 	r.mu.Lock()
