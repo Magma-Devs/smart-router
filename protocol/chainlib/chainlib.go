@@ -156,7 +156,7 @@ type GRPCSubscriptionManager interface {
 	// see grpcproxy.StreamResponse.Metadata.
 	//
 	// err is for the router's log and relay_end: the client gets the listener's own
-	// status (grpcSubscriptionStartStatus). A subscription turned away at a limit wraps
+	// status (grpcSubscriptionStartReply). A subscription turned away at a limit wraps
 	// ErrSubscriptionLimitReached. A request the method's input message does not read wraps
 	// ErrSubscriptionRequestNotValidJSON, or ErrSubscriptionRequestDoesNotDecode for a binary one,
 	// and a method the node does not describe as server-streaming wraps
