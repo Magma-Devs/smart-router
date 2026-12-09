@@ -37,15 +37,18 @@ type RowClassPending struct {
 // (v1.8.0), which carries no entry and rejects the new class (lava-specs #257's v1.8.0 errors
 // validator and boot matrix legs, run 48038947906, 4.1/class). Avi's ruling of 12-09 (lava-specs #258,
 // issuecomment-7550893389) keeps min_router at v1.8.0 and has the change declare v1.8.0's drops in
-// lava-specs' .github/ci/bootmatrix/declared.json; the CI change that accepts those declarations on
-// both legs is owed in lava-specs. So an entry's exit is: that CI change, then the lava-specs change
-// with its v1.8.0 declarations, after a router release that carries the entry; then the entry goes.
+// lava-specs' .github/ci/bootmatrix/declared.json. The boot matrix leg already accepts them (lava-specs
+// #257's v1.8.0 boot leg passes with its declarations); the errors validator leg does not yet accept a
+// v1.8.0 4.1/class or 4.1/reason finding (lava-specs #268 turns only 4.4/source into a note), and that
+// CI change is owed in lava-specs. So an entry's exit is: a router release that carries the entry, that
+// CI change, then the lava-specs change with its v1.8.0 declarations; then the entry goes.
 //
-// The lava-specs change must also move lava-specs' own CI fixtures that name these rows
-// (.claude/skills/create-spec/scripts/fixtures/errors_ci/near.json gives NEAR's two rows not_found):
-// selftest_boot_matrix.sh boots them with the router, and once an entry goes a fixture row that still
-// gives the old reason drops its chain. The staleness check above globs lava-specs' top-level spec
-// files only, so it does not see a fixture; widening it would read fixtures written to be wrong.
+// The lava-specs change must also take these rows out of lava-specs' own CI fixtures
+// (.claude/skills/create-spec/scripts/fixtures/errors_ci/near.json gives NEAR's two rows not_found;
+// lava-specs #257 removes them): selftest_boot_matrix.sh boots the fixture with v1.8.0 and with the
+// newest router, so a fixture row at either reason drops its chain on one of them once an entry goes.
+// The staleness check above globs lava-specs' top-level spec files only, so it does not see a fixture;
+// widening it would read fixtures written to be wrong.
 var RowClassesPendingInLavaSpecs = map[string]RowClassPending{
 	// MAG-5279: -32009 is a not-found row from this router version. lava-specs #257 gives Solana's two
 	// rows C3 not_found; it merges after a router release carries this change, with its v1.8.0 drop
@@ -78,7 +81,7 @@ var nearAndStarknetRowsPending = RowClassPending{
 	Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonNotFound,
 	Change: "MAG-5279 (R&D ruling 12-09) declares NEAR's UNKNOWN_BLOCK and UNKNOWN_CHUNK C3 pruned and Starknet's codes 24 and 29 C3 behind, " +
 		"and a lava-specs change gives near.unknown_block, near.unknown_chunk, starknet.block_not_found and starknet.txn_hash_not_found those reasons; " +
-		"and lava-specs' CI fixture .claude/skills/create-spec/scripts/fixtures/errors_ci/near.json gives its NEAR rows pruned in the same change; " +
+		"and lava-specs' CI fixture .claude/skills/create-spec/scripts/fixtures/errors_ci/near.json drops its two NEAR rows in the same change (lava-specs #257); " +
 		"with the four entries, delete protocol/staticspec/row_class_pending_boot_test.go's NEAR and Starknet test and " +
 		"protocol/staticspec/testdata/lava-specs-main/near.json and starknet.json, which boot those rows from before the change",
 }
