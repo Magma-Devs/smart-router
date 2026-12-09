@@ -1676,7 +1676,7 @@ func (e *unclearWriteError) Error() string {
 // sentence, the one JSON-RPC, Tendermint RPC and gRPC's transaction methods send for a write whose
 // outcome is unknown. The reason is the router's own account: it stays in the error, which the
 // router's log lines and relay_end carry, and out of the client's reply. No hash here: REST computes
-// none yet (ticket 5257). The gRPC listener reads RouterSentence instead (MAG-5837).
+// none yet (ticket 5257). The gRPC listener reads RouterSentence instead.
 func (e *unclearWriteError) WriteOutcomeUnknownMessage() string {
 	return unknownWriteMessage("")
 }
