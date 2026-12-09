@@ -597,7 +597,8 @@ func partReplyStatus(outcome partOutcome) int {
 // An object with no id, or a null one no request with id null is left to take, names no request:
 //
 //   - a read part of one read holds one read, so such an object is the node's answer to it (pending a
-//     product decision: forwarded, not the provider's fault, until Part I is amended);
+//     product decision: forwarded, not the provider's fault, until Part I is amended): a result with no
+//     id member untouched, an error under the read's id (fillUnanswered);
 //   - in a read part of several, only an error object can stand for them all: a node's refusal of the
 //     whole batch it could not read. It answers each read with an id that no object answered, under
 //     that read's id. A result under no id answers none of them: it cannot say which it answers.
@@ -650,7 +651,7 @@ func partReplyObjects(body []byte, status int, elements, batch []chainlib.BatchE
 		if id, _, _, found := objectID(parsed); !answer(0, id, found, trimmed) {
 			unnamed = trimmed
 		}
-		fillUnanswered(objects, elements, trimmed, true)
+		fillUnanswered(objects, elements, trimmed)
 		return objects, unnamed
 	}
 	// unnamed is the first JSON-RPC object with no id, or a null one no request took.
@@ -674,7 +675,7 @@ func partReplyObjects(body []byte, status int, elements, batch []chainlib.BatchE
 		}
 	}
 	if unnamed != nil && (len(elements) == 1 || unnamedIsError) {
-		fillUnanswered(objects, elements, unnamed, true)
+		fillUnanswered(objects, elements, unnamed)
 	}
 	if foreign != nil && len(elements) == 1 && objects[0] == nil && elements[0].ID != nil && !elements[0].Write && !namesARequest(foreignID, batch) {
 		// A part of one read answered under an id the router did not send: the node's reply, as it
@@ -724,21 +725,29 @@ func answerByID(objects [][]byte, elements []chainlib.BatchElement, id gjson.Res
 	return false
 }
 
-// fillUnanswered puts object, a node's JSON-RPC object that stands for several requests, at each
-// request with an id that objects holds nothing for, under that request's id: in place of the
-// object's own, or, when it has no id member, as a new first member (withIDMember), so the client can
-// pair every object it gets. Every other byte is the node's. With readsOnly, a write is left for the
-// router's object (partReplyObjects).
-func fillUnanswered(objects [][]byte, elements []chainlib.BatchElement, object []byte, readsOnly bool) {
-	_, start, end, found := objectID(gjson.ParseBytes(object))
+// fillUnanswered puts object, a node's JSON-RPC object that stands for a part's reads, at each read
+// with an id that objects holds nothing for. An error object, the node's refusal of the reads (pending
+// a product decision: Part I R-O says nothing of a read element answered by a reply that is not its
+// own element), goes under each read's id: in place of the object's own, or, when it has no id
+// member, as a new first member (withIDMember), so the client can pair every object it gets. Every
+// other byte is the node's. A result with no id member, which only a part of one read takes
+// (partReplyObjects), goes untouched (R-O: "Every element is a node's own element, untouched"). A
+// write is left for the router's object.
+func fillUnanswered(objects [][]byte, elements []chainlib.BatchElement, object []byte) {
+	parsed := gjson.ParseBytes(object)
+	_, start, end, found := objectID(parsed)
+	refusal := parsed.Get("error").IsObject()
 	for i, element := range elements {
-		if objects[i] != nil || element.ID == nil || (readsOnly && element.Write) {
+		if objects[i] != nil || element.ID == nil || element.Write {
 			continue
 		}
-		if found {
+		switch {
+		case found:
 			objects[i] = applySplices(object, []splice{{start, end, element.ID}})
-		} else {
+		case refusal:
 			objects[i] = withIDMember(object, element.ID)
+		default:
+			objects[i] = object
 		}
 	}
 }

@@ -251,3 +251,50 @@ func TestWriteBatchSplit_ALoneReadsForeignObjectUnderAnotherRequestsIDIsNotPlace
 		})
 	}
 }
+
+// A part of one read answered by a node's object with no id member gets that object untouched when it
+// is a result (Part I R-O: "Every element is a node's own element, untouched"); only an error object,
+// the node's refusal of the read, goes under the read's id, with "id" added as its first member. Before,
+// the router added the read's id to any object with none, a result included.
+func TestWriteBatchSplit_ALoneReadsResultWithNoIDGoesUntouched(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	b := batchInterfaces[0]
+	for _, tc := range []struct{ name, node, want string }{
+		{"a result", `{"jsonrpc":"2.0","result":"0xabc"}`, `{"jsonrpc":"2.0","result":"0xabc"}`},
+		{"an error", `{"jsonrpc":"2.0","error":{"code":-32603,"message":"internal error"}}`, `{"id":"r","jsonrpc":"2.0","error":{"code":-32603,"message":"internal error"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := func() string {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					body, _ := io.ReadAll(r.Body)
+					parsed := gjson.ParseBytes(body)
+					requests := []gjson.Result{parsed}
+					if parsed.IsArray() {
+						requests = parsed.Array()
+					}
+					w.Header().Set("Content-Type", "application/json")
+					answer := `{"jsonrpc":"2.0","id":` + requests[0].Get("id").Raw + `,"result":` + recordedAnswer("eth_sendRawTransaction") + `}`
+					if requests[0].Get("method").String() == "eth_chainId" {
+						answer = tc.node
+					}
+					if parsed.IsArray() {
+						answer = "[" + answer + "]"
+					}
+					_, _ = w.Write([]byte(answer))
+				}))
+				t.Cleanup(server.Close)
+				return server.URL
+			}
+			requests := []batchRequest{{id: `"r"`}, {write: true, id: `"w"`}}
+			reply := startFailedReplyRouter(t, writeIface("jsonrpc batch", b.chainID, b.apiInterface, http.MethodPost, "/", b.body(requests)), upstream(), upstream())()
+			require.Equal(t, http.StatusOK, reply.status, reply.body)
+			objects := batchReplyObjects(t, reply)
+			require.Len(t, objects, 2, reply.body)
+			require.Equal(t, tc.want, string(objects[0]), "the read's object, byte for byte")
+			require.JSONEq(t, `{"jsonrpc":"2.0","id":"w","result":`+recordedAnswer("eth_sendRawTransaction")+`}`, string(objects[1]))
+		})
+	}
+}
