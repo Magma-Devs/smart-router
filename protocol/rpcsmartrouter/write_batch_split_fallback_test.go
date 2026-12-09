@@ -110,12 +110,16 @@ func TestWriteBatchSplit_AWriteIsAnsweredOnlyByAnObjectUnderItsOwnID(t *testing.
 		outcome string
 		code    chainlib.RouterReplyCode
 	}{
-		{"403, one JSON-RPC error object", http.StatusForbidden,
+		{
+			"403, one JSON-RPC error object", http.StatusForbidden,
 			`{"jsonrpc":"2.0","id":2,"error":{"code":-32001,"message":"forbidden: key not allowed"}}`,
-			writeOutcomeRejected, chainlib.RouterReplyNodeReplyUnframed},
-		{"429, one JSON-RPC error object", http.StatusTooManyRequests,
+			writeOutcomeRejected, chainlib.RouterReplyNodeReplyUnframed,
+		},
+		{
+			"429, one JSON-RPC error object", http.StatusTooManyRequests,
 			`{"jsonrpc":"2.0","id":2,"error":{"code":-32005,"message":"rate limited"}}`,
-			writeOutcomeUnknown, chainlib.RouterReplyOutcomeUnknown},
+			writeOutcomeUnknown, chainlib.RouterReplyOutcomeUnknown,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			read := startFailedReplyRouter(t, writeIface("jsonrpc batch", b.chainID, b.apiInterface, http.MethodPost, "/", b.body(requests)),
