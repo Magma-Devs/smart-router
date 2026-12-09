@@ -7,8 +7,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tidwall/gjson"
+
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 )
 
 // A batch that holds a write and a read is split, and each part is relayed as a request of its own
@@ -123,7 +126,14 @@ func worseRelayEnd(writes, reads *relayEnd) *relayEnd {
 // A write whose object in the client's reply is the router's OUTCOME_UNKNOWN element makes the
 // request's outcome write_unknown, whatever its part's relay ended with (R-D: the router's unknown
 // write element "makes the batch's outcome router:OUTCOME_UNKNOWN"): a part whose node answered with
-// no element for a write ends ok or node_error, and the client is told the write may have run.
+// no element for a write ends ok or node_error, and the client is told the write may have run. The
+// event then reads as a write_unknown does: error "transaction status unclear: …"
+// (errUnclearWriteNoElement), error_code by the write_unknown rules (splitWriteUnknownCode) and the
+// write part's stop_reason, never the read part's beside a write's code.
+//
+// A write whose object is the router's rejected element (NODE_REPLY_UNFRAMED) in a request that would
+// otherwise end ok ends node_error, as a lone write a node refused does, with the error the write
+// part's reply carries (splitRejectedWriteError) and the write part's stop_reason.
 //
 // The client's reply is put back together from both parts (Part I R-O), so returned_to_client is read
 // per part: each part's attempt whose reply supplied the part's objects keeps it, one per part at most,
@@ -140,12 +150,20 @@ func (rpcss *RPCSmartRouterServer) splitRelayEnd(ctx context.Context, protocolMe
 	}
 	end.outcome, end.stopReason = decisive.outcome, decisive.stopReason
 	end.errorCode, end.errorText = decisive.errorCode, decisive.errorText
-	if split != nil && split.unknownWrite && end.outcome != relayOutcomeWriteUnknown {
-		end.outcome = relayOutcomeWriteUnknown
-		if w != nil {
-			end.errorCode = w.errorCode
-		}
-		end.errorText = relayEndText("the node's reply to the batch's writes holds no element for a write, so its outcome is unknown")
+	switch {
+	case split == nil || w == nil:
+	case split.unknownWrite && end.outcome != relayOutcomeWriteUnknown:
+		end.outcome, end.stopReason = relayOutcomeWriteUnknown, w.stopReason
+		end.errorCode = splitWriteUnknownCode(w, writes.err)
+		end.errorText = relayEndText(errUnclearWriteNoElement.Error())
+	case split.rejectedWrite && !split.unknownWrite && end.outcome == relayOutcomeOK:
+		end.outcome, end.stopReason = relayOutcomeNodeError, w.stopReason
+		end.errorCode, end.errorText = rpcss.splitRejectedWriteError(writes)
+	}
+	// The write part's own write_unknown can name no code (a copy whose reply did not pair, C5); the
+	// request's names one by the same rules.
+	if w != nil && end.outcome == relayOutcomeWriteUnknown && end.errorCode == "" {
+		end.errorCode = splitWriteUnknownCode(w, writes.err)
 	}
 	end.status = decisive.status
 	if result != nil {
@@ -187,4 +205,52 @@ func (rpcss *RPCSmartRouterServer) splitRelayEnd(ctx context.Context, protocolMe
 		end.txCode, end.txCodespace, end.txLog = w.txCode, w.txCodespace, w.txLog
 	}
 	return end
+}
+
+// splitWriteUnknownCode is the error_code of a split batch that ends write_unknown, w its write part's
+// relay_end and cause that part's error: the write_unknown rules on the write part
+// (relayEndWriteUnknownCode: the budget, a transport error that may have reached the node, an attempt
+// that may have run, the connection-level code of its error); else the write part's own error_code,
+// the node's error that names no write; else the code of the write part's first attempt that has one,
+// a node error or an upstream's error status with a body; else NODE_SERVER_ERROR: the node answered
+// and its reply holds no element for the write, the batch-shape row of Part I §1 (C5).
+func splitWriteUnknownCode(w *relayEnd, cause error) string {
+	if code := relayEndWriteUnknownCode(cause, w.attempts, requestRanOutOfRoad(w.stopReason)); code != "" {
+		return code
+	}
+	if w.errorCode != "" {
+		return w.errorCode
+	}
+	for i := range w.attempts {
+		if w.attempts[i].errorCode != "" {
+			return w.attempts[i].errorCode
+		}
+	}
+	return common.RouterErrorNodeServerError.Name
+}
+
+// splitRejectedWriteError is the error_code and error of a split batch whose write got the router's
+// rejected element while the request would otherwise end ok: those of a lone write a node refused,
+// the node error the client would have got. That is the first JSON-RPC error object of the write
+// part's reply, read by the registry under the reply's status, with its message. A reply that holds
+// none is read whole (UNKNOWN_ERROR when the registry has no verdict), with the element's sentence.
+func (rpcss *RPCSmartRouterServer) splitRejectedWriteError(writes partOutcome) (code, text string) {
+	status, body := partReplyStatus(writes), partReplyBody(writes)
+	answer, text := body, nodeReplyUnframedMessage
+	parsed := gjson.ParseBytes(body)
+	members := []gjson.Result{parsed}
+	if parsed.IsArray() {
+		members = arrayMembers(parsed)
+	}
+	for _, member := range members {
+		if member.Get("error").IsObject() {
+			answer = []byte(member.Raw)
+			if message := member.Get("error.message").String(); message != "" {
+				text = message
+			}
+			break
+		}
+	}
+	verdict, _ := classifyDirectRPCErrorIn(&routersession.HTTPStatusError{StatusCode: status, Body: answer}, rpcss.directRelayChainScope(), common.TransportJsonRPC)
+	return relayEndCode(verdict), relayEndText(text)
 }

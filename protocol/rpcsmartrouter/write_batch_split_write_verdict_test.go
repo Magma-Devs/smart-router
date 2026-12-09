@@ -1,6 +1,7 @@
 package rpcsmartrouter
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -16,6 +18,8 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
+	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	"github.com/magma-Devs/smart-router/utils/rand"
 )
 
@@ -217,24 +221,54 @@ func TestWriteBatchSplit_EachWritesHashIsAtItsOwnPlace(t *testing.T) {
 
 // A write its part's reply holds no element for gets the router's OUTCOME_UNKNOWN element, and that
 // makes the request's relay_end write_unknown (R-D: the router's unknown write element "makes the
-// batch's outcome router:OUTCOME_UNKNOWN"), so relay_end says what the client is told. A part of two
-// writes answered 200 by one result under id null, or with no id, says nothing of which write it
-// answers. Before, relay_end took the write part's own outcome, ok, while the client was told both
-// writes may have run.
+// batch's outcome router:OUTCOME_UNKNOWN"), so relay_end says what the client is told. The event then
+// reads as RELAY-END-EVENT.md's write_unknown does: an error_code by the write_unknown rules, never
+// empty (the write part's node error, else NODE_SERVER_ERROR: the reply holds no element for the
+// write), the error "transaction status unclear: …", and the write part's stop_reason, never the read
+// part's beside a write's code. A part of two writes answered 200 by results under id null, or with no
+// id, says nothing of which write they answer; one result for two writes does not pair (C5).
+//
+// Before round 7, relay_end took the write part's own outcome, ok, while the client was told both
+// writes may have run; round 7 left error_code empty on an array, wrote an error of its own, and took
+// the read part's stop_reason when the read part failed.
 func TestWriteBatchSplit_ARouterUnknownWriteElementMakesRelayEndWriteUnknown(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}
 	shortWriteBudget(t)
 	twoWrites := "[" + sendRawTransactionRequest(`"w1"`, evmRawTx) + "," + chainIDRequest + "," + sendRawTransactionRequest(`"w2"`, evmOtherRawTx) + "]"
-	for _, node := range []string{
-		`{"jsonrpc":"2.0","id":null,"result":"0x1234"}`,
-		`{"jsonrpc":"2.0","result":"0x1234"}`,
+	// failingReads answers a request that holds a write with node, and every read with a gateway's 503.
+	failingReads := func(node string) string {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			request, _ := io.ReadAll(r.Body)
+			if strings.Contains(string(request), "eth_sendRawTransaction") {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(node))
+				return
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("no healthy upstream"))
+		}))
+		t.Cleanup(server.Close)
+		return server.URL
+	}
+	answering := func(node string) string { return writeVerdictUpstream(t, http.StatusOK, node) }
+	nullResult := `{"jsonrpc":"2.0","id":null,"result":"0x1234"}`
+	for _, tc := range []struct {
+		name, node       string
+		upstream         func(string) string
+		code, stopReason string
+	}{
+		{"one result under null", nullResult, answering, common.RouterErrorUnknown.Name, "Stateful"},
+		{"one result with no id", `{"jsonrpc":"2.0","result":"0x1234"}`, answering, common.RouterErrorUnknown.Name, "Stateful"},
+		{"an array of two results under null", "[" + nullResult + "," + nullResult + "]", answering, common.RouterErrorNodeServerError.Name, "Success"},
+		{"an array of one result under null for two writes", "[" + nullResult + "]", answering, common.RouterErrorNodeServerError.Name, "Stateful"},
+		{"one result under null, every read refused", nullResult, failingReads, common.RouterErrorUnknown.Name, "Stateful"},
 	} {
-		t.Run(node, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			relayEnds := captureRelayEnds(t)
 			read := startFailedReplyRouter(t, writeIface("jsonrpc batch", "ETH1", "jsonrpc", http.MethodPost, "/", twoWrites),
-				writeVerdictUpstream(t, http.StatusOK, node), writeVerdictUpstream(t, http.StatusOK, node))()
+				tc.upstream(tc.node), tc.upstream(tc.node))()
 			require.Equal(t, http.StatusOK, read.status, read.body)
 			objects := batchReplyObjects(t, read)
 			require.Len(t, objects, 3, read.body)
@@ -249,9 +283,33 @@ func TestWriteBatchSplit_ARouterUnknownWriteElementMakesRelayEndWriteUnknown(t *
 			require.Equal(t, evmRawTxHash0+", -, "+evmOtherRawTxHash, read.header.Get(common.TX_HASH_HEADER_NAME))
 			lines := relayEnds()
 			require.Len(t, lines, 1)
-			require.Equal(t, relayOutcomeWriteUnknown, gjson.Get(lines[0], "outcome").String(), lines[0])
+			event := gjson.Parse(lines[0])
+			require.Equal(t, relayOutcomeWriteUnknown, event.Get("outcome").String(), lines[0])
+			require.Equal(t, tc.code, event.Get("error_code").String(), lines[0])
+			require.True(t, strings.HasPrefix(event.Get("error").String(), "transaction status unclear: "), lines[0])
+			require.Equal(t, tc.stopReason, event.Get("stop_reason").String(), lines[0])
 		})
 	}
+}
+
+// A write whose object is the router's rejected element (NODE_REPLY_UNFRAMED) does not leave the
+// request's relay_end ok with no error_code: it ends node_error, as a lone write a node refused does,
+// with the registry's verdict of the write part's reply, the node's message and the write part's
+// stop_reason. Before, a part whose relay ended ok kept ok and an empty error_code beside a client
+// told its write was rejected.
+func TestSplitRelayEnd_ARouterRejectedWriteElementIsANodeError(t *testing.T) {
+	rpcss := &RPCSmartRouterServer{listenEndpoint: &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"}}
+	reply := `[{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"insufficient funds for gas * price + value"}}]`
+	writes := partOutcome{
+		result:   &common.RelayResult{StatusCode: http.StatusOK, Reply: &pairingtypes.RelayReply{Data: []byte(reply)}},
+		relayEnd: &relayEnd{outcome: relayOutcomeOK, stopReason: "Success"},
+	}
+	reads := partOutcome{relayEnd: &relayEnd{outcome: relayOutcomeOK, stopReason: "Success"}}
+	end := rpcss.splitRelayEnd(context.Background(), nil, &writeBatchSplit{rejectedWrite: true}, time.Now(), reads, writes, nil, nil)
+	require.Equal(t, relayOutcomeNodeError, end.outcome)
+	require.Equal(t, common.RouterErrorChainInsufficientFunds.Name, end.errorCode)
+	require.Equal(t, "insufficient funds for gas * price + value", end.errorText)
+	require.Equal(t, "Success", end.stopReason)
 }
 
 // A write no object names is told it was rejected only when the lone write's reader reads the object

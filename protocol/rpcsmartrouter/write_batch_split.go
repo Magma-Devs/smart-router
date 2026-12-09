@@ -71,6 +71,10 @@ type writeBatchSplit struct {
 	// unknownWrite is set by writeBatchReply when a write's object in the client's reply is the router's
 	// OUTCOME_UNKNOWN element, which makes the request's outcome unknown (splitRelayEnd).
 	unknownWrite bool
+	// rejectedWrite is set by writeBatchReply when a write's object in the client's reply is the
+	// router's rejected element (NODE_REPLY_UNFRAMED): a node refused it, so the request did not end ok
+	// (splitRelayEnd).
+	rejectedWrite bool
 }
 
 // holdsAWriteAndARead reports whether protocolMessage is a JSON-RPC or Tendermint RPC batch that holds
@@ -249,6 +253,7 @@ func (rpcss *RPCSmartRouterServer) writeBatchReply(ctx context.Context, apiName 
 	split.writesRouterOnly = allRouterObjects(split, split.writes, routerWrites)
 	for _, verdict := range routerWrites {
 		split.unknownWrite = split.unknownWrite || verdict == writeOutcomeUnknown
+		split.rejectedWrite = split.rejectedWrite || verdict == writeOutcomeRejected
 	}
 	var body []byte
 	answered := 0

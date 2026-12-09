@@ -146,6 +146,11 @@ type writeVerdict struct {
 // that is not JSON-RPC.
 var errUnclearWriteErrorAnswer = &unclearWriteError{reason: "a node answered with an error that does not prove the transaction was refused"}
 
+// errUnclearWriteNoElement: a split batch's write part was answered, and the node's reply holds no
+// element for this write (Part I R-O: "an element missing from it, or present with an id the router
+// did not send, is may have run for that copy"), or one object that does not prove it was refused.
+var errUnclearWriteNoElement = &unclearWriteError{reason: "the node's reply to the batch's writes holds no element that settles this write"}
+
 // copyEvidence is what one copy's failure proves about the write.
 type copyEvidence int
 
