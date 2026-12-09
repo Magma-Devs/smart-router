@@ -390,7 +390,7 @@ var _ chainlib.RelayRejectionReporter = (*RPCSmartRouterServer)(nil)
 func (rpcss *RPCSmartRouterServer) writeRelayEnd(ctx context.Context, in relayEndInput) {
 	end := rpcss.buildRelayEnd(ctx, in)
 	if hold, _ := ctx.Value(relayEndHoldKey{}).(*relayEndHold); hold != nil {
-		hold.end = end
+		hold.end, hold.processor = end, in.processor
 		return
 	}
 	emitRelayEnd(end)

@@ -11,6 +11,7 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 )
 
@@ -23,9 +24,12 @@ import (
 // returns, and the request reads it after waiting for both parts.
 //
 // It also keeps how each of the part's replies paired with the part's requests on the router's own
-// ids (notePairing), which the request reads to put its reply back together (partReplyObjects).
+// ids (notePairing), which the request reads to put its reply back together (partReplyObjects), and
+// the part's relay processor, whose copies a write the reply holds no element for is read across
+// (writePartCopies).
 type relayEndHold struct {
-	end *relayEnd
+	end       *relayEnd
+	processor *relaycore.RelayProcessor
 
 	mu       sync.Mutex
 	pairings []replyPairing

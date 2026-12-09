@@ -504,3 +504,97 @@ func TestWriteBatchSplit_ASlotUsedAnswerOrAnArraysUnnamedObjectNeverRejectsAWrit
 		})
 	}
 }
+
+// hangingWriteUpstream answers reads with their recorded answer and never answers a request that holds
+// a write: it holds it until the router gives up on it.
+func hangingWriteUpstream(t *testing.T) string {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		request, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(request), "eth_sendRawTransaction") {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(5 * time.Second):
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":` + gjson.GetBytes(request, "id").Raw + `,"result":` + recordedAnswer(gjson.GetBytes(request, "method").String()) + `}`))
+	}))
+	t.Cleanup(server.Close)
+	return server.URL
+}
+
+// A write no element names gets its R-L outcome across every copy of its part, not the outcome of
+// the one copy whose reply the part forwarded: "Each write element gets its R-L outcome across every
+// copy: accepted if any copy took it, then unknown, rejected and not_sent in R-L's order" (Part I R-O).
+// Each copy is read for the write as the single-write rules read it: a 401, 402 or 403 refuses it, an
+// array that holds no element for it may have run, one object is the node's answer only when the
+// registry flags it as a refusal and it does not say the transaction's slot is used. Unknown when any
+// copy may have run, else rejected when any copy refused it. Each case runs many times, as which copy
+// comes back first, and is forwarded, is a race; a case with an upstream that never answers has no
+// race (the other copy is always first) and runs fewer times, as each run waits out the write budget.
+//
+// A 403 refuses the write whatever its body, an array included: beside an "insufficient funds" under
+// 200 (the part forwards the node's answer and states no verdict), the 403 array's copy is rejected.
+// Two 403 arrays are rejected by the part's own verdict (every copy refused, R-L), before any copy is
+// read for the write.
+//
+// Before, the verdict was the forwarded copy's: beside a nonce too low or an "already known" on the
+// other upstream, an "insufficient funds" told each write rejected whenever it came back first, so a
+// client signed again a transaction another node may have run.
+func TestWriteBatchSplit_AWriteNoElementNamesIsReadAcrossEveryCopy(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	twoWrites := "[" + sendRawTransactionRequest(`"w1"`, evmRawTx) + "," + chainIDRequest + "," + sendRawTransactionRequest(`"w2"`, evmOtherRawTx) + "]"
+	nonceTooLow := `{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"nonce too low"}}`
+	insufficientFunds := `{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"insufficient funds for gas * price + value"}}`
+	alreadyKnown := `{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"already known"}}`
+	forbidden := `{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"forbidden"}}`
+	answering := func(status int, body string) func() string {
+		return func() string { return writeVerdictUpstream(t, status, body) }
+	}
+	for _, tc := range []struct {
+		name    string
+		a, b    func() string
+		outcome string
+		runs    int
+	}{
+		{"A nonce too low, B insufficient funds", answering(http.StatusOK, nonceTooLow), answering(http.StatusOK, insufficientFunds), writeOutcomeUnknown, 20},
+		{"A already known, B insufficient funds", answering(http.StatusOK, alreadyKnown), answering(http.StatusOK, insufficientFunds), writeOutcomeUnknown, 20},
+		{"A insufficient funds, B insufficient funds", answering(http.StatusOK, insufficientFunds), answering(http.StatusOK, insufficientFunds), writeOutcomeRejected, 20},
+		{"A 403, B insufficient funds", answering(http.StatusForbidden, forbidden), answering(http.StatusOK, insufficientFunds), writeOutcomeRejected, 20},
+		{"A 403 array, B insufficient funds", answering(http.StatusForbidden, "["+forbidden+"]"), answering(http.StatusOK, insufficientFunds), writeOutcomeRejected, 20},
+		{"A 403, B 503", answering(http.StatusForbidden, forbidden), answering(http.StatusServiceUnavailable, "no healthy upstream"), writeOutcomeUnknown, 20},
+		{"A insufficient funds, B timeout", answering(http.StatusOK, insufficientFunds), func() string { return hangingWriteUpstream(t) }, writeOutcomeUnknown, 5},
+		{"A 403 array, B 403 array", answering(http.StatusForbidden, "["+forbidden+"]"), answering(http.StatusForbidden, "["+forbidden+"]"), writeOutcomeRejected, 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, relayOutcome := chainlib.RouterReplyOutcomeUnknown, relayOutcomeWriteUnknown
+			if tc.outcome == writeOutcomeRejected {
+				code, relayOutcome = chainlib.RouterReplyNodeReplyUnframed, relayOutcomeNodeError
+			}
+			for run := 0; run < tc.runs; run++ {
+				relayEnds := captureRelayEnds(t)
+				read := startFailedReplyRouter(t, writeIface("jsonrpc batch", "ETH1", "jsonrpc", http.MethodPost, "/", twoWrites), tc.a(), tc.b())()
+				require.Equal(t, http.StatusOK, read.status, "run %d: %s", run, read.body)
+				objects := batchReplyObjects(t, read)
+				require.Len(t, objects, 3, read.body)
+				for i, position := range []int{0, 2} {
+					var write routerWriteReply
+					require.NoError(t, json.Unmarshal(objects[position], &write), string(objects[position]))
+					require.Equal(t, code.Code, write.Error.Code, "run %d: %s", run, objects[position])
+					require.Equal(t, code.Name, write.Error.Data["router_error"])
+					require.Equal(t, tc.outcome, write.Error.Data["write_outcome"])
+					require.Equal(t, []string{evmRawTxHash0, evmOtherRawTxHash}[i], write.Error.Data["tx_hash"])
+				}
+				require.Equal(t, tc.outcome+", -, "+tc.outcome, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME), "run %d", run)
+				lines := relayEnds()
+				require.Len(t, lines, 1)
+				require.Equal(t, relayOutcome, gjson.Get(lines[0], "outcome").String(), "run %d: %s", run, lines[0])
+			}
+		})
+	}
+}
