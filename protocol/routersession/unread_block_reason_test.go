@@ -123,6 +123,12 @@ func TestUnreadBlockReason_ALookupThatFailedIsUpstreamLookupFailedFromMemoryToo(
 	go func() { _ = srv.Serve(lis) }()
 	t.Cleanup(srv.Stop)
 	g := directConnOver(t, lis)
+	// grpcreflect's client asks v1alpha after the v1 request the node failed, and the node answers that
+	// it serves no v1alpha, which the resolver remembers for one reflection-timeout as a node that
+	// serves no reflection. With the defaults that memory (5 s) lapses well before the snapshot's
+	// (30 s). The snapshot's is cut to 1 s here, so the url's reflection-timeout is cut below it, to
+	// keep that order.
+	g.nodeUrl.GrpcConfig.ReflectionTimeout = 500 * time.Millisecond
 	remote := dyncodec.NewSnapshotRemote(connectionSnapshots{g: g})
 	awaitSnapshot(t, remote)
 	snapshot := g.PeekReflectionSnapshot()
