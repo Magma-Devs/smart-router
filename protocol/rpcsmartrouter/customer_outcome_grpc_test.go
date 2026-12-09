@@ -113,6 +113,52 @@ func TestCustomerOutcome_AMadeUpGRPCMethodIsCutTo64Bytes(t *testing.T) {
 	require.Zero(t, counters.sum(t, "smartrouter_default_method_overflow_total", nil), "the cut label is a shape of the budget, not an overflow")
 }
 
+// Part I line 904 cuts an unlisted method's label to its first 64 bytes, so two unlisted names that
+// share those bytes share one label. The gRPC listener drops the call's leading slash
+// (grpcproxy.go), so the label is "Default-" and 56 bytes of the caller's name. Real pairs exist. On
+// a chain whose spec does not import specs/ibc.json, the interchain-accounts controller's
+// Query/InterchainAccount and Query/Params share
+// "Default-ibc.applications.interchain_accounts.controller.v1.Query": the method part is past the
+// cut. Through the real gRPC listener, the two calls share that label on
+// smartrouter_requests_outcome_total and smartrouter_customer_requests_total. relay_end.method names
+// each whole, up to relayEndMethodLimit (256 bytes), and that is where the weekly spec-gap review
+// finds them.
+func TestCustomerOutcome_TwoUnlistedGRPCMethodsSharingTheirFirst64BytesShareALabel(t *testing.T) {
+	read := captureRelayEnds(t)
+	counters := newOutcomeCounters(t)
+	var addrs []string
+	for range 2 {
+		addr, _ := startReflectingNode(t)
+		addrs = append(addrs, addr)
+	}
+	client, _, _ := startProtobufCheckRouterConfigured(t, func(server *RPCSmartRouterServer) { counters.on(server) },
+		undescribedReadMethod, undescribedWriteMethod, addrs...)
+
+	const service = "ibc.applications.interchain_accounts.controller.v1.Query"
+	pair := []string{service + "/InterchainAccount", service + "/Params"}
+	for _, method := range pair {
+		_, _, err := invokeRaw(t, client, method, []byte(`{"id":"7"}`))
+		require.Equal(t, codes.Unimplemented, status.Code(err), "%s: %v", method, err)
+	}
+	label := chainlib.DefaultApiName + service
+	require.Len(t, label, 64)
+	for _, family := range []string{"smartrouter_requests_outcome_total", "smartrouter_customer_requests_total"} {
+		require.Equal(t, 2.0, counters.sum(t, family, nil), "%s: two requests", family)
+		require.Equal(t, 2.0, counters.sum(t, family, map[string]string{"method": label}), "%s: one label for both", family)
+	}
+
+	lines := read()
+	for _, method := range pair {
+		named := 0
+		for _, line := range lines {
+			if strings.Contains(line, `"method":"`+chainlib.DefaultApiName+method+`"`) {
+				named++
+			}
+		}
+		require.Equal(t, 1, named, "relay_end.method names %s whole, once; relay_end lines: %d", method, len(lines))
+	}
+}
+
 // A request a listener refuses itself and never hands to the relay is counted once, as a request
 // refused while it was parsed is: router:REQUEST_REFUSED (R-C, the ticket's Expected 3), and on no
 // customer family. Through the real gRPC listener, a call its gate refuses, each answered

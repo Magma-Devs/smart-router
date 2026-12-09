@@ -43,6 +43,12 @@ const (
 	// Default-REDACTED on smartrouter_requests_outcome_total (RelayMetrics.MethodWithheld). On the
 	// families that keep main's name it keeps main's shape and is cut like any other
 	// (cutsUnlistedMethodLabel).
+	//
+	// Two unlisted names that share their first 64 bytes share one label. "Default-" leaves 56 bytes
+	// of a gRPC name (the listener drops the call's leading slash), so the interchain-accounts
+	// controller's Query/InterchainAccount and Query/Params, on a chain whose spec does not list them,
+	// are both "Default-ibc.applications.interchain_accounts.controller.v1.Query". relay_end.method
+	// keeps each name whole, up to 256 bytes, and that is where the weekly spec-gap review finds it.
 	maxUnlistedMethodLabelBytes = 64
 
 	// defaultMethodIDPlaceholder stands in for a path segment that carries a concrete

@@ -716,7 +716,13 @@ spec's and is never cut. REST keeps its path shape above. A Tendermint method a 
 with no body as named by URL, as `relay_end.method` does. On the families that keep main's name,
 `smartrouter_customer_requests_total` and the per-endpoint families, a URI name keeps main's shape,
 now cut to 64 bytes. Main left it as long as the path. Every family the shared normaliser labels is
-cut. The
+cut. Two unlisted names that share their first 64 bytes share one label. `Default-` leaves 56 bytes
+of a gRPC name, since the listener drops the call's leading slash. So on a chain whose spec does not
+list them, the interchain-accounts controller's `Query/InterchainAccount` and `Query/Params` are
+both `Default-ibc.applications.interchain_accounts.controller.v1.Query`, and the seven
+`interchain_security.ccv.provider.v1.Query/QueryConsumer*` methods make three labels. The label
+counts the requests. `relay_end.method` keeps each name whole, up to 256 bytes, and that is where
+the weekly spec-gap review finds which method was asked. The
 rules are in
 [`url_method_label.go`](../protocol/metrics/url_method_label.go) and
 [`default_method_label.go`](../protocol/metrics/default_method_label.go).

@@ -93,6 +93,24 @@ func TestAnUnlistedMethodLabelIsCutTo64BytesWithControlCharactersEscaped(t *test
 		require.Equal(t, BatchMethodPrefix+madeUp[:maxUnlistedMethodLabelBytes]+batchSignatureElementSeparator+"eth_chainId", label)
 	})
 
+	t.Run("unlisted names that share their first 64 bytes share a label", func(t *testing.T) {
+		m := newTestMetricsManager(t)
+		// The seven Query/QueryConsumer* methods specs/cosmoshub.json lists, on a chain whose spec does
+		// not. "Default-" leaves 56 bytes of a gRPC name, as the gRPC listener drops the call's leading
+		// slash, which ends one byte past "QueryConsumer": seven names, three labels.
+		const consumer = "interchain_security.ccv.provider.v1.Query/QueryConsumer"
+		labels := map[string][]string{}
+		for _, suffix := range []string{"ChainOptedInValidators", "ChainStarts", "ChainStops", "Chains", "ChainsValidatorHasToValidate", "Genesis", "Validators"} {
+			label := m.normalizeMethodLabelFor("GRPCTEST", grpc, defaultName(consumer+suffix))
+			labels[label] = append(labels[label], suffix)
+		}
+		require.Equal(t, map[string][]string{
+			defaultName(consumer + "C"): {"ChainOptedInValidators", "ChainStarts", "ChainStops", "Chains", "ChainsValidatorHasToValidate"},
+			defaultName(consumer + "G"): {"Genesis"},
+			defaultName(consumer + "V"): {"Validators"},
+		}, labels)
+	})
+
 	t.Run("a name in a batch takes the form it takes alone", func(t *testing.T) {
 		m := newTestMetricsManager(t)
 		inABatch := func(name string) string {
