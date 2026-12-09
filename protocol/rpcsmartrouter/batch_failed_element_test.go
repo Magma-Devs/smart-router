@@ -370,10 +370,10 @@ func TestJSONRPCListener_ACachedBatchWithAFailedElementIsNotServed(t *testing.T)
 	}
 }
 
-// A batch entry is read once on lookup (readCachedEntry): the batch check's verdict on its elements is
-// carried to classifyCachedEntry, which takes it instead of walking the elements a second time. The
-// carried verdict decides here against the bytes, which shows the walk is not repeated; a zero read
-// still reads the bytes. The primary tier's pass-over log reads the same verdict's reason.
+// A batch entry is read once on lookup (readCachedEntry): a clean batch is served, and
+// classifyCachedEntry does not walk its elements a second time; a zero read still reads the bytes. A
+// batch with a failed element is passed over whatever --batch-node-error-on-any says, and the primary
+// tier's pass-over log reads the lookup's own reason.
 func TestCachedEntryRead_ABatchIsReadOnceOnLookup(t *testing.T) {
 	msg := ethProtocolMessage(t, ethJsonRPCParser(t), threeBalances(), batchFailedElementTip)
 	clean := "[" + fmt.Sprintf(answeredElement, 1, 5) + "," + fmt.Sprintf(answeredElement, 2, 6) + "," + fmt.Sprintf(answeredElement, 3, 7) + "]"
@@ -387,20 +387,33 @@ func TestCachedEntryRead_ABatchIsReadOnceOnLookup(t *testing.T) {
 		read = readCachedEntry(msg, spectypes.APIInterfaceJsonRPC, []byte(mixed), 0)
 		require.Equal(t, "a batch element failed", read.passOver, "passed over whatever the flag says")
 		require.True(t, read.batchRead)
-		require.Equal(t, onAny, read.batchSaysError, "the flag decides only whether the batch check calls it a node error")
 	}
 	withBatchNodeErrorOnAny(t, false)
 
-	carried := cachedEntryRead{batchRead: true, batchSaysError: true, batchErrorMessage: "carried"}
-	isNodeError, _ := classifyCachedEntry(context.Background(), msg, metrics.CacheTierPrimary, cacheReply, []byte(clean), carried)
-	require.True(t, isNodeError, "the carried verdict decides; the clean bytes are not walked again")
-	isNodeError, _ = classifyCachedEntry(context.Background(), msg, metrics.CacheTierPrimary, cacheReply, []byte(clean), cachedEntryRead{})
-	require.False(t, isNodeError, "with no read carried, the bytes are read here")
+	counting := &checkCountingProtocolMessage{ProtocolMessage: msg}
+	read = readCachedEntry(msg, spectypes.APIInterfaceJsonRPC, []byte(clean), http.StatusOK)
+	isNodeError, _ := classifyCachedEntry(context.Background(), counting, metrics.CacheTierPrimary, cacheReply, []byte(clean), read)
+	require.False(t, isNodeError)
+	require.Zero(t, counting.checks, "the lookup read the batch; it is not walked again")
+	isNodeError, _ = classifyCachedEntry(context.Background(), counting, metrics.CacheTierPrimary, cacheReply, []byte(clean), cachedEntryRead{})
+	require.False(t, isNodeError)
+	require.Equal(t, 1, counting.checks, "with no read carried, the bytes are read here")
 
 	hit, unusable, _, read := primaryLookupVerdict(nil, &pairingtypes.CacheRelayReply{Reply: &pairingtypes.RelayReply{Data: []byte(mixed)}}, spectypes.APIInterfaceJsonRPC, msg)
 	require.False(t, hit)
 	require.False(t, unusable)
 	require.Equal(t, "a batch element failed", read.passOver, "the log line's reason comes from the lookup's read")
+}
+
+// checkCountingProtocolMessage counts the CheckResponseError calls made on it.
+type checkCountingProtocolMessage struct {
+	chainlib.ProtocolMessage
+	checks int
+}
+
+func (m *checkCountingProtocolMessage) CheckResponseError(data []byte, httpStatusCode int) (bool, string) {
+	m.checks++
+	return m.ProtocolMessage.CheckResponseError(data, httpStatusCode)
 }
 
 // The sender marks a batch with a failed element so the header and the cache skip hold, under either
@@ -527,7 +540,7 @@ func TestCacheWrite_SkipsABatchReplyWhoseCountDiffers(t *testing.T) {
 
 // uncachedReplyReason holds a batch reply to its request's element count on the walk that reads the
 // empty results. A reply it cannot count (truncated, or not an array) is left to the other gates, and
-// a request that is no batch is read as emptyResultReason reads it.
+// a request that is no batch is held to the empty-result rule only.
 func TestUncachedReplyReason_ABatchReplyIsHeldToItsRequestCount(t *testing.T) {
 	msg := ethProtocolMessage(t, ethJsonRPCParser(t), threeBalances(), batchFailedElementTip)
 	single := ethProtocolMessage(t, ethJsonRPCParser(t), `{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}`, batchFailedElementTip)

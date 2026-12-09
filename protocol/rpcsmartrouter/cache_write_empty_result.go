@@ -11,8 +11,9 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// emptyResultReason names why a JSON-RPC or Tendermint RPC reply answers with nothing, or returns ""
-// when it carries an answer. Such a reply is never written to the cache, and one already there is
+// uncachedReplyReason names why a JSON-RPC or Tendermint RPC reply is never written to the cache, and
+// never served from it, or returns "" when neither rule refuses it. The first rule: the reply answers
+// with nothing. Such a reply is never written to the cache, and one already there is
 // never served (MAG-5249; rulebook Part IV sections 3.4 and 6, Part I rule R-F). Read on those two
 // interfaces only: REST has noAnswerForBlockAtOrBelowTip, GraphQL has graphQLReplyCacheExclusion.
 //
@@ -33,12 +34,8 @@ import (
 // A batch is judged element by element: the batch is one entry under one key, so one element that
 // answers with nothing would be replayed to every caller of the batch. Only the result member is
 // read. An error reply is not an answer either, but the node-error gate refuses it first.
-func emptyResultReason(apiInterface string, data []byte) string {
-	return replyCacheRefusal(apiInterface, data, -1)
-}
-
-// uncachedReplyReason is emptyResultReason with a batch's reply also held to its request: a batch reply
-// whose element count differs from the request's is never written to the cache, and one already there
+//
+// The second rule holds a batch's reply to its request: a batch reply whose element count differs from the request's is never written to the cache, and one already there
 // is never served (MAG-5061; Part I R-O: "a batch reply with fewer or more elements than the request,
 // or foreign ids, is C5", and a batch is "cached only if every element is a non-null C1"). The count is
 // taken on the walk that reads the empty results, so it costs no second read.
@@ -53,8 +50,8 @@ func emptyResultReason(apiInterface string, data []byte) string {
 // request's whole, so a batch holding a notification, which a node answers with no element, is not
 // cached either: that costs a cache hit, never a wrong reply.
 //
-// chainMessage is the request the reply answers; one that is no batch, or nil, is read as
-// emptyResultReason reads it.
+// chainMessage is the request the reply answers; one that is no batch, or nil, is held to the first
+// rule only.
 func uncachedReplyReason(chainMessage chainlib.ChainMessageForSend, apiInterface string, data []byte) string {
 	requested := -1
 	if elements, isBatch := chainlib.BatchElements(chainMessage); isBatch {
@@ -63,7 +60,7 @@ func uncachedReplyReason(chainMessage chainlib.ChainMessageForSend, apiInterface
 	return replyCacheRefusal(apiInterface, data, requested)
 }
 
-// replyCacheRefusal is emptyResultReason and uncachedReplyReason's one read of data. requested is the
+// replyCacheRefusal is uncachedReplyReason's one read of data. requested is the
 // batch request's element count, or negative when the request is no batch or is not known.
 func replyCacheRefusal(apiInterface string, data []byte, requested int) string {
 	switch apiInterface {
@@ -157,7 +154,7 @@ func emptyResult(obj []byte) string {
 // knows exists: the request names a concrete height, that height is at or below the router's tip, and
 // the body answers nothing (restReplySaysNothing). Such a reply is never written to the cache
 // (MAG-5307). The JSON-RPC form of this rule, a null for such a block (MAG-4124), is now a case of
-// emptyResultReason, which refuses a null or [] result on any block.
+// uncachedReplyReason, which refuses a null or [] result on any block.
 //
 // A REST chain that answers every request with a 2xx says "not found" in its own words. java-tron
 // answers POST /wallet/getblockbynum {"num": N} for a block it does not have with 200 {}, and

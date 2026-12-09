@@ -3115,21 +3115,17 @@ func resolveCachedEntryKind(ctx context.Context, cacheReply *pairingtypes.CacheR
 // decides from the recorded status, so an error body under a 2xx status still passes
 // there. tier names the caller in the log line only.
 //
-// read is the lookup's own read of the entry (readCachedEntry). When it read a batch's elements,
-// its verdict stands in for CheckResponseError, which on a batch is the same walk (the batch
-// check, which reads neither the ids nor the status), so a batch entry is read once (MAG-5061,
-// MAG-5810). data then differs from what read saw only by the ids the output formatter put back:
-// a GUID placeholder has already returned above. A zero read reads the entry here.
+// read is the lookup's own read of the entry (readCachedEntry). When it read a batch's elements, the
+// batch is not read again (MAG-5061, MAG-5810): CheckResponseError on a batch is the same walk, and a
+// batch entry that walk found a failed element in was passed over as a miss before it reached here
+// (Part I R-O), so a served batch entry never reads as a node error by its contents. A zero read
+// reads the entry here.
 func classifyCachedEntry(ctx context.Context, protocolMessage chainlib.ProtocolMessage, tier string, cacheReply *pairingtypes.CacheRelayReply, data []byte, read cachedEntryRead) (isNodeError bool, resolvedData []byte) {
 	isNodeError, resolvedData = resolveCachedEntryKind(ctx, cacheReply, data)
-	if isNodeError {
-		return true, resolvedData
+	if isNodeError || read.batchRead {
+		return isNodeError, resolvedData
 	}
-	contentSaysError, errorMessage := read.batchSaysError, read.batchErrorMessage
-	if !read.batchRead {
-		contentSaysError, errorMessage = protocolMessage.CheckResponseError(resolvedData, cacheReply.GetStatusCode())
-	}
-	if contentSaysError {
+	if contentSaysError, errorMessage := protocolMessage.CheckResponseError(resolvedData, cacheReply.GetStatusCode()); contentSaysError {
 		utils.FormatDebug(tier+" cache entry served as a node error by its contents",
 			utils.LogAttr("GUID", ctx),
 			utils.LogAttr("error", errorMessage),
@@ -3209,12 +3205,9 @@ func primaryLookupVerdict(cacheError error, cacheReply *pairingtypes.CacheRelayR
 type cachedEntryRead struct {
 	// passOver names why the entry is passed over as a miss, or is "" to serve it.
 	passOver string
-	// batchRead is set when the entry answers a batch and its elements were read; batchSaysError and
-	// batchErrorMessage are then the batch check's verdict on them, which classifyCachedEntry takes in
-	// place of reading them again.
-	batchRead         bool
-	batchSaysError    bool
-	batchErrorMessage string
+	// batchRead is set when the entry answers a batch and its elements were read, so
+	// classifyCachedEntry does not read them again.
+	batchRead bool
 }
 
 // readCachedEntry is the lookup's one read of a cache entry of either tier: whether it is passed over
@@ -3222,7 +3215,7 @@ type cachedEntryRead struct {
 // batch check's verdict. Each entry passed over is a reply this router never writes
 // (tryCacheWriteResolved), so a hit on one must come from a router before the rule or from another
 // writer, and serving it would replay what the rule keeps out of the cache:
-//   - a JSON-RPC or Tendermint RPC result of null or [] (emptyResultReason, MAG-5249);
+//   - a JSON-RPC or Tendermint RPC result of null or [] (uncachedReplyReason, MAG-5249);
 //   - a batch reply whose element count differs from the request's (uncachedReplyReason, MAG-5061;
 //     Part I R-O). Which element answers which request, the ids, is ticket 5279's (#957);
 //   - a batch with an element its chain's rule reads as failed, which the router never caches
@@ -3235,7 +3228,7 @@ type cachedEntryRead struct {
 // chainMessage is the request the entry answers; a message that is not a batch is not read again.
 // recordedStatus is the status the entry's writer recorded, zero read as 200. A batch entry is walked
 // twice in all: once in place for its null or [] results and its count (uncachedReplyReason), once
-// by its chain's batch check, whose verdict classifyCachedEntry reuses (batchRead).
+// by its chain's batch check for a failed element; classifyCachedEntry does not walk it again (batchRead).
 func readCachedEntry(chainMessage chainlib.ChainMessage, apiInterface string, data []byte, recordedStatus int) cachedEntryRead {
 	if why := uncachedReplyReason(chainMessage, apiInterface, data); why != "" {
 		return cachedEntryRead{passOver: why}
@@ -3243,11 +3236,13 @@ func readCachedEntry(chainMessage chainlib.ChainMessage, apiInterface string, da
 	if recordedStatus == 0 {
 		recordedStatus = http.StatusOK
 	}
-	hasError, errorMessage, hasFailedElement, isBatch := chainlib.CheckBatchResponse(chainMessage, data, recordedStatus)
+	// The batch check's node-error verdict implies a failed element (chainlib.CheckBatchResponse), so
+	// the failed-element answer alone decides: such an entry is passed over, whatever the flag says.
+	_, _, hasFailedElement, isBatch := chainlib.CheckBatchResponse(chainMessage, data, recordedStatus)
 	if !isBatch {
 		return cachedEntryRead{}
 	}
-	read := cachedEntryRead{batchRead: true, batchSaysError: hasError, batchErrorMessage: errorMessage}
+	read := cachedEntryRead{batchRead: true}
 	if hasFailedElement {
 		read.passOver = "a batch element failed"
 	}
@@ -6116,7 +6111,7 @@ func unverifiedURL(endpoint *routersession.Endpoint) bool {
 // - Response is a node error, or a batch with a failed element (HasFailedBatchElement)
 // - Response body is larger than cacheMaxEntryBytes (--cache-max-entry-bytes)
 // - Requested block is NOT_APPLICABLE
-// - Reply is a JSON-RPC or Tendermint result of null or [], or a batch with such an element (emptyResultReason)
+// - Reply is a JSON-RPC or Tendermint result of null or [], or a batch with such an element (uncachedReplyReason)
 // - Reply is a batch whose element count differs from the request's (uncachedReplyReason, Part I R-O)
 // - REST reply answers nothing ({}, an error document) for a concrete block at or below the router's tip (noAnswerForBlockAtOrBelowTip)
 // - Reply is a GraphQL reply with an error, or with a root field that is null or [] (graphQLReplyCacheExclusion)

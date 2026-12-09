@@ -88,8 +88,9 @@ func TestCacheWriteNeverKeepsAnEmptyJSONRPCResult(t *testing.T) {
 	}
 }
 
-// emptyResultReason names a null or [] result, in a single reply or in any element of a batch, on
-// JSON-RPC and Tendermint RPC only, and reads no further than the result member.
+// uncachedReplyReason, with no batch request to hold the reply to, names a null or [] result, in a
+// single reply or in any element of a batch, on JSON-RPC and Tendermint RPC only, and reads no further
+// than the result member.
 func TestEmptyResultReason(t *testing.T) {
 	for _, tc := range []struct {
 		apiInterface string
@@ -129,7 +130,7 @@ func TestEmptyResultReason(t *testing.T) {
 		{spectypes.APIInterfaceRest, `[]`, ""},
 		{spectypes.APIInterfaceGraphQL, `{"data":{"transaction":null}}`, ""},
 	} {
-		require.Equal(t, tc.want, emptyResultReason(tc.apiInterface, []byte(tc.reply)), "%s %s", tc.apiInterface, tc.reply)
+		require.Equal(t, tc.want, uncachedReplyReason(nil, tc.apiInterface, []byte(tc.reply)), "%s %s", tc.apiInterface, tc.reply)
 	}
 }
 
