@@ -92,11 +92,14 @@ expect_result() {
 
 # expect_clean_error <label> <method> <params> — pass if we get a well-formed JSON-RPC
 # error (or result) rather than an empty body / router-level failure. Used for the
-# skipped-slot path where an error IS the correct, graceful outcome.
+# skipped-slot path where an error IS the correct, graceful outcome. A reply the router
+# wrote itself (NO_PROVIDERS, NO_PROVIDER_ANSWER, REQUEST_REFUSED, ...) names its router
+# error in error.data.router_error; a node's own error does not. Older builds wrote
+# "No pairings available" instead.
 expect_clean_error() {
     local label="$1" method="$2" params="$3" resp
     resp="$(rpc "$method" "$params")"
-    if echo "$resp" | grep -Eq '"(result|error)"' && ! echo "$resp" | grep -qi 'No pairings'; then
+    if echo "$resp" | grep -Eq '"(result|error)"' && ! echo "$resp" | grep -Eqi '"router_error"|No pairings'; then
         green "  PASS  $label (graceful response)"
         PASS=$((PASS + 1))
     else
