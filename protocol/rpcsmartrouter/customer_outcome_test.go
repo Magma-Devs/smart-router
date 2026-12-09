@@ -281,8 +281,8 @@ func TestCustomerOutcome_NotFoundRow(t *testing.T) {
 		name, chainID, request, reply string
 		verdict                       *common.RouterError
 	}{
-		{"Solana's -32009", "SOLANA", solanaGetBlock, solanaSlotMissing, common.RouterErrorChainSolanaMissingLongTerm},
-		{"bitcoind's other -5, until ticket 5279", "BTC", bitcoindGetRawTransactionV2, bitcoindOtherMinus5V2, common.RouterErrorChainBitcoinInvalidAddressOrKey},
+		{"Solana's -32009", "SOLANA", solanaGetBlockOfSlotOne, solanaSlotMissing, common.RouterErrorChainSolanaMissingLongTerm},
+		{"bitcoind's other -5, until ticket 5279", "BTC", bitcoindGetTxOutProofV2, bitcoindTxNotYetInBlockV2, common.RouterErrorChainBitcoinInvalidAddressOrKey},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			if row.verdict.Reason != spectypes.ErrorReasonNotFound {
@@ -322,15 +322,21 @@ func TestCustomerOutcome_NotFoundRow(t *testing.T) {
 	}
 }
 
-// bitcoindOtherMinus5V2 is a -5 no other bitcoind row reads (CHAIN_BITCOIN_INVALID_ADDRESS_OR_KEY), in
-// the 200 a JSON-RPC 2.0 request gets from bitcoind 28 and later.
-const bitcoindOtherMinus5V2 = `{"jsonrpc":"2.0","error":{"code":-5,"message":"Unknown filtertype"},"id":"rf"}`
-
-// solanaGetBlock asks for a slot, and solanaSlotMissing is the answer of a node that does not hold it:
-// skipped, or missing in long-term storage (-32009).
+// bitcoindGetTxOutProofV2 asks for a transaction's proof of inclusion, and bitcoindTxNotYetInBlockV2
+// is the answer of a node that holds no block with the transaction: one that keeps no transaction
+// index once the transaction's outputs are spent, or one behind the block that holds it. It is a -5
+// no narrower bitcoind row reads (CHAIN_BITCOIN_INVALID_ADDRESS_OR_KEY), in the 200 a JSON-RPC 2.0
+// request gets from bitcoind 28 and later.
 const (
-	solanaGetBlock    = `{"jsonrpc":"2.0","id":1,"method":"getBlock","params":[1,{"encoding":"json","maxSupportedTransactionVersion":0}]}`
-	solanaSlotMissing = `{"jsonrpc":"2.0","error":{"code":-32009,"message":"Slot 1 was skipped, or missing in long-term storage"},"id":1}`
+	bitcoindGetTxOutProofV2   = `{"jsonrpc":"2.0","id":"rf","method":"gettxoutproof","params":[["4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b"]]}`
+	bitcoindTxNotYetInBlockV2 = `{"jsonrpc":"2.0","error":{"code":-5,"message":"Transaction not yet in block"},"id":"rf"}`
+)
+
+// solanaGetBlockOfSlotOne asks for slot 1, and solanaSlotMissing is the answer of a node that does
+// not hold it: skipped, or missing in long-term storage (-32009).
+const (
+	solanaGetBlockOfSlotOne = `{"jsonrpc":"2.0","id":1,"method":"getBlock","params":[1,{"encoding":"json","maxSupportedTransactionVersion":0}]}`
+	solanaSlotMissing       = `{"jsonrpc":"2.0","error":{"code":-32009,"message":"Slot 1 was skipped, or missing in long-term storage"},"id":1}`
 )
 
 // A write whose outcome is unknown is a failure, counted outcome_unknown.
