@@ -243,9 +243,10 @@ func protocolErrorAnswer(protocolError relaycore.RelayError, scope common.ChainS
 //     transaction (MAG-5593), which keeps main's handling when no copy may have run
 //     (slotUsedUnderStatus). Under those statuses it is read by its status, as under a 429;
 //   - one under any other status but those is the node's verdict when the registry flags it
-//     (forwardsWriteAnswer): bitcoind answers every error to a legacy JSON-RPC request under
-//     HTTP 500, a gateway can pass a node's "insufficient funds" on under a 5xx, and a node answers a
-//     method it does not serve with -32601 under a 404 or a 405;
+//     (forwardsWriteAnswer) and a row read the error itself, not its status alone (readByARow):
+//     bitcoind answers every error to a legacy JSON-RPC request under HTTP 500, a gateway can pass a
+//     node's "insufficient funds" on under a 5xx, and a node answers a method it does not serve with
+//     -32601 under a 404 or a 405;
 //   - anything else is not the node's answer, and that copy may have run.
 //
 // A 401, 402, 403 or 429 is read by its status (statusEvidence), whatever its body says, and so is a
@@ -262,10 +263,20 @@ func readJSONRPCAnswer(status int, body []byte, scope common.ChainScope, slotAlr
 		return slotUsedUnderStatus
 	}
 	verdict, _ := classifyDirectRPCErrorIn(&routersession.HTTPStatusError{StatusCode: status, Body: body}, scope, common.TransportJsonRPC)
-	if forwardsWriteAnswer(verdict) {
+	if forwardsWriteAnswer(verdict) && readByARow(body, scope) {
 		return nodesVerdictUnderStatus
 	}
 	return notTheNodesAnswer
+}
+
+// readByARow reports whether a row reads a JSON-RPC reply's error itself: its code, message and data,
+// as they read under a 2xx. A verdict only the status gave is not the node's answer (MAG-5248; rulebook
+// R-L, "When R-L applies"): -32000 has no row, so a bare 413's NODE_REFUSED_REQUEST, or a 404's or a
+// 405's status row, named the verdict of a "-32000 ..." no row reads, and the write went back rejected
+// with the node's reply, where a non-2xx copy other than a 401, 402, 403 or 429 may have run.
+func readByARow(body []byte, scope common.ChainScope) bool {
+	verdict, _ := classifyDirectRPCErrorIn(&routersession.HTTPStatusError{StatusCode: http.StatusOK, Body: body}, scope, common.TransportJsonRPC)
+	return verdict != nil && verdict != common.RouterErrorUnknown
 }
 
 // forwardsWriteAnswer reports whether verdict, the registry's reading of a write copy's JSON-RPC

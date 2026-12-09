@@ -113,6 +113,7 @@ func TestReadJSONRPCAnswer(t *testing.T) {
 		alreadyKnown    = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"already known"}}`
 		bitcoinInChain  = `{"result":null,"error":{"code":-27,"message":"Transaction already in block chain"},"id":1}`
 		invalidParams   = `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid argument 0: hex string has odd length"}}`
+		unread          = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"payload refused upstream"}}`
 	)
 	cosmos := common.ChainFamilyCosmosSDK
 	evm, bitcoin, xrp, solana := common.ChainFamilyEVM, common.ChainFamilyBitcoin, common.ChainFamilyXRP, common.ChainFamilySolana
@@ -161,6 +162,13 @@ func TestReadJSONRPCAnswer(t *testing.T) {
 		{"-32601 under a 404", evm, http.StatusNotFound, noMethod, false, verdict},
 		{"-32601 under a 405", evm, http.StatusMethodNotAllowed, noMethod, false, verdict},
 		{"-32601 under a 503", evm, http.StatusServiceUnavailable, noMethod, false, verdict},
+		// A verdict only the status gave is not the node's answer (MAG-5248): -32000 has no row, so a
+		// status row named the verdict, and a non-2xx copy other than a 401, 402, 403 or 429 may have
+		// run. A row that reads the body still decides under the same statuses.
+		{"an error no row reads under a 413", evm, http.StatusRequestEntityTooLarge, unread, false, not},
+		{"an error no row reads under a 404", evm, http.StatusNotFound, unread, false, not},
+		{"an error no row reads under a 405", evm, http.StatusMethodNotAllowed, unread, false, not},
+		{"the caller's invalid params under a 413", evm, http.StatusRequestEntityTooLarge, invalidParams, false, verdict},
 		{"a string error under a 200", evm, http.StatusOK, stringError, false, not},
 		{"a JSON-RPC error under a 401", evm, http.StatusUnauthorized, ethNonce, false, not},
 		{"a JSON-RPC error under a 402", evm, http.StatusPaymentRequired, ethNonce, false, not},

@@ -196,3 +196,23 @@ func TestABCIQueryFromAPrunedNodeIsAskedOfAnArchiveNode_MAG5248(t *testing.T) {
 	}
 	require.True(t, prunedAskedFirst, "the pruned node was asked first in at least one run")
 }
+
+// A write copy's reply under a non-2xx status is the node's answer only when a row reads the error
+// itself (rulebook R-L, "When R-L applies"; Part IV §5). -32000 has no row since MAG-5248, so under a
+// 413, a 404 or a 405 only a status row named a verdict, and that verdict was one the registry
+// forwards: the write was rejected and the node's reply went back as its refusal. A non-2xx copy other
+// than a 401, 402, 403 or 429 may have run, so the write is unknown.
+func TestJSONRPCWrite_AStatusAloneNeverMakesTheNodesReplyARefusal_MAG5248(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	hash := evmRawTxKeccak(t)
+	const unread = `{"jsonrpc":"2.0","id":77,"error":{"code":-32000,"message":"payload refused upstream"}}`
+	for _, status := range []int{http.StatusRequestEntityTooLarge, http.StatusNotFound, http.StatusMethodNotAllowed} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			send := startFailedReplyRouter(t, evmWrite, answeringUpstream(t, status, unread, "application/json"), answeringUpstream(t, status, unread, "application/json"))
+			requireUnknownWrite(t, send(), `77`, hash)
+		})
+	}
+}
