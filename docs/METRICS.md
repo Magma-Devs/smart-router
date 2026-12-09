@@ -529,15 +529,20 @@ those are retired, kept or dual-written is a release step.
 | `router:REQUEST_REFUSED`, `router:CLIENT_RATE_LIMITED` | The router refused the client's own request (a body that is not JSON, a batch over the limit, a `router-select-provider` name the router does not have, headers it cannot use, a WebSocket frame that does not parse, a gRPC call the listener's gate refuses (a method the spec switches off, a stream it does not serve)). | outside |
 | `router:NO_PROVIDERS`, `router:NO_PROVIDER_ANSWER`, `router:OUTCOME_UNKNOWN`, `router:ROUTER_FAULT`, `router:PROVIDER_UNAVAILABLE` | The router's own reply. | failure |
 
-One reply is counted by what it stands for rather than by what the client
-got: a gRPC JSON request for a method every provider asked says it does not
-describe. The listener answers it UNIMPLEMENTED with `Router-Error:
-REQUEST_REFUSED`, as the router built the request for no provider, but the
-refusal speaks for providers that cannot serve the method, not for a caller's
-mistake. It counts `cannot_serve`, as a binary call to the same method does by
-the nodes' own UNIMPLEMENTED: counted outside the rate, JSON traffic to a
-service the spec lists and a provider upgrade dropped would leave the
-denominator, and the rate could not see the outage.
+One reply is counted by the nodes' verdict rather than by the router code the
+client got: a gRPC JSON request for a method every provider asked says it does
+not describe. The listener answers it UNIMPLEMENTED with `Router-Error:
+REQUEST_REFUSED`, as the router built the request for no provider, and its
+`relay_end` names the nodes' verdict (`error_code` `NODE_UNIMPLEMENTED`). It
+counts `cannot_serve`, by Part I: its gRPC status table reads 12 UNIMPLEMENTED
+as C3, whether or not the spec lists the method ("Unknown methods": a node's
+refusal of a method the spec does not list ends the request, as every provider
+is expected to refuse it; for one it lists another provider is asked), and R-D
+counts a C3 other than a not-found row `cannot_serve`. Every provider refusing
+the method is that C3, so the request counts as a binary call to the same
+method does by the nodes' own UNIMPLEMENTED, and as a JSON-RPC method the nodes
+answer `-32601`. Its method label follows the rule for a name the spec does not
+list (below).
 
 `write="true"` marks a write; `write_outcome` is the outcome its reply's
 `Router-Write-Outcome` names (`accepted`, `rejected`, `not_sent`, `unknown`),
@@ -549,12 +554,18 @@ evidence. `customer` and `method` are normalized as on
 `smartrouter_customer_requests_total`, except an unlisted api a request named
 by URL (REST, Tendermint URI), which is `method="Default-REDACTED"` as in
 `relay_end.method`, and a request refused before its method could be read,
-which is `method="unparsed"`. A gRPC call the listener's gate refuses keeps
-its method when the spec lists it (a method the spec switches off), and is
-`method="unparsed"` when the spec does not (a stream the router does not
-serve): the caller writes the name, and only the spec's names are a bounded
-set. Cross-validated, subscribe and unsubscribe requests are not counted here,
-nor a gRPC subscription the gate refuses because the listener serves none. A
+which is `method="unparsed"`. A name the spec does not list is the caller's,
+so it never gets a label of its own past a bound, by one rule. A request the
+router parsed carries its `Default-*` shape, as on
+`smartrouter_customer_requests_total` (one named by URL is `Default-REDACTED`,
+above): each spec admits 32 shapes, and every later one is `Default-other`,
+counted on `smartrouter_default_method_overflow_total` (a gRPC JSON request
+for a method no provider describes included). A request refused before the
+router parsed it is `method="unparsed"`, except a gRPC call the listener's
+gate refuses for a method the spec lists (a method the spec switches off),
+which keeps that method: only the spec's names are a bounded set.
+Cross-validated, subscribe and unsubscribe requests are not counted here, nor
+a gRPC subscription the gate refuses because the listener serves none. A
 subscribe or unsubscribe is one whose spec entry carries a `SUBSCRIBE`,
 `UNSUBSCRIBE` or `UNSUBSCRIBE_ALL` directive, on every interface and however it
 came: a JSON-RPC `eth_subscribe` or a Tendermint `subscribe` sent over HTTP is

@@ -38,7 +38,11 @@ import (
 // smartrouter_ws_subscription* (subscriptionRequest).
 //
 // It is read from what the request's relay_end records (customerOutcomeOf), so the counter and the
-// event agree on how the request ended.
+// event agree on how the request ended. relay_end names no router reply code (the client's
+// Router-Error) on any request, so where the two could part the counter follows the event: the one
+// such request is a gRPC JSON request no provider describes, which the event records with the nodes'
+// error_code (NODE_UNIMPLEMENTED) and the counter as cannot_serve, while its client is told
+// Router-Error REQUEST_REFUSED (outcomeOfFailedRelay).
 type customerOutcome struct {
 	outcome  metrics.RequestOutcome
 	notFound bool // an answer that is a forwarded not-found reply
@@ -235,14 +239,16 @@ func outcomeOfFailedRelay(in relayEndInput, end *relayEnd) customerOutcome {
 		return outcomeOf(metrics.RequestOutcomeNoProviders)
 	}
 	if errors.Is(err, common.GRPCMethodNotDescribedError) {
-		// Every provider asked says it does not describe the method: the method is off on every
-		// provider asked, "cannot serve here". This is the one place the counter does not follow the
-		// reply the client got. The listener answers UNIMPLEMENTED with Router-Error REQUEST_REFUSED
-		// (chainlib/grpc.go, ticket 5134), but that refusal speaks for providers that cannot serve, not
-		// for a caller's mistake: counted outside the rate, a service the spec lists and an upgrade
-		// dropped would leave the denominator, and the rate could not see the outage. A binary call
-		// to the same method reaches the nodes and counts cannot_serve by their UNIMPLEMENTED; this
-		// counts the same (docs/METRICS.md).
+		// Every provider asked says it does not describe the method: every provider refuses it. Part
+		// I's gRPC status table reads 12 UNIMPLEMENTED as C3, whether or not the spec lists the method
+		// ("Unknown methods": a node's refusal of a method the spec does not list ends the request;
+		// for one it lists, another provider is asked), and R-D counts a C3 other than a not-found
+		// row cannot_serve. So it counts cannot_serve, as relay_end's error_code (NODE_UNIMPLEMENTED)
+		// names it, as a binary call to the same method counts by the nodes' own UNIMPLEMENTED, and
+		// as a JSON-RPC method the nodes answer -32601 counts. The listener's reply says Router-Error
+		// REQUEST_REFUSED (chainlib/grpc.go, ticket 5134): the one reply whose router code the counter
+		// does not follow (docs/METRICS.md). Its method label is the request's, a name the spec does
+		// not list bounded as every Default-* name is (metrics.normalizeMethodLabelFor).
 		return outcomeOf(metrics.RequestOutcomeCannotServe)
 	}
 	if chosen := chosenUpstreamReply(in.result, end.attempts); chosen != nil {

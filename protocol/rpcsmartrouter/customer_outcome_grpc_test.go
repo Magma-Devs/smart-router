@@ -2,6 +2,7 @@ package rpcsmartrouter
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
@@ -20,13 +21,12 @@ import (
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 )
 
-// The ticket's Expected 4 on gRPC, through the real gRPC listener. A JSON request for a method no
-// provider describes reaches no node, and the listener answers it UNIMPLEMENTED with Router-Error
+// The ticket's Expected 1 and 4 on gRPC, through the real gRPC listener. A JSON request for a method
+// no provider describes reaches no node, and the listener answers it UNIMPLEMENTED with Router-Error
 // REQUEST_REFUSED (ticket 5134). A binary request for the same method is sent, and the nodes answer
-// UNIMPLEMENTED themselves. Both are the same outage, a method off on every provider, and both count
-// cannot_serve, inside the rate: counted REQUEST_REFUSED, outside the rate, JSON traffic to a service
-// an upgrade dropped would leave the denominator and the rate could not see it (docs/METRICS.md, the
-// one stated exception to "the reply the client got").
+// UNIMPLEMENTED themselves. Both are every provider refusing the method: Part I's gRPC table reads 12
+// UNIMPLEMENTED as C3, listed or not, and R-D counts that C3 cannot_serve, inside the rate. The
+// JSON request is the one whose router code the counter does not follow (docs/METRICS.md).
 func TestCustomerOutcome_GRPCMethodNoProviderDescribesCountsCannotServeOnJSONAndBinary(t *testing.T) {
 	counters := newOutcomeCounters(t)
 	var addrs []string
@@ -49,6 +49,40 @@ func TestCustomerOutcome_GRPCMethodNoProviderDescribesCountsCannotServeOnJSONAnd
 	require.Equal(t, 2.0, counters.sum(t, "smartrouter_requests_outcome_total", map[string]string{"outcome": string(metrics.RequestOutcomeCannotServe)}),
 		"the JSON and the binary request count the same outage the same")
 	require.Equal(t, 2.0, counters.sum(t, "smartrouter_requests_outcome_total", nil), "each request counted once")
+}
+
+// A gRPC JSON request for a method no provider describes carries the name the caller wrote. A name
+// the spec does not list is bounded by one rule (docs/METRICS.md): it is the request's Default-*
+// shape, as on smartrouter_customer_requests_total, and each spec admits 32 shapes; the 33rd distinct
+// name, and every later one, is Default-other, counted on smartrouter_default_method_overflow_total.
+// Through the real gRPC listener, 33 typos of a method name, each counted cannot_serve.
+func TestCustomerOutcome_AGRPCMethodNoProviderDescribesSpendsTheSpecsBoundedNames(t *testing.T) {
+	counters := newOutcomeCounters(t)
+	var addrs []string
+	for range 2 {
+		addr, _ := startReflectingNode(t)
+		addrs = append(addrs, addr)
+	}
+	client, _, _ := startProtobufCheckRouterConfigured(t, func(server *RPCSmartRouterServer) { counters.on(server) },
+		undescribedReadMethod, undescribedWriteMethod, addrs...)
+
+	const admitted = metrics.MaxDefaultMethodsPerSpec
+	for i := range admitted + 1 {
+		typo := fmt.Sprintf("%sTypo%d", undescribedReadMethod, i)
+		_, trailer, err := invokeRaw(t, client, typo, []byte(`{"id":"7"}`))
+		require.Equal(t, codes.Unimplemented, status.Code(err), "%s: %v", typo, err)
+		require.Equal(t, []string{"REQUEST_REFUSED"}, trailer.Get(common.ROUTER_ERROR_HEADER_NAME))
+		want := chainlib.DefaultApiName + typo
+		if i == admitted {
+			want = metrics.DefaultMethodOther
+		}
+		for _, family := range []string{"smartrouter_requests_outcome_total", "smartrouter_customer_requests_total"} {
+			require.Equal(t, 1.0, counters.sum(t, family, map[string]string{"method": want}), "%s, name %d: labelled %s", family, i+1, want)
+		}
+	}
+	require.Equal(t, float64(admitted+1), counters.sum(t, "smartrouter_requests_outcome_total",
+		map[string]string{"outcome": string(metrics.RequestOutcomeCannotServe)}), "each typo counted once, cannot_serve")
+	require.Positive(t, counters.sum(t, "smartrouter_default_method_overflow_total", nil), "the overflow is counted")
 }
 
 // A request a listener refuses itself and never hands to the relay is counted once, as a request
