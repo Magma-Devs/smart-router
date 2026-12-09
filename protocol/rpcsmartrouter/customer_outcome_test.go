@@ -576,7 +576,7 @@ func TestCustomerOutcome_NoProvidersOnlyWhenNothingWasSent(t *testing.T) {
 	}
 }
 
-// A write every copy answers "already known" is accepted (MAG-5242; Part I R-L point 4): the client
+// A write every copy answers "already known" is accepted (ticket 5242; Part I R-L point 4): the client
 // gets Router-Write-Outcome: accepted, and R-D counts it answer, not the caller's error ("On a write,
 // 'already known' counts as answer: the write was accepted").
 func TestCustomerOutcome_AnAcceptedWriteIsAnAnswer(t *testing.T) {

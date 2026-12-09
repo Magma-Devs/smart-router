@@ -134,7 +134,7 @@ func customerOutcomeOf(in relayEndInput, end *relayEnd, returned *relayEndAttemp
 	switch end.outcome {
 	case relayOutcomeOK, relayOutcomeNodeError:
 		// A provider's answer that it does not hold the record, served once one more provider was
-		// asked (MAG-5121 P6), is served as an answer: a not-found reply.
+		// asked (ticket 5121 P6), is served as an answer: a not-found reply.
 		if in.result.IsNotFoundAnswer {
 			return outcomeNotFound
 		}
@@ -200,7 +200,7 @@ func outcomeOfFailedRelay(in relayEndInput, end *relayEnd) customerOutcome {
 		return outcomeRefused
 	}
 	// REST answers a router-providers-block that excludes every provider as the caller's request
-	// refused, 400 REQUEST_REFUSED (MAG-5255's REST replies); the other interfaces still answer it as a
+	// refused, 400 REQUEST_REFUSED (ticket 5255's REST replies); the other interfaces still answer it as a
 	// router with no provider, counted below. The counter follows the reply the client got.
 	if end.apiInterface == spectypes.APIInterfaceRest &&
 		(errors.Is(in.err, routersession.ProvidersBlockedByCallerError) || errors.Is(in.cause, routersession.ProvidersBlockedByCallerError)) {
