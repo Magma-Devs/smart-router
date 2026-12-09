@@ -63,6 +63,10 @@ type wireRequest struct {
 	elements []wireElement
 	// ids is how many elements carry an id: the requests the node must answer.
 	ids int
+	// repeatedCallerID is set when two of the batch's requests carry the same caller id. Once the
+	// caller's ids are back on the reply, an element no longer says which of them it answers, so
+	// restore puts a reply that pairs in the batch's order (byRequestOrder).
+	repeatedCallerID bool
 }
 
 // splice is one id value replaced: body[start:end] becomes with.
@@ -72,12 +76,18 @@ type splice struct {
 }
 
 // applySplices returns body with each splice applied. The splices are in body order and do not
-// overlap.
+// overlap. body itself comes back, with no copy, when no splice changes a byte; otherwise the result
+// is one allocation of exactly its size, so a megabyte reply is copied once (MAG-5279 round 3).
 func applySplices(body []byte, splices []splice) []byte {
-	if len(splices) == 0 {
+	size, changed := len(body), false
+	for _, s := range splices {
+		size += len(s.with) - (s.end - s.start)
+		changed = changed || !bytes.Equal(body[s.start:s.end], s.with)
+	}
+	if !changed {
 		return body
 	}
-	out := make([]byte, 0, len(body)+8*len(splices))
+	out := make([]byte, 0, size)
 	at := 0
 	for _, s := range splices {
 		out = append(out, body[at:s.start]...)
@@ -175,6 +185,7 @@ func withWireIDs(body []byte) *wireRequest {
 		members := arrayMembers(parsed)
 		base := nextWireIDs(len(members))
 		request.elements = make([]wireElement, len(members))
+		callers := make(map[string]bool, len(members))
 		for i, member := range members {
 			value, start, end, found := objectID(member)
 			if !found {
@@ -183,6 +194,8 @@ func withWireIDs(body []byte) *wireRequest {
 			wire := wireIDAt(base, i)
 			request.elements[i] = wireElement{wire: wire, caller: []byte(value.Raw)}
 			request.ids++
+			request.repeatedCallerID = request.repeatedCallerID || callers[value.Raw]
+			callers[value.Raw] = true
 			splices = append(splices, splice{offset + start, offset + end, []byte(wire)})
 		}
 	default:
@@ -233,14 +246,23 @@ func namesWireID(id gjson.Result, wire string) bool {
 //     already answered; a request with an id that no element answers, unless a null-id element (a
 //     server's answer to a request it could not read) stands for it; more elements than requests.
 //
+// The reply's shape does not decide whether it pairs. A single request answered by an array is
+// paired as a batch of one is, and a batch answered by one object is paired by that object's id: a
+// node that answers a batch of one with the object alone, under the router's id, gets the caller's
+// id back on it, and an object under an id the router did not send is a mismatch (Part I §1, C5). The
+// client never gets one of the router's ids.
+//
 // Such a reply is still the node's reply, and the client gets it when no other provider answers (Part
 // IV §3.7): restored where it pairs, so no object carries the id of a request it does not answer.
 //
-// A reply the router cannot read as one, such as an empty body, a body that is not JSON, or a single
-// object answering a batch (a server's refusal of the whole batch), goes back as it is. So does a
-// reply with no id member at all: some servers never echo the id, and the router has nothing to
-// compare or restore. Without check, a failed reply already read by its status, the mismatch is not
-// reported.
+// A reply the router cannot read as one, such as an empty body or a body that is not JSON, goes back
+// as it is. So does a reply with no id member, or a null id, at all, such as a server's refusal of a
+// whole batch: some servers never echo the id, and the router has nothing to compare or restore.
+// Without check, a failed reply already read by its status, the mismatch is not reported.
+//
+// A reply is megabytes when it carries a block. Its ids are found without copying it (gjson.GetBytes
+// copies the values it returns, never the document), and it is copied once, only when an id changes
+// (applySplices).
 func (r *wireRequest) restoreCallerIDs(reply []byte, check bool) ([]byte, error) {
 	if r == nil || r.ids == 0 {
 		return reply, nil
@@ -252,64 +274,198 @@ func (r *wireRequest) restoreCallerIDs(reply []byte, check bool) ([]byte, error)
 	return restored, nil
 }
 
+// replyID is one id member found in a reply: its value and where it sits in the whole reply.
+type replyID struct {
+	value      gjson.Result
+	start, end int
+}
+
 // restore is restoreCallerIDs: the reply with the caller's ids written back, and why it does not pair
 // with the request, nil when it does.
 func (r *wireRequest) restore(reply []byte) ([]byte, error) {
 	trimmed, offset := trimmedJSON(reply)
-	parsed := gjson.ParseBytes(trimmed)
-	if !r.batch {
-		if !parsed.IsObject() {
-			return reply, nil
-		}
-		value, start, end, found := objectID(parsed)
-		if !found || value.Type == gjson.Null {
-			return reply, nil
-		}
-		element := r.elements[0]
-		if !namesWireID(value, element.wire) {
-			return reply, fmt.Errorf("%w: sent %s, the reply names %.64s", routersession.ErrReplyIDMismatch, element.wire, value.Raw)
-		}
-		return applySplices(reply, []splice{{offset + start, offset + end, element.caller}}), nil
-	}
-	if !parsed.IsArray() {
+	if len(trimmed) == 0 {
 		return reply, nil
 	}
+	switch trimmed[0] {
+	case '{':
+		id, ok := topLevelID(trimmed, offset)
+		if !ok || id.value.Type == gjson.Null {
+			return reply, nil
+		}
+		if !r.batch {
+			element := r.elements[0]
+			if !namesWireID(id.value, element.wire) {
+				return reply, fmt.Errorf("%w: sent %s, the reply names %.64s", routersession.ErrReplyIDMismatch, element.wire, id.value.Raw)
+			}
+			return applySplices(reply, []splice{{id.start, id.end, element.caller}}), nil
+		}
+		// One object answering a batch: the node's answer to the request it names.
+		index, known := r.wireIndex(id.value, r.byWire())
+		if !known {
+			return reply, fmt.Errorf("%w: a batch answered by one object under %.64s", routersession.ErrReplyIDMismatch, id.value.Raw)
+		}
+		restored := applySplices(reply, []splice{{id.start, id.end, r.elements[index].caller}})
+		if r.ids > 1 {
+			return restored, fmt.Errorf("%w: %d requests with an id, 1 answered", routersession.ErrReplyIDMismatch, r.ids)
+		}
+		return restored, nil
+	case '[':
+		return r.restoreArray(reply, trimmed, offset)
+	}
+	return reply, nil
+}
+
+// topLevelID is the "id" member of trimmed, a JSON object that starts offset bytes into the reply. ok
+// is false when it has none.
+func topLevelID(trimmed []byte, offset int) (replyID, bool) {
+	value := gjson.GetBytes(trimmed, "id")
+	if !value.Exists() {
+		return replyID{}, false
+	}
+	start, ok := located(trimmed, value)
+	if !ok {
+		// A value gjson cannot place: find it the slow way, as the whole document.
+		v, s, e, found := objectID(gjson.ParseBytes(trimmed))
+		if !found {
+			return replyID{}, false
+		}
+		return replyID{v, offset + s, offset + e}, true
+	}
+	return replyID{value, offset + start, offset + start + len(value.Raw)}, true
+}
+
+// located is where value, found in trimmed by gjson, starts in it: gjson's Index, checked against the
+// bytes. ok is false when gjson could not say.
+func located(trimmed []byte, value gjson.Result) (int, bool) {
+	start := value.Index
+	if start <= 0 || start+len(value.Raw) > len(trimmed) || string(trimmed[start:start+len(value.Raw)]) != value.Raw {
+		return 0, false
+	}
+	return start, true
+}
+
+// byWire is the request each of the router's ids names.
+func (r *wireRequest) byWire() map[string]int {
 	byWire := make(map[string]int, r.ids)
 	for i, element := range r.elements {
 		if element.wire != "" {
 			byWire[element.wire] = i
 		}
 	}
-	members := arrayMembers(parsed)
+	return byWire
+}
+
+// replyArrayIDs is the id members of trimmed's elements, a JSON array that starts offset bytes into the
+// reply, in order, and how many elements it holds. An element with no id member has no entry.
+func replyArrayIDs(trimmed []byte, offset int) (ids []replyID, elements int) {
+	elements = int(gjson.GetBytes(trimmed, "#").Int())
+	found := gjson.GetBytes(trimmed, "#.id")
+	values := found.Array()
+	if len(found.Indexes) == len(values) {
+		ids = make([]replyID, 0, len(values))
+		placed := true
+		for _, value := range values {
+			start, ok := located(trimmed, value)
+			if !ok {
+				placed = false
+				break
+			}
+			ids = append(ids, replyID{value, offset + start, offset + start + len(value.Raw)})
+		}
+		if placed {
+			return ids, elements
+		}
+	}
+	// Values gjson cannot place: read the array the slow way, as the whole document.
+	ids = ids[:0]
+	members := arrayMembers(gjson.ParseBytes(trimmed))
+	for _, member := range members {
+		if value, start, end, ok := objectID(member); ok {
+			ids = append(ids, replyID{value, offset + start, offset + end})
+		}
+	}
+	return ids, len(members)
+}
+
+// restoreArray is restore for a reply that is a JSON array: a batch's, or a single request's answered
+// by an array, paired as a batch of one is.
+func (r *wireRequest) restoreArray(reply, trimmed []byte, offset int) ([]byte, error) {
+	byWire := r.byWire()
+	ids, elements := replyArrayIDs(trimmed, offset)
 	var mismatch error
-	if len(members) > len(r.elements) {
-		mismatch = fmt.Errorf("%w: %d requests, %d replies", routersession.ErrReplyIDMismatch, len(r.elements), len(members))
+	if elements > len(r.elements) {
+		mismatch = fmt.Errorf("%w: %d requests, %d replies", routersession.ErrReplyIDMismatch, len(r.elements), elements)
 	}
 	answered := make(map[int]bool, r.ids)
-	unpaired := 0
+	unpaired := elements - len(ids)
 	var splices []splice
-	for _, member := range members {
-		value, start, end, found := objectID(member)
-		if !found || value.Type == gjson.Null {
+	for _, id := range ids {
+		if id.value.Type == gjson.Null {
 			unpaired++
 			continue
 		}
-		index, known := r.wireIndex(value, byWire)
+		index, known := r.wireIndex(id.value, byWire)
 		if !known || answered[index] {
 			if mismatch == nil {
-				mismatch = fmt.Errorf("%w: a reply names %.64s", routersession.ErrReplyIDMismatch, value.Raw)
+				mismatch = fmt.Errorf("%w: a reply names %.64s", routersession.ErrReplyIDMismatch, id.value.Raw)
 			}
 			if !known {
 				continue
 			}
 		}
 		answered[index] = true
-		splices = append(splices, splice{offset + start, offset + end, r.elements[index].caller})
+		splices = append(splices, splice{id.start, id.end, r.elements[index].caller})
 	}
 	if mismatch == nil && len(answered)+unpaired < r.ids {
 		mismatch = fmt.Errorf("%w: %d requests with an id, %d answered", routersession.ErrReplyIDMismatch, r.ids, len(answered)+unpaired)
 	}
+	if mismatch == nil && unpaired == 0 && r.repeatedCallerID {
+		if ordered, ok := r.byRequestOrder(reply, trimmed, offset, byWire); ok {
+			return ordered, nil
+		}
+	}
 	return applySplices(reply, splices), mismatch
+}
+
+// byRequestOrder is a batch reply that pairs, every element under one of the router's ids, with the
+// caller's ids written back and its elements in the batch's order. Only a batch that repeats a caller
+// id needs it: once the caller's ids are back, two elements under the same id no longer say which
+// request each answers, and whoever reads the reply (the client, or a split batch putting its reply
+// back together, partReplyObjects) pairs by order. JSON-RPC 2.0 lets a server answer a batch in any
+// order, and every element is still the node's own. ok is false when an element cannot be placed.
+func (r *wireRequest) byRequestOrder(reply, trimmed []byte, offset int, byWire map[string]int) ([]byte, bool) {
+	members := arrayMembers(gjson.ParseBytes(trimmed))
+	byRequest := make([][]byte, len(r.elements))
+	for _, member := range members {
+		value, start, end, found := objectID(member)
+		if !found {
+			return nil, false
+		}
+		index, known := r.wireIndex(value, byWire)
+		if !known || byRequest[index] != nil {
+			return nil, false
+		}
+		raw := []byte(member.Raw)
+		at := start - member.Index
+		byRequest[index] = applySplices(raw, []splice{{at, at + (end - start), r.elements[index].caller}})
+	}
+	out := make([]byte, 0, len(reply)+len(r.elements)*8)
+	out = append(out, reply[:offset]...)
+	out = append(out, '[')
+	first := true
+	for _, element := range byRequest {
+		if element == nil {
+			continue
+		}
+		if !first {
+			out = append(out, ',')
+		}
+		out = append(out, element...)
+		first = false
+	}
+	out = append(out, ']')
+	return append(out, reply[offset+len(trimmed):]...), true
 }
 
 // wireIndex is the request a reply's id names, by the router's ids in byWire.

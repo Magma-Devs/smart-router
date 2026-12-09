@@ -400,7 +400,9 @@ func partReplyBody(outcome partOutcome) []byte {
 //   - A part of one request was sent as that request alone, so its reply is its object.
 //   - A batch's reply is an array: each object answers the first request not yet answered that has its
 //     id. The JSON-RPC sender wrote each request's own id back onto it (restoreCallerIDs), so a
-//     request's id is matched as the caller wrote it.
+//     request's id is matched as the caller wrote it. The sender paired the reply by its own ids,
+//     which are distinct, and put a reply to a part that repeats an id in the part's order
+//     (byRequestOrder), so two reads under the same id each get their own answer.
 //   - A batch answered with a single object, a node's refusal of the whole batch, answers each request
 //     with an id, under that id.
 func partReplyObjects(body []byte, elements []chainlib.BatchElement) [][]byte {

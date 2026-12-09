@@ -101,11 +101,20 @@ func TestRestoreCallerIDs_TheCallersIDComesBackByteForByte(t *testing.T) {
 		require.Equal(t, replyTo(`"c"`), string(reply))
 	})
 	t.Run("a batch answered out of order", func(t *testing.T) {
-		request := withWireIDs([]byte(`[{"id":"a","method":"m"},{"method":"n"},{"id":"a","method":"o"},{"id":9,"method":"p"}]`))
+		request := withWireIDs([]byte(`[{"id":"a","method":"m"},{"method":"n"},{"id":"b","method":"o"},{"id":9,"method":"p"}]`))
 		w := func(i int) string { return request.elements[i].wire }
 		reply, err := request.restoreCallerIDs([]byte(`[`+replyTo(w(3))+`, `+replyTo(w(0))+`,`+replyTo(w(2))+`]`), true)
 		require.NoError(t, err)
-		require.Equal(t, `[`+replyTo(`9`)+`, `+replyTo(`"a"`)+`,`+replyTo(`"a"`)+`]`, string(reply))
+		require.Equal(t, `[`+replyTo(`9`)+`, `+replyTo(`"a"`)+`,`+replyTo(`"b"`)+`]`, string(reply), "the node's order and bytes")
+	})
+	t.Run("a batch that repeats a caller id comes back in the batch's order", func(t *testing.T) {
+		// Once "a" is back on both, the elements no longer say which request each answers, so the
+		// reply is put in the batch's order; each element is still the node's own.
+		request := withWireIDs([]byte(`[{"id":"a","method":"m"},{"method":"n"},{"id":"a","method":"o"},{"id":9,"method":"p"}]`))
+		w := func(i int) string { return request.elements[i].wire }
+		reply, err := request.restoreCallerIDs([]byte(`[`+replyTo(w(3))+`, {"jsonrpc":"2.0","id":`+w(2)+`,"result":"0x2"},`+replyTo(w(0))+`]`), true)
+		require.NoError(t, err)
+		require.Equal(t, `[`+replyTo(`"a"`)+`,{"jsonrpc":"2.0","id":"a","result":"0x2"},`+replyTo(`9`)+`]`, string(reply))
 	})
 	t.Run("a reply with no id goes as it is", func(t *testing.T) {
 		request := withWireIDs([]byte(`{"id":5,"method":"server_info"}`))
