@@ -730,6 +730,22 @@ func writeOutcomeList(elements []chainlib.BatchElement, writeOutcome string) str
 	return batchHeaderList(values)
 }
 
+// writeOutcomeHeaderValue is Router-Write-Outcome for a write whose verdict is outcome. A batch the
+// client sent carries one value per request in the batch's order, notifications included
+// (writeOutcomeList; Part I §2, "on a batch, one value per element in the client's element order, -
+// for a read element", and R-O), and a single request carries outcome alone. So does a split batch's
+// write part: it states one verdict, which splitWriteOutcomeHeaders lays out over the client's batch.
+func writeOutcomeHeaderValue(ctx context.Context, protocolMessage chainlib.ProtocolMessage, outcome string) string {
+	if !protocolMessage.IsBatch() || isSplitPart(ctx) {
+		return outcome
+	}
+	elements, recorded := chainlib.BatchElements(protocolMessage)
+	if !recorded {
+		return outcome
+	}
+	return writeOutcomeList(elements, outcome)
+}
+
 // batchHeaderList is a batch's per-request header, values comma-separated in the batch's order: the
 // first maxWriteOutcomeValues, then "see-log" when there are more (Part I R-O).
 func batchHeaderList(values []string) string {

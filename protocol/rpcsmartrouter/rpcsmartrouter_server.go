@@ -2562,7 +2562,7 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 			if isGraphQLWrite(protocolMessage) {
 				ensureGraphQLWriteOutcomeHeaders(refused, protocolMessage, writeOutcomeNotSent)
 			} else {
-				ensureWriteOutcomeHeader(refused, writeOutcomeNotSent)
+				ensureWriteOutcomeHeader(refused, writeOutcomeHeaderValue(ctx, protocolMessage, writeOutcomeNotSent))
 			}
 			return refused, err
 		}
@@ -2586,7 +2586,7 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 			}
 			reply, txHash := rpcss.writeOutcomeReply(ctx, protocolMessage, nil, verdict, err, dispatched)
 			rpcss.appendHeadersToRelayResult(ctx, reply, relayProcessor.ProtocolErrors(), relayProcessor, protocolMessage, protocolMessage.GetApi().GetName(), analytics, false)
-			stampWriteOutcome(reply, verdict.outcome, txHash)
+			stampWriteOutcome(reply, writeOutcomeHeaderValue(ctx, protocolMessage, verdict.outcome), txHash)
 			return reply, writeOutcomeReplyError(verdict, err)
 		}
 		if unclear := unknownWrite(); unclear != nil {
@@ -2762,13 +2762,13 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 	// (MAG-5242): accepted beats unknown, so a copy still silent beside it changes nothing.
 	if verdict, ok := verdictOfWrite(); ok && !evmWriteAccepted {
 		if verdict.outcome == writeOutcomeRejected {
-			stampWriteOutcome(returnedResult, writeOutcomeRejected, rpcss.writeTxHash(protocolMessage, returnedResult.GetReply().GetData()))
+			stampWriteOutcome(returnedResult, writeOutcomeHeaderValue(ctx, protocolMessage, writeOutcomeRejected), rpcss.writeTxHash(protocolMessage, returnedResult.GetReply().GetData()))
 		} else {
 			if analytics != nil {
 				analytics.Success = false
 			}
 			reply, txHash := rpcss.writeOutcomeReply(ctx, protocolMessage, returnedResult, verdict, err, relayProcessor.GetUsedProviders().SessionsDispatched())
-			stampWriteOutcome(reply, verdict.outcome, txHash)
+			stampWriteOutcome(reply, writeOutcomeHeaderValue(ctx, protocolMessage, verdict.outcome), txHash)
 			return reply, writeOutcomeReplyError(verdict, err)
 		}
 	} else if unclear := unknownWrite(); unclear != nil && !grpcWriteAccepted {
