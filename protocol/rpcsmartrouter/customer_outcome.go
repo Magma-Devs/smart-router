@@ -215,6 +215,17 @@ func outcomeOfFailedRelay(in relayEndInput, end *relayEnd) customerOutcome {
 	case chainlib.RouterReplyNoProviders:
 		return outcomeOf(metrics.RequestOutcomeNoProviders)
 	}
+	if errors.Is(err, common.GRPCMethodNotDescribedError) {
+		// Every provider asked says it does not describe the method: the method is off on every
+		// provider asked, "cannot serve here". This is the one place the counter does not follow the
+		// reply the client got. The listener answers UNIMPLEMENTED with Router-Error REQUEST_REFUSED
+		// (chainlib/grpc.go, ticket 5134), but that refusal speaks for providers that cannot serve, not
+		// for a caller's mistake: counted outside the rate, a service the spec lists and an upgrade
+		// dropped would leave the denominator, and the rate could not see the outage. A binary call
+		// to the same method reaches the nodes and counts cannot_serve by their UNIMPLEMENTED; this
+		// counts the same (docs/METRICS.md).
+		return outcomeOf(metrics.RequestOutcomeCannotServe)
+	}
 	if chosen := chosenUpstreamReply(in.result, end.attempts); chosen != nil {
 		// The upstream's error status the client got, the relay processor's pick (Part I R-K).
 		verdict := upstreamAnswerVerdict(in, end.chain, chosen)
@@ -330,10 +341,6 @@ func refusedForTheRequest(err error) bool {
 		errors.Is(err, chainlib.GrpcRequestNotProtobufError),
 		errors.Is(err, routersession.ErrGRPCRequestNotValidJSON),
 		errors.Is(err, common.UnservedGRPCCallError),
-		// Every provider asked says it does not describe the method, so the router could build the
-		// request for none: the listener answers UNIMPLEMENTED with Router-Error REQUEST_REFUSED, the
-		// reply the client got and so the one counted (chainlib/grpc.go).
-		errors.Is(err, common.GRPCMethodNotDescribedError),
 		errors.Is(err, common.APINotSupportedError),
 		errors.Is(err, chainlib.ErrBatchRequestSizeExceeded),
 		errors.Is(err, rpcInterfaceMessages.ErrJsonrpcBatchRefused),
