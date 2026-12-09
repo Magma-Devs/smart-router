@@ -29,9 +29,16 @@ import (
 // The writes of a batch stay together, as one write request in the batch's order, and a part that
 // holds one request goes as that request alone:
 //
-//   - a node takes a batch's requests in their order, and a chain with sequence numbers refuses a
-//     transaction that arrives before the one it follows, so the writes are not sent apart;
+//   - a node such as go-ethereum takes a batch's requests in their order, and a chain with sequence
+//     numbers refuses a transaction that arrives before the one it follows, so the writes are not
+//     sent apart;
 //   - a write sent alone is a write like any other, with its hash and its outcome headers.
+//
+// The two parts are sent at once, so a read is not ordered against the writes: a read placed after
+// a write in the batch can reach its node before the write reaches any. Part I R-O puts the reply
+// back in the batch's order; it orders no send, and Part I's client contract tells a client to send
+// requests that depend on each other one by one, as JSON-RPC 2.0 lets a server take a batch's
+// requests in any order.
 //
 // Each part is relayed as a request of its own (SendParsedRelay), so each writes its own relay_end
 // event, both under the request's guid.
