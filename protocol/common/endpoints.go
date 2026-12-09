@@ -50,9 +50,11 @@ const (
 	// TX_HASH_HEADER_NAME carries the transaction's hash beside Router-Write-Outcome, when the router
 	// can compute it from the request with the chain's formula: EVM's keccak-256 of the raw
 	// transaction, Solana's first signature (MAG-5232), Sui's digest (MAG-5122). On a split batch it is
-	// a list as Router-Write-Outcome's is, each write's hash computed from the write alone, "-" for a
-	// read and for a write whose chain has no formula, and absent when no write has one. A batch of
-	// writes alone that is not split carries none: the router computes no hash for a batch.
+	// a list as Router-Write-Outcome's is: for each write the hash its part stated, or the hash the
+	// router's element for it carries, computed from the write alone; "-" for a read, for a write
+	// forwarded with its node's element and no hash, and for a write whose chain has no formula; absent
+	// when no write has one. A batch of writes alone that is not split carries none: the router
+	// computes no hash for a batch.
 	TX_HASH_HEADER_NAME = "Router-Tx-Hash"
 	// ROUTER_ERROR_HEADER_NAME carries, in the trailers of a reply the gRPC listener writes itself to a
 	// call, the router error's name: one of chainlib.RouterReplyCodes, the names JSON-RPC publishes in
