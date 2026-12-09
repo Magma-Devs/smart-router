@@ -266,23 +266,39 @@ func TestCustomerOutcome_ACallersErrorCountsAgainstNoProvider(t *testing.T) {
 	}
 }
 
-// Test 2 with a chain's not-found row: bitcoind's -5 that names no other row (a C3 verdict whose
-// reason is not_found, CHAIN_BITCOIN_INVALID_ADDRESS_OR_KEY) from every provider asked is a success
-// beside not_found="true". It is bitcoind's and not NEAR's UNKNOWN_BLOCK or Starknet's 24 and 29:
-// ticket 5279 keeps those failing over as pruned and behind rows, so they are no not-found row once
-// it lands. NEAR's C2 and C5 are counted as the caller's error and a provider fault, and test 7's
-// unmatched -32000 as unknown.
+// Test 2 with a chain's not-found row (a C3 verdict whose reason is not_found) from every provider
+// asked: a success beside not_found="true". The row is Solana's -32009, a slot skipped or missing in
+// long-term storage (CHAIN_SOLANA_MISSING_LONG_TERM), the not-found row ticket 5279 is about and the
+// only one left once it lands; NEAR's UNKNOWN_BLOCK, Starknet's 24 and 29 and bitcoind's other -5 then
+// keep failing over as pruned and behind rows. Until ticket 5279's registry is on this tree -32009
+// declares no reason, and bitcoind's other -5 is the not-found row instead. Each case runs while its
+// verdict is one, and at least one must. NEAR's C2 and C5 are counted as the caller's error and a
+// provider fault, and test 7's unmatched -32000 as unknown.
 func TestCustomerOutcome_NotFoundRow(t *testing.T) {
 	rand.InitRandomSeed()
-	t.Run("bitcoind's other -5", func(t *testing.T) {
-		counters := newOutcomeCounters(t)
-		server, hits, _ := threeProviderRouter(t, "BTC", provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "BTC"),
-			func(int64) upstreamReply { return upstreamReply{http.StatusOK, bitcoindOtherMinus5V2} })
-		counters.on(server)
-		_, _, _ = counters.sendCounted(t, server, "", bitcoindGetRawTransactionV2, http.MethodPost, outcomeEthWaitShort)
-		require.Positive(t, hits.Load(), "a provider was asked")
-		counters.requireCountedOnce(t, counted{outcome: "answer", notFound: "true"})
-	})
+	ran := 0
+	for _, row := range []struct {
+		name, chainID, request, reply string
+		verdict                       *common.RouterError
+	}{
+		{"Solana's -32009", "SOLANA", solanaGetBlock, solanaSlotMissing, common.RouterErrorChainSolanaMissingLongTerm},
+		{"bitcoind's other -5, until ticket 5279", "BTC", bitcoindGetRawTransactionV2, bitcoindOtherMinus5V2, common.RouterErrorChainBitcoinInvalidAddressOrKey},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			if row.verdict.Reason != spectypes.ErrorReasonNotFound {
+				t.Skipf("%s is no not-found row in this tree's registry (reason %q)", row.verdict.Name, row.verdict.Reason)
+			}
+			ran++
+			counters := newOutcomeCounters(t)
+			server, hits, _ := threeProviderRouter(t, row.chainID, provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, row.chainID),
+				func(int64) upstreamReply { return upstreamReply{http.StatusOK, row.reply} })
+			counters.on(server)
+			_, _, _ = counters.sendCounted(t, server, "", row.request, http.MethodPost, outcomeEthWaitShort)
+			require.Positive(t, hits.Load(), "a provider was asked")
+			counters.requireCountedOnce(t, counted{outcome: "answer", notFound: "true"})
+		})
+	}
+	require.Positive(t, ran, "a chain's not-found row was counted")
 	registerNEARFamilies(t)
 	for _, tc := range []struct {
 		name    string
@@ -309,6 +325,13 @@ func TestCustomerOutcome_NotFoundRow(t *testing.T) {
 // bitcoindOtherMinus5V2 is a -5 no other bitcoind row reads (CHAIN_BITCOIN_INVALID_ADDRESS_OR_KEY), in
 // the 200 a JSON-RPC 2.0 request gets from bitcoind 28 and later.
 const bitcoindOtherMinus5V2 = `{"jsonrpc":"2.0","error":{"code":-5,"message":"Unknown filtertype"},"id":"rf"}`
+
+// solanaGetBlock asks for a slot, and solanaSlotMissing is the answer of a node that does not hold it:
+// skipped, or missing in long-term storage (-32009).
+const (
+	solanaGetBlock    = `{"jsonrpc":"2.0","id":1,"method":"getBlock","params":[1,{"encoding":"json","maxSupportedTransactionVersion":0}]}`
+	solanaSlotMissing = `{"jsonrpc":"2.0","error":{"code":-32009,"message":"Slot 1 was skipped, or missing in long-term storage"},"id":1}`
+)
 
 // A write whose outcome is unknown is a failure, counted outcome_unknown.
 func TestCustomerOutcome_AnUnknownWriteIsAFailure(t *testing.T) {

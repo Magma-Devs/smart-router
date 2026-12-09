@@ -82,6 +82,13 @@ func TestRelayProcessor_ACallersMistakeIsNoProvidersNodeError(t *testing.T) {
 // ClassOfAnswer reads failureKindOf's order and tells an answer no rule recognises apart from a
 // provider fault: only positive evidence makes a provider fault.
 func TestClassOfAnswer(t *testing.T) {
+	// A chain's not-found row: Solana's -32009 once ticket 5279's registry is on this tree, the only
+	// one left then; before it -32009 declares no reason, and bitcoind's other -5 is the row.
+	notFoundRow := common.RouterErrorChainSolanaMissingLongTerm
+	if notFoundRow.Reason != spectypes.ErrorReasonNotFound {
+		notFoundRow = common.RouterErrorChainBitcoinInvalidAddressOrKey
+	}
+	require.Equal(t, spectypes.ErrorReasonNotFound, notFoundRow.Reason, "setup: %s is a not-found row", notFoundRow.Name)
 	for _, tc := range []struct {
 		name    string
 		status  int
@@ -95,7 +102,7 @@ func TestClassOfAnswer(t *testing.T) {
 		{"a rate limit inside the reply", http.StatusOK, nil, common.RelayResult{IsRateLimited: true}, AnswerClassThrottled},
 		{"a revert", http.StatusOK, common.RouterErrorChainExecutionReverted, common.RelayResult{}, AnswerClassCallersMistake},
 		{"the sender's non-retryable verdict", http.StatusOK, nil, common.RelayResult{IsNonRetryable: true}, AnswerClassCallersMistake},
-		{"a not-found row (bitcoind's other -5)", http.StatusOK, common.RouterErrorChainBitcoinInvalidAddressOrKey, common.RelayResult{}, AnswerClassCannotServe},
+		{"a not-found row", http.StatusOK, notFoundRow, common.RelayResult{}, AnswerClassCannotServe},
 		{"a pruned state", http.StatusOK, common.RouterErrorChainStatePruned, common.RelayResult{}, AnswerClassCannotServe},
 		{"a node at fault", http.StatusOK, common.RouterErrorChainNEARNotSyncedYet, common.RelayResult{}, AnswerClassProviderFault},
 		{"the sender's at-fault verdict", http.StatusOK, nil, common.RelayResult{IsNodeAtFault: true}, AnswerClassProviderFault},
