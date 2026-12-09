@@ -4272,6 +4272,22 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 						utils.LogAttr("GUID", goroutineCtx),
 					)
 				}
+			} else if isUnscoredRelayOutcome(scoredErr, scored) {
+				// An unknown reply, a refusal, or a well-formed request the node turned down gives the
+				// provider no score sample at all (rulebook Part I: "'Not scored' means none: the score
+				// is untouched"; R-G; the class table's C3 and C6 rows; MAG-5248 round 3). The success
+				// arm below would sample availability 1 and the fast reply's latency, and clear the
+				// session's consecutive errors, so a URL that redirects or refuses every request would
+				// rank with a healthy one. Only a C3 among them ends a pause (UnscoredReply.ClearsPause).
+				if scored.Unscored.ClearsPause(statusCode) {
+					relayHoldoff().RecordAnswer(holdoffProvider, holdoffURL)
+				}
+				releaseErr := fmt.Errorf("upstream reply not scored (status %d)", statusCode)
+				if errSession := rpcss.sessionManager.OnSessionNotScored(singleConsumerSession, releaseErr); errSession != nil {
+					utils.FormatWarning("OnSessionNotScored failed for direct RPC", errSession,
+						utils.LogAttr("GUID", goroutineCtx),
+					)
+				}
 			} else if !shouldFailSession {
 				// The endpoint answered for real — success or a plain client error — so any
 				// standing rate-limit hold-off for it is stale.
@@ -7403,6 +7419,7 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		relayResult.IsDataScope = result.IsDataScope
 		relayResult.IsNodeCapability = result.IsNodeCapability
 		relayResult.IsNodeAtFault = result.IsNodeAtFault
+		relayResult.Unscored = result.Unscored
 		relayResult.ProviderInfo = result.ProviderInfo
 
 		return relayLatency, httpStatusRelayError(statusCode, result.Reply)
@@ -7520,6 +7537,7 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 	relayResult.RetryAfter = result.RetryAfter
 	relayResult.IsDataScope = result.IsDataScope
 	relayResult.IsNodeCapability = result.IsNodeCapability
+	relayResult.Unscored = result.Unscored
 	relayResult.IsNotFoundAnswer = result.IsNotFoundAnswer
 	// A failed abci_query served as the application's answer is never cached (MAG-5248 item 10).
 	relayResult.NeverCached = result.NeverCached
@@ -8737,6 +8755,14 @@ func isRateLimitedRelayOutcome(err error, relayResult *common.RelayResult) bool 
 // (answerInsideStatusError), with no error, before it asks. Any other 5xx stays a failure.
 func isDataScopeRelayOutcome(err error, relayResult *common.RelayResult) bool {
 	return relayResult != nil && relayResult.IsNodeError && relayResult.IsDataScope &&
+		!shouldFailSessionForResult(err, relayResult)
+}
+
+// isUnscoredRelayOutcome reports a node error whose verdict leaves the provider's score untouched
+// (common.UnscoredReply: an unknown reply, a refusal, a well-formed request the node turned down)
+// and that the availability gate does not already count as a failure.
+func isUnscoredRelayOutcome(err error, relayResult *common.RelayResult) bool {
+	return relayResult != nil && relayResult.IsNodeError && relayResult.Unscored != common.ScoredAsBefore &&
 		!shouldFailSessionForResult(err, relayResult)
 }
 

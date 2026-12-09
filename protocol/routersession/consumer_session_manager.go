@@ -4250,6 +4250,14 @@ func (csm *ConsumerSessionManager) OnSessionRateLimited(consumerSession *SingleC
 	return csm.releaseWithoutPenalty(consumerSession, reason, "OnSessionRateLimited")
 }
 
+// OnSessionNotScored releases a session whose endpoint gave a reply that leaves its score untouched:
+// an unknown reply, a refusal of the router, or a well-formed request it turned down (rulebook Part
+// I: "'Not scored' means none: the score is untouched"; common.UnscoredReply). No availability or
+// latency sample lands, and the session's consecutive errors are neither added to nor cleared.
+func (csm *ConsumerSessionManager) OnSessionNotScored(consumerSession *SingleConsumerSession, reason error) error {
+	return csm.releaseWithoutPenalty(consumerSession, reason, "OnSessionNotScored")
+}
+
 // OnSessionDataNotHeld releases a session whose endpoint answered that it does not hold the
 // requested data (SubCategoryDataScope). The fast error says nothing about availability or latency,
 // so neither is sampled; the endpoint's tip still is evidence, so a lagging node keeps losing sync.

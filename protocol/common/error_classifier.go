@@ -1422,6 +1422,9 @@ type NodeErrorClassification struct {
 	// retryability — positive evidence that the endpoint is broken or unable to serve.
 	// See RouterError.EndpointAtFault; callers read this rather than re-deriving it.
 	IsNodeAtFault bool
+	// Unscored says why the reply leaves its provider's score untouched, or ScoredAsBefore
+	// (RouterError.Unscored, MAG-5248 round 3).
+	Unscored UnscoredReply
 }
 
 // ClassifyNodeErrorForRetry runs ClassifyError exactly once and derives the
@@ -1455,6 +1458,7 @@ func nodeErrorClassificationOf(c *RouterError) NodeErrorClassification {
 		IsDataScope:         c.SubCategory.IsDataScope(),
 		IsNodeCapability:    c.SubCategory.IsNodeCapability(),
 		IsNodeAtFault:       c.EndpointAtFault(),
+		Unscored:            c.Unscored(),
 	}
 }
 

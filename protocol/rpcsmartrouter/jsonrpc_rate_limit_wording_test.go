@@ -110,6 +110,7 @@ func TestJSONRPCRead_VendorRateLimitWordingIsUnknown_MAG5248(t *testing.T) {
 			registry := withFreshRelayHoldoff(t)
 			read := captureRelayEnds(t)
 			hits, server, providers := newScoredRefusalTestServer(t, chainParser, logs, refusalReply{http.StatusOK, body}, refusalReply{http.StatusOK, refusalPeerAnswer})
+			unscored := settledReport(t, server.sessionManager.GetProviderOptimizer(), "refuser")
 
 			result, sendErr := sendRefusalTestRequest(t, ctx, chainParser, server)
 			require.NoError(t, sendErr)
@@ -120,6 +121,10 @@ func TestJSONRPCRead_VendorRateLimitWordingIsUnknown_MAG5248(t *testing.T) {
 				require.False(t, registry.HeldOff(endpoint.HoldoffKey, endpoint.Endpoint.NetworkAddress),
 					"an unknown reply holds no provider off: %s", endpoint.ProviderAddress)
 			}
+			// No failure is not enough: the reply is not a success either, so the vendor's score is
+			// untouched (rulebook Part I, R-G; TestJSONRPCRead_AnUnscoredReplyLeavesTheScoreUntouched_MAG5248).
+			require.Equal(t, unscored, settledReport(t, server.sessionManager.GetProviderOptimizer(), "refuser"),
+				"the vendor was scored for an unknown reply")
 			refuser := providers[0]
 			refuser.Lock.RLock()
 			defer refuser.Lock.RUnlock()
