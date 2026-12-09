@@ -1114,7 +1114,7 @@ func TestWrite_AnAnswerAfterA307Or308IsTheWritesOwn(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			var first, second, target atomic.Int32
-			targetURL := countingRESTUpstream(t, c.targetStatus, c.targetBody, "application/json", 0, &target)
+			var targetURL string
 			if c.iface.apiInterface == spectypes.APIInterfaceJsonRPC {
 				// A JSON-RPC node answers under the id it was sent, the router's own (ticket 5279).
 				echoing := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -1125,6 +1125,8 @@ func TestWrite_AnAnswerAfterA307Or308IsTheWritesOwn(t *testing.T) {
 				}))
 				t.Cleanup(echoing.Close)
 				targetURL = echoing.URL
+			} else {
+				targetURL = countingRESTUpstream(t, c.targetStatus, c.targetBody, "application/json", 0, &target)
 			}
 			read := startFailedReplyRouter(t, c.iface,
 				redirectingUpstream(t, c.redirect, targetURL, &first), redirectingUpstream(t, c.redirect, targetURL, &second))()
