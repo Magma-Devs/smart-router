@@ -56,13 +56,17 @@ func TestJSONRPCRefusal_ARefusedWriteStatesNotSent(t *testing.T) {
 		name, body, wantID, sentence string
 		wantOutcome                  string // "" for no write
 	}{
-		{"a batch of a write, a debug read and a trace read", "[" + request("1", "send_tx") + "," + request("2", "debug_trace") + "," + request("3", "trace_block") + "]", "null",
-			"The batch holds requests that need different add-ons: send them in separate requests.", "not_sent, -, -"},
+		{
+			"a batch of a write, a debug read and a trace read", "[" + request("1", "send_tx") + "," + request("2", "debug_trace") + "," + request("3", "trace_block") + "]", "null",
+			"The batch holds requests that need different add-ons: send them in separate requests.", "not_sent, -, -",
+		},
 		{"a write the spec switches off", request("7", "send_tx_off"), "7", "This API is disabled on this router.", "not_sent"},
 		{"a batch with a write the spec switches off", "[" + request("1", "read_block") + "," + request("2", "send_tx_off") + "]", "null", "This API is disabled on this router.", "-, not_sent"},
 		{"a read the spec switches off", request("7", "read_off"), "7", "This API is disabled on this router.", ""},
-		{"a batch of reads across add-ons", "[" + request("1", "read_block") + "," + request("2", "debug_trace") + "," + request("3", "trace_block") + "]", "null",
-			"The batch holds requests that need different add-ons: send them in separate requests.", ""},
+		{
+			"a batch of reads across add-ons", "[" + request("1", "read_block") + "," + request("2", "debug_trace") + "," + request("3", "trace_block") + "]", "null",
+			"The batch holds requests that need different add-ons: send them in separate requests.", "",
+		},
 	}
 	for _, iface := range []struct{ apiInterface, connectionType string }{
 		{spectypes.APIInterfaceJsonRPC, http.MethodPost},
