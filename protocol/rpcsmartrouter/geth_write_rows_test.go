@@ -17,8 +17,9 @@ import (
 // TestGethWriteRefusal_TheClientGetsItAndTheEndpointIsNotStruck_MAG5268 sends a write to an ETH1
 // upstream that refuses it in geth's words, one refusal for each verdict the geth write rows give.
 // The client gets the node's reply, the relay ends on it, and the endpoint is not struck. Before the
-// rows each was -32000's NODE_SERVER_ERROR, which strikes the endpoint, as the control's reply, which
-// the rows leave to -32000, still does.
+// rows each was -32000's NODE_SERVER_ERROR, which struck the endpoint. The control's reply, which the
+// rows leave alone, is unknown since MAG-5248: the relay would ask another provider rather than end
+// on it, and the endpoint is not struck either.
 func TestGethWriteRefusal_TheClientGetsItAndTheEndpointIsNotStruck_MAG5268(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
@@ -33,15 +34,16 @@ func TestGethWriteRefusal_TheClientGetsItAndTheEndpointIsNotStruck_MAG5268(t *te
 	for _, tc := range []struct {
 		message string
 		verdict *common.RouterError
-		struck  bool
+		ends    bool
 	}{
-		{"rlp: expected input list for types.LegacyTx", common.RouterErrorChainTxRejected, false},
-		{"invalid sender: invalid chain id for signer: have 17000 want 560048", common.RouterErrorChainInvalidSignature, false},
-		{"transaction gas limit too high (cap: 16777216, tx: 20000000)", common.RouterErrorChainGasLimitExceeded, false},
-		{"insufficient gas for floor data gas cost: have 21000, want 25000", common.RouterErrorChainGasTooLow, false},
-		{"transaction gas price below minimum: blob fee cap 0, minimum needed 1", common.RouterErrorChainTxUnderpriced, false},
-		// Control: the node's own fee cap, which the rows leave to -32000 (MAG-5268 decision 2).
-		{"tx fee (1.83 ether) exceeds the configured cap (1.00 ether)", common.RouterErrorNodeServerError, true},
+		{"rlp: expected input list for types.LegacyTx", common.RouterErrorChainTxRejected, true},
+		{"invalid sender: invalid chain id for signer: have 17000 want 560048", common.RouterErrorChainInvalidSignature, true},
+		{"transaction gas limit too high (cap: 16777216, tx: 20000000)", common.RouterErrorChainGasLimitExceeded, true},
+		{"insufficient gas for floor data gas cost: have 21000, want 25000", common.RouterErrorChainGasTooLow, true},
+		{"transaction gas price below minimum: blob fee cap 0, minimum needed 1", common.RouterErrorChainTxUnderpriced, true},
+		// Control: the node's own fee cap, which the rows leave alone (MAG-5268 decision 2). An unmatched
+		// -32000 has no row since MAG-5248: unknown, which does not strike the endpoint either.
+		{"tx fee (1.83 ether) exceeds the configured cap (1.00 ether)", common.RouterErrorUnknown, false},
 	} {
 		t.Run(tc.verdict.Name, func(t *testing.T) {
 			benchAfter(t, 1) // one strike would disable the endpoint
@@ -55,13 +57,8 @@ func TestGethWriteRefusal_TheClientGetsItAndTheEndpointIsNotStruck_MAG5268(t *te
 			result, err := server.SendParsedRelay(callCtx, nil, ethProtocolMessage(t, chainParser, write, 0))
 			require.NoError(t, err, "a node's answer is relayed to the client")
 			require.JSONEq(t, reply, string(result.GetReply().GetData()), "the client gets the node's reply")
-			require.Equal(t, !tc.struck, result.IsNonRetryable, "the relay ends on the refusal")
-			require.Equal(t, tc.struck, result.IsNodeAtFault, "the node's fault")
-			if tc.struck {
-				require.Positive(t, endpoint.ConnectionRefusals, "control: the endpoint is struck")
-				require.False(t, endpoint.IsEnabled(), "control: one strike disables it")
-				return
-			}
+			require.Equal(t, tc.ends, result.IsNonRetryable, "the relay ends on the refusal")
+			require.False(t, result.IsNodeAtFault, "not the node's fault")
 			require.Zero(t, endpoint.ConnectionRefusals, "the endpoint is not struck")
 			require.True(t, endpoint.IsEnabled())
 		})
