@@ -1,4 +1,4 @@
-# Per-chain error classification in lava-specs (MAG-4910, revision 15)
+# Per-chain error classification in lava-specs (MAG-4910, revision 16)
 
 Implementation spec. Approval, by Nimrod or Tom: the **contract**, which freezes `schema_version` 1
 so MAG-4898 can start on it: the `errors` section, rows, shapes, classes and reasons, write verdicts
@@ -117,13 +117,22 @@ Invariants the router enforces at run time, for every spec from every source:
   interface's write replies (gRPC: MAG-5128). It switches on a body's write verdicts (§5.2),
   `Router-Write-Outcome` on 2xx bodies (MAG-5232) and the chain's unknown-write alert (R-L). Not
   inherited; migrated rows never set it.
-- `plain_text`: REST methods whose 2xx plain-text body is an answer (Part V §3.1, R-D6; MAG-3971).
+- `plain_text`: the chain's opt-in to reading its REST reads' 2xx answers as JSON only (Part V §3.1,
+  R-D6; MAG-3971, MAG-5254; Avi, 2026-12-05). Absent, the rule is off: any 2xx body is a read's
+  answer, an HTML page included, since a chain can serve stored documents (Arweave). Declared, an
+  empty list included, a read's 2xx that is not valid JSON is `C5`, except on the methods the list
+  names: each `"VERB name"`, the verb, one space and the api's name as the spec writes it, as a
+  row's `methods` names a REST api (§2.2), naming an api the chain or an import declares (the
+  validator checks both). A name may hold spaces (CONCORDIUM's `/v0/accBalance/{account address}`)
+  or start without a slash (ARWEAVE's POST `transaction`). It doesn't wait on the switch (§7),
+  whose go/no-go reads node errors only. A child of a chain that declares it is opted in too,
+  whatever its `inherit` says, and can only name more methods.
 - `inherit`: `false` inherits no rows (Step 1's opt-outs, Appendix B). The parents' shapes and
   `plain_text` still apply, so an opted-out chain reads its replies as before; a child drops a
   shape only by disabling its `id`. Doesn't affect api inheritance.
-- Defaults, as if written: `rows`, `shapes`, `write_rows`, `plain_text` `[]`; `inherit` `true`; per
-  row, `scope` `"both"`, `field` `"text"`, `reason` `"invalid"` on a `C2` row, and `write`
-  `"may_have_run"` on a row whose `scope` isn't `read` (a `read` row has no `write`). A section
+- Defaults, as if written: `rows`, `shapes`, `write_rows` `[]`; `plain_text` absent (the rule off);
+  `inherit` `true`; per row, `scope` `"both"`, `field` `"text"`, `reason` `"invalid"` on a `C2` row,
+  and `write` `"may_have_run"` on a row whose `scope` isn't `read` (a `read` row has no `write`). A section
   without rows is valid: `{"schema_version": 1, "inherit": false}` leaves the chain no spec rows.
 - The section is optional; older routers ignore the key, and a spec with no section keeps today's
   behaviour (Q229). A missing section means no local rows; the chain may still inherit. Validation
@@ -250,7 +259,8 @@ New code in `DoExpandSpec` (`types/spec/expand.go`), which today merges only `ap
 
 - Order: the child's new rows (ids no parent has) in file order, then each parent's rows in the
   parents' order, with a row the child replaces by `id` in the parent row's place and one it
-  disables dropped; shapes the same way. `plain_text` adds the parents' methods. `write_rows` isn't
+  disables dropped; shapes the same way. `plain_text` adds the parents' methods, and a parent's
+  declaration, an empty list included, declares it for the child. `write_rows` isn't
   inherited: each chain sets its own. `"inherit": false` drops the parents' rows only.
 - Resolve and validate the whole graph before any policy acts. Errors: missing parents, cycles,
   duplicate local ids, mixed schemas, incompatible definitions of one inherited id (the child must
@@ -382,10 +392,24 @@ tiers and the subscription managers (Appendix A). Spec rows match only the recor
 A well-formed error is a JSON-RPC or Tendermint error object with an integer code, a non-empty
 GraphQL `errors` array, a gRPC status other than OK, or a REST body in the chain's shape (§2.4);
 anything else is bare. A 2xx in the protocol's shape is an answer: on REST any valid JSON value
-(Part V R-D6), or plain text on a `plain_text` method; on GraphQL anything but `{}`,
+(Part V R-D6), and any body on a chain that doesn't declare `plain_text` or on a method it names;
+on GraphQL anything but `{}`,
 `{"data": null}` without errors, or `errors: []` without data (Part II P4: `C5`); on gRPC an OK
 whose message decodes as the method's type, read with bundled definitions (MAG-5128). A Tendermint
 `abci_query` whose `result.response.code` ≠ 0 is an answer that is never cached (MAG-5248 item 10).
+A REST read follows a redirect to the configured url's own host or a subdomain of it, the port
+ignored, http to https allowed and never the reverse, up to ten hops, each carrying the url's auth
+headers and `auth-query` (Avi, 2026-12-06: a read follows its own site's redirects; Arweave's
+gateway answers a read by redirecting to a subdomain of its own). A GET or HEAD read follows any
+such redirect; a read of another method (Tron's HTTP API reads by POST) a 307 or 308 only, sent
+again with its method and body. A write or a broadcast follows its own site's 307 or 308 only (Avi,
+2026-12-08): Go sends it again unchanged, and the server that answered it did not take the
+request, so the transaction is delivered once. A redirect anywhere else, a 301, 302 or 303 on a
+write or on a read of another method, is no answer: `NODE_URL_REFUSED` (`C5`).
+Its endpoint strike counts only once another provider answered the same request, while the
+provider's score takes the failure at once; when none answers, the client gets the router's own 502 and nothing of the redirect. The REST endpoint poller
+and a url's REST checks (boot verification, the spec re-verifier, `smart-router health`,
+`smart-router test`) follow the same rule.
 The cache tiers classify a cached reply through the same record (`classifyCachedEntry`); what they
 store and serve is the cache tasks' (MAG-5249, MAG-5123). A shape that finds an error inside a
 success makes the reply a node error for the router's decisions; the client still gets the reply as
@@ -1163,4 +1187,11 @@ and Nimrod): until MAG-2673 lands, the image build pulls lava-specs main, in pla
 `specs/SPEC_COMMIT` committed in the router repo (§5.4, §5.6, §6, §7). Revision 15 records Avi's
 3 Dec ruling on the question Anna raised reviewing #862: a chain with `"inherit": false` still
 takes its parents' shapes and `plain_text`, so a parent whose section fails takes it down like any
-dependant, with the gauge and the alert (§5.6, §8.3).
+dependant, with the gauge and the alert (§5.6, §8.3). Revision 16 records Avi's 5 Dec decision on
+`plain_text` (MAG-5254), which changes two things in the `schema_version` 1 contract (§2.1, §4).
+Its meaning and default: until revision 15 the default was `[]`, so an absent key and `[]` read
+the same; now an absent key leaves the rule off, and a declared list, `[]` included, opts the
+chain in (§2.1, §2.5). Its entries: `errors.v1.schema.json` tightens each from a non-empty string
+(`minLength` 1) to `"VERB name"`: an upper-case verb, one space, then the api's name as the spec
+writes it, which may hold spaces or start without a slash (`^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) \S.*$`). Avi approved this
+contract change on 9 Dec, as the owner of MAG-5254.

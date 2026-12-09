@@ -246,10 +246,10 @@ func TestWriteTxHash_BatchHasNone(t *testing.T) {
 	server := &RPCSmartRouterServer{listenEndpoint: &routersession.RPCEndpoint{ChainID: tc.chainID, ApiInterface: tc.apiInterface}}
 	protocolMessage := parsedWrite(t, tc, chainParser)
 	require.True(t, protocolMessage.IsBatch())
-	require.Empty(t, server.writeTxHash(protocolMessage))
+	require.Empty(t, server.writeTxHash(protocolMessage, nil))
 
 	single := writeInterfaceCases[0]
-	require.Equal(t, "0x5fe7f977e71dba2ea1a68e21057beebb9be2ac30c6410aa38d4f3fbe41dcffd2", server.writeTxHash(parsedWrite(t, single, chainParser)),
+	require.Equal(t, "0x5fe7f977e71dba2ea1a68e21057beebb9be2ac30c6410aa38d4f3fbe41dcffd2", server.writeTxHash(parsedWrite(t, single, chainParser), nil),
 		"keccak-256 of the raw transaction 0x01")
 	require.Empty(t, requestGUID(context.Background()))
 }
@@ -306,10 +306,10 @@ func TestWriteTxHash_EVMRawTransactionVariants(t *testing.T) {
 	write := parsedWrite(t, tc, chainParser)
 	const keccakOf01 = "0x5fe7f977e71dba2ea1a68e21057beebb9be2ac30c6410aa38d4f3fbe41dcffd2"
 	for name := range evmRawTxMethods {
-		require.Equal(t, keccakOf01, server.writeTxHash(renamedWrite{write, name}), name)
+		require.Equal(t, keccakOf01, server.writeTxHash(renamedWrite{write, name}, nil), name)
 	}
 	for _, name := range []string{"eth_sendRawTransactions", "eth_sendTransaction", "quai_sendRawTransaction"} {
-		require.Empty(t, server.writeTxHash(renamedWrite{write, name}), name)
+		require.Empty(t, server.writeTxHash(renamedWrite{write, name}, nil), name)
 	}
 }
 
@@ -324,7 +324,7 @@ func TestWriteTxHash_IsTheHashTheNodesReport(t *testing.T) {
 	hashOf := func(raw string) string {
 		write := tc
 		write.body = `{"jsonrpc":"2.0","method":"eth_sendRawTransaction","params":["` + raw + `"],"id":1}`
-		return server.writeTxHash(parsedWrite(t, write, chainParser))
+		return server.writeTxHash(parsedWrite(t, write, chainParser), nil)
 	}
 	for _, vector := range rywGethVectors {
 		require.Equal(t, vector.hash, hashOf(vector.raw), vector.name)
@@ -409,7 +409,7 @@ func TestWriteTxHash_ZKsyncEIP712TransactionHasNone(t *testing.T) {
 	hashOf := func(raw string) string {
 		write := tc
 		write.body = `{"jsonrpc":"2.0","method":"eth_sendRawTransaction","params":["` + raw + `"],"id":1}`
-		return server.writeTxHash(parsedWrite(t, write, chainParser))
+		return server.writeTxHash(parsedWrite(t, write, chainParser), nil)
 	}
 	require.Empty(t, hashOf(zkSyncEraEIP712Raw))
 	require.Equal(t, zkSyncEraEIP1559Hash, hashOf(zkSyncEraEIP1559Raw), "an EIP-1559 transaction on ZKsync Era")
@@ -435,6 +435,7 @@ func TestReadInBatchReply(t *testing.T) {
 		message    string
 	}{
 		{"not sent: the named provider cannot be asked", notSent, fmt.Errorf("pin: %w", routersession.SelectedProviderUnavailableError), 0, chainlib.RouterReplyProviderUnavailable, "The selected provider cannot be asked."},
+		{"not sent: the named provider is one the request blocks", notSent, fmt.Errorf("pin: %w", routersession.SelectedProviderAlreadyFailedError), 0, chainlib.RouterReplyProviderUnavailable, "The selected provider cannot be asked."},
 		{"not sent: no provider serves the request", notSent, fmt.Errorf("pairing: %w", routersession.PairingListEmptyError), 0, chainlib.RouterReplyNoProviders, "No provider can serve this request."},
 		{"not sent: every copy failed before it left the router", notSent, errors.New("connection refused"), 2, chainlib.RouterReplyNoProviderAnswer, "No provider answered this request."},
 		{"unknown, whatever the cause", unknown, fmt.Errorf("pin: %w", routersession.SelectedProviderUnavailableError), 0, chainlib.RouterReplyNoProviderAnswer, "No provider answered this request."},

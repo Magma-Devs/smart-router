@@ -40,12 +40,14 @@ type EndpointPoller struct {
 	onPollObservation func(block int64, latency time.Duration, err error, at time.Time)
 
 	// onTrackerRequest, if set, is invoked ONCE for every upstream request this poller
-	// actually sends, with the request's kind (metrics.TrackerRequestKind*). The
-	// EndpointMonitor wires it to the tracker request counter. Called from sendRawRequest —
-	// the single transport chokepoint all three request paths funnel through — so it counts
-	// requests the node received, never poll ticks that returned early or were gated away.
+	// sends or tries to send, with the request's kind (metrics.TrackerRequestKind*) and how the
+	// send ended (nil on success). The EndpointMonitor wires it to the tracker request counter and
+	// the internal-operations counter (MAG-4563). Called from sendRawRequest — the single
+	// transport chokepoint all three request paths funnel through — so it counts the requests
+	// tried on the connection, failed ones included, never poll ticks that returned early or
+	// were gated away. Some it counts failed never reached the network: see sendRawRequest.
 	// Nil in standalone/test use.
-	onTrackerRequest func(kind string)
+	onTrackerRequest func(kind string, err error)
 
 	// onBlockFetch, if set, is invoked once per FetchBlockHashByNum the spec lets this poller
 	// make (it maps GET_BLOCK_BY_NUM), with whether it got the hash. A Solana fetch that retries a skipped slot is one fetch.
@@ -510,20 +512,29 @@ func (ecf *EndpointPoller) sendRawRequest(ctx context.Context, requestData []byt
 	if ecf.directConnection == nil {
 		return nil, fmt.Errorf("no direct connection for endpoint %s", ecf.logName())
 	}
-	// Counted for every request that goes out, so the number matches what the upstream
-	// node was actually asked for. Deliberately AFTER the no-connection guard above (nothing
-	// was sent, so nothing is counted); a request that fails or times out still reached the
-	// node and still cost it work, and counts.
+	// Counted for every request tried on the connection, with how the send ended. Deliberately
+	// AFTER the no-connection guard above (nothing was tried, so nothing is counted); a request
+	// that was tried and failed or timed out counts, as failed, whether or not it reached the node.
 	//
 	// A gRPC poll the router could not build, for want of a method definition no provider of the
 	// chain has given, never left the router (routersession.ErrNoMethodDescriptor): the node was
 	// asked nothing, so it is not counted either (MAG-5134).
+	//
+	// Every other error counts as failed, the ones the router raised itself before anything reached
+	// the network included: a gRPC poll whose own context ended while it waited for its method
+	// definition ("gRPC descriptor lookup outlived the relay", MAG-2860; its error keeps the
+	// context's, without ErrNoMethodDescriptor, so that a relay the router ended keeps its
+	// cancellation, and routersession.RequestNeverSent does not read it as never sent either), a
+	// gRPC request without its method path, a body the connection could not convert to the
+	// method's input, an HTTP request it could not build, and a connection it had closed. So does
+	// a gRPC reply the node answered OK that the connection could not re-encode. The old tracker
+	// counter counts here too, so it counts the same sends (MAG-4563).
 	if ecf.onTrackerRequest != nil {
 		defer func() {
 			if errors.Is(err, routersession.ErrNoMethodDescriptor) {
 				return
 			}
-			ecf.onTrackerRequest(kind)
+			ecf.onTrackerRequest(kind, err)
 		}()
 	}
 
@@ -563,8 +574,11 @@ func (ecf *EndpointPoller) sendRawRequest(ctx context.Context, requestData []byt
 }
 
 // doRESTRequest sends one REST call to path (appended to the endpoint's base URL) and
-// returns the response body. body is nil for GET. A >=400 status is returned as an
-// HTTPStatusError so callers can distinguish an upstream rejection from a transport error.
+// returns the response body. body is nil for GET. A status outside 2xx is returned as an
+// HTTPStatusError so callers can distinguish an upstream rejection from a transport error. A
+// redirect is followed as a relay's read follows it, to the configured url's own site only, and a
+// POST poll's (Tron's) on a 307 or 308 only (routersession.RedirectsSameSite, MAG-5254). One it does
+// not follow fails the poll the same way, so a url's polls and relays agree.
 func (ecf *EndpointPoller) doRESTRequest(ctx context.Context, method, path string, body []byte) ([]byte, error) {
 	httpDoer, ok := ecf.directConnection.(routersession.HTTPDirectRPCDoer)
 	if !ok {
@@ -577,9 +591,10 @@ func (ecf *EndpointPoller) doRESTRequest(ctx context.Context, method, path strin
 	}
 
 	params := routersession.HTTPRequestParams{
-		Method: method,
-		URL:    fullURL,
-		Body:   body,
+		Method:    method,
+		URL:       fullURL,
+		Body:      body,
+		Redirects: routersession.RedirectsSameSite,
 	}
 	if body != nil {
 		params.ContentType = common.JSONContentType
@@ -589,7 +604,7 @@ func (ecf *EndpointPoller) doRESTRequest(ctx context.Context, method, path strin
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, routersession.NewHTTPStatusError(resp.StatusCode, resp.Status, resp.Headers, resp.Body)
 	}
 	return resp.Body, nil
