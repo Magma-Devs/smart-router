@@ -93,8 +93,9 @@ type counted struct {
 	notFound string
 }
 
-// requireCountedOnce asserts smartrouter_requests_outcome_total moved by exactly one request, under
-// want, and nothing else.
+// requireCountedOnce asserts the request moved exactly one series of smartrouter_requests_outcome_total,
+// the one under want, by exactly 1: the family's total and want's series both moved by 1. It reads
+// no other family.
 func (c *outcomeCounters) requireCountedOnce(t *testing.T, want counted) {
 	t.Helper()
 	require.Equal(t, 1.0, c.sum(t, "smartrouter_requests_outcome_total", nil), "exactly one request counted")
