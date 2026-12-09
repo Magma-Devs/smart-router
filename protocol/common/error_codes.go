@@ -927,12 +927,16 @@ var (
 	// carries the Description, and would end the relay.
 	//
 	// It is C3 pruned, not a not-found row (MAG-5279), so it keeps failing over up to the error
-	// limit: what this node does not hold, another may. gettxoutproof's "Transaction not yet in
-	// block" comes from a node without -txindex (bitcoind v28.1 src/rpc/txoutproof.cpp:26-29), which
-	// a node with the index answers, and getblock's "block height not in best chain" from a node
-	// that has not reached the height. pruned is the reason for data this node does not keep, as the
-	// -txindex rows above read NODE_DATA_NOT_HELD; behind would claim a sync height the code alone
-	// cannot tell. Whether it should be a not-found row is an open product question.
+	// limit, as on main: what this node does not hold, another may. At runtime the reason decides
+	// only that: IsNotFoundRow reads not_found and nothing else, so pruned and behind route the same;
+	// the reason is the label the spec rows and their validation compare. Both shapes this catch-all
+	// sees are data this node does not have to hand: gettxoutproof's "Transaction not yet in block"
+	// from a node without -txindex (bitcoind v28.1 src/rpc/txoutproof.cpp:26-29), which a node with
+	// the index answers, and getblock's "block height not in best chain", a block this node's best
+	// chain does not hold, whether it lags or sits on another branch. pruned names that for both, as
+	// the -txindex rows above read NODE_DATA_NOT_HELD; behind would claim a lag the error does not
+	// state, and is wrong for the -txindex shape. Whether it should be a not-found row is an open
+	// product question.
 	RouterErrorChainBitcoinInvalidAddressOrKey = registerError(&RouterError{
 		Code: 3346, Name: "CHAIN_BITCOIN_INVALID_ADDRESS_OR_KEY", Category: CategoryExternal,
 		SubCategory: SubCategoryDataScope,
