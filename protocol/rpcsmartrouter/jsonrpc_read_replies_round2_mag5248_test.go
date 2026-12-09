@@ -7,9 +7,11 @@ import (
 	"net/http"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
+	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/rand"
@@ -157,4 +159,40 @@ func TestJSONRPCReadBatch_GethsBatchTooLargeIsTheNodesRefusal_MAG5248(t *testing
 		require.Zero(t, endpoints[0].ConnectionRefusals, "no provider is blamed")
 		require.Zero(t, endpoints[1].ConnectionRefusals)
 	})
+}
+
+// MAG-5248 round 2, item 10: an abci_query for a height a pruned node no longer holds. Cosmos SDK
+// answers it inside an ordinary reply with result.response.code 38 (18 before v0.50) and "failed to
+// load state at height ...". That is a pruned row, cannot serve here (rulebook Part I, the C3 class
+// and the Tendermint RPC line: "unless a chain row marks its code as a not-found or behind row"), so
+// the archive node is asked and its answer served, and the pruned node is not blamed. Before, the
+// pruned node's no was served as the application's answer whenever it was asked first. Which node is
+// asked first is the optimizer's pick, so the request is sent until the pruned node has been asked
+// first at least once; every run must serve the archive node's answer.
+func TestABCIQueryFromAPrunedNodeIsAskedOfAnArchiveNode_MAG5248(t *testing.T) {
+	rand.InitRandomSeed()
+	pruned := `{"jsonrpc":"2.0","id":1,"result":{"response":{"code":38,"log":"failed to load state at height 100; version mismatch on immutable IAVL tree; version does not exist. Version has either been pruned, or is for a future block height (latest height: 2000): not found","info":"","index":"0","key":null,"value":null,"proofOps":null,"height":"2000","codespace":"sdk"}}}`
+	archive := `{"jsonrpc":"2.0","id":1,"result":{"response":{"code":0,"log":"","info":"","index":"0","key":null,"value":"CgV1YXRvbRIDMTAw","proofOps":null,"height":"100","codespace":""}}}`
+	request := `{"jsonrpc":"2.0","id":1,"method":"abci_query","params":{"path":"/cosmos.bank.v1beta1.Query/Balance","data":"0a","height":"100","prove":false}}`
+
+	prunedAskedFirst := false
+	for run := 0; run < 20 && !prunedAskedFirst; run++ {
+		optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "COSMOSHUB")
+		prunedHits, archiveHits := &atomic.Int64{}, &atomic.Int64{}
+		nodes := []string{
+			cometBFTNode(t, http.StatusOK, pruned, prunedHits),
+			cometBFTNode(t, http.StatusOK, archive, archiveHits),
+		}
+		result, endpoints, _ := sendToCometBFTNodes(t, "COSMOSHUB", request, optimizer, nodes...)
+
+		require.NotNil(t, result, "run %d", run)
+		require.NotNil(t, result.Reply, "run %d", run)
+		require.JSONEq(t, archive, string(result.Reply.Data), "run %d: the archive node's answer is served", run)
+		require.Equal(t, int64(1), archiveHits.Load(), "run %d: the archive node is asked once", run)
+		for _, endpoint := range endpoints {
+			require.Zero(t, endpoint.ConnectionRefusals, "run %d: no node is blamed", run)
+		}
+		prunedAskedFirst = prunedHits.Load() == 1
+	}
+	require.True(t, prunedAskedFirst, "the pruned node was asked first in at least one run")
 }

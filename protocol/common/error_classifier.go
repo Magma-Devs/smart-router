@@ -668,6 +668,16 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 		{cometBFTInternalError(`tx pre check: tx size is too big`), RouterErrorChainTxTooLarge},
 		{cometBFTInternalError(`height \d+ is not available, lowest height is`), RouterErrorChainStatePruned},
 		{cometBFTInternalError(`height \d+ must be less than or equal to the current blockchain height`), RouterErrorChainBlockNotFound},
+		// Cosmos SDK's answer to an abci_query for a height this node does not hold, inside an
+		// ordinary reply (baseapp CreateQueryContext, v0.47 to v0.53): its state for the height is
+		// pruned, a pruned row; or the height is past its own, a behind row. An abci_query that
+		// failed is the application's answer (MAG-5248 item 10) unless a row marks it so (rulebook
+		// Part I, Tendermint RPC: "unless a chain row marks its code as a not-found or behind row",
+		// C3): another node, an archive node or one further on, is asked and none is blamed. The
+		// SDK's own sentence under its own code, in codespace sdk, the same on every Cosmos SDK
+		// chain, as CometBFT's rows above are on every CometBFT chain (abciQueryHeightRefusal).
+		{abciQueryHeightRefusal(`18|38`, `failed to load state at height \d+; `), RouterErrorChainStatePruned},
+		{abciQueryHeightRefusal(`26`, `cannot query with height in the future`), RouterErrorChainBlockNotFound},
 		{cometBFTInternalError(`tx \([0-9A-Fa-f]*\) not found`), RouterErrorChainTxNotFound},
 		{cometBFTInternalError(`timed out waiting for tx to be included in a block`), RouterErrorNodeAborted},
 		// CometBFT's refusals of a WebSocket subscribe (rpc/core/events.go, libs/pubsub): the
