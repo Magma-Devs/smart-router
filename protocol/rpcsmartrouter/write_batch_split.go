@@ -321,7 +321,7 @@ func (rpcss *RPCSmartRouterServer) fillPartObjects(ctx context.Context, objects 
 		elements[i] = split.elements[position]
 	}
 	status := partReplyStatus(outcome)
-	replies, unnamed := partReplyObjects(partReplyBody(outcome), status, elements)
+	replies, unnamed := partReplyObjects(partReplyBody(outcome), status, elements, split.elements)
 	routers := map[int]string{}
 	guid := requestGUID(ctx)
 	for i, position := range part.positions {
@@ -584,7 +584,9 @@ func partReplyStatus(outcome partOutcome) int {
 // the provider's (C5), answers none, with one exception: a part of one read, which no other provider
 // answered, gets that object as it came, under its own id (Part IV §3.7: the node's reply reaches the
 // client, as it does for a read that is not split). It is not put under the read's id: it may be the
-// answer to another request. A write's object is never taken from it: a write whose copies all
+// answer to another request. Nor is it placed when its id is that of another request of the batch
+// (batch, the client's whole batch): the client would read it as that request's answer, and find two
+// objects under one id and none under the read's. That read gets the router's object instead. A write's object is never taken from it: a write whose copies all
 // answered so may have run (Part I R-L), and gets the router's unknown-outcome object.
 //
 // An object with no id, or a null one no request with id null is left to take, names no request:
@@ -610,7 +612,7 @@ func partReplyStatus(outcome partOutcome) int {
 // router's NODE_REPLY_UNFRAMED element". Such a write gets the router's object for its verdict
 // (unansweredWriteVerdict, partFallbackObject), and unnamed, the object that names no request, is
 // returned for that verdict.
-func partReplyObjects(body []byte, status int, elements []chainlib.BatchElement) (objects [][]byte, unnamed []byte) {
+func partReplyObjects(body []byte, status int, elements, batch []chainlib.BatchElement) (objects [][]byte, unnamed []byte) {
 	objects = make([][]byte, len(elements))
 	trimmed, _ := trimmedJSON(body)
 	if len(trimmed) == 0 || !json.Valid(trimmed) {
@@ -635,6 +637,7 @@ func partReplyObjects(body []byte, status int, elements []chainlib.BatchElement)
 	// unnamed is the first JSON-RPC object with no id, or a null one no request took.
 	unnamedIsError := false
 	var foreign []byte // the first JSON-RPC object under an id no request of the part has
+	var foreignID gjson.Result
 	for _, member := range candidates {
 		raw := []byte(member.Raw)
 		if !rpcInterfaceMessages.IsJsonrpcReply(raw) {
@@ -648,13 +651,13 @@ func partReplyObjects(body []byte, status int, elements []chainlib.BatchElement)
 		case (!found || id.Type == gjson.Null) && unnamed == nil:
 			unnamed, unnamedIsError = raw, member.Get("error").IsObject()
 		case found && id.Type != gjson.Null && foreign == nil:
-			foreign = raw
+			foreign, foreignID = raw, id
 		}
 	}
 	if unnamed != nil && (len(elements) == 1 || unnamedIsError) {
 		fillUnanswered(objects, elements, unnamed, true)
 	}
-	if foreign != nil && len(elements) == 1 && objects[0] == nil && elements[0].ID != nil && !elements[0].Write {
+	if foreign != nil && len(elements) == 1 && objects[0] == nil && elements[0].ID != nil && !elements[0].Write && !namesARequest(foreignID, batch) {
 		// A part of one read answered under an id the router did not send: the node's reply, as it
 		// came, its id untouched (Part IV §3.7, "If any provider replied, the client gets that
 		// reply"), as the same reply to a read that is not split reaches its client. The sender
@@ -665,6 +668,27 @@ func partReplyObjects(body []byte, status int, elements []chainlib.BatchElement)
 		unnamed = foreign
 	}
 	return objects, unnamed
+}
+
+// namesARequest reports whether id, a node's object's id, is the id of a request of batch as the client
+// wrote it, or the same number or string written otherwise (1 and 1.0): a client that pairs by id
+// would read the object as that request's answer.
+func namesARequest(id gjson.Result, batch []chainlib.BatchElement) bool {
+	for _, element := range batch {
+		if element.ID == nil {
+			continue
+		}
+		requestID := gjson.ParseBytes(element.ID)
+		switch {
+		case requestID.Raw == id.Raw:
+			return true
+		case requestID.Type == gjson.Number && id.Type == gjson.Number && requestID.Num == id.Num:
+			return true
+		case requestID.Type == gjson.String && id.Type == gjson.String && requestID.Str == id.Str:
+			return true
+		}
+	}
+	return false
 }
 
 // answerByID puts raw, a node's object under id, at the first request of elements not yet answered

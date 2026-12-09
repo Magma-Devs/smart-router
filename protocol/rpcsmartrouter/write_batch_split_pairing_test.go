@@ -192,3 +192,62 @@ func TestWriteBatchSplit_APartOfOneReadAnsweredUnderAForeignIDGetsTheNodesReply(
 	}
 	require.Positive(t, readAttempts, lines[0])
 }
+
+// A lone read answered under an id the router did not send keeps the node's object untouched only
+// when that id names no other request of the client's batch. Under the id of the batch's write, 0, the
+// client would find two objects under 0 and none under the read's 1, and read the node's object as the
+// write's answer, so the read gets the router's NO_PROVIDER_ANSWER object under its own id instead.
+// Before, the node's object went in the read's slot whatever its id.
+func TestWriteBatchSplit_ALoneReadsForeignObjectUnderAnotherRequestsIDIsNotPlaced(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	b := batchInterfaces[0]
+	for _, tc := range []struct {
+		name, foreign string
+		placed        bool
+	}{
+		{"under the write's id", `{"jsonrpc":"2.0","id":0,"result":"0xAAAA"}`, false},
+		{"under the write's id written as 0.0", `{"jsonrpc":"2.0","id":0.0,"result":"0xAAAA"}`, false},
+		{"under an id no request has", `{"jsonrpc":"2.0","id":999999,"result":"0xAAAA"}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := func() string {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					body, _ := io.ReadAll(r.Body)
+					parsed := gjson.ParseBytes(body)
+					requests := []gjson.Result{parsed}
+					if parsed.IsArray() {
+						requests = parsed.Array()
+					}
+					w.Header().Set("Content-Type", "application/json")
+					if requests[0].Get("method").String() == "eth_chainId" {
+						_, _ = w.Write([]byte(tc.foreign))
+						return
+					}
+					answer := `{"jsonrpc":"2.0","id":` + requests[0].Get("id").Raw + `,"result":` + recordedAnswer("eth_sendRawTransaction") + `}`
+					if parsed.IsArray() {
+						answer = "[" + answer + "]"
+					}
+					_, _ = w.Write([]byte(answer))
+				}))
+				t.Cleanup(server.Close)
+				return server.URL
+			}
+			requests := []batchRequest{{id: `1`}, {write: true, id: `0`}}
+			reply := startFailedReplyRouter(t, writeIface("jsonrpc batch", b.chainID, b.apiInterface, http.MethodPost, "/", b.body(requests)), upstream(), upstream())()
+			require.Equal(t, http.StatusOK, reply.status, reply.body)
+			objects := batchReplyObjects(t, reply)
+			require.Len(t, objects, 2, reply.body)
+			require.JSONEq(t, `{"jsonrpc":"2.0","id":0,"result":`+recordedAnswer("eth_sendRawTransaction")+`}`, string(objects[1]), "the write keeps its answer")
+			if tc.placed {
+				require.JSONEq(t, tc.foreign, string(objects[0]), "the node's reply, its id untouched")
+				return
+			}
+			require.Equal(t, "1", gjson.GetBytes(objects[0], "id").Raw, "the read's slot holds an object under the read's id: %s", objects[0])
+			require.Equal(t, chainlib.RouterReplyNoProviderAnswer.Code, int(gjson.GetBytes(objects[0], "error.code").Int()), string(objects[0]))
+			require.Equal(t, chainlib.RouterReplyNoProviderAnswer.Name, gjson.GetBytes(objects[0], "error.data.router_error").String(), string(objects[0]))
+		})
+	}
+}
