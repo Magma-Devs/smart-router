@@ -131,3 +131,50 @@ func TestRetriesOf_AConfigOnlyRefusalLeavesNothingToRetry(t *testing.T) {
 	require.Equal(t, []chainlib.CheckID{{}}, inputs.retriesOf(p, chainlib.ProviderAdmission{}, refused("chain-id")))
 	require.Equal(t, []chainlib.CheckID{{}}, inputs.retriesOf(p, chainlib.ProviderAdmission{}, errors.New("unreachable")))
 }
+
+// The loop puts back on the schedule every provider out of the pairing that a retry can
+// readmit, and only those (MAG-5730). A provider refused under unsupported-addon is not
+// always refused for its configuration alone: one whose standalone-addons url names an
+// add-on the spec does not define, ahead of a base url whose node refuses the router, is
+// refused under the first url's check, while its base url's checks are on the schedule. A
+// retry can readmit it, so the loop puts it back once its checks leave the schedule, as a
+// pass that demotes it between the loop's two reads of the pairing leaves it. The provider
+// refused for its configuration alone stays off, in either tier.
+func TestNextVerificationRetry_PutsBackEveryProviderARetryCanReadmit(t *testing.T) {
+	up := newFakeUpstreams(t)
+	steady := staticProvider("ETH1", commonlib.NodeUrl{Url: up.httpURL("/cg/s/" + upArchive)})
+	steady.Name = "steady"
+	rig := newPairedRetryRig(t, steady)
+	typo := commonlib.NodeUrl{Url: up.httpURL("/cg/t/" + upArchive), Addons: []string{"nosuchaddon"}, StandaloneAddons: true}
+	unsupported := staticProvider("ETH1", typo)
+	unsupported.Name = "unsupported"
+	mixed := staticProvider("ETH1", typo, commonlib.NodeUrl{Url: up.httpURL("/cg/d/" + upDead)})
+	mixed.Name = "mixed"
+	rig.rpsr.mu.Lock()
+	for _, tier := range []reverifyTier{reverifyTierStatic, reverifyTierBackup} {
+		for _, p := range []*routersession.RPCStaticProviderEndpoint{unsupported, mixed} {
+			_, err := validateProviderCollections(t.Context(), p, rig.inputs.chainParser, 20*time.Second)
+			require.Error(t, err, "setup: boot refuses %s", p.Name)
+			if tier == reverifyTierStatic {
+				rig.rpsr.failedStaticProviders[rig.chainKey] = append(rig.rpsr.failedStaticProviders[rig.chainKey], p)
+			} else {
+				rig.rpsr.failedBackupProviders[rig.chainKey] = append(rig.rpsr.failedBackupProviders[rig.chainKey], p)
+			}
+			rig.inputs.noteFailure(tier, p.Name, err)
+			rig.inputs.rescheduleFailed(tier, p, nil, chainlib.ProviderAdmission{}, err, true)
+		}
+	}
+	rig.rpsr.mu.Unlock()
+	for _, tier := range []reverifyTier{reverifyTierStatic, reverifyTierBackup} {
+		require.Equal(t, chainlib.CheckUnsupportedAddon, rig.inputs.lastFailure[retryKey(tier, mixed.Name)], "%s: refused under its first url's check", tier)
+		require.NotEmpty(t, rig.inputs.retries.checksOf(tier, mixed.Name), "%s: its base url's checks are on the schedule", tier)
+		require.Empty(t, rig.inputs.retries.checksOf(tier, unsupported.Name), tier.String())
+		rig.inputs.retries.forget(tier, mixed.Name)
+	}
+
+	rig.rpsr.nextVerificationRetry(rig.chainKey, rig.inputs.retries)
+	for _, tier := range []reverifyTier{reverifyTierStatic, reverifyTierBackup} {
+		require.Equal(t, []chainlib.CheckID{{}}, rig.inputs.retries.checksOf(tier, mixed.Name), "%s: a retry can readmit it, so it is put back", tier)
+		require.Empty(t, rig.inputs.retries.checksOf(tier, unsupported.Name), "%s: no retry can readmit it", tier)
+	}
+}

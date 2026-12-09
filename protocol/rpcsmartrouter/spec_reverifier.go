@@ -109,6 +109,14 @@ type chainReverifyInputs struct {
 	// entry left behind by a provider that later passed is never published. Guarded
 	// by RPCSmartRouter.mu; lazily allocated.
 	lastFailure map[string]string
+	// configOnlyRefused holds each provider whose last failed pass left nothing to retry
+	// because it was refused for its configuration alone (retriesOf, configOnly), keyed
+	// like lastFailure (MAG-5730). rescheduleFailed sets and clears it from what retriesOf
+	// decided, so the two never disagree; a pass the provider passes clears it. lastFailure
+	// cannot stand in for it: a provider refused on several urls is refused under its first
+	// url's check, which may be a config one while another url's checks wait on the
+	// schedule. Guarded by RPCSmartRouter.mu; lazily allocated.
+	configOnlyRefused map[string]bool
 	// countFailedCheck counts one failed check run on the metric. Nil in tests that
 	// do not publish metrics.
 	countFailedCheck func(tier reverifyTier, provider string, failure metrics.ProviderVerificationFailure)
@@ -723,6 +731,7 @@ func decideReverification(
 				healthyNames[p.Name] = struct{}{}
 			}
 			delete(inputs.lastPass, streakKey)
+			delete(inputs.configOnlyRefused, streakKey)
 			inputs.retries.reconcile(tier, p.Name, probe.ran, inputs.retriesOf(p, probe.admission, nil), heldOffUntil(inputs.rateLimitHoldoff, p, inputs.chainParser), true)
 			continue
 		}
@@ -846,13 +855,32 @@ func configOnly(check string) bool {
 // failed waits longer. A pass a rate limit kept from answering at all, with no verdict
 // to read, pushes back the checks it was due for past the hold-off instead. With count
 // false, a pass that ran every check does not push back the checks already waiting.
+// It notes whether the pass left nothing to retry because the provider was refused for
+// its configuration alone (configOnlyRefused, MAG-5730). Callers hold RPCSmartRouter.mu.
 func (inputs *chainReverifyInputs) rescheduleFailed(tier reverifyTier, p *routersession.RPCStaticProviderEndpoint, ran []chainlib.CheckID, admission chainlib.ProviderAdmission, err error, count bool) {
 	notBefore := heldOffUntil(inputs.rateLimitHoldoff, p, inputs.chainParser)
+	key := retryKey(tier, p.Name)
 	if _, verified := chainlib.FailedPass(err); !verified && isRateLimitFailure(err) {
 		inputs.retries.postpone(tier, p.Name, ran, notBefore)
 		return
 	}
-	inputs.retries.reconcile(tier, p.Name, ran, inputs.retriesOf(p, admission, err), notBefore, count)
+	checks := inputs.retriesOf(p, admission, err)
+	if len(checks) == 0 && configOnly(failureCheck(err)) {
+		if inputs.configOnlyRefused == nil {
+			inputs.configOnlyRefused = make(map[string]bool)
+		}
+		inputs.configOnlyRefused[key] = true
+	} else {
+		delete(inputs.configOnlyRefused, key)
+	}
+	inputs.retries.reconcile(tier, p.Name, ran, checks, notBefore, count)
+}
+
+// refusedForConfigOnly reports whether a provider's last failed pass left nothing to
+// retry because it was refused for its configuration alone (configOnlyRefused).
+// Callers hold RPCSmartRouter.mu.
+func (inputs *chainReverifyInputs) refusedForConfigOnly(tier reverifyTier, name string) bool {
+	return inputs != nil && inputs.configOnlyRefused[retryKey(tier, name)]
 }
 
 // degraded reports whether a provider that passed still has something failing that a
