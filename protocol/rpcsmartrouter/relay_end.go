@@ -527,8 +527,8 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 			end.status = http.StatusOK
 		}
 		end.errorCode = relayEndWriteUnknownCode(in.cause, end.attempts, requestRanOutOfRoad(end.stopReason))
-		// Why the outcome is unknown (MAG-4380). REST's client reads this message; JSON-RPC's and
-		// Tendermint's read Part I's sentence, and this is the router's own account of it.
+		// Why the outcome is unknown (MAG-4380): the router's own account. The client reads Part I's
+		// sentence instead, on REST (MAG-5255) as on JSON-RPC and Tendermint RPC.
 		if grpcUnclear != nil {
 			end.status = 2 // gRPC UNKNOWN, never UNAVAILABLE for a possibly submitted write.
 			end.errorText = relayEndText(grpcUnclear.Message)

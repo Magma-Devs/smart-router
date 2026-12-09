@@ -58,7 +58,9 @@ import (
 // Allow lists only the methods the request's path is served with (RFC 9110 §15.5.6): a path no
 // method is served on gets the path's 400 in every method, never a 405 naming methods that would be
 // refused there too. A request refused for its method or its path is the caller's: a debug line and
-// one count, smartrouter_errors_total{error_name="USER_INVALID_REQUEST", source="client"}.
+// one count, smartrouter_errors_total{error_name="USER_INVALID_REQUEST", source="client"}. The
+// path's 400 also writes the relay handler's error-level "http in/out" line, as the 501 it replaces
+// did; the 405 writes the debug line only.
 // relay_end records the status of each of these replies (RESTFailedRelayStatus).
 //
 // A HEAD of a path the spec serves with GET is relayed as that GET and answered without the body
