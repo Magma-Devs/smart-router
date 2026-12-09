@@ -35,11 +35,15 @@ func TestWriteBatchSplit_APartOfNotificationsAloneIsAnsweredByAnEmpty2xx(t *test
 		outcomeList string
 	}{
 		{
-			"a read notification beside a write", []batchRequest{{}, {write: true, id: `"w"`}}, "read", 1, "eth_chainId",
+			"a read notification beside a write",
+			[]batchRequest{{}, {write: true, id: `"w"`}},
+			"read", 1, "eth_chainId",
 			`[{"jsonrpc":"2.0","id":"w","result":` + recordedAnswer("eth_sendRawTransaction") + `}]`, "-, accepted",
 		},
 		{
-			"a write notification beside a read", []batchRequest{{id: `"r"`}, {write: true}}, "write", 2, "eth_sendRawTransaction",
+			"a write notification beside a read",
+			[]batchRequest{{id: `"r"`}, {write: true}},
+			"write", 2, "eth_sendRawTransaction",
 			`[{"jsonrpc":"2.0","id":"r","result":` + recordedAnswer("eth_chainId") + `}]`, "",
 		},
 	} {
