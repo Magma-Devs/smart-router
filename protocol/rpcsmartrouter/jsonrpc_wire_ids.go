@@ -2,7 +2,6 @@ package rpcsmartrouter
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -11,6 +10,7 @@ import (
 	"github.com/tidwall/gjson"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 )
 
 // The router sends each JSON-RPC and Tendermint RPC request, and each request of a batch, upstream
@@ -47,11 +47,6 @@ func nextWireIDs(n int) uint64 {
 func wireIDAt(base uint64, i int) string {
 	return strconv.FormatUint((base+uint64(i))%maxWireID+1, 10)
 }
-
-// errReplyIDMismatch is a reply the router cannot pair with the request it sent: an id it did not
-// send, a request answered twice or not at all, or more replies than requests. The provider is at
-// fault, and a read is asked of another provider.
-var errReplyIDMismatch = errors.New("the node's JSON-RPC reply does not answer the request ids the router sent")
 
 // wireElement is one request as the router sent it: its id and the caller's, as raw JSON text. A
 // notification has neither.
@@ -231,7 +226,7 @@ func namesWireID(id gjson.Result, wire string) bool {
 // restoreCallerIDs is reply, the node's answer to the request, with the caller's ids written back in
 // place of the router's: every element under one of the router's ids gets the caller's id of that
 // request, and an element under any other id keeps it as the node sent it. With check, a reply the
-// router cannot pair with what it sent is also errReplyIDMismatch, returned beside the restored reply:
+// router cannot pair with what it sent is also routersession.ErrReplyIDMismatch, returned beside the restored reply:
 //
 //   - a single request's reply whose id is not null and not the router's id;
 //   - a batch reply element whose id is not null and not one of the router's ids, or one the reply
@@ -272,7 +267,7 @@ func (r *wireRequest) restore(reply []byte) ([]byte, error) {
 		}
 		element := r.elements[0]
 		if !namesWireID(value, element.wire) {
-			return reply, fmt.Errorf("%w: sent %s, the reply names %.64s", errReplyIDMismatch, element.wire, value.Raw)
+			return reply, fmt.Errorf("%w: sent %s, the reply names %.64s", routersession.ErrReplyIDMismatch, element.wire, value.Raw)
 		}
 		return applySplices(reply, []splice{{offset + start, offset + end, element.caller}}), nil
 	}
@@ -288,7 +283,7 @@ func (r *wireRequest) restore(reply []byte) ([]byte, error) {
 	members := arrayMembers(parsed)
 	var mismatch error
 	if len(members) > len(r.elements) {
-		mismatch = fmt.Errorf("%w: %d requests, %d replies", errReplyIDMismatch, len(r.elements), len(members))
+		mismatch = fmt.Errorf("%w: %d requests, %d replies", routersession.ErrReplyIDMismatch, len(r.elements), len(members))
 	}
 	answered := make(map[int]bool, r.ids)
 	unpaired := 0
@@ -302,7 +297,7 @@ func (r *wireRequest) restore(reply []byte) ([]byte, error) {
 		index, known := r.wireIndex(value, byWire)
 		if !known || answered[index] {
 			if mismatch == nil {
-				mismatch = fmt.Errorf("%w: a reply names %.64s", errReplyIDMismatch, value.Raw)
+				mismatch = fmt.Errorf("%w: a reply names %.64s", routersession.ErrReplyIDMismatch, value.Raw)
 			}
 			if !known {
 				continue
@@ -312,7 +307,7 @@ func (r *wireRequest) restore(reply []byte) ([]byte, error) {
 		splices = append(splices, splice{offset + start, offset + end, r.elements[index].caller})
 	}
 	if mismatch == nil && len(answered)+unpaired < r.ids {
-		mismatch = fmt.Errorf("%w: %d requests with an id, %d answered", errReplyIDMismatch, r.ids, len(answered)+unpaired)
+		mismatch = fmt.Errorf("%w: %d requests with an id, %d answered", routersession.ErrReplyIDMismatch, r.ids, len(answered)+unpaired)
 	}
 	return applySplices(reply, splices), mismatch
 }

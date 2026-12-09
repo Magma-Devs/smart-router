@@ -8,6 +8,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
+
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 )
 
 // sentIDs are the ids the router put on body, in order, one per member of a batch: "" for a request
@@ -156,7 +158,7 @@ func TestRestoreCallerIDs_AReplyThatDoesNotPairIsAMismatch(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reply, err := tc.request.restoreCallerIDs([]byte(tc.reply), true)
-			require.ErrorIs(t, err, errReplyIDMismatch)
+			require.ErrorIs(t, err, routersession.ErrReplyIDMismatch)
 			require.Equal(t, tc.want, string(reply), "the node's reply, restored where it pairs")
 			// Without the check (a reply already read as a failure) nothing is refused.
 			reply, err = tc.request.restoreCallerIDs([]byte(tc.reply), false)
@@ -212,7 +214,7 @@ func TestRestoreCallerIDs_ANodesBatchTooLargeIsTheBatchShapeRulesC5(t *testing.T
 			}
 			reply := `[{"jsonrpc":"2.0","id":` + id + `,"error":{"code":-32600,"message":"batch too large"}}]`
 			_, err := request.restoreCallerIDs([]byte(reply), true)
-			require.ErrorIs(t, err, errReplyIDMismatch)
+			require.ErrorIs(t, err, routersession.ErrReplyIDMismatch)
 		})
 	}
 }

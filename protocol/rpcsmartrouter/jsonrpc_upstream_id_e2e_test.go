@@ -254,6 +254,31 @@ func TestUpstreamID_AReadEveryProviderAnswersUnderAnotherIDGetsANodesReply(t *te
 	}
 }
 
+// A write's copy answered under an id the router did not send stays a failed attempt: it may have run,
+// and its reply cannot be read for the write's outcome. relay_end, the attempt's log line and
+// smartrouter_errors_total file it under NODE_SERVER_ERROR, the verdict endpoint health reads (Part I
+// R-B: one opinion per reply), not under one read from the error's text.
+func TestUpstreamID_AWritesCopyUnderAnotherIDIsFiledAsEndpointHealthReadsIt(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	wrong := relayEndNode{"wrong-ids", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set(keepIDsHeader, "true")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":424242,"result":"0x5c504ed432cb51138bcf09aa5e8a410dd4a1e204ef84bfed1be16dfba1b22060"}`))
+	}}
+	server := newRelayEndServer(t, "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t), wrong)
+	relayEnds := captureRelayEnds(t)
+	const guid = 7530
+	_, err := sendRelayEnd(t, server, guid, relayEndShortWait, "", relayEndWrite)
+	require.Error(t, err, "the write's one copy did not pair")
+	require.Equal(t, common.RouterErrorNodeServerError.Name, relayEndAttemptErrorCode(t, relayEndOfGUID(t, relayEnds, guid), "wrong-ids"))
+	for _, endpoint := range server.sessionManager.GetAllDirectRPCEndpoints() {
+		require.Equal(t, uint64(1), endpoint.Endpoint.ConnectionRefusals, "the provider's endpoint is struck")
+	}
+}
+
 // relayEndAttemptErrorCode is the error_code of the attempt asked of upstream in event, a decoded
 // relay_end.
 func relayEndAttemptErrorCode(t *testing.T, event map[string]any, upstream string) string {

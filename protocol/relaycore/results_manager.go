@@ -201,6 +201,11 @@ func (rp *ResultsManagerInst) setErrorResponse(response *RelayResponse, protocol
 	// its sender's verdict too, NODE_URL_REFUSED (routersession.ErrRedirectNotFollowed, MAG-5254):
 	// the request got no answer, and the client's reply is the router's own 502
 	// (clientFacingFromProtocolError).
+	//
+	// So is a JSON-RPC write's copy whose 2xx reply does not pair with the request ids the router sent,
+	// NODE_SERVER_ERROR (routersession.ErrReplyIDMismatch, MAG-5279), the verdict endpoint health
+	// reads: read from its text, it was UNKNOWN_ERROR, a second opinion about the same reply (Part I
+	// R-B).
 	var classified *common.RouterError
 	neverSent := response.Err != nil && routersession.RequestNeverSent(response.Err)
 	if response.Err != nil {
@@ -281,6 +286,9 @@ func ClassifyAttemptError(err error, chainID string, protocolMessage chainlib.Pr
 	}
 	if errors.Is(err, routersession.ErrRedirectNotFollowed) {
 		return common.RouterErrorNodeURLRefused
+	}
+	if errors.Is(err, routersession.ErrReplyIDMismatch) {
+		return common.RouterErrorNodeServerError
 	}
 	classified := common.ClassifyError(common.DetectConnectionError(err), common.ChainFamilyUnknown, common.TransportGRPC, 0, err.Error())
 	if status, ok := restUpstreamStatus(err, protocolMessage); ok && classified == common.RouterErrorUnknown {
