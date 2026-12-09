@@ -790,16 +790,6 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	}
 	if hasError {
 		classifyJSONRPCNodeErrorWithSpecRows(result, d.chainScope(), specRowsRequestOf(d.chainID, apiInterfaceOfMessage(chainMessage), chainMessage), statusCode, responseData, errorMessage)
-		// One error for the whole batch, in an array (geth's -32600 "batch too large" under the first
-		// call's id), is read by its own code and message, as one error object for the whole batch
-		// is: the node refusing the request, not a batch reply (common.JSONRPCBatchRefusedWhole,
-		// MAG-5248 round 2). The rows above read a batch under its status, with no one code.
-		if statusCode >= 200 && statusCode < 300 && !uriGET {
-			if code, message, whole := common.JSONRPCBatchRefusedWhole(requestData, responseData); whole {
-				result.ApplyRouterErrorClassification(common.JSONRPCReplyVerdict(
-					common.ClassifyErrorIn(nil, d.chainScope(), common.TransportJsonRPC, code, message), statusCode))
-			}
-		}
 		// CometBFT answers a client's Tendermint GET with the JSON-RPC error a POST gets inside a
 		// 200, under a 500 (uriServerErrorIsNodeReply kept it as the node's reply). Its session is
 		// scored by that verdict, as the same answer inside a 200 is, not by the status

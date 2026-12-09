@@ -100,16 +100,19 @@ func JSONRPCReplyMissing(request, body []byte) bool {
 // (rippled), so the reply may only not be longer than the request. A reply element with no id (a
 // JSON-RPC 1.0 or rippled reply) or with id null is counted, its id not checked: JSON-RPC 2.0 answers
 // an element the node could not read (a null member, an object with no method) under id null. Ids are
-// compared as JSON values, so 1 and "1" differ. One error for the whole batch is not read here, the
-// rows read it: a reply that is not an array, or an array holding just that error
-// (JSONRPCBatchRefusedWhole, geth's answer to a batch over its limit).
+// compared as JSON values, so 1 and "1" differ. One error object for the whole batch, a reply that is
+// not an array, is not read here: the rows read it by its code (rulebook Part I R-O: "a batch
+// answered with a single well-formed JSON-RPC error object is one reply classified by its code under
+// §1 step 2 (for a batch the router parsed, -32600 is C3); it is not the short-array case"). An array
+// of one error answering a batch of two calls or more is that short-array case, whatever it says:
+// geth answers a batch over its limit so, a -32600 "batch too large" under the first call's id
+// (go-ethereum rpc/handler.go, respondWithBatchTooLarge), and R-O reads "a batch reply with fewer or
+// more elements than the request" as not the protocol's shape, C5 at once (Part I §1's bare table and
+// the protocol-shape glossary, Q142).
 func JSONRPCBatchReplyMismatch(request, body []byte) bool {
 	trimmedRequest := bytes.TrimLeft(request, " \t\r\n")
 	trimmed := bytes.TrimLeft(body, " \t\r\n")
 	if len(trimmedRequest) == 0 || trimmedRequest[0] != '[' || len(trimmed) == 0 || trimmed[0] != '[' {
-		return false
-	}
-	if _, _, whole := JSONRPCBatchRefusedWhole(request, body); whole {
 		return false
 	}
 	owed := map[string]int{}
@@ -145,48 +148,6 @@ func JSONRPCBatchReplyMismatch(request, body []byte) bool {
 		return answered != requested
 	}
 	return answered > requested
-}
-
-// JSONRPCBatchRefusedWhole reports whether body, a 2xx reply to the JSON-RPC batch request, is one
-// error for the whole batch in an array, and gives that error's code and message: the batch holds two
-// calls or more (elements with an id), and the reply is an array of exactly one element, which holds
-// an error and no result, under id null, no id, or the first call's id. geth answers a batch over its
-// limit so, a -32600 "batch too large" under the first call's id (go-ethereum rpc/handler.go,
-// respondWithBatchTooLarge). It is read by its own code and message, as a single reply's error is
-// and as one error object for the whole batch is (MAG-5248 round 2), not as a reply whose element
-// count is wrong: geth's -32600 is the node refusing the request, cannot serve here, asked of another
-// provider and blamed on none. A batch of one call, or of one call beside notifications, is owed one
-// reply, which may be that call's own error: it is read as an element, as before.
-func JSONRPCBatchRefusedWhole(request, body []byte) (code int, message string, whole bool) {
-	trimmedRequest := bytes.TrimLeft(request, " \t\r\n")
-	trimmed := bytes.TrimLeft(body, " \t\r\n")
-	if len(trimmedRequest) == 0 || trimmedRequest[0] != '[' || len(trimmed) == 0 || trimmed[0] != '[' {
-		return 0, "", false
-	}
-	calls := 0
-	var firstCallID gjson.Result
-	gjson.ParseBytes(trimmedRequest).ForEach(func(_, element gjson.Result) bool {
-		if id := element.Get("id"); id.Exists() {
-			if calls == 0 {
-				firstCallID = id
-			}
-			calls++
-		}
-		return true
-	})
-	reply := gjson.ParseBytes(trimmed).Array()
-	if calls < 2 || len(reply) != 1 {
-		return 0, "", false
-	}
-	only := reply[0]
-	replyError := only.Get("error")
-	if !replyError.IsObject() || only.Get("result").Exists() {
-		return 0, "", false
-	}
-	if id := only.Get("id"); id.Exists() && id.Type != gjson.Null && jsonRPCIDKey(id) != jsonRPCIDKey(firstCallID) {
-		return 0, "", false
-	}
-	return int(replyError.Get("code").Int()), replyError.Get("message").String(), true
 }
 
 // jsonRPCIDKey is an id as a JSON value: its type and its text, so 1 and "1" differ and 1 and 1.0

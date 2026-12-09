@@ -104,14 +104,19 @@ func TestJSONRPCReadBatch_ANullMembersReplyUnderIDNullIsNoMismatch_MAG5248(t *te
 	require.Zero(t, endpoints[1].ConnectionRefusals)
 }
 
-// MAG-5248 round 2, item 8: geth answers a batch over its limit with one -32600 "batch too large"
-// under the first call's id, in an array (go-ethereum rpc/handler.go, respondWithBatchTooLarge). That
-// is one error for the whole batch, read by its own code as a single reply's is: the node refuses the
-// request (NODE_REFUSED_REQUEST, cannot serve here), and no provider is blamed. A batch is not sent
-// again by default (--disable-batch-request-retry), so the node's refusal is served; with batch
-// retries on, another provider is asked. Before, its one element read as a wrong element count,
-// NODE_MALFORMED_REPLY: the provider took a strike, and the client never got the node's reply.
-func TestJSONRPCReadBatch_GethsBatchTooLargeIsTheNodesRefusal_MAG5248(t *testing.T) {
+// MAG-5248 round 2, item 8: geth answers a batch over its limit with an array of one error object,
+// -32600 "batch too large", under the first call's id (go-ethereum rpc/handler.go,
+// respondWithBatchTooLarge). For a batch of two calls that is a reply with fewer elements than the
+// request, and rulebook Part I R-O reads it so whatever the element says: "A batch reply with fewer or
+// more elements than the request, or an element whose id matches no request element, is not the
+// protocol's shape: C5 at once ... A batch answered with a single well-formed JSON-RPC error object is
+// one reply classified by its code under §1 step 2 (for a batch the router parsed, -32600 is C3); it
+// is not the short-array case." (also Part I §1's bare table and the protocol-shape glossary, Q142).
+// So the provider takes a strike, and the client never gets the short array as an answer. A router
+// read limit (Part IV J5, --max-batch-request-size) at or below the providers' own keeps such a batch
+// from reaching them. Under the first id or under null alike: the null-id reading (an element the node
+// could not read, read by its code) is for an element of a reply whose count is right.
+func TestJSONRPCReadBatch_GethsBatchTooLargeIsAShortBatchReplyC5_MAG5248(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
 	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
@@ -124,43 +129,32 @@ func TestJSONRPCReadBatch_GethsBatchTooLargeIsTheNodesRefusal_MAG5248(t *testing
 	require.NoError(t, err)
 
 	request := []byte(`[{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]},{"jsonrpc":"2.0","id":2,"method":"eth_chainId","params":[]}]`)
-	tooLarge := `[{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"batch too large"}}]`
 	answer := `[{"jsonrpc":"2.0","id":1,"result":"0x10"},{"jsonrpc":"2.0","id":2,"result":"0x1"}]`
-
-	t.Run("batch retries on: a peer takes the batch", func(t *testing.T) {
-		disabled := relaycore.DisableBatchRequestRetry
-		relaycore.DisableBatchRequestRetry = false
-		t.Cleanup(func() { relaycore.DisableBatchRequestRetry = disabled })
-		hits, server, endpoints := newRefusalTestServerForChain(t, "ETH1", chainParser, logs, refusalReply{http.StatusOK, tooLarge}, refusalReply{http.StatusOK, answer})
-		result, sendErr := sendRefusalTestRequestBody(t, ctx, chainParser, server, request)
-		require.NoError(t, sendErr)
-		require.JSONEq(t, answer, string(result.Reply.Data), "the peer's answer is served")
-		require.Equal(t, [2]int64{1, 1}, loadRefusalHits(hits), "the peer is asked")
-		require.Zero(t, endpoints[0].ConnectionRefusals, "the refusing node is not blamed")
-		require.Zero(t, endpoints[1].ConnectionRefusals)
-	})
-	t.Run("by default: the node's refusal is served", func(t *testing.T) {
-		require.True(t, relaycore.DisableBatchRequestRetry, "setup: batch retries are off by default")
-		hits, server, endpoints := newRefusalTestServerForChain(t, "ETH1", chainParser, logs, refusalReply{http.StatusOK, tooLarge}, refusalReply{http.StatusOK, answer})
-		result, _ := sendRefusalTestRequestBody(t, ctx, chainParser, server, request)
-		require.NotNil(t, result)
-		require.NotNil(t, result.Reply)
-		require.JSONEq(t, tooLarge, string(result.Reply.Data), "the node's refusal is served")
-		require.Equal(t, [2]int64{1, 0}, loadRefusalHits(hits), "a batch is not sent again")
-		require.Zero(t, endpoints[0].ConnectionRefusals, "the refusing node is not blamed")
-	})
-	t.Run("batch retries on: every provider refuses it", func(t *testing.T) {
-		disabled := relaycore.DisableBatchRequestRetry
-		relaycore.DisableBatchRequestRetry = false
-		t.Cleanup(func() { relaycore.DisableBatchRequestRetry = disabled })
-		_, server, endpoints := newRefusalTestServerForChain(t, "ETH1", chainParser, logs, refusalReply{http.StatusOK, tooLarge}, refusalReply{http.StatusOK, tooLarge})
-		result, _ := sendRefusalTestRequestBody(t, ctx, chainParser, server, request)
-		require.NotNil(t, result)
-		require.NotNil(t, result.Reply)
-		require.JSONEq(t, tooLarge, string(result.Reply.Data), "the node's refusal is served")
-		require.Zero(t, endpoints[0].ConnectionRefusals, "no provider is blamed")
-		require.Zero(t, endpoints[1].ConnectionRefusals)
-	})
+	for _, id := range []string{"1", "null"} {
+		tooLarge := `[{"jsonrpc":"2.0","id":` + id + `,"error":{"code":-32600,"message":"batch too large"}}]`
+		t.Run("under id "+id+", batch retries on: a peer takes the batch", func(t *testing.T) {
+			disabled := relaycore.DisableBatchRequestRetry
+			relaycore.DisableBatchRequestRetry = false
+			t.Cleanup(func() { relaycore.DisableBatchRequestRetry = disabled })
+			hits, server, endpoints := newRefusalTestServerForChain(t, "ETH1", chainParser, logs, refusalReply{http.StatusOK, tooLarge}, refusalReply{http.StatusOK, answer})
+			result, sendErr := sendRefusalTestRequestBody(t, ctx, chainParser, server, request)
+			require.NoError(t, sendErr)
+			require.JSONEq(t, answer, string(result.Reply.Data), "the peer's answer is served")
+			require.Equal(t, [2]int64{1, 1}, loadRefusalHits(hits), "the peer is asked")
+			require.Equal(t, uint64(1), endpoints[0].ConnectionRefusals, "the short reply is a provider fault: a strike")
+			require.Zero(t, endpoints[1].ConnectionRefusals)
+		})
+		t.Run("under id "+id+", by default: not sent again, and never served as an answer", func(t *testing.T) {
+			require.True(t, relaycore.DisableBatchRequestRetry, "setup: batch retries are off by default")
+			hits, server, endpoints := newRefusalTestServerForChain(t, "ETH1", chainParser, logs, refusalReply{http.StatusOK, tooLarge}, refusalReply{http.StatusOK, answer})
+			result, _ := sendRefusalTestRequestBody(t, ctx, chainParser, server, request)
+			if result != nil && result.Reply != nil {
+				require.NotEqual(t, tooLarge, string(result.Reply.Data), "the short reply is no answer")
+			}
+			require.Equal(t, [2]int64{1, 0}, loadRefusalHits(hits), "a batch is not sent again")
+			require.Equal(t, uint64(1), endpoints[0].ConnectionRefusals, "the short reply is a provider fault: a strike")
+		})
+	}
 }
 
 // MAG-5248 round 2, item 10: an abci_query for a height a pruned node no longer holds. Cosmos SDK
