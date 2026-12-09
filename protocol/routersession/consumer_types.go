@@ -691,7 +691,20 @@ func (e *Endpoint) RecordProbeVerdict(recoveryPoll time.Time, recoveryHealthy bo
 // Returns true if the endpoint was actually unhealthy and got reset.
 // No-ops silently when the endpoint is already healthy to avoid log spam.
 func (e *Endpoint) ResetHealth() bool {
+	return e.resetHealth(time.Time{})
+}
+
+// ResetHealthAfterVerification keeps a disable that happened during a slow pass.
+func (e *Endpoint) ResetHealthAfterVerification(started time.Time) {
+	e.resetHealth(started)
+}
+
+func (e *Endpoint) resetHealth(verificationStarted time.Time) bool {
 	e.mu.Lock()
+	if !verificationStarted.IsZero() && !e.disabledAt.IsZero() && !e.disabledAt.Before(verificationStarted) {
+		e.mu.Unlock()
+		return false
+	}
 	e.healthResetGeneration++
 	// A successful relay proves the endpoint healthy for REAL traffic (not just cheap polls), so it
 	// decays the flap escalation and clears the probe-grant flag — even on the already-healthy fast

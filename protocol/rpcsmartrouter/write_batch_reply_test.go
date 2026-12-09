@@ -175,7 +175,9 @@ func requireBatchReplyReadsAnswered(t *testing.T, read failedReplyClientRead, re
 }
 
 // pinnedAndBlocked sends iface pinned to upstream-1 and blocking it, so the router refuses the batch
-// before it asks any provider.
+// before it asks any provider. Selection refuses the pin as already failed
+// (routersession.SelectedProviderAlreadyFailedError): the provider the request named cannot be
+// asked, so each write and each read is PROVIDER_UNAVAILABLE (decision D16, MAG-5131).
 func pinnedAndBlocked(iface failedReplyInterface) failedReplyInterface {
 	iface.headers = map[string]string{
 		common.SELECT_PROVIDER_HEADER_NAME:           "upstream-1",
@@ -224,8 +226,8 @@ func TestWriteBatchReply_EveryWriteGetsItsFullReplyAndEveryReadACompactOne(t *te
 				require.Equal(t, http.StatusOK, read.status, read.body)
 				require.Equal(t, writeOutcomeNotSent, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
 				requireBatchReply(t, read, requests.batch,
-					chainlib.RouterReplyNoProviderAnswer, "No provider answered - this transaction was not sent.", writeOutcomeNotSent,
-					chainlib.RouterReplyNoProviderAnswer, "No provider answered this request.")
+					chainlib.RouterReplyProviderUnavailable, "The selected provider cannot be asked - this transaction was not sent.", writeOutcomeNotSent,
+					chainlib.RouterReplyProviderUnavailable, "The selected provider cannot be asked.")
 			})
 			t.Run(b.name+": "+requests.name+": every provider answered 429", func(t *testing.T) {
 				iface := writeIface(b.name+" batch", b.chainID, b.apiInterface, http.MethodPost, "/", b.body(requests.batch))

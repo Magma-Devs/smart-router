@@ -208,6 +208,23 @@
       "notes": ""
     },
     {
+      "name": "rpc_endpoint_internal_operations_total",
+      "type": "counter",
+      "help": "Total requests the per-endpoint chain tracker sent or tried to send (latest_block, block_hash), and gRPC reflection sessions the router tried on an upstream (reflection), on the router's own behalf, by operation and outcome (success, failed).",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "endpoint_id",
+        "operation",
+        "outcome"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
       "name": "rpc_endpoint_latest_block",
       "type": "gauge",
       "help": "Latest block known by this RPC endpoint.",
@@ -355,7 +372,7 @@
     {
       "name": "rpc_endpoint_tracker_requests_total",
       "type": "counter",
-      "help": "Total upstream requests sent by the per-endpoint chain tracker, by kind (latest_block, block_hash).",
+      "help": "Deprecated: use rpc_endpoint_internal_operations_total{operation=~\"latest_block|block_hash\"} summed over outcome. Total upstream requests sent by the per-endpoint chain tracker, by kind (latest_block, block_hash).",
       "labels": [
         "spec",
         "apiInterface",
@@ -1035,7 +1052,7 @@
     {
       "name": "smartrouter_endpoint_serving_tier",
       "type": "gauge",
-      "help": "Which provider tier an endpoint is serving from: 2=primaries, 1=DEGRADED (backups only), 0=DARK (no healthy providers). Since MAG-2525 a dark chain no longer crash-loops, so this gauge — not pod restarts — is the signal that a chain cannot serve. While a chain is dark, at boot or after the epoch re-verifier demoted its last provider, its providers are retried from ~2s (doubling to a 3m ceiling). Size alert windows for the 3m ceiling.",
+      "help": "Which provider tier an endpoint is serving from: 2=primaries, 1=DEGRADED (backups only), 0=DARK (no healthy providers). Since MAG-2525 a dark chain no longer crash-loops, so this gauge — not pod restarts — is the signal that a chain cannot serve. While a chain is dark, at boot or after the periodic re-verifier demoted its last provider, its providers are retried from ~2s (doubling to a 3m ceiling). Size alert windows for the 3m ceiling.",
       "labels": [
         "spec",
         "apiInterface"
@@ -1073,6 +1090,21 @@
         "spec",
         "apiInterface",
         "extension"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_grpc_request_block_unread_total",
+      "type": "counter",
+      "help": "Total client gRPC requests whose block the router could not read for want of a method definition, by reason (no_snapshot, not_in_snapshot, upstream_lookup_failed).",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "reason"
       ],
       "unit": "",
       "unitless": "count",
@@ -1244,7 +1276,7 @@
     {
       "name": "smartrouter_provider_verification_check_failures_total",
       "type": "counter",
-      "help": "Failed verification check runs, one per run that failed. Labels as smartrouter_provider_verification_failed: scope=provider when the failure costs the whole provider, scope=service when it costs one add-on or extension (service), scope=url when it costs one node url, scope=none when it costs nothing (severity Warning). A failing provider, service or url is re-run on its retry backoff (30s doubling to 15m, by default) and on every 15m epoch, so each failure appears at that cadence. A rate-limited run is inconclusive and not counted, and a missing websocket url (check missing-url) ran nothing.",
+      "help": "Failed verification check runs, one per run that failed. Labels as smartrouter_provider_verification_failed: scope=provider when the failure costs the whole provider, scope=service when it costs one add-on or extension (service), scope=url when it costs one node url, scope=none when it costs nothing (severity Warning). A failing provider, service or url is re-run on its retry backoff (30s doubling to 15m, by default) and on each independent full verification pass. A rate-limited run is inconclusive and not counted, and a missing websocket url (check missing-url) ran nothing.",
       "labels": [
         "spec",
         "apiInterface",
@@ -1265,7 +1297,7 @@
     {
       "name": "smartrouter_provider_verification_failed",
       "type": "gauge",
-      "help": "While a configured provider is failing a verification: the unix time in seconds the failure started, labelled with the check it fails. A provider that moves to another check in the same scope and service keeps its start. scope=provider: the provider is out of the pairing (failed at boot, or demoted by the epoch re-verifier). scope=service: the provider still serves but lost one add-on or extension (service) to that check; service=websocket: it serves no subscriptions, every ws(s) url refused or none configured (check missing-url). scope=url: the provider still serves but one of its node urls was refused, whole (no service) or for one service another url still serves; a refused ws(s) url is service=websocket. scope=none: a check the spec gives severity Warning is failing, and nothing was switched off. severity: Fail when the failure takes an http(s) url or the provider out, PartialFail when it switches off only that service (a ws(s) url carries only the websocket), Warning when it switches off nothing. The series exists only while the failure lasts. check is the spec verification's name, or latest-block, unsupported-addon, connect, config, missing-url, not-run, rate-limited, unknown. A failing provider, service or url (not missing-url, which only a config change fixes) is retried from --verification-retry-delay (30s), doubling to --verification-retry-max-delay (15m), and from 2s doubling to 3m while its chain is dark; a Warning check is re-checked every 15m epoch. Size alert windows above 15m.",
+      "help": "While a configured provider is failing a verification: the unix time in seconds the failure started, labelled with the check it fails. A provider that moves to another check in the same scope and service keeps its start. scope=provider: the provider is out of the pairing (failed at boot, or demoted by the periodic re-verifier). scope=service: the provider still serves but lost one add-on or extension (service) to that check; service=websocket: it serves no subscriptions, every ws(s) url refused or none configured (check missing-url). scope=url: the provider still serves but one of its node urls was refused, whole (no service) or for one service another url still serves; a refused ws(s) url is service=websocket. scope=none: a check the spec gives severity Warning is failing, and nothing was switched off. severity: Fail when the failure takes an http(s) url or the provider out, PartialFail when it switches off only that service (a ws(s) url carries only the websocket), Warning when it switches off nothing. The series exists only while the failure lasts. check is the spec verification's name, or latest-block, unsupported-addon, connect, config, missing-url, not-run, rate-limited, unknown. A failing provider, service or url (not missing-url, which only a config change fixes) is retried from --verification-retry-delay (30s), doubling to --verification-retry-max-delay (15m), and from 2s doubling to 3m while its chain is dark; a Warning check is re-checked on the independent full verification schedule. Size alert windows for the configured interval and jitter.",
       "labels": [
         "spec",
         "apiInterface",
@@ -3555,7 +3587,7 @@
       "category": "external",
       "sub_category": "none",
       "retryable": true,
-      "description": "Bad gateway (HTTP 502 from provider)"
+      "description": "Bad gateway (HTTP 502 from provider, or a REST read's 2xx that is not JSON on a chain that declares plain_text)"
     },
     {
       "code": 2016,
@@ -3595,7 +3627,7 @@
       "category": "external",
       "sub_category": "node_capability",
       "retryable": true,
-      "description": "Node answered an error the router has no row for (GraphQL, a Tron servlet error); another provider may serve it"
+      "description": "Node answered an error the router has no row for (GraphQL, a REST read, a Tron servlet error); another provider may serve it"
     },
     {
       "code": 2021,
@@ -3603,7 +3635,7 @@
       "category": "external",
       "sub_category": "none",
       "retryable": true,
-      "description": "Endpoint url does not serve this interface (HTTP 404/405 or a redirect on GraphQL's one url)"
+      "description": "Endpoint url does not serve this interface (HTTP 404/405 or a redirect on GraphQL's one url, a REST redirect the router does not follow)"
     },
     {
       "code": 2022,

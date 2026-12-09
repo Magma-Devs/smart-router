@@ -55,6 +55,9 @@ type failedReplyInterface struct {
 	// staleUpstreams: every upstream reports a head far behind the chain tip, so the consistency
 	// gate turns it away.
 	staleUpstreams bool
+	// backups is how many of the last upstreams are in the backup tier, asked once the primaries
+	// have failed; the others are primaries.
+	backups int
 	// optimizer, when set, is the session manager's optimizer, so a test can count the samples the
 	// relays hand it.
 	optimizer routersession.ProviderOptimizer
@@ -125,6 +128,7 @@ func startFailedReplyListener(t *testing.T, iface failedReplyInterface, upstream
 
 	parser := iface.parser(t)
 	providers := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	backupProviders := map[uint64]*routersession.ConsumerSessionsWithProvider{}
 	endpoints := make([]*routersession.Endpoint, 0, len(upstreamURLs))
 	for i, upstreamURL := range upstreamURLs {
 		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstreamURL, Timeout: iface.upstreamTimeout}, 5, iface.apiInterface)
@@ -134,7 +138,11 @@ func startFailedReplyListener(t *testing.T, iface failedReplyInterface, upstream
 		endpoints = append(endpoints, endpoint)
 		provider := routersession.NewConsumerSessionWithProvider(fmt.Sprintf("upstream-%d", i+1), []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
-		providers[uint64(i)] = provider
+		if i >= len(upstreamURLs)-iface.backups {
+			backupProviders[uint64(i)] = provider
+		} else {
+			providers[uint64(i)] = provider
+		}
 	}
 	sessionManager, rpcEndpoint := createTestSessionManager(iface.chainID, iface.apiInterface)
 	if iface.optimizer != nil {
@@ -142,7 +150,7 @@ func startFailedReplyListener(t *testing.T, iface failedReplyInterface, upstream
 	}
 	rpcEndpoint.NetworkAddress = "127.0.0.1:0"
 	rpcEndpoint.HealthCheckPath = common.DEFAULT_HEALTH_PATH
-	require.NoError(t, sessionManager.UpdateAllProviders(1, providers, nil))
+	require.NoError(t, sessionManager.UpdateAllProviders(1, providers, backupProviders))
 	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
 	require.NoError(t, err)
 	server := &RPCSmartRouterServer{

@@ -339,15 +339,17 @@ func unknownWriteMessage(txHash string) string {
 }
 
 // notSentWriteReply is the router's code and sentence for a write that was not sent: cause is the
-// error the relay ended with. One plain sentence, naming no provider and no transport.
+// error the relay ended with. One plain sentence, naming no provider and no transport. The code is
+// chainlib.NotServedRouterReplyCode's, the reading the gRPC listener's own reply takes too.
 func notSentWriteReply(cause error, dispatched int) (chainlib.RouterReplyCode, string) {
-	switch {
-	case errors.Is(cause, errBatchHoldsAWriteAndAnAddOnRequest):
+	if errors.Is(cause, errBatchHoldsAWriteAndAnAddOnRequest) {
 		return chainlib.RouterReplyRequestRefused, "This batch holds a write and a request that needs an add-on: send the transaction in its own request - this transaction was not sent."
-	case errors.Is(cause, routersession.SelectedProviderUnavailableError):
-		return chainlib.RouterReplyProviderUnavailable, "The selected provider cannot be asked - this transaction was not sent."
-	case dispatched == 0 && errors.Is(cause, routersession.PairingListEmptyError):
-		return chainlib.RouterReplyNoProviders, "No provider can serve this request - this transaction was not sent."
+	}
+	switch code := chainlib.NotServedRouterReplyCode(cause, dispatched == 0); code {
+	case chainlib.RouterReplyProviderUnavailable:
+		return code, "The selected provider cannot be asked - this transaction was not sent."
+	case chainlib.RouterReplyNoProviders:
+		return code, "No provider can serve this request - this transaction was not sent."
 	default:
 		return chainlib.RouterReplyNoProviderAnswer, "No provider answered - this transaction was not sent."
 	}
@@ -441,7 +443,7 @@ func readInBatchReply(verdict writeVerdict, cause error, dispatched int) (chainl
 // appendHeadersToRelayResult knows no upstream answered.
 func (rpcss *RPCSmartRouterServer) writeOutcomeReply(ctx context.Context, protocolMessage chainlib.ProtocolMessage, base *common.RelayResult, verdict writeVerdict, cause error, dispatched int) (reply *common.RelayResult, txHash string) {
 	guid := requestGUID(ctx)
-	txHash = rpcss.writeTxHash(protocolMessage)
+	txHash = rpcss.writeTxHash(protocolMessage, nil) // the router's own reply names no hash
 	code, message := chainlib.RouterReplyOutcomeUnknown, unknownWriteMessage(txHash)
 	if verdict.outcome == writeOutcomeNotSent {
 		code, message = notSentWriteReply(cause, dispatched)
@@ -541,16 +543,29 @@ var evmRawTxMethods = map[string]struct{}{
 //
 //   - EVM, evmRawTxMethods: keccak-256 of the raw transaction, 0x-hex, as the node reports it, and
 //     none for a ZKsync EIP-712 transaction, whose hash is not that (zkSyncEIP712TxType);
-//   - Solana, sendTransaction: the transaction's first signature, in base58.
+//   - Solana, sendTransaction: the transaction's first signature, in base58;
+//   - a REST submit: the hash reply names, when the client gets a node's reply that names one (a
+//     rejected write's best-ranked reply: java-tron's txid, Horizon's hash, a Cosmos txhash), and
+//     otherwise its chain's formula for the submit's path (restSubmitTxHash, MAG-5257), as relay_end
+//     names it.
 //
-// Every other chain has no formula here yet, and its reply carries the no-hash sentence.
-func (rpcss *RPCSmartRouterServer) writeTxHash(protocolMessage chainlib.ProtocolMessage) string {
+// reply is the node's reply the client gets, nil when the router makes the reply itself (an unknown
+// or not-sent write). Only a REST submit reads it. Every other chain has no formula here yet, and its
+// reply carries the no-hash sentence.
+func (rpcss *RPCSmartRouterServer) writeTxHash(protocolMessage chainlib.ProtocolMessage, reply []byte) string {
 	if protocolMessage.IsBatch() {
 		return ""
 	}
 	api := protocolMessage.GetApi()
 	if api == nil {
 		return ""
+	}
+	if collection := protocolMessage.GetApiCollection(); collection != nil && collection.CollectionData.ApiInterface == spectypes.APIInterfaceRest {
+		var chainID string
+		if rpcss.listenEndpoint != nil {
+			chainID = rpcss.listenEndpoint.ChainID
+		}
+		return restSubmitTxHash(chainID, protocolMessage, reply)
 	}
 	_, evmRawTx := evmRawTxMethods[api.Name]
 	switch {
