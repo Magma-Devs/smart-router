@@ -88,7 +88,7 @@ func TestClassifyJSONRPCNodeError_TheStatusAddsNoFlagToABodyARowReads_MAG5248(t 
 					// sender) are not what this test is about.
 				case readByARow:
 					want := verdictFlags(rowsVerdict)
-					// The MAG-1870 pass may make a 4xx or a 5xx terminal, and changes nothing else.
+					// The MAG-1870 pass may make a non-2xx terminal, and changes nothing else.
 					require.True(t, got.nonRetryable || !want.nonRetryable, "%s: a terminal row made retryable", name)
 					got.nonRetryable, want.nonRetryable = false, false
 					require.Equal(t, want, got, "%s: a body a row reads keeps the row's flags", name)

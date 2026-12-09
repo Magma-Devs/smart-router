@@ -950,7 +950,7 @@ func specRowsVerdict(request specRowsRequest, status int, body []byte, checkerTe
 
 // classifyJSONRPCNodeErrorWithSpecRows is classifyJSONRPCNodeError with the chain's spec rows in the
 // family rows' place where the switch lets them act: the body's verdict, then the batch's rate limit,
-// then the MAG-1870 status pass, which may make a 4xx or a 5xx terminal and takes nothing else from the
+// then the MAG-1870 status pass, which may make a non-2xx terminal and takes nothing else from the
 // status.
 func classifyJSONRPCNodeErrorWithSpecRows(result *common.RelayResult, scope common.ChainScope, request specRowsRequest, statusCode int, responseData []byte, errorMessage string) {
 	// JSON-RPC node errors come back as HTTP 200 with the real code inside
@@ -987,7 +987,7 @@ func classifyJSONRPCNodeErrorWithSpecRows(result *common.RelayResult, scope comm
 		result.ApplyRouterErrorClassification(verdict)
 	}
 
-	// MAG-1870 — a second pass over a 4xx or a 5xx, with the status for a code, may make the reply
+	// MAG-1870 — a second pass over a non-2xx, with the status for a code, may make the reply
 	// terminal: the pass above reads code rows before text rows, so a retryable code row (-32603
 	// NODE_INTERNAL_ERROR) hid a terminal text row in the same body. The pass only escalates, never
 	// demotes, and only IsNonRetryable: since MAG-5248 item 6 no JSON-RPC status row is terminal, so
@@ -1006,7 +1006,7 @@ func classifyJSONRPCNodeErrorWithSpecRows(result *common.RelayResult, scope comm
 	// availability gate excused it as an answer. MAG-2771 had added the copy to keep a 401, 404 or 405
 	// with a blaming body code out of the score; a 401 stays out as a refusal, by its status, and a 404
 	// or a 405 whose body a row reads now follows the row.
-	if !result.IsNonRetryable && statusCode >= 400 && !common.RESTStatusRefusesRouter(statusCode) && statusCode != errorCode {
+	if !result.IsNonRetryable && (statusCode < 200 || statusCode >= 300) && !common.RESTStatusRefusesRouter(statusCode) && statusCode != errorCode {
 		result.IsNonRetryable = common.ClassifyNodeErrorForRetryIn(scope, common.TransportJsonRPC, statusCode, classifierMessage).IsNonRetryable
 	}
 }
