@@ -838,6 +838,10 @@ func TestNodeErrorCrossValidationNotMet(t *testing.T) {
 		_, err = relayProcessor.ProcessingResult()
 		require.Error(t, err, "CrossValidation mode should fail when only node errors are received")
 		require.Contains(t, err.Error(), "cross-validation failed: insufficient successful responses")
+		// The verdict is the router's sentence for a gRPC caller.
+		var sentence common.RouterSentence
+		require.ErrorAs(t, err, &sentence)
+		require.Equal(t, "cross-validation failed: insufficient successful responses", sentence.RouterSentence())
 	})
 }
 

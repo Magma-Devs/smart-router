@@ -55,6 +55,9 @@ type failedReplyInterface struct {
 	// staleUpstreams: every upstream reports a head far behind the chain tip, so the consistency
 	// gate turns it away.
 	staleUpstreams bool
+	// optimizer, when set, is the session manager's optimizer, so a test can count the samples the
+	// relays hand it.
+	optimizer routersession.ProviderOptimizer
 }
 
 func failedReplyInterfaces() []failedReplyInterface {
@@ -112,9 +115,10 @@ func startFailedReplyRouter(t *testing.T, iface failedReplyInterface, upstreamUR
 	return send
 }
 
-// startFailedReplyRouterWithEndpoints is startFailedReplyRouter that also returns each upstream's
-// endpoint, in the order of upstreamURLs.
-func startFailedReplyRouterWithEndpoints(t *testing.T, iface failedReplyInterface, upstreamURLs ...string) (func() failedReplyClientRead, []*routersession.Endpoint) {
+// startFailedReplyListener serves iface's chain through a real listener and router whose providers
+// are upstreamURLs, named upstream-1, upstream-2, … in that order. It returns a context that ends
+// with the test, the listener's address, and each upstream's endpoint, in the order of upstreamURLs.
+func startFailedReplyListener(t *testing.T, iface failedReplyInterface, upstreamURLs ...string) (context.Context, string, []*routersession.Endpoint) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -133,6 +137,9 @@ func startFailedReplyRouterWithEndpoints(t *testing.T, iface failedReplyInterfac
 		providers[uint64(i)] = provider
 	}
 	sessionManager, rpcEndpoint := createTestSessionManager(iface.chainID, iface.apiInterface)
+	if iface.optimizer != nil {
+		sessionManager = routersession.NewConsumerSessionManager(rpcEndpoint, iface.optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	}
 	rpcEndpoint.NetworkAddress = "127.0.0.1:0"
 	rpcEndpoint.HealthCheckPath = common.DEFAULT_HEALTH_PATH
 	require.NoError(t, sessionManager.UpdateAllProviders(1, providers, nil))
@@ -160,8 +167,14 @@ func startFailedReplyRouterWithEndpoints(t *testing.T, iface failedReplyInterfac
 		_ = listener.Shutdown(shutdownCtx)
 	})
 	require.Eventually(t, func() bool { return listener.GetListeningAddress() != "" }, 3*time.Second, time.Millisecond)
-	address := listener.GetListeningAddress()
+	return ctx, listener.GetListeningAddress(), endpoints
+}
 
+// startFailedReplyRouterWithEndpoints is startFailedReplyRouter that also returns each upstream's
+// endpoint, in the order of upstreamURLs.
+func startFailedReplyRouterWithEndpoints(t *testing.T, iface failedReplyInterface, upstreamURLs ...string) (func() failedReplyClientRead, []*routersession.Endpoint) {
+	t.Helper()
+	ctx, address, endpoints := startFailedReplyListener(t, iface, upstreamURLs...)
 	return func() failedReplyClientRead {
 		var body io.Reader
 		if iface.body != "" {

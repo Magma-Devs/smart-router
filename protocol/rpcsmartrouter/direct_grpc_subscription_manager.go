@@ -91,6 +91,12 @@ type grpcActiveSubscription struct {
 	// leave. Set before cleanup; the first reason recorded wins.
 	endErr atomic.Pointer[error]
 
+	// clientRecords is what each attached client's subscription_end reports, under lock; endReason
+	// is why the subscription itself is ending, which each client still attached reports
+	// (grpc_subscription_end.go).
+	clientRecords map[string]*subscriptionClient
+	endReason     atomic.Pointer[string]
+
 	// Set once cleanupSubscription has released this subscription's resources. Keyed on
 	// the subscription object rather than on its presence in activeSubscriptions, so
 	// release runs exactly once no matter who reaches cleanup first.
@@ -136,13 +142,13 @@ type DirectGRPCSubscriptionManager struct {
 	// Active subscriptions keyed by hashedParams (method + request params)
 	activeSubscriptions map[string]*grpcActiveSubscription
 
-	// endpointNames names each endpoint's provider for relay_end (SetEndpointNames).
-	endpointNames subscriptionEndpointNames
-
 	// chainDescriptors is the chain's shared method definitions, one store per way its urls
 	// resolve them, which every pool's resolver reads, the store of its own url's grpc-config
-	// (MAG-5134). Set by SetChainDescriptors before the first pool exists, and read under lock.
+	// (MAG-5134), and onReflection is told how each of their lookups ended, by endpoint
+	// (MAG-4563). Both are set by SetChainDescriptors before the first pool exists, and read
+	// under lock.
 	chainDescriptors *routersession.ChainDescriptorGroups
+	onReflection     func(endpointURL string, err error)
 
 	// Pending subscriptions for deduplication (prevent duplicate upstream connections)
 	pendingSubscriptions map[string]*pendingSubscriptionsBroadcastManager
@@ -249,11 +255,13 @@ func NewDirectGRPCSubscriptionManager(
 }
 
 // SetChainDescriptors hands every pool the manager opens from now on the chain's shared method
-// definitions to read: each pool reads the store of its url's grpc-config.
-func (dgm *DirectGRPCSubscriptionManager) SetChainDescriptors(chain *routersession.ChainDescriptorGroups) {
+// definitions to read: each pool reads the store of its url's grpc-config. onReflection is told
+// how each of their lookups ended.
+func (dgm *DirectGRPCSubscriptionManager) SetChainDescriptors(chain *routersession.ChainDescriptorGroups, onReflection func(endpointURL string, err error)) {
 	dgm.lock.Lock()
 	defer dgm.lock.Unlock()
 	dgm.chainDescriptors = chain
+	dgm.onReflection = onReflection
 }
 
 // SetEndpointNames gives the manager its endpoints' provider names, by URL, which relay_end writes
@@ -287,15 +295,29 @@ func (dgm *DirectGRPCSubscriptionManager) Start(ctx context.Context) {
 
 // Stop gracefully shuts down the manager
 func (dgm *DirectGRPCSubscriptionManager) Stop() {
-	dgm.cancel()
-
 	dgm.lock.Lock()
 	defer dgm.lock.Unlock()
 
 	// Close all active subscriptions. Their clients end with Unavailable rather than OK,
 	// so they reconnect elsewhere instead of taking the shutdown for a finished stream.
+	// Every subscription's context is a child of the manager's, so the shutdown is recorded
+	// on each before the manager's cancel wakes any listener into its cleanup.
 	for _, sub := range dgm.activeSubscriptions {
 		sub.giveUp(errRouterStopping)
+		sub.endsFor(subscriptionEndRouterShutdown)
+		// Each client still attached has its subscription_end written here, before Stop returns.
+		// The listener's cleanup, which would write it otherwise, runs after the cancel below on a
+		// goroutine nothing waits for, and the router's process exits once Stop returns. The record
+		// goes as it is written, so the cleanup writes nothing twice.
+		sub.lock.Lock()
+		endReason := sub.clientsEndReason()
+		for clientKey := range sub.connectedClients {
+			dgm.reportClientEndLocked(sub, clientKey, endReason)
+		}
+		sub.lock.Unlock()
+	}
+	dgm.cancel()
+	for _, sub := range dgm.activeSubscriptions {
 		sub.cancel()
 		sub.signalClose()
 	}
@@ -380,6 +402,10 @@ func (dgm *DirectGRPCSubscriptionManager) StartSubscription(
 	connectionUniqueId string,
 	metricsData *metrics.RelayMetrics,
 ) (firstReply *pairingtypes.RelayReply, repliesChan <-chan *pairingtypes.RelayReply, err error) {
+	// What this client's subscription_end reports, handed on the context to whichever path below
+	// attaches the client.
+	ctx = withSubscriptionClient(ctx, newSubscriptionClient(ctx, dappID))
+
 	// Create client key for tracking
 	clientKey := dgm.createClientKey(dappID, consumerIp, connectionUniqueId)
 
@@ -594,6 +620,7 @@ func (dgm *DirectGRPCSubscriptionManager) joinExistingSubscription(
 
 	sub.clientRouterIDs[clientKey] = routerID
 	sub.connectedClients[clientKey] = sender
+	sub.noteClientLocked(clientKey, subscriptionClientFrom(ctx), true)
 	methodPath := sub.methodPath
 	endpointURL := sub.endpointURL
 	sub.lock.Unlock()
@@ -742,6 +769,7 @@ func (dgm *DirectGRPCSubscriptionManager) createNewSubscription(
 		cancel:               subCancel,
 		closeSubChan:         make(chan struct{}),
 	}
+	activeSub.noteClientLocked(clientKey, subscriptionClientFrom(ctx), false)
 
 	// Store subscription
 	dgm.lock.Lock()
@@ -762,7 +790,7 @@ func (dgm *DirectGRPCSubscriptionManager) createNewSubscription(
 		utils.LogAttr("methodPath", methodPath),
 		utils.LogAttr("clientKey", clientKey),
 		utils.LogAttr("routerSubID", routerSubID),
-		utils.LogAttr("endpoint", endpoint.Url),
+		utils.LogAttr("endpoint", dgm.endpointNames.logName(endpoint.Url)),
 	)
 
 	return firstReply, replyChan, nil
@@ -798,7 +826,7 @@ func (dgm *DirectGRPCSubscriptionManager) createUpstreamStream(
 
 	if len(requestData) > 0 {
 		// Detect format and parse request data. A request the method's input message does not read
-		// is the client's to fix, and the client is told so (chainlib.grpcSubscriptionStartStatus).
+		// is the client's to fix, and the client is told so (chainlib.grpcSubscriptionStartReply).
 		// A JSON field the input message does not have is skipped, as the single-reply path's
 		// conversion skips it (routersession parseInputMessage), so a body that path accepts is not
 		// refused here. The parser's error is kept as text only, so errors.Is finds no transport
@@ -877,6 +905,7 @@ func (dgm *DirectGRPCSubscriptionManager) listenForUpstreamMessages(
 				utils.FormatInfo("DirectGRPC: stream ended normally",
 					utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
 				)
+				activeSub.endsFor(subscriptionEndUpstreamEnded)
 				return
 			}
 			if err != nil {
@@ -895,14 +924,15 @@ func (dgm *DirectGRPCSubscriptionManager) listenForUpstreamMessages(
 				// the subscription with it instead (the deferred cleanup).
 				if reason, refused := upstreamRefusal(err); refused {
 					utils.FormatWarning("DirectGRPC: upstream refused the subscription, ending it",
-						err,
+						dgm.endpointNames.namedError(err, activeSub.endpointURL),
 						utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
 					)
 					activeSub.giveUp(reason)
+					activeSub.endsFor(subscriptionEndUpstreamEnded)
 					return
 				}
 				utils.FormatWarning("DirectGRPC: stream error",
-					err,
+					dgm.endpointNames.namedError(err, activeSub.endpointURL),
 					utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
 				)
 				// Hand ownership of this subscription to the reconnect goroutine —
@@ -978,7 +1008,7 @@ func (dgm *DirectGRPCSubscriptionManager) noteStreamRateLimit(endpointURL string
 	}
 	heldFor := dgm.rateLimitHoldoff.RecordRateLimit(endpointURL, endpointURL, retryAfter)
 	utils.FormatDebug("DirectGRPC: stream rate-limited by upstream, holding endpoint off",
-		utils.LogAttr("endpoint", sanitizeEndpointURL(endpointURL)),
+		utils.LogAttr("endpoint", dgm.endpointNames.logName(endpointURL)),
 		utils.LogAttr("holdoff", heldFor.String()),
 	)
 }
@@ -988,17 +1018,16 @@ func (dgm *DirectGRPCSubscriptionManager) routeMessageToClients(
 	activeSub *grpcActiveSubscription,
 	msgData []byte,
 ) {
-	activeSub.lock.RLock()
-	clients := make(map[string]struct {
+	type clientInfo struct {
 		sender   *common.SafeChannelSender[*pairingtypes.RelayReply]
 		routerID string
-	})
+		record   *subscriptionClient // nil for a client attached without one
+	}
+	activeSub.lock.RLock()
+	clients := make(map[string]clientInfo)
 	for clientKey, sender := range activeSub.connectedClients {
 		routerID := activeSub.clientRouterIDs[clientKey]
-		clients[clientKey] = struct {
-			sender   *common.SafeChannelSender[*pairingtypes.RelayReply]
-			routerID string
-		}{sender: sender, routerID: routerID}
+		clients[clientKey] = clientInfo{sender: sender, routerID: routerID, record: activeSub.clientRecords[clientKey]}
 	}
 	activeSub.lock.RUnlock()
 
@@ -1014,8 +1043,13 @@ func (dgm *DirectGRPCSubscriptionManager) routeMessageToClients(
 		}
 		// TrySendClosed is a client leaving by another path: its stream ended and the listener's
 		// UnsubscribeAll is on the way. Only a full channel is a client that did not keep up.
-		if info.sender.SendWithin(reply, subscriptionClientSendGrace) == common.TrySendFull {
+		switch info.sender.SendWithin(reply, subscriptionClientSendGrace) {
+		case common.TrySendFull:
 			dgm.dropSlowClient(activeSub, clientKey)
+		case common.TrySendDelivered:
+			if info.record != nil {
+				info.record.pushes.Add(1)
+			}
 		}
 	}
 }
@@ -1041,7 +1075,7 @@ func (dgm *DirectGRPCSubscriptionManager) dropSlowClient(activeSub *grpcActiveSu
 		utils.LogAttr("hashedParams", utils.ToHexString(activeSub.hashedParams)),
 		utils.LogAttr("pushesBehind", subscriptionClientReplyBuffer),
 	)
-	_ = dgm.removeClientFromSubscription(activeSub, activeSub.hashedParams, clientKey)
+	_ = dgm.removeClientFromSubscription(activeSub, activeSub.hashedParams, clientKey, subscriptionEndClientTooSlow)
 }
 
 // handleUpstreamDisconnect handles upstream stream disconnection
@@ -1075,6 +1109,7 @@ func (dgm *DirectGRPCSubscriptionManager) handleUpstreamDisconnect(
 	defer func() {
 		if !restored {
 			activeSub.giveUp(errSubscriptionLost)
+			activeSub.endsFor(subscriptionEndUpstreamLost)
 			dgm.cleanupSubscription(hashedParams, activeSub)
 		}
 	}()
@@ -1100,7 +1135,7 @@ func (dgm *DirectGRPCSubscriptionManager) handleUpstreamDisconnect(
 	// Reconnect pool. A caller that finds another subscription's reconnect in flight
 	// waits for it and gets its outcome.
 	if err := activeSub.upstreamPool.ReconnectWithBackoff(ctx); err != nil {
-		utils.FormatWarning("DirectGRPC: failed to reconnect", err)
+		utils.FormatWarning("DirectGRPC: failed to reconnect", dgm.endpointNames.namedError(err, activeSub.endpointURL))
 		return
 	}
 
@@ -1108,7 +1143,7 @@ func (dgm *DirectGRPCSubscriptionManager) handleUpstreamDisconnect(
 	// old connection below cannot scale the new one down as unused.
 	newConn, err := activeSub.upstreamPool.ReserveConnectionForStream(ctx)
 	if err != nil {
-		utils.FormatWarning("DirectGRPC: failed to get new connection", err)
+		utils.FormatWarning("DirectGRPC: failed to get new connection", dgm.endpointNames.namedError(err, activeSub.endpointURL))
 		return
 	}
 
@@ -1122,7 +1157,7 @@ func (dgm *DirectGRPCSubscriptionManager) handleUpstreamDisconnect(
 	)
 	if err != nil {
 		activeSub.upstreamPool.NotifyStreamRemoved(newConn)
-		utils.FormatWarning("DirectGRPC: failed to create new stream", err)
+		utils.FormatWarning("DirectGRPC: failed to create new stream", dgm.endpointNames.namedError(err, activeSub.endpointURL))
 		return
 	}
 
@@ -1192,13 +1227,17 @@ func (dgm *DirectGRPCSubscriptionManager) cleanupSubscription(hashedParams strin
 	// is written under this lock by handleUpstreamDisconnect. A given-up subscription's
 	// status is recorded for each client before its channel closes: the listener reads it
 	// once it sees the close, and would otherwise end the client's stream with OK.
+	// Each client still attached writes its subscription_end with the subscription's own reason,
+	// before its channel closes: a client whose stream has ended finds its event written.
 	endErr := activeSub.endError()
 	activeSub.lock.Lock()
+	endReason := activeSub.clientsEndReason()
 	clientKeys := make([]string, 0, len(activeSub.connectedClients))
 	for clientKey, sender := range activeSub.connectedClients {
 		if endErr != nil {
 			dgm.endErrors.Store(clientKey, endErr)
 		}
+		dgm.reportClientEndLocked(activeSub, clientKey, endReason)
 		sender.Close()
 		clientKeys = append(clientKeys, clientKey)
 	}
@@ -1289,7 +1328,7 @@ func (dgm *DirectGRPCSubscriptionManager) Unsubscribe(
 		return fmt.Errorf("subscription not found for router ID %s", routerSubID)
 	}
 
-	return dgm.removeClientFromSubscription(targetSub, targetHashedParams, clientKey)
+	return dgm.removeClientFromSubscription(targetSub, targetHashedParams, clientKey, subscriptionEndClientUnsubscribed)
 }
 
 // UnsubscribeAll removes all subscriptions for a client
@@ -1320,7 +1359,9 @@ func (dgm *DirectGRPCSubscriptionManager) UnsubscribeAll(
 		sub, exists := dgm.activeSubscriptions[hashedParams]
 		dgm.lock.RUnlock()
 		if exists {
-			dgm.removeClientFromSubscription(sub, hashedParams, clientKey)
+			// The listener calls this when the client's stream ends, the stream being the
+			// client's connection to its subscription.
+			dgm.removeClientFromSubscription(sub, hashedParams, clientKey, subscriptionEndConnectionClosed)
 		}
 	}
 
@@ -1349,16 +1390,19 @@ func (dgm *DirectGRPCSubscriptionManager) SubscriptionEndError(clientKey string)
 	return nil
 }
 
-// removeClientFromSubscription removes a client from a subscription
+// removeClientFromSubscription removes a client from a subscription, and writes the client's
+// subscription_end with endReason when it was still attached.
 func (dgm *DirectGRPCSubscriptionManager) removeClientFromSubscription(
 	sub *grpcActiveSubscription,
 	hashedParams string,
 	clientKey string,
+	endReason string,
 ) error {
 	sub.lock.Lock()
 
 	// Remove client
 	if sender, exists := sub.connectedClients[clientKey]; exists {
+		dgm.reportClientEndLocked(sub, clientKey, endReason)
 		sender.Close()
 		delete(sub.connectedClients, clientKey)
 	}
@@ -1422,9 +1466,14 @@ func (dgm *DirectGRPCSubscriptionManager) getOrCreatePool(endpoint *common.NodeU
 	}
 
 	pool = NewUpstreamGRPCPoolWithConfig(endpoint, dgm.config)
+	pool.nameAs(dgm.endpointNames.name(endpoint.Url), dgm.endpointNames.logName(endpoint.Url))
 	// A pool reads the chain's definitions and adds none: its url may be one verification holds out
 	// of rotation, and an admitted url's own connection shares its node's (MAG-5134).
 	pool.descriptors.resolver.SetChainDescriptors(dgm.chainDescriptors.For(endpoint.GrpcConfig), false)
+	if observe := dgm.onReflection; observe != nil {
+		endpointURL := endpoint.Url
+		pool.descriptors.resolver.SetLookupObserver(func(err error) { observe(endpointURL, err) })
+	}
 	pool.departed = dgm.departs(endpoint.Url)
 	dgm.upstreamPools[endpoint.Url] = pool
 

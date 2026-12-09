@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
 	"github.com/magma-Devs/smart-router/protocol/qos"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
@@ -493,8 +494,8 @@ func (e *Endpoint) reenableFromProbeLocked() {
 	e.healthResetGeneration++
 	e.Enabled = true
 	e.ConnectionRefusals = 0
-	if MaxConsecutiveConnectionAttempts > probeReenableTrialBudget {
-		e.ConnectionRefusals = MaxConsecutiveConnectionAttempts - probeReenableTrialBudget
+	if threshold := BenchAfter(); threshold > probeReenableTrialBudget {
+		e.ConnectionRefusals = threshold - probeReenableTrialBudget
 	}
 	// Mark the re-enable as probe-granted: a subsequent disable with this still set is a flap,
 	// a successful relay clears it (ResetHealth). clearRecoveryTrackingLocked deliberately does NOT
@@ -510,9 +511,11 @@ func (e *Endpoint) reenableFromProbeLocked() {
 // Extracted so the boundedness claim in common.go ("at most this many lines per disable episode")
 // is testable without capturing log output; it is the load-bearing property of the whole breadcrumb.
 // wasEnabled && !transitioned is what rules out both an underflow and a line on an already-disabled
-// endpoint: an enabled endpoint that did not transition has refusals < MaxConsecutiveConnectionAttempts.
-func endpointApproachingDisable(wasEnabled, transitioned bool, refusals uint64) bool {
-	return wasEnabled && !transitioned && refusals+endpointDisableWarningWindow >= MaxConsecutiveConnectionAttempts
+// endpoint: an enabled endpoint that did not transition has refusals < threshold. That holds only
+// when threshold is the value the disable decision read, so the caller reads BenchAfter once and
+// passes the same value here and to its log line.
+func endpointApproachingDisable(wasEnabled, transitioned bool, refusals, threshold uint64) bool {
+	return wasEnabled && !transitioned && refusals+endpointDisableWarningWindow >= threshold
 }
 
 // MarkUnhealthy increments connection refusals and disables the endpoint if the threshold is
@@ -568,7 +571,11 @@ func (e *Endpoint) markUnhealthySince(at time.Time, reason EndpointDisableReason
 	}
 	e.ConnectionRefusals++
 	wasEnabled := e.Enabled
-	disabled := e.ConnectionRefusals >= MaxConsecutiveConnectionAttempts
+	// One read of the threshold for the decision, the breadcrumb's window and its log line: a
+	// test's override swapped between reads would otherwise let them disagree, and the line's
+	// remaining count underflow.
+	threshold := BenchAfter()
+	disabled := e.ConnectionRefusals >= threshold
 	transitioned := false
 	if disabled && wasEnabled {
 		e.disableLocked(at, reason)
@@ -586,22 +593,22 @@ func (e *Endpoint) markUnhealthySince(at time.Time, reason EndpointDisableReason
 	// normalises an empty reason, and the log line must not disagree with /debug/endpoint-state
 	// about why this endpoint went down.
 	recordedReason := e.disableReason
-	approaching := endpointApproachingDisable(wasEnabled, transitioned, refusals)
+	approaching := endpointApproachingDisable(wasEnabled, transitioned, refusals, threshold)
 	e.mu.Unlock()
 
 	if transitioned {
 		utils.FormatWarning("disabled unhealthy endpoint", nil,
-			utils.LogAttr("endpoint", addr),
+			utils.LogAttr("endpoint", metrics.NodeLogName("", addr)),
 			utils.LogAttr("disable_reason", recordedReason),
 			utils.LogAttr("refusals", refusals),
 			utils.LogAttr("is_direct_rpc", isDirect),
 		)
 	} else if approaching {
 		utils.FormatDebug("endpoint approaching the disable threshold",
-			utils.LogAttr("endpoint", addr),
+			utils.LogAttr("endpoint", metrics.NodeLogName("", addr)),
 			utils.LogAttr("refusals", refusals),
-			utils.LogAttr("threshold", MaxConsecutiveConnectionAttempts),
-			utils.LogAttr("remaining", MaxConsecutiveConnectionAttempts-refusals),
+			utils.LogAttr("threshold", threshold),
+			utils.LogAttr("remaining", threshold-refusals),
 			utils.LogAttr("is_direct_rpc", isDirect),
 		)
 	}
@@ -672,7 +679,7 @@ func (e *Endpoint) RecordProbeVerdict(recoveryPoll time.Time, recoveryHealthy bo
 
 	e.reenableFromProbeLocked()
 	utils.FormatInfo("probe re-enabled recovered endpoint",
-		utils.LogAttr("endpoint", e.NetworkAddress),
+		utils.LogAttr("endpoint", metrics.NodeLogName("", e.NetworkAddress)),
 		utils.LogAttr("is_direct_rpc", e.IsDirectRPC()),
 		utils.LogAttr("re_enable_after_k", effectiveK),
 		utils.LogAttr("reenable_probe_flaps", e.reenableProbeFlaps),
@@ -684,7 +691,20 @@ func (e *Endpoint) RecordProbeVerdict(recoveryPoll time.Time, recoveryHealthy bo
 // Returns true if the endpoint was actually unhealthy and got reset.
 // No-ops silently when the endpoint is already healthy to avoid log spam.
 func (e *Endpoint) ResetHealth() bool {
+	return e.resetHealth(time.Time{})
+}
+
+// ResetHealthAfterVerification keeps a disable that happened during a slow pass.
+func (e *Endpoint) ResetHealthAfterVerification(started time.Time) {
+	e.resetHealth(started)
+}
+
+func (e *Endpoint) resetHealth(verificationStarted time.Time) bool {
 	e.mu.Lock()
+	if !verificationStarted.IsZero() && !e.disabledAt.IsZero() && !e.disabledAt.Before(verificationStarted) {
+		e.mu.Unlock()
+		return false
+	}
 	e.healthResetGeneration++
 	// A successful relay proves the endpoint healthy for REAL traffic (not just cheap polls), so it
 	// decays the flap escalation and clears the probe-grant flag — even on the already-healthy fast
@@ -706,12 +726,12 @@ func (e *Endpoint) ResetHealth() bool {
 		// Already enabled with a nonzero refusal count — typically a probe-granted trial budget
 		// (reenableFromProbeLocked) that a real relay just validated. Not a re-enable transition.
 		utils.FormatDebug("relay success validated endpoint, full health restored",
-			utils.LogAttr("endpoint", addr),
+			utils.LogAttr("endpoint", metrics.NodeLogName("", addr)),
 			utils.LogAttr("is_direct_rpc", isDirect),
 		)
 	} else {
 		utils.FormatInfo("re-enabled healthy endpoint",
-			utils.LogAttr("endpoint", addr),
+			utils.LogAttr("endpoint", metrics.NodeLogName("", addr)),
 			utils.LogAttr("is_direct_rpc", isDirect),
 		)
 	}
@@ -1364,7 +1384,7 @@ func (cswp *ConsumerSessionsWithProvider) fetchEndpointConnectionFromConsumerSes
 				continue
 			}
 			if mode == endpointPickReconnectDisabled && !enabled {
-				utils.FormatDebug("retrying to connect to disabled endpoint", utils.LogAttr("endpoint", endpoint.NetworkAddress), utils.LogAttr("provider", cswp.PublicAddress), utils.LogAttr("GUID", ctx))
+				utils.FormatDebug("retrying to connect to disabled endpoint", utils.LogAttr("endpoint", metrics.NodeLogName(cswp.PublicAddress, endpoint.NetworkAddress)), utils.LogAttr("provider", cswp.PublicAddress), utils.LogAttr("GUID", ctx))
 			}
 			// connectEndpoint tries to get an existing connection or creates a new one.
 			// Uses explicit lock scopes to avoid holding lock during network calls.
@@ -1394,14 +1414,14 @@ func (cswp *ConsumerSessionsWithProvider) fetchEndpointConnectionFromConsumerSes
 					// instead of panicking the relay goroutine.
 					if len(endpoint.DirectConnections) > 0 && endpoint.DirectConnections[0] != nil {
 						utils.FormatTrace("using direct RPC connection",
-							utils.LogAttr("url", endpoint.DirectConnections[0].GetURL()),
+							utils.LogAttr("endpoint", metrics.NodeLogName(cswp.PublicAddress, endpoint.DirectConnections[0].GetURL())),
 							utils.LogAttr("protocol", endpoint.DirectConnections[0].GetProtocol()),
 							utils.LogAttr("GUID", ctx),
 						)
 						return nil, true
 					}
 					utils.FormatWarning("direct RPC endpoint has no connection object", nil,
-						utils.LogAttr("endpoint", endpoint.NetworkAddress),
+						utils.LogAttr("endpoint", metrics.NodeLogName(cswp.PublicAddress, endpoint.NetworkAddress)),
 						utils.LogAttr("GUID", ctx),
 					)
 					return nil, false
@@ -1427,7 +1447,7 @@ func (cswp *ConsumerSessionsWithProvider) fetchEndpointConnectionFromConsumerSes
 						// Log cleanup for visibility
 						utils.FormatDebug("Cleaning up dead connection",
 							utils.LogAttr("provider", cswp.PublicAddress),
-							utils.LogAttr("endpoint", endpoint.NetworkAddress),
+							utils.LogAttr("endpoint", metrics.NodeLogName(cswp.PublicAddress, endpoint.NetworkAddress)),
 							utils.LogAttr("reason", func() string {
 								if conn.disconnected {
 									return "marked disconnected"
@@ -1446,7 +1466,7 @@ func (cswp *ConsumerSessionsWithProvider) fetchEndpointConnectionFromConsumerSes
 					endpoint.Connections = cleanedConnections
 					utils.FormatDebug("Cleaned up dead connections",
 						utils.LogAttr("provider", cswp.PublicAddress),
-						utils.LogAttr("endpoint", endpoint.NetworkAddress),
+						utils.LogAttr("endpoint", metrics.NodeLogName(cswp.PublicAddress, endpoint.NetworkAddress)),
 						utils.LogAttr("removedCount", deadConnectionCount),
 						utils.LogAttr("remainingCount", len(cleanedConnections)),
 						utils.LogAttr("GUID", ctx))
@@ -1458,7 +1478,7 @@ func (cswp *ConsumerSessionsWithProvider) fetchEndpointConnectionFromConsumerSes
 					if endpointConnection.Client != nil && endpointConnection.connection != nil && !endpointConnection.disconnected {
 						// Check if the endpoint is not blocked
 						if endpointConnection.blockListed.Load() {
-							utils.FormatDebug("Skipping provider's endpoint as its block listed", utils.LogAttr("address", endpoint.NetworkAddress), utils.LogAttr("PublicAddress", cswp.PublicAddress), utils.LogAttr("GUID", ctx))
+							utils.FormatDebug("Skipping provider's endpoint as its block listed", utils.LogAttr("endpoint", metrics.NodeLogName(cswp.PublicAddress, endpoint.NetworkAddress)), utils.LogAttr("PublicAddress", cswp.PublicAddress), utils.LogAttr("GUID", ctx))
 							continue
 						}
 						connectionState := endpointConnection.connection.GetState()
@@ -1500,24 +1520,23 @@ func (cswp *ConsumerSessionsWithProvider) fetchEndpointConnectionFromConsumerSes
 					// increment refusals — unless the deadline was the caller's own.
 					if common.IsClientCancellation(err, ctx) {
 						utils.FormatDebug("skipping ConnectionRefusals increment: request context canceled (client disconnect)",
-							utils.LogAttr("err", err),
+							utils.LogAttr("err", common.WithNodeAddressAs(err, networkAddress, cswp.PublicAddress)),
 							utils.LogAttr("ctx_err", ctx.Err()),
-							utils.LogAttr("provider endpoint", networkAddress),
+							utils.LogAttr("provider endpoint", metrics.NodeLogName(cswp.PublicAddress, networkAddress)),
 							utils.LogAttr("GUID", ctx),
 						)
 						return nil, false
 					}
 					endpoint.ConnectionRefusals++
 					utils.FormatInfo("error connecting to provider",
-						utils.LogAttr("err", err),
-						utils.LogAttr("provider endpoint", networkAddress),
+						utils.LogAttr("err", common.WithNodeAddressAs(err, networkAddress, cswp.PublicAddress)),
+						utils.LogAttr("provider endpoint", metrics.NodeLogName(cswp.PublicAddress, networkAddress)),
 						utils.LogAttr("providerName", cswp.PublicAddress),
-						utils.LogAttr("endpoint", endpoint),
 						utils.LogAttr("refusals", endpoint.ConnectionRefusals),
 						utils.LogAttr("GUID", ctx),
 					)
 
-					if endpoint.ConnectionRefusals >= MaxConsecutiveConnectionAttempts {
+					if endpoint.ConnectionRefusals >= BenchAfter() {
 						// Edge-trigger the disable on the actual enabled→false transition, mirroring
 						// MarkUnhealthy (F1). This path disables only PROVIDER-RELAY endpoints (direct-RPC
 						// returns early above and is disabled solely via MarkUnhealthy), so it is inert for
@@ -1531,7 +1550,7 @@ func (cswp *ConsumerSessionsWithProvider) fetchEndpointConnectionFromConsumerSes
 							endpoint.disableLocked(time.Now(), EndpointDisableUnreachable)
 						}
 						utils.FormatWarning("disabling provider endpoint for the duration of current epoch.", nil,
-							utils.LogAttr("Endpoint", networkAddress),
+							utils.LogAttr("Endpoint", metrics.NodeLogName(cswp.PublicAddress, networkAddress)),
 							utils.LogAttr("address", cswp.PublicAddress),
 							// Read back rather than hardcoding, so this line cannot drift from what
 							// /debug/endpoint-state reports for the same endpoint.

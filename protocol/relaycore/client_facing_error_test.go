@@ -42,7 +42,6 @@ func TestClientFacingFromProtocolError_UpstreamAnswered(t *testing.T) {
 	require.Equal(t, http.StatusServiceUnavailable, cf.UpstreamStatus)
 	require.Equal(t, "503 Service Unavailable", cf.UpstreamStatusText)
 	require.Equal(t, []byte("down"), cf.UpstreamBody)
-	require.Empty(t, cf.Cause, "the upstream answered, so there is no transport cause")
 	require.Equal(t, common.RouterErrorNodeServiceUnavailable.Code, cf.RouterErrorCode)
 	require.Equal(t, common.RouterErrorNodeServiceUnavailable.Name, cf.RouterErrorName)
 }
@@ -58,7 +57,7 @@ func TestClientFacingFromProtocolError_RedactsTheUpstreamBody(t *testing.T) {
 	require.True(t, json.Valid(cf.UpstreamBody), "the forwarded body is still JSON")
 }
 
-// Every code that means "the upstream never answered" yields the leaf cause and no status.
+// Every code that means "the upstream never answered" yields no status, and its code for the sentence.
 func TestClientFacingFromProtocolError_TransportFailures(t *testing.T) {
 	leaf := errors.New("dial tcp 10.0.0.1:443: connect: connection refused")
 	for _, tc := range []struct {
@@ -80,7 +79,6 @@ func TestClientFacingFromProtocolError_TransportFailures(t *testing.T) {
 			cf := clientFacingFromProtocolError(common.NewRouterErrorWrapping(tc.routerErr, leaf), tc.routerErr)
 			require.NotNil(t, cf)
 			require.Zero(t, cf.UpstreamStatus)
-			require.Equal(t, leaf.Error(), cf.Cause, "the retained cause, not the registry description")
 			require.Equal(t, tc.routerErr.Code, cf.RouterErrorCode)
 			require.Equal(t, tc.status, NoAnswerStatus(cf))
 			require.Equal(t, tc.status == http.StatusGatewayTimeout, cf.TimedOut)
@@ -113,17 +111,6 @@ func TestClientFacingFromProtocolError_OtherErrorsKeepTodaysReply(t *testing.T) 
 	require.Nil(t, clientFacingFromProtocolError(errors.New("unclassified"), nil))
 	// A status below 400 is not an upstream error answer.
 	require.Nil(t, clientFacingFromProtocolError(&routersession.HTTPStatusError{StatusCode: http.StatusFound, Status: "302 Found"}, nil))
-}
-
-func TestLeafCause(t *testing.T) {
-	inner := errors.New("connect: connection refused")
-	// The registry wrapper keeps the original: that is what the client should read.
-	require.Equal(t, inner.Error(), leafCause(common.NewRouterErrorWrapping(common.RouterErrorConnectionRefused, inner)))
-	// A wrapper above the registry wrapper does not hide it.
-	require.Equal(t, inner.Error(), leafCause(fmt.Errorf("relay: %w", common.NewRouterErrorWrapping(common.RouterErrorConnectionRefused, inner))))
-	// No registry wrapper: the innermost error of a %w chain.
-	require.Equal(t, inner.Error(), leafCause(fmt.Errorf("a: %w", fmt.Errorf("b: %w", inner))))
-	require.Equal(t, "plain", leafCause(errors.New("plain")))
 }
 
 // storedProtocolResults returns the RelayResults the processor keeps for its protocol errors:
@@ -173,7 +160,7 @@ func TestProcessingResult_Upstream503IsForwarded(t *testing.T) {
 	}
 }
 
-// No provider answered: 502 and the cause, on a copy.
+// No provider answered: 502 and the failure's code, on a copy.
 func TestProcessingResult_TransportFailureIs502(t *testing.T) {
 	rp, _, closer := newTwoProviderProcessor(t)
 	defer closer()
@@ -188,7 +175,6 @@ func TestProcessingResult_TransportFailureIs502(t *testing.T) {
 	cf := result.GetClientFacing()
 	require.NotNil(t, cf)
 	require.Zero(t, cf.UpstreamStatus)
-	require.Contains(t, cf.Cause, "connection refused")
 	require.Equal(t, common.RouterErrorConnectionRefused.Code, cf.RouterErrorCode)
 
 	for _, stored := range storedProtocolResults(t, rp) {

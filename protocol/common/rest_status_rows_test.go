@@ -591,6 +591,18 @@ func rowSample(matcher ErrorMatcher) (text string, code int, ok bool) {
 			return "", 0, false
 		}
 		return regexSample(parsed), 0, true
+	case cometBFTRelayedSentenceMatcher:
+		parsed, err := syntax.Parse(m.re.String(), syntax.Perl)
+		if err != nil {
+			return "", 0, false
+		}
+		return regexSample(parsed), m.codes[0], true
+	case codeAndMessageRegexMatcher:
+		parsed, err := syntax.Parse(m.re.String(), syntax.Perl)
+		if err != nil {
+			return "", 0, false
+		}
+		return regexSample(parsed), m.code, true
 	}
 	return "", 0, false
 }
@@ -675,5 +687,44 @@ func TestTheGenericRESTTableOpensWithTheRefusalRowsStep1bRuns(t *testing.T) {
 		for i, refusal := range restRefusalRows {
 			require.Equal(t, refusal, table[i], "serves EVM JSON-RPC %t: row %d", scope.ServesEVMJSONRPC, i)
 		}
+	}
+}
+
+// CometBFT's answer to a query GetTxsEvent hands on may quote the query (cometBFTRelayedRequestRESTRows),
+// so on every chain that reads it no REST chain row reads the quote: an answer whose quoted query holds
+// any REST chain row's words keeps its verdict, the caller's, and is not asked again. On a chain with no
+// family that holds for the Sidecar's and MultiversX's rows too, which read words anywhere in a 500's
+// message.
+func TestRESTChainRowsLeaveAGetTxsEventAnswerToItsRows(t *testing.T) {
+	for _, family := range []ChainFamily{ChainFamilyCosmosSDK, ChainFamilyEVM, ChainFamilyUnknown} {
+		for owner, transports := range chainInterfaceErrorMappings {
+			for i, row := range transports[TransportREST] {
+				text, _, ok := rowSample(row.Matcher)
+				require.True(t, ok, "%s REST chain row %d (%+v): no sample text for its matcher; teach rowSample its kind", owner, i, row.Matcher)
+				answer := "failed to search for txs: compile tx.memo = '" + text + "': invalid op/arg combination (=, string)"
+				got := ClassifyError(nil, family, TransportREST, 500, answer)
+				require.Same(t, RouterErrorUserInvalidParams, got, "%s: an answer quoting %s REST chain row %d's text %q", family, owner, i, text)
+				require.False(t, got.Retryable, "%s: %q", family, answer)
+			}
+		}
+	}
+}
+
+// nodeos writes one fixed message for an unknown block, so the row reads that message whole, in any
+// case, where restNodeSentence reads a node's sentence, and under the 400 nodeos sends with it. A 400
+// whose message holds the words inside other text is not nodeos's and keeps the generic 400's verdict,
+// the caller's, not asked again; under another status the status decides. EVM and a chain with no
+// family are the two that read the row.
+func TestRESTUnknownBlockIsNodeosWholeMessage(t *testing.T) {
+	for _, family := range []ChainFamily{ChainFamilyEVM, ChainFamilyUnknown} {
+		for _, text := range []string{"Unknown Block", "unknown block", "UNKNOWN BLOCK"} {
+			require.Same(t, RouterErrorChainBlockNotFound, ClassifyError(nil, family, TransportREST, 400, text), "family %d: %q", family, text)
+		}
+		for _, text := range []string{"x Unknown Block", "Unknown Block x", "Unknown Block\n", "HTTP 400: x unknown block", `parsing "unknown block": invalid syntax`} {
+			got := ClassifyError(nil, family, TransportREST, 400, text)
+			require.Same(t, RouterErrorUserInvalidRequest, got, "family %d: %q", family, text)
+			require.False(t, got.Retryable, "family %d: %q is the caller's", family, text)
+		}
+		require.Same(t, RouterErrorNodeInternalError, ClassifyError(nil, family, TransportREST, 500, "Unknown Block"), "family %d: a 500 is read by its status", family)
 	}
 }

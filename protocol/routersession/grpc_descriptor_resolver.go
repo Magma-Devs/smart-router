@@ -15,6 +15,7 @@ import (
 	"github.com/jhump/protoreflect/grpcreflect"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/utils"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -132,6 +133,12 @@ type GRPCDescriptorResolver struct {
 	// its owner's lifetime ends (SetChainDescriptors): a lookup that finishes as the connection
 	// closes cannot add after the forget.
 	shareMu sync.Mutex
+
+	// onLookup, when set, is told how each lookup this resolver tried on its node ended, for the
+	// router's internal-operations metric (MAG-4563): nil when no request the lookup sent the node
+	// returned an error, the first error otherwise (reflectionTrailers.failed), the node's NotFound
+	// included. A lookup that tried to send the node nothing is not told (lookupService).
+	onLookup atomic.Pointer[func(error)]
 
 	// now is the clock failed is kept on; nil is time.Now. Tests substitute it.
 	now func() time.Time
@@ -272,6 +279,12 @@ func (r *GRPCDescriptorResolver) SetChainDescriptors(chain *ChainDescriptors, sh
 			chain.Forget(r)
 		}()
 	}
+}
+
+// SetLookupObserver sets the function told how each lookup this resolver tries on its node ended:
+// nil when no request it sent the node returned an error, the first error otherwise.
+func (r *GRPCDescriptorResolver) SetLookupObserver(observe func(error)) {
+	r.onLookup.Store(&observe)
 }
 
 // ChainMethod returns the definition another provider of the chain gave for service.method.
@@ -417,7 +430,7 @@ func (r *GRPCDescriptorResolver) MethodDescriptor(
 		utils.FormatWarning("gRPC descriptor lookup outlived the relay, continuing in background", ctxErr,
 			utils.LogAttr("service", service),
 			utils.LogAttr("method", methodName),
-			utils.LogAttr("url", r.url))
+			utils.LogAttr("endpoint", metrics.NodeLogName("", r.url)))
 		return nil, fmt.Errorf("gRPC descriptor lookup outlived the relay, continuing in background: %w", ctxErr)
 	}
 
@@ -505,6 +518,17 @@ func (r *GRPCDescriptorResolver) clock() time.Time {
 		return r.now()
 	}
 	return time.Now()
+}
+
+// observeLookup tells the lookup observer how the lookup session ended (reflectionTrailers.failed),
+// once it tried to send the node a request.
+func (r *GRPCDescriptorResolver) observeLookup(session *reflectionTrailers) {
+	if !session.attempted() {
+		return
+	}
+	if observe := r.onLookup.Load(); observe != nil && *observe != nil {
+		(*observe)(session.failed())
+	}
 }
 
 // resolveService starts — or joins — the one running lookup of `service` on this
@@ -599,7 +623,7 @@ func (r *GRPCDescriptorResolver) runServiceResolution(service string, resolution
 			utils.LogAttr("service", service),
 			utils.LogAttr("methods", len(serviceDescriptor.GetMethods())),
 			utils.LogAttr("duration", time.Since(started)),
-			utils.LogAttr("url", r.url))
+			utils.LogAttr("endpoint", metrics.NodeLogName("", r.url)))
 	}
 
 	r.publishServiceResolution(service, resolution, serviceDescriptor, err)
@@ -640,7 +664,7 @@ func (r *GRPCDescriptorResolver) lookupService(service string) (*desc.ServiceDes
 	// A service the node's list names is asked for at once; any other name waits until no other such
 	// lookup is asking the node (askNode).
 	var serviceDescriptor *desc.ServiceDescriptor
-	err := r.askNode(service, func(ctx context.Context, cl *grpcreflect.Client) error {
+	err := r.askNode(service, func(ctx context.Context, node grpcurl.DescriptorSource) error {
 		// Where the node's reflection is its whole descriptor source (listDecides), the node's own
 		// service list says whether it describes the service. The list is read on this same
 		// reflection stream, so a cold lookup still opens one stream, and reused for one
@@ -649,7 +673,7 @@ func (r *GRPCDescriptorResolver) lookupService(service string) (*desc.ServiceDes
 		// of its list is found; any other such lookup before the next read is answered without
 		// asking the node.
 		if r.listDecides() && !r.nodeListed(service) {
-			listed, known := r.nodeListsService(ctx, cl, service)
+			listed, known := r.nodeListsService(ctx, node, service)
 			if r.reflectionHeldOff() {
 				return errNoReflectionRemembered
 			}
@@ -658,7 +682,7 @@ func (r *GRPCDescriptorResolver) lookupService(service string) (*desc.ServiceDes
 			}
 		}
 		var err error
-		serviceDescriptor, err = resolveServiceFrom(rpcInterfaceMessages.DescriptorSourceFromServer(cl), service)
+		serviceDescriptor, err = resolveServiceFrom(node, service)
 		return err
 	})
 	if err != nil {
@@ -672,10 +696,15 @@ func (r *GRPCDescriptorResolver) lookupService(service string) (*desc.ServiceDes
 			utils.LogAttr("descriptor-source", r.grpcConfig.GetDescriptorSource()),
 			utils.LogAttr("reflection-timeout", r.grpcConfig.GetReflectionTimeout()),
 		}
+		// The line names the node by its url's fingerprint; the error, which a relay's sender names
+		// the node in by provider, is the one the line would return for err as given.
+		logLine := utils.FormatWarning
 		if definitelyNotDescribed(err) || errors.Is(err, errLookupNotMade) {
-			return nil, debugError("failed to find service descriptor", err, attributes...)
+			logLine = debugError
 		}
-		return nil, utils.FormatWarning("failed to find service descriptor", err, attributes...)
+		logLine("failed to find service descriptor", metrics.NodeError(err, "", r.url),
+			append(attributes[:len(attributes):len(attributes)], utils.LogAttr("endpoint", metrics.NodeLogName("", r.url)))...)
+		return nil, utils.FormatErrorSilent("failed to find service descriptor", err, attributes...)
 	}
 	return serviceDescriptor, nil
 }
@@ -741,7 +770,7 @@ func (r *GRPCDescriptorResolver) fromDescriptorSet(name string) (descriptor desc
 // list can say so wherever it does not decide (a "hybrid" url with a descriptor set), the first lookup
 // to have its place reads it, on a session of its own, until a read succeeds; it is never used to
 // refuse there. A lookup waiting for its turn is let through as soon as a list read names it.
-func (r *GRPCDescriptorResolver) askNode(name string, ask func(ctx context.Context, cl *grpcreflect.Client) error) error {
+func (r *GRPCDescriptorResolver) askNode(name string, ask func(ctx context.Context, node grpcurl.DescriptorSource) error) error {
 	if r.reflectionHeldOff() {
 		return errNoReflectionRemembered
 	}
@@ -777,9 +806,9 @@ func (r *GRPCDescriptorResolver) askNode(name string, ask func(ctx context.Conte
 		// The log line names the node; the error does not, since a relay's error can reach
 		// its caller. A warning: the router's pool had no client for the lookup, which the lookup's
 		// own bounds keep to one a time for names the node does not list.
-		utils.FormatWarning("gRPC get connection failed for descriptor lookup", err,
+		utils.FormatWarning("gRPC get connection failed for descriptor lookup", metrics.NodeError(err, "", r.url),
 			utils.LogAttr("name", utils.FormatLongString(name, undescribedNameLimit)),
-			utils.LogAttr("url", r.url))
+			utils.LogAttr("endpoint", metrics.NodeLogName("", r.url)))
 		return fmt.Errorf("%w for descriptor lookup: %w", errDescriptorBorrowFailed, err)
 	}
 	defer release()
@@ -804,8 +833,17 @@ func (r *GRPCDescriptorResolver) askNode(name string, ask func(ctx context.Conte
 	trailers := &reflectionTrailers{ClientConnInterface: conn}
 	cl := grpcreflect.NewClientAuto(ctx, trailers)
 	defer cl.Reset()
+	// The lookup is the router's own request to the node only when it tried to open a stream on
+	// it (MAG-4563): one the node's remembered service list answered, or a protoset answered, sent
+	// the node nothing.
+	defer r.observeLookup(trailers)
 
-	err = ask(ctx, cl)
+	// ask reads the node's reflection through a source that notes the error of each request it sends
+	// the node on the lookup's session (reflectionTrailers.note), for the lookup observer. A name the
+	// descriptor set answers never reaches here, so in "hybrid" mode too every request this source
+	// sends is one the set could not answer, and the node's refusal to serve reflection is noted
+	// like any other error, as the configured source notes it (sourceFor).
+	err = ask(ctx, notingNodeSource{DescriptorSource: rpcInterfaceMessages.DescriptorSourceFromServer(cl), session: trailers})
 	switch {
 	case NodeSaysNotDescribed(err) && !errors.Is(err, errNotDescribed):
 		// The node's reflection answered that it does not describe the name. errNotDescribed is the
@@ -885,12 +923,18 @@ func (r *GRPCDescriptorResolver) listNeverRead() bool {
 // readListToVouch reads the node's service list on conn, on a session and a reflection-timeout of its
 // own, so the list can name services wherever it does not decide (askNode). Its answer is recorded as
 // any read's is (nodeListsService). It reports whether the node answered with its list.
+//
+// The read is a request of the router's own to the node, so the lookup observer is told how it ended
+// (observeLookup). It runs only for a name the descriptor set could not answer, so the node's refusal
+// to serve reflection is noted like any other error: the name's lookup fails on it.
 func (r *GRPCDescriptorResolver) readListToVouch(conn grpc.ClientConnInterface, name string) (answered bool) {
 	ctx, cancel := context.WithTimeout(r.lifetime, r.grpcConfig.GetReflectionTimeout())
 	defer cancel()
-	cl := grpcreflect.NewClientAuto(ctx, conn)
+	session := &reflectionTrailers{ClientConnInterface: conn}
+	cl := grpcreflect.NewClientAuto(ctx, session)
 	defer cl.Reset()
-	_, answered = r.nodeListsService(ctx, cl, name)
+	defer r.observeLookup(session)
+	_, answered = r.nodeListsService(ctx, notingNodeSource{DescriptorSource: rpcInterfaceMessages.DescriptorSourceFromServer(cl), session: session}, name)
 	return answered
 }
 
@@ -990,8 +1034,8 @@ func (r *GRPCDescriptorResolver) findSymbol(name string) (protoreflect.FileDescr
 		return nil, errSymbolNotDescribedRemembered
 	}
 	var file protoreflect.FileDescriptor
-	err := r.askNode(name, func(_ context.Context, cl *grpcreflect.Client) error {
-		descriptor, err := rpcInterfaceMessages.DescriptorSourceFromServer(cl).FindSymbol(name)
+	err := r.askNode(name, func(_ context.Context, node grpcurl.DescriptorSource) error {
+		descriptor, err := node.FindSymbol(name)
 		if err != nil {
 			return err
 		}
@@ -1194,13 +1238,17 @@ func (r *GRPCDescriptorResolver) cacheServiceMethods(serviceDescriptor *desc.Ser
 }
 
 // reflectionTrailers is the client connection a reflection session runs on. It keeps the trailer
-// of the last stream it opened, where a node that limits reflection names its wait
-// (grpc-retry-pushback-ms, or retry-after from a fronting proxy).
+// of the last stream it tried to open, where a node that limits reflection names its wait
+// (grpc-retry-pushback-ms, or retry-after from a fronting proxy), and so whether the session tried
+// to open a stream at all (attempted). It also keeps the first error a request of the session
+// returned (note, failed): how the session counts on rpc_endpoint_internal_operations_total
+// (MAG-4563).
 type reflectionTrailers struct {
 	grpc.ClientConnInterface
 
 	mu      sync.Mutex
 	trailer *metadata.MD
+	failure error
 }
 
 func (t *reflectionTrailers) NewStream(ctx context.Context, streamDesc *grpc.StreamDesc, method string, opts ...grpc.CallOption) (grpc.ClientStream, error) {
@@ -1209,6 +1257,122 @@ func (t *reflectionTrailers) NewStream(ctx context.Context, streamDesc *grpc.Str
 	t.trailer = trailer
 	t.mu.Unlock()
 	return t.ClientConnInterface.NewStream(ctx, streamDesc, method, append(opts, grpc.Trailer(trailer))...)
+}
+
+// attempted reports whether the session tried to open a stream on the node. One that tried none
+// sent the node nothing. One that tried is counted even when the stream never opened and the node
+// saw nothing (the node unreachable, its listener closed). It reads whether a trailer was set up,
+// never the trailer itself, which grpc fills from a goroutine of its own as the stream ends.
+func (t *reflectionTrailers) attempted() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.trailer != nil
+}
+
+// sourceFor is the descriptor source grpcConfig builds over the node's reflection on cl, and node,
+// the node's reflection alone, on which a session reads the node's service list. Each notes the
+// error of every request it sends the node (note), whatever the error, the node's NotFound for a
+// name included: one rule for every operation, failed is a request that returned an error.
+//
+// The one exception is a url whose source has a protoset in front of the node (hybrid). A node that
+// serves no reflection there is a supported configuration, so node leaves its refusal
+// (servesNoReflection) unnoted, and the configured source notes a request only when the protoset
+// could not answer it either (notingConfiguredSource). Where the node is the whole source, its
+// refusal is noted like any other error.
+func (t *reflectionTrailers) sourceFor(grpcConfig *common.GrpcConfig, cl *grpcreflect.Client) (source, node grpcurl.DescriptorSource, err error) {
+	behind := notingNodeSource{DescriptorSource: rpcInterfaceMessages.DescriptorSourceFromServer(cl), session: t, behindProtoset: true}
+	configured, err := rpcInterfaceMessages.DescriptorSourceForGrpcConfig(grpcConfig, behind)
+	if err != nil {
+		return nil, nil, err
+	}
+	if configured == grpcurl.DescriptorSource(behind) {
+		whole := notingNodeSource{DescriptorSource: behind.DescriptorSource, session: t}
+		return whole, whole, nil
+	}
+	return notingConfiguredSource{DescriptorSource: configured, session: t}, behind, nil
+}
+
+// note keeps err, the error a request of the session returned, or the error that ended the session
+// before its work was done, as the session's failure when it has none yet. A nil err is no failure.
+func (t *reflectionTrailers) note(err error) {
+	if err == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.failure == nil {
+		t.failure = err
+	}
+}
+
+// failed returns the first error a request of the session returned, or nil when none returned one.
+func (t *reflectionTrailers) failed() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.failure
+}
+
+// notingNodeSource is the node's reflection as a descriptor source that notes the error of each
+// request it sends the node on its session (reflectionTrailers.note). It sits below the descriptor
+// source a url's grpc-config builds, so a hybrid source's protoset answering a request the node
+// failed does not hide the node's error. behindProtoset leaves a node's refusal to serve reflection
+// to the configured source to note (sourceFor).
+type notingNodeSource struct {
+	grpcurl.DescriptorSource
+	session        *reflectionTrailers
+	behindProtoset bool
+}
+
+func (s notingNodeSource) note(err error) {
+	if s.behindProtoset && err != nil && servesNoReflection(err) {
+		return
+	}
+	s.session.note(err)
+}
+
+func (s notingNodeSource) ListServices() ([]string, error) {
+	services, err := s.DescriptorSource.ListServices()
+	s.note(err)
+	return services, err
+}
+
+func (s notingNodeSource) FindSymbol(fullyQualifiedName string) (desc.Descriptor, error) {
+	descriptor, err := s.DescriptorSource.FindSymbol(fullyQualifiedName)
+	s.note(err)
+	return descriptor, err
+}
+
+func (s notingNodeSource) AllExtensionsForType(typeName string) ([]*desc.FieldDescriptor, error) {
+	extensions, err := s.DescriptorSource.AllExtensionsForType(typeName)
+	s.note(err)
+	return extensions, err
+}
+
+// notingConfiguredSource is the descriptor source a url's grpc-config builds with a protoset in
+// front of the node (hybrid), noting the error of each request neither half answered: one the
+// protoset answered is no failure, though the node behind it serves no reflection, and one the
+// protoset left to such a node is.
+type notingConfiguredSource struct {
+	grpcurl.DescriptorSource
+	session *reflectionTrailers
+}
+
+func (s notingConfiguredSource) ListServices() ([]string, error) {
+	services, err := s.DescriptorSource.ListServices()
+	s.session.note(err)
+	return services, err
+}
+
+func (s notingConfiguredSource) FindSymbol(fullyQualifiedName string) (desc.Descriptor, error) {
+	descriptor, err := s.DescriptorSource.FindSymbol(fullyQualifiedName)
+	s.session.note(err)
+	return descriptor, err
+}
+
+func (s notingConfiguredSource) AllExtensionsForType(typeName string) ([]*desc.FieldDescriptor, error) {
+	extensions, err := s.DescriptorSource.AllExtensionsForType(typeName)
+	s.session.note(err)
+	return extensions, err
 }
 
 // last returns the trailer of the last stream, filled once that stream has ended.
@@ -1421,12 +1585,12 @@ func (r *GRPCDescriptorResolver) noteServiceList(services []string) {
 	}
 }
 
-// nodeListsService reports whether the node's service list holds service, reading the list on cl
-// when the one held is older than the memory. One read runs at a time; a lookup that arrives while
-// it runs waits for it rather than opening its own. known is false when the list could not be read,
-// and a failed read is not retried within the memory either: the lookup then asks for the symbol
-// itself, as it did before the list was used.
-func (r *GRPCDescriptorResolver) nodeListsService(ctx context.Context, cl *grpcreflect.Client, service string) (listed, known bool) {
+// nodeListsService reports whether the node's service list holds service, reading the list from
+// node (the node's reflection on the lookup's session) when the one held is older than the memory.
+// One read runs at a time; a lookup that arrives while it runs waits for it rather than opening its
+// own. known is false when the list could not be read, and a failed read is not retried within the
+// memory either: the lookup then asks for the symbol itself, as it did before the list was used.
+func (r *GRPCDescriptorResolver) nodeListsService(ctx context.Context, node grpcurl.DescriptorSource, service string) (listed, known bool) {
 	for {
 		memory := r.memoryFor()
 		r.memoryMu.Lock()
@@ -1449,7 +1613,7 @@ func (r *GRPCDescriptorResolver) nodeListsService(ctx context.Context, cl *grpcr
 		r.listing = running
 		r.memoryMu.Unlock()
 
-		services, err := cl.ListServices()
+		services, err := node.ListServices()
 
 		if err == nil {
 			r.noteServiceList(services)
@@ -1471,8 +1635,8 @@ func (r *GRPCDescriptorResolver) nodeListsService(ctx context.Context, cl *grpcr
 				r.noteNodeServesNoReflection()
 			}
 			utils.FormatDebug("gRPC service list not read",
-				utils.LogAttr("error", err.Error()),
-				utils.LogAttr("url", r.url))
+				utils.LogAttr("error", metrics.NodeError(err, "", r.url).Error()),
+				utils.LogAttr("endpoint", metrics.NodeLogName("", r.url)))
 			return false, false
 		}
 	}

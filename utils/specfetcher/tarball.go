@@ -27,9 +27,6 @@ const MaxTarballDecompressedBytes = 256 << 20 // 256 MiB
 // GitLab (/-/archive/) serve archives outside their metered REST APIs, so a
 // single unauthenticated request replaces the listing + per-file flow.
 func (f *Fetcher) fetchTarball(ctx context.Context, tarballURL, pathInRepo string, setHeaders func(*http.Request)) (Result, error) {
-	utils.FormatInfo("Fetching specs tarball",
-		utils.LogAttr("tarball_url", tarballURL))
-
 	fetchCtx, cancel := context.WithTimeout(ctx, f.config.FileFetchTimeout)
 	defer cancel()
 

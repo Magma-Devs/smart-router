@@ -46,12 +46,28 @@ const (
 	// can compute it from the request with the chain's formula: EVM's keccak-256 of the raw
 	// transaction, Solana's first signature (MAG-5232), Sui's digest (MAG-5122).
 	TX_HASH_HEADER_NAME = "Router-Tx-Hash"
+	// ROUTER_ERROR_HEADER_NAME carries, in the trailers of a reply the gRPC listener writes itself to a
+	// call, the router error's name: one of chainlib.RouterReplyCodes, the names JSON-RPC publishes in
+	// error.data.router_error (MAG-5131; Part I R-C). The reply's status carries the same name as the
+	// reason of a google.rpc.ErrorInfo detail, for a client that reads status details; the trailer is
+	// for one that cannot (gRPC-Web, Node.js). A node's reply the router passes on never carries it,
+	// so it tells the router's reply from a node's with the same status. An open server stream the
+	// router ends itself does not carry it yet, nor does the health service's NOT_FOUND for an
+	// unknown service name (grpcproxy.RouterReplyError lists the replies that do).
+	ROUTER_ERROR_HEADER_NAME = "Router-Error"
 	// WRITE_REPLY_PER_REQUEST names the shape of the router's own reply to a JSON-RPC or Tendermint
 	// RPC batch that holds a write (MAG-5232): a batch reply, each request with an id answered under
 	// its id by its kind, a write with the outcome reply and a read with the router's no-answer error.
 	// No reply carries the value: a router source that declares it is a build that answers a batch so,
 	// which a test suite reading this file can tell apart from one that does not.
 	WRITE_REPLY_PER_REQUEST = "per-request"
+	// WRITE_BATCH_READ_REPLY_COMPACT names the shape of a read's object in that batch reply (MAG-5939):
+	// a compact JSON-RPC error, its code, a short sentence about the request, and data with
+	// router_error alone (the code's name), on a WebSocket frame the guid too. Each write's object is
+	// the full outcome reply, write_outcome and guid among its data. On HTTP the batch's guid is in
+	// Router-Guid. No reply carries the value: a router source that declares it is a build that answers
+	// a batch so, which a test suite reading this file can tell apart from one that does not.
+	WRITE_BATCH_READ_REPLY_COMPACT = "compact"
 	// WRITE_ANSWER_FORWARDED_ALLOWLIST names the rule that reads a JSON-RPC or Tendermint RPC write
 	// copy's reply under a status other than a 2xx, 401, 402, 403 and 429 (MAG-5232): it is the node's
 	// answer, which goes back as it came, only when the registry flags its verdict
@@ -277,14 +293,14 @@ func (nurl *NodeUrl) UpstreamAcceptEncoding() string {
 // ValidateAcceptEncoding refuses an accept-encoding the router does not implement.
 // An unknown value is an error rather than identity: whoever set it expects the
 // upstream to compress, and a silent identity would make any measurement of it
-// read as "no difference".
+// read as "no difference". The error names the url by its fingerprint (URLFingerprint).
 func (nurl *NodeUrl) ValidateAcceptEncoding() error {
 	switch strings.ToLower(strings.TrimSpace(nurl.AcceptEncoding)) {
 	case "", AcceptEncodingIdentity, AcceptEncodingGzip:
 		return nil
 	}
 	return fmt.Errorf("node url %s: unsupported accept-encoding %q, use %q or %q",
-		nurl.UrlStr(), nurl.AcceptEncoding, AcceptEncodingIdentity, AcceptEncodingGzip)
+		URLFingerprint(nurl.Url), nurl.AcceptEncoding, AcceptEncodingIdentity, AcceptEncodingGzip)
 }
 
 // SkipVerificationsWildcard is the sentinel a node-url's skip-verifications list can carry
@@ -631,13 +647,22 @@ func (gc *GrpcConfig) ValidateReflectionTimeout() error {
 	return nil
 }
 
+// URLFingerprint names a node url without holding any of it: the first 8 hex digits of its
+// sha256. It is the url label of the per-url series (metrics.URLFingerprint) and the name a log
+// line gives a url where no provider name is in reach (metrics.NodeLogName).
+func URLFingerprint(rawURL string) string {
+	return utils.Digest(rawURL, 4)
+}
+
+// ValidateEndpoint checks a node url's scheme for apiInterface. Its error names the url by its
+// fingerprint (URLFingerprint).
 func ValidateEndpoint(endpoint, apiInterface string) error {
 	switch apiInterface {
 	case spectypes.APIInterfaceRest, spectypes.APIInterfaceGraphQL:
 		parsedUrl, err := url.Parse(endpoint)
 		if err != nil {
-			return utils.FormatError("could not parse node url", err,
-				utils.LogAttr("url", endpoint),
+			return utils.FormatError("could not parse node url", WithNodeAddressAs(err, endpoint, URLFingerprint(endpoint)),
+				utils.LogAttr("endpoint", URLFingerprint(endpoint)),
 				utils.LogAttr("apiInterface", apiInterface),
 			)
 		}
@@ -647,15 +672,15 @@ func ValidateEndpoint(endpoint, apiInterface string) error {
 			return nil
 		default:
 			return utils.FormatError("URL scheme should be (http/https), got: "+parsedUrl.Scheme, nil,
-				utils.LogAttr("url", endpoint),
+				utils.LogAttr("endpoint", URLFingerprint(endpoint)),
 				utils.LogAttr("apiInterface", apiInterface),
 			)
 		}
 	case spectypes.APIInterfaceJsonRPC, spectypes.APIInterfaceTendermintRPC:
 		parsedUrl, err := url.Parse(endpoint)
 		if err != nil {
-			return utils.FormatError("could not parse node url", err,
-				utils.LogAttr("url", endpoint),
+			return utils.FormatError("could not parse node url", WithNodeAddressAs(err, endpoint, URLFingerprint(endpoint)),
+				utils.LogAttr("endpoint", URLFingerprint(endpoint)),
 				utils.LogAttr("apiInterface", apiInterface),
 			)
 		}
@@ -667,7 +692,7 @@ func ValidateEndpoint(endpoint, apiInterface string) error {
 			return nil
 		default:
 			return utils.FormatError("URL scheme should be websocket (ws/wss) or (http/https), got: "+parsedUrl.Scheme, nil,
-				utils.LogAttr("url", endpoint),
+				utils.LogAttr("endpoint", URLFingerprint(endpoint)),
 				utils.LogAttr("apiInterface", apiInterface),
 			)
 		}
@@ -688,7 +713,7 @@ func ValidateEndpoint(endpoint, apiInterface string) error {
 			if err == nil {
 				return nil
 			}
-			return utils.FormatError("invalid grpc URL, usage example: 127.0.0.1:9090 or my-node.com/grpc", nil, utils.Attribute{Key: "apiInterface", Value: apiInterface}, utils.Attribute{Key: "url", Value: endpoint})
+			return utils.FormatError("invalid grpc URL, usage example: 127.0.0.1:9090 or my-node.com/grpc", nil, utils.Attribute{Key: "apiInterface", Value: apiInterface}, utils.Attribute{Key: "endpoint", Value: URLFingerprint(endpoint)})
 		}
 	default:
 		return utils.FormatError("unsupported apiInterface", nil, utils.Attribute{Key: "apiInterface", Value: apiInterface})
@@ -776,8 +801,10 @@ type RelayResult struct {
 	// status (sendRelayToDirectEndpoints).
 	IsOwnVerdict bool
 	// IsChainClaimedServerError — this JSON REST reply under a 500 or a 5xx no status row names was
-	// claimed as the node's answer (ChainClaimsServerErrorReply). The session is then scored by its
-	// verdict, as the same answer inside a 2xx would be, not by the status (shouldFailSessionForResult).
+	// claimed as the node's answer (ChainClaimsServerErrorReply), or this 500 answered a client's
+	// Tendermint GET with the node's JSON-RPC error (uriServerErrorIsNodeReply). The session is then
+	// scored by its verdict, as the same answer inside a 2xx would be, not by the status
+	// (shouldFailSessionForResult).
 	IsChainClaimedServerError bool
 	// IsSlotAlreadyUsed — the reply says the write's nonce or sequence is already used, read by the
 	// slot-already-used signatures (IsSlotAlreadyUsed in slot_already_used.go; PRD §5.2, MAG-5593)
@@ -791,7 +818,7 @@ type RelayResult struct {
 	// above are today's verdict from the same reading; the spec rows (MAG-5606) match these.
 	ErrorRecords []ErrorRecord
 	// ClientFacing is what the listener shows the caller when the relay ends in a protocol error:
-	// the upstream's own answer when it gave one, else the leaf cause (MAG-4218).
+	// the upstream's own answer when it gave one, else the kind of failure (MAG-4218, MAG-5200).
 	ClientFacing *ClientFacingError
 	// CacheLookup is what each cache tier did on the attempt that produced this result,
 	// surfaced to the caller as Router-Cache-Tier / Router-Cache-Outcome when the request

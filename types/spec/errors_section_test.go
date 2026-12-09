@@ -21,7 +21,7 @@ func TestErrorsSectionDecodesThePRDExamples(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(solana), &spec))
 	require.NotNil(t, spec.Errors)
 	require.Equal(t, 1, spec.Errors.SchemaVersion)
-	require.True(t, spec.Errors.Inherits(), "inherit defaults to true")
+	require.True(t, spec.Errors.TakesFromParents(ErrorsPartRows), "inherit defaults to true")
 	require.Len(t, spec.Errors.Rows, 3)
 	pruned := spec.Errors.Rows[0]
 	require.Equal(t, InterfaceList{"jsonrpc"}, pruned.Interface)
@@ -90,19 +90,19 @@ func TestErrorsSectionDecodesThePRDExamples(t *testing.T) {
 	require.True(t, rows[3].Disabled)
 	require.False(t, rows[3].AppliesToInterface("rest"), "a disabling entry names no interface")
 	require.Equal(t, []string{"rest"}, spec.Errors.WriteRows)
-	require.False(t, spec.Errors.Inherits())
+	require.False(t, spec.Errors.TakesFromParents(ErrorsPartRows))
 }
 
 func TestErrorsSectionIsOptionalAndRoundTrips(t *testing.T) {
 	var spec Spec
 	require.NoError(t, json.Unmarshal([]byte(`{"index": "X"}`), &spec))
 	require.Nil(t, spec.Errors)
-	require.True(t, spec.Errors.Inherits(), "no section: the chain may still inherit")
+	require.True(t, spec.Errors.TakesFromParents(ErrorsPartRows), "no section: the chain may still inherit")
 
 	empty := `{"index": "X", "errors": {"schema_version": 1, "inherit": false}}`
 	require.NoError(t, json.Unmarshal([]byte(empty), &spec))
 	require.NotNil(t, spec.Errors)
-	require.False(t, spec.Errors.Inherits())
+	require.False(t, spec.Errors.TakesFromParents(ErrorsPartRows))
 	require.Empty(t, spec.Errors.Rows, "a section without rows is valid: the chain has no spec rows")
 
 	out, err := json.Marshal(spec.Errors)
@@ -184,13 +184,46 @@ func TestErrorsSectionThatCannotBeReadNeverFailsTheSpec(t *testing.T) {
 func TestRefusedErrorsSectionInheritsNothing(t *testing.T) {
 	refused := RefusedErrorsSection()
 	require.True(t, refused.Refused())
-	require.False(t, refused.Inherits())
+	require.False(t, refused.TakesFromParents(ErrorsPartRows))
 	require.False(t, refused.Readable())
 	require.Empty(t, refused.Rows)
 	require.Empty(t, refused.Shapes)
 
 	var none *ErrorsSection
 	require.False(t, none.Refused())
-	require.True(t, none.Inherits(), "no section still inherits: that is what refused must not look like")
+	require.True(t, none.TakesFromParents(ErrorsPartRows), "no section still inherits: that is what refused must not look like")
 	require.False(t, (&ErrorsSection{SchemaVersion: ErrorsSchemaVersion}).Refused())
+}
+
+// TakesFromParents is the one answer to what a chain takes from its imports, for every part (PRD
+// §2.1, §2.5; revision 15): "inherit": false drops the rows only, write_rows is never taken, and a
+// section the router can't read, the refused one included, takes nothing. A reader that resolves a
+// chain's policy asks it, rather than checking Inherit and Refused itself.
+func TestErrorsSectionTakesFromParents(t *testing.T) {
+	inheritFalse, inheritTrue := false, true
+	var unknownVersion, undecodable ErrorsSection
+	require.NoError(t, json.Unmarshal([]byte(`{"schema_version": 2, "rows": []}`), &unknownVersion))
+	require.NoError(t, json.Unmarshal([]byte(`{"schema_version": 1, "rows": {}}`), &undecodable))
+	require.Error(t, undecodable.DecodeError())
+
+	parts := []ErrorsPart{ErrorsPartRows, ErrorsPartShapes, ErrorsPartPlainText, ErrorsPartWriteRows, ErrorsPart("colour")}
+	for _, tc := range []struct {
+		name    string
+		section *ErrorsSection
+		takes   []bool // in parts' order
+	}{
+		{"no section", nil, []bool{true, true, true, false, false}},
+		{"a section with no inherit", &ErrorsSection{SchemaVersion: ErrorsSchemaVersion}, []bool{true, true, true, false, false}},
+		{`"inherit": true`, &ErrorsSection{SchemaVersion: ErrorsSchemaVersion, Inherit: &inheritTrue}, []bool{true, true, true, false, false}},
+		{`"inherit": false`, &ErrorsSection{SchemaVersion: ErrorsSchemaVersion, Inherit: &inheritFalse}, []bool{false, true, true, false, false}},
+		{"the refused section", RefusedErrorsSection(), []bool{false, false, false, false, false}},
+		{"another schema_version", &unknownVersion, []bool{false, false, false, false, false}},
+		{"a section that doesn't decode", &undecodable, []bool{false, false, false, false, false}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for i, part := range parts {
+				require.Equal(t, tc.takes[i], tc.section.TakesFromParents(part), "part %s", part)
+			}
+		})
+	}
 }

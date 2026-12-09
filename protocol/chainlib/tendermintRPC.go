@@ -179,6 +179,7 @@ func (apip *TendermintChainParser) ParseMsg(urlPath string, data []byte, connect
 
 	// The cache never writes the request as final when the fold left an element out (MAG-4650).
 	nodeMsg.blocklessElement = walk.blockless
+	nodeMsg.batchElements = walk.elements
 	utils.FormatTrace("[Archive Debug] TendermintRPC ParseMsg calling ExtensionParsing", utils.LogAttr("addon", apiCollection.CollectionData.AddOn), utils.LogAttr("extensionInfo", extensionInfo), utils.LogAttr("urlPath", urlPath))
 	apip.BaseChainParser.ExtensionParsing(apiCollection.CollectionData.AddOn, nodeMsg, extensionInfo)
 	return nodeMsg, nil
@@ -276,7 +277,7 @@ func (apil *TendermintRpcChainListener) Serve(ctx context.Context, cmdFlags comm
 			return httpRelayRequest{body: string(fiberCtx.Body()), logMethod: "POST", logPath: fiberCtx.Request().URI().String()}
 		},
 		logReceived: func(ctx context.Context, guid uint64, msgSeed, dappID string, req httpRelayRequest, headers []pairingtypes.Metadata) {
-			utils.FormatInfo("in <<<", traceAttrs(ctx,
+			utils.FormatDebug("in <<<", traceAttrs(ctx,
 				utils.LogAttr("seed", msgSeed),
 				utils.LogAttr("_msg", req.loggedBody),
 				utils.LogAttr("dappID", dappID),
@@ -296,7 +297,7 @@ func (apil *TendermintRpcChainListener) Serve(ctx context.Context, cmdFlags comm
 			return httpRelayRequest{path: path, url: path + query, logMethod: "GET", logPath: fiberCtx.Request().URI().String()}
 		},
 		logReceived: func(ctx context.Context, _ uint64, _, dappID string, req httpRelayRequest, headers []pairingtypes.Metadata) {
-			utils.FormatInfo("urirpc in <<<", traceAttrs(ctx,
+			utils.FormatDebug("urirpc in <<<", traceAttrs(ctx,
 				utils.LogAttr("_msg", req.path),
 				utils.LogAttr("dappID", dappID),
 				utils.LogAttr("headers", common.RedactMetadata(headers)),
@@ -357,7 +358,7 @@ func NewtendermintRpcChainProxy(ctx context.Context, nConns uint, rpcProviderEnd
 			BaseChainProxy: BaseChainProxy{
 				averageBlockTime: averageBlockTime,
 				NodeUrl:          nodeUrl,
-				ErrorHandler:     newNodeErrorHandler(common.TransportJsonRPC, rpcProviderEndpoint.ChainID, rpcProviderEndpoint.ApiInterface),
+				ErrorHandler:     newNodeErrorHandler(common.TransportJsonRPC, rpcProviderEndpoint.ChainID, rpcProviderEndpoint.ApiInterface).forNode(rpcProviderEndpoint.Name, rpcProviderEndpoint.NodeUrls[0].Url),
 				ChainID:          rpcProviderEndpoint.ChainID,
 			},
 			conn: nil,
@@ -389,8 +390,13 @@ func (cp *tendermintRpcChainProxy) SendURI(ctx context.Context, nodeMessage *rpc
 	// appending hashed url
 	grpc.SetTrailer(ctx, metadata.Pairs(RPCProviderNodeAddressHash, cp.conn.GetUrlHash()))
 
-	// construct the url by concatenating the node url with the path variable
-	url := cp.NodeUrl.Url + "/" + nodeMessage.Path
+	// The node url and the URI are joined as the Tendermint RPC relay joins them
+	// (common.NodeUrl.RequestURL on the URI without a bare trailing "?"), so a provider's checks ask the
+	// node for the path and query its relays ask for (MAG-5259).
+	url, err := cp.NodeUrl.RequestURL(strings.TrimSuffix(nodeMessage.Path, "?"))
+	if err != nil {
+		return nil, err
+	}
 
 	// set context with timeout
 	connectCtx, cancel := cp.CapTimeoutForSend(ctx, chainMessage)

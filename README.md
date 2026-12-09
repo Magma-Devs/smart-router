@@ -284,7 +284,7 @@ Smart Router ships with specs for **120+ chain networks** — EVM L1s and L2s, C
 | Agoric Testnet | AGRT | gRPC, REST, Tendermint RPC |
 | Aptos Mainnet | APT1 | REST |
 | Arbitrum Mainnet | ARBITRUM | JSON-RPC |
-| Arbitrum Nova Testnet | ARBITRUMN | JSON-RPC |
+| Arbitrum Nova Mainnet | ARBITRUMN | JSON-RPC |
 | Arbitrum Sepolia Testnet | ARBITRUMS | JSON-RPC |
 | Avalanche C Chain Mainnet | AVALANCHEC | JSON-RPC |
 | Avalanche C Chain Testnet | AVALANCHECT | JSON-RPC |
@@ -296,9 +296,8 @@ Smart Router ships with specs for **120+ chain networks** — EVM L1s and L2s, C
 | Axelar Testnet | AXELART | gRPC, REST, Tendermint RPC |
 | Base Mainnet | BASE | JSON-RPC |
 | Base Sepolia Testnet | BASES | JSON-RPC |
-| Berachain Artio Mainnet | BERA | JSON-RPC |
-| Berachain Artio Testnet | BERAT | JSON-RPC |
 | Berachain Bartio Testnet | BERAT2 | JSON-RPC |
+| Berachain Mainnet | BERA | JSON-RPC |
 | Bitcoin | BTC | JSON-RPC |
 | Bitcoin Cash Mainnet | BCH | JSON-RPC |
 | Bitcoin Cash Testnet | BCHT | JSON-RPC |
@@ -350,7 +349,7 @@ Smart Router ships with specs for **120+ chain networks** — EVM L1s and L2s, C
 | Litecoin Testnet | LTCT | JSON-RPC |
 | Manta Pacific Mainnet | MANTAPACIFIC | JSON-RPC |
 | Manta Pacific Testnet | MANTAPACIFICT | JSON-RPC |
-| Mantle Testnet | MANTLE | JSON-RPC |
+| Mantle Mainnet | MANTLE | JSON-RPC |
 | Monad Mainnet | MONAD | JSON-RPC |
 | Monad Testnet | MONADT | JSON-RPC |
 | Moralis Advanced API | MORALIS | REST |
@@ -374,8 +373,8 @@ Smart Router ships with specs for **120+ chain networks** — EVM L1s and L2s, C
 | Secret Testnet | SECRETP | gRPC, REST, Tendermint RPC |
 | Side Testnet | SIDET | gRPC, REST, Tendermint RPC |
 | Solana Mainnet | SOLANA | JSON-RPC |
-| Sonic Blaze Testnet | SONICT | JSON-RPC |
 | Sonic Mainnet | SONIC | JSON-RPC |
+| Sonic Testnet | SONICT | JSON-RPC |
 | Stargaze Mainnet | STRGZ | gRPC, REST, Tendermint RPC |
 | Stargaze Testnet | STRGZT | gRPC, REST, Tendermint RPC |
 | Starknet Mainnet | STRK | JSON-RPC |
@@ -385,7 +384,7 @@ Smart Router ships with specs for **120+ chain networks** — EVM L1s and L2s, C
 | Stride Mainnet | STRIDE | gRPC, REST, Tendermint RPC |
 | Stride Testnet | STRIDET | gRPC, REST, Tendermint RPC |
 | Subsquid-Powered Subgraph | SQDSUBGRAPH | REST |
-| Sui Devnet | SUIT | JSON-RPC |
+| Sui Testnet | SUIT | JSON-RPC |
 | Tezos Mainnet | TEZOS | REST |
 | Tezos Shadownet Testnet | TEZOST | REST |
 | TON Mainnet | TON | REST |
@@ -440,7 +439,7 @@ When started with `--debug-address <addr>`, the router serves a small reset HTTP
 
 The reset tests rely on is **`POST /debug/reset-all`**, which drains the router's internal state stores (optimizer scores, Ristretto, seen-block caches, session-manager state) and — so a single call returns the router to a serving state after an all-providers-down stress burst — also **re-enables endpoint health and cold-rebuilds pairing**.
 
-Why that matters: an endpoint that hits `MaxConsecutiveConnectionAttempts` consecutive connection failures is disabled (`Endpoint.Enabled=false`), and the only paths back are a successful relay or the ~15-minute epoch tick. After a stress test drives every provider down, those endpoints stay disabled and contaminate later tests until a pod restart. `reset-all` now re-enables them and re-admits demoted providers via a cold `rebuildPairingFromConfig` (no re-probing). Every existing `reset-all` caller inherits this — no test migration.
+An endpoint that hits `MaxConsecutiveConnectionAttempts` consecutive connection failures is disabled (`Endpoint.Enabled=false`). Recovery follows a successful relay, the proactive health prober or a completed full verification pass; session rotation alone does not prove recovery. For an explicit test reset, `reset-all` re-enables endpoint health and re-admits demoted providers via a cold `rebuildPairingFromConfig` without re-probing.
 
 For tests that only need the endpoint-health reset, **`POST /debug/reset-endpoint-health`** does exactly that and nothing else; its name mirrors `Endpoint.ResetHealth()` in the source. Response (any method other than `POST` returns 405):
 
@@ -452,7 +451,28 @@ For tests that only need the endpoint-health reset, **`POST /debug/reset-endpoin
 
 For tests that only need a clean response cache, **`POST /debug/reset-cache`** runs `reset-all`'s cache flush and nothing else. It answers `{"reset": true, "cleared": ["cache-be"]}` after a flush, `"cleared": []` when there was nothing it could flush (no cache backend, a disconnected `--cache-be` pod, or a pod without the flush call), and 500 when the flush fails. What a flush empties, shared-state entries included, is in [docs/RESP-CACHE.md](docs/RESP-CACHE.md#flush-semantics).
 
-**`GET /debug/verification`** shows, per chain and configured provider, what it is failing (`scope`, `service`, `check`, `severity`, and `since`, the start `smartrouter_provider_verification_failed` publishes), whether it is in the pairing, and when each check it is failing is next retried (`retries`, one entry per check, earliest due first: `check`, `addon`, `extension`, or `wholePass` for a provider whose pass gave no verdicts to read, with `attempts`, `pendingSince` and `nextRetryAt`; a url that could not be dialed, or that a pass did not ask because it is held off after a rate limit, has the entry `check: connect`, and its retry dials that url alone), with the retry delays in force (MAG-3950). A test can shorten those with `--verification-retry-delay` and `--verification-retry-max-delay` instead of waiting 30s to 15m between retries.
+Provider capability verification runs independently of session epochs. Boot verifies
+once. With the defaults, each chain's first refresh starts 2–17 minutes later,
+spread across a full 15-minute interval even when every router starts together.
+Subsequent passes wait 15–17 minutes from completion. The interval is set by
+`--verifications-interval` (default `15m`) and the additional jitter by
+`--verifications-jitter` (default `2m`). The first refresh waits the smaller
+of those durations plus an offset inside the interval. Zero jitter disables
+all staggering and waits exactly the interval on every pass. Each router's random startup identifier and the chain key spread the checks even
+when replicas have identical hostnames and configuration. A slow
+pass never overlaps itself or triggers catch-up work.
+
+The synchronized epoch boundary rotates session objects without probing upstreams
+or resetting endpoint health. A completed full pass applies each verdict once;
+providers it genuinely failed keep their disabled URLs, and providers it verified
+can recover their health budget. The ordinary endpoint health prober and failing
+checks' existing retry/backoff schedules continue independently. A held-off URL keeps its health while a sibling is verified. A check that started
+before a URL was disabled cannot re-enable it. A recovered provider joins the
+epoch its chain is serving, even when a wall-clock boundary has just passed.
+An unchanged pairing keeps its session manager state. Context cancellation
+or a concurrent manual pairing reset discards the pass's verdicts.
+
+**`GET /debug/verification`** shows, per chain and configured provider, what it is failing (`scope`, `service`, `check`, `severity`, and `since`, the start `smartrouter_provider_verification_failed` publishes), whether it is in the pairing, and when each check it is failing is next retried (`retries`, one entry per check, earliest due first: `check`, `addon`, `extension`, or `wholePass` for a provider whose pass gave no verdicts to read, with `attempts`, `pendingSince` and `nextRetryAt`; a url that could not be dialed, or that a pass did not ask because it is held off after a rate limit, has the entry `check: connect`, and its retry dials that url alone), with the retry delays in force (MAG-3950). A test can shorten those with `--verification-retry-delay` and `--verification-retry-max-delay` instead of waiting 30s to 15m between retries. While a chain serves nothing, its entry also has `dark`, the cadence its providers out of the pairing are verified whole on (2s, doubling to 3m after each pass ends): `since` the chain went dark, the `passes` started since, `passInProgress`, and `nextPassAt` when none is (MAG-5728); `nextPassAt` can be past while each of those providers has its own retry in flight, and the pass starts once one ends. A dark pass counts as no attempt, so those providers' `nextRetryAt` does not move meanwhile, unless a rate limit kept the pass from answering, which pushes that provider's checks past the hold-off.
 
 ## Releases
 

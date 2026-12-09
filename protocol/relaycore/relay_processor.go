@@ -866,7 +866,7 @@ func (rp *RelayProcessor) handleResponse(response *RelayResponse) {
 		if recorder, ok := rp.chainIdAndApiInterfaceGetter.(NodeErrorRecorder); ok && !rp.GetUsedProviders().IsRouterHealthCheck() {
 			recorder.RecordNodeError(chainId, apiInterface, response.RelayResult.ProviderInfo.ProviderAddress, rp.RelayStateMachine.GetProtocolMessage())
 		}
-		utils.FormatInfo("Relay received a node error", utils.LogAttr("GUID", rp.guid), utils.LogAttr("Error", nodeError), utils.LogAttr("provider", response.RelayResult.ProviderInfo), utils.LogAttr("Request", rp.RelayStateMachine.GetProtocolMessage().GetApi().Name))
+		utils.FormatDebug("Relay received a node error", utils.LogAttr("GUID", rp.guid), utils.LogAttr("Error", nodeError), utils.LogAttr("provider", response.RelayResult.ProviderInfo), utils.LogAttr("Request", rp.RelayStateMachine.GetProtocolMessage().GetApi().Name))
 	}
 
 	// A client read the provider answered with a result. rpc_endpoint_total_relays_serviced counts
@@ -1235,7 +1235,7 @@ func selectQuorumWinner(guid uint64, countMap map[[32]byte]*resultCount, results
 		w.result = results[nilReplyIdx]
 		w.distinctGroups = len(nilReplyGroups)
 		// Note: w.hash is intentionally left zero — the nil/empty-reply consensus has no real response hash.
-		utils.FormatInfo("🔍 [Quorum] Nil replies reached quorum",
+		utils.FormatDebug("🔍 [Quorum] Nil replies reached quorum",
 			utils.LogAttr("GUID", guid),
 			utils.LogAttr("nilRepliesCount", nilReplies),
 			utils.LogAttr("requiredQuorumSize", crossValidationSize),
@@ -1289,7 +1289,7 @@ func (rp *RelayProcessor) responsesCrossValidation(results []common.RelayResult,
 	}
 
 	// Log quorum validation start
-	utils.FormatInfo("🔍 [Quorum Validation] Starting consensus check",
+	utils.FormatDebug("🔍 [Quorum Validation] Starting consensus check",
 		utils.LogAttr("GUID", rp.guid),
 		utils.LogAttr("totalResults", len(results)),
 		utils.LogAttr("requiredQuorumSize", crossValidationSize),
@@ -1362,7 +1362,7 @@ func (rp *RelayProcessor) responsesCrossValidation(results []common.RelayResult,
 	minGroups := rp.getMinGroups()
 	perGroup := rp.perGroupQuorum()
 
-	utils.FormatInfo("🔍 [Quorum] Response groups summary",
+	utils.FormatDebug("🔍 [Quorum] Response groups summary",
 		utils.LogAttr("GUID", rp.guid),
 		utils.LogAttr("uniqueResponseGroups", len(countMap)),
 		utils.LogAttr("nilReplies", nilReplies),
@@ -1418,7 +1418,7 @@ func (rp *RelayProcessor) responsesCrossValidation(results []common.RelayResult,
 	mostCommonResult.ResponseHash = winner.hash // ensure the returned consensus carries the winning hash
 
 	// Log successful quorum consensus
-	utils.FormatInfo("✅ [Quorum] CONSENSUS REACHED",
+	utils.FormatDebug("✅ [Quorum] CONSENSUS REACHED",
 		utils.LogAttr("GUID", rp.guid),
 		utils.LogAttr("consensusProvider", mostCommonResult.ProviderInfo.ProviderAddress),
 		utils.LogAttr("consensusHashHex", hex.EncodeToString(winner.hash[:8])),
@@ -1498,7 +1498,7 @@ func (rp *RelayProcessor) processCrossValidationResult(
 		result, failureReason, err := rp.responsesCrossValidation(successResults, requiredCrossValidationSize)
 		if err == nil {
 			// Successes formed a quorum
-			utils.FormatInfo("✅ [ProcessingResult] Quorum formed with success responses",
+			utils.FormatDebug("✅ [ProcessingResult] Quorum formed with success responses",
 				utils.LogAttr("GUID", rp.guid),
 				utils.LogAttr("successCount", successResultsCount),
 				utils.LogAttr("quorumCount", result.CrossValidation),
@@ -1509,28 +1509,33 @@ func (rp *RelayProcessor) processCrossValidationResult(
 		}
 		// Successful responses exist but did not form a quorum (either no agreement or insufficient group
 		// diversity). Carry the specific reason on the minimal result so the client header can expose it.
+		// The description is the router's sentence for a gRPC caller (common.WithRouterSentence); the
+		// reason is in the failure-reason header.
+		const noQuorum = "cross-validation failed: successful responses did not reach a diverse quorum"
 		return &common.RelayResult{StatusCode: http.StatusInternalServerError, CrossValidationFailureReason: failureReason},
-			utils.FormatError("cross-validation failed: successful responses did not reach a diverse quorum",
+			common.WithRouterSentence(noQuorum, utils.FormatError(noQuorum,
 				err,
 				utils.LogAttr("GUID", rp.guid),
 				utils.LogAttr("failureReason", failureReason),
 				utils.LogAttr("successCount", successResultsCount),
 				utils.LogAttr("agreementThreshold", requiredCrossValidationSize),
 				utils.LogAttr("nodeErrorCount", nodeErrorCount),
-			)
+			))
 	}
 
 	// Not enough successful responses
-	// Return a minimal result so headers can be attached
+	// Return a minimal result so headers can be attached. The description is the router's sentence
+	// for a gRPC caller (common.WithRouterSentence).
+	const tooFewResponses = "cross-validation failed: insufficient successful responses"
 	return &common.RelayResult{StatusCode: http.StatusInternalServerError, CrossValidationFailureReason: common.CrossValidationReasonInsufficientResponses},
-		utils.FormatError("cross-validation failed: insufficient successful responses",
+		common.WithRouterSentence(tooFewResponses, utils.FormatError(tooFewResponses,
 			nil,
 			utils.LogAttr("GUID", rp.guid),
 			utils.LogAttr("successCount", successResultsCount),
 			utils.LogAttr("agreementThreshold", requiredCrossValidationSize),
 			utils.LogAttr("nodeErrorCount", nodeErrorCount),
 			utils.LogAttr("maxParticipants", rp.getMaxParticipants()),
-		)
+		))
 }
 
 // processNonCrossValidationResult handles Stateful and Stateless modes, which share the same result
@@ -1649,7 +1654,7 @@ func (rp *RelayProcessor) buildFailureResult(protocolErrors []RelayError) (*comm
 			returnedResult = &replyErr.Response.RelayResult
 		}
 		// MAG-4218, MAG-4481: hand the listener the upstream's own answer (status + body, as is,
-		// a 429 included), or the leaf cause with a 502 (504 for a timeout) when no upstream
+		// a 429 included), or the kind of failure with a 502 (504 for a timeout) when no upstream
 		// answered.
 		//
 		// Copy before stamping: returnedResult aliases the STORED RelayResult (the assignment above
@@ -1676,11 +1681,18 @@ func (rp *RelayProcessor) buildFailureResult(protocolErrors []RelayError) (*comm
 		}
 	}
 
-	// Log with classified error code for metrics/observability
+	// One line per failed relay: the classified one when there is a classification, and the plain
+	// one otherwise. The returned error reads the same either way. Each attempt was counted by its
+	// sender, so a client's request is counted once more under source="request", apart from them;
+	// the router's own relays are not.
 	if bestRouterError != nil {
 		chainID, apiInterface := rp.chainIdAndApiInterfaceGetter.GetChainIdAndApiInterface()
-		common.LogCodedError("failed relay, insufficient results", processingError, bestRouterError,
-			chainID, common.ErrorOriginOf(rp.ctx, apiInterface), 0, "", utils.LogAttr("GUID", rp.guid))
+		if common.ErrorSourceOf(rp.ctx) == common.ErrorSourceClient {
+			common.EmitErrorMetric(bestRouterError, chainID, common.ErrorOrigin{APIInterface: apiInterface, Source: common.ErrorSourceRequest})
+		}
+		common.LogCodedErrorLine("failed relay, insufficient results", processingError, bestRouterError,
+			chainID, 0, "", utils.LogAttr("GUID", rp.guid))
+		return returnedResult, utils.FormatErrorSilent("failed relay, insufficient results", processingError, utils.LogAttr("GUID", rp.guid))
 	}
 
 	return returnedResult, utils.FormatError("failed relay, insufficient results", processingError, utils.LogAttr("GUID", rp.guid))

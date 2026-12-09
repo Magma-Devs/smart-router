@@ -228,7 +228,10 @@ type EndpointMonitor struct {
 	// onTrackerRequest counts upstream tracker requests. Deliberately NOT generation-gated
 	// the way observations are: a late request from a replaced tracker still reached the
 	// node, so dropping it would under-report real load.
-	onTrackerRequest func(endpointURL, kind string)
+	onTrackerRequest func(endpointURL, kind string, err error)
+	// onBlockFetch reports the outcome of each block-by-number fetch a tracker makes. Not
+	// generation-gated either: a replaced tracker's fetch still asked the node.
+	onBlockFetch func(endpointURL string, success bool)
 
 	// Context for managing goroutines (parent context for all trackers)
 	ctx    context.Context
@@ -304,9 +307,15 @@ type EndpointChainTrackerConfig struct {
 	OnGateError func(endpointURL, op string)
 
 	// OnTrackerRequest, if set, is invoked once per upstream request a tracker actually sends,
-	// with the endpoint URL and the request kind (metrics.TrackerRequestKind*). It backs the
-	// only metric that measures tracker REQUEST VOLUME — see RecordTrackerRequest.
-	OnTrackerRequest func(endpointURL, kind string)
+	// with the endpoint URL, the request kind (metrics.TrackerRequestKind*) and how the send
+	// ended (nil on success). It backs the metrics that measure tracker REQUEST VOLUME — see
+	// RecordTrackerRequest and RecordInternalOperation.
+	OnTrackerRequest func(endpointURL, kind string, err error)
+
+	// OnBlockFetch, if set, is invoked once per block-by-number fetch a tracker makes (fork
+	// detection's block hashes), with whether it got the block's hash. Backs
+	// rpc_endpoint_fetch_block_{success,fails}.
+	OnBlockFetch func(endpointURL string, success bool)
 }
 
 // NewEndpointMonitor creates a new manager for per-endpoint ChainTrackers.
@@ -381,6 +390,7 @@ func NewEndpointMonitor(ctx context.Context, config EndpointChainTrackerConfig) 
 		onGateSkip:         config.OnGateSkip,
 		onGateError:        config.OnGateError,
 		onTrackerRequest:   config.OnTrackerRequest,
+		onBlockFetch:       config.OnBlockFetch,
 		peerObservations:   config.PeerObservations,
 		podID:              LocalPodID(),
 		idleAfter:          idleAfter,
@@ -501,7 +511,7 @@ func (m *EndpointMonitor) GetOrCreateTracker(
 		m.trackerStates[endpointURL] = EndpointChainTrackerNotTrackedByDesign
 		delete(m.trackerLastErrors, endpointURL)
 		utils.FormatInfo("no ChainTracker for endpoint: its served collections declare no way to read the head",
-			utils.LogAttr("endpoint", endpointURL),
+			utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
 			utils.LogAttr("chainID", m.chainID),
 			utils.LogAttr("apiInterface", m.apiInterface),
 			utils.LogAttr("addons", sortedAddons(endpoint)),
@@ -547,8 +557,13 @@ func (m *EndpointMonitor) GetOrCreateTracker(
 	// Count every upstream request this tracker sends. Set only when a consumer is wired, so
 	// the transport pays nothing (a nil check) otherwise.
 	if m.onTrackerRequest != nil {
-		fetcher.onTrackerRequest = func(kind string) {
-			m.onTrackerRequest(endpointURL, kind)
+		fetcher.onTrackerRequest = func(kind string, err error) {
+			m.onTrackerRequest(endpointURL, kind, err)
+		}
+	}
+	if m.onBlockFetch != nil {
+		fetcher.onBlockFetch = func(success bool) {
+			m.onBlockFetch(endpointURL, success)
 		}
 	}
 
@@ -652,8 +667,8 @@ func (m *EndpointMonitor) GetOrCreateTracker(
 		m.obsMu.Lock()
 		delete(m.generations, endpointURL)
 		m.obsMu.Unlock()
-		return nil, utils.FormatError("failed to create ChainTracker for endpoint", err,
-			utils.LogAttr("endpoint", endpointURL),
+		return nil, utils.FormatError("failed to create ChainTracker for endpoint", metrics.NodeError(err, "", endpointURL),
+			utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
 			utils.LogAttr("chainID", m.chainID),
 		)
 	}
@@ -667,7 +682,7 @@ func (m *EndpointMonitor) GetOrCreateTracker(
 	if untracked {
 		delete(m.untracked, endpointURL)
 		utils.FormatInfo("created ChainTracker for a url that was held as not tracked: another provider on the same url serves a collection with a head",
-			utils.LogAttr("endpoint", endpointURL),
+			utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
 			utils.LogAttr("chainID", m.chainID),
 			utils.LogAttr("apiInterface", m.apiInterface),
 		)
@@ -677,8 +692,8 @@ func (m *EndpointMonitor) GetOrCreateTracker(
 	// until the endpoint recovers or this tracker is removed/stopped.
 	go m.startTrackerWithRetry(tracker, trackerCtx, endpointURL)
 
-	utils.FormatInfo("created ChainTracker for endpoint",
-		utils.LogAttr("endpoint", endpointURL),
+	utils.FormatDebug("created ChainTracker for endpoint",
+		utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
 		utils.LogAttr("chainID", m.chainID),
 		utils.LogAttr("avgBlockTime", m.averageBlockTime),
 	)
@@ -784,7 +799,7 @@ func (m *EndpointMonitor) startTrackerWithRetry(tracker chaintracker.IChainTrack
 		retryDelay := m.trackerStartRetryDelayAfter(attempt, err)
 		m.setTrackerState(endpointURL, EndpointChainTrackerRetryingStart, err)
 		attrs := []utils.Attribute{
-			utils.LogAttr("endpoint", endpointURL),
+			utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
 			utils.LogAttr("chainID", m.chainID),
 			utils.LogAttr("attempt", attempt+1),
 			utils.LogAttr("retryDelay", retryDelay),
@@ -793,9 +808,9 @@ func (m *EndpointMonitor) startTrackerWithRetry(tracker chaintracker.IChainTrack
 		// held for it (MAG-5134): the url's height is unknown, not the url down. It is logged once,
 		// on the first failed attempt; later ones are debug.
 		if attempt > 0 && errors.Is(err, routersession.ErrNoMethodDescriptor) {
-			utils.FormatDebug("ChainTracker startup failed; retrying", append(attrs, utils.LogAttr("error", err.Error()))...)
+			utils.FormatDebug("ChainTracker startup failed; retrying", append(attrs, utils.LogAttr("error", metrics.NodeError(err, "", endpointURL).Error()))...)
 		} else {
-			utils.FormatWarning("ChainTracker startup failed; retrying", err, attrs...)
+			utils.FormatWarning("ChainTracker startup failed; retrying", metrics.NodeError(err, "", endpointURL), attrs...)
 		}
 
 		timer := time.NewTimer(retryDelay)
@@ -1039,7 +1054,7 @@ func (m *EndpointMonitor) PollNow(ctx context.Context, endpointURL string) (obse
 	ran, pollErr := m.triggerPoll(ctx, endpointURL, false)
 	if errors.Is(pollErr, errNoTrackerForEndpoint) {
 		return EndpointObservation{}, false, utils.FormatError("poll-now: no ChainTracker for endpoint", nil,
-			utils.LogAttr("endpoint", endpointURL),
+			utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
 			utils.LogAttr("chainID", m.chainID),
 		)
 	}
@@ -1062,8 +1077,8 @@ func (m *EndpointMonitor) PollNow(ctx context.Context, endpointURL string) (obse
 			// tracker, the budget was too short for this upstream.
 			message = "poll-now: a poll is running but its result was not awaited; the record below predates it"
 		}
-		return observation, false, utils.FormatError(message, pollErr,
-			utils.LogAttr("endpoint", endpointURL),
+		return observation, false, utils.FormatError(message, metrics.NodeError(pollErr, "", endpointURL),
+			utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
 			utils.LogAttr("chainID", m.chainID),
 			utils.LogAttr("trackerState", string(state)),
 		)
@@ -1082,7 +1097,7 @@ func (m *EndpointMonitor) RemoveTracker(endpointURL string) {
 		delete(m.untracked, endpointURL)
 		delete(m.trackerStates, endpointURL)
 		utils.FormatInfo("forgot endpoint that had no ChainTracker by design",
-			utils.LogAttr("endpoint", endpointURL),
+			utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
 			utils.LogAttr("chainID", m.chainID),
 		)
 		return
@@ -1117,8 +1132,8 @@ func (m *EndpointMonitor) RemoveTracker(endpointURL string) {
 	// stale entry in the process-global map.
 	endpointtip.Default().Remove(m.tipKey(endpointURL))
 
-	utils.FormatInfo("stopped and removed ChainTracker for endpoint",
-		utils.LogAttr("endpoint", endpointURL),
+	utils.FormatDebug("stopped and removed ChainTracker for endpoint",
+		utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
 		utils.LogAttr("chainID", m.chainID),
 	)
 }

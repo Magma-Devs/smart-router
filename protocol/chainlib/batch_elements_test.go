@@ -1,0 +1,80 @@
+package chainlib
+
+import (
+	"encoding/json"
+	"net/http"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	specutils "github.com/magma-Devs/smart-router/utils/keeper"
+)
+
+// The parser records each request of a batch as it reads it: whether the spec makes it a write, the
+// add-on its method needs, and its id as the client wrote it, in the batch's order, a null member
+// included, so the router reads a request of the batch without parsing it again. A single request
+// records none, and the record is reachable through the protocol message the router relays.
+func TestBatchElements_TheParserRecordsEachRequestOfABatch(t *testing.T) {
+	parserFor := func(t *testing.T, chainID, apiInterface string) ChainParser {
+		t.Helper()
+		spec, err := specutils.GetSpecFromLocalDirs([]string{"../../specs/"}, chainID)
+		require.NoError(t, err)
+		parser, err := NewChainParser(apiInterface)
+		require.NoError(t, err)
+		parser.SetSpec(spec)
+		return parser
+	}
+	parse := func(t *testing.T, parser ChainParser, body string) ChainMessage {
+		t.Helper()
+		connectionType := http.MethodPost
+		if _, tendermint := parser.(*TendermintChainParser); tendermint {
+			connectionType = "" // the Tendermint listener's POST
+		}
+		message, err := parser.ParseMsg("", []byte(body), connectionType, nil, extensionslib.ExtensionInfo{})
+		require.NoError(t, err)
+		return message
+	}
+
+	t.Run("jsonrpc", func(t *testing.T) {
+		parser := parserFor(t, "ETH1", spectypes.APIInterfaceJsonRPC)
+		message := parse(t, parser, `[{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]},`+
+			`{"jsonrpc":"2.0","id":"w2","method":"eth_sendRawTransaction","params":["0x01"]},`+
+			`{"jsonrpc":"2.0","id":3,"method":"debug_traceTransaction","params":["0x5f2bb6b8d2d4fb3e2f69c2b6b0f4f5f2bb6b8d2d4fb3e2f69c2b6b0f4f5f2bb6"]},`+
+			`null,`+
+			`{"jsonrpc":"2.0","method":"eth_sendRawTransaction","params":["0x01"]},`+
+			`{"jsonrpc":"2.0","id":null,"method":"eth_chainId","params":[]},`+
+			`{"jsonrpc":"2.0","id":7,"method":"eth_noSuchMethod","params":[]}]`)
+		elements, ok := BatchElements(message)
+		require.True(t, ok)
+		require.Len(t, elements, 7, "one for each member, the null one included")
+		require.Equal(t, BatchElement{Write: false, AddOn: "", ID: json.RawMessage(`1`)}, elements[0])
+		require.Equal(t, BatchElement{Write: true, AddOn: "", ID: json.RawMessage(`"w2"`)}, elements[1], "the id as the client wrote it")
+		require.Equal(t, BatchElement{Write: false, AddOn: "debug", ID: json.RawMessage(`3`)}, elements[2])
+		require.False(t, elements[3].Write, "a null member is no write")
+		require.Nil(t, elements[3].ID, "a null member has no id")
+		require.True(t, elements[4].Write)
+		require.Nil(t, elements[4].ID, "a notification has no id")
+		require.Equal(t, json.RawMessage(`null`), elements[5].ID, "an id written null is an id")
+		require.Equal(t, BatchElement{Write: false, AddOn: "", ID: json.RawMessage(`7`)}, elements[6], "a method the spec does not declare is no write")
+
+		protocolMessage := NewProtocolMessage(message, nil, nil, "", "")
+		throughProtocolMessage, ok := BatchElements(protocolMessage)
+		require.True(t, ok)
+		require.Equal(t, elements, throughProtocolMessage)
+
+		_, ok = BatchElements(parse(t, parser, `{"jsonrpc":"2.0","id":2,"method":"eth_sendRawTransaction","params":["0x01"]}`))
+		require.False(t, ok, "a single request is no batch")
+		_, ok = BatchElements(parse(t, parser, `[{"jsonrpc":"2.0","id":2,"method":"eth_sendRawTransaction","params":["0x01"]}]`))
+		require.True(t, ok, "a batch of one is a batch")
+	})
+
+	t.Run("tendermintrpc", func(t *testing.T) {
+		parser := parserFor(t, "COSMOSHUB", spectypes.APIInterfaceTendermintRPC)
+		message := parse(t, parser, `[{"jsonrpc":"2.0","id":1,"method":"status","params":{}},{"jsonrpc":"2.0","id":2,"method":"broadcast_tx_sync","params":{"tx":"dHg="}}]`)
+		elements, ok := BatchElements(message)
+		require.True(t, ok)
+		require.Equal(t, []BatchElement{{Write: false, ID: json.RawMessage(`1`)}, {Write: true, ID: json.RawMessage(`2`)}}, elements)
+	})
+}
