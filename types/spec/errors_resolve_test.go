@@ -194,3 +194,63 @@ func TestMergeErrorsSections_InheritFalseStillFallsWithAFailingParent(t *testing
 	require.True(t, ok.Usable(), "while its parent passes, it stands")
 	require.Empty(t, ok.Rows)
 }
+
+// A chain opts in to reading its REST reads' 2xx answers as JSON only by writing plain_text, an empty
+// list included (DeclaresPlainText, MAG-5254). Decoding keeps "plain_text": [] apart from no key and
+// from null, and the merge keeps it on the chain and on every chain that imports it, through
+// ResolveErrors and DoExpandSpec alike.
+func TestErrorsSection_DeclaresPlainText_SurvivesDecodingAndTheMerge(t *testing.T) {
+	decode := func(t *testing.T, literal string) *ErrorsSection {
+		t.Helper()
+		var decoded ErrorsSection
+		require.NoError(t, json.Unmarshal([]byte(literal), &decoded))
+		return &decoded
+	}
+	empty := decode(t, `{"schema_version":1,"plain_text":[]}`)
+	require.True(t, empty.DeclaresPlainText(), "an empty list is declared")
+	require.NotNil(t, empty.PlainText)
+	require.False(t, decode(t, `{"schema_version":1}`).DeclaresPlainText(), "no key")
+	require.False(t, decode(t, `{"schema_version":1,"plain_text":null}`).DeclaresPlainText(), "null")
+	require.False(t, decode(t, `{"schema_version":2,"plain_text":[]}`).DeclaresPlainText(), "a section of another version is dropped whole")
+	require.False(t, RefusedErrorsSection().DeclaresPlainText())
+	var none *ErrorsSection
+	require.False(t, none.DeclaresPlainText())
+
+	catalog := map[string]Spec{
+		"OPTEDIN":  resolveSpec("OPTEDIN", nil, decode(t, `{"schema_version":1,"plain_text":[]}`)),
+		"IMPORTER": resolveSpec("IMPORTER", []string{"OPTEDIN"}, nil),
+		"OWNROWS":  resolveSpec("OWNROWS", []string{"OPTEDIN"}, section(resolveRow("own.row", "CHAIN_OWN_ROW", ErrorClassC2))),
+		"SILENT":   resolveSpec("SILENT", nil, section(resolveRow("silent.row", "CHAIN_SILENT_ROW", ErrorClassC2))),
+	}
+	for _, chain := range []string{"OPTEDIN", "IMPORTER", "OWNROWS"} {
+		resolved := ResolveErrors(catalog, chain)
+		require.True(t, resolved.DeclaresPlainText(), "%s: resolved", chain)
+		require.Empty(t, resolved.PlainText, "%s", chain)
+		require.True(t, expand(t, catalog, chain).Errors.DeclaresPlainText(), "%s: expanded", chain)
+	}
+	require.False(t, ResolveErrors(catalog, "SILENT").DeclaresPlainText())
+	require.False(t, expand(t, catalog, "SILENT").Errors.DeclaresPlainText())
+}
+
+// A child takes its imports' plain_text opt-in whatever "inherit" says (PRD §2.1, revision 15): a
+// child with "inherit": false drops its imports' rows only, and still reads its replies as they do
+// (MAG-5254). No child can undo the opt-in it takes. A chain whose imports declare nothing declares
+// plain_text only when its own section does.
+func TestErrorsSection_EveryImporterTakesTheImportsOptIn(t *testing.T) {
+	inherit := false
+	optedIn := &ErrorsSection{SchemaVersion: ErrorsSchemaVersion, PlainText: []string{}}
+	catalog := map[string]Spec{
+		"OPTEDIN":   resolveSpec("OPTEDIN", nil, optedIn),
+		"OPTEDOUT":  resolveSpec("OPTEDOUT", []string{"OPTEDIN"}, &ErrorsSection{SchemaVersion: ErrorsSchemaVersion, Inherit: &inherit}),
+		"OWNLIST":   resolveSpec("OWNLIST", []string{"OPTEDIN"}, &ErrorsSection{SchemaVersion: ErrorsSchemaVersion, Inherit: &inherit, PlainText: []string{}}),
+		"INHERITS":  resolveSpec("INHERITS", []string{"OPTEDIN"}, &ErrorsSection{SchemaVersion: ErrorsSchemaVersion}),
+		"NOSECTION": resolveSpec("NOSECTION", []string{"OPTEDIN"}, nil),
+		"PLAIN":     resolveSpec("PLAIN", nil, section(resolveRow("plain.row", "CHAIN_PLAIN_ROW", ErrorClassC2))),
+		"OPTSOWN":   resolveSpec("OPTSOWN", []string{"PLAIN"}, &ErrorsSection{SchemaVersion: ErrorsSchemaVersion, Inherit: &inherit, PlainText: []string{}}),
+		"PLAINKID":  resolveSpec("PLAINKID", []string{"PLAIN"}, &ErrorsSection{SchemaVersion: ErrorsSchemaVersion, Inherit: &inherit}),
+	}
+	for chain, want := range map[string]bool{"OPTEDOUT": true, "OWNLIST": true, "INHERITS": true, "NOSECTION": true, "OPTSOWN": true, "PLAINKID": false} {
+		require.Equal(t, want, ResolveErrors(catalog, chain).DeclaresPlainText(), "%s: resolved", chain)
+		require.Equal(t, want, expand(t, catalog, chain).Errors.DeclaresPlainText(), "%s: expanded", chain)
+	}
+}
