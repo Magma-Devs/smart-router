@@ -227,3 +227,25 @@ func TestRestoreCallerIDs_ANodesBatchTooLargeIsTheBatchShapeRulesC5(t *testing.T
 		})
 	}
 }
+
+// A node's 2xx answer to a one-element batch is read as the answer to its one request: the array's
+// one element, the node's own bytes; an empty array is the empty answer to a notification; anything
+// else comes back as it is. The reply is not copied: it may be megabytes.
+func TestAnswerOfOneElementBatch_TheArraysOneElementIsTheAnswer(t *testing.T) {
+	for _, tc := range []struct{ reply, want string }{
+		{` [ {"id":1,"result":"0x1"} ] `, `{"id":1,"result":"0x1"}`},
+		{`[{"a":[1,2],"id":"x"}]`, `{"a":[1,2],"id":"x"}`},
+		{`[]`, ``},
+		{` [ ] `, ``},
+		{`[{"id":1},{"id":2}]`, `[{"id":1},{"id":2}]`},
+		{`{"id":1,"result":"0x1"}`, `{"id":1,"result":"0x1"}`},
+		{`[1`, `[1`},
+		{``, ``},
+	} {
+		require.Equal(t, tc.want, string(answerOfOneElementBatch([]byte(tc.reply))), "reply %q", tc.reply)
+	}
+	reply := []byte(`[{"id":1,"result":"0x1"}]`)
+	answer := answerOfOneElementBatch(reply)
+	require.Equal(t, &reply[1], &answer[0], "the answer is the reply's own bytes, not a copy")
+	require.Zero(t, testing.AllocsPerRun(20, func() { _ = answerOfOneElementBatch(reply) }), "the reply is read without a copy")
+}

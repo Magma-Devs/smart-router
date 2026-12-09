@@ -237,21 +237,18 @@ func asOneElementBatch(body []byte) ([]byte, bool) {
 // reply, an array of two or more or one object, comes back as it is.
 func answerOfOneElementBatch(reply []byte) []byte {
 	trimmed, _ := trimmedJSON(reply)
-	if len(trimmed) == 0 || trimmed[0] != '[' {
+	if len(trimmed) < 2 || trimmed[0] != '[' || trimmed[len(trimmed)-1] != ']' || !json.Valid(trimmed) {
 		return reply
 	}
-	members := arrayMembers(gjson.ParseBytes(trimmed))
-	if len(members) == 0 && json.Valid(trimmed) {
+	// The count is read without copying the reply (gjson.GetBytes), which may be megabytes.
+	switch gjson.GetBytes(trimmed, "#").Int() {
+	case 0:
 		return trimmed[:0]
-	}
-	if len(members) != 1 {
+	case 1:
+		return bytes.TrimSpace(trimmed[1 : len(trimmed)-1])
+	default:
 		return reply
 	}
-	member := members[0]
-	if start := member.Index; start > 0 && start+len(member.Raw) <= len(trimmed) && string(trimmed[start:start+len(member.Raw)]) == member.Raw {
-		return trimmed[start : start+len(member.Raw)]
-	}
-	return []byte(member.Raw)
 }
 
 // holdsAmbiguousID reports whether parsed, a request or a batch, holds a request with an ambiguous id
