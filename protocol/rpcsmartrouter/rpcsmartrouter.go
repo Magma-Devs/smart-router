@@ -2644,11 +2644,12 @@ func expandInternalPaths(nodeUrls []common.NodeUrl, internalPaths []string, serv
 				continue
 			}
 			generated := nodeUrl
-			if strings.HasSuffix(nodeUrl.Url, internalPath) {
-				// The url already ENDS in this path — an operator who baked the
-				// version into the url instead of declaring `internal-path`
-				// (`https://vendor/rpc/v0_8`, no field). It is the endpoint for
-				// that path as it stands; appending would ask the vendor for
+			if common.NodeURLEndsInPath(nodeUrl.Url, internalPath) {
+				// The url's path already ENDS in this path — an operator who baked
+				// the version into the url instead of declaring `internal-path`
+				// (`https://vendor/rpc/v0_8`, no field), a key in its query or a
+				// trailing slash after it included (MAG-5259). It is the endpoint
+				// for that path as it stands; appending would ask the vendor for
 				// `/rpc/v0_8/rpc/v0_8`. On a spec with a root collection it also
 				// stays the root endpoint, added below, which is what that config
 				// serves today.
