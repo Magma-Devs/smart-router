@@ -188,7 +188,8 @@ func (rpcss *RPCSmartRouterServer) sendWriteBatchSplit(ctx context.Context, anal
 		if errors.Is(part.err, routersession.SelectedProviderNotConfiguredError) {
 			mergePartAnalytics(analytics, protocolMessage, reads.analytics, writes.analytics, false)
 			if part.result != nil && part.result.Reply != nil {
-				part.result.Reply.Metadata = splitWriteOutcomeHeaders(part.result.Reply.Metadata, split, statedWriteValues(split, writes.result), nil)
+				part.result.Reply.Metadata = withClientRequestType(splitWriteOutcomeHeaders(part.result.Reply.Metadata, split, statedWriteValues(split, writes.result), nil),
+					protocolMessage.GetApi().GetName())
 			}
 			return part.result, part.err
 		}
@@ -204,14 +205,16 @@ func (rpcss *RPCSmartRouterServer) sendWriteBatchSplit(ctx context.Context, anal
 		rpcss.smartRouterEndpointMetrics.RecordRouterEndToEndLatency(rpcss.listenEndpoint.ChainID, rpcss.listenEndpoint.ApiInterface,
 			protocolMessage.GetApi().GetName(), float64(time.Since(start).Milliseconds()))
 	}
-	return rpcss.writeBatchReply(ctx, split, reads, writes, err), err
+	return rpcss.writeBatchReply(ctx, protocolMessage.GetApi().GetName(), split, reads, writes, err), err
 }
 
 // writeBatchReply is the reply to a split batch: one object for each request with an id, under that
 // id, in the batch's order, each taken from its part's reply (partReplyObjects), and HTTP 200. Its
-// headers are the write's, then any of the reads' the write's do not carry. When a part failed, the
-// reply is carried as an upstream's answer is (ClientFacing), so the listener sends it as it is.
-func (rpcss *RPCSmartRouterServer) writeBatchReply(ctx context.Context, split *writeBatchSplit, reads, writes partOutcome, err error) *common.RelayResult {
+// headers are the write's, then any of the reads' the write's do not carry, with
+// Router-User-Request-Type naming the client's whole batch, apiName (withClientRequestType). When a
+// part failed, the reply is carried as an upstream's answer is (ClientFacing), so the listener sends
+// it as it is.
+func (rpcss *RPCSmartRouterServer) writeBatchReply(ctx context.Context, apiName string, split *writeBatchSplit, reads, writes partOutcome, err error) *common.RelayResult {
 	objects := make([][]byte, len(split.elements))
 	stated := statedWriteValues(split, writes.result)
 	routerReads := rpcss.fillPartObjects(ctx, objects, split, split.reads, reads, nil)
@@ -239,7 +242,7 @@ func (rpcss *RPCSmartRouterServer) writeBatchReply(ctx context.Context, split *w
 	reply := &common.RelayResult{
 		StatusCode: http.StatusOK,
 		Finalized:  true,
-		Reply:      &pairingtypes.RelayReply{Metadata: splitWriteOutcomeHeaders(mergedPartMetadata(writes.result, reads.result), split, stated, routerWrites)},
+		Reply:      &pairingtypes.RelayReply{Metadata: withClientRequestType(splitWriteOutcomeHeaders(mergedPartMetadata(writes.result, reads.result), split, stated, routerWrites), apiName)},
 	}
 	if err != nil {
 		reply.ClientFacing = &common.ClientFacingError{
@@ -251,6 +254,19 @@ func (rpcss *RPCSmartRouterServer) writeBatchReply(ctx context.Context, split *w
 	}
 	reply.Reply.Data = body
 	return reply
+}
+
+// withClientRequestType is metadata with Router-User-Request-Type set to apiName, the client's whole
+// request: a split batch's reply names the batch's methods, as the reply to any other batch does, not
+// those of the part whose headers it carries. metadata is a copy the caller owns.
+func withClientRequestType(metadata []pairingtypes.Metadata, apiName string) []pairingtypes.Metadata {
+	for i := range metadata {
+		if strings.EqualFold(metadata[i].Name, common.USER_REQUEST_TYPE) {
+			metadata[i].Value = apiName
+			return metadata
+		}
+	}
+	return append(metadata, pairingtypes.Metadata{Name: common.USER_REQUEST_TYPE, Value: apiName})
 }
 
 // mergedPartMetadata is the write part's reply headers, then each of the read part's that the write's

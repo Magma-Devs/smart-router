@@ -8,6 +8,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
@@ -130,4 +131,26 @@ func TestWriteBatchSplit_TheRequestIsOneLatencySample(t *testing.T) {
 		}
 	}
 	require.EqualValues(t, 1, samples, "one sample for the client's request")
+}
+
+// A split batch's reply names the client's whole batch in Router-User-Request-Type, its methods in
+// the batch's order, as the reply to any other batch does: not the write part's method, whose
+// headers the reply carries. So does the listener's refusal of a pin to a name the router does not
+// have (TestWriteBatchReply_APinToANameTheRouterDoesNotHaveIsTheListenersRefusal).
+func TestWriteBatchSplit_TheReplyNamesTheClientsWholeBatch(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	for _, b := range batchInterfaces {
+		t.Run(b.name, func(t *testing.T) {
+			requests := []batchRequest{{id: `"r"`}, {write: true, id: `"w"`}, {id: `"r2"`}}
+			upstreams := []*recordingUpstream{newRecordingUpstream(t, recordedAnswer), newRecordingUpstream(t, recordedAnswer)}
+			read := startFailedReplyRouter(t, writeIface(b.name+" batch", b.chainID, b.apiInterface, http.MethodPost, "/", b.body(requests)), upstreams[0].url, upstreams[1].url)()
+			require.Equal(t, http.StatusOK, read.status, read.body)
+			readMethod, writeMethod := gjson.Get(b.read(`1`), "method").String(), gjson.Get(b.write(`1`), "method").String()
+			require.Equal(t, readMethod+"&"+writeMethod+"&"+readMethod, read.header.Get(common.USER_REQUEST_TYPE))
+			require.Len(t, read.header.Values(common.USER_REQUEST_TYPE), 1)
+		})
+	}
 }
