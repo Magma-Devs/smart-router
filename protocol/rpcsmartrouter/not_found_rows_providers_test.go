@@ -2,15 +2,20 @@ package rpcsmartrouter
 
 import (
 	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 
+	"github.com/magma-Devs/smart-router/protocol/common"
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/rand"
 )
 
-// MAG-5279 end to end, through the real Solana JSON-RPC parser, sender, relay state machine, policy
-// and session manager, with three providers.
+// MAG-5279 end to end, through the real Solana and Bitcoin JSON-RPC parsers, sender, relay state
+// machine, policy and session manager, with three providers.
 
 const (
 	solanaGetBlock       = `{"jsonrpc":"2.0","id":7,"method":"getBlock","params":[397535724,{"encoding":"json","maxSupportedTransactionVersion":0}]}`
@@ -72,4 +77,56 @@ func TestNotFoundRow_SolanaLedgerJumpStillAsksEveryProvider(t *testing.T) {
 	_, _, _ = sendThroughRouter(t, server, "SOLANA", solanaGetBlock)
 
 	require.Equal(t, int64(3), hits.Load(), "every provider is asked")
+}
+
+// bitcoind's other -5, an RPC_INVALID_ADDRESS_OR_KEY no narrower Bitcoin row reads, is a not-found row
+// (CHAIN_BITCOIN_INVALID_ADDRESS_OR_KEY). bitcoind answers a JSON-RPC 1.0 request's error with HTTP 500
+// and a JSON-RPC 2.0 request's inside a 200, and the body's code decides whatever the status (rulebook
+// Part I section 1, "Which decides the class"). Either way one more provider is asked, then the
+// client, through the real listener, gets the node's reply with router-identified-node-error: true,
+// which the client contract puts "also on a forwarded not-found row". Before, the one inside a 500
+// went to every provider and reached the client with no node-error header.
+func TestNotFoundRow_BitcoindOtherMinus5IsOneInsideA500Too(t *testing.T) {
+	rand.InitRandomSeed()
+	const (
+		getBlockFilter10 = `{"jsonrpc":"1.0","id":"rf","method":"getblockfilter","params":["000000000000000000000000000000000000000000000000000000000000beef","nobasic"]}`
+		getBlockFilter20 = `{"jsonrpc":"2.0","id":"rf","method":"getblockfilter","params":["000000000000000000000000000000000000000000000000000000000000beef","nobasic"]}`
+		unknownFilter20  = `{"jsonrpc":"2.0","error":{"code":-5,"message":"Unknown filtertype"},"id":"rf"}`
+	)
+	for _, tc := range []struct {
+		name    string
+		request string
+		reply   upstreamReply
+	}{
+		{"JSON-RPC 1.0, inside a 500", getBlockFilter10, upstreamReply{http.StatusInternalServerError, bitcoindUnknownFilterType}},
+		{"JSON-RPC 2.0, inside a 200", getBlockFilter20, upstreamReply{http.StatusOK, unknownFilter20}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			benchAfter(t, 1) // one strike would disable an endpoint
+			hits := &atomic.Int64{}
+			upstream := func() string {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					hits.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(tc.reply.status)
+					_, _ = w.Write([]byte(tc.reply.body))
+				}))
+				t.Cleanup(server.Close)
+				return server.URL
+			}
+			send, _ := startFailedReplyRouterWithEndpoints(t, failedReplyInterface{
+				name: tc.name, chainID: "BTC", apiInterface: spectypes.APIInterfaceJsonRPC, parser: lavaSpecWriteParser("BTC", spectypes.APIInterfaceJsonRPC),
+				method: http.MethodPost, path: "/", body: tc.request, jsonRpcShape: true,
+			}, upstream(), upstream(), upstream())
+
+			read := send()
+
+			require.Equal(t, int64(2), hits.Load(), "one more provider is asked, not a third")
+			require.Equal(t, tc.reply.status, read.status, "the client gets the node's status")
+			require.Equal(t, int64(-5), gjson.Get(read.body, "error.code").Int(), "and its reply: %s", read.body)
+			require.Equal(t, "Unknown filtertype", gjson.Get(read.body, "error.message").String())
+			require.Equal(t, "true", read.nodeError, "a forwarded not-found row carries the node-error header")
+		})
+	}
+	require.True(t, common.IsNotFoundRow(common.RouterErrorChainBitcoinInvalidAddressOrKey))
 }

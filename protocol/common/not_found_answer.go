@@ -12,9 +12,9 @@ const bitcoinRPCInvalidAddressOrKey = -5
 // success. code is the reply's JSON-RPC error code and verdict the registry's classification of it.
 // The caller checks that the request is a single read: a write is a stateful broadcast with its own
 // rules, and a batch is read element by element. bitcoind answers a JSON-RPC 1.0 request's not-found
-// with HTTP 500, so this one is also read inside a 5xx (rpcsmartrouter's
-// notFoundAnswerInStatusError); every other not-found row is read inside a 2xx or a 4xx only
-// (IsNotFoundRow).
+// with HTTP 500, so it is read inside a 5xx too (rpcsmartrouter's notFoundAnswerInStatusError), as is
+// every not-found row whose JSON-RPC error a 5xx carries (IsNotFoundRow): a well-formed error is read
+// by its code whatever the status.
 //
 // Only bitcoind's -5 not-found rows are, on the Bitcoin family: "No such mempool or blockchain
 // transaction" and "Transaction not in mempool" (CHAIN_TX_NOT_FOUND), "Block not found" and "Block
