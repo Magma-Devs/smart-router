@@ -120,3 +120,64 @@ func TestWriteBatchSplit_ANodesObjectAnswersOnlyTheReadWhoseIDItCarries(t *testi
 		})
 	}
 }
+
+// A split batch's part of one read, answered by every provider under an id the router did not send,
+// reaches the client as the node's reply, its id untouched (Part IV §3.7: "If any provider replied,
+// the client gets that reply"), as the same reply to a read that is not split does. It is the
+// provider's fault (C5) in relay_end all the same. Before, the read got the router's
+// NO_PROVIDER_ANSWER object, "No provider answered this request.", though every provider answered.
+func TestWriteBatchSplit_APartOfOneReadAnsweredUnderAForeignIDGetsTheNodesReply(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	b := batchInterfaces[0]
+	const foreign = `{"jsonrpc":"2.0","id":999999,"result":"0xAAAA"}`
+	upstream := func() string {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			parsed := gjson.ParseBytes(body)
+			requests := []gjson.Result{parsed}
+			if parsed.IsArray() {
+				requests = parsed.Array()
+			}
+			w.Header().Set("Content-Type", "application/json")
+			var replies []string
+			for _, request := range requests {
+				if request.Get("method").String() == "eth_chainId" {
+					// The read, alone or as a one-element batch: one object under a foreign id.
+					_, _ = w.Write([]byte(foreign))
+					return
+				}
+				replies = append(replies, `{"jsonrpc":"2.0","id":`+request.Get("id").Raw+`,"result":`+recordedAnswer(request.Get("method").String())+`}`)
+			}
+			if parsed.IsArray() {
+				_, _ = w.Write([]byte("[" + strings.Join(replies, ",") + "]"))
+				return
+			}
+			_, _ = w.Write([]byte(replies[0]))
+		}))
+		t.Cleanup(server.Close)
+		return server.URL
+	}
+	relayEnds := captureRelayEnds(t)
+	requests := []batchRequest{{id: `"r"`}, {write: true, id: `"w"`}}
+	reply := startFailedReplyRouter(t, writeIface("jsonrpc batch", b.chainID, b.apiInterface, http.MethodPost, "/", b.body(requests)), upstream(), upstream())()
+	require.Equal(t, http.StatusOK, reply.status, reply.body)
+	objects := batchReplyObjects(t, reply)
+	require.Len(t, objects, 2, reply.body)
+	require.JSONEq(t, foreign, string(objects[0]), "the node's reply, its id untouched")
+	require.JSONEq(t, `{"jsonrpc":"2.0","id":"w","result":`+recordedAnswer("eth_sendRawTransaction")+`}`, string(objects[1]))
+
+	lines := relayEnds()
+	require.Len(t, lines, 1)
+	readAttempts := 0
+	for _, attempt := range gjson.Get(lines[0], "attempts").Array() {
+		if attempt.Get("part").String() != "read" {
+			continue
+		}
+		readAttempts++
+		require.Equal(t, "NODE_SERVER_ERROR", attempt.Get("error_code").String(), "the provider's fault (C5): %s", attempt.Raw)
+	}
+	require.Positive(t, readAttempts, lines[0])
+}

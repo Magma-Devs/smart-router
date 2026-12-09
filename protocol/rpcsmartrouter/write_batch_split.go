@@ -477,7 +477,11 @@ func partReplyStatus(outcome partOutcome) int {
 // request the caller sent under id null too: the node answered it under the router's id, and the
 // sender wrote the caller's null back, so an object under null answers a request with id null first
 // (answerByID). An object under an id no request of the part has, which the sender already failed as
-// the provider's (C5), answers none.
+// the provider's (C5), answers none, with one exception: a part of one read, which no other provider
+// answered, gets that object as it came, under its own id (Part IV §3.7: the node's reply reaches the
+// client, as it does for a read that is not split). It is not put under the read's id: it may be the
+// answer to another request. A write's object is never taken from it: a write whose copies all
+// answered so may have run (Part I R-L), and gets the router's unknown-outcome object.
 //
 // An object with no id, or a null one no request with id null is left to take, names no request:
 //
@@ -513,6 +517,7 @@ func partReplyObjects(body []byte, status int, elements []chainlib.BatchElement)
 	}
 	var unnamed []byte // the first JSON-RPC object with no id, or a null one no request took
 	unnamedIsError := false
+	var foreign []byte // the first JSON-RPC object under an id no request of the part has
 	for _, member := range candidates {
 		raw := []byte(member.Raw)
 		if !rpcInterfaceMessages.IsJsonrpcReply(raw) {
@@ -522,12 +527,22 @@ func partReplyObjects(body []byte, status int, elements []chainlib.BatchElement)
 		if found && answerByID(objects, elements, id, raw) {
 			continue
 		}
-		if (!found || id.Type == gjson.Null) && unnamed == nil {
+		switch {
+		case (!found || id.Type == gjson.Null) && unnamed == nil:
 			unnamed, unnamedIsError = raw, member.Get("error").IsObject()
+		case found && id.Type != gjson.Null && foreign == nil:
+			foreign = raw
 		}
 	}
 	if unnamed != nil && (len(elements) == 1 || unnamedIsError) {
 		fillUnanswered(objects, elements, unnamed)
+	}
+	if foreign != nil && len(elements) == 1 && objects[0] == nil && elements[0].ID != nil && !elements[0].Write {
+		// A part of one read answered under an id the router did not send: the node's reply, as it
+		// came, its id untouched (Part IV §3.7, "If any provider replied, the client gets that
+		// reply"), as the same reply to a read that is not split reaches its client. The sender
+		// already failed it as the provider's (C5), and no other provider answered.
+		objects[0] = foreign
 	}
 	return objects
 }
