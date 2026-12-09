@@ -1543,13 +1543,7 @@ func (rpcss *RPCSmartRouterServer) SendRelay(
 	guid, _ := utils.GetUniqueIdentifier(ctx)
 	tracing.RecordRelayAttributes(span, guid, chainId, apiInterface)
 	if tracing.IsTraceBodyEnabled() {
-		// Not parsed yet, so the interface decides: a GraphQL write's signed bytes never leave the
-		// router in a span either (MAG-5122).
-		traced := req
-		if apiInterface == spectypes.APIInterfaceGraphQL {
-			traced = rpcInterfaceMessages.RedactGraphQLSignedBytes(req)
-		}
-		tracing.RecordBody(span, tracing.AttrRelayRequestBody, []byte(traced))
+		tracing.RecordBody(span, tracing.AttrRelayRequestBody, []byte(traceableRequestBody(apiInterface, req, metadata)))
 	}
 
 	protocolMessage, err := rpcss.ParseRelay(ctx, url, req, connectionType, dappID, consumerIp, metadata)
@@ -2010,14 +2004,34 @@ func graphQLWriteCopyThrottled(message chainlib.ChainMessageForSend, statusCode 
 	return ok && graphQLMessage != nil && !graphQLMessage.HasWriteRows()
 }
 
+// traceableRequestBody is req as a span records it, metadata the request's headers. The request is
+// not parsed yet, so the interface decides: a GraphQL or REST write's signed bytes never leave the
+// router in a span, so any long base64 or hex run is taken out of those bodies (MAG-5122, MAG-5256),
+// a REST form's too, and a REST body that is neither JSON nor a form (Aptos's BCS, raw CBOR:
+// rpcInterfaceMessages.RESTBodyIsOpaque) is recorded as its length only.
+func traceableRequestBody(apiInterface, req string, metadata []pairingtypes.Metadata) string {
+	switch apiInterface {
+	case spectypes.APIInterfaceGraphQL:
+		return rpcInterfaceMessages.RedactGraphQLSignedBytes(req)
+	case spectypes.APIInterfaceRest:
+		if rpcInterfaceMessages.RESTBodyIsOpaque(rpcInterfaceMessages.RESTContentType(metadata), []byte(req)) {
+			return rpcInterfaceMessages.OpaqueBodyForLog(len(req))
+		}
+		return rpcInterfaceMessages.RedactRESTSignedBytes(req)
+	default:
+		return req
+	}
+}
+
 // writeCopyNotSent reports whether the router's own transport proves that no byte of a write copy
 // left it (Part I R-L "not sent"): its dialer failed before a connection opened. The name did not
 // resolve, the connection was refused, the network or the host was unreachable, or a proxy's dial
-// failed. Never a timeout, since a timed-out dial and a timed-out reply read the same, and never
-// reply text, since a node's body can say anything.
+// failed. Never a timeout, since a timed-out dial and a timed-out reply read the same, never reply
+// text, since a node's body can say anything, and never a dial after a redirect
+// (routersession.ErrFailedAfterRedirect): the server that sent the redirect had the write.
 func writeCopyNotSent(err error) bool {
 	var netErr net.Error
-	if err == nil || (errors.As(err, &netErr) && netErr.Timeout()) {
+	if err == nil || errors.Is(err, routersession.ErrFailedAfterRedirect) || (errors.As(err, &netErr) && netErr.Timeout()) {
 		return false
 	}
 	var opErr *net.OpError
@@ -2436,12 +2450,12 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 
 	// Both failure returns below ask the same question, and the answer cannot differ between them.
 	// Memoised so the results snapshot and its two locks are taken once.
-	// nil when the write's outcome is known, otherwise the error naming why it is not. REST's and
-	// GraphQL's: a JSON-RPC or Tendermint RPC write states its verdict itself (verdictOfWrite), and a
-	// reply that verdict leaves to the node goes back as it came, never as the unclear reply. Defense
-	// in depth: no reply the verdict forwards is one unclearWriteOutcomeFor finds unclear, since a
-	// status that may have reached the node is read by its status, so the guard changes no reply
-	// today; it keeps a future rule from putting REST's reply on such a write.
+	// nil when the write's outcome is known, otherwise the error naming why it is not. GraphQL's: a
+	// JSON-RPC, Tendermint RPC or REST write states its verdict itself (verdictOfWrite), and a reply
+	// that verdict leaves to the node goes back as it came, never as the unclear reply. Defense in
+	// depth: no reply the verdict forwards is one unclearWriteOutcomeFor finds unclear, since a status
+	// that may have reached the node is read by its status, so the guard changes no reply today; it
+	// keeps a future rule from putting the unclear reply on such a write.
 	var unknownWriteOnce sync.Once
 	var unknownWriteAnswer *unclearWriteError
 	unknownWrite := func() *unclearWriteError {
@@ -2453,14 +2467,14 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 		})
 		return unknownWriteAnswer
 	}
-	// A JSON-RPC or Tendermint RPC write states its verdict itself (MAG-5232, write_outcome.go), in
-	// place of unknownWrite, which stays REST's and GraphQL's.
+	// A JSON-RPC, Tendermint RPC or REST write states its verdict itself (MAG-5232, MAG-5256,
+	// write_outcome.go), in place of unknownWrite, which stays GraphQL's.
 	var writeVerdictOnce sync.Once
 	var writeVerdictAnswer writeVerdict
 	var hasWriteVerdict bool
 	verdictOfWrite := func() (writeVerdict, bool) {
 		writeVerdictOnce.Do(func() {
-			writeVerdictAnswer, hasWriteVerdict = writeVerdictFor(protocolMessage, relayProcessor, rpcss.directRelayChainScope())
+			writeVerdictAnswer, hasWriteVerdict = writeVerdictFor(protocolMessage, relayProcessor, rpcss.directRelayChainScope(), rpcss.listenEndpoint.ChainID)
 		})
 		return writeVerdictAnswer, hasWriteVerdict
 	}
@@ -2514,7 +2528,13 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 		// "Selected provider is not configured"), the one router reply to a write that is not HTTP 200
 		// (MAG-5232), and passes this reply's headers on; only this function knows the request is a
 		// write.
-		if (isGraphQLWrite(protocolMessage) || statesWriteOutcome(protocolMessage)) && errors.Is(err, routersession.SelectedProviderNotConfiguredError) {
+		//
+		// A REST write whose router-providers-block names every provider that could serve it is refused
+		// the same way (routersession.ProvidersBlockedByCallerError, scoped to the request's route): the
+		// REST listener answers that request with 400 and REQUEST_REFUSED (MAG-5255), and nothing was
+		// sent, so the reply says not_sent (MAG-5256).
+		if (isGraphQLWrite(protocolMessage) || statesWriteOutcome(protocolMessage)) && (errors.Is(err, routersession.SelectedProviderNotConfiguredError) ||
+			(isRESTWrite(protocolMessage) && errors.Is(err, routersession.ProvidersBlockedByCallerError))) {
 			refused, ok := refusedBeforeDispatch()
 			if !ok {
 				refused = &common.RelayResult{}
@@ -2535,8 +2555,9 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 		// say what was tried. unknownWrite is true only for a processor that dispatched, so the
 		// processor is never nil there.
 		//
-		// A JSON-RPC or Tendermint RPC write gets the router's reply that states its verdict: unknown
-		// when a copy it dispatched is still silent, not sent when none was dispatched (MAG-5232).
+		// A JSON-RPC, Tendermint RPC or REST write gets the router's reply that states its verdict:
+		// unknown when a copy it dispatched is still silent, not sent when none was dispatched
+		// (MAG-5232, MAG-5256).
 		if verdict, ok := verdictOfWrite(); ok {
 			dispatched := relayProcessor.GetUsedProviders().SessionsDispatched()
 			if dispatched == 0 {
@@ -2715,9 +2736,9 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 	// Safe to hoist: unclearWriteOutcomeFor returns nil unless this is a stateful relay with no
 	// successes, so a served write and every read are unaffected.
 	//
-	// A JSON-RPC or Tendermint RPC write states its verdict (MAG-5232): an unknown or not-sent write
-	// gets the router's reply, and a rejected one the node's best-ranked reply as it came, with
-	// Router-Write-Outcome and Router-Tx-Hash. An accepted EVM write has its verdict already
+	// A JSON-RPC, Tendermint RPC or REST write states its verdict (MAG-5232, MAG-5256): an unknown or
+	// not-sent write gets the router's reply, and a rejected one the node's best-ranked reply as it
+	// came, with Router-Write-Outcome and Router-Tx-Hash. An accepted EVM write has its verdict already
 	// (MAG-5242): accepted beats unknown, so a copy still silent beside it changes nothing.
 	if verdict, ok := verdictOfWrite(); ok && !evmWriteAccepted {
 		if verdict.outcome == writeOutcomeRejected {
