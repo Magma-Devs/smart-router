@@ -173,3 +173,45 @@ func TestWriteBatchSplit_AWriteNoObjectNamesGetsTheRowsVerdict(t *testing.T) {
 		}
 	}
 }
+
+// Each write of a split batch carries its own hash at its own place: in the router's element for it and
+// in Router-Tx-Hash, whatever order the writes come in. Every copy of the write part answers 503, so
+// each write gets the router's OUTCOME_UNKNOWN element, which names the hash to look up.
+func TestWriteBatchSplit_EachWritesHashIsAtItsOwnPlace(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	for _, tc := range []struct {
+		name   string
+		first  string // the raw transaction of the write at position 0; position 2 holds the other
+		hashes [2]string
+	}{
+		{"evmRawTx first", evmRawTx, [2]string{evmRawTxHash0, evmOtherRawTxHash}},
+		{"evmOtherRawTx first", evmOtherRawTx, [2]string{evmOtherRawTxHash, evmRawTxHash0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			second := evmOtherRawTx
+			if tc.first == evmOtherRawTx {
+				second = evmRawTx
+			}
+			body := "[" + sendRawTransactionRequest(`"w1"`, tc.first) + "," + chainIDRequest + "," + sendRawTransactionRequest(`"w2"`, second) + "]"
+			read := startFailedReplyRouter(t, writeIface("jsonrpc batch", "ETH1", "jsonrpc", http.MethodPost, "/", body),
+				writeVerdictUpstream(t, http.StatusServiceUnavailable, `upstream down`), writeVerdictUpstream(t, http.StatusServiceUnavailable, `upstream down`))()
+			require.Equal(t, http.StatusOK, read.status, read.body)
+			require.NotEqual(t, tc.hashes[0], tc.hashes[1], "two different transactions")
+			require.Equal(t, "unknown, -, unknown", read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+			require.Equal(t, tc.hashes[0]+", -, "+tc.hashes[1], read.header.Get(common.TX_HASH_HEADER_NAME))
+			objects := batchReplyObjects(t, read)
+			require.Len(t, objects, 3, read.body)
+			for i, position := range []int{0, 2} {
+				var write routerWriteReply
+				require.NoError(t, json.Unmarshal(objects[position], &write), string(objects[position]))
+				require.JSONEq(t, `"w`+strconv.Itoa(i+1)+`"`, string(write.ID))
+				require.Equal(t, chainlib.RouterReplyOutcomeUnknown.Code, write.Error.Code, string(objects[position]))
+				require.Equal(t, tc.hashes[i], write.Error.Data["tx_hash"], "write %d's own hash", i+1)
+				require.Contains(t, write.Error.Message, tc.hashes[i], "the sentence names the write's own hash")
+			}
+		})
+	}
+}
