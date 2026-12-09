@@ -18,7 +18,16 @@ import (
 // not-found reply the Cardano spec's row reads. polkadot-sdk is the Substrate node's, whose author RPC
 // answers a JSON-RPC submit, and substrate-api-sidecar is the REST service in front of it, which wraps
 // the same refusal in its own error body (MAG-4898): the rows the Polkadot Asset Hub spec reads.
+// stellar-horizon is Stellar's REST node software: the problem body it answers a refused POST
+// /transactions with, and the transaction's result code in it (MAG-6248). tezos-mirror is the tezos
+// organisation's GitHub copy of Octez, which is developed on GitLab: the injection refusal the Tezos
+// spec's row reads (MAG-6249). The mirror's tags are not Octez releases (v2222.2), yet any ref with
+// a version number passes the check below, so a Tezos source must cite a commit, the one GitLab tags
+// octez-vX.Y: its reviewer checks that. cardano-ledger holds Cardano's ledger rules: the Conway
+// MEMPOOL rule's refusal of a transaction whose inputs are all spent, which the Cardano spec's write
+// row reads in cardano-submit-api's error (MAG-6250).
 var SourceOrigins = []string{
+	"github.com/IntersectMBO/cardano-ledger",
 	"github.com/XRPLF/rippled",
 	"github.com/anza-xyz/agave",
 	"github.com/bitcoin/bitcoin",
@@ -29,6 +38,8 @@ var SourceOrigins = []string{
 	"github.com/paritytech/polkadot-sdk",
 	"github.com/paritytech/substrate-api-sidecar",
 	"github.com/starkware-libs/starknet-specs",
+	"github.com/stellar/stellar-horizon",
+	"github.com/tezos/tezos-mirror",
 }
 
 var (
