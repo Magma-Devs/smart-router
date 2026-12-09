@@ -88,8 +88,8 @@ func heldReadFault(chainMessage chainlib.ChainMessage, result *common.RelayResul
 
 // restReadRedirectNotFollowed reports whether err ends a REST read's attempt on a redirect the sender
 // did not follow (routersession.ErrRedirectNotFollowed, MAG-5254): a read fault the holder holds. A
-// write's or a broadcast's redirect is not held: the node received the transaction, so the copy may
-// have run (unclearWriteOutcomeFor) and the strike counts at once.
+// write's or a broadcast's redirect is not held: its strike counts at once, as every other write
+// failure's does (MAG-6236). A write's copy may also have run (unclearWriteOutcomeFor).
 func restReadRedirectNotFollowed(chainMessage chainlib.ChainMessage, err error) bool {
 	if chainMessage == nil || !errors.Is(err, routersession.ErrRedirectNotFollowed) {
 		return false

@@ -324,6 +324,7 @@ func TestUnclearWriteOutcomeFor_ReasonFollowsTheFailure(t *testing.T) {
 		noNodeResponded = "timeout reached before any node responded"
 		notEveryNode    = "timeout reached before every node responded"
 		answerLost      = "a node's answer was lost after the transaction was sent"
+		mayHaveRun      = "a node's answer does not show whether the transaction ran"
 		noAnswer        = "a request to a node ended without an answer"
 	)
 	dialTimeout := &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}
@@ -331,6 +332,8 @@ func TestUnclearWriteOutcomeFor_ReasonFollowsTheFailure(t *testing.T) {
 	unclassified := errors.New("zork")
 	// A server's HTTP/2 slow-down, as the JSON-RPC sender wraps it (MAG-5487).
 	calmReset := classifyAndWrap(errors.New(`Post "https://node.example/": stream error: stream ID 3; ENHANCE_YOUR_CALM; received from peer`), common.ChainFamilyEVM, common.TransportJsonRPC)
+	// A REST write's copy that met a redirect the sender did not follow (MAG-6236), as it wraps it.
+	redirected := common.NewRouterErrorWrapping(common.RouterErrorNodeURLRefused, &routersession.RedirectNotFollowedError{StatusCode: http.StatusFound})
 	calmGoAway := classifyAndWrap(errors.New(`Post "https://node.example/": http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=ENHANCE_YOUR_CALM, debug=""`), common.ChainFamilyEVM, common.TransportJsonRPC)
 	type failure struct {
 		err  error
@@ -365,6 +368,19 @@ func TestUnclearWriteOutcomeFor_ReasonFollowsTheFailure(t *testing.T) {
 			failures:   []failure{{unclassified, common.RouterErrorUnknown}, {reset, common.RouterErrorConnectionReset}},
 			wantReason: answerLost,
 		},
+		// A REST write's 302 the router did not follow: the node received the write and answered
+		// with a redirect, which does not say whether it ran it (MAG-6236).
+		{name: "a REST write's redirect not followed", failures: []failure{{redirected, common.RouterErrorNodeURLRefused}}, wantReason: mayHaveRun},
+		{
+			name:       "a redirect not followed beside a reset: the lost answer wins",
+			failures:   []failure{{redirected, common.RouterErrorNodeURLRefused}, {reset, common.RouterErrorConnectionReset}},
+			wantReason: answerLost,
+		},
+		{
+			name:       "a redirect not followed beside an unclassified error: may have run wins",
+			failures:   []failure{{redirected, common.RouterErrorNodeURLRefused}, {unclassified, common.RouterErrorUnknown}},
+			wantReason: mayHaveRun,
+		},
 		// A rate limit, but the server had taken the stream: the copies may have run (MAG-5487).
 		{
 			name:       "every copy reset or GOAWAY'd with ENHANCE_YOUR_CALM",
@@ -397,6 +413,25 @@ func TestUnclearWriteOutcomeFor_ReasonFollowsTheFailure(t *testing.T) {
 			unclear := unclearWriteOutcomeFor(msg, processor)
 			require.NotNil(t, unclear, "every row is a write whose outcome is unknown")
 			assert.Equal(t, unclearWritePrefix+tc.wantReason+unclearWriteSuffix, unclear.Error())
+		})
+	}
+}
+
+// TestUnclearWriteOutcomeFor_A307Or308NotFollowedSettlesTheCopy pins the exception to MAG-6236: a
+// server that answers 307 or 308 did not take the request, the reason a write follows one to its own
+// site (routersession.RedirectsSameSiteResend). Off the url's site it is not followed, and the copy
+// reached no node that took it, so it leaves the outcome closed: the write is no answer, not unclear.
+func TestUnclearWriteOutcomeFor_A307Or308NotFollowedSettlesTheCopy(t *testing.T) {
+	for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			msg := writeMessage(common.CONSISTENCY_SELECT_ALL_PROVIDERS)
+			processor := newWriteOutcomeProcessor(t, msg, 2)
+			for _, provider := range []string{"provider@a", "provider@b"} {
+				relaycoretest.SendProtocolError(processor, provider, 0,
+					common.NewRouterErrorWrapping(common.RouterErrorNodeURLRefused, &routersession.RedirectNotFollowedError{StatusCode: status}))
+			}
+			drain(t, processor)
+			require.Nil(t, unclearWriteOutcomeFor(msg, processor), "a %d not followed is no answer: the server did not take the write", status)
 		})
 	}
 }

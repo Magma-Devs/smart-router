@@ -1019,10 +1019,10 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	// to or its body, reaches the client: when every provider answers so, the client gets the
 	// router's own 502 sentence. The fault is the url's (NODE_URL_REFUSED), and a read fault counts
 	// against a provider only once another provider answered the same request (readFaultHolder). A
-	// write's or a broadcast's copy that ends so may have run: the node received it, so the write's
-	// outcome reads the copy as "may have run" (unclearWriteOutcomeFor) and its strike counts at once.
+	// write's or a broadcast's strike counts at once, and a write's copy that ends on any status but a
+	// 307 or 308 may have run (RedirectNotFollowedError.MayHaveRun, unclearWriteOutcomeFor).
 	if routersession.RedirectOrInformational(response.StatusCode) {
-		return nil, common.NewRouterErrorWrapping(common.RouterErrorNodeURLRefused, routersession.ErrRedirectNotFollowed)
+		return nil, common.NewRouterErrorWrapping(common.RouterErrorNodeURLRefused, &routersession.RedirectNotFollowedError{StatusCode: response.StatusCode})
 	}
 
 	// Transport-level malformed detection for REST 2xx responses. Unlike

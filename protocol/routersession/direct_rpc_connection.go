@@ -341,9 +341,29 @@ const (
 )
 
 // ErrRedirectNotFollowed is the cause of an attempt the REST sender ends on a redirect its policy
-// did not follow (MAG-5254): the request got no answer. Its text is the sentence of the router's own
-// 502 and names no provider and nothing the redirect pointed to.
+// did not follow (MAG-5254): the request got no answer to serve. Its text is the sentence of the
+// router's own 502 and names no provider and nothing the redirect pointed to. The relay sender wraps
+// it in a RedirectNotFollowedError, which carries the status.
 var ErrRedirectNotFollowed = errors.New("the url answered with a redirect, which the router does not follow")
+
+// RedirectNotFollowedError is ErrRedirectNotFollowed with the status the url answered (errors.Is
+// matches ErrRedirectNotFollowed). A write's copy reads the status (MayHaveRun).
+type RedirectNotFollowedError struct {
+	StatusCode int
+}
+
+func (e *RedirectNotFollowedError) Error() string { return ErrRedirectNotFollowed.Error() }
+
+func (e *RedirectNotFollowedError) Unwrap() error { return ErrRedirectNotFollowed }
+
+// MayHaveRun reports whether a write's copy that ended on this status may have run (MAG-6236). A 307
+// or 308 says the server did not take the request, which is why a write follows one to its own site
+// (RedirectsSameSiteResend): such a copy reached no node that took it, wherever the redirect pointed.
+// Any other status leaves it open: a 303 answering a POST is how a server points to the result of a
+// request it handled.
+func (e *RedirectNotFollowedError) MayHaveRun() bool {
+	return e.StatusCode != http.StatusTemporaryRedirect && e.StatusCode != http.StatusPermanentRedirect
+}
 
 // RESTRedirects is the RedirectPolicy of a REST request, by whether it is a read (RestMessage.IsRead):
 // RedirectsSameSite for a read, RedirectsSameSiteResend for a write or a broadcast. The relay sender
