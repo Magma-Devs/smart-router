@@ -9,6 +9,8 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
+	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/rand"
 )
@@ -82,6 +84,33 @@ func TestCustomerOutcome_REST(t *testing.T) {
 			counters.requireCountedOnce(t, tc.want)
 		})
 	}
+}
+
+// A router-providers-block that names every provider is the caller's own request refused on REST, which
+// answers it 400 REQUEST_REFUSED, so it counts router:REQUEST_REFUSED, outside the rate. The other
+// interfaces still answer it as a router with no provider, router:NO_PROVIDERS: the counter follows the
+// reply the client got.
+func TestCustomerOutcome_AProvidersBlockOfEveryProviderCountsTheReplyTheClientGot(t *testing.T) {
+	rand.InitRandomSeed()
+	blockBoth := []pairingtypes.Metadata{{Name: common.BLOCK_PROVIDERS_ADDRESSES_HEADER_NAME, Value: "node-a,node-b"}}
+	t.Run("REST refuses it", func(t *testing.T) {
+		counters := newOutcomeCounters(t)
+		server := counters.on(newRelayEndServer(t, "COSMOSHUB", spectypes.APIInterfaceRest, relayEndSpecParser(t, "COSMOSHUB", spectypes.APIInterfaceRest),
+			relayEndNode{"node-a", relayEndReply(http.StatusOK, `{"ok":true}`, 0)},
+			relayEndNode{"node-b", relayEndReply(http.StatusOK, `{"ok":true}`, 0)}))
+		_, _, err := counters.sendCounted(t, server, outcomeCosmosBalance, "", http.MethodGet, outcomeEthWaitShort, blockBoth...)
+		require.ErrorIs(t, err, routersession.ProvidersBlockedByCallerError)
+		counters.requireCountedOnce(t, counted{outcome: "router:REQUEST_REFUSED", notFound: "false"})
+	})
+	t.Run("JSON-RPC answers it as no providers", func(t *testing.T) {
+		counters := newOutcomeCounters(t)
+		server := counters.on(newRelayEndServer(t, "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t),
+			relayEndNode{"node-a", relayEndReply(http.StatusOK, relayEndBalance, 0)},
+			relayEndNode{"node-b", relayEndReply(http.StatusOK, relayEndBalance, 0)}))
+		_, _, err := counters.sendCounted(t, server, "", relayEndRead, http.MethodPost, outcomeEthWaitShort, blockBoth...)
+		require.ErrorIs(t, err, routersession.ProvidersBlockedByCallerError)
+		counters.requireCountedOnce(t, counted{outcome: "router:NO_PROVIDERS", notFound: "false"})
+	})
 }
 
 // An unlisted api a request names by URL is counted under method="Default-REDACTED", as relay_end

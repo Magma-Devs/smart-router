@@ -199,6 +199,13 @@ func outcomeOfFailedRelay(in relayEndInput, end *relayEnd) customerOutcome {
 	if refusedForTheRequest(in.err) || refusedForTheRequest(in.cause) {
 		return outcomeRefused
 	}
+	// REST answers a router-providers-block that excludes every provider as the caller's request
+	// refused, 400 REQUEST_REFUSED (MAG-5255's REST replies); the other interfaces still answer it as a
+	// router with no provider, counted below. The counter follows the reply the client got.
+	if end.apiInterface == spectypes.APIInterfaceRest &&
+		(errors.Is(in.err, routersession.ProvidersBlockedByCallerError) || errors.Is(in.cause, routersession.ProvidersBlockedByCallerError)) {
+		return outcomeRefused
+	}
 	err := in.err
 	// Only the codes the error names itself are read here; NO_PROVIDER_ANSWER, its fallback, is
 	// decided below from what the upstreams answered.

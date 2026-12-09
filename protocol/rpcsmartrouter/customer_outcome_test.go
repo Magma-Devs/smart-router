@@ -105,13 +105,13 @@ func (c *outcomeCounters) requireCountedOnce(t *testing.T, want counted) {
 
 // sendCounted sends body through server as an HTTP listener does and counts it on c as the listener
 // does. It returns the request's analytics.
-func (c *outcomeCounters) sendCounted(t *testing.T, server *RPCSmartRouterServer, url, body, connectionType string, timeout time.Duration) (*metrics.RelayMetrics, *common.RelayResult, error) {
+func (c *outcomeCounters) sendCounted(t *testing.T, server *RPCSmartRouterServer, url, body, connectionType string, timeout time.Duration, metadata ...pairingtypes.Metadata) (*metrics.RelayMetrics, *common.RelayResult, error) {
 	t.Helper()
 	chainID, apiInterface := server.GetChainIdAndApiInterface()
 	analytics := metrics.NewRelayAnalytics("acme", chainID, apiInterface)
 	ctx, cancel := context.WithTimeout(utils.WithUniqueIdentifier(context.Background(), utils.GenerateUniqueIdentifier()), timeout)
 	defer cancel()
-	result, err := server.SendRelay(ctx, url, body, connectionType, "acme", "", analytics, nil)
+	result, err := server.SendRelay(ctx, url, body, connectionType, "acme", "", analytics, metadata)
 	c.logs.AddMetricForHttp(analytics, err, nil)
 	return analytics, result, err
 }
