@@ -1,46 +1,128 @@
 package chainlib
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
 
 	"github.com/gofiber/fiber/v2"
 
+	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	types "github.com/magma-Devs/smart-router/types/spec"
 )
 
 // ErrSubscriptionOverHTTP is why a JSON-RPC or Tendermint RPC request for a subscription method sent
-// over HTTP is refused before any provider is asked (MAG-5279; rulebook Part IV check J9): a
-// subscription lives on a connection, and an HTTP request has none to deliver its notifications on.
-// The WebSocket listener serves the same methods as today.
+// over HTTP is refused before any provider is asked (MAG-5279; rulebook Part I R-C, Part IV check
+// J9): a subscription lives on a connection, and an HTTP request has none to deliver its
+// notifications on. The WebSocket listener serves the same methods as today.
 var ErrSubscriptionOverHTTP = errors.New("a subscription method over HTTP is refused: subscriptions are served over WebSocket")
 
-// subscriptionOverHTTPSentence is the one sentence the refusal carries.
-const subscriptionOverHTTPSentence = "Subscriptions are served over WebSocket only: open a WebSocket connection to subscribe or unsubscribe."
+// ErrSubscriptionInBatchOverHTTP is ErrSubscriptionOverHTTP for a batch that holds a subscription
+// method: the whole batch is refused, and nothing in it is sent.
+var ErrSubscriptionInBatchOverHTTP = fmt.Errorf("%w: the batch holds one, and nothing in it is sent", ErrSubscriptionOverHTTP)
+
+// ErrSubscriptionInWriteBatchOverHTTP is ErrSubscriptionInBatchOverHTTP for a batch that also holds a
+// write, which is not sent either.
+var ErrSubscriptionInWriteBatchOverHTTP = fmt.Errorf("%w, its write included", ErrSubscriptionInBatchOverHTTP)
+
+// SubscriptionOverHTTPStatus is the HTTP status of the router's refusal of a subscription method over
+// HTTP: a refused request is 400 REQUEST_REFUSED (rulebook Part I R-C).
+const SubscriptionOverHTTPStatus = http.StatusBadRequest
+
+// The one sentence each refusal carries.
+const (
+	subscriptionOverHTTPSentence     = "Subscriptions are served over WebSocket only: open a WebSocket connection to subscribe or unsubscribe."
+	subscriptionInBatchSentence      = "This batch holds a subscription method: subscriptions are served over WebSocket only - nothing in this batch was sent."
+	subscriptionInWriteBatchSentence = "This batch holds a subscription method: subscriptions are served over WebSocket only - nothing in this batch was sent, this transaction included."
+)
 
 // IsSubscriptionMethod reports whether chainMessage is one of the spec's subscription methods: its
 // parse directive carries the SUBSCRIBE, UNSUBSCRIBE or UNSUBSCRIBE_ALL tag (eth_subscribe and
 // eth_unsubscribe, Tendermint's subscribe, unsubscribe and unsubscribe_all). The tag is the spec's
-// only way to declare a subscription (IsGrpcSubscription).
+// only way to declare a subscription (IsGrpcSubscription). A batch is read request by request
+// (SubscriptionOverHTTPRefusal): its own api, its methods' names joined, has no parse directive.
 func IsSubscriptionMethod(chainMessage ChainMessageForSend) bool {
 	if chainMessage == nil {
 		return false
 	}
-	for _, tag := range []types.FUNCTION_TAG{types.FUNCTION_TAG_SUBSCRIBE, types.FUNCTION_TAG_UNSUBSCRIBE, types.FUNCTION_TAG_UNSUBSCRIBE_ALL} {
-		if IsFunctionTagOfType(chainMessage, tag) {
-			return true
-		}
+	return isSubscriptionDirective(chainMessage.GetParseDirective())
+}
+
+// isSubscriptionDirective reports whether parseDirective tags a subscription method.
+func isSubscriptionDirective(parseDirective *types.ParseDirective) bool {
+	if parseDirective == nil {
+		return false
+	}
+	switch parseDirective.FunctionTag {
+	case types.FUNCTION_TAG_SUBSCRIBE, types.FUNCTION_TAG_UNSUBSCRIBE, types.FUNCTION_TAG_UNSUBSCRIBE_ALL:
+		return true
 	}
 	return false
 }
 
+// SubscriptionOverHTTPRefusal is why chainMessage, a JSON-RPC or Tendermint RPC request an HTTP
+// listener received, is refused as a subscription over HTTP: ErrSubscriptionOverHTTP for a
+// subscription method, ErrSubscriptionInBatchOverHTTP for a batch holding one wherever it sits,
+// ErrSubscriptionInWriteBatchOverHTTP when that batch holds a write too. nil for any other request.
+// A batch is read from its requests as the parser recorded them (BatchElements).
+func SubscriptionOverHTTPRefusal(chainMessage ChainMessageForSend) error {
+	if chainMessage == nil {
+		return nil
+	}
+	elements, isBatch := BatchElements(chainMessage)
+	if !isBatch {
+		if IsSubscriptionMethod(chainMessage) {
+			return ErrSubscriptionOverHTTP
+		}
+		return nil
+	}
+	subscription, write := false, false
+	for _, element := range elements {
+		subscription = subscription || element.Subscription
+		write = write || element.Write
+	}
+	switch {
+	case !subscription:
+		return nil
+	case write:
+		return ErrSubscriptionInWriteBatchOverHTTP
+	default:
+		return ErrSubscriptionInBatchOverHTTP
+	}
+}
+
 // subscriptionOverHTTPReply is the router's reply to a subscription method sent over HTTP
-// (ErrSubscriptionOverHTTP): HTTP 400 and a JSON-RPC error object with REQUEST_REFUSED, the
-// caller's id (-1 for a Tendermint GET, which has no id), one sentence, and the request's guid in
-// error.data and in Router-Guid. ok is false for any other error.
+// (ErrSubscriptionOverHTTP): HTTP 400 and a JSON-RPC error object with REQUEST_REFUSED, one sentence,
+// and the request's guid in error.data and in Router-Guid. A single request's object carries the
+// caller's id (-1 for a Tendermint GET, which has no id). A batch holding one gets one object, not an
+// array, under id null, with data.write_outcome: not_sent when the batch holds a write (rulebook Part
+// I R-C, "A refused batch gets one JSON-RPC error object (not an array), id: null"). ok is false for
+// any other error.
 func subscriptionOverHTTPReply(err error, guid string, requestBody []byte) (failedRelayReply, bool) {
 	if !errors.Is(err, ErrSubscriptionOverHTTP) {
 		return failedRelayReply{}, false
 	}
-	body := ConvertToJsonRpcRouterError(requestBody, RouterReplyRequestRefused, subscriptionOverHTTPSentence, map[string]string{"guid": guid})
-	return failedRelayReply{status: fiber.StatusBadRequest, body: body, guid: guid}, true
+	fields := map[string]string{"guid": guid}
+	var body []byte
+	switch {
+	case errors.Is(err, ErrSubscriptionInBatchOverHTTP) || isBatchBody(requestBody):
+		message := subscriptionInBatchSentence
+		if errors.Is(err, ErrSubscriptionInWriteBatchOverHTTP) {
+			message = subscriptionInWriteBatchSentence
+			fields["write_outcome"] = "not_sent"
+		}
+		element := RouterReplyElement{Code: RouterReplyRequestRefused, Message: message, Fields: fields}
+		body = marshalOr(fiber.Map{"jsonrpc": "2.0", "id": json.RawMessage("null"), "error": element.errorObject()}, routerReplyMarshalFailed)
+	default:
+		body = ConvertToJsonRpcRouterError(requestBody, RouterReplyRequestRefused, subscriptionOverHTTPSentence, fields)
+	}
+	return failedRelayReply{status: SubscriptionOverHTTPStatus, body: body, guid: guid}, true
+}
+
+// isBatchBody reports whether requestBody opens a JSON array, a batch.
+func isBatchBody(requestBody []byte) bool {
+	trimmed := bytes.TrimSpace(rpcInterfaceMessages.TrimUTF8BOM(requestBody))
+	return len(trimmed) > 0 && trimmed[0] == '['
 }

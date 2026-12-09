@@ -87,7 +87,14 @@ func TestSubscriptionOverHTTP_IsRefusedBeforeAnyProvider(t *testing.T) {
 		{"Tendermint unsubscribe_all over POST", "COSMOSHUB", spectypes.APIInterfaceTendermintRPC, "", `{"jsonrpc":"2.0","id":1,"method":"unsubscribe_all","params":{}}`, "", true},
 		{"Tendermint subscribe as a URI GET", "COSMOSHUB", spectypes.APIInterfaceTendermintRPC, "subscribe?query=%22tm.event%3D%27NewBlock%27%22", "", "", true},
 
+		{"a JSON-RPC batch holding eth_subscribe", "ETH1", spectypes.APIInterfaceJsonRPC, "", `[{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]},{"jsonrpc":"2.0","id":2,"method":"eth_subscribe","params":["newHeads"]}]`, http.MethodPost, true},
+		{"a JSON-RPC batch whose first request is eth_unsubscribe", "ETH1", spectypes.APIInterfaceJsonRPC, "", `[{"jsonrpc":"2.0","id":1,"method":"eth_unsubscribe","params":["0x1"]},{"jsonrpc":"2.0","id":2,"method":"eth_blockNumber","params":[]}]`, http.MethodPost, true},
+		{"a JSON-RPC batch of eth_subscribe alone", "ETH1", spectypes.APIInterfaceJsonRPC, "", `[{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newHeads"]}]`, http.MethodPost, true},
+		{"a JSON-RPC batch holding a write and eth_subscribe", "ETH1", spectypes.APIInterfaceJsonRPC, "", `[{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0x02f8"]},{"jsonrpc":"2.0","id":2,"method":"eth_subscribe","params":["newHeads"]}]`, http.MethodPost, true},
+		{"a Tendermint batch holding subscribe", "COSMOSHUB", spectypes.APIInterfaceTendermintRPC, "", `[{"jsonrpc":"2.0","id":1,"method":"status","params":[]},{"jsonrpc":"2.0","id":2,"method":"subscribe","params":{"query":"tm.event='NewBlock'"}}]`, "", true},
+
 		{"a read over the JSON-RPC listener is relayed", "ETH1", spectypes.APIInterfaceJsonRPC, "", `{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}`, http.MethodPost, false},
+		{"a batch of reads over the JSON-RPC listener is relayed", "ETH1", spectypes.APIInterfaceJsonRPC, "", `[{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]},{"jsonrpc":"2.0","id":2,"method":"eth_blockNumber","params":[]}]`, http.MethodPost, false},
 		{"a read over the Tendermint listener is relayed", "COSMOSHUB", spectypes.APIInterfaceTendermintRPC, "", `{"jsonrpc":"2.0","id":1,"method":"status","params":[]}`, "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -106,6 +113,33 @@ func TestSubscriptionOverHTTP_IsRefusedBeforeAnyProvider(t *testing.T) {
 			require.True(t, errors.Is(err, chainlib.ErrSubscriptionOverHTTP), "refused: %v", err)
 			require.Nil(t, result)
 			require.Zero(t, hits.Load(), "no provider is asked")
+		})
+	}
+}
+
+// A batch holding a subscription method is refused whole, and the error says what the listener's
+// reply needs: that it is a batch (one error object under id null, rulebook Part I R-C) and whether
+// the batch holds a write (data.write_outcome: not_sent).
+func TestSubscriptionOverHTTP_ABatchIsRefusedWhole(t *testing.T) {
+	rand.InitRandomSeed()
+	for _, tc := range []struct {
+		name, body string
+		write      bool
+	}{
+		{"a batch of reads and eth_subscribe", `[{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]},{"jsonrpc":"2.0","id":2,"method":"eth_subscribe","params":["newHeads"]}]`, false},
+		{"a batch holding a write and eth_subscribe", `[{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0x02f8"]},{"jsonrpc":"2.0","id":2,"method":"eth_subscribe","params":["newHeads"]}]`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, hits := providerRouterOn(t, "ETH1", spectypes.APIInterfaceJsonRPC)
+			ctx, cancel := context.WithTimeout(utils.WithUniqueIdentifier(context.Background(), 1), 10*time.Second)
+			defer cancel()
+			analytics := metrics.NewRelayAnalytics(relayEndNoCustomerID, "ETH1", spectypes.APIInterfaceJsonRPC)
+
+			_, err := server.SendRelay(ctx, "", tc.body, http.MethodPost, relayEndNoCustomerID, "", analytics, nil)
+
+			require.ErrorIs(t, err, chainlib.ErrSubscriptionInBatchOverHTTP)
+			require.Equal(t, tc.write, errors.Is(err, chainlib.ErrSubscriptionInWriteBatchOverHTTP))
+			require.Zero(t, hits.Load(), "nothing in the batch is sent")
 		})
 	}
 }
