@@ -563,3 +563,18 @@ func TestCustomerOutcome_NoProvidersOnlyWhenNothingWasSent(t *testing.T) {
 		})
 	}
 }
+
+// A write every copy answers "already known" is accepted (MAG-5242; Part I R-L point 4): the client
+// gets Router-Write-Outcome: accepted, and R-D counts it answer, not the caller's error ("On a write,
+// 'already known' counts as answer: the write was accepted").
+func TestCustomerOutcome_AnAcceptedWriteIsAnAnswer(t *testing.T) {
+	rand.InitRandomSeed()
+	const alreadyKnown = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"already known"}}`
+	counters := newOutcomeCounters(t)
+	server := counters.on(newRelayEndServer(t, "ETH1", spectypes.APIInterfaceJsonRPC, evmJSONRPCTestParsers(t)["ETH1"],
+		relayEndNode{"node-a", relayEndReply(http.StatusOK, alreadyKnown, 0)}, relayEndNode{"node-b", relayEndReply(http.StatusOK, alreadyKnown, 0)}))
+	_, _, err := counters.sendCounted(t, server, "", rywSendRawTx(rywGethVectors[4].raw), http.MethodPost, outcomeEthWaitShort)
+	require.NoError(t, err)
+	counters.requireCountedOnce(t, counted{outcome: "answer", notFound: "false"})
+	require.Equal(t, 1.0, counters.sum(t, "smartrouter_requests_outcome_total", map[string]string{"write": "true", "write_outcome": "accepted"}))
+}

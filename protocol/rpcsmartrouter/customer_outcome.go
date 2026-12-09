@@ -71,7 +71,8 @@ func (o customerOutcome) stamp(analytics *metrics.RelayMetrics) {
 }
 
 // ofRequest adds what R-D counts beside the outcome, read from the request: whether it is a write
-// and the outcome its reply's Router-Write-Outcome names (none when the reply names none), whether
+// and the outcome its reply's Router-Write-Outcome names (none when the reply names none; an
+// accepted write counts answer), whether
 // its client hung up before the reply, and whether its method is an unlisted api it named by URL.
 // A request whose client hung up before any reply was chosen is router:NO_PROVIDER_ANSWER, and a
 // write's outcome then unknown (R-D).
@@ -81,6 +82,12 @@ func (o customerOutcome) ofRequest(ctx context.Context, in relayEndInput, end *r
 	}
 	o.write = end.stateful
 	o.writeOutcome = replyWriteOutcome(in.result)
+	if o.write && o.writeOutcome == metrics.WriteOutcomeAccepted {
+		// The write was accepted, whatever its reply's class: an EVM "already known" or a Cosmos
+		// BroadcastTx code 19 reads as a duplicate (C2) until the copies are read together, and the
+		// client is told accepted (R-L point 4). R-D: "already known" counts as answer.
+		o.outcome, o.notFound = metrics.RequestOutcomeAnswer, false
+	}
 	o.clientGone = errors.Is(ctx.Err(), context.Canceled)
 	if o.clientGone && !end.hasReply && (errors.Is(in.err, context.Canceled) || errors.Is(in.cause, context.Canceled)) {
 		o.outcome, o.notFound = metrics.RequestOutcomeNoProviderAnswer, false
