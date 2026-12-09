@@ -210,6 +210,7 @@ func TestSubscriptionOverHTTP_RelayEndRecordsTheRefusal(t *testing.T) {
 			require.Equal(t, common.RouterErrorUserInvalidRequest.Name, event["error_code"])
 			require.Equal(t, tc.batch, event["is_batch"])
 			require.Equal(t, false, event["has_reply"])
+			require.Equal(t, "", event["selection"], "refused before any provider is selected")
 		})
 	}
 }
