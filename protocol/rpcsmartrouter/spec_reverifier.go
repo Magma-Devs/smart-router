@@ -856,12 +856,16 @@ func configOnly(check string) bool {
 // to read, pushes back the checks it was due for past the hold-off instead. With count
 // false, a pass that ran every check does not push back the checks already waiting.
 // It notes whether the pass left nothing to retry because the provider was refused for
-// its configuration alone (configOnlyRefused, MAG-5730). Callers hold RPCSmartRouter.mu.
+// its configuration alone (configOnlyRefused). Such a provider is not put back on the
+// schedule by a pass a rate limit kept from answering either: the full pass re-checks
+// it (MAG-5730). Callers hold RPCSmartRouter.mu.
 func (inputs *chainReverifyInputs) rescheduleFailed(tier reverifyTier, p *routersession.RPCStaticProviderEndpoint, ran []chainlib.CheckID, admission chainlib.ProviderAdmission, err error, count bool) {
 	notBefore := heldOffUntil(inputs.rateLimitHoldoff, p, inputs.chainParser)
 	key := retryKey(tier, p.Name)
 	if _, verified := chainlib.FailedPass(err); !verified && isRateLimitFailure(err) {
-		inputs.retries.postpone(tier, p.Name, ran, notBefore)
+		if !inputs.configOnlyRefused[key] {
+			inputs.retries.postpone(tier, p.Name, ran, notBefore)
+		}
 		return
 	}
 	checks := inputs.retriesOf(p, admission, err)

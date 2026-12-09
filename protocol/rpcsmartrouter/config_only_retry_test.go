@@ -10,6 +10,7 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	commonlib "github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/holdoff"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	"github.com/stretchr/testify/require"
 )
@@ -177,4 +178,31 @@ func TestNextVerificationRetry_PutsBackEveryProviderARetryCanReadmit(t *testing.
 		require.Equal(t, []chainlib.CheckID{{}}, rig.inputs.retries.checksOf(tier, mixed.Name), "%s: a retry can readmit it, so it is put back", tier)
 		require.Empty(t, rig.inputs.retries.checksOf(tier, unsupported.Name), "%s: no retry can readmit it", tier)
 	}
+}
+
+// A pass a rate limit kept from answering does not put a provider refused for its
+// configuration alone back on the schedule (MAG-5730): the full pass re-checks it. A
+// provider a retry can readmit is pushed back past the hold-off as before, and so is one
+// whose config refusal a later failure replaced.
+func TestRescheduleFailed_ARateLimitSchedulesNoProviderRefusedForItsConfig(t *testing.T) {
+	inputs := &chainReverifyInputs{retries: newRetrySchedule(), rateLimitHoldoff: holdoff.NewRegistry()}
+	providers := bootTestProviders("configured", "down")
+	configured, down := providers[0], providers[1]
+	refused := func(check string) error {
+		return &chainlib.VerificationFailure{Check: check, Err: errors.New("refused")}
+	}
+	inputs.rescheduleFailed(reverifyTierStatic, configured, nil, chainlib.ProviderAdmission{}, refused(chainlib.CheckConfig), true)
+	inputs.rescheduleFailed(reverifyTierStatic, down, nil, chainlib.ProviderAdmission{}, refused(chainlib.CheckConnect), true)
+	require.True(t, inputs.refusedForConfigOnly(reverifyTierStatic, configured.Name))
+	require.False(t, inputs.refusedForConfigOnly(reverifyTierStatic, down.Name))
+	require.Empty(t, inputs.retries.checksOf(reverifyTierStatic, configured.Name))
+
+	inputs.rescheduleFailed(reverifyTierStatic, configured, nil, chainlib.ProviderAdmission{}, commonlib.StatusCodeError429, true)
+	require.Empty(t, inputs.retries.checksOf(reverifyTierStatic, configured.Name), "a rate limit puts it back on no schedule")
+	inputs.rescheduleFailed(reverifyTierStatic, down, nil, chainlib.ProviderAdmission{}, commonlib.StatusCodeError429, true)
+	require.Equal(t, []chainlib.CheckID{{}}, inputs.retries.checksOf(reverifyTierStatic, down.Name))
+
+	inputs.rescheduleFailed(reverifyTierStatic, configured, nil, chainlib.ProviderAdmission{}, refused(chainlib.CheckConnect), true)
+	require.False(t, inputs.refusedForConfigOnly(reverifyTierStatic, configured.Name), "a failure a retry can clear replaces it")
+	require.Equal(t, []chainlib.CheckID{{}}, inputs.retries.checksOf(reverifyTierStatic, configured.Name))
 }
