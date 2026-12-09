@@ -1,6 +1,9 @@
 package metrics
 
-import "strings"
+import (
+	"strings"
+	"sync"
+)
 
 const (
 	// defaultMethodPrefix mirrors chainlib's DefaultApiName — the prefix the chain
@@ -149,7 +152,9 @@ func isIDCharset(s string) bool {
 // normalizeDefaultMethodLabel bounds the method label for unmatched ("Default-*")
 // APIs in two steps: concrete identifiers in a path are collapsed to a shape
 // (defaultMethodShape), then the first maxDefaultMethodsPerSpec distinct shapes per
-// spec pass through and everything after collapses to DefaultMethodOther.
+// spec pass through and everything after collapses to DefaultMethodOther. A shape longer
+// than every api name its spec lists collapses there too, before it spends any budget
+// (longerThanEveryListedName): the budget bounds how many names, this bounds how long.
 //
 // Admission is monotone (see batchSignatureRegistry), so the same raw name maps to
 // the same label value for the lifetime of the process — paired call sites such as
@@ -161,7 +166,7 @@ func (m *SmartRouterMetricsManager) normalizeDefaultMethodLabel(spec, method str
 	}
 	// Reshape before admitting so the budget counts shapes, not instances.
 	method = defaultMethodShape(method)
-	if !m.defaultMethods.admit(spec, method) {
+	if m.longerThanEveryListedName(spec, method) || !m.defaultMethods.admit(spec, method) {
 		m.recordDefaultMethodOverflow(spec)
 		return DefaultMethodOther
 	}
@@ -173,4 +178,63 @@ func (m *SmartRouterMetricsManager) recordDefaultMethodOverflow(spec string) {
 		return
 	}
 	m.defaultMethodOverflow.WithLabelValues(spec).Inc()
+}
+
+// longerThanEveryListedName reports whether method, an unmatched name in its label shape, is longer
+// than every api name its spec lists (RegisterLongestListedMethod). Such a name is no listed method,
+// and no near miss of one either: it is text the caller made up, and nothing else bounds its length.
+// A gRPC method, a JSON-RPC method or a REST path can be tens of kilobytes (the gRPC server sets no
+// header limit), and each label value is kept in every series that carries it. It collapses to
+// DefaultMethodOther before admission, so it spends no budget. A spec that registered no name keeps
+// no bound.
+func (m *SmartRouterMetricsManager) longerThanEveryListedName(spec, method string) bool {
+	if m == nil {
+		return false
+	}
+	longest, registered := m.listedNames.of(spec)
+	return registered && len(strings.TrimPrefix(method, defaultMethodPrefix)) > longest
+}
+
+// listedNameLengths holds each chain's longest listed api name, in bytes. It only grows.
+type listedNameLengths struct {
+	lock    sync.RWMutex
+	longest map[string]int
+}
+
+func newListedNameLengths() *listedNameLengths {
+	return &listedNameLengths{longest: make(map[string]int)}
+}
+
+// of is spec's longest listed name's length, and whether spec registered one.
+func (l *listedNameLengths) of(spec string) (int, bool) {
+	if l == nil {
+		return 0, false
+	}
+	l.lock.RLock()
+	defer l.lock.RUnlock()
+	longest, registered := l.longest[spec]
+	return longest, registered
+}
+
+func (l *listedNameLengths) add(spec string, length int) {
+	if l == nil || length <= 0 {
+		return
+	}
+	l.lock.Lock()
+	defer l.lock.Unlock()
+	if length > l.longest[spec] {
+		l.longest[spec] = length
+	}
+}
+
+// RegisterLongestListedMethod records the length, in bytes, of the longest api name spec lists, on
+// any of its interfaces (chainlib.LongestApiName). An unmatched method label longer than every name
+// its spec lists is DefaultMethodOther (longerThanEveryListedName), on every family the shared method
+// normaliser labels, smartrouter_customer_requests_total and smartrouter_requests_outcome_total among
+// them. Registering again keeps the longest; a length of 0, a spec that lists nothing, adds no bound.
+func (m *SmartRouterMetricsManager) RegisterLongestListedMethod(spec string, length int) {
+	if m == nil {
+		return
+	}
+	m.listedNames.add(spec, length)
 }

@@ -2765,6 +2765,9 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 	if rpcEndpoint.ApiInterface == spectypes.APIInterfaceRest {
 		smartRouterMetricsManager.RegisterRouteWords(chainID, rpcEndpoint.ApiInterface, chainlib.RouteWords(chainParser, rpcEndpoint.ApiInterface))
 	}
+	// The longest api name the chain's spec lists, on any interface: an unmatched method label longer
+	// than every listed name is a name the caller made up, and goes to Default-other.
+	smartRouterMetricsManager.RegisterLongestListedMethod(chainID, chainlib.LongestApiName(chainParser))
 	// Whether the chain's write rows act on this interface (PRD §2.1, MAG-5609), 0 included: the
 	// chain's unknown-write alert reads it.
 	chainPolicy := common.ChainErrorPolicyOf(chainID)

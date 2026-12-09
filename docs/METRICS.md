@@ -560,7 +560,11 @@ router parsed carries its `Default-*` shape, as on
 `smartrouter_customer_requests_total` (one named by URL is `Default-REDACTED`,
 above): each spec admits 32 shapes, and every later one is `Default-other`,
 counted on `smartrouter_default_method_overflow_total` (a gRPC JSON request
-for a method no provider describes included). A request refused before the
+for a method no provider describes included). A shape longer than every api
+name the chain's spec lists is `Default-other` at once and spends none of the
+32, on this family and on `smartrouter_customer_requests_total` alike: no
+listed method is that long, so it is text the caller made up (a 60 KiB gRPC
+method name, which the gRPC server takes, among them). A request refused before the
 router parsed it is `method="unparsed"`, except a gRPC call the listener's
 gate refuses for a method the spec lists (a method the spec switches off),
 which keeps that method: only the spec's names are a bounded set.
@@ -692,7 +696,10 @@ caller wrote as a path, a segment is a value only when it is digits, `0x` hex, o
 address's or hash's characters with a digit, so a service name stays.
 
 A chain may register at most **32** distinct `Default-` shapes; the rest land in
-`method="Default-other"`. The rules are in
+`method="Default-other"`. A shape longer than every api name the chain's spec lists lands there
+before it spends any of the 32: the budget bounds how many unmatched names a chain keeps, and the
+spec's longest name, on any of its interfaces, bounds how long one is (the router registers it per
+endpoint at boot). The rules are in
 [`url_method_label.go`](../protocol/metrics/url_method_label.go) and
 [`default_method_label.go`](../protocol/metrics/default_method_label.go).
 

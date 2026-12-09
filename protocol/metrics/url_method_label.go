@@ -57,7 +57,7 @@ func (m *SmartRouterMetricsManager) normalizeMethodLabelFor(spec, apiInterface, 
 		return DefaultMethodOther
 	}
 	method = urlMethodShape(method, m.routeWords.of(spec, apiInterface))
-	if !m.defaultMethods.admit(spec, method) {
+	if m.longerThanEveryListedName(spec, method) || !m.defaultMethods.admit(spec, method) {
 		m.recordDefaultMethodOverflow(spec)
 		return DefaultMethodOther
 	}
