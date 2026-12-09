@@ -1,35 +1,31 @@
 #!/usr/bin/env bash
-# Stage one lava-specs commit for the router image to bundle (MAG-5601).
+# Stage one lava-specs commit as a bundle for --bundled-spec-dir (MAG-5601).
+# No image build runs it: the released image carries no specs.
 #
 # Usage: scripts/fetch-lava-specs.sh [REF] [OUT_DIR]
 #
 #   REF      a branch, tag or commit of the lava-specs repository. Default: main.
 #   OUT_DIR  where the specs go, emptied first. Default: lava-specs.
 #
-# REF is resolved to one commit, once, so every image a build makes carries
-# the same specs: a lava-specs merge during the build can't split the
-# architectures. OUT_DIR gets every top-level .json file of that commit,
+# REF is resolved to one commit, once. OUT_DIR gets every top-level .json
+# file of that commit,
 # compatibility.json among them, and SPEC_COMMIT naming the commit. The
 # router reads SPEC_COMMIT (smartrouter_spec_source_info).
 #
 # With LAVA_SPECS_BEFORE set (a date git reads, such as an ISO 8601 time), a
 # branch or tag REF resolves to the last commit on its first-parent line made
-# at or before that time, so every attempt of one build resolves the same
-# commit whatever merged since (release.yml passes its run's creation time).
+# at or before that time, so every run with the same time resolves the same
+# commit whatever merged since.
 #
 # The staged specs are then loaded with cmd/specvalidate, which reads them as
-# the router reads its bundle: a file that doesn't decode fails here, not every
-# router booted from the image (the router refuses a bundle with a broken
-# file). Its findings, errors sections the router would refuse at boot, are
-# printed and do not fail the build: those chains run on the router's own
-# rules. This needs Go, as every build that bundles the specs has.
+# the router reads its bundle: a file that doesn't decode fails here, not at
+# boot (the router refuses a bundle with a broken file). Its findings, errors
+# sections the router would refuse at boot, are printed and do not fail the
+# script: those chains run on the router's own rules. This needs Go.
 #
 # The commit is printed on stdout, and written to $GITHUB_OUTPUT as `commit`
 # when that is set. LAVA_SPECS_REPO overrides the repository
 # (https://github.com/Magma-Devs/lava-specs).
-#
-# Until MAG-2673's spec versioning lands, the image builds pass main; then
-# they pass the tag the release names.
 set -euo pipefail
 
 repo="${LAVA_SPECS_REPO:-https://github.com/Magma-Devs/lava-specs}"
@@ -85,7 +81,7 @@ printf '%s\n' "$commit" >"$out/SPEC_COMMIT"
 status=0
 "$work/specvalidate" "$out" >&2 || status=$?
 if [[ "$status" -ge 2 ]]; then
-  echo "fetch-lava-specs: ${owner_repo}@${commit} has a spec file the router can't load; an image bundling it would not boot" >&2
+  echo "fetch-lava-specs: ${owner_repo}@${commit} has a spec file the router can't load; a router given this folder as its bundle would not boot" >&2
   exit 1
 fi
 if [[ "$status" -eq 1 ]]; then
