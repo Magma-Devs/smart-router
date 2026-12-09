@@ -607,17 +607,6 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 	return end
 }
 
-// answersWithRouterReplies reports whether the listener of apiInterface answers a request the router
-// refuses with its own reply, a 400 REQUEST_REFUSED (REST, MAG-5255; JSON-RPC and Tendermint RPC,
-// MAG-5247).
-func answersWithRouterReplies(apiInterface string) bool {
-	switch apiInterface {
-	case spectypes.APIInterfaceRest, spectypes.APIInterfaceJsonRPC, spectypes.APIInterfaceTendermintRPC:
-		return true
-	}
-	return false
-}
-
 // relayEndAttemptsOf lists one attempt per dispatched session, in dispatch order, each paired with
 // the result its upstream recorded and carrying its batch and when it went out, measured from start;
 // an attempt with no result has not answered by the time the relay ends. Results without a dispatch
