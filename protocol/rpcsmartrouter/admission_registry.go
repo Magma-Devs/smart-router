@@ -4,7 +4,9 @@ import (
 	"sync"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
+	"github.com/magma-Devs/smart-router/utils"
 )
 
 // admissionRegistry holds the admission last recorded for each provider of one
@@ -49,12 +51,45 @@ func (r *admissionRegistry) striking(provider *routersession.RPCStaticProviderEn
 }
 
 // record stores a boot or retry pass's admission as it stands, and reports whether
-// the admitted set moved.
+// the admitted set moved. No grace applies, so a url it refuses that the last admission
+// did not is refused from now on, and is logged so (MAG-5731).
 func (r *admissionRegistry) record(provider *routersession.RPCStaticProviderEndpoint, admission chainlib.ProviderAdmission) bool {
+	var verdicts []urlVerdict
+	// Deferred before the lock is taken, so it runs after the lock is released.
+	defer func() { logURLVerdicts(provider, admission, verdicts) }()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.strikes, provider)
+	previous := r.admissions[provider]
+	for _, index := range admission.RefusedURLs() {
+		if !previous.URLRefused(index) {
+			verdicts = append(verdicts, urlVerdict{message: "refusing node url", index: index})
+		}
+	}
 	return r.store(provider, admission)
+}
+
+// urlVerdict is what an admission's refusal of the node url at index does: refuse it, or
+// keep it under the grace at strike of reverifyDemoteThreshold. A strike of 0 is a refusal
+// no grace delays.
+type urlVerdict struct {
+	message       string
+	index, strike int
+}
+
+// logURLVerdicts writes each verdict a record collected. It runs once the registry's lock
+// is released, so no reader of the registry waits on a log write. The url is named, and its
+// failure carried, as the pass's own line names them (metrics.NodeLogName,
+// metrics.NodeError).
+func logURLVerdicts(provider *routersession.RPCStaticProviderEndpoint, admission chainlib.ProviderAdmission, verdicts []urlVerdict) {
+	for _, verdict := range verdicts {
+		url, _ := admission.URLAt(verdict.index)
+		attrs := []utils.Attribute{utils.LogAttr("endpoint", metrics.NodeLogName(provider.Name, url.Url))}
+		if verdict.strike > 0 {
+			attrs = append(attrs, utils.LogAttr("strike", verdict.strike), utils.LogAttr("of", reverifyDemoteThreshold))
+		}
+		utils.FormatWarning(verdict.message, metrics.NodeError(admission.URLRefusal(verdict.index), provider.Name, url.Url), attrs...)
+	}
 }
 
 // recordReverified gives a url the grace a whole provider gets (MAG-2445): one that
@@ -62,6 +97,9 @@ func (r *admissionRegistry) record(provider *routersession.RPCStaticProviderEndp
 // reverifyDemoteThreshold passes running, full passes and the retries that re-ran
 // what refuses it.
 func (r *admissionRegistry) recordReverified(provider *routersession.RPCStaticProviderEndpoint, admission chainlib.ProviderAdmission) bool {
+	var verdicts []urlVerdict
+	// Deferred before the lock is taken, so it runs after the lock is released.
+	defer func() { logURLVerdicts(provider, admission, verdicts) }()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	previous := r.admissions[provider]
@@ -84,7 +122,10 @@ func (r *admissionRegistry) recordReverified(provider *routersession.RPCStaticPr
 		strikes[index]++
 		if strikes[index] < reverifyDemoteThreshold {
 			graced = append(graced, index)
+			verdicts = append(verdicts, urlVerdict{message: "node url failed its checks; kept under the grace", index: index, strike: strikes[index]})
+			continue
 		}
+		verdicts = append(verdicts, urlVerdict{message: "refusing node url", index: index, strike: strikes[index]})
 	}
 	// A url that answered clears its count. One that was only rate-limited did not
 	// answer: alternating 429s would otherwise keep a failing url from ever reaching

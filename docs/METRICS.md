@@ -933,7 +933,11 @@ backoff: `--verification-retry-delay` (30s) after the pass that found it failing
 doubling for every pass in a row that still does, up to `--verification-retry-max-delay`
 (15m), plus up to 20% jitter, and never before the provider's rate-limit hold-off ends.
 That covers a provider out of the pairing (failed at boot, or demoted), a refused service
-or url, and a url on its first strike. A retry re-runs only the provider's checks that are
+or url, and a url on its first strike. It does not cover a provider out of the pairing for
+its configuration alone (MAG-5730): `config`, or `unsupported-addon` when no other url of
+the provider has a check to retry. No retry can readmit it: only a config change fixes it,
+and the router reads its config and specs once, at boot, so its series lasts until a restart.
+The full verification pass still re-checks it, as it does every configured provider. A retry re-runs only the provider's checks that are
 due, at each node url that failed them, and keeps every other verdict from the pass before:
 with `debug` and `archive` both failing, each has its own schedule, and the checks that
 pass (`chain-id` and the rest) are re-run by the epoch alone, as is a due check at a url
@@ -946,7 +950,8 @@ verified whole from 2s instead, doubling to 3m, and those passes do not push a c
 own retry back. The epoch pass counts as an attempt for every check it finds failing, so
 at the cap a check is re-run about once an epoch. A `Warning` check and an add-on name
 the spec does not define are re-checked by the epoch alone. So a series appears and
-clears within one retry of the change: 30s at first, at most 15m into a long outage.
+clears within one retry of the change: 30s at first, at most 15m into a long outage (a
+provider out for its configuration alone, above, aside).
 A retry counts a failed run only for the checks it ran. Each provider's retry runs on its
 own, at most five of a chain's at once, so one whose node holds every request delays no
 other provider's while the chain has a slot free (five such providers hold every slot until
