@@ -824,9 +824,10 @@ func decideReverification(
 // retriesOf is what a provider's pass leaves to retry (MAG-3950): the checks it found
 // failing (chainlib.ProviderAdmission.Retries). A pass with no verdicts to read — a
 // test's validateFn — leaves the whole pass when it failed or left the provider degraded.
-// A provider refused only for its configuration leaves nothing (configOnly): no retry can
-// change that, and the full pass re-checks it, so a spec or config change is picked up
-// there (MAG-5730).
+// A provider refused only for its configuration leaves nothing (configOnly, MAG-5730): no
+// retry can change that. The router reads its config and its specs once, at boot, so the
+// refusal lasts until a restart; the full pass still verifies the provider with every
+// configured one.
 func (inputs *chainReverifyInputs) retriesOf(p *routersession.RPCStaticProviderEndpoint, admission chainlib.ProviderAdmission, err error) []chainlib.CheckID {
 	if refused, ok := chainlib.FailedPass(err); ok {
 		admission = refused
@@ -844,9 +845,9 @@ func (inputs *chainReverifyInputs) retriesOf(p *routersession.RPCStaticProviderE
 }
 
 // configOnly reports whether a provider refused for check was refused for its
-// configuration as the spec reads it, which only a config or spec change fixes: no url
-// it can use as configured (CheckConfig), or standalone-addons urls whose every add-on
-// name the spec does not define (CheckUnsupportedAddon).
+// configuration as the spec reads it, which only a config or spec change, and so a
+// restart, fixes: no url it can use as configured (CheckConfig), or standalone-addons
+// urls whose every add-on name the spec does not define (CheckUnsupportedAddon).
 func configOnly(check string) bool {
 	return check == chainlib.CheckConfig || check == chainlib.CheckUnsupportedAddon
 }

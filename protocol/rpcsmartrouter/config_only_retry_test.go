@@ -17,10 +17,10 @@ import (
 
 // A provider refused only for its configuration is not retried on a backoff (MAG-5730). Its
 // standalone-addons url declares no add-on the spec defines, so it serves nothing, and only a
-// config or spec change fixes that: the full pass still re-checks it. A provider out of the
-// pairing for a failure a retry can clear, a node that refuses the router, is retried as
-// before. Before, the refused provider was retried as a whole pass for the life of the
-// process, from 30 s doubling to 15 min.
+// config or spec change fixes that, which the router reads once, at boot. The full pass still
+// re-checks it. A provider out of the pairing for a failure a retry can clear, a node that
+// refuses the router, is retried as before. Before, the refused provider was retried as a
+// whole pass for the life of the process, from 30 s doubling to 15 min.
 func TestVerificationRetries_AProviderRefusedForItsConfigIsNotRetried(t *testing.T) {
 	shortenRetryIntervals(t)
 	up := newFakeUpstreams(t)
@@ -69,10 +69,12 @@ func TestVerificationRetries_AProviderRefusedForItsConfigIsNotRetried(t *testing
 	require.Empty(t, rig.inputs.retries.checksOf(reverifyTierStatic, unsupported.Name))
 }
 
-// A provider refused for its configuration that later fails for a reason a retry can clear
-// is retried again (MAG-5730): the full pass verifies every configured provider, notes the
-// new failure and puts its checks on the schedule, and the loop no longer skips it. Here the
-// spec has gained the add-on, say, and the node now refuses the connection.
+// A provider refused for its configuration that a later pass fails for a reason a retry can
+// clear is retried again (MAG-5730): the full pass verifies every configured provider, notes
+// the new failure and puts its checks on the schedule, and the loop no longer skips it. The
+// router reads its config and specs once, so a real provider refused for its configuration
+// stays refused for it; the full pass's validateFn stands in here, failing it on its dial, to
+// pin that the schedule follows a provider's latest pass, not the one that first refused it.
 func TestVerificationRetries_AConfigRefusalThatTurnsRetryableIsRetried(t *testing.T) {
 	shortenRetryIntervals(t)
 	up := newFakeUpstreams(t)
