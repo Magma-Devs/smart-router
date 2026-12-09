@@ -26,6 +26,7 @@ import (
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/rand"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 // MAG-4481 end to end: a request goes through a real listener, the real router and the real
@@ -545,7 +546,14 @@ func TestFailedRelayReply_AStrictPinTheConsistencyGateTurnsAwayKeepsTheRequestHe
 		t.Run(tc.name, func(t *testing.T) {
 			iface.body = tc.body
 			var arrivals atomic.Int32
+			relayEnds := captureRelayEnds(t)
 			read := startFailedReplyRouter(t, iface, hangingUpstream(t, &arrivals))()
+			// The reply names no internal text, so the cause is read where the router keeps it: the
+			// request's relay_end event names the consistency gate's refusal of the pin.
+			lines := relayEnds()
+			require.Len(t, lines, 1)
+			require.Equal(t, "PinnedProviderUnavailable", gjson.Get(lines[0], "stop_reason").String(), lines[0])
+			require.Contains(t, gjson.Get(lines[0], "error").String(), "too far behind the chain tip", "setup: the consistency gate must be what refused the pin: %s", lines[0])
 			if tc.write {
 				// A write sent nowhere gets the router's not-sent reply, HTTP 200 (MAG-5232).
 				require.Equal(t, http.StatusOK, read.status, read.body)
