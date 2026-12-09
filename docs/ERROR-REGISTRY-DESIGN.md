@@ -1095,8 +1095,8 @@ results manager alike. A read is a request that is neither a write (stateful) no
 (`RestMessage.IsRead`; an unlisted `POST /cosmos/tx/v1beta1/txs` is a broadcast), and the sender, the
 results manager and the prefix (`ReplyContext.RESTRead`) share that one notion. A write and a
 broadcast keep the rows' verdict: what their reply proves about the transaction is the write
-outcome's to read. Only a redirect is read alike on both: one the request did not follow is no
-answer (below). GraphQL reads its own rows (MAG-5121) and is unchanged.
+outcome's to read. Only a redirect is filed alike on both: one the request did not follow is
+`NODE_URL_REFUSED` (below), which is no answer on a read and a copy that may have run on a write. GraphQL reads its own rows (MAG-5121) and is unchanged.
 
 | A read's reply | Verdict | Retried | At fault |
 | --- | --- | --- | --- |
@@ -1135,10 +1135,10 @@ hop as to the first request. A redirect anywhere else is not followed: the url's
 with it. A write or a broadcast follows its own site's 307 or 308 only, whatever its method
 (`RedirectsSameSiteResend`, from `RestMessage.IsRead` through `routersession.RESTRedirects`; Avi,
 2026-12-08): Go sends that hop again with the same method and body, and the server that answered it
-did not take the request, so the transaction is delivered once. A 301, 302 or 303 would turn the
+says it did not take the request, so the transaction is delivered once. A 301, 302 or 303 would turn the
 write into a GET without its body, and a redirect off the url's own site would send the signed
 transaction somewhere the operator did not configure: neither is followed. A redirect the request did
-not follow ends the attempt with no answer (`routersession.ErrRedirectNotFollowed`, `NODE_URL_REFUSED`).
+not follow ends the attempt with no answer to serve (`routersession.ErrRedirectNotFollowed`, `NODE_URL_REFUSED`).
 On a write the copy may have run, whatever the redirect's status (MAG-6236; Avi, 2026-12-08,
 ticket 5256: a 301-303 hop on a write stays "may have run"): the write reached the url, and a
 redirect does not prove the node behind it did not run the transaction first, so

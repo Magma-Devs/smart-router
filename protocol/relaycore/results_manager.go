@@ -199,9 +199,9 @@ func (rp *ResultsManagerInst) setErrorResponse(response *RelayResponse, protocol
 	//
 	// A REST request the node url answered with a redirect the router does not follow is filed by
 	// its sender's verdict too, NODE_URL_REFUSED (routersession.ErrRedirectNotFollowed, MAG-5254):
-	// the request got no answer to serve. A read's client gets the router's own 502
-	// (clientFacingFromProtocolError); a write, whose copy may have run, gets the unclear-write reply
-	// instead (MAG-6236).
+	// the request got no answer to serve. A read's client, and a broadcast's that is not a write, gets
+	// the router's own 502 (clientFacingFromProtocolError); a write, whose copy may have run, gets the
+	// unclear-write reply instead (MAG-6236).
 	var classified *common.RouterError
 	neverSent := response.Err != nil && routersession.RequestNeverSent(response.Err)
 	if response.Err != nil {
