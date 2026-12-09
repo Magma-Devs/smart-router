@@ -88,6 +88,7 @@ var FamilyUnits = map[string]FamilyUnit{
 	"smartrouter_requests_batch_total":                          Unitless(UnitlessCount),
 	"smartrouter_requests_debug_trace_total":                    Unitless(UnitlessCount),
 	"smartrouter_requests_failed_total":                         Unitless(UnitlessCount),
+	"smartrouter_requests_outcome_total":                        Unitless(UnitlessCount),
 	"smartrouter_requests_read_total":                           Unitless(UnitlessCount),
 	"smartrouter_requests_success_total":                        Unitless(UnitlessCount),
 	"smartrouter_requests_total":                                Unitless(UnitlessCount),

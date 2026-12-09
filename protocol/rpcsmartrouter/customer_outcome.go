@@ -3,6 +3,7 @@ package rpcsmartrouter
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
@@ -13,41 +14,49 @@ import (
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 )
 
-// customerOutcome is how a client request counts toward the success rate, one rule on every
-// interface (MAG-5250; Part I R-D, R-F and R-0.3):
+// customerOutcome is how a client request is counted on smartrouter_requests_outcome_total, one
+// rule on every interface (MAG-5250; Part I R-D, R-F and R-0.3). The outcome is the class of the
+// reply the client got, from R-D's closed list:
 //
-//	an answer (C1), a null or empty one included                    success
-//	a forwarded not-found reply: a not-found row (a C3 verdict
-//	whose reason is not_found), or an answer the router reads as
-//	"this provider does not hold the record" (IsNotFoundAnswer)     success, not_found
-//	the caller's mistake (C2), a request the router refused         caller_error, outside the rate
-//	a write whose outcome is unknown                                failure, outcome_unknown
-//	no provider can serve the request                               failure, no_providers
-//	no provider answered                                            failure, no_provider_answer
-//	the pinned provider cannot be asked                             failure, provider_unavailable
-//	the router itself failed                                        failure, router_fault
-//	the reply the client got is a provider fault (C5), a throttle
-//	(C4), the provider refusing the router (C6), "cannot serve
-//	here" (C3 other than not found) or an error no rule recognises  failure, provider_fault,
-//	                                                                throttled, refuses_us,
-//	                                                                cannot_serve, unknown
+//	a node's answer (C1), a null or empty one included                 answer
+//	a forwarded not-found reply: a not-found row (a C3 verdict whose
+//	reason is not_found), or an answer the router reads as "this
+//	provider does not hold the record" (IsNotFoundAnswer)              answer, not_found="true"
+//	the caller's mistake (C2), by its reason                           caller_error, over_limit
+//	the reply is C3 other than not found, C4, C5, C6, or an error no
+//	row recognises                                                     cannot_serve, throttled,
+//	                                                                   provider_fault,
+//	                                                                   access_refused, unknown
+//	the router's own reply                                             router:<code>
+//
+// beside the request's write, its write's outcome (Router-Write-Outcome), whether the client hung up
+// first, and whether its method is an unlisted api named by URL, withheld (ofRequest). The zero
+// outcome is not counted: a cross-validated request, which R-D leaves to
+// smartrouter_cross_validation_*.
 //
 // It is read from what the request's relay_end records (customerOutcomeOf), so the counter and the
 // event agree on how the request ended.
 type customerOutcome struct {
 	outcome  metrics.RequestOutcome
-	reason   string // the failure's reason; "" on a success or a caller's error
-	notFound bool   // a success that is a forwarded not-found reply
+	notFound bool // an answer that is a forwarded not-found reply
+
+	write          bool
+	writeOutcome   string // metrics.WriteOutcome*; "" is none
+	clientGone     bool
+	methodWithheld bool
 }
 
 var (
-	outcomeSuccess     = customerOutcome{outcome: metrics.RequestOutcomeSuccess}
-	outcomeNotFound    = customerOutcome{outcome: metrics.RequestOutcomeSuccess, notFound: true}
+	outcomeAnswer      = customerOutcome{outcome: metrics.RequestOutcomeAnswer}
+	outcomeNotFound    = customerOutcome{outcome: metrics.RequestOutcomeAnswer, notFound: true}
 	outcomeCallerError = customerOutcome{outcome: metrics.RequestOutcomeCallerError}
+	outcomeOverLimit   = customerOutcome{outcome: metrics.RequestOutcomeOverLimit}
+	outcomeRefused     = customerOutcome{outcome: metrics.RequestOutcomeRequestRefused}
 )
 
-func outcomeFailure(reason string) customerOutcome {
-	return customerOutcome{outcome: metrics.RequestOutcomeFailure, reason: reason}
+// outcomeOf is the outcome counted under outcome, with nothing beside it.
+func outcomeOf(outcome metrics.RequestOutcome) customerOutcome {
+	return customerOutcome{outcome: outcome}
 }
 
 // stamp sets the outcome on the request's analytics, which the listener hands to the metrics once
@@ -56,14 +65,60 @@ func (o customerOutcome) stamp(analytics *metrics.RelayMetrics) {
 	if analytics == nil || o.outcome == "" {
 		return
 	}
-	analytics.Outcome, analytics.FailureReason, analytics.NotFound = o.outcome, o.reason, o.notFound
+	analytics.Outcome, analytics.NotFound = o.outcome, o.notFound
+	analytics.Write, analytics.WriteOutcome = o.write, o.writeOutcome
+	analytics.ClientGone, analytics.MethodWithheld = o.clientGone, o.methodWithheld
+}
+
+// ofRequest adds what R-D counts beside the outcome, read from the request: whether it is a write
+// and the outcome its reply's Router-Write-Outcome names (none when the reply names none), whether
+// its client hung up before the reply, and whether its method is an unlisted api it named by URL.
+// A request whose client hung up before any reply was chosen is router:NO_PROVIDER_ANSWER, and a
+// write's outcome then unknown (R-D).
+func (o customerOutcome) ofRequest(ctx context.Context, in relayEndInput, end *relayEnd) customerOutcome {
+	if o.outcome == "" {
+		return o
+	}
+	o.write = end.stateful
+	o.writeOutcome = replyWriteOutcome(in.result)
+	o.clientGone = errors.Is(ctx.Err(), context.Canceled)
+	if o.clientGone && !end.hasReply && (errors.Is(in.err, context.Canceled) || errors.Is(in.cause, context.Canceled)) {
+		o.outcome, o.notFound = metrics.RequestOutcomeNoProviderAnswer, false
+		if o.write && o.writeOutcome == "" {
+			o.writeOutcome = metrics.WriteOutcomeUnknown
+		}
+	}
+	if o.write && o.writeOutcome == "" && o.outcome == metrics.RequestOutcomeOutcomeUnknown {
+		o.writeOutcome = metrics.WriteOutcomeUnknown
+	}
+	if in.protocolMessage != nil && in.protocolMessage.GetApi() != nil {
+		o.methodWithheld = relayEndNamedByURL(in.protocolMessage, end.apiInterface) &&
+			strings.Contains(in.protocolMessage.GetApi().Name, chainlib.DefaultApiName)
+	}
+	return o
+}
+
+// replyWriteOutcome is the write outcome result's reply names in Router-Write-Outcome, "" when it
+// names none.
+func replyWriteOutcome(result *common.RelayResult) string {
+	for _, md := range result.GetReply().GetMetadata() {
+		if strings.EqualFold(md.Name, common.WRITE_OUTCOME_HEADER_NAME) {
+			return md.Value
+		}
+	}
+	return ""
 }
 
 // customerOutcomeOf is the outcome of the request end describes, built from in; returned is the
 // attempt whose reply the client got, nil when none.
 func customerOutcomeOf(in relayEndInput, end *relayEnd, returned *relayEndAttempt) customerOutcome {
 	if in.parseRefused {
-		return outcomeCallerError
+		// What the caller sent does not read as a request of the chain's spec: the router refuses it
+		// (REQUEST_REFUSED, Part I R-C).
+		return outcomeRefused
+	}
+	if end.crossValidation != nil || (in.result != nil && in.result.CrossValidationFailureReason != "") {
+		return customerOutcome{}
 	}
 	switch end.outcome {
 	case relayOutcomeOK, relayOutcomeNodeError:
@@ -73,7 +128,7 @@ func customerOutcomeOf(in relayEndInput, end *relayEnd, returned *relayEndAttemp
 			return outcomeNotFound
 		}
 		if end.outcome == relayOutcomeOK {
-			return outcomeSuccess
+			return outcomeAnswer
 		}
 		status, verdict := in.result.StatusCode, (*common.RouterError)(nil)
 		if returned != nil {
@@ -84,9 +139,9 @@ func customerOutcomeOf(in relayEndInput, end *relayEnd, returned *relayEndAttemp
 		}
 		return outcomeOfAnswer(relaycore.ClassOfAnswer(status, verdict, *in.result), verdict)
 	case relayOutcomeWriteUnknown:
-		return outcomeFailure(metrics.FailureReasonOutcomeUnknown)
+		return outcomeOf(metrics.RequestOutcomeOutcomeUnknown)
 	case relayOutcomeRouterError:
-		return outcomeFailure(metrics.FailureReasonRouterFault)
+		return outcomeOf(metrics.RequestOutcomeRouterFault)
 	}
 	return outcomeOfFailedRelay(in, end)
 }
@@ -96,75 +151,72 @@ func customerOutcomeOf(in relayEndInput, end *relayEnd, returned *relayEndAttemp
 func outcomeOfAnswer(class relaycore.AnswerClass, verdict *common.RouterError) customerOutcome {
 	switch class {
 	case relaycore.AnswerClassCallersMistake:
+		// A C2 whose reason is over_limit is its own number (R-D): a chain row's declared reason, or
+		// the bare REST 413 (Part I, the bare-status table).
+		if verdict != nil && (verdict.Reason == spectypes.ErrorReasonOverLimit || verdict == common.RouterErrorUserRequestTooLarge) {
+			return outcomeOverLimit
+		}
 		return outcomeCallerError
 	case relaycore.AnswerClassCannotServe:
-		// A not-found row is a success; any other "cannot serve here" (pruned, behind, method off)
+		// A not-found row is an answer; any other "cannot serve here" (pruned, behind, method off)
 		// a failure. A verdict that declares no reason is not a not-found row.
 		if verdict != nil && verdict.Reason == spectypes.ErrorReasonNotFound {
 			return outcomeNotFound
 		}
-		return outcomeFailure(metrics.FailureReasonCannotServe)
+		return outcomeOf(metrics.RequestOutcomeCannotServe)
 	case relaycore.AnswerClassThrottled:
-		return outcomeFailure(metrics.FailureReasonThrottled)
+		return outcomeOf(metrics.RequestOutcomeThrottled)
 	case relaycore.AnswerClassProviderFault:
-		return outcomeFailure(metrics.FailureReasonProviderFault)
+		return outcomeOf(metrics.RequestOutcomeProviderFault)
 	case relaycore.AnswerClassRefusesUs:
-		return outcomeFailure(metrics.FailureReasonRefusesUs)
+		return outcomeOf(metrics.RequestOutcomeAccessRefused)
 	}
-	return outcomeFailure(metrics.FailureReasonUnknown)
+	return outcomeOf(metrics.RequestOutcomeUnknown)
 }
 
 // outcomeOfFailedRelay is the outcome of a request that ended with an error and no provider's answer
 // to forward as it came: refused before a provider was asked, or with no answer the router could
-// forward. In order: the caller's request refused; cross-validation that could not be staffed, or
-// whose providers did not agree; the pinned provider, or no provider to ask, read as the router's
-// own replies read them (chainlib.NotServedRouterReplyCode): no_providers only when the request was
-// sent to no provider, since once one was asked the same error is no answer (Avi's ruling 919-7);
-// an upstream's error status, the best one by Part I R-K, since that is what the client is shown;
-// and otherwise no answer, or the router's own failure when no provider was ever asked.
+// forward. In order: the caller's request refused (router:REQUEST_REFUSED); the pinned provider, or
+// no provider to ask, read as the router's own replies read them (chainlib.NotServedRouterReplyCode):
+// router:NO_PROVIDERS only when the request was sent to no provider, since once one was asked the
+// same error is no answer (Avi's ruling 919-7); an upstream's error status, the best one by Part I
+// R-K, since that is what the client is shown; and otherwise router:NO_PROVIDER_ANSWER, or
+// router:ROUTER_FAULT when no provider was ever asked.
 func outcomeOfFailedRelay(in relayEndInput, end *relayEnd) customerOutcome {
 	if refusedForTheRequest(in.err) || refusedForTheRequest(in.cause) {
-		return outcomeCallerError
-	}
-	if in.result != nil {
-		switch in.result.CrossValidationFailureReason {
-		case common.CrossValidationReasonInsufficientCapacity, common.CrossValidationReasonInsufficientGroups:
-			return outcomeFailure(metrics.FailureReasonNoProviders)
-		case common.CrossValidationReasonNoAgreement, common.CrossValidationReasonDiversityUnmet,
-			common.CrossValidationReasonGroupQuorumUnmet, common.CrossValidationReasonInsufficientResponses:
-			return outcomeFailure(metrics.FailureReasonNoProviderAnswer)
-		}
+		return outcomeRefused
 	}
 	err := in.err
 	// Only the codes the error names itself are read here; NO_PROVIDER_ANSWER, its fallback, is
 	// decided below from what the upstreams answered.
 	switch chainlib.NotServedRouterReplyCode(err, len(end.attempts) == end.attempts.notSent()) {
 	case chainlib.RouterReplyProviderUnavailable:
-		return outcomeFailure(metrics.FailureReasonProviderUnavailable)
+		return outcomeOf(metrics.RequestOutcomeProviderUnavailable)
 	case chainlib.RouterReplyNoProviders:
-		return outcomeFailure(metrics.FailureReasonNoProviders)
+		return outcomeOf(metrics.RequestOutcomeNoProviders)
 	}
 	if errors.Is(err, common.GRPCMethodNotDescribedError) {
 		// Every provider asked says it does not describe the method: the method is off on every
 		// provider asked, "cannot serve here".
-		return outcomeFailure(metrics.FailureReasonCannotServe)
+		return outcomeOf(metrics.RequestOutcomeCannotServe)
 	}
-	if class, answered := bestUpstreamAnswerClass(end.attempts, func(attempt *relayEndAttempt) *common.RouterError {
+	if class, verdict, answered := bestUpstreamAnswerClass(end.attempts, func(attempt *relayEndAttempt) *common.RouterError {
 		return upstreamAnswerVerdict(in, end.chain, attempt)
 	}); answered {
-		return outcomeOfAnswer(class, nil)
+		return outcomeOfAnswer(class, verdict)
 	}
 	if end.outcome == relayOutcomeNoAnswer || errors.Is(err, context.DeadlineExceeded) || len(end.attempts) > end.attempts.notSent() {
-		return outcomeFailure(metrics.FailureReasonNoProviderAnswer)
+		return outcomeOf(metrics.RequestOutcomeNoProviderAnswer)
 	}
-	return outcomeFailure(metrics.FailureReasonRouterFault)
+	return outcomeOf(metrics.RequestOutcomeRouterFault)
 }
 
 // bestUpstreamAnswerClass is the class of the best of the error statuses upstreams answered with, in
 // Part I R-K's order (C2 > C3 > C5 and unknown > C4 > C6), which is the answer the client is shown
-// when no node answer was forwarded; answered is false when no upstream answered with one. verdict
-// is what each attempt's answer is classified as (upstreamAnswerVerdict).
-func bestUpstreamAnswerClass(attempts relayEndAttempts, verdict func(*relayEndAttempt) *common.RouterError) (best relaycore.AnswerClass, answered bool) {
+// when no node answer was forwarded, and that answer's verdict; answered is false when no upstream
+// answered with one. verdictOf is what each attempt's answer is classified as
+// (upstreamAnswerVerdict).
+func bestUpstreamAnswerClass(attempts relayEndAttempts, verdictOf func(*relayEndAttempt) *common.RouterError) (best relaycore.AnswerClass, verdict *common.RouterError, answered bool) {
 	rank := map[relaycore.AnswerClass]int{
 		relaycore.AnswerClassRefusesUs:      0,
 		relaycore.AnswerClassThrottled:      1,
@@ -178,12 +230,13 @@ func bestUpstreamAnswerClass(attempts relayEndAttempts, verdict func(*relayEndAt
 		if !attempt.transport || attempt.statusCode < 400 {
 			continue
 		}
-		class := relaycore.ClassOfAnswer(attempt.statusCode, verdict(attempt), common.RelayResult{})
+		attemptVerdict := verdictOf(attempt)
+		class := relaycore.ClassOfAnswer(attempt.statusCode, attemptVerdict, common.RelayResult{})
 		if !answered || rank[class] > rank[best] {
-			best, answered = class, true
+			best, verdict, answered = class, attemptVerdict, true
 		}
 	}
-	return best, answered
+	return best, verdict, answered
 }
 
 // upstreamAnswerVerdict is the verdict an upstream's error status, attempt, is counted by. On

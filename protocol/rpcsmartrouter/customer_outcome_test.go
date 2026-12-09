@@ -86,26 +86,20 @@ func labelsHold(metric *dto.Metric, want map[string]string) bool {
 	return true
 }
 
-// counted is what the customer counters read after one request: the outcome series that moved and
-// the failure reason, "" when no failure was counted.
+// counted is what smartrouter_requests_outcome_total reads after one request: the outcome and
+// not_found of the series that moved.
 type counted struct {
 	outcome  string
 	notFound string
-	reason   string
 }
 
-// requireCountedOnce asserts the counters moved by exactly one request, under want, and nothing else.
+// requireCountedOnce asserts smartrouter_requests_outcome_total moved by exactly one request, under
+// want, and nothing else.
 func (c *outcomeCounters) requireCountedOnce(t *testing.T, want counted) {
 	t.Helper()
-	require.Equal(t, 1.0, c.sum(t, "smartrouter_customer_requests_total", nil), "exactly one request counted")
-	require.Equal(t, 1.0, c.sum(t, "smartrouter_customer_requests_total", map[string]string{"outcome": want.outcome, "not_found": want.notFound}),
+	require.Equal(t, 1.0, c.sum(t, "smartrouter_requests_outcome_total", nil), "exactly one request counted")
+	require.Equal(t, 1.0, c.sum(t, "smartrouter_requests_outcome_total", map[string]string{"outcome": want.outcome, "not_found": want.notFound}),
 		"counted as %s, not_found=%s", want.outcome, want.notFound)
-	if want.reason == "" {
-		require.Zero(t, c.sum(t, "smartrouter_customer_requests_failed_total", nil), "no failure counted")
-		return
-	}
-	require.Equal(t, 1.0, c.sum(t, "smartrouter_customer_requests_failed_total", nil), "exactly one failure counted")
-	require.Equal(t, 1.0, c.sum(t, "smartrouter_customer_requests_failed_total", map[string]string{"reason": want.reason}), "the failure's reason")
 }
 
 // sendCounted sends body through server as an HTTP listener does and counts it on c as the listener
@@ -151,7 +145,7 @@ func TestCustomerOutcome_JSONRPC(t *testing.T) {
 			name:  "a clean answer is a success",
 			nodes: []relayEndNode{{"node-a", relayEndReply(http.StatusOK, relayEndBalance, 0)}},
 			body:  relayEndRead,
-			want:  counted{outcome: "success", notFound: "false"},
+			want:  counted{outcome: "answer", notFound: "false"},
 		},
 		{
 			// Test 1: the client gets the node's revert, and only the caller-error count moves.
@@ -166,46 +160,47 @@ func TestCustomerOutcome_JSONRPC(t *testing.T) {
 			name:  "a null block from every provider is a not-found success",
 			nodes: []relayEndNode{{"node-a", relayEndReply(http.StatusOK, outcomeNullBlock, 0)}, {"node-b", relayEndReply(http.StatusOK, outcomeNullBlock, 0)}},
 			body:  outcomeBlock100,
-			want:  counted{outcome: "success", notFound: "true"},
+			want:  counted{outcome: "answer", notFound: "true"},
 		},
 		{
 			// Test 3.
 			name:  "a 503 from every provider is a failure",
 			nodes: []relayEndNode{{"node-a", relayEndReply(http.StatusServiceUnavailable, outcomeServiceBusy, 0)}, {"node-b", relayEndReply(http.StatusServiceUnavailable, outcomeServiceBusy, 0)}},
 			body:  relayEndRead,
-			want:  counted{outcome: "failure", notFound: "false", reason: metrics.FailureReasonProviderFault},
+			want:  counted{outcome: "provider_fault", notFound: "false"},
 		},
 		{
 			// Test 6.
 			name:  "pruned from every provider is a cannot-serve failure",
 			nodes: []relayEndNode{{"node-a", relayEndReply(http.StatusOK, outcomePruned, 0)}, {"node-b", relayEndReply(http.StatusOK, outcomePruned, 0)}},
 			body:  relayEndRead,
-			want:  counted{outcome: "failure", notFound: "false", reason: metrics.FailureReasonCannotServe},
+			want:  counted{outcome: "cannot_serve", notFound: "false"},
 		},
 		{
 			// Test 7.
 			name:  "an error no rule recognises is an unknown failure",
 			nodes: []relayEndNode{{"node-a", relayEndReply(http.StatusOK, outcomeNoRuleKnows, 0)}, {"node-b", relayEndReply(http.StatusOK, outcomeNoRuleKnows, 0)}},
 			body:  relayEndRead,
-			want:  counted{outcome: "failure", notFound: "false", reason: metrics.FailureReasonUnknown},
+			want:  counted{outcome: "unknown", notFound: "false"},
 		},
 		{
 			name:  "no provider answering is the router's no-answer failure",
 			nodes: []relayEndNode{{"node-a", nil}, {"node-b", nil}},
 			body:  relayEndRead,
-			want:  counted{outcome: "failure", notFound: "false", reason: metrics.FailureReasonNoProviderAnswer},
+			want:  counted{outcome: "router:NO_PROVIDER_ANSWER", notFound: "false"},
 		},
 		{
 			name: "no provider configured is the router's no-providers failure",
 			body: relayEndRead,
-			want: counted{outcome: "failure", notFound: "false", reason: metrics.FailureReasonNoProviders},
+			want: counted{outcome: "router:NO_PROVIDERS", notFound: "false"},
 		},
 		{
-			// REQUEST_REFUSED, counted under method="unparsed" since no method could be read.
-			name:  "a body that is not JSON is the caller's error",
+			// REQUEST_REFUSED on its own line beside caller_error (Part I R-D), counted under
+			// method="unparsed" since no method could be read.
+			name:  "a body that is not JSON is the router's refusal",
 			nodes: []relayEndNode{{"node-a", relayEndReply(http.StatusOK, relayEndBalance, 0)}},
 			body:  `{"jsonrpc":"2.0","id":1,"method":`,
-			want:  counted{outcome: "caller_error", notFound: "false"},
+			want:  counted{outcome: "router:REQUEST_REFUSED", notFound: "false"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -217,7 +212,8 @@ func TestCustomerOutcome_JSONRPC(t *testing.T) {
 	}
 }
 
-// A request refused before its method could be read is counted under method="unparsed".
+// A request refused before its method could be read is counted router:REQUEST_REFUSED (Part I R-C:
+// an unparseable request is refused) under method="unparsed".
 func TestCustomerOutcome_AnUnparsedRefusalIsCountedAsUnparsed(t *testing.T) {
 	rand.InitRandomSeed()
 	counters := newOutcomeCounters(t)
@@ -225,8 +221,9 @@ func TestCustomerOutcome_AnUnparsedRefusalIsCountedAsUnparsed(t *testing.T) {
 		relayEndNode{"node-a", relayEndReply(http.StatusOK, relayEndBalance, 0)}))
 	analytics, _, err := counters.sendCounted(t, server, "", `not json`, http.MethodPost, outcomeEthWaitShort)
 	require.Error(t, err)
-	require.Equal(t, metrics.RequestOutcomeCallerError, analytics.Outcome)
-	require.Equal(t, 1.0, counters.sum(t, "smartrouter_customer_requests_total", map[string]string{"method": metrics.UnparsedRequestMethod, "outcome": "caller_error"}))
+	require.Equal(t, metrics.RequestOutcomeRequestRefused, analytics.Outcome)
+	require.Equal(t, 1.0, counters.sum(t, "smartrouter_requests_outcome_total", map[string]string{"method": metrics.UnparsedRequestMethod, "outcome": "router:REQUEST_REFUSED"}))
+	require.Zero(t, counters.sum(t, "smartrouter_customer_requests_total", nil), "the customer families count no request without a method, as on main")
 }
 
 // Test 5: a caller's error moves nothing that counts against a provider: no failure sample for its
@@ -254,7 +251,7 @@ func TestCustomerOutcome_ACallersErrorCountsAgainstNoProvider(t *testing.T) {
 
 			nodeErrors := counters.sum(t, "smartrouter_node_errors_total", nil)
 			if tc.callerError {
-				require.Equal(t, 1.0, counters.sum(t, "smartrouter_customer_requests_total", map[string]string{"outcome": "caller_error"}))
+				require.Equal(t, 1.0, counters.sum(t, "smartrouter_requests_outcome_total", map[string]string{"outcome": "caller_error"}))
 				require.Zero(t, nodeErrors, "a caller's error is no provider's node error")
 				require.Zero(t, spy.failures.Load(), "a caller's error is no failure sample for the provider's score")
 				return
@@ -277,11 +274,11 @@ func TestCustomerOutcome_NotFoundRow(t *testing.T) {
 		request string
 		want    counted
 	}{
-		{"UNKNOWN_BLOCK", nearUnknownBlock, nearBlockAt, counted{outcome: "success", notFound: "true"}},
+		{"UNKNOWN_BLOCK", nearUnknownBlock, nearBlockAt, counted{outcome: "answer", notFound: "true"}},
 		{"INVALID_SHARD_ID", nearInvalidShard, nearChunkOfShard, counted{outcome: "caller_error", notFound: "false"}},
-		{"NOT_SYNCED_YET", nearNotSyncedYet, nearEarliestAvailable, counted{outcome: "failure", notFound: "false", reason: metrics.FailureReasonProviderFault}},
+		{"NOT_SYNCED_YET", nearNotSyncedYet, nearEarliestAvailable, counted{outcome: "provider_fault", notFound: "false"}},
 		// Test 7 as the ticket words it: a -32000 whose message no row matches.
-		{"a -32000 no row matches", nearNoRuleKnows, nearBlockAt, counted{outcome: "failure", notFound: "false", reason: metrics.FailureReasonUnknown}},
+		{"a -32000 no row matches", nearNoRuleKnows, nearBlockAt, counted{outcome: "unknown", notFound: "false"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			counters := newOutcomeCounters(t)
@@ -302,7 +299,57 @@ func TestCustomerOutcome_AnUnknownWriteIsAFailure(t *testing.T) {
 		relayEndNode{"node-a", relayEndSilent}, relayEndNode{"node-b", relayEndSilent}))
 	_, _, err := counters.sendCounted(t, server, "", relayEndWrite, http.MethodPost, 1500*time.Millisecond)
 	require.ErrorIs(t, err, errUnknownWriteOutcome)
-	counters.requireCountedOnce(t, counted{outcome: "failure", notFound: "false", reason: metrics.FailureReasonOutcomeUnknown})
+	counters.requireCountedOnce(t, counted{outcome: "router:OUTCOME_UNKNOWN", notFound: "false"})
+	require.Equal(t, 1.0, counters.sum(t, "smartrouter_requests_outcome_total", map[string]string{"write": "true", "write_outcome": "unknown", "client_gone": "false"}),
+		"a write, and the outcome its reply names (Part I R-D)")
+}
+
+// R-D's labels beside the outcome: a read is write="false" with write_outcome="none"; a write takes
+// the outcome its reply's Router-Write-Outcome names; a client that hung up first is client_gone,
+// and with no reply chosen the request is router:NO_PROVIDER_ANSWER, a write's outcome unknown.
+func TestCustomerOutcome_WhatIsCountedBesideTheOutcome(t *testing.T) {
+	gone, hangUp := context.WithCancel(context.Background())
+	hangUp()
+	rejected := &common.RelayResult{Reply: &pairingtypes.RelayReply{Metadata: []pairingtypes.Metadata{{Name: common.WRITE_OUTCOME_HEADER_NAME, Value: "rejected"}}}}
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		in   relayEndInput
+		end  *relayEnd
+		from customerOutcome
+		want customerOutcome
+	}{
+		{"a read", context.Background(), relayEndInput{}, &relayEnd{hasReply: true}, outcomeAnswer, outcomeAnswer},
+		{
+			"a write its reply names", context.Background(),
+			relayEndInput{result: rejected},
+			&relayEnd{stateful: true, hasReply: true}, outcomeCallerError,
+			customerOutcome{outcome: metrics.RequestOutcomeCallerError, write: true, writeOutcome: "rejected"},
+		},
+		{
+			"a write that may have run, its reply naming none", context.Background(),
+			relayEndInput{},
+			&relayEnd{stateful: true}, outcomeOf(metrics.RequestOutcomeOutcomeUnknown),
+			customerOutcome{outcome: metrics.RequestOutcomeOutcomeUnknown, write: true, writeOutcome: "unknown"},
+		},
+		{
+			"a client gone after its reply was chosen", gone,
+			relayEndInput{},
+			&relayEnd{hasReply: true}, outcomeAnswer,
+			customerOutcome{outcome: metrics.RequestOutcomeAnswer, clientGone: true},
+		},
+		{
+			"a client gone before any reply", gone,
+			relayEndInput{err: context.Canceled, cause: context.Canceled},
+			&relayEnd{stateful: true}, outcomeOf(metrics.RequestOutcomeRouterFault),
+			customerOutcome{outcome: metrics.RequestOutcomeNoProviderAnswer, write: true, writeOutcome: "unknown", clientGone: true},
+		},
+		{"not counted stays not counted", gone, relayEndInput{}, &relayEnd{}, customerOutcome{}, customerOutcome{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, tc.from.ofRequest(tc.ctx, tc.in, tc.end))
+		})
+	}
 }
 
 // The same rule on the other interfaces, each through the real router with its bundled or test spec.
@@ -323,7 +370,7 @@ func TestCustomerOutcome_EveryInterface(t *testing.T) {
 			},
 			nodes: []relayEndNode{{"node-a", relayEndReply(http.StatusOK, `{"jsonrpc":"2.0","id":1,"result":{"node_info":{"network":"cosmoshub-4"},"sync_info":{"latest_block_height":"100"}}}`, 0)}},
 			body:  `{"jsonrpc":"2.0","method":"status","params":{},"id":1}`,
-			want:  counted{outcome: "success", notFound: "false"},
+			want:  counted{outcome: "answer", notFound: "false"},
 		},
 		{
 			name: "Tendermint RPC: a 503 from every provider is a failure", chainID: "COSMOSHUB", apiInterface: spectypes.APIInterfaceTendermintRPC,
@@ -332,7 +379,7 @@ func TestCustomerOutcome_EveryInterface(t *testing.T) {
 			},
 			nodes: []relayEndNode{{"node-a", relayEndReply(http.StatusServiceUnavailable, outcomeServiceBusy, 0)}, {"node-b", relayEndReply(http.StatusServiceUnavailable, outcomeServiceBusy, 0)}},
 			body:  `{"jsonrpc":"2.0","method":"status","params":{},"id":1}`,
-			want:  counted{outcome: "failure", notFound: "false", reason: metrics.FailureReasonProviderFault},
+			want:  counted{outcome: "provider_fault", notFound: "false"},
 		},
 		{
 			name: "REST: an address the chain cannot decode is the caller's error", chainID: "COSMOSHUB", apiInterface: spectypes.APIInterfaceRest,
@@ -350,7 +397,7 @@ func TestCustomerOutcome_EveryInterface(t *testing.T) {
 			name: "GraphQL: a write a node took is a success", chainID: "SUI", apiInterface: spectypes.APIInterfaceGraphQL, parser: relayEndSuiGraphQLParser,
 			nodes: []relayEndNode{{"node-a", relayEndReply(http.StatusOK, `{"data":{"executeTransaction":{"effects":{"status":"SUCCESS","digest":"`+relayEndSuiDigest+`"}}}}`, 0)}},
 			body:  relayEndSuiGraphQLSubmit, connection: http.MethodPost,
-			want: counted{outcome: "success", notFound: "false"},
+			want: counted{outcome: "answer", notFound: "false"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -372,13 +419,13 @@ func TestCustomerOutcome_GRPCStatusesByClass(t *testing.T) {
 		want    customerOutcome
 	}{
 		{"InvalidArgument is the caller's", codes.InvalidArgument, "invalid address: decoding bech32 failed", outcomeCallerError},
-		{"Unavailable is a provider fault", codes.Unavailable, "connection closed", outcomeFailure(metrics.FailureReasonProviderFault)},
-		{"ResourceExhausted is a throttle", codes.ResourceExhausted, "rate limit exceeded", outcomeFailure(metrics.FailureReasonThrottled)},
+		{"Unavailable is a provider fault", codes.Unavailable, "connection closed", outcomeOf(metrics.RequestOutcomeProviderFault)},
+		{"ResourceExhausted is a throttle", codes.ResourceExhausted, "rate limit exceeded", outcomeOf(metrics.RequestOutcomeThrottled)},
 		// NODE_DATA_NOT_HELD names no reason, so it is no not-found row: "cannot serve here".
-		{"NotFound is cannot serve here", codes.NotFound, "block 17 not found", outcomeFailure(metrics.FailureReasonCannotServe)},
+		{"NotFound is cannot serve here", codes.NotFound, "block 17 not found", outcomeOf(metrics.RequestOutcomeCannotServe)},
 		// UNAUTHENTICATED and PERMISSION_DENIED have no gRPC row yet (ticket 5132's status rules): they
 		// read as unknown, and are counted so, until a row gives them a class.
-		{"Unauthenticated has no row yet", codes.Unauthenticated, "invalid api key", outcomeFailure(metrics.FailureReasonUnknown)},
+		{"Unauthenticated has no row yet", codes.Unauthenticated, "invalid api key", outcomeOf(metrics.RequestOutcomeUnknown)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			verdict := common.ClassifyError(nil, common.ChainFamilyUnknown, common.TransportGRPC, int(tc.code), tc.message)
@@ -391,8 +438,9 @@ func TestCustomerOutcome_GRPCStatusesByClass(t *testing.T) {
 	}
 }
 
-// The router's own replies, each counted as the failure it is, and a refusal of the request as the
-// caller's error.
+// The router's own replies, each counted router:<code> (Part I R-D), a refusal of the client's own
+// request router:REQUEST_REFUSED, and a cross-validated request not at all: R-D leaves it to
+// smartrouter_cross_validation_*.
 func TestCustomerOutcome_TheRoutersOwnReplies(t *testing.T) {
 	pinNotConfigured := fmt.Errorf("%w: %w", routersession.SelectedProviderUnavailableError, routersession.SelectedProviderNotConfiguredError)
 	for _, tc := range []struct {
@@ -402,24 +450,26 @@ func TestCustomerOutcome_TheRoutersOwnReplies(t *testing.T) {
 		result  *common.RelayResult
 		want    customerOutcome
 	}{
-		{"a pin on a provider that cannot be asked", relayOutcomeRejectedBeforeDispatch, routersession.SelectedProviderUnavailableError, nil, outcomeFailure(metrics.FailureReasonProviderUnavailable)},
-		{"a pin on a name the router does not have", relayOutcomeRejectedBeforeDispatch, pinNotConfigured, nil, outcomeCallerError},
-		{"no provider in the pool", relayOutcomeRejectedBeforeDispatch, routersession.PairingListEmptyError, nil, outcomeFailure(metrics.FailureReasonNoProviders)},
-		{"every endpoint disabled", relayOutcomeRejectedBeforeDispatch, routersession.AllProviderEndpointsDisabledError, nil, outcomeFailure(metrics.FailureReasonNoProviders)},
+		{"a pin on a provider that cannot be asked", relayOutcomeRejectedBeforeDispatch, routersession.SelectedProviderUnavailableError, nil, outcomeOf(metrics.RequestOutcomeProviderUnavailable)},
+		{"a pin on a name the router does not have", relayOutcomeRejectedBeforeDispatch, pinNotConfigured, nil, outcomeRefused},
+		{"no provider in the pool", relayOutcomeRejectedBeforeDispatch, routersession.PairingListEmptyError, nil, outcomeOf(metrics.RequestOutcomeNoProviders)},
+		{"every endpoint disabled", relayOutcomeRejectedBeforeDispatch, routersession.AllProviderEndpointsDisabledError, nil, outcomeOf(metrics.RequestOutcomeNoProviders)},
 		{
 			"cross-validation that cannot be staffed", relayOutcomeNoAnswer, errors.New("cross-validation failed"),
-			&common.RelayResult{CrossValidationFailureReason: common.CrossValidationReasonInsufficientCapacity}, outcomeFailure(metrics.FailureReasonNoProviders),
+			&common.RelayResult{CrossValidationFailureReason: common.CrossValidationReasonInsufficientCapacity},
+			customerOutcome{},
 		},
 		{
 			"cross-validation whose providers disagree", relayOutcomeNoAnswer, errors.New("cross-validation failed"),
-			&common.RelayResult{CrossValidationFailureReason: common.CrossValidationReasonNoAgreement}, outcomeFailure(metrics.FailureReasonNoProviderAnswer),
+			&common.RelayResult{CrossValidationFailureReason: common.CrossValidationReasonNoAgreement},
+			customerOutcome{},
 		},
-		{"headers the caller sent that the router cannot use", relayOutcomeRejectedBeforeDispatch, common.NewCallerRefusal("invalid cross-validation max-participants: must be a positive integer"), nil, outcomeCallerError},
-		{"a batch over the limit", relayOutcomeRejectedBeforeDispatch, chainlib.ErrBatchRequestSizeExceeded, nil, outcomeCallerError},
-		{"the budget ran out before a provider was asked", relayOutcomeRejectedBeforeDispatch, context.DeadlineExceeded, nil, outcomeFailure(metrics.FailureReasonNoProviderAnswer)},
-		{"no provider answered", relayOutcomeNoAnswer, errors.New("failed relay, insufficient results"), nil, outcomeFailure(metrics.FailureReasonNoProviderAnswer)},
-		{"the router's own machinery", relayOutcomeRouterError, routerFault{errors.New("lost the result")}, nil, outcomeFailure(metrics.FailureReasonRouterFault)},
-		{"a write that may have run", relayOutcomeWriteUnknown, &unclearWriteError{reason: "a node did not answer"}, nil, outcomeFailure(metrics.FailureReasonOutcomeUnknown)},
+		{"headers the caller sent that the router cannot use", relayOutcomeRejectedBeforeDispatch, common.NewCallerRefusal("invalid cross-validation max-participants: must be a positive integer"), nil, outcomeRefused},
+		{"a batch over the limit", relayOutcomeRejectedBeforeDispatch, chainlib.ErrBatchRequestSizeExceeded, nil, outcomeRefused},
+		{"the budget ran out before a provider was asked", relayOutcomeRejectedBeforeDispatch, context.DeadlineExceeded, nil, outcomeOf(metrics.RequestOutcomeNoProviderAnswer)},
+		{"no provider answered", relayOutcomeNoAnswer, errors.New("failed relay, insufficient results"), nil, outcomeOf(metrics.RequestOutcomeNoProviderAnswer)},
+		{"the router's own machinery", relayOutcomeRouterError, routerFault{errors.New("lost the result")}, nil, outcomeOf(metrics.RequestOutcomeRouterFault)},
+		{"a write that may have run", relayOutcomeWriteUnknown, &unclearWriteError{reason: "a node did not answer"}, nil, outcomeOf(metrics.RequestOutcomeOutcomeUnknown)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			end := &relayEnd{outcome: tc.outcome}
@@ -439,9 +489,9 @@ func TestCustomerOutcome_AnUpstreamsErrorStatusByItsClass(t *testing.T) {
 		attempts relayEndAttempts
 		want     customerOutcome
 	}{
-		{"a 429 beats a 403", relayEndAttempts{attempt(http.StatusForbidden), attempt(http.StatusTooManyRequests)}, outcomeFailure(metrics.FailureReasonThrottled)},
-		{"a 403 alone refuses the router", relayEndAttempts{attempt(http.StatusForbidden)}, outcomeFailure(metrics.FailureReasonRefusesUs)},
-		{"an attempt with no status is no answer", relayEndAttempts{{transport: true}}, outcomeFailure(metrics.FailureReasonNoProviderAnswer)},
+		{"a 429 beats a 403", relayEndAttempts{attempt(http.StatusForbidden), attempt(http.StatusTooManyRequests)}, outcomeOf(metrics.RequestOutcomeThrottled)},
+		{"a 403 alone refuses the router", relayEndAttempts{attempt(http.StatusForbidden)}, outcomeOf(metrics.RequestOutcomeAccessRefused)},
+		{"an attempt with no status is no answer", relayEndAttempts{{transport: true}}, outcomeOf(metrics.RequestOutcomeNoProviderAnswer)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			end := &relayEnd{outcome: relayOutcomeNoAnswer, attempts: tc.attempts}
@@ -470,7 +520,7 @@ func TestCustomerOutcome_ACallersMistakeInsideA5xxIsTheCallersError(t *testing.T
 		{"-32602 under a 500", invalidParams, outcomeEthCall, counted{outcome: "caller_error", notFound: "false"}},
 		{"a revert under a 500", revertedCode3, outcomeEthCall, counted{outcome: "caller_error", notFound: "false"}},
 		// The control: a well-formed error no row matches is decided by its 500, a provider fault.
-		{"an error no row matches under a 500", outcomeNoRuleKnows, relayEndRead, counted{outcome: "failure", notFound: "false", reason: metrics.FailureReasonProviderFault}},
+		{"an error no row matches under a 500", outcomeNoRuleKnows, relayEndRead, counted{outcome: "provider_fault", notFound: "false"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			counters := newOutcomeCounters(t)
@@ -495,25 +545,21 @@ func TestCustomerOutcome_NoProvidersOnlyWhenNothingWasSent(t *testing.T) {
 		attempts relayEndAttempts
 		want     customerOutcome
 	}{
-		{"the pool emptied before any provider was asked", routersession.PairingListEmptyError, nil, outcomeFailure(metrics.FailureReasonNoProviders)},
-		{"the pool emptied after a provider was asked", routersession.PairingListEmptyError, sent, outcomeFailure(metrics.FailureReasonNoProviderAnswer)},
-		{"every endpoint disabled after a provider was asked", routersession.AllProviderEndpointsDisabledError, sent, outcomeFailure(metrics.FailureReasonNoProviderAnswer)},
-		{"every provider too far behind, after a provider was asked", routersession.ConsistencyPreValidationError, sent, outcomeFailure(metrics.FailureReasonNoProviderAnswer)},
-		{"the pool emptied after an attempt that was never sent", routersession.PairingListEmptyError, notSent, outcomeFailure(metrics.FailureReasonNoProviders)},
+		{"the pool emptied before any provider was asked", routersession.PairingListEmptyError, nil, outcomeOf(metrics.RequestOutcomeNoProviders)},
+		{"the pool emptied after a provider was asked", routersession.PairingListEmptyError, sent, outcomeOf(metrics.RequestOutcomeNoProviderAnswer)},
+		{"every endpoint disabled after a provider was asked", routersession.AllProviderEndpointsDisabledError, sent, outcomeOf(metrics.RequestOutcomeNoProviderAnswer)},
+		{"every provider too far behind, after a provider was asked", routersession.ConsistencyPreValidationError, sent, outcomeOf(metrics.RequestOutcomeNoProviderAnswer)},
+		{"the pool emptied after an attempt that was never sent", routersession.PairingListEmptyError, notSent, outcomeOf(metrics.RequestOutcomeNoProviders)},
 		// A JSON gRPC request the router could build for no provider says itself that no node got it.
-		{"a gRPC request built for no provider", common.GRPCRequestNotSentError, notSent, outcomeFailure(metrics.FailureReasonNoProviders)},
-		{"a pinned provider that already failed this request", routersession.SelectedProviderAlreadyFailedError, sent, outcomeFailure(metrics.FailureReasonProviderUnavailable)},
+		{"a gRPC request built for no provider", common.GRPCRequestNotSentError, notSent, outcomeOf(metrics.RequestOutcomeNoProviders)},
+		{"a pinned provider that already failed this request", routersession.SelectedProviderAlreadyFailedError, sent, outcomeOf(metrics.RequestOutcomeProviderUnavailable)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			end := &relayEnd{outcome: relayOutcomeNoAnswer, attempts: tc.attempts}
 			require.Equal(t, tc.want, customerOutcomeOf(relayEndInput{err: tc.err, cause: tc.err}, end, nil))
 			// The counter and the reply name the failure alike.
 			code := chainlib.NotServedRouterReplyCode(tc.err, len(tc.attempts) == tc.attempts.notSent())
-			require.Equal(t, map[string]string{
-				chainlib.RouterReplyNoProviders.Name:         metrics.FailureReasonNoProviders,
-				chainlib.RouterReplyNoProviderAnswer.Name:    metrics.FailureReasonNoProviderAnswer,
-				chainlib.RouterReplyProviderUnavailable.Name: metrics.FailureReasonProviderUnavailable,
-			}[code.Name], tc.want.reason)
+			require.Equal(t, metrics.RequestOutcome("router:"+code.Name), tc.want.outcome)
 		})
 	}
 }

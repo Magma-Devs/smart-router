@@ -12,53 +12,69 @@ const (
 	DefaultSubscriptionDeliveryCU uint64 = 10
 )
 
-// RequestOutcome is how a client request counts toward the success rate (Part I R-D, R-F and R-0.3;
-// MAG-5250), on every interface: a success or a failure inside the rate, or a caller's error, which
-// is its own number outside it.
+// RequestOutcome is the outcome a client request is counted under on
+// smartrouter_requests_outcome_total: the class of the reply the client got, from Part I R-D's closed
+// list, the same on every interface (MAG-5250). No other value is allowed: a new one is a rulebook
+// change, and SetRelayMetrics counts nothing under a value outside the list.
 type RequestOutcome string
 
 const (
-	// RequestOutcomeSuccess: an answer (C1), a null or empty one included, or a forwarded not-found
-	// reply (RelayMetrics.NotFound).
-	RequestOutcomeSuccess RequestOutcome = "success"
-	// RequestOutcomeFailure: the router's own error reply, a write whose outcome is unknown, or a
-	// final provider fault, throttle, refusal of the router, unknown reply or "cannot serve here"
-	// (RelayMetrics.FailureReason says which).
-	RequestOutcomeFailure RequestOutcome = "failure"
-	// RequestOutcomeCallerError: the caller's mistake (C2), a request the router refused included. A
-	// caller's error never counts against a provider or the router (Part I R-0.3).
+	// Caller errors, each its own number outside the success rate and never a failure (Part I R-0.3):
+	// a C2 reply whose reason is invalid, and one whose reason is over_limit.
 	RequestOutcomeCallerError RequestOutcome = "caller_error"
+	RequestOutcomeOverLimit   RequestOutcome = "over_limit"
+	// RequestOutcomeAnswer is the success: a node's answer (C1), a null or empty one and a cache hit
+	// included, and a forwarded not-found reply, which has no outcome of its own (not_found="true").
+	RequestOutcomeAnswer RequestOutcome = "answer"
+	// Failures, by the class of the node reply the client got: C3 other than a not-found row, C4, C5,
+	// C6, and an error no row recognises.
+	RequestOutcomeCannotServe   RequestOutcome = "cannot_serve"
+	RequestOutcomeThrottled     RequestOutcome = "throttled"
+	RequestOutcomeProviderFault RequestOutcome = "provider_fault"
+	RequestOutcomeAccessRefused RequestOutcome = "access_refused"
+	RequestOutcomeUnknown       RequestOutcome = "unknown"
+	// The router's own replies, router:<code>. REQUEST_REFUSED and CLIENT_RATE_LIMITED refuse the
+	// client's own request: they are reported on their own line beside caller_error, outside the
+	// success rate. The others are failures.
+	RequestOutcomeRequestRefused      RequestOutcome = "router:REQUEST_REFUSED"
+	RequestOutcomeClientRateLimited   RequestOutcome = "router:CLIENT_RATE_LIMITED"
+	RequestOutcomeNoProviders         RequestOutcome = "router:NO_PROVIDERS"
+	RequestOutcomeNoProviderAnswer    RequestOutcome = "router:NO_PROVIDER_ANSWER"
+	RequestOutcomeOutcomeUnknown      RequestOutcome = "router:OUTCOME_UNKNOWN"
+	RequestOutcomeRouterFault         RequestOutcome = "router:ROUTER_FAULT"
+	RequestOutcomeProviderUnavailable RequestOutcome = "router:PROVIDER_UNAVAILABLE"
 )
 
-// The reasons a failure is counted under (RelayMetrics.FailureReason), the reason label of
-// smartrouter_customer_requests_failed_total.
+// requestOutcomes is R-D's closed list.
+var requestOutcomes = map[RequestOutcome]bool{
+	RequestOutcomeCallerError: true, RequestOutcomeOverLimit: true, RequestOutcomeAnswer: true,
+	RequestOutcomeCannotServe: true, RequestOutcomeThrottled: true, RequestOutcomeProviderFault: true,
+	RequestOutcomeAccessRefused: true, RequestOutcomeUnknown: true,
+	RequestOutcomeRequestRefused: true, RequestOutcomeClientRateLimited: true, RequestOutcomeNoProviders: true,
+	RequestOutcomeNoProviderAnswer: true, RequestOutcomeOutcomeUnknown: true, RequestOutcomeRouterFault: true,
+	RequestOutcomeProviderUnavailable: true,
+}
+
+// The write_outcome values of smartrouter_requests_outcome_total (Part I R-D, R-L): what the reply
+// told the client about its write, from its Router-Write-Outcome header; none on a read and on a write
+// whose node 2xx body was forwarded without one.
 const (
-	// The router's own replies: no provider can serve the request, none answered, the pinned one
-	// cannot be asked, or the router itself failed.
-	FailureReasonNoProviders         = "no_providers"
-	FailureReasonNoProviderAnswer    = "no_provider_answer"
-	FailureReasonProviderUnavailable = "provider_unavailable"
-	FailureReasonRouterFault         = "router_fault"
-	// FailureReasonOutcomeUnknown: a write that may have run, answered with the router's
-	// OUTCOME_UNKNOWN.
-	FailureReasonOutcomeUnknown = "outcome_unknown"
-	// The reply the client got, by its class: a provider fault (C5), a throttle (C4), a provider
-	// refusing the router (C6), "cannot serve here" (C3 other than a not-found row: pruned, behind,
-	// method off) and an error no rule recognises (Part I R-G).
-	FailureReasonProviderFault = "provider_fault"
-	FailureReasonThrottled     = "throttled"
-	FailureReasonRefusesUs     = "refuses_us"
-	FailureReasonCannotServe   = "cannot_serve"
-	FailureReasonUnknown       = "unknown"
-	// FailureReasonUnclassified: a failed request the router did not classify, a failed subscribe
-	// today (the subscription chapter is not built).
-	FailureReasonUnclassified = "unclassified"
+	WriteOutcomeAccepted = "accepted"
+	WriteOutcomeRejected = "rejected"
+	WriteOutcomeNotSent  = "not_sent"
+	WriteOutcomeUnknown  = "unknown"
+	WriteOutcomeNone     = "none"
 )
 
-// UnparsedRequestMethod is the method label of a request the router refused before it could read
-// its method (a body that is not JSON, an empty batch, a batch over the limit): it is counted as the
-// caller's error under this name.
+// UnparsedRequestMethod is the method label, on smartrouter_requests_outcome_total, of a request the
+// router refused before it could read its method (a body that is not JSON, an empty batch, a batch
+// over the limit).
 const UnparsedRequestMethod = "unparsed"
+
+// DefaultMethodRedacted is the method label, on smartrouter_requests_outcome_total, of an unlisted
+// api a request named by URL (REST, Tendermint URI), withheld as relay_end.method withholds it: the
+// path may carry a credential (Part I R-D).
+const DefaultMethodRedacted = defaultMethodPrefix + "REDACTED"
 
 type RelayMetrics struct {
 	ProjectHash string
@@ -66,14 +82,25 @@ type RelayMetrics struct {
 	ChainID     string
 	APIType     string
 	Latency     int64
-	// Success is whether the router returned a reply without an error. The usage events carry it as
-	// before; the success rate reads Outcome instead.
+	// Success is whether the router returned a reply without an error. The usage events and
+	// smartrouter_customer_requests_total read it; smartrouter_requests_outcome_total reads Outcome.
 	Success bool
-	// Outcome, FailureReason and NotFound are how the request counts toward the success rate, set by
-	// the router once the request ends (MAG-5250). An empty Outcome is read from the error alone.
-	Outcome             RequestOutcome
-	FailureReason       string
-	NotFound            bool
+	// Outcome and the fields after it are how the request is counted on
+	// smartrouter_requests_outcome_total (Part I R-D, MAG-5250), set by the router once the request
+	// ends. An empty Outcome is not counted there: a request the router did not classify (a
+	// subscribe or unsubscribe, a cross-validated request), which Part I counts elsewhere.
+	Outcome RequestOutcome
+	// NotFound marks an answer that is a forwarded not-found reply.
+	NotFound bool
+	// Write marks a write; WriteOutcome is its Router-Write-Outcome, WriteOutcomeNone when the reply
+	// carries none.
+	Write        bool
+	WriteOutcome string
+	// ClientGone marks a request whose client hung up before the reply.
+	ClientGone bool
+	// MethodWithheld marks an unlisted api the request named by URL: its method label is
+	// DefaultMethodRedacted.
+	MethodWithheld      bool
 	ComputeUnits        uint64
 	Origin              string
 	ApiMethod           string
@@ -87,25 +114,6 @@ type RelayMetrics struct {
 	IsBatch         bool
 	// Incident tracking fields — set during relay processing
 	HedgeCount uint64 // number of hedge relays sent by the batch ticker for this request
-}
-
-// requestOutcome is how the request counts toward the success rate: the router's Outcome when it set
-// one, else, from err alone, a success or an unclassified failure.
-func (rm *RelayMetrics) requestOutcome(err error) (outcome RequestOutcome, reason string, notFound bool) {
-	switch {
-	case rm.Outcome == RequestOutcomeFailure:
-		reason = rm.FailureReason
-		if reason == "" {
-			reason = FailureReasonUnclassified
-		}
-		return RequestOutcomeFailure, reason, false
-	case rm.Outcome != "":
-		return rm.Outcome, "", rm.Outcome == RequestOutcomeSuccess && rm.NotFound
-	case err == nil:
-		return RequestOutcomeSuccess, "", false
-	default:
-		return RequestOutcomeFailure, FailureReasonUnclassified, false
-	}
 }
 
 func NewRelayAnalytics(projectHash, chainId, apiType string) *RelayMetrics {

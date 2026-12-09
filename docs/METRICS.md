@@ -477,14 +477,13 @@ of any routing decision. Requests without it are counted under
 
 Each client request is counted once, after the reply, with its final outcome.
 A subscribe is counted once, whether it succeeds or fails; the pushes on an
-open subscription are not. A request the router refused before it could read
-its method (a body that is not JSON, an empty batch, a batch over the limit) is
-the caller's error, counted under `method="unparsed"`.
+open subscription are not. A
+request the router could not parse is not counted.
 
 | Metric | Type | Labels | Description |
 | --- | --- | --- | --- |
-| `smartrouter_customer_requests_total` | Counter | `spec`, `apiInterface`, `customer`, `method`, `outcome`, `not_found` | Client requests, by outcome (below). |
-| `smartrouter_customer_requests_failed_total` | Counter | `spec`, `apiInterface`, `customer`, `method`, `reason` | Client requests that failed, by reason (below). A caller's error is never one. |
+| `smartrouter_customer_requests_total` | Counter | `spec`, `apiInterface`, `customer`, `method` | Client requests. |
+| `smartrouter_customer_requests_failed_total` | Counter | `spec`, `apiInterface`, `customer`, `method` | Client requests that ended in an error to the client. |
 | `smartrouter_customer_end_to_end_latency_milliseconds` | Histogram | `spec`, `apiInterface`, `customer` | Latency of successful client requests. No `method`: it is the family whose series multiply. |
 | `smartrouter_customer_overflow_total` | Counter | `spec` | Values collapsed to `customer="other"`. |
 
@@ -495,53 +494,74 @@ as `DefaultDappID`. Non-zero
 `smartrouter_customer_overflow_total` means that spec's per-customer numbers
 are lossy. `method` is normalized as on `smartrouter_requests_total`.
 
-**One success-rate rule on every interface (MAG-5250).** The success rate
-counts only failures of the router and of providers (Part I R-D). A not-found
-reply is a success: everything worked, the data just isn't there (R-F). The
-caller's mistake is its own number, outside the rate, and never counts against
-a provider or the router (R-0.3). JSON-RPC, Tendermint RPC, REST, GraphQL and
-gRPC are counted by the same rule.
-
-| `outcome` | What the client got |
-| --- | --- |
-| `success` | An answer, a null or empty one included. A forwarded not-found reply too, with `not_found="true"`: a chain's not-found row (a C3 verdict whose reason is `not_found`), or an answer the router reads as "this provider does not hold the record" (a JSON-RPC null for a block named by its number, bitcoind's -5, Sui's null transaction). |
-| `failure` | The router's own error reply, a write whose outcome is unknown, or a final provider fault, throttle, refusal of the router, unknown reply or "cannot serve here". |
-| `caller_error` | The caller's mistake (C2, such as `execution reverted`), or a request the router refused (`REQUEST_REFUSED`: a body that is not JSON, a batch over the limit, a `router-select-provider` name the router does not have, cross-validation headers it cannot use). |
-
-| `reason` | Failure |
-| --- | --- |
-| `no_providers` | No provider can serve the request (none in the pool, every endpoint disabled, cross-validation that cannot be staffed). |
-| `no_provider_answer` | No provider answered: refused, dropped, timed out, or cross-validation whose providers did not agree. |
-| `provider_unavailable` | The pinned provider cannot be asked. |
-| `router_fault` | The router itself failed. |
-| `outcome_unknown` | A write that may have run, answered with the router's `OUTCOME_UNKNOWN`. |
-| `provider_fault` | The reply the client got is a provider fault (C5): a 5xx, a node that is syncing or broken. |
-| `throttled` | The reply is a provider's rate limit (C4). |
-| `refuses_us` | The reply is a provider refusing the router's key or plan (C6: 401, 402, 403). |
-| `cannot_serve` | The reply says the provider cannot serve it here (C3 other than a not-found row: pruned, behind the block asked for, method off on every provider asked). |
-| `unknown` | The reply is an error no rule recognises (Part I R-G). |
-| `unclassified` | A failed subscribe: the subscription rules are not built yet. |
-
-The class is today's verdict for the reply. On an EVM chain a -32000 that no
-row matches is still read as the node software's server error, so it counts as
-`provider_fault`, not `unknown`; a verdict that declares no reason (such as
-`CHAIN_BLOCK_NOT_FOUND`) is "cannot serve here", not a not-found row. Until
-the router reads Cardano's REST not-found row (rows are read on a 2xx only
-today), its Blockfrost 404 is not a not-found success: don't read Cardano's
-rate before then.
-
 ```promql
 # requests per customer per chain
 sum by (customer, spec) (increase(smartrouter_customer_requests_total[1h]))
-# success rate per customer and method: caller errors are outside it
-sum by (customer, method) (rate(smartrouter_customer_requests_total{outcome="success"}[5m]))
-  / sum by (customer, method) (rate(smartrouter_customer_requests_total{outcome!="caller_error"}[5m]))
-# caller errors per customer
-sum by (customer, spec) (increase(smartrouter_customer_requests_total{outcome="caller_error"}[1h]))
-# failures by reason
-sum by (spec, reason) (rate(smartrouter_customer_requests_failed_total[5m]))
+# success rate per customer and method
+1 - sum by (customer, method) (rate(smartrouter_customer_requests_failed_total[5m]))
+  / sum by (customer, method) (rate(smartrouter_customer_requests_total[5m]))
 # p95 per customer per chain
 histogram_quantile(0.95, sum by (customer, spec, le) (rate(smartrouter_customer_end_to_end_latency_milliseconds_bucket[5m])))
+```
+
+#### Per request outcome — the success rate (MAG-5250)
+
+`smartrouter_requests_outcome_total` counts each client request once, by the
+class of the reply the client got, from Part I R-D's closed list. It is one
+rule on every interface: JSON-RPC, Tendermint RPC, REST, GraphQL and gRPC. It
+sits beside the per-customer families above, which keep their meaning; whether
+those are retired, kept or dual-written is a release step.
+
+| Metric | Type | Labels | Description |
+| --- | --- | --- | --- |
+| `smartrouter_requests_outcome_total` | Counter | `spec`, `apiInterface`, `customer`, `method`, `outcome`, `write_outcome`, `write`, `not_found`, `client_gone` | Client requests, by outcome (below). |
+
+| `outcome` | What the client got | In the success rate |
+| --- | --- | --- |
+| `answer` | A node's answer (C1), a null or empty one and a cache hit included. A forwarded not-found reply too, with `not_found="true"`: a chain's not-found row (a C3 verdict whose reason is `not_found`), or an answer the router reads as "this provider does not hold the record" (a JSON-RPC null for a block named by its number, bitcoind's -5, Sui's null transaction). | success |
+| `caller_error` | The caller's mistake (C2, reason `invalid`), such as `execution reverted`. | outside |
+| `over_limit` | The caller's request over a limit every node enforces (C2, reason `over_limit`): a chain row that declares the reason, or a bare REST 413. | outside |
+| `cannot_serve` | C3 other than a not-found row: pruned, behind the block asked for, method off, a bare REST 404, 405, 410 or 501. | failure |
+| `throttled` | A provider's rate limit (C4). | failure |
+| `provider_fault` | A provider fault (C5): a 5xx, a node that is syncing or broken. | failure |
+| `access_refused` | A provider refusing the router's key or plan (C6: 401, 402, 403). | failure |
+| `unknown` | An error no row recognises (Part I R-G). | failure |
+| `router:REQUEST_REFUSED`, `router:CLIENT_RATE_LIMITED` | The router refused the client's own request (a body that is not JSON, a batch over the limit, a `router-select-provider` name the router does not have, headers it cannot use). | outside |
+| `router:NO_PROVIDERS`, `router:NO_PROVIDER_ANSWER`, `router:OUTCOME_UNKNOWN`, `router:ROUTER_FAULT`, `router:PROVIDER_UNAVAILABLE` | The router's own reply. | failure |
+
+`write="true"` marks a write; `write_outcome` is the outcome its reply's
+`Router-Write-Outcome` names (`accepted`, `rejected`, `not_sent`, `unknown`),
+`none` on a read and on a write whose reply names none. `client_gone="true"`
+marks a request whose client hung up first; it is outside the success rate.
+Only WebSocket and gRPC see a hang-up today (the HTTP listeners build the
+request context from `Background`), so on HTTP the series reads zero and is no
+evidence. `customer` and `method` are normalized as on
+`smartrouter_customer_requests_total`, except an unlisted api a request named
+by URL (REST, Tendermint URI), which is `method="Default-REDACTED"` as in
+`relay_end.method`, and a request refused before its method could be read,
+which is `method="unparsed"`. Cross-validated, subscribe and unsubscribe
+requests are not counted here.
+
+The class is today's verdict for the reply. On an EVM chain a -32000 that no
+row matches is still read as the node software's server error, so it counts as
+`provider_fault`, not `unknown`. A verdict that declares no reason (such as
+`CHAIN_BLOCK_NOT_FOUND`) is `cannot_serve`, not a not-found row, and the
+router's own C2 verdicts declare no reason, so only a chain row's or a bare
+REST 413 counts `over_limit`. A chain's spec rows act only once the spec-rows
+stage reads them (`reads` or `all`; the default is `shadow`): until then
+Cardano's Blockfrost not-found 404 counts `cannot_serve`, not a not-found
+answer, so don't read Cardano's rate before the stage moves. A batch counts
+once, by the router's verdict on the whole reply: a batch with some failed
+elements counts `answer` until the worst-element order (Part I R-O) is built.
+
+```promql
+# success rate per customer and method: caller errors, the client's refused requests and hang-ups are outside it
+sum by (customer, method) (rate(smartrouter_requests_outcome_total{outcome="answer", client_gone="false"}[5m]))
+  / sum by (customer, method) (rate(smartrouter_requests_outcome_total{outcome!~"caller_error|over_limit|router:REQUEST_REFUSED|router:CLIENT_RATE_LIMITED", client_gone="false"}[5m]))
+# caller errors and refused requests per customer
+sum by (customer, spec, outcome) (increase(smartrouter_requests_outcome_total{outcome=~"caller_error|over_limit|router:REQUEST_REFUSED|router:CLIENT_RATE_LIMITED"}[1h]))
+# failures by outcome
+sum by (spec, outcome) (rate(smartrouter_requests_outcome_total{outcome!~"answer|caller_error|over_limit|router:REQUEST_REFUSED|router:CLIENT_RATE_LIMITED"}[5m]))
 ```
 
 #### Batch requests and the `method` label

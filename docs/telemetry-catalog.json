@@ -991,13 +991,12 @@
     {
       "name": "smartrouter_customer_requests_failed_total",
       "type": "counter",
-      "help": "Client requests that failed, by the caller's customer-id header and why: no_providers, no_provider_answer, provider_unavailable and router_fault are the router's own replies; outcome_unknown a write that may have run; provider_fault, throttled, refuses_us, cannot_serve and unknown the class of the reply the client got; unclassified a failed subscribe. A caller's error is never one. Success rate = 1 - failed / (smartrouter_customer_requests_total - smartrouter_customer_requests_total{outcome=\"caller_error\"}).",
+      "help": "Client requests that ended in an error to the client, by the caller's customer-id header. Success rate = 1 - failed / smartrouter_customer_requests_total.",
       "labels": [
         "spec",
         "apiInterface",
         "customer",
-        "method",
-        "reason"
+        "method"
       ],
       "unit": "",
       "unitless": "count",
@@ -1008,14 +1007,12 @@
     {
       "name": "smartrouter_customer_requests_total",
       "type": "counter",
-      "help": "Client requests, once each with their final outcome, by the caller's customer-id header. outcome=\"success\": an answer, a null or empty one included, or a forwarded not-found reply (not_found=\"true\"). outcome=\"failure\": the router's own error reply, a write whose outcome is unknown, or a final provider fault, throttle, refusal of the router, unknown reply or \"cannot serve here\" (smartrouter_customer_requests_failed_total says which). outcome=\"caller_error\": the caller's mistake, a request the router refused included; it is outside the success rate. customer=\"DefaultDappID\": no header. customer=\"other\": past the per-spec customer cap (see smartrouter_customer_overflow_total). method=\"unparsed\": a request refused before its method could be read. Subscription pushes are not counted; the subscribe request is.",
+      "help": "Client requests, once each with their final outcome, by the caller's customer-id header. customer=\"DefaultDappID\": no header. customer=\"other\": past the per-spec customer cap (see smartrouter_customer_overflow_total). Subscription pushes are not counted; the subscribe request is.",
       "labels": [
         "spec",
         "apiInterface",
         "customer",
-        "method",
-        "outcome",
-        "not_found"
+        "method"
       ],
       "unit": "",
       "unitless": "count",
@@ -1406,6 +1403,27 @@
         "provider_address",
         "method",
         "endpoint_id"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_requests_outcome_total",
+      "type": "counter",
+      "help": "Client requests, once each, by the class of the reply the client got (Part I R-D). outcome=\"answer\": a node's answer, a null or empty one or a cache hit included, and a forwarded not-found reply (not_found=\"true\"). caller_error and over_limit: the caller's own mistake (C2), outside the success rate. cannot_serve, throttled, provider_fault, access_refused, unknown: the node reply's class (C3 other than not found, C4, C5, C6, unrecognised), failures. router:<code>: the router's own reply; router:REQUEST_REFUSED and router:CLIENT_RATE_LIMITED refuse the client's own request and are outside the success rate, the others are failures. write_outcome: the write's Router-Write-Outcome, none on a read. client_gone=\"true\": the client hung up first, outside the success rate. method=\"unparsed\": refused before the method could be read. Success rate = answer / (answer + failures). Cross-validated, subscribe and unsubscribe requests are not counted here.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "customer",
+        "method",
+        "outcome",
+        "write_outcome",
+        "write",
+        "not_found",
+        "client_gone"
       ],
       "unit": "",
       "unitless": "count",

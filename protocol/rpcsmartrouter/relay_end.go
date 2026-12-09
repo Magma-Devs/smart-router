@@ -112,8 +112,8 @@ type relayEnd struct {
 	// crossValidation is the rule a cross-validated request was held to and how its round went;
 	// nil on every other request.
 	crossValidation *relayEndCrossValidation
-	// clientOutcome is how the request counts toward the success rate (customerOutcomeOf). Not
-	// written: the per-customer counters carry it.
+	// clientOutcome is how the request is counted on smartrouter_requests_outcome_total
+	// (customerOutcomeOf). Not written: the counter carries it.
 	clientOutcome customerOutcome
 
 	requestBytes   int
@@ -369,7 +369,7 @@ type relayEndInput struct {
 	start           time.Time
 	dappID          string // the customer id of a request that has no protocol message
 	// parseRefused marks a request the router refused while it parsed it (ParseRelay): what the
-	// caller sent does not read as a request of the chain's spec, the caller's error (MAG-5250).
+	// caller sent does not read as a request of the chain's spec, refused (REQUEST_REFUSED, MAG-5250).
 	parseRefused bool
 }
 
@@ -378,7 +378,8 @@ type relayEndInput struct {
 var _ chainlib.RelayRejectionReporter = (*RPCSmartRouterServer)(nil)
 
 // writeRelayEnd writes the relay's relay_end event. Each exit calls it once. It returns how the
-// request counts toward the success rate, read from the same event (customerOutcomeOf).
+// request is counted on smartrouter_requests_outcome_total, read from the same event
+// (customerOutcomeOf).
 func (rpcss *RPCSmartRouterServer) writeRelayEnd(ctx context.Context, in relayEndInput) customerOutcome {
 	end := rpcss.buildRelayEnd(ctx, in)
 	emitRelayEnd(end)
@@ -554,7 +555,7 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 			end.errorText = relayEndTextOf(cause.Error(), logged)
 		}
 	}
-	end.clientOutcome = customerOutcomeOf(in, end, returned)
+	end.clientOutcome = customerOutcomeOf(in, end, returned).ofRequest(ctx, in, end)
 	return end
 }
 
