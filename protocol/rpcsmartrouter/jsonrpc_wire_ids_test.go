@@ -230,7 +230,8 @@ func TestRestoreCallerIDs_ANodesBatchTooLargeIsTheBatchShapeRulesC5(t *testing.T
 
 // A node's 2xx answer to a one-element batch is read as the answer to its one request: the array's
 // one element, the node's own bytes; an empty array is the empty answer to a notification; anything
-// else comes back as it is. The reply is not copied: it may be megabytes.
+// else comes back as it is. The reply is not copied: it may be megabytes. It is valid JSON: the sender
+// fails a 2xx that is not before the unwrap.
 func TestAnswerOfOneElementBatch_TheArraysOneElementIsTheAnswer(t *testing.T) {
 	for _, tc := range []struct{ reply, want string }{
 		{` [ {"id":1,"result":"0x1"} ] `, `{"id":1,"result":"0x1"}`},
@@ -239,7 +240,6 @@ func TestAnswerOfOneElementBatch_TheArraysOneElementIsTheAnswer(t *testing.T) {
 		{` [ ] `, ``},
 		{`[{"id":1},{"id":2}]`, `[{"id":1},{"id":2}]`},
 		{`{"id":1,"result":"0x1"}`, `{"id":1,"result":"0x1"}`},
-		{`[1`, `[1`},
 		{``, ``},
 	} {
 		require.Equal(t, tc.want, string(answerOfOneElementBatch([]byte(tc.reply))), "reply %q", tc.reply)

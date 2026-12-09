@@ -2,7 +2,6 @@ package rpcsmartrouter
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"sort"
 	"strconv"
@@ -236,9 +235,12 @@ func asOneElementBatch(body []byte) ([]byte, bool) {
 // batch of a notification alone, which asks for none (JSON-RPC 2.0: "the Server should return
 // nothing at all"), so the request reads it as the empty answer to that notification. Any other
 // reply, an array of two or more or one object, comes back as it is.
+//
+// reply is valid JSON: the sender fails a 2xx that is not before it gets here (sendJSONRPCRelay's
+// malformed-reply check), so the reply is read once, for its count, and not validated again.
 func answerOfOneElementBatch(reply []byte) []byte {
 	trimmed, _ := trimmedJSON(reply)
-	if len(trimmed) < 2 || trimmed[0] != '[' || trimmed[len(trimmed)-1] != ']' || !json.Valid(trimmed) {
+	if len(trimmed) < 2 || trimmed[0] != '[' || trimmed[len(trimmed)-1] != ']' {
 		return reply
 	}
 	// The count is read without copying the reply (gjson.GetBytes), which may be megabytes.
