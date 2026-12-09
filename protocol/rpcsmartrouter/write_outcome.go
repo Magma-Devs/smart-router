@@ -408,13 +408,21 @@ func (noAttempt) GetDegradedExtensions() []string  { return nil }
 // no provider served the batch: the not-sent write's router error, or NO_PROVIDER_ANSWER when the
 // write's outcome is unknown, with a sentence about a request, never about a transaction.
 func readInBatchReply(verdict writeVerdict, cause error, dispatched int) (chainlib.RouterReplyCode, string) {
-	code := chainlib.RouterReplyNoProviderAnswer
-	if verdict.outcome == writeOutcomeNotSent {
-		code, _ = notSentWriteReply(cause, dispatched)
+	if verdict.outcome != writeOutcomeNotSent {
+		return notServedReadReply(nil, false)
 	}
-	switch code {
-	case chainlib.RouterReplyRequestRefused:
-		return code, "This batch holds a write and a request that needs an add-on: send the write in its own request."
+	if errors.Is(cause, errBatchHoldsAWriteAndAnAddOnRequest) {
+		return chainlib.RouterReplyRequestRefused, "This batch holds a write and a request that needs an add-on: send the write in its own request."
+	}
+	return notServedReadReply(cause, dispatched == 0)
+}
+
+// notServedReadReply is the router's code and sentence for a read no provider served, read from the
+// error its relay ended with, cause, and whether it was sent to none, nothingSent: the code is
+// chainlib.NotServedRouterReplyCode's, the one reading a not-sent write and the gRPC listener take
+// too, and the sentence is about a request, never about a transaction.
+func notServedReadReply(cause error, nothingSent bool) (chainlib.RouterReplyCode, string) {
+	switch code := chainlib.NotServedRouterReplyCode(cause, nothingSent); code {
 	case chainlib.RouterReplyProviderUnavailable:
 		return code, "The selected provider cannot be asked."
 	case chainlib.RouterReplyNoProviders:

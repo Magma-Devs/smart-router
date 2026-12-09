@@ -327,12 +327,14 @@ func partReplyObjects(body []byte, elements []chainlib.BatchElement) [][]byte {
 }
 
 // partFallbackObject is the router's own object for a request its part's reply holds none for, under
-// the request's id. A read's code is the one a read of a batch that holds a write gets
-// (readInBatchReply): PROVIDER_UNAVAILABLE for a pin the router cannot use, NO_PROVIDERS when no
-// provider could be asked at all, else NO_PROVIDER_ANSWER. A write's is the full reply of a write whose outcome is unknown: the router cannot
-// say it was not sent. A read's is compact, as a read's is in the router's reply to a batch that holds
-// a write (writeOutcomeReply): its code, a short sentence, and router_error alone in data, and the
-// guid too on a WebSocket frame, which has no Router-Guid header.
+// the request's id. A write's is the full reply of a write whose outcome is unknown: the router cannot
+// say it was not sent. A read's code and sentence are those of any read no provider served
+// (notServedReadReply, chainlib.NotServedRouterReplyCode's reading): PROVIDER_UNAVAILABLE for a
+// provider the request named that cannot be asked or already failed it, NO_PROVIDERS when its part
+// reached no provider and none could serve it, else NO_PROVIDER_ANSWER. A read's object is compact,
+// as a read's is in the router's reply to a batch that holds a write (writeOutcomeReply): its code, a
+// short sentence, and router_error alone in data, and the guid too on a WebSocket frame, which has no
+// Router-Guid header.
 func (rpcss *RPCSmartRouterServer) partFallbackObject(ctx context.Context, element chainlib.BatchElement, write bool, outcome partOutcome) []byte {
 	err := outcome.err
 	guid := requestGUID(ctx)
@@ -344,13 +346,7 @@ func (rpcss *RPCSmartRouterServer) partFallbackObject(ctx context.Context, eleme
 			Fields:  map[string]string{"write_outcome": writeOutcomeUnknown, "guid": guid},
 		}
 	} else {
-		code, message := chainlib.RouterReplyNoProviderAnswer, "No provider answered this request."
-		switch {
-		case errors.Is(err, routersession.SelectedProviderUnavailableError):
-			code, message = chainlib.RouterReplyProviderUnavailable, "The selected provider cannot be asked."
-		case errors.Is(err, routersession.PairingListEmptyError) && !answeredBy(outcome):
-			code, message = chainlib.RouterReplyNoProviders, "No provider can serve this request."
-		}
+		code, message := notServedReadReply(err, !answeredBy(outcome))
 		replyElement = chainlib.RouterReplyElement{Code: code, Message: message}
 		if _, onWebSocket := utils.GetConnectionIdentifier(ctx); onWebSocket {
 			replyElement.Fields = map[string]string{"guid": guid}
