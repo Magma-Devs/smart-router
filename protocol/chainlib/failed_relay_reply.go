@@ -50,6 +50,9 @@ type failedRelayReply struct {
 	// listenerAnswer is true when the listener's own requestError built the reply. The HTTP
 	// handlers write no failure line for it, as before MAG-4478.
 	listenerAnswer bool
+	// headers are the reply's own headers, sent after the relay's (a refused write batch's
+	// Router-Write-Outcome). A WebSocket frame has none: its error.data carries the same.
+	headers []pairingtypes.Metadata
 }
 
 // failedRelayShape is how a listener answers a request that failed. One value serves the
@@ -294,6 +297,9 @@ func sendFailedRelayReply(fiberCtx *fiber.Ctx, reply failedRelayReply, metadata 
 	} else if reply.fromUpstream {
 		// The upstream sent no Content-Type: do not label its body as JSON on its behalf.
 		fiberCtx.Response().Header.Del(fiber.HeaderContentType)
+	}
+	if len(reply.headers) > 0 {
+		metadata = append(append([]pairingtypes.Metadata(nil), metadata...), reply.headers...)
 	}
 	if reply.guid != "" {
 		// Last, so it wins over a Router-Guid among the relay's own reply headers.

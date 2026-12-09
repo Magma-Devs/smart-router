@@ -6,10 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/gofiber/fiber/v2"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
+	"github.com/magma-Devs/smart-router/protocol/common"
+	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	types "github.com/magma-Devs/smart-router/types/spec"
 )
 
@@ -26,6 +29,45 @@ var ErrSubscriptionInBatchOverHTTP = fmt.Errorf("%w: the batch holds one, and no
 // ErrSubscriptionInWriteBatchOverHTTP is ErrSubscriptionInBatchOverHTTP for a batch that also holds a
 // write, which is not sent either.
 var ErrSubscriptionInWriteBatchOverHTTP = fmt.Errorf("%w, its write included", ErrSubscriptionInBatchOverHTTP)
+
+// subscriptionInWriteBatch is ErrSubscriptionInWriteBatchOverHTTP for one batch: which of its
+// requests are writes, in the batch's order, for the reply's Router-Write-Outcome.
+type subscriptionInWriteBatch struct{ writes []bool }
+
+func (refusal *subscriptionInWriteBatch) Error() string {
+	return ErrSubscriptionInWriteBatchOverHTTP.Error()
+}
+
+func (refusal *subscriptionInWriteBatch) Unwrap() error { return ErrSubscriptionInWriteBatchOverHTTP }
+
+// maxWriteOutcomeValues is how many values a batch's Router-Write-Outcome lists before see-log
+// (rulebook Part I R-O: "Each list holds at most 100 values").
+const maxWriteOutcomeValues = 100
+
+// subscriptionBatchWriteOutcomes is the Router-Write-Outcome of a refused batch that holds a write
+// (rulebook Part I R-C: "Lava-Write-Outcome then carries one value per element, not_sent for each
+// write element"): one value per request in the batch's order, not_sent for a write and - for any
+// other (R-O), comma-separated; past 100 values, the first 100 and then see-log. Empty for any
+// other error: a refused read is no write reply, and carries none.
+func subscriptionBatchWriteOutcomes(err error) string {
+	var refusal *subscriptionInWriteBatch
+	if !errors.As(err, &refusal) || len(refusal.writes) == 0 {
+		return ""
+	}
+	values := make([]string, 0, min(len(refusal.writes), maxWriteOutcomeValues)+1)
+	for i, write := range refusal.writes {
+		if i == maxWriteOutcomeValues {
+			values = append(values, "see-log")
+			break
+		}
+		if write {
+			values = append(values, "not_sent")
+		} else {
+			values = append(values, "-")
+		}
+	}
+	return strings.Join(values, ", ")
+}
 
 // SubscriptionOverHTTPStatus is the HTTP status of the router's refusal of a subscription method over
 // HTTP: a refused request is 400 REQUEST_REFUSED (rulebook Part I R-C).
@@ -65,8 +107,9 @@ func isSubscriptionDirective(parseDirective *types.ParseDirective) bool {
 // SubscriptionOverHTTPRefusal is why chainMessage, a JSON-RPC or Tendermint RPC request an HTTP
 // listener received, is refused as a subscription over HTTP: ErrSubscriptionOverHTTP for a
 // subscription method, ErrSubscriptionInBatchOverHTTP for a batch holding one wherever it sits,
-// ErrSubscriptionInWriteBatchOverHTTP when that batch holds a write too. nil for any other request.
-// A batch is read from its requests as the parser recorded them (BatchElements).
+// ErrSubscriptionInWriteBatchOverHTTP when that batch holds a write too, with which requests are
+// writes. nil for any other request. A batch is read from its requests as the parser recorded them
+// (BatchElements).
 func SubscriptionOverHTTPRefusal(chainMessage ChainMessageForSend) error {
 	if chainMessage == nil {
 		return nil
@@ -79,15 +122,17 @@ func SubscriptionOverHTTPRefusal(chainMessage ChainMessageForSend) error {
 		return nil
 	}
 	subscription, write := false, false
-	for _, element := range elements {
+	writes := make([]bool, len(elements))
+	for i, element := range elements {
 		subscription = subscription || element.Subscription
 		write = write || element.Write
+		writes[i] = element.Write
 	}
 	switch {
 	case !subscription:
 		return nil
 	case write:
-		return ErrSubscriptionInWriteBatchOverHTTP
+		return &subscriptionInWriteBatch{writes: writes}
 	default:
 		return ErrSubscriptionInBatchOverHTTP
 	}
@@ -98,7 +143,8 @@ func SubscriptionOverHTTPRefusal(chainMessage ChainMessageForSend) error {
 // and the request's guid in error.data and in Router-Guid. A single request's object carries the
 // caller's id (-1 for a Tendermint GET, which has no id). A batch holding one gets one object, not an
 // array, under id null, with data.write_outcome: not_sent when the batch holds a write (rulebook Part
-// I R-C, "A refused batch gets one JSON-RPC error object (not an array), id: null"). ok is false for
+// I R-C, "A refused batch gets one JSON-RPC error object (not an array), id: null"), and then
+// Router-Write-Outcome with one value per request (subscriptionBatchWriteOutcomes). ok is false for
 // any other error.
 func subscriptionOverHTTPReply(err error, guid string, requestBody []byte) (failedRelayReply, bool) {
 	if !errors.Is(err, ErrSubscriptionOverHTTP) {
@@ -118,7 +164,11 @@ func subscriptionOverHTTPReply(err error, guid string, requestBody []byte) (fail
 	default:
 		body = ConvertToJsonRpcRouterError(requestBody, RouterReplyRequestRefused, subscriptionOverHTTPSentence, fields)
 	}
-	return failedRelayReply{status: SubscriptionOverHTTPStatus, body: body, guid: guid}, true
+	reply := failedRelayReply{status: SubscriptionOverHTTPStatus, body: body, guid: guid}
+	if outcomes := subscriptionBatchWriteOutcomes(err); outcomes != "" {
+		reply.headers = []pairingtypes.Metadata{{Name: common.WRITE_OUTCOME_HEADER_NAME, Value: outcomes}}
+	}
+	return reply, true
 }
 
 // isBatchBody reports whether requestBody opens a JSON array, a batch.

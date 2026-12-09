@@ -13,6 +13,7 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/rand"
 )
@@ -64,7 +65,7 @@ func TestSubscriptionOverHTTP_ABatchGetsOneRefusal(t *testing.T) {
 		sentence     string
 	}{
 		{"JSON-RPC, a batch of reads", ErrSubscriptionInBatchOverHTTP, jsonRPCFailedRelay, batch, "", subscriptionInBatchSentence},
-		{"JSON-RPC, a batch holding a write", ErrSubscriptionInWriteBatchOverHTTP, jsonRPCFailedRelay, batch, "not_sent", subscriptionInWriteBatchSentence},
+		{"JSON-RPC, a batch holding a write", &subscriptionInWriteBatch{writes: []bool{false, true, false}}, jsonRPCFailedRelay, batch, "not_sent", subscriptionInWriteBatchSentence},
 		{"Tendermint POST, a batch", ErrSubscriptionInBatchOverHTTP, tendermintRPCFailedRelay, `[{"jsonrpc":"2.0","id":1,"method":"status"},{"jsonrpc":"2.0","id":2,"method":"subscribe","params":{"query":"tm.event='NewBlock'"}}]`, "", subscriptionInBatchSentence},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -80,8 +81,35 @@ func TestSubscriptionOverHTTP_ABatchGetsOneRefusal(t *testing.T) {
 			require.Equal(t, "42", gjson.GetBytes(reply.body, "error.data.guid").String())
 			require.Equal(t, tc.sentence, gjson.GetBytes(reply.body, "error.message").String())
 			require.Equal(t, tc.writeOutcome, gjson.GetBytes(reply.body, "error.data.write_outcome").String(), "%s", reply.body)
+			if tc.writeOutcome == "" {
+				require.Empty(t, reply.headers, "a refused read is no write reply")
+				return
+			}
+			require.Equal(t, []pairingtypes.Metadata{{Name: common.WRITE_OUTCOME_HEADER_NAME, Value: "-, not_sent, -"}}, reply.headers,
+				"one value per request, not_sent for the write")
 		})
 	}
+}
+
+// A refused write batch's Router-Write-Outcome lists one value per request in the batch's order,
+// not_sent for each write and - for any other, and stops at 100 values with see-log (rulebook
+// Part I R-C and R-O). Any other error has none.
+func TestSubscriptionBatchWriteOutcomes(t *testing.T) {
+	require.Equal(t, "not_sent, -, not_sent", subscriptionBatchWriteOutcomes(&subscriptionInWriteBatch{writes: []bool{true, false, true}}))
+	require.Equal(t, "not_sent", subscriptionBatchWriteOutcomes(fmt.Errorf("refused: %w", &subscriptionInWriteBatch{writes: []bool{true}})))
+
+	long := make([]bool, 101)
+	long[0], long[100] = true, true
+	values := strings.Split(subscriptionBatchWriteOutcomes(&subscriptionInWriteBatch{writes: long}), ", ")
+	require.Len(t, values, 101)
+	require.Equal(t, "not_sent", values[0])
+	require.Equal(t, "-", values[99])
+	require.Equal(t, "see-log", values[100], "the 101st value is past the cap")
+
+	for _, err := range []error{ErrSubscriptionInWriteBatchOverHTTP, ErrSubscriptionInBatchOverHTTP, ErrSubscriptionOverHTTP, nil} {
+		require.Empty(t, subscriptionBatchWriteOutcomes(err))
+	}
+	require.ErrorIs(t, &subscriptionInWriteBatch{writes: []bool{true}}, ErrSubscriptionInWriteBatchOverHTTP)
 }
 
 // Through the real HTTP listeners: the refusal of a batch holding a subscription method reaches the
@@ -94,10 +122,11 @@ func TestSubscriptionOverHTTP_TheListenersAnswerABatch(t *testing.T) {
 		name, apiInterface, body string
 		err                      error
 		writeOutcome             string
+		writeOutcomeHeader       string
 	}{
-		{"JSON-RPC, a batch of reads", spectypes.APIInterfaceJsonRPC, `[{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber"},{"jsonrpc":"2.0","id":2,"method":"eth_subscribe","params":["newHeads"]}]`, ErrSubscriptionInBatchOverHTTP, ""},
-		{"JSON-RPC, a batch holding a write", spectypes.APIInterfaceJsonRPC, `[{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0x02f8"]},{"jsonrpc":"2.0","id":2,"method":"eth_subscribe","params":["newHeads"]}]`, ErrSubscriptionInWriteBatchOverHTTP, "not_sent"},
-		{"Tendermint POST, a batch", spectypes.APIInterfaceTendermintRPC, `[{"jsonrpc":"2.0","id":1,"method":"status"},{"jsonrpc":"2.0","id":2,"method":"subscribe","params":{"query":"tm.event='NewBlock'"}}]`, ErrSubscriptionInBatchOverHTTP, ""},
+		{"JSON-RPC, a batch of reads", spectypes.APIInterfaceJsonRPC, `[{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber"},{"jsonrpc":"2.0","id":2,"method":"eth_subscribe","params":["newHeads"]}]`, ErrSubscriptionInBatchOverHTTP, "", ""},
+		{"JSON-RPC, a batch holding a write", spectypes.APIInterfaceJsonRPC, `[{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0x02f8"]},{"jsonrpc":"2.0","id":2,"method":"eth_subscribe","params":["newHeads"]}]`, &subscriptionInWriteBatch{writes: []bool{true, false}}, "not_sent", "not_sent, -"},
+		{"Tendermint POST, a batch", spectypes.APIInterfaceTendermintRPC, `[{"jsonrpc":"2.0","id":1,"method":"status"},{"jsonrpc":"2.0","id":2,"method":"subscribe","params":{"query":"tm.event='NewBlock'"}}]`, ErrSubscriptionInBatchOverHTTP, "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
@@ -122,6 +151,7 @@ func TestSubscriptionOverHTTP_TheListenersAnswerABatch(t *testing.T) {
 			guid := gjson.GetBytes(body, "error.data.guid").String()
 			require.NotEmpty(t, guid)
 			require.Equal(t, guid, resp.Header.Get(common.GUID_HEADER_NAME))
+			require.Equal(t, tc.writeOutcomeHeader, resp.Header.Get(common.WRITE_OUTCOME_HEADER_NAME), "Router-Write-Outcome")
 		})
 	}
 }
@@ -168,14 +198,16 @@ func TestSubscriptionOverHTTPRefusal_ABatch(t *testing.T) {
 	for _, tc := range []struct {
 		name, chainID, apiInterface, connectionType, body string
 		want                                              error
+		writeOutcomes                                     string
 	}{
-		{"eth_subscribe second", "ETH1", spectypes.APIInterfaceJsonRPC, http.MethodPost, `[{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]},{"jsonrpc":"2.0","id":2,"method":"eth_subscribe","params":["newHeads"]}]`, ErrSubscriptionInBatchOverHTTP},
-		{"eth_unsubscribe first", "ETH1", spectypes.APIInterfaceJsonRPC, http.MethodPost, `[{"jsonrpc":"2.0","id":1,"method":"eth_unsubscribe","params":["0x1"]},{"jsonrpc":"2.0","id":2,"method":"eth_blockNumber","params":[]}]`, ErrSubscriptionInBatchOverHTTP},
-		{"a write and eth_subscribe", "ETH1", spectypes.APIInterfaceJsonRPC, http.MethodPost, `[{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0x02f8"]},{"jsonrpc":"2.0","id":2,"method":"eth_subscribe","params":["newHeads"]}]`, ErrSubscriptionInWriteBatchOverHTTP},
-		{"Tendermint subscribe in a batch", "COSMOSHUB", spectypes.APIInterfaceTendermintRPC, "", `[{"jsonrpc":"2.0","id":1,"method":"status","params":[]},{"jsonrpc":"2.0","id":2,"method":"subscribe","params":{"query":"tm.event='NewBlock'"}}]`, ErrSubscriptionInBatchOverHTTP},
-		{"a single eth_subscribe", "ETH1", spectypes.APIInterfaceJsonRPC, http.MethodPost, `{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newHeads"]}`, ErrSubscriptionOverHTTP},
-		{"a batch of reads", "ETH1", spectypes.APIInterfaceJsonRPC, http.MethodPost, `[{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]},{"jsonrpc":"2.0","id":2,"method":"eth_blockNumber","params":[]}]`, nil},
-		{"a batch holding a write", "ETH1", spectypes.APIInterfaceJsonRPC, http.MethodPost, `[{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0x02f8"]},{"jsonrpc":"2.0","id":2,"method":"eth_blockNumber","params":[]}]`, nil},
+		{"eth_subscribe second", "ETH1", spectypes.APIInterfaceJsonRPC, http.MethodPost, `[{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]},{"jsonrpc":"2.0","id":2,"method":"eth_subscribe","params":["newHeads"]}]`, ErrSubscriptionInBatchOverHTTP, ""},
+		{"eth_unsubscribe first", "ETH1", spectypes.APIInterfaceJsonRPC, http.MethodPost, `[{"jsonrpc":"2.0","id":1,"method":"eth_unsubscribe","params":["0x1"]},{"jsonrpc":"2.0","id":2,"method":"eth_blockNumber","params":[]}]`, ErrSubscriptionInBatchOverHTTP, ""},
+		{"a write and eth_subscribe", "ETH1", spectypes.APIInterfaceJsonRPC, http.MethodPost, `[{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0x02f8"]},{"jsonrpc":"2.0","id":2,"method":"eth_subscribe","params":["newHeads"]}]`, ErrSubscriptionInWriteBatchOverHTTP, "not_sent, -"},
+		{"eth_subscribe between two writes", "ETH1", spectypes.APIInterfaceJsonRPC, http.MethodPost, `[{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0x02f8"]},{"jsonrpc":"2.0","id":2,"method":"eth_subscribe","params":["newHeads"]},{"jsonrpc":"2.0","method":"eth_sendRawTransaction","params":["0x02f9"]}]`, ErrSubscriptionInWriteBatchOverHTTP, "not_sent, -, not_sent"},
+		{"Tendermint subscribe in a batch", "COSMOSHUB", spectypes.APIInterfaceTendermintRPC, "", `[{"jsonrpc":"2.0","id":1,"method":"status","params":[]},{"jsonrpc":"2.0","id":2,"method":"subscribe","params":{"query":"tm.event='NewBlock'"}}]`, ErrSubscriptionInBatchOverHTTP, ""},
+		{"a single eth_subscribe", "ETH1", spectypes.APIInterfaceJsonRPC, http.MethodPost, `{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newHeads"]}`, ErrSubscriptionOverHTTP, ""},
+		{"a batch of reads", "ETH1", spectypes.APIInterfaceJsonRPC, http.MethodPost, `[{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]},{"jsonrpc":"2.0","id":2,"method":"eth_blockNumber","params":[]}]`, nil, ""},
+		{"a batch holding a write", "ETH1", spectypes.APIInterfaceJsonRPC, http.MethodPost, `[{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0x02f8"]},{"jsonrpc":"2.0","id":2,"method":"eth_blockNumber","params":[]}]`, nil, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -186,7 +218,14 @@ func TestSubscriptionOverHTTPRefusal_ABatch(t *testing.T) {
 			require.NoError(t, err)
 			chainMessage, err := chainParser.ParseMsg("", []byte(tc.body), tc.connectionType, nil, extensionslib.ExtensionInfo{})
 			require.NoError(t, err)
-			require.Equal(t, tc.want, SubscriptionOverHTTPRefusal(chainMessage))
+			got := SubscriptionOverHTTPRefusal(chainMessage)
+			if tc.want == nil {
+				require.NoError(t, got)
+				return
+			}
+			require.ErrorIs(t, got, tc.want)
+			require.Equal(t, tc.want.Error(), got.Error())
+			require.Equal(t, tc.writeOutcomes, subscriptionBatchWriteOutcomes(got))
 		})
 	}
 	require.NoError(t, SubscriptionOverHTTPRefusal(nil))

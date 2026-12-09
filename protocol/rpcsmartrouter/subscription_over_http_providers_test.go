@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
@@ -139,6 +140,41 @@ func TestSubscriptionOverHTTP_ABatchIsRefusedWhole(t *testing.T) {
 
 			require.ErrorIs(t, err, chainlib.ErrSubscriptionInBatchOverHTTP)
 			require.Equal(t, tc.write, errors.Is(err, chainlib.ErrSubscriptionInWriteBatchOverHTTP))
+			require.Zero(t, hits.Load(), "nothing in the batch is sent")
+		})
+	}
+}
+
+// Through the real router and listener: a refused batch that holds a write carries Router-Write-Outcome
+// with one value per request, not_sent for each write and - for any other (rulebook Part I R-C, "Lava-
+// Write-Outcome then carries one value per element, not_sent for each write element"). A refused
+// batch of reads carries none. Before, the refused write batch had no Router-Write-Outcome.
+func TestSubscriptionOverHTTP_ARefusedWriteBatchCarriesItsWriteOutcomes(t *testing.T) {
+	rand.InitRandomSeed()
+	for _, tc := range []struct {
+		name, body, writeOutcomes string
+	}{
+		{"a write, eth_subscribe and a read", `[{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0x02f8"]},{"jsonrpc":"2.0","id":2,"method":"eth_subscribe","params":["newHeads"]},{"jsonrpc":"2.0","id":3,"method":"eth_blockNumber","params":[]}]`, "not_sent, -, -"},
+		{"eth_subscribe between two writes, one a notification", `[{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0x02f8"]},{"jsonrpc":"2.0","id":2,"method":"eth_subscribe","params":["newHeads"]},{"jsonrpc":"2.0","method":"eth_sendRawTransaction","params":["0x02f9"]}]`, "not_sent, -, not_sent"},
+		{"a read and eth_subscribe", `[{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]},{"jsonrpc":"2.0","id":2,"method":"eth_subscribe","params":["newHeads"]}]`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hits := &atomic.Int64{}
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hits.Add(1)
+				w.WriteHeader(http.StatusOK)
+			}))
+			t.Cleanup(upstream.Close)
+			send, _ := startFailedReplyRouterWithEndpoints(t, failedReplyInterface{
+				name: tc.name, chainID: "ETH1", apiInterface: spectypes.APIInterfaceJsonRPC, parser: lavaSpecWriteParser("ETH1", spectypes.APIInterfaceJsonRPC),
+				method: http.MethodPost, path: "/", body: tc.body, jsonRpcShape: true,
+			}, upstream.URL)
+
+			read := send()
+
+			require.Equal(t, http.StatusBadRequest, read.status, "%s", read.body)
+			require.Equal(t, chainlib.RouterReplyRequestRefused.Name, gjson.Get(read.body, "error.data.router_error").String(), "%s", read.body)
+			require.Equal(t, tc.writeOutcomes, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME), "Router-Write-Outcome")
 			require.Zero(t, hits.Load(), "nothing in the batch is sent")
 		})
 	}
