@@ -23,16 +23,22 @@ func newStickyPinStore() *stickyPinStore {
 }
 
 // setIfAbsent claims key for pin unless a live claim already exists, and returns the effective
-// claim either way. An expired entry is always replaced.
+// claim either way, with how long the store will still hold it and whether this call stored it.
+// An expired entry is always replaced.
 func (s *stickyPinStore) setIfAbsent(key string, pin core.StickyPin, ttl time.Duration) core.StickyPin {
-	effective, _ := s.put(key, pin, ttl, func(core.StickyPin) bool { return true })
+	// The two reply-only fields are never stored: a later reader must get this entry's own
+	// remaining life, not the writer's.
+	pin.TimeLeft, pin.Created = 0, false
+	effective, left, created := s.put(key, pin, ttl, func(core.StickyPin) bool { return true })
+	effective.TimeLeft, effective.Created = left, created
 	return effective
 }
 
-// get returns the live claim for key. Found is false when nothing was claimed or the claim
-// expired; expired entries are dropped on read.
+// get returns the live claim for key and how long the store will still hold it. Found is false
+// when nothing was claimed or the claim expired; expired entries are dropped on read.
 func (s *stickyPinStore) get(key string) (core.StickyPin, bool) {
-	pin, _, found := s.expiringMap.get(key)
+	pin, _, left, found := s.expiringMap.get(key)
+	pin.TimeLeft = left
 	return pin, found
 }
 
@@ -63,7 +69,7 @@ func (s *RelayerCacheServer) SetStickySession(ctx context.Context, req *relaytyp
 	}
 	// The keyspace is echoed on every sticky reply for the same reason the relay
 	// reply carries it: it is how a router learns whether the claim was scoped.
-	return &relaytypes.StickySessionReply{Found: true, Provider: pin.Provider, Epoch: pin.Epoch, KeyPrefix: req.KeyPrefix}, nil
+	return &relaytypes.StickySessionReply{Found: true, Provider: pin.Provider, Epoch: pin.Epoch, TtlMs: pin.TimeLeft.Milliseconds(), Created: pin.Created, KeyPrefix: req.KeyPrefix}, nil
 }
 
 // GetStickySession returns the fleet's live claim for one sticky session id. Found=false is a
@@ -83,5 +89,5 @@ func (s *RelayerCacheServer) GetStickySession(ctx context.Context, req *relaytyp
 	if !found {
 		return &relaytypes.StickySessionReply{KeyPrefix: req.KeyPrefix}, nil
 	}
-	return &relaytypes.StickySessionReply{Found: true, Provider: pin.Provider, Epoch: pin.Epoch, KeyPrefix: req.KeyPrefix}, nil
+	return &relaytypes.StickySessionReply{Found: true, Provider: pin.Provider, Epoch: pin.Epoch, TtlMs: pin.TimeLeft.Milliseconds(), KeyPrefix: req.KeyPrefix}, nil
 }

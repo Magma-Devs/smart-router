@@ -428,6 +428,16 @@ func TestTendermintURIRequestURL(t *testing.T) {
 			want: "http://node/block?key=K&height=5;x=1",
 		},
 		{name: "every client pair left out", nodeURL: common.NodeUrl{Url: "http://node/?net=a"}, uri: "block?net=b", want: "http://node/block?net=a"},
+		// MAG-5259: a client's encoded slash is sent decoded, as the parser read it; the node url's own
+		// path goes as net/http sends the node url itself (the JSON-RPC sender, health, provider checks).
+		{name: "a client's encoded slash is sent decoded", nodeURL: common.NodeUrl{Url: "http://node"}, uri: "a%2Fb?height=5", want: "http://node/a/b?height=5"},
+		{name: "the node url's escapes go as configured", nodeURL: common.NodeUrl{Url: "http://node/gateway/K%2FEY"}, uri: "status", want: "http://node/gateway/K%2FEY/status"},
+		{name: "the node url's trailing encoded slash stays", nodeURL: common.NodeUrl{Url: "http://node/gateway/KEY%2F"}, uri: "status", want: "http://node/gateway/KEY%2F/status"},
+		{
+			name:    "a node url path net/http encodes afresh is encoded afresh",
+			nodeURL: common.NodeUrl{Url: "http://node/gw/K%2FEY|v1?key=K"}, uri: "a%2Fb?height=5",
+			want: "http://node/gw/K/EY%7Cv1/a/b?key=K&height=5",
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

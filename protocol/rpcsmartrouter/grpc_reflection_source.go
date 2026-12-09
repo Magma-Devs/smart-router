@@ -11,7 +11,16 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 )
 
-var _ grpcproxy.ReflectionSource = (*RPCSmartRouterServer)(nil)
+var (
+	_ grpcproxy.ReflectionSource          = (*RPCSmartRouterServer)(nil)
+	_ grpcproxy.ReflectionSnapshotFailure = (*RPCSmartRouterServer)(nil)
+)
+
+// snapshotFailureReporter is a snapshotter that can tell its last attempt to take a snapshot
+// failed (routersession.GRPCDirectRPCConnection).
+type snapshotFailureReporter interface {
+	ReflectionSnapshotFailing() bool
+}
 
 // errNoReflectionSnapshotters is the reflection answer for a chain with no live
 // gRPC endpoint to take a snapshot from.
@@ -28,6 +37,32 @@ func (rpcss *RPCSmartRouterServer) ReflectionSnapshot(ctx context.Context) (grpc
 		return nil, err
 	}
 	return snapshot, nil
+}
+
+// ReflectionSnapshotFailing implements grpcproxy.ReflectionSnapshotFailure, over the endpoints
+// ReflectionSnapshot reads: none of them holds a snapshot, and the last attempt of one of them to
+// take one failed (MAG-4563).
+func (rpcss *RPCSmartRouterServer) ReflectionSnapshotFailing() bool {
+	if rpcss.sessionManager == nil {
+		return false
+	}
+	primaries, backups := orderSnapshotters(rpcss.sessionManager.GetAllDirectRPCEndpoints())
+	return snapshotsFailing(slices.Concat(primaries, backups))
+}
+
+// snapshotsFailing reports whether none of snapshotters holds a snapshot, and one of them says its
+// last attempt to take one failed.
+func snapshotsFailing(snapshotters []routersession.GRPCReflectionSnapshotter) bool {
+	failing := false
+	for _, snapshotter := range snapshotters {
+		if snapshotter.PeekReflectionSnapshot() != nil {
+			return false
+		}
+		if reporter, ok := snapshotter.(snapshotFailureReporter); ok && reporter.ReflectionSnapshotFailing() {
+			failing = true
+		}
+	}
+	return failing
 }
 
 // orderSnapshotters splits the endpoints' gRPC connections into primaries and

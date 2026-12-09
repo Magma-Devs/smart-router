@@ -56,8 +56,9 @@ type WriteOutcomeUnknown interface {
 // for with one fixed sentence. When the error chain carries more than one, the outermost is the
 // one answered: the router's own words around a sentinel say more than the sentinel does
 // (WithRouterSentence). A sentence that refuses a request the caller must fix (NewCallerRefusal) is
-// answered INVALID_ARGUMENT, any other UNKNOWN. Implement it only on an error whose sentence holds
-// nothing an endpoint's dial or answer produced and no provider's name.
+// answered INVALID_ARGUMENT; any other gets the status of the router error the listener reads from
+// the failure (MAG-5131). Implement it only on an error whose sentence holds nothing an endpoint's
+// dial or answer produced and no provider's name.
 type RouterSentence interface {
 	error
 	RouterSentence() string
@@ -115,4 +116,20 @@ func WithRouterSentence(sentence string, err error) error {
 		return nil
 	}
 	return &withRouterSentence{sentence: sentence, err: err}
+}
+
+// RouterFault is implemented by an error that marks a failure of the router's own machinery, as
+// opposed to the request, the provider pool or an upstream: relay_end writes the relay's outcome as
+// router_error, and the gRPC listener answers a read that ends on one INTERNAL, with the router error
+// ROUTER_FAULT (MAG-5131).
+type RouterFault interface {
+	error
+	RouterFault()
+}
+
+// IsRouterFault reports whether err, or an error it wraps, marks a failure of the router's own
+// machinery (RouterFault).
+func IsRouterFault(err error) bool {
+	var fault RouterFault
+	return errors.As(err, &fault)
 }

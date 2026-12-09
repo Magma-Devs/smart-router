@@ -181,6 +181,7 @@ func (apip *TendermintChainParser) ParseMsg(urlPath string, data []byte, connect
 
 	// The cache never writes the request as final when the fold left an element out (MAG-4650).
 	nodeMsg.blocklessElement = walk.blockless
+	nodeMsg.batchElements = walk.elements
 	utils.FormatTrace("[Archive Debug] TendermintRPC ParseMsg calling ExtensionParsing", utils.LogAttr("addon", apiCollection.CollectionData.AddOn), utils.LogAttr("extensionInfo", extensionInfo), utils.LogAttr("urlPath", urlPath))
 	apip.BaseChainParser.ExtensionParsing(apiCollection.CollectionData.AddOn, nodeMsg, extensionInfo)
 	return nodeMsg, nil
@@ -379,8 +380,13 @@ func (cp *tendermintRpcChainProxy) SendURI(ctx context.Context, nodeMessage *rpc
 	// appending hashed url
 	grpc.SetTrailer(ctx, metadata.Pairs(RPCProviderNodeAddressHash, cp.conn.GetUrlHash()))
 
-	// construct the url by concatenating the node url with the path variable
-	url := cp.NodeUrl.Url + "/" + nodeMessage.Path
+	// The node url and the URI are joined as the Tendermint RPC relay joins them
+	// (common.NodeUrl.RequestURL on the URI without a bare trailing "?"), so a provider's checks ask the
+	// node for the path and query its relays ask for (MAG-5259).
+	url, err := cp.NodeUrl.RequestURL(strings.TrimSuffix(nodeMessage.Path, "?"))
+	if err != nil {
+		return nil, err
+	}
 
 	// set context with timeout
 	connectCtx, cancel := cp.CapTimeoutForSend(ctx, chainMessage)

@@ -67,14 +67,17 @@ const relayEndTextLimit = 512
 const relayEndCachedUpstream = "Cached"
 
 // routerFault marks a failure of the router's own machinery, as opposed to the request, the
-// provider pool or an upstream. A relay that ends on one is reported as router_error.
+// provider pool or an upstream (common.RouterFault). A relay that ends on one is reported as
+// router_error, and a gRPC read that ends on one is answered INTERNAL, ROUTER_FAULT (MAG-5131).
 type routerFault struct{ error }
 
 func (f routerFault) Unwrap() error { return f.error }
 
+// RouterFault marks f as the router's own failure (common.RouterFault).
+func (routerFault) RouterFault() {}
+
 func isRouterFault(err error) bool {
-	var fault routerFault
-	return errors.As(err, &fault)
+	return common.IsRouterFault(err)
 }
 
 type relayEnd struct {
@@ -524,8 +527,8 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 			end.status = http.StatusOK
 		}
 		end.errorCode = relayEndWriteUnknownCode(in.cause, end.attempts, requestRanOutOfRoad(end.stopReason))
-		// Why the outcome is unknown (MAG-4380). REST's client reads this message; JSON-RPC's and
-		// Tendermint's read Part I's sentence, and this is the router's own account of it.
+		// Why the outcome is unknown (MAG-4380): the router's own account. The client reads Part I's
+		// sentence instead, on REST (MAG-5255) as on JSON-RPC and Tendermint RPC.
 		if grpcUnclear != nil {
 			end.status = 2 // gRPC UNKNOWN, never UNAVAILABLE for a possibly submitted write.
 			end.errorText = relayEndText(grpcUnclear.Message)

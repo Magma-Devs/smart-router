@@ -32,6 +32,26 @@ type ReflectionSnapshot interface {
 	LookupDescriptor(ctx context.Context, name protoreflect.FullName) (protoreflect.Descriptor, error)
 }
 
+// ReflectionSnapshotFailure is implemented by a ReflectionSource that can tell, holding no
+// snapshot, whether an upstream's last attempt to take one failed: an error from
+// ReflectionSnapshot alone does not say, since a retry being taken answers an ended wait with the
+// wait's own error (MAG-4563).
+type ReflectionSnapshotFailure interface {
+	// ReflectionSnapshotFailing reports whether no snapshot is held and an upstream's last attempt
+	// to take one failed, a retry of it being taken included.
+	ReflectionSnapshotFailing() bool
+}
+
+// LookupFailureMemory is implemented by a ReflectionSnapshot that answers a name whose lookup
+// added nothing lately with protoregistry.NotFound from memory, and can tell which of those lookups
+// failed rather than found the upstream does not describe the name. The answer itself stays a bare
+// NotFound: protodesc compares it by identity (MAG-4563).
+type LookupFailureMemory interface {
+	// LookupFailedLately reports whether name's last lookup on the upstream failed, and the
+	// snapshot answers name from memory because of it.
+	LookupFailedLately(name protoreflect.FullName) bool
+}
+
 // noUpstreamReflection is the source of a proxy given none, and its snapshot: an
 // empty one, so reflection lists and describes the router's own reflection
 // services alone.

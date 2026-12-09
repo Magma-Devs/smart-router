@@ -55,6 +55,47 @@ func TestCallerBlockedEveryProvider_CountsTheProvidersOfTheRequestsRoute(t *test
 	}
 }
 
+// MAG-5255: the providers a block must name are those GetSessions could pick for the request. A
+// provider without the request's extension, or whose urls are restricted to other methods, could not
+// serve it (IsSupportingExtensions, lacksURLForMethod), so a block that leaves only such providers
+// out still excludes every provider that could serve the request.
+func TestCallerBlockedEveryProvider_LeavesOutProvidersWithoutTheRequestsExtensionOrMethod(t *testing.T) {
+	archive := &ConsumerSessionsWithProvider{PublicAddress: "archive", Endpoints: []*Endpoint{{
+		NetworkAddress: "https://archive.example", Enabled: true,
+		Addons: map[string]struct{}{}, Extensions: map[string]struct{}{"archive": {}},
+	}}}
+	pruned := &ConsumerSessionsWithProvider{PublicAddress: "pruned", Endpoints: []*Endpoint{{
+		NetworkAddress: "https://pruned.example", Enabled: true,
+		Addons: map[string]struct{}{}, Extensions: map[string]struct{}{},
+	}}}
+	callOnly := &ConsumerSessionsWithProvider{PublicAddress: "call-only", Endpoints: []*Endpoint{{
+		NetworkAddress: "https://call-only.example", Enabled: true,
+		Addons: map[string]struct{}{}, Extensions: map[string]struct{}{"archive": {}},
+		Methods: map[string]struct{}{"eth_call": {}},
+	}}}
+	csm := &ConsumerSessionManager{
+		pairing: map[string]*ConsumerSessionsWithProvider{"archive": archive, "pruned": pruned, "call-only": callOnly},
+	}
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name       string
+		blocked    blockedProviders
+		extensions []string
+		route      *RelayRoute
+		want       bool
+	}{
+		{"every provider with the extension, on an archive request", blockedProviders{"archive", "call-only"}, []string{"archive"}, nil, true},
+		{"the same block, on a request with no extension", blockedProviders{"archive", "call-only"}, nil, nil, false},
+		{"every provider with a url for the method", blockedProviders{"archive", "pruned"}, nil, &RelayRoute{Method: "eth_getLogs"}, true},
+		{"the same block, on the method the restricted provider serves", blockedProviders{"archive", "pruned"}, nil, &RelayRoute{Method: "eth_call"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := csm.callerBlockedEveryProvider(ctx, NewUsedProviders(tc.blocked), "", tc.extensions, tc.route)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
 // The mark keeps the empty pool's error word for word, so the other interfaces, which put the error's
 // text in their reply, read as before; errors.Is still finds the empty pool and the mark.
 func TestProvidersBlockedByCaller_KeepsTheErrorsText(t *testing.T) {

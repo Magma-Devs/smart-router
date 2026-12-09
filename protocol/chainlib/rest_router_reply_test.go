@@ -448,7 +448,10 @@ func TestRESTFrameworkErrorHandler_EveryErrorIsTheRoutersReply(t *testing.T) {
 		{"headers over the read buffer", fiber.ErrRequestHeaderFieldsTooLarge, http.StatusBadRequest, RouterReplyRequestRefused, "The request headers are larger than the router accepts."},
 		{"a request the framework cannot read", fiber.NewError(http.StatusBadRequest, "cannot parse request line"), http.StatusBadRequest, RouterReplyRequestRefused, "The router could not read this request."},
 		{"a read that timed out", fiber.ErrRequestTimeout, http.StatusRequestTimeout, RouterReplyRequestRefused, "The router could not read this request."},
-		{"a framework 5xx", fiber.ErrBadGateway, http.StatusBadGateway, RouterReplyRouterFault, "The router could not complete this request."},
+		// ROUTER_FAULT is always 500 (ticket 5255): the framework's 502, for a network error reading
+		// the request, would read as NO_PROVIDER_ANSWER's.
+		{"a framework 5xx", fiber.ErrBadGateway, http.StatusInternalServerError, RouterReplyRouterFault, "The router could not complete this request."},
+		{"a framework 503", fiber.ErrServiceUnavailable, http.StatusInternalServerError, RouterReplyRouterFault, "The router could not complete this request."},
 		{"a route's own error", errors.New("write failed"), http.StatusInternalServerError, RouterReplyRouterFault, "The router could not complete this request."},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -587,6 +590,14 @@ func restRouterReplyCases() []restRouterReplyCase {
 		{"no provider left in the pool", &common.RelayResult{}, fmt.Errorf("relay: %w", routersession.PairingListEmptyError), http.StatusServiceUnavailable, RouterReplyNoProviders, noProviders},
 		{"every endpoint disabled", &common.RelayResult{}, fmt.Errorf("relay: %w", routersession.AllProviderEndpointsDisabledError), http.StatusServiceUnavailable, RouterReplyNoProviders, noProviders},
 		{"every provider too far behind the chain tip", &common.RelayResult{}, fmt.Errorf("every endpoint lags: %w", routersession.ConsistencyPreValidationError), http.StatusServiceUnavailable, RouterReplyNoProviders, noProviders},
+		// The same causes once a provider was asked: the request ran out of providers after an
+		// attempt, so no provider answered it, as gRPC reads it (grpcRelayFailedReply). The pin
+		// does not depend on it.
+		{"no provider left in the pool, after a provider was asked", asked, fmt.Errorf("relay: %w", routersession.PairingListEmptyError), http.StatusBadGateway, RouterReplyNoProviderAnswer, restNoAnswerMessage},
+		{"every endpoint disabled, after a provider was asked", asked, fmt.Errorf("relay: %w", routersession.AllProviderEndpointsDisabledError), http.StatusBadGateway, RouterReplyNoProviderAnswer, restNoAnswerMessage},
+		{"every provider too far behind the chain tip, after a provider was asked", asked, fmt.Errorf("every endpoint lags: %w", routersession.ConsistencyPreValidationError), http.StatusBadGateway, RouterReplyNoProviderAnswer, restNoAnswerMessage},
+		{"no provider left in the pool, after a provider's 429 was handed on", &common.RelayResult{StatusCode: http.StatusTooManyRequests}, fmt.Errorf("relay: %w", routersession.PairingListEmptyError), http.StatusBadGateway, RouterReplyNoProviderAnswer, restNoAnswerMessage},
+		{"the pinned provider cannot be asked, after a provider was asked", asked, fmt.Errorf("selection: %w", routersession.SelectedProviderUnavailableError), http.StatusInternalServerError, RouterReplyProviderUnavailable, pinUnavailable},
 		// NO_PROVIDER_ANSWER: the budget, or an attempt with no answer to forward.
 		{"the budget ran out before an attempt came back", &common.RelayResult{}, fmt.Errorf("relay: %w", context.DeadlineExceeded), http.StatusGatewayTimeout, RouterReplyNoProviderAnswer, noAnswerWithin},
 		{"a provider was asked and no answer can be forwarded", asked, errors.New("failed relay, insufficient results: " + cause), http.StatusBadGateway, RouterReplyNoProviderAnswer, restNoAnswerMessage},

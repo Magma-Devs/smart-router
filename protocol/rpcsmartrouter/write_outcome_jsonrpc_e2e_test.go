@@ -336,10 +336,20 @@ func TestJSONRPCWrite_NotSentWhenEveryPortRefused(t *testing.T) {
 
 // A JSON-RPC or Tendermint RPC write that was not sent is logged with the status its client gets,
 // 200, whether copies went out (every port refused: no_answer) or none did (no provider can serve
-// it, or the provider router-select-provider named cannot be asked: rejected_before_dispatch).
+// it, or the provider router-select-provider named cannot be asked: rejected_before_dispatch). A pin
+// on a provider the request's own router-providers-block names cannot be asked either:
+// PROVIDER_UNAVAILABLE, as relay_end and the gRPC listener name it (MAG-5131). So is a pin on a
+// provider with no endpoint in rotation: selection blocks the provider and refuses the pin as not
+// available, the reply it got before MAG-5131 too.
 func TestWrite_NotSentIsLoggedWithTheStatusTheClientGets(t *testing.T) {
 	rand.InitRandomSeed()
 	read := captureRelayEnds(t)
+	// blockThePin pins the write to the first primary and blocks it in the same request; pinTheFirst
+	// pins it to the first primary alone.
+	const (
+		blockThePin = "<the first primary, blocked>"
+		pinTheFirst = "<the first primary>"
+	)
 	for _, tc := range writeInterfaceCases {
 		if !writeOutcomeStatedOn(tc.apiInterface) {
 			continue
@@ -354,6 +364,8 @@ func TestWrite_NotSentIsLoggedWithTheStatusTheClientGets(t *testing.T) {
 			{"every port refused", []writeUpstream{{refuse: true}, {refuse: true}}, "", relayOutcomeNoAnswer, chainlib.RouterReplyNoProviderAnswer},
 			{"no provider", nil, "", relayOutcomeRejectedBeforeDispatch, chainlib.RouterReplyNoProviders},
 			{"the pinned provider cannot be asked", []writeUpstream{{status: http.StatusOK, body: tc.success}}, "node-y", relayOutcomeRejectedBeforeDispatch, chainlib.RouterReplyProviderUnavailable},
+			{"the pinned provider is one the request blocks", []writeUpstream{{status: http.StatusOK, body: tc.success}}, blockThePin, relayOutcomeRejectedBeforeDispatch, chainlib.RouterReplyProviderUnavailable},
+			{"the pinned provider has no endpoint in rotation", []writeUpstream{{status: http.StatusOK, body: tc.success, disabled: true}, {status: http.StatusOK, body: tc.success}}, pinTheFirst, relayOutcomeRejectedBeforeDispatch, chainlib.RouterReplyProviderUnavailable},
 		} {
 			t.Run(tc.name+"/"+c.name, func(t *testing.T) {
 				chainParser := tc.parser(t)
@@ -365,7 +377,13 @@ func TestWrite_NotSentIsLoggedWithTheStatusTheClientGets(t *testing.T) {
 				}
 				server := newWriteServer(t, tc, chainParser, primaries, nil, make([]int64, len(primaries)))
 				var directives map[string]string
-				if c.pin != "" {
+				switch c.pin {
+				case "":
+				case blockThePin:
+					directives = map[string]string{common.SELECT_PROVIDER_HEADER_NAME: names[0], common.BLOCK_PROVIDERS_ADDRESSES_HEADER_NAME: names[0]}
+				case pinTheFirst:
+					directives = map[string]string{common.SELECT_PROVIDER_HEADER_NAME: names[0]}
+				default:
 					// Configured but in no pool: the pin is the provider-unavailable reply, not a
 					// refused name (MAG-3800).
 					server.sessionManager.SetConfiguredProviderNames(append(names, c.pin))
@@ -389,10 +407,11 @@ func TestWrite_NotSentIsLoggedWithTheStatusTheClientGets(t *testing.T) {
 
 // A batch holding a write gets a batch reply (JSON-RPC 2.0, section 6), each request answered by its
 // kind under its own id, and the outcome header once for the batch: the write the router's reply that
-// states its outcome, the read its own no-answer error, which says nothing about a transaction. A
-// batch carries no single transaction, so the write gets no hash and the no-hash sentence. A
-// notification gets no reply, and a batch of notifications gets no body. One object with id null, as
-// the reply to a batch was, is no batch reply a client can match to its requests.
+// states its outcome, the read its own compact no-answer error, which says nothing about a
+// transaction and carries router_error alone in data. A batch carries no single transaction, so the
+// write gets no hash and the no-hash sentence. A notification gets no reply, and a batch of
+// notifications gets no body. One object with id null, as the reply to a batch was, is no batch reply
+// a client can match to its requests.
 func TestJSONRPCWrite_ABatchHoldingAWriteGetsABatchReply(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
@@ -428,7 +447,7 @@ func TestJSONRPCWrite_ABatchHoldingAWriteGetsABatchReply(t *testing.T) {
 			require.JSONEq(t, `7`, string(readReply.ID), "each request's own id, in the batch's order")
 			require.Equal(t, chainlib.RouterReplyNoProviderAnswer.Code, readReply.Error.Code)
 			require.Equal(t, "No provider answered this request.", readReply.Error.Message, "a read is told nothing about a transaction")
-			require.Equal(t, map[string]string{"router_error": chainlib.RouterReplyNoProviderAnswer.Name, "guid": read.guid}, readReply.Error.Data)
+			requireCompactReadObject(t, batchReplyObjects(t, read)[0], `7`, chainlib.RouterReplyNoProviderAnswer, "No provider answered this request.")
 
 			require.JSONEq(t, `"w8"`, string(writeReply.ID))
 			require.Equal(t, c.code.Code, writeReply.Error.Code)
@@ -574,6 +593,7 @@ func TestTendermintWrite_ABatchHoldingAWriteGetsABatchReply(t *testing.T) {
 	require.JSONEq(t, `7`, string(replies[0].ID))
 	require.Equal(t, chainlib.RouterReplyNoProviderAnswer.Code, replies[0].Error.Code)
 	require.Equal(t, "No provider answered this request.", replies[0].Error.Message)
+	requireCompactReadObject(t, batchReplyObjects(t, read)[0], `7`, chainlib.RouterReplyNoProviderAnswer, "No provider answered this request.")
 	require.JSONEq(t, `"w8"`, string(replies[1].ID))
 	require.Equal(t, chainlib.RouterReplyOutcomeUnknown.Code, replies[1].Error.Code)
 	require.Equal(t, writeOutcomeUnknown, replies[1].Error.Data["write_outcome"])
@@ -744,8 +764,9 @@ func TestJSONRPCWrite_ABatchWithAWriteAndAnAddOnRequestIsRefused(t *testing.T) {
 
 // What the ticket leaves as it is (MAG-5232 tests 10 and 11). A node's 2xx JSON-RPC reply is
 // forwarded as today with no Router-Write-Outcome until the chain's write rows ship, and beside a 503
-// main's handling stays: the client gets "nonce too low" as the node sent it. A plain success is the
-// node's reply with no outcome header. A node's own answer under a status on every copy goes back as
+// main's handling stays: the client gets "nonce too low" as the node sent it. An EVM send that a
+// copy served, or answered "already known", is accepted instead (MAG-5242,
+// write_outcome_evm_accepted_test.go). A node's own answer under a status on every copy goes back as
 // it came too, since no copy may have run: the chain's verdict ("insufficient funds", Solana's -32002,
 // its failed preflight) and a method the node does not serve (-32601 under a 404 or a 405).
 func TestJSONRPCWrite_ANodesJSONRPCReplyIsForwardedAsToday(t *testing.T) {
@@ -753,7 +774,6 @@ func TestJSONRPCWrite_ANodesJSONRPCReplyIsForwardedAsToday(t *testing.T) {
 		rand.InitRandomSeed()
 	}
 	const nonceTooLow = `{"jsonrpc":"2.0","id":77,"error":{"code":-32000,"message":"nonce too low"}}`
-	const accepted = `{"jsonrpc":"2.0","id":77,"result":"0xabc"}`
 	const insufficientFunds = `{"jsonrpc":"2.0","id":77,"error":{"code":-32000,"message":"insufficient funds for gas * price + value"}}`
 	const methodNotFound = `{"jsonrpc":"2.0","id":77,"error":{"code":-32601,"message":"Method not found"}}`
 	const solanaPreflight = `{"jsonrpc":"2.0","id":77,"error":{"code":-32002,"message":"Transaction simulation failed: Blockhash not found"}}`
@@ -774,7 +794,6 @@ func TestJSONRPCWrite_ANodesJSONRPCReplyIsForwardedAsToday(t *testing.T) {
 		{"nonce too low beside a 503", evmWrite, func(t *testing.T) []string {
 			return []string{answeringUpstream(t, 200, nonceTooLow, "application/json"), answeringUpstream(t, 503, "down", "text/plain")}
 		}, http.StatusOK, nonceTooLow},
-		{"a plain success", evmWrite, everyCopy(200, accepted), http.StatusOK, accepted},
 		{"insufficient funds under a 503 on every copy", evmWrite, everyCopy(503, insufficientFunds), http.StatusServiceUnavailable, insufficientFunds},
 		{"-32601 under a 404 on every copy", evmWrite, everyCopy(404, methodNotFound), http.StatusNotFound, methodNotFound},
 		{"-32601 under a 405 on every copy", evmWrite, everyCopy(405, methodNotFound), http.StatusMethodNotAllowed, methodNotFound},

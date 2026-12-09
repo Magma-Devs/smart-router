@@ -23,6 +23,14 @@ type StickySession struct {
 	// the feature was enabled, and those the subscription managers create for their own
 	// connection-scoped affinity, are unconfirmed and keep their original single-pod meaning.
 	Confirmed bool
+	// Expires is when this pod stops trusting a confirmed claim: the moment the registry said it
+	// will forget it (MAG-4128). The registry reports how long the claim still has to live, and
+	// the pod counts that from when it SENT the request, so its copy always ends a little before
+	// the registry's and no pod routes on a claim the registry has already dropped.
+	//
+	// Zero means no such moment is known, and the pin is judged by its Epoch as before: a pin
+	// that is not a fleet claim at all, or a claim read from a cache server older than the field.
+	Expires time.Time
 }
 
 // ErrStickyUnavailable means the fleet-wide claim for a session could not be established: the
@@ -38,9 +46,14 @@ var ErrStickyUnavailable = errors.New("sticky session claim could not be establi
 // determine" and must never be collapsed into a miss. PublishIfAbsent claims provider for
 // stickyId first-writer-wins and returns the EFFECTIVE claim, so a caller that lost the race
 // learns the winner from its own write and adopts it in the same request.
+//
+// Both also return timeLeft, how long the registry will still hold the claim they return, and
+// PublishIfAbsent returns created, true only when this call stored the claim. A registry that
+// cannot say (a cache server older than MAG-4128) returns timeLeft zero, and created then means
+// nothing: the caller falls back to the claim's epoch and to comparing upstream names.
 type SharedStickyStore interface {
-	Fetch(ctx context.Context, chainID, apiInterface, service, stickyID string) (provider string, epoch uint64, found bool, err error)
-	PublishIfAbsent(ctx context.Context, chainID, apiInterface, service, stickyID, provider string, epoch uint64, ttl time.Duration) (winner string, winnerEpoch uint64, err error)
+	Fetch(ctx context.Context, chainID, apiInterface, service, stickyID string) (provider string, epoch uint64, timeLeft time.Duration, found bool, err error)
+	PublishIfAbsent(ctx context.Context, chainID, apiInterface, service, stickyID, provider string, epoch uint64, ttl time.Duration) (winner string, winnerEpoch uint64, timeLeft time.Duration, created bool, err error)
 }
 
 // StickyServiceScope names the capability class a claim belongs to: the add-on plus the sorted
@@ -113,11 +126,20 @@ func (s *StickySessionStore) DeleteProvider(id, provider string) {
 	}
 }
 
+// DeleteOldSessions drops the pins nothing routes on any more: a pin made before epoch, or, for
+// a fleet claim that carries its own end (Expires), one whose end has passed. Such a claim is
+// kept across the epoch boundary on purpose: dropping it there would send the session's next
+// request back to the registry for a claim this pod already holds.
 func (s *StickySessionStore) DeleteOldSessions(epoch uint64) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
+	now := time.Now()
 	for id, session := range s.sessions {
-		if session.Epoch < epoch {
+		old := session.Epoch < epoch
+		if !session.Expires.IsZero() {
+			old = !now.Before(session.Expires)
+		}
+		if old {
 			utils.FormatTrace("deleting sticky session", utils.LogAttr("id", id))
 			delete(s.sessions, id)
 		}
