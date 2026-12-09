@@ -43,10 +43,13 @@ func emptyResultReason(apiInterface string, data []byte) string {
 // or foreign ids, is C5", and a batch is "cached only if every element is a non-null C1"). The count is
 // taken on the walk that reads the empty results, so it costs no second read.
 //
-// Only the count is read here. Which element answers which request, the ids, is the id pairing of
-// ticket 5279 (#957), which the sender applies before a reply reaches the cache; a reply with the
-// right count under foreign ids is not caught here. A reply that is not an array, a server's refusal
-// of the whole batch, is left to the node-error gate, as #957 leaves it unpaired. The count is the
+// This gate is defence in depth at the cache. The sender-side rules, which decide what such a reply
+// is and does, are other tickets', both still open: a count mismatch as a malformed reply
+// (NODE_MALFORMED_REPLY) is ticket 5248's (#956), and the id pairing, which element answers which
+// request, is ticket 5279's (#957). Until they land the sender does neither, and this gate alone keeps
+// such a reply out of the cache. Only the count is read here: a reply with the right count under
+// foreign ids is not caught. A reply that is not an array, a server's refusal of the whole batch, is
+// left to the node-error gate, as #957 leaves it unpaired. The count is the
 // request's whole, so a batch holding a notification, which a node answers with no element, is not
 // cached either: that costs a cache hit, never a wrong reply.
 //
