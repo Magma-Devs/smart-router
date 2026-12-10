@@ -465,6 +465,38 @@ func TestDirectRPCRelaySender_ABatchWithAFailedElementIsFlagged(t *testing.T) {
 	}
 }
 
+// A 429 is not a node error whatever its body says: the upstream refused for rate before any node
+// answered, and relayInnerDirect fails the attempt on the status alone (MAG-3030). A batch under it
+// with a failed element beside an answer is not flagged either, under either value of
+// --batch-node-error-on-any, so the node-error header cannot ride a relay no node answered.
+func TestDirectRPCRelaySender_A429BatchWithAFailedElementIsNotFlagged(t *testing.T) {
+	mixed := "[" + fmt.Sprintf(answeredElement, 1, 5) + "," + internalErrorElement + "," + fmt.Sprintf(answeredElement, 3, 7) + "]"
+	for _, onAny := range []bool{false, true} {
+		t.Run(fmt.Sprintf("on any %v", onAny), func(t *testing.T) {
+			withBatchNodeErrorOnAny(t, onAny)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(mixed))
+			}))
+			defer upstream.Close()
+			ctx := context.Background()
+			directConn, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL}, 5, "")
+			require.NoError(t, err)
+			t.Cleanup(func() { directConn.Close() })
+			sender := &DirectRPCRelaySender{directConnection: directConn, endpointName: "eth-upstream", originalRequestData: []byte(threeBalances())}
+
+			msg := ethProtocolMessage(t, ethJsonRPCParser(t), threeBalances(), batchFailedElementTip)
+			result, err := sender.SendDirectRelay(ctx, msg, 5*time.Second)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusTooManyRequests, result.StatusCode)
+			require.False(t, result.IsNodeError, "a 429 is not a node error")
+			require.False(t, result.HasFailedBatchElement, "nor is a batch under a 429 flagged")
+			require.False(t, identifiedNodeError(msg, result), "no node-error header on a relay no node answered")
+		})
+	}
+}
+
 // The cache write reads the flag: the same mixed reply is written without it, as on main, and is not
 // with it.
 func TestCacheWrite_SkipsABatchWithAFailedElement(t *testing.T) {
