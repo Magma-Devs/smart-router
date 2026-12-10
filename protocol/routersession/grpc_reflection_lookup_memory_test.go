@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -399,6 +400,15 @@ func nodeFile(t *testing.T, files *protoregistry.Files, text string) protoreflec
 // service, and counts the reflection streams it is asked on.
 func startExtensionNode(t *testing.T, files *protoregistry.Files, extensionFile protoreflect.FileDescriptor) (*grpc.ClientConn, *atomic.Int32) {
 	t.Helper()
+	open := make(chan struct{})
+	close(open)
+	return startGatedExtensionNode(t, files, extensionFile, open)
+}
+
+// startGatedExtensionNode is startExtensionNode whose reflection streams, once counted, are served only
+// after gate is closed.
+func startGatedExtensionNode(t *testing.T, files *protoregistry.Files, extensionFile protoreflect.FileDescriptor, gate <-chan struct{}) (*grpc.ClientConn, *atomic.Int32) {
+	t.Helper()
 	types := new(protoregistry.Types)
 	if extensionFile != nil {
 		for i := range extensionFile.Extensions().Len() {
@@ -409,6 +419,11 @@ func startExtensionNode(t *testing.T, files *protoregistry.Files, extensionFile 
 	server := grpc.NewServer(grpc.StreamInterceptor(func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
 		if strings.Contains(info.FullMethod, "ServerReflectionInfo") {
 			streams.Add(1)
+			select {
+			case <-gate:
+			case <-ss.Context().Done():
+				return ss.Context().Err()
+			}
 		}
 		return handler(srv, ss)
 	}))
@@ -482,6 +497,93 @@ message_type { name: "Plain" field { name: "id" number: 1 label: LABEL_OPTIONAL 
 	msg := dynamic.NewMessage(anyHolder())
 	require.NoError(t, g.parseInputMessage(ctx, []byte(`{"detail":{"@type":"type.googleapis.com/routertest.plain.v1.Plain","id":"IDVALUE"}}`), msg))
 	require.Equal(t, int32(1), streams.Load(), "the type's lookup only")
+}
+
+// A type's extension read keeps the resolver's rules, as the conversion's type lookups do. It asks
+// nothing of a node remembered as serving no reflection. It waits for the node's reflection while
+// another lookup of a name the node does not list has it, so it asks nothing when that lookup keeps it
+// for the whole reflection-timeout. And one running read of a type is shared by the conversions that
+// ask for it meanwhile.
+func TestGRPCParseInputMessage_ATypesExtensionReadKeepsTheResolversBounds(t *testing.T) {
+	const body = `{"detail":{"@type":"type.googleapis.com/routertest.xbase.v1.Base","id":"IDVALUE","[routertest.xext.v1.note]":"NOTEVALUE"}}`
+	// start serves a node whose type routertest.xbase.v1.Base has an extension another of its files
+	// declares. The connection already holds the type's file, as when a service file the router read
+	// imports it, so a conversion asks the node for the type's extensions alone.
+	start := func(t *testing.T, gate <-chan struct{}) (*GRPCDirectRPCConnection, *atomic.Int32) {
+		t.Helper()
+		files := new(protoregistry.Files)
+		base := nodeFile(t, files, `name: "routertest/xbase.proto" package: "routertest.xbase.v1" syntax: "proto2"
+message_type { name: "Base" field { name: "id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING } extension_range { start: 100 end: 200 } }`)
+		extensions := nodeFile(t, files, `name: "routertest/xext.proto" package: "routertest.xext.v1" syntax: "proto2"
+dependency: "routertest/xbase.proto"
+extension { name: "note" number: 100 label: LABEL_OPTIONAL type: TYPE_STRING extendee: ".routertest.xbase.v1.Base" }`)
+		conn, streams := startGatedExtensionNode(t, files, extensions, gate)
+		g := newGRPCConnOverServer(t, &slowReflectionServer{conn: conn})
+		held, err := desc.WrapFile(base)
+		require.NoError(t, err)
+		g.resolver.hold(held)
+		return g, streams
+	}
+	// convert converts body, and returns the message it would send.
+	convert := func(g *GRPCDirectRPCConnection) ([]byte, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		msg := dynamic.NewMessage(anyHolder())
+		if err := g.parseInputMessage(ctx, []byte(body), msg); err != nil {
+			return nil, err
+		}
+		return msg.Marshal()
+	}
+	open := make(chan struct{})
+	close(open)
+
+	t.Run("a node remembered as serving no reflection is not asked", func(t *testing.T) {
+		g, streams := start(t, open)
+		g.resolver.noteNodeServesNoReflection()
+		_, _ = convert(g)
+		require.Zero(t, streams.Load(), "the read is not sent")
+	})
+	t.Run("a node whose reflection another lookup has is not asked", func(t *testing.T) {
+		g, streams := start(t, open)
+		g.nodeUrl.GrpcConfig.ReflectionTimeout = 300 * time.Millisecond
+		g.resolver.place <- struct{}{} // another lookup of a name the node does not list has it
+		t.Cleanup(func() { <-g.resolver.place })
+		_, _ = convert(g)
+		require.Zero(t, streams.Load(), "the read waited for the node's reflection, and was not made")
+	})
+	t.Run("one running read is shared", func(t *testing.T) {
+		gate := make(chan struct{})
+		g, streams := start(t, gate)
+		const conversions = 4
+		type result struct {
+			raw []byte
+			err error
+		}
+		results := make(chan result, conversions)
+		var wg sync.WaitGroup
+		run := func() {
+			defer wg.Done()
+			raw, err := convert(g)
+			results <- result{raw: raw, err: err}
+		}
+		wg.Add(1)
+		go run()
+		require.Eventually(t, func() bool { return streams.Load() == 1 }, 5*time.Second, 5*time.Millisecond,
+			"the first conversion's read reaches the node")
+		for range conversions - 1 {
+			wg.Add(1)
+			go run()
+		}
+		time.Sleep(200 * time.Millisecond) // the others ask for the type's extensions while the read runs
+		close(gate)
+		wg.Wait()
+		close(results)
+		require.Equal(t, int32(1), streams.Load(), "one read of the type's extensions")
+		for converted := range results {
+			require.NoError(t, converted.err)
+			require.True(t, bytes.Contains(converted.raw, []byte("NOTEVALUE")), "every conversion has the extension the shared read found")
+		}
+	})
 }
 
 // The resolver's memory of a symbol the node said it does not describe reads, for the router's
