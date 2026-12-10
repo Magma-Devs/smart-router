@@ -45,11 +45,18 @@ func base64Run(n int) string {
 	return strings.Repeat("Ab1+", n/4+1)[:n]
 }
 
-// requireRedactedAsTheRegexp checks text on GraphQL's rule and on REST's.
+// requireRedactedAsTheRegexp checks text on GraphQL's rule and on REST's: the scanner in each mode, and
+// the exported redactor that uses that rule, so a redactor wired to the other rule fails here too.
 func requireRedactedAsTheRegexp(t *testing.T, text string) {
 	t.Helper()
-	for _, percent := range []bool{false, true} {
-		require.Equal(t, redactSignedBytesRunsByRegexp(text, percent), redactSignedBytesRuns(text, percent), "percent escapes %v, text %q", percent, text)
+	for _, rule := range []struct {
+		percent bool
+		name    string
+		redact  func(string) string
+	}{{false, "RedactGraphQLSignedBytes", RedactGraphQLSignedBytes}, {true, "RedactRESTSignedBytes", RedactRESTSignedBytes}} {
+		want := redactSignedBytesRunsByRegexp(text, rule.percent)
+		require.Equal(t, want, redactSignedBytesRuns(text, rule.percent), "percent escapes %v, text %q", rule.percent, text)
+		require.Equal(t, want, rule.redact(text), "%s, text %q", rule.name, text)
 	}
 }
 
