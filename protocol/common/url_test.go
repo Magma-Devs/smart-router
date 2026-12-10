@@ -310,6 +310,13 @@ func TestJoinURLPath(t *testing.T) {
 			description: "the operator's path as configured, the client's as the client wrote it",
 		},
 		{
+			name:        "the node url's own escapes stay beside a client path whose dot segments are resolved",
+			base:        "https://node.vendor.example/gateway/K%41Y%2F",
+			path:        "/x/../supply/ibc%2FX",
+			wantURL:     "https://node.vendor.example/gateway/K%41Y%2F/supply/ibc/X",
+			description: "the client's path goes decoded once the join resolves it, and the operator's as configured",
+		},
+		{
 			name:        "the node url's escapes stay beside characters a request line carries as they are",
 			base:        "https://node.vendor.example/gw/K%2FEY!(x)*[y]'",
 			path:        "/x",
