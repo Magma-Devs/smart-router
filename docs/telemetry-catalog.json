@@ -3675,7 +3675,7 @@
       "category": "external",
       "sub_category": "none",
       "retryable": true,
-      "description": "HTTP 5xx from provider that no status row names (REST)"
+      "description": "HTTP 5xx from provider that no status row names"
     },
     {
       "code": 2023,

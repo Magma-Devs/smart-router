@@ -8889,8 +8889,9 @@ func httpStatusRelayError(statusCode int, reply *pairingtypes.RelayReply) error 
 // Tendermint RPC a node always answers in JSON-RPC, so a body that is not a JSON-RPC reply (a
 // gateway's 401, 403 or 404 page, an empty body) is not the node's answer: it is forwarded as is,
 // without the header (MAG-5072, Omer 12 Nov), as a refused 429 already is (MAG-3030). An error a
-// node reports inside a JSON-RPC result (Tendermint's response code, XRPL's engine result) is
-// still its answer and keeps the header. On REST (MAG-5254 item 10) the header goes only on a reply
+// node reports inside a JSON-RPC result (a Tendermint broadcast's response code, XRPL's engine
+// result) is still its answer and keeps the header. An abci_query whose response code is not 0 is
+// an answer (C1, MAG-5248 item 10) and goes without it. On REST (MAG-5254 item 10) the header goes only on a reply
 // whose body is a JSON error document, an object or an array, the shape every REST node writes its
 // errors in, and never on a 401, 402 or 403: those are the provider refusing the router, not the node
 // answering the request (a 429 is never a node error). An HTML page, plain text or an empty body is
