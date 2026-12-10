@@ -19,10 +19,11 @@
 //     the point: a fleet held off by one vendor-wide limit must not return in a
 //     synchronized burst.
 //
-//   - One strike per hold-off. A 429 that arrives while the URL is still held off adds no
-//     strike and does not move the hold-off, unless its Retry-After asks for longer than
-//     what is left. A burst refused inside one quota window is one refusal, not one per
-//     request that was in flight.
+//   - One strike per hold-off. A 429 that arrives while the URL is still held off, by its
+//     own hold-off or by its provider's escalation, adds no strike and does not move the
+//     hold-off, unless its Retry-After asks for longer than what is left (Part I R-H). A
+//     burst refused inside one quota window is one refusal, not one per request that was in
+//     flight.
 //
 //   - Any answer clears. An upstream that answered a request — even with a genuine
 //     failure — is no longer refusing us for load, so the URL's strikes and the
@@ -140,7 +141,10 @@ func NewRegistryWithClock(now func() time.Time) *Registry {
 // a 429 per request already in flight, and counting each as a strike took one second of them
 // to the 30-minute cap (MAG-4386). It adds no strike and leaves the hold-off where it was —
 // the return is what is left of it — unless the upstream asked for longer than that, which
-// extends the hold-off to the ask, still without a strike.
+// extends the hold-off to the ask, still without a strike. That holds while url is held off by its
+// own hold-off or by its provider's escalation alike. Each such 429 is counted as suppressed on
+// smartrouter_rate_limit_holdoffs_total, an extending one as recorded too. The return is how long
+// url is now held off, under either.
 func (r *Registry) RecordRateLimit(provider, url string, retryAfter time.Duration) time.Duration {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -159,11 +163,31 @@ func (r *Registry) RecordRateLimit(provider, url string, retryAfter time.Duratio
 	}
 
 	e.lastSeen = now
-	if e.readyAt.After(now) {
+	// The url's pause is whichever runs longer, its own hold-off or its provider's escalation
+	// (ReadyAt). A 429 that arrives during it is suppressed (Part I R-H): "C4 replies that arrive
+	// while the provider is already paused add no strike and do not restart or extend the pause.
+	// They are counted (smartrouter_rate_limit_holdoffs_total{event="suppressed"}), not punished.
+	// One exception: a Retry-After longer than the remaining pause extends the pause to it, bounded
+	// at 1 h." That holds when only the escalation pauses url, too: main gave such a url a strike
+	// and a hold-off of its own (MAG-5061).
+	//
+	// Retry-After is still the url's floor (the package's rule): a Retry-After longer than what is
+	// left of the url's OWN hold-off moves that hold-off to it, no strike and no doubling, even when
+	// the escalation runs longer still. An answer from a sibling drops the escalation (RecordAnswer),
+	// and the url must then stay held to the vendor's ask, as on main. Only an ask past the whole
+	// pause extends it, and only that is recorded.
+	pauseEnd := e.readyAt
+	if ps.escalatedUntil.After(pauseEnd) {
+		pauseEnd = ps.escalatedUntil
+	}
+	if pauseEnd.After(now) {
+		metricSuppressed(provider)
 		if retryAfter > e.readyAt.Sub(now) {
 			if d := r.boundedWithJitterLocked(retryAfter); now.Add(d).After(e.readyAt) {
 				e.readyAt = now.Add(d)
-				metricRecorded(provider, d)
+				if e.readyAt.After(pauseEnd) {
+					metricRecorded(provider, d)
+				}
 			}
 		}
 	} else {
@@ -197,7 +221,11 @@ func (r *Registry) RecordRateLimit(provider, url string, retryAfter time.Duratio
 		}
 		ps.escalatedUntil = latest
 	}
-	return e.readyAt.Sub(now)
+	ready := e.readyAt
+	if ps.escalatedUntil.After(ready) {
+		ready = ps.escalatedUntil
+	}
+	return ready.Sub(now)
 }
 
 // boundedWithJitterLocked bounds a hold-off at maxUpstreamHoldoff and extends it by the

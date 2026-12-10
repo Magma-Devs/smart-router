@@ -186,7 +186,7 @@ func (apip *TendermintChainParser) ParseMsg(urlPath string, data []byte, connect
 }
 
 func (*TendermintChainParser) newBatchChainMessage(serviceApi *spectypes.Api, requestedBlock int64, earliestRequestedBlock int64, requestedHashes []string, msgs []rpcInterfaceMessages.JsonrpcMessage, apiCollection *spectypes.ApiCollection, usedDefaultValue bool, baseMessage chainproxy.BaseMessage) (*baseChainMessageContainer, error) {
-	return newRPCBatchChainMessage(serviceApi, requestedBlock, earliestRequestedBlock, requestedHashes, msgs, apiCollection, usedDefaultValue, baseMessage, rpcInterfaceMessages.CheckResponseErrorForTendermintBatch, GetParseDirective(serviceApi, apiCollection))
+	return newRPCBatchChainMessage(serviceApi, requestedBlock, earliestRequestedBlock, requestedHashes, msgs, apiCollection, usedDefaultValue, baseMessage, rpcInterfaceMessages.CheckResponseErrorForTendermintBatch, rpcInterfaceMessages.CheckTendermintBatchResponse, GetParseDirective(serviceApi, apiCollection))
 }
 
 func (*TendermintChainParser) newChainMessage(serviceApi *spectypes.Api, requestedBlock int64, requestedHashes []string, msg *rpcInterfaceMessages.TendermintrpcMessage, apiCollection *spectypes.ApiCollection, usedDefaultValue bool) *baseChainMessageContainer {

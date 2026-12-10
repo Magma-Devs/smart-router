@@ -790,6 +790,15 @@ type RelayResult struct {
 	// several providers, so there it is an answer from the start, and counts toward the quorum as
 	// any other reply does.
 	IsNotFoundAnswer bool
+	// HasFailedBatchElement — the reply is a batch with at least one element its chain's rule reads
+	// as failed, and the batch check did not make it a node error: with --batch-node-error-on-any
+	// off (main's default until ticket 5248 makes it on), a success masks its siblings. With the
+	// flag on such a batch is a node error and IsNodeError carries it instead. It is not sent again
+	// (Part I R-O), and is served as the node sent it, with the node-error header, and never cached
+	// (MAG-5061 item 3). The flag moves nothing on the provider and nothing reads it for counting:
+	// R-O's per-class side effects of a failed element are ticket 5248's, and R-0.3 keeps a C2
+	// element from ever counting against it.
+	HasFailedBatchElement bool
 	// IsNodeAtFault — positive evidence the endpoint itself is broken or unable to serve, as
 	// opposed to answering truthfully about a request it cannot satisfy. This is what the
 	// endpoint-health counter reads; see RouterError.EndpointAtFault for why it is not Retryable.

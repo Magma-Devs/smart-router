@@ -47,6 +47,10 @@ type baseChainMessageContainer struct {
 	// resultErrorParsingMethod passed by each api interface message to parse the result of the message
 	// and validate it doesn't contain a node error
 	resultErrorParsingMethod func(data []byte, httpStatusCode int) (hasError bool, errorMessage string)
+	// batchResponseMethod is set on a batch only. From one walk of the reply it gives what
+	// resultErrorParsingMethod says and whether the reply holds an element its chain's rule reads as
+	// failed, even when a sibling's success masks it (CheckBatchResponse).
+	batchResponseMethod func(data []byte, httpStatusCode int) (hasError bool, errorMessage string, hasFailedElement bool)
 }
 
 func (bcmc *baseChainMessageContainer) UpdateEarliestInMessage(incomingEarliest int64) bool {
@@ -103,6 +107,39 @@ func (pm *baseChainMessageContainer) GetRawRequestHash() ([]byte, error) {
 	// msg.GetRawRequestHash() is a pure function of the message's immutable fields (method/params/
 	// headers → sha256), so recomputing it is cheap and inherently race-free.
 	return pm.msg.GetRawRequestHash()
+}
+
+// CheckBatchResponse reads a batch reply once and gives both answers the router needs of it: what
+// CheckResponseError says (hasError, errorMessage), and whether the reply holds an element its chain's
+// rule reads as failed, beside a success or not (hasFailedElement). isBatch is false, and nothing is
+// read, when msg is not a batch (a ProtocolMessage around one is unwrapped): the caller then asks
+// CheckResponseError itself. One walk serves both, so a batch reply is never read twice (MAG-5810).
+//
+// Whether a batch with a failed element beside an answer is a node error is
+// --batch-node-error-on-any's call (rpcInterfaceMessages.BatchNodeErrorOnAny): with it off, main's
+// default until ticket 5248 makes it on, the answer masks the failed element and it is not; with it
+// on, it is. Either way the batch is not a clean answer, so it carries the node-error header and is
+// never cached (MAG-5061 item 3; Part I R-O and the header's row: "on a composite, when any element is
+// not C1"; "cached only if every element is a non-null C1"), and a JSON-RPC batch is not sent again
+// (Part I R-O). What a failed element does to its provider is not decided here:
+// R-0.3 keeps a C2 element from ever counting against it, and R-O's side effects of the other
+// classes, once per class per reply (a C4 element pauses the provider, C5 elements count toward N, a
+// C6 element triggers a probe), are ticket 5248's (Part IV Appendix C row 29).
+func CheckBatchResponse(msg ChainMessage, data []byte, httpStatusCode int) (hasError bool, errorMessage string, hasFailedElement bool, isBatch bool) {
+	for {
+		switch m := msg.(type) {
+		case *BaseProtocolMessage:
+			msg = m.ChainMessage
+		case *baseChainMessageContainer:
+			if m.batchResponseMethod == nil {
+				return false, "", false, false
+			}
+			hasError, errorMessage, hasFailedElement = m.batchResponseMethod(data, httpStatusCode)
+			return hasError, errorMessage, hasFailedElement, true
+		default:
+			return false, "", false, false
+		}
+	}
 }
 
 // not necessary for base chain message.

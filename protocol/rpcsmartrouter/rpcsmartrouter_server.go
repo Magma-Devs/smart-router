@@ -3132,10 +3132,16 @@ func resolveCachedEntryKind(ctx context.Context, cacheReply *pairingtypes.CacheR
 // CheckResponseError reads the envelope on JSON-RPC and Tendermint; on REST and gRPC it
 // decides from the recorded status, so an error body under a 2xx status still passes
 // there. tier names the caller in the log line only.
-func classifyCachedEntry(ctx context.Context, protocolMessage chainlib.ProtocolMessage, tier string, cacheReply *pairingtypes.CacheRelayReply, data []byte) (isNodeError bool, resolvedData []byte) {
+//
+// read is the lookup's own read of the entry (readCachedEntry). When it read a batch's elements, the
+// batch is not read again (MAG-5061, MAG-5810): CheckResponseError on a batch is the same walk, and a
+// batch entry that walk found a failed element in was passed over as a miss before it reached here
+// (Part I R-O), so a served batch entry never reads as a node error by its contents. A zero read
+// reads the entry here.
+func classifyCachedEntry(ctx context.Context, protocolMessage chainlib.ProtocolMessage, tier string, cacheReply *pairingtypes.CacheRelayReply, data []byte, read cachedEntryRead) (isNodeError bool, resolvedData []byte) {
 	isNodeError, resolvedData = resolveCachedEntryKind(ctx, cacheReply, data)
-	if isNodeError {
-		return true, resolvedData
+	if isNodeError || read.batchRead {
+		return isNodeError, resolvedData
 	}
 	if contentSaysError, errorMessage := protocolMessage.CheckResponseError(resolvedData, cacheReply.GetStatusCode()); contentSaysError {
 		utils.FormatDebug(tier+" cache entry served as a node error by its contents",
@@ -3191,24 +3197,74 @@ func (rpcss *RPCSmartRouterServer) classifyCachedNodeError(protocolMessage chain
 // one an older build wrote from a web page or a truncated answer, and a primary shared
 // by a fleet mid-rollout can hold one (MAG-3597). The request then proceeds as on a
 // miss: to the secondary tier if there is one, and to a provider, whose answer replaces
-// the entry through the ordinary write.
-func primaryLookupVerdict(cacheError error, cacheReply *pairingtypes.CacheRelayReply, apiInterface string) (hit bool, unusable bool, outcome string) {
+// the entry through the ordinary write. read is the one read of a usable entry's bytes
+// (readCachedEntry), for the pass-over's log line and for classifyCachedEntry.
+func primaryLookupVerdict(cacheError error, cacheReply *pairingtypes.CacheRelayReply, apiInterface string, chainMessage chainlib.ChainMessage) (hit bool, unusable bool, outcome string, read cachedEntryRead) {
 	hit = cacheError == nil && cacheReply != nil && cacheReply.GetReply() != nil
 	if hit && !usableCachedReply(apiInterface, cacheReply.GetReply().Data) {
 		hit, unusable = false, true
 	}
-	// An entry that answers with nothing, written by a router from before MAG-5249 or by another
-	// writer, is no hit either: it is passed over as a miss, so the request goes to a node, whose
-	// answer then takes the entry's place. A miss, not an error, because the entry is a well-formed
-	// reply that this router simply does not serve.
-	if hit && emptyResultReason(apiInterface, cacheReply.GetReply().Data) != "" {
-		hit = false
+	// An entry this router would not have written, by a router from before MAG-5249 or MAG-5061 or by
+	// another writer, is no hit either: it is passed over as a miss (readCachedEntry), so the
+	// request goes to a node, whose answer then takes the entry's place. A miss, not an error, because
+	// the entry is a well-formed reply that this router simply does not serve from the cache.
+	if hit {
+		read = readCachedEntry(chainMessage, apiInterface, cacheReply.GetReply().Data, cacheReply.GetStatusCode())
+		hit = read.passOver == ""
 	}
 	outcome = metrics.ClassifyCacheLookupOutcome(cacheError, hit)
 	if unusable {
 		outcome = metrics.CacheOutcomeError
 	}
-	return hit, unusable, outcome
+	return hit, unusable, outcome, read
+}
+
+// cachedEntryRead is what one read of a cache entry's bytes said, before either tier serves it.
+type cachedEntryRead struct {
+	// passOver names why the entry is passed over as a miss, or is "" to serve it.
+	passOver string
+	// batchRead is set when the entry answers a batch and its elements were read, so
+	// classifyCachedEntry does not read them again.
+	batchRead bool
+}
+
+// readCachedEntry is the lookup's one read of a cache entry of either tier: whether it is passed over
+// as a miss though its bytes are a reply this router could serve (passOver), and, for a batch, the
+// batch check's verdict. Each entry passed over is a reply this router never writes
+// (tryCacheWriteResolved), so a hit on one must come from a router before the rule or from another
+// writer, and serving it would replay what the rule keeps out of the cache:
+//   - a JSON-RPC or Tendermint RPC result of null or [] (uncachedReplyReason, MAG-5249);
+//   - a batch reply whose element count differs from the request's (uncachedReplyReason, MAG-5061;
+//     Part I R-O). Which element answers which request, the ids, is ticket 5279's (#957);
+//   - a batch with an element its chain's rule reads as failed, which the router never caches
+//     (MAG-5061 item 3; Part I R-O, "cached only if every element is a non-null C1"). That holds
+//     whatever --batch-node-error-on-any says: the flag decides whether such a batch is a node error,
+//     not whether it is a clean answer, and either way this router never writes it. Served, it would
+//     replay the failed element, without the node-error header when the flag is off, and from the
+//     secondary tier it would be backfilled into the primary.
+//
+// chainMessage is the request the entry answers; a message that is not a batch is not read again.
+// recordedStatus is the status the entry's writer recorded, zero read as 200. A batch entry is walked
+// twice in all: once in place for its null or [] results and its count (uncachedReplyReason), once
+// by its chain's batch check for a failed element; classifyCachedEntry does not walk it again (batchRead).
+func readCachedEntry(chainMessage chainlib.ChainMessage, apiInterface string, data []byte, recordedStatus int) cachedEntryRead {
+	if why := uncachedReplyReason(chainMessage, apiInterface, data); why != "" {
+		return cachedEntryRead{passOver: why}
+	}
+	if recordedStatus == 0 {
+		recordedStatus = http.StatusOK
+	}
+	// The batch check's node-error verdict implies a failed element (chainlib.CheckBatchResponse), so
+	// the failed-element answer alone decides: such an entry is passed over, whatever the flag says.
+	_, _, hasFailedElement, isBatch := chainlib.CheckBatchResponse(chainMessage, data, recordedStatus)
+	if !isBatch {
+		return cachedEntryRead{}
+	}
+	read := cachedEntryRead{batchRead: true}
+	if hasFailedElement {
+		read.passOver = "a batch element failed"
+	}
+	return read
 }
 
 // cachedRelayResult is the relay result a cache hit of either tier is served as.
@@ -6113,10 +6169,11 @@ func unverifiedURL(endpoint *routersession.Endpoint) bool {
 // - Request is stateful, node-bound or selects a GraphQL never-cache field (cacheExclusionReason)
 // - Request carries router-force-cache-refresh, which neither reads nor writes the cache
 // - Request is pinned to a node by router-select-provider or router-stickiness (nodePinDirective)
-// - Response is a node error
+// - Response is a node error, or a batch with a failed element (HasFailedBatchElement)
 // - Response body is larger than cacheMaxEntryBytes (--cache-max-entry-bytes)
 // - Requested block is NOT_APPLICABLE
-// - Reply is a JSON-RPC or Tendermint result of null or [], or a batch with such an element (emptyResultReason)
+// - Reply is a JSON-RPC or Tendermint result of null or [], or a batch with such an element (uncachedReplyReason)
+// - Reply is a batch whose element count differs from the request's (uncachedReplyReason, Part I R-O)
 // - REST reply answers nothing ({}, an error document) for a concrete block at or below the router's tip (noAnswerForBlockAtOrBelowTip)
 // - Reply is a GraphQL reply with an error, or with a root field that is null or [] (graphQLReplyCacheExclusion)
 // - Requested block is a tag the resolution above leaves negative (EARLIEST/PENDING/SAFE/FINALIZED)
@@ -6184,6 +6241,15 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 	// Skip if this is a node error
 	if relayResult.IsNodeError {
 		utils.FormatDebug("cache write skipped: node error response",
+			utils.LogAttr("GUID", ctx),
+		)
+		return
+	}
+
+	// A batch with a failed element beside a success is served, not retried, but it is not a clean
+	// answer: the next caller must reach a node, not the failed element (MAG-5061 item 3).
+	if relayResult.HasFailedBatchElement {
+		utils.FormatDebug("cache write skipped: a batch element failed",
 			utils.LogAttr("GUID", ctx),
 		)
 		return
@@ -6263,9 +6329,11 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 	// A JSON-RPC or Tendermint result of null or [], in a single reply or in any element of a batch,
 	// can be a lagging node's miss as easily as the chain's answer, and the cache cannot tell the two
 	// apart. Written, it would be replayed to every caller as "not there" for the entry's lifetime
-	// (MAG-5249, MAG-4124, MAG-5201). The caller that drew it still gets it; only the replay is refused.
-	if why := emptyResultReason(apiInterface, relayResult.Reply.Data); why != "" {
-		utils.FormatDebug("cache write skipped: the reply answers with nothing",
+	// (MAG-5249, MAG-4124, MAG-5201). A batch reply with more or fewer elements than the request is no
+	// whole answer either (MAG-5061, Part I R-O). The caller that drew either still gets it; only the
+	// replay is refused.
+	if why := uncachedReplyReason(protocolMessage, apiInterface, relayResult.Reply.Data); why != "" {
+		utils.FormatDebug("cache write skipped: the reply is not an answer the cache keeps",
 			utils.LogAttr("chainId", chainId),
 			utils.LogAttr("api", apiName),
 			utils.LogAttr("why", why),
@@ -6818,6 +6886,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 						// Returns the outcome alongside the latency so the span, the counter and
 						// the response header all describe the same classification of the same
 						// lookup, rather than each re-deriving it from cacheError.
+						var entryRead cachedEntryRead
 						cacheLatencyMs, primaryOutcome, unusable, cacheHit := func() (float64, string, bool, bool) {
 							_, cacheSpan := tracing.StartInternalSpan(ctx, tracing.SpanCacheLookup)
 							defer cacheSpan.End()
@@ -6839,7 +6908,8 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 							latencyMs := float64(time.Since(cacheStart).Milliseconds())
 							// A hit whose bytes are not a reply is no hit (MAG-3597): recorded as an
 							// error, and the request proceeds as on a miss.
-							cacheHit, unusable, outcome := primaryLookupVerdict(cacheError, cacheReply, apiInterface)
+							cacheHit, unusable, outcome, read := primaryLookupVerdict(cacheError, cacheReply, apiInterface, protocolMessage)
+							entryRead = read
 							tracing.RecordCacheResult(ctx, cacheSpan, metrics.CacheTierPrimary, outcome, cacheHit, latencyMs)
 							return latencyMs, outcome, unusable, cacheHit
 						}()
@@ -6879,12 +6949,13 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 							)
 						}
 						rpcss.smartRouterEndpointMetrics.RecordCacheResult(chainId, apiInterface, protocolMessage.GetApi().GetName(), metrics.CacheTierPrimary, primaryOutcome, cacheLatencyMs)
-						if cacheError == nil && reply != nil && !unusable && !cacheHit {
-							// The entry answers with nothing (primaryLookupVerdict): recorded as a miss,
-							// and the request proceeds to a node (MAG-5249).
-							utils.FormatDebug("cache hit passed over: the entry answers with nothing",
+						if entryRead.passOver != "" && utils.IsDebugEnabled() {
+							// The entry is one this router never writes (primaryLookupVerdict): recorded
+							// as a miss, and the request proceeds to a node (MAG-5249, MAG-5061). The
+							// reason is the lookup's own read, not a second one.
+							utils.FormatDebug("cache hit passed over: the router does not serve the entry from the cache",
 								utils.LogAttr("GUID", ctx),
-								utils.LogAttr("why", emptyResultReason(apiInterface, reply.Data)),
+								utils.LogAttr("why", entryRead.passOver),
 							)
 						}
 						// handle cache reply: primaryOutcome is a hit exactly on this branch
@@ -6902,7 +6973,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 							// Entry kind: the label its writer attached, or its contents. Shared
 							// with the secondary tier so both label a replayed node error
 							// identically (classifyCachedEntry).
-							isNodeError, resolvedData := classifyCachedEntry(ctx, protocolMessage, metrics.CacheTierPrimary, cacheReply, reply.Data)
+							isNodeError, resolvedData := classifyCachedEntry(ctx, protocolMessage, metrics.CacheTierPrimary, cacheReply, reply.Data, entryRead)
 							reply.Data = resolvedData
 
 							// 200 is correct even for a cached node error: a node error is
@@ -7599,6 +7670,7 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 	relayResult.IsDataScope = result.IsDataScope
 	relayResult.IsNodeCapability = result.IsNodeCapability
 	relayResult.IsNotFoundAnswer = result.IsNotFoundAnswer
+	relayResult.HasFailedBatchElement = result.HasFailedBatchElement
 	relayResult.IsNodeAtFault = result.IsNodeAtFault
 	// The session release reads it: a chain's error claimed under a REST 5xx, and the node's error
 	// that answered a client's Tendermint GET under a 500, are scored by their verdict, not by their
@@ -8854,7 +8926,10 @@ func httpStatusRelayError(statusCode int, reply *pairingtypes.RelayReply) error 
 // unclear-write reply (withUnclearWriteStatus), which is no node's answer. Other interfaces are
 // unchanged.
 func identifiedNodeError(protocolMessage chainlib.ProtocolMessage, relayResult *common.RelayResult) bool {
-	if relayResult == nil || !relayResult.IsNodeError {
+	// A batch with a failed element beside a success is not a node error and is not retried (Part I
+	// R-O); it still carries the header ("on a composite, when any element is not C1"), so the failed
+	// element shows wherever the header is read (MAG-5061 item 3).
+	if relayResult == nil || (!relayResult.IsNodeError && !relayResult.HasFailedBatchElement) {
 		return false
 	}
 	if protocolMessage == nil || protocolMessage.GetApiCollection() == nil {

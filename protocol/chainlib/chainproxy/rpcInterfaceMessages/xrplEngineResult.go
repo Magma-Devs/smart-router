@@ -114,7 +114,7 @@ func joinXRPLVerdict(name, detail string) string {
 // checkXRPLBatch refuses a JSON-RPC batch that carries a transaction submission. rippled cannot
 // parse a batch at all — it answers a top-level array with HTTP 400 "Unable to parse request" — so a
 // batch only gets results back through a gateway that splits it, and a batch reply is read without
-// its elements' methods (checkXRPLBatchResponseError): a rejected submit inside one would end the
+// its elements' methods (xrplBatchElement): a rejected submit inside one would end the
 // broadcast as a success again. Refusing costs nothing a node accepts. A batch of reads is left
 // alone.
 func checkXRPLBatch(msgs []JsonrpcMessage) error {
@@ -126,21 +126,20 @@ func checkXRPLBatch(msgs []JsonrpcMessage) error {
 	return nil
 }
 
-// checkXRPLBatchResponseError reads each element of a batch reply with the single-reply rule for a
-// read (CheckXRPLResponseError): the JSON-RPC envelope, then "status":"error" inside result, so a
-// "not found" inside result is a failed element, not an answer (MAG-5049). The engine result is
-// not read: checkXRPLBatch keeps a submission out of a batch.
+// xrplBatchElement reads each element of a batch reply with the single-reply rule for a read
+// (CheckXRPLResponseError): the JSON-RPC envelope, then "status":"error" inside result, so a "not
+// found" inside result is a failed element, not an answer (MAG-5049). The engine result is not read:
+// checkXRPLBatch keeps a submission out of a batch.
 //
 // The elements are combined as on every chain (checkResponseErrorForBatch), and the batch then
 // follows the batch rules, not a single reply's: a success masks its siblings by default, a failed
 // batch is not sent again unless batch retries are on, and its message joins the elements', so the
-// registry's XRP rows read the first failed element.
-func checkXRPLBatchResponseError(data []byte, _ int) (bool, string) {
-	return checkResponseErrorForBatch(data, func(scan jsonrpcScanResult, scanErr error, element []byte) (bool, string) {
-		hasErr, msg, resultBytes := classifyJsonrpcEnvelope(scan, scanErr, element, "JSON-RPC batch element")
-		if hasErr || resultBytes == nil {
-			return hasErr, msg
-		}
-		return checkXRPLResult(resultBytes, false)
-	})
+// registry's XRP rows read the first failed element. A masked failed element still carries the
+// node-error header and keeps the batch out of the cache (checkBatchResponse, MAG-5061).
+func xrplBatchElement(scan jsonrpcScanResult, scanErr error, element []byte) (bool, string) {
+	hasErr, msg, resultBytes := classifyJsonrpcEnvelope(scan, scanErr, element, "JSON-RPC batch element")
+	if hasErr || resultBytes == nil {
+		return hasErr, msg
+	}
+	return checkXRPLResult(resultBytes, false)
 }

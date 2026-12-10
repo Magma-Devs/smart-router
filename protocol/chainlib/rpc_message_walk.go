@@ -173,7 +173,7 @@ func (apip *BaseChainParser) walkRPCMessages(msgs []rpcInterfaceMessages.Jsonrpc
 // newRPCBatchChainMessage shares the batch envelope while callers retain their interface
 // directive policy. Tendermint needs its singleton directive for local unsubscribe_all;
 // JSON-RPC batches retain no standalone directive (MAG-4924).
-func newRPCBatchChainMessage(serviceApi *spectypes.Api, requestedBlock, earliestRequestedBlock int64, hashes []string, msgs []rpcInterfaceMessages.JsonrpcMessage, collection *spectypes.ApiCollection, usedDefault bool, baseMessage chainproxy.BaseMessage, checkError func([]byte, int) (bool, string), directive *spectypes.ParseDirective) (*baseChainMessageContainer, error) {
+func newRPCBatchChainMessage(serviceApi *spectypes.Api, requestedBlock, earliestRequestedBlock int64, hashes []string, msgs []rpcInterfaceMessages.JsonrpcMessage, collection *spectypes.ApiCollection, usedDefault bool, baseMessage chainproxy.BaseMessage, checkError func([]byte, int) (bool, string), checkBatch func([]byte, int) (bool, string, bool), directive *spectypes.ParseDirective) (*baseChainMessageContainer, error) {
 	batch, err := rpcInterfaceMessages.NewBatchMessage(msgs)
 	if err != nil {
 		return nil, err
@@ -182,6 +182,7 @@ func newRPCBatchChainMessage(serviceApi *spectypes.Api, requestedBlock, earliest
 	return &baseChainMessageContainer{
 		api: serviceApi, apiCollection: collection, latestRequestedBlock: requestedBlock,
 		earliestRequestedBlock: earliestRequestedBlock, requestedBlockHashes: hashes,
-		msg: &batch, resultErrorParsingMethod: checkError, usedDefaultValue: usedDefault, parseDirective: directive,
+		msg: &batch, resultErrorParsingMethod: checkError, batchResponseMethod: checkBatch,
+		usedDefaultValue: usedDefault, parseDirective: directive,
 	}, nil
 }
