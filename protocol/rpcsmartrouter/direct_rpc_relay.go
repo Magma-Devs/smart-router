@@ -622,8 +622,13 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 
 	// Each request goes upstream under an id the router assigns, and the reply gets the caller's back
 	// (restoreCallerIDs, MAG-5279 item 2). requestData is the caller's own bytes, shared with the cache
-	// key and the other attempts, so it is never written to.
+	// key and the other attempts, so it is never written to. A chain whose node software sends no reply
+	// id (the XRP Ledger's) is not held to one (repliesCarryNoID). One object answering a batch is read
+	// by the single-write rules when the batch holds a write (holdsWrite), else as a read batch's
+	// (readBatchErrorObject).
 	wire := withWireIDs(sent)
+	wire.noReplyIDs = repliesCarryNoID(d.chainScope())
+	wire.holdsWrite = chainlib.GetStateful(chainMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS
 
 	// Build HTTP request params (same as REST path for consistency)
 	httpParams := routersession.HTTPRequestParams{

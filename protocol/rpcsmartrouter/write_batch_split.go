@@ -870,10 +870,12 @@ func partReplyObjects(body []byte, status int, elements, others []chainlib.Batch
 //     non-array reply follows the single-write rules: it gives every write element that copy's
 //     verdict". A copy whose one object took the write, an "already known" or a result, is that copy,
 //     so its object is the write's element. Putting it under the write's id, so a client that pairs by
-//     id finds it, is an R&D detail R-O does not settle. A result under id null or with no id is
-//     accepted here as the lone write reads it; Part I §1 makes a reply whose id differs from the
-//     router's C5, and that stance waits on the open decision about node software that sends no reply
-//     id (rippled).
+//     id finds it, is an R&D detail R-O does not settle. Under a 2xx such an object reaches here only
+//     as Part I §1 lets it: a well-formed error under id null, which "is read by its code (§1 step 2)",
+//     such as "already known". A result under null, or any object with no id member, is C5 (§1: "a
+//     JSON-RPC reply whose id differs, compared as text, from the id the router assigned"): the sender
+//     fails that copy as unpaired, so it never states the write accepted. Only on a chain whose node
+//     software sends no reply id (repliesCarryNoID) is such an object read as before.
 //   - Every other verdict gets the router's element (unansweredWriteVerdict, partFallbackObject): "A
 //     write element rejected for which no copy returned an array element that rejects it (only
 //     non-array replies, such as a copy's bare 429 / 401 / 402 / 403) gets the router's

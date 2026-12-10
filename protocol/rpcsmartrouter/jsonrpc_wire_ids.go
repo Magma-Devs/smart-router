@@ -12,6 +12,7 @@ import (
 	"github.com/tidwall/gjson"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
+	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 )
 
@@ -31,6 +32,32 @@ import (
 // body goes as the caller sent it and the reply is not paired, as before router ids. Part I's id check
 // (C5: a reply whose id differs from the id the router assigned) is for an id the router assigned; a
 // request it sends with none is not checked, as a Tendermint URI request is not.
+//
+// A reply object under id null or with no id member names no request the router sent, so it is C5 too
+// (Part I §1: "a JSON-RPC reply whose id differs, compared as text, from the id the router assigned"),
+// except where §1 itself reads it: "a reply with id: null and a well-formed error is read by its code".
+// One well-formed error object answering a batch of reads is read by its code whatever its id (Part I
+// R-O, readBatchErrorObject); one answering a batch that holds a write follows the single-write rules.
+// The one guard is node software that never sends a reply id (familiesWithoutReplyIDs): there the
+// router has nothing to compare, as §1 says of a Tendermint URI request ("carry no id, so the check
+// does not apply"), and a reply with no id or under null is read as before.
+
+// familiesWithoutReplyIDs is the chain families whose JSON-RPC node software answers with no reply id,
+// whatever id the request carries. Only the XRP Ledger's: rippled and Clio answer {"result": {...}}
+// with no "jsonrpc" and no "id" member (verified live against both, 2026-12-10). Every other family
+// that serves JSON-RPC in the catalog echoes the request's id, success and error alike: live replies
+// (EVM nodes including HyperEVM and Hedera's relay, bitcoind and Dash Core, java-tron, Stellar RPC,
+// Sui and IOTA, AvalancheGo's P-Chain, Casper, monerod, go-quai, VeChain) or the node's server code
+// (Celestia's go-jsonrpc, dcrd, the Bitcoin Core forks' JSONRPCReplyObj). A family added here keeps a
+// reply with no id, or a result under null, as the node's answer.
+var familiesWithoutReplyIDs = map[common.ChainFamily]bool{
+	common.ChainFamilyXRP: true,
+}
+
+// repliesCarryNoID reports whether scope's node software sends no reply id (familiesWithoutReplyIDs).
+func repliesCarryNoID(scope common.ChainScope) bool {
+	return familiesWithoutReplyIDs[scope.Family]
+}
 
 // maxWireID keeps the router's ids inside a 32-bit signed integer, the narrowest id type a JSON-RPC
 // server is known to parse ids into.
@@ -69,6 +96,13 @@ type wireRequest struct {
 	// caller's ids are back on the reply, an element no longer says which of them it answers, so
 	// restore puts a reply that pairs in the batch's order (byRequestOrder).
 	repeatedCallerID bool
+	// noReplyIDs is set for a chain whose node software sends no reply id (repliesCarryNoID): one
+	// reply object with no id or under id null is not checked.
+	noReplyIDs bool
+	// holdsWrite is set for a request every provider gets a copy of, a write's: a lone write, a batch
+	// of writes, a split batch's write part. One object answering such a batch follows the single-write
+	// rules (Part I R-O), not a read batch's (readBatchErrorObject).
+	holdsWrite bool
 }
 
 // onlyNotifications reports whether r holds requests and none of them has an id: a notification, or a
@@ -333,6 +367,10 @@ func namesWireID(id gjson.Result, wire string) bool {
 // router cannot pair with what it sent is also routersession.ErrReplyIDMismatch, returned beside the restored reply:
 //
 //   - a single request's reply whose id is not null and not the router's id;
+//   - one reply object, answering a request or a whole batch, with no id member, or under id null
+//     without a well-formed error (unnamedObjectMismatch), except on a chain whose node software sends
+//     no reply id. One well-formed error object answering a batch of reads pairs whatever its id
+//     (readBatchErrorObject);
 //   - a batch reply element whose id is not null and not one of the router's ids, or one the reply
 //     already answered; a request with an id that no element answers, unless a null-id element (a
 //     server's answer to a request it could not read) stands for it; more elements than requests.
@@ -340,15 +378,18 @@ func namesWireID(id gjson.Result, wire string) bool {
 // The reply's shape does not decide whether it pairs. A single request answered by an array is
 // paired as a batch of one is, and a batch answered by one object is paired by that object's id: a
 // node that answers a batch of one with the object alone, under the router's id, gets the caller's
-// id back on it, and an object under an id the router did not send is a mismatch (Part I §1, C5). The
+// id back on it, and an object under an id the router did not send is a mismatch (Part I §1, C5),
+// unless it is one well-formed error answering a batch of reads, which is read by its code. The
 // client never gets one of the router's ids.
 //
 // Such a reply is still the node's reply, and the client gets it when no other provider answers (Part
 // IV §3.7): restored where it pairs, so no object carries the id of a request it does not answer.
 //
 // A reply the router cannot read as one, such as an empty body or a body that is not JSON, goes back
-// as it is. So does a reply with no id member, or a null id, at all, such as a server's refusal of a
-// whole batch: some servers never echo the id, and the router has nothing to compare or restore.
+// as it is. So does one reply object with no id member or under id null: there is no id of the
+// router's to put the caller's in place of. It pairs only when it is a well-formed error under null,
+// a well-formed error answering a batch of reads (a server's refusal of the whole batch), or comes from
+// node software that sends no reply id.
 // Without check, a failed reply already read by its status, the mismatch is not reported.
 //
 // A reply is megabytes when it carries a block. Its ids are found without copying it (gjson.GetBytes
@@ -381,8 +422,11 @@ func (r *wireRequest) restore(reply []byte) ([]byte, error) {
 	switch trimmed[0] {
 	case '{':
 		id, ok := topLevelID(trimmed, offset)
+		if r.batch && !r.holdsWrite && wellFormedJSONRPCError(trimmed) {
+			return r.readBatchErrorObject(reply, id, ok), nil
+		}
 		if !ok || id.value.Type == gjson.Null {
-			return reply, nil
+			return reply, r.unnamedObjectMismatch(trimmed, ok)
 		}
 		if !r.batch {
 			element := r.elements[0]
@@ -405,6 +449,71 @@ func (r *wireRequest) restore(reply []byte) ([]byte, error) {
 		return r.restoreArray(reply, trimmed, offset)
 	}
 	return reply, nil
+}
+
+// readBatchErrorObject is reply, one well-formed JSON-RPC error object answering r, a batch of reads (a
+// client's batch, or a split batch's read part), which pairs whatever its id. Part I R-O: "A batch
+// answered with a single well-formed JSON-RPC error object is one reply classified by its code under §1
+// step 2 (for a batch the router parsed, -32600 is C3); it is not the short-array case". A batch has no
+// one id the router assigned for the object's to differ from, so §1's id check (C5) does not reach it.
+// Under one of the router's ids the object gets that request's caller id back, so the client never
+// gets one of the router's ids; under null, no id or another id it goes as the node sent it.
+//
+// A batch that holds a write is not read so: "A copy's non-array reply follows the single-write rules"
+// (R-O), so one object answering it is held to §1 as a lone write's reply is (unnamedObjectMismatch,
+// and a mismatch under an id the router did not send).
+func (r *wireRequest) readBatchErrorObject(reply []byte, id replyID, hasID bool) []byte {
+	if !hasID || id.value.Type == gjson.Null {
+		return reply
+	}
+	index, known := r.wireIndex(id.value, r.byWire())
+	if !known {
+		return reply
+	}
+	return applySplices(reply, []splice{{id.start, id.end, r.elements[index].caller}})
+}
+
+// unnamedObjectMismatch is why trimmed, one reply object with no id member (hasID false) or under id
+// null, does not pair with r; nil when it does. r is a single request, or a batch that holds a write
+// (one well-formed error answering a batch of reads is readBatchErrorObject's). Part I §1 reads it:
+//
+//   - under id null with a well-formed error, it pairs: "a reply with id: null and a well-formed error
+//     is read by its code (§1 step 2)". A batch that holds a write so answered pairs too: "A copy's
+//     non-array reply follows the single-write rules" (R-O);
+//   - anything else, a result under null or any object with no id member, names no id the router
+//     assigned and is C5: "a JSON-RPC reply whose id differs, compared as text, from the id the router
+//     assigned". The sender asks another provider for a read so answered, and a write's copy so
+//     answered may have run;
+//   - on a chain whose node software sends no reply id (noReplyIDs), it pairs: there is nothing to
+//     compare, as §1 says of a Tendermint URI request ("carry no id, so the check does not apply").
+func (r *wireRequest) unnamedObjectMismatch(trimmed []byte, hasID bool) error {
+	if r.noReplyIDs || (hasID && wellFormedJSONRPCError(trimmed)) {
+		return nil
+	}
+	carries := "no id"
+	if hasID {
+		carries = "id null and no well-formed error"
+	}
+	if !r.batch {
+		return fmt.Errorf("%w: sent %s, the reply carries %s", routersession.ErrReplyIDMismatch, r.elements[0].wire, carries)
+	}
+	return fmt.Errorf("%w: a batch answered by one object with %s", routersession.ErrReplyIDMismatch, carries)
+}
+
+// wellFormedJSONRPCError reports whether object, one JSON-RPC reply object, carries a well-formed
+// error: an error object with an integer code, the error the router's reader reads by its code
+// (common.ReadJSONRPCReply).
+func wellFormedJSONRPCError(object []byte) bool {
+	errorObject := gjson.GetBytes(object, "error")
+	if !errorObject.IsObject() {
+		return false
+	}
+	code := errorObject.Get("code")
+	if code.Type != gjson.Number {
+		return false
+	}
+	_, err := strconv.ParseInt(code.Raw, 10, 64)
+	return err == nil
 }
 
 // topLevelID is the "id" member of trimmed, a JSON object that starts offset bytes into the reply. ok

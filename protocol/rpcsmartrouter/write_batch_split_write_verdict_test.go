@@ -375,13 +375,17 @@ func TestWriteBatchSplit_AnUnnamedErrorThatMayHaveRunLeavesEachWriteUnknown(t *t
 // A part of one write goes alone, as a one-element batch. The one object its node answers with under id
 // null or with no id (one object, not an array) is that write's element only when that copy took it
 // (Part I R-O, "Put back together": a write element comes "from the copy R-L picks for that transaction
-// (the copy that took it ...)"): an "already known" or a result, which the part states accepted as the
-// lone write does, is forwarded under the write's id. A result under null or no id is accepted as the
-// lone write reads it, pending the open decision about node software that sends no reply id (Part I §1
-// makes a reply whose id differs from the router's C5).
+// (the copy that took it ...)"): an "already known", which the part states accepted as the lone write
+// does, is forwarded under the write's id. Under a 2xx, only a well-formed error under null is read so
+// (Part I §1: "a reply with id: null and a well-formed error is read by its code (§1 step 2)").
 //
 // Every other verdict gets the router's element, as in a part of several writes:
 //
+//   - C5: a result under null, and any object with no id member, names no id the router assigned (§1:
+//     "a JSON-RPC reply whose id differs, compared as text, from the id the router assigned"). The
+//     sender fails that copy as unpaired, so the write may have run, whatever the object says: the
+//     router's unknown element, relay_end write_unknown under C5's code, as the lone write gets
+//     OUTCOME_UNKNOWN for the same reply;
 //   - rejected: "A write element rejected for which no copy returned an array element that rejects it
 //     (only non-array replies ...) gets the router's NODE_REPLY_UNFRAMED element" (R-O). An
 //     "insufficient funds", a -32600 ("for a batch the router parsed, -32600 is C3", R-O), a -32602
@@ -393,7 +397,8 @@ func TestWriteBatchSplit_AnUnnamedErrorThatMayHaveRunLeavesEachWriteUnknown(t *t
 //
 // Header and relay_end follow the element. Before, every such object went under the write's id with the
 // verdict its part stated: a refusal forwarded as the node's answer, with no verdict, or rejected for a
-// 403, and a nonce too low forwarded with none.
+// 403, and a nonce too low forwarded with none. Until §1 was built in full, a result under null or no
+// id, and an object with no id member, were read as the lone write read them: a result accepted.
 func TestWriteBatchSplit_APartOfOneWriteTakesItsNodesOneObjectOnlyWhenItTookIt(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
@@ -407,6 +412,8 @@ func TestWriteBatchSplit_APartOfOneWriteTakesItsNodesOneObjectOnlyWhenItTookIt(t
 	nonceTooLow := `"error":{"code":-32000,"message":"nonce too low"}`
 	underNull := func(member string) string { return `{"jsonrpc":"2.0","id":null,` + member + `}` }
 	noID := func(member string) string { return `{"jsonrpc":"2.0",` + member + `}` }
+	// c5Code is relay_end's error_code for a copy that does not pair (Part I §1, C5).
+	c5Code := common.RouterErrorNodeServerError.Name
 	for _, tc := range []struct {
 		name   string
 		status int
@@ -417,27 +424,28 @@ func TestWriteBatchSplit_APartOfOneWriteTakesItsNodesOneObjectOnlyWhenItTookIt(t
 		outcome      string
 		relayOutcome string
 		errorCode    string // relay_end's error_code; "" leaves it unasserted
+		// lone is Router-Write-Outcome for the same reply to the write sent alone; "" leaves it unasserted.
+		lone string
 	}{
-		{"a result under null", http.StatusOK, underNull(result), `{"jsonrpc":"2.0","id":"w",` + result + `}`, writeOutcomeAccepted, relayOutcomeOK, ""},
-		{"a result with no id", http.StatusOK, noID(result), `{"id":"w","jsonrpc":"2.0",` + result + `}`, writeOutcomeAccepted, relayOutcomeOK, ""},
-		{"already known under null", http.StatusOK, underNull(alreadyKnown), `{"jsonrpc":"2.0","id":"w",` + alreadyKnown + `}`, writeOutcomeAccepted, relayOutcomeNodeError, "CHAIN_TX_ALREADY_KNOWN"},
-		{"already known with no id", http.StatusOK, noID(alreadyKnown), `{"id":"w","jsonrpc":"2.0",` + alreadyKnown + `}`, writeOutcomeAccepted, relayOutcomeNodeError, "CHAIN_TX_ALREADY_KNOWN"},
-		{"insufficient funds under null", http.StatusOK, underNull(insufficientFunds), "", writeOutcomeRejected, relayOutcomeNodeError, "CHAIN_INSUFFICIENT_FUNDS"},
-		{"insufficient funds with no id", http.StatusOK, noID(insufficientFunds), "", writeOutcomeRejected, relayOutcomeNodeError, "CHAIN_INSUFFICIENT_FUNDS"},
-		{"a -32600 under null", http.StatusOK, underNull(invalidRequest), "", writeOutcomeRejected, relayOutcomeNodeError, "USER_INVALID_REQUEST"},
-		{"a -32600 with no id", http.StatusOK, noID(invalidRequest), "", writeOutcomeRejected, relayOutcomeNodeError, "USER_INVALID_REQUEST"},
-		{"a -32602 under null, HTTP 400", http.StatusBadRequest, underNull(invalidParams), "", writeOutcomeRejected, relayOutcomeNodeError, "USER_INVALID_PARAMS"},
+		{"a result under null", http.StatusOK, underNull(result), "", writeOutcomeUnknown, relayOutcomeWriteUnknown, c5Code, writeOutcomeUnknown},
+		{"a result with no id", http.StatusOK, noID(result), "", writeOutcomeUnknown, relayOutcomeWriteUnknown, c5Code, writeOutcomeUnknown},
+		{"already known under null", http.StatusOK, underNull(alreadyKnown), `{"jsonrpc":"2.0","id":"w",` + alreadyKnown + `}`, writeOutcomeAccepted, relayOutcomeNodeError, "CHAIN_TX_ALREADY_KNOWN", writeOutcomeAccepted},
+		{"already known with no id", http.StatusOK, noID(alreadyKnown), "", writeOutcomeUnknown, relayOutcomeWriteUnknown, c5Code, writeOutcomeUnknown},
+		{"insufficient funds under null", http.StatusOK, underNull(insufficientFunds), "", writeOutcomeRejected, relayOutcomeNodeError, "CHAIN_INSUFFICIENT_FUNDS", ""},
+		{"insufficient funds with no id", http.StatusOK, noID(insufficientFunds), "", writeOutcomeUnknown, relayOutcomeWriteUnknown, c5Code, writeOutcomeUnknown},
+		{"a -32600 under null", http.StatusOK, underNull(invalidRequest), "", writeOutcomeRejected, relayOutcomeNodeError, "USER_INVALID_REQUEST", ""},
+		{"a -32600 with no id", http.StatusOK, noID(invalidRequest), "", writeOutcomeUnknown, relayOutcomeWriteUnknown, c5Code, writeOutcomeUnknown},
+		{"a -32602 under null, HTTP 400", http.StatusBadRequest, underNull(invalidParams), "", writeOutcomeRejected, relayOutcomeNodeError, "USER_INVALID_PARAMS", ""},
 		// The 403's code is main's reading of the body, which ticket 5248's PR (#956) makes the refusal
 		// verdict by status: left unasserted.
-		{"a JSON-RPC error under a 403", http.StatusForbidden, underNull(`"error":{"code":-32000,"message":"forbidden"}`), "", writeOutcomeRejected, relayOutcomeNodeError, ""},
-		{"a nonce too low under null", http.StatusOK, underNull(nonceTooLow), "", writeOutcomeUnknown, relayOutcomeWriteUnknown, ""},
+		{"a JSON-RPC error under a 403", http.StatusForbidden, underNull(`"error":{"code":-32000,"message":"forbidden"}`), "", writeOutcomeRejected, relayOutcomeNodeError, "", ""},
+		{"a nonce too low under null", http.StatusOK, underNull(nonceTooLow), "", writeOutcomeUnknown, relayOutcomeWriteUnknown, "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.want != "" {
-				// The lone write reads the same object, sent alone, as accepted.
+			if tc.lone != "" {
 				lone := startFailedReplyRouter(t, writeIface("jsonrpc", "ETH1", "jsonrpc", http.MethodPost, "/", sendRawTransactionRequest(`"w"`, evmRawTx)),
 					writeVerdictUpstream(t, tc.status, tc.node), writeVerdictUpstream(t, tc.status, tc.node))()
-				require.Equal(t, writeOutcomeAccepted, lone.header.Get(common.WRITE_OUTCOME_HEADER_NAME), "the same reply to a lone write: %s", lone.body)
+				require.Equal(t, tc.lone, lone.header.Get(common.WRITE_OUTCOME_HEADER_NAME), "the same reply to a lone write: %s", lone.body)
 			}
 
 			relayEnds := captureRelayEnds(t)

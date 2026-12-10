@@ -10,6 +10,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest/fixture"
+	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 )
 
@@ -117,8 +119,9 @@ func TestRestoreCallerIDs_TheCallersIDComesBackByteForByte(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, `[`+replyTo(`"a"`)+`,{"jsonrpc":"2.0","id":"a","result":"0x2"},`+replyTo(`9`)+`]`, string(reply))
 	})
-	t.Run("a reply with no id goes as it is", func(t *testing.T) {
+	t.Run("a reply with no id from node software that sends none goes as it is", func(t *testing.T) {
 		request := withWireIDs([]byte(`{"id":5,"method":"server_info"}`))
+		request.noReplyIDs = true
 		body := `{"result":{"status":"success"}}`
 		reply, err := request.restoreCallerIDs([]byte(body), true)
 		require.NoError(t, err)
@@ -176,6 +179,155 @@ func TestRestoreCallerIDs_AReplyThatDoesNotPairIsAMismatch(t *testing.T) {
 			require.Equal(t, tc.want, string(reply))
 		})
 	}
+}
+
+// One reply object under id null or with no id member names no id the router assigned: Part I §1 makes
+// it C5 ("a JSON-RPC reply whose id differs, compared as text, from the id the router assigned"),
+// unless it is a well-formed error under null, which "is read by its code (§1 step 2)". It goes as the
+// node sent it either way: there is no id of the router's on it to put the caller's in place of. A
+// chain whose node software sends no reply id is not held to one, as §1 does not hold a Tendermint URI
+// request ("carry no id, so the check does not apply").
+func TestRestoreCallerIDs_AnObjectUnderNullOrNoIDIsReadAsPartIS1ReadsIt(t *testing.T) {
+	const (
+		single = `{"jsonrpc":"2.0","id":"c","method":"eth_chainId","params":[]}`
+		batch  = `[{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]},{"jsonrpc":"2.0","id":2,"method":"eth_blockNumber","params":[]}]`
+		// part is a split batch's part of one write, sent as a one-element batch (Part I R-O). One object
+		// answering it follows the single-write rules ("A copy's non-array reply follows the single-write
+		// rules", R-O), so it is held to §1 as a lone write's reply is.
+		part = `[{"jsonrpc":"2.0","id":"w","method":"eth_sendRawTransaction","params":["0x01"]}]`
+	)
+	for _, tc := range []struct {
+		name, request, reply string
+		pairs                bool
+	}{
+		{"a result under null", single, `{"jsonrpc":"2.0","id":null,"result":"0x1"}`, false},
+		{"a result with no id", single, `{"jsonrpc":"2.0","result":"0x1"}`, false},
+		{"an error with no id", single, `{"jsonrpc":"2.0","error":{"code":-32602,"message":"invalid params"}}`, false},
+		{"neither result nor error under null", single, `{"jsonrpc":"2.0","id":null}`, false},
+		{"an error under null", single, `{"jsonrpc":"2.0","id":null,"error":{"code":-32601,"message":"Method not found"}}`, true},
+		{"an error under null whose code is a string", single, `{"jsonrpc":"2.0","id":null,"error":{"code":"-32601","message":"x"}}`, false},
+		{"an error under null whose code is not an integer", single, `{"jsonrpc":"2.0","id":null,"error":{"code":-32601.5,"message":"x"}}`, false},
+		{"an error under null with no code", single, `{"jsonrpc":"2.0","id":null,"error":{"message":"x"}}`, false},
+		{"a string error under null", single, `{"jsonrpc":"2.0","id":null,"error":"rate limited"}`, false},
+		{"a batch of reads answered by one result under null", batch, `{"jsonrpc":"2.0","id":null,"result":"0x1"}`, false},
+		{"a batch of reads answered by one result with no id", batch, `{"jsonrpc":"2.0","result":"0x1"}`, false},
+		// R-O: one well-formed error answering a batch is read by its code (TestRestoreCallerIDs_OneErrorObjectAnsweringABatchOfReadsIsReadByItsCode).
+		{"a batch of reads answered by one error with no id", batch, `{"jsonrpc":"2.0","error":{"code":-32600,"message":"batch not supported"}}`, true},
+		{"a batch of reads answered by one error under null", batch, `{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"batch not supported"}}`, true},
+		{"a part of one write answered by its hash under null", part, `{"jsonrpc":"2.0","id":null,"result":"0x5c50"}`, false},
+		{"a part of one write answered by its hash with no id", part, `{"jsonrpc":"2.0","result":"0x5c50"}`, false},
+		{"a part of one write answered by an already known with no id", part, `{"jsonrpc":"2.0","error":{"code":-32000,"message":"already known"}}`, false},
+		{"a part of one write answered by an already known under null", part, `{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"already known"}}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := withWireIDs([]byte(tc.request))
+			request.holdsWrite = tc.request == part
+			reply, err := request.restoreCallerIDs([]byte(tc.reply), true)
+			if tc.pairs {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, routersession.ErrReplyIDMismatch)
+			}
+			require.Equal(t, tc.reply, string(reply), "the node's reply, as it sent it")
+
+			// Without the check (a reply already read as a failure) nothing is refused.
+			_, err = request.restoreCallerIDs([]byte(tc.reply), false)
+			require.NoError(t, err)
+
+			// Node software that sends no reply id: the check does not apply.
+			request.noReplyIDs = true
+			reply, err = request.restoreCallerIDs([]byte(tc.reply), true)
+			require.NoError(t, err)
+			require.Equal(t, tc.reply, string(reply))
+		})
+	}
+	t.Run("node software that sends no reply id is still held to the id it does send", func(t *testing.T) {
+		request := withWireIDs([]byte(single))
+		request.noReplyIDs = true
+		_, err := request.restoreCallerIDs([]byte(replyTo(`424242`)), true)
+		require.ErrorIs(t, err, routersession.ErrReplyIDMismatch)
+	})
+}
+
+// One well-formed error object answering a batch of reads is read by its code whatever its id (Part I
+// R-O: "A batch answered with a single well-formed JSON-RPC error object is one reply classified by its
+// code under §1 step 2 (for a batch the router parsed, -32600 is C3); it is not the short-array case"):
+// a batch has no one id the router assigned for the object's to differ from. Under one of the router's
+// ids it gets that request's caller id back. A batch that holds a write is held to §1 as a lone write
+// is ("A copy's non-array reply follows the single-write rules", R-O): only a well-formed error under
+// null pairs; one with no id, or under an id the router did not send, is C5, and so is an error under
+// one of the router's ids that leaves the batch's other writes unanswered.
+func TestRestoreCallerIDs_OneErrorObjectAnsweringABatchOfReadsIsReadByItsCode(t *testing.T) {
+	const (
+		reads   = `[{"jsonrpc":"2.0","id":"a","method":"eth_chainId","params":[]},{"jsonrpc":"2.0","id":"b","method":"eth_blockNumber","params":[]}]`
+		writes  = `[{"jsonrpc":"2.0","id":"a","method":"eth_sendRawTransaction","params":["0x01"]},{"jsonrpc":"2.0","id":"b","method":"eth_sendRawTransaction","params":["0x02"]}]`
+		refusal = `"error":{"code":-32600,"message":"batch not supported"}`
+	)
+	for _, tc := range []struct {
+		name       string
+		holdsWrite bool
+		// id is the object's id member, "" for none, "{0}" for the router's id of the first request.
+		id    string
+		pairs bool
+		want  string // the reply as restored; "" when it goes as the node sent it
+	}{
+		{"reads, no id", false, "", true, ""},
+		{"reads, under null", false, `null`, true, ""},
+		{"reads, under the first request's router id", false, "{0}", true, `{"jsonrpc":"2.0","id":"a",` + refusal + `}`},
+		{"reads, under an id the router did not send", false, `424242`, true, ""},
+		{"writes, no id", true, "", false, ""},
+		{"writes, under null", true, `null`, true, ""},
+		{"writes, under the first request's router id", true, "{0}", false, `{"jsonrpc":"2.0","id":"a",` + refusal + `}`},
+		{"writes, under an id the router did not send", true, `424242`, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := reads
+			if tc.holdsWrite {
+				body = writes
+			}
+			request := withWireIDs([]byte(body))
+			request.holdsWrite = tc.holdsWrite
+			id := strings.ReplaceAll(tc.id, "{0}", request.elements[0].wire)
+			reply := `{"jsonrpc":"2.0",` + refusal + `}`
+			if tc.id != "" {
+				reply = `{"jsonrpc":"2.0","id":` + id + `,` + refusal + `}`
+			}
+			want := tc.want
+			if want == "" {
+				want = reply
+			}
+			restored, err := request.restoreCallerIDs([]byte(reply), true)
+			if tc.pairs {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, routersession.ErrReplyIDMismatch)
+			}
+			require.Equal(t, want, string(restored), "never one of the router's ids")
+		})
+	}
+	t.Run("a result answering a batch of reads is not an error object", func(t *testing.T) {
+		request := withWireIDs([]byte(reads))
+		_, err := request.restoreCallerIDs([]byte(`{"jsonrpc":"2.0","result":"0x1"}`), true)
+		require.ErrorIs(t, err, routersession.ErrReplyIDMismatch)
+	})
+}
+
+// Only the XRP Ledger's node software, rippled and Clio, answers with no reply id; every other family
+// that serves JSON-RPC echoes the request's (familiesWithoutReplyIDs). A testnet is XRP through its
+// import, as the router's loaded catalog registers it.
+func TestRepliesCarryNoID_OnlyTheXRPLedgersNodeSoftware(t *testing.T) {
+	require.Equal(t, map[common.ChainFamily]bool{common.ChainFamilyXRP: true}, familiesWithoutReplyIDs,
+		"a family is added only with evidence that its node software sends no reply id")
+	require.True(t, repliesCarryNoID(common.FamilyScope(common.ChainFamilyXRP)))
+	for _, family := range []common.ChainFamily{
+		common.ChainFamilyUnknown, common.ChainFamilyEVM, common.ChainFamilyBitcoin, common.ChainFamilyTron,
+		common.ChainFamilySolana, common.ChainFamilyNEAR, common.ChainFamilyStellar, common.ChainFamilyCosmosSDK,
+	} {
+		require.False(t, repliesCarryNoID(common.FamilyScope(family)), family)
+	}
+	fixture.CreateMockXRPLSpec("XRPT")
+	require.True(t, repliesCarryNoID(common.ChainScopeOf("XRPT")))
+	require.False(t, repliesCarryNoID(common.ChainScopeOf("ETH1")))
 }
 
 // A request whose id a node may read differently from the router (a second "id", or a member whose
