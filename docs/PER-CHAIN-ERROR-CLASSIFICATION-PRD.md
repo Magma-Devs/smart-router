@@ -126,7 +126,8 @@ Invariants the router enforces at run time, for every spec from every source:
   write no copy served is unknown), except on the methods the list names: each `"VERB name"`, the verb, one space and the api's name as the spec writes it, as a
   row's `methods` names a REST api (§2.2), naming an api the chain or an import declares (the
   validator checks both). A name may hold spaces (CONCORDIUM's `/v0/accBalance/{account address}`)
-  or start without a slash (ARWEAVE's POST `transaction`). It doesn't wait on the switch (§7),
+  or start without a slash (ARWEAVE's POST `transaction`). A 204 or 205, empty by protocol, stays
+  a read's answer and a write's success on a chain that declares it. It doesn't wait on the switch (§7),
   whose go/no-go reads node errors only. A child of a chain that declares it is opted in too,
   whatever its `inherit` says, and can only name more methods.
 - `inherit`: `false` inherits no rows (Step 1's opt-outs, Appendix B). The parents' shapes and

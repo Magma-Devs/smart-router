@@ -1070,8 +1070,8 @@ The REST parser sets `RestMessage.IsWrite` from the spec, so the one check that 
 results manager and cross-validation all call gives the same verdict. The sender flags the reply
 as a node error as well, so the health gate never counts it as proof the endpoint served. The
 registry reads it as retryable and not the endpoint's fault, so the provider is not scored. When
-every provider answers the same, a provider's reply goes back unchanged, with
-`router-identified-node-error: true`.
+every provider answers the same, no copy served the write, and the client gets the router's
+`OUTCOME_UNKNOWN` reply, HTTP 500 with `Router-Write-Outcome: unknown` (MAG-5256).
 
 **An empty 2xx is not read on every chain, on purpose.** A gateway can send one, but it is also the normal
 success of real writes:

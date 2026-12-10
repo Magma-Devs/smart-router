@@ -189,8 +189,9 @@ var htmlPagePrefixes = [][]byte{[]byte("<!doctype html"), []byte("<html"), []byt
 //
 // A write goes to every provider at once, and the first success ends the broadcast. Read as a node
 // error, an HTML 200 does not end it: the broadcast keeps waiting for a sibling's answer, such as
-// Horizon's 201 PENDING with the hash. When every provider answers the same, a provider's reply
-// still goes back to the client unchanged.
+// Horizon's 201 PENDING with the hash. When every provider answers the same, no copy served the
+// write, and the client gets the router's OUTCOME_UNKNOWN reply (HTTP 500, Router-Write-Outcome:
+// unknown; MAG-5256).
 //
 // An empty 2xx is not matched here, though a gateway can send one too: an empty 2xx is the normal
 // success of Ethereum Beacon's writes (block publish, attestations) and of Algorand's
