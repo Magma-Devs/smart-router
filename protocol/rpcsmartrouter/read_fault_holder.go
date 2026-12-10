@@ -226,6 +226,19 @@ func isReadRequest(chainMessage chainlib.ChainMessage) bool {
 	return api != nil && api.Category.Stateful != common.CONSISTENCY_SELECT_ALL_PROVIDERS
 }
 
+// decidingAttemptRead reports whether chainMessage is a read that may make a deciding attempt: a read
+// (isReadRequest) that, on REST, is neither a write nor a broadcast (RestMessage.IsRead). A broadcast
+// the spec does not list, a POST to Cosmos SDK's broadcast path, is relayed and retried as a read,
+// and a fault of it can be held (a redirect not followed is held on any request), but it sends a
+// transaction: it makes no attempt past its retry budget.
+func decidingAttemptRead(chainMessage chainlib.ChainMessage) bool {
+	if !isReadRequest(chainMessage) {
+		return false
+	}
+	restMessage, isREST := chainMessage.GetRPCMessage().(*rpcInterfaceMessages.RestMessage)
+	return !isREST || restMessage.IsRead()
+}
+
 var _ relaycore.DecidingAttemptGate = (*readDecidingAttemptGate)(nil)
 
 // readDecidingAttemptGate is a client request's relaycore.DecidingAttemptGate.
@@ -330,9 +343,10 @@ func (g *readDecidingAttemptGate) untried() (primaries, backups []string, backup
 
 // Open: a read may make its deciding attempt when every failure so far is a fault its
 // readFaultHolder holds, none has been answered, and a provider not yet asked, and not running
-// another read's deciding attempt, could take it now.
+// another read's deciding attempt, could take it now. A request that is no read makes none
+// (decidingAttemptRead).
 func (g *readDecidingAttemptGate) Open() bool {
-	if !g.holder.onlyHeldFaults() {
+	if !decidingAttemptRead(g.protocolMessage) || !g.holder.onlyHeldFaults() {
 		return false
 	}
 	primaries, backups, _, _ := g.untried()

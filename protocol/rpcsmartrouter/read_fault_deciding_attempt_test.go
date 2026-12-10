@@ -806,3 +806,87 @@ func TestRead_ARESTReadsUnfollowedRedirectOrPageMakesItsDecidingAttempt(t *testi
 		})
 	}
 }
+
+// TestRead_AnUnlistedBroadcastMakesNoDecidingAttempt: a broadcast the spec does not list (a POST to
+// Cosmos SDK's broadcast path on a chain whose spec leaves it out) is relayed and retried as a read,
+// over four primaries, and a backup would accept it. Every primary meets a fault that is held: a
+// redirect the REST sender does not follow, or a JSON error body. The broadcast is no read
+// (RestMessage.IsRead), so it makes no deciding attempt: its transaction goes to the four primaries
+// only. A read that meets the same faults makes its deciding attempt, to the backup.
+func TestRead_AnUnlistedBroadcastMakesNoDecidingAttempt(t *testing.T) {
+	rand.InitRandomSeed()
+	original := relaycore.RelayRetryLimit
+	relaycore.RelayRetryLimit = relaycore.DefaultRelayRetryLimit
+	t.Cleanup(func() { relaycore.RelayRetryLimit = original })
+	const primaries = 4
+	const accepted = `{"tx_response":{"height":"0","txhash":"5C504ED4","code":0,"raw_log":"[]"}}`
+	var read failedReplyInterface
+	for _, iface := range failedReplyInterfaces() {
+		if iface.apiInterface == spectypes.APIInterfaceRest {
+			read = iface
+		}
+	}
+	// A window with room for -race, so no hedge reaches the backup before the retry limit.
+	read.headers = map[string]string{common.RELAY_TIMEOUT_HEADER_NAME: decidingAttemptWindow.String()}
+	broadcast := read
+	broadcast.parser = cosmosHubWithoutBroadcastParser
+	broadcast.method, broadcast.path, broadcast.body = http.MethodPost, "/cosmos/tx/v1beta1/txs", `{"tx_bytes":"CpIBCo8B","mode":"BROADCAST_MODE_SYNC"}`
+
+	// target answers every request. A redirect to it under another hostname leaves the url's own
+	// site, so the REST sender does not follow it.
+	var targetHits atomic.Int64
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetHits.Add(1)
+		_, _ = w.Write([]byte(accepted))
+	}))
+	t.Cleanup(target.Close)
+	offSite := strings.Replace(target.URL, "127.0.0.1", "localhost", 1)
+
+	for _, request := range []struct {
+		name     string
+		iface    failedReplyInterface
+		deciding bool
+	}{
+		{"an unlisted broadcast", broadcast, false},
+		{"a read", read, true},
+	} {
+		for _, tc := range []struct {
+			name    string
+			primary http.HandlerFunc
+		}{
+			{"a redirect the REST sender does not follow", func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, offSite+r.URL.Path, http.StatusFound)
+			}},
+			{"a JSON error body", func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"code":13,"message":"internal error","details":[]}`))
+			}},
+		} {
+			t.Run(request.name+"/"+tc.name, func(t *testing.T) {
+				var primaryHits, backupHits atomic.Int64
+				primaryURLs := make([]string, 0, primaries)
+				for range primaries {
+					upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						primaryHits.Add(1)
+						tc.primary(w, r)
+					}))
+					t.Cleanup(upstream.Close)
+					primaryURLs = append(primaryURLs, upstream.URL)
+				}
+				send, _ := startFailedReplyRouterWithTiers(t, request.iface, primaryURLs,
+					upstreams(t, 1, refusalReply{http.StatusOK, accepted}, &backupHits))
+				clientRead := send()
+				require.Equal(t, int64(primaries), primaryHits.Load(), "every primary is asked")
+				if !request.deciding {
+					require.Zero(t, backupHits.Load(), "no deciding attempt: the transaction goes to no provider past the retry budget")
+					require.NotEqual(t, http.StatusOK, clientRead.status, "the client gets the primaries' failure: %s", clientRead.body)
+				} else {
+					require.Equal(t, int64(1), backupHits.Load(), "one deciding attempt, to the backup")
+					require.Equal(t, http.StatusOK, clientRead.status, "the caller gets the backup's answer: %s", clientRead.body)
+				}
+				require.Zero(t, targetHits.Load(), "the place a redirect points to is never asked")
+			})
+		}
+	}
+}
