@@ -1151,27 +1151,33 @@ func TestRestMessage_IsNotTheNodesAnswer_ARead(t *testing.T) {
 // Arweave's. CheckResponseError agrees, so the sender and the results manager read the reply alike.
 // A read and an unlisted broadcast keep their own reading.
 func TestRestMessage_IsNotTheNodesWriteAnswer(t *testing.T) {
+	const (
+		emptyBody = "empty body in place of the node's reply to a write"
+		notJSON   = "a body that is not JSON in place of the node's reply to a write"
+		htmlPage  = "HTML page in place of the node's reply to a write"
+	)
 	cases := []struct {
 		name         string
 		status       int
 		body         string
-		onAnyChain   bool // not the node's answer to a write, whatever the chain declared
-		whereOptedIn bool // not the node's answer to a write, on a chain that reads only JSON
+		onAnyChain   bool   // not the node's answer to a write, whatever the chain declared
+		whereOptedIn bool   // not the node's answer to a write, on a chain that reads only JSON
+		reason       string // CheckResponseError's message for it, on a chain that reads only JSON
 	}{
-		{"an empty 200 (Beacon, Algorand async)", 200, "", false, true},
-		{"an empty 202", 202, "", false, true},
-		{"whitespace", 200, " \n\t ", false, true},
-		{"plain text OK (Arweave)", 200, "OK", false, true},
-		{"plain text txid (Esplora)", 200, "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b", false, true},
-		{"binary (Aptos BCS)", 202, "\x00\x01\xff", false, true},
-		{"an HTML page", 200, "<html><body>Just a moment...</body></html>", true, true},
-		{"a bare JSON string (Stacks, Tezos, Cardano)", 202, `"0x5a3e"`, false, false},
-		{"a JSON object", 201, `{"tx_status":"PENDING","hash":"ab"}`, false, false},
-		{"JSON after a byte order mark", 200, "\xef\xbb\xbf{\"hash\":\"ab\"}", false, false},
-		{"a 204: empty by protocol", 204, "", false, false},
-		{"a 205: empty by protocol", 205, "", false, false},
-		{"status 0: not set", 0, "", false, false},
-		{"a 503 is the status's to read", 503, "", false, false},
+		{"an empty 200 (Beacon, Algorand async)", 200, "", false, true, emptyBody},
+		{"an empty 202", 202, "", false, true, emptyBody},
+		{"whitespace", 200, " \n\t ", false, true, emptyBody},
+		{"plain text OK (Arweave)", 200, "OK", false, true, notJSON},
+		{"plain text txid (Esplora)", 200, "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b", false, true, notJSON},
+		{"binary (Aptos BCS)", 202, "\x00\x01\xff", false, true, notJSON},
+		{"an HTML page", 200, "<html><body>Just a moment...</body></html>", true, true, htmlPage},
+		{"a bare JSON string (Stacks, Tezos, Cardano)", 202, `"0x5a3e"`, false, false, ""},
+		{"a JSON object", 201, `{"tx_status":"PENDING","hash":"ab"}`, false, false, ""},
+		{"JSON after a byte order mark", 200, "\xef\xbb\xbf{\"hash\":\"ab\"}", false, false, ""},
+		{"a 204: empty by protocol", 204, "", false, false, ""},
+		{"a 205: empty by protocol", 205, "", false, false, ""},
+		{"status 0: not set", 0, "", false, false, ""},
+		{"a 503 is the status's to read", 503, "", false, false, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1187,9 +1193,7 @@ func TestRestMessage_IsNotTheNodesWriteAnswer(t *testing.T) {
 			if tc.status >= 200 && tc.status < 300 {
 				hasError, message := jsonOnly.CheckResponseError([]byte(tc.body), tc.status)
 				require.Equal(t, tc.whereOptedIn, hasError, "CheckResponseError agrees")
-				if hasError {
-					require.Contains(t, message, "in place of the node's reply to a write")
-				}
+				require.Equal(t, tc.reason, message)
 			}
 
 			read := RestMessage{JSONAnswersOnly: true}
