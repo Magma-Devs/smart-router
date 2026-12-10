@@ -19,12 +19,12 @@ import (
 // never Tendermint's 555. They are published: a client may key on them, so a code never changes
 // meaning and a new router error takes the next free code.
 //
-// On JSON-RPC and Tendermint RPC, five are sent today, on a write that no provider served:
-// OUTCOME_UNKNOWN, NO_PROVIDER_ANSWER, NO_PROVIDERS and PROVIDER_UNAVAILABLE, and REQUEST_REFUSED for a
-// batch that holds a write and a request that needs an add-on no write in it needs. The reads of a
-// batch that holds such a write get the last four too, one per read
-// (ConvertToJsonRpcRouterBatchReply). ROUTER_FAULT and CLIENT_RATE_LIMITED are reserved there for the
-// router's other replies (MAG-5247): they keep their code.
+// On JSON-RPC and Tendermint RPC every reply the router writes itself carries one, in error.code and
+// error.data.router_error (MAG-5247, jsonRPCFailedRelayReply): its refusals, a request no provider
+// answered or could serve, and a write that no provider served (OUTCOME_UNKNOWN, and the not-sent
+// replies, ConvertToJsonRpcRouterError). A body that is not JSON keeps JSON-RPC's own -32700, with
+// REQUEST_REFUSED in error.data.router_error (Part I R-C: "The parse error stays -32700").
+// CLIENT_RATE_LIMITED is reserved.
 //
 // On REST every reply the router writes itself carries one, by name, in error.code and
 // error.data.router_error (ConvertToRestRouterError, restRouterReply). CLIENT_RATE_LIMITED is not
@@ -42,14 +42,11 @@ type RouterReplyCode struct {
 }
 
 var (
-	// RouterReplyRequestRefused: the router refused the request itself. It answers a batch that holds a
-	// write and a request that needs an add-on no write in it needs, refused before anything is sent
-	// (MAG-5953). The router's other refusals are the listener's own, with a code of their own: an
-	// unknown named provider is an HTTP 400
-	// with -32000 ("Selected provider is not configured"), a batch over the size limit a 429 with code
-	// 429, a batch the chain cannot take a 400 with -32600, a disabled method a 500 with -32000, and a
-	// method the spec does not declare -32601. On gRPC it names every refusal the listener makes
-	// itself (MAG-5131).
+	// RouterReplyRequestRefused: the router refused the request itself, before any provider is asked:
+	// a body that holds no request, an empty batch, a request with no method, a batch over the size
+	// limit or one the chain cannot take, a disabled method, an unknown named provider (MAG-5247), and
+	// a batch that holds a write and a request that needs an add-on no write in it needs (MAG-5953).
+	// On gRPC it names every refusal the listener makes itself (MAG-5131).
 	RouterReplyRequestRefused = RouterReplyCode{Name: "REQUEST_REFUSED", Code: -32090}
 	// RouterReplyProviderUnavailable: the provider the request named cannot be asked.
 	RouterReplyProviderUnavailable = RouterReplyCode{Name: "PROVIDER_UNAVAILABLE", Code: -32091}
@@ -58,10 +55,8 @@ var (
 	// RouterReplyNoProviderAnswer: the request was sent and no provider answered it, or the request's
 	// time ran out before an attempt came back.
 	RouterReplyNoProviderAnswer = RouterReplyCode{Name: "NO_PROVIDER_ANSWER", Code: -32093}
-	// RouterReplyRouterFault: the router itself failed. On JSON-RPC and Tendermint RPC it is reserved:
-	// only ConvertToJsonRpcRouterError's own fallback, for a reply it could not encode, uses the code.
-	// On gRPC it answers the router's own failure, and a read that failed for a reason no other router
-	// error names (MAG-5131).
+	// RouterReplyRouterFault: the router itself failed, in a way no provider was involved in. On gRPC it
+	// also answers a read that failed for a reason no other router error names (MAG-5131).
 	RouterReplyRouterFault = RouterReplyCode{Name: "ROUTER_FAULT", Code: -32094}
 	// RouterReplyClientRateLimited: the caller is over the router's own rate limit. Reserved.
 	RouterReplyClientRateLimited = RouterReplyCode{Name: "CLIENT_RATE_LIMITED", Code: -32095}

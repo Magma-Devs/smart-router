@@ -86,31 +86,45 @@ func (apip *JsonRPCChainParser) ParseMsg(url string, data []byte, connectionType
 
 	// connectionType is currently only used in rest API.
 	// Unmarshal request
-	msgs, isBatch, err := rpcInterfaceMessages.ParseJsonRPCMsgWithBatchFlag(data)
-	if err != nil {
-		return nil, err
-	}
-	if len(msgs) == 0 {
-		return nil, errors.New("empty unmarshaled json")
-	}
-	// Check batch size limit
-	if MaxBatchRequestSize > 0 && len(msgs) > MaxBatchRequestSize {
-		return nil, utils.FormatWarning("batch request size exceeded", ErrBatchRequestSizeExceeded,
-			utils.LogAttr("batchSize", len(msgs)),
-			utils.LogAttr("maxAllowed", MaxBatchRequestSize),
-		)
-	}
-	if isBatch {
-		if err := rpcInterfaceMessages.CheckJsonrpcBatch(apip.chainFamily(), msgs); err != nil {
-			return nil, utils.FormatWarning("JSON-RPC batch refused", err, utils.LogAttr("batchSize", len(msgs)))
-		}
-	}
+	// A body that is JSON but no request, an empty batch and a request with no method are refused
+	// here, before any provider is asked (parseJsonRPCRequests, MAG-5247).
+	msgs, isBatch, err := parseJsonRPCRequests(data)
 	internalPath := ""
 	if apip.isValidInternalPath(url) {
 		internalPath = url
+	} else if !apip.hasRootBaseCollection(connectionType) {
+		// A request on no path of a spec that serves one internal path and no root goes to that path
+		// (Part I R-C: "a one-path spec forwards it to that path"). A method the spec lists already
+		// went there; a method it does not list now does too, as a read (section 1, "Unknown methods").
+		if served := apip.baseCollectionPaths(connectionType); len(served) == 1 {
+			internalPath = served[0]
+		}
+	}
+	if err != nil {
+		// A refused body still states the outcome of each write it names (parseJsonRPCRequests).
+		return nil, apip.withRequestWrites(err, msgs, connectionType, internalPath)
+	}
+	// Check batch size limit
+	if MaxBatchRequestSize > 0 && len(msgs) > MaxBatchRequestSize {
+		return nil, apip.withRequestWrites(utils.FormatWarning("batch request size exceeded", ErrBatchRequestSizeExceeded,
+			utils.LogAttr("batchSize", len(msgs)),
+			utils.LogAttr("maxAllowed", MaxBatchRequestSize),
+		), msgs, connectionType, internalPath)
+	}
+	if isBatch {
+		if err := rpcInterfaceMessages.CheckJsonrpcBatch(apip.chainFamily(), msgs); err != nil {
+			return nil, apip.withRequestWrites(utils.FormatWarning("JSON-RPC batch refused", err, utils.LogAttr("batchSize", len(msgs))), msgs, connectionType, internalPath)
+		}
 	}
 	walk, err := apip.BaseChainParser.walkRPCMessages(msgs, connectionType, internalPath, metadata, isBatch, true, &extensionInfo)
 	if err != nil {
+		if errors.Is(err, common.APINotSupportedError) {
+			// A method the spec does not list is relayed as a Default- api on any path a collection
+			// serves (Part I section 1, "Unknown methods"), so the walk only misses a collection for one
+			// sent on no path of a spec whose collections sit on more than one: it matches no single
+			// internal path, refused with the paths that are served (R-C).
+			return nil, &JSONRPCPathNotServedError{Served: apip.baseCollectionPaths(connectionType), err: err}
+		}
 		return nil, err
 	}
 	api, apiCollection := walk.api, walk.collection
@@ -235,11 +249,14 @@ func (apil *JsonRPCChainListener) Serve(ctx context.Context, cmdFlags common.Con
 	// Setup HTTP Server
 	// true: this listener registers a GET catch-all that upgrades, so the health
 	// route may hand an upgrade on its own path past the health handler.
-	// A DELETE goes on to this listener's own refusal below (MAG-4524).
-	app := createAndSetupBaseAppListener(cmdFlags, apil.endpoint.HealthCheckPath, apil.healthReporter, true)
+	// A DELETE goes on to this listener's own refusal below (MAG-4524). What the web framework
+	// refuses, and the 405s below, are answered with the router's JSON-RPC error (MAG-5247).
+	app := createAndSetupBaseAppListener(cmdFlags, apil.endpoint.HealthCheckPath, apil.healthReporter, true, jsonRPCListenerOptions(cmdFlags, apil.endpoint.ChainID))
+	refuseUnknownMethodsJSONRPC(app, cmdFlags, apil.endpoint.ChainID, jsonRPCServedMethods)
+	refuseOtherFaviconMethodsJSONRPC(app)
 
 	// ConnectionType POST: ParseMsg needs it to find the subscription method in the spec.
-	wsUpgradeMiddleware, websocketCallbackWithDappID := apil.websocketRoutes(ctx, app, &apil.chainListenerBase, cmdFlags, "jsonrpc", fiber.MethodPost, jsonRPCFailedRelay)
+	wsUpgradeMiddleware, websocketCallbackWithDappID := apil.websocketRoutes(ctx, app, &apil.chainListenerBase, cmdFlags, "jsonrpc", fiber.MethodPost, jsonRPCServedMethods, jsonRPCFailedRelay)
 
 	chainID := apil.endpoint.ChainID
 	app.Post("/*", apil.relayHTTP(httpRelaySpec{
@@ -284,15 +301,15 @@ func (apil *JsonRPCChainListener) Serve(ctx context.Context, cmdFlags common.Con
 		}
 		return fiberCtx.Next()
 	}, wsUpgradeMiddleware, websocketCallbackWithDappID)
-	// A DELETE, a PUT and a PATCH are refused the way a GET without an upgrade is: 405 and
-	// Allow: POST, the only method this listener serves outside the upgrade, at any path (MAG-4524;
-	// rulebook Part IV, section 1). Left to fiber, a PUT and a PATCH got an Allow of every method
-	// with a route (GET, HEAD, POST), and a GET is served only as an upgrade. It is a Use handler,
+	// A DELETE, a PUT, a PATCH, a TRACE and a CONNECT are refused the way a GET without an upgrade
+	// is: 405 and Allow: POST, the only method this listener serves outside the upgrade, at any path
+	// (MAG-4524; rulebook Part IV, section 1). Left to fiber, they got an Allow of every method with a
+	// route (GET, HEAD, POST), and a GET is served only as an upgrade. It is a Use handler,
 	// not routes for these methods: fiber builds a 405's Allow from the routes of the other methods,
 	// so such routes would show up in each other's Allow, and Use handlers are left out of it.
 	app.Use("/*", func(fiberCtx *fiber.Ctx) error {
 		switch fiberCtx.Method() {
-		case fiber.MethodDelete, fiber.MethodPut, fiber.MethodPatch:
+		case fiber.MethodDelete, fiber.MethodPut, fiber.MethodPatch, fiber.MethodTrace, fiber.MethodConnect:
 			fiberCtx.Set(fiber.HeaderAllow, fiber.MethodPost)
 			return fiber.ErrMethodNotAllowed
 		}

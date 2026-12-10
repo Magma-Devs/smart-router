@@ -1166,9 +1166,11 @@ none did. The provider's score is not held: `shouldFailSessionForResult` scores 
 redirect (an error) and a non-JSON 2xx (a retryable node error no carve-out excuses) at once. The
 read is still retried.
 
-**What the client gets when no provider's redirect was followed** is the router's own 502, with main's
-sentence for no answer: `no answer from upstream: the url answered with a redirect, which the router
-does not follow`. Nothing of the redirect reaches the client: no `Location`, no body. The REST endpoint
+**What the client gets when no provider's redirect was followed** is the router's own 502,
+`NO_PROVIDER_ANSWER`, with its one sentence for no answer: `No provider answered this request.` The
+redirect is named only in the router's log line, under the reply's guid (MAG-5247 deleted the older
+sentence, `no answer from upstream: the url answered with a redirect, which the router does not
+follow`). Nothing of the redirect reaches the client: no `Location`, no body. The REST endpoint
 poller follows the same rule as a read and fails its poll on a redirect it did not follow, so a url's
 polls and relays agree.
 

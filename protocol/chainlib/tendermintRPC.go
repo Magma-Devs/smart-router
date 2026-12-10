@@ -77,8 +77,9 @@ func (apip *TendermintChainParser) CraftMessage(parsing *spectypes.ParseDirectiv
 // or a request with no body, which is how a POST without one parses.
 // CometBFT answers one with its HTML list of endpoints, whose links name the host the router called
 // the node by: no reply the router can pass on, and an attempt that fails and is charged to the
-// endpoint. So the router answers the request itself, before asking any provider, as it answers an
-// API the spec does not declare: with JSON-RPC's method-not-found (MAG-5267).
+// endpoint. So the router answers the request itself, before asking any provider (MAG-5267): a GET
+// with 400 and REQUEST_REFUSED, as any request that names no method (Part IV J2), and a POST with no
+// body with the parse error, since an empty body is not JSON (J1; jsonRPCFailedRelayReplyOf).
 var ErrTendermintURINamesNoMethod = fmt.Errorf("the request names no method: %w", common.APINotSupportedError)
 
 // ParseMsg parses message data into chain message object
@@ -96,16 +97,23 @@ func (apip *TendermintChainParser) ParseMsg(urlPath string, data []byte, connect
 	isJsonrpc := string(data) != ""
 	if isJsonrpc {
 		// Fetch pointer to message and error
+		// A body that is JSON but no request, an empty batch and a request with no method are
+		// refused here, before any provider is asked (parseJsonRPCRequests, MAG-5247).
 		var err error
-		msgs, isBatch, err = rpcInterfaceMessages.ParseJsonRPCMsgWithBatchFlag(data)
+		msgs, isBatch, err = parseJsonRPCRequests(data)
 		if err != nil {
-			return nil, err
+			// A refused body still states the outcome of each write it names (parseJsonRPCRequests).
+			return nil, apip.withRequestWrites(err, msgs, connectionType, "")
 		}
 	} else {
 		// assuming URI
 		urlObj, err := url.Parse(urlPath)
 		if err != nil {
-			return nil, err
+			// A path the router cannot read (an invalid percent-escape) is the caller's request, refused
+			// before any provider is asked, as REST refuses one: 400 REQUEST_REFUSED. The bare
+			// *url.Error would read as a provider's transport failure (providerTransportFailure) and be
+			// answered 502 NO_PROVIDER_ANSWER, though no provider was asked (MAG-5247).
+			return nil, fmt.Errorf("%w: %w", ErrRESTRequestPathUnreadable, err)
 		}
 		// The sender joins the client's path to the node url with its dot segments resolved, plain or
 		// percent-encoded (common.JoinURLPath), so the node is asked for the resolved path. The method,
@@ -152,10 +160,10 @@ func (apip *TendermintChainParser) ParseMsg(urlPath string, data []byte, connect
 	}
 	// Check batch size limit
 	if MaxBatchRequestSize > 0 && msgsLength > MaxBatchRequestSize {
-		return nil, utils.FormatWarning("batch request size exceeded", ErrBatchRequestSizeExceeded,
+		return nil, apip.withRequestWrites(utils.FormatWarning("batch request size exceeded", ErrBatchRequestSizeExceeded,
 			utils.LogAttr("batchSize", msgsLength),
 			utils.LogAttr("maxAllowed", MaxBatchRequestSize),
-		)
+		), msgs, connectionType, "")
 	}
 
 	walk, err := apip.BaseChainParser.walkRPCMessages(msgs, connectionType, "", metadata, isBatch, false, &extensionInfo)
@@ -272,11 +280,14 @@ func (apil *TendermintRpcChainListener) Serve(ctx context.Context, cmdFlags comm
 	// true: this listener registers a GET catch-all that upgrades, so the health
 	// route may hand an upgrade on its own path past the health handler.
 	// A DELETE goes on to the routes, which serve none, so fiber refuses it as it refuses a PUT: 405,
-	// with an Allow of the methods this listener does serve (GET and POST) (MAG-4524).
-	app := createAndSetupBaseAppListener(cmdFlags, apil.endpoint.HealthCheckPath, apil.healthReporter, true)
+	// with an Allow of the methods this listener does serve (GET, HEAD and POST) (MAG-4524), and the
+	// router's JSON-RPC error as the body (MAG-5247).
+	app := createAndSetupBaseAppListener(cmdFlags, apil.endpoint.HealthCheckPath, apil.healthReporter, true, jsonRPCListenerOptions(cmdFlags, apil.endpoint.ChainID))
+	refuseUnknownMethodsJSONRPC(app, cmdFlags, apil.endpoint.ChainID, tendermintRPCServedMethods)
+	refuseOtherFaviconMethodsJSONRPC(app)
 
 	// ConnectionType "": ParseMsg looks a Tendermint subscription method up without one.
-	wsUpgradeMiddleware, websocketCallbackWithDappID := apil.websocketRoutes(ctx, app, &apil.chainListenerBase, cmdFlags, "tendermintrpc", "", tendermintRPCFailedRelay)
+	wsUpgradeMiddleware, websocketCallbackWithDappID := apil.websocketRoutes(ctx, app, &apil.chainListenerBase, cmdFlags, "tendermintrpc", "", tendermintRPCServedMethods, tendermintRPCFailedRelay)
 
 	testMode := common.IsTestMode(ctx)
 	handlerPost := apil.relayHTTP(httpRelaySpec{
@@ -313,24 +324,10 @@ func (apil *TendermintRpcChainListener) Serve(ctx context.Context, cmdFlags comm
 			)...)
 		},
 		logModule: "tendermint http in/out",
-		failed: failedRelayShape{
-			// A GET that names no method is refused before any provider is asked
-			// (ErrTendermintURINamesNoMethod), and answered with the method-not-found the POST handler
-			// gives an API the spec does not declare.
-			requestError: func(err error) (int, []byte, bool) {
-				if !errors.Is(err, ErrTendermintURINamesNoMethod) {
-					return 0, nil, false
-				}
-				return jsonRPCMethodNotFound(err)
-			},
-			noAnswer: noAnswerJsonError,
-			errorBody: func(errMasking string, requestBody []byte) []byte {
-				if len(requestBody) != 0 {
-					errMasking = addAttributeToError("recommendation", "For jsonRPC use POST", errMasking)
-				}
-				return convertToJsonError(errMasking)
-			},
-		},
+		// The POST handler's replies, each under "id": -1, since a GET has no id (Part I R-C,
+		// MAG-5247). A GET that names no method (ErrTendermintURINamesNoMethod) is refused before any
+		// provider is asked, with 400 and REQUEST_REFUSED.
+		failed: failedRelayShape{routerReply: tendermintURIFailedRelayReply},
 	})
 
 	app.Post("/*", handlerPost)

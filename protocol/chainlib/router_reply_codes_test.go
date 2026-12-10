@@ -137,8 +137,9 @@ func TestConvertToJsonRpcRouterBatchReply_EachRequestByItsKind(t *testing.T) {
 }
 
 // A body is read the way the parser reads it: a UTF-8 byte order mark in front of a batch or of a
-// single request is dropped, so each request is answered under its own id, and a null member of a
-// batch, which the parser keeps and which has no id, gets no reply.
+// single request is dropped, so each request is answered under its own id. A null member of a batch
+// has no id and gets no reply; the parser refuses such a batch whole (MAG-5247), so this guards only
+// the reply builder.
 func TestConvertToJsonRpcRouterError_ReadsABatchAsTheParserDoes(t *testing.T) {
 	reply := func(body string) []byte {
 		return ConvertToJsonRpcRouterError([]byte(body), RouterReplyNoProviderAnswer, "No provider answered this request.", nil)

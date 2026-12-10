@@ -134,9 +134,11 @@ func TestRefusedProviderIsUnavailableNotUnconfigured(t *testing.T) {
 	const read = `{"jsonrpc":"2.0","id":1,"method":"eth_getCode","params":["0x1111111111111111111111111111111111111111","latest"]}`
 	const write = `{"jsonrpc":"2.0","id":2,"method":"eth_sendRawTransaction","params":["0xf86c"]}`
 
+	// The router's PROVIDER_UNAVAILABLE at main's status (MAG-5247): the reply names the router error,
+	// not the internal "Selected provider not available" text, which stays in its log line.
 	status, body, _ := relayPinned(t, server, "refused-1", read)
 	require.Equal(t, http.StatusInternalServerError, status, body)
-	require.Contains(t, body, "Selected provider not available", "a configured provider that lost every url is unavailable")
+	require.Contains(t, body, `"router_error":"PROVIDER_UNAVAILABLE"`, "a configured provider that lost every url is unavailable")
 	status, body, header := relayPinned(t, server, "refused-1", write)
 	require.Equal(t, http.StatusOK, status, body)
 	require.Contains(t, body, `"router_error":"PROVIDER_UNAVAILABLE"`, "a write pinned to it is told the provider cannot be asked")

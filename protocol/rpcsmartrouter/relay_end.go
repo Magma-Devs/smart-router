@@ -566,21 +566,43 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 			cause = in.err
 		}
 		end.errorCode = relayEndErrorCode(cause, in.result, end.attempts)
-		// REST refuses a request whose own router-providers-block emptied the pool (400
-		// REQUEST_REFUSED, MAG-5255), so its line names the caller's error, as the reply does. The
-		// other interfaces still answer it as a router with no provider.
-		if end.apiInterface == spectypes.APIInterfaceRest && errors.Is(cause, routersession.ProvidersBlockedByCallerError) {
-			end.errorCode = common.RouterErrorUserInvalidRequest.Name
+		// A request whose own router-providers-block emptied the pool: REST refuses it (400
+		// REQUEST_REFUSED, #919's merged behaviour for ticket 5255), so its line names the caller's
+		// error, as the reply does. JSON-RPC and Tendermint RPC answer it PROVIDER_UNAVAILABLE, a read
+		// at the pin's status and a write with the router's 200 not-sent write reply (Part I R-C, R-Q:
+		// "lava-providers-block blocks every provider the request could be sent to ...
+		// PROVIDER_UNAVAILABLE (not_sent on a write)"; MAG-5247), and the line names the code the
+		// pinned case names, PROTOCOL_PROVIDER_UNAVAILABLE. The other interfaces still answer it as a
+		// router with no provider.
+		//
+		// It counts against neither a provider nor the router (Part I R-0.3's rule for the caller's own
+		// doing): no provider was asked, so no attempt is scored or counted against one, and it is no
+		// RouterFault, so the outcome is rejected_before_dispatch, never router_error (the switch
+		// above). The code's registry category only judges an endpoint's attempt (error_mapper.go), and
+		// this request made none.
+		if errors.Is(cause, routersession.ProvidersBlockedByCallerError) {
+			switch end.apiInterface {
+			case spectypes.APIInterfaceRest:
+				end.errorCode = common.RouterErrorUserInvalidRequest.Name
+			case spectypes.APIInterfaceJsonRPC, spectypes.APIInterfaceTendermintRPC:
+				end.errorCode = common.RouterErrorProviderUnavailable.Name
+			}
 		}
 		if cause != nil {
 			end.errorText = relayEndTextOf(cause.Error(), logged)
 		}
 	}
-	// A failed REST request's status is the one the listener answers with, the router's own refusals
-	// and replies included (MAG-5255): the relay's result can carry another, such as the 500 beside
-	// cross-validation that cannot be staffed, which the listener answers with 503.
-	if end.apiInterface == spectypes.APIInterfaceRest && in.err != nil {
-		end.status = chainlib.RESTFailedRelayStatus(in.result, in.err)
+	// A failed REST, JSON-RPC or Tendermint RPC request's status is the one the listener answers with
+	// over HTTP, the router's own refusals and replies included (MAG-5255, MAG-5247): the relay's
+	// result can carry another, such as the 500 beside cross-validation that cannot be staffed, which
+	// the listener answers with 503.
+	if in.err != nil {
+		switch end.apiInterface {
+		case spectypes.APIInterfaceRest:
+			end.status = chainlib.RESTFailedRelayStatus(in.result, in.err)
+		case spectypes.APIInterfaceJsonRPC, spectypes.APIInterfaceTendermintRPC:
+			end.status = chainlib.JSONRPCFailedRelayStatus(in.result, in.err)
+		}
 	}
 	return end
 }

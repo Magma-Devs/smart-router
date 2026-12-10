@@ -13,9 +13,10 @@ import (
 )
 
 // The parser records each request of a batch as it reads it: whether the spec makes it a write, the
-// add-on its method needs, and its id as the client wrote it, in the batch's order, a null member
-// included, so the router reads a request of the batch without parsing it again. A single request
-// records none, and the record is reachable through the protocol message the router relays.
+// add-on its method needs, and its id as the client wrote it, in the batch's order, so the router
+// reads a request of the batch without parsing it again. A single request records none, and the
+// record is reachable through the protocol message the router relays. A batch with a null member is
+// no array of requests: the parser refuses it whole (Part IV J2, MAG-5247), so it records nothing.
 func TestBatchElements_TheParserRecordsEachRequestOfABatch(t *testing.T) {
 	parserFor := func(t *testing.T, chainID, apiInterface string) ChainParser {
 		t.Helper()
@@ -42,22 +43,22 @@ func TestBatchElements_TheParserRecordsEachRequestOfABatch(t *testing.T) {
 		message := parse(t, parser, `[{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]},`+
 			`{"jsonrpc":"2.0","id":"w2","method":"eth_sendRawTransaction","params":["0x01"]},`+
 			`{"jsonrpc":"2.0","id":3,"method":"debug_traceTransaction","params":["0x5f2bb6b8d2d4fb3e2f69c2b6b0f4f5f2bb6b8d2d4fb3e2f69c2b6b0f4f5f2bb6"]},`+
-			`null,`+
 			`{"jsonrpc":"2.0","method":"eth_sendRawTransaction","params":["0x01"]},`+
 			`{"jsonrpc":"2.0","id":null,"method":"eth_chainId","params":[]},`+
 			`{"jsonrpc":"2.0","id":7,"method":"eth_noSuchMethod","params":[]}]`)
 		elements, ok := BatchElements(message)
 		require.True(t, ok)
-		require.Len(t, elements, 7, "one for each member, the null one included")
+		require.Len(t, elements, 6, "one for each member")
 		require.Equal(t, BatchElement{Write: false, AddOn: "", ID: json.RawMessage(`1`)}, elements[0])
 		require.Equal(t, BatchElement{Write: true, AddOn: "", ID: json.RawMessage(`"w2"`)}, elements[1], "the id as the client wrote it")
 		require.Equal(t, BatchElement{Write: false, AddOn: "debug", ID: json.RawMessage(`3`)}, elements[2])
-		require.False(t, elements[3].Write, "a null member is no write")
-		require.Nil(t, elements[3].ID, "a null member has no id")
-		require.True(t, elements[4].Write)
-		require.Nil(t, elements[4].ID, "a notification has no id")
-		require.Equal(t, json.RawMessage(`null`), elements[5].ID, "an id written null is an id")
-		require.Equal(t, BatchElement{Write: false, AddOn: "", ID: json.RawMessage(`7`)}, elements[6], "a method the spec does not declare is no write")
+		require.True(t, elements[3].Write)
+		require.Nil(t, elements[3].ID, "a notification has no id")
+		require.Equal(t, json.RawMessage(`null`), elements[4].ID, "an id written null is an id")
+		require.Equal(t, BatchElement{Write: false, AddOn: "", ID: json.RawMessage(`7`)}, elements[5], "a method the spec does not declare is no write")
+
+		_, err := parser.ParseMsg("", []byte(`[{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]},null]`), http.MethodPost, nil, extensionslib.ExtensionInfo{})
+		require.ErrorIs(t, err, ErrJsonRPCRequestNamesNoMethod, "a batch with a null member is refused whole")
 
 		protocolMessage := NewProtocolMessage(message, nil, nil, "", "")
 		throughProtocolMessage, ok := BatchElements(protocolMessage)

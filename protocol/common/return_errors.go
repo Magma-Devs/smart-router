@@ -22,49 +22,12 @@ type JsonRPCErrorMessage struct {
 	Error   JsonRPCError `json:"error"`
 }
 
-var JsonRpcMethodNotFoundError = JsonRPCErrorMessage{
-	JsonRPC: "2.0",
-	Id:      1,
-	Error: JsonRPCError{
-		Code:    -32601,
-		Message: "Method not found",
-	},
-}
-
 var JsonRpcRateLimitError = JsonRPCErrorMessage{
 	JsonRPC: "2.0",
 	Id:      1,
 	Error: JsonRPCError{
 		Code:    429,
 		Message: "Too Many Requests",
-	},
-}
-
-var JsonRpcBatchSizeExceededError = JsonRPCErrorMessage{
-	JsonRPC: "2.0",
-	Id:      1,
-	Error: JsonRPCError{
-		Code:    429,
-		Message: "Batch request size exceeded",
-	},
-}
-
-var JsonRpcInvalidRequestError = JsonRPCErrorMessage{
-	JsonRPC: "2.0",
-	Id:      1,
-	Error: JsonRPCError{
-		Code:    -32600,
-		Message: "Invalid Request",
-	},
-}
-
-var JsonRpcParseError = JsonRPCErrorMessage{
-	JsonRPC: "2.0",
-	Id:      -1,
-	Error: JsonRPCError{
-		Code:    -32700,
-		Message: "Parse error",
-		Data:    "Failed to parse the request body as JSON",
 	},
 }
 

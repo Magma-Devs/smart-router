@@ -144,7 +144,7 @@ func TestRelayEnd_GRPCListener(t *testing.T) {
 				require.Error(t, err)
 				// A name no provider of the router carries is the caller's to fix (MAG-3800).
 				require.Equal(t, codes.InvalidArgument, status.Code(err), "%v", err)
-				require.Equal(t, routersession.SelectedProviderNotConfiguredError.Error(), status.Convert(err).Message())
+				require.Equal(t, routersession.SelectedProviderNotConfiguredError.Error()+".", status.Convert(err).Message())
 				require.NotEmpty(t, trailer.Get(common.GUID_HEADER_NAME), "the refusal carries the request id")
 			}
 
@@ -171,8 +171,8 @@ func TestGRPCListener_ARefusedPinCarriesTheRequestHeaders_MAG5076(t *testing.T) 
 		routerError chainlib.RouterReplyCode
 		message     string
 	}{
-		{"node-z", codes.InvalidArgument, chainlib.RouterReplyRequestRefused, routersession.SelectedProviderNotConfiguredError.Error()}, // a name the router does not have (MAG-3800)
-		{"node-y", codes.Unavailable, chainlib.RouterReplyProviderUnavailable, "Selected provider not available"},                       // configured, in no pool
+		{"node-z", codes.InvalidArgument, chainlib.RouterReplyRequestRefused, routersession.SelectedProviderNotConfiguredError.Error() + "."}, // a name the router does not have (MAG-3800)
+		{"node-y", codes.Unavailable, chainlib.RouterReplyProviderUnavailable, "Selected provider not available"},                             // configured, in no pool
 	} {
 		t.Run(tc.pin, func(t *testing.T) {
 			callCtx, callCancel := context.WithTimeout(context.Background(), 10*time.Second)

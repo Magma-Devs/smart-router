@@ -523,7 +523,7 @@ scripts/pre_setups/init_smartrouter_cv_demo.sh --uc5
   PASS  no provider lists — nothing was queried, and the headers say so
 
 [3] the contrast: a REAL upstream error on a cross-validated method
-    body      {"error":{"code":-32000,"data":{"error":"failed processing responses…
+    body      {"error":{"code":-32093,"data":{"guid":"…","router_error":"NO_PROVIDER_ANSWER"},"message":"Too few…
     status    failed
     failure-reason  insufficient-responses
   PASS  the upstream error reaches the client as an error

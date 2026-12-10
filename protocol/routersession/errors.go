@@ -45,8 +45,9 @@ var ( // Consumer Side Errors
 	// doing: the request's router-providers-block names every provider that could serve it, so no
 	// provider was left to ask (MAG-5255). GetSessions returns it wrapped around the empty-pool error
 	// (providersBlockedByCaller), whose text it keeps word for word, so everything that stops on an
-	// empty pool still does and every other interface's reply reads as before. The REST listener
-	// answers it as a refused request, not as a router with no provider.
+	// empty pool still does. The REST listener answers it as a refused request (MAG-5255); the
+	// JSON-RPC and Tendermint RPC listeners as a provider that cannot be asked, PROVIDER_UNAVAILABLE
+	// (MAG-5247, Part I R-C); gRPC and GraphQL as a router with no provider.
 	ProvidersBlockedByCallerError = errors.New("the request's router-providers-block excludes every provider that could serve it")
 )
 

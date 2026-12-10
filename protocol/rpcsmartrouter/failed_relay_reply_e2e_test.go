@@ -26,6 +26,7 @@ import (
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/rand"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 // MAG-4481 end to end: a request goes through a real listener, the real router and the real
@@ -323,8 +324,12 @@ func routerErrorMessage(t *testing.T, iface failedReplyInterface, body string) s
 		require.NoError(t, json.Unmarshal([]byte(body), &envelope), body)
 		require.Equal(t, "2.0", envelope.JSONRPC)
 		require.JSONEq(t, `77`, string(envelope.ID), "the caller's id")
-		require.Equal(t, -32000, envelope.Error.Code)
-		require.NotContains(t, envelope.Error.Data, "router_detail")
+		// The router's own code and router_error (MAG-5247), never -32000; error.data holds them and
+		// the guid only.
+		require.True(t, envelope.Error.Code >= -32099 && envelope.Error.Code <= -32090, body)
+		require.NotEmpty(t, envelope.Error.Data["router_error"], body)
+		require.NotEmpty(t, envelope.Error.Data["guid"], body)
+		require.Len(t, envelope.Error.Data, 2, body)
 		return envelope.Error.Message
 	}
 	if iface.restShape {
@@ -411,17 +416,13 @@ func TestFailedRelayReply_EndToEnd_MAG4481(t *testing.T) {
 					require.Contains(t, read.body, `"guid":"`+read.guid+`"`, "Router-Guid equals extensions.guid")
 					return
 				}
-				if iface.restShape {
-					// Part I's envelope: NO_PROVIDER_ANSWER and a sentence of the router's own (MAG-5255).
-					require.Equal(t, "No provider answered this request.", message)
-					require.Contains(t, read.body, `"router_error":"NO_PROVIDER_ANSWER"`)
-					require.Contains(t, read.body, `"guid":"`+read.guid+`"`, "Router-Guid equals error.data.guid")
-					require.NotContains(t, read.body, "connection refused")
-					require.NotContains(t, read.body, "127.0.0.1")
-					return
-				}
-				require.True(t, strings.HasPrefix(message, "no answer from upstream: "), message)
-				require.Contains(t, message, "connection refused")
+				// REST's envelope (MAG-5255) and the JSON-RPC error object (MAG-5247): NO_PROVIDER_ANSWER
+				// and a sentence of the router's own, with no transport text.
+				require.Equal(t, "No provider answered this request.", message)
+				require.Contains(t, read.body, `"router_error":"NO_PROVIDER_ANSWER"`)
+				require.Contains(t, read.body, `"guid":"`+read.guid+`"`, "Router-Guid equals error.data.guid")
+				require.NotContains(t, read.body, "connection refused")
+				require.NotContains(t, read.body, "127.0.0.1")
 			})
 
 			t.Run("hung upstream is the router's 504", func(t *testing.T) {
@@ -432,12 +433,10 @@ func TestFailedRelayReply_EndToEnd_MAG4481(t *testing.T) {
 				case iface.graphQLShape:
 					require.True(t, strings.HasPrefix(message, "no provider answered within "), message)
 					require.Contains(t, read.body, `"guid":"`+read.guid+`"`, "Router-Guid equals extensions.guid")
-				case iface.restShape:
+				default:
 					require.True(t, strings.HasPrefix(message, "No provider answered this request within "), message)
 					require.Contains(t, read.body, `"router_error":"NO_PROVIDER_ANSWER"`)
 					require.Contains(t, read.body, `"guid":"`+read.guid+`"`, "Router-Guid equals error.data.guid")
-				default:
-					require.True(t, strings.HasPrefix(message, "no answer from upstream within "), message)
 				}
 				require.NotContains(t, message, "context deadline exceeded")
 				// MAG-3980: the router's own 504 carries the request's headers, as a reply an
@@ -459,9 +458,10 @@ func TestFailedRelayReply_EndToEnd_MAG4481(t *testing.T) {
 				require.Equal(t, "busy", read.body)
 
 				read = startFailedReplyRouter(t, iface, refusingUpstream(t))()
-				if iface.restShape {
-					// REST's envelope is kept: masked mode never hides the router error or the guid,
-					// and the sentence holds nothing to mask (MAG-5255).
+				if iface.restShape || iface.jsonRpcShape {
+					// REST's envelope (MAG-5255) and the JSON-RPC error object (MAG-5247) are kept:
+					// masked mode never hides the router error or the guid, and the sentence holds
+					// nothing to mask.
 					require.Equal(t, http.StatusBadGateway, read.status)
 					require.Equal(t, "No provider answered this request.", routerErrorMessage(t, iface, read.body))
 					require.Contains(t, read.body, `"guid":"`+read.guid+`"`)
@@ -541,8 +541,9 @@ func TestFailedRelayReply_ARequestRefusedBeforeDispatchKeepsTheRequestHeaders_MA
 				}
 				read := startFailedReplyRouter(t, iface, upstreams...)()
 				wantStatus := http.StatusInternalServerError
-				if iface.restShape {
-					// REST names the router error, and no provider at all is a 503 (MAG-5255).
+				if iface.restShape || iface.jsonRpcShape {
+					// REST (MAG-5255), JSON-RPC and Tendermint RPC (MAG-5247) name the router error, and no
+					// provider at all is a 503.
 					wantRouterError := "PROVIDER_UNAVAILABLE"
 					if tc.upstreams == 0 {
 						wantStatus, wantRouterError = http.StatusServiceUnavailable, "NO_PROVIDERS"
@@ -587,15 +588,24 @@ func TestFailedRelayReply_AStrictPinTheConsistencyGateTurnsAwayKeepsTheRequestHe
 		t.Run(tc.name, func(t *testing.T) {
 			iface.body = tc.body
 			var arrivals atomic.Int32
+			relayEnds := captureRelayEnds(t)
 			read := startFailedReplyRouter(t, iface, hangingUpstream(t, &arrivals))()
+			// The reply names no internal text, so the cause is read where the router keeps it: the
+			// request's relay_end event names the consistency gate's refusal of the pin.
+			lines := relayEnds()
+			require.Len(t, lines, 1)
+			require.Equal(t, "PinnedProviderUnavailable", gjson.Get(lines[0], "stop_reason").String(), lines[0])
+			require.Contains(t, gjson.Get(lines[0], "error").String(), "too far behind the chain tip", "setup: the consistency gate must be what refused the pin: %s", lines[0])
 			if tc.write {
 				// A write sent nowhere gets the router's not-sent reply, HTTP 200 (MAG-5232).
 				require.Equal(t, http.StatusOK, read.status, read.body)
 				require.Contains(t, read.body, `"router_error":"PROVIDER_UNAVAILABLE"`, "setup: the refused pin must be what ended the write")
 				require.Equal(t, writeOutcomeNotSent, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
 			} else {
+				// The router's PROVIDER_UNAVAILABLE at main's status (MAG-5247): the reply names no internal
+				// text, so the gate's own words ("too far behind the chain tip") stay in its log line.
 				require.Equal(t, http.StatusInternalServerError, read.status, read.body)
-				require.Contains(t, read.body, "too far behind the chain tip", "setup: the consistency gate must be what refused the pin")
+				require.Contains(t, read.body, `"router_error":"PROVIDER_UNAVAILABLE"`, "setup: the refused pin must be what ended the read")
 			}
 			require.Zero(t, arrivals.Load(), "setup: the pinned upstream must not be asked")
 
