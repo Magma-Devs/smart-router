@@ -67,6 +67,10 @@ type RestMessage struct {
 	// name this method (common.ReadsJSONAnswersOnly). A 2xx body that is not valid JSON is then not
 	// the node's answer (IsNotTheNodesAnswer).
 	JSONAnswersOnly bool
+	// SegmentsKeepEncodedSlashes is set by the parser when it matched SpecPath on the path as a node
+	// that keeps an encoded slash inside its segment reads it (MAG-5259): a write only that reading
+	// reaches. The path's parameters are then read off those segments (GetParams).
+	SegmentsKeepEncodedSlashes bool
 	chainproxy.BaseMessage
 }
 
@@ -470,6 +474,16 @@ func (rm RestMessage) GetParams() interface{} {
 	parsedMethod := urlObj.Path
 	objectSpec := strings.Split(rm.SpecPath, "/")
 	objectPath := strings.Split(parsedMethod, "/")
+	if rm.SegmentsKeepEncodedSlashes {
+		// The segments the spec path was matched on: the path split on its literal slashes, an
+		// encoded slash kept inside its segment, each segment then decoded.
+		objectPath = strings.Split(urlObj.EscapedPath(), "/")
+		for i, segment := range objectPath {
+			if decoded, err := url.PathUnescape(segment); err == nil {
+				objectPath[i] = decoded
+			}
+		}
+	}
 
 	parameters := map[string]interface{}{}
 

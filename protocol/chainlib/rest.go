@@ -112,6 +112,22 @@ func (apip *RestChainParser) ParseMsg(urlPath string, data []byte, connectionTyp
 	if err != nil {
 		return nil, err
 	}
+	// The node is sent the path as the client wrote it, an encoded slash included (common.JoinURLPath,
+	// rulebook Part V §2.2, MAG-5259). A node may read "%2F" as a slash, the path matched above, or
+	// keep it inside its segment, as Go's ServeMux does, and then serve another api: ".../supply/ibc%2FX"
+	// is an unlisted read above, and ".../supply/{denom}" to such a node. The router takes the stricter
+	// of the two readings: a request either reading switches off is refused, and one that either
+	// reading makes a write is handled as that write, so it is never retried or sent again as a read.
+	segmentsKeepEncodedSlashes := false
+	if keptPath, ok := encodedSlashReading(urlObj); ok {
+		keptCont, err := apip.getSupportedApi(keptPath, lookupMethod)
+		if err != nil {
+			return nil, err
+		}
+		if isRESTWrite(keptCont.api) && !isRESTWrite(apiCont.api) {
+			apiCont, urlWithNoQuery, segmentsKeepEncodedSlashes = keptCont, keptPath, true
+		}
+	}
 
 	// Extract default block parser
 	api := apiCont.api
@@ -132,10 +148,11 @@ func (apip *RestChainParser) ParseMsg(urlPath string, data []byte, connectionTyp
 	settingHeaderDirective, _, _ := apip.GetParsingByTag(spectypes.FUNCTION_TAG_SET_LATEST_IN_METADATA)
 	// Construct restMessage
 	restMessage := rpcInterfaceMessages.RestMessage{
-		Msg:         data,
-		Path:        urlPath,
-		Broadcast:   isRESTBroadcast(api, connectionType, urlWithNoQuery),
-		BaseMessage: chainproxy.BaseMessage{Headers: metadata, LatestBlockHeaderSetter: settingHeaderDirective},
+		Msg:                        data,
+		Path:                       urlPath,
+		Broadcast:                  isRESTBroadcast(api, connectionType, urlWithNoQuery),
+		SegmentsKeepEncodedSlashes: segmentsKeepEncodedSlashes,
+		BaseMessage:                chainproxy.BaseMessage{Headers: metadata, LatestBlockHeaderSetter: settingHeaderDirective},
 	}
 	// add spec path to rest message so we can extract the requested block.
 	restMessage.SpecPath = apiCont.api.Name
@@ -171,6 +188,31 @@ func (apip *RestChainParser) ParseMsg(urlPath string, data []byte, connectionTyp
 	nodeMsg.applyParsedRange(parsedInput)
 	apip.BaseChainParser.ExtensionParsing(apiCollection.CollectionData.AddOn, nodeMsg, extensionInfo)
 	return nodeMsg, nil
+}
+
+// encodedSlashReading is a request path as a node that keeps an encoded slash inside its segment reads
+// it: the escaped path split on its literal slashes, each segment decoded but for its encoded
+// slashes, which stay "%2F" (a spec api's {placeholder} matches one such segment). ok is false when
+// the path the node is sent holds no encoded slash: the parser's decoded path is then the only one.
+func encodedSlashReading(urlObj *url.URL) (path string, ok bool) {
+	escaped := urlObj.EscapedPath()
+	if !common.HasEncodedSlash(escaped) {
+		return "", false
+	}
+	segments := strings.Split(escaped, "/")
+	for i, segment := range segments {
+		decoded, err := url.PathUnescape(segment)
+		if err != nil {
+			return "", false
+		}
+		segments[i] = strings.ReplaceAll(decoded, "/", "%2F")
+	}
+	return strings.Join(segments, "/"), true
+}
+
+// isRESTWrite reports whether the spec marks a REST api as a write: stateful, sent to every provider.
+func isRESTWrite(api *spectypes.Api) bool {
+	return api.Category.Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS
 }
 
 // isRESTBroadcast reports whether a REST request broadcasts a transaction, so that a tx_response.code

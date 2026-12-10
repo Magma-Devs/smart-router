@@ -226,18 +226,32 @@ func TestJoinURLPath(t *testing.T) {
 			description: "no dangling separator",
 		},
 		{
-			name:        "a client's encoded slash is sent decoded, as the path the router matched (MAG-5259)",
+			name:        "a client's encoded slash is sent as the client wrote it (MAG-5259)",
 			base:        "https://node.vendor.example/gateway/KEY",
 			path:        "/cosmos/bank/v1beta1/supply/ibc%2F27394FB0?x=1",
-			wantURL:     "https://node.vendor.example/gateway/KEY/cosmos/bank/v1beta1/supply/ibc/27394FB0?x=1",
-			description: "the router matches the spec api on the decoded path; the node must be asked for that same path",
+			wantURL:     "https://node.vendor.example/gateway/KEY/cosmos/bank/v1beta1/supply/ibc%2F27394FB0?x=1",
+			description: "rulebook Part V §2.2: the path is not decoded and encoded again, so the denom stays one segment",
 		},
 		{
-			name:        "a client's lowercase encoded slash is sent decoded",
+			name:        "a client's lowercase encoded slash is sent as written",
 			base:        "https://node.vendor.example/gateway/KEY",
 			path:        "/a%2fb",
-			wantURL:     "https://node.vendor.example/gateway/KEY/a/b",
-			description: "either case is the same byte",
+			wantURL:     "https://node.vendor.example/gateway/KEY/a%2fb",
+			description: "the client's own spelling, not one the router chose",
+		},
+		{
+			name:        "a client's other escapes are sent as written",
+			base:        "https://node.vendor.example/gateway/KEY",
+			path:        "/a%41b%20c/d",
+			wantURL:     "https://node.vendor.example/gateway/KEY/a%41b%20c/d",
+			description: "an escape the router would not have written stays as the client wrote it",
+		},
+		{
+			name:        "a client path Go would not send as written is encoded afresh",
+			base:        "https://node.vendor.example/gateway/KEY",
+			path:        "/a%2Fb|c",
+			wantURL:     "https://node.vendor.example/gateway/KEY/a/b%7Cc",
+			description: "net/http encodes a path holding a character a request line may not carry, as it does every url it sends",
 		},
 		{
 			name:        "an encoded slash that holds a dot segment is resolved as a slash",
@@ -289,11 +303,11 @@ func TestJoinURLPath(t *testing.T) {
 			description: "only the literal slash is the trailing slash",
 		},
 		{
-			name:        "the node url's own escapes stay beside a client's decoded one",
+			name:        "the node url's own escapes stay beside a client's own",
 			base:        "https://node.vendor.example/gateway/K%41Y%2F",
 			path:        "/supply/ibc%2FX",
-			wantURL:     "https://node.vendor.example/gateway/K%41Y%2F/supply/ibc/X",
-			description: "the operator's path as configured, the client's as the router matched it",
+			wantURL:     "https://node.vendor.example/gateway/K%41Y%2F/supply/ibc%2FX",
+			description: "the operator's path as configured, the client's as the client wrote it",
 		},
 		{
 			name:        "the node url's escapes stay beside characters a request line carries as they are",
@@ -403,7 +417,7 @@ func TestNodeUrlRequestURL(t *testing.T) {
 		})
 	}
 
-	t.Run("on the request line, a client's encoded slash is decoded and the node url's path is net/http's own (MAG-5259)", func(t *testing.T) {
+	t.Run("on the request line, a client's encoded slash is the client's and the node url's path is net/http's own (MAG-5259)", func(t *testing.T) {
 		escaped := &NodeUrl{
 			Url:        "https://gateway.example/v1/KEY%2F?network=mainnet",
 			AuthConfig: AuthConfig{AuthQuery: "apikey=OPERATOR"},
@@ -413,7 +427,7 @@ func TestNodeUrlRequestURL(t *testing.T) {
 		sent, err := url.Parse(escaped.AuthConfig.AddAuthPath(got))
 		require.NoError(t, err)
 		assert.Equal(t, "gateway.example", sent.Host, "the host is the node url's")
-		assert.Equal(t, "/v1/KEY%2F/cosmos/bank/v1beta1/supply/ibc/27394FB0?network=mainnet&apikey=OPERATOR", sent.RequestURI(),
+		assert.Equal(t, "/v1/KEY%2F/cosmos/bank/v1beta1/supply/ibc%2F27394FB0?network=mainnet&apikey=OPERATOR", sent.RequestURI(),
 			"the request line an HTTP client writes for the URL the sender builds")
 
 		needsEscape := &NodeUrl{Url: "https://gateway.example/v1/K%2FEY|v1"}
