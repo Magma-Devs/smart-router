@@ -27,8 +27,9 @@ var (
 	// ErrNoSnapshot is no reflection snapshot held, and no upstream's last attempt to take one
 	// failed: the requests after boot until the first is taken.
 	ErrNoSnapshot = errors.New("no gRPC reflection snapshot held yet")
-	// ErrNotInSnapshot is a lookup of the method on the upstream that found the upstream does not
-	// describe it.
+	// ErrNotInSnapshot is a lookup of the method that found the upstream does not describe it, from
+	// the upstream or from a source's memory of its answer, or a lookup its source did not send
+	// (ErrLookupNotSent).
 	ErrNotInSnapshot = errors.New("method not in the gRPC reflection snapshot")
 	// ErrUpstreamLookupFailed is a lookup of the method that failed (LookupFoundNothing false), or
 	// no snapshot held because an upstream's last attempt to take one failed.
@@ -75,11 +76,12 @@ func reasonOfError(err error) string {
 }
 
 // LookupFoundNothing reports whether a failed lookup's err says the upstream does not describe the
-// name (protoregistry.NotFound, grpcreflect's not-found answer, or a source's memory of such an answer,
-// ErrUpstreamSaidNotDescribed), rather than that the lookup failed. A GRPCReflectionSnapshot records a miss the same way, so a name it answers from memory
-// keeps its reason. A protoset's not-found answer (grpcurl's, unexported, and the hybrid source's
-// error around it) is not recognised: on a file or hybrid url a name the definitions lack reads as a
-// failed lookup.
+// name (protoregistry.NotFound, grpcreflect's not-found answer, or a source's memory of such an
+// answer, ErrUpstreamSaidNotDescribed), rather than that the lookup failed. A
+// GRPCReflectionSnapshot records a miss the same way, so a name it answers from memory keeps its
+// reason. A protoset's not-found answer (grpcurl's, unexported) is not recognised: on a file url a
+// name the protoset lacks reads as a failed lookup. On a hybrid url a name the protoset lacks is
+// asked of the node's reflection, and reads as the node's answer.
 func LookupFoundNothing(err error) bool {
 	return errors.Is(err, protoregistry.NotFound) || grpcreflect.IsElementNotFoundError(err) ||
 		errors.Is(err, ErrUpstreamSaidNotDescribed)
