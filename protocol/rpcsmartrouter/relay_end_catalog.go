@@ -70,6 +70,6 @@ func fullRelayEnd() *relayEnd {
 			nodeCode: -32000, grpcStatus: 3, writeOutcome: "rejected", nodeStatus: 503, nodeReason: "r", latency: time.Second,
 			sent: true, batch: 0, sentAfter: time.Millisecond, staleFallback: true,
 		}},
-		crossValidation: &relayEndCrossValidation{agreementThreshold: 2, maxParticipants: 3, minGroups: 1, asked: 3, answers: 2, mostAgreeing: 1, reason: "no-agreement"},
+		crossValidation: &relayEndCrossValidation{agreementThreshold: 2, maxParticipants: 3, minGroups: 1, groups: []string{"g"}, asked: 3, answers: 2, mostAgreeing: 1, reason: "no-agreement"},
 	}
 }

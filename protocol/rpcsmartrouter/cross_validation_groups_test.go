@@ -3,15 +3,21 @@ package rpcsmartrouter
 import (
 	"context"
 	"net/http"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
 	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
+	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
+	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	"github.com/magma-Devs/smart-router/utils/rand"
 	"github.com/stretchr/testify/require"
 )
 
@@ -220,4 +226,214 @@ func TestCrossValidationGroups_ProvidersOutsideTheNamedGroupsAreLeftOutOfTheRequ
 	}
 	// It is the caller's own exclusion, like router-providers-block.
 	require.Len(t, usedProviders.CallerBlockedProviders(), 3)
+}
+
+// The tests below send a request through a real router over real upstreams (SendRelay, so
+// ProcessRelaySend and the selection run as in production) and count the requests each upstream
+// received. They are what holds the exclusion in ProcessRelaySend in place: the tests above check
+// its parts one by one and pass without it.
+
+// groupsUpstream is one provider of the fleet below: its name, its group-label, and how it answers.
+// A nil handler is a provider that refuses connections.
+type groupsUpstream struct {
+	name, group string
+	handler     http.HandlerFunc
+}
+
+// groupsFleet is two of the customer's own nodes, two outside sources and one provider with no
+// label as primaries, and one backup of each named group. Every one answers the same balance,
+// except the ones faults replaces.
+func groupsFleet(faults map[string]http.HandlerFunc) (primaries, backups []groupsUpstream) {
+	answer := relayEndReply(http.StatusOK, relayEndBalance, 0)
+	primaries = []groupsUpstream{
+		{"own-1", "internal", answer}, {"own-2", "internal", answer},
+		{"out-1", "external", answer}, {"out-2", "external", answer},
+		{"plain", "", answer},
+	}
+	backups = []groupsUpstream{{"bk-int", "internal", answer}, {"bk-ext", "external", answer}}
+	for _, tier := range [][]groupsUpstream{primaries, backups} {
+		for i := range tier {
+			if fault, replaced := faults[tier[i].name]; replaced {
+				tier[i].handler = fault
+			}
+		}
+	}
+	return primaries, backups
+}
+
+// newGroupsServer is a real router over groupsFleet(faults), each upstream under its group-label, and
+// the count of requests each upstream received, by name.
+func newGroupsServer(t *testing.T, faults map[string]http.HandlerFunc) (*RPCSmartRouterServer, func() map[string]int64) {
+	t.Helper()
+	primaries, backups := groupsFleet(faults)
+	rand.InitRandomSeed()
+	rpcEndpoint := &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC}
+	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "ETH1")
+	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	hits := map[string]*atomic.Int64{}
+	var configured []string
+	tier := func(upstreams []groupsUpstream) map[uint64]*routersession.ConsumerSessionsWithProvider {
+		providers := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+		for i, upstream := range upstreams {
+			counter := &atomic.Int64{}
+			hits[upstream.name] = counter
+			node := relayEndNode{name: upstream.name}
+			if handler := upstream.handler; handler != nil {
+				node.handler = func(w http.ResponseWriter, r *http.Request) {
+					counter.Add(1)
+					handler(w, r)
+				}
+			}
+			provider, _ := relayEndProvider(t, node)
+			provider.GroupLabel = upstream.group
+			providers[uint64(i)] = provider
+			configured = append(configured, upstream.name)
+		}
+		return providers
+	}
+	require.NoError(t, csm.UpdateAllProviders(1, tier(primaries), tier(backups)))
+	csm.SetConfiguredProviderNames(configured)
+	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	require.NoError(t, err)
+	server := &RPCSmartRouterServer{
+		listenEndpoint:     rpcEndpoint,
+		chainParser:        ethJsonRPCParser(t),
+		consistencyConfig:  relaycore.DefaultConsistencyValidationConfig(),
+		sessionManager:     csm,
+		rpcSmartRouterLogs: logs,
+	}
+	return server, func() map[string]int64 {
+		asked := map[string]int64{}
+		for name, counter := range hits {
+			if count := counter.Load(); count > 0 {
+				asked[name] = count
+			}
+		}
+		return asked
+	}
+}
+
+// groupsRequest is the headers of a cross-validated request that names its groups; groups "" sends
+// no groups header.
+func groupsRequest(maxParticipants, agreementThreshold int, groups string) []pairingtypes.Metadata {
+	headers := relayEndCrossValidate(maxParticipants, agreementThreshold)
+	if groups != "" {
+		headers = append(headers, pairingtypes.Metadata{Name: common.CROSS_VALIDATION_HEADER_GROUPS, Value: groups})
+	}
+	return headers
+}
+
+// TestCrossValidationGroups_EndToEnd_OnlyTheNamedGroupsAreAsked: of five primaries and two backups,
+// a request that names a group reaches the providers of that group and no other. Selection among
+// five is by chance, so the request is repeated: without the exclusion two of five would be the two
+// outside sources once in ten, never twenty times running.
+func TestCrossValidationGroups_EndToEnd_OnlyTheNamedGroupsAreAsked(t *testing.T) {
+	read := captureRelayEnds(t)
+	server, asked := newGroupsServer(t, nil)
+
+	const rounds = 20
+	for round := range rounds {
+		guid := uint64(6_214_100 + round)
+		result, err := sendRelayEnd(t, server, guid, relayEndShortWait, "", relayEndRead, groupsRequest(2, 2, "external")...)
+		require.NoError(t, err, "round %d", round)
+		require.JSONEq(t, relayEndBalance, string(result.Reply.Data))
+		_, cv := relayEndRound(t, onlyRelayEnd(t, read(), guid))
+		require.Equal(t, []any{"external"}, cv["groups"], "relay_end names the groups the caller named")
+		require.Equal(t, float64(2), cv["asked"])
+	}
+	require.Equal(t, map[string]int64{"out-1": rounds, "out-2": rounds}, asked(), "only the outside sources were asked, every time")
+
+	// Two named groups: every provider of both, and nobody else.
+	const guid = 6_214_190
+	_, err := sendRelayEnd(t, server, guid, relayEndShortWait, "", relayEndRead, groupsRequest(4, 4, " internal , external")...)
+	require.NoError(t, err)
+	require.Equal(t, map[string]int64{"out-1": rounds + 1, "out-2": rounds + 1, "own-1": 1, "own-2": 1}, asked())
+	_, cv := relayEndRound(t, onlyRelayEnd(t, read(), guid))
+	require.Equal(t, []any{"internal", "external"}, cv["groups"])
+}
+
+// TestCrossValidationGroups_EndToEnd_AFailingProviderBringsInNoOtherGroup: when a provider of the
+// named group fails, by an error status, a node error or a refused connection, the request fails or
+// is served by the numbers, and no provider of another group, primary or backup, is asked in its place.
+func TestCrossValidationGroups_EndToEnd_AFailingProviderBringsInNoOtherGroup(t *testing.T) {
+	faults := map[string]http.HandlerFunc{
+		"an error status":      relayEndReply(http.StatusInternalServerError, "internal error", 0),
+		"a node error":         relayEndReply(http.StatusOK, relayEndNodeDown, 0),
+		"a refused connection": nil,
+	}
+	outsideOnly := func(t *testing.T, asked map[string]int64) {
+		t.Helper()
+		for name := range asked {
+			require.Contains(t, []string{"out-1", "out-2"}, name, "a provider outside the named group was asked: %v", asked)
+		}
+	}
+	guid := uint64(6_214_200)
+	for name, fault := range faults {
+		t.Run("one of the two fails with "+name, func(t *testing.T) {
+			server, asked := newGroupsServer(t, map[string]http.HandlerFunc{"out-1": fault})
+			// Two of two have to agree, and one fails: the request fails.
+			guid++
+			_, err := sendRelayEnd(t, server, guid, relayEndShortWait, "", relayEndRead, groupsRequest(2, 2, "external")...)
+			require.Error(t, err)
+			outsideOnly(t, asked())
+			require.Equal(t, int64(1), asked()["out-2"])
+			// One of two is enough: the healthy one of the group answers.
+			guid++
+			result, err := sendRelayEnd(t, server, guid, relayEndShortWait, "", relayEndRead, groupsRequest(2, 1, "external")...)
+			require.NoError(t, err)
+			require.JSONEq(t, relayEndBalance, string(result.Reply.Data))
+			outsideOnly(t, asked())
+		})
+		t.Run("both fail with "+name, func(t *testing.T) {
+			server, asked := newGroupsServer(t, map[string]http.HandlerFunc{"out-1": fault, "out-2": fault})
+			for _, numbers := range [][2]int{{1, 1}, {2, 1}, {2, 2}} {
+				guid++
+				_, err := sendRelayEnd(t, server, guid, relayEndShortWait, "", relayEndRead, groupsRequest(numbers[0], numbers[1], "external")...)
+				require.Error(t, err, "%d of %d", numbers[1], numbers[0])
+				outsideOnly(t, asked())
+			}
+		})
+	}
+}
+
+// TestCrossValidationGroups_EndToEnd_ARefusedRequestAsksNobody: a request the named groups cannot
+// fill is refused before any provider is asked, and its refusal and its relay_end both say which
+// groups it named.
+func TestCrossValidationGroups_EndToEnd_ARefusedRequestAsksNobody(t *testing.T) {
+	read := captureRelayEnds(t)
+	server, asked := newGroupsServer(t, nil)
+
+	for i, groups := range []string{"external", "nobody"} {
+		guid := uint64(6_214_300 + i)
+		result, err := sendRelayEnd(t, server, guid, relayEndShortWait, "", relayEndRead, groupsRequest(3, 2, groups)...)
+		require.Error(t, err)
+		require.Equal(t, common.CrossValidationReasonInsufficientCapacity, result.CrossValidationFailureReason)
+		require.Contains(t, err.Error(), "groups:"+groups, "the refusal names the groups its count is of")
+		outcome, cv := relayEndRound(t, onlyRelayEnd(t, read(), guid))
+		require.Equal(t, relayOutcomeRejectedBeforeDispatch, outcome)
+		require.Equal(t, []any{groups}, cv["groups"])
+		require.Equal(t, float64(0), cv["asked"])
+	}
+	require.Empty(t, asked(), "nobody was asked")
+}
+
+// TestCrossValidationGroups_EndToEnd_WithoutTheHeaderNothingChanges: the same fleet without the
+// header asks every primary, and neither relay_end nor a refusal carries a groups field.
+func TestCrossValidationGroups_EndToEnd_WithoutTheHeaderNothingChanges(t *testing.T) {
+	read := captureRelayEnds(t)
+	server, asked := newGroupsServer(t, nil)
+
+	const served = 6_214_400
+	_, err := sendRelayEnd(t, server, served, relayEndShortWait, "", relayEndRead, groupsRequest(5, 5, "")...)
+	require.NoError(t, err)
+	require.Equal(t, map[string]int64{"own-1": 1, "own-2": 1, "out-1": 1, "out-2": 1, "plain": 1}, asked())
+	_, cv := relayEndRound(t, onlyRelayEnd(t, read(), served))
+	require.NotContains(t, cv, "groups")
+
+	const refused = 6_214_401
+	_, err = sendRelayEnd(t, server, refused, relayEndShortWait, "", relayEndRead, groupsRequest(6, 2, "")...)
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "groups:")
+	_, cv = relayEndRound(t, onlyRelayEnd(t, read(), refused))
+	require.NotContains(t, cv, "groups")
 }

@@ -114,9 +114,13 @@ the group named `default`.
   ends the same way. The router does not fill the request from another group.
 - **On a request that is not cross-validated it is refused** as invalid cross-validation headers.
   A caller who names groups and forgets the two numbers gets an error, never an answer from
-  any provider.
+  any provider. The one exception is the next point.
 - **Where the caller's cross-validation headers are ignored, this one is ignored too:** on a
-  method in the stateful category, and on a method with `forbid-caller-cv: true`.
+  method in the stateful category, and on a method with `forbid-caller-cv: true`. Such a request
+  is served as if it carried no cross-validation header: any provider may answer it, and there is
+  no error. Its reply has no `router-cross-validation-status` header. A caller that relies on the
+  groups checks for that header: a reply without it was not cross-validated and was not limited
+  to the named groups.
 - **Under an operator's policy** the header narrows the policy's cross-validation as well, with
   or without the caller's two numbers. The policy's own rules then apply to the named groups:
   a policy with `min-groups: 2` and a caller naming one group is refused as
