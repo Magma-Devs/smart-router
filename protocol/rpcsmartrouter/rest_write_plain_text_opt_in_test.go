@@ -95,6 +95,10 @@ func TestRESTWrite_AnEmptyOrPlainText2xxFollowsThePlainTextOptIn(t *testing.T) {
 
 	requireTheNodesAnswer := func(t *testing.T, c restCopy) {
 		t.Helper()
+		// Both copies answer after a wait, so both have arrived before the first answer ends the
+		// broadcast. With no wait the sibling copy can still be on its way when the client's read
+		// returns, and requireSentOnce counts it 0 times.
+		c.delay = 100 * time.Millisecond
 		read, arrivals := sendRESTWrite(t, c, c)
 		require.Equal(t, c.status, read.status, read.body)
 		require.Equal(t, c.body, read.body, "the node's answer as it came")
