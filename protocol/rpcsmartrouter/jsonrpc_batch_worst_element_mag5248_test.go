@@ -77,7 +77,12 @@ func TestJSONRPCReadBatch_T18_OneProviderFaultElementIsTheAttemptsKind_MAG5248(t
 	require.JSONEq(t, reply, string(result.Reply.Data), "served as the node sent it")
 	require.True(t, result.IsNodeError, "with the node-error header, and so never cached")
 	require.Equal(t, [2]int64{1, 0}, loadRefusalHits(hits), "a batch is not sent again")
-	require.Equal(t, uint64(1), endpoints[0].ConnectionRefusals, "the attempt counts as a provider fault")
+	// The element's fault is the node's own error document on a read, so it is held (holdReadFault):
+	// it counts toward --bench-after once another provider answers the same request. A batch is not
+	// sent again, so nothing answers it here and nothing is counted (TestReadBatch_ANodeErrorDocumentIsHeld
+	// counts it with batch retries on).
+	require.True(t, result.BatchReading.HoldsProviderFault(), "the attempt counts as a provider fault")
+	require.Zero(t, endpoints[0].ConnectionRefusals, "held until another provider answers")
 	require.Equal(t, attemptOutcomeNodeError, relayEndAttemptOutcome(t, read(), "refuser"))
 	require.Equal(t, "NODE_INTERNAL_ERROR", relayEndAttemptErrorCode(t, read(), "refuser"), "the results manager files it under the worst element")
 }
@@ -88,9 +93,11 @@ func TestJSONRPCReadBatch_T18_OneProviderFaultElementIsTheAttemptsKind_MAG5248(t
 // probe (R-I), C5 elements count once toward N. ... A composite with a C4 element never clears strikes
 // (Q196)." Each case puts two classes side by side, or several elements of one, and asserts the
 // attempt's kind (relay_end's error_code, which the results manager writes), the pause (the hold-off)
-// and the count toward N (a strike). A batch is not sent again in any case (by default), and the
-// client gets the node's batch with the node-error header. Before, an answer beside the errors masked
-// them all, and errors alone were read by their joined text: no case gave the worst element's verdict.
+// and the fault toward N. That fault is the node's own error document on a read, so it is held
+// (holdReadFault) and counts only once another provider answers the same request. A batch is not sent
+// again in any case (by default), so no strike counts here, and the client gets the node's batch with
+// the node-error header. Before, an answer beside the errors masked them all, and errors alone were
+// read by their joined text: no case gave the worst element's verdict.
 //
 // C6 has no case here: 401, 402 and 403 refuse the router whatever the body holds (Part I §1, Part IV
 // §3.1), so no element of a batch reply inside a 2xx is ever C6, and its one probe never comes from an
@@ -195,11 +202,8 @@ func TestJSONRPCReadBatch_TheWorstElementInRulebookOrderIsTheKind_MAG5248(t *tes
 				}
 			}
 			require.Equal(t, tc.paused, paused, "a C4 element pauses the provider")
-			struck := uint64(0)
-			if tc.struck {
-				struck = 1
-			}
-			require.Equal(t, struck, endpoints[0].ConnectionRefusals, "C5 elements count once toward N")
+			require.Equal(t, tc.struck, result.BatchReading.HoldsProviderFault(), "C5 elements are one fault toward N")
+			require.Zero(t, endpoints[0].ConnectionRefusals, "held until another provider answers")
 		})
 	}
 }
