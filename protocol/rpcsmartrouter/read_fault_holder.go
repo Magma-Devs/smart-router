@@ -17,10 +17,12 @@ import (
 	"github.com/magma-Devs/smart-router/utils"
 )
 
-// readFaultHolder holds, for one client request, the endpoint strikes of the read faults its
-// attempts got from the node's own error document: a GraphQL errors list (MAG-5417,
-// rpcInterfaceMessages.ReadFaultInErrorsDocument), a JSON-RPC or Tendermint RPC error object, or a
-// REST JSON error body (readFaultInErrorsDocument).
+// readFaultHolder holds, for one client request, the endpoint strikes of the read faults its attempts
+// got that another provider may answer: a GraphQL read's fault from an errors document (MAG-5417,
+// rpcInterfaceMessages.ReadFaultInErrorsDocument), a JSON-RPC or Tendermint RPC error object or a
+// REST JSON error body the node wrote as its own error document (readFaultInErrorsDocument), a REST
+// read's 2xx that is not the node's answer, and a redirect the REST sender did not follow (MAG-5254;
+// heldReadFault, routersession.ErrRedirectNotFollowed).
 //
 // Such a fault counts toward --bench-after only once another provider has answered the same
 // request: then this provider failed a read another one served, which is what the count is for.
@@ -132,6 +134,24 @@ func withReadFaultHolder(ctx context.Context) context.Context {
 func readFaultHolderOf(ctx context.Context) *readFaultHolder {
 	holder, _ := ctx.Value(readFaultHolderKey{}).(*readFaultHolder)
 	return holder
+}
+
+// heldReadFault reports whether a node error result is a read fault a readFaultHolder holds: a read's
+// fault the node wrote as its own error document (readFaultInErrorsDocument), or a REST read's 2xx
+// that is not the node's answer (rpcInterfaceMessages.RestMessage.IsNotTheNodesAnswer, MAG-5254).
+// apiInterface is the interface the request came in on. A redirect the REST sender did not follow is
+// held on the relay's error path instead.
+func heldReadFault(apiInterface string, chainMessage chainlib.ChainMessage, result *common.RelayResult) bool {
+	return readFaultInErrorsDocument(apiInterface, chainMessage, result) || restReadNotTheNodesAnswer(chainMessage, result)
+}
+
+// restReadNotTheNodesAnswer reports whether result is a REST read's 2xx that is not the node's answer.
+func restReadNotTheNodesAnswer(chainMessage chainlib.ChainMessage, result *common.RelayResult) bool {
+	if chainMessage == nil || result == nil || result.Reply == nil {
+		return false
+	}
+	restMessage, ok := chainMessage.GetRPCMessage().(*rpcInterfaceMessages.RestMessage)
+	return ok && restMessage.IsNotTheNodesAnswer(result.Reply.GetData(), result.StatusCode)
 }
 
 // readFaultInErrorsDocument reports whether result, a reply already filed as the endpoint's fault,

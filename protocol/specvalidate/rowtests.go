@@ -321,10 +321,12 @@ func (t *rowTester) errorCases(row *spectypes.ErrorRow, apiInterface, method str
 			problems = append(problems, fmt.Sprintf("%s: no reply built that the row reads", at))
 			continue
 		}
-		ctx := common.ReplyContext{Method: method, IsWrite: isWrite}
-		chosen, verdict, wins := variants[0], t.policy.Classify(t.scope, variants[0], ctx), false
+		// The router reads a REST read's reply in the chapter's order (MAG-5254): the status decides a
+		// 401, 402 or 403 ahead of every row, and RESTReadVerdict goes on top where no row decided.
+		ctx := common.ReplyContext{Method: method, IsWrite: isWrite, RESTRead: common.IsRESTReadMethod(apiInterface, method, isWrite)}
+		chosen, verdict, wins := variants[0], t.classify(variants[0], ctx), false
 		for _, record := range variants {
-			if decided := t.policy.Classify(t.scope, record, ctx); decided.Row == row {
+			if decided := t.classify(record, ctx); decided.Row == row {
 				chosen, verdict, wins = record, decided, true
 				break
 			}
@@ -343,7 +345,7 @@ func (t *rowTester) errorCases(row *spectypes.ErrorRow, apiInterface, method str
 			problems = append(problems, fmt.Sprintf("%s: no near-miss: every change to the reply that was tried is still read by the row", at))
 			continue
 		}
-		missVerdict := t.policy.Classify(t.scope, miss, common.ReplyContext{Method: missMethod, IsWrite: missWrite})
+		missVerdict := t.classify(miss, common.ReplyContext{Method: missMethod, IsWrite: missWrite, RESTRead: common.IsRESTReadMethod(apiInterface, missMethod, missWrite)})
 		missOutcome := t.outcome(missVerdict, missWrite)
 		if missVerdict.Row == row {
 			problems = append(problems, fmt.Sprintf("%s: the near-miss is still decided by the row", at))
@@ -758,6 +760,12 @@ func withPointer(pointer string, value any) (any, bool) {
 		value = map[string]any{token: value}
 	}
 	return value, true
+}
+
+// classify is the verdict the router gives record under ctx with the chain's rows acting: the order,
+// and on a REST read the chapter's order on top where no row decided (common.RESTReadOnTop).
+func (t *rowTester) classify(record common.ErrorRecord, ctx common.ReplyContext) common.Verdict {
+	return common.RESTReadOnTop(t.policy.Classify(t.scope, record, ctx), record, ctx)
 }
 
 // outcome is what a verdict of the order says, as a case records it.

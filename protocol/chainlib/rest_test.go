@@ -369,9 +369,10 @@ func TestRestChainListener_RelaysTheBodyOfMethodsThatCarryOne(t *testing.T) {
 	}
 }
 
-// The catch-all handler maps an undeclared api to 501; the POST handler used to answer the same
-// refusal with a masked 500 (MAG-4278).
-func TestRestListener_UndeclaredVerbIs501OnEveryHandler(t *testing.T) {
+// Both handlers answer a method the spec has no collection for with 405 and REQUEST_REFUSED
+// (MAG-5255). The catch-all answered it 501, and the POST handler used to answer it with a masked 500
+// (MAG-4278).
+func TestRestListener_UndeclaredVerbIs405OnEveryHandler(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}
@@ -379,12 +380,13 @@ func TestRestListener_UndeclaredVerbIs501OnEveryHandler(t *testing.T) {
 	defer cancel()
 	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
 	require.NoError(t, err)
+	refused := &RESTMethodNotAllowedError{Method: http.MethodPost, Allow: []string{http.MethodGet}}
 	listener := NewRestChainListener(ctx, &routersession.RPCEndpoint{
 		NetworkAddress:  "127.0.0.1:0",
 		ChainID:         "COSMOSHUB",
 		ApiInterface:    "rest",
 		HealthCheckPath: common.DEFAULT_HEALTH_PATH,
-	}, &recordingRelaySender{send: answeringWith(nil, common.APINotSupportedError)}, alwaysHealthyReporter{}, logger)
+	}, &recordingRelaySender{send: answeringWith(nil, refused)}, alwaysHealthyReporter{}, logger)
 	go listener.Serve(ctx, common.ConsumerCmdFlags{})
 	var addr string
 	for deadline := time.Now().Add(3 * time.Second); addr == "" && time.Now().Before(deadline); {
@@ -404,7 +406,9 @@ func TestRestListener_UndeclaredVerbIs501OnEveryHandler(t *testing.T) {
 			require.NoError(t, err)
 			defer resp.Body.Close()
 			body, _ := io.ReadAll(resp.Body)
-			require.Equal(t, http.StatusNotImplemented, resp.StatusCode, "%s: %s", method, body)
+			require.Equal(t, http.StatusMethodNotAllowed, resp.StatusCode, "%s: %s", method, body)
+			require.Equal(t, http.MethodGet, resp.Header.Get("Allow"))
+			requireRESTRouterReply(t, body, resp.Header.Get(common.GUID_HEADER_NAME), RouterReplyRequestRefused)
 		})
 	}
 }
