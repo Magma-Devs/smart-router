@@ -115,6 +115,10 @@ func withAttemptHeldMark(ctx context.Context, held *atomic.Bool) context.Context
 
 // holdReadFault holds strike on the request's readFaultHolder and reports whether it did, as
 // readFaultHolder.hold does, and marks the attempt as held (withAttemptHeldMark) when it did.
+//
+// The relay path holds every fault through it. A fault held by calling hold directly leaves its
+// attempt unmarked, so the relay path also records it as a failure of another kind
+// (noteOtherFailure), and the read never makes its deciding attempt.
 func holdReadFault(ctx context.Context, strike func()) bool {
 	if !readFaultHolderOf(ctx).hold(strike) {
 		return false

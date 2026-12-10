@@ -7385,18 +7385,14 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		// A JSON-RPC or Tendermint RPC read's 5xx that carries the node's own JSON-RPC error is held
 		// until another provider answers the same request, and counts only then, as the same error
 		// inside a 2xx is below (readFaultHolder). So is a redirect the REST sender did not follow
-		// (MAG-5254). The router's own health check, and every other failure, counts at once.
+		// (MAG-5254). Both are held through holdReadFault, which marks the attempt held, so a read
+		// whose every attempt met such a fault still makes its deciding attempt. The router's own
+		// health check, and every other failure, counts at once.
 		if shouldMarkUnhealthy && targetEndpoint != nil {
 			strike := func() { targetEndpoint.MarkUnhealthy(endpointDisableReasonFor(classified)) }
-			held := false
-			if !routerHealthCheck {
-				if readFaultInServerErrorDocument(rpcss.listenEndpoint.ApiInterface, chainMessage, err) {
-					held = holdReadFault(ctx, strike)
-				} else if errors.Is(err, routersession.ErrRedirectNotFollowed) {
-					held = readFaultHolderOf(ctx).hold(strike)
-				}
-			}
-			if !held {
+			heldFault := readFaultInServerErrorDocument(rpcss.listenEndpoint.ApiInterface, chainMessage, err) ||
+				errors.Is(err, routersession.ErrRedirectNotFollowed)
+			if routerHealthCheck || !heldFault || !holdReadFault(ctx, strike) {
 				strike()
 			}
 		}
@@ -7536,17 +7532,12 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		// A read's fault the node wrote as its own error document (a GraphQL errors list, a JSON-RPC
 		// or Tendermint RPC error object, a REST JSON body) is held until another provider answers
 		// the same request, and counts only then (MAG-5417, readFaultHolder). The router's
-		// own health check is not a client request, and counts at once as before.
+		// own health check is not a client request, and counts at once as before. A REST read's 2xx
+		// that is not the node's answer is held the same way (heldReadFault). Every fault is held
+		// through holdReadFault, which marks the attempt held for the read's deciding attempt.
 		strike := func() { targetEndpoint.MarkUnhealthy(routersession.EndpointDisableNodeError) }
-		held := false
-		if !routerHealthCheck && heldReadFault(rpcss.listenEndpoint.ApiInterface, chainMessage, result) {
-			if readFaultInErrorsDocument(rpcss.listenEndpoint.ApiInterface, chainMessage, result) {
-				held = holdReadFault(ctx, strike)
-			} else {
-				held = readFaultHolderOf(ctx).hold(strike)
-			}
-		}
-		if !held {
+		if routerHealthCheck || !heldReadFault(rpcss.listenEndpoint.ApiInterface, chainMessage, result) ||
+			!holdReadFault(ctx, strike) {
 			strike()
 		}
 	} else if targetEndpoint != nil && relayProvesEndpointHealthy(result) {

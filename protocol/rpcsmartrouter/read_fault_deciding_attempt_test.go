@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -719,4 +720,89 @@ func TestDecidingAttemptGate_ABlockedBackupIsNotReached(t *testing.T) {
 	gate.Aim()
 	require.Contains(t, used.AllUnwantedAddresses(), untriedPrimary, "only primaries were asked: the one not yet asked is set aside")
 	require.NotContains(t, used.AllUnwantedAddresses(), freeBackup, "the backup the request does not block takes the deciding attempt")
+}
+
+// TestRead_ARESTReadsUnfollowedRedirectOrPageMakesItsDecidingAttempt: every attempt of a REST read
+// meets a fault the read's readFaultHolder holds outside an error document, over four primaries, and
+// a backup answers. The faults are a redirect the REST sender does not follow (to another site), and,
+// on a chain that declared plain_text, a 2xx that is not the node's answer (an HTML page). Each is
+// held through holdReadFault, so the read makes its deciding attempt: the backup is asked exactly
+// once per read, past the four primaries, and its answer counts every primary's held fault, which
+// benches the primaries at --bench-after. Then the reads go to the backup.
+func TestRead_ARESTReadsUnfollowedRedirectOrPageMakesItsDecidingAttempt(t *testing.T) {
+	rand.InitRandomSeed()
+	original := relaycore.RelayRetryLimit
+	relaycore.RelayRetryLimit = relaycore.DefaultRelayRetryLimit
+	t.Cleanup(func() { relaycore.RelayRetryLimit = original })
+	const threshold, primaries = 3, 4
+	const answer = `{"block":{"header":{"height":"17"}}}`
+	var rest failedReplyInterface
+	for _, iface := range failedReplyInterfaces() {
+		if iface.apiInterface == spectypes.APIInterfaceRest {
+			rest = iface
+		}
+	}
+	// A window with room for -race, so no hedge reaches the backup before the retry limit.
+	rest.headers = map[string]string{common.RELAY_TIMEOUT_HEADER_NAME: decidingAttemptWindow.String()}
+
+	// target answers every request. A redirect to it under another hostname leaves the url's own
+	// site, so the REST sender does not follow it.
+	var targetHits atomic.Int64
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetHits.Add(1)
+		_, _ = w.Write([]byte(answer))
+	}))
+	t.Cleanup(target.Close)
+	offSite := strings.Replace(target.URL, "127.0.0.1", "localhost", 1)
+
+	for _, tc := range []struct {
+		name      string
+		plainText bool // the chain declares plain_text
+		primary   http.HandlerFunc
+	}{
+		{"a redirect the REST sender does not follow", false, func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, offSite+r.URL.Path, http.StatusFound)
+		}},
+		{"a 2xx that is not the node's answer", true, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte("<!DOCTYPE html><html><title>Just a moment...</title></html>"))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			benchAfter(t, threshold)
+			if tc.plainText {
+				common.RegisterChainPlainText(rest.chainID, &spectypes.ErrorsSection{SchemaVersion: 1, PlainText: []string{}}, true)
+				t.Cleanup(func() { common.RegisterChainPlainText(rest.chainID, nil, false) })
+			}
+			var primaryHits, backupHits atomic.Int64
+			primaryURLs := make([]string, 0, primaries)
+			for range primaries {
+				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					primaryHits.Add(1)
+					tc.primary(w, r)
+				}))
+				t.Cleanup(upstream.Close)
+				primaryURLs = append(primaryURLs, upstream.URL)
+			}
+			send, endpoints := startFailedReplyRouterWithTiers(t, rest, primaryURLs,
+				upstreams(t, 1, refusalReply{http.StatusOK, answer}, &backupHits))
+			for reads := 1; reads <= threshold; reads++ {
+				clientRead := send()
+				require.Equal(t, int64(primaries*reads), primaryHits.Load(), "read %d: every primary is asked", reads)
+				require.Equal(t, int64(reads), backupHits.Load(), "read %d: one deciding attempt, to the backup", reads)
+				require.Equal(t, http.StatusOK, clientRead.status, "read %d: the caller gets the backup's answer: %s", reads, clientRead.body)
+				require.JSONEq(t, answer, clientRead.body, "read %d", reads)
+				for i, primary := range endpoints[:primaries] {
+					require.Equal(t, uint64(reads), primary.ConnectionRefusals, "read %d: primary %d is counted once the backup answers", reads, i)
+					require.Equal(t, reads < threshold, primary.IsEnabled(), "read %d: primary %d is benched at --bench-after", reads, i)
+				}
+				require.Zero(t, endpoints[primaries].ConnectionRefusals, "read %d: the backup is not counted", reads)
+			}
+			clientRead := send()
+			require.Equal(t, http.StatusOK, clientRead.status)
+			require.Equal(t, int64(primaries*threshold), primaryHits.Load(), "with every primary benched, the read goes to the backup")
+			require.Equal(t, int64(threshold+1), backupHits.Load())
+			require.Zero(t, targetHits.Load(), "the place a redirect points to is never asked")
+		})
+	}
 }
