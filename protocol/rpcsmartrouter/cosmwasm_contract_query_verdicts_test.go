@@ -280,6 +280,11 @@ func gatewayError(code codes.Code, message string) string {
 	return fmt.Sprintf(`{"code":%d,"message":%q,"details":[]}`, code, message)
 }
 
+// TestCosmWasmContractQueryOnRESTIsTheContractsAnswer: the contract's text on the smart query, under
+// the gateway's 500, is the contract's answer, not the node's fault: no endpoint takes a strike and no
+// provider is held off. A fault the node wrote as its own JSON body is held until another provider
+// answers the same read (MAG-5867), so with every provider answering alike no strike could count
+// whatever the verdict: beside a provider that answers, the contract's text still strikes no endpoint.
 func TestCosmWasmContractQueryOnRESTIsTheContractsAnswer(t *testing.T) {
 	rand.InitRandomSeed()
 	registerCosmosHubFamily(t)
@@ -294,11 +299,11 @@ func TestCosmWasmContractQueryOnRESTIsTheContractsAnswer(t *testing.T) {
 		"the query's gas used up":                                 "out of gas in location: wasm contract; gasWanted: 3000000, gasUsed: 3000001: out of gas",
 		"the query's gas used up, the status the error builds":    "codespace sdk code 11: out of gas: out of gas in location: wasm contract; gasWanted: 3000000, gasUsed: 3000001",
 	} {
-		t.Run(name, func(t *testing.T) {
+		body := gatewayError(codes.Unknown, message)
+		t.Run(name+"/alone", func(t *testing.T) {
 			benchAfter(t, 1)
 			registry := holdoff.NewRegistry()
 			swapRelayHoldoff(t, registry)
-			body := gatewayError(codes.Unknown, message)
 			var hits atomic.Int64
 			server, endpoints, names := cosmWasmRouter(t, spectypes.APIInterfaceRest,
 				restNode(t, http.StatusInternalServerError, "application/json", body, &hits),
@@ -312,6 +317,20 @@ func TestCosmWasmContractQueryOnRESTIsTheContractsAnswer(t *testing.T) {
 			require.Equal(t, body, string(result.Reply.Data), "the client gets the node's body unchanged")
 			require.Positive(t, hits.Load())
 			require.Empty(t, heldOffProviders(server, registry, names, endpoints), "no provider is held off for the contract's text")
+			for _, endpoint := range endpoints {
+				require.Zero(t, endpoint.ConnectionRefusals, "no endpoint takes a strike for the contract's text")
+				require.True(t, endpoint.IsEnabled())
+			}
+		})
+		t.Run(name+"/beside a provider that answers", func(t *testing.T) {
+			benchAfter(t, 1)
+			var hits, answered atomic.Int64
+			server, endpoints, _ := cosmWasmRouterWithBackups(t, spectypes.APIInterfaceRest,
+				[]common.NodeUrl{restNode(t, http.StatusInternalServerError, "application/json", body, &hits)},
+				[]common.NodeUrl{restNode(t, http.StatusOK, "application/json", `{"data":{}}`, &answered)})
+			relayRESTGet(t, server, cosmWasmSmartQueryPath)
+			require.Positive(t, hits.Load())
+			require.Positive(t, answered.Load(), "the backup answered the read")
 			for _, endpoint := range endpoints {
 				require.Zero(t, endpoint.ConnectionRefusals, "no endpoint takes a strike for the contract's text")
 				require.True(t, endpoint.IsEnabled())
