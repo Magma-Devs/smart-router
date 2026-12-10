@@ -268,6 +268,37 @@ func (bpm *BaseProtocolMessage) GetCrossValidationParameters() (common.CrossVali
 	}, true, nil
 }
 
+// CrossValidationGroups returns the provider groups the caller named with
+// router-cross-validation-groups, trimmed and without repeats, in the order given. present reports
+// whether the header arrived at all. A header that names no group is an error: the caller asked
+// for a filter and gave nothing to filter by.
+func CrossValidationGroups(protocolMessage ProtocolMessage) (groups []string, present bool, err error) {
+	value, present := protocolMessage.GetDirectiveHeaders()[common.CROSS_VALIDATION_HEADER_GROUPS]
+	if !present {
+		return nil, false, nil
+	}
+	seen := map[string]struct{}{}
+	for _, group := range strings.Split(value, ",") {
+		group = strings.TrimSpace(group)
+		if _, repeated := seen[group]; group == "" || repeated {
+			continue
+		}
+		seen[group] = struct{}{}
+		groups = append(groups, group)
+	}
+	if len(groups) == 0 {
+		return nil, true, crossValidationHeaderError("invalid cross-validation groups: name at least one provider group")
+	}
+	return groups, true, nil
+}
+
+// CrossValidationGroupsWithoutCrossValidationError is the refusal of a request that names provider
+// groups and is not cross-validated: the groups header narrows a cross-validated request, and on
+// any other request it would be a filter that filters nothing.
+func CrossValidationGroupsWithoutCrossValidationError() error {
+	return crossValidationHeaderError("cross-validation groups header requires a cross-validated request: send max-participants and agreement-threshold with it")
+}
+
 type ProtocolMessage interface {
 	ChainMessage
 	GetDirectiveHeaders() map[string]string

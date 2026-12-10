@@ -235,6 +235,7 @@ type relayEndCrossValidation struct {
 	maxParticipants    int
 	minGroups          int
 	perGroupQuorum     bool
+	groups             []string // the provider groups the caller named (router-cross-validation-groups); nil when it named none
 	asked              int
 	answers            int
 	nodeErrors         int
@@ -246,8 +247,11 @@ func (cv *relayEndCrossValidation) MarshalZerologObject(event *zerolog.Event) {
 	event.Int("agreement_threshold", cv.agreementThreshold).
 		Int("max_participants", cv.maxParticipants).
 		Int("min_groups", cv.minGroups).
-		Bool("per_group_quorum", cv.perGroupQuorum).
-		Int("asked", cv.asked).
+		Bool("per_group_quorum", cv.perGroupQuorum)
+	if len(cv.groups) > 0 {
+		event.Strs("groups", cv.groups)
+	}
+	event.Int("asked", cv.asked).
 		Int("answers", cv.answers).
 		Int("node_errors", cv.nodeErrors).
 		Int("most_agreeing", cv.mostAgreeing).
@@ -280,6 +284,7 @@ func relayEndCrossValidationOf(processor *relaycore.RelayProcessor, result *comm
 		maxParticipants:    params.MaxParticipants,
 		minGroups:          max(params.MinGroups, 1),
 		perGroupQuorum:     params.PerGroupQuorum,
+		groups:             params.Groups,
 		asked:              asked,
 		answers:            len(successes),
 		nodeErrors:         len(nodeErrors),
