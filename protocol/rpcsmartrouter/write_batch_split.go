@@ -344,7 +344,7 @@ func (rpcss *RPCSmartRouterServer) fillPartObjects(ctx context.Context, objects 
 	}
 	status := partReplyStatus(outcome)
 	body := partReplyBody(outcome)
-	replies, _ := partReplyObjects(body, status, elements, others, outcome.hold.answersFor(body))
+	replies, unnamed := partReplyObjects(body, status, elements, others, outcome.hold.answersFor(body))
 	// copies is every copy of the write part, read once, when a write the reply holds no element for
 	// needs them (unansweredWriteVerdict).
 	var copies []writeCopy
@@ -387,6 +387,14 @@ func (rpcss *RPCSmartRouterServer) fillPartObjects(ctx context.Context, objects 
 				routers[position] = verdict
 			}
 			continue
+		}
+		if statedValue(stated.outcomes, position) == writeOutcomeAccepted {
+			if answer := loneWriteAnswer(elements, unnamed); answer != nil {
+				// The one object of a part of one write took it: that copy's answer, under the
+				// write's id, accepted as its part stated (loneWriteAnswer).
+				objects[position] = answer
+				continue
+			}
 		}
 		verdict := rpcss.unansweredWriteVerdict(statedValue(stated.outcomes, position), i, copiesOf)
 		objects[position] = rpcss.partFallbackObject(ctx, elements[i], outcome, true, verdict, hash)
@@ -763,28 +771,20 @@ func partReplyStatus(outcome partOutcome) int {
 //
 // A reply under an error status (status, outside 2xx) that is one JSON-RPC error object answers the
 // request whose id it carries, a write included, and refuses the rest of the part, as a vendor's 429
-// does: it answers every other read of the part with an id, under that read's id. Part I R-O says
-// nothing of a read element answered by a copy's non-array reply; filling a read from it is pending a
-// product decision.
+// does: it answers every other read of the part with an id, under that read's id. Filling a read
+// from a reply that is not an array is R&D's: "In a batch with reads, what fills a read element when
+// the read part's reply is not an array is for R&D" (Part I R-O).
 //
 // A write is answered by the object that carries its own id, whatever the reply's status: that object
 // is the node's element for that write (Part I R-O: "matching node elements to request elements by
 // id"; a write element is "the copy R-L picks for that transaction"), untouched, with the verdict its
 // part stated, the one R-L gives the same reply to a lone write.
 //
-// A part of one write also takes the one object its node answered with under id null or no id
-// (answerLoneWrite), whatever the reply's status, a 401, 402 or 403 included: it went alone, so that
-// object can be no other request's answer. It goes under the write's id, spliced over null or added as
-// its first member. This departs from R-O, which matches elements by id and keeps each untouched, and
-// from a part of one read, whose id-less result goes untouched; it is pending a product decision, as
-// the reads' shapes above are. R-O's "A write element rejected for which no copy returned an array
-// element that rejects it (only non-array replies, such as a copy's bare 429 / 401 / 402 / 403) gets
-// the router's NODE_REPLY_UNFRAMED element" then holds for such a part only when its node's reply
-// holds no JSON-RPC object, or one under another request's id.
-//
-// Every other write is answered only by the object that carries its own id. A write no object names
-// gets the router's object for its verdict (unansweredWriteVerdict, partFallbackObject), and unnamed,
-// the object that names no request, is returned for that verdict.
+// No other object answers a write here, a part of one write included: the one object its node
+// answered with under id null or no id names no request, and is returned as unnamed. A write no object
+// names gets the router's object for its verdict (unansweredWriteVerdict, partFallbackObject), and
+// unnamed is read for that verdict as any copy's non-array reply is (copyWriteVerdict). The one
+// exception, a part of one write whose one object took it, is fillPartObjects's (loneWriteAnswer).
 func partReplyObjects(body []byte, status int, elements, others []chainlib.BatchElement, answers []int) (objects [][]byte, unnamed []byte) {
 	objects = make([][]byte, len(elements))
 	trimmed, _ := trimmedJSON(body)
@@ -815,7 +815,7 @@ func partReplyObjects(body []byte, status int, elements, others []chainlib.Batch
 	}
 	if (status < http.StatusOK || status >= http.StatusMultipleChoices) && parsed.IsObject() &&
 		parsed.Get("error").IsObject() && rpcInterfaceMessages.IsJsonrpcReply(trimmed) {
-		if id, _, _, found := objectID(parsed); !answer(0, id, found, trimmed) && !answerLoneWrite(objects, elements, trimmed) {
+		if id, _, _, found := objectID(parsed); !answer(0, id, found, trimmed) {
 			unnamed = trimmed
 		}
 		fillUnanswered(objects, elements, trimmed)
@@ -841,9 +841,6 @@ func partReplyObjects(body []byte, status int, elements, others []chainlib.Batch
 			foreign, foreignID = raw, id
 		}
 	}
-	if unnamed != nil && len(candidates) == 1 && answerLoneWrite(objects, elements, unnamed) {
-		unnamed = nil
-	}
 	if unnamed != nil && (len(elements) == 1 || unnamedIsError) {
 		fillUnanswered(objects, elements, unnamed)
 	}
@@ -860,26 +857,48 @@ func partReplyObjects(body []byte, status int, elements, others []chainlib.Batch
 	return objects, unnamed
 }
 
-// answerLoneWrite puts object, the one object of a node's reply to a part of one write, under that
-// write's id when it names no request: under id null (spliced over it) or with no id member (added as
-// its first member, withIDMember). The write went alone, as a one-element batch, and the node answered
-// one object, so that object is its answer, with the verdict its part stated, the one a lone write's
-// reply gets (pending a product decision: Part I R-O matches elements by id). An object under any
-// other id is not the write's (its part's reply then names no write). It reports whether it placed it.
-func answerLoneWrite(objects [][]byte, elements []chainlib.BatchElement, object []byte) bool {
-	if len(elements) != 1 || !elements[0].Write || elements[0].ID == nil || objects[0] != nil {
-		return false
+// loneWriteAnswer is the node's answer to a part of one write, elements, put under that write's id:
+// the object of the part's reply that names no request, unnamed (partReplyObjects), under id null
+// (spliced over it) or with no id member (added as its first member, withIDMember); nil otherwise.
+// The write went alone, as a one-element batch, so that object can be no other request's answer.
+// fillPartObjects forwards it only for a write its part stated accepted:
+//
+//   - Part I R-O, "Put back together": a write element comes "from the copy R-L picks for that
+//     transaction (the copy that took it, a plain success before "already known" ...)", and "A copy's
+//     non-array reply follows the single-write rules: it gives every write element that copy's
+//     verdict". A copy whose one object took the write, an "already known" or a result, is that copy,
+//     so its object is the write's element. Putting it under the write's id, so a client that pairs by
+//     id finds it, is an R&D detail R-O does not settle. A result under id null or with no id is
+//     accepted here as the lone write reads it; Part I §1 makes a reply whose id differs from the
+//     router's C5, and that stance waits on the open decision about node software that sends no reply
+//     id (rippled).
+//   - Every other verdict gets the router's element (unansweredWriteVerdict, partFallbackObject): "A
+//     write element rejected for which no copy returned an array element that rejects it (only
+//     non-array replies, such as a copy's bare 429 / 401 / 402 / 403) gets the router's
+//     NODE_REPLY_UNFRAMED element", and "a write element whose outcome is unknown: it gets the router's
+//     unknown element" (R-O). A -32600 or -32602 refuses the part ("for a batch the router parsed,
+//     -32600 is C3", R-O; Part IV's -32602 row: "C2, the caller's"), so the write is rejected, and a
+//     nonce too low may have run (Part I change log, 4 Nov), so it is unknown.
+//   - An array of two or more is never read so: "A copy's array is read per element: a well-formed
+//     element matched by id keeps its own verdict; an element missing from it, or present with an id
+//     the router did not send, is may have run for that copy" (R-O). Its part never states the write
+//     accepted for such an answer: the sender fails a 2xx one as unpaired (more elements than
+//     requests, C5). An array of one element is that element by now: the part went as a one-element
+//     batch, and its node's answer came back out of the array (answerOfOneElementBatch).
+//
+// An error with no id member is read as one under id null is, as the lone write's reader reads it.
+func loneWriteAnswer(elements []chainlib.BatchElement, unnamed []byte) []byte {
+	if len(elements) != 1 || !elements[0].Write || elements[0].ID == nil || unnamed == nil {
+		return nil
 	}
-	id, start, end, found := objectID(gjson.ParseBytes(object))
+	id, start, end, found := objectID(gjson.ParseBytes(unnamed))
 	switch {
 	case !found:
-		objects[0] = withIDMember(object, elements[0].ID)
+		return withIDMember(unnamed, elements[0].ID)
 	case id.Type == gjson.Null:
-		objects[0] = applySplices(object, []splice{{start, end, elements[0].ID}})
-	default:
-		return false
+		return applySplices(unnamed, []splice{{start, end, elements[0].ID}})
 	}
-	return true
+	return nil
 }
 
 // namesARequest reports whether id, a node's object's id, is the id of one of requests as the client
@@ -918,9 +937,9 @@ func answerByID(objects [][]byte, elements []chainlib.BatchElement, id gjson.Res
 }
 
 // fillUnanswered puts object, a node's JSON-RPC object that stands for a part's reads, at each read
-// with an id that objects holds nothing for. An error object, the node's refusal of the reads (pending
-// a product decision: Part I R-O says nothing of a read element answered by a reply that is not its
-// own element), goes under each read's id: in place of the object's own, or, when it has no id
+// with an id that objects holds nothing for. An error object, the node's refusal of the reads (R&D's
+// call: "what fills a read element when the read part's reply is not an array is for R&D", Part I
+// R-O), goes under each read's id: in place of the object's own, or, when it has no id
 // member, as a new first member (withIDMember), so the client can pair every object it gets. Every
 // other byte is the node's. A result with no id member, which only a part of one read takes
 // (partReplyObjects), goes untouched (R-O: "Every element is a node's own element, untouched"). A
