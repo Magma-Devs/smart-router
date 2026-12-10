@@ -190,8 +190,11 @@ var chainErrorMappings = map[ChainFamily][]errorMapping{
 		// block hash." is an id that is not a block hash, or a well-formed hash whose block number
 		// (its first 8 bytes, BlockId) is above this node's head: a node behind the others, asked for
 		// a new block. The router cannot tell which, so another provider is asked and none is blamed.
+		// The row recognises the reply, so it has its own verdict, CHAIN_TRON_BLOCK_HASH_NOT_HELD, with
+		// the flags NODE_UNRECOGNIZED_ERROR gave it: counted C3 ("behind") in the success rate, never
+		// R-G's unknown, which only an error no row recognises is.
 		{MessageRegex(`^(?:HTTP \d+: )?num must be non-positive number\.$`), RouterErrorUserInvalidParams},
-		{MessageRegex(`^(?:HTTP \d+: )?id must be legal block hash\.$`), RouterErrorNodeUnrecognizedError},
+		{MessageRegex(`^(?:HTTP \d+: )?id must be legal block hash\.$`), RouterErrorChainTronBlockHashNotHeld},
 		{MessageRegex(`^(?:HTTP \d+: )?class [\w.$]+ : `), RouterErrorNodeUnrecognizedError},
 	},
 	ChainFamilyNEAR: {

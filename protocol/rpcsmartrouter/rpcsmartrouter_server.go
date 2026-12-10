@@ -1558,7 +1558,8 @@ func (rpcss *RPCSmartRouterServer) SendRelay(
 	if err != nil {
 		tracing.RecordError(span, err)
 		// SendParsedRelay writes the event for every request that parses; this one never reaches it.
-		rpcss.writeRelayEnd(ctx, relayEndInput{err: err, cause: err, start: start, dappID: dappID})
+		// A request the parser refused is counted router:REQUEST_REFUSED (MAG-5250).
+		rpcss.writeRelayEnd(ctx, relayEndInput{err: err, cause: err, start: start, dappID: dappID, parseRefused: true}).stamp(analytics)
 		return nil, err
 	}
 
@@ -2423,6 +2424,8 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 	defer func() {
 		relayResult, errRet = rpcss.finishGRPCWrite(protocolMessage, relayProcessor, relayResult, errRet)
 		rpcss.noteRelayHealth(ctx, relayProcessor, relayResult, errRet)
+		// How the request is counted on smartrouter_requests_outcome_total (MAG-5250) is read from
+		// the event, on the request goroutine, before the listener hands analytics to the metrics.
 		rpcss.writeRelayEnd(ctx, relayEndInput{
 			protocolMessage: protocolMessage,
 			processor:       relayProcessor,
@@ -2430,7 +2433,7 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 			err:             errRet,
 			cause:           cause,
 			start:           relaySentTime,
-		})
+		}).stamp(analytics)
 	}()
 
 	// A batch that holds a write and a request that needs an add-on no write in it needs is refused
@@ -4155,7 +4158,9 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 					outcome = metrics.RelayOutcomeError
 				case isClientCancel, unservedCall, neverSent:
 					outcome = metrics.RelayOutcomeCancelled
-				case err != nil && notFound == nil:
+				case err != nil && notFound == nil && !callersMistakeInStatusError(err, common.ChainScopeOf(rpcss.listenEndpoint.ChainID)):
+					// A caller's mistake inside a 5xx is the node's answer, as inside a 2xx: no
+					// endpoint error (Part I R-0.3, MAG-5250).
 					outcome = metrics.RelayOutcomeError
 				}
 				rpcss.smartRouterEndpointMetrics.RecordDirectRelayEnd(

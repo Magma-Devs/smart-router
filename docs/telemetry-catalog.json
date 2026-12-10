@@ -1411,6 +1411,27 @@
       "notes": ""
     },
     {
+      "name": "smartrouter_requests_outcome_total",
+      "type": "counter",
+      "help": "Client requests, once each, by the class of the reply the client got (Part I R-D). outcome=\"answer\": a node's answer, a null or empty one or a cache hit included, and a forwarded not-found reply (not_found=\"true\"). caller_error and over_limit: the caller's own mistake (C2), outside the success rate. cannot_serve, throttled, provider_fault, access_refused, unknown: the node reply's class (C3 other than not found, C4, C5, C6, unrecognised), failures. router:<code>: the router's own reply; router:REQUEST_REFUSED and router:CLIENT_RATE_LIMITED refuse the client's own request and are outside the success rate, the others are failures. write_outcome: the write's Router-Write-Outcome, none on a read. client_gone=\"true\": the client hung up first, outside the success rate. method=\"unparsed\": refused before the method could be read, or a gRPC call the listener's gate refused for a method the spec does not list. Success rate = answer / (answer + failures). Cross-validated, subscribe and unsubscribe requests are not counted here, nor a gRPC subscription the gate refuses.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "customer",
+        "method",
+        "outcome",
+        "write_outcome",
+        "write",
+        "not_found",
+        "client_gone"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
       "name": "smartrouter_requests_read_total",
       "type": "counter",
       "help": "Total number of read (stateful=0) requests on the smart router.",
@@ -4275,6 +4296,14 @@
       "sub_category": "none",
       "retryable": true,
       "description": "Node still syncing (NOT_SYNCED_YET)"
+    },
+    {
+      "code": 3380,
+      "name": "CHAIN_TRON_BLOCK_HASH_NOT_HELD",
+      "category": "external",
+      "sub_category": "node_capability",
+      "retryable": true,
+      "description": "Tron: no block this node holds has the id (\"id must be legal block hash.\"): an id that is no block hash, or a new block on a node behind the others; another provider may serve it"
     },
     {
       "code": 4001,

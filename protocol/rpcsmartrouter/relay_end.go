@@ -113,6 +113,9 @@ type relayEnd struct {
 	// crossValidation is the rule a cross-validated request was held to and how its round went;
 	// nil on every other request.
 	crossValidation *relayEndCrossValidation
+	// clientOutcome is how the request is counted on smartrouter_requests_outcome_total
+	// (customerOutcomeOf). Not written: the counter carries it.
+	clientOutcome customerOutcome
 
 	requestBytes   int
 	replyBytes     int   // -1 when the event has no reply to measure
@@ -375,21 +378,49 @@ type relayEndInput struct {
 	cause           error               // the error the relay's processing ended with
 	start           time.Time
 	dappID          string // the customer id of a request that has no protocol message
+	// parseRefused marks a request the router refused while it parsed it (ParseRelay): what the
+	// caller sent does not read as a request of the chain's spec, refused (REQUEST_REFUSED, MAG-5250).
+	parseRefused bool
 }
 
 // The WebSocket manager finds the reporter by type assertion, so a drifted signature would
 // silently stop it being called.
 var _ chainlib.RelayRejectionReporter = (*RPCSmartRouterServer)(nil)
 
-// writeRelayEnd writes the relay's relay_end event. Each exit calls it once.
-func (rpcss *RPCSmartRouterServer) writeRelayEnd(ctx context.Context, in relayEndInput) {
-	emitRelayEnd(rpcss.buildRelayEnd(ctx, in))
+// writeRelayEnd writes the relay's relay_end event. Each exit calls it once. It returns how the
+// request is counted on smartrouter_requests_outcome_total, read from the same event
+// (customerOutcomeOf).
+func (rpcss *RPCSmartRouterServer) writeRelayEnd(ctx context.Context, in relayEndInput) customerOutcome {
+	end := rpcss.buildRelayEnd(ctx, in)
+	emitRelayEnd(end)
+	return end.clientOutcome
 }
 
 // ReportRejectedRelay writes the relay_end of a request a listener parsed itself and could not hand
-// to SendParsedRelay (chainlib.RelayRejectionReporter).
+// to SendParsedRelay (chainlib.RelayRejectionReporter), and counts it on
+// smartrouter_requests_outcome_total. Both listeners that report one answer it with the router's
+// refusal and count it nowhere else: a WebSocket frame that does not parse (the POST handler's answer
+// to the same request), and a gRPC call the router does not serve (UNIMPLEMENTED, REQUEST_REFUSED).
+// It is counted as a request refused while it was parsed is, router:REQUEST_REFUSED, and on no
+// customer family. Its method label is the unparsed one, except a gRPC call the gate refused for a
+// method the chain spec lists, which keeps its method (chainlib.RejectedCallError). A gRPC
+// subscription the gate refused is not counted, as no subscribe is.
 func (rpcss *RPCSmartRouterServer) ReportRejectedRelay(ctx context.Context, start time.Time, dappID string, err error) {
-	rpcss.writeRelayEnd(ctx, relayEndInput{err: err, cause: err, start: start, dappID: dappID})
+	outcome := rpcss.writeRelayEnd(ctx, relayEndInput{err: err, cause: err, start: start, dappID: dappID, parseRefused: true})
+	if rpcss.listenEndpoint == nil {
+		return
+	}
+	var refusedCall *chainlib.RejectedCallError
+	refusedByGate := errors.As(err, &refusedCall)
+	if refusedByGate && refusedCall.Subscription {
+		return
+	}
+	analytics := metrics.NewRelayAnalytics(dappID, rpcss.listenEndpoint.ChainID, rpcss.listenEndpoint.ApiInterface)
+	outcome.stamp(analytics)
+	if refusedByGate {
+		analytics.RefusedMethod = refusedCall.Method
+	}
+	rpcss.smartRouterEndpointMetrics.SetRelayMetrics(analytics, err)
 }
 
 // newRelayEnd fills what every exit's event shares: the request's identity, its caller's ids, its
@@ -582,6 +613,7 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 	if end.apiInterface == spectypes.APIInterfaceRest && in.err != nil {
 		end.status = chainlib.RESTFailedRelayStatus(in.result, in.err)
 	}
+	end.clientOutcome = customerOutcomeOf(in, end, returned).ofRequest(ctx, in, end)
 	return end
 }
 

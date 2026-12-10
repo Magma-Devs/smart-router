@@ -1744,7 +1744,7 @@ func TestTronServletErrorClassRows(t *testing.T) {
 		// block number is the request's mistake. The hash sentence is also what a node behind the
 		// others answers for a new block's hash, so it is asked of another provider.
 		{"num must be non-positive number.", RouterErrorUserInvalidParams},
-		{"id must be legal block hash.", RouterErrorNodeUnrecognizedError},
+		{"id must be legal block hash.", RouterErrorChainTronBlockHashNotHeld},
 		{"class java.lang.NullPointerException : null", RouterErrorNodeUnrecognizedError},
 		{"class org.tron.core.exception.StoreException : leveldb closed", RouterErrorNodeUnrecognizedError},
 	} {
@@ -1758,6 +1758,51 @@ func TestTronServletErrorClassRows(t *testing.T) {
 	require.False(t, RouterErrorUserParseError.Retryable, "the request's own mistake ends at the first node")
 	require.False(t, RouterErrorUserInvalidParams.Retryable)
 	require.True(t, RouterErrorNodeUnrecognizedError.Retryable, "another provider is asked")
+}
+
+// "id must be legal block hash." is a reply a row recognises on purpose (a node behind the others, or
+// an id no block has), so the row names a verdict of its own, CHAIN_TRON_BLOCK_HASH_NOT_HELD, not
+// NODE_UNRECOGNIZED_ERROR, which only an error no row recognises gets (the class catch-all). It
+// carries every flag NODE_UNRECOGNIZED_ERROR gave the row: the relay reads the same retry, scoring
+// and hold-off from it. Only its name and code differ, and errors.Is tells the two apart.
+func TestTronBlockHashRowHasItsOwnVerdictWithTheFlagsItHad(t *testing.T) {
+	const behind, servletError = "id must be legal block hash.", "class java.lang.NullPointerException : null"
+	for _, message := range []string{behind, "HTTP 200: " + behind} {
+		require.Same(t, RouterErrorChainTronBlockHashNotHeld, ClassifyError(nil, ChainFamilyTron, TransportREST, 200, message), message)
+	}
+	require.Same(t, RouterErrorNodeUnrecognizedError, ClassifyError(nil, ChainFamilyTron, TransportREST, 200, servletError),
+		"a servlet error whose class no row names is an error no row recognises")
+
+	// Every field but the name, the code and the description is the one the row had.
+	had, has := *RouterErrorNodeUnrecognizedError, *RouterErrorChainTronBlockHashNotHeld
+	require.NotEqual(t, had.Code, has.Code)
+	require.NotEqual(t, had.Name, has.Name)
+	has.Code, has.Name, has.Description = had.Code, had.Name, had.Description
+	require.Equal(t, had, has, "the flags NODE_UNRECOGNIZED_ERROR gave the row")
+	// So the relay reads the same flags from either reply: retried without blame, never a rate limit,
+	// never the endpoint's fault, no hold-off. These are the flags a verdict's fields give; a reading
+	// keyed to the verdict itself, as a rulebook class is, may tell the two apart.
+	flagsOf := func(c NodeErrorClassification) [6]bool {
+		return [6]bool{c.IsNonRetryable, c.IsUnsupportedMethod, c.IsRateLimited, c.IsDataScope, c.IsNodeCapability, c.IsNodeAtFault}
+	}
+	read := ClassifyNodeErrorForRetry(ChainFamilyTron, TransportREST, 200, behind)
+	require.Equal(t, flagsOf(ClassifyNodeErrorForRetry(ChainFamilyTron, TransportREST, 200, servletError)), flagsOf(read))
+	require.Equal(t, flagsOf(NodeErrorClassification{IsNodeCapability: true}), flagsOf(read))
+	var hadResult, hasResult RelayResult
+	hadResult.ApplyRouterErrorClassification(RouterErrorNodeUnrecognizedError)
+	hasResult.ApplyRouterErrorClassification(RouterErrorChainTronBlockHashNotHeld)
+	resultFlags := func(r RelayResult) [6]bool {
+		return [6]bool{r.IsNonRetryable, r.IsUnsupportedMethod, r.IsRateLimited, r.IsDataScope, r.IsNodeCapability, r.IsNodeAtFault}
+	}
+	require.Equal(t, resultFlags(hadResult), resultFlags(hasResult), "a sender that holds the verdict sets the same flags")
+	require.False(t, RouterErrorChainTronBlockHashNotHeld.EndpointAtFault())
+
+	// A verdict of its own: registered once, by name and by code, and not NODE_UNRECOGNIZED_ERROR.
+	registered, ok := RouterErrorByName("CHAIN_TRON_BLOCK_HASH_NOT_HELD")
+	require.True(t, ok)
+	require.Same(t, RouterErrorChainTronBlockHashNotHeld, registered)
+	require.Same(t, RouterErrorChainTronBlockHashNotHeld, getRouterError(3380))
+	require.NotErrorIs(t, RouterErrorChainTronBlockHashNotHeld, RouterErrorNodeUnrecognizedError)
 }
 
 // The class is read where java-tron writes it, first. The message after it is the request's text

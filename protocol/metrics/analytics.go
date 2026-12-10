@@ -12,13 +12,102 @@ const (
 	DefaultSubscriptionDeliveryCU uint64 = 10
 )
 
+// RequestOutcome is the outcome a client request is counted under on
+// smartrouter_requests_outcome_total: the class of the reply the client got, from Part I R-D's closed
+// list, the same on every interface (MAG-5250). No other value is allowed: a new one is a rulebook
+// change, and SetRelayMetrics counts nothing under a value outside the list.
+type RequestOutcome string
+
+const (
+	// Caller errors, each its own number outside the success rate and never a failure (Part I R-0.3):
+	// a C2 reply whose reason is invalid, and one whose reason is over_limit.
+	RequestOutcomeCallerError RequestOutcome = "caller_error"
+	RequestOutcomeOverLimit   RequestOutcome = "over_limit"
+	// RequestOutcomeAnswer is the success: a node's answer (C1), a null or empty one and a cache hit
+	// included, and a forwarded not-found reply, which has no outcome of its own (not_found="true").
+	RequestOutcomeAnswer RequestOutcome = "answer"
+	// Failures, by the class of the node reply the client got: C3 other than a not-found row, C4, C5,
+	// C6, and an error no row recognises.
+	RequestOutcomeCannotServe   RequestOutcome = "cannot_serve"
+	RequestOutcomeThrottled     RequestOutcome = "throttled"
+	RequestOutcomeProviderFault RequestOutcome = "provider_fault"
+	RequestOutcomeAccessRefused RequestOutcome = "access_refused"
+	RequestOutcomeUnknown       RequestOutcome = "unknown"
+	// The router's own replies, router:<code>. REQUEST_REFUSED and CLIENT_RATE_LIMITED refuse the
+	// client's own request: they are reported on their own line beside caller_error, outside the
+	// success rate. The others are failures.
+	RequestOutcomeRequestRefused      RequestOutcome = "router:REQUEST_REFUSED"
+	RequestOutcomeClientRateLimited   RequestOutcome = "router:CLIENT_RATE_LIMITED"
+	RequestOutcomeNoProviders         RequestOutcome = "router:NO_PROVIDERS"
+	RequestOutcomeNoProviderAnswer    RequestOutcome = "router:NO_PROVIDER_ANSWER"
+	RequestOutcomeOutcomeUnknown      RequestOutcome = "router:OUTCOME_UNKNOWN"
+	RequestOutcomeRouterFault         RequestOutcome = "router:ROUTER_FAULT"
+	RequestOutcomeProviderUnavailable RequestOutcome = "router:PROVIDER_UNAVAILABLE"
+)
+
+// requestOutcomes is R-D's closed list.
+var requestOutcomes = map[RequestOutcome]bool{
+	RequestOutcomeCallerError: true, RequestOutcomeOverLimit: true, RequestOutcomeAnswer: true,
+	RequestOutcomeCannotServe: true, RequestOutcomeThrottled: true, RequestOutcomeProviderFault: true,
+	RequestOutcomeAccessRefused: true, RequestOutcomeUnknown: true,
+	RequestOutcomeRequestRefused: true, RequestOutcomeClientRateLimited: true, RequestOutcomeNoProviders: true,
+	RequestOutcomeNoProviderAnswer: true, RequestOutcomeOutcomeUnknown: true, RequestOutcomeRouterFault: true,
+	RequestOutcomeProviderUnavailable: true,
+}
+
+// The write_outcome values of smartrouter_requests_outcome_total (Part I R-D, R-L): what the reply
+// told the client about its write, from its Router-Write-Outcome header; none on a read and on a write
+// whose node 2xx body was forwarded without one.
+const (
+	WriteOutcomeAccepted = "accepted"
+	WriteOutcomeRejected = "rejected"
+	WriteOutcomeNotSent  = "not_sent"
+	WriteOutcomeUnknown  = "unknown"
+	WriteOutcomeNone     = "none"
+)
+
+// UnparsedRequestMethod is the method label, on smartrouter_requests_outcome_total, of a request the
+// router refused before it could read its method (a body that is not JSON, an empty batch, a batch
+// over the limit), and of a gRPC call the listener's gate refused for a method the chain spec does
+// not list (RelayMetrics.RefusedMethod).
+const UnparsedRequestMethod = "unparsed"
+
+// DefaultMethodRedacted is the method label, on smartrouter_requests_outcome_total, of an unlisted
+// api a request named by URL (REST, Tendermint URI), withheld as relay_end.method withholds it: the
+// path may carry a credential (Part I R-D).
+const DefaultMethodRedacted = defaultMethodPrefix + "REDACTED"
+
 type RelayMetrics struct {
-	ProjectHash         string
-	Timestamp           time.Time
-	ChainID             string
-	APIType             string
-	Latency             int64
-	Success             bool
+	ProjectHash string
+	Timestamp   time.Time
+	ChainID     string
+	APIType     string
+	Latency     int64
+	// Success is whether the router returned a reply without an error. The usage events and
+	// smartrouter_customer_requests_total read it; smartrouter_requests_outcome_total reads Outcome.
+	Success bool
+	// Outcome and the fields after it are how the request is counted on
+	// smartrouter_requests_outcome_total (Part I R-D, MAG-5250), set by the router once the request
+	// ends. An empty Outcome is not counted there: a request the router did not classify (a
+	// subscribe or unsubscribe, a cross-validated request), which Part I counts elsewhere.
+	Outcome RequestOutcome
+	// NotFound marks an answer that is a forwarded not-found reply.
+	NotFound bool
+	// Write marks a write; WriteOutcome is its Router-Write-Outcome, WriteOutcomeNone when the reply
+	// carries none.
+	Write        bool
+	WriteOutcome string
+	// ClientGone marks a request whose client hung up before the reply.
+	ClientGone bool
+	// MethodWithheld marks an unlisted api the request named by URL: its method label is
+	// DefaultMethodRedacted.
+	MethodWithheld bool
+	// RefusedMethod is, for a request a listener refused before the relay parsed it (ApiMethod
+	// empty), the method it named when the chain spec lists it: a gRPC call the listener's gate
+	// refused. It is the request's method label on smartrouter_requests_outcome_total in place of
+	// UnparsedRequestMethod. ApiMethod stays empty, so the customer families count the request no
+	// more than before.
+	RefusedMethod       string
 	ComputeUnits        uint64
 	Origin              string
 	ApiMethod           string

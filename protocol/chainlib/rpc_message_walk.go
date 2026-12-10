@@ -52,9 +52,10 @@ func (apip *BaseChainParser) walkRPCMessages(msgs []rpcInterfaceMessages.Jsonrpc
 
 		if isBatch {
 			elements = append(elements, BatchElement{
-				Write: apiCont.api.GetCategory().Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS,
-				AddOn: apiCollectionForMessage.CollectionData.AddOn,
-				ID:    msg.ID,
+				Write:        apiCont.api.GetCategory().Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS,
+				AddOn:        apiCollectionForMessage.CollectionData.AddOn,
+				ID:           msg.ID,
+				Subscription: IsSubscriptionDirective(GetParseDirective(apiCont.api, apiCollectionForMessage)),
 			})
 		}
 

@@ -322,6 +322,26 @@ func (rp *ResultsManagerInst) NodeErrors() (ret []common.RelayResult) {
 	return ret
 }
 
+// classifiedNodeError is the node error setValidResponse returns: the reply's error, with the verdict
+// the results manager filed it under (RelayError.RouterError), so the processor reads the reply's
+// class without a second lookup (verdictOfNodeError).
+type classifiedNodeError struct {
+	error
+	verdict *common.RouterError
+}
+
+func (e *classifiedNodeError) Unwrap() error { return e.error }
+
+// verdictOfNodeError is the verdict a node error setValidResponse returned was filed under; nil for
+// any other error.
+func verdictOfNodeError(err error) *common.RouterError {
+	var classified *classifiedNodeError
+	if errors.As(err, &classified) {
+		return classified.verdict
+	}
+	return nil
+}
+
 // returns an error if and only if it was a parsed node error
 func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocolMessage chainlib.ProtocolMessage) (nodeError error) {
 	rp.lock.Lock()
@@ -545,7 +565,7 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 			utils.LogAttr("requestHeaders", reqHeaders),
 		)
 		rp.nodeResponseErrors.AddError(RelayError{Err: err, ProviderInfo: response.RelayResult.ProviderInfo, Response: response, RouterError: nodeClassified, JSONRPCErrorCode: jsonRPCErrorCode, GRPCStatus: grpcStatus})
-		return err
+		return &classifiedNodeError{error: err, verdict: nodeClassified}
 	}
 	rp.successResults = append(rp.successResults, response.RelayResult)
 	return nil
