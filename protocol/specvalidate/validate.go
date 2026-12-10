@@ -128,8 +128,9 @@ func Section(spec spectypes.Spec, served map[string]bool) []Finding {
 	}
 	v.unique("", "2.1/write_rows", section.WriteRows)
 	v.unique("", "2.1/plain_text", section.PlainText)
-	// plain_text matches a read's method exactly, so a malformed entry would leave the read it meant
-	// JSON-only (MAG-5254); whether it names an api the chain declares is plainTextAPIs'.
+	// plain_text matches a read's or a write's method exactly, so a malformed entry would leave the
+	// method it meant JSON-only (MAG-5254, MAG-6260); whether it names an api the chain declares is
+	// plainTextAPIs'.
 	for _, method := range section.PlainText {
 		if !plainTextMethodPattern.MatchString(method) {
 			v.add("", "2.1/plain_text", ReasonRuleViolation, "%q is not a REST method: \"VERB name\", the verb, one space and the api's name, as a row's methods name one", method)
