@@ -95,6 +95,8 @@ func TestRedactSignedBytesRuns_TakesOutWhatTheRegexpDid(t *testing.T) {
 		"65 units from 2 characters and a JSON escape, 67 from its u": base64Run(2) + jsonEscaped("2f") + base64Run(62),
 		"64 units from 1 character and a JSON escape, 67 from its u":  base64Run(1) + jsonEscaped("2B") + base64Run(62),
 		"65 units from 3 characters and a JSON escape, 66 from its u": base64Run(3) + jsonEscaped("3D") + base64Run(61),
+		"64 units from a slash and a JSON escape, 67 from its u":      `\/` + jsonEscaped("2B") + base64Run(62),
+		"64 units from a %2B and a JSON escape, 67 from its u":        "%2B" + jsonEscaped("2f") + base64Run(62),
 	} {
 		t.Run(name, func(t *testing.T) { requireRedactedAsTheRegexp(t, text) })
 	}
