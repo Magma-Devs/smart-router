@@ -1,4 +1,4 @@
-# Per-chain error classification in lava-specs (MAG-4910, revision 17)
+# Per-chain error classification in lava-specs (MAG-4910, revision 18)
 
 Implementation spec. Approval, by Nimrod or Tom: the **contract**, which freezes `schema_version` 1
 so MAG-4898 can start on it: the `errors` section, rows, shapes, classes and reasons, write verdicts
@@ -117,11 +117,13 @@ Invariants the router enforces at run time, for every spec from every source:
   interface's write replies (gRPC: MAG-5128). It switches on a body's write verdicts (§5.2),
   `Router-Write-Outcome` on 2xx bodies (MAG-5232) and the chain's unknown-write alert (R-L). Not
   inherited; migrated rows never set it.
-- `plain_text`: the chain's opt-in to reading its REST reads' 2xx answers as JSON only (Part V §3.1,
-  R-D6; MAG-3971, MAG-5254; Avi, 2026-12-05). Absent, the rule is off: any 2xx body is a read's
-  answer, an HTML page included, since a chain can serve stored documents (Arweave). Declared, an
-  empty list included, a read's 2xx that is not valid JSON is `C5`, except on the methods the list
-  names: each `"VERB name"`, the verb, one space and the api's name as the spec writes it, as a
+- `plain_text`: the chain's opt-in to reading its REST reads' and writes' 2xx answers as JSON only
+  (Part V §3.1, R-D6; MAG-3971, MAG-5254; Avi, 2026-12-05; writes: Avi, 2026-12-06, MAG-6260).
+  Absent, the rule is off: any 2xx body is a read's answer, an HTML page included, since a chain can
+  serve stored documents (Arweave), and any 2xx body but an HTML page is a write's, since some
+  chains' writes answer with no body or with text (Ethereum Beacon, Esplora). Declared, an empty list
+  included, a read's 2xx that is not valid JSON is `C5`, and a write's may have run (R-L: the
+  write no copy served is unknown), except on the methods the list names: each `"VERB name"`, the verb, one space and the api's name as the spec writes it, as a
   row's `methods` names a REST api (§2.2), naming an api the chain or an import declares (the
   validator checks both). A name may hold spaces (CONCORDIUM's `/v0/accBalance/{account address}`)
   or start without a slash (ARWEAVE's POST `transaction`). It doesn't wait on the switch (§7),
@@ -1190,4 +1192,8 @@ chain in (§2.1, §2.5). Its entries: `errors.v1.schema.json` tightens each from
 writes it, which may hold spaces or start without a slash (`^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) \S.*$`). Avi approved this
 contract change on 9 Dec, as the owner of MAG-5254. Revision 17 records Nimrod's 8 Dec decision
 (MAG-6194) in place of the 1 Dec interim: the router image carries no specs, and the spec version is
-chosen where the router is deployed (§5.4, §5.6, §6, §7, §10).
+chosen where the router is deployed (§5.4, §5.6, §6, §7, §10). Revision 18 records Avi's 6 Dec
+decision on MAG-5256 (its decision 2, built by MAG-6260): `plain_text` reads a REST write's 2xx
+too, so on a chain that declares it a write's 2xx that is not valid JSON, an empty or plain-text
+one included, may have run unless the list names the write (§2.1). The schema does not change: an
+entry already names any REST api, a write included.

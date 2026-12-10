@@ -69,8 +69,8 @@ type ErrorsSection struct {
 	WriteRows []string `json:"write_rows,omitempty"`
 	// PlainText names the REST methods whose 2xx plain-text body is an answer (Part V R-D6). A
 	// section that writes the key, an empty list included, opts the chain in to reading every other
-	// REST read's 2xx as JSON only (DeclaresPlainText, MAG-5254); nil is a section that does not
-	// write it.
+	// REST read's and write's 2xx as JSON only (DeclaresPlainText; MAG-5254 for a read, MAG-6260 for
+	// a write); nil is a section that does not write it.
 	PlainText []string `json:"plain_text,omitempty"`
 	// Inherit false inherits no rows; the parents' shapes and plain_text still apply. Nil is true.
 	// Read it through TakesFromParents, which answers for every part.
@@ -158,8 +158,8 @@ func (s *ErrorsSection) Readable() bool {
 }
 
 // DeclaresPlainText reports whether the section writes plain_text, an empty list included: the
-// chain's opt-in to reading a REST read's 2xx as JSON only, except on the methods the list names
-// (rulebook Part V R-D6, MAG-5254). JSON decoding keeps the difference: "plain_text": [] decodes to
+// chain's opt-in to reading a REST read's or write's 2xx as JSON only, except on the methods the
+// list names (rulebook Part V R-D6; MAG-5254, MAG-6260). JSON decoding keeps the difference: "plain_text": [] decodes to
 // an empty list, a missing key or null to nil, and the merge keeps it (MergeErrorsSections). A
 // refused or unreadable section declares nothing.
 func (s *ErrorsSection) DeclaresPlainText() bool {

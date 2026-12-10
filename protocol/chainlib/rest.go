@@ -142,10 +142,11 @@ func (apip *RestChainParser) ParseMsg(urlPath string, data []byte, connectionTyp
 	// Set before newParsedChainMessage below: it keeps restMessage.CheckResponseError as a method
 	// value, which copies restMessage at that point.
 	restMessage.IsWrite = api.Category.Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS
-	// Where the chain declared plain_text and the list does not name this read (MAG-5254), a 2xx
-	// that is not JSON is not the node's answer. A reply to a HEAD has no body by protocol, so a HEAD
-	// read never is. Set before newParsedChainMessage below, for the same reason.
-	if restMessage.IsRead() && connectionType != http.MethodHead {
+	// Where the chain declared plain_text and the list does not name this read or write (MAG-5254 for
+	// a read, MAG-6260 for a write), a 2xx that is not JSON is not the node's answer. A reply to a
+	// HEAD has no body by protocol, so a HEAD read never is. A broadcast the spec does not list as a
+	// write keeps the rows' reading. Set before newParsedChainMessage below, for the same reason.
+	if (restMessage.IsRead() || restMessage.IsWrite) && connectionType != http.MethodHead {
 		restMessage.JSONAnswersOnly = common.ReadsJSONAnswersOnly(apip.chainID(),
 			common.ErrorRowMethod(spectypes.APIInterfaceRest, apiCollection.CollectionData.Type, api.Name))
 	}
