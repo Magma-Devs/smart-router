@@ -129,14 +129,21 @@ func TestWriteBatchSplit_AWritesOwnErrorUnderAnErrorStatusIsItsNodesElement(t *t
 	}
 }
 
-// A write no object of its part's reply names, answered by an error object under id null, gets the
-// router's NODE_REPLY_UNFRAMED element with the verdict the row gives that object (Part I R-O: "A write
-// element rejected for which no copy returned an array element that rejects it ... gets the router's
-// NODE_REPLY_UNFRAMED element"): a node's -32600 under a 200, or its -32602 under a 400, is the node
+// A write no object of its part's reply names, answered under a 2xx by an error object under id null,
+// gets the router's NODE_REPLY_UNFRAMED element with the verdict the row gives that object (Part I
+// R-O: "A write element rejected for which no copy returned an array element that rejects it ... gets
+// the router's NODE_REPLY_UNFRAMED element"): a node's -32600 or -32602 under a 200 is the node
 // refusing the whole part, so rejected, with the reply's status in node_status and the write's own hash
 // in tx_hash. Router-Write-Outcome and Router-Tx-Hash name what each element says, and relay_end files
 // the node's error. Before, each such write got the router's OUTCOME_UNKNOWN object, "may have been
-// broadcast". A part of one write is the exception: it takes its node's one object as the lone write
+// broadcast".
+//
+// The same -32602 under a 400 is not read: "A non-2xx copy is judged by its status alone until the
+// chain's Layer 2 chapter ships, whatever its body says", and every status but a 2xx, 401, 402 and 403
+// "may have run" (Part I R-L, "When R-L applies"). So each write gets the router's OUTCOME_UNKNOWN
+// element, and relay_end is write_unknown. Before round 13, the registry's reading made it rejected.
+//
+// A part of one write is the exception: under a 2xx it takes its node's one object as the lone write
 // does, here the node's object under the write's id with no verdict (Part I R-L, "When R-L applies";
 // TestWriteBatchSplit_APartOfOneWriteTakesItsNodesOneObjectOnlyWhenItTookIt).
 func TestWriteBatchSplit_AWriteNoObjectNamesGetsTheRowsVerdict(t *testing.T) {
@@ -145,47 +152,54 @@ func TestWriteBatchSplit_AWriteNoObjectNamesGetsTheRowsVerdict(t *testing.T) {
 	}
 	shortWriteBudget(t)
 	twoWrites := "[" + sendRawTransactionRequest(`"w1"`, evmRawTx) + "," + chainIDRequest + "," + sendRawTransactionRequest(`"w2"`, evmOtherRawTx) + "]"
+	hashes := map[int]string{0: evmRawTxHash0, 2: evmOtherRawTxHash} // position -> the write's hash
 	for _, reply := range []struct {
+		name      string
 		status    int
 		body      string
-		errorCode string
+		outcome   string // each write's
+		errorCode string // relay_end's; "" for any
 	}{
-		{http.StatusOK, `{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request"}}`, "USER_INVALID_REQUEST"},
-		{http.StatusBadRequest, `{"jsonrpc":"2.0","id":null,"error":{"code":-32602,"message":"invalid params"}}`, "USER_INVALID_PARAMS"},
+		{"-32600 under a 200", http.StatusOK, `{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request"}}`, writeOutcomeRejected, "USER_INVALID_REQUEST"},
+		{"-32602 under a 200", http.StatusOK, `{"jsonrpc":"2.0","id":null,"error":{"code":-32602,"message":"invalid params"}}`, writeOutcomeRejected, "USER_INVALID_PARAMS"},
+		{"-32602 under a 400", http.StatusBadRequest, `{"jsonrpc":"2.0","id":null,"error":{"code":-32602,"message":"invalid params"}}`, writeOutcomeUnknown, ""},
 	} {
-		for _, tc := range []struct {
-			name, body        string
-			writes            map[int]string // position -> the write's hash
-			outcome, txHashes string
-		}{
-			{"two writes", twoWrites, map[int]string{0: evmRawTxHash0, 2: evmOtherRawTxHash}, "rejected, -, rejected", evmRawTxHash0 + ", -, " + evmOtherRawTxHash},
-		} {
-			t.Run(http.StatusText(reply.status)+", "+tc.name, func(t *testing.T) {
-				relayEnds := captureRelayEnds(t)
-				read := startFailedReplyRouter(t, writeIface("jsonrpc batch", "ETH1", "jsonrpc", http.MethodPost, "/", tc.body),
-					writeVerdictUpstream(t, reply.status, reply.body), writeVerdictUpstream(t, reply.status, reply.body))()
-				require.Equal(t, http.StatusOK, read.status, read.body)
-				objects := batchReplyObjects(t, read)
-				require.JSONEq(t, `{"jsonrpc":"2.0","id":"r","result":`+recordedAnswer("eth_chainId")+`}`, string(objects[1]), "the read keeps its answer")
-				for position, hash := range tc.writes {
-					var write routerWriteReply
-					require.NoError(t, json.Unmarshal(objects[position], &write), string(objects[position]))
-					require.JSONEq(t, `"w`+string(rune('1'+position/2))+`"`, string(write.ID))
-					require.Equal(t, chainlib.RouterReplyNodeReplyUnframed.Code, write.Error.Code, string(objects[position]))
-					require.Equal(t, chainlib.RouterReplyNodeReplyUnframed.Name, write.Error.Data["router_error"])
-					require.Equal(t, writeOutcomeRejected, write.Error.Data["write_outcome"])
+		t.Run(reply.name+", two writes", func(t *testing.T) {
+			relayEnds := captureRelayEnds(t)
+			read := startFailedReplyRouter(t, writeIface("jsonrpc batch", "ETH1", "jsonrpc", http.MethodPost, "/", twoWrites),
+				writeVerdictUpstream(t, reply.status, reply.body), writeVerdictUpstream(t, reply.status, reply.body))()
+			require.Equal(t, http.StatusOK, read.status, read.body)
+			objects := batchReplyObjects(t, read)
+			require.JSONEq(t, `{"jsonrpc":"2.0","id":"r","result":`+recordedAnswer("eth_chainId")+`}`, string(objects[1]), "the read keeps its answer")
+			code := chainlib.RouterReplyNodeReplyUnframed
+			if reply.outcome == writeOutcomeUnknown {
+				code = chainlib.RouterReplyOutcomeUnknown
+			}
+			for position, hash := range hashes {
+				var write routerWriteReply
+				require.NoError(t, json.Unmarshal(objects[position], &write), string(objects[position]))
+				require.JSONEq(t, `"w`+string(rune('1'+position/2))+`"`, string(write.ID))
+				require.Equal(t, code.Code, write.Error.Code, string(objects[position]))
+				require.Equal(t, code.Name, write.Error.Data["router_error"])
+				require.Equal(t, reply.outcome, write.Error.Data["write_outcome"])
+				if reply.outcome == writeOutcomeRejected {
 					require.Equal(t, strconv.Itoa(reply.status), write.Error.Data["node_status"])
-					require.Equal(t, hash, write.Error.Data["tx_hash"], "the write's own hash")
-					require.Equal(t, read.guid, write.Error.Data["guid"])
 				}
-				require.Equal(t, tc.outcome, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
-				require.Equal(t, tc.txHashes, read.header.Get(common.TX_HASH_HEADER_NAME))
-				lines := relayEnds()
-				require.Len(t, lines, 1)
-				require.Equal(t, relayOutcomeNodeError, gjson.Get(lines[0], "outcome").String(), lines[0])
-				require.Equal(t, reply.errorCode, gjson.Get(lines[0], "error_code").String(), lines[0])
-			})
-		}
+				require.Equal(t, hash, write.Error.Data["tx_hash"], "the write's own hash")
+				require.Equal(t, read.guid, write.Error.Data["guid"])
+			}
+			require.Equal(t, reply.outcome+", -, "+reply.outcome, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+			require.Equal(t, evmRawTxHash0+", -, "+evmOtherRawTxHash, read.header.Get(common.TX_HASH_HEADER_NAME))
+			lines := relayEnds()
+			require.Len(t, lines, 1)
+			if reply.outcome == writeOutcomeUnknown {
+				require.Equal(t, relayOutcomeWriteUnknown, gjson.Get(lines[0], "outcome").String(), lines[0])
+				require.NotEmpty(t, gjson.Get(lines[0], "error_code").String(), lines[0])
+				return
+			}
+			require.Equal(t, relayOutcomeNodeError, gjson.Get(lines[0], "outcome").String(), lines[0])
+			require.Equal(t, reply.errorCode, gjson.Get(lines[0], "error_code").String(), lines[0])
+		})
 	}
 }
 
@@ -377,29 +391,39 @@ func TestWriteBatchSplit_AnUnnamedErrorThatMayHaveRunLeavesEachWriteUnknown(t *t
 // A part of one write goes alone, as a one-element batch. The one object its node answers with under id
 // null or with no id (one object, not an array) follows the single-write rules: "A copy's non-array
 // reply follows the single-write rules: it gives every write element that copy's verdict" (Part I R-O).
-// So the write gets what the same reply gets when the write is sent alone, row for row, and each row
-// asserts the lone write's Router-Write-Outcome and relay_end beside the split's:
+// Every copy here answers the same.
+//
+// Under a 2xx the write gets what the same reply gets when the write is sent alone, row for row, and
+// each such row asserts the lone write's Router-Write-Outcome and relay_end beside the split's:
 //
 //   - the part stated it accepted ("already known"), or forwarded the node's reply without a verdict,
 //     as main forwards a node's 2xx body on a chain whose write rows have not shipped (Part I R-L,
 //     "When R-L applies": "the 2xx body is forwarded, with no Lava-Write-Outcome"; a nonce too low, an
-//     "insufficient funds", a -32600 or -32602 under null, the same error under a 500): the node's
-//     object, under the write's id, with the part's verdict or none ("-");
-//   - the part stated it rejected, a day-one refusal that reads no body (a JSON-RPC error under a 403):
-//     the router's NODE_REPLY_UNFRAMED element, "A write element rejected for which no copy returned an
-//     array element that rejects it (only non-array replies ...)" (R-O);
+//     "insufficient funds", a -32600 under null): the node's object, under the write's id, with the
+//     part's verdict or none ("-");
 //   - unknown: the router's unknown element (R-O: "a write element whose outcome is unknown: it gets
-//     the router's unknown element"). Under a 2xx a result under null and any object with no id
-//     member name no id the router assigned (Part I §1, C5), so the sender fails that copy as unpaired
-//     and the write may have run, as a lone write's does.
+//     the router's unknown element"). A result under null and any object with no id member name no id
+//     the router assigned (Part I §1, C5), so the sender fails that copy as unpaired and the write may
+//     have run, as a lone write's does.
 //
-// No chain's write rows have shipped: on one that has, the part states rejected for a rejection row,
-// and the write gets NODE_REPLY_UNFRAMED by the same rule. A node's array is read per element instead
-// (TestWriteBatchSplit_AWritePartsArrayIsReadPerElement).
+// Under any other status the object is not read: "A non-2xx copy is judged by its status alone until
+// the chain's Layer 2 chapter ships, whatever its body says" (R-L). A 403 refuses the write, so it gets
+// the router's NODE_REPLY_UNFRAMED element, "A write element rejected for which no copy returned an
+// array element that rejects it (only non-array replies ...)" (R-O), relay_end node_error. A 400 or a
+// 500 "may have run (everything else: every other non-2xx status, every 5xx included ...)", so it gets
+// OUTCOME_UNKNOWN, relay_end write_unknown. Main's lone write reads such a body by the registry and
+// forwards it (a deviation from R-L, left to a follow-up on the write path), so these rows assert R-L's
+// verdict, not the lone write's.
 //
-// Before, a refusal the registry flags ("insufficient funds", -32600, -32602) got NODE_REPLY_UNFRAMED
-// and rejected, and a nonce too low OUTCOME_UNKNOWN, where the lone write forwards the node's reply
-// with no verdict.
+// No chain's write rows have shipped: on one that has, the part states rejected for a rejection row
+// under a 2xx, and the write gets NODE_REPLY_UNFRAMED. A node's array is read per element instead
+// (TestWriteBatchSplit_AWritePartsArrayIsReadPerElement). A copy that disagrees is
+// TestWriteBatchSplit_APartOfOneWritesErrorObjectIsForwardedOnlyWhenNoOtherCopyMayHaveRun's.
+//
+// Before round 12, a refusal the registry flags ("insufficient funds", -32600, -32602) got
+// NODE_REPLY_UNFRAMED and rejected, and a nonce too low OUTCOME_UNKNOWN, where the lone write forwards
+// the node's 2xx reply with no verdict. Round 12 also forwarded the node's object under a 400 or a 500
+// with no verdict, as the lone write does, where R-L reads such a copy by its status alone.
 func TestWriteBatchSplit_APartOfOneWriteTakesItsNodesOneObjectOnlyWhenItTookIt(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
@@ -422,7 +446,8 @@ func TestWriteBatchSplit_APartOfOneWriteTakesItsNodesOneObjectOnlyWhenItTookIt(t
 		// router's element for outcome.
 		want    string
 		outcome string
-		// lone is Router-Write-Outcome for the same reply to the write sent alone, "" for none.
+		// lone is Router-Write-Outcome for the same reply to the write sent alone, "" for none; read
+		// under a 2xx only.
 		lone         string
 		relayOutcome string
 	}{
@@ -431,24 +456,34 @@ func TestWriteBatchSplit_APartOfOneWriteTakesItsNodesOneObjectOnlyWhenItTookIt(t
 		{"already known under null", http.StatusOK, underNull(alreadyKnown), underW(alreadyKnown), "", writeOutcomeAccepted, relayOutcomeNodeError},
 		{"already known with no id", http.StatusOK, noID(alreadyKnown), "", writeOutcomeUnknown, writeOutcomeUnknown, relayOutcomeWriteUnknown},
 		{"insufficient funds under null", http.StatusOK, underNull(insufficientFunds), underW(insufficientFunds), "", "", relayOutcomeNodeError},
-		{"insufficient funds under null, HTTP 500", http.StatusInternalServerError, underNull(insufficientFunds), underW(insufficientFunds), "", "", relayOutcomeNoAnswer},
 		{"insufficient funds with no id", http.StatusOK, noID(insufficientFunds), "", writeOutcomeUnknown, writeOutcomeUnknown, relayOutcomeWriteUnknown},
 		{"a -32600 under null", http.StatusOK, underNull(invalidRequest), underW(invalidRequest), "", "", relayOutcomeNodeError},
 		{"a -32600 with no id", http.StatusOK, noID(invalidRequest), "", writeOutcomeUnknown, writeOutcomeUnknown, relayOutcomeWriteUnknown},
-		{"a -32602 under null, HTTP 400", http.StatusBadRequest, underNull(invalidParams), underW(invalidParams), "", "", relayOutcomeNodeError},
-		{"a JSON-RPC error under a 403", http.StatusForbidden, underNull(`"error":{"code":-32000,"message":"forbidden"}`), "", writeOutcomeRejected, writeOutcomeRejected, relayOutcomeNodeError},
+		{"a -32602 under null", http.StatusOK, underNull(invalidParams), underW(invalidParams), "", "", relayOutcomeNodeError},
 		{"a nonce too low under null", http.StatusOK, underNull(nonceTooLow), underW(nonceTooLow), "", "", relayOutcomeNodeError},
+		{"already known under null, HTTP 400", http.StatusBadRequest, underNull(alreadyKnown), "", writeOutcomeUnknown, "", relayOutcomeWriteUnknown},
+		{"insufficient funds under null, HTTP 500", http.StatusInternalServerError, underNull(insufficientFunds), "", writeOutcomeUnknown, "", relayOutcomeWriteUnknown},
+		{"a -32602 under null, HTTP 400", http.StatusBadRequest, underNull(invalidParams), "", writeOutcomeUnknown, "", relayOutcomeWriteUnknown},
+		{"a nonce too low under null, HTTP 400", http.StatusBadRequest, underNull(nonceTooLow), "", writeOutcomeUnknown, "", relayOutcomeWriteUnknown},
+		{"a JSON-RPC error under a 403", http.StatusForbidden, underNull(`"error":{"code":-32000,"message":"forbidden"}`), "", writeOutcomeRejected, "", relayOutcomeNodeError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			relayEnds := captureRelayEnds(t)
-			lone := startFailedReplyRouter(t, writeIface("jsonrpc", "ETH1", "jsonrpc", http.MethodPost, "/", sendRawTransactionRequest(`"w"`, evmRawTx)),
-				writeVerdictUpstream(t, tc.status, tc.node), writeVerdictUpstream(t, tc.status, tc.node))()
-			require.Equal(t, tc.lone, lone.header.Get(common.WRITE_OUTCOME_HEADER_NAME), "the same reply to a lone write: %s", lone.body)
-			loneLines := relayEnds()
-			require.Len(t, loneLines, 1)
-			loneEvent := gjson.Parse(loneLines[0])
+			under2xx := tc.status >= http.StatusOK && tc.status < http.StatusMultipleChoices
+			var lone failedReplyClientRead
+			var loneEvent gjson.Result
+			var loneLine string
+			if under2xx {
+				relayEnds := captureRelayEnds(t)
+				lone = startFailedReplyRouter(t, writeIface("jsonrpc", "ETH1", "jsonrpc", http.MethodPost, "/", sendRawTransactionRequest(`"w"`, evmRawTx)),
+					writeVerdictUpstream(t, tc.status, tc.node), writeVerdictUpstream(t, tc.status, tc.node))()
+				require.Equal(t, tc.lone, lone.header.Get(common.WRITE_OUTCOME_HEADER_NAME), "the same reply to a lone write: %s", lone.body)
+				loneLines := relayEnds()
+				require.Len(t, loneLines, 1)
+				loneLine = loneLines[0]
+				loneEvent = gjson.Parse(loneLine)
+			}
 
-			relayEnds = captureRelayEnds(t)
+			relayEnds := captureRelayEnds(t)
 			body := "[" + chainIDRequest + "," + sendRawTransactionRequest(`"w"`, evmRawTx) + "]"
 			read := startFailedReplyRouter(t, writeIface("jsonrpc batch", "ETH1", "jsonrpc", http.MethodPost, "/", body),
 				writeVerdictUpstream(t, tc.status, tc.node), writeVerdictUpstream(t, tc.status, tc.node))()
@@ -475,6 +510,21 @@ func TestWriteBatchSplit_APartOfOneWriteTakesItsNodesOneObjectOnlyWhenItTookIt(t
 					require.Equal(t, strconv.Itoa(tc.status), write.Error.Data["node_status"])
 				}
 			}
+			lines := relayEnds()
+			require.Len(t, lines, 1)
+			event := gjson.Parse(lines[0])
+			require.Equal(t, tc.relayOutcome, event.Get("outcome").String(), lines[0])
+			if tc.relayOutcome == relayOutcomeWriteUnknown {
+				require.True(t, strings.HasPrefix(event.Get("error").String(), "transaction status unclear: "), lines[0])
+				require.False(t, event.Get("has_reply").Bool(), lines[0])
+				require.NotEmpty(t, event.Get("error_code").String(), lines[0])
+			}
+			if !under2xx {
+				// R-L's verdict by the copy's status, in the write's place.
+				require.Equal(t, "-, "+tc.outcome, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME), "the write's verdict by its status")
+				require.Equal(t, "-, "+evmRawTxHash0, read.header.Get(common.TX_HASH_HEADER_NAME), "the write's own hash")
+				return
+			}
 			// The write's place in each list is the lone write's value, "-" for none; a list of "-" alone
 			// is left out.
 			listOf := func(lone string) string {
@@ -485,21 +535,13 @@ func TestWriteBatchSplit_APartOfOneWriteTakesItsNodesOneObjectOnlyWhenItTookIt(t
 			}
 			require.Equal(t, listOf(tc.lone), read.header.Get(common.WRITE_OUTCOME_HEADER_NAME), "the lone write's outcome, in the write's place")
 			require.Equal(t, listOf(lone.header.Get(common.TX_HASH_HEADER_NAME)), read.header.Get(common.TX_HASH_HEADER_NAME), "the lone write's hash, in the write's place")
-			lines := relayEnds()
-			require.Len(t, lines, 1)
-			event := gjson.Parse(lines[0])
-			require.Equal(t, tc.relayOutcome, event.Get("outcome").String(), lines[0])
-			require.Equal(t, loneEvent.Get("outcome").String(), event.Get("outcome").String(), "the lone write's relay_end: %s", loneLines[0])
+			require.Equal(t, loneEvent.Get("outcome").String(), event.Get("outcome").String(), "the lone write's relay_end: %s", loneLine)
 			if tc.relayOutcome == relayOutcomeWriteUnknown {
 				// A lone write_unknown names no code for these attempts (relayEndWriteUnknownCode); the
 				// split names the attempt whose copy may have run, here C5's (splitWriteUnknownCode).
 				require.Equal(t, common.RouterErrorNodeServerError.Name, event.Get("error_code").String(), lines[0])
 			} else {
-				require.Equal(t, loneEvent.Get("error_code").String(), event.Get("error_code").String(), "the lone write's relay_end: %s", loneLines[0])
-			}
-			if tc.relayOutcome == relayOutcomeWriteUnknown {
-				require.True(t, strings.HasPrefix(event.Get("error").String(), "transaction status unclear: "), lines[0])
-				require.False(t, event.Get("has_reply").Bool(), lines[0])
+				require.Equal(t, loneEvent.Get("error_code").String(), event.Get("error_code").String(), "the lone write's relay_end: %s", loneLine)
 			}
 		})
 	}
@@ -628,45 +670,102 @@ func TestWriteBatchSplit_AWritePartsArrayIsReadPerElement(t *testing.T) {
 // Before, that element named the write whatever the other copies said, so beside a 503 the client got
 // the node's refusal, no outcome, and relay_end node_error, for a write another node may have run.
 func TestWriteBatchSplit_APartOfOneWritesNullIDRefusalIsForwardedOnlyWhenNoOtherCopyMayHaveRun(t *testing.T) {
-	if !rand.Initialized() {
-		rand.InitRandomSeed()
-	}
-	shortWriteBudget(t)
 	invalidRequest := `{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request"}}`
 	parseError := `{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}}`
 	alreadyKnown := `{"jsonrpc":"2.0","id":{id},"error":{"code":-32000,"message":"already known"}}`
 	ownResult := `{"jsonrpc":"2.0","id":{id},"result":"` + evmRawTxHash0 + `"}`
-	const later = 200 * time.Millisecond
-	type answer struct {
-		status int
-		body   string
-		hangs  bool
+	refusal := writeCopyAnswer{status: http.StatusOK, body: "[" + invalidRequest + "]"}
+	requireWriteCopiesRead(t, []writeCopiesCase{
+		{"A -32600, B 503", refusal, writeCopyAnswer{status: http.StatusServiceUnavailable, body: "no healthy upstream"}, "", "-, unknown", relayOutcomeWriteUnknown, common.RouterErrorNodeServiceUnavailable.Name, true},
+		{"A -32700, B 503", writeCopyAnswer{status: http.StatusOK, body: "[" + parseError + "]"}, writeCopyAnswer{status: http.StatusServiceUnavailable, body: "no healthy upstream"}, "", "-, unknown", relayOutcomeWriteUnknown, common.RouterErrorNodeServiceUnavailable.Name, true},
+		{"A -32600, B timeout", refusal, writeCopyAnswer{hangs: true}, "", "-, unknown", relayOutcomeWriteUnknown, common.RouterErrorContextDeadline.Name, false},
+		{"A -32600, B already known", refusal, writeCopyAnswer{status: http.StatusOK, body: "[" + alreadyKnown + "]"}, `{"jsonrpc":"2.0","id":"w","error":{"code":-32000,"message":"already known"}}`, "-, accepted", relayOutcomeNodeError, "CHAIN_TX_ALREADY_KNOWN", true},
+		{"A -32600, B its result", refusal, writeCopyAnswer{status: http.StatusOK, body: "[" + ownResult + "]"}, `{"jsonrpc":"2.0","id":"w","result":"` + evmRawTxHash0 + `"}`, "-, accepted", relayOutcomeOK, "", true},
+		{"A -32600, B 403", refusal, writeCopyAnswer{status: http.StatusForbidden, body: "forbidden"}, invalidRequest, "", relayOutcomeNodeError, common.RouterErrorUserInvalidRequest.Name, true},
+		{"A -32600, B -32600", refusal, refusal, invalidRequest, "", relayOutcomeNodeError, common.RouterErrorUserInvalidRequest.Name, false},
+	})
+}
+
+// A part of one write whose copy A answers 200 with one JSON-RPC error object under id null, which its
+// part forwards with no verdict as main's lone write does ("insufficient funds", a nonce too low; Part
+// I R-L, "When R-L applies": "the 2xx body is forwarded, with no Lava-Write-Outcome"), takes that object
+// only when no other copy took the write or may have run. R-O, on a chain whose write rows have not
+// shipped: "an element with an error is forwarded only when every other copy has come back without a
+// result element and none may have run; otherwise the slot follows the single-write rule". R-L leaves
+// the case to R&D ("When another copy of the same write may have run, what main does is for R&D to
+// confirm"), and R&D's call is may have run: "unknown - no copy took it, and at least one copy may have
+// run - including a rejection beside such a copy". So:
+//
+//   - B may have run (a 503, a 500, no answer in time, a 2xx not in the protocol's shape (a result
+//     under null, C5), or a 400, read by its status alone: "A non-2xx copy is judged by its status
+//     alone ..., whatever its body says"): the router's OUTCOME_UNKNOWN
+//     element, "-, unknown", relay_end write_unknown with error_code naming B's attempt, not A's error
+//     (B's 400 attempt reads "insufficient funds" by the registry, as A's does);
+//   - B took it (its result under the write's own id): B's element, accepted;
+//   - B refused it (a 403): A's object, under the write's id, with no Router-Write-Outcome.
+//
+// Each row whose copies answer differently runs with A back first and with B back first.
+//
+// Before, A's object went under the write's id whatever B said, so beside a 503 the client got the
+// node's "insufficient funds", no outcome, and relay_end node_error, for a write another node may have
+// run. Main's lone write still forwards a 2xx reply beside a copy that may have run (MAG-5232 test 10).
+func TestWriteBatchSplit_APartOfOneWritesErrorObjectIsForwardedOnlyWhenNoOtherCopyMayHaveRun(t *testing.T) {
+	insufficientFunds := `{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"insufficient funds for gas * price + value"}}`
+	nonceTooLow := `{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"nonce too low"}}`
+	ownResult := `{"jsonrpc":"2.0","id":{id},"result":"` + evmRawTxHash0 + `"}`
+	underW := func(object string) string { return strings.Replace(object, `"id":null`, `"id":"w"`, 1) }
+	funds := writeCopyAnswer{status: http.StatusOK, body: insufficientFunds}
+	unavailable := writeCopyAnswer{status: http.StatusServiceUnavailable, body: "no healthy upstream"}
+	requireWriteCopiesRead(t, []writeCopiesCase{
+		{"A insufficient funds, B 503", funds, unavailable, "", "-, unknown", relayOutcomeWriteUnknown, common.RouterErrorNodeServiceUnavailable.Name, true},
+		{"A nonce too low, B 503", writeCopyAnswer{status: http.StatusOK, body: nonceTooLow}, unavailable, "", "-, unknown", relayOutcomeWriteUnknown, common.RouterErrorNodeServiceUnavailable.Name, true},
+		{"A insufficient funds, B 500", funds, writeCopyAnswer{status: http.StatusInternalServerError, body: "internal server error"}, "", "-, unknown", relayOutcomeWriteUnknown, common.RouterErrorNodeInternalError.Name, true},
+		{"A insufficient funds, B timeout", funds, writeCopyAnswer{hangs: true}, "", "-, unknown", relayOutcomeWriteUnknown, common.RouterErrorContextDeadline.Name, false},
+		{"A insufficient funds, B 400 insufficient funds", funds, writeCopyAnswer{status: http.StatusBadRequest, body: insufficientFunds}, "", "-, unknown", relayOutcomeWriteUnknown, "CHAIN_INSUFFICIENT_FUNDS", true},
+		{"A insufficient funds, B a result under null", funds, writeCopyAnswer{status: http.StatusOK, body: `{"jsonrpc":"2.0","id":null,"result":"` + evmRawTxHash0 + `"}`}, "", "-, unknown", relayOutcomeWriteUnknown, common.RouterErrorNodeServerError.Name, true},
+		{"A insufficient funds, B its result", funds, writeCopyAnswer{status: http.StatusOK, body: "[" + ownResult + "]"}, `{"jsonrpc":"2.0","id":"w","result":"` + evmRawTxHash0 + `"}`, "-, accepted", relayOutcomeOK, "", true},
+		{"A insufficient funds, B 403", funds, writeCopyAnswer{status: http.StatusForbidden, body: "forbidden"}, underW(insufficientFunds), "", relayOutcomeNodeError, "CHAIN_INSUFFICIENT_FUNDS", true},
+		{"A insufficient funds, B insufficient funds", funds, funds, underW(insufficientFunds), "", relayOutcomeNodeError, "CHAIN_INSUFFICIENT_FUNDS", false},
+	})
+}
+
+// writeCopyAnswer is how one upstream answers a split batch's write part: status and body, or never
+// (hangs). A body's "{id}" is the router's id for the write.
+type writeCopyAnswer struct {
+	status int
+	body   string
+	hangs  bool
+}
+
+// writeCopiesCase is a part of one write, [eth_chainId, eth_sendRawTransaction "w"], whose two copies
+// answer a and b: the write's element the client gets (want; "" for the router's OUTCOME_UNKNOWN
+// element), Router-Write-Outcome, and relay_end's outcome and error_code ("" for any).
+type writeCopiesCase struct {
+	name                    string
+	a, b                    writeCopyAnswer
+	want                    string
+	header                  string
+	relayOutcome, errorCode string
+	bothOrders              bool
+}
+
+// requireWriteCopiesRead runs each case three times with A back first and, for a case whose copies
+// answer differently, with B back first, the other copy held back 200 ms; a copy that never answers can
+// only come back second.
+func requireWriteCopiesRead(t *testing.T, cases []writeCopiesCase) {
+	t.Helper()
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
 	}
-	upstream := func(a answer, delay time.Duration) string {
+	shortWriteBudget(t)
+	const later = 200 * time.Millisecond
+	upstream := func(a writeCopyAnswer, delay time.Duration) string {
 		if a.hangs {
 			return hangingWriteUpstream(t)
 		}
 		return writeVerdictUpstreamAfter(t, a.status, a.body, delay)
 	}
-	refusal := answer{status: http.StatusOK, body: "[" + invalidRequest + "]"}
-	for _, tc := range []struct {
-		name string
-		a, b answer
-		// want is the node's element the client gets for the write; "" for the router's
-		// OUTCOME_UNKNOWN element.
-		want                    string
-		header                  string // Router-Write-Outcome
-		relayOutcome, errorCode string
-		bothOrders              bool
-	}{
-		{"A -32600, B 503", refusal, answer{status: http.StatusServiceUnavailable, body: "no healthy upstream"}, "", "-, unknown", relayOutcomeWriteUnknown, common.RouterErrorNodeServiceUnavailable.Name, true},
-		{"A -32700, B 503", answer{status: http.StatusOK, body: "[" + parseError + "]"}, answer{status: http.StatusServiceUnavailable, body: "no healthy upstream"}, "", "-, unknown", relayOutcomeWriteUnknown, common.RouterErrorNodeServiceUnavailable.Name, true},
-		{"A -32600, B timeout", refusal, answer{hangs: true}, "", "-, unknown", relayOutcomeWriteUnknown, common.RouterErrorContextDeadline.Name, false},
-		{"A -32600, B already known", refusal, answer{status: http.StatusOK, body: "[" + alreadyKnown + "]"}, `{"jsonrpc":"2.0","id":"w","error":{"code":-32000,"message":"already known"}}`, "-, accepted", relayOutcomeNodeError, "CHAIN_TX_ALREADY_KNOWN", true},
-		{"A -32600, B its result", refusal, answer{status: http.StatusOK, body: "[" + ownResult + "]"}, `{"jsonrpc":"2.0","id":"w","result":"` + evmRawTxHash0 + `"}`, "-, accepted", relayOutcomeOK, "", true},
-		{"A -32600, B 403", refusal, answer{status: http.StatusForbidden, body: "forbidden"}, invalidRequest, "", relayOutcomeNodeError, common.RouterErrorUserInvalidRequest.Name, true},
-		{"A -32600, B -32600", refusal, refusal, invalidRequest, "", relayOutcomeNodeError, common.RouterErrorUserInvalidRequest.Name, false},
-	} {
+	for _, tc := range cases {
 		orders := []string{"A back first"}
 		if tc.bothOrders {
 			orders = append(orders, "B back first")

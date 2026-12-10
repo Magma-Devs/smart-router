@@ -78,6 +78,10 @@ type writeBatchSplit struct {
 	// router's rejected element (NODE_REPLY_UNFRAMED): a node refused it, so the request did not end ok
 	// (splitRelayEnd).
 	rejectedWrite bool
+	// heldBackWriteError is set by fillPartObjects when a part of one write's node error under a 2xx
+	// was not forwarded because another copy of the write took it or may have run (Part I R-O's element
+	// rule, forwardableWriteError): that copy is not why the write is unknown (splitWriteUnknownCode).
+	heldBackWriteError bool
 }
 
 // holdsAWriteAndARead reports whether protocolMessage is a JSON-RPC or Tendermint RPC batch that holds
@@ -394,33 +398,45 @@ func (rpcss *RPCSmartRouterServer) fillPartObjects(ctx context.Context, objects 
 			continue
 		}
 		statedOutcome := statedValue(stated.outcomes, position)
-		var verdict string
+		// Only a 2xx reply in the protocol's shape is read by its body. A non-2xx copy "is judged by its
+		// status alone until the chain's Layer 2 chapter ships, whatever its body says" (Part I R-L,
+		// "When R-L applies"), so its object is never the write's element here: the write gets the
+		// router's element for its outcome across every copy (unansweredWriteVerdict).
+		under2xx := status >= http.StatusOK && status < http.StatusMultipleChoices
 		switch {
-		case nullIDRefusal:
-			// Part I R-O, on a chain whose write rows have not shipped: "an element with an error is
-			// forwarded only when every other copy has come back without a result element and none may
-			// have run; otherwise the slot follows the single-write rule. Its place in
-			// Lava-Write-Outcome reads -". Read across every copy, the §1 element's own copy refusing
-			// it, the write is rejected only when no copy took it or may have run: the node's element
-			// then goes untouched, id null included, with the part's verdict, none ("-"). Otherwise
-			// the write gets the router's element for its outcome (unknown).
-			verdict = rpcss.unansweredWriteVerdict(statedOutcome, i, copiesOf)
-			if verdict == writeOutcomeRejected {
-				objects[position] = unnamed
-				continue
-			}
-		case statedOutcome == writeOutcomeAccepted || statedOutcome == "":
+		case !under2xx || unnamed == nil:
+		case statedOutcome == writeOutcomeAccepted:
+			// The one object of a part of one write took it ("already known"): that copy's answer,
+			// under the write's id (loneWriteAnswer). An accepted copy wins (R-O: "accepted if any copy
+			// took it").
 			if answer := loneWriteAnswer(elements, unnamed); answer != nil {
-				// The one object of a part of one write, which its part stated accepted or forwarded
-				// with no verdict, as the lone write does: that copy's answer, under the write's id
-				// (loneWriteAnswer).
 				objects[position] = answer
 				continue
 			}
-			verdict = rpcss.unansweredWriteVerdict(statedOutcome, i, copiesOf)
-		default:
-			verdict = rpcss.unansweredWriteVerdict(statedOutcome, i, copiesOf)
+		case nullIDRefusal || statedOutcome == "":
+			// Part I §1's null-id refusal, or one error object its part forwarded with no verdict, as
+			// main forwards a node's 2xx body on a chain whose write rows have not shipped (R-L, "When
+			// R-L applies"). R-O, on such a chain: "an element with an error is forwarded only when
+			// every other copy has come back without a result element and none may have run;
+			// otherwise the slot follows the single-write rule. Its place in Lava-Write-Outcome reads
+			// -". So the node's object goes, with no verdict ("-"), only when no copy took the write
+			// or may have run (forwardableWriteError); §1's element untouched, id null included, and
+			// any other under the write's id (loneWriteAnswer). Otherwise the write gets the router's
+			// element for its outcome, unknown.
+			if forwardableWriteError(i, copiesOf()) {
+				answer := unnamed
+				if !nullIDRefusal {
+					answer = loneWriteAnswer(elements, unnamed)
+				}
+				if answer != nil {
+					objects[position] = answer
+					continue
+				}
+			} else {
+				split.heldBackWriteError = true
+			}
 		}
+		verdict := rpcss.unansweredWriteVerdict(statedOutcome, i, copiesOf)
 		objects[position] = rpcss.partFallbackObject(ctx, elements[i], outcome, true, verdict, hash)
 		if hash != "" {
 			stated.hashes[position] = hash
@@ -575,14 +591,20 @@ func (rpcss *RPCSmartRouterServer) writePartCopies(outcome partOutcome, elements
 //     well-formed element matched by id keeps its own verdict; an element missing from it, or present
 //     with an id the router did not send, is may have run for that copy" (Part I R-O), whatever an
 //     object in it under null, no id or another id says;
-//   - one object (not an array): "A copy's non-array reply follows the single-write rules: it gives
-//     every write element that copy's verdict" (R-O), oneObjectWriteVerdict.
+//   - any other status but a 2xx may have run, whatever its body says: "A non-2xx copy is judged by
+//     its status alone until the chain's Layer 2 chapter ships, whatever its body says", "may have
+//     run (everything else: every other non-2xx status, every 5xx included ...)" (Part I R-L, "When
+//     R-L applies"). A 429 included (ticket 5232's ruling: a gateway may throttle after forwarding);
+//   - one object (not an array) under a 2xx: "A copy's non-array reply follows the single-write rules:
+//     it gives every write element that copy's verdict" (R-O), oneObjectWriteVerdict.
 func (rpcss *RPCSmartRouterServer) copyWriteVerdict(copied writeCopy, write int) string {
 	switch {
 	case copied.verdict != "":
 		return copied.verdict
 	case copied.nullIDRefusal:
 		return writeOutcomeRejected
+	case copied.status < http.StatusOK || copied.status >= http.StatusMultipleChoices:
+		return writeOutcomeUnknown
 	case write < len(copied.objects) && copied.objects[write] != nil:
 		return rpcss.oneObjectWriteVerdict(copied.status, copied.objects[write])
 	case copied.inArray:
@@ -593,32 +615,73 @@ func (rpcss *RPCSmartRouterServer) copyWriteVerdict(copied writeCopy, write int)
 }
 
 // oneObjectWriteVerdict is the verdict the lone write's reader gives object, a copy's one JSON-RPC
-// object under status (readJSONRPCAnswer, with the results manager's slot-used reading,
-// slotUsedAnswer): rejected only for a refusal the registry flags as the node's answer (flaggedWriteAnswer:
-// "insufficient funds", a -32600 or -32602 refusing the whole part), whose element is
-// NODE_REPLY_UNFRAMED (R-O: "A write element rejected for which no copy returned an array element that
-// rejects it ... gets the router's NODE_REPLY_UNFRAMED element"). An answer that says the transaction's
-// slot is used (a nonce too low, tefPAST_SEQ, an account sequence mismatch, inputs already spent) is
-// unknown at any status: "A 'slot already used' answer ... on a write is may have run, never a
-// refusal. With no copy that took it, the write is unknown" (Part I change log, 4 Nov). Anything else
-// is unknown: no definite verdict, and a write the router cannot place may have run (Part I R-L): a
-// gateway's internal error, a timeout, a throttle, an upstream's connect error, a transaction already
-// known, what the registry cannot read, a result, and no object at all.
+// object under status, a 2xx (copyWriteVerdict reads any other status by itself): rejected only for a
+// refusal the registry flags as the node's answer (flaggedWriteAnswer: "insufficient funds", a -32600
+// or -32602 refusing the whole part), whose element is NODE_REPLY_UNFRAMED (R-O: "A write element
+// rejected for which no copy returned an array element that rejects it ... gets the router's
+// NODE_REPLY_UNFRAMED element"). An answer that says the transaction's slot is used (a nonce too low,
+// tefPAST_SEQ, an account sequence mismatch, inputs already spent) is unknown: "A 'slot already used'
+// answer ... on a write is may have run, never a refusal. With no copy that took it, the write is
+// unknown" (Part I change log, 4 Nov). Anything else is unknown: no definite verdict, and a write the
+// router cannot place may have run (Part I R-L): a gateway's internal error, a timeout, a throttle, an
+// upstream's connect error, a transaction already known, what the registry cannot read, a result, and
+// no object at all.
 func (rpcss *RPCSmartRouterServer) oneObjectWriteVerdict(status int, object []byte) string {
 	if object == nil || !gjson.GetBytes(object, "error").IsObject() || !rpcInterfaceMessages.IsJsonrpcReply(object) {
 		return writeOutcomeUnknown
 	}
 	scope := rpcss.directRelayChainScope()
 	slotUsed := slotUsedAnswer(rpcss.listenEndpoint.ChainID, rpcss.listenEndpoint.ApiInterface, object)
-	switch readJSONRPCAnswer(status, object, scope, slotUsed) {
-	case nodesVerdictUnderStatus:
+	if !slotUsed && flaggedWriteAnswer(status, object, scope) {
 		return writeOutcomeRejected
-	case answerUnder2xx:
-		if !slotUsed && flaggedWriteAnswer(status, object, scope) {
-			return writeOutcomeRejected
-		}
 	}
 	return writeOutcomeUnknown
+}
+
+// forwardableWriteError reports whether R-O's element rule, on a chain whose write rows have not
+// shipped, lets the part forward a node's error element for the write at index write: "an element
+// with an error is forwarded only when every other copy has come back without a result element and
+// none may have run". Each copy is read by R-L's day-one evidence, which reads no body but a 2xx's
+// shape ("When R-L applies": refused by status, not sent on transport proof, "may have run (everything
+// else: every other non-2xx status, every 5xx included, and a 2xx not in the protocol's shape)"):
+//
+//   - a copy read whole (copied.verdict): refused or not sent lets it go; unknown, a copy that failed
+//     without proof it was not sent or never came back, may have run;
+//   - Part I §1's null-id -32600 / -32700 is that copy refusing the write: it lets it go;
+//   - any other status but a 2xx may have run (a 401, 402 or 403 is read whole, refused);
+//   - under a 2xx, the copy's element for the write, else its one object that names no request: an
+//     error object in the protocol's shape came back without a result element and lets it go (the
+//     body of a 2xx in the protocol's shape is read only once the chain's write rows ship: a nonce too
+//     low or a gateway's -32603 under a 2xx lets it go too, as main's lone write reads such a reply,
+//     answerUnder2xx); a result took the write, which this element does not say; anything else is not
+//     the protocol's shape and may have run, an array with no element for the write included ("an
+//     element missing from it ... is may have run for that copy", R-O).
+//
+// The copy whose reply the part forwarded is one of copies, and lets it go: its reply is that error.
+func forwardableWriteError(write int, copies []writeCopy) bool {
+	for _, copied := range copies {
+		switch {
+		case copied.verdict != "":
+			if copied.verdict != writeOutcomeRejected && copied.verdict != writeOutcomeNotSent {
+				return false
+			}
+			continue
+		case copied.nullIDRefusal:
+			continue
+		case copied.status < http.StatusOK || copied.status >= http.StatusMultipleChoices:
+			return false
+		}
+		element := copied.unnamed
+		if write < len(copied.objects) && copied.objects[write] != nil {
+			element = copied.objects[write]
+		} else if copied.inArray {
+			return false
+		}
+		if element == nil || !wellFormedJSONRPCError(element) || !rpcInterfaceMessages.IsJsonrpcReply(element) {
+			return false
+		}
+	}
+	return true
 }
 
 // allRouterObjects reports whether none of part's node replies reached the client: every request of
@@ -824,9 +887,9 @@ func partReplyStatus(outcome partOutcome) int {
 // answered with under id null or no id names no request, and is returned as unnamed. A write no object
 // names gets the router's object for its verdict (unansweredWriteVerdict, partFallbackObject), and
 // unnamed is read for that verdict as any copy's non-array reply is (copyWriteVerdict). The exceptions
-// are fillPartObjects's: a part of one write whose one object its part stated accepted or forwarded
-// with no verdict, as the lone write's (loneWriteAnswer), and Part I §1's null-id refusal of a part of
-// one write, forwarded only when no copy took the write or may have run (forwardedNullIDRefusal).
+// are fillPartObjects's, for a part of one write under a 2xx: one object its part stated accepted
+// (loneWriteAnswer), and one error object its part forwarded with no verdict or Part I §1's null-id
+// refusal, each forwarded only when no copy took the write or may have run (forwardableWriteError).
 func partReplyObjects(body []byte, status int, elements, others []chainlib.BatchElement, answers []int) (objects [][]byte, unnamed []byte) {
 	objects = make([][]byte, len(elements))
 	trimmed, _ := trimmedJSON(body)
@@ -905,21 +968,27 @@ func partReplyObjects(body []byte, status int, elements, others []chainlib.Batch
 // The write went alone, as a one-element batch, so that object can be no other request's answer.
 //
 // "A copy's non-array reply follows the single-write rules: it gives every write element that copy's
-// verdict" (Part I R-O), so the write gets what the same reply gets when the write goes alone, and
-// fillPartObjects reads the verdict its part stated, the one the lone write's reader gives:
+// verdict" (Part I R-O). fillPartObjects forwards it only under a 2xx, by the verdict its part stated,
+// the one the lone write's reader gives:
 //
 //   - accepted, an "already known": that copy took it, and a write element comes "from the copy R-L
 //     picks for that transaction (the copy that took it ...)" (R-O, "Put back together");
-//   - none, the node's reply forwarded as main forwards a node's 2xx body on a chain whose write rows
-//     have not shipped (Part I R-L, "When R-L applies": "the 2xx body is forwarded, with no
-//     Lava-Write-Outcome"), or a node's verdict under another status the registry flags ("insufficient
-//     funds", a -32600 or -32602, a nonce too low): the object is the write's element, with no
-//     outcome ("-"), as the lone write gets it;
-//   - rejected, a refusal that reads no body (a 401, 402, 403 or 429, R-L), or a rejection row once the
-//     chain's write rows ship: the router's NODE_REPLY_UNFRAMED element, "A write element rejected for
-//     which no copy returned an array element that rejects it (only non-array replies ...)" (R-O);
-//   - unknown: the router's unknown element (R-O: "a write element whose outcome is unknown: it gets
-//     the router's unknown element"); not_sent: its NO_PROVIDER_ANSWER element.
+//   - none, the node's 2xx body forwarded as main forwards it on a chain whose write rows have not
+//     shipped (Part I R-L, "When R-L applies": "the 2xx body is forwarded, with no
+//     Lava-Write-Outcome"; "insufficient funds", a -32600 or -32602, a nonce too low): the object is
+//     the write's element, with no outcome ("-"), only when no copy took the write or may have run
+//     (forwardableWriteError; R-O: "an element with an error is forwarded only when every other copy
+//     has come back without a result element and none may have run");
+//   - rejected (a rejection row once the chain's write rows ship), unknown or not_sent: the router's
+//     element for it (unansweredWriteVerdict, partFallbackObject).
+//
+// Under any other status the object is not read: "A non-2xx copy is judged by its status alone until
+// the chain's Layer 2 chapter ships, whatever its body says" (R-L). A 401, 402 or 403 refuses the
+// write (NODE_REPLY_UNFRAMED, "A write element rejected for which no copy returned an array element
+// that rejects it (only non-array replies ...)", R-O), and any other status may have run
+// (OUTCOME_UNKNOWN). Main's lone write reads a JSON-RPC body under such a status by the registry
+// (readJSONRPCAnswer), a deviation from R-L left to a follow-up on the write path: a part of one write
+// does not copy it.
 //
 // Putting the object under the write's id, so a client that pairs by id finds it, is an R&D detail R-O
 // does not settle. Under a 2xx such an object reaches here only as Part I §1 lets it: a well-formed

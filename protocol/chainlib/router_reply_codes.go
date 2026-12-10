@@ -73,17 +73,19 @@ var (
 	// that has no element for it, so the node's reply cannot sit in the batch's reply: a bare 401, 402
 	// or 403 (no JSON-RPC object), or one JSON-RPC error object under one that names another request;
 	// and, in a part of two or more writes, one JSON-RPC error object (not an array) that names no
-	// request (under null, no id or an id the router did not send), under a 401, 402 or 403, or under
-	// another status when the registry flags it as the node's refusal and it does not say the
-	// transaction's slot is used ("insufficient funds", a -32600 under null). A part of one write takes
-	// such an object as the lone write takes the same reply ("A copy's non-array reply follows the
-	// single-write rules", R-O): as that write's element when its part stated it accepted or no verdict,
-	// and this element only when its part stated it rejected (a 401, 402 or 403 under the object). An
-	// object of an array that names no write, a slot-used answer in a part of two or more writes
+	// request (under null, no id or an id the router did not send), under a 401, 402 or 403, or under a
+	// 2xx when the registry flags it as the node's refusal and it does not say the transaction's slot is
+	// used ("insufficient funds", a -32600 under null). Under any other status a copy is read by its
+	// status alone (Part I R-L: "A non-2xx copy is judged by its status alone until the chain's Layer 2
+	// chapter ships, whatever its body says"): it may have run. A part of one write takes such an object
+	// under a 2xx as the lone write takes the same reply ("A copy's non-array reply follows the
+	// single-write rules", R-O): as that write's element when its part stated it accepted, or no
+	// verdict and no copy took the write or may have run, and this element only for a 401, 402 or 403.
+	// An object of an array that names no write, a slot-used answer in a part of two or more writes
 	// ("nonce too low") and one that may have run (a timeout) leave the write OUTCOME_UNKNOWN. Every
-	// copy of the write's part is
-	// read so: the write is rejected only when no copy may have run and one refused it, whichever copy
-	// was forwarded (R-O: "Each write element gets its R-L outcome across every copy"). Its element
+	// copy of the write's part is read so: the write is rejected only when no copy may have run and one
+	// refused it, whichever copy was forwarded (R-O: "Each write element gets its R-L outcome across
+	// every copy"). Its element
 	// carries write_outcome rejected and the forwarded reply's HTTP status in node_status (Part I R-O
 	// and R-C, Q227). It is only ever an element of a batch. Part I's example also names a bare 429,
 	// but a write a node answered with 429 may have run (ticket 5232's ruling): its element is

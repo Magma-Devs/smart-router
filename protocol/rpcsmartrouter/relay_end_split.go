@@ -3,6 +3,7 @@ package rpcsmartrouter
 import (
 	"bytes"
 	"context"
+	"net/http"
 	"slices"
 	"sync"
 	"time"
@@ -165,7 +166,7 @@ func (rpcss *RPCSmartRouterServer) splitRelayEnd(ctx context.Context, protocolMe
 	case split == nil || w == nil:
 	case split.unknownWrite && end.outcome != relayOutcomeWriteUnknown:
 		end.outcome, end.stopReason = relayOutcomeWriteUnknown, w.stopReason
-		end.errorCode = splitWriteUnknownCode(w, writes.err, writes.forwardedNullIDRefusal())
+		end.errorCode = splitWriteUnknownCode(w, writes.err, split.heldBackWriteError)
 		end.errorText = relayEndText(errUnclearWriteNoElement.Error())
 	case split.rejectedWrite && !split.unknownWrite && decisive == w && end.outcome == relayOutcomeNodeError:
 		if code, text, ok := rpcss.splitRejectedWriteError(writes, chainlib.SignedBytesRedactor(protocolMessage)); ok {
@@ -175,7 +176,7 @@ func (rpcss *RPCSmartRouterServer) splitRelayEnd(ctx context.Context, protocolMe
 	// The write part's own write_unknown can name no code (a copy whose reply did not pair, C5); the
 	// request's names one by the same rules.
 	if w != nil && end.outcome == relayOutcomeWriteUnknown && end.errorCode == "" {
-		end.errorCode = splitWriteUnknownCode(w, writes.err, writes.forwardedNullIDRefusal())
+		end.errorCode = splitWriteUnknownCode(w, writes.err, split.heldBackWriteError)
 	}
 	end.status = decisive.status
 	if result != nil {
@@ -242,20 +243,22 @@ func (rpcss *RPCSmartRouterServer) splitRelayEnd(ctx context.Context, protocolMe
 //
 // A copy that refused the write is not why its outcome is unknown, so a 403 beside a 503 names the
 // 503's code, whichever was dispatched first (attempts are in dispatch order, which is the order the
-// providers were picked in). So does Part I §1's null-id -32600 / -32700 answering a part of one write
-// (nullIDRefusal: the part forwarded it, oneElementWriteAnswer), the node's word that it could not read
-// the write: neither the part's own code, which is that element's, nor an attempt the node answered
-// with -32600 or -32700 names why the write may have run.
-func splitWriteUnknownCode(w *relayEnd, cause error, nullIDRefusal bool) string {
+// providers were picked in). Nor is a node's error under a 2xx that a part of one write held back
+// because another copy took the write or may have run (heldBackWriteError, forwardableWriteError):
+// Part I §1's null-id -32600 / -32700, or one error object such as "insufficient funds". That copy came
+// back without a result element and did not run by R-L's day-one evidence, so neither the part's own
+// code, which is that error's, nor an attempt a node answered with an error under a 2xx names why the
+// write may have run.
+func splitWriteUnknownCode(w *relayEnd, cause error, heldBackWriteError bool) string {
 	if code := relayEndWriteUnknownCode(cause, w.attempts, requestRanOutOfRoad(w.stopReason)); code != "" {
 		return code
 	}
 	namesAVerdict := func(code string) bool { return code != "" && code != common.RouterErrorUnknown.Name }
-	if namesAVerdict(w.errorCode) && !nullIDRefusal {
+	if namesAVerdict(w.errorCode) && !heldBackWriteError {
 		return w.errorCode
 	}
 	settled := func(attempt relayEndAttempt) bool {
-		if nullIDRefusal && attempt.outcome == attemptOutcomeNodeError && (attempt.nodeCode == -32600 || attempt.nodeCode == -32700) {
+		if heldBackWriteError && attempt.outcome == attemptOutcomeNodeError && attempt.statusCode >= http.StatusOK && attempt.statusCode < http.StatusMultipleChoices {
 			return true
 		}
 		return statusEvidence(attempt.statusCode) == copyRefused || attempt.outcome == attemptOutcomeNotSent
