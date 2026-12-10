@@ -499,6 +499,9 @@ func TestNodeURLEndsInPath(t *testing.T) {
 		{"a key after the path", "https://strk.example/rpc/v0_10/KEY", "/rpc/v0_10", false},
 		{"a gRPC host:port is compared as text", "grpc.example:9090/x", "/x", true},
 		{"a gRPC host:port that does not end in it", "grpc.example:9090", "/x", false},
+		{"two trailing slashes are not the one the request line drops", "https://strk.example/rpc/v0_8//", "/rpc/v0_8", false},
+		{"a segment that only ends in the path's text", "https://ton.example/api/xv2", "/v2", false},
+		{"the path's case counts", "https://avax.example/ext/bc/c/rpc", "/C/rpc", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, NodeURLEndsInPath(tc.nodeURL, tc.internalPath))
