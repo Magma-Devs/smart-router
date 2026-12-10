@@ -154,8 +154,13 @@ func NodeURLWithInternalPath(nodeURL, internalPath string) string {
 // ".../api/v2/" end in "/v2" as ".../api/v2" does, and ".../api?next=/v2" does not (MAG-5259). Read
 // as text, the first two were taken for a parent and NodeURLWithInternalPath asked for the path
 // twice. A node url with no host (a gRPC host:port), which NodeURLWithInternalPath appends to as
-// text, is compared as text.
+// text, is compared as text. An internal path with no leading "/" (a spec's collection label, such
+// as "HTTP-ONLY") is no path, and no url ends in it: the leading "/" is the segment boundary, so
+// ".../apiv2" does not end in "/v2".
 func NodeURLEndsInPath(nodeURL, internalPath string) bool {
+	if !strings.HasPrefix(internalPath, "/") {
+		return false
+	}
 	parsed, err := url.Parse(nodeURL)
 	if err != nil || parsed.Host == "" {
 		return strings.HasSuffix(nodeURL, internalPath)

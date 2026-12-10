@@ -523,6 +523,10 @@ func TestNodeURLEndsInPath(t *testing.T) {
 		{"two trailing slashes are not the one the request line drops", "https://strk.example/rpc/v0_8//", "/rpc/v0_8", false},
 		{"a segment that only ends in the path's text", "https://ton.example/api/xv2", "/v2", false},
 		{"the path's case counts", "https://avax.example/ext/bc/c/rpc", "/C/rpc", false},
+		// A spec's collection label is no path: with no leading "/" there is no segment boundary.
+		{"a label with no leading slash is no path", "https://ton.example/apiv2", "v2", false},
+		{"a label the url's path spells", "https://strk.example/HTTP-ONLY", "HTTP-ONLY", false},
+		{"a label beside a gRPC host:port", "grpc.example:9090/x", "x", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, NodeURLEndsInPath(tc.nodeURL, tc.internalPath))

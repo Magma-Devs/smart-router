@@ -45,11 +45,18 @@ func base64Run(n int) string {
 	return strings.Repeat("Ab1+", n/4+1)[:n]
 }
 
-// requireRedactedAsTheRegexp checks text on GraphQL's rule and on REST's.
+// requireRedactedAsTheRegexp checks text on GraphQL's rule and on REST's: the scanner in each mode, and
+// the exported redactor that uses that rule, so a redactor wired to the other rule fails here too.
 func requireRedactedAsTheRegexp(t *testing.T, text string) {
 	t.Helper()
-	for _, percent := range []bool{false, true} {
-		require.Equal(t, redactSignedBytesRunsByRegexp(text, percent), redactSignedBytesRuns(text, percent), "percent escapes %v, text %q", percent, text)
+	for _, rule := range []struct {
+		percent bool
+		name    string
+		redact  func(string) string
+	}{{false, "RedactGraphQLSignedBytes", RedactGraphQLSignedBytes}, {true, "RedactRESTSignedBytes", RedactRESTSignedBytes}} {
+		want := redactSignedBytesRunsByRegexp(text, rule.percent)
+		require.Equal(t, want, redactSignedBytesRuns(text, rule.percent), "percent escapes %v, text %q", rule.percent, text)
+		require.Equal(t, want, rule.redact(text), "%s, text %q", rule.name, text)
 	}
 }
 
@@ -87,7 +94,9 @@ func TestRedactSignedBytesRuns_TakesOutWhatTheRegexpDid(t *testing.T) {
 		"66 units from 3 characters and a JSON escape, 67 from its u": base64Run(3) + jsonEscaped("3D") + base64Run(62),
 		"65 units from 2 characters and a JSON escape, 67 from its u": base64Run(2) + jsonEscaped("2f") + base64Run(62),
 		"64 units from 1 character and a JSON escape, 67 from its u":  base64Run(1) + jsonEscaped("2B") + base64Run(62),
-		"66 units from 3 characters and a JSON escape, 66 from its u": base64Run(3) + jsonEscaped("3D") + base64Run(61),
+		"65 units from 3 characters and a JSON escape, 66 from its u": base64Run(3) + jsonEscaped("3D") + base64Run(61),
+		"64 units from a slash and a JSON escape, 67 from its u":      `\/` + jsonEscaped("2B") + base64Run(62),
+		"64 units from a %2B and a JSON escape, 67 from its u":        "%2B" + jsonEscaped("2f") + base64Run(62),
 	} {
 		t.Run(name, func(t *testing.T) { requireRedactedAsTheRegexp(t, text) })
 	}
