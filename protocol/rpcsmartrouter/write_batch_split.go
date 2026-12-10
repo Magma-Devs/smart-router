@@ -752,8 +752,9 @@ func partReplyStatus(outcome partOutcome) int {
 // answers the first request not yet answered that has its id as the caller wrote it (answerByID), null
 // included: the sender put a reply to a part that repeats an id in the part's order (byRequestOrder),
 // so two reads under the same id each get their own answer. An object under an id no request of the
-// part has, which the sender already failed as
-// the provider's (C5), answers none, with one exception: a part of one read, which no other provider
+// part has, which the sender already failed as the provider's (C5) unless it is one well-formed error
+// object answering a read part (read by its code, readBatchErrorObject), answers none, with one
+// exception: a part of one read, which no other provider
 // answered, gets that object as it came, under its own id (Part IV §3.7: the node's reply reaches the
 // client, as it does for a read that is not split). It is not put under the read's id: it may be the
 // answer to another request. Nor is it placed when its id is that of another request of the batch
@@ -764,9 +765,11 @@ func partReplyStatus(outcome partOutcome) int {
 //
 // An object with no id, or a null one no request with id null is left to take, names no request:
 //
-//   - a read part of one read holds one read, so such an object is the node's answer to it (pending a
-//     product decision: forwarded, not the provider's fault, until Part I is amended): a result with no
-//     id member untouched, an error under the read's id (fillUnanswered);
+//   - a read part of one read holds one read, so such an object is what the read gets when it is the
+//     reply served (Part IV §3.7): a result with no id member untouched, an error under the read's id
+//     (fillUnanswered). Under a 2xx the sender has already read it as Part I §1 does: a result under
+//     null or with no id, or an object under null with no well-formed error, is C5 against its
+//     provider; one well-formed error object is read by its code (Part I R-O);
 //   - in a read part of several, only an error object can stand for them all: a node's refusal of the
 //     whole batch it could not read. It answers each read with an id that no object answered, under
 //     that read's id. A result under no id answers none of them: it cannot say which it answers.

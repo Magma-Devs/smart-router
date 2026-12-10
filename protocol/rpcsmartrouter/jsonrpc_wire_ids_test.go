@@ -127,7 +127,7 @@ func TestRestoreCallerIDs_TheCallersIDComesBackByteForByte(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, body, string(reply))
 	})
-	t.Run("a null id goes as it is", func(t *testing.T) {
+	t.Run("an error under a null id goes as it is", func(t *testing.T) {
 		request := withWireIDs([]byte(`{"id":5,"method":"m"}`))
 		body := `{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}}`
 		reply, err := request.restoreCallerIDs([]byte(body), true)
