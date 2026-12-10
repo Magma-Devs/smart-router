@@ -1566,7 +1566,28 @@ func (rpcss *RPCSmartRouterServer) SendRelay(
 		tracing.RecordRelayMethod(span, api.Name)
 	}
 
+	// A subscription method over HTTP is refused before any provider is asked, and so is a batch that
+	// holds one, whole (MAG-5279; rulebook Part I R-C, Part IV check J9): its notifications have no
+	// connection to arrive on. Only the HTTP listeners call SendRelay; the WebSocket listener parses a
+	// frame and serves a subscription itself.
+	if err := subscriptionOverHTTPRefusal(apiInterface, protocolMessage); err != nil {
+		tracing.RecordError(span, err)
+		rpcss.writeRelayEnd(ctx, relayEndInput{protocolMessage: protocolMessage, err: err, cause: err, start: start, dappID: dappID})
+		return nil, err
+	}
+
 	return rpcss.SendParsedRelay(ctx, analytics, protocolMessage)
+}
+
+// subscriptionOverHTTPRefusal is why protocolMessage, a request an HTTP listener received, is refused
+// as a JSON-RPC or Tendermint RPC subscription over HTTP (chainlib.SubscriptionOverHTTPRefusal): a
+// subscription method, or a batch that holds one (MAG-5279). nil for any other request, and on any
+// other interface. Subscriptions over WebSocket stay as they are.
+func subscriptionOverHTTPRefusal(apiInterface string, protocolMessage chainlib.ProtocolMessage) error {
+	if apiInterface != spectypes.APIInterfaceJsonRPC && apiInterface != spectypes.APIInterfaceTendermintRPC {
+		return nil
+	}
+	return chainlib.SubscriptionOverHTTPRefusal(protocolMessage)
 }
 
 // ParseRelay gets the relay request data from the ChainListener,

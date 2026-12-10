@@ -575,6 +575,11 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 		if cause != nil {
 			end.errorText = relayEndTextOf(cause.Error(), logged)
 		}
+		// The router returns no result for a subscription over HTTP it refuses: the status is the
+		// listener's, the one the client gets (MAG-5279).
+		if errors.Is(in.err, chainlib.ErrSubscriptionOverHTTP) {
+			end.status = chainlib.SubscriptionOverHTTPStatus
+		}
 	}
 	// A failed REST request's status is the one the listener answers with, the router's own refusals
 	// and replies included (MAG-5255): the relay's result can carry another, such as the 500 beside
@@ -908,6 +913,9 @@ func relayEndErrorCode(cause error, result *common.RelayResult, attempts relayEn
 		return common.RouterErrorBatchSizeExceeded.Name
 	case errors.Is(cause, common.SubscriptionNotFoundError):
 		return common.RouterErrorSubscriptionNotFound.Name
+	case errors.Is(cause, chainlib.ErrSubscriptionOverHTTP):
+		// The router refused it, the caller's error (400 REQUEST_REFUSED, MAG-5279).
+		return common.RouterErrorUserInvalidRequest.Name
 	}
 	// A relay none of whose attempts went out failed on the router's verdict on them, which their
 	// own error_code leaves out (MAG-5134). Read before the cause's text, which can name a lookup's

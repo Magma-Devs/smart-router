@@ -13,9 +13,13 @@ import (
 
 // notFoundAnswerInStatusError returns the upstream's status error when err is a stateless single
 // read's failure on a JSON-RPC 5xx whose body is a not-found the not-found rule treats as the answer
-// (common.IsNotFoundAnswer; rulebook R-F, MAG-4448), and nil for anything else. bitcoind answers a
-// JSON-RPC 1.0 request's not-found with HTTP 500, and the same reply inside a 200 (bitcoind 28 and
-// later, to a JSON-RPC 2.0 request) already reaches the processor as the node's reply. The verdict
+// (rulebook R-F), and nil for anything else: one of bitcoind's -5 transaction and block not-founds
+// (common.IsNotFoundAnswer, MAG-4448), or a not-found row (common.IsNotFoundRow, MAG-5279), such as
+// Solana's -32009. A well-formed JSON-RPC error is read by its code and message whatever the
+// HTTP status (rulebook Part I section 1, "Which decides the class"), and bitcoind answers every
+// error to a JSON-RPC 1.0 request with HTTP 500; the same reply inside a 200 (bitcoind 28 and later,
+// to a JSON-RPC 2.0 request) already reaches the processor as the node's reply. A body with no
+// JSON-RPC error code is not one: a gateway's page under a 5xx is decided by its status. The verdict
 // err carries is the body's: every not-found verdict is retryable (retryVerdict).
 func notFoundAnswerInStatusError(err error, family common.ChainFamily, selection relaycore.Selection, chainMessage chainlib.ChainMessage) *routersession.HTTPStatusError {
 	if err == nil || selection != relaycore.Stateless || chainMessage == nil || chainMessage.IsBatch() {
@@ -25,7 +29,8 @@ func notFoundAnswerInStatusError(err error, family common.ChainFamily, selection
 	if !errors.As(err, &httpErr) || httpErr == nil || len(httpErr.Body) == 0 {
 		return nil
 	}
-	if !common.IsNotFoundAnswer(family, common.ExtractJSONRPCErrorCode(httpErr.Body), common.AsRouterError(err)) {
+	code, verdict := common.ExtractJSONRPCErrorCode(httpErr.Body), common.AsRouterError(err)
+	if code == 0 || !(common.IsNotFoundAnswer(family, code, verdict) || common.IsNotFoundRow(verdict)) {
 		return nil
 	}
 	return httpErr

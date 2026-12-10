@@ -16,7 +16,7 @@ import (
 // This table is the contract. It exists to be a tripwire in two directions:
 //
 //   - Every Retryable value here is what it was BEFORE the fault axis was introduced, except the
-//     MAG-2771 rows, which moved routing on purpose. The subcategory re-labelling must not have
+//     MAG-2771 rows and Solana's -32009 (MAG-5279), which moved routing on purpose. The subcategory re-labelling must not have
 //     moved routing, and a diff in this column is how you find out that it did.
 //   - A new code added without a deliberate fault-axis decision fails
 //     TestFaultAxis_EveryRegisteredCodeIsAccountedFor below, rather than silently defaulting to
@@ -69,6 +69,7 @@ var faultAxisTable = []faultAxisCase{
 	{3361, "CHAIN_NEAR_UNKNOWN_CHUNK", SubCategoryDataScope, true, ""},
 	{3345, "CHAIN_BITCOIN_INVALID_PARAMETER", SubCategoryDataScope, true, "bitcoind -8: the caller's parameter or this node's own state (MAG-4448)"},
 	{3346, "CHAIN_BITCOIN_INVALID_ADDRESS_OR_KEY", SubCategoryDataScope, true, "bitcoind -5: the caller's key or an object this node does not hold (MAG-4448)"},
+	{3302, "CHAIN_SOLANA_MISSING_LONG_TERM", SubCategoryDataScope, true, "Solana -32009: a not-found row, asked of one more provider (MAG-5279; was non-retryable)"},
 
 	// The endpoint's fault — it is telling us it is broken or not ready.
 	{2003, "NODE_INTERNAL_ERROR", SubCategoryNone, true, ""},
@@ -131,7 +132,6 @@ var faultAxisTable = []faultAxisCase{
 	{3106, "CHAIN_CONTRACT_SIZE_EXCEEDED", SubCategoryNone, false, ""},
 	{3107, "CHAIN_ACCOUNT_NOT_FOUND", SubCategoryNone, false, "non-retryable: the account exists nowhere"},
 	{3108, "CHAIN_ZKEVM_OUT_OF_COUNTERS", SubCategoryNone, false, ""},
-	{3302, "CHAIN_SOLANA_MISSING_LONG_TERM", SubCategoryNone, false, ""},
 	{3304, "CHAIN_SOLANA_BLOCKHASH_NOT_FOUND", SubCategoryNone, false, ""},
 	{3305, "CHAIN_SOLANA_SIMULATION_FAILED", SubCategoryNone, false, ""},
 	{3306, "CHAIN_SOLANA_SIGNATURE_VERIFY_FAILED", SubCategoryNone, false, ""},

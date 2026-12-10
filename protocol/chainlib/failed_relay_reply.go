@@ -50,6 +50,9 @@ type failedRelayReply struct {
 	// listenerAnswer is true when the listener's own requestError built the reply. The HTTP
 	// handlers write no failure line for it, as before MAG-4478.
 	listenerAnswer bool
+	// headers are the reply's own headers, sent after the relay's (a refused write batch's
+	// Router-Write-Outcome). A WebSocket frame has none: its error.data carries the same.
+	headers []pairingtypes.Metadata
 }
 
 // failedRelayShape is how a listener answers a request that failed. One value serves the
@@ -79,6 +82,9 @@ type failedRelayShape struct {
 // parse error). In order:
 //
 //   - the listener's own answer to an error it names (shape.requestError);
+//   - on REST, the listener's own reply to every other error (shape.routerReply), and nothing below;
+//   - a subscription method sent over HTTP (subscriptionOverHTTPReply): a 400 with the router's
+//     REQUEST_REFUSED under the caller's id;
 //   - the router refused the request itself (refusedRequestMessage): a 400 with one fixed sentence,
 //     never err's text, in masked mode too;
 //   - an upstream answered, or none did (buildFailedRelayReply);
@@ -103,6 +109,9 @@ func failedRelayReplyOf(relayResult *common.RelayResult, err error, guid string,
 	}
 	if shape.routerReply != nil {
 		return shape.routerReply(relayResult, err, guid, logger)
+	}
+	if reply, ok := subscriptionOverHTTPReply(err, guid, requestBody); ok {
+		return reply
 	}
 	errorBody := shape.errorBody
 	if shape.frameOnly {
@@ -296,6 +305,9 @@ func sendFailedRelayReply(fiberCtx *fiber.Ctx, reply failedRelayReply, metadata 
 	} else if reply.fromUpstream {
 		// The upstream sent no Content-Type: do not label its body as JSON on its behalf.
 		fiberCtx.Response().Header.Del(fiber.HeaderContentType)
+	}
+	if len(reply.headers) > 0 {
+		metadata = append(append([]pairingtypes.Metadata(nil), metadata...), reply.headers...)
 	}
 	if reply.guid != "" {
 		// Last, so it wins over a Router-Guid among the relay's own reply headers.
