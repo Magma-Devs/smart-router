@@ -283,6 +283,12 @@ func ClassifyAttemptError(err error, chainID string, protocolMessage chainlib.Pr
 	if errors.Is(err, routersession.ErrRedirectNotFollowed) {
 		return common.RouterErrorNodeURLRefused
 	}
+	// A JSON-RPC or Tendermint RPC 2xx that holds no reply to the request, or a batch reply that does
+	// not answer the batch sent, is filed by its sender's verdict, NODE_MALFORMED_REPLY (MAG-5248): its
+	// text names no row, so the rows read it as UNKNOWN_ERROR.
+	if verdict := common.AsRouterError(err); verdict == common.RouterErrorNodeMalformedReply {
+		return verdict
+	}
 	classified := common.ClassifyError(common.DetectConnectionError(err), common.ChainFamilyUnknown, common.TransportGRPC, 0, err.Error())
 	if status, ok := restUpstreamStatus(err, protocolMessage); ok && classified == common.RouterErrorUnknown {
 		classified = common.ClassifyError(nil, common.GetChainFamilyOrDefault(chainID), common.TransportREST, status, "")

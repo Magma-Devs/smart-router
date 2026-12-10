@@ -173,6 +173,10 @@ func TestErrorsTotal_EachFailedAttemptIsCountedOnce_MAG6003(t *testing.T) {
 		{"JSON-RPC, 500 carrying header not found", httpRouter("ETH1", "jsonrpc", relayEndReply(http.StatusInternalServerError, rpcErrorBody(-32000, "header not found"), 0), 2), post(relayEndRead), common.ErrorSourceClient, "NODE_INTERNAL_ERROR", 2, true},
 		{"JSON-RPC, 503 carrying -32005", httpRouter("ETH1", "jsonrpc", relayEndReply(http.StatusServiceUnavailable, rpcErrorBody(-32005, "limit exceeded"), 0), 2), post(relayEndRead), common.ErrorSourceClient, "NODE_SERVICE_UNAVAILABLE", 2, true},
 		{"JSON-RPC, 500 carrying -32700", httpRouter("ETH1", "jsonrpc", relayEndReply(http.StatusInternalServerError, rpcErrorBody(-32700, "parse error"), 0), 2), post(relayEndRead), common.ErrorSourceClient, "NODE_INTERNAL_ERROR", 2, true},
+		// The sender's reply check files these NODE_MALFORMED_REPLY (MAG-5248): a 2xx that holds no
+		// reply to the request, and a batch reply short of the batch sent, which is not sent again.
+		{"JSON-RPC, 2xx holding no reply", httpRouter("ETH1", "jsonrpc", relayEndReply(http.StatusOK, `{}`, 0), 2), post(relayEndRead), common.ErrorSourceClient, "NODE_MALFORMED_REPLY", 2, true},
+		{"JSON-RPC, batch reply short of the batch", httpRouter("ETH1", "jsonrpc", relayEndReply(http.StatusOK, `[{"jsonrpc":"2.0","id":1,"result":"0x10"}]`, 0), 1), post(`[{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]},{"jsonrpc":"2.0","id":2,"method":"eth_chainId","params":[]}]`), common.ErrorSourceClient, "NODE_MALFORMED_REPLY", 1, true},
 		{"GraphQL write, 507", httpRouter("SUI", "graphql", relayEndReply(507, "", 0), 2), post(suiExecuteTransaction), common.ErrorSourceClient, "UNKNOWN_ERROR", 2, true},
 		{"JSON-RPC write, dropped connection", httpRouter("ETH1", "jsonrpc", dropConnection, 2), post(relayEndWrite), common.ErrorSourceClient, "PROTOCOL_CONNECTION_CLOSED", 2, true},
 		{"JSON-RPC, dropped connection, the router's own relay", httpRouter("ETH1", "jsonrpc", dropConnection, 1), func(ctx context.Context, server *RPCSmartRouterServer) {
