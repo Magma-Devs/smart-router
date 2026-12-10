@@ -99,8 +99,9 @@ A url that declares no `internal-path`, on a chain whose spec serves apis under 
 (`/C/rpc` on Avalanche, `/rpc/v0_8` on Starknet), is the root of each path its transport serves: the
 router dials the url with the path appended, verifies it on that path's checks and writes its own
 per-url series for it (MAG-4214), under that url's fingerprint. These entries map
-each such fingerprint to its configured url. A url pinned to an `internal-path`, and a url that
-already ends in the path, are dialed as configured and derive none.
+each such fingerprint to its configured url. A url pinned to an `internal-path`, and a url whose
+path already ends in the path (a query or a trailing slash after it aside), are dialed as configured
+and derive none for that path.
 
 | Field | Type | Value |
 | --- | --- | --- |

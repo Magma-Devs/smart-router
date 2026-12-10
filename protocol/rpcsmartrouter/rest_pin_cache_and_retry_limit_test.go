@@ -115,15 +115,27 @@ func TestRESTPinnedRequestNeitherReadsNorWritesTheCache(t *testing.T) {
 // since a primary is still left at each retry; a limit of 4 makes a fifth call and a higher one
 // reaches the backup. The limit is MAG-5182's default; the test sets it so an earlier test in the
 // package that changed relaycore.RelayRetryLimit cannot decide the result.
+//
+// The primaries answer a proxy's page, a failure that counts at once. When every failure is instead
+// the node's own JSON error document, which is held until another provider answers (MAG-5867), the
+// read makes one deciding attempt past the limit, and it goes to the backup: a fifth call, the only
+// one past the limit.
 func TestRESTReadStopsAfterThreeRetries(t *testing.T) {
 	rand.InitRandomSeed()
 	original := relaycore.RelayRetryLimit
 	relaycore.RelayRetryLimit = relaycore.DefaultRelayRetryLimit
 	t.Cleanup(func() { relaycore.RelayRetryLimit = original })
 
-	primaryCalls, backupCalls := restRetryLimitScene(t, 5_258_200, 5)
-	require.EqualValues(t, 4, primaryCalls, "the first attempt and three retries: four upstream calls, all to primaries")
-	require.Zero(t, backupCalls, "the request stops at the limit, before the backup")
+	t.Run("a failure that counts at once", func(t *testing.T) {
+		primaryCalls, backupCalls := restRetryLimitScene(t, 5_258_200, 5, restRetryLimitPage)
+		require.EqualValues(t, 4, primaryCalls, "the first attempt and three retries: four upstream calls, all to primaries")
+		require.Zero(t, backupCalls, "the request stops at the limit, before the backup")
+	})
+	t.Run("every failure held: one deciding attempt reaches the backup", func(t *testing.T) {
+		primaryCalls, backupCalls := restRetryLimitScene(t, 5_258_201, 5, restRetryLimitUnavailable)
+		require.EqualValues(t, 4, primaryCalls, "the first attempt and three retries, all to primaries")
+		require.EqualValues(t, 1, backupCalls, "the deciding attempt: exactly one call past the limit, to the backup")
+	})
 }
 
 // TestRESTReadWhoseThreePrimariesFailReachesTheBackup is the ticket's T10: three primaries that
@@ -134,20 +146,35 @@ func TestRESTReadWhoseThreePrimariesFailReachesTheBackup(t *testing.T) {
 	relaycore.RelayRetryLimit = relaycore.DefaultRelayRetryLimit
 	t.Cleanup(func() { relaycore.RelayRetryLimit = original })
 
-	primaryCalls, backupCalls := restRetryLimitScene(t, 5_258_210, 3)
+	primaryCalls, backupCalls := restRetryLimitScene(t, 5_258_210, 3, restRetryLimitUnavailable)
 	require.EqualValues(t, 3, primaryCalls, "each primary is asked once")
 	require.EqualValues(t, 1, backupCalls, "the fourth call goes to the backup")
 }
 
-// restRetryLimitScene sends one COSMOSHUB REST read to primaries primaries that all answer 503 and
-// one backup that answers, and returns the calls each tier took.
-func restRetryLimitScene(t *testing.T, guid uint64, primaries int) (primaryCalls, backupCalls int32) {
+// The primaries' 503s in restRetryLimitScene: the node's own JSON error document, held until another
+// provider answers the same read (MAG-5867), and a proxy's page, which counts at once.
+const (
+	restRetryLimitUnavailable = `{"code":14,"message":"service unavailable"}`
+	restRetryLimitPage        = `<html><body><h1>503 Service Temporarily Unavailable</h1></body></html>`
+)
+
+// restRetryLimitScene sends one COSMOSHUB REST read to primaries primaries that all answer 503 with
+// unavailable and one backup that answers, and returns the calls each tier took.
+func restRetryLimitScene(t *testing.T, guid uint64, primaries int, unavailable string) (primaryCalls, backupCalls int32) {
 	t.Helper()
-	const unavailable = `{"code":14,"message":"service unavailable"}`
+	contentType := "application/json"
+	if unavailable == restRetryLimitPage {
+		contentType = "text/html"
+	}
 	primaryCount, backupCount := &atomic.Int32{}, &atomic.Int32{}
 	nodes := make([]relayEndNode, 0, primaries)
 	for i := range primaries {
-		nodes = append(nodes, countedRESTNode(fmt.Sprintf("primary-%d", i+1), http.StatusServiceUnavailable, unavailable, primaryCount))
+		nodes = append(nodes, relayEndNode{name: fmt.Sprintf("primary-%d", i+1), handler: func(w http.ResponseWriter, _ *http.Request) {
+			primaryCount.Add(1)
+			w.Header().Set("Content-Type", contentType)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(unavailable))
+		}})
 	}
 	server, _ := newRelayEndServerWithBackups(t, "COSMOSHUB", spectypes.APIInterfaceRest, relayEndSpecParser(t, "COSMOSHUB", spectypes.APIInterfaceRest),
 		nodes, []relayEndNode{countedRESTNode("backup-1", http.StatusOK, restPinTestBody, backupCount)})
