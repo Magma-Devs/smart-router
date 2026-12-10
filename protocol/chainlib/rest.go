@@ -118,14 +118,22 @@ func (apip *RestChainParser) ParseMsg(urlPath string, data []byte, connectionTyp
 	// is an unlisted read above, and ".../supply/{denom}" to such a node. The router takes the stricter
 	// of the two readings: a request either reading switches off is refused, and one that either
 	// reading makes a write is handled as that write, so it is never retried or sent again as a read.
+	// Each reading is looked up on its own method: a HEAD on the GET of a path that has no HEAD api.
+	// Where both readings are reads, the request is the decoded path's, its compute units, requested
+	// block, add-on and archive routing included, as on main; a node that keeps the encoded slash may
+	// serve the other read.
 	segmentsKeepEncodedSlashes := false
 	if keptPath, ok := encodedSlashReading(urlObj); ok {
-		keptCont, err := apip.getSupportedApi(keptPath, lookupMethod)
+		keptLookupMethod := connectionType
+		if connectionType == http.MethodHead && !apip.pathHasApi(keptPath, http.MethodHead) {
+			keptLookupMethod = http.MethodGet
+		}
+		keptCont, err := apip.getSupportedApi(keptPath, keptLookupMethod)
 		if err != nil {
 			return nil, err
 		}
 		if isRESTWrite(keptCont.api) && !isRESTWrite(apiCont.api) {
-			apiCont, urlWithNoQuery, segmentsKeepEncodedSlashes = keptCont, keptPath, true
+			apiCont, urlWithNoQuery, lookupMethod, segmentsKeepEncodedSlashes = keptCont, keptPath, keptLookupMethod, true
 		}
 	}
 
@@ -139,7 +147,7 @@ func (apip *RestChainParser) ParseMsg(urlPath string, data []byte, connectionTyp
 		}
 		return nil, err
 	}
-	if connectionType == http.MethodHead && lookupMethod == http.MethodGet && api.Category.Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS {
+	if connectionType == http.MethodHead && lookupMethod == http.MethodGet && isRESTWrite(api) {
 		return nil, apip.MethodRefusal(connectionType, urlWithNoQuery)
 	}
 	metadata = normalizeGenericContentType(metadata, data)
@@ -158,7 +166,7 @@ func (apip *RestChainParser) ParseMsg(urlPath string, data []byte, connectionTyp
 	restMessage.SpecPath = apiCont.api.Name
 	// Set before newParsedChainMessage below: it keeps restMessage.CheckResponseError as a method
 	// value, which copies restMessage at that point.
-	restMessage.IsWrite = api.Category.Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS
+	restMessage.IsWrite = isRESTWrite(api)
 	// Where the chain declared plain_text and the list does not name this read (MAG-5254), a 2xx
 	// that is not JSON is not the node's answer. A reply to a HEAD has no body by protocol, so a HEAD
 	// read never is. Set before newParsedChainMessage below, for the same reason.
@@ -222,7 +230,7 @@ func isRESTWrite(api *spectypes.Api) bool {
 // refusal there would be read as the answer, and the client would get it while another node would
 // take the transaction.
 func isRESTBroadcast(api *spectypes.Api, connectionType, path string) bool {
-	if api.Category.Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS {
+	if isRESTWrite(api) {
 		return true
 	}
 	return connectionType == http.MethodPost && strings.TrimSuffix(path, "/") == rpcInterfaceMessages.CosmosRESTBroadcastPath
@@ -404,7 +412,7 @@ func (apip *RestChainParser) servesLocked(path, method string) (served, write bo
 			return false, false
 		}
 		key = apiCont.collectionKey
-		write = apiCont.api.Category.Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS
+		write = isRESTWrite(apiCont.api)
 	}
 	collection, ok := apip.apiCollections[key]
 	return ok && collection != nil && collection.Enabled, write

@@ -111,7 +111,10 @@ func (apip *TendermintChainParser) ParseMsg(urlPath string, data []byte, connect
 		// percent-encoded (common.JoinURLPath), so the node is asked for the resolved path. The method,
 		// the root check below and the path the message carries are read off that same path, with no
 		// leading "/" as the listener hands a path over: "x/../block" is the block method, "//block"
-		// too, and "./" or "%2e" is the root (MAG-5267).
+		// too, and "./" or "%2e" is the root (MAG-5267). The node is sent the path as the client wrote
+		// it, an encoded slash included (common.JoinURLPath, MAG-5259), and the method is read off the
+		// decoded path. No Tendermint RPC method name holds a "/" or a "%", so a path with an encoded
+		// slash names no listed method either way, and the router and the node never read two.
 		if clean := strings.TrimLeft(common.ResolveDotSegments(urlObj.Path), "/"); clean != urlObj.Path {
 			urlObj.Path, urlObj.RawPath = clean, ""
 			urlPath = urlObj.String()

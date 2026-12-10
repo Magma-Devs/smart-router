@@ -625,6 +625,36 @@ func TestRestParseMsg_AWriteOnlyAKeptEncodedSlashReachesIsThatWrite(t *testing.T
 	require.False(t, gotRest.SegmentsKeepEncodedSlashes)
 }
 
+// A HEAD is looked up on each reading's own method (MAG-5259): on the HEAD collection where that
+// reading names a HEAD api, else on the GET one. No bundled spec has a REST HEAD collection, so one is
+// added: its /test/objects/{id} is switched off. HEAD /test/objects/a%2Fb names it only when the
+// encoded slash stays inside its segment, and is refused as that api is; looked up on the GET
+// collection, as the decoded path is, that reading was an unlisted read and the HEAD went through.
+func TestRestParseMsg_AHeadIsLookedUpOnEachReadingsOwnMethod(t *testing.T) {
+	spec, err := specutils.GetSpecFromLocalDirs([]string{"../../specs/"}, "COSMOSHUB")
+	require.NoError(t, err)
+	spec.ApiCollections = append(spec.ApiCollections, &spectypes.ApiCollection{
+		Enabled:        true,
+		CollectionData: spectypes.CollectionData{ApiInterface: spectypes.APIInterfaceRest, Type: http.MethodHead},
+		Apis: []*spectypes.Api{{
+			Enabled: false, Name: "/test/objects/{id}", ComputeUnits: 10,
+			BlockParsing: spectypes.BlockParser{ParserFunc: spectypes.PARSER_FUNC_DEFAULT, ParserArg: []string{spectypes.ParserArgLatest}},
+		}},
+	})
+	parser, err := NewChainParser(spectypes.APIInterfaceRest)
+	require.NoError(t, err)
+	parser.SetSpec(spec)
+
+	for _, path := range []string{"/test/objects/a%2Fb", "/test/objects/a%2fb?x=1"} {
+		_, err := parser.ParseMsg(path, nil, http.MethodHead, nil, extensionslib.ExtensionInfo{})
+		require.ErrorIs(t, err, common.APIDisabledError, path)
+	}
+	// With a literal slash the path is two segments, which no HEAD api names: the GET's unlisted read.
+	got, err := parser.ParseMsg("/test/objects/a/b", nil, http.MethodHead, nil, extensionslib.ExtensionInfo{})
+	require.NoError(t, err)
+	require.True(t, strings.HasPrefix(got.GetApi().GetName(), DefaultApiName))
+}
+
 // Encoded leading slashes are one slash, as the listener makes a client's literal ones
 // (restRequestPath): the api, the write handling, the broadcast check and the requested block are
 // those of the path with one leading slash, and the message carries that path, which the sender
