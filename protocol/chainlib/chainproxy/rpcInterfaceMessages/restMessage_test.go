@@ -1135,9 +1135,71 @@ func TestRestMessage_IsNotTheNodesAnswer_ARead(t *testing.T) {
 			}
 
 			write := RestMessage{IsWrite: true, JSONAnswersOnly: true}
-			require.False(t, write.IsNotTheNodesAnswer([]byte(tc.body), tc.status), "a write is IsHTMLPageInPlaceOfAWriteReply's")
+			require.False(t, write.IsNotTheNodesAnswer([]byte(tc.body), tc.status), "a write is IsNotTheNodesWriteAnswer's")
 			broadcast := RestMessage{Broadcast: true, JSONAnswersOnly: true}
 			require.False(t, broadcast.IsNotTheNodesAnswer([]byte(tc.body), tc.status), "a broadcast is no read")
+		})
+	}
+}
+
+// A 2xx reply to a REST write is not the node's answer when it is an HTML page, on any chain
+// (MAG-3971), or, on a chain that reads its writes' answers as JSON only (JSONAnswersOnly: the chain
+// declared plain_text and the list does not name the write), when its body is not valid JSON, an
+// empty or plain-text one included (rulebook Part V R-D6; MAG-6260, decision 2 of MAG-5256). Any
+// valid JSON value is an answer, a bare string included. On any other chain an empty or plain-text
+// 2xx stays the answer: the normal success of Ethereum Beacon's and Algorand's writes, Esplora's and
+// Arweave's. CheckResponseError agrees, so the sender and the results manager read the reply alike.
+// A read and an unlisted broadcast keep their own reading.
+func TestRestMessage_IsNotTheNodesWriteAnswer(t *testing.T) {
+	const (
+		emptyBody = "empty body in place of the node's reply to a write"
+		notJSON   = "a body that is not JSON in place of the node's reply to a write"
+		htmlPage  = "HTML page in place of the node's reply to a write"
+	)
+	cases := []struct {
+		name         string
+		status       int
+		body         string
+		onAnyChain   bool   // not the node's answer to a write, whatever the chain declared
+		whereOptedIn bool   // not the node's answer to a write, on a chain that reads only JSON
+		reason       string // CheckResponseError's message for it, on a chain that reads only JSON
+	}{
+		{"an empty 200 (Beacon, Algorand async)", 200, "", false, true, emptyBody},
+		{"an empty 202", 202, "", false, true, emptyBody},
+		{"whitespace", 200, " \n\t ", false, true, emptyBody},
+		{"plain text OK (Arweave)", 200, "OK", false, true, notJSON},
+		{"plain text txid (Esplora)", 200, "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b", false, true, notJSON},
+		{"binary (Aptos BCS)", 202, "\x00\x01\xff", false, true, notJSON},
+		{"an HTML page", 200, "<html><body>Just a moment...</body></html>", true, true, htmlPage},
+		{"a bare JSON string (Stacks, Tezos, Cardano)", 202, `"0x5a3e"`, false, false, ""},
+		{"a JSON object", 201, `{"tx_status":"PENDING","hash":"ab"}`, false, false, ""},
+		{"JSON after a byte order mark", 200, "\xef\xbb\xbf{\"hash\":\"ab\"}", false, false, ""},
+		{"a 204: empty by protocol", 204, "", false, false, ""},
+		{"a 205: empty by protocol", 205, "", false, false, ""},
+		{"status 0: not set", 0, "", false, false, ""},
+		{"a 503 is the status's to read", 503, "", false, false, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			write := RestMessage{IsWrite: true}
+			require.Equal(t, tc.onAnyChain, write.IsNotTheNodesWriteAnswer([]byte(tc.body), tc.status), "a write of a chain that did not opt in")
+			if tc.status >= 200 && tc.status < 300 {
+				hasError, _ := write.CheckResponseError([]byte(tc.body), tc.status)
+				require.Equal(t, tc.onAnyChain, hasError, "CheckResponseError agrees")
+			}
+
+			jsonOnly := RestMessage{IsWrite: true, JSONAnswersOnly: true}
+			require.Equal(t, tc.whereOptedIn, jsonOnly.IsNotTheNodesWriteAnswer([]byte(tc.body), tc.status), "a write whose chain reads only JSON")
+			if tc.status >= 200 && tc.status < 300 {
+				hasError, message := jsonOnly.CheckResponseError([]byte(tc.body), tc.status)
+				require.Equal(t, tc.whereOptedIn, hasError, "CheckResponseError agrees")
+				require.Equal(t, tc.reason, message)
+			}
+
+			read := RestMessage{JSONAnswersOnly: true}
+			require.False(t, read.IsNotTheNodesWriteAnswer([]byte(tc.body), tc.status), "a read is IsNotTheNodesAnswer's")
+			broadcast := RestMessage{Broadcast: true, JSONAnswersOnly: true}
+			require.False(t, broadcast.IsNotTheNodesWriteAnswer([]byte(tc.body), tc.status), "a broadcast the spec does not list as a write keeps the rows' reading")
 		})
 	}
 }

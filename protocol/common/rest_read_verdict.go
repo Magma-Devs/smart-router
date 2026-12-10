@@ -97,12 +97,15 @@ func restBareTableAccessDenied(status int) bool {
 	return status == http.StatusProxyAuthRequired || status == http.StatusUpgradeRequired || status == http.StatusUnavailableForLegalReasons
 }
 
-// A chain opts in to reading its REST reads' 2xx replies as JSON only by declaring plain_text in its
-// spec's errors section, an empty list included (rulebook Part V R-D6, MAG-5254;
-// spectypes.ErrorsSection.DeclaresPlainText). A method the list names keeps any 2xx body as its
-// answer. A chain that declares nothing keeps every 2xx body as the answer, an HTML page included:
-// some chains serve stored documents, HTML among them, and only the chain's list can say which
-// reads those are. The opt-in does not wait on the spec rows' rollout stage, which reads node errors
+// A chain opts in to reading its REST reads' and writes' 2xx replies as JSON only by declaring
+// plain_text in its spec's errors section, an empty list included (rulebook Part V R-D6; MAG-5254
+// for a read, MAG-6260 for a write; spectypes.ErrorsSection.DeclaresPlainText). A method the list
+// names keeps any 2xx body as its answer. A chain that declares nothing keeps every 2xx body as a
+// read's answer, an HTML page included: some chains serve stored documents, HTML among them, and
+// only the chain's list can say which reads those are. It keeps a write's empty or plain-text 2xx as
+// the answer too: the normal success of some chains' writes (Ethereum Beacon, Algorand's async
+// submit, Esplora, Arweave). A write's HTML page is never its answer, on any chain
+// (rpcInterfaceMessages.RestWriteReplyIsHTMLPage). The opt-in does not wait on the spec rows' rollout stage, which reads node errors
 // only: these replies were answers until now. As the rows do, it acts only from the specs the
 // router's image bundles (PRD §5.4).
 
@@ -131,9 +134,9 @@ func RegisterChainPlainText(chainID string, section *spectypes.ErrorsSection, bu
 	chainPlainTextLists.Store(&next)
 }
 
-// ReadsJSONAnswersOnly reports whether a 2xx reply to chainID's REST read method (ErrorRowMethod:
-// "GET /path") is its answer only when it is valid JSON: the chain declared plain_text
-// (RegisterChainPlainText), and the list does not name the method.
+// ReadsJSONAnswersOnly reports whether a 2xx reply to chainID's REST method, a read or a write
+// (ErrorRowMethod: "GET /path", "POST /path"), is its answer only when it is valid JSON: the chain
+// declared plain_text (RegisterChainPlainText), and the list does not name the method.
 func ReadsJSONAnswersOnly(chainID, method string) bool {
 	registered := chainPlainTextLists.Load()
 	if registered == nil {

@@ -1074,11 +1074,13 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	// the chain's answer about anything, on a read or a write, so the broadcast waits for a sibling
 	// and the reply never reaches the cache (tryCacheWriteResolved's node-error gate).
 	//
-	// A 2xx that is an HTML page answering a write (restMessage.IsHTMLPageInPlaceOfAWriteReply,
-	// MAG-3971) is a node error too: it is not the node's answer at all, and must not count as proof
-	// the endpoint served. So is a 2xx that is not the node's answer to a read: an HTML page, or a
-	// body that is not JSON where the chain's list reads only JSON (restMessage.IsNotTheNodesAnswer,
-	// MAG-5254). Another provider is asked.
+	// A 2xx that is not the node's answer to a write (restMessage.IsNotTheNodesWriteAnswer) is a node
+	// error too: an HTML page (MAG-3971), or a body that is not JSON, an empty or plain-text one
+	// included, where the chain's list reads only JSON (MAG-6260). It is not the node's answer at all,
+	// and must not count as proof the endpoint served: the broadcast waits for a sibling, and the
+	// write's outcome reads the copy as one that may have run. So is a 2xx that is not the node's
+	// answer to a read: an HTML page, or a body that is not JSON where the chain's list reads only
+	// JSON (restMessage.IsNotTheNodesAnswer, MAG-5254). Another provider is asked.
 	notTheNodesAnswer := restMessage.IsNotTheNodesAnswer(response.Body, response.StatusCode)
 	var isNodeError bool
 	switch {
@@ -1086,7 +1088,7 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 		isNodeError = false
 	case response.StatusCode == 0 || (response.StatusCode >= 200 && response.StatusCode < 300):
 		isNodeError = hasError && (restMessage.RefusesTransaction(response.Body) || restMessage.IsTronServletError(response.Body) ||
-			restMessage.IsHTMLPageInPlaceOfAWriteReply(response.Body) || notTheNodesAnswer)
+			restMessage.IsNotTheNodesWriteAnswer(response.Body, response.StatusCode) || notTheNodesAnswer)
 	default:
 		isNodeError = hasError
 	}
