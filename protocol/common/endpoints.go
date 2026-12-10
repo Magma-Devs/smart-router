@@ -121,9 +121,16 @@ const (
 	// router-select-provider is a strict pin: the named provider answers or the request fails, with
 	// no retry, hedge or consistency-gate reroute on another provider (MAG-5711). router-stickiness
 	// is always strict, and this header does not loosen it.
-	SELECT_PROVIDER_ALLOW_RETRY_HEADER_NAME       = "router-select-provider-allow-retry"
-	CROSS_VALIDATION_HEADER_MAX_PARTICIPANTS      = "router-cross-validation-max-participants"
-	CROSS_VALIDATION_HEADER_AGREEMENT_THRESHOLD   = "router-cross-validation-agreement-threshold"
+	SELECT_PROVIDER_ALLOW_RETRY_HEADER_NAME     = "router-select-provider-allow-retry"
+	CROSS_VALIDATION_HEADER_MAX_PARTICIPANTS    = "router-cross-validation-max-participants"
+	CROSS_VALIDATION_HEADER_AGREEMENT_THRESHOLD = "router-cross-validation-agreement-threshold"
+	// CROSS_VALIDATION_HEADER_GROUPS names the provider groups (group-label values, separated by
+	// commas) a cross-validated request may ask. A provider of any other group, primary or backup,
+	// is left out of that request, the way router-providers-block leaves a named provider out. It
+	// changes who can be asked and nothing else: the two numbers and an operator's policy apply
+	// to the providers that remain. On a request that is not cross-validated it is refused, so a
+	// caller never takes an answer from any provider for a filtered one (MAG-6214).
+	CROSS_VALIDATION_HEADER_GROUPS                = "router-cross-validation-groups"
 	CROSS_VALIDATION_ALL_PROVIDERS_HEADER_NAME    = "router-cross-validation-all-providers"
 	CROSS_VALIDATION_STATUS_HEADER_NAME           = "router-cross-validation-status"
 	CROSS_VALIDATION_AGREEING_PROVIDERS_HEADER    = "router-cross-validation-agreeing-providers"
@@ -217,6 +224,7 @@ var SPECIAL_DIRECTIVE_HEADERS = map[string]struct{}{
 	INTERNAL_PROBE_HEADER_NAME:                  {},
 	CROSS_VALIDATION_HEADER_MAX_PARTICIPANTS:    {},
 	CROSS_VALIDATION_HEADER_AGREEMENT_THRESHOLD: {},
+	CROSS_VALIDATION_HEADER_GROUPS:              {},
 }
 
 type UserData struct {

@@ -354,6 +354,25 @@ func (up *UsedProviders) createOrUseUniqueUsedProvidersForKey(key RouterKey) *Un
 	return uniqueUsedProviders
 }
 
+// ExcludeProviders leaves the given providers out of the whole request, on every extension route,
+// the way the caller's own router-providers-block list does: they join that list, so a route
+// opened later is seeded with them too, and callerBlockedEveryProvider counts them as the caller's
+// doing. The cross-validation groups header uses it for the providers outside the groups the caller
+// named (MAG-6214).
+func (up *UsedProviders) ExcludeProviders(addresses []string) {
+	if up == nil || len(addresses) == 0 {
+		return
+	}
+	up.lock.Lock()
+	defer up.lock.Unlock()
+	for _, address := range addresses {
+		up.originalUnwantedProviders[address] = struct{}{}
+		for _, unique := range up.uniqueUsedProviders {
+			unique.unwantedProviders[address] = struct{}{}
+		}
+	}
+}
+
 func (up *UsedProviders) AddUnwantedAddresses(address string, routerKey RouterKey) {
 	if up == nil {
 		utils.FormatError("UsedProviders.AddUnwantedAddresses is nil, misuse detected", nil)

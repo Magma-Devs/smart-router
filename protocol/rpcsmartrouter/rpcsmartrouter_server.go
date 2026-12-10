@@ -1132,7 +1132,27 @@ func (rpcss *RPCSmartRouterServer) validateCrossValidationCapacity(ctx context.C
 		return "", nil
 	}
 	candidateProviders, candidateGroups := rpcss.sessionManager.ProviderAndGroupCountsForRequest(addon, extensions, method, ctx)
-	if params.IncludeBackups {
+	// narrowed is the per-group candidate count of the groups the caller named with
+	// router-cross-validation-groups (MAG-6214), nil when it named none. The request can ask the
+	// providers of those groups alone, so they are all the guard counts: a group with no candidate,
+	// or a name no provider carries, adds nothing, and the request is refused below when what is
+	// left cannot fill max-participants.
+	var narrowed map[string]int
+	if len(params.Groups) > 0 {
+		all := rpcss.sessionManager.GroupCountsForRequest(addon, extensions, method, ctx)
+		narrowed = make(map[string]int, len(params.Groups))
+		candidateProviders, candidateGroups = 0, 0
+		for _, group := range params.Groups {
+			if count := all[group]; count > 0 {
+				narrowed[group] = count
+				candidateProviders += count
+				candidateGroups++
+			}
+		}
+	}
+	// A request that names its groups is not topped up from the backup tier here: max-participants: all
+	// resolves to every upstream, which the named groups cannot fill, so it is refused below either way.
+	if params.IncludeBackups && narrowed == nil {
 		// max-participants: all (MAG-2783) fans out to the backup tier too, so a backup that can serve the
 		// request is a candidate as well. The group check below still counts the primaries' groups alone,
 		// as the selection does, although the quorum counts a backup's answer under its group-label.
@@ -1179,7 +1199,10 @@ func (rpcss *RPCSmartRouterServer) validateCrossValidationCapacity(ctx context.C
 				utils.LogAttr("method", method),
 				utils.LogAttr("GUID", ctx)))
 		}
-		groupCounts := rpcss.sessionManager.GroupCountsForRequest(addon, extensions, method, ctx)
+		groupCounts := narrowed
+		if groupCounts == nil {
+			groupCounts = rpcss.sessionManager.GroupCountsForRequest(addon, extensions, method, ctx)
+		}
 		adequateGroups := relaycore.QualifyingGroupCount(groupCounts, params.AgreementThreshold)
 		if adequateGroups < params.MinGroups {
 			const sentence = "per-group cross-validation: too few candidate groups have enough providers to each reach the agreement threshold"
@@ -2988,6 +3011,14 @@ func (rpcss *RPCSmartRouterServer) ProcessRelaySend(ctx context.Context, protoco
 		// Return the processor (not nil) so SendParsedRelay can read the fail-fast reason and surface the
 		// failure-reason header to the client.
 		return relayProcessor, err
+	}
+
+	// A cross-validated request that names its provider groups asks the providers of those groups
+	// alone (MAG-6214): every other provider, primary or backup, is left out of the whole request,
+	// as a provider the caller named in router-providers-block is. Done after the capacity guard, which
+	// has already refused a request the named groups cannot fill.
+	if stateMachine.GetSelection() == relaycore.CrossValidation && crossValidationParams != nil && len(crossValidationParams.Groups) > 0 {
+		usedProviders.ExcludeProviders(rpcss.sessionManager.ProvidersOutsideGroups(crossValidationParams.Groups))
 	}
 
 	// Direct RPC flow: pass nil for availabilityDegrader since there are no provider-relay sessions.

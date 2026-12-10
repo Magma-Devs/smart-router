@@ -91,6 +91,44 @@ single response because the requested quorum of one was met. Nothing is compared
 case; `…-all-providers` and `…-agreeing-providers` each list the one provider queried, so a
 client that needs real corroboration should read those lists rather than `status` alone.
 
+### Naming the groups a request may ask
+
+A caller can limit a cross-validated request to the providers of some groups, with one more
+request header:
+
+```
+router-cross-validation-max-participants: 2
+router-cross-validation-agreement-threshold: 2
+router-cross-validation-groups: external
+```
+
+The value is one `group-label`, or several separated by commas. The providers with no label are
+the group named `default`.
+
+- **It changes who can be asked, and nothing else.** Every provider of any other group, primary
+  or backup, is left out of that request, the way `router-providers-block` leaves a named
+  provider out. The two numbers, the response headers and an operator's policy work as before,
+  on the providers that remain.
+- **Too few providers in the named groups is refused before any provider is asked**, with
+  `router-cross-validation-failure-reason: insufficient-capacity`. A name no provider carries
+  ends the same way. The router does not fill the request from another group.
+- **On a request that is not cross-validated it is refused** as invalid cross-validation headers.
+  A caller who names groups and forgets the two numbers gets an error, never an answer from
+  any provider.
+- **Where the caller's cross-validation headers are ignored, this one is ignored too:** on a
+  method in the stateful category, and on a method with `forbid-caller-cv: true`.
+- **Under an operator's policy** the header narrows the policy's cross-validation as well, with
+  or without the caller's two numbers. The policy's own rules then apply to the named groups:
+  a policy with `min-groups: 2` and a caller naming one group is refused as
+  `insufficient-groups`, and `max-participants: primary` or `all` asks for more providers than
+  the named groups hold, so it is refused as `insufficient-capacity`.
+- **It does not bring backups in.** A backup of a named group joins only where a backup would
+  join without the header.
+
+A use for it: a deployment labels its own nodes `internal` and third-party nodes `external`,
+and one client asks "what do the third-party nodes agree on" without that question ever being
+answered by one of its own nodes. Normal traffic, which sends no such header, is not affected.
+
 ### max-participants: every configured upstream
 
 `max-participants` also accepts two string values instead of a number (MAG-2783):
