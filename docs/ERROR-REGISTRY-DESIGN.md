@@ -74,13 +74,13 @@ Errors returned by the blockchain node itself (not execution/state errors).
 | 2012 | `NODE_RESOURCE_NOT_FOUND` | Resource not found at node level (SubCategoryDataScope) | Yes | JSON-RPC -32001; XRP `actNotFound`, `entryNotFound`, `objectNotFound` and the other account/object/credential not-found names (MAG-4817) |
 | 2013 | `NODE_RESOURCE_UNAVAILABLE` | Resource exists but unavailable (SubCategoryDataScope) | Yes | JSON-RPC -32002 |
 | 2014 | `NODE_GATEWAY_TIMEOUT` | Gateway timeout (HTTP 504 from provider) | Yes | HTTP 504 |
-| 2015 | `NODE_BAD_GATEWAY` | Bad gateway (HTTP 502 from provider) | Yes | HTTP 502 |
+| 2015 | `NODE_BAD_GATEWAY` | Bad gateway (HTTP 502 from provider, or a REST read's 2xx that is not JSON on a chain that declares plain_text) | Yes | HTTP 502; a REST read's non-JSON 2xx on a chain that declares `plain_text` (MAG-5254) |
 | 2016 | `NODE_UNAUTHORIZED` | Upstream rejected router credentials (HTTP 401); another provider may serve it (SubCategoryNodeCapability, MAG-2771) | Yes | JSON-RPC and gRPC `HTTPStatusContains(401)`. A REST HTTP 401 is 2018 — see §9 |
-| 2018 | `NODE_ACCESS_DENIED` | Endpoint refused the router itself — credentials, plan or quota, WAF or IP rule, proxy auth, protocol, region | Yes | REST HTTP 401, 402, 403, 407, 426, 451 |
+| 2018 | `NODE_ACCESS_DENIED` | Endpoint refused the router itself — credentials, plan or quota, WAF or IP rule, proxy auth, protocol, region. On a REST read, a 401, 402 or 403 whatever the body says (§9.6) | Yes | REST HTTP 401, 402, 403, 407, 426, 451 (a read's 407, 426 and 451 are 2020, §9.6) |
 | 2017 | `NODE_DATA_NOT_HELD` | Endpoint does not hold the requested data — pruned or never existed (SubCategoryDataScope) | Yes | gRPC 5, gRPC 11 |
 | 2019 | `NODE_ABORTED` | Node aborted the operation. On Sui, the validators' answer to a submitted transaction: consensus rejection, expired status, an input object that does not exist yet, already finalized under other signatures, or another transient processing failure. Sui's own message calls it retriable with another submission, which is the client's call; not evidence against the endpoint, so not scored. CometBFT's `broadcast_tx_commit` answers the same kind with -32603 "timed out waiting for tx to be included in a block": the transaction passed CheckTx and may still land (MAG-5325) | No | gRPC 10; CometBFT -32603 commit timeout |
-| 2020 | `NODE_UNRECOGNIZED_ERROR` | An error the router has no row for. On GraphQL (MAG-5121): an error with no code or an unknown code inside a 200, or a 4xx status GraphQL's status table does not name (400, 409, 410, 413, 415, 422, ...). On Tron (MAG-5449): a java-tron servlet error whose exception class no Tron row names, and GetBlockServlet's `id must be legal block hash.` (§9.4). The router cannot tell whose mistake it is, so it asks another provider and does not blame this one; when every provider says the same, a provider's reply is served as is | Yes | GraphQL; Tron servlet error |
-| 2021 | `NODE_URL_REFUSED` | GraphQL only (MAG-5121): HTTP 404, 405 or a redirect on GraphQL's one url. Says the configured url is wrong, so every request to it fails the same way: retried and blamed on the endpoint | Yes | HTTP 404, 405, 3xx (GraphQL) |
+| 2020 | `NODE_UNRECOGNIZED_ERROR` | An error the router has no row for. On GraphQL (MAG-5121): an error with no code or an unknown code inside a 200, or a 4xx status GraphQL's status table does not name (400, 409, 410, 413, 415, 422, ...). On Tron (MAG-5449): a java-tron servlet error whose exception class no Tron row names, and GetBlockServlet's `id must be legal block hash.` (§9.4). On a REST read (MAG-5254, §9.6): a bare 409, a 407, 426 or 451, a 4xx no status row names, and any reply no row reads. The router cannot tell whose mistake it is, so it asks another provider and does not blame this one; when every provider says the same, a provider's reply is served as is | Yes | GraphQL; REST read; Tron servlet error |
+| 2021 | `NODE_URL_REFUSED` | GraphQL (MAG-5121): HTTP 404, 405 or a redirect on GraphQL's one url. REST (MAG-5254, §9.6): a redirect the router does not follow: a read's off its configured site, and a write's other than its own site's 307 or 308; the attempt gets no answer, and the client's reply is the router's own 502. Says the configured url is wrong, so every request to it fails the same way: retried and blamed on the endpoint (on REST, once another provider answered the same request) | Yes | HTTP 404, 405, 3xx (GraphQL); 1xx, 3xx not followed (REST) |
 | 2022 | `NODE_UNLISTED_SERVER_ERROR` | REST (MAG-5490): a 5xx no status row names. A provider fault: retried and blamed. May have reached the node, like a 502 or 504. A body a chain's own row reads is the node's answer instead, with that row's verdict (§9.2) | Yes | HTTP 505–511, 528, 529, 531–599 (REST) |
 | 2025 | `NODE_HTTP2_RATE_LIMITED` | JSON-RPC and REST (MAG-5487): the server asked the router to slow down at the HTTP/2 layer on a stream it had received, a stream reset with ENHANCE_YOUR_CALM or a GOAWAY with it that closed the connection while the stream was in flight (SubCategoryRateLimit). Held off and not scored, as 2005 is. May have reached the node, so a write cut off this way is unclear. A GOAWAY for a stream the server never received is 2005. Read from the transport's error only, never from a node's reply. gRPC reads the same frame as the node's status, 2005 (MAG-5865) | Yes | Go's HTTP/2 transport: `stream error: ...; ENHANCE_YOUR_CALM`, `server sent GOAWAY and closed the connection; ... ErrCode=ENHANCE_YOUR_CALM` |
 | 2023 | `NODE_SUBSCRIPTION_LIMIT` | WebSocket subscribe: the connection already holds as many subscriptions as the node allows one client, or already holds this one. The router puts many clients' subscriptions on one upstream connection, so CometBFT's default of 5 per client is routine. The node's truthful limit: neither scored nor held off | Yes | CometBFT -32603 `max_subscriptions_per_client N reached`, `already subscribed` (the whole data); `broadcast_tx_commit` refuses with the first before it sends the transaction, also under a GET URI request's 500 |
@@ -786,10 +786,11 @@ unchanged. What "node error" changes is the same as on JSON-RPC:
   as the result (the empty-404 incident: a gateway's empty 404 ended the fan-out while the other
   vendor broadcast the transaction). This is the whole of what MAG-3972/3974/3976 need.
 - The error registry classifies the reply, and its REST status rows decide the rest.
-- Every REST node error is counted the way a JSON-RPC one is (`smartrouter_errors_total`,
-  `router-identified-node-error: true` on the reply), recorded in the request's `relay_end` as a
-  `node_error` attempt, and logged as "received node error reply from provider" at DEBUG. It is
-  not cached — no non-2xx reply ever was.
+- Every REST node error is counted the way a JSON-RPC one is (`smartrouter_errors_total`), recorded
+  in the request's `relay_end` as a `node_error` attempt, and logged as "received node error reply
+  from provider" at DEBUG. The reply carries `router-identified-node-error: true` only when its body
+  is a JSON error document and its status is not 401, 402 or 403 (§9.6). It is not cached — no
+  non-2xx reply ever was.
 
 ### 9.1 Status rows — current verdicts
 
@@ -879,11 +880,11 @@ The generic REST rows, for every chain:
 | body: "endpoint/route/path not found" | `NODE_ENDPOINT_NOT_FOUND` | yes | no (node-capability) |
 | body: "method not allowed" | `NODE_METHOD_NOT_ALLOWED` | yes | no (node-capability) |
 | `400` `406` `411` `412` `414`–`417` `428` `431` | `USER_INVALID_REQUEST` | no | no |
-| `401` `402` `403` `407` `426` `451` | `NODE_ACCESS_DENIED` (2018) | yes | no (node-capability) |
+| `401` `402` `403` `407` `426` `451` | `NODE_ACCESS_DENIED` (2018); a read's `407` `426` `451`: `NODE_UNRECOGNIZED_ERROR` (2020, §9.6) | yes | no (node-capability) |
 | `404` | `NODE_DATA_NOT_HELD` | yes | no (data-scope) |
 | `405` | `NODE_METHOD_NOT_ALLOWED` | yes | no (node-capability) |
 | `408` | `NODE_SERVICE_UNAVAILABLE` | yes | yes |
-| `409` | `CHAIN_TX_ALREADY_KNOWN` | no | no |
+| `409` | `CHAIN_TX_ALREADY_KNOWN`; a read's: `NODE_UNRECOGNIZED_ERROR` (2020, §9.6) | no; a read's yes | no |
 | `410` | `CHAIN_STATE_PRUNED` | yes | no (data-scope) |
 | `413` | `USER_REQUEST_TOO_LARGE` | no | no |
 | `422` | `USER_INVALID_PARAMS` | no | no |
@@ -893,7 +894,7 @@ The generic REST rows, for every chain:
 | `502` `504` | `NODE_BAD_GATEWAY` / `NODE_GATEWAY_TIMEOUT` | yes | yes |
 | Aptos (chain row): an Aptos error with `error_code` `mempool_is_full`, which Aptos sends under `507` | `CHAIN_MEMPOOL_FULL` | no | no |
 | any other `5xx` (`505`–`511`, `528`, `529`, `531`–`599`) | `NODE_UNLISTED_SERVER_ERROR` (2022) | yes | yes |
-| no row (including every `3xx`) | `UNKNOWN_ERROR` | yes | no, but **scored** by the availability gate |
+| no row (including every `3xx`) | `UNKNOWN_ERROR`; on a read anything else no row reads is `NODE_UNRECOGNIZED_ERROR` (2020, §9.6), and a `1xx` or `3xx` never gets here: it is no answer, `NODE_URL_REFUSED` (2021) | yes | no, but **scored** by the availability gate; on a read not scored |
 
 Two rules hold the "at fault" column together:
 
@@ -980,13 +981,17 @@ reading was the wrong one.
    500. See the second rule in 9.1.
 3. **A 404 is retried.** It keeps the lagging-node and gateway case working, at up to 3 upstream
    calls per not-found read, which is the dominant REST read pattern (a client polling for an
-   unmined transaction). Accepted together with 6, which is what makes the cost bearable.
+   unmined transaction). Accepted together with 6, which is what makes the cost bearable. On a path
+   the spec does not list, a read's 404 ends the request after the first provider since MAG-5254
+   (§9.6): the node does not serve the path.
 4. **400, 409, 413 and 422 are not retried.** The research doc made every blockchain
    error retryable only because it deferred retry-worthiness to a later step; the probe data
    settles it, and no other node can answer these. 405 and 501 were in this list until MAG-2771:
    each is the gateway's own refusal of a verb or a route, which another provider may not share,
-   so both are now retried (decision 11).
-5. **Message rows above status rows.** The ordering contract in 9.1.
+   so both are now retried (decision 11). On a REST read a bare 409 is retried since MAG-5254: it is
+   no transaction there, and another provider may serve the read (§9.6).
+5. **Message rows above status rows.** The ordering contract in 9.1. On a REST read a 401, 402 or
+   403 is decided by its status ahead of every row since MAG-5254 (§9.6).
 6. **A node error reply logs at DEBUG**, not ERROR, whether or not the endpoint is at fault. The
    metric is unchanged (`LogCodedNodeAnswer` fires `EmitErrorMetric` exactly as `LogCodedError`
    does), so `smartrouter_errors_total` keeps counting every attempt, and the request's
@@ -1079,7 +1084,96 @@ Every other 2xx body also stays a success, because real chains answer a write wi
 The response headers (`Content-Type: text/html`, Cloudflare's `cf-mitigated`) are not read: the
 shared check receives only the body and the status.
 
-A read's 2xx is not affected.
+A read's 2xx is read by §9.6: an HTML page is its answer unless its chain declared `plain_text`.
+
+### 9.6 A REST read's reply, in the chapter's order (MAG-5254)
+
+Rulebook Part V §3.1 to §3.5 orders the checks on a reply to a REST read. The router's rows read
+the reply first, as on every interface (the chain's rows, then the REST table above), and
+`common.RESTReadVerdict` puts the chapter's rules on top, in the sender (`sendRESTRelay`) and in the
+results manager alike. A read is a request that is neither a write (stateful) nor a broadcast
+(`RestMessage.IsRead`; an unlisted `POST /cosmos/tx/v1beta1/txs` is a broadcast), and the sender, the
+results manager and the prefix (`ReplyContext.RESTRead`) share that one notion. A write and a
+broadcast keep the rows' verdict: what their reply proves about the transaction is the write
+outcome's to read. Only a redirect is read alike on both: one the request did not follow is no
+answer (below). GraphQL reads its own rows (MAG-5121) and is unchanged.
+
+| A read's reply | Verdict | Retried | At fault |
+| --- | --- | --- | --- |
+| a 2xx that is not valid JSON (an HTML page, text, an empty body), on a chain that declared `plain_text` and a method the list does not name (`RestMessage.IsNotTheNodesAnswer`) | `NODE_BAD_GATEWAY` | yes | yes, once another provider answered the same request |
+| `401` `402` `403`, whatever the body (also ahead of the chain's spec rows, `ClassifyPrefix`) | `NODE_ACCESS_DENIED` | yes | no |
+| `1xx` `3xx` the read did not follow: off the configured url's own site, https to http, past ten hops, or a 301, 302 or 303 to a read of another method than GET or HEAD (`routersession.RedirectsSameSite`); the attempt ends with no answer | `NODE_URL_REFUSED` | yes | yes, once another provider answered the same request |
+| a bare `409`, the `407` `426` `451` the table reads as access denied, a `4xx` no row names, anything no row reads | `NODE_UNRECOGNIZED_ERROR` | yes | no, and not scored |
+| anything else | the rows' verdict | as above | as above |
+
+**The JSON-only rule is a chain's opt-in.** A chain whose spec's errors section declares `plain_text`,
+an empty list included, reads its REST reads' 2xx answers as JSON only, except on the methods the list
+names; any valid JSON value is an answer, a bare string included (R-D6). A chain that declares nothing
+keeps every 2xx body as the answer, an HTML page included: some chains serve stored documents, HTML
+among them (Arweave's transaction data), and only the chain's list can say which reads those are.
+The opt-in does not wait on the spec rows' stage, whose go/no-go reads node errors only and cannot see
+these replies; like the rows, it acts only from the bundled specs (`common.RegisterChainPlainText`).
+JSON decoding keeps `"plain_text": []` apart from a missing key, and the merge keeps it on every chain
+that imports the one that declares it (`ErrorsSection.DeclaresPlainText`): a child of an opted-in
+chain is opted in too, whatever its `inherit` says (PRD §2.1, revision 15), and can only name more
+methods. The validator refuses an entry that
+is not `"VERB name"` (the verb, one space, then the api's name as the spec writes it, spaces
+included) or that names no REST api the chain or an import declares
+(`specvalidate.plainTextAPIs`): the list matches a read's method exactly, so a typo would leave the
+read it meant JSON-only.
+
+**Redirects: a read follows its own site's, a write its own site's 307 or 308** (Avi, 2026-12-06 and
+2026-12-08). A REST read follows a redirect to the configured url's own host or a subdomain of it
+(the hostname, the port ignored), http to https allowed and never https to http, up to ten hops (`routersession.RedirectsSameSite`).
+Arweave's gateway answers a read of `/{id}` by redirecting to a subdomain of its own, and only the
+site the operator configured may answer for it. A GET or HEAD read follows any such redirect. A read
+of another method (java-tron's HTTP API reads by POST) follows a 307 or 308 only, which Go sends
+again with its method and body; a 301, 302 or 303 would turn it into a GET without its body, another
+request, so it is not followed (`followsRedirect`). Each followed hop carries the url's auth headers,
+as Go's client forwards them on a same-site hop, and its `auth-query`, which the router adds to the
+hop as to the first request. A redirect anywhere else is not followed: the url's headers would go
+with it. A write or a broadcast follows its own site's 307 or 308 only, whatever its method
+(`RedirectsSameSiteResend`, from `RestMessage.IsRead` through `routersession.RESTRedirects`; Avi,
+2026-12-08): Go sends that hop again with the same method and body, and the server that answered it
+did not take the request, so the transaction is delivered once. A 301, 302 or 303 would turn the
+write into a GET without its body, and a redirect off the url's own site would send the signed
+transaction somewhere the operator did not configure: neither is followed. A redirect the request did
+not follow ends the attempt with no answer (`routersession.ErrRedirectNotFollowed`, `NODE_URL_REFUSED`), on a write as
+on a read, so the write's outcome can read it; it is the upstream's answer, not a router protocol
+error (`isProtocolFailure`). The checks (boot verification, the spec re-verifier, `smart-router
+health`, `smart-router test`) send through chainlib's REST proxy with the same policy, so a url that
+redirects off-site fails its checks as it fails its relays.
+
+**A read fault's endpoint strike counts only once another provider answered the same request.** A
+2xx that is not the node's answer and a redirect not followed are held in the request's
+`readFaultHolder`, as a GraphQL read's errors-document fault is (MAG-5417): the endpoint strike
+(`--bench-after`) counts only once another provider answered the same request, and not at all when
+none did. The provider's score is not held: `shouldFailSessionForResult` scores an unfollowed
+redirect (an error) and a non-JSON 2xx (a retryable node error no carve-out excuses) at once. The
+read is still retried.
+
+**What the client gets when no provider's redirect was followed** is the router's own 502, with main's
+sentence for no answer: `no answer from upstream: the url answered with a redirect, which the router
+does not follow`. Nothing of the redirect reaches the client: no `Location`, no body. The REST endpoint
+poller follows the same rule as a read and fails its poll on a redirect it did not follow, so a url's
+polls and relays agree.
+
+On a path the spec does not list (the relay policy's `UnlistedMethodRefused`), a read's `404`, `405`
+or `501` ends the request after the first provider, and every other reply asks another: a `401`,
+`402` or `403` is the provider refusing the router, not the path, and any other status (a `409`, a
+`418`, a reply no row reads) is not the node saying the path isn't there
+(`ResultsSummary.HasNodeCapabilityRefusal`). A broadcast the spec does not list keeps main's rule:
+only a capability refusal ends it, so a `404` from one node does not.
+
+`router-identified-node-error: true` goes only on a reply whose body is a JSON object or array, and
+never on a `401`, `402` or `403` (a `429` is never a node error). A page, plain text or an empty body
+goes back without it. That is narrower than the chapter's "the chain's REST error shape": no spec
+carries REST error shapes yet, and a JSON document is the shape every REST node in the catalog writes
+its errors in.
+
+`smartrouter_errors_total{error_name="NODE_ACCESS_DENIED", apiInterface="rest"}` now counts every
+provider refusal of the router on a REST read, whatever its body said, so an alert on a dead key can
+read it.
 
 ## 10. A broadcast refused inside a success (MAG-5323)
 
@@ -1261,7 +1355,8 @@ form; `TestClassificationOrderKeepsTodaysVerdicts` holds Bitcoin's `-26` fee tex
 **Inheritance.** `DoExpandSpec` merges a chain's `errors` section with its imports' as it merges the
 api collections (`spectypes.MergeErrorsSections`): the chain's new rows first, then each import's rows
 in import order, a replaced row in its parent row's place, a disabled one dropped, a diamond's rows
-once; shapes the same way whatever `inherit` says; `plain_text` adds the imports' methods;
+once; shapes the same way whatever `inherit` says; `plain_text` adds the imports' methods, and a list any of them declares, an empty one included,
+stays a list (the chain's opt-in, MAG-5254);
 `write_rows` is the chain's own. What a chain takes from its imports is one method's answer,
 `ErrorsSection.TakesFromParents(part)` for rows, shapes, `plain_text` and `write_rows`, which the merge
 reads for each: `inherit: false` drops the rows only, and a section the router can't read, the refused
@@ -1313,8 +1408,8 @@ source: these tests don't fetch it.
 rows and acts on none; `reads` lets them decide reads, ahead of the family table, in the results
 manager and in each sender (the JSON-RPC status pass, MAG-1870, still runs after them); `all` reads
 and writes, and a chain's `write_rows` acts on the interfaces it declares
-(`smartrouter_spec_write_rows`). Only a policy from the specs the router's image bundles acts (PRD §5.4,
+(`smartrouter_spec_write_rows`). Only a policy from a bundle (`--bundled-spec-dir`) acts (PRD §5.4,
 MAG-5601): with a bundle every chain's section is the bundled one, whatever `--use-static-spec` source
-its apis came from; a router without a bundle (outside its image) counts its sources' rows and never
-uses them, and its boot warns when the stage is past `shadow`. The family tables stay in code at every stage; they go in the release
+its apis came from; a router without a bundle, as the released image is, counts its sources' rows and
+never uses them, and its boot warns when the stage is past `shadow`. The family tables stay in code at every stage; they go in the release
 after `all` passes its canary.

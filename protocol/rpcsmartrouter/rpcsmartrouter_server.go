@@ -1,9 +1,11 @@
 package rpcsmartrouter
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -1541,13 +1543,7 @@ func (rpcss *RPCSmartRouterServer) SendRelay(
 	guid, _ := utils.GetUniqueIdentifier(ctx)
 	tracing.RecordRelayAttributes(span, guid, chainId, apiInterface)
 	if tracing.IsTraceBodyEnabled() {
-		// Not parsed yet, so the interface decides: a GraphQL write's signed bytes never leave the
-		// router in a span either (MAG-5122).
-		traced := req
-		if apiInterface == spectypes.APIInterfaceGraphQL {
-			traced = rpcInterfaceMessages.RedactGraphQLSignedBytes(req)
-		}
-		tracing.RecordBody(span, tracing.AttrRelayRequestBody, []byte(traced))
+		tracing.RecordBody(span, tracing.AttrRelayRequestBody, []byte(traceableRequestBody(apiInterface, req, metadata)))
 	}
 
 	protocolMessage, err := rpcss.ParseRelay(ctx, url, req, connectionType, dappID, consumerIp, metadata)
@@ -1612,6 +1608,15 @@ func (rpcss *RPCSmartRouterServer) ParseRelay(
 
 	rpcss.HandleDirectiveHeadersForMessage(chainMessage, directiveHeaders)
 
+	// A REST HEAD is parsed on the GET collection unless the spec has a HEAD one (MAG-3525): the relay
+	// carries the method of the collection it was parsed on, the one the node is sent, so a HEAD sent as
+	// a GET has the GET's cache key, and only the listener's reply drops the body.
+	if connectionType == http.MethodHead && rpcss.listenEndpoint != nil && rpcss.listenEndpoint.ApiInterface == spectypes.APIInterfaceRest {
+		if collection := chainMessage.GetApiCollection(); collection != nil && collection.CollectionData.Type != "" {
+			connectionType = collection.CollectionData.Type
+		}
+	}
+
 	// do this in a loop with retry attempts, configurable via a flag, limited by the number of endpoints
 	reqBlock, _ := chainMessage.RequestedBlock()
 	// RelayPrivateData.SeenBlock is the "highest block known to have existed" carried with the
@@ -1661,6 +1666,18 @@ type unclearWriteError struct {
 func (e *unclearWriteError) Error() string {
 	return "transaction status unclear: " + e.reason + "; the transaction may already have been submitted — verify on-chain before resubmitting"
 }
+
+// WriteOutcomeUnknownMessage makes an unclear write a common.WriteOutcomeUnknown: a listener that
+// states no write verdict of its own (REST, MAG-5255) answers it with OUTCOME_UNKNOWN and Part I's
+// sentence, the one JSON-RPC, Tendermint RPC and gRPC's transaction methods send for a write whose
+// outcome is unknown. The reason is the router's own account: it stays in the error, which the
+// router's log lines and relay_end carry, and out of the client's reply. No hash here: REST computes
+// none yet (ticket 5257). The gRPC listener reads RouterSentence instead.
+func (e *unclearWriteError) WriteOutcomeUnknownMessage() string {
+	return unknownWriteMessage("")
+}
+
+var _ common.WriteOutcomeUnknown = (*unclearWriteError)(nil)
 
 // RouterSentence is the whole message: the router wrote it from fixed words, so the gRPC listener
 // answers the caller with it (common.RouterSentence).
@@ -1986,14 +2003,34 @@ func graphQLWriteCopyThrottled(message chainlib.ChainMessageForSend, statusCode 
 	return ok && graphQLMessage != nil && !graphQLMessage.HasWriteRows()
 }
 
+// traceableRequestBody is req as a span records it, metadata the request's headers. The request is
+// not parsed yet, so the interface decides: a GraphQL or REST write's signed bytes never leave the
+// router in a span, so any long base64 or hex run is taken out of those bodies (MAG-5122, MAG-5256),
+// a REST form's too, and a REST body that is neither JSON nor a form (Aptos's BCS, raw CBOR:
+// rpcInterfaceMessages.RESTBodyIsOpaque) is recorded as its length only.
+func traceableRequestBody(apiInterface, req string, metadata []pairingtypes.Metadata) string {
+	switch apiInterface {
+	case spectypes.APIInterfaceGraphQL:
+		return rpcInterfaceMessages.RedactGraphQLSignedBytes(req)
+	case spectypes.APIInterfaceRest:
+		if rpcInterfaceMessages.RESTBodyIsOpaque(rpcInterfaceMessages.RESTContentType(metadata), []byte(req)) {
+			return rpcInterfaceMessages.OpaqueBodyForLog(len(req))
+		}
+		return rpcInterfaceMessages.RedactRESTSignedBytes(req)
+	default:
+		return req
+	}
+}
+
 // writeCopyNotSent reports whether the router's own transport proves that no byte of a write copy
 // left it (Part I R-L "not sent"): its dialer failed before a connection opened. The name did not
 // resolve, the connection was refused, the network or the host was unreachable, or a proxy's dial
-// failed. Never a timeout, since a timed-out dial and a timed-out reply read the same, and never
-// reply text, since a node's body can say anything.
+// failed. Never a timeout, since a timed-out dial and a timed-out reply read the same, never reply
+// text, since a node's body can say anything, and never a dial after a redirect
+// (routersession.ErrFailedAfterRedirect): the server that sent the redirect had the write.
 func writeCopyNotSent(err error) bool {
 	var netErr net.Error
-	if err == nil || (errors.As(err, &netErr) && netErr.Timeout()) {
+	if err == nil || errors.Is(err, routersession.ErrFailedAfterRedirect) || (errors.As(err, &netErr) && netErr.Timeout()) {
 		return false
 	}
 	var opErr *net.OpError
@@ -2410,12 +2447,12 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 
 	// Both failure returns below ask the same question, and the answer cannot differ between them.
 	// Memoised so the results snapshot and its two locks are taken once.
-	// nil when the write's outcome is known, otherwise the error naming why it is not. REST's and
-	// GraphQL's: a JSON-RPC or Tendermint RPC write states its verdict itself (verdictOfWrite), and a
-	// reply that verdict leaves to the node goes back as it came, never as the unclear reply. Defense
-	// in depth: no reply the verdict forwards is one unclearWriteOutcomeFor finds unclear, since a
-	// status that may have reached the node is read by its status, so the guard changes no reply
-	// today; it keeps a future rule from putting REST's reply on such a write.
+	// nil when the write's outcome is known, otherwise the error naming why it is not. GraphQL's: a
+	// JSON-RPC, Tendermint RPC or REST write states its verdict itself (verdictOfWrite), and a reply
+	// that verdict leaves to the node goes back as it came, never as the unclear reply. Defense in
+	// depth: no reply the verdict forwards is one unclearWriteOutcomeFor finds unclear, since a status
+	// that may have reached the node is read by its status, so the guard changes no reply today; it
+	// keeps a future rule from putting the unclear reply on such a write.
 	var unknownWriteOnce sync.Once
 	var unknownWriteAnswer *unclearWriteError
 	unknownWrite := func() *unclearWriteError {
@@ -2427,14 +2464,14 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 		})
 		return unknownWriteAnswer
 	}
-	// A JSON-RPC or Tendermint RPC write states its verdict itself (MAG-5232, write_outcome.go), in
-	// place of unknownWrite, which stays REST's and GraphQL's.
+	// A JSON-RPC, Tendermint RPC or REST write states its verdict itself (MAG-5232, MAG-5256,
+	// write_outcome.go), in place of unknownWrite, which stays GraphQL's.
 	var writeVerdictOnce sync.Once
 	var writeVerdictAnswer writeVerdict
 	var hasWriteVerdict bool
 	verdictOfWrite := func() (writeVerdict, bool) {
 		writeVerdictOnce.Do(func() {
-			writeVerdictAnswer, hasWriteVerdict = writeVerdictFor(protocolMessage, relayProcessor, rpcss.directRelayChainScope())
+			writeVerdictAnswer, hasWriteVerdict = writeVerdictFor(protocolMessage, relayProcessor, rpcss.directRelayChainScope(), rpcss.listenEndpoint.ChainID)
 		})
 		return writeVerdictAnswer, hasWriteVerdict
 	}
@@ -2488,7 +2525,13 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 		// "Selected provider is not configured"), the one router reply to a write that is not HTTP 200
 		// (MAG-5232), and passes this reply's headers on; only this function knows the request is a
 		// write.
-		if (isGraphQLWrite(protocolMessage) || statesWriteOutcome(protocolMessage)) && errors.Is(err, routersession.SelectedProviderNotConfiguredError) {
+		//
+		// A REST write whose router-providers-block names every provider that could serve it is refused
+		// the same way (routersession.ProvidersBlockedByCallerError, scoped to the request's route): the
+		// REST listener answers that request with 400 and REQUEST_REFUSED (MAG-5255), and nothing was
+		// sent, so the reply says not_sent (MAG-5256).
+		if (isGraphQLWrite(protocolMessage) || statesWriteOutcome(protocolMessage)) && (errors.Is(err, routersession.SelectedProviderNotConfiguredError) ||
+			(isRESTWrite(protocolMessage) && errors.Is(err, routersession.ProvidersBlockedByCallerError))) {
 			refused, ok := refusedBeforeDispatch()
 			if !ok {
 				refused = &common.RelayResult{}
@@ -2509,8 +2552,9 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 		// say what was tried. unknownWrite is true only for a processor that dispatched, so the
 		// processor is never nil there.
 		//
-		// A JSON-RPC or Tendermint RPC write gets the router's reply that states its verdict: unknown
-		// when a copy it dispatched is still silent, not sent when none was dispatched (MAG-5232).
+		// A JSON-RPC, Tendermint RPC or REST write gets the router's reply that states its verdict:
+		// unknown when a copy it dispatched is still silent, not sent when none was dispatched
+		// (MAG-5232, MAG-5256).
 		if verdict, ok := verdictOfWrite(); ok {
 			dispatched := relayProcessor.GetUsedProviders().SessionsDispatched()
 			if dispatched == 0 {
@@ -2689,13 +2733,13 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 	// Safe to hoist: unclearWriteOutcomeFor returns nil unless this is a stateful relay with no
 	// successes, so a served write and every read are unaffected.
 	//
-	// A JSON-RPC or Tendermint RPC write states its verdict (MAG-5232): an unknown or not-sent write
-	// gets the router's reply, and a rejected one the node's best-ranked reply as it came, with
-	// Router-Write-Outcome and Router-Tx-Hash. An accepted EVM write has its verdict already
+	// A JSON-RPC, Tendermint RPC or REST write states its verdict (MAG-5232, MAG-5256): an unknown or
+	// not-sent write gets the router's reply, and a rejected one the node's best-ranked reply as it
+	// came, with Router-Write-Outcome and Router-Tx-Hash. An accepted EVM write has its verdict already
 	// (MAG-5242): accepted beats unknown, so a copy still silent beside it changes nothing.
 	if verdict, ok := verdictOfWrite(); ok && !evmWriteAccepted {
 		if verdict.outcome == writeOutcomeRejected {
-			stampWriteOutcome(returnedResult, writeOutcomeRejected, rpcss.writeTxHash(protocolMessage))
+			stampWriteOutcome(returnedResult, writeOutcomeRejected, rpcss.writeTxHash(protocolMessage, returnedResult.GetReply().GetData()))
 		} else {
 			if analytics != nil {
 				analytics.Success = false
@@ -7263,7 +7307,8 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		// The router's own protocol-error count (MAG-4718). Recorded here, in the branch where the
 		// sender itself failed, because this is the one place every cut isProtocolFailure makes is
 		// structural: an upstream status reaches this branch only as the JSON-RPC sender's
-		// HTTPStatusError (REST statuses take the status branch below), and the refusals above return
+		// HTTPStatusError or a redirect the REST sender did not follow, both answers isProtocolFailure
+		// leaves out (other REST statuses take the status branch below), and the refusals above return
 		// before any sender runs. Two kinds of attempt stay out, as they do for node errors (review
 		// 626-5): the router's own health check, which is not a client request, and a write (the
 		// stateful category, the same test the relay state machine selects Stateful by).
@@ -7274,9 +7319,14 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 				relayEndMethod(chainMessage.GetApi().Name, requestNamedByURL(rpcss.listenEndpoint.ApiInterface, originalRequestData)))
 		}
 
-		// Apply health tracking based on error classification.
+		// Apply health tracking based on error classification. A redirect the REST sender did not
+		// follow counts against the provider only once another provider answered the same request
+		// (readFaultHolder, MAG-5254); every other failure counts at once.
 		if shouldMarkUnhealthy && targetEndpoint != nil {
-			targetEndpoint.MarkUnhealthy(endpointDisableReasonFor(classified))
+			strike := func() { targetEndpoint.MarkUnhealthy(endpointDisableReasonFor(classified)) }
+			if routerHealthCheck || !errors.Is(err, routersession.ErrRedirectNotFollowed) || !readFaultHolderOf(ctx).hold(strike) {
+				strike()
+			}
 		}
 
 		return relayLatency, err
@@ -7415,7 +7465,7 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		// answers the same request, and counts only then (MAG-5417, readFaultHolder). The router's
 		// own health check is not a client request, and counts at once as before.
 		strike := func() { targetEndpoint.MarkUnhealthy(routersession.EndpointDisableNodeError) }
-		if routerHealthCheck || !readFaultInErrorsDocument(chainMessage, result) || !readFaultHolderOf(ctx).hold(strike) {
+		if routerHealthCheck || !heldReadFault(chainMessage, result) || !readFaultHolderOf(ctx).hold(strike) {
 			strike()
 		}
 	} else if targetEndpoint != nil && relayProvesEndpointHealthy(result) {
@@ -7570,7 +7620,12 @@ func (rpcss *RPCSmartRouterServer) getExtensionsFromDirectiveHeaders(directiveHe
 	if ok {
 		utils.FormatTrace("[Archive Debug] Found extension override header", utils.LogAttr("extensionsStr", extensionsStr))
 		extensions := strings.Split(extensionsStr, ",")
-		_, extensions, _ = rpcss.chainParser.SeparateAddonsExtensions(context.Background(), extensions)
+		var unknownErr error
+		_, extensions, unknownErr = rpcss.chainParser.SeparateAddonsExtensions(context.Background(), extensions)
+		if unknownErr != nil {
+			// The relay goes on without the name: say which one was dropped (MAG-5731).
+			utils.FormatDebugErr("ignoring an extension override name this spec does not define", unknownErr)
+		}
 		utils.FormatTrace("[Archive Debug] Processed extensions", utils.LogAttr("extensions", extensions))
 		if len(extensions) == 1 && extensions[0] == "none" {
 			// none eliminates existing extensions
@@ -8717,7 +8772,15 @@ func httpStatusRelayError(statusCode int, reply *pairingtypes.RelayReply) error 
 // gateway's 401, 403 or 404 page, an empty body) is not the node's answer: it is forwarded as is,
 // without the header (MAG-5072, Omer 12 Nov), as a refused 429 already is (MAG-3030). An error a
 // node reports inside a JSON-RPC result (Tendermint's response code, XRPL's engine result) is
-// still its answer and keeps the header. Other interfaces are unchanged.
+// still its answer and keeps the header. On REST (MAG-5254 item 10) the header goes only on a reply
+// whose body is a JSON error document, an object or an array, the shape every REST node writes its
+// errors in, and never on a 401, 402 or 403: those are the provider refusing the router, not the node
+// answering the request (a 429 is never a node error). An HTML page, plain text or an empty body is
+// forwarded without it. The body read is the one the client gets: a read's 5xx the relay failed by
+// its status (a 502, a 504, a 5xx no row names) goes back as the upstream's own body, from the failed
+// relay's client-facing verdict and not from a reply. A write's goes back as the router's own
+// unclear-write reply (withUnclearWriteStatus), which is no node's answer. Other interfaces are
+// unchanged.
 func identifiedNodeError(protocolMessage chainlib.ProtocolMessage, relayResult *common.RelayResult) bool {
 	if relayResult == nil || !relayResult.IsNodeError {
 		return false
@@ -8728,8 +8791,23 @@ func identifiedNodeError(protocolMessage chainlib.ProtocolMessage, relayResult *
 	switch protocolMessage.GetApiCollection().CollectionData.ApiInterface {
 	case spectypes.APIInterfaceJsonRPC, spectypes.APIInterfaceTendermintRPC:
 		return rpcInterfaceMessages.IsJsonrpcReply(relayResult.GetReply().GetData())
+	case spectypes.APIInterfaceRest:
+		body := relayResult.GetReply().GetData()
+		if cf := relayResult.GetClientFacing(); cf != nil && cf.UpstreamStatus != 0 {
+			if restMessage, ok := protocolMessage.GetRPCMessage().(*rpcInterfaceMessages.RestMessage); ok && restMessage.IsRead() {
+				body = cf.UpstreamBody
+			}
+		}
+		return !common.RESTStatusRefusesRouter(relayResult.StatusCode) && isJSONErrorDocument(body)
 	}
 	return true
+}
+
+// isJSONErrorDocument reports whether a REST reply's body is a JSON object or array: an error
+// document a node wrote, and not a gateway's page, text or nothing.
+func isJSONErrorDocument(body []byte) bool {
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(body), []byte("\xef\xbb\xbf")))
+	return len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') && json.Valid(trimmed)
 }
 
 // redactNodeReply withholds the secrets in a node's error reply (utils.RedactSecrets). A reply

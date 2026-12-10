@@ -2644,11 +2644,12 @@ func expandInternalPaths(nodeUrls []common.NodeUrl, internalPaths []string, serv
 				continue
 			}
 			generated := nodeUrl
-			if strings.HasSuffix(nodeUrl.Url, internalPath) {
-				// The url already ENDS in this path — an operator who baked the
-				// version into the url instead of declaring `internal-path`
-				// (`https://vendor/rpc/v0_8`, no field). It is the endpoint for
-				// that path as it stands; appending would ask the vendor for
+			if common.NodeURLEndsInPath(nodeUrl.Url, internalPath) {
+				// The url's path already ENDS in this path — an operator who baked
+				// the version into the url instead of declaring `internal-path`
+				// (`https://vendor/rpc/v0_8`, no field), a key in its query or a
+				// trailing slash after it included (MAG-5259). It is the endpoint
+				// for that path as it stands; appending would ask the vendor for
 				// `/rpc/v0_8/rpc/v0_8`. On a spec with a root collection it also
 				// stays the root endpoint, added below, which is what that config
 				// serves today.
@@ -4120,9 +4121,9 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 	// the bound global at registration time, which raced probe goroutines reading it. Applied to the
 	// atomic global in RunE via routersession.SetDebugProbes.
 	cmdRPCSmartRouter.Flags().Bool(DebugProbesFlagName, false, "adding information to probes")
-	cmdRPCSmartRouter.Flags().StringArray(common.UseStaticSpecFlag, nil, "load specs from file, directory, or remote URL (GitHub/GitLab) over the bundled specs: their api definitions only, the error rows stay the bundled ones. Can be specified multiple times; later sources override earlier ones for same chain ID. A source that fails leaves the bundled specs")
-	cmdRPCSmartRouter.Flags().String(common.BundledSpecDirFlag, common.DefaultBundledSpecDir, "folder of the lava-specs commit the image bundles, with its SPEC_COMMIT: the specs the router boots on with no --use-static-spec and falls back to. No folder there (outside the image) means no bundle")
-	cmdRPCSmartRouter.Flags().String(common.SpecErrorRowsStageFlag, string(common.SpecRowsStageShadow), "which replies a chain's spec error rows decide (shadow|reads|all): shadow counts them beside the router's own rows (smartrouter_spec_error_rows_*), reads lets them decide reads, all reads and writes with each chain's write_rows. Only the specs the image bundles act: a router without a bundle counts its --use-static-spec rows, never uses them")
+	cmdRPCSmartRouter.Flags().StringArray(common.UseStaticSpecFlag, nil, "load specs from file, directory, or remote URL (GitHub/GitLab, at a branch, tag or commit). Can be specified multiple times; later sources override earlier ones for same chain ID. Required without a bundle (--bundled-spec-dir), and a source that fails then stops the boot. Over a bundle it gives api definitions only, the error rows stay the bundled ones, and a source that fails leaves the bundled specs")
+	cmdRPCSmartRouter.Flags().String(common.BundledSpecDirFlag, common.DefaultBundledSpecDir, "folder of one lava-specs commit, with its SPEC_COMMIT: the specs the router boots on with no --use-static-spec and falls back to. No folder there means no bundle; the released image has none")
+	cmdRPCSmartRouter.Flags().String(common.SpecErrorRowsStageFlag, string(common.SpecRowsStageShadow), "which replies a chain's spec error rows decide (shadow|reads|all): shadow counts them beside the router's own rows (smartrouter_spec_error_rows_*), reads lets them decide reads, all reads and writes with each chain's write_rows. Only the specs of a bundle (--bundled-spec-dir) act: a router without one counts its --use-static-spec rows, never uses them")
 	cmdRPCSmartRouter.Flags().String(common.GitHubTokenFlag, "", "GitHub personal access token for accessing private repositories (public repos are fetched via unmetered tarball downloads and need no token)")
 	cmdRPCSmartRouter.Flags().String(common.GitLabTokenFlag, "", "GitLab personal access token for accessing private repositories (supports gitlab.com and self-hosted instances)")
 	cmdRPCSmartRouter.Flags().Duration(common.EpochDurationFlag, 0, "duration of each epoch for time-based epoch system (e.g., 30m, 1h). Epochs always run: unset or 0 uses the standalone default of 15m, and a negative value is refused at startup")
@@ -4299,7 +4300,8 @@ func freshenTier(
 // every second of delay is downtime: the whole failed list is retried from
 // retryDarkBaseInterval, backing off to retryMaxInterval, which keeps recovery
 // near-immediate for the common case (a brief all-down window at boot) without pinning
-// a chain to a 2s poll forever. Package-level vars, not consts, so tests can shorten them.
+// a chain to a 2s poll forever. Package-level vars, not consts, so tests can shorten them;
+// a chain's retry schedule reads them once, when the schedule is made (retryIntervals).
 var (
 	retryDarkBaseInterval = 2 * time.Second
 	retryMaxInterval      = 3 * time.Minute // same as SpecValidator's disabled-chain interval
@@ -4701,6 +4703,7 @@ func (batch failedTierProbes) applyLocked(inputs *chainReverifyInputs, rpcEndpoi
 			}
 			inputs.countRefusals(tier, provider, result.admission)
 			delete(inputs.lastPass, retryKey(tier, provider.Name))
+			delete(inputs.configOnlyRefused, retryKey(tier, provider.Name))
 			// One back with something still failing, a url still refused, stays on the
 			// schedule for what still fails.
 			inputs.retries.reconcile(tier, provider.Name, result.ran, inputs.retriesOf(provider, result.admission, nil),

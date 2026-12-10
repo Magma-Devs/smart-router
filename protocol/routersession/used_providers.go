@@ -28,6 +28,17 @@ type BlockedProvidersInf interface {
 	GetBlockedProviders() []string
 }
 
+// CallerBlockedProviders is the request's own router-providers-block list: the providers the caller
+// excluded, without any the router added while it served the request.
+func (up *UsedProviders) CallerBlockedProviders() map[string]struct{} {
+	if up == nil {
+		return nil
+	}
+	up.lock.RLock()
+	defer up.lock.RUnlock()
+	return maps.Clone(up.originalUnwantedProviders)
+}
+
 func NewUsedProviders(blockedProviders BlockedProvidersInf) *UsedProviders {
 	// originalUnwantedProviders holds ONLY the user's blocklist. Each router key is seeded from a
 	// COPY of it (see newSeededUniqueUsedProviders), never a reference — sharing one reference let a
