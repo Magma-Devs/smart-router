@@ -30,7 +30,7 @@ require (
 	github.com/redis/go-redis/v9 v9.24.1
 	github.com/spf13/pflag v1.1.0
 	github.com/tidwall/gjson v1.21.3
-	github.com/tidwall/sjson v1.2.11
+	github.com/tidwall/sjson v1.2.12
 	github.com/vektah/gqlparser/v2 v2.5.64
 	go.opentelemetry.io/contrib/exporters/autoexport v0.73.0
 	go.opentelemetry.io/otel v1.48.0
