@@ -423,6 +423,10 @@ func TestBoot_AHeldURLLogsNoErrorWhileHeld(t *testing.T) {
 	first, _ := startChainNode(t, false)
 	second, _ := startChainNode(t, false)
 	captured := &lockedLog{}
+	// The lookups' failures are logged at debug, and the level is process-wide: another test of this
+	// binary (a command's --log-level) can leave it at info. So it is set here for the capture.
+	utils.SetGlobalLoggingLevel("trace")
+	t.Cleanup(func() { utils.SetGlobalLoggingLevel("debug") }) // utils' package default
 	t.Cleanup(utils.SetStdLogger(zerolog.New(captured).Level(zerolog.TraceLevel)))
 	server := bootEndpoint(t, "GRPCHELD", "grpc", heldSpecFile(t), []*routersession.RPCStaticProviderEndpoint{
 		{Name: "primary-1", ChainID: "GRPCHELD", ApiInterface: "grpc", NodeUrls: []common.NodeUrl{first}},

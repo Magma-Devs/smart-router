@@ -369,9 +369,10 @@ func TestRestChainListener_RelaysTheBodyOfMethodsThatCarryOne(t *testing.T) {
 	}
 }
 
-// The catch-all handler maps an undeclared api to 501; the POST handler used to answer the same
-// refusal with a masked 500 (MAG-4278).
-func TestRestListener_UndeclaredVerbIs501OnEveryHandler(t *testing.T) {
+// Both handlers answer a method the spec has no collection for with 405 and REQUEST_REFUSED
+// (MAG-5255). The catch-all answered it 501, and the POST handler used to answer it with a masked 500
+// (MAG-4278).
+func TestRestListener_UndeclaredVerbIs405OnEveryHandler(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}
@@ -379,12 +380,13 @@ func TestRestListener_UndeclaredVerbIs501OnEveryHandler(t *testing.T) {
 	defer cancel()
 	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
 	require.NoError(t, err)
+	refused := &RESTMethodNotAllowedError{Method: http.MethodPost, Allow: []string{http.MethodGet}}
 	listener := NewRestChainListener(ctx, &routersession.RPCEndpoint{
 		NetworkAddress:  "127.0.0.1:0",
 		ChainID:         "COSMOSHUB",
 		ApiInterface:    "rest",
 		HealthCheckPath: common.DEFAULT_HEALTH_PATH,
-	}, &recordingRelaySender{send: answeringWith(nil, common.APINotSupportedError)}, alwaysHealthyReporter{}, logger)
+	}, &recordingRelaySender{send: answeringWith(nil, refused)}, alwaysHealthyReporter{}, logger)
 	go listener.Serve(ctx, common.ConsumerCmdFlags{})
 	var addr string
 	for deadline := time.Now().Add(3 * time.Second); addr == "" && time.Now().Before(deadline); {
@@ -404,7 +406,9 @@ func TestRestListener_UndeclaredVerbIs501OnEveryHandler(t *testing.T) {
 			require.NoError(t, err)
 			defer resp.Body.Close()
 			body, _ := io.ReadAll(resp.Body)
-			require.Equal(t, http.StatusNotImplemented, resp.StatusCode, "%s: %s", method, body)
+			require.Equal(t, http.StatusMethodNotAllowed, resp.StatusCode, "%s: %s", method, body)
+			require.Equal(t, http.MethodGet, resp.Header.Get("Allow"))
+			requireRESTRouterReply(t, body, resp.Header.Get(common.GUID_HEADER_NAME), RouterReplyRequestRefused)
 		})
 	}
 }
@@ -509,6 +513,86 @@ func TestRestParseMsg_DotSegmentsAreReadAsTheNodeGetsThem(t *testing.T) {
 			require.True(t, ok)
 			require.Equal(t, wantRest.Broadcast, gotRest.Broadcast)
 			require.Equal(t, wantRest.Path, gotRest.Path)
+		})
+	}
+}
+
+// An encoded slash is read as "/": the spec api, the write handling and the requested block are the
+// decoded path's, and the sender sends the node that decoded path (common.JoinURLPath), so the router
+// and the node read one path (MAG-5259). A path that decodes to the broadcast's path is the broadcast.
+// supply/ibc%2FX is the decoded supply/ibc/X, an unlisted read, never the spec's disabled
+// supply/{denom}, which a node that kept "%2F" inside the segment would serve.
+func TestRestParseMsg_AnEncodedSlashIsReadAsASlash(t *testing.T) {
+	parser := cosmosHubRESTParser(t, true)
+	body := []byte(`{"tx_bytes":"CpIB","mode":"BROADCAST_MODE_SYNC"}`)
+	for _, tc := range []struct {
+		name, method, path, decoded string
+		listed                      bool
+	}{
+		{"the broadcast with an encoded slash", http.MethodPost, "/cosmos/tx/v1beta1%2Ftxs", "/cosmos/tx/v1beta1/txs", true},
+		{"the broadcast with a lowercase one and a query", http.MethodPost, "/cosmos%2ftx/v1beta1/txs?x=1", "/cosmos/tx/v1beta1/txs?x=1", true},
+		{"a read with its block in the path", http.MethodGet, "/cosmos/base/tendermint/v1beta1%2Fblocks/244590", "/cosmos/base/tendermint/v1beta1/blocks/244590", true},
+		{"a denom with an encoded slash under a disabled api", http.MethodGet, "/cosmos/bank/v1beta1/supply/ibc%2F27394FB0", "/cosmos/bank/v1beta1/supply/ibc/27394FB0", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want, err := parser.ParseMsg(tc.decoded, body, tc.method, nil, extensionslib.ExtensionInfo{})
+			require.NoError(t, err)
+			got, err := parser.ParseMsg(tc.path, body, tc.method, nil, extensionslib.ExtensionInfo{})
+			require.NoError(t, err)
+			require.Equal(t, !tc.listed, strings.HasPrefix(want.GetApi().GetName(), DefaultApiName), "whether the decoded path is a spec api")
+			require.Equal(t, want.GetApi().GetName(), got.GetApi().GetName())
+			require.Equal(t, want.GetApi().Category.Stateful, got.GetApi().Category.Stateful)
+			wantBlock, _ := want.RequestedBlock()
+			gotBlock, _ := got.RequestedBlock()
+			require.Equal(t, wantBlock, gotBlock)
+			wantRest, ok := want.GetRPCMessage().(*rpcInterfaceMessages.RestMessage)
+			require.True(t, ok)
+			gotRest, ok := got.GetRPCMessage().(*rpcInterfaceMessages.RestMessage)
+			require.True(t, ok)
+			require.Equal(t, wantRest.Broadcast, gotRest.Broadcast)
+		})
+	}
+
+	// supply/{denom} is in the spec, switched off: a denom with no slash is refused as that api.
+	_, err := parser.ParseMsg("/cosmos/bank/v1beta1/supply/uatom", nil, http.MethodGet, nil, extensionslib.ExtensionInfo{})
+	require.Error(t, err, "the spec's supply/{denom} is disabled")
+	got, err := parser.ParseMsg("/cosmos/bank/v1beta1/supply/ibc%2F27394FB0", nil, http.MethodGet, nil, extensionslib.ExtensionInfo{})
+	require.NoError(t, err)
+	require.NotEqual(t, "/cosmos/bank/v1beta1/supply/{denom}", got.GetApi().GetName(), "the decoded denom is two segments, never the disabled api")
+	require.True(t, strings.HasPrefix(got.GetApi().GetName(), DefaultApiName), "it is the unlisted read of the decoded path")
+}
+
+// Encoded leading slashes are one slash, as the listener makes a client's literal ones
+// (restRequestPath): the api, the write handling, the broadcast check and the requested block are
+// those of the path with one leading slash, and the message carries that path, which the sender
+// asks the node for, so the router and the node read one path (MAG-5259).
+func TestRestParseMsg_EncodedLeadingSlashesAreOneSlash(t *testing.T) {
+	parser := cosmosHubRESTParser(t, true)
+	body := []byte(`{"tx_bytes":"CpIB","mode":"BROADCAST_MODE_SYNC"}`)
+	for _, tc := range []struct {
+		name, method, path, collapsed string
+		broadcast                     bool
+	}{
+		{"the broadcast under an encoded leading slash", http.MethodPost, "/%2Fcosmos/tx/v1beta1/txs", "/cosmos/tx/v1beta1/txs", true},
+		{"the broadcast under several, either case, and literal ones, with a query", http.MethodPost, "/%2f%2F/cosmos/tx/v1beta1/txs?x=1", "/cosmos/tx/v1beta1/txs?x=1", true},
+		{"a read with its block in the path", http.MethodGet, "/%2Fcosmos/base/tendermint/v1beta1/blocks/244590", "/cosmos/base/tendermint/v1beta1/blocks/244590", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want, err := parser.ParseMsg(tc.collapsed, body, tc.method, nil, extensionslib.ExtensionInfo{})
+			require.NoError(t, err)
+			got, err := parser.ParseMsg(tc.path, body, tc.method, nil, extensionslib.ExtensionInfo{})
+			require.NoError(t, err)
+			require.False(t, strings.HasPrefix(want.GetApi().GetName(), DefaultApiName), "the collapsed path is a spec api")
+			require.Equal(t, want.GetApi().GetName(), got.GetApi().GetName())
+			require.Equal(t, want.GetApi().Category.Stateful, got.GetApi().Category.Stateful)
+			wantBlock, _ := want.RequestedBlock()
+			gotBlock, _ := got.RequestedBlock()
+			require.Equal(t, wantBlock, gotBlock)
+			gotRest, ok := got.GetRPCMessage().(*rpcInterfaceMessages.RestMessage)
+			require.True(t, ok)
+			require.Equal(t, tc.broadcast, gotRest.Broadcast)
+			require.Equal(t, tc.broadcast, gotRest.IsWrite, "the broadcast is the write")
+			require.Equal(t, tc.collapsed, gotRest.Path, "the message carries the path with one leading slash, for the sender")
 		})
 	}
 }

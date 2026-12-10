@@ -1,9 +1,17 @@
 package routersession
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/magma-Devs/smart-router/protocol/common"
+)
 
 var ( // Consumer Side Errors
-	PairingListEmptyError                 = errors.New("No pairings available.") // client could not connect to any provider.
+	// PairingListEmptyError, ConsistencyPreValidationError, SelectedProviderUnavailableError and
+	// SelectedProviderAlreadyFailedError are refusals the router makes itself: a gRPC request that
+	// ends on one is answered with its text alone (common.RouterSentence), unless the refusal around
+	// it carries a sentence of its own (common.WithRouterSentence), which is then the one answered.
+	PairingListEmptyError                 = common.NewRouterSentence("No pairings available.") // client could not connect to any provider.
 	UnreachableCodeError                  = errors.New("Should not get here.")
 	AllProviderEndpointsDisabledError     = errors.New("All endpoints are not available.") // a provider is completely unresponsive all endpoints are not available
 	MaximumNumberOfSessionsExceededError  = errors.New("Provider reached maximum number of active sessions.")
@@ -19,19 +27,42 @@ var ( // Consumer Side Errors
 	SendRelayError                        = errors.New("Failed To Send Relay")
 	ContextDoneNoNeedToLockSelectionError = errors.New("Context deadline exceeded while trying to lock selection")
 	BlockEndpointError                    = errors.New("Block the endpoint")
-	ConsistencyPreValidationError         = errors.New("endpoint failed pre-request consistency validation")
-	// The two outcomes of `router-select-provider`, kept apart because the message
-	// reaches the caller verbatim: "not a provider here" and "already failed"
-	// call for different reactions.
-	SelectedProviderUnavailableError   = errors.New("Header-selected provider is not a valid provider for this request")
-	SelectedProviderAlreadyFailedError = errors.New("Header-selected provider has already failed for this request")
+	ConsistencyPreValidationError         = common.NewRouterSentence("endpoint failed pre-request consistency validation")
+	// The two outcomes of `router-select-provider`, kept apart because "not a provider
+	// here" and "already failed" call for different reactions. Each refusal that wraps one
+	// carries its own sentence for the caller (common.WithRouterSentence), such as "Selected
+	// provider not available" or "Selected provider cannot be retried", and a gRPC caller reads
+	// that sentence, not this text.
+	SelectedProviderUnavailableError   = common.NewRouterSentence("Header-selected provider is not a valid provider for this request")
+	SelectedProviderAlreadyFailedError = common.NewRouterSentence("Header-selected provider has already failed for this request")
 	// SelectedProviderNotConfiguredError marks the one SelectedProviderUnavailableError that is the
 	// caller's mistake: the router-select-provider name is none of the router's providers at all,
 	// primary or backup, in any letter case (MAG-3800). GetSessions returns it wrapped together with
 	// SelectedProviderUnavailableError, so everything that stops on a pinned refusal still does. Its
 	// text is the whole sentence the listeners give the caller.
 	SelectedProviderNotConfiguredError = errors.New("Selected provider is not configured")
+	// ProvidersBlockedByCallerError marks the one PairingListEmptyError that is the caller's own
+	// doing: the request's router-providers-block names every provider that could serve it, so no
+	// provider was left to ask (MAG-5255). GetSessions returns it wrapped around the empty-pool error
+	// (providersBlockedByCaller), whose text it keeps word for word, so everything that stops on an
+	// empty pool still does and every other interface's reply reads as before. The REST listener
+	// answers it as a refused request, not as a router with no provider.
+	ProvidersBlockedByCallerError = errors.New("the request's router-providers-block excludes every provider that could serve it")
 )
+
+// providersBlockedByCaller is an empty-pool error the caller's own router-providers-block caused. It
+// is the wrapped error, word for word (Error, Unwrap), and also ProvidersBlockedByCallerError (Is).
+type providersBlockedByCaller struct {
+	err error
+}
+
+func (e *providersBlockedByCaller) Error() string { return e.err.Error() }
+
+func (e *providersBlockedByCaller) Unwrap() error { return e.err }
+
+func (e *providersBlockedByCaller) Is(target error) bool {
+	return target == ProvidersBlockedByCallerError
+}
 
 // SessionOutOfSyncGRPCCode is the gRPC status code used when wrapping SessionOutOfSyncError
 // as a gRPC status error. This value was historically derived from the cosmos SDK error code (677).

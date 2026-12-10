@@ -9,20 +9,33 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 )
 
-// RouterReplyCode is one of the router's own errors on JSON-RPC and Tendermint RPC: its name, which
-// the reply carries in error.data.router_error, and its JSON-RPC code.
+// RouterReplyCode is one of the router's own errors: its name, which the reply carries in
+// error.data.router_error, and its JSON-RPC code. A read's compact object in a batch that holds a
+// write carries both too (ConvertToJsonRpcRouterBatchReply): a node can send a code of this range
+// for an error of its own, which the name tells apart.
 //
 // The codes are the router's own (MAG-5247 Step 1, published with MAG-5232): one fixed code per
 // router error, inside -32090 to -32099. Never -32000, which clients read as a node's error, and
 // never Tendermint's 555. They are published: a client may key on them, so a code never changes
 // meaning and a new router error takes the next free code.
 //
-// Five are sent today, on a JSON-RPC or Tendermint RPC write that no provider served:
+// On JSON-RPC and Tendermint RPC, five are sent today, on a write that no provider served:
 // OUTCOME_UNKNOWN, NO_PROVIDER_ANSWER, NO_PROVIDERS and PROVIDER_UNAVAILABLE, and REQUEST_REFUSED for a
 // batch that holds a write and a request that needs an add-on no write in it needs. The reads of a
 // batch that holds such a write get the last four too, one per read
-// (ConvertToJsonRpcRouterBatchReply). ROUTER_FAULT and CLIENT_RATE_LIMITED are reserved for the
-// router's other replies (MAG-5247): they keep their code, and no reply carries them yet.
+// (ConvertToJsonRpcRouterBatchReply). ROUTER_FAULT and CLIENT_RATE_LIMITED are reserved there for the
+// router's other replies (MAG-5247): they keep their code.
+//
+// On REST every reply the router writes itself carries one, by name, in error.code and
+// error.data.router_error (ConvertToRestRouterError, restRouterReply). CLIENT_RATE_LIMITED is not
+// sent: REST has no per-client limit.
+//
+// On gRPC the router's replies to a call (a unary call, a server stream that cannot start) carry
+// one, by name, in the Router-Error trailer and as the reason of a google.rpc.ErrorInfo detail
+// (grpcRouterReply, MAG-5131): all but CLIENT_RATE_LIMITED, which is not sent, since gRPC has no
+// per-client limit. An open server stream the router ends itself, masked builds' fallback reply and
+// the health service's NOT_FOUND for an unknown service name carry none (grpcproxy.RouterReplyError
+// lists them). The numeric code does not travel there.
 type RouterReplyCode struct {
 	Name string
 	Code int
@@ -35,16 +48,20 @@ var (
 	// unknown named provider is an HTTP 400
 	// with -32000 ("Selected provider is not configured"), a batch over the size limit a 429 with code
 	// 429, a batch the chain cannot take a 400 with -32600, a disabled method a 500 with -32000, and a
-	// method the spec does not declare -32601.
+	// method the spec does not declare -32601. On gRPC it names every refusal the listener makes
+	// itself (MAG-5131).
 	RouterReplyRequestRefused = RouterReplyCode{Name: "REQUEST_REFUSED", Code: -32090}
 	// RouterReplyProviderUnavailable: the provider the request named cannot be asked.
 	RouterReplyProviderUnavailable = RouterReplyCode{Name: "PROVIDER_UNAVAILABLE", Code: -32091}
 	// RouterReplyNoProviders: no provider can serve the request.
 	RouterReplyNoProviders = RouterReplyCode{Name: "NO_PROVIDERS", Code: -32092}
-	// RouterReplyNoProviderAnswer: the request was sent and no provider answered it.
+	// RouterReplyNoProviderAnswer: the request was sent and no provider answered it, or the request's
+	// time ran out before an attempt came back.
 	RouterReplyNoProviderAnswer = RouterReplyCode{Name: "NO_PROVIDER_ANSWER", Code: -32093}
-	// RouterReplyRouterFault: the router itself failed. Reserved; only ConvertToJsonRpcRouterError's
-	// own fallback, for a reply it could not encode, uses the code.
+	// RouterReplyRouterFault: the router itself failed. On JSON-RPC and Tendermint RPC it is reserved:
+	// only ConvertToJsonRpcRouterError's own fallback, for a reply it could not encode, uses the code.
+	// On gRPC it answers the router's own failure, and a read that failed for a reason no other router
+	// error names (MAG-5131).
 	RouterReplyRouterFault = RouterReplyCode{Name: "ROUTER_FAULT", Code: -32094}
 	// RouterReplyClientRateLimited: the caller is over the router's own rate limit. Reserved.
 	RouterReplyClientRateLimited = RouterReplyCode{Name: "CLIENT_RATE_LIMITED", Code: -32095}
@@ -73,6 +90,17 @@ type RouterReplyElement struct {
 
 // errorObject is the JSON-RPC 2.0 error object of e.
 func (e RouterReplyElement) errorObject() fiber.Map {
+	return fiber.Map{"code": e.Code.Code, "message": e.Message, "data": e.data()}
+}
+
+// restErrorObject is e as REST's error object (Part I's envelope): the router error's name as the
+// code, since a REST reply has no numeric error space of its own.
+func (e RouterReplyElement) restErrorObject() fiber.Map {
+	return fiber.Map{"code": e.Code.Name, "message": e.Message, "data": e.data()}
+}
+
+// data is e's error.data: router_error (the code's name) and every field that is not empty.
+func (e RouterReplyElement) data() map[string]string {
 	data := make(map[string]string, len(e.Fields)+1)
 	for name, value := range e.Fields {
 		if value != "" {
@@ -80,27 +108,68 @@ func (e RouterReplyElement) errorObject() fiber.Map {
 		}
 	}
 	data["router_error"] = e.Code.Name
-	return fiber.Map{"code": e.Code.Code, "message": e.Message, "data": data}
+	return data
 }
 
 // routerReplyMarshalFailed is every router reply's fallback, for a reply it could not encode.
 const routerReplyMarshalFailed = `{"jsonrpc":"2.0","id":null,"error":{"code":-32094,"message":"Failed to marshal error response"}}`
 
+// restRouterReplyMarshalFailed is the REST router reply's fallback, for a reply it could not encode.
+const restRouterReplyMarshalFailed = `{"error":{"code":"ROUTER_FAULT","message":"Failed to marshal error response","data":{"router_error":"ROUTER_FAULT"}}}`
+
+// ConvertToRestRouterError is the router's own reply body on REST (Part I's envelope, MAG-5255):
+// {"error":{"code":"<router error>","message":"<one sentence>","data":{"router_error":"<router
+// error>",…fields}}}. The listener puts the request's guid in fields, the value Router-Guid carries.
+// GraphQL and a Tendermint GET answer in their own shapes.
+func ConvertToRestRouterError(code RouterReplyCode, message string, fields map[string]string) []byte {
+	element := RouterReplyElement{Code: code, Message: message, Fields: fields}
+	return marshalOr(fiber.Map{"error": element.restErrorObject()}, restRouterReplyMarshalFailed)
+}
+
+// UnknownWriteMessage is Part I's sentence for a write whose outcome is unknown: it names the hash
+// when the router computed it, and otherwise tells the client how to get it.
+func UnknownWriteMessage(txHash string) string {
+	const status = "Status unknown - this transaction may have been broadcast. "
+	if txHash == "" {
+		return status + "Look up this transaction by the hash of your signed bytes before signing anything new."
+	}
+	return status + "Look up " + txHash + " before signing anything new."
+}
+
 // ConvertToJsonRpcRouterError is the router's own reply on JSON-RPC and Tendermint RPC: a JSON-RPC
 // 2.0 error object with code's code, message, and data carrying router_error (code's name) and
 // fields. The id is the caller's: requestBody's id, null for a body with none, and -1 for a
 // Tendermint GET, which has no body and no id (Part I R-C). A batch gets the same error once for each
-// of its requests (jsonRPCReplyTo); ConvertToJsonRpcRouterBatchReply answers each one by its kind.
+// of its requests with an id (jsonRPCReplyTo). The router's reply to a batch that holds a write is
+// ConvertToJsonRpcRouterBatchReply instead, which answers each request by its kind.
 func ConvertToJsonRpcRouterError(requestBody []byte, code RouterReplyCode, message string, fields map[string]string) []byte {
 	element := RouterReplyElement{Code: code, Message: message, Fields: fields}
 	return jsonRPCReplyTo(requestBody, func([]byte) any { return element.errorObject() }, routerReplyMarshalFailed)
 }
 
-// ConvertToJsonRpcRouterBatchReply is the router's own reply to a JSON-RPC or Tendermint RPC batch:
-// the error replyFor gives each request of the batch that has an id, under that id, in the batch's
-// order (jsonRPCReplyTo). A batch of notifications gets no reply: nil.
-func ConvertToJsonRpcRouterBatchReply(requestBody []byte, replyFor func(request []byte) RouterReplyElement) []byte {
-	return jsonRPCReplyTo(requestBody, func(request []byte) any { return replyFor(request).errorObject() }, routerReplyMarshalFailed)
+// ConvertToJsonRpcRouterBatchReply is the router's own reply to a JSON-RPC or Tendermint RPC batch
+// that holds a write, whose requests the parser recorded as elements (BatchElements): an array with
+// one object for each request that has an id, under that id, in the batch's order. Each write gets
+// write's error object and each read read's, each with its fields and router_error in data: the
+// caller keeps a read's compact by giving it only the fields it needs. A batch with no request that
+// has an id gets no reply at all: nil.
+func ConvertToJsonRpcRouterBatchReply(elements []BatchElement, write, read RouterReplyElement) []byte {
+	writeObject, readObject := write.errorObject(), read.errorObject()
+	replies := make([]fiber.Map, 0, len(elements))
+	for _, element := range elements {
+		if element.ID == nil {
+			continue
+		}
+		errorObject := readObject
+		if element.Write {
+			errorObject = writeObject
+		}
+		replies = append(replies, fiber.Map{"jsonrpc": "2.0", "id": element.ID, "error": errorObject})
+	}
+	if len(replies) == 0 {
+		return nil
+	}
+	return marshalOr(replies, routerReplyMarshalFailed)
 }
 
 // jsonRPCReplyTo is the JSON-RPC reply to requestBody that carries the error object errorFor gives:
@@ -142,12 +211,6 @@ func batchMembers(requestBody []byte) (members []json.RawMessage, ok bool) {
 		return nil, false
 	}
 	return members, true
-}
-
-// BatchMembers is batchMembers for the router's other readers of a batch: its members the way the
-// parser reads it, and ok false for a body that is no batch.
-func BatchMembers(requestBody []byte) (members []json.RawMessage, ok bool) {
-	return batchMembers(requestBody)
 }
 
 // requestID is a batch member's id, and whether it has one: a null member has none.

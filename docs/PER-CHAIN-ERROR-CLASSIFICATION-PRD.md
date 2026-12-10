@@ -1,4 +1,4 @@
-# Per-chain error classification in lava-specs (MAG-4910, revision 15)
+# Per-chain error classification in lava-specs (MAG-4910, revision 17)
 
 Implementation spec. Approval, by Nimrod or Tom: the **contract**, which freezes `schema_version` 1
 so MAG-4898 can start on it: the `errors` section, rows, shapes, classes and reasons, write verdicts
@@ -18,8 +18,8 @@ revision of it. The full reasoning and revision history are in PR #661's commits
 the tags, the change log per tag, pinned loading of a tenant's own source and the dashboard view of
 the loaded version; this spec delivers the compatibility file, the release pair, the bundled commit
 and the loaded-source log and gauge (§6), and MAG-2673 is done before spec rows act on live traffic
-(§7 Step 2). Until MAG-2673 lands, each router image bundles lava-specs main as of its build (Avi
-and Nimrod, 1 Dec 2026; §6).
+(§7 Step 2). Until MAG-2673 lands, the router image carries no specs and no spec row acts (Nimrod,
+8 Dec 2026, MAG-6194; §6).
 
 **Decisions that depart from the ticket** (MAG-4910 updated 17 and 24 Nov 2026):
 
@@ -117,13 +117,22 @@ Invariants the router enforces at run time, for every spec from every source:
   interface's write replies (gRPC: MAG-5128). It switches on a body's write verdicts (§5.2),
   `Router-Write-Outcome` on 2xx bodies (MAG-5232) and the chain's unknown-write alert (R-L). Not
   inherited; migrated rows never set it.
-- `plain_text`: REST methods whose 2xx plain-text body is an answer (Part V §3.1, R-D6; MAG-3971).
+- `plain_text`: the chain's opt-in to reading its REST reads' 2xx answers as JSON only (Part V §3.1,
+  R-D6; MAG-3971, MAG-5254; Avi, 2026-12-05). Absent, the rule is off: any 2xx body is a read's
+  answer, an HTML page included, since a chain can serve stored documents (Arweave). Declared, an
+  empty list included, a read's 2xx that is not valid JSON is `C5`, except on the methods the list
+  names: each `"VERB name"`, the verb, one space and the api's name as the spec writes it, as a
+  row's `methods` names a REST api (§2.2), naming an api the chain or an import declares (the
+  validator checks both). A name may hold spaces (CONCORDIUM's `/v0/accBalance/{account address}`)
+  or start without a slash (ARWEAVE's POST `transaction`). It doesn't wait on the switch (§7),
+  whose go/no-go reads node errors only. A child of a chain that declares it is opted in too,
+  whatever its `inherit` says, and can only name more methods.
 - `inherit`: `false` inherits no rows (Step 1's opt-outs, Appendix B). The parents' shapes and
   `plain_text` still apply, so an opted-out chain reads its replies as before; a child drops a
   shape only by disabling its `id`. Doesn't affect api inheritance.
-- Defaults, as if written: `rows`, `shapes`, `write_rows`, `plain_text` `[]`; `inherit` `true`; per
-  row, `scope` `"both"`, `field` `"text"`, `reason` `"invalid"` on a `C2` row, and `write`
-  `"may_have_run"` on a row whose `scope` isn't `read` (a `read` row has no `write`). A section
+- Defaults, as if written: `rows`, `shapes`, `write_rows` `[]`; `plain_text` absent (the rule off);
+  `inherit` `true`; per row, `scope` `"both"`, `field` `"text"`, `reason` `"invalid"` on a `C2` row,
+  and `write` `"may_have_run"` on a row whose `scope` isn't `read` (a `read` row has no `write`). A section
   without rows is valid: `{"schema_version": 1, "inherit": false}` leaves the chain no spec rows.
 - The section is optional; older routers ignore the key, and a spec with no section keeps today's
   behaviour (Q229). A missing section means no local rows; the chain may still inherit. Validation
@@ -250,7 +259,8 @@ New code in `DoExpandSpec` (`types/spec/expand.go`), which today merges only `ap
 
 - Order: the child's new rows (ids no parent has) in file order, then each parent's rows in the
   parents' order, with a row the child replaces by `id` in the parent row's place and one it
-  disables dropped; shapes the same way. `plain_text` adds the parents' methods. `write_rows` isn't
+  disables dropped; shapes the same way. `plain_text` adds the parents' methods, and a parent's
+  declaration, an empty list included, declares it for the child. `write_rows` isn't
   inherited: each chain sets its own. `"inherit": false` drops the parents' rows only.
 - Resolve and validate the whole graph before any policy acts. Errors: missing parents, cycles,
   duplicate local ids, mixed schemas, incompatible definitions of one inherited id (the child must
@@ -382,10 +392,24 @@ tiers and the subscription managers (Appendix A). Spec rows match only the recor
 A well-formed error is a JSON-RPC or Tendermint error object with an integer code, a non-empty
 GraphQL `errors` array, a gRPC status other than OK, or a REST body in the chain's shape (§2.4);
 anything else is bare. A 2xx in the protocol's shape is an answer: on REST any valid JSON value
-(Part V R-D6), or plain text on a `plain_text` method; on GraphQL anything but `{}`,
+(Part V R-D6), and any body on a chain that doesn't declare `plain_text` or on a method it names;
+on GraphQL anything but `{}`,
 `{"data": null}` without errors, or `errors: []` without data (Part II P4: `C5`); on gRPC an OK
 whose message decodes as the method's type, read with bundled definitions (MAG-5128). A Tendermint
 `abci_query` whose `result.response.code` ≠ 0 is an answer that is never cached (MAG-5248 item 10).
+A REST read follows a redirect to the configured url's own host or a subdomain of it, the port
+ignored, http to https allowed and never the reverse, up to ten hops, each carrying the url's auth
+headers and `auth-query` (Avi, 2026-12-06: a read follows its own site's redirects; Arweave's
+gateway answers a read by redirecting to a subdomain of its own). A GET or HEAD read follows any
+such redirect; a read of another method (Tron's HTTP API reads by POST) a 307 or 308 only, sent
+again with its method and body. A write or a broadcast follows its own site's 307 or 308 only (Avi,
+2026-12-08): Go sends it again unchanged, and the server that answered it did not take the
+request, so the transaction is delivered once. A redirect anywhere else, a 301, 302 or 303 on a
+write or on a read of another method, is no answer: `NODE_URL_REFUSED` (`C5`).
+Its endpoint strike counts only once another provider answered the same request, while the
+provider's score takes the failure at once; when none answers, the client gets the router's own 502 and nothing of the redirect. The REST endpoint poller
+and a url's REST checks (boot verification, the spec re-verifier, `smart-router health`,
+`smart-router test`) follow the same rule.
 The cache tiers classify a cached reply through the same record (`classifyCachedEntry`); what they
 store and serve is the cache tasks' (MAG-5249, MAG-5123). A shape that finds an error inside a
 success makes the reply a node error for the router's decisions; the client still gets the reply as
@@ -631,14 +655,16 @@ text, with the two exceptions step 2 and step 3 name.
 
 ### 5.4 Bundled policies only (v1)
 
-- The router reads error policies only from the specs it bundles: the lava-specs commit its image
-  was built with (`SPEC_COMMIT` in the image, §6). A loaded source (`--use-static-spec`, a URL or
+- The router reads error policies only from its bundle: the lava-specs commit in
+  `--bundled-spec-dir`, with its `SPEC_COMMIT`. The released image has none until MAG-2673 lands
+  (§6), so until then rows are counted and none acts. A loaded source (`--use-static-spec`, a URL or
   a folder) supplies api definitions only. Its `errors` sections are ignored, and the router logs
   each chain whose loaded section differs from the bundled one.
 - The trade: a new or changed row reaches routers only with a release that bundles it (a lava-specs
   PR, then the next router release; on-prem with the next pair). Over the boot validator, signing
   would prove product approved each write verdict in any source a router loads; bundling proves it
-  through the release pair, and every tenant runs the bundled specs by default (§6).
+  through the release pair. MAG-2673 decides whether a pinned lava-specs version, changed through a
+  reviewed PR, is proof enough for its rows to act without a router release.
 - Signing (a manifest per chain, a canonical hash, trust roots, a signing service, key custody,
   rotation, revocation, candidate and general trust contexts, a promotion job) is a later ticket
   (MAG-5612), opened if rows must reach routers faster than releases (§10).
@@ -659,7 +685,8 @@ step 4.3, after the spec rows `tefPAST_SEQ`/`terPRE_SEQ`.
 
 If the loaded source as a whole fails (host down, ref missing, not an archive, nothing parses), the
 router boots on the bundled specs for everything; a file that fails beside good ones leaves its
-chain on its bundled spec. Error policies are the bundled ones in every case (§5.4).
+chain on its bundled spec. Error policies are the bundled ones in every case (§5.4). A router with
+no bundle, as the released image is (§6), stops when its source fails as a whole.
 
 - At boot the router validates every bundled policy (§4) against the interfaces the chain serves,
   one atomic choice per chain before serving. A chain whose policy fails, or that serves an
@@ -707,40 +734,32 @@ keep the connection rules.
 - `schema_version` changes only when an older router can't read the format; the class vocabulary
   is part of the format. `compatibility.json` at the lava-specs root:
   `{ "schema_versions": { "1": { "min_router": "v1.8.0" } } }`.
-- Until MAG-2673 lands, each router image bundles lava-specs main as of its build (Avi and Nimrod,
-  1 Dec 2026). Both image builds pull it: the release image (`.goreleaser.yaml`'s `dockers_v2`,
-  `docker/Dockerfile.release`, linux/amd64 and linux/arm64) and the CI image (`smartrouter.yml`,
-  `docker/Dockerfile.ci`). The build resolves main to one commit and fetches that commit, so every
-  architecture's image carries the same one, and ships its files with a `SPEC_COMMIT` beside them.
-  The ref is a build argument, default `main`: a rebuild passes the commit its release named, and a
-  spec PR's commit can be bundled for a test. The image's label and the release notes name the
-  commit; the pair is the router version and that commit.
-- Nothing is committed in the router repo, so nothing has to match a commit. The repo's `specs/`
-  folder is not the bundle: it stays the test and example specs the local compose and tests use.
+- The router image carries no specs (Nimrod, 8 Dec 2026, MAG-6194): the spec version is chosen where
+  the router is deployed, with `--use-static-spec` at a lava-specs branch, tag or commit, so changing
+  it takes a restart and no router release. v1.8.0 is the one release whose image bundles a commit.
+- `--bundled-spec-dir` (default `/smart-router/specs`) still reads a bundle where a deployment or a
+  test puts one: `scripts/fetch-lava-specs.sh` stages a commit's files with its `SPEC_COMMIT`. The
+  lava-specs boot matrix loads a candidate the same way. The repo's `specs/` folder is not a bundle:
+  it stays the test and example specs the local compose and tests use.
 - Router CI runs the validator over lava-specs main, beside the family check
   (`lava-specs-chain-families.yml`), not required, for that workflow's reason: lava-specs main moves
   on its own.
-- Graduation to `latest` re-tags the prerelease's image without rebuilding it
-  (`graduate-latest.yml`), so `latest` runs the commit the prerelease ran.
 - Tags, the change log per tag, pinned loading of a tenant's own source and the dashboard view of
-  the loaded version are MAG-2673's (Nimrod, in the epic). Once it lands, the image build pulls the
-  tag the release names instead of main, and the release notes name the tag.
-- No `--use-static-spec` → bundled specs (today the router refuses to start,
-  `CreateSmartRouterEndpoint`). `--use-static-spec` still takes any URL or folder, unpinned: its api
-  definitions load as today under the write-method lock (§5.3), and its `errors` sections are
-  ignored (§5.4). So a spec PR's rows are tested against a router image built with the ref
-  argument set to the PR's commit, never through `--use-static-spec`.
+  the loaded version are MAG-2673's (Nimrod, in the epic). It also decides the release pair (the
+  router version and the lava-specs version tested with it) and how a pinned version's rows act
+  (§5.4).
+- No `--use-static-spec` → the bundle, and without one the router refuses to start.
+  `--use-static-spec` takes any URL or folder: its api definitions load under the write-method lock
+  (§5.3), and its `errors` sections never act (§5.4). So a spec PR's rows are tested with the PR's
+  commit staged as `--bundled-spec-dir`, never through `--use-static-spec`.
 - At boot the router logs the spec source it loaded (bundled, a URL or a folder) and the commit it
   resolved to, and exports `smartrouter_spec_source_info{kind, source, commit}` = 1. The commit is
   the bundled `SPEC_COMMIT`, the commit a repository archive names, or `unknown` (a folder without
   a `SPEC_COMMIT`).
-- Helm: `miscellaneous.staticSpecs.enabled` (in `charts/smart-router/values.yaml`; today `true`,
-  with `url` the bare lava-specs URL, which loads its default branch) defaults to `false`, so
-  routers start on their bundled specs. A tenant that wants a source sets
-  `miscellaneous.staticSpecs` in its values. No tenant in smart-router-infrastructure sets it, so
-  the chart bump moves every tenant at once. The fleet rollout is MAG-5601's infra step (§10):
-  the chart-bump cadence, and the hub's serving-probe catalog (`blackbox/modules.yaml`, which
-  `blackbox-catalog.yaml` rebuilds at lava-specs' tip) built at the bundled commit instead.
+- Helm: `miscellaneous.staticSpecs.enabled` (in `charts/smart-router/values.yaml`) stays `true`, with
+  `url` the bare lava-specs URL, which loads its default branch. A deployment pins a version by
+  setting `url` to `https://github.com/magma-devs/lava-specs/tree/<tag or commit>/`. With it off, a
+  router from an image without specs does not start.
 
 ## 7. Rollout
 
@@ -759,14 +778,14 @@ keep the connection rules.
    (`docs/SLA-QUERIES.md`), its `scripts/investigate.py`, and the dashboard's error pivots
    (`apps/api/src/services/metrics-detail.ts`); otherwise probes, boot, polls and subscriptions
    land in the SLA's error number.
-3. Bundled specs and fallback: `compatibility.json`, the image builds pulling lava-specs main
-   with its `SPEC_COMMIT`, source fallback, the loaded-source log and gauge (§6, §5.6); the Helm
-   default and its fleet rollout (§6; MAG-5601).
+3. The bundle and fallback: `compatibility.json`, the bundle loader with its `SPEC_COMMIT`, source
+   fallback, the loaded-source log and gauge (§6, §5.6; MAG-5601). No released image carries a bundle
+   until MAG-2673 lands (MAG-6194).
 4. The validator: `cmd/specvalidate`, the schema, `spec_guards.yml` jobs, owner-review and evidence
    checks (§4, §8.1); the router-owned set exported with each verdict's class and reason, and the
    class checks (§4.1).
 
-Visible once Step 0 ships: the router boots on its bundled specs instead of refusing; a declared
+Visible once Step 0 ships: a router given a bundle boots on it with no source; a declared
 write is relayed stateful even when the spec clears it; a slot-already-used answer ends a write's
 fan-out; subscription errors are counted, and `smartrouter_errors_total` carries `apiInterface` and
 `source`.
@@ -1080,8 +1099,7 @@ description names the rule (`stateful`).
 | Docs: verdict names can come from a chain's spec, with no number (`ERROR-REGISTRY-DESIGN.md`, public docs, and `docs/RELAY-END-EVENT.md`'s `error_code` field say "error registry name") | Step 2 |
 | Source evidence and production examples for migrated rows; the R&D owners team for verdict, class, reason and shape review | Step 1 |
 | Signing, so a policy can act from any source (§5.4): MAG-5612, a later ticket | rows must reach routers faster than releases |
-| The Helm default's fleet rollout (§6), MAG-5601's chart and infra steps: the chart-bump cadence, and the serving-probe catalog built at the bundled commit | Step 0's bundled specs reach the fleet |
-| MAG-2673 (Nimrod, in the epic): tags, a change log per tag, pinned loading of a tenant's own source and the dashboard view of the loaded version; until it lands, each image bundles lava-specs main as of its build (Avi and Nimrod, 1 Dec; §6); a prerequisite for rows acting on live traffic (Omer, 17 Nov; §6) | Step 2 `reads` |
+| MAG-2673 (Nimrod, in the epic): tags, a change log per tag, pinned loading of a tenant's own source and the dashboard view of the loaded version; whether a pinned version's rows act (§5.4); until it lands, the image carries no specs (Nimrod, 8 Dec, MAG-6194; §6); a prerequisite for rows acting on live traffic (Omer, 17 Nov; §6) | Step 2 `reads` |
 | `source="client"` in infra's `docs/SLA-QUERIES.md` and `scripts/investigate.py` and in the dashboard's error pivots (§7 Step 0), in place of today's `source=~"client\|"`: MAG-5598's infra and dashboard steps, once the fleet is on v1.7.4 or later | Step 0's `source` label ships on every router |
 | Signature, duplicate and shape candidates per interface (§5.2, §2.4): MAG-4898's evidence for each | each ships |
 | create-spec agent keeps unknown keys in update modes by construction; new-chain mode needs a template (MAG-4898 part 3); add a test in `scripts/test_*.sh` | Step 3 |
@@ -1163,4 +1181,13 @@ and Nimrod): until MAG-2673 lands, the image build pulls lava-specs main, in pla
 `specs/SPEC_COMMIT` committed in the router repo (§5.4, §5.6, §6, §7). Revision 15 records Avi's
 3 Dec ruling on the question Anna raised reviewing #862: a chain with `"inherit": false` still
 takes its parents' shapes and `plain_text`, so a parent whose section fails takes it down like any
-dependant, with the gauge and the alert (§5.6, §8.3).
+dependant, with the gauge and the alert (§5.6, §8.3). Revision 16 records Avi's 5 Dec decision on
+`plain_text` (MAG-5254), which changes two things in the `schema_version` 1 contract (§2.1, §4).
+Its meaning and default: until revision 15 the default was `[]`, so an absent key and `[]` read
+the same; now an absent key leaves the rule off, and a declared list, `[]` included, opts the
+chain in (§2.1, §2.5). Its entries: `errors.v1.schema.json` tightens each from a non-empty string
+(`minLength` 1) to `"VERB name"`: an upper-case verb, one space, then the api's name as the spec
+writes it, which may hold spaces or start without a slash (`^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) \S.*$`). Avi approved this
+contract change on 9 Dec, as the owner of MAG-5254. Revision 17 records Nimrod's 8 Dec decision
+(MAG-6194) in place of the 1 Dec interim: the router image carries no specs, and the spec version is
+chosen where the router is deployed (§5.4, §5.6, §6, §7, §10).

@@ -69,12 +69,16 @@ var interfaceTablesNotYetInSpecs = map[ChainFamily]map[TransportType]string{
 }
 
 // declaredDifferences are the differences PRD §8.2 lets stand once declared, keyed by the start of
-// the difference's line, with the reason as the value: Appendix B's row, or the lava-specs change
-// that makes the difference on purpose. Appendix B's own differences are closed at Step 1 (STRKS imports STRK; NAMTSE, THORCHAIN and the four jsonrpc Cosmos chains
-// carry their own rows; CANTO stops inheriting), except its five disabled Cosmos roots, which no
-// router serves and the check leaves out. A declaration that no longer matches a difference fails,
-// so the list can't go stale.
+// the difference's line, with the reason as the value. Appendix B's differences are closed at Step 1
+// (STRKS imports STRK; NAMTSE, THORCHAIN and the four jsonrpc Cosmos chains carry their own rows;
+// CANTO stops inheriting), except its five disabled Cosmos roots, which no router serves and the
+// check leaves out. What is declared here now is a difference a lava-specs change makes on purpose,
+// with that change as its reason. A key runs through the family's verdict and the " (for example"
+// that follows it, so it covers that verdict and no longer one. A declaration that no longer matches
+// a difference fails, so the list can't go stale.
 var declaredDifferences = map[string]string{
+	"CARDANO rest: spec row blockfrost.not_found gives class C3/not_found where the Cardano family gives NODE_DATA_NOT_HELD (for example":               blockfrostNotFoundDifference,
+	"CARDANOT rest: spec row blockfrost.not_found gives class C3/not_found where the Cardano family gives NODE_DATA_NOT_HELD (for example":              blockfrostNotFoundDifference,
 	"BTC rest: spec row bitcoin.rest_already_in_block_chain gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST":   bitcoinRESTBroadcastDifference,
 	"BTC rest: spec row bitcoin.rest_already_in_utxo_set gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST":      bitcoinRESTBroadcastDifference,
 	"BTC rest: spec row bitcoin.rest_inputs_missing_or_spent gives CHAIN_BITCOIN_VERIFY_ERROR where the Bitcoin family gives USER_INVALID_REQUEST":      bitcoinRESTBroadcastDifference,
@@ -96,6 +100,13 @@ var declaredDifferences = map[string]string{
 	"BCHT rest: spec row bitcoin.rest_inputs_missing_or_spent gives CHAIN_BITCOIN_VERIFY_ERROR where the Bitcoin family gives USER_INVALID_REQUEST":     bitcoinRESTBroadcastDifference,
 	"BCHT rest: spec row bitcoin.rest_tx_decode_failed gives CHAIN_BITCOIN_DESERIALIZATION_ERROR where the Bitcoin family gives USER_INVALID_REQUEST":   bitcoinRESTBroadcastDifference,
 }
+
+// blockfrostNotFoundDifference is lava-specs #246's: CARDANO, and CARDANOT through its import, read
+// Blockfrost's documented not-found 404 as the data's absence, where the Cardano family reads the bare
+// 404 as a node that does not hold the data. The row ships at the shadow stage, so the router's
+// verdict changes only when Cardano moves to the reads stage.
+const blockfrostNotFoundDifference = "lava-specs #246: Blockfrost's documented not-found 404 is CHAIN_CARDANO_NOT_FOUND " +
+	"(C3, not_found), not NODE_DATA_NOT_HELD; the router acts on it from the reads stage on"
 
 // bitcoinRESTBroadcastDifference is lava-specs #252's: BTC, and BTCT, BTCT4, BCH and BCHT through their
 // imports, read bitcoind's words in a 400 from POST /tx/send (Blockdaemon's Universal API relays the
@@ -504,8 +515,8 @@ func familyRowDifferences(t *testing.T, catalog map[string]spectypes.Spec) []str
 			codes, texts, detailTexts := probeInputs(t, family, resolved.rows, apiInterface, reaches)
 			compare := func(record ErrorRecord, context probeContext, ctx ReplyContext) {
 				replies++
-				withRows := ClassifyInOrder(policy, family, record, ctx)
-				familyOnly := ClassifyInOrder(nil, family, record, ctx)
+				withRows := RESTReadOnTop(ClassifyInOrder(policy, family, record, ctx), record, ctx)
+				familyOnly := RESTReadOnTop(ClassifyInOrder(nil, family, record, ctx), record, ctx)
 				if verdictKey(withRows) != verdictKey(familyOnly) {
 					decidedBy := "the router"
 					if withRows.Row != nil {
@@ -517,7 +528,7 @@ func familyRowDifferences(t *testing.T, catalog map[string]spectypes.Spec) []str
 				}
 			}
 			for _, context := range contexts {
-				ctx := ReplyContext{Method: context.method, IsWrite: context.isWrite}
+				ctx := ReplyContext{Method: context.method, IsWrite: context.isWrite, RESTRead: IsRESTReadMethod(apiInterface, context.method, context.isWrite)}
 				for _, code := range codes {
 					for _, text := range texts {
 						compare(probeRecord(apiInterface, code, text, context), context, ctx)
@@ -567,18 +578,18 @@ func familyRowDifferences(t *testing.T, catalog map[string]spectypes.Spec) []str
 					probeTexts = []string{"family check probe"}
 				}
 				for _, context := range contexts {
-					ctx := ReplyContext{Method: context.method, IsWrite: context.isWrite}
+					ctx := ReplyContext{Method: context.method, IsWrite: context.isWrite, RESTRead: IsRESTReadMethod(apiInterface, context.method, context.isWrite)}
 					for _, text := range probeTexts {
 						record := probeRecord(apiInterface, recordCode, text, context)
 						replies++
 						if _, rowCode, rowMessage := routerRowInputs(record); !mapping.Matcher.Matches(rowCode, rowMessage) {
 							continue // a variant this family row doesn't read (an anchored row and text before it)
 						}
-						familyOnly := ClassifyInOrder(nil, family, record, ctx)
+						familyOnly := RESTReadOnTop(ClassifyInOrder(nil, family, record, ctx), record, ctx)
 						if familyOnly.Classified() != mapping.RouterError {
 							continue // an earlier row decides this reply on main; not this family row's
 						}
-						withRows := ClassifyInOrder(policy, family, record, ctx)
+						withRows := RESTReadOnTop(ClassifyInOrder(policy, family, record, ctx), record, ctx)
 						if withRows.Stage != StageSpecRow || withRows.TookIt != familyOnly.TookIt {
 							noteKeyed(fmt.Sprintf("%s|%s|family row %d", index, apiInterface, position),
 								"%s %s: the %s family's row %d (%s) has no spec row (for example %s, reply %s)",
@@ -774,7 +785,7 @@ func TestLavaSpecRowsMatchTheRouterFamilies(t *testing.T) {
 	differences, stale := applyDeclaredDifferences(familyRowDifferences(t, catalog), declaredDifferences)
 	if len(differences) > 0 {
 		t.Errorf("%d differences between lava-specs error rows and the rows each chain's family gives it on main (PRD §8.2). "+
-			"Fix the spec rows or the family table, or declare the difference in declaredDifferences with its Appendix B reason:\n  %s",
+			"Fix the spec rows or the family table, or declare the difference in declaredDifferences with its reason (the lava-specs change that makes it):\n  %s",
 			len(differences), strings.Join(differences, "\n  "))
 	}
 	if len(stale) > 0 {

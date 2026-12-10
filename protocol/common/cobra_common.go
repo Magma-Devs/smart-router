@@ -78,19 +78,19 @@ const (
 	// For private GitHub/GitLab repositories, use the corresponding token flag.
 	UseStaticSpecFlag = "use-static-spec"
 
-	// BundledSpecDirFlag is the folder holding the lava-specs commit the router's image bundles, with
-	// its SPEC_COMMIT (MAG-5601). The router boots on it with no --use-static-spec, takes every chain's
-	// error rows from it, and falls back to it when a source fails. A folder that is not there, as
-	// outside the image, is no bundle: the router then needs --use-static-spec, as before.
+	// BundledSpecDirFlag is a folder holding one lava-specs commit, with its SPEC_COMMIT (MAG-5601;
+	// scripts/fetch-lava-specs.sh stages one). The router boots on it with no --use-static-spec, takes
+	// every chain's error rows from it, and falls back to it when a source fails. A folder that is not
+	// there is no bundle: the router then needs --use-static-spec. The released image has none.
 	BundledSpecDirFlag = "bundled-spec-dir"
-	// DefaultBundledSpecDir is where the image build puts the bundled specs.
+	// DefaultBundledSpecDir is where the router looks for a bundle: an image or a mount can put one there.
 	DefaultBundledSpecDir = "/smart-router/specs"
 
 	// SpecErrorRowsStageFlag is the switch (PRD per-chain error classification §7 Step 2; MAG-5609):
 	// which replies a chain's spec rows decide. shadow (default): none, they are counted beside the
 	// router's own rows; reads: reads; all: reads and writes, and each chain's write_rows. Only the
-	// specs a router image bundles act: a router without a bundle (--bundled-spec-dir) counts the
-	// rows of its --use-static-spec sources and never uses them.
+	// specs of a bundle (--bundled-spec-dir) act: a router without one counts the rows of its
+	// --use-static-spec sources and never uses them.
 	SpecErrorRowsStageFlag = "spec-error-rows-stage"
 
 	// GitHubTokenFlag is a GitHub personal access token for accessing private repositories.
@@ -148,6 +148,8 @@ const (
 	// ProbeLoopIntervalFlagName is the cadence of the MAG-2161 (Topic D) proactive health prober —
 	// the telemetry-driven loop that owns direct-RPC endpoint health and probe-fed QoS.
 	ProbeLoopIntervalFlagName = "probe-loop-interval"
+	VerificationsIntervalFlag = "verifications-interval"
+	VerificationsJitterFlag   = "verifications-jitter"
 	// VerificationRetryDelayFlag is how long a provider failing a spec verification waits for
 	// its first retry, and VerificationRetryMaxDelayFlag the longest it waits (MAG-3950).
 	VerificationRetryDelayFlag    = "verification-retry-delay"
@@ -163,7 +165,10 @@ const (
 	// BenchAfterFlagName is FAILOVER-TASKS section 6's `bench-after`: how many consecutive failed
 	// requests an endpoint may answer before it is taken out of rotation. Counts per endpoint
 	// address, not per provider and not per customer request — one customer request that retries
-	// across three endpoints writes one failure against each.
+	// across three endpoints writes one failure against each. A read whose reply is the node's own
+	// error document (a JSON-RPC error object, a REST JSON body, a GraphQL errors list) counts once
+	// another provider answers the same request, and not when none does (rpcsmartrouter's
+	// readFaultHolder).
 	BenchAfterFlagName               = "bench-after"
 	MaxSessionsPerProviderFlagName   = "max-sessions-per-provider"  // Max number of sessions allowed per provider
 	DefaultProcessingTimeoutFlagName = "default-processing-timeout" // default timeout for relay processing
