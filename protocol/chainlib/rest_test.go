@@ -625,6 +625,46 @@ func TestRestParseMsg_AWriteOnlyAKeptEncodedSlashReachesIsThatWrite(t *testing.T
 	require.False(t, gotRest.SegmentsKeepEncodedSlashes)
 }
 
+// Where both readings are writes, the request is the decoded path's write, as on main (MAG-5259): the
+// kept reading replaces the decoded path's api only where the decoded path is a read. Two writes are
+// added, one per reading of /test/accounts/a%2Fb/broadcast.
+func TestRestParseMsg_AWriteBothReadingsReachIsTheDecodedPathsWrite(t *testing.T) {
+	spec, err := specutils.GetSpecFromLocalDirs([]string{"../../specs/"}, "COSMOSHUB")
+	require.NoError(t, err)
+	const keptName, decodedName = "/test/accounts/{address}/broadcast", "/test/accounts/{owner}/{name}/broadcast"
+	added := false
+	for _, collection := range spec.ApiCollections {
+		data := collection.CollectionData
+		if data.ApiInterface != spectypes.APIInterfaceRest || data.Type != http.MethodPost || data.InternalPath != "" || data.AddOn != "" || added {
+			continue
+		}
+		for _, name := range []string{keptName, decodedName} {
+			collection.Apis = append(collection.Apis, &spectypes.Api{
+				Enabled: true, Name: name, ComputeUnits: 10,
+				Category:     spectypes.SpecCategory{Stateful: common.CONSISTENCY_SELECT_ALL_PROVIDERS},
+				BlockParsing: spectypes.BlockParser{ParserFunc: spectypes.PARSER_FUNC_DEFAULT, ParserArg: []string{spectypes.ParserArgLatest}},
+			})
+		}
+		added = true
+	}
+	require.True(t, added, "COSMOSHUB has a REST POST collection")
+	parser, err := NewChainParser(spectypes.APIInterfaceRest)
+	require.NoError(t, err)
+	parser.SetSpec(spec)
+
+	got, err := parser.ParseMsg("/test/accounts/a%2Fb/broadcast", []byte(`{"tx":"AA=="}`), http.MethodPost, nil, extensionslib.ExtensionInfo{})
+	require.NoError(t, err)
+	require.Equal(t, decodedName, got.GetApi().GetName(), "both readings are writes: the decoded path's")
+	gotRest, ok := got.GetRPCMessage().(*rpcInterfaceMessages.RestMessage)
+	require.True(t, ok)
+	require.True(t, gotRest.IsWrite)
+	require.False(t, gotRest.SegmentsKeepEncodedSlashes, "matched on the decoded path")
+	params, ok := gotRest.GetParams().(map[string]interface{})
+	require.True(t, ok)
+	require.Equal(t, "a", params["owner"])
+	require.Equal(t, "b", params["name"])
+}
+
 // A HEAD is looked up on each reading's own method (MAG-5259): on the HEAD collection where that
 // reading names a HEAD api, else on the GET one. No bundled spec has a REST HEAD collection, so one is
 // added: its /test/objects/{id} is switched off. HEAD /test/objects/a%2Fb names it only when the
