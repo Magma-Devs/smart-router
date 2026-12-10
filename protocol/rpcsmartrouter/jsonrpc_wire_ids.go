@@ -271,7 +271,8 @@ func asOneElementBatch(body []byte) ([]byte, bool) {
 // nothing at all"), so the request reads it as the empty answer to that notification. Any other
 // reply, an array of two or more or one object, comes back as it is. A write part's array is read per
 // element before it gets here (oneElementWriteAnswer), so its one element is the write's answer only
-// when it carries the router's id for the write or is Part I §1's null-id -32600 / -32700.
+// when it carries the router's id for the write, or is Part I §1's null-id -32600 / -32700, that copy's
+// refusal, which the split reads across every copy.
 //
 // reply is valid JSON: the sender fails a 2xx that is not before it gets here (sendJSONRPCRelay's
 // malformed-reply check), so the reply is read once, for its count, and not validated again.
@@ -305,9 +306,11 @@ func answerOfOneElementBatch(reply []byte) []byte {
 //
 // The one exception is Part I §1's: "a batch element answered id: null with -32600 or -32700 matches
 // the element the router forwarded as the caller wrote it, not a valid Request object, and is C2".
-// That element is the write's own refusal: answers then names the write (0), so the split forwards the
-// node's element untouched, as R-O's put-back-together forwards a copy's array element that rejects a
-// write ("when a copy did return such an element, that node element is forwarded").
+// That element is that copy refusing the write, its own element for it, but it names no request by id:
+// answers then holds answeredByNullIDRefusal, and the split forwards it only as R-O's element rule for
+// a chain whose write rows have not shipped lets it ("an element with an error is forwarded only when
+// every other copy has come back without a result element and none may have run; otherwise the slot
+// follows the single-write rule"), read across every copy (fillPartObjects).
 //
 // Any other reply, an element under the router's id, one object (not an array) or an array of more
 // or fewer elements, is left as it is, with answers. reply is valid JSON: the sender fails a 2xx that
@@ -321,13 +324,28 @@ func oneElementWriteAnswer(reply []byte, answers []int) ([]int, bool) {
 	if len(members) != 1 || (len(answers) == 1 && answers[0] == 0) {
 		return answers, true
 	}
-	element := members[0]
-	if id, _, _, found := objectID(element); found && id.Type == gjson.Null && element.Get("error").IsObject() {
-		if code := element.Get("error.code"); code.Type == gjson.Number && (code.Num == -32600 || code.Num == -32700) {
-			return []int{0}, true
-		}
+	if nullIDRefusal(members[0]) {
+		return []int{answeredByNullIDRefusal}, true
 	}
 	return answers, false
+}
+
+// answeredByNullIDRefusal is the entry replyAnswers' list holds for a write part's one-element array
+// whose element is Part I §1's null-id -32600 / -32700 (oneElementWriteAnswer): that copy's refusal of
+// the write, which names no request by id.
+const answeredByNullIDRefusal = -2
+
+// nullIDRefusal reports whether element, a batch reply's element, is Part I §1's null-id refusal: "a
+// batch element answered id: null with -32600 or -32700 matches the element the router forwarded as the
+// caller wrote it, not a valid Request object, and is C2". It is the one element under id null that
+// stands for a request (restoreArray).
+func nullIDRefusal(element gjson.Result) bool {
+	id, _, _, found := objectID(element)
+	if !found || id.Type != gjson.Null || !element.Get("error").IsObject() {
+		return false
+	}
+	code := element.Get("error.code")
+	return code.Type == gjson.Number && (code.Num == -32600 || code.Num == -32700)
 }
 
 // holdsAmbiguousID reports whether parsed, a request or a batch, holds a request with an ambiguous id
@@ -372,8 +390,10 @@ func namesWireID(id gjson.Result, wire string) bool {
 //     no reply id. One well-formed error object answering a batch of reads pairs whatever its id
 //     (readBatchErrorObject);
 //   - a batch reply element whose id is not null and not one of the router's ids, or one the reply
-//     already answered; a request with an id that no element answers, unless a null-id element (a
-//     server's answer to a request it could not read) stands for it; more elements than requests.
+//     already answered; an element under id null, or with no id member, that is not Part I §1's null-id
+//     -32600 / -32700 (restoreArray); a request with an id that no element answers, unless such a §1
+//     element (a server's answer to a request it could not read) stands for it; more elements than
+//     requests.
 //
 // The reply's shape does not decide whether it pairs. A single request answered by an array is
 // paired as a batch of one is, and a batch answered by one object is paired by that object's id: a
@@ -590,6 +610,17 @@ func replyArrayIDs(trimmed []byte, offset int) (ids []replyID, elements int) {
 
 // restoreArray is restore for a reply that is a JSON array: a batch's, or a single request's answered
 // by an array, paired as a batch of one is.
+//
+// An element under id null, or with no id member, names no request: "2xx whose body is not the
+// protocol's shape (... an element whose id matches no request element, included: C5 at once ...)"
+// (Part I §1). The one such element that stands for a request with an id no element answers is §1's
+// own (nullIDRefusal): "a batch element answered id: null with -32600 or -32700 matches the element the
+// router forwarded as the caller wrote it, not a valid Request object, and is C2". Any other, a result
+// or another error under null, and any element with no id, is a mismatch, as one such object is
+// (unnamedObjectMismatch). Node software that sends no reply id (noReplyIDs) is held to none here
+// either: each such element stands for a request, as before. The XRP Ledger's takes no batch (rippled
+// answers an array with HTTP 400, Clio with one object, "batched requests are not supported"), so only
+// a gateway that splits a batch for it answers with an array.
 func (r *wireRequest) restoreArray(reply, trimmed []byte, offset int) ([]byte, error) {
 	byWire := r.byWire()
 	ids, elements := replyArrayIDs(trimmed, offset)
@@ -598,11 +629,12 @@ func (r *wireRequest) restoreArray(reply, trimmed []byte, offset int) ([]byte, e
 		mismatch = fmt.Errorf("%w: %d requests, %d replies", routersession.ErrReplyIDMismatch, len(r.elements), elements)
 	}
 	answered := make(map[int]bool, r.ids)
-	unpaired := elements - len(ids)
+	unnamed := elements - len(ids) // elements with no id member
+	unpaired := 0                  // elements under null or with no id that stand for a request
 	var splices []splice
 	for _, id := range ids {
 		if id.value.Type == gjson.Null {
-			unpaired++
+			unnamed++
 			continue
 		}
 		index, known := r.wireIndex(id.value, byWire)
@@ -617,15 +649,38 @@ func (r *wireRequest) restoreArray(reply, trimmed []byte, offset int) ([]byte, e
 		answered[index] = true
 		splices = append(splices, splice{id.start, id.end, r.elements[index].caller})
 	}
+	if unnamed > 0 {
+		if r.noReplyIDs {
+			unpaired = unnamed
+		} else {
+			unpaired = nullIDRefusals(trimmed)
+			if unpaired < unnamed && mismatch == nil {
+				mismatch = fmt.Errorf("%w: a batch reply element under id null or with no id that is not a -32600 or -32700 under null", routersession.ErrReplyIDMismatch)
+			}
+		}
+	}
 	if mismatch == nil && len(answered)+unpaired < r.ids {
 		mismatch = fmt.Errorf("%w: %d requests with an id, %d answered", routersession.ErrReplyIDMismatch, r.ids, len(answered)+unpaired)
 	}
-	if mismatch == nil && unpaired == 0 && r.repeatedCallerID {
+	if mismatch == nil && unnamed == 0 && r.repeatedCallerID {
 		if ordered, ok := r.byRequestOrder(reply, trimmed, offset, byWire); ok {
 			return ordered, nil
 		}
 	}
 	return applySplices(reply, splices), mismatch
+}
+
+// nullIDRefusals is how many of trimmed's elements, a batch reply array, are Part I §1's null-id
+// refusal (nullIDRefusal). It reads the array whole, so restoreArray asks only when an element is
+// under null or has no id.
+func nullIDRefusals(trimmed []byte) int {
+	count := 0
+	for _, member := range arrayMembers(gjson.ParseBytes(trimmed)) {
+		if nullIDRefusal(member) {
+			count++
+		}
+	}
+	return count
 }
 
 // byRequestOrder is a batch reply that pairs, every element under one of the router's ids, with the
@@ -675,7 +730,9 @@ func (r *wireRequest) byRequestOrder(reply, trimmed []byte, offset int, byWire m
 // answered). Once the caller's ids are back, a request the caller sent under id null and a node's own
 // null-id object (a request it could not read) carry the same id; only this tells them apart, so a
 // split batch's part pairs its reply by it (partReplyObjects). nil for a reply that is not a JSON
-// object or array, or a request the router sent no id for.
+// object or array, or a request the router sent no id for. A write part's one-element array whose
+// element is Part I §1's null-id refusal is noted as answeredByNullIDRefusal instead
+// (oneElementWriteAnswer).
 //
 // The reply, which may be tens of megabytes, is read in place (parsedInPlace), with no copy per
 // attempt; nothing read from it outlives the call.

@@ -76,9 +76,12 @@ var (
 	// request (under null, no id or an id the router did not send), under a 401, 402 or 403, or under
 	// another status when the registry flags it as the node's refusal and it does not say the
 	// transaction's slot is used ("insufficient funds", a -32600 under null). A part of one write takes
-	// its node's one object under null or no id as that write's element instead (pending a product
-	// decision). An object of an array that names no write, a slot-used answer ("nonce too low") and one
-	// that may have run (a timeout) leave the write OUTCOME_UNKNOWN. Every copy of the write's part is
+	// such an object as the lone write takes the same reply ("A copy's non-array reply follows the
+	// single-write rules", R-O): as that write's element when its part stated it accepted or no verdict,
+	// and this element only when its part stated it rejected (a 401, 402 or 403 under the object). An
+	// object of an array that names no write, a slot-used answer in a part of two or more writes
+	// ("nonce too low") and one that may have run (a timeout) leave the write OUTCOME_UNKNOWN. Every
+	// copy of the write's part is
 	// read so: the write is rejected only when no copy may have run and one refused it, whichever copy
 	// was forwarded (R-O: "Each write element gets its R-L outcome across every copy"). Its element
 	// carries write_outcome rejected and the forwarded reply's HTTP status in node_status (Part I R-O

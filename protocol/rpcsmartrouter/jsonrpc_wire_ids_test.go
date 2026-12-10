@@ -141,12 +141,6 @@ func TestRestoreCallerIDs_TheCallersIDComesBackByteForByte(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, body, string(reply))
 	})
-	t.Run("a legacy server answers a notification with a null id", func(t *testing.T) {
-		request := withWireIDs([]byte(`[{"id":1,"method":"m"},{"method":"n"}]`))
-		reply, err := request.restoreCallerIDs([]byte(`[`+replyTo(request.elements[0].wire)+`,{"id":null,"result":null}]`), true)
-		require.NoError(t, err)
-		require.Equal(t, `[`+replyTo(`1`)+`,{"id":null,"result":null}]`, string(reply))
-	})
 }
 
 // A reply the router cannot pair with what it sent is the provider's fault. It is still the node's
@@ -168,6 +162,9 @@ func TestRestoreCallerIDs_AReplyThatDoesNotPairIsAMismatch(t *testing.T) {
 		{"a request answered twice", batch, `[` + replyTo(w(0)) + `,` + replyTo(w(0)) + `]`, `[` + replyTo(`1`) + `,` + replyTo(`1`) + `]`},
 		{"a request left unanswered", batch, `[` + replyTo(w(1)) + `]`, `[` + replyTo(`2`) + `]`},
 		{"more replies than requests", batch, `[` + replyTo(w(0)) + `,` + replyTo(w(1)) + `,{"id":null},{"id":null}]`, `[` + replyTo(`1`) + `,` + replyTo(`2`) + `,{"id":null},{"id":null}]`},
+		// A notification asks for no reply (JSON-RPC 2.0), and a result under id null names none of the
+		// requests: before, a legacy server's answer to the notification was taken as one.
+		{"a notification answered under id null", batch, `[` + replyTo(w(0)) + `,` + replyTo(w(1)) + `,{"id":null,"result":null}]`, `[` + replyTo(`1`) + `,` + replyTo(`2`) + `,{"id":null,"result":null}]`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reply, err := tc.request.restoreCallerIDs([]byte(tc.reply), true)
@@ -179,6 +176,69 @@ func TestRestoreCallerIDs_AReplyThatDoesNotPairIsAMismatch(t *testing.T) {
 			require.Equal(t, tc.want, string(reply))
 		})
 	}
+}
+
+// An array element under id null or with no id member names no request the router sent: "2xx whose
+// body is not the protocol's shape (... an element whose id matches no request element, included: C5
+// at once ...)" (Part I §1). The one element that stands for a request is §1's own: "a batch element
+// answered id: null with -32600 or -32700 matches the element the router forwarded as the caller wrote
+// it, not a valid Request object, and is C2". So a request with an id that no element answers is
+// answered only by such an element; any other element under null, and every element with no id, is
+// C5, a single request answered by an array included. Node software that sends no reply id is held to
+// none, as for one object (repliesCarryNoID). The reply goes as the node sent it, restored where it
+// pairs.
+//
+// Before, any element under null or with no id stood for a request no element answered.
+func TestRestoreCallerIDs_AnArrayElementUnderNullOrNoIDStandsOnlyForPartIS1sRefusal(t *testing.T) {
+	batch := withWireIDs([]byte(`[{"id":"a","method":"m"},{"id":"b","method":"n"}]`))
+	single := withWireIDs([]byte(`{"id":"a","method":"m"}`))
+	partOfOne := withWireIDs([]byte(`[{"id":"a","method":"m"}]`))
+	a := replyTo(batch.elements[0].wire)
+	invalidRequest := `{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request"}}`
+	parseError := `{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}}`
+	for _, tc := range []struct {
+		name    string
+		request *wireRequest
+		reply   string
+		pairs   bool
+	}{
+		{"a -32600 under null for the other request", batch, `[` + a + `,` + invalidRequest + `]`, true},
+		{"a -32700 under null for the other request", batch, `[` + a + `,` + parseError + `]`, true},
+		{"a result under null", batch, `[` + a + `,{"jsonrpc":"2.0","id":null,"result":"0x1"}]`, false},
+		{"another error under null", batch, `[` + a + `,{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"x"}}]`, false},
+		{"a -32600 with no id", batch, `[` + a + `,{"jsonrpc":"2.0","error":{"code":-32600,"message":"invalid request"}}]`, false},
+		{"a result with no id", batch, `[` + a + `,{"jsonrpc":"2.0","result":"0x1"}]`, false},
+		{"a part of one request answered by a result under null", partOfOne, `[{"jsonrpc":"2.0","id":null,"result":"0x1"}]`, false},
+		{"a part of one request answered by a -32600 under null", partOfOne, `[` + invalidRequest + `]`, true},
+		{"a single request answered by an array of a result under null", single, `[{"jsonrpc":"2.0","id":null,"result":"0x1"}]`, false},
+		{"a single request answered by an array of a -32600 under null", single, `[` + invalidRequest + `]`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := strings.ReplaceAll(tc.reply, `"id":`+tc.request.elements[0].wire+`,`, `"id":"a",`)
+			reply, err := tc.request.restoreCallerIDs([]byte(tc.reply), true)
+			if tc.pairs {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, routersession.ErrReplyIDMismatch)
+			}
+			require.Equal(t, want, string(reply), "the node's reply, restored where it pairs")
+			reply, err = tc.request.restoreCallerIDs([]byte(tc.reply), false)
+			require.NoError(t, err, "a reply already read as a failure is not refused")
+			require.Equal(t, want, string(reply))
+
+			guarded := *tc.request
+			guarded.noReplyIDs = true
+			reply, err = guarded.restoreCallerIDs([]byte(tc.reply), true)
+			require.NoError(t, err, "node software that sends no reply id is not held to one")
+			require.Equal(t, want, string(reply))
+		})
+	}
+	t.Run("more elements than requests are C5 on every chain", func(t *testing.T) {
+		guarded := *batch
+		guarded.noReplyIDs = true
+		_, err := guarded.restoreCallerIDs([]byte(`[`+a+`,`+invalidRequest+`,`+invalidRequest+`]`), true)
+		require.ErrorIs(t, err, routersession.ErrReplyIDMismatch)
+	})
 }
 
 // One reply object under id null or with no id member names no id the router assigned: Part I §1 makes

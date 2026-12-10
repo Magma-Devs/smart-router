@@ -473,3 +473,52 @@ func TestWriteBatchSplit_OneErrorObjectIsReadByItsCodeForTheReadPartAndIsC5ForTh
 		require.Equal(t, common.RouterErrorNodeServerError.Name, event.Get("error_code").String(), "C5's code")
 	})
 }
+
+// An array answering one request whose element is under id null or has no id member is "not the
+// protocol's shape" (Part I §1: "an element whose id matches no request element, included: C5 at
+// once"), so a write's copy so answered may have run (Part I R-L, "When R-L applies": "may have run
+// (... a 2xx not in the protocol's shape)"), and a read is asked of another provider. Before, such an
+// element stood for the request: a write answered with its hash under null in an array was forwarded
+// with no outcome.
+func TestUpstreamID_AnArrayElementUnderNullOrNoIDAnsweringOneRequestIsC5(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	hash := evmRawTxKeccak(t)
+	for _, tc := range []struct{ name, reply string }{
+		{"its hash under null", `[{"jsonrpc":"2.0","id":null,"result":"` + hash + `"}]`},
+		{"its hash with no id", `[{"jsonrpc":"2.0","result":"` + hash + `"}]`},
+		{"already known under null", `[{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"already known"}}]`},
+	} {
+		t.Run("a write: "+tc.name, func(t *testing.T) {
+			relayEnds := captureRelayEnds(t)
+			read := startFailedReplyRouter(t, evmWrite, writeVerdictUpstream(t, http.StatusOK, tc.reply), writeVerdictUpstream(t, http.StatusOK, tc.reply))()
+			requireUnknownWrite(t, read, `77`, hash)
+			event := relayEndOfRead(t, relayEnds, read)
+			require.Equal(t, "write_unknown", event.Outcome)
+			require.Len(t, event.Attempts, 2, "one copy to each provider, never sent again")
+			for _, attempt := range event.Attempts {
+				require.Equal(t, common.RouterErrorNodeServerError.Name, attempt.ErrorCode, "each copy is C5")
+			}
+		})
+	}
+
+	eth := ethJsonRPCParser(t)
+	for i, reply := range []string{`[{"jsonrpc":"2.0","id":null,"result":"0xbad"}]`, `[{"jsonrpc":"2.0","result":"0xbad"}]`} {
+		t.Run("a read: "+reply, func(t *testing.T) {
+			var hits atomic.Int32
+			good := newRecordingUpstream(t, recordedAnswer)
+			server, _ := newRelayEndServerWithBackups(t, "ETH1", spectypes.APIInterfaceJsonRPC, eth,
+				[]relayEndNode{unnamedReplyNode("unnamed", reply, &hits)},
+				[]relayEndNode{{"good", func(w http.ResponseWriter, r *http.Request) { proxyTo(w, r, good.url) }}})
+			relayEnds := captureRelayEnds(t)
+			guid := uint64(7570 + i)
+			result, err := sendRelayEnd(t, server, guid, relayEndShortWait, "", `{"jsonrpc":"2.0","id":"c","method":"eth_chainId","params":[]}`)
+			require.NoError(t, err)
+			require.JSONEq(t, `{"jsonrpc":"2.0","id":"c","result":"0x1"}`, string(result.Reply.Data), "the peer's answer, under the caller's id")
+			require.Equal(t, int32(1), hits.Load(), "the provider at fault was asked once")
+			require.Equal(t, common.RouterErrorNodeServerError.Name, relayEndAttemptErrorCode(t, relayEndOfGUID(t, relayEnds, guid), "unnamed"))
+		})
+	}
+}

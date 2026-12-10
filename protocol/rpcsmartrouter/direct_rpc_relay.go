@@ -765,8 +765,9 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 		responseData = restored
 		if oneElementBatch && chainlib.GetStateful(chainMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS {
 			// A split batch's part of one write: the node's array is read per element (Part I R-O),
-			// so its one element answers the write only when it carries the router's id for it, or
-			// is §1's null-id -32600 / -32700 (oneElementWriteAnswer).
+			// so its one element answers the write only when it carries the router's id for it. §1's
+			// null-id -32600 / -32700 is that copy refusing it, which the split reads across every
+			// copy (oneElementWriteAnswer, answeredByNullIDRefusal).
 			var answersWrite bool
 			if answers, answersWrite = oneElementWriteAnswer(responseData, answers); !answersWrite {
 				return nil, common.NewRouterErrorWrapping(common.RouterErrorNodeServerError,

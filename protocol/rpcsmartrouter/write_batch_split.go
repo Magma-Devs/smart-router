@@ -347,6 +347,9 @@ func (rpcss *RPCSmartRouterServer) fillPartObjects(ctx context.Context, objects 
 	status := partReplyStatus(outcome)
 	body := partReplyBody(outcome)
 	replies, unnamed := partReplyObjects(body, status, elements, others, outcome.hold.answersFor(body))
+	// nullIDRefusal: the part, one write, forwarded a copy whose one-element array held Part I §1's
+	// null-id -32600 / -32700, that copy's refusal of the write (oneElementWriteAnswer), now unnamed.
+	nullIDRefusal := outcome.forwardedNullIDRefusal() && unnamed != nil
 	// copies is every copy of the write part, read once, when a write the reply holds no element for
 	// needs them (unansweredWriteVerdict).
 	var copies []writeCopy
@@ -390,15 +393,34 @@ func (rpcss *RPCSmartRouterServer) fillPartObjects(ctx context.Context, objects 
 			}
 			continue
 		}
-		if statedValue(stated.outcomes, position) == writeOutcomeAccepted {
+		statedOutcome := statedValue(stated.outcomes, position)
+		var verdict string
+		switch {
+		case nullIDRefusal:
+			// Part I R-O, on a chain whose write rows have not shipped: "an element with an error is
+			// forwarded only when every other copy has come back without a result element and none may
+			// have run; otherwise the slot follows the single-write rule. Its place in
+			// Lava-Write-Outcome reads -". Read across every copy, the §1 element's own copy refusing
+			// it, the write is rejected only when no copy took it or may have run: the node's element
+			// then goes untouched, id null included, with the part's verdict, none ("-"). Otherwise
+			// the write gets the router's element for its outcome (unknown).
+			verdict = rpcss.unansweredWriteVerdict(statedOutcome, i, copiesOf)
+			if verdict == writeOutcomeRejected {
+				objects[position] = unnamed
+				continue
+			}
+		case statedOutcome == writeOutcomeAccepted || statedOutcome == "":
 			if answer := loneWriteAnswer(elements, unnamed); answer != nil {
-				// The one object of a part of one write took it: that copy's answer, under the
-				// write's id, accepted as its part stated (loneWriteAnswer).
+				// The one object of a part of one write, which its part stated accepted or forwarded
+				// with no verdict, as the lone write does: that copy's answer, under the write's id
+				// (loneWriteAnswer).
 				objects[position] = answer
 				continue
 			}
+			verdict = rpcss.unansweredWriteVerdict(statedOutcome, i, copiesOf)
+		default:
+			verdict = rpcss.unansweredWriteVerdict(statedOutcome, i, copiesOf)
 		}
-		verdict := rpcss.unansweredWriteVerdict(statedValue(stated.outcomes, position), i, copiesOf)
 		objects[position] = rpcss.partFallbackObject(ctx, elements[i], outcome, true, verdict, hash)
 		if hash != "" {
 			stated.hashes[position] = hash
@@ -468,6 +490,9 @@ type writeCopy struct {
 	objects [][]byte // each write's own element in this copy's reply, nil for one it holds none for
 	unnamed []byte   // the reply's object that names no request (partReplyObjects)
 	inArray bool
+	// nullIDRefusal: the copy answered a part of one write with Part I §1's null-id -32600 / -32700
+	// in a one-element array (oneElementWriteAnswer), its element for the write.
+	nullIDRefusal bool
 }
 
 // writePartCopies is every copy of the write part outcome, elements its writes and others the batch's
@@ -480,9 +505,13 @@ func (rpcss *RPCSmartRouterServer) writePartCopies(outcome partOutcome, elements
 		if statusEvidence(status) == copyRefused {
 			return writeCopy{verdict: writeOutcomeRejected}
 		}
-		objects, unnamed := partReplyObjects(body, status, elements, others, outcome.hold.answersFor(body))
+		answers := outcome.hold.answersFor(body)
+		objects, unnamed := partReplyObjects(body, status, elements, others, answers)
 		trimmed, _ := trimmedJSON(body)
-		return writeCopy{status: status, objects: objects, unnamed: unnamed, inArray: len(trimmed) > 0 && trimmed[0] == '['}
+		return writeCopy{
+			status: status, objects: objects, unnamed: unnamed, inArray: len(trimmed) > 0 && trimmed[0] == '[',
+			nullIDRefusal: len(answers) == 1 && answers[0] == answeredByNullIDRefusal,
+		}
 	}
 	var processor *relaycore.RelayProcessor
 	if outcome.hold != nil {
@@ -536,6 +565,10 @@ func (rpcss *RPCSmartRouterServer) writePartCopies(outcome partOutcome, elements
 //   - a 401, 402 or 403 refuses it, whatever the body says (statusEvidence); a copy that failed
 //     without a reply is read by its transport (protocolErrorEvidence: not_sent only on proof, else
 //     unknown), and a silent one may hold the transaction;
+//   - Part I §1's null-id -32600 / -32700 in the copy's one-element array refuses it, whatever the
+//     registry reads the code as: the element "matches the element the router forwarded as the caller
+//     wrote it, not a valid Request object, and is C2", the node's word that it could not read the
+//     write, which never came back with a result and cannot have run;
 //   - its reply's own element for the write is read as one object (oneObjectWriteVerdict): a result is
 //     that copy taking it, which no router element says, so unknown;
 //   - an array that holds no element for it: unknown. "A copy's array is read per element: a
@@ -548,6 +581,8 @@ func (rpcss *RPCSmartRouterServer) copyWriteVerdict(copied writeCopy, write int)
 	switch {
 	case copied.verdict != "":
 		return copied.verdict
+	case copied.nullIDRefusal:
+		return writeOutcomeRejected
 	case write < len(copied.objects) && copied.objects[write] != nil:
 		return rpcss.oneObjectWriteVerdict(copied.status, copied.objects[write])
 	case copied.inArray:
@@ -788,8 +823,10 @@ func partReplyStatus(outcome partOutcome) int {
 // No other object answers a write here, a part of one write included: the one object its node
 // answered with under id null or no id names no request, and is returned as unnamed. A write no object
 // names gets the router's object for its verdict (unansweredWriteVerdict, partFallbackObject), and
-// unnamed is read for that verdict as any copy's non-array reply is (copyWriteVerdict). The one
-// exception, a part of one write whose one object took it, is fillPartObjects's (loneWriteAnswer).
+// unnamed is read for that verdict as any copy's non-array reply is (copyWriteVerdict). The exceptions
+// are fillPartObjects's: a part of one write whose one object its part stated accepted or forwarded
+// with no verdict, as the lone write's (loneWriteAnswer), and Part I §1's null-id refusal of a part of
+// one write, forwarded only when no copy took the write or may have run (forwardedNullIDRefusal).
 func partReplyObjects(body []byte, status int, elements, others []chainlib.BatchElement, answers []int) (objects [][]byte, unnamed []byte) {
 	objects = make([][]byte, len(elements))
 	trimmed, _ := trimmedJSON(body)
@@ -866,34 +903,38 @@ func partReplyObjects(body []byte, status int, elements, others []chainlib.Batch
 // the object of the part's reply that names no request, unnamed (partReplyObjects), under id null
 // (spliced over it) or with no id member (added as its first member, withIDMember); nil otherwise.
 // The write went alone, as a one-element batch, so that object can be no other request's answer.
-// fillPartObjects forwards it only for a write its part stated accepted:
 //
-//   - Part I R-O, "Put back together": a write element comes "from the copy R-L picks for that
-//     transaction (the copy that took it, a plain success before "already known" ...)", and "A copy's
-//     non-array reply follows the single-write rules: it gives every write element that copy's
-//     verdict". A copy whose one object took the write, an "already known" or a result, is that copy,
-//     so its object is the write's element. Putting it under the write's id, so a client that pairs by
-//     id finds it, is an R&D detail R-O does not settle. Under a 2xx such an object reaches here only
-//     as Part I §1 lets it: a well-formed error under id null, which "is read by its code (§1 step 2)",
-//     such as "already known". A result under null, or any object with no id member, is C5 (§1: "a
-//     JSON-RPC reply whose id differs, compared as text, from the id the router assigned"): the sender
-//     fails that copy as unpaired, so it never states the write accepted. Only on a chain whose node
-//     software sends no reply id (repliesCarryNoID) is such an object read as before.
-//   - Every other verdict gets the router's element (unansweredWriteVerdict, partFallbackObject): "A
-//     write element rejected for which no copy returned an array element that rejects it (only
-//     non-array replies, such as a copy's bare 429 / 401 / 402 / 403) gets the router's
-//     NODE_REPLY_UNFRAMED element", and "a write element whose outcome is unknown: it gets the router's
-//     unknown element" (R-O). A -32600 or -32602 refuses the part ("for a batch the router parsed,
-//     -32600 is C3", R-O; Part IV's -32602 row: "C2, the caller's"), so the write is rejected, and a
-//     nonce too low may have run (Part I change log, 4 Nov), so it is unknown.
-//   - An array is never read so: "A copy's array is read per element: a well-formed element matched
-//     by id keeps its own verdict; an element missing from it, or present with an id the router did
-//     not send, is may have run for that copy" (R-O). The sender fails a 2xx array of two or more
-//     answering one write as unpaired (more elements than requests, C5), and an array of one element
-//     unless its element carries the router's id for the write, which then answers the write by id,
-//     or is Part I §1's null-id -32600 / -32700, which answers it as the write's own element
-//     (oneElementWriteAnswer). So its part never states the write accepted on an element that names
-//     no request.
+// "A copy's non-array reply follows the single-write rules: it gives every write element that copy's
+// verdict" (Part I R-O), so the write gets what the same reply gets when the write goes alone, and
+// fillPartObjects reads the verdict its part stated, the one the lone write's reader gives:
+//
+//   - accepted, an "already known": that copy took it, and a write element comes "from the copy R-L
+//     picks for that transaction (the copy that took it ...)" (R-O, "Put back together");
+//   - none, the node's reply forwarded as main forwards a node's 2xx body on a chain whose write rows
+//     have not shipped (Part I R-L, "When R-L applies": "the 2xx body is forwarded, with no
+//     Lava-Write-Outcome"), or a node's verdict under another status the registry flags ("insufficient
+//     funds", a -32600 or -32602, a nonce too low): the object is the write's element, with no
+//     outcome ("-"), as the lone write gets it;
+//   - rejected, a refusal that reads no body (a 401, 402, 403 or 429, R-L), or a rejection row once the
+//     chain's write rows ship: the router's NODE_REPLY_UNFRAMED element, "A write element rejected for
+//     which no copy returned an array element that rejects it (only non-array replies ...)" (R-O);
+//   - unknown: the router's unknown element (R-O: "a write element whose outcome is unknown: it gets
+//     the router's unknown element"); not_sent: its NO_PROVIDER_ANSWER element.
+//
+// Putting the object under the write's id, so a client that pairs by id finds it, is an R&D detail R-O
+// does not settle. Under a 2xx such an object reaches here only as Part I §1 lets it: a well-formed
+// error under id null, which "is read by its code (§1 step 2)". A result under null, or any object with
+// no id member, is C5 (§1: "a JSON-RPC reply whose id differs, compared as text, from the id the router
+// assigned"): the sender fails that copy as unpaired, so it never states the write accepted or forwards
+// it. Only on a chain whose node software sends no reply id (repliesCarryNoID) is such an object read as
+// before.
+//
+// An array is never read so: "A copy's array is read per element: a well-formed element matched by id
+// keeps its own verdict; an element missing from it, or present with an id the router did not send, is
+// may have run for that copy" (R-O). The sender fails a 2xx array of two or more answering one write as
+// unpaired (more elements than requests, C5), and an array of one element unless its element carries
+// the router's id for the write, which then answers the write by id, or is Part I §1's null-id -32600 /
+// -32700, which fillPartObjects forwards only by R-O's element rule (oneElementWriteAnswer).
 //
 // An error with no id member is read as one under id null is, as the lone write's reader reads it.
 func loneWriteAnswer(elements []chainlib.BatchElement, unnamed []byte) []byte {
@@ -1051,6 +1092,14 @@ func (rpcss *RPCSmartRouterServer) partFallbackObject(ctx context.Context, eleme
 // nodeReplyUnframedMessage is the sentence of the router's NODE_REPLY_UNFRAMED element: a node rejected
 // the write with a reply that has no element for it, whose status data.node_status carries.
 const nodeReplyUnframedMessage = "A node rejected this transaction with a reply that has no element for it."
+
+// forwardedNullIDRefusal reports whether the reply the part ended with is a copy's answer to a part of
+// one write that Part I §1 reads as that copy refusing it: "a batch element answered id: null with
+// -32600 or -32700 ... is C2", in a one-element array (oneElementWriteAnswer, answeredByNullIDRefusal).
+func (outcome partOutcome) forwardedNullIDRefusal() bool {
+	answers := outcome.hold.answersFor(partReplyBody(outcome))
+	return len(answers) == 1 && answers[0] == answeredByNullIDRefusal
+}
 
 // nodeReplyStatus is the HTTP status of the node reply result carries: the upstream's, when the
 // result is carried as an upstream's answer is (ClientFacing), else the result's own.

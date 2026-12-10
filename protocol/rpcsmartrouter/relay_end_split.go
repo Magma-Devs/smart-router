@@ -165,7 +165,7 @@ func (rpcss *RPCSmartRouterServer) splitRelayEnd(ctx context.Context, protocolMe
 	case split == nil || w == nil:
 	case split.unknownWrite && end.outcome != relayOutcomeWriteUnknown:
 		end.outcome, end.stopReason = relayOutcomeWriteUnknown, w.stopReason
-		end.errorCode = splitWriteUnknownCode(w, writes.err)
+		end.errorCode = splitWriteUnknownCode(w, writes.err, writes.forwardedNullIDRefusal())
 		end.errorText = relayEndText(errUnclearWriteNoElement.Error())
 	case split.rejectedWrite && !split.unknownWrite && decisive == w && end.outcome == relayOutcomeNodeError:
 		if code, text, ok := rpcss.splitRejectedWriteError(writes, chainlib.SignedBytesRedactor(protocolMessage)); ok {
@@ -175,7 +175,7 @@ func (rpcss *RPCSmartRouterServer) splitRelayEnd(ctx context.Context, protocolMe
 	// The write part's own write_unknown can name no code (a copy whose reply did not pair, C5); the
 	// request's names one by the same rules.
 	if w != nil && end.outcome == relayOutcomeWriteUnknown && end.errorCode == "" {
-		end.errorCode = splitWriteUnknownCode(w, writes.err)
+		end.errorCode = splitWriteUnknownCode(w, writes.err, writes.forwardedNullIDRefusal())
 	}
 	end.status = decisive.status
 	if result != nil {
@@ -242,16 +242,22 @@ func (rpcss *RPCSmartRouterServer) splitRelayEnd(ctx context.Context, protocolMe
 //
 // A copy that refused the write is not why its outcome is unknown, so a 403 beside a 503 names the
 // 503's code, whichever was dispatched first (attempts are in dispatch order, which is the order the
-// providers were picked in).
-func splitWriteUnknownCode(w *relayEnd, cause error) string {
+// providers were picked in). So does Part I §1's null-id -32600 / -32700 answering a part of one write
+// (nullIDRefusal: the part forwarded it, oneElementWriteAnswer), the node's word that it could not read
+// the write: neither the part's own code, which is that element's, nor an attempt the node answered
+// with -32600 or -32700 names why the write may have run.
+func splitWriteUnknownCode(w *relayEnd, cause error, nullIDRefusal bool) string {
 	if code := relayEndWriteUnknownCode(cause, w.attempts, requestRanOutOfRoad(w.stopReason)); code != "" {
 		return code
 	}
 	namesAVerdict := func(code string) bool { return code != "" && code != common.RouterErrorUnknown.Name }
-	if namesAVerdict(w.errorCode) {
+	if namesAVerdict(w.errorCode) && !nullIDRefusal {
 		return w.errorCode
 	}
 	settled := func(attempt relayEndAttempt) bool {
+		if nullIDRefusal && attempt.outcome == attemptOutcomeNodeError && (attempt.nodeCode == -32600 || attempt.nodeCode == -32700) {
+			return true
+		}
 		return statusEvidence(attempt.statusCode) == copyRefused || attempt.outcome == attemptOutcomeNotSent
 	}
 	for _, mayHaveRunOnly := range []bool{true, false} {
