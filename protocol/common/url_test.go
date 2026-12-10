@@ -477,6 +477,38 @@ func TestResolveDotSegments(t *testing.T) {
 	}
 }
 
+// TestNodeURLEndsInPath pins when a node url declaring no internal path already serves one as it
+// stands (MAG-5259): its path, as the request line carries it, ends in the internal path. The url's
+// query and a trailing slash are not part of that path; text in the query is not a path.
+func TestNodeURLEndsInPath(t *testing.T) {
+	for _, tc := range []struct {
+		name, nodeURL, internalPath string
+		want                        bool
+	}{
+		{"the url's path ends in it", "https://ton.example/api/v2", "/v2", true},
+		{"a key in the query after it", "https://ton.example/api/v2?api_key=KEY", "/v2", true},
+		{"a trailing slash after it", "https://strk.example/rpc/v0_8/", "/rpc/v0_8", true},
+		{"a trailing slash and a query after it", "https://strk.example/rpc/v0_8/?apikey=KEY", "/rpc/v0_8", true},
+		{"a websocket url", "wss://strk.example/ws/rpc/v0_8?apikey=KEY", "/ws/rpc/v0_8", true},
+		{"a path of more than one segment", "https://avax.example/ext/bc/C/rpc", "/C/rpc", true},
+		{"a parent of the path", "https://ton.example/api", "/v2", false},
+		{"a host alone", "https://ton.example", "/v2", false},
+		{"a query that only spells the path", "https://ton.example/api?next=/v2", "/v2", false},
+		{"a fragment that only spells the path", "https://ton.example/api#/v2", "/v2", false},
+		{"an encoded slash is part of its segment, as the node reads it", "https://strk.example/rpc%2Fv0_8", "/rpc/v0_8", false},
+		{"a key after the path", "https://strk.example/rpc/v0_10/KEY", "/rpc/v0_10", false},
+		{"a gRPC host:port is compared as text", "grpc.example:9090/x", "/x", true},
+		{"a gRPC host:port that does not end in it", "grpc.example:9090", "/x", false},
+		{"two trailing slashes are not the one the request line drops", "https://strk.example/rpc/v0_8//", "/rpc/v0_8", false},
+		{"a segment that only ends in the path's text", "https://ton.example/api/xv2", "/v2", false},
+		{"the path's case counts", "https://avax.example/ext/bc/c/rpc", "/C/rpc", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, NodeURLEndsInPath(tc.nodeURL, tc.internalPath))
+		})
+	}
+}
+
 // TestNodeURLWithInternalPath pins the url an internal path is served on when the node url declares
 // none (MAG-5259): the path under the node url's own path with one slash, the node url's query after
 // the whole path, and the request path then joined under it. Text appending put the path inside the
