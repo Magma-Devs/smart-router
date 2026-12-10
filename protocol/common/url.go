@@ -125,6 +125,22 @@ func NodeURLWithInternalPath(nodeURL, internalPath string) string {
 	return joined
 }
 
+// NodeURLEndsInPath reports whether nodeURL already serves internalPath as it stands: its own path, as
+// net/http writes it on the request line (configuredBasePath), ends in internalPath. The node url's
+// query and a trailing literal slash are not part of that path, so ".../api/v2?api_key=KEY" and
+// ".../api/v2/" end in "/v2" as ".../api/v2" does, and ".../api?next=/v2" does not (MAG-5259). Read
+// as text, the first two were taken for a parent and NodeURLWithInternalPath asked for the path
+// twice. A node url with no host (a gRPC host:port), which NodeURLWithInternalPath appends to as
+// text, is compared as text.
+func NodeURLEndsInPath(nodeURL, internalPath string) bool {
+	parsed, err := url.Parse(nodeURL)
+	if err != nil || parsed.Host == "" {
+		return strings.HasSuffix(nodeURL, internalPath)
+	}
+	_, sentPath := configuredBasePath(parsed)
+	return strings.HasSuffix(sentPath, internalPath)
+}
+
 // CollapseLeadingSlashes is path with its leading slashes, however many, made one: "//x" and "x"
 // are "/x". The REST listener and parser read a client's path with one leading slash.
 func CollapseLeadingSlashes(path string) string {
