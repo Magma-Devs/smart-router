@@ -612,7 +612,7 @@ func TestTendermintWrite_ABatchHoldingAWriteGetsABatchReply(t *testing.T) {
 // The Tendermint RPC listener's reply to a batch whose pin cannot be used, before any provider is
 // asked, is the router's own PROVIDER_UNAVAILABLE once for each request that has an id, under that id
 // (MAG-5247), at main's status. It used to be the bare text "Internal Error".
-func TestTendermintListenerError_ABatchGetsOneReply(t *testing.T) {
+func TestTendermintListenerError_ABatchGetsOneReplyPerRequestWithAnID(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}

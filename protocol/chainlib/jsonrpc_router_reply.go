@@ -465,8 +465,8 @@ func jsonRPCRefusal(err error) (reply jsonRPCRouterReply, ok bool) {
 	}
 	if errors.Is(err, routersession.ProvidersBlockedByCallerError) {
 		// A router-providers-block that excludes every provider is no refused request here:
-		// PROVIDER_UNAVAILABLE (jsonRPCRouterReplyFor; table note [5]). REST refuses it, by Avi's
-		// ruling on ticket 5255.
+		// PROVIDER_UNAVAILABLE (jsonRPCRouterReplyFor; table note [5]). REST refuses it: #919's merged
+		// behaviour (table note [5]).
 		return jsonRPCRouterReply{}, false
 	}
 	// The refusals every HTTP interface shares: an api the spec switches off, a named provider not
