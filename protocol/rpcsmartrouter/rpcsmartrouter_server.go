@@ -1700,7 +1700,8 @@ var (
 	// errUnclearWriteMayHaveRun: every endpoint came back before a deadline, none with an answer,
 	// and at least one answered with an error that the chain's write rows read as "may have run"
 	// (MAG-4909): the network refused it after submission, two transactions competed for an object,
-	// or the node failed after it may have sent it. Nothing timed out and no connection broke.
+	// or the node failed after it may have sent it. A REST write's redirect the router did not follow
+	// is one too (MAG-6236). Nothing timed out and no connection broke.
 	errUnclearWriteMayHaveRun = &unclearWriteError{reason: "a node's answer does not show whether the transaction ran"}
 	// errUnclearWriteNoAnswer: every endpoint came back before a deadline, none with an answer, and
 	// what leaves the outcome open is neither a timeout nor a broken connection: a cancellation, or
@@ -1825,6 +1826,14 @@ func unclearWriteOutcomeFor(protocolMessage chainlib.ProtocolMessage, relayProce
 		// classified by below names no cause and would read UNKNOWN_ERROR.
 		if requestNeverSent(protocolError.Err) {
 			continue
+		}
+		// A redirect the REST sender did not follow (MAG-5254: a same-site 301, 302 or 303, or any
+		// redirect off the url's own site): the write reached the url, and a redirect, whatever its
+		// status, does not prove the node behind it did not run the transaction first, so the copy may
+		// have run (MAG-6236).
+		if errors.Is(protocolError.Err, routersession.ErrRedirectNotFollowed) {
+			cutOffMidDelivery = true
+			cutOffs.mayHaveRun++
 		}
 		var httpErr *routersession.HTTPStatusError
 		isStatus := errors.As(protocolError.Err, &httpErr)
@@ -2098,7 +2107,7 @@ type writeCutOffs struct {
 	// the node may hold the transaction and its answer did not come back.
 	lost int
 	// mayHaveRun: the endpoint answered with an error the chain's write rows read as "may have run"
-	// (writeCopyMayHaveRun).
+	// (writeCopyMayHaveRun), or a REST write's redirect the router did not follow (MAG-6236).
 	mayHaveRun int
 }
 
@@ -7320,11 +7329,11 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		}
 
 		// Apply health tracking based on error classification. A redirect the REST sender did not
-		// follow counts against the provider only once another provider answered the same request
-		// (readFaultHolder, MAG-5254); every other failure counts at once.
+		// follow on a read counts against the provider only once another provider answered the same
+		// request (readFaultHolder, MAG-5254); a write's counts at once, as every other failure does.
 		if shouldMarkUnhealthy && targetEndpoint != nil {
 			strike := func() { targetEndpoint.MarkUnhealthy(endpointDisableReasonFor(classified)) }
-			if routerHealthCheck || !errors.Is(err, routersession.ErrRedirectNotFollowed) || !readFaultHolderOf(ctx).hold(strike) {
+			if routerHealthCheck || !restReadRedirectNotFollowed(chainMessage, err) || !readFaultHolderOf(ctx).hold(strike) {
 				strike()
 			}
 		}

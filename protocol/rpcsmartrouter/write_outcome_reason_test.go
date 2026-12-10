@@ -326,6 +326,7 @@ func TestUnclearWriteOutcomeFor_ReasonFollowsTheFailure(t *testing.T) {
 		noNodeResponded = "timeout reached before any node responded"
 		notEveryNode    = "timeout reached before every node responded"
 		answerLost      = "a node's answer was lost after the transaction was sent"
+		mayHaveRun      = "a node's answer does not show whether the transaction ran"
 		noAnswer        = "a request to a node ended without an answer"
 	)
 	dialTimeout := &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}
@@ -333,6 +334,8 @@ func TestUnclearWriteOutcomeFor_ReasonFollowsTheFailure(t *testing.T) {
 	unclassified := errors.New("zork")
 	// A server's HTTP/2 slow-down, as the JSON-RPC sender wraps it (MAG-5487).
 	calmReset := classifyAndWrap(errors.New(`Post "https://node.example/": stream error: stream ID 3; ENHANCE_YOUR_CALM; received from peer`), common.ChainFamilyEVM, common.TransportJsonRPC)
+	// A REST write's copy that met a redirect the sender did not follow (MAG-6236), as it wraps it.
+	redirected := common.NewRouterErrorWrapping(common.RouterErrorNodeURLRefused, routersession.ErrRedirectNotFollowed)
 	calmGoAway := classifyAndWrap(errors.New(`Post "https://node.example/": http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=ENHANCE_YOUR_CALM, debug=""`), common.ChainFamilyEVM, common.TransportJsonRPC)
 	type failure struct {
 		err  error
@@ -366,6 +369,19 @@ func TestUnclearWriteOutcomeFor_ReasonFollowsTheFailure(t *testing.T) {
 			name:       "an unclassified error beside a reset: the lost answer wins",
 			failures:   []failure{{unclassified, common.RouterErrorUnknown}, {reset, common.RouterErrorConnectionReset}},
 			wantReason: answerLost,
+		},
+		// A REST write's 302 the router did not follow: the node received the write and answered
+		// with a redirect, which does not say whether it ran it (MAG-6236).
+		{name: "a REST write's redirect not followed", failures: []failure{{redirected, common.RouterErrorNodeURLRefused}}, wantReason: mayHaveRun},
+		{
+			name:       "a redirect not followed beside a reset: the lost answer wins",
+			failures:   []failure{{redirected, common.RouterErrorNodeURLRefused}, {reset, common.RouterErrorConnectionReset}},
+			wantReason: answerLost,
+		},
+		{
+			name:       "a redirect not followed beside an unclassified error: may have run wins",
+			failures:   []failure{{redirected, common.RouterErrorNodeURLRefused}, {unclassified, common.RouterErrorUnknown}},
+			wantReason: mayHaveRun,
 		},
 		// A rate limit, but the server had taken the stream: the copies may have run (MAG-5487).
 		{

@@ -143,6 +143,9 @@ type relayEndAttempt struct {
 	statusBody  []byte // the body of an upstream's error status on a transport attempt (a gateway's 503), read the same way
 	routerError *common.RouterError
 	transport   bool // a protocol error: no node reply came back
+	// redirectNotFollowed: the attempt ended on a redirect the REST sender did not follow
+	// (routersession.ErrRedirectNotFollowed). On a write it may have run (MAG-6236).
+	redirectNotFollowed bool
 	// notSentVerdict is the router's verdict on an attempt it never sent (requestNeverSent), which
 	// the attempt's own error_code leaves out: the relay's error_code reads it (notSentCode).
 	notSentVerdict *common.RouterError
@@ -837,6 +840,7 @@ func relayEndProtocolErrorAttempt(protocolError relaycore.RelayError, ranOutOfRo
 		attempt.statusCode = httpErr.StatusCode
 		attempt.statusBody = httpErr.Body
 	}
+	attempt.redirectNotFollowed = errors.Is(protocolError.Err, routersession.ErrRedirectNotFollowed)
 	// The router gave up on the request before it reached the upstream (requestNeverSent): no
 	// transport fault, and nothing against the upstream. Read by type, since the error's text names
 	// no cause the shape rows read. A request it could not build for want of a method definition
@@ -927,8 +931,9 @@ func relayEndErrorCode(cause error, result *common.RelayResult, attempts relayEn
 }
 
 // relayEndWriteUnknownCode names why a write's outcome is unknown: the budget ran out with an
-// upstream still silent, an upstream's connection died after the request went out, or an upstream
-// answered with an error its chain's write rows read as "may have run".
+// upstream still silent, an upstream's connection died after the request went out, an upstream
+// answered with an error its chain's write rows read as "may have run", or a REST write's copy met a
+// redirect that leaves it open.
 func relayEndWriteUnknownCode(cause error, attempts relayEndAttempts, ranOutOfRoad bool) string {
 	if ranOutOfRoad {
 		return common.RouterErrorContextDeadline.Name
@@ -944,6 +949,13 @@ func relayEndWriteUnknownCode(cause error, attempts relayEndAttempts, ranOutOfRo
 	// upstream's error status whose body the rows read so, a gateway's 503.
 	for i := range attempts {
 		if attempts[i].writeOutcome == rpcInterfaceMessages.GraphQLWriteMayHaveRun.String() {
+			return attempts[i].errorCode
+		}
+	}
+	// A REST write's copy that met a redirect the router did not follow may have run (MAG-6236,
+	// unclearWriteOutcomeFor): NODE_URL_REFUSED is why the outcome is open.
+	for i := range attempts {
+		if attempts[i].redirectNotFollowed {
 			return attempts[i].errorCode
 		}
 	}

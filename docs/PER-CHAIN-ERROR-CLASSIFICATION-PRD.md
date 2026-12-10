@@ -403,11 +403,15 @@ headers and `auth-query` (Avi, 2026-12-06: a read follows its own site's redirec
 gateway answers a read by redirecting to a subdomain of its own). A GET or HEAD read follows any
 such redirect; a read of another method (Tron's HTTP API reads by POST) a 307 or 308 only, sent
 again with its method and body. A write or a broadcast follows its own site's 307 or 308 only (Avi,
-2026-12-08): Go sends it again unchanged, and the server that answered it did not take the
-request, so the transaction is delivered once. A redirect anywhere else, a 301, 302 or 303 on a
-write or on a read of another method, is no answer: `NODE_URL_REFUSED` (`C5`).
-Its endpoint strike counts only once another provider answered the same request, while the
-provider's score takes the failure at once; when none answers, the client gets the router's own 502 and nothing of the redirect. The REST endpoint poller
+2026-12-08): Go sends it again unchanged, and the server that answered it says it did not take
+the request, so the transaction is delivered once. A redirect anywhere else, a 301, 302 or 303 on a
+write or on a read of another method, is not followed: `NODE_URL_REFUSED` (`C5`).
+On a read it is no answer: its endpoint strike counts only once another provider answered the same request, while the
+provider's score takes the failure at once; when none answers, the client gets the router's own 502 and nothing of the redirect.
+On a write the copy may have run, whatever the redirect's status, since the write reached the url
+and a server's word that it did not take the request is not proof:
+the client gets the router's unclear-write reply (MAG-6236; Avi, 2026-12-08, ticket 5256). A
+broadcast that is not a write keeps the 502. A write's or a broadcast's strike counts at once. The REST endpoint poller
 and a url's REST checks (boot verification, the spec re-verifier, `smart-router health`,
 `smart-router test`) follow the same rule.
 The cache tiers classify a cached reply through the same record (`classifyCachedEntry`); what they
