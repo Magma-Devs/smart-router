@@ -65,6 +65,9 @@ type RelayStateSendInstructions struct {
 	// on the Done instruction so the request's final log line can say why there was no further
 	// attempt. Empty on a non-Done instruction.
 	StopReason string
+	// DecidingAttempt marks the instruction that sends a read's deciding attempt
+	// (DecidingAttemptGate), so the relay path can tell that dispatch from every other one.
+	DecidingAttempt bool
 }
 
 func (rssi *RelayStateSendInstructions) IsDone() bool {
@@ -152,6 +155,9 @@ type DecisionOutput struct {
 	// Answered is set on a stop whose request already has its answer, so it ends now rather than
 	// waiting for an attempt still out: the not-found rule's second not-found (MAG-4448).
 	Answered bool
+	// AtLimit is set on a stop at the request's limits, its error tolerance or its attempt ceiling:
+	// the one stop a deciding attempt may replace (DecisionInput.DecidingAttemptOpen).
+	AtLimit bool
 }
 
 // DecisionInput is assembled by the state machine for the policy engine.
@@ -183,6 +189,54 @@ type DecisionInput struct {
 	// NotFoundHedges is how many hedges the ticker has sent in place of a silent one more provider,
 	// after a not-found (MAG-4448).
 	NotFoundHedges int
+	// DecidingAttemptOpen is true when the request may make one attempt past its limits, its deciding
+	// attempt: the request's DecidingAttemptGate says every failure so far is a fault held until
+	// another provider answers, that none has answered, and that a provider not yet asked could take
+	// the request; and no deciding attempt has been made for it yet. The state machine asks the gate
+	// only when a completed attempt's decision stops at the limits (DecisionOutput.AtLimit), and then
+	// decides again with this set.
+	DecidingAttemptOpen bool
+}
+
+// StopReasonDecidingAttemptUnanswered marks a read that answered its client because its deciding
+// attempt had not answered within its attempt window. The read's own attempts had all failed, and
+// the client gets what they returned. The deciding attempt is not cut off: it runs on to its own
+// budget, detached from the read, and its outcome still settles the faults held for the read.
+const StopReasonDecidingAttemptUnanswered = "DecidingAttemptUnanswered"
+
+// DecisionReasonDecidingAttempt is the reason of the policy's retry that is a request's deciding
+// attempt (DecisionInput.DecidingAttemptOpen).
+const DecisionReasonDecidingAttempt = "DecidingAttempt"
+
+// DecidingAttemptGate decides a read's deciding attempt: the one attempt past the request's limits
+// a read may make when every failure so far is a fault held until another provider answers the same
+// request. Such a read is counted by nothing if it ends at its limits, and the deciding attempt is
+// the answer that settles it. The rpcsmartrouter layer puts one in the request's context
+// (WithDecidingAttemptGate).
+type DecidingAttemptGate interface {
+	// Open reports whether the request may make its deciding attempt now. The state machine asks
+	// it only when a completed attempt's decision stops at the limits.
+	Open() bool
+	// Aim is called once, just before the instruction that sends the deciding attempt
+	// (RelayStateSendInstructions.DecidingAttempt), so it goes to a tier the request has not
+	// reached when there is one: past primaries that would fail alike, to the backups.
+	Aim()
+}
+
+type decidingAttemptGateKey struct{}
+
+// WithDecidingAttemptGate gives a request's context its DecidingAttemptGate.
+func WithDecidingAttemptGate(ctx context.Context, gate DecidingAttemptGate) context.Context {
+	return context.WithValue(ctx, decidingAttemptGateKey{}, gate)
+}
+
+// decidingAttemptGateOf is the request's DecidingAttemptGate, nil when it has none.
+func decidingAttemptGateOf(ctx context.Context) DecidingAttemptGate {
+	if ctx == nil {
+		return nil
+	}
+	gate, _ := ctx.Value(decidingAttemptGateKey{}).(DecidingAttemptGate)
+	return gate
 }
 
 // RelayPolicyInf is the interface that the policy engine must implement.

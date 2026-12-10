@@ -39,6 +39,8 @@ const (
 	// nearcore answers NOT_SYNCED_YET to a block read at the earliest available checkpoint while it
 	// has none.
 	nearEarliestAvailable = `{"jsonrpc":"2.0","id":"1","method":"block","params":{"sync_checkpoint":"earliest_available"}}`
+	// A synced node's answer to a block read.
+	nearBlockAnswer = `{"jsonrpc":"2.0","result":{"header":{"height":272739140}},"id":"1"}`
 )
 
 // registerNEARFamilies registers NEAR's and NEART's families from near.json, as a router does with
@@ -66,6 +68,13 @@ func nearRouter(t *testing.T, chainID string, optimizer routersession.ProviderOp
 // own. hits counts the requests the nodes got between them; the endpoints are in the replies' order.
 func nearRouterOf(t *testing.T, chainID string, optimizer routersession.ProviderOptimizer, replies ...upstreamReply) (*RPCSmartRouterServer, *atomic.Int64, []*routersession.Endpoint) {
 	t.Helper()
+	return nearRouterTiers(t, chainID, optimizer, replies, nil)
+}
+
+// nearRouterTiers is nearRouterOf with backup providers too: replies are the primary tier's nodes
+// and backupReplies the backup tier's. The endpoints are the primaries' and then the backups'.
+func nearRouterTiers(t *testing.T, chainID string, optimizer routersession.ProviderOptimizer, replies, backupReplies []upstreamReply) (*RPCSmartRouterServer, *atomic.Int64, []*routersession.Endpoint) {
+	t.Helper()
 	ctx := context.Background()
 	spec, err := specutils.GetSpecFromLocalDirs([]string{"testdata/specs"}, chainID)
 	require.NoError(t, err)
@@ -77,8 +86,10 @@ func nearRouterOf(t *testing.T, chainID string, optimizer routersession.Provider
 	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 	hits := &atomic.Int64{}
 	providers := map[uint64]*routersession.ConsumerSessionsWithProvider{}
-	endpoints := make([]*routersession.Endpoint, 0, len(replies))
-	for i, reply := range replies {
+	backups := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	allReplies := append(append([]upstreamReply(nil), replies...), backupReplies...)
+	endpoints := make([]*routersession.Endpoint, 0, len(allReplies))
+	for i, reply := range allReplies {
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			hits.Add(1)
 			w.Header().Set("Content-Type", "application/json")
@@ -91,10 +102,14 @@ func nearRouterOf(t *testing.T, chainID string, optimizer routersession.Provider
 		endpoint := &routersession.Endpoint{NetworkAddress: upstream.URL, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
 		provider := routersession.NewConsumerSessionWithProvider(fmt.Sprintf("near-node-%d", i), []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
-		providers[uint64(i)] = provider
+		if i < len(replies) {
+			providers[uint64(i)] = provider
+		} else {
+			backups[uint64(i)] = provider
+		}
 		endpoints = append(endpoints, endpoint)
 	}
-	require.NoError(t, csm.UpdateAllProviders(1, providers, nil))
+	require.NoError(t, csm.UpdateAllProviders(1, providers, backups))
 
 	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
 	require.NoError(t, err)
@@ -195,26 +210,39 @@ func TestNEARRowsDecideWhetherTheOtherProviderIsAsked(t *testing.T) {
 }
 
 // The control: a node not synced yet is at fault, so the harness above does see a strike when there
-// is one. It is the NEAR row's verdict too, now that the row reads the name.
+// is one, once another provider answers the same read. It is the NEAR row's verdict too, now that
+// the row reads the name.
 func TestNEARNotSyncedYetIsTheEndpointsFault(t *testing.T) {
 	rand.InitRandomSeed()
 	registerNEARFamilies(t)
-	for _, tc := range []struct{ name, request, reply string }{
-		{"single", nearEarliestAvailable, nearNotSyncedYet},
-		{"batch", "[" + nearEarliestAvailable + "]", "[" + nearNotSyncedYet + "]"},
+	for _, tc := range []struct{ name, request, reply, answer string }{
+		{"single", nearEarliestAvailable, nearNotSyncedYet, nearBlockAnswer},
+		{"batch", "[" + nearEarliestAvailable + "]", "[" + nearNotSyncedYet + "]", "[" + nearBlockAnswer + "]"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			benchAfter(t, 1)
 			spy := newScoringSpy("NEART")
-			server, hits, endpoint := nearRouter(t, "NEART", spy, upstreamReply{http.StatusOK, tc.reply})
+			server, hits, _ := nearRouter(t, "NEART", spy, upstreamReply{http.StatusOK, tc.reply})
 
 			result, _, _ := sendThroughRouter(t, server, "NEART", tc.request)
 
 			require.Positive(t, hits.Load())
 			require.NotNil(t, result)
 			require.True(t, result.IsNodeAtFault)
-			require.Equal(t, uint64(1), endpoint.ConnectionRefusals)
-			require.False(t, endpoint.IsEnabled())
+
+			// The strike counts once another provider answers the same read. A batch is asked of
+			// another provider only with batch retries on.
+			if tc.name == "batch" {
+				original := relaycore.DisableBatchRequestRetry
+				relaycore.DisableBatchRequestRetry = false
+				t.Cleanup(func() { relaycore.DisableBatchRequestRetry = original })
+			}
+			server, _, endpoints := nearRouterTiers(t, "NEART", newScoringSpy("NEART"),
+				[]upstreamReply{{http.StatusOK, tc.reply}}, []upstreamReply{{http.StatusOK, tc.answer}})
+			_, _, _ = sendThroughRouter(t, server, "NEART", tc.request)
+			require.Equal(t, uint64(1), endpoints[0].ConnectionRefusals)
+			require.False(t, endpoints[0].IsEnabled())
+			require.Zero(t, endpoints[1].ConnectionRefusals)
 		})
 	}
 }
