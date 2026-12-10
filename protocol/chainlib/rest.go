@@ -112,6 +112,30 @@ func (apip *RestChainParser) ParseMsg(urlPath string, data []byte, connectionTyp
 	if err != nil {
 		return nil, err
 	}
+	// The node is sent the path as the client wrote it, an encoded slash included (common.JoinURLPath,
+	// rulebook Part V §2.2, MAG-5259). A node may read "%2F" as a slash, the path matched above, or
+	// keep it inside its segment, as Go's ServeMux does, and then serve another api: ".../supply/ibc%2FX"
+	// is an unlisted read above, and ".../supply/{denom}" to such a node. The router takes the stricter
+	// of the two readings: a request either reading switches off is refused, and one that either
+	// reading makes a write is handled as that write, so it is never retried or sent again as a read.
+	// Each reading is looked up on its own method: a HEAD on the GET of a path that has no HEAD api.
+	// Where both readings are reads, the request is the decoded path's, its compute units, requested
+	// block, add-on and archive routing included, as on main; a node that keeps the encoded slash may
+	// serve the other read.
+	segmentsKeepEncodedSlashes := false
+	if keptPath, ok := encodedSlashReading(urlObj); ok {
+		keptLookupMethod := connectionType
+		if connectionType == http.MethodHead && !apip.pathHasApi(keptPath, http.MethodHead) {
+			keptLookupMethod = http.MethodGet
+		}
+		keptCont, err := apip.getSupportedApi(keptPath, keptLookupMethod)
+		if err != nil {
+			return nil, err
+		}
+		if isRESTWrite(keptCont.api) && !isRESTWrite(apiCont.api) {
+			apiCont, urlWithNoQuery, lookupMethod, segmentsKeepEncodedSlashes = keptCont, keptPath, keptLookupMethod, true
+		}
+	}
 
 	// Extract default block parser
 	api := apiCont.api
@@ -123,7 +147,7 @@ func (apip *RestChainParser) ParseMsg(urlPath string, data []byte, connectionTyp
 		}
 		return nil, err
 	}
-	if connectionType == http.MethodHead && lookupMethod == http.MethodGet && api.Category.Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS {
+	if connectionType == http.MethodHead && lookupMethod == http.MethodGet && isRESTWrite(api) {
 		return nil, apip.MethodRefusal(connectionType, urlWithNoQuery)
 	}
 	metadata = normalizeGenericContentType(metadata, data)
@@ -132,16 +156,17 @@ func (apip *RestChainParser) ParseMsg(urlPath string, data []byte, connectionTyp
 	settingHeaderDirective, _, _ := apip.GetParsingByTag(spectypes.FUNCTION_TAG_SET_LATEST_IN_METADATA)
 	// Construct restMessage
 	restMessage := rpcInterfaceMessages.RestMessage{
-		Msg:         data,
-		Path:        urlPath,
-		Broadcast:   isRESTBroadcast(api, connectionType, urlWithNoQuery),
-		BaseMessage: chainproxy.BaseMessage{Headers: metadata, LatestBlockHeaderSetter: settingHeaderDirective},
+		Msg:                        data,
+		Path:                       urlPath,
+		Broadcast:                  isRESTBroadcast(api, connectionType, urlWithNoQuery),
+		SegmentsKeepEncodedSlashes: segmentsKeepEncodedSlashes,
+		BaseMessage:                chainproxy.BaseMessage{Headers: metadata, LatestBlockHeaderSetter: settingHeaderDirective},
 	}
 	// add spec path to rest message so we can extract the requested block.
 	restMessage.SpecPath = apiCont.api.Name
 	// Set before newParsedChainMessage below: it keeps restMessage.CheckResponseError as a method
 	// value, which copies restMessage at that point.
-	restMessage.IsWrite = api.Category.Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS
+	restMessage.IsWrite = isRESTWrite(api)
 	// Where the chain declared plain_text and the list does not name this read (MAG-5254), a 2xx
 	// that is not JSON is not the node's answer. A reply to a HEAD has no body by protocol, so a HEAD
 	// read never is. Set before newParsedChainMessage below, for the same reason.
@@ -173,6 +198,31 @@ func (apip *RestChainParser) ParseMsg(urlPath string, data []byte, connectionTyp
 	return nodeMsg, nil
 }
 
+// encodedSlashReading is a request path as a node that keeps an encoded slash inside its segment reads
+// it: the escaped path split on its literal slashes, each segment decoded but for its encoded
+// slashes, which stay "%2F" (a spec api's {placeholder} matches one such segment). ok is false when
+// the path the node is sent holds no encoded slash: the parser's decoded path is then the only one.
+func encodedSlashReading(urlObj *url.URL) (path string, ok bool) {
+	escaped := urlObj.EscapedPath()
+	if !common.HasEncodedSlash(escaped) {
+		return "", false
+	}
+	segments := strings.Split(escaped, "/")
+	for i, segment := range segments {
+		decoded, err := url.PathUnescape(segment)
+		if err != nil {
+			return "", false
+		}
+		segments[i] = strings.ReplaceAll(decoded, "/", "%2F")
+	}
+	return strings.Join(segments, "/"), true
+}
+
+// isRESTWrite reports whether the spec marks a REST api as a write: stateful, sent to every provider.
+func isRESTWrite(api *spectypes.Api) bool {
+	return api.Category.Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS
+}
+
 // isRESTBroadcast reports whether a REST request broadcasts a transaction, so that a tx_response.code
 // in its reply is the node's verdict on it (RestMessage.Broadcast, MAG-5326): an api the spec marks
 // stateful, or a POST to Cosmos SDK's broadcast path, whether the spec lists it or not. A spec that
@@ -180,7 +230,7 @@ func (apip *RestChainParser) ParseMsg(urlPath string, data []byte, connectionTyp
 // refusal there would be read as the answer, and the client would get it while another node would
 // take the transaction.
 func isRESTBroadcast(api *spectypes.Api, connectionType, path string) bool {
-	if api.Category.Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS {
+	if isRESTWrite(api) {
 		return true
 	}
 	return connectionType == http.MethodPost && strings.TrimSuffix(path, "/") == rpcInterfaceMessages.CosmosRESTBroadcastPath
@@ -362,7 +412,7 @@ func (apip *RestChainParser) servesLocked(path, method string) (served, write bo
 			return false, false
 		}
 		key = apiCont.collectionKey
-		write = apiCont.api.Category.Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS
+		write = isRESTWrite(apiCont.api)
 	}
 	collection, ok := apip.apiCollections[key]
 	return ok && collection != nil && collection.Enabled, write

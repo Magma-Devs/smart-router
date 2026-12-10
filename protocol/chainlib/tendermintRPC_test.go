@@ -357,6 +357,33 @@ func TestTendermintURIParsesAsTheMethodTheNodeIsAskedFor(t *testing.T) {
 	}
 }
 
+// A URI path goes to the node as the client wrote it, an encoded slash included (common.JoinURLPath,
+// MAG-5259), when the parser only drops the extra leading slashes the listener hands over: they are
+// literal, and the REST listener drops a client's the same way, escapes kept. An encoded leading slash
+// or a dot segment is resolved on the decoded path, which then goes decoded, as on REST.
+func TestTendermintURIKeepsTheClientsEncodedSlash(t *testing.T) {
+	chainParser, _, _, closeServer, _, err := CreateChainLibMocks(context.Background(), "COSMOSHUB", spectypes.APIInterfaceTendermintRPC, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}), nil, "../../", nil)
+	if closeServer != nil {
+		t.Cleanup(closeServer)
+	}
+	require.NoError(t, err)
+	for _, tc := range []struct{ url, uri string }{
+		{url: "a%2Fb?height=5", uri: "a%2Fb?height=5"},
+		{url: "/a%2Fb?height=5", uri: "a%2Fb?height=5"}, // a GET of "//a%2Fb?height=5"
+		{url: "/a%2fb?height=5", uri: "a%2fb?height=5"},
+		{url: "%2Fa%2Fb?height=5", uri: "a/b?height=5"}, // an encoded leading slash
+		{url: "/x/../a%2Fb?height=5", uri: "a/b?height=5"},
+	} {
+		chainMessage, err := chainParser.ParseMsg(tc.url, nil, "", nil, extensionslib.ExtensionInfo{})
+		require.NoError(t, err, tc.url)
+		message, ok := chainMessage.GetRPCMessage().(*rpcInterfaceMessages.TendermintrpcMessage)
+		require.True(t, ok, tc.url)
+		uri, fromURI := message.URIRequest()
+		require.True(t, fromURI, tc.url)
+		require.Equal(t, tc.uri, uri, tc.url)
+	}
+}
+
 // startTestTendermintListener spins up a TendermintRpcChainListener bound to 127.0.0.1:0
 // and returns the listener plus its dynamic address once Serve is ready.
 func startTestTendermintListener(t *testing.T, ctx context.Context) (*TendermintRpcChainListener, string) {

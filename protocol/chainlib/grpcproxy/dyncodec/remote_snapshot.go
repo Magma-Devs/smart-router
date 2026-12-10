@@ -27,12 +27,23 @@ var (
 	// ErrNoSnapshot is no reflection snapshot held, and no upstream's last attempt to take one
 	// failed: the requests after boot until the first is taken.
 	ErrNoSnapshot = errors.New("no gRPC reflection snapshot held yet")
-	// ErrNotInSnapshot is a lookup of the method on the upstream that found the upstream does not
-	// describe it.
+	// ErrNotInSnapshot is a lookup of the method that found the upstream does not describe it, from
+	// the upstream or from a source's memory of its answer, or a lookup its source did not send
+	// (ErrLookupNotSent).
 	ErrNotInSnapshot = errors.New("method not in the gRPC reflection snapshot")
 	// ErrUpstreamLookupFailed is a lookup of the method that failed (LookupFoundNothing false), or
 	// no snapshot held because an upstream's last attempt to take one failed.
 	ErrUpstreamLookupFailed = errors.New("gRPC reflection lookup on the upstream failed")
+
+	// ErrUpstreamSaidNotDescribed marks an answer given from a lookup source's memory of the
+	// upstream's own answer that it does not describe the name. LookupFoundNothing reads it as that
+	// answer was read. A source marks such an answer with it, never with protoregistry.NotFound,
+	// which protodesc compares by identity.
+	ErrUpstreamSaidNotDescribed = errors.New("the upstream said it does not describe the name")
+	// ErrLookupNotSent marks a lookup its source chose not to send the upstream (another lookup had
+	// the upstream's reflection). The upstream did not fail it, so a snapshot's lookup that ends in it
+	// reads not_in_snapshot, not upstream_lookup_failed (lookupError).
+	ErrLookupNotSent = errors.New("the lookup was not sent to the upstream")
 
 	// errSnapshotReadFailing marks an ErrUpstreamLookupFailed that holds no snapshot, so the
 	// classification, as for ErrNoSnapshot, reads it alone (SnapshotRemote.UnreadBlockReason).
@@ -65,13 +76,15 @@ func reasonOfError(err error) string {
 }
 
 // LookupFoundNothing reports whether a failed lookup's err says the upstream does not describe the
-// name (protoregistry.NotFound, or grpcreflect's not-found answer), rather than that the lookup
-// failed. A GRPCReflectionSnapshot records a miss the same way, so a name it answers from memory
-// keeps its reason. A protoset's not-found answer (grpcurl's, unexported, and the hybrid source's
-// error around it) is not recognised: on a file or hybrid url a name the definitions lack reads as a
-// failed lookup.
+// name (protoregistry.NotFound, grpcreflect's not-found answer, or a source's memory of such an
+// answer, ErrUpstreamSaidNotDescribed), rather than that the lookup failed. A
+// GRPCReflectionSnapshot records a miss the same way, so a name it answers from memory keeps its
+// reason. A protoset's not-found answer (grpcurl's, unexported) is not recognised: on a file url a
+// name the protoset lacks reads as a failed lookup. On a hybrid url a name the protoset lacks is
+// asked of the node's reflection, and reads as the node's answer.
 func LookupFoundNothing(err error) bool {
-	return errors.Is(err, protoregistry.NotFound) || grpcreflect.IsElementNotFoundError(err)
+	return errors.Is(err, protoregistry.NotFound) || grpcreflect.IsElementNotFoundError(err) ||
+		errors.Is(err, ErrUpstreamSaidNotDescribed)
 }
 
 var _ ProtoFileRegistry = (*SnapshotRemote)(nil)
@@ -183,12 +196,13 @@ func noSnapshotHeld(err error) bool {
 }
 
 // lookupError marks the error of a snapshot's lookup with its reason, and returns a bare
-// protoregistry.NotFound as it is.
+// protoregistry.NotFound as it is. A lookup its source did not send (ErrLookupNotSent) is no failure
+// of the upstream's: it reads not_in_snapshot, as a name the upstream does not describe does.
 func lookupError(err error) error {
 	switch {
 	case err == protoregistry.NotFound: // identity, as protodesc compares it
 		return err
-	case LookupFoundNothing(err):
+	case LookupFoundNothing(err), errors.Is(err, ErrLookupNotSent):
 		return fmt.Errorf("%w: %w", ErrNotInSnapshot, err)
 	default:
 		return fmt.Errorf("%w: %w", ErrUpstreamLookupFailed, err)

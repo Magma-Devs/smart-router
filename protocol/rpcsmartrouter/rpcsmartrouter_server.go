@@ -87,6 +87,13 @@ type RPCSmartRouterServer struct {
 	// node offers it", so the WARN fires once per extension per endpoint rather than per request.
 	warnedUnavailableExtensions sync.Map
 
+	// serveCtx is the context ServeRPCRequests runs under: it ends with the router. A read's
+	// deciding attempt, detached from the read (decidingAttemptContext), ends with it.
+	serveCtx context.Context
+	// decidingSlots holds, per provider, the one read's deciding attempt that may run on after its
+	// read at a time.
+	decidingSlots decidingAttemptSlots
+
 	chainParser          chainlib.ChainParser
 	chainState           *chainstate.ChainState // MAG-2160 (Topic C): per-chain consensus tip — replaces the global ChainTracker, the estimator, and the atomic
 	sessionManager       *routersession.ConsumerSessionManager
@@ -188,6 +195,7 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 	wsSubscriptionManager chainlib.WSSubscriptionManager,
 	smartRouterEndpointMetrics *metrics.SmartRouterMetricsManager,
 ) (err error) {
+	rpcss.serveCtx = ctx
 	rpcss.sessionManager = sessionManager
 	rpcss.listenEndpoint = listenEndpoint
 	rpcss.cache = cache
@@ -2924,10 +2932,14 @@ func (rpcss *RPCSmartRouterServer) ProcessRelaySend(ctx context.Context, protoco
 	// make sure all of the child contexts are cancelled when we exit
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	// One holder for the request's GraphQL read faults, shared by all its attempts (MAG-5417).
+	// One holder for the request's read faults held on the node's error document, shared by all its
+	// attempts (MAG-5417).
 	ctx = withReadFaultHolder(ctx)
 	usedProviders := routersession.NewUsedProviders(protocolMessage)
 	usedProviders.SetChainID(rpcss.listenEndpoint.ChainID)
+	// A read whose attempts all met such a fault makes one more attempt past its limits, when a
+	// provider not yet asked could take it (relaycore.DecidingAttemptGate).
+	ctx = relaycore.WithDecidingAttemptGate(ctx, rpcss.newReadDecidingAttemptGate(ctx, protocolMessage, usedProviders))
 	if rpcss.listenEndpoint.ApiInterface == spectypes.APIInterfaceGrpc {
 		ctx = context.WithValue(ctx, grpcRequestHealthKey{}, &routersession.RequestEndpointHealth{})
 	}
@@ -3025,13 +3037,19 @@ func (rpcss *RPCSmartRouterServer) ProcessRelaySend(ctx context.Context, protoco
 			return relayProcessor, task.Err
 		}
 		utils.FormatTrace("[RPCSmartRouterServer] ProcessRelaySend - task", utils.LogAttr("GUID", ctx), utils.LogAttr("numOfEndpoints", task.NumOfProviders))
+		// The deciding attempt's dispatch carries its own mark, so no other dispatch of the request
+		// is taken for it (withDecidingDispatch).
+		taskCtx := ctx
+		if task.DecidingAttempt {
+			taskCtx = withDecidingDispatch(ctx)
+		}
 		err := sendRelayTaskWithConsistencyFallback(
-			ctx,
+			taskCtx,
 			stateMachine.GetSelection(),
 			consistencyFallback,
 			relayProcessor.GetUsedProviders(),
 			func() error {
-				return rpcss.sendRelayToEndpoint(ctx, task.NumOfProviders, task.RelayState, relayProcessor, consistencyFallback, task.Analytics)
+				return rpcss.sendRelayToEndpoint(taskCtx, task.NumOfProviders, task.RelayState, relayProcessor, consistencyFallback, task.Analytics)
 			},
 		)
 
@@ -3627,6 +3645,25 @@ func relayContext(batchCtx context.Context, selection relaycore.Selection, linge
 	}
 }
 
+// decidingAttemptContext is the context of a read's deciding attempt (relaycore.DecidingAttemptGate).
+// It is detached from the read's cancel, as a cross-validation straggler's is (relayContext): the
+// read answers its client one attempt window after the deciding attempt went out, and the attempt
+// goes on to its own attempt budget, which the sender holds it to. Its answer then counts the faults
+// held for the read, its failing alike counts nothing, and its running out of budget is counted
+// against it as any attempt's is. Values (GUID, IP forwarding metadata) are preserved. It ends with
+// the router: the context ServeRPCRequests runs under cancels it too.
+func (rpcss *RPCSmartRouterServer) decidingAttemptContext(batchCtx context.Context) (context.Context, context.CancelFunc) {
+	relayCtx, cancel := context.WithCancel(context.WithoutCancel(batchCtx))
+	if rpcss.serveCtx == nil {
+		return relayCtx, cancel
+	}
+	stop := context.AfterFunc(rpcss.serveCtx, cancel)
+	return relayCtx, func() {
+		stop()
+		cancel()
+	}
+}
+
 // errLostBroadcastRejection is the release reason for a lostBroadcastRejection.
 var errLostBroadcastRejection = errors.New("stateful delivery rejected after another upstream accepted the write")
 
@@ -3936,10 +3973,22 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 		relayProcessor.SetCrossValidationRelayDeadline(time.Now().Add(relayTimeout + attemptBudget + maxNodeTimeout + crossValidationStragglerGrace))
 	}
 
+	// A read's deciding attempt runs detached from the read: the read answers its client one attempt
+	// window after sending it, and the attempt goes on to its own budget so that its outcome still
+	// settles the faults held for the read (decidingAttemptContext). One per provider at a time
+	// (decidingAttemptSlots); a deciding attempt that finds its provider's slot taken (another read
+	// took it since this one's gate was asked) goes out as an ordinary attempt, ending with its read.
+	decidingAttempt := isDecidingDispatch(ctx)
+
 	// Launch goroutines for each direct RPC endpoint (parallel relay pattern)
 	for endpointAddress, sessionInfo := range sessions {
 		go func(endpointAddress string, sessionInfo *routersession.SessionInfo) {
 			goroutineCtx, goroutineCtxCancel := relayContext(ctx, selection, statefulDeliveryLinger)
+			detached := decidingAttempt && rpcss.decidingSlots.take(endpointAddress)
+			if detached {
+				goroutineCtxCancel()
+				goroutineCtx, goroutineCtxCancel = rpcss.decidingAttemptContext(ctx)
+			}
 
 			guid, found := utils.GetUniqueIdentifier(ctx)
 			if found {
@@ -3986,6 +4035,11 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 				// Close context
 				goroutineCtxCancel()
 			}()
+			// Deferred after SetResponse's, so it runs first: the provider's slot is free again by the
+			// time this attempt's result reaches its read.
+			if detached {
+				defer rpcss.decidingSlots.release(endpointAddress)
+			}
 
 			apiMethod := chainMessage.GetApi().Name
 
@@ -4031,9 +4085,13 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 				return lostBroadcastRejection(selection, answeredWithNodeError, accepted)
 			}
 
+			// Marked when this attempt's fault is held on the request's readFaultHolder. Any other
+			// failure is recorded on the holder before the result reaches the processor, so a read's
+			// deciding attempt is never opened past a failure of another kind.
+			var attemptHeld atomic.Bool
 			attemptCtx, attemptErrors := withAttemptErrorCount(spanCtx)
 			relayLatency, err := rpcss.relayInnerDirect(
-				attemptCtx,
+				withAttemptHeldMark(attemptCtx, &attemptHeld),
 				singleConsumerSession,
 				localRelayResult,
 				relayTimeout,
@@ -4045,6 +4103,9 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 				relayProcessor.GetUsedProviders().IsRouterHealthCheck(),
 			)
 			localRelayResult.AttemptLatency = relayLatency
+			if (err != nil || localRelayResult.IsNodeError) && !attemptHeld.Load() {
+				readFaultHolderOf(spanCtx).noteOtherFailure()
+			}
 
 			// bitcoind answers a JSON-RPC 1.0 request's not-found with HTTP 500 (MAG-4448). The
 			// not-found rule makes that reply the node's answer, as it is inside a 200: it counts as
@@ -7343,12 +7404,19 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 				relayEndMethod(chainMessage.GetApi().Name, requestNamedByURL(rpcss.listenEndpoint.ApiInterface, originalRequestData)))
 		}
 
-		// Apply health tracking based on error classification. A redirect the REST sender did not
-		// follow counts against the provider only once another provider answered the same request
-		// (readFaultHolder, MAG-5254); every other failure counts at once.
+		// Apply health tracking based on error classification.
+		//
+		// A JSON-RPC or Tendermint RPC read's 5xx that carries the node's own JSON-RPC error is held
+		// until another provider answers the same request, and counts only then, as the same error
+		// inside a 2xx is below (readFaultHolder). So is a redirect the REST sender did not follow
+		// (MAG-5254). Both are held through holdReadFault, which marks the attempt held, so a read
+		// whose every attempt met such a fault still makes its deciding attempt. The router's own
+		// health check, and every other failure, counts at once.
 		if shouldMarkUnhealthy && targetEndpoint != nil {
 			strike := func() { targetEndpoint.MarkUnhealthy(endpointDisableReasonFor(classified)) }
-			if routerHealthCheck || !errors.Is(err, routersession.ErrRedirectNotFollowed) || !readFaultHolderOf(ctx).hold(strike) {
+			heldFault := readFaultInServerErrorDocument(rpcss.listenEndpoint.ApiInterface, chainMessage, err) ||
+				errors.Is(err, routersession.ErrRedirectNotFollowed)
+			if routerHealthCheck || !heldFault || !holdReadFault(ctx, strike) {
 				strike()
 			}
 		}
@@ -7493,11 +7561,15 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		// its own failure: that is the definition of node-error, and unreachable is unrepresentable
 		// here by construction — a stronger guarantee than the category check the other arms need.
 		//
-		// A GraphQL read's fault read from an errors document is held until another provider
-		// answers the same request, and counts only then (MAG-5417, readFaultHolder). The router's
-		// own health check is not a client request, and counts at once as before.
+		// A read's fault the node wrote as its own error document (a GraphQL errors list, a JSON-RPC
+		// or Tendermint RPC error object, a REST JSON body) is held until another provider answers
+		// the same request, and counts only then (MAG-5417, readFaultHolder). The router's
+		// own health check is not a client request, and counts at once as before. A REST read's 2xx
+		// that is not the node's answer is held the same way (heldReadFault). Every fault is held
+		// through holdReadFault, which marks the attempt held for the read's deciding attempt.
 		strike := func() { targetEndpoint.MarkUnhealthy(routersession.EndpointDisableNodeError) }
-		if routerHealthCheck || !heldReadFault(chainMessage, result) || !readFaultHolderOf(ctx).hold(strike) {
+		if routerHealthCheck || !heldReadFault(rpcss.listenEndpoint.ApiInterface, chainMessage, result) ||
+			!holdReadFault(ctx, strike) {
 			strike()
 		}
 	} else if targetEndpoint != nil && relayProvesEndpointHealthy(result) {

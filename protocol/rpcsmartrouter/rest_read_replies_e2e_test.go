@@ -50,7 +50,9 @@ func blamed(endpoints []*routersession.Endpoint) []uint64 {
 // A provider's reply to a REST read is read in rulebook Part V's order of checks (MAG-5254). Each case
 // sends one read to two upstreams that answer alike, and counts the upstreams asked and the strikes
 // against them: a reply that is not an answer from this provider asks the other one, and only a
-// provider fault strikes the endpoint. Driven through a real listener and router.
+// provider fault strikes the endpoint. A strike for a JSON error body is held until another provider
+// answers the same read (MAG-5867), so the rows that blame no endpoint for one also run beside a
+// provider that answers, where a held strike would count. Driven through a real listener and router.
 func TestRESTRead_ProviderRepliesReadByTheChaptersOrder_MAG5254(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
@@ -73,6 +75,18 @@ func TestRESTRead_ProviderRepliesReadByTheChaptersOrder_MAG5254(t *testing.T) {
 			restReadUpstream(t, status, body, contentType, &arrivals), restReadUpstream(t, status, body, contentType, &arrivals))
 		read := send()
 		return read, arrivals.Load(), blamed(endpoints)
+	}
+	// askBeside sends iface's request to one upstream that answers alike and, as a backup, one that
+	// answers the read, and returns what the client read, how many times each was asked, and the
+	// strikes against each.
+	askBeside := func(t *testing.T, iface failedReplyInterface, status int, body, contentType string) (failedReplyClientRead, int32, int32, []uint64) {
+		t.Helper()
+		var arrivals, answered atomic.Int32
+		send, endpoints := startFailedReplyRouterWithTiers(t, iface,
+			[]string{restReadUpstream(t, status, body, contentType, &arrivals)},
+			[]string{restReadUpstream(t, http.StatusOK, `{"block":{"header":{"height":"17"}}}`, "application/json", &answered)})
+		read := send()
+		return read, arrivals.Load(), answered.Load(), blamed(endpoints)
 	}
 
 	// Item 2: a 2xx that is not the node's answer is a provider fault only on a chain that declared
@@ -352,6 +366,23 @@ func TestRESTRead_ProviderRepliesReadByTheChaptersOrder_MAG5254(t *testing.T) {
 		require.EqualValues(t, 2, asked)
 		require.Equal(t, []uint64{0, 0}, strikes)
 	})
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"a bare 409", http.StatusConflict, `{"code":10,"message":"conflict"}`},
+		{"a 418", http.StatusTeapot, `{"message":"teapot"}`},
+		{"a listed path's 404", http.StatusNotFound, `{"code":5,"message":"not found"}`},
+	} {
+		t.Run(tc.name+" beside a provider that answers blames no endpoint", func(t *testing.T) {
+			read, asked, answered, strikes := askBeside(t, rest, tc.status, tc.body, "application/json")
+			require.EqualValues(t, 1, asked)
+			require.EqualValues(t, 1, answered, "the next provider is asked, and answers")
+			require.Equal(t, http.StatusOK, read.status)
+			require.Equal(t, []uint64{0, 0}, strikes)
+		})
+	}
 
 	// Item 10: router-identified-node-error only on the node's JSON error document, never on a 401,
 	// 402 or 403, and never on a page, text or an empty body.
