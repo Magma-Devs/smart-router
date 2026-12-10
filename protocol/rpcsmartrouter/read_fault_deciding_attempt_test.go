@@ -478,6 +478,8 @@ func TestRead_ADecidingAttemptPastFivePrimariesThatFailsAlikeCountsNothing(t *te
 			jsonRPC = iface
 		}
 	}
+	// A window with room for -race, so no hedge reaches a fifth primary before the retry limit.
+	jsonRPC.headers = map[string]string{common.RELAY_TIMEOUT_HEADER_NAME: decidingAttemptWindow.String()}
 	benchAfter(t, threshold)
 	fault := refusalReply{http.StatusOK, jsonRPCInternalError}
 	var primaryHits, backupHits atomic.Int64
