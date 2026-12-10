@@ -243,9 +243,10 @@ func (rpcss *RPCSmartRouterServer) splitRelayEnd(ctx context.Context, protocolMe
 //
 // A copy that refused the write is not why its outcome is unknown, so a 403 beside a 503 names the
 // 503's code, whichever was dispatched first (attempts are in dispatch order, which is the order the
-// providers were picked in). Nor is a node's error under a 2xx that a part of one write held back
-// because another copy took the write or may have run (heldBackWriteError, forwardableWriteError):
-// Part I §1's null-id -32600 / -32700, or one error object such as "insufficient funds". That copy came
+// providers were picked in). Nor is a node's error under a 2xx that a write held back because another
+// copy took it or may have run (heldBackWriteError, forwardableWriteError): the write's own error
+// element ("insufficient funds" under its id), or, in a part of one write, Part I §1's null-id -32600 /
+// -32700 or one error object under null. That copy came
 // back without a result element and did not run by R-L's day-one evidence, so neither the part's own
 // code, which is that error's, nor an attempt a node answered with an error under a 2xx names why the
 // write may have run.

@@ -78,9 +78,10 @@ type writeBatchSplit struct {
 	// router's rejected element (NODE_REPLY_UNFRAMED): a node refused it, so the request did not end ok
 	// (splitRelayEnd).
 	rejectedWrite bool
-	// heldBackWriteError is set by fillPartObjects when a part of one write's node error under a 2xx
-	// was not forwarded because another copy of the write took it or may have run (Part I R-O's element
-	// rule, forwardableWriteError): that copy is not why the write is unknown (splitWriteUnknownCode).
+	// heldBackWriteError is set by fillPartObjects when a write's node error under a 2xx, its own
+	// element or a part of one write's object under null, was not forwarded because another copy of the
+	// write took it or may have run (Part I R-O's element rule, forwardableWriteError): that copy is not
+	// why the write is unknown (splitWriteUnknownCode).
 	heldBackWriteError bool
 }
 
@@ -331,7 +332,8 @@ func mergedPartMetadata(writes, reads *common.RelayResult) []pairingtypes.Metada
 
 // fillPartObjects puts each of part's requests with an id its object in objects, at its position in
 // the batch: the one the part's reply holds for it, or, when the reply holds none, the router's own
-// (partFallbackObject). stated is the write part's stated values (statedWriteValues), nil for the
+// (partFallbackObject). A write's element is the node's only under a 2xx, and an error element only as
+// R-O's element rule lets it go (forwardableWriteError); otherwise the write gets the router's own. stated is the write part's stated values (statedWriteValues), nil for the
 // read part; a write that gets the router's element gets its hash there too, so Router-Tx-Hash names
 // what the element carries. It returns the positions whose object is the router's own, each with the
 // write outcome that object states ("" for a read).
@@ -384,27 +386,41 @@ func (rpcss *RPCSmartRouterServer) fillPartObjects(ctx context.Context, objects 
 			hash = split.writeHashes[position]
 		}
 		if replies[i] != nil {
-			objects[position] = replies[i]
 			if verdict, own := routerWriteElement(replies[i], guid); own {
 				// The write part's own reply is the router's element (an unknown or not-sent write).
 				// One built with no hash, as the router computes none for a batch, is built again with
 				// the hash computed for this write, as every router element carries one (R-O).
+				objects[position] = replies[i]
 				if gjson.GetBytes(replies[i], "error.data.tx_hash").String() == "" && hash != "" {
 					objects[position] = rpcss.partFallbackObject(ctx, elements[i], outcome, true, verdict, hash)
 					stated.hashes[position] = hash
 				}
 				routers[position] = verdict
+				continue
 			}
-			continue
 		}
 		statedOutcome := statedValue(stated.outcomes, position)
 		// Only a 2xx reply in the protocol's shape is read by its body. A non-2xx copy "is judged by its
 		// status alone until the chain's Layer 2 chapter ships, whatever its body says" (Part I R-L,
-		// "When R-L applies"), so its object is never the write's element here: the write gets the
-		// router's element for its outcome across every copy (unansweredWriteVerdict).
+		// "When R-L applies"), so no object of it is the write's element here, the one under the
+		// write's own id included: the write gets the router's element for its outcome across every
+		// copy (unansweredWriteVerdict), whose own verdict is its status's (copyWriteVerdict).
 		under2xx := status >= http.StatusOK && status < http.StatusMultipleChoices
 		switch {
-		case !under2xx || unnamed == nil:
+		case !under2xx:
+		case replies[i] != nil:
+			// The node's element under the write's own id (R-O: "matching node elements to request
+			// elements by id"). A result, or the node saying it already holds the transaction, goes
+			// back as it came, with the verdict its part stated. An error element its part forwarded
+			// with no verdict is held to R-O's element rule, as one object under null is below: the
+			// node's element goes only when no copy took the write or may have run
+			// (forwardableWriteError), else the router's element for its outcome.
+			if statedOutcome != "" || !rpcss.heldWriteErrorElement(replies[i]) || forwardableWriteError(i, copiesOf()) {
+				objects[position] = replies[i]
+				continue
+			}
+			split.heldBackWriteError = true
+		case unnamed == nil:
 		case statedOutcome == writeOutcomeAccepted:
 			// The one object of a part of one write took it ("already known"): that copy's answer,
 			// under the write's id (loneWriteAnswer). An accepted copy wins (R-O: "accepted if any copy
@@ -446,6 +462,19 @@ func (rpcss *RPCSmartRouterServer) fillPartObjects(ctx context.Context, objects 
 	return routers
 }
 
+// heldWriteErrorElement reports whether element, a node's element under a write's own id in a 2xx
+// reply, is one R-O's element rule holds back beside a copy that took the write or may have run
+// (forwardableWriteError): "an element with an error is forwarded only when every other copy has come
+// back without a result element and none may have run". An element that carries no error (a result,
+// JSON-RPC 1.0's "error": null beside it included, as bitcoind answers) is not, nor one that says the
+// node already holds the transaction, read as the registry reads it (CHAIN_TX_ALREADY_KNOWN,
+// rywReplyIsAlreadyKnown): a part of one write states that copy accepted (evmAcceptedCopy), and on a
+// part of several it never tells the client to sign again.
+func (rpcss *RPCSmartRouterServer) heldWriteErrorElement(element []byte) bool {
+	errorMember := gjson.GetBytes(element, "error")
+	return errorMember.Exists() && errorMember.Type != gjson.Null && !rywReplyIsAlreadyKnown(element, rpcss.directRelayChainScope())
+}
+
 // routerWriteElement reports whether object is the router's own element of this request (Part I §2:
 // "it is the router's only when that guid equals the reply's Lava-Guid"), and the write outcome it
 // states.
@@ -470,13 +499,20 @@ func routerWriteElement(object []byte, guid string) (verdict string, own bool) {
 //     when any copy refused it, else not_sent. A write is told rejected only when no copy may have
 //     run, whichever copy came back first or was forwarded. Each copy is read by copyWriteVerdict.
 //
-// Only a write the forwarded reply holds no element for is read so. A write the forwarded copy's array
-// names keeps that copy's element (fillPartObjects), and the copy forwarded is picked by the relay's
-// own rules, not by every copy's verdict for each write, as main's write-only batch does: copies whose
-// per-id arrays disagree still race, a known gap against R-O's "never simply by the first element to
-// arrive", left to a follow-up on the write path. Nor does a copy that was not forwarded make a write
-// accepted: its own result element for the write, or an "already known" no element attributes to the
-// write, reads unknown (the same follow-up).
+// Only a write that gets the router's element is read so: one the forwarded reply holds no element for,
+// one whose element is under a status other than a 2xx (judged by that status alone, R-L), and one whose
+// 2xx error element R-O's element rule holds back (forwardableWriteError). A write the forwarded copy's
+// array names under a 2xx with a result, an "already known", or an error element no other copy's
+// answer holds back keeps that element (fillPartObjects). The copy forwarded is picked by the relay's
+// own rules (the first success, else the rank of a failed answer's kind, then arrival), not by every
+// copy's verdict for each write: of two copies' error elements for a write that neither holds back, the
+// client gets the forwarded copy's. Nor does a copy that was not forwarded make a write accepted: its
+// own result element for the write, or an "already known" no element attributes to the write, reads
+// unknown, so a write one copy took while the forwarded copy holds an error element for it is unknown,
+// not that copy's element; and an "already known" element in a part of several writes goes back with
+// no outcome, not accepted. Those are the gap left against R-O ("accepted if any copy took it"; "never
+// simply by the first element to arrive"), with main's lone write and write-only batch, to a follow-up
+// on the write path.
 func (rpcss *RPCSmartRouterServer) unansweredWriteVerdict(stated string, write int, copies func() []writeCopy) string {
 	switch stated {
 	case writeOutcomeRejected, writeOutcomeNotSent, writeOutcomeUnknown:
@@ -878,10 +914,12 @@ func partReplyStatus(outcome partOutcome) int {
 // from a reply that is not an array is R&D's: "In a batch with reads, what fills a read element when
 // the read part's reply is not an array is for R&D" (Part I R-O).
 //
-// A write is answered by the object that carries its own id, whatever the reply's status: that object
+// A write is paired with the object that carries its own id, whatever the reply's status: that object
 // is the node's element for that write (Part I R-O: "matching node elements to request elements by
-// id"; a write element is "the copy R-L picks for that transaction"), untouched, with the verdict its
-// part stated, the one R-L gives the same reply to a lone write.
+// id"). Whether the client gets it is fillPartObjects's: under a 2xx a result, an "already known" and an
+// error element no other copy's answer holds back (forwardableWriteError) go untouched, with the verdict
+// their part stated; under any other status the copy is judged by its status alone (Part I R-L), and
+// the write gets the router's object for its outcome across every copy.
 //
 // No other object answers a write here, a part of one write included: the one object its node
 // answered with under id null or no id names no request, and is returned as unnamed. A write no object
