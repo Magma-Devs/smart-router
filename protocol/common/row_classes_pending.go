@@ -27,10 +27,10 @@ type RowClassPending struct {
 //
 // Keyed by the verdict's name, not its variable: router code that names a chain's own verdict makes
 // it router-owned (TestFamilyOnlyVerdictsDeclareTheirClass), and this list changes nothing it does.
-// An entry goes once lava-specs main's rows give the registered class: TestLavaSpecRowsMatchTheRouter
-// Families, in the lava-specs chain families workflow, fails while an entry has no row left in
-// lava-specs main giving what it says, and its message quotes the entry's Change. The list may be
-// empty: its tests do not need an entry.
+// An entry goes once lava-specs main's rows give the registered class:
+// TestLavaSpecRowsMatchTheRouterFamilies, in the lava-specs chain families workflow, fails while an
+// entry has no row left in lava-specs main giving what it says, and its message quotes the entry's
+// Change. The list may be empty: its tests do not need an entry.
 //
 // The lava-specs change cannot merge on a router release alone. lava-specs CI checks a spec change
 // against the newest router release and also the oldest at or above compatibility.json's min_router

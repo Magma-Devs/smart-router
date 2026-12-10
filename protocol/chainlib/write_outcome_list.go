@@ -13,9 +13,8 @@ const BatchHeaderSeeLog = "see-log"
 
 // BatchHeaderList is a batch's per-request header (Router-Write-Outcome, Router-Tx-Hash): values in
 // the batch's order, comma-separated, the first MaxBatchHeaderValues and then BatchHeaderSeeLog when
-// there are more (Part I R-O). The subscription refusal here calls it. Open PRs #955 (the JSON-RPC
-// refusals) and #957 (a batch put back together) each carry their own copy of this list for now, and
-// their merge notes delete it and call this one when they merge after this.
+// there are more (Part I R-O). Code that builds such a header calls it, so every batch header is cut
+// the same way.
 func BatchHeaderList(values []string) string {
 	if len(values) > MaxBatchHeaderValues {
 		values = append(append([]string(nil), values[:MaxBatchHeaderValues]...), BatchHeaderSeeLog)
