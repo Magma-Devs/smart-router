@@ -20,6 +20,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
 )
 
@@ -634,11 +635,15 @@ func (rp *RelayProcessor) GetResultsSummary() ResultsSummary {
 	hasUnsupportedMethod := false
 	hasNodeCapabilityRefusal := false
 	restRead := rp.servesRESTRead()
+	apiInterface := ""
+	if rp.chainIdAndApiInterfaceGetter != nil {
+		_, apiInterface = rp.chainIdAndApiInterfaceGetter.GetChainIdAndApiInterface()
+	}
 	for _, result := range nodeErrorResults {
 		if result.IsNonRetryable {
 			hasNonRetryableNodeError = true
 		}
-		if refusesTheRequest(result, restRead) {
+		if refusesTheRequest(result, apiInterface, restRead) {
 			hasNodeCapabilityRefusal = true
 		}
 		if result.IsUnsupportedMethod {
@@ -691,20 +696,33 @@ func (rp *RelayProcessor) servesRESTRead() bool {
 
 // refusesTheRequest reports whether a node error is the node saying it does not serve this request
 // (ResultsSummary.HasNodeCapabilityRefusal), the refusal that ends a request for a method the spec
-// does not list. On a REST read (rulebook Part V row 0, MAG-5254) only a 404, 405 or 501 is one, by
-// its status, whatever a row made of the body: the node does not serve the path. Every other reply
-// asks another provider: a 401, 402 or 403 is the provider refusing the router (row 27), and any
-// other status, an unknown reply included, is not the node saying the path is not there. Anywhere
-// else, a REST broadcast included, it is a capability refusal, read by its flag.
-func refusesTheRequest(result common.RelayResult, restRead bool) bool {
-	if !restRead {
-		return result.IsNodeCapability
+// does not list. Only the node refusing the method is one (rulebook Part I, "Unknown methods": "Only
+// a node's method refusal ends it, per interface"):
+//
+//   - On a REST read (rulebook Part V row 0, MAG-5254) only a 404, 405 or 501, by its status,
+//     whatever a row made of the body: the node does not serve the path. Every other reply asks
+//     another provider: a 401, 402 or 403 is the provider refusing the router (row 27), and any other
+//     status, an unknown reply included, is not the node saying the path is not there.
+//   - On JSON-RPC and Tendermint RPC (MAG-5248) a capability verdict, except the three the chapter
+//     files as capability only so that they are retried without blame, which RelayResult.Unscored
+//     names: the provider refusing the router (401, 402, 403: "retried elsewhere like any C6"), an
+//     unknown reply (a 1xx or 3xx, an error no row reads under a 2xx, a bare 400 or 409: rulebook
+//     R-G, retried like a fault) and a request the node turned down (-32600, a bare 413: C3, which
+//     another provider may accept). None of them says the method is not served. -32601, a "not
+//     supported" row and a bare 404, 405 or 501 still end the request, as on main.
+//   - Anywhere else, a REST broadcast included, a capability verdict, read by its flag, as on main.
+func refusesTheRequest(result common.RelayResult, apiInterface string, restRead bool) bool {
+	switch {
+	case restRead:
+		switch result.StatusCode {
+		case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+			return true
+		}
+		return false
+	case apiInterface == spectypes.APIInterfaceJsonRPC || apiInterface == spectypes.APIInterfaceTendermintRPC:
+		return result.IsNodeCapability && result.Unscored == common.ScoredAsBefore
 	}
-	switch result.StatusCode {
-	case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
-		return true
-	}
-	return false
+	return result.IsNodeCapability
 }
 
 // notFoundAnswers counts the node errors that answer a single stateless read with a not-found the
@@ -884,6 +902,14 @@ func (rp *RelayProcessor) handleResponse(response *RelayResponse) {
 	nodeError := rp.ResultsManager.SetResponse(response, rp.RelayStateMachine.GetProtocolMessage())
 	if response != nil {
 		recordAnswerOutcome(response, nodeError)
+	}
+
+	// A provider that refused the router itself, its key, plan or address (HTTP 401, 402, 403; rulebook
+	// class C6, MAG-5248 item 1), is counted by provider, on reads and writes alike: the alert that a
+	// key is dead reads it before a customer sees every provider refuse.
+	if nodeError != nil && response != nil && common.RESTStatusRefusesRouter(response.RelayResult.StatusCode) {
+		chainId, apiInterface := rp.chainIdAndApiInterfaceGetter.GetChainIdAndApiInterface()
+		rp.metricsInf.SetProviderRefusalMetric(chainId, apiInterface, response.RelayResult.ProviderInfo.ProviderAddress, response.RelayResult.StatusCode)
 	}
 
 	// send relay error metrics only on non stateful queries, as stateful queries always return X-1/X errors.
@@ -1620,7 +1646,7 @@ func (rp *RelayProcessor) processNonCrossValidationResult(
 
 // onlyRateLimited reports whether at least one attempt failed and every failure was an
 // upstream rate limit — a typed 429 protocol error, or a node error the classifier flagged
-// IsRateLimited.
+// IsRateLimited (a batch reply only when every element is one).
 //
 // Pure over the slices handed to it: it takes no lock of its own, and it does not depend on
 // rp.lock. Callers pass the results they already read via GetResultsData, which snapshots
@@ -1631,7 +1657,10 @@ func onlyRateLimited(nodeErrorResults []common.RelayResult, protocolErrorResults
 		return false
 	}
 	for _, result := range nodeErrorResults {
-		if !result.IsRateLimited {
+		// A batch whose worst element is a rate limit beside answers or other errors was not refused
+		// for rate as a whole: it is not sent again (rulebook Part I R-O, "a read batch whose every
+		// attempt was rate-limited is retried on another provider, as on main"; MAG-5248 item 8).
+		if !result.IsRateLimited || result.BatchReading.Mixed() {
 			return false
 		}
 	}

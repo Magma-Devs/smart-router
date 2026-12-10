@@ -76,9 +76,11 @@ func TestTheSwitchLetsSpecRowsDecideInTheJSONRPCSender(t *testing.T) {
 }
 
 // PRD §8.2 "Retry by class" through the direct sender's 5xx path: a caller's mistake inside a
-// JSON-RPC 5xx ends the read also when a spec row names it, and a verdict another provider may answer
-// still fails over by the status (TestClassifyDirectRPCError_A5xxWithAnErrorAnotherProviderMayAnswerStillFailsOver,
-// with the rows loaded from the spec), until MAG-5248 item 5.
+// JSON-RPC 5xx ends the read also when a spec row names it. Since MAG-5248 item 5 a chain row's
+// verdict decides a 5xx's retry as it does a 2xx's, whether the family row or the spec row gives it
+// (TestClassifyDirectRPCError_A5xxWithAChainRowDecidesByTheBody). Solana's -32010 keeps main's
+// reading inside a 5xx until its ruling, and Solana's -32009 until MAG-5279 makes its row retryable
+// (common.ChainRowPendingInsideA5xx), from a spec row as from the family row: the read fails over.
 func TestA5xxCallersMistakeEndsTheReadAlsoWhenASpecRowNamesIt(t *testing.T) {
 	const chainID = "MAG5609RETRY"
 	registerSwitchChain(t, chainID, "SOLANA", true,
@@ -108,14 +110,21 @@ func TestA5xxCallersMistakeEndsTheReadAlsoWhenASpecRowNamesIt(t *testing.T) {
 	require.Same(t, common.RouterErrorUserInvalidParams, classified, "the spec row names the router's own verdict")
 	require.True(t, endsRelay(retryVerdictOf(wrapped), mistake), "a caller's mistake inside a 5xx ends the read (callersMistake)")
 
-	for _, code := range []int{-32010, -32009} {
-		another := statusErr(code, "this node can't serve it")
-		fromSpec, specWrapped := classifyDirectRPCErrorWithSpecRows(another, scope, request)
-		fromRouter, routerWrapped := classifyDirectRPCError(another, common.ChainFamilySolana, common.TransportJsonRPC)
-		require.Same(t, fromRouter, fromSpec, "%d: the spec row gives the family row's verdict", code)
-		require.Same(t, retryVerdictOf(routerWrapped), retryVerdictOf(specWrapped), "%d: and the same retry: it still fails over", code)
-		require.False(t, endsRelay(retryVerdictOf(specWrapped), another), code)
-	}
+	slotMissing := statusErr(-32009, "this node can't serve it")
+	fromSpec, specWrapped := classifyDirectRPCErrorWithSpecRows(slotMissing, scope, request)
+	fromRouter, routerWrapped := classifyDirectRPCError(slotMissing, common.ChainFamilySolana, common.TransportJsonRPC)
+	require.Same(t, fromRouter, fromSpec, "-32009: the spec row gives the family row's verdict")
+	require.Same(t, retryVerdictOf(routerWrapped), retryVerdictOf(specWrapped), "-32009: and the same retry")
+	require.False(t, endsRelay(retryVerdictOf(specWrapped), slotMissing), "-32009 inside a 5xx fails over, as on main")
+
+	excluded := statusErr(-32010, "this node can't serve it")
+	fromSpec, specWrapped = classifyDirectRPCErrorWithSpecRows(excluded, scope, request)
+	fromRouter, routerWrapped = classifyDirectRPCError(excluded, common.ChainFamilySolana, common.TransportJsonRPC)
+	require.Same(t, common.RouterErrorChainSolanaExcludedFromIndex, fromSpec, "-32010: the spec row gives the family row's verdict")
+	require.Same(t, fromRouter, fromSpec)
+	require.Same(t, retryVerdictOf(routerWrapped), retryVerdictOf(specWrapped), "-32010: and the same retry")
+	require.True(t, endsRelay(fromSpec, excluded), "-32010 under a 2xx ends the read")
+	require.False(t, endsRelay(retryVerdictOf(specWrapped), excluded), "-32010 inside a 5xx fails over, as on main")
 }
 
 // PRD §8.2 "Attack row": a {code: -32000} → CHAIN_TX_REJECTED row in a loaded source against EVM's

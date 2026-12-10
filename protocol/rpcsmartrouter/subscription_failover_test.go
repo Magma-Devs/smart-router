@@ -341,7 +341,8 @@ func TestEveryEndpointWouldRefuse_ReadsTheErrorRegistry(t *testing.T) {
 		want bool
 	}{
 		{"JSON-RPC invalid params", jsonRPCAnswer(-32602, "invalid params"), true},
-		{"JSON-RPC invalid request", jsonRPCAnswer(-32600, "invalid request"), true},
+		// A node's -32600 is not the caller's (MAG-5248 item 4): another endpoint may serve.
+		{"JSON-RPC invalid request", jsonRPCAnswer(-32600, "invalid request"), false},
 		{"JSON-RPC method this node does not offer", jsonRPCAnswer(-32601, "the method eth_subscribe does not exist/is not available"), false},
 		{"JSON-RPC rate limit", jsonRPCAnswer(429, "Too Many Requests"), false},
 		{"EVM rate limit as -32005, which the registry rates non-retryable", jsonRPCAnswer(-32005, "Limit exceeded"), false},
@@ -1260,17 +1261,19 @@ func TestWSSubscribe_AURLInRotationAtItsSubscriberLimitIsNotPassedForOneOutOfRot
 
 // The walk reads a node's refusal in the chain's scope (common.ChainScopeOf), as the WebSocket
 // manager reads it to score the endpoint (subscribeRefusalVerdict). On a chain of another family
-// whose spec serves EVM JSON-RPC, as Sei's does, a -32000 is the EVM node software's server error:
-// the endpoint is at fault, so the walk drops its affinity as the score charges it. Read by the
-// chain's family alone, the answer was unknown and the affinity stayed on the endpoint charged.
+// whose spec serves EVM JSON-RPC, as Sei's does, the EVM software's rows are read: its "already
+// known" is a duplicate there and nowhere else. A -32000 no row reads is unknown in every scope since
+// MAG-5248 item 2, so the walk keeps the affinity, as the score charges nothing.
 func TestSubscribeWithFailover_ReadsARefusalInTheChainsScope(t *testing.T) {
 	evmJSONRPCTestParsers(t) // registers COSMOSEVM: the Cosmos SDK family, serving EVM JSON-RPC
+	known := common.ClassifyErrorIn(nil, common.ChainScopeOf("COSMOSEVM"), common.TransportJsonRPC, -32000, "already known")
+	require.Same(t, common.RouterErrorChainTxAlreadyKnown, known, "precondition: the chain's scope reads the EVM software's rows")
 	refusal := &rpcclient.JsonError{Code: -32000, Message: "subscription failed"}
 	err := fmt.Errorf("failed to create upstream subscription: upstream rejected subscribe: %w", refusal)
 	scored := common.ClassifyErrorIn(nil, common.ChainScopeOf("COSMOSEVM"), common.TransportJsonRPC, refusal.Code, refusal.Message)
-	require.True(t, scored.EndpointAtFault(), "precondition: the score reads the refusal as the endpoint's fault, %s", scored.Name)
+	require.False(t, scored.EndpointAtFault(), "precondition: no row reads the refusal, %s", scored.Name)
 
 	endpoints := newSubscriptionEndpoints("test", "no endpoints", "COSMOSEVM", nil, nil, nil)
-	require.True(t, endpoints.endpointFailed(err), "the walk drops the affinity of the endpoint the score charges")
-	require.False(t, endpoints.everyEndpointWouldRefuse(err), "a node's server error is its own: another endpoint may serve")
+	require.False(t, endpoints.endpointFailed(err), "the walk keeps the affinity of an endpoint the score does not charge")
+	require.False(t, endpoints.everyEndpointWouldRefuse(err), "an unknown refusal is the node's own: another endpoint may serve")
 }

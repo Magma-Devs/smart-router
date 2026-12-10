@@ -43,7 +43,8 @@ func TestSubscriptionErrorFrameScoresNoFailureAgainstTheURL(t *testing.T) {
 	require.Eventually(t, func() bool { return h.activeSubscriptionCount() == 0 }, 5*time.Second, 5*time.Millisecond,
 		"the node ended the subscription")
 	require.Eventually(t, func() bool { return len(counted()) == 1 }, 2*time.Second, 5*time.Millisecond)
-	require.Equal(t, []countedError{{name: "NODE_SERVER_ERROR", chainID: "ETH1", apiInterface: spectypes.APIInterfaceJsonRPC, source: common.ErrorSourceSubscription}}, counted())
+	// An unmatched -32000 has no row since MAG-5248: the frame counts as unknown.
+	require.Equal(t, []countedError{{name: "UNKNOWN_ERROR", chainID: "ETH1", apiInterface: spectypes.APIInterfaceJsonRPC, source: common.ErrorSourceSubscription}}, counted())
 	require.Never(t, func() bool { return len(optimizer.snapshotFailures()) > 0 }, 300*time.Millisecond, 10*time.Millisecond,
 		"the error frame scores no failure against the url")
 }

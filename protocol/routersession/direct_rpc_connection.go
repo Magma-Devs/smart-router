@@ -322,7 +322,7 @@ type RedirectPolicy int
 
 const (
 	// RedirectsFollowed follows redirects anywhere, up to Go's own limit (ten requests in all), which
-	// JSON-RPC, Tendermint RPC and GraphQL keep.
+	// GraphQL keeps.
 	RedirectsFollowed RedirectPolicy = iota
 	// RedirectsSameSite is a REST read's, a REST check's and the REST poller's (rulebook Part V row 11,
 	// MAG-5254; Avi, 2026-12-06: a read follows a redirect to the url's own site only).
@@ -344,10 +344,17 @@ const (
 	// site would send the signed transaction somewhere the operator did not configure: neither is
 	// followed (followsRedirect).
 	RedirectsSameSiteResend
+	// RedirectsNever follows no redirect: a JSON-RPC or Tendermint RPC request's, on a relay, a check
+	// and a poll alike (rulebook Part IV, Appendix C row 16; MAG-5248 item 7). The redirect is the
+	// request's reply: a POST behind a 301, 302 or 303 would become a GET without its body, and a
+	// JSON-RPC url is configured to answer itself. On a relay it is the node's reply, read as unknown
+	// (rulebook R-A); a check and a poll end on it as ErrRedirectNotFollowed.
+	RedirectsNever
 )
 
 // ErrRedirectNotFollowed is the cause of an attempt the REST sender ends on a redirect its policy
-// did not follow (MAG-5254): the request got no answer. Its text is the sentence of the router's own
+// did not follow (MAG-5254), and of a JSON-RPC or Tendermint RPC check or poll a url answered with a
+// redirect (MAG-5248): the request got no answer. Its text is the sentence of the router's own
 // 502 and names no provider and nothing the redirect pointed to.
 var ErrRedirectNotFollowed = errors.New("the url answered with a redirect, which the router does not follow")
 
@@ -398,6 +405,8 @@ const maxSameSiteRedirects = 10
 func CheckRedirect(request *http.Request, via []*http.Request) error {
 	rule, _ := request.Context().Value(redirectPolicyKey{}).(redirectRule)
 	switch rule.policy {
+	case RedirectsNever:
+		return http.ErrUseLastResponse
 	case RedirectsSameSite, RedirectsSameSiteResend:
 		// via holds every request already made, the first one included: len(via) redirects so far.
 		if !followsRedirect(via[0].Method, request.Response, rule.policy == RedirectsSameSiteResend) || len(via) > maxSameSiteRedirects ||
@@ -1158,6 +1167,12 @@ func (h *HTTPDirectRPCConnection) SendRequest(
 		Data:       resp.Body,
 		Metadata:   resp.Headers, // http.Header is map[string][]string
 		StatusCode: resp.StatusCode,
+	}
+
+	// A redirect the request's policy did not follow, or an informational status, is no answer
+	// (RedirectsNever, which the poll of a JSON-RPC or Tendermint RPC url carries, MAG-5248).
+	if RedirectOrInformational(resp.StatusCode) {
+		return response, ErrRedirectNotFollowed
 	}
 
 	// Check HTTP status code and return error for non-2xx responses

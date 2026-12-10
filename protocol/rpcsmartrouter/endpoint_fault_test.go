@@ -76,8 +76,7 @@ func TestEndpointFault_AnswerShapes(t *testing.T) {
 		{
 			name:   "generic server error (-32000)",
 			result: jsonrpcNodeError(-32000, "flux capacitor desynchronised"),
-			blame:  true,
-			why:    "-32000 IS recognised, as NODE_SERVER_ERROR — the node saying it broke, whatever the prose",
+			why:    "-32000 with no row is unknown (MAG-5248 item 2): retried and not blamed, and no reset either",
 		},
 		{
 			name:   "unrecognised error body",

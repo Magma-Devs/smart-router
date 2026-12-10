@@ -66,9 +66,10 @@ func (p *Policy) Decide(input relaycore.DecisionInput) relaycore.DecisionOutput 
 	// (MAG-2771). That holds for a method the spec lists, not for one it does not: the parser
 	// forwards an unlisted method (a typo, a scanner, another chain's method) only because the spec
 	// cannot rule it out, and every provider is expected to refuse it. Retrying there costs a call
-	// per provider and serves nobody, so the first refusal is the answer. On a REST read only a 404,
-	// 405 or 501 is such a refusal; any other reply, a 401, 402 or 403 included, asks another provider
-	// (MAG-5254, ResultsSummary.HasNodeCapabilityRefusal).
+	// per provider and serves nobody, so the first refusal is the answer. Only the node refusing the
+	// method is such a refusal (ResultsSummary.HasNodeCapabilityRefusal): on a REST read a 404, 405 or
+	// 501 (MAG-5254); on JSON-RPC and Tendermint RPC not a 401, 402 or 403, an unknown reply or a
+	// -32600 (MAG-5248). Those ask another provider.
 	if input.IsDefaultApi && input.Summary.HasNodeCapabilityRefusal {
 		return relaycore.DecisionOutput{Action: relaycore.ActionStop, Reason: "UnlistedMethodRefused"}
 	}

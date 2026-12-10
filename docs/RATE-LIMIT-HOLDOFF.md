@@ -36,10 +36,16 @@ another registry, and tests use `NewRegistry` or the jitter-free `NewRegistryWit
   (delta-seconds, epoch seconds, milliseconds), and the floor rule means a misread can
   only lengthen a hold-off; and the relay path never sees it, because the reply-header
   filter (MAG-3104) keeps only Retry-After and Date before the 429 is typed.
-- **Any answer clears.** An upstream that answered a request — success or a genuine
-  failure — is no longer refusing us for load: the URL's strikes and the provider
-  escalation are dropped, and later failures reach their normal handling at the normal
-  cadence. An answer recorded under a provider's name clears the URL's url-only entry too
+- **An answer clears; a refusal, an unknown reply or a fault does not.** An upstream that
+  answered a relay — a success, a caller's error, a node error that is the answer, or a
+  "cannot serve here" (C3: data it does not hold, a request it turned down, a bare 4xx
+  other than 401, 402 and 403) — is no longer refusing us for load: the URL's strikes and
+  the provider escalation are dropped, and later failures reach their normal handling at
+  the normal cadence. A 401, 402 or 403 (the provider refusing the router), an unknown
+  reply (a 1xx or 3xx, an error no row reads under a 2xx), a fault and a timeout clear
+  nothing (rulebook Part I, glossary, "Hold-off": "a fault on a relay or a probe, a
+  refusal on any path, and a timeout clear nothing"; MAG-5248, `UnscoredReply.ClearsPause`).
+  An answer recorded under a provider's name clears the URL's url-only entry too
   (the key the chain tracker and the WS / gRPC subscriptions record under), so a relay
   served by the URL lifts their hold-off as well. Strike memory becomes eligible for reclamation after 1h of quiet and is
   reclaimed lazily on the next recorded 429 anywhere in the registry. The one consumer

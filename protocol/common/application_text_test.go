@@ -39,10 +39,49 @@ func TestApplicationTextTakesNoVerdictAboutTheNode(t *testing.T) {
 
 // The node's own words keep their verdicts: only the application's text is kept from those rows.
 func TestApplicationText_LeavesTheNodesOwnWordsAlone(t *testing.T) {
-	require.Equal(t, RouterErrorNodeRateLimited, ClassifyError(nil, ChainFamilyCosmosSDK, TransportJsonRPC, 200, "rate limit exceeded"))
+	require.Equal(t, RouterErrorNodeSyncing, ClassifyError(nil, ChainFamilyCosmosSDK, TransportJsonRPC, 200, "node is syncing"))
 	require.Equal(t, RouterErrorNodeServerError, ClassifyError(nil, ChainFamilyCosmosSDK, TransportJsonRPC, 200, "all attempts exhausted"))
 	// The prefix counts only where the reader writes it, not quoted inside other text.
-	require.Equal(t, RouterErrorNodeRateLimited, ClassifyError(nil, ChainFamilyCosmosSDK, TransportJsonRPC, 200, "rate limit for abci query failed: code 6"))
+	require.Equal(t, RouterErrorNodeSyncing, ClassifyError(nil, ChainFamilyCosmosSDK, TransportJsonRPC, 200, "node is syncing for abci query failed: code 6"))
+}
+
+// MAG-5248 item 10, round 2: Cosmos SDK's answer to an abci_query for a height whose state this node
+// does not hold (baseapp CreateQueryContext) is a pruned row, and for a height past its own a behind
+// row: cannot serve here (C3), asked of another node and blamed on none, so an archive node's answer
+// beats a pruned node's no. Only the SDK's own sentence under its own code reads so: an application's
+// or a contract's text that says the same words elsewhere, or under another code, does not.
+func TestABCIQueryForAHeightTheNodeDoesNotHold(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		code      int
+		codespace string
+		log       string
+		want      *RouterError
+	}{
+		{"pruned, SDK v0.50 and later", 38, "sdk", "failed to load state at height 100; version mismatch on immutable IAVL tree; version does not exist. Version has either been pruned, or is for a future block height (latest height: 2000): not found", RouterErrorChainStatePruned},
+		{"pruned, SDK v0.47 and earlier", 18, "sdk", "failed to load state at height 100; version does not exist (latest height: 2000): invalid request", RouterErrorChainStatePruned},
+		{"behind", 26, "sdk", "cannot query with height in the future; please provide a valid height: invalid height", RouterErrorChainBlockNotFound},
+		{"another code", 6, "sdk", "failed to load state at height 100; x: query wasm contract failed: unknown request", nil},
+		{"another codespace", 38, "wasm", "failed to load state at height 100; version does not exist (latest height: 2000)", nil},
+		{"the words later in the log", 38, "sdk", "my contract says failed to load state at height 100; x", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			message := ABCIQueryFailureMessage(tc.codespace, tc.code, tc.log)
+			for _, family := range []ChainFamily{ChainFamilyCosmosSDK, ChainFamilyUnknown} {
+				for _, text := range []string{message, "HTTP 200: " + message} {
+					got := ClassifyError(nil, family, TransportJsonRPC, 200, text)
+					if tc.want == nil {
+						require.NotSame(t, RouterErrorChainStatePruned, got, "family %d: %s", family, text)
+						require.NotSame(t, RouterErrorChainBlockNotFound, got, "family %d: %s", family, text)
+						continue
+					}
+					require.Same(t, tc.want, got, "family %d: %s", family, text)
+					require.True(t, got.SubCategory.IsDataScope(), "cannot serve here")
+					require.False(t, got.EndpointAtFault(), "no strike")
+				}
+			}
+		})
+	}
 }
 
 func TestABCIQueryFailureMessage(t *testing.T) {

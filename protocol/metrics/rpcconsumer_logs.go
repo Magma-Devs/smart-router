@@ -54,6 +54,15 @@ func (rpccl *RPCConsumerLogs) SetRelaySentToProviderMetric(providerAddress, chai
 	rpccl.consumerOptimizerQoSClient.SetRelaySentToProvider(providerAddress, chainId)
 }
 
+// SetProviderRefusalMetric counts a reply in which a provider refused the router itself (HTTP 401, 402
+// or 403, MAG-5248 item 1).
+func (rpccl *RPCConsumerLogs) SetProviderRefusalMetric(chainId, apiInterface, providerAddress string, status int) {
+	if providerAddress == "" {
+		return
+	}
+	rpccl.consumerMetricsManager.SetProviderRefusalMetric(chainId, apiInterface, providerAddress, status)
+}
+
 func (rpccl *RPCConsumerLogs) SetRelayNodeErrorMetric(chainId, apiInterface, providerAddress, method string) {
 	if providerAddress == "" {
 		// skip if provider address is empty

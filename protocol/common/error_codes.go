@@ -424,15 +424,17 @@ var (
 	// (MAG-5449): a java-tron servlet error whose exception class no Tron row names, and
 	// GetBlockServlet's "id must be legal block hash.", which a node behind the others also answers
 	// for a new block. On a REST read (MAG-5254, RESTReadVerdict): a bare 409, a 407, 426 or 451, a
-	// 4xx no status row names, and any reply no row reads. The router cannot tell whether the caller
-	// or this provider is wrong, so it asks another provider and does not blame this one: when
-	// unsure, retry without blame. The not-at-fault part rides on SubCategoryNodeCapability;
-	// UNKNOWN_ERROR cannot carry it, because the availability gate still counts that against the
-	// endpoint.
+	// 4xx no status row names, and any reply no row reads. On JSON-RPC and Tendermint RPC (MAG-5248,
+	// JSONRPCReplyVerdict): a 1xx or a 3xx whatever its body, an error no row reads under a 2xx, and a
+	// 409 or other 4xx no row or status row names. The router cannot tell whether the caller or this
+	// provider is wrong, so it asks another provider and does not blame this one: when unsure, retry
+	// without blame. The not-at-fault part rides on SubCategoryNodeCapability; UNKNOWN_ERROR cannot
+	// carry it, because the availability gate still counts that against the endpoint. The reply is not
+	// scored at all, neither way (UnscoredUnknown).
 	RouterErrorNodeUnrecognizedError = registerError(&RouterError{
 		Code: 2020, Name: "NODE_UNRECOGNIZED_ERROR", Category: CategoryExternal,
 		SubCategory: SubCategoryNodeCapability,
-		Description: "Node answered an error the router has no row for (GraphQL, a REST read, a Tron servlet error); another provider may serve it", Retryable: true,
+		Description: "Node answered an error the router has no row for (GraphQL, a REST read, JSON-RPC and Tendermint RPC, a Tron servlet error); another provider may serve it", Retryable: true,
 	})
 	// NODE_URL_REFUSED (MAG-5121): the endpoint's url does not serve the interface. GraphQL sends
 	// every request to one url, so an HTTP 404 or 405 there, or a redirect, says the url is wrong
@@ -446,14 +448,14 @@ var (
 		Code: 2021, Name: "NODE_URL_REFUSED", Category: CategoryExternal,
 		Description: "Endpoint url does not serve this interface (HTTP 404/405 or a redirect on GraphQL's one url, a REST redirect the router does not follow)", Retryable: true,
 	})
-	// NODE_UNLISTED_SERVER_ERROR (MAG-5490): a REST 5xx that no status row names (505-511, 528,
-	// 529, 531-599). Every 5xx but 501 is a provider fault (rulebook Part I 1; Part V 3.1 P8):
+	// NODE_UNLISTED_SERVER_ERROR (MAG-5490, MAG-5248): a REST or JSON-RPC 5xx that no status row
+	// names (on REST 505-511, 528, 529, 531-599; on JSON-RPC 505-599). Every 5xx but 501 is a provider fault (rulebook Part I 1; Part V 3.1 P8):
 	// retried and blamed. It was UNKNOWN_ERROR, retried but recorded as nobody's fault. Like a 502
 	// or 504 it may have reached the node, as UNKNOWN_ERROR did: a write answered with one stays
 	// unclear, and a JSON body under one is not served as the node's reply (ServerErrorIsNodeReply).
 	RouterErrorNodeUnlistedServerError = registerError(&RouterError{
 		Code: 2022, Name: "NODE_UNLISTED_SERVER_ERROR", Category: CategoryExternal,
-		Description: "HTTP 5xx from provider that no status row names (REST)", Retryable: true,
+		Description: "HTTP 5xx from provider that no status row names", Retryable: true,
 		MayHaveReachedNode: true,
 	})
 	// The server told the router to slow down at the HTTP/2 layer, on a stream it had received: a
@@ -493,6 +495,37 @@ var (
 		SubCategory: SubCategoryNodeCapability,
 		Description: "Node serves as many subscribing clients as it allows (CometBFT max_subscription_clients)", Retryable: true,
 		WriteAnswerForwarded: true,
+	})
+	// NODE_REFUSED_REQUEST (MAG-5248 items 4 and 6): a JSON-RPC or Tendermint RPC node refused a
+	// request the router sent well-formed, with -32600 "Invalid Request", or with a bare HTTP 413
+	// (its own size limit). The router checked the request's shape before sending it, so this is not
+	// the caller's mistake: the node cannot serve it here (rulebook class C3), another provider may,
+	// and this one is not blamed. A write copy refused so keeps the forwarding USER_INVALID_REQUEST
+	// and USER_REQUEST_TOO_LARGE gave it: the node did not take the transaction.
+	RouterErrorNodeRefusedRequest = registerError(&RouterError{
+		Code: 2026, Name: "NODE_REFUSED_REQUEST", Category: CategoryExternal,
+		SubCategory: SubCategoryNodeCapability,
+		Description: "Node refused a request the router sent well-formed (JSON-RPC -32600, or a bare HTTP 413 on JSON-RPC); another provider may serve it", Retryable: true,
+		WriteAnswerForwarded: true,
+	})
+	// NODE_PARSE_ERROR (MAG-5248 item 4): a JSON-RPC or Tendermint RPC node answered -32700 "Parse
+	// error" to a request the router had already parsed as JSON. The bytes were valid, so the node
+	// failed to read them: a provider fault (C5), retried on another provider and blamed. A fault is
+	// never a write's answer (WriteAnswerForwarded): a write copy answered so under a non-2xx may have
+	// run, where USER_PARSE_ERROR forwarded it. Under a 2xx the write keeps main's handling.
+	RouterErrorNodeParseError = registerError(&RouterError{
+		Code: 2027, Name: "NODE_PARSE_ERROR", Category: CategoryExternal,
+		Description: "Node answered JSON-RPC -32700 to a request the router sent as valid JSON", Retryable: true,
+	})
+	// NODE_MALFORMED_REPLY (MAG-5248 items 6 and 8): a JSON-RPC or Tendermint RPC node answered a
+	// request that has an id with a 2xx that holds no JSON-RPC reply (an empty body, {}, an object with
+	// neither result nor error), or a batch with a reply whose element count or ids do not match the
+	// batch the router sent. No answer came: a provider fault (C5), retried and blamed. Like any other
+	// reply that is not the node's answer, a write copy answered so may have run.
+	RouterErrorNodeMalformedReply = registerError(&RouterError{
+		Code: 2028, Name: "NODE_MALFORMED_REPLY", Category: CategoryExternal,
+		Description: "Node's 2xx holds no JSON-RPC reply (empty, {}, no result and no error), or a batch reply's element count or ids do not match the request", Retryable: true,
+		MayHaveReachedNode: true,
 	})
 
 	// Bitcoin/UTXO node errors (2100-2149)

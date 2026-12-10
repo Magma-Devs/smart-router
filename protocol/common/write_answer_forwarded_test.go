@@ -12,7 +12,7 @@ import (
 // back as it came when no copy may have run. Pinned so that any change to the set is a deliberate
 // diff: a row added later leaves a write's copy one that may have run until it is flagged here.
 var writeAnswerForwardedCodes = []uint32{
-	2001, 2002, 2008, 2009, 2010, 2016, 2017, 2018, 2023, 2024,
+	2001, 2002, 2008, 2009, 2010, 2016, 2017, 2018, 2023, 2024, 2026,
 	3001, 3002, 3003, 3004, 3005, 3006, 3008, 3009, 3010, 3011, 3012, 3013, 3014, 3015, 3016,
 	3101, 3102, 3103, 3104, 3105, 3106, 3107, 3108,
 	3201, 3202, 3203, 3204, 3205, 3206, 3207, 3208,

@@ -11,6 +11,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcclient"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/utils"
+	"github.com/tidwall/gjson"
 )
 
 type TendermintrpcMessage struct {
@@ -82,6 +83,27 @@ func (jm TendermintrpcMessage) checkScannedResponse(scan jsonrpcScanResult, scan
 		}
 	}
 	return false, ""
+}
+
+// ABCIQueryMethod is CometBFT's abci_query, whose result.response carries the application's code.
+const ABCIQueryMethod = "abci_query"
+
+// ABCIQueryFailure returns the message a failed abci_query is read by (common.ABCIQueryFailureMessage)
+// when data, a reply to method, is abci_query's answer with a result.response.code other than 0, and
+// false for any other reply. Such an answer is the application's no, an answer (rulebook Part IV,
+// Appendix F row F2; MAG-5248 item 10), unless a chain row marks it not found or behind: the JSON-RPC
+// sender reads it through the rows (CheckResponseError still files it as a failure, so the rows see
+// it) and serves it as an answer, never cached, when no row says the node lacks the data.
+func ABCIQueryFailure(method string, data []byte) (string, bool) {
+	if method != ABCIQueryMethod {
+		return "", false
+	}
+	response := gjson.GetBytes(data, "result.response")
+	code := response.Get("code").Int()
+	if !response.Exists() || code == 0 {
+		return "", false
+	}
+	return common.ABCIQueryFailureMessage(response.Get("codespace").String(), int(code), response.Get("log").String()), true
 }
 
 // RPCError is the error object of a Tendermint JSON-RPC response, in the shape CometBFT's

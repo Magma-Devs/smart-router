@@ -13,8 +13,10 @@ import (
 // router-identified-node-error says the node answered with an error, so on JSON-RPC and Tendermint RPC
 // it is set only when the forwarded body is a JSON-RPC reply (MAG-5072, Omer 12 Nov). A gateway's
 // 401, 403 or 404 page, an empty body, or JSON that is not JSON-RPC is not the node's answer: the
-// client gets it as is, without the header. A node's own JSON-RPC error keeps it, on any status.
-// Driven through a real listener and router.
+// client gets it as is, without the header. A node's own JSON-RPC error keeps it, on any status but
+// 401, 402, 403 and 429: those are the vendor's, whatever the body (rulebook Part I, the header table,
+// Omer 16 Nov, which replaced the 12 Nov reading for them; MAG-5248 round 3). Driven through a real
+// listener and router.
 func TestNodeErrorHeader_OnlyOnAJSONRPCReply_MAG5072(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
@@ -63,8 +65,15 @@ func TestNodeErrorHeader_OnlyOnAJSONRPCReply_MAG5072(t *testing.T) {
 					require.Empty(t, read.nodeError, "the body is not a JSON-RPC reply")
 				})
 			}
-			t.Run("403 carrying the node's JSON-RPC error", func(t *testing.T) {
-				read := startFailedReplyRouter(t, iface, answeringUpstream(t, http.StatusForbidden, nodeError, "application/json"))()
+			for _, status := range []int{http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden} {
+				t.Run(http.StatusText(status)+" carrying a JSON-RPC error", func(t *testing.T) {
+					read := startFailedReplyRouter(t, iface, answeringUpstream(t, status, nodeError, "application/json"))()
+					require.Equal(t, status, read.status)
+					require.Empty(t, read.nodeError, "a vendor's refusal is never the node's error, whatever its body")
+				})
+			}
+			t.Run("400 carrying the node's JSON-RPC error", func(t *testing.T) {
+				read := startFailedReplyRouter(t, iface, answeringUpstream(t, http.StatusBadRequest, nodeError, "application/json"))()
 				require.Equal(t, "true", read.nodeError, "the body is the node's JSON-RPC error")
 			})
 			t.Run("200 carrying the node's JSON-RPC error", func(t *testing.T) {
@@ -78,6 +87,15 @@ func TestNodeErrorHeader_OnlyOnAJSONRPCReply_MAG5072(t *testing.T) {
 	// The rule is JSON-RPC's. REST has its own chapter's (MAG-5254 item 10): the header goes on the
 	// node's JSON error document only, so a gateway's page goes back without it
 	// (TestRESTRead_ProviderRepliesReadByTheChaptersOrder_MAG5254).
+	// The vendor's refusal is one rule on every interface: a GraphQL errors document under a 403 is
+	// forwarded without the header too.
+	t.Run("graphql 403 carrying an errors document", func(t *testing.T) {
+		graphQL := failedReplyInterfaces()[3]
+		require.Equal(t, "graphql", graphQL.name)
+		read := startFailedReplyRouter(t, graphQL, answeringUpstream(t, http.StatusForbidden, `{"errors":[{"message":"forbidden"}]}`, "application/json"))()
+		require.Equal(t, http.StatusForbidden, read.status)
+		require.Empty(t, read.nodeError, "a vendor's refusal is never the node's error, whatever its body")
+	})
 	t.Run("rest", func(t *testing.T) {
 		rest := failedReplyInterfaces()[1]
 		require.Equal(t, "rest", rest.name)

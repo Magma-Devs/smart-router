@@ -3,6 +3,7 @@ package relaycore
 import (
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 
@@ -282,6 +283,12 @@ func ClassifyAttemptError(err error, chainID string, protocolMessage chainlib.Pr
 	if errors.Is(err, routersession.ErrRedirectNotFollowed) {
 		return common.RouterErrorNodeURLRefused
 	}
+	// A JSON-RPC or Tendermint RPC 2xx that holds no reply to the request, or a batch reply that does
+	// not answer the batch sent, is filed by its sender's verdict, NODE_MALFORMED_REPLY (MAG-5248): its
+	// text names no row, so the rows read it as UNKNOWN_ERROR.
+	if verdict := common.AsRouterError(err); verdict == common.RouterErrorNodeMalformedReply {
+		return verdict
+	}
 	classified := common.ClassifyError(common.DetectConnectionError(err), common.ChainFamilyUnknown, common.TransportGRPC, 0, err.Error())
 	if status, ok := restUpstreamStatus(err, protocolMessage); ok && classified == common.RouterErrorUnknown {
 		classified = common.ClassifyError(nil, common.GetChainFamilyOrDefault(chainID), common.TransportREST, status, "")
@@ -361,6 +368,16 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 	foundError, errorMessage := false, ""
 	if !response.RelayResult.ReplyCheckedClean() {
 		foundError, errorMessage = protocolMessage.CheckResponseError(response.RelayResult.Reply.Data, response.RelayResult.StatusCode)
+	}
+	// A JSON-RPC or Tendermint RPC reply under 401, 402 or 403 is the provider refusing the router,
+	// whatever its body holds, as its sender read it (MAG-5248 item 1): a body that looks like an
+	// answer is not served.
+	// So is a reply under a 1xx or a 3xx: the node's reply, never an answer (rulebook R-A; MAG-5248
+	// round 2).
+	if apiInterface := apiInterfaceOf(protocolMessage); !foundError &&
+		(common.RESTStatusRefusesRouter(response.RelayResult.StatusCode) || routersession.RedirectOrInformational(response.RelayResult.StatusCode)) &&
+		(apiInterface == spectypes.APIInterfaceJsonRPC || apiInterface == spectypes.APIInterfaceTendermintRPC) {
+		foundError, errorMessage = true, http.StatusText(response.RelayResult.StatusCode)
 	}
 	// A not-found answer (common.RelayResult.IsNotFoundAnswer) is an answer under cross-validation and
 	// a node error otherwise, so that one more provider is asked. A JSON-RPC null for a block named
@@ -493,6 +510,13 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 				} else {
 					nodeClassified = common.ClassifyErrorIn(nil, common.ChainScopeOf(rp.chainID), transport, errorCode, err.Error())
 				}
+				// A JSON-RPC or Tendermint RPC reply is read in the chapter's order on top of the
+				// router's rows, as its sender read it (common.JSONRPCReplyVerdict, MAG-5248): 401, 402
+				// and 403 refuse the router whatever the body, and a reply no row reads is decided by
+				// its status, or under a 2xx is unknown and not counted against the provider.
+				if apiInterface := apiInterfaceOf(protocolMessage); apiInterface == spectypes.APIInterfaceJsonRPC || apiInterface == spectypes.APIInterfaceTendermintRPC {
+					nodeClassified = common.JSONRPCReplyVerdict(nodeClassified, response.RelayResult.StatusCode)
+				}
 				// A REST read's reply is read in the chapter's order on top of the router's rows, as
 				// its sender read it (common.RESTReadVerdict, MAG-5254).
 				if replyContext.RESTRead {
@@ -508,6 +532,12 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 			if verdict := common.JSONRPCBatchRateLimit(chainFamily, apiInterfaceOf(protocolMessage), response.RelayResult.StatusCode, response.RelayResult.Reply.Data); verdict != nil {
 				nodeClassified = verdict
 			}
+		}
+		// A read batch's reply its sender read element by element is filed under its worst element's
+		// verdict, the attempt's kind (common.RelayResult.BatchReading; rulebook Part I R-O, MAG-5248
+		// item 8): the steps above read only the elements' joined text.
+		if batch := response.RelayResult.BatchReading; batch != nil && batch.Worst != nil {
+			nodeClassified = batch.Worst
 		}
 		// A write's copy whose reply says the slot is already used may be this very transaction landed
 		// (PRD §5.2, MAG-5593). Read beside the row, not from it: whatever the row says, the copy is

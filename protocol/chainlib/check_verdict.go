@@ -67,13 +67,14 @@ func failedFor(reason string, err error) error {
 
 // requestFailure is the reason a check's request failed: unauthorized for an HTTP 401 or 403,
 // read from the error's type, request_failed otherwise. A JSON-RPC 401 arrives classed as
-// NODE_UNAUTHORIZED, a 403 as the client's HTTPError.
+// NODE_UNAUTHORIZED and a 403 as NODE_ACCESS_DENIED (the provider refusing the router, MAG-5248
+// item 1), or as the client's HTTPError.
 func requestFailure(err error) string {
 	var clientStatus rpcclient.HTTPError
 	var directStatus *routersession.HTTPStatusError
 	status := 0
 	switch {
-	case errors.Is(err, common.RouterErrorNodeUnauthorized):
+	case errors.Is(err, common.RouterErrorNodeUnauthorized), errors.Is(err, common.RouterErrorNodeAccessDenied):
 		return ReasonUnauthorized
 	case errors.As(err, &clientStatus):
 		status = clientStatus.StatusCode

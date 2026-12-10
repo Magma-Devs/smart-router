@@ -14,7 +14,7 @@
       "upstream": "node-a"
     },
     {
-      "error_code": "NODE_SERVER_ERROR",
+      "error_code": "NODE_UNRECOGNIZED_ERROR",
       "message": "header not found",
       "node_code": -32000,
       "outcome": "node_error",
@@ -25,7 +25,7 @@
   ],
   "chain": "ETH1",
   "error": "header not found",
-  "error_code": "NODE_SERVER_ERROR",
+  "error_code": "NODE_UNRECOGNIZED_ERROR",
   "event": "relay_end",
   "has_reply": true,
   "is_batch": false,

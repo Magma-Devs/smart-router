@@ -6,6 +6,7 @@ import (
 	"maps"
 	"math"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -815,6 +816,56 @@ func (m httpStatusMatcher) startsWithStatus(text string) bool {
 
 func HTTPStatusContains(status int) ErrorMatcher {
 	return httpStatusMatcher{status: fmt.Sprintf("%d", status)}
+}
+
+// HTTPStatusInRange matches an HTTP status from low to high, both included, where the router wrote
+// it, by HTTPStatusContains' rule: after one of httpStatusLeads at the start of the message, as a
+// whole word. It is a row for every status of a class the rows above it do not name (MAG-5248 item
+// 6: a JSON-RPC 4xx or 5xx that carries no JSON-RPC error a row reads is decided by its status).
+type httpStatusRangeMatcher struct {
+	low, high int
+}
+
+func (m httpStatusRangeMatcher) Matches(errorCode int, errorMessage string) bool {
+	return m.matchesLowered(errorCode, strings.ToLower(errorMessage))
+}
+
+func (m httpStatusRangeMatcher) matchesLowered(_ int, loweredMessage string) bool {
+	start := strings.TrimPrefix(loweredMessage, grpcNodeErrorRecordLead)
+	for _, lead := range httpStatusLeads {
+		rest, ok := strings.CutPrefix(start, lead)
+		if !ok || len(rest) < 3 || !isASCIIDigits(rest[:3]) {
+			continue
+		}
+		status, err := strconv.Atoi(rest[:3])
+		if err != nil || status < m.low || status > m.high {
+			continue
+		}
+		if len(rest) == 3 {
+			return true
+		}
+		if c := rest[3]; !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z') {
+			return true
+		}
+	}
+	return false
+}
+
+// isASCIIDigits reports whether text is made of the digits 0 to 9 only.
+func isASCIIDigits(text string) bool {
+	for i := 0; i < len(text); i++ {
+		if text[i] < '0' || text[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// HTTPStatusInRange returns a matcher for an HTTP status from low to high, both included, where the
+// router wrote the status at the start of the message (httpStatusRangeMatcher). It is the last row of
+// a status table, for every status of a class the rows above it do not name.
+func HTTPStatusInRange(low, high int) ErrorMatcher {
+	return httpStatusRangeMatcher{low: low, high: high}
 }
 
 // GRPCCodeEquals matches a gRPC status code.
