@@ -116,11 +116,15 @@ the group named `default`.
   A caller who names groups and forgets the two numbers gets an error, never an answer from
   any provider. The one exception is the next point.
 - **Where the caller's cross-validation headers are ignored, this one is ignored too:** on a
-  method in the stateful category, and on a method with `forbid-caller-cv: true`. Such a request
-  is served as if it carried no cross-validation header: any provider may answer it, and there is
-  no error. Its reply has no `router-cross-validation-status` header. A caller that relies on the
-  groups checks for that header: a reply without it was not cross-validated and was not limited
-  to the named groups.
+  method in the stateful category, on a method with `forbid-caller-cv: true`, and on a
+  subscription (`eth_subscribe` and the like), which reads no cross-validation header at all.
+  Such a request is served as if it carried no cross-validation header: any provider may answer
+  it, and there is no error. One of them is still cross-validated: a GraphQL request that bundles
+  a root under a mandated policy with a root under `forbid-caller-cv` runs the policy's
+  cross-validation over every group. A caller that relies on the groups reads
+  `router-cross-validation-all-providers` on the reply, which lists the providers asked. A reply
+  without it was not cross-validated, and a reply that lists a provider outside the named groups
+  was not limited to them.
 - **Under an operator's policy** the header narrows the policy's cross-validation as well, with
   or without the caller's two numbers. The policy's own rules then apply to the named groups:
   a policy with `min-groups: 2` and a caller naming one group is refused as

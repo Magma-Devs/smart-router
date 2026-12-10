@@ -130,9 +130,10 @@ const (
 	// changes who can be asked and nothing else: the two numbers and an operator's policy apply
 	// to the providers that remain. On a request that is not cross-validated it is refused, so a
 	// caller never takes an answer from any provider for a filtered one. The exception is where the
-	// caller's cross-validation headers are ignored altogether, a method in the stateful category and
-	// a method with forbid-caller-cv: there this header is ignored with them, and the reply carries
-	// no router-cross-validation-status (MAG-6214).
+	// caller's cross-validation headers are ignored altogether, a method in the stateful category, a
+	// method with forbid-caller-cv and a subscription: there this header is ignored with them. The
+	// caller tells by router-cross-validation-all-providers on the reply, which lists the providers
+	// asked: it is absent, or it lists a provider outside the named groups (MAG-6214).
 	CROSS_VALIDATION_HEADER_GROUPS                = "router-cross-validation-groups"
 	CROSS_VALIDATION_ALL_PROVIDERS_HEADER_NAME    = "router-cross-validation-all-providers"
 	CROSS_VALIDATION_STATUS_HEADER_NAME           = "router-cross-validation-status"
