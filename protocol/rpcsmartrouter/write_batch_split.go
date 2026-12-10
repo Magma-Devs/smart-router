@@ -37,7 +37,9 @@ import (
 // with a write's verdict, hash and outcome headers, and goes upstream as a one-element batch (Part I
 // R-O: "each as a one-element batch"; the sender wraps it and reads its node's 2xx answer out of the
 // array, asOneElementBatch). A node answers a batch with a 200 array where it may answer the request
-// alone otherwise, such as bitcoind's JSON-RPC 1.0 error under HTTP 500.
+// alone otherwise, such as bitcoind's JSON-RPC 1.0 error under HTTP 500. A write's array is read per
+// element first (oneElementWriteAnswer): an element under an id the router did not send is no answer
+// for the write.
 //
 // The two parts are sent at once, so a read is not ordered against the writes: a read placed after
 // a write in the batch can reach its node before the write reaches any. Part I R-O puts the reply
@@ -879,12 +881,14 @@ func partReplyObjects(body []byte, status int, elements, others []chainlib.Batch
 //     unknown element" (R-O). A -32600 or -32602 refuses the part ("for a batch the router parsed,
 //     -32600 is C3", R-O; Part IV's -32602 row: "C2, the caller's"), so the write is rejected, and a
 //     nonce too low may have run (Part I change log, 4 Nov), so it is unknown.
-//   - An array of two or more is never read so: "A copy's array is read per element: a well-formed
-//     element matched by id keeps its own verdict; an element missing from it, or present with an id
-//     the router did not send, is may have run for that copy" (R-O). Its part never states the write
-//     accepted for such an answer: the sender fails a 2xx one as unpaired (more elements than
-//     requests, C5). An array of one element is that element by now: the part went as a one-element
-//     batch, and its node's answer came back out of the array (answerOfOneElementBatch).
+//   - An array is never read so: "A copy's array is read per element: a well-formed element matched
+//     by id keeps its own verdict; an element missing from it, or present with an id the router did
+//     not send, is may have run for that copy" (R-O). The sender fails a 2xx array of two or more
+//     answering one write as unpaired (more elements than requests, C5), and an array of one element
+//     unless its element carries the router's id for the write, which then answers the write by id,
+//     or is Part I §1's null-id -32600 / -32700, which answers it as the write's own element
+//     (oneElementWriteAnswer). So its part never states the write accepted on an element that names
+//     no request.
 //
 // An error with no id member is read as one under id null is, as the lone write's reader reads it.
 func loneWriteAnswer(elements []chainlib.BatchElement, unnamed []byte) []byte {

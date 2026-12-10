@@ -612,7 +612,8 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	// one-element batch"), and the request reads its node's 2xx answer out of the array below, so
 	// every rule for a single request (its verdict, its hash, the cache) reads it as before. A node
 	// answers a batch with a 200 array where it answers the request alone otherwise, such as bitcoind's
-	// JSON-RPC 1.0 error under HTTP 500.
+	// JSON-RPC 1.0 error under HTTP 500. A write part's array is read per element first
+	// (oneElementWriteAnswer).
 	sent := requestData
 	oneElementBatch := false
 	if isSplitPart(ctx) {
@@ -757,6 +758,16 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 			unpaired = err
 		}
 		responseData = restored
+		if oneElementBatch && chainlib.GetStateful(chainMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS {
+			// A split batch's part of one write: the node's array is read per element (Part I R-O),
+			// so its one element answers the write only when it carries the router's id for it, or
+			// is §1's null-id -32600 / -32700 (oneElementWriteAnswer).
+			var answersWrite bool
+			if answers, answersWrite = oneElementWriteAnswer(responseData, answers); !answersWrite {
+				return nil, common.NewRouterErrorWrapping(common.RouterErrorNodeServerError,
+					fmt.Errorf("%w: a write's one-element batch answered by an element under an id the router did not send", routersession.ErrReplyIDMismatch))
+			}
+		}
 		if oneElementBatch {
 			// The node's own element: a reply under an error status stays as the node sent it, so a
 			// split batch's write keeps the element that rejects it (Part I R-O), and a reply that is

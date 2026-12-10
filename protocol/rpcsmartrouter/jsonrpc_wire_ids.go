@@ -235,7 +235,9 @@ func asOneElementBatch(body []byte) ([]byte, bool) {
 // node's own bytes. An empty array answers nothing, as an empty body does: it is a node's answer to a
 // batch of a notification alone, which asks for none (JSON-RPC 2.0: "the Server should return
 // nothing at all"), so the request reads it as the empty answer to that notification. Any other
-// reply, an array of two or more or one object, comes back as it is.
+// reply, an array of two or more or one object, comes back as it is. A write part's array is read per
+// element before it gets here (oneElementWriteAnswer), so its one element is the write's answer only
+// when it carries the router's id for the write or is Part I §1's null-id -32600 / -32700.
 //
 // reply is valid JSON: the sender fails a 2xx that is not before it gets here (sendJSONRPCRelay's
 // malformed-reply check), so the reply is read once, for its count, and not validated again.
@@ -253,6 +255,45 @@ func answerOfOneElementBatch(reply []byte) []byte {
 	default:
 		return reply
 	}
+}
+
+// oneElementWriteAnswer reads reply, a node's 2xx answer to a split batch's part of one write that went
+// as a one-element batch (asOneElementBatch), with the caller's ids back on it, as Part I R-O reads a
+// copy's array on a write part: "A copy's array is read per element: a well-formed element matched by
+// id keeps its own verdict; an element missing from it, or present with an id the router did not
+// send, is may have run for that copy". answers is how its objects paired on the router's own ids
+// (replyAnswers).
+//
+// It reports false for an array of one element that does not carry the router's id for the write:
+// under id null, with no id member, or under another id. That copy may have run, and its reply is no
+// answer for the write: the sender fails it as unpaired, so it "still counts once as C5 for scoring
+// and N" (R-O) and the write's outcome is read without it.
+//
+// The one exception is Part I §1's: "a batch element answered id: null with -32600 or -32700 matches
+// the element the router forwarded as the caller wrote it, not a valid Request object, and is C2".
+// That element is the write's own refusal: answers then names the write (0), so the split forwards the
+// node's element untouched, as R-O's put-back-together forwards a copy's array element that rejects a
+// write ("when a copy did return such an element, that node element is forwarded").
+//
+// Any other reply, an element under the router's id, one object (not an array) or an array of more
+// or fewer elements, is left as it is, with answers. reply is valid JSON: the sender fails a 2xx that
+// is not before it gets here.
+func oneElementWriteAnswer(reply []byte, answers []int) ([]int, bool) {
+	trimmed, _ := trimmedJSON(reply)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return answers, true
+	}
+	members := arrayMembers(gjson.ParseBytes(trimmed))
+	if len(members) != 1 || (len(answers) == 1 && answers[0] == 0) {
+		return answers, true
+	}
+	element := members[0]
+	if id, _, _, found := objectID(element); found && id.Type == gjson.Null && element.Get("error").IsObject() {
+		if code := element.Get("error.code"); code.Type == gjson.Number && (code.Num == -32600 || code.Num == -32700) {
+			return []int{0}, true
+		}
+	}
+	return answers, false
 }
 
 // holdsAmbiguousID reports whether parsed, a request or a batch, holds a request with an ambiguous id
