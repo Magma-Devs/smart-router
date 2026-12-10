@@ -1110,6 +1110,70 @@ func TestChainRouterWithInternalPaths(t *testing.T) {
 					},
 				},
 			},
+			// MAG-5259: a url that declares no internal-path but whose path already ends in one
+			// is that path's endpoint as it stands, a key in its query or a trailing slash after
+			// it included, as in the router's own endpoint list (expandInternalPaths). The path
+			// was asked for twice: `/gw/X/X`.
+			{
+				name:               "with_internal_paths_in_spec__a_node_url_whose_path_ends_in_a_path_is_that_paths_endpoint",
+				apiInterface:       apiInterface,
+				specApiCollections: internalPathSpec{paths: []string{"/X", "/Y"}}.collections(apiInterface),
+				nodeUrls:           []common.NodeUrl{{Url: "https://localhost:1234/gw/X"}},
+				expectedServicesToNodeUrls: map[string][]common.NodeUrl{
+					"||":                  {{Url: "https://localhost:1234/gw/X"}},
+					"||internal-path:/X|": {{Url: "https://localhost:1234/gw/X", InternalPath: "/X"}},
+					"||internal-path:/Y|": {{Url: "https://localhost:1234/gw/X/Y", InternalPath: "/Y"}},
+				},
+			},
+			{
+				name:               "with_internal_paths_in_spec__a_node_url_whose_path_ends_in_a_path_before_its_query_is_that_paths_endpoint",
+				apiInterface:       apiInterface,
+				specApiCollections: internalPathSpec{paths: []string{"/X", "/Y"}}.collections(apiInterface),
+				nodeUrls:           []common.NodeUrl{{Url: "https://localhost:1234/gw/X?apikey=KEY"}},
+				expectedServicesToNodeUrls: map[string][]common.NodeUrl{
+					"||":                  {{Url: "https://localhost:1234/gw/X?apikey=KEY"}},
+					"||internal-path:/X|": {{Url: "https://localhost:1234/gw/X?apikey=KEY", InternalPath: "/X"}},
+					"||internal-path:/Y|": {{Url: "https://localhost:1234/gw/X/Y?apikey=KEY", InternalPath: "/Y"}},
+				},
+			},
+			{
+				name:               "with_internal_paths_in_spec__a_node_url_whose_path_ends_in_a_path_before_a_trailing_slash_is_that_paths_endpoint",
+				apiInterface:       apiInterface,
+				specApiCollections: internalPathSpec{paths: []string{"/X", "/Y"}}.collections(apiInterface),
+				nodeUrls:           []common.NodeUrl{{Url: "https://localhost:1234/gw/X/"}},
+				expectedServicesToNodeUrls: map[string][]common.NodeUrl{
+					"||":                  {{Url: "https://localhost:1234/gw/X/"}},
+					"||internal-path:/X|": {{Url: "https://localhost:1234/gw/X/", InternalPath: "/X"}},
+					"||internal-path:/Y|": {{Url: "https://localhost:1234/gw/X/Y", InternalPath: "/Y"}},
+				},
+			},
+			{
+				// A query that only spells the path does not make the url that path's endpoint.
+				name:               "with_internal_paths_in_spec__a_node_url_whose_query_spells_a_path_gets_the_path_appended",
+				apiInterface:       apiInterface,
+				specApiCollections: internalPathSpec{paths: []string{"/X", "/Y"}}.collections(apiInterface),
+				nodeUrls:           []common.NodeUrl{{Url: "https://localhost:1234/gw?next=/X"}},
+				expectedServicesToNodeUrls: map[string][]common.NodeUrl{
+					"||":                  {{Url: "https://localhost:1234/gw?next=/X"}},
+					"||internal-path:/X|": {{Url: "https://localhost:1234/gw/X?next=/X", InternalPath: "/X"}},
+					"||internal-path:/Y|": {{Url: "https://localhost:1234/gw/Y?next=/X", InternalPath: "/Y"}},
+				},
+			},
+			{
+				name:               "with_internal_paths_and_ws_internal_paths_in_spec__a_ws_node_url_whose_path_ends_in_a_ws_path_is_that_paths_endpoint",
+				apiInterface:       apiInterface,
+				specApiCollections: internalPathSpec{paths: []string{"/X", "/WS"}, subscribing: []string{"/WS"}}.collections(apiInterface),
+				nodeUrls: []common.NodeUrl{
+					{Url: "https://localhost:1234"},
+					{Url: "wss://localhost:5678/gw/WS?apikey=KEY"},
+				},
+				expectedServicesToNodeUrls: map[string][]common.NodeUrl{
+					"||":                            {{Url: "https://localhost:1234"}},
+					"||internal-path:/X|":           {{Url: "https://localhost:1234/X", InternalPath: "/X"}},
+					"|websocket|":                   {{Url: "wss://localhost:5678/gw/WS?apikey=KEY"}},
+					"|websocket|internal-path:/WS|": {{Url: "wss://localhost:5678/gw/WS?apikey=KEY", InternalPath: "/WS"}},
+				},
+			},
 			{
 				name:               "with_internal_paths_in_spec__multiple_http_node_urls_configured__covering_some_internal_paths",
 				apiInterface:       apiInterface,
