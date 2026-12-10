@@ -1789,6 +1789,18 @@ func (g *GRPCDirectRPCConnection) warmDescriptorCache() {
 		}
 
 		serviceDescriptor, err := resolveServiceFrom(descriptorSource, service)
+		// The node's answer that it serves no reflection is read as askNode reads a lookup's.
+		// It is remembered as the node serving none, unless a stream of the sweep failed
+		// for a passing reason first: grpcreflect then asked v1alpha, which a v1-only node
+		// does not serve. Then the lookup fails as that failure did, and neither the node
+		// nor the service is remembered.
+		if servesNoReflection(err) {
+			if session.saysNoReflection(err) {
+				g.resolver.noteNodeServesNoReflection()
+			} else {
+				err = fmt.Errorf("%w (then: %v)", errReflectionFailedFirst, err)
+			}
+		}
 		// A failure the sweep's own budget caused is not the node's, and is not held
 		// against the service (noteLookupOutcome).
 		if !warmBudgetSpent(ctx) {
