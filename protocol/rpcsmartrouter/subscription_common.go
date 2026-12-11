@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -234,6 +235,12 @@ type subscriptionEndpoints struct {
 	// can tell, before its first selection; nil reports none.
 	refusing func(url string) bool
 
+	// heldOffForSubscriptions reports a url held off for subscriptions alone, after its node said it
+	// serves as many subscribing clients as it allows. The join question reads it (usableURLBefore),
+	// under the manager's lock, so it takes none of its own. Set by a manager that keeps such a
+	// hold-off; nil reports none.
+	heldOffForSubscriptions func(url string) bool
+
 	// The tiers are mutable: SetEndpoints swaps them (copy-on-write) whenever the live
 	// pairing changes, so a provider that was down at boot joins the tier once it recovers.
 	// Guarded by tiersLock — read them via endpointsSnapshot, never directly, or selection
@@ -302,6 +309,166 @@ func (se *subscriptionEndpoints) rankURLs(byURL map[string]*common.NodeUrl) map[
 		}
 	}
 	return ranks
+}
+
+// usableURLBefore reports whether selection's walk reaches a usable url before url: one in either
+// tier, ranked in rotation, and not held off after a 429. A new subscription would be opened
+// there, so a live subscription on url is not the one a client arriving now is placed on: the
+// client is still served by it at once, and a replacement is opened on the usable url in the
+// background (joinAtOnce, MAG-5405). The clients the subscription has stay on it: moving a live
+// subscription is separate work.
+//
+// That is the case for a url out of rotation (switched off after node errors, or head-stalled)
+// while a usable url is left: the managers look for a matching live subscription before they
+// pick a url at all, so without this the placement MAG-4161 added would almost never run on the
+// most common subscriptions, newHeads above all. It is the case too for a backup url, in rotation
+// or not, while a primary is usable: selection uses the backup tier only when no primary is in
+// rotation, so a client that arrived while the primaries were briefly out would otherwise send
+// every later client of its feed to the backup for as long as anyone held it.
+//
+// A url held off after a 429 is not usable: while a live subscription is left elsewhere, a client
+// joins it rather than send the url the attempt it asked to be spared. Nor is a url held off for
+// subscriptions alone (heldOffForSubscriptions), after its node said it serves as many subscribing
+// clients as it allows: a subscribe sent there is refused. When no usable url comes
+// before url, the client joins, wherever url ranks: with nothing usable in rotation, a live
+// subscription is the last chance, a node behind the chain or one that kept failing beats no
+// subscription at all, and a join sends nothing upstream.
+//
+// A url in neither tier comes after every url in them, whatever it ranks. It left the live
+// pairing (a failed re-verification, a pairing reset), so selection never places a new
+// subscription on it, and the session manager, which holds no endpoint for it any more, ranks it
+// in rotation.
+//
+// With no ranking wired, nothing is ever displaced.
+func (se *subscriptionEndpoints) usableURLBefore(url string) bool {
+	lendRank := se.lendRank.Load()
+	if lendRank == nil || *lendRank == nil {
+		return false
+	}
+	order := se.selectionOrder(url)
+	snapshot := se.endpointsSnapshot()
+	registry := se.holdoffs()
+	for tier, endpoints := range [][]*common.NodeUrl{snapshot.primary, snapshot.backup} {
+		if order[0] == 0 && tier >= order[1] {
+			// url is in rotation, and the walk reaches no url of its own tier or a later one first.
+			break
+		}
+		for _, ep := range endpoints {
+			if ep.Url != url && (*lendRank)(ep.Url) == inRotationRank && !registry.HeldOff(ep.Url, ep.Url) &&
+				(se.heldOffForSubscriptions == nil || !se.heldOffForSubscriptions(ep.Url)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// takesAReplacement reports whether a subscription opened in the background for a feed whose live
+// subscriptions are all displaced may go on url (replaceInBackground): a url in rotation that a
+// client arriving now would be placed on (no usable url before it), not held off, and not refusing
+// subscriptions. Never a url out of rotation: a live subscription already serves as the last
+// chance there, and a second one would only add a node's worth of load.
+func (se *subscriptionEndpoints) takesAReplacement(url string) bool {
+	if se.rankOf(url) != inRotationRank || se.usableURLBefore(url) || se.holdoffs().HeldOff(url, url) {
+		return false
+	}
+	return se.refusing == nil || !se.refusing(url)
+}
+
+// takesNewClients reports whether a live subscription on url takes a client arriving now: no
+// usable url comes before url in selection's walk (usableURLBefore).
+func (se *subscriptionEndpoints) takesNewClients(url string) bool {
+	return !se.usableURLBefore(url)
+}
+
+// joinableNow returns the live subscription a client arriving now joins, found false when none
+// takes new clients (joinAtOnce then serves the client): among the live subscriptions for its
+// params that take new clients, the one whose url selection's walk reaches first. joinable, the
+// one the manager offers by default, is listed first, so it wins a tie: the walk does not tell
+// apart two urls at the same place in it, and the joinable one is the newest.
+func joinableNow[S comparable](se *subscriptionEndpoints, joinable S, live []S, urlOf func(S) string) (S, bool) {
+	var none S
+	candidates := live
+	if joinable != none {
+		candidates = append([]S{joinable}, live...)
+	}
+	return bestBySelectionOrder(se, candidates, urlOf, se.takesNewClients)
+}
+
+// rankOf is the router's rank for url, in rotation when no ranking is wired.
+func (se *subscriptionEndpoints) rankOf(url string) int {
+	if lendRank := se.lendRank.Load(); lendRank != nil && *lendRank != nil {
+		return (*lendRank)(url)
+	}
+	return inRotationRank
+}
+
+// selectionOrder is where selectEndpoint's walk reaches url: the urls in rotation first, the
+// primaries' then the backups', then its last chance, the primaries' urls out of rotation by rank
+// then the backups', and a url in neither tier, which the walk never reaches, after all of them.
+// A lower value is reached earlier.
+func (se *subscriptionEndpoints) selectionOrder(url string) [3]int {
+	snapshot := se.endpointsSnapshot()
+	tier := -1
+	for i, endpoints := range [][]*common.NodeUrl{snapshot.primary, snapshot.backup} {
+		if slices.ContainsFunc(endpoints, func(ep *common.NodeUrl) bool { return ep.Url == url }) {
+			tier = i
+			break
+		}
+	}
+	if tier < 0 {
+		return [3]int{2, 0, 0}
+	}
+	if rank := se.rankOf(url); rank != inRotationRank {
+		return [3]int{1, tier, rank}
+	}
+	return [3]int{0, tier, 0}
+}
+
+// bestBySelectionOrder returns the subscription among subs whose url selection reaches first,
+// the earliest in subs on a tie, considering only the urls keep accepts (every url when keep is
+// nil). found is false when there is none.
+//
+// A tie is two urls at the same place in the walk: the same tier and rank. selectEndpoint gives
+// a new subscription the optimizer's pick among them, or the tier's first url, which a live
+// subscription need not be on; either serves the client as selection would.
+func bestBySelectionOrder[S any](se *subscriptionEndpoints, subs []S, urlOf func(S) string, keep func(url string) bool) (best S, found bool) {
+	var bestOrder [3]int
+	for _, sub := range subs {
+		url := urlOf(sub)
+		if keep != nil && !keep(url) {
+			continue
+		}
+		order := se.selectionOrder(url)
+		if !found || slices.Compare(order[:], bestOrder[:]) < 0 {
+			best, bestOrder, found = sub, order, true
+		}
+	}
+	return best, found
+}
+
+// removeSubscription returns subs without sub, the order of the rest kept.
+func removeSubscription[S comparable](subs []S, sub S) []S {
+	return slices.DeleteFunc(subs, func(candidate S) bool { return candidate == sub })
+}
+
+// displacedSubscriptionKeyPrefix marks the key a subscription keeps once it has been
+// displaced, or the key a subscription created while a displaced one holds the params key
+// takes instead. Such a key must be one no client can arrive with, or a client would find a
+// subscription the manager has decided it may not join.
+//
+// It cannot be a params key on either manager. The WebSocket manager's keys are
+// rpcclient.CreateHashFromParams' digest, which is fixed width, and this is longer than that;
+// the gRPC manager's are utils.ToHexString output, which holds hex digits alone, and this
+// holds bytes that are not hex digits. TestDisplacedSubscriptionKeyCannotBeAParamsKey pins
+// both halves against the managers' own hashing.
+const displacedSubscriptionKeyPrefix = "\x00displaced-subscription:"
+
+// displacedSubscriptionKey is the key for the seq-th subscription of this manager that had to
+// take one. The params key it was derived from is kept in the key so an operator reading a log
+// line can still tell which subscription it belongs to.
+func displacedSubscriptionKey(seq uint64, hashedParams string) string {
+	return displacedSubscriptionKeyPrefix + strconv.FormatUint(seq, 10) + ":" + hashedParams
 }
 
 // candidateRanks are the ranks the urls have, best first.
@@ -411,8 +578,9 @@ func (se *subscriptionEndpoints) departs(url string) func() bool {
 
 // scaleDownDepartedPools lets the pool of each URL that left both tiers close its idle
 // connections. Without it, a pool idle when its URL left would wait for a release that
-// never comes. The scale-downs run in the background: the caller holds the router's
-// lock, and a pool holds its own lock across a dial. Caller holds its manager's lock.
+// never comes. The scale-downs run in the background, so no pool's lock is taken under the
+// manager's: each takes its pool's lock, which every pick and release on the endpoint takes
+// too. Caller holds its manager's lock.
 func scaleDownDepartedPools[P interface{ maybeScaleDown() }](se *subscriptionEndpoints, pools map[string]P) {
 	byURL := se.endpointsSnapshot().byURL
 	for url, pool := range pools {
@@ -605,13 +773,13 @@ func (se *subscriptionEndpoints) selectFromTiers(ctx context.Context, primary, b
 // attempt one connection try while another endpoint is left to try (on gRPC,
 // withDialGivingUpOnFailure); the last attempt waits for the node as a restore does, so a node that
 // comes back within the connect timeout still takes the subscription. An endpoint that drops
-// packets costs the pool's dial timeout (30 s) per attempt. On WebSocket, a node that accepts the
-// connection and never answers the subscribe holds the attempt until the connection's liveness
-// check ends it: about 90 s when the node stops answering pings too, with no bound while it keeps
-// answering them. A WebSocket client's connection reads nothing else meanwhile, since the
-// subscribe runs on its read loop. ctx ends a walk mid-way only where the client's context ends
-// while the client is still subscribing: a gRPC stream's does, a WebSocket connection's ends only
-// after its read loop has returned.
+// packets costs the pool's dial timeout (30 s) per attempt. On WebSocket that timeout is the
+// attempt's one budget, for the dial and then the node's answer to the subscribe (subscribeWithin),
+// so a node that accepts the connection and never answers the subscribe costs the attempt what the
+// dial left of it, and a walk over n such nodes up to n budgets. A WebSocket client's connection
+// reads nothing else meanwhile, since the subscribe runs on its read loop. ctx ends a walk mid-way
+// only where the client's context ends while the client is still subscribing: a gRPC stream's
+// does, a WebSocket connection's ends only after its read loop has returned.
 //
 // A subscribe used to try the one endpoint only, so a single refused connect failed it while
 // a healthy primary or backup went untried, until re-verification demoted the dead endpoint
