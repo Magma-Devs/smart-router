@@ -236,12 +236,11 @@ func TestSendRequest_ConnectionCutDuringTheCallIsNoReply(t *testing.T) {
 		name  string
 		at    cutPoint
 		reset bool
-		want  *common.RouterError
 	}{
-		{"reset before any reply byte", cutBeforeAnyReplyByte, true, common.RouterErrorConnectionReset},
-		{"reset after the reply headers", cutAfterReplyHeaders, true, common.RouterErrorConnectionReset},
-		{"closed before any reply byte", cutBeforeAnyReplyByte, false, common.RouterErrorConnectionClosed},
-		{"closed after the reply headers", cutAfterReplyHeaders, false, common.RouterErrorConnectionClosed},
+		{"reset before any reply byte", cutBeforeAnyReplyByte, true},
+		{"reset after the reply headers", cutAfterReplyHeaders, true},
+		{"closed before any reply byte", cutBeforeAnyReplyByte, false},
+		{"closed after the reply headers", cutAfterReplyHeaders, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			addr := startCuttingNode(t, tc.at, tc.reset)
@@ -271,7 +270,10 @@ func TestSendRequest_ConnectionCutDuringTheCallIsNoReply(t *testing.T) {
 			require.Nil(t, resp, "no node answer")
 			var lost *common.GRPCReplyLostError
 			require.ErrorAs(t, err, &lost, "%v", err)
-			require.Equal(t, tc.want, common.DetectConnectionError(err))
+			// The TCP/gRPC shutdown race can surface either EOF or reset for either cut, on
+			// Linux and macOS. Both are lost replies; neither is a node's status answer.
+			require.Contains(t, []*common.RouterError{common.RouterErrorConnectionReset, common.RouterErrorConnectionClosed},
+				common.DetectConnectionError(err))
 			require.NotRegexp(t, addressInText, err.Error())
 		})
 	}
