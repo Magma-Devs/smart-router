@@ -7020,8 +7020,16 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 	// caller named, not reqBlock. By now a latest request has been resolved to the chain tip, and
 	// holding it to the tip would turn away every provider a block behind; latest stays with the
 	// consistency filter's lag threshold. Any other sentinel names no height to hold.
-	if namedBlock, _ := protocolMessage.RequestedBlock(); crossValidationEnabled && namedBlock > 0 {
+	//
+	// MAG-4213: the same preference serves every read that names a block, not only a cross-validated
+	// one. It is a preference, so it never fails a request (GetSessionsOptions.RequiredBlock). A
+	// caller's pin or sticky session is left alone: the caller chose the provider. A write names
+	// no block a node must already hold.
+	if namedBlock, _ := protocolMessage.RequestedBlock(); namedBlock > 0 &&
+		(crossValidationEnabled || (selectedProvider == "" && stickiness == "" && selection != relaycore.Stateful)) {
 		sessionOpts.RequiredBlock = namedBlock
+		_, averageBlockTime, _, _ := rpcss.chainParser.ChainBlockStats()
+		sessionOpts.RequiredBlockFreshFor = chainstate.StalenessWindow(averageBlockTime)
 	}
 
 	// MAG-4032: a pending-nonce read or a transaction lookup that names a write this router just

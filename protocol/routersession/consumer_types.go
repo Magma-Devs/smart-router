@@ -142,6 +142,14 @@ type ignoredProviders struct {
 	// requiredBlock is this request's GetSessionsOptions.RequiredBlock, carried here for the same
 	// reason as preferredProvider.
 	requiredBlock int64
+	// requiredBlockFreshFor is GetSessionsOptions.RequiredBlockFreshFor.
+	requiredBlockFreshFor time.Duration
+	// setAsideBelowBlock lists the providers this selection passed over for being below
+	// requiredBlock, so allowBelowBlock can let them back in.
+	setAsideBelowBlock []string
+	// belowBlockAllowed is set once a holders-first pick came back short: from then on no provider
+	// is passed over for being below requiredBlock.
+	belowBlockAllowed bool
 }
 
 // markTried adds a provider to triedByThisRequest.
