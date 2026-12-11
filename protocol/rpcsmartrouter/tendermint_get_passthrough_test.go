@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,6 +16,8 @@ import (
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/rand"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 // receivedRequest is what a Tendermint node received.
@@ -30,7 +31,7 @@ func recordingTendermintNode(t *testing.T) (url string, received func() []receiv
 	t.Helper()
 	var mu sync.Mutex
 	var requests []receivedRequest
-	node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	node := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		mu.Lock()
 		requests = append(requests, receivedRequest{method: r.Method, path: r.URL.Path, query: r.URL.RawQuery, body: string(body)})
@@ -92,7 +93,7 @@ func newCometBFTURINode(t *testing.T) *cometBFTURINode {
 		w.Header().Set("Content-Type", "text/html")
 		_, _ = fmt.Fprintf(w, `<html><body><br>Available endpoints:<br><a href="//%[1]s/status">//%[1]s/status</a></br></body></html>`, r.Host)
 	})
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		node.hits.Add(1)
 		mux.ServeHTTP(w, r)
 	}))
@@ -229,7 +230,15 @@ func TestTendermintGETReachesTheNodeAsAGET_MAG5267(t *testing.T) {
 		got := received()
 		require.Len(t, got, 1)
 		require.Equal(t, http.MethodPost, got[0].method, "a JSON-RPC POST stays a POST")
-		require.JSONEq(t, tendermint.body, got[0].body, "with the client's own body")
+		// The client's own body, under an id the router assigns (MAG-5279): only the id differs.
+		sentID := gjson.Get(got[0].body, "id")
+		require.Equal(t, gjson.Number, sentID.Type, "the router's id is a number: %s", got[0].body)
+		withoutID := func(body string) string {
+			trimmed, err := sjson.Delete(body, "id")
+			require.NoError(t, err)
+			return trimmed
+		}
+		require.JSONEq(t, withoutID(tendermint.body), withoutID(got[0].body), "with the client's own body")
 	})
 
 	// A request that names no method is answered by the router itself: a GET of the root, with or

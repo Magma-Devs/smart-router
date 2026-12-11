@@ -608,11 +608,33 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 		return nil, fmt.Errorf("connection does not support HTTP requests (protocol: %s)", d.directConnection.GetProtocol())
 	}
 
+	// A split batch's part that holds one request goes as a one-element batch (Part I R-O: "each as a
+	// one-element batch"), and the request reads its node's 2xx answer out of the array below, so
+	// every rule for a single request (its verdict, its hash, the cache) reads it as before. A node
+	// answers a batch with a 200 array where it answers the request alone otherwise, such as bitcoind's
+	// JSON-RPC 1.0 error under HTTP 500. A write part's array is read per element first
+	// (oneElementWriteAnswer).
+	sent := requestData
+	oneElementBatch := false
+	if isSplitPart(ctx) {
+		sent, oneElementBatch = asOneElementBatch(requestData)
+	}
+
+	// Each request goes upstream under an id the router assigns, and the reply gets the caller's back
+	// (restoreCallerIDs, MAG-5279 item 2). requestData is the caller's own bytes, shared with the cache
+	// key and the other attempts, so it is never written to. A chain whose node software sends no reply
+	// id (the XRP Ledger's) is not held to one (repliesCarryNoID). One object answering a batch is read
+	// by the single-write rules when the batch holds a write (holdsWrite), else as a read batch's
+	// (readBatchErrorObject).
+	wire := withWireIDs(sent)
+	wire.noReplyIDs = repliesCarryNoID(d.chainScope())
+	wire.holdsWrite = chainlib.GetStateful(chainMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS
+
 	// Build HTTP request params (same as REST path for consistency)
 	httpParams := routersession.HTTPRequestParams{
 		Method:      "POST",
 		URL:         nodeUrl.Url,
-		Body:        requestData,
+		Body:        wire.body,
 		Headers:     chainMessage.GetRPCMessage().GetHeaders(), // Preserves duplicates, empty value = delete
 		ContentType: common.JSONContentType,
 	}
@@ -629,6 +651,8 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 			}
 			httpParams.Method, httpParams.URL, httpParams.Body = http.MethodGet, fullURL, nil
 			uriGET = true
+			// A GET has no body, so no id went upstream and there is none to restore.
+			wire = nil
 		}
 	}
 
@@ -655,7 +679,19 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	}
 
 	statusCode := response.StatusCode
+	// A split batch's part pairs its reply with its requests on the router's ids, read here before the
+	// caller's go back on (notePairing): a request the caller sent under id null and a node's own null-id
+	// object read the same once they are.
+	var answers []int
+	if isSplitPart(ctx) {
+		answers = wire.replyAnswers(response.Body)
+	}
+	// A failed reply is already read by its status, so its ids are restored where they pair and left
+	// where they do not; a 2xx is checked below.
 	responseData := response.Body
+	if statusCode < 200 || statusCode >= 300 {
+		responseData, _ = wire.restoreCallerIDs(responseData, false)
+	}
 
 	// Handle HTTP error status codes. A client's Tendermint GET that the node answered with its
 	// JSON-RPC error is the exception (uriServerErrorIsNodeReply): that 5xx is the node's reply, and
@@ -666,6 +702,7 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 			utils.LogAttr("status", statusCode),
 			utils.LogAttr("latency", latency),
 		)
+		notePairing(ctx, responseData, answers)
 		httpErr := &routersession.HTTPStatusError{
 			StatusCode:  statusCode,
 			Status:      response.Status, // the upstream's own status line, for the client reply (MAG-4218)
@@ -703,8 +740,57 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 		)
 	}
 
-	// STEP 4: Check response for errors using chainMessage (with actual HTTP status)
-	hasError, errorMessage := chainMessage.CheckResponseError(responseData, statusCode)
+	// The caller's ids go back onto a 2xx in place of the router's. A reply that answers ids the router
+	// did not send, answers a request twice or not at all, or holds more replies than requests does not
+	// pair with this request: the provider is at fault (Part I §1, C5; Part IV row 30). A read's such
+	// reply is still the node's reply (markUnpairedReply): a single read is asked of another provider, a
+	// batch is not asked again (R-O), and the client gets the node's reply when no provider answers
+	// (Part IV §3.7). A write's copy so answered may have run and its reply cannot be read for the
+	// outcome, so it stays a failed attempt, never sent again.
+	var unpaired error
+	if statusCode >= 200 && statusCode < 300 {
+		restored, err := wire.restoreCallerIDs(responseData, true)
+		if err != nil {
+			utils.FormatDebug("direct RPC reply does not pair with the request ids",
+				utils.LogAttr("endpoint", endpointIdentifier),
+				utils.LogAttr("error", err.Error()),
+			)
+			if chainlib.GetStateful(chainMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS {
+				// C5, the provider's fault; NODE_MALFORMED_REPLY once ticket 5248's code is on main
+				// (markUnpairedReply).
+				return nil, common.NewRouterErrorWrapping(common.RouterErrorNodeServerError, err)
+			}
+			unpaired = err
+		}
+		responseData = restored
+		if oneElementBatch && chainlib.GetStateful(chainMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS {
+			// A split batch's part of one write: the node's array is read per element (Part I R-O),
+			// so its one element answers the write only when it carries the router's id for it. §1's
+			// null-id -32600 / -32700 is that copy refusing it, which the split reads across every
+			// copy (oneElementWriteAnswer, answeredByNullIDRefusal).
+			var answersWrite bool
+			if answers, answersWrite = oneElementWriteAnswer(responseData, answers); !answersWrite {
+				return nil, common.NewRouterErrorWrapping(common.RouterErrorNodeServerError,
+					fmt.Errorf("%w: a write's one-element batch answered by an element under an id the router did not send", routersession.ErrReplyIDMismatch))
+			}
+		}
+		if oneElementBatch {
+			// The node's own element: a reply under an error status stays as the node sent it, so a
+			// split batch's write keeps the element that rejects it (Part I R-O), and a reply that is
+			// not one array of one element comes back as it is.
+			responseData = answerOfOneElementBatch(responseData)
+		}
+	}
+	notePairing(ctx, responseData, answers)
+
+	// STEP 4: Check response for errors using chainMessage (with actual HTTP status). A request of
+	// notifications alone asks for no reply (wireRequest.onlyNotifications): a 2xx with an empty body is
+	// the node's answer to it, not a malformed reply, so it scores no node error and is not asked again.
+	hasError, errorMessage := false, ""
+	answeredNotifications := wire.onlyNotifications() && statusCode >= 200 && statusCode < 300 && len(bytes.TrimSpace(responseData)) == 0
+	if !answeredNotifications {
+		hasError, errorMessage = chainMessage.CheckResponseError(responseData, statusCode)
+	}
 	if hasError {
 		utils.FormatDebug("RPC response contains error",
 			utils.LogAttr("endpoint", endpointIdentifier),
@@ -746,7 +832,9 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 		},
 		IsNodeError: isNodeError,
 	}
-	if hasError {
+	if unpaired != nil {
+		markUnpairedReply(result, unpaired)
+	} else if hasError {
 		classifyJSONRPCNodeErrorWithSpecRows(result, d.chainScope(), specRowsRequestOf(d.chainID, apiInterfaceOfMessage(chainMessage), chainMessage), statusCode, responseData, errorMessage)
 		// CometBFT answers a client's Tendermint GET with the JSON-RPC error a POST gets inside a
 		// 200, under a 500 (uriServerErrorIsNodeReply kept it as the node's reply). Its session is
@@ -757,6 +845,8 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 		if uriGET && statusCode == http.StatusInternalServerError {
 			result.IsChainClaimedServerError = true
 		}
+	} else if answeredNotifications {
+		result.MarkEmptyReplyAnswered()
 	} else {
 		// The results manager asks the same question of the same bytes, and a block reply is
 		// megabytes: it takes this answer instead of reading the reply again (MAG-5810).
@@ -764,6 +854,21 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	}
 
 	return result, nil
+}
+
+// markUnpairedReply files a read's reply that does not pair with the ids the router sent (Part I §1,
+// C5): the provider's fault, NODE_SERVER_ERROR, whatever its elements say. The reply stays the node's,
+// to serve when no provider answers (Part IV §3.7). Only the sender holds the ids it sent, so the
+// results manager takes this verdict instead of reading the reply's bytes (common.RelayResult.UnpairedReply).
+//
+// NODE_SERVER_ERROR is the C5 code main has. Ticket 5248 registers NODE_MALFORMED_REPLY for a reply
+// whose element count or ids do not match the request, which is this reply: once both are on main,
+// this verdict, the write copy's below (ErrReplyIDMismatch) and the results manager's for an unpaired
+// reply take that code.
+func markUnpairedReply(result *common.RelayResult, mismatch error) {
+	result.IsNodeError = true
+	result.UnpairedReply = mismatch
+	result.ApplyRouterErrorClassification(common.RouterErrorNodeServerError)
 }
 
 // tendermintURIRequestURL is the URL a client's Tendermint GET goes to: the client's path under the

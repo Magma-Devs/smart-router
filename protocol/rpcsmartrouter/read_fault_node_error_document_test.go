@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -65,10 +64,11 @@ func nodeErrorDocumentReads() []nodeErrorDocumentRead {
 	}
 }
 
-// countingReplyUpstream answers every request with reply and counts the requests in hits.
+// countingReplyUpstream answers every request with reply and counts the requests in hits. Its JSON-RPC
+// replies carry the ids the router sent (newIDEchoingServer), as a node's do.
 func countingReplyUpstream(t *testing.T, reply refusalReply, hits *atomic.Int64) string {
 	t.Helper()
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	upstream := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		hits.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(reply.status)

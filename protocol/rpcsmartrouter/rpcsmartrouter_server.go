@@ -1584,6 +1584,9 @@ func (rpcss *RPCSmartRouterServer) ParseRelay(
 	ctx, span := tracing.StartInternalSpan(ctx, tracing.SpanParseRelay)
 	defer span.End()
 
+	// The request's headers as the listener handed them over, directives included: the parts of a
+	// batch that holds a write are parsed from them (SetPartParser below).
+	requestMetadata := metadata
 	// remove directive headers
 	metadata, directiveHeaders := rpcss.DirectiveHeaders(metadata)
 	extensions := rpcss.getExtensionsFromDirectiveHeaders(directiveHeaders)
@@ -1639,6 +1642,13 @@ func (rpcss *RPCSmartRouterServer) ParseRelay(
 	relayRequestData := relayprotocol.NewRelayData(ctx, connectionType, url, []byte(req), seenBlock, reqBlock, rpcss.listenEndpoint.ApiInterface, chainMessage.GetRPCMessage().GetHeaders(), chainlib.GetAddon(chainMessage), common.GetExtensionNames(chainMessage.GetExtensions()))
 	protocolMessage = chainlib.NewProtocolMessage(chainMessage, directiveHeaders, relayRequestData, dappID, consumerIp)
 	chainlib.SetExtensionsNotTaken(protocolMessage, notTaken)
+	// A batch that holds a write and a read is sent as two requests, its reads and its writes, each
+	// parsed as this one was (MAG-5279 item 3, sendWriteBatchSplit).
+	if holdsAWriteAndARead(protocolMessage) {
+		chainlib.SetPartParser(protocolMessage, func(ctx context.Context, body []byte) (chainlib.ProtocolMessage, error) {
+			return rpcss.ParseRelay(ctx, url, string(body), connectionType, dappID, consumerIp, requestMetadata)
+		})
+	}
 	return protocolMessage, nil
 }
 
@@ -2411,10 +2421,24 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 		analytics.ApiMethod = protocolMessage.GetApi().GetName()
 	}
 
+	// A batch that holds a write and a read is split by kind before any copy leaves (MAG-5279 item 3):
+	// its reads and its writes are each relayed as a request of their own, and the request writes one
+	// relay_end for both (splitRelayEnd). The add-on refusal below comes first (MAG-5953): such a batch is not split.
+	if !rpcss.refusesWriteBatchForAddOn(protocolMessage) {
+		if split, ok := rpcss.splitWriteBatch(ctx, protocolMessage); ok {
+			return rpcss.sendWriteBatchSplit(ctx, analytics, protocolMessage, split)
+		}
+	}
+
 	relaySentTime := time.Now()
 
-	rpcss.openRelays.Add(1)
-	defer rpcss.openRelays.Add(-1)
+	// A split batch's part is a relay, not a client request: the request counts itself once for both
+	// parts (sendWriteBatchSplit).
+	splitPart := isSplitPart(ctx)
+	if !splitPart {
+		rpcss.openRelays.Add(1)
+		defer rpcss.openRelays.Add(-1)
+	}
 
 	// Every return below ends the relay, so the event is written once, here, from what it returned.
 	// cause is the error the relay's processing ended with, before the unclear-write substitution.
@@ -2434,15 +2458,14 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 	}()
 
 	// A batch that holds a write and a request that needs an add-on no write in it needs is refused
-	// before anything is sent (MAG-5953): the write's reply says it was not sent, and each request's
-	// tells the client to send the write in its own request.
+	// before anything is sent (MAG-5953), as Part I R-C refuses a batch: HTTP 400, one REQUEST_REFUSED
+	// object under id null, and not_sent for each write in Router-Write-Outcome
+	// (refusedWriteBatchReply).
 	if rpcss.refusesWriteBatchForAddOn(protocolMessage) {
 		cause = errBatchHoldsAWriteAndAnAddOnRequest
-		notSent := writeVerdict{outcome: writeOutcomeNotSent}
-		reply, txHash := rpcss.writeOutcomeReply(ctx, protocolMessage, nil, notSent, cause, 0)
+		reply := refusedWriteBatchReply(ctx, protocolMessage)
 		rpcss.appendHeadersToRelayResult(ctx, reply, 0, noAttempt{}, protocolMessage, protocolMessage.GetApi().GetName(), analytics, false)
-		stampWriteOutcome(reply, writeOutcomeNotSent, txHash)
-		return reply, writeOutcomeReplyError(notSent, cause)
+		return reply, cause
 	}
 
 	// Idle mode: this is a client relay. Stamp it, and if it ends an idle period hold it (capped)
@@ -2530,9 +2553,9 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 		// any provider is asked, so its reply says the write was never sent, as the listener's other
 		// refusals of a GraphQL write do (MAG-3800; Part I R-Q, Part II Q8). The listener writes the
 		// refusal, an HTTP 400 (GraphQL's REQUEST_REFUSED; on JSON-RPC and Tendermint RPC, -32000
-		// "Selected provider is not configured"), the one router reply to a write that is not HTTP 200
-		// (MAG-5232), and passes this reply's headers on; only this function knows the request is a
-		// write.
+		// "Selected provider is not configured"), a router reply to a write that is not HTTP 200
+		// (MAG-5232; the add-on refusal of a batch, refusedWriteBatchReply, is another), and passes
+		// this reply's headers on; only this function knows the request is a write.
 		//
 		// A REST write whose router-providers-block names every provider that could serve it is refused
 		// the same way (routersession.ProvidersBlockedByCallerError, scoped to the request's route): the
@@ -2547,7 +2570,7 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 			if isGraphQLWrite(protocolMessage) {
 				ensureGraphQLWriteOutcomeHeaders(refused, protocolMessage, writeOutcomeNotSent)
 			} else {
-				ensureWriteOutcomeHeader(refused, writeOutcomeNotSent)
+				ensureWriteOutcomeHeader(refused, writeOutcomeHeaderValue(ctx, protocolMessage, writeOutcomeNotSent))
 			}
 			return refused, err
 		}
@@ -2571,7 +2594,7 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 			}
 			reply, txHash := rpcss.writeOutcomeReply(ctx, protocolMessage, nil, verdict, err, dispatched)
 			rpcss.appendHeadersToRelayResult(ctx, reply, relayProcessor.ProtocolErrors(), relayProcessor, protocolMessage, protocolMessage.GetApi().GetName(), analytics, false)
-			stampWriteOutcome(reply, verdict.outcome, txHash)
+			stampWriteOutcome(reply, writeOutcomeHeaderValue(ctx, protocolMessage, verdict.outcome), txHash)
 			return reply, writeOutcomeReplyError(verdict, err)
 		}
 		if unclear := unknownWrite(); unclear != nil {
@@ -2747,13 +2770,13 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 	// (MAG-5242): accepted beats unknown, so a copy still silent beside it changes nothing.
 	if verdict, ok := verdictOfWrite(); ok && !evmWriteAccepted {
 		if verdict.outcome == writeOutcomeRejected {
-			stampWriteOutcome(returnedResult, writeOutcomeRejected, rpcss.writeTxHash(protocolMessage, returnedResult.GetReply().GetData()))
+			stampWriteOutcome(returnedResult, writeOutcomeHeaderValue(ctx, protocolMessage, writeOutcomeRejected), rpcss.writeTxHash(protocolMessage, returnedResult.GetReply().GetData()))
 		} else {
 			if analytics != nil {
 				analytics.Success = false
 			}
 			reply, txHash := rpcss.writeOutcomeReply(ctx, protocolMessage, returnedResult, verdict, err, relayProcessor.GetUsedProviders().SessionsDispatched())
-			stampWriteOutcome(reply, verdict.outcome, txHash)
+			stampWriteOutcome(reply, writeOutcomeHeaderValue(ctx, protocolMessage, verdict.outcome), txHash)
 			return reply, writeOutcomeReplyError(verdict, err)
 		}
 	} else if unclear := unknownWrite(); unclear != nil && !grpcWriteAccepted {
@@ -2796,7 +2819,7 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 		analytics.Latency = currentLatency.Milliseconds()
 		api := protocolMessage.GetApi()
 		analytics.ComputeUnits = api.ComputeUnits
-		if rpcss.smartRouterEndpointMetrics != nil {
+		if rpcss.smartRouterEndpointMetrics != nil && !splitPart {
 			rpcss.smartRouterEndpointMetrics.RecordRouterEndToEndLatency(
 				rpcss.listenEndpoint.ChainID,
 				rpcss.listenEndpoint.ApiInterface,
@@ -6198,8 +6221,10 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 		return
 	}
 
-	// Skip if no reply data
-	if relayResult.Reply == nil {
+	// Skip if no reply data. An empty reply is a node's answer to a notification, which asks for none
+	// (common.RelayResult.MarkEmptyReplyAnswered): the cache key leaves the request's id out, so,
+	// written, it would answer the same request sent with an id with nothing.
+	if relayResult.Reply == nil || len(bytes.TrimSpace(relayResult.Reply.Data)) == 0 {
 		utils.FormatDebug("cache write skipped: no reply data",
 			utils.LogAttr("GUID", ctx),
 		)
@@ -7599,6 +7624,7 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 	relayResult.IsDataScope = result.IsDataScope
 	relayResult.IsNodeCapability = result.IsNodeCapability
 	relayResult.IsNotFoundAnswer = result.IsNotFoundAnswer
+	relayResult.UnpairedReply = result.UnpairedReply
 	relayResult.IsNodeAtFault = result.IsNodeAtFault
 	// The session release reads it: a chain's error claimed under a REST 5xx, and the node's error
 	// that answered a client's Tendermint GET under a 500, are scored by their verdict, not by their

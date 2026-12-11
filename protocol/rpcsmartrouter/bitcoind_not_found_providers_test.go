@@ -3,7 +3,6 @@ package rpcsmartrouter
 import (
 	"context"
 	"net/http"
-	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -75,7 +74,7 @@ func threeProviderRouter(t *testing.T, chainID string, optimizer routersession.P
 	providers := map[uint64]*routersession.ConsumerSessionsWithProvider{}
 	endpoints := make([]*routersession.Endpoint, 0, 3)
 	for i := range 3 {
-		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstream := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			reply := answer(hits.Add(1))
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(reply.status)

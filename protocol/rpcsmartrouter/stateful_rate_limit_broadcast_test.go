@@ -4,7 +4,6 @@ import (
 	"context"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -188,7 +187,7 @@ func newWriteServer(t *testing.T, tc writeInterfaceCase, chainParser chainlib.Ch
 	var backups map[uint64]*routersession.ConsumerSessionsWithProvider
 	for i, upstreamCfg := range append(append([]writeUpstream{}, primaryUpstreams...), backupUpstreams...) {
 		counter, reply := &hits[i], upstreamCfg
-		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstream := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.ReadAll(r.Body)
 			first := atomic.AddInt64(counter, 1) == 1
 			if reply.delay > 0 {

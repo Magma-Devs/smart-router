@@ -14,7 +14,7 @@
   "method": "eth_unsubscribe",
   "outcome": "ok",
   "request_bytes": "<bytes>",
-  "schema": 2,
+  "schema": 3,
   "selection": "subscription",
   "served_by": "node-ws",
   "stateful": false,

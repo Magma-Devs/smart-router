@@ -68,7 +68,7 @@ func fullRelayEnd() *relayEnd {
 		attempts: relayEndAttempts{{
 			upstream: "p", outcome: attemptOutcomeNodeError, errorCode: "E", message: "m",
 			nodeCode: -32000, grpcStatus: 3, writeOutcome: "rejected", nodeStatus: 503, nodeReason: "r", latency: time.Second,
-			sent: true, batch: 0, sentAfter: time.Millisecond, staleFallback: true,
+			sent: true, batch: 0, sentAfter: time.Millisecond, staleFallback: true, part: "write",
 		}},
 		crossValidation: &relayEndCrossValidation{agreementThreshold: 2, maxParticipants: 3, minGroups: 1, asked: 3, answers: 2, mostAgreeing: 1, reason: "no-agreement"},
 	}

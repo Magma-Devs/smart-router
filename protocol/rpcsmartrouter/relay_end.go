@@ -29,7 +29,7 @@ import (
 // to know about bumps relayEndSchema and the document together.
 const (
 	relayEndEvent  = "relay_end"
-	relayEndSchema = 2
+	relayEndSchema = 3
 )
 
 // What the client got.
@@ -136,6 +136,7 @@ type relayEndAttempt struct {
 	batch            int
 	sentAfter        time.Duration // from the relay's start
 	staleFallback    bool          // sent although the consistency check had passed its upstream over
+	part             string        // "read" or "write" on a split batch's attempt (splitRelayEnd); "" otherwise
 
 	// Not written: what the relay-level fields are derived from.
 	reply       *pairingtypes.RelayReply
@@ -359,6 +360,9 @@ func (a *relayEndAttempt) MarshalZerologObject(event *zerolog.Event) {
 	if a.staleFallback {
 		event.Bool("stale_fallback", true)
 	}
+	if a.part != "" {
+		event.Str("part", a.part)
+	}
 	if a.latency > 0 {
 		event.Int64("latency_ms", a.latency.Milliseconds())
 	}
@@ -381,9 +385,15 @@ type relayEndInput struct {
 // silently stop it being called.
 var _ chainlib.RelayRejectionReporter = (*RPCSmartRouterServer)(nil)
 
-// writeRelayEnd writes the relay's relay_end event. Each exit calls it once.
+// writeRelayEnd writes the relay's relay_end event. Each exit calls it once. A split batch's part
+// hands its event to the request instead (relayEndHold), which writes one for both parts.
 func (rpcss *RPCSmartRouterServer) writeRelayEnd(ctx context.Context, in relayEndInput) {
-	emitRelayEnd(rpcss.buildRelayEnd(ctx, in))
+	end := rpcss.buildRelayEnd(ctx, in)
+	if hold, _ := ctx.Value(relayEndHoldKey{}).(*relayEndHold); hold != nil {
+		hold.end, hold.processor = end, in.processor
+		return
+	}
+	emitRelayEnd(end)
 }
 
 // ReportRejectedRelay writes the relay_end of a request a listener parsed itself and could not hand

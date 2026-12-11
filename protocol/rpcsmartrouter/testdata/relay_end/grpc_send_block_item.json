@@ -26,7 +26,7 @@
   "outcome": "ok",
   "reply_bytes": 34,
   "request_bytes": 22,
-  "schema": 2,
+  "schema": 3,
   "selection": "stateful",
   "served_by": "grpc-node",
   "stateful": true,

@@ -1,6 +1,7 @@
 package common
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/url"
@@ -40,11 +41,20 @@ const (
 	// have run (a 429 among them), "rejected" when every copy was refused by status (401, 402,
 	// 403), and "not_sent" when no byte of it left the router. A node's own JSON-RPC answer that is
 	// forwarded carries none, until the chain's write rows ship. Absent on a read and on a REST
-	// write (MAG-5256).
+	// write (MAG-5256). On a batch, one the router splits (a write and a read), a batch of writes
+	// alone, and the router's refusal of a batch that holds a write (MAG-5279), it is one value per
+	// request in the batch's order, notifications included, "-" for a read, comma-separated, the first
+	// 100 and then "see-log" (Part I §2 and R-O): "-, accepted" for [read, write], "unknown, unknown"
+	// for two writes that may have run.
 	WRITE_OUTCOME_HEADER_NAME = "Router-Write-Outcome"
 	// TX_HASH_HEADER_NAME carries the transaction's hash beside Router-Write-Outcome, when the router
 	// can compute it from the request with the chain's formula: EVM's keccak-256 of the raw
-	// transaction, Solana's first signature (MAG-5232), Sui's digest (MAG-5122).
+	// transaction, Solana's first signature (MAG-5232), Sui's digest (MAG-5122). On a split batch it is
+	// a list as Router-Write-Outcome's is: for each write the hash its part stated, or the hash the
+	// router's element for it carries, computed from the write alone; "-" for a read, for a write
+	// forwarded with its node's element and no hash, and for a write whose chain has no formula; absent
+	// when no write has one. A batch of writes alone that is not split carries none: the router
+	// computes no hash for a batch.
 	TX_HASH_HEADER_NAME = "Router-Tx-Hash"
 	// ROUTER_ERROR_HEADER_NAME carries, in the trailers of a reply the gRPC listener writes itself to a
 	// call, the router error's name: one of chainlib.RouterReplyCodes, the names JSON-RPC publishes in
@@ -812,6 +822,13 @@ type RelayResult struct {
 	// may have run, is never refused, and the write is not sent again. Set on a write's copies only;
 	// a read keeps its verdict and never reads it.
 	IsSlotAlreadyUsed bool
+	// UnpairedReply is why the sender found that this JSON-RPC read's reply does not pair with the
+	// request ids the router sent (MAG-5279): an id the router did not send, a request answered twice
+	// or not at all, more replies than requests. Part I §1 makes that C5, the provider's fault, whatever
+	// the reply's elements say, and only the sender holds the ids it sent, so the results manager files
+	// it under NODE_SERVER_ERROR without reading the bytes. The reply is still the node's, served when
+	// no provider answers (Part IV §3.7). Nil on every other reply.
+	UnpairedReply error
 	// ErrorRecords are the reply's errors as the rows see them (ErrorRecord, PRD §3.1; MAG-5595),
 	// one per batch element or GraphQL error, built by the reader that classified the reply from the
 	// same body and status. Nil on an answer and on a result no reader built one for. The flags
@@ -851,6 +868,9 @@ type CleanReplyCheck struct {
 	first      *byte
 	length     int
 	statusCode int
+	// emptyAnswer records an empty reply its sender took as the node's answer to a request that asks
+	// for none (MarkEmptyReplyAnswered).
+	emptyAnswer bool
 }
 
 // MarkReplyCheckedClean records that the request's CheckResponseError read this result's reply
@@ -862,9 +882,24 @@ func (rr *RelayResult) MarkReplyCheckedClean() {
 	rr.ReplyCheck = CleanReplyCheck{first: &rr.Reply.Data[0], length: len(rr.Reply.Data), statusCode: rr.StatusCode}
 }
 
+// MarkEmptyReplyAnswered records that this result's reply, empty or white space, is the node's answer to a request
+// that asks for none: a JSON-RPC notification, or a batch of them ("The Server MUST NOT reply to a
+// Notification"). Only the request's sender knows the request held no id, and CheckResponseError
+// reads an empty reply as malformed, so the results manager takes this record instead of reading the
+// reply. A reply that is not empty is not recorded.
+func (rr *RelayResult) MarkEmptyReplyAnswered() {
+	if rr == nil || rr.Reply == nil || len(bytes.TrimSpace(rr.Reply.Data)) != 0 {
+		return
+	}
+	rr.ReplyCheck = CleanReplyCheck{statusCode: rr.StatusCode, emptyAnswer: true}
+}
+
 // ReplyCheckedClean reports whether the reply and status code this result holds now are the ones
-// MarkReplyCheckedClean recorded.
+// MarkReplyCheckedClean or MarkEmptyReplyAnswered recorded.
 func (rr *RelayResult) ReplyCheckedClean() bool {
+	if rr != nil && rr.ReplyCheck.emptyAnswer {
+		return rr.Reply != nil && len(bytes.TrimSpace(rr.Reply.Data)) == 0 && rr.StatusCode == rr.ReplyCheck.statusCode
+	}
 	if rr == nil || rr.ReplyCheck.first == nil || rr.Reply == nil || len(rr.Reply.Data) == 0 {
 		return false
 	}

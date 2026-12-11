@@ -270,7 +270,7 @@ func relayEndProvider(t *testing.T, node relayEndNode) (*routersession.ConsumerS
 		url = refused.URL
 		refused.Close()
 	} else {
-		upstream := httptest.NewServer(node.handler)
+		upstream := newIDEchoingServer(node.handler)
 		t.Cleanup(upstream.Close)
 		// Runs first: a write's attempt outlives its request, and Close waits for its handler.
 		t.Cleanup(upstream.CloseClientConnections)

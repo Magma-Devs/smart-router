@@ -8,11 +8,14 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 
@@ -71,11 +74,43 @@ var batchInterfaces = []batchInterface{
 	},
 }
 
+// evmRawTxHash0 is evmRawTx's hash, as the router computes it (evmRawTxHash).
+var evmRawTxHash0 = hexutil.Encode(crypto.Keccak256(evmSignedTransaction(hexutil.MustDecode(evmRawTx))))
+
+// writeHash is the hash the router computes for b's write: evmRawTx's on JSON-RPC, none on Tendermint
+// RPC, whose broadcast_tx_sync has no formula. A split batch's write part of several writes gets each
+// write's hash computed from the write alone (writeBatchSplit.writeHashes).
+func (b batchInterface) writeHash() string {
+	if b.apiInterface == spectypes.APIInterfaceJsonRPC {
+		return evmRawTxHash0
+	}
+	return ""
+}
+
 // batchRequest is one request of a batch these tests send: a write or a read, and its id, a JSON
 // value, or "" for none (a notification).
 type batchRequest struct {
 	write bool
 	id    string
+}
+
+// batchOutcomeList is the Router-Write-Outcome a batch of requests carries when every write's verdict
+// is outcome: one value per request in the batch's order, notifications included, "-" for a read, the
+// first 100 and then see-log (Part I §2, R-O).
+func batchOutcomeList(requests []batchRequest, outcome string) string {
+	values := make([]string, 0, len(requests))
+	for i, request := range requests {
+		if i == maxWriteOutcomeValues {
+			values = append(values, "see-log")
+			break
+		}
+		if request.write {
+			values = append(values, outcome)
+		} else {
+			values = append(values, "-")
+		}
+	}
+	return strings.Join(values, ", ")
 }
 
 // body is the batch of requests on b, in their order.
@@ -120,6 +155,13 @@ func requireReadObject(t *testing.T, object json.RawMessage, id string, code cha
 // Router-Guid carries.
 func requireFullWriteObject(t *testing.T, object json.RawMessage, id string, code chainlib.RouterReplyCode, message, outcome, guid string) {
 	t.Helper()
+	requireFullWriteObjectWithHash(t, object, id, code, message, outcome, guid, "")
+}
+
+// requireFullWriteObjectWithHash is requireFullWriteObject for a write whose hash the router computed,
+// txHash, in data too; "" for none.
+func requireFullWriteObjectWithHash(t *testing.T, object json.RawMessage, id string, code chainlib.RouterReplyCode, message, outcome, guid, txHash string) {
+	t.Helper()
 	require.NotEmpty(t, guid)
 	var reply routerWriteReply
 	require.NoError(t, json.Unmarshal(object, &reply), string(object))
@@ -127,14 +169,17 @@ func requireFullWriteObject(t *testing.T, object json.RawMessage, id string, cod
 	require.JSONEq(t, id, string(reply.ID), "the write's own id")
 	require.Equal(t, code.Code, reply.Error.Code, string(object))
 	require.Equal(t, message, reply.Error.Message)
-	require.Equal(t, map[string]string{"router_error": code.Name, "write_outcome": outcome, "guid": guid}, reply.Error.Data,
-		"a write's object is the full outcome reply")
+	data := map[string]string{"router_error": code.Name, "write_outcome": outcome, "guid": guid}
+	if txHash != "" {
+		data["tx_hash"] = txHash
+	}
+	require.Equal(t, data, reply.Error.Data, "a write's object is the full outcome reply")
 }
 
 // requireBatchReply asserts the router's own reply to a batch that holds a write: one object for each
 // request with an id, under its id and in the batch's order, each write's object full and each
 // read's compact.
-func requireBatchReply(t *testing.T, read failedReplyClientRead, requests []batchRequest, write chainlib.RouterReplyCode, writeMessage, outcome string, readCode chainlib.RouterReplyCode, readMessage string) {
+func requireBatchReply(t *testing.T, read failedReplyClientRead, requests []batchRequest, write chainlib.RouterReplyCode, writeMessage, outcome, txHash string, readCode chainlib.RouterReplyCode, readMessage string) {
 	t.Helper()
 	objects := batchReplyObjects(t, read)
 	answered := 0
@@ -144,9 +189,30 @@ func requireBatchReply(t *testing.T, read failedReplyClientRead, requests []batc
 		}
 		require.Greater(t, len(objects), answered, "request %s has no object: %.400s", request.id, read.body)
 		if request.write {
-			requireFullWriteObject(t, objects[answered], request.id, write, writeMessage, outcome, read.guid)
+			requireFullWriteObjectWithHash(t, objects[answered], request.id, write, writeMessage, outcome, read.guid, txHash)
 		} else {
 			requireCompactReadObject(t, objects[answered], request.id, readCode, readMessage)
+		}
+		answered++
+	}
+	require.Len(t, objects, answered, "one object for each request with an id, and none for a notification")
+}
+
+// requireBatchReplyReadsAnswered is requireBatchReply for a split batch whose reads were answered:
+// each read's object is answer(id), the node's answer under the read's own id.
+func requireBatchReplyReadsAnswered(t *testing.T, read failedReplyClientRead, requests []batchRequest, write chainlib.RouterReplyCode, writeMessage, outcome, txHash string, answer func(id string) string) {
+	t.Helper()
+	objects := batchReplyObjects(t, read)
+	answered := 0
+	for _, request := range requests {
+		if request.id == "" {
+			continue
+		}
+		require.Greater(t, len(objects), answered, "request %s has no object: %.400s", request.id, read.body)
+		if request.write {
+			requireFullWriteObjectWithHash(t, objects[answered], request.id, write, writeMessage, outcome, read.guid, txHash)
+		} else {
+			require.JSONEq(t, answer(request.id), string(objects[answered]))
 		}
 		answered++
 	}
@@ -203,9 +269,11 @@ func TestWriteBatchReply_EveryWriteGetsItsFullReplyAndEveryReadACompactOne(t *te
 				read := startFailedReplyRouter(t, iface, countingUpstream(t, &hits))()
 				require.Zero(t, hits.Load(), "the batch is refused before any provider is asked")
 				require.Equal(t, http.StatusOK, read.status, read.body)
-				require.Equal(t, writeOutcomeNotSent, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+				require.Equal(t, batchOutcomeList(requests.batch, writeOutcomeNotSent), read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+				// Each write carries its hash, computed from the write alone (R-O: every router element
+				// carries tx_hash).
 				requireBatchReply(t, read, requests.batch,
-					chainlib.RouterReplyProviderUnavailable, "The selected provider cannot be asked - this transaction was not sent.", writeOutcomeNotSent,
+					chainlib.RouterReplyProviderUnavailable, "The selected provider cannot be asked - this transaction was not sent.", writeOutcomeNotSent, b.writeHash(),
 					chainlib.RouterReplyProviderUnavailable, "The selected provider cannot be asked.")
 			})
 			t.Run(b.name+": "+requests.name+": every provider answered 429", func(t *testing.T) {
@@ -214,10 +282,15 @@ func TestWriteBatchReply_EveryWriteGetsItsFullReplyAndEveryReadACompactOne(t *te
 					answeringUpstream(t, http.StatusTooManyRequests, throttle, "application/json"),
 					answeringUpstream(t, http.StatusTooManyRequests, throttle, "application/json"))()
 				require.Equal(t, http.StatusOK, read.status, read.body)
-				require.Equal(t, writeOutcomeUnknown, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
-				requireBatchReply(t, read, requests.batch,
-					chainlib.RouterReplyOutcomeUnknown, unknownWriteMessage(""), writeOutcomeUnknown,
-					chainlib.RouterReplyNoProviderAnswer, "No provider answered this request.")
+				require.Equal(t, batchOutcomeList(requests.batch, writeOutcomeUnknown), read.header.Get(common.WRITE_OUTCOME_HEADER_NAME),
+					"one value per request in the batch's order, - for a read (Part I §2, R-O)")
+				// The batch is split (MAG-5279): its reads go as a read batch, and each gets the node's
+				// own answer to it under its own id.
+				requireBatchReplyReadsAnswered(t, read, requests.batch,
+					chainlib.RouterReplyOutcomeUnknown, unknownWriteMessage(b.writeHash()), writeOutcomeUnknown, b.writeHash(),
+					func(id string) string {
+						return `{"jsonrpc":"2.0","id":` + id + `,"error":{"code":-32005,"message":"rate limited"}}`
+					})
 			})
 		}
 	}
@@ -233,26 +306,29 @@ func TestWriteBatchReply_ABatchWithNoIDGetsNoBody(t *testing.T) {
 	for _, b := range batchInterfaces {
 		t.Run(b.name, func(t *testing.T) {
 			var hits atomic.Int64
-			body := b.body([]batchRequest{{}, {write: true}, {}, {write: true}})
+			requests := []batchRequest{{}, {write: true}, {}, {write: true}}
+			body := b.body(requests)
 			read := startFailedReplyRouter(t, pinnedAndBlocked(writeIface(b.name+" batch", b.chainID, b.apiInterface, http.MethodPost, "/", body)), countingUpstream(t, &hits))()
 			require.Zero(t, hits.Load())
 			require.Equal(t, http.StatusOK, read.status, read.body)
-			require.Equal(t, writeOutcomeNotSent, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+			require.Equal(t, batchOutcomeList(requests, writeOutcomeNotSent), read.header.Get(common.WRITE_OUTCOME_HEADER_NAME),
+				"one value per request, notifications included (Part I R-O)")
 			require.Empty(t, read.body, "a batch with no request that has an id gets no body")
 		})
 	}
 }
 
 // The body alone triggers the add-on refusal: a batch that holds a write and a request that needs an
-// add-on no write in it needs is refused before any provider is asked, and every request with an id
-// is answered under its id: the write with its full not-sent reply, each read, the ones that need the
-// add-on and the ones that do not, with a compact refusal that tells the client to send the write in
-// its own request.
-func TestWriteBatchReply_TheAddOnRefusalAnswersEveryRequestUnderItsID(t *testing.T) {
+// add-on no write in it needs is refused before any provider is asked. The refusal is Part I R-C's
+// for a refused batch (Avi's ruling of 12-09 on ticket 5953): HTTP 400, one REQUEST_REFUSED object
+// under id null with write_outcome not_sent, and Router-Write-Outcome with one value per request of
+// the batch, the notification included: not_sent for the write, - for each read.
+func TestWriteBatchReply_TheAddOnRefusalIsOneObjectUnderIDNull(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}
 	shortWriteBudget(t)
+	relayEnds := captureRelayEnds(t)
 	const traceGet = `"method":"trace_get","params":["0x5f2bb6b8d2d4fb3e2f69c2b6b0f4f5f2bb6b8d2d4fb3e2f69c2b6b0f4f5f2bb6",["0x0"]]}`
 	body := `[` +
 		`{"jsonrpc":"2.0","id":1,` + traceGet + `,` +
@@ -266,18 +342,12 @@ func TestWriteBatchReply_TheAddOnRefusalAnswersEveryRequestUnderItsID(t *testing
 	read := startFailedReplyRouter(t, iface, countingUpstream(t, &hits), countingUpstream(t, &hits))()
 	time.Sleep(100 * time.Millisecond)
 	require.Zero(t, hits.Load(), "nothing is sent")
-	require.Equal(t, http.StatusOK, read.status, read.body)
-	require.Equal(t, writeOutcomeNotSent, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
-	const readRefusal = "This batch holds a write and a request that needs an add-on: send the write in its own request."
-	objects := batchReplyObjects(t, read)
-	require.Len(t, objects, 5, "every request with an id, and not the notification: %s", read.body)
-	requireCompactReadObject(t, objects[0], `1`, chainlib.RouterReplyRequestRefused, readRefusal)
-	requireCompactReadObject(t, objects[1], `2`, chainlib.RouterReplyRequestRefused, readRefusal)
-	requireFullWriteObject(t, objects[2], `"w"`, chainlib.RouterReplyRequestRefused,
-		"This batch holds a write and a request that needs an add-on: send the transaction in its own request - this transaction was not sent.",
-		writeOutcomeNotSent, read.guid)
-	requireCompactReadObject(t, objects[3], `"t"`, chainlib.RouterReplyRequestRefused, readRefusal)
-	requireCompactReadObject(t, objects[4], `"b"`, chainlib.RouterReplyRequestRefused, readRefusal)
+	requireRefusedWriteBatch(t, read, "-, -, not_sent, -, -, -")
+	guid, err := strconv.ParseUint(read.guid, 10, 64)
+	require.NoError(t, err)
+	event := relayEndOfGUID(t, relayEnds, guid)
+	require.EqualValues(t, http.StatusBadRequest, event["status"], "relay_end records the status the client got")
+	require.Equal(t, relayOutcomeRejectedBeforeDispatch, event["outcome"])
 }
 
 // A regression pin, which main passes too: through the router's real boot, a batch that holds a write
@@ -315,12 +385,14 @@ func TestWriteBatchReply_APinToANameTheRouterDoesNotHaveIsTheListenersRefusal(t 
 		var reply routerWriteReply
 		require.NoError(t, json.Unmarshal(body, &reply), "one error object, not a batch reply: %s", body)
 		require.Equal(t, routersession.SelectedProviderNotConfiguredError.Error(), reply.Error.Message)
-		require.Equal(t, writeOutcomeNotSent, response.Header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+		require.Equal(t, writeOutcomeNotSent+", -", response.Header.Get(common.WRITE_OUTCOME_HEADER_NAME),
+			"not_sent for each write, - for the read (Part I R-C, the refused batch that holds a write)")
+		require.Equal(t, "eth_sendRawTransaction&eth_chainId", response.Header.Get(common.USER_REQUEST_TYPE), "the client's whole batch")
 	})
 	t.Run("a name the router has", func(t *testing.T) {
 		response, body := send(t, "wrong-chain-1")
 		require.Equal(t, http.StatusOK, response.StatusCode, "%s", body)
-		require.Equal(t, writeOutcomeNotSent, response.Header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+		require.Equal(t, writeOutcomeNotSent+", -", response.Header.Get(common.WRITE_OUTCOME_HEADER_NAME))
 		var replies []routerWriteReply
 		require.NoError(t, json.Unmarshal(body, &replies), "a batch reply: %s", body)
 		require.Len(t, replies, 2)
@@ -364,6 +436,11 @@ func TestWriteBatchReply_NoRequestOfTheBatchIsParsedAgain(t *testing.T) {
 			counting.parses.Store(0)
 
 			require.Equal(t, c.refused, rpcss.refusesWriteBatchForAddOn(protocolMessage))
+			if c.refused {
+				refusal := refusedWriteBatchReply(utils.WithUniqueIdentifier(context.Background(), 7), protocolMessage)
+				require.Zero(t, counting.parses.Load(), "the refusal parsed a request of the batch again")
+				require.Equal(t, "-, not_sent, -", writeOutcomeHeader(t, refusal))
+			}
 			reply, _ := rpcss.writeOutcomeReply(utils.WithUniqueIdentifier(context.Background(), 7), protocolMessage, nil, writeVerdict{outcome: writeOutcomeNotSent}, nil, 0)
 			require.Zero(t, counting.parses.Load(), "a request of the batch was parsed again")
 
@@ -385,20 +462,21 @@ func TestWriteBatchReply_NoRequestOfTheBatchIsParsedAgain(t *testing.T) {
 
 // A WebSocket frame has no headers, so on a WebSocket each read's object in the router's reply to a
 // batch that holds a write carries the frame's guid beside router_error: the guid each write's object
-// carries. Here every provider answers 429.
+// carries. Here every provider answers 503 with no body.
 func TestWriteBatchReply_OnAWebSocketEachReadCarriesTheGUID(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}
 	shortWriteBudget(t)
-	const throttle = `{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"rate limited"}}`
 	requests := []batchRequest{{id: `1`}, {write: true, id: `"w1"`}, {}, {write: true, id: `"w2"`}, {id: `"r"`}}
 	for _, b := range batchInterfaces {
 		t.Run(b.name, func(t *testing.T) {
 			iface := writeIface(b.name+" batch", b.chainID, b.apiInterface, http.MethodPost, "/", b.body(requests))
+			// No upstream answers in JSON-RPC, so the reads, which go as a read batch of their own
+			// (MAG-5279), get the router's compact object, and the writes may have run.
 			_, address, _ := startFailedReplyListener(t, iface,
-				answeringUpstream(t, http.StatusTooManyRequests, throttle, "application/json"),
-				answeringUpstream(t, http.StatusTooManyRequests, throttle, "application/json"))
+				answeringUpstream(t, http.StatusServiceUnavailable, "", ""),
+				answeringUpstream(t, http.StatusServiceUnavailable, "", ""))
 			client, _, err := websocket.DefaultDialer.Dial("ws://"+address+"/ws", nil)
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = client.Close() })
@@ -414,8 +492,8 @@ func TestWriteBatchReply_OnAWebSocketEachReadCarriesTheGUID(t *testing.T) {
 			require.NoError(t, json.Unmarshal(objects[1], &write))
 			guid := write.Error.Data["guid"]
 			require.NotEmpty(t, guid, "a write's object carries the frame's guid")
-			requireFullWriteObject(t, objects[1], `"w1"`, chainlib.RouterReplyOutcomeUnknown, unknownWriteMessage(""), writeOutcomeUnknown, guid)
-			requireFullWriteObject(t, objects[2], `"w2"`, chainlib.RouterReplyOutcomeUnknown, unknownWriteMessage(""), writeOutcomeUnknown, guid)
+			requireFullWriteObjectWithHash(t, objects[1], `"w1"`, chainlib.RouterReplyOutcomeUnknown, unknownWriteMessage(b.writeHash()), writeOutcomeUnknown, guid, b.writeHash())
+			requireFullWriteObjectWithHash(t, objects[2], `"w2"`, chainlib.RouterReplyOutcomeUnknown, unknownWriteMessage(b.writeHash()), writeOutcomeUnknown, guid, b.writeHash())
 			readData := map[string]string{"router_error": chainlib.RouterReplyNoProviderAnswer.Name, "guid": guid}
 			requireReadObject(t, objects[0], `1`, chainlib.RouterReplyNoProviderAnswer, "No provider answered this request.", readData)
 			requireReadObject(t, objects[3], `"r"`, chainlib.RouterReplyNoProviderAnswer, "No provider answered this request.", readData)

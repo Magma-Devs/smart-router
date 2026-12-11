@@ -146,6 +146,11 @@ type writeVerdict struct {
 // that is not JSON-RPC.
 var errUnclearWriteErrorAnswer = &unclearWriteError{reason: "a node answered with an error that does not prove the transaction was refused"}
 
+// errUnclearWriteNoElement: a split batch's write part was answered, and the node's reply holds no
+// element for this write (Part I R-O: "an element missing from it, or present with an id the router
+// did not send, is may have run for that copy"), or one object that does not prove it was refused.
+var errUnclearWriteNoElement = &unclearWriteError{reason: "the node's reply to the batch's writes holds no element that settles this write"}
+
 // copyEvidence is what one copy's failure proves about the write.
 type copyEvidence int
 
@@ -346,11 +351,30 @@ func readJSONRPCAnswer(status int, body []byte, scope common.ChainScope, slotAlr
 	if slotAlreadyUsed {
 		return slotUsedUnderStatus
 	}
-	verdict, _ := classifyDirectRPCErrorIn(&routersession.HTTPStatusError{StatusCode: status, Body: body}, scope, common.TransportJsonRPC)
-	if forwardsWriteAnswer(verdict) {
+	if flaggedWriteAnswer(status, body, scope) {
 		return nodesVerdictUnderStatus
 	}
 	return notTheNodesAnswer
+}
+
+// flaggedWriteAnswer reports whether body, a write copy's JSON-RPC reply under status, is a verdict the
+// registry flags as the node's own answer on the write (forwardsWriteAnswer): the caller's mistake
+// (-32600, -32602), the node's word on a method, or the chain's own verdict (a nonce too low,
+// "insufficient funds"). A gateway's internal error, a timeout, a throttle, EIP-1474's generic -32001
+// and -32002, a transaction already known and what the registry cannot read are not flagged: that copy
+// may have run.
+func flaggedWriteAnswer(status int, body []byte, scope common.ChainScope) bool {
+	verdict, _ := classifyDirectRPCErrorIn(&routersession.HTTPStatusError{StatusCode: status, Body: body}, scope, common.TransportJsonRPC)
+	return forwardsWriteAnswer(verdict)
+}
+
+// slotUsedAnswer reports whether body, a write copy's reply on a chain chainID listener of apiInterface,
+// says the transaction's slot is already used, read as the results manager reads a write's reply
+// (common.IsSlotAlreadyUsed, which sets common.RelayResult.IsSlotAlreadyUsed): a nonce too low,
+// tefPAST_SEQ, an account sequence mismatch, inputs already spent. Such an answer may be this very
+// transaction landed, so it is never a refusal (MAG-5593; Part I change log, 4 Nov).
+func slotUsedAnswer(chainID, apiInterface string, body []byte) bool {
+	return common.IsSlotAlreadyUsed(common.GetChainFamilyOrDefault(chainID), apiInterface, common.ExtractJSONRPCErrorCode(body), string(body))
 }
 
 // forwardsWriteAnswer reports whether verdict, the registry's reading of a write copy's JSON-RPC
@@ -623,9 +647,6 @@ func unknownWriteMessage(txHash string) string {
 // error the relay ended with. One plain sentence, naming no provider and no transport. The code is
 // chainlib.NotServedRouterReplyCode's, the reading the gRPC listener's own reply takes too.
 func notSentWriteReply(cause error, dispatched int) (chainlib.RouterReplyCode, string) {
-	if errors.Is(cause, errBatchHoldsAWriteAndAnAddOnRequest) {
-		return chainlib.RouterReplyRequestRefused, "This batch holds a write and a request that needs an add-on: send the transaction in its own request - this transaction was not sent."
-	}
 	switch code := chainlib.NotServedRouterReplyCode(cause, dispatched == 0); code {
 	case chainlib.RouterReplyProviderUnavailable:
 		return code, providerUnavailableNotSentMessage
@@ -649,8 +670,7 @@ var errBatchHoldsAWriteAndAnAddOnRequest = errors.New("a batch that holds a writ
 
 // refusesWriteBatchForAddOn reports whether protocolMessage is a JSON-RPC or Tendermint RPC batch that
 // holds a write and takes an add-on, one a request in it needs, that no write in it needs. Such a
-// batch is refused before anything is sent (MAG-5953): the write gets the router's not-sent reply,
-// and each request in it a refusal that tells the client to send the write in its own request.
+// batch is refused before anything is sent (MAG-5953), with refusedWriteBatchReply.
 //
 // Each request is read as the parser recorded it when it parsed the batch (BatchElements): no
 // request is parsed again.
@@ -672,6 +692,91 @@ func (rpcss *RPCSmartRouterServer) refusesWriteBatchForAddOn(protocolMessage cha
 		}
 	}
 	return true
+}
+
+// refusedWriteBatchSentence is the one sentence of refusedWriteBatchReply.
+const refusedWriteBatchSentence = "This batch holds a write and a request that needs an add-on, so nothing in it was sent: send the write in its own request."
+
+// refusedWriteBatchReply is the router's refusal of a batch refusesWriteBatchForAddOn refuses, in the
+// shape Part I R-C gives a refused batch (Avi's ruling of 12-09 on ticket 5953, which supersedes the
+// shape of 12-01: HTTP 200, an object per request). R-C: "REQUEST_REFUSED stays 400", and "A refused
+// batch gets one JSON-RPC error object (not an array), id: null, with data.write_outcome: not_sent
+// when it holds a write; Lava-Write-Outcome then carries one value per element, not_sent for each write
+// element". So: HTTP 400, one object under id null, REQUEST_REFUSED with write_outcome not_sent and the
+// request's guid in error.data, and Router-Write-Outcome with one value per request of the batch
+// (writeOutcomeList). The batch is read from its parse (BatchElements): no request is parsed again.
+func refusedWriteBatchReply(ctx context.Context, protocolMessage chainlib.ProtocolMessage) *common.RelayResult {
+	data := map[string]string{
+		"router_error":  chainlib.RouterReplyRequestRefused.Name,
+		"write_outcome": writeOutcomeNotSent,
+	}
+	if guid := requestGUID(ctx); guid != "" {
+		data["guid"] = guid
+	}
+	body, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      nil,
+		"error":   map[string]any{"code": chainlib.RouterReplyRequestRefused.Code, "message": refusedWriteBatchSentence, "data": data},
+	})
+	if err != nil {
+		body = []byte(`{"jsonrpc":"2.0","id":null,"error":{"code":-32094,"message":"Failed to marshal error response"}}`)
+	}
+	elements, _ := chainlib.BatchElements(protocolMessage)
+	reply := &common.RelayResult{
+		StatusCode: http.StatusBadRequest,
+		Finalized:  true,
+		ClientFacing: &common.ClientFacingError{
+			UpstreamStatus:      http.StatusBadRequest,
+			UpstreamBody:        body,
+			UpstreamContentType: common.JSONContentType,
+		},
+		Reply: &pairingtypes.RelayReply{},
+	}
+	ensureWriteOutcomeHeader(reply, writeOutcomeList(elements, writeOutcomeNotSent))
+	return reply
+}
+
+// maxWriteOutcomeValues is how many values a per-request Router-Write-Outcome carries: Part I R-O,
+// "Each list holds at most 100 values; a longer batch carries the first 100 and then see-log".
+const maxWriteOutcomeValues = 100
+
+// writeOutcomeList is Router-Write-Outcome for a batch, one value per request in the batch's order,
+// notifications included (Part I R-O): writeOutcome for a write and "-" for a read, comma-separated.
+func writeOutcomeList(elements []chainlib.BatchElement, writeOutcome string) string {
+	values := make([]string, len(elements))
+	for i, element := range elements {
+		if element.Write {
+			values[i] = writeOutcome
+		} else {
+			values[i] = "-"
+		}
+	}
+	return batchHeaderList(values)
+}
+
+// writeOutcomeHeaderValue is Router-Write-Outcome for a write whose verdict is outcome. A batch the
+// client sent carries one value per request in the batch's order, notifications included
+// (writeOutcomeList; Part I §2, "on a batch, one value per element in the client's element order, -
+// for a read element", and R-O), and a single request carries outcome alone. So does a split batch's
+// write part: it states one verdict, which splitWriteOutcomeHeaders lays out over the client's batch.
+func writeOutcomeHeaderValue(ctx context.Context, protocolMessage chainlib.ProtocolMessage, outcome string) string {
+	if !protocolMessage.IsBatch() || isSplitPart(ctx) {
+		return outcome
+	}
+	elements, recorded := chainlib.BatchElements(protocolMessage)
+	if !recorded {
+		return outcome
+	}
+	return writeOutcomeList(elements, outcome)
+}
+
+// batchHeaderList is a batch's per-request header, values comma-separated in the batch's order: the
+// first maxWriteOutcomeValues, then "see-log" when there are more (Part I R-O).
+func batchHeaderList(values []string) string {
+	if len(values) > maxWriteOutcomeValues {
+		values = append(append([]string(nil), values[:maxWriteOutcomeValues]...), "see-log")
+	}
+	return strings.Join(values, ", ")
 }
 
 // noAttempt is the header builder's view of a request refused before any attempt: nothing was
@@ -696,13 +801,18 @@ func (noAttempt) GetDegradedExtensions() []string  { return nil }
 // no provider served the batch: the not-sent write's router error, or NO_PROVIDER_ANSWER when the
 // write's outcome is unknown, with a sentence about a request, never about a transaction.
 func readInBatchReply(verdict writeVerdict, cause error, dispatched int) (chainlib.RouterReplyCode, string) {
-	code := chainlib.RouterReplyNoProviderAnswer
-	if verdict.outcome == writeOutcomeNotSent {
-		code, _ = notSentWriteReply(cause, dispatched)
+	if verdict.outcome != writeOutcomeNotSent {
+		return notServedReadReply(nil, false)
 	}
-	switch code {
-	case chainlib.RouterReplyRequestRefused:
-		return code, "This batch holds a write and a request that needs an add-on: send the write in its own request."
+	return notServedReadReply(cause, dispatched == 0)
+}
+
+// notServedReadReply is the router's code and sentence for a read no provider served, read from the
+// error its relay ended with, cause, and whether it was sent to none, nothingSent: the code is
+// chainlib.NotServedRouterReplyCode's, the one reading a not-sent write and the gRPC listener take
+// too, and the sentence is about a request, never about a transaction.
+func notServedReadReply(cause error, nothingSent bool) (chainlib.RouterReplyCode, string) {
+	switch code := chainlib.NotServedRouterReplyCode(cause, nothingSent); code {
 	case chainlib.RouterReplyProviderUnavailable:
 		return code, "The selected provider cannot be asked."
 	case chainlib.RouterReplyNoProviders:

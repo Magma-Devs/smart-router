@@ -1131,6 +1131,11 @@ func classifyStragglerResponse(response *RelayResponse, consensusHash [32]byte, 
 	if reply == nil {
 		return common.CrossValidationStragglerOutcomeProtocolError, [32]byte{}
 	}
+	// A reply that does not pair with the ids the router sent is the provider's fault (Part I §1, C5),
+	// as the sender filed it (common.RelayResult.UnpairedReply): its bytes are not read again.
+	if response.RelayResult.UnpairedReply != nil {
+		return common.CrossValidationStragglerOutcomeNodeError, [32]byte{}
+	}
 	if protocolMessage != nil {
 		// A not-found answer is an answer under cross-validation, as at quorum time (notFoundIsAnswer).
 		if foundError, _ := protocolMessage.CheckResponseError(reply.Data, response.RelayResult.StatusCode); foundError && !response.RelayResult.IsNotFoundAnswer {

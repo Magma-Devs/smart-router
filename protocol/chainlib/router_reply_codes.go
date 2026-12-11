@@ -19,12 +19,14 @@ import (
 // never Tendermint's 555. They are published: a client may key on them, so a code never changes
 // meaning and a new router error takes the next free code.
 //
-// On JSON-RPC and Tendermint RPC, five are sent today, on a write that no provider served:
-// OUTCOME_UNKNOWN, NO_PROVIDER_ANSWER, NO_PROVIDERS and PROVIDER_UNAVAILABLE, and REQUEST_REFUSED for a
-// batch that holds a write and a request that needs an add-on no write in it needs. The reads of a
-// batch that holds such a write get the last four too, one per read
-// (ConvertToJsonRpcRouterBatchReply). ROUTER_FAULT and CLIENT_RATE_LIMITED are reserved there for the
-// router's other replies (MAG-5247): they keep their code.
+// On JSON-RPC and Tendermint RPC, six are sent today, on a write that no provider served:
+// OUTCOME_UNKNOWN, NO_PROVIDER_ANSWER, NO_PROVIDERS and PROVIDER_UNAVAILABLE, REQUEST_REFUSED for a
+// batch that holds a write and a request that needs an add-on no write in it needs, and
+// NODE_REPLY_UNFRAMED for a write of a split batch that a node rejected with no element for it. The
+// reads of a batch that holds such a write get NO_PROVIDER_ANSWER, NO_PROVIDERS and
+// PROVIDER_UNAVAILABLE too, one per read (ConvertToJsonRpcRouterBatchReply). ROUTER_FAULT and
+// CLIENT_RATE_LIMITED are reserved there for the router's other replies (MAG-5247): they keep their
+// code.
 //
 // On REST every reply the router writes itself carries one, by name, in error.code and
 // error.data.router_error (ConvertToRestRouterError, restRouterReply). CLIENT_RATE_LIMITED is not
@@ -67,6 +69,32 @@ var (
 	RouterReplyClientRateLimited = RouterReplyCode{Name: "CLIENT_RATE_LIMITED", Code: -32095}
 	// RouterReplyOutcomeUnknown: a write may have run and no provider said it did.
 	RouterReplyOutcomeUnknown = RouterReplyCode{Name: "OUTCOME_UNKNOWN", Code: -32096}
+	// RouterReplyNodeReplyUnframed: in a batch put back together, a write a node rejected with a reply
+	// that has no element for it, so the node's reply cannot sit in the batch's reply: a bare 401, 402
+	// or 403 (no JSON-RPC object), or one JSON-RPC error object under one that names another request,
+	// or the write itself as one object, not an array (a copy under a 401, 402 or 403 is judged by its
+	// status alone, Part I R-L, and one object is no array element; a well-formed array element under
+	// the write's own id under such a status is forwarded instead, rejected: "when a copy did return
+	// such an element, that node element is forwarded", R-O);
+	// and, in a part of two or more writes, one JSON-RPC error object (not an array) that names no
+	// request (under null, no id or an id the router did not send), under a 401, 402 or 403, or under a
+	// 2xx when the registry flags it as the node's refusal and it does not say the transaction's slot is
+	// used ("insufficient funds", a -32600 under null). Under any other status a copy is read by its
+	// status alone (Part I R-L: "A non-2xx copy is judged by its status alone until the chain's Layer 2
+	// chapter ships, whatever its body says"): it may have run. A part of one write takes such an object
+	// under a 2xx as the lone write takes the same reply ("A copy's non-array reply follows the
+	// single-write rules", R-O): as that write's element when its part stated it accepted, or no
+	// verdict and no copy took the write or may have run, and this element only for a 401, 402 or 403.
+	// An object of an array that names no write, a slot-used answer in a part of two or more writes
+	// ("nonce too low") and one that may have run (a timeout) leave the write OUTCOME_UNKNOWN. Every
+	// copy of the write's part is read so: the write is rejected only when no copy may have run and one
+	// refused it, whichever copy was forwarded (R-O: "Each write element gets its R-L outcome across
+	// every copy"). Its element
+	// carries write_outcome rejected and the forwarded reply's HTTP status in node_status (Part I R-O
+	// and R-C, Q227). It is only ever an element of a batch. Part I's example also names a bare 429,
+	// but a write a node answered with 429 may have run (ticket 5232's ruling): its element is
+	// OUTCOME_UNKNOWN.
+	RouterReplyNodeReplyUnframed = RouterReplyCode{Name: "NODE_REPLY_UNFRAMED", Code: -32097}
 )
 
 // RouterReplyCodes lists every RouterReplyCode, in code order.
@@ -78,6 +106,7 @@ var RouterReplyCodes = []RouterReplyCode{
 	RouterReplyRouterFault,
 	RouterReplyClientRateLimited,
 	RouterReplyOutcomeUnknown,
+	RouterReplyNodeReplyUnframed,
 }
 
 // RouterReplyElement is the router's own error for one request: code, the sentence, and the fields

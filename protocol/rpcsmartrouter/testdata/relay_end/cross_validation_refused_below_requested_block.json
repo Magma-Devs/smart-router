@@ -26,7 +26,7 @@
   "outcome": "rejected_before_dispatch",
   "request_bytes": 114,
   "requested_block": 1000,
-  "schema": 2,
+  "schema": 3,
   "selection": "cross_validation",
   "served_by": "",
   "stateful": false,

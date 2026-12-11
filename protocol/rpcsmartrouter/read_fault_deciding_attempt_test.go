@@ -506,10 +506,10 @@ func jsonRPCReadInterface() failedReplyInterface {
 }
 
 // delayedReplyUpstream answers every request with reply after delay, and counts the requests it answered
-// in hits.
+// in hits. Its JSON-RPC replies carry the ids the router sent (newIDEchoingServer), as a node's do.
 func delayedReplyUpstream(t *testing.T, delay time.Duration, reply refusalReply, hits *atomic.Int64) string {
 	t.Helper()
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		select {
 		case <-time.After(delay):
@@ -779,7 +779,7 @@ func TestRead_ARESTReadsUnfollowedRedirectOrPageMakesItsDecidingAttempt(t *testi
 			var primaryHits, backupHits atomic.Int64
 			primaryURLs := make([]string, 0, primaries)
 			for range primaries {
-				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				upstream := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					primaryHits.Add(1)
 					tc.primary(w, r)
 				}))
@@ -869,7 +869,7 @@ func TestRead_AnUnlistedBroadcastMakesNoDecidingAttempt(t *testing.T) {
 				var primaryHits, backupHits atomic.Int64
 				primaryURLs := make([]string, 0, primaries)
 				for range primaries {
-					upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					upstream := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 						primaryHits.Add(1)
 						tc.primary(w, r)
 					}))

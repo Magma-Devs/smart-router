@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 
@@ -90,7 +89,7 @@ func nearRouterTiers(t *testing.T, chainID string, optimizer routersession.Provi
 	allReplies := append(append([]upstreamReply(nil), replies...), backupReplies...)
 	endpoints := make([]*routersession.Endpoint, 0, len(allReplies))
 	for i, reply := range allReplies {
-		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstream := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			hits.Add(1)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(reply.status)

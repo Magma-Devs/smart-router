@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -24,7 +23,7 @@ import (
 
 func TestDirectRPCRelaySender_SendDirectRelay(t *testing.T) {
 	// Create mock JSON-RPC server
-	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mockServer := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Verify request format
 		assert.Equal(t, "POST", r.Method)
 		assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
@@ -95,7 +94,7 @@ func TestDirectRPCRelaySender_MalformedJSONResponseRoutesAsTransportError(t *tes
 	}
 
 	t.Run("jsonrpc_truncated_body", func(t *testing.T) {
-		mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mockServer := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 			// Truncated mid-write — the shape from the ticket.
@@ -120,7 +119,7 @@ func TestDirectRPCRelaySender_MalformedJSONResponseRoutesAsTransportError(t *tes
 	})
 
 	t.Run("jsonrpc_garbage_body", func(t *testing.T) {
-		mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mockServer := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 			w.Write([]byte(`<html>upstream proxy error</html>`))
@@ -146,7 +145,7 @@ func TestDirectRPCRelaySender_MalformedJSONResponseRoutesAsTransportError(t *tes
 	t.Run("rest_truncated_body", func(t *testing.T) {
 		// REST's malformed-JSON detection is gated on looksLikeJSONOpening,
 		// so a body that opens with '{' but is truncated must be flagged.
-		mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mockServer := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 			w.Write([]byte(`{"height":"12345","tx_respo`))
@@ -174,7 +173,7 @@ func TestDirectRPCRelaySender_MalformedJSONResponseRoutesAsTransportError(t *tes
 		// REST endpoints can legitimately serve plain text or binary content.
 		// The looksLikeJSONOpening gate must skip the json.Valid check in
 		// that case so we don't false-flag healthy non-JSON responses.
-		mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mockServer := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/plain")
 			w.WriteHeader(http.StatusOK)
 			w.Write([]byte(`raw text response from a non-JSON endpoint`))
@@ -211,7 +210,7 @@ func TestDirectRPCRelaySender_MalformedJSONResponseRoutesAsTransportError(t *tes
 // the relay ended on it — no router-identified-node-error header, no failover, a
 // cache write of the error as the answer, and nothing scored against the node.
 func TestDirectRPCRelaySender_EmptyMessageErrorIsNodeError(t *testing.T) {
-	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mockServer := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":""}}`))
@@ -267,7 +266,7 @@ func TestDirectRPCRelaySender_A429IsNotANodeError(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mockServer := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", tc.contentType)
 				w.WriteHeader(tc.status)
 				_, _ = w.Write([]byte(tc.body))
@@ -298,7 +297,7 @@ func TestDirectRPCRelaySender_A429IsNotANodeError(t *testing.T) {
 
 func TestDirectRPCRelaySender_SendDirectRelay_Timeout(t *testing.T) {
 	// Create slow mock server that exceeds timeout
-	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mockServer := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(2 * time.Second) // Sleep longer than timeout
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x1234"}`))
@@ -332,7 +331,7 @@ func TestDirectRPCRelaySender_SendDirectRelay_Timeout(t *testing.T) {
 
 func TestDirectRPCRelaySender_SendDirectRelay_ServerError(t *testing.T) {
 	// Create mock server that returns error
-	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mockServer := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		w.Write([]byte(`{"error":"service unavailable"}`))
 	}))
@@ -412,7 +411,7 @@ func TestDirectRPCRelaySender_HTTPStatusPrefixReachesClassifier_MAG1666(t *testi
 			// body whose error.code is generic (-1) so ExtractJSONRPCErrorCode
 			// resolves to -1 and the HTTP status digits become the only
 			// signal the classifier has.
-			mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mockServer := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(tt.statusCode)
 				w.Write([]byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"` + bareErrorMessage + `"}}`))
@@ -463,7 +462,7 @@ func TestDirectRPCRelaySender_HTTPStatusPrefixReachesClassifier_MAG1666(t *testi
 func TestDirectRPCRelaySender_HTTPStatusPrefixSkippedOn2xx(t *testing.T) {
 	const bareErrorMessage = "upstream returned error"
 
-	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mockServer := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"` + bareErrorMessage + `"}}`))
@@ -566,7 +565,7 @@ func TestDirectRPCRelaySender_HTTPStatusOverridesRetryableBodyCode_MAG1870(t *te
 			errMsg := "primary repeatedly errors"
 			body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"error":{"code":%d,"message":"%s"}}`, tt.bodyCode, errMsg)
 
-			mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mockServer := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(tt.statusCode)
 				w.Write([]byte(body))
@@ -619,7 +618,7 @@ func TestDirectRPCRelaySender_HTTPStatusOverridesRetryableBodyCode_MAG1870(t *te
 
 func TestDirectRPCRelaySender_SendDirectRelay_BatchRequest(t *testing.T) {
 	// Create mock JSON-RPC server that handles batch requests
-	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mockServer := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Verify request format
 		assert.Equal(t, "POST", r.Method)
 		assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
@@ -687,7 +686,7 @@ func TestDirectRPCSession_IsDirectRPC(t *testing.T) {
 	// This test verifies that IsDirectRPC() correctly identifies direct RPC sessions
 
 	// Create mock JSON-RPC server
-	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mockServer := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"0xabc"}`))
