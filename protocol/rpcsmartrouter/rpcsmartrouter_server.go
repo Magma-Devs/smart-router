@@ -5154,7 +5154,7 @@ func (rpcss *RPCSmartRouterServer) qosFeedPaused(now time.Time) bool {
 // headStallAddPaused is the probe loop's decision to run only the remove half of the head-stall step
 // (MAG-3986) this cycle. Idle mode: while idle and until the wake burst has re-polled, the endpoints'
 // blocks show when each was last polled, not whether it is stuck. During the burst (or idle
-// heartbeats, which poll one url at a time) the first url to answer raises the chain's highest block
+// heartbeats, which poll one url at a time) the first url to answer raises the chain tip (MAG-4632)
 // while the others still hold their pre-idle block, and a url that carried SameBlockCycles >= N into
 // the idle period (every url of a chain that was quiet before it went idle) would be marked
 // head-stalled for not having answered yet. Adding resumes on the first cycle after the burst, with
