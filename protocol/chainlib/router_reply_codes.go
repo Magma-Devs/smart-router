@@ -72,9 +72,10 @@ var (
 	// RouterReplyNodeReplyUnframed: in a batch put back together, a write a node rejected with a reply
 	// that has no element for it, so the node's reply cannot sit in the batch's reply: a bare 401, 402
 	// or 403 (no JSON-RPC object), or one JSON-RPC error object under one that names another request,
-	// or the write itself (an element under the write's own id under a 401, 402 or 403 is not read:
-	// that copy is judged by its status alone, Part I R-L, so the write gets this element when every
-	// copy refused it);
+	// or the write itself as one object, not an array (a copy under a 401, 402 or 403 is judged by its
+	// status alone, Part I R-L, and one object is no array element; a well-formed array element under
+	// the write's own id under such a status is forwarded instead, rejected: "when a copy did return
+	// such an element, that node element is forwarded", R-O);
 	// and, in a part of two or more writes, one JSON-RPC error object (not an array) that names no
 	// request (under null, no id or an id the router did not send), under a 401, 402 or 403, or under a
 	// 2xx when the registry flags it as the node's refusal and it does not say the transaction's slot is

@@ -145,7 +145,12 @@ func worseRelayEnd(writes, reads *relayEnd) *relayEnd {
 // the write part's node answered (not an array), reads as a lone write a node refused with that object
 // does: its write part ends node_error (the node's one object is not the batch's array), and the
 // event carries the object's registry verdict as error_code and the node's message, masked, as error
-// (splitRejectedWriteError), not the write part's own "malformed JSON-RPC batch response".
+// (splitRejectedWriteError), not the write part's own "malformed JSON-RPC batch response". A write
+// that takes a node's array element rejecting it (a 401, 402 or 403 copy's element under the write's
+// id, split.rejectingElements) reads the same way from that element: the first such write in the
+// batch's order names the event's error_code and error, under its own copy's status, whichever copy's
+// reply the write part forwarded (a bare 403 has no verdict to name, and an array answering one write
+// sent alone reads none).
 //
 // The client's reply is put back together from both parts (Part I R-O), so returned_to_client is read
 // per part: each part's attempt whose reply supplied the part's objects keeps it, one per part at most,
@@ -168,6 +173,9 @@ func (rpcss *RPCSmartRouterServer) splitRelayEnd(ctx context.Context, protocolMe
 		end.outcome, end.stopReason = relayOutcomeWriteUnknown, w.stopReason
 		end.errorCode = splitWriteUnknownCode(w, writes.err, split.heldBackWriteError)
 		end.errorText = relayEndText(errUnclearWriteNoElement.Error())
+	case len(split.rejectingElements) > 0 && !split.unknownWrite && decisive == w && end.outcome == relayOutcomeNodeError:
+		first := split.rejectingElements[0]
+		end.errorCode, end.errorText = rpcss.rejectedObjectError(first.status, first.element, chainlib.SignedBytesRedactor(protocolMessage))
 	case split.rejectedWrite && !split.unknownWrite && decisive == w && end.outcome == relayOutcomeNodeError:
 		if code, text, ok := rpcss.splitRejectedWriteError(writes, chainlib.SignedBytesRedactor(protocolMessage)); ok {
 			end.errorCode, end.errorText = code, text
@@ -249,7 +257,8 @@ func (rpcss *RPCSmartRouterServer) splitRelayEnd(ctx context.Context, protocolMe
 // -32700 or one error object under null. That copy came
 // back without a result element and did not run by R-L's day-one evidence, so neither the part's own
 // code, which is that error's, nor an attempt a node answered with an error under a 2xx names why the
-// write may have run.
+// write may have run, but for one that says the node already holds the transaction
+// (CHAIN_TX_ALREADY_KNOWN): that copy took the write, which is why the error was held back.
 func splitWriteUnknownCode(w *relayEnd, cause error, heldBackWriteError bool) string {
 	if code := relayEndWriteUnknownCode(cause, w.attempts, requestRanOutOfRoad(w.stopReason)); code != "" {
 		return code
@@ -259,7 +268,8 @@ func splitWriteUnknownCode(w *relayEnd, cause error, heldBackWriteError bool) st
 		return w.errorCode
 	}
 	settled := func(attempt relayEndAttempt) bool {
-		if heldBackWriteError && attempt.outcome == attemptOutcomeNodeError && attempt.statusCode >= http.StatusOK && attempt.statusCode < http.StatusMultipleChoices {
+		if heldBackWriteError && attempt.outcome == attemptOutcomeNodeError && attempt.statusCode >= http.StatusOK && attempt.statusCode < http.StatusMultipleChoices &&
+			attempt.errorCode != common.RouterErrorChainTxAlreadyKnown.Name {
 			return true
 		}
 		return statusEvidence(attempt.statusCode) == copyRefused || attempt.outcome == attemptOutcomeNotSent
@@ -289,10 +299,18 @@ func (rpcss *RPCSmartRouterServer) splitRejectedWriteError(writes partOutcome, l
 	if len(object) == 0 || object[0] != '{' || !gjson.GetBytes(object, "error").IsObject() || !rpcInterfaceMessages.IsJsonrpcReply(object) {
 		return "", "", false
 	}
+	code, text = rpcss.rejectedObjectError(status, object, logged)
+	return code, text, true
+}
+
+// rejectedObjectError is the error_code and error of a node's JSON-RPC error object that rejected a
+// write under status: the object's verdict by the registry under that status, and the node's message,
+// masked as every message the event writes is (logged).
+func (rpcss *RPCSmartRouterServer) rejectedObjectError(status int, object []byte, logged func(string) string) (code, text string) {
 	text = gjson.GetBytes(object, "error.message").String()
 	if text == "" {
 		text = nodeReplyUnframedMessage
 	}
 	verdict, _ := classifyDirectRPCErrorIn(&routersession.HTTPStatusError{StatusCode: status, Body: object}, rpcss.directRelayChainScope(), common.TransportJsonRPC)
-	return relayEndCode(verdict), relayEndTextOf(text, logged), true
+	return relayEndCode(verdict), relayEndTextOf(text, logged)
 }
