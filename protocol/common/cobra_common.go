@@ -62,6 +62,8 @@ const (
 	//   - GitLab URL:      --use-static-spec https://gitlab.com/owner/repo (default branch, repo root)
 	//   - GitLab tarball:  --use-static-spec https://gitlab.com/owner/repo/-/archive/main/repo-main.tar.gz
 	//
+	// A branch or tag name in a tree URL may hold slashes (tree/release/v1/path/to/specs).
+	//
 	// Public GitHub/GitLab repositories are fetched as a single tarball download
 	// (not metered by the REST API rate limits), so no token is needed. The
 	// listing-API flow remains as an automatic fallback.

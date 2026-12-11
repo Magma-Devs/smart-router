@@ -39,29 +39,91 @@ type repoListingEntry struct {
 // repository archive — a single request outside the host's metered REST API —
 // and falls back to the listing flow if the archive fetch fails.
 //
+// A tree URL does not say where its ref ends and its path starts, so each way to split it is asked
+// for in turn, the shortest ref first, for as long as the host answers 404 (refSplits).
+//
 // When both fail, the source fails as a whole with the archive's reason: the archive is the source
 // itself, the listing a way around a host that would not serve it.
 func (f *Fetcher) fetchFromRepo(ctx context.Context, host repoHost, info *RepoInfo) (Result, error) {
-	result, tarballErr := f.fetchTarball(ctx, host.tarballURL(info), info.Path, host.setHeaders)
-	if tarballErr == nil {
-		return result, nil
+	splits := refSplits(info)
+
+	var tarballErr error
+	var refsTried []string
+	for i, split := range splits {
+		result, err := f.fetchTarball(ctx, host.tarballURL(split), split.Path, host.setHeaders)
+		if err == nil {
+			return result, nil
+		}
+		refsTried = append(refsTried, refName(split))
+
+		reason := SourceFailureReason(err)
+		if reason == ReasonRefNotFound {
+			if tarballErr == nil {
+				tarballErr = err
+			}
+			continue
+		}
+
+		// The host did not say this ref is missing, so the listing starts at it. An archive that was
+		// read proves the ref, and the listing then asks for no other.
+		tarballErr = err
+		splits = splits[i:]
+		if reason == ReasonNoSpecParsed {
+			splits = splits[:1]
+		}
+		break
 	}
 
 	utils.FormatWarning(host.name+" "+host.archive+" fetch failed, falling back to "+host.listingAPI, tarballErr,
 		utils.LogAttr("repo", info.ProjectPath))
 
-	result, apiErr := f.fetchFromRepoAPI(ctx, host, info)
-	if apiErr != nil {
-		reason := SourceFailureReason(tarballErr)
-		if reason == "" {
-			reason = SourceFailureReason(apiErr)
+	var apiErr error
+	for _, split := range splits {
+		result, err := f.fetchFromRepoAPI(ctx, host, split)
+		if err == nil {
+			return result, nil
 		}
-		if reason == "" {
-			reason = ReasonHostUnreachable
+		if SourceFailureReason(err) != ReasonRefNotFound {
+			apiErr = err
+			break
 		}
-		return Result{}, NewSourceError(reason, fmt.Errorf("%s fetch failed (tarball: %v): %w", host.name, tarballErr, apiErr))
+		if apiErr == nil {
+			apiErr = err
+		}
 	}
-	return result, nil
+
+	reason := SourceFailureReason(tarballErr)
+	if reason == "" {
+		reason = SourceFailureReason(apiErr)
+	}
+	if reason == "" {
+		reason = ReasonHostUnreachable
+	}
+	return Result{}, NewSourceError(reason, fmt.Errorf("%s fetch failed (refs tried: %s; tarball: %v): %w",
+		host.name, strings.Join(refsTried, ", "), tarballErr, apiErr))
+}
+
+// refSplits lists the ways to read info's ref and path, the shortest ref first. A branch or tag name
+// may hold slashes, so tree/release/v1/specs is the ref "release", "release/v1" or
+// "release/v1/specs", and only the host knows which one exists. An info with no path has one reading.
+func refSplits(info *RepoInfo) []*RepoInfo {
+	splits := []*RepoInfo{info}
+	for last := info; last.Path != ""; {
+		segment, rest, _ := strings.Cut(last.Path, "/")
+		next := *last
+		next.Branch, next.Path = last.Branch+"/"+segment, rest
+		splits = append(splits, &next)
+		last = &next
+	}
+	return splits
+}
+
+// refName is info's ref as an error names it; an empty one is the repository's default branch.
+func refName(info *RepoInfo) string {
+	if info.Branch == "" {
+		return "HEAD"
+	}
+	return info.Branch
 }
 
 // fetchFromRepoAPI fetches all specs via the host's listing API — one
