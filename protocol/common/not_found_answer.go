@@ -1,6 +1,10 @@
 package common
 
-import spectypes "github.com/magma-Devs/smart-router/types/spec"
+import (
+	"bytes"
+
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
+)
 
 // bitcoinRPCInvalidAddressOrKey is bitcoind's RPC_INVALID_ADDRESS_OR_KEY (-5), the code its
 // transaction and block not-found replies carry.
@@ -11,7 +15,7 @@ const bitcoinRPCInvalidAddressOrKey = -5
 // asks one more provider, then gives the client the node's reply and counts the request as a
 // success. code is the reply's JSON-RPC error code and verdict the registry's classification of it.
 // The caller checks that the request is a single read: a write is a stateful broadcast with its own
-// rules, and a batch is read element by element. bitcoind answers a JSON-RPC 1.0 request's not-found
+// rules, and a batch is read element by element (JSONRPCBatchNotFound). bitcoind answers a JSON-RPC 1.0 request's not-found
 // with HTTP 500, so it is read inside a 5xx too (rpcsmartrouter's notFoundAnswerInStatusError), as is
 // every not-found row whose JSON-RPC error a 5xx carries (IsNotFoundRow): a well-formed error is read
 // by its code whatever the status.
@@ -44,4 +48,46 @@ func IsNotFoundAnswer(family ChainFamily, code int, verdict *RouterError) bool {
 // as before, except bitcoind's -5 ones (IsNotFoundAnswer).
 func IsNotFoundRow(verdict *RouterError) bool {
 	return verdict != nil && verdict.Class == spectypes.ErrorClassC3 && verdict.Reason == spectypes.ErrorReasonNotFound
+}
+
+// JSONRPCBatchNotFound reports whether a JSON-RPC batch reply is a not-found answer as a whole: every
+// element is an error that, read on its own by its own code and message (ClassifyRecordIn), is a
+// not-found the not-found rule treats as the answer (rulebook R-F): a not-found row (IsNotFoundRow),
+// such as Solana's -32009, or one of bitcoind's -5 not-founds (IsNotFoundAnswer). Such a batch, with
+// batch retries switched on, is asked of one more provider and then answered, as a single read is.
+//
+// A reply that is no batch, an empty batch, and a batch with an answer, an element that is no object,
+// an error with no integer code or an error of any other verdict is not: no provider answered all of
+// it that the record is not there, so the batch fails over as any other batch node error does. The
+// elements are read as JSONRPCBatchRateLimit reads them, by the router's own rows in the chain's
+// scope: a batch reply carries no one code for the rows to read.
+func JSONRPCBatchNotFound(scope ChainScope, apiInterface string, status int, body []byte) bool {
+	trimmed := bytes.TrimLeft(body, " \t\r\n")
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return false
+	}
+	doc, ok := DecodeJSONDocument(body)
+	if !ok {
+		return false
+	}
+	elements, _ := doc.([]any)
+	if len(elements) == 0 {
+		return false
+	}
+	for _, element := range elements {
+		object, isObject := element.(map[string]any)
+		if !isObject {
+			return false
+		}
+		record, isError := jsonRPCErrorRecord(apiInterface, status, object)
+		if !isError {
+			return false
+		}
+		verdict := ClassifyRecordIn(scope, record)
+		code, _ := record.IntCode()
+		if !IsNotFoundRow(verdict) && !IsNotFoundAnswer(scope.Family, code, verdict) {
+			return false
+		}
+	}
+	return true
 }

@@ -136,6 +136,64 @@ func TestNotFoundRow_SolanaMinus32009IsOneInsideA500Too(t *testing.T) {
 	require.Equal(t, "true", read.nodeError, "a forwarded not-found row carries the node-error header")
 }
 
+// Rulebook R-F for a batch, through the real JSON-RPC listener: with batch retries switched on, a
+// Solana batch every element of which answers -32009 is asked of one more provider, then the client
+// gets the node's array, and no provider is blamed. A batch one element of which failed otherwise
+// still fails over to every provider, and with batch retries off (the default) a batch is asked of one
+// provider.
+func TestNotFoundRow_ASolanaBatchOfMinus32009IsAskedOfOneMoreProvider(t *testing.T) {
+	const (
+		getBlock8      = `{"jsonrpc":"2.0","id":8,"method":"getBlock","params":[397535725,{"encoding":"json","maxSupportedTransactionVersion":0}]}`
+		slotLongTerm8  = `{"jsonrpc":"2.0","error":{"code":-32009,"message":"Slot 397535725 was skipped, or missing in long-term storage"},"id":8}`
+		internalError8 = `{"jsonrpc":"2.0","error":{"code":-32603,"message":"Internal error"},"id":8}`
+	)
+	for _, tc := range []struct {
+		name         string
+		batchRetries bool
+		request      string
+		reply        string
+		wantHits     int64
+	}{
+		{"one element, -32009", true, "[" + solanaGetBlock + "]", "[" + solanaSlotLongTerm + "]", 2},
+		{"two elements, both -32009", true, "[" + solanaGetBlock + "," + getBlock8 + "]", "[" + solanaSlotLongTerm + "," + slotLongTerm8 + "]", 2},
+		{"-32009 beside an internal error: every provider", true, "[" + solanaGetBlock + "," + getBlock8 + "]", "[" + solanaSlotLongTerm + "," + internalError8 + "]", 3},
+		{"batch retries off: one provider", false, "[" + solanaGetBlock + "," + getBlock8 + "]", "[" + solanaSlotLongTerm + "," + slotLongTerm8 + "]", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original := relaycore.DisableBatchRequestRetry
+			relaycore.DisableBatchRequestRetry = !tc.batchRetries
+			t.Cleanup(func() { relaycore.DisableBatchRequestRetry = original })
+			rand.InitRandomSeed()
+			benchAfter(t, 1) // one strike would disable an endpoint
+			hits := &atomic.Int64{}
+			upstream := func() string {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					hits.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(tc.reply))
+				}))
+				t.Cleanup(server.Close)
+				return server.URL
+			}
+			send, endpoints := startFailedReplyRouterWithEndpoints(t, failedReplyInterface{
+				name: "a Solana batch", chainID: "SOLANA", apiInterface: spectypes.APIInterfaceJsonRPC, parser: lavaSpecWriteParser("SOLANA", spectypes.APIInterfaceJsonRPC),
+				method: http.MethodPost, path: "/", body: tc.request, jsonRpcShape: true,
+			}, upstream(), upstream(), upstream())
+
+			read := send()
+
+			require.Equal(t, tc.wantHits, hits.Load(), "providers asked")
+			require.Equal(t, http.StatusOK, read.status, "the client gets the node's status")
+			require.JSONEq(t, tc.reply, read.body, "and its array")
+			for _, endpoint := range endpoints {
+				require.Zero(t, endpoint.ConnectionRefusals, "no endpoint takes a strike")
+				require.True(t, endpoint.IsEnabled())
+			}
+		})
+	}
+}
+
 // bitcoind's other -5 (CHAIN_BITCOIN_INVALID_ADDRESS_OR_KEY) is not a not-found row: it keeps failing
 // over up to the error limit, as on main, until the product question on it is answered (MAG-5279).
 // bitcoind answers a JSON-RPC 1.0 request's error with HTTP 500 and a JSON-RPC 2.0 request's inside a

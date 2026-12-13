@@ -716,19 +716,34 @@ func refusesTheRequest(result common.RelayResult, restRead bool) bool {
 // answers a JSON-RPC 1.0 request's not-found with HTTP 500, and the direct dispatcher files that
 // reply as the node's too (rpcsmartrouter's notFoundAnswerInStatusError), so it is counted with the
 // same reply inside a 200.
+//
+// A batch of reads is read element by element: its reply counts when every element is such a
+// not-found (common.JSONRPCBatchNotFound), so a batch of not-found rows, with batch retries switched
+// on, is asked of one more provider and then answered, as a single read is (rulebook R-F). A batch
+// one element of which was answered or failed otherwise is not a not-found answer and fails over as
+// before. With batch retries off (the default) a batch is asked of one provider either way.
 func (rp *RelayProcessor) notFoundAnswers() int {
 	if rp.selection != Stateless || rp.RelayStateMachine == nil {
 		return 0
 	}
 	protocolMessage := rp.RelayStateMachine.GetProtocolMessage()
-	if protocolMessage == nil || isWrite(protocolMessage) || protocolMessage.IsBatch() {
+	if protocolMessage == nil || isWrite(protocolMessage) {
 		return 0
 	}
 	chainID, _ := rp.chainIdAndApiInterfaceGetter.GetChainIdAndApiInterface()
 	family := common.GetChainFamilyOrDefault(chainID)
+	batch := protocolMessage.IsBatch()
 	_, nodeErrors, _ := rp.GetResultsDetail()
 	count := 0
 	for _, nodeError := range nodeErrors {
+		if batch {
+			if nodeError.Response != nil && nodeError.Response.RelayResult.Reply != nil &&
+				common.JSONRPCBatchNotFound(common.ChainScopeOf(chainID), apiInterfaceOf(protocolMessage),
+					nodeError.Response.RelayResult.StatusCode, nodeError.Response.RelayResult.Reply.Data) {
+				count++
+			}
+			continue
+		}
 		// A null Sui transaction looked up by its digest (MAG-4909 R23) and a JSON-RPC null for a block
 		// named by its number (MAG-5933) are filed as node errors so that another provider is
 		// asked, and their sender marks them not-found answers.
