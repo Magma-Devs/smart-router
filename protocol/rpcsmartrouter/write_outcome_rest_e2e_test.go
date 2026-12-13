@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -316,6 +317,79 @@ func TestRESTWrite_AnAlreadyInMempoolAnswerUnderA200KeepsMainsHandling(t *testin
 			require.Equal(t, http.StatusOK, read.status, read.body)
 			require.JSONEq(t, inMempool, read.body, "the node's answer as it came")
 			requireSentOnce(t, arrivals)
+		})
+	}
+}
+
+// The same already-in-mempool answer keeps main's handling beside a copy that met a redirect the
+// router does not follow (MAG-6236), as it does beside a 503: the redirected copy may have run, but
+// that alone does not make the write unknown here. The client gets the node's answer as it came, with
+// no Router-Write-Outcome, and relay_end files that answer (node_error, CHAIN_TX_ALREADY_KNOWN).
+// Beside a copy whose connection closed after the write went out, the write is unknown, as on main.
+func TestRESTWrite_AnAlreadyInMempoolAnswerBesideARedirectKeepsMainsHandling(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	ends := captureRelayEnds(t)
+	const inMempool = `{"tx_response":{"code":19,"codespace":"sdk","raw_log":"tx already in mempool","txhash":"ABC"}}`
+	var targetHits atomic.Int32
+	target := countingRESTUpstream(t, http.StatusOK, `{"tx_response":{"code":0,"txhash":"ABC"}}`, "application/json", 0, &targetHits)
+	offSite := strings.Replace(target, "127.0.0.1", "localhost", 1) + "/moved"
+	redirecting := func(status int, location string) func(*atomic.Int32) string {
+		return func(arrivals *atomic.Int32) string { return redirectingUpstream(t, status, location, arrivals) }
+	}
+	// closing reads the write, then closes the connection without an answer.
+	closing := func(arrivals *atomic.Int32) string {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			arrivals.Add(1)
+			_, _ = io.ReadAll(r.Body)
+			dropConnection(w, r)
+		}))
+		t.Cleanup(upstream.Close)
+		return upstream.URL
+	}
+	for _, c := range []struct {
+		name    string
+		sibling func(arrivals *atomic.Int32) string
+		unknown bool
+	}{
+		{"beside a 302 to the url's own host", redirecting(http.StatusFound, "/moved"), false},
+		{"beside a 303 to the url's own host", redirecting(http.StatusSeeOther, "/moved"), false},
+		{"beside a 301 to the url's own host", redirecting(http.StatusMovedPermanently, "/moved"), false},
+		{"beside a 307 to another site", redirecting(http.StatusTemporaryRedirect, offSite), false},
+		{"control: beside a 503", func(arrivals *atomic.Int32) string {
+			return countingRESTUpstream(t, http.StatusServiceUnavailable, `{"message":"down"}`, "application/json", 0, arrivals)
+		}, false},
+		{"control: beside a connection closed after the write went out", closing, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var first, second atomic.Int32
+			seen := len(ends())
+			read := startFailedReplyRouter(t, restWrite,
+				countingRESTUpstream(t, http.StatusOK, inMempool, "application/json", 0, &first), c.sibling(&second))()
+			require.EqualValues(t, 1, first.Load(), "the write goes to every provider once")
+			require.EqualValues(t, 1, second.Load(), "the write goes to every provider once")
+			require.Zero(t, targetHits.Load(), "the place a write's redirect points to is never asked")
+			var events []string
+			require.Eventually(t, func() bool {
+				events = newRelayEndsSince(ends, seen)
+				return len(events) > 0
+			}, 5*time.Second, 10*time.Millisecond, "the write's relay_end line is written")
+			require.Len(t, events, 1, "one relay_end per request")
+			require.Contains(t, events[0], `"GUID":"`+read.guid+`"`)
+			var event map[string]any
+			require.NoError(t, json.Unmarshal([]byte(events[0]), &event))
+			if c.unknown {
+				requireRESTUnknownWrite(t, read)
+				require.Equal(t, "write_unknown", event["outcome"], "relay_end=%s", events[0])
+				return
+			}
+			require.Equal(t, http.StatusOK, read.status, read.body)
+			require.JSONEq(t, inMempool, read.body, "the node's answer as it came")
+			require.Empty(t, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME), "no outcome until the chain's REST write rows ship")
+			require.Equal(t, "node_error", event["outcome"], "relay_end=%s", events[0])
+			require.Equal(t, common.RouterErrorChainTxAlreadyKnown.Name, event["error_code"], "relay_end=%s", events[0])
 		})
 	}
 }

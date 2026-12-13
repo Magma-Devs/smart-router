@@ -419,6 +419,37 @@ func TestUnclearWriteOutcomeFor_ReasonFollowsTheFailure(t *testing.T) {
 	}
 }
 
+// mainsHandling reads a REST write's redirect not followed as main did (MAG-6236): the redirect does
+// not leave the outcome open by itself. When another copy leaves it open, the redirect still names
+// the reason, "may have run". Everywhere else the redirect leaves the outcome open.
+func TestUnclearWriteOutcome_MainsReadingOfARedirectNotFollowed(t *testing.T) {
+	redirected := common.NewRouterErrorWrapping(common.RouterErrorNodeURLRefused, routersession.ErrRedirectNotFollowed)
+	for _, tc := range []struct {
+		name     string
+		failures []error
+		mains    *unclearWriteError // unclearWriteOutcome with redirectLeavesItOpen false
+	}{
+		{name: "a redirect alone", failures: []error{redirected}},
+		{name: "a redirect beside an unclassified error", failures: []error{redirected, errors.New("zork")}, mains: errUnclearWriteMayHaveRun},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := writeMessage(common.CONSISTENCY_SELECT_ALL_PROVIDERS)
+			processor := newWriteOutcomeProcessor(t, msg, len(tc.failures))
+			for i, err := range tc.failures {
+				relaycoretest.SendProtocolError(processor, "provider@"+string(rune('a'+i)), 0, err)
+			}
+			drain(t, processor)
+
+			require.Same(t, errUnclearWriteMayHaveRun, unclearWriteOutcomeFor(msg, processor))
+			if tc.mains == nil {
+				require.Nil(t, unclearWriteOutcome(msg, processor, false))
+				return
+			}
+			require.Same(t, tc.mains, unclearWriteOutcome(msg, processor, false))
+		})
+	}
+}
+
 // TestUnclearWriteReason pins which reason each unknown outcome gives. The verdict itself is
 // unknownWriteOutcome's, unchanged; the reason is only asked for once that verdict is "unknown".
 func TestUnclearWriteReason(t *testing.T) {

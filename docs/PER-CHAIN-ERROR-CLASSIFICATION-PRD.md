@@ -410,8 +410,10 @@ On a read it is no answer: its endpoint strike counts only once another provider
 provider's score takes the failure at once; when none answers, the client gets the router's own 502 and nothing of the redirect.
 On a write the copy may have run, whatever the redirect's status, since the write reached the url
 and a server's word that it did not take the request is not proof:
-the client gets the router's unclear-write reply (MAG-6236; Avi, 2026-12-08, ticket 5256). A
-broadcast that is not a write keeps the 502. A write's or a broadcast's strike counts at once. The REST endpoint poller
+the client gets the router's unclear-write reply (MAG-6236; Avi, 2026-12-08, ticket 5256). Beside
+another copy's answer under a 2xx that the transaction is already in a mempool (Cosmos's code 19),
+the redirect does not make the write unknown by itself, as a 503 does not: that answer goes back as
+it came. A broadcast that is not a write keeps the 502. A write's or a broadcast's strike counts at once. The REST endpoint poller
 and a url's REST checks (boot verification, the spec re-verifier, `smart-router health`,
 `smart-router test`) follow the same rule.
 The cache tiers classify a cached reply through the same record (`classifyCachedEntry`); what they

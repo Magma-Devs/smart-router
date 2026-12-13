@@ -1801,6 +1801,15 @@ func isGRPCWrite(protocolMessage chainlib.ProtocolMessage) bool {
 // Evaluated here rather than in the results manager because a failed request reaches the client
 // through either of two branches in SendParsedRelay; deciding once keeps that invisible.
 func unclearWriteOutcomeFor(protocolMessage chainlib.ProtocolMessage, relayProcessor *relaycore.RelayProcessor) *unclearWriteError {
+	return unclearWriteOutcome(protocolMessage, relayProcessor, true)
+}
+
+// unclearWriteOutcome is unclearWriteOutcomeFor's rule. redirectLeavesItOpen says whether a REST copy
+// that met a redirect the router did not follow leaves the outcome open by itself (MAG-6236).
+// mainsHandling asks with false and so keeps main's reading: beside a node's answer under a 2xx, such
+// a copy does not make the write unknown by itself, as a sibling's 503 does not. Either way, when the
+// outcome is open the copy counts as "may have run" in the reason.
+func unclearWriteOutcome(protocolMessage chainlib.ProtocolMessage, relayProcessor *relaycore.RelayProcessor, redirectLeavesItOpen bool) *unclearWriteError {
 	if chainlib.GetStateful(protocolMessage) != common.CONSISTENCY_SELECT_ALL_PROVIDERS {
 		return nil
 	}
@@ -1838,9 +1847,12 @@ func unclearWriteOutcomeFor(protocolMessage chainlib.ProtocolMessage, relayProce
 		// A redirect the REST sender did not follow (MAG-5254: a same-site 301, 302 or 303, or any
 		// redirect off the url's own site): the write reached the url, and a redirect, whatever its
 		// status, does not prove the node behind it did not run the transaction first, so the copy may
-		// have run (MAG-6236).
+		// have run (MAG-6236). It leaves the outcome open unless the caller keeps main's reading
+		// (redirectLeavesItOpen).
 		if errors.Is(protocolError.Err, routersession.ErrRedirectNotFollowed) {
-			cutOffMidDelivery = true
+			if redirectLeavesItOpen {
+				cutOffMidDelivery = true
+			}
 			cutOffs.mayHaveRun++
 		}
 		var httpErr *routersession.HTTPStatusError

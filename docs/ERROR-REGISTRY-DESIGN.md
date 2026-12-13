@@ -1157,7 +1157,10 @@ On a write the copy may have run, whatever the redirect's status (MAG-6236; Avi,
 ticket 5256: a 301-303 hop on a write stays "may have run"): the write reached the url, and a
 redirect does not prove the node behind it did not run the transaction first, so
 `unclearWriteOutcomeFor` reads the copy as "may have run" and the client gets the router's
-unclear-write reply. A broadcast that is not a write is not stateful and keeps the 502. It is the
+unclear-write reply. Beside another copy's answer under a 2xx that the transaction is already in a
+mempool (Cosmos's code 19), the redirect does not make the write unknown by itself, as a 503 does
+not (`mainsHandling`): that answer goes back as it came. A broadcast that is not a write is not
+stateful and keeps the 502. It is the
 upstream's answer, not a router protocol error (`isProtocolFailure`). The checks (boot verification, the spec re-verifier, `smart-router
 health`, `smart-router test`) send through chainlib's REST proxy with the same policy, so a url that
 redirects off-site fails its checks as it fails its relays.
