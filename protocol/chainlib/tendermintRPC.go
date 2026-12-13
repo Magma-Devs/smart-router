@@ -111,9 +111,19 @@ func (apip *TendermintChainParser) ParseMsg(urlPath string, data []byte, connect
 		// percent-encoded (common.JoinURLPath), so the node is asked for the resolved path. The method,
 		// the root check below and the path the message carries are read off that same path, with no
 		// leading "/" as the listener hands a path over: "x/../block" is the block method, "//block"
-		// too, and "./" or "%2e" is the root (MAG-5267).
+		// too, and "./" or "%2e" is the root (MAG-5267). The node is sent the path as the client wrote
+		// it, an encoded slash included (common.JoinURLPath, MAG-5259), and the method is read off the
+		// decoded path. No Tendermint RPC method name holds a "/" or a "%", so a path with an encoded
+		// slash names no listed method either way, and the router and the node never read two. Where
+		// only the listener's literal leading slashes are dropped ("//a%2Fb"), the rest of the path
+		// keeps the client's escapes, as the REST listener drops a client's; a path whose dot segments
+		// or encoded leading slashes were resolved goes decoded.
 		if clean := strings.TrimLeft(common.ResolveDotSegments(urlObj.Path), "/"); clean != urlObj.Path {
-			urlObj.Path, urlObj.RawPath = clean, ""
+			rawPath := strings.TrimLeft(urlObj.EscapedPath(), "/")
+			if unescaped, err := url.PathUnescape(rawPath); err != nil || unescaped != clean {
+				rawPath = ""
+			}
+			urlObj.Path, urlObj.RawPath = clean, rawPath
 			urlPath = urlObj.String()
 		}
 		if strings.Trim(urlObj.Path, "/") == "" { // the root, however many slashes the client sent

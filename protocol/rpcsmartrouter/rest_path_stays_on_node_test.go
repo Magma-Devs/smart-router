@@ -99,7 +99,7 @@ func TestRESTRelay_ClientPathNeverChangesTheUpstreamHost(t *testing.T) {
 // above pins MAG-3970: the real parser and the real REST sender, given a node url with a path, a
 // query and an auth-query of its own, send a client's path under the node url's path with its dot
 // segments resolved, and send the node url's own parameters as configured whatever the client's
-// query repeats. A client's encoded slash reaches the node decoded, as the parser read it (MAG-5259).
+// query repeats. A client's encoded slash reaches the node as the client wrote it (MAG-5259).
 // received is what the node saw on the request line, auth-query included.
 func TestRESTRelay_ClientPathAndQueryStayUnderTheNodeURL(t *testing.T) {
 	ctx := context.Background()
@@ -155,9 +155,9 @@ func TestRESTRelay_ClientPathAndQueryStayUnderTheNodeURL(t *testing.T) {
 			want: "/gateway/KEY/cosmos/bank/v1beta1/params?network=mainnet&height=5&apikey=OPERATOR",
 		},
 		{
-			name: "a client's encoded slash reaches the node decoded, the path the parser matched (MAG-5259)",
-			path: "/cosmos/bank/v1beta1/supply/ibc%2F27394FB0?x=1",
-			want: "/gateway/KEY/cosmos/bank/v1beta1/supply/ibc/27394FB0?network=mainnet&x=1&apikey=OPERATOR",
+			name: "a client's encoded slash reaches the node as the client wrote it (MAG-5259, rulebook Part V §2.2)",
+			path: "/cosmos/bank/v1beta1/denoms_metadata/ibc%2F27394FB0?x=1",
+			want: "/gateway/KEY/cosmos/bank/v1beta1/denoms_metadata/ibc%2F27394FB0?network=mainnet&x=1&apikey=OPERATOR",
 		},
 		{
 			name: "encoded leading slashes are one slash, the host the configured one (MAG-5259)",
@@ -194,9 +194,8 @@ func TestRESTRelay_ClientPathAndQueryStayUnderTheNodeURL(t *testing.T) {
 
 // TestRESTRelay_NodeURLPathKeepsItsEscapes pins the node url's own path on the wire (MAG-5259): its
 // escapes, a trailing encoded slash included, reach the node as the JSON-RPC sender and the provider
-// checks send them, while a client's encoded slash under it reaches the node decoded, as the parser
-// matched it. The parser never reads the node url's path, so the router and the node read one path
-// either way.
+// checks send them, and a client's encoded slash under it reaches the node as the client wrote it
+// (rulebook Part V §2.2). The parser never reads the node url's path.
 func TestRESTRelay_NodeURLPathKeepsItsEscapes(t *testing.T) {
 	ctx := context.Background()
 
@@ -225,7 +224,7 @@ func TestRESTRelay_NodeURLPathKeepsItsEscapes(t *testing.T) {
 		want string
 	}{
 		{"a spec path", "/cosmos/bank/v1beta1/params", "/gateway/K%41Y%2F/cosmos/bank/v1beta1/params"},
-		{"a client path with an encoded slash", "/cosmos/bank/v1beta1/supply/ibc%2F27394FB0", "/gateway/K%41Y%2F/cosmos/bank/v1beta1/supply/ibc/27394FB0"},
+		{"a client path with an encoded slash", "/cosmos/bank/v1beta1/denoms_metadata/ibc%2F27394FB0", "/gateway/K%41Y%2F/cosmos/bank/v1beta1/denoms_metadata/ibc%2F27394FB0"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			chainMessage, err := chainParser.ParseMsg(tc.path, nil, http.MethodGet, nil, extensionslib.ExtensionInfo{})
