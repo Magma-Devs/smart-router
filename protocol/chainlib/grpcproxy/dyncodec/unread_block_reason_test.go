@@ -143,6 +143,24 @@ func TestSnapshotRemote_UnreadBlockReason(t *testing.T) {
 		require.Same(t, protoregistry.NotFound, err)
 	})
 
+	// A source's memory of the upstream's own answer that it does not describe the name reads as that
+	// answer did, and a lookup the source chose not to send is no failure of the upstream's: both are
+	// not_in_snapshot. A lookup that failed on the upstream stays upstream_lookup_failed.
+	t.Run("a remembered not-described answer and a lookup not sent are not_in_snapshot", func(t *testing.T) {
+		remembered := fmt.Errorf("%w: %w", ErrUpstreamSaidNotDescribed, status.Error(codes.NotFound, "remembered"))
+		require.True(t, LookupFoundNothing(remembered))
+		reason, err := reasonOf(NewSnapshotRemote(snapshotSource{snapshot: &lookupAnswerSnapshot{err: remembered}}))
+		require.Equal(t, UnreadBlockNotInSnapshot, reason, "%v", err)
+
+		notSent := fmt.Errorf("another lookup had the upstream: %w", ErrLookupNotSent)
+		require.False(t, LookupFoundNothing(notSent), "the upstream said nothing")
+		reason, err = reasonOf(NewSnapshotRemote(snapshotSource{snapshot: &lookupAnswerSnapshot{err: notSent}}))
+		require.Equal(t, UnreadBlockNotInSnapshot, reason, "%v", err)
+
+		reason, err = reasonOf(NewSnapshotRemote(snapshotSource{snapshot: &lookupAnswerSnapshot{err: status.Error(codes.NotFound, "a bare status")}}))
+		require.Equal(t, UnreadBlockUpstreamLookupFailed, reason, "a status alone is not read as the upstream's answer: %v", err)
+	})
+
 	t.Run("a name the snapshot answers NotFound from its memory of a failed lookup", func(t *testing.T) {
 		reason, err := reasonOf(NewSnapshotRemote(snapshotSource{snapshot: &lookupAnswerSnapshot{err: protoregistry.NotFound, failedLately: true}}))
 		require.Equal(t, UnreadBlockUpstreamLookupFailed, reason)

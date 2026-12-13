@@ -521,6 +521,38 @@ func (csm *ConsumerSessionManager) ProviderAndGroupCountsForRequest(addon string
 	return len(addresses), csm.countDistinctGroups(addresses)
 }
 
+// UntriedProvidersForRequest returns the providers not in tried that could take a request of
+// method on addon and extensions now: the primaries in rotation that support them and have a url for
+// the method (candidateAddressesForRequestLocked), and the backups the backup selector could pick
+// (eligibleBackupAddresses), leaving out the ones in busy too. backupTried reports whether any
+// provider in tried is a backup, so the request has reached the backup tier. The relay path asks it
+// for a read's deciding attempt (relaycore.DecidingAttemptGate): whether there is a provider to give
+// it, and which tier to aim it at; busy is the providers already running another read's deciding
+// attempt. method is the api's name.
+func (csm *ConsumerSessionManager) UntriedProvidersForRequest(addon string, extensions []string, method string, tried, busy []string, ctx context.Context) (primaries, backups []string, backupTried bool) {
+	ignored := make(map[string]struct{}, len(tried)+len(busy))
+	for _, address := range tried {
+		ignored[address] = struct{}{}
+	}
+	csm.lock.RLock()
+	defer csm.lock.RUnlock()
+	for address := range ignored {
+		if _, isBackup := csm.backupProviders[address]; isBackup {
+			backupTried = true
+			break
+		}
+	}
+	for _, address := range busy {
+		ignored[address] = struct{}{}
+	}
+	for _, address := range csm.candidateAddressesForRequestLocked(addon, extensions, method, ctx) {
+		if _, left := ignored[address]; !left {
+			primaries = append(primaries, address)
+		}
+	}
+	return primaries, csm.eligibleBackupAddresses(addon, extensions, newRelayRoute(nil, method), ignored, ctx), backupTried
+}
+
 // GroupCountsForRequest returns the per-group provider count among the candidate set that supports the
 // request's addon + extensions and method (group label -> count, empty label folded into
 // common.DefaultProviderGroup). Used by the per-group-quorum capacity check, which needs to know not

@@ -19,9 +19,11 @@ const UnixSocketPrefix = "unix:"
 //     the join, so "/../x" is "/x" under the base path and the node gets no dot segment (MAG-5699).
 //
 // The query goes after the base URL's own query, which stays as configured: a pair whose name the
-// base URL's query already sets is left out (MAG-5699). Like every path, the path is decoded here
-// and re-encoded by String(), so "%2F" leaves as "/": the router matches the spec api on the
-// decoded path, and the node gets that same path.
+// base URL's query already sets is left out (MAG-5699). The path goes as the caller wrote it: it is
+// not decoded and encoded again, so an encoded slash ("%2F", either case) reaches the node as "%2F",
+// inside its segment (rulebook Part V §2.2, MAG-5259). A path the join changes, one whose dot segments
+// it resolves, goes decoded and encoded afresh. So does a path Go would not send as written (a
+// character net/http escapes, such as "|"), as every url net/http sends is.
 //
 // The base URL's own path goes exactly as net/http sends the node url itself, the way the JSON-RPC
 // sender, health and the provider checks send it (configuredBasePath): the router never matches it
@@ -77,8 +79,12 @@ func joinURLPath(base, path, reservedQuery string) (string, error) {
 	if relPath == "/" {
 		baseURL.Path, baseURL.RawPath = basePath, baseRawPath
 	} else {
+		relRawPath, asWritten := pathAsWritten(pathURL, relPath)
+		if !asWritten {
+			relRawPath = (&url.URL{Path: relPath}).EscapedPath()
+		}
 		baseURL.Path = basePath + relPath
-		baseURL.RawPath = baseRawPath + (&url.URL{Path: relPath}).EscapedPath()
+		baseURL.RawPath = baseRawPath + relRawPath
 	}
 	// String() sends RawPath, as it is a valid encoding of Path.
 
@@ -92,6 +98,23 @@ func joinURLPath(base, path, reservedQuery string) (string, error) {
 		}
 	}
 	return baseURL.String(), nil
+}
+
+// pathAsWritten is the request path as the caller wrote it, its escapes kept and one leading "/" put
+// before it, when that is relPath, the path the join puts under the base path: when the join resolved
+// no dot segment. EscapedPath is the caller's own encoding whenever Go reads it as a valid one.
+func pathAsWritten(pathURL *url.URL, relPath string) (string, bool) {
+	written := "/" + strings.TrimPrefix(pathURL.EscapedPath(), "/")
+	if decoded, err := url.PathUnescape(written); err != nil || decoded != relPath {
+		return "", false
+	}
+	return written, true
+}
+
+// HasEncodedSlash reports whether an escaped request path holds an encoded slash ("%2F", either case):
+// a path a node may read with that slash inside its segment, as the router sends it (JoinURLPath).
+func HasEncodedSlash(escapedPath string) bool {
+	return strings.Contains(escapedPath, "%2F") || strings.Contains(escapedPath, "%2f")
 }
 
 // configuredBasePath is baseURL's path as the join puts the request path under it: the path net/http
@@ -123,6 +146,27 @@ func NodeURLWithInternalPath(nodeURL, internalPath string) string {
 		return nodeURL + internalPath
 	}
 	return joined
+}
+
+// NodeURLEndsInPath reports whether nodeURL already serves internalPath as it stands: its own path, as
+// net/http writes it on the request line (configuredBasePath), ends in internalPath. The node url's
+// query and a trailing literal slash are not part of that path, so ".../api/v2?api_key=KEY" and
+// ".../api/v2/" end in "/v2" as ".../api/v2" does, and ".../api?next=/v2" does not (MAG-5259). Read
+// as text, the first two were taken for a parent and NodeURLWithInternalPath asked for the path
+// twice. A node url with no host (a gRPC host:port), which NodeURLWithInternalPath appends to as
+// text, is compared as text. An internal path with no leading "/" (a spec's collection label, such
+// as "HTTP-ONLY") is no path, and no url ends in it: the leading "/" is the segment boundary, so
+// ".../apiv2" does not end in "/v2".
+func NodeURLEndsInPath(nodeURL, internalPath string) bool {
+	if !strings.HasPrefix(internalPath, "/") {
+		return false
+	}
+	parsed, err := url.Parse(nodeURL)
+	if err != nil || parsed.Host == "" {
+		return strings.HasSuffix(nodeURL, internalPath)
+	}
+	_, sentPath := configuredBasePath(parsed)
+	return strings.HasSuffix(sentPath, internalPath)
 }
 
 // CollapseLeadingSlashes is path with its leading slashes, however many, made one: "//x" and "x"
