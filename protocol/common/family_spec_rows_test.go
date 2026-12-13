@@ -83,8 +83,10 @@ var declaredDifferences = map[string]string{
 	"CARDANOT rest: spec row cardano.all_inputs_spent gives CHAIN_DOUBLE_SPEND where the Cardano family gives USER_INVALID_REQUEST (for example": cardanoAllInputsSpentDifference,
 	"TEZOS rest: spec row tezos.invalid_signature gives CHAIN_INVALID_SIGNATURE where the Tezos family gives NODE_INTERNAL_ERROR (for example":   tezosInvalidSignatureDifference,
 	"TEZOS rest: spec row tezos.invalid_signature gives CHAIN_INVALID_SIGNATURE where the Tezos family gives USER_INVALID_REQUEST (for example":  tezosInvalidSignatureDifference,
+	"TEZOS: row tezos.invalid_signature gives a write verdict (refused_it); the Tezos family's rows give none":                                   tezosInvalidSignatureWriteDifference,
 	"TEZOST rest: spec row tezos.invalid_signature gives CHAIN_INVALID_SIGNATURE where the Tezos family gives NODE_INTERNAL_ERROR (for example":  tezosInvalidSignatureDifference,
 	"TEZOST rest: spec row tezos.invalid_signature gives CHAIN_INVALID_SIGNATURE where the Tezos family gives USER_INVALID_REQUEST (for example": tezosInvalidSignatureDifference,
+	"TEZOST: row tezos.invalid_signature gives a write verdict (refused_it); the Tezos family's rows give none":                                  tezosInvalidSignatureWriteDifference,
 	"XLM rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives CHAIN_MEMPOOL_FULL (for example":          stellarBadSequenceDifference,
 	"XLM rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives CHAIN_TX_REJECTED (for example":           stellarBadSequenceDifference,
 	"XLM rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives USER_INVALID_REQUEST (for example":        stellarBadSequenceDifference,
@@ -117,6 +119,14 @@ const cardanoAllInputsSpentDifference = "lava-specs #271: Blockfrost's 400 sayin
 const tezosInvalidSignatureDifference = "lava-specs #272: Octez's injection refusal for an invalid signature is " +
 	"CHAIN_INVALID_SIGNATURE instead of NODE_INTERNAL_ERROR (its 500) or USER_INVALID_REQUEST (a 400); " +
 	"the router acts on it from stage all on"
+
+// tezosInvalidSignatureWriteDifference is lava-specs #286's: product ruled Octez's refusal of an
+// operation whose signature is invalid a refused write, so the tezos.invalid_signature row gives
+// refused_it on TEZOS, and on TEZOST through its import, where no family row gives a write verdict
+// (Step 1 moved the family tables as they are). The verdict acts only once TEZOS lists rest in
+// write_rows, from stage all on.
+const tezosInvalidSignatureWriteDifference = "lava-specs #286: product's refused_it verdict for Octez's invalid-signature refusal; " +
+	"it acts only once TEZOS lists rest in write_rows, from stage all on"
 
 // stellarBadSequenceDifference is lava-specs #273's: XLM, and XLMT through its import, read Horizon's
 // tx_bad_seq result code in a 400 from POST /transactions as CHAIN_INVALID_SEQUENCE, the verdict
