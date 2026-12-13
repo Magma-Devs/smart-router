@@ -721,16 +721,25 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	// sent, is no answer: a provider fault, retried and blamed (rulebook Part IV, Appendix C rows 15
 	// and 41; MAG-5248 items 6 and 8). The batch check compares the bytes that went upstream
 	// (httpParams.Body) with the reply as the node sent it, never the client's bytes: see
-	// JSONRPCBatchReplyMismatch.
-	if statusCode >= 200 && statusCode < 300 && !uriGET &&
-		(common.JSONRPCReplyMissing(requestData, responseData) || common.JSONRPCBatchReplyMismatch(httpParams.Body, responseData)) {
-		utils.FormatDebug("direct RPC response holds no JSON-RPC reply to the request",
-			utils.LogAttr("endpoint", endpointIdentifier),
-			utils.LogAttr("status_code", statusCode),
-			utils.LogAttr("response_size", len(responseData)),
-		)
-		return nil, common.NewRouterErrorWrapping(common.RouterErrorNodeMalformedReply,
-			errors.New("the node's reply holds no JSON-RPC reply to the request"))
+	// JSONRPCBatchReplyMismatch. A batch reply that still carries the node's own JSON-RPC error object
+	// is the node's error document, and a read's fault on it is held as any read's is
+	// (batchReplyMismatchError, readFaultInMismatchedBatchReply).
+	if statusCode >= 200 && statusCode < 300 && !uriGET {
+		var noReply error
+		switch {
+		case common.JSONRPCReplyMissing(requestData, responseData):
+			noReply = errors.New(noJSONRPCReplyText)
+		case common.JSONRPCBatchReplyMismatch(httpParams.Body, responseData):
+			noReply = &batchReplyMismatchError{errorDocument: rpcInterfaceMessages.IsJsonrpcErrorReply(responseData)}
+		}
+		if noReply != nil {
+			utils.FormatDebug("direct RPC response holds no JSON-RPC reply to the request",
+				utils.LogAttr("endpoint", endpointIdentifier),
+				utils.LogAttr("status_code", statusCode),
+				utils.LogAttr("response_size", len(responseData)),
+			)
+			return nil, common.NewRouterErrorWrapping(common.RouterErrorNodeMalformedReply, noReply)
+		}
 	}
 
 	// STEP 4: Check response for errors using chainMessage (with actual HTTP status)
@@ -827,6 +836,21 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 
 	return result, nil
 }
+
+// noJSONRPCReplyText is the text of the error the JSON-RPC sender files NODE_MALFORMED_REPLY.
+const noJSONRPCReplyText = "the node's reply holds no JSON-RPC reply to the request"
+
+// batchReplyMismatchError is a 2xx batch reply whose element count or ids do not match the batch the
+// router sent (common.JSONRPCBatchReplyMismatch), which the JSON-RPC sender files NODE_MALFORMED_REPLY.
+// errorDocument is whether the reply still carries the node's own JSON-RPC error object
+// (rpcInterfaceMessages.IsJsonrpcErrorReply), as geth's "batch too large" array of one -32600 does:
+// a read's fault on such a reply is held as any read's error document is
+// (readFaultInMismatchedBatchReply). The reply's bytes are not kept.
+type batchReplyMismatchError struct {
+	errorDocument bool
+}
+
+func (*batchReplyMismatchError) Error() string { return noJSONRPCReplyText }
 
 // answerFailedABCIQuery serves a Tendermint abci_query whose result.response.code is not 0 as the
 // answer it is (rulebook Part IV, Appendix F row F2; MAG-5248 item 10), after the rows have read it:
