@@ -14,13 +14,16 @@ yields (§10 lists those lines), and a later rulebook edit reaches this spec onl
 revision of it. The full reasoning and revision history are in PR #661's commits; revision 5
 (`f5cb4f9b`) has the full reasoning.
 
-**Must-haves 1 and 2 stay in scope** (Omer, 17 Nov 2026): MAG-2673 (Nimrod, in the epic) delivers
-the tags, the change log per tag, pinned loading of a tenant's own source and the dashboard view of
-the loaded version; this spec delivers the compatibility file, the release pair, the bundled commit
-and the loaded-source log and gauge (§6). The router image carries no specs (Nimrod, 8 Dec 2026,
-MAG-6194; §6). MAG-2673 closed on 13 Dec 2026, and letting a pinned source's rows act moved to
-MAG-5609 (Avi; §5.4). After v1.8.0, no spec row acts on live traffic until a release with that gate
-ships (§7 Step 2).
+**Must-haves 1 and 2 stay in scope** (Omer, 17 Nov 2026): MAG-2673 (Nimrod, in the epic) was to
+deliver the tags, the change log per tag, pinned loading of a tenant's own source and the dashboard
+view of the loaded version; this spec delivers the compatibility file, the bundled commit and the
+loaded-source log and gauge (§6). The router image carries no specs (Nimrod, 8 Dec 2026, MAG-6194;
+§6). MAG-2673 closed on 13 Dec 2026 without the tags or the change log per tag: each deployment
+pins a lava-specs commit with `--use-static-spec`, `smartrouter_spec_source_info` names the commit
+a router loaded, and the pin replaces the release pair, a router release naming one tested spec
+version (Avi, MAG-2673). No dashboard shows the loaded version yet. Letting a pinned source's rows
+act moved to MAG-5609 (Avi; §5.4). After v1.8.0, no spec row acts on live traffic until a release
+with that gate ships (§7 Step 2).
 
 **Decisions that depart from the ticket** (MAG-4910 updated 17 and 24 Nov 2026):
 
@@ -668,12 +671,18 @@ text, with the two exceptions step 2 and step 3 name.
 
 - The router's error policies act from its bundle (the lava-specs commit in `--bundled-spec-dir`,
   with its `SPEC_COMMIT`) or from a pinned loaded source (Avi, 13 Dec 2026, MAG-5609). A source is
-  pinned when it's a URL whose ref is a full commit (40 or 64 hex characters), or a folder with a
-  valid `SPEC_COMMIT`. A branch or tag is not pinned: a tag can move, and a URL can't tell a tag
-  from a branch. Rows act only when every loaded source is pinned. Where a bundle is present, its
-  sections win, as on v1.8.0.
-- A source that isn't pinned (`--use-static-spec` at a branch or tag, or a folder without a
-  `SPEC_COMMIT`) supplies api definitions only. None of its rows acts. With no bundle its rows are
+  pinned when it's a magma-devs/lava-specs URL whose ref is a full commit (40 or 64 hex
+  characters) that lava-specs main contains, or a folder with a valid `SPEC_COMMIT`. A branch or
+  tag is not pinned: a tag can move, and a URL can't tell a tag from a branch. A full commit alone
+  is not enough either: GitHub serves every commit of the repository's network under the
+  lava-specs URL, an open PR's head and a fork's commits included, and another repository's URL can
+  name a full commit too. Their rows were never reviewed, so they don't act. How the gate proves
+  the commit is on main is open (§10). A folder's `SPEC_COMMIT` is the folder's own claim, as a
+  bundle's is: whoever writes the folder vouches for it. Rows act only when every loaded source is
+  pinned. Where a bundle is present, its sections win, as on v1.8.0.
+- A source that isn't pinned (`--use-static-spec` at a branch, a tag, a commit lava-specs main
+  doesn't contain or another repository, or a folder without a `SPEC_COMMIT`) supplies api
+  definitions only. None of its rows acts. With no bundle its rows are
   counted; with a bundle, the bundle's sections replace its sections, and the router logs each
   chain whose loaded section differs. Images after v1.8.0 carry no
   bundle (§6), so until MAG-5609's release no row acts there.
@@ -769,15 +778,16 @@ keep the connection rules.
 - Router CI runs the validator over lava-specs main, beside the family check
   (`lava-specs-chain-families.yml`), not required, for that workflow's reason: lava-specs main moves
   on its own.
-- Tags, the change log per tag, pinned loading of a tenant's own source and the dashboard view of
-  the loaded version are MAG-2673's (Nimrod, in the epic; closed 13 Dec 2026). It also decides the
-  release pair (the router version and the lava-specs version tested with it). How a pinned
-  version's rows act moved to MAG-5609 (Avi, 13 Dec 2026; §5.4).
+- MAG-2673 (Nimrod, in the epic) closed on 13 Dec 2026 without tags or a change log per tag: the
+  commit each deployment pins is the version, and it replaces the release pair (the router version
+  and the lava-specs version tested with it; Avi, MAG-2673). The dashboard view of the loaded
+  version isn't built. How a pinned version's rows act moved to MAG-5609 (Avi, 13 Dec 2026; §5.4).
 - No `--use-static-spec` → the bundle, and without one the router refuses to start.
   `--use-static-spec` takes any URL or folder: its api definitions load under the write-method lock
   (§5.3). Once MAG-5609 ships, its `errors` sections act only when it is pinned (§5.4); on main
-  today they never act. So a spec PR's rows are tested at the PR's commit: staged as
-  `--bundled-spec-dir`, or, once MAG-5609 ships, through `--use-static-spec` at that commit's URL.
+  today they never act. So a spec PR's rows are tested at the PR's commit, staged as
+  `--bundled-spec-dir` on a test router. A PR's commit isn't on lava-specs main, so it never counts
+  as pinned (§5.4).
 - At boot the router logs the spec source it loaded (bundled, a URL or a folder) and the commit it
   resolved to, and exports `smartrouter_spec_source_info{kind, source, commit}` = 1. The commit is
   one of:
@@ -790,10 +800,11 @@ keep the connection rules.
   counted, not whether they act: the gate reads the ref, never this commit (§5.4).
 - Helm: `miscellaneous.staticSpecs.enabled` (in `charts/smart-router/values.yaml`) stays `true`, with
   `url` the bare lava-specs URL, which loads its default branch. A deployment pins a version by
-  setting `url` to `https://github.com/magma-devs/lava-specs/tree/<full commit>/`. A tag loads, but
-  its rows don't act (§5.4). Before `reads`, every deployment pins a commit (§7 Step 2). Unpinned,
-  each router resolves the default branch when it starts, so routers of one deployment can run
-  different commits. With it off, a router from an image without specs does not start.
+  setting `url` to `https://github.com/magma-devs/lava-specs/tree/<full commit>/`, at a commit
+  lava-specs main contains. A tag loads, but its rows don't act (§5.4). Before `reads`, every
+  deployment pins a commit (§7 Step 2). Unpinned, each router resolves the default branch when it
+  starts, so routers of one deployment can run different commits. With it off, a router from an
+  image without specs does not start.
 
 ## 7. Rollout
 
@@ -875,9 +886,12 @@ coverage at the family stage as well as the final verdict, per interface. One ex
 (`SpecRowFamilies`). Every other family's row hits count as `spec_only`, and those counts are left
 out of the windows. Today that's Cardano and Tezos, which have no table in router code, and
 Stellar, whose table came after this spec's baseline and stays in router code. Each includes its
-testnets. Their verdicts were settled against the rulebook, and that review is their check. Adding
-tables only to compare against, then deleting them with the rest, would add nothing. On a moved
-family, `spec_only` is a real gap and counts.
+testnets. MAG-4898's rows on any other family join them as they land, EVM's and Substrate's write
+rows first (MAG-4898 comment 33990), so live traffic checks only the six moved families' rows. The
+other rows are checked by the review of their verdicts against the rulebook, by their fixtures, and
+by the router CI family check above, which compares them with main's verdicts but isn't required.
+Adding tables only to compare against, then deleting them with the rest, would add nothing. On a
+moved family, `spec_only` is a real gap and counts.
 
 **Step 2 (switch).** A router setting:
 
@@ -892,7 +906,8 @@ family, `spec_only` is a real gap and counts.
 read from a body (§2.1). Before `reads`, in this order (Avi, 13 Dec 2026, MAG-5609):
 
 1. MAG-4898's researched rows are on lava-specs main (Step 3), so the windows run once, on the full
-   set.
+   set. On a family outside the six moved ones, their hits are left out (Step 1): the windows test
+   only the moved families' rows.
 2. A router release lets a pinned source's rows act (§5.4). This replaces MAG-2673 as the
    prerequisite Omer set on 17 Nov (§6).
 3. Every deployment pins one lava-specs commit (§6) and keeps it for the length of its windows.
@@ -1069,8 +1084,9 @@ there lands; until then they assert main's order with spec rows in place of the 
   schemas, duplicate ids and diamonds resolve as §2.5 says.
 - An unpinned source's `errors` sections never act, valid or not: a URL at a branch or tag, or a
   folder without a `SPEC_COMMIT`, whose section differs from the bundled one changes no verdict and
-  is logged. The same source at a full commit acts (§5.4). A vendor-only regex alternative fails
-  review.
+  is logged. The same source at a full commit lava-specs main contains acts; at an open PR's head,
+  a fork's commit or another repository's commit, it doesn't (§5.4). A vendor-only regex
+  alternative fails review.
 - `smartrouter_spec_source_info` names the bundled `SPEC_COMMIT` with no `--use-static-spec`, the
   commit a repository archive names for a URL, and `unknown` for a folder without `SPEC_COMMIT`.
 - After the switch: Solana's section dropped → `-32005` "Node is unhealthy" still
@@ -1157,9 +1173,10 @@ description names the rule (`stateful`).
 | Docs: verdict names can come from a chain's spec, with no number (`ERROR-REGISTRY-DESIGN.md`, public docs, and `docs/RELAY-END-EVENT.md`'s `error_code` field say "error registry name") | Step 2 |
 | Source evidence and production examples for migrated rows; the R&D owners team for verdict, class, reason and shape review | Step 1 |
 | Signing, so a policy can act from any source (§5.4): MAG-5612, a later ticket | rows must act from a source that isn't pinned |
-| MAG-5609: a release in which a pinned source's rows act (§5.4). The gate moved here from MAG-2673 (Nimrod, in the epic), which closed 13 Dec with tags, a change log per tag, pinned loading of a tenant's own source and the dashboard view of the loaded version. MAG-2673 was the prerequisite Omer set for rows acting on live traffic (17 Nov; §6), and this gate replaces it (Avi, 13 Dec). Images after v1.8.0 carry no specs (Nimrod, 8 Dec, MAG-6194; §6), so on them no row acts until it ships | Step 2 `reads` |
+| MAG-5609: a release in which a pinned source's rows act (§5.4). The gate moved here from MAG-2673 (Nimrod, in the epic), which closed 13 Dec without tags, a change log per tag or the dashboard view of the loaded version: the commit each deployment pins is the version (§6). MAG-2673 was the prerequisite Omer set for rows acting on live traffic (17 Nov; §6), and this gate replaces it (Avi, 13 Dec). Images after v1.8.0 carry no specs (Nimrod, 8 Dec, MAG-6194; §6), so on them no row acts until it ships | Step 2 `reads` |
 | MAG-4898's researched rows on lava-specs main (§7 Step 3; Avi, 13 Dec 2026) | Step 2 `reads` |
 | lava-specs main is unprotected (13 Dec 2026: no ruleset, no required checks or reviews). Once a pinned commit's rows act, §8.1's required checks and owner reviews are what proves a row was approved (§5.4), so they must be enforced on main | Step 2 `reads` |
+| How the gate proves a pinned commit is on lava-specs main (§5.4). The URL can't show it: GitHub serves an open PR's head and a fork's commits under the lava-specs URL. The router could ask the repository at boot (GitHub's compare API, with the router's `--github-token`) and count the rows of a commit main doesn't contain, or the review of each pin could be the only check | Step 2 `reads` |
 | Router tables that came after this spec's baseline (Tron, Stellar and Aptos; `familiesNotYetInSpecs` in `family_spec_rows_test.go`) stay in router code, and the side by side doesn't compare them (`SpecRowFamilies`). Either they move into their specs, or the "tables deleted" setting keeps them (#661 review) | tables deleted |
 | `source="client"` in infra's `docs/SLA-QUERIES.md` and `scripts/investigate.py` and in the dashboard's error pivots (§7 Step 0), in place of today's `source=~"client\|"`: MAG-5598's infra and dashboard steps, once the fleet is on v1.7.4 or later | Step 0's `source` label ships on every router |
 | Signature, duplicate and shape candidates per interface (§5.2, §2.4): MAG-4898's evidence for each | each ships |
@@ -1263,9 +1280,12 @@ the owner of MAG-5256. Revision 19 records Avi's 13 Dec decisions on MAG-5609, t
   (§7 Step 2).
 - `all` needs 7 days of zero write mismatches, not 30, and a row no traffic hit in its window
   passes on fixtures (§5.2, §7, §8.4).
-- `spec_only` on a family whose table Step 1 didn't move is left out of the windows (§7 Step 1).
+- `spec_only` on a family whose table Step 1 didn't move is left out of the windows (§7 Step 1),
+  so the windows test only the six moved families' rows (§7 Step 2).
 
 The same revision brings the doc in line with main as of 13 Dec:
+- MAG-2673 closed without tags, a change log per tag or the dashboard view, and the commit each
+  deployment pins replaces the release pair (intro, §6, §10).
 - MAG-5232 no longer re-sends a write (invariant 1, §8.2).
 - MAG-5601's fallback has shipped (§5.6), and `interface_not_bundled` is reserved (§5.6).
 - Subscription refusals are scored by verdict (§5.7).
@@ -1275,5 +1295,10 @@ The same revision brings the doc in line with main as of 13 Dec:
 - The source gauge's `unknown` cases (§6).
 - Which alert rules are published (§9).
 
-It also adds two open decisions: lava-specs main is unprotected, and the router tables added after
-the baseline (§10). The `schema_version` 1 contract doesn't change.
+Review (13 Dec): a full commit is pinned only when lava-specs main contains it, because GitHub also
+serves an open PR's head and a fork's commits under the lava-specs URL, and how the gate proves it
+is open (§5.4, §6, §8.2, §10).
+
+It also adds three open decisions: lava-specs main is unprotected, how the gate proves a pinned
+commit is on main, and the router tables added after the baseline (§10). The `schema_version` 1
+contract doesn't change.
