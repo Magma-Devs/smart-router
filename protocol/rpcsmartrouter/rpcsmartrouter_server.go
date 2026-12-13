@@ -7406,10 +7406,10 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		// A JSON-RPC or Tendermint RPC read's 5xx that carries the node's own JSON-RPC error is held
 		// until another provider answers the same request, and counts only then, as the same error
 		// inside a 2xx is below (readFaultHolder). So is a redirect the REST sender did not follow on a
-		// read (MAG-5254, restReadRedirectNotFollowed); a write's counts at once, as every other
-		// failure does. Both are held through holdReadFault, which marks the attempt held, so a read
-		// whose every attempt met such a fault still makes its deciding attempt. The router's own
-		// health check, and every other failure, counts at once.
+		// read (MAG-5254, restReadRedirectNotFollowed); a write's or a broadcast's counts at once, as
+		// every other failure does (MAG-6236). Both are held through holdReadFault, which marks the
+		// attempt held, so a read whose every attempt met such a fault still makes its deciding
+		// attempt. The router's own health check, and every other failure, counts at once.
 		if shouldMarkUnhealthy && targetEndpoint != nil {
 			strike := func() { targetEndpoint.MarkUnhealthy(endpointDisableReasonFor(classified)) }
 			heldFault := readFaultInServerErrorDocument(rpcss.listenEndpoint.ApiInterface, chainMessage, err) ||

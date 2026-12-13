@@ -21,8 +21,8 @@ import (
 // got that another provider may answer: a GraphQL read's fault from an errors document (MAG-5417,
 // rpcInterfaceMessages.ReadFaultInErrorsDocument), a JSON-RPC or Tendermint RPC error object or a
 // REST JSON error body the node wrote as its own error document (readFaultInErrorsDocument), a REST
-// read's 2xx that is not the node's answer, and a redirect the REST sender did not follow (MAG-5254;
-// heldReadFault, routersession.ErrRedirectNotFollowed).
+// read's 2xx that is not the node's answer, and a REST read's redirect the sender did not follow
+// (MAG-5254; heldReadFault, restReadRedirectNotFollowed).
 //
 // Such a fault counts toward --bench-after only once another provider has answered the same
 // request: then this provider failed a read another one served, which is what the count is for.
@@ -241,7 +241,8 @@ func isReadRequest(chainMessage chainlib.ChainMessage) bool {
 // decidingAttemptRead reports whether chainMessage is a read that may make a deciding attempt: a read
 // (isReadRequest) that, on REST, is neither a write nor a broadcast (RestMessage.IsRead). A broadcast
 // the spec does not list, a POST to Cosmos SDK's broadcast path, is relayed and retried as a read,
-// and a fault of it can be held (a redirect not followed is held on any request), but it sends a
+// and a fault of it can be held (a JSON error body the node wrote, readFaultInErrorsDocument; a
+// redirect not followed is held on a read only, restReadRedirectNotFollowed), but it sends a
 // transaction: it makes no attempt past its retry budget.
 func decidingAttemptRead(chainMessage chainlib.ChainMessage) bool {
 	if !isReadRequest(chainMessage) {

@@ -1147,7 +1147,7 @@ func TestWrite_AnAnswerAfterARedirectThatChangedTheRequestMayHaveRun(t *testing.
 
 // A write whose server answered with a 307 or a 308 is read by the answer of the redirect's target,
 // as a direct reply (MAG-5256; a write follows a same-site 307 or 308, MAG-5254, Avi 2026-12-08): Go
-// sent the target the same method and body, and the server that redirected did not take the
+// sent the target the same method and body, and the server that redirected says it did not take the
 // request. A 200 is accepted, a 401 or 403 rejected, a 503 may have run.
 func TestWrite_AnAnswerAfterA307Or308IsTheWritesOwn(t *testing.T) {
 	if !rand.Initialized() {

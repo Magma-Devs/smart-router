@@ -954,7 +954,8 @@ func TestRelayEnd_WriteUnknownCodeComesFromATransportError(t *testing.T) {
 
 // A REST write's copy that met a redirect the router did not follow may have run (MAG-6236), so
 // NODE_URL_REFUSED names why the write is unknown. It is named by the redirect, not by the code: a
-// GraphQL url's 404 is NODE_URL_REFUSED too and leaves no write open.
+// GraphQL url's 404 is NODE_URL_REFUSED too, and only a chain's write rows (Sui's) leave a write
+// open on it.
 func TestRelayEnd_WriteUnknownCodeNamesARedirectNotFollowed(t *testing.T) {
 	refused := func(cause error) relayEndAttempt {
 		return relayEndProtocolErrorAttempt(relaycore.RelayError{
