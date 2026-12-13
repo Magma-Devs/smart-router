@@ -58,7 +58,7 @@ type restRouterWriteReply struct {
 
 // requireRESTRouterWriteReply asserts the router's own reply to a REST write (MAG-5256 Expected 2
 // and 3): status, Part I's envelope with code in error.code and error.data.router_error, write_outcome,
-// the guid Router-Guid carries, the outcome header, and no hash on a chain without a formula.
+// the guid Router-Guid carries, the outcome header, and no hash for a body the formula reads none from.
 func requireRESTRouterWriteReply(t *testing.T, read failedReplyClientRead, status int, code chainlib.RouterReplyCode, outcome string) restRouterWriteReply {
 	t.Helper()
 	require.Equal(t, status, read.status, "body=%s", read.body)
@@ -71,7 +71,9 @@ func requireRESTRouterWriteReply(t *testing.T, read failedReplyClientRead, statu
 	require.NotEmpty(t, read.guid)
 	require.Equal(t, read.guid, reply.Error.Data["guid"], "the body's guid is Router-Guid")
 	require.Equal(t, outcome, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
-	// This chain's REST submit has no hash formula on this branch: no header and no field.
+	// restWriteBody's tx_bytes, the bytes "tx", is no transaction, so COSMOSHUB's formula names no
+	// hash: no header and no field. A real transaction's hash reaches the client in
+	// TestRESTWrite_TheClientsTxHashIsTheChainsHashOfItsTransaction (MAG-6266).
 	require.Empty(t, read.header.Get(common.TX_HASH_HEADER_NAME))
 	require.NotContains(t, reply.Error.Data, "tx_hash")
 	require.Empty(t, read.nodeError, "the router's own reply is not a node's error")
