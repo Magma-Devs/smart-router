@@ -38,6 +38,9 @@ func benchmarkRestoreCallerIDs(b *testing.B, idFirst bool, size int) {
 }
 
 func BenchmarkRestoreCallerIDs_IDFirst_52MB(b *testing.B) { benchmarkRestoreCallerIDs(b, true, 52<<20) }
-func BenchmarkRestoreCallerIDs_IDLast_52MB(b *testing.B)  { benchmarkRestoreCallerIDs(b, false, 52<<20) }
-func BenchmarkRestoreCallerIDs_IDFirst_1MB(b *testing.B)  { benchmarkRestoreCallerIDs(b, true, 1<<20) }
-func BenchmarkRestoreCallerIDs_IDLast_1MB(b *testing.B)   { benchmarkRestoreCallerIDs(b, false, 1<<20) }
+
+func BenchmarkRestoreCallerIDs_IDLast_52MB(b *testing.B) { benchmarkRestoreCallerIDs(b, false, 52<<20) }
+
+func BenchmarkRestoreCallerIDs_IDFirst_1MB(b *testing.B) { benchmarkRestoreCallerIDs(b, true, 1<<20) }
+
+func BenchmarkRestoreCallerIDs_IDLast_1MB(b *testing.B) { benchmarkRestoreCallerIDs(b, false, 1<<20) }

@@ -506,14 +506,22 @@ func TestUpstreamID_ABatchWithAnIDTheRouterDoesNotReplaceGoesWhole(t *testing.T)
 		runs       int32
 		reply      string
 	}{
-		{name: "a write under an object id, which the node refuses", body: "[" + read + "," + write(`"id":{"a":1}`) + "]", runs: 0,
-			reply: "[" + readAnswer + `,{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request"}}]`},
-		{name: "a write under a boolean id, which the node runs", body: "[" + read + "," + write(`"id":true`) + "]", runs: 2,
-			reply: "[" + readAnswer + `,{"jsonrpc":"2.0","id":true,"result":` + hash + `}]`},
-		{name: "a write with a second id", body: "[" + read + "," + write(`"id":2,"ID":3`) + "]", runs: 2,
-			reply: "[" + readAnswer + `,{"jsonrpc":"2.0","id":2,"result":` + hash + `}]`},
-		{name: "a read with a second id", body: `[{"jsonrpc":"2.0","id":1,"Id":4,"method":"eth_chainId","params":[]},` + write(`"id":2`) + "]", runs: 2,
-			reply: "[" + readAnswer + `,{"jsonrpc":"2.0","id":2,"result":` + hash + `}]`},
+		{
+			name: "a write under an object id, which the node refuses", body: "[" + read + "," + write(`"id":{"a":1}`) + "]", runs: 0,
+			reply: "[" + readAnswer + `,{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request"}}]`,
+		},
+		{
+			name: "a write under a boolean id, which the node runs", body: "[" + read + "," + write(`"id":true`) + "]", runs: 2,
+			reply: "[" + readAnswer + `,{"jsonrpc":"2.0","id":true,"result":` + hash + `}]`,
+		},
+		{
+			name: "a write with a second id", body: "[" + read + "," + write(`"id":2,"ID":3`) + "]", runs: 2,
+			reply: "[" + readAnswer + `,{"jsonrpc":"2.0","id":2,"result":` + hash + `}]`,
+		},
+		{
+			name: "a read with a second id", body: `[{"jsonrpc":"2.0","id":1,"Id":4,"method":"eth_chainId","params":[]},` + write(`"id":2`) + "]", runs: 2,
+			reply: "[" + readAnswer + `,{"jsonrpc":"2.0","id":2,"result":` + hash + `}]`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var runs [2]atomic.Int32
