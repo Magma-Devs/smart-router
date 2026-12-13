@@ -1046,7 +1046,8 @@ reading was the wrong one.
   others also answers it for a new block's hash. TON's `{"ok":false}` is not read. TON's
   `/sendBoc` refuses with a 500, which this section already reads.
 - An **empty 2xx** to a write is still served as the answer and still ends a broadcast, as is a
-  plain-text or binary 2xx. §9.5 explains why only HTML is read.
+  plain-text or binary 2xx, unless the write's chain declares `plain_text` and the list does not
+  name the write (§9.5, MAG-6260). §9.5 explains why only HTML is read on every chain.
 - A 5xx whose body is the JSON literal `null` passes `json.Valid` and reaches the client as the
   node's reply (MAG-4060).
 - Cross-validation counts only successes toward a quorum, so on a REST interface under a CV
@@ -1069,10 +1070,10 @@ The REST parser sets `RestMessage.IsWrite` from the spec, so the one check that 
 results manager and cross-validation all call gives the same verdict. The sender flags the reply
 as a node error as well, so the health gate never counts it as proof the endpoint served. The
 registry reads it as retryable and not the endpoint's fault, so the provider is not scored. When
-every provider answers the same, a provider's reply goes back unchanged, with
-`router-identified-node-error: true`.
+every provider answers the same, no copy served the write, and the client gets the router's
+`OUTCOME_UNKNOWN` reply, HTTP 500 with `Router-Write-Outcome: unknown` (MAG-5256).
 
-**An empty 2xx is not read, on purpose.** A gateway can send one, but it is also the normal
+**An empty 2xx is not read on every chain, on purpose.** A gateway can send one, but it is also the normal
 success of real writes:
 
 | Chain, endpoint | Success reply |
@@ -1084,9 +1085,10 @@ As a node error, an empty 2xx would make those writes wait for every sibling, an
 that hangs or fails it turns an accepted write into an "unclear" reply at the end of the write
 budget: 500 "unclear" at 60 s instead of 200 at 0.01 s. Telling a
 gateway's empty 200 from a node's needs the spec to say which write endpoints always answer
-with a body; that is a separate change.
+with a body, and `plain_text` says it (below).
 
-Every other 2xx body also stays a success, because real chains answer a write with it:
+On a chain that declares nothing, every other 2xx body also stays a success, because real chains
+answer a write with it:
 
 | Chain, endpoint | Success reply |
 |---|---|
@@ -1097,6 +1099,18 @@ Every other 2xx body also stays a success, because real chains answer a write wi
 
 The response headers (`Content-Type: text/html`, Cloudflare's `cf-mitigated`) are not read: the
 shared check receives only the body and the status.
+
+**A chain that declares `plain_text` reads its writes' 2xx as JSON only** (MAG-6260, decision 2
+of MAG-5256; Avi, 2026-12-06), through the opt-in its reads follow (§9.6): on a write the list
+does not name, a 2xx that is not valid JSON, an empty or plain-text body included, is not the
+node's answer (`RestMessage.IsNotTheNodesWriteAnswer`). Any valid JSON value is an answer, a bare
+string included, and a 204 or 205, empty by protocol, stays a success. The sender and the results
+manager read such a reply as they read an HTML page above: a node error, retryable and not the
+endpoint's fault, so it does not end the broadcast. When no copy served the write, the write's
+outcome reads such a copy as one that may have run, and the client gets the router's
+`OUTCOME_UNKNOWN` reply, HTTP 500 with `Router-Write-Outcome: unknown`. A chain whose writes answer
+with no body or with text (Beacon's block publish, Esplora's txid) names those writes in the list,
+as `"POST /eth/v2/beacon/blocks"`, and keeps them as successes.
 
 A read's 2xx is read by §9.6: an HTML page is its answer unless its chain declared `plain_text`.
 
@@ -1122,7 +1136,8 @@ answer (below). GraphQL reads its own rows (MAG-5121) and is unchanged.
 
 **The JSON-only rule is a chain's opt-in.** A chain whose spec's errors section declares `plain_text`,
 an empty list included, reads its REST reads' 2xx answers as JSON only, except on the methods the list
-names; any valid JSON value is an answer, a bare string included (R-D6). A chain that declares nothing
+names; any valid JSON value is an answer, a bare string included (R-D6). Its writes' 2xx follow the
+same list (§9.5, MAG-6260). A chain that declares nothing
 keeps every 2xx body as the answer, an HTML page included: some chains serve stored documents, HTML
 among them (Arweave's transaction data), and only the chain's list can say which reads those are.
 The opt-in does not wait on the spec rows' stage, whose go/no-go reads node errors only and cannot see
@@ -1133,8 +1148,8 @@ chain is opted in too, whatever its `inherit` says (PRD §2.1, revision 15), and
 methods. The validator refuses an entry that
 is not `"VERB name"` (the verb, one space, then the api's name as the spec writes it, spaces
 included) or that names no REST api the chain or an import declares
-(`specvalidate.plainTextAPIs`): the list matches a read's method exactly, so a typo would leave the
-read it meant JSON-only.
+(`specvalidate.plainTextAPIs`): the list matches a read's or a write's method exactly, so a typo
+would leave the read or the write it meant JSON-only.
 
 **Redirects: a read follows its own site's, a write its own site's 307 or 308** (Avi, 2026-12-06 and
 2026-12-08). A REST read follows a redirect to the configured url's own host or a subdomain of it

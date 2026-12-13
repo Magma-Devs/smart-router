@@ -87,8 +87,10 @@ const (
 //   - not sent: the transport's proof that no byte of it left the router, read from the error's type
 //     (restTransportEvidence), never from its text;
 //   - may have run: anything else. Every 5xx, whatever its body (a Horizon 503 included), a 429, a
-//     bare 404, 405, 409 or 410, a 1xx or 3xx, any other 4xx, and a 2xx that is an HTML page
-//     (rpcInterfaceMessages.RestWriteReplyIsHTMLPage).
+//     bare 404, 405, 409 or 410, a 1xx or 3xx, any other 4xx, a 2xx that is an HTML page
+//     (rpcInterfaceMessages.RestWriteReplyIsHTMLPage), and on a chain that declares plain_text a
+//     2xx that is not JSON, an empty or plain-text one included, unless the list names the write
+//     (RestMessage.IsNotTheNodesWriteAnswer, MAG-6260).
 //
 // The node's own verdict, which a chain row claimed under its status and the registry flags as the
 // node's answer (Aptos's 507 mempool_is_full, common.ChainClaimsServerErrorReply), goes back as it
@@ -100,8 +102,10 @@ const (
 // Tron's refusal) goes back as today, keeping main's handling beside a copy that may have run too, as
 // JSON-RPC's 2xx answer does. Once the rows ship, a copy a row reads as refusing the write is
 // refused, and every other copy the statuses above leave to the rows may have run. An empty or
-// plain-text 2xx is a success, as it is today: it is the normal answer of some chains' writes
-// (Ethereum Beacon, Algorand's async submit, Esplora, Arweave).
+// plain-text 2xx follows the chain's plain_text opt-in (MAG-6260; Avi, 2026-12-06): on a chain that
+// declares plain_text it may have run, unless the list names the write; on any other chain it is a
+// success, as it was before: it is the normal answer of some chains' writes (Ethereum Beacon,
+// Algorand's async submit, Esplora, Arweave), and only the chain's list can say which.
 //
 // The client of an unknown or not-sent REST write gets the router's own reply in Part I's envelope
 // (restWriteOutcomeReply): HTTP 500 and OUTCOME_UNKNOWN for an unknown one, with Part I's sentence.
@@ -535,8 +539,10 @@ func alreadyKnownVerdict(verdict *common.RouterError) bool {
 //     is on JSON-RPC. A 400 that says the sequence is used beside a sibling's 503 or 409 is the
 //     sibling holding the transaction;
 //   - anything else may have run: every other 5xx whatever its body, a bare 404, 405, 409, 410, a 1xx
-//     or 3xx, any other 4xx, and a 2xx that is not JSON (an HTML page, which the REST sender makes a
-//     node error; an empty or plain-text 2xx is a success, not a copy that failed).
+//     or 3xx, any other 4xx, and a 2xx that is not JSON that the REST sender made a node error
+//     (RestMessage.IsNotTheNodesWriteAnswer): an HTML page, and on a chain that declares plain_text an
+//     empty or plain-text body the list does not name (MAG-6260). Any other empty or plain-text 2xx
+//     is a success, not a copy that failed.
 func readRESTWriteCopy(reply restWriteReply, rows *restWriteRows) (jsonRPCAnswer, copyEvidence) {
 	status, body := reply.status, reply.body
 	is2xx := status >= http.StatusOK && status < http.StatusMultipleChoices
