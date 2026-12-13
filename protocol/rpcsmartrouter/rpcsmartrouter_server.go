@@ -1708,7 +1708,8 @@ var (
 	// errUnclearWriteMayHaveRun: every endpoint came back before a deadline, none with an answer,
 	// and at least one answered with an error that the chain's write rows read as "may have run"
 	// (MAG-4909): the network refused it after submission, two transactions competed for an object,
-	// or the node failed after it may have sent it. Nothing timed out and no connection broke.
+	// or the node failed after it may have sent it. A REST write's redirect the router did not follow
+	// is one too (MAG-6236). Nothing timed out and no connection broke.
 	errUnclearWriteMayHaveRun = &unclearWriteError{reason: "a node's answer does not show whether the transaction ran"}
 	// errUnclearWriteNoAnswer: every endpoint came back before a deadline, none with an answer, and
 	// what leaves the outcome open is neither a timeout nor a broken connection: a cancellation, or
@@ -1800,6 +1801,15 @@ func isGRPCWrite(protocolMessage chainlib.ProtocolMessage) bool {
 // Evaluated here rather than in the results manager because a failed request reaches the client
 // through either of two branches in SendParsedRelay; deciding once keeps that invisible.
 func unclearWriteOutcomeFor(protocolMessage chainlib.ProtocolMessage, relayProcessor *relaycore.RelayProcessor) *unclearWriteError {
+	return unclearWriteOutcome(protocolMessage, relayProcessor, true)
+}
+
+// unclearWriteOutcome is unclearWriteOutcomeFor's rule. redirectLeavesItOpen says whether a REST copy
+// that met a redirect the router did not follow leaves the outcome open by itself (MAG-6236).
+// mainsHandling asks with false and so keeps main's reading: beside a node's answer under a 2xx, such
+// a copy does not make the write unknown by itself, as a sibling's 503 does not. Either way, when the
+// outcome is open the copy counts as "may have run" in the reason.
+func unclearWriteOutcome(protocolMessage chainlib.ProtocolMessage, relayProcessor *relaycore.RelayProcessor, redirectLeavesItOpen bool) *unclearWriteError {
 	if chainlib.GetStateful(protocolMessage) != common.CONSISTENCY_SELECT_ALL_PROVIDERS {
 		return nil
 	}
@@ -1833,6 +1843,17 @@ func unclearWriteOutcomeFor(protocolMessage chainlib.ProtocolMessage, relayProce
 		// classified by below names no cause and would read UNKNOWN_ERROR.
 		if requestNeverSent(protocolError.Err) {
 			continue
+		}
+		// A redirect the REST sender did not follow (MAG-5254: a same-site 301, 302 or 303, or any
+		// redirect off the url's own site): the write reached the url, and a redirect, whatever its
+		// status, does not prove the node behind it did not run the transaction first, so the copy may
+		// have run (MAG-6236). It leaves the outcome open unless the caller keeps main's reading
+		// (redirectLeavesItOpen).
+		if errors.Is(protocolError.Err, routersession.ErrRedirectNotFollowed) {
+			if redirectLeavesItOpen {
+				cutOffMidDelivery = true
+			}
+			cutOffs.mayHaveRun++
 		}
 		var httpErr *routersession.HTTPStatusError
 		isStatus := errors.As(protocolError.Err, &httpErr)
@@ -2106,7 +2127,7 @@ type writeCutOffs struct {
 	// the node may hold the transaction and its answer did not come back.
 	lost int
 	// mayHaveRun: the endpoint answered with an error the chain's write rows read as "may have run"
-	// (writeCopyMayHaveRun).
+	// (writeCopyMayHaveRun), or a REST write's redirect the router did not follow (MAG-6236).
 	mayHaveRun int
 }
 
@@ -7384,14 +7405,15 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		//
 		// A JSON-RPC or Tendermint RPC read's 5xx that carries the node's own JSON-RPC error is held
 		// until another provider answers the same request, and counts only then, as the same error
-		// inside a 2xx is below (readFaultHolder). So is a redirect the REST sender did not follow
-		// (MAG-5254). Both are held through holdReadFault, which marks the attempt held, so a read
-		// whose every attempt met such a fault still makes its deciding attempt. The router's own
-		// health check, and every other failure, counts at once.
+		// inside a 2xx is below (readFaultHolder). So is a redirect the REST sender did not follow on a
+		// read (MAG-5254, restReadRedirectNotFollowed); a write's or a broadcast's counts at once, as
+		// every other failure does (MAG-6236). Both are held through holdReadFault, which marks the
+		// attempt held, so a read whose every attempt met such a fault still makes its deciding
+		// attempt. The router's own health check, and every other failure, counts at once.
 		if shouldMarkUnhealthy && targetEndpoint != nil {
 			strike := func() { targetEndpoint.MarkUnhealthy(endpointDisableReasonFor(classified)) }
 			heldFault := readFaultInServerErrorDocument(rpcss.listenEndpoint.ApiInterface, chainMessage, err) ||
-				errors.Is(err, routersession.ErrRedirectNotFollowed)
+				restReadRedirectNotFollowed(chainMessage, err)
 			if routerHealthCheck || !heldFault || !holdReadFault(ctx, strike) {
 				strike()
 			}

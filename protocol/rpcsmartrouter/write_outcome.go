@@ -293,10 +293,12 @@ func writeVerdictFor(protocolMessage chainlib.ProtocolMessage, relayProcessor *r
 }
 
 // mainsHandling is main's verdict for a write a copy answered with the node's own reply: unknown when
-// main's rule finds the outcome unclear (unclearWriteOutcomeFor), else none, and that reply is
-// forwarded as it came.
+// main's rule finds the outcome unclear (unclearWriteOutcome), else none, and that reply is
+// forwarded as it came. A REST copy that met a redirect the router did not follow does not make it
+// unclear by itself, as on main (MAG-6236): beside an already-known answer under a 2xx, it is read as
+// a sibling's 503 is, and that answer goes back.
 func mainsHandling(protocolMessage chainlib.ProtocolMessage, relayProcessor *relaycore.RelayProcessor) (writeVerdict, bool) {
-	if unclear := unclearWriteOutcomeFor(protocolMessage, relayProcessor); unclear != nil {
+	if unclear := unclearWriteOutcome(protocolMessage, relayProcessor, false); unclear != nil {
 		return writeVerdict{outcome: writeOutcomeUnknown, unclear: unclear}, true
 	}
 	return writeVerdict{}, false
