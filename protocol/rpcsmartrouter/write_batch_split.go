@@ -607,7 +607,8 @@ type writeCopy struct {
 	nullIDRefusal bool
 	// wholeRefusal is the copy's one error element when its 2xx array refuses a part of two writes or
 	// more whole (wholePartRefusal), read as one object answering the part: it gives every write that
-	// copy's verdict, as a copy's non-array reply does (Part I R-O).
+	// copy's verdict, as R-O has a copy's non-array reply do. R-O itself reads such an array per
+	// element; wholePartRefusal says why this departs from it.
 	wholeRefusal []byte
 }
 
@@ -615,10 +616,12 @@ type writeCopy struct {
 // more (elements), when that reply is the node refusing the part whole as the sender reads it
 // (wireRequest.refusesWholeWriteBatch): a 2xx array of one error element under null, with no id, or
 // under the id of one of the part's requests, which answers says it carried on the router's ids. Such
-// a reply is the node's answer for the whole part, as one error object answering it is (Part I R-O:
-// "A copy's non-array reply follows the single-write rules: it gives every write element that copy's
-// verdict"), not an array with no element for a write (MAG-5279, review item 957-2). ok is false
-// otherwise.
+// a reply is read as the node's answer for the whole part, as a copy's one error object answering it
+// would be (Part I R-O: "A copy's non-array reply follows the single-write rules: it gives every write
+// element that copy's verdict"), not as an array with no element for a write (MAG-5279, review item
+// 957-2). This departs on purpose from R-O, which reads a write part's array per element and counts
+// the copy once as C5, as refusesWholeWriteBatch departs from it for a whole batch: a node's refusal
+// of a whole write batch is read as main reads it. ok is false otherwise.
 func wholePartRefusal(status int, trimmed []byte, elements []chainlib.BatchElement, answers []int) (element []byte, ok bool) {
 	if status < http.StatusOK || status >= http.StatusMultipleChoices || len(elements) < 2 || !wholeBatchRefusal(trimmed) {
 		return nil, false

@@ -305,9 +305,10 @@ func TestWriteBatch_ANodesRefusalOfTheWholeBatchIsItsAnswer(t *testing.T) {
 
 // A split batch's write part of two writes that every primary refuses whole is read the same way: no
 // strike, and the read gets its node's answer. The copies' one element is read as one object for every
-// write of the part (Part I R-O), not as an array with no element for a write, which may have run: a
-// write the node's element names gets that element under the caller's id, and a write it names none
-// for gets the router's NODE_REPLY_UNFRAMED element, rejected.
+// write of the part, as R-O has a non-array reply be (on purpose not R-O's per-element reading, see
+// wholePartRefusal), not as an array with no element for a write, which may have run: a write the
+// node's element names gets that element under the caller's id, and a write it names none for gets the
+// router's NODE_REPLY_UNFRAMED element, rejected.
 func TestWriteBatchSplit_AWritePartRefusedWholeIsTheNodesAnswer(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()

@@ -708,13 +708,14 @@ func (r *wireRequest) restoreArray(reply, trimmed []byte, offset int) ([]byte, e
 // answers a batch over its limit so, before it runs any of its requests: an array of one -32600
 // "batch too large" under the first call's id (rpc/handler.go, respondWithBatchTooLarge).
 //
-// Such a reply is read as main reads it, and as one well-formed error object answering a batch is
-// (Part I R-O): the node's answer for the whole batch, read by its code, not a reply that answers
-// another batch (MAG-5279, review item 957-2). So no copy of the write is failed as the provider's
-// fault, and the client gets the node's reply with the caller's id back on its element. A batch of
-// reads is not read so: its such reply stays the provider's fault (C5), held as a read's is. A short
-// array of results, an element under an id the router did not send, and an array of two elements or
-// more still do not pair.
+// Such a reply is read as main reads it: the node's answer for the whole batch, read by its code, not
+// a reply that answers another batch (MAG-5279, review item 957-2). So no copy of the write is failed
+// as the provider's fault, and the client gets the node's reply with the caller's id back on its
+// element. This departs on purpose from Part I R-O for a batch that holds a write: R-O's batch-shape
+// rule (Q142) makes any array shorter than the batch C5 at once, and reads by its code only a single
+// error object that is not an array. A batch of reads keeps R-O's reading: its such reply stays the
+// provider's fault (C5), held as a read's is. A short array of results, an element under an id the
+// router did not send, and an array of two elements or more still do not pair.
 func (r *wireRequest) refusesWholeWriteBatch(trimmed []byte, ids []replyID, elements int, byWire map[string]int) bool {
 	if !r.batch || !r.holdsWrite || len(r.elements) < 2 || elements != 1 {
 		return false
