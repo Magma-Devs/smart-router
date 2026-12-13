@@ -3686,11 +3686,12 @@ func (csm *ConsumerSessionManager) getValidConsumerSessionsWithProviderFromBacku
 
 	currentEpoch := csm.atomicReadCurrentEpoch() // reading the epoch here while locked, to get the epoch of the pairing.
 	if ignoredProviders.currentEpoch < currentEpoch {
-		utils.FormatDebug("ignoredProviders epoch is not the current epoch, resetting ignoredProviders", utils.Attribute{Key: "ignoredProvidersEpoch", Value: ignoredProviders.currentEpoch}, utils.Attribute{Key: "currentEpoch", Value: currentEpoch}, utils.LogAttr("GUID", ctx))
-		ignoredProviders.providers = make(map[string]struct{}) // reset the old providers as epochs changed so we have a new pairing list.
+		// The epoch advanced after this selection built its set. The set is kept: a provider is
+		// named in the config, so a name means the same provider in the next epoch, and a provider
+		// the caller left out or this request already tried stays out. Only the stamp moves.
 		ignoredProviders.currentEpoch = currentEpoch
 	}
-	// After the reset, which forgets every provider set aside: see GetSessionsOptions.RequiredBlock.
+	// See GetSessionsOptions.RequiredBlock.
 	csm.ignoreProvidersBelowRequiredBlock(ctx, ignoredProviders)
 
 	// Check if backup providers exist
@@ -3851,13 +3852,14 @@ func (csm *ConsumerSessionManager) getValidConsumerSessionsWithProvider(ctx cont
 
 	currentEpoch := csm.atomicReadCurrentEpoch() // reading the epoch here while locked, to get the epoch of the pairing.
 	if ignoredProviders.currentEpoch < currentEpoch {
-		utils.FormatDebug("ignoredProviders epoch is not the current epoch, resetting ignoredProviders", utils.Attribute{Key: "ignoredProvidersEpoch", Value: ignoredProviders.currentEpoch}, utils.Attribute{Key: "currentEpoch", Value: currentEpoch}, utils.LogAttr("GUID", ctx))
-		ignoredProviders.providers = make(map[string]struct{}) // reset the old providers as epochs changed so we have a new pairing list.
+		// The epoch advanced after this selection built its set. The set is kept: a provider is
+		// named in the config, so a name means the same provider in the next epoch, and a provider
+		// the caller left out or this request already tried stays out. Only the stamp moves.
 		ignoredProviders.currentEpoch = currentEpoch
 	}
-	// After the reset, which forgets every provider set aside, and before anything below ranks a
-	// candidate: every path below (the group-diverse ranking, plain selection and the refill) reads
-	// the ignored set, so this one call keeps all of them off a provider below the required block.
+	// Before anything below ranks a candidate: every path below (the group-diverse ranking, plain
+	// selection and the refill) reads the ignored set, so this one call keeps all of them off a
+	// provider below the required block.
 	csm.ignoreProvidersBelowRequiredBlock(ctx, ignoredProviders)
 
 	// Fetch provider addresses. When a cross-validation policy requires group diversity (minGroups > 1)
