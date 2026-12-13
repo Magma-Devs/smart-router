@@ -1197,4 +1197,5 @@ chosen where the router is deployed (§5.4, §5.6, §6, §7, §10). Revision 18 
 decision on MAG-5256 (its decision 2, built by MAG-6260): `plain_text` reads a REST write's 2xx
 too, so on a chain that declares it a write's 2xx that is not valid JSON, an empty or plain-text
 one included, may have run unless the list names the write (§2.1). The schema does not change: an
-entry already names any REST api, a write included.
+entry already names any REST api, a write included. Avi approved this contract change on 6 Dec, as
+the owner of MAG-5256.
