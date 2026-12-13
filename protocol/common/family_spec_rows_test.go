@@ -77,8 +77,20 @@ var interfaceTablesNotYetInSpecs = map[ChainFamily]map[TransportType]string{
 // that follows it, so it covers that verdict and no longer one. A declaration that no longer matches
 // a difference fails, so the list can't go stale.
 var declaredDifferences = map[string]string{
-	"CARDANO rest: spec row blockfrost.not_found gives class C3/not_found where the Cardano family gives NODE_DATA_NOT_HELD (for example":  blockfrostNotFoundDifference,
-	"CARDANOT rest: spec row blockfrost.not_found gives class C3/not_found where the Cardano family gives NODE_DATA_NOT_HELD (for example": blockfrostNotFoundDifference,
+	"CARDANO rest: spec row blockfrost.not_found gives class C3/not_found where the Cardano family gives NODE_DATA_NOT_HELD (for example":        blockfrostNotFoundDifference,
+	"CARDANOT rest: spec row blockfrost.not_found gives class C3/not_found where the Cardano family gives NODE_DATA_NOT_HELD (for example":       blockfrostNotFoundDifference,
+	"CARDANO rest: spec row cardano.all_inputs_spent gives CHAIN_DOUBLE_SPEND where the Cardano family gives USER_INVALID_REQUEST (for example":  cardanoAllInputsSpentDifference,
+	"CARDANOT rest: spec row cardano.all_inputs_spent gives CHAIN_DOUBLE_SPEND where the Cardano family gives USER_INVALID_REQUEST (for example": cardanoAllInputsSpentDifference,
+	"TEZOS rest: spec row tezos.invalid_signature gives CHAIN_INVALID_SIGNATURE where the Tezos family gives NODE_INTERNAL_ERROR (for example":   tezosInvalidSignatureDifference,
+	"TEZOS rest: spec row tezos.invalid_signature gives CHAIN_INVALID_SIGNATURE where the Tezos family gives USER_INVALID_REQUEST (for example":  tezosInvalidSignatureDifference,
+	"TEZOST rest: spec row tezos.invalid_signature gives CHAIN_INVALID_SIGNATURE where the Tezos family gives NODE_INTERNAL_ERROR (for example":  tezosInvalidSignatureDifference,
+	"TEZOST rest: spec row tezos.invalid_signature gives CHAIN_INVALID_SIGNATURE where the Tezos family gives USER_INVALID_REQUEST (for example": tezosInvalidSignatureDifference,
+	"XLM rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives CHAIN_MEMPOOL_FULL (for example":          stellarBadSequenceDifference,
+	"XLM rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives CHAIN_TX_REJECTED (for example":           stellarBadSequenceDifference,
+	"XLM rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives USER_INVALID_REQUEST (for example":        stellarBadSequenceDifference,
+	"XLMT rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives CHAIN_MEMPOOL_FULL (for example":         stellarBadSequenceDifference,
+	"XLMT rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives CHAIN_TX_REJECTED (for example":          stellarBadSequenceDifference,
+	"XLMT rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives USER_INVALID_REQUEST (for example":       stellarBadSequenceDifference,
 }
 
 // blockfrostNotFoundDifference is lava-specs #246's: CARDANO, and CARDANOT through its import, read
@@ -87,6 +99,34 @@ var declaredDifferences = map[string]string{
 // verdict changes only when Cardano moves to the reads stage.
 const blockfrostNotFoundDifference = "lava-specs #246: Blockfrost's documented not-found 404 is CHAIN_CARDANO_NOT_FOUND " +
 	"(C3, not_found), not NODE_DATA_NOT_HELD; the router acts on it from the reads stage on"
+
+// cardanoAllInputsSpentDifference is lava-specs #271's: CARDANO, and CARDANOT through its import, read
+// Blockfrost's 400 from POST /tx/submit whose message carries the Conway mempool rule's "All inputs
+// are spent" as CHAIN_DOUBLE_SPEND, where the Cardano family reads the 400 as USER_INVALID_REQUEST.
+// Neither verdict is retried, and both forward the node's answer. The row is a write row, so the
+// router acts on it only at stage all.
+const cardanoAllInputsSpentDifference = "lava-specs #271: Blockfrost's 400 saying all inputs are spent is " +
+	"CHAIN_DOUBLE_SPEND instead of USER_INVALID_REQUEST; the router acts on it from stage all on"
+
+// tezosInvalidSignatureDifference is lava-specs #272's: TEZOS, and TEZOST through its import, read
+// Octez's refusal of an injected operation, "The operation signature is invalid", as
+// CHAIN_INVALID_SIGNATURE, which is not retried. The Tezos family reads the 500 Octez answers with as
+// NODE_INTERNAL_ERROR, which is retried, and the same text under a 400 as USER_INVALID_REQUEST: the
+// row names no status, so the check compares both. The row is a write row, so the router acts on it
+// only at stage all.
+const tezosInvalidSignatureDifference = "lava-specs #272: Octez's injection refusal for an invalid signature is " +
+	"CHAIN_INVALID_SIGNATURE instead of NODE_INTERNAL_ERROR (its 500) or USER_INVALID_REQUEST (a 400); " +
+	"the router acts on it from stage all on"
+
+// stellarBadSequenceDifference is lava-specs #273's: XLM, and XLMT through its import, read Horizon's
+// tx_bad_seq result code in a 400 from POST /transactions as CHAIN_INVALID_SEQUENCE, the verdict
+// stellar-rpc's "ERROR txBAD_SEQ" already gets, where the Stellar family reads the 400 as
+// USER_INVALID_REQUEST. The check also builds replies that pair the row's code with the family's
+// texts, which only rpcInterfaceMessages.CheckStellarResponseError writes, for a stellar-rpc
+// sendTransaction reply (TRY_AGAIN_LATER and ERROR); the row's code wins there too, and a Horizon reply
+// never carries them. POST /transactions is a write, so the router acts on the row only at stage all.
+const stellarBadSequenceDifference = "lava-specs #273: Horizon's tx_bad_seq in a 400 from POST /transactions is " +
+	"CHAIN_INVALID_SEQUENCE instead of the Stellar family's verdicts; the router acts on it from stage all on"
 
 // applyDeclaredDifferences drops the differences a declaration covers, and returns the declarations
 // that covered none.
