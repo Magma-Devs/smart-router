@@ -150,6 +150,39 @@ func TestJSONRPCBatchReplyMismatch(t *testing.T) {
 	require.False(t, JSONRPCBatchReplyMismatch([]byte(withNotification), []byte(`[{"id":1,"error":{"code":-32602,"message":"invalid params"}}]`)))
 }
 
+// 956-13: the node refusing a whole batch with one error element, as geth refuses a batch over its
+// limit (rpc/handler.go respondWithBatchTooLarge), which the sender reads, for a write batch, as the
+// node's error reply.
+func TestJSONRPCBatchRefusedWhole(t *testing.T) {
+	const batch = `[{"jsonrpc":"2.0","id":"w1","method":"a"},{"jsonrpc":"2.0","id":2,"method":"b"}]`
+	for _, tc := range []struct {
+		name, request, body string
+		refused             bool
+	}{
+		{"geth's reply, under the first call's id", batch, `[{"jsonrpc":"2.0","id":"w1","error":{"code":-32600,"message":"batch too large"}}]`, true},
+		{"under another call's id", batch, `[{"jsonrpc":"2.0","id":2,"error":{"code":-32600,"message":"batch too large"}}]`, true},
+		{"under id null", batch, `[{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"batch too large"}}]`, true},
+		{"with no id", batch, `[{"jsonrpc":"2.0","error":{"code":-32600,"message":"batch too large"}}]`, true},
+		{"beside a null result", batch, `[{"jsonrpc":"2.0","id":"w1","result":null,"error":{"code":-32600,"message":"batch too large"}}]`, true},
+		{"after leading whitespace", " \n" + batch, "\r\n" + `[{"id":"w1","error":{"code":-32600,"message":"batch too large"}}]`, true},
+		// Not this shape.
+		{"under an id the batch did not send", batch, `[{"jsonrpc":"2.0","id":"w9","error":{"code":-32600,"message":"batch too large"}}]`, false},
+		{"under the first call's id as another JSON type", batch, `[{"jsonrpc":"2.0","id":"2","error":{"code":-32600,"message":"batch too large"}}]`, false},
+		{"two error elements", batch, `[{"id":"w1","error":{"code":-32600,"message":"x"}},{"id":2,"error":{"code":-32600,"message":"y"}}]`, false},
+		{"one result element", batch, `[{"jsonrpc":"2.0","id":"w1","result":"0x1"}]`, false},
+		{"one element with a result and an error", batch, `[{"jsonrpc":"2.0","id":"w1","result":"0x1","error":{"code":-32600,"message":"x"}}]`, false},
+		{"one element whose error is a string", batch, `[{"jsonrpc":"2.0","id":"w1","error":"batch too large"}]`, false},
+		{"one element that is not an object", batch, `["batch too large"]`, false},
+		{"an empty array", batch, `[]`, false},
+		{"a single error object, not an array", batch, `{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"batch too large"}}`, false},
+		{"a batch of one call", `[{"jsonrpc":"2.0","id":"w1","method":"a"}]`, `[{"jsonrpc":"2.0","id":"w1","error":{"code":-32600,"message":"x"}}]`, false},
+		{"one call beside a notification", `[{"jsonrpc":"2.0","id":"w1","method":"a"},{"jsonrpc":"2.0","method":"b"}]`, `[{"jsonrpc":"2.0","id":"w1","error":{"code":-32602,"message":"x"}}]`, false},
+		{"a request that is not a batch", `{"jsonrpc":"2.0","id":"w1","method":"a"}`, `[{"jsonrpc":"2.0","id":"w1","error":{"code":-32600,"message":"x"}}]`, false},
+	} {
+		require.Equal(t, tc.refused, JSONRPCBatchRefusedWhole([]byte(tc.request), []byte(tc.body)), tc.name)
+	}
+}
+
 // Item 5: the chain's own rows, read apart from the generic table.
 func TestChainRowVerdictIn(t *testing.T) {
 	require.Same(t, RouterErrorChainBitcoinAlreadyInChain, ChainRowVerdictIn(FamilyScope(ChainFamilyBitcoin), -27, "Transaction already in block chain"))

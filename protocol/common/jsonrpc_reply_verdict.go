@@ -115,7 +115,9 @@ func JSONRPCReplyMissing(request, body []byte) bool {
 // geth answers a batch over its limit so, a -32600 "batch too large" under the first call's id
 // (go-ethereum rpc/handler.go, respondWithBatchTooLarge), and R-O reads "a batch reply with fewer or
 // more elements than the request" as not the protocol's shape, C5 at once (Part I §1's bare table and
-// the protocol-shape glossary, Q142).
+// the protocol-shape glossary, Q142). The JSON-RPC sender reads that one shape otherwise for a write
+// batch: an array of one error element answering the whole batch is the node refusing it
+// (JSONRPCBatchRefusedWhole), read as the node's error reply, as main reads it (MAG-5248, 956-13).
 func JSONRPCBatchReplyMismatch(sentRequest, body []byte) bool {
 	trimmedRequest := bytes.TrimLeft(sentRequest, " \t\r\n")
 	trimmed := bytes.TrimLeft(body, " \t\r\n")
@@ -155,6 +157,61 @@ func JSONRPCBatchReplyMismatch(sentRequest, body []byte) bool {
 		return answered != requested
 	}
 	return answered > requested
+}
+
+// JSONRPCBatchRefusedWhole reports whether body, a node's reply to the JSON-RPC batch sentRequest, is
+// the node refusing the whole batch: an array of exactly one element, an error object with no result
+// (a null result reads as none), under id null, no id, or an id the batch sent, answering a batch of
+// two calls or more (elements with an id). go-ethereum answers a batch over its limit so, before it
+// runs any call in it: one -32600 "batch too large" under the first call's id (rpc/handler.go,
+// respondWithBatchTooLarge). A batch of one call, alone or beside notifications, is owed one reply,
+// which may be that call's own error.
+//
+// JSONRPCBatchReplyMismatch finds such a reply short. The JSON-RPC sender reads it, for a write batch
+// only, as the node's error reply, as main does: it is read as any failed write batch's reply is, and
+// the client gets the node's reply (MAG-5248, 956-13). A read batch's such reply stays a mismatch,
+// whose fault is held as a read's error document is. An error element under an id the batch did not
+// send is a reply to another batch, and an array of one result is no error document: neither is this
+// shape.
+func JSONRPCBatchRefusedWhole(sentRequest, body []byte) bool {
+	trimmedRequest := bytes.TrimLeft(sentRequest, " \t\r\n")
+	trimmed := bytes.TrimLeft(body, " \t\r\n")
+	if len(trimmedRequest) == 0 || trimmedRequest[0] != '[' || len(trimmed) == 0 || trimmed[0] != '[' {
+		return false
+	}
+	request := gjson.ParseBytes(trimmedRequest)
+	calls := 0
+	request.ForEach(func(_, call gjson.Result) bool {
+		if call.Get("id").Exists() {
+			calls++
+		}
+		return true
+	})
+	elements := gjson.ParseBytes(trimmed).Array()
+	if len(elements) != 1 || calls < 2 {
+		return false
+	}
+	element := elements[0]
+	if !element.IsObject() || !element.Get("error").IsObject() {
+		return false
+	}
+	if result := element.Get("result"); result.Exists() && result.Type != gjson.Null {
+		return false
+	}
+	id := element.Get("id")
+	if !id.Exists() || id.Type == gjson.Null {
+		return true
+	}
+	key := jsonRPCIDKey(id)
+	sent := false
+	request.ForEach(func(_, call gjson.Result) bool {
+		if callID := call.Get("id"); callID.Exists() && jsonRPCIDKey(callID) == key {
+			sent = true
+			return false
+		}
+		return true
+	})
+	return sent
 }
 
 // jsonRPCIDKey is an id as a JSON value: its type and its text, so 1 and "1" differ and 1 and 1.0

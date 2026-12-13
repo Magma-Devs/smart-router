@@ -203,7 +203,9 @@ func requireMismatchedReadBatchReply(t *testing.T, name, reply string, heldFault
 // read batch's reply that is not the batch's shape but carries the node's error object is held
 // (holdReadFault marks the attempt held), and counts when another endpoint answers the same request.
 // A write's counts at once, as #914 holds only a read's fault, and so does a reply that carries no
-// error object.
+// error object. Geth's one error element for a whole write batch is the exception: no call in the
+// batch ran, and the sender reads it as the node's error reply, as main does, counted against no one
+// (writeBatchRefusedWhole; 956-13).
 func TestRelayInnerDirect_AReadBatchReplyNotOfTheBatchsShapeIsHeldPerRequest_MAG5248(t *testing.T) {
 	batch := []byte(`[{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]},{"jsonrpc":"2.0","id":2,"method":"eth_chainId","params":[]}]`)
 	read := &spectypes.Api{Name: "eth_blockNumber,eth_chainId"}
@@ -218,9 +220,13 @@ func TestRelayInnerDirect_AReadBatchReplyNotOfTheBatchsShapeIsHeldPerRequest_MAG
 	}
 	answer := `[{"jsonrpc":"2.0","id":1,"result":"0x10"},{"jsonrpc":"2.0","id":2,"result":"0x1"}]`
 
-	for _, reply := range []struct{ name, body string }{
-		{"geth's batch too large", `[{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"batch too large"}}]`},
-		{"an error element under an id the batch did not send", `[{"jsonrpc":"2.0","id":1,"result":"0x10"},{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"internal error"}}]`},
+	for _, reply := range []struct {
+		name, body string
+		// writeStrike is whether a write batch's such reply counts against the endpoint at once.
+		writeStrike bool
+	}{
+		{"geth's batch too large", `[{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"batch too large"}}]`, false},
+		{"an error element under an id the batch did not send", `[{"jsonrpc":"2.0","id":1,"result":"0x10"},{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"internal error"}}]`, true},
 	} {
 		t.Run(reply.name+": a read's waits for the request's answer", func(t *testing.T) {
 			benchAfter(t, 1)
@@ -236,11 +242,21 @@ func TestRelayInnerDirect_AReadBatchReplyNotOfTheBatchsShapeIsHeldPerRequest_MAG
 			require.True(t, answering.endpoint.IsEnabled())
 		})
 
-		t.Run(reply.name+": a write's counts at once", func(t *testing.T) {
+		if reply.writeStrike {
+			t.Run(reply.name+": a write's counts at once", func(t *testing.T) {
+				benchAfter(t, 1)
+				faulty := newDirectRelayHarness(t, http.StatusOK, reply.body)
+				require.False(t, relay(withReadFaultHolder(context.Background()), faulty, write))
+				require.False(t, faulty.endpoint.IsEnabled())
+			})
+			continue
+		}
+		t.Run(reply.name+": a write's is the node's error reply, counted against no one", func(t *testing.T) {
 			benchAfter(t, 1)
 			faulty := newDirectRelayHarness(t, http.StatusOK, reply.body)
-			require.False(t, relay(withReadFaultHolder(context.Background()), faulty, write))
-			require.False(t, faulty.endpoint.IsEnabled())
+			require.False(t, relay(withReadFaultHolder(context.Background()), faulty, write), "nothing is held")
+			require.True(t, faulty.endpoint.IsEnabled(), "no strike")
+			require.Zero(t, faulty.endpoint.ConnectionRefusals)
 		})
 	}
 

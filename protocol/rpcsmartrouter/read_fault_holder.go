@@ -225,7 +225,9 @@ func readFaultInServerErrorDocument(apiInterface string, chainMessage chainlib.C
 // JSON-RPC and Tendermint RPC POSTs, fails such an attempt, so the fault reaches the error arm, not
 // the reply's; it is held as the same error object in a reply of the batch's shape is
 // (readFaultInErrorsDocument). A reply not of the batch's shape that carries no error object (a short
-// array of results) is no error document, and counts at once.
+// array of results) is no error document, and counts at once. A write batch answered by one error
+// element for the whole batch is no mismatch at all: the sender reads it as the node's error reply
+// (writeBatchRefusedWhole; MAG-5248, 956-13).
 func readFaultInMismatchedBatchReply(chainMessage chainlib.ChainMessage, err error) bool {
 	var mismatch *batchReplyMismatchError
 	return errors.As(err, &mismatch) && mismatch.errorDocument && isReadRequest(chainMessage)

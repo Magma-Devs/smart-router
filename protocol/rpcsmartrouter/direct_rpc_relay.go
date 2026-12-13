@@ -723,13 +723,16 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	// (httpParams.Body) with the reply as the node sent it, never the client's bytes: see
 	// JSONRPCBatchReplyMismatch. A batch reply that still carries the node's own JSON-RPC error object
 	// is the node's error document, and a read's fault on it is held as any read's is
-	// (batchReplyMismatchError, readFaultInMismatchedBatchReply).
+	// (batchReplyMismatchError, readFaultInMismatchedBatchReply). A write batch answered by one error
+	// element for the whole batch, as geth refuses a batch over its limit before running any call in
+	// it, is not filed here: it is the node's error reply, read below as any failed write batch's reply
+	// is and served as main serves it (writeBatchRefusedWhole; MAG-5248, 956-13).
 	if statusCode >= 200 && statusCode < 300 && !uriGET {
 		var noReply error
 		switch {
 		case common.JSONRPCReplyMissing(requestData, responseData):
 			noReply = errors.New(noJSONRPCReplyText)
-		case common.JSONRPCBatchReplyMismatch(httpParams.Body, responseData):
+		case common.JSONRPCBatchReplyMismatch(httpParams.Body, responseData) && !writeBatchRefusedWhole(chainMessage, httpParams.Body, responseData):
 			noReply = &batchReplyMismatchError{errorDocument: rpcInterfaceMessages.IsJsonrpcErrorReply(responseData)}
 		}
 		if noReply != nil {
@@ -840,12 +843,31 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 // noJSONRPCReplyText is the text of the error the JSON-RPC sender files NODE_MALFORMED_REPLY.
 const noJSONRPCReplyText = "the node's reply holds no JSON-RPC reply to the request"
 
+// writeBatchRefusedWhole reports whether body, a node's 2xx reply to the batch sent, is the node
+// refusing a whole write batch (common.JSONRPCBatchRefusedWhole): one error element for the batch,
+// as geth answers a batch over its limit before running any call in it. chainMessage is a write when
+// its api is stateful, the category writes are routed by. The sender reads such a reply as the node's
+// error reply, as main does (MAG-5248, 956-13): geth runs no call in a batch it refuses so, so the
+// reply is no provider fault. It is read as any failed write batch's reply is
+// (fileBatchReplyByElements), by its text, which no row reads for geth's: unknown, counted against no
+// provider, and the client gets the node's reply. A read batch's such reply stays a mismatch
+// (batchReplyMismatchError), held as a read's error document is.
+func writeBatchRefusedWhole(chainMessage chainlib.ChainMessage, sent, body []byte) bool {
+	if chainMessage == nil || chainMessage.GetApi() == nil ||
+		chainMessage.GetApi().Category.Stateful != common.CONSISTENCY_SELECT_ALL_PROVIDERS {
+		return false
+	}
+	return common.JSONRPCBatchRefusedWhole(sent, body)
+}
+
 // batchReplyMismatchError is a 2xx batch reply whose element count or ids do not match the batch the
 // router sent (common.JSONRPCBatchReplyMismatch), which the JSON-RPC sender files NODE_MALFORMED_REPLY.
 // errorDocument is whether the reply still carries the node's own JSON-RPC error object
 // (rpcInterfaceMessages.IsJsonrpcErrorReply), as geth's "batch too large" array of one -32600 does:
 // a read's fault on such a reply is held as any read's error document is
-// (readFaultInMismatchedBatchReply). The reply's bytes are not kept.
+// (readFaultInMismatchedBatchReply). A write batch answered by one error element for the whole batch
+// (writeBatchRefusedWhole) never gets here: it is the node's error reply. The reply's bytes are not
+// kept.
 type batchReplyMismatchError struct {
 	errorDocument bool
 }
