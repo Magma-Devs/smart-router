@@ -21,8 +21,8 @@ import (
 // got that another provider may answer: a GraphQL read's fault from an errors document (MAG-5417,
 // rpcInterfaceMessages.ReadFaultInErrorsDocument), a JSON-RPC or Tendermint RPC error object or a
 // REST JSON error body the node wrote as its own error document (readFaultInErrorsDocument), a REST
-// read's 2xx that is not the node's answer, and a redirect the REST sender did not follow (MAG-5254;
-// heldReadFault, routersession.ErrRedirectNotFollowed).
+// read's 2xx that is not the node's answer, and a REST read's redirect the sender did not follow
+// (MAG-5254; heldReadFault, restReadRedirectNotFollowed).
 //
 // Such a fault counts toward --bench-after only once another provider has answered the same
 // request: then this provider failed a read another one served, which is what the count is for.
@@ -143,10 +143,22 @@ func readFaultHolderOf(ctx context.Context) *readFaultHolder {
 // heldReadFault reports whether a node error result is a read fault a readFaultHolder holds: a read's
 // fault the node wrote as its own error document (readFaultInErrorsDocument), or a REST read's 2xx
 // that is not the node's answer (rpcInterfaceMessages.RestMessage.IsNotTheNodesAnswer, MAG-5254).
-// apiInterface is the interface the request came in on. A redirect the REST sender did not follow is
-// held on the relay's error path instead.
+// apiInterface is the interface the request came in on. A redirect the REST sender did not follow on
+// a read is held on the relay's error path instead (restReadRedirectNotFollowed).
 func heldReadFault(apiInterface string, chainMessage chainlib.ChainMessage, result *common.RelayResult) bool {
 	return readFaultInErrorsDocument(apiInterface, chainMessage, result) || restReadNotTheNodesAnswer(chainMessage, result)
+}
+
+// restReadRedirectNotFollowed reports whether err ends a REST read's attempt on a redirect the sender
+// did not follow (routersession.ErrRedirectNotFollowed, MAG-5254): a read fault the holder holds. A
+// write's or a broadcast's redirect is not held: its strike counts at once, as every other write
+// failure's does (MAG-6236). A write's copy may also have run (unclearWriteOutcomeFor).
+func restReadRedirectNotFollowed(chainMessage chainlib.ChainMessage, err error) bool {
+	if chainMessage == nil || !errors.Is(err, routersession.ErrRedirectNotFollowed) {
+		return false
+	}
+	restMessage, ok := chainMessage.GetRPCMessage().(*rpcInterfaceMessages.RestMessage)
+	return ok && restMessage.IsRead()
 }
 
 // restReadNotTheNodesAnswer reports whether result is a REST read's 2xx that is not the node's answer.
@@ -229,7 +241,8 @@ func isReadRequest(chainMessage chainlib.ChainMessage) bool {
 // decidingAttemptRead reports whether chainMessage is a read that may make a deciding attempt: a read
 // (isReadRequest) that, on REST, is neither a write nor a broadcast (RestMessage.IsRead). A broadcast
 // the spec does not list, a POST to Cosmos SDK's broadcast path, is relayed and retried as a read,
-// and a fault of it can be held (a redirect not followed is held on any request), but it sends a
+// and a fault of it can be held (a JSON error body the node wrote, readFaultInErrorsDocument; a
+// redirect not followed is held on a read only, restReadRedirectNotFollowed), but it sends a
 // transaction: it makes no attempt past its retry budget.
 func decidingAttemptRead(chainMessage chainlib.ChainMessage) bool {
 	if !isReadRequest(chainMessage) {

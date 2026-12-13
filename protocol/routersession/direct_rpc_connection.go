@@ -339,9 +339,9 @@ const (
 	// RedirectsSameSiteResend is a REST write's and broadcast's (RESTRedirects; Avi, 2026-12-08). It
 	// follows a redirect as RedirectsSameSite does, to the url's own site only, but a 307 or 308 only,
 	// whatever the request's method: Go sends that hop again with the same method and body, and the
-	// server that answered it did not take the request, so the transaction is delivered once. A 301,
-	// 302 or 303 would turn the write into a GET without its body, and a redirect off the url's own
-	// site would send the signed transaction somewhere the operator did not configure: neither is
+	// server that answered it says it did not take the request, so the transaction is delivered once.
+	// A 301, 302 or 303 would turn the write into a GET without its body, and a redirect off the url's
+	// own site would send the signed transaction somewhere the operator did not configure: neither is
 	// followed (followsRedirect).
 	RedirectsSameSiteResend
 )
@@ -882,10 +882,10 @@ func answeredAfterRedirect(req *http.Request, resp *http.Response) bool {
 
 // redirectsKeptTheRequest reports whether every redirect on the way to resp was a 307 or a 308, after
 // which Go's client sends the next hop the same method and body (RFC 9110 sections 15.4.8 and
-// 15.4.9): the server that answered such a redirect did not take the request, and the last hop's
-// answer is the request's own. A 301, 302 or 303 on the way, or a hop Go recorded no redirect for,
-// reports false. A write follows a same-site 307 or 308 (MAG-5254, Avi 2026-12-08), and is read by
-// the answer it gets.
+// 15.4.9): the server that answered such a redirect says it did not take the request, and the last
+// hop's answer is the request's own. A 301, 302 or 303 on the way, or a hop Go recorded no redirect
+// for, reports false. A write follows a same-site 307 or 308 (MAG-5254, Avi 2026-12-08), and is
+// read by the answer it gets.
 func redirectsKeptTheRequest(resp *http.Response) bool {
 	if resp == nil || resp.Request == nil || resp.Request.Response == nil {
 		return false

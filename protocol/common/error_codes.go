@@ -332,8 +332,11 @@ var (
 	// NODE_ACCESS_DENIED: the endpoint refused the router itself — its credentials (401), its
 	// plan or quota (402), a WAF or IP rule (403), a proxy wanting credentials (407), a protocol
 	// it will not speak (426), or a region it will not serve (451). Used on REST, where the status
-	// is the endpoint's own answer. Unlike NODE_UNAUTHORIZED it is retryable: each provider has
-	// its own credentials and its own rules, so another provider can serve the same request.
+	// is the endpoint's own answer, except that a REST read's 407, 426 or 451 follows the bare
+	// status table instead and is NODE_UNRECOGNIZED_ERROR (MAG-5254, common.RESTReadVerdict): a
+	// read's 401, 402 or 403 alone is decided by its status. Unlike NODE_UNAUTHORIZED it is
+	// retryable: each provider has its own credentials and its own rules, so another provider can
+	// serve the same request.
 	// JSON-RPC and gRPC keep NODE_UNAUTHORIZED for 401.
 	//
 	// SubCategoryNodeCapability, so the endpoint is NOT at fault. This is the same shape as
@@ -441,7 +444,9 @@ var (
 	// endpoint's fault: retried and blamed. On REST a 404 names a missing record instead
 	// (NODE_DATA_NOT_HELD), and only a redirect the router does not follow is this verdict (MAG-5254:
 	// a read's off the configured url's own site, a write's other than its own site's 307 or 308): a url
-	// that answers with one does not serve the interface as configured.
+	// that answers with one does not serve the interface as configured. A REST write's copy that ends
+	// so may have run, so its client gets the unclear-write reply, and its strike counts at once
+	// (MAG-6236).
 	RouterErrorNodeURLRefused = registerError(&RouterError{
 		Code: 2021, Name: "NODE_URL_REFUSED", Category: CategoryExternal,
 		Description: "Endpoint url does not serve this interface (HTTP 404/405 or a redirect on GraphQL's one url, a REST redirect the router does not follow)", Retryable: true,
