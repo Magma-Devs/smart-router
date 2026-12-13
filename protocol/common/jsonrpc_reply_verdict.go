@@ -3,6 +3,7 @@ package common
 import (
 	"bytes"
 	"fmt"
+	"strconv"
 
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/tidwall/gjson"
@@ -160,8 +161,9 @@ func JSONRPCBatchReplyMismatch(sentRequest, body []byte) bool {
 }
 
 // JSONRPCBatchRefusedWhole reports whether body, a node's reply to the JSON-RPC batch sentRequest, is
-// the node refusing the whole batch: an array of exactly one element, an error object with no result
-// (a null result reads as none), under id null, no id, or an id the batch sent, answering a batch of
+// the node refusing the whole batch: an array of exactly one element, a well-formed error (an error
+// object with an integer code, as the reply reader reads one) with no result (a null result reads as
+// none), under id null, no id, or an id the batch sent, answering a batch of
 // two calls or more (elements with an id). go-ethereum answers a batch over its limit so, before it
 // runs any call in it: one -32600 "batch too large" under the first call's id (rpc/handler.go,
 // respondWithBatchTooLarge). A batch of one call, alone or beside notifications, is owed one reply,
@@ -193,6 +195,11 @@ func JSONRPCBatchRefusedWhole(sentRequest, body []byte) bool {
 	}
 	element := elements[0]
 	if !element.IsObject() || !element.Get("error").IsObject() {
+		return false
+	}
+	if code := element.Get("error.code"); code.Type != gjson.Number {
+		return false
+	} else if _, err := strconv.ParseInt(code.Raw, 10, 64); err != nil {
 		return false
 	}
 	if result := element.Get("result"); result.Exists() && result.Type != gjson.Null {
