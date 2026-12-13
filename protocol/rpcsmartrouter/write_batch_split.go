@@ -135,7 +135,8 @@ func partBody(members []json.RawMessage) []byte {
 
 // splitWriteBatch splits protocolMessage, a batch that holds a write and a read, into its reads and
 // its writes, each parsed as the batch was (chainlib.PartParserOf). ok is false when it is no such
-// batch or a part cannot be made: the batch then goes as it did before, whole, as a write.
+// batch, it holds a request whose id the router does not replace (holdsAmbiguousID), or a part cannot
+// be made: the batch then goes as it did before, whole, as a write.
 func (rpcss *RPCSmartRouterServer) splitWriteBatch(ctx context.Context, protocolMessage chainlib.ProtocolMessage) (split *writeBatchSplit, ok bool) {
 	if !holdsAWriteAndARead(protocolMessage) {
 		return nil, false
@@ -148,6 +149,15 @@ func (rpcss *RPCSmartRouterServer) splitWriteBatch(ctx context.Context, protocol
 	elements, _ := chainlib.BatchElements(protocolMessage)
 	var members []json.RawMessage
 	if json.Unmarshal(rpcInterfaceMessages.TrimUTF8BOM(relayData.Data), &members) != nil || len(members) != len(elements) {
+		return nil, false
+	}
+	// A batch that holds a request whose id the router does not replace (holdsAmbiguousID: one a node
+	// may read differently from the router, or one JSON-RPC does not allow) goes whole, as the caller
+	// sent it, as it did before. Split, the part that holds that request would go with no id of the
+	// router's, so its reply could not be paired back to its places (partReplyObjects), and a write
+	// copy a node ran and accepted would be read as no answer from that node.
+	if trimmed, _ := trimmedJSON(relayData.Data); holdsAmbiguousID(gjson.ParseBytes(trimmed)) {
+		utils.FormatDebug("a batch that holds a write is sent whole: it holds a request whose id the router does not replace", utils.LogAttr("GUID", ctx))
 		return nil, false
 	}
 	split = &writeBatchSplit{elements: elements}

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -417,28 +418,40 @@ func TestUpstreamID_ARequestWithAnAmbiguousIDGoesAsTheCallerSentIt(t *testing.T)
 	}
 }
 
-// gethIDRuleUpstream answers as go-ethereum's JSON-RPC server answers one request: a request whose id
-// is an object or an array is no call (rpc/json.go, hasValidID: "len(msg.ID) > 0 && msg.ID[0] != '{' &&
-// msg.ID[0] != '['"), answered -32600 "invalid request" under null without running it (rpc/handler.go,
-// handleMsg); any other is run, eth_sendRawTransaction counted in runs, and answered under its id as
-// sent. bodies records every body it got.
+// gethIDRuleUpstream answers as go-ethereum's JSON-RPC server answers a request or a batch, element by
+// element: one whose id is an object or an array is no call (rpc/json.go, hasValidID: "len(msg.ID) > 0
+// && msg.ID[0] != '{' && msg.ID[0] != '['"), answered -32600 "invalid request" under null without
+// running it (rpc/handler.go); any other is run, eth_sendRawTransaction counted in runs, and answered
+// under its id as sent. bodies records every body it got.
 func gethIDRuleUpstream(t *testing.T, runs *atomic.Int32, bodies *[]string, mu *sync.Mutex) string {
 	t.Helper()
+	answer := func(call gjson.Result) string {
+		id := call.Get("id").Raw
+		if id == "" || id[0] == '{' || id[0] == '[' {
+			return `{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request"}}`
+		}
+		method := call.Get("method").String()
+		if method == "eth_sendRawTransaction" {
+			runs.Add(1)
+		}
+		return `{"jsonrpc":"2.0","id":` + id + `,"result":` + recordedAnswer(method) + `}`
+	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		mu.Lock()
 		*bodies = append(*bodies, string(body))
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		id := gjson.GetBytes(body, "id").Raw
-		if id == "" || id[0] == '{' || id[0] == '[' {
-			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request"}}`))
+		parsed := gjson.ParseBytes(body)
+		if !parsed.IsArray() {
+			_, _ = w.Write([]byte(answer(parsed)))
 			return
 		}
-		if gjson.GetBytes(body, "method").String() == "eth_sendRawTransaction" {
-			runs.Add(1)
+		answers := []string{}
+		for _, call := range parsed.Array() {
+			answers = append(answers, answer(call))
 		}
-		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":` + id + `,"result":` + recordedAnswer(gjson.GetBytes(body, "method").String()) + `}`))
+		_, _ = w.Write([]byte("[" + strings.Join(answers, ",") + "]"))
 	}))
 	t.Cleanup(server.Close)
 	return server.URL
@@ -468,6 +481,58 @@ func TestUpstreamID_AWriteWhoseIDJSONRPCDoesNotAllowGoesAsTheCallerSentIt(t *tes
 			require.NotEmpty(t, bodies)
 			for _, got := range bodies {
 				require.Equal(t, body, got, "the request goes as the caller sent it")
+			}
+		})
+	}
+}
+
+// MAG-5279 item 2: a batch that holds a write and a read, and a request whose id the router does not
+// replace (a second "id", or one JSON-RPC does not allow), goes whole, as the caller sent it, as on
+// main. Split, the part that held that request went with no id of the router's: a write a node ran and
+// accepted was read as no answer, so every provider was at fault and the write's outcome unknown.
+func TestUpstreamID_ABatchWithAnIDTheRouterDoesNotReplaceGoesWhole(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	const read = `{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}`
+	write := func(id string) string {
+		return `{"jsonrpc":"2.0",` + id + `,"method":"eth_sendRawTransaction","params":["` + evmRawTx + `"]}`
+	}
+	hash := recordedAnswer("eth_sendRawTransaction")
+	readAnswer := `{"jsonrpc":"2.0","id":1,"result":` + recordedAnswer("eth_chainId") + `}`
+	for _, tc := range []struct {
+		name, body string
+		runs       int32
+		reply      string
+	}{
+		{name: "a write under an object id, which the node refuses", body: "[" + read + "," + write(`"id":{"a":1}`) + "]", runs: 0,
+			reply: "[" + readAnswer + `,{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request"}}]`},
+		{name: "a write under a boolean id, which the node runs", body: "[" + read + "," + write(`"id":true`) + "]", runs: 2,
+			reply: "[" + readAnswer + `,{"jsonrpc":"2.0","id":true,"result":` + hash + `}]`},
+		{name: "a write with a second id", body: "[" + read + "," + write(`"id":2,"ID":3`) + "]", runs: 2,
+			reply: "[" + readAnswer + `,{"jsonrpc":"2.0","id":2,"result":` + hash + `}]`},
+		{name: "a read with a second id", body: `[{"jsonrpc":"2.0","id":1,"Id":4,"method":"eth_chainId","params":[]},` + write(`"id":2`) + "]", runs: 2,
+			reply: "[" + readAnswer + `,{"jsonrpc":"2.0","id":2,"result":` + hash + `}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var runs [2]atomic.Int32
+			var bodies []string
+			var mu sync.Mutex
+			send, endpoints := startFailedReplyRouterWithTiers(t, writeIface("geth id rule", "ETH1", spectypes.APIInterfaceJsonRPC, http.MethodPost, "/", tc.body),
+				[]string{gethIDRuleUpstream(t, &runs[0], &bodies, &mu), gethIDRuleUpstream(t, &runs[1], &bodies, &mu)}, nil)
+			got := send()
+			for i, endpoint := range endpoints {
+				require.Zero(t, endpoint.ConnectionRefusals, "provider %d is not at fault: %s", i+1, got.body)
+			}
+			require.Equal(t, tc.runs, runs[0].Load()+runs[1].Load(), "the write runs as the node reads its id")
+			require.Equal(t, http.StatusOK, got.status, got.body)
+			require.JSONEq(t, tc.reply, got.body, "the node's reply, as on main")
+			mu.Lock()
+			defer mu.Unlock()
+			require.Len(t, bodies, 2, "one copy of the batch to each provider")
+			for _, sent := range bodies {
+				require.Equal(t, tc.body, sent, "the batch goes whole, as the caller sent it")
 			}
 		})
 	}
