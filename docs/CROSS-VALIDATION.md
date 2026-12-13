@@ -130,8 +130,13 @@ the group named `default`.
   a policy with `min-groups: 2` and a caller naming one group is refused as
   `insufficient-groups`, and `max-participants: primary` or `all` asks for more providers than
   the named groups hold, so it is refused as `insufficient-capacity`.
-- **It does not bring backups in.** A backup of a named group joins only where a backup would
-  join without the header.
+- **Backups follow the primaries the request may ask.** A backup of another group is left out
+  like any other provider of it. A backup of a named group is not counted by the capacity check,
+  and joins the way a backup joins without the header: once no primary the request may ask can
+  take it. With the header those are the named groups' primaries alone, so when one of them
+  cannot take a session while the providers are chosen (at its session limit, or every endpoint
+  out of rotation), a backup of a named group takes its place, where without the header another
+  primary would.
 
 A use for it: a deployment labels its own nodes `internal` and third-party nodes `external`,
 and one client asks "what do the third-party nodes agree on" without that question ever being
