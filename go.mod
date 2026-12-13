@@ -1,6 +1,6 @@
 module github.com/magma-Devs/smart-router
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/ethereum/go-ethereum v1.17.11
@@ -128,7 +128,7 @@ require (
 	github.com/subosito/gotenv v1.6.0 // indirect
 	github.com/valyala/bytebufferpool v1.0.0 // indirect
 	github.com/valyala/fasthttp v1.82.0
-	golang.org/x/net v0.63.0
+	golang.org/x/net v0.64.0
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
