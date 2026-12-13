@@ -1,4 +1,4 @@
-# Per-chain error classification in lava-specs (MAG-4910, revision 18)
+# Per-chain error classification in lava-specs (MAG-4910, revision 19)
 
 Implementation spec. Approval, by Nimrod or Tom: the **contract**, which freezes `schema_version` 1
 so MAG-4898 can start on it: the `errors` section, rows, shapes, classes and reasons, write verdicts
@@ -17,9 +17,10 @@ revision of it. The full reasoning and revision history are in PR #661's commits
 **Must-haves 1 and 2 stay in scope** (Omer, 17 Nov 2026): MAG-2673 (Nimrod, in the epic) delivers
 the tags, the change log per tag, pinned loading of a tenant's own source and the dashboard view of
 the loaded version; this spec delivers the compatibility file, the release pair, the bundled commit
-and the loaded-source log and gauge (§6), and MAG-2673 is done before spec rows act on live traffic
-(§7 Step 2). Until MAG-2673 lands, the router image carries no specs and no spec row acts (Nimrod,
-8 Dec 2026, MAG-6194; §6).
+and the loaded-source log and gauge (§6). The router image carries no specs (Nimrod, 8 Dec 2026,
+MAG-6194; §6). MAG-2673 closed on 13 Dec 2026, and letting a pinned source's rows act moved to
+MAG-5609 (Avi; §5.4). After v1.8.0, no spec row acts on live traffic until a release with that gate
+ships (§7 Step 2).
 
 **Decisions that depart from the ticket** (MAG-4910 updated 17 and 24 Nov 2026):
 
@@ -629,8 +630,9 @@ text, with the two exceptions step 2 and step 3 name.
   `sdk/19`, Stellar 409 `DUPLICATE` and TON "duplicate message" are candidates for MAG-4898; the
   generic EVM wording ("already known", "AlreadyKnown", "Known transaction") becomes the EVM node
   software's duplicate rows in ETH1 with its write rows (MAG-5242).
-- Rows on stateful apis switch after the side by side shows zero write mismatches for 30 days; reads
-  switch after 7 (§7). That switch is not `write_rows`: migrated rows carry no `write`.
+- Rows on stateful apis switch after the side by side shows zero write mismatches for 7 days, as
+  reads do (§7; Avi, 13 Dec 2026). A row no write hit in that time passes on its fixtures. That
+  switch is not `write_rows`: migrated rows carry no `write`.
 
 ### 5.3 Write methods stay stateful
 
@@ -662,21 +664,25 @@ text, with the two exceptions step 2 and step 3 name.
   cache lookup, provider selection and retry; bypass cache reads and writes whatever `deterministic`
   says; check each batch member before aggregation; disabled methods stay rejected.
 
-### 5.4 Bundled policies only (v1)
+### 5.4 Bundled or pinned policies (v1)
 
-- The router reads error policies only from its bundle: the lava-specs commit in
-  `--bundled-spec-dir`, with its `SPEC_COMMIT`. The released image has none until MAG-2673 lands
-  (§6), so until then rows are counted and none acts. A loaded source (`--use-static-spec`, a URL or
-  a folder) supplies api definitions only. Its `errors` sections are ignored, and the router logs
-  each chain whose loaded section differs from the bundled one.
-- The trade: a new or changed row reaches routers only with a release that bundles it (a lava-specs
-  PR, then the next router release; on-prem with the next pair). Over the boot validator, signing
-  would prove product approved each write verdict in any source a router loads; bundling proves it
-  through the release pair. MAG-2673 decides whether a pinned lava-specs version, changed through a
-  reviewed PR, is proof enough for its rows to act without a router release.
+- The router's error policies act from its bundle (the lava-specs commit in `--bundled-spec-dir`,
+  with its `SPEC_COMMIT`) or from a pinned loaded source (Avi, 13 Dec 2026, MAG-5609). A source is
+  pinned when it's a URL whose ref is a full commit (40 or 64 hex characters), or a folder with a
+  valid `SPEC_COMMIT`. A branch or tag is not pinned: a tag can move, and a URL can't tell a tag
+  from a branch. Rows act only when every loaded source is pinned. Where a bundle is present, its
+  sections win, as on v1.8.0.
+- A source that isn't pinned (`--use-static-spec` at a branch or tag, or a folder without a
+  `SPEC_COMMIT`) supplies api definitions only. Its rows are counted and none acts, and the router
+  logs each chain whose loaded section differs from the bundled one. Images after v1.8.0 carry no
+  bundle (§6), so until MAG-5609's release no row acts there.
+- The trade: a new or changed row reaches a router when its lava-specs PR merges and the deployment
+  pins the merged commit, with a restart and no router release. A reviewed lava-specs PR is the
+  proof that product approved each write verdict, and the pin keeps every router of a deployment on
+  the same rows. Signing would prove it for any source a router loads.
 - Signing (a manifest per chain, a canonical hash, trust roots, a signing service, key custody,
   rotation, revocation, candidate and general trust contexts, a promotion job) is a later ticket
-  (MAG-5612), opened if rows must reach routers faster than releases (§10).
+  (MAG-5612), opened if rows must act from a source that isn't pinned (§10).
 
 ### 5.5 Router-owned XRP rows
 
@@ -754,21 +760,25 @@ keep the connection rules.
   (`lava-specs-chain-families.yml`), not required, for that workflow's reason: lava-specs main moves
   on its own.
 - Tags, the change log per tag, pinned loading of a tenant's own source and the dashboard view of
-  the loaded version are MAG-2673's (Nimrod, in the epic). It also decides the release pair (the
-  router version and the lava-specs version tested with it) and how a pinned version's rows act
-  (§5.4).
+  the loaded version are MAG-2673's (Nimrod, in the epic; closed 13 Dec 2026). It also decides the
+  release pair (the router version and the lava-specs version tested with it). How a pinned
+  version's rows act moved to MAG-5609 (Avi, 13 Dec 2026; §5.4).
 - No `--use-static-spec` → the bundle, and without one the router refuses to start.
   `--use-static-spec` takes any URL or folder: its api definitions load under the write-method lock
-  (§5.3), and its `errors` sections never act (§5.4). So a spec PR's rows are tested with the PR's
-  commit staged as `--bundled-spec-dir`, never through `--use-static-spec`.
+  (§5.3), and its `errors` sections act only when it is pinned (§5.4). So a spec PR's rows are
+  tested at the PR's commit: staged as `--bundled-spec-dir`, or through `--use-static-spec` at that
+  commit's URL.
 - At boot the router logs the spec source it loaded (bundled, a URL or a folder) and the commit it
   resolved to, and exports `smartrouter_spec_source_info{kind, source, commit}` = 1. The commit is
   the bundled `SPEC_COMMIT`, the commit a repository archive names, or `unknown` (a folder without
-  a `SPEC_COMMIT`).
+  a `SPEC_COMMIT`). A URL at a branch still names the commit it resolved to, so the gauge shows
+  which rows a router counted, not whether they act: that depends on the ref (§5.4).
 - Helm: `miscellaneous.staticSpecs.enabled` (in `charts/smart-router/values.yaml`) stays `true`, with
   `url` the bare lava-specs URL, which loads its default branch. A deployment pins a version by
-  setting `url` to `https://github.com/magma-devs/lava-specs/tree/<tag or commit>/`. With it off, a
-  router from an image without specs does not start.
+  setting `url` to `https://github.com/magma-devs/lava-specs/tree/<full commit>/`. A tag loads, but
+  its rows don't act (§5.4). Before `reads`, every deployment pins a commit (§7 Step 2). Unpinned,
+  each router resolves the default branch when it starts, so routers of one deployment can run
+  different commits. With it off, a router from an image without specs does not start.
 
 ## 7. Rollout
 
@@ -788,8 +798,8 @@ keep the connection rules.
    (`apps/api/src/services/metrics-detail.ts`); otherwise probes, boot, polls and subscriptions
    land in the SLA's error number.
 3. The bundle and fallback: `compatibility.json`, the bundle loader with its `SPEC_COMMIT`, source
-   fallback, the loaded-source log and gauge (§6, §5.6; MAG-5601). No released image carries a bundle
-   until MAG-2673 lands (MAG-6194).
+   fallback, the loaded-source log and gauge (§6, §5.6; MAG-5601). Only v1.8.0's image carries a
+   bundle (MAG-6194); later releases act on a pinned source's rows once MAG-5609 ships (§5.4).
 4. The validator: `cmd/specvalidate`, the schema, `spec_guards.yml` jobs, owner-review and evidence
    checks (§4, §8.1); the router-owned set exported with each verdict's class and reason, and the
    class checks (§4.1).
@@ -842,7 +852,14 @@ two of them or one with `UNKNOWN_ERROR`. Metrics:
 spec_error, scope}` with `kind` ∈ {`differ`, `code_only`, `spec_only`} and
 `smartrouter_spec_error_rows_hits_total{chain_id, apiInterface, row_id, scope}`. Expected: zero
 mismatches; compare the old and new family stages with the same prefix on both sides, and count
-coverage at the family stage as well as the final verdict, per interface.
+coverage at the family stage as well as the final verdict, per interface. One exception (Avi,
+13 Dec 2026, MAG-5609): the side by side compares only the families whose tables Step 1 moved
+(`SpecRowFamilies`). Every other family's row hits count as `spec_only`, and those counts are left
+out of the windows. Today that's Cardano and Tezos, which have no table in router code, and
+Stellar, whose table came after this spec's baseline and stays in router code. Each includes its
+testnets. Their verdicts were settled against the rulebook, and that review is their check. Adding
+tables only to compare against, then deleting them with the rest, would add nothing. On a moved
+family, `spec_only` is a real gap and counts.
 
 **Step 2 (switch).** A router setting:
 
@@ -850,29 +867,41 @@ coverage at the family stage as well as the final verdict, per interface.
 |---|---|---|
 | `shadow` | prefix, family table, transport; spec rows counted | same |
 | `reads` (7 days, zero read mismatches) | prefix, spec rows, family table, transport | prefix, family table, transport; spec rows counted |
-| `all` (30 days, zero write mismatches) | prefix, spec rows, family table, transport | same as reads |
+| `all` (7 days, zero write mismatches) | prefix, spec rows, family table, transport | same as reads |
 | tables deleted (next release) | prefix, spec rows and router-owned XRP rows (§3.2 step 4), transport | same |
 
 `all` decides which rows classify; it is not `write_rows`, which alone switches on write verdicts
-read from a body (§2.1). Before `reads`: the docs (§10) are out, and MAG-2673 is done (§6; Omer,
-17 Nov). Record the bundled commit, window start/end and observed
-coverage per chain, interface and scope (denominators: `smartrouter_requests_read_total` and
-`smartrouter_requests_write_total`, summed by `spec` and `apiInterface`); a new bundle or a
-mismatch restarts the window; exercise unused rows with fixtures. Rollback before deletion =
+read from a body (§2.1). Before `reads`, in this order (Avi, 13 Dec 2026, MAG-5609):
+
+1. MAG-4898's researched rows are on lava-specs main (Step 3), so the windows run once, on the full
+   set.
+2. A router release lets a pinned source's rows act (§5.4). This replaces MAG-2673 as the
+   prerequisite Omer set on 17 Nov (§6).
+3. Every deployment pins one lava-specs commit (§6) and keeps it for the length of its windows.
+4. The docs (§10) are out.
+
+Both windows are 7 days. `all` was 30 days until 13 Dec 2026 (Avi). Record the pinned commit,
+window start/end and observed coverage per chain, interface and scope (denominators:
+`smartrouter_requests_read_total` and `smartrouter_requests_write_total`, summed by `spec` and
+`apiInterface`). A new pinned commit or a mismatch restarts the window. A row with no hits in its
+window passes only on fixtures: one for each interface it names, from its source evidence or a
+production example (§8.2). Most write rows will pass this way, because 7 days of writes won't hit
+them. Rollback before deletion =
 previous setting; after deletion = previous router release. The family tables and the 41 code
 verdict definitions are deleted in the release after `all` has passed one canary. The families stay
 (`rootChainFamilies`, `resolveChainFamily`): the fault axis, transport rows, signatures, the XRPL
 reader and `IsSolanaFamily` read them.
 
-**Step 3.** MAG-4898 lands researched rows and shapes, new verdicts included; CANTO opens by
-removing `"inherit": false`, and NAMTSE's copied Cosmos rows are checked against Namada's node
-software, which isn't the Cosmos SDK; each is a behaviour change with product sign-off and, for a
-new verdict, class or reason, R&D review. A chain's write rows ship when product approves its write
-verdicts and sets `write_rows`, with a customer note (Part V §5.2): EVM first, with MAG-5242 moving
-the generic already-known wording into ETH1's duplicate rows; Cosmos with its success (code 0) and
-duplicate (19) rows; Sui GraphQL with MAG-4909 and MAG-5122; Sui gRPC with MAG-5186 and MAG-5128's
-Sui part, never before. Cardano's Blockfrost not-found rows, and the shape they read, ship before
-MAG-5258's new success rate.
+**Step 3.** MAG-4898 lands researched rows and shapes, new verdicts included, before `reads`
+(Step 2). They're counted in shadow beside the migrated rows and go through the same windows.
+CANTO opens by removing `"inherit": false`, and NAMTSE's copied Cosmos rows are checked against
+Namada's node software, which isn't the Cosmos SDK; each is a behaviour change with product sign-off
+and, for a new verdict, class or reason, R&D review. A chain's write rows ship when product approves
+its write verdicts and sets `write_rows`, with a customer note (Part V §5.2): EVM first, with
+MAG-5242 moving the generic already-known wording into ETH1's duplicate rows; Cosmos with its
+success (code 0) and duplicate (19) rows; Sui GraphQL with MAG-4909 and MAG-5122; Sui gRPC with
+MAG-5186 and MAG-5128's Sui part, never before. Cardano's Blockfrost not-found rows, and the shape
+they read, ship before MAG-5258's new success rate.
 
 ## 8. Gates
 
@@ -1057,13 +1086,14 @@ there lands; until then they assert main's order with spec rows in place of the 
 
 ### 8.4 Canary
 
-One canary router per cluster, one full day of production traffic (minimum; the 7/30-day windows of
-§7 still apply). Compare `smartrouter_errors_total{source!="request"}` by `error_name`, `chain_id`
+One canary router per cluster, one full day of production traffic (minimum; the 7-day windows of §7
+still apply). Compare `smartrouter_errors_total{source!="request"}` by `error_name`, `chain_id`
 and `apiInterface` (`InitErrorMetrics`, `protocol/metrics/error_metrics.go`): a failed request's
 attempts are counted already, and `source="request"` would count it again; dropped-section and source-fallback
 counters at zero, the lock gauge at zero, both fallback gauges 0 (a chain with no rows sets none),
-and the source gauge naming the release's bundled commit. On-prem gets the tested pair only. Failed
-canary → previous router release; the next release bundles a fixed commit.
+and the source gauge naming the deployment's pinned commit. On-prem gets the tested pair only.
+A failed canary rolls back to the previous router release, or to the previous pinned commit if only
+the pin moved. A fixed spec ships as a new commit, which restarts its windows.
 
 ## 9. Observability
 
@@ -1107,8 +1137,9 @@ description names the rule (`stateful`).
 | Initial write-method table | Step 0 write guards ship |
 | Docs: verdict names can come from a chain's spec, with no number (`ERROR-REGISTRY-DESIGN.md`, public docs, and `docs/RELAY-END-EVENT.md`'s `error_code` field say "error registry name") | Step 2 |
 | Source evidence and production examples for migrated rows; the R&D owners team for verdict, class, reason and shape review | Step 1 |
-| Signing, so a policy can act from any source (§5.4): MAG-5612, a later ticket | rows must reach routers faster than releases |
-| MAG-2673 (Nimrod, in the epic): tags, a change log per tag, pinned loading of a tenant's own source and the dashboard view of the loaded version; whether a pinned version's rows act (§5.4); until it lands, the image carries no specs (Nimrod, 8 Dec, MAG-6194; §6); a prerequisite for rows acting on live traffic (Omer, 17 Nov; §6) | Step 2 `reads` |
+| Signing, so a policy can act from any source (§5.4): MAG-5612, a later ticket | rows must act from a source that isn't pinned |
+| MAG-5609: a release in which a pinned source's rows act (§5.4). The gate moved here from MAG-2673 (Nimrod, in the epic), which closed 13 Dec with tags, a change log per tag, pinned loading of a tenant's own source and the dashboard view of the loaded version. MAG-2673 was the prerequisite Omer set for rows acting on live traffic (17 Nov; §6), and this gate replaces it (Avi, 13 Dec). Images after v1.8.0 carry no specs (Nimrod, 8 Dec, MAG-6194; §6), so on them no row acts until it ships | Step 2 `reads` |
+| MAG-4898's researched rows on lava-specs main (§7 Step 3; Avi, 13 Dec 2026) | Step 2 `reads` |
 | `source="client"` in infra's `docs/SLA-QUERIES.md` and `scripts/investigate.py` and in the dashboard's error pivots (§7 Step 0), in place of today's `source=~"client\|"`: MAG-5598's infra and dashboard steps, once the fleet is on v1.7.4 or later | Step 0's `source` label ships on every router |
 | Signature, duplicate and shape candidates per interface (§5.2, §2.4): MAG-4898's evidence for each | each ships |
 | create-spec agent keeps unknown keys in update modes by construction; new-chain mode needs a template (MAG-4898 part 3); add a test in `scripts/test_*.sh` | Step 3 |
@@ -1204,4 +1235,13 @@ decision on MAG-5256 (its decision 2, built by MAG-6260): `plain_text` reads a R
 too, so on a chain that declares it a write's 2xx that is not valid JSON, an empty or plain-text
 one included, may have run unless the list names the write (§2.1). The schema does not change: an
 entry already names any REST api, a write included. Avi approved this contract change on 6 Dec, as
-the owner of MAG-5256.
+the owner of MAG-5256. Revision 19 records Avi's 13 Dec decisions on MAG-5609, the rollout ticket:
+- MAG-2673 closed, and the gate that lets a pinned source's rows act moved to MAG-5609 (§5.4, §6,
+  §10). This revision defines a pinned source as a full commit, never a tag.
+- `reads` waits for MAG-4898's rows, then that release, then a pinned commit on every deployment
+  (§7 Step 2).
+- `all` needs 7 days of zero write mismatches, not 30, and a row no traffic hit in its window
+  passes on fixtures (§5.2, §7, §8.4).
+- `spec_only` on a family whose table Step 1 didn't move is left out of the windows (§7 Step 1).
+
+The `schema_version` 1 contract doesn't change.
