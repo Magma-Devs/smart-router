@@ -28,7 +28,8 @@ import (
 // answers.
 //
 // A request whose id a node may read differently from the router (ambiguousID: a second "id", or a
-// member named "ID" or "Id") gets no router id, and neither does any other request of its batch: the
+// member named "ID" or "Id"; disallowedID: an id that is not a string, a number or null, such as an
+// object a node refuses) gets no router id, and neither does any other request of its batch: the
 // body goes as the caller sent it and the reply is not paired, as before router ids. Part I's id check
 // (C5: a reply whose id differs from the id the router assigned) is for an id the router assigned; a
 // request it sends with none is not checked, as a Tendermint URI request is not.
@@ -204,7 +205,7 @@ func trimmedJSON(body []byte) (trimmed []byte, offset int) {
 // withWireIDs is body, a JSON-RPC request or batch, with each request's id replaced by one the router
 // assigns. A body that is neither an object nor an array, such as an empty one, goes as it is and
 // restoreCallerIDs leaves its reply alone. So does a request whose id a node may read differently
-// from the router (ambiguousID), and a batch that holds one.
+// from the router (ambiguousID, disallowedID), and a batch that holds one.
 func withWireIDs(body []byte) *wireRequest {
 	trimmed, offset := trimmedJSON(body)
 	parsed := gjson.ParseBytes(trimmed)
@@ -349,17 +350,37 @@ func nullIDRefusal(element gjson.Result) bool {
 }
 
 // holdsAmbiguousID reports whether parsed, a request or a batch, holds a request with an ambiguous id
-// (ambiguousID).
+// (ambiguousID) or an id JSON-RPC does not allow (disallowedID).
 func holdsAmbiguousID(parsed gjson.Result) bool {
 	if parsed.IsArray() {
 		for _, member := range arrayMembers(parsed) {
-			if ambiguousID(member) {
+			if ambiguousID(member) || disallowedID(member) {
 				return true
 			}
 		}
 		return false
 	}
-	return ambiguousID(parsed)
+	return ambiguousID(parsed) || disallowedID(parsed)
+}
+
+// disallowedID reports whether obj, a JSON object, carries an id JSON-RPC 2.0 does not allow: anything
+// but a string, a number or null ("An identifier established by the Client that MUST contain a String,
+// Number, or NULL value if included"). A node reads such a request its own way: go-ethereum takes an id
+// that is an object or an array for no valid id and refuses the request without running it
+// (rpc/json.go, hasValidID). The router's id in its place would make the node run what the caller's own
+// bytes do not let it run, a write included, so the request goes as the caller sent it, as one with an
+// ambiguous id does.
+func disallowedID(obj gjson.Result) bool {
+	value, _, _, found := objectID(obj)
+	if !found {
+		return false
+	}
+	switch value.Type {
+	case gjson.String, gjson.Number, gjson.Null:
+		return false
+	default:
+		return true
+	}
 }
 
 // namesWireID reports whether a reply's id is the router's id wire: the same number, or that number

@@ -416,3 +416,59 @@ func TestUpstreamID_ARequestWithAnAmbiguousIDGoesAsTheCallerSentIt(t *testing.T)
 		})
 	}
 }
+
+// gethIDRuleUpstream answers as go-ethereum's JSON-RPC server answers one request: a request whose id
+// is an object or an array is no call (rpc/json.go, hasValidID: "len(msg.ID) > 0 && msg.ID[0] != '{' &&
+// msg.ID[0] != '['"), answered -32600 "invalid request" under null without running it (rpc/handler.go,
+// handleMsg); any other is run, eth_sendRawTransaction counted in runs, and answered under its id as
+// sent. bodies records every body it got.
+func gethIDRuleUpstream(t *testing.T, runs *atomic.Int32, bodies *[]string, mu *sync.Mutex) string {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		*bodies = append(*bodies, string(body))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		id := gjson.GetBytes(body, "id").Raw
+		if id == "" || id[0] == '{' || id[0] == '[' {
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request"}}`))
+			return
+		}
+		if gjson.GetBytes(body, "method").String() == "eth_sendRawTransaction" {
+			runs.Add(1)
+		}
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":` + id + `,"result":` + recordedAnswer(gjson.GetBytes(body, "method").String()) + `}`))
+	}))
+	t.Cleanup(server.Close)
+	return server.URL
+}
+
+// MAG-5279 item 2: a write whose id JSON-RPC 2.0 does not allow (an object, an array) goes as the
+// caller sent it. go-ethereum refuses such a request without running it, so main sent no copy of the
+// transaction a node ran; under a router id every provider ran it and the client read accepted.
+func TestUpstreamID_AWriteWhoseIDJSONRPCDoesNotAllowGoesAsTheCallerSentIt(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	for _, id := range []string{`{"a":1}`, `[1]`} {
+		t.Run(id, func(t *testing.T) {
+			var runs [2]atomic.Int32
+			var bodies []string
+			var mu sync.Mutex
+			body := `{"jsonrpc":"2.0","id":` + id + `,"method":"eth_sendRawTransaction","params":["` + evmRawTx + `"]}`
+			read := startFailedReplyRouter(t, writeIface("geth id rule", "ETH1", spectypes.APIInterfaceJsonRPC, http.MethodPost, "/", body),
+				gethIDRuleUpstream(t, &runs[0], &bodies, &mu), gethIDRuleUpstream(t, &runs[1], &bodies, &mu))()
+			require.Zero(t, runs[0].Load()+runs[1].Load(), "no node ran the write: %s", read.body)
+			require.JSONEq(t, `{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request"}}`, read.body, "the node's refusal, as on main")
+			require.NotEqual(t, writeOutcomeAccepted, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+			mu.Lock()
+			defer mu.Unlock()
+			require.NotEmpty(t, bodies)
+			for _, got := range bodies {
+				require.Equal(t, body, got, "the request goes as the caller sent it")
+			}
+		})
+	}
+}

@@ -542,3 +542,35 @@ func BenchmarkReplyAnswers_LargeReply(b *testing.B) {
 		_ = wire.replyAnswers(reply)
 	}
 }
+
+// MAG-5279 item 2: an id JSON-RPC 2.0 does not allow, anything but a string, a number or null, is not
+// replaced, and neither is any other id of its batch. A node reads such a request its own way:
+// go-ethereum takes an object or an array id for no valid id and refuses the request without running
+// it (rpc/json.go, hasValidID). The router's id in its place would make the node run what the caller's
+// own bytes do not let it run, a write included. The request goes as sent and its reply is not paired,
+// as a request with an ambiguous id does.
+func TestWithWireIDs_AnIDJSONRPCDoesNotAllowLeavesTheRequestAsSent(t *testing.T) {
+	for _, body := range []string{
+		`{"jsonrpc":"2.0","id":{"a":1},"method":"eth_sendRawTransaction","params":["0x01"]}`,
+		`{"jsonrpc":"2.0","id":[1],"method":"eth_sendRawTransaction","params":["0x01"]}`,
+		`{"jsonrpc":"2.0","id":true,"method":"eth_chainId"}`,
+		`{"jsonrpc":"2.0","id":false,"method":"eth_chainId"}`,
+		`[{"jsonrpc":"2.0","id":1,"method":"eth_chainId"},{"jsonrpc":"2.0","id":{},"method":"eth_sendRawTransaction","params":["0x01"]}]`,
+	} {
+		t.Run(body, func(t *testing.T) {
+			request := withWireIDs([]byte(body))
+			require.Equal(t, body, string(request.body), "the request goes as the caller sent it")
+			require.Zero(t, request.ids)
+			reply := []byte(`{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request"}}`)
+			restored, err := request.restoreCallerIDs(reply, true)
+			require.NoError(t, err, "its reply is not paired")
+			require.Equal(t, string(reply), string(restored))
+		})
+	}
+	for _, id := range []string{`"s"`, `7`, `-1.5`, `null`} {
+		t.Run("an allowed id "+id+" is replaced", func(t *testing.T) {
+			request := withWireIDs([]byte(`{"jsonrpc":"2.0","id":` + id + `,"method":"eth_chainId"}`))
+			require.Equal(t, 1, request.ids)
+		})
+	}
+}
