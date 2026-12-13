@@ -39,6 +39,9 @@ import (
 // except where §1 itself reads it: "a reply with id: null and a well-formed error is read by its code".
 // One well-formed error object answering a batch of reads is read by its code whatever its id (Part I
 // R-O, readBatchErrorObject); one answering a batch that holds a write follows the single-write rules.
+// An array of one error element answering a whole batch that holds a write, under null, no id or one of
+// the router's ids, is that node's refusal of the batch and pairs, as main reads it
+// (refusesWholeWriteBatch).
 // The one guard is node software that never sends a reply id (familiesWithoutReplyIDs): there the
 // router has nothing to compare, as §1 says of a Tendermint URI request ("carry no id, so the check
 // does not apply"), and a reply with no id or under null is read as before.
@@ -414,7 +417,9 @@ func namesWireID(id gjson.Result, wire string) bool {
 //     already answered; an element under id null, or with no id member, that is not Part I §1's null-id
 //     -32600 / -32700 (restoreArray); a request with an id that no element answers, unless such a §1
 //     element (a server's answer to a request it could not read) stands for it; more elements than
-//     requests.
+//     requests. A batch that holds a write, refused whole by an array of one error element under null,
+//     no id or one of the router's ids, pairs: that element is the node's answer for the whole batch
+//     (refusesWholeWriteBatch).
 //
 // The reply's shape does not decide whether it pairs. A single request answered by an array is
 // paired as a batch of one is, and a batch answered by one object is paired by that object's id: a
@@ -683,12 +688,61 @@ func (r *wireRequest) restoreArray(reply, trimmed []byte, offset int) ([]byte, e
 	if mismatch == nil && len(answered)+unpaired < r.ids {
 		mismatch = fmt.Errorf("%w: %d requests with an id, %d answered", routersession.ErrReplyIDMismatch, r.ids, len(answered)+unpaired)
 	}
+	if mismatch != nil && r.refusesWholeWriteBatch(trimmed, ids, elements, byWire) {
+		// The node refusing the whole batch: its one element is its reply, with the caller's id back on
+		// it where it carries one of the router's (the splice above).
+		mismatch = nil
+	}
 	if mismatch == nil && unnamed == 0 && r.repeatedCallerID {
 		if ordered, ok := r.byRequestOrder(reply, trimmed, offset, byWire); ok {
 			return ordered, nil
 		}
 	}
 	return applySplices(reply, splices), mismatch
+}
+
+// refusesWholeWriteBatch reports whether trimmed, a node's reply array to r that does not pair with
+// r's requests, is that node refusing r whole: r is a batch of two requests or more that holds a write
+// (holdsWrite), and the array is one error answering the whole batch (wholeBatchRefusal) whose id is
+// null, missing, or one of the router's (ids and elements as replyArrayIDs read them). go-ethereum
+// answers a batch over its limit so, before it runs any of its requests: an array of one -32600
+// "batch too large" under the first call's id (rpc/handler.go, respondWithBatchTooLarge).
+//
+// Such a reply is read as main reads it, and as one well-formed error object answering a batch is
+// (Part I R-O): the node's answer for the whole batch, read by its code, not a reply that answers
+// another batch (MAG-5279, review item 957-2). So no copy of the write is failed as the provider's
+// fault, and the client gets the node's reply with the caller's id back on its element. A batch of
+// reads is not read so: its such reply stays the provider's fault (C5), held as a read's is. A short
+// array of results, an element under an id the router did not send, and an array of two elements or
+// more still do not pair.
+func (r *wireRequest) refusesWholeWriteBatch(trimmed []byte, ids []replyID, elements int, byWire map[string]int) bool {
+	if !r.batch || !r.holdsWrite || len(r.elements) < 2 || elements != 1 {
+		return false
+	}
+	if len(ids) == 1 && ids[0].value.Type != gjson.Null {
+		if _, known := r.wireIndex(ids[0].value, byWire); !known {
+			return false
+		}
+	}
+	return wholeBatchRefusal(trimmed)
+}
+
+// wholeBatchRefusal reports whether trimmed, a JSON array, holds exactly one JSON-RPC object, and that
+// object carries a well-formed error (wellFormedJSONRPCError) and no result: the shape of one error
+// answering a whole batch. A JSON-RPC 1.0 "result": null beside the error is no result.
+func wholeBatchRefusal(trimmed []byte) bool {
+	if len(trimmed) < 2 || trimmed[0] != '[' || gjson.GetBytes(trimmed, "#").Int() != 1 {
+		return false
+	}
+	element := gjson.GetBytes(trimmed, "0")
+	if !element.IsObject() {
+		return false
+	}
+	if result := element.Get("result"); result.Exists() && result.Type != gjson.Null {
+		return false
+	}
+	raw := []byte(element.Raw)
+	return wellFormedJSONRPCError(raw) && rpcInterfaceMessages.IsJsonrpcReply(raw)
 }
 
 // nullIDRefusals is how many of trimmed's elements, a batch reply array, are Part I §1's null-id

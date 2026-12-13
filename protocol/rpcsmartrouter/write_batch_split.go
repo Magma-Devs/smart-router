@@ -605,6 +605,29 @@ type writeCopy struct {
 	// nullIDRefusal: the copy answered a part of one write with Part I §1's null-id -32600 / -32700
 	// in a one-element array (oneElementWriteAnswer), its element for the write.
 	nullIDRefusal bool
+	// wholeRefusal is the copy's one error element when its 2xx array refuses a part of two writes or
+	// more whole (wholePartRefusal), read as one object answering the part: it gives every write that
+	// copy's verdict, as a copy's non-array reply does (Part I R-O).
+	wholeRefusal []byte
+}
+
+// wholePartRefusal is the one element of trimmed, a copy's reply to a write part of two requests or
+// more (elements), when that reply is the node refusing the part whole as the sender reads it
+// (wireRequest.refusesWholeWriteBatch): a 2xx array of one error element under null, with no id, or
+// under the id of one of the part's requests, which answers says it carried on the router's ids. Such
+// a reply is the node's answer for the whole part, as one error object answering it is (Part I R-O:
+// "A copy's non-array reply follows the single-write rules: it gives every write element that copy's
+// verdict"), not an array with no element for a write (MAG-5279, review item 957-2). ok is false
+// otherwise.
+func wholePartRefusal(status int, trimmed []byte, elements []chainlib.BatchElement, answers []int) (element []byte, ok bool) {
+	if status < http.StatusOK || status >= http.StatusMultipleChoices || len(elements) < 2 || !wholeBatchRefusal(trimmed) {
+		return nil, false
+	}
+	first := gjson.GetBytes(trimmed, "0")
+	if id := first.Get("id"); id.Exists() && id.Type != gjson.Null && (len(answers) != 1 || answers[0] < 0) {
+		return nil, false
+	}
+	return []byte(first.Raw), true
 }
 
 // writePartCopies is every copy of the write part outcome, elements its writes and others the batch's
@@ -621,6 +644,7 @@ func (rpcss *RPCSmartRouterServer) writePartCopies(outcome partOutcome, elements
 			status: status, objects: objects, unnamed: unnamed, inArray: len(trimmed) > 0 && trimmed[0] == '[',
 			nullIDRefusal: len(answers) == 1 && answers[0] == answeredByNullIDRefusal,
 		}
+		copied.wholeRefusal, _ = wholePartRefusal(status, trimmed, elements, answers)
 		if statusEvidence(status) == copyRefused {
 			// Refused by its status, whatever its body says (R-L); its objects are kept for the element
 			// that rejects the write (rejectingWriteElement).
@@ -684,6 +708,9 @@ func (rpcss *RPCSmartRouterServer) writePartCopies(outcome partOutcome, elements
 //     registry reads the code as: the element "matches the element the router forwarded as the caller
 //     wrote it, not a valid Request object, and is C2", the node's word that it could not read the
 //     write, which never came back with a result and cannot have run;
+//   - a 2xx array of one error element that refuses the whole part (wholeRefusal, wholePartRefusal) is
+//     read as one object for every write of the part (oneObjectWriteVerdict), as the copy's non-array
+//     reply would be: the node's answer for the whole part, not an array with no element for a write;
 //   - its reply's own element for the write is read as one object (oneObjectWriteVerdict): a result is
 //     that copy taking it, which no router element says, so unknown;
 //   - an array that holds no element for it: unknown. "A copy's array is read per element: a
@@ -704,6 +731,8 @@ func (rpcss *RPCSmartRouterServer) copyWriteVerdict(copied writeCopy, write int)
 		return writeOutcomeRejected
 	case copied.status < http.StatusOK || copied.status >= http.StatusMultipleChoices:
 		return writeOutcomeUnknown
+	case copied.wholeRefusal != nil:
+		return rpcss.oneObjectWriteVerdict(copied.status, copied.wholeRefusal)
 	case write < len(copied.objects) && copied.objects[write] != nil:
 		return rpcss.oneObjectWriteVerdict(copied.status, copied.objects[write])
 	case copied.inArray:
@@ -748,17 +777,17 @@ func (rpcss *RPCSmartRouterServer) oneObjectWriteVerdict(status int, object []by
 //     without proof it was not sent or never came back, may have run;
 //   - Part I §1's null-id -32600 / -32700 is that copy refusing the write: it lets it go;
 //   - any other status but a 2xx may have run (a 401, 402 or 403 is read whole, refused);
-//   - under a 2xx, the copy's element for the write, else its one object that names no request: an
-//     error object in the protocol's shape came back without a result element and lets it go (the
-//     body of a 2xx in the protocol's shape is read only once the chain's write rows ship: a nonce too
-//     low or a gateway's -32603 under a 2xx lets it go too, as main's lone write reads such a reply,
-//     answerUnder2xx); a result took the write, which this element does not say, and so does an error
-//     that says the node already holds the transaction (CHAIN_TX_ALREADY_KNOWN by the registry,
-//     rywReplyIsAlreadyKnown, as main reads an EVM send's copy, evmCopyAlreadyKnown), when forwarded,
-//     the error that would go back, does not say so itself: "a rejection never goes back after a copy
-//     accepted" (R-O); anything else is not the protocol's shape and may have run, an array with no
-//     element for the write included ("an element missing from it ... is may have run for that
-//     copy", R-O).
+//   - under a 2xx, the copy's element for the write, else its one element that refuses the whole part
+//     (wholeRefusal), else its one object that names no request: an error object in the protocol's
+//     shape came back without a result element and lets it go (the body of a 2xx in the protocol's
+//     shape is read only once the chain's write rows ship: a nonce too low or a gateway's -32603 under
+//     a 2xx lets it go too, as main's lone write reads such a reply, answerUnder2xx); a result took
+//     the write, which this element does not say, and so does an error that says the node already
+//     holds the transaction (CHAIN_TX_ALREADY_KNOWN by the registry, rywReplyIsAlreadyKnown, as main
+//     reads an EVM send's copy, evmCopyAlreadyKnown), when forwarded, the error that would go back,
+//     does not say so itself: "a rejection never goes back after a copy accepted" (R-O); anything else
+//     is not the protocol's shape and may have run, an array with no element for the write included
+//     ("an element missing from it ... is may have run for that copy", R-O).
 //
 // The copy whose reply the part forwarded is one of copies, and lets it go: its reply is that error.
 func (rpcss *RPCSmartRouterServer) forwardableWriteError(write int, forwarded []byte, copies []writeCopy) bool {
@@ -777,9 +806,12 @@ func (rpcss *RPCSmartRouterServer) forwardableWriteError(write int, forwarded []
 			return false
 		}
 		element := copied.unnamed
-		if write < len(copied.objects) && copied.objects[write] != nil {
+		switch {
+		case write < len(copied.objects) && copied.objects[write] != nil:
 			element = copied.objects[write]
-		} else if copied.inArray {
+		case copied.wholeRefusal != nil:
+			element = copied.wholeRefusal
+		case copied.inArray:
 			return false
 		}
 		if element == nil || !wellFormedJSONRPCError(element) || !rpcInterfaceMessages.IsJsonrpcReply(element) || rejection && rywReplyIsAlreadyKnown(element, scope) {

@@ -746,7 +746,9 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	// reply is still the node's reply (markUnpairedReply): a single read is asked of another provider, a
 	// batch is not asked again (R-O), and the client gets the node's reply when no provider answers
 	// (Part IV §3.7). A write's copy so answered may have run and its reply cannot be read for the
-	// outcome, so it stays a failed attempt, never sent again.
+	// outcome, so it stays a failed attempt, never sent again. A batch that holds a write refused whole
+	// by an array of one error element (go-ethereum's "batch too large") pairs: it is the node's answer,
+	// read below by its code as main reads it (refusesWholeWriteBatch).
 	var unpaired error
 	if statusCode >= 200 && statusCode < 300 {
 		restored, err := wire.restoreCallerIDs(responseData, true)
