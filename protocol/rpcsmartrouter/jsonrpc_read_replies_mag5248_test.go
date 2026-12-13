@@ -158,7 +158,8 @@ func TestJSONRPCRead_ARedirectIsNotFollowed_MAG5248(t *testing.T) {
 }
 
 // Item 8: a batch reply whose ids are not the batch's is no answer: a provider fault. The client never
-// gets the mismatched reply, and the provider takes a strike.
+// gets the mismatched reply. Both replies here carry results only, so the provider takes a strike at
+// once; one that carries the node's error object is held as any read's error document is.
 func TestJSONRPCReadBatch_AReplyForAnotherBatchIsAProviderFault_MAG5248(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
