@@ -517,12 +517,14 @@ func TestRestParseMsg_DotSegmentsAreReadAsTheNodeGetsThem(t *testing.T) {
 	}
 }
 
-// An encoded slash is read as "/": the spec api, the write handling and the requested block are the
-// decoded path's, and the sender sends the node that decoded path (common.JoinURLPath), so the router
-// and the node read one path (MAG-5259). A path that decodes to the broadcast's path is the broadcast.
-// supply/ibc%2FX is the decoded supply/ibc/X, an unlisted read, never the spec's disabled
-// supply/{denom}, which a node that kept "%2F" inside the segment would serve.
-func TestRestParseMsg_AnEncodedSlashIsReadAsASlash(t *testing.T) {
+// The node is sent an encoded slash as the client wrote it (common.JoinURLPath, rulebook Part V §2.2,
+// MAG-5259), and may read it as a slash or keep it inside its segment. The router matches the decoded
+// path and takes the stricter of the two readings. Where keeping the encoded slash is no stricter, the
+// request is the decoded path's (its api, write handling, broadcast check and requested block), and
+// the message carries the path as the client wrote it, for the sender. supply/ibc%2FX decodes to
+// supply/ibc/X, an unlisted read, but a node that keeps the encoded slash serves the spec's
+// supply/{denom}, which the spec switches off: it is refused as that api is.
+func TestRestParseMsg_AnEncodedSlashIsReadBothWays(t *testing.T) {
 	parser := cosmosHubRESTParser(t, true)
 	body := []byte(`{"tx_bytes":"CpIB","mode":"BROADCAST_MODE_SYNC"}`)
 	for _, tc := range []struct {
@@ -532,7 +534,9 @@ func TestRestParseMsg_AnEncodedSlashIsReadAsASlash(t *testing.T) {
 		{"the broadcast with an encoded slash", http.MethodPost, "/cosmos/tx/v1beta1%2Ftxs", "/cosmos/tx/v1beta1/txs", true},
 		{"the broadcast with a lowercase one and a query", http.MethodPost, "/cosmos%2ftx/v1beta1/txs?x=1", "/cosmos/tx/v1beta1/txs?x=1", true},
 		{"a read with its block in the path", http.MethodGet, "/cosmos/base/tendermint/v1beta1%2Fblocks/244590", "/cosmos/base/tendermint/v1beta1/blocks/244590", true},
-		{"a denom with an encoded slash under a disabled api", http.MethodGet, "/cosmos/bank/v1beta1/supply/ibc%2F27394FB0", "/cosmos/bank/v1beta1/supply/ibc/27394FB0", false},
+		// Kept inside its segment, ibc%2F27394FB0 is the spec's enabled denoms_metadata/{denom}, a read
+		// as the decoded path's unlisted read is: no stricter.
+		{"a denom a node keeping the encoded slash reads as a listed read", http.MethodGet, "/cosmos/bank/v1beta1/denoms_metadata/ibc%2F27394FB0", "/cosmos/bank/v1beta1/denoms_metadata/ibc/27394FB0", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			want, err := parser.ParseMsg(tc.decoded, body, tc.method, nil, extensionslib.ExtensionInfo{})
@@ -550,16 +554,145 @@ func TestRestParseMsg_AnEncodedSlashIsReadAsASlash(t *testing.T) {
 			gotRest, ok := got.GetRPCMessage().(*rpcInterfaceMessages.RestMessage)
 			require.True(t, ok)
 			require.Equal(t, wantRest.Broadcast, gotRest.Broadcast)
+			require.Equal(t, tc.path, gotRest.Path, "the message carries the path as the client wrote it, for the sender")
+			require.False(t, gotRest.SegmentsKeepEncodedSlashes, "matched on the decoded path")
 		})
 	}
 
-	// supply/{denom} is in the spec, switched off: a denom with no slash is refused as that api.
-	_, err := parser.ParseMsg("/cosmos/bank/v1beta1/supply/uatom", nil, http.MethodGet, nil, extensionslib.ExtensionInfo{})
-	require.Error(t, err, "the spec's supply/{denom} is disabled")
-	got, err := parser.ParseMsg("/cosmos/bank/v1beta1/supply/ibc%2F27394FB0", nil, http.MethodGet, nil, extensionslib.ExtensionInfo{})
+	// supply/{denom} is in the spec, switched off: a denom with no slash is refused as that api, and
+	// so is one whose encoded slash a node may keep inside the segment.
+	for _, path := range []string{"/cosmos/bank/v1beta1/supply/uatom", "/cosmos/bank/v1beta1/supply/ibc%2F27394FB0", "/cosmos/bank/v1beta1/supply/ibc%2f27394FB0?x=1"} {
+		_, err := parser.ParseMsg(path, nil, http.MethodGet, nil, extensionslib.ExtensionInfo{})
+		require.ErrorIs(t, err, common.APIDisabledError, path)
+	}
+	// The decoded path, sent with a literal slash, is two segments: the unlisted read, as before.
+	got, err := parser.ParseMsg("/cosmos/bank/v1beta1/supply/ibc/27394FB0", nil, http.MethodGet, nil, extensionslib.ExtensionInfo{})
 	require.NoError(t, err)
-	require.NotEqual(t, "/cosmos/bank/v1beta1/supply/{denom}", got.GetApi().GetName(), "the decoded denom is two segments, never the disabled api")
 	require.True(t, strings.HasPrefix(got.GetApi().GetName(), DefaultApiName), "it is the unlisted read of the decoded path")
+}
+
+// A write that only a node keeping the encoded slash inside its segment reaches is handled as that
+// write (MAG-5259): the decoded path is an unlisted read, which the router would retry and could send
+// to more than one node, while the node is sent the client's "%2F" and may run the write. The write's
+// api, its write handling and its path parameters are the kept reading's.
+func TestRestParseMsg_AWriteOnlyAKeptEncodedSlashReachesIsThatWrite(t *testing.T) {
+	spec, err := specutils.GetSpecFromLocalDirs([]string{"../../specs/"}, "COSMOSHUB")
+	require.NoError(t, err)
+	const writeName = "/test/accounts/{address}/broadcast"
+	added := false
+	for _, collection := range spec.ApiCollections {
+		data := collection.CollectionData
+		if data.ApiInterface != spectypes.APIInterfaceRest || data.Type != http.MethodPost || data.InternalPath != "" || data.AddOn != "" || added {
+			continue
+		}
+		collection.Apis = append(collection.Apis, &spectypes.Api{
+			Enabled: true, Name: writeName, ComputeUnits: 10,
+			Category:     spectypes.SpecCategory{Stateful: common.CONSISTENCY_SELECT_ALL_PROVIDERS},
+			BlockParsing: spectypes.BlockParser{ParserFunc: spectypes.PARSER_FUNC_DEFAULT, ParserArg: []string{spectypes.ParserArgLatest}},
+		})
+		added = true
+	}
+	require.True(t, added, "COSMOSHUB has a REST POST collection")
+	parser, err := NewChainParser(spectypes.APIInterfaceRest)
+	require.NoError(t, err)
+	parser.SetSpec(spec)
+	body := []byte(`{"tx":"AA=="}`)
+
+	for _, path := range []string{"/test/accounts/a%2Fb/broadcast", "/test/accounts/a%2fb/broadcast?x=1"} {
+		t.Run(path, func(t *testing.T) {
+			got, err := parser.ParseMsg(path, body, http.MethodPost, nil, extensionslib.ExtensionInfo{})
+			require.NoError(t, err)
+			require.Equal(t, writeName, got.GetApi().GetName())
+			gotRest, ok := got.GetRPCMessage().(*rpcInterfaceMessages.RestMessage)
+			require.True(t, ok)
+			require.True(t, gotRest.IsWrite, "handled as the write")
+			require.True(t, gotRest.Broadcast)
+			require.True(t, gotRest.SegmentsKeepEncodedSlashes)
+			require.Equal(t, path, gotRest.Path, "the node is sent the path as the client wrote it")
+			params, ok := gotRest.GetParams().(map[string]interface{})
+			require.True(t, ok)
+			require.Equal(t, "a/b", params["address"], "the parameter is the kept reading's one segment, decoded")
+		})
+	}
+
+	// The same path with a literal slash is the unlisted read it always was.
+	got, err := parser.ParseMsg("/test/accounts/a/b/broadcast", body, http.MethodPost, nil, extensionslib.ExtensionInfo{})
+	require.NoError(t, err)
+	require.True(t, strings.HasPrefix(got.GetApi().GetName(), DefaultApiName))
+	gotRest, ok := got.GetRPCMessage().(*rpcInterfaceMessages.RestMessage)
+	require.True(t, ok)
+	require.False(t, gotRest.IsWrite)
+	require.False(t, gotRest.SegmentsKeepEncodedSlashes)
+}
+
+// Where both readings are writes, the request is the decoded path's write, as on main (MAG-5259): the
+// kept reading replaces the decoded path's api only where the decoded path is a read. Two writes are
+// added, one per reading of /test/accounts/a%2Fb/broadcast.
+func TestRestParseMsg_AWriteBothReadingsReachIsTheDecodedPathsWrite(t *testing.T) {
+	spec, err := specutils.GetSpecFromLocalDirs([]string{"../../specs/"}, "COSMOSHUB")
+	require.NoError(t, err)
+	const keptName, decodedName = "/test/accounts/{address}/broadcast", "/test/accounts/{owner}/{name}/broadcast"
+	added := false
+	for _, collection := range spec.ApiCollections {
+		data := collection.CollectionData
+		if data.ApiInterface != spectypes.APIInterfaceRest || data.Type != http.MethodPost || data.InternalPath != "" || data.AddOn != "" || added {
+			continue
+		}
+		for _, name := range []string{keptName, decodedName} {
+			collection.Apis = append(collection.Apis, &spectypes.Api{
+				Enabled: true, Name: name, ComputeUnits: 10,
+				Category:     spectypes.SpecCategory{Stateful: common.CONSISTENCY_SELECT_ALL_PROVIDERS},
+				BlockParsing: spectypes.BlockParser{ParserFunc: spectypes.PARSER_FUNC_DEFAULT, ParserArg: []string{spectypes.ParserArgLatest}},
+			})
+		}
+		added = true
+	}
+	require.True(t, added, "COSMOSHUB has a REST POST collection")
+	parser, err := NewChainParser(spectypes.APIInterfaceRest)
+	require.NoError(t, err)
+	parser.SetSpec(spec)
+
+	got, err := parser.ParseMsg("/test/accounts/a%2Fb/broadcast", []byte(`{"tx":"AA=="}`), http.MethodPost, nil, extensionslib.ExtensionInfo{})
+	require.NoError(t, err)
+	require.Equal(t, decodedName, got.GetApi().GetName(), "both readings are writes: the decoded path's")
+	gotRest, ok := got.GetRPCMessage().(*rpcInterfaceMessages.RestMessage)
+	require.True(t, ok)
+	require.True(t, gotRest.IsWrite)
+	require.False(t, gotRest.SegmentsKeepEncodedSlashes, "matched on the decoded path")
+	params, ok := gotRest.GetParams().(map[string]interface{})
+	require.True(t, ok)
+	require.Equal(t, "a", params["owner"])
+	require.Equal(t, "b", params["name"])
+}
+
+// A HEAD is looked up on each reading's own method (MAG-5259): on the HEAD collection where that
+// reading names a HEAD api, else on the GET one. No bundled spec has a REST HEAD collection, so one is
+// added: its /test/objects/{id} is switched off. HEAD /test/objects/a%2Fb names it only when the
+// encoded slash stays inside its segment, and is refused as that api is; looked up on the GET
+// collection, as the decoded path is, that reading was an unlisted read and the HEAD went through.
+func TestRestParseMsg_AHeadIsLookedUpOnEachReadingsOwnMethod(t *testing.T) {
+	spec, err := specutils.GetSpecFromLocalDirs([]string{"../../specs/"}, "COSMOSHUB")
+	require.NoError(t, err)
+	spec.ApiCollections = append(spec.ApiCollections, &spectypes.ApiCollection{
+		Enabled:        true,
+		CollectionData: spectypes.CollectionData{ApiInterface: spectypes.APIInterfaceRest, Type: http.MethodHead},
+		Apis: []*spectypes.Api{{
+			Enabled: false, Name: "/test/objects/{id}", ComputeUnits: 10,
+			BlockParsing: spectypes.BlockParser{ParserFunc: spectypes.PARSER_FUNC_DEFAULT, ParserArg: []string{spectypes.ParserArgLatest}},
+		}},
+	})
+	parser, err := NewChainParser(spectypes.APIInterfaceRest)
+	require.NoError(t, err)
+	parser.SetSpec(spec)
+
+	for _, path := range []string{"/test/objects/a%2Fb", "/test/objects/a%2fb?x=1"} {
+		_, err := parser.ParseMsg(path, nil, http.MethodHead, nil, extensionslib.ExtensionInfo{})
+		require.ErrorIs(t, err, common.APIDisabledError, path)
+	}
+	// With a literal slash the path is two segments, which no HEAD api names: the GET's unlisted read.
+	got, err := parser.ParseMsg("/test/objects/a/b", nil, http.MethodHead, nil, extensionslib.ExtensionInfo{})
+	require.NoError(t, err)
+	require.True(t, strings.HasPrefix(got.GetApi().GetName(), DefaultApiName))
 }
 
 // Encoded leading slashes are one slash, as the listener makes a client's literal ones
