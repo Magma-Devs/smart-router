@@ -3126,6 +3126,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 			)
 			providerEntry.StaticProvider = true
 			providerEntry.GroupLabel = provider.GroupLabel // cross-validation group-diversity label (may be empty)
+			providerEntry.KeyOwner = provider.EffectiveKeyOwner()
 			providerEntry.UnservedInternalPaths = unservedInternalPaths(dialed, endpoints)
 			sessions[uint64(idx)] = providerEntry
 		}
@@ -4282,6 +4283,7 @@ func freshenTier(
 		)
 		freshSession.StaticProvider = oldSession.StaticProvider
 		freshSession.GroupLabel = oldSession.GroupLabel
+		freshSession.KeyOwner = oldSession.KeyOwner
 		freshSession.UnservedInternalPaths = oldSession.UnservedInternalPaths
 		fresh[idx] = freshSession
 

@@ -200,6 +200,10 @@ type EndpointMonitor struct {
 	onFork       func(endpointURL string, blockNum int64)
 	onNewBlock   func(endpointURL string, fromBlock, toBlock int64)
 	onFetchError func(endpointURL string)
+	// onPollOutcome, if set, is invoked after every latest-block poll round-trip with its error,
+	// nil on a clean poll. The refusal path reads a poll the url refused, and a clean poll that
+	// answers an open refusal (MAG-6269). Set once at construction; immutable.
+	onPollOutcome func(endpointURL string, err error)
 	// onTipObservation, if set, is invoked with every positive block observed by EITHER the
 	// poll path or the relay-harvest path (MAG-2160 / Topic C): it feeds the cheap monotonic
 	// per-chain ChainState tip (SetLatestBlock). Fired AFTER obsMu is released so the tip lock
@@ -271,6 +275,9 @@ type EndpointChainTrackerConfig struct {
 	OnFork       func(endpointURL string, blockNum int64)
 	OnNewBlock   func(endpointURL string, fromBlock, toBlock int64)
 	OnFetchError func(endpointURL string)
+	// OnPollOutcome, if set, gets every latest-block poll's error, nil on a clean poll
+	// (EndpointMonitor.onPollOutcome).
+	OnPollOutcome func(endpointURL string, err error)
 	// OnTipObservation, if set, feeds every positive poll/relay block into the per-chain
 	// ChainState tip (MAG-2160). See EndpointMonitor.onTipObservation.
 	OnTipObservation TipObservationFunc
@@ -384,6 +391,7 @@ func NewEndpointMonitor(ctx context.Context, config EndpointChainTrackerConfig) 
 		onFork:             config.OnFork,
 		onNewBlock:         config.OnNewBlock,
 		onFetchError:       config.OnFetchError,
+		onPollOutcome:      config.OnPollOutcome,
 		onTipObservation:   config.OnTipObservation,
 		onPollBlock:        config.OnPollBlock,
 		onAnswer:           config.OnAnswer,
@@ -552,6 +560,9 @@ func (m *EndpointMonitor) GetOrCreateTracker(
 	// (SVMChainTracker.FetchLatestBlockNum via the PollObserver hook) funnel through here.
 	fetcher.onPollObservation = func(block int64, latency time.Duration, pollErr error, at time.Time) {
 		m.recordPollObservation(endpointURL, gen, block, latency, pollErr, at)
+		if m.onPollOutcome != nil {
+			m.onPollOutcome(endpointURL, pollErr)
+		}
 	}
 
 	// Count every upstream request this tracker sends. Set only when a consumer is wired, so

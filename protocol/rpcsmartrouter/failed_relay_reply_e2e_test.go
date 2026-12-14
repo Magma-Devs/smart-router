@@ -65,6 +65,9 @@ type failedReplyInterface struct {
 	// optimizer, when set, is the session manager's optimizer, so a test can count the samples the
 	// relays hand it.
 	optimizer routersession.ProviderOptimizer
+	// configure, when set, is called with the router before its listener starts, for a test that
+	// sets a part ServeRPCRequests would (the refusal path, MAG-6269).
+	configure func(server *RPCSmartRouterServer)
 }
 
 func failedReplyInterfaces() []failedReplyInterface {
@@ -197,6 +200,9 @@ func startFailedReplyListenerWithTiers(t *testing.T, iface failedReplyInterface,
 			key := endpointtip.Key(iface.chainID, iface.apiInterface, upstreamURL)
 			t.Cleanup(func() { endpointtip.Default().Remove(key) })
 		}
+	}
+	if iface.configure != nil {
+		iface.configure(server)
 	}
 	listener, err := chainlib.NewChainListener(ctx, rpcEndpoint, server, nil, logs, parser, nil, NewNoOpWSSubscriptionManager(iface.chainID, iface.apiInterface))
 	require.NoError(t, err)

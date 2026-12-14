@@ -96,6 +96,8 @@ type SmartRouterMetricsManager struct {
 	// Incident group metrics
 	incidentNodeErrorsTotalMetric    *prometheus.CounterVec   // smartrouter_node_errors_total         {spec, apiInterface, provider_address, method}
 	providerRefusalsTotalMetric      *prometheus.CounterVec   // smartrouter_provider_refusals_total   {spec, apiInterface, provider_address, status}
+	providerAccessRefusedTotal       *prometheus.CounterVec   // smartrouter_provider_access_refused_total {spec, apiInterface, provider, url, source, status} (R-I, MAG-6269)
+	providerRefusalEpisode           *prometheus.GaugeVec     // smartrouter_provider_refusal_episode {spec, apiInterface, provider, key_owner, state} (R-I, MAG-6269)
 	incidentNodeResultsTotalMetric   *prometheus.CounterVec   // smartrouter_node_results_total        {spec, apiInterface, provider_address, method}
 	incidentRetriesTotalMetric       *prometheus.CounterVec   // smartrouter_retries_total             {spec, apiInterface, method}
 	incidentRetriesSuccessMetric     *prometheus.CounterVec   // smartrouter_retries_success_total     {spec, apiInterface, method}
@@ -348,13 +350,13 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 	urlReasonLabels := append(slices.Clone(urlLabels), "reason")
 	m.endpointURLOutOfRotation = registerOrReuse(registerer, prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "rpc_endpoint_url_out_of_rotation",
-		Help: "1 while one node url of a provider is out of rotation, labelled with why: unreachable (requests got no answer), node-error (the node answered with its own failure), head-stalled (it answers, but its block stopped moving while another url moved on), unspecified (should not appear). A url out for two reasons has two series. The series exists only while the url is out. Written once per probe cycle. url and internal_path as rpc_endpoint_url_latest_block.",
+		Help: "1 while one node url of a provider is out of rotation, labelled with why: unreachable (requests got no answer), node-error (the node answered with its own failure), access-refused (the url refused the router, 401/402/403 or gRPC 7/16, and so did the probe sent at once), head-stalled (it answers, but its block stopped moving while another url moved on), unspecified (should not appear). A url out for two reasons has two series. The series exists only while the url is out. Written once per probe cycle. url and internal_path as rpc_endpoint_url_latest_block.",
 	}, urlReasonLabels))
 	// Not rpc_endpoint_url_out_of_rotation_total: OpenMetrics names a counter's family without
 	// _total, which would declare the gauge's name a second time and make the page invalid.
 	m.endpointURLOutOfRotationExits = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "rpc_endpoint_url_out_of_rotation_exits_total",
-		Help: "Times one node url of a provider went from in rotation to out, under the reason that took it out (one of rpc_endpoint_url_out_of_rotation's). Gaining a second reason while out adds nothing. Counts a hold shorter than a scrape too, which the gauge cannot show. Starts at 0 for unreachable, node-error and head-stalled.",
+		Help: "Times one node url of a provider went from in rotation to out, under the reason that took it out (one of rpc_endpoint_url_out_of_rotation's). Gaining a second reason while out adds nothing. Counts a hold shorter than a scrape too, which the gauge cannot show. Starts at 0 for unreachable, node-error, access-refused, head-stalled and verification-inconclusive.",
 	}, urlReasonLabels))
 
 	m.endpointFetchLatestFails = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -623,6 +625,17 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 		Name: "smartrouter_provider_refusals_total",
 		Help: "Replies in which a provider refused the router itself (HTTP 401, 402 or 403: its key, plan or address), by provider and status. Reads and writes alike; the alert that a key is dead reads it.",
 	}, []string{"spec", "apiInterface", "provider_address", "status"}), PanicOnRegisterFailure, AliasEndpointID)
+	// The refusal path's counter and episode gauge, under the rulebook's names and labels (Part I
+	// R-I, Metric; MAG-6269). provider is the provider's configured name, with endpoint_id beside it
+	// as every per-provider family carries; url is the node url's fingerprint (URLFingerprint).
+	m.providerAccessRefusedTotal = registerAliased(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "smartrouter_provider_access_refused_total",
+		Help: "Replies in which one node url of a provider refused the router itself: HTTP 401, 402 or 403, or gRPC PERMISSION_DENIED (7) or UNAUTHENTICATED (16), whatever the body. source is the request that met it: client, poll or probe. status is the HTTP status, or the gRPC code. Each opens or joins the provider's refusal episode (smartrouter_provider_refusal_episode).",
+	}, []string{"spec", "apiInterface", "provider", "url", "source", "status"}), PanicOnRegisterFailure, AliasProviderEndpointID)
+	m.providerRefusalEpisode = registerAliased(registerer, prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "smartrouter_provider_refusal_episode",
+		Help: "1 while a provider's refusal episode is open (state=open), and while one of its probes was refused in that episode (state=escalated). The series exists only while it is true. key_owner is the provider's configured key-owner: magma, customer or unknown. The warning alert reads state=open, the critical one state=escalated.",
+	}, []string{"spec", "apiInterface", "provider", "key_owner", "state"}), PanicOnRegisterFailure, AliasProviderEndpointID)
 	m.incidentNodeResultsTotalMetric = registerAliased(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "smartrouter_node_results_total",
 		Help: "Client reads an RPC endpoint answered with a result rather than a node error. Not counted: a stateful request (a write, broadcast to every provider), the router's own health check, and an attempt that got no answer.",
@@ -1772,6 +1785,43 @@ func (m *SmartRouterMetricsManager) SetProviderRefusalMetric(chainId string, api
 		return
 	}
 	incCounter(m.providerRefusalsTotalMetric, chainId, apiInterface, providerAddress, strconv.Itoa(status))
+}
+
+// RecordProviderAccessRefused counts one reply in which the node url endpointURL of provider refused
+// the router itself, on smartrouter_provider_access_refused_total (rulebook Part I R-I, MAG-6269).
+// source is client, poll or probe; status the HTTP status, or the gRPC code, as text.
+func (m *SmartRouterMetricsManager) RecordProviderAccessRefused(spec, apiInterface, provider, endpointURL, source, status string) {
+	if m == nil {
+		return
+	}
+	m.lock.RLock()
+	fingerprint, ok := m.urlFingerprints[endpointURL]
+	m.lock.RUnlock()
+	if !ok {
+		fingerprint = URLFingerprint(endpointURL)
+	}
+	incCounter(m.providerAccessRefusedTotal, spec, apiInterface, provider, fingerprint, source, status)
+}
+
+// The states of smartrouter_provider_refusal_episode.
+const (
+	RefusalEpisodeOpen      = "open"
+	RefusalEpisodeEscalated = "escalated"
+)
+
+// SetProviderRefusalEpisode publishes a provider's refusal episode: state=open is 1 while open is
+// true, state=escalated while escalated is; a state that is false has no series (MAG-6269).
+func (m *SmartRouterMetricsManager) SetProviderRefusalEpisode(spec, apiInterface, provider, keyOwner string, open, escalated bool) {
+	if m == nil || m.providerRefusalEpisode == nil {
+		return
+	}
+	for state, on := range map[string]bool{RefusalEpisodeOpen: open, RefusalEpisodeEscalated: escalated && open} {
+		if on {
+			m.providerRefusalEpisode.WithLabelValues(spec, apiInterface, provider, keyOwner, state).Set(1)
+		} else {
+			m.providerRefusalEpisode.DeleteLabelValues(spec, apiInterface, provider, keyOwner, state)
+		}
+	}
 }
 
 // SetRelayNodeResultMetric counts one client read an endpoint answered with a result, on

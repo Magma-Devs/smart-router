@@ -104,6 +104,18 @@ const (
 	// Actionable as a lookup problem: the provider, or another provider of the chain, has to serve
 	// server reflection, or the url needs descriptor-source file.
 	EndpointDisableVerificationInconclusive EndpointDisableReason = "verification-inconclusive"
+
+	// EndpointDisableAccessRefused — the url refused the router itself (HTTP 401, 402 or 403; gRPC
+	// PERMISSION_DENIED or UNAUTHENTICATED), and the probe the router sent it at once was refused
+	// too (rulebook Part I R-I, "Way in 2 - refusals", MAG-6269). A refusal never counts toward
+	// --bench-after; this is the other way in.
+	//
+	// It is an event slot like node-error and comes back the same way: healthy polls, then the
+	// probation every probe re-enable starts (RecordProbeVerdict). Its polls are refused for as long
+	// as the key, plan or allowlist refuses the router, so it stays out until then.
+	//
+	// Actionable with the vendor: the key, the plan, the address it allows.
+	EndpointDisableAccessRefused EndpointDisableReason = "access-refused"
 )
 
 // allEndpointDisableReasons is the shared backing array — a package-level var rather than a fresh
@@ -114,6 +126,7 @@ var allEndpointDisableReasons = []EndpointDisableReason{
 	EndpointDisableUnspecified,
 	EndpointDisableHeadStalled,
 	EndpointDisableVerificationInconclusive,
+	EndpointDisableAccessRefused,
 }
 
 // AllEndpointDisableReasons lists every reason a disable can carry.
