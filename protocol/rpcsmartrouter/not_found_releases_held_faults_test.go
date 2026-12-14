@@ -32,6 +32,8 @@ const (
 	// a JSON-RPC 2.0 request inside a 200 (bitcoind 28 and later).
 	bitcoindInternalError   = `{"result":null,"error":{"code":-32603,"message":"Internal error"},"id":"rf"}`
 	bitcoindInternalErrorV2 = `{"jsonrpc":"2.0","error":{"code":-32603,"message":"Internal error"},"id":"rf"}`
+	// Solana's -32009 whose message also names a connection fault.
+	solanaSlotLongTermConnectionRefused = `{"jsonrpc":"2.0","error":{"code":-32009,"message":"Slot 397535724 was skipped, or missing in long-term storage: connection refused"},"id":7}`
 )
 
 // heldFaultOrder is one read whose providers answer in a given order, by the request's number among
@@ -61,6 +63,10 @@ func TestNotFoundAnswerAppliesHeldStrikes_Solana(t *testing.T) {
 		// A C3 that is not a not-found row (Solana's -32007, pruned) answers nothing: every provider is
 		// asked, as before, and the faults are dropped with the read, as when every provider faults.
 		{name: "-32007, fault, fault", replies: []upstreamReply{ledgerJump, fault, fault}, asked: 3, status: http.StatusOK, code: -32007},
+		// The relay processor reads a -32009 whose message names a connection fault as no reply (its
+		// prefix, common.ClassifyPrefix), so the read answers nothing and the faults are dropped with
+		// it. Read again by the registry's rows alone it is a not-found row, and the faults counted.
+		{name: "-32009 naming a connection fault, fault, fault", replies: []upstreamReply{{http.StatusOK, solanaSlotLongTermConnectionRefused}, fault, fault}, asked: 3, status: http.StatusOK, code: -32009},
 		// The read ends on the block: as before.
 		{name: "fault, -32009, block", replies: []upstreamReply{fault, notFound, block}, asked: 3, struck: []int{1}, status: http.StatusOK},
 		{name: "fault, block", replies: []upstreamReply{fault, block, notFound}, asked: 2, struck: []int{1}, status: http.StatusOK},
@@ -146,10 +152,13 @@ func runHeldFaultOrder(t *testing.T, chainID, request string, tc heldFaultOrder)
 	var (
 		mu       sync.Mutex
 		hits     atomic.Int64
-		servedBy []int // servedBy[n-1] is the provider that got the read's n-th request
+		inFlight atomic.Int64 // provider requests still being answered
+		servedBy []int        // servedBy[n-1] is the provider that got the read's n-th request
 	)
 	upstream := func(provider int) string {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			inFlight.Add(1)
+			defer inFlight.Add(-1)
 			mu.Lock()
 			request := hits.Add(1)
 			servedBy = append(servedBy, provider)
@@ -188,20 +197,17 @@ func runHeldFaultOrder(t *testing.T, chainID, request string, tc heldFaultOrder)
 	for _, request := range tc.struck {
 		wantStruck[served[request-1]] = true
 	}
-	// A strike lands in the attempt that applies it, before its result reaches the read; the wait
-	// only covers an attempt the read did not wait for.
-	require.Eventually(t, func() bool {
-		for provider, endpoint := range endpoints {
-			if struck(endpoint) != wantStruck[provider] {
-				return false
-			}
-		}
-		return true
-	}, time.Second, 10*time.Millisecond, "struck providers %v of the providers that served requests %v (%v)", wantStruck, served, strikes(endpoints))
-	// Nothing else lands later.
-	time.Sleep(50 * time.Millisecond)
+	// Every strike of an attempt the read waited for has landed before the client's reply: an
+	// attempt's own before its result reaches the read, and a held one when the relay processor reads
+	// the answer that settles it (a not-found through relaycore.WithNotFoundAnswerHook, data in the
+	// attempt that got it), before the read decides. A strike could land later only from an attempt
+	// the read did not wait for. Such an attempt that reaches a provider is seen here: no provider
+	// request is still being answered, and none came after the read's. One that never reaches a
+	// provider ends with the read's cancel, which strikes no one.
+	require.Eventually(t, func() bool { return inFlight.Load() == 0 }, time.Second, time.Millisecond, "provider requests still being answered")
+	require.Equal(t, tc.asked, hits.Load(), "no provider was asked after the read")
 	for provider, endpoint := range endpoints {
-		require.Equal(t, wantStruck[provider], struck(endpoint), "provider %d (requests served in order: %v)", provider, served)
+		require.Equal(t, wantStruck[provider], struck(endpoint), "provider %d of the providers that served requests %v (%v)", provider, served, strikes(endpoints))
 	}
 }
 

@@ -241,6 +241,27 @@ func decidingAttemptGateOf(ctx context.Context) DecidingAttemptGate {
 	return gate
 }
 
+type notFoundAnswerHookKey struct{}
+
+// WithNotFoundAnswerHook gives a request's context a hook its relay processor calls each time it
+// stores a node error it counts as a not-found the not-found rule treats as the answer (rulebook
+// R-F, ResultsSummary.NotFoundAnswers): read by the verdict the request's policy acts on, on every
+// interface. The rpcsmartrouter layer settles the faults held for the read's other providers with it
+// (MAG-6332). A reply the processor never reads, one that lands after the request ended, is not
+// counted, so it calls nothing.
+func WithNotFoundAnswerHook(ctx context.Context, hook func()) context.Context {
+	return context.WithValue(ctx, notFoundAnswerHookKey{}, hook)
+}
+
+// notFoundAnswerHookOf is the request's not-found answer hook, nil when it has none.
+func notFoundAnswerHookOf(ctx context.Context) func() {
+	if ctx == nil {
+		return nil
+	}
+	hook, _ := ctx.Value(notFoundAnswerHookKey{}).(func())
+	return hook
+}
+
 // RelayPolicyInf is the interface that the policy engine must implement.
 type RelayPolicyInf interface {
 	Decide(input DecisionInput) DecisionOutput

@@ -26,7 +26,8 @@ import (
 //
 // Such a fault counts toward --bench-after only once another provider has answered the same
 // request: then this provider failed a read another one served, which is what the count is for. A
-// not-found the not-found rule treats as the answer is such an answer too (notFoundAnswered, MAG-6332).
+// not-found the not-found rule treats as the answer is such an answer too, as the relay processor
+// counts it (relaycore.WithNotFoundAnswerHook, MAG-6332).
 // When no provider answers, the request failed the same way everywhere, and no provider is
 // counted for it. A strike held when an answer arrives is applied then, once; a fault that arrives
 // after an answer (a hedge's slower attempt) is not held and counts at once. Every other part of a

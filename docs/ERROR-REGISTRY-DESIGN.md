@@ -806,7 +806,10 @@ the registry does not read as a gateway's), or a REST JSON body. Such a fault co
 (`readFaultHolder`); it is still retried and still lowers the provider's score. A not-found the
 not-found rule answers with (items 12 and 13 above) is such an answer, as data is: a read that ends
 on one, or goes on past one, counts the faults held for its other providers then, and any later one
-at once (MAG-6332). A batch is asked of
+at once (MAG-6332). It is the not-found the relay processor counts, read by the verdict the read's
+policy acts on, on every interface (`relaycore.WithNotFoundAnswerHook`): a reply the processor reads
+as something else, such as a -32009 whose message names a connection fault, settles nothing, and
+neither does a not-found that lands after the read ended. A batch is asked of
 another provider only when `--disable-batch-request-retry` is false. Counted at once, as before: a
 write, the router's own health check, a gRPC fault (an `INTERNAL` is reconciled per request by
 provider name instead, below), and a fault read from anything else (a page, a text body, a 502 or a

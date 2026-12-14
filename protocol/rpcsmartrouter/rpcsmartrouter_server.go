@@ -3010,6 +3010,18 @@ func (rpcss *RPCSmartRouterServer) ProcessRelaySend(ctx context.Context, protoco
 	ctx = withReadFaultHolder(ctx)
 	usedProviders := routersession.NewUsedProviders(protocolMessage)
 	usedProviders.SetChainID(rpcss.listenEndpoint.ChainID)
+	// A not-found the not-found rule treats as the answer answers the read, as data does: the faults
+	// held for its other providers now count, and a later one counts at once (MAG-6332). The relay
+	// processor reports each one it counts, read by the verdict the read's policy acts on, on every
+	// interface (relaycore.WithNotFoundAnswerHook). The provider that gave it is scored as before: a
+	// not-found is no proof its endpoint serves (relayProvesEndpointHealthy). Not for the router's own
+	// health check, as for an answer with data.
+	holder := readFaultHolderOf(ctx)
+	ctx = relaycore.WithNotFoundAnswerHook(ctx, func() {
+		if !usedProviders.IsRouterHealthCheck() {
+			holder.answer()
+		}
+	})
 	// A read whose attempts all met such a fault makes one more attempt past its limits, when a
 	// provider not yet asked could take it (relaycore.DecidingAttemptGate).
 	ctx = relaycore.WithDecidingAttemptGate(ctx, rpcss.newReadDecidingAttemptGate(ctx, protocolMessage, usedProviders))
@@ -4194,15 +4206,6 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 			// still released below as the same reply inside a 200 is (answerInsideStatusError), as data
 			// scope: no strike, no availability failure.
 			notFound := notFoundAnswerInStatusError(err, rpcss.directRelayChainFamily(), selection, chainMessage)
-			// A not-found the not-found rule treats as the answer answers the read, as data does: the
-			// faults held for its other providers now count, and a later one counts at once
-			// (readFaultHolder, MAG-6332). The endpoint's failure counter stays as it is: a not-found
-			// is no proof the endpoint serves (relayProvesEndpointHealthy). Not for the router's own
-			// health check, as for an answer with data.
-			if !relayProcessor.GetUsedProviders().IsRouterHealthCheck() &&
-				notFoundAnswered(rpcss.directRelayChainScope(), rpcss.listenEndpoint.ApiInterface, selection, chainMessage, err, notFound, localRelayResult) {
-				readFaultHolderOf(spanCtx).answer()
-			}
 			// The attempt's one count in smartrouter_errors_total. A not-found is handed to the relay
 			// processor as the node's answer, which the results manager counts as a node error.
 			if notFound == nil {

@@ -76,40 +76,18 @@ func JSONRPCBatchNotFound(scope ChainScope, apiInterface string, status int, bod
 	}
 	for _, element := range elements {
 		object, isObject := element.(map[string]any)
-		if !isObject || !jsonRPCErrorNotFound(scope, apiInterface, status, object) {
+		if !isObject {
+			return false
+		}
+		record, isError := jsonRPCErrorRecord(apiInterface, status, object)
+		if !isError {
+			return false
+		}
+		verdict := ClassifyRecordIn(scope, record)
+		code, _ := record.IntCode()
+		if !IsNotFoundRow(verdict) && !IsNotFoundAnswer(scope.Family, code, verdict) {
 			return false
 		}
 	}
 	return true
-}
-
-// JSONRPCErrorNotFound reports whether a JSON-RPC reply to a single read is a not-found the
-// not-found rule treats as the answer (rulebook R-F), read as JSONRPCBatchNotFound reads each
-// element of a batch: an error object, read on its own by its own code and message
-// (ClassifyRecordIn), that is a not-found row (IsNotFoundRow) or one of bitcoind's -5 not-founds
-// (IsNotFoundAnswer). status is the reply's HTTP status: a well-formed JSON-RPC error is read by its
-// code whatever the status. A reply that is no object, or no error with an integer code, is not.
-//
-// The relay processor reads the same reply by the results manager's verdict (relaycore's
-// notFoundAnswers). This is for a caller that holds an attempt's reply alone, such as the attempt
-// itself (MAG-6332).
-func JSONRPCErrorNotFound(scope ChainScope, apiInterface string, status int, body []byte) bool {
-	doc, ok := DecodeJSONDocument(body)
-	if !ok {
-		return false
-	}
-	object, isObject := doc.(map[string]any)
-	return isObject && jsonRPCErrorNotFound(scope, apiInterface, status, object)
-}
-
-// jsonRPCErrorNotFound reports whether object, one JSON-RPC reply, is an error that is a not-found
-// the not-found rule treats as the answer (JSONRPCErrorNotFound).
-func jsonRPCErrorNotFound(scope ChainScope, apiInterface string, status int, object map[string]any) bool {
-	record, isError := jsonRPCErrorRecord(apiInterface, status, object)
-	if !isError {
-		return false
-	}
-	verdict := ClassifyRecordIn(scope, record)
-	code, _ := record.IntCode()
-	return IsNotFoundRow(verdict) || IsNotFoundAnswer(scope.Family, code, verdict)
 }
