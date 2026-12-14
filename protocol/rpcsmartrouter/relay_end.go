@@ -588,10 +588,15 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 		if errors.Is(in.err, chainlib.ErrSubscriptionOverHTTP) {
 			end.status = chainlib.SubscriptionOverHTTPStatus
 		}
+		// Every HTTP listener refuses cross-validation only the caller's headers make impossible with
+		// 400 while the router's result carries 500: the status is the one the client gets (MAG-6223).
+		if end.apiInterface != spectypes.APIInterfaceGrpc && errors.Is(cause, chainlib.ErrCrossValidationHeadersAskTooMuch) {
+			end.status = http.StatusBadRequest
+		}
 	}
 	// A failed REST request's status is the one the listener answers with, the router's own refusals
 	// and replies included (MAG-5255): the relay's result can carry another, such as the 500 beside
-	// cross-validation that cannot be staffed, which the listener answers with 503.
+	// cross-validation the providers cannot staff, which the listener answers with 503.
 	if end.apiInterface == spectypes.APIInterfaceRest && in.err != nil {
 		end.status = chainlib.RESTFailedRelayStatus(in.result, in.err)
 	}
@@ -899,7 +904,13 @@ func protocolErrorOutcome(protocolError relaycore.RelayError, ranOutOfRoad bool)
 // relayEndErrorCode names, from the error registry, why a relay that did not end on an answer
 // ended. The first rule that applies wins; docs/RELAY-END-EVENT.md lists them in this order.
 func relayEndErrorCode(cause error, result *common.RelayResult, attempts relayEndAttempts) string {
-	// First: a cross-validation staffing refusal also wraps PairingListEmptyError.
+	// Cross-validation only the caller's own headers make impossible is refused as the caller's to fix
+	// (400 REQUEST_REFUSED, INVALID_ARGUMENT on gRPC; MAG-6223), so the line names the caller's error,
+	// as the reply does. Its cross_validation.reason keeps the staffing reason.
+	if errors.Is(cause, chainlib.ErrCrossValidationHeadersAskTooMuch) {
+		return common.RouterErrorUserInvalidRequest.Name
+	}
+	// Then: a cross-validation staffing refusal also wraps PairingListEmptyError.
 	if result != nil {
 		switch result.CrossValidationFailureReason {
 		case common.CrossValidationReasonInsufficientCapacity, common.CrossValidationReasonInsufficientGroups:

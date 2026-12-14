@@ -217,6 +217,13 @@ func grpcTestCollection(addOn, apis string) string {
 // whole (grpcTestCollection, comma-separated). The one upstream declares no add-on.
 func startGRPCRouterWithCollections(t *testing.T, chainID, collections, nodeAddr string) *grpc.ClientConn {
 	t.Helper()
+	return startGRPCRouterConfigured(t, chainID, collections, nodeAddr, nil)
+}
+
+// startGRPCRouterConfigured is startGRPCRouterWithCollections with configure, when not nil, applied to
+// the router before its listener starts.
+func startGRPCRouterConfigured(t *testing.T, chainID, collections, nodeAddr string, configure func(*RPCSmartRouterServer)) *grpc.ClientConn {
+	t.Helper()
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}
@@ -253,6 +260,9 @@ func startGRPCRouterWithCollections(t *testing.T, chainID, collections, nodeAddr
 		consistencyConfig:  relaycore.DefaultConsistencyValidationConfig(),
 		sessionManager:     csm,
 		rpcSmartRouterLogs: logs,
+	}
+	if configure != nil {
+		configure(server)
 	}
 
 	listenEndpoint := &routersession.RPCEndpoint{NetworkAddress: "127.0.0.1:0", ChainID: chainID, ApiInterface: spectypes.APIInterfaceGrpc}

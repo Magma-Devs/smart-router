@@ -65,6 +65,12 @@ type failedReplyInterface struct {
 	// optimizer, when set, is the session manager's optimizer, so a test can count the samples the
 	// relays hand it.
 	optimizer routersession.ProviderOptimizer
+	// crossValidationPolicies, when set, are the router's per-method cross-validation policies. A
+	// max-participants of primary or all counts the upstreams given here.
+	crossValidationPolicies []CrossValidationPolicyEntry
+	// groupLabels are the upstreams' cross-validation group labels, in the order of the upstreams; a
+	// missing or empty one is no label.
+	groupLabels []string
 }
 
 func failedReplyInterfaces() []failedReplyInterface {
@@ -169,6 +175,9 @@ func startFailedReplyListenerWithTiers(t *testing.T, iface failedReplyInterface,
 		endpoints = append(endpoints, endpoint)
 		provider := routersession.NewConsumerSessionWithProvider(fmt.Sprintf("upstream-%d", i+1), []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
+		if i < len(iface.groupLabels) {
+			provider.GroupLabel = iface.groupLabels[i]
+		}
 		// A backup is one of backupURLs, or one of the last iface.backups upstreams.
 		if i < len(primaryURLs) && i < len(upstreamURLs)-iface.backups {
 			providers[uint64(i)] = provider
@@ -189,6 +198,12 @@ func startFailedReplyListenerWithTiers(t *testing.T, iface failedReplyInterface,
 		chainParser: parser, sessionManager: sessionManager, listenEndpoint: rpcEndpoint,
 		rpcSmartRouterLogs: logs,
 		consistencyConfig:  relaycore.DefaultConsistencyValidationConfig(),
+	}
+	if len(iface.crossValidationPolicies) > 0 {
+		resolver, err := NewCrossValidationPolicyResolver(CrossValidationConfig{Policies: iface.crossValidationPolicies})
+		require.NoError(t, err)
+		resolver.SetParticipantCounts(len(providers), len(upstreamURLs))
+		server.crossValidationResolver = resolver
 	}
 	if iface.staleUpstreams {
 		server.chainState = seedChainTip(200)

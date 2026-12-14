@@ -257,10 +257,11 @@ func TestRESTRouterReply_ABlockOfEveryProviderChangesOnlyREST(t *testing.T) {
 }
 
 // MAG-5255: a failed REST request's relay_end records the status the client got, for each kind of
-// reply the listener writes, its own refusals included. A caller's
-// router-cross-validation-max-participants above the providers the router has is answered 503
-// NO_PROVIDERS while the relay's result carries 500, and relay_end recorded the 500; a refusal
-// recorded 0.
+// reply the listener writes, its own refusals included. A refusal once recorded 0. A caller's
+// router-cross-validation-max-participants above the providers the router has is now refused 400
+// (MAG-6223); cross-validation the providers cannot staff for the operator's own policy is answered
+// 503 NO_PROVIDERS while the relay's result carries 500, and relay_end records the 503
+// (TestCrossValidationTheCallersHeadersMakeImpossible_EndToEnd).
 func TestRESTRouterReply_RelayEndRecordsTheStatusTheClientGets(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
@@ -290,10 +291,10 @@ func TestRESTRouterReply_RelayEndRecordsTheStatusTheClientGets(t *testing.T) {
 			common.SELECT_PROVIDER_HEADER_NAME:           "upstream-1",
 			common.BLOCK_PROVIDERS_ADDRESSES_HEADER_NAME: "upstream-1",
 		}, answering(block), http.StatusInternalServerError},
-		{"cross-validation the router cannot staff", http.MethodGet, map[string]string{
+		{"cross-validation only the caller's headers make impossible", http.MethodGet, map[string]string{
 			common.CROSS_VALIDATION_HEADER_MAX_PARTICIPANTS:    "3",
 			common.CROSS_VALIDATION_HEADER_AGREEMENT_THRESHOLD: "1",
-		}, answering(block), http.StatusServiceUnavailable},
+		}, answering(block), http.StatusBadRequest},
 		{"cross-validation whose providers disagree", http.MethodGet, map[string]string{
 			common.CROSS_VALIDATION_HEADER_MAX_PARTICIPANTS:    "2",
 			common.CROSS_VALIDATION_HEADER_AGREEMENT_THRESHOLD: "2",

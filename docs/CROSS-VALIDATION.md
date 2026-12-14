@@ -595,6 +595,17 @@ helps only once the set can be assembled: a blocked provider is re-admitted, or 
 the block the request names (see [Caveats](#caveats)). The structural case carries no provider
 lists precisely because no provider was queried; `failure-reason` is the whole signal.
 
+Who must act decides the reply's status (MAG-6223). When only the caller's own
+cross-validation headers make the set impossible, the request is the caller's to fix. The
+providers could staff it without those headers: under the operator's policy alone, or with no
+cross-validation at all. The router refuses it with HTTP 400 `REQUEST_REFUSED` (`INVALID_ARGUMENT`
+on gRPC), and the sentence names the headers to change. Lowering
+`router-cross-validation-max-participants` or `router-cross-validation-agreement-threshold`, or
+naming more groups, helps; sending it again does not. When the providers cannot staff the
+operator's policy either, the request keeps the fleet's reply: `503` `NO_PROVIDERS` on REST,
+`UNAVAILABLE` on gRPC, and the server error it always was on JSON-RPC, Tendermint RPC and
+GraphQL. Either way `failure-reason` is the same `insufficient-capacity` or `insufficient-groups`.
+
 The same split is on the metrics side, so alerts can distinguish them without parsing logs:
 
 ```
