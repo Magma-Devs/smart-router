@@ -2,12 +2,14 @@ package rpcsmartrouter
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"maps"
+	"math/big"
 	"net/http"
 	"net/url"
 	"os"
@@ -1148,6 +1150,47 @@ func TestRESTWriteTxHash_SubstrateCompactWrittenLongIsAKnownResidual(t *testing.
 	protocolMessage, err := server.ParseRelay(context.Background(), "/transaction", restTxSidecarBody(longHex), http.MethodPost, relayEndNoCustomerID, "", nil)
 	require.NoError(t, err)
 	require.Equal(t, restTxPolkadotAssetHubHash, server.writeTxHash(protocolMessage, []byte(`{"hash":"`+restTxPolkadotAssetHubHash+`"}`)))
+}
+
+// The Tron residual: a broadcasttransaction body whose raw_data JSON is another transaction than its
+// raw_data_hex, with the signature of raw_data_hex. java-tron builds the transaction from the JSON, so
+// its ID is the JSON's raw_data's; the formula, which cannot build that without java-tron's JSON format,
+// names the claim the signature proves. Here the real mainnet transfer's JSON says amount 2 where its
+// raw_data_hex and signature say 1. java-tron runs it only if the account first listed, on its own
+// permission, the address the signature recovers to over the JSON's ID: an account that deliberately
+// does so misleads only itself. It is accepted as the Substrate residuals are (owner sign-off, 9 Dec),
+// and the hash it names then is pinned here, not hidden: it is not java-tron's. java-tron's reply,
+// whose txid names its own ID, wins in relay_end and in a rejected verdict.
+func TestRESTWriteTxHash_TronJSONSignedForAnotherRawDataIsAKnownResidual(t *testing.T) {
+	require.Equal(t, 1, strings.Count(restTxTronMainnetRawDataJSON, `"amount":1}`), "the case under test: the transfer's amount, 1, in the JSON")
+	require.True(t, strings.HasSuffix(restTxTronMainnetRawData, "1801"), "the case under test: the amount, 1, last in raw_data_hex")
+	otherJSON := strings.Replace(restTxTronMainnetRawDataJSON, `"amount":1}`, `"amount":2}`, 1)
+	// The raw_data java-tron builds from that JSON: the same protobuf with the amount, field 3, 2.
+	javaTronRaw, err := hex.DecodeString(strings.TrimSuffix(restTxTronMainnetRawData, "1801") + "1802")
+	require.NoError(t, err)
+	javaTronHash := sha256.Sum256(javaTronRaw)
+	javaTronTxID := hex.EncodeToString(javaTronHash[:])
+	body := `{"visible":false,"raw_data":` + otherJSON + `,"raw_data_hex":"` + restTxTronMainnetRawData + `","signature":["` + restTxTronMainnetSignature + `"]}`
+
+	hash, ok := restWriteTxHash("TRX", "/wallet/broadcasttransaction", []byte(body))
+	require.True(t, ok, "the formula cannot build raw_data from the JSON")
+	require.Equal(t, restTxTronMainnetTxID, hash, "the known wrong hash: raw_data_hex's, the one the signature proves")
+	require.NotEqual(t, javaTronTxID, hash, "not the ID of the transaction java-tron builds")
+
+	// Over java-tron's ID the signature gives another address than the owner's: the one the account
+	// would have to list on its own permission for java-tron to run the transaction.
+	signature, err := hex.DecodeString(restTxTronMainnetSignature)
+	require.NoError(t, err)
+	planted, ok := recoverSender(javaTronHash[:], big.NewInt(int64(signature[64])), new(big.Int).SetBytes(signature[:32]), new(big.Int).SetBytes(signature[32:64]))
+	require.True(t, ok)
+	require.NotEqual(t, "0x"+strings.TrimPrefix("41ed6edf8c2c177b62c0873d754e2fdc554698016e", "41"), planted, "not the owner's address")
+
+	// java-tron's reply names its own ID, and it wins.
+	server := newRelayEndServer(t, "TRX", spectypes.APIInterfaceRest, restTxParser(t, "TRX"))
+	protocolMessage, err := server.ParseRelay(context.Background(), "/wallet/broadcasttransaction", body, http.MethodPost, relayEndNoCustomerID, "", nil)
+	require.NoError(t, err)
+	require.Equal(t, javaTronTxID, server.writeTxHash(protocolMessage, []byte(restTxTronReply(javaTronTxID))))
+	require.Equal(t, restTxTronMainnetTxID, server.writeTxHash(protocolMessage, nil), "with no reply, the formula's")
 }
 
 // TestRESTWriteTxFormulasAreLavaSpecsWrites checks the REST submits that name a hash against

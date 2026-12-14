@@ -840,8 +840,11 @@ func tronBroadcastHexTxID(body []byte) (string, bool) {
 // key the account's permission lists. Recovered over another hash, a signature gives another key,
 // which a permission lists only when the account listed it first, knowing both hashes. So a
 // transaction java-tron runs under such a body has the claimed ID, and one it refuses ran under none.
-// That listing is the residual, a client deceiving itself; java-tron's reply, whose txid names its own
-// ID, corrects relay_end then.
+// That listing is the residual: only an account that deliberately lists the address a mismatched
+// signature recovers to reaches it, and only that account is misled. java-tron's reply, whose txid
+// names its own ID, corrects relay_end and a rejected verdict whenever any node answers. It is
+// accepted as the two Substrate residuals are (owner sign-off, 9 Dec), and
+// TestRESTWriteTxHash_TronJSONSignedForAnotherRawDataIsAKnownResidual pins it.
 func tronBroadcastTxID(body []byte) (string, bool) {
 	rawDataHex, found := jsonStringField(body, "raw_data_hex")
 	if !found {
