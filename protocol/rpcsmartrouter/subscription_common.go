@@ -975,13 +975,29 @@ func (missed *missedWalk) failed(url string, err error) {
 // spent. It returns the endpoint the walk goes on to and the walk to go on with
 // (continueSubscribeWalk), or the last attempt's error when the walk would have ended there: the
 // failure is one every endpoint would repeat, the retries are spent, or no endpoint is left.
+//
+// Spent retries end the walk only once the client has had the attempt main would have given it:
+// one on its own first choice, its affinity included. The replacement's walk has no affinity, so
+// that choice can be a url it never tried, and with a retry limit of 0, or a replacement that spent
+// every retry, the client would get the replacement's error where main opens the subscription
+// there. So the client makes that attempt, as its last one (830-20). Where its own first choice is
+// a url the replacement failed on, the replacement's attempt was that attempt.
 func (se *subscriptionEndpoints) selectPastWalk(ctx context.Context, clientKey string, missed *missedWalk) (*common.NodeUrl, *subscribeWalk, error) {
+	retries := se.retryLimit()
 	walk := &subscribeWalk{tried: maps.Clone(missed.tried), used: missed.used}
-	next := se.nextAfterFailure(ctx, clientKey, false, walk, se.retryLimit(), missed.lastURL, missed.lastErr)
-	if next == nil {
-		return nil, nil, missed.lastErr
+	if next := se.nextAfterFailure(ctx, clientKey, false, walk, retries, missed.lastURL, missed.lastErr); next != nil {
+		return next, walk, nil
 	}
-	return next, walk, nil
+	// Ended on the retry limit alone, not on a failure every endpoint would repeat or a url's own
+	// pool without room (nextAfterFailure).
+	if walk.used >= retries && !se.everyEndpointWouldRefuse(missed.lastErr) && !reserveRefusedForRoom(missed.lastErr) {
+		if own, err := se.selectEndpoint(ctx, clientKey); err == nil {
+			if _, failed := walk.tried[own.Url]; !failed {
+				return own, walk, nil
+			}
+		}
+	}
+	return nil, nil, missed.lastErr
 }
 
 // reserveRefusedForRoom reports whether err, a failed subscribe attempt, is its url's own pool

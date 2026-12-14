@@ -2,6 +2,7 @@ package rpcsmartrouter
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -11,8 +12,10 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/holdoff"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 )
 
@@ -426,4 +429,59 @@ func TestGRPCJoin_AClientThatWaitedOnAFailedReplacementGoesOnPastItsUrl(t *testi
 		"the client's walk went on past the url the replacement failed on")
 	require.Equal(t, int32(1), dials.Load(), "the url in rotation was dialed again, by the client")
 	require.Less(t, latency, budget+budget/2, "the client waited a second budget at the url the replacement failed on")
+}
+
+// TestSelectPastWalk_TheClientKeepsTheAttemptMainGivesIt (830-20): a client that waited on a
+// replacement whose walk opened nothing goes on from where that walk ended, and once the retries
+// are spent it still makes the one attempt main would have given it, on its own first choice, when
+// the replacement never tried that url. The replacement's walk has no affinity, so a client sticky
+// to another url in rotation would otherwise get the replacement's error where main opens its
+// subscription there. With no affinity, its first choice is the url the replacement failed on, and
+// the replacement's attempt was that attempt.
+func TestSelectPastWalk_TheClientKeepsTheAttemptMainGivesIt(t *testing.T) {
+	refused := errors.New("connection refused")
+	everyNodeRefuses := fmt.Errorf("the request: %w", chainlib.ErrSubscriptionRequestNotValidJSON)
+	scenarios := []struct {
+		name       string
+		retryLimit int
+		sticky     string
+		lastErr    error
+		want       string // "" when the client gets the replacement's error
+		wantUsed   int
+	}{
+		{name: "limit 0, sticky to a url the replacement never tried", retryLimit: 0, sticky: "ws://primary-2", want: "ws://primary-2"},
+		{name: "limit 0, no affinity: its first choice is the url the replacement failed on", retryLimit: 0},
+		{name: "limit 0, a failure every endpoint would repeat", retryLimit: 0, sticky: "ws://primary-2", lastErr: everyNodeRefuses},
+		{name: "limit 3, sticky elsewhere: the walk goes on, the replacement's attempt spent", retryLimit: 3, sticky: "ws://primary-2", want: "ws://primary-2", wantUsed: 1},
+		{name: "limit 3, no affinity: the walk goes on past the failed url", retryLimit: 3, want: "ws://primary-2", wantUsed: 1},
+	}
+	for _, scenario := range scenarios {
+		t.Run(scenario.name, func(t *testing.T) {
+			withFreshRelayHoldoff(t)
+			se := newSubscriptionEndpoints("DirectWS", "exhausted", "ETH",
+				[]*common.NodeUrl{{Url: "ws://primary-1"}, {Url: "ws://primary-2"}}, nil, nil)
+			se.SetURLLendRank(func(string) int { return inRotationRank })
+			se.relayRetryLimit = func() int { return scenario.retryLimit }
+			if scenario.sticky != "" {
+				se.stickyStore.Set("client", &routersession.StickySession{Provider: scenario.sticky})
+			}
+			lastErr := scenario.lastErr
+			if lastErr == nil {
+				lastErr = refused
+			}
+			missed := &missedWalk{}
+			missed.failed("ws://primary-1", lastErr)
+
+			next, walk, err := se.selectPastWalk(context.Background(), "client", missed)
+			if scenario.want == "" {
+				require.ErrorIs(t, err, lastErr, "the client gets the replacement's error")
+				require.Nil(t, next)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, scenario.want, next.Url)
+			require.Contains(t, walk.tried, "ws://primary-1", "the url the replacement failed on stays out of the client's walk")
+			require.Equal(t, scenario.wantUsed, walk.used)
+		})
+	}
 }
