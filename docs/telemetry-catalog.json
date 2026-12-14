@@ -2347,6 +2347,11 @@
               "always": false
             },
             {
+              "name": "response_hash",
+              "type": "string",
+              "always": false
+            },
+            {
               "name": "retryable",
               "type": "boolean",
               "always": false

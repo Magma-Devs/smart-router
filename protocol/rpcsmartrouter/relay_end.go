@@ -130,6 +130,7 @@ type relayEndAttempt struct {
 	writeOutcome     string        // what the copy says of the transaction, on a write its chain's list reads
 	nodeStatus       int           // a REST write copy's reply status, when it failed with one (readNodeReasons)
 	nodeReason       string        // the start of that reply's body, cut and redacted (readNodeReasons)
+	responseHash     string        // the hash a cross-validated round compared the answer by, in hex (readResponseHashes)
 	latency          time.Duration // zero when unknown
 	returnedToClient bool
 	sent             bool // went out as a dispatch, so batch and sentAfter are known
@@ -139,8 +140,9 @@ type relayEndAttempt struct {
 
 	// Not written: what the relay-level fields are derived from.
 	reply       *pairingtypes.RelayReply
-	statusCode  int    // the reply's HTTP status, which a GraphQL write's rows read beside its body
-	statusBody  []byte // the body of an upstream's error status on a transport attempt (a gateway's 503), read the same way
+	contentHash [32]byte // the success's ResponseHash, zero when nothing was hashed
+	statusCode  int      // the reply's HTTP status, which a GraphQL write's rows read beside its body
+	statusBody  []byte   // the body of an upstream's error status on a transport attempt (a gateway's 503), read the same way
 	routerError *common.RouterError
 	transport   bool // a protocol error: no node reply came back
 	// redirectNotFollowed: the attempt ended on a redirect the REST sender did not follow
@@ -357,6 +359,9 @@ func (a *relayEndAttempt) MarshalZerologObject(event *zerolog.Event) {
 		event.Int("node_status", a.nodeStatus).
 			Str("node_reason", a.nodeReason)
 	}
+	if a.responseHash != "" {
+		event.Str("response_hash", a.responseHash)
+	}
 	if a.errorCode != "" {
 		event.Bool("retryable", a.retryable())
 	}
@@ -471,6 +476,9 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 		end.attempts.readWriteOutcomes(in.protocolMessage, end.stateful)
 		if end.stateful && end.apiInterface == spectypes.APIInterfaceRest {
 			end.attempts.readNodeReasons(logged)
+		}
+		if in.processor.GetSelection() == relaycore.CrossValidation {
+			end.attempts.readResponseHashes()
 		}
 		// An attempt the router never sent asked no upstream, so a relay whose every attempt is one
 		// was rejected before dispatch, not answered by no one (MAG-5134).
@@ -664,11 +672,12 @@ func relayEndAttemptsPaired(dispatched []routersession.Dispatch, start time.Time
 // relayEndSuccessAttempt is the attempt a success records.
 func relayEndSuccessAttempt(success *common.RelayResult) relayEndAttempt {
 	return relayEndAttempt{
-		upstream:   relayEndUpstream(success),
-		outcome:    attemptOutcomeOK,
-		latency:    success.AttemptLatency,
-		reply:      success.Reply,
-		statusCode: success.StatusCode,
+		upstream:    relayEndUpstream(success),
+		outcome:     attemptOutcomeOK,
+		latency:     success.AttemptLatency,
+		reply:       success.Reply,
+		statusCode:  success.StatusCode,
+		contentHash: success.ResponseHash,
 	}
 }
 
@@ -740,6 +749,18 @@ func (attempts relayEndAttempts) readWriteOutcomes(protocolMessage chainlib.Prot
 // relayEndNodeReasonLimit is how much of a failed REST write copy's reply body relay_end keeps
 // (MAG-5256 Expected 9).
 const relayEndNodeReasonLimit = 200
+
+// readResponseHashes writes, on a cross-validated relay, each answer's hash: the one its round
+// compared it by, so the attempts that share one gave the same answer (MAG-5347). It is the digest
+// the cross-validation record gives the same provider (crossValidationHashHex). A node error is no
+// answer the round compares, and an empty reply was hashed as nothing: neither has one.
+func (attempts relayEndAttempts) readResponseHashes() {
+	for i := range attempts {
+		if attempts[i].outcome == attemptOutcomeOK {
+			attempts[i].responseHash = crossValidationHashHex(attempts[i].contentHash)
+		}
+	}
+}
 
 // readNodeReasons fills node_status and node_reason on each attempt of a REST write that failed with
 // a reply from its upstream (MAG-5256 Expected 9): the reply's status, and the first 200 bytes of its

@@ -1418,6 +1418,7 @@ func (rp *RelayProcessor) responsesCrossValidation(results []common.RelayResult,
 			// form a diverse quorum is still "nothing agreed", not a diversity failure).
 			if rp.selection == CrossValidation {
 				return nil, common.CrossValidationReasonNoAgreement, utils.FormatInfo("cross-validation failed: agreement threshold not reached",
+					utils.LogAttr("GUID", rp.guid),
 					utils.LogAttr("nilReplies", nilReplies),
 					utils.LogAttr("results", len(results)),
 					utils.LogAttr("maxMatchingResults", winner.maxCount),
