@@ -45,9 +45,10 @@ import (
 // PRD §8.2 lets stand is declared in declaredDifferences.
 
 // familiesNotYetInSpecs are the family tables on main that Step 1 did not move into lava-specs:
-// they arrived after the PRD's baseline (Tron #781, Stellar #784, Aptos #829). Their tables are not
-// compared against spec rows until a step moves them; a chain of theirs is still compared wherever a
-// spec gives it rows. TestFamilyCheck_EveryFamilyTableIsComparedOrDeclared fails, in the required
+// they arrived after the PRD's baseline (Tron #781, Stellar #784, Aptos #829). They move into their
+// specs before reads (PRD §7 Step 2) and stay listed here until the tables are deleted, so the side
+// by side never compares them; a chain of theirs is still compared here wherever a spec gives it
+// rows. TestFamilyCheck_EveryFamilyTableIsComparedOrDeclared fails, in the required
 // unit tests, when main gains a family table listed in neither this nor SpecRowFamilies.
 var familiesNotYetInSpecs = []ChainFamily{ChainFamilyTron, ChainFamilyStellar, ChainFamilyAptos}
 

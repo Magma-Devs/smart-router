@@ -2,16 +2,11 @@ package chainlib
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 
-	"github.com/gofiber/fiber/v2"
-
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
-	"github.com/magma-Devs/smart-router/protocol/common"
-	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	types "github.com/magma-Devs/smart-router/types/spec"
 )
 
@@ -29,28 +24,6 @@ var ErrSubscriptionInBatchOverHTTP = fmt.Errorf("%w: the batch holds one, and no
 // write, which is not sent either.
 var ErrSubscriptionInWriteBatchOverHTTP = fmt.Errorf("%w, its write included", ErrSubscriptionInBatchOverHTTP)
 
-// subscriptionInWriteBatch is ErrSubscriptionInWriteBatchOverHTTP for one batch: which of its
-// requests are writes, in the batch's order, for the reply's Router-Write-Outcome.
-type subscriptionInWriteBatch struct{ writes []bool }
-
-func (refusal *subscriptionInWriteBatch) Error() string {
-	return ErrSubscriptionInWriteBatchOverHTTP.Error()
-}
-
-func (refusal *subscriptionInWriteBatch) Unwrap() error { return ErrSubscriptionInWriteBatchOverHTTP }
-
-// subscriptionBatchWriteOutcomes is the Router-Write-Outcome of a refused batch that holds a write
-// (rulebook Part I R-C: "Lava-Write-Outcome then carries one value per element, not_sent for each
-// write element"): WriteOutcomeList, not_sent for a write and - for any other request. Empty for any
-// other error: a refused read is no write reply, and carries none.
-func subscriptionBatchWriteOutcomes(err error) string {
-	var refusal *subscriptionInWriteBatch
-	if !errors.As(err, &refusal) || len(refusal.writes) == 0 {
-		return ""
-	}
-	return WriteOutcomeList(refusal.writes, "not_sent")
-}
-
 // SubscriptionOverHTTPStatus is the HTTP status of the router's refusal of a subscription method over
 // HTTP: a refused request is 400 REQUEST_REFUSED (rulebook Part I R-C).
 const SubscriptionOverHTTPStatus = http.StatusBadRequest
@@ -61,6 +34,18 @@ const (
 	subscriptionInBatchSentence      = "This batch holds a subscription method: subscriptions are served over WebSocket only - nothing in this batch was sent."
 	subscriptionInWriteBatchSentence = "This batch holds a subscription method: subscriptions are served over WebSocket only - nothing in this batch was sent, this transaction included."
 )
+
+// subscriptionRefusalSentence is the sentence of the router's refusal err, an ErrSubscriptionOverHTTP:
+// one for a batch that holds a write, one for any other batch, one for a single request.
+func subscriptionRefusalSentence(err error) string {
+	switch {
+	case errors.Is(err, ErrSubscriptionInWriteBatchOverHTTP):
+		return subscriptionInWriteBatchSentence
+	case errors.Is(err, ErrSubscriptionInBatchOverHTTP):
+		return subscriptionInBatchSentence
+	}
+	return subscriptionOverHTTPSentence
+}
 
 // IsSubscriptionMethod reports whether chainMessage is one of the spec's subscription methods: its
 // parse directive carries the SUBSCRIBE, UNSUBSCRIBE or UNSUBSCRIBE_ALL tag (eth_subscribe and
@@ -90,8 +75,8 @@ func isSubscriptionDirective(parseDirective *types.ParseDirective) bool {
 // listener received, is refused as a subscription over HTTP: ErrSubscriptionOverHTTP for a
 // subscription method, ErrSubscriptionInBatchOverHTTP for a batch holding one wherever it sits,
 // ErrSubscriptionInWriteBatchOverHTTP when that batch holds a write too, with which requests are
-// writes. nil for any other request. A batch is read from its requests as the parser recorded them
-// (BatchElements).
+// writes (a RequestWritesError). nil for any other request. A batch is read from its requests as the
+// parser recorded them (BatchElements).
 func SubscriptionOverHTTPRefusal(chainMessage ChainMessageForSend) error {
 	if chainMessage == nil {
 		return nil
@@ -114,43 +99,11 @@ func SubscriptionOverHTTPRefusal(chainMessage ChainMessageForSend) error {
 	case !subscription:
 		return nil
 	case write:
-		return &subscriptionInWriteBatch{writes: writes}
+		// The refusal states not_sent for each write (jsonRPCRefusalFor, RequestWritesError).
+		return &RequestWritesError{Writes: writes, err: ErrSubscriptionInWriteBatchOverHTTP}
 	default:
 		return ErrSubscriptionInBatchOverHTTP
 	}
-}
-
-// subscriptionOverHTTPReply is the router's reply to a subscription method sent over HTTP
-// (ErrSubscriptionOverHTTP): HTTP 400 and a JSON-RPC error object with REQUEST_REFUSED, one sentence,
-// and the request's guid in error.data and in Router-Guid. A single request's object carries the
-// caller's id (-1 for a Tendermint GET, which has no id). A batch holding one gets one object, not an
-// array, under id null, with data.write_outcome: not_sent when the batch holds a write (rulebook Part
-// I R-C, "A refused batch gets one JSON-RPC error object (not an array), id: null"), and then
-// Router-Write-Outcome with one value per request (subscriptionBatchWriteOutcomes). ok is false for
-// any other error.
-func subscriptionOverHTTPReply(err error, guid string, requestBody []byte) (failedRelayReply, bool) {
-	if !errors.Is(err, ErrSubscriptionOverHTTP) {
-		return failedRelayReply{}, false
-	}
-	fields := map[string]string{"guid": guid}
-	var body []byte
-	switch {
-	case errors.Is(err, ErrSubscriptionInBatchOverHTTP) || isBatchBody(requestBody):
-		message := subscriptionInBatchSentence
-		if errors.Is(err, ErrSubscriptionInWriteBatchOverHTTP) {
-			message = subscriptionInWriteBatchSentence
-			fields["write_outcome"] = "not_sent"
-		}
-		element := RouterReplyElement{Code: RouterReplyRequestRefused, Message: message, Fields: fields}
-		body = marshalOr(fiber.Map{"jsonrpc": "2.0", "id": json.RawMessage("null"), "error": element.errorObject()}, routerReplyMarshalFailed)
-	default:
-		body = ConvertToJsonRpcRouterError(requestBody, RouterReplyRequestRefused, subscriptionOverHTTPSentence, fields)
-	}
-	reply := failedRelayReply{status: SubscriptionOverHTTPStatus, body: body, guid: guid}
-	if outcomes := subscriptionBatchWriteOutcomes(err); outcomes != "" {
-		reply.headers = []pairingtypes.Metadata{{Name: common.WRITE_OUTCOME_HEADER_NAME, Value: outcomes}}
-	}
-	return reply, true
 }
 
 // isBatchBody reports whether requestBody opens a JSON array, a batch.
