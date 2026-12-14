@@ -570,3 +570,40 @@ func TestNodeURLWithInternalPath(t *testing.T) {
 		assert.Equal(t, "/gw/KEY/api/v3/masterchainInfo?network=mainnet&apikey=OPERATOR", sent.RequestURI())
 	})
 }
+
+// TestNodeURLForInternalPath pins the url an internal path is served on when the node url declares
+// none and its path already ends in another of the spec's paths (MAG-6275): the path goes in that
+// one's place, not under it. The paths are the real sets of TON, Starknet and Avalanche.
+func TestNodeURLForInternalPath(t *testing.T) {
+	ton := []string{"/v2", "/v3"}
+	starknet := []string{"", "/rpc/pathfinder/v0.1", "/rpc/v0_10", "/rpc/v0_8", "/rpc/v0_9", "/ws/rpc/v0_10", "/ws/rpc/v0_8", "/ws/rpc/v0_9", "HTTP-ONLY", "WS-ONLY"}
+	avalanche := []string{"", "/C/avax", "/C/rpc", "/P", "/X"}
+	for _, tc := range []struct {
+		name, nodeURL, internalPath string
+		siblings                    []string
+		want                        string
+	}{
+		{"TON v2 serves v3 beside it, its key kept", "https://toncenter.example/api/v2?api_key=KEY", "/v3", ton, "https://toncenter.example/api/v3?api_key=KEY"},
+		{"TON v3 serves v2 beside it", "https://toncenter.example/api/v3", "/v2", ton, "https://toncenter.example/api/v2"},
+		{"the url's own path is served as it stands", "https://toncenter.example/api/v2?api_key=KEY", "/v2", ton, "https://toncenter.example/api/v2?api_key=KEY"},
+		{"Starknet v0_8 serves v0_9 beside it", "https://strk.example/rpc/v0_8", "/rpc/v0_9", starknet, "https://strk.example/rpc/v0_9"},
+		{"Starknet v0_8 serves pathfinder beside it", "https://strk.example/rpc/v0_8", "/rpc/pathfinder/v0.1", starknet, "https://strk.example/rpc/pathfinder/v0.1"},
+		{"a trailing slash after the path goes with it", "https://strk.example/rpc/v0_9/?apikey=KEY", "/rpc/v0_8", starknet, "https://strk.example/rpc/v0_8?apikey=KEY"},
+		{"the longest path the url ends in is the one replaced", "wss://strk.example/ws/rpc/v0_8?apikey=KEY", "/ws/rpc/v0_9", starknet, "wss://strk.example/ws/rpc/v0_9?apikey=KEY"},
+		{"a vendor prefix before the path stays", "https://vendor.example/starknet/mainnet/rpc/v0_8", "/rpc/v0_10", starknet, "https://vendor.example/starknet/mainnet/rpc/v0_10"},
+		{"Avalanche C/rpc serves P beside it", "https://avax.example/ext/bc/C/rpc", "/P", avalanche, "https://avax.example/ext/bc/P"},
+		{"Avalanche C/rpc serves C/avax beside it", "https://avax.example/ext/bc/C/rpc", "/C/avax", avalanche, "https://avax.example/ext/bc/C/avax"},
+		{"Avalanche P serves C/rpc beside it", "https://avax.example/ext/bc/P", "/C/rpc", avalanche, "https://avax.example/ext/bc/C/rpc"},
+		{"a url that ends in no path gets the path under it", "https://toncenter.example/api?api_key=KEY", "/v3", ton, "https://toncenter.example/api/v3?api_key=KEY"},
+		{"a query that only spells a path is no path", "https://ton.example/api?next=/v2", "/v3", ton, "https://ton.example/api/v3?next=/v2"},
+		{"a segment that only ends in a path's text is no path", "https://ton.example/api/xv2", "/v3", ton, "https://ton.example/api/xv2/v3"},
+		{"a label is no path to replace", "https://strk.example/HTTP-ONLY", "/rpc/v0_9", starknet, "https://strk.example/HTTP-ONLY/rpc/v0_9"},
+		{"with no siblings the path goes under the url", "https://ton.example/api/v2", "/v3", nil, "https://ton.example/api/v2/v3"},
+		{"the url's other escapes stay as net/http sends them", "https://h.example/gw/KEY%2F/v2", "/v3", ton, "https://h.example/gw/KEY%2F/v3"},
+		{"a gRPC host:port is cut as text", "grpc.example:9090/v2", "/v3", ton, "grpc.example:9090/v3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, NodeURLForInternalPath(tc.nodeURL, tc.internalPath, tc.siblings))
+		})
+	}
+}

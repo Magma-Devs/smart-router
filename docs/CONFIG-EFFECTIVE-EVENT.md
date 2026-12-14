@@ -101,7 +101,10 @@ router dials the url with the path appended, verifies it on that path's checks a
 per-url series for it (MAG-4214), under that url's fingerprint. These entries map
 each such fingerprint to its configured url. A url pinned to an `internal-path`, and a url whose
 path already ends in the path (a query or a trailing slash after it aside), are dialed as configured
-and derive none for that path.
+and derive none for that path. A url whose path ends in another of the spec's paths derives each
+other path in that one's place, its query kept: `https://toncenter.com/api/v2?api_key=…` derives
+`/v3` at `https://toncenter.com/api/v3?api_key=…`, and `.../ext/bc/C/rpc` derives `/P` at
+`.../ext/bc/P` (MAG-6275).
 
 | Field | Type | Value |
 | --- | --- | --- |
