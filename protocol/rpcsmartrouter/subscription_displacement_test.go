@@ -3,6 +3,7 @@ package rpcsmartrouter
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"strings"
 	"sync/atomic"
@@ -166,8 +167,10 @@ func TestTakesAReplacement(t *testing.T) {
 		name    string
 		ranks   map[string]int
 		heldOff []string
-		url     string
-		want    bool
+		// failedReplacement names urls a replacement failed on just now (830-18).
+		failedReplacement []string
+		url               string
+		want              bool
 	}{
 		{name: "a primary in rotation", ranks: map[string]int{"primary-1": switchedOff}, url: "primary-2", want: true},
 		{name: "a backup while no primary is in rotation", ranks: map[string]int{"primary-1": switchedOff, "primary-2": headStalled}, url: "backup-1", want: true},
@@ -179,6 +182,14 @@ func TestTakesAReplacement(t *testing.T) {
 			url:   "primary-1",
 		},
 		{name: "a url held off after a 429", ranks: map[string]int{"primary-1": switchedOff}, heldOff: []string{"primary-2"}, url: "primary-2"},
+		{
+			name:  "a url a replacement failed on, within the probe backoff",
+			ranks: map[string]int{"primary-1": switchedOff}, failedReplacement: []string{"primary-2"}, url: "primary-2",
+		},
+		{
+			name:  "a url in rotation while another failed a replacement",
+			ranks: map[string]int{"primary-1": switchedOff}, failedReplacement: []string{"primary-1"}, url: "primary-2", want: true,
+		},
 	}
 	for _, scenario := range scenarios {
 		t.Run(scenario.name, func(t *testing.T) {
@@ -192,6 +203,9 @@ func TestTakesAReplacement(t *testing.T) {
 			se.SetURLLendRank(func(url string) int { return ranks[url] })
 			for _, name := range scenario.heldOff {
 				registry.RecordRateLimit("ws://"+name, "ws://"+name, time.Minute)
+			}
+			for _, name := range scenario.failedReplacement {
+				se.replacementFailed(context.Background(), "ws://"+name, errors.New("connection refused"))
 			}
 			assert.Equal(t, scenario.want, se.takesAReplacement("ws://"+scenario.url))
 		})
@@ -678,10 +692,11 @@ func (h *displacementHarness) setRanks(ranks map[*mockSubscriptionServer]int) {
 // them waits on the url in rotation: the replacement is tried there in the background, and fails.
 // The node out of rotation holds one subscription for the feed, not one per client.
 //
-// Once the url in rotation recovers, the next arriving client is again served at once, the
-// replacement opens there, and the client after that joins it.
+// Once the url in rotation recovers and its hold-off for replacements has ended, the next arriving
+// client is again served at once, the replacement opens there, and the client after that joins it.
 func TestWSJoin_JoinsTheDisplacedSubscriptionWhenTheUrlInRotationCannotTakeIt(t *testing.T) {
 	h := newDisplacementHarness(t)
+	clock := withReplacementClock(&h.manager.subscriptionEndpoints)
 
 	first := h.subscribe("ws-first")
 	t.Cleanup(first.disconnect)
@@ -703,11 +718,13 @@ func TestWSJoin_JoinsTheDisplacedSubscriptionWhenTheUrlInRotationCannotTakeIt(t 
 	require.Equal(t, 1, h.first.liveSubscriptions())
 	require.Equal(t, 1, h.activeSubscriptionCountLocked())
 	require.Equal(t, int64(1), h.manager.totalSubscriptions.Load())
-	require.Equal(t, 0, h.joinableSubscriptionCount(), "it stays displaced: the next client tries the url in rotation again")
+	require.Equal(t, 0, h.joinableSubscriptionCount(), "it stays displaced: a later client's replacement tries the url in rotation again once its hold-off ends")
 	requirePush(t, first.replies, "the client already on the subscription")
 
-	// The url in rotation recovers: the next client is served at once, and the replacement opens.
+	// The url in rotation recovers, and its hold-off ends: the next client is served at once, and the
+	// replacement opens.
 	h.second.setRefusing(false)
+	clock.advance(pastHoldoff(1))
 	recovered := h.subscribe("ws-after-recovery")
 	t.Cleanup(recovered.disconnect)
 	require.Equal(t, h.first.URL(), h.urlOfSubscriptionFor(recovered.clientKey))
@@ -1345,7 +1362,7 @@ func TestGRPCJoin_JoinsTheDisplacedStreamWhenTheUrlInRotationCannotTakeIt(t *tes
 	active, joinable := len(manager.activeSubscriptions), len(manager.joinableSubscriptions)
 	manager.lock.RUnlock()
 	require.Equal(t, 1, active)
-	require.Equal(t, 0, joinable, "it stays displaced: the next client tries the url in rotation again")
+	require.Equal(t, 0, joinable, "it stays displaced: a later client's replacement tries the url in rotation again once its hold-off ends")
 	require.Equal(t, int64(1), manager.totalSubscriptions.Load())
 
 	firstNode.messages <- marshalStreamPayload(t, "shared")
@@ -1746,7 +1763,7 @@ func TestGRPCJoin_WaiterAsksTheRotationQuestion(t *testing.T) {
 	}, 5*time.Second, 10*time.Millisecond, "the arriving client never waited on the creator")
 
 	// The creator's stream opens on the first node, which then leaves rotation, and the creator settles.
-	_, _, err := manager.createNewSubscription(ctx, endpoints[0], grpcMessage.Path, grpcMessage.Msg, paramsKey,
+	_, _, err := manager.createNewSubscription(ctx, endpoints[0], nil, grpcMessage.Path, grpcMessage.Msg, paramsKey,
 		manager.ClientKey("dapp", "1.1.1.1", "stream-1"), false)
 	require.NoError(t, err)
 	requireUpstreamStreamOpened(t, firstNode)

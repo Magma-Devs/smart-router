@@ -558,10 +558,13 @@ func (dgm *DirectGRPCSubscriptionManager) StartSubscription(
 	// opened in the background (replaceInBackground): one with a live stream joined it at once above.
 	// Once the open ends, whatever it came to, the client looks again: for a stream that takes new
 	// clients, then for any live one to join at once, and with none, it tries to become the creator.
+	// After a replacement that failed, it goes on from where the replacement's walk ended (missed,
+	// selectPastWalk) rather than try its urls again.
 	opened := false
+	var missed *missedWalk
 	if dgm.config.SubscriptionSharingEnabled {
 		for {
-			pendingChan, foundPending := dgm.checkAndAddPendingSubscription(hashedParams, refused)
+			pendingChan, pending, foundPending := dgm.waitOnPendingSubscription(hashedParams, refused)
 			if !foundPending {
 				defer func() { dgm.settlePendingSubscription(hashedParams, opened || ctx.Err() != nil) }()
 				break
@@ -570,6 +573,10 @@ func (dgm *DirectGRPCSubscriptionManager) StartSubscription(
 			case <-pendingChan:
 			case <-ctx.Done():
 				return nil, nil, ctx.Err()
+			}
+			// Set before the settle that woke this client, and not written after it.
+			if pending != nil && pending.missed != nil {
+				missed = pending.missed
 			}
 			// The question the first lookup above asks, not a bare read: a displaced subscription
 			// still holds the params key in activeSubscriptions, and the url of the one the creator
@@ -592,8 +599,15 @@ func (dgm *DirectGRPCSubscriptionManager) StartSubscription(
 		}
 	}
 
-	endpoint, err := dgm.selectEndpoint(ctx, clientKey)
-	if err != nil {
+	var endpoint *common.NodeUrl
+	var walk *subscribeWalk
+	if missed != nil && !isWrite {
+		// The replacement's failed attempts count as this client's own: its walk goes on past them,
+		// or ends with the last one's error where the walk would have ended (selectPastWalk).
+		if endpoint, walk, err = dgm.selectPastWalk(ctx, clientKey, missed); err != nil {
+			return dgm.openFailed(ctx, hashedParams, clientKey, err)
+		}
+	} else if endpoint, err = dgm.selectEndpoint(ctx, clientKey); err != nil {
 		return dgm.openFailed(ctx, hashedParams, clientKey, fmt.Errorf("failed to select endpoint: %w", err))
 	}
 
@@ -620,7 +634,7 @@ func (dgm *DirectGRPCSubscriptionManager) StartSubscription(
 	}
 
 	// Create new subscription
-	firstReply, repliesChan, err = dgm.createNewSubscription(ctx, endpoint, methodPath, requestData, hashedParams, clientKey, isWrite)
+	firstReply, repliesChan, err = dgm.createNewSubscription(ctx, endpoint, walk, methodPath, requestData, hashedParams, clientKey, isWrite)
 	if err != nil {
 		return dgm.openFailed(ctx, hashedParams, clientKey, err)
 	}
@@ -655,19 +669,30 @@ func (dgm *DirectGRPCSubscriptionManager) joinAtOnce(ctx context.Context, hashed
 // joins: the WebSocket manager's replaceInBackground. One open runs at a time for the params, as
 // their pending open (claimReplacement). The walk is selection's own, with no client's affinity,
 // and opens only on a url that takes a replacement and holds no live stream for the params
-// (takesAReplacement, liveStreamIsOn). Not when the global stream limit is reached: a replacement
-// is a stream like any other.
+// (takesAReplacement, liveStreamIsOn). A failed attempt holds its url off for replacements
+// (replacementFailed), and a client that waited on a walk that opened nothing goes on from where it
+// ended (missed). An attempt gives no score sample, as no gRPC subscribe attempt does.
+//
+// Not in reject mode (TotalLimitEnforcement), as on WebSocket: the replacement would hold a place
+// of the global limit that a new request's stream is then refused, where main opens it. In warn
+// mode the limit refuses nothing, a replacement included.
 //
 // A replacement no client ever joins is closed by the sweep once its params have no client on any
 // live stream (keepsForClientsLocked).
 func (dgm *DirectGRPCSubscriptionManager) replaceInBackground(hashedParams, methodPath string, requestData []byte) {
-	if dgm.checkGlobalSubscriptionLimit() != nil || !dgm.claimReplacement(hashedParams) {
+	if dgm.config.ShouldRejectOnTotalLimit() || !dgm.claimReplacement(hashedParams) {
 		return
 	}
 	goesOn := func(url string) bool { return dgm.takesAReplacement(url) && !dgm.liveStreamIsOn(hashedParams, url) }
 	go func() {
 		opened := false
-		defer func() { dgm.settlePendingSubscription(hashedParams, opened) }()
+		missed := &missedWalk{}
+		defer func() {
+			if opened || missed.lastErr == nil {
+				missed = nil
+			}
+			dgm.settlePendingSubscriptionMissed(hashedParams, opened, missed)
+		}()
 		// The manager's context: Stop ends the open, and no client's relay record is on it.
 		ctx := dgm.ctx
 
@@ -684,6 +709,10 @@ func (dgm *DirectGRPCSubscriptionManager) replaceInBackground(hashedParams, meth
 			}
 			var attemptErr error
 			open, attemptErr = dgm.openStreamOn(ctx, attemptCtx, "", endpoint, methodPath, requestData)
+			if attemptErr != nil {
+				missed.failed(endpoint.Url, attemptErr)
+				dgm.replacementFailed(ctx, endpoint.Url, attemptErr)
+			}
 			return attemptErr
 		})
 		if err != nil || stopped {
@@ -852,13 +881,16 @@ func (dgm *DirectGRPCSubscriptionManager) joinLastChance(ctx context.Context, ha
 // grpcEndpointURLOf is the url sub's upstream stream is open on.
 func grpcEndpointURLOf(sub *grpcActiveSubscription) string { return sub.endpointURL }
 
-// checkAndAddPendingSubscription mirrors the WebSocket manager's: a creator registers under
+// waitOnPendingSubscription mirrors the WebSocket manager's: a creator registers under
 // hashedParams before it opens the upstream stream, and every client arriving with the same
 // params while that is in flight gets a channel that reports the outcome. The active map is
 // re-checked under the same lock, so a subscription that became active between the caller's
 // lookup and this call is reported as created, and joined — unless it is the one the join
-// already refused, which is dead and gets replaced. Returns (nil, false) to the creator.
-func (dgm *DirectGRPCSubscriptionManager) checkAndAddPendingSubscription(hashedParams string, refused *grpcActiveSubscription) (chan bool, bool) {
+// already refused, which is dead and gets replaced. Returns (nil, nil, false) to the creator.
+// It also returns the entry the caller waits on, nil when it waits on none: once the entry is
+// settled, its missed is the replacement's walk the caller goes on from (selectPastWalk), as on
+// the WebSocket path.
+func (dgm *DirectGRPCSubscriptionManager) waitOnPendingSubscription(hashedParams string, refused *grpcActiveSubscription) (chan bool, *pendingSubscriptionsBroadcastManager, bool) {
 	dgm.lock.Lock()
 	defer dgm.lock.Unlock()
 
@@ -867,21 +899,27 @@ func (dgm *DirectGRPCSubscriptionManager) checkAndAddPendingSubscription(hashedP
 	if active := dgm.joinableNowLocked(hashedParams); active != nil && active != refused {
 		settled := make(chan bool, 1)
 		settled <- true
-		return settled, true
+		return settled, nil, true
 	}
 	pending, found := dgm.pendingSubscriptions[hashedParams]
 	if !found {
 		dgm.pendingSubscriptions[hashedParams] = &pendingSubscriptionsBroadcastManager{}
-		return nil, false
+		return nil, nil, false
 	}
 	listenChan := make(chan bool, 1)
 	pending.broadcastChannelList = append(pending.broadcastChannelList, listenChan)
-	return listenChan, true
+	return listenChan, pending, true
 }
 
 // settlePendingSubscription reports the creator's outcome to every client waiting on it and
 // retires the entry.
 func (dgm *DirectGRPCSubscriptionManager) settlePendingSubscription(hashedParams string, created bool) {
+	dgm.settlePendingSubscriptionMissed(hashedParams, created, nil)
+}
+
+// settlePendingSubscriptionMissed is settlePendingSubscription for a replacement, which also hands
+// its waiters the failed attempts of a walk that opened nothing (missed), nil when there were none.
+func (dgm *DirectGRPCSubscriptionManager) settlePendingSubscriptionMissed(hashedParams string, created bool, missed *missedWalk) {
 	dgm.lock.Lock()
 	defer dgm.lock.Unlock()
 
@@ -889,6 +927,7 @@ func (dgm *DirectGRPCSubscriptionManager) settlePendingSubscription(hashedParams
 	if !found {
 		return
 	}
+	pending.missed = missed
 	pending.broadcastToChannelList(created)
 	delete(dgm.pendingSubscriptions, hashedParams)
 }
@@ -985,6 +1024,7 @@ func (dgm *DirectGRPCSubscriptionManager) joinExistingSubscription(
 func (dgm *DirectGRPCSubscriptionManager) createNewSubscription(
 	ctx context.Context,
 	endpoint *common.NodeUrl,
+	walk *subscribeWalk,
 	methodPath string,
 	requestData []byte,
 	hashedParams string,
@@ -992,7 +1032,8 @@ func (dgm *DirectGRPCSubscriptionManager) createNewSubscription(
 	isWrite bool,
 ) (reply *pairingtypes.RelayReply, replies <-chan *pairingtypes.RelayReply, err error) {
 	// The caller selected endpoint, and joined a live subscription already on it if there was one
-	// (MAG-5405).
+	// (MAG-5405). walk is the walk the client goes on with after a replacement's failed attempts
+	// (selectPastWalk), nil for a walk of its own.
 	// Open the stream there, or on the next endpoint while one cannot take it
 	// (subscribeWithFailover). Each attempt reports its outcome against its own endpoint.
 	var opened grpcStreamOpen
@@ -1002,7 +1043,7 @@ func (dgm *DirectGRPCSubscriptionManager) createNewSubscription(
 	firstURL := endpoint.Url
 	liveOnURL := false
 	var lastAttemptErr error
-	endpoint, err = dgm.subscribeWithFailover(ctx, clientKey, endpoint, isWrite, func(attemptCtx context.Context, endpoint *common.NodeUrl) (err error) {
+	endpoint, err = dgm.continueSubscribeWalk(ctx, clientKey, endpoint, isWrite, walk, func(attemptCtx context.Context, endpoint *common.NodeUrl) (err error) {
 		// A client walks only for params that had no live stream when it arrived (joinAtOnce), but one
 		// can open meanwhile, another client's or a replacement, and the walk, moving on past a url
 		// that could not take the stream, can reach its url. A second one there would be a second
@@ -1337,10 +1378,12 @@ func (dgm *DirectGRPCSubscriptionManager) listenForUpstreamMessages(
 			}
 
 			// The endpoint answered this stream, so a rate-limit hold-off standing for it is
-			// stale. Once per stream: a restore starts a new listener.
+			// stale, and so is one for replacements. Once per stream: a restore starts a new
+			// listener.
 			if !answered {
 				answered = true
 				dgm.rateLimitHoldoff.RecordAnswer(activeSub.endpointURL, activeSub.endpointURL)
+				dgm.replacementHoldoffs().RecordAnswer(activeSub.endpointURL, activeSub.endpointURL)
 			}
 
 			// Marshal to bytes

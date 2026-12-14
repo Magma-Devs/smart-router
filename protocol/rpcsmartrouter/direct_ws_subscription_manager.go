@@ -235,6 +235,10 @@ func (s *directActiveSubscription) stopUpstreamListener() {
 // pendingSubscriptionsBroadcastManager handles synchronization for concurrent subscription requests
 type pendingSubscriptionsBroadcastManager struct {
 	broadcastChannelList []chan bool
+	// missed is the failed attempts of a replacement whose walk opened nothing (replaceInBackground),
+	// set before the entry is settled, so the clients that waited on it go on from where it ended
+	// (selectPastWalk). Nil for a client's open, and for a replacement that tried nothing.
+	missed *missedWalk
 }
 
 func (psbm *pendingSubscriptionsBroadcastManager) broadcastToChannelList(value bool) {
@@ -633,10 +637,11 @@ func (dwsm *DirectWSSubscriptionManager) performCleanup() {
 // polling it. A subscribe that never reached the node (subscribeNeverSent) says nothing about it
 // and books nothing, one the url's full pool refused included: selection leaves that url out
 // while its pool stays full (refusesSubscription), so nothing is held against it. Any other
-// failure, where no answer came back, penalizes the optimizer as before. The WS path works on
-// bare node URLs with no provider name in scope, so the URL keys both registry tiers — WS
-// hold-offs are per-URL and do not escalate across a vendor.
-func (dwsm *DirectWSSubscriptionManager) noteSubscribeFailure(url string, err error) {
+// failure, where no answer came back, penalizes the optimizer as before. An attempt the router sent
+// for itself (sentForRouter) is held off the same way and penalizes nothing: it gives no score
+// sample. The WS path works on bare node URLs with no provider name in scope, so the URL keys both
+// registry tiers — WS hold-offs are per-URL and do not escalate across a vendor.
+func (dwsm *DirectWSSubscriptionManager) noteSubscribeFailure(url string, err error, sender attemptSender) {
 	if subscribeNeverSent(err) {
 		return
 	}
@@ -645,18 +650,19 @@ func (dwsm *DirectWSSubscriptionManager) noteSubscribeFailure(url string, err er
 		dwsm.holdOffSubscribeEndpoint(url, retryAfter)
 		return
 	}
+	scores := dwsm.optimizer != nil && sender == sentForClient
 	if verdict, refused := dwsm.subscribeRefusalVerdict(err); refused {
 		switch {
 		case verdict == common.RouterErrorNodeSubscriptionCapacity:
 			dwsm.holdOffSubscriptionsOn(url)
 		case verdict.IsRateLimited():
 			dwsm.holdOffSubscribeEndpoint(url, 0)
-		case verdict.EndpointAtFault() && dwsm.optimizer != nil:
+		case verdict.EndpointAtFault() && scores:
 			dwsm.optimizer.AppendRelayFailure(url)
 		}
 		return
 	}
-	if dwsm.optimizer != nil {
+	if scores {
 		dwsm.optimizer.AppendRelayFailure(url)
 	}
 }
@@ -1278,9 +1284,11 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 	// Only a client with no live subscription to join waits: one with a live subscription joined it
 	// at once above. Once the open ends, whatever it came to, the client looks again: for a
 	// subscription that takes new clients, then for any live one to join at once, and with none, it
-	// tries for itself.
+	// tries for itself. After a replacement that failed, it goes on from where the replacement's walk
+	// ended (missed, selectPastWalk) rather than try its urls again.
+	var missed *missedWalk
 	for {
-		pendingChan, foundPending := dwsm.checkAndAddPendingSubscription(hashedParams)
+		pendingChan, pending, foundPending := dwsm.waitOnPendingSubscription(hashedParams)
 		if !foundPending {
 			break
 		}
@@ -1290,6 +1298,10 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 		case <-ctx.Done():
 			dwsm.metricsManager.SetFailedWsSubscriptionRequestMetric(dwsm.chainID, dwsm.apiInterface)
 			return nil, nil, ctx.Err()
+		}
+		// Set before the settle that woke this client, and not written after it.
+		if pending != nil && pending.missed != nil {
+			missed = pending.missed
 		}
 		existingReply, joined := dwsm.checkForActiveSubscriptionAndConnect(ctx, hashedParams, clientKey, holder, safeChannelSender, requestID)
 		if existingReply != nil {
@@ -1307,8 +1319,16 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 
 	// No active subscription found, create new one
 	// Select best endpoint using sticky session, optimizer, or first available
-	selectedEndpoint, err := dwsm.selectEndpoint(ctx, clientKey)
-	if err != nil {
+	var selectedEndpoint *common.NodeUrl
+	var walk *subscribeWalk
+	if missed != nil && !isWrite {
+		// The replacement's failed attempts count as this client's own: its walk goes on past them,
+		// or ends with the last one's error where the walk would have ended (selectPastWalk).
+		selectedEndpoint, walk, err = dwsm.selectPastWalk(ctx, clientKey, missed)
+		if err != nil {
+			return dwsm.openFailed(ctx, hashedParams, clientKey, holder, safeChannelSender, repliesChannel, requestID, err)
+		}
+	} else if selectedEndpoint, err = dwsm.selectEndpoint(ctx, clientKey); err != nil {
 		// Selection's one error is its own sentence that no endpoint is left (selectUntriedEndpoint),
 		// which names none, so the client is told it when no live subscription takes it.
 		return dwsm.openFailed(ctx, hashedParams, clientKey, holder, safeChannelSender, repliesChannel, requestID,
@@ -1340,7 +1360,7 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 	firstURL := selectedEndpoint.Url
 	liveOnURL := false
 	var lastAttemptErr error
-	selectedEndpoint, err = dwsm.subscribeWithFailover(ctx, clientKey, selectedEndpoint, isWrite, func(_ context.Context, endpoint *common.NodeUrl) (err error) {
+	selectedEndpoint, err = dwsm.continueSubscribeWalk(ctx, clientKey, selectedEndpoint, isWrite, walk, func(_ context.Context, endpoint *common.NodeUrl) (err error) {
 		// A client walks only for params that had no live subscription when it arrived (joinAtOnce),
 		// but one can open meanwhile, another client's or a replacement, and the walk, moving on past a
 		// url that could not take the subscription, can reach its url. A second one there would be a
@@ -1356,7 +1376,7 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 				lastAttemptErr = err
 			}
 		}()
-		opened, err = dwsm.subscribeAttempt(ctx, endpoint, hashedParams, subscriptionParams, subscribeMethod, unsubscribeMethod, isWrite)
+		opened, err = dwsm.subscribeAttempt(ctx, endpoint, hashedParams, subscriptionParams, subscribeMethod, unsubscribeMethod, isWrite, sentForClient)
 		return err
 	})
 	if err != nil {
@@ -2080,19 +2100,31 @@ func (dwsm *DirectWSSubscriptionManager) joinAtOnce(
 //
 // The walk is selection's own, with no client's affinity, and it opens only on a url a client
 // arriving now would be placed on (replacementGoesOn): never on a url out of rotation, one held off
-// or refusing subscriptions, or one that holds a live subscription for the params already. It ends
-// at the first url that is none of those. Each attempt is booked against its url as a client's is,
-// with no relay record: no client sent it.
+// or refusing subscriptions, one held off for replacements after one failed there
+// (replacementFailed), or one that holds a live subscription for the params already. It ends at the
+// first url that is none of those. An attempt is the router's own request (sentForRouter): it holds
+// its url off as a client's does, and gives no score sample and no relay record, since no client
+// sent it. A client that waited on a walk that opened nothing goes on from where it ended (missed).
+//
+// Not in reject mode (TotalLimitEnforcement): the replacement and the displaced subscription would
+// hold two places of the global limit for one feed, and a client that would only join is refused
+// where main serves it. Nothing sets reject mode outside tests today.
 //
 // A replacement no client ever joins is closed by the sweep once its params have no client on any
 // live subscription (keepsForClientsLocked).
 func (dwsm *DirectWSSubscriptionManager) replaceInBackground(hashedParams string, subscriptionParams []byte, subscribeMethod, unsubscribeMethod string) {
-	if !dwsm.claimReplacement(hashedParams) {
+	if dwsm.config.ShouldRejectOnTotalLimit() || !dwsm.claimReplacement(hashedParams) {
 		return
 	}
 	go func() {
 		opened := false
-		defer func() { dwsm.settlePendingSubscription(hashedParams, opened) }()
+		missed := &missedWalk{}
+		defer func() {
+			if opened || missed.lastErr == nil {
+				missed = nil
+			}
+			dwsm.settlePendingSubscriptionMissed(hashedParams, opened, missed)
+		}()
 		// Close ends it (replacements), and no client's relay record is on it.
 		ctx := dwsm.replacementContext()
 
@@ -2108,7 +2140,11 @@ func (dwsm *DirectWSSubscriptionManager) replaceInBackground(hashedParams string
 				return nil
 			}
 			var attemptErr error
-			open, attemptErr = dwsm.subscribeAttempt(ctx, endpoint, hashedParams, subscriptionParams, subscribeMethod, unsubscribeMethod, false)
+			open, attemptErr = dwsm.subscribeAttempt(ctx, endpoint, hashedParams, subscriptionParams, subscribeMethod, unsubscribeMethod, false, sentForRouter)
+			if attemptErr != nil {
+				missed.failed(endpoint.Url, attemptErr)
+				dwsm.replacementFailed(ctx, endpoint.Url, attemptErr)
+			}
 			return attemptErr
 		})
 		if err != nil || stopped {
@@ -2330,31 +2366,45 @@ func (dwsm *DirectWSSubscriptionManager) joinSubscriptionLocked(
 // so it takes the join path. It asks the question the join path asks (joinableNowLocked), so a
 // subscription on a url out of rotation sends the caller on to open its own.
 func (dwsm *DirectWSSubscriptionManager) checkAndAddPendingSubscription(hashedParams string) (chan bool, bool) {
+	listenChan, _, found := dwsm.waitOnPendingSubscription(hashedParams)
+	return listenChan, found
+}
+
+// waitOnPendingSubscription is checkAndAddPendingSubscription, and also returns the entry the caller
+// waits on, nil when it waits on none: once the entry is settled, its missed is the replacement's
+// walk the caller goes on from (selectPastWalk).
+func (dwsm *DirectWSSubscriptionManager) waitOnPendingSubscription(hashedParams string) (chan bool, *pendingSubscriptionsBroadcastManager, bool) {
 	dwsm.lock.Lock()
 	defer dwsm.lock.Unlock()
 
 	if dwsm.joinableNowLocked(hashedParams) != nil {
 		settled := make(chan bool, 1)
 		settled <- true
-		return settled, true
+		return settled, nil, true
 	}
 
 	pending, found := dwsm.pendingSubscriptions[hashedParams]
 	if !found {
 		// No pending, we are the first - create pending entry
 		dwsm.pendingSubscriptions[hashedParams] = &pendingSubscriptionsBroadcastManager{}
-		return nil, false
+		return nil, nil, false
 	}
 
 	// There's a pending subscription, wait for it
 	listenChan := make(chan bool, 1)
 	pending.broadcastChannelList = append(pending.broadcastChannelList, listenChan)
-	return listenChan, true
+	return listenChan, pending, true
 }
 
 // settlePendingSubscription reports the creator's outcome to every client waiting on it and
 // retires the entry.
 func (dwsm *DirectWSSubscriptionManager) settlePendingSubscription(hashedParams string, created bool) {
+	dwsm.settlePendingSubscriptionMissed(hashedParams, created, nil)
+}
+
+// settlePendingSubscriptionMissed is settlePendingSubscription for a replacement, which also hands
+// its waiters the failed attempts of a walk that opened nothing (missed), nil when there were none.
+func (dwsm *DirectWSSubscriptionManager) settlePendingSubscriptionMissed(hashedParams string, created bool, missed *missedWalk) {
 	dwsm.lock.Lock()
 	defer dwsm.lock.Unlock()
 
@@ -2362,6 +2412,7 @@ func (dwsm *DirectWSSubscriptionManager) settlePendingSubscription(hashedParams 
 	if !found {
 		return
 	}
+	pending.missed = missed
 	pending.broadcastToChannelList(created)
 	delete(dwsm.pendingSubscriptions, hashedParams)
 }
@@ -2620,9 +2671,24 @@ type upstreamOpen struct {
 	msgChan  chan *rpcclient.JsonrpcMessage
 }
 
+// attemptSender is who a subscribe attempt is sent for: a client, or the router itself, for a
+// replacement opened in the background (replaceInBackground).
+type attemptSender bool
+
+const (
+	sentForClient attemptSender = false
+	// sentForRouter is an attempt no client sent. The error rulebook's own requests "give no score
+	// sample, do not count toward N or reset it, and never reach the per-request outcome counters"
+	// (R-Q), so its outcome is booked only where a subscription's is held off or cleared: a 429 or a
+	// capacity refusal holds its url off, and an answer clears that. A client's attempt is booked in
+	// full, as before.
+	sentForRouter attemptSender = true
+)
+
 // subscribeAttempt sends the subscribe to endpoint, one attempt of a walk (subscribeWithFailover),
 // and reports its outcome against the endpoint: to the relay record on ctx, the optimizer and the
-// hold-offs. A client's own open runs it, and so does a replacement opened in the background
+// hold-offs, the optimizer and the refusal count only for an attempt a client sent (sender). A
+// client's own open runs it, and so does a replacement opened in the background
 // (replaceInBackground).
 func (dwsm *DirectWSSubscriptionManager) subscribeAttempt(
 	ctx context.Context,
@@ -2632,6 +2698,7 @@ func (dwsm *DirectWSSubscriptionManager) subscribeAttempt(
 	subscribeMethod string,
 	unsubscribeMethod string,
 	isWrite bool,
+	sender attemptSender,
 ) (opened upstreamOpen, err error) {
 	utils.FormatTrace("DirectWS: creating new upstream subscription",
 		utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
@@ -2663,7 +2730,7 @@ func (dwsm *DirectWSSubscriptionManager) subscribeAttempt(
 	var conn *UpstreamWSConnection
 	conn, err = pool.ReserveConnectionForSubscription(ctx)
 	if err != nil {
-		dwsm.noteSubscribeFailure(endpoint.Url, err)
+		dwsm.noteSubscribeFailure(endpoint.Url, err, sender)
 		// A subscribe the router refused itself sent nothing, so its record names no upstream.
 		if !subscribeNeverSent(err) {
 			chainlib.SubscriptionUpstreamFrom(ctx).Sent(name, startTime, time.Since(startTime), common.WithNodeAddressAs(err, endpoint.Url, name))
@@ -2686,8 +2753,10 @@ func (dwsm *DirectWSSubscriptionManager) subscribeAttempt(
 		chainlib.SubscriptionUpstreamFrom(ctx).Sent(name, startTime, time.Since(startTime), withSubscriptionEndpoint(common.WithNodeAddressAs(err, endpoint.Url, name), endpoint.Url, name))
 	}
 	if err != nil {
-		dwsm.countRefusedSubscribe(subscribeMethod, isWrite, err)
-		dwsm.noteSubscribeFailure(endpoint.Url, err)
+		if sender == sentForClient {
+			dwsm.countRefusedSubscribe(subscribeMethod, isWrite, err)
+		}
+		dwsm.noteSubscribeFailure(endpoint.Url, err, sender)
 		err = fmt.Errorf("failed to create upstream subscription: %w", err)
 		if subscribeNeverSent(err) {
 			// The router gave up before sending anything: a write may go to the next endpoint.
@@ -2697,10 +2766,11 @@ func (dwsm *DirectWSSubscriptionManager) subscribeAttempt(
 	}
 
 	// Report success to optimizer. The endpoint answered, so any standing rate-limit
-	// hold-off for it is stale, and so is one for subscriptions alone.
+	// hold-off for it is stale, and so are one for subscriptions alone and one for replacements.
 	dwsm.holdoffs().RecordAnswer(endpoint.Url, endpoint.Url)
 	dwsm.subscriptionHoldoffs().RecordAnswer(endpoint.Url, endpoint.Url)
-	if dwsm.optimizer != nil {
+	dwsm.replacementHoldoffs().RecordAnswer(endpoint.Url, endpoint.Url)
+	if dwsm.optimizer != nil && sender == sentForClient {
 		latency := time.Since(startTime)
 		dwsm.optimizer.AppendRelayData(endpoint.Url, latency, 1, 0) // cu=1, syncBlock=0 (unknown)
 	}
