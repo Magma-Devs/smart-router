@@ -347,7 +347,11 @@ SDK), the Substrate chains with an EVM and VeChain serve it; TRX's spec disables
 `eth_sendRawTransaction`, so TRX does not. `init` builds the generic table twice, with these rows and
 without them, and `ClassifyErrorIn` picks one by the chain's scope (`genericErrorMappingsFor`). A caller
 that knows the chain classifies with `ChainScopeOf(chainID)`; one that knows only the family gets
-`FamilyScope`, which serves EVM JSON-RPC on `EVM` and `Quai` alone. `onlyOn` scopes a row to families.
+`FamilyScope`, which serves EVM JSON-RPC on `EVM` and `Quai` alone. A chain proxy's error handler
+(chainlib's `handleAndClassify`) knows its chain and reads by its spec too. `ShouldRetryError` knows no
+chain and reads none of these rows: the sender has already wrapped the error with the verdict it read in
+the chain's scope, and a verdict that is not retried decides before any text is read. `onlyOn` scopes a
+row to families.
 
 | row | read on | elsewhere |
 | --- | --- | --- |
@@ -483,8 +487,10 @@ var ChainErrorMappings = map[ChainFamily][]ChainErrorMapping{
 // Tier 1: Generic semantic (fallback), partitioned by transport type
 var GenericErrorMappings = map[TransportType][]GenericMapping{
     TransportJsonRPC: {
+        // The EVM node software's transaction words are all scoped like this one (§3, MAG-5854):
+        // "nonce too high", "underpriced", "txpool is full" and the rest, not listed here.
         {onlyWhereEVMJSONRPC(MessageContains("nonce too low")), CHAIN_NONCE_TOO_LOW}, // scoped: see §3
-        {MessageContains("insufficient funds"),     CHAIN_INSUFFICIENT_FUNDS},
+        {MessageContains("insufficient funds"),     CHAIN_INSUFFICIENT_FUNDS},  // every chain: see §3
         {MessageContains("execution reverted"),     CHAIN_EXECUTION_REVERTED},
         {onlyWhereEVMJSONRPC(MessageContains("already known")), CHAIN_TX_ALREADY_KNOWN}, // scoped: see §3
         {MessageContains("missing trie node"),      CHAIN_STATE_PRUNED},
