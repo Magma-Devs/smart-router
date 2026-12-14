@@ -595,17 +595,6 @@ helps only once the set can be assembled: a blocked provider is re-admitted, or 
 the block the request names (see [Caveats](#caveats)). The structural case carries no provider
 lists precisely because no provider was queried; `failure-reason` is the whole signal.
 
-Who must act decides the reply's status (MAG-6223). When only the caller's own
-cross-validation headers make the set impossible, the request is the caller's to fix. The
-providers could staff it without those headers: under the operator's policy alone, or with no
-cross-validation at all. The router refuses it with HTTP 400 `REQUEST_REFUSED` (`INVALID_ARGUMENT`
-on gRPC), and the sentence names the headers to change. Lowering
-`router-cross-validation-max-participants` or `router-cross-validation-agreement-threshold`, or
-naming more groups, helps; sending it again does not. When the providers cannot staff the
-operator's policy either, the request keeps the fleet's reply: `503` `NO_PROVIDERS` on REST,
-JSON-RPC and Tendermint RPC, `UNAVAILABLE` on gRPC, and the server error it always was on
-GraphQL. Either way `failure-reason` is the same `insufficient-capacity` or `insufficient-groups`.
-
 The same split is on the metrics side, so alerts can distinguish them without parsing logs:
 
 ```
@@ -619,6 +608,21 @@ Neither request was retried against a different provider set. That is deliberate
 applies the policy, returns a structured result, and emits metrics; retry, fallback and
 resubmission policy belong to the client, which is the only party that knows what the request
 was for.
+
+Who must act decides the reply's status (MAG-6223). When only the caller's own
+cross-validation headers make the set impossible, the request is the caller's to fix. The
+providers could serve it without those headers: some provider can take the request, and it
+passes under the operator's policy alone, or with no cross-validation at all. The router refuses
+it with HTTP 400 `REQUEST_REFUSED` (`INVALID_ARGUMENT` on gRPC), and the sentence names the
+headers to change. Lowering `router-cross-validation-max-participants` or
+`router-cross-validation-agreement-threshold`, or naming more groups, helps; sending it again
+does not. When the providers cannot staff the operator's policy either, or no provider can take
+the request at all, the request keeps the fleet's reply, whatever the headers asked: `503`
+`NO_PROVIDERS` on REST, JSON-RPC and Tendermint RPC, `UNAVAILABLE` on gRPC, and the server error
+it always was on GraphQL. Either way `failure-reason` is the same `insufficient-capacity` or
+`insufficient-groups`, and so is the metric's `reason`: the metric does not tell the two apart.
+relay_end does, with `error_code` `USER_INVALID_REQUEST` for the caller's refusal and
+`PROTOCOL_INSUFFICIENT_PROVIDERS` for the fleet's.
 
 ### 5. An outlier is outvoted, not filtered (UC-6)
 

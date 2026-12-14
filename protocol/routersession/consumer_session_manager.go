@@ -591,6 +591,18 @@ func (csm *ConsumerSessionManager) GroupCountsForRequest(addon string, extension
 	return csm.countByGroup(csm.candidateAddressesForRequestLocked(addon, extensions, method, ctx))
 }
 
+// CrossValidationCountsForRequest is everything the cross-validation capacity guard counts for a request
+// of method on addon and extensions, read under one lock so every count is of the same moment: the
+// primaries that can take its route by group, as GroupCountsForRequest counts them (their sum and the
+// map's length are ProviderAndGroupCountsForRequest's two counts), and the backups that can take it, as
+// BackupCountForRequest counts them (MAG-6223).
+func (csm *ConsumerSessionManager) CrossValidationCountsForRequest(addon string, extensions []string, method string, ctx context.Context) (primariesByGroup map[string]int, backups int) {
+	csm.lock.RLock()
+	defer csm.lock.RUnlock()
+	primariesByGroup = csm.countByGroup(csm.candidateAddressesForRequestLocked(addon, extensions, method, ctx))
+	return primariesByGroup, len(csm.eligibleBackupAddresses(addon, extensions, newRelayRoute(nil, method), nil, ctx))
+}
+
 // candidateAddressesForRequestLocked is the primaries the capacity guard counts for a request: those
 // supporting its addon + extensions, without the ones with no url for its method in their config, as
 // selectProviderAddresses offers them. csm.lock must be held.

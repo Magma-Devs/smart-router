@@ -36,6 +36,38 @@ func capacityCallerMadeServer(t *testing.T, labels ...string) *RPCSmartRouterSer
 	return newCapacityTestServer(t, groupByAddr)
 }
 
+// capacityCallerMadeServerWithBackups is capacityCallerMadeServer with backups backup providers beside
+// the primaries.
+func capacityCallerMadeServerWithBackups(t *testing.T, backups int, labels ...string) *RPCSmartRouterServer {
+	t.Helper()
+	srv := capacityCallerMadeServer(t, labels...)
+	if backups == 0 {
+		return srv
+	}
+	primaries := make(map[uint64]*routersession.ConsumerSessionsWithProvider, len(labels))
+	for i, label := range labels {
+		primaries[uint64(i)] = capacityCallerMadeProvider("provider@p"+string(rune('0'+i)), label)
+	}
+	backupList := make(map[uint64]*routersession.ConsumerSessionsWithProvider, backups)
+	for i := 0; i < backups; i++ {
+		backupList[uint64(i)] = capacityCallerMadeProvider("backup@b"+string(rune('0'+i)), "")
+	}
+	require.NoError(t, srv.sessionManager.UpdateAllProviders(2, primaries, backupList))
+	return srv
+}
+
+// capacityCallerMadeProvider is one provider of the capacity-guard servers above.
+func capacityCallerMadeProvider(address, group string) *routersession.ConsumerSessionsWithProvider {
+	return &routersession.ConsumerSessionsWithProvider{
+		PublicAddress:   address,
+		Endpoints:       []*routersession.Endpoint{{NetworkAddress: "127.0.0.1:0", Enabled: true, Connections: []*routersession.EndpointConnection{}}},
+		Sessions:        map[int64]*routersession.SingleConsumerSession{},
+		MaxComputeUnits: 200,
+		PairingEpoch:    2,
+		GroupLabel:      group,
+	}
+}
+
 // The guard's refusal of a request the caller's headers shaped is the caller's exactly when the same
 // candidates could staff the request without them. Its reason and its sentence do not depend on whose
 // it is, and it is a no-provider refusal either way.
@@ -55,6 +87,8 @@ func TestValidateCrossValidationCapacity_TellsTheCallersRefusalFromTheFleets(t *
 	for _, tc := range []struct {
 		name     string
 		labels   []string
+		backups  int
+		addon    string
 		params   *common.CrossValidationParams
 		reason   string
 		sentence string
@@ -65,6 +99,27 @@ func TestValidateCrossValidationCapacity_TellsTheCallersRefusalFromTheFleets(t *
 			labels: []string{"a", "b", "b"},
 			params: headers(&common.CrossValidationParams{MaxParticipants: 4, AgreementThreshold: 1, MinGroups: 1}, nil),
 			reason: common.CrossValidationReasonInsufficientCapacity, sentence: maxSentence, callers: true,
+		},
+		{
+			// No provider at all can take the request: without the caller's headers it would fail for
+			// want of a provider just the same, so the refusal is the fleet's, not the headers'.
+			name:   "case 1: the caller's max-participants, no policy, and no provider serves the request's add-on",
+			labels: []string{"a", "b", "b"}, addon: "archive",
+			params: headers(&common.CrossValidationParams{MaxParticipants: 2, AgreementThreshold: 1, MinGroups: 1}, nil),
+			reason: common.CrossValidationReasonInsufficientCapacity, sentence: maxSentence,
+		},
+		{
+			name:   "case 1: the caller's max-participants, no policy, and no provider at all",
+			params: headers(&common.CrossValidationParams{MaxParticipants: 2, AgreementThreshold: 1, MinGroups: 1}, nil),
+			reason: common.CrossValidationReasonInsufficientCapacity, sentence: maxSentence,
+		},
+		{
+			// A request that is not cross-validated is served by a backup when no primary can take it, so
+			// only the caller's headers stand in its way.
+			name:    "case 1: the caller's max-participants, no policy, no primary but a backup",
+			backups: 1,
+			params:  headers(&common.CrossValidationParams{MaxParticipants: 2, AgreementThreshold: 1, MinGroups: 1}, nil),
+			reason:  common.CrossValidationReasonInsufficientCapacity, sentence: maxSentence, callers: true,
 		},
 		{
 			name:   "case 1: the caller's max-participants above a policy the providers can staff",
@@ -128,8 +183,8 @@ func TestValidateCrossValidationCapacity_TellsTheCallersRefusalFromTheFleets(t *
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			srv := capacityCallerMadeServer(t, tc.labels...)
-			reason, err := srv.validateCrossValidationCapacity(ctx, relaycore.CrossValidation, tc.params, "", nil, "")
+			srv := capacityCallerMadeServerWithBackups(t, tc.backups, tc.labels...)
+			reason, err := srv.validateCrossValidationCapacity(ctx, relaycore.CrossValidation, tc.params, tc.addon, nil, "")
 			require.Error(t, err)
 			require.Equal(t, tc.reason, reason, "the reason is the same whoever's refusal it is")
 			requireRouterSentence(t, err, tc.sentence)

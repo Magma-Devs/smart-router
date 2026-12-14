@@ -45,6 +45,37 @@ func TestBackupCountForRequest(t *testing.T) {
 	require.Len(t, picked, csm.BackupCountForRequest("", nil, "", ctx), "the guard counts exactly what the selector picks")
 }
 
+// TestCrossValidationCountsForRequest pins the one read the request-time capacity guard makes (MAG-6223):
+// the same primaries by group and backups the three separate counts give, for the base collection and
+// for an addon only some providers serve.
+func TestCrossValidationCountsForRequest(t *testing.T) {
+	csm := createConsumerSessionManagerWithMetrics(nil)
+	primaries := createNamedPairingList("primary-a", "primary-b", "primary-c")
+	primaries[0].GroupLabel, primaries[1].GroupLabel = "east", "east"
+	primaries[2].Endpoints[0].Addons = map[string]struct{}{"archive": {}}
+	backups := createNamedPairingList("backup-a", "backup-b")
+	backups[0].Endpoints[0].Addons = map[string]struct{}{"archive": {}}
+	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, primaries, backups))
+	ctx := context.Background()
+
+	for _, addon := range []string{"", "archive"} {
+		byGroup, backupCount := csm.CrossValidationCountsForRequest(addon, nil, "", ctx)
+		require.Equal(t, csm.GroupCountsForRequest(addon, nil, "", ctx), byGroup, "addon %q", addon)
+		require.Equal(t, csm.BackupCountForRequest(addon, nil, "", ctx), backupCount, "addon %q", addon)
+		providers, groups := csm.ProviderAndGroupCountsForRequest(addon, nil, "", ctx)
+		sum := 0
+		for _, n := range byGroup {
+			sum += n
+		}
+		require.Equal(t, providers, sum, "addon %q: the providers are the groups' sum", addon)
+		require.Equal(t, groups, len(byGroup), "addon %q: the groups are the map's keys", addon)
+	}
+	byGroup, backupCount := csm.CrossValidationCountsForRequest("", nil, "", ctx)
+	require.Equal(t, 2, byGroup["east"], "two primaries in east")
+	require.Len(t, byGroup, 2, "east and the default group")
+	require.Equal(t, 2, backupCount)
+}
+
 // TestUntriedProvidersForRequest: a read's deciding attempt is made only when a provider not yet
 // asked could take the request (a primary in rotation, or a backup the backup selector could pick),
 // and goes to the backup tier when the request has not reached it.
