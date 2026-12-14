@@ -51,7 +51,8 @@ type failedRelayReply struct {
 	// The HTTP handlers write no failure line for it, as before MAG-4478.
 	listenerAnswer bool
 	// headers are sent after the relay's own reply headers: the Router-Write-Outcome of a refused
-	// request that holds a write, which no relay result carries (jsonRPCRefusalFor).
+	// request that holds a write, which no relay result carries (jsonRPCRefusalFor). A WebSocket
+	// frame has none: its error.data carries the same.
 	headers []pairingtypes.Metadata
 }
 

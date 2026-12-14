@@ -37,7 +37,8 @@ import (
 //	a batch the chain does not take, a batch whose requests need
 //	different add-ons, a path no collection of the spec serves, a
 //	method the spec switches off, a named provider not configured,
-//	unusable cross-validation headers                              400   REQUEST_REFUSED [1]
+//	unusable cross-validation headers, a subscription method sent
+//	over HTTP or a batch that holds one                            400   REQUEST_REFUSED [1]
 //	GET without a WebSocket upgrade, HEAD, PUT, PATCH, DELETE,
 //	TRACE, CONNECT, a method the web framework does not know
 //	(JSON-RPC)                                                     405   REQUEST_REFUSED, Allow: POST
@@ -305,6 +306,11 @@ func jsonRPCFailedRelayReplyOf(relayResult *common.RelayResult, err error, guid 
 			// error under id null, as for any other body that is not JSON. The status is the same 400.
 			refusal = jsonRPCParseErrorReply
 		}
+		if errors.Is(err, ErrSubscriptionOverHTTP) && !errors.Is(err, ErrSubscriptionInBatchOverHTTP) && isBatchBody(requestBody) {
+			// A batch body gets the batch's refusal whatever the error says (MAG-5279): the error names a
+			// single subscription method, but the caller sent a batch, so the sentence is the batch's.
+			refusal.message = subscriptionInBatchSentence
+		}
 		return refusal.failedRelayReply(requestBody, guid, uri)
 	}
 	if cf := relayResult.GetClientFacing(); cf != nil && cf.UpstreamStatus != 0 {
@@ -394,9 +400,9 @@ const (
 	writeOutcomeSeeLog    = "see-log"
 )
 
-// parsedRequestWriteOutcome is the Router-Write-Outcome of a request the parser refused, and whether
-// it holds a write: not_sent for each write and "-" for each read, in the client's order,
-// comma-separated (Part I R-O), a single request's one value alone.
+// parsedRequestWriteOutcome is the Router-Write-Outcome of a request the router refused before any
+// provider was asked, and whether it holds a write: not_sent for each write and "-" for each read, in
+// the client's order, comma-separated (Part I R-O), a single request's one value alone.
 func parsedRequestWriteOutcome(err error) (outcome string, holdsWrite bool) {
 	var writesErr *RequestWritesError
 	if !errors.As(err, &writesErr) {
@@ -462,6 +468,10 @@ func jsonRPCRefusal(err error) (reply jsonRPCRouterReply, ok bool) {
 		return refused(requestNamesNoMethodMessage)
 	case errors.Is(err, ErrBatchSpansAddOns):
 		return refused("The batch holds requests that need different add-ons: send them in separate requests.")
+	case errors.Is(err, ErrSubscriptionOverHTTP):
+		// A subscription method sent over HTTP, or a batch that holds one, refused whole (MAG-5279; Part
+		// I R-C). A batch that also holds a write states not_sent for each write (RequestWritesError).
+		return refused(subscriptionRefusalSentence(err))
 	}
 	if errors.Is(err, routersession.ProvidersBlockedByCallerError) {
 		// A router-providers-block that excludes every provider is no refused request here:

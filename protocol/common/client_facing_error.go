@@ -43,7 +43,8 @@ var noAnswerFailures = map[uint32]noAnswerFailure{
 	RouterErrorProviderUnavailable.Code: {},
 	// A REST redirect the router does not follow (MAG-5254, routersession.ErrRedirectNotFollowed): a
 	// read's off the configured url's own site, a write's other than its own site's 307 or 308. The url
-	// answered, with nothing the client may have.
+	// answered, with nothing the client may have. A write gets the unclear-write reply instead: its
+	// copy may have run (MAG-6236).
 	RouterErrorNodeURLRefused.Code: {},
 }
 

@@ -133,8 +133,7 @@ type ignoredProviders struct {
 	triedByThisRequest map[string]struct{}
 	currentEpoch       uint64
 	// preferredProvider is this request's GetSessionsOptions.PreferredProvider, carried here
-	// because this is the one piece of per-request state every level of selection receives. It
-	// survives the epoch reset that clears providers: it names a choice, not a failure.
+	// because this is the one piece of per-request state every level of selection receives.
 	preferredProvider string
 	// crossValidation is this request's GetSessionsOptions.CrossValidation, carried here for the
 	// same reason as preferredProvider.

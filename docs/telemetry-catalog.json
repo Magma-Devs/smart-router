@@ -2404,6 +2404,11 @@
               "always": true
             },
             {
+              "name": "groups",
+              "type": "array",
+              "always": false
+            },
+            {
               "name": "asked",
               "type": "number",
               "always": true
@@ -3976,9 +3981,9 @@
       "code": 3302,
       "name": "CHAIN_SOLANA_MISSING_LONG_TERM",
       "category": "external",
-      "sub_category": "none",
-      "retryable": false,
-      "description": "Slot missing in long-term storage (-32009)"
+      "sub_category": "data_scope",
+      "retryable": true,
+      "description": "Slot skipped, or missing in long-term storage (-32009)"
     },
     {
       "code": 3303,

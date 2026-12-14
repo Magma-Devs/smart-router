@@ -80,7 +80,7 @@ Errors returned by the blockchain node itself (not execution/state errors).
 | 2017 | `NODE_DATA_NOT_HELD` | Endpoint does not hold the requested data — pruned or never existed (SubCategoryDataScope) | Yes | gRPC 5, gRPC 11 |
 | 2019 | `NODE_ABORTED` | Node aborted the operation. On Sui, the validators' answer to a submitted transaction: consensus rejection, expired status, an input object that does not exist yet, already finalized under other signatures, or another transient processing failure. Sui's own message calls it retriable with another submission, which is the client's call; not evidence against the endpoint, so not scored. CometBFT's `broadcast_tx_commit` answers the same kind with -32603 "timed out waiting for tx to be included in a block": the transaction passed CheckTx and may still land (MAG-5325) | No | gRPC 10; CometBFT -32603 commit timeout |
 | 2020 | `NODE_UNRECOGNIZED_ERROR` | An error the router has no row for. On GraphQL (MAG-5121): an error with no code or an unknown code inside a 200, or a 4xx status GraphQL's status table does not name (400, 409, 410, 413, 415, 422, ...). On Tron (MAG-5449): a java-tron servlet error whose exception class no Tron row names, and GetBlockServlet's `id must be legal block hash.` (§9.4). On a REST read (MAG-5254, §9.6): a bare 409, a 407, 426 or 451, a 4xx no status row names, and any reply no row reads. The router cannot tell whose mistake it is, so it asks another provider and does not blame this one; when every provider says the same, a provider's reply is served as is | Yes | GraphQL; REST read; Tron servlet error |
-| 2021 | `NODE_URL_REFUSED` | GraphQL (MAG-5121): HTTP 404, 405 or a redirect on GraphQL's one url. REST (MAG-5254, §9.6): a redirect the router does not follow: a read's off its configured site, and a write's other than its own site's 307 or 308; the attempt gets no answer, and the client's reply is the router's own 502. Says the configured url is wrong, so every request to it fails the same way: retried and blamed on the endpoint (on REST, once another provider answered the same request) | Yes | HTTP 404, 405, 3xx (GraphQL); 1xx, 3xx not followed (REST) |
+| 2021 | `NODE_URL_REFUSED` | GraphQL (MAG-5121): HTTP 404, 405 or a redirect on GraphQL's one url. REST (MAG-5254, §9.6): a redirect the router does not follow: a read's off its configured site, and a write's other than its own site's 307 or 308; the attempt gets no answer, and a read's client gets the router's own 502. A write's copy may have run (MAG-6236), and its client gets the unclear-write reply. Says the configured url is wrong, so every request to it fails the same way: retried and blamed on the endpoint (on a REST read, once another provider answered the same request) | Yes | HTTP 404, 405, 3xx (GraphQL); 1xx, 3xx not followed (REST) |
 | 2022 | `NODE_UNLISTED_SERVER_ERROR` | REST (MAG-5490): a 5xx no status row names. A provider fault: retried and blamed. May have reached the node, like a 502 or 504. A body a chain's own row reads is the node's answer instead, with that row's verdict (§9.2) | Yes | HTTP 505–511, 528, 529, 531–599 (REST) |
 | 2025 | `NODE_HTTP2_RATE_LIMITED` | JSON-RPC and REST (MAG-5487): the server asked the router to slow down at the HTTP/2 layer on a stream it had received, a stream reset with ENHANCE_YOUR_CALM or a GOAWAY with it that closed the connection while the stream was in flight (SubCategoryRateLimit). Held off and not scored, as 2005 is. May have reached the node, so a write cut off this way is unclear. A GOAWAY for a stream the server never received is 2005. Read from the transport's error only, never from a node's reply. gRPC reads the same frame as the node's status, 2005 (MAG-5865) | Yes | Go's HTTP/2 transport: `stream error: ...; ENHANCE_YOUR_CALM`, `server sent GOAWAY and closed the connection; ... ErrCode=ENHANCE_YOUR_CALM` |
 | 2023 | `NODE_SUBSCRIPTION_LIMIT` | WebSocket subscribe: the connection already holds as many subscriptions as the node allows one client, or already holds this one. The router puts many clients' subscriptions on one upstream connection, so CometBFT's default of 5 per client is routine. The node's truthful limit: neither scored nor held off | Yes | CometBFT -32603 `max_subscriptions_per_client N reached`, `already subscribed` (the whole data); `broadcast_tx_commit` refuses with the first before it sends the transaction, also under a GET URI request's 500 |
@@ -143,7 +143,7 @@ Uses a **tiered classification system** (see Section 3 for details):
 | 3207 | `CHAIN_LOG_RESPONSE_TOO_LARGE` | Log query returned too many results | No | EVM |
 | 3208 | `CHAIN_RESPONSE_TOO_LARGE` | The answer is larger than the node serves in one reply, and every node of the chain refuses it alike: CometBFT's `genesis` for a genesis over its fixed 16 MiB chunk ("use the genesis_chunked API instead"). The node's answer goes back; not the node's fault | No | CometBFT (Tendermint RPC) |
 | **Solana-Specific (3300-3319) — Tier 2** |||||
-| 3302 | `CHAIN_SOLANA_MISSING_LONG_TERM` | Slot missing in long-term storage (-32009) | No | Solana |
+| 3302 | `CHAIN_SOLANA_MISSING_LONG_TERM` | Slot skipped, or missing in long-term storage (-32009). A not-found row (C3 `not_found`, MAG-5279): asked of one more provider, then the node's reply goes back; not the node's fault | Yes | Solana |
 | 3303 | `CHAIN_SOLANA_LEDGER_JUMP` | Missing due to ledger jump/snapshot (-32007) | Yes | Solana |
 | 3304 | `CHAIN_SOLANA_BLOCKHASH_NOT_FOUND` | Blockhash not found/expired | No | Solana |
 | 3305 | `CHAIN_SOLANA_SIMULATION_FAILED` | Transaction simulation failed (-32002) | No | Solana |
@@ -458,7 +458,7 @@ All mappings live in the central registry file:
 // Tier 2: Chain-specific (checked first, overrides generic)
 var ChainErrorMappings = map[ChainFamily][]ChainErrorMapping{
     Solana: {
-        {CodeEquals(-32009), CHAIN_SOLANA_MISSING_LONG_TERM},   // non-retryable
+        {CodeEquals(-32009), CHAIN_SOLANA_MISSING_LONG_TERM},   // a not-found row: one more provider
         {CodeEquals(-32007), CHAIN_SOLANA_LEDGER_JUMP},         // retryable
         {CodeEquals(-32002), NODE_SOLANA_UNHEALTHY},             // retryable
     },
@@ -723,7 +723,7 @@ _Blocked on protocol upgrade: sdkerrors carry ABCI codes used in the gRPC wire f
 
 2. **Error code visibility**: Router error codes are **internal only** — visible in logs and metrics. They live within the router protocol layer (Smart Router: between router and endpoint; Decentralized: between consumer and provider). Users and nodes never see router codes. External responses use standard protocol codes (JSON-RPC, gRPC, HTTP).
 
-3. **Chain-specific codes**: **Tiered approach (Option A hybrid)**. Distinct router codes exist for chain-specific errors where retryability differs from the generic pattern (Solana -32009 vs -32007, Bitcoin warmup, Starknet class errors, etc.). All other errors use generic semantic codes with chain detail in log attributes.
+3. **Chain-specific codes**: **Tiered approach (Option A hybrid)**. Distinct router codes exist for chain-specific errors where retryability or failover differs from the generic pattern (Solana -32009, a not-found row asked of one more provider, vs -32007, a pruned row asked of every provider, both retryable since MAG-5279; Bitcoin warmup, Starknet class errors, etc.). All other errors use generic semantic codes with chain detail in log attributes.
 
 4. **x/ module errors**: Left as-is — governed by Cosmos SDK conventions, only relevant on-chain.
 
@@ -741,7 +741,7 @@ _Blocked on protocol upgrade: sdkerrors carry ABCI codes used in the gRPC wire f
 
 11. **A node's refusal of its own is retried on another provider (MAG-2771).** A refusal ends the request only if it is a fact about the chain. A `NODE_*` refusal is a claim the node makes about itself — the methods it serves, the routes its front end knows, the credentials it was given — so it is provider-local until a peer confirms it. `NODE_METHOD_NOT_FOUND` (2001), `NODE_UNIMPLEMENTED` (2008), `NODE_ENDPOINT_NOT_FOUND` (2009), `NODE_METHOD_NOT_ALLOWED` (2010) and `NODE_UNAUTHORIZED` (2016) are therefore `Retryable: true` with `SubCategoryNodeCapability`, alongside 2002 and 2018: the request goes to another provider, and the endpoint that refused is neither blamed nor scored. `NODE_LIMIT_EXCEEDED` (2011) is left out for now: a `-32005` is usually a cap on the request that every provider shares, and its `SubCategoryRateLimit` hold-off would spread to every provider a retry reached, so retrying it needs its own hold-off design. On the wire a method a provider's plan disables cannot be told apart from one that does not exist (MAG-2735: one provider answered `-32601` for `net_listening` while its peer served it). With two providers, being wrong in the retry direction costs one extra call on a request that was already failing; being wrong in the other is a customer-visible failure. `CHAIN_*` and `USER_*` codes are the same answer from every node and stay non-retryable. Writes are unchanged: a stateful relay is already delivered to every upstream at once, and `relaypolicy` never re-sends one (MAG-5232). Two rules keep the retry honest. A method the spec does not list (a `Default-` API: a typo, a scanner, another chain's method) is forwarded only because the spec cannot rule it out, so its refusal stays final (`relaypolicy`, `UnlistedMethodRefused`). And when a peer ends the request with a non-retryable answer, that answer is what the caller gets, not the refusal that came first (`relaycore.processNonCrossValidationResult`).
 
-12. **A Bitcoin not-found is asked of one more provider, then answered (MAG-4448).** bitcoind's -5 not-found replies, "No such mempool or blockchain transaction" and "Transaction not in mempool" (`CHAIN_TX_NOT_FOUND`), "Block not found" and "Block hash not found" (`CHAIN_BLOCK_NOT_FOUND`), follow the rulebook's not-found rule (`common.IsNotFoundAnswer`). On a single read, one more provider is asked after the first not-found. If it has the data, its answer goes to the client. If it also says not found, the request ends at once (`relaypolicy`, `NotFound`), without waiting for an attempt still out: the client gets the first not-found, inside the node's 500 for a JSON-RPC 1.0 request, and the request counts as a success. Each not-found attempt counts as an answer, and no provider takes a strike, an availability failure or an error mark: the direct dispatcher scores the attempt as data scope, then hands the relay processor the 500's body as the node's reply, as the same reply inside a 200 already is. After the first not-found, no attempt is sent while another is still out, neither a retry nor a hedge, so a third provider is not asked while the second may still answer. A provider that fails without answering is not the one more provider: the request goes on to another, within the error limit. Nor is one that stays silent for a whole attempt window, counted from its dispatch: the ticker then sends one hedge in its place, so a silent provider holds the read for at most about two windows, not the whole budget. A retry after an answer still waits for a silent provider, so a slow first provider and its hedge stay two calls. Only one such hedge is sent: if it too fails without answering while the silent provider is still out, the request waits for that one. Every other -5 and -8 reply still fails over up to the error limit, the -8 height past the tip (the behind row, rulebook Reference Q146) and Zebra's -8 "Block not found" included. Other chains' not-found replies are unchanged, and so are writes, which are stateful broadcasts.
+12. **A Bitcoin not-found is asked of one more provider, then answered (MAG-4448).** bitcoind's -5 not-found replies, "No such mempool or blockchain transaction" and "Transaction not in mempool" (`CHAIN_TX_NOT_FOUND`), "Block not found" and "Block hash not found" (`CHAIN_BLOCK_NOT_FOUND`), follow the rulebook's not-found rule (`common.IsNotFoundAnswer`). On a single read, one more provider is asked after the first not-found. If it has the data, its answer goes to the client. If it also says not found, the request ends at once (`relaypolicy`, `NotFound`), without waiting for an attempt still out: the client gets the first not-found, inside the node's 500 for a JSON-RPC 1.0 request, and the request counts as a success. Each not-found attempt counts as an answer, and no provider takes a strike, an availability failure or an error mark: the direct dispatcher scores the attempt as data scope, then hands the relay processor the 500's body as the node's reply, as the same reply inside a 200 already is. After the first not-found, no attempt is sent while another is still out, neither a retry nor a hedge, so a third provider is not asked while the second may still answer. A provider that fails without answering is not the one more provider: the request goes on to another, within the error limit. Nor is one that stays silent for a whole attempt window, counted from its dispatch: the ticker then sends one hedge in its place, so a silent provider holds the read for at most about two windows, not the whole budget. A retry after an answer still waits for a silent provider, so a slow first provider and its hedge stay two calls. Only one such hedge is sent: if it too fails without answering while the silent provider is still out, the request waits for that one. Since MAG-5279 the rule covers every not-found row too (`common.IsNotFoundRow`): a verdict that declares class C3 with reason `not_found`, in the registry or in a chain's spec row. Solana's -32009 is one. Such a row is read inside a 2xx or a 4xx, and inside a JSON-RPC 5xx whose body carries its JSON-RPC error, as bitcoind's 500 to a JSON-RPC 1.0 request does: a well-formed error is read by its code whatever the status (rulebook Part I §1). The rule counts these rows on every interface. Every other -5 and -8 reply still fails over up to the error limit: the -8 height past the tip (the behind row, rulebook Reference Q146), Zebra's -8 "Block not found", the -5 "use -txindex" (`NODE_DATA_NOT_HELD`), and bitcoind's other -5 (`CHAIN_BITCOIN_INVALID_ADDRESS_OR_KEY`, an RPC_INVALID_ADDRESS_OR_KEY that no narrower Bitcoin row reads, C3 `pruned`: a node with no transaction index, or one that has not reached the height, while another may answer; whether it should be a not-found row is an open product question) included. So do the router's own `CHAIN_BLOCK_NOT_FOUND`, `CHAIN_TX_NOT_FOUND`, `CHAIN_RECEIPT_NOT_FOUND` and `NODE_DATA_NOT_HELD` on other chains, and a C3 of any other reason, because their rows also read a node that is behind or pruned. NEAR's `UNKNOWN_BLOCK` and `UNKNOWN_CHUNK` (C3 pruned: not produced yet, or garbage-collected on this node) and Starknet's codes 24 and 29 (C3 behind: not seen yet by this node) are such rows, not not-found rows (R&D ruling 12-09). Writes are unchanged: they are stateful broadcasts.
 
 13. **A JSON-RPC null for a block named by its number is asked of one more provider, then answered (MAG-5933).** A single read that names a block by its number and is answered `"result": null` in a 2xx follows the same not-found rule as item 12. A load-balanced vendor whose nodes are not all at the head answers `eth_getBlockByNumber` and `eth_getBlockReceipts` with null for a block the chain has, and the router's own tip cannot tell that miss from the truth: a caller that reads the head from the provider furthest ahead names a block one or two past the router's tip, and the router has no fresh tip while its polls are stale. So every height is asked of one more provider. The direct dispatcher files the reply as `NODE_DATA_NOT_HELD` (data scope: no strike, no availability failure, no latency reward) and flags it a not-found answer (`RelayResult.IsNotFoundAnswer`). If the one more provider holds the block, its answer goes to the client. If it also answers null, the client gets the null as the answer, with no node-error header, and it is never cached. A null that is the truth, such as a block not produced yet, costs one extra call. Under cross-validation the null is an answer from the start and counts toward the quorum. A tag (`latest`, `safe`, `finalized`), a write, a batch and a subscription are served as before.
 
@@ -751,7 +751,7 @@ _Blocked on protocol upgrade: sdkerrors carry ABCI codes used in the gRPC wire f
 |---|---|---|---|
 | **EVM** (ETH, Arbitrum, Optimism, Base, Polygon, Avalanche, Blast, Sonic) | No — all use standard -32000 range | No (message-based differentiation only) | L2 sequencer errors differ by message, not code |
 | **Polygon zkEVM** | Partial — `out of counters` is unique | Yes (1 code) | Prover constraint, non-retryable, no equivalent elsewhere |
-| **Solana** | Yes — codes -32001 to -32011 | Yes (4 codes in Layer C, 1 in Layer B) | -32009 vs -32007 have different retryability |
+| **Solana** | Yes — codes -32001 to -32011 | Yes (4 codes in Layer C, 1 in Layer B) | -32009 (a not-found row: one more provider) and -32007 (pruned: every provider) fail over differently; both are retryable since MAG-5279 |
 | **Bitcoin/UTXO** | Yes — codes -1 to -111 | Yes (5 codes) | Warmup, initial download, verify errors, UTXO-specific |
 | **Starknet** | Yes — 25+ codes (1-63) | Yes (4 codes) | Class system entirely unique, compilation errors |
 | **NEAR** | Yes — hierarchical error types | Yes (2 codes in Layer C, 1 in Layer B) | Shard/chunk unavailability retryable on diff provider |
@@ -798,10 +798,24 @@ Retried = the registry marks it retryable, so the relay policy has no stop reaso
 retry budget is spent (`relaycore.RelayRetryLimit`, default 3 ⇒ up to 4 upstream calls). At fault
 = `RouterError.EndpointAtFault`, which drives `MarkUnhealthy` and the endpoint's consecutive-refusal
 counter (`--bench-after`, default 50, reset only by a 2xx) — and, through
-`shouldFailSessionForResult`, the availability signal. One exception, GraphQL reads (MAG-5417): a
-read's fault read from a GraphQL errors list counts toward `--bench-after` only once another
-provider answers the same request, and not at all when none does (`readFaultHolder`); it is still
-retried and still lowers the provider's score.
+`shouldFailSessionForResult`, the availability signal. One exception, reads whose fault the node
+wrote as its own error document (MAG-5417 for GraphQL, then the other interfaces): a GraphQL errors
+list, a JSON-RPC or Tendermint RPC error object (alone or in a batch, inside a 2xx or under a 5xx
+the registry does not read as a gateway's), or a REST JSON body. Such a fault counts toward
+`--bench-after` only once another provider answers the same request, and not at all when none does
+(`readFaultHolder`); it is still retried and still lowers the provider's score. A batch is asked of
+another provider only when `--disable-batch-request-retry` is false. Counted at once, as before: a
+write, the router's own health check, a gRPC fault (an `INTERNAL` is reconciled per request by
+provider name instead, below), and a fault read from anything else (a page, a text body, a 502 or a
+504, a transport failure). Two more REST faults are held the same way (§9.6, MAG-5254): a read's 2xx
+that is not the node's answer, and a redirect the REST sender did not follow. A read whose failures
+are all held faults, those two included, makes one attempt past the retry budget, its deciding
+attempt, when a provider it has not asked could take it and none of its attempts is still out: to the
+backup tier when it has asked primaries only (`relaypolicy`, `DecisionReasonDecidingAttempt`). Its
+answer counts the held faults. The client waits one attempt window for it; it then runs on after the
+read to its own budget, at most one at a provider at a time. A broadcast the spec does not list (a
+POST to Cosmos SDK's broadcast path), relayed and retried as a read, is no read here
+(`RestMessage.IsRead`): it sends a transaction, and makes no deciding attempt.
 
 **Order is the contract.** Rows run specific-to-general: what the node *said*, then what status it
 used. A status code is the fallback, never the specialisation. The reverse order silently
@@ -1032,7 +1046,8 @@ reading was the wrong one.
   others also answers it for a new block's hash. TON's `{"ok":false}` is not read. TON's
   `/sendBoc` refuses with a 500, which this section already reads.
 - An **empty 2xx** to a write is still served as the answer and still ends a broadcast, as is a
-  plain-text or binary 2xx. §9.5 explains why only HTML is read.
+  plain-text or binary 2xx, unless the write's chain declares `plain_text` and the list does not
+  name the write (§9.5, MAG-6260). §9.5 explains why only HTML is read on every chain.
 - A 5xx whose body is the JSON literal `null` passes `json.Valid` and reaches the client as the
   node's reply (MAG-4060).
 - Cross-validation counts only successes toward a quorum, so on a REST interface under a CV
@@ -1055,10 +1070,10 @@ The REST parser sets `RestMessage.IsWrite` from the spec, so the one check that 
 results manager and cross-validation all call gives the same verdict. The sender flags the reply
 as a node error as well, so the health gate never counts it as proof the endpoint served. The
 registry reads it as retryable and not the endpoint's fault, so the provider is not scored. When
-every provider answers the same, a provider's reply goes back unchanged, with
-`router-identified-node-error: true`.
+every provider answers the same, no copy served the write, and the client gets the router's
+`OUTCOME_UNKNOWN` reply, HTTP 500 with `Router-Write-Outcome: unknown` (MAG-5256).
 
-**An empty 2xx is not read, on purpose.** A gateway can send one, but it is also the normal
+**An empty 2xx is not read on every chain, on purpose.** A gateway can send one, but it is also the normal
 success of real writes:
 
 | Chain, endpoint | Success reply |
@@ -1070,9 +1085,10 @@ As a node error, an empty 2xx would make those writes wait for every sibling, an
 that hangs or fails it turns an accepted write into an "unclear" reply at the end of the write
 budget: 500 "unclear" at 60 s instead of 200 at 0.01 s. Telling a
 gateway's empty 200 from a node's needs the spec to say which write endpoints always answer
-with a body; that is a separate change.
+with a body, and `plain_text` says it (below).
 
-Every other 2xx body also stays a success, because real chains answer a write with it:
+On a chain that declares nothing, every other 2xx body also stays a success, because real chains
+answer a write with it:
 
 | Chain, endpoint | Success reply |
 |---|---|
@@ -1083,6 +1099,18 @@ Every other 2xx body also stays a success, because real chains answer a write wi
 
 The response headers (`Content-Type: text/html`, Cloudflare's `cf-mitigated`) are not read: the
 shared check receives only the body and the status.
+
+**A chain that declares `plain_text` reads its writes' 2xx as JSON only** (MAG-6260, decision 2
+of MAG-5256; Avi, 2026-12-06), through the opt-in its reads follow (§9.6): on a write the list
+does not name, a 2xx that is not valid JSON, an empty or plain-text body included, is not the
+node's answer (`RestMessage.IsNotTheNodesWriteAnswer`). Any valid JSON value is an answer, a bare
+string included, and a 204 or 205, empty by protocol, stays a success. The sender and the results
+manager read such a reply as they read an HTML page above: a node error, retryable and not the
+endpoint's fault, so it does not end the broadcast. When no copy served the write, the write's
+outcome reads such a copy as one that may have run, and the client gets the router's
+`OUTCOME_UNKNOWN` reply, HTTP 500 with `Router-Write-Outcome: unknown`. A chain whose writes answer
+with no body or with text (Beacon's block publish, Esplora's txid) names those writes in the list,
+as `"POST /eth/v2/beacon/blocks"`, and keeps them as successes.
 
 A read's 2xx is read by §9.6: an HTML page is its answer unless its chain declared `plain_text`.
 
@@ -1095,8 +1123,8 @@ results manager alike. A read is a request that is neither a write (stateful) no
 (`RestMessage.IsRead`; an unlisted `POST /cosmos/tx/v1beta1/txs` is a broadcast), and the sender, the
 results manager and the prefix (`ReplyContext.RESTRead`) share that one notion. A write and a
 broadcast keep the rows' verdict: what their reply proves about the transaction is the write
-outcome's to read. Only a redirect is read alike on both: one the request did not follow is no
-answer (below). GraphQL reads its own rows (MAG-5121) and is unchanged.
+outcome's to read. Only a redirect is filed alike on both: one the request did not follow is
+`NODE_URL_REFUSED` (below), which is no answer on a read and a copy that may have run on a write. GraphQL reads its own rows (MAG-5121) and is unchanged.
 
 | A read's reply | Verdict | Retried | At fault |
 | --- | --- | --- | --- |
@@ -1108,7 +1136,8 @@ answer (below). GraphQL reads its own rows (MAG-5121) and is unchanged.
 
 **The JSON-only rule is a chain's opt-in.** A chain whose spec's errors section declares `plain_text`,
 an empty list included, reads its REST reads' 2xx answers as JSON only, except on the methods the list
-names; any valid JSON value is an answer, a bare string included (R-D6). A chain that declares nothing
+names; any valid JSON value is an answer, a bare string included (R-D6). Its writes' 2xx follow the
+same list (§9.5, MAG-6260). A chain that declares nothing
 keeps every 2xx body as the answer, an HTML page included: some chains serve stored documents, HTML
 among them (Arweave's transaction data), and only the chain's list can say which reads those are.
 The opt-in does not wait on the spec rows' stage, whose go/no-go reads node errors only and cannot see
@@ -1119,8 +1148,8 @@ chain is opted in too, whatever its `inherit` says (PRD §2.1, revision 15), and
 methods. The validator refuses an entry that
 is not `"VERB name"` (the verb, one space, then the api's name as the spec writes it, spaces
 included) or that names no REST api the chain or an import declares
-(`specvalidate.plainTextAPIs`): the list matches a read's method exactly, so a typo would leave the
-read it meant JSON-only.
+(`specvalidate.plainTextAPIs`): the list matches a read's or a write's method exactly, so a typo
+would leave the read or the write it meant JSON-only.
 
 **Redirects: a read follows its own site's, a write its own site's 307 or 308** (Avi, 2026-12-06 and
 2026-12-08). A REST read follows a redirect to the configured url's own host or a subdomain of it
@@ -1135,28 +1164,35 @@ hop as to the first request. A redirect anywhere else is not followed: the url's
 with it. A write or a broadcast follows its own site's 307 or 308 only, whatever its method
 (`RedirectsSameSiteResend`, from `RestMessage.IsRead` through `routersession.RESTRedirects`; Avi,
 2026-12-08): Go sends that hop again with the same method and body, and the server that answered it
-did not take the request, so the transaction is delivered once. A 301, 302 or 303 would turn the
+says it did not take the request, so the transaction is delivered once. A 301, 302 or 303 would turn the
 write into a GET without its body, and a redirect off the url's own site would send the signed
 transaction somewhere the operator did not configure: neither is followed. A redirect the request did
-not follow ends the attempt with no answer (`routersession.ErrRedirectNotFollowed`, `NODE_URL_REFUSED`), on a write as
-on a read, so the write's outcome can read it; it is the upstream's answer, not a router protocol
-error (`isProtocolFailure`). The checks (boot verification, the spec re-verifier, `smart-router
+not follow ends the attempt with no answer to serve (`routersession.ErrRedirectNotFollowed`, `NODE_URL_REFUSED`).
+On a write the copy may have run, whatever the redirect's status (MAG-6236; Avi, 2026-12-08,
+ticket 5256: a 301-303 hop on a write stays "may have run"): the write reached the url, and a
+redirect does not prove the node behind it did not run the transaction first, so
+`unclearWriteOutcomeFor` reads the copy as "may have run" and the client gets the router's
+unclear-write reply. Beside another copy's answer under a 2xx that the transaction is already in a
+mempool (Cosmos's code 19), the redirect does not make the write unknown by itself, as a 503 does
+not (`mainsHandling`): that answer goes back as it came. A broadcast that is not a write is not
+stateful and keeps the 502. It is the
+upstream's answer, not a router protocol error (`isProtocolFailure`). The checks (boot verification, the spec re-verifier, `smart-router
 health`, `smart-router test`) send through chainlib's REST proxy with the same policy, so a url that
 redirects off-site fails its checks as it fails its relays.
 
 **A read fault's endpoint strike counts only once another provider answered the same request.** A
-2xx that is not the node's answer and a redirect not followed are held in the request's
+read's 2xx that is not the node's answer and a read's redirect not followed are held in the request's
 `readFaultHolder`, as a GraphQL read's errors-document fault is (MAG-5417): the endpoint strike
 (`--bench-after`) counts only once another provider answered the same request, and not at all when
 none did. The provider's score is not held: `shouldFailSessionForResult` scores an unfollowed
 redirect (an error) and a non-JSON 2xx (a retryable node error no carve-out excuses) at once. The
-read is still retried.
+read is still retried. A write's or a broadcast's redirect not followed is not held: its strike
+counts at once.
 
-**What the client gets when no provider's redirect was followed** is the router's own 502,
-`NO_PROVIDER_ANSWER`, with its one sentence for no answer: `No provider answered this request.` The
-redirect is named only in the router's log line, under the reply's guid (MAG-5247 deleted the older
-sentence, `no answer from upstream: the url answered with a redirect, which the router does not
-follow`). Nothing of the redirect reaches the client: no `Location`, no body. The REST endpoint
+**What the client gets when no provider's redirect was followed** on a read, and on a broadcast that is not a write, is the router's own 502, in Part I's
+envelope with the sentence for no answer (MAG-5255): `NO_PROVIDER_ANSWER`, `No provider answered this
+request.` The redirect is named only in the router's log line, under the reply's guid. Nothing of the
+redirect reaches the client: no `Location`, no body. The REST endpoint
 poller follows the same rule as a read and fails its poll on a redirect it did not follow, so a url's
 polls and relays agree.
 

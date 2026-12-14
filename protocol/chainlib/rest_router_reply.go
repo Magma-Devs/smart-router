@@ -179,6 +179,9 @@ func restRefusal(err error) (reply restRouterReply, ok bool) {
 		return refused("This API is disabled on this router.")
 	case errors.Is(err, ErrRESTRequestPathUnreadable):
 		return refused("The request path cannot be read.")
+	case errors.Is(err, ErrInvalidCrossValidationGroups):
+		// Read before the next case, which it is as well: the caller's numbers may be right.
+		return refused("The router-cross-validation-groups header cannot be used: name at least one provider group, and send it with router-cross-validation-max-participants and router-cross-validation-agreement-threshold.")
 	case errors.Is(err, ErrInvalidCrossValidationHeaders):
 		return refused("The cross-validation headers cannot be used: send router-cross-validation-max-participants and router-cross-validation-agreement-threshold together, as positive integers, the threshold no greater than the participants.")
 	case errors.Is(err, routersession.ProvidersBlockedByCallerError):

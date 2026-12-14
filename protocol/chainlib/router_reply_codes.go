@@ -20,10 +20,11 @@ import (
 // meaning and a new router error takes the next free code.
 //
 // On JSON-RPC and Tendermint RPC every reply the router writes itself carries one, in error.code and
-// error.data.router_error (MAG-5247, jsonRPCFailedRelayReply): its refusals, a request no provider
-// answered or could serve, and a write that no provider served (OUTCOME_UNKNOWN, and the not-sent
-// replies, ConvertToJsonRpcRouterError). A body that is not JSON keeps JSON-RPC's own -32700, with
-// REQUEST_REFUSED in error.data.router_error (Part I R-C: "The parse error stays -32700").
+// error.data.router_error (MAG-5247, jsonRPCFailedRelayReply): its refusals (a subscription method
+// sent over HTTP and a batch that holds one among them, ErrSubscriptionOverHTTP, MAG-5279), a request
+// no provider answered or could serve, and a write that no provider served (OUTCOME_UNKNOWN, and the
+// not-sent replies, ConvertToJsonRpcRouterError). A body that is not JSON keeps JSON-RPC's own -32700,
+// with REQUEST_REFUSED in error.data.router_error (Part I R-C: "The parse error stays -32700").
 // CLIENT_RATE_LIMITED is reserved.
 //
 // On REST every reply the router writes itself carries one, by name, in error.code and
@@ -44,9 +45,10 @@ type RouterReplyCode struct {
 var (
 	// RouterReplyRequestRefused: the router refused the request itself, before any provider is asked:
 	// a body that holds no request, an empty batch, a request with no method, a batch over the size
-	// limit or one the chain cannot take, a disabled method, an unknown named provider (MAG-5247), and
-	// a batch that holds a write and a request that needs an add-on no write in it needs (MAG-5953).
-	// On gRPC it names every refusal the listener makes itself (MAG-5131).
+	// limit or one the chain cannot take, a disabled method, an unknown named provider (MAG-5247), a
+	// subscription method sent over HTTP or a batch that holds one (MAG-5279), and a batch that holds a
+	// write and a request that needs an add-on no write in it needs (MAG-5953). On gRPC it names every
+	// refusal the listener makes itself (MAG-5131).
 	RouterReplyRequestRefused = RouterReplyCode{Name: "REQUEST_REFUSED", Code: -32090}
 	// RouterReplyProviderUnavailable: the provider the request named cannot be asked.
 	RouterReplyProviderUnavailable = RouterReplyCode{Name: "PROVIDER_UNAVAILABLE", Code: -32091}
