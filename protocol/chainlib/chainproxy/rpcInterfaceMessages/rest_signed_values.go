@@ -1,7 +1,7 @@
 package rpcInterfaceMessages
 
 import (
-	"cmp"
+	"iter"
 	"math"
 	"math/bits"
 	"math/rand/v2"
@@ -10,100 +10,408 @@ import (
 )
 
 // redactValues replaces every stretch of text that one of values covers with [REDACTED:<n>], n the
-// number of bytes taken out, in one pass over text. Where two places that hold a value overlap, the
-// whole stretch they cover goes, under one marker; two that only touch keep a marker each. A text no
-// value is in is returned as is. values is left as it is.
+// number of bytes taken out. Where two places that hold a value overlap, the whole stretch they cover
+// goes, under one marker; two that only touch keep a marker each. A text no value is in is returned
+// as is. values is left as it is.
 //
-// Searching for each value in turn costs the number of values times the length of the text: seconds
-// for a write of 16,000 values whose node echoes it, and a write can be 4 MiB (MAG-6270). Here a value
-// longer than the text cannot be in it, and a value longer than half the text covers one stretch,
-// from where it first occurs to the end of where it last does (longValueStretch): one pass over the
-// text, which is shorter than twice the value, and no memory, so the passes of all such values
-// together read less than twice their total length. The rest, each at most half the text, are found
-// together by one automaton (valuesAutomaton), which takes 13 bytes for each of their bytes. So a
-// line that holds a write's one long value, such as the write itself or a node's echo of it, builds
-// no automaton, and a short line, such as a node's error message, builds one of the short values
-// alone.
+// Searching the whole text for each value in turn costs the number of values times the length of the
+// text: seconds for a write of 16,000 values whose node echoes it, and a write can be 4 MiB
+// (MAG-6270). Here:
+//
+//   - A value longer than the text cannot be in it, and a value the same as the one before it, as an
+//     opaque body's repeated piece is, is looked for once.
+//   - A value longer than half the text covers one stretch, from where it first occurs to the end of
+//     where it last does (longValueStretch): one pass over the text, which is shorter than twice the
+//     value, and no memory. Every two such stretches overlap, each being longer than half the text,
+//     so together they are one: the long stretch.
+//   - A shorter value matters only where one of its places reaches outside the long stretch, so the
+//     shorter values are looked for only in the text outside it and the longest one's length into it
+//     (valueSearchParts), all of the text when there is no long stretch. Either they are built into an
+//     automaton that reads those parts once (valuesAutomaton), or those parts into an index that
+//     reads each value until the parts do not hold what it has read (textIndex): whichever keeps
+//     less, automatonNodeBytes for each byte of the values or textIndexBytes for the parts.
+//
+// So the time is linear in the text and the values, and the memory besides the line written is linear
+// in the smaller of the values and the text the long stretch leaves. A line that holds a write, or a
+// node's echo of it, with some text around it, indexes that text and builds no automaton of the
+// write's values, however many there are.
 func redactValues(text string, values []string) string {
-	if text == "" {
+	return redactValuesBy(text, values, searchCheapest)
+}
+
+// valuesSearch is how redactValuesBy looks for the values at most half the text long: the cheaper
+// way, as redactValues does, or, for the tests, always one way.
+type valuesSearch int
+
+const (
+	searchCheapest valuesSearch = iota
+	searchByTextIndex
+	searchByAutomaton
+)
+
+// automatonNodeBytes is what valuesAutomaton takes for each byte of its values at most: one node, of a
+// label byte and three int32s (firstChild, fail, longest).
+const automatonNodeBytes = 1 + 3*4
+
+// textIndexBytes is at most what textIndexSpans keeps to search t bytes of text: the textIndex's states,
+// at most two a byte, of three int32s (length, link, firstEdge) and two more for the search (longest,
+// and passDownLinks' order); its edges, at most three a byte, of a byte and two int32s; and for each
+// byte three int32s (prefix, reach, and passDownLinks' count of the states of each length). The byte
+// more covers the first state.
+func textIndexBytes(t int) int64 {
+	const perByte = 2*(3+2)*4 + 3*(1+2*4) + 3*4
+	return perByte * int64(t+1)
+}
+
+// maxTextIndexLength is the longest text a textIndex numbers with int32s: three edges a byte.
+const maxTextIndexLength = math.MaxInt32/3 - 1
+
+// redactValuesBy is redactValues, the values at most half the text long looked for as search says.
+func redactValuesBy(text string, values []string, search valuesSearch) string {
+	n := len(text)
+	if n == 0 {
 		return text
 	}
-	// The short values, each once where it repeats the one before it, as an opaque body's pieces do.
-	shortCount, previous := 0, ""
-	for _, value := range values {
-		if value != "" && 2*len(value) <= len(text) && value != previous {
-			shortCount, previous = shortCount+1, value
+	long := valuesSpan{start: n, end: n} // the long stretch; empty when no long value is in text
+	shortCount, shortBytes, longestShort := 0, 0, 0
+	for value := range fittingValues(values, n) {
+		if 2*len(value) <= n {
+			shortCount, shortBytes, longestShort = shortCount+1, shortBytes+len(value), max(longestShort, len(value))
+			continue
 		}
-	}
-	short := make([]string, 0, shortCount)
-	var long []valuesSpan
-	previous = ""
-	for _, value := range values {
-		switch {
-		case value == "" || len(value) > len(text):
-		case 2*len(value) > len(text):
-			if stretch, ok := longValueStretch(text, value); ok {
-				long = append(long, stretch)
+		if stretch, ok := longValueStretch(text, value); ok {
+			if long.start == long.end {
+				long = stretch
+			} else {
+				long = valuesSpan{start: min(long.start, stretch.start), end: max(long.end, stretch.end)}
 			}
-		case value != previous:
-			short, previous = append(short, value), value
 		}
 	}
-	var automaton *valuesAutomaton
-	if len(short) > 0 {
-		var ok bool
-		if automaton, ok = newValuesAutomaton(short); !ok {
-			// More bytes of values than a node number can count: none of them may reach the line.
-			return OpaqueBodyForLog(len(text))
+	redacted := stretchWriter{text: text}
+	outside := n - (long.end - long.start)
+	if shortCount == 0 || outside == 0 {
+		if long.start < long.end {
+			redacted.add(long)
 		}
-	}
-	if automaton == nil && len(long) == 0 {
-		return text
+		return redacted.result()
 	}
 
-	// The automaton's stretches come in order and apart; the long values' are merged in by where
-	// each starts, and a stretch that overlaps the one before joins it.
-	slices.SortFunc(long, func(a, b valuesSpan) int { return cmp.Compare(a.start, b.start) })
-	var redacted strings.Builder
-	kept := 0
-	write := func(span valuesSpan) {
-		if kept == 0 {
-			redacted.Grow(len(text))
-		}
-		redacted.WriteString(text[kept:span.start])
-		redacted.WriteString(OpaqueBodyForLog(span.end - span.start))
-		kept = span.end
+	// The parts of the text a place of the longest shorter value can be in and still reach outside the
+	// long stretch hold every place of every shorter value that does.
+	parts, count := valueSearchParts(n, long, longestShort)
+	searched := 0
+	for _, part := range parts[:count] {
+		searched += part.end - part.start
 	}
-	current, open := valuesSpan{}, false
-	add := func(span valuesSpan) {
-		switch {
-		case !open:
-			current, open = span, true
-		case span.start < current.end:
-			current.end = max(current.end, span.end)
-		default:
-			write(current)
-			current = span
+	if search == searchCheapest {
+		// Either way takes time linear in the parts and the values; the cheaper keeps less.
+		search = searchByAutomaton
+		if searched <= maxTextIndexLength && textIndexBytes(searched) <= automatonNodeBytes*int64(shortBytes) {
+			search = searchByTextIndex
 		}
 	}
-	if automaton != nil {
-		automaton.spans(text, func(span valuesSpan) {
-			for len(long) > 0 && long[0].start <= span.start {
-				add(long[0])
-				long = long[1:]
+
+	// Both ways find the stretches in the order they start; the long stretch goes in by where it does.
+	longPending := long.start < long.end
+	emit := func(span valuesSpan) {
+		if longPending && long.start <= span.start {
+			redacted.add(long)
+			longPending = false
+		}
+		redacted.add(span)
+	}
+	if search == searchByTextIndex {
+		textIndexSpans(text, parts[:count], values, emit)
+	} else {
+		short := make([]string, 0, shortCount)
+		for value := range fittingValues(values, n) {
+			if 2*len(value) <= n {
+				short = append(short, value)
 			}
-			add(span)
-		})
+		}
+		automaton, ok := newValuesAutomaton(short)
+		if !ok {
+			// More bytes of values than a node number can count: none of them may reach the line.
+			return OpaqueBodyForLog(n)
+		}
+		for _, part := range parts[:count] {
+			automaton.spans(text[part.start:part.end], func(span valuesSpan) {
+				emit(valuesSpan{start: part.start + span.start, end: part.start + span.end})
+			})
+		}
 	}
-	for _, span := range long {
-		add(span)
+	if longPending {
+		redacted.add(long)
 	}
-	if !open {
-		return text
+	return redacted.result()
+}
+
+// textIndexSpans calls emit with every place one of values at most half of text long occurs in
+// parts of text, one or two of them, in the order they start, by the textIndex of the parts.
+//
+// The index is of the parts one after the other, so a value read through it can be one that only
+// reads across where they join, a place text does not hold. Such a place lies inside the long
+// stretch, which redactValuesBy writes over anyway: each part reaches the longest value's length
+// less one into the long stretch where they join, and the place is no longer than that value, so
+// it starts and ends inside the long stretch.
+func textIndexSpans(text string, parts []valuesSpan, values []string, emit func(valuesSpan)) {
+	n := len(text)
+	first, second := text[parts[0].start:parts[0].end], ""
+	if len(parts) == 2 {
+		second = text[parts[1].start:parts[1].end]
 	}
-	write(current)
-	redacted.WriteString(text[kept:])
-	return redacted.String()
+	index := newTextIndex(first, second)
+	// longest[s] is first the longest value whose reading ends at state s; then, once passed down the
+	// links, the longest value that ends wherever s's strings do.
+	longest := make([]int32, len(index.length))
+	for value := range fittingValues(values, n) {
+		if 2*len(value) <= n {
+			if s, ok := index.read(value); ok {
+				longest[s] = max(longest[s], int32(len(value)))
+			}
+		}
+	}
+	index.passDownLinks(longest)
+	// Every place that ends at a byte lies in the longest that does. reach[i] is one past the end of the
+	// furthest place that starts at the i-th byte of the parts, 0 for none: the ends come in order, so
+	// the last written is the furthest.
+	reach := make([]int32, len(index.prefix))
+	for end, s := range index.prefix {
+		if length := longest[s]; length > 0 {
+			reach[end+1-int(length)] = int32(end + 1)
+		}
+	}
+	at := func(i int) int { // where in text the i-th byte of the parts is
+		if i < len(first) {
+			return parts[0].start + i
+		}
+		return parts[1].start + i - len(first)
+	}
+	for start, end := range reach {
+		if end > 0 {
+			emit(valuesSpan{start: at(start), end: at(int(end)-1) + 1})
+		}
+	}
+}
+
+// fittingValues is each of values that a text of n bytes can hold, in order, a value the same as the
+// one before it once.
+func fittingValues(values []string, n int) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		previous := ""
+		for _, value := range values {
+			if value == "" || len(value) > n || value == previous {
+				continue
+			}
+			previous = value
+			if !yield(value) {
+				return
+			}
+		}
+	}
+}
+
+// valueSearchParts is where in a text of n bytes a place of a value length bytes long can be and
+// still reach outside long, the long stretch: each part of the text outside it, with the length-1
+// bytes of it beside that part, where a place can start inside it and end outside. Two parts that
+// meet are one. With no long stretch, it is all of the text. A place that crosses the end of a part
+// it does not end lies inside the long stretch, as long is longer than half the text and the value at
+// most half.
+func valueSearchParts(n int, long valuesSpan, length int) (parts [2]valuesSpan, count int) {
+	if long.start == long.end {
+		return [2]valuesSpan{{start: 0, end: n}}, 1
+	}
+	if long.start > 0 {
+		parts[0], count = valuesSpan{start: 0, end: min(n, long.start+length-1)}, 1
+	}
+	if long.end < n {
+		right := valuesSpan{start: max(0, long.end-length+1), end: n}
+		if count == 1 && parts[0].end >= right.start {
+			parts[0].end = n
+		} else {
+			parts[count], count = right, count+1
+		}
+	}
+	return parts, count
+}
+
+// textIndex is the suffix automaton of a text (Blumer et al., 1985): a state for each set of the
+// text's substrings that end at the same places in it, and an edge for each byte that carries one
+// state's strings on to another's. Reading a string from the first state, an edge a byte, gets
+// through if and only if the text holds the string, and ends at the state that has it. A state's
+// link leads to the state of the longest suffix of its strings that ends at more places, which is
+// shorter, so the links from the state of the text's first i+1 bytes pass through the state of every
+// string that ends at its byte i, and only those.
+//
+// A text of t bytes has at most 2t states and 3t edges; the index is built in one pass over it. A
+// state's edges are a list, so an index of a short text, such as the little a line holds besides a
+// write, takes little, however many values are read through it.
+type textIndex struct {
+	length    []int32 // the length of each state's longest string
+	link      []int32 // each state's link; -1 for the first state, the empty string's
+	firstEdge []int32 // the first of each state's edges, -1 for none
+	edgeByte  []byte
+	edgeTo    []int32
+	edgeNext  []int32 // the next edge of the same state, -1 for none
+	prefix    []int32 // prefix[i] is the state of the text's first i+1 bytes
+}
+
+// newTextIndex is the textIndex of first followed by second.
+func newTextIndex(first, second string) *textIndex {
+	t := len(first) + len(second)
+	x := &textIndex{
+		length:    make([]int32, 0, 2*t+1),
+		link:      make([]int32, 0, 2*t+1),
+		firstEdge: make([]int32, 0, 2*t+1),
+		edgeByte:  make([]byte, 0, 3*t),
+		edgeTo:    make([]int32, 0, 3*t),
+		edgeNext:  make([]int32, 0, 3*t),
+		prefix:    make([]int32, 0, t),
+	}
+	whole := x.addState(0, -1)
+	for _, part := range [2]string{first, second} {
+		for i := 0; i < len(part); i++ {
+			whole = x.extend(whole, part[i])
+			x.prefix = append(x.prefix, whole)
+		}
+	}
+	return x
+}
+
+// extend adds byte b to the end of the text so far, whose state is whole, and returns the state of
+// the text with b.
+func (x *textIndex) extend(whole int32, b byte) int32 {
+	next := x.addState(x.length[whole]+1, 0)
+	// Each suffix of the text so far that b has not followed yet now does, into the new text's state.
+	p := whole
+	for p >= 0 && x.edge(p, b) < 0 {
+		x.addEdge(p, b, next)
+		p = x.link[p]
+	}
+	if p < 0 {
+		return next // no suffix of the new text but the empty one occurred before: linked to the first state
+	}
+	q := x.edgeTo[x.edge(p, b)]
+	if x.length[q] == x.length[p]+1 {
+		x.link[next] = q
+		return next
+	}
+	// The strings of q up to p's longest followed by b now end at the new last byte too, and q's longer
+	// ones do not: they move to a state of their own, with q's edges, between q and its link.
+	split := x.addState(x.length[p]+1, x.link[q])
+	for e := x.firstEdge[q]; e >= 0; e = x.edgeNext[e] {
+		x.addEdge(split, x.edgeByte[e], x.edgeTo[e])
+	}
+	for ; p >= 0; p = x.link[p] {
+		e := x.edge(p, b)
+		if x.edgeTo[e] != q {
+			break
+		}
+		x.edgeTo[e] = split
+	}
+	x.link[q], x.link[next] = split, split
+	return next
+}
+
+func (x *textIndex) addState(length, link int32) int32 {
+	x.length = append(x.length, length)
+	x.link = append(x.link, link)
+	x.firstEdge = append(x.firstEdge, -1)
+	return int32(len(x.length) - 1)
+}
+
+func (x *textIndex) addEdge(s int32, b byte, to int32) {
+	x.edgeByte = append(x.edgeByte, b)
+	x.edgeTo = append(x.edgeTo, to)
+	x.edgeNext = append(x.edgeNext, x.firstEdge[s])
+	x.firstEdge[s] = int32(len(x.edgeByte) - 1)
+}
+
+// edge is state s's edge by byte b, or -1 when s has none.
+func (x *textIndex) edge(s int32, b byte) int32 {
+	e := x.firstEdge[s]
+	for e >= 0 && x.edgeByte[e] != b {
+		e = x.edgeNext[e]
+	}
+	return e
+}
+
+// read is the state of value, and false when the text does not hold it: the reading stops at the
+// first byte of value the text does not follow the bytes before it with.
+func (x *textIndex) read(value string) (int32, bool) {
+	s := int32(0)
+	for i := 0; i < len(value); i++ {
+		e := x.edge(s, value[i])
+		if e < 0 {
+			return 0, false
+		}
+		s = x.edgeTo[e]
+	}
+	return s, true
+}
+
+// passDownLinks raises each state's longest to the largest of its own and those of the states its
+// links lead to. The states are taken in the order of their length, so each comes after its link.
+func (x *textIndex) passDownLinks(longest []int32) {
+	count := make([]int32, len(x.prefix)+2) // count[l+1]: the states of length l; then those shorter than l+1
+	for _, length := range x.length {
+		count[length+1]++
+	}
+	for l := 1; l < len(count); l++ {
+		count[l] += count[l-1]
+	}
+	order := make([]int32, len(x.length))
+	for s, length := range x.length {
+		order[count[length]] = int32(s)
+		count[length]++
+	}
+	for _, s := range order {
+		if link := x.link[s]; link >= 0 {
+			longest[s] = max(longest[s], longest[link])
+		}
+	}
+}
+
+// stretchWriter writes text with the stretches added to it, in the order they start, each replaced
+// with [REDACTED:<n>]: a stretch that overlaps the one before joins it, and one that only touches it
+// keeps a marker of its own.
+type stretchWriter struct {
+	text    string
+	out     strings.Builder
+	kept    int
+	current valuesSpan
+	open    bool
+}
+
+func (w *stretchWriter) add(span valuesSpan) {
+	switch {
+	case !w.open:
+		w.current, w.open = span, true
+	case span.start < w.current.end:
+		w.current.end = max(w.current.end, span.end)
+	default:
+		w.write(w.current)
+		w.current = span
+	}
+}
+
+func (w *stretchWriter) write(span valuesSpan) {
+	if w.kept == 0 {
+		w.out.Grow(len(w.text))
+	}
+	w.out.WriteString(w.text[w.kept:span.start])
+	w.out.WriteString(OpaqueBodyForLog(span.end - span.start))
+	w.kept = span.end
+}
+
+// result is the text with every stretch added replaced, the text itself when none was.
+func (w *stretchWriter) result() string {
+	if !w.open {
+		return w.text
+	}
+	w.write(w.current)
+	w.out.WriteString(w.text[w.kept:])
+	return w.out.String()
 }
 
 // longValueStretch is the stretch of text value covers, value being longer than half of text, and
@@ -130,11 +438,7 @@ func longValueStretchAt(text, value string, point uint64) (valuesSpan, bool) {
 	// A window's hash: each byte times point to the power of how many bytes come after it in the
 	// window. top is point^m, what a byte is worth once it has left the window.
 	top := rollingHashPower(point, m)
-	var want, h uint64
-	for i := 0; i < m; i++ {
-		want = rollingHashAdd(rollingHashMultiply(want, point), uint64(value[i]))
-		h = rollingHashAdd(rollingHashMultiply(h, point), uint64(text[i]))
-	}
+	want, h := forwardHashes(value, text[:m], point)
 	first, lastHit := -1, -1
 	for at := 0; ; at++ {
 		if h == want {
@@ -177,6 +481,26 @@ func longValueStretchAt(text, value string, point uint64) (valuesSpan, bool) {
 		h = rollingHashSubtract(rollingHashAdd(rollingHashMultiply(h, point), uint64(text[at-1])), rollingHashMultiply(uint64(text[at+m-1]), top))
 	}
 	return valuesSpan{start: first, end: first + m}, true
+}
+
+// forwardHashes is longValueStretchAt's hash of a and of b, two strings of one length, at point: each
+// byte times point to the power of how many bytes follow it. Each string is taken in two halves, the
+// first half's hash then shifted past the second's, so four chains of products run side by side.
+func forwardHashes(a, b string, point uint64) (uint64, uint64) {
+	half := len(a) / 2
+	var a1, a2, b1, b2 uint64
+	for i := 0; i < half; i++ {
+		a1 = rollingHashAdd(rollingHashMultiply(a1, point), uint64(a[i]))
+		a2 = rollingHashAdd(rollingHashMultiply(a2, point), uint64(a[half+i]))
+		b1 = rollingHashAdd(rollingHashMultiply(b1, point), uint64(b[i]))
+		b2 = rollingHashAdd(rollingHashMultiply(b2, point), uint64(b[half+i]))
+	}
+	if second := len(a) - half; second > half { // an odd length: the second half has one byte more
+		a2 = rollingHashAdd(rollingHashMultiply(a2, point), uint64(a[len(a)-1]))
+		b2 = rollingHashAdd(rollingHashMultiply(b2, point), uint64(b[len(b)-1]))
+	}
+	shift := rollingHashPower(point, len(a)-half)
+	return rollingHashAdd(rollingHashMultiply(a1, shift), a2), rollingHashAdd(rollingHashMultiply(b1, shift), b2)
 }
 
 // rollingHashPower is base^exponent modulo rollingHashPrime, for base below it.
@@ -229,8 +553,8 @@ func rollingHashSubtract(a, b uint64) uint64 {
 // It is a trie of the values, its nodes numbered breadth first from the root, 0. A node stands for
 // the string its path spells. Node u's children are the nodes firstChild[u] up to firstChild[u+1],
 // ordered by the byte that leads to each (label), so a child is found by binary search and no node
-// holds a map: the automaton takes 13 bytes a node, and has at most one node for each byte of the
-// values. Node numbers are int32; newValuesAutomaton refuses a set too long for them.
+// holds a map: the automaton takes 13 bytes a node (automatonNodeBytes), and has at most one node for
+// each byte of the values. Node numbers are int32; newValuesAutomaton refuses a set too long for them.
 type valuesAutomaton struct {
 	label      []byte
 	firstChild []int32

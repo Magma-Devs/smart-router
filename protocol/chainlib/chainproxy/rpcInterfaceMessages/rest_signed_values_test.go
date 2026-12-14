@@ -273,9 +273,19 @@ func TestRedactValues(t *testing.T) {
 		{"a long value and a short one that overlap", "AAAA1111BBBB", "[REDACTED:12]", []string{"AAAA1111B", "BBB"}},
 		{"a long value and a short one that only touch", "AAAA1111BBBB", "[REDACTED:8][REDACTED:4]", []string{"AAAA1111", "BBBB"}},
 		{"a long value joins two short ones that only touch", "xAAAABBBBy", "x[REDACTED:8]y", []string{"AAAA", "BBBB", "AABBBB"}},
+		{"a long value with a short one outside it", "AAAA1111BBBB xy", "[REDACTED:12] [REDACTED:2]", []string{"AAAA1111BBBB", "xy"}},
+		{"a short value that starts in the long stretch and ends past it", "xAAAA1111BBy", "x[REDACTED:11]", []string{"AAAA1111B", "BBy"}},
+		{"a short value that starts before the long stretch and ends in it", "xyAAAA1111BB", "[REDACTED:12]", []string{"AAAA1111BB", "xyA"}},
+		{"a short value inside the long stretch only", "AAAA1111BBBB", "[REDACTED:12]", []string{"AAAA1111BBBB", "1111"}},
+		// The parts searched are "xyAA" and "BBzw"; "AAB" reads only across where they join.
+		{"a short value only across where the parts searched join", "xyAAAA1111BBBBzw", "xy[REDACTED:12]zw", []string{"AAAA1111BBBB", "AAB"}},
+		{"short values on both sides of the long stretch", "xyAAAA1111BBBBzw", "[REDACTED:16]", []string{"AAAA1111BBBB", "yA", "Bz", "xy", "zw"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			require.Equal(t, c.want, redactValues(c.text, c.values))
+			for _, search := range []valuesSearch{searchByTextIndex, searchByAutomaton} {
+				require.Equal(t, c.want, redactValuesBy(c.text, slices.Clone(c.values), search), "search %d", search)
+			}
 		})
 	}
 }
@@ -329,7 +339,11 @@ func TestRedactValues_TakesOutTheUnionOfEveryOccurrence(t *testing.T) {
 				long++
 			}
 		}
-		require.Equal(t, unionRedacted(text, values), redactValues(text, values), "tc #%d, values %q, text %q", tc, values, text)
+		want := unionRedacted(text, values)
+		require.Equal(t, want, redactValues(text, values), "tc #%d, values %q, text %q", tc, values, text)
+		for _, search := range []valuesSearch{searchByTextIndex, searchByAutomaton} {
+			require.Equal(t, want, redactValuesBy(text, values, search), "tc #%d, search %d, values %q, text %q", tc, search, values, text)
+		}
 	}
 	require.Greater(t, long, 1000, "setup: many values are longer than half the text")
 }
@@ -383,6 +397,13 @@ func TestRollingHashArithmetic(t *testing.T) {
 		require.Equal(t, product, rollingHashMultiply(a, b), "%d * %d", a, b)
 		require.Equal(t, sum, rollingHashAdd(a, b), "%d + %d", a, b)
 		require.Equal(t, difference, rollingHashSubtract(a, b), "%d - %d", a, b)
+		text := randomString(r, "ab1\x00\xff", r.IntN(40))
+		var oneChain uint64
+		for i := 0; i < len(text); i++ {
+			oneChain = rollingHashAdd(rollingHashMultiply(oneChain, a), uint64(text[i]))
+		}
+		first, second := forwardHashes(text, text, a)
+		require.Equal(t, []uint64{oneChain, oneChain}, []uint64{first, second}, "the hash of %q at %d in halves", text, a)
 		exponent := r.IntN(1 << 20)
 		power := new(big.Int).Exp(x, big.NewInt(int64(exponent)), prime).Uint64()
 		require.Equal(t, power, rollingHashPower(a, exponent), "%d ^ %d", a, exponent)
@@ -405,6 +426,54 @@ func TestValuesAutomaton_SpansAreTheUnionOfEveryOccurrence(t *testing.T) {
 		var spans []valuesSpan
 		automaton.spans(text, func(span valuesSpan) { spans = append(spans, span) })
 		require.Equal(t, occurrenceUnion(text, values), spans, "tc #%d, values %q, text %q", tc, values, text)
+	}
+}
+
+// The text index of two strings one after the other reads exactly the strings their join holds, its
+// prefix states are those the prefixes read to, and, its longest passed down the links, it has the
+// longest value that ends at each byte. It stays within the states and edges textIndexBytes counts.
+func TestTextIndex(t *testing.T) {
+	r := rand.New(rand.NewPCG(6270, 7))
+	for tc := 0; tc < 3000; tc++ {
+		alphabet := []string{"a", "ab", "ab1"}[tc%3]
+		first, second := randomString(r, alphabet, r.IntN(40)), randomString(r, alphabet, r.IntN(40))
+		if tc%4 == 0 {
+			first = strings.Repeat(randomString(r, alphabet, 1+r.IntN(3)), r.IntN(20))
+		}
+		text := first + second
+		index := newTextIndex(first, second)
+		require.LessOrEqual(t, len(index.length), 2*len(text)+1, "states, tc #%d, text %q", tc, text)
+		require.LessOrEqual(t, len(index.edgeByte), 3*len(text), "edges, tc #%d, text %q", tc, text)
+		require.Len(t, index.prefix, len(text))
+		for i := range text {
+			s, ok := index.read(text[:i+1])
+			require.True(t, ok)
+			require.Equal(t, index.prefix[i], s, "tc #%d, prefix %q", tc, text[:i+1])
+		}
+		for range 50 {
+			value := randomString(r, alphabet+"2", 1+r.IntN(8))
+			_, ok := index.read(value)
+			require.Equal(t, strings.Contains(text, value), ok, "tc #%d, value %q, text %q", tc, value, text)
+		}
+
+		values := make([]string, 1+r.IntN(6))
+		longest := make([]int32, len(index.length))
+		for i := range values {
+			values[i] = randomString(r, alphabet, 1+r.IntN(6))
+			if s, ok := index.read(values[i]); ok {
+				longest[s] = max(longest[s], int32(len(values[i])))
+			}
+		}
+		index.passDownLinks(longest)
+		for end := range text {
+			want := int32(0)
+			for _, value := range values {
+				if strings.HasSuffix(text[:end+1], value) {
+					want = max(want, int32(len(value)))
+				}
+			}
+			require.Equal(t, want, longest[index.prefix[end]], "tc #%d, end %d, values %q, text %q", tc, end, values, text)
+		}
 	}
 }
 
@@ -467,6 +536,22 @@ func TestRestMessage_RedactSignedBytes_LosesWhatOneValueAtATimeLost(t *testing.T
 	require.Greater(t, equal, 1000, "setup: most cases have no overlap, so the lines are compared whole")
 }
 
+// Each way of searching for the shorter values takes out exactly the stretches that trying every value
+// at every byte finds. values is split at each \x01.
+func FuzzRedactValues_EachWayTakesOutTheUnion(f *testing.F) {
+	f.Add("xyAAAA1111BBBBzw", "AAAA1111BBBB\x01AAB\x01yA\x01zw")
+	f.Add("xAAAA1111BBy", "AAAA1111B\x01BBy")
+	f.Add("-ab1ab1ab1-", "ab1ab1\x01b1a\x01-a")
+	f.Add("aaaaaaaaaaaaaaaaaaaaaaaaaaa", "aaaaaaaaaaaaaa\x01a\x01aa\x01aaa")
+	f.Fuzz(func(t *testing.T, text, joined string) {
+		values := strings.Split(joined, "\x01")
+		want := unionRedacted(text, values)
+		for _, search := range []valuesSearch{searchCheapest, searchByTextIndex, searchByAutomaton} {
+			require.Equal(t, want, redactValuesBy(text, values, search), "search %d, values %q, text %q", search, values, text)
+		}
+	})
+}
+
 func FuzzRestMessage_RedactSignedBytes(f *testing.F) {
 	const stellar = "AAAAAgAAAAB+Ecs01jX14asC/Ny4i1BzFqC/aIuGqTlhTbS1"
 	f.Add(`{"tx_bytes":"CpIBCo8BChwvY29zbW9zLmJhbmsudjFiZXRhMS5Nc2dTZW5kEm8K"}`, `{"message":"invalid tx CpIBCo8BChwvY29zbW9zLmJhbmsudjFiZXRhMS5Nc2dTZW5kEm8K"}`)
@@ -502,6 +587,13 @@ func TestRedactOpaqueBody(t *testing.T) {
 	write := &RestMessage{Msg: word, IsWrite: true}
 	write.Headers = []pairingtypes.Metadata{{Name: "content-type", Value: "application/cbor"}}
 	require.Equal(t, "x [REDACTED:10] y", write.RedactSignedBytes("x "+string(word)+" y"))
+
+	// A node that echoes the body whole and a piece of it apart: the piece goes too. A piece whose
+	// start ends the body and whose end follows it goes with the body, under one marker.
+	pieces := []byte("11112222\x0033334444\x0022223333")
+	require.Equal(t, "[REDACTED:26] saw [REDACTED:8]", RedactOpaqueBody(string(pieces)+" saw 33334444", pieces))
+	require.Equal(t, "[REDACTED:30]5", RedactOpaqueBody(string(pieces)+"44445", pieces))
+	require.Equal(t, "[REDACTED:26]44445", redactOpaqueBodyOnePieceAtATime(string(pieces)+"44445", pieces), "setup: the old redaction kept the piece's end")
 }
 
 // In RedactSignedBytes, an opaque body's pieces and the request's values are found in the same pass,
@@ -610,6 +702,44 @@ func BenchmarkRedactOpaqueBody(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				redactOpaqueBodyOnePieceAtATime(text, body)
+			}
+		})
+	}
+
+	// A 4 MiB body of distinct pieces whose node echoes it as it came, in a short envelope: the body
+	// whole covers the line but the envelope.
+	var distinct strings.Builder
+	for i := 0; distinct.Len() < 4<<20; i++ {
+		fmt.Fprintf(&distinct, "%08x\x00", i)
+	}
+	distinctBody := []byte(distinct.String())
+	distinctText := `{"error":"transaction refused","tx":"` + distinct.String() + `"}`
+	// The same echo after a message of 1 KiB: more text around the body than its pieces are long.
+	message := strings.Repeat("transaction refused: ", 1024/len("transaction refused: "))
+	messageText := `{"error":"` + message + `","tx":"` + distinct.String() + `"}`
+	// The same piece over and over beside a line shorter than two of them.
+	repeated := []byte(strings.Repeat("AAAAAAAA\x00", (4<<20)/9))
+	for _, c := range []struct {
+		name string
+		body []byte
+		text string
+	}{
+		{fmt.Sprintf("distinct_pieces=%d, echoed in an envelope", len(distinctBody)/9), distinctBody, distinctText},
+		{fmt.Sprintf("distinct_pieces=%d, echoed after a 1 KiB message", len(distinctBody)/9), distinctBody, messageText},
+		{fmt.Sprintf("pieces=%d, a 12-byte line", len(repeated)/9), repeated, "bad AAAAAAAA"},
+	} {
+		b.Run(c.name+"/one_pass", func(b *testing.B) {
+			b.SetBytes(int64(len(c.text)))
+			b.ReportAllocs()
+			for b.Loop() {
+				RedactOpaqueBody(c.text, c.body)
+			}
+		})
+		b.Run(c.name+"/one_piece_at_a_time", func(b *testing.B) {
+			b.SetBytes(int64(len(c.text)))
+			b.ReportAllocs()
+			for b.Loop() {
+				redactOpaqueBodyOnePieceAtATime(c.text, c.body)
 			}
 		})
 	}

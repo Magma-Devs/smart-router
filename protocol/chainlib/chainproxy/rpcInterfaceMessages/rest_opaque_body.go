@@ -69,12 +69,21 @@ func RedactOpaqueBody(text string, body []byte) string {
 }
 
 // opaqueBodyPieces is every run of body that reads as text (RedactOpaqueBody), in the order they come,
-// a piece that repeats as often as it does, with room for one more. Each is a slice of body.
+// a piece the same as the one before it once, with room for one more. Each is a slice of body.
 func opaqueBodyPieces(body string) []string {
-	count := 0
-	eachOpaqueBodyPiece(body, func(string) { count++ })
+	count, previous := 0, ""
+	eachOpaqueBodyPiece(body, func(piece string) {
+		if piece != previous {
+			count, previous = count+1, piece
+		}
+	})
 	pieces := make([]string, 0, count+1)
-	eachOpaqueBodyPiece(body, func(piece string) { pieces = append(pieces, piece) })
+	previous = ""
+	eachOpaqueBodyPiece(body, func(piece string) {
+		if piece != previous {
+			pieces, previous = append(pieces, piece), piece
+		}
+	})
 	return pieces
 }
 
@@ -88,7 +97,10 @@ func eachOpaqueBodyPiece(body string, piece func(string)) {
 		start = -1
 	}
 	for at := 0; at < len(body); {
-		r, size := utf8.DecodeRuneInString(body[at:])
+		r, size := rune(body[at]), 1
+		if r >= utf8.RuneSelf {
+			r, size = utf8.DecodeRuneInString(body[at:])
+		}
 		if (r == utf8.RuneError && size == 1) || r < 0x20 || r == 0x7f {
 			end(at)
 		} else if start < 0 {
