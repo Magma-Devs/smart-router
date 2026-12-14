@@ -26,18 +26,21 @@ func (rm *RestMessage) CarriesSignedBytes() bool {
 // Stellar's tx=<envelope>), all of them in one pass over text (redactValues, MAG-6270), and then any
 // long run of base64 or hex is (RedactRESTSignedBytes), for bytes the node wrote back in another
 // encoding. A body that is neither JSON nor a form (Aptos's BCS, raw CBOR: RESTBodyIsOpaque) is
-// taken out whole and by each piece of it that reads as text (RedactOpaqueBody), since neither rule
-// reads binary. Redact before cutting a text to a log's length: a cut inside the bytes can leave a
-// piece no rule matches. A read's text is returned as is.
+// taken out whole and then by each piece of it that reads as text (RedactOpaqueBody), since neither
+// rule reads binary, the pieces in the same pass as the values: where a piece and a value overlap,
+// the stretch both cover goes under one marker. Redact before cutting a text to a log's length: a
+// cut inside the bytes can leave a piece no rule matches. A read's text is returned as is.
 func (rm *RestMessage) RedactSignedBytes(text string) string {
 	if !rm.CarriesSignedBytes() || text == "" {
 		return text
 	}
+	patterns := restSignedValueForms(restRequestSignedValues(rm.Msg))
 	if RESTBodyIsOpaque(RESTContentType(rm.GetHeaders()), rm.Msg) {
-		text = RedactOpaqueBody(text, rm.Msg)
+		whole := string(rm.Msg)
+		text = redactOpaqueBodyWhole(text, whole)
+		patterns = append(patterns, opaqueBodyPieces(whole)...)
 	}
-	text = redactValues(text, restSignedValueForms(restRequestSignedValues(rm.Msg)))
-	return RedactRESTSignedBytes(text)
+	return RedactRESTSignedBytes(redactValues(text, patterns))
 }
 
 // RedactRESTSignedBytes is RedactGraphQLSignedBytes for a REST request or reply, a form-encoded one

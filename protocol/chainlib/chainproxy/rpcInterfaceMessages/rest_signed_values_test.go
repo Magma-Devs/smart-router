@@ -10,19 +10,23 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/require"
+
+	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 )
 
-// redactSignedBytesOneValueAtATime is RestMessage.RedactSignedBytes as it was before MAG-6270: each
-// value, longest first, in each of its forms, searched for and replaced in turn. The tests hold the
-// one-pass redaction to it.
+// redactSignedBytesOneValueAtATime is RestMessage.RedactSignedBytes as it was before MAG-6270: an
+// opaque body's whole and its pieces (redactOpaqueBodyOnePieceAtATime), then each value, longest
+// first, in each of its forms, searched for and replaced in turn. The tests hold the one-pass
+// redaction to it.
 func redactSignedBytesOneValueAtATime(rm *RestMessage, text string) string {
 	if !rm.CarriesSignedBytes() || text == "" {
 		return text
 	}
 	if RESTBodyIsOpaque(RESTContentType(rm.GetHeaders()), rm.Msg) {
-		text = RedactOpaqueBody(text, rm.Msg)
+		text = redactOpaqueBodyOnePieceAtATime(text, rm.Msg)
 	}
 	values := restRequestSignedValues(rm.Msg)
 	sort.Slice(values, func(i, j int) bool { return len(values[i]) > len(values[j]) })
@@ -34,6 +38,64 @@ func redactSignedBytesOneValueAtATime(rm *RestMessage, text string) string {
 		}
 	}
 	return RedactRESTSignedBytes(text)
+}
+
+// redactOpaqueBodyOnePieceAtATime is RedactOpaqueBody as it was before MAG-6270: the body whole, then
+// each of its pieces (opaqueBodyPiecesLongestFirst), searched for and replaced in turn.
+func redactOpaqueBodyOnePieceAtATime(text string, body []byte) string {
+	if len(body) == 0 || text == "" {
+		return text
+	}
+	if whole := string(body); strings.Contains(text, whole) {
+		text = strings.ReplaceAll(text, whole, OpaqueBodyForLog(len(whole)))
+	}
+	for _, piece := range opaqueBodyPiecesLongestFirst(body) {
+		if strings.Contains(text, piece) {
+			text = strings.ReplaceAll(text, piece, OpaqueBodyForLog(len(piece)))
+		}
+	}
+	return text
+}
+
+// opaqueBodyPiecesLongestFirst is opaqueBodyPieces as it was before MAG-6270: every run of body that
+// reads as text, longest first, a piece that repeats as often as it does.
+func opaqueBodyPiecesLongestFirst(body []byte) []string {
+	var pieces []string
+	start := -1
+	end := func(at int) {
+		if start >= 0 && utf8.RuneCount(body[start:at]) >= restSignedValueMinLength {
+			pieces = append(pieces, string(body[start:at]))
+		}
+		start = -1
+	}
+	for at := 0; at < len(body); {
+		r, size := utf8.DecodeRune(body[at:])
+		if (r == utf8.RuneError && size == 1) || r < 0x20 || r == 0x7f {
+			end(at)
+		} else if start < 0 {
+			start = at
+		}
+		at += size
+	}
+	end(len(body))
+	sort.Slice(pieces, func(i, j int) bool { return len(pieces[i]) > len(pieces[j]) })
+	return pieces
+}
+
+// oldOpaquePatterns is what the old opaque redaction searched a text for: the body whole and its
+// pieces.
+func oldOpaquePatterns(body []byte) []string {
+	return append([]string{string(body)}, opaqueBodyPiecesLongestFirst(body)...)
+}
+
+// oldValueForms is what the old value redaction searched a text for: each value as it is,
+// JSON-escaped and form-encoded.
+func oldValueForms(values []string) []string {
+	var forms []string
+	for _, value := range values {
+		forms = append(forms, value, strings.ReplaceAll(value, "/", `\/`), url.QueryEscape(value))
+	}
+	return forms
 }
 
 // occurrenceUnion is every stretch of text the values cover, found by trying each value at each byte:
@@ -71,65 +133,120 @@ func occurrenceUnion(text string, values []string) []valuesSpan {
 	return union
 }
 
-// occurrencesOverlap reports whether two places text holds values at share a byte: two values, or
-// one value twice.
-func occurrencesOverlap(text string, values []string) bool {
-	seen := map[string]bool{}
-	var occurrences []valuesSpan
+// sameAsUnion reports whether the old redaction takes out exactly the stretches the opaque patterns
+// and the values cover in text, so that it and the one pass give the same line. The old redaction
+// replaced the opaque patterns first, longest first, then the values, so it took out every place one
+// occurs when the places nest or stand apart, and a value occurs only apart from every other place or
+// inside one of the opaque patterns. Where two places cross, or a value holds or overlaps another
+// value or a piece, the first one replaced broke the other, which the one pass takes out whole.
+func sameAsUnion(text string, opaque, values []string) bool {
+	isOpaque := map[string]bool{}
 	for _, value := range values {
-		if value == "" || seen[value] {
+		isOpaque[value] = false
+	}
+	for _, pattern := range opaque {
+		isOpaque[pattern] = true
+	}
+	type occurrence struct {
+		start, end int
+		opaque     bool
+	}
+	var occurrences []occurrence
+	for pattern, opaque := range isOpaque {
+		if pattern == "" {
 			continue
 		}
-		seen[value] = true
 		for from := 0; ; {
-			at := strings.Index(text[from:], value)
+			at := strings.Index(text[from:], pattern)
 			if at < 0 {
 				break
 			}
-			occurrences = append(occurrences, valuesSpan{from + at, from + at + len(value)})
+			occurrences = append(occurrences, occurrence{from + at, from + at + len(pattern), opaque})
 			from += at + 1
 		}
 	}
-	sort.Slice(occurrences, func(i, j int) bool { return occurrences[i].start < occurrences[j].start })
-	reach := -1
-	for _, occurrence := range occurrences {
-		if occurrence.start < reach {
-			return true
+	sort.Slice(occurrences, func(i, j int) bool {
+		a, b := occurrences[i], occurrences[j]
+		if a.start != b.start {
+			return a.start < b.start
 		}
-		reach = max(reach, occurrence.end)
+		if a.end != b.end {
+			return a.end > b.end
+		}
+		return a.opaque && !b.opaque
+	})
+	// The places that hold the next one, innermost last, and whether each lies in an opaque pattern's.
+	type enclosing struct {
+		end      int
+		inOpaque bool
 	}
-	return false
+	var stack []enclosing
+	for _, o := range occurrences {
+		for len(stack) > 0 && stack[len(stack)-1].end <= o.start {
+			stack = stack[:len(stack)-1]
+		}
+		inOpaque := o.opaque
+		if n := len(stack); n > 0 {
+			if stack[n-1].end < o.end || !stack[n-1].inOpaque {
+				return false
+			}
+			inOpaque = true
+		}
+		stack = append(stack, enclosing{o.end, inOpaque})
+	}
+	return true
 }
 
 // canMeetAMarker reports whether value could be read in a [REDACTED:<n>] marker, or across one and
 // the text beside it: only then can a redaction's own marker make or break a match, which neither
-// redaction is about.
+// redaction is about. A piece needs no digit, so the marker's word alone is one.
 func canMeetAMarker(value string) bool {
-	return strings.ContainsAny(value, "[]:")
+	return strings.ContainsAny(value, "[]:") || strings.Contains(OpaqueBodyForLog(0), value) ||
+		strings.Trim(value, "0123456789") == ""
 }
 
-// requireLosesWhatOneValueAtATimeLost holds RedactSignedBytes on a write of body to the redaction
-// before MAG-6270: (a) every form of a value the old redaction took out of text, the new one takes out
-// too, and (b) where no two places text holds values at overlap, both give the same line.
-func requireLosesWhatOneValueAtATimeLost(t testing.TB, body, text string, msgAndArgs ...any) {
+// requireLostWhatTheOldLost holds a one-pass line, got, to the old redaction's, want, of the same
+// text: (a) every opaque pattern or value form the old line lost, the new one lost too, and (b) where
+// the old redaction took out exactly what the patterns cover (sameAsUnion), both lines are the same.
+func requireLostWhatTheOldLost(t testing.TB, got, want, text string, opaque, values []string, msgAndArgs ...any) {
 	t.Helper()
-	write := &RestMessage{Msg: []byte(body), IsWrite: true}
-	got := write.RedactSignedBytes(text)
-	want := redactSignedBytesOneValueAtATime(write, text)
-	forms := restSignedValueForms(restRequestSignedValues(write.Msg))
 	markerFree := true
-	for _, form := range forms {
-		if canMeetAMarker(form) {
+	for _, pattern := range append(append([]string(nil), opaque...), values...) {
+		if canMeetAMarker(pattern) {
 			markerFree = false
 			continue
 		}
-		if !strings.Contains(want, form) {
-			require.NotContains(t, got, form, msgAndArgs...)
+		if !strings.Contains(want, pattern) {
+			require.NotContains(t, got, pattern, msgAndArgs...)
 		}
 	}
-	if markerFree && !RESTBodyIsOpaque("", write.Msg) && !occurrencesOverlap(text, forms) {
+	if markerFree && sameAsUnion(text, opaque, values) {
 		require.Equal(t, want, got, msgAndArgs...)
 	}
+}
+
+// requireLosesWhatOneValueAtATimeLost holds write.RedactSignedBytes to the redaction before MAG-6270
+// (requireLostWhatTheOldLost).
+func requireLosesWhatOneValueAtATimeLost(t testing.TB, write *RestMessage, text string, msgAndArgs ...any) {
+	t.Helper()
+	var opaque []string
+	if RESTBodyIsOpaque(RESTContentType(write.GetHeaders()), write.Msg) {
+		opaque = oldOpaquePatterns(write.Msg)
+	}
+	requireLostWhatTheOldLost(t, write.RedactSignedBytes(text), redactSignedBytesOneValueAtATime(write, text), text,
+		opaque, oldValueForms(restRequestSignedValues(write.Msg)), msgAndArgs...)
+}
+
+// requireOpaqueLosesWhatOnePieceAtATimeLost holds RedactOpaqueBody to the opaque redaction before
+// MAG-6270 (requireLostWhatTheOldLost).
+func requireOpaqueLosesWhatOnePieceAtATimeLost(t testing.TB, body []byte, text string, msgAndArgs ...any) {
+	t.Helper()
+	got, want := RedactOpaqueBody(text, body), redactOpaqueBodyOnePieceAtATime(text, body)
+	if len(body) == 0 {
+		require.Equal(t, want, got, msgAndArgs...)
+		return
+	}
+	requireLostWhatTheOldLost(t, got, want, text, oldOpaquePatterns(body), nil, msgAndArgs...)
 }
 
 // One value inside another, two that overlap, two that only touch, a value beside text that starts
@@ -168,7 +285,9 @@ func TestValuesAutomaton_SpansAreTheUnionOfEveryOccurrence(t *testing.T) {
 		text := randomString(r, alphabet, r.IntN(200))
 		automaton, ok := newValuesAutomaton(values)
 		require.True(t, ok)
-		require.Equal(t, occurrenceUnion(text, values), automaton.spans(text), "tc #%d, values %q, text %q", tc, values, text)
+		var spans []valuesSpan
+		automaton.spans(text, func(span valuesSpan) { spans = append(spans, span) })
+		require.Equal(t, occurrenceUnion(text, values), spans, "tc #%d, values %q, text %q", tc, values, text)
 	}
 }
 
@@ -222,8 +341,8 @@ func TestRestMessage_RedactSignedBytes_LosesWhatOneValueAtATimeLost(t *testing.T
 				text.WriteString(randomString(r, alphabet+`{}":, `, r.IntN(20)))
 			}
 		}
-		requireLosesWhatOneValueAtATimeLost(t, body, text.String(), "tc #%d, body %q, text %q", tc, body, text.String())
 		write := &RestMessage{Msg: []byte(body), IsWrite: true}
+		requireLosesWhatOneValueAtATimeLost(t, write, text.String(), "tc #%d, body %q, text %q", tc, body, text.String())
 		if write.RedactSignedBytes(text.String()) == redactSignedBytesOneValueAtATime(write, text.String()) {
 			equal++
 		}
@@ -239,8 +358,132 @@ func FuzzRestMessage_RedactSignedBytes(f *testing.F) {
 	f.Add(`{"a":"AAAA1111","b":"1111BBBB"}`, "AAAA1111BBBB AAAA11111111BBBB")
 	f.Add(`{"a":"abcdefgh12","b":"cdefgh12"}`, "abcdefgh12 cdefgh1 cdefgh12")
 	f.Fuzz(func(t *testing.T, body, text string) {
-		requireLosesWhatOneValueAtATimeLost(t, body, text)
+		requireLosesWhatOneValueAtATimeLost(t, &RestMessage{Msg: []byte(body), IsWrite: true}, text)
 	})
+}
+
+// An opaque body's whole and its pieces go in one pass. A piece inside the whole goes with it, under
+// the whole's marker; the pieces of a body made valid UTF-8 go each under a marker of its own, two
+// that only touch included; a piece the body repeats is taken out wherever the text holds it.
+func TestRedactOpaqueBody(t *testing.T) {
+	body := []byte("AAAAAAAA\x00BBBBBBBB\xffAAAAAAAA\x00ab")
+	require.Equal(t, "x [REDACTED:29] y", RedactOpaqueBody("x "+string(body)+" y", body))
+	stripped := strings.ToValidUTF8(string(body), "")
+	require.Equal(t, "[REDACTED:8]\x00[REDACTED:8][REDACTED:8]\x00ab", RedactOpaqueBody(stripped, body))
+
+	repeats := []byte(strings.Repeat("AAAAAAAA\x00", 3))
+	echo := `"` + strings.Repeat(`AAAAAAAA\u0000`, 3) + `"`
+	require.Equal(t, `"`+strings.Repeat(`[REDACTED:8]\u0000`, 3)+`"`, RedactOpaqueBody(echo, repeats))
+	require.Equal(t, "no piece here", RedactOpaqueBody("no piece here", repeats))
+}
+
+// In RedactSignedBytes, an opaque body's pieces and the request's values are found in the same pass,
+// so where a piece and a value overlap, the stretch both cover goes under one marker. The old
+// redaction replaced the piece first, which broke the value, and kept the part of the value the piece
+// did not cover.
+func TestRestMessage_RedactSignedBytes_APieceAndAValueThatOverlapGoUnderOneMarker(t *testing.T) {
+	// A form-shaped body labelled CBOR: its values are 1111bbbbcccc and aaaa1111, its pieces
+	// "k=1111bbbbcccc&" and "j=aaaa1111".
+	write := &RestMessage{Msg: []byte("k=1111bbbbcccc&\x01j=aaaa1111"), IsWrite: true}
+	write.Headers = []pairingtypes.Metadata{{Name: "content-type", Value: "application/cbor"}}
+	text := "j=aaaa1111bbbbcccc"
+	require.Equal(t, "[REDACTED:18]", write.RedactSignedBytes(text))
+	require.Equal(t, "[REDACTED:10]bbbbcccc", redactSignedBytesOneValueAtATime(write, text), "setup: the old redaction kept part of a value")
+}
+
+// Random opaque bodies, and replies that hold them whole, made valid UTF-8, JSON-escaped, or in
+// pieces: in each case the one pass takes out every pattern the old redaction took out, and gives the
+// same line wherever the old one took out exactly what the patterns cover. The same bodies, labelled
+// CBOR, go through RedactSignedBytes with whatever values a form parser reads in them.
+func TestRedactOpaqueBody_LosesWhatOnePieceAtATimeLost(t *testing.T) {
+	r := rand.New(rand.NewPCG(6270, 3))
+	const base64Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
+	separators := []string{"\x00", "\x1f", "\x7f", "\xff", "\xc3", "\n"}
+	cbor := []pairingtypes.Metadata{{Name: "content-type", Value: "application/cbor"}}
+	equal := 0
+	for tc := 0; tc < 4000; tc++ {
+		alphabet := []string{base64Alphabet, "ab1", "a\u00e91"}[tc%3]
+		var body []byte
+		var runs []string
+		for segment := 0; segment < 1+r.IntN(10); segment++ {
+			run := randomString(r, alphabet, r.IntN(16))
+			if len(runs) > 0 && r.IntN(3) == 0 { // a piece the body repeats
+				run = runs[r.IntN(len(runs))]
+			}
+			runs = append(runs, run)
+			body = append(body, run...)
+			body = append(body, separators[r.IntN(len(separators))]...)
+		}
+		var text strings.Builder
+		for part := 0; part < 1+r.IntN(8); part++ {
+			switch run := runs[r.IntN(len(runs))]; r.IntN(6) {
+			case 0:
+				text.Write(body)
+			case 1:
+				text.WriteString(strings.ToValidUTF8(string(body), ""))
+			case 2:
+				escaped, err := json.Marshal(string(body))
+				require.NoError(t, err)
+				text.Write(escaped)
+			case 3:
+				text.WriteString(run)
+			case 4: // the start of a piece, and no more
+				text.WriteString(run[:r.IntN(len(run)+1)])
+			default:
+				text.WriteString(randomString(r, alphabet+`{}":, `, r.IntN(20)))
+			}
+		}
+		requireOpaqueLosesWhatOnePieceAtATimeLost(t, body, text.String(), "tc #%d, body %q, text %q", tc, body, text.String())
+		write := &RestMessage{Msg: body, IsWrite: true}
+		write.Headers = cbor
+		requireLosesWhatOneValueAtATimeLost(t, write, text.String(), "tc #%d, body %q, text %q", tc, body, text.String())
+		if RedactOpaqueBody(text.String(), body) == redactOpaqueBodyOnePieceAtATime(text.String(), body) {
+			equal++
+		}
+	}
+	require.Greater(t, equal, 1000, "setup: most lines are compared whole")
+}
+
+func FuzzRedactOpaqueBody(f *testing.F) {
+	f.Add([]byte("AAAAAAAA\x00BBBBBBBB\xffAAAAAAAA\x00ab"), "x AAAAAAAA\x00BBBBBBBBAAAAAAAA\x00ab y")
+	f.Add([]byte(strings.Repeat("AAAAAAAA\x00", 20)), `{"tx":"`+strings.Repeat(`AAAAAAAA\u0000`, 20)+`"}`)
+	f.Add([]byte("k=1111bbbbcccc&\x01j=aaaa1111"), "j=aaaa1111bbbbcccc")
+	f.Add([]byte("\x84a\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\xff"), "\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9")
+	cbor := []pairingtypes.Metadata{{Name: "content-type", Value: "application/cbor"}}
+	f.Fuzz(func(t *testing.T, body []byte, text string) {
+		requireOpaqueLosesWhatOnePieceAtATimeLost(t, body, text)
+		write := &RestMessage{Msg: body, IsWrite: true}
+		write.Headers = cbor
+		requireLosesWhatOneValueAtATimeLost(t, write, text)
+	})
+}
+
+// An opaque body of many pieces, "AAAAAAAA\x00" over and over, whose node echoes it JSON-escaped, so
+// the reply holds every piece and never the body whole: the old redaction searched the reply once
+// for each of the body's pieces, the same piece included.
+func BenchmarkRedactOpaqueBody(b *testing.B) {
+	for _, size := range []int{64 << 10, 256 << 10, 4 << 20} {
+		body := []byte(strings.Repeat("AAAAAAAA\x00", size/9))
+		escaped, err := json.Marshal(string(body))
+		require.NoError(b, err)
+		text := `{"message":"invalid transaction","transaction":` + string(escaped) + `}`
+		name := fmt.Sprintf("pieces=%d", size/9)
+		b.Run(name+"/one_pass", func(b *testing.B) {
+			b.SetBytes(int64(len(text)))
+			for b.Loop() {
+				RedactOpaqueBody(text, body)
+			}
+		})
+		b.Run(name+"/one_piece_at_a_time", func(b *testing.B) {
+			if size > 256<<10 {
+				b.Skip("each piece searches the whole reply: hours at this size")
+			}
+			b.SetBytes(int64(len(text)))
+			for b.Loop() {
+				redactOpaqueBodyOnePieceAtATime(text, body)
+			}
+		})
+	}
 }
 
 // A write whose node reply echoes it, as measured in MAG-6270 (100, 1,000 and 16,000 values), and a
@@ -286,10 +529,12 @@ func BenchmarkRestMessage_RedactSignedBytes(b *testing.B) {
 	}
 }
 
+// randomString is length characters of alphabet, picked at random.
 func randomString(r *rand.Rand, alphabet string, length int) string {
-	out := make([]byte, length)
+	characters := []rune(alphabet)
+	out := make([]rune, length)
 	for i := range out {
-		out[i] = alphabet[r.IntN(len(alphabet))]
+		out[i] = characters[r.IntN(len(characters))]
 	}
 	return string(out)
 }

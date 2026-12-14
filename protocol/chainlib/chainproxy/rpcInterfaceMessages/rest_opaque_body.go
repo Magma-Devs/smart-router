@@ -2,7 +2,6 @@ package rpcInterfaceMessages
 
 import (
 	"mime"
-	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -51,37 +50,49 @@ func OpaqueBodyForLog(length int) string {
 
 // RedactOpaqueBody takes an opaque request body (RESTBodyIsOpaque) out of text, a node's reply or a
 // request a log line carries: the body whole, and then each piece of it that reads as text wherever
-// text holds it, longest first, each replaced with [REDACTED:<n>]. A piece is a run of at least
-// restSignedValueMinLength printable characters between bytes that are not (a byte that is not valid
-// UTF-8, or a control character). A line can hold the body made valid UTF-8 first (relay_end's
+// text holds it, each replaced with [REDACTED:<n>]. A piece is a run of at least
+// restSignedValueMinLength printable characters between bytes that are not (a byte that is not
+// valid UTF-8, or a control character). A line can hold the body made valid UTF-8 first (relay_end's
 // node_reason drops each invalid byte), which no longer holds the body whole but keeps each piece.
+//
+// The pieces are found in one pass over text (redactValues, MAG-6270), each piece once however often
+// the body repeats it, and pieces that overlap go under one marker. Searching for each piece in turn
+// cost the number of pieces times the length of the text: a 4 MiB body of "AAAAAAAA\x00" over and over
+// has 466,033 pieces.
 func RedactOpaqueBody(text string, body []byte) string {
 	if len(body) == 0 || text == "" {
 		return text
 	}
-	if whole := string(body); strings.Contains(text, whole) {
-		text = strings.ReplaceAll(text, whole, OpaqueBodyForLog(len(whole)))
-	}
-	for _, piece := range opaqueBodyPieces(body) {
-		if strings.Contains(text, piece) {
-			text = strings.ReplaceAll(text, piece, OpaqueBodyForLog(len(piece)))
-		}
-	}
-	return text
+	whole := string(body)
+	return redactValues(redactOpaqueBodyWhole(text, whole), opaqueBodyPieces(whole))
 }
 
-// opaqueBodyPieces is every run of body that reads as text (RedactOpaqueBody), longest first.
-func opaqueBodyPieces(body []byte) []string {
-	var pieces []string
+// redactOpaqueBodyWhole replaces each place text holds whole, an opaque body, with [REDACTED:<n>].
+func redactOpaqueBodyWhole(text, whole string) string {
+	return strings.ReplaceAll(text, whole, OpaqueBodyForLog(len(whole)))
+}
+
+// opaqueBodyPieces is every run of body that reads as text (RedactOpaqueBody), in the order they come,
+// a piece that repeats as often as it does. Each is a slice of body.
+func opaqueBodyPieces(body string) []string {
+	count := 0
+	eachOpaqueBodyPiece(body, func(string) { count++ })
+	pieces := make([]string, 0, count)
+	eachOpaqueBodyPiece(body, func(piece string) { pieces = append(pieces, piece) })
+	return pieces
+}
+
+// eachOpaqueBodyPiece calls piece with every run of body that reads as text, in order.
+func eachOpaqueBodyPiece(body string, piece func(string)) {
 	start := -1
 	end := func(at int) {
-		if start >= 0 && utf8.RuneCount(body[start:at]) >= restSignedValueMinLength {
-			pieces = append(pieces, string(body[start:at]))
+		if start >= 0 && utf8.RuneCountInString(body[start:at]) >= restSignedValueMinLength {
+			piece(body[start:at])
 		}
 		start = -1
 	}
 	for at := 0; at < len(body); {
-		r, size := utf8.DecodeRune(body[at:])
+		r, size := utf8.DecodeRuneInString(body[at:])
 		if (r == utf8.RuneError && size == 1) || r < 0x20 || r == 0x7f {
 			end(at)
 		} else if start < 0 {
@@ -90,8 +101,6 @@ func opaqueBodyPieces(body []byte) []string {
 		at += size
 	}
 	end(len(body))
-	sort.Slice(pieces, func(i, j int) bool { return len(pieces[i]) > len(pieces[j]) })
-	return pieces
 }
 
 // RESTContentType is the Content-Type among a request's headers, or "" when it carries none.

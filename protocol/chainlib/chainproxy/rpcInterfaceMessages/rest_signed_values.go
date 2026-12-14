@@ -9,31 +9,45 @@ import (
 // redactValues replaces every stretch of text that one of values covers with [REDACTED:<n>], n the
 // number of bytes taken out, in one pass over text (valuesAutomaton). Where two places that hold a
 // value overlap, the whole stretch they cover goes, under one marker; two that only touch keep a
-// marker each. A text no value is in is returned as is.
+// marker each. A text no value is in is returned as is. It takes values over: it drops in place the
+// ones that cannot be in text, and sorts the rest.
 //
 // Searching for each value in turn costs the number of values times the length of the text: seconds
 // for a write of 16,000 values whose node echoes it, and a write can be 4 MiB (MAG-6270). This costs
-// the length of the text plus the values' total length.
+// the length of the text plus the total length of the values that fit in it: a value longer than the
+// text cannot be in it, so a short line, such as a node's error message, builds a small automaton
+// whatever the request held.
 func redactValues(text string, values []string) string {
-	if text == "" || len(values) == 0 {
+	if text == "" {
 		return text
 	}
-	automaton, ok := newValuesAutomaton(values)
+	fitting := values[:0]
+	for _, value := range values {
+		if value != "" && len(value) <= len(text) {
+			fitting = append(fitting, value)
+		}
+	}
+	if len(fitting) == 0 {
+		return text
+	}
+	automaton, ok := newValuesAutomaton(fitting)
 	if !ok {
 		// More bytes of values than a node number can count: none of them may reach the line.
 		return OpaqueBodyForLog(len(text))
 	}
-	spans := automaton.spans(text)
-	if len(spans) == 0 {
-		return text
-	}
 	var redacted strings.Builder
-	redacted.Grow(len(text))
-	kept := 0
-	for _, span := range spans {
+	found, kept := false, 0
+	automaton.spans(text, func(span valuesSpan) {
+		if !found {
+			found = true
+			redacted.Grow(len(text))
+		}
 		redacted.WriteString(text[kept:span.start])
 		redacted.WriteString(OpaqueBodyForLog(span.end - span.start))
 		kept = span.end
+	})
+	if !found {
+		return text
 	}
 	redacted.WriteString(text[kept:])
 	return redacted.String()
@@ -57,13 +71,15 @@ type valuesAutomaton struct {
 	// value that ends at a byte of the text is a suffix of the string of the node the scan is at, and
 	// the longest of them holds all the others, so one length a node is all a redaction needs.
 	longest []int32
+	// maxLength is the longest value's length: how far back from where it ends a place can start.
+	maxLength int
 }
 
 // valuesSpan is a stretch of a text, text[start:end].
 type valuesSpan struct{ start, end int }
 
 // newValuesAutomaton builds the automaton of values, and reports false when their total length does
-// not fit a node number. An empty value is left out.
+// not fit a node number. An empty value is left out. It sorts values in place.
 //
 // The trie is built a level at a time from the values sorted: the values whose strings start with a
 // node's string are a range of the sorted list, and its children split that range by the byte that
@@ -76,22 +92,23 @@ func newValuesAutomaton(values []string) (*valuesAutomaton, bool) {
 	if total >= math.MaxInt32 {
 		return nil, false
 	}
-	sorted := slices.Clone(values)
-	slices.Sort(sorted)
-	sorted = slices.Compact(sorted)
+	slices.Sort(values)
+	sorted := slices.Compact(values)
 	if len(sorted) > 0 && sorted[0] == "" {
 		sorted = sorted[1:]
 	}
 
 	// A node takes a byte of a value, so the values' total length bounds the nodes besides the root.
-	nodes := 1
+	nodes, maxLength := 1, 0
 	for _, value := range sorted {
 		nodes += len(value)
+		maxLength = max(maxLength, len(value))
 	}
 	automaton := &valuesAutomaton{
 		label:      make([]byte, 1, nodes),
 		firstChild: make([]int32, 0, nodes+1),
 		longest:    make([]int32, 1, nodes),
+		maxLength:  maxLength,
 	}
 	// A node of the level being built, and the range of the sorted values its string starts.
 	type pending struct{ lo, hi int32 }
@@ -171,30 +188,37 @@ func (a *valuesAutomaton) next(u int32, b byte) int32 {
 	}
 }
 
-// spans is every stretch of text the values cover, in order: each place a value occurs, those that
-// overlap joined into one stretch, those that only touch kept apart.
+// spans calls emit with every stretch of text the values cover, in order: each place a value occurs,
+// those that overlap joined into one stretch, those that only touch kept apart.
 //
 // Each byte of text ends the longest value that ends there, if any. Those stretches come in the
-// order of their ends, so a new one holds every earlier one that starts at or after it, and can only
-// overlap the one before those.
-func (a *valuesAutomaton) spans(text string) []valuesSpan {
-	var spans []valuesSpan
+// order of their ends, so a new one holds every pending one that starts at or after it, and can only
+// overlap the one before those. A stretch is emitted once no later one can reach it: a later one ends
+// after the byte the scan is at and is at most maxLength long, so the stretches pending stay within
+// the last maxLength bytes.
+func (a *valuesAutomaton) spans(text string, emit func(valuesSpan)) {
+	var pending []valuesSpan
 	u := int32(0)
 	for i := 0; i < len(text); i++ {
 		u = a.next(u, text[i])
-		length := int(a.longest[u])
-		if length == 0 {
-			continue
+		if length := int(a.longest[u]); length > 0 {
+			span := valuesSpan{start: i + 1 - length, end: i + 1}
+			for len(pending) > 0 && pending[len(pending)-1].start >= span.start {
+				pending = pending[:len(pending)-1]
+			}
+			if last := len(pending) - 1; last >= 0 && pending[last].end > span.start {
+				pending[last].end = span.end
+			} else {
+				pending = append(pending, span)
+			}
 		}
-		span := valuesSpan{start: i + 1 - length, end: i + 1}
-		for len(spans) > 0 && spans[len(spans)-1].start >= span.start {
-			spans = spans[:len(spans)-1]
+		// The next stretch ends at i+2 or later, so it starts at i+2-maxLength or later.
+		for len(pending) > 0 && pending[0].end <= i+2-a.maxLength {
+			emit(pending[0])
+			pending = pending[1:]
 		}
-		if last := len(spans) - 1; last >= 0 && spans[last].end > span.start {
-			spans[last].end = span.end
-			continue
-		}
-		spans = append(spans, span)
 	}
-	return spans
+	for _, span := range pending {
+		emit(span)
+	}
 }
