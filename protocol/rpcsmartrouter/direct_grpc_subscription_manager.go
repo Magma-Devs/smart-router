@@ -19,6 +19,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -69,6 +70,11 @@ type grpcActiveSubscription struct {
 	// Request info for restoration
 	methodPath    string
 	requestParams []byte
+
+	// collectionHeaders is the header directives of the api collection the subscription's method
+	// is in, which pick, with the interface's (replyHeaderDirectives), the node's trailers that go
+	// back to the clients when the node ends the stream with a refusal (withNodeTrailer).
+	collectionHeaders []*spectypes.Header
 
 	// Lifecycle management
 	ctx          context.Context
@@ -179,6 +185,11 @@ type DirectGRPCSubscriptionManager struct {
 	// Total subscription counter
 	totalSubscriptions atomic.Int64
 
+	// replyHeaderDirectives returns the reply header directives of the chain's API interface
+	// (ChainParser.ReplyHeaderDirectives), read when a node's trailers go back to the clients
+	// (withNodeTrailer). Nil reads none: only the fixed allow-list and the collection's own pass.
+	replyHeaderDirectives func() []*spectypes.Header
+
 	// endErrors holds, per client key, the status a given-up subscription's client stream
 	// ends with, until the listener reads it (SubscriptionEndError) or the client is
 	// released (UnsubscribeAll). A sync.Map, because cleanupSubscription records into it
@@ -268,6 +279,13 @@ func (dgm *DirectGRPCSubscriptionManager) SetChainDescriptors(chain *routersessi
 // for the upstream a stream went to.
 func (dgm *DirectGRPCSubscriptionManager) SetEndpointNames(names map[string]string) {
 	dgm.endpointNames.set(names)
+}
+
+// SetReplyHeaderDirectives gives the manager the chain's reply header directives, the list a
+// single-reply call's node metadata is filtered with (common.FilterUpstreamReplyMetadata), so the
+// node's trailers on a refused stream pass the same filter. Set before Start.
+func (dgm *DirectGRPCSubscriptionManager) SetReplyHeaderDirectives(directives func() []*spectypes.Header) {
+	dgm.replyHeaderDirectives = directives
 }
 
 // SetEndpoints replaces both tiers with the currently-serving gRPC endpoints and reports
@@ -517,7 +535,7 @@ func (dgm *DirectGRPCSubscriptionManager) StartSubscription(
 	isWrite := chainlib.GetStateful(chainMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS
 
 	// Create new subscription
-	return dgm.createNewSubscription(ctx, methodPath, requestData, hashedParams, clientKey, isWrite)
+	return dgm.createNewSubscription(ctx, methodPath, requestData, chainMessage.GetApiCollection().GetHeaders(), hashedParams, clientKey, isWrite)
 }
 
 // checkAndAddPendingSubscription mirrors the WebSocket manager's: a creator registers under
@@ -645,10 +663,14 @@ func (dgm *DirectGRPCSubscriptionManager) joinExistingSubscription(
 }
 
 // createNewSubscription creates a new upstream subscription
+//
+// collectionHeaders is the header directives of the method's api collection (grpcActiveSubscription.
+// collectionHeaders).
 func (dgm *DirectGRPCSubscriptionManager) createNewSubscription(
 	ctx context.Context,
 	methodPath string,
 	requestData []byte,
+	collectionHeaders []*spectypes.Header,
 	hashedParams string,
 	clientKey string,
 	isWrite bool,
@@ -765,6 +787,7 @@ func (dgm *DirectGRPCSubscriptionManager) createNewSubscription(
 		connectedClients:     map[string]*common.SafeChannelSender[*pairingtypes.RelayReply]{clientKey: sender},
 		methodPath:           methodPath,
 		requestParams:        requestData,
+		collectionHeaders:    collectionHeaders,
 		ctx:                  subCtx,
 		cancel:               subCancel,
 		closeSubChan:         make(chan struct{}),
@@ -918,7 +941,8 @@ func (dgm *DirectGRPCSubscriptionManager) listenForUpstreamMessages(
 				// A rate limit holds the endpoint off, whether the subscription then ends or
 				// is restored. Selection only reads hold-offs, so without one a client that
 				// resubscribes on the Unavailable it gets goes straight back to this endpoint.
-				dgm.noteStreamRateLimit(activeSub.endpointURL, err, activeSub.upstreamStream.Trailer())
+				trailer := activeSub.upstreamStream.Trailer()
+				dgm.noteStreamRateLimit(activeSub.endpointURL, err, trailer)
 				// A refusal is the upstream's answer to this request or to the router's
 				// credentials, and a restore would only send the same request again: end
 				// the subscription with it instead (the deferred cleanup).
@@ -927,7 +951,7 @@ func (dgm *DirectGRPCSubscriptionManager) listenForUpstreamMessages(
 						dgm.endpointNames.namedError(err, activeSub.endpointURL),
 						utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
 					)
-					activeSub.giveUp(reason)
+					activeSub.giveUp(dgm.withNodeTrailer(reason, activeSub, trailer))
 					activeSub.endsFor(subscriptionEndUpstreamEnded)
 					return
 				}
@@ -990,6 +1014,40 @@ func upstreamRefusal(err error) (error, bool) {
 		return nil, false
 	}
 }
+
+// withNodeTrailer is reason, the status upstreamRefusal ends the clients' streams with, carrying the
+// node's trailer to go back beside it, as a single-reply call's error carries the node's trailers
+// (MAG-5853): without grpc-status-details-bin, whose details are in the status masked
+// (routersession.WithoutStatusDetails), and filtered as a single-reply call's node metadata is
+// (common.FilterUpstreamReplyMetadata), by the interface's reply directives and the method's
+// collection's. A refusal the clients are not told as the node wrote it (errUpstreamRefused, the
+// router's own credentials or quota) carries none of the node's metadata. reason is returned as it
+// is when nothing passes.
+func (dgm *DirectGRPCSubscriptionManager) withNodeTrailer(reason error, activeSub *grpcActiveSubscription, trailer metadata.MD) error {
+	if errors.Is(reason, errUpstreamRefused) || len(trailer) == 0 {
+		return reason
+	}
+	var interfaceDirectives []*spectypes.Header
+	if dgm.replyHeaderDirectives != nil {
+		interfaceDirectives = dgm.replyHeaderDirectives()
+	}
+	kept := common.FilterUpstreamReplyMetadata(convertHTTPHeadersToMetadata(routersession.WithoutStatusDetails(trailer)), interfaceDirectives, activeSub.collectionHeaders)
+	if len(kept) == 0 {
+		return reason
+	}
+	return streamEndWithTrailer{error: reason, trailer: chainlib.GRPCReplyMetadata(kept)}
+}
+
+// streamEndWithTrailer is a status a client's stream ends with and the trailer that goes with it
+// (grpcproxy.StreamEndTrailer). The status reads through it: it is the status's gRPC status.
+type streamEndWithTrailer struct {
+	error
+	trailer metadata.MD
+}
+
+func (e streamEndWithTrailer) Unwrap() error                 { return e.error }
+func (e streamEndWithTrailer) GRPCStatus() *status.Status    { return status.Convert(e.error) }
+func (e streamEndWithTrailer) StreamEndTrailer() metadata.MD { return e.trailer }
 
 // noteStreamRateLimit holds endpointURL off when a stream error is the upstream refusing the
 // router for rate. It is recognised as on every gRPC path (common.RateLimitFromGRPC): a known
