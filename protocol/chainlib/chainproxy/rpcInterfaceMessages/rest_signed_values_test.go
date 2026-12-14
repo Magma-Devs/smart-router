@@ -429,6 +429,19 @@ func TestValuesAutomaton_SpansAreTheUnionOfEveryOccurrence(t *testing.T) {
 	}
 }
 
+// The cheaper search keeps less: the index of a little text around a write's many short pieces, the
+// automaton of a few values in a long text, the index on a tie, and never an index too long for int32.
+func TestCheaperValuesSearch(t *testing.T) {
+	const pieces = 466034 * 8 // a 4 MiB body of distinct 8-byte pieces
+	require.Equal(t, searchByTextIndex, cheaperValuesSearch(1100, pieces), "an echo after a 1 KiB message")
+	require.Equal(t, searchByAutomaton, cheaperValuesSearch(2<<20, 2<<20), "two values each just under half a 2 MiB text")
+	tie := int(textIndexBytes(13*100-1) / automatonNodeBytes)
+	require.Equal(t, int64(automatonNodeBytes*tie), textIndexBytes(13*100-1), "setup: an exact tie")
+	require.Equal(t, searchByTextIndex, cheaperValuesSearch(13*100-1, tie))
+	require.Equal(t, searchByAutomaton, cheaperValuesSearch(13*100-1, tie-1))
+	require.Equal(t, searchByAutomaton, cheaperValuesSearch(maxTextIndexLength+1, 1<<40))
+}
+
 // The text index of two strings one after the other reads exactly the strings their join holds, its
 // prefix states are those the prefixes read to, and, its longest passed down the links, it has the
 // longest value that ends at each byte. It stays within the states and edges textIndexBytes counts.

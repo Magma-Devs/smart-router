@@ -66,6 +66,16 @@ func textIndexBytes(t int) int64 {
 // maxTextIndexLength is the longest text a textIndex numbers with int32s: three edges a byte.
 const maxTextIndexLength = math.MaxInt32/3 - 1
 
+// cheaperValuesSearch is the way to look for shorter values of shortBytes bytes in all in searched
+// bytes of text. Either takes time linear in the text and the values, so the cheaper keeps less: an
+// index of the text, unless that keeps more than the automaton of the values would.
+func cheaperValuesSearch(searched, shortBytes int) valuesSearch {
+	if searched <= maxTextIndexLength && textIndexBytes(searched) <= automatonNodeBytes*int64(shortBytes) {
+		return searchByTextIndex
+	}
+	return searchByAutomaton
+}
+
 // redactValuesBy is redactValues, the values at most half the text long looked for as search says.
 func redactValuesBy(text string, values []string, search valuesSearch) string {
 	n := len(text)
@@ -104,11 +114,7 @@ func redactValuesBy(text string, values []string, search valuesSearch) string {
 		searched += part.end - part.start
 	}
 	if search == searchCheapest {
-		// Either way takes time linear in the parts and the values; the cheaper keeps less.
-		search = searchByAutomaton
-		if searched <= maxTextIndexLength && textIndexBytes(searched) <= automatonNodeBytes*int64(shortBytes) {
-			search = searchByTextIndex
-		}
+		search = cheaperValuesSearch(searched, shortBytes)
 	}
 
 	// Both ways find the stretches in the order they start; the long stretch goes in by where it does.
