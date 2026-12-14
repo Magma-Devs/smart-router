@@ -74,8 +74,10 @@ var interfaceTablesNotYetInSpecs = map[ChainFamily]map[TransportType]string{
 // CANTO stops inheriting), except its five disabled Cosmos roots, which no router serves and the
 // check leaves out. What is declared here now is a difference a lava-specs change makes on purpose,
 // with that change as its reason. A key runs through the family's verdict and the " (for example"
-// that follows it, so it covers that verdict and no longer one. A declaration that no longer matches
-// a difference fails, so the list can't go stale.
+// that follows it, so it covers that verdict and no longer one. A row's write verdict that no family
+// row gives has no example: its key runs through "give none", with the row's verdict inside it, so
+// it covers that verdict and no other. A declaration that no longer matches a difference fails, so
+// the list can't go stale.
 var declaredDifferences = map[string]string{
 	"CARDANO rest: spec row blockfrost.not_found gives class C3/not_found where the Cardano family gives NODE_DATA_NOT_HELD (for example":        blockfrostNotFoundDifference,
 	"CARDANOT rest: spec row blockfrost.not_found gives class C3/not_found where the Cardano family gives NODE_DATA_NOT_HELD (for example":       blockfrostNotFoundDifference,
@@ -112,10 +114,11 @@ const cardanoAllInputsSpentDifference = "lava-specs #271: Blockfrost's 400 sayin
 
 // tezosInvalidSignatureDifference is lava-specs #272's: TEZOS, and TEZOST through its import, read
 // Octez's refusal of an injected operation, "The operation signature is invalid", as
-// CHAIN_INVALID_SIGNATURE, which is not retried. The Tezos family reads the 500 Octez answers with as
-// NODE_INTERNAL_ERROR, which is retried, and the same text under a 400 as USER_INVALID_REQUEST: the
-// row names no status, so the check compares both. The row is a write row, so the router acts on it
-// only at stage all.
+// CHAIN_INVALID_SIGNATURE, which leaves the url blameless. The Tezos family reads the 500 Octez
+// answers with as NODE_INTERNAL_ERROR, which counts against the url (EndpointAtFault), and the same
+// text under a 400 as USER_INVALID_REQUEST: the row names no status, so the check compares both. The
+// injection is a write, sent to every provider at once and never again, so the verdicts differ in
+// blame, not in a retry. The row is a write row, so the router acts on it only at stage all.
 const tezosInvalidSignatureDifference = "lava-specs #272: Octez's injection refusal for an invalid signature is " +
 	"CHAIN_INVALID_SIGNATURE instead of NODE_INTERNAL_ERROR (its 500) or USER_INVALID_REQUEST (a 400); " +
 	"the router acts on it from stage all on"
