@@ -80,7 +80,7 @@ Errors returned by the blockchain node itself (not execution/state errors).
 | 2017 | `NODE_DATA_NOT_HELD` | Endpoint does not hold the requested data — pruned or never existed (SubCategoryDataScope) | Yes | gRPC 5, gRPC 11 |
 | 2019 | `NODE_ABORTED` | Node aborted the operation. On Sui, the validators' answer to a submitted transaction: consensus rejection, expired status, an input object that does not exist yet, already finalized under other signatures, or another transient processing failure. Sui's own message calls it retriable with another submission, which is the client's call; not evidence against the endpoint, so not scored. CometBFT's `broadcast_tx_commit` answers the same kind with -32603 "timed out waiting for tx to be included in a block": the transaction passed CheckTx and may still land (MAG-5325) | No | gRPC 10; CometBFT -32603 commit timeout |
 | 2020 | `NODE_UNRECOGNIZED_ERROR` | An error the router has no row for. On GraphQL (MAG-5121): an error with no code or an unknown code inside a 200, or a 4xx status GraphQL's status table does not name (400, 409, 410, 413, 415, 422, ...). On Tron (MAG-5449): a java-tron servlet error whose exception class no Tron row names, and GetBlockServlet's `id must be legal block hash.` (§9.4). On a REST read (MAG-5254, §9.6): a bare 409, a 407, 426 or 451, a 4xx no status row names, and any reply no row reads. The router cannot tell whose mistake it is, so it asks another provider and does not blame this one; when every provider says the same, a provider's reply is served as is | Yes | GraphQL; REST read; Tron servlet error |
-| 2021 | `NODE_URL_REFUSED` | GraphQL (MAG-5121): HTTP 404, 405 or a redirect on GraphQL's one url. REST (MAG-5254, §9.6): a redirect the router does not follow: a read's off its configured site, and a write's other than its own site's 307 or 308; the attempt gets no answer, and the client's reply is the router's own 502. Says the configured url is wrong, so every request to it fails the same way: retried and blamed on the endpoint (on REST, once another provider answered the same request) | Yes | HTTP 404, 405, 3xx (GraphQL); 1xx, 3xx not followed (REST) |
+| 2021 | `NODE_URL_REFUSED` | GraphQL (MAG-5121): HTTP 404, 405 or a redirect on GraphQL's one url. REST (MAG-5254, §9.6): a redirect the router does not follow: a read's off its configured site, and a write's other than its own site's 307 or 308; the attempt gets no answer, and a read's client gets the router's own 502. A write's copy may have run (MAG-6236), and its client gets the unclear-write reply. Says the configured url is wrong, so every request to it fails the same way: retried and blamed on the endpoint (on a REST read, once another provider answered the same request) | Yes | HTTP 404, 405, 3xx (GraphQL); 1xx, 3xx not followed (REST) |
 | 2022 | `NODE_UNLISTED_SERVER_ERROR` | REST (MAG-5490): a 5xx no status row names. A provider fault: retried and blamed. May have reached the node, like a 502 or 504. A body a chain's own row reads is the node's answer instead, with that row's verdict (§9.2) | Yes | HTTP 505–511, 528, 529, 531–599 (REST) |
 | 2025 | `NODE_HTTP2_RATE_LIMITED` | JSON-RPC and REST (MAG-5487): the server asked the router to slow down at the HTTP/2 layer on a stream it had received, a stream reset with ENHANCE_YOUR_CALM or a GOAWAY with it that closed the connection while the stream was in flight (SubCategoryRateLimit). Held off and not scored, as 2005 is. May have reached the node, so a write cut off this way is unclear. A GOAWAY for a stream the server never received is 2005. Read from the transport's error only, never from a node's reply. gRPC reads the same frame as the node's status, 2005 (MAG-5865) | Yes | Go's HTTP/2 transport: `stream error: ...; ENHANCE_YOUR_CALM`, `server sent GOAWAY and closed the connection; ... ErrCode=ENHANCE_YOUR_CALM` |
 | 2023 | `NODE_SUBSCRIPTION_LIMIT` | WebSocket subscribe: the connection already holds as many subscriptions as the node allows one client, or already holds this one. The router puts many clients' subscriptions on one upstream connection, so CometBFT's default of 5 per client is routine. The node's truthful limit: neither scored nor held off | Yes | CometBFT -32603 `max_subscriptions_per_client N reached`, `already subscribed` (the whole data); `broadcast_tx_commit` refuses with the first before it sends the transaction, also under a GET URI request's 500 |
@@ -1046,7 +1046,8 @@ reading was the wrong one.
   others also answers it for a new block's hash. TON's `{"ok":false}` is not read. TON's
   `/sendBoc` refuses with a 500, which this section already reads.
 - An **empty 2xx** to a write is still served as the answer and still ends a broadcast, as is a
-  plain-text or binary 2xx. §9.5 explains why only HTML is read.
+  plain-text or binary 2xx, unless the write's chain declares `plain_text` and the list does not
+  name the write (§9.5, MAG-6260). §9.5 explains why only HTML is read on every chain.
 - A 5xx whose body is the JSON literal `null` passes `json.Valid` and reaches the client as the
   node's reply (MAG-4060).
 - Cross-validation counts only successes toward a quorum, so on a REST interface under a CV
@@ -1069,10 +1070,10 @@ The REST parser sets `RestMessage.IsWrite` from the spec, so the one check that 
 results manager and cross-validation all call gives the same verdict. The sender flags the reply
 as a node error as well, so the health gate never counts it as proof the endpoint served. The
 registry reads it as retryable and not the endpoint's fault, so the provider is not scored. When
-every provider answers the same, a provider's reply goes back unchanged, with
-`router-identified-node-error: true`.
+every provider answers the same, no copy served the write, and the client gets the router's
+`OUTCOME_UNKNOWN` reply, HTTP 500 with `Router-Write-Outcome: unknown` (MAG-5256).
 
-**An empty 2xx is not read, on purpose.** A gateway can send one, but it is also the normal
+**An empty 2xx is not read on every chain, on purpose.** A gateway can send one, but it is also the normal
 success of real writes:
 
 | Chain, endpoint | Success reply |
@@ -1084,9 +1085,10 @@ As a node error, an empty 2xx would make those writes wait for every sibling, an
 that hangs or fails it turns an accepted write into an "unclear" reply at the end of the write
 budget: 500 "unclear" at 60 s instead of 200 at 0.01 s. Telling a
 gateway's empty 200 from a node's needs the spec to say which write endpoints always answer
-with a body; that is a separate change.
+with a body, and `plain_text` says it (below).
 
-Every other 2xx body also stays a success, because real chains answer a write with it:
+On a chain that declares nothing, every other 2xx body also stays a success, because real chains
+answer a write with it:
 
 | Chain, endpoint | Success reply |
 |---|---|
@@ -1097,6 +1099,18 @@ Every other 2xx body also stays a success, because real chains answer a write wi
 
 The response headers (`Content-Type: text/html`, Cloudflare's `cf-mitigated`) are not read: the
 shared check receives only the body and the status.
+
+**A chain that declares `plain_text` reads its writes' 2xx as JSON only** (MAG-6260, decision 2
+of MAG-5256; Avi, 2026-12-06), through the opt-in its reads follow (§9.6): on a write the list
+does not name, a 2xx that is not valid JSON, an empty or plain-text body included, is not the
+node's answer (`RestMessage.IsNotTheNodesWriteAnswer`). Any valid JSON value is an answer, a bare
+string included, and a 204 or 205, empty by protocol, stays a success. The sender and the results
+manager read such a reply as they read an HTML page above: a node error, retryable and not the
+endpoint's fault, so it does not end the broadcast. When no copy served the write, the write's
+outcome reads such a copy as one that may have run, and the client gets the router's
+`OUTCOME_UNKNOWN` reply, HTTP 500 with `Router-Write-Outcome: unknown`. A chain whose writes answer
+with no body or with text (Beacon's block publish, Esplora's txid) names those writes in the list,
+as `"POST /eth/v2/beacon/blocks"`, and keeps them as successes.
 
 A read's 2xx is read by §9.6: an HTML page is its answer unless its chain declared `plain_text`.
 
@@ -1109,8 +1123,8 @@ results manager alike. A read is a request that is neither a write (stateful) no
 (`RestMessage.IsRead`; an unlisted `POST /cosmos/tx/v1beta1/txs` is a broadcast), and the sender, the
 results manager and the prefix (`ReplyContext.RESTRead`) share that one notion. A write and a
 broadcast keep the rows' verdict: what their reply proves about the transaction is the write
-outcome's to read. Only a redirect is read alike on both: one the request did not follow is no
-answer (below). GraphQL reads its own rows (MAG-5121) and is unchanged.
+outcome's to read. Only a redirect is filed alike on both: one the request did not follow is
+`NODE_URL_REFUSED` (below), which is no answer on a read and a copy that may have run on a write. GraphQL reads its own rows (MAG-5121) and is unchanged.
 
 | A read's reply | Verdict | Retried | At fault |
 | --- | --- | --- | --- |
@@ -1122,7 +1136,8 @@ answer (below). GraphQL reads its own rows (MAG-5121) and is unchanged.
 
 **The JSON-only rule is a chain's opt-in.** A chain whose spec's errors section declares `plain_text`,
 an empty list included, reads its REST reads' 2xx answers as JSON only, except on the methods the list
-names; any valid JSON value is an answer, a bare string included (R-D6). A chain that declares nothing
+names; any valid JSON value is an answer, a bare string included (R-D6). Its writes' 2xx follow the
+same list (§9.5, MAG-6260). A chain that declares nothing
 keeps every 2xx body as the answer, an HTML page included: some chains serve stored documents, HTML
 among them (Arweave's transaction data), and only the chain's list can say which reads those are.
 The opt-in does not wait on the spec rows' stage, whose go/no-go reads node errors only and cannot see
@@ -1133,8 +1148,8 @@ chain is opted in too, whatever its `inherit` says (PRD §2.1, revision 15), and
 methods. The validator refuses an entry that
 is not `"VERB name"` (the verb, one space, then the api's name as the spec writes it, spaces
 included) or that names no REST api the chain or an import declares
-(`specvalidate.plainTextAPIs`): the list matches a read's method exactly, so a typo would leave the
-read it meant JSON-only.
+(`specvalidate.plainTextAPIs`): the list matches a read's or a write's method exactly, so a typo
+would leave the read or the write it meant JSON-only.
 
 **Redirects: a read follows its own site's, a write its own site's 307 or 308** (Avi, 2026-12-06 and
 2026-12-08). A REST read follows a redirect to the configured url's own host or a subdomain of it
@@ -1149,26 +1164,34 @@ hop as to the first request. A redirect anywhere else is not followed: the url's
 with it. A write or a broadcast follows its own site's 307 or 308 only, whatever its method
 (`RedirectsSameSiteResend`, from `RestMessage.IsRead` through `routersession.RESTRedirects`; Avi,
 2026-12-08): Go sends that hop again with the same method and body, and the server that answered it
-did not take the request, so the transaction is delivered once. A 301, 302 or 303 would turn the
+says it did not take the request, so the transaction is delivered once. A 301, 302 or 303 would turn the
 write into a GET without its body, and a redirect off the url's own site would send the signed
 transaction somewhere the operator did not configure: neither is followed. A redirect the request did
-not follow ends the attempt with no answer (`routersession.ErrRedirectNotFollowed`, `NODE_URL_REFUSED`), on a write as
-on a read, so the write's outcome can read it; it is the upstream's answer, not a router protocol
-error (`isProtocolFailure`). The checks (boot verification, the spec re-verifier, `smart-router
+not follow ends the attempt with no answer to serve (`routersession.ErrRedirectNotFollowed`, `NODE_URL_REFUSED`).
+On a write the copy may have run, whatever the redirect's status (MAG-6236; Avi, 2026-12-08,
+ticket 5256: a 301-303 hop on a write stays "may have run"): the write reached the url, and a
+redirect does not prove the node behind it did not run the transaction first, so
+`unclearWriteOutcomeFor` reads the copy as "may have run" and the client gets the router's
+unclear-write reply. Beside another copy's answer under a 2xx that the transaction is already in a
+mempool (Cosmos's code 19), the redirect does not make the write unknown by itself, as a 503 does
+not (`mainsHandling`): that answer goes back as it came. A broadcast that is not a write is not
+stateful and keeps the 502. It is the
+upstream's answer, not a router protocol error (`isProtocolFailure`). The checks (boot verification, the spec re-verifier, `smart-router
 health`, `smart-router test`) send through chainlib's REST proxy with the same policy, so a url that
 redirects off-site fails its checks as it fails its relays.
 
 **A read fault's endpoint strike counts only once another provider answered the same request.** A
-2xx that is not the node's answer and a redirect not followed are held in the request's
+read's 2xx that is not the node's answer and a read's redirect not followed are held in the request's
 `readFaultHolder`, as a GraphQL read's errors-document fault is (MAG-5417): the endpoint strike
 (`--bench-after`) counts only once another provider answered the same request, and not at all when
 none did. The provider's score is not held: `shouldFailSessionForResult` scores an unfollowed
 redirect (an error) and a non-JSON 2xx (a retryable node error no carve-out excuses) at once. The
-read is still retried.
+read is still retried. A write's or a broadcast's redirect not followed is not held: its strike
+counts at once.
 
-**What the client gets when no provider's redirect was followed** is the router's own 502, with main's
-sentence for no answer: `no answer from upstream: the url answered with a redirect, which the router
-does not follow`. Nothing of the redirect reaches the client: no `Location`, no body. The REST endpoint
+**What the client gets when no provider's redirect was followed** on a read, and on a broadcast that is not a write, is the router's own 502, in Part I's
+envelope with the sentence for no answer (MAG-5255): `NO_PROVIDER_ANSWER`, `No provider answered this
+request.` Nothing of the redirect reaches the client: no `Location`, no body. The REST endpoint
 poller follows the same rule as a read and fails its poll on a redirect it did not follow, so a url's
 polls and relays agree.
 

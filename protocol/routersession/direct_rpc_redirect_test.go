@@ -231,9 +231,10 @@ func TestDoHTTPRequest_ARESTReadFollowsARedirectToItsOwnSiteOnly(t *testing.T) {
 	})
 
 	// A write follows its own site's 307 or 308 only (Avi, 2026-12-08): Go sends it again with the same
-	// method and body, and the server that answered it did not take it, so the transaction reaches the
-	// target once. A 301, 302 or 303 would turn it into a GET without its body, and a redirect off the
-	// url's own site would send it somewhere the operator did not configure: neither is followed.
+	// method and body, and the server that answered it says it did not take it, so the transaction
+	// reaches the target once. A 301, 302 or 303 would turn it into a GET without its body, and a
+	// redirect off the url's own site would send it somewhere the operator did not configure: neither
+	// is followed.
 	write := func(t *testing.T, doer HTTPDirectRPCDoer, method, url string) *HTTPDirectRPCResponse {
 		t.Helper()
 		response, err := doer.DoHTTPRequest(context.Background(), HTTPRequestParams{Method: method, URL: url, Body: []byte(`{"tx":"00"}`), ContentType: "application/json", Redirects: RESTRedirects(false)})

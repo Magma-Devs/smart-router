@@ -44,6 +44,16 @@ func TestSourceMustBeAPinnedDefinitionOnTheAllowlist(t *testing.T) {
 		"https://github.com/paritytech/polkadot-sdk/blob/polkadot-v1.26.0/x.rs":                           "",                    // the version tag on the same commit as polkadot-stable2611
 		"https://github.com/paritytech/polkadot-sdk/tree/polkadot-stable2506/substrate/client/rpc-api":    "not a tag or commit", // no version number in the name: cite its polkadot-vX.Y.Z tag or commit
 		"https://github.com/paritytech/substrate-api-sidecar/tree/master/src/services/transaction":        "not a tag or commit",
+		"https://github.com/IntersectMBO/cardano-ledger/blob/cardano-ledger-conway-1.20.0.0/x.hs":         "",
+		"https://github.com/IntersectMBO/cardano-ledger/tree/master/eras/conway":                          "not a tag or commit",
+		"https://github.com/stellar/stellar-horizon/blob/v30.0.1/internal/codes/main.go#L65-L66":          "",
+		"https://github.com/stellar/stellar-horizon/tree/master/internal/codes":                           "not a tag or commit",
+		"https://github.com/tezos/tezos-mirror/blob/39d08eeeb69828966bfa4eba86d7c9aa6bf759a6/src/x.ml":    "", // octez-v26.0's commit
+		"https://github.com/tezos/tezos-mirror/blob/master/src/x.ml":                                      "is not a commit",
+		"https://github.com/tezos/tezos-mirror/blob/v2222.2/src/x.ml":                                     "is not a commit",               // one of the test mirror's tags: a version number, no release
+		"https://github.com/tezos/tezos-mirror/blob/octez-v26.0/src/x.ml":                                 "is not a commit",               // a release's tag, but the mirror's tags are not trusted: cite its commit
+		"https://github.com/Tezos/Tezos-Mirror/blob/39d08ee/src/x.ml":                                     "",                              // a short commit, the origin in any case
+		"https://gitlab.com/tezos/tezos/-/blob/octez-v26.0/src/x.ml":                                      "not on the router's allowlist", // Octez's own GitLab: cite the mirror
 		"https://github.com/anza-xyz/agave/blob/master/rpc-client-api/src/custom_error.rs":                "not a tag or commit",
 		"https://github.com/anza-xyz/agave/blob/main/x.rs":                                                "not a tag or commit",
 		"https://github.com/anza-xyz/agave":                                                               "cites a file or folder at a tag or commit",
