@@ -304,3 +304,74 @@ func TestUntrackedByDesign_SharedURL_KeepsTheDecisionWhenTheTrackerCannotBeCreat
 	require.NoError(t, err)
 	require.Equal(t, lookups, parser.lookups.Load(), "the headless endpoint is not decided, or logged, again")
 }
+
+func methodsEndpoint(url string, methods ...string) *routersession.Endpoint {
+	listed := make(map[string]struct{}, len(methods))
+	for _, method := range methods {
+		listed[method] = struct{}{}
+	}
+	return &routersession.Endpoint{NetworkAddress: url, Enabled: true, Methods: listed}
+}
+
+// MAG-5861: a url whose methods list leaves out the method the head is read with gets no tracker
+// and is sent nothing: the router sends it only the methods its list names. The head method is
+// the spec's GET_BLOCKNUM on ETH1 and the wrapper's own request on Solana. A list that names the
+// head method keeps the tracker.
+func TestUntrackedByDesign_MethodsListLeavesOutTheHeadMethod(t *testing.T) {
+	cases := []struct {
+		name     string
+		chainID  string
+		endpoint *routersession.Endpoint
+		tracked  bool
+	}{
+		{"ETH1, list without eth_blockNumber", "ETH1", methodsEndpoint("http://eth-call-only:8545", "eth_call"), false},
+		{"ETH1, list with eth_blockNumber", "ETH1", methodsEndpoint("http://eth-call-and-head:8545", "eth_call", "eth_blockNumber"), true},
+		{"SOLANA, list without getLatestBlockhash", "SOLANA", methodsEndpoint("http://svm-balance-only:8899", "getBalance"), false},
+		{"SOLANA, list with getLatestBlockhash", "SOLANA", methodsEndpoint("http://svm-balance-and-head:8899", "getBalance", "getLatestBlockhash"), true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			m := newETHMonitor(t, ctx, newRealChainParser(t, c.chainID, spectypes.APIInterfaceJsonRPC), c.chainID)
+			conn := &countingConnection{mockDirectRPCConnection: mockDirectRPCConnection{url: c.endpoint.NetworkAddress}}
+
+			tracker, err := m.GetOrCreateTracker("p", c.endpoint, conn)
+			require.NoError(t, err)
+			require.Equal(t, c.tracked, tracker != nil)
+			require.Equal(t, !c.tracked, m.IsUntrackedByDesign(c.endpoint.NetworkAddress))
+			if c.tracked {
+				return
+			}
+			state, lastErr, _ := m.GetTrackerState(c.endpoint.NetworkAddress)
+			require.Equal(t, EndpointChainTrackerNotTrackedByDesign, state)
+			require.Empty(t, lastErr, "by design is not an error")
+			time.Sleep(300 * time.Millisecond)
+			require.Zero(t, conn.sent.Load(), "no head poll reaches a url whose list leaves the head method out")
+		})
+	}
+}
+
+// Two providers can list one url, one with a methods list that leaves the head method out and one
+// with no list. The url follows the endpoint that can read the head, as it does for a standalone
+// add-on url: the list is part of the endpoint's shape.
+func TestUntrackedByDesign_SharedURL_MethodsListFollowsTheEndpointThatHasAHead(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m := newETHMonitor(t, ctx, newRealChainParser(t, "ETH1", spectypes.APIInterfaceJsonRPC), "ETH1")
+
+	const url = "http://shared-node:8545"
+	conn := &mockDirectRPCConnection{url: url}
+	listed := methodsEndpoint(url, "eth_call")
+	tracker, err := m.GetOrCreateTracker("listed-provider", listed, conn)
+	require.NoError(t, err)
+	require.Nil(t, tracker)
+	require.True(t, m.IsSettledUntracked(listed))
+	base := &routersession.Endpoint{NetworkAddress: url, Enabled: true}
+	require.False(t, m.IsSettledUntracked(base), "an endpoint with no list is another shape")
+
+	tracker, err = m.GetOrCreateTracker("base-provider", base, conn)
+	require.NoError(t, err)
+	require.NotNil(t, tracker, "the url is tracked for the endpoint that can read its head")
+	require.False(t, m.IsUntrackedByDesign(url))
+}

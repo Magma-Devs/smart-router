@@ -390,7 +390,9 @@ func (a ProviderAdmission) Rerun() ProviderAdmission {
 // URLAsked reports whether this pass sent the node url at this position a request: it
 // was dialed, or a check ran on it rather than keeping its verdict from an earlier pass.
 // A url left out because it is held off (ErrNotAskedHeldOff), or one a retry kept whole
-// without dialing, was not. Only a pass's admission knows; any other answers false.
+// without dialing, was not. A verdict the url took from another url of its provider
+// (checkedAt) says nothing either way: a url whose every check is one is only dialed, as a
+// url with no checks is. Only a pass's admission knows; any other answers false.
 func (a ProviderAdmission) URLAsked(index int) bool {
 	if index >= len(a.pass) {
 		return false
@@ -399,7 +401,8 @@ func (a ProviderAdmission) URLAsked(index int) bool {
 	if outcome.err != nil {
 		return !errors.Is(outcome.err, ErrNotAskedHeldOff)
 	}
-	return len(outcome.checks) == 0 || slices.ContainsFunc(outcome.checks, func(c checkOutcome) bool { return !c.kept })
+	own := ownChecks(outcome.checks)
+	return len(own) == 0 || slices.ContainsFunc(own, func(c checkOutcome) bool { return !c.kept })
 }
 
 // URLRefusalRan reports whether this pass itself found what refuses the node url at this
@@ -1208,6 +1211,9 @@ type VerificationResult struct {
 	Severity string `json:"severity"`
 	Ok       bool   `json:"ok"`
 	Error    string `json:"error,omitempty"`
+	// CheckedOn names the provider's url whose verdict this url took, when its methods list
+	// leaves out the method the check needs (MAG-5861). Empty when the url was asked itself.
+	CheckedOn string `json:"checked_on,omitempty"`
 }
 
 // NodeURLValidation is one node url's health outcome, verified over its own
@@ -1286,8 +1292,12 @@ func (o verifyOptions) kept(index int) *nodeUrlOutcome {
 type checkOutcome struct {
 	verification VerificationContainer
 	err          error
-	// kept is a verdict a retry kept from an earlier pass instead of running the check.
+	// kept is a verdict a retry kept from an earlier pass instead of running the check, or one
+	// taken from another url of the provider (checkedAt).
 	kept bool
+	// checkedAt names the provider's url whose verdict this is, when the url's methods list
+	// leaves out the method the check needs and that url runs the check (MAG-5861).
+	checkedAt string
 }
 
 // inconclusive reports whether a verdict decided nothing about the node: a rate limit,
@@ -1312,6 +1322,9 @@ type nodeUrlOutcome struct {
 	// unknown are the names in the url's addons the spec does not define. The url is
 	// verified without them, and admission refuses each as a service.
 	unknown []string
+	// borrowed are the checks the url left to another url of its provider (leaveToSiblings).
+	// resolveBorrowed adds their verdicts to checks once the pass is over.
+	borrowed []borrowedCheck
 }
 
 func (o nodeUrlOutcome) report(index int, admission ProviderAdmission) NodeURLValidation {
@@ -1333,6 +1346,7 @@ func (o nodeUrlOutcome) report(index int, admission ProviderAdmission) NodeURLVa
 			Extension: check.verification.Extension,
 			Severity:  EffectiveSeverity(check.verification).String(),
 			Ok:        check.err == nil,
+			CheckedOn: check.checkedAt,
 		}
 		if check.err != nil {
 			verification.Error = reportText(check.err)
@@ -1524,6 +1538,7 @@ func admit(outcomes []nodeUrlOutcome, logRefusals bool) (ProviderAdmission, erro
 // order.
 func (cf *ChainFetcher) verifyNodeUrls(ctx context.Context, opts verifyOptions) []nodeUrlOutcome {
 	outcomes := make([]nodeUrlOutcome, len(cf.endpoint.NodeUrls))
+	cover := cf.methodCoverOf()
 	var wg sync.WaitGroup
 	for _, positions := range connectionGroups(cf.endpoint.NodeUrls) {
 		wg.Add(1)
@@ -1535,11 +1550,12 @@ func (cf *ChainFetcher) verifyNodeUrls(ctx context.Context, opts verifyOptions) 
 					outcomes[index] = group.notAsked(cf.endpoint.NodeUrls[index])
 					continue
 				}
-				outcomes[index] = group.verify(ctx, cf.endpoint.NodeUrls[index], opts, opts.kept(index))
+				outcomes[index] = group.verify(ctx, index, cf.endpoint.NodeUrls[index], opts, opts.kept(index), cover)
 			}
 		}()
 	}
 	wg.Wait()
+	resolveBorrowed(outcomes, opts)
 	return outcomes
 }
 
@@ -1629,30 +1645,23 @@ func (g *connectionGroup) notAsked(url common.NodeUrl) nodeUrlOutcome {
 // With kept, the url's outcome in the pass a retry keeps verdicts from, it re-runs only
 // the checks in opts.only that it failed, and keeps the verdicts of the rest. A url with
 // none of them to re-run is not dialed: its outcome is kept whole.
-func (g *connectionGroup) verify(ctx context.Context, url common.NodeUrl, opts verifyOptions, kept *nodeUrlOutcome) (outcome nodeUrlOutcome) {
+//
+// A check outside the url's methods list that another url of the provider runs itself is not asked
+// here (leaveToSiblings): the pass gives the url that url's verdict once every url is verified
+// (resolveBorrowed, MAG-5861).
+func (g *connectionGroup) verify(ctx context.Context, index int, url common.NodeUrl, opts verifyOptions, kept *nodeUrlOutcome, cover methodCover) (outcome nodeUrlOutcome) {
 	outcome.url, outcome.served, outcome.provider = url, url, g.cf.providerName()
 	utils.FormatDebug("starting validation for url", utils.LogAttr("endpoint", outcome.logName()))
-	url, err := ServedAs(g.parser, url)
+	served, url, unknown, verifications, socket, err := g.cf.urlChecks(g.parser, url)
+	outcome.served, outcome.unknown = served, unknown
 	if err != nil {
 		outcome.err = err
 		return outcome
 	}
-	outcome.served = url
-	url.Addons, outcome.unknown = DefinedServices(g.parser, url.Addons)
-	verifications, err := g.cf.nodeUrlVerifications(g.parser, url)
-	if err != nil {
-		// Listing a url's checks fails only on add-ons the spec does not define,
-		// which DefinedServices has just dropped.
-		outcome.err = chargedTo(CheckUnsupportedAddon, err)
-		return outcome
-	}
-	verifications = inCostOrder(verifications)
-	socket := IsWebSocketURL(url.Url)
-	if socket {
-		verifications = socketVerifications(g.parser, verifications)
-	} else if len(verifications) == 0 {
+	if !socket && len(verifications) == 0 {
 		utils.FormatWarning("no verifications for url", nil, utils.LogAttr("endpoint", outcome.logName()))
 	}
+	verifications, outcome.borrowed = g.leaveToSiblings(index, url, verifications, cover, outcome.logName())
 
 	// The checks this pass runs, and the verdicts it keeps for the others. A due check
 	// runs again where this url failed it. A url that passed it keeps that verdict when
@@ -1664,7 +1673,7 @@ func (g *connectionGroup) verify(ctx context.Context, url common.NodeUrl, opts v
 	toRun := verifications
 	if kept != nil {
 		keptVerdicts = make(map[string]error, len(kept.checks))
-		for _, check := range kept.checks {
+		for _, check := range ownChecks(kept.checks) {
 			keptVerdicts[verdictKey(check.verification)] = check.err
 		}
 		toRun = nil
@@ -1678,11 +1687,13 @@ func (g *connectionGroup) verify(ctx context.Context, url common.NodeUrl, opts v
 		}
 		if len(toRun) == 0 {
 			whole := *kept
-			whole.checks = make([]checkOutcome, len(kept.checks))
-			for i, check := range kept.checks {
+			own := ownChecks(kept.checks)
+			whole.checks = make([]checkOutcome, len(own))
+			for i, check := range own {
 				check.kept = true
 				whole.checks[i] = check
 			}
+			whole.borrowed = outcome.borrowed
 			return whole
 		}
 	}
@@ -1706,7 +1717,7 @@ func (g *connectionGroup) verify(ctx context.Context, url common.NodeUrl, opts v
 		// The deadline passed before this url's turn, on a connection another url kept
 		// busy: nothing is asked, and every check below is not run.
 		outcome.head = spectypes.NOT_APPLICABLE
-	case needHead || (opts.readEveryHead && readsOwnHead(g.parser, url, socket)):
+	case needHead || (opts.readEveryHead && readsOwnHead(g.parser, url, socket) && !headLeftOut(g.parser, url)):
 		outcome.head, outcome.headErr = g.head(ctx, router, url)
 	case kept != nil:
 		outcome.head, outcome.headErr = kept.head, kept.headErr
