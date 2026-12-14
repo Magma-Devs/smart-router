@@ -3,6 +3,7 @@ package chainlib
 import (
 	"encoding/json"
 
+	"github.com/magma-Devs/smart-router/protocol/common"
 	types "github.com/magma-Devs/smart-router/types/spec"
 )
 
@@ -20,6 +21,15 @@ func GetComputeUnits(chainMessage ChainMessageForSend) uint64 {
 
 func GetStateful(chainMessage ChainMessageForSend) uint32 {
 	return chainMessage.GetApi().Category.Stateful
+}
+
+// SendsOnce reports whether chainMessage is a write its spec marks send-once (SpecCategory.SendOnce,
+// MAG-5975): it goes to one provider, once, instead of to every provider at once. Only a write can
+// be one. The router loads a send-once api stateful whatever the spec says (keeper's write-method
+// lock), so a send-once method never reaches the read path, where it would be retried and hedged.
+func SendsOnce(chainMessage ChainMessageForSend) bool {
+	category := chainMessage.GetApi().Category
+	return category.SendOnce && category.Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS
 }
 
 // BatchElement is one request of a JSON-RPC or Tendermint RPC batch as the parser read it: whether

@@ -7078,6 +7078,11 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 	// Which api this is, so selection keeps it off a url restricted to other methods and sends
 	// it to the urls restricted to it (a node url's `methods` list, MAG-5667).
 	sessionOpts.Method = protocolMessage.GetApi().GetName()
+	// A write its spec marks send-once goes to one provider instead of every provider at once
+	// (MAG-5975). It stays a write for everything else here: the state machine selects Stateful for
+	// it, so it is never retried or hedged, and it keeps the write budget, the cache exclusion and
+	// the write outcome.
+	sessionOpts.SendOnce = chainlib.SendsOnce(protocolMessage)
 	// With router-select-provider-allow-retry the selection is a first choice: a selected provider
 	// with no url for the method is passed over for the rest of the pool (MAG-5857).
 	sessionOpts.SelectedProviderMayFailOver = selectedProvider != "" && relaycore.SelectProviderAllowsRetry(directiveHeaders)
