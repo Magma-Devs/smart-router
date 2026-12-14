@@ -47,6 +47,33 @@ import (
 //   - Tron: TronGrid's getnowblock and getblockbynum (api.trongrid.io, nile.trongrid.io,
 //     api.shasta.trongrid.io), whose transactions carry the txID java-tron computed beside
 //     raw_data_hex.
+//
+// More, read on 14 December 2026 (MAG-6229):
+//
+//   - Bitcoin: mempool.space's API (mainnet, testnet3, testnet4), a block's txids and each
+//     transaction's raw hex, one segwit and one legacy transaction where the block had both.
+//   - Bitcoin Cash: Blockchair (mainnet), a block's transaction list and its raw transaction API.
+//     BCHT is testnet3 (its spec checks testnet3's block 1500206): an Electrum Cash server's
+//     blockchain.transaction.id_from_pos and transaction.get (blackie.c3-soft.com), and the
+//     tbch.loping.net explorer lists the same txid.
+//   - Tron's broadcasttransaction: TronGrid's gettransactionbyid of the transactions above, which gives
+//     raw_data in JSON as java-tron writes it, with visible false and true.
+//   - The relay chains: Statescan's signed extrinsics (polkadot-api, kusama-api, westend-api and
+//     paseo-api.statescan.io), each with its hash, and the extrinsic's bytes from chain_getBlock on the
+//     chain's public node (rpc.polkadot.io, kusama-rpc.polkadot.io, westend-rpc.polkadot.io,
+//     pas-rpc.stakeworld.io). Paseo's relay chain now runs from a new genesis.
+//   - Kusama Asset Hub, Paseo Asset Hub and Polymesh testnet: Substrate API Sidecar 20.14.1, run
+//     against each chain's public node, whose block's extrinsics carry the hash Sidecar computed, and
+//     its extrinsics-raw, their bytes. Polymesh's testnet indexer (testnet-graphql.polymesh.live)
+//     lists the same hash.
+//   - Celestia: CometBFT's tx_search (mainnet, and Mocha at rpc.celestia-mocha.com), which gives a
+//     plain transaction's bytes, and a blob transaction's inner transaction, beside the hash the node
+//     computed. Mocha's nodes now report the chain ID mocha-5, where lava-specs names mocha-4.
+//   - Stellar v0 envelopes: mainnet's from SDF's history archive (history.stellar.org, the checkpoint
+//     at ledger 24999936), a transaction set beside the results archive's hashes; testnet's, a v0
+//     envelope submitted to SDF's testnet for this, and the hash Horizon gave it.
+//   - The Cosmos chains: testdata/rest_tx_hash/cosmos_vectors.json, each from tx_search on a public
+//     node whose network is the spec's chain ID.
 const (
 	// ledger 65837340
 	restTxStellarMainnetTxEnvelope = "AAAAAgAAAADmEc3HhkMZPgH3NGN/BR8aw9fbNzRTE2n7ClcWkU7tSwAAA+gD7JkaAAAAAgAAAAEAAAAAAAAAAAAAAABrFAAlAAAAAAAAAAEAAAAAAAAACAAAAAAq2GL8Uvtu0incwVcr4m5xpogLjEFtFARO8IoQJasicwAAAAAAAAABkU7tSwAAAEB5orHHercGjnqK3HCu6UYl/+nWBR3R8t6YqoQsfGJw3f2uhemRNU+8fz3E7vA+VaLhpF7nvvuLsJg/YLLgfNQK"
@@ -114,6 +141,93 @@ const (
 	restTxTronShastaRawData   = "0a02faf5220892dcd69e009d8bbf40acd1ebb7a4345aae01081f12a9010a31747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e54726967676572536d617274436f6e747261637412740a15411b48f41c6dd88f9f127b2074c179b94c5365e52812154142a1e39aefa49290f2b3f9ed688d7cecf86cd6e02244a9059cbb000000000000000000000000ee9c3a6adc4a77f7d24a327fd48001d95c44069800000000000000000000000000000000000000000000000000000000002625a070d8b381b1a43490018087a70e"
 	restTxTronShastaSignature = "50e78623965b59a7caf692c9e4117c0d5212abd550c691017955e6340b686a2e669add0186d0eaa4ce9484cd9735dc8c0d849d1b1e847ff9a61475bd26eb34ee01"
 	restTxTronShastaTxID      = "09f0a659bdafd87a727f1293e656484dfb5f591f3bffa7a01d910b14aaacdd78"
+
+	// mainnet, block 980160
+	restTxBitcoinMainnetSegwitTx   = "01000000000101b13810b27e2453436b1f0e70489335f405177ae607ee61a4238dc263b14068350100000000fdffffff0281de1e000000000017a91485e53250aa46dfa32d1f9eaf8074151d8d7f285787b18c350000000000160014bbbfeced16fa6fc91ba91a7f37827557304096940247304402202ec92348bd2b030324e2999f80c41ff26eb58996e758199ad2a8e5c125c03e21022002f6c6b0f5b1db1336991b276c24db7b1fc48e77f65458a66cfb524cffc530a2012102e8bdf6e03c8806777213810b751418014a1c49df4b859355dd96285e8bae80c800000000"
+	restTxBitcoinMainnetSegwitTxID = "84e52b83b2e084c9c10deb1789699d5c64b1b402d698b26ae758142934054c22"
+
+	// mainnet, block 980160
+	restTxBitcoinMainnetLegacyTx   = "020000000190c8a2a4012518f7de59f78ef297a8f7eb36af41c8d74f567731898f399e2e8d000000006a47304402203edcb328746e36c77cd21c2ac4d7c871d4714a6321f160b16df6c837bb7bf01d0220284499d29e6e7352cf7b9b979d0c3ae03f9913e496c83f2a6cac6854de65468d012102f854c5018e072c51ebaaf11af624dc5ff32cfe0ef42a0cef3b45c15b9e95895affffffff01697b050000000000160014b1d0d2c97d583b60d186343efd5f08d16714b86a00000000"
+	restTxBitcoinMainnetLegacyTxID = "48a7e2f5544c48130ac29a841e15e6c5b275c860f4e2b486c7c4223be9f2b52f"
+
+	// testnet3, block 5415871
+	restTxBitcoinTestnet3SegwitTx   = "02000000000101039a196ca1f80708a49dd79f9749ed3f6623102747f1c2a666ff3a53512c39420000000000fdffffff02204e000000000000160014ddb813605db0b7bd5dde46beaf05b97c2aebf5dc10e06b0500000000160014e3aa653fc235dc451c4da78ad90907e67f4ed560024730440220221543f6157f8437a495d80e94e6cd06196735a7b131416cdd4ffa5e3786255a02203505ea475b8cdab6a8746dfefcfe3ecc9b91f46b6ae017d529657fb8c2e58c42012103b22ee36570b3c71d41419fd7a02dbbf88594ecef3716ac4e7286fde59b3241fdbba35200"
+	restTxBitcoinTestnet3SegwitTxID = "60fab9ec6dd6720f937ae121dae7eb4f5f80af7060c76717207aba134bea6567"
+
+	// testnet3, block 5415871
+	restTxBitcoinTestnet3LegacyTx   = "010000000133a60974fbb3fc89e1e38d769f1cc9fe3406f4cca7942559e33a44b7a1ca68ed090000006a47304402201861694639e5f3637109a0dbfc9f2183a3e5be21cb7157d23e93ca23b2823775022026dee2758d49b653610c9c8f41eebdf0b589e2e069ec5f497cfdb7dcbe22255e01210391e31beaab24cd17970da9581ed3fd67488d695cdffb0b4f63fa6edac0cab1f5ffffffff0a22020000000000001976a9145349477c38387c4878445a453377504f2f2b323288ac22020000000000001976a91478367958756166764b416e2b3351576d5869636588ac22020000000000001976a914584a3146496d6c7a6b4c39462b6d65794b57687688ac22020000000000001976a91469747846732b636c7a5a5151697033396d5a2b7188ac22020000000000001976a9146259335264454943564a5779746f3d7c32377c2388ac22020000000000001976a9144254432d5553442034363837372e30303c3c2d3288ac22020000000000001976a914393532373e3e232323232323232323232323232388ac22020000000000001976a9144254432d5553442323232323232323232323232388ac22020000000000001976a914b15dc77858baa905544219b3ca386029aefb476988acce85fd06000000001976a9144eb9825646d458062d1b59dcc7d54747fe1ded5a88ac00000000"
+	restTxBitcoinTestnet3LegacyTxID = "1590b593d42e07ae28fd3db20b0af503395ef546ee366c277035278bccf59edb"
+
+	// testnet4, block 166472
+	restTxBitcoinTestnet4SegwitTx   = "02000000000101271b75850303e2ac7f5ac021e6d3e73171ba34c329ddd9f655c103177b1d53590200000000fdffffff02e56204280100000016001474989e7a3caad0d2d0512190970bffc1e59e352f84617e000000000016001435ae9b83cfc3cb3077daddb7ca9dca91aa5818780247304402200c3f8dcbc15dde99b4b5885b0d0c103d270f6351d55290ebc03e6751e6825135022021ba3fd3ad95b5bd57cbdbb02f83bca770b12b07de3c9be88e53762f562ff09c012103969c3de0925060419beab99299feb1ba2d9f06d2a2b9c11a5cdbd1de71e6c855468a0200"
+	restTxBitcoinTestnet4SegwitTxID = "2a724005d64784e7a8f55e87cbf13a179981c4659f3c33e1fec2e0797f799111"
+
+	// testnet4, block 166471
+	restTxBitcoinTestnet4LegacyTx   = "01000000011530864c5a427c32589711048b81742d6e6c64bd2cfb8bbcaa6f3f93e58f2bb8020000006b483045022100c52248b6b36f80bc6773b7168c2af324ff18cf7a954fd004f6e0db0b21f2c91102201a4de4846b52971667f5f11fcfc8030f48148dd0f179294f00ad20c46c471a14012102fc8b38fcfbe70ff84f162457caaad9b32978093b8e2f59fd86cd4ccdba431bd8ffffffff0139be01000000000017a914aaa916f97e7a3df9250aa4a53d176ea0e3d941928700000000"
+	restTxBitcoinTestnet4LegacyTxID = "b297b058ab6d1d5265d608d729539b88a54a0327956a426fc92c55c873277853"
+
+	// block 981710
+	restTxBitcoinCashMainnetTx   = "010000000136bb9e112b487c39d3bacd7589758bf26c5430722d69d8af2bca722af509ea65010000006b483045022100c4975bf4081e090d37b8b9a4f651eb0d5e89d184f5b97e26d195ffd7f0179f07022022e063f3f4b8cede1ab7fe0053bee0bbec49c61041ac1392d551120ca0c852a9412102ffb6e3a91efc2d28db91af83b2cd6062901d2ae2d6f369500697606f763697b0ffffffff02929c250e000000001976a914b5e1b24f8007f09b602083bd28fb8c7bf4bdd49188ac2cc4db00000000001976a9146ed30109f77ee85c04544cf70d5424f6ccd39cf788ac00000000"
+	restTxBitcoinCashMainnetTxID = "f99aca58e856f854f1f22f0775373eb165d6449d1d8b081c13283c2aa48c5f7c"
+
+	// testnet3, block 1740888
+	restTxBitcoinCashTestnetTx   = "0100000001b60de4600cff3ecf880c0c0e46499113fe2a21a75cf2feb94cd3a828b89b16d3010000006441d39216ef5caaabea5e5d46d833b5cef2f1149cacfb88e795d656d2b66516f64bd3b2842d69ca91cb9fe609d6cd73401d6d73e7042e3a0901d985dd57c0f16ac941210342ab0c92f7fa165d20da67e56d4e5c673a6fd1139acd6d2051a14fb4e395858afeffffff02a8840f00000000001976a914bd57036e2f0f5001597f3c760ebb55fe43404df888ac08ffbd32170000001976a914b6ab871fa941bb8a0ba7ecc9743c876f21f2de7988ac57901a00"
+	restTxBitcoinCashTestnetTxID = "06bd449595f116bbbf19deff3b79ce01706bb52ab6b78ee4fa92007a4f103df1"
+
+	restTxTronMainnetRawDataJSON        = `{"ref_block_bytes":"ebad","ref_block_hash":"f0495e97353e1bd2","expiration":1796473188000,"contract":[{"parameter":{"value":{"owner_address":"41ed6edf8c2c177b62c0873d754e2fdc554698016e","to_address":"412f8a451cfb19e00f646f2117ae8a9c2bde6a7c8b","amount":1},"type_url":"type.googleapis.com/protocol.TransferContract"},"type":"TransferContract"}]}`
+	restTxTronNileRawDataJSON           = `{"ref_block_bytes":"9a78","ref_block_hash":"177934bd1eca4841","expiration":1796473990635,"contract":[{"parameter":{"value":{"owner_address":"41780d55bc46ed2cb9fb220729ff509c7edae9ab96","to_address":"41afd29106e74d1855b42f1a212fe821547ff5ad72","amount":60},"type_url":"type.googleapis.com/protocol.TransferContract"},"type":"TransferContract"}],"timestamp":1796472889053}`
+	restTxTronShastaRawDataJSON         = `{"ref_block_bytes":"faf5","ref_block_hash":"92dcd69e009d8bbf","expiration":1796487178412,"contract":[{"parameter":{"value":{"owner_address":"411b48f41c6dd88f9f127b2074c179b94c5365e528","contract_address":"4142a1e39aefa49290f2b3f9ed688d7cecf86cd6e0","data":"a9059cbb000000000000000000000000ee9c3a6adc4a77f7d24a327fd48001d95c44069800000000000000000000000000000000000000000000000000000000002625a0"},"type_url":"type.googleapis.com/protocol.TriggerSmartContract"},"type":"TriggerSmartContract"}],"timestamp":1796472855000,"fee_limit":30000000}`
+	restTxTronMainnetVisibleRawDataJSON = `{"ref_block_bytes":"ebad","ref_block_hash":"f0495e97353e1bd2","expiration":1796473188000,"contract":[{"parameter":{"value":{"owner_address":"TXcdy8VnfkXMwfthTCqnrsTMsjjSnPESNc","to_address":"TEJaQEwggCvaJbjm6ZHB6b2HaCXXP8pPrC","amount":1},"type_url":"type.googleapis.com/protocol.TransferContract"},"type":"TransferContract"}]}`
+
+	// Polkadot relay chain, block 34302860, extrinsic 2
+	restTxPolkadotExtrinsic = "0x1d038400140c7606ec887b9eed4af2f9ab73d884aca13560960365a8c374dc12fae8d8530156cf51ad8887816f5f972e996d057c8a70dfeefe9e5f05c6b7e250727d44ad0cf2f397f1d3098ee0c0c814b615219a178568bfc5367faee2d9c7afaaa535248375000000016303040c0004000000073a9f7a980313000000079d4f3dcc010104040e010204000100c91f0813010000079d4f3dcc01000d01020400010100140c7606ec887b9eed4af2f9ab73d884aca13560960365a8c374dc12fae8d853a22348a84970"
+	restTxPolkadotHash      = "0x19bac3a265d000c05554685ccbe25750e36f1590341dcd9df0cd8feb6bc023ae"
+
+	// Kusama relay chain, block 36498080, extrinsic 2
+	restTxKusamaExtrinsic = "0x950284005a6d7f535277a3eff6a42a9d3df8d11ea2fd13217b0678ec1488fce7c69f0a1601ecf2a18917d89995a114cb157b872bb1b4bca7660b3cd993857c9b1f3bdf3a7535c405936406d8a91a26cfee1536f762a08f5f5a10872ba6dcd97153e1dc1d8eb501000000630905000100a10f05000101005a6d7f535277a3eff6a42a9d3df8d11ea2fd13217b0678ec1488fce7c69f0a16050400000007d47a6eb3080000000000"
+	restTxKusamaHash      = "0x852e3ec006e6440b3fb081d864f730b37521a49e06121233557fb7aa447b7fa0"
+
+	// Westend relay chain, block 34176025, extrinsic 2
+	restTxWestendExtrinsic = "0x49028400207ecd96dd52aef4df38010d5d78a7900a5751e927c492108b4103f16684da4701f625866fc8970fc5ea5164cd65a489e49c2543a0d8185ab6bd5aa0d3aeb04b6a0e5e56efab4c1f59a6c49371cf61f426b050768654ef67ef4b1653e520eb1489540192fa0200000004030092d9a77d1df37348f886454908c26557b741afbeac2c3d835476b9089b1f1c7402286bee"
+	restTxWestendHash      = "0x39c18c129debb9fa54d9a970b0c3ac0682b4e1a70c4ae9ebba798b6cbf7fcb1e"
+
+	// Paseo relay chain, block 2298608, extrinsic 2
+	restTxPaseoExtrinsic = "0x45028400ae38fbc3eead0339bf28582de783235a881b45706fe2c8ae40624ac00e0d52fd0084f0af975a980bae3ecc4eb22627475764c51d07f77068c65345697cafb424cf978466a7c53357f05050dfe8c3c71911350dfddc19ba423ffc74afac1b50230ac50210000005030088fc3cb29e61e1d5f8ede24a75d9ad1d28c4953fdfe4e93b3ea3edfec5ea96300700e40b5402"
+	restTxPaseoHash      = "0x3c763bb41ab3fb2e974e2c63aaa4f6cc9da93df4f05537412eda1edaf76e7f62"
+
+	// Kusama Asset Hub, block 25047357, extrinsic 2
+	restTxKusamaAssetHubExtrinsic = "0x15048400e82d6ee00859ad0354e1862cd7cc2524941258a8b07c953856ea33631918067f01a03bc90f8c41adf567e12da2fdc841e739ae48b336095d737e9feec0a05d6848b3e7fc05fefa37199ac9499d72e34d52256e9742fdf1e009824f490646a80b8e1603556b000000280410591254b4f89d9d0616dcdab71c8c44c1f65f84ac28563ba7e523d856dfe5893c131b98280000591254b4f89d9d0616dcdab71c8c44c1f65f84ac28563ba7e523d856dfe5893c131b99280000591238c33fc12487302ed8990b520d090c15eca594130290a2fabcb33831d9f8e45992280000591238c33fc12487302ed8990b520d090c15eca594130290a2fabcb33831d9f8e45993280000"
+	restTxKusamaAssetHubHash      = "0x15a1fbeca228a09e4384c37e1dab7bbba301522c18570ea31e8ede77e66711f7"
+
+	// Paseo Asset Hub, block 17022658, extrinsic 2
+	restTxPaseoAssetHubExtrinsic = "0x51028400e21bb02f2a82cb1113ff10693093377672925b23f047624c0cfa7a24a8609841010eb41c529bf7c9834d9898b12e9b91a8f84507829b04ed5734ca8d4f1a65c8492fe4f84cf02b4e5fcc43f602f8c3201d5ddee4c26dffa89c218fa53acbc4588e3503edb40000000a030025b308d9f2bb158e90e151bd7fc5c7676568196deeeeeeeeeeeeeeeeeeeeeeee0b00203d88792d"
+	restTxPaseoAssetHubHash      = "0x3af03042ee181adc9fcfd0802bbbe63e32f9dee1e0f2945abff56f0f2c85195f"
+
+	// Polymesh testnet, block 27138312, extrinsic 1
+	restTxPolymeshTestnetExtrinsic = "0xb90284006006edc19f2bccce180dd461aad04f985f195c88e2978edf8e990a84fae9b68800ed9b60a6ee44c99bd5ec83aaf0606548315089aa2291f2369c970d8175124d124ea08123d052a9bae0687db0266a4976337be0a52708eab25ca87d200d1c3d028b6a0800000528002d0599d80df3ec701503d715c6fb0a792a266d6985fb448f02c978d4762c18e5a10f013000000000000000000000000000000000000000000000000000000000000000"
+	restTxPolymeshTestnetHash      = "0x5752560a6694e586840c18389024012d7a1d1619b34666cccf2135a307b70388"
+
+	// celestia, block 16803729: the inner transaction of a blob transaction
+	restTxCelestiaMainnetPayForBlobsTxBytes   = "Cp8BCpwBCiAvY2VsZXN0aWEuYmxvYi52MS5Nc2dQYXlGb3JCbG9icxJ4Ci9jZWxlc3RpYTEyajVsbXB5anp5aGphbXc1amFkNjkydW52dGxheDN6NWt4enFtNRIdAAAAAAAAAAAAAAAAAAAAAAAAAHNvbGF4eS1zb3YaAQ0iIOB/mfDlIND0Bp/gOl4Ycyu2l/0xPbvAM9QXCoNXR3DKQgEBEskBClIKRgofL2Nvc21vcy5jcnlwdG8uc2VjcDI1NmsxLlB1YktleRIjCiEC2QTTTtfavfbXwFumG3983nRwMoBX7+zZGNYoZ6YPVTgSBAoCCAEY2IFAEnMKCwoEdXRpYRIDMzEwEPLbBBovY2VsZXN0aWExMmo1bG1weWp6eWhqYW13NWphZDY5MnVudnRsYXgzejVreHpxbTUiL2NlbGVzdGlhMTl3cTM5dnlndnlqbW0zd2xtNm41a3ZudTljdzd3MnQ1a2wzZmYyGkBeyBOLD9yaaTGZCOP+2Y+kOBtwnIvywJltBft0RAI5Uyl0Z2PH8Epz2B9jkSMhUgcLq3gyBS1jUBKb680KCvux"
+	restTxCelestiaMainnetPayForBlobsHash      = "B30462339219EE3105ACB5A866B4487F026373BA421E89F22DD0F5C3B6C1E8B0"
+	restTxCelestiaMainnetPayForBlobsNamespace = "00000000000000000000000000000000000000736f6c6178792d736f76"
+
+	// celestia, block 16803727
+	restTxCelestiaMainnetTxBytes = "CqMBCpQBChwvY29zbW9zLmJhbmsudjFiZXRhMS5Nc2dTZW5kEnQKL2NlbGVzdGlhMWh4dWxkbGd5M2F4N24wNnZxbms3eGptcGFuZmNwcHZwbWE4NHE2Ei9jZWxlc3RpYTFxcDI1NWc4M3JtY2Q0bjRwazRkbmFxNWduMGVoZmFwa2ZtcTI1cRoQCgR1dGlhEgg1MDI0MDA1NhIKMzkwNDg2MjIxMRJoClEKRgofL2Nvc21vcy5jcnlwdG8uc2VjcDI1NmsxLlB1YktleRIjCiECLH7Xahwrd9T2IVNIejVBkIoiMm22n4mrCe2S89fb8qcSBAoCCAEY/SISEwoNCgR1dGlhEgUyNTAwMBCQoQ8aQOGzbWJcHUzTgcHwA2AUtyCKT0DeQYRszigsOsuzbakJFkNp5RwrN/Uvy0DUDZqBRd2WvD31ggiljEUoWQCf3ng="
+	restTxCelestiaMainnetHash    = "0BF4A217DE5E4A486E917A84C65C1C39AB76293318340FFB906BC7233E6C7C82"
+
+	// mocha-5, block 3523093: the inner transaction of a blob transaction
+	restTxCelestiaMochaPayForBlobsTxBytes   = "Cp8BCpwBCiAvY2VsZXN0aWEuYmxvYi52MS5Nc2dQYXlGb3JCbG9icxJ4Ci9jZWxlc3RpYTF3YXl2ZzQ0c25oNzBuOWtjZzVoMHM0d2pqNzh2M3p6eDkwYXc1bBIdAAAAAAAAAAAAAAAAAAAAAAAAAFBBQ1QtQkFUQ0gaAQ0iIN73TmsLQd3gqRLY0CaeP7lux2NN/0oE61l9He8ZHZAdQgEBEpgBClIKRgofL2Nvc21vcy5jcnlwdG8uc2VjcDI1NmsxLlB1YktleRIjCiEC5h6Tzg1APieir2D1Feb4zbmxBvcHgQOGYN5UQ/P2zrESBAoCCAEY0swuEkIKCwoEdXRpYRIDMjM4EOXPAxovY2VsZXN0aWExd2F5dmc0NHNuaDcwbjlrY2c1aDBzNHdqajc4djN6eng5MGF3NWwaQBbXoPe62Y6RK4QUlPXgrC5hhdVB4onxNoTs+TmD8FiyGOk4SApUErlhvwrUk5btQhe/374A4sM3KwYeDCdm1iU="
+	restTxCelestiaMochaPayForBlobsHash      = "A130FFC16DB50343FCA6D7A2E3AE972EDC30FB3102DC5F0289418A2A898B1961"
+	restTxCelestiaMochaPayForBlobsNamespace = "00000000000000000000000000000000000000504143542d4241544348"
+
+	// ledger 24999936, from SDF's history archive
+	restTxStellarMainnetV0Envelope = "AAAAAJAovADXbHWSCERfsKVGsCp4LOpEG6k0QgtRlbHVJGo/AAAAZAF51R8AAFGrAAAAAQAAAAAAAAAAAAAAAF05U6wAAAAAAAAAAQAAAAAAAAADAAAAAAAAAAFTTFQAAAAAAJQPK68UPPaXsYBL98BptE7vUcYrIrVseDjcjXOV5+6oAAAAAf6G4qAEbCPNOLMqugAAAAAGM3ahAAAAAAAAAAHVJGo/AAAAQNZ2qug9tlaGl6Tp8tbwVwJ19EUEiDKMiCkys2JlA2HgSUzU2JWfxpELezz1RBgveBb/YGXCdMJBDS/1JHW8pgU="
+	restTxStellarMainnetV0Hash     = "0a313e29c23e8ecc3cfcea1dd31ccacea8e336e06177ba012af76a9c4fa391b3"
+
+	// ledger 6248849
+	restTxStellarTestnetV0Envelope = "AAAAAKYisnO+8y0bW1AZ3WEPYd2P5lwQOSuyIHE8d7DfifWCAAAAZABfWZAAAAABAAAAAQAAAAAAAAAAAAAAAGsgIuQAAAAAAAAAAQAAAAAAAAABAAAAAKYisnO+8y0bW1AZ3WEPYd2P5lwQOSuyIHE8d7DfifWCAAAAAAAAAAAAmJaAAAAAAAAAAAHfifWCAAAAQHiLrHYhuGHObtINdjJ3LKGgtArRti8KCEev4wqU20hzbbM5RPlwoVQLu0KTU53PKRIRBIS7G1OG+c65ObYDxg4="
+	restTxStellarTestnetV0Hash     = "cbbb63315fc2e9ed5d043d317dd305039cbaff55b9d4502ebb40f46616efe30a"
 )
 
 // restTxStellarForm is a Horizon submit's body, the form Horizon reads.
@@ -141,10 +255,67 @@ func restTxHexBytes(t *testing.T, text string) string {
 }
 
 // restTxTronBroadcastBody is broadcasttransaction's body, the transaction as java-tron writes it in
-// JSON. java-tron builds the transaction from raw_data, so txID and raw_data_hex are the client's
-// claims.
-func restTxTronBroadcastBody(txID, rawData, signature string) string {
-	return `{"visible":false,"txID":"` + txID + `","raw_data_hex":"` + rawData + `","signature":["` + signature + `"]}`
+// JSON, with visible false. java-tron builds the transaction from raw_data, so txID and raw_data_hex
+// are the client's claims.
+func restTxTronBroadcastBody(txID, rawDataJSON, rawDataHex, signature string) string {
+	return `{"visible":false,"txID":"` + txID + `","raw_data":` + rawDataJSON + `,"raw_data_hex":"` + rawDataHex + `","signature":["` + signature + `"]}`
+}
+
+// restTxTronMainnetBroadcast is broadcasttransaction's body of the real mainnet transaction.
+func restTxTronMainnetBroadcast() string {
+	return restTxTronBroadcastBody(restTxTronMainnetTxID, restTxTronMainnetRawDataJSON, restTxTronMainnetRawData, restTxTronMainnetSignature)
+}
+
+// restTxUbiquityBody is a Ubiquity /tx/send body, the signed transaction in hex.
+func restTxUbiquityBody(tx string) string {
+	return `{"tx":"` + tx + `"}`
+}
+
+// restTxBitcoinSynthetic is a transaction with one input and one output, in hex: legacy when witness
+// is "", and otherwise with a segwit marker and flag and witness (hex) as its one input's witness.
+func restTxBitcoinSynthetic(witness string) string {
+	const (
+		version  = "02000000"
+		input    = "01" + "1111111111111111111111111111111111111111111111111111111111111111" + "00000000" + "00" + "ffffffff"
+		output   = "01" + "e803000000000000" + "00"
+		lockTime = "00000000"
+	)
+	if witness == "" {
+		return version + input + output + lockTime
+	}
+	return version + "0001" + input + output + witness + lockTime
+}
+
+// restTxProtoBytes is message with field num appended, of the bytes wire type, holding value.
+func restTxProtoBytes(message []byte, num protowire.Number, value []byte) []byte {
+	message = protowire.AppendTag(message, num, protowire.BytesType)
+	return protowire.AppendBytes(message, value)
+}
+
+// restTxCelestiaBlob is a Celestia Blob in the namespace the real MsgPayForBlobs names (namespace, its
+// version byte and 28-byte ID, in hex): the namespace ID, then 13 zero bytes for the data, the size
+// the message names. The data does not enter the hash, so it stands in for the blob, which no public
+// node serves.
+func restTxCelestiaBlob(t *testing.T, namespace string) []byte {
+	t.Helper()
+	raw, err := hex.DecodeString(namespace)
+	require.NoError(t, err)
+	require.Len(t, raw, 1+celestiaNamespaceIDSize, "a namespace: its version byte, then its ID")
+	return restTxProtoBytes(restTxProtoBytes(nil, 1, raw[1:]), 2, make([]byte, 13))
+}
+
+// restTxCelestiaBlobTx is the base64 of a blob transaction as celestia-app's client writes one
+// (celestia-core proto BlobTx): the real inner transaction (innerBase64), then the blobs, then the
+// type ID "BLOB".
+func restTxCelestiaBlobTx(t *testing.T, innerBase64 string, blobs ...[]byte) string {
+	t.Helper()
+	inner, err := base64.StdEncoding.DecodeString(innerBase64)
+	require.NoError(t, err)
+	blobTx := restTxProtoBytes(nil, 1, inner)
+	for _, blob := range blobs {
+		blobTx = restTxProtoBytes(blobTx, 2, blob)
+	}
+	return base64.StdEncoding.EncodeToString(restTxProtoBytes(blobTx, 3, []byte(celestiaBlobTxTypeID)))
 }
 
 // restTxTronBroadcastHexBody is broadcasthex's body: the whole Transaction in protobuf, raw_data
@@ -246,6 +417,81 @@ func TestRESTWriteTxHash_RealTransactions(t *testing.T) {
 		{"tron_mainnet", "TRX", "/wallet/broadcasthex", restTxTronBroadcastHexBody(t, restTxTronMainnetRawData, restTxTronMainnetSignature), restTxTronMainnetTxID},
 		{"tron_nile", "TRXN", "/wallet/broadcasthex", restTxTronBroadcastHexBody(t, restTxTronNileRawData, restTxTronNileSignature), restTxTronNileTxID},
 		{"tron_shasta", "TRXT", "/wallet/broadcasthex", restTxTronBroadcastHexBody(t, restTxTronShastaRawData, restTxTronShastaSignature), restTxTronShastaTxID},
+
+		// MAG-6229: the submits #917 left reply-only, and the vectors it left owed.
+		// Sidecar on the relay chains, on the Asset Hubs and Polymesh testnet with no vector before, and
+		// each Asset Hub's /rc/transaction, whose extrinsic is its relay chain's.
+		{"polkadot_relay", "POLKADOT", "/transaction", restTxSidecarBody(restTxPolkadotExtrinsic), restTxPolkadotHash},
+		{"westend_relay", "POLKADOTT", "/transaction", restTxSidecarBody(restTxWestendExtrinsic), restTxWestendHash},
+		{"kusama_asset_hub", "KUSAMAASSETHUB", "/transaction", restTxSidecarBody(restTxKusamaAssetHubExtrinsic), restTxKusamaAssetHubHash},
+		{"paseo_asset_hub", "POLKADOTASSETHUBP", "/transaction", restTxSidecarBody(restTxPaseoAssetHubExtrinsic), restTxPaseoAssetHubHash},
+		{"polymesh_testnet", "POLYMESHT", "/transaction", restTxSidecarBody(restTxPolymeshTestnetExtrinsic), restTxPolymeshTestnetHash},
+		{"polkadot_asset_hub_relay_chain", "POLKADOTASSETHUB", "/rc/transaction", restTxSidecarBody(restTxPolkadotExtrinsic), restTxPolkadotHash},
+		{"kusama_asset_hub_relay_chain", "KUSAMAASSETHUB", "/rc/transaction", restTxSidecarBody(restTxKusamaExtrinsic), restTxKusamaHash},
+		{"westend_asset_hub_relay_chain", "POLKADOTASSETHUBT", "/rc/transaction", restTxSidecarBody(restTxWestendExtrinsic), restTxWestendHash},
+		{"westend_asset_hub_relay_chain_as_kusamaassethubt", "KUSAMAASSETHUBT", "/rc/transaction", restTxSidecarBody(restTxWestendExtrinsic), restTxWestendHash},
+		{"paseo_asset_hub_relay_chain", "POLKADOTASSETHUBP", "/rc/transaction", restTxSidecarBody(restTxPaseoExtrinsic), restTxPaseoHash},
+		// Stellar's legacy v0 envelope.
+		{"stellar_mainnet_v0", "XLM", "/transactions", restTxStellarForm(restTxStellarMainnetV0Envelope), restTxStellarMainnetV0Hash},
+		{"stellar_mainnet_v0_async", "XLM", "/transactions_async", restTxStellarForm(restTxStellarMainnetV0Envelope), restTxStellarMainnetV0Hash},
+		{"stellar_testnet_v0", "XLMT", "/transactions", restTxStellarForm(restTxStellarTestnetV0Envelope), restTxStellarTestnetV0Hash},
+		// Ubiquity's /tx/send on each Bitcoin network, segwit and legacy, and on Bitcoin Cash's.
+		{"bitcoin_mainnet_segwit", "BTC", "/tx/send", restTxUbiquityBody(restTxBitcoinMainnetSegwitTx), restTxBitcoinMainnetSegwitTxID},
+		{"bitcoin_mainnet_legacy", "BTC", "/tx/send", restTxUbiquityBody(restTxBitcoinMainnetLegacyTx), restTxBitcoinMainnetLegacyTxID},
+		{"bitcoin_testnet3_segwit", "BTCT", "/tx/send", restTxUbiquityBody(restTxBitcoinTestnet3SegwitTx), restTxBitcoinTestnet3SegwitTxID},
+		{"bitcoin_testnet3_legacy", "BTCT", "/tx/send", restTxUbiquityBody(restTxBitcoinTestnet3LegacyTx), restTxBitcoinTestnet3LegacyTxID},
+		{"bitcoin_testnet4_segwit", "BTCT4", "/tx/send", restTxUbiquityBody(restTxBitcoinTestnet4SegwitTx), restTxBitcoinTestnet4SegwitTxID},
+		{"bitcoin_testnet4_legacy", "BTCT4", "/tx/send", restTxUbiquityBody(restTxBitcoinTestnet4LegacyTx), restTxBitcoinTestnet4LegacyTxID},
+		{"bitcoin_upper_case_hex", "BTC", "/tx/send", restTxUbiquityBody(strings.ToUpper(restTxBitcoinMainnetSegwitTx)), restTxBitcoinMainnetSegwitTxID},
+		{"bitcoin_cash_mainnet", "BCH", "/tx/send", restTxUbiquityBody(restTxBitcoinCashMainnetTx), restTxBitcoinCashMainnetTxID},
+		{"bitcoin_cash_testnet", "BCHT", "/tx/send", restTxUbiquityBody(restTxBitcoinCashTestnetTx), restTxBitcoinCashTestnetTxID},
+		// java-tron's broadcasttransaction, the transaction in JSON, with visible false and true.
+		{"tron_json_mainnet", "TRX", "/wallet/broadcasttransaction", restTxTronMainnetBroadcast(), restTxTronMainnetTxID},
+		{"tron_json_nile", "TRXN", "/wallet/broadcasttransaction", restTxTronBroadcastBody(restTxTronNileTxID, restTxTronNileRawDataJSON, restTxTronNileRawData, restTxTronNileSignature), restTxTronNileTxID},
+		{"tron_json_shasta", "TRXT", "/wallet/broadcasttransaction", restTxTronBroadcastBody(restTxTronShastaTxID, restTxTronShastaRawDataJSON, restTxTronShastaRawData, restTxTronShastaSignature), restTxTronShastaTxID},
+		{
+			"tron_json_mainnet_visible", "TRX", "/wallet/broadcasttransaction",
+			`{"visible":true,"txID":"` + restTxTronMainnetTxID + `","raw_data":` + restTxTronMainnetVisibleRawDataJSON + `,"raw_data_hex":"` + restTxTronMainnetRawData + `","signature":["` + restTxTronMainnetSignature + `"]}`,
+			restTxTronMainnetTxID,
+		},
+		// java-tron takes the recovery ID as 27 or 28 too, and a body with no txID.
+		{"tron_json_recovery_id_27", "TRX", "/wallet/broadcasttransaction", restTxTronBroadcastBody(restTxTronMainnetTxID, restTxTronMainnetRawDataJSON, restTxTronMainnetRawData, restTxTronMainnetSignature[:128]+"1b"), restTxTronMainnetTxID},
+		{"tron_json_recovery_id_28", "TRXN", "/wallet/broadcasttransaction", restTxTronBroadcastBody(restTxTronNileTxID, restTxTronNileRawDataJSON, restTxTronNileRawData, restTxTronNileSignature[:128]+"1c"), restTxTronNileTxID},
+		{"tron_json_no_txid", "TRX", "/wallet/broadcasttransaction", strings.Replace(restTxTronMainnetBroadcast(), `"txID":"`+restTxTronMainnetTxID+`",`, "", 1), restTxTronMainnetTxID},
+		// Celestia: a plain transaction's bytes, and a blob transaction's inner transaction.
+		{"celestia_mainnet_plain", "CELESTIA", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCelestiaMainnetTxBytes), restTxCelestiaMainnetHash},
+		{
+			"celestia_mainnet_blob", "CELESTIA", "/cosmos/tx/v1beta1/txs",
+			restTxCosmosBody(restTxCelestiaBlobTx(t, restTxCelestiaMainnetPayForBlobsTxBytes, restTxCelestiaBlob(t, restTxCelestiaMainnetPayForBlobsNamespace))),
+			restTxCelestiaMainnetPayForBlobsHash,
+		},
+		{
+			"celestia_mocha_blob", "CELESTIATM", "/cosmos/tx/v1beta1/txs",
+			restTxCosmosBody(restTxCelestiaBlobTx(t, restTxCelestiaMochaPayForBlobsTxBytes, restTxCelestiaBlob(t, restTxCelestiaMochaPayForBlobsNamespace))),
+			restTxCelestiaMochaPayForBlobsHash,
+		},
+		// Mocha's inner transaction sent bare: the node hashes its bytes (and the app refuses a
+		// MsgPayForBlobs with no blob, so nothing runs under it).
+		{"celestia_mocha_plain", "CELESTIATM", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCelestiaMochaPayForBlobsTxBytes), restTxCelestiaMochaPayForBlobsHash},
+		// Arabica runs Mocha's software, and no public node of it was found: Mocha's vector checks it.
+		{
+			"celestia_arabica_as_mocha", "CELESTIATA", "/cosmos/tx/v1beta1/txs",
+			restTxCosmosBody(restTxCelestiaBlobTx(t, restTxCelestiaMochaPayForBlobsTxBytes, restTxCelestiaBlob(t, restTxCelestiaMochaPayForBlobsNamespace))),
+			restTxCelestiaMochaPayForBlobsHash,
+		},
+		// A blob with a signer (share version 1), and two blobs: the inner transaction's hash still.
+		{
+			"celestia_blob_with_signer", "CELESTIA", "/cosmos/tx/v1beta1/txs",
+			restTxCosmosBody(restTxCelestiaBlobTx(t, restTxCelestiaMainnetPayForBlobsTxBytes, restTxProtoBytes(
+				protowire.AppendVarint(protowire.AppendTag(restTxCelestiaBlob(t, restTxCelestiaMainnetPayForBlobsNamespace), 3, protowire.VarintType), 1), 5, make([]byte, 20)))),
+			restTxCelestiaMainnetPayForBlobsHash,
+		},
+		{
+			"celestia_two_blobs", "CELESTIA", "/cosmos/tx/v1beta1/txs",
+			restTxCosmosBody(restTxCelestiaBlobTx(t, restTxCelestiaMainnetPayForBlobsTxBytes,
+				restTxCelestiaBlob(t, restTxCelestiaMainnetPayForBlobsNamespace), restTxCelestiaBlob(t, restTxCelestiaMochaPayForBlobsNamespace))),
+			restTxCelestiaMainnetPayForBlobsHash,
+		},
 		// A key written twice counts as written last, as the node's parser keeps it.
 		{"sidecar_key_written_twice", "POLKADOTASSETHUB", "/transaction", `{"tx":"0x00","tx":"` + restTxPolkadotAssetHubExtrinsic + `"}`, restTxPolkadotAssetHubHash},
 		// A key in other case is another key: Sidecar reads tx, never TX.
@@ -272,24 +518,16 @@ func TestRESTWriteTxHash_StellarNetworkIsTheChains(t *testing.T) {
 func TestRESTWriteTxHash_NoFormula(t *testing.T) {
 	for _, tc := range []struct{ chainID, path, body string }{
 		{"ETH1", "/transaction", restTxSidecarBody(restTxPolkadotAssetHubExtrinsic)},
-		{"BTC", "/tx/send", `{"rawTx":"0100"}`},
 		{"POLKADOTASSETHUB", "/transaction/dry-run", restTxSidecarBody(restTxPolkadotAssetHubExtrinsic)},
-		// A relay chain extrinsic: no relay chain vector checked the formula.
-		{"POLKADOTASSETHUB", "/rc/transaction", restTxSidecarBody(restTxPolkadotAssetHubExtrinsic)},
-		// The same Sidecar submit with no real vector of the chain's own.
-		{"POLKADOT", "/transaction", restTxSidecarBody(restTxPolkadotAssetHubExtrinsic)},
-		{"POLKADOTT", "/transaction", restTxSidecarBody(restTxPolkadotAssetHubExtrinsic)},
-		{"KUSAMAASSETHUB", "/transaction", restTxSidecarBody(restTxPolkadotAssetHubExtrinsic)},
-		{"POLKADOTASSETHUBP", "/transaction", restTxSidecarBody(restTxPolkadotAssetHubExtrinsic)},
-		{"POLYMESHT", "/transaction", restTxSidecarBody(restTxPolymeshExtrinsic)},
-		// A chain serving the broadcast path whose node no one checked, and Celestia's, which hashes
-		// some transactions otherwise (cosmosRESTExcluded).
+		// A chain serving the broadcast path whose node no one checked.
 		{"NEWCOSMOSCHAIN", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCosmosHubTxBytes)},
-		{"CELESTIA", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCosmosHubTxBytes)},
-		{"CELESTIATM", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCosmosHubTxBytes)},
-		// java-tron builds the transaction from raw_data in JSON: the body's raw_data_hex and txID
-		// are claims, so they name nothing (relay_end reads the reply's txid instead).
-		{"TRX", "/wallet/broadcasttransaction", restTxTronBroadcastBody(restTxTronMainnetTxID, restTxTronMainnetRawData, restTxTronMainnetSignature)},
+		// The same Ubiquity submit on chains whose serialization was not checked: Litecoin's MWEB,
+		// Zcash's v5 transactions.
+		{"LTC", "/tx/send", restTxUbiquityBody(restTxBitcoinMainnetLegacyTx)},
+		{"ZCASH", "/tx/send", restTxUbiquityBody(restTxBitcoinMainnetLegacyTx)},
+		{"DOGE", "/tx/send", restTxUbiquityBody(restTxBitcoinMainnetLegacyTx)},
+		// Bitcoin's other REST POST, an unsigned transaction's build.
+		{"BTC", "/tx/create", restTxUbiquityBody(restTxBitcoinMainnetLegacyTx)},
 		{"TEZOS", "/injection/block", restTxTezosBody(restTxTezosMainnetSigned)},
 		{"", "", ""},
 	} {
@@ -303,7 +541,7 @@ func TestRESTWriteTxHash_NoFormula(t *testing.T) {
 func TestRESTWriteTxHash_UnreadableBodies(t *testing.T) {
 	stellarEnvelope, err := base64.StdEncoding.DecodeString(restTxStellarMainnetTxEnvelope)
 	require.NoError(t, err)
-	v0Envelope := append([]byte{0, 0, 0, 0}, stellarEnvelope[4:]...)
+	unknownTypeEnvelope := append([]byte{0, 0, 0, 1}, stellarEnvelope[4:]...)
 	badSignatureSize := append([]byte{}, stellarEnvelope...)
 	badSignatureSize[len(badSignatureSize)-64-4+3] = 65 // the last signature's length, over 64
 	lastFourZero := append([]byte{}, stellarEnvelope...)
@@ -311,6 +549,42 @@ func TestRESTWriteTxHash_UnreadableBodies(t *testing.T) {
 	cardano := restTxHexBytes(t, restTxCardanoMainnetCBOR)
 	require.True(t, strings.HasSuffix(cardano, "\xf5\xf6"), "the case under test: the validity flag, then no auxiliary data")
 	cardanoBreaks := strings.TrimSuffix(cardano, "\xf5\xf6") + "\xff\xff\xf6"
+
+	// Bitcoin: the real legacy transaction with its input count, 1, written in three bytes.
+	require.Equal(t, "01", restTxBitcoinMainnetLegacyTx[8:10], "the case under test: one input, its count in one byte")
+	bitcoinLongCount := restTxBitcoinMainnetLegacyTx[:8] + "fd0100" + restTxBitcoinMainnetLegacyTx[10:]
+	require.Equal(t, "0001", restTxBitcoinMainnetSegwitTx[8:12], "the case under test: a segwit marker and flag")
+	bitcoinFlagTwo := restTxBitcoinMainnetSegwitTx[:8] + "0002" + restTxBitcoinMainnetSegwitTx[12:]
+
+	// Tron: the real mainnet transaction with one part changed.
+	tronBody := restTxTronMainnetBroadcast()
+	tronVisible := `{"visible":true,"raw_data":` + restTxTronMainnetVisibleRawDataJSON + `,"raw_data_hex":"` + restTxTronMainnetRawData + `","signature":["` + restTxTronMainnetSignature + `"]}`
+	require.True(t, strings.HasSuffix(restTxTronMainnetRawData, "1801"), "the case under test: the amount, 1, last")
+	tronOtherAmount := strings.TrimSuffix(restTxTronMainnetRawData, "1801") + "1802"
+	const tronOwner, tronTo = "41ed6edf8c2c177b62c0873d754e2fdc554698016e", "412f8a451cfb19e00f646f2117ae8a9c2bde6a7c8b"
+	const tronOwnerBase58 = "TXcdy8VnfkXMwfthTCqnrsTMsjjSnPESNc"
+	require.Contains(t, restTxTronMainnetRawDataJSON, `"owner_address":"`+tronOwner+`"`)
+	require.Contains(t, restTxTronMainnetVisibleRawDataJSON, `"owner_address":"`+tronOwnerBase58+`"`)
+	var tronContract struct {
+		Contract []json.RawMessage `json:"contract"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(restTxTronMainnetRawDataJSON), &tronContract))
+	tronTwoContracts := strings.Replace(tronBody, string(tronContract.Contract[0]), string(tronContract.Contract[0])+","+string(tronContract.Contract[0]), 1)
+
+	// Celestia: blob transactions not in their plain form. Each is one some reading of a BlobTx takes
+	// otherwise, or one celestia-core does not unwrap and that names no hash as plain bytes either.
+	celestiaInner, err := base64.StdEncoding.DecodeString(restTxCelestiaMainnetPayForBlobsTxBytes)
+	require.NoError(t, err)
+	celestiaBlob := restTxCelestiaBlob(t, restTxCelestiaMainnetPayForBlobsNamespace)
+	celestiaBlobTx := func(fields ...[]byte) string {
+		return restTxCosmosBody(base64.StdEncoding.EncodeToString(slices.Concat(fields...)))
+	}
+	field := func(num protowire.Number, value []byte) []byte { return restTxProtoBytes(nil, num, value) }
+	blobType := field(3, []byte(celestiaBlobTxTypeID))
+	shortNamespace := restTxProtoBytes(restTxProtoBytes(nil, 1, make([]byte, celestiaNamespaceIDSize+1)), 2, []byte("data"))
+	dataTwice := restTxProtoBytes(celestiaBlob, 2, []byte("data"))
+	signerVarint := protowire.AppendVarint(protowire.AppendTag(append([]byte{}, celestiaBlob...), 5, protowire.VarintType), 1)
+	unknownBlobField := restTxProtoBytes(celestiaBlob, 6, []byte("x"))
 
 	cases := []struct {
 		name, chainID, path, body string
@@ -325,7 +599,7 @@ func TestRESTWriteTxHash_UnreadableBodies(t *testing.T) {
 		{"stellar_json", "XLM", "/transactions", `{"tx":"` + restTxStellarMainnetTxEnvelope + `"}`},
 		{"stellar_bad_escape", "XLM", "/transactions", `tx=%zz`},
 		{"stellar_not_base64", "XLM", "/transactions", `tx=!!!!`},
-		{"stellar_v0_envelope", "XLM", "/transactions", restTxStellarForm(base64.StdEncoding.EncodeToString(v0Envelope))},
+		{"stellar_unknown_envelope_type", "XLM", "/transactions", restTxStellarForm(base64.StdEncoding.EncodeToString(unknownTypeEnvelope))},
 		{"stellar_unaligned", "XLM", "/transactions", restTxStellarForm(base64.StdEncoding.EncodeToString(stellarEnvelope[:len(stellarEnvelope)-1]))},
 		{"stellar_signature_over_64", "XLM", "/transactions", restTxStellarForm(base64.StdEncoding.EncodeToString(badSignatureSize))},
 		// A last signature ending in four zero bytes also reads as an empty signatures array at the
@@ -369,6 +643,63 @@ func TestRESTWriteTxHash_UnreadableBodies(t *testing.T) {
 		{"cosmos_blob_tx", "COSMOSHUB", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCelestiaWrapped(t, celestiaBlobTxTypeID))},
 		{"cosmos_index_wrapper", "COSMOSHUB", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCelestiaWrapped(t, celestiaIndexWrapperTypeID))},
 		{"cosmos_not_protobuf", "COSMOSHUB", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(base64.StdEncoding.EncodeToString([]byte{0xff, 0xff}))},
+
+		// Bitcoin: bytes bitcoind's decoder refuses, or reads as other bytes.
+		{"bitcoin_empty", "BTC", "/tx/send", ``},
+		{"bitcoin_no_tx", "BTC", "/tx/send", `{}`},
+		{"bitcoin_tx_not_a_string", "BTC", "/tx/send", `{"tx":5}`},
+		{"bitcoin_not_hex", "BTC", "/tx/send", restTxUbiquityBody("zz")},
+		{"bitcoin_0x_prefix", "BTC", "/tx/send", restTxUbiquityBody("0x" + restTxBitcoinMainnetLegacyTx)},
+		{"bitcoin_trailing_byte", "BTC", "/tx/send", restTxUbiquityBody(restTxBitcoinMainnetLegacyTx + "00")},
+		{"bitcoin_missing_byte", "BTC", "/tx/send", restTxUbiquityBody(restTxBitcoinMainnetSegwitTx[:len(restTxBitcoinMainnetSegwitTx)-2])},
+		{"bitcoin_compact_size_not_shortest", "BTC", "/tx/send", restTxUbiquityBody(bitcoinLongCount)},
+		{"bitcoin_segwit_flag_not_one", "BTC", "/tx/send", restTxUbiquityBody(bitcoinFlagTwo)},
+		// Every witness stack empty: the node's "Superfluous witness record".
+		{"bitcoin_segwit_witness_all_empty", "BTC", "/tx/send", restTxUbiquityBody(restTxBitcoinSynthetic("00"))},
+		// No input: on a segwit chain the zero is a marker whose flag is zero, and on Bitcoin Cash no
+		// transaction at all.
+		{"bitcoin_no_input", "BTC", "/tx/send", restTxUbiquityBody("02000000" + "00" + "00" + "00000000")},
+		{"bitcoin_cash_no_input", "BCH", "/tx/send", restTxUbiquityBody("02000000" + "00" + "00" + "00000000")},
+		// Bitcoin Cash reads no witness: a segwit transaction's marker is a count of no input.
+		{"bitcoin_cash_segwit", "BCH", "/tx/send", restTxUbiquityBody(restTxBitcoinMainnetSegwitTx)},
+		// Ubiquity's parser is not public: a key in another case may be read as tx, or not.
+		{"bitcoin_key_in_other_case", "BTC", "/tx/send", `{"TX":"` + restTxBitcoinMainnetLegacyTx + `"}`},
+		{"bitcoin_key_in_two_cases", "BTC", "/tx/send", `{"tx":"` + restTxBitcoinMainnetLegacyTx + `","Tx":"` + restTxBitcoinMainnetSegwitTx + `"}`},
+
+		// Tron's broadcasttransaction: a claim no signature proves.
+		{"tron_json_txid_not_raw_data_hex", "TRX", "/wallet/broadcasttransaction", restTxTronBroadcastBody(restTxTronNileTxID, restTxTronMainnetRawDataJSON, restTxTronMainnetRawData, restTxTronMainnetSignature)},
+		{"tron_json_txid_not_a_string", "TRX", "/wallet/broadcasttransaction", strings.Replace(tronBody, `"txID":"`+restTxTronMainnetTxID+`"`, `"txID":5`, 1)},
+		// raw_data_hex changed, and txID left out: the signature recovers to another key than the owner's.
+		{
+			"tron_json_raw_data_hex_changed", "TRX", "/wallet/broadcasttransaction",
+			`{"raw_data":` + restTxTronMainnetRawDataJSON + `,"raw_data_hex":"` + tronOtherAmount + `","signature":["` + restTxTronMainnetSignature + `"]}`,
+		},
+		{"tron_json_owner_not_the_signer", "TRX", "/wallet/broadcasttransaction", strings.Replace(tronBody, `"owner_address":"`+tronOwner+`"`, `"owner_address":"`+tronTo+`"`, 1)},
+		{"tron_json_owner_0x", "TRX", "/wallet/broadcasttransaction", strings.Replace(tronBody, `"owner_address":"`+tronOwner+`"`, `"owner_address":"0x`+tronOwner+`"`, 1)},
+		{"tron_json_owner_base58_not_visible", "TRX", "/wallet/broadcasttransaction", strings.Replace(tronVisible, `"visible":true`, `"visible":false`, 1)},
+		{"tron_json_owner_hex_visible", "TRX", "/wallet/broadcasttransaction", strings.Replace(tronBody, `"visible":false`, `"visible":true`, 1)},
+		{"tron_json_visible_not_a_boolean", "TRX", "/wallet/broadcasttransaction", strings.Replace(tronVisible, `"visible":true`, `"visible":"true"`, 1)},
+		{"tron_json_owner_bad_checksum", "TRX", "/wallet/broadcasttransaction", strings.Replace(tronVisible, tronOwnerBase58, tronOwnerBase58[:len(tronOwnerBase58)-1]+"d", 1)},
+		{"tron_json_two_contracts", "TRX", "/wallet/broadcasttransaction", tronTwoContracts},
+		{"tron_json_no_raw_data", "TRX", "/wallet/broadcasttransaction", `{"raw_data_hex":"` + restTxTronMainnetRawData + `","signature":["` + restTxTronMainnetSignature + `"]}`},
+		{"tron_json_no_signature", "TRX", "/wallet/broadcasttransaction", strings.Replace(tronBody, `"signature":["`+restTxTronMainnetSignature+`"]`, `"signature":[]`, 1)},
+		{"tron_json_signature_short", "TRX", "/wallet/broadcasttransaction", strings.Replace(tronBody, restTxTronMainnetSignature, restTxTronMainnetSignature[:128], 1)},
+		{"tron_json_recovery_id_2", "TRX", "/wallet/broadcasttransaction", strings.Replace(tronBody, restTxTronMainnetSignature, restTxTronMainnetSignature[:128]+"02", 1)},
+		{"tron_json_raw_data_hex_not_hex", "TRX", "/wallet/broadcasttransaction", strings.Replace(tronBody, restTxTronMainnetRawData, "zz", 1)},
+
+		// Celestia: a plain transaction no reading unwraps names its bytes' hash; anything else names none.
+		{"celestia_index_wrapper", "CELESTIA", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCelestiaWrapped(t, celestiaIndexWrapperTypeID))},
+		{"celestia_not_protobuf", "CELESTIA", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(base64.StdEncoding.EncodeToString([]byte{0xff, 0xff}))},
+		{"celestia_blob_type_twice", "CELESTIA", "/cosmos/tx/v1beta1/txs", celestiaBlobTx(field(1, celestiaInner), field(2, celestiaBlob), blobType, blobType)},
+		{"celestia_blob_inner_twice", "CELESTIA", "/cosmos/tx/v1beta1/txs", celestiaBlobTx(field(1, celestiaInner), field(1, celestiaInner), field(2, celestiaBlob), blobType)},
+		{"celestia_blob_inner_empty", "CELESTIA", "/cosmos/tx/v1beta1/txs", celestiaBlobTx(field(1, nil), field(2, celestiaBlob), blobType)},
+		{"celestia_blob_no_blob", "CELESTIA", "/cosmos/tx/v1beta1/txs", celestiaBlobTx(field(1, celestiaInner), blobType)},
+		{"celestia_blob_unknown_field", "CELESTIA", "/cosmos/tx/v1beta1/txs", celestiaBlobTx(field(1, celestiaInner), field(2, celestiaBlob), blobType, field(4, []byte("x")))},
+		{"celestia_blob_namespace_not_28_bytes", "CELESTIA", "/cosmos/tx/v1beta1/txs", celestiaBlobTx(field(1, celestiaInner), field(2, shortNamespace), blobType)},
+		{"celestia_blob_field_twice", "CELESTIA", "/cosmos/tx/v1beta1/txs", celestiaBlobTx(field(1, celestiaInner), field(2, dataTwice), blobType)},
+		{"celestia_blob_signer_not_bytes", "CELESTIA", "/cosmos/tx/v1beta1/txs", celestiaBlobTx(field(1, celestiaInner), field(2, signerVarint), blobType)},
+		{"celestia_blob_unknown_blob_field", "CELESTIA", "/cosmos/tx/v1beta1/txs", celestiaBlobTx(field(1, celestiaInner), field(2, unknownBlobField), blobType)},
+		{"celestia_blob_not_protobuf", "CELESTIA", "/cosmos/tx/v1beta1/txs", celestiaBlobTx(field(1, celestiaInner), field(2, []byte{0xff}), blobType)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -394,7 +725,11 @@ func TestRESTWriteTxHash_TruncatedBodiesNeverPanic(t *testing.T) {
 		{"CARDANO", "/tx/submit", restTxHexBytes(t, restTxCardanoMainnetCBOR), true},
 		{"TEZOS", "/injection/operation", restTxTezosBody(restTxTezosMainnetSigned), true},
 		{"TRX", "/wallet/broadcasthex", restTxTronBroadcastHexBody(t, restTxTronMainnetRawData, restTxTronMainnetSignature), true},
+		{"TRX", "/wallet/broadcasttransaction", restTxTronMainnetBroadcast(), true},
 		{"COSMOSHUB", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCosmosHubTxBytes), true},
+		{"CELESTIA", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCelestiaBlobTx(t, restTxCelestiaMainnetPayForBlobsTxBytes, restTxCelestiaBlob(t, restTxCelestiaMainnetPayForBlobsNamespace))), true},
+		{"BTC", "/tx/send", restTxUbiquityBody(restTxBitcoinMainnetSegwitTx), true},
+		{"XLM", "/transactions", restTxStellarForm(restTxStellarMainnetV0Envelope), false},
 	}
 	for _, b := range bodies {
 		for cut := range len(b.body) {
@@ -504,7 +839,9 @@ const restTxSpecJSON = `{
       {"name": "/wallet/broadcasttransaction", "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": 1}},
       {"name": "/wallet/broadcasthex", "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": 1}},
       {"name": "/tx/submit", "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": 1}},
-      {"name": "/injection/operation", "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": 1}}
+      {"name": "/injection/operation", "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": 1}},
+      {"name": "/rc/transaction", "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": 1}},
+      {"name": "/tx/send", "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": 1}}
     ]
   }]
 }`
@@ -563,24 +900,34 @@ func TestRelayEnd_RESTWriteTxHashReplyThenRequest(t *testing.T) {
 
 		// A chain with no formula and no reader names none.
 		{"no_formula", "ETH1", "/transaction", restTxSidecarBody(restTxPolkadotAssetHubExtrinsic), "", ""},
-		// The same Sidecar submit with no formula of its own: only its reply's hash.
-		{"sidecar_reply_only", "KUSAMAASSETHUB", "/transaction", restTxSidecarBody(restTxPolkadotAssetHubExtrinsic), `{"hash":"` + restTxPolkadotAssetHubHash + `"}`, restTxPolkadotAssetHubHash},
-		{"sidecar_reply_only_no_reply", "KUSAMAASSETHUB", "/transaction", restTxSidecarBody(restTxPolkadotAssetHubExtrinsic), "", ""},
+		// The Sidecar submits #917 left reply-only: the formula's hash with no reply, and the reply's
+		// when it names another.
+		{"kusama_asset_hub_no_reply", "KUSAMAASSETHUB", "/transaction", restTxSidecarBody(restTxKusamaAssetHubExtrinsic), "", restTxKusamaAssetHubHash},
+		{"kusama_asset_hub_reply_disagrees", "KUSAMAASSETHUB", "/transaction", restTxSidecarBody(restTxKusamaAssetHubExtrinsic), `{"hash":"` + restTxPolkadotAssetHubHash + `"}`, restTxPolkadotAssetHubHash},
+		{"relay_chain_no_reply", "POLKADOTASSETHUB", "/rc/transaction", restTxSidecarBody(restTxPolkadotExtrinsic), "", restTxPolkadotHash},
 
-		// Celestia's node hashes a blob transaction's inner transaction, and its reply names that
-		// hash: the request names none, so the reply's stands, and with no reply there is none.
+		// Ubiquity's /tx/send: the formula's txid with no reply or an error, and the reply's id when
+		// it names another.
+		{"ubiquity_no_reply", "BTC", "/tx/send", restTxUbiquityBody(restTxBitcoinMainnetSegwitTx), "", restTxBitcoinMainnetSegwitTxID},
+		{"ubiquity_reply_disagrees", "BTC", "/tx/send", restTxUbiquityBody(restTxBitcoinMainnetSegwitTx), restTxUbiquityReply(restTxBitcoinMainnetLegacyTxID), restTxBitcoinMainnetLegacyTxID},
+		{"ubiquity_error_names_none", "BCHT", "/tx/send", restTxUbiquityBody(restTxBitcoinCashTestnetTx), restTxUbiquityError, restTxBitcoinCashTestnetTxID},
+
+		// Celestia's node hashes a blob transaction's inner transaction, and its reply names that hash.
 		{"celestia_blob_reply", "CELESTIA", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCelestiaWrapped(t, celestiaBlobTxTypeID)), restTxCosmosReply(restTxCosmosHubHash), restTxCosmosHubHash},
-		{"celestia_blob_no_reply", "CELESTIA", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCelestiaWrapped(t, celestiaBlobTxTypeID)), "", ""},
-		// Celestia is excluded: not even a plain transaction gets the request's hash.
-		{"celestia_plain_no_reply", "CELESTIA", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCosmosHubTxBytes), "", ""},
+		{"celestia_blob_no_reply", "CELESTIA", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCelestiaWrapped(t, celestiaBlobTxTypeID)), "", restTxCosmosHubHash},
+		{"celestia_plain_no_reply", "CELESTIA", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCelestiaMainnetTxBytes), "", restTxCelestiaMainnetHash},
+		// An index wrapper names none from the request: the reply's, and with none, none.
+		{"celestia_index_wrapper_no_reply", "CELESTIA", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCelestiaWrapped(t, celestiaIndexWrapperTypeID)), "", ""},
 		// With no tx_bytes the request names none: the reply's.
 		{"cosmos_no_tx_bytes", "COSMOSHUB", "/cosmos/tx/v1beta1/txs", `{"tx":{"body":{}},"mode":"BROADCAST_MODE_SYNC"}`, restTxCosmosReply(relayEndCosmosHash), relayEndCosmosHash},
 
-		// java-tron's broadcasttransaction has no formula: the txid its reply carries names the
-		// transaction java-tron built; with no reply, or one that names no hash, there is none.
-		{"tron_json_reply", "TRX", "/wallet/broadcasttransaction", restTxTronBroadcastBody(restTxTronNileTxID, restTxTronMainnetRawData, restTxTronMainnetSignature), restTxTronReply(restTxTronMainnetTxID), restTxTronMainnetTxID},
-		{"tron_json_no_reply", "TRX", "/wallet/broadcasttransaction", restTxTronBroadcastBody(restTxTronNileTxID, restTxTronMainnetRawData, restTxTronMainnetSignature), "", ""},
-		{"tron_json_reply_not_a_hash", "TRX", "/wallet/broadcasttransaction", restTxTronBroadcastBody(restTxTronNileTxID, restTxTronMainnetRawData, restTxTronMainnetSignature), `{"result":true,"txid":"not a hash"}`, ""},
+		// java-tron's broadcasttransaction: the formula's txid where the signature proves the claim;
+		// a body whose txID is not its raw_data_hex's names none, so only its reply's.
+		{"tron_json_no_reply", "TRX", "/wallet/broadcasttransaction", restTxTronMainnetBroadcast(), "", restTxTronMainnetTxID},
+		{"tron_json_reply_disagrees", "TRX", "/wallet/broadcasttransaction", restTxTronMainnetBroadcast(), restTxTronReply(restTxTronNileTxID), restTxTronNileTxID},
+		{"tron_json_claim_unproved_reply", "TRX", "/wallet/broadcasttransaction", restTxTronBroadcastBody(restTxTronNileTxID, restTxTronMainnetRawDataJSON, restTxTronMainnetRawData, restTxTronMainnetSignature), restTxTronReply(restTxTronMainnetTxID), restTxTronMainnetTxID},
+		{"tron_json_claim_unproved_no_reply", "TRX", "/wallet/broadcasttransaction", restTxTronBroadcastBody(restTxTronNileTxID, restTxTronMainnetRawDataJSON, restTxTronMainnetRawData, restTxTronMainnetSignature), "", ""},
+		{"tron_json_reply_not_a_hash", "TRX", "/wallet/broadcasttransaction", restTxTronMainnetBroadcast(), `{"result":true,"txid":"not a hash"}`, restTxTronMainnetTxID},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -609,6 +956,14 @@ func restTxTronReply(txID string) string {
 func restTxCosmosReply(hash string) string {
 	return `{"tx_response":{"height":"0","txhash":"` + hash + `","codespace":"","code":0,"data":"","raw_log":""}}`
 }
+
+// restTxUbiquityReply is Ubiquity's tx_receipt, and restTxUbiquityError its error, the example its
+// OpenAPI gives.
+func restTxUbiquityReply(txID string) string {
+	return `{"id":"` + txID + `"}`
+}
+
+const restTxUbiquityError = `{"type":"bad-request","code":16396,"title":"Bad Request","status":400,"detail":"only single destination transactions currently supported"}`
 
 // Each reply reader names the hash its node's reply carries, in the shapes the node software writes,
 // and nothing for a reply that carries none or one of another shape.
@@ -639,8 +994,14 @@ func TestRESTReplyTxHash(t *testing.T) {
 		{"tron_refusal", "TRX", "/wallet/broadcasttransaction", restTxTronRefusal(restTxTronMainnetTxID), restTxTronMainnetTxID},
 		// A body java-tron could not read is answered by Util.processError, with no txid.
 		{"tron_exception", "TRX", "/wallet/broadcasttransaction", `{"Error":"class com.alibaba.fastjson.JSONException : syntax error, pos 1"}`, ""},
+		{"ubiquity", "BTC", "/tx/send", restTxUbiquityReply(restTxBitcoinMainnetSegwitTxID), restTxBitcoinMainnetSegwitTxID},
+		{"ubiquity_upper_case", "BCH", "/tx/send", restTxUbiquityReply(strings.ToUpper(restTxBitcoinCashMainnetTxID)), restTxBitcoinCashMainnetTxID},
+		{"ubiquity_error", "BTCT4", "/tx/send", restTxUbiquityError, ""},
+		{"ubiquity_short", "BTC", "/tx/send", `{"id":"00"}`, ""},
+		{"ubiquity_0x", "BTC", "/tx/send", restTxUbiquityReply("0x" + restTxBitcoinMainnetSegwitTxID), ""},
 		// A chain or path with no reader names none, whatever its reply.
 		{"no_reader", "ETH1", "/transaction", `{"hash":"` + restTxPolkadotAssetHubHash + `"}`, ""},
+		{"ubiquity_unchecked_chain", "DOGE", "/tx/send", restTxUbiquityReply(restTxBitcoinMainnetSegwitTxID), ""},
 		{"cosmos_is_relay_ends", "COSMOSHUB", "/cosmos/tx/v1beta1/txs", restTxCosmosReply(restTxCosmosHubHash), ""},
 		{"empty", "TRX", "/wallet/broadcasttransaction", ``, ""},
 	}
@@ -677,12 +1038,16 @@ func TestWriteTxHash_REST(t *testing.T) {
 		},
 		// A rejected write's reply that names none: the formula's.
 		{"horizon_failed_names_none", "XLM", "/transactions", restTxStellarForm(restTxStellarMainnetTxEnvelope), restTxHorizonFailed, restTxStellarMainnetTxHash},
-		// The reply-only submit names the reply's hash, and nothing without one.
+		// A broadcasttransaction body whose claim no signature proves names the reply's hash, and
+		// nothing without one; one whose claim the signature proves names the formula's.
 		{
-			"tron_json_rejected", "TRX", "/wallet/broadcasttransaction", restTxTronBroadcastBody(restTxTronNileTxID, restTxTronMainnetRawData, restTxTronMainnetSignature),
+			"tron_json_rejected", "TRX", "/wallet/broadcasttransaction", restTxTronBroadcastBody(restTxTronNileTxID, restTxTronMainnetRawDataJSON, restTxTronMainnetRawData, restTxTronMainnetSignature),
 			restTxTronRefusal(restTxTronMainnetTxID), restTxTronMainnetTxID,
 		},
-		{"tron_json_no_reply", "TRX", "/wallet/broadcasttransaction", restTxTronBroadcastBody(restTxTronNileTxID, restTxTronMainnetRawData, restTxTronMainnetSignature), "", ""},
+		{"tron_json_claim_unproved_no_reply", "TRX", "/wallet/broadcasttransaction", restTxTronBroadcastBody(restTxTronNileTxID, restTxTronMainnetRawDataJSON, restTxTronMainnetRawData, restTxTronMainnetSignature), "", ""},
+		{"tron_json_no_reply", "TRX", "/wallet/broadcasttransaction", restTxTronMainnetBroadcast(), "", restTxTronMainnetTxID},
+		{"ubiquity_no_reply", "BTCT4", "/tx/send", restTxUbiquityBody(restTxBitcoinTestnet4SegwitTx), "", restTxBitcoinTestnet4SegwitTxID},
+		{"ubiquity_rejected_names_none", "BTCT4", "/tx/send", restTxUbiquityBody(restTxBitcoinTestnet4SegwitTx), restTxUbiquityError, restTxBitcoinTestnet4SegwitTxID},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -787,11 +1152,11 @@ func TestRESTWriteTxHash_SubstrateCompactWrittenLongIsAKnownResidual(t *testing.
 
 // TestRESTWriteTxFormulasAreLavaSpecsWrites checks the REST submits that name a hash against
 // lava-specs:
-//   - every chain and path restWriteSubmits names, and every chain in cosmosRESTChains with Cosmos
-//     SDK's broadcast path, is a REST POST the chain's spec, with what it imports, marks a write. A
-//     reader on a path the chain does not send as a write is never used, and a chain ID that drifted
-//     names nothing;
-//   - every chain whose spec lists the broadcast path is in cosmosRESTChains or cosmosRESTExcluded,
+//   - every chain and path restWriteSubmits names, and every chain in cosmosRESTChains or
+//     celestiaRESTChains with Cosmos SDK's broadcast path, is a REST POST the chain's spec, with what
+//     it imports, marks a write. A reader on a path the chain does not send as a write is never used,
+//     and a chain ID that drifted names nothing;
+//   - every chain whose spec lists the broadcast path is in cosmosRESTChains or celestiaRESTChains,
 //     so a Cosmos chain lava-specs adds fails here until someone checks how its node hashes a
 //     transaction.
 //
@@ -828,6 +1193,9 @@ func TestRESTWriteTxFormulasAreLavaSpecsWrites(t *testing.T) {
 	for chainID := range cosmosRESTChains {
 		written[chainID] = append(written[chainID], cosmosRESTSubmitPath)
 	}
+	for chainID := range celestiaRESTChains {
+		written[chainID] = append(written[chainID], cosmosRESTSubmitPath)
+	}
 	for _, chainID := range slices.Sorted(maps.Keys(written)) {
 		spec, err := expanded(chainID)
 		if err != nil {
@@ -852,21 +1220,70 @@ func TestRESTWriteTxFormulasAreLavaSpecsWrites(t *testing.T) {
 			continue
 		}
 		_, checked := cosmosRESTChains[chainID]
-		_, excluded := cosmosRESTExcluded[chainID]
+		_, celestia := celestiaRESTChains[chainID]
 		switch {
-		case checked && excluded:
+		case checked && celestia:
 			both = append(both, chainID)
-		case !checked && !excluded:
+		case !checked && !celestia:
 			unchecked = append(unchecked, chainID)
 		}
 	}
 	assert.Empty(t, unchecked, "these chains serve Cosmos SDK's broadcast path and no one has checked how their node hashes a "+
-		"transaction: check it, then list each in cosmosRESTChains (SHA-256 of the bytes) or cosmosRESTExcluded")
-	assert.Empty(t, both, "these chains are in both cosmosRESTChains and cosmosRESTExcluded")
-	for chainID := range cosmosRESTExcluded {
-		_, found := catalog[chainID]
-		assert.True(t, found, "cosmosRESTExcluded names %s, which lava-specs does not have", chainID)
+		"transaction: check it, then list each in cosmosRESTChains (SHA-256 of the bytes), celestiaRESTChains, or a list of its own")
+	assert.Empty(t, both, "these chains are in both cosmosRESTChains and celestiaRESTChains")
+}
+
+// cosmosVector is one entry of testdata/rest_tx_hash/cosmos_vectors.json: a real transaction of the
+// chain's network (its spec's chain ID), from tx_search on a public node, and the hash the node gave
+// it.
+type cosmosVector struct {
+	Chain   string `json:"chain"`
+	Network string `json:"network"`
+	Source  string `json:"source"`
+	Height  int64  `json:"height"`
+	Hash    string `json:"hash"`
+	TxBytes string `json:"tx_bytes"`
+}
+
+// Each Cosmos chain with a public node of its network gives a real transaction of that network the
+// hash its node gave it, through the broadcast path's formula. Each vector's chain is one the formula
+// covers, and no chain has two.
+func TestRESTWriteTxHash_CosmosChains(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("testdata", "rest_tx_hash", "cosmos_vectors.json"))
+	require.NoError(t, err)
+	var vectors []cosmosVector
+	require.NoError(t, json.Unmarshal(raw, &vectors))
+	require.Len(t, vectors, 22, "the comment on cosmosRESTChains counts them")
+	seen := map[string]bool{}
+	for _, vector := range vectors {
+		t.Run(vector.Chain, func(t *testing.T) {
+			require.False(t, seen[vector.Chain], "one vector per chain")
+			seen[vector.Chain] = true
+			_, listed := cosmosRESTChains[vector.Chain]
+			require.True(t, listed, "a chain the formula covers")
+			hash, ok := restWriteTxHash(vector.Chain, cosmosRESTSubmitPath, []byte(restTxCosmosBody(vector.TxBytes)))
+			require.True(t, ok)
+			require.Equal(t, vector.Hash, hash, "%s block %d, from %s", vector.Network, vector.Height, vector.Source)
+		})
 	}
+}
+
+// A Bitcoin txid hashes no witness: the same transaction written with a witness and without one has
+// one txid. Every byte the witness adds (the marker, the flag, the stacks) is left out of it.
+func TestRESTWriteTxHash_BitcoinTxIDHashesNoWitness(t *testing.T) {
+	legacy, ok := restWriteTxHash("BTC", "/tx/send", []byte(restTxUbiquityBody(restTxBitcoinSynthetic(""))))
+	require.True(t, ok)
+	for _, witness := range []string{"0100", "02" + "02aabb" + "00", "01fd0001" + strings.Repeat("cc", 256)} {
+		segwit, ok := restWriteTxHash("BTC", "/tx/send", []byte(restTxUbiquityBody(restTxBitcoinSynthetic(witness))))
+		require.True(t, ok, witness)
+		require.Equal(t, legacy, segwit, witness)
+	}
+	// Bitcoin Cash reads the legacy transaction alike, and no segwit one.
+	cash, ok := restWriteTxHash("BCH", "/tx/send", []byte(restTxUbiquityBody(restTxBitcoinSynthetic(""))))
+	require.True(t, ok)
+	require.Equal(t, legacy, cash)
+	_, ok = restWriteTxHash("BCH", "/tx/send", []byte(restTxUbiquityBody(restTxBitcoinSynthetic("0100"))))
+	require.False(t, ok)
 }
 
 // restSpecLists reports whether spec lists path as an enabled REST POST, and whether it marks it a
