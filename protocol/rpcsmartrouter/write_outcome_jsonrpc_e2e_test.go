@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,9 +16,9 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
-	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy"
 	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
@@ -609,10 +610,10 @@ func TestTendermintWrite_ABatchHoldingAWriteGetsABatchReply(t *testing.T) {
 	require.Equal(t, writeOutcomeUnknown, replies[1].Error.Data["write_outcome"])
 }
 
-// The Tendermint RPC listener's own refusal of a batch is one reply, not a batch reply: here
-// router-select-provider names no provider of this router, so the listener answers before any
-// provider is asked.
-func TestTendermintListenerError_ABatchGetsOneReply(t *testing.T) {
+// The Tendermint RPC listener's reply to a batch whose pin cannot be used, before any provider is
+// asked, is the router's own PROVIDER_UNAVAILABLE once for each request that has an id, under that id
+// (MAG-5247), at main's status. It used to be the bare text "Internal Error".
+func TestTendermintListenerError_ABatchGetsOneReplyPerRequestWithAnID(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}
@@ -621,7 +622,14 @@ func TestTendermintListenerError_ABatchGetsOneReply(t *testing.T) {
 	batch.headers = map[string]string{common.SELECT_PROVIDER_HEADER_NAME: "no-such-provider"}
 	read := startFailedReplyRouter(t, batch, answeringUpstream(t, http.StatusOK, `{"jsonrpc":"2.0","id":1,"result":{}}`, "application/json"))()
 	require.Equal(t, http.StatusInternalServerError, read.status, read.body)
-	require.Equal(t, chainproxy.InternalErrorString, read.body, "the listener's one reply to a batch it refuses")
+	var replies []routerWriteReply
+	require.NoError(t, json.Unmarshal([]byte(read.body), &replies), "a batch reply: %s", read.body)
+	require.Len(t, replies, 2, "the notification gets no reply: %s", read.body)
+	for i, id := range []string{`1`, `"x"`} {
+		require.JSONEq(t, id, string(replies[i].ID))
+		require.Equal(t, chainlib.RouterReplyProviderUnavailable.Code, replies[i].Error.Code)
+		require.Equal(t, read.guid, replies[i].Error.Data["guid"])
+	}
 }
 
 // A status the registry reads as one that may have reached the node, a gateway's 502 or 504,
@@ -660,24 +668,48 @@ func TestJSONRPCWrite_AStatusThatMayHaveReachedTheNodeIsUnknown(t *testing.T) {
 	}
 }
 
-// A regression pin, which main passes too: the parser keeps a null member of a batch, and the node
-// receives it. It has no id, so it gets no reply, and the batch is still answered as a batch, each
-// request with an id under its id.
-func TestJSONRPCWrite_ABatchWithANullMemberGetsABatchReply(t *testing.T) {
+// 955-15, rulebook Part I R-A and section 1: a batch with a member that names no method (null, or
+// an object with no method) beside a write is relayed, as main relays such a member. Such a member is an element the router
+// can see is not a valid Request object: it goes to the node as the caller wrote it, and a node's
+// -32600 for it is the caller's error. Here every node answers 503, so the client gets the router's
+// own batch reply: the write's OUTCOME_UNKNOWN under its id, since a copy went out, and nothing for the
+// member, which has no id (the router answers each request of a batch that has one, jsonRPCReplyTo).
+// Router-Write-Outcome is the one value a relayed batch carries
+// (TestWriteBatchReply_EveryWriteGetsItsFullReplyAndEveryReadACompactOne).
+func TestJSONRPCWrite_ABatchWithAMemberThatNamesNoMethodIsRelayed(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}
 	shortWriteBudget(t)
-	batch := writeIface("jsonrpc batch with a null member", "ETH1", spectypes.APIInterfaceJsonRPC, http.MethodPost, "/",
-		`[{"jsonrpc":"2.0","id":"w1","method":"eth_sendRawTransaction","params":["`+evmRawTx+`"]},null]`)
-	down := `{"message":"no healthy upstream"}`
-	read := startFailedReplyRouter(t, batch, answeringUpstream(t, 503, down, "application/json"), answeringUpstream(t, 503, down, "application/json"))()
-	require.Equal(t, http.StatusOK, read.status, read.body)
-	var replies []routerWriteReply
-	require.NoError(t, json.Unmarshal([]byte(read.body), &replies), "a batch reply is an array: %s", read.body)
-	require.Len(t, replies, 1, read.body)
-	require.JSONEq(t, `"w1"`, string(replies[0].ID))
-	require.Equal(t, chainlib.RouterReplyOutcomeUnknown.Code, replies[0].Error.Code)
+	for _, member := range []string{"null", "{}"} {
+		t.Run(member, func(t *testing.T) {
+			body := `[{"jsonrpc":"2.0","id":"w1","method":"eth_sendRawTransaction","params":["` + evmRawTx + `"]},` + member + `]`
+			batch := writeIface("jsonrpc batch with a "+member+" member", "ETH1", spectypes.APIInterfaceJsonRPC, http.MethodPost, "/", body)
+			var received atomic.Value
+			down := `{"message":"no healthy upstream"}`
+			recordingUpstream := func() string {
+				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					sent, _ := io.ReadAll(r.Body)
+					received.Store(string(sent))
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = w.Write([]byte(down))
+				}))
+				t.Cleanup(upstream.Close)
+				return upstream.URL
+			}
+			read := startFailedReplyRouter(t, batch, recordingUpstream(), recordingUpstream())()
+			sent, _ := received.Load().(string)
+			require.Equal(t, body, sent, "the node gets the batch as the caller wrote it, the member included")
+			require.Equal(t, http.StatusOK, read.status, read.body)
+			var replies []routerWriteReply
+			require.NoError(t, json.Unmarshal([]byte(read.body), &replies), "a batch reply is an array: %s", read.body)
+			require.Len(t, replies, 1, "the member has no id, so no reply of its own: %s", read.body)
+			require.JSONEq(t, `"w1"`, string(replies[0].ID))
+			require.Equal(t, chainlib.RouterReplyOutcomeUnknown.Code, replies[0].Error.Code, read.body)
+			require.Equal(t, writeOutcomeUnknown, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+		})
+	}
 }
 
 // A batch with a UTF-8 byte order mark in front is read as the parser reads it, the mark dropped: a
@@ -807,6 +839,74 @@ func TestJSONRPCWrite_ANodesJSONRPCReplyIsForwardedAsToday(t *testing.T) {
 			require.Equal(t, c.wantStatus, read.status)
 			require.JSONEq(t, c.wantBody, read.body)
 			require.Empty(t, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+		})
+	}
+}
+
+// A request whose own router-providers-block excludes every provider (MAG-5247). Part I R-C and R-Q:
+// "lava-providers-block blocks every provider the request could be sent to ... PROVIDER_UNAVAILABLE
+// (not_sent on a write)". A block of every provider is no refused request: a write gets the router's
+// not-sent write reply, HTTP 200 (Part IV section 4), with PROVIDER_UNAVAILABLE; a read gets the
+// router's PROVIDER_UNAVAILABLE at the pin's status, 500. relay_end names PROTOCOL_PROVIDER_UNAVAILABLE,
+// as for the pinned case, records the status the client got, and the outcome rejected_before_dispatch:
+// the caller's own block counts against neither a provider nor the router (Part I R-0.3). Round 2 gave
+// the write NO_PROVIDERS and round 3 refused the read with 400 REQUEST_REFUSED (2b r3); REST still
+// refuses both (400, #919's merged behaviour for ticket 5255).
+//
+// No copy leaves. A write pinned to a provider name the router does not have stays a 400
+// REQUEST_REFUSED that states not_sent (chainlib's TestJSONRPCFailedRelayReply_ARefusedWriteStatesNotSent).
+func TestJSONRPCWrite_ABlockOfEveryProviderGetsTheNotSentWriteReply(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	for _, c := range []struct {
+		iface  failedReplyInterface
+		id     string
+		txHash func(t *testing.T) string
+	}{
+		{evmWrite, `77`, evmRawTxKeccak},
+		{tendermintPostWrite, `77`, func(*testing.T) string { return "" }},
+		{tendermintGetWrite, `-1`, func(*testing.T) string { return "" }},
+	} {
+		t.Run(c.iface.name, func(t *testing.T) {
+			iface := c.iface
+			iface.headers = map[string]string{common.BLOCK_PROVIDERS_ADDRESSES_HEADER_NAME: "upstream-1"}
+			upstream := newMethodRecordingUpstream(t, `{"jsonrpc":"2.0","id":77,"result":"0xabc"}`)
+			relayEnds := captureRelayEnds(t)
+			read := startFailedReplyRouter(t, iface, upstream.url)()
+			require.Empty(t, upstream.received(), "no copy leaves")
+			reply := requireRouterWriteReply(t, read, chainlib.RouterReplyProviderUnavailable, writeOutcomeNotSent, c.id, c.txHash(t))
+			require.Equal(t, "No provider this request could be sent to can be asked - this transaction was not sent.", reply.Error.Message)
+			lines := relayEnds()
+			require.Len(t, lines, 1)
+			require.Equal(t, common.RouterErrorProviderUnavailable.Name, gjson.Get(lines[0], "error_code").String(), lines[0])
+			require.EqualValues(t, http.StatusOK, gjson.Get(lines[0], "status").Int(), lines[0])
+			require.Equal(t, relayOutcomeRejectedBeforeDispatch, gjson.Get(lines[0], "outcome").String(), "neither the router's fault nor a provider's: %s", lines[0])
+			require.Empty(t, gjson.Get(lines[0], "attempts").Array(), "no provider was asked: %s", lines[0])
+		})
+	}
+	for _, iface := range failedReplyInterfaces() {
+		if !iface.jsonRpcShape {
+			continue
+		}
+		t.Run(iface.name+"/read", func(t *testing.T) {
+			iface.headers = map[string]string{common.BLOCK_PROVIDERS_ADDRESSES_HEADER_NAME: "upstream-1"}
+			upstream := newMethodRecordingUpstream(t, `{"jsonrpc":"2.0","id":77,"result":"0x1"}`)
+			relayEnds := captureRelayEnds(t)
+			read := startFailedReplyRouter(t, iface, upstream.url)()
+			require.Empty(t, upstream.received(), "no provider is asked")
+			require.Equal(t, http.StatusInternalServerError, read.status, read.body)
+			require.Equal(t, int64(chainlib.RouterReplyProviderUnavailable.Code), gjson.Get(read.body, "error.code").Int(), read.body)
+			require.Equal(t, chainlib.RouterReplyProviderUnavailable.Name, gjson.Get(read.body, "error.data.router_error").String(), read.body)
+			require.Equal(t, chainlib.ProvidersBlockedMessage, gjson.Get(read.body, "error.message").String(), read.body)
+			require.Equal(t, `77`, gjson.Get(read.body, "id").Raw, "under the caller's id")
+			require.Empty(t, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME), "a read states no outcome")
+			lines := relayEnds()
+			require.Len(t, lines, 1)
+			require.Equal(t, common.RouterErrorProviderUnavailable.Name, gjson.Get(lines[0], "error_code").String(), lines[0])
+			require.EqualValues(t, http.StatusInternalServerError, gjson.Get(lines[0], "status").Int(), lines[0])
+			require.Equal(t, relayOutcomeRejectedBeforeDispatch, gjson.Get(lines[0], "outcome").String(), "neither the router's fault nor a provider's: %s", lines[0])
+			require.Empty(t, gjson.Get(lines[0], "attempts").Array(), "no provider was asked: %s", lines[0])
 		})
 	}
 }
