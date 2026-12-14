@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -848,6 +849,34 @@ func TestDetectConnectionError_EnhanceYourCalmIsARateLimit(t *testing.T) {
 		"any other GOAWAY is still a reset")
 	assert.Same(t, RouterErrorConnectionReset, DetectConnectionErrorInReplyText(`http2: server sent GOAWAY and closed the connection; ErrCode=NO_ERROR, debug=""`),
 		"and so is a reply that quotes one, as before")
+}
+
+// RefusedForRate is the one question the client relay path and the router's own head reads ask:
+// a typed 429 in either shape, or a server's HTTP/2 ENHANCE_YOUR_CALM, which carries no status
+// (MAG-5866). Any other connection fault, and grpc-go's words for the frame (which the gRPC paths
+// type themselves), are not.
+func TestRefusedForRate(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"the 429 sentinel", StatusCodeError429, true},
+		{"a typed 429 with a wait", RateLimited(errors.New("json-rpc error 429"), time.Minute), true},
+		{"a 429 wrapped by a sender", fmt.Errorf("send failed: %w", RateLimited(nil, 0)), true},
+		{"a stream reset with ENHANCE_YOUR_CALM", errors.New(`Post "https://node.example/": stream error: stream ID 3; ENHANCE_YOUR_CALM; received from peer`), true},
+		{"a GOAWAY with ENHANCE_YOUR_CALM that closed the connection", errors.New(`http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=ENHANCE_YOUR_CALM, debug=""`), true},
+		{"a GOAWAY with ENHANCE_YOUR_CALM for a stream never received", errors.New(`Post "https://node.example/": http2: Transport received GOAWAY from server ErrCode:ENHANCE_YOUR_CALM`), true},
+		{"any other GOAWAY", errors.New(`http2: server sent GOAWAY and closed the connection; ErrCode=NO_ERROR, debug=""`), false},
+		{"a connection refused", errors.New("dial tcp 10.0.0.1:443: connect: connection refused"), false},
+		{"a deadline", context.DeadlineExceeded, false},
+		{"grpc-go's words for the frame", errors.New(`rpc error: code = Unavailable desc = received prior goaway: code: ENHANCE_YOUR_CALM, debug data: "too_many_pings"`), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, RefusedForRate(tc.err))
+		})
+	}
 }
 
 // The HTTP/2 rows read net/http's own words only. grpc-go words the same frames its own way, and
