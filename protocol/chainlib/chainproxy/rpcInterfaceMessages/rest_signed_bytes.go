@@ -3,7 +3,6 @@ package rpcInterfaceMessages
 import (
 	"encoding/json"
 	"net/url"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -48,26 +47,15 @@ func (rm *RestMessage) RedactSignedBytes(text string) string {
 	return RedactRESTSignedBytes(text)
 }
 
-// restSignedBytesRun is graphQLSignedBytesRun for a REST request's text, which can be a form (MAG-5256:
-// Stellar's tx=<envelope>, base64 written form-encoded): a percent-encoded +, / or = (%2B, %2F, %3D,
-// in either case) is part of the run too. Without it each escape ends a run, and an envelope falls
-// into pieces of about 30 characters, each too short to match, which a log line then keeps.
-var restSignedBytesRun = regexp.MustCompile(`(?:[A-Za-z0-9+/=]|\\/|\\u00(?:2[bBfF]|3[dD])|%(?:2[bBfF]|3[dD])){67,}`)
-
 // RedactRESTSignedBytes is RedactGraphQLSignedBytes for a REST request or reply, a form-encoded one
-// included: any run of base64 or hex longer than 66 characters is replaced with [REDACTED:<n>], n
-// the number of characters taken out. The REST listener's lines and a traced REST request read a body
-// with it before the request is parsed, when only its text is known (MAG-5256).
+// included: each run of base64 or hex longer than 66 characters is replaced with [REDACTED:<n>], n the
+// number of characters taken out, and a percent-encoded +, / or = (%2B, %2F, %3D, in either case)
+// counts as part of the run (redactSignedBytesRuns). Without it each escape would end a run, and a
+// form's envelope (Stellar's tx=<envelope>) would fall into pieces of about 30 characters, each too
+// short to match, which a log line then keeps. The REST listener's lines and a traced REST request
+// read a body with it before the request is parsed, when only its text is known (MAG-5256).
 func RedactRESTSignedBytes(text string) string {
-	if len(text) < 67 {
-		return text
-	}
-	return restSignedBytesRun.ReplaceAllStringFunc(text, func(run string) string {
-		if !strings.ContainsAny(run, "0123456789+/=") {
-			return run
-		}
-		return "[REDACTED:" + strconv.Itoa(len(run)) + "]"
-	})
+	return redactSignedBytesRuns(text, true)
 }
 
 // restRequestSignedValues is every string value of a REST request's body that can be encoded bytes,

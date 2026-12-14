@@ -409,6 +409,33 @@ func (csm *ConsumerSessionManager) ProviderGroupAssignments() map[string][]strin
 	return assignments
 }
 
+// ProvidersOutsideGroups returns every provider this session manager holds, primary or backup,
+// whose cross-validation group is not one of groups (an empty label counts as
+// common.DefaultProviderGroup, as everywhere else), sorted. A request that names its groups with
+// router-cross-validation-groups leaves these providers out (MAG-6214).
+func (csm *ConsumerSessionManager) ProvidersOutsideGroups(groups []string) []string {
+	named := make(map[string]struct{}, len(groups))
+	for _, group := range groups {
+		named[group] = struct{}{}
+	}
+	csm.lock.RLock()
+	defer csm.lock.RUnlock()
+	var outside []string
+	for _, providers := range []map[string]*ConsumerSessionsWithProvider{csm.pairing, csm.backupProviders} {
+		for address, provider := range providers {
+			label := common.DefaultProviderGroup
+			if provider != nil && provider.GroupLabel != "" {
+				label = provider.GroupLabel
+			}
+			if _, in := named[label]; !in {
+				outside = append(outside, address)
+			}
+		}
+	}
+	sort.Strings(outside)
+	return outside
+}
+
 // BackupProviderCount reports how many backup providers this session manager currently holds.
 // Cross-validation's max-participants: all (MAG-2783) needs it — backups are otherwise invisible to
 // cross-validation's provider counting, which only ever looks at ProviderGroupAssignments' primaries.
@@ -519,6 +546,38 @@ func (csm *ConsumerSessionManager) ProviderAndGroupCountsForRequest(addon string
 	defer csm.lock.RUnlock()
 	addresses := csm.candidateAddressesForRequestLocked(addon, extensions, method, ctx)
 	return len(addresses), csm.countDistinctGroups(addresses)
+}
+
+// UntriedProvidersForRequest returns the providers not in tried that could take a request of
+// method on addon and extensions now: the primaries in rotation that support them and have a url for
+// the method (candidateAddressesForRequestLocked), and the backups the backup selector could pick
+// (eligibleBackupAddresses), leaving out the ones in busy too. backupTried reports whether any
+// provider in tried is a backup, so the request has reached the backup tier. The relay path asks it
+// for a read's deciding attempt (relaycore.DecidingAttemptGate): whether there is a provider to give
+// it, and which tier to aim it at; busy is the providers already running another read's deciding
+// attempt. method is the api's name.
+func (csm *ConsumerSessionManager) UntriedProvidersForRequest(addon string, extensions []string, method string, tried, busy []string, ctx context.Context) (primaries, backups []string, backupTried bool) {
+	ignored := make(map[string]struct{}, len(tried)+len(busy))
+	for _, address := range tried {
+		ignored[address] = struct{}{}
+	}
+	csm.lock.RLock()
+	defer csm.lock.RUnlock()
+	for address := range ignored {
+		if _, isBackup := csm.backupProviders[address]; isBackup {
+			backupTried = true
+			break
+		}
+	}
+	for _, address := range busy {
+		ignored[address] = struct{}{}
+	}
+	for _, address := range csm.candidateAddressesForRequestLocked(addon, extensions, method, ctx) {
+		if _, left := ignored[address]; !left {
+			primaries = append(primaries, address)
+		}
+	}
+	return primaries, csm.eligibleBackupAddresses(addon, extensions, newRelayRoute(nil, method), ignored, ctx), backupTried
 }
 
 // GroupCountsForRequest returns the per-group provider count among the candidate set that supports the
@@ -3627,11 +3686,12 @@ func (csm *ConsumerSessionManager) getValidConsumerSessionsWithProviderFromBacku
 
 	currentEpoch := csm.atomicReadCurrentEpoch() // reading the epoch here while locked, to get the epoch of the pairing.
 	if ignoredProviders.currentEpoch < currentEpoch {
-		utils.FormatDebug("ignoredProviders epoch is not the current epoch, resetting ignoredProviders", utils.Attribute{Key: "ignoredProvidersEpoch", Value: ignoredProviders.currentEpoch}, utils.Attribute{Key: "currentEpoch", Value: currentEpoch}, utils.LogAttr("GUID", ctx))
-		ignoredProviders.providers = make(map[string]struct{}) // reset the old providers as epochs changed so we have a new pairing list.
+		// The epoch advanced after this selection built its set. The set is kept: a provider is
+		// named in the config, so a name means the same provider in the next epoch, and a provider
+		// the caller left out or this request already tried stays out. Only the stamp moves.
 		ignoredProviders.currentEpoch = currentEpoch
 	}
-	// After the reset, which forgets every provider set aside: see GetSessionsOptions.RequiredBlock.
+	// See GetSessionsOptions.RequiredBlock.
 	csm.ignoreProvidersBelowRequiredBlock(ctx, ignoredProviders)
 
 	// Check if backup providers exist
@@ -3792,13 +3852,14 @@ func (csm *ConsumerSessionManager) getValidConsumerSessionsWithProvider(ctx cont
 
 	currentEpoch := csm.atomicReadCurrentEpoch() // reading the epoch here while locked, to get the epoch of the pairing.
 	if ignoredProviders.currentEpoch < currentEpoch {
-		utils.FormatDebug("ignoredProviders epoch is not the current epoch, resetting ignoredProviders", utils.Attribute{Key: "ignoredProvidersEpoch", Value: ignoredProviders.currentEpoch}, utils.Attribute{Key: "currentEpoch", Value: currentEpoch}, utils.LogAttr("GUID", ctx))
-		ignoredProviders.providers = make(map[string]struct{}) // reset the old providers as epochs changed so we have a new pairing list.
+		// The epoch advanced after this selection built its set. The set is kept: a provider is
+		// named in the config, so a name means the same provider in the next epoch, and a provider
+		// the caller left out or this request already tried stays out. Only the stamp moves.
 		ignoredProviders.currentEpoch = currentEpoch
 	}
-	// After the reset, which forgets every provider set aside, and before anything below ranks a
-	// candidate: every path below (the group-diverse ranking, plain selection and the refill) reads
-	// the ignored set, so this one call keeps all of them off a provider below the required block.
+	// Before anything below ranks a candidate: every path below (the group-diverse ranking, plain
+	// selection and the refill) reads the ignored set, so this one call keeps all of them off a
+	// provider below the required block.
 	csm.ignoreProvidersBelowRequiredBlock(ctx, ignoredProviders)
 
 	// Fetch provider addresses. When a cross-validation policy requires group diversity (minGroups > 1)

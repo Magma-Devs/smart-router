@@ -440,9 +440,9 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 	// method definition, by reason (MAG-4563). The lookup runs in the parser, before an endpoint
 	// is chosen, so it is per chain: no_snapshot (none held and no attempt to take one failed: after
 	// boot), upstream_lookup_failed (the method's lookup failed, lately or now, or the attempts to
-	// take a snapshot fail), not_in_snapshot (the node's reflection does not describe the method);
-	// docs/METRICS.md has the detail. Such a request is still served, with its method's default
-	// block (or none) in place of the one it names.
+	// take a snapshot fail), not_in_snapshot (the node's reflection does not describe the method, or
+	// the lookup was not sent); docs/METRICS.md has the detail. Such a request is still served, with
+	// its method's default block (or none) in place of the one it names.
 	m.routerGRPCRequestBlockUnread = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "smartrouter_grpc_request_block_unread_total",
 		Help: "Total client gRPC requests whose block the router could not read for want of a method definition, by reason (no_snapshot, not_in_snapshot, upstream_lookup_failed).",

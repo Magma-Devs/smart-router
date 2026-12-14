@@ -2425,6 +2425,11 @@
               "always": true
             },
             {
+              "name": "groups",
+              "type": "array",
+              "always": false
+            },
+            {
               "name": "asked",
               "type": "number",
               "always": true
