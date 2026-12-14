@@ -621,82 +621,115 @@ func (se *subscriptionEndpoints) selectFromTiers(ctx context.Context, primary, b
 // subscribe gets each attempt's context: ctx, marked so that a gRPC dial gives up on its first
 // failed connection attempt while another endpoint is left to try (withDialGivingUpOnFailure).
 func (se *subscriptionEndpoints) subscribeWithFailover(ctx context.Context, clientKey string, endpoint *common.NodeUrl, isWrite bool, subscribe func(attemptCtx context.Context, endpoint *common.NodeUrl) error) (*common.NodeUrl, error) {
+	return se.newSubscribeWalk(clientKey, isWrite).from(ctx, endpoint, subscribe)
+}
+
+// subscribeWalk is one new subscription's walk over the endpoints (subscribeWithFailover): the
+// urls it has tried and the retries it has spent. The gRPC manager keeps it past the walk's end,
+// until the stream it placed delivers its first message, so that a stream the node ends before
+// then is that attempt failing and the walk goes on from where it stopped
+// (DirectGRPCSubscriptionManager.moveRefusedStream). One walk is used by one goroutine at a time.
+type subscribeWalk struct {
+	se        *subscriptionEndpoints
+	clientKey string
+	isWrite   bool
+	retries   int                 // the retries the walk may spend after its first attempt
+	used      int                 // the retries it has spent
+	tried     map[string]struct{} // the urls it has tried
+}
+
+func (se *subscriptionEndpoints) newSubscribeWalk(clientKey string, isWrite bool) *subscribeWalk {
 	retries := se.retryLimit()
-	used := 0 // the retries this walk has spent
-	tried := make(map[string]struct{}, retries+1)
+	return &subscribeWalk{se: se, clientKey: clientKey, isWrite: isWrite, retries: retries, tried: make(map[string]struct{}, retries+1)}
+}
+
+// from runs the walk's attempts from endpoint on, and returns the endpoint subscribe succeeded on,
+// or the error the walk ends with (next).
+func (w *subscribeWalk) from(ctx context.Context, endpoint *common.NodeUrl, subscribe func(attemptCtx context.Context, endpoint *common.NodeUrl) error) (*common.NodeUrl, error) {
 	for {
-		tried[endpoint.Url] = struct{}{}
+		w.tried[endpoint.Url] = struct{}{}
 		// A node that refuses the connection gives way to the next endpoint at once. The last
 		// attempt, the only one when no other endpoint is left or the limit allows no retry, waits
 		// for the node instead, as a subscribe with one attempt always did.
 		attemptCtx := ctx
-		if used < retries && se.untriedEndpointLeft(tried) {
+		if w.used < w.retries && w.se.untriedEndpointLeft(w.tried) {
 			attemptCtx = withDialGivingUpOnFailure(ctx)
 		}
 		err := subscribe(attemptCtx, endpoint)
 		if err == nil {
 			return endpoint, nil
 		}
-		// A client that left, or ran out of time, is served by no endpoint, and the next one
-		// would be charged with a failure it did not cause. So would every endpoint asked
-		// again with a request the node refused for good: one malformed subscribe would cost
-		// each of them a round trip and a failure in its score.
-		if ctx.Err() != nil || se.everyEndpointWouldRefuse(err) {
+		next, err := w.next(ctx, endpoint.Url, err)
+		if next == nil {
 			return nil, err
 		}
-		// An endpoint that failed this client is no longer its affinity, whether or not the walk
-		// goes on. Selection leaves a tried url out from the start, sticky one included, which
-		// holds within this walk only: left in place, the affinity would put the failed endpoint
-		// first again for the client's next subscribe, at the cost of one of that walk's attempts.
-		// A success rewrites the affinity to the endpoint that took the subscription.
-		if se.endpointFailed(err) {
-			se.stickyStore.DeleteProvider(clientKey, endpoint.Url)
-		}
-		// A write moves on only past an attempt that sent nothing. A relay of a write is not
-		// retried once it may have reached the node (relaypolicy's stateful guard), and a write
-		// subscription that drops is never restored (MAG-5331): either would be a second
-		// submission of a transaction that may already have executed.
-		if isWrite && !errors.Is(err, errSubscribeAttemptNotSent) {
-			return nil, err
-		}
-		// The retry limit bounds the walk: without it one subscribe could reach every paid
-		// backup, and a client whose endpoints drop packets would wait a connect timeout for each.
-		// It counts what the nodes did, as an HTTP relay's limit counts node and protocol errors
-		// and bounds a send that failed before any node separately. A url whose own pool had no
-		// room refused before any contact with the node, so the refusal says nothing about the
-		// node, and passing it spends no retry: the subscription goes to the next url at every
-		// limit, 0 included. Sending nothing is not the test: a refused dial sent nothing either,
-		// and it is the node's failure, which spends one.
-		spendsRetry := !reserveRefusedForRoom(err)
-		if spendsRetry && used >= retries {
-			return nil, err
-		}
-		next, selectErr := se.selectUntriedEndpoint(ctx, clientKey, tried)
-		if selectErr != nil {
-			// Every endpoint failed. The client gets the last one's error, which is also the
-			// attempt its relay record names.
-			return nil, err
-		}
-		// A url in rotation that refused for room answers the subscription itself rather than
-		// hand it to a url out of rotation, as selection places such a url before one out of
-		// rotation (refusing): the last chance is for when no url in rotation is left.
-		if se.refusedForRoom(endpoint.Url, err) && se.urlInRotation(endpoint.Url) && !se.urlInRotation(next.Url) {
-			return nil, err
-		}
-		if spendsRetry {
-			used++
-		}
-		// The one log line for a url passed for want of room: its pool says so at debug.
-		utils.FormatWarning(se.logPrefix+": subscribe failed on an endpoint, trying the next", err,
-			utils.LogAttr("GUID", ctx),
-			utils.LogAttr("endpoint", se.endpointNames.logName(endpoint.Url)),
-			utils.LogAttr("next", se.endpointNames.logName(next.Url)),
-			utils.LogAttr("spentRetry", spendsRetry),
-			utils.LogAttr("retriesSpent", used),
-			utils.LogAttr("retryLimit", retries),
-		)
 		endpoint = next
 	}
+}
+
+// next applies the consequences of url's failed attempt, err, and returns the endpoint the walk
+// tries next, or nil and the error the walk ends with.
+func (w *subscribeWalk) next(ctx context.Context, url string, err error) (*common.NodeUrl, error) {
+	se := w.se
+	// A client that left, or ran out of time, is served by no endpoint, and the next one
+	// would be charged with a failure it did not cause. So would every endpoint asked
+	// again with a request the node refused for good: one malformed subscribe would cost
+	// each of them a round trip and a failure in its score.
+	if ctx.Err() != nil || se.everyEndpointWouldRefuse(err) {
+		return nil, err
+	}
+	// An endpoint that failed this client is no longer its affinity, whether or not the walk
+	// goes on. Selection leaves a tried url out from the start, sticky one included, which
+	// holds within this walk only: left in place, the affinity would put the failed endpoint
+	// first again for the client's next subscribe, at the cost of one of that walk's attempts.
+	// A success rewrites the affinity to the endpoint that took the subscription.
+	if se.endpointFailed(err) {
+		se.stickyStore.DeleteProvider(w.clientKey, url)
+	}
+	// A write moves on only past an attempt that sent nothing. A relay of a write is not
+	// retried once it may have reached the node (relaypolicy's stateful guard), and a write
+	// subscription that drops is never restored (MAG-5331): either would be a second
+	// submission of a transaction that may already have executed.
+	if w.isWrite && !errors.Is(err, errSubscribeAttemptNotSent) {
+		return nil, err
+	}
+	// The retry limit bounds the walk: without it one subscribe could reach every paid
+	// backup, and a client whose endpoints drop packets would wait a connect timeout for each.
+	// It counts what the nodes did, as an HTTP relay's limit counts node and protocol errors
+	// and bounds a send that failed before any node separately. A url whose own pool had no
+	// room refused before any contact with the node, so the refusal says nothing about the
+	// node, and passing it spends no retry: the subscription goes to the next url at every
+	// limit, 0 included. Sending nothing is not the test: a refused dial sent nothing either,
+	// and it is the node's failure, which spends one.
+	spendsRetry := !reserveRefusedForRoom(err)
+	if spendsRetry && w.used >= w.retries {
+		return nil, err
+	}
+	next, selectErr := se.selectUntriedEndpoint(ctx, w.clientKey, w.tried)
+	if selectErr != nil {
+		// Every endpoint failed. The client gets the last one's error, which is also the
+		// attempt its relay record names.
+		return nil, err
+	}
+	// A url in rotation that refused for room answers the subscription itself rather than
+	// hand it to a url out of rotation, as selection places such a url before one out of
+	// rotation (refusing): the last chance is for when no url in rotation is left.
+	if se.refusedForRoom(url, err) && se.urlInRotation(url) && !se.urlInRotation(next.Url) {
+		return nil, err
+	}
+	if spendsRetry {
+		w.used++
+	}
+	// The one log line for a url passed for want of room: its pool says so at debug.
+	utils.FormatWarning(se.logPrefix+": subscribe failed on an endpoint, trying the next", err,
+		utils.LogAttr("GUID", ctx),
+		utils.LogAttr("endpoint", se.endpointNames.logName(url)),
+		utils.LogAttr("next", se.endpointNames.logName(next.Url)),
+		utils.LogAttr("spentRetry", spendsRetry),
+		utils.LogAttr("retriesSpent", w.used),
+		utils.LogAttr("retryLimit", w.retries),
+	)
+	return next, nil
 }
 
 // reserveRefusedForRoom reports whether err, a failed subscribe attempt, is its url's own pool

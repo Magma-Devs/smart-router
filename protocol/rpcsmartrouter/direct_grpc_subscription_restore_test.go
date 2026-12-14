@@ -377,11 +377,12 @@ func newManagerAgainstUpstreams(t *testing.T, addrs ...string) *DirectGRPCSubscr
 	return manager
 }
 
-// TestGRPCSubscriptionRestore_ARateLimitedEndpointIsHeldOff: an upstream that refuses a stream
-// for rate ends the subscription with Unavailable, and the client resubscribes at once.
-// Selection only reads hold-offs, so the refusal must record one, or the retry goes straight
-// back to the endpoint that refused it. A bare RESOURCE_EXHAUSTED is not a recognised rate
-// limit, since grpc-go mints the same code for an oversized message, so it holds nothing off.
+// TestGRPCSubscriptionRestore_ARateLimitedEndpointIsHeldOff: an upstream that refuses a new
+// stream for rate is held off, and the subscription moves to the next endpoint (MAG-5849).
+// Selection only reads hold-offs, so the refusal must record one, or the client's next
+// subscription is placed on the endpoint that refused it again, at the cost of an attempt. A bare
+// RESOURCE_EXHAUSTED is not a recognised rate limit, since grpc-go mints the same code for an
+// oversized message, so it holds nothing off: every new subscription asks it first and moves on.
 func TestGRPCSubscriptionRestore_ARateLimitedEndpointIsHeldOff(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -400,26 +401,22 @@ func TestGRPCSubscriptionRestore_ARateLimitedEndpointIsHeldOff(t *testing.T) {
 			defer manager.Stop()
 			limitedURL := "grpc://" + limited.addr
 
-			// The first endpoint in the tier refuses the subscription.
+			// The first endpoint in the tier refuses the subscription, and the next one serves it.
 			first := subscribeHostFrom(t, manager, "r", "first")
-			awaitClosed(t, first, 3*time.Second)
-			firstKey := manager.ClientKey("dapp", "1.1.1.1", "first")
-			endErr := manager.SubscriptionEndError(firstKey)
-			require.Equal(t, codes.Unavailable, status.Code(endErr), "got %v", endErr)
+			require.Equal(t, "r", awaitStreamPayload(t, first), "the endpoint not refusing serves the subscription")
+			require.Equal(t, [2]int{1, 1}, [2]int{limited.streamsOpened("r"), other.streamsOpened("r")})
 			require.Equal(t, tc.wantHeldOff, manager.rateLimitHoldoff.HeldOff(limitedURL, limitedURL))
-			// The listener releases a stream once it has ended.
-			require.NoError(t, manager.UnsubscribeAll(context.Background(), firstKey))
+			require.NoError(t, manager.UnsubscribeAll(context.Background(), manager.ClientKey("dapp", "1.1.1.1", "first")))
 
-			// The client resubscribes on a new stream.
-			retry := subscribeHostFrom(t, manager, "r", "retry")
+			// The client's next subscription, on a new stream.
+			next := subscribeHostFrom(t, manager, "r", "next")
+			require.Equal(t, "r", awaitStreamPayload(t, next))
 			if tc.wantHeldOff {
-				require.Equal(t, "r", awaitStreamPayload(t, retry), "the retry must go to the endpoint not held off")
 				require.Equal(t, 1, limited.streamsOpened("r"), "the held-off endpoint must not be asked again")
 			} else {
-				awaitClosed(t, retry, 3*time.Second)
-				require.Equal(t, 2, limited.streamsOpened("r"))
-				require.Zero(t, other.streamsOpened("r"))
+				require.Equal(t, 2, limited.streamsOpened("r"), "nothing holds the endpoint off, so it is asked first again")
 			}
+			require.Equal(t, 2, other.streamsOpened("r"))
 		})
 	}
 }
