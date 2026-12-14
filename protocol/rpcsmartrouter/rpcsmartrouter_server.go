@@ -320,7 +320,7 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 	// The refusal path (MAG-6269): a refused url is probed with the read its tracker polls with, and
 	// its polls' refusals and answers reach it through OnPollOutcome below.
 	rpcss.refusals = newRefusalPath(listenEndpoint.ChainID, listenEndpoint.ApiInterface, rpcss.smartRouterEndpointMetrics,
-		rpcss.refusalProbe, rpcss.directRPCEndpoints)
+		rpcss.refusalProbe, rpcss.directRPCEndpoints, cmdFlags.RefusalEpisodeQuietWindow)
 
 	// Initialize per-endpoint ChainTracker manager for continuous block polling
 	rpcss.endpointChainTrackerManager = endpointstate.NewEndpointMonitor(ctx, endpointstate.EndpointChainTrackerConfig{

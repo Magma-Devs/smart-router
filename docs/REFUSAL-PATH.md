@@ -31,9 +31,18 @@ A provider has one refusal episode per chain and interface, however many of its 
 opens on the provider's first refusal on any path, and every url of the provider refused while it
 is open joins it, so one shared credential pages once.
 
-It ends once no refusal from the provider arrived for 10 minutes and every url it refused has,
-since its last refusal, answered a probe or a poll, gone out of rotation for another reason, or
-left the configuration.
+It ends in one of two ways (rulebook Part I R-I):
+
+- every url it refused has answered a probe or a poll since its last refusal, and no refusal from
+  the provider arrived for the quiet window, `--refusal-episode-quiet-window` (default 10m, the
+  rulebook's "Refusal episode quiet window"; 0 or less keeps the default); or
+- every url it refused is out for faults (an ejection for another reason), held out by a check
+  (`verification-inconclusive`), or gone from the configuration, a url a check refused included.
+  This way needs no quiet window.
+
+A mix of the two keeps it open: one url answered and another ejected for faults is neither. A url
+out because its block stopped moving is not out for faults. The episode escalates once, on the
+first refused probe in it.
 
 `smartrouter_provider_refusal_episode{spec, apiInterface, provider, key_owner, state}` is 1 while
 the episode is open (`state="open"`) and, once a probe was refused in it, `state="escalated"` too.
@@ -88,7 +97,8 @@ contract for `schema` 1.
 ## Not yet
 
 - The boot check, re-verification and subscriptions do not feed the path yet; the rulebook lists
-  them as sources too.
+  them as sources too. The boot check runs before any listener's path exists, and a url it refuses
+  leaves the configuration, so feeding it needs the path built earlier, per chain.
 - A url whose spec has no latest-block read cannot be probed, so a client refusal opens the episode
   and counts, but never ejects it. Its polls cannot run either.
 - While a url is ejected, its tracker polls stand in for the rulebook's probe backoff (30 s,

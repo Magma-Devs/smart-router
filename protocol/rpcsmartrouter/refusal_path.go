@@ -40,9 +40,10 @@ import (
 //   - The way back is the fault ejection's: healthy polls, then the probation a probe re-enable
 //     starts (Endpoint.RecordProbeVerdict). A refusal on an url already out sends no probe and
 //     changes nothing on it.
-//   - An episode ends once no refusal from the provider arrived for refusalEpisodeWindow and every
-//     url it refused was answered since, or is out for another reason, or is gone from the
-//     configuration.
+//   - An episode ends when every url it refused has answered since its last refusal and no refusal
+//     from the provider arrived for the quiet window (--refusal-episode-quiet-window); or, at once,
+//     when every url it refused is out for faults, removed by a check or gone from the
+//     configuration. It escalates once, on the first refused probe.
 //
 // Refusals are read from client requests (relayInnerDirect, the router's own health check read as
 // a poll) and from the tracker's polls. The boot check, re-verification and subscriptions do not
@@ -56,9 +57,16 @@ const (
 	refusalSourceProbe  = "probe"
 )
 
-// refusalEpisodeWindow is how long a provider has to go without a refusal before its episode can
-// end: "no refusal from the provider arrived for 10 min (a setting)" (rulebook Part I R-I).
-const refusalEpisodeWindow = 10 * time.Minute
+// refusalEpisodeQuietWindow is --refusal-episode-quiet-window: how long a provider has to go
+// without a refusal before its episode can end, "no refusal from the provider arrived for 10 min (a
+// setting)" (rulebook Part I R-I; Settings, "Refusal episode quiet window | 10 min"). The default
+// when it is unset, as on an embedded server, or not positive.
+func refusalEpisodeQuietWindow(configured time.Duration) time.Duration {
+	if configured <= 0 {
+		return common.DefaultRefusalEpisodeQuietWindow
+	}
+	return configured
+}
 
 // refusalReplyHeadBytes is how much of a refusal's body the access_refused event carries: "the
 // first 512 bytes of the body after masking" (rulebook Part I R-I, Metric).
@@ -122,6 +130,8 @@ type refusalPath struct {
 	endpoints    func() []*routersession.EndpointWithDirectConnection
 	now          func() time.Time
 	probeTimeout time.Duration
+	// quietWindow is how long the provider goes without a refusal before its episode can end.
+	quietWindow time.Duration
 
 	mu       sync.Mutex
 	episodes map[string]*refusalEpisode
@@ -131,7 +141,7 @@ type refusalPath struct {
 }
 
 // newRefusalPath is the refusal path of one listener.
-func newRefusalPath(spec, apiInterface string, metrics refusalMetrics, probe refusalProber, endpoints func() []*routersession.EndpointWithDirectConnection) *refusalPath {
+func newRefusalPath(spec, apiInterface string, metrics refusalMetrics, probe refusalProber, endpoints func() []*routersession.EndpointWithDirectConnection, quietWindow time.Duration) *refusalPath {
 	return &refusalPath{
 		spec:         spec,
 		apiInterface: apiInterface,
@@ -141,6 +151,7 @@ func newRefusalPath(spec, apiInterface string, metrics refusalMetrics, probe ref
 		now:          time.Now,
 		// A probe is the latest-block read a tracker poll sends, so it gets a poll's budget.
 		probeTimeout: chaintracker.FetchTimeout(),
+		quietWindow:  refusalEpisodeQuietWindow(quietWindow),
 		episodes:     map[string]*refusalEpisode{},
 		probing:      map[*routersession.Endpoint]struct{}{},
 	}
@@ -289,9 +300,10 @@ func (rp *refusalPath) answered(url string) {
 	}
 }
 
-// expire ends every episode that is over: no refusal for refusalEpisodeWindow, and each url it
-// refused answered since, out of rotation for another reason, or gone from the configuration
-// (rulebook Part I R-I). The probe loop calls it once per cycle.
+// expire ends every episode that is over (rulebook Part I R-I): "when every refused URL's probe has
+// been answered and no refusal from the provider arrived for 10 min (a setting); or when every
+// refused URL is ejected for faults, removed by a check, or deleted from the configuration". The
+// second way needs no quiet window. The probe loop calls it once per cycle.
 func (rp *refusalPath) expire() {
 	if rp == nil {
 		return
@@ -316,17 +328,13 @@ func (rp *refusalPath) expire() {
 	rp.mu.Lock()
 	defer rp.mu.Unlock()
 	for provider, episode := range rp.episodes {
-		if now.Sub(episode.lastRefusal) < refusalEpisodeWindow {
-			continue
-		}
-		settled := true
-		for _, held := range episode.urls {
-			if !refusedURLSettled(held, configured) {
-				settled = false
-				break
-			}
-		}
-		if !settled {
+		var reason string
+		switch {
+		case everyRefusedURL(episode, func(held *refusedURL) bool { return refusedURLGone(held, configured) }):
+			reason = "out for another reason"
+		case now.Sub(episode.lastRefusal) >= rp.quietWindow && everyRefusedURL(episode, func(held *refusedURL) bool { return held.answered }):
+			reason = "answered and quiet"
+		default:
 			continue
 		}
 		delete(rp.episodes, provider)
@@ -335,27 +343,39 @@ func (rp *refusalPath) expire() {
 			utils.LogAttr("spec", rp.spec),
 			utils.LogAttr("api_interface", rp.apiInterface),
 			utils.LogAttr("provider", provider),
+			utils.LogAttr("ended_by", reason),
 			utils.LogAttr("escalated", episode.escalated),
 			utils.LogAttr("key_owner", episode.keyOwner),
 		)
 	}
 }
 
-// refusedURLSettled says one url no longer keeps its episode open: it answered since its last
-// refusal, it is out of rotation for a reason other than the refusal, or it is gone from the
-// configuration (configured is nil when the listener's urls cannot be read).
-func refusedURLSettled(held *refusedURL, configured map[*routersession.Endpoint]struct{}) bool {
-	if held.answered {
-		return true
+// everyRefusedURL says every url episode holds satisfies holds.
+func everyRefusedURL(episode *refusalEpisode, holds func(*refusedURL) bool) bool {
+	for _, held := range episode.urls {
+		if !holds(held) {
+			return false
+		}
 	}
+	return true
+}
+
+// refusedURLGone says one refused url left the episode's reach another way: it is out of rotation
+// for faults (an event-slot reason other than the refusal), held out by a check
+// (verification-inconclusive), or gone from the configuration, a url a check refused included
+// (configured is nil when the listener's urls cannot be read). A url out because its block stopped
+// moving is not: that is neither a fault ejection nor a check.
+func refusedURLGone(held *refusedURL, configured map[*routersession.Endpoint]struct{}) bool {
 	if configured != nil {
 		if _, ok := configured[held.endpoint]; !ok {
 			return true
 		}
 	}
 	snapshot := held.endpoint.HealthSnapshot()
-	if len(snapshot.StateReasons) > 0 {
-		return true
+	for _, state := range snapshot.StateReasons {
+		if state.Reason == routersession.EndpointDisableVerificationInconclusive {
+			return true
+		}
 	}
 	return !snapshot.Enabled && snapshot.DisableReason != routersession.EndpointDisableAccessRefused
 }

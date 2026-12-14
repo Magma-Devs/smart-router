@@ -68,6 +68,9 @@ type failedReplyInterface struct {
 	// configure, when set, is called with the router before its listener starts, for a test that
 	// sets a part ServeRPCRequests would (the refusal path, MAG-6269).
 	configure func(server *RPCSmartRouterServer)
+	// keyOwner, when set, is every provider's key-owner, as the boot path sets it from the
+	// provider's key-owner field (MAG-6269).
+	keyOwner string
 }
 
 func failedReplyInterfaces() []failedReplyInterface {
@@ -172,6 +175,7 @@ func startFailedReplyListenerWithTiers(t *testing.T, iface failedReplyInterface,
 		endpoints = append(endpoints, endpoint)
 		provider := routersession.NewConsumerSessionWithProvider(fmt.Sprintf("upstream-%d", i+1), []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
+		provider.KeyOwner = iface.keyOwner
 		// A backup is one of backupURLs, or one of the last iface.backups upstreams.
 		if i < len(primaryURLs) && i < len(upstreamURLs)-iface.backups {
 			providers[uint64(i)] = provider

@@ -38,6 +38,8 @@ type fakeRefusalMetrics struct {
 	mu       sync.Mutex
 	refused  []refusalCount
 	episodes map[string]bool // "provider/key_owner/state" while the series exists
+	// escalations counts each time an escalated series came into being: once per provider-episode.
+	escalations int
 }
 
 func newFakeRefusalMetrics() *fakeRefusalMetrics {
@@ -56,6 +58,9 @@ func (f *fakeRefusalMetrics) SetProviderRefusalEpisode(_, _, provider, keyOwner 
 	for state, on := range map[string]bool{"open": open, "escalated": escalated && open} {
 		key := provider + "/" + keyOwner + "/" + state
 		if on {
+			if state == "escalated" && !f.episodes[key] {
+				f.escalations++
+			}
 			f.episodes[key] = true
 		} else {
 			delete(f.episodes, key)
@@ -135,7 +140,7 @@ func (c *fakeClock) Advance(d time.Duration) {
 }
 
 func newTestRefusalPath(m *fakeRefusalMetrics, p *fakeProber, endpoints func() []*routersession.EndpointWithDirectConnection) (*refusalPath, *fakeClock) {
-	rp := newRefusalPath("ETH1", spectypes.APIInterfaceJsonRPC, m, nil, endpoints)
+	rp := newRefusalPath("ETH1", spectypes.APIInterfaceJsonRPC, m, nil, endpoints, 0)
 	if p != nil {
 		rp.probe = p.probe
 	}
@@ -258,9 +263,13 @@ func TestRefusalPath_TheWayBackIsHealthyPollsThenProbation_MAG6269(t *testing.T)
 	}
 }
 
-// An episode ends once no refusal arrived for the window and every refused url answered since, is
-// out for another reason, or is gone from the configuration; not before.
+// An episode ends (rulebook Part I R-I) "when every refused URL's probe has been answered and no
+// refusal from the provider arrived for 10 min (a setting); or when every refused URL is ejected for
+// faults, removed by a check, or deleted from the configuration"; not before, and not on a mix of the
+// two.
 func TestRefusalPath_EpisodeEnds_MAG6269(t *testing.T) {
+	window := common.DefaultRefusalEpisodeQuietWindow
+
 	t.Run("answered and quiet for the window", func(t *testing.T) {
 		m := newFakeRefusalMetrics()
 		rp, clock := newTestRefusalPath(m, &fakeProber{answer: refused403}, nil)
@@ -268,7 +277,7 @@ func TestRefusalPath_EpisodeEnds_MAG6269(t *testing.T) {
 		rp.observe(clientRefusal("A", endpoint, conn, http.StatusForbidden))
 		rp.probes.Wait()
 
-		clock.Advance(refusalEpisodeWindow)
+		clock.Advance(window)
 		rp.expire()
 		require.Equal(t, []string{"A/magma/escalated", "A/magma/open"}, m.series(), "a refused url that has not answered keeps the episode open")
 
@@ -288,7 +297,7 @@ func TestRefusalPath_EpisodeEnds_MAG6269(t *testing.T) {
 		require.Equal(t, 1, m.counted(refusalSourcePoll))
 		require.Equal(t, []string{"A/customer/escalated", "A/customer/open"}, m.series(), "a refused poll opens the episode and probes the url, with its provider's key-owner")
 
-		clock.Advance(refusalEpisodeWindow - time.Second)
+		clock.Advance(window - time.Second)
 		rp.observePoll(endpoint.NetworkAddress, nil)
 		rp.expire()
 		require.NotEmpty(t, m.series(), "answered, but a refusal arrived within the window")
@@ -298,26 +307,124 @@ func TestRefusalPath_EpisodeEnds_MAG6269(t *testing.T) {
 		require.Empty(t, m.series(), "answered and quiet for the window: the episode ends")
 	})
 
-	t.Run("out for another reason", func(t *testing.T) {
-		m := newFakeRefusalMetrics()
-		endpoint, conn := refusalTestEndpoint(t, "https://node-a.example")
-		rp, clock := newTestRefusalPath(m, nil, nil)
-		rp.observe(clientRefusal("A", endpoint, conn, http.StatusForbidden))
-		disableForTest(t, endpoint, routersession.EndpointDisableNodeError)
-		clock.Advance(refusalEpisodeWindow)
-		rp.expire()
-		require.Empty(t, m.series(), "a url ejected for faults no longer holds the episode open")
-	})
+	for name, reason := range map[string]routersession.EndpointDisableReason{
+		"ejected for node errors": routersession.EndpointDisableNodeError,
+		"ejected as unreachable":  routersession.EndpointDisableUnreachable,
+	} {
+		t.Run(name+", at once", func(t *testing.T) {
+			m := newFakeRefusalMetrics()
+			endpoint, conn := refusalTestEndpoint(t, "https://node-a.example")
+			rp, _ := newTestRefusalPath(m, nil, nil)
+			rp.observe(clientRefusal("A", endpoint, conn, http.StatusForbidden))
+			disableForTest(t, endpoint, reason)
+			rp.expire()
+			require.Empty(t, m.series(), "every refused url is out another way: the episode ends without the quiet window")
+		})
+	}
 
-	t.Run("gone from the configuration", func(t *testing.T) {
+	// A check that refuses a url takes it out of the configuration (the next case); one that cannot
+	// decide holds it out with verification-inconclusive.
+	t.Run("held out by a check, at once", func(t *testing.T) {
 		m := newFakeRefusalMetrics()
 		endpoint, conn := refusalTestEndpoint(t, "https://node-a.example")
-		rp, clock := newTestRefusalPath(m, nil, func() []*routersession.EndpointWithDirectConnection { return nil })
+		rp, _ := newTestRefusalPath(m, nil, nil)
 		rp.observe(clientRefusal("A", endpoint, conn, http.StatusForbidden))
-		clock.Advance(refusalEpisodeWindow)
+		require.True(t, endpoint.AddStateReason(routersession.EndpointDisableVerificationInconclusive, time.Now(), 0))
 		rp.expire()
 		require.Empty(t, m.series())
 	})
+
+	t.Run("gone from the configuration, at once", func(t *testing.T) {
+		m := newFakeRefusalMetrics()
+		endpoint, conn := refusalTestEndpoint(t, "https://node-a.example")
+		rp, _ := newTestRefusalPath(m, nil, func() []*routersession.EndpointWithDirectConnection { return nil })
+		rp.observe(clientRefusal("A", endpoint, conn, http.StatusForbidden))
+		rp.expire()
+		require.Empty(t, m.series())
+	})
+
+	t.Run("one answered, one ejected for faults: stays open", func(t *testing.T) {
+		m := newFakeRefusalMetrics()
+		rp, clock := newTestRefusalPath(m, &fakeProber{answer: func() error { return nil }}, nil)
+		answered, answeredConn := refusalTestEndpoint(t, "https://node-a1.example")
+		faulted, faultedConn := refusalTestEndpoint(t, "https://node-a2.example")
+		rp.observe(clientRefusal("A", answered, answeredConn, http.StatusForbidden))
+		rp.observe(clientRefusal("A", faulted, faultedConn, http.StatusForbidden))
+		rp.probes.Wait()
+		rp.mu.Lock()
+		rp.episodes["A"].urls[faulted.NetworkAddress].answered = false
+		rp.mu.Unlock()
+		disableForTest(t, faulted, routersession.EndpointDisableNodeError)
+
+		clock.Advance(window)
+		rp.expire()
+		require.Equal(t, []string{"A/magma/open"}, m.series(), "neither way holds for every url: one answered, the other ejected for faults")
+
+		rp.observePoll(faulted.NetworkAddress, nil)
+		rp.expire()
+		require.Empty(t, m.series(), "the faulted url answered a poll once it came back: the episode ends")
+	})
+}
+
+// The quiet window is --refusal-episode-quiet-window: a set window is honoured, 0 or less is the 10m
+// default.
+func TestRefusalPath_QuietWindowSetting_MAG6269(t *testing.T) {
+	require.Equal(t, 10*time.Minute, common.DefaultRefusalEpisodeQuietWindow, "the rulebook's Settings row")
+	require.Equal(t, common.DefaultRefusalEpisodeQuietWindow, refusalEpisodeQuietWindow(0))
+	require.Equal(t, common.DefaultRefusalEpisodeQuietWindow, refusalEpisodeQuietWindow(-time.Second))
+
+	m := newFakeRefusalMetrics()
+	rp := newRefusalPath("ETH1", spectypes.APIInterfaceJsonRPC, m, (&fakeProber{answer: func() error { return nil }}).probe, nil, 2*time.Minute)
+	clock := &fakeClock{now: time.Unix(1_800_000_000, 0)}
+	rp.now = clock.Now
+	endpoint, conn := refusalTestEndpoint(t, "https://node-a.example")
+	rp.observe(clientRefusal("A", endpoint, conn, http.StatusForbidden))
+	rp.probes.Wait()
+
+	clock.Advance(2*time.Minute - time.Second)
+	rp.expire()
+	require.Equal(t, []string{"A/magma/open"}, m.series(), "answered, inside the 2m window")
+	clock.Advance(time.Second)
+	rp.expire()
+	require.Empty(t, m.series(), "answered and quiet for the set 2m window, well short of the default 10m")
+}
+
+// "Escalation happens once per provider-episode, when any probe is refused": a second refused probe
+// in the same episode does not escalate again; a new episode after the old one ended does.
+func TestRefusalPath_EscalatesOncePerEpisode_MAG6269(t *testing.T) {
+	m := newFakeRefusalMetrics()
+	refuse := true
+	var mu sync.Mutex
+	p := &fakeProber{answer: func() error {
+		mu.Lock()
+		defer mu.Unlock()
+		if refuse {
+			return refused403()
+		}
+		return nil
+	}}
+	rp, clock := newTestRefusalPath(m, p, nil)
+	first, firstConn := refusalTestEndpoint(t, "https://node-a1.example")
+	second, secondConn := refusalTestEndpoint(t, "https://node-a2.example")
+	rp.observe(clientRefusal("A", first, firstConn, http.StatusUnauthorized))
+	rp.probes.Wait()
+	rp.observe(clientRefusal("A", second, secondConn, http.StatusUnauthorized))
+	rp.probes.Wait()
+	require.Equal(t, int32(2), p.calls.Load())
+	require.Equal(t, 1, m.escalations, "two refused probes, one escalation")
+
+	rp.observePoll(first.NetworkAddress, nil)
+	rp.observePoll(second.NetworkAddress, nil)
+	clock.Advance(common.DefaultRefusalEpisodeQuietWindow)
+	rp.expire()
+	require.Empty(t, m.series())
+
+	// Both urls are still out (their polls answered but have not yet earned them back), so the next
+	// episode's refused probe is a third url's.
+	third, thirdConn := refusalTestEndpoint(t, "https://node-a3.example")
+	rp.observe(clientRefusal("A", third, thirdConn, http.StatusUnauthorized))
+	rp.probes.Wait()
+	require.Equal(t, 2, m.escalations, "a new episode escalates again")
 }
 
 // "Given two URLs of one provider share a disabled key and both answer 401, Then one alert names both
