@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"net/url"
 	"sort"
@@ -110,19 +111,34 @@ func newSecretRedactor(values map[string]struct{}) *secretRedactor {
 	return redactor
 }
 
-// secretForms lists each secret in every form it can take in outgoing text: as given,
-// percent-encoded (a url, a query), and escaped as inside a JSON string, with and without escaped
-// slashes. Longer forms go first, so the replacer replaces a secret that contains another whole.
+// base64Encodings are the alphabets and paddings a secret's base64 form is written in: the
+// standard alphabet and the url-safe one, each padded and unpadded.
+var base64Encodings = []*base64.Encoding{
+	base64.StdEncoding, base64.URLEncoding, base64.RawStdEncoding, base64.RawURLEncoding,
+}
+
+// secretForms lists each secret in every form it can take in outgoing text: the secret as given
+// and its base64 forms (base64Encodings), each of them as given, percent-encoded (a url, a query),
+// and escaped as inside a JSON string, with and without escaped slashes. Longer forms go first, so
+// the replacer replaces a secret that contains another whole, and a padded base64 form whole
+// rather than around its unpadded start.
 func secretForms(values map[string]struct{}) []string {
 	forms := map[string]struct{}{}
 	for v := range values {
-		forms[v] = struct{}{}
-		forms[url.QueryEscape(v)] = struct{}{}
-		forms[url.PathEscape(v)] = struct{}{}
-		if quoted, err := json.Marshal(v); err == nil {
-			escaped := string(quoted[1 : len(quoted)-1])
-			forms[escaped] = struct{}{}
-			forms[strings.ReplaceAll(escaped, "/", `\/`)] = struct{}{}
+		encodings := make([]string, 0, 1+len(base64Encodings))
+		encodings = append(encodings, v)
+		for _, encoding := range base64Encodings {
+			encodings = append(encodings, encoding.EncodeToString([]byte(v)))
+		}
+		for _, e := range encodings {
+			forms[e] = struct{}{}
+			forms[url.QueryEscape(e)] = struct{}{}
+			forms[url.PathEscape(e)] = struct{}{}
+			if quoted, err := json.Marshal(e); err == nil {
+				escaped := string(quoted[1 : len(quoted)-1])
+				forms[escaped] = struct{}{}
+				forms[strings.ReplaceAll(escaped, "/", `\/`)] = struct{}{}
+			}
 		}
 	}
 	ordered := make([]string, 0, len(forms))

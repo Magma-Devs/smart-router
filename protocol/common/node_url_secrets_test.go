@@ -1,8 +1,11 @@
 package common
 
 import (
+	"encoding/base64"
+	"net/http"
 	"testing"
 
+	"github.com/magma-Devs/smart-router/utils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -31,7 +34,13 @@ func TestNodeUrlSecretValues(t *testing.T) {
 		{
 			name:            "a password",
 			nodeUrl:         NodeUrl{Url: "https://user:KEY123SECRET@eth.example.com/"},
-			wantCredentials: []string{"KEY123SECRET"},
+			wantCredentials: []string{"KEY123SECRET", "user:KEY123SECRET"},
+			wantCand:        []string{"user"},
+		},
+		{
+			name:            "a password the url escapes: the pair as given and as the url writes it",
+			nodeUrl:         NodeUrl{Url: "https://user:KEY%40123SECRET@eth.example.com/"},
+			wantCredentials: []string{"KEY@123SECRET", "user:KEY@123SECRET", "user:KEY%40123SECRET"},
 			wantCand:        []string{"user"},
 		},
 		{
@@ -76,4 +85,28 @@ func TestNodeUrlSecretValues_Empty(t *testing.T) {
 	credentials, candidates = (&NodeUrl{}).SecretValues()
 	require.Empty(t, credentials)
 	require.Empty(t, candidates)
+}
+
+// A url's user and password reach the node as the request's Basic credential, base64-encoded. A
+// node that writes that credential back, or the password's own base64 form, gets it withheld.
+func TestNodeUrlRegisterSecrets_TheBasicCredentialIsWithheld(t *testing.T) {
+	// The registry is the process's own; these values appear in no other test of this package.
+	nodeUrl := NodeUrl{Url: "https://node-user:BASIC789PASSWORD@eth.example.com/"}
+	nodeUrl.RegisterSecrets()
+
+	request, err := http.NewRequest(http.MethodPost, "https://eth.example.com/", nil)
+	require.NoError(t, err)
+	request.SetBasicAuth("node-user", "BASIC789PASSWORD")
+	basic := request.Header.Get("Authorization")
+	require.Equal(t, "Basic "+base64.StdEncoding.EncodeToString([]byte("node-user:BASIC789PASSWORD")), basic)
+
+	for _, echoed := range []string{
+		"request carried Authorization: " + basic,
+		"password " + base64.StdEncoding.EncodeToString([]byte("BASIC789PASSWORD")) + " refused",
+	} {
+		out := utils.RedactSecrets(echoed)
+		require.Contains(t, out, utils.RedactedMark, echoed)
+		require.NotContains(t, out, base64.StdEncoding.EncodeToString([]byte("node-user:BASIC789PASSWORD")), echoed)
+		require.NotContains(t, out, base64.StdEncoding.EncodeToString([]byte("BASIC789PASSWORD")), echoed)
+	}
 }
