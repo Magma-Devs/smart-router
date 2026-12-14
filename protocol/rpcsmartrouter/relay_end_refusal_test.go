@@ -112,14 +112,17 @@ func TestRelayEnd_ARefusedGRPCRequestsVerdictIsNotReadFromTheCallersValue(t *tes
 				require.Equal(t, common.RouterErrorUserInvalidParams.Name, attempt["error_code"], "%s %s", method, body)
 			}
 
-			require.Eventually(t, func() bool { return counted.read()[callerFault] >= len(attempts) }, 5*time.Second, 20*time.Millisecond,
-				"%s %s: counted %v for %d attempts", method, body, counted.read(), len(attempts))
-			time.Sleep(100 * time.Millisecond) // a count under another name would land by now
+			// Each attempt's goroutine counts the attempt before it hands the processor its result (the
+			// deferred SetResponse in sendRelayToDirectEndpoints), and relay_end is written once the
+			// relay has every listed attempt's result. So with the event read, every count for these
+			// attempts has landed: each once, under the caller's fault, and none under another name.
+			callerCounts := map[string]int{}
 			for key, n := range counted.read() {
 				if strings.HasPrefix(key, string(common.ErrorSourceClient)+" ") {
-					require.Equal(t, callerFault, key, "%s %s: counted under another name (%d)", method, body, n)
+					callerCounts[key] = n
 				}
 			}
+			require.Equal(t, map[string]int{callerFault: len(attempts)}, callerCounts, "%s %s", method, body)
 		}
 	}
 	for i, count := range calls {
@@ -182,6 +185,7 @@ func TestSubscriptionRelayEnd_ARequestTheRouterRefusesIsNotSent(t *testing.T) {
 				require.Contains(t, err.Error(), tc.wantClaim, "premise: the parser's words are in the error")
 			}
 			require.Zero(t, calls.Load(), "the node gets no call")
+			require.Equal(t, 1, chainlib.SubscriptionUpstreamFrom(ctx).Record().Tries, "premise: the walk's one try")
 
 			server := &RPCSmartRouterServer{listenEndpoint: &routersession.RPCEndpoint{ChainID: "SUI", ApiInterface: spectypes.APIInterfaceGrpc}}
 			end := server.buildSubscriptionRelayEnd(ctx, chainlib.NewProtocolMessage(message, nil, &pairingtypes.RelayPrivateData{}, "dapp", "1.1.1.1"), time.Now(), err)
@@ -200,4 +204,42 @@ func TestSubscriptionRelayEnd_ARequestTheRouterRefusesIsNotSent(t *testing.T) {
 			require.NotContains(t, attempt, "sent_ms", "an attempt not sent was not sent")
 		})
 	}
+}
+
+// A walk that failed over before the request fault (subscribeWithFailover) had an earlier try go to
+// another endpoint, here a refused dial, which the record does not keep: relay_end cannot say no
+// upstream was asked, so the request is no_answer, as a unary request with an attempt that went out
+// is, under the router's verdict on the last try. Only a walk's one try is rejected_before_dispatch.
+func TestSubscriptionRelayEnd_ARequestFaultAfterAFailoverIsNoAnswer(t *testing.T) {
+	refusing, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	refusingAddr := refusing.Addr().String()
+	require.NoError(t, refusing.Close())
+	addr, calls := countingStreamUpstream(t)
+
+	refusingEndpoint := &common.NodeUrl{Url: "grpc://" + refusingAddr, GrpcConfig: common.GrpcConfig{AllowInsecure: true}}
+	describing := &common.NodeUrl{Url: "grpc://" + addr, GrpcConfig: common.GrpcConfig{AllowInsecure: true}}
+	manager := NewDirectGRPCSubscriptionManager(nil, "SUI", spectypes.APIInterfaceGrpc, []*common.NodeUrl{refusingEndpoint, describing}, nil, nil, nil)
+	defer manager.Stop()
+	manager.relayRetryLimit = func() int { return 1 }
+	pool, err := manager.getOrCreatePool(describing)
+	require.NoError(t, err)
+	conn, err := pool.take(context.Background(), false)
+	require.NoError(t, err)
+	conn.descriptors.cache.Store("grpc.reflection.v1.ServerReflection.ServerReflectionInfo", unaryMethodDescriptor(t))
+
+	message := newGrpcSubscriptionMessageWithRequest(t, []byte(`{"host":"g"}`))
+	ctx := chainlib.WithSubscriptionUpstream(utils.WithUniqueIdentifier(context.Background(), 1))
+	_, _, err = manager.StartSubscription(ctx, message, "dapp", "1.1.1.1", "conn-g", nil)
+	require.ErrorIs(t, err, chainlib.ErrSubscriptionMethodNotServerStreaming)
+	record := chainlib.SubscriptionUpstreamFrom(ctx).Record()
+	require.Equal(t, 2, record.Tries, "premise: the refused dial, then the request fault")
+	require.Zero(t, calls.Load(), "the describing node gets no call")
+
+	server := &RPCSmartRouterServer{listenEndpoint: &routersession.RPCEndpoint{ChainID: "SUI", ApiInterface: spectypes.APIInterfaceGrpc}}
+	end := server.buildSubscriptionRelayEnd(ctx, chainlib.NewProtocolMessage(message, nil, &pairingtypes.RelayPrivateData{}, "dapp", "1.1.1.1"), time.Now(), err)
+	require.Equal(t, relayOutcomeNoAnswer, end.outcome)
+	require.Equal(t, common.RouterErrorUserInvalidRequest.Name, end.errorCode)
+	require.Len(t, end.attempts, 1, "the record keeps the last try")
+	require.Equal(t, attemptOutcomeNotSent, end.attempts[0].outcome)
 }

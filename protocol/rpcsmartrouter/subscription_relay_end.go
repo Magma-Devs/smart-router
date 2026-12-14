@@ -55,9 +55,12 @@ func (rpcss *RPCSmartRouterServer) buildSubscriptionRelayEnd(ctx context.Context
 	case upstream.Sent && upstream.Err == nil:
 		// The upstream answered, so what failed was the router's own setup of the subscription.
 		end.outcome, end.errorCode = relayOutcomeRouterError, common.RouterErrorSubscriptionInitFailed.Name
-	case upstream.Sent && end.attempts.notSent() == len(end.attempts):
+	case upstream.Sent && upstream.Tries == 1 && end.attempts.notSent() == len(end.attempts):
 		// The router gave the request up before it reached the upstream (subscriptionRequestFaultVerdict):
-		// no upstream was asked, and the relay's code is the router's verdict (MAG-5835).
+		// no upstream was asked, and the relay's code is the router's verdict (MAG-5835). Only on the
+		// walk's one try: a walk that failed over had an earlier try go to another endpoint, which
+		// the record does not keep and which may have reached its node, so the request is no_answer
+		// below, with the same code.
 		end.outcome, end.errorCode = relayOutcomeRejectedBeforeDispatch, relayEndErrorCode(err, nil, end.attempts)
 	case upstream.Sent:
 		end.outcome, end.errorCode = relayOutcomeNoAnswer, relayEndErrorCode(err, nil, end.attempts)

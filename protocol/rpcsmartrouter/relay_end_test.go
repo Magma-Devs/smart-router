@@ -896,6 +896,28 @@ func TestRelayEnd_ErrorCodeRules(t *testing.T) {
 		// The router's refusals of a gRPC body the method cannot read, the caller's mistake (MAG-5835).
 		{"a gRPC body that is not a protobuf message", fmt.Errorf("%w: %w", chainlib.GrpcRequestNotProtobufError, io.ErrUnexpectedEOF), nil, nil, common.RouterErrorUserInvalidParams.Name},
 		{"gRPC JSON the method cannot read", fmt.Errorf("%w: unexpected EOF", routersession.ErrGRPCRequestNotValidJSON), nil, nil, common.RouterErrorUserInvalidParams.Name},
+		{
+			"gRPC JSON every attempt refused unsent", fmt.Errorf("%w: unexpected EOF", routersession.ErrGRPCRequestNotValidJSON), nil,
+			relayEndAttempts{{outcome: attemptOutcomeNotSent, notSentVerdict: common.RouterErrorUserInvalidParams, errorCode: common.RouterErrorUserInvalidParams.Name}},
+			common.RouterErrorUserInvalidParams.Name,
+		},
+		// Beside an attempt that went out, a body refusal decides nothing by itself, and its words are the
+		// parser's ("unexpected EOF"), not a connection's: the attempts' own codes name the relay's
+		// (MAG-5835).
+		{
+			"gRPC JSON one provider refused after another's connection failed", fmt.Errorf("%w: unexpected EOF", routersession.ErrGRPCRequestNotValidJSON), nil,
+			relayEndAttempts{
+				{outcome: attemptOutcomeNotSent, notSentVerdict: common.RouterErrorUserInvalidParams, errorCode: common.RouterErrorUserInvalidParams.Name},
+				{outcome: attemptOutcomeTransportError, errorCode: common.RouterErrorConnectionReset.Name},
+			},
+			common.RouterErrorConnectionReset.Name,
+		},
+		// The budget or the caller's going away is still read from a refusal's text when a wrap with %v
+		// lost the sentinel, as the string fallback reads it; a remote gRPC status saying so is not
+		// (the fallback's "rpc error" guard), as before (MAG-5835).
+		{"the budget ran out before dispatch, as text", fmt.Errorf("selecting a provider: %v", context.DeadlineExceeded), nil, nil, common.RouterErrorContextDeadline.Name},
+		{"the caller went away before dispatch, as text", fmt.Errorf("selecting a provider: %v", context.Canceled), nil, nil, common.RouterErrorContextCanceled.Name},
+		{"a remote gRPC deadline before dispatch", errors.New("rpc error: code = DeadlineExceeded desc = context deadline exceeded"), nil, nil, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

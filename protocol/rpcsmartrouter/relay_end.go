@@ -825,13 +825,19 @@ func (attempts relayEndAttempts) notSentCode() string {
 }
 
 // relayEndConnectionError is the connection-level verdict of a relay's error (common.DetectConnectionError),
-// read only when one of its attempts went to an upstream. A relay with no attempt asked no upstream,
-// so no connection of its own failed: its error is the router's refusal of the request, whose text
-// or the parser's error inside it can say "unexpected EOF" (a body cut short, a binary body that is
-// not a protobuf message) or any words the caller wrote. Only the budget running out or the caller
-// going away is read from it then (MAG-5835).
+// read only when one of its attempts went to an upstream and the error is not the router's refusal of
+// a gRPC body the method cannot read (grpcBodyRefused). A relay with no attempt asked no upstream, so
+// no connection of its own failed: its error is the router's refusal of the request, whose text or the
+// parser's error inside it can say "unexpected EOF" (a body cut short, a binary body that is not a
+// protobuf message) or any words the caller wrote. A body refusal's words are the parser's too, beside
+// an attempt that went out: that attempt's own code names its connection's fault. Only the budget
+// running out or the caller going away is read from such an error, by its sentinel or, where a wrap
+// with %v lost the sentinel, by the words the string fallback reads for those two (MAG-5835).
 func relayEndConnectionError(cause error, attempts relayEndAttempts) *common.RouterError {
-	if len(attempts) > attempts.notSent() {
+	if cause == nil {
+		return nil
+	}
+	if len(attempts) > attempts.notSent() && !grpcBodyRefused(cause) {
 		return common.DetectConnectionError(cause)
 	}
 	switch {
@@ -840,7 +846,20 @@ func relayEndConnectionError(cause error, attempts relayEndAttempts) *common.Rou
 	case errors.Is(cause, context.Canceled):
 		return common.RouterErrorContextCanceled
 	}
+	// The text alone, so no sentinel or type in the chain is read, only the string fallback's rows,
+	// whose deadline and cancel rows come first; every other row's verdict is dropped.
+	switch fromText := common.DetectConnectionError(errors.New(cause.Error())); fromText {
+	case common.RouterErrorContextDeadline, common.RouterErrorContextCanceled:
+		return fromText
+	}
 	return nil
+}
+
+// grpcBodyRefused reports whether err is the router's refusal of a gRPC request whose body the
+// method cannot read, the caller's mistake, refused with INVALID_ARGUMENT: JSON that is not JSON the
+// method's message reads (MAG-5676) or a binary body that is not a protobuf message (MAG-5421).
+func grpcBodyRefused(err error) bool {
+	return errors.Is(err, routersession.ErrGRPCRequestNotValidJSON) || errors.Is(err, chainlib.GrpcRequestNotProtobufError)
 }
 
 // retryable is the router's verdict on the attempt's error, the registry's Retryable flag the
@@ -967,10 +986,11 @@ func relayEndErrorCode(cause error, result *common.RelayResult, attempts relayEn
 	case errors.Is(cause, chainlib.ErrSubscriptionOverHTTP):
 		// The router refused it, the caller's error (400 REQUEST_REFUSED, MAG-5279).
 		return common.RouterErrorUserInvalidRequest.Name
-	case errors.Is(cause, routersession.ErrGRPCRequestNotValidJSON), errors.Is(cause, chainlib.GrpcRequestNotProtobufError):
+	case grpcBodyRefused(cause) && attempts.notSent() == len(attempts):
 		// The router refused a gRPC request whose body the method cannot read, the caller's mistake,
-		// with INVALID_ARGUMENT (MAG-5676, MAG-5421): the verdict a not_sent attempt refused the same
-		// way carries (MAG-5835).
+		// with INVALID_ARGUMENT (MAG-5676, MAG-5421), and sent it to no upstream: the verdict a
+		// not_sent attempt refused the same way carries (MAG-5835). Beside an attempt that went out,
+		// the rules below read the attempts.
 		return common.RouterErrorUserInvalidParams.Name
 	}
 	// A relay none of whose attempts went out failed on the router's verdict on them, which their
