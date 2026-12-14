@@ -1364,8 +1364,13 @@ func crossValidationFailFastResult(reason string) *common.RelayResult {
 // fail-fast and normal return paths are mutually exclusive, so this never double-counts a quorum-time
 // failure. No agreeing/disagreeing providers are reported because no relay completed. Emitted synchronously
 // (a cheap counter increment on an already-failing path) so the count is deterministic for callers/tests.
-func (rpcss *RPCSmartRouterServer) crossValidationFailFast(reason string, protocolMessage chainlib.ProtocolMessage) *common.RelayResult {
-	if rpcss.rpcSmartRouterLogs != nil && rpcss.listenEndpoint != nil {
+//
+// callersOwn is a refusal only the caller's own cross-validation headers made
+// (chainlib.ErrCrossValidationHeadersAskTooMuch, MAG-6223). It counts nowhere here: a caller's error is
+// never a failure in any metric, dashboard or alert (Part I R-0.3), and an alert on insufficient-capacity
+// would otherwise fire on a caller whose headers ask too much. relay_end counts it, under its error_code.
+func (rpcss *RPCSmartRouterServer) crossValidationFailFast(reason string, callersOwn bool, protocolMessage chainlib.ProtocolMessage) *common.RelayResult {
+	if !callersOwn && rpcss.rpcSmartRouterLogs != nil && rpcss.listenEndpoint != nil {
 		chainID, apiInterface, method := rpcss.listenEndpoint.ChainID, rpcss.listenEndpoint.ApiInterface, protocolMessage.GetApi().GetName()
 		rpcss.rpcSmartRouterLogs.SetCrossValidationMetric(chainID, apiInterface, method, false, nil, nil)
 		// Bounded by-reason breakdown for the structural fail-fast (insufficient-capacity / insufficient-groups).
@@ -2679,7 +2684,7 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 		// capacity/diversity failure from a generic upstream error (the "reuse header channel" contract).
 		if relayProcessor != nil {
 			if reason := relayProcessor.GetCrossValidationFailFastReason(); reason != "" {
-				failFast := rpcss.crossValidationFailFast(reason, protocolMessage)
+				failFast := rpcss.crossValidationFailFast(reason, errors.Is(err, chainlib.ErrCrossValidationHeadersAskTooMuch), protocolMessage)
 				rpcss.recordCrossValidationFailFast(ctx, relayProcessor, protocolMessage, analytics, reason, failFast)
 				return failFast, err
 			}

@@ -620,9 +620,12 @@ does not. When the providers cannot staff the operator's policy either, or no pr
 the request at all, the request keeps the fleet's reply, whatever the headers asked: `503`
 `NO_PROVIDERS` on REST, JSON-RPC and Tendermint RPC, `UNAVAILABLE` on gRPC, and the server error
 it always was on GraphQL. Either way `failure-reason` is the same `insufficient-capacity` or
-`insufficient-groups`, and so is the metric's `reason`: the metric does not tell the two apart.
-relay_end does, with `error_code` `USER_INVALID_REQUEST` for the caller's refusal and
-`PROTOCOL_INSUFFICIENT_PROVIDERS` for the fleet's.
+`insufficient-groups`. Only the fleet's refusal is counted in the cross-validation metrics: the
+caller's moves no `smartrouter_cross_validation_*` series, since a caller's error is never a
+failure in any metric, dashboard or alert, and an alert on `insufficient-capacity` must not fire on
+a caller whose headers ask too much. relay_end records both, with `error_code`
+`USER_INVALID_REQUEST` for the caller's refusal and `PROTOCOL_INSUFFICIENT_PROVIDERS` for the
+fleet's.
 
 ### 5. An outlier is outvoted, not filtered (UC-6)
 

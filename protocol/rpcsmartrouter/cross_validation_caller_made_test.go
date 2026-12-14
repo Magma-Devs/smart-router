@@ -13,11 +13,13 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
 	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
 	"github.com/magma-Devs/smart-router/utils/rand"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -423,6 +425,8 @@ func TestCrossValidationTheCallersHeadersMakeImpossible_EndToEnd(t *testing.T) {
 							ChainID: iface.chainID, ApiInterface: iface.apiInterface, Method: callerMadePolicyMethod(t, iface), CrossValidationPolicy: *tc.policy,
 						}}
 					}
+					registry := prometheus.NewRegistry()
+					iface.metricsManager = metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{Registry: registry})
 					upstreams := make([]*methodRecordingUpstream, len(tc.labels))
 					urls := make([]string, len(tc.labels))
 					for i := range tc.labels {
@@ -443,6 +447,12 @@ func TestCrossValidationTheCallersHeadersMakeImpossible_EndToEnd(t *testing.T) {
 					require.Equal(t, tc.reason, crossValidation["reason"], "relay_end keeps the reason")
 
 					if tc.callers {
+						// A caller's error is never a failure in any metric (Part I R-0.3): the
+						// cross-validation counters do not move, so an alert on insufficient-capacity
+						// does not fire on it. relay_end counts it.
+						for _, counter := range crossValidationCounters {
+							require.Zero(t, crossValidationCount(t, registry, counter), counter)
+						}
 						require.Equal(t, chainlib.CrossValidationHeadersAskTooMuchMessage, callerMadeRefusal(t, iface, read))
 						require.Equal(t, common.RouterErrorUserInvalidRequest.Name, relayEnd["error_code"], "relay_end names the caller's error")
 						require.EqualValues(t, http.StatusBadRequest, relayEnd["status"], "relay_end records the status the client got")
@@ -450,6 +460,12 @@ func TestCrossValidationTheCallersHeadersMakeImpossible_EndToEnd(t *testing.T) {
 					}
 					require.NotContains(t, read.body, chainlib.CrossValidationHeadersAskTooMuchMessage)
 					require.Equal(t, common.RouterErrorInsufficientProviders.Name, relayEnd["error_code"], "relay_end as before")
+					// The fleet's shortfall counts as it always did: one failed cross-validated request,
+					// under its reason.
+					require.Equal(t, 1.0, crossValidationCount(t, registry, "smartrouter_cross_validation_requests_total"))
+					require.Equal(t, 1.0, crossValidationCount(t, registry, "smartrouter_cross_validation_failed_total"))
+					require.Zero(t, crossValidationCount(t, registry, "smartrouter_cross_validation_success_total"))
+					require.Equal(t, map[string]float64{tc.reason: 1}, crossValidationFailuresByReason(t, registry))
 					if iface.restShape || iface.jsonRpcShape {
 						// REST, JSON-RPC and Tendermint RPC answer it with the router's NO_PROVIDERS at 503
 						// (MAG-5255, MAG-5247).
@@ -471,6 +487,53 @@ func TestCrossValidationTheCallersHeadersMakeImpossible_EndToEnd(t *testing.T) {
 			}
 		})
 	}
+}
+
+// crossValidationCounters are the cross-validation counters a request-time refusal can move.
+var crossValidationCounters = []string{
+	"smartrouter_cross_validation_requests_total",
+	"smartrouter_cross_validation_failed_total",
+	"smartrouter_cross_validation_success_total",
+	"smartrouter_cross_validation_failures_total",
+}
+
+// crossValidationCount sums every series of the counter name in registry.
+func crossValidationCount(t *testing.T, registry *prometheus.Registry, name string) float64 {
+	t.Helper()
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	total := 0.0
+	for _, family := range families {
+		if family.GetName() != name {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			total += metric.GetCounter().GetValue()
+		}
+	}
+	return total
+}
+
+// crossValidationFailuresByReason reads smartrouter_cross_validation_failures_total in registry by
+// its reason label.
+func crossValidationFailuresByReason(t *testing.T, registry *prometheus.Registry) map[string]float64 {
+	t.Helper()
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	byReason := map[string]float64{}
+	for _, family := range families {
+		if family.GetName() != "smartrouter_cross_validation_failures_total" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			for _, label := range metric.GetLabel() {
+				if label.GetName() == "reason" {
+					byReason[label.GetValue()] += metric.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+	return byReason
 }
 
 // callerMadePolicyMethod is the policy method name of iface's request.

@@ -72,6 +72,9 @@ type failedReplyInterface struct {
 	// groupLabels are the upstreams' cross-validation group labels, in the order of the upstreams; a
 	// missing or empty one is no label.
 	groupLabels []string
+	// metricsManager, when set, is the router's metrics manager, so a test can read the counters the
+	// request moved.
+	metricsManager *metrics.SmartRouterMetricsManager
 }
 
 func failedReplyInterfaces() []failedReplyInterface {
@@ -193,7 +196,11 @@ func startFailedReplyListenerWithTiers(t *testing.T, iface failedReplyInterface,
 	rpcEndpoint.NetworkAddress = "127.0.0.1:0"
 	rpcEndpoint.HealthCheckPath = common.DEFAULT_HEALTH_PATH
 	require.NoError(t, sessionManager.UpdateAllProviders(1, providers, backups))
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	var metricsManager metrics.ConsumerMetricsManagerInf
+	if iface.metricsManager != nil {
+		metricsManager = iface.metricsManager
+	}
+	logs, err := metrics.NewRPCConsumerLogs(metricsManager, nil, nil)
 	require.NoError(t, err)
 	server := &RPCSmartRouterServer{
 		chainParser: parser, sessionManager: sessionManager, listenEndpoint: rpcEndpoint,
