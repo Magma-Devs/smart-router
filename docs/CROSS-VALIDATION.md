@@ -574,7 +574,7 @@ scripts/pre_setups/init_smartrouter_cv_demo.sh --uc5
   PASS  no provider lists — nothing was queried, and the headers say so
 
 [3] the contrast: a REAL upstream error on a cross-validated method
-    body      {"error":{"code":-32000,"data":{"error":"failed processing responses…
+    body      {"error":{"code":-32093,"data":{"guid":"…","router_error":"NO_PROVIDER_ANSWER"},"message":"Too few…
     status    failed
     failure-reason  insufficient-responses
   PASS  the upstream error reaches the client as an error
@@ -603,7 +603,7 @@ on gRPC), and the sentence names the headers to change. Lowering
 `router-cross-validation-max-participants` or `router-cross-validation-agreement-threshold`, or
 naming more groups, helps; sending it again does not. When the providers cannot staff the
 operator's policy either, the request keeps the fleet's reply: `503` `NO_PROVIDERS` on REST,
-`UNAVAILABLE` on gRPC, and the server error it always was on JSON-RPC, Tendermint RPC and
+JSON-RPC and Tendermint RPC, `UNAVAILABLE` on gRPC, and the server error it always was on
 GraphQL. Either way `failure-reason` is the same `insufficient-capacity` or `insufficient-groups`.
 
 The same split is on the metrics side, so alerts can distinguish them without parsing logs:

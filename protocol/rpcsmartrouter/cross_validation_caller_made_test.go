@@ -270,24 +270,13 @@ func callerMadeRefusal(t *testing.T, iface failedReplyInterface, read failedRepl
 		require.Equal(t, "REQUEST_REFUSED", reply.Errors[0].Extensions["code"], read.body)
 		require.Equal(t, read.guid, reply.Errors[0].Extensions["guid"], read.body)
 		return reply.Errors[0].Message
-	case iface.apiInterface == spectypes.APIInterfaceTendermintRPC:
-		// Tendermint's error body carries the refusal's {"Error_GUID", "Error"} as its data, as it
-		// does every refusal of a request.
-		var reply struct {
-			ID    json.RawMessage `json:"id"`
-			Error struct {
-				Data string `json:"data"`
-			} `json:"error"`
-		}
-		require.NoError(t, json.Unmarshal([]byte(read.body), &reply), read.body)
-		require.JSONEq(t, `77`, string(reply.ID), "the caller's id")
-		var refusal struct {
-			GUID  string `json:"Error_GUID"`
-			Error string `json:"Error"`
-		}
-		require.NoError(t, json.Unmarshal([]byte(reply.Error.Data), &refusal), read.body)
-		require.Equal(t, read.guid, refusal.GUID, read.body)
-		return refusal.Error
+	case iface.jsonRpcShape:
+		// JSON-RPC and Tendermint RPC answer it with the router's own error object (MAG-5247):
+		// REQUEST_REFUSED in error.data beside the guid, under the caller's id.
+		message := routerErrorMessage(t, iface, read.body)
+		require.Contains(t, read.body, `"router_error":"`+chainlib.RouterReplyRequestRefused.Name+`"`, read.body)
+		require.Contains(t, read.body, `"guid":"`+read.guid+`"`, read.body)
+		return message
 	default:
 		return routerErrorMessage(t, iface, read.body)
 	}
@@ -406,14 +395,21 @@ func TestCrossValidationTheCallersHeadersMakeImpossible_EndToEnd(t *testing.T) {
 					}
 					require.NotContains(t, read.body, chainlib.CrossValidationHeadersAskTooMuchMessage)
 					require.Equal(t, common.RouterErrorInsufficientProviders.Name, relayEnd["error_code"], "relay_end as before")
-					if iface.restShape {
+					if iface.restShape || iface.jsonRpcShape {
+						// REST, JSON-RPC and Tendermint RPC answer it with the router's NO_PROVIDERS at 503
+						// (MAG-5255, MAG-5247).
 						require.Equal(t, http.StatusServiceUnavailable, read.status, read.body)
-						routerError, _ := restRouterError(t, read)
-						require.Equal(t, chainlib.RouterReplyNoProviders.Name, routerError)
+						if iface.restShape {
+							routerError, _ := restRouterError(t, read)
+							require.Equal(t, chainlib.RouterReplyNoProviders.Name, routerError)
+						} else {
+							routerErrorMessage(t, iface, read.body)
+							require.Contains(t, read.body, `"router_error":"`+chainlib.RouterReplyNoProviders.Name+`"`, read.body)
+						}
 						require.EqualValues(t, read.status, relayEnd["status"], "relay_end records the status the client got")
 						return
 					}
-					// The other listeners answer it as before: the server error with the guard's text.
+					// GraphQL answers it as before: the server error with the guard's text.
 					require.Equal(t, http.StatusInternalServerError, read.status, read.body)
 					require.Contains(t, read.body, routersession.PairingListEmptyError.Error(), "the reply reads as before")
 				})
