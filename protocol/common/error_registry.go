@@ -453,8 +453,9 @@ var rootChainFamilies = map[string]ChainFamily{
 	// The P-Chain's platform.* API; the EVM C-Chain is AVALANCHEC, which imports ETH1.
 	"AVALANCHEP": ChainFamilyAvalancheP,
 	// A chain's second REST service, each its own root spec: Algorand's indexer and the MultiversX API
-	// service. Some of their paths are also the node's, and the router keys a REST api by its path
-	// alone, so neither imports the node's spec. Each takes the node's family here.
+	// service. Some of their routes are also the node's, the same verb on the same path, and nothing in
+	// the router's key for a REST api names the service, so one entry would replace the other: neither
+	// imports the node's spec. Each takes the node's family here.
 	"ALGORANDIDX": ChainFamilyAlgorand, "MULTIVERSXAPI": ChainFamilyMultiversX,
 	// monero.json imports nothing and monerod speaks JSON-RPC 2.0: not a Bitcoin Core derivative.
 	"MONERO": ChainFamilyMonero,
