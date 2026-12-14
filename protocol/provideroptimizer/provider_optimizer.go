@@ -39,6 +39,8 @@ type cacheInf interface {
 	// Clear empties the cache. Used by ResetState to discard future-dated entries
 	// after a debug clock reset so that real-time samples are no longer rejected.
 	Clear()
+	// Wait blocks until every write made so far is applied. Used by WaitForPendingWrites.
+	Wait()
 }
 
 type consumerOptimizerQoSClientInf interface {
@@ -1026,6 +1028,14 @@ func (po *ProviderOptimizer) GetUpstreamSelectorConfig() UpstreamSelectorConfig 
 		return po.upstreamSelector.GetConfig()
 	}
 	return UpstreamSelectorConfig{}
+}
+
+// WaitForPendingWrites blocks until every score write made so far can be read back. The scores
+// live in a ristretto cache, which applies a provider's first write asynchronously, so a read
+// straight after it can still see the defaults (a later write to the same provider is applied in
+// place). For tests that need each sample to build on the one before; production code does not call it.
+func (po *ProviderOptimizer) WaitForPendingWrites() {
+	po.providersStorage.Wait()
 }
 
 // SetDeterministicSeed sets a deterministic seed for the weighted selector
