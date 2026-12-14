@@ -204,10 +204,11 @@ func TestIsUnsupportedMethodError_SmartContractErrors(t *testing.T) {
 		{"Smart contract Record not found", "execution reverted: Record not found in database", nil},
 		{"Generic not found without execution reverted", "user not found", nil},
 		{"Item not found", "item not found", nil},
+		// A missing route has no row of its own: its status decides it (MAG-5840), and here there is none
+		{"A route phrase with no status: endpoint not found", "endpoint not found", nil},
+		{"A route phrase with no status: route not found", "route not found", nil},
 		// Real refusals still classify as the code their wording names
 		{"Actual method not found", "method not found", common.RouterErrorNodeMethodNotFound},
-		{"Actual endpoint not found", "endpoint not found", common.RouterErrorNodeEndpointNotFound},
-		{"Actual route not found", "route not found", common.RouterErrorNodeEndpointNotFound},
 	}
 
 	for _, tt := range tests {

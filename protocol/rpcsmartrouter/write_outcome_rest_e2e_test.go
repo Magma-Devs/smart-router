@@ -233,7 +233,7 @@ func TestRESTWrite_RejectedByStatusIsTheNodesReply(t *testing.T) {
 	}
 	const refused = `{"message":"refused"}`
 	// A body a route phrase is in: the status decides a write's 401, 402 or 403 whatever the body says
-	// (MAG-5256 Expected 1), where a read's classification would name the route (NODE_ENDPOINT_NOT_FOUND).
+	// (MAG-5256 Expected 1).
 	const routePhrase = `{"message":"route not found"}`
 	for _, c := range []struct {
 		name     string

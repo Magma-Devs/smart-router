@@ -84,9 +84,11 @@ func TestResultsManagerRunsThePrefixAheadOfTheRows(t *testing.T) {
 	}
 
 	t.Run("a 429 is a rate limit whatever its body says", func(t *testing.T) {
-		classified := fileNodeError(t, restProtocolMessage(t), http.StatusTooManyRequests, `{"message":"route not found"}`)
+		// A Cosmos row that reads its text under any status.
+		const sequence = "account sequence mismatch, expected 5, got 4: incorrect account sequence"
+		classified := fileNodeError(t, restProtocolMessage(t), http.StatusTooManyRequests, `{"message":"`+sequence+`"}`)
 		require.Equal(t, common.RouterErrorNodeRateLimited.Name, classified.Name)
-		require.Equal(t, common.RouterErrorNodeEndpointNotFound.Name, common.ClassifyError(nil, common.ChainFamilyUnknown, common.TransportREST, http.StatusTooManyRequests, "route not found").Name,
+		require.Equal(t, common.RouterErrorChainInvalidSequence.Name, common.ClassifyError(nil, common.ChainFamilyCosmosSDK, common.TransportREST, http.StatusTooManyRequests, sequence).Name,
 			"the rows alone read the text first; the prefix decided")
 	})
 	t.Run("a connection fault in the reply's text is no reply", func(t *testing.T) {
@@ -167,8 +169,10 @@ func TestResultsManagerRunsThePrefixAheadOfTheRows(t *testing.T) {
 		}
 	})
 	t.Run("any other status is left to the rows, with today's inputs", func(t *testing.T) {
-		classified := fileNodeError(t, restProtocolMessage(t), http.StatusBadRequest, `{"message":"route not found"}`)
-		require.Equal(t, common.RouterErrorNodeEndpointNotFound.Name, classified.Name, "the text row, ahead of the 400 code row, as on main")
+		classified := fileNodeError(t, restProtocolMessage(t), http.StatusBadRequest, `{"message":"account sequence mismatch, expected 5, got 4: incorrect account sequence"}`)
+		require.Equal(t, common.RouterErrorChainInvalidSequence.Name, classified.Name, "the text row, ahead of the 400 code row, as on main")
+		classified = fileNodeError(t, restProtocolMessage(t), http.StatusBadRequest, `{"message":"route not found"}`)
+		require.Equal(t, common.RouterErrorUserInvalidRequest.Name, classified.Name, "the 400 code row: no row reads a route phrase (MAG-5840)")
 		classified = fileNodeError(t, restProtocolMessage(t), http.StatusForbidden, `{"message":"forbidden"}`)
 		require.Equal(t, common.RouterErrorNodeAccessDenied.Name, classified.Name, "the 403 code row (MAG-5254 item 3 makes it the status's)")
 	})

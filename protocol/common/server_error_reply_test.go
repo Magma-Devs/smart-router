@@ -84,8 +84,7 @@ func TestAptosMempoolFullRow_DecidesOnlyUnderAnUnlistedStatus(t *testing.T) {
 }
 
 // MAG-4061: a JSON 500 whose verdict excuses the endpoint is claimed, so the session is scored by
-// that verdict and not by the 500, whichever row gives it: a REST chain row, a family row, or a
-// generic one. Each body is the one the row was written from, with and without the direct-RPC
+// that verdict and not by the 500, whichever row gives it: a REST chain row or a family row. Each body is the one the row was written from, with and without the direct-RPC
 // sender's "HTTP 500: " prefix.
 func TestChainClaimsA500ByItsVerdict(t *testing.T) {
 	for _, tc := range []struct {
@@ -102,7 +101,6 @@ func TestChainClaimsA500ByItsVerdict(t *testing.T) {
 		{"Sidecar unknown block hash", ChainFamilySubstrate, "Unable to retrieve header and parent from supplied hash", RouterErrorChainBlockNotFound},
 		{"MultiversX transaction not found", ChainFamilyMultiversX, "transaction not found", RouterErrorChainTxNotFound},
 		{"a chain with no family keeps every REST chain row", ChainFamilyUnknown, "height 1 is not available, lowest height is 26000000", RouterErrorChainStatePruned},
-		{"a generic row", ChainFamilyCosmosSDK, "method not allowed", RouterErrorNodeMethodNotAllowed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := jsonBody(t, map[string]any{"code": 2, "message": tc.message, "details": []any{}})
@@ -139,6 +137,8 @@ func TestChainClaimsA500ByItsVerdict_OnlyAJSONAnswer(t *testing.T) {
 		{"plain text quoting a row's words, no family", ChainFamilyUnknown, 500, []byte("upstream said: " + pruned), "upstream said: " + pruned},
 		{"under a 502", ChainFamilyCosmosSDK, 502, jsonError(pruned), pruned},
 		{"under a 503", ChainFamilyCosmosSDK, 503, jsonError(pruned), pruned},
+		// No row reads a missing route or a disallowed method, so the 500 decides it (MAG-5840).
+		{"a route phrase", ChainFamilyCosmosSDK, 500, jsonError("method not allowed"), "method not allowed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.False(t, ChainClaimsServerErrorReply(tc.family, tc.status, tc.body, tc.message))
