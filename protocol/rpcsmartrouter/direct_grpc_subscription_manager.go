@@ -811,12 +811,6 @@ func (dgm *DirectGRPCSubscriptionManager) createUpstreamStream(
 		ClientStreams: false,
 	}
 
-	// Create the stream
-	stream, err := conn.NewStream(ctx, streamDesc, "/"+methodPath)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create stream: %w", err)
-	}
-
 	// dynamic.NewMessage, not the message factory: the factory consults the known-type
 	// registry and hands back a linked Go type whenever one is registered for this
 	// message name, which the JSON branch below then had to reject outright. Chains
@@ -830,10 +824,14 @@ func (dgm *DirectGRPCSubscriptionManager) createUpstreamStream(
 		// A JSON field the input message does not have is skipped, as the single-reply path's
 		// conversion skips it (routersession parseInputMessage), so a body that path accepts is not
 		// refused here. The parser's error is kept as text only, so errors.Is finds no transport
-		// sentinel in it; relay_end still reads its words.
+		// sentinel in it, and relay_end reads the refusal by its type, never by those words
+		// (MAG-5835).
+		//
+		// Read before the stream is opened, so a request the router refuses never reaches the node:
+		// not even the call's headers, which a stream opened and then closed without its message
+		// would send (MAG-5835).
 		if requestData[0] == '{' || requestData[0] == '[' {
 			if err := inputMsg.UnmarshalJSONPB(&jsonpb.Unmarshaler{AllowUnknownFields: true}, requestData); err != nil {
-				stream.CloseSend()
 				return nil, fmt.Errorf("failed to parse JSON request: %w: %v", chainlib.ErrSubscriptionRequestNotValidJSON, err)
 			}
 		} else {
@@ -841,10 +839,15 @@ func (dgm *DirectGRPCSubscriptionManager) createUpstreamStream(
 			// decoder is stricter than the listener's check of the wire format, so its refusal is
 			// told as such, with its reason kept as text for the log and relay_end.
 			if err := proto.Unmarshal(requestData, inputMsg); err != nil {
-				stream.CloseSend()
 				return nil, fmt.Errorf("failed to parse proto request: %w: %v", chainlib.ErrSubscriptionRequestDoesNotDecode, err)
 			}
 		}
+	}
+
+	// Create the stream
+	stream, err := conn.NewStream(ctx, streamDesc, "/"+methodPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create stream: %w", err)
 	}
 
 	// Send unconditionally, INCLUDING when the request is empty. A server-streaming

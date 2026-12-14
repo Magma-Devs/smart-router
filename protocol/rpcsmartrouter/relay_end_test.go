@@ -885,6 +885,17 @@ func TestRelayEnd_ErrorCodeRules(t *testing.T) {
 			relayEndAttempts{{outcome: attemptOutcomeNotSent, notSentVerdict: common.RouterErrorNodeUnimplemented}, {outcome: attemptOutcomeTimeout, errorCode: "PROTOCOL_CONTEXT_DEADLINE"}},
 			common.RouterErrorContextDeadline.Name,
 		},
+		// A relay that asked no upstream opened no connection, so its error, the router's refusal of the
+		// request, names no connection fault, by its words or by an io sentinel a parser wrapped
+		// (MAG-5835). Only the budget or the caller's going away is read from it.
+		{"a refusal's text says unexpected EOF", errors.New("failed to parse request: unexpected EOF"), nil, nil, ""},
+		{"a refusal's text names a reset", errors.New(`bad value "connection reset by peer"`), nil, nil, ""},
+		{"a parser's error wraps io.ErrUnexpectedEOF", fmt.Errorf("could not read the body: %w", io.ErrUnexpectedEOF), nil, nil, ""},
+		{"the caller went away before dispatch", fmt.Errorf("selecting a provider: %w", context.Canceled), nil, nil, common.RouterErrorContextCanceled.Name},
+		{"an attempt went out and the connection closed", fmt.Errorf("failed relay, insufficient results: %w", io.ErrUnexpectedEOF), nil, relayEndAttempts{{outcome: attemptOutcomeTransportError}}, common.RouterErrorConnectionClosed.Name},
+		// The router's refusals of a gRPC body the method cannot read, the caller's mistake (MAG-5835).
+		{"a gRPC body that is not a protobuf message", fmt.Errorf("%w: %w", chainlib.GrpcRequestNotProtobufError, io.ErrUnexpectedEOF), nil, nil, common.RouterErrorUserInvalidParams.Name},
+		{"gRPC JSON the method cannot read", fmt.Errorf("%w: unexpected EOF", routersession.ErrGRPCRequestNotValidJSON), nil, nil, common.RouterErrorUserInvalidParams.Name},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

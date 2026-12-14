@@ -54,7 +54,8 @@ const (
 	// upstream (requestNeverSent): no provider of the chain has given a definition of the gRPC method
 	// the request needs (routersession.ErrNoMethodDescriptor, MAG-5134), the upstream's lookup of a
 	// type the request names failed (routersession.ErrTypeLookupFailed, MAG-5676), or the request is
-	// not JSON the method's message reads (routersession.ErrGRPCRequestNotValidJSON, MAG-5676). The
+	// not JSON the method's message reads (routersession.ErrGRPCRequestNotValidJSON, MAG-5676); or a
+	// gRPC subscription request that is its own fault (subscriptionRequestFaultVerdict, MAG-5835). The
 	// request never reached the upstream, and nothing counts against it: the attempt has no batch,
 	// no sent_ms, and no error_code that names the upstream.
 	attemptOutcomeNotSent = "not_sent"
@@ -801,6 +802,25 @@ func (attempts relayEndAttempts) notSentCode() string {
 	return ""
 }
 
+// relayEndConnectionError is the connection-level verdict of a relay's error (common.DetectConnectionError),
+// read only when one of its attempts went to an upstream. A relay with no attempt asked no upstream,
+// so no connection of its own failed: its error is the router's refusal of the request, whose text
+// or the parser's error inside it can say "unexpected EOF" (a body cut short, a binary body that is
+// not a protobuf message) or any words the caller wrote. Only the budget running out or the caller
+// going away is read from it then (MAG-5835).
+func relayEndConnectionError(cause error, attempts relayEndAttempts) *common.RouterError {
+	if len(attempts) > attempts.notSent() {
+		return common.DetectConnectionError(cause)
+	}
+	switch {
+	case errors.Is(cause, context.DeadlineExceeded):
+		return common.RouterErrorContextDeadline
+	case errors.Is(cause, context.Canceled):
+		return common.RouterErrorContextCanceled
+	}
+	return nil
+}
+
 // retryable is the router's verdict on the attempt's error, the registry's Retryable flag the
 // narrative lines print: whether another upstream may succeed where this one failed. An error the
 // registry did not classify takes UNKNOWN_ERROR's, as its error_code does.
@@ -925,6 +945,11 @@ func relayEndErrorCode(cause error, result *common.RelayResult, attempts relayEn
 	case errors.Is(cause, chainlib.ErrSubscriptionOverHTTP):
 		// The router refused it, the caller's error (400 REQUEST_REFUSED, MAG-5279).
 		return common.RouterErrorUserInvalidRequest.Name
+	case errors.Is(cause, routersession.ErrGRPCRequestNotValidJSON), errors.Is(cause, chainlib.GrpcRequestNotProtobufError):
+		// The router refused a gRPC request whose body the method cannot read, the caller's mistake,
+		// with INVALID_ARGUMENT (MAG-5676, MAG-5421): the verdict a not_sent attempt refused the same
+		// way carries (MAG-5835).
+		return common.RouterErrorUserInvalidParams.Name
 	}
 	// A relay none of whose attempts went out failed on the router's verdict on them, which their
 	// own error_code leaves out (MAG-5134). Read before the cause's text, which can name a lookup's
@@ -932,7 +957,7 @@ func relayEndErrorCode(cause error, result *common.RelayResult, attempts relayEn
 	if code := attempts.notSentCode(); code != "" {
 		return code
 	}
-	if connectionError := common.DetectConnectionError(cause); connectionError != nil {
+	if connectionError := relayEndConnectionError(cause, attempts); connectionError != nil {
 		return connectionError.Name
 	}
 	for i := len(attempts) - 1; i >= 0; i-- {
