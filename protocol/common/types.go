@@ -21,6 +21,11 @@ type CrossValidationParams struct {
 	// MaxParticipants, rather than treating backups as the emergency-only fallback they are for every
 	// other request. There is no request header for it; it is policy-only, like MinGroups.
 	IncludeBackups bool
+	// Groups, when not empty, are the only provider groups this request may ask: the caller's
+	// router-cross-validation-groups header (MAG-6214). A provider of any other group is left out
+	// of the request, and the capacity guard counts the providers of these groups alone. There is
+	// no policy field for it; it is header-only.
+	Groups []string
 }
 
 // DefaultCrossValidationParams are used when cross-validation is not enabled (Selection != CrossValidation)
