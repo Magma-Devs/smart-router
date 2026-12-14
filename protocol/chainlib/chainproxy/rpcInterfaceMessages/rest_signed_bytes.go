@@ -3,8 +3,6 @@ package rpcInterfaceMessages
 import (
 	"encoding/json"
 	"net/url"
-	"sort"
-	"strconv"
 	"strings"
 )
 
@@ -25,11 +23,12 @@ func (rm *RestMessage) CarriesSignedBytes() bool {
 // so each of the request's own encoded values (restRequestSignedValues: a Cosmos tx_bytes or
 // txBytes, a Sidecar tx, a Stellar tx, a Tron transaction) is replaced with [REDACTED:<n>], n its
 // length, as the value is, JSON-escaped, or form-encoded (the request's own text when it is a form,
-// Stellar's tx=<envelope>), and then any long run of base64 or hex is (RedactRESTSignedBytes), for
-// bytes the node wrote back in another encoding. A body that is neither JSON nor a form (Aptos's BCS,
-// raw CBOR: RESTBodyIsOpaque) is taken out whole and by each piece of it that reads as text
-// (RedactOpaqueBody), since neither rule reads binary. Redact before cutting a text to a log's
-// length: a cut inside the bytes can leave a piece no rule matches. A read's text is returned as is.
+// Stellar's tx=<envelope>), all of them in one pass over text (redactValues, MAG-6270), and then any
+// long run of base64 or hex is (RedactRESTSignedBytes), for bytes the node wrote back in another
+// encoding. A body that is neither JSON nor a form (Aptos's BCS, raw CBOR: RESTBodyIsOpaque) is
+// taken out whole and by each piece of it that reads as text (RedactOpaqueBody), since neither rule
+// reads binary. Redact before cutting a text to a log's length: a cut inside the bytes can leave a
+// piece no rule matches. A read's text is returned as is.
 func (rm *RestMessage) RedactSignedBytes(text string) string {
 	if !rm.CarriesSignedBytes() || text == "" {
 		return text
@@ -37,13 +36,7 @@ func (rm *RestMessage) RedactSignedBytes(text string) string {
 	if RESTBodyIsOpaque(RESTContentType(rm.GetHeaders()), rm.Msg) {
 		text = RedactOpaqueBody(text, rm.Msg)
 	}
-	for _, value := range restRequestSignedValues(rm.Msg) {
-		for _, written := range []string{value, strings.ReplaceAll(value, "/", `\/`), url.QueryEscape(value)} {
-			if strings.Contains(text, written) {
-				text = strings.ReplaceAll(text, written, "[REDACTED:"+strconv.Itoa(len(written))+"]")
-			}
-		}
-	}
+	text = redactValues(text, restSignedValueForms(restRequestSignedValues(rm.Msg)))
 	return RedactRESTSignedBytes(text)
 }
 
@@ -58,10 +51,20 @@ func RedactRESTSignedBytes(text string) string {
 	return redactSignedBytesRuns(text, true)
 }
 
-// restRequestSignedValues is every string value of a REST request's body that can be encoded bytes,
-// longest first: at least restSignedValueMinLength characters, with a digit or one of + / = in it (a
-// value of letters and underscores alone is a word, such as BROADCAST_MODE_SYNC). The body is read
-// as JSON, at any depth, or as a form (Stellar's tx=<envelope>, which a node echoes decoded).
+// restSignedValueForms is each of values in every form a text can hold it in: as it is, JSON-escaped
+// (a slash written \/), and form-encoded.
+func restSignedValueForms(values []string) []string {
+	forms := make([]string, 0, 3*len(values))
+	for _, value := range values {
+		forms = append(forms, value, strings.ReplaceAll(value, "/", `\/`), url.QueryEscape(value))
+	}
+	return forms
+}
+
+// restRequestSignedValues is every string value of a REST request's body that can be encoded bytes:
+// at least restSignedValueMinLength characters, with a digit or one of + / = in it (a value of
+// letters and underscores alone is a word, such as BROADCAST_MODE_SYNC). The body is read as JSON, at
+// any depth, or as a form (Stellar's tx=<envelope>, which a node echoes decoded).
 func restRequestSignedValues(body []byte) []string {
 	var values []string
 	keep := func(value string) {
@@ -94,6 +97,5 @@ func restRequestSignedValues(body []byte) []string {
 			}
 		}
 	}
-	sort.Slice(values, func(i, j int) bool { return len(values[i]) > len(values[j]) })
 	return values
 }
