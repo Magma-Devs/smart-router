@@ -149,7 +149,7 @@ func TestGrpcChainListener_EveryRouterReplyNamesItsRouterErrorAndTheRequestID(t 
 			err:         fmt.Errorf("%w: %w", routersession.SelectedProviderNotConfiguredError, routersession.SelectedProviderUnavailableError),
 			code:        codes.InvalidArgument,
 			routerError: RouterReplyRequestRefused,
-			message:     routersession.SelectedProviderNotConfiguredError.Error(),
+			message:     routersession.SelectedProviderNotConfiguredError.Error() + ".",
 		},
 		{
 			name:        "a call type the router does not serve",
