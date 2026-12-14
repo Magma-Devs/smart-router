@@ -415,7 +415,7 @@ func accessRefusedAttrs(guid any, spec, apiInterface, provider, urlFingerprint, 
 		utils.LogAttr("url", urlFingerprint),
 		utils.LogAttr("status", status),
 		utils.LogAttr("source", source),
-		utils.LogAttr("probe", source == refusalSourceProbe),
+		utils.LogAttr("probe", utils.JSONBool(source == refusalSourceProbe)), // R-I Metric: "probe (bool)"
 		utils.LogAttr("key_owner", keyOwner),
 		utils.LogAttr("reply_head", replyHead),
 	}

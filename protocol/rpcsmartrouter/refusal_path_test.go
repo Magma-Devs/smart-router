@@ -490,7 +490,7 @@ func TestRefusalPath_AccessRefusedEvent_MAG6269(t *testing.T) {
 	client, probe := lines[0], lines[1]
 	require.Equal(t, "info", client["level"])
 	require.Equal(t, "client", client["source"])
-	require.Equal(t, "false", client["probe"])
+	require.Equal(t, false, client["probe"], "probe is a JSON boolean (R-I Metric: \"probe (bool)\")")
 	require.Equal(t, "eth_getBalance", client["method"])
 	require.Equal(t, "magma", client["key_owner"])
 	require.Equal(t, "403", client["status"])
@@ -500,7 +500,7 @@ func TestRefusalPath_AccessRefusedEvent_MAG6269(t *testing.T) {
 	// Cut to 512 bytes, then escaped: "\n" grows by one byte and "\x1b" by three.
 	require.LessOrEqual(t, len(head), refusalReplyHeadBytes+1+3, "cut to 512 bytes before escaping")
 	require.Equal(t, "probe", probe["source"])
-	require.Equal(t, "true", probe["probe"])
+	require.Equal(t, true, probe["probe"])
 	require.NotContains(t, probe, "method", "the router's own request names no method")
 }
 

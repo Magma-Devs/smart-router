@@ -3277,7 +3277,7 @@
         },
         {
           "name": "probe",
-          "type": "string",
+          "type": "boolean",
           "always": true
         },
         {

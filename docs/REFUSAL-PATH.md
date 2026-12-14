@@ -89,7 +89,7 @@ contract for `schema` 1.
 | `url` | The url's fingerprint, as on `rpc_endpoint_url_latest_block`: never the url, which may hold a key. |
 | `status` | The HTTP status, else the gRPC code (`7`, `16`). A gateway's status inside a gRPC status is its HTTP status. |
 | `source` | `client`, `poll` (the tracker's poll or the router's own health check) or `probe`. |
-| `probe` | `"true"` on the probe's refusal. |
+| `probe` | A JSON boolean: `true` on the probe's refusal, `false` on every other (rulebook Part I R-I, "probe (bool)"). |
 | `key_owner` | The provider's `key-owner`. |
 | `reply_head` | The vendor's text, untrusted: the first 512 bytes of the body (on gRPC, the status message) after masking (the node's address and any secret withheld), with control characters escaped (`\n`, `\x1b`). |
 | `method` | On a client's refusal only: the request's method as `relay_end` names it (an unlisted api named by URL is `Default-REDACTED`), cut to 64 bytes, control characters escaped. |
