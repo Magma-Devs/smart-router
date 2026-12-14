@@ -1,0 +1,213 @@
+package rpcsmartrouter
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	"github.com/stretchr/testify/require"
+)
+
+// MAG-5678: a node url's `methods` list restricts subscriptions as it restricts relays (MAG-5667).
+// A url whose list does not name the subscribe api never takes the subscription, and within one
+// provider a url with no list gives the api up to a url that names it while that url is in rotation.
+
+// subscribableURLs lists every url selection would place a subscription to method on, in the order
+// it tries them: each pick is marked tried, as a failed attempt is (subscribeWithFailover).
+func subscribableURLs(t *testing.T, endpoints *subscriptionEndpoints, clientKey, method string) []string {
+	t.Helper()
+	tried := map[string]struct{}{}
+	var urls []string
+	for {
+		ep, err := endpoints.selectUntriedEndpoint(context.Background(), clientKey, method, tried)
+		if err != nil {
+			return urls
+		}
+		urls = append(urls, ep.Url)
+		tried[ep.Url] = struct{}{}
+	}
+}
+
+func TestSubscriptionSelection_ANodeURLsMethodsListRestrictsTheSubscribeAPI(t *testing.T) {
+	const (
+		subscribe = "eth_subscribe"
+		other     = "eth_call"
+	)
+	// p1 has a url that names the subscribe api and one with no list; p2's one url is restricted to
+	// another api; p3's one url has no list. The backup's url is restricted to another api too.
+	p1Named := &common.NodeUrl{Url: "ws://p1-named", Methods: []string{subscribe}}
+	p1Open := &common.NodeUrl{Url: "ws://p1-open"}
+	p2Other := &common.NodeUrl{Url: "ws://p2-other", Methods: []string{other}}
+	p3Open := &common.NodeUrl{Url: "ws://p3-open"}
+	backupOther := &common.NodeUrl{Url: "ws://backup-other", Methods: []string{other}}
+	names := map[string]string{
+		p1Named.Url: "p1", p1Open.Url: "p1", p2Other.Url: "p2", p3Open.Url: "p3", backupOther.Url: "backup",
+	}
+
+	for _, tc := range []struct {
+		name   string
+		method string
+		out    []string // urls out of rotation
+		want   []string
+	}{
+		{
+			name:   "the subscribe api goes to the url naming it and to other providers' urls with no list",
+			method: subscribe,
+			want:   []string{p1Named.Url, p3Open.Url},
+		},
+		{
+			name:   "while the url naming it is out, its provider's url with no list takes it, before the lent url",
+			method: subscribe,
+			out:    []string{p1Named.Url},
+			want:   []string{p1Open.Url, p3Open.Url, p1Named.Url},
+		},
+		{
+			name:   "an api a url names goes there and to the urls with no list of the providers that name it nowhere",
+			method: other,
+			want:   []string{p1Open.Url, p2Other.Url, p3Open.Url, backupOther.Url},
+		},
+		{
+			name:   "an api no url names goes only to the urls with no list",
+			method: "eth_newPendingTransactionFilter",
+			want:   []string{p1Open.Url, p3Open.Url},
+		},
+		{
+			name:   "a subscription that resolved no api is not restricted",
+			method: "",
+			want:   []string{p1Named.Url, p1Open.Url, p2Other.Url, p3Open.Url, backupOther.Url},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			endpoints := newSubscriptionEndpoints("test", "exhausted", "ETH1",
+				[]*common.NodeUrl{p1Named, p1Open, p2Other, p3Open}, []*common.NodeUrl{backupOther}, nil)
+			endpoints.endpointNames.set(names)
+			endpoints.SetURLLendRank(func(url string) int {
+				if slices.Contains(tc.out, url) {
+					return inRotationRank + 1
+				}
+				return inRotationRank
+			})
+			require.Equal(t, tc.want, subscribableURLs(t, &endpoints, "", tc.method))
+		})
+	}
+
+	t.Run("a client's affinity to a url that may not take the api is passed over", func(t *testing.T) {
+		endpoints := newSubscriptionEndpoints("test", "exhausted", "ETH1",
+			[]*common.NodeUrl{p1Named, p1Open, p2Other, p3Open}, nil, nil)
+		endpoints.endpointNames.set(names)
+		for _, sticky := range []string{p1Open.Url, p2Other.Url} {
+			endpoints.stickyStore.Set("client", &routersession.StickySession{Provider: sticky})
+			selected, err := endpoints.selectEndpoint(context.Background(), "client", subscribe)
+			require.NoError(t, err)
+			require.Equal(t, p1Named.Url, selected.Url, "sticky on %s", sticky)
+		}
+	})
+
+	t.Run("every url restricted to other apis: no endpoint", func(t *testing.T) {
+		endpoints := newSubscriptionEndpoints("test", "no endpoint left", "ETH1",
+			[]*common.NodeUrl{p2Other}, []*common.NodeUrl{backupOther}, nil)
+		endpoints.endpointNames.set(names)
+		_, err := endpoints.selectEndpoint(context.Background(), "", subscribe)
+		require.EqualError(t, err, "no endpoint left")
+	})
+}
+
+// The real boot and a client's eth_subscribe through the WebSocket manager, as
+// TestNodeUrlMethodsListPartitionsRelaysByMethod sends relays. primary-1's ws urls: one restricted
+// to eth_call, one with no list. primary-2's: one that names eth_subscribe, one with no list. Every
+// subscription goes to primary-1's url with no list or to primary-2's url that names it.
+func TestBoot_ANodeURLsMethodsListRestrictsWebSocketSubscriptions(t *testing.T) {
+	u := newFakeUpstreams(t)
+	paths := map[string]string{
+		"restricted to eth_call":  "/primary-1/ws-call/" + upArchive,
+		"primary-1 with no list":  "/primary-1/ws-open/" + upArchive,
+		"names eth_subscribe":     "/primary-2/ws-subscribe/" + upArchive,
+		"primary-2 with no list":  "/primary-2/ws-open/" + upArchive,
+		"primary-1's http (none)": "/primary-1/http/" + upArchive,
+	}
+	server := bootETH1Endpoint(t, []*routersession.RPCStaticProviderEndpoint{
+		{
+			Name: "primary-1", ChainID: "ETH1", ApiInterface: "jsonrpc",
+			NodeUrls: []common.NodeUrl{
+				{Url: u.httpURL(paths["primary-1's http (none)"])},
+				{Url: u.wsURL(paths["restricted to eth_call"]), Methods: []string{"eth_call"}},
+				{Url: u.wsURL(paths["primary-1 with no list"])},
+			},
+		},
+		{
+			Name: "primary-2", ChainID: "ETH1", ApiInterface: "jsonrpc",
+			NodeUrls: []common.NodeUrl{
+				{Url: u.httpURL("/primary-2/http/" + upArchive)},
+				{Url: u.wsURL(paths["names eth_subscribe"]), Methods: []string{"eth_subscribe"}},
+				{Url: u.wsURL(paths["primary-2 with no list"])},
+			},
+		},
+	}, nil, nil)
+	manager, ok := server.wsSubscriptionManager.(*DirectWSSubscriptionManager)
+	require.True(t, ok, "a chain with ws urls gets the direct WebSocket manager")
+
+	subscribes := func(path string) int {
+		count := 0
+		for _, method := range u.methods("ws", path) {
+			if method == "eth_subscribe" {
+				count++
+			}
+		}
+		return count
+	}
+
+	const total = 16
+	for i := range total {
+		// Each its own filter, so each opens its own upstream subscription rather than joining one.
+		request := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"eth_subscribe","params":["logs",{"address":"0x%040x"}]}`, i+1, i+1)
+		message, err := server.ParseRelay(context.Background(), "", request, http.MethodPost, relayEndNoCustomerID, "", nil)
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_, _, err = manager.StartSubscription(ctx, message, "dapp", "1.1.1.1", fmt.Sprintf("client-%d", i), nil)
+		cancel()
+		require.NoError(t, err, "subscribe %d", i)
+	}
+
+	require.Zero(t, subscribes(paths["restricted to eth_call"]), "a url restricted to eth_call never takes eth_subscribe")
+	require.Zero(t, subscribes(paths["primary-2 with no list"]), "primary-2's url that names eth_subscribe takes it from primary-2's url with no list")
+	require.Equal(t, total, subscribes(paths["primary-1 with no list"])+subscribes(paths["names eth_subscribe"]),
+		"every subscription goes to primary-1's url with no list or to primary-2's url that names it")
+}
+
+// The gRPC manager reads the streaming api's name the same way. Three nodes, listed first-available
+// order: one restricted to another api, then one with no list and one that names the streaming api,
+// both of one provider. Every stream opens on the url that names it.
+func TestGRPCSubscribe_ANodeURLsMethodsListRestrictsStreams(t *testing.T) {
+	restricted, open, named := startRestoreUpstream(t), startRestoreUpstream(t), startRestoreUpstream(t)
+	url := func(upstream *restoreUpstream, methods ...string) *common.NodeUrl {
+		return &common.NodeUrl{Url: "grpc://" + upstream.addr, GrpcConfig: common.GrpcConfig{AllowInsecure: true}, Methods: methods}
+	}
+	tier := []*common.NodeUrl{
+		url(restricted, "cosmos.bank.v1beta1.Query/AllBalances"),
+		url(open),
+		url(named, streamingMethodPath),
+	}
+	config := DefaultGRPCStreamingConfig()
+	config.ConnectionTimeout = grpcFailoverDialTimeout
+	manager := NewDirectGRPCSubscriptionManager(nil, "SUI", spectypes.APIInterfaceGrpc, tier, nil, nil, config)
+	t.Cleanup(manager.Stop)
+	manager.SetEndpointNames(map[string]string{tier[0].Url: "provider-1", tier[1].Url: "provider-2", tier[2].Url: "provider-2"})
+	for _, endpoint := range tier {
+		pool, err := manager.getOrCreatePool(endpoint)
+		require.NoError(t, err)
+		pool.descriptors.cache.Store("grpc.reflection.v1.ServerReflection.ServerReflectionInfo", streamingMethodDescriptor(t))
+	}
+
+	const subscribes = 4
+	require.Zero(t, grpcOpenFailoverSubscribes(t, manager, subscribes), "every stream opens")
+	require.Eventually(t, func() bool { return named.totalOpened() == subscribes },
+		5*time.Second, 10*time.Millisecond, "the url that names the streaming api opens every stream")
+	require.Zero(t, restricted.totalOpened(), "a url restricted to another api never opens the stream")
+	require.Zero(t, open.totalOpened(), "the provider's url with no list gives the api up to the url that names it")
+}

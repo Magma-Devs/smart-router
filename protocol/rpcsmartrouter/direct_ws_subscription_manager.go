@@ -1252,8 +1252,9 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 	}
 
 	// No active subscription found, create new one
-	// Select best endpoint using sticky session, optimizer, or first available
-	selectedEndpoint, err := dwsm.selectEndpoint(ctx, clientKey)
+	// Select best endpoint using sticky session, optimizer, or first available. The subscribe api's
+	// name is matched against each url's methods list, as a relay's is (MAG-5678).
+	selectedEndpoint, err := dwsm.selectEndpoint(ctx, clientKey, subscribeMethod)
 	if err != nil {
 		dwsm.settlePendingSubscription(hashedParams, false)
 		dwsm.metricsManager.SetFailedWsSubscriptionRequestMetric(dwsm.chainID, dwsm.apiInterface)
@@ -1280,7 +1281,7 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 		firstMsg    *rpcclient.JsonrpcMessage
 		msgChan     chan *rpcclient.JsonrpcMessage
 	)
-	selectedEndpoint, err = dwsm.subscribeWithFailover(ctx, clientKey, selectedEndpoint, isWrite, func(_ context.Context, endpoint *common.NodeUrl) (err error) {
+	selectedEndpoint, err = dwsm.subscribeWithFailover(ctx, clientKey, subscribeMethod, selectedEndpoint, isWrite, func(_ context.Context, endpoint *common.NodeUrl) (err error) {
 		utils.FormatTrace("DirectWS: creating new upstream subscription",
 			utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
 			utils.LogAttr("endpoint", dwsm.endpointNames.logName(endpoint.Url)),

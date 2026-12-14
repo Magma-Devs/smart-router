@@ -517,7 +517,7 @@ func (dgm *DirectGRPCSubscriptionManager) StartSubscription(
 	isWrite := chainlib.GetStateful(chainMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS
 
 	// Create new subscription
-	return dgm.createNewSubscription(ctx, methodPath, requestData, hashedParams, clientKey, isWrite)
+	return dgm.createNewSubscription(ctx, methodPath, chainMessage.GetApi().GetName(), requestData, hashedParams, clientKey, isWrite)
 }
 
 // checkAndAddPendingSubscription mirrors the WebSocket manager's: a creator registers under
@@ -645,16 +645,20 @@ func (dgm *DirectGRPCSubscriptionManager) joinExistingSubscription(
 }
 
 // createNewSubscription creates a new upstream subscription
+//
+// apiName is the streaming method's name as the spec names it, which a node url's methods list is
+// matched against, as a relay's is (MAG-5678).
 func (dgm *DirectGRPCSubscriptionManager) createNewSubscription(
 	ctx context.Context,
 	methodPath string,
+	apiName string,
 	requestData []byte,
 	hashedParams string,
 	clientKey string,
 	isWrite bool,
 ) (reply *pairingtypes.RelayReply, replies <-chan *pairingtypes.RelayReply, err error) {
 	// Select endpoint
-	endpoint, err := dgm.selectEndpoint(ctx, clientKey)
+	endpoint, err := dgm.selectEndpoint(ctx, clientKey, apiName)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to select endpoint: %w", err)
 	}
@@ -672,7 +676,7 @@ func (dgm *DirectGRPCSubscriptionManager) createNewSubscription(
 	// A write moves on only past an attempt that got no connection to its endpoint, the one failure
 	// marked as sending nothing below. Restoring a dropped subscription does not read isWrite yet:
 	// no catalogue method streams a write's outcome over gRPC.
-	endpoint, err = dgm.subscribeWithFailover(ctx, clientKey, endpoint, isWrite, func(attemptCtx context.Context, endpoint *common.NodeUrl) (err error) {
+	endpoint, err = dgm.subscribeWithFailover(ctx, clientKey, apiName, endpoint, isWrite, func(attemptCtx context.Context, endpoint *common.NodeUrl) (err error) {
 		// From here on the request goes to the endpoint: its pool dials it, reflection asks it for the
 		// method, and the stream opens on it.
 		sentAt := time.Now()

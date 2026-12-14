@@ -26,12 +26,12 @@ type subscriptionManagerCase struct {
 
 // subscriptionCascade is what the table reads off a built manager.
 type subscriptionCascade struct {
-	selectEndpoint func(ctx context.Context, clientKey string) (*common.NodeUrl, error)
+	selectEndpoint func(ctx context.Context, clientKey, method string) (*common.NodeUrl, error)
 	stickyStore    *routersession.StickySessionStore
 	endpointsByURL map[string]*common.NodeUrl
 	setURLLendRank func(lendRank func(url string) int)
 	// selectUntriedEndpoint is the selection a failed subscribe's next attempt makes.
-	selectUntriedEndpoint func(ctx context.Context, clientKey string, tried map[string]struct{}) (*common.NodeUrl, error)
+	selectUntriedEndpoint func(ctx context.Context, clientKey, method string, tried map[string]struct{}) (*common.NodeUrl, error)
 }
 
 func subscriptionManagerCases() []subscriptionManagerCase {
@@ -221,7 +221,7 @@ func TestSelectEndpoint_Cascade(t *testing.T) {
 						cascade.stickyStore.Set("client-1", &routersession.StickySession{Provider: manager.url(sc.sticky)})
 					}
 
-					ep, err := cascade.selectEndpoint(context.Background(), "client-1")
+					ep, err := cascade.selectEndpoint(context.Background(), "client-1", "")
 					if sc.want == "" {
 						require.EqualError(t, err, manager.exhausted)
 					} else {
