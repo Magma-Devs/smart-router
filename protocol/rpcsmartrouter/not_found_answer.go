@@ -9,6 +9,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
 )
 
 // notFoundAnswerInStatusError returns the upstream's status error when err is a stateless single
@@ -55,4 +56,42 @@ func notFoundNodeReply(result common.RelayResult, httpErr *routersession.HTTPSta
 	result.IsNodeError = true
 	result.ApplyRouterErrorClassification(verdict)
 	return &result
+}
+
+// notFoundAnswered reports whether an attempt of a stateless read ended on a not-found the not-found
+// rule treats as the answer (rulebook R-F): one of the answers the relay processor counts in
+// relaycore.ResultsSummary.NotFoundAnswers, read here from the attempt's own reply. Such an answer
+// settles the faults held for the read's other providers, as an answer with data does
+// (readFaultHolder.answer, MAG-6332): the read ends on it or on a later answer, either way answered.
+//
+//   - a not-found an upstream's 5xx carried (inStatusError, notFoundAnswerInStatusError);
+//   - a node error its sender marked a not-found answer (common.RelayResult.IsNotFoundAnswer: a null
+//     Sui transaction looked up by its digest, a JSON-RPC null for a block named by its number);
+//   - a JSON-RPC or Tendermint RPC node error that is a not-found row or one of bitcoind's -5
+//     not-founds (common.JSONRPCErrorNotFound), or, for a batch, every element of which is one
+//     (common.JSONRPCBatchNotFound).
+//
+// A not-found that declares no not-found reason (NODE_DATA_NOT_HELD, CHAIN_BLOCK_NOT_FOUND outside
+// bitcoind's -5, a C3 behind or pruned row) is not one: that provider could not serve the read, which
+// goes on to another, as a fault's does.
+func notFoundAnswered(scope common.ChainScope, apiInterface string, selection relaycore.Selection, chainMessage chainlib.ChainMessage, err error, inStatusError *routersession.HTTPStatusError, result *common.RelayResult) bool {
+	if selection != relaycore.Stateless || !isReadRequest(chainMessage) {
+		return false
+	}
+	if inStatusError != nil {
+		return true
+	}
+	if err != nil || result == nil || !result.IsNodeError || result.Reply == nil {
+		return false
+	}
+	if result.IsNotFoundAnswer {
+		return true
+	}
+	if apiInterface != spectypes.APIInterfaceJsonRPC && apiInterface != spectypes.APIInterfaceTendermintRPC {
+		return false
+	}
+	if chainMessage.IsBatch() {
+		return common.JSONRPCBatchNotFound(scope, apiInterface, result.StatusCode, result.Reply.Data)
+	}
+	return common.JSONRPCErrorNotFound(scope, apiInterface, result.StatusCode, result.Reply.Data)
 }

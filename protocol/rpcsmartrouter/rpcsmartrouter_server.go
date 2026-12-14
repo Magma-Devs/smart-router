@@ -4194,6 +4194,15 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 			// still released below as the same reply inside a 200 is (answerInsideStatusError), as data
 			// scope: no strike, no availability failure.
 			notFound := notFoundAnswerInStatusError(err, rpcss.directRelayChainFamily(), selection, chainMessage)
+			// A not-found the not-found rule treats as the answer answers the read, as data does: the
+			// faults held for its other providers now count, and a later one counts at once
+			// (readFaultHolder, MAG-6332). The endpoint's failure counter stays as it is: a not-found
+			// is no proof the endpoint serves (relayProvesEndpointHealthy). Not for the router's own
+			// health check, as for an answer with data.
+			if !relayProcessor.GetUsedProviders().IsRouterHealthCheck() &&
+				notFoundAnswered(rpcss.directRelayChainScope(), rpcss.listenEndpoint.ApiInterface, selection, chainMessage, err, notFound, localRelayResult) {
+				readFaultHolderOf(spanCtx).answer()
+			}
 			// The attempt's one count in smartrouter_errors_total. A not-found is handed to the relay
 			// processor as the node's answer, which the results manager counts as a node error.
 			if notFound == nil {
