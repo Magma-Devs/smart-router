@@ -16,7 +16,8 @@ import (
 // add-on its method needs, and its id as the client wrote it, in the batch's order, so the router
 // reads a request of the batch without parsing it again. A single request records none, and the
 // record is reachable through the protocol message the router relays. A batch with a null member is
-// no array of requests: the parser refuses it whole (Part IV J2, MAG-5247), so it records nothing.
+// relayed, the member as the caller wrote it (rulebook Part I R-A): it is recorded as an element with
+// no id that is no write, as an element that names no method is.
 func TestBatchElements_TheParserRecordsEachRequestOfABatch(t *testing.T) {
 	parserFor := func(t *testing.T, chainID, apiInterface string) ChainParser {
 		t.Helper()
@@ -57,8 +58,10 @@ func TestBatchElements_TheParserRecordsEachRequestOfABatch(t *testing.T) {
 		require.Equal(t, json.RawMessage(`null`), elements[4].ID, "an id written null is an id")
 		require.Equal(t, BatchElement{Write: false, AddOn: "", ID: json.RawMessage(`7`)}, elements[5], "a method the spec does not declare is no write")
 
-		_, err := parser.ParseMsg("", []byte(`[{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]},null]`), http.MethodPost, nil, extensionslib.ExtensionInfo{})
-		require.ErrorIs(t, err, ErrJsonRPCRequestNamesNoMethod, "a batch with a null member is refused whole")
+		withNoRequest, ok := BatchElements(parse(t, parser, `[{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]},null,{"jsonrpc":"2.0","id":2}]`))
+		require.True(t, ok)
+		require.Equal(t, []BatchElement{{ID: json.RawMessage(`1`)}, {}, {ID: json.RawMessage(`2`)}}, withNoRequest,
+			"a null member has no id, and neither it nor an element that names no method is a write")
 
 		protocolMessage := NewProtocolMessage(message, nil, nil, "", "")
 		throughProtocolMessage, ok := BatchElements(protocolMessage)

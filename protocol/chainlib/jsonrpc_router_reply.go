@@ -33,12 +33,13 @@ import (
 //	The body is not JSON, a Tendermint POST with no body           400   -32700 [1]
 //	The body is JSON but no request (a number, a string, an array
 //	of them), an empty batch, a request that names no method (a
-//	Tendermint GET of the root too), a batch over the size limit,
-//	a batch the chain does not take, a batch whose requests need
-//	different add-ons, a path no collection of the spec serves, a
-//	method the spec switches off, a named provider not configured,
-//	unusable cross-validation headers, a subscription method sent
-//	over HTTP or a batch that holds one                            400   REQUEST_REFUSED [1]
+//	Tendermint GET of the root too) or a batch no request of which
+//	names one, a batch over the size limit, a batch the chain does
+//	not take, a batch whose requests need different add-ons, a path
+//	no collection of the spec serves, a method the spec switches
+//	off, a named provider not configured, unusable cross-validation
+//	headers, a subscription method sent over HTTP or a batch that
+//	holds one                                                      400   REQUEST_REFUSED [1]
 //	GET without a WebSocket upgrade, HEAD, PUT, PATCH, DELETE,
 //	TRACE, CONNECT, a method the web framework does not know
 //	(JSON-RPC)                                                     405   REQUEST_REFUSED, Allow: POST
@@ -62,12 +63,17 @@ import (
 // batch and for a body with no id. -32700 is JSON-RPC's own parse error, the one code Part I R-C
 // keeps; error.data.router_error says REQUEST_REFUSED beside it. A method the spec does not list is
 // no refusal: it is relayed as a read on any path a collection serves (Part I section 1, "Unknown
-// methods"), and a node's refusal of it is forwarded. A write refused so is still a 400 (Part
-// I: REQUEST_REFUSED is 400 everywhere, write or not), and its error.data also carries write_outcome
-// not_sent and its tx_hash (refusedWriteFields). A request refused while it was parsed states it too
-// when the parser knows it holds a write (a batch across add-ons, a method the spec switches off, a
-// batch over the size limit or one the chain does not take): write_outcome not_sent, and
-// Router-Write-Outcome with one value per request (RequestWritesError).
+// methods"), and a node's refusal of it is forwarded. Nor is an element of a batch that names no
+// method (null, or an object with no method) beside a request that names one: the batch is relayed,
+// that element reaches the node as the caller wrote it (Part I R-A), and the node's -32600 for it
+// is the caller's error (section 1). A batch with a member that is neither an object nor null (a
+// number, a string, true or false, an array) is still no request, as the parser has always read it.
+// A write refused so is still a 400 (Part I: REQUEST_REFUSED is 400 everywhere, write or not), and
+// its error.data also carries write_outcome not_sent and its tx_hash (refusedWriteFields). A
+// request refused while it was parsed states it too when the parser knows it holds a write (a batch
+// across add-ons, a method the spec switches off, a batch over the size limit or one the chain does
+// not take): write_outcome not_sent, and Router-Write-Outcome with one value per request
+// (RequestWritesError).
 // [2] The methods the listener serves: GET, HEAD, POST.
 // [3] The status the relay chose when it chose one, as before; 500 otherwise.
 // [4] A write's own reply is built where the write is judged (rpcsmartrouter's writeOutcomeReply)
@@ -97,12 +103,14 @@ import (
 // asked: the listener answers each with 400 and REQUEST_REFUSED.
 var (
 	// ErrJsonRPCNotARequest is a body that is JSON but not a request object or a batch of them: a
-	// number, a string, or an array whose members are not objects.
+	// number, a string, or an array with a member the parser cannot read as a request (a number, a
+	// string, true or false, an array, an object whose members it cannot read).
 	ErrJsonRPCNotARequest = errors.New("the body is not a JSON-RPC request object or a batch of them")
 	// ErrJsonRPCEmptyBatch is an empty batch, "[]".
 	ErrJsonRPCEmptyBatch = errors.New("the batch is empty")
-	// ErrJsonRPCRequestNamesNoMethod is a request, or a request of a batch, with no method: there is
-	// nothing to send it as, so it is not relayed.
+	// ErrJsonRPCRequestNamesNoMethod is a request with no method, or a batch none of whose elements
+	// names one: there is nothing to send it as, so it is not relayed. An element of a batch that
+	// names no method beside one that does is no refusal (parseJsonRPCRequests).
 	ErrJsonRPCRequestNamesNoMethod = errors.New("the request names no method")
 	// ErrBatchSpansAddOns is a batch whose requests need different add-ons: no one provider is
 	// asked for all of them.
@@ -162,12 +170,20 @@ func parseJsonRPCRequests(data []byte) (msgs []rpcInterfaceMessages.JsonrpcMessa
 	if len(msgs) == 0 {
 		return nil, isBatch, ErrJsonRPCEmptyBatch
 	}
+	// An element of a batch that names no method (null, or an object with no method) beside one
+	// that does is an element the router can see is not a valid Request object: the batch is
+	// relayed, that element goes to the node as the caller wrote it, and the node's -32600 for it
+	// is the caller's error (rulebook Part I R-A and section 1). Only a request with no method, or
+	// a batch none of whose elements names one, is refused: nothing in it names what to send. A
+	// batch with a member that is neither an object nor null (a number, a string, true or false, an
+	// array) does not get here: the parser refuses it whole, as it always has
+	// (ErrJsonRPCNotARequest).
 	for idx := range msgs {
-		if msgs[idx].Method == "" {
-			return msgs, isBatch, ErrJsonRPCRequestNamesNoMethod
+		if msgs[idx].Method != "" {
+			return msgs, isBatch, nil
 		}
 	}
-	return msgs, isBatch, nil
+	return msgs, isBatch, ErrJsonRPCRequestNamesNoMethod
 }
 
 // readableRequests is each request of a body the parser refused as a whole, read on its own: each

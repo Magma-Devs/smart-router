@@ -86,8 +86,9 @@ func (apip *JsonRPCChainParser) ParseMsg(url string, data []byte, connectionType
 
 	// connectionType is currently only used in rest API.
 	// Unmarshal request
-	// A body that is JSON but no request, an empty batch and a request with no method are refused
-	// here, before any provider is asked (parseJsonRPCRequests, MAG-5247).
+	// A body that is JSON but no request, an empty batch, a request with no method and a batch no
+	// request of which names one are refused here, before any provider is asked (parseJsonRPCRequests,
+	// MAG-5247). An element that names no method beside one that does is relayed (Part I R-A).
 	msgs, isBatch, err := parseJsonRPCRequests(data)
 	internalPath := ""
 	if apip.isValidInternalPath(url) {

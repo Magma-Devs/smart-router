@@ -97,8 +97,10 @@ func (apip *TendermintChainParser) ParseMsg(urlPath string, data []byte, connect
 	isJsonrpc := string(data) != ""
 	if isJsonrpc {
 		// Fetch pointer to message and error
-		// A body that is JSON but no request, an empty batch and a request with no method are
-		// refused here, before any provider is asked (parseJsonRPCRequests, MAG-5247).
+		// A body that is JSON but no request, an empty batch, a request with no method and a batch
+		// no request of which names one are refused here, before any provider is asked
+		// (parseJsonRPCRequests, MAG-5247). An element that names no method beside one that does is
+		// relayed (Part I R-A).
 		var err error
 		msgs, isBatch, err = parseJsonRPCRequests(data)
 		if err != nil {

@@ -67,14 +67,16 @@ func TestJSONRPCRefusal_ARefusedWriteStatesNotSent(t *testing.T) {
 			"a batch of reads across add-ons", "[" + request("1", "read_block") + "," + request("2", "debug_trace") + "," + request("3", "trace_block") + "]", "null",
 			"The batch holds requests that need different add-ons: send them in separate requests.", "",
 		},
-		// A batch refused for an element that is no request still states the outcome of each element
-		// that names a method: the router can tell those writes (2b r3 on #955).
-		{"a batch of a write and a request with no method", "[" + request("1", "send_tx") + `,{"jsonrpc":"2.0","id":2}]`, "null", "Every request must name a method.", "not_sent, -"},
-		{"a batch of a write and null", "[" + request("1", "send_tx") + ",null]", "null", "Every request must name a method.", "not_sent, -"},
+		// A request whose other members the parser cannot read still names its method, as a single
+		// body or in a batch, and the refusal states the outcome of each element that names a method:
+		// the router can tell those writes (2b r3 and r4 on #955). A member that names no method (null,
+		// {}) beside a request that names one refuses nothing: the batch is relayed
+		// (TestJSONRPCBatch_AnElementThatNamesNoMethodIsRelayed). A member that is neither an object nor
+		// null refuses the batch, as the parser has always refused it: a number, or an array, which may
+		// hold requests, a write's included.
 		{"a batch of a write and a number", "[" + request("1", "send_tx") + ",5]", "null", "The request body is not a JSON-RPC request object or a batch of them.", "not_sent, -"},
 		{"a batch of a read and a number", "[" + request("1", "read_block") + ",5]", "null", "The request body is not a JSON-RPC request object or a batch of them.", ""},
-		// A request whose other members the parser cannot read still names its method, as a single
-		// body or in a batch: the router can tell the write (2b r4 on #955).
+		{"a batch of a write and an array", "[" + request("1", "send_tx") + ",[" + request("2", "send_tx") + "]]", "null", "The request body is not a JSON-RPC request object or a batch of them.", "not_sent, -"},
 		{"a write whose jsonrpc is a number", `{"jsonrpc":2.0,"id":1,"method":"send_tx","params":[]}`, "1", "The request body is not a JSON-RPC request object or a batch of them.", "not_sent"},
 		{"a batch of a write whose jsonrpc is a number", `[{"jsonrpc":2.0,"id":1,"method":"send_tx","params":[]}]`, "null", "The request body is not a JSON-RPC request object or a batch of them.", "not_sent"},
 		{"a batch of that write and a request with no method", `[{"jsonrpc":2.0,"id":1,"method":"send_tx","params":[]},{"id":2}]`, "null", "The request body is not a JSON-RPC request object or a batch of them.", "not_sent, -"},
@@ -116,6 +118,75 @@ func TestJSONRPCRefusal_ARefusedWriteStatesNotSent(t *testing.T) {
 				}
 				require.Equal(t, "not_sent", gjson.GetBytes(body, "error.data.write_outcome").String(), "%s", body)
 				require.Equal(t, tc.wantOutcome, resp.Header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+			})
+		}
+	}
+}
+
+// 955-15, rulebook Part I R-A and section 1: an element of a batch that names no method (null, or
+// an object with no method) beside a request that names one is an element the router can see is not
+// a valid Request object. The batch is no refusal: it is relayed as the caller wrote it, as main
+// relays such a member, a write in it as a write and an add-on request on its add-on, and the
+// node's answer is served as it came; the node's -32600 for that element is the caller's error. A
+// batch no element of which names a method, or with a member that is neither an object nor null (a
+// number, a string, true or false, an array), is refused
+// (TestParseJsonRPCRequests_RefusesWhatIsNoRequest).
+func TestJSONRPCBatch_AnElementThatNamesNoMethodIsRelayed(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	request := func(id, method string) string {
+		return `{"jsonrpc":"2.0","id":` + id + `,"method":"` + method + `","params":[]}`
+	}
+	cases := []struct {
+		name, body string
+		writes     []bool
+		addOn      string // the add-on the batch is sent on
+	}{
+		{"a read and null", "[" + request("1", "read_block") + ",null]", []bool{false, false}, ""},
+		{"null and a write", "[null," + request("1", "send_tx") + "]", []bool{false, true}, ""},
+		{"a write and a request with no method", "[" + request("1", "send_tx") + `,{"jsonrpc":"2.0","id":2}]`, []bool{true, false}, ""},
+		{"a read and an empty object", "[" + request("1", "read_block") + ",{}]", []bool{false, false}, ""},
+		{"a debug read and null", "[" + request("1", "debug_trace") + ",null]", []bool{false, false}, "debug"},
+		{"null and a trace read", "[null," + request("1", "trace_block") + "]", []bool{false, false}, "trace"},
+	}
+	answer := `[{"jsonrpc":"2.0","id":1,"result":"0x1"},{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request"}}]`
+	for _, iface := range []struct{ apiInterface, connectionType string }{
+		{spectypes.APIInterfaceJsonRPC, http.MethodPost},
+		{spectypes.APIInterfaceTendermintRPC, ""},
+	} {
+		parser := parserFor(t, iface.apiInterface, writeAndAddOnCollections(iface.apiInterface, iface.connectionType))
+		for _, tc := range cases {
+			t.Run(iface.apiInterface+"/"+tc.name, func(t *testing.T) {
+				message, err := parser.ParseMsg("", []byte(tc.body), iface.connectionType, nil, extensionslib.ExtensionInfo{})
+				require.NoError(t, err)
+				elements, ok := BatchElements(message)
+				require.True(t, ok)
+				require.Len(t, elements, len(tc.writes), "one element for each member")
+				for idx, write := range tc.writes {
+					require.Equal(t, write, elements[idx].Write, "element %d", idx)
+				}
+				require.Equal(t, tc.addOn, message.GetApiCollection().CollectionData.AddOn,
+					"an element that names no method takes no add-on, so it splits no add-on batch")
+
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				relay := &recordingRelaySender{send: func(call relayCall) (*common.RelayResult, error) {
+					if _, err := parser.ParseMsg(call.url, []byte(call.req), call.connectionType, nil, extensionslib.ExtensionInfo{}); err != nil {
+						return nil, err
+					}
+					return answering(answer)(call)
+				}}
+				addr := serveGoldenListener(t, ctx, iface.apiInterface, relay)
+				resp, err := http.Post("http://"+addr+"/", "application/json", strings.NewReader(tc.body))
+				require.NoError(t, err)
+				body, err := io.ReadAll(resp.Body)
+				require.NoError(t, err)
+				require.NoError(t, resp.Body.Close())
+
+				require.Equal(t, http.StatusOK, resp.StatusCode, "%s", body)
+				require.JSONEq(t, answer, string(body), "the node's answer is served as it came")
+				require.Equal(t, tc.body, relay.lastSend().req, "the batch is relayed as the caller wrote it")
 			})
 		}
 	}

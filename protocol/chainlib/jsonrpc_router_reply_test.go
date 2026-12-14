@@ -405,9 +405,11 @@ func TestJSONRPCFailedRelayStatus_IsTheReplysStatus(t *testing.T) {
 }
 
 // MAG-5247: the JSON-RPC and Tendermint RPC parsers refuse, before any provider is asked, a body that
-// is JSON but no request, an empty batch and a request with no method (which used to be relayed as
-// an unlisted method); a body that is not JSON keeps the parser's own SyntaxError, which is JSON-RPC's
-// parse error.
+// is JSON but no request, an empty batch, a request with no method (which used to be relayed as an
+// unlisted method) and a batch none of whose elements names one; a body that is not JSON keeps the
+// parser's own SyntaxError, which is JSON-RPC's parse error. A batch element that names no method
+// beside one that does is relayed (rulebook Part I R-A;
+// TestJSONRPCBatch_AnElementThatNamesNoMethodIsRelayed).
 func TestParseJsonRPCRequests_RefusesWhatIsNoRequest(t *testing.T) {
 	jsonRPCParser, err := NewJrpcChainParser()
 	require.NoError(t, err)
@@ -424,7 +426,19 @@ func TestParseJsonRPCRequests_RefusesWhatIsNoRequest(t *testing.T) {
 		{`{}`, ErrJsonRPCRequestNamesNoMethod},
 		{`null`, ErrJsonRPCRequestNamesNoMethod},
 		{`{"jsonrpc":"2.0","id":7}`, ErrJsonRPCRequestNamesNoMethod},
-		{`[{"jsonrpc":"2.0","id":1,"method":"eth_chainId"},{"jsonrpc":"2.0","id":2}]`, ErrJsonRPCRequestNamesNoMethod},
+		{`[null]`, ErrJsonRPCRequestNamesNoMethod},
+		{`[{}]`, ErrJsonRPCRequestNamesNoMethod},
+		{`[null,{"jsonrpc":"2.0","id":2}]`, ErrJsonRPCRequestNamesNoMethod},
+		// A member that is neither an object nor null fails the batch, whatever is beside it: the
+		// parser cannot read it as requests. So does an object member the parser cannot read, which may
+		// name a method, and an array member, which may hold requests.
+		{`[null,5]`, ErrJsonRPCNotARequest},
+		{`[{"jsonrpc":"2.0","id":1,"method":"eth_chainId"},5]`, ErrJsonRPCNotARequest},
+		{`[{"jsonrpc":"2.0","id":1,"method":"eth_chainId"},"x"]`, ErrJsonRPCNotARequest},
+		{`[true,{"jsonrpc":"2.0","id":1,"method":"eth_chainId"}]`, ErrJsonRPCNotARequest},
+		{`[{"jsonrpc":2.0,"id":1,"method":"eth_chainId"},5]`, ErrJsonRPCNotARequest},
+		{`[{"jsonrpc":"2.0","id":1,"method":"eth_chainId"},{"method":7}]`, ErrJsonRPCNotARequest},
+		{`[{"jsonrpc":"2.0","id":1,"method":"eth_chainId"},[{"jsonrpc":"2.0","id":2,"method":"eth_chainId"}]]`, ErrJsonRPCNotARequest},
 	} {
 		t.Run(tc.body, func(t *testing.T) {
 			_, _, err := parseJsonRPCRequests([]byte(tc.body))

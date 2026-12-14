@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -667,28 +668,48 @@ func TestJSONRPCWrite_AStatusThatMayHaveReachedTheNodeIsUnknown(t *testing.T) {
 	}
 }
 
-// A batch with a null member holds something that is no request: the router refuses the batch as a
-// whole before any provider is asked (MAG-5247: a request with no method is not relayed), so the
-// write is never sent. 400 and REQUEST_REFUSED under id null, stating the write's outcome (Part I
-// R-C: a refused batch that holds a write carries data.write_outcome not_sent and one
-// Router-Write-Outcome value per element, not_sent for the write, - for the null member). Before, the
-// parser kept the null member and the whole batch went to every provider as a write.
-func TestJSONRPCWrite_ABatchWithANullMemberGetsABatchReply(t *testing.T) {
+// 955-15, rulebook Part I R-A and section 1: a batch with a member that names no method (null, or
+// an object with no method) beside a write is relayed, as main relays such a member. Such a member is an element the router
+// can see is not a valid Request object: it goes to the node as the caller wrote it, and a node's
+// -32600 for it is the caller's error. Here every node answers 503, so the client gets the router's
+// own batch reply: the write's OUTCOME_UNKNOWN under its id, since a copy went out, and nothing for the
+// member, which has no id (the router answers each request of a batch that has one, jsonRPCReplyTo).
+// Router-Write-Outcome is the one value a relayed batch carries
+// (TestWriteBatchReply_EveryWriteGetsItsFullReplyAndEveryReadACompactOne).
+func TestJSONRPCWrite_ABatchWithAMemberThatNamesNoMethodIsRelayed(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}
 	shortWriteBudget(t)
-	batch := writeIface("jsonrpc batch with a null member", "ETH1", spectypes.APIInterfaceJsonRPC, http.MethodPost, "/",
-		`[{"jsonrpc":"2.0","id":"w1","method":"eth_sendRawTransaction","params":["`+evmRawTx+`"]},null]`)
-	down := `{"message":"no healthy upstream"}`
-	read := startFailedReplyRouter(t, batch, answeringUpstream(t, 503, down, "application/json"), answeringUpstream(t, 503, down, "application/json"))()
-	require.Equal(t, http.StatusBadRequest, read.status, read.body)
-	var reply routerWriteReply
-	require.NoError(t, json.Unmarshal([]byte(read.body), &reply), "one refusal of the whole batch: %s", read.body)
-	require.JSONEq(t, `null`, string(reply.ID))
-	require.Equal(t, chainlib.RouterReplyRequestRefused.Code, reply.Error.Code)
-	require.Equal(t, "not_sent", reply.Error.Data["write_outcome"], "the refusal states the write's outcome: %s", read.body)
-	require.Equal(t, "not_sent, -", read.header.Get(common.WRITE_OUTCOME_HEADER_NAME), "one value per element, in order")
+	for _, member := range []string{"null", "{}"} {
+		t.Run(member, func(t *testing.T) {
+			body := `[{"jsonrpc":"2.0","id":"w1","method":"eth_sendRawTransaction","params":["` + evmRawTx + `"]},` + member + `]`
+			batch := writeIface("jsonrpc batch with a "+member+" member", "ETH1", spectypes.APIInterfaceJsonRPC, http.MethodPost, "/", body)
+			var received atomic.Value
+			down := `{"message":"no healthy upstream"}`
+			recordingUpstream := func() string {
+				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					sent, _ := io.ReadAll(r.Body)
+					received.Store(string(sent))
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = w.Write([]byte(down))
+				}))
+				t.Cleanup(upstream.Close)
+				return upstream.URL
+			}
+			read := startFailedReplyRouter(t, batch, recordingUpstream(), recordingUpstream())()
+			sent, _ := received.Load().(string)
+			require.Equal(t, body, sent, "the node gets the batch as the caller wrote it, the member included")
+			require.Equal(t, http.StatusOK, read.status, read.body)
+			var replies []routerWriteReply
+			require.NoError(t, json.Unmarshal([]byte(read.body), &replies), "a batch reply is an array: %s", read.body)
+			require.Len(t, replies, 1, "the member has no id, so no reply of its own: %s", read.body)
+			require.JSONEq(t, `"w1"`, string(replies[0].ID))
+			require.Equal(t, chainlib.RouterReplyOutcomeUnknown.Code, replies[0].Error.Code, read.body)
+			require.Equal(t, writeOutcomeUnknown, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+		})
+	}
 }
 
 // A batch with a UTF-8 byte order mark in front is read as the parser reads it, the mark dropped: a
