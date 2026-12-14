@@ -60,6 +60,9 @@ func TestNotFoundAnswerAppliesHeldStrikes_Solana(t *testing.T) {
 		{name: "fault, -32009, -32009", replies: []upstreamReply{fault, notFound, notFound}, asked: 3, struck: []int{1}, status: http.StatusOK, code: -32009},
 		{name: "-32009, fault, fault", replies: []upstreamReply{notFound, fault, fault}, asked: 3, struck: []int{2, 3}, status: http.StatusOK, code: -32009},
 		{name: "fault, fault, -32009", replies: []upstreamReply{fault, fault, notFound}, asked: 3, struck: []int{1, 2}, status: http.StatusOK, code: -32009},
+		// The sender reads a -32009 inside a 5xx by the body's code as the processor does, so it holds no
+		// strike for it, and the not-found's own provider is not struck when the read ends on it.
+		{name: "fault, -32009, -32009, inside a 503", replies: []upstreamReply{fault, {http.StatusServiceUnavailable, solanaSlotLongTerm}, {http.StatusServiceUnavailable, solanaSlotLongTerm}}, asked: 3, struck: []int{1}, status: http.StatusServiceUnavailable, code: -32009},
 		// A C3 that is not a not-found row (Solana's -32007, pruned) answers nothing: every provider is
 		// asked, as before, and the faults are dropped with the read, as when every provider faults.
 		{name: "-32007, fault, fault", replies: []upstreamReply{ledgerJump, fault, fault}, asked: 3, status: http.StatusOK, code: -32007},
@@ -130,11 +133,15 @@ func TestNotFoundAnswerAppliesHeldStrikes_SolanaBatch(t *testing.T) {
 	t.Cleanup(func() { relaycore.DisableBatchRequestRetry = original })
 	fault := upstreamReply{http.StatusOK, `[{"jsonrpc":"2.0","error":{"code":-32603,"message":"node is syncing"},"id":7}]`}
 	notFound := upstreamReply{http.StatusOK, "[" + solanaSlotLongTerm + "]"}
+	notFoundConnectionRefused := upstreamReply{http.StatusOK, "[" + solanaSlotLongTermConnectionRefused + "]"}
 	block := upstreamReply{http.StatusOK, "[" + solanaBlock + "]"}
 	for _, tc := range []heldFaultOrder{
 		{name: "-32009, fault, fault", replies: []upstreamReply{notFound, fault, fault}, asked: 3, struck: []int{2, 3}, status: http.StatusOK, code: -32009},
 		{name: "fault, -32009, -32009", replies: []upstreamReply{fault, notFound, notFound}, asked: 3, struck: []int{1}, status: http.StatusOK, code: -32009},
 		{name: "fault, block", replies: []upstreamReply{fault, block, notFound}, asked: 2, struck: []int{1}, status: http.StatusOK},
+		// An element whose message names a connection fault is no reply, as a single read's is: the
+		// batch answers nothing, and the fault is dropped with it.
+		{name: "fault, -32009 naming a connection fault, twice", replies: []upstreamReply{fault, notFoundConnectionRefused, notFoundConnectionRefused}, asked: 3, status: http.StatusOK, code: -32009},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			runHeldFaultOrder(t, "SOLANA", "["+solanaGetBlock+"]", tc)

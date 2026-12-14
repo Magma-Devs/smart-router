@@ -44,6 +44,29 @@ func TestIsNotFoundRow(t *testing.T) {
 	}
 }
 
+// MAG-6332: no verdict the not-found rule treats as the answer blames the endpoint. The relay
+// processor settles every strike held for a read when it counts such a not-found (relaycore.
+// WithNotFoundAnswerHook), and the sender holds a strike only for a verdict that blames the endpoint,
+// which reads the same reply by the same rows: so the provider that gave the not-found is never
+// struck for it. A spec row that names a registered verdict takes that verdict's class, and lava-specs
+// validation holds a registered class to the router's flags (specvalidate, rule 4.1).
+func TestNotFoundVerdictsNeverBlameTheEndpoint(t *testing.T) {
+	var counted []string
+	for _, routerError := range errorRegistry {
+		if IsNotFoundRow(routerError) || IsNotFoundAnswer(ChainFamilyBitcoin, bitcoinRPCInvalidAddressOrKey, routerError) {
+			counted = append(counted, routerError.Name)
+			require.False(t, routerError.EndpointAtFault(), "%s blames the endpoint", routerError.Name)
+		}
+	}
+	for _, name := range []string{"CHAIN_SOLANA_MISSING_LONG_TERM", "CHAIN_TX_NOT_FOUND", "CHAIN_BLOCK_NOT_FOUND"} {
+		require.Contains(t, counted, name)
+	}
+	own := chainOwnVerdict("CHAIN_X_NOT_THERE", spectypes.ErrorClassC3, spectypes.ErrorReasonNotFound)
+	require.True(t, IsNotFoundRow(own))
+	require.False(t, own.EndpointAtFault(), "a chain's own not-found row")
+	require.False(t, RouterErrorNodeDataNotHeld.EndpointAtFault(), "the verdict its sender files a flagged not-found under")
+}
+
 // Solana's -32009 reads as the not-found row by its code and by its text, and no longer as the
 // caller's mistake: another provider is asked, and the endpoint is not blamed.
 func TestSolanaMinus32009IsANotFoundRow(t *testing.T) {

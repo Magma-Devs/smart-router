@@ -20,11 +20,12 @@ import (
 
 // newHookedProcessor builds a processor for one request on specChain's apiInterface, asked of two
 // providers, with the chain its getter names, whose context carries a not-found answer hook that
-// counts its calls.
-func newHookedProcessor(t *testing.T, specChain, apiInterface string, chainID chainGetter, url, body, method string, selection Selection) (*RelayProcessor, *atomic.Int32) {
+// counts its calls. endRequest cancels that context, as ProcessRelaySend does when it returns.
+func newHookedProcessor(t *testing.T, specChain, apiInterface string, chainID chainGetter, url, body, method string, selection Selection) (rp *RelayProcessor, calls *atomic.Int32, endRequest func()) {
 	t.Helper()
-	calls := &atomic.Int32{}
-	ctx := WithNotFoundAnswerHook(context.Background(), func() { calls.Add(1) })
+	calls = &atomic.Int32{}
+	ctx, endRequest := context.WithCancel(WithNotFoundAnswerHook(context.Background(), func() { calls.Add(1) }))
+	t.Cleanup(endRequest)
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, specChain, apiInterface, noop, nil, "../../", nil)
 	if closeServer != nil {
@@ -34,11 +35,11 @@ func newHookedProcessor(t *testing.T, specChain, apiInterface string, chainID ch
 	chainMsg, err := chainParser.ParseMsg(url, []byte(body), method, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
 	require.NoError(t, err)
 	usedProviders := routersession.NewUsedProviders(nil)
-	rp := NewRelayProcessor(ctx, nil, RelayProcessorMetrics, chainID,
+	rp = NewRelayProcessor(ctx, nil, RelayProcessorMetrics, chainID,
 		newMockRelayStateMachineWithSelection(chainlib.NewProtocolMessage(chainMsg, nil, nil, "", ""), usedProviders, selection))
 	require.NoError(t, usedProviders.TryLockSelection(ctx))
 	usedProviders.AddUsed(routersession.ConsumerSessionsMap{"node@a": &routersession.SessionInfo{}, "node@b": &routersession.SessionInfo{}}, nil)
-	return rp, calls
+	return rp, calls, endRequest
 }
 
 // sendHookedReply hands the processor a provider's node error, as the direct dispatcher does.
@@ -103,9 +104,9 @@ func TestNotFoundAnswerHook_HearsTheNotFoundsTheSummaryCounts(t *testing.T) {
 			var rp *RelayProcessor
 			var calls *atomic.Int32
 			if tc.rest {
-				rp, calls = newHookedProcessor(t, "COSMOSHUB", spectypes.APIInterfaceRest, tc.chain, restBlock, "", http.MethodGet, tc.selection)
+				rp, calls, _ = newHookedProcessor(t, "COSMOSHUB", spectypes.APIInterfaceRest, tc.chain, restBlock, "", http.MethodGet, tc.selection)
 			} else {
-				rp, calls = newHookedProcessor(t, "BTC", spectypes.APIInterfaceJsonRPC, tc.chain, "", tc.request, http.MethodPost, tc.selection)
+				rp, calls, _ = newHookedProcessor(t, "BTC", spectypes.APIInterfaceJsonRPC, tc.chain, "", tc.request, http.MethodPost, tc.selection)
 			}
 			go sendHookedReply(rp, "node@a", time.Millisecond, tc.first.status, tc.first.body, tc.first.flagged)
 			go sendHookedReply(rp, "node@b", 2*time.Millisecond, tc.second.status, tc.second.body, tc.second.flagged)
@@ -119,6 +120,23 @@ func TestNotFoundAnswerHook_HearsTheNotFoundsTheSummaryCounts(t *testing.T) {
 			require.Equal(t, tc.want, calls.Load(), "the hook hears of each one the summary counts")
 		})
 	}
+}
+
+// A not-found that reaches the processor once the request is over (ProcessRelaySend has returned and
+// cancelled its context) is still stored and counted, through NodeResults, but settles nothing: the
+// read has ended, and its held faults went with it.
+func TestNotFoundAnswerHook_NotAfterTheRequestEnded(t *testing.T) {
+	const (
+		getRawTransaction = `{"jsonrpc":"1.0","id":"rf","method":"getrawtransaction","params":["4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b"]}`
+		solanaLongTerm    = `{"jsonrpc":"2.0","error":{"code":-32009,"message":"Slot 397535724 was skipped, or missing in long-term storage"},"id":"rf"}`
+	)
+	rp, calls, endRequest := newHookedProcessor(t, "BTC", spectypes.APIInterfaceJsonRPC, "SOLANA", "", getRawTransaction, http.MethodPost, Stateless)
+	endRequest()
+	sendHookedReply(rp, "node@a", 0, http.StatusOK, solanaLongTerm, false)
+
+	require.Len(t, rp.NodeResults(), 1, "setup: the late reply is read")
+	require.Equal(t, 1, rp.GetResultsSummary().NotFoundAnswers, "setup: and counted")
+	require.Zero(t, calls.Load(), "the hook does not hear of it")
 }
 
 // A request whose context carries no hook is read as before.
