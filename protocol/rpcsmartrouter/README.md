@@ -64,6 +64,8 @@ Cross-validation can be turned on two ways, which compose via `clamp(caller, flo
 - **Per-request headers** (the caller opts in per call):
   - `router-cross-validation-max-participants: N` — fan out to N providers.
   - `router-cross-validation-agreement-threshold: M` — require M identical responses.
+  - `router-cross-validation-groups: a,b` — optional. Ask only the providers whose `group-label`
+    is one of the named groups (see [Naming the groups a request may ask](../../docs/CROSS-VALIDATION.md#naming-the-groups-a-request-may-ask)).
 - **Per-method operator policy** (config-driven, below). An operator policy can *mandate*
   cross-validation even with no caller headers (`enabled: true`), set a **floor** the caller
   may exceed, a **cap** that overrides a stricter caller, or *forbid* caller-driven
