@@ -104,6 +104,21 @@ type chainRowVerdictReader interface {
 	ChainRowVerdict(data []byte) *common.RouterError
 }
 
+// restRead is a REST request (rpcInterfaceMessages.RestMessage): it says whether it is a read, whose
+// reply is read in the chapter's order (common.RESTReadVerdict, MAG-5254), and which of its 2xx
+// replies are not the node's answer.
+type restRead interface {
+	IsRead() bool
+	IsNotTheNodesAnswer(data []byte, httpStatusCode int) bool
+}
+
+// isRESTRead reports whether protocolMessage is a REST read (restRead.IsRead): neither a write nor a
+// broadcast, as its sender reads it.
+func isRESTRead(protocolMessage chainlib.ProtocolMessage) bool {
+	read, ok := protocolMessage.GetRPCMessage().(restRead)
+	return ok && read.IsRead()
+}
+
 type ResultsManager interface {
 	String() string
 	NodeResults() []common.RelayResult
@@ -181,6 +196,12 @@ func (rp *ResultsManagerInst) setErrorResponse(response *RelayResponse, protocol
 	// filed by the verdict its sender gave it (neverSentVerdict), before the text is read: its text
 	// names the router's own lookup or the request, so the rows read it as UNKNOWN_ERROR, or a
 	// lookup's timeout as the attempt's, and the endpoint was asked nothing (MAG-5134).
+	//
+	// A REST request the node url answered with a redirect the router does not follow is filed by
+	// its sender's verdict too, NODE_URL_REFUSED (routersession.ErrRedirectNotFollowed, MAG-5254):
+	// the request got no answer to serve. A read's client, and a broadcast's that is not a write, gets
+	// the router's own 502 (clientFacingFromProtocolError); a write, whose copy may have run, gets the
+	// unclear-write reply instead (MAG-6236).
 	var classified *common.RouterError
 	neverSent := response.Err != nil && routersession.RequestNeverSent(response.Err)
 	if response.Err != nil {
@@ -258,6 +279,9 @@ func neverSentVerdict(err error) *common.RouterError {
 func ClassifyAttemptError(err error, chainID string, protocolMessage chainlib.ProtocolMessage) *common.RouterError {
 	if routersession.RequestNeverSent(err) {
 		return neverSentVerdict(err)
+	}
+	if errors.Is(err, routersession.ErrRedirectNotFollowed) {
+		return common.RouterErrorNodeURLRefused
 	}
 	classified := common.ClassifyError(common.DetectConnectionError(err), common.ChainFamilyUnknown, common.TransportGRPC, 0, err.Error())
 	if status, ok := restUpstreamStatus(err, protocolMessage); ok && classified == common.RouterErrorUnknown {
@@ -363,9 +387,10 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 		// we may choose to wait until there will be a response or timeout happens
 		// if we decide to wait and timeout happens we will take the majority of response messages
 		//
-		// A CheckResponseError implementation may report hasError WITHOUT a message:
-		// GrpcMessage decides purely from the status code and always returns "". Classifying on
-		// the empty string reduces the transport's registry to its code matchers and leaves every
+		// A CheckResponseError implementation may report hasError WITHOUT a message.
+		// GrpcMessage decides from the status code alone and returns no message, except for a
+		// failed CosmWasm smart query, whose message is the contract's text. Classifying on the
+		// empty string reduces the transport's registry to its code matchers and leaves every
 		// message-based row unreachable — a RESOURCE_EXHAUSTED whose body says "rate limit" would
 		// be scored as an availability failure instead of exempted as healthy-but-busy — and it
 		// also logs the node error below with an empty error string. Fall back to the node's own
@@ -453,6 +478,7 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 			replyContext := common.ReplyContext{
 				Method:          rowMethodOf(protocolMessage),
 				IsWrite:         isWrite(protocolMessage),
+				RESTRead:        isRESTRead(protocolMessage),
 				Body:            response.RelayResult.Reply.Data,
 				ConnectionError: common.DetectConnectionErrorInReplyText(errorMessage),
 			}
@@ -462,10 +488,19 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 				// The switch lets the chain's spec rows decide this reply (MAG-5609): the prefix ran
 				// first inside the order, and a spec row took the family rows' place.
 				nodeClassified = verdict.Classified()
-			} else if verdict, ok := common.ClassifyPrefix(nil, chainFamily, record, replyContext); ok {
-				nodeClassified = verdict.Classified()
 			} else {
-				nodeClassified = common.ClassifyErrorIn(nil, common.ChainScopeOf(rp.chainID), transport, errorCode, err.Error())
+				if verdict, ok := common.ClassifyPrefix(nil, chainFamily, record, replyContext); ok {
+					nodeClassified = verdict.Classified()
+				} else {
+					nodeClassified = common.ClassifyErrorIn(nil, common.ChainScopeOf(rp.chainID), transport, errorCode, err.Error())
+				}
+				// A REST read's reply is read in the chapter's order on top of the router's rows, as
+				// its sender read it (common.RESTReadVerdict, MAG-5254).
+				if replyContext.RESTRead {
+					read, _ := protocolMessage.GetRPCMessage().(restRead)
+					nodeClassified = common.RESTReadVerdict(nodeClassified, response.RelayResult.StatusCode,
+						read.IsNotTheNodesAnswer(response.RelayResult.Reply.Data, response.RelayResult.StatusCode))
+				}
 			}
 		}
 		// A batch whose every element is a rate limit by its own code and message is one, as the

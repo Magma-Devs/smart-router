@@ -151,21 +151,38 @@ func hasWriteOutcomeHeader(result *common.RelayResult) bool {
 }
 
 // writeOutcomeStatedOn reports whether a write on apiInterface gets the router's write-outcome replies
-// (statesWriteOutcome): JSON-RPC and Tendermint RPC.
+// (statesWriteOutcome): JSON-RPC, Tendermint RPC and REST.
 func writeOutcomeStatedOn(apiInterface string) bool {
-	return apiInterface == spectypes.APIInterfaceJsonRPC || apiInterface == spectypes.APIInterfaceTendermintRPC
+	return apiInterface == spectypes.APIInterfaceJsonRPC || apiInterface == spectypes.APIInterfaceTendermintRPC ||
+		apiInterface == spectypes.APIInterfaceRest
 }
 
 // requireUnknownWriteResult asserts the router's OUTCOME_UNKNOWN reply on a write's result, as the
-// listener sends it: HTTP 200, the router's code, write_outcome unknown, and Router-Write-Outcome.
+// listener sends it, and Router-Write-Outcome: on JSON-RPC and Tendermint RPC HTTP 200 with the
+// router's JSON-RPC code, on REST HTTP 500 with Part I's envelope (MAG-5256), and write_outcome unknown
+// in either.
 func requireUnknownWriteResult(t *testing.T, result *common.RelayResult) {
 	t.Helper()
 	status, body := clientReply(result)
-	require.Equal(t, http.StatusOK, status, body)
-	var reply routerWriteReply
-	require.NoError(t, json.Unmarshal([]byte(body), &reply), body)
-	require.Equal(t, chainlib.RouterReplyOutcomeUnknown.Code, reply.Error.Code, body)
-	require.Equal(t, writeOutcomeUnknown, reply.Error.Data["write_outcome"], body)
+	var shape struct {
+		Error struct {
+			Code json.RawMessage `json:"code"`
+		} `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(body), &shape), body)
+	if len(shape.Error.Code) > 0 && shape.Error.Code[0] == '"' {
+		require.Equal(t, http.StatusInternalServerError, status, body)
+		var reply restRouterWriteReply
+		require.NoError(t, json.Unmarshal([]byte(body), &reply), body)
+		require.Equal(t, chainlib.RouterReplyOutcomeUnknown.Name, reply.Error.Code, body)
+		require.Equal(t, writeOutcomeUnknown, reply.Error.Data["write_outcome"], body)
+	} else {
+		require.Equal(t, http.StatusOK, status, body)
+		var reply routerWriteReply
+		require.NoError(t, json.Unmarshal([]byte(body), &reply), body)
+		require.Equal(t, chainlib.RouterReplyOutcomeUnknown.Code, reply.Error.Code, body)
+		require.Equal(t, writeOutcomeUnknown, reply.Error.Data["write_outcome"], body)
+	}
 	outcome := ""
 	for _, md := range result.Reply.GetMetadata() {
 		if md.Name == common.WRITE_OUTCOME_HEADER_NAME {
@@ -198,8 +215,8 @@ func clientReply(result *common.RelayResult) (int, string) {
 // yet used (a backup). When one of those refusals carries a slot-already-used reply, this very
 // transaction may be what used the slot, and the write is not sent again: the second send is the
 // double-spend the rule exists to prevent. No write is sent again now (MAG-5232). A JSON-RPC or
-// Tendermint RPC write every copy answered with 429 is unknown, as a 429 does not prove the node did
-// not run it, and so is a GraphQL write (MAG-5122); a REST write gets the node's own 429, as before.
+// Tendermint RPC or REST write every copy answered with 429 is unknown, as a 429 does not prove the
+// node did not run it (MAG-5232, MAG-5256), and so is a GraphQL write (MAG-5122).
 func TestStatefulBroadcastIsNotSentAgainAfterASlotAlreadyUsedReply(t *testing.T) {
 	rand.InitRandomSeed()
 	for _, tc := range slotWriteCases() {
@@ -237,8 +254,8 @@ func TestStatefulBroadcastIsNotSentAgainAfterASlotAlreadyUsedReply(t *testing.T)
 // under a 5xx, the reply goes back to the client as the node sent it, its status and its body, with no
 // Router-Write-Outcome, on every interface and family. bitcoind answers sendrawtransaction's errors to
 // a legacy JSON-RPC request so, with HTTP 500. Beside a copy that may have run (a 503 page), the
-// outcome on JSON-RPC and Tendermint RPC is unknown: that copy makes the router speak, not the match
-// (MAG-5232). The write is still not sent again, to the backup or anywhere else.
+// outcome on JSON-RPC, Tendermint RPC and REST is unknown: that copy makes the router speak, not the
+// match (MAG-5232, MAG-5256). The write is still not sent again, to the backup or anywhere else.
 func TestStatefulWrite5xxSlotAlreadyUsedReplyGoesBackOnlyWhenNoCopyMayHaveRun(t *testing.T) {
 	rand.InitRandomSeed()
 	for _, tc := range slotWriteCases() {

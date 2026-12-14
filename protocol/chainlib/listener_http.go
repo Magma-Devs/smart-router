@@ -11,6 +11,7 @@ import (
 
 	"github.com/gofiber/fiber/v2"
 	"github.com/gofiber/websocket/v2"
+	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
@@ -28,6 +29,10 @@ type httpRelayRequest struct {
 	connectionType string // SendRelay's connection type
 	logMethod      string // the method on the in/out line
 	logPath        string // the path on the in/out line
+	// opaqueBody is set for a body no log line reads as text, which the lines print as its length
+	// only: on REST, one that is neither JSON nor a form (rpcInterfaceMessages.RESTBodyIsOpaque,
+	// MAG-5256), such as Aptos's BCS write. logSafe never sees it.
+	opaqueBody bool
 }
 
 // httpRelaySpec is what differs between the listeners' HTTP handlers. relayHTTP is the rest:
@@ -68,10 +73,29 @@ func (spec httpRelaySpec) logged(body string) string {
 	return spec.logSafe(body)
 }
 
-// loggedBody is a request body as the received and failure lines print it: through logSafe, then
-// cut unless --debug-relays (relayBodyForLog).
-func (spec httpRelaySpec) loggedBody(body string) string {
-	return relayBodyForLog(spec.logged(body), spec.debugRelays)
+// loggedRequest is req's body as relayHTTP's log lines print it before any cut: through logSafe, or
+// only its length when the body is opaque (httpRelayRequest.opaqueBody).
+func (spec httpRelaySpec) loggedRequest(req httpRelayRequest) string {
+	if req.opaqueBody {
+		return rpcInterfaceMessages.OpaqueBodyForLog(len(req.body))
+	}
+	return spec.logged(req.body)
+}
+
+// loggedReplyTo is a reply body to req as relayHTTP's lines print it: an opaque request's body taken
+// out of it first (rpcInterfaceMessages.RedactOpaqueBody), since a node can echo the request it
+// refused and logSafe does not read binary, then through logSafe.
+func (spec httpRelaySpec) loggedReplyTo(req httpRelayRequest, body string) string {
+	if req.opaqueBody {
+		body = rpcInterfaceMessages.RedactOpaqueBody(body, []byte(req.body))
+	}
+	return spec.logged(body)
+}
+
+// loggedBody is req's body as the received and failure lines print it: loggedRequest, then cut
+// unless --debug-relays (relayBodyForLog).
+func (spec httpRelaySpec) loggedBody(req httpRelayRequest) string {
+	return relayBodyForLog(spec.loggedRequest(req), spec.debugRelays)
 }
 
 // relayHTTP is the handler every HTTP listener route relays through.
@@ -104,7 +128,7 @@ func (apil *chainListenerBase) relayHTTP(spec httpRelaySpec) fiber.Handler {
 		// failure lines carry its cut form unless --debug-relays (MAG-4454). It is cut, and the
 		// received line's headers redacted, only for a line that is written.
 		if utils.IsDebugEnabled() {
-			req.loggedBody = spec.loggedBody(req.body)
+			req.loggedBody = spec.loggedBody(req)
 			spec.logReceived(ctx, guid, msgSeed, dappID, req, headers)
 		}
 
@@ -119,7 +143,7 @@ func (apil *chainListenerBase) relayHTTP(spec httpRelaySpec) fiber.Handler {
 			}
 			if spec.refusal != nil {
 				if status, body, loggedReply, headers, ok := spec.refusal(err, msgSeed); ok {
-					apil.logger.LogRequestAndResponse(spec.logModule, true, req.logMethod, req.logPath, spec.loggedBody(req.body), loggedReply, msgSeed, time.Since(startTime), err)
+					apil.logger.LogRequestAndResponse(spec.logModule, true, req.logMethod, req.logPath, spec.loggedBody(req), loggedReply, msgSeed, time.Since(startTime), err)
 					fiberCtx.Status(status)
 					// A refusal is made before any provider is asked, so no relay ran to put the
 					// request's headers on it. The request id goes on here, the one the body's guid
@@ -135,7 +159,7 @@ func (apil *chainListenerBase) relayHTTP(spec httpRelaySpec) fiber.Handler {
 			// request log records what the client is sent.
 			failed := failedRelayReplyFor(relayResult, err, msgSeed, fiberCtx.Body(), spec.failed, apil.logger)
 			if !failed.listenerAnswer {
-				apil.logger.LogRequestAndResponse(spec.logModule, true, req.logMethod, req.logPath, spec.loggedBody(req.body), loggedReply(spec.logged(string(failed.body))), msgSeed, time.Since(startTime), err)
+				apil.logger.LogRequestAndResponse(spec.logModule, true, req.logMethod, req.logPath, spec.loggedBody(req), loggedReply(spec.loggedReplyTo(req, string(failed.body))), msgSeed, time.Since(startTime), err)
 			}
 			return sendFailedRelayReply(fiberCtx, failed, reply.GetMetadata())
 		}
@@ -149,7 +173,7 @@ func (apil *chainListenerBase) relayHTTP(spec httpRelaySpec) fiber.Handler {
 		// never printed.
 		loggedRequest, loggedResponse := req.body, ""
 		if utils.IsDebugEnabled() {
-			loggedRequest, loggedResponse = spec.logged(req.body), spec.logged(string(response))
+			loggedRequest, loggedResponse = spec.loggedRequest(req), spec.loggedReplyTo(req, string(response))
 		}
 		apil.logger.LogRequestAndResponse(spec.logModule, false, req.logMethod, req.logPath, loggedRequest, loggedResponse, msgSeed, time.Since(startTime), nil)
 		if relayResult.GetStatusCode() != 0 {

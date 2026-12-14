@@ -53,8 +53,8 @@ func RegisteredRouterErrors() []*RouterError {
 
 // StatusDecidedHTTPStatuses are the HTTP statuses the status alone decides, whatever the body
 // (rulebook Part I §1; PRD §3.2 step 3): 401, 402 and 403 are C6, 429 is C4. A spec row may not
-// match them (PRD §4.3). The classifier's step 3 decides 429 today (ClassifyPrefix); the other three
-// are MAG-5248 item 1 and MAG-5254 item 3.
+// match them (PRD §4.3). The classifier's step 3 decides 429 on every interface (ClassifyPrefix), and
+// 401, 402 and 403 on a REST read (MAG-5254 item 3); JSON-RPC's three are MAG-5248 item 1.
 var StatusDecidedHTTPStatuses = []int{401, 402, 403, httpTooManyRequests}
 
 // StatusDecidedGRPCStatuses are the gRPC statuses the status alone decides (C6; PRD §3.2 step 3,

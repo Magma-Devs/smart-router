@@ -3,6 +3,7 @@ package rpcInterfaceMessages
 import (
 	"bytes"
 	"fmt"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -61,6 +62,16 @@ type RestMessage struct {
 	// IsWrite is set by the parser when the spec marks the api as a write (stateful: sent to every
 	// provider). A write's 2xx is read more strictly than a read's: see CheckResponseError.
 	IsWrite bool
+	// JSONAnswersOnly is set by the parser on a read or a write whose chain reads its 2xx answers as
+	// JSON only (rulebook Part V R-D6; MAG-5254 for a read, MAG-6260 for a write): the chain's spec
+	// declares plain_text, and the list does not name this method (common.ReadsJSONAnswersOnly). A
+	// 2xx body that is not valid JSON is then not the node's answer (IsNotTheNodesAnswer on a read,
+	// IsNotTheNodesWriteAnswer on a write).
+	JSONAnswersOnly bool
+	// SegmentsKeepEncodedSlashes is set by the parser when it matched SpecPath on the path as a node
+	// that keeps an encoded slash inside its segment reads it (MAG-5259): a write only that reading
+	// reaches. The path's parameters are then read off those segments (GetParams).
+	SegmentsKeepEncodedSlashes bool
 	chainproxy.BaseMessage
 }
 
@@ -84,7 +95,10 @@ func (rm *RestMessage) GetRawRequestHash() ([]byte, error) {
 // it is Tron refusing a broadcast transaction (checkTronBroadcast, MAG-5323), or, on java-tron's
 // HTTP API paths, the single-member shape its servlets answer every exception with
 // (checkTronServletError, MAG-5449), or the request is a write and the body is an HTML page
-// (RestWriteReplyIsHTMLPage, MAG-3971). On any other request a tx_response is the answer: a GET of a
+// (RestWriteReplyIsHTMLPage, MAG-3971), or the request is a read or a write of a chain that reads its
+// answers as JSON only and the body is not valid JSON, an HTML page, plain text and an empty body
+// included (IsNotTheNodesAnswer, MAG-5254; IsNotTheNodesWriteAnswer, MAG-6260). A read or a write of
+// any other chain keeps every other 2xx body as its answer. On any other request a tx_response is the answer: a GET of a
 // transaction that ran out of gas is that transaction's final record, and every provider answers
 // it the same way. Whether such an error is the node refusing the transaction, which the sender
 // also counts differently, is the narrower question RefusesTransaction answers.
@@ -98,6 +112,12 @@ func (jm RestMessage) CheckResponseError(data []byte, httpStatusCode int) (hasEr
 			if isHTML, message := RestWriteReplyIsHTMLPage(data); isHTML {
 				return true, message
 			}
+			if jm.isNotAJSONAnswer(data, httpStatusCode) {
+				return true, notTheNodesWriteAnswerMessage(data)
+			}
+		}
+		if jm.IsNotTheNodesAnswer(data, httpStatusCode) {
+			return true, notTheNodesAnswerMessage(data)
 		}
 		if jm.Broadcast {
 			if cosmosTxErr, errMsg := checkCosmosTxError(data, jm.apiPath() == cosmosBroadcastPath); cosmosTxErr {
@@ -114,7 +134,47 @@ func (jm RestMessage) CheckResponseError(data []byte, httpStatusCode int) (hasEr
 	if message, isAptosError := aptosServerErrorMessage(jm.apiPath(), data, httpStatusCode); isAptosError {
 		return true, message
 	}
+	if message, isContractQueryFailure := cosmWasmSmartQueryFailureMessage(jm.apiPath(), data, httpStatusCode); isContractQueryFailure {
+		return true, message
+	}
 	return true, extractErrorMessage(data, httpStatusCode)
+}
+
+// cosmWasmSmartQueryPath is wasmd's REST smart query, the gRPC gateway's route to
+// cosmwasm.wasm.v1.Query/SmartContractState, as a spec names the api.
+const cosmWasmSmartQueryPath = "/cosmwasm/wasm/v1/contract/{address}/smart/{query_data}"
+
+// cosmWasmSmartQueryRequestPath is cosmWasmSmartQueryPath as a client's path writes it, for a message
+// built without the spec api.
+var cosmWasmSmartQueryRequestPath = regexp.MustCompile(`^/cosmwasm/wasm/v1/contract/[^/]+/smart/.+$`)
+
+// grpcGatewayUnknownCode is codes.Unknown, the code in the gRPC gateway's error body for a status
+// wasmd's errors carry: they register no gRPC code of their own.
+const grpcGatewayUnknownCode = 2
+
+// cosmWasmSmartQueryFailureMessage writes the gateway's 500 for a smart query whose contract run
+// failed as common.ContractQueryFailureMessage, so the registry reads its text as the contract's and
+// never as the node's. The gateway answers codes.Unknown with a 500 and the body
+// {"code": 2, "message": <the status message>, "details": []}; the message is wasmd's error for the
+// failed run (common.CosmWasmQueryFailure). Only that shape on the smart query is read so: any other
+// path, status or body keeps extractErrorMessage's reading, and a 500 the node writes about itself
+// stays its internal error.
+func cosmWasmSmartQueryFailureMessage(path string, data []byte, httpStatusCode int) (string, bool) {
+	if httpStatusCode != http.StatusInternalServerError {
+		return "", false
+	}
+	if path != cosmWasmSmartQueryPath && !cosmWasmSmartQueryRequestPath.MatchString(path) {
+		return "", false
+	}
+	var body struct {
+		Code    *int    `json:"code"`
+		Message *string `json:"message"`
+	}
+	if json.Unmarshal(data, &body) != nil || body.Code == nil || *body.Code != grpcGatewayUnknownCode ||
+		body.Message == nil || !common.CosmWasmQueryFailure(*body.Message) {
+		return "", false
+	}
+	return common.ContractQueryFailureMessage(*body.Message), true
 }
 
 // htmlPagePrefixes are how an HTML page starts, matched without regard to case after any leading
@@ -127,20 +187,26 @@ var htmlPagePrefixes = [][]byte{[]byte("<!doctype html"), []byte("<html"), []byt
 // answers a write with HTML. Only the start of an HTML document counts, not any body that begins
 // with `<`: a binary reply (Aptos BCS) can begin with that byte.
 //
+// The rule is a write's only. A read can be answered with HTML: a chain that stores documents
+// serves them as they were stored (Arweave's transaction data and its gateway paths), so a read's
+// 2xx is read by its chain's own list instead (IsNotTheNodesAnswer).
+//
 // A write goes to every provider at once, and the first success ends the broadcast. Read as a node
 // error, an HTML 200 does not end it: the broadcast keeps waiting for a sibling's answer, such as
-// Horizon's 201 PENDING with the hash. When every provider answers the same, a provider's reply
-// still goes back to the client unchanged.
+// Horizon's 201 PENDING with the hash. When every provider answers the same, no copy served the
+// write, and the client gets the router's OUTCOME_UNKNOWN reply (HTTP 500, Router-Write-Outcome:
+// unknown; MAG-5256).
 //
-// An empty 2xx is not matched, though a gateway can send one too: an empty 2xx is the normal
+// An empty 2xx is not matched here, though a gateway can send one too: an empty 2xx is the normal
 // success of Ethereum Beacon's writes (block publish, attestations) and of Algorand's
-// /v2/transactions/async. Telling the two apart needs the spec to say which write endpoints always
-// answer with a body.
+// /v2/transactions/async. Only the chain's spec can tell the two apart: a chain that declares
+// plain_text reads its writes' 2xx as JSON only, except on the methods the list names
+// (IsNotTheNodesWriteAnswer, MAG-6260).
 //
-// Every other body stays a success, because real chains answer a write with it: plain text
-// (Esplora's txid, Arweave's `OK`), binary (Aptos BCS), and any JSON value, a bare string included
-// (Stacks, Tezos, Cardano). The response headers (Content-Type, Cloudflare's cf-mitigated) are not
-// read: CheckResponseError receives only the body and the status.
+// On any other chain every other body stays a success, because real chains answer a write with it:
+// plain text (Esplora's txid, Arweave's `OK`), binary (Aptos BCS), and any JSON value, a bare string
+// included (Stacks, Tezos, Cardano). The response headers (Content-Type, Cloudflare's cf-mitigated)
+// are not read: CheckResponseError receives only the body and the status.
 func RestWriteReplyIsHTMLPage(data []byte) (isHTML bool, message string) {
 	trimmed := bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(data), []byte("\xef\xbb\xbf")))
 	for _, prefix := range htmlPagePrefixes {
@@ -151,15 +217,82 @@ func RestWriteReplyIsHTMLPage(data []byte) (isHTML bool, message string) {
 	return false, ""
 }
 
-// IsHTMLPageInPlaceOfAWriteReply reports whether a 2xx reply to this request is a write answered
-// with an HTML page (RestWriteReplyIsHTMLPage). The sender marks such a reply a node error, as it
-// does a refused transaction (RefusesTransaction).
-func (jm RestMessage) IsHTMLPageInPlaceOfAWriteReply(data []byte) bool {
-	if !jm.IsWrite {
+// IsNotTheNodesWriteAnswer reports whether a 2xx reply to this write is not the node's answer to
+// it: an HTML page (RestWriteReplyIsHTMLPage, MAG-3971), on any chain; or, on a chain that reads its
+// writes' answers as JSON only (JSONAnswersOnly: the chain declared plain_text and the list does not
+// name this write, rulebook Part V R-D6, MAG-6260), a body that is not valid JSON, an empty or
+// plain-text one included. Any valid JSON value is an answer, a bare string included. A status of 0
+// ("not set") never is, and on the opted-in chain neither is a 204 or a 205, whose body is empty by
+// protocol, as on a read (IsNotTheNodesAnswer).
+//
+// The sender marks such a reply a node error, as it does a refused transaction (RefusesTransaction):
+// the broadcast keeps waiting for a sibling's answer, and when no copy served the write its outcome
+// reads such a copy as one that may have run, so the client gets the router's OUTCOME_UNKNOWN reply.
+func (jm RestMessage) IsNotTheNodesWriteAnswer(data []byte, httpStatusCode int) bool {
+	if !jm.IsWrite || httpStatusCode < 200 || httpStatusCode >= 300 {
 		return false
 	}
-	isHTML, _ := RestWriteReplyIsHTMLPage(data)
-	return isHTML
+	if isHTML, _ := RestWriteReplyIsHTMLPage(data); isHTML {
+		return true
+	}
+	return jm.isNotAJSONAnswer(data, httpStatusCode)
+}
+
+// IsNotTheNodesAnswer reports whether a 2xx reply to this read is not the node's answer at all
+// (rulebook Part V §3.1, R-D6; MAG-5254 item 2): the chain reads its answers as JSON only
+// (JSONAnswersOnly) and the body is not valid JSON, such as a CDN's or WAF's HTML page, plain text
+// or an empty body. Any valid JSON value is an answer, a bare string included. The sender and the
+// results manager read such a reply as a provider fault, and another provider is asked. Only a read's
+// reply is read so (IsRead): a write's is IsNotTheNodesWriteAnswer's. A status of 0 ("not set",
+// a cache entry) never is, and neither is a 204 or a 205, whose body is empty by protocol. A reply to a
+// HEAD has no body either: the parser leaves a HEAD read's JSONAnswersOnly unset.
+//
+// Without JSONAnswersOnly every 2xx body is the answer, an HTML page included: real chains answer
+// reads with plain text, binary or stored HTML (an Esplora block hash, Aptos BCS, a Beacon SSZ state,
+// an Arweave document), and only the chain's own list (plain_text) can tell those reads from the rest.
+func (jm RestMessage) IsNotTheNodesAnswer(data []byte, httpStatusCode int) bool {
+	return jm.IsRead() && jm.isNotAJSONAnswer(data, httpStatusCode)
+}
+
+// isNotAJSONAnswer reports whether a 2xx reply's body is not valid JSON on a request whose chain
+// reads its answers as JSON only (JSONAnswersOnly), a byte order mark ahead of it allowed. A status of
+// 0, any status outside 2xx, and a 204 or a 205, whose body is empty by protocol, never are.
+func (jm RestMessage) isNotAJSONAnswer(data []byte, httpStatusCode int) bool {
+	if !jm.JSONAnswersOnly || httpStatusCode < 200 || httpStatusCode >= 300 ||
+		httpStatusCode == http.StatusNoContent || httpStatusCode == http.StatusResetContent {
+		return false
+	}
+	return !json.Valid(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")))
+}
+
+// IsRead reports whether the request is a read, whose reply is read in the chapter's order
+// (common.RESTReadVerdict, MAG-5254): neither a write nor a broadcast. A broadcast the spec does not
+// list (Broadcast without IsWrite) keeps the rows' reading, as a write does: its reply says what
+// became of a transaction.
+func (jm RestMessage) IsRead() bool {
+	return !jm.IsWrite && !jm.Broadcast
+}
+
+// notTheNodesAnswerMessage is the message of a 2xx that is not the node's answer to a read
+// (IsNotTheNodesAnswer).
+func notTheNodesAnswerMessage(data []byte) string {
+	if isHTML, _ := RestWriteReplyIsHTMLPage(data); isHTML {
+		return "HTML page in place of the node's answer"
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return "empty body in place of the node's answer"
+	}
+	return "a body that is not JSON in place of the node's answer"
+}
+
+// notTheNodesWriteAnswerMessage is the message of a 2xx that is not the node's answer to a write on a
+// chain that reads its writes' answers as JSON only (IsNotTheNodesWriteAnswer). An HTML page keeps
+// RestWriteReplyIsHTMLPage's message.
+func notTheNodesWriteAnswerMessage(data []byte) string {
+	if len(bytes.TrimSpace(data)) == 0 {
+		return "empty body in place of the node's reply to a write"
+	}
+	return "a body that is not JSON in place of the node's reply to a write"
 }
 
 // tronHTTPAPIPrefixes are the paths java-tron's HTTP API serves: the full node's /wallet, the solidity
@@ -375,6 +508,16 @@ func (rm RestMessage) GetParams() interface{} {
 	parsedMethod := urlObj.Path
 	objectSpec := strings.Split(rm.SpecPath, "/")
 	objectPath := strings.Split(parsedMethod, "/")
+	if rm.SegmentsKeepEncodedSlashes {
+		// The segments the spec path was matched on: the path split on its literal slashes, an
+		// encoded slash kept inside its segment, each segment then decoded.
+		objectPath = strings.Split(urlObj.EscapedPath(), "/")
+		for i, segment := range objectPath {
+			if decoded, err := url.PathUnescape(segment); err == nil {
+				objectPath[i] = decoded
+			}
+		}
+	}
 
 	parameters := map[string]interface{}{}
 

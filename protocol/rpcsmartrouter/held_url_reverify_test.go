@@ -277,7 +277,7 @@ func TestDirectGRPCSubscriptionManager_APoolReadsItsURLsGroup(t *testing.T) {
 	protosetURL := &common.NodeUrl{Url: "grpc://127.0.0.1:2", GrpcConfig: common.GrpcConfig{AllowInsecure: true, DescriptorSource: common.GrpcDescriptorSourceFile, DescriptorSetPath: "/etc/other.protoset"}}
 	manager := NewDirectGRPCSubscriptionManager(nil, "GRPCHELD", "grpc", []*common.NodeUrl{reflectionURL, protosetURL}, nil, nil, nil)
 	groups := routersession.NewChainDescriptorGroups()
-	manager.SetChainDescriptors(groups)
+	manager.SetChainDescriptors(groups, nil)
 
 	service, err := desc.WrapService(blockFile(t).Services().ByName("BlockService"))
 	require.NoError(t, err)

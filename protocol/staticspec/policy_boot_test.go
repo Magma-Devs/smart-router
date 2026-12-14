@@ -90,7 +90,7 @@ func TestStaticSpecLoadDropsASectionThatFailsValidation(t *testing.T) {
 			}
 			require.Contains(t, rules, tc.rule)
 			require.True(t, spec.Errors.Refused(), "the parser never sees a section the check refused")
-			require.False(t, spec.Errors.Inherits(), "nor its parents' rows: refused is not \"no section\"")
+			require.False(t, spec.Errors.TakesFromParents(spectypes.ErrorsPartRows), "nor its parents' rows: refused is not \"no section\"")
 			require.NotEmpty(t, spec.ApiCollections, "the chain's apis load as before")
 		})
 	}
@@ -123,7 +123,7 @@ func TestStaticSpecLoadTakesADependantDownWithItsParent(t *testing.T) {
 	require.Equal(t, "POLPARENT", report.Policy.Findings[0].Spec, "the finding names the parent that failed")
 	require.True(t, spec.Errors.Refused(), "one choice per chain: its own valid rows go with its parent's")
 	require.Empty(t, spec.Errors.Rows)
-	require.False(t, spec.Errors.Inherits(), "and the parent's failing rows don't come back through inheritance")
+	require.False(t, spec.Errors.TakesFromParents(spectypes.ErrorsPartRows), "and the parent's failing rows don't come back through inheritance")
 
 	report, spec = loadPolicy(t, "POLOTHER", badParent, child, unrelated)
 	require.Empty(t, report.Policy.Reason)

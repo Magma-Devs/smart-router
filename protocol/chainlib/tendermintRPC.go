@@ -111,9 +111,19 @@ func (apip *TendermintChainParser) ParseMsg(urlPath string, data []byte, connect
 		// percent-encoded (common.JoinURLPath), so the node is asked for the resolved path. The method,
 		// the root check below and the path the message carries are read off that same path, with no
 		// leading "/" as the listener hands a path over: "x/../block" is the block method, "//block"
-		// too, and "./" or "%2e" is the root (MAG-5267).
+		// too, and "./" or "%2e" is the root (MAG-5267). The node is sent the path as the client wrote
+		// it, an encoded slash included (common.JoinURLPath, MAG-5259), and the method is read off the
+		// decoded path. No Tendermint RPC method name holds a "/" or a "%", so a path with an encoded
+		// slash names no listed method either way, and the router and the node never read two. Where
+		// only the listener's literal leading slashes are dropped ("//a%2Fb"), the rest of the path
+		// keeps the client's escapes, as the REST listener drops a client's; a path whose dot segments
+		// or encoded leading slashes were resolved goes decoded.
 		if clean := strings.TrimLeft(common.ResolveDotSegments(urlObj.Path), "/"); clean != urlObj.Path {
-			urlObj.Path, urlObj.RawPath = clean, ""
+			rawPath := strings.TrimLeft(urlObj.EscapedPath(), "/")
+			if unescaped, err := url.PathUnescape(rawPath); err != nil || unescaped != clean {
+				rawPath = ""
+			}
+			urlObj.Path, urlObj.RawPath = clean, rawPath
 			urlPath = urlObj.String()
 		}
 		if strings.Trim(urlObj.Path, "/") == "" { // the root, however many slashes the client sent
@@ -179,6 +189,7 @@ func (apip *TendermintChainParser) ParseMsg(urlPath string, data []byte, connect
 
 	// The cache never writes the request as final when the fold left an element out (MAG-4650).
 	nodeMsg.blocklessElement = walk.blockless
+	nodeMsg.batchElements = walk.elements
 	utils.FormatTrace("[Archive Debug] TendermintRPC ParseMsg calling ExtensionParsing", utils.LogAttr("addon", apiCollection.CollectionData.AddOn), utils.LogAttr("extensionInfo", extensionInfo), utils.LogAttr("urlPath", urlPath))
 	apip.BaseChainParser.ExtensionParsing(apiCollection.CollectionData.AddOn, nodeMsg, extensionInfo)
 	return nodeMsg, nil
@@ -260,10 +271,9 @@ func (apil *TendermintRpcChainListener) Serve(ctx context.Context, cmdFlags comm
 	// Setup HTTP Server
 	// true: this listener registers a GET catch-all that upgrades, so the health
 	// route may hand an upgrade on its own path past the health handler.
-	// true: a DELETE goes on to the routes, which serve none, so fiber refuses it as it refuses a
-	// PUT: 405, with an Allow of the methods this listener does serve (GET and POST), instead of the
-	// shared 204 that told the caller it was done (MAG-4524).
-	app := createAndSetupBaseAppListener(cmdFlags, apil.endpoint.HealthCheckPath, apil.healthReporter, true, true)
+	// A DELETE goes on to the routes, which serve none, so fiber refuses it as it refuses a PUT: 405,
+	// with an Allow of the methods this listener does serve (GET and POST) (MAG-4524).
+	app := createAndSetupBaseAppListener(cmdFlags, apil.endpoint.HealthCheckPath, apil.healthReporter, true)
 
 	// ConnectionType "": ParseMsg looks a Tendermint subscription method up without one.
 	wsUpgradeMiddleware, websocketCallbackWithDappID := apil.websocketRoutes(ctx, app, &apil.chainListenerBase, cmdFlags, "tendermintrpc", "", tendermintRPCFailedRelay)
@@ -389,8 +399,13 @@ func (cp *tendermintRpcChainProxy) SendURI(ctx context.Context, nodeMessage *rpc
 	// appending hashed url
 	grpc.SetTrailer(ctx, metadata.Pairs(RPCProviderNodeAddressHash, cp.conn.GetUrlHash()))
 
-	// construct the url by concatenating the node url with the path variable
-	url := cp.NodeUrl.Url + "/" + nodeMessage.Path
+	// The node url and the URI are joined as the Tendermint RPC relay joins them
+	// (common.NodeUrl.RequestURL on the URI without a bare trailing "?"), so a provider's checks ask the
+	// node for the path and query its relays ask for (MAG-5259).
+	url, err := cp.NodeUrl.RequestURL(strings.TrimSuffix(nodeMessage.Path, "?"))
+	if err != nil {
+		return nil, err
+	}
 
 	// set context with timeout
 	connectCtx, cancel := cp.CapTimeoutForSend(ctx, chainMessage)

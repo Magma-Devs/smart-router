@@ -66,6 +66,16 @@ type UnifiedRelayStateMachine struct {
 	// a not-found (MAG-4448). Both are the select loop's, like the three above.
 	attemptWindow  time.Duration
 	notFoundHedges int
+
+	// decidingAttemptMade records that the request has made its deciding attempt, the one attempt
+	// past its limits the policy allows a read whose failures are all held faults
+	// (DecisionInput.DecidingAttemptOpen). Once it is made, no other attempt is sent, hedges
+	// included. The select loop's, like the fields above.
+	decidingAttemptMade bool
+	// decidingSendPending is set from the deciding attempt's instruction until its dispatch is
+	// confirmed or the sends stop, so a send the policy repeats after a failed dispatch
+	// (SendRetry) is still the deciding attempt: the failed one reached no provider.
+	decidingSendPending bool
 }
 
 // setStopReason records why the state machine is stopping. Last writer wins: a request that
@@ -165,6 +175,19 @@ func NewUnifiedRelayStateMachine(
 		// policy-enabled method is never silently routed to Stateful (Finding A).
 		selection = CrossValidation
 		cvParams = cvOverride
+		// The caller's groups narrow a policy's cross-validation too, unless the operator keeps the
+		// caller's cross-validation headers out of this method.
+		if !forbidCallerCrossValidation {
+			groups, _, err := chainlib.CrossValidationGroups(protocolMessage)
+			if err != nil {
+				return nil, utils.FormatError("invalid cross-validation headers", err, utils.LogAttr("GUID", ctx))
+			}
+			if len(groups) > 0 {
+				narrowed := *cvOverride
+				narrowed.Groups = groups
+				cvParams = &narrowed
+			}
+		}
 		utils.FormatDebug("[StateMachine] CrossValidation mode enabled (policy-resolved)",
 			utils.LogAttr("maxParticipants", cvOverride.MaxParticipants),
 			utils.LogAttr("agreementThreshold", cvOverride.AgreementThreshold),
@@ -223,8 +246,15 @@ func NewUnifiedRelayStateMachine(
 		selection = Stateful
 	} else if crossValidationParams, headersPresent, err := protocolMessage.GetCrossValidationParameters(); headersPresent && err != nil {
 		return nil, utils.FormatError("invalid cross-validation headers", err, utils.LogAttr("GUID", ctx))
+	} else if groups, groupsPresent, err := chainlib.CrossValidationGroups(protocolMessage); groupsPresent && err != nil {
+		return nil, utils.FormatError("invalid cross-validation headers", err, utils.LogAttr("GUID", ctx))
+	} else if groupsPresent && !headersPresent {
+		// Groups on a request that is not cross-validated: refused, so the caller never takes an
+		// answer from any provider for one from the groups it named (MAG-6214).
+		return nil, utils.FormatError("invalid cross-validation headers", chainlib.CrossValidationGroupsWithoutCrossValidationError(), utils.LogAttr("GUID", ctx))
 	} else if headersPresent {
 		selection = CrossValidation
+		crossValidationParams.Groups = groups
 		cvParams = &crossValidationParams
 		utils.FormatDebug("[StateMachine] CrossValidation mode enabled",
 			utils.LogAttr("maxParticipants", crossValidationParams.MaxParticipants),
@@ -338,6 +368,28 @@ func (sm *UnifiedRelayStateMachine) buildDecisionInput(isTickerHedge bool) Decis
 		AttemptsInFlightWithinWindow: sm.attemptsOutWithinWindow(time.Now()),
 		NotFoundHedges:               sm.notFoundHedges,
 	}
+}
+
+// decideAfterResults is the policy's decision after a completed attempt. A stop at the request's
+// limits asks the request's DecidingAttemptGate, if the request has one and has not made its
+// deciding attempt yet, whether it may make it now; if so the policy decides again with the
+// deciding attempt open. The gate is asked at the limits only: it scans the session manager.
+func (sm *UnifiedRelayStateMachine) decideAfterResults() DecisionOutput {
+	input := sm.buildDecisionInput(false)
+	output := sm.policy.Decide(input)
+	if !output.AtLimit || sm.decidingAttemptMade {
+		return output
+	}
+	summary := input.Summary
+	if summary.NodeErrors+summary.SpecialNodeErrors+summary.ProtocolErrors == 0 {
+		return output
+	}
+	gate := decidingAttemptGateOf(sm.ctx)
+	if gate == nil || !gate.Open() {
+		return output
+	}
+	input.DecidingAttemptOpen = true
+	return sm.policy.Decide(input)
 }
 
 // attemptsOutWithinWindow counts the attempts still out that went out less than one attempt window
@@ -560,6 +612,16 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 		startNewBatchTicker := time.NewTicker(relayTimeout)
 		defer startNewBatchTicker.Stop()
 
+		// decidingDeadline fires one attempt window after the deciding attempt is sent: the wait
+		// a normal attempt gets before a hedge goes out. Nil, so never selected, until then.
+		var decidingDeadline <-chan time.Time
+		var decidingTimer *time.Timer
+		defer func() {
+			if decidingTimer != nil {
+				decidingTimer.Stop()
+			}
+		}()
+
 		// Start the relay state machine
 		for {
 			// SmartRouter: Priority check for processing timeout before select
@@ -576,6 +638,7 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 
 				switch result {
 				case SendSuccess:
+					sm.decidingSendPending = false
 					// An attempt actually went out. If the ticker asked for this one, that is a
 					// hedge that fired, and the only point at which counting it is truthful.
 					if sm.hedgePending {
@@ -627,6 +690,7 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 					}
 					// The request is ending; a hedge the ticker asked for will never go out.
 					sm.hedgePending = false
+					sm.decidingSendPending = false
 					go validateReturnCondition(err, retriesAfterAnswers.Load())
 				case SendRetry:
 					if sm.config.EnableTimeoutPriority {
@@ -635,7 +699,7 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 						}
 					}
 					utils.FormatTrace("[StateMachine] batchUpdate - send retry", utils.LogAttr("batch", sm.usedProviders.BatchNumber()), utils.LogAttr("GUID", sm.ctx))
-					relayTaskChannel <- RelayStateSendInstructions{RelayState: sm.getLatestState(), NumOfProviders: 1}
+					relayTaskChannel <- RelayStateSendInstructions{RelayState: sm.getLatestState(), NumOfProviders: 1, DecidingAttempt: sm.decidingSendPending}
 				}
 
 			case success := <-gotResults:
@@ -652,7 +716,7 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 					}
 				}
 
-				output := sm.policy.Decide(sm.buildDecisionInput(false))
+				output := sm.decideAfterResults()
 				// Each retry and its batch are in the relay's relay_end (attempts[].batch,
 				// stop_reason), which is written at every level.
 				utils.FormatDebug("[StateMachine] policy.Decide",
@@ -671,12 +735,21 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 				}
 
 				if output.Action == ActionRetry {
+					if output.Reason == DecisionReasonDecidingAttempt {
+						sm.decidingAttemptMade = true
+						sm.decidingSendPending = true
+						if gate := decidingAttemptGateOf(sm.ctx); gate != nil {
+							gate.Aim()
+						}
+						decidingTimer = time.NewTimer(relayTimeout)
+						decidingDeadline = decidingTimer.C
+					}
 					// A retry after a completed attempt, not a hedge. Clear any hedge the ticker asked
 					// for and never got out, so this dispatch is not counted as that hedge firing.
 					sm.hedgePending = false
 					retriesAfterAnswers.Add(1)
 					sm.stateTransition(sm.getLatestState())
-					relayTaskChannel <- RelayStateSendInstructions{RelayState: sm.getLatestState(), NumOfProviders: 1}
+					relayTaskChannel <- RelayStateSendInstructions{RelayState: sm.getLatestState(), NumOfProviders: 1, DecidingAttempt: output.Reason == DecisionReasonDecidingAttempt}
 				} else {
 					// Held back, not filed, while relays are still in flight — the same reason the
 					// line below does not return immediately. One of them may still answer, and if
@@ -713,6 +786,12 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 					return
 				}
 
+				// After the deciding attempt nothing more is sent: it is the request's one attempt
+				// past its limits, and a hedge beside it would be another. The request waits for it.
+				if sm.decidingAttemptMade {
+					continue
+				}
+
 				input := sm.buildDecisionInput(true)
 				output := sm.policy.Decide(input)
 				if output.Action == ActionRetry {
@@ -728,6 +807,19 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 					// hedge is not the same as sending one.
 					sm.hedgePending = true
 				}
+
+			case <-decidingDeadline:
+				// The deciding attempt has not answered within its attempt window. The client gets
+				// what the read's own attempts returned, now, and no hedge goes out in its place. The
+				// deciding attempt itself runs on, detached from the read, to its own budget: its
+				// answer, or its failure, still settles the faults held for the read.
+				utils.FormatDebug("[StateMachine] the deciding attempt did not answer within its attempt window; the read answers its client",
+					utils.LogAttr("GUID", sm.ctx),
+					utils.LogAttr("attemptWindow", relayTimeout),
+				)
+				sm.setStopReason(StopReasonDecidingAttemptUnanswered)
+				relayTaskChannel <- RelayStateSendInstructions{Done: true, StopReason: StopReasonDecidingAttemptUnanswered}
+				return
 
 			case returnErr := <-returnCondition:
 				utils.FormatTrace("[StateMachine] returnErr := <-returnCondition", utils.LogAttr("batch", sm.usedProviders.BatchNumber()), utils.LogAttr("GUID", sm.ctx))

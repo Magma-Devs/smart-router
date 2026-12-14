@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -174,7 +173,7 @@ func TestUpdateEpoch_PreservesGroupLabel(t *testing.T) {
 	require.Equal(t, "external", freshBackup.GroupLabel, "backup GroupLabel must survive epoch refresh")
 }
 
-func TestUpdateEpoch_ResetsDisabledEndpoints(t *testing.T) {
+func TestUpdateEpoch_PreservesDisabledEndpoints(t *testing.T) {
 	rand.InitRandomSeed()
 
 	rpsr := &RPCSmartRouter{
@@ -232,16 +231,15 @@ func TestUpdateEpoch_ResetsDisabledEndpoints(t *testing.T) {
 
 	// Direct field reads below are safe without mu: updateEpoch is synchronous and
 	// has fully returned, so no other goroutine holds or can acquire the endpoint lock.
-	require.True(t, disabledEndpoint.Enabled, "provider endpoint should be re-enabled after epoch transition")
-	require.Equal(t, uint64(0), disabledEndpoint.ConnectionRefusals, "provider endpoint refusals should be reset")
+	require.False(t, disabledEndpoint.Enabled, "epoch rotation alone cannot prove provider recovery")
+	require.Equal(t, uint64(routersession.MaxConsecutiveConnectionAttempts), disabledEndpoint.ConnectionRefusals)
 
-	require.True(t, disabledBackupEndpoint.Enabled, "backup endpoint should be re-enabled after epoch transition")
-	require.Equal(t, uint64(0), disabledBackupEndpoint.ConnectionRefusals, "backup endpoint refusals should be reset")
+	require.False(t, disabledBackupEndpoint.Enabled, "epoch rotation alone cannot prove backup recovery")
+	require.Equal(t, uint64(routersession.MaxConsecutiveConnectionAttempts), disabledBackupEndpoint.ConnectionRefusals)
 }
 
 // TestUpdateEpoch_NilListenEndpointDoesNotPanic: a server registered with a nil listenEndpoint
-// (a *routersession.RPCEndpoint pointer) must not panic the epoch transition, which would leave
-// every endpoint.ResetHealth() in that chain undone.
+// (a *routersession.RPCEndpoint pointer) must not panic session rotation or change endpoint health.
 func TestUpdateEpoch_NilListenEndpointDoesNotPanic(t *testing.T) {
 	rand.InitRandomSeed()
 
@@ -284,7 +282,7 @@ func TestUpdateEpoch_NilListenEndpointDoesNotPanic(t *testing.T) {
 	require.NotPanics(t, func() { rpsr.updateEpoch(context.Background(), uint64(2)) },
 		"updateEpoch must tolerate a server with nil listenEndpoint")
 
-	require.True(t, disabledEndpoint.Enabled, "endpoint.ResetHealth() must still fire when listenEndpoint is nil")
+	require.False(t, disabledEndpoint.Enabled, "session rotation keeps the disabled endpoint state")
 }
 
 // ============================================================================= */
@@ -829,7 +827,7 @@ func TestUpdateEpoch_ReverifyDemotesFailingStatic(t *testing.T) {
 		},
 	}
 
-	rpsr.updateEpoch(context.Background(), uint64(2))
+	rpsr.verifyAndUpdateEpochForTest(context.Background(), uint64(2))
 
 	require.Empty(t, rpsr.providerSessions[chainKey],
 		"failed-validation provider must be dropped from rpsr.providerSessions after updateEpoch — applyReverification returned the demote, updateEpoch is responsible for storing it")
@@ -867,7 +865,7 @@ func TestUpdateEpoch_ReverifyPromotesRecoveredStatic(t *testing.T) {
 		},
 	}
 
-	rpsr.updateEpoch(context.Background(), newEpoch)
+	rpsr.verifyAndUpdateEpochForTest(context.Background(), newEpoch)
 
 	require.Len(t, rpsr.providerSessions[chainKey], 1,
 		"recovered provider must be promoted into rpsr.providerSessions after updateEpoch")
@@ -920,7 +918,7 @@ func TestUpdateEpoch_ReverifyMixedDemoteAndPromote(t *testing.T) {
 		},
 	}
 
-	rpsr.updateEpoch(context.Background(), newEpoch)
+	rpsr.verifyAndUpdateEpochForTest(context.Background(), newEpoch)
 
 	gotNames := map[string]*routersession.ConsumerSessionsWithProvider{}
 	for _, s := range rpsr.providerSessions[chainKey] {
@@ -959,7 +957,7 @@ func TestUpdateEpoch_ReverifyEmptyBackupTierDeletes(t *testing.T) {
 		},
 	}
 
-	rpsr.updateEpoch(context.Background(), uint64(2))
+	rpsr.verifyAndUpdateEpochForTest(context.Background(), uint64(2))
 
 	_, present := rpsr.backupProviderSessions[chainKey]
 	require.False(t, present,
@@ -1001,7 +999,7 @@ func TestUpdateEpoch_ReverifyBackupPartialDemote(t *testing.T) {
 		},
 	}
 
-	rpsr.updateEpoch(context.Background(), newEpoch)
+	rpsr.verifyAndUpdateEpochForTest(context.Background(), newEpoch)
 
 	stored, present := rpsr.backupProviderSessions[chainKey]
 	require.True(t, present, "partial-demote must take the assign branch, not delete")
@@ -1037,7 +1035,7 @@ func TestUpdateEpoch_ReverifyPromotesRecoveredBackup(t *testing.T) {
 		},
 	}
 
-	rpsr.updateEpoch(context.Background(), newEpoch)
+	rpsr.verifyAndUpdateEpochForTest(context.Background(), newEpoch)
 
 	stored, present := rpsr.backupProviderSessions[chainKey]
 	require.True(t, present, "recovered backup must take the assign branch, not delete")
@@ -1095,7 +1093,7 @@ func TestUpdateEpoch_ReverifyCrossEpochDemoteThenPromote(t *testing.T) {
 	}
 
 	// Epoch 1: A is configured and validates clean → promote into pairing.
-	rpsr.updateEpoch(context.Background(), uint64(1))
+	rpsr.verifyAndUpdateEpochForTest(context.Background(), uint64(1))
 	require.Equal(t, 1, sm.GetNumberOfValidProviders(), "epoch 1: A must be in pairing after first promote")
 	require.True(t, sm.IsStaticProvider(providerName), "epoch 1: A must be in csm.pairing")
 	require.Len(t, rpsr.providerSessions[chainKey], 1, "epoch 1: rpsr cache must hold A")
@@ -1107,7 +1105,7 @@ func TestUpdateEpoch_ReverifyCrossEpochDemoteThenPromote(t *testing.T) {
 
 	// Epoch 2: validate flips to failing → A demoted out of pairing.
 	shouldFail = true
-	rpsr.updateEpoch(context.Background(), uint64(2))
+	rpsr.verifyAndUpdateEpochForTest(context.Background(), uint64(2))
 	require.Equal(t, 0, sm.GetNumberOfValidProviders(), "epoch 2: A demoted, validAddresses must be empty")
 	require.Empty(t, rpsr.providerSessions[chainKey], "epoch 2: rpsr cache must reflect the demote")
 
@@ -1117,7 +1115,7 @@ func TestUpdateEpoch_ReverifyCrossEpochDemoteThenPromote(t *testing.T) {
 	// have entered currentlyBlockedProviderAddresses), and the new fresh session
 	// must carry PairingEpoch == 3.
 	shouldFail = false
-	rpsr.updateEpoch(context.Background(), uint64(3))
+	rpsr.verifyAndUpdateEpochForTest(context.Background(), uint64(3))
 	require.Equal(t, 1, sm.GetNumberOfValidProviders(), "epoch 3: A re-promoted, validAddresses must hold one entry")
 	require.True(t, sm.IsStaticProvider(providerName), "epoch 3: re-promoted A must be in csm.pairing")
 	require.Len(t, rpsr.providerSessions[chainKey], 1, "epoch 3: rpsr cache must hold the re-promoted A")
@@ -1131,62 +1129,22 @@ func TestUpdateEpoch_ReverifyCrossEpochDemoteThenPromote(t *testing.T) {
 		"epoch 3: re-promoted session must carry PairingEpoch=3")
 }
 
-// TestEpochTimer_FirstTickIsSwallowed verifies the H2 defense-in-depth gate
-// added in PR #54 (MAG-1926) at rpcsmartrouter.go:312-318. The EpochTimer.Start
-// callback now fires a synchronous boot tick (see protocol/common/epoch_timer.go
-// notifyCallbacks). Before the fix, that boot tick invoked updateEpoch at the
-// exact moment the connector pool was still warming up — amplifying the H1
-// race in addClientsAsynchronouslyGrpc. The fix wraps updateEpoch in an
-// atomic.Bool one-shot gate that swallows the first invocation and lets every
-// subsequent epoch tick through.
-//
-// This test replicates the exact closure pattern shipped at rpcsmartrouter.go
-// :313-318 (atomic.Bool + CompareAndSwap(false, true) + early return) and
-// asserts a spy stand-in for updateEpoch sees zero calls after the first
-// invocation and exactly one call after the second.
-func TestEpochTimer_FirstTickIsSwallowed(t *testing.T) {
-	rpsr := createTestRPCSmartRouter()
-
-	var spyCount atomic.Int64
-	var capturedEpoch atomic.Uint64
-	// Stand-in for rpsr.updateEpoch(ctx, epoch). We can't call the real
-	// updateEpoch here without spinning up endpoints/session managers, so we
-	// observe via a counter the same way the production closure would invoke it.
-	updateEpochSpy := func(epoch uint64) {
-		spyCount.Add(1)
-		capturedEpoch.Store(epoch)
-	}
-
-	// Mirror of the closure registered inside RPCSmartRouter.Start at
-	// protocol/rpcsmartrouter/rpcsmartrouter.go:312-318. The atomic.Bool gate
-	// is local to the closure on purpose so each Start() call gets a fresh
-	// one-shot.
-	var firstTick atomic.Bool
-	cb := func(epoch uint64) {
-		if firstTick.CompareAndSwap(false, true) {
-			return
-		}
-		updateEpochSpy(epoch)
-	}
-	rpsr.epochTimer.RegisterCallback(cb)
-
-	// First invocation = the synchronous boot tick from EpochTimer.Start.
-	// Gate must swallow it.
-	cb(uint64(42))
-	require.Equal(t, int64(0), spyCount.Load(),
-		"first epoch tick must be swallowed by firstTick gate; pre-fix the boot tick called updateEpoch during connector pool warm-up")
-
-	// Second invocation = a normal timer-driven tick. Gate is consumed; this
-	// must call updateEpoch with the supplied epoch.
-	cb(uint64(43))
-	require.Equal(t, int64(1), spyCount.Load(),
-		"second epoch tick must invoke updateEpoch exactly once")
-	require.Equal(t, uint64(43), capturedEpoch.Load(),
-		"updateEpoch must receive the second tick's epoch value, not the boot epoch")
-
-	// Third invocation = another normal tick. Gate stays open.
-	cb(uint64(44))
-	require.Equal(t, int64(2), spyCount.Load(),
-		"subsequent epoch ticks must continue invoking updateEpoch (gate is one-shot, not permanent)")
-	require.Equal(t, uint64(44), capturedEpoch.Load())
+// Initial, duplicate and late callbacks leave serving sessions intact.
+func TestEpochRotationOnlyAdvancesTheInstalledPairing(t *testing.T) {
+	rig := newReverifyTestRig(t, "CALLBACK_ORDER", "127.0.0.1:3497")
+	r := rig.rpsr
+	boot := makeReverifySession("primary", 42)
+	sessions := map[uint64]*routersession.ConsumerSessionsWithProvider{0: boot}
+	r.providerSessions[rig.chainKey] = sessions
+	sm := r.sessionManagers[rig.chainKey]
+	require.NoError(t, sm.UpdateAllProviders(42, sessions, nil))
+	r.updateEpoch(t.Context(), 42)
+	require.Same(t, boot, r.providerSessions[rig.chainKey][0])
+	r.updateEpoch(t.Context(), 43)
+	fresh := r.providerSessions[rig.chainKey][0]
+	require.NotSame(t, boot, fresh)
+	r.updateEpoch(t.Context(), 42)
+	require.Same(t, fresh, r.providerSessions[rig.chainKey][0])
+	require.Equal(t, uint64(43), fresh.GetPairingEpoch())
+	require.Equal(t, uint64(43), sm.PairingEpoch())
 }

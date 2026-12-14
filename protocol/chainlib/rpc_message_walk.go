@@ -6,6 +6,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
+	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/parser"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
@@ -19,6 +20,9 @@ type rpcMessageWalk struct {
 	latest, earliest int64
 	hashes           []string
 	usedDefault      bool
+	// elements are a batch's requests as the walk read them, in the batch's order; nil for a single
+	// request (BatchElements).
+	elements []BatchElement
 }
 
 // walkRPCMessages folds method costs, categories, headers and requested blocks for both
@@ -30,6 +34,10 @@ func (apip *BaseChainParser) walkRPCMessages(msgs []rpcInterfaceMessages.Jsonrpc
 	var blockFold requestedBlockFold
 	blockHashes := []string{}
 	parsedDefault := true
+	var elements []BatchElement
+	if isBatch {
+		elements = make([]BatchElement, 0, len(msgs))
+	}
 	for idx, msg := range msgs {
 		parsedInput := parser.NewParsedInput()
 		apiCont, err := apip.getSupportedApi(ApiKey{Name: msg.Method, ConnectionType: connectionType, InternalPath: internalPath})
@@ -40,6 +48,14 @@ func (apip *BaseChainParser) walkRPCMessages(msgs []rpcInterfaceMessages.Jsonrpc
 		apiCollectionForMessage, err := apip.getApiCollection(connectionType, apiCont.collectionKey.InternalPath, apiCont.collectionKey.Addon)
 		if err != nil {
 			return nil, fmt.Errorf("could not find the interface %s in the service %s, %w", connectionType, apiCont.api.Name, err)
+		}
+
+		if isBatch {
+			elements = append(elements, BatchElement{
+				Write: apiCont.api.GetCategory().Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS,
+				AddOn: apiCollectionForMessage.CollectionData.AddOn,
+				ID:    msg.ID,
+			})
 		}
 
 		metadata, overwriteReqBlock, _ := apip.HandleHeaders(metadata, apiCollectionForMessage, spectypes.Header_pass_send)
@@ -150,6 +166,7 @@ func (apip *BaseChainParser) walkRPCMessages(msgs []rpcInterfaceMessages.Jsonrpc
 	return &rpcMessageWalk{
 		api: api, collection: apiCollection, latest: latestRequestedBlock,
 		earliest: earliestRequestedBlock, hashes: blockHashes, usedDefault: parsedDefault, blockless: blockFold.skippedBlocklessElement(),
+		elements: elements,
 	}, nil
 }
 

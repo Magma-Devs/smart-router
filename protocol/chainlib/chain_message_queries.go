@@ -1,6 +1,8 @@
 package chainlib
 
 import (
+	"encoding/json"
+
 	types "github.com/magma-Devs/smart-router/types/spec"
 )
 
@@ -18,6 +20,30 @@ func GetComputeUnits(chainMessage ChainMessageForSend) uint64 {
 
 func GetStateful(chainMessage ChainMessageForSend) uint32 {
 	return chainMessage.GetApi().Category.Stateful
+}
+
+// BatchElement is one request of a JSON-RPC or Tendermint RPC batch as the parser read it: whether
+// the spec makes it a write, the add-on its method's collection needs ("" for none), and its id as
+// the client wrote it, nil for a request with none (a notification, a null member).
+type BatchElement struct {
+	Write bool
+	AddOn string
+	ID    json.RawMessage
+}
+
+// BatchElements is a JSON-RPC or Tendermint RPC batch's requests as the parser read them when it
+// parsed the batch, in the batch's order, a null member included, so a reader of one of them needs no
+// parse of its own. ok is false for a request that is no batch, and for a message the parser did not
+// build.
+func BatchElements(chainMessage ChainMessageForSend) (elements []BatchElement, ok bool) {
+	if protocolMessage, isProtocolMessage := chainMessage.(*BaseProtocolMessage); isProtocolMessage {
+		chainMessage = protocolMessage.ChainMessage
+	}
+	container, isContainer := chainMessage.(*baseChainMessageContainer)
+	if !isContainer || len(container.batchElements) == 0 {
+		return nil, false
+	}
+	return container.batchElements, true
 }
 
 // IsGrpcSubscription reports whether this message targets a gRPC server-streaming
@@ -50,19 +76,28 @@ func IsGrpcSubscription(chainMessage ChainMessageForSend) bool {
 }
 
 // signedBytesRedactor is a request whose interface knows the encoding its signed bytes take
-// (rpcInterfaceMessages.GraphQLMessage, MAG-5122).
+// (rpcInterfaceMessages.GraphQLMessage, MAG-5122; a REST write's RestMessage, MAG-5256).
 type signedBytesRedactor interface {
 	RedactSignedBytes(text string) string
 }
 
+// signedBytesCarrier is a signedBytesRedactor that knows whether this request carries signed bytes at
+// all: a REST message does only when it is a write.
+type signedBytesCarrier interface {
+	CarriesSignedBytes() bool
+}
+
 // SignedBytesRedactor is what takes the signed bytes out of a request or reply that a log line of
 // chainMessage carries, when the message's interface knows their encoding; nil for every other
-// interface, whose text is logged as is.
+// interface, and for a request that carries none (a REST read), whose text is logged as is.
 func SignedBytesRedactor(chainMessage ChainMessageForSend) func(text string) string {
 	if chainMessage == nil {
 		return nil
 	}
 	if redactor, ok := chainMessage.GetRPCMessage().(signedBytesRedactor); ok {
+		if carrier, ok := redactor.(signedBytesCarrier); ok && !carrier.CarriesSignedBytes() {
+			return nil
+		}
 		return redactor.RedactSignedBytes
 	}
 	return nil

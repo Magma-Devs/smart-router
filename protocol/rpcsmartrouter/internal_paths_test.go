@@ -39,6 +39,27 @@ func TestExpandInternalPaths(t *testing.T) {
 		}, got)
 	})
 
+	t.Run("a shared root's query stays on the url and a trailing slash is one slash (MAG-5259)", func(t *testing.T) {
+		// The path goes under the url's own path, as the chain router's per-path proxies build it
+		// (common.NodeURLWithInternalPath). Appended as text it went inside the query
+		// (".../KEY?network=mainnet/v3") or after the trailing slash (".../KEY//rpc/v0_8").
+		got := expandInternalPaths(
+			[]common.NodeUrl{
+				{Url: "https://ton.example/gw/KEY?network=mainnet"},
+				{Url: "https://strk.example/gw/KEY/"},
+			},
+			[]string{"", "/v3", "/rpc/v0_8"},
+			false,
+			httpOnlyCollections,
+		)
+		require.Equal(t, []common.NodeUrl{
+			{Url: "https://ton.example/gw/KEY/rpc/v0_8?network=mainnet", InternalPath: "/rpc/v0_8"},
+			{Url: "https://ton.example/gw/KEY/v3?network=mainnet", InternalPath: "/v3"},
+			{Url: "https://strk.example/gw/KEY/rpc/v0_8", InternalPath: "/rpc/v0_8"},
+			{Url: "https://strk.example/gw/KEY/v3", InternalPath: "/v3"},
+		}, got)
+	})
+
 	t.Run("a pinned url is taken as it stands", func(t *testing.T) {
 		// tatum serves TON v2 at the host root and v3 under /api/v3, each
 		// pinned. Appending the path again would ask for /v2/v2/…
@@ -133,6 +154,60 @@ func TestExpandInternalPaths(t *testing.T) {
 			{Url: "https://vendor.example/rpc/v0_8"},
 			{Url: "https://vendor.example/rpc/v0_8", InternalPath: "/rpc/v0_8"},
 			{Url: "https://vendor.example/rpc/v0_8/rpc/v0_9", InternalPath: "/rpc/v0_9"},
+		}, got)
+	})
+
+	t.Run("a url whose path ends in the path before its query or trailing slash is that path's endpoint (MAG-5259)", func(t *testing.T) {
+		// The url's path is what ends in the internal path, as the request line carries it: a key in
+		// the url's query, or a trailing slash, does not make it a parent. Read as text, the url was
+		// taken for a parent and the path asked for twice: ".../api/v2/v2?api_key=KEY", which no
+		// vendor serves. On TON, which serves no root collection, the url as configured was then
+		// dropped, so every v2 relay went to the doubled url.
+		got := expandInternalPaths(
+			[]common.NodeUrl{{Url: "https://ton.example/api/v2?api_key=KEY"}},
+			[]string{"/v2", "/v3"},
+			false,
+			httpOnlyCollections,
+		)
+		require.Equal(t, []common.NodeUrl{
+			{Url: "https://ton.example/api/v2?api_key=KEY", InternalPath: "/v2"},
+			{Url: "https://ton.example/api/v2/v3?api_key=KEY", InternalPath: "/v3"},
+		}, got)
+
+		got = expandInternalPaths(
+			[]common.NodeUrl{
+				{Url: "https://strk.example/rpc/v0_8/"},
+				{Url: "https://strk.example/rpc/v0_9/?apikey=KEY"},
+				{Url: "wss://strk.example/ws/rpc/v0_8?apikey=KEY"},
+			},
+			[]string{"", "/rpc/v0_8", "/rpc/v0_9", "/ws/rpc/v0_8"},
+			true,
+			func(internalPath string, _ []string) bool { return strings.HasPrefix(internalPath, "/ws/") },
+		)
+		require.Equal(t, []common.NodeUrl{
+			{Url: "https://strk.example/rpc/v0_8/"},
+			{Url: "https://strk.example/rpc/v0_8/", InternalPath: "/rpc/v0_8"},
+			{Url: "https://strk.example/rpc/v0_8/rpc/v0_9", InternalPath: "/rpc/v0_9"},
+			{Url: "https://strk.example/rpc/v0_9/?apikey=KEY"},
+			{Url: "https://strk.example/rpc/v0_9/rpc/v0_8?apikey=KEY", InternalPath: "/rpc/v0_8"},
+			{Url: "https://strk.example/rpc/v0_9/?apikey=KEY", InternalPath: "/rpc/v0_9"},
+			{Url: "wss://strk.example/ws/rpc/v0_8?apikey=KEY"},
+			{Url: "wss://strk.example/ws/rpc/v0_8?apikey=KEY", InternalPath: "/ws/rpc/v0_8"},
+		}, got)
+	})
+
+	t.Run("a query that only spells the path does not make the url that path's endpoint (MAG-5259)", func(t *testing.T) {
+		// Read as text, "...?next=/v2" ended in "/v2", so the url was taken as the v2 endpoint as it
+		// stands and v2 relays went to its own path, which is not /v2.
+		got := expandInternalPaths(
+			[]common.NodeUrl{{Url: "https://ton.example/api?next=/v2"}},
+			[]string{"/v2", "/v3"},
+			false,
+			httpOnlyCollections,
+		)
+		require.Equal(t, []common.NodeUrl{
+			{Url: "https://ton.example/api/v2?next=/v2", InternalPath: "/v2"},
+			{Url: "https://ton.example/api/v3?next=/v2", InternalPath: "/v3"},
 		}, got)
 	})
 

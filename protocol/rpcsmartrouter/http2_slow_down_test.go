@@ -266,10 +266,16 @@ func TestWrite_HTTP2SlowDownOnEveryCopy_MAG5487(t *testing.T) {
 				} else {
 					require.Error(t, err)
 					require.False(t, errors.As(err, &unclear), "no copy reached the server, so the outcome is known: %v", err)
-					if tc.apiInterface == spectypes.APIInterfaceJsonRPC {
+					if writeOutcomeStatedOn(tc.apiInterface) {
 						require.NotNil(t, result)
 						outcome, _ := replyHeader(result.GetReply().GetMetadata(), common.WRITE_OUTCOME_HEADER_NAME)
 						require.Equal(t, writeOutcomeNotSent, outcome, "the server received no copy, so the write was not sent")
+					}
+					if tc.apiInterface == spectypes.APIInterfaceRest {
+						// The router's REST reply that the write was not sent (MAG-5256): every copy failed
+						// before the server took a byte of it.
+						require.Equal(t, http.StatusBadGateway, result.GetClientFacing().UpstreamStatus)
+						require.Contains(t, string(result.GetClientFacing().UpstreamBody), `"router_error":"`+chainlib.RouterReplyNoProviderAnswer.Name+`"`)
 					}
 				}
 				time.Sleep(100 * time.Millisecond)

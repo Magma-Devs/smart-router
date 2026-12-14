@@ -540,6 +540,31 @@ func (a ProviderAdmission) Retries() []CheckID {
 	return ids
 }
 
+// FailedAs is the name a failure of id was charged to in this pass, when it is not id's
+// own (MAG-5729): a check that measures from the node's head fails as latest-block when
+// the head read failed, and that is the check the gauge and the logs name when this
+// failure is the one they publish, while its retry re-runs the check by its own name
+// (Retries). It describes the check, not the url: a url refused first under an earlier
+// check is published under that one. Empty when the check did not fail, failed under its
+// own name, or its verdict was inconclusive (a rate limit, or the deadline), which is
+// never published as a failure, at every url.
+func (a ProviderAdmission) FailedAs(id CheckID) string {
+	if id.WholePass() || id.Name == CheckConnect {
+		return ""
+	}
+	for _, outcome := range a.pass {
+		for _, check := range outcome.checks {
+			if check.err == nil || inconclusive(check.err) || checkIDOf(check.verification) != id {
+				continue
+			}
+			if name := FailedCheck(check.err); name != "" && name != id.Name {
+				return name
+			}
+		}
+	}
+	return ""
+}
+
 // warningKey is one Warning-severity check of one service of one node url.
 type warningKey struct {
 	admissionKey
@@ -971,7 +996,7 @@ func (a ProviderAdmission) refusals() ProviderAdmission {
 // failure, re-entered from the other side.
 func (a ProviderAdmission) AdmittedServices(url common.NodeUrl) (services []string, keep bool) {
 	// The common case by far — every healthy provider, on every session rebuild
-	// (boot, each failed-provider retry, each epoch tick). Returning the input
+	// (boot, each failed-provider retry, each full pass). Returning the input
 	// avoids an allocation per url per rebuild; the test pins slice identity
 	// rather than equality, since a deep compare would not notice its loss.
 	if len(a.refused) == 0 || len(url.Addons) == 0 {
@@ -1452,11 +1477,15 @@ func admit(outcomes []nodeUrlOutcome, logRefusals bool) (ProviderAdmission, erro
 				)
 			}
 		}
+		// A refused url is said to fail its checks here, not to be refused: whether the
+		// refusal takes effect is the router's to decide. It keeps a url that served under
+		// a grace for its first failed pass, and writes "refusing node url" once the
+		// refusal does take effect (MAG-5731).
 		switch {
 		case failed != nil:
 			admission.refuseURL(index, failed)
 			if logRefusals {
-				utils.FormatWarning("refusing node url", outcome.nodeError(failed), utils.LogAttr("endpoint", outcome.logName()))
+				utils.FormatWarning("node url failed its checks", outcome.nodeError(failed), utils.LogAttr("endpoint", outcome.logName()))
 			}
 		case throttled != nil:
 			admission.throttleURL(index, outcome.url, throttled)
@@ -1468,7 +1497,7 @@ func admit(outcomes []nodeUrlOutcome, logRefusals bool) (ProviderAdmission, erro
 			// that does (URLRefusalRan).
 			admission.refuseURL(index, cutOff)
 			if logRefusals {
-				utils.FormatWarning("refusing node url", outcome.nodeError(cutOff), utils.LogAttr("endpoint", outcome.logName()))
+				utils.FormatWarning("node url's checks did not finish before the deadline", outcome.nodeError(cutOff), utils.LogAttr("endpoint", outcome.logName()))
 			}
 		}
 		if len(held) > 0 && !admission.URLRefused(index) {

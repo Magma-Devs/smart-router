@@ -66,7 +66,9 @@ func (p *Policy) Decide(input relaycore.DecisionInput) relaycore.DecisionOutput 
 	// (MAG-2771). That holds for a method the spec lists, not for one it does not: the parser
 	// forwards an unlisted method (a typo, a scanner, another chain's method) only because the spec
 	// cannot rule it out, and every provider is expected to refuse it. Retrying there costs a call
-	// per provider and serves nobody, so the first refusal is the answer.
+	// per provider and serves nobody, so the first refusal is the answer. On a REST read only a 404,
+	// 405 or 501 is such a refusal; any other reply, a 401, 402 or 403 included, asks another provider
+	// (MAG-5254, ResultsSummary.HasNodeCapabilityRefusal).
 	if input.IsDefaultApi && input.Summary.HasNodeCapabilityRefusal {
 		return relaycore.DecisionOutput{Action: relaycore.ActionStop, Reason: "UnlistedMethodRefused"}
 	}
@@ -93,8 +95,18 @@ func (p *Policy) Decide(input relaycore.DecisionInput) relaycore.DecisionOutput 
 	}
 
 	// 3. LIMIT CHECKS
+	//
+	// A read whose failures are all faults held until another provider answers the same request
+	// (DecisionInput.DecidingAttemptOpen) makes one attempt past these limits, its deciding attempt,
+	// when a provider not yet asked could take it. Without it, a read every attempt of which met
+	// such a fault ended unanswered before the next provider or tier was asked, so nothing was ever
+	// counted against those providers and the read never reached one that serves it. The deciding
+	// attempt's answer counts the held faults; if it fails alike, nothing is counted.
 	if input.AttemptNumber >= p.config.MaxRetries {
-		return relaycore.DecisionOutput{Action: relaycore.ActionStop, Reason: "MaxRetriesReached"}
+		if p.decidingAttempt(input) {
+			return relaycore.DecisionOutput{Action: relaycore.ActionRetry, Reason: relaycore.DecisionReasonDecidingAttempt}
+		}
+		return relaycore.DecisionOutput{Action: relaycore.ActionStop, Reason: "MaxRetriesReached", AtLimit: true}
 	}
 	if input.IsBatch && p.config.DisableBatchRetry && !rateLimitRetrySafe {
 		return relaycore.DecisionOutput{Action: relaycore.ActionStop, Reason: "BatchDisabled"}
@@ -119,7 +131,10 @@ func (p *Policy) Decide(input relaycore.DecisionInput) relaycore.DecisionOutput 
 		// 5. ERROR TOLERANCE
 		totalErrors := input.Summary.NodeErrors + input.Summary.SpecialNodeErrors + input.Summary.ProtocolErrors
 		if totalErrors > p.config.RelayRetryLimit {
-			return relaycore.DecisionOutput{Action: relaycore.ActionStop, Reason: "ErrorToleranceExceeded"}
+			if p.decidingAttempt(input) {
+				return relaycore.DecisionOutput{Action: relaycore.ActionRetry, Reason: relaycore.DecisionReasonDecidingAttempt}
+			}
+			return relaycore.DecisionOutput{Action: relaycore.ActionStop, Reason: "ErrorToleranceExceeded", AtLimit: true}
 		}
 	}
 
@@ -156,6 +171,20 @@ func (p *Policy) Decide(input relaycore.DecisionInput) relaycore.DecisionOutput 
 	// So a misclassified block height is now fixed where it is made — in the spec's rule.block
 	// threshold for that chain — and not compensated for once per request by spending a retry.
 	return relaycore.DecisionOutput{Action: relaycore.ActionRetry, Reason: "Default"}
+}
+
+// decidingAttempt reports whether a request stopped at its limits makes its deciding attempt
+// instead: the state machine opened it (DecisionInput.DecidingAttemptOpen), the decision follows a
+// completed attempt rather than a hedge, no other attempt of the request is still out, and the
+// request is not a batch with batch retries off. Cross-validation, pinned requests and writes stop
+// before the limits are read.
+//
+// A stop with an attempt still out does not end the request: it waits for that attempt, which may
+// still answer, and decides again when it comes back. A deciding attempt made beside it would end
+// the request one attempt window later and cut that attempt off.
+func (p *Policy) decidingAttempt(input relaycore.DecisionInput) bool {
+	return input.DecidingAttemptOpen && !input.IsTickerHedge && input.AttemptsInFlight == 0 &&
+		!(input.IsBatch && p.config.DisableBatchRetry)
 }
 
 // OnSendRelayResult handles pre-relay send decisions. Called from the state machine's
