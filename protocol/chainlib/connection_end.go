@@ -36,6 +36,9 @@ const (
 	connectionCloseClientTooSlow = "client_too_slow"
 	// The router lost a subscription and could not restore it; it closed the connection with 1013.
 	connectionCloseSubscriptionLost = "subscription_lost"
+	// The router ended a subscription whose url left rotation and stayed out; it closed the
+	// connection with 1013 (MAG-5868).
+	connectionCloseSubscriptionLeftRotation = "subscription_left_rotation"
 	// A frame could not be written to the client within the write deadline, or at all.
 	connectionCloseWriteFailed = "write_failed"
 	// The read failed for any other reason: a frame over the size limit, a protocol violation.
@@ -77,10 +80,14 @@ func (s *connectionEndState) closedByRouter(reason string, code int) {
 // subscriptionEndClose is the close_reason of a subscription's end the client hears by its socket
 // closing (subscriptionEndClosesSocket).
 func subscriptionEndClose(endErr error) string {
-	if errors.Is(endErr, ErrSubscriptionClientTooSlow) {
+	switch {
+	case errors.Is(endErr, ErrSubscriptionClientTooSlow):
 		return connectionCloseClientTooSlow
+	case errors.Is(endErr, ErrSubscriptionUpstreamLeftRotation):
+		return connectionCloseSubscriptionLeftRotation
+	default:
+		return connectionCloseSubscriptionLost
 	}
-	return connectionCloseSubscriptionLost
 }
 
 // connectionEndFrameWriter is the connection as the writer goroutine sees it, recording a failed

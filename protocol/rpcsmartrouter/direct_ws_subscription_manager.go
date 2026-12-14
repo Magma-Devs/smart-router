@@ -306,9 +306,10 @@ type DirectWSSubscriptionManager struct {
 	stopReplacements context.CancelFunc
 
 	// endErrors holds why the manager ended a subscription of a connection, keyed by client key:
-	// chainlib.ErrSubscriptionClientTooSlow when dropSlowClient dropped the client, and
+	// chainlib.ErrSubscriptionClientTooSlow when dropSlowClient dropped the client,
 	// chainlib.ErrSubscriptionUpstreamLost when the router gave the subscription up
-	// (giveUpSubscription). An entry stays until the ingress reads it (SubscriptionEndError) and
+	// (giveUpSubscription), and chainlib.ErrSubscriptionUpstreamLeftRotation when it ended one whose
+	// url left rotation (EndSubscriptionsOutOfRotation). An entry stays until the ingress reads it (SubscriptionEndError) and
 	// closes the client's socket, or the connection ends (forgetClientLocked). The gRPC manager
 	// keeps its end reasons the same way (DirectGRPCSubscriptionManager.endErrors). Guarded by lock.
 	endErrors map[string]error
@@ -3050,7 +3051,7 @@ func (dwsm *DirectWSSubscriptionManager) handleUpstreamDisconnect(
 	// the restore bound or touches the connection at all: none of that applies to a
 	// subscription that is never going to be re-subscribed.
 	if activeSub.isWrite {
-		dwsm.endWriteSubscription(hashedParams, activeSub, cause)
+		dwsm.endWriteSubscription(hashedParams, activeSub, cause, subscriptionEndWriteEnded)
 		return
 	}
 
@@ -3246,7 +3247,12 @@ func (dwsm *DirectWSSubscriptionManager) handleUpstreamDisconnect(
 // the periodic sweep would — the node told to drop it when it still can be, the manager and pool
 // left holding nothing for it. The client's socket is untouched: only this subscription ends, and
 // only with a frame, never a close.
-func (dwsm *DirectWSSubscriptionManager) endWriteSubscription(hashedParams string, activeSub *directActiveSubscription, cause error) {
+//
+// endReason is what each client's subscription_end reports: write_ended for an upstream that
+// dropped, left_rotation for a write whose url left rotation and stayed out
+// (EndSubscriptionsOutOfRotation, MAG-5868), which ends it the same way, since it too is never sent
+// again.
+func (dwsm *DirectWSSubscriptionManager) endWriteSubscription(hashedParams string, activeSub *directActiveSubscription, cause error, endReason string) {
 	type endingClient struct {
 		sender   *common.SafeChannelSender[*pairingtypes.RelayReply]
 		routerID string
@@ -3267,10 +3273,11 @@ func (dwsm *DirectWSSubscriptionManager) endWriteSubscription(hashedParams strin
 		return
 	}
 
-	utils.FormatWarning("DirectWS: write subscription ended instead of restored after an upstream disconnect", dwsm.subscriptionError(activeSub, cause),
+	utils.FormatWarning("DirectWS: write subscription ended instead of restored", dwsm.subscriptionError(activeSub, cause),
 		utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
 		utils.LogAttr("subscribeMethod", activeSub.subscribeMethod),
 		utils.LogAttr("connectedClients", len(clients)),
+		utils.LogAttr("endReason", endReason),
 	)
 
 	// Named like the pushes the node already sent on this subscription, so the client routes
@@ -3297,7 +3304,7 @@ func (dwsm *DirectWSSubscriptionManager) endWriteSubscription(hashedParams strin
 	// client, forgets the ids, tells the node (best-effort, and only where it still can
 	// matter — teardownUpstreamSubscription no-ops on a dead connection), and takes the
 	// subscription out of the map so nothing can join it again under this key.
-	activeSub.endsFor(subscriptionEndWriteEnded)
+	activeSub.endsFor(endReason)
 	dwsm.cleanupSubscription(hashedParams, activeSub)
 }
 
@@ -3772,8 +3779,11 @@ func (dwsm *DirectWSSubscriptionManager) endSubscription(hashedParams string, ow
 		for clientKey := range activeSub.connectedClients {
 			dwsm.markEndLocked(clientKey, reason)
 		}
-		if errors.Is(reason, chainlib.ErrSubscriptionUpstreamLost) {
+		switch {
+		case errors.Is(reason, chainlib.ErrSubscriptionUpstreamLost):
 			activeSub.endsFor(subscriptionEndUpstreamLost)
+		case errors.Is(reason, chainlib.ErrSubscriptionUpstreamLeftRotation):
+			activeSub.endsFor(subscriptionEndLeftRotation)
 		}
 	}
 	// Cancelled now, under the lock, as cleanup always has; the teardown below would only
@@ -3791,8 +3801,10 @@ var _ chainlib.WSSubscriptionEndReporter = (*DirectWSSubscriptionManager)(nil)
 // SubscriptionEndError implements chainlib.WSSubscriptionEndReporter:
 // chainlib.ErrSubscriptionClientTooSlow when dropSlowClient dropped a subscription of this
 // connection, chainlib.ErrSubscriptionUpstreamLost when the router gave one of its subscriptions
-// up, nil for every other end of a subscription. Read once: the mark is removed, and the ingress
-// closes the connection, which ends the rest of its subscriptions anyway.
+// up, chainlib.ErrSubscriptionUpstreamLeftRotation when it ended one whose url left rotation
+// (EndSubscriptionsOutOfRotation), nil for every other end of a subscription. Read once: the mark
+// is removed, and the ingress closes the connection, which ends the rest of its subscriptions
+// anyway.
 func (dwsm *DirectWSSubscriptionManager) SubscriptionEndError(dappID, consumerIp, webSocketConnectionUniqueId string) error {
 	clientKey := dwsm.CreateWebSocketConnectionUniqueKey(dappID, consumerIp, webSocketConnectionUniqueId)
 	dwsm.lock.Lock()

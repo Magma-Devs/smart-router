@@ -34,6 +34,10 @@ const (
 	subscriptionEndUpstreamLost = "upstream_lost"
 	// A write subscription's upstream dropped; a write is ended, never restored (endWriteSubscription).
 	subscriptionEndWriteEnded = "write_ended"
+	// The url the subscription was open on left rotation and stayed out for the head-stall grace
+	// while another url could take the subscription, so the router ended it for the client to
+	// subscribe again (EndSubscriptionsOutOfRotation, MAG-5868).
+	subscriptionEndLeftRotation = "left_rotation"
 	// The router is stopping: the client's connection ended once the router was told to stop
 	// (connectionEndReasonLocked), or the client was still attached when the manager closed (Close).
 	subscriptionEndRouterShutdown = "router_shutdown"

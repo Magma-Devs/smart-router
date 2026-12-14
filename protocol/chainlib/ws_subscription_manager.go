@@ -81,6 +81,16 @@ var ErrSubscriptionClientTooSlow = errors.New("subscription client did not keep 
 // the gRPC manager ends such a stream with (codes.Unavailable) (MAG-5022).
 var ErrSubscriptionUpstreamLost = errors.New("upstream subscription lost")
 
+// ErrSubscriptionUpstreamLeftRotation is what a WSSubscriptionEndReporter reports for a connection
+// whose subscription the router ended because the url it was open on left rotation (switched off
+// after node errors, or head-stalled) and stayed out, while another url could take it (MAG-5868).
+// The node may still be pushing, but what it pushes is what made the router stop sending it relays:
+// a frozen head, or nothing. The client hears it as it hears a lost subscription, by its socket
+// closing with 1013, and a subscribe it sends again is placed on a url in rotation. Its text is the
+// reason in the close frame, the same words the gRPC manager ends such a stream with
+// (codes.Unavailable).
+var ErrSubscriptionUpstreamLeftRotation = errors.New("upstream left rotation, subscribe again")
+
 // WSSubscriptionEndReporter is an optional interface on WSSubscriptionManager, the WebSocket
 // counterpart of GRPCSubscriptionEndReporter. A WebSocket subscription has no end of its own to
 // carry a reason: its reply channel just closes. A manager that ends a client's subscription for
@@ -88,7 +98,8 @@ var ErrSubscriptionUpstreamLost = errors.New("upstream subscription lost")
 // socket. Any other end leaves the socket open, as before.
 type WSSubscriptionEndReporter interface {
 	// SubscriptionEndError returns why the manager ended a subscription of this connection
-	// (ErrSubscriptionClientTooSlow, ErrSubscriptionUpstreamLost), or nil for an ordinary end. The
+	// (ErrSubscriptionClientTooSlow, ErrSubscriptionUpstreamLost, ErrSubscriptionUpstreamLeftRotation),
+	// or nil for an ordinary end. The
 	// ingress reads it after a reply channel has closed; a reason is read once.
 	SubscriptionEndError(dappID string, consumerIp string, webSocketConnectionUniqueId string) error
 }

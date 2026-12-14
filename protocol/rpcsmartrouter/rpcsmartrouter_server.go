@@ -5181,6 +5181,9 @@ func (rpcss *RPCSmartRouterServer) runProbeCycle(appender probeQoSAppender, cfg 
 	stallAddPaused := rpcss.runHeadStall(endpoints, startedAt)
 	// MAG-5244: last, so the per-url gauge shows what the re-enable pass and the head-stall step left.
 	rpcss.publishURLsOutOfRotation(endpoints)
+	// MAG-5868: on the rotation this cycle settled, end the subscriptions still on a url that left
+	// it and stayed out for the head-stall grace, for their clients to subscribe again elsewhere.
+	rpcss.endSubscriptionsOutOfRotation(startedAt)
 	rpcss.probeStats.recordCycle(startedAt, time.Since(startedAt), scored, reEnabled, syncOmitted, feedPaused, stallAddPaused)
 }
 

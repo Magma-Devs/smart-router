@@ -77,6 +77,7 @@ whose restores and failures stay narrative lines.
 | `upstream_ended` | The node ended the subscription. On WebSocket, with an error on a connection that stayed up. On gRPC, the node closed the stream with OK, which the client's stream ends with too, or with a status that refuses the request or the router's credentials, which a restore would only repeat. |
 | `upstream_lost` | The router lost the subscription upstream and could not restore it: the reconnect or the resubscribe failed, or it ran out of restores. The client's WebSocket connection is closed with 1013, its gRPC stream ends with UNAVAILABLE. |
 | `write_ended` | The subscription is a write (a submit-and-watch) and its upstream dropped. A write is never sent again, so it is ended, not restored. WebSocket only. |
+| `left_rotation` | The subscription's url left rotation (the router switched it off after node errors, or it head-stalled) and stayed out for the head-stall grace, 6 of the chain's block times and at least 30 s, while another url could take the subscription. The client's WebSocket connection is closed with 1013, its gRPC stream ends with UNAVAILABLE, so that it subscribes again on a url in rotation. A WebSocket write subscription gets the final frame naming its outcome unknown instead, on a connection that stays open, and is never sent again. |
 | `router_shutdown` | The router shut down. |
 | `subscription_closed` | The subscription was torn down with the client still on it for no reason above: the periodic sweep found it cancelled, or its listener stopped. |
 

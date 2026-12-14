@@ -46,6 +46,10 @@ var (
 	errSubscriptionLost = status.Error(codes.Unavailable, "upstream subscription lost")
 	errUpstreamRefused  = status.Error(codes.Unavailable, "upstream refused the subscription")
 	errRouterStopping   = status.Error(codes.Unavailable, "router is shutting down")
+	// errSubscriptionLeftRotation ends a stream whose url left rotation and stayed out
+	// (EndSubscriptionsOutOfRotation, MAG-5868), in the words a WebSocket client's close frame
+	// carries (chainlib.ErrSubscriptionUpstreamLeftRotation).
+	errSubscriptionLeftRotation = status.Error(codes.Unavailable, chainlib.ErrSubscriptionUpstreamLeftRotation.Error())
 )
 
 // grpcActiveSubscription holds state for an active upstream gRPC stream

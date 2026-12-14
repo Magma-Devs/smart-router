@@ -232,6 +232,7 @@ func TestConnectionEnd_SubscriptionEndedByTheRouter(t *testing.T) {
 	}{
 		{ErrSubscriptionClientTooSlow, "client_too_slow"},
 		{ErrSubscriptionUpstreamLost, "subscription_lost"},
+		{ErrSubscriptionUpstreamLeftRotation, "subscription_left_rotation"},
 	} {
 		t.Run(tc.reason, func(t *testing.T) {
 			customer := "connection-end-" + tc.reason
