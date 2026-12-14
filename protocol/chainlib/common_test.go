@@ -133,7 +133,7 @@ func TestConvertToJsonError(t *testing.T) {
 func TestConvertToJsonRpcError(t *testing.T) {
 	t.Parallel()
 
-	rawErrMsg := `{"Error_GUID":"3789588031954078542","Error":"Selected provider not available {selectedProvider:quicknode1,validProviders:google1,GUID:3789588031954078542}"}`
+	rawErrMsg := `{"Error_GUID":"3789588031954078542","Error":"Selected provider not available"}`
 	reqBody := []byte(`{"jsonrpc":"2.0","id":42,"method":"engine_getPayloadV3","params":[]}`)
 
 	result := convertToJsonRpcError(rawErrMsg, reqBody)
@@ -162,8 +162,8 @@ func TestConvertToJsonRpcError(t *testing.T) {
 	if msg == "" {
 		t.Errorf("error.message must be a non-empty string, got %v", errObj["message"])
 	}
-	if !strings.Contains(msg, "Selected provider not available") {
-		t.Errorf("error.message should preserve inner error context, got %q", msg)
+	if msg != "Selected provider not available" {
+		t.Errorf("error.message should be the envelope's Error, got %q", msg)
 	}
 	data, ok := errObj["data"].(map[string]any)
 	if !ok {
@@ -171,6 +171,9 @@ func TestConvertToJsonRpcError(t *testing.T) {
 	}
 	if g, _ := data["guid"].(string); g != "3789588031954078542" {
 		t.Errorf("expected data.guid to be preserved, got %v", data["guid"])
+	}
+	if e, _ := data["error"].(string); e != msg {
+		t.Errorf("expected data.error to repeat error.message, got %v", data["error"])
 	}
 }
 

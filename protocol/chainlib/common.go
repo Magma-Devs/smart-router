@@ -483,10 +483,13 @@ func graphQLErrorDocument(message string, extensions map[string]string) []byte {
 // error path used convertToJsonError, which set `error` to a stringified
 // envelope — clients crashed reading response.error.code on a string.
 //
-// rawErrorMsg: the JSON string previously produced by GetUniqueGuidResponseForError
-// (shape: {"Error_GUID":"<guid>","Error":"<inner message>"}). We parse it to
-// extract the GUID and the inner error message; the inner message becomes the
-// JSON-RPC `message`, and full context lands under `data` for debugging.
+// rawErrorMsg: the JSON string produced by GetUniqueGuidResponseForError or
+// GetUniqueGuidResponseWithMessage (shape: {"Error_GUID":"<guid>","Error":"<message>"}).
+// We parse it to extract the GUID and the message; the message becomes the
+// JSON-RPC `message` and is repeated in data.error, beside data.guid. A
+// router-select-provider pin the router cannot use reaches it as the router's
+// sentence alone (pinRefusalSentence); the fields logged beside it stay in the
+// router's log line under the same guid.
 //
 // requestBody: the raw incoming JSON-RPC request body. We extract `id` from it
 // so the response preserves request correlation. If parsing fails, id is null
@@ -544,10 +547,8 @@ func convertToJsonRpcError(rawErrorMsg string, requestBody []byte) []byte {
 	if guid != "" {
 		data["guid"] = guid
 	}
-	// The inner error message from FormatError already embeds provider
-	// context (selectedProvider, validProviders, addon, extensions, GUID) in
-	// its appended attribute block. Surface it under data.error so the full
-	// context is preserved for debugging without brittle substring parsing.
+	// data.error repeats the message, which clients that read only data have
+	// always found there.
 	data["error"] = message
 
 	envelope := fiber.Map{

@@ -85,6 +85,12 @@ func TestSelectProvider_ANameTheRouterDoesNotHaveIsRefusedWith400(t *testing.T) 
 	resp, body = send(t, "node-b")
 	require.Equal(t, http.StatusInternalServerError, resp.StatusCode, "%s", body)
 	require.NotContains(t, string(body), "Selected provider is not configured")
+	// Its reply is the router's sentence for it alone, as on gRPC: none of the fields logged beside it.
+	require.NoError(t, json.Unmarshal(body, &reply), "%s", body)
+	require.Equal(t, -32000, reply.Error.Code)
+	require.Equal(t, "Selected provider not available", reply.Error.Message)
+	require.NotContains(t, string(body), "node-a", "the reply holds the sentence alone")
+	require.NotContains(t, string(body), "validProviders", "the reply holds the sentence alone")
 	// It carries the request's headers all the same (MAG-5076).
 	require.NotEmpty(t, resp.Header.Get(common.GUID_HEADER_NAME))
 	require.Contains(t, string(body), resp.Header.Get(common.GUID_HEADER_NAME))

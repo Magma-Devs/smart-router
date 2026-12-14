@@ -88,6 +88,10 @@ type failedRelayShape struct {
 //   - the router refused the request itself (refusedRequestMessage): a 400 with one fixed sentence,
 //     never err's text, in masked mode too;
 //   - an upstream answered, or none did (buildFailedRelayReply);
+//   - a router-select-provider pin the router cannot use (pinRefusalSentence): the router's sentence
+//     for it alone in the listener's error body, in masked mode too, as the gRPC listener answers
+//     it, with the request's guid in Router-Guid. The fields the router logs beside the sentence
+//     stay in its log line;
 //   - anything else: the router's masked error envelope in the listener's error body.
 //
 // On WebSocket (shape.frameOnly) every error the router wrote itself is a JSON-RPC error object
@@ -120,13 +124,38 @@ func failedRelayReplyOf(relayResult *common.RelayResult, err error, guid string,
 	if message, ok := refusedRequestMessage(err); ok {
 		return failedRelayReply{status: fiber.StatusBadRequest, body: errorBody(refusalEnvelope(message, guid), requestBody), guid: guid}
 	}
-	errMasking := logger.GetUniqueGuidResponseForError(err, guid)
+	sentence, pinRefused := pinRefusalSentence(err)
+	var errMasking string
+	if pinRefused {
+		errMasking = logger.GetUniqueGuidResponseWithMessage(err, sentence, guid)
+	} else {
+		errMasking = logger.GetUniqueGuidResponseForError(err, guid)
+	}
 	if reply, ok := buildFailedRelayReply(relayResult, guid, requestBody, shape.noAnswer); ok {
 		if !shape.frameOnly || !reply.fromUpstream || rpcInterfaceMessages.IsJsonrpcReply(reply.body) {
 			return reply
 		}
 	}
-	return failedRelayReply{status: failedRelayStatus(relayResult), body: errorBody(errMasking, requestBody)}
+	reply := failedRelayReply{status: failedRelayStatus(relayResult), body: errorBody(errMasking, requestBody)}
+	if pinRefused {
+		reply.guid = guid
+	}
+	return reply
+}
+
+// pinRefusalSentence is the router's sentence for err when err is a router-select-provider pin the
+// router cannot use, the router error PROVIDER_UNAVAILABLE (NotServedRouterReplyCode): the outermost
+// sentence err carries (common.RouterSentence), such as "Selected provider not available". ok is
+// false for any other failure.
+func pinRefusalSentence(err error) (sentence string, ok bool) {
+	if NotServedRouterReplyCode(err, false) != RouterReplyProviderUnavailable {
+		return "", false
+	}
+	var routerSentence common.RouterSentence
+	if !errors.As(err, &routerSentence) {
+		return "", false
+	}
+	return routerSentence.RouterSentence(), true
 }
 
 // jsonFrameErrorBody is errorBody for a WebSocket frame, which is always a JSON-RPC error object.
