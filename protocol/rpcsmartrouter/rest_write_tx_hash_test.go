@@ -61,7 +61,7 @@ import (
 //   - The relay chains: Statescan's signed extrinsics (polkadot-api, kusama-api, westend-api and
 //     paseo-api.statescan.io), each with its hash, and the extrinsic's bytes from chain_getBlock on the
 //     chain's public node (rpc.polkadot.io, kusama-rpc.polkadot.io, westend-rpc.polkadot.io,
-//     pas-rpc.stakeworld.io). Paseo's relay chain now runs from a new genesis.
+//     pas-rpc.stakeworld.io).
 //   - Kusama Asset Hub, Paseo Asset Hub and Polymesh testnet: Substrate API Sidecar 20.14.1, run
 //     against each chain's public node, whose block's extrinsics carry the hash Sidecar computed, and
 //     its extrinsics-raw, their bytes. Polymesh's testnet indexer (testnet-graphql.polymesh.live)
