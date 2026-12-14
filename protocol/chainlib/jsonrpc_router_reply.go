@@ -392,35 +392,15 @@ func jsonRPCRefusalFor(relayResult *common.RelayResult, err error) (reply jsonRP
 	return reply, true
 }
 
-// maxWriteOutcomeValues is the most values a batch's Router-Write-Outcome lists before it ends with
-// writeOutcomeSeeLog (Part I R-O: "Each list holds at most 100 values; a longer batch carries the
-// first 100 and then see-log").
-const (
-	maxWriteOutcomeValues = 100
-	writeOutcomeSeeLog    = "see-log"
-)
-
 // parsedRequestWriteOutcome is the Router-Write-Outcome of a request the router refused before any
 // provider was asked, and whether it holds a write: not_sent for each write and "-" for each read, in
-// the client's order, comma-separated (Part I R-O), a single request's one value alone.
+// the client's order (WriteOutcomeList, Part I R-O), a single request's one value alone.
 func parsedRequestWriteOutcome(err error) (outcome string, holdsWrite bool) {
 	var writesErr *RequestWritesError
 	if !errors.As(err, &writesErr) {
 		return "", false
 	}
-	values := make([]string, 0, min(len(writesErr.Writes), maxWriteOutcomeValues)+1)
-	for idx, write := range writesErr.Writes {
-		if idx == maxWriteOutcomeValues {
-			values = append(values, writeOutcomeSeeLog)
-			break
-		}
-		if write {
-			values = append(values, jsonRPCWriteOutcomeNotSent)
-		} else {
-			values = append(values, "-")
-		}
-	}
-	return strings.Join(values, ", "), true
+	return WriteOutcomeList(writesErr.Writes, jsonRPCWriteOutcomeNotSent), true
 }
 
 // jsonRPCRefusal is the router's reply to a request it refused, before asking any provider, for what
