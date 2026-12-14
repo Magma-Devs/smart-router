@@ -2456,6 +2456,18 @@ func (csm *ConsumerSessionManager) GetSessions(ctx context.Context, wantedProvid
 			endpoint := endpoints[0]
 			if pickMode == endpointPickLendDisabled {
 				if snap := endpoint.endpoint.HealthSnapshot(); !snap.Enabled {
+					// A write that already has a copy on a provider in rotation is not lent a
+					// switched-off endpoint as its last chance: something else serves it, and a write
+					// goes to every provider in rotation, not to one taken out (MAG-6080). Selection
+					// picks a primary whose endpoints are all out while it is still in the valid list,
+					// blocks it on finding them out, and asks for one more provider; the blocked
+					// list's last chance handed that same primary back. A write with every primary of
+					// its route ejected is broadcast instead (ejectedPrimary), and one with no copy
+					// yet keeps its last chance.
+					if sessionWithProvider.lastChance && stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS && len(sessions) > 0 {
+						tempIgnoredProviders.providers[providerAddress] = struct{}{}
+						continue
+					}
 					// An ejected primary of a write's broadcast is lent its endpoint whatever this
 					// request was lent before: the broadcast is the write's one send.
 					if !usedProviders.TakeLastChance() && !sessionWithProvider.ejectedPrimary {
