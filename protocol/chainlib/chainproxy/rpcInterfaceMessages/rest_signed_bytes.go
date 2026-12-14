@@ -26,19 +26,18 @@ func (rm *RestMessage) CarriesSignedBytes() bool {
 // Stellar's tx=<envelope>), all of them in one pass over text (redactValues, MAG-6270), and then any
 // long run of base64 or hex is (RedactRESTSignedBytes), for bytes the node wrote back in another
 // encoding. A body that is neither JSON nor a form (Aptos's BCS, raw CBOR: RESTBodyIsOpaque) is
-// taken out whole and then by each piece of it that reads as text (RedactOpaqueBody), since neither
-// rule reads binary, the pieces in the same pass as the values: where a piece and a value overlap,
-// the stretch both cover goes under one marker. Redact before cutting a text to a log's length: a
-// cut inside the bytes can leave a piece no rule matches. A read's text is returned as is.
+// taken out whole and by each piece of it that reads as text (RedactOpaqueBody), since neither rule
+// reads binary, in the same pass as the values: where a piece, the body and a value overlap, the
+// stretch they cover goes under one marker. Redact before cutting a text to a log's length: a cut
+// inside the bytes can leave a piece no rule matches. A read's text is returned as is.
 func (rm *RestMessage) RedactSignedBytes(text string) string {
 	if !rm.CarriesSignedBytes() || text == "" {
 		return text
 	}
-	patterns := restSignedValueForms(restRequestSignedValues(rm.Msg))
+	patterns := restSignedValueForms(restRequestSignedValues(rm.Msg), len(text))
 	if RESTBodyIsOpaque(RESTContentType(rm.GetHeaders()), rm.Msg) {
 		whole := string(rm.Msg)
-		text = redactOpaqueBodyWhole(text, whole)
-		patterns = append(patterns, opaqueBodyPieces(whole)...)
+		patterns = append(append(patterns, opaqueBodyPieces(whole)...), whole)
 	}
 	return RedactRESTSignedBytes(redactValues(text, patterns))
 }
@@ -54,12 +53,22 @@ func RedactRESTSignedBytes(text string) string {
 	return redactSignedBytesRuns(text, true)
 }
 
-// restSignedValueForms is each of values in every form a text can hold it in: as it is, JSON-escaped
-// (a slash written \/), and form-encoded.
-func restSignedValueForms(values []string) []string {
+// restSignedValueForms is each of values in every form a text of textLength bytes can hold it in: as
+// it is, JSON-escaped (a slash written \/), and form-encoded, each form that differs from the value
+// once. A form is never shorter than its value, so a value longer than the text has none.
+func restSignedValueForms(values []string, textLength int) []string {
 	forms := make([]string, 0, 3*len(values))
 	for _, value := range values {
-		forms = append(forms, value, strings.ReplaceAll(value, "/", `\/`), url.QueryEscape(value))
+		if len(value) > textLength {
+			continue
+		}
+		forms = append(forms, value)
+		if escaped := strings.ReplaceAll(value, "/", `\/`); escaped != value {
+			forms = append(forms, escaped)
+		}
+		if encoded := url.QueryEscape(value); encoded != value {
+			forms = append(forms, encoded)
+		}
 	}
 	return forms
 }

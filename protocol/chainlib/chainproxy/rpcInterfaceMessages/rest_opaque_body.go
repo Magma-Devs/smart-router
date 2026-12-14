@@ -49,35 +49,31 @@ func OpaqueBodyForLog(length int) string {
 }
 
 // RedactOpaqueBody takes an opaque request body (RESTBodyIsOpaque) out of text, a node's reply or a
-// request a log line carries: the body whole, and then each piece of it that reads as text wherever
-// text holds it, each replaced with [REDACTED:<n>]. A piece is a run of at least
+// request a log line carries: the body whole, and each piece of it that reads as text, wherever text
+// holds them, each replaced with [REDACTED:<n>]. A piece is a run of at least
 // restSignedValueMinLength printable characters between bytes that are not (a byte that is not
 // valid UTF-8, or a control character). A line can hold the body made valid UTF-8 first (relay_end's
 // node_reason drops each invalid byte), which no longer holds the body whole but keeps each piece.
 //
-// The pieces are found in one pass over text (redactValues, MAG-6270), each piece once however often
-// the body repeats it, and pieces that overlap go under one marker. Searching for each piece in turn
-// cost the number of pieces times the length of the text: a 4 MiB body of "AAAAAAAA\x00" over and over
-// has 466,033 pieces.
+// The body and its pieces are found in one pass over text (redactValues, MAG-6270), each piece once
+// however often the body repeats it, and places that overlap go under one marker: a piece inside the
+// body goes with it, and no piece is read in a marker the redaction wrote. Searching for each piece
+// in turn cost the number of pieces times the length of the text: a 4 MiB body of "AAAAAAAA\x00" over
+// and over has 466,033 pieces.
 func RedactOpaqueBody(text string, body []byte) string {
 	if len(body) == 0 || text == "" {
 		return text
 	}
 	whole := string(body)
-	return redactValues(redactOpaqueBodyWhole(text, whole), opaqueBodyPieces(whole))
-}
-
-// redactOpaqueBodyWhole replaces each place text holds whole, an opaque body, with [REDACTED:<n>].
-func redactOpaqueBodyWhole(text, whole string) string {
-	return strings.ReplaceAll(text, whole, OpaqueBodyForLog(len(whole)))
+	return redactValues(text, append(opaqueBodyPieces(whole), whole))
 }
 
 // opaqueBodyPieces is every run of body that reads as text (RedactOpaqueBody), in the order they come,
-// a piece that repeats as often as it does. Each is a slice of body.
+// a piece that repeats as often as it does, with room for one more. Each is a slice of body.
 func opaqueBodyPieces(body string) []string {
 	count := 0
 	eachOpaqueBodyPiece(body, func(string) { count++ })
-	pieces := make([]string, 0, count)
+	pieces := make([]string, 0, count+1)
 	eachOpaqueBodyPiece(body, func(piece string) { pieces = append(pieces, piece) })
 	return pieces
 }

@@ -4,8 +4,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"math/rand/v2"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -265,10 +267,125 @@ func TestRedactValues(t *testing.T) {
 		{"the same value twice", "abcdefg1 abcdefg1", "[REDACTED:8] [REDACTED:8]", []string{"abcdefg1", "abcdefg1"}},
 		{"a value that repeats inside itself", "abababab1abababab1", "[REDACTED:18]", []string{"abababab1abababab1", "abababab1"}},
 		{"an empty value is no value", "text", "text", []string{""}},
+		{"a value longer than half the text", "x abcdefgh12 y", "x [REDACTED:10] y", []string{"abcdefgh12"}},
+		{"a value longer than half the text, not in it", "x abcdefgh12 y", "x abcdefgh12 y", []string{"abcdefgh13"}},
+		{"a long value at two places that overlap", "-ab1ab1ab1-", "-[REDACTED:9]-", []string{"ab1ab1"}},
+		{"a long value and a short one that overlap", "AAAA1111BBBB", "[REDACTED:12]", []string{"AAAA1111B", "BBB"}},
+		{"a long value and a short one that only touch", "AAAA1111BBBB", "[REDACTED:8][REDACTED:4]", []string{"AAAA1111", "BBBB"}},
+		{"a long value joins two short ones that only touch", "xAAAABBBBy", "x[REDACTED:8]y", []string{"AAAA", "BBBB", "AABBBB"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			require.Equal(t, c.want, redactValues(c.text, c.values))
 		})
+	}
+}
+
+// redactValues reads the caller's values and leaves them as they were: their order, and the ones
+// that cannot be in the text.
+func TestRedactValues_LeavesTheValuesAsTheyWere(t *testing.T) {
+	values := []string{"zz-too-long-for-the-text", "bbbb1111", "", "aaaa1111", "bbbb1111"}
+	before := slices.Clone(values)
+	require.Equal(t, "[REDACTED:8] [REDACTED:8]", redactValues("aaaa1111 bbbb1111", values))
+	require.Equal(t, before, values)
+}
+
+// unionRedacted is text with each stretch of occurrenceUnion replaced by its marker: what
+// redactValues must return.
+func unionRedacted(text string, values []string) string {
+	var out strings.Builder
+	kept := 0
+	for _, span := range occurrenceUnion(text, values) {
+		out.WriteString(text[kept:span.start])
+		out.WriteString(OpaqueBodyForLog(span.end - span.start))
+		kept = span.end
+	}
+	out.WriteString(text[kept:])
+	return out.String()
+}
+
+// redactValues takes out exactly the stretches that trying every value at every byte finds, values
+// longer than half the text (longValueStretch) and shorter ones (valuesAutomaton) together. Texts
+// that repeat a short run make a long value occur at places that overlap.
+func TestRedactValues_TakesOutTheUnionOfEveryOccurrence(t *testing.T) {
+	r := rand.New(rand.NewPCG(6270, 4))
+	long := 0
+	for tc := 0; tc < 5000; tc++ {
+		alphabet := []string{"ab", "ab1", "ab1/+="}[tc%3]
+		var text string
+		if tc%4 == 0 {
+			text = strings.Repeat(randomString(r, alphabet, 1+r.IntN(4)), 1+r.IntN(40))
+		} else {
+			text = randomString(r, alphabet, r.IntN(120))
+		}
+		values := make([]string, 1+r.IntN(6))
+		for i := range values {
+			if len(text) > 0 && r.IntN(2) == 0 { // a piece of the text, often more than half of it
+				start := r.IntN(len(text))
+				values[i] = text[start : start+1+r.IntN(len(text)-start)]
+			} else {
+				values[i] = randomString(r, alphabet, 1+r.IntN(12))
+			}
+			if 2*len(values[i]) > len(text) && len(values[i]) <= len(text) {
+				long++
+			}
+		}
+		require.Equal(t, unionRedacted(text, values), redactValues(text, values), "tc #%d, values %q, text %q", tc, values, text)
+	}
+	require.Greater(t, long, 1000, "setup: many values are longer than half the text")
+}
+
+// longValueStretch finds the one stretch a value longer than half the text covers, or none, as
+// trying it at every byte does.
+func TestLongValueStretch(t *testing.T) {
+	r := rand.New(rand.NewPCG(6270, 5))
+	for tc := 0; tc < 5000; tc++ {
+		text := randomString(r, []string{"a", "ab", "ab1"}[tc%3], 1+r.IntN(80))
+		if tc%2 == 0 {
+			text = strings.Repeat(text[:1+r.IntN(min(len(text), 3))], 1+r.IntN(30))
+		}
+		// More than half the text, from anywhere in it, so windows after its last place can share its
+		// hash; now and then with its last byte changed, so it may not be in the text at all.
+		length := len(text)/2 + 1 + r.IntN((len(text)+1)/2)
+		start := r.IntN(len(text) - length + 1)
+		value := text[start : start+length]
+		if r.IntN(3) == 0 {
+			value = value[:len(value)-1] + "b"
+		}
+		want := occurrenceUnion(text, []string{value})
+		// Points 0 and 1 make windows that do not hold value share its hash (its last byte, the sum of
+		// its bytes), which the search must tell apart, the last hit included.
+		for _, point := range []uint64{r.Uint64N(rollingHashPrime), 0, 1} {
+			got, ok := longValueStretchAt(text, value, point)
+			if len(want) == 0 {
+				require.False(t, ok, "tc #%d, point %d, value %q, text %q", tc, point, value, text)
+				continue
+			}
+			require.True(t, ok, "tc #%d, point %d, value %q, text %q", tc, point, value, text)
+			require.Equal(t, want, []valuesSpan{got}, "tc #%d, point %d, value %q, text %q", tc, point, value, text)
+		}
+	}
+}
+
+// The rolling hash's arithmetic modulo 2^61-1 agrees with math/big, the largest residues included.
+func TestRollingHashArithmetic(t *testing.T) {
+	r := rand.New(rand.NewPCG(6270, 6))
+	prime := new(big.Int).SetUint64(rollingHashPrime)
+	edges := []uint64{0, 1, 2, rollingHashPrime - 2, rollingHashPrime - 1, 1 << 60, 1<<61 - 2}
+	for tc := 0; tc < 20000; tc++ {
+		a, b := r.Uint64N(rollingHashPrime), r.Uint64N(rollingHashPrime)
+		if tc < len(edges)*len(edges) {
+			a, b = edges[tc/len(edges)], edges[tc%len(edges)]
+		}
+		x, y := new(big.Int).SetUint64(a), new(big.Int).SetUint64(b)
+		product := new(big.Int).Mod(new(big.Int).Mul(x, y), prime).Uint64()
+		sum := new(big.Int).Mod(new(big.Int).Add(x, y), prime).Uint64()
+		difference := new(big.Int).Mod(new(big.Int).Sub(x, y), prime).Uint64()
+		require.Equal(t, product, rollingHashMultiply(a, b), "%d * %d", a, b)
+		require.Equal(t, sum, rollingHashAdd(a, b), "%d + %d", a, b)
+		require.Equal(t, difference, rollingHashSubtract(a, b), "%d - %d", a, b)
+		exponent := r.IntN(1 << 20)
+		power := new(big.Int).Exp(x, big.NewInt(int64(exponent)), prime).Uint64()
+		require.Equal(t, power, rollingHashPower(a, exponent), "%d ^ %d", a, exponent)
 	}
 }
 
@@ -375,6 +492,16 @@ func TestRedactOpaqueBody(t *testing.T) {
 	echo := `"` + strings.Repeat(`AAAAAAAA\u0000`, 3) + `"`
 	require.Equal(t, `"`+strings.Repeat(`[REDACTED:8]\u0000`, 3)+`"`, RedactOpaqueBody(echo, repeats))
 	require.Equal(t, "no piece here", RedactOpaqueBody("no piece here", repeats))
+
+	// A piece that reads as the marker's word: the body and its pieces go in the same pass, so no
+	// piece is read in the body's own marker. The old redaction wrote the marker first, then found
+	// the piece in it.
+	word := []byte("\x01REDACTED\x02")
+	require.Equal(t, "x [REDACTED:10] y", RedactOpaqueBody("x "+string(word)+" y", word))
+	require.Equal(t, "x [[REDACTED:8]:10] y", redactOpaqueBodyOnePieceAtATime("x "+string(word)+" y", word), "setup: the old redaction read the piece in the marker")
+	write := &RestMessage{Msg: word, IsWrite: true}
+	write.Headers = []pairingtypes.Metadata{{Name: "content-type", Value: "application/cbor"}}
+	require.Equal(t, "x [REDACTED:10] y", write.RedactSignedBytes("x "+string(word)+" y"))
 }
 
 // In RedactSignedBytes, an opaque body's pieces and the request's values are found in the same pass,
@@ -470,6 +597,7 @@ func BenchmarkRedactOpaqueBody(b *testing.B) {
 		name := fmt.Sprintf("pieces=%d", size/9)
 		b.Run(name+"/one_pass", func(b *testing.B) {
 			b.SetBytes(int64(len(text)))
+			b.ReportAllocs()
 			for b.Loop() {
 				RedactOpaqueBody(text, body)
 			}
@@ -479,6 +607,7 @@ func BenchmarkRedactOpaqueBody(b *testing.B) {
 				b.Skip("each piece searches the whole reply: hours at this size")
 			}
 			b.SetBytes(int64(len(text)))
+			b.ReportAllocs()
 			for b.Loop() {
 				redactOpaqueBodyOnePieceAtATime(text, body)
 			}
@@ -507,7 +636,19 @@ func BenchmarkRestMessage_RedactSignedBytes(b *testing.B) {
 		body, err := json.Marshal(map[string]any{"tx": values})
 		require.NoError(b, err)
 		benches = append(benches, bench{fmt.Sprintf("values=%d", n), string(body), `{"code":3,"message":"invalid tx","request":` + string(body) + `}`})
+		if n == 16000 {
+			// The node's own error, which holds none of the values but is longer than each.
+			benches = append(benches, bench{fmt.Sprintf("values=%d, a node error that holds none", n), string(body), refusedTxReason})
+		}
 	}
+	// One 4 MiB value, base64 with + and / in it, so each of its three forms differs, echoed whole.
+	big := make([]byte, 3<<20)
+	for i := range big {
+		big[i] = byte(i*131 + i>>9)
+	}
+	bigBody := `{"tx_bytes":"` + base64.StdEncoding.EncodeToString(big) + `","mode":"BROADCAST_MODE_SYNC"}`
+	benches = append(benches, bench{"one 4 MiB value", bigBody, `{"code":3,"message":"invalid tx","request":` + bigBody + `}`})
+	benches = append(benches, bench{"one 4 MiB value, a node error that holds none", bigBody, refusedTxReason})
 	prefix := strings.Repeat("A", 1<<20)
 	prefixBody := `{"tx":"` + prefix + `1","memo":"` + prefix + `B"}`
 	benches = append(benches, bench{"a value beside a 1 MiB field that starts as it does", prefixBody, prefixBody})
@@ -516,18 +657,24 @@ func BenchmarkRestMessage_RedactSignedBytes(b *testing.B) {
 		write := &RestMessage{Msg: []byte(c.body), IsWrite: true}
 		b.Run(c.name+"/one_pass", func(b *testing.B) {
 			b.SetBytes(int64(len(c.text)))
+			b.ReportAllocs()
 			for b.Loop() {
 				write.RedactSignedBytes(c.text)
 			}
 		})
 		b.Run(c.name+"/one_value_at_a_time", func(b *testing.B) {
 			b.SetBytes(int64(len(c.text)))
+			b.ReportAllocs()
 			for b.Loop() {
 				redactSignedBytesOneValueAtATime(write, c.text)
 			}
 		})
 	}
 }
+
+// refusedTxReason is a Cosmos node's reason for refusing a transaction: a log line's text that holds
+// none of the request's values.
+const refusedTxReason = `{"code":4,"message":"signature verification failed; please verify account number (17) and chain-id (cosmoshub-4): unauthorized","details":[]}`
 
 // randomString is length characters of alphabet, picked at random.
 func randomString(r *rand.Rand, alphabet string, length int) string {

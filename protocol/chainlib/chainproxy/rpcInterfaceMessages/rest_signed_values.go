@@ -1,56 +1,226 @@
 package rpcInterfaceMessages
 
 import (
+	"cmp"
 	"math"
+	"math/bits"
+	"math/rand/v2"
 	"slices"
 	"strings"
 )
 
 // redactValues replaces every stretch of text that one of values covers with [REDACTED:<n>], n the
-// number of bytes taken out, in one pass over text (valuesAutomaton). Where two places that hold a
-// value overlap, the whole stretch they cover goes, under one marker; two that only touch keep a
-// marker each. A text no value is in is returned as is. It takes values over: it drops in place the
-// ones that cannot be in text, and sorts the rest.
+// number of bytes taken out, in one pass over text. Where two places that hold a value overlap, the
+// whole stretch they cover goes, under one marker; two that only touch keep a marker each. A text no
+// value is in is returned as is. values is left as it is.
 //
 // Searching for each value in turn costs the number of values times the length of the text: seconds
-// for a write of 16,000 values whose node echoes it, and a write can be 4 MiB (MAG-6270). This costs
-// the length of the text plus the total length of the values that fit in it: a value longer than the
-// text cannot be in it, so a short line, such as a node's error message, builds a small automaton
-// whatever the request held.
+// for a write of 16,000 values whose node echoes it, and a write can be 4 MiB (MAG-6270). Here a value
+// longer than the text cannot be in it, and a value longer than half the text covers one stretch,
+// from where it first occurs to the end of where it last does (longValueStretch): one pass over the
+// text, which is shorter than twice the value, and no memory, so the passes of all such values
+// together read less than twice their total length. The rest, each at most half the text, are found
+// together by one automaton (valuesAutomaton), which takes 13 bytes for each of their bytes. So a
+// line that holds a write's one long value, such as the write itself or a node's echo of it, builds
+// no automaton, and a short line, such as a node's error message, builds one of the short values
+// alone.
 func redactValues(text string, values []string) string {
 	if text == "" {
 		return text
 	}
-	fitting := values[:0]
+	// The short values, each once where it repeats the one before it, as an opaque body's pieces do.
+	shortCount, previous := 0, ""
 	for _, value := range values {
-		if value != "" && len(value) <= len(text) {
-			fitting = append(fitting, value)
+		if value != "" && 2*len(value) <= len(text) && value != previous {
+			shortCount, previous = shortCount+1, value
 		}
 	}
-	if len(fitting) == 0 {
+	short := make([]string, 0, shortCount)
+	var long []valuesSpan
+	previous = ""
+	for _, value := range values {
+		switch {
+		case value == "" || len(value) > len(text):
+		case 2*len(value) > len(text):
+			if stretch, ok := longValueStretch(text, value); ok {
+				long = append(long, stretch)
+			}
+		case value != previous:
+			short, previous = append(short, value), value
+		}
+	}
+	var automaton *valuesAutomaton
+	if len(short) > 0 {
+		var ok bool
+		if automaton, ok = newValuesAutomaton(short); !ok {
+			// More bytes of values than a node number can count: none of them may reach the line.
+			return OpaqueBodyForLog(len(text))
+		}
+	}
+	if automaton == nil && len(long) == 0 {
 		return text
 	}
-	automaton, ok := newValuesAutomaton(fitting)
-	if !ok {
-		// More bytes of values than a node number can count: none of them may reach the line.
-		return OpaqueBodyForLog(len(text))
-	}
+
+	// The automaton's stretches come in order and apart; the long values' are merged in by where
+	// each starts, and a stretch that overlaps the one before joins it.
+	slices.SortFunc(long, func(a, b valuesSpan) int { return cmp.Compare(a.start, b.start) })
 	var redacted strings.Builder
-	found, kept := false, 0
-	automaton.spans(text, func(span valuesSpan) {
-		if !found {
-			found = true
+	kept := 0
+	write := func(span valuesSpan) {
+		if kept == 0 {
 			redacted.Grow(len(text))
 		}
 		redacted.WriteString(text[kept:span.start])
 		redacted.WriteString(OpaqueBodyForLog(span.end - span.start))
 		kept = span.end
-	})
-	if !found {
+	}
+	current, open := valuesSpan{}, false
+	add := func(span valuesSpan) {
+		switch {
+		case !open:
+			current, open = span, true
+		case span.start < current.end:
+			current.end = max(current.end, span.end)
+		default:
+			write(current)
+			current = span
+		}
+	}
+	if automaton != nil {
+		automaton.spans(text, func(span valuesSpan) {
+			for len(long) > 0 && long[0].start <= span.start {
+				add(long[0])
+				long = long[1:]
+			}
+			add(span)
+		})
+	}
+	for _, span := range long {
+		add(span)
+	}
+	if !open {
 		return text
 	}
+	write(current)
 	redacted.WriteString(text[kept:])
 	return redacted.String()
+}
+
+// longValueStretch is the stretch of text value covers, value being longer than half of text, and
+// false when text does not hold it. Every two places such a value occurs overlap, so together they
+// cover one stretch: from the first place to the end of the last.
+//
+// The places are found by a rolling hash of each value-long window of text (Rabin-Karp), in one pass
+// from the start: a window whose hash is value's is compared with value, until the first that holds
+// it, and after that only the last window whose hash is value's is, at the end. The hash is a
+// polynomial modulo the prime 2^61-1 at a point picked at random for each call, so no text can be
+// written to make many windows match value's hash without holding it: the pass reads text once. A
+// window that holds value always has its hash, so the stretch does not depend on the point picked.
+func longValueStretch(text, value string) (valuesSpan, bool) {
+	return longValueStretchAt(text, value, rand.Uint64N(rollingHashPrime-256)+256)
+}
+
+// longValueStretchAt is longValueStretch with the hash taken at point, below rollingHashPrime.
+func longValueStretchAt(text, value string, point uint64) (valuesSpan, bool) {
+	m := len(value)
+	last := len(text) - m
+	if m == 0 || last < 0 {
+		return valuesSpan{}, false
+	}
+	// A window's hash: each byte times point to the power of how many bytes come after it in the
+	// window. top is point^m, what a byte is worth once it has left the window.
+	top := rollingHashPower(point, m)
+	var want, h uint64
+	for i := 0; i < m; i++ {
+		want = rollingHashAdd(rollingHashMultiply(want, point), uint64(value[i]))
+		h = rollingHashAdd(rollingHashMultiply(h, point), uint64(text[i]))
+	}
+	first, lastHit := -1, -1
+	for at := 0; ; at++ {
+		if h == want {
+			if first >= 0 {
+				lastHit = at
+			} else if text[at:at+m] == value {
+				first = at
+			}
+		}
+		if at == last {
+			break
+		}
+		// Take in text[at+m], drop text[at].
+		h = rollingHashSubtract(rollingHashAdd(rollingHashMultiply(h, point), uint64(text[at+m])), rollingHashMultiply(uint64(text[at]), top))
+	}
+	switch {
+	case first < 0:
+		return valuesSpan{}, false
+	case lastHit < 0:
+		return valuesSpan{start: first, end: first + m}, true
+	case text[lastHit:lastHit+m] == value:
+		return valuesSpan{start: first, end: lastHit + m}, true
+	}
+	// The last hit was a window that only shares value's hash, as rare as the point picked is unlucky:
+	// the last place is the last window before it that holds value, found from that end with the
+	// hash taken the other way round, a byte times point to the power of how many come before it.
+	reversed := func(s string) uint64 {
+		var h uint64
+		for i := len(s) - 1; i >= 0; i-- {
+			h = rollingHashAdd(rollingHashMultiply(h, point), uint64(s[i]))
+		}
+		return h
+	}
+	want, h = reversed(value), reversed(text[lastHit-1:lastHit-1+m])
+	for at := lastHit - 1; at > first; at-- {
+		if h == want && text[at:at+m] == value {
+			return valuesSpan{start: first, end: at + m}, true
+		}
+		// Take in text[at-1], drop text[at+m-1].
+		h = rollingHashSubtract(rollingHashAdd(rollingHashMultiply(h, point), uint64(text[at-1])), rollingHashMultiply(uint64(text[at+m-1]), top))
+	}
+	return valuesSpan{start: first, end: first + m}, true
+}
+
+// rollingHashPower is base^exponent modulo rollingHashPrime, for base below it.
+func rollingHashPower(base uint64, exponent int) uint64 {
+	result := uint64(1)
+	for ; exponent > 0; exponent >>= 1 {
+		if exponent&1 == 1 {
+			result = rollingHashMultiply(result, base)
+		}
+		base = rollingHashMultiply(base, base)
+	}
+	return result
+}
+
+// rollingHashPrime is the modulus of longValueStretch's hash, the Mersenne prime 2^61-1, so that a
+// product of two residues fits 122 bits and reduces with a shift and an add.
+const rollingHashPrime = 1<<61 - 1
+
+// rollingHashMultiply is a*b modulo rollingHashPrime, for a and b below it.
+func rollingHashMultiply(a, b uint64) uint64 {
+	hi, lo := bits.Mul64(a, b)
+	// a*b = hi*2^64 + lo, and 2^61 is 1 modulo the prime: add the bits from 61 up to those below.
+	r := (hi<<3 | lo>>61) + lo&rollingHashPrime
+	for r >= rollingHashPrime {
+		r -= rollingHashPrime
+	}
+	return r
+}
+
+// rollingHashAdd is a+b modulo rollingHashPrime, for a and b below it.
+func rollingHashAdd(a, b uint64) uint64 {
+	r := a + b
+	if r >= rollingHashPrime {
+		r -= rollingHashPrime
+	}
+	return r
+}
+
+// rollingHashSubtract is a-b modulo rollingHashPrime, for a and b below it.
+func rollingHashSubtract(a, b uint64) uint64 {
+	if a >= b {
+		return a - b
+	}
+	return a + rollingHashPrime - b
 }
 
 // valuesAutomaton finds every place a text holds any of a set of values, in one pass over the text
@@ -87,10 +257,11 @@ type valuesSpan struct{ start, end int }
 func newValuesAutomaton(values []string) (*valuesAutomaton, bool) {
 	total := 0
 	for _, value := range values {
+		// Checked before the sum, which a 32-bit int could not hold.
+		if len(value) >= math.MaxInt32-total {
+			return nil, false
+		}
 		total += len(value)
-	}
-	if total >= math.MaxInt32 {
-		return nil, false
 	}
 	slices.Sort(values)
 	sorted := slices.Compact(values)
