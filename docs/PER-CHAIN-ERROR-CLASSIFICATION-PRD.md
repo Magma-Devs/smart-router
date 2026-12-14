@@ -922,7 +922,9 @@ read from a body (§2.1). Before `reads`, in this order (Avi, 13 Dec 2026, MAG-5
    rows (§10, MAG-5253) and the tables that came after the baseline (Tron, Stellar and Aptos). Only
    what is router code by design stays there: the prefix (§3.2 steps 1 to 3), the transport rows
    that read no node software's wording, XRP's four rows (§5.5), the Cosmos broadcast refusal rows
-   (MAG-5606), the §5.2 signatures and the XRPL reader. A moved row keeps its router copy until the
+   (MAG-5606), the §5.2 signatures, the XRPL reader, and a rule that reads the signed transaction's
+   bytes, which no row can (MAG-5268's `insufficient funds` on a type-3 send, which may have run
+   only there). A moved row keeps its router copy until the
    tables are deleted. On a family outside the six moved ones, the rows' hits are left out (Step 1):
    the windows test only the moved families' rows.
 2. A router release lets a pinned source's rows act (§5.4). This replaces MAG-2673 as the
