@@ -2,9 +2,11 @@ package chainlib
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/stretchr/testify/require"
 )
 
@@ -103,4 +105,97 @@ func TestCheckOutsideMethods(t *testing.T) {
 
 	_, outside = checkOutsideMethods(common.NodeUrl{Methods: []string{"eth_getBlockByNumber", "eth_blockNumber"}}, pruning, "eth_blockNumber", true)
 	require.False(t, outside)
+}
+
+// A check asked outside a url's methods list, because no other url of the provider runs it, is read
+// as the rulebook reads a boot check (Q156): the node not knowing the method fails only that
+// method's route; a wrong value fails the url; anything else decided nothing.
+func TestReadUnlisted(t *testing.T) {
+	methodUnknown := answeredWith(common.RouterErrorNodeMethodNotFound, errors.New("the method eth_chainId does not exist/is not available"))
+	for _, tc := range []struct {
+		name string
+		err  error
+		want unlistedReading
+	}{
+		{"passed", nil, unlistedAsIs},
+		{"another chain's id", failedFor(ReasonMismatch, errors.New("expected 0x1, got 0x89")), unlistedAsIs},
+		{"refused credentials", failedFor(ReasonUnauthorized, errors.New("401")), unlistedAsIs},
+		{"a check the spec cannot build", failedFor(ReasonSpec, errors.New("bad template")), unlistedAsIs},
+		{"a rate limit", common.RateLimited(errors.New("slow down"), 0), unlistedAsIs},
+		{"a check the deadline never started", errCheckNotRun, unlistedAsIs},
+		{"-32601", failedFor(ReasonNodeError, methodUnknown), unlistedMethodUnknown},
+		{"gRPC Unimplemented", failedFor(ReasonNodeError, answeredWith(common.RouterErrorNodeUnimplemented, errors.New("unknown service"))), unlistedMethodUnknown},
+		{"a head read the node does not know", &VerificationFailure{Check: CheckLatestBlock, Err: fmt.Errorf("latest block unavailable: %w", methodUnknown)}, unlistedMethodUnknown},
+		{"a method the node knows but refuses", failedFor(ReasonNodeError, answeredWith(common.RouterErrorNodeMethodNotSupported, errors.New("method not supported"))), unlistedUndecided},
+		{"an HTTP 500", failedFor(ReasonRequestFailed, errors.New("500 Internal Server Error")), unlistedUndecided},
+		{"a reply that is not the protocol's", failedFor(ReasonBadReply, errors.New("<html>")), unlistedUndecided},
+		{"a timeout", &deadlineFailure{err: errors.New("i/o timeout")}, unlistedUndecided},
+		{"a head read that failed otherwise", &VerificationFailure{Check: CheckLatestBlock, Err: errors.New("latest block unavailable: EOF")}, unlistedUndecided},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, readUnlisted(tc.err))
+		})
+	}
+}
+
+// settleUnlisted's readings, admitted: what each costs the url, whether it is a strike, and whether
+// a retry runs it again.
+func TestSettleUnlisted_AdmitsAsTheRulebookReadsABootCheck(t *testing.T) {
+	restricted := common.NodeUrl{Url: "http://restricted:8545", Methods: []string{"eth_call"}}
+	chainID := baseCollectionOnly("chain-id")
+	chainID.ParseDirective.ApiName = "eth_chainId"
+	admitted := func(t *testing.T, verification VerificationContainer, err error) (ProviderAdmission, checkOutcome) {
+		t.Helper()
+		checks := []checkOutcome{{verification: verification, err: err}}
+		settleUnlisted(checks, map[string]string{verdictKey(verification): verification.ParseDirective.ApiName}, "p/restricted")
+		admission, _ := admissionFrom([]nodeUrlOutcome{{url: restricted, served: restricted, checks: checks}})
+		return admission, checks[0]
+	}
+
+	t.Run("the node does not know the method: the url keeps its listed methods", func(t *testing.T) {
+		admission, check := admitted(t, chainID, failedFor(ReasonNodeError, answeredWith(common.RouterErrorNodeMethodNotFound, errors.New("method not found"))))
+		require.False(t, admission.URLRefused(0))
+		require.False(t, admission.URLHeld(0))
+		require.Equal(t, []Warning{{Check: "chain-id"}}, admission.Warnings(), "published, switching nothing off")
+		require.Empty(t, admission.Retries(), "nothing to run again: the list keeps the method off the url")
+		require.False(t, admission.URLRefusalRan(0))
+		require.Contains(t, check.err.Error(), "costs this url nothing")
+
+		// A retry that keeps the verdict reads it alike, and says so once.
+		again := []checkOutcome{{verification: chainID, err: check.err, kept: true}}
+		settleUnlisted(again, map[string]string{verdictKey(chainID): "eth_chainId"}, "p/restricted")
+		require.Equal(t, spectypes.ParseValue_Warning, again[0].verification.Severity)
+		require.Equal(t, check.err.Error(), again[0].err.Error())
+	})
+
+	t.Run("a verdict that decided nothing holds the url as a route's last url", func(t *testing.T) {
+		admission, check := admitted(t, chainID, failedFor(ReasonRequestFailed, errors.New("500 Internal Server Error")))
+		require.True(t, check.undecided)
+		require.False(t, admission.URLRefused(0), "never removed: a route is never left empty by a check that decided nothing")
+		require.True(t, admission.URLHeld(0))
+		require.False(t, admission.URLRefusalRan(0), "no strike")
+		require.Equal(t, []CheckID{{Name: "chain-id"}}, admission.Retries(), "run again on the backoff")
+		require.False(t, admission.AwaitsDefinition(), "no method definition settles it")
+	})
+
+	t.Run("an add-on check that decided nothing refuses only its add-on, as not run", func(t *testing.T) {
+		admission, _ := admitted(t, archiveOnBaseCollection(), failedFor(ReasonBadReply, errors.New("<html>")))
+		require.False(t, admission.URLRefused(0))
+		require.False(t, admission.URLHeld(0))
+		require.Equal(t, []RefusedService{{Service: "archive", Check: CheckNotRun}}, admission.Refused())
+	})
+
+	t.Run("a wrong chain id still refuses the url", func(t *testing.T) {
+		admission, check := admitted(t, chainID, failedFor(ReasonMismatch, errors.New("expected 0x1, got 0x89")))
+		require.False(t, check.undecided)
+		require.True(t, admission.URLRefused(0))
+		require.True(t, admission.URLRefusalRan(0))
+	})
+
+	t.Run("a check inside the list is read as it always was", func(t *testing.T) {
+		checks := []checkOutcome{{verification: chainID, err: failedFor(ReasonRequestFailed, errors.New("500 Internal Server Error"))}}
+		settleUnlisted(checks, nil, "p/restricted")
+		admission, _ := admissionFrom([]nodeUrlOutcome{{url: restricted, served: restricted, checks: checks}})
+		require.True(t, admission.URLRefused(0))
+	})
 }

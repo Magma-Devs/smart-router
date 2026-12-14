@@ -26,16 +26,17 @@ import (
 // listedNode is a fake ETH1 node that answers only the methods in `only` (every method when it
 // is empty), as a node behind a method allowlist does, and counts each method it receives.
 // Answers come from the per-url fakes' personality p (reply), with a result for any method p
-// does not know.
+// does not know. A method given a status (failWith) gets that bare HTTP status instead.
 type listedNode struct {
-	url  string
-	mu   sync.Mutex
-	seen map[string]int
+	url    string
+	mu     sync.Mutex
+	seen   map[string]int
+	status map[string]int
 }
 
 func newListedNode(t *testing.T, p string, only ...string) *listedNode {
 	t.Helper()
-	node := &listedNode{seen: map[string]int{}}
+	node := &listedNode{seen: map[string]int{}, status: map[string]int{}}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		var request map[string]any
@@ -43,7 +44,12 @@ func newListedNode(t *testing.T, p string, only ...string) *listedNode {
 		method, _ := request["method"].(string)
 		node.mu.Lock()
 		node.seen[method]++
+		status, fails := node.status[method]
 		node.mu.Unlock()
+		if fails {
+			w.WriteHeader(status)
+			return
+		}
 		var answer map[string]any
 		switch {
 		case len(only) > 0 && !slices.Contains(only, method):
@@ -60,6 +66,13 @@ func newListedNode(t *testing.T, p string, only ...string) *listedNode {
 	t.Cleanup(server.Close)
 	node.url = server.URL
 	return node
+}
+
+// failWith makes the node answer method with a bare HTTP status.
+func (n *listedNode) failWith(method string, status int) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.status[method] = status
 }
 
 func (n *listedNode) counts() map[string]int {
@@ -114,12 +127,35 @@ func TestNodeUrlMethodsListBootChecksTheRestrictedUrlAtItsSibling(t *testing.T) 
 	require.True(t, tracked, "the sibling keeps its tracker")
 }
 
-// With no url of the provider running the checks, the restricted url is asked them anyway, as
-// before (a warning names its list), and its node, answering only eth_call, fails them: the url is
-// dropped and eth_call goes to the other provider.
-func TestNodeUrlMethodsListBootAsksTheChecksWhenNoSiblingRunsThem(t *testing.T) {
-	other := newListedNode(t, upArchive)
+// With no url of the provider running the checks, the restricted url is asked them anyway, and its
+// node, answering only eth_call, says it does not know eth_chainId, eth_getCode or eth_blockNumber.
+// The rulebook fails only that method's route on such a reply (Q156), and the url's list already
+// keeps those methods off it: the url stays in rotation for eth_call.
+func TestNodeUrlMethodsListBootKeepsTheUrlWhoseNodeDoesNotKnowTheCheckMethods(t *testing.T) {
 	restricted := newListedNode(t, upArchive, "eth_call")
+	server := bootETH1Endpoint(t, []*routersession.RPCStaticProviderEndpoint{
+		{Name: "listed-only-provider", ChainID: "ETH1", ApiInterface: "jsonrpc", NodeUrls: []common.NodeUrl{
+			{Url: restricted.url, Methods: []string{"eth_call"}},
+		}},
+	}, nil, nil)
+
+	require.NotZero(t, restricted.counts()["eth_chainId"], "with no sibling, the url is asked its checks itself")
+	held, found := heldEndpoint(server, restricted.url)
+	require.True(t, found, "the url is kept")
+	require.False(t, held, "in rotation, not only a route's last url")
+
+	const calls = 10
+	for range calls {
+		relayMethod(t, server, "eth_call", ethCallParams)
+	}
+	require.Equal(t, calls, restricted.counts()["eth_call"])
+}
+
+// A restricted url with no sibling whose node answers eth_chainId with another chain's id fails
+// chain-id and is refused, as before: a wrong chain id is a failure whatever the url's list says.
+func TestNodeUrlMethodsListBootRefusesTheUrlWhoseNodeIsOnTheWrongChain(t *testing.T) {
+	other := newListedNode(t, upArchive)
+	restricted := newListedNode(t, upWrongChain)
 	server := bootETH1Endpoint(t, []*routersession.RPCStaticProviderEndpoint{
 		{Name: "full-provider", ChainID: "ETH1", ApiInterface: "jsonrpc", NodeUrls: []common.NodeUrl{{Url: other.url}}},
 		{Name: "listed-only-provider", ChainID: "ETH1", ApiInterface: "jsonrpc", NodeUrls: []common.NodeUrl{
@@ -127,14 +163,41 @@ func TestNodeUrlMethodsListBootAsksTheChecksWhenNoSiblingRunsThem(t *testing.T) 
 		}},
 	}, nil, nil)
 
-	require.NotZero(t, restricted.counts()["eth_chainId"], "with no sibling, the url is asked its checks itself")
+	require.NotZero(t, restricted.counts()["eth_chainId"])
+	_, found := heldEndpoint(server, restricted.url)
+	require.False(t, found, "refused")
 
 	const calls = 10
 	for range calls {
 		relayMethod(t, server, "eth_call", ethCallParams)
 	}
-	require.Zero(t, restricted.counts()["eth_call"], "the url failed its checks and serves nothing")
+	require.Zero(t, restricted.counts()["eth_call"])
 	require.Equal(t, calls, other.counts()["eth_call"])
+}
+
+// A restricted url with no sibling whose node answers eth_chainId with an HTTP 500 has a chain-id
+// verdict that decided nothing. The url is held, not refused (Q156: an inconclusive boot check
+// admits the url as a step-4 candidate): as the chain's only url it still serves eth_call (Part I:
+// no boot check removes the last provider that can serve a method).
+func TestNodeUrlMethodsListBootHoldsTheUrlWhoseCheckDecidesNothing(t *testing.T) {
+	restricted := newListedNode(t, upArchive)
+	restricted.failWith("eth_chainId", http.StatusInternalServerError)
+	server := bootETH1Endpoint(t, []*routersession.RPCStaticProviderEndpoint{
+		{Name: "listed-only-provider", ChainID: "ETH1", ApiInterface: "jsonrpc", NodeUrls: []common.NodeUrl{
+			{Url: restricted.url, Methods: []string{"eth_call"}},
+		}},
+	}, nil, nil)
+
+	require.NotZero(t, restricted.counts()["eth_chainId"])
+	held, found := heldEndpoint(server, restricted.url)
+	require.True(t, found, "kept")
+	require.True(t, held, "held out of rotation until chain-id passes")
+
+	const calls = 10
+	for range calls {
+		relayMethod(t, server, "eth_call", ethCallParams)
+	}
+	require.Equal(t, calls, restricted.counts()["eth_call"], "the route's last url serves")
 }
 
 // The restricted url's claim to serve the chain rests on its sibling. A sibling on the wrong chain

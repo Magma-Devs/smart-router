@@ -1,6 +1,7 @@
 package chainlib
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 
@@ -13,7 +14,11 @@ import (
 // A node url's `methods` list restricts the client methods the router sends it (MAG-5667). The
 // router's own checks follow the list too (MAG-5861). A check whose method the list leaves out is
 // not sent to the url when another url of the same provider runs that check itself: the url takes
-// that url's verdict for it. Otherwise the url is asked anyway, as before, and a line says why.
+// that url's verdict for it. Otherwise the url is asked anyway, and its verdict is read as the
+// rulebook reads a boot check (Q156, settleUnlisted): a node that does not know the method fails
+// only that method's route, which the list already keeps off the url, so the url keeps its listed
+// methods; a wrong value fails the url, as before; a verdict that decided nothing holds the url as a
+// route's last url until the check passes.
 //
 // A check needs the method it calls, and a check measured from the chain head needs the head
 // read's method as well. Leaving either out of the list puts the check outside it.
@@ -143,12 +148,12 @@ func headLeftOut(parser ChainParser, url common.NodeUrl) bool {
 
 // leaveToSiblings splits a url's checks into the ones it is asked and the ones another url of the
 // provider answers for it: a check outside its methods list that another url runs itself. A check
-// outside the list that no other url runs is asked anyway, and the warning names the list, since a
-// node that answers only its listed methods fails it. A check skip-verifications names stays with
-// the url, where it is skipped as before.
-func (g *connectionGroup) leaveToSiblings(index int, url common.NodeUrl, verifications []VerificationContainer, cover methodCover, logName string) (asked []VerificationContainer, borrowed []borrowedCheck) {
+// outside the list that no other url runs is asked anyway, and listed in unlisted, by verdictKey,
+// with the method the list leaves out, for settleUnlisted to read its verdict. A check
+// skip-verifications names stays with the url, where it is skipped as before.
+func (g *connectionGroup) leaveToSiblings(index int, url common.NodeUrl, verifications []VerificationContainer, cover methodCover, logName string) (asked []VerificationContainer, borrowed []borrowedCheck, unlisted map[string]string) {
 	if len(url.Methods) == 0 {
-		return verifications, nil
+		return verifications, nil, nil
 	}
 	head, headKnown := headMethod(g.parser, url)
 	asked = make([]VerificationContainer, 0, len(verifications))
@@ -160,12 +165,15 @@ func (g *connectionGroup) leaveToSiblings(index int, url common.NodeUrl, verific
 		}
 		sibling, ok := cover.sibling(index, checkIDOf(verification))
 		if !ok {
-			utils.FormatWarning("asking this node url a check whose method its methods list leaves out: no other url of the provider runs the check", nil,
+			utils.FormatInfo("asking this node url a check whose method its methods list leaves out: no other url of the provider runs the check",
 				utils.LogAttr("endpoint", logName),
 				utils.LogAttr("verification", verification.Name),
 				utils.LogAttr("method", method),
-				utils.LogAttr("hint", "a node that answers only its listed methods fails this check; add a url with no methods list to the provider, or name the check in this url's skip-verifications"),
 			)
+			if unlisted == nil {
+				unlisted = map[string]string{}
+			}
+			unlisted[verdictKey(verification)] = method
 			asked = append(asked, verification)
 			continue
 		}
@@ -177,7 +185,98 @@ func (g *connectionGroup) leaveToSiblings(index int, url common.NodeUrl, verific
 		)
 		borrowed = append(borrowed, borrowedCheck{verification: verification, method: method, sibling: sibling})
 	}
-	return asked, borrowed
+	return asked, borrowed, unlisted
+}
+
+// unlistedReading is how settleUnlisted reads a verdict of a check asked outside a url's methods
+// list.
+type unlistedReading int
+
+const (
+	// unlistedAsIs costs what it always has: a pass; a wrong value (another chain's id), refused
+	// credentials, or a check the spec cannot build, which fail the url; or what main already reads
+	// as deciding nothing (a rate limit, a check the deadline never started, no method definition).
+	unlistedAsIs unlistedReading = iota
+	// unlistedMethodUnknown is the node saying it does not know the method: that method's route
+	// only fails, and the url's list already keeps it off the url (Q156).
+	unlistedMethodUnknown
+	// unlistedUndecided is any other failure: a timeout, an HTTP error status, an error reply that is
+	// not method-unknown, a reply that is not the protocol's, a head read that failed so. It decided
+	// nothing about the node (Q156: the url keeps its state, and at boot waits as a route's last url).
+	unlistedUndecided
+)
+
+// readUnlisted reads a verdict of a check asked although the url's methods list leaves out the
+// method it needs, as the rulebook reads a boot check (Q156).
+func readUnlisted(err error) unlistedReading {
+	switch {
+	case err == nil, IsRateLimitFailure(err), FailedCheck(err) == CheckNotRun, noMethodDefinition(err):
+		return unlistedAsIs
+	case nodeSaysMethodUnknown(err):
+		return unlistedMethodUnknown
+	}
+	switch FailureReason(err) {
+	case ReasonMismatch, ReasonUnauthorized, ReasonSpec:
+		return unlistedAsIs
+	}
+	return unlistedUndecided
+}
+
+// unlistedMethodFailure is a check's failure that costs the url nothing: the node does not know the
+// method, which the url's methods list leaves out. Its text says so before the node's own.
+type unlistedMethodFailure struct {
+	method string
+	err    error
+}
+
+func (e *unlistedMethodFailure) Error() string {
+	return fmt.Sprintf("costs this url nothing: the node does not know %s, which the url's methods list leaves out: %s", e.method, e.err)
+}
+func (e *unlistedMethodFailure) Unwrap() error { return e.err }
+
+// settleUnlisted reads each verdict of a check the url was asked although its methods list leaves
+// out the method the check needs (unlisted, from leaveToSiblings), kept or run, as the rulebook
+// reads a boot check (Q156: "fail = a wrong chain id, or a C3 row saying the method is unknown
+// (that method's route only); inconclusive = ... the URL keeps its state"; Part I: no boot check
+// removes the last provider that can serve a method).
+//
+// A method-unknown failure costs the url what a Warning check costs: nothing, and it is published
+// (admit's warning, the health row). A failure that decided nothing is undecided: it holds the url
+// out of rotation, still a route's last url, and a retry runs it on the backoff (holdsUndecided). A
+// wrong value fails the url as it always has. The reading rests on the verdict alone, so a verdict a
+// retry keeps reads as it did when it ran; only one that ran this pass is logged.
+func settleUnlisted(checks []checkOutcome, unlisted map[string]string, logName string) {
+	for i := range checks {
+		method, outside := unlisted[verdictKey(checks[i].verification)]
+		if !outside {
+			continue
+		}
+		check := &checks[i]
+		switch readUnlisted(check.err) {
+		case unlistedMethodUnknown:
+			check.verification.Severity = spectypes.ParseValue_Warning
+			var settled *unlistedMethodFailure
+			if !errors.As(check.err, &settled) {
+				check.err = &unlistedMethodFailure{method: method, err: check.err}
+			}
+			if !check.kept {
+				utils.FormatInfo("keeping this node url for its listed methods: the node does not know a check's method, which its methods list leaves out",
+					utils.LogAttr("endpoint", logName),
+					utils.LogAttr("verification", check.verification.Name),
+					utils.LogAttr("method", method),
+				)
+			}
+		case unlistedUndecided:
+			check.undecided = true
+			if !check.kept {
+				utils.FormatWarning("holding this node url as a route's last url until a check passes: the check, whose method its methods list leaves out, decided nothing", check.err,
+					utils.LogAttr("endpoint", logName),
+					utils.LogAttr("verification", check.verification.Name),
+					utils.LogAttr("method", method),
+				)
+			}
+		}
+	}
 }
 
 // resolveBorrowed gives each check a url left to another url that url's verdict in this pass,
