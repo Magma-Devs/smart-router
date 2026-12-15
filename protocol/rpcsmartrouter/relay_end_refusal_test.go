@@ -134,6 +134,10 @@ func TestRelayEnd_ARefusedGRPCRequestsVerdictIsNotReadFromTheCallersValue(t *tes
 	}
 }
 
+// refusedStreamNoCallWindow is how long a test watches a node for a call that a refused request must
+// never make.
+const refusedStreamNoCallWindow = 500 * time.Millisecond
+
 // countingStreamUpstream is a gRPC node that counts the calls that reach it, a stream whose request
 // never came included, and refuses each with UNIMPLEMENTED.
 func countingStreamUpstream(t *testing.T) (addr string, calls *atomic.Int32) {
@@ -184,7 +188,9 @@ func TestSubscriptionRelayEnd_ARequestTheRouterRefusesIsNotSent(t *testing.T) {
 			if tc.wantClaim != "" {
 				require.Contains(t, err.Error(), tc.wantClaim, "premise: the parser's words are in the error")
 			}
-			require.Zero(t, calls.Load(), "the node gets no call")
+			// A stream opened and closed without its message reaches the node a moment after the manager
+			// returns, so the node is watched for a while, not read once.
+			require.Never(t, func() bool { return calls.Load() > 0 }, refusedStreamNoCallWindow, 10*time.Millisecond, "the node gets no call")
 			require.Equal(t, 1, chainlib.SubscriptionUpstreamFrom(ctx).Record().Tries, "premise: the walk's one try")
 
 			server := &RPCSmartRouterServer{listenEndpoint: &routersession.RPCEndpoint{ChainID: "SUI", ApiInterface: spectypes.APIInterfaceGrpc}}
