@@ -7,6 +7,7 @@ import (
 	"unicode/utf8"
 
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
+	"github.com/magma-Devs/smart-router/utils"
 )
 
 // RESTBodyIsOpaque reports whether a REST request body is bytes no log line reads as text, so a line
@@ -59,11 +60,13 @@ func OpaqueBodyForLog(length int) string {
 // however often the body repeats it, and places that overlap go under one marker: a piece inside the
 // body goes with it, and no piece is read in a marker the redaction wrote. Searching for each piece
 // in turn cost the number of pieces times the length of the text: a 4 MiB body of "AAAAAAAA\x00" over
-// and over has 466,033 pieces.
+// and over has 466,033 pieces. The values the configuration registered as secrets are withheld
+// first (utils.RedactRegisteredSecrets), so that no piece taken out overlaps one.
 func RedactOpaqueBody(text string, body []byte) string {
 	if len(body) == 0 || text == "" {
 		return text
 	}
+	text = utils.RedactRegisteredSecrets(text)
 	whole := string(body)
 	return redactValues(text, append(opaqueBodyPieces(whole), whole))
 }

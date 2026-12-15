@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"net/url"
 	"strings"
+
+	"github.com/magma-Devs/smart-router/utils"
 )
 
 // restSignedValueMinLength is the shortest value of a REST write's request that a log line's text
@@ -28,12 +30,15 @@ func (rm *RestMessage) CarriesSignedBytes() bool {
 // encoding. A body that is neither JSON nor a form (Aptos's BCS, raw CBOR: RESTBodyIsOpaque) is
 // taken out whole and by each piece of it that reads as text (RedactOpaqueBody), since neither rule
 // reads binary, in the same pass as the values: where a piece, the body and a value overlap, the
-// stretch they cover goes under one marker. Redact before cutting a text to a log's length: a cut
-// inside the bytes can leave a piece no rule matches. A read's text is returned as is.
+// stretch they cover goes under one marker. The values the configuration registered as secrets
+// are withheld before all of this (utils.RedactRegisteredSecrets), so that no value or piece taken
+// out overlaps one. Redact before cutting a text to a log's length: a cut inside the bytes can leave
+// a piece no rule matches. A read's text is returned as is.
 func (rm *RestMessage) RedactSignedBytes(text string) string {
 	if !rm.CarriesSignedBytes() || text == "" {
 		return text
 	}
+	text = utils.RedactRegisteredSecrets(text)
 	patterns := restSignedValueForms(restRequestSignedValues(rm.Msg), len(text))
 	if RESTBodyIsOpaque(RESTContentType(rm.GetHeaders()), rm.Msg) {
 		whole := string(rm.Msg)

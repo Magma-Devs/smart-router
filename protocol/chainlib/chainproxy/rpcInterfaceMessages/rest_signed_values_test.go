@@ -14,6 +14,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/magma-Devs/smart-router/utils"
 	"github.com/stretchr/testify/require"
 
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
@@ -846,4 +847,28 @@ func randomString(r *rand.Rand, alphabet string, length int) string {
 		out[i] = characters[r.IntN(len(characters))]
 	}
 	return string(out)
+}
+
+// The values the configuration registered as secrets come out of a write's text before the write's
+// own values and an opaque body's pieces, so a value or a piece that overlaps one takes no part of
+// it, and the line keeps none of it once RedactSecrets has read it, as every log line does.
+func TestRedactSignedBytes_TheRegisteredSecretsComeOutFirst(t *testing.T) {
+	// The registry is the process's own; this value appears in no other test of this package.
+	const key = "NODEKEY93XQ7SECRET"
+	utils.RegisterSecrets(key)
+	inURL := `Post "https://eth.example.com/v2/` + key + `": EOF`
+	for _, c := range []struct{ name, text, value, want string }{
+		{"a value that ends inside the secret", inURL, "example.com/v2/N", `Post "https://eth.example.com/[redacted]": EOF`},
+		{"a value that starts inside the secret", "bad key " + key + "=0 for tx", "SECRET=0 for", "bad key [redacted]=0 for tx"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			require.Contains(t, c.text, c.value, "setup: the value overlaps the secret")
+			write := &RestMessage{Msg: []byte(`{"tx_bytes":"` + c.value + `"}`), IsWrite: true}
+			require.Equal(t, c.want, utils.RedactSecrets(write.RedactSignedBytes(c.text)))
+		})
+	}
+	t.Run("an opaque body's piece that ends inside the secret", func(t *testing.T) {
+		body := []byte("\x00\x01example.com/v2/N\x00")
+		require.Equal(t, `Post "https://eth.example.com/[redacted]": EOF`, utils.RedactSecrets(RedactOpaqueBody(inURL, body)))
+	})
 }
