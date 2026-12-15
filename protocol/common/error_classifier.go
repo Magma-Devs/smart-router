@@ -821,24 +821,35 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 		{CodeAndMessage(-32090, "too many requests"), RouterErrorNodeRateLimited},
 		{CodeAndMessage(-32007, "request limit reached"), RouterErrorNodeRateLimited},
 
-		// Chain transaction errors — matchers cover Geth, Erigon, and Nethermind variants
-		{MessageContains("nonce too low"), RouterErrorChainNonceTooLow},
-		{MessageContains("nonce is too low"), RouterErrorChainNonceTooLow}, // Nethermind processor
-		{MessageContains("nonce too high"), RouterErrorChainNonceTooHigh},
-		{MessageContains("nonce is too high"), RouterErrorChainNonceTooHigh},                // Nethermind processor
-		{MessageContains("insufficient funds"), RouterErrorChainInsufficientFunds},          // Geth + Erigon
-		{MessageContains("insufficientfunds"), RouterErrorChainInsufficientFunds},           // Nethermind PascalCase
-		{MessageContains("insufficient maxfeeper"), RouterErrorChainInsufficientFunds},      // Nethermind: "insufficient MaxFeePerGas..."
-		{MessageContains("insufficient sender balance"), RouterErrorChainInsufficientFunds}, // Nethermind
-		{MessageContains("intrinsic gas too low"), RouterErrorChainGasTooLow},               // Geth
-		{MessageContains("intrinsicgas"), RouterErrorChainGasTooLow},                        // Erigon: "IntrinsicGas"
-		{MessageContains("gas limit below intrinsic gas"), RouterErrorChainGasTooLow},       // Nethermind
-		{MessageContains("exceeds block gas limit"), RouterErrorChainGasLimitExceeded},
-		{MessageContains("replacement transaction underpriced"), RouterErrorChainTxReplacementUnderpriced},
-		{MessageContains("could not replace existing tx"), RouterErrorChainTxReplacementUnderpriced}, // Erigon
-		{MessageContains("transaction underpriced"), RouterErrorChainTxUnderpriced},                  // Geth
-		{MessageContains("underpriced"), RouterErrorChainTxUnderpriced},                              // Erigon: bare "underpriced"
-		{MessageContains("fee too low"), RouterErrorChainTxUnderpriced},                              // Erigon: "fee too low"
+		// Chain transaction errors, in the EVM node software's words (Geth, Erigon, Nethermind), so read
+		// on a chain that serves EVM JSON-RPC (rulebook R-0.2), as the duplicate rows below are. Each
+		// verdict ends the request on the first node, and none blames it: read on every chain, any
+		// chain's error that happened to say "nonce too low" or "underpriced", a read's included, was
+		// the EVM verdict (MAG-5854). Another chain's own words for the same refusals are its rows:
+		// XRPL tefPAST_SEQ and terPRE_SEQ, Starknet 52 to 54, the Cosmos SDK's sequence and fee rows
+		// and its broadcast codes, bitcoind's -6, -25 and -26, Stellar's TRY_AGAIN_LATER.
+		{onlyWhereEVMJSONRPC(MessageContains("nonce too low")), RouterErrorChainNonceTooLow},
+		{onlyWhereEVMJSONRPC(MessageContains("nonce is too low")), RouterErrorChainNonceTooLow}, // Nethermind processor
+		{onlyWhereEVMJSONRPC(MessageContains("nonce too high")), RouterErrorChainNonceTooHigh},
+		{onlyWhereEVMJSONRPC(MessageContains("nonce is too high")), RouterErrorChainNonceTooHigh}, // Nethermind processor
+		// "insufficient funds" is not the EVM node software's alone, so it is read on every chain: the
+		// Cosmos SDK writes it (x/bank's ErrInsufficientFunds, in a failed abci_query's log, such as a
+		// simulation's), and so do bitcoind's wallet calls (-4 "Insufficient funds", fundrawtransaction)
+		// and Solana's own sentences ("Insufficient funds for fee", "... with insufficient funds for
+		// rent", which its -32002 row reads first unless a batch hides the code).
+		{MessageContains("insufficient funds"), RouterErrorChainInsufficientFunds},                               // Geth + Erigon, and others
+		{onlyWhereEVMJSONRPC(MessageContains("insufficientfunds")), RouterErrorChainInsufficientFunds},           // Nethermind PascalCase
+		{onlyWhereEVMJSONRPC(MessageContains("insufficient maxfeeper")), RouterErrorChainInsufficientFunds},      // Nethermind: "insufficient MaxFeePerGas..."
+		{onlyWhereEVMJSONRPC(MessageContains("insufficient sender balance")), RouterErrorChainInsufficientFunds}, // Nethermind
+		{onlyWhereEVMJSONRPC(MessageContains("intrinsic gas too low")), RouterErrorChainGasTooLow},               // Geth
+		{onlyWhereEVMJSONRPC(MessageContains("intrinsicgas")), RouterErrorChainGasTooLow},                        // Erigon: "IntrinsicGas"
+		{onlyWhereEVMJSONRPC(MessageContains("gas limit below intrinsic gas")), RouterErrorChainGasTooLow},       // Nethermind
+		{onlyWhereEVMJSONRPC(MessageContains("exceeds block gas limit")), RouterErrorChainGasLimitExceeded},
+		{onlyWhereEVMJSONRPC(MessageContains("replacement transaction underpriced")), RouterErrorChainTxReplacementUnderpriced},
+		{onlyWhereEVMJSONRPC(MessageContains("could not replace existing tx")), RouterErrorChainTxReplacementUnderpriced}, // Erigon
+		{onlyWhereEVMJSONRPC(MessageContains("transaction underpriced")), RouterErrorChainTxUnderpriced},                  // Geth
+		{onlyWhereEVMJSONRPC(MessageContains("underpriced")), RouterErrorChainTxUnderpriced},                              // Erigon: bare "underpriced"
+		{onlyWhereEVMJSONRPC(MessageContains("fee too low")), RouterErrorChainTxUnderpriced},                              // Erigon: "fee too low"
 		// A duplicate submission, in the EVM node software's words, so read on a chain that serves EVM
 		// JSON-RPC (rulebook R-0.2, R-L): an EVM chain, Quai (go-quai keeps geth's ErrAlreadyKnown at
 		// -32000), and a chain of another family whose spec enables eth_sendRawTransaction, such as
@@ -853,8 +864,8 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 		// broadcast it loses (MAG-4032). Word-bounded, so "unknown transaction ..." is not read as a
 		// duplicate.
 		{onlyWhereEVMJSONRPC(MessageRegex(`(?i)\bknown transaction\b`)), RouterErrorChainTxAlreadyKnown},
-		{MessageContains("txpool is full"), RouterErrorChainMempoolFull},
-		{MessageContains("max fee per gas less than block base fee"), RouterErrorChainMaxFeeBelowBase},
+		{onlyWhereEVMJSONRPC(MessageContains("txpool is full")), RouterErrorChainMempoolFull},
+		{onlyWhereEVMJSONRPC(MessageContains("max fee per gas less than block base fee")), RouterErrorChainMaxFeeBelowBase},
 		// Node is still catching up to the chain head. NEAR carries its own
 		// Tier-2 matcher (CHAIN_NEAR_NOT_SYNCED_YET), so this Tier-1 matcher
 		// only fires for chains that surface a generic string message. The
@@ -981,25 +992,20 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 	TransportREST: {
 		// ORDER IS THE CONTRACT HERE. First match wins, so the rows are arranged
 		// specific-to-general: what the node SAID, then what status it used. A status code is
-		// the fallback, never the specialisation — the reverse order silently reclassified
-		// anything whose body carried a specific message under a generic status (a 400 saying
-		// "method not allowed" or "route not found" lost its route-refusal verdict and was
-		// returned as the caller's bad request instead of going to another provider).
+		// the fallback, never the specialisation.
 		//
 		// Evidence for every row is recorded in MAG-3972, MAG-3974 and MAG-3976 (twelve families
 		// probed live 2026-09-27).
-
-		// --- 1. What the node said: the route does not exist, whoever answered. ---
-		{MessageContains("endpoint not found"), RouterErrorNodeEndpointNotFound},
-		{MessageContains("route not found"), RouterErrorNodeEndpointNotFound},
-		{MessageContains("path not found"), RouterErrorNodeEndpointNotFound},
-		{MessageContains("method not allowed"), RouterErrorNodeMethodNotAllowed},
+		//
+		// A body that names a missing route or a disallowed method ("route not found", "method not
+		// allowed") has no row of its own: the status decides it, a 404 as data this node does not
+		// hold, a 405 as a method this node does not allow, a 400 as the caller's.
 
 		// What one node software says (the Substrate sidecar, the Cosmos gRPC-gateway, nodeos,
 		// MultiversX) is not here: those rows are chain rows, keyed by family and interface in
 		// chainInterfaceErrorMappings, and run before this table (MAG-5253).
 
-		// --- 2. The status, as the fallback: 4xx that describe the request. ---
+		// --- The status, as the fallback: 4xx that describe the request. ---
 		// Non-retryable and never the endpoint's fault, so a read returns the answer as-is
 		// without a second attempt and nothing is scored.
 		{CodeEquals(400), RouterErrorUserInvalidRequest},

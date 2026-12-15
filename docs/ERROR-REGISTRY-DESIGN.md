@@ -68,7 +68,7 @@ Errors returned by the blockchain node itself (not execution/state errors).
 | 2006 | `NODE_SERVICE_UNAVAILABLE` | Node temporarily unavailable | Yes | HTTP 503 |
 | 2007 | `NODE_SYNCING` | Node is syncing/catching up | Yes | MessageContains("node is syncing" / "catching up to the chain") |
 | 2008 | `NODE_UNIMPLEMENTED` | Method not implemented on this node; another provider may serve it (SubCategoryNodeCapability, MAG-2771) | Yes | gRPC 12, HTTP 501 |
-| 2009 | `NODE_ENDPOINT_NOT_FOUND` | Endpoint not found on this node; another provider may serve it (SubCategoryNodeCapability, MAG-2771) | Yes | REST message rows ("endpoint/route/path not found"); JSON-RPC and gRPC `HTTPStatusContains(404)`. A REST HTTP 404 is 2017 — see §9 |
+| 2009 | `NODE_ENDPOINT_NOT_FOUND` | Endpoint not found on this node; another provider may serve it (SubCategoryNodeCapability, MAG-2771) | Yes | JSON-RPC and gRPC `HTTPStatusContains(404)`. A REST HTTP 404 is 2017 — see §9. A REST body that names a missing route has no row of its own: its status decides it |
 | 2010 | `NODE_METHOD_NOT_ALLOWED` | HTTP method not allowed by this node; another provider may serve it (SubCategoryNodeCapability, MAG-2771) | Yes | HTTP 405 |
 | 2011 | `NODE_LIMIT_EXCEEDED` | Request exceeds node limit (e.g., eth_getLogs range) (SubCategoryRateLimit) | No | JSON-RPC -32005 |
 | 2012 | `NODE_RESOURCE_NOT_FOUND` | Resource not found at node level (SubCategoryDataScope) | Yes | JSON-RPC -32001; XRP `actNotFound`, `entryNotFound`, `objectNotFound` and the other account/object/credential not-found names (MAG-4817) |
@@ -347,12 +347,18 @@ SDK), the Substrate chains with an EVM and VeChain serve it; TRX's spec disables
 `eth_sendRawTransaction`, so TRX does not. `init` builds the generic table twice, with these rows and
 without them, and `ClassifyErrorIn` picks one by the chain's scope (`genericErrorMappingsFor`). A caller
 that knows the chain classifies with `ChainScopeOf(chainID)`; one that knows only the family gets
-`FamilyScope`, which serves EVM JSON-RPC on `EVM` and `Quai` alone. `onlyOn` scopes a row to families.
+`FamilyScope`, which serves EVM JSON-RPC on `EVM` and `Quai` alone. A chain proxy's error handler
+(chainlib's `handleAndClassify`) knows its chain and reads by its spec too. `ShouldRetryError` knows no
+chain and reads none of these rows: the sender has already wrapped the error with the verdict it read in
+the chain's scope, and a verdict that is not retried decides before any text is read. `onlyOn` scopes a
+row to families.
 
 | row | read on | elsewhere |
 | --- | --- | --- |
 | "already known", "AlreadyKnown", "known transaction" → `CHAIN_TX_ALREADY_KNOWN` | chains that serve EVM JSON-RPC | the chain's own duplicate row (XRPL `tefALREADY`, Bitcoin -27, Starknet 59), else no verdict from these words (MAG-5489) |
 | geth's refusals of the transaction itself, under its -32000: its bytes ("typed transaction too short", an rlp error that names a transaction type, a value over 256 bits), its signature ("invalid sender: …"), a protocol limit or its blobs → `CHAIN_TX_REJECTED`, `CHAIN_INVALID_SIGNATURE`, `CHAIN_GAS_LIMIT_EXCEEDED`, `CHAIN_GAS_TOO_LOW`, `CHAIN_TX_UNDERPRICED` (MAG-5268) | chains that serve EVM JSON-RPC | no verdict from these words |
+| The transaction words of geth, Erigon and Nethermind: "nonce too low", "nonce is too low" → `CHAIN_NONCE_TOO_LOW`; "nonce too high", "nonce is too high" → `CHAIN_NONCE_TOO_HIGH`; "InsufficientFunds", "insufficient MaxFeePerGas", "insufficient sender balance" → `CHAIN_INSUFFICIENT_FUNDS`; "intrinsic gas too low", "IntrinsicGas", "gas limit below intrinsic gas" → `CHAIN_GAS_TOO_LOW`; "exceeds block gas limit" → `CHAIN_GAS_LIMIT_EXCEEDED`; "replacement transaction underpriced", "could not replace existing tx" → `CHAIN_TX_REPLACEMENT_UNDERPRICED`; "transaction underpriced", "underpriced", "fee too low" → `CHAIN_TX_UNDERPRICED`; "txpool is full" → `CHAIN_MEMPOOL_FULL`; "max fee per gas less than block base fee" → `CHAIN_MAX_FEE_BELOW_BASE` (MAG-5854) | chains that serve EVM JSON-RPC | the chain's own row for the same refusal (XRPL `tefPAST_SEQ` and `terPRE_SEQ`, Starknet 52 to 54, the Cosmos SDK's sequence and fee rows and broadcast codes, bitcoind -6, -25 and -26, Stellar `TRY_AGAIN_LATER`), else no verdict from these words: `UNKNOWN_ERROR` under a 2xx, and under any other status the status decides. The slot-already-used signatures still read "nonce too low" on every chain (§5.2 of the PRD) |
+| "insufficient funds" → `CHAIN_INSUFFICIENT_FUNDS` | every chain: not the EVM node software's words alone. The Cosmos SDK writes them (x/bank, in a failed `abci_query`'s log, such as a simulation's), bitcoind's wallet calls do (-4 from `fundrawtransaction`), and Solana's own sentences carry them | |
 | -32000 → `NODE_SERVER_ERROR` | chains that serve EVM JSON-RPC | `UNKNOWN_ERROR` under a 2xx, retried and not blamed; under any other status the status decides (MAG-5248 items 2 and 3) |
 
 ### Transport Types
@@ -481,8 +487,10 @@ var ChainErrorMappings = map[ChainFamily][]ChainErrorMapping{
 // Tier 1: Generic semantic (fallback), partitioned by transport type
 var GenericErrorMappings = map[TransportType][]GenericMapping{
     TransportJsonRPC: {
-        {MessageContains("nonce too low"),          CHAIN_NONCE_TOO_LOW},
-        {MessageContains("insufficient funds"),     CHAIN_INSUFFICIENT_FUNDS},
+        // The EVM node software's transaction words are all scoped like this one (§3, MAG-5854):
+        // "nonce too high", "underpriced", "txpool is full" and the rest, not listed here.
+        {onlyWhereEVMJSONRPC(MessageContains("nonce too low")), CHAIN_NONCE_TOO_LOW}, // scoped: see §3
+        {MessageContains("insufficient funds"),     CHAIN_INSUFFICIENT_FUNDS},  // every chain: see §3
         {MessageContains("execution reverted"),     CHAIN_EXECUTION_REVERTED},
         {onlyWhereEVMJSONRPC(MessageContains("already known")), CHAIN_TX_ALREADY_KNOWN}, // scoped: see §3
         {MessageContains("missing trie node"),      CHAIN_STATE_PRUNED},
@@ -729,7 +737,7 @@ _Blocked on protocol upgrade: sdkerrors carry ABCI codes used in the gRPC wire f
 
 5. **`RouterError` is a classification struct that also implements `error`.** It implements `Error()`, `Is()`, and `ABCICode()`. It is metadata *about* an error — used for logging, metrics, and retry decisions — but it can also participate in `errors.Is` chains. To attach classification to a real error (so both the original message and the classification travel together), use `RouterWrappedError` via `NewRouterError(classified, originalErr.Error())`. Callers use `errors.As(err, &RouterWrappedError{})` to extract the `*RouterError` from a wrapped error. _(Updated in Phase 7 — original design had RouterError as pure metadata; reversed to enable retry/health decisions via errors.Is.)_
 
-6. **Transport-scoped generic matching**: `ClassifyError` accepts a `TransportType` parameter. Generic (Tier 1) matchers are partitioned by transport (JSON-RPC, REST, gRPC) so that EVM/JSON-RPC chains never evaluate gRPC matchers and vice versa. Within a transport, a row in one node software's words reads only the chains that run it (§3, scoped generic rows): the EVM node software's duplicate rows and its -32000 read the chains that serve EVM JSON-RPC, by family or by spec (MAG-5489).
+6. **Transport-scoped generic matching**: `ClassifyError` accepts a `TransportType` parameter. Generic (Tier 1) matchers are partitioned by transport (JSON-RPC, REST, gRPC) so that EVM/JSON-RPC chains never evaluate gRPC matchers and vice versa. Within a transport, a row in one node software's words reads only the chains that run it (§3, scoped generic rows): the EVM node software's duplicate rows, its transaction words and its -32000 read the chains that serve EVM JSON-RPC, by family or by spec (MAG-5489, MAG-5854).
 
 7. **Unsupported methods use `SubCategoryUnsupportedMethod`.** Codes 2001, 2008, 2009, and 2010 have `SubCategory: SubCategoryUnsupportedMethod`. This replaces the current pattern-matching approach (`IsUnsupportedMethodError`, `IsUnsupportedMethodMessage`) with a subcategory check via `RouterError.SubCategory.IsUnsupportedMethod()`. The special behavior (zero CU, cached response, no provider scoring) is derived from the subcategory. The retry short-circuit itself runs off the registry's `Retryable` flag — see Decision 10. _(Note: 2002 `NODE_METHOD_NOT_SUPPORTED` was removed from this list during Phase 7 review — it represents a method that exists but is disabled on this node, which is a retryable condition on a different provider. It has `Retryable: true` and no subcategory.)_ _(Superseded by decision 11: no registered code carries `SubCategoryUnsupportedMethod` any more.)_
 
@@ -827,10 +835,19 @@ POST to Cosmos SDK's broadcast path), relayed and retried as a read, is no read 
 (`RestMessage.IsRead`): it sends a transaction, and makes no deciding attempt.
 
 **Order is the contract.** Rows run specific-to-general: what the node *said*, then what status it
-used. A status code is the fallback, never the specialisation. The reverse order silently
-reclassified anything whose body carried a specific message under a generic status — a 400 saying
-"method not allowed" or "route not found" lost its route-refusal verdict and was returned as the
-caller's bad request instead of going to another provider.
+used. A status code is the fallback, never the specialisation.
+
+**A missing route or a disallowed method is read by its status.** No generic REST row reads "endpoint
+not found", "route not found", "path not found" or "method not allowed" in a body, so the generic
+rows below decide such a reply by its status, as they decide any other: a 404 is
+`NODE_DATA_NOT_HELD`, retried and not blamed; a 405 `NODE_METHOD_NOT_ALLOWED` and a 501
+`NODE_UNIMPLEMENTED`, retried and not blamed; a 400, 413, 422 or another status the table files as
+the caller's is not retried; a 408 and every 5xx but 501 are retried and blamed. No row claims a JSON
+500 with these words as the node's answer, so a REST write whose every copy answered one gets the
+router's `OUTCOME_UNKNOWN`. Routers up to v1.8.0 read those phrases under any status as
+`NODE_ENDPOINT_NOT_FOUND` or `NODE_METHOD_NOT_ALLOWED`, retried and not blamed, and forwarded such a
+JSON 500 to a write's client as the node's answer. A 5xx whose body was not JSON, or whose status may
+have passed the request on (a gateway's 502 or 504), was still struck by its status.
 
 **What one node software writes is a chain row.** The Substrate sidecar, the Cosmos gRPC-gateway,
 nodeos and MultiversX each word their errors their own way, so their rows are keyed by chain family
@@ -900,8 +917,6 @@ The generic REST rows, for every chain:
 
 | matched on | code | retried | at fault |
 | --- | --- | --- | --- |
-| body: "endpoint/route/path not found" | `NODE_ENDPOINT_NOT_FOUND` | yes | no (node-capability) |
-| body: "method not allowed" | `NODE_METHOD_NOT_ALLOWED` | yes | no (node-capability) |
 | `400` `406` `411` `412` `414`–`417` `428` `431` | `USER_INVALID_REQUEST` | no | no |
 | `401` `402` `403` `407` `426` `451` | `NODE_ACCESS_DENIED` (2018); a read's `407` `426` `451`: `NODE_UNRECOGNIZED_ERROR` (2020, §9.6) | yes | no (node-capability) |
 | `404` | `NODE_DATA_NOT_HELD` | yes | no (data-scope) |
@@ -968,7 +983,7 @@ not at fault, and on a broadcast a sibling's acceptance still wins. A body no su
 A JSON `500` is claimed too, whenever its verdict does not put the endpoint at fault (MAG-4061),
 whichever row gives it: a REST chain row (§9.1: a Cosmos pruned height or malformed address, a Sidecar
 unknown block hash, a MultiversX missing transaction), a family row (a Cosmos `account sequence
-mismatch` on `/cosmos/tx/v1beta1/simulate`, `insufficient fees`) or a generic one. Those verdicts
+mismatch` on `/cosmos/tx/v1beta1/simulate`, `insufficient fees`). Those verdicts
 already took no strike, but the session release read the `500` before them and scored the endpoint
 as failed, so it lost availability on every such answer: a client asking for a pruned height, or a
 wallet simulating with a stale sequence, lowered the score of every endpoint it reached. A claimed

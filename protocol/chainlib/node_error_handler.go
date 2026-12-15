@@ -395,7 +395,7 @@ func emitClassificationTelemetry(nodeError error, classified *common.RouterError
 func handleAndClassify(ctx context.Context, nodeError error, transport common.TransportType, chainFamily common.ChainFamily, chainID string, apiInterface string, geh *genericErrorHandler) error {
 	// Step 1: classify. Use the details variant so log/metric carries the
 	// real JSON-RPC / gRPC / HTTP code and the inner error message.
-	classified, errorCode, errorMessage := ClassifyNodeErrorWithDetails(nodeError, chainFamily, transport)
+	classified, errorCode, errorMessage := ClassifyNodeErrorWithDetailsIn(nodeError, handlerScope(chainFamily, chainID), transport)
 	// Who sent the attempt is the ctx's tag: the router's own checks tag theirs (MAG-5598).
 	origin := common.ErrorOriginOf(ctx, apiInterface)
 
@@ -421,6 +421,19 @@ func handleAndClassify(ctx context.Context, nodeError error, transport common.Tr
 	// invariant; otherwise we emit our structured log as the sole entry.
 	emitClassificationTelemetry(named, classified, chainID, origin, errorCode, errorMessage, parsed != nil)
 	return parsed
+}
+
+// handlerScope is the scope a chain proxy's error handler reads a node's error in: its chain's family,
+// and the EVM node software's rows wherever the chain serves EVM JSON-RPC, by its family or by its
+// spec (common.ChainScopeOf), as the router's direct senders read it. A chain of another family whose
+// spec enables eth_sendRawTransaction, such as Sei on the Cosmos SDK family, writes geth's words
+// (MAG-5489, MAG-5854).
+func handlerScope(chainFamily common.ChainFamily, chainID string) common.ChainScope {
+	scope := common.FamilyScope(chainFamily)
+	if chainID != "" && common.ChainScopeOf(chainID).ServesEVMJSONRPC {
+		scope.ServesEVMJSONRPC = true
+	}
+	return scope
 }
 
 // nodeErrorHandler classifies a node's error by the transport its proxy speaks: REST and
