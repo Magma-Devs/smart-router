@@ -275,36 +275,21 @@ func TestCustomerOutcome_ACallersErrorCountsAgainstNoProvider(t *testing.T) {
 // Test 2 with a chain's not-found row (a C3 verdict whose reason is not_found) from every provider
 // asked: a success beside not_found="true". The row is Solana's -32009, a slot skipped or missing in
 // long-term storage (CHAIN_SOLANA_MISSING_LONG_TERM), the not-found row ticket 5279 is about and the
-// only one left once it lands; NEAR's UNKNOWN_BLOCK, Starknet's 24 and 29 and bitcoind's other -5 then
-// keep failing over as pruned and behind rows. Until ticket 5279's registry is on this tree -32009
-// declares no reason, and bitcoind's other -5 is the not-found row instead. Each case runs while its
-// verdict is one, and at least one must. NEAR's C2 and C5 are counted as the caller's error and a
-// provider fault, and test 7's unmatched -32000 as unknown.
+// only one; NEAR's UNKNOWN_BLOCK, Starknet's 24 and 29 and bitcoind's other -5 keep failing over as
+// pruned and behind rows. NEAR's C2 and C5 are counted as the caller's error and a provider fault,
+// and test 7's unmatched -32000 as unknown.
 func TestCustomerOutcome_NotFoundRow(t *testing.T) {
 	rand.InitRandomSeed()
-	ran := 0
-	for _, row := range []struct {
-		name, chainID, request, reply string
-		verdict                       *common.RouterError
-	}{
-		{"Solana's -32009", "SOLANA", solanaGetBlockOfSlotOne, solanaSlotMissing, common.RouterErrorChainSolanaMissingLongTerm},
-		{"bitcoind's other -5, until ticket 5279", "BTC", bitcoindGetTxOutProof20, bitcoindTxNotYetInBlockV2, common.RouterErrorChainBitcoinInvalidAddressOrKey},
-	} {
-		t.Run(row.name, func(t *testing.T) {
-			if row.verdict.Reason != spectypes.ErrorReasonNotFound {
-				t.Skipf("%s is no not-found row in this tree's registry (reason %q)", row.verdict.Name, row.verdict.Reason)
-			}
-			ran++
-			counters := newOutcomeCounters(t)
-			server, hits, _ := threeProviderRouter(t, row.chainID, provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, row.chainID),
-				func(int64) upstreamReply { return upstreamReply{http.StatusOK, row.reply} })
-			counters.on(server)
-			_, _, _ = counters.sendCounted(t, server, "", row.request, http.MethodPost, outcomeEthWaitShort)
-			require.Positive(t, hits.Load(), "a provider was asked")
-			counters.requireCountedOnce(t, counted{outcome: "answer", notFound: "true"})
-		})
-	}
-	require.Positive(t, ran, "a chain's not-found row was counted")
+	t.Run("Solana's -32009", func(t *testing.T) {
+		require.Equal(t, spectypes.ErrorReasonNotFound, common.RouterErrorChainSolanaMissingLongTerm.Reason, "setup: -32009 is a not-found row")
+		counters := newOutcomeCounters(t)
+		server, hits, _ := threeProviderRouter(t, "SOLANA", provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "SOLANA"),
+			func(int64) upstreamReply { return upstreamReply{http.StatusOK, solanaSlotMissing} })
+		counters.on(server)
+		_, _, _ = counters.sendCounted(t, server, "", solanaGetBlockOfSlotOne, http.MethodPost, outcomeEthWaitShort)
+		require.Positive(t, hits.Load(), "a provider was asked")
+		counters.requireCountedOnce(t, counted{outcome: "answer", notFound: "true"})
+	})
 	registerNEARFamilies(t)
 	for _, tc := range []struct {
 		name    string

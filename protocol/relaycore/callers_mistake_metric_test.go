@@ -82,12 +82,8 @@ func TestRelayProcessor_ACallersMistakeIsNoProvidersNodeError(t *testing.T) {
 // ClassOfAnswer reads failureKindOf's order and tells an answer no rule recognises apart from a
 // provider fault: only positive evidence makes a provider fault.
 func TestClassOfAnswer(t *testing.T) {
-	// A chain's not-found row: Solana's -32009 once ticket 5279's registry is on this tree, the only
-	// one left then; before it -32009 declares no reason, and bitcoind's other -5 is the row.
+	// A chain's not-found row: Solana's -32009, the only one (ticket 5279).
 	notFoundRow := common.RouterErrorChainSolanaMissingLongTerm
-	if notFoundRow.Reason != spectypes.ErrorReasonNotFound {
-		notFoundRow = common.RouterErrorChainBitcoinInvalidAddressOrKey
-	}
 	require.Equal(t, spectypes.ErrorReasonNotFound, notFoundRow.Reason, "setup: %s is a not-found row", notFoundRow.Name)
 	for _, tc := range []struct {
 		name    string
