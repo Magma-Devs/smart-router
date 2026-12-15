@@ -102,11 +102,12 @@ type grpcActiveSubscription struct {
 	lastRestoredAt atomic.Int64
 
 	// walk is the walk that placed the stream (subscribeWalk), kept until the stream delivers its
-	// first message or ends: a stream the node ends before its first message is that attempt
-	// failing, and the walk goes on from it (moveRefusedStream). Nil once the stream answered, for a
-	// stream a restore opened, and for a replacement opened in the background
-	// (replaceInBackground). Read and written only by the goroutine that owns the stream: its
-	// listener, then the goroutine the listener hands the subscription to.
+	// first message or ends: a stream the node ends before its first message, and before it has
+	// stayed up for the manager's restoreStableAfter, is that attempt failing, and the walk goes on
+	// from it (moveRefusedStream). Nil once the stream answered, for a stream a restore opened, and
+	// for a replacement opened in the background (replaceInBackground). Read and written only by
+	// the goroutine that owns the stream: its listener, then the goroutine the listener hands the
+	// subscription to.
 	walk *grpcStreamWalk
 
 	// endErr is the status every client of this subscription is ended with when the router
@@ -133,11 +134,13 @@ type grpcActiveSubscription struct {
 
 // grpcStreamWalk is a new subscription's walk (subscribeWalk) kept on the subscription
 // (grpcActiveSubscription.walk), with what going on with it needs (nextAfterFailure): the client
-// the walk placed the stream for, and whether the request is a write.
+// the walk placed the stream for, and whether the request is a write; and when the stream it placed
+// opened.
 type grpcStreamWalk struct {
 	walk      *subscribeWalk
 	clientKey string
 	isWrite   bool
+	opened    time.Time
 }
 
 // url is endpointURL, read under the subscription's lock: for a caller that holds neither that
@@ -1105,7 +1108,7 @@ func (dgm *DirectGRPCSubscriptionManager) createNewSubscription(
 
 	// Generate IDs
 	activeSub := dgm.newActiveSubscription(endpoint, methodPath, requestData, opened, dgm.idMapper.GenerateRouterID(clientKey))
-	activeSub.walk = &grpcStreamWalk{walk: walk, clientKey: clientKey, isWrite: isWrite}
+	activeSub.walk = &grpcStreamWalk{walk: walk, clientKey: clientKey, isWrite: isWrite, opened: time.Now()}
 	clientRouterID := dgm.idMapper.GenerateRouterID(clientKey)
 	dgm.idMapper.RegisterMapping(clientRouterID, activeSub.routerSubscriptionID)
 
@@ -1405,10 +1408,13 @@ func (dgm *DirectGRPCSubscriptionManager) listenForUpstreamMessages(
 				// A stream the node ended before its first message, with a status that is not the
 				// request's own fault, is the walk's attempt on this endpoint failing: the walk
 				// that placed it, which the stream's first message ends, goes on to the next
-				// endpoint, as it would have past a failed dial.
+				// endpoint, as it would have past a failed dial. Not once the stream has stayed up
+				// for restoreStableAfter: the node accepted it, and a quiet feed can go minutes
+				// without a message, so its end is the stream failing after it opened, which a
+				// restore is for, as a restored stream's is (handleUpstreamDisconnect).
 				walk := activeSub.walk
 				activeSub.walk = nil
-				if walk != nil && streamEndIsAttemptFailure(err) {
+				if walk != nil && time.Since(walk.opened) < dgm.restoreStableAfter && streamEndIsAttemptFailure(err) {
 					reconnectInFlight = true
 					go dgm.moveRefusedStream(ctx, hashedParams, activeSub, walk, err)
 					return
@@ -1583,6 +1589,7 @@ func (dgm *DirectGRPCSubscriptionManager) moveRefusedStream(
 	activeSub.upstreamStream = opened.stream
 	activeSub.methodDescriptor = opened.methodDesc
 	activeSub.endpointURL = endpoint.Url
+	walk.opened = time.Now()
 	activeSub.walk = walk
 	activeSub.lock.Unlock()
 	dgm.lock.Unlock()

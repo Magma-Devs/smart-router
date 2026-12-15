@@ -328,3 +328,34 @@ func TestGRPCSubscribe_ARefusedStreamDoesNotMoveOntoANodeThatHoldsALiveStreamFor
 	require.Equal(t, int32(1), primary2.opened.Load(), "no second stream for the feed on the node that holds one")
 	requireStillOpen(t, live)
 }
+
+// A quiet feed can go minutes without a message. A stream the node ends once it has stayed up for
+// restoreStableAfter was accepted, so its end is not the walk's attempt failing: it is restored on
+// its own endpoint, as main restores it, and the endpoint is not charged with a failed attempt.
+func TestGRPCSubscribe_AQuietStreamTheNodeEndsAfterItWasUpIsRestoredNotMoved(t *testing.T) {
+	end := make(chan struct{})
+	primary1 := startScriptedStreamNode(t, func(n int, stream grpc.ServerStream) error {
+		if n > 1 {
+			return sendOnceAndHold(t, stream, "restored")
+		}
+		select {
+		case <-end:
+			return status.Error(codes.Unavailable, "max connection age reached")
+		case <-stream.Context().Done():
+			return nil
+		}
+	})
+	primary2 := startScriptedStreamNode(t, func(_ int, stream grpc.ServerStream) error { return sendOnceAndHold(t, stream, "moved") })
+	optimizer := &chargingOptimizer{charged: map[string]int{}}
+	manager := newChargedGRPCFailoverManager(t, []string{primary1.addr, primary2.addr}, nil, optimizer)
+	manager.restoreStableAfter = 200 * time.Millisecond
+
+	replies := subscribeHostWith(t, manager, "h", spectypes.SpecCategory{HangingApi: true})
+	require.Eventually(t, func() bool { return primary1.opened.Load() == 1 }, 3*time.Second, 10*time.Millisecond)
+	time.Sleep(2 * manager.restoreStableAfter)
+	close(end)
+
+	require.Equal(t, "restored", awaitStreamPayload(t, replies), "the stream is restored on its own endpoint")
+	require.Zero(t, primary2.opened.Load(), "the stream does not move")
+	require.Zero(t, optimizer.failures()["grpc://"+primary1.addr], "a stream that was up is not charged as a failed attempt")
+}
