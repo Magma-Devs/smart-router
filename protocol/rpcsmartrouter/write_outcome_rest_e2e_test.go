@@ -184,6 +184,10 @@ func TestRESTWrite_UnknownOutcomeIsTheRoutersReply(t *testing.T) {
 	}{
 		{"every copy 503 with the node's JSON", []restCopy{{status: 503, body: tryAgainLater}, {status: 503, body: tryAgainLater}}},
 		{"every copy 500 in plain text", []restCopy{{status: 500, body: "internal error", contentType: "text/plain"}, {status: 500, body: "internal error", contentType: "text/plain"}}},
+		// A JSON 500 whose body names a missing route or a disallowed method is read by its status too:
+		// no row reads those words, so no row claims the 500 as the node's answer.
+		{"every copy a JSON 500 that names a missing route", []restCopy{{status: 500, body: `{"message":"route not found"}`}, {status: 500, body: `{"message":"route not found"}`}}},
+		{"every copy a JSON 500 that names a disallowed method", []restCopy{{status: 500, body: `{"message":"method not allowed"}`}, {status: 500, body: `{"message":"method not allowed"}`}}},
 		{"every copy 502 with a page", []restCopy{{status: 502, body: page, contentType: "text/html"}, {status: 502, body: page, contentType: "text/html"}}},
 		{"every copy 429", []restCopy{{status: 429, body: `{"message":"slow down"}`}, {status: 429, body: `{"message":"slow down"}`}}},
 		{"every copy a bare 404", []restCopy{{status: 404, body: notFound}, {status: 404, body: notFound}}},
@@ -233,7 +237,7 @@ func TestRESTWrite_RejectedByStatusIsTheNodesReply(t *testing.T) {
 	}
 	const refused = `{"message":"refused"}`
 	// A body a route phrase is in: the status decides a write's 401, 402 or 403 whatever the body says
-	// (MAG-5256 Expected 1), where a read's classification would name the route (NODE_ENDPOINT_NOT_FOUND).
+	// (MAG-5256 Expected 1).
 	const routePhrase = `{"message":"route not found"}`
 	for _, c := range []struct {
 		name     string

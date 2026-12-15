@@ -38,8 +38,9 @@ import (
 //	not take, a batch whose requests need different add-ons, a path
 //	no collection of the spec serves, a method the spec switches
 //	off, a named provider not configured, unusable cross-validation
-//	headers, a subscription method sent over HTTP or a batch that
-//	holds one                                                      400   REQUEST_REFUSED [1]
+//	headers, cross-validation only the caller's own headers make
+//	impossible, a subscription method sent over HTTP or a batch
+//	that holds one                                                 400   REQUEST_REFUSED [1]
 //	GET without a WebSocket upgrade, HEAD, PUT, PATCH, DELETE,
 //	TRACE, CONNECT, a method the web framework does not know
 //	(JSON-RPC)                                                     405   REQUEST_REFUSED, Allow: POST
@@ -51,8 +52,8 @@ import (
 //	A body or a header block over the size limit                   400   REQUEST_REFUSED
 //	The pinned provider cannot be asked or has already failed, a
 //	router-providers-block that excludes every provider            [3]   PROVIDER_UNAVAILABLE [5]
-//	No provider can serve the request, cross-validation cannot
-//	be staffed                                                     503   NO_PROVIDERS
+//	No provider can serve the request, cross-validation the
+//	providers cannot staff                                         503   NO_PROVIDERS
 //	No provider answered: refused, dropped, nothing to forward     502   NO_PROVIDER_ANSWER
 //	No provider answered: timed out                                504   NO_PROVIDER_ANSWER
 //	Cross-validation: the providers disagreed, too few answered    [3]   NO_PROVIDER_ANSWER

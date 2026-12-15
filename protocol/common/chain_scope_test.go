@@ -112,7 +112,8 @@ func TestGenericErrorMappings_ReadWithAndWithoutTheEVMJSONRPCRows(t *testing.T) 
 			assert.False(t, wrapped, "%s: %v is still wrapped", transport, mapping.RouterError.Name)
 		}
 	}
-	assert.Equal(t, 23, scopedRows, `the three "already known" rows, -32000 and geth's nineteen refusals of the transaction itself (MAG-5268)`)
+	assert.Equal(t, 41, scopedRows, `the three "already known" rows, -32000, geth's nineteen refusals of the transaction itself (MAG-5268) `+
+		`and the eighteen transaction rows in the EVM node software's words (MAG-5854)`)
 }
 
 // The shadow check reads a family-scoped row by the matcher it wraps (onlyOn), so on its families it

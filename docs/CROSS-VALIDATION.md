@@ -569,8 +569,11 @@ scripts/pre_setups/init_smartrouter_cv_demo.sh --uc5
     all-providers                          sim-1,sim-2,sim-3,sim-4,sim-5,sim-6
 
 [2] STRUCTURAL failure: a caller asks for more providers than exist
+    http status                            400
     status                                 failed
     failure-reason                         insufficient-capacity
+  PASS  refused as the caller's to fix, not as the fleet's 503
+  PASS  the router's REQUEST_REFUSED names the headers to change
   PASS  no provider lists — nothing was queried, and the headers say so
 
 [3] the contrast: a REAL upstream error on a cross-validated method
@@ -599,15 +602,39 @@ The same split is on the metrics side, so alerts can distinguish them without pa
 
 ```
 smartrouter_cross_validation_failures_total{method="eth_getBalance",reason="no-agreement",…} 1
-smartrouter_cross_validation_failures_total{method="eth_getBlockByNumber",reason="insufficient-capacity",…} 1
 smartrouter_cross_validation_failures_total{method="eth_getTransactionCount",reason="diversity-unmet",…} 1
 smartrouter_cross_validation_failures_total{method="eth_call",reason="group-quorum-unmet",…} 1
 ```
+
+Step 2 adds no line here: its refusal is the caller's (see below), and a caller's refusal moves
+no `smartrouter_cross_validation_*` series. A set the providers cannot assemble is counted as
+`insufficient-capacity` or `insufficient-groups`, under the method it refused.
 
 Neither request was retried against a different provider set. That is deliberate: the router
 applies the policy, returns a structured result, and emits metrics; retry, fallback and
 resubmission policy belong to the client, which is the only party that knows what the request
 was for.
+
+Who must act decides the reply's status (MAG-6223). When only the caller's own
+cross-validation headers make the set impossible, the request is the caller's to fix. Two things
+hold then. The headers ask for more than the router has for the request even with every
+provider it holds back in rotation; a configured primary that has not passed its verification yet
+counts as one it has. And the providers in rotation could serve the request without those
+headers: some provider can take it, and it passes under the operator's policy alone, or with no
+cross-validation at all. The router refuses it with HTTP 400 `REQUEST_REFUSED`
+(`INVALID_ARGUMENT` on gRPC), and the sentence names the headers to change. Lowering
+`router-cross-validation-max-participants` or `router-cross-validation-agreement-threshold`, or
+naming more groups, helps; sending it again does not. Every other refusal keeps the fleet's
+reply, whatever the headers asked: a request that fails only because a provider is blocked or
+otherwise out of rotation now, one the providers cannot staff under the operator's policy either,
+and one no provider can take at all. That reply is `503` `NO_PROVIDERS` on REST, JSON-RPC and
+Tendermint RPC, `UNAVAILABLE` on gRPC, and the server error it always was on GraphQL. Either way `failure-reason` is the same `insufficient-capacity` or
+`insufficient-groups`. Only the fleet's refusal is counted in the cross-validation metrics: the
+caller's moves no `smartrouter_cross_validation_*` series, so an alert on `insufficient-capacity`
+does not fire on a caller whose headers ask too much. relay_end records both, with `error_code`
+`USER_INVALID_REQUEST` for the caller's refusal and `PROTOCOL_INSUFFICIENT_PROVIDERS` for the
+fleet's. Like every request that ends in an error to the client, both still count in
+`smartrouter_customer_requests_failed_total`.
 
 ### 5. An outlier is outvoted, not filtered (UC-6)
 

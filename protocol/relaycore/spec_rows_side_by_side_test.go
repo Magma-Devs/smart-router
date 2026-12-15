@@ -51,7 +51,7 @@ func TestResultsManagerReadsANodeErrorThroughTheChainsPolicy(t *testing.T) {
 	require.NoError(t, err)
 	protocolMessage := chainlib.NewProtocolMessage(chainMsg, nil, nil, "", "")
 	usedProviders := routersession.NewUsedProviders(nil)
-	rp := NewRelayProcessor(ctx, nil, RelayProcessorMetrics, chainGetter(chainID), newMockRelayStateMachineWithSelection(protocolMessage, usedProviders, Stateful))
+	rp := NewRelayProcessor(ctx, nil, RelayProcessorMetrics, &RelayProcessorMetricsMock{ChainID: chainID, APIInterface: spectypes.APIInterfaceRest}, newMockRelayStateMachineWithSelection(protocolMessage, usedProviders, Stateful))
 	require.NoError(t, usedProviders.TryLockSelection(ctx))
 	usedProviders.AddUsed(routersession.ConsumerSessionsMap{"gateway@test": &routersession.SessionInfo{}, "node@test": &routersession.SessionInfo{}}, nil)
 
