@@ -640,6 +640,9 @@ func TestCustomerOutcome_ACallersMistakeInsideA5xxIsTheCallersError(t *testing.T
 			if tc.want.outcome == "caller_error" {
 				require.Zero(t, errored, "a caller's mistake is no endpoint error")
 				require.Zero(t, failed, "a caller's mistake is no provider's failed request")
+				// It is the endpoint's answer, where docs/METRICS.md's rows put it.
+				require.Positive(t, counters.sum(t, "rpc_endpoint_total_relays_serviced", nil), "a caller's mistake is the endpoint's answer")
+				require.Positive(t, counters.sum(t, "smartrouter_requests_success_total", nil), "and a provider's successful request")
 				return
 			}
 			require.Positive(t, errored, "the control's provider fault is an endpoint error")
