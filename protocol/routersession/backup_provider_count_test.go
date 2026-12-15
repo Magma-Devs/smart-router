@@ -5,6 +5,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/stretchr/testify/require"
 )
 
@@ -43,6 +44,57 @@ func TestBackupCountForRequest(t *testing.T) {
 	picked, err := csm.getValidConsumerSessionsWithProviderFromBackupProviderList(ctx, 3, ignored, cuForFirstRequest, servicedBlockNumber, "", nil, nil, 0, NewUsedProviders(nil))
 	require.NoError(t, err)
 	require.Len(t, picked, csm.BackupCountForRequest("", nil, "", ctx), "the guard counts exactly what the selector picks")
+}
+
+// TestCrossValidationCountsForRequest pins the one read the request-time capacity guard makes (MAG-6223):
+// the same primaries by group and backups the three separate counts give, for the base collection and
+// for an addon only some providers serve, and beside them every provider held for the route, in
+// rotation or not, and every primary held, whatever its route.
+func TestCrossValidationCountsForRequest(t *testing.T) {
+	csm := createConsumerSessionManagerWithMetrics(nil)
+	primaries := createNamedPairingList("primary-a", "primary-b", "primary-c")
+	primaries[0].GroupLabel, primaries[1].GroupLabel = "east", "east"
+	primaries[2].Endpoints[0].Addons = map[string]struct{}{"archive": {}}
+	backups := createNamedPairingList("backup-a", "backup-b")
+	backups[0].Endpoints[0].Addons = map[string]struct{}{"archive": {}}
+	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, primaries, backups))
+	ctx := context.Background()
+
+	for _, addon := range []string{"", "archive"} {
+		counts := csm.CrossValidationCountsForRequest(addon, nil, "", ctx)
+		require.Equal(t, csm.GroupCountsForRequest(addon, nil, "", ctx), counts.PrimariesByGroup, "addon %q", addon)
+		require.Equal(t, csm.BackupCountForRequest(addon, nil, "", ctx), counts.Backups, "addon %q", addon)
+		providers, groups := csm.ProviderAndGroupCountsForRequest(addon, nil, "", ctx)
+		sum := 0
+		for _, n := range counts.PrimariesByGroup {
+			sum += n
+		}
+		require.Equal(t, providers, sum, "addon %q: the providers are the groups' sum", addon)
+		require.Equal(t, groups, len(counts.PrimariesByGroup), "addon %q: the groups are the map's keys", addon)
+		require.Equal(t, counts.PrimariesByGroup, counts.HeldPrimariesByGroup, "addon %q: every primary is in rotation", addon)
+		require.Equal(t, counts.Backups, counts.HeldBackups, "addon %q: no backup is blocked", addon)
+	}
+	counts := csm.CrossValidationCountsForRequest("", nil, "", ctx)
+	require.Equal(t, 2, counts.PrimariesByGroup["east"], "two primaries in east")
+	require.Len(t, counts.PrimariesByGroup, 2, "east and the default group")
+	require.Equal(t, 2, counts.Backups)
+
+	// A primary and a backup out of rotation leave the counts in rotation and stay in the held ones.
+	require.NoError(t, csm.blockProvider(ctx, "primary-a", BlockReasonExplicitSignal, false, csm.atomicReadCurrentEpoch(), 0, 0, nil))
+	csm.lock.Lock()
+	csm.blockedBackupProviders["backup-b"] = struct{}{}
+	csm.lock.Unlock()
+	counts = csm.CrossValidationCountsForRequest("", nil, "", ctx)
+	require.Equal(t, 1, counts.PrimariesByGroup["east"], "primary-a is out of rotation")
+	require.Equal(t, 1, counts.Backups, "backup-b is blocked")
+	require.Equal(t, map[string]int{"east": 2, common.DefaultProviderGroup: 1}, counts.HeldPrimariesByGroup, "every primary held for the route")
+	require.Equal(t, 2, counts.HeldBackups, "every backup held for the route")
+	require.Equal(t, map[string]int{"east": 2, common.DefaultProviderGroup: 1}, counts.PairedPrimariesByGroup)
+
+	archive := csm.CrossValidationCountsForRequest("archive", nil, "", ctx)
+	require.Equal(t, map[string]int{common.DefaultProviderGroup: 1}, archive.HeldPrimariesByGroup, "only primary-c serves the archive addon")
+	require.Equal(t, 1, archive.HeldBackups, "only backup-a serves the archive addon")
+	require.Equal(t, map[string]int{"east": 2, common.DefaultProviderGroup: 1}, archive.PairedPrimariesByGroup, "every primary held, whatever its route")
 }
 
 // TestUntriedProvidersForRequest: a read's deciding attempt is made only when a provider not yet

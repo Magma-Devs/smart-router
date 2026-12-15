@@ -405,7 +405,7 @@
     {
       "name": "rpc_endpoint_url_block_tracking",
       "type": "gauge",
-      "help": "Whether the router tracks the head of a node url: 1 = tracked, 0 = not tracked by design (the url serves only add-on collections and none of them declares a way to read the head). A url at 0 has no block polls, so its health is known only from the relays it serves.",
+      "help": "Whether the router tracks the head of a node url: 1 = tracked, 0 = not tracked by design (the url serves only add-on collections and none of them declares a way to read the head, or its methods list leaves out the head method while another url of its provider reads the head). A url at 0 has no block polls, so its health is known only from the relays it serves.",
       "labels": [
         "spec",
         "apiInterface",
@@ -2027,7 +2027,7 @@
     },
     {
       "name": "connection_end",
-      "schema": 1,
+      "schema": 2,
       "level": "info",
       "contract": "docs/CONNECTION-END-EVENT.md",
       "fields": [
@@ -2347,6 +2347,11 @@
               "always": false
             },
             {
+              "name": "response_hash",
+              "type": "string",
+              "always": false
+            },
+            {
               "name": "retryable",
               "type": "boolean",
               "always": false
@@ -2527,7 +2532,7 @@
     },
     {
       "name": "subscription_end",
-      "schema": 1,
+      "schema": 2,
       "level": "info",
       "contract": "docs/SUBSCRIPTION-END-EVENT.md",
       "fields": [

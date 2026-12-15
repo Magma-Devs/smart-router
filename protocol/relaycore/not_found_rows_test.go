@@ -27,7 +27,7 @@ func TestResultsSummary_NotFoundRows(t *testing.T) {
 	)
 	for _, tc := range []struct {
 		name      string
-		chain     chainGetter
+		chain     string
 		request   string
 		selection Selection
 		first     string
@@ -75,7 +75,7 @@ func TestResultsSummary_NotFoundRowsInABatch(t *testing.T) {
 	)
 	for _, tc := range []struct {
 		name      string
-		chain     chainGetter
+		chain     string
 		request   string
 		selection Selection
 		first     string

@@ -60,7 +60,9 @@ func IsNotFoundRow(verdict *RouterError) bool {
 // an error with no integer code or an error of any other verdict is not: no provider answered all of
 // it that the record is not there, so the batch fails over as any other batch node error does. The
 // elements are read as JSONRPCBatchRateLimit reads them, by the router's own rows in the chain's
-// scope: a batch reply carries no one code for the rows to read.
+// scope: a batch reply carries no one code for the rows to read. Each is read first as the results
+// manager reads a single reply, by the prefix (ClassifyPrefix): an element whose text names a
+// connection fault is no reply, as a single -32009 that names one is (MAG-6332).
 func JSONRPCBatchNotFound(scope ChainScope, apiInterface string, status int, body []byte) bool {
 	trimmed := bytes.TrimLeft(body, " \t\r\n")
 	if len(trimmed) == 0 || trimmed[0] != '[' {
@@ -80,7 +82,7 @@ func JSONRPCBatchNotFound(scope ChainScope, apiInterface string, status int, bod
 			return false
 		}
 		record, isError := jsonRPCErrorRecord(apiInterface, status, object)
-		if !isError {
+		if !isError || readByPrefix(scope.Family, record) {
 			return false
 		}
 		verdict := ClassifyRecordIn(scope, record)
@@ -90,4 +92,18 @@ func JSONRPCBatchNotFound(scope ChainScope, apiInterface string, status int, bod
 		}
 	}
 	return true
+}
+
+// readByPrefix reports whether the prefix decides record, one JSON-RPC error object, as it decides a
+// single reply in the results manager (ClassifyPrefix): its text, as the JSON-RPC reader writes it
+// (JSONRPCErrorText), names a connection fault, or its status is a 429. No row is read then.
+func readByPrefix(family ChainFamily, record ErrorRecord) bool {
+	code, _ := record.IntCode()
+	var data any
+	if detail, ok := DecodeJSONDocument(record.Detail); ok {
+		data = detail
+	}
+	text := JSONRPCErrorText(code, record.Text, data)
+	_, decided := ClassifyPrefix(nil, family, record, ReplyContext{ConnectionError: DetectConnectionErrorInReplyText(text)})
+	return decided
 }
