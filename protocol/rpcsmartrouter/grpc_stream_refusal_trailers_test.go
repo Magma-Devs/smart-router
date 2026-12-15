@@ -69,6 +69,24 @@ func TestGRPCSubscriptionRestore_TheClientGetsTheRefusalsTrailers(t *testing.T) 
 		require.Empty(t, trailer.Get("router-provider-address"), "a spec cannot pass a name the router mints")
 	})
 
+	t.Run("a refusal after the node's headers: the headers the spec passes come back in the trailers", func(t *testing.T) {
+		// A server that sends its headers before the status (grpc-go does when a handler set any)
+		// sends a header block and then the trailers. A single-reply call's error carries the node's
+		// headers that the spec passes in its trailers, so the stream's end does too.
+		upstream := startRestoreUpstream(t)
+		upstream.reject("bad", codes.InvalidArgument)
+		upstream.headWith("bad", nodeRefusalTrailer())
+		manager := newManagerAgainstUpstream(t, upstream.addr)
+		defer manager.Stop()
+
+		got, trailer := endOfStream(t, manager, "bad")
+		require.Equal(t, codes.InvalidArgument, got.Code())
+		require.Equal(t, []string{"req-7"}, trailer.Get("x-node-request-id"), "the collection passes it")
+		require.Equal(t, []string{"1234"}, trailer.Get("x-node-ledger"), "the interface passes it")
+		require.Empty(t, trailer.Get("x-vendor-edge"), "no directive passes it")
+		require.Empty(t, trailer.Get("router-provider-address"), "a spec cannot pass a name the router mints")
+	})
+
 	t.Run("a refusal of the router's credentials: none of the node's trailers", func(t *testing.T) {
 		upstream := startRestoreUpstream(t)
 		upstream.reject("denied", codes.PermissionDenied)
@@ -93,7 +111,7 @@ func TestWithNodeTrailer(t *testing.T) {
 	refusal := status.Error(codes.NotFound, "no such checkpoint")
 
 	t.Run("the status reads through the trailer it carries", func(t *testing.T) {
-		got := manager.withNodeTrailer(refusal, sub, metadata.Pairs("x-node-request-id", "req-7"))
+		got := manager.withNodeTrailer(refusal, sub, nil, metadata.Pairs("x-node-request-id", "req-7"))
 		withTrailer, ok := got.(streamEndWithTrailer)
 		require.True(t, ok)
 		require.Equal(t, metadata.MD{"x-node-request-id": {"req-7"}}, withTrailer.StreamEndTrailer())
@@ -103,16 +121,16 @@ func TestWithNodeTrailer(t *testing.T) {
 	})
 
 	t.Run("the raw status details never travel beside the masked ones, whatever a spec lists", func(t *testing.T) {
-		got := manager.withNodeTrailer(refusal, sub, metadata.Pairs("grpc-status-details-bin", "raw"))
+		got := manager.withNodeTrailer(refusal, sub, nil, metadata.Pairs("grpc-status-details-bin", "raw"))
 		require.Equal(t, refusal, got, "nothing passes, so the status is returned as it is")
 	})
 
 	t.Run("no trailer, or none that passes: the status as it is", func(t *testing.T) {
-		require.Equal(t, refusal, manager.withNodeTrailer(refusal, sub, nil))
-		require.Equal(t, refusal, manager.withNodeTrailer(refusal, sub, metadata.Pairs("x-vendor-edge", "edge-3")))
+		require.Equal(t, refusal, manager.withNodeTrailer(refusal, sub, nil, nil))
+		require.Equal(t, refusal, manager.withNodeTrailer(refusal, sub, nil, metadata.Pairs("x-vendor-edge", "edge-3")))
 	})
 
 	t.Run("a refusal of the router's credentials carries none of the node's metadata", func(t *testing.T) {
-		require.Equal(t, errUpstreamRefused, manager.withNodeTrailer(errUpstreamRefused, sub, metadata.Pairs("x-node-request-id", "req-7")))
+		require.Equal(t, errUpstreamRefused, manager.withNodeTrailer(errUpstreamRefused, sub, nil, metadata.Pairs("x-node-request-id", "req-7")))
 	})
 }

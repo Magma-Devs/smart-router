@@ -1391,7 +1391,10 @@ func (dgm *DirectGRPCSubscriptionManager) listenForUpstreamMessages(
 						dgm.endpointNames.namedError(err, activeSub.endpointURL),
 						utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
 					)
-					activeSub.giveUp(dgm.withNodeTrailer(reason, activeSub, trailer))
+					// The stream has ended, so its header block, if the node sent one before the
+					// status, is read without waiting.
+					header, _ := activeSub.upstreamStream.Header()
+					activeSub.giveUp(dgm.withNodeTrailer(reason, activeSub, header, trailer))
 					activeSub.endsFor(subscriptionEndUpstreamEnded)
 					return
 				}
@@ -1458,26 +1461,34 @@ func upstreamRefusal(err error) (error, bool) {
 }
 
 // withNodeTrailer is reason, the status upstreamRefusal ends the clients' streams with, carrying the
-// node's trailer to go back beside it, as a single-reply call's error carries the node's trailers
-// (MAG-5853): without grpc-status-details-bin, whose details are in the status masked
-// (routersession.WithoutStatusDetails), and filtered as a single-reply call's node metadata is
+// node's metadata to go back as the stream's trailers, as a single-reply call's error carries the
+// node's headers and trailers (MAG-5853): the header block the node sent ahead of the status, if any,
+// and its trailer. Each is taken without grpc-status-details-bin, whose details are in the status
+// masked (routersession.WithoutStatusDetails), and filtered as a single-reply call's node metadata is
 // (common.FilterUpstreamReplyMetadata), by the interface's reply directives and the method's
-// collection's. A refusal the clients are not told as the node wrote it (errUpstreamRefused, the
-// router's own credentials or quota) carries none of the node's metadata. reason is returned as it
-// is when nothing passes.
-func (dgm *DirectGRPCSubscriptionManager) withNodeTrailer(reason error, activeSub *grpcActiveSubscription, trailer metadata.MD) error {
-	if errors.Is(reason, errUpstreamRefused) || len(trailer) == 0 {
+// collection's; what passes of the header goes first, as the listener joins a single-reply call's.
+// A refusal the clients are not told as the node wrote it (errUpstreamRefused, the router's own
+// credentials or quota) carries none of the node's metadata. reason is returned as it is when nothing
+// passes.
+func (dgm *DirectGRPCSubscriptionManager) withNodeTrailer(reason error, activeSub *grpcActiveSubscription, header, trailer metadata.MD) error {
+	if errors.Is(reason, errUpstreamRefused) || (len(header) == 0 && len(trailer) == 0) {
 		return reason
 	}
 	var interfaceDirectives []*spectypes.Header
 	if dgm.replyHeaderDirectives != nil {
 		interfaceDirectives = dgm.replyHeaderDirectives()
 	}
-	kept := common.FilterUpstreamReplyMetadata(convertHTTPHeadersToMetadata(routersession.WithoutStatusDetails(trailer)), interfaceDirectives, activeSub.collectionHeaders)
-	if len(kept) == 0 {
+	passed := func(md metadata.MD) []pairingtypes.Metadata {
+		if len(md) == 0 {
+			return nil
+		}
+		return common.FilterUpstreamReplyMetadata(convertHTTPHeadersToMetadata(routersession.WithoutStatusDetails(md)), interfaceDirectives, activeSub.collectionHeaders)
+	}
+	keptHeader, keptTrailer := passed(header), passed(trailer)
+	if len(keptHeader) == 0 && len(keptTrailer) == 0 {
 		return reason
 	}
-	return streamEndWithTrailer{error: reason, trailer: chainlib.GRPCReplyMetadata(kept)}
+	return streamEndWithTrailer{error: reason, trailer: metadata.Join(chainlib.GRPCReplyMetadata(keptHeader), chainlib.GRPCReplyMetadata(keptTrailer))}
 }
 
 // streamEndWithTrailer is a status a client's stream ends with and the trailer that goes with it

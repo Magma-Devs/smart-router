@@ -45,6 +45,7 @@ type restoreUpstream struct {
 	details      map[string][]*anypb.Any  // status details sent with that host's rejection
 	pushback     map[string]string        // grpc-retry-pushback-ms trailer sent with that host's rejection
 	trailers     map[string]metadata.MD   // trailer metadata sent with that host's rejection
+	headers      map[string]metadata.MD   // header metadata sent ahead of that host's rejection
 	quietReopens bool                     // a reopened stream sends nothing
 	failReopens  bool                     // a reopened stream fails at once with Internal
 	flapReopens  bool                     // a reopened stream sends its message, then fails with Internal
@@ -65,6 +66,7 @@ func startRestoreUpstream(t *testing.T) *restoreUpstream {
 		details:   map[string][]*anypb.Any{},
 		pushback:  map[string]string{},
 		trailers:  map[string]metadata.MD{},
+		headers:   map[string]metadata.MD{},
 		refuse:    make(chan struct{}),
 	}
 
@@ -90,6 +92,7 @@ func startRestoreUpstream(t *testing.T) *restoreUpstream {
 		details := upstream.details[host]
 		pushback := upstream.pushback[host]
 		trailer := upstream.trailers[host]
+		header := upstream.headers[host]
 		quiet := upstream.quietReopens && opened > 1
 		failNow := upstream.failReopens && opened > 1
 		flap := upstream.flapReopens && opened > 1
@@ -97,6 +100,11 @@ func startRestoreUpstream(t *testing.T) *restoreUpstream {
 
 		switch {
 		case rejected:
+			if len(header) > 0 {
+				if err := stream.SendHeader(header); err != nil {
+					return err
+				}
+			}
 			if pushback != "" {
 				stream.SetTrailer(metadata.Pairs("grpc-retry-pushback-ms", pushback))
 			}
@@ -162,6 +170,14 @@ func (u *restoreUpstream) trailWith(host string, trailer metadata.MD) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.trailers[host] = trailer
+}
+
+// headWith sends header as the stream's header, ahead of every rejection of host's streams (reject):
+// a server that sends its headers before it ends the stream with a status.
+func (u *restoreUpstream) headWith(host string, header metadata.MD) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.headers[host] = header
 }
 
 // rateLimit answers every stream of host with RESOURCE_EXHAUSTED and, unless pushback is 0, the
