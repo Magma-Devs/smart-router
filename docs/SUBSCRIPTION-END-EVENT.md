@@ -2,7 +2,7 @@
 
 The router writes one `subscription_end` line when a client's WebSocket subscription or gRPC
 server-streaming subscription ends. It is a declared event: readers select it by `"event":"subscription_end"` and parse it by `schema`, never by
-message text. This document is the contract for `schema` 1.
+message text. This document is the contract for `schema` 2.
 
 - **Every level.** The line is written at INFO on every enabled sink (stderr, the rolling log file,
   the debug buffer) whatever `--log-level` is, through `utils.LogEvent`, as `relay_end` is. A router
@@ -18,7 +18,7 @@ message text. This document is the contract for `schema` 1.
   node's url are not written.
 
 ```json
-{"level":"info","event":"subscription_end","schema":1,"GUID":"7715218933060201190","connection":"7715218933060201188","customer":"acme","chain":"ETH1","api_interface":"jsonrpc","method":"eth_subscribe","upstream":"node-a","shared":false,"end_reason":"client_too_slow","duration_ms":86412,"pushes":7204,"time":1796339390436709000,"message":"subscription_end"}
+{"level":"info","event":"subscription_end","schema":2,"GUID":"7715218933060201190","connection":"7715218933060201188","customer":"acme","chain":"ETH1","api_interface":"jsonrpc","method":"eth_subscribe","upstream":"node-a","shared":false,"end_reason":"client_too_slow","duration_ms":86412,"pushes":7204,"time":1796339390436709000,"message":"subscription_end"}
 ```
 
 `GUID` is the subscribe request's, the one its [`relay_end`](RELAY-END-EVENT.md) carries, so one id
@@ -27,7 +27,7 @@ client's WebSocket connection carries. A gRPC client's subscription is the open 
 and its `GUID` is that stream's.
 
 ```json
-{"level":"info","event":"subscription_end","schema":1,"GUID":"7715341079423430181","customer":"acme","chain":"SUI","api_interface":"grpc","method":"sui.rpc.v2.SubscriptionService/SubscribeCheckpoints","upstream":"node-a","shared":false,"end_reason":"upstream_ended","duration_ms":3600112,"pushes":14402,"time":1796367829768883000,"message":"subscription_end"}
+{"level":"info","event":"subscription_end","schema":2,"GUID":"7715341079423430181","customer":"acme","chain":"SUI","api_interface":"grpc","method":"sui.rpc.v2.SubscriptionService/SubscribeCheckpoints","upstream":"node-a","shared":false,"end_reason":"upstream_ended","duration_ms":3600112,"pushes":14402,"time":1796367829768883000,"message":"subscription_end"}
 ```
 
 ## Where it is written
@@ -54,7 +54,7 @@ whose restores and failures stay narrative lines.
 | Field | Type | Present | Value |
 | --- | --- | --- | --- |
 | `event` | string | always | `"subscription_end"` |
-| `schema` | number | always | `1` |
+| `schema` | number | always | `2` |
 | `GUID` | string | always | The subscribe request's GUID in decimal, the value its `relay_end` writes under `GUID`. `""` if the request's context carries none. |
 | `connection` | string | when the request came on a connection the router numbered | The GUID of the client's WebSocket connection, as `relay_end` writes it under `connection`. Absent on gRPC: each stream is its own subscription, and the stream's id is `GUID`. |
 | `customer` | string | when the request names a customer | The request's customer id, written as `relay_end` writes `customer`. |
@@ -111,6 +111,11 @@ through the manager. `protocol/rpcsmartrouter/subscription_left_rotation_test.go
 A field or an `end_reason` a reader matches is part of the contract: change it in this document, the
 tests and `schema` together. A new field is added to the list in `subscription_end_test.go` in the
 same change.
+
+| `schema` | Change |
+| --- | --- |
+| 1 | First version: WebSocket subscriptions (MAG-6037) and gRPC server streams (MAG-6042). |
+| 2 | `end_reason` `left_rotation`: the router ended the subscription because its url left rotation and stayed out while another url could take it (MAG-5868). |
 
 The release's [telemetry catalog](METRICS.md#telemetry-catalog) lists the fields this version writes,
 read from the event's marshaller; `TestEventCatalogs_MatchTheirContracts` holds them to

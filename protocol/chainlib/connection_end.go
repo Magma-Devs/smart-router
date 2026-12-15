@@ -21,7 +21,7 @@ import (
 // together.
 const (
 	connectionEndEvent  = "connection_end"
-	connectionEndSchema = 1
+	connectionEndSchema = 2
 )
 
 // Why the connection ended.

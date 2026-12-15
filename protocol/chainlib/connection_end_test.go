@@ -77,7 +77,7 @@ func onlyConnectionEnd(t *testing.T, read func() []map[string]any) map[string]an
 	}
 	require.Equal(t, "connection_end", events[0]["message"])
 	require.Equal(t, "info", events[0]["level"])
-	require.Equal(t, float64(1), events[0]["schema"])
+	require.Equal(t, float64(2), events[0]["schema"])
 	require.Equal(t, "ETH1", events[0]["chain"])
 	require.Equal(t, "jsonrpc", events[0]["api_interface"])
 	return events[0]

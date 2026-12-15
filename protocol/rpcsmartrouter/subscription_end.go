@@ -16,7 +16,7 @@ import (
 // together.
 const (
 	subscriptionEndEvent  = "subscription_end"
-	subscriptionEndSchema = 1
+	subscriptionEndSchema = 2
 )
 
 // Why a client's subscription ended.

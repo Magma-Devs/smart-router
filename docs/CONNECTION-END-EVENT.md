@@ -2,7 +2,7 @@
 
 The router writes one `connection_end` line when a client's WebSocket connection ends. It is a
 declared event: readers select it by `"event":"connection_end"` and parse it by `schema`, never by
-message text. This document is the contract for `schema` 1.
+message text. This document is the contract for `schema` 2.
 
 - **Every level.** The line is written at INFO on every enabled sink (stderr, the rolling log file,
   the debug buffer) whatever `--log-level` is, through `utils.LogEvent`, as `relay_end` is. A router
@@ -16,7 +16,7 @@ message text. This document is the contract for `schema` 1.
   not written.
 
 ```json
-{"level":"info","event":"connection_end","schema":1,"connection":"7715218933060201188","customer":"acme","chain":"ETH1","api_interface":"jsonrpc","close_reason":"client_too_slow","close_code":1013,"duration_ms":86412,"frames":3,"rate_limited":0,"subscriptions":1,"pushes":7204,"time":1796339390436709000,"message":"connection_end"}
+{"level":"info","event":"connection_end","schema":2,"connection":"7715218933060201188","customer":"acme","chain":"ETH1","api_interface":"jsonrpc","close_reason":"client_too_slow","close_code":1013,"duration_ms":86412,"frames":3,"rate_limited":0,"subscriptions":1,"pushes":7204,"time":1796339390436709000,"message":"connection_end"}
 ```
 
 `connection` is the value each of the connection's relays carries on its
@@ -38,7 +38,7 @@ Not written for: an upgrade the per-client connection limit refuses (the router 
 | Field | Type | Present | Value |
 | --- | --- | --- | --- |
 | `event` | string | always | `"connection_end"` |
-| `schema` | number | always | `1` |
+| `schema` | number | always | `2` |
 | `connection` | string | always | The connection's GUID in decimal: the value `relay_end` writes under `connection` for each of its relays, and the `GUID` of the connection's own narrative lines. |
 | `customer` | string | when the connection names a customer | The `customer-id` header of the connection's upgrade request, written as `relay_end` writes `customer`: absent when the header is absent or empty or names the listeners' default id, made valid UTF-8 and cut to at most 128 bytes at a character boundary. |
 | `chain` | string | always | The listener's chain, as the spec names it: `ETH1`, `COSMOSHUB`. |
@@ -97,6 +97,11 @@ against the field list above: a field outside it fails the test.
 A field or a `close_reason` a reader matches is part of the contract: change it in this document,
 the tests and `schema` together. A new field is added to the list in
 `connection_end_test.go` in the same change.
+
+| `schema` | Change |
+| --- | --- |
+| 1 | First version (MAG-6035). |
+| 2 | `close_reason` `subscription_left_rotation`: the router closed the connection because a subscription of it was on a url that left rotation and stayed out (MAG-5868). |
 
 The release's [telemetry catalog](METRICS.md#telemetry-catalog) lists the fields this version writes,
 read from the event's marshaller; `TestEventCatalogs_MatchTheirContracts` holds them to

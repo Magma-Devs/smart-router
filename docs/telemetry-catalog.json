@@ -2027,7 +2027,7 @@
     },
     {
       "name": "connection_end",
-      "schema": 1,
+      "schema": 2,
       "level": "info",
       "contract": "docs/CONNECTION-END-EVENT.md",
       "fields": [
@@ -2527,7 +2527,7 @@
     },
     {
       "name": "subscription_end",
-      "schema": 1,
+      "schema": 2,
       "level": "info",
       "contract": "docs/SUBSCRIPTION-END-EVENT.md",
       "fields": [
