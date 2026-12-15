@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/stretchr/testify/require"
 )
@@ -248,6 +249,17 @@ func TestSettleUnlisted_AdmitsAsTheRulebookReadsABootCheck(t *testing.T) {
 		require.False(t, admission.URLRefusalRan(0), "no strike")
 		require.Equal(t, []CheckID{{Name: "chain-id"}}, admission.Retries(), "run again on the backoff")
 		require.False(t, admission.AwaitsDefinition(), "no method definition settles it")
+		require.Equal(t, []int{0}, admission.HeldUndecidedURLs(), "re-verification may leave it in rotation")
+		released := admission.WithoutURLHolds(admission.HeldUndecidedURLs())
+		require.False(t, released.URLHeld(0))
+		require.True(t, admission.URLHeld(0), "the pass's own admission is not changed")
+	})
+
+	t.Run("a hold for want of a method definition is not one re-verification lifts", func(t *testing.T) {
+		checks := []checkOutcome{{verification: chainID, err: failedFor(ReasonNodeError, fmt.Errorf("eth_chainId: %w", routersession.ErrNoMethodDescriptor))}}
+		admission, _ := admissionFrom([]nodeUrlOutcome{{url: restricted, served: restricted, checks: checks}})
+		require.True(t, admission.URLHeld(0))
+		require.Empty(t, admission.HeldUndecidedURLs())
 	})
 
 	t.Run("an add-on check that decided nothing refuses only its add-on, as not run", func(t *testing.T) {

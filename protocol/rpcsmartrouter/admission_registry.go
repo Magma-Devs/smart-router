@@ -96,6 +96,11 @@ func logURLVerdicts(provider *routersession.RPCStaticProviderEndpoint, admission
 // fails for the first time keeps its place until it has failed
 // reverifyDemoteThreshold passes running, full passes and the retries that re-ran
 // what refuses it.
+//
+// A url the last admission had in rotation is not held for a check asked outside its methods
+// list that decided nothing (MAG-5861): Q156 leaves a url as it was on an inconclusive
+// re-verification. It keeps its place, and the pass's retry runs the check again on the
+// backoff (Retries). A url already held stays held, and boot holds such a url as before.
 func (r *admissionRegistry) recordReverified(provider *routersession.RPCStaticProviderEndpoint, admission chainlib.ProviderAdmission) bool {
 	var verdicts []urlVerdict
 	// Deferred before the lock is taken, so it runs after the lock is released.
@@ -135,7 +140,13 @@ func (r *admissionRegistry) recordReverified(provider *routersession.RPCStaticPr
 			delete(strikes, index)
 		}
 	}
-	return r.store(provider, admission.WithoutURLRefusals(graced))
+	var inRotation []int
+	for _, index := range admission.HeldUndecidedURLs() {
+		if !previous.URLRefused(index) && !previous.URLHeld(index) {
+			inRotation = append(inRotation, index)
+		}
+	}
+	return r.store(provider, admission.WithoutURLRefusals(graced).WithoutURLHolds(inRotation))
 }
 
 // store reports whether the admitted set moved. applyReverification rebuilds a

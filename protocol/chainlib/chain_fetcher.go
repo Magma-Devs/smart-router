@@ -790,6 +790,29 @@ func (a ProviderAdmission) heldUndecidedOnly(index int, checks []string) bool {
 	return true
 }
 
+// HeldUndecidedURLs are the positions of the node urls this pass holds only for undecided checks
+// outside their methods lists (MAG-5861), sorted. Re-verification lets such a url keep the state
+// it had (Q156), where boot holds it.
+func (a ProviderAdmission) HeldUndecidedURLs() []int {
+	var indices []int
+	for index, checks := range a.heldURLs {
+		if a.heldUndecidedOnly(index, checks) {
+			indices = append(indices, index)
+		}
+	}
+	slices.Sort(indices)
+	return indices
+}
+
+// WithoutURLHolds lets the node urls at these positions back into rotation.
+func (a ProviderAdmission) WithoutURLHolds(indices []int) ProviderAdmission {
+	kept := a.WithoutURLRefusals(nil)
+	for _, index := range indices {
+		delete(kept.heldURLs, index)
+	}
+	return kept
+}
+
 // HoldsURL is URLHeld, found by value in the list the pass verified, as RefusesURL is.
 func (a ProviderAdmission) HoldsURL(url common.NodeUrl) bool {
 	for index, verified := range a.urls {

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/endpointstate"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
@@ -307,4 +308,49 @@ func TestNodeUrlMethodsListReverifyRefusesTheRestrictedUrlWithItsSibling(t *test
 	}
 	require.False(t, registry.admissionFor(provider).URLRefused(2), "the provider's healthy url stays")
 	require.NotContains(t, up.methods("http", restricted), "eth_blockNumber", "the restricted url's head is never read")
+}
+
+// Re-verification leaves a url as it was on a check asked outside its methods list that decided
+// nothing (Q156). Both urls' lists leave out eth_blockNumber, so neither runs the pruning check for
+// the other, and each is asked it. One node's head read starts failing with -32000 after boot: a
+// url the router had in rotation stays in rotation, unrefused and unstruck, and the check is run
+// again on the backoff. A url boot held on the same verdict stays held.
+func TestNodeUrlMethodsListReverifyKeepsTheUrlsStateOnAnUndecidedCheck(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		failsBoot bool
+	}{
+		{"in rotation at boot", false},
+		{"held at boot", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up := newFakeUpstreams(t)
+			path := "/n/a/" + upArchive
+			if tc.failsBoot {
+				path = "/n/a/" + upNoHead
+			}
+			provider := staticProvider("ETH1",
+				common.NodeUrl{Url: up.httpURL(path), Methods: []string{"eth_call"}},
+				common.NodeUrl{Url: up.httpURL("/n/b/" + upArchive), Methods: []string{"eth_call"}},
+			)
+			parser := liveParser(t, "ETH1", true)
+			registry := newAdmissionRegistry()
+			boot, err := validateProviderCollections(t.Context(), provider, parser, 20*time.Second)
+			require.NoError(t, err)
+			require.False(t, boot.URLRefused(0))
+			require.Equal(t, tc.failsBoot, boot.URLHeld(0), "boot holds a url on an undecided check")
+			registry.record(provider, boot)
+
+			up.become(path, upNoHead)
+			for pass := 1; pass <= reverifyDemoteThreshold+1; pass++ {
+				admission, _ := validateProviderCollections(t.Context(), provider, parser, 20*time.Second)
+				require.True(t, admission.URLHeld(0), "pass %d: the pass itself holds the url", pass)
+				require.Contains(t, admission.Retries(), chainlib.CheckID{Name: "pruning"}, "pass %d: run again on the backoff", pass)
+				registry.recordReverified(provider, admission)
+				got := registry.admissionFor(provider)
+				require.False(t, got.URLRefused(0), "pass %d: never refused on a check that decided nothing", pass)
+				require.Equal(t, tc.failsBoot, got.URLHeld(0), "pass %d: the url keeps the state it had", pass)
+			}
+		})
+	}
 }
