@@ -1,9 +1,12 @@
 package routersession
 
 import (
+	"context"
 	"testing"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/stretchr/testify/require"
 )
 
@@ -60,8 +63,9 @@ func TestWrite_AReadWithNothingElseIsStillLentTheOutOfRotationPrimary(t *testing
 	require.Equal(t, []string{"out-0"}, wbNames(sessions))
 }
 
-// A write with no copy elsewhere keeps the last chance too: with its only primary out and no backup,
-// it is lent that primary rather than ending in "No pairings available".
+// A write with no copy elsewhere still reaches its only primary: with that primary out and no backup,
+// every primary of its route is ejected, so the write is broadcast past them (ejectedPrimary), which
+// the rule above does not touch. It does not end in "No pairings available".
 func TestWrite_AWriteWithNoCopyElsewhereIsStillLentItsOnlyPrimary(t *testing.T) {
 	out := lcSwitchedOff(t, "out-0", "http://127.0.0.1:20203")
 	csm := lcCSM(t, []*ConsumerSessionsWithProvider{out}, nil)
@@ -69,4 +73,19 @@ func TestWrite_AWriteWithNoCopyElsewhereIsStillLentItsOnlyPrimary(t *testing.T) 
 	sessions, err := wbGet(csm, common.CONSISTENCY_SELECT_ALL_PROVIDERS)
 	require.NoError(t, err)
 	require.Equal(t, []string{"out-0"}, wbNames(sessions))
+}
+
+// A write that goes to one provider (the cost strategy) is not broadcast past its ejected primaries,
+// so with its only primary out it reaches the blocked list's last chance with no copy yet. It keeps
+// that last chance, and is lent the primary rather than ending in "No pairings available".
+func TestWrite_AWriteWithNoCopyYetKeepsItsLastChance(t *testing.T) {
+	out := lcSwitchedOff(t, "out-0", "http://127.0.0.1:20205")
+	csm := lcCSM(t, []*ConsumerSessionsWithProvider{out}, nil)
+	csm.providerOptimizer = provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyCost, 0, 1, nil, "dontcare")
+
+	used := NewUsedProviders(nil)
+	sessions, err := csm.GetSessions(context.Background(), 1, 10, used, spectypes.LATEST_BLOCK, "", nil, common.CONSISTENCY_SELECT_ALL_PROVIDERS, 0, "", "")
+	require.NoError(t, err)
+	require.Equal(t, []string{"out-0"}, wbNames(sessions))
+	require.False(t, used.TakeLastChance(), "the primary came from the last chance, which took the request's one claim")
 }
