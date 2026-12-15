@@ -68,3 +68,39 @@ func IsSlotAlreadyUsed(family ChainFamily, apiInterface string, code int, text s
 	}
 	return false
 }
+
+// A blob send's "insufficient funds" may have run too (MAG-5268 decision 3; PRD §7 Step 2 item 1).
+// geth's blob pool reads the sender's funds before it asks whether it already holds this very
+// transaction (core/txpool/blobpool/blobpool.go: ValidateTransactionWithState at L1728, the
+// already-known test at L1743-L1745). A copy of a blob transaction the pool already holds, through
+// another copy, is answered "insufficient funds" whenever the funds fall short of what the pool counts
+// against the sender, that held copy included: in core/txpool/validation.go L277's sentence (the
+// transaction's own cost) or in L286's with "tx bumped 0" (the pool counts the held copy at the same
+// cost, blobpool.go L359). The pool of every other type answers "already known" first
+// (core/txpool/legacypool/legacypool.go L666, before validateTx at L670). That is R-L's
+// slot-already-used reasoning. The words are the same on every type, so only the signed transaction's
+// type byte tells the two apart, which no spec row and no signature above can read: the rule sits
+// beside the table, not in it, and every other "insufficient funds" keeps its verdict, the node's
+// refusal (CHAIN_INSUFFICIENT_FUNDS). The rule reads every form, as decision 3 does, so a blob send
+// that node refused for its funds alone reads as may have run too, the safe side: L291's sentence,
+// which says the pool holds nothing at that nonce, and L286's with a bump other than 0, which says it
+// holds another transaction there.
+// Sources are geth v1.17.11, commit 8f1cb155.
+
+// blobSendInsufficientFunds reads geth's core.ErrInsufficientFunds ("insufficient funds for gas *
+// price + value", core/error.go L71) in each form ValidateTransactionWithState wraps it in
+// (core/txpool/validation.go L277, L286 and L291), wherever the words sit, as the text signatures do.
+// Its bare form (L128) is a value over 256 bits, which a blob transaction cannot carry.
+var blobSendInsufficientFunds = MessageContains("insufficient funds")
+
+// IsBlobSendSlotAlreadyUsed reports whether a reply to an EVM raw-transaction submit (EVMRawTxMethods)
+// named method, whose first parameter is rawTxHex, with the code and text the reader found, is
+// "insufficient funds" for a blob (type-3) transaction: a reply this very transaction may have
+// caused, which the router reads as it reads a slot-already-used signature
+// (RelayResult.IsSlotAlreadyUsed).
+func IsBlobSendSlotAlreadyUsed(method, rawTxHex string, code int, text string) bool {
+	if _, rawTx := EVMRawTxMethods[method]; !rawTx || !isEVMBlobTx(rawTxHex) {
+		return false
+	}
+	return matchMapping(blobSendInsufficientFunds, code, text, strings.ToLower(text))
+}

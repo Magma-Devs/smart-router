@@ -65,6 +65,27 @@ func isWrite(protocolMessage chainlib.ProtocolMessage) bool {
 	return protocolMessage != nil && chainlib.GetStateful(protocolMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS
 }
 
+// blobSendSlotAlreadyUsed reports whether a write copy's reply, with the code and text the reader
+// found, is a blob send's "insufficient funds" (common.IsBlobSendSlotAlreadyUsed; MAG-5268 decision
+// 3): one EVM raw-transaction submit on JSON-RPC, not in a batch, whose first parameter is a type-3
+// transaction. The signature table reads the reply alone; this rule reads the request's type byte
+// too, so it is asked beside the table.
+func blobSendSlotAlreadyUsed(protocolMessage chainlib.ProtocolMessage, code int, text string) bool {
+	if protocolMessage == nil || protocolMessage.IsBatch() || apiInterfaceOf(protocolMessage) != spectypes.APIInterfaceJsonRPC || protocolMessage.GetApi() == nil {
+		return false
+	}
+	rpcMessage := protocolMessage.GetRPCMessage()
+	if rpcMessage == nil {
+		return false
+	}
+	params, ok := rpcMessage.GetParams().([]interface{})
+	if !ok || len(params) == 0 {
+		return false
+	}
+	rawTxHex, ok := params[0].(string)
+	return ok && common.IsBlobSendSlotAlreadyUsed(protocolMessage.GetApi().Name, rawTxHex, code, text)
+}
+
 // upstreamAnswerBody is the body an upstream answered a failed attempt with: the one the attempt's
 // error carries (routersession.HTTPStatusError, a 429 or 5xx the sender failed the attempt on), else
 // the result's own reply; nil when the attempt got no answer.
@@ -232,7 +253,9 @@ func (rp *ResultsManagerInst) setErrorResponse(response *RelayResponse, protocol
 	}
 	if isWrite(protocolMessage) {
 		if body := upstreamAnswerBody(response); len(body) > 0 {
-			response.RelayResult.IsSlotAlreadyUsed = common.IsSlotAlreadyUsed(common.GetChainFamilyOrDefault(rp.chainID), apiInterfaceOf(protocolMessage), common.ExtractJSONRPCErrorCode(body), string(body))
+			code := common.ExtractJSONRPCErrorCode(body)
+			response.RelayResult.IsSlotAlreadyUsed = common.IsSlotAlreadyUsed(common.GetChainFamilyOrDefault(rp.chainID), apiInterfaceOf(protocolMessage), code, string(body)) ||
+				blobSendSlotAlreadyUsed(protocolMessage, code, string(body))
 		}
 	}
 	// This is a protocol-layer error (session not found, consumer blocked, etc.),
@@ -513,9 +536,11 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 		// A write's copy whose reply says the slot is already used may be this very transaction landed
 		// (PRD §5.2, MAG-5593). Read beside the row, not from it: whatever the row says, the copy is
 		// never refused and the write is not sent again (relaypolicy.Decide). The client still gets the
-		// node's reply as it came: a match never by itself makes the router speak (PRD §5.2).
+		// node's reply as it came: a match never by itself makes the router speak (PRD §5.2). A blob
+		// send's "insufficient funds" is read the same way (blobSendSlotAlreadyUsed, MAG-5268).
 		if isWrite(protocolMessage) {
-			response.RelayResult.IsSlotAlreadyUsed = common.IsSlotAlreadyUsed(chainFamily, apiInterfaceOf(protocolMessage), errorCode, err.Error())
+			response.RelayResult.IsSlotAlreadyUsed = common.IsSlotAlreadyUsed(chainFamily, apiInterfaceOf(protocolMessage), errorCode, err.Error()) ||
+				blobSendSlotAlreadyUsed(protocolMessage, errorCode, err.Error())
 		}
 		// A debug line, whoever is to blame: the request's relay_end records the attempt (outcome
 		// node_error, its error_code and node_code), the fleet Loki counts it from there
