@@ -3433,6 +3433,8 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 		})
 		// Start background cleanup goroutine
 		grpcSubManager.SetEndpointNames(providerNamesByURL(relevantStaticProviderList, relevantBackupProviderList))
+		// A node's trailers on a refused stream pass the filter a single-reply call's do (MAG-5853).
+		grpcSubManager.SetReplyHeaderDirectives(rpcSmartRouterServer.replyHeaderDirectives)
 		grpcSubManager.SetURLLendRank(sessionManager.URLLendRank)
 		grpcSubManager.Start(ctx)
 		rpcSmartRouterServer.grpcSubscriptionManager = grpcSubManager

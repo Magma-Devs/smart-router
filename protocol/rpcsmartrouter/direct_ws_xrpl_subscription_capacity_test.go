@@ -28,10 +28,17 @@ import (
 // url's chain tracker, the other urls and tiers, one client's share of it, and the dials.
 
 // headPollCounter is a chain tracker's fetcher that counts the head polls it answers.
+//
+// It is kept beside chaintracker's fakeFetcher on purpose: that one is a _test.go type, so this
+// package cannot reach it, and these tests need only a head that moves on every poll and the count
+// of polls, not fakeFetcher's failures, delays, forks and pruning window.
 type headPollCounter struct {
 	polls atomic.Int32
 	block atomic.Int64
 }
+
+// The fake fails to build here, not inside a test, when ChainFetcher changes.
+var _ chaintracker.ChainFetcher = (*headPollCounter)(nil)
 
 func (f *headPollCounter) FetchLatestBlockNum(context.Context) (int64, error) {
 	f.polls.Add(1)
