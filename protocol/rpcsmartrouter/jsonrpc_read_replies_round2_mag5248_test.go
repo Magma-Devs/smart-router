@@ -114,10 +114,10 @@ func TestJSONRPCReadBatch_ANullMembersReplyUnderIDNullIsNoMismatch_MAG5248(t *te
 // protocol's shape: C5 at once ... A batch answered with a single well-formed JSON-RPC error object is
 // one reply classified by its code under §1 step 2 (for a batch the router parsed, -32600 is C3); it
 // is not the short-array case." (also Part I §1's bare table and the protocol-shape glossary, Q142).
-// So the attempt is filed NODE_MALFORMED_REPLY, a provider fault, and the client never gets the short
-// array as an answer. The array is still the node's own JSON-RPC error object, so the fault is held as
-// any read's error document is (holdReadFault): it counts once another provider answers the same
-// batch, and by default a batch is asked of one provider only. Under the first id or under null alike:
+// So the attempt is filed NODE_MALFORMED_REPLY, a provider fault. The array is still the node's own
+// JSON-RPC error object, so the fault is held as any read's error document is (holdReadFault): it
+// counts once another provider answers the same batch, and by default a batch is asked of one provider
+// only. When no provider answers, the client gets the node's reply (R-A, R-K; Avi 2026-12-15, 956-8). Under the first id or under null alike:
 // the null-id reading (an element the node could not read, read by its code) is for an element of a
 // reply whose count is right.
 func TestJSONRPCReadBatch_GethsBatchTooLargeIsAShortBatchReplyC5_MAG5248(t *testing.T) {
@@ -138,10 +138,12 @@ func TestJSONRPCReadBatch_AReplyNotOfTheBatchsShapeIsHeldOnlyWithAnErrorObject_M
 
 // requireMismatchedReadBatchReply sends a read batch of two calls to a router whose first provider,
 // the refuser, answers reply: a 2xx that is not the batch's shape. The attempt is filed
-// NODE_MALFORMED_REPLY, a provider fault (C5), and the reply is never served as an answer. heldFault
-// is whether reply carries the node's own JSON-RPC error object: then the fault is held as any read's
-// error document is (holdReadFault), and counts only once another provider answers the same batch.
-// Otherwise it counts at once.
+// NODE_MALFORMED_REPLY, a provider fault (C5). It is no answer: when another provider answers, the
+// client gets that answer, and when none does, the client gets the node's reply as a node error (the
+// router answers in a node's place only where R-C's closed list says, R-A; R-K; Avi 2026-12-15,
+// 956-8). heldFault is whether reply carries the node's own JSON-RPC error object: then the fault is
+// held as any read's error document is (holdReadFault), and counts only once another provider answers
+// the same batch. Otherwise it counts at once.
 func requireMismatchedReadBatchReply(t *testing.T, name, reply string, heldFault bool) {
 	t.Helper()
 	rand.InitRandomSeed()
@@ -152,14 +154,15 @@ func requireMismatchedReadBatchReply(t *testing.T, name, reply string, heldFault
 	request := []byte(`[{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]},{"jsonrpc":"2.0","id":2,"method":"eth_chainId","params":[]}]`)
 	answer := `[{"jsonrpc":"2.0","id":1,"result":"0x10"},{"jsonrpc":"2.0","id":2,"result":"0x1"}]`
 
-	t.Run(name+", by default: asked of one provider, never served as an answer", func(t *testing.T) {
+	t.Run(name+", by default: asked of one provider, the node's reply served as a node error", func(t *testing.T) {
 		require.True(t, relaycore.DisableBatchRequestRetry, "setup: batch retries are off by default")
 		read := captureRelayEnds(t)
 		hits, server, endpoints := newRefusalTestServerForChain(t, "ETH1", chainParser, logs, refusalReply{http.StatusOK, reply}, refusalReply{http.StatusOK, answer})
 		result, _ := sendRefusalTestRequestBody(t, ctx, chainParser, server, request)
-		if result != nil && result.Reply != nil {
-			require.NotEqual(t, reply, string(result.Reply.Data), "a reply not of the batch's shape is no answer")
-		}
+		require.NotNil(t, result)
+		require.NotNil(t, result.Reply)
+		require.JSONEq(t, reply, string(result.Reply.Data), "no provider answered: the client gets the node's reply, not the router's")
+		require.True(t, result.IsNodeError, "a node error, not an answer: it goes with router-identified-node-error")
 		require.Equal(t, [2]int64{1, 0}, loadRefusalHits(hits), "a batch is not sent again")
 		require.Equal(t, "NODE_MALFORMED_REPLY", relayEndAttemptErrorCode(t, read(), "refuser"), "the attempt is a provider fault, C5")
 		if heldFault {

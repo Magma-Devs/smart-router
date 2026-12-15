@@ -1230,6 +1230,11 @@ func classifyStragglerResponse(response *RelayResponse, consensusHash [32]byte, 
 	if reply == nil {
 		return common.CrossValidationStragglerOutcomeProtocolError, [32]byte{}
 	}
+	// A read batch reply that is not the batch's shape is the provider's fault (rulebook Part I R-O,
+	// C5), as the sender filed it (common.RelayResult.UnpairedReply): its bytes are not read again.
+	if response.RelayResult.UnpairedReply != nil {
+		return common.CrossValidationStragglerOutcomeNodeError, [32]byte{}
+	}
 	if protocolMessage != nil {
 		// A not-found answer is an answer under cross-validation, as at quorum time (notFoundIsAnswer).
 		if foundError, _ := protocolMessage.CheckResponseError(reply.Data, response.RelayResult.StatusCode); foundError && !response.RelayResult.IsNotFoundAnswer {

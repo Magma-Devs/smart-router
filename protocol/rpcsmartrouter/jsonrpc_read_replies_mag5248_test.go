@@ -157,9 +157,11 @@ func TestJSONRPCRead_ARedirectIsNotFollowed_MAG5248(t *testing.T) {
 	}
 }
 
-// Item 8: a batch reply whose ids are not the batch's is no answer: a provider fault. The client never
-// gets the mismatched reply. Both replies here carry results only, so the provider takes a strike at
-// once; one that carries the node's error object is held as any read's error document is.
+// Item 8: a batch reply whose ids are not the batch's is no answer: a provider fault. A batch is asked
+// of one provider by default, so no provider answers it, and the client gets the node's reply as a
+// node error (R-A, R-K; Avi 2026-12-15, 956-8). Both replies here carry results only, so the provider
+// takes a strike at once; one that carries the node's error object is held as any read's error
+// document is.
 func TestJSONRPCReadBatch_AReplyForAnotherBatchIsAProviderFault_MAG5248(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
@@ -181,9 +183,10 @@ func TestJSONRPCReadBatch_AReplyForAnotherBatchIsAProviderFault_MAG5248(t *testi
 		t.Run(mismatched, func(t *testing.T) {
 			_, server, endpoints := newRefusalTestServerForChain(t, "ETH1", chainParser, logs, refusalReply{http.StatusOK, mismatched}, refusalReply{http.StatusOK, peerAnswer})
 			result, _ := sendRefusalTestRequestBody(t, ctx, chainParser, server, request)
-			if result != nil && result.Reply != nil {
-				require.NotEqual(t, mismatched, string(result.Reply.Data), "the client never gets a reply for another batch")
-			}
+			require.NotNil(t, result)
+			require.NotNil(t, result.Reply)
+			require.JSONEq(t, mismatched, string(result.Reply.Data), "no provider answered: the client gets the node's reply")
+			require.True(t, result.IsNodeError, "as a node error, never as an answer")
 			require.Equal(t, uint64(1), endpoints[0].ConnectionRefusals, "the provider takes a strike")
 		})
 	}

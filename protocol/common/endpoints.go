@@ -862,6 +862,15 @@ type RelayResult struct {
 	// (BatchReading.HoldsProviderFault), and a rate limit among answers is no attempt refused for rate,
 	// so the batch is not sent again for it (BatchReading.Mixed). Nil on every other reply.
 	BatchReading *BatchReading
+	// UnpairedReply is why the JSON-RPC sender found that this read's 2xx batch reply is not the
+	// batch's shape: its element count or ids are not the batch's (JSONRPCBatchReplyMismatch), as
+	// geth's array of one -32600 for a batch over its limit, an element under an id the batch did not
+	// send, or a short array of results. Rulebook Part I R-O makes that C5, the provider's fault,
+	// whatever the reply's elements say, and only the sender holds the batch it sent, so the results
+	// manager files it under NODE_MALFORMED_REPLY without reading the bytes (MAG-5248). The reply is
+	// still the node's, served when no provider answers (R-A, R-K). Nil on every other reply. Ticket
+	// 5279 sets the same field for a reply that does not pair with the ids the router sent.
+	UnpairedReply error
 	// ReplyCheck is the sender's record that it read Reply.Data for a node error and found none,
 	// so the results manager does not read a multi-megabyte reply a second time (MAG-5810). Set it
 	// with MarkReplyCheckedClean and read it with ReplyCheckedClean; a code path that copies a

@@ -7620,17 +7620,16 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		//
 		// A JSON-RPC or Tendermint RPC read's 5xx that carries the node's own JSON-RPC error is held
 		// until another provider answers the same request, and counts only then, as the same error
-		// inside a 2xx is below (readFaultHolder). So is a read's batch reply that is not the batch's
-		// shape but carries the node's error object (readFaultInMismatchedBatchReply), and a redirect the
-		// REST sender did not follow on a read (MAG-5254, restReadRedirectNotFollowed); a write's or a
-		// broadcast's counts at once, as every other failure does (MAG-6236). Each is held through
-		// holdReadFault, which marks the attempt held, so a read whose every attempt met such a fault
-		// still makes its deciding attempt. The router's own health check, and every other failure,
-		// counts at once.
+		// inside a 2xx is below (readFaultHolder). So is a redirect the REST sender did not follow on a
+		// read (MAG-5254, restReadRedirectNotFollowed); a write's or a broadcast's counts at once, as
+		// every other failure does (MAG-6236). Both are held through holdReadFault, which marks the
+		// attempt held, so a read whose every attempt met such a fault still makes its deciding
+		// attempt. A read batch's 2xx that is not the batch's shape is the node's reply, and its fault
+		// is the node-error arm's below (markUnpairedReply). The router's own health check, and every
+		// other failure, counts at once.
 		if shouldMarkUnhealthy && targetEndpoint != nil {
 			strike := func() { targetEndpoint.MarkUnhealthy(endpointDisableReasonFor(classified)) }
 			heldFault := readFaultInServerErrorDocument(rpcss.listenEndpoint.ApiInterface, chainMessage, err) ||
-				readFaultInMismatchedBatchReply(chainMessage, err) ||
 				restReadRedirectNotFollowed(chainMessage, err)
 			if routerHealthCheck || !heldFault || !holdReadFault(ctx, strike) {
 				strike()
@@ -7853,6 +7852,9 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 	// A batch reply read element by element: the results manager files it under its worst element,
 	// and a rate limit among answers does not send it again (MAG-5248 item 8).
 	relayResult.BatchReading = result.BatchReading
+	// A read batch's 2xx that is not the batch's shape: the results manager files it under the
+	// sender's verdict, NODE_MALFORMED_REPLY, without reading the bytes (MAG-5248, 956-8).
+	relayResult.UnpairedReply = result.UnpairedReply
 	relayResult.IsNodeAtFault = result.IsNodeAtFault
 	// The session release reads it: a chain's error claimed under a REST 5xx, and the node's error
 	// that answered a client's Tendermint GET under a 500, are scored by their verdict, not by their
