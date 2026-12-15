@@ -40,12 +40,13 @@ func restReadUpstream(t *testing.T, status int, body, contentType string, arriva
 	return upstream.URL
 }
 
-// blamed is how many times the relay path marked each endpoint unhealthy. Read after the request: the
-// relay that wrote it is over.
+// blamed is how many times the relay path marked each endpoint unhealthy. It reads each count under
+// the endpoint's lock: a request that ended on its budget can leave an attempt that still strikes its
+// endpoint after the client has the reply.
 func blamed(endpoints []*routersession.Endpoint) []uint64 {
 	counts := make([]uint64, 0, len(endpoints))
 	for _, endpoint := range endpoints {
-		counts = append(counts, endpoint.ConnectionRefusals)
+		counts = append(counts, endpoint.ConnectionRefusalCount())
 	}
 	return counts
 }
@@ -60,8 +61,13 @@ func TestRESTRead_ProviderRepliesReadByTheChaptersOrder_MAG5254(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}
+	// Each attempt's window is the router-relay-timeout every request here asks for
+	// (failedReplyRelayTimeout, 300 ms), and the request's budget is DefaultTimeout. The budget leaves
+	// the backup its whole window after the first attempt's runs out. Under the race detector a loopback
+	// upstream has taken 432 ms to reply; with a budget of one window, the request then ended just as
+	// the backup was asked, and the backup never answered.
 	originalTimeout := common.DefaultTimeout
-	common.DefaultTimeout = 300 * time.Millisecond
+	common.DefaultTimeout = 2 * time.Second
 	t.Cleanup(func() { common.DefaultTimeout = originalTimeout })
 
 	rest := failedReplyInterfaces()[1]

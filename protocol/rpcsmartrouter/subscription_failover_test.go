@@ -378,11 +378,13 @@ func redactedAttemptError(err error) error {
 	return redacted
 }
 
-// grpcFailoverDialTimeout bounds each gRPC dial in these tests. A subscribe's dial gives up on a
-// refused or closed connection at once (withDialGivingUpOnFailure), so a refusing endpoint costs
-// none of it; it bounds a dial that hangs instead, and a loopback endpoint is READY in a few
-// milliseconds.
-const grpcFailoverDialTimeout = 250 * time.Millisecond
+// grpcFailoverDialTimeout bounds each gRPC dial in these tests. A loopback endpoint is READY in a few
+// milliseconds, but under the race detector on a busy machine one has taken over 250 ms, and the walk
+// then counted the dial's timeout as the node's fault and asked the next node. A subscribe's dial
+// gives up on a refused or closed connection at once (withDialGivingUpOnFailure), so a refusing
+// endpoint costs none of it. Only a walk's last attempt waits for a refusing node, for the whole
+// limit; the one test that does that sets its own (TestGRPCSubscribe_StopsAtTheRelayRetryLimit).
+const grpcFailoverDialTimeout = 2 * time.Second
 
 // refusingGRPCEndpoint accepts every TCP connection and closes it before the HTTP/2 handshake,
 // as a node whose gRPC server is down behind its load balancer does: a dial to it never reaches
@@ -786,7 +788,12 @@ func TestWSSubscribe_StopsAtTheRelayRetryLimit(t *testing.T) {
 func TestGRPCSubscribe_StopsAtTheRelayRetryLimit(t *testing.T) {
 	refusing1, refusing2 := startRefusingGRPCEndpoint(t), startRefusingGRPCEndpoint(t)
 	backup := startRestoreUpstream(t)
-	manager := newGRPCFailoverManager(t, []string{refusing1.addr, refusing2.addr}, []string{backup.addr})
+	// The walk's last attempt, the one retry, waits for the second primary for the whole dial limit,
+	// and gRPC dials a node that refused again after about a second. One dial there needs a limit
+	// shorter than that, and no node in this test has to become READY.
+	config := DefaultGRPCStreamingConfig()
+	config.ConnectionTimeout = 250 * time.Millisecond
+	manager := newGRPCFailoverManagerWithConfig(t, []string{refusing1.addr, refusing2.addr}, []string{backup.addr}, config)
 	manager.relayRetryLimit = func() int { return 1 }
 
 	require.Equal(t, 1, grpcOpenFailoverSubscribes(t, manager, 1), "the retry was spent on the second primary")
