@@ -23,7 +23,7 @@ import (
 // id (-1 for a Tendermint GET, which has none), one sentence, and the guid in error.data and in
 // Router-Guid.
 func TestSubscriptionOverHTTP_TheRoutersRefusal(t *testing.T) {
-	tendermintGet := failedRelayShape{noAnswer: noAnswerJsonError, errorBody: jsonErrorBody}
+	tendermintGet := failedRelayShape{routerReply: tendermintURIFailedRelayReply}
 	for _, tc := range []struct {
 		name   string
 		shape  failedRelayShape
@@ -65,7 +65,7 @@ func TestSubscriptionOverHTTP_ABatchGetsOneRefusal(t *testing.T) {
 		sentence     string
 	}{
 		{"JSON-RPC, a batch of reads", ErrSubscriptionInBatchOverHTTP, jsonRPCFailedRelay, batch, "", subscriptionInBatchSentence},
-		{"JSON-RPC, a batch holding a write", &subscriptionInWriteBatch{writes: []bool{false, true, false}}, jsonRPCFailedRelay, batch, "not_sent", subscriptionInWriteBatchSentence},
+		{"JSON-RPC, a batch holding a write", &RequestWritesError{Writes: []bool{false, true, false}, err: ErrSubscriptionInWriteBatchOverHTTP}, jsonRPCFailedRelay, batch, "not_sent", subscriptionInWriteBatchSentence},
 		{"Tendermint POST, a batch", ErrSubscriptionInBatchOverHTTP, tendermintRPCFailedRelay, `[{"jsonrpc":"2.0","id":1,"method":"status"},{"jsonrpc":"2.0","id":2,"method":"subscribe","params":{"query":"tm.event='NewBlock'"}}]`, "", subscriptionInBatchSentence},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -95,21 +95,46 @@ func TestSubscriptionOverHTTP_ABatchGetsOneRefusal(t *testing.T) {
 // not_sent for each write and - for any other, and stops at 100 values with see-log (rulebook
 // Part I R-C and R-O). Any other error has none.
 func TestSubscriptionBatchWriteOutcomes(t *testing.T) {
-	require.Equal(t, "not_sent, -, not_sent", subscriptionBatchWriteOutcomes(&subscriptionInWriteBatch{writes: []bool{true, false, true}}))
-	require.Equal(t, "not_sent", subscriptionBatchWriteOutcomes(fmt.Errorf("refused: %w", &subscriptionInWriteBatch{writes: []bool{true}})))
+	writeBatch := func(writes ...bool) error {
+		return &RequestWritesError{Writes: writes, err: ErrSubscriptionInWriteBatchOverHTTP}
+	}
+	outcome := func(err error) string {
+		value, _ := parsedRequestWriteOutcome(err)
+		return value
+	}
+	require.Equal(t, "not_sent, -, not_sent", outcome(writeBatch(true, false, true)))
+	require.Equal(t, "not_sent", outcome(fmt.Errorf("refused: %w", writeBatch(true))))
 
 	long := make([]bool, 101)
 	long[0], long[100] = true, true
-	values := strings.Split(subscriptionBatchWriteOutcomes(&subscriptionInWriteBatch{writes: long}), ", ")
+	values := strings.Split(outcome(writeBatch(long...)), ", ")
 	require.Len(t, values, 101)
 	require.Equal(t, "not_sent", values[0])
 	require.Equal(t, "-", values[99])
 	require.Equal(t, "see-log", values[100], "the 101st value is past the cap")
 
 	for _, err := range []error{ErrSubscriptionInWriteBatchOverHTTP, ErrSubscriptionInBatchOverHTTP, ErrSubscriptionOverHTTP, nil} {
-		require.Empty(t, subscriptionBatchWriteOutcomes(err))
+		_, holdsWrite := parsedRequestWriteOutcome(err)
+		require.False(t, holdsWrite, "%v", err)
 	}
-	require.ErrorIs(t, &subscriptionInWriteBatch{writes: []bool{true}}, ErrSubscriptionInWriteBatchOverHTTP)
+	require.ErrorIs(t, writeBatch(true), ErrSubscriptionInWriteBatchOverHTTP)
+}
+
+// The subscription refusal is one of jsonRPCRefusal's, so relay_end's status is the 400 the client
+// gets, alone, in a batch and in a batch that holds a write; a write batch states not_sent per write.
+func TestSubscriptionOverHTTP_IsARefusal(t *testing.T) {
+	writeBatch := &RequestWritesError{Writes: []bool{true, false}, err: ErrSubscriptionInWriteBatchOverHTTP}
+	for _, err := range []error{ErrSubscriptionOverHTTP, ErrSubscriptionInBatchOverHTTP, writeBatch} {
+		wrapped := fmt.Errorf("refused: %w", err)
+		require.Equal(t, http.StatusBadRequest, JSONRPCFailedRelayStatus(nil, wrapped), "%v", err)
+		reply, ok := jsonRPCRefusalFor(nil, wrapped)
+		require.True(t, ok, "%v", err)
+		require.Equal(t, RouterReplyRequestRefused, reply.code)
+	}
+	reply, ok := jsonRPCRefusalFor(nil, writeBatch)
+	require.True(t, ok)
+	require.Equal(t, map[string]string{"write_outcome": "not_sent"}, reply.fields)
+	require.Equal(t, []pairingtypes.Metadata{{Name: common.WRITE_OUTCOME_HEADER_NAME, Value: "not_sent, -"}}, reply.headers)
 }
 
 // Through the real HTTP listeners: the refusal of a batch holding a subscription method reaches the
@@ -125,7 +150,7 @@ func TestSubscriptionOverHTTP_TheListenersAnswerABatch(t *testing.T) {
 		writeOutcomeHeader       string
 	}{
 		{"JSON-RPC, a batch of reads", spectypes.APIInterfaceJsonRPC, `[{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber"},{"jsonrpc":"2.0","id":2,"method":"eth_subscribe","params":["newHeads"]}]`, ErrSubscriptionInBatchOverHTTP, "", ""},
-		{"JSON-RPC, a batch holding a write", spectypes.APIInterfaceJsonRPC, `[{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0x02f8"]},{"jsonrpc":"2.0","id":2,"method":"eth_subscribe","params":["newHeads"]}]`, &subscriptionInWriteBatch{writes: []bool{true, false}}, "not_sent", "not_sent, -"},
+		{"JSON-RPC, a batch holding a write", spectypes.APIInterfaceJsonRPC, `[{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0x02f8"]},{"jsonrpc":"2.0","id":2,"method":"eth_subscribe","params":["newHeads"]}]`, &RequestWritesError{Writes: []bool{true, false}, err: ErrSubscriptionInWriteBatchOverHTTP}, "not_sent", "not_sent, -"},
 		{"Tendermint POST, a batch", spectypes.APIInterfaceTendermintRPC, `[{"jsonrpc":"2.0","id":1,"method":"status"},{"jsonrpc":"2.0","id":2,"method":"subscribe","params":{"query":"tm.event='NewBlock'"}}]`, ErrSubscriptionInBatchOverHTTP, "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -158,8 +183,9 @@ func TestSubscriptionOverHTTP_TheListenersAnswerABatch(t *testing.T) {
 
 // Only the subscription refusal takes that reply: any other error keeps its own.
 func TestSubscriptionOverHTTP_OtherErrorsKeepTheirReply(t *testing.T) {
-	_, ok := subscriptionOverHTTPReply(fmt.Errorf("all providers failed"), "42", []byte(`{"id":1}`))
+	_, ok := jsonRPCRefusal(fmt.Errorf("all providers failed"))
 	require.False(t, ok)
+	require.Equal(t, subscriptionOverHTTPSentence, subscriptionRefusalSentence(ErrSubscriptionOverHTTP))
 }
 
 // The spec's SUBSCRIBE, UNSUBSCRIBE and UNSUBSCRIBE_ALL tags make a subscription method; nothing else
@@ -225,7 +251,8 @@ func TestSubscriptionOverHTTPRefusal_ABatch(t *testing.T) {
 			}
 			require.ErrorIs(t, got, tc.want)
 			require.Equal(t, tc.want.Error(), got.Error())
-			require.Equal(t, tc.writeOutcomes, subscriptionBatchWriteOutcomes(got))
+			outcomes, _ := parsedRequestWriteOutcome(got)
+			require.Equal(t, tc.writeOutcomes, outcomes)
 		})
 	}
 	require.NoError(t, SubscriptionOverHTTPRefusal(nil))
