@@ -14,11 +14,14 @@ import (
 // A node url's `methods` list restricts the client methods the router sends it (MAG-5667). The
 // router's own checks follow the list too (MAG-5861). A check whose method the list leaves out is
 // not sent to the url when another url of the same provider runs that check itself: the url takes
-// that url's verdict for it. Otherwise the url is asked anyway, and its verdict is read as the
-// rulebook reads a boot check (Q156, settleUnlisted): a node that does not know the method fails
-// only that method's route, which the list already keeps off the url, so the url keeps its listed
-// methods; a wrong value fails the url, as before; a verdict that decided nothing holds the url as a
-// route's last url until the check passes.
+// that url's verdict for it, since the urls of one provider entry are one node (urls that act as
+// independent nodes go in separate entries). A check of the node's chain is the exception
+// (chainIdentity): every url is asked its own, since a url on another chain would serve that
+// chain's data. A check no other url runs, or a check of the chain, is asked anyway, and its
+// verdict is read as the rulebook reads a boot check (Q156, settleUnlisted): a node that does not
+// know the method fails only that method's route, which the list already keeps off the url, so the
+// url keeps its listed methods; a wrong value fails the url, as before; a verdict that decided
+// nothing holds the url as a route's last url until the check passes.
 //
 // A check needs the method it calls, and a check measured from the chain head needs the head
 // read's method as well. Leaving either out of the list puts the check outside it.
@@ -136,6 +139,17 @@ func checkOutsideMethods(url common.NodeUrl, verification VerificationContainer,
 	return "", false
 }
 
+// chainIdentity reports whether a check tells the node's chain: it compares the node's answer with
+// the spec's value (comparesValue), from no distance to the head, on every url of the collection (no
+// extension), and a different answer refuses the url (Fail). These are the checks the lava-specs
+// catalog's chain-identity guard reads as a spec's identity checks: chain-id on most chains, network
+// on Bitcoin's, genesis on Tendermint's, and the few capability checks that compare a value so too.
+// No url takes another url's verdict for one: a url's own node answers for its chain.
+func chainIdentity(verification VerificationContainer) bool {
+	return comparesValue(verification) && verification.LatestDistance == 0 && verification.Extension == "" &&
+		EffectiveSeverity(verification) == spectypes.ParseValue_Fail
+}
+
 // headLeftOut reports whether a url's methods list leaves out the method its head is read with.
 // A pass then does not read the url's head, which only a check outside the list would need.
 func headLeftOut(parser ChainParser, url common.NodeUrl) bool {
@@ -147,10 +161,11 @@ func headLeftOut(parser ChainParser, url common.NodeUrl) bool {
 }
 
 // leaveToSiblings splits a url's checks into the ones it is asked and the ones another url of the
-// provider answers for it: a check outside its methods list that another url runs itself. A check
-// outside the list that no other url runs is asked anyway, and listed in unlisted, by verdictKey,
-// with the method the list leaves out, for settleUnlisted to read its verdict. A check
-// skip-verifications names stays with the url, where it is skipped as before.
+// provider answers for it: a check outside its methods list that another url runs itself, unless it
+// tells the node's chain (chainIdentity). A check outside the list that no other url runs, and a
+// check of the chain, is asked anyway, and listed in unlisted, by verdictKey, with the method the
+// list leaves out, for settleUnlisted to read its verdict. A check skip-verifications names stays
+// with the url, where it is skipped as before.
 func (g *connectionGroup) leaveToSiblings(index int, url common.NodeUrl, verifications []VerificationContainer, cover methodCover, logName string) (asked []VerificationContainer, borrowed []borrowedCheck, unlisted map[string]string) {
 	if len(url.Methods) == 0 {
 		return verifications, nil, nil
@@ -164,8 +179,12 @@ func (g *connectionGroup) leaveToSiblings(index int, url common.NodeUrl, verific
 			continue
 		}
 		sibling, ok := cover.sibling(index, checkIDOf(verification))
-		if !ok {
-			utils.FormatInfo("asking this node url a check whose method its methods list leaves out: no other url of the provider runs the check",
+		if identity := chainIdentity(verification); identity || !ok {
+			why := "no other url of the provider runs the check"
+			if identity {
+				why = "the check tells the node's chain, which no other url answers for"
+			}
+			utils.FormatInfo("asking this node url a check whose method its methods list leaves out: "+why,
 				utils.LogAttr("endpoint", logName),
 				utils.LogAttr("verification", verification.Name),
 				utils.LogAttr("method", method),
@@ -282,8 +301,9 @@ func settleUnlisted(checks []checkOutcome, unlisted map[string]string, logName s
 // resolveBorrowed gives each check a url left to another url that url's verdict in this pass,
 // once every url has been verified. The verdict is kept, not run: the url was not asked, so a
 // failure is no strike against it (URLRefusalRan, Rerun), while the url that ran the check is
-// struck as usual. A url whose check failed at its sibling is refused with it: its own claim to
-// serve the chain rests on that url.
+// struck as usual. A url whose check failed at its sibling is refused with it: the urls of one
+// provider entry are one node, so what the check found there it found here. When more than one
+// other url runs the check, the verdict is the first one's in configured order (methodCover.sibling).
 func resolveBorrowed(outcomes []nodeUrlOutcome, opts verifyOptions) {
 	for index := range outcomes {
 		for _, check := range outcomes[index].borrowed {

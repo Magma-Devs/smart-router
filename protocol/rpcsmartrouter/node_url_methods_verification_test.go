@@ -20,8 +20,9 @@ import (
 // MAG-5861: a node url's `methods` list restricts the router's own traffic too. A url restricted
 // to eth_call, whose node answers only eth_call, used to get eth_chainId, eth_getCode and
 // eth_blockNumber at boot, fail verification and be dropped, so every eth_call went to the other
-// url. Now the url takes its checks' verdicts from the provider's url that runs them, and gets no
-// head polls. These drive the real CreateSmartRouterEndpoint against fake nodes.
+// url. Now the url takes its checks' verdicts from the provider's url that runs them, but for its
+// own chain-id check, and gets no head polls while another url of the provider has them. These
+// drive the real CreateSmartRouterEndpoint against fake nodes.
 
 // listedNode is a fake ETH1 node that answers only the methods in `only` (every method when it
 // is empty), as a node behind a method allowlist does, and counts each method it receives.
@@ -94,9 +95,10 @@ func (n *listedNode) others(named ...string) map[string]int {
 
 const ethCallParams = `[{"to":"0x1111111111111111111111111111111111111111","data":"0x"},"latest"]`
 
-// The url restricted to eth_call is kept, gets no method its list leaves out, at boot or after,
-// and takes every eth_call. Its checks' verdicts are the sibling's, and the chain's head comes
-// from the sibling's polls: the restricted url has no tracker of its own.
+// The url restricted to eth_call is kept, gets no method its list leaves out but its own chain-id
+// check, at boot or after, and takes every eth_call. Its node does not know eth_chainId, which
+// costs the url nothing (Q156). Its other checks' verdicts are the sibling's, and the chain's head
+// comes from the sibling's polls: the restricted url has no tracker of its own.
 func TestNodeUrlMethodsListBootChecksTheRestrictedUrlAtItsSibling(t *testing.T) {
 	sibling := newListedNode(t, upArchive)
 	restricted := newListedNode(t, upArchive, "eth_call")
@@ -120,7 +122,8 @@ func TestNodeUrlMethodsListBootChecksTheRestrictedUrlAtItsSibling(t *testing.T) 
 
 	// The tracker reconcile and its first polls run within this.
 	time.Sleep(time.Second)
-	require.Empty(t, restricted.others("eth_call"), "no method the url's list leaves out reaches it: no check, no head poll")
+	require.NotZero(t, restricted.counts()["eth_chainId"], "the url is asked its own chain: no other url answers for it")
+	require.Empty(t, restricted.others("eth_call", "eth_chainId"), "no other method the url's list leaves out reaches it: no other check, no head poll")
 	state, _, _ := server.endpointChainTrackerManager.GetTrackerState(restricted.url)
 	require.Equal(t, endpointstate.EndpointChainTrackerNotTrackedByDesign, state, "the restricted url has no head poll of its own")
 	_, tracked := server.endpointChainTrackerManager.GetTracker(sibling.url)
@@ -200,27 +203,53 @@ func TestNodeUrlMethodsListBootHoldsTheUrlWhoseCheckDecidesNothing(t *testing.T)
 	require.Equal(t, calls, restricted.counts()["eth_call"], "the route's last url serves")
 }
 
-// The restricted url's claim to serve the chain rests on its sibling. A sibling on the wrong chain
-// fails chain-id, and the restricted url, which took that verdict, is refused with it.
-func TestNodeUrlMethodsListBootRefusesTheRestrictedUrlWithASiblingOnTheWrongChain(t *testing.T) {
-	other := newListedNode(t, upArchive)
-	wrongChain := newListedNode(t, upWrongChain)
-	restricted := newListedNode(t, upArchive, "eth_call")
-	server := bootETH1Endpoint(t, []*routersession.RPCStaticProviderEndpoint{
-		{Name: "full-provider", ChainID: "ETH1", ApiInterface: "jsonrpc", NodeUrls: []common.NodeUrl{{Url: other.url}}},
-		{Name: "wrong-chain-provider", ChainID: "ETH1", ApiInterface: "jsonrpc", NodeUrls: []common.NodeUrl{
-			{Url: restricted.url, Methods: []string{"eth_call"}},
-			{Url: wrongChain.url},
-		}},
-	}, nil, nil)
+// A url's chain is its own (MAG-5861): no url takes another url's chain-id verdict. A restricted
+// url whose node answers another chain's id is refused, whatever its sibling answers and wherever
+// the sibling sits in the provider's urls; a restricted url whose node answers the chain's id is
+// kept, though its sibling is on another chain and refused.
+func TestNodeUrlMethodsListBootAsksEveryUrlItsOwnChain(t *testing.T) {
+	for _, restrictedFirst := range []bool{true, false} {
+		for _, tc := range []struct {
+			name                    string
+			restrictedOn, siblingOn string
+			restrictedKept          bool
+		}{
+			{"the restricted url on another chain", upWrongChain, upArchive, false},
+			{"the sibling on another chain", upArchive, upWrongChain, true},
+		} {
+			name := tc.name + ", sibling second"
+			if !restrictedFirst {
+				name = tc.name + ", sibling first"
+			}
+			t.Run(name, func(t *testing.T) {
+				other := newListedNode(t, upArchive)
+				restricted := newListedNode(t, tc.restrictedOn)
+				sibling := newListedNode(t, tc.siblingOn)
+				urls := []common.NodeUrl{{Url: restricted.url, Methods: []string{"eth_call"}}, {Url: sibling.url}}
+				if !restrictedFirst {
+					slices.Reverse(urls)
+				}
+				server := bootETH1Endpoint(t, []*routersession.RPCStaticProviderEndpoint{
+					{Name: "full-provider", ChainID: "ETH1", ApiInterface: "jsonrpc", NodeUrls: []common.NodeUrl{{Url: other.url}}},
+					{Name: "listed-provider", ChainID: "ETH1", ApiInterface: "jsonrpc", NodeUrls: urls},
+				}, nil, nil)
 
-	require.NotZero(t, wrongChain.counts()["eth_chainId"], "the sibling runs chain-id")
-	require.Zero(t, restricted.counts()["eth_chainId"], "the restricted url is not asked it")
+				require.NotZero(t, restricted.counts()["eth_chainId"], "the restricted url is asked its own chain")
+				_, restrictedFound := heldEndpoint(server, restricted.url)
+				_, siblingFound := heldEndpoint(server, sibling.url)
+				require.Equal(t, tc.restrictedKept, restrictedFound, "the restricted url's own node decides")
+				require.Equal(t, !tc.restrictedKept, siblingFound, "the sibling's own node decides")
 
-	const calls = 10
-	for range calls {
-		relayMethod(t, server, "eth_call", ethCallParams)
+				const calls = 10
+				for range calls {
+					relayMethod(t, server, "eth_call", ethCallParams)
+				}
+				if tc.restrictedKept {
+					require.NotZero(t, restricted.counts()["eth_call"])
+				} else {
+					require.Zero(t, restricted.counts()["eth_call"], "refused: its node is on another chain")
+				}
+			})
+		}
 	}
-	require.Zero(t, restricted.counts()["eth_call"], "refused with its sibling's chain-id failure")
-	require.Equal(t, calls, other.counts()["eth_call"])
 }

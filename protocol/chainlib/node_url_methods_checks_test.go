@@ -14,10 +14,19 @@ import (
 // runs it. These drive resolveBorrowed and admission on hand-built passes; the boot path is driven
 // in rpcsmartrouter (node_url_methods_verification_test.go).
 
+// trustlessRPC is ETH1's trustless-rpc check: on every url, and any valid answer passes. It tells
+// no chain, so a url whose list leaves out eth_getCode takes its sibling's verdict.
+func trustlessRPC() VerificationContainer {
+	v := baseCollectionOnly("trustless-rpc")
+	v.Value = "*"
+	v.ParseDirective.ApiName = "eth_getCode"
+	return v
+}
+
 func borrowingPass(sibling nodeUrlOutcome) []nodeUrlOutcome {
 	restricted := common.NodeUrl{Url: "http://restricted:8545", Methods: []string{"eth_call"}}
 	return []nodeUrlOutcome{
-		{url: restricted, served: restricted, borrowed: []borrowedCheck{{verification: baseCollectionOnly("chain-id"), method: "eth_chainId", sibling: 1}}},
+		{url: restricted, served: restricted, borrowed: []borrowedCheck{{verification: trustlessRPC(), method: "eth_getCode", sibling: 1}}},
 		sibling,
 	}
 }
@@ -26,7 +35,7 @@ func siblingURL() common.NodeUrl { return common.NodeUrl{Url: "http://sibling:85
 
 func TestResolveBorrowed_TakesTheSiblingsVerdict(t *testing.T) {
 	t.Run("passed", func(t *testing.T) {
-		outcomes := borrowingPass(nodeUrlOutcome{url: siblingURL(), served: siblingURL(), checks: []checkOutcome{{verification: baseCollectionOnly("chain-id")}}})
+		outcomes := borrowingPass(nodeUrlOutcome{url: siblingURL(), served: siblingURL(), checks: []checkOutcome{{verification: trustlessRPC()}}})
 		resolveBorrowed(outcomes, verifyOptions{})
 		require.Len(t, outcomes[0].checks, 1)
 		check := outcomes[0].checks[0]
@@ -40,12 +49,12 @@ func TestResolveBorrowed_TakesTheSiblingsVerdict(t *testing.T) {
 	})
 
 	t.Run("failed: the url is refused with its sibling, and only the sibling is struck", func(t *testing.T) {
-		wrongChain := &VerificationFailure{Check: "chain-id", Err: errors.New("expected 0x1, got 0x89")}
-		outcomes := borrowingPass(nodeUrlOutcome{url: siblingURL(), served: siblingURL(), checks: []checkOutcome{{verification: baseCollectionOnly("chain-id"), err: wrongChain}}})
+		noCode := &VerificationFailure{Check: "trustless-rpc", Err: errors.New("eth_getCode: missing trie node")}
+		outcomes := borrowingPass(nodeUrlOutcome{url: siblingURL(), served: siblingURL(), checks: []checkOutcome{{verification: trustlessRPC(), err: noCode}}})
 		resolveBorrowed(outcomes, verifyOptions{})
 		check := outcomes[0].checks[0]
-		require.ErrorIs(t, check.err, wrongChain)
-		require.Equal(t, "chain-id", FailedCheck(check.err))
+		require.ErrorIs(t, check.err, noCode)
+		require.Equal(t, "trustless-rpc", FailedCheck(check.err))
 		admission, _ := admissionFrom(outcomes)
 		require.True(t, admission.URLRefused(0))
 		require.True(t, admission.URLRefused(1))
@@ -64,7 +73,7 @@ func TestResolveBorrowed_TakesTheSiblingsVerdict(t *testing.T) {
 	})
 
 	t.Run("a retry keeps the url's verdict when the sibling gives none this time", func(t *testing.T) {
-		previous := borrowingPass(nodeUrlOutcome{url: siblingURL(), served: siblingURL(), checks: []checkOutcome{{verification: baseCollectionOnly("chain-id")}}})
+		previous := borrowingPass(nodeUrlOutcome{url: siblingURL(), served: siblingURL(), checks: []checkOutcome{{verification: trustlessRPC()}}})
 		resolveBorrowed(previous, verifyOptions{})
 		retry := borrowingPass(nodeUrlOutcome{url: siblingURL(), served: siblingURL(), err: ErrNotAskedHeldOff})
 		opts := verifyOptions{only: map[CheckID]struct{}{{Name: CheckConnect}: {}}, previous: previous}
@@ -77,9 +86,44 @@ func TestResolveBorrowed_TakesTheSiblingsVerdict(t *testing.T) {
 
 // A retry keeps only the verdicts a url gave itself, and takes the borrowed ones afresh.
 func TestOwnChecks_DropsBorrowedVerdicts(t *testing.T) {
-	own := checkOutcome{verification: baseCollectionOnly("trustless-rpc")}
-	borrowed := checkOutcome{verification: baseCollectionOnly("chain-id"), kept: true, checkedAt: "p/abc"}
+	own := checkOutcome{verification: baseCollectionOnly("chain-id")}
+	borrowed := checkOutcome{verification: trustlessRPC(), kept: true, checkedAt: "p/abc"}
 	require.Equal(t, []checkOutcome{own}, ownChecks([]checkOutcome{own, borrowed}))
+}
+
+// No url takes another url's verdict on its chain: a check that compares the node's answer with the
+// spec's value, on every url, and refuses the url on another answer. The rest may be taken.
+func TestChainIdentity(t *testing.T) {
+	chainID := baseCollectionOnly("chain-id")
+	chainID.Value, chainID.ParseDirective.ApiName = "0x1", "eth_chainId"
+	warnOnly := chainID
+	warnOnly.Severity = spectypes.ParseValue_Warning
+	addonChainID := chainID
+	addonChainID.Addon = "debug"
+	addonChainIDFail := addonChainID
+	addonChainIDFail.Severity = spectypes.ParseValue_Fail
+	pruning := baseCollectionOnly("pruning")
+	pruning.Value, pruning.LatestDistance = "", 128
+	fetchHeight := baseCollectionOnly("pruning")
+	fetchHeight.ParseDirective.FunctionTag = spectypes.FUNCTION_TAG_GET_BLOCK_BY_NUM
+	for _, tc := range []struct {
+		name         string
+		verification VerificationContainer
+		want         bool
+	}{
+		{"chain-id", chainID, true},
+		{"chain-id on an add-on collection, Fail", addonChainIDFail, true},
+		{"any valid answer", trustlessRPC(), false},
+		{"a distance from the head", pruning, false},
+		{"the archive extension's value", archiveOnBaseCollection(), false},
+		{"a value a Warning check compares", warnOnly, false},
+		{"an add-on check of no set severity, which refuses only its add-on", addonChainID, false},
+		{"the height a GET_BLOCK_BY_NUM check fetches", fetchHeight, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, chainIdentity(tc.verification))
+		})
+	}
 }
 
 func TestCheckOutsideMethods(t *testing.T) {

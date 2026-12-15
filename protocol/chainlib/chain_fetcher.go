@@ -146,6 +146,12 @@ func verificationNeedsHead(v VerificationContainer) bool {
 	return v.Value == "" && v.LatestDistance != 0
 }
 
+// comparesValue reports whether a verification compares the node's answer with the spec's value:
+// any value but "*" (a valid answer is enough) and the height a GET_BLOCK_BY_NUM check fetches.
+func comparesValue(v VerificationContainer) bool {
+	return v.Value != "*" && v.Value != "" && v.ParseDirective.FunctionTag != spectypes.FUNCTION_TAG_GET_BLOCK_BY_NUM
+}
+
 // stopValidateRetries reports whether a failed attempt should end Validate's zero-delay
 // retry budget early. The budget exists for a cold-booting node; a rate-limited attempt
 // is different in kind — the extra requests land inside the same limiter window and only
@@ -2215,7 +2221,7 @@ func (cf *ChainFetcher) verifyVia(ctx context.Context, router ChainRouter, chain
 		}
 	}
 	// some verifications only want the response to be valid, and don't care about the value
-	if verification.Value != "*" && verification.Value != "" && verification.ParseDirective.FunctionTag != spectypes.FUNCTION_TAG_GET_BLOCK_BY_NUM {
+	if comparesValue(verification) {
 		rawData := parsedInput.GetRawParsedData()
 		if rawData != verification.Value {
 			return failedFor(ReasonMismatch, utils.FormatWarning("[-] verify failed expected and received are different", nil,
