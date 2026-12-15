@@ -57,7 +57,10 @@ type grpcActiveSubscription struct {
 	upstreamStream     grpc.ClientStream
 	methodDescriptor   *desc.MethodDescriptor
 	// endpointURL is the node URL upstreamPool dials. It keys the endpoint's rate-limit
-	// hold-off, as selection reads it.
+	// hold-off, as selection reads it. It changes only when a refused stream moves to the next
+	// endpoint (moveRefusedStream), which writes it under the manager's lock and this one, so it is
+	// read under either (grpcEndpointURLOf runs under the manager's), through url, or by the
+	// goroutine that owns the stream.
 	endpointURL string
 
 	// Router-generated unique subscription ID
@@ -104,6 +107,15 @@ type grpcActiveSubscription struct {
 	// lastRestoredAt is when the last restore completed, in unix nanoseconds; 0 for none.
 	lastRestoredAt atomic.Int64
 
+	// walk is the walk that placed the stream (subscribeWalk), kept until the stream delivers its
+	// first message or ends: a stream the node ends before its first message, and before it has
+	// stayed up for the manager's restoreStableAfter, is that attempt failing, and the walk goes on
+	// from it (moveRefusedStream). Nil once the stream answered, for a stream a restore opened, and
+	// for a replacement opened in the background (replaceInBackground). Read and written only by
+	// the goroutine that owns the stream: its listener, then the goroutine the listener hands the
+	// subscription to.
+	walk *grpcStreamWalk
+
 	// endErr is the status every client of this subscription is ended with when the router
 	// gives the subscription up, rather than seeing its upstream end or its last client
 	// leave. Set before cleanup; the first reason recorded wins.
@@ -124,6 +136,25 @@ type grpcActiveSubscription struct {
 	messageSeq atomic.Uint64
 
 	lock sync.RWMutex
+}
+
+// grpcStreamWalk is a new subscription's walk (subscribeWalk) kept on the subscription
+// (grpcActiveSubscription.walk), with what going on with it needs (nextAfterFailure): the client
+// the walk placed the stream for, and whether the request is a write; and when the stream it placed
+// opened.
+type grpcStreamWalk struct {
+	walk      *subscribeWalk
+	clientKey string
+	isWrite   bool
+	opened    time.Time
+}
+
+// url is endpointURL, read under the subscription's lock: for a caller that holds neither that
+// lock nor the manager's, while a refused stream may be moving (moveRefusedStream).
+func (sub *grpcActiveSubscription) url() string {
+	sub.lock.RLock()
+	defer sub.lock.RUnlock()
+	return sub.endpointURL
 }
 
 // giveUp records why the router is giving this subscription up, unless a reason was
@@ -679,9 +710,9 @@ func (dgm *DirectGRPCSubscriptionManager) joinAtOnce(ctx context.Context, hashed
 	}
 	utils.FormatDebug("DirectGRPC: client joined a displaced stream at once",
 		utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
-		utils.LogAttr("endpoint", dgm.endpointNames.logName(joinedSub.endpointURL)),
+		utils.LogAttr("endpoint", dgm.endpointNames.logName(joinedSub.url())),
 	)
-	if !isWrite && dgm.usableURLBefore(joinedSub.endpointURL) {
+	if !isWrite && dgm.usableURLBefore(joinedSub.url()) {
 		dgm.replaceInBackground(hashedParams, methodPath, requestData, collectionHeaders)
 	}
 	return ack, replies, true
@@ -731,7 +762,7 @@ func (dgm *DirectGRPCSubscriptionManager) replaceInBackground(hashedParams, meth
 				return nil
 			}
 			var attemptErr error
-			open, attemptErr = dgm.openStreamOn(ctx, attemptCtx, "", endpoint, methodPath, requestData)
+			open, attemptErr = dgm.openStreamOn(ctx, attemptCtx, "", endpoint, methodPath, requestData, nil)
 			if attemptErr != nil {
 				missed.failed(endpoint.Url, attemptErr)
 				dgm.replacementFailed(ctx, endpoint.Url, attemptErr)
@@ -862,7 +893,7 @@ func (dgm *DirectGRPCSubscriptionManager) openFailed(ctx context.Context, hashed
 	}
 	utils.FormatInfo("DirectGRPC: could not open a stream of the client's own, so it joined a live one",
 		utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
-		utils.LogAttr("endpoint", sanitizeEndpointURL(fallback.endpointURL)),
+		utils.LogAttr("endpoint", sanitizeEndpointURL(fallback.url())),
 		utils.LogAttr("reason", err.Error()),
 	)
 	return ack, replies, nil
@@ -1067,6 +1098,11 @@ func (dgm *DirectGRPCSubscriptionManager) createNewSubscription(
 	// A write moves on only past an attempt that got no connection to its endpoint, the one failure
 	// marked as sending nothing below. Restoring a dropped subscription does not read isWrite yet:
 	// no catalogue method streams a write's outcome over gRPC.
+	// The walk is kept on the subscription until its stream delivers a first message: a stream the
+	// node ends before then is the attempt failing, and the walk goes on (moveRefusedStream).
+	if walk == nil {
+		walk = &subscribeWalk{}
+	}
 	firstURL := endpoint.Url
 	liveOnURL := false
 	var lastAttemptErr error
@@ -1086,7 +1122,7 @@ func (dgm *DirectGRPCSubscriptionManager) createNewSubscription(
 				lastAttemptErr = err
 			}
 		}()
-		opened, err = dgm.openStreamOn(ctx, attemptCtx, clientKey, endpoint, methodPath, requestData)
+		opened, err = dgm.openStreamOn(ctx, attemptCtx, clientKey, endpoint, methodPath, requestData, nil)
 		return err
 	})
 	if err != nil {
@@ -1099,6 +1135,7 @@ func (dgm *DirectGRPCSubscriptionManager) createNewSubscription(
 
 	// Generate IDs
 	activeSub := dgm.newActiveSubscription(endpoint, methodPath, requestData, collectionHeaders, opened, dgm.idMapper.GenerateRouterID(clientKey))
+	activeSub.walk = &grpcStreamWalk{walk: walk, clientKey: clientKey, isWrite: isWrite, opened: time.Now()}
 	clientRouterID := dgm.idMapper.GenerateRouterID(clientKey)
 	dgm.idMapper.RegisterMapping(clientRouterID, activeSub.routerSubscriptionID)
 
@@ -1147,7 +1184,11 @@ type grpcStreamOpen struct {
 
 // openStreamOn opens the stream on endpoint, one attempt of a walk (subscribeWithFailover), and
 // records it on the relay record ctx carries. A client's own open runs it (createNewSubscription),
-// and so does a replacement opened in the background (replaceInBackground), with clientKey "".
+// and so does a replacement opened in the background (replaceInBackground), with clientKey "", and a
+// stream that replaces a refused one under the same subscription (moveRefusedStream), with
+// clientKey "" too. The stream lives in streamCtx, the subscription's own context for a moved
+// stream, or, when that is nil, in a new context rooted in the manager, whose cancel the result
+// carries.
 func (dgm *DirectGRPCSubscriptionManager) openStreamOn(
 	ctx context.Context,
 	attemptCtx context.Context,
@@ -1155,6 +1196,7 @@ func (dgm *DirectGRPCSubscriptionManager) openStreamOn(
 	endpoint *common.NodeUrl,
 	methodPath string,
 	requestData []byte,
+	streamCtx context.Context,
 ) (opened grpcStreamOpen, err error) {
 	// From here on the request goes to the endpoint: its pool dials it, reflection asks it for the
 	// method, and the stream opens on it.
@@ -1223,12 +1265,19 @@ func (dgm *DirectGRPCSubscriptionManager) openStreamOn(
 	// creating client's request context meant the first client to disconnect killed
 	// the stream for every joiner. Rooted here, only the subscription's own teardown
 	// ends it: the last client leaving (removeClientFromSubscription) or Stop.
-	subCtx, subCancel := context.WithCancel(dgm.ctx)
+	// A moved stream lives in its subscription's context, as a restored one does, so the
+	// subscription's teardown ends it.
+	subCtx, subCancel := streamCtx, context.CancelFunc(nil)
+	if subCtx == nil {
+		subCtx, subCancel = context.WithCancel(dgm.ctx)
+	}
 
 	// Create the upstream stream
 	stream, err := dgm.createUpstreamStream(subCtx, conn.GetConn(), methodPath, requestData, methodDesc)
 	if err != nil {
-		subCancel()
+		if subCancel != nil {
+			subCancel()
+		}
 		pool.NotifyStreamRemoved(conn)
 		return grpcStreamOpen{}, fmt.Errorf("failed to create stream: %w", err)
 	}
@@ -1332,11 +1381,13 @@ func (dgm *DirectGRPCSubscriptionManager) createUpstreamStream(
 // listenForUpstreamMessages listens for messages from upstream gRPC stream.
 //
 // On an upstream error, ownership of the subscription transfers to
-// handleUpstreamDisconnect, which restores it in place or releases it. Cleanup must not
-// also run here: it closes every client channel and nils connectedClients, so a
-// successful restoration would route into nobody and leak the new stream (MAG-2540).
-// Once reconnectInFlight is set, handleUpstreamDisconnect owns cleanup on every failure
-// path — the same contract DirectWSSubscriptionManager documents.
+// handleUpstreamDisconnect, which restores it in place or releases it, or, for a stream the
+// node ended before its first message, to moveRefusedStream, which moves it to the next
+// endpoint of its walk or hands it on as below. Cleanup must not also run here: it closes
+// every client channel and nils connectedClients, so a successful restoration would route
+// into nobody and leak the new stream (MAG-2540). Once reconnectInFlight is set, the
+// goroutine it went to owns cleanup on every failure path — the same contract
+// DirectWSSubscriptionManager documents.
 func (dgm *DirectGRPCSubscriptionManager) listenForUpstreamMessages(
 	ctx context.Context,
 	hashedParams string,
@@ -1378,42 +1429,34 @@ func (dgm *DirectGRPCSubscriptionManager) listenForUpstreamMessages(
 				if ctx.Err() != nil {
 					return
 				}
-				// A rate limit holds the endpoint off, whether the subscription then ends or
-				// is restored. Selection only reads hold-offs, so without one a client that
+				// A rate limit holds the endpoint off, whether the subscription then ends, moves
+				// or is restored. Selection only reads hold-offs, so without one a client that
 				// resubscribes on the Unavailable it gets goes straight back to this endpoint.
-				trailer := activeSub.upstreamStream.Trailer()
-				dgm.noteStreamRateLimit(activeSub.endpointURL, err, trailer)
-				// A refusal is the upstream's answer to this request or to the router's
-				// credentials, and a restore would only send the same request again: end
-				// the subscription with it instead (the deferred cleanup).
-				if reason, refused := upstreamRefusal(err); refused {
-					utils.FormatWarning("DirectGRPC: upstream refused the subscription, ending it",
-						dgm.endpointNames.namedError(err, activeSub.endpointURL),
-						utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
-					)
-					// The stream has ended, so its header block, if the node sent one before the
-					// status, is read without waiting.
-					header, _ := activeSub.upstreamStream.Header()
-					activeSub.giveUp(dgm.withNodeTrailer(reason, activeSub, header, trailer))
-					activeSub.endsFor(subscriptionEndUpstreamEnded)
+				dgm.noteStreamRateLimit(activeSub.endpointURL, err, activeSub.upstreamStream.Trailer())
+				// A stream the node ended with a status before its first message is the walk's
+				// attempt on this endpoint failing: the walk that placed it, which the stream's
+				// first message ends, goes on to the next endpoint, as it would have past a failed
+				// dial, where its reading of the status allows. Not once the stream has stayed up
+				// for restoreStableAfter: the node accepted it, and a quiet feed can go minutes
+				// without a message, so its end is the stream failing after it opened, which a
+				// restore is for, as a restored stream's is (handleUpstreamDisconnect).
+				walk := activeSub.walk
+				activeSub.walk = nil
+				if walk != nil && time.Since(walk.opened) < dgm.restoreStableAfter && streamEndIsAttemptFailure(err) {
+					reconnectInFlight = true
+					go dgm.moveRefusedStream(ctx, hashedParams, activeSub, walk, err)
 					return
 				}
-				utils.FormatWarning("DirectGRPC: stream error",
-					dgm.endpointNames.namedError(err, activeSub.endpointURL),
-					utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
-				)
-				// Hand ownership of this subscription to the reconnect goroutine —
-				// including responsibility for cleanup if restoration fails.
-				reconnectInFlight = true
-				go dgm.handleUpstreamDisconnect(ctx, hashedParams, activeSub)
+				reconnectInFlight = dgm.endOrRestore(ctx, hashedParams, activeSub, err)
 				return
 			}
 
 			// The endpoint answered this stream, so a rate-limit hold-off standing for it is
-			// stale, and so is one for replacements. Once per stream: a restore starts a new
-			// listener.
+			// stale, and so is one for replacements, and the walk that placed it is over. Once
+			// per stream: a restore starts a new listener.
 			if !answered {
 				answered = true
+				activeSub.walk = nil
 				dgm.rateLimitHoldoff.RecordAnswer(activeSub.endpointURL, activeSub.endpointURL)
 				dgm.replacementHoldoffs().RecordAnswer(activeSub.endpointURL, activeSub.endpointURL)
 			}
@@ -1428,6 +1471,188 @@ func (dgm *DirectGRPCSubscriptionManager) listenForUpstreamMessages(
 			// Route to all clients
 			dgm.routeMessageToClients(activeSub, msgBytes)
 		}
+	}
+}
+
+// endOrRestore handles err, the error activeSub's stream ended with, that moves the subscription to
+// no other endpoint. A refusal is the upstream's answer to this request or to the router's
+// credentials, and a restore would only send the same request again: the subscription ends with it,
+// and endOrRestore returns false, leaving the cleanup to its caller. Any other error hands the
+// subscription to a restore (handleUpstreamDisconnect), which then owns its cleanup, and endOrRestore
+// returns true.
+func (dgm *DirectGRPCSubscriptionManager) endOrRestore(ctx context.Context, hashedParams string, activeSub *grpcActiveSubscription, err error) (handedOff bool) {
+	if reason, refused := upstreamRefusal(err); refused {
+		utils.FormatWarning("DirectGRPC: upstream refused the subscription, ending it",
+			dgm.endpointNames.namedError(err, activeSub.endpointURL),
+			utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
+		)
+		// The stream has ended, so its header block, if the node sent one before the status, is
+		// read without waiting.
+		header, _ := activeSub.upstreamStream.Header()
+		activeSub.giveUp(dgm.withNodeTrailer(reason, activeSub, header, activeSub.upstreamStream.Trailer()))
+		activeSub.endsFor(subscriptionEndUpstreamEnded)
+		return false
+	}
+	utils.FormatWarning("DirectGRPC: stream error",
+		dgm.endpointNames.namedError(err, activeSub.endpointURL),
+		utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
+	)
+	// Hand ownership of this subscription to the reconnect goroutine — including
+	// responsibility for cleanup if restoration fails.
+	go dgm.handleUpstreamDisconnect(ctx, hashedParams, activeSub)
+	return true
+}
+
+// streamEndIsAttemptFailure reports whether err, the status a node ended a new subscription's
+// stream with before its first message, is that attempt failing on this endpoint: any status the
+// node sent but OK and CANCELLED. Whether another endpoint may serve the request is the walk's own
+// reading of the status (nextAfterFailure, everyEndpointWouldRefuse), the error registry's, as on
+// an HTTP relay's retries:
+//   - a status the registry rates non-retryable (INVALID_ARGUMENT, ABORTED) ends the walk;
+//   - a refusal of the router's credentials or quota (PERMISSION_DENIED, UNAUTHENTICATED,
+//     RESOURCE_EXHAUSTED) and the endpoint's own failure (UNAVAILABLE, INTERNAL, DEADLINE_EXCEEDED)
+//     move on;
+//   - so does the node's claim about itself or its data, uncharged: NOT_FOUND and OUT_OF_RANGE
+//     (data this node does not hold), UNIMPLEMENTED (a method this node does not offer),
+//     FAILED_PRECONDITION and ALREADY_EXISTS, which the registry rates retryable.
+//
+// When the walk ends there, the client's stream ends with the node's status, or is restored, as
+// before (endOrRestore).
+func streamEndIsAttemptFailure(err error) bool {
+	st, ok := status.FromError(err)
+	if !ok {
+		return false
+	}
+	switch st.Code() {
+	case codes.OK, codes.Canceled:
+		return false
+	default:
+		return true
+	}
+}
+
+// moveRefusedStream goes on with the walk that placed activeSub's stream (subscribeWalk), which the
+// node at activeSub's endpoint ended with refusal before its first message
+// (streamEndIsAttemptFailure). The clients attached so far got the stream's acknowledgement and
+// nothing else, so the subscription moves to the next endpoint the walk tries as if it had opened
+// there, within what is left of the walk's retry limit: the new stream replaces the refused one under
+// the same subscription. The refusal is charged to the endpoint as an HTTP relay's would be
+// (noteRefusedStream). When the walk ends there, no endpoint left takes the stream, or the walk
+// reaches a url that already holds a live stream for these params (a replacement opened in the
+// background, or a displaced stream: a second one there would be a second stream on one node for one
+// feed, as createNewSubscription says), the subscription is handled as the refusal is without a
+// walk: ended with it, or restored (endOrRestore).
+//
+// It owns the subscription's cleanup: the listener handed it over (listenForUpstreamMessages). Once
+// the stream is replaced, the new listener owns it.
+func (dgm *DirectGRPCSubscriptionManager) moveRefusedStream(
+	ctx context.Context,
+	hashedParams string,
+	activeSub *grpcActiveSubscription,
+	walk *grpcStreamWalk,
+	refusal error,
+) {
+	refusedURL := activeSub.endpointURL
+	dgm.noteRefusedStream(refusedURL, refusal)
+
+	moved := false
+	defer func() {
+		if moved {
+			return
+		}
+		// The subscription's own context ended (its last client left, or the router is stopping):
+		// nothing to end it with or restore.
+		if ctx.Err() != nil || !dgm.endOrRestore(ctx, hashedParams, activeSub, refusal) {
+			dgm.cleanupSubscription(hashedParams, activeSub)
+		}
+	}()
+
+	// A subscription whose context ended is served by no endpoint, and the next one would be
+	// charged with a failure it did not cause (continueSubscribeWalk reads it the same way).
+	if ctx.Err() != nil {
+		return
+	}
+	next := dgm.nextAfterFailure(ctx, walk.clientKey, walk.isWrite, walk.walk, dgm.retryLimit(), refusedURL, refusal)
+	if next == nil {
+		return
+	}
+	// The new stream lives in the subscription's context, as a restored one does, so the
+	// subscription's teardown ends it. Nothing is recorded on a request: the one that opened the
+	// subscription has its record already. The attempts make no endpoint a client's affinity: on
+	// gRPC each stream is its own client, which this subscription already serves.
+	var opened grpcStreamOpen
+	liveOnURL := false
+	endpoint, err := dgm.continueSubscribeWalk(ctx, walk.clientKey, next, walk.isWrite, walk.walk, func(attemptCtx context.Context, endpoint *common.NodeUrl) (attemptErr error) {
+		if dgm.liveStreamIsOn(activeSub.paramsHash, endpoint.Url) {
+			liveOnURL = true
+			return nil
+		}
+		opened, attemptErr = dgm.openStreamOn(ctx, attemptCtx, "", endpoint, activeSub.methodPath, activeSub.requestParams, activeSub.ctx)
+		return attemptErr
+	})
+	if err != nil {
+		utils.FormatWarning("DirectGRPC: no endpoint took the refused subscription's stream",
+			dgm.endpointNames.namedError(err, refusedURL),
+			utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
+		)
+		return
+	}
+	if liveOnURL {
+		utils.FormatInfo("DirectGRPC: the refused subscription's next endpoint holds a live stream for its params; not moving it",
+			utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
+			utils.LogAttr("refused", dgm.endpointNames.logName(refusedURL)),
+		)
+		return
+	}
+
+	// Replace the refused stream, unless cleanup got there first. cleanupSubscription latches
+	// cleanedUp before it reads the connection and its pool under the subscription's lock, so either
+	// it releases what is installed here, or it released the refused stream's and this releases the
+	// new slot. The url is written under the manager's lock too: selection's join questions read it
+	// under that lock alone (grpcEndpointURLOf).
+	dgm.lock.Lock()
+	activeSub.lock.Lock()
+	if activeSub.cleanedUp.Load() {
+		activeSub.lock.Unlock()
+		dgm.lock.Unlock()
+		opened.pool.NotifyStreamRemoved(opened.conn)
+		return
+	}
+	oldPool, oldConn := activeSub.upstreamPool, activeSub.upstreamConnection
+	activeSub.upstreamPool = opened.pool
+	activeSub.upstreamConnection = opened.conn
+	activeSub.upstreamStream = opened.stream
+	activeSub.methodDescriptor = opened.methodDesc
+	activeSub.endpointURL = endpoint.Url
+	walk.opened = time.Now()
+	activeSub.walk = walk
+	activeSub.lock.Unlock()
+	dgm.lock.Unlock()
+
+	// The refused stream has ended; its slot goes back to its own pool.
+	if oldConn != nil {
+		oldPool.NotifyStreamRemoved(oldConn)
+	}
+	utils.FormatInfo("DirectGRPC: refused subscription moved to the next endpoint",
+		utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
+		utils.LogAttr("refused", dgm.endpointNames.logName(refusedURL)),
+		utils.LogAttr("endpoint", dgm.endpointNames.logName(endpoint.Url)),
+	)
+	moved = true
+	go dgm.listenForUpstreamMessages(activeSub.ctx, hashedParams, activeSub)
+}
+
+// noteRefusedStream charges url with refusal, the status its node ended a new subscription's
+// stream with before its first message, as an HTTP relay's node error is charged: the optimizer is
+// told of a failure only when the error registry puts the endpoint at fault (UNAVAILABLE, INTERNAL,
+// DEADLINE_EXCEEDED). A refusal of the router's credentials is not scored, and a rate limit is
+// held off instead (noteStreamRateLimit, which the listener ran).
+func (dgm *DirectGRPCSubscriptionManager) noteRefusedStream(url string, refusal error) {
+	if dgm.optimizer == nil {
+		return
+	}
+	if verdict, answered := dgm.nodeAnswerVerdict(refusal); answered && verdict.IsNodeAtFault && !verdict.IsRateLimited {
+		dgm.optimizer.AppendRelayFailure(url)
 	}
 }
 
@@ -1735,7 +1960,8 @@ func (dgm *DirectGRPCSubscriptionManager) cleanupSubscription(hashedParams strin
 	activeSub.cancel()
 
 	// Close client channels, and snapshot what the release below needs — upstreamConnection
-	// is written under this lock by handleUpstreamDisconnect. A given-up subscription's
+	// is written under this lock by handleUpstreamDisconnect, and with its pool by
+	// moveRefusedStream. A given-up subscription's
 	// status is recorded for each client before its channel closes: the listener reads it
 	// once it sees the close, and would otherwise end the client's stream with OK.
 	// Each client still attached writes its subscription_end with the subscription's own reason,
@@ -1757,7 +1983,7 @@ func (dgm *DirectGRPCSubscriptionManager) cleanupSubscription(hashedParams strin
 	for _, routerID := range activeSub.clientRouterIDs {
 		routerIDs = append(routerIDs, routerID)
 	}
-	upstreamConnection := activeSub.upstreamConnection
+	upstreamPool, upstreamConnection := activeSub.upstreamPool, activeSub.upstreamConnection
 	activeSub.lock.Unlock()
 
 	// Deregistered only once the clients are released above. UnsubscribeAll finds a
@@ -1796,7 +2022,7 @@ func (dgm *DirectGRPCSubscriptionManager) cleanupSubscription(hashedParams strin
 
 	// Return connection to pool
 	if upstreamConnection != nil {
-		activeSub.upstreamPool.NotifyStreamRemoved(upstreamConnection)
+		upstreamPool.NotifyStreamRemoved(upstreamConnection)
 	}
 
 	// Clean up ID mappings

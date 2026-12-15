@@ -834,7 +834,11 @@ func (se *subscriptionEndpoints) subscribeWithFailover(ctx context.Context, clie
 }
 
 // subscribeWalk is where a walk stands (subscribeWithFailover): the urls it has tried and the
-// retries it has spent.
+// retries it has spent. The gRPC manager keeps a new subscription's walk past the walk's end, until
+// the stream it placed delivers its first message, so that a stream the node ends before then is
+// that attempt failing and the walk goes on from where it stopped
+// (DirectGRPCSubscriptionManager.moveRefusedStream, MAG-5849). One walk is used by one goroutine at
+// a time.
 type subscribeWalk struct {
 	tried map[string]struct{}
 	used  int
