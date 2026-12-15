@@ -10,6 +10,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -41,22 +42,59 @@ func callGRPCRouter(t *testing.T, client *grpc.ClientConn, method string, md ...
 	return trailer, err
 }
 
-// A cross-validated call that asks for more participants than the router has providers for is
-// refused before any provider is asked. The caller reads that refusal's own sentence, not the
-// sentence of the no-provider refusal it wraps, and the trailers keep the structured failure reason
-// and the request id. No provider can staff it: UNAVAILABLE, NO_PROVIDERS (MAG-5131).
-func TestGRPCListener_ACrossValidationAboveTheProviderCountIsAnsweredWithItsSentence(t *testing.T) {
+// A cross-validated call whose caller asks, with its own headers, for more participants than the
+// router has providers for is refused before any provider is asked, as the caller's to fix:
+// INVALID_ARGUMENT, REQUEST_REFUSED, with the router's sentence naming the headers (MAG-6223). The
+// trailers keep the structured failure reason and the request id. Without the headers the call would
+// not be cross-validated at all, so no retry of it can be staffed.
+func TestGRPCListener_ACrossValidationItsCallerAsksTooMuchOfIsRefusedInvalidArgument(t *testing.T) {
 	client := startRelayEndGRPCRouter(t, `{"name": "`+relayEndGRPCMethod+`", "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": 0}}`, startStalledReflectionNode(t))
 
 	trailer, err := callGRPCRouter(t, client, relayEndGRPCMethod,
 		common.CROSS_VALIDATION_HEADER_MAX_PARTICIPANTS, "2",
 		common.CROSS_VALIDATION_HEADER_AGREEMENT_THRESHOLD, "1")
 
-	requireGRPCRouterReply(t, err, trailer, codes.Unavailable, chainlib.RouterReplyNoProviders)
-	require.Equal(t, "requested cross-validation maxParticipants exceeds available candidate endpoints", status.Convert(err).Message())
+	requireGRPCRouterReply(t, err, trailer, codes.InvalidArgument, chainlib.RouterReplyRequestRefused)
+	require.Equal(t, chainlib.CrossValidationHeadersAskTooMuchMessage, status.Convert(err).Message())
 	require.Equal(t, []string{"failed"}, trailer.Get(common.CROSS_VALIDATION_STATUS_HEADER_NAME))
 	require.Equal(t, []string{common.CrossValidationReasonInsufficientCapacity}, trailer.Get(common.CROSS_VALIDATION_FAILURE_REASON_HEADER))
 	require.Empty(t, trailer.Get(common.PROVIDER_ADDRESS_HEADER_NAME), "no provider was asked")
+}
+
+// A call the operator's own policy cross-validates over more participants than the router has
+// providers for is refused before any provider is asked. The caller reads that refusal's own
+// sentence, not the sentence of the no-provider refusal it wraps, and the trailers keep the structured
+// failure reason and the request id. No provider can staff it: UNAVAILABLE, NO_PROVIDERS (MAG-5131).
+// The caller's headers change nothing when the policy cannot be staffed without them either (MAG-6223).
+func TestGRPCListener_ACrossValidationAboveTheProviderCountIsAnsweredWithItsSentence(t *testing.T) {
+	two := 2
+	client := startGRPCRouterConfigured(t, "GRPCTEST", grpcTestCollection("", `{"name": "`+relayEndGRPCMethod+`", "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": 0}}`), startStalledReflectionNode(t),
+		func(server *RPCSmartRouterServer) {
+			resolver, err := NewCrossValidationPolicyResolver(CrossValidationConfig{Policies: []CrossValidationPolicyEntry{{
+				ChainID: "GRPCTEST", ApiInterface: spectypes.APIInterfaceGrpc, Method: relayEndGRPCMethod,
+				CrossValidationPolicy: CrossValidationPolicy{Enabled: true, MaxParticipants: Bound{Floor: &two}, AgreementThreshold: Bound{Floor: &two}},
+			}}})
+			require.NoError(t, err)
+			server.crossValidationResolver = resolver
+		})
+
+	for name, md := range map[string][]string{
+		"without the caller's headers": nil,
+		"with the caller's headers": {
+			common.CROSS_VALIDATION_HEADER_MAX_PARTICIPANTS, "3",
+			common.CROSS_VALIDATION_HEADER_AGREEMENT_THRESHOLD, "2",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			trailer, err := callGRPCRouter(t, client, relayEndGRPCMethod, md...)
+
+			requireGRPCRouterReply(t, err, trailer, codes.Unavailable, chainlib.RouterReplyNoProviders)
+			require.Equal(t, "requested cross-validation maxParticipants exceeds available candidate endpoints", status.Convert(err).Message())
+			require.Equal(t, []string{"failed"}, trailer.Get(common.CROSS_VALIDATION_STATUS_HEADER_NAME))
+			require.Equal(t, []string{common.CrossValidationReasonInsufficientCapacity}, trailer.Get(common.CROSS_VALIDATION_FAILURE_REASON_HEADER))
+			require.Empty(t, trailer.Get(common.PROVIDER_ADDRESS_HEADER_NAME), "no provider was asked")
+		})
+	}
 }
 
 // A call whose method is in an add-on collection no provider of the router serves is refused with

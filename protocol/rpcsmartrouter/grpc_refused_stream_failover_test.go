@@ -313,7 +313,7 @@ func TestGRPCSubscribe_ARefusedStreamDoesNotMoveOntoANodeThatHoldsALiveStreamFor
 
 	// A second live stream for the same feed is open on the second primary.
 	second := &common.NodeUrl{Url: "grpc://" + primary2.addr, GrpcConfig: common.GrpcConfig{AllowInsecure: true}}
-	_, live, err := manager.createNewSubscription(context.Background(), second, nil, grpcMessage.Path, grpcMessage.Msg, paramsKey,
+	_, live, err := manager.createNewSubscription(context.Background(), second, nil, grpcMessage.Path, grpcMessage.Msg, nil, paramsKey,
 		manager.ClientKey("dapp", "1.1.1.1", "conn-live"), false)
 	require.NoError(t, err)
 	require.Equal(t, "live", awaitStreamPayload(t, live))
