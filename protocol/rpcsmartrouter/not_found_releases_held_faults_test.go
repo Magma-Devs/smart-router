@@ -20,7 +20,7 @@ import (
 // MAG-6332 end to end, through the real listener, parser, sender, relay state machine, policy and
 // session manager, with three providers benched after one strike: a read that ends on a not-found
 // the not-found rule treats as the answer (rulebook R-F) applies the strikes held for the other
-// providers in it, as an answer with data does (readFaultHolder, MAG-5867). Before, a held fault
+// providers in it, as an answer with data does (readFaultHolder, #914). Before, a held fault
 // was dropped when the read ended on a not-found, so a provider that faulted on reads another
 // provider answered with a not-found never moved toward --bench-after. The client's reply and the
 // providers asked are the same as before.
