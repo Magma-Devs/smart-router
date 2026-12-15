@@ -1989,7 +1989,8 @@ func (dwsm *DirectWSSubscriptionManager) checkForActiveSubscriptionAndConnect(
 // primary is in rotation. That url is one selection would not place a new subscription on, and
 // this lookup runs before any url is picked, so without this the placement MAG-4161 added would
 // almost never run for the subscriptions that matter most (MAG-5405). The subscription is
-// displaced, and the clients already on it stay: moving a live subscription is separate work.
+// displaced, and the clients already on it stay, since nothing moves a live subscription, until its
+// url has been out of rotation for its wait (EndSubscriptionsOutOfRotation, MAG-5868).
 //
 // Of the live subscriptions that take new clients, the client joins the one whose url the walk
 // reaches first, the joinable one on a tie (joinableNow). So a displaced subscription whose url is
@@ -2072,8 +2073,9 @@ func (dwsm *DirectWSSubscriptionManager) liveSubscriptionIsOn(hashedParams, url 
 //
 // The url selection would place a new subscription on is given one in the background instead
 // (replaceInBackground): once it is up, the clients that arrive after it join it, while the
-// clients already on the displaced subscription stay, as they always have. Never for a write
-// subscription, which would send the write again.
+// clients already on the displaced subscription stay, until its url has been out of rotation for
+// its wait (EndSubscriptionsOutOfRotation, MAG-5868). Never for a write subscription, which would
+// send the write again.
 func (dwsm *DirectWSSubscriptionManager) joinAtOnce(
 	ctx context.Context,
 	hashedParams string,
@@ -3520,7 +3522,8 @@ func (dwsm *DirectWSSubscriptionManager) registerSubscriptionLocked(hashedParams
 
 // displaceSubscriptionLocked stops a live subscription being the one a client arriving with its
 // params joins by default: selection reaches a usable url before its url, or another live
-// subscription's url first. The clients it has stay on it, and it keeps its entry in
+// subscription's url first. The clients it has stay on it, until its url has been out of rotation
+// for its wait (EndSubscriptionsOutOfRotation, MAG-5868), and it keeps its entry in
 // activeSubscriptions, so it is still swept, still restored, still torn down by its own key when
 // its last client goes. It stays in liveSubscriptions, so it takes clients again once nothing
 // comes before its url, and is the last chance when the url in rotation cannot take a

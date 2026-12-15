@@ -334,8 +334,9 @@ func (se *subscriptionEndpoints) rankURLs(byURL map[string]*common.NodeUrl) map[
 // tier, ranked in rotation, and not held off after a 429. A new subscription would be opened
 // there, so a live subscription on url is not the one a client arriving now is placed on: the
 // client is still served by it at once, and a replacement is opened on the usable url in the
-// background (joinAtOnce, MAG-5405). The clients the subscription has stay on it: moving a live
-// subscription is separate work.
+// background (joinAtOnce, MAG-5405). The clients the subscription has stay on it, since nothing
+// moves a live subscription, until its url has been out of rotation for its wait: then the probe
+// cycle ends them, for them to subscribe again (EndSubscriptionsOutOfRotation, MAG-5868).
 //
 // That is the case for a url out of rotation (switched off after node errors, or head-stalled)
 // while a usable url is left: the managers look for a matching live subscription before they

@@ -99,11 +99,12 @@ manager stops, which reports `router_shutdown`. A stream its client ends before 
 
 `protocol/rpcsmartrouter/subscription_end_test.go` drives the manager against a WebSocket node
 through each `end_reason` but `left_rotation`, and checks each event against the field list above:
-a field outside it fails the test. `protocol/rpcsmartrouter/subscription_left_rotation_test.go`
-drives `left_rotation` on WebSocket and gRPC. `protocol/rpcsmartrouter/grpc_subscription_end_test.go` does the same for gRPC: a
-real client stream through the router's gRPC listener to a streaming node, ended by the client, by
-the node with OK and with a refusal, by a failure the router cannot restore, by a shutdown, and for
-two clients sharing one stream; a client that falls behind and an unsubscribe through the manager.
+a field outside it fails the test. `protocol/rpcsmartrouter/grpc_subscription_end_test.go` does the
+same for gRPC: a real client stream through the router's gRPC listener to a streaming node, ended
+by the client, by the node with OK and with a refusal, by a failure the router cannot restore, by a
+shutdown, and for two clients sharing one stream; a client that falls behind and an unsubscribe
+through the manager. `protocol/rpcsmartrouter/subscription_left_rotation_test.go` drives
+`left_rotation` on WebSocket and gRPC.
 
 ## Changing the contract
 

@@ -1784,7 +1784,8 @@ func (dgm *DirectGRPCSubscriptionManager) joinableNowLocked(hashedParams string)
 
 // displaceSubscriptionLocked stops a live subscription being the one a client arriving with its
 // params joins by default: selection reaches a usable url before its url, or another live
-// subscription's url first. The clients it has stay on it, and it keeps its entry in
+// subscription's url first. The clients it has stay on it, until its url has been out of rotation
+// for its wait (EndSubscriptionsOutOfRotation, MAG-5868), and it keeps its entry in
 // activeSubscriptions, so it is still swept, still restored, still torn down by its own key when
 // its last client goes. It stays in liveSubscriptions, so it takes clients again once nothing
 // comes before its url, and is the last chance when the url in rotation cannot take a
