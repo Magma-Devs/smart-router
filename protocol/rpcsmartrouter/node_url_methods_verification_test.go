@@ -518,3 +518,41 @@ func TestNodeUrlMethodsListReverifyKeepsTheUrlsStateOnAnUndecidedCheck(t *testin
 		})
 	}
 }
+
+// A url a re-verification pass holds on a check outside its methods list that decided nothing keeps
+// the state the relay path left it in (Q156): one the relay path disabled gets no fresh health budget
+// from the pass. A url that passed does.
+func TestNodeUrlMethodsListReverifyLeavesAHeldUrlDisabled(t *testing.T) {
+	parser := liveParser(t, "ETH1", true)
+	heldNode := newListedNode(t, upArchive)
+	heldNode.failWith("eth_getCode", http.StatusServiceUnavailable)
+	passingNode := newListedNode(t, upArchive)
+	held := staticProvider("ETH1", common.NodeUrl{Url: heldNode.url, Methods: []string{"eth_call"}})
+	held.Name = "held"
+	passing := staticProvider("ETH1", common.NodeUrl{Url: passingNode.url})
+	passing.Name = "passing"
+	probe := func(provider *routersession.RPCStaticProviderEndpoint) reverifyProbe {
+		started := time.Now()
+		admission, err := validateProviderCollections(t.Context(), provider, parser, 20*time.Second)
+		require.NoError(t, err)
+		return reverifyProbe{provider: provider, admission: admission, validated: true, started: started}
+	}
+	heldProbe, passingProbe := probe(held), probe(passing)
+	require.Equal(t, []int{0}, heldProbe.admission.HeldUndecidedURLs(), "trustless-rpc, asked outside the url's list, decided nothing")
+	require.Empty(t, passingProbe.admission.HeldUndecidedURLs())
+
+	disabled := func(name, url string) (*routersession.ConsumerSessionsWithProvider, *routersession.Endpoint) {
+		endpoint := &routersession.Endpoint{NetworkAddress: url, Enabled: false, ConnectionRefusals: routersession.MaxConsecutiveConnectionAttempts}
+		session := routersession.NewConsumerSessionWithProvider(name, []*routersession.Endpoint{endpoint}, 100, uint64(1), int64(1))
+		session.StaticProvider = true
+		return session, endpoint
+	}
+	heldSession, heldEndpoint := disabled(held.Name, heldNode.url)
+	passingSession, passingEndpoint := disabled(passing.Name, passingNode.url)
+	resetReverifiedHealth(&chainReverifyInputs{chainParser: parser}, reverifyTierStatic,
+		map[uint64]*routersession.ConsumerSessionsWithProvider{0: heldSession, 1: passingSession},
+		[]reverifyProbe{heldProbe, passingProbe})
+	require.False(t, heldEndpoint.IsUsable(), "a check that decided nothing resurrects nothing")
+	require.Equal(t, uint64(routersession.MaxConsecutiveConnectionAttempts), heldEndpoint.ConnectionRefusals)
+	require.True(t, passingEndpoint.IsUsable(), "the url that passed is reset")
+}
