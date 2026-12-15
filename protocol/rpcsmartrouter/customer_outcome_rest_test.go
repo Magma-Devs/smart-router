@@ -95,9 +95,9 @@ func TestCustomerOutcome_REST(t *testing.T) {
 }
 
 // A router-providers-block that names every provider is the caller's own request refused on REST, which
-// answers it 400 REQUEST_REFUSED, so it counts router:REQUEST_REFUSED, outside the rate. The other
-// interfaces still answer it as a router with no provider, router:NO_PROVIDERS: the counter follows the
-// reply the client got.
+// answers it 400 REQUEST_REFUSED, so it counts router:REQUEST_REFUSED, outside the rate. JSON-RPC and
+// Tendermint RPC answer it as a provider that cannot be asked, PROVIDER_UNAVAILABLE (ticket 5247), so
+// they count router:PROVIDER_UNAVAILABLE, a failure: the counter follows the reply the client got.
 func TestCustomerOutcome_AProvidersBlockOfEveryProviderCountsTheReplyTheClientGot(t *testing.T) {
 	rand.InitRandomSeed()
 	blockBoth := []pairingtypes.Metadata{{Name: common.BLOCK_PROVIDERS_ADDRESSES_HEADER_NAME, Value: "node-a,node-b"}}
@@ -110,14 +110,24 @@ func TestCustomerOutcome_AProvidersBlockOfEveryProviderCountsTheReplyTheClientGo
 		require.ErrorIs(t, err, routersession.ProvidersBlockedByCallerError)
 		counters.requireCountedOnce(t, counted{outcome: "router:REQUEST_REFUSED", notFound: "false"})
 	})
-	t.Run("JSON-RPC answers it as no providers", func(t *testing.T) {
+	t.Run("JSON-RPC answers it as a provider that cannot be asked", func(t *testing.T) {
 		counters := newOutcomeCounters(t)
 		server := counters.on(newRelayEndServer(t, "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t),
 			relayEndNode{"node-a", relayEndReply(http.StatusOK, relayEndBalance, 0)},
 			relayEndNode{"node-b", relayEndReply(http.StatusOK, relayEndBalance, 0)}))
 		_, _, err := counters.sendCounted(t, server, "", relayEndRead, http.MethodPost, outcomeEthWaitShort, blockBoth...)
 		require.ErrorIs(t, err, routersession.ProvidersBlockedByCallerError)
-		counters.requireCountedOnce(t, counted{outcome: "router:NO_PROVIDERS", notFound: "false"})
+		counters.requireCountedOnce(t, counted{outcome: "router:PROVIDER_UNAVAILABLE", notFound: "false"})
+	})
+	t.Run("Tendermint RPC answers it as a provider that cannot be asked", func(t *testing.T) {
+		counters := newOutcomeCounters(t)
+		status := `{"jsonrpc":"2.0","id":1,"result":{"node_info":{"network":"cosmoshub-4"},"sync_info":{"latest_block_height":"100"}}}`
+		server := counters.on(newRelayEndServer(t, "COSMOSHUB", spectypes.APIInterfaceTendermintRPC, relayEndSpecParser(t, "COSMOSHUB", spectypes.APIInterfaceTendermintRPC),
+			relayEndNode{"node-a", relayEndReply(http.StatusOK, status, 0)},
+			relayEndNode{"node-b", relayEndReply(http.StatusOK, status, 0)}))
+		_, _, err := counters.sendCounted(t, server, "", `{"jsonrpc":"2.0","method":"status","params":{},"id":1}`, "", outcomeEthWaitShort, blockBoth...)
+		require.ErrorIs(t, err, routersession.ProvidersBlockedByCallerError)
+		counters.requireCountedOnce(t, counted{outcome: "router:PROVIDER_UNAVAILABLE", notFound: "false"})
 	})
 }
 

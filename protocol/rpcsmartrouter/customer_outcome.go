@@ -234,12 +234,17 @@ func outcomeOfFailedRelay(in relayEndInput, end *relayEnd) customerOutcome {
 	if refusedForTheRequest(in.err) || refusedForTheRequest(in.cause) {
 		return outcomeRefused
 	}
-	// REST answers a router-providers-block that excludes every provider as the caller's request
-	// refused, 400 REQUEST_REFUSED (ticket 5255's REST replies); the other interfaces still answer it as a
-	// router with no provider, counted below. The counter follows the reply the client got.
-	if end.apiInterface == spectypes.APIInterfaceRest &&
-		(errors.Is(in.err, routersession.ProvidersBlockedByCallerError) || errors.Is(in.cause, routersession.ProvidersBlockedByCallerError)) {
-		return outcomeRefused
+	// A router-providers-block that excludes every provider: REST answers it as the caller's request
+	// refused, 400 REQUEST_REFUSED (ticket 5255's REST replies); JSON-RPC and Tendermint RPC as a
+	// provider that cannot be asked, PROVIDER_UNAVAILABLE (chainlib.jsonRPCRouterReplyFor, ticket 5247).
+	// GraphQL and gRPC are counted below, by the error. The counter follows the reply the client got.
+	if errors.Is(in.err, routersession.ProvidersBlockedByCallerError) || errors.Is(in.cause, routersession.ProvidersBlockedByCallerError) {
+		switch end.apiInterface {
+		case spectypes.APIInterfaceRest:
+			return outcomeRefused
+		case spectypes.APIInterfaceJsonRPC, spectypes.APIInterfaceTendermintRPC:
+			return outcomeOf(metrics.RequestOutcomeProviderUnavailable)
+		}
 	}
 	err := in.err
 	// Only the codes the error names itself are read here; NO_PROVIDER_ANSWER, its fallback, is
