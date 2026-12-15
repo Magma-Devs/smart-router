@@ -19,9 +19,9 @@ import (
 )
 
 // newHookedProcessor builds a processor for one request on specChain's apiInterface, asked of two
-// providers, with the chain its getter names, whose context carries a not-found answer hook that
+// providers, on the chain chainID names, whose context carries a not-found answer hook that
 // counts its calls. endRequest cancels that context, as ProcessRelaySend does when it returns.
-func newHookedProcessor(t *testing.T, specChain, apiInterface string, chainID chainGetter, url, body, method string, selection Selection) (rp *RelayProcessor, calls *atomic.Int32, endRequest func()) {
+func newHookedProcessor(t *testing.T, specChain, apiInterface, chainID, url, body, method string, selection Selection) (rp *RelayProcessor, calls *atomic.Int32, endRequest func()) {
 	t.Helper()
 	calls = &atomic.Int32{}
 	ctx, endRequest := context.WithCancel(WithNotFoundAnswerHook(context.Background(), func() { calls.Add(1) }))
@@ -35,7 +35,7 @@ func newHookedProcessor(t *testing.T, specChain, apiInterface string, chainID ch
 	chainMsg, err := chainParser.ParseMsg(url, []byte(body), method, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
 	require.NoError(t, err)
 	usedProviders := routersession.NewUsedProviders(nil)
-	rp = NewRelayProcessor(ctx, nil, RelayProcessorMetrics, chainID,
+	rp = NewRelayProcessor(ctx, nil, RelayProcessorMetrics, &RelayProcessorMetricsMock{ChainID: chainID, APIInterface: apiInterface},
 		newMockRelayStateMachineWithSelection(chainlib.NewProtocolMessage(chainMsg, nil, nil, "", ""), usedProviders, selection))
 	require.NoError(t, usedProviders.TryLockSelection(ctx))
 	usedProviders.AddUsed(routersession.ConsumerSessionsMap{"node@a": &routersession.SessionInfo{}, "node@b": &routersession.SessionInfo{}}, nil)
@@ -84,7 +84,7 @@ func TestNotFoundAnswerHook_HearsTheNotFoundsTheSummaryCounts(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		rest          bool // a REST read of restBlock; else request on JSON-RPC
-		chain         chainGetter
+		chain         string
 		request       string
 		selection     Selection
 		first, second reply
