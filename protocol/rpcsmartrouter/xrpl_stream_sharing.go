@@ -325,13 +325,27 @@ func (dwsm *DirectWSSubscriptionManager) chooseStreamVersion(subscribeMethod str
 // the proposed stream, gets only the validated ones. A frame whose type names no stream, which no
 // subscribe the router sends should bring, goes to the client once.
 func xrplFrameCopies(frame []byte, version xrplStreams, subs []xrplStreamSubscribe) int {
-	var read struct {
-		Type      string `json:"type"`
-		Validated bool   `json:"validated"`
-	}
+	return readXRPLFrame(frame).copies(version, subs)
+}
+
+// xrplFrame is what xrplFrameCopies reads of a stream frame: its type, and whether a transaction is
+// validated. routeMessageToClients reads it once for a frame, not once for each client.
+type xrplFrame struct {
+	Type      string `json:"type"`
+	Validated bool   `json:"validated"`
+}
+
+// readXRPLFrame reads frame. A frame that does not read reads as one whose type names no stream.
+func readXRPLFrame(frame []byte) xrplFrame {
+	var read xrplFrame
 	if err := gojson.Unmarshal(frame, &read); err != nil {
-		return 1
+		return xrplFrame{}
 	}
+	return read
+}
+
+// copies is xrplFrameCopies for the frame read.
+func (read xrplFrame) copies(version xrplStreams, subs []xrplStreamSubscribe) int {
 	copies := 0
 	if read.Type == "transaction" {
 		for _, sub := range subs {

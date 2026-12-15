@@ -2980,6 +2980,16 @@ func (dwsm *DirectWSSubscriptionManager) routeMessageToClients(
 	activeSub *directActiveSubscription,
 	msg *rpcclient.JsonrpcMessage,
 ) {
+	// On a stream subscription each client gets a frame once for each of its client subscriptions
+	// that follows the frame's stream, which may be none (xrplFrameCopies). Every other subscription
+	// sends each client each push once. The frame is read here, once, not for each client under the
+	// lock: streams is never changed once the subscription is created.
+	var streamFrame *xrplFrame
+	if frame := msg.Frame(); activeSub.streams != nil && frame != nil {
+		read := readXRPLFrame(frame)
+		streamFrame = &read
+	}
+
 	dwsm.lock.RLock()
 	// Copy client channels and their router IDs
 	type clientInfo struct {
@@ -2988,16 +2998,12 @@ func (dwsm *DirectWSSubscriptionManager) routeMessageToClients(
 		record   *subscriptionClient // nil for a client attached without one
 		copies   int
 	}
-	// On a stream subscription each client gets a frame once for each of its client subscriptions
-	// that follows the frame's stream, which may be none (xrplFrameCopies). Every other subscription
-	// sends each client each push once.
-	frame := msg.Frame()
 	clients := make(map[string]clientInfo)
 	for clientKey, sender := range activeSub.connectedClients {
 		routerID := activeSub.clientRouterIDs[clientKey]
 		copies := 1
-		if subs := activeSub.streamSubscribesLocked(clientKey); activeSub.streams != nil && frame != nil && len(subs) > 0 {
-			copies = xrplFrameCopies(frame, activeSub.streams.streams, subs)
+		if subs := activeSub.streamSubscribesLocked(clientKey); streamFrame != nil && len(subs) > 0 {
+			copies = streamFrame.copies(activeSub.streams.streams, subs)
 		}
 		if copies == 0 {
 			continue
