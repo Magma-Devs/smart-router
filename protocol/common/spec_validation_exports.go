@@ -66,23 +66,6 @@ var StatusDecidedGRPCStatuses = []string{"PERMISSION_DENIED", "UNAUTHENTICATED"}
 // may name (PRD §4.2): the status decides them.
 var StatusDecidedVerdicts = []*RouterError{RouterErrorNodeUnauthorized, RouterErrorNodeAccessDenied}
 
-// RouteRefusalPhrases are the phrases the router's REST rows read as a node refusing the route
-// (genericErrorMappings), lower-cased. A spec row on rest or graphql may not match them until
-// MAG-5840 removes those rows (PRD §4.3). MAG-5253 moved the seven node-software REST rows and kept
-// these.
-func RouteRefusalPhrases() []string {
-	var phrases []string
-	for _, mapping := range genericErrorMappings[TransportREST] {
-		if mapping.RouterError != RouterErrorNodeEndpointNotFound && mapping.RouterError != RouterErrorNodeMethodNotAllowed {
-			continue
-		}
-		if contains, ok := mapping.Matcher.(messageContainsMatcher); ok {
-			phrases = append(phrases, contains.substring)
-		}
-	}
-	return phrases
-}
-
 // BundledGRPCMethods are the gRPC methods whose definitions the router bundles, by full
 // service/method name: a gRPC shape may only name these (PRD §4.1), since only a reply the router can
 // decode with a bundled definition has fields a shape's pointers can read (MAG-5128). The router

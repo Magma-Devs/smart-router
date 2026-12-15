@@ -107,11 +107,13 @@ type ResultsSummary struct {
 	// when every one of them also read as a rate limit.
 	SlotAlreadyUsed bool
 	// NotFoundAnswers counts the node errors that answer a single read with a not-found the
-	// not-found rule treats as the answer (rulebook R-F): bitcoind's -5 transaction and block
+	// not-found rule treats as the answer (rulebook R-F): a not-found row, a verdict that declares C3
+	// not_found (common.IsNotFoundRow, MAG-5279), bitcoind's -5 transaction and block
 	// not-found (common.IsNotFoundAnswer, MAG-4448), a null Sui transaction looked up by its digest
 	// (MAG-4909 R23) and a JSON-RPC null for a block named by its number (MAG-5933), the last
-	// two flagged by their sender (common.RelayResult.IsNotFoundAnswer). The policy asks one more provider
-	// after the first, then stops.
+	// two flagged by their sender (common.RelayResult.IsNotFoundAnswer). A batch of reads counts when
+	// every element of its reply is such a not-found (common.JSONRPCBatchNotFound). The policy asks one
+	// more provider after the first, then stops.
 	NotFoundAnswers int
 }
 
@@ -237,6 +239,29 @@ func decidingAttemptGateOf(ctx context.Context) DecidingAttemptGate {
 	}
 	gate, _ := ctx.Value(decidingAttemptGateKey{}).(DecidingAttemptGate)
 	return gate
+}
+
+type notFoundAnswerHookKey struct{}
+
+// WithNotFoundAnswerHook gives a request's context a hook its relay processor calls each time it
+// stores a node error it counts as a not-found the not-found rule treats as the answer (rulebook
+// R-F, ResultsSummary.NotFoundAnswers): read by the verdict the request's policy acts on, on every
+// interface. The rpcsmartrouter layer settles the faults held for the read's other providers with it
+// (MAG-6332). Once ctx is done the hook is not called: a reply the processor reads after the request
+// ended (a later NodeResults) is counted, but settles nothing. Nor is it called for a request that
+// itself carries the words of a row that reads a not-found (common.RequestCarriesNotFoundWords): a
+// node may quote the request in its own error, so such a not-found settles nothing.
+func WithNotFoundAnswerHook(ctx context.Context, hook func()) context.Context {
+	return context.WithValue(ctx, notFoundAnswerHookKey{}, hook)
+}
+
+// notFoundAnswerHookOf is the request's not-found answer hook, nil when it has none.
+func notFoundAnswerHookOf(ctx context.Context) func() {
+	if ctx == nil {
+		return nil
+	}
+	hook, _ := ctx.Value(notFoundAnswerHookKey{}).(func())
+	return hook
 }
 
 // RelayPolicyInf is the interface that the policy engine must implement.

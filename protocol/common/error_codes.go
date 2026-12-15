@@ -332,8 +332,11 @@ var (
 	// NODE_ACCESS_DENIED: the endpoint refused the router itself — its credentials (401), its
 	// plan or quota (402), a WAF or IP rule (403), a proxy wanting credentials (407), a protocol
 	// it will not speak (426), or a region it will not serve (451). Used on REST, where the status
-	// is the endpoint's own answer. Unlike NODE_UNAUTHORIZED it is retryable: each provider has
-	// its own credentials and its own rules, so another provider can serve the same request.
+	// is the endpoint's own answer, except that a REST read's 407, 426 or 451 follows the bare
+	// status table instead and is NODE_UNRECOGNIZED_ERROR (MAG-5254, common.RESTReadVerdict): a
+	// read's 401, 402 or 403 alone is decided by its status. Unlike NODE_UNAUTHORIZED it is
+	// retryable: each provider has its own credentials and its own rules, so another provider can
+	// serve the same request.
 	// JSON-RPC and gRPC keep NODE_UNAUTHORIZED for 401.
 	//
 	// SubCategoryNodeCapability, so the endpoint is NOT at fault. This is the same shape as
@@ -441,7 +444,9 @@ var (
 	// endpoint's fault: retried and blamed. On REST a 404 names a missing record instead
 	// (NODE_DATA_NOT_HELD), and only a redirect the router does not follow is this verdict (MAG-5254:
 	// a read's off the configured url's own site, a write's other than its own site's 307 or 308): a url
-	// that answers with one does not serve the interface as configured.
+	// that answers with one does not serve the interface as configured. A REST write's copy that ends
+	// so may have run, so its client gets the unclear-write reply, and its strike counts at once
+	// (MAG-6236).
 	RouterErrorNodeURLRefused = registerError(&RouterError{
 		Code: 2021, Name: "NODE_URL_REFUSED", Category: CategoryExternal,
 		Description: "Endpoint url does not serve this interface (HTTP 404/405 or a redirect on GraphQL's one url, a REST redirect the router does not follow)", Retryable: true,
@@ -458,11 +463,13 @@ var (
 	})
 	// The server told the router to slow down at the HTTP/2 layer, on a stream it had received: a
 	// stream reset with ENHANCE_YOUR_CALM, or a GOAWAY with it that closed the connection while the
-	// stream, at or below the GOAWAY's last stream id, was in flight. Go's HTTP/2 stack words both. A
-	// rate refusal, held off and not scored, as NODE_RATE_LIMITED is. Unlike that verdict it may have
-	// reached the node, so a write cut off this way may have run and reports its outcome as unclear
-	// (MAG-5487). A GOAWAY for a stream above its last id, which the server never received, is
-	// NODE_RATE_LIMITED.
+	// stream, at or below the GOAWAY's last stream id, was in flight. Go's HTTP/2 stack words both,
+	// and so does grpc-go, for a gRPC call whose node sent no status (MAG-5865). A rate refusal, held
+	// off and not scored, as NODE_RATE_LIMITED is. Unlike that verdict it may have reached the node,
+	// so a write cut off this way may have run and reports its outcome as unclear (MAG-5487). A
+	// GOAWAY for a stream above its last id, which the server never received, is NODE_RATE_LIMITED
+	// on JSON-RPC and REST; grpc-go closes such a stream with its own draining status, which names
+	// no code, and sends the call again by itself.
 	RouterErrorNodeHTTP2RateLimited = registerError(&RouterError{
 		Code: 2025, Name: "NODE_HTTP2_RATE_LIMITED", Category: CategoryExternal,
 		SubCategory: SubCategoryRateLimit,
@@ -709,9 +716,15 @@ var (
 
 	// Solana-specific (3300-3319) — Tier 2
 	// Source: Solana RPC custom error codes (agave rpc-client-api/src/custom_error.rs)
+	// CHAIN_SOLANA_MISSING_LONG_TERM: -32009, "Slot N was skipped, or missing in long-term storage".
+	// A not-found row (rulebook Part I R-F, MAG-5279), not the caller's mistake: the slot has no block,
+	// or this node's long-term storage does not hold it. The router asks one more provider, then the
+	// client gets the node's reply (common.IsNotFoundRow); the endpoint is not blamed.
 	RouterErrorChainSolanaMissingLongTerm = registerError(&RouterError{
 		Code: 3302, Name: "CHAIN_SOLANA_MISSING_LONG_TERM", Category: CategoryExternal,
-		Description: "Slot missing in long-term storage (-32009)", Retryable: false,
+		SubCategory: SubCategoryDataScope,
+		Description: "Slot skipped, or missing in long-term storage (-32009)", Retryable: true,
+		Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonNotFound,
 		WriteAnswerForwarded: true,
 	})
 	RouterErrorChainSolanaLedgerJump = registerError(&RouterError{
@@ -840,18 +853,21 @@ var (
 		Class:                spectypes.ErrorClassC2,
 		WriteAnswerForwarded: true,
 	})
+	// CHAIN_STARKNET_BLOCK_NOT_FOUND and CHAIN_STARKNET_TX_HASH_NOT_FOUND: codes 24 and 29, which a node
+	// that has not seen the block or transaction yet sends too. They are behind rows, not not-found
+	// rows (MAG-5279, R&D ruling 12-09): another provider is asked, up to the error limit.
 	RouterErrorChainStarknetBlockNotFound = registerError(&RouterError{
 		Code: 3331, Name: "CHAIN_STARKNET_BLOCK_NOT_FOUND", Category: CategoryExternal,
 		SubCategory: SubCategoryDataScope,
 		Description: "Block not found (code 24)", Retryable: true,
-		Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonNotFound,
+		Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonBehind,
 		WriteAnswerForwarded: true,
 	})
 	RouterErrorChainStarknetTxHashNotFound = registerError(&RouterError{
 		Code: 3332, Name: "CHAIN_STARKNET_TX_HASH_NOT_FOUND", Category: CategoryExternal,
 		SubCategory: SubCategoryDataScope,
 		Description: "Transaction hash not found (code 29)", Retryable: true,
-		Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonNotFound,
+		Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonBehind,
 		WriteAnswerForwarded: true,
 	})
 	RouterErrorChainStarknetDuplicateTx = registerError(&RouterError{
@@ -916,11 +932,23 @@ var (
 	// and the endpoint is not blamed. Its Description must not hold a phrase a caller's-mistake text
 	// row matches ("invalid address"): ShouldRetryError re-reads a wrapped error's text, which
 	// carries the Description, and would end the relay.
+	//
+	// It is C3 pruned, not a not-found row (MAG-5279), so it keeps failing over up to the error
+	// limit, as on main: what this node does not hold, another may. At runtime the reason decides
+	// only that: IsNotFoundRow reads not_found and nothing else, so pruned and behind route the same;
+	// the reason is the label the spec rows and their validation compare. Both shapes this catch-all
+	// sees are data this node does not have to hand: gettxoutproof's "Transaction not yet in block"
+	// from a node without -txindex (bitcoind v28.1 src/rpc/txoutproof.cpp:26-29), which a node with
+	// the index answers, and getblock's "block height not in best chain", a block this node's best
+	// chain does not hold, whether it lags or sits on another branch. pruned names that for both, as
+	// the -txindex rows above read NODE_DATA_NOT_HELD; behind would claim a lag the error does not
+	// state, and is wrong for the -txindex shape. Whether it should be a not-found row is an open
+	// product question.
 	RouterErrorChainBitcoinInvalidAddressOrKey = registerError(&RouterError{
 		Code: 3346, Name: "CHAIN_BITCOIN_INVALID_ADDRESS_OR_KEY", Category: CategoryExternal,
 		SubCategory: SubCategoryDataScope,
 		Description: "A key, address or object this node rejects or does not hold (RPC_INVALID_ADDRESS_OR_KEY, Bitcoin -5); another provider may answer", Retryable: true,
-		Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonNotFound,
+		Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonPruned,
 		WriteAnswerForwarded: true,
 	})
 	// CHAIN_BITCOIN_DESERIALIZATION_ERROR: RPC_DESERIALIZATION_ERROR (-22), raw data the request
@@ -952,18 +980,21 @@ var (
 
 	// NEAR-specific (3360-3379) — Tier 2
 	// Source: NEAR RPC docs (error names in JSON-RPC error.cause.name)
+	// CHAIN_NEAR_UNKNOWN_BLOCK and CHAIN_NEAR_UNKNOWN_CHUNK: not produced yet, or garbage-collected on
+	// this node, which an archive node may still hold. They are pruned rows, not not-found rows
+	// (MAG-5279, R&D ruling 12-09): another provider is asked, up to the error limit.
 	RouterErrorChainNEARUnknownBlock = registerError(&RouterError{
 		Code: 3360, Name: "CHAIN_NEAR_UNKNOWN_BLOCK", Category: CategoryExternal,
 		SubCategory: SubCategoryDataScope,
 		Description: "Block not found or garbage-collected (UNKNOWN_BLOCK)", Retryable: true,
-		Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonNotFound,
+		Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonPruned,
 		WriteAnswerForwarded: true,
 	})
 	RouterErrorChainNEARUnknownChunk = registerError(&RouterError{
 		Code: 3361, Name: "CHAIN_NEAR_UNKNOWN_CHUNK", Category: CategoryExternal,
 		SubCategory: SubCategoryDataScope,
 		Description: "Chunk not found (UNKNOWN_CHUNK)", Retryable: true,
-		Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonNotFound,
+		Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonPruned,
 		WriteAnswerForwarded: true,
 	})
 	RouterErrorChainNEARInvalidShardID = registerError(&RouterError{

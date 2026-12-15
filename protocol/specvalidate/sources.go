@@ -18,7 +18,16 @@ import (
 // not-found reply the Cardano spec's row reads. polkadot-sdk is the Substrate node's, whose author RPC
 // answers a JSON-RPC submit, and substrate-api-sidecar is the REST service in front of it, which wraps
 // the same refusal in its own error body (MAG-4898): the rows the Polkadot Asset Hub spec reads.
+// stellar-horizon is Stellar's REST node software: the problem body it answers a refused POST
+// /transactions with, and the transaction's result code in it (MAG-6248). tezos-mirror is the tezos
+// organisation's GitHub copy of Octez, which is developed on GitLab: the injection refusal the Tezos
+// spec's row reads (MAG-6249). The mirror's tags are not Octez releases (v2222.2), so a source on it
+// cites a commit (commitPinnedOrigins), the one GitLab tags octez-vX.Y: its reviewer checks that the
+// commit is that release's. cardano-ledger holds Cardano's ledger rules: the Conway
+// MEMPOOL rule's refusal of a transaction whose inputs are all spent, which the Cardano spec's write
+// row reads in cardano-submit-api's error (MAG-6250).
 var SourceOrigins = []string{
+	"github.com/IntersectMBO/cardano-ledger",
 	"github.com/XRPLF/rippled",
 	"github.com/anza-xyz/agave",
 	"github.com/bitcoin/bitcoin",
@@ -29,6 +38,8 @@ var SourceOrigins = []string{
 	"github.com/paritytech/polkadot-sdk",
 	"github.com/paritytech/substrate-api-sidecar",
 	"github.com/starkware-libs/starknet-specs",
+	"github.com/stellar/stellar-horizon",
+	"github.com/tezos/tezos-mirror",
 }
 
 var (
@@ -39,6 +50,10 @@ var (
 	versionRef = regexp.MustCompile(`\d+\.\d+`)
 	// sourceRefKinds are the GitHub path kinds that name a ref: a file, a folder or a raw file at it.
 	sourceRefKinds = map[string]bool{"blob": true, "tree": true, "raw": true}
+	// commitPinnedOrigins are the origins, lower case, whose tags are not releases, so a source on one
+	// cites a commit: tezos-mirror is a test mirror whose tags include v2222.2, v1234.15 and v10999.1
+	// beside Octez's, and each of them would pass versionRef.
+	commitPinnedOrigins = map[string]bool{"github.com/tezos/tezos-mirror": true}
 )
 
 // sourceProblem is why source is not a pinned definition on the allowlist, "" when it is.
@@ -62,7 +77,11 @@ func sourceProblem(source string) string {
 	if len(segments) < 4 || !sourceRefKinds[segments[2]] {
 		return "a source cites a file or folder at a tag or commit (" + origin + "/blob/<tag>/…)"
 	}
-	if ref := segments[3]; !commitRef.MatchString(ref) && !versionRef.MatchString(ref) {
+	ref := segments[3]
+	if commitPinnedOrigins[origin] && !commitRef.MatchString(ref) {
+		return ref + " is not a commit: " + origin + "'s tags are not releases, so a source on it cites a commit"
+	}
+	if !commitRef.MatchString(ref) && !versionRef.MatchString(ref) {
 		return ref + " is not a tag or commit: a source is pinned, never a branch"
 	}
 	return ""

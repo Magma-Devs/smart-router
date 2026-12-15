@@ -2566,7 +2566,10 @@ func dialedNodeUrls(nodeUrls []common.NodeUrl, chainParser chainlib.ChainParser,
 //   - a url declaring none is the shared root: it yields one url per other
 //     internal path, with the path put under the url's own path and its query
 //     kept after it (common.NodeURLWithInternalPath, the join the chain router
-//     uses too, MAG-5259) — and stays
+//     uses too, MAG-5259). A url whose path already ends in one of the spec's
+//     paths serves that path as it stands and the others in its place, not
+//     under it: toncenter's `.../api/v2` serves `/v3` at `.../api/v3`
+//     (common.NodeURLForInternalPath, MAG-6275) — and stays
 //     itself only when the spec serves a root collection (servesRoot). On a
 //     spec with none (TON) no relay is ever routed to it, while its tracker
 //     polled the spec-wide head request at the bare base, got a 404 every
@@ -2657,7 +2660,9 @@ func expandInternalPaths(nodeUrls []common.NodeUrl, internalPaths []string, serv
 				generatedUrls = append(generatedUrls, generated)
 				continue
 			}
-			generated.Url = common.NodeURLWithInternalPath(nodeUrl.Url, internalPath)
+			// A url whose path ends in another of the spec's paths serves this one in that one's
+			// place (`.../api/v2` serves `/v3` at `.../api/v3`), not under it (MAG-6275).
+			generated.Url = common.NodeURLForInternalPath(nodeUrl.Url, internalPath, nonRoot)
 			generated.InternalPath = internalPath
 			generatedUrls = append(generatedUrls, generated)
 		}
@@ -3079,7 +3084,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 				}
 				if held {
 					endpoint.AddStateReason(routersession.EndpointDisableVerificationInconclusive, time.Now(), 0)
-					utils.FormatWarning("holding node url out of rotation: a verification check could not run", nil,
+					utils.FormatWarning("holding node url out of rotation: a verification check decided nothing about it", nil,
 						utils.LogAttr("endpoint", metrics.NodeLogName(provider.Name, url.Url)),
 						utils.LogAttr("provider", provider.Name),
 					)
@@ -3105,6 +3110,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 				continue
 			}
 			warnMethodOnlyPaths(provider.Name, endpoints)
+			routersession.LinkProviderSiblings(endpoints)
 
 			// Create provider session with static configuration.
 			// If stake is specified in the static provider config, use it.
@@ -3432,6 +3438,8 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 		})
 		// Start background cleanup goroutine
 		grpcSubManager.SetEndpointNames(providerNamesByURL(relevantStaticProviderList, relevantBackupProviderList))
+		// A node's trailers on a refused stream pass the filter a single-reply call's do (MAG-5853).
+		grpcSubManager.SetReplyHeaderDirectives(rpcSmartRouterServer.replyHeaderDirectives)
 		grpcSubManager.SetURLLendRank(sessionManager.URLLendRank)
 		grpcSubManager.Start(ctx)
 		rpcSmartRouterServer.grpcSubscriptionManager = grpcSubManager
