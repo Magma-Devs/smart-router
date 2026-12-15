@@ -20,8 +20,9 @@ import (
 // listener's gRPC streams. SendParsedRelay is not used.
 //
 // chainlib's recordingRelaySender is the other RelaySender fake, kept on purpose: it is a _test.go
-// type in chainlib, so this package cannot reach it, and only this package's tests can reach
-// rpcss.ParseRelay, which this fake exists to run.
+// type in chainlib, so this package cannot reach it. This fake exists to run rpcss.ParseRelay on a
+// server built with unexported fields (chainParser, listenEndpoint), which only this package's
+// tests can set, and chainlib's own tests cannot import this package, which imports chainlib.
 type routerRelaySender struct {
 	rpcss   *RPCSmartRouterServer
 	parse   func(req string) (chainlib.ProtocolMessage, error)
