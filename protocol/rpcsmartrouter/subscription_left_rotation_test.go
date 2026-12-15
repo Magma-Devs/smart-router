@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -891,6 +892,56 @@ func TestGRPCLeftRotation_TheClientsStreamEndsWithUnavailable(t *testing.T) {
 	event := subscriptionEnds(t, read, 1)[0]
 	require.Equal(t, "left_rotation", event["end_reason"])
 	requireGRPCEvent(t, event, upstream.addr, "host-param-1")
+}
+
+// TestGRPCLeftRotation_TheClientsStatusAndEventNameOneEnd: the cycle records why it ends a stream
+// only once it has won the stream's cleanup, and only when no other path recorded an end first. The
+// node has ended the stream with OK and its listener has recorded upstream_ended, but not yet run its
+// cleanup, when the probe cycle ends the stream for its url having left rotation. The cycle releases
+// the stream, but the end is the node's: the client's stream ends with OK and its subscription_end
+// names upstream_ended, never the cycle's UNAVAILABLE beside the node's event, and the cycle counts
+// nothing. Once another path has won the cleanup, the cycle records nothing on the stream.
+func TestGRPCLeftRotation_TheClientsStatusAndEventNameOneEnd(t *testing.T) {
+	t.Run("an end recorded first is the end, whoever releases the stream", func(t *testing.T) {
+		const grace = leftRotationTestGrace
+		read := captureSubscriptionEnds(t)
+		upstream := startFakeStreamingUpstream(t)
+		manager, nodeURL, idleURL := newGRPCManagerWithAnIdleSecondURL(t, upstream.addr)
+		t.Cleanup(manager.Stop)
+		var ranks atomic.Pointer[map[string]int]
+		ranks.Store(&map[string]int{idleURL: 2}) // the subscribe goes to the node
+		manager.SetURLLendRank(func(url string) int { return (*ranks.Load())[url] })
+		h := &grpcSubscriptionEndHarness{manager: manager, conn: dialRestoreListener(t, manager), read: read}
+
+		stream, _ := h.subscribe(t, "host-param-1")
+		requireUpstreamStreamOpened(t, upstream)
+		h.attached(t, 1)
+
+		ranks.Store(&map[string]int{nodeURL: 2})
+		t0 := time.Now()
+		require.Zero(t, manager.EndSubscriptionsOutOfRotation(t0, grace))
+		manager.lock.RLock()
+		require.Len(t, manager.activeSubscriptions, 1)
+		for _, sub := range manager.activeSubscriptions {
+			sub.endsFor(subscriptionEndUpstreamEnded) // the listener's record, its cleanup still to come
+		}
+		manager.lock.RUnlock()
+		require.Zero(t, manager.EndSubscriptionsOutOfRotation(t0.Add(grace), grace), "the node's end, not the cycle's")
+
+		require.ErrorIs(t, streamEndsWith(t, stream), io.EOF, "the client's stream ends with the node's OK")
+		require.Equal(t, "upstream_ended", subscriptionEnds(t, read, 1)[0]["end_reason"])
+		require.Eventually(t, func() bool { return manager.GetActiveSubscriptionCount() == 0 }, 5*time.Second, 10*time.Millisecond,
+			"the cycle released the stream all the same")
+	})
+
+	t.Run("after another path's cleanup the cycle records nothing", func(t *testing.T) {
+		sub := &grpcActiveSubscription{}
+		sub.cleanedUp.Store(true) // the last client left: the stream closes with OK and no reason
+		manager := &DirectGRPCSubscriptionManager{}
+		require.False(t, manager.endSubscriptionFor("params", sub, errSubscriptionLeftRotation, subscriptionEndLeftRotation))
+		require.NoError(t, sub.endError())
+		require.Equal(t, subscriptionEndSubscriptionClosed, sub.clientsEndReason())
+	})
 }
 
 // TestGRPCLeftRotation_AClientBackOnTheUrlWaitsTwiceAsLong is the gRPC half: the url in rotation

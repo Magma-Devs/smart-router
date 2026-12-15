@@ -425,7 +425,8 @@ func (dwsm *DirectWSSubscriptionManager) endLeftRotation(entry leftRotationSubsc
 // rotation and stayed out for its wait while another url could take it (urlsLeftRotation) is ended,
 // its clients' streams with UNAVAILABLE (errSubscriptionLeftRotation), as for a stream the router
 // gave up, and it returns how many it ended. The probe cycle calls it once per cycle, with the
-// head-stall grace.
+// head-stall grace. A stream another path tears down meanwhile, or records its own end for first, is
+// that path's end: its clients get its reasons, and it is not counted here (endSubscriptionFor).
 func (dgm *DirectGRPCSubscriptionManager) EndSubscriptionsOutOfRotation(now time.Time, grace time.Duration) int {
 	urls := make(map[string]struct{})
 	var live []*grpcActiveSubscription
@@ -448,16 +449,11 @@ func (dgm *DirectGRPCSubscriptionManager) EndSubscriptionsOutOfRotation(now time
 		if _, end := ended[sub.endpointURL]; !end {
 			continue
 		}
-		if sub.cleanedUp.Load() {
-			continue // torn down meanwhile by another path, which told its clients its own reason
-		}
 		sub.lock.RLock()
 		clients := len(sub.connectedClients)
 		sub.lock.RUnlock()
-		sub.giveUp(errSubscriptionLeftRotation)
-		sub.endsFor(subscriptionEndLeftRotation)
-		if !dgm.cleanupSubscription(sub.hashedParams, sub) {
-			continue
+		if !dgm.endSubscriptionFor(sub.hashedParams, sub, errSubscriptionLeftRotation, subscriptionEndLeftRotation) {
+			continue // another path's end, which told its clients its own reason
 		}
 		utils.FormatInfo("DirectGRPC: ended a stream whose url left rotation, for its clients to subscribe again",
 			utils.LogAttr("chainID", dgm.chainID),
