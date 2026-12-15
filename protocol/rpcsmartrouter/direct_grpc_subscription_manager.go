@@ -89,6 +89,9 @@ type grpcActiveSubscription struct {
 	// Request info for restoration
 	methodPath    string
 	requestParams []byte
+	// apiName is the streaming method's name as the spec names it, which a node url's methods list
+	// is matched against (MAG-5678). Every live stream for one params key shares it.
+	apiName string
 
 	// collectionHeaders is the header directives of the api collection the subscription's method
 	// is in, which pick, with the interface's (replyHeaderDirectives), the node's trailers that go
@@ -558,6 +561,9 @@ func (dgm *DirectGRPCSubscriptionManager) StartSubscription(
 		methodPath = chainMessage.GetApi().Name
 	}
 	requestData := grpcMessage.Msg
+	// The streaming method's name as the spec names it, which a node url's methods list is matched
+	// against, as a relay's is (MAG-5678). methodPath can differ from it: it is the request's path.
+	apiName := chainMessage.GetApi().GetName()
 
 	// Create hash for deduplication
 	hashedParams := dgm.hashSubscriptionParams(methodPath, requestData)
@@ -603,7 +609,7 @@ func (dgm *DirectGRPCSubscriptionManager) StartSubscription(
 	// No live stream for these params takes new clients, but one may still be live: on a url
 	// selection's walk reaches after a usable one. The client joins it at once, as main did, and the
 	// replacement is opened in the background (joinAtOnce).
-	if ack, replies, joined := dgm.joinAtOnce(ctx, hashedParams, clientKey, methodPath, requestData, collectionHeaders, isWrite); joined {
+	if ack, replies, joined := dgm.joinAtOnce(ctx, hashedParams, clientKey, methodPath, apiName, requestData, collectionHeaders, isWrite); joined {
 		return ack, replies, nil
 	}
 
@@ -651,7 +657,7 @@ func (dgm *DirectGRPCSubscriptionManager) StartSubscription(
 				}
 				refused = existingSub
 			}
-			if ack, replies, joined := dgm.joinAtOnce(ctx, hashedParams, clientKey, methodPath, requestData, collectionHeaders, isWrite); joined {
+			if ack, replies, joined := dgm.joinAtOnce(ctx, hashedParams, clientKey, methodPath, apiName, requestData, collectionHeaders, isWrite); joined {
 				return ack, replies, nil
 			}
 			// The creator failed, or its subscription is already gone: try to become the creator.
@@ -663,10 +669,10 @@ func (dgm *DirectGRPCSubscriptionManager) StartSubscription(
 	if missed != nil && !isWrite {
 		// The replacement's failed attempts count as this client's own: its walk goes on past them,
 		// or ends with the last one's error where the walk would have ended (selectPastWalk).
-		if endpoint, walk, err = dgm.selectPastWalk(ctx, clientKey, missed); err != nil {
+		if endpoint, walk, err = dgm.selectPastWalk(ctx, clientKey, apiName, missed); err != nil {
 			return dgm.openFailed(ctx, hashedParams, clientKey, err)
 		}
-	} else if endpoint, err = dgm.selectEndpoint(ctx, clientKey); err != nil {
+	} else if endpoint, err = dgm.selectEndpoint(ctx, clientKey, apiName); err != nil {
 		return dgm.openFailed(ctx, hashedParams, clientKey, fmt.Errorf("failed to select endpoint: %w", err))
 	}
 
@@ -693,7 +699,7 @@ func (dgm *DirectGRPCSubscriptionManager) StartSubscription(
 	}
 
 	// Create new subscription
-	firstReply, repliesChan, err = dgm.createNewSubscription(ctx, endpoint, walk, methodPath, requestData, collectionHeaders, hashedParams, clientKey, isWrite)
+	firstReply, repliesChan, err = dgm.createNewSubscription(ctx, endpoint, walk, methodPath, apiName, requestData, collectionHeaders, hashedParams, clientKey, isWrite)
 	if err != nil {
 		return dgm.openFailed(ctx, hashedParams, clientKey, err)
 	}
@@ -707,8 +713,9 @@ func (dgm *DirectGRPCSubscriptionManager) StartSubscription(
 // WebSocket manager's joinAtOnce, for the same reasons: the client is served at once, as main
 // served it, and never waits on a url in rotation while a live stream can serve it. The url
 // selection would place a new stream on is given one in the background (replaceInBackground),
-// never for a write.
-func (dgm *DirectGRPCSubscriptionManager) joinAtOnce(ctx context.Context, hashedParams, clientKey, methodPath string, requestData []byte, collectionHeaders []*spectypes.Header, isWrite bool) (ack *pairingtypes.RelayReply, replies <-chan *pairingtypes.RelayReply, joined bool) {
+// never for a write. apiName is the streaming method's name, which selection matches each url's
+// methods list against (MAG-5678).
+func (dgm *DirectGRPCSubscriptionManager) joinAtOnce(ctx context.Context, hashedParams, clientKey, methodPath, apiName string, requestData []byte, collectionHeaders []*spectypes.Header, isWrite bool) (ack *pairingtypes.RelayReply, replies <-chan *pairingtypes.RelayReply, joined bool) {
 	ack, replies, joinedSub, joined := dgm.joinLastChance(ctx, hashedParams, clientKey)
 	if !joined {
 		return nil, nil, false
@@ -717,8 +724,8 @@ func (dgm *DirectGRPCSubscriptionManager) joinAtOnce(ctx context.Context, hashed
 		utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
 		utils.LogAttr("endpoint", dgm.endpointNames.logName(joinedSub.url())),
 	)
-	if !isWrite && dgm.usableURLBefore(joinedSub.url()) {
-		dgm.replaceInBackground(hashedParams, methodPath, requestData, collectionHeaders)
+	if !isWrite && dgm.usableURLBefore(joinedSub.url(), apiName) {
+		dgm.replaceInBackground(hashedParams, methodPath, apiName, requestData, collectionHeaders)
 	}
 	return ack, replies, true
 }
@@ -738,11 +745,16 @@ func (dgm *DirectGRPCSubscriptionManager) joinAtOnce(ctx context.Context, hashed
 //
 // A replacement no client ever joins is closed by the sweep once its params have no client on any
 // live stream (keepsForClientsLocked).
-func (dgm *DirectGRPCSubscriptionManager) replaceInBackground(hashedParams, methodPath string, requestData []byte, collectionHeaders []*spectypes.Header) {
+//
+// Selection reads apiName, the streaming method's name, against each url's methods list, as it does
+// for a client's own stream (MAG-5678): a replacement never opens on a url whose list leaves it out.
+func (dgm *DirectGRPCSubscriptionManager) replaceInBackground(hashedParams, methodPath, apiName string, requestData []byte, collectionHeaders []*spectypes.Header) {
 	if dgm.config.ShouldRejectOnTotalLimit() || !dgm.claimReplacement(hashedParams) {
 		return
 	}
-	goesOn := func(url string) bool { return dgm.takesAReplacement(url) && !dgm.liveStreamIsOn(hashedParams, url) }
+	goesOn := func(url string) bool {
+		return dgm.takesAReplacement(url, apiName) && !dgm.liveStreamIsOn(hashedParams, url)
+	}
 	go func() {
 		opened := false
 		missed := &missedWalk{}
@@ -755,13 +767,13 @@ func (dgm *DirectGRPCSubscriptionManager) replaceInBackground(hashedParams, meth
 		// The manager's context: Stop ends the open, and no client's relay record is on it.
 		ctx := dgm.ctx
 
-		endpoint, err := dgm.selectEndpoint(ctx, "")
+		endpoint, err := dgm.selectEndpoint(ctx, "", apiName)
 		if err != nil || !goesOn(endpoint.Url) {
 			return
 		}
 		var open grpcStreamOpen
 		stopped := false
-		endpoint, err = dgm.subscribeWithFailover(ctx, "", endpoint, false, func(attemptCtx context.Context, endpoint *common.NodeUrl) error {
+		endpoint, err = dgm.subscribeWithFailover(ctx, "", apiName, endpoint, false, func(attemptCtx context.Context, endpoint *common.NodeUrl) error {
 			if !goesOn(endpoint.Url) {
 				stopped = true
 				return nil
@@ -782,7 +794,7 @@ func (dgm *DirectGRPCSubscriptionManager) replaceInBackground(hashedParams, meth
 			return
 		}
 
-		activeSub := dgm.newActiveSubscription(endpoint, methodPath, requestData, collectionHeaders, open, dgm.idMapper.GenerateRouterID(""))
+		activeSub := dgm.newActiveSubscription(endpoint, methodPath, apiName, requestData, collectionHeaders, open, dgm.idMapper.GenerateRouterID(""))
 		dgm.lock.Lock()
 		if dgm.ctx.Err() != nil {
 			dgm.lock.Unlock()
@@ -1081,13 +1093,15 @@ func (dgm *DirectGRPCSubscriptionManager) joinExistingSubscription(
 
 // createNewSubscription creates a new upstream subscription on endpoint, which selection picked.
 //
-// collectionHeaders is the header directives of the method's api collection (grpcActiveSubscription.
-// collectionHeaders).
+// apiName is the streaming method's name as the spec names it, which a node url's methods list is
+// matched against, as a relay's is (MAG-5678). collectionHeaders is the header directives of the
+// method's api collection (grpcActiveSubscription.collectionHeaders).
 func (dgm *DirectGRPCSubscriptionManager) createNewSubscription(
 	ctx context.Context,
 	endpoint *common.NodeUrl,
 	walk *subscribeWalk,
 	methodPath string,
+	apiName string,
 	requestData []byte,
 	collectionHeaders []*spectypes.Header,
 	hashedParams string,
@@ -1111,7 +1125,7 @@ func (dgm *DirectGRPCSubscriptionManager) createNewSubscription(
 	firstURL := endpoint.Url
 	liveOnURL := false
 	var lastAttemptErr error
-	endpoint, err = dgm.continueSubscribeWalk(ctx, clientKey, endpoint, isWrite, walk, func(attemptCtx context.Context, endpoint *common.NodeUrl) (err error) {
+	endpoint, err = dgm.continueSubscribeWalk(ctx, clientKey, apiName, endpoint, isWrite, walk, func(attemptCtx context.Context, endpoint *common.NodeUrl) (err error) {
 		// A client walks only for params that had no live stream when it arrived (joinAtOnce), but one
 		// can open meanwhile, another client's or a replacement, and the walk, moving on past a url
 		// that could not take the stream, can reach its url. A second one there would be a second
@@ -1139,7 +1153,7 @@ func (dgm *DirectGRPCSubscriptionManager) createNewSubscription(
 	}
 
 	// Generate IDs
-	activeSub := dgm.newActiveSubscription(endpoint, methodPath, requestData, collectionHeaders, opened, dgm.idMapper.GenerateRouterID(clientKey))
+	activeSub := dgm.newActiveSubscription(endpoint, methodPath, apiName, requestData, collectionHeaders, opened, dgm.idMapper.GenerateRouterID(clientKey))
 	activeSub.walk = &grpcStreamWalk{walk: walk, clientKey: clientKey, isWrite: isWrite, opened: time.Now()}
 	clientRouterID := dgm.idMapper.GenerateRouterID(clientKey)
 	dgm.idMapper.RegisterMapping(clientRouterID, activeSub.routerSubscriptionID)
@@ -1292,7 +1306,7 @@ func (dgm *DirectGRPCSubscriptionManager) openStreamOn(
 // newActiveSubscription is the record of a stream an attempt just opened (opened) on endpoint,
 // with no client attached yet. The caller attaches the client that opened it, if any, and
 // registers it (registerSubscriptionLocked).
-func (dgm *DirectGRPCSubscriptionManager) newActiveSubscription(endpoint *common.NodeUrl, methodPath string, requestData []byte, collectionHeaders []*spectypes.Header, opened grpcStreamOpen, routerSubID string) *grpcActiveSubscription {
+func (dgm *DirectGRPCSubscriptionManager) newActiveSubscription(endpoint *common.NodeUrl, methodPath, apiName string, requestData []byte, collectionHeaders []*spectypes.Header, opened grpcStreamOpen, routerSubID string) *grpcActiveSubscription {
 	return &grpcActiveSubscription{
 		upstreamPool:         opened.pool,
 		upstreamConnection:   opened.conn,
@@ -1306,6 +1320,7 @@ func (dgm *DirectGRPCSubscriptionManager) newActiveSubscription(endpoint *common
 		connectedClients:  map[string]*common.SafeChannelSender[*pairingtypes.RelayReply]{},
 		methodPath:        methodPath,
 		requestParams:     requestData,
+		apiName:           apiName,
 		collectionHeaders: collectionHeaders,
 		ctx:               opened.ctx,
 		cancel:            opened.cancel,
@@ -1579,7 +1594,7 @@ func (dgm *DirectGRPCSubscriptionManager) moveRefusedStream(
 	if ctx.Err() != nil {
 		return
 	}
-	next := dgm.nextAfterFailure(ctx, walk.clientKey, walk.isWrite, walk.walk, dgm.retryLimit(), refusedURL, refusal)
+	next := dgm.nextAfterFailure(ctx, walk.clientKey, activeSub.apiName, walk.isWrite, walk.walk, dgm.retryLimit(), refusedURL, refusal)
 	if next == nil {
 		return
 	}
@@ -1589,7 +1604,7 @@ func (dgm *DirectGRPCSubscriptionManager) moveRefusedStream(
 	// gRPC each stream is its own client, which this subscription already serves.
 	var opened grpcStreamOpen
 	liveOnURL := false
-	endpoint, err := dgm.continueSubscribeWalk(ctx, walk.clientKey, next, walk.isWrite, walk.walk, func(attemptCtx context.Context, endpoint *common.NodeUrl) (attemptErr error) {
+	endpoint, err := dgm.continueSubscribeWalk(ctx, walk.clientKey, activeSub.apiName, next, walk.isWrite, walk.walk, func(attemptCtx context.Context, endpoint *common.NodeUrl) (attemptErr error) {
 		if dgm.liveStreamIsOn(activeSub.paramsHash, endpoint.Url) {
 			liveOnURL = true
 			return nil
@@ -2103,7 +2118,13 @@ func (dgm *DirectGRPCSubscriptionManager) registerSubscriptionLocked(hashedParam
 // Caller holds dgm.lock.
 func (dgm *DirectGRPCSubscriptionManager) joinableNowLocked(hashedParams string) *grpcActiveSubscription {
 	joinable := dgm.joinableSubscriptions[hashedParams]
-	activeSub, found := joinableNow(&dgm.subscriptionEndpoints, joinable, dgm.liveSubscriptions[hashedParams], grpcEndpointURLOf)
+	live := dgm.liveSubscriptions[hashedParams]
+	// The params key is read off the method path, so every live stream for it has one api.
+	apiName := ""
+	if len(live) > 0 {
+		apiName = live[0].apiName
+	}
+	activeSub, found := joinableNow(&dgm.subscriptionEndpoints, apiName, joinable, live, grpcEndpointURLOf)
 	if joinable != nil && (!found || activeSub != joinable) {
 		dgm.displaceSubscriptionLocked(joinable)
 	}

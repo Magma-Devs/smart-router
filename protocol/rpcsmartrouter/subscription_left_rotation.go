@@ -59,9 +59,11 @@ import (
 // cycle, every 5 s, for as long as that lasted. The wait goes back to the grace once the url is seen
 // in rotation again.
 //
-// Only while another url can take the subscription (leftRotationForAnother). With none, the url out
-// of rotation is the last chance a subscribe is placed on again, and ending its clients would only
-// put them back on it.
+// Only while another url can take the subscription (leftRotationForAnother): one that may take a
+// subscribe to its method, by the url's methods list (forMethod). With none, the url out of rotation
+// is the last chance a subscribe is placed on again, and ending its clients would only put them back
+// on it. A url's clock runs while another url can take any of its live subscriptions, and only those
+// subscriptions are ended: one whose method no other url may take stays.
 
 // leftRotationClock is one url's state in leftRotationURLs.
 type leftRotationClock struct {
@@ -119,16 +121,17 @@ func (rpcss *RPCSmartRouterServer) endSubscriptionsOutOfRotation(now time.Time) 
 	}
 }
 
-// leftRotationForAnother reports whether url is out of rotation while a subscribe sent now would be
-// placed on another url (anotherURLTakesASubscription).
+// leftRotationForAnother reports whether url is out of rotation while a subscribe to method sent now
+// would be placed on another url (anotherURLTakesASubscription).
 //
 // Called off the manager's lock: refusing takes it.
-func (se *subscriptionEndpoints) leftRotationForAnother(url string) bool {
-	return !se.urlInRotation(url) && se.anotherURLTakesASubscription(url)
+func (se *subscriptionEndpoints) leftRotationForAnother(url, method string) bool {
+	return !se.urlInRotation(url) && se.anotherURLTakesASubscription(url, method)
 }
 
-// anotherURLTakesASubscription reports whether a url other than url would take a subscribe sent now:
-// one in rotation in either tier, not held off after a 429, not held off for subscriptions
+// anotherURLTakesASubscription reports whether a url other than url would take a subscribe to method
+// sent now: one that may take a subscription to method (forMethod; the empty method reads every url),
+// in rotation in either tier, not held off after a 429, not held off for subscriptions
 // (heldOffForSubscriptions), not held off for replacements after one failed there (the signal
 // takesAReplacement reads, replacementHoldoff), and not refusing one (refusing). Unlike
 // usableURLBefore, a url refusing a subscription because its pool is full does not count, nor does
@@ -138,8 +141,11 @@ func (se *subscriptionEndpoints) leftRotationForAnother(url string) bool {
 // (SetURLLendRank) every url is in rotation, and nothing is.
 //
 // Called off the manager's lock: refusing takes it.
-func (se *subscriptionEndpoints) anotherURLTakesASubscription(url string) bool {
+func (se *subscriptionEndpoints) anotherURLTakesASubscription(url, method string) bool {
 	snapshot := se.endpointsSnapshot()
+	if method != "" {
+		snapshot = snapshot.forMethod(method, se.endpointNames.name, se.rankURLs(snapshot.byURL))
+	}
 	registry := se.holdoffs()
 	replacements := se.replacementHoldoffs()
 	for _, tier := range [][]*common.NodeUrl{snapshot.primary, snapshot.backup} {
@@ -163,8 +169,9 @@ func (se *subscriptionEndpoints) anotherURLTakesASubscription(url string) bool {
 // leftRotationState is where a url stands for leftRotationURLs, read off the clock's lock.
 type leftRotationState struct {
 	inRotation bool
-	// another: out of rotation, and another url would take a subscribe sent now.
-	another bool
+	// another: out of rotation, and another url would take a subscribe sent now to each of these
+	// methods, of the url's live subscriptions.
+	another map[string]struct{}
 }
 
 // leftRotationStanding is where one url stands at a probe cycle (leftRotationURLs).
@@ -172,8 +179,16 @@ type leftRotationStanding struct {
 	// eligible: out of rotation, with a live subscription with clients on it and another url to
 	// place them on (leftRotationForAnother): its clock runs.
 	eligible bool
-	// due: eligible, and its wait has passed: its subscriptions are ended now.
+	// due: eligible, and its wait has passed: its subscriptions another url can take are ended now.
 	due bool
+	// methods: the methods of its live subscriptions another url can take. Only those are ended.
+	methods map[string]struct{}
+}
+
+// takes reports whether another url can take a subscription to method off the url.
+func (standing leftRotationStanding) takes(method string) bool {
+	_, another := standing.methods[method]
+	return another
 }
 
 // leftRotationEnded counts an end of url's subscriptions at now, once per wait: the first
@@ -193,8 +208,8 @@ func (se *subscriptionEndpoints) leftRotationEnded(url string, now time.Time, gr
 }
 
 // leftRotationURLs returns where each url of urls (each one a live subscription with clients is open
-// on) stands: due once it has been out of rotation with another url to take its subscriptions
-// (leftRotationForAnother) for its wait (leftRotationWait: the grace, doubled per earlier end),
+// on, with the methods of those subscriptions) stands: due once it has been out of rotation with
+// another url to take one of its subscriptions (leftRotationForAnother, per method) for its wait (leftRotationWait: the grace, doubled per earlier end),
 // counted from the probe cycle that first saw it so or last ended its subscriptions
 // (leftRotationEnded). Being due counts nothing: the wait restarts only when a subscription is ended.
 //
@@ -204,7 +219,7 @@ func (se *subscriptionEndpoints) leftRotationEnded(url string, now time.Time, gr
 // goes out, the wait is the grace again.
 //
 // Called off the manager's lock: leftRotationForAnother reads refusing, which takes it.
-func (se *subscriptionEndpoints) leftRotationURLs(urls map[string]struct{}, now time.Time, grace time.Duration) map[string]leftRotationStanding {
+func (se *subscriptionEndpoints) leftRotationURLs(urls map[string]map[string]struct{}, now time.Time, grace time.Duration) map[string]leftRotationStanding {
 	se.leftRotationLock.Lock()
 	tracked := make([]string, 0, len(se.leftRotation))
 	for url := range se.leftRotation {
@@ -216,9 +231,19 @@ func (se *subscriptionEndpoints) leftRotationURLs(urls map[string]struct{}, now 
 
 	// Asked off the clock's lock, which is a leaf: the ranking and refusing take others.
 	states := make(map[string]leftRotationState, len(urls)+len(tracked))
-	for url := range urls {
-		inRotation := se.urlInRotation(url)
-		states[url] = leftRotationState{inRotation: inRotation, another: !inRotation && se.anotherURLTakesASubscription(url)}
+	for url, methods := range urls {
+		state := leftRotationState{inRotation: se.urlInRotation(url)}
+		if !state.inRotation {
+			for method := range methods {
+				if se.anotherURLTakesASubscription(url, method) {
+					if state.another == nil {
+						state.another = make(map[string]struct{})
+					}
+					state.another[method] = struct{}{}
+				}
+			}
+		}
+		states[url] = state
 	}
 	for _, url := range tracked {
 		states[url] = leftRotationState{inRotation: se.urlInRotation(url)}
@@ -234,7 +259,7 @@ func (se *subscriptionEndpoints) leftRotationURLs(urls map[string]struct{}, now 
 		case state.inRotation:
 			delete(se.leftRotation, url)
 			continue
-		case !live || !state.another:
+		case !live || len(state.another) == 0:
 			if seen {
 				clock.since = time.Time{}
 				se.leftRotation[url] = clock
@@ -248,7 +273,11 @@ func (se *subscriptionEndpoints) leftRotationURLs(urls map[string]struct{}, now 
 			se.leftRotation = make(map[string]leftRotationClock)
 		}
 		se.leftRotation[url] = clock
-		standings[url] = leftRotationStanding{eligible: true, due: now.Sub(clock.since) >= leftRotationWait(grace, clock.ends)}
+		standings[url] = leftRotationStanding{
+			eligible: true,
+			due:      now.Sub(clock.since) >= leftRotationWait(grace, clock.ends),
+			methods:  state.another,
+		}
 	}
 	return standings
 }
@@ -269,7 +298,7 @@ func (se *subscriptionEndpoints) leftRotationURLs(urls map[string]struct{}, now 
 // whatever the url's wait says by then (leftRotationOwed). A deferral counts nothing and leaves the
 // url's wait as it was (leftRotationEnded counts the end that follows it).
 func (dwsm *DirectWSSubscriptionManager) EndSubscriptionsOutOfRotation(now time.Time, grace time.Duration) int {
-	urls := make(map[string]struct{})
+	urls := make(map[string]map[string]struct{})
 	var live []leftRotationSubscription
 	// Every connection a live write subscription is on as the cycle starts, on any url: the ones
 	// this cycle ends are among them, and their reads wait for a later cycle.
@@ -280,8 +309,11 @@ func (dwsm *DirectWSSubscriptionManager) EndSubscriptionsOutOfRotation(now time.
 		if url == "" || len(sub.connectedClients) == 0 {
 			continue
 		}
-		urls[url] = struct{}{}
-		live = append(live, leftRotationSubscription{hashedParams: hashedParams, sub: sub, url: url, isWrite: sub.isWrite})
+		if urls[url] == nil {
+			urls[url] = make(map[string]struct{})
+		}
+		urls[url][sub.subscribeMethod] = struct{}{}
+		live = append(live, leftRotationSubscription{hashedParams: hashedParams, sub: sub, url: url, method: sub.subscribeMethod, isWrite: sub.isWrite})
 		if sub.isWrite {
 			for clientKey := range sub.connectedClients {
 				writeConnections[clientKey] = struct{}{}
@@ -296,7 +328,7 @@ func (dwsm *DirectWSSubscriptionManager) EndSubscriptionsOutOfRotation(now time.
 	count := 0
 	// Writes first: each one ends with its frame, on a socket nothing closes.
 	for _, entry := range live {
-		if entry.isWrite && standings[entry.url].due && dwsm.endLeftRotation(entry, now, grace) {
+		if entry.isWrite && standings[entry.url].due && standings[entry.url].takes(entry.method) && dwsm.endLeftRotation(entry, now, grace) {
 			count++
 		}
 	}
@@ -306,7 +338,7 @@ func (dwsm *DirectWSSubscriptionManager) EndSubscriptionsOutOfRotation(now time.
 		}
 		standing := standings[entry.url]
 		_, deferred := owed[entry.sub]
-		if !standing.due && !(deferred && standing.eligible) {
+		if !standing.takes(entry.method) || (!standing.due && !deferred) {
 			// Not due, and not deferred from an earlier cycle; or its url is back in rotation, or
 			// has no url left to send its clients to, and a deferral is forgotten with it.
 			continue
@@ -335,7 +367,9 @@ type leftRotationSubscription struct {
 	hashedParams string
 	sub          *directActiveSubscription
 	url          string
-	isWrite      bool
+	// method is the subscribe api's name, which a url's methods list is matched against.
+	method  string
+	isWrite bool
 }
 
 // holdsALiveWrite reports whether a client connection of sub carries a write subscription: one live
@@ -415,7 +449,7 @@ func (dwsm *DirectWSSubscriptionManager) endLeftRotation(entry leftRotationSubsc
 // against its url's wait: as on the WebSocket path, the wait restarts only once a stream is ended
 // (leftRotationEnded).
 func (dgm *DirectGRPCSubscriptionManager) EndSubscriptionsOutOfRotation(now time.Time, grace time.Duration) int {
-	urls := make(map[string]struct{})
+	urls := make(map[string]map[string]struct{})
 	var live []*grpcActiveSubscription
 	dgm.lock.RLock()
 	for _, sub := range dgm.activeSubscriptions {
@@ -425,7 +459,10 @@ func (dgm *DirectGRPCSubscriptionManager) EndSubscriptionsOutOfRotation(now time
 		if sub.endpointURL == "" || clients == 0 {
 			continue
 		}
-		urls[sub.endpointURL] = struct{}{}
+		if urls[sub.endpointURL] == nil {
+			urls[sub.endpointURL] = make(map[string]struct{})
+		}
+		urls[sub.endpointURL][sub.apiName] = struct{}{}
 		live = append(live, sub)
 	}
 	dgm.lock.RUnlock()
@@ -433,7 +470,7 @@ func (dgm *DirectGRPCSubscriptionManager) EndSubscriptionsOutOfRotation(now time
 	standings := dgm.leftRotationURLs(urls, now, grace)
 	count := 0
 	for _, sub := range live {
-		if !standings[sub.endpointURL].due {
+		if standing := standings[sub.endpointURL]; !standing.due || !standing.takes(sub.apiName) {
 			continue
 		}
 		sub.lock.RLock()
