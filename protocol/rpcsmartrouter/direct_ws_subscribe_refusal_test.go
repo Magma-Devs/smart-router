@@ -80,7 +80,7 @@ func TestWSNoteSubscribeFailure_ANodesRefusalIsReadByTheRegistry(t *testing.T) {
 			}
 			dwsm := &DirectWSSubscriptionManager{chainID: chainID, apiInterface: apiInterface, subscriptionEndpoints: subscriptionEndpoints{optimizer: opt}}
 
-			dwsm.noteSubscribeFailure(url, tc.err)
+			dwsm.noteSubscribeFailure(url, tc.err, sentForClient)
 
 			if tc.scored {
 				require.Equal(t, []string{url}, opt.failures)
