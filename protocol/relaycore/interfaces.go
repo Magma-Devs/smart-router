@@ -107,11 +107,13 @@ type ResultsSummary struct {
 	// when every one of them also read as a rate limit.
 	SlotAlreadyUsed bool
 	// NotFoundAnswers counts the node errors that answer a single read with a not-found the
-	// not-found rule treats as the answer (rulebook R-F): bitcoind's -5 transaction and block
+	// not-found rule treats as the answer (rulebook R-F): a not-found row, a verdict that declares C3
+	// not_found (common.IsNotFoundRow, MAG-5279), bitcoind's -5 transaction and block
 	// not-found (common.IsNotFoundAnswer, MAG-4448), a null Sui transaction looked up by its digest
 	// (MAG-4909 R23) and a JSON-RPC null for a block named by its number (MAG-5933), the last
-	// two flagged by their sender (common.RelayResult.IsNotFoundAnswer). The policy asks one more provider
-	// after the first, then stops.
+	// two flagged by their sender (common.RelayResult.IsNotFoundAnswer). A batch of reads counts when
+	// every element of its reply is such a not-found (common.JSONRPCBatchNotFound). The policy asks one
+	// more provider after the first, then stops.
 	NotFoundAnswers int
 }
 

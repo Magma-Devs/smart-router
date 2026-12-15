@@ -73,8 +73,8 @@ import (
 // Allow.
 var restFailedRelay = failedRelayShape{routerReply: restFailedRelayReply}
 
-// ErrRESTRequestPathUnreadable is a REST request whose path the parser cannot read (an invalid
-// percent-escape). The listener refuses it with 400 and REQUEST_REFUSED.
+// ErrRESTRequestPathUnreadable is a REST request, or a Tendermint RPC GET, whose path the parser
+// cannot read (an invalid percent-escape). The listener refuses it with 400 and REQUEST_REFUSED.
 var ErrRESTRequestPathUnreadable = errors.New("the request path cannot be read")
 
 // ErrRESTSpecServesNothing is a REST request to a router whose spec has no enabled REST collection:
@@ -122,7 +122,7 @@ func (r restRouterReply) failedRelayReply(guid string) failedRelayReply {
 // restFailedRelayReply is the REST listener's reply to a request that failed with err: a refusal of
 // the request (restRefusal), a node's answer forwarded as it came, or the router's own reply
 // (restRouterReplyFor).
-func restFailedRelayReply(relayResult *common.RelayResult, err error, guid string, logger *metrics.RPCConsumerLogs) failedRelayReply {
+func restFailedRelayReply(relayResult *common.RelayResult, err error, guid string, _ []byte, _ bool, logger *metrics.RPCConsumerLogs) failedRelayReply {
 	if _, refused := restRefusal(err); !refused {
 		// The router's log line for the failure, under the request's guid: the reply names none of err.
 		logger.GetUniqueGuidResponseForError(err, guid)

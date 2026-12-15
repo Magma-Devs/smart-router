@@ -189,7 +189,7 @@ func subscriptionRequest(protocolMessage chainlib.ProtocolMessage) bool {
 		}
 		return true
 	}
-	return chainlib.IsSubscriptionDirective(protocolMessage.GetParseDirective())
+	return chainlib.IsSubscriptionMethod(protocolMessage)
 }
 
 // outcomeOfAnswer is the outcome of a request on apiInterface whose reply is a provider's answer of
