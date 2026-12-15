@@ -111,10 +111,17 @@ func TestSubscriptionSelection_ANodeURLsMethodsListRestrictsTheSubscribeAPI(t *t
 		}
 	})
 
-	t.Run("every url restricted to other apis: no endpoint", func(t *testing.T) {
+	t.Run("every url restricted to other apis: no endpoint, and the refusal names the list", func(t *testing.T) {
 		endpoints := newSubscriptionEndpoints("test", "no endpoint left", "ETH1",
 			[]*common.NodeUrl{p2Other}, []*common.NodeUrl{backupOther}, nil)
 		endpoints.endpointNames.set(names)
+		_, err := endpoints.selectEndpoint(context.Background(), "", subscribe)
+		require.EqualError(t, err, "no endpoint may take eth_subscribe: the methods list of every url leaves it out",
+			"nothing was tried, so the refusal does not say every endpoint is exhausted")
+	})
+
+	t.Run("no url at all: the exhausted sentence", func(t *testing.T) {
+		endpoints := newSubscriptionEndpoints("test", "no endpoint left", "ETH1", nil, nil, nil)
 		_, err := endpoints.selectEndpoint(context.Background(), "", subscribe)
 		require.EqualError(t, err, "no endpoint left")
 	})

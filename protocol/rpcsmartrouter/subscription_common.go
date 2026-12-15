@@ -719,9 +719,10 @@ func (se *subscriptionEndpoints) selectEndpoint(ctx context.Context, clientKey, 
 // subscribe has not failed on (subscribeWithFailover). An endpoint that may not take method is
 // left out as a tried one is (candidatesFor). A tried endpoint is left out of every
 // step: a sticky one is passed over, and the ranks and the hold-off are read among the rest,
-// so a held-off endpoint is tried before the backup tier when the ready one has failed. Its one
-// error is the exhausted sentence the endpoints were made with, which names no endpoint: the
-// WebSocket manager tells the client that refusal as it is.
+// so a held-off endpoint is tried before the backup tier when the ready one has failed. Its
+// error is the exhausted sentence the endpoints were made with, or, when every url's methods
+// list leaves method out, a sentence that says so; neither names an endpoint: the WebSocket
+// manager tells the client that refusal as it is.
 func (se *subscriptionEndpoints) selectUntriedEndpoint(ctx context.Context, clientKey, method string, tried map[string]struct{}) (*common.NodeUrl, error) {
 	// One snapshot for the whole cascade: setEndpoints can swap the tiers underneath
 	// us, and re-reading between tiers could see primary from before the swap and
@@ -731,6 +732,12 @@ func (se *subscriptionEndpoints) selectUntriedEndpoint(ctx context.Context, clie
 	// method rule, the sticky check and every pass below must read the same one. Without a lookup
 	// every url ranks in rotation and this is the cascade as it always was.
 	snapshot, ranks := se.candidatesFor(method, tried)
+	if len(snapshot.byURL) == 0 && method != "" && len(tried) == 0 && len(se.endpointsSnapshot().byURL) > 0 {
+		// Every url has a methods list, and none names method (forMethod): nothing is exhausted,
+		// the configuration sends the subscription to no url, and the client is told so rather
+		// than that every endpoint is gone.
+		return nil, fmt.Errorf("no endpoint may take %s: the methods list of every url leaves it out", method)
+	}
 	candidates := candidateRanks(ranks, snapshot.byURL)
 	// And one reading of which urls would refuse the subscription (refusing): asked once a url.
 	open := se.openURLs(snapshot.byURL)
