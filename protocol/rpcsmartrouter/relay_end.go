@@ -831,8 +831,8 @@ func (attempts relayEndAttempts) notSentCode() string {
 // parser's error inside it can say "unexpected EOF" (a body cut short, a binary body that is not a
 // protobuf message) or any words the caller wrote. A body refusal's words are the parser's too, beside
 // an attempt that went out: that attempt's own code names its connection's fault. Only the budget
-// running out or the caller going away is read from such an error, by its sentinel or, where a wrap
-// with %v lost the sentinel, by the words the string fallback reads for those two (MAG-5835).
+// running out or the caller going away is read from such an error, and only by its sentinel: its words
+// can be the caller's, so no words in it are read, those two's included.
 func relayEndConnectionError(cause error, attempts relayEndAttempts) *common.RouterError {
 	if cause == nil {
 		return nil
@@ -845,12 +845,6 @@ func relayEndConnectionError(cause error, attempts relayEndAttempts) *common.Rou
 		return common.RouterErrorContextDeadline
 	case errors.Is(cause, context.Canceled):
 		return common.RouterErrorContextCanceled
-	}
-	// The text alone, so no sentinel or type in the chain is read, only the string fallback's rows,
-	// whose deadline and cancel rows come first; every other row's verdict is dropped.
-	switch fromText := common.DetectConnectionError(errors.New(cause.Error())); fromText {
-	case common.RouterErrorContextDeadline, common.RouterErrorContextCanceled:
-		return fromText
 	}
 	return nil
 }

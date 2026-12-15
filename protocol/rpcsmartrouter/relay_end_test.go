@@ -912,12 +912,23 @@ func TestRelayEnd_ErrorCodeRules(t *testing.T) {
 			},
 			common.RouterErrorConnectionReset.Name,
 		},
-		// The budget or the caller's going away is still read from a refusal's text when a wrap with %v
-		// lost the sentinel, as the string fallback reads it; a remote gRPC status saying so is not
-		// (the fallback's "rpc error" guard), as before (MAG-5835).
-		{"the budget ran out before dispatch, as text", fmt.Errorf("selecting a provider: %v", context.DeadlineExceeded), nil, nil, common.RouterErrorContextDeadline.Name},
-		{"the caller went away before dispatch, as text", fmt.Errorf("selecting a provider: %v", context.Canceled), nil, nil, common.RouterErrorContextCanceled.Name},
+		// The budget or the caller's going away is read from such an error by its sentinel only. Its words
+		// can be the caller's: a refusal can repeat what the request said, and a body refusal quotes the
+		// value its parser could not read. So the words alone name neither, nor does a remote gRPC status
+		// that says so.
+		{"the budget's words before dispatch, without its sentinel", fmt.Errorf("selecting a provider: %v", context.DeadlineExceeded), nil, nil, ""},
+		{"the caller's going away in words before dispatch, without its sentinel", fmt.Errorf("selecting a provider: %v", context.Canceled), nil, nil, ""},
+		{"a refusal that repeats the words of a deadline", errors.New(`no collection serves "context deadline exceeded"`), nil, nil, ""},
 		{"a remote gRPC deadline before dispatch", errors.New("rpc error: code = DeadlineExceeded desc = context deadline exceeded"), nil, nil, ""},
+		{
+			"gRPC JSON whose value says canceled, refused beside another provider's reset",
+			fmt.Errorf("%w: %v", routersession.ErrGRPCRequestNotValidJSON, errors.New(`invalid value for int32 type: "context canceled"`)), nil,
+			relayEndAttempts{
+				{outcome: attemptOutcomeNotSent, notSentVerdict: common.RouterErrorUserInvalidParams, errorCode: common.RouterErrorUserInvalidParams.Name},
+				{outcome: attemptOutcomeTransportError, errorCode: common.RouterErrorConnectionReset.Name},
+			},
+			common.RouterErrorConnectionReset.Name,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
