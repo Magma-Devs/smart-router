@@ -179,10 +179,15 @@ func TestURLsLeftRotation(t *testing.T) {
 			cascade.setURLLendRank(func(url string) int { return (*ranks.Load())[url] })
 
 			live := map[string]struct{}{first: {}}
+			// endsAt is one probe cycle at at that ends every subscription of each url due, as the
+			// managers do: an end is counted against the url's wait once one is ended.
 			endsAt := func(at time.Time) []string {
 				var ended []string
-				for url := range cascade.endpoints.urlsLeftRotation(live, at, grace) {
-					ended = append(ended, url)
+				for url, standing := range cascade.endpoints.leftRotationURLs(live, at, grace) {
+					if standing.due {
+						cascade.endpoints.leftRotationEnded(url, at, grace)
+						ended = append(ended, url)
+					}
 				}
 				return ended
 			}
@@ -900,7 +905,8 @@ func TestGRPCLeftRotation_TheClientsStreamEndsWithUnavailable(t *testing.T) {
 // cleanup, when the probe cycle ends the stream for its url having left rotation. The cycle releases
 // the stream, but the end is the node's: the client's stream ends with OK and its subscription_end
 // names upstream_ended, never the cycle's UNAVAILABLE beside the node's event, and the cycle counts
-// nothing. Once another path has won the cleanup, the cycle records nothing on the stream.
+// nothing, neither in what it returns nor against the url's wait. Once another path has won the
+// cleanup, the cycle records nothing on the stream.
 func TestGRPCLeftRotation_TheClientsStatusAndEventNameOneEnd(t *testing.T) {
 	t.Run("an end recorded first is the end, whoever releases the stream", func(t *testing.T) {
 		const grace = leftRotationTestGrace
@@ -927,6 +933,11 @@ func TestGRPCLeftRotation_TheClientsStatusAndEventNameOneEnd(t *testing.T) {
 		}
 		manager.lock.RUnlock()
 		require.Zero(t, manager.EndSubscriptionsOutOfRotation(t0.Add(grace), grace), "the node's end, not the cycle's")
+		manager.leftRotationLock.Lock()
+		clock := manager.leftRotation[nodeURL]
+		manager.leftRotationLock.Unlock()
+		require.Zero(t, clock.ends, "an end the cycle did not make is not counted against the url's wait")
+		require.True(t, clock.since.Equal(t0), "nor restarts it")
 
 		require.ErrorIs(t, streamEndsWith(t, stream), io.EOF, "the client's stream ends with the node's OK")
 		require.Equal(t, "upstream_ended", subscriptionEnds(t, read, 1)[0]["end_reason"])

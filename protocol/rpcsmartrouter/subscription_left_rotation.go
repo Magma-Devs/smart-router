@@ -176,21 +176,6 @@ type leftRotationStanding struct {
 	due bool
 }
 
-// urlsLeftRotation returns, of urls (each one a live subscription with clients is open on), the
-// ones whose subscriptions are ended now (leftRotationURLs), and counts each as ended
-// (leftRotationEnded). The gRPC manager ends every subscription of such a url; the WebSocket
-// manager, which may defer one, reads leftRotationURLs and counts an end only once one happens.
-func (se *subscriptionEndpoints) urlsLeftRotation(urls map[string]struct{}, now time.Time, grace time.Duration) map[string]struct{} {
-	ended := make(map[string]struct{})
-	for url, standing := range se.leftRotationURLs(urls, now, grace) {
-		if standing.due {
-			se.leftRotationEnded(url, now, grace)
-			ended[url] = struct{}{}
-		}
-	}
-	return ended
-}
-
 // leftRotationEnded counts an end of url's subscriptions at now, once per wait: the first
 // subscription ended once the wait has passed restarts the wait, doubled (leftRotationWait). Another
 // one ended in the same cycle, or one a deferral held past it (EndSubscriptionsOutOfRotation), counts
@@ -422,11 +407,13 @@ func (dwsm *DirectWSSubscriptionManager) endLeftRotation(entry leftRotationSubsc
 }
 
 // EndSubscriptionsOutOfRotation is the gRPC manager's: every live stream with clients whose url left
-// rotation and stayed out for its wait while another url could take it (urlsLeftRotation) is ended,
+// rotation and stayed out for its wait while another url could take it (leftRotationURLs) is ended,
 // its clients' streams with UNAVAILABLE (errSubscriptionLeftRotation), as for a stream the router
 // gave up, and it returns how many it ended. The probe cycle calls it once per cycle, with the
 // head-stall grace. A stream another path tears down meanwhile, or records its own end for first, is
-// that path's end: its clients get its reasons, and it is not counted here (endSubscriptionFor).
+// that path's end: its clients get its reasons, and it is not counted here (endSubscriptionFor), nor
+// against its url's wait: as on the WebSocket path, the wait restarts only once a stream is ended
+// (leftRotationEnded).
 func (dgm *DirectGRPCSubscriptionManager) EndSubscriptionsOutOfRotation(now time.Time, grace time.Duration) int {
 	urls := make(map[string]struct{})
 	var live []*grpcActiveSubscription
@@ -443,10 +430,10 @@ func (dgm *DirectGRPCSubscriptionManager) EndSubscriptionsOutOfRotation(now time
 	}
 	dgm.lock.RUnlock()
 
-	ended := dgm.urlsLeftRotation(urls, now, grace)
+	standings := dgm.leftRotationURLs(urls, now, grace)
 	count := 0
 	for _, sub := range live {
-		if _, end := ended[sub.endpointURL]; !end {
+		if !standings[sub.endpointURL].due {
 			continue
 		}
 		sub.lock.RLock()
@@ -455,6 +442,7 @@ func (dgm *DirectGRPCSubscriptionManager) EndSubscriptionsOutOfRotation(now time
 		if !dgm.endSubscriptionFor(sub.hashedParams, sub, errSubscriptionLeftRotation, subscriptionEndLeftRotation) {
 			continue // another path's end, which told its clients its own reason
 		}
+		dgm.leftRotationEnded(sub.endpointURL, now, grace)
 		utils.FormatInfo("DirectGRPC: ended a stream whose url left rotation, for its clients to subscribe again",
 			utils.LogAttr("chainID", dgm.chainID),
 			utils.LogAttr("hashedParams", utils.ToHexString(sub.hashedParams)),
