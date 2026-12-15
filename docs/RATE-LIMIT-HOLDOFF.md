@@ -68,7 +68,11 @@ another registry, and tests use `NewRegistry` or the jitter-free `NewRegistryWit
   on (that stays internal). Next to another upstream's error status the answers rank by kind
   (Part I R-K, MAG-5232): a 503 beside two 429s is the 503, and a 429 beside a 401, 402 or 403
   is the 429. A refusal that carries no node status to forward (a 429 on
-  a WebSocket handshake, a gRPC RESOURCE_EXHAUSTED) is answered with a plain 429. A JSON-RPC or
+  a WebSocket handshake, a gRPC RESOURCE_EXHAUSTED) is answered with a plain 429. A server's
+  HTTP/2 ENHANCE_YOUR_CALM is not such a refusal: it carries no status and is no typed 429, so a
+  read every attempt of which it cut off is answered as one no provider answered
+  (`NO_PROVIDER_ANSWER`: 502 on JSON-RPC, Tendermint RPC and REST, `UNAVAILABLE` on gRPC since
+  MAG-5865, where it used to be grpc-go's own status and text). A JSON-RPC or
   Tendermint RPC, REST or GraphQL write is the exception: its outcome is unknown, as the bullet
   above says.
 - **What counts as a 429.** An HTTP 429 status on any transport, a WebSocket upgrade the
@@ -76,9 +80,10 @@ another registry, and tests use `NewRegistry` or the jitter-free `NewRegistryWit
   RESOURCE_EXHAUSTED with a retry delay: on the request path read from the reply's header or
   trailer metadata, since a status-only reply has no header block; on a streaming
   subscription from the stream's trailer only), a server's HTTP/2 stream reset or GOAWAY with
-  ENHANCE_YOUR_CALM on JSON-RPC and REST (`NODE_HTTP2_RATE_LIMITED` on a stream the server
-  received, which may have reached the node, so a write cut off by it is unclear;
-  `NODE_RATE_LIMITED` for a GOAWAY on a stream it never received), and a JSON-RPC error body
+  ENHANCE_YOUR_CALM (`NODE_HTTP2_RATE_LIMITED` on a stream the server received, which may have
+  reached the node, so a write cut off by it is unclear, on gRPC too since MAG-5865;
+  `NODE_RATE_LIMITED` on JSON-RPC and REST for a GOAWAY on a stream it never received, which
+  grpc-go sends again by itself), and a JSON-RPC error body
   with code 429 or a provider's own rate-limit code and sentence (Ankr's -32090 "too many
   requests", QuickNode's -32007 "request limit reached", proxyd's "over rate limit" on EVM
   chains) — the shape a gateway answers with on an open WebSocket connection or inside a 200,

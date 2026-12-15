@@ -1601,7 +1601,10 @@ func DetectConnectionError(err error) *RouterError {
 	// so only a row that says so may name it, never one for a connection that never opened.
 	var lost *GRPCReplyLostError
 	if errors.As(err, &lost) {
-		msg := strings.ToLower(err.Error())
+		msg := withoutGRPCGoAwayDebugData(strings.ToLower(err.Error()))
+		if grpcSlowDownOnATakenStream(msg) {
+			return RouterErrorNodeHTTP2RateLimited
+		}
 		if strings.Contains(msg, "rst_stream") {
 			return RouterErrorConnectionReset
 		}
@@ -1674,6 +1677,45 @@ func (e *GRPCCallUndeliveredError) Error() string {
 
 // Unwrap keeps the gRPC status reachable, so status.FromError and errors.Is still see it.
 func (e *GRPCCallUndeliveredError) Unwrap() error { return e.Err }
+
+// grpcSlowDownTexts are grpc-go's words for a server asking the router to slow down on a stream it
+// took (internal/transport/http2_client.go): a stream reset with ENHANCE_YOUR_CALM (handleRSTStream),
+// and a call still open when the server, having sent a GOAWAY with that code, closed the connection
+// (Close). A GOAWAY closes every stream above its last stream id at once with grpc-go's own draining
+// status, which names no code, and grpc-go sends that call again by itself, so a stream still open
+// at the close is one the server took (RFC 9113 section 6.8). Each names the frame's code, not its
+// debug data, which the server writes. Lowercase, as the reader lowers the text first.
+var grpcSlowDownTexts = []string{
+	"stream terminated by rst_stream with error code: enhance_your_calm",
+	"received prior goaway: code: enhance_your_calm",
+}
+
+// grpcGoAwayDebugData is where grpc-go's text for a call ended after a GOAWAY puts the frame's debug
+// data: last, quoted (internal/transport/http2_client.go, "code: %s, debug data: %q").
+const grpcGoAwayDebugData = ", debug data: "
+
+// withoutGRPCGoAwayDebugData is msg, grpc-go's lowered text for a call whose node sent no status,
+// cut where a GOAWAY's debug data begins. The server writes the debug data, so the reply-lost
+// reading reads grpc-go's own words and the frame's code, and never the debug data (MAG-5865).
+func withoutGRPCGoAwayDebugData(msg string) string {
+	if i := strings.Index(msg, grpcGoAwayDebugData); i >= 0 {
+		return msg[:i]
+	}
+	return msg
+}
+
+// grpcSlowDownOnATakenStream reports whether msg, a gRPC status's lowered text for a call whose node
+// sent no status, is the server asking the router to slow down on a stream it took: the HTTP/2
+// rate limit that may have reached the node, as net/http's words for the same frames are read
+// (MAG-5865, MAG-5487).
+func grpcSlowDownOnATakenStream(msg string) bool {
+	for _, text := range grpcSlowDownTexts {
+		if strings.Contains(msg, text) {
+			return true
+		}
+	}
+	return false
+}
 
 // GRPCReplyLostError marks a gRPC status the router's own client produced after the call reached
 // the node: the stream was open, then the connection or the stream ended before the node's status
@@ -1970,8 +2012,9 @@ var stringConnectionFallbacks = []stringConnectionFallback{
 	// rate refusal, held off and not scored. These rows read net/http's own three texts for it, so no
 	// node reply reaches them (transportOnly), and neither does grpc-go's wording of the same frame
 	// ("received prior goaway: code: ENHANCE_YOUR_CALM", "stream terminated by RST_STREAM with error
-	// code: ENHANCE_YOUR_CALM"), which gRPC reads as it did (MAG-5865). Ahead of the GOAWAY and
-	// "stream error" rows, which read a reset (MAG-5487).
+	// code: ENHANCE_YOUR_CALM"), which the reply-lost reading above takes on a call whose node sent
+	// no status (grpcSlowDownTexts, MAG-5865). Ahead of the GOAWAY and "stream error" rows, which
+	// read a reset (MAG-5487).
 	//
 	// "Transport received GOAWAY from server" is what net/http writes for a stream above the GOAWAY's
 	// last stream id, one the server never received (http2ClientConn.setGoAway): no node saw the
