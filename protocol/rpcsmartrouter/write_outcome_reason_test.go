@@ -521,7 +521,7 @@ func TestWriteCutOffs_Classification(t *testing.T) {
 func TestUnclearWriteErrorsReachTheClientVerbatim(t *testing.T) {
 	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
 	require.NoError(t, err)
-	for _, unclear := range []*unclearWriteError{errUnknownWriteOutcome, errUnclearWriteNodeSilent, errUnclearWriteAnswerLost, errUnclearWriteNoAnswer} {
+	for _, unclear := range []*unclearWriteError{errUnknownWriteOutcome, errUnclearWriteNodeSilent, errUnclearWriteAnswerLost, errUnclearWriteNoAnswer, errUnclearWriteWatchStopped} {
 		t.Run(unclear.reason, func(t *testing.T) {
 			var body struct {
 				Error string `json:"Error"`

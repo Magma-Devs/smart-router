@@ -463,11 +463,13 @@ var (
 	})
 	// The server told the router to slow down at the HTTP/2 layer, on a stream it had received: a
 	// stream reset with ENHANCE_YOUR_CALM, or a GOAWAY with it that closed the connection while the
-	// stream, at or below the GOAWAY's last stream id, was in flight. Go's HTTP/2 stack words both. A
-	// rate refusal, held off and not scored, as NODE_RATE_LIMITED is. Unlike that verdict it may have
-	// reached the node, so a write cut off this way may have run and reports its outcome as unclear
-	// (MAG-5487). A GOAWAY for a stream above its last id, which the server never received, is
-	// NODE_RATE_LIMITED.
+	// stream, at or below the GOAWAY's last stream id, was in flight. Go's HTTP/2 stack words both,
+	// and so does grpc-go, for a gRPC call whose node sent no status (MAG-5865). A rate refusal, held
+	// off and not scored, as NODE_RATE_LIMITED is. Unlike that verdict it may have reached the node,
+	// so a write cut off this way may have run and reports its outcome as unclear (MAG-5487). A
+	// GOAWAY for a stream above its last id, which the server never received, is NODE_RATE_LIMITED
+	// on JSON-RPC and REST; grpc-go closes such a stream with its own draining status, which names
+	// no code, and sends the call again by itself.
 	RouterErrorNodeHTTP2RateLimited = registerError(&RouterError{
 		Code: 2025, Name: "NODE_HTTP2_RATE_LIMITED", Category: CategoryExternal,
 		SubCategory: SubCategoryRateLimit,

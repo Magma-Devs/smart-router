@@ -659,13 +659,21 @@ uc5() {
 
     echo ""
     echo "[2] STRUCTURAL failure: a caller asks for more providers than exist"
-    echo "    (a retry against this router can never help — the client should fall back)"
+    echo "    (only its own headers make it impossible, so it is the caller's to fix:"
+    echo "     400 REQUEST_REFUSED; a retry against this router can never help)"
     fleet_clean
-    call "$M_NOPOLICY" "[\"$BLOCK\",false]" \
+    body=$(call "$M_NOPOLICY" "[\"$BLOCK\",false]" \
         -H 'router-cross-validation-max-participants: 99' \
-        -H 'router-cross-validation-agreement-threshold: 99' >/dev/null
+        -H 'router-cross-validation-agreement-threshold: 99')
+    note "http status" "$(http_status)"
     note "status" "$(hdr status)"
     note "failure-reason" "$(hdr failure-reason)"
+    check "refused as the caller's to fix, not as the fleet's 503" "$(http_status)" "400"
+    if printf '%s' "$body" | grep -q '"router_error":"REQUEST_REFUSED"'; then
+        pass "the router's REQUEST_REFUSED names the headers to change"
+    else
+        fail "expected REQUEST_REFUSED, got: $(printf '%s' "$body" | head -c 120)"
+    fi
     check "still a structured failure" "$(hdr status)" "failed"
     check "and a structural reason, not a quorum one" "$(hdr failure-reason)" "insufficient-capacity"
     if [[ -z "$(hdr all-providers)" ]]; then
@@ -704,7 +712,8 @@ uc5() {
     fleet_clean
 
     echo ""
-    echo "[4] both failures are broken out by reason for alerting"
+    echo "[4] the quorum failure is broken out by reason for alerting;"
+    echo "    the caller's own refusal in [2] is not a fleet failure and moves no series"
     snap=$(metrics_scrape)
     na_after=$(metric_in "$snap" cross_validation_failures_total 'reason="no-agreement"')
     cap_after=$(metric_in "$snap" cross_validation_failures_total 'reason="insufficient-capacity"')
@@ -712,7 +721,7 @@ uc5() {
     note "failures_total{no-agreement}" "${na_before} -> ${na_after}"
     note "failures_total{insufficient-capacity}" "${cap_before} -> ${cap_after}"
     check_gt "THIS run recorded the quorum-time reason" "$na_after" "$na_before"
-    check_gt "THIS run recorded the structural reason" "$cap_after" "$cap_before"
+    check "the caller's refusal recorded no structural reason" "$cap_after" "$cap_before"
 
     echo ""
     echo "    The router did NOT retry either request with a different provider set —"

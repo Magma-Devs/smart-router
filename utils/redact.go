@@ -209,6 +209,15 @@ func RedactSecrets(s string) string {
 	return redactSecretsWith(configuredSecrets.Load(), s)
 }
 
+// RedactRegisteredSecrets withholds each value the configuration registered (RegisterSecrets,
+// RegisterSecretCandidates), in any of its forms, and nothing else: RedactSecrets without its url
+// pass. A redaction that takes other text out of a line before RedactSecrets reads it (a REST
+// write's values, an opaque body's pieces) runs this first, so that no text it takes out overlaps a
+// registered value.
+func RedactRegisteredSecrets(s string) string {
+	return configuredSecrets.Load().replace(s)
+}
+
 // redactSecretsWith is RedactSecrets with the registered values r holds, so the parts of one text
 // that CutMiddleRedacted redacts apart all see the same values.
 func redactSecretsWith(r *secretRedactor, s string) string {

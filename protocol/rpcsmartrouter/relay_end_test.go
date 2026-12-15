@@ -593,14 +593,39 @@ func TestRelayEnd_ExitPaths(t *testing.T) {
 			check:    func(t *testing.T, _ *common.RelayResult, err error) { require.Error(t, err) },
 		},
 		{
-			// More participants than the router has providers: refused before anything is sent.
+			// The caller's headers ask for more participants than the router has providers: refused
+			// before anything is sent, as the caller's to fix (MAG-6223).
 			name: "cross_validation_insufficient_capacity",
 			nodes: func(*testing.T) []relayEndNode {
 				return []relayEndNode{{"node-a", relayEndReply(200, relayEndBalance, 0)}}
 			},
 			body:     relayEndRead,
 			metadata: relayEndCrossValidate(3, 2),
-			check:    func(t *testing.T, _ *common.RelayResult, err error) { require.Error(t, err) },
+			check: func(t *testing.T, _ *common.RelayResult, err error) {
+				require.ErrorIs(t, err, chainlib.ErrCrossValidationHeadersAskTooMuch)
+			},
+		},
+		{
+			// The operator's policy asks for more participants than the router has providers: refused
+			// before anything is sent, and the router's to staff.
+			name: "cross_validation_insufficient_capacity_policy",
+			nodes: func(*testing.T) []relayEndNode {
+				return []relayEndNode{{"node-a", relayEndReply(200, relayEndBalance, 0)}}
+			},
+			body: relayEndRead,
+			seed: func(t *testing.T, server *RPCSmartRouterServer, _ *provideroptimizer.ProviderOptimizer, _ map[string]string) {
+				three, two := 3, 2
+				resolver, err := NewCrossValidationPolicyResolver(CrossValidationConfig{Policies: []CrossValidationPolicyEntry{{
+					ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC, Method: "eth_getBalance",
+					CrossValidationPolicy: CrossValidationPolicy{Enabled: true, MaxParticipants: Bound{Floor: &three}, AgreementThreshold: Bound{Floor: &two}},
+				}}})
+				require.NoError(t, err)
+				server.crossValidationResolver = resolver
+			},
+			check: func(t *testing.T, _ *common.RelayResult, err error) {
+				require.ErrorIs(t, err, routersession.PairingListEmptyError)
+				require.NotErrorIs(t, err, chainlib.ErrCrossValidationHeadersAskTooMuch)
+			},
 		},
 		{
 			// The router takes a session on each of the three, the consistency check passes over the
