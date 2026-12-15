@@ -21,9 +21,12 @@ func (nurl *NodeUrl) RegisterSecrets() {
 // names as secrets: a url password (or the user, when it stands alone, as in "<key>@host"), the
 // url's "user:password" pair, which the router's clients send base64-encoded as the request's Basic
 // credential (net/http joins the two as given, the WebSocket client as the url writes them), the
-// auth-query values and the auth-header values. candidates are the parts of the url that carry a
-// key on some vendors and a plain word on others (path segments, query values, the fragment, a
-// user beside a password); utils keeps only those that look like a key.
+// auth-query values and the auth-header values. A user that stands alone is sent as a Basic
+// credential too: net/http joins it to an empty password ("<key>:"), and the WebSocket client sends
+// it as the url writes it. Both are credentials when the user itself counts as one
+// (utils.CountsAsSecret), so a short user adds no pattern. candidates are the parts of the url that
+// carry a key on some vendors and a plain word on others (path segments, query values, the
+// fragment, a user beside a password); utils keeps only those that look like a key.
 func (nurl *NodeUrl) SecretValues() (credentials, candidates []string) {
 	if nurl == nil {
 		return nil, nil
@@ -58,7 +61,11 @@ func (nurl *NodeUrl) SecretValues() (credentials, candidates []string) {
 			credentials = append(credentials, password, parsed.User.Username()+":"+password, parsed.User.String())
 			candidates = append(candidates, parsed.User.Username())
 		} else {
-			credentials = append(credentials, parsed.User.Username())
+			user := parsed.User.Username()
+			credentials = append(credentials, user)
+			if utils.CountsAsSecret(user) {
+				credentials = append(credentials, user+":", parsed.User.String())
+			}
 		}
 	}
 	candidates = append(candidates, strings.Split(parsed.Path, "/")...)

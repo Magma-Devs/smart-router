@@ -3,6 +3,7 @@ package common
 import (
 	"encoding/base64"
 	"net/http"
+	"net/url"
 	"testing"
 
 	"github.com/magma-Devs/smart-router/utils"
@@ -15,6 +16,7 @@ func TestNodeUrlSecretValues(t *testing.T) {
 		name                      string
 		nodeUrl                   NodeUrl
 		wantCredentials, wantCand []string
+		notCredentials            []string
 	}{
 		{
 			name:     "a key in the path",
@@ -44,10 +46,21 @@ func TestNodeUrlSecretValues(t *testing.T) {
 			wantCand:        []string{"user"},
 		},
 		{
-			name:            "a key standing alone as the user",
+			name:            "a key standing alone as the user, and the pair net/http sends for it",
 			nodeUrl:         NodeUrl{Url: "wss://KEY123SECRET@eth.example.com/ws"},
-			wantCredentials: []string{"KEY123SECRET"},
+			wantCredentials: []string{"KEY123SECRET", "KEY123SECRET:"},
 			wantCand:        []string{"ws"},
+		},
+		{
+			name:            "a key alone the url escapes: as given, its pair, and as the url writes it",
+			nodeUrl:         NodeUrl{Url: "wss://KEY*123SECRET@eth.example.com/ws"},
+			wantCredentials: []string{"KEY*123SECRET", "KEY*123SECRET:", "KEY%2A123SECRET"},
+			wantCand:        []string{"ws"},
+		},
+		{
+			name:           "a user alone too short to count adds no pair and no escaped form",
+			nodeUrl:        NodeUrl{Url: "wss://SH*RT77@eth.example.com/ws"},
+			notCredentials: []string{"SH*RT77:", "SH%2ART77"},
 		},
 		{
 			name:     "a scheme-less address with a dotless host",
@@ -71,6 +84,9 @@ func TestNodeUrlSecretValues(t *testing.T) {
 			}
 			for _, want := range tc.wantCand {
 				require.Contains(t, candidates, want)
+			}
+			for _, not := range tc.notCredentials {
+				require.NotContains(t, credentials, not)
 			}
 		})
 	}
@@ -109,4 +125,36 @@ func TestNodeUrlRegisterSecrets_TheBasicCredentialIsWithheld(t *testing.T) {
 		require.NotContains(t, out, base64.StdEncoding.EncodeToString([]byte("node-user:BASIC789PASSWORD")), echoed)
 		require.NotContains(t, out, base64.StdEncoding.EncodeToString([]byte("BASIC789PASSWORD")), echoed)
 	}
+}
+
+// A key that stands alone as a url's user reaches the node as a Basic credential too: net/http's
+// client joins it to an empty password ("<key>:") and the WebSocket client encodes the user as the
+// url writes it. Each is withheld as the client builds it.
+func TestNodeUrlRegisterSecrets_TheBasicCredentialOfAUserAloneIsWithheld(t *testing.T) {
+	// The registry is the process's own; these values appear in no other test of this package.
+	for _, c := range []struct{ name, url, sent string }{
+		{
+			name: "net/http's credential", url: "https://USERONLY123KEY45@eth.example.com/",
+			sent: base64.StdEncoding.EncodeToString([]byte("USERONLY123KEY45:")),
+		},
+		{
+			name: "the WebSocket client's credential, the user escaped", url: "wss://USER(ONLY)789KEY@eth.example.com/ws",
+			sent: base64.StdEncoding.EncodeToString([]byte("USER%28ONLY%29789KEY")),
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			nodeUrl := NodeUrl{Url: c.url}
+			nodeUrl.RegisterSecrets()
+			echoed := "request carried Authorization: Basic " + c.sent
+			require.Equal(t, "request carried Authorization: Basic "+utils.RedactedMark, utils.RedactSecrets(echoed))
+		})
+	}
+	// What the two clients send, as they build it.
+	request, err := http.NewRequest(http.MethodPost, "https://eth.example.com/", nil)
+	require.NoError(t, err)
+	request.SetBasicAuth("USERONLY123KEY45", "")
+	require.Equal(t, "Basic "+base64.StdEncoding.EncodeToString([]byte("USERONLY123KEY45:")), request.Header.Get("Authorization"), "setup: net/http's pair")
+	parsed, err := url.Parse("wss://USER(ONLY)789KEY@eth.example.com/ws")
+	require.NoError(t, err)
+	require.Equal(t, "USER%28ONLY%29789KEY", parsed.User.String(), "setup: the user as wsClientHeaders encodes it")
 }

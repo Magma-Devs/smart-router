@@ -44,8 +44,12 @@ var (
 // auth-query value, a url password). Each value of at least minSecretLen characters is redacted
 // from then on, in every text RedactSecrets handles. Meant for start-up; safe at any time.
 func RegisterSecrets(values ...string) {
-	registerSecrets(values, func(v string) bool { return len(v) >= minSecretLen })
+	registerSecrets(values, CountsAsSecret)
 }
+
+// CountsAsSecret reports whether RegisterSecrets keeps v: a value of at least minSecretLen
+// characters.
+func CountsAsSecret(v string) bool { return len(v) >= minSecretLen }
 
 // RegisterSecretCandidates adds values that sit where a credential may sit but often does not: a
 // url path segment or query value. Each counts only when it looks like a key: at least
