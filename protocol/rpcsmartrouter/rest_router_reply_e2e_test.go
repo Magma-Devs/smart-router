@@ -217,11 +217,13 @@ func relayEndOf(guid string) map[string]any {
 	return nil
 }
 
-// MAG-5255: REST answers a router-providers-block that names every provider with 400 REQUEST_REFUSED,
-// and its relay_end names the caller's error. The other interfaces answer it as before, word for word:
-// the mark the session manager puts on the empty pool keeps the error's text, which their replies
-// carry.
-func TestRESTRouterReply_ABlockOfEveryProviderChangesOnlyREST(t *testing.T) {
+// MAG-5255: REST answers a router-providers-block that names every provider with 400 REQUEST_REFUSED
+// (#919's merged behaviour), and its relay_end names the caller's error. MAG-5247: JSON-RPC and Tendermint RPC
+// answer it PROVIDER_UNAVAILABLE at the pin's status, 500 (Part I R-C, R-Q: "lava-providers-block
+// blocks every provider the request could be sent to ... PROVIDER_UNAVAILABLE"), and relay_end names
+// that. GraphQL answers it as before, word for word: the mark the session manager puts on the empty
+// pool keeps the error's text, which its reply carries.
+func TestRouterReply_ABlockOfEveryProviderIsRefusedOnRESTAndProviderUnavailableOnJSONRPC(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}
@@ -246,6 +248,14 @@ func TestRESTRouterReply_ABlockOfEveryProviderChangesOnlyREST(t *testing.T) {
 				require.Equal(t, common.RouterErrorUserInvalidRequest.Name, relayEnd["error_code"], "relay_end names the caller's error, as the reply does")
 				return
 			}
+			if iface.jsonRpcShape {
+				require.Equal(t, http.StatusInternalServerError, read.status, read.body)
+				require.Contains(t, read.body, `"router_error":"PROVIDER_UNAVAILABLE"`)
+				require.Contains(t, read.body, chainlib.ProvidersBlockedMessage)
+				require.Equal(t, common.RouterErrorProviderUnavailable.Name, relayEnd["error_code"], "relay_end names the reply's router error")
+				require.EqualValues(t, http.StatusInternalServerError, relayEnd["status"], "relay_end records the status the client got")
+				return
+			}
 			require.Equal(t, http.StatusInternalServerError, read.status, read.body)
 			require.Contains(t, read.body, routersession.PairingListEmptyError.Error(), "the reply reads as before")
 			for _, added := range []string{"router-providers-block", "excludes every provider", routersession.ProvidersBlockedByCallerError.Error()} {
@@ -257,10 +267,11 @@ func TestRESTRouterReply_ABlockOfEveryProviderChangesOnlyREST(t *testing.T) {
 }
 
 // MAG-5255: a failed REST request's relay_end records the status the client got, for each kind of
-// reply the listener writes, its own refusals included. A caller's
-// router-cross-validation-max-participants above the providers the router has is answered 503
-// NO_PROVIDERS while the relay's result carries 500, and relay_end recorded the 500; a refusal
-// recorded 0.
+// reply the listener writes, its own refusals included. A refusal once recorded 0. A caller's
+// router-cross-validation-max-participants above the providers the router has is now refused 400
+// (MAG-6223); cross-validation the providers cannot staff for the operator's own policy is answered
+// 503 NO_PROVIDERS while the relay's result carries 500, and relay_end records the 503
+// (TestCrossValidationTheCallersHeadersMakeImpossible_EndToEnd).
 func TestRESTRouterReply_RelayEndRecordsTheStatusTheClientGets(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
@@ -290,10 +301,10 @@ func TestRESTRouterReply_RelayEndRecordsTheStatusTheClientGets(t *testing.T) {
 			common.SELECT_PROVIDER_HEADER_NAME:           "upstream-1",
 			common.BLOCK_PROVIDERS_ADDRESSES_HEADER_NAME: "upstream-1",
 		}, answering(block), http.StatusInternalServerError},
-		{"cross-validation the router cannot staff", http.MethodGet, map[string]string{
+		{"cross-validation only the caller's headers make impossible", http.MethodGet, map[string]string{
 			common.CROSS_VALIDATION_HEADER_MAX_PARTICIPANTS:    "3",
 			common.CROSS_VALIDATION_HEADER_AGREEMENT_THRESHOLD: "1",
-		}, answering(block), http.StatusServiceUnavailable},
+		}, answering(block), http.StatusBadRequest},
 		{"cross-validation whose providers disagree", http.MethodGet, map[string]string{
 			common.CROSS_VALIDATION_HEADER_MAX_PARTICIPANTS:    "2",
 			common.CROSS_VALIDATION_HEADER_AGREEMENT_THRESHOLD: "2",

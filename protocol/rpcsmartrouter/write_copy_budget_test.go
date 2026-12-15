@@ -188,8 +188,9 @@ func TestWriteCopyBudget_RestWrite(t *testing.T) {
 
 // The silent node is blamed for each copy its budget cut, as a hang (the router's own deadline,
 // not a cancellation, which would read as the client's doing), so hang detection takes its endpoint
-// out of rotation as unreachable. A write still lends a switched-off primary its endpoint as a last
-// chance, so the next write asks it again: the copy budget is what bounds that wait.
+// out of rotation as unreachable. The next write then sends it no copy, since node-a is in rotation
+// (MAG-6080): node-a's refusal is the answer, at once, rather than an unclear outcome when the silent
+// copy's budget runs out.
 func TestWriteCopyBudget_SilentNodeIsBlamed(t *testing.T) {
 	benchAfter(t, 2)
 
@@ -216,9 +217,12 @@ func TestWriteCopyBudget_SilentNodeIsBlamed(t *testing.T) {
 	require.Equal(t, routersession.EndpointDisableUnreachable, silentEndpoint().HealthSnapshot().DisableReason,
 		"a cut copy is a node that did not answer: unreachable")
 
-	_, elapsed, err := sendTimedWrite(t, server, "write_copy_blamed_3", "", relayEndWrite)
-	require.ErrorIs(t, err, errUnclearWriteNodeSilent, "the switched-off node is still lent to the write, and still silent")
-	requireEndedByCopyBudget(t, elapsed)
+	result, elapsed, err := sendTimedWrite(t, server, "write_copy_blamed_3", "", relayEndWrite)
+	require.NoError(t, err, "node-a's refusal is the answer: no copy went to the switched-off node")
+	require.NotNil(t, result)
+	require.Contains(t, string(result.GetReply().GetData()), "nonce too low", "node-a's refusal, as the node sent it")
+	require.Less(t, elapsed, writeCopyTestBudget, "nothing waits on the switched-off node")
+	require.False(t, silentEndpoint().IsEnabled(), "its endpoint was not lent, and stays out")
 }
 
 // The window a copy's budget starts from is the one the state machine runs on: GetProcessingTimeout

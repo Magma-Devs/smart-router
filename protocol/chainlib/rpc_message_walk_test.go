@@ -166,6 +166,7 @@ func TestRPCMessageWalk_EachParserKeepsItsInputsAndResults(t *testing.T) {
 
 			_, err = parse("", `[{"jsonrpc":"2.0","id":1,"method":"debug_probe","params":[]},{"jsonrpc":"2.0","id":2,"method":"trace_probe","params":[]}]`)
 			require.ErrorContains(t, err, "multiple addons")
+			require.ErrorIs(t, err, ErrBatchSpansAddOns, "the listener refuses it with 400 REQUEST_REFUSED (MAG-5247)")
 
 			// An app error inside a result is the node's error on Tendermint and an answer on JSON-RPC.
 			appError := []byte(`[{"jsonrpc":"2.0","id":1,"result":{"response":{"code":22,"log":"account not found"}}}]`)

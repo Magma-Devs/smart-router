@@ -14,7 +14,10 @@ import (
 )
 
 // CreateChainLibMocks is chainlibtest.CreateChainLibMocks for chainlib's own tests, which cannot
-// import chainlibtest (it imports chainlib). Keep the two in step.
+// import chainlibtest (it imports chainlib). Keep the two in step. The copy stays because almost
+// every test that calls it also reads chainlib's unexported state. A test that needs only the
+// exported API belongs in package chainlib_test and calls chainlibtest's instead, as
+// proxy_http_test.go does.
 func CreateChainLibMocks(
 	ctx context.Context,
 	specIndex string,

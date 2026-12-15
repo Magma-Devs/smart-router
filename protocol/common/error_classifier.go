@@ -2020,12 +2020,27 @@ var stringConnectionFallbacks = []stringConnectionFallback{
 // returns the first matching result, or nil if no row matches. msg must
 // already be lowercased by the caller.
 func detectConnectionErrorFromString(msg string) *RouterError {
+	msg = withoutHTTP2GoAwayDebugData(msg)
 	for _, row := range stringConnectionFallbacks {
 		if row.matches(msg) {
 			return row.result
 		}
 	}
 	return nil
+}
+
+// http2GoAwayDebugData is where net/http's text for a GOAWAY that closed the connection puts the
+// frame's debug data: last, quoted (http2.GoAwayError, "ErrCode=%v, debug=%q").
+const http2GoAwayDebugData = `, debug="`
+
+// withoutHTTP2GoAwayDebugData is msg, a transport's lowered error text, cut where a GOAWAY's debug
+// data begins. The server writes the debug data, so the rows read net/http's own words and the
+// frame's code, and never the debug data (MAG-5866).
+func withoutHTTP2GoAwayDebugData(msg string) string {
+	if i := strings.Index(msg, http2GoAwayDebugData); i >= 0 {
+		return msg[:i]
+	}
+	return msg
 }
 
 // DetectConnectionErrorInReplyText reads a node's REPLY text against the string table, without
