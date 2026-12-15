@@ -82,9 +82,12 @@ const cosmosRESTSubmitPath = "/cosmos/tx/v1beta1/txs"
 // STRIDE, STRIDET, TSC, TSCT and UNIONT. They, and the three base specs, which name no network, stay
 // listed on their source check.
 var cosmosRESTChains = map[string]struct{}{
-	// the base specs: Cosmos SDK on upstream CometBFT
+	// the base specs: Cosmos SDK on upstream CometBFT (v0.53.9's go.mod names cometbft v0.38.26 and
+	// v0.54.5's names v0.39.4; both hash a Tx as tmhash.Sum, SHA-256)
 	"COSMOSSDK":     {},
 	"COSMOSSDK50":   {},
+	"COSMOSSDK53":   {},
+	"COSMOSSDK54":   {},
 	"COSMOSSDKFULL": {},
 	// upstream CometBFT, by go.mod (gaia, Axelar, Babylon, Canto, Elys, Juno, Lava, Side, Stargaze, Stride, TSC)
 	"COSMOSHUB":  {},
