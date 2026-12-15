@@ -1763,7 +1763,7 @@ func TestGRPCJoin_WaiterAsksTheRotationQuestion(t *testing.T) {
 	}, 5*time.Second, 10*time.Millisecond, "the arriving client never waited on the creator")
 
 	// The creator's stream opens on the first node, which then leaves rotation, and the creator settles.
-	_, _, err := manager.createNewSubscription(ctx, endpoints[0], nil, grpcMessage.Path, "", grpcMessage.Msg, paramsKey,
+	_, _, err := manager.createNewSubscription(ctx, endpoints[0], nil, grpcMessage.Path, "", grpcMessage.Msg, nil, paramsKey,
 		manager.ClientKey("dapp", "1.1.1.1", "stream-1"), false)
 	require.NoError(t, err)
 	requireUpstreamStreamOpened(t, firstNode)
