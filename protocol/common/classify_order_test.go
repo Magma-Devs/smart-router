@@ -208,7 +208,7 @@ func TestClassificationOrderXRPRows(t *testing.T) {
 		verdict := ClassifyInOrder(nil, ChainFamilyXRP, xrp(text), ReplyContext{Method: "submit", IsWrite: true})
 		require.Equal(t, StageRouterRows.String(), verdict.Stage.String())
 		require.Equal(t, RouterErrorChainNonceTooLow.Name, verdict.RouterError.Name)
-		require.True(t, IsSlotAlreadyUsed(ChainFamilyXRP, spectypes.APIInterfaceJsonRPC, 0, text))
+		require.True(t, IsSlotAlreadyUsed(ChainFamilyXRP, spectypes.APIInterfaceJsonRPC, SlotWrite{}, 0, text))
 	})
 	t.Run("a spec row for tefPAST_SEQ decides before the family table; the catch-all after it", func(t *testing.T) {
 		policy := policyOf5597(t, `{"id":"xrp.past-seq","interface":"jsonrpc","methods":["submit","submit_multisigned"],"regex":"^tefPAST_SEQ\\b","error":"CHAIN_NONCE_TOO_LOW"}`)
