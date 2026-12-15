@@ -119,6 +119,12 @@ func TestBatch_AReadBatchFiledAsAProvidersFaultIsTheNodesReplyWithTheHeader_MAG5
 		{"geth's batch too large under id null", jsonrpc, readBatch, `[{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"batch too large"}}]`, 0},
 		{"an error element under an id the batch did not send", jsonrpc, readBatch, `[{"jsonrpc":"2.0","id":1,"result":"0x10"},{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"internal error"}}]`, 0},
 		{"a short array of results only", jsonrpc, readBatch, `[{"jsonrpc":"2.0","id":1,"result":"0x10"}]`, 1},
+		// 956-15: a reply not of the batch's shape carries the header whatever its elements hold, as J2's
+		// element with neither result nor error does in a reply of the batch's shape.
+		{"an empty array", jsonrpc, readBatch, `[]`, 1},
+		{"a short array whose element holds neither result nor error", jsonrpc, readBatch, `[{"jsonrpc":"2.0","id":1}]`, 1},
+		{"a short array whose error is a string", jsonrpc, readBatch, `[{"jsonrpc":"2.0","id":1,"error":"batch too large"}]`, 1},
+		{"a long array with an element that is no JSON-RPC reply", jsonrpc, readBatch, `[{"jsonrpc":"2.0","id":1,"result":"0x10"},{"jsonrpc":"2.0","id":2,"result":"0x1"},{"foo":1}]`, 1},
 		{"Tendermint RPC: a short array with an error", tendermint, tendermintBatch, `[{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"batch too large"}}]`, 0},
 		{"Tendermint RPC: a short array of results only", tendermint, tendermintBatch, `[{"jsonrpc":"2.0","id":1,"result":{}}]`, 1},
 	} {
