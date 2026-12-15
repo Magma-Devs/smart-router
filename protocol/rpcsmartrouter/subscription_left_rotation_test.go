@@ -2,6 +2,7 @@ package rpcsmartrouter
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"sync/atomic"
@@ -444,37 +445,223 @@ func TestWSLeftRotation_AWriteSubscriptionGetsItsFinalFrameAndIsNotSentAgain(t *
 
 // TestWSLeftRotation_AConnectionWithAReadAndAWriteOnTheUrl: one connection holds a read and a write
 // subscription on the url that left rotation (polkadot.js keeps a feed and a submit-and-watch on one
-// socket). The write is ended first, its final frame queued with the true reason, and sent to no node
-// again; the read's end then marks the connection, so the ingress closes it with 1013, write and all.
+// socket). Once the wait has passed the write is ended alone: its final frame names the true reason,
+// the socket stays open, and the write is sent to no node again. The read, whose end closes the
+// socket, is left live that cycle, since its connection carried the write as the cycle began, and is
+// ended at the next one, once the write's frame is on its way. The two ends are one wait's end: the
+// url's next wait runs from the write's.
 func TestWSLeftRotation_AConnectionWithAReadAndAWriteOnTheUrl(t *testing.T) {
 	const grace = leftRotationTestGrace
+	const cycle = 5 * time.Second
 	read := captureSubscriptionEnds(t)
 	h := newDisplacementHarness(t)
 	heads := h.subscribe("conn-1")
 	t.Cleanup(heads.disconnect)
+	require.Equal(t, h.first.URL(), h.urlOfSubscriptionFor(heads.clientKey))
 	write := h.subscribeWrite("conn-1")
 	t.Cleanup(write.disconnect)
-	require.Equal(t, h.first.URL(), h.urlOfSubscriptionFor(heads.clientKey))
 	require.Equal(t, 1, writeSubscribeCalls(h.first))
 
 	h.takeOutOfRotation(h.first)
 	t0 := time.Now()
 	require.Zero(t, h.manager.EndSubscriptionsOutOfRotation(t0, grace))
-	require.Equal(t, 2, h.manager.EndSubscriptionsOutOfRotation(t0.Add(grace), grace))
+	require.Equal(t, 1, h.manager.EndSubscriptionsOutOfRotation(t0.Add(grace), grace), "the write alone")
 
 	frame := requireFinalWriteFrame(t, write)
 	require.Equal(t, errUnclearWriteWatchStopped.Error(), frame.Params.Error.Message)
+	require.NoError(t, h.manager.SubscriptionEndError("dapp", "10.0.0.1", "conn-1"),
+		"nothing marks the connection in the cycle that ended its write")
+	requirePush(t, heads.replies, "the read, in the cycle that ended its connection's write")
+	require.Equal(t, writeSubscribeMethod, subscriptionEnds(t, read, 1)[0]["method"])
+
+	require.Equal(t, 1, h.manager.EndSubscriptionsOutOfRotation(t0.Add(grace+cycle), grace), "the read, at the next cycle")
 	require.True(t, channelClosed(heads.replies, 5*time.Second))
 	require.ErrorIs(t, h.manager.SubscriptionEndError("dapp", "10.0.0.1", "conn-1"), chainlib.ErrSubscriptionUpstreamLeftRotation,
-		"the read's end marks the connection the write is on: the ingress closes it with 1013")
+		"the read's end marks the connection: the ingress closes it with 1013, after the write's frame")
 	events := subscriptionEnds(t, read, 2)
-	require.Equal(t, writeSubscribeMethod, events[0]["method"], "the write is ended first, so its frame is queued before the close")
 	require.Equal(t, "eth_subscribe", events[1]["method"])
 	for _, event := range events {
 		require.Equal(t, "left_rotation", event["end_reason"])
 	}
+	clock := leftRotationClockOf(h, h.first.URL())
+	require.Equal(t, 1, clock.ends, "one wait's end, not two")
+	require.True(t, clock.since.Equal(t0.Add(grace)), "the next wait runs from the write's end, not the read's")
 	require.Equal(t, 1, writeSubscribeCalls(h.first), "the write is never sent again")
 	require.Equal(t, 0, writeSubscribeCalls(h.second), "nor moved to the node in rotation")
+}
+
+// leftRotationClockOf returns the clock the manager keeps for url (leftRotationURLs).
+func leftRotationClockOf(h *displacementHarness, url string) leftRotationClock {
+	h.manager.leftRotationLock.Lock()
+	defer h.manager.leftRotationLock.Unlock()
+	return h.manager.leftRotation[url]
+}
+
+// leftRotationEndsOf returns the subscription_end events read has seen with end_reason left_rotation.
+func leftRotationEndsOf(read func() []map[string]any) []map[string]any {
+	var ends []map[string]any
+	for _, event := range read() {
+		if event["end_reason"] == "left_rotation" {
+			ends = append(ends, event)
+		}
+	}
+	return ends
+}
+
+// TestWSLeftRotation_AReadIsNotEndedWhileItsConnectionWatchesAWriteElsewhere: the connection's read
+// is on the url that left rotation, and its write was placed on the url in rotation. Ending the read
+// would close the socket, and the healthy write with it, its outcome never sent (MAG-5331). So the
+// read is left live for as long as the write is, cycle after cycle, with nothing ended, written or
+// counted against the url's wait, and is ended at the first cycle after the write is gone.
+func TestWSLeftRotation_AReadIsNotEndedWhileItsConnectionWatchesAWriteElsewhere(t *testing.T) {
+	const grace = leftRotationTestGrace
+	const cycle = 5 * time.Second
+	read := captureSubscriptionEnds(t)
+	h := newDisplacementHarness(t)
+	heads := h.subscribe("conn-1")
+	t.Cleanup(heads.disconnect)
+	require.Equal(t, h.first.URL(), h.urlOfSubscriptionFor(heads.clientKey))
+	h.takeOutOfRotation(h.first)
+	write := h.subscribeWrite("conn-1")
+	t.Cleanup(write.disconnect)
+	require.Equal(t, 1, writeSubscribeCalls(h.second), "the write went to the node in rotation")
+
+	t0 := time.Now()
+	require.Zero(t, h.manager.EndSubscriptionsOutOfRotation(t0, grace))
+	for i := range 3 {
+		at := t0.Add(grace + time.Duration(i)*cycle)
+		require.Zero(t, h.manager.EndSubscriptionsOutOfRotation(at, grace), "cycle %d: the read is left live while the write is", i)
+	}
+	requirePush(t, heads.replies, "the read")
+	requirePush(t, write.replies, "the write on the node in rotation")
+	require.NoError(t, h.manager.SubscriptionEndError("dapp", "10.0.0.1", "conn-1"), "nothing marks the connection")
+	require.Empty(t, read(), "a read left live is not an end")
+	clock := leftRotationClockOf(h, h.first.URL())
+	require.Zero(t, clock.ends, "nor counted against the url's wait")
+	require.True(t, clock.since.Equal(t0), "and the wait runs on from the first sight")
+
+	h.unsubscribe(write) // the client has its write's outcome and drops the watch
+	ended := t0.Add(grace + 3*cycle)
+	require.Equal(t, 1, h.manager.EndSubscriptionsOutOfRotation(ended, grace), "the read, at the first cycle without the write")
+	require.True(t, channelClosed(heads.replies, 5*time.Second))
+	require.ErrorIs(t, h.manager.SubscriptionEndError("dapp", "10.0.0.1", "conn-1"), chainlib.ErrSubscriptionUpstreamLeftRotation)
+	require.Eventually(t, func() bool { return len(leftRotationEndsOf(read)) == 1 }, 5*time.Second, 10*time.Millisecond)
+	require.Equal(t, "eth_subscribe", leftRotationEndsOf(read)[0]["method"])
+	clock = leftRotationClockOf(h, h.first.URL())
+	require.Equal(t, 1, clock.ends)
+	require.True(t, clock.since.Equal(ended), "the next wait runs from the read's end")
+	require.Equal(t, 1, writeSubscribeCalls(h.second), "the write was sent once")
+}
+
+// TestWSLeftRotation_OnlyAReadWhoseConnectionWatchesAWriteWaits is the control: two connections have
+// reads on the url that left rotation, conn-1's beside a write on the url in rotation, conn-2's alone.
+// At the wait's end conn-2's read is ended as ever and conn-1's is left live. Once the write is gone
+// conn-1's read is ended at the next cycle, though the url's next wait, twice the grace, has not
+// passed: it was due at that wait's end, which conn-2's end already counted, and is not counted again.
+func TestWSLeftRotation_OnlyAReadWhoseConnectionWatchesAWriteWaits(t *testing.T) {
+	const grace = leftRotationTestGrace
+	const cycle = 5 * time.Second
+	h := newDisplacementHarness(t)
+	heads := h.subscribe("conn-1")
+	t.Cleanup(heads.disconnect)
+	logs := h.subscribeToLogs("conn-2")
+	require.Equal(t, h.first.URL(), h.urlOfSubscriptionFor(logs.clientKey))
+	h.takeOutOfRotation(h.first)
+	write := h.subscribeWrite("conn-1")
+	t.Cleanup(write.disconnect)
+	require.Equal(t, 1, writeSubscribeCalls(h.second))
+
+	t0 := time.Now()
+	require.Zero(t, h.manager.EndSubscriptionsOutOfRotation(t0, grace))
+	require.Equal(t, 1, h.manager.EndSubscriptionsOutOfRotation(t0.Add(grace), grace), "conn-2's read alone")
+	require.True(t, channelClosed(logs.replies, 5*time.Second), "the read on a connection with no write is ended")
+	require.ErrorIs(t, h.manager.SubscriptionEndError("dapp", "10.0.0.1", "conn-2"), chainlib.ErrSubscriptionUpstreamLeftRotation)
+	requirePush(t, heads.replies, "conn-1's read, beside its write")
+	require.NoError(t, h.manager.SubscriptionEndError("dapp", "10.0.0.1", "conn-1"))
+	clock := leftRotationClockOf(h, h.first.URL())
+	require.Equal(t, 1, clock.ends)
+	require.True(t, clock.since.Equal(t0.Add(grace)))
+
+	require.Zero(t, h.manager.EndSubscriptionsOutOfRotation(t0.Add(grace+cycle), grace), "conn-1's read waits while the write is live")
+	h.unsubscribe(write)
+	require.Equal(t, 1, h.manager.EndSubscriptionsOutOfRotation(t0.Add(grace+2*cycle), grace),
+		"conn-1's read, at the first cycle without the write, the url's next wait not passed")
+	require.True(t, channelClosed(heads.replies, 5*time.Second))
+	require.ErrorIs(t, h.manager.SubscriptionEndError("dapp", "10.0.0.1", "conn-1"), chainlib.ErrSubscriptionUpstreamLeftRotation)
+	clock = leftRotationClockOf(h, h.first.URL())
+	require.Equal(t, 1, clock.ends, "one wait's end, counted once")
+	require.True(t, clock.since.Equal(t0.Add(grace)))
+}
+
+// TestWSLeftRotation_TheClientReadsItsWritesOutcomeBeforeItsSocketCloses is the mixed connection
+// through the real listener: one socket holds a newHeads feed and a submit-and-watch, both on the url
+// that left rotation. The client reads the write's final frame, naming its outcome unknown, on a
+// socket that stays open and goes on carrying the feed; at the next cycle the socket closes with 1013.
+func TestWSLeftRotation_TheClientReadsItsWritesOutcomeBeforeItsSocketCloses(t *testing.T) {
+	const grace = leftRotationTestGrace
+	const cycle = 5 * time.Second
+	h := newDisplacementHarness(t)
+	client := dialIngress(t, h.manager)
+	subscribeOverSocket(t, client, 1, "newHeads")
+	writeOverSocket(t, client, 2)
+	require.Equal(t, 1, subscribeCalls(h.first))
+	require.Equal(t, 1, writeSubscribeCalls(h.first))
+
+	h.takeOutOfRotation(h.first)
+	t0 := time.Now()
+	require.Zero(t, h.manager.EndSubscriptionsOutOfRotation(t0, grace))
+	require.Equal(t, 1, h.manager.EndSubscriptionsOutOfRotation(t0.Add(grace), grace), "the write alone")
+
+	var final finalWriteFrame
+	for final.Params.Error.Code == 0 {
+		_ = client.SetReadDeadline(time.Now().Add(10 * time.Second))
+		_, frame, err := client.ReadMessage()
+		require.NoError(t, err, "the socket ended before the client read its write's outcome")
+		final = finalWriteFrame{}
+		require.NoError(t, json.Unmarshal(frame, &final))
+	}
+	require.Equal(t, errUnclearWriteWatchStopped.Error(), final.Params.Error.Message)
+	_ = client.SetReadDeadline(time.Now().Add(10 * time.Second))
+	_, push, err := client.ReadMessage()
+	require.NoError(t, err, "the socket stays open after the write's end")
+	require.Contains(t, string(push), `"eth_subscription"`, "and goes on carrying the feed")
+
+	require.Equal(t, 1, h.manager.EndSubscriptionsOutOfRotation(t0.Add(grace+cycle), grace), "the read, at the next cycle")
+	for {
+		_ = client.SetReadDeadline(time.Now().Add(10 * time.Second))
+		_, _, err := client.ReadMessage()
+		if err == nil {
+			continue // a push sent before the end
+		}
+		var closeErr *websocket.CloseError
+		require.ErrorAs(t, err, &closeErr, "the client got %v instead of a close frame", err)
+		require.Equal(t, websocket.CloseTryAgainLater, closeErr.Code)
+		require.Equal(t, chainlib.ErrSubscriptionUpstreamLeftRotation.Error(), closeErr.Text)
+		break
+	}
+}
+
+// writeOverSocket sends a write subscribe (writeSubscribeMethod) on the client socket and reads up to
+// its acknowledgement, past the pushes of the subscriptions already on the socket.
+func writeOverSocket(t *testing.T, client *websocket.Conn, id int) {
+	t.Helper()
+	request, err := json.Marshal(map[string]interface{}{"jsonrpc": "2.0", "method": writeSubscribeMethod, "params": writeSubscribeParams, "id": id})
+	require.NoError(t, err)
+	require.NoError(t, client.WriteMessage(websocket.TextMessage, request))
+	for {
+		_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
+		_, frame, err := client.ReadMessage()
+		require.NoError(t, err)
+		var reply struct {
+			ID     *int            `json:"id"`
+			Result json.RawMessage `json:"result"`
+		}
+		require.NoError(t, json.Unmarshal(frame, &reply))
+		if reply.ID != nil && *reply.ID == id {
+			require.NotEmpty(t, reply.Result, "the write subscribe is acknowledged: %s", frame)
+			return
+		}
+	}
 }
 
 // TestWSLeftRotation_AClientBackOnTheUrlWaitsTwiceAsLong: the url in rotation refuses every

@@ -314,6 +314,15 @@ type DirectWSSubscriptionManager struct {
 	// keeps its end reasons the same way (DirectGRPCSubscriptionManager.endErrors). Guarded by lock.
 	endErrors map[string]error
 
+	// leftRotationOwed is the read subscriptions the last EndSubscriptionsOutOfRotation cycle left
+	// live though their url's wait had passed, because a client connection of theirs carried a live
+	// write subscription that their end would have closed with it (MAG-5868). The next cycle ends
+	// each one whose connections carry none by then, while its url is still out of rotation with
+	// another url to take it, whatever its url's wait says. Guarded by leftRotationOwedLock, a leaf
+	// lock: nothing else is taken while it is held.
+	leftRotationOwedLock sync.Mutex
+	leftRotationOwed     map[*directActiveSubscription]struct{}
+
 	// beforeRestoreCommit, when set, runs in handleUpstreamDisconnect after the node has
 	// answered the re-subscribe and before the result is committed under dwsm.lock. Nil
 	// outside tests; tests use it to hold a restore at exactly that point.

@@ -252,7 +252,7 @@ type subscriptionEndpoints struct {
 	replacementHoldoffOnce sync.Once
 
 	// leftRotation is, per url out of rotation that live subscriptions with clients were on, the
-	// clock urlsLeftRotation keeps for ending them (MAG-5868): when the current wait began and how
+	// clock leftRotationURLs keeps for ending them (MAG-5868): when the current wait began and how
 	// many times the url's subscriptions were ended since it left rotation, each end doubling the
 	// next wait. A url seen back in rotation is forgotten, so the next time it goes out the wait is
 	// the grace again. Guarded by leftRotationLock, a leaf lock: nothing else is taken while it is

@@ -1,7 +1,6 @@
 package rpcsmartrouter
 
 import (
-	"slices"
 	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
@@ -30,10 +29,15 @@ import (
 // because the router stopped watching it (errUnclearWriteWatchStopped). The client subscribes again
 // and selection places it on a url in rotation. A restore after a dropped connection is unchanged.
 //
-// Ending is per subscription, and a WebSocket connection's close is per connection: a connection
-// holding a write and a read subscription on the url is closed with 1013 by the read's end. The
-// writes are ended first, so each one's final frame is queued before that close, but the two go out
-// through different goroutines and the client may see the close instead.
+// Never a live write. Ending is per subscription, but a WebSocket connection's close is per
+// connection: a read's end closes its client's whole socket with 1013, and with it every other
+// subscription the socket carries. A write subscription on that socket, on this url or a healthy
+// one, would end with no final frame, and the client watching its transaction would never learn
+// its outcome (MAG-5331). So a write is ended on its own, with its frame and the socket left open,
+// and a read whose client connections carry a live write subscription, on any url, one ended this
+// cycle included, is not ended: it is deferred, and ended at the first later cycle at which its
+// connections carry none (EndSubscriptionsOutOfRotation). A deferral is not an end: nothing is
+// counted, and the url's wait neither restarts nor doubles until a subscription on it is ended.
 //
 // When. Not at the first sight of the url out of rotation: a head-stalled url comes back as soon as
 // it answers above the block it was stuck on, a switched-off one as soon as a probe sees it healthy,
@@ -57,14 +61,16 @@ import (
 // of rotation is the last chance a subscribe is placed on again, and ending its clients would only
 // put them back on it.
 
-// leftRotationClock is one url's state in urlsLeftRotation.
+// leftRotationClock is one url's state in leftRotationURLs.
 type leftRotationClock struct {
 	// since is when the current wait began: the first probe cycle that saw the url out of rotation,
 	// with clients on it and another url to place them on, or the cycle that last ended them. Zero
 	// while the wait is not running: no live subscription with clients is on the url, or no other
 	// url can take one.
 	since time.Time
-	// ends counts the times the url's subscriptions were ended since it left rotation.
+	// ends counts the waits at whose end the url's subscriptions were ended since it left rotation:
+	// one per wait, however many subscriptions that wait's end took, and in however many cycles
+	// (leftRotationEnded).
 	ends int
 }
 
@@ -152,17 +158,58 @@ func (se *subscriptionEndpoints) anotherURLTakesASubscription(url string) bool {
 	return false
 }
 
-// leftRotationState is where a url stands for urlsLeftRotation, read off the clock's lock.
+// leftRotationState is where a url stands for leftRotationURLs, read off the clock's lock.
 type leftRotationState struct {
 	inRotation bool
 	// another: out of rotation, and another url would take a subscribe sent now.
 	another bool
 }
 
+// leftRotationStanding is where one url stands at a probe cycle (leftRotationURLs).
+type leftRotationStanding struct {
+	// eligible: out of rotation, with a live subscription with clients on it and another url to
+	// place them on (leftRotationForAnother): its clock runs.
+	eligible bool
+	// due: eligible, and its wait has passed: its subscriptions are ended now.
+	due bool
+}
+
 // urlsLeftRotation returns, of urls (each one a live subscription with clients is open on), the
-// ones whose subscriptions are ended now: the url has been out of rotation with another url to take
-// its subscriptions (leftRotationForAnother) for its wait (leftRotationWait: the grace, doubled per
-// earlier end), counted from the probe cycle that first saw it so or last ended it.
+// ones whose subscriptions are ended now (leftRotationURLs), and counts each as ended
+// (leftRotationEnded). The gRPC manager ends every subscription of such a url; the WebSocket
+// manager, which may defer one, reads leftRotationURLs and counts an end only once one happens.
+func (se *subscriptionEndpoints) urlsLeftRotation(urls map[string]struct{}, now time.Time, grace time.Duration) map[string]struct{} {
+	ended := make(map[string]struct{})
+	for url, standing := range se.leftRotationURLs(urls, now, grace) {
+		if standing.due {
+			se.leftRotationEnded(url, now, grace)
+			ended[url] = struct{}{}
+		}
+	}
+	return ended
+}
+
+// leftRotationEnded counts an end of url's subscriptions at now, once per wait: the first
+// subscription ended once the wait has passed restarts the wait, doubled (leftRotationWait). Another
+// one ended in the same cycle, or one a deferral held past it (EndSubscriptionsOutOfRotation), counts
+// nothing more.
+func (se *subscriptionEndpoints) leftRotationEnded(url string, now time.Time, grace time.Duration) {
+	se.leftRotationLock.Lock()
+	defer se.leftRotationLock.Unlock()
+	clock, seen := se.leftRotation[url]
+	if !seen || clock.since.IsZero() || now.Sub(clock.since) < leftRotationWait(grace, clock.ends) {
+		return
+	}
+	clock.since = now
+	clock.ends++
+	se.leftRotation[url] = clock
+}
+
+// leftRotationURLs returns where each url of urls (each one a live subscription with clients is open
+// on) stands: due once it has been out of rotation with another url to take its subscriptions
+// (leftRotationForAnother) for its wait (leftRotationWait: the grace, doubled per earlier end),
+// counted from the probe cycle that first saw it so or last ended its subscriptions
+// (leftRotationEnded). Being due counts nothing: the wait restarts only when a subscription is ended.
 //
 // The clock pauses, keeping its count of ends, while the url has no live subscription with clients
 // or no other url can take one, and runs again from the cycle that sees it so once more. It is
@@ -170,7 +217,7 @@ type leftRotationState struct {
 // goes out, the wait is the grace again.
 //
 // Called off the manager's lock: leftRotationForAnother reads refusing, which takes it.
-func (se *subscriptionEndpoints) urlsLeftRotation(urls map[string]struct{}, now time.Time, grace time.Duration) map[string]struct{} {
+func (se *subscriptionEndpoints) leftRotationURLs(urls map[string]struct{}, now time.Time, grace time.Duration) map[string]leftRotationStanding {
 	se.leftRotationLock.Lock()
 	tracked := make([]string, 0, len(se.leftRotation))
 	for url := range se.leftRotation {
@@ -192,7 +239,7 @@ func (se *subscriptionEndpoints) urlsLeftRotation(urls map[string]struct{}, now 
 
 	se.leftRotationLock.Lock()
 	defer se.leftRotationLock.Unlock()
-	ended := make(map[string]struct{})
+	standings := make(map[string]leftRotationStanding)
 	for url, state := range states {
 		clock, seen := se.leftRotation[url]
 		_, live := urls[url]
@@ -210,38 +257,36 @@ func (se *subscriptionEndpoints) urlsLeftRotation(urls map[string]struct{}, now 
 		if clock.since.IsZero() {
 			clock.since = now
 		}
-		if now.Sub(clock.since) >= leftRotationWait(grace, clock.ends) {
-			ended[url] = struct{}{}
-			clock.since = now
-			clock.ends++
-		}
 		if se.leftRotation == nil {
 			se.leftRotation = make(map[string]leftRotationClock)
 		}
 		se.leftRotation[url] = clock
+		standings[url] = leftRotationStanding{eligible: true, due: now.Sub(clock.since) >= leftRotationWait(grace, clock.ends)}
 	}
-	return ended
+	return standings
 }
 
 // EndSubscriptionsOutOfRotation ends every live subscription with clients whose url left rotation
-// and stayed out for its wait while another url could take it (urlsLeftRotation), and returns how
+// and stayed out for its wait while another url could take it (leftRotationURLs), and returns how
 // many it ended. The probe cycle calls it once per cycle, with the head-stall grace.
 //
-// Each client's connection is marked with chainlib.ErrSubscriptionUpstreamLeftRotation, so the
-// ingress closes it with 1013 and the client subscribes again, and the node is told to drop the
-// subscription, as when the last client leaves. A write subscription is ended as when its upstream
-// drops: its clients get the final frame naming its outcome unknown, and nothing is sent again
-// (endWriteSubscription). The writes are ended first, so a connection that also holds a read
-// subscription on the url has the write's frame queued before the read's end closes it.
+// A write subscription is ended as when its upstream drops: its clients get the final frame naming
+// its outcome unknown, the socket stays open, and nothing is sent again (endWriteSubscription). A
+// read subscription's clients have their connection marked with
+// chainlib.ErrSubscriptionUpstreamLeftRotation, so the ingress closes it with 1013 and the client
+// subscribes again, and the node is told to drop the subscription, as when the last client leaves.
+//
+// That close takes every subscription of the connection with it, so a read whose client connections
+// carry a live write subscription, on any url, one this cycle ended included, is deferred
+// (holdsALiveWrite): left as it is, and ended at the first later cycle at which they carry none,
+// whatever the url's wait says by then (leftRotationOwed). A deferral counts nothing and leaves the
+// url's wait as it was (leftRotationEnded counts the end that follows it).
 func (dwsm *DirectWSSubscriptionManager) EndSubscriptionsOutOfRotation(now time.Time, grace time.Duration) int {
-	type liveSubscription struct {
-		hashedParams string
-		sub          *directActiveSubscription
-		url          string
-		isWrite      bool
-	}
 	urls := make(map[string]struct{})
-	var live []liveSubscription
+	var live []leftRotationSubscription
+	// Every connection a live write subscription is on as the cycle starts, on any url: the ones
+	// this cycle ends are among them, and their reads wait for a later cycle.
+	writeConnections := make(map[string]struct{})
 	dwsm.lock.RLock()
 	for hashedParams, sub := range dwsm.activeSubscriptions {
 		url := upstreamURLOf(sub)
@@ -249,51 +294,129 @@ func (dwsm *DirectWSSubscriptionManager) EndSubscriptionsOutOfRotation(now time.
 			continue
 		}
 		urls[url] = struct{}{}
-		live = append(live, liveSubscription{hashedParams: hashedParams, sub: sub, url: url, isWrite: sub.isWrite})
+		live = append(live, leftRotationSubscription{hashedParams: hashedParams, sub: sub, url: url, isWrite: sub.isWrite})
+		if sub.isWrite {
+			for clientKey := range sub.connectedClients {
+				writeConnections[clientKey] = struct{}{}
+			}
+		}
 	}
 	dwsm.lock.RUnlock()
 
-	ended := dwsm.urlsLeftRotation(urls, now, grace)
-	// Writes first (MAG-5868): their final frame is queued before a read on the same connection
-	// closes it.
-	slices.SortStableFunc(live, func(a, b liveSubscription) int {
-		switch {
-		case a.isWrite == b.isWrite:
-			return 0
-		case a.isWrite:
-			return -1
-		default:
-			return 1
-		}
-	})
+	standings := dwsm.leftRotationURLs(urls, now, grace)
+	owed := dwsm.takeLeftRotationOwed()
+	stillOwed := make(map[*directActiveSubscription]struct{})
 	count := 0
+	// Writes first: each one ends with its frame, on a socket nothing closes.
 	for _, entry := range live {
-		if _, end := ended[entry.url]; !end {
+		if entry.isWrite && standings[entry.url].due && dwsm.endLeftRotation(entry, now, grace) {
+			count++
+		}
+	}
+	for _, entry := range live {
+		if entry.isWrite {
 			continue
 		}
-		dwsm.lock.RLock()
-		clients := len(entry.sub.connectedClients)
-		dwsm.lock.RUnlock()
-		var endedNow bool
-		if entry.isWrite {
-			endedNow = dwsm.endWriteSubscription(entry.hashedParams, entry.sub, chainlib.ErrSubscriptionUpstreamLeftRotation, subscriptionEndLeftRotation)
-		} else {
-			endedNow = dwsm.endSubscription(entry.hashedParams, entry.sub, chainlib.ErrSubscriptionUpstreamLeftRotation)
+		standing := standings[entry.url]
+		_, deferred := owed[entry.sub]
+		if !standing.due && !(deferred && standing.eligible) {
+			// Not due, and not deferred from an earlier cycle; or its url is back in rotation, or
+			// has no url left to send its clients to, and a deferral is forgotten with it.
+			continue
 		}
-		if !endedNow {
-			continue // torn down meanwhile by another path, which told its clients its own reason
+		if dwsm.holdsALiveWrite(entry.sub, writeConnections) {
+			if !deferred {
+				utils.FormatDebug("DirectWS: left a subscription whose url left rotation, its client connection holds a live write",
+					utils.LogAttr("chainID", dwsm.chainID),
+					utils.LogAttr("hashedParams", utils.ToHexString(entry.hashedParams)),
+					utils.LogAttr("endpoint", dwsm.endpointNames.logName(entry.url)),
+				)
+			}
+			stillOwed[entry.sub] = struct{}{}
+			continue
 		}
-		utils.FormatInfo("DirectWS: ended a subscription whose url left rotation, for its clients to subscribe again",
-			utils.LogAttr("chainID", dwsm.chainID),
-			utils.LogAttr("hashedParams", utils.ToHexString(entry.hashedParams)),
-			utils.LogAttr("endpoint", dwsm.endpointNames.logName(entry.url)),
-			utils.LogAttr("connectedClients", clients),
-			utils.LogAttr("write", entry.isWrite),
-			utils.LogAttr("grace", grace.String()),
-		)
-		count++
+		if dwsm.endLeftRotation(entry, now, grace) {
+			count++
+		}
 	}
+	dwsm.setLeftRotationOwed(stillOwed)
 	return count
+}
+
+// leftRotationSubscription is one live subscription with clients EndSubscriptionsOutOfRotation reads.
+type leftRotationSubscription struct {
+	hashedParams string
+	sub          *directActiveSubscription
+	url          string
+	isWrite      bool
+}
+
+// holdsALiveWrite reports whether a client connection of sub carries a write subscription: one live
+// now, or one in writeConnections, the connections a write was live on as the cycle started.
+func (dwsm *DirectWSSubscriptionManager) holdsALiveWrite(sub *directActiveSubscription, writeConnections map[string]struct{}) bool {
+	dwsm.lock.RLock()
+	defer dwsm.lock.RUnlock()
+	for clientKey := range sub.connectedClients {
+		if _, write := writeConnections[clientKey]; write {
+			return true
+		}
+	}
+	for _, other := range dwsm.activeSubscriptions {
+		if !other.isWrite {
+			continue
+		}
+		for clientKey := range sub.connectedClients {
+			if _, on := other.connectedClients[clientKey]; on {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// takeLeftRotationOwed returns the reads deferred at the last cycle, and forgets them: the cycle
+// gives back the ones still deferred (setLeftRotationOwed).
+func (dwsm *DirectWSSubscriptionManager) takeLeftRotationOwed() map[*directActiveSubscription]struct{} {
+	dwsm.leftRotationOwedLock.Lock()
+	defer dwsm.leftRotationOwedLock.Unlock()
+	owed := dwsm.leftRotationOwed
+	dwsm.leftRotationOwed = nil
+	return owed
+}
+
+// setLeftRotationOwed records the reads this cycle deferred.
+func (dwsm *DirectWSSubscriptionManager) setLeftRotationOwed(owed map[*directActiveSubscription]struct{}) {
+	dwsm.leftRotationOwedLock.Lock()
+	defer dwsm.leftRotationOwedLock.Unlock()
+	dwsm.leftRotationOwed = owed
+}
+
+// endLeftRotation ends one subscription whose url left rotation, writes it, and counts the end
+// against its url's wait (leftRotationEnded). It reports whether it ended it: false when another path
+// had torn it down meanwhile, and told its clients its own reason.
+func (dwsm *DirectWSSubscriptionManager) endLeftRotation(entry leftRotationSubscription, now time.Time, grace time.Duration) bool {
+	dwsm.lock.RLock()
+	clients := len(entry.sub.connectedClients)
+	dwsm.lock.RUnlock()
+	var endedNow bool
+	if entry.isWrite {
+		endedNow = dwsm.endWriteSubscription(entry.hashedParams, entry.sub, chainlib.ErrSubscriptionUpstreamLeftRotation, subscriptionEndLeftRotation)
+	} else {
+		endedNow = dwsm.endSubscription(entry.hashedParams, entry.sub, chainlib.ErrSubscriptionUpstreamLeftRotation)
+	}
+	if !endedNow {
+		return false
+	}
+	dwsm.leftRotationEnded(entry.url, now, grace)
+	utils.FormatInfo("DirectWS: ended a subscription whose url left rotation, for its clients to subscribe again",
+		utils.LogAttr("chainID", dwsm.chainID),
+		utils.LogAttr("hashedParams", utils.ToHexString(entry.hashedParams)),
+		utils.LogAttr("endpoint", dwsm.endpointNames.logName(entry.url)),
+		utils.LogAttr("connectedClients", clients),
+		utils.LogAttr("write", entry.isWrite),
+		utils.LogAttr("grace", grace.String()),
+	)
+	return true
 }
 
 // EndSubscriptionsOutOfRotation is the gRPC manager's: every live stream with clients whose url left
