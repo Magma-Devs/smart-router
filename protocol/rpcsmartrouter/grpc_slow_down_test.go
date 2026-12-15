@@ -187,10 +187,12 @@ func TestGRPCListener_SlowDownReadIsAnsweredByTheNextProviderAndHeldOff(t *testi
 }
 
 // A write asked to slow down by every provider is sent once to each, and the client is told it may
-// have run: each server took the stream it reset or closed.
+// have run: each server took the stream it reset or closed. The request to slow down is still a rate
+// limit: each provider is held off, as after a read.
 func TestGRPCListener_SlowDownWriteMayHaveRun(t *testing.T) {
 	for _, tc := range slowDownForms {
 		t.Run(tc.name, func(t *testing.T) {
+			registry := withFreshRelayHoldoff(t)
 			addrA, nodeA := startSlowDownNode(t, tc.goAway)
 			addrB, nodeB := startSlowDownNode(t, tc.goAway)
 			client := startGRPCRouterOverNodes(t, replyLostAPI(common.CONSISTENCY_SELECT_ALL_PROVIDERS), grpcReplyLostNode{"node-a", addrA}, grpcReplyLostNode{"node-b", addrB})
@@ -201,6 +203,10 @@ func TestGRPCListener_SlowDownWriteMayHaveRun(t *testing.T) {
 			time.Sleep(200 * time.Millisecond)
 			require.Equal(t, int32(1), nodeA.calls.Load(), "one copy to each provider")
 			require.Equal(t, int32(1), nodeB.calls.Load(), "one copy to each provider")
+			for name, addr := range map[string]string{"node-a": addrA, "node-b": addrB} {
+				require.True(t, registry.HeldOff(holdoff.ProviderKey("GRPCTEST", spectypes.APIInterfaceGrpc, name), "grpc://"+addr),
+					"%s asked the router to slow down: held off, though the write may have run", name)
+			}
 		})
 	}
 }
