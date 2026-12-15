@@ -26,6 +26,16 @@ type CrossValidationParams struct {
 	// of the request, and the capacity guard counts the providers of these groups alone. There is
 	// no policy field for it; it is header-only.
 	Groups []string
+	// FromCallerHeaders reports that the caller's cross-validation headers shaped this request: its
+	// max-participants and agreement-threshold, its groups, or both. False for a request the operator's
+	// policy alone cross-validates.
+	FromCallerHeaders bool
+	// WithoutCallerHeaders is, for a request FromCallerHeaders, the shape the operator's policy gives it
+	// without those headers. It is nil when no enabled policy applies, so that without them the request
+	// would not be cross-validated at all. The capacity guard reads it to tell a request its caller's
+	// headers make impossible, which it refuses as the caller's to fix, from one the providers in
+	// rotation cannot staff even for the operator's own policy (MAG-6223).
+	WithoutCallerHeaders *CrossValidationParams
 }
 
 // DefaultCrossValidationParams are used when cross-validation is not enabled (Selection != CrossValidation)
