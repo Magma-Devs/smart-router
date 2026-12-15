@@ -200,6 +200,8 @@ func TestGRPCListener_SlowDownReadOfEveryProviderIsNoProviderAnswer(t *testing.T
 
 			_, trailer, err := callRouter(t, client, "")
 			requireGRPCRouterReply(t, err, trailer, codes.Unavailable, chainlib.RouterReplyNoProviderAnswer)
+			require.Equal(t, "the router could not complete the request", status.Convert(err).Message(),
+				"the router's general sentence: 2025 is not a code that means no upstream answered")
 			require.Positive(t, nodeA.calls.Load(), "each provider was asked")
 			require.Positive(t, nodeB.calls.Load(), "each provider was asked")
 			for name, addr := range map[string]string{"node-a": addrA, "node-b": addrB} {
