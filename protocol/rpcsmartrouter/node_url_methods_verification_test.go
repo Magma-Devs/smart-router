@@ -553,7 +553,7 @@ func TestNodeUrlMethodsListReverifyLeavesAHeldUrlDisabled(t *testing.T) {
 		map[uint64]*routersession.ConsumerSessionsWithProvider{0: heldSession, 1: passingSession},
 		[]reverifyProbe{heldProbe, passingProbe})
 	require.False(t, heldEndpoint.IsUsable(), "a check that decided nothing resurrects nothing")
-	require.Equal(t, uint64(routersession.MaxConsecutiveConnectionAttempts), heldEndpoint.ConnectionRefusals)
+	require.Equal(t, routersession.MaxConsecutiveConnectionAttempts, heldEndpoint.ConnectionRefusals)
 	require.True(t, passingEndpoint.IsUsable(), "the url that passed is reset")
 }
 
