@@ -151,7 +151,7 @@ func TestUsableURLBefore(t *testing.T) {
 					registry.RecordRateLimit(manager.url(name), manager.url(name), time.Minute)
 				}
 
-				assert.Equal(t, scenario.want, cascade.usableURLBefore(manager.url(scenario.url)))
+				assert.Equal(t, scenario.want, cascade.usableURLBefore(manager.url(scenario.url), ""))
 			})
 		}
 	}
@@ -207,7 +207,7 @@ func TestTakesAReplacement(t *testing.T) {
 			for _, name := range scenario.failedReplacement {
 				se.replacementFailed(context.Background(), "ws://"+name, errors.New("connection refused"))
 			}
-			assert.Equal(t, scenario.want, se.takesAReplacement("ws://"+scenario.url))
+			assert.Equal(t, scenario.want, se.takesAReplacement("ws://"+scenario.url, ""))
 		})
 	}
 }

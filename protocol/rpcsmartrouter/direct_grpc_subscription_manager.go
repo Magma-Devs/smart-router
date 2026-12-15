@@ -81,6 +81,9 @@ type grpcActiveSubscription struct {
 	// Request info for restoration
 	methodPath    string
 	requestParams []byte
+	// apiName is the streaming method's name as the spec names it, which a node url's methods list
+	// is matched against (MAG-5678). Every live stream for one params key shares it.
+	apiName string
 
 	// Lifecycle management
 	ctx          context.Context
@@ -662,7 +665,7 @@ func (dgm *DirectGRPCSubscriptionManager) joinAtOnce(ctx context.Context, hashed
 		utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
 		utils.LogAttr("endpoint", dgm.endpointNames.logName(joinedSub.endpointURL)),
 	)
-	if !isWrite && dgm.usableURLBefore(joinedSub.endpointURL) {
+	if !isWrite && dgm.usableURLBefore(joinedSub.endpointURL, apiName) {
 		dgm.replaceInBackground(hashedParams, methodPath, apiName, requestData)
 	}
 	return ack, replies, true
@@ -690,7 +693,9 @@ func (dgm *DirectGRPCSubscriptionManager) replaceInBackground(hashedParams, meth
 	if dgm.config.ShouldRejectOnTotalLimit() || !dgm.claimReplacement(hashedParams) {
 		return
 	}
-	goesOn := func(url string) bool { return dgm.takesAReplacement(url) && !dgm.liveStreamIsOn(hashedParams, url) }
+	goesOn := func(url string) bool {
+		return dgm.takesAReplacement(url, apiName) && !dgm.liveStreamIsOn(hashedParams, url)
+	}
 	go func() {
 		opened := false
 		missed := &missedWalk{}
@@ -730,7 +735,7 @@ func (dgm *DirectGRPCSubscriptionManager) replaceInBackground(hashedParams, meth
 			return
 		}
 
-		activeSub := dgm.newActiveSubscription(endpoint, methodPath, requestData, open, dgm.idMapper.GenerateRouterID(""))
+		activeSub := dgm.newActiveSubscription(endpoint, methodPath, apiName, requestData, open, dgm.idMapper.GenerateRouterID(""))
 		dgm.lock.Lock()
 		if dgm.ctx.Err() != nil {
 			dgm.lock.Unlock()
@@ -1082,7 +1087,7 @@ func (dgm *DirectGRPCSubscriptionManager) createNewSubscription(
 	}
 
 	// Generate IDs
-	activeSub := dgm.newActiveSubscription(endpoint, methodPath, requestData, opened, dgm.idMapper.GenerateRouterID(clientKey))
+	activeSub := dgm.newActiveSubscription(endpoint, methodPath, apiName, requestData, opened, dgm.idMapper.GenerateRouterID(clientKey))
 	clientRouterID := dgm.idMapper.GenerateRouterID(clientKey)
 	dgm.idMapper.RegisterMapping(clientRouterID, activeSub.routerSubscriptionID)
 
@@ -1222,7 +1227,7 @@ func (dgm *DirectGRPCSubscriptionManager) openStreamOn(
 // newActiveSubscription is the record of a stream an attempt just opened (opened) on endpoint,
 // with no client attached yet. The caller attaches the client that opened it, if any, and
 // registers it (registerSubscriptionLocked).
-func (dgm *DirectGRPCSubscriptionManager) newActiveSubscription(endpoint *common.NodeUrl, methodPath string, requestData []byte, opened grpcStreamOpen, routerSubID string) *grpcActiveSubscription {
+func (dgm *DirectGRPCSubscriptionManager) newActiveSubscription(endpoint *common.NodeUrl, methodPath, apiName string, requestData []byte, opened grpcStreamOpen, routerSubID string) *grpcActiveSubscription {
 	return &grpcActiveSubscription{
 		upstreamPool:         opened.pool,
 		upstreamConnection:   opened.conn,
@@ -1236,6 +1241,7 @@ func (dgm *DirectGRPCSubscriptionManager) newActiveSubscription(endpoint *common
 		connectedClients: map[string]*common.SafeChannelSender[*pairingtypes.RelayReply]{},
 		methodPath:       methodPath,
 		requestParams:    requestData,
+		apiName:          apiName,
 		ctx:              opened.ctx,
 		cancel:           opened.cancel,
 		closeSubChan:     make(chan struct{}),
@@ -1775,7 +1781,13 @@ func (dgm *DirectGRPCSubscriptionManager) registerSubscriptionLocked(hashedParam
 // Caller holds dgm.lock.
 func (dgm *DirectGRPCSubscriptionManager) joinableNowLocked(hashedParams string) *grpcActiveSubscription {
 	joinable := dgm.joinableSubscriptions[hashedParams]
-	activeSub, found := joinableNow(&dgm.subscriptionEndpoints, joinable, dgm.liveSubscriptions[hashedParams], grpcEndpointURLOf)
+	live := dgm.liveSubscriptions[hashedParams]
+	// The params key is read off the method path, so every live stream for it has one api.
+	apiName := ""
+	if len(live) > 0 {
+		apiName = live[0].apiName
+	}
+	activeSub, found := joinableNow(&dgm.subscriptionEndpoints, apiName, joinable, live, grpcEndpointURLOf)
 	if joinable != nil && (!found || activeSub != joinable) {
 		dgm.displaceSubscriptionLocked(joinable)
 	}

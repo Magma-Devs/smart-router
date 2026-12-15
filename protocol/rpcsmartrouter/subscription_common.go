@@ -349,14 +349,22 @@ func (se *subscriptionEndpoints) rankURLs(byURL map[string]*common.NodeUrl) map[
 // subscription on it, and the session manager, which holds no endpoint for it any more, ranks it
 // in rotation.
 //
+// Nor is a url usable that may not take a subscription to method, the subscribe api's name
+// (forMethod, MAG-5678): selection never places one there, so a url restricted to other methods
+// displaces no live subscription and holds back no replacement on the url selection does place it
+// on. The empty method reads every url.
+//
 // With no ranking wired, nothing is ever displaced.
-func (se *subscriptionEndpoints) usableURLBefore(url string) bool {
+func (se *subscriptionEndpoints) usableURLBefore(url, method string) bool {
 	lendRank := se.lendRank.Load()
 	if lendRank == nil || *lendRank == nil {
 		return false
 	}
 	order := se.selectionOrder(url)
 	snapshot := se.endpointsSnapshot()
+	if method != "" {
+		snapshot = snapshot.forMethod(method, se.endpointNames.name, se.rankURLs(snapshot.byURL))
+	}
 	registry := se.holdoffs()
 	for tier, endpoints := range [][]*common.NodeUrl{snapshot.primary, snapshot.backup} {
 		if order[0] == 0 && tier >= order[1] {
@@ -378,9 +386,9 @@ func (se *subscriptionEndpoints) usableURLBefore(url string) bool {
 // client arriving now would be placed on (no usable url before it), not held off, not held off for
 // replacements after one failed there (replacementHoldoff), and not refusing subscriptions. Never a
 // url out of rotation: a live subscription already serves as the last chance there, and a second
-// one would only add a node's worth of load.
-func (se *subscriptionEndpoints) takesAReplacement(url string) bool {
-	if se.rankOf(url) != inRotationRank || se.usableURLBefore(url) || se.holdoffs().HeldOff(url, url) ||
+// one would only add a node's worth of load. method is the subscribe api's name (usableURLBefore).
+func (se *subscriptionEndpoints) takesAReplacement(url, method string) bool {
+	if se.rankOf(url) != inRotationRank || se.usableURLBefore(url, method) || se.holdoffs().HeldOff(url, url) ||
 		se.replacementHoldoffs().HeldOff(url, url) {
 		return false
 	}
@@ -416,24 +424,25 @@ func (se *subscriptionEndpoints) replacementFailed(ctx context.Context, url stri
 	)
 }
 
-// takesNewClients reports whether a live subscription on url takes a client arriving now: no
-// usable url comes before url in selection's walk (usableURLBefore).
-func (se *subscriptionEndpoints) takesNewClients(url string) bool {
-	return !se.usableURLBefore(url)
+// takesNewClients reports whether a live subscription to method on url takes a client arriving
+// now: no usable url comes before url in selection's walk (usableURLBefore).
+func (se *subscriptionEndpoints) takesNewClients(url, method string) bool {
+	return !se.usableURLBefore(url, method)
 }
 
 // joinableNow returns the live subscription a client arriving now joins, found false when none
 // takes new clients (joinAtOnce then serves the client): among the live subscriptions for its
 // params that take new clients, the one whose url selection's walk reaches first. joinable, the
 // one the manager offers by default, is listed first, so it wins a tie: the walk does not tell
-// apart two urls at the same place in it, and the joinable one is the newest.
-func joinableNow[S comparable](se *subscriptionEndpoints, joinable S, live []S, urlOf func(S) string) (S, bool) {
+// apart two urls at the same place in it, and the joinable one is the newest. method is the
+// params' subscribe api, which every live subscription for them shares (usableURLBefore).
+func joinableNow[S comparable](se *subscriptionEndpoints, method string, joinable S, live []S, urlOf func(S) string) (S, bool) {
 	var none S
 	candidates := live
 	if joinable != none {
 		candidates = append([]S{joinable}, live...)
 	}
-	return bestBySelectionOrder(se, candidates, urlOf, se.takesNewClients)
+	return bestBySelectionOrder(se, candidates, urlOf, func(url string) bool { return se.takesNewClients(url, method) })
 }
 
 // rankOf is the router's rank for url, in rotation when no ranking is wired.

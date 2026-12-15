@@ -32,7 +32,7 @@ type subscriptionCascade struct {
 	setURLLendRank func(lendRank func(url string) int)
 	// usableURLBefore is the question a join asks of the same ranking selection reads, so both
 	// are exercised against each manager as constructed.
-	usableURLBefore func(url string) bool
+	usableURLBefore func(url, method string) bool
 	// endpoints is the manager's own tiers and ranking, for the helpers that read them directly.
 	endpoints *subscriptionEndpoints
 	// selectUntriedEndpoint is the selection a failed subscribe's next attempt makes.

@@ -268,6 +268,51 @@ func TestWSJoin_AReplacementNeverOpensOnAUrlWhoseMethodsListLeavesTheSubscribeOu
 	require.Equal(t, 1, subscribeCalls(open), "the replacement opens on the url with no list")
 }
 
+// A url whose methods list leaves the subscribe api out is no url selection places the
+// subscription on, so it holds no replacement back. The primaries are the url that holds the
+// subscription, then out of rotation, and a url restricted to eth_call; the backup's url has no
+// list. A client arriving joins the live subscription at once, and the replacement opens on the
+// backup, where selection places a new subscription. A further client joins it.
+func TestWSJoin_AUrlWhoseMethodsListLeavesTheSubscribeOutHoldsNoReplacementBack(t *testing.T) {
+	first, restricted, backup := newMethodsListWSNode(t, "a"), newMethodsListWSNode(t, "b"), newMethodsListWSNode(t, "c")
+	h := newMethodsListWSHarness(t, []*mockSubscriptionServer{first, restricted}, []*mockSubscriptionServer{backup},
+		map[*mockSubscriptionServer][]string{restricted: {"eth_call"}})
+
+	client := h.subscribe("ws-first")
+	t.Cleanup(client.disconnect)
+	require.Equal(t, first.URL(), h.urlOfSubscriptionFor(client.clientKey))
+
+	h.takeOutOfRotation(first)
+	joiner := h.subscribe("ws-joiner")
+	t.Cleanup(joiner.disconnect)
+	require.Equal(t, first.URL(), h.urlOfSubscriptionFor(joiner.clientKey), "the arriving client joins the live subscription at once")
+
+	h.awaitReplacementOn(backup)
+	third := h.subscribe("ws-third")
+	t.Cleanup(third.disconnect)
+	require.Equal(t, backup.URL(), h.urlOfSubscriptionFor(third.clientKey), "a further client joins the replacement")
+	require.Zero(t, subscribeCalls(restricted))
+}
+
+// While the only url that may take the subscription holds it, out of rotation, a url restricted to
+// other methods in rotation displaces nothing: a client arriving joins the subscription as the one
+// it would be placed on, and no replacement is tried.
+func TestWSJoin_AUrlWhoseMethodsListLeavesTheSubscribeOutDisplacesNoSubscription(t *testing.T) {
+	first, restricted := newMethodsListWSNode(t, "a"), newMethodsListWSNode(t, "b")
+	h := newMethodsListWSHarness(t, []*mockSubscriptionServer{first, restricted}, nil,
+		map[*mockSubscriptionServer][]string{restricted: {"eth_call"}})
+
+	client := h.subscribe("ws-first")
+	t.Cleanup(client.disconnect)
+	h.takeOutOfRotation(first)
+
+	joiner := h.subscribe("ws-joiner")
+	t.Cleanup(joiner.disconnect)
+	require.Equal(t, first.URL(), h.urlOfSubscriptionFor(joiner.clientKey))
+	require.Equal(t, 1, h.joinableSubscriptionCount(), "the subscription is still the one a client arriving joins")
+	require.Zero(t, subscribeCalls(restricted))
+}
+
 // newMethodsListGRPCManager is a gRPC manager over primary and backup, with the streaming method's
 // descriptor in each endpoint's cache, so no subscribe asks reflection.
 func newMethodsListGRPCManager(t *testing.T, primary, backup []*common.NodeUrl) (*DirectGRPCSubscriptionManager, *atomic.Pointer[map[string]int]) {
@@ -311,4 +356,22 @@ func TestGRPCJoin_AReplacementNeverOpensOnAUrlWhoseMethodsListLeavesTheStreamOut
 
 	awaitGRPCReplacementOn(t, manager, tier[2].Url)
 	require.Zero(t, restricted.totalOpened(), "the restricted url never opens the stream, a replacement's included")
+}
+
+// The gRPC half of TestWSJoin_AUrlWhoseMethodsListLeavesTheSubscribeOutHoldsNoReplacementBack.
+func TestGRPCJoin_AUrlWhoseMethodsListLeavesTheStreamOutHoldsNoReplacementBack(t *testing.T) {
+	first, restricted, backup := startRestoreUpstream(t), startRestoreUpstream(t), startRestoreUpstream(t)
+	primary := []*common.NodeUrl{methodsListGRPCURL(first), methodsListGRPCURL(restricted, "cosmos.bank.v1beta1.Query/AllBalances")}
+	backups := []*common.NodeUrl{methodsListGRPCURL(backup)}
+	manager, ranks := newMethodsListGRPCManager(t, primary, backups)
+
+	subscribeHostFrom(t, manager, "feed", "stream-1")
+	require.Eventually(t, func() bool { return first.totalOpened() == 1 }, 5*time.Second, 10*time.Millisecond)
+
+	ranks.Store(&map[string]int{primary[0].Url: 2})
+	subscribeHostFrom(t, manager, "feed", "stream-2")
+	require.Equal(t, primary[0].Url, grpcEndpointOfClient(manager, manager.ClientKey("dapp", "1.1.1.1", "stream-2")))
+
+	awaitGRPCReplacementOn(t, manager, backups[0].Url)
+	require.Zero(t, restricted.totalOpened())
 }
