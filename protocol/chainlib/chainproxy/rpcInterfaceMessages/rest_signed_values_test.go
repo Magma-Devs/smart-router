@@ -430,7 +430,8 @@ func TestValuesAutomaton_SpansAreTheUnionOfEveryOccurrence(t *testing.T) {
 }
 
 // The cheaper search keeps less: the index of a little text around a write's many short pieces, the
-// automaton of a few values in a long text, the index on a tie, and never an index too long for int32.
+// automaton of a few values in a long text, the index on a tie, and never an index of a text longer
+// than maxTextIndexLength, however many values there are.
 func TestCheaperValuesSearch(t *testing.T) {
 	const pieces = 466034 * 8 // a 4 MiB body of distinct 8-byte pieces
 	require.Equal(t, searchByTextIndex, cheaperValuesSearch(1100, pieces), "an echo after a 1 KiB message")
@@ -439,7 +440,9 @@ func TestCheaperValuesSearch(t *testing.T) {
 	require.Equal(t, int64(automatonNodeBytes*tie), textIndexBytes(13*100-1), "setup: an exact tie")
 	require.Equal(t, searchByTextIndex, cheaperValuesSearch(13*100-1, tie))
 	require.Equal(t, searchByAutomaton, cheaperValuesSearch(13*100-1, tie-1))
-	require.Equal(t, searchByAutomaton, cheaperValuesSearch(maxTextIndexLength+1, 1<<40))
+	require.Equal(t, searchByTextIndex, cheaperValuesSearch(maxTextIndexLength, 1<<30), "a text of the index's length")
+	require.Equal(t, searchByAutomaton, cheaperValuesSearch(maxTextIndexLength+1, 1<<30), "a text one byte longer")
+	require.Equal(t, searchByAutomaton, cheaperValuesSearch(1<<20, 18<<20), "a 1 MiB node reply beside a write's 18 MiB of value forms")
 }
 
 // The text index of two strings one after the other reads exactly the strings their join holds, its
@@ -458,6 +461,22 @@ func TestTextIndex(t *testing.T) {
 		require.LessOrEqual(t, len(index.length), 2*len(text)+1, "states, tc #%d, text %q", tc, text)
 		require.LessOrEqual(t, len(index.edgeByte), 3*len(text), "edges, tc #%d, text %q", tc, text)
 		require.Len(t, index.prefix, len(text))
+		// Each state's sorted edges are its listed ones, ordered by byte.
+		for s := range index.length {
+			var listed []string
+			for e := index.firstEdge[s]; e >= 0; e = index.edgeNext[e] {
+				listed = append(listed, fmt.Sprintf("%02x>%d", index.edgeByte[e], index.edgeTo[e]))
+			}
+			slices.Sort(listed)
+			var sorted []string
+			for i := index.edgeStart[s]; i < index.edgeStart[s+1]; i++ {
+				sorted = append(sorted, fmt.Sprintf("%02x>%d", index.sortedByte[i], index.sortedTo[i]))
+				if i > index.edgeStart[s] {
+					require.Less(t, index.sortedByte[i-1], index.sortedByte[i], "tc #%d, state %d", tc, s)
+				}
+			}
+			require.Equal(t, listed, sorted, "tc #%d, state %d, text %q", tc, s, text)
+		}
 		for i := range text {
 			s, ok := index.read(text[:i+1])
 			require.True(t, ok)

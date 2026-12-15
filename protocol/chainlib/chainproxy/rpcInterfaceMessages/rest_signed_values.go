@@ -29,12 +29,13 @@ import (
 //     (valueSearchParts), all of the text when there is no long stretch. Either they are built into an
 //     automaton that reads those parts once (valuesAutomaton), or those parts into an index that
 //     reads each value until the parts do not hold what it has read (textIndex): whichever keeps
-//     less, automatonNodeBytes for each byte of the values or textIndexBytes for the parts.
+//     less, automatonNodeBytes for each byte of the values or textIndexBytes for the parts, the
+//     index only for parts of at most maxTextIndexLength bytes.
 //
 // So the time is linear in the text and the values, and the memory besides the line written is linear
-// in the smaller of the values and the text the long stretch leaves. A line that holds a write, or a
-// node's echo of it, with some text around it, indexes that text and builds no automaton of the
-// write's values, however many there are.
+// in the values, or in the text the long stretch leaves when that is short. A line that holds a
+// write, or a node's echo of it, with some text around it, indexes that text and builds no automaton
+// of the write's values, however many there are.
 func redactValues(text string, values []string) string {
 	return redactValuesBy(text, values, searchCheapest)
 }
@@ -54,21 +55,30 @@ const (
 const automatonNodeBytes = 1 + 3*4
 
 // textIndexBytes is at most what textIndexSpans keeps to search t bytes of text: the textIndex's states,
-// at most two a byte, of three int32s (length, link, firstEdge) and two more for the search (longest,
-// and passDownLinks' order); its edges, at most three a byte, of a byte and two int32s; and for each
-// byte three int32s (prefix, reach, and passDownLinks' count of the states of each length). The byte
-// more covers the first state.
+// at most two a byte, of three int32s (length, link, firstEdge), one more for the sorted edges
+// (edgeStart), and two more for the search (longest, and passDownLinks' order); its edges, at most
+// three a byte, of a byte and two int32s in the order they were made, a byte and an int32 sorted
+// (sortedByte, sortedTo), and two int32s while they are sorted (each edge's state, and the edges in
+// the order of their bytes); for each state while the edges are sorted, the next free place of its
+// edges, an int32; and for each byte three int32s (prefix, reach, and passDownLinks' count of the
+// states of each length). The byte more covers the first state.
 func textIndexBytes(t int) int64 {
-	const perByte = 2*(3+2)*4 + 3*(1+2*4) + 3*4
+	const perByte = 2*(3+1+2+1)*4 + 3*(1+2*4) + 3*(1+4) + 3*2*4 + 3*4
 	return perByte * int64(t+1)
 }
 
-// maxTextIndexLength is the longest text a textIndex numbers with int32s: three edges a byte.
-const maxTextIndexLength = math.MaxInt32/3 - 1
+// maxTextIndexLength is the longest text redactValuesBy indexes. The index is built a byte at a time,
+// and each step looks up a state's edge by walking that state's list of them, which is as long as the
+// number of different bytes that follow the state's strings in the text, up to 256. On a text of many
+// different bytes, such as a binary or random-looking node reply, that makes each byte of the build
+// cost far more than a byte of the automaton's scan, and more again once the lists outgrow the CPU's
+// caches. Up to this length the build stays within milliseconds; past it, the automaton of the values
+// is built, which takes time linear in the values and the text with no such factor.
+const maxTextIndexLength = 16 << 10
 
 // cheaperValuesSearch is the way to look for shorter values of shortBytes bytes in all in searched
-// bytes of text. Either takes time linear in the text and the values, so the cheaper keeps less: an
-// index of the text, unless that keeps more than the automaton of the values would.
+// bytes of text. The cheaper keeps less: an index of the text, when the text is short enough to index
+// quickly (maxTextIndexLength) and the index keeps no more than the automaton of the values would.
 func cheaperValuesSearch(searched, shortBytes int) valuesSearch {
 	if searched <= maxTextIndexLength && textIndexBytes(searched) <= automatonNodeBytes*int64(shortBytes) {
 		return searchByTextIndex
@@ -249,9 +259,11 @@ func valueSearchParts(n int, long valuesSpan, length int) (parts [2]valuesSpan, 
 // shorter, so the links from the state of the text's first i+1 bytes pass through the state of every
 // string that ends at its byte i, and only those.
 //
-// A text of t bytes has at most 2t states and 3t edges; the index is built in one pass over it. A
-// state's edges are a list, so an index of a short text, such as the little a line holds besides a
-// write, takes little, however many values are read through it.
+// A text of t bytes has at most 2t states and 3t edges; the index is built in one pass over it. While
+// it is built, a state's edges are a list. Once it is built, they are laid out again, each state's one
+// after another and ordered by their byte (sortEdges), so that reading a value takes a binary search
+// a byte, however many different bytes follow a state's strings, and an index of a short text, such
+// as the little a line holds besides a write, takes little, however many values are read through it.
 type textIndex struct {
 	length    []int32 // the length of each state's longest string
 	link      []int32 // each state's link; -1 for the first state, the empty string's
@@ -260,6 +272,11 @@ type textIndex struct {
 	edgeTo    []int32
 	edgeNext  []int32 // the next edge of the same state, -1 for none
 	prefix    []int32 // prefix[i] is the state of the text's first i+1 bytes
+	// The edges once the index is built (sortEdges): state s's are sortedByte and sortedTo from
+	// edgeStart[s] up to edgeStart[s+1], ordered by byte.
+	edgeStart  []int32
+	sortedByte []byte
+	sortedTo   []int32
 }
 
 // newTextIndex is the textIndex of first followed by second.
@@ -281,7 +298,45 @@ func newTextIndex(first, second string) *textIndex {
 			x.prefix = append(x.prefix, whole)
 		}
 	}
+	x.sortEdges()
 	return x
+}
+
+// sortEdges lays the edges out for read: each state's one after another, ordered by their byte. It
+// takes time linear in the states and edges: the edges are put in the order of their bytes first,
+// then each into the next free place of its state's run.
+func (x *textIndex) sortEdges() {
+	states, edges := len(x.length), len(x.edgeByte)
+	source := make([]int32, edges) // the state each edge leaves
+	x.edgeStart = make([]int32, states+1)
+	for s := 0; s < states; s++ {
+		for e := x.firstEdge[s]; e >= 0; e = x.edgeNext[e] {
+			source[e] = int32(s)
+			x.edgeStart[s+1]++
+		}
+	}
+	for s := 0; s < states; s++ {
+		x.edgeStart[s+1] += x.edgeStart[s]
+	}
+	var byByte [257]int32 // byByte[b+1]: the edges by byte b; then those by a byte below b+1
+	for _, b := range x.edgeByte {
+		byByte[int(b)+1]++
+	}
+	for b := 1; b < len(byByte); b++ {
+		byByte[b] += byByte[b-1]
+	}
+	ordered := make([]int32, edges) // the edges in the order of their bytes
+	for e, b := range x.edgeByte {
+		ordered[byByte[b]] = int32(e)
+		byByte[b]++
+	}
+	free := slices.Clone(x.edgeStart[:states])
+	x.sortedByte, x.sortedTo = make([]byte, edges), make([]int32, edges)
+	for _, e := range ordered {
+		s := source[e]
+		x.sortedByte[free[s]], x.sortedTo[free[s]] = x.edgeByte[e], x.edgeTo[e]
+		free[s]++
+	}
 }
 
 // extend adds byte b to the end of the text so far, whose state is whole, and returns the state of
@@ -343,15 +398,24 @@ func (x *textIndex) edge(s int32, b byte) int32 {
 }
 
 // read is the state of value, and false when the text does not hold it: the reading stops at the
-// first byte of value the text does not follow the bytes before it with.
+// first byte of value the text does not follow the bytes before it with. Each byte is found by a
+// binary search of the state's sorted edges (sortEdges).
 func (x *textIndex) read(value string) (int32, bool) {
 	s := int32(0)
 	for i := 0; i < len(value); i++ {
-		e := x.edge(s, value[i])
-		if e < 0 {
+		b := value[i]
+		lo, hi := x.edgeStart[s], x.edgeStart[s+1]
+		for lo < hi {
+			if mid := int32(uint32(lo+hi) >> 1); x.sortedByte[mid] < b {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo == x.edgeStart[s+1] || x.sortedByte[lo] != b {
 			return 0, false
 		}
-		s = x.edgeTo[e]
+		s = x.sortedTo[lo]
 	}
 	return s, true
 }
