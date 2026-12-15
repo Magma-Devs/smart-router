@@ -9,19 +9,27 @@ import (
 	"testing"
 	"time"
 
+	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/holdoff"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
-// MAG-5130: a server asking the router to slow down is a rate limit, as before: the endpoint is
-// held off, not counted as unreachable. grpc-go words it two ways. A stream reset with
-// ENHANCE_YOUR_CALM, and, for a call still in flight when the server sent a GOAWAY with that code
-// and closed the connection, an UNAVAILABLE naming the GOAWAY. The second must not be read as a cut.
+// MAG-5865: a server asking the router to slow down on its HTTP/2 connection is read on gRPC as it
+// is on JSON-RPC and REST (MAG-5487): a rate limit, so the endpoint is held off and not counted as
+// unreachable, that may have reached the node. grpc-go words it two ways, and both come only on a
+// stream the server took: a stream reset with ENHANCE_YOUR_CALM, and, for a call still in flight
+// when the server sent a GOAWAY with that code and closed the connection, an UNAVAILABLE naming the
+// GOAWAY. A stream above the GOAWAY's last stream id, one the server never received, grpc-go closes
+// with its own draining status, names no code, and sends again by itself. So a write cut off either
+// way may have run, and its outcome is unclear.
 
 // slowDownNode is an HTTP/2 node, framed by hand, that reads each call and then asks the router to
 // slow down: with a stream reset, or with a GOAWAY and then a closed connection. Reflection streams
@@ -103,18 +111,23 @@ var slowDownForms = []struct {
 	{"a GOAWAY with ENHANCE_YOUR_CALM, then a close", true},
 }
 
-// The relay reads both forms as the node's rate-limit answer, and a call to the endpoint does not
-// count toward switching it off.
-func TestSendGRPCRelay_SlowDownIsARateLimitNotACut(t *testing.T) {
+// The relay reads both forms as no reply from the node: a rate limit that may have reached it,
+// released as a rate limit, and never a request the router did not send.
+func TestSendGRPCRelay_SlowDownIsARateLimitThatMayHaveReachedTheNode(t *testing.T) {
 	for _, tc := range slowDownForms {
 		t.Run(tc.name, func(t *testing.T) {
 			addr, node := startSlowDownNode(t, tc.goAway)
 			result, err := sendGRPCRelayTo(t, addr, 5*time.Second)
 
-			require.NoError(t, err, "the node's answer, not a connection fault")
-			require.NotNil(t, result)
-			require.True(t, result.IsNodeError)
-			require.True(t, result.IsRateLimited, "healthy but busy: held off, not scored")
+			require.Nil(t, result, "the node sent no status, so there is no node answer to carry")
+			var lost *common.GRPCReplyLostError
+			require.ErrorAs(t, err, &lost, "grpc-go ended the call, not the node")
+			verdict := common.AsRouterError(err)
+			require.Same(t, common.RouterErrorNodeHTTP2RateLimited, verdict, "%v", err)
+			require.True(t, verdict.IsRateLimited(), "healthy but busy: held off, not scored")
+			require.True(t, verdict.MayHaveReachedNode, "the server took the stream")
+			require.True(t, isRateLimitedRelayOutcome(err, &common.RelayResult{}), "released as a rate limit")
+			require.False(t, requestNeverSent(err), "the server received the request")
 			require.Equal(t, int32(1), node.calls.Load())
 		})
 	}
@@ -153,19 +166,73 @@ func TestRelayInnerDirect_SlowDownIsNotCountedAsUnreachable(t *testing.T) {
 	}
 }
 
-// A write asked to slow down by every provider is still sent once to each.
-func TestGRPCListener_SlowDownWriteIsSentOncePerProvider(t *testing.T) {
+// A read whose first provider asks the router to slow down is answered by the next, and the first
+// is held off.
+func TestGRPCListener_SlowDownReadIsAnsweredByTheNextProviderAndHeldOff(t *testing.T) {
 	for _, tc := range slowDownForms {
 		t.Run(tc.name, func(t *testing.T) {
+			registry := withFreshRelayHoldoff(t)
+			slowAddr, slowNode := startSlowDownNode(t, tc.goAway)
+			goodAddr := startStalledReflectionNode(t)
+			client := startGRPCRouterOverNodes(t, replyLostAPI(common.NO_STATE), grpcReplyLostNode{"node-slow", slowAddr}, grpcReplyLostNode{"node-good", goodAddr})
+
+			reply, _, err := callRouter(t, client, "node-slow")
+			require.NoError(t, err)
+			require.Equal(t, int64(1), reply.GetValue(), "the next provider's answer")
+			require.Equal(t, int32(1), slowNode.calls.Load(), "the provider asked first")
+			require.True(t, registry.HeldOff(holdoff.ProviderKey("GRPCTEST", spectypes.APIInterfaceGrpc, "node-slow"), "grpc://"+slowAddr),
+				"the provider that asked to slow down is held off")
+		})
+	}
+}
+
+// A read every provider asks to slow down is answered as one no provider answered, as JSON-RPC and
+// REST answer it (their 502): UNAVAILABLE, NO_PROVIDER_ANSWER, each provider held off. It used to
+// get grpc-go's own RESOURCE_EXHAUSTED or UNAVAILABLE and its text, as if a node had sent it
+// (MAG-5865).
+func TestGRPCListener_SlowDownReadOfEveryProviderIsNoProviderAnswer(t *testing.T) {
+	for _, tc := range slowDownForms {
+		t.Run(tc.name, func(t *testing.T) {
+			registry := withFreshRelayHoldoff(t)
+			addrA, nodeA := startSlowDownNode(t, tc.goAway)
+			addrB, nodeB := startSlowDownNode(t, tc.goAway)
+			client := startGRPCRouterOverNodes(t, replyLostAPI(common.NO_STATE), grpcReplyLostNode{"node-a", addrA}, grpcReplyLostNode{"node-b", addrB})
+
+			_, trailer, err := callRouter(t, client, "")
+			requireGRPCRouterReply(t, err, trailer, codes.Unavailable, chainlib.RouterReplyNoProviderAnswer)
+			require.Equal(t, "the router could not complete the request", status.Convert(err).Message(),
+				"the router's general sentence: 2025 is not a code that means no upstream answered")
+			require.Positive(t, nodeA.calls.Load(), "each provider was asked")
+			require.Positive(t, nodeB.calls.Load(), "each provider was asked")
+			for name, addr := range map[string]string{"node-a": addrA, "node-b": addrB} {
+				require.True(t, registry.HeldOff(holdoff.ProviderKey("GRPCTEST", spectypes.APIInterfaceGrpc, name), "grpc://"+addr),
+					"%s asked the router to slow down: held off", name)
+			}
+		})
+	}
+}
+
+// A write asked to slow down by every provider is sent once to each, and the client is told it may
+// have run: each server took the stream it reset or closed. The request to slow down is still a rate
+// limit: each provider is held off, as after a read.
+func TestGRPCListener_SlowDownWriteMayHaveRun(t *testing.T) {
+	for _, tc := range slowDownForms {
+		t.Run(tc.name, func(t *testing.T) {
+			registry := withFreshRelayHoldoff(t)
 			addrA, nodeA := startSlowDownNode(t, tc.goAway)
 			addrB, nodeB := startSlowDownNode(t, tc.goAway)
 			client := startGRPCRouterOverNodes(t, replyLostAPI(common.CONSISTENCY_SELECT_ALL_PROVIDERS), grpcReplyLostNode{"node-a", addrA}, grpcReplyLostNode{"node-b", addrB})
 
-			_, _, err := callRouter(t, client, "")
-			require.Error(t, err)
+			_, trailer, err := callRouter(t, client, "")
+			requireGRPCRouterReply(t, err, trailer, codes.Unknown, chainlib.RouterReplyOutcomeUnknown)
+			require.Equal(t, errUnclearWriteAnswerLost.Error(), status.Convert(err).Message(), "may have run, not \"not sent\"")
 			time.Sleep(200 * time.Millisecond)
 			require.Equal(t, int32(1), nodeA.calls.Load(), "one copy to each provider")
 			require.Equal(t, int32(1), nodeB.calls.Load(), "one copy to each provider")
+			for name, addr := range map[string]string{"node-a": addrA, "node-b": addrB} {
+				require.True(t, registry.HeldOff(holdoff.ProviderKey("GRPCTEST", spectypes.APIInterfaceGrpc, name), "grpc://"+addr),
+					"%s asked the router to slow down: held off, though the write may have run", name)
+			}
 		})
 	}
 }

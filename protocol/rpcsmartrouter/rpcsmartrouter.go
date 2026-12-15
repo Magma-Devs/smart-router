@@ -3079,7 +3079,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 				}
 				if held {
 					endpoint.AddStateReason(routersession.EndpointDisableVerificationInconclusive, time.Now(), 0)
-					utils.FormatWarning("holding node url out of rotation: a verification check could not run", nil,
+					utils.FormatWarning("holding node url out of rotation: a verification check decided nothing about it", nil,
 						utils.LogAttr("endpoint", metrics.NodeLogName(provider.Name, url.Url)),
 						utils.LogAttr("provider", provider.Name),
 					)
@@ -3105,6 +3105,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 				continue
 			}
 			warnMethodOnlyPaths(provider.Name, endpoints)
+			routersession.LinkProviderSiblings(endpoints)
 
 			// Create provider session with static configuration.
 			// If stake is specified in the static provider config, use it.
