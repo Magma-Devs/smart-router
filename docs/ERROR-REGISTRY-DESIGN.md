@@ -809,7 +809,10 @@ on one, or goes on past one, counts the faults held for its other providers then
 at once (MAG-6332). It is the not-found the relay processor counts, read by the verdict the read's
 policy acts on, on every interface (`relaycore.WithNotFoundAnswerHook`): a reply the processor reads
 as something else, such as a -32009 whose message names a connection fault (alone or as a batch's
-element), settles nothing, and neither does a not-found read after the request ended. A batch is asked of
+element), settles nothing, and neither does a not-found read after the request ended. Nor does a
+not-found to a request that itself carries the words of a row that reads a not-found: a node may quote
+the request in its own error, so the rows can read the request's words in the reply
+(`common.RequestCarriesNotFoundWords`). A batch is asked of
 another provider only when `--disable-batch-request-retry` is false. Counted at once, as before: a
 write, the router's own health check, a gRPC fault (an `INTERNAL` is reconciled per request by
 provider name instead, below), and a fault read from anything else (a page, a text body, a 502 or a

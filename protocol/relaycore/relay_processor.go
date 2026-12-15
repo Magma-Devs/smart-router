@@ -767,9 +767,11 @@ func (rp *RelayProcessor) notFoundAnswerReader() func(RelayError) bool {
 
 // reportNotFoundAnswer calls the request's not-found answer hook (WithNotFoundAnswerHook) when
 // response, whose node error the results manager has just stored, is one notFoundAnswers counts: the
-// hook hears of exactly the not-founds the policy acts on, read by the same verdict. It hears of none
-// once the request is over: rp.ctx is ProcessRelaySend's, cancelled when it returns, and a reply a
-// later NodeResults reads (readExistingResponses) is still stored and counted but settles nothing.
+// hook hears of the not-founds the policy acts on, read by the same verdict. It hears of none once
+// the request is over: rp.ctx is ProcessRelaySend's, cancelled when it returns, and a reply a later
+// NodeResults reads (readExistingResponses) is still stored and counted but settles nothing. Nor of
+// one to a request that itself carries the words of a not-found row (requestCarriesNotFoundWords):
+// it settles no held strike.
 func (rp *RelayProcessor) reportNotFoundAnswer(response *RelayResponse) {
 	hook := notFoundAnswerHookOf(rp.ctx)
 	if hook == nil || rp.ctx.Err() != nil {
@@ -782,12 +784,29 @@ func (rp *RelayProcessor) reportNotFoundAnswer(response *RelayResponse) {
 	_, nodeErrors, _ := rp.GetResultsDetail()
 	for i := len(nodeErrors) - 1; i >= 0; i-- {
 		if nodeErrors[i].Response == response {
-			if isNotFoundAnswer(nodeErrors[i]) {
+			if isNotFoundAnswer(nodeErrors[i]) && !rp.requestCarriesNotFoundWords() {
 				hook()
 			}
 			return
 		}
 	}
+}
+
+// requestCarriesNotFoundWords reports whether the request itself carries the words of a row that reads
+// a not-found on its chain (common.RequestCarriesNotFoundWords). A node may quote a request in its own
+// error, so a not-found read from a reply to such a request may be the request's words and not the
+// node's: it settles none of the read's held strikes (MAG-6332).
+func (rp *RelayProcessor) requestCarriesNotFoundWords() bool {
+	protocolMessage := rp.RelayStateMachine.GetProtocolMessage()
+	if protocolMessage == nil {
+		return false
+	}
+	data := protocolMessage.RelayPrivateData()
+	if data == nil {
+		return false
+	}
+	chainID, _ := rp.chainIdAndApiInterfaceGetter.GetChainIdAndApiInterface()
+	return common.RequestCarriesNotFoundWords(chainID, common.RequestWords(data.Data, data.ApiUrl))
 }
 
 func (rp *RelayProcessor) HasRequiredNodeResults(tries int) (bool, int) {

@@ -149,6 +149,34 @@ func TestNotFoundAnswerAppliesHeldStrikes_SolanaBatch(t *testing.T) {
 	}
 }
 
+// A not-found whose words the request itself carries, as when a node's error quotes the request,
+// settles no held strike: no provider is struck (common.RequestCarriesNotFoundWords).
+func TestNotFoundAnswerAppliesHeldStrikes_NotWhenTheRequestCarriesItsWords(t *testing.T) {
+	const (
+		// A read with a parameter in the words of Solana's -32009, and a refusal that quotes it.
+		solanaGetBlockInNotFoundWords = `{"jsonrpc":"2.0","id":7,"method":"getBlock","params":[397535724,{"encoding":"json","commitment":"was skipped, or missing in long-term storage"}]}`
+		solanaQuotedParameter         = "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32602,\"message\":\"Invalid params: `was skipped, or missing in long-term storage`\"},\"id\":7}"
+		// A read with a parameter in the words of bitcoind's -5 transaction not-found, and a -5 that
+		// quotes it.
+		bitcoindReadInNotFoundWords = `{"jsonrpc":"1.0","id":"rf","method":"getrawtransaction","params":["no such mempool or blockchain transaction"]}`
+		bitcoindQuotedParameter     = `{"result":null,"error":{"code":-5,"message":"'no such mempool or blockchain transaction' is not valid"},"id":"rf"}`
+	)
+	solanaFault := upstreamReply{http.StatusOK, solanaInternalError}
+	solanaQuote := upstreamReply{http.StatusOK, solanaQuotedParameter}
+	bitcoindFault := upstreamReply{http.StatusInternalServerError, bitcoindInternalError}
+	for _, tc := range []struct {
+		chainID, request string
+		order            heldFaultOrder
+	}{
+		{"SOLANA", solanaGetBlockInNotFoundWords, heldFaultOrder{name: "fault, fault, a reply quoting the request", replies: []upstreamReply{solanaFault, solanaFault, solanaQuote}, asked: 3, status: http.StatusOK, code: -32602}},
+		{"BTC", bitcoindReadInNotFoundWords, heldFaultOrder{name: "fault, fault, a -5 quoting the request, inside a 500", replies: []upstreamReply{bitcoindFault, bitcoindFault, {http.StatusInternalServerError, bitcoindQuotedParameter}}, asked: 3, status: http.StatusInternalServerError, code: -5}},
+	} {
+		t.Run(tc.order.name, func(t *testing.T) {
+			runHeldFaultOrder(t, tc.chainID, tc.request, tc.order)
+		})
+	}
+}
+
 // runHeldFaultOrder serves request on chainID's JSON-RPC listener from three providers that answer
 // tc.replies in order, and checks the providers asked, the strikes, and the client's reply.
 func runHeldFaultOrder(t *testing.T, chainID, request string, tc heldFaultOrder) {

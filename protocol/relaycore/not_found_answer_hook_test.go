@@ -20,7 +20,9 @@ import (
 
 // newHookedProcessor builds a processor for one request on specChain's apiInterface, asked of two
 // providers, on the chain chainID names, whose context carries a not-found answer hook that
-// counts its calls. endRequest cancels that context, as ProcessRelaySend does when it returns.
+// counts its calls. The protocol message carries the request's body and url, as the router's
+// (relayprotocol.NewRelayData). endRequest cancels that context, as ProcessRelaySend does when it
+// returns.
 func newHookedProcessor(t *testing.T, specChain, apiInterface, chainID, url, body, method string, selection Selection) (rp *RelayProcessor, calls *atomic.Int32, endRequest func()) {
 	t.Helper()
 	calls = &atomic.Int32{}
@@ -36,7 +38,7 @@ func newHookedProcessor(t *testing.T, specChain, apiInterface, chainID, url, bod
 	require.NoError(t, err)
 	usedProviders := routersession.NewUsedProviders(nil)
 	rp = NewRelayProcessor(ctx, nil, RelayProcessorMetrics, &RelayProcessorMetricsMock{ChainID: chainID, APIInterface: apiInterface},
-		newMockRelayStateMachineWithSelection(chainlib.NewProtocolMessage(chainMsg, nil, nil, "", ""), usedProviders, selection))
+		newMockRelayStateMachineWithSelection(chainlib.NewProtocolMessage(chainMsg, nil, &pairingtypes.RelayPrivateData{Data: []byte(body), ApiUrl: url}, "", ""), usedProviders, selection))
 	require.NoError(t, usedProviders.TryLockSelection(ctx))
 	usedProviders.AddUsed(routersession.ConsumerSessionsMap{"node@a": &routersession.SessionInfo{}, "node@b": &routersession.SessionInfo{}}, nil)
 	return rp, calls, endRequest
@@ -153,4 +155,40 @@ func TestNotFoundAnswerHook_None(t *testing.T) {
 	defer cancel()
 	_ = rp.WaitForResults(ctx)
 	require.Equal(t, 2, rp.GetResultsSummary().NotFoundAnswers)
+}
+
+// The hook does not hear of a not-found to a request that itself carries the words of a row that
+// reads a not-found: a node may quote the request in its own error, so the not-found may be the
+// request's words and not the node's, and it settles no held strike (MAG-6332,
+// common.RequestCarriesNotFoundWords). The same replies to a request without those words are heard.
+func TestNotFoundAnswerHook_NotForARequestThatCarriesNotFoundWords(t *testing.T) {
+	const (
+		getRawTransaction  = `{"jsonrpc":"1.0","id":"rf","method":"getrawtransaction","params":["4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b"]}`
+		solanaLongTerm     = `{"jsonrpc":"2.0","error":{"code":-32009,"message":"Slot 397535724 was skipped, or missing in long-term storage"},"id":"rf"}`
+		bitcoindTxNotFound = `{"result":null,"error":{"code":-5,"message":"No such mempool or blockchain transaction. Use gettransaction for wallet transactions."},"id":"rf"}`
+	)
+	type heard struct {
+		request string
+		calls   int32
+	}
+	for _, tc := range []struct {
+		name, chain, wordsRequest string
+		status                    int
+		reply                     string
+	}{
+		{"Solana's -32009 words", "SOLANA", `{"jsonrpc":"1.0","id":"rf","method":"getrawtransaction","params":["Slot 1 was skipped, or missing in long-term storage"]}`, http.StatusOK, solanaLongTerm},
+		{"bitcoind's -5 not-found words", "BTC", `{"jsonrpc":"1.0","id":"rf","method":"getrawtransaction","params":["No such mempool or blockchain transaction"]}`, http.StatusInternalServerError, bitcoindTxNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, want := range []heard{{getRawTransaction, 2}, {tc.wordsRequest, 0}} {
+				rp, calls, _ := newHookedProcessor(t, "BTC", spectypes.APIInterfaceJsonRPC, tc.chain, "", want.request, http.MethodPost, Stateless)
+				go sendHookedReply(rp, "node@a", time.Millisecond, tc.status, tc.reply, false)
+				go sendHookedReply(rp, "node@b", 2*time.Millisecond, tc.status, tc.reply, false)
+				ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+				_ = rp.WaitForResults(ctx)
+				cancel()
+				require.Equal(t, want.calls, calls.Load(), "the hook hears of the not-founds to %s", want.request)
+			}
+		})
+	}
 }

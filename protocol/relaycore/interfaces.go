@@ -248,7 +248,9 @@ type notFoundAnswerHookKey struct{}
 // R-F, ResultsSummary.NotFoundAnswers): read by the verdict the request's policy acts on, on every
 // interface. The rpcsmartrouter layer settles the faults held for the read's other providers with it
 // (MAG-6332). Once ctx is done the hook is not called: a reply the processor reads after the request
-// ended (a later NodeResults) is counted, but settles nothing.
+// ended (a later NodeResults) is counted, but settles nothing. Nor is it called for a request that
+// itself carries the words of a row that reads a not-found (common.RequestCarriesNotFoundWords): a
+// node may quote the request in its own error, so such a not-found settles nothing.
 func WithNotFoundAnswerHook(ctx context.Context, hook func()) context.Context {
 	return context.WithValue(ctx, notFoundAnswerHookKey{}, hook)
 }
