@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/utils/rand"
 )
 
@@ -133,6 +134,42 @@ func TestBatch_AReadBatchFiledAsAProvidersFaultIsTheNodesReplyWithTheHeader_MAG5
 				"strikes: %d", endpoints[0].ConnectionRefusals)
 			time.Sleep(100 * time.Millisecond)
 			require.Equal(t, tc.strikes, endpoints[0].ConnectionRefusals, "held with an error object, at once without one")
+		})
+	}
+}
+
+// MAG-5248 (956-8): a read batch's reply not of the batch's shape is the provider's fault whatever its
+// elements say (rulebook R-O, common.RelayResult.UnpairedReply), held while it carries the node's own
+// error object. One whose every element is a not-found answers nothing: it settles no held strike, its
+// own included, and does not end the read as a not-found does. With batch retries off (the default)
+// the batch is asked of one provider and the client gets that node's reply; with them on, every
+// provider is asked.
+func TestNotFoundAnswerAppliesHeldStrikes_NotByABatchReplyNotOfTheBatchsShape(t *testing.T) {
+	const (
+		getBlock8     = `{"jsonrpc":"2.0","id":8,"method":"getBlock","params":[397535725,{"encoding":"json","maxSupportedTransactionVersion":0}]}`
+		bitcoindBatch = `[{"jsonrpc":"2.0","id":"a","method":"getrawtransaction","params":["4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b"]},{"jsonrpc":"2.0","id":"b","method":"getblockcount","params":[]}]`
+		// bitcoind's -5 transaction not-found for the batch's first read alone.
+		bitcoindTxNotFoundA = `{"jsonrpc":"2.0","error":{"code":-5,"message":"No such mempool or blockchain transaction. Use gettransaction for wallet transactions."},"id":"a"}`
+	)
+	solanaBatch := "[" + solanaGetBlock + "," + getBlock8 + "]"
+	// Solana's -32009 for the batch's first read alone.
+	notFoundShort := upstreamReply{http.StatusOK, "[" + solanaSlotLongTerm + "]"}
+	fault := upstreamReply{http.StatusOK, `[{"jsonrpc":"2.0","error":{"code":-32603,"message":"node is syncing"},"id":7},{"jsonrpc":"2.0","error":{"code":-32603,"message":"node is syncing"},"id":8}]`}
+	for _, tc := range []struct {
+		chainID, request string
+		batchRetries     bool
+		order            heldFaultOrder
+	}{
+		{"SOLANA", solanaBatch, false, heldFaultOrder{name: "Solana -32009, batch retries off", replies: []upstreamReply{notFoundShort}, asked: 1, status: http.StatusOK, code: -32009}},
+		{"BTC", bitcoindBatch, false, heldFaultOrder{name: "bitcoind -5, batch retries off", replies: []upstreamReply{{http.StatusOK, "[" + bitcoindTxNotFoundA + "]"}}, asked: 1, status: http.StatusOK, code: -5}},
+		{"SOLANA", solanaBatch, true, heldFaultOrder{name: "Solana -32009, batch retries on", replies: []upstreamReply{notFoundShort}, asked: 3, status: http.StatusOK, code: -32009}},
+		{"SOLANA", solanaBatch, true, heldFaultOrder{name: "a fault, then Solana -32009, batch retries on", replies: []upstreamReply{fault, notFoundShort}, asked: 3, status: http.StatusOK, code: -32603}},
+	} {
+		t.Run(tc.order.name, func(t *testing.T) {
+			original := relaycore.DisableBatchRequestRetry
+			relaycore.DisableBatchRequestRetry = !tc.batchRetries
+			t.Cleanup(func() { relaycore.DisableBatchRequestRetry = original })
+			runHeldFaultOrder(t, tc.chainID, tc.request, tc.order)
 		})
 	}
 }

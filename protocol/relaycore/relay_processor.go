@@ -739,7 +739,8 @@ func refusesTheRequest(result common.RelayResult, apiInterface string, restRead 
 // not-found (common.JSONRPCBatchNotFound), so a batch of not-found rows, with batch retries switched
 // on, is asked of one more provider and then answered, as a single read is (rulebook R-F). A batch
 // one element of which was answered or failed otherwise is not a not-found answer and fails over as
-// before. With batch retries off (the default) a batch is asked of one provider either way.
+// before, and so is a reply not of the batch's shape (common.RelayResult.UnpairedReply), whatever
+// its elements say. With batch retries off (the default) a batch is asked of one provider either way.
 func (rp *RelayProcessor) notFoundAnswers() int {
 	isNotFoundAnswer := rp.notFoundAnswerReader()
 	if isNotFoundAnswer == nil {
@@ -769,7 +770,11 @@ func (rp *RelayProcessor) notFoundAnswerReader() func(RelayError) bool {
 	if protocolMessage.IsBatch() {
 		scope, apiInterface := common.ChainScopeOf(chainID), apiInterfaceOf(protocolMessage)
 		return func(nodeError RelayError) bool {
+			// A reply not of the batch's shape is the provider's fault whatever its elements say
+			// (common.RelayResult.UnpairedReply, rulebook R-O; MAG-5248, 956-8): its not-founds answer
+			// nothing, so they neither end the read nor settle a held strike, its own included.
 			return nodeError.Response != nil && nodeError.Response.RelayResult.Reply != nil &&
+				nodeError.Response.RelayResult.UnpairedReply == nil &&
 				common.JSONRPCBatchNotFound(scope, apiInterface, nodeError.Response.RelayResult.StatusCode, nodeError.Response.RelayResult.Reply.Data)
 		}
 	}
