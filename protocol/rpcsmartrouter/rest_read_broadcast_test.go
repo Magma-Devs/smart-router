@@ -20,7 +20,8 @@ import (
 // results manager put the read's status rule on the broadcast while its sender did not.
 func TestRESTRead_ABroadcastIsNoRead_SenderAndResultsManagerAgree_MAG5254(t *testing.T) {
 	rand.InitRandomSeed()
-	const refusal = `{"message":"endpoint not found"}`
+	// A Cosmos row reads this under any status, so the rows and the read's status rule disagree on a 403.
+	const refusal = `{"message":"account sequence mismatch, expected 5, got 4: incorrect account sequence"}`
 	parser := cosmosHubWithoutBroadcastParser(t)
 
 	broadcast, err := parser.ParseMsg("/cosmos/tx/v1beta1/txs", []byte(`{"tx_bytes":"CpIBCo8B","mode":"BROADCAST_MODE_SYNC"}`), http.MethodPost, nil, extensionslib.ExtensionInfo{})
@@ -53,7 +54,7 @@ func TestRESTRead_ABroadcastIsNoRead_SenderAndResultsManagerAgree_MAG5254(t *tes
 
 	result := sendCosmosREST(t, server, 5_254_001, http.MethodPost, "/cosmos/tx/v1beta1/txs", `{"tx_bytes":"CpIBCo8B","mode":"BROADCAST_MODE_SYNC"}`)
 	require.Equal(t, http.StatusForbidden, result.StatusCode)
-	require.Contains(t, recorded(), common.RouterErrorNodeEndpointNotFound.Name, "the results manager reads a broadcast's 403 by the rows, as its sender does")
+	require.Contains(t, recorded(), common.RouterErrorChainInvalidSequence.Name, "the results manager reads a broadcast's 403 by the rows, as its sender does")
 	require.NotContains(t, recorded(), common.RouterErrorNodeAccessDenied.Name)
 
 	mu.Lock()
@@ -62,5 +63,5 @@ func TestRESTRead_ABroadcastIsNoRead_SenderAndResultsManagerAgree_MAG5254(t *tes
 	result = sendCosmosREST(t, server, 5_254_002, http.MethodGet, "/cosmos/base/tendermint/v1beta1/blocks/17", "")
 	require.Equal(t, http.StatusForbidden, result.StatusCode)
 	require.Contains(t, recorded(), common.RouterErrorNodeAccessDenied.Name, "a read's 403 refuses the router, whatever its body")
-	require.NotContains(t, recorded(), common.RouterErrorNodeEndpointNotFound.Name)
+	require.NotContains(t, recorded(), common.RouterErrorChainInvalidSequence.Name)
 }

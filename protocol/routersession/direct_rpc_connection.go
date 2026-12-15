@@ -1714,7 +1714,7 @@ func (g *GRPCDirectRPCConnection) SendRequest(
 	return &DirectRPCResponse{
 		Data:       respBytes,
 		Metadata:   respHeaders, // gRPC metadata.MD is map[string][]string
-		Trailers:   withoutStatusDetails(respTrailers),
+		Trailers:   WithoutStatusDetails(respTrailers),
 		StatusCode: http.StatusOK,
 	}, nil
 }
@@ -2816,7 +2816,7 @@ func (g *GRPCDirectRPCConnection) invokeRaw(ctx context.Context, conn *grpc.Clie
 	return &DirectRPCResponse{
 		Data:       reply,
 		Metadata:   respHeaders,
-		Trailers:   withoutStatusDetails(respTrailers),
+		Trailers:   WithoutStatusDetails(respTrailers),
 		StatusCode: http.StatusOK,
 	}, nil
 }
@@ -3036,7 +3036,7 @@ func (g *GRPCDirectRPCConnection) handleGRPCError(ctx context.Context, err error
 	response := &DirectRPCResponse{
 		Data:       respBytes,
 		Metadata:   respHeaders, // Include any headers received before the error
-		Trailers:   withoutStatusDetails(respTrailers),
+		Trailers:   WithoutStatusDetails(respTrailers),
 		StatusCode: int(errorCode),
 	}
 	// A node's rate-limit wait may arrive in either block. A reply that is only a status has no
