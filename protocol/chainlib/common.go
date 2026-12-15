@@ -965,6 +965,8 @@ func createAndSetupBaseAppListener(cmdFlags common.ConsumerCmdFlags, healthCheck
 		ReadBufferSize:  128 * 1024,
 		WriteBufferSize: 128 * 1024,
 	})
+	// First, before any route reads the request body (decodeRequestBody).
+	app.Use(decodeRequestBody)
 	app.Use(favicon.New())
 	applyResponseCompression(app, cmdFlags.ResponseCompression)
 	app.Use(func(c *fiber.Ctx) error {
