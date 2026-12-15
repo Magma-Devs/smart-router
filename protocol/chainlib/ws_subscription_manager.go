@@ -83,7 +83,8 @@ var ErrSubscriptionUpstreamLost = errors.New("upstream subscription lost")
 
 // ErrSubscriptionUpstreamLeftRotation is what a WSSubscriptionEndReporter reports for a connection
 // whose subscription the router ended because the url it was open on left rotation (switched off
-// after node errors, or head-stalled) and stayed out, while another url could take it (MAG-5868).
+// after repeated failures, or held out by any state reason: head-stalled, verification-inconclusive)
+// and stayed out, while another url could take it (MAG-5868).
 // The node may still be pushing, but what it pushes is what made the router stop sending it relays:
 // a frozen head, or nothing. The client hears it as it hears a lost subscription, by its socket
 // closing with 1013, and a subscribe it sends again is placed on a url in rotation. Its text is the

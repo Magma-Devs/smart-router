@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/endpointstate"
 	"github.com/magma-Devs/smart-router/protocol/holdoff"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/rand"
 	"github.com/stretchr/testify/assert"
@@ -711,6 +713,72 @@ func TestWSLeftRotation_AClientBackOnTheUrlWaitsTwiceAsLong(t *testing.T) {
 	require.Equal(t, 1, h.manager.EndSubscriptionsOutOfRotation(out.Add(grace), grace), "out again: the grace, not eight times it")
 	require.True(t, channelClosed(again.replies, 5*time.Second))
 	require.Equal(t, 0, subscribeCalls(h.second), "the url in rotation never opened a subscription")
+}
+
+// TestProbeCycle_EndsTheClientsOfAWebSocketURLWhoseHTTPSSiblingLeftRotation is the wiring end to
+// end, with the session manager's own ranking (URLLendRank) and the probe cycle's call: each provider
+// takes relays on an https url and subscriptions on a ws one, and nothing ever switches a ws url off,
+// since it takes no relay. It leaves rotation when its https sibling does, and once the head-stall
+// grace has passed the probe cycle ends its clients, who subscribe again on the other provider's url.
+func TestProbeCycle_EndsTheClientsOfAWebSocketURLWhoseHTTPSSiblingLeftRotation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	f := newReconcileFixture(t, ctx)
+
+	node := func(subscriptionID string) *mockSubscriptionServer {
+		srv := newMockSubscriptionServer()
+		srv.messageInterval = 20 * time.Millisecond
+		srv.subscriptionID = subscriptionID
+		t.Cleanup(srv.Close)
+		return srv
+	}
+	first, second := node("0x"+strings.Repeat("a", 32)), node("0x"+strings.Repeat("b", 32))
+	manager := NewDirectWSSubscriptionManager(getTestMetricsManager(), "jsonrpc", "ETH1", "jsonrpc",
+		[]*common.NodeUrl{{Url: first.URL()}, {Url: second.URL()}}, nil, nil, nil)
+	t.Cleanup(manager.Close)
+	manager.SetURLLendRank(f.csm.URLLendRank)
+	f.server.wsSubscriptionManager = manager
+
+	endpoint := func(url string) *routersession.Endpoint {
+		conn, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: url}, 5, "jsonrpc")
+		require.NoError(t, err)
+		return &routersession.Endpoint{NetworkAddress: url, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{conn}}
+	}
+	// Closed ports: an http connection is built without dialing, and nothing here relays.
+	firstHTTPS := endpoint("http://127.0.0.1:1")
+	require.NoError(t, f.csm.UpdateAllProviders(f.epoch, map[uint64]*routersession.ConsumerSessionsWithProvider{
+		0: routersession.NewConsumerSessionWithProvider("provider-a",
+			[]*routersession.Endpoint{firstHTTPS, endpoint(first.URL())}, 999999, f.epoch, int64(1)),
+		1: routersession.NewConsumerSessionWithProvider("provider-b",
+			[]*routersession.Endpoint{endpoint("http://127.0.0.1:2"), endpoint(second.URL())}, 999999, f.epoch, int64(1)),
+	}, nil))
+
+	h := &releaseHarness{t: t, srv: first, manager: manager}
+	sub := h.subscribe("ws-1")
+	t.Cleanup(sub.disconnect)
+	require.Equal(t, first.URL(), (&displacementHarness{releaseHarness: h}).urlOfSubscriptionFor(sub.clientKey))
+	f.server.runProbeCycle(nil, probeCfg())
+	requirePush(t, sub.replies, "the client, its url in rotation")
+
+	for i := 0; i < 1000 && firstHTTPS.IsEnabled(); i++ {
+		firstHTTPS.MarkUnhealthy(routersession.EndpointDisableNodeError)
+	}
+	require.False(t, firstHTTPS.IsEnabled(), "the https url is switched off after repeated node errors")
+	require.Equal(t, 2, f.csm.URLLendRank(first.URL()), "the ws url takes its https sibling's rank")
+	require.Zero(t, f.csm.URLLendRank(second.URL()))
+
+	grace := f.monitor.StallGrace()
+	require.Zero(t, manager.EndSubscriptionsOutOfRotation(time.Now().Add(-grace-time.Second), grace),
+		"first seen out of rotation a grace ago")
+	f.server.runProbeCycle(nil, probeCfg())
+	require.True(t, channelClosed(sub.replies, 5*time.Second), "the probe cycle did not end the client")
+	require.ErrorIs(t, manager.SubscriptionEndError("dapp", "10.0.0.1", sub.uid), chainlib.ErrSubscriptionUpstreamLeftRotation)
+
+	again := h.subscribe("ws-1-again")
+	t.Cleanup(again.disconnect)
+	require.Equal(t, second.URL(), (&displacementHarness{releaseHarness: h}).urlOfSubscriptionFor(again.clientKey),
+		"subscribed again on the other provider's url")
+	requirePush(t, again.replies, "the client subscribed again")
 }
 
 // --- gRPC --------------------------------------------------------------------

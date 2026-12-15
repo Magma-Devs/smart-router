@@ -12,10 +12,12 @@ import (
 // MAG-5868: a client on a subscription whose url left rotation.
 //
 // MAG-5405 places a client arriving now by the selection rules, so it no longer joins a live
-// subscription on a url the router took out of rotation (switched off after node errors, or
-// head-stalled). The clients already on such a subscription stayed: nothing moves a live
-// subscription, and a restore after a dropped connection reconnects its own url. They kept that
-// node's feed, frozen heads or nothing, until they reconnected on their own. This file ends them.
+// subscription on a url the router took out of rotation: switched off after repeated failures, or
+// held out by any state reason, head-stalled and verification-inconclusive alike (a WebSocket url,
+// which takes no relay, stands as its provider's relay urls do; URLLendRank). The clients already
+// on such a subscription stayed: nothing moves a live subscription, and a restore after a dropped
+// connection reconnects its own url. They kept that node's feed, frozen heads or nothing, until
+// they reconnected on their own. This file ends them.
 //
 // End, not move. The error rulebook leaves subscriptions out of v1 and keeps today's handling until
 // a subscription chapter exists (Part I; Part III "Streams and subscriptions"), and its client
