@@ -873,7 +873,9 @@ func (cs *ChainTracker) retryInitFetch(ctx context.Context, step string, fetch f
 		if err == nil {
 			return nil
 		}
-		if errors.Is(err, common.StatusCodeError429) {
+		// The same question noteFetchOutcome asks: a server's HTTP/2 ENHANCE_YOUR_CALM, which carries
+		// no status, ends the burst as a 429 does, typed as one with the hold-off it applied (MAG-5866).
+		if common.RefusedForRate(err) {
 			return utils.FormatWarning("chain tracker init: upstream rate-limited the "+step+", backing off", common.RateLimited(cs.nodeError(err), heldFor), utils.Attribute{Key: "endpoint", Value: cs.logName()})
 		}
 		if attempt == initRetriesCount {
