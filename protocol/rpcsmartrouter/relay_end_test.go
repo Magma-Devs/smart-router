@@ -910,6 +910,49 @@ func TestRelayEnd_ErrorCodeRules(t *testing.T) {
 			relayEndAttempts{{outcome: attemptOutcomeNotSent, notSentVerdict: common.RouterErrorNodeUnimplemented}, {outcome: attemptOutcomeTimeout, errorCode: "PROTOCOL_CONTEXT_DEADLINE"}},
 			common.RouterErrorContextDeadline.Name,
 		},
+		// A relay that asked no upstream opened no connection, so its error, the router's refusal of the
+		// request, names no connection fault, by its words or by an io sentinel a parser wrapped.
+		// Only the budget or the caller's going away is read from it.
+		{"a refusal's text says unexpected EOF", errors.New("failed to parse request: unexpected EOF"), nil, nil, ""},
+		{"a refusal's text names a reset", errors.New(`bad value "connection reset by peer"`), nil, nil, ""},
+		{"a parser's error wraps io.ErrUnexpectedEOF", fmt.Errorf("could not read the body: %w", io.ErrUnexpectedEOF), nil, nil, ""},
+		{"the caller went away before dispatch", fmt.Errorf("selecting a provider: %w", context.Canceled), nil, nil, common.RouterErrorContextCanceled.Name},
+		{"an attempt went out and the connection closed", fmt.Errorf("failed relay, insufficient results: %w", io.ErrUnexpectedEOF), nil, relayEndAttempts{{outcome: attemptOutcomeTransportError}}, common.RouterErrorConnectionClosed.Name},
+		// The router's refusals of a gRPC body the method cannot read, the caller's mistake.
+		{"a gRPC body that is not a protobuf message", fmt.Errorf("%w: %w", chainlib.GrpcRequestNotProtobufError, io.ErrUnexpectedEOF), nil, nil, common.RouterErrorUserInvalidParams.Name},
+		{"gRPC JSON the method cannot read", fmt.Errorf("%w: unexpected EOF", routersession.ErrGRPCRequestNotValidJSON), nil, nil, common.RouterErrorUserInvalidParams.Name},
+		{
+			"gRPC JSON every attempt refused unsent", fmt.Errorf("%w: unexpected EOF", routersession.ErrGRPCRequestNotValidJSON), nil,
+			relayEndAttempts{{outcome: attemptOutcomeNotSent, notSentVerdict: common.RouterErrorUserInvalidParams, errorCode: common.RouterErrorUserInvalidParams.Name}},
+			common.RouterErrorUserInvalidParams.Name,
+		},
+		// Beside an attempt that went out, a body refusal decides nothing by itself, and its words are the
+		// parser's ("unexpected EOF"), not a connection's: the attempts' own codes name the relay's.
+		{
+			"gRPC JSON one provider refused after another's connection failed", fmt.Errorf("%w: unexpected EOF", routersession.ErrGRPCRequestNotValidJSON), nil,
+			relayEndAttempts{
+				{outcome: attemptOutcomeNotSent, notSentVerdict: common.RouterErrorUserInvalidParams, errorCode: common.RouterErrorUserInvalidParams.Name},
+				{outcome: attemptOutcomeTransportError, errorCode: common.RouterErrorConnectionReset.Name},
+			},
+			common.RouterErrorConnectionReset.Name,
+		},
+		// The budget or the caller's going away is read from such an error by its sentinel only. Its words
+		// can be the caller's: a refusal can repeat what the request said, and a body refusal quotes the
+		// value its parser could not read. So the words alone name neither, nor does a remote gRPC status
+		// that says so.
+		{"the budget's words before dispatch, without its sentinel", fmt.Errorf("selecting a provider: %v", context.DeadlineExceeded), nil, nil, ""},
+		{"the caller's going away in words before dispatch, without its sentinel", fmt.Errorf("selecting a provider: %v", context.Canceled), nil, nil, ""},
+		{"a refusal that repeats the words of a deadline", errors.New(`no collection serves "context deadline exceeded"`), nil, nil, ""},
+		{"a remote gRPC deadline before dispatch", errors.New("rpc error: code = DeadlineExceeded desc = context deadline exceeded"), nil, nil, ""},
+		{
+			"gRPC JSON whose value says canceled, refused beside another provider's reset",
+			fmt.Errorf("%w: %v", routersession.ErrGRPCRequestNotValidJSON, errors.New(`invalid value for int32 type: "context canceled"`)), nil,
+			relayEndAttempts{
+				{outcome: attemptOutcomeNotSent, notSentVerdict: common.RouterErrorUserInvalidParams, errorCode: common.RouterErrorUserInvalidParams.Name},
+				{outcome: attemptOutcomeTransportError, errorCode: common.RouterErrorConnectionReset.Name},
+			},
+			common.RouterErrorConnectionReset.Name,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
