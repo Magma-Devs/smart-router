@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/magma-Devs/smart-router/protocol/common"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/keeper"
 	"github.com/stretchr/testify/require"
@@ -93,7 +92,6 @@ func TestSectionReportsEachRule(t *testing.T) {
 		{"code 429", `{"schema_version":1,"rows":[{"id":"x.a","interface":"jsonrpc","code":"429","error":"CHAIN_SOLANA_A","class":"C4"}]}`, "4.3/code", nil},
 		{"the router's status prefix", `{"schema_version":1,"rows":[{"id":"x.a","interface":"jsonrpc","contains":"HTTP 429","error":"CHAIN_SOLANA_A","class":"C4"}]}`, "4.3/text", nil},
 		{"grpc-go's gateway text", `{"schema_version":1,"rows":[{"id":"x.a","interface":"grpc","regex":"(?i)unexpected http status code","error":"CHAIN_SOLANA_A","class":"C5"}]}`, "4.3/text", nil},
-		{"a route-refusal phrase on rest", `{"schema_version":1,"rows":[{"id":"x.a","interface":"rest","contains":"route not found","error":"CHAIN_SOLANA_A","class":"C3","reason":"method_off"}]}`, "4.3/text", nil},
 		{"an answer row without methods", `{"schema_version":1,"rows":[{"id":"x.a","interface":"rest","answer":true,"write":"took_it"}]}`, "4.1/answer", nil},
 		{"an answer row giving neither", `{"schema_version":1,"rows":[{"id":"x.a","interface":"rest","methods":["GET /a"],"answer":true,"error":"CHAIN_SOLANA_A","class":"C2"}]}`, "4.1/answer", nil},
 		{"at on an error row", `{"schema_version":1,"rows":[{"id":"x.a","interface":"rest","at":"/a","code":1,"error":"CHAIN_SOLANA_A","class":"C2"}]}`, "4.1/at", nil},
@@ -130,9 +128,7 @@ func TestSectionReportsEachRule(t *testing.T) {
 		// Without the class rule this row beats the status: step 3 lets an over_limit row decide a RESOURCE_EXHAUSTED.
 		{"a router-owned verdict on RESOURCE_EXHAUSTED as C2 over_limit", `{"schema_version":1,"rows":[{"id":"x.a","interface":"grpc","status":"RESOURCE_EXHAUSTED","error":"NODE_SERVICE_UNAVAILABLE","class":"C2","reason":"over_limit"}]}`, "4.1/class", nil},
 		{"a regex with grpc-go's gateway text in its own casing", `{"schema_version":1,"rows":[{"id":"x.a","interface":"grpc","regex":"unexpected HTTP status code received from server","error":"CHAIN_SOLANA_A","class":"C5"}]}`, "4.3/text", nil},
-		{"a regex with a route phrase in the reply's casing", `{"schema_version":1,"rows":[{"id":"x.a","interface":"rest","regex":"Method Not Allowed","error":"CHAIN_SOLANA_A","class":"C2"}]}`, "4.3/text", nil},
-		{"a regex that reaches a route phrase only in another casing", `{"schema_version":1,"rows":[{"id":"x.a","interface":"rest","regex":"(Method|METHOD) Not Allowed","error":"CHAIN_SOLANA_A","class":"C2"}]}`, "4.3/text", nil},
-		{"a regex with a route phrase and more after it", `{"schema_version":1,"rows":[{"id":"x.a","interface":"rest","regex":"(?i)route not found: /v1","error":"CHAIN_SOLANA_A","class":"C2"}]}`, "4.3/text", nil},
+		{"a regex that reaches grpc-go's gateway text only in another casing", `{"schema_version":1,"rows":[{"id":"x.a","interface":"grpc","regex":"(Unexpected|UNEXPECTED) HTTP status code received from server","error":"CHAIN_SOLANA_A","class":"C5"}]}`, "4.3/text", nil},
 		{"a regex with the router's status prefix and more after it", `{"schema_version":1,"rows":[{"id":"x.a","interface":"jsonrpc","regex":"^HTTP 429: Too Many","error":"CHAIN_SOLANA_A","class":"C4"}]}`, "4.3/text", nil},
 		{"a row without its source", `{"schema_version":1,"rows":[{"id":"x.a","interface":"jsonrpc","code":1,"error":"CHAIN_SOLANA_A","class":"C2"}]}`, "2.2/source", nil},
 		{"a code that is an object", `{"schema_version":1,"rows":[{"id":"x.a","interface":"jsonrpc","code":{"a":1},"error":"CHAIN_SOLANA_A","class":"C2"}]}`, "2.2/code", nil},
@@ -164,16 +160,15 @@ func TestSectionReportsEachRule(t *testing.T) {
 	}
 }
 
-// Every route-refusal phrase the router reads is refused on rest and graphql, as a contains and as a
-// regex in the casing a reply carries it.
-func TestEveryRouteRefusalPhraseIsRefused(t *testing.T) {
-	phrases := common.RouteRefusalPhrases()
-	require.NotEmpty(t, phrases)
-	for _, phrase := range phrases {
+// The router's generic REST table no longer reads a route-refusal phrase, so a spec row on
+// rest or graphql may match one, as a contains and as a regex in the casing a reply carries it
+// (PRD §4.3 refused them only while those rows stood).
+func TestARouteRefusalPhraseIsASpecRowsToRead(t *testing.T) {
+	for _, phrase := range []string{"endpoint not found", "route not found", "path not found", "method not allowed"} {
 		for _, apiInterface := range []string{"rest", "graphql"} {
 			for _, matcher := range []string{`"contains":"` + phrase + `"`, `"regex":"` + strings.ToUpper(phrase[:1]) + phrase[1:] + `"`} {
 				raw := `{"schema_version":1,"rows":[{"id":"x.a","interface":"` + apiInterface + `",` + matcher + `,"error":"CHAIN_SOLANA_A","class":"C2","source":"https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}`
-				require.Equal(t, []string{"4.3/text"}, rules(section(t, "SOLANA", []string{apiInterface}, raw)), raw)
+				require.Empty(t, rules(section(t, "SOLANA", []string{apiInterface}, raw)), raw)
 			}
 		}
 	}
@@ -376,7 +371,6 @@ func TestTheSchemaEnumsAreTheValidatorsVocabulary(t *testing.T) {
 // The lists the validator enforces are the router's own.
 func TestTheValidatorReadsTheRoutersLists(t *testing.T) {
 	require.True(t, ownNamePattern().MatchString("CHAIN_SOLANA_BLOCKHASH_NOT_FOUND"))
-	require.Contains(t, common.RouteRefusalPhrases(), "endpoint not found")
 	writes := keeper.WriteMethods()
 	require.NotEmpty(t, writes)
 	var sendRaw bool

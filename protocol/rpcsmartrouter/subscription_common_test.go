@@ -36,32 +36,32 @@ func TestSubscriptionManagers_SelectEndpointsByTheSameRules(t *testing.T) {
 			endpoints.rateLimitHoldoff = reg
 			ctx := context.Background()
 
-			ep, err := endpoints.selectEndpoint(ctx, "client")
+			ep, err := endpoints.selectEndpoint(ctx, "client", "")
 			require.NoError(t, err)
 			require.Equal(t, "primary-a", ep.Url, "the primary tier serves first")
 
 			endpoints.stickyStore.Set("client", &routersession.StickySession{Provider: "backup-a"})
-			ep, err = endpoints.selectEndpoint(ctx, "client")
+			ep, err = endpoints.selectEndpoint(ctx, "client", "")
 			require.NoError(t, err)
 			require.Equal(t, "backup-a", ep.Url, "a sticky endpoint resolves in either tier")
 
 			reg.RecordRateLimit("primary-a", "primary-a", time.Minute)
-			ep, err = endpoints.selectEndpoint(ctx, "")
+			ep, err = endpoints.selectEndpoint(ctx, "", "")
 			require.NoError(t, err)
 			require.Equal(t, "primary-b", ep.Url, "a held-off endpoint is skipped while another is ready")
 
 			reg.RecordRateLimit("primary-b", "primary-b", time.Minute)
-			ep, err = endpoints.selectEndpoint(ctx, "")
+			ep, err = endpoints.selectEndpoint(ctx, "", "")
 			require.NoError(t, err)
 			require.Equal(t, "primary-a", ep.Url, "with every primary held off the full primary tier still serves")
 
 			require.True(t, endpoints.setEndpoints(nil, backup))
-			ep, err = endpoints.selectEndpoint(ctx, "")
+			ep, err = endpoints.selectEndpoint(ctx, "", "")
 			require.NoError(t, err)
 			require.Equal(t, "backup-a", ep.Url, "backup serves once primary is empty")
 
 			require.True(t, endpoints.setEndpoints(nil, nil))
-			_, err = endpoints.selectEndpoint(ctx, "")
+			_, err = endpoints.selectEndpoint(ctx, "", "")
 			require.EqualError(t, err, exhausted)
 		})
 	}

@@ -96,6 +96,12 @@ func logURLVerdicts(provider *routersession.RPCStaticProviderEndpoint, admission
 // fails for the first time keeps its place until it has failed
 // reverifyDemoteThreshold passes running, full passes and the retries that re-ran
 // what refuses it.
+//
+// A url the last admission had in rotation is not held for a check asked outside its methods
+// list that decided nothing (MAG-5861): Q156 leaves a url as it was on an inconclusive
+// re-verification. It keeps its place, and the pass's retry runs the check again on the
+// backoff (Retries). A url already held stays held, one already refused stays refused, and boot
+// holds such a url as before.
 func (r *admissionRegistry) recordReverified(provider *routersession.RPCStaticProviderEndpoint, admission chainlib.ProviderAdmission) bool {
 	var verdicts []urlVerdict
 	// Deferred before the lock is taken, so it runs after the lock is released.
@@ -129,13 +135,23 @@ func (r *admissionRegistry) recordReverified(provider *routersession.RPCStaticPr
 	}
 	// A url that answered clears its count. One that was only rate-limited did not
 	// answer: alternating 429s would otherwise keep a failing url from ever reaching
-	// the threshold.
+	// the threshold. Nor did one held only for checks outside its methods list that
+	// decided nothing: it keeps its state, its count included (MAG-5861).
 	for index := range strikes {
-		if !admission.URLRefused(index) && !admission.URLThrottled(index) {
+		if !admission.URLRefused(index) && !admission.URLThrottled(index) && !admission.URLHeldUndecided(index) {
 			delete(strikes, index)
 		}
 	}
-	return r.store(provider, admission.WithoutURLRefusals(graced))
+	var inRotation, refusedBefore []int
+	for _, index := range admission.HeldUndecidedURLs() {
+		switch {
+		case previous.URLRefused(index):
+			refusedBefore = append(refusedBefore, index)
+		case !previous.URLHeld(index):
+			inRotation = append(inRotation, index)
+		}
+	}
+	return r.store(provider, admission.WithoutURLRefusals(graced).WithoutURLHolds(inRotation).WithURLRefusalsOf(previous, refusedBefore))
 }
 
 // store reports whether the admitted set moved. applyReverification rebuilds a

@@ -10,30 +10,23 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// RouteRefusalPhrases reads every REST route-refusal row that matches text: a text row of that verdict
-// in another matcher kind would be dropped from the list without a word, and the validator would stop
-// refusing its phrase. The 404 and 405 status rows read the status, not a phrase.
-func TestRouteRefusalPhrasesAreEveryRouteRow(t *testing.T) {
-	phraseRows := 0
+// The generic REST table reads a missing route or a disallowed method by its status alone.
+// No text row gives either verdict, so a body that names one under another status is read by that
+// status.
+func TestTheGenericRESTTableReadsRouteRefusalsByStatusOnly(t *testing.T) {
+	statusRows := 0
 	for _, mapping := range genericErrorMappings[TransportREST] {
 		if mapping.RouterError != RouterErrorNodeEndpointNotFound && mapping.RouterError != RouterErrorNodeMethodNotAllowed {
 			continue
 		}
 		switch mapping.Matcher.(type) {
-		case messageContainsMatcher:
-			phraseRows++
 		case codeEqualsMatcher, codeInRangeMatcher, httpStatusMatcher:
-			// a status row
+			statusRows++
 		default:
-			require.Failf(t, "a route-refusal row RouteRefusalPhrases can't read", "%T", mapping.Matcher)
+			require.Failf(t, "a route-refusal row that reads the body", "%T %s", mapping.Matcher, mapping.RouterError.Name)
 		}
 	}
-	phrases := RouteRefusalPhrases()
-	require.NotZero(t, phraseRows)
-	require.Len(t, phrases, phraseRows)
-	for _, phrase := range []string{"endpoint not found", "route not found", "path not found", "method not allowed"} {
-		require.Contains(t, phrases, phrase, "PRD §4.3 names it")
-	}
+	require.NotZero(t, statusRows, "405 keeps its row")
 }
 
 // ChainFamilies stops at the first value String() doesn't name, so a family declared without a

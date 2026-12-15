@@ -169,6 +169,59 @@ func NodeURLEndsInPath(nodeURL, internalPath string) bool {
 	return strings.HasSuffix(sentPath, internalPath)
 }
 
+// NodeURLForInternalPath is the url a node url that declares no internal path serves internalPath on,
+// given siblings, the spec's other internal paths:
+//   - a url whose path already ends in internalPath serves it as it stands (NodeURLEndsInPath);
+//   - a url whose path ends in a sibling serves internalPath in the sibling's place, the query kept:
+//     ".../api/v2?api_key=KEY" serves "/v3" at ".../api/v3?api_key=KEY", ".../rpc/v0_8" serves
+//     "/rpc/v0_9" at ".../rpc/v0_9", and ".../ext/bc/C/rpc" serves "/P" at ".../ext/bc/P" (MAG-6275).
+//     The longest sibling the path ends in is the one replaced, so ".../ws/rpc/v0_8" swaps
+//     "/ws/rpc/v0_8", not "/rpc/v0_8";
+//   - any other url gets internalPath under its own path (NodeURLWithInternalPath).
+//
+// Appending under a sibling asked the vendor for ".../api/v2/v3", which no vendor serves, so the url
+// failed its checks for that path and the provider never served it. The relays' endpoint list and
+// the chain router both build the url here, so the two cannot drift apart.
+func NodeURLForInternalPath(nodeURL, internalPath string, siblings []string) string {
+	if NodeURLEndsInPath(nodeURL, internalPath) {
+		return nodeURL
+	}
+	replaced := ""
+	for _, sibling := range siblings {
+		if sibling != internalPath && len(sibling) > len(replaced) && NodeURLEndsInPath(nodeURL, sibling) {
+			replaced = sibling
+		}
+	}
+	if replaced != "" {
+		if base, ok := nodeURLWithoutPathSuffix(nodeURL, replaced); ok {
+			return NodeURLWithInternalPath(base, internalPath)
+		}
+	}
+	return NodeURLWithInternalPath(nodeURL, internalPath)
+}
+
+// nodeURLWithoutPathSuffix is nodeURL with suffix, a path its own path ends in (NodeURLEndsInPath),
+// cut off the end of that path; a trailing literal slash after it goes too, and the query stays. A
+// node url with no host (a gRPC host:port) is cut as text, as NodeURLEndsInPath compares it.
+func nodeURLWithoutPathSuffix(nodeURL, suffix string) (string, bool) {
+	parsed, err := url.Parse(nodeURL)
+	if err != nil || parsed.Host == "" {
+		return strings.TrimSuffix(nodeURL, suffix), strings.HasSuffix(nodeURL, suffix)
+	}
+	_, sentPath := configuredBasePath(parsed)
+	if !strings.HasSuffix(sentPath, suffix) {
+		return "", false
+	}
+	baseRawPath := strings.TrimSuffix(sentPath, suffix)
+	basePath, err := url.PathUnescape(baseRawPath)
+	if err != nil {
+		return "", false
+	}
+	base := *parsed
+	base.Path, base.RawPath = basePath, baseRawPath
+	return base.String(), true
+}
+
 // CollapseLeadingSlashes is path with its leading slashes, however many, made one: "//x" and "x"
 // are "/x". The REST listener and parser read a client's path with one leading slash.
 func CollapseLeadingSlashes(path string) string {

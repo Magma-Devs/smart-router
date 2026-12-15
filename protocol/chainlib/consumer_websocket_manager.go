@@ -829,8 +829,9 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 					utils.LogAttr("params", protocolMessage.GetRPCMessage().GetParams()),
 				)
 
-				// A client the manager dropped for not keeping up, or whose subscription the router
-				// lost and could not restore, is told the one way a WebSocket can tell it: its
+				// A client the manager dropped for not keeping up, whose subscription the router
+				// lost and could not restore, or whose subscription's url left rotation and stayed
+				// out (MAG-5868), is told the one way a WebSocket can tell it: its
 				// socket closes with 1013 (try again later), so it reconnects and resubscribes
 				// instead of waiting on a socket nothing will ever push to again. The frame goes
 				// through the writer like any other, and the writer then tears the connection
@@ -880,12 +881,14 @@ func (cwm *ConsumerWebsocketManager) reportSubscriptionRelay(ctx context.Context
 
 // subscriptionEndClosesSocket reports whether the reason a manager gave for ending a subscription
 // is one the client must hear by its socket closing with 1013 (try again later): the client did not
-// keep up with the pushes, or the router lost the subscription and could not restore it (MAG-5022).
-// Either way nothing will push on that subscription again, and the client reconnects and
+// keep up with the pushes, the router lost the subscription and could not restore it (MAG-5022), or
+// the router ended it because its url left rotation and stayed out (MAG-5868). Either way nothing
+// the client should read will push on that subscription again, and the client reconnects and
 // resubscribes. The set is closed on purpose: a reason the ingress does not know leaves the socket
 // open, as before.
 func subscriptionEndClosesSocket(endErr error) bool {
-	return errors.Is(endErr, ErrSubscriptionClientTooSlow) || errors.Is(endErr, ErrSubscriptionUpstreamLost)
+	return errors.Is(endErr, ErrSubscriptionClientTooSlow) || errors.Is(endErr, ErrSubscriptionUpstreamLost) ||
+		errors.Is(endErr, ErrSubscriptionUpstreamLeftRotation)
 }
 
 // subscriptionEndError asks the subscription manager why it ended a subscription of this

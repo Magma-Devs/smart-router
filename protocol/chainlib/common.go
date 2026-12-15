@@ -579,6 +579,13 @@ func convertToMetadataMapOfSlices(md map[string][]string) []pairingtypes.Metadat
 	return metadata
 }
 
+// GRPCReplyMetadata is md as the gRPC listener sends a node's reply metadata to the client: each
+// value made sendable (sendableGrpcValue). A stream's ending trailers go out through it too, so a
+// node's trailer reads the same on a stream as on a single-reply call (MAG-5853).
+func GRPCReplyMetadata(md []pairingtypes.Metadata) metadata.MD {
+	return convertRelayMetaDataToMDMetaData(md)
+}
+
 func convertRelayMetaDataToMDMetaData(md []pairingtypes.Metadata) metadata.MD {
 	responseMetaData := make(metadata.MD)
 	for _, v := range md {

@@ -723,36 +723,90 @@ func refusesTheRequest(result common.RelayResult, restRead bool) bool {
 // one element of which was answered or failed otherwise is not a not-found answer and fails over as
 // before. With batch retries off (the default) a batch is asked of one provider either way.
 func (rp *RelayProcessor) notFoundAnswers() int {
-	if rp.selection != Stateless || rp.RelayStateMachine == nil {
+	isNotFoundAnswer := rp.notFoundAnswerReader()
+	if isNotFoundAnswer == nil {
 		return 0
 	}
-	protocolMessage := rp.RelayStateMachine.GetProtocolMessage()
-	if protocolMessage == nil || isWrite(protocolMessage) {
-		return 0
-	}
-	chainID, _ := rp.chainIdAndApiInterfaceGetter.GetChainIdAndApiInterface()
-	family := common.GetChainFamilyOrDefault(chainID)
-	batch := protocolMessage.IsBatch()
 	_, nodeErrors, _ := rp.GetResultsDetail()
 	count := 0
 	for _, nodeError := range nodeErrors {
-		if batch {
-			if nodeError.Response != nil && nodeError.Response.RelayResult.Reply != nil &&
-				common.JSONRPCBatchNotFound(common.ChainScopeOf(chainID), apiInterfaceOf(protocolMessage),
-					nodeError.Response.RelayResult.StatusCode, nodeError.Response.RelayResult.Reply.Data) {
-				count++
-			}
-			continue
-		}
-		// A null Sui transaction looked up by its digest (MAG-4909 R23) and a JSON-RPC null for a block
-		// named by its number (MAG-5933) are filed as node errors so that another provider is
-		// asked, and their sender marks them not-found answers.
-		flagged := nodeError.Response != nil && nodeError.Response.RelayResult.IsNotFoundAnswer
-		if flagged || common.IsNotFoundRow(nodeError.RouterError) || common.IsNotFoundAnswer(family, nodeError.JSONRPCErrorCode, nodeError.RouterError) {
+		if isNotFoundAnswer(nodeError) {
 			count++
 		}
 	}
 	return count
+}
+
+// notFoundAnswerReader is how notFoundAnswers reads one of the request's node errors, nil when the
+// request is no single stateless read or batch of reads, none of whose node errors counts.
+func (rp *RelayProcessor) notFoundAnswerReader() func(RelayError) bool {
+	if rp.selection != Stateless || rp.RelayStateMachine == nil {
+		return nil
+	}
+	protocolMessage := rp.RelayStateMachine.GetProtocolMessage()
+	if protocolMessage == nil || isWrite(protocolMessage) {
+		return nil
+	}
+	chainID, _ := rp.chainIdAndApiInterfaceGetter.GetChainIdAndApiInterface()
+	if protocolMessage.IsBatch() {
+		scope, apiInterface := common.ChainScopeOf(chainID), apiInterfaceOf(protocolMessage)
+		return func(nodeError RelayError) bool {
+			return nodeError.Response != nil && nodeError.Response.RelayResult.Reply != nil &&
+				common.JSONRPCBatchNotFound(scope, apiInterface, nodeError.Response.RelayResult.StatusCode, nodeError.Response.RelayResult.Reply.Data)
+		}
+	}
+	family := common.GetChainFamilyOrDefault(chainID)
+	return func(nodeError RelayError) bool {
+		// A null Sui transaction looked up by its digest (MAG-4909 R23) and a JSON-RPC null for a block
+		// named by its number (MAG-5933) are filed as node errors so that another provider is
+		// asked, and their sender marks them not-found answers.
+		flagged := nodeError.Response != nil && nodeError.Response.RelayResult.IsNotFoundAnswer
+		return flagged || common.IsNotFoundRow(nodeError.RouterError) || common.IsNotFoundAnswer(family, nodeError.JSONRPCErrorCode, nodeError.RouterError)
+	}
+}
+
+// reportNotFoundAnswer calls the request's not-found answer hook (WithNotFoundAnswerHook) when
+// response, whose node error the results manager has just stored, is one notFoundAnswers counts: the
+// hook hears of the not-founds the policy acts on, read by the same verdict. It hears of none once
+// the request is over: rp.ctx is ProcessRelaySend's, cancelled when it returns, and a reply a later
+// NodeResults reads (readExistingResponses) is still stored and counted but settles nothing. Nor of
+// one to a request that itself carries the words of a not-found row (requestCarriesNotFoundWords):
+// it settles no held strike.
+func (rp *RelayProcessor) reportNotFoundAnswer(response *RelayResponse) {
+	hook := notFoundAnswerHookOf(rp.ctx)
+	if hook == nil || rp.ctx.Err() != nil {
+		return
+	}
+	isNotFoundAnswer := rp.notFoundAnswerReader()
+	if isNotFoundAnswer == nil {
+		return
+	}
+	_, nodeErrors, _ := rp.GetResultsDetail()
+	for i := len(nodeErrors) - 1; i >= 0; i-- {
+		if nodeErrors[i].Response == response {
+			if isNotFoundAnswer(nodeErrors[i]) && !rp.requestCarriesNotFoundWords() {
+				hook()
+			}
+			return
+		}
+	}
+}
+
+// requestCarriesNotFoundWords reports whether the request itself carries the words of a row that reads
+// a not-found on its chain (common.RequestCarriesNotFoundWords). A node may quote a request in its own
+// error, so a not-found read from a reply to such a request may be the request's words and not the
+// node's: it settles none of the read's held strikes (MAG-6332).
+func (rp *RelayProcessor) requestCarriesNotFoundWords() bool {
+	protocolMessage := rp.RelayStateMachine.GetProtocolMessage()
+	if protocolMessage == nil {
+		return false
+	}
+	data := protocolMessage.RelayPrivateData()
+	if data == nil {
+		return false
+	}
+	chainID, _ := rp.chainIdAndApiInterfaceGetter.GetChainIdAndApiInterface()
+	return common.RequestCarriesNotFoundWords(chainID, common.RequestWords(data.Data, data.ApiUrl))
 }
 
 func (rp *RelayProcessor) HasRequiredNodeResults(tries int) (bool, int) {
@@ -900,6 +954,9 @@ func (rp *RelayProcessor) handleResponse(response *RelayResponse) {
 	nodeError := rp.ResultsManager.SetResponse(response, rp.RelayStateMachine.GetProtocolMessage())
 	if response != nil {
 		recordAnswerOutcome(response, nodeError)
+	}
+	if nodeError != nil && response != nil {
+		rp.reportNotFoundAnswer(response)
 	}
 
 	// send relay error metrics only on non stateful queries, as stateful queries always return X-1/X errors.
@@ -1434,6 +1491,7 @@ func (rp *RelayProcessor) responsesCrossValidation(results []common.RelayResult,
 			// form a diverse quorum is still "nothing agreed", not a diversity failure).
 			if rp.selection == CrossValidation {
 				return nil, common.CrossValidationReasonNoAgreement, utils.FormatInfo("cross-validation failed: agreement threshold not reached",
+					utils.LogAttr("GUID", rp.guid),
 					utils.LogAttr("nilReplies", nilReplies),
 					utils.LogAttr("results", len(results)),
 					utils.LogAttr("maxMatchingResults", winner.maxCount),

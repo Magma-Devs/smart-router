@@ -251,6 +251,15 @@ type subscriptionEndpoints struct {
 	replacementHoldoff     *holdoff.Registry
 	replacementHoldoffOnce sync.Once
 
+	// leftRotation is, per url out of rotation that live subscriptions with clients were on, the
+	// clock leftRotationURLs keeps for ending them (MAG-5868): when the current wait began and how
+	// many times the url's subscriptions were ended since it left rotation, each end doubling the
+	// next wait. A url seen back in rotation is forgotten, so the next time it goes out the wait is
+	// the grace again. Guarded by leftRotationLock, a leaf lock: nothing else is taken while it is
+	// held.
+	leftRotationLock sync.Mutex
+	leftRotation     map[string]leftRotationClock
+
 	// The tiers are mutable: SetEndpoints swaps them (copy-on-write) whenever the live
 	// pairing changes, so a provider that was down at boot joins the tier once it recovers.
 	// Guarded by tiersLock — read them via endpointsSnapshot, never directly, or selection
@@ -325,8 +334,9 @@ func (se *subscriptionEndpoints) rankURLs(byURL map[string]*common.NodeUrl) map[
 // tier, ranked in rotation, and not held off after a 429. A new subscription would be opened
 // there, so a live subscription on url is not the one a client arriving now is placed on: the
 // client is still served by it at once, and a replacement is opened on the usable url in the
-// background (joinAtOnce, MAG-5405). The clients the subscription has stay on it: moving a live
-// subscription is separate work.
+// background (joinAtOnce, MAG-5405). The clients the subscription has stay on it, since nothing
+// moves a live subscription, until its url has been out of rotation for its wait: then the probe
+// cycle ends them, for them to subscribe again (EndSubscriptionsOutOfRotation, MAG-5868).
 //
 // That is the case for a url out of rotation (switched off after node errors, or head-stalled)
 // while a usable url is left: the managers look for a matching live subscription before they
@@ -349,14 +359,22 @@ func (se *subscriptionEndpoints) rankURLs(byURL map[string]*common.NodeUrl) map[
 // subscription on it, and the session manager, which holds no endpoint for it any more, ranks it
 // in rotation.
 //
+// Nor is a url usable that may not take a subscription to method, the subscribe api's name
+// (forMethod, MAG-5678): selection never places one there, so a url restricted to other methods
+// displaces no live subscription and holds back no replacement on the url selection does place it
+// on. The empty method reads every url.
+//
 // With no ranking wired, nothing is ever displaced.
-func (se *subscriptionEndpoints) usableURLBefore(url string) bool {
+func (se *subscriptionEndpoints) usableURLBefore(url, method string) bool {
 	lendRank := se.lendRank.Load()
 	if lendRank == nil || *lendRank == nil {
 		return false
 	}
 	order := se.selectionOrder(url)
 	snapshot := se.endpointsSnapshot()
+	if method != "" {
+		snapshot = snapshot.forMethod(method, se.endpointNames.name, se.rankURLs(snapshot.byURL))
+	}
 	registry := se.holdoffs()
 	for tier, endpoints := range [][]*common.NodeUrl{snapshot.primary, snapshot.backup} {
 		if order[0] == 0 && tier >= order[1] {
@@ -378,9 +396,9 @@ func (se *subscriptionEndpoints) usableURLBefore(url string) bool {
 // client arriving now would be placed on (no usable url before it), not held off, not held off for
 // replacements after one failed there (replacementHoldoff), and not refusing subscriptions. Never a
 // url out of rotation: a live subscription already serves as the last chance there, and a second
-// one would only add a node's worth of load.
-func (se *subscriptionEndpoints) takesAReplacement(url string) bool {
-	if se.rankOf(url) != inRotationRank || se.usableURLBefore(url) || se.holdoffs().HeldOff(url, url) ||
+// one would only add a node's worth of load. method is the subscribe api's name (usableURLBefore).
+func (se *subscriptionEndpoints) takesAReplacement(url, method string) bool {
+	if se.rankOf(url) != inRotationRank || se.usableURLBefore(url, method) || se.holdoffs().HeldOff(url, url) ||
 		se.replacementHoldoffs().HeldOff(url, url) {
 		return false
 	}
@@ -416,24 +434,25 @@ func (se *subscriptionEndpoints) replacementFailed(ctx context.Context, url stri
 	)
 }
 
-// takesNewClients reports whether a live subscription on url takes a client arriving now: no
-// usable url comes before url in selection's walk (usableURLBefore).
-func (se *subscriptionEndpoints) takesNewClients(url string) bool {
-	return !se.usableURLBefore(url)
+// takesNewClients reports whether a live subscription to method on url takes a client arriving
+// now: no usable url comes before url in selection's walk (usableURLBefore).
+func (se *subscriptionEndpoints) takesNewClients(url, method string) bool {
+	return !se.usableURLBefore(url, method)
 }
 
 // joinableNow returns the live subscription a client arriving now joins, found false when none
 // takes new clients (joinAtOnce then serves the client): among the live subscriptions for its
 // params that take new clients, the one whose url selection's walk reaches first. joinable, the
 // one the manager offers by default, is listed first, so it wins a tie: the walk does not tell
-// apart two urls at the same place in it, and the joinable one is the newest.
-func joinableNow[S comparable](se *subscriptionEndpoints, joinable S, live []S, urlOf func(S) string) (S, bool) {
+// apart two urls at the same place in it, and the joinable one is the newest. method is the
+// params' subscribe api, which every live subscription for them shares (usableURLBefore).
+func joinableNow[S comparable](se *subscriptionEndpoints, method string, joinable S, live []S, urlOf func(S) string) (S, bool) {
 	var none S
 	candidates := live
 	if joinable != none {
 		candidates = append([]S{joinable}, live...)
 	}
-	return bestBySelectionOrder(se, candidates, urlOf, se.takesNewClients)
+	return bestBySelectionOrder(se, candidates, urlOf, func(url string) bool { return se.takesNewClients(url, method) })
 }
 
 // rankOf is the router's rank for url, in rotation when no ranking is wired.
@@ -512,11 +531,11 @@ func displacedSubscriptionKey(seq uint64, hashedParams string) string {
 	return displacedSubscriptionKeyPrefix + strconv.FormatUint(seq, 10) + ":" + hashedParams
 }
 
-// candidateRanks are the ranks the urls have, best first.
-func candidateRanks(ranks map[string]int) []int {
+// candidateRanks are the ranks the urls of byURL have, best first.
+func candidateRanks(ranks map[string]int, byURL map[string]*common.NodeUrl) []int {
 	var found []int
-	for _, rank := range ranks {
-		if !slices.Contains(found, rank) {
+	for url := range byURL {
+		if rank := ranks[url]; !slices.Contains(found, rank) {
 			found = append(found, rank)
 		}
 	}
@@ -571,6 +590,60 @@ func (snapshot endpointsSnapshot) without(tried map[string]struct{}) endpointsSn
 	}
 	primary, backup := untried(snapshot.primary), untried(snapshot.backup)
 	return endpointsSnapshot{primary: primary, backup: backup, byURL: indexEndpoints(primary, backup)}
+}
+
+// forMethod returns the snapshot with every url left out that may not take a subscription to
+// method, by the rule a relay's urls are picked by (routersession.Endpoint.servesMethod, MAG-5667):
+// a url whose methods list does not name method never takes it, and a url with no list takes it
+// unless a url of the same provider that names it is in rotation (ranks). The empty method, a
+// subscription that resolved no api, leaves every url in.
+//
+// providerOf names a url's provider. Urls are grouped by it because the rule is the provider's: a
+// url that names the method takes it from its own provider's urls with no list, never from another
+// provider's.
+func (snapshot endpointsSnapshot) forMethod(method string, providerOf func(url string) string, ranks map[string]int) endpointsSnapshot {
+	if method == "" {
+		return snapshot
+	}
+	listed := false
+	claimed := map[string]bool{}
+	for url, ep := range snapshot.byURL {
+		listed = listed || len(ep.Methods) > 0
+		if ranks[url] == inRotationRank && slices.Contains(ep.Methods, method) {
+			claimed[providerOf(url)] = true
+		}
+	}
+	if !listed {
+		return snapshot
+	}
+	serves := func(ep *common.NodeUrl) bool {
+		if len(ep.Methods) == 0 {
+			return !claimed[providerOf(ep.Url)]
+		}
+		return slices.Contains(ep.Methods, method)
+	}
+	keep := func(tier []*common.NodeUrl) []*common.NodeUrl {
+		kept := make([]*common.NodeUrl, 0, len(tier))
+		for _, ep := range tier {
+			if serves(ep) {
+				kept = append(kept, ep)
+			}
+		}
+		return kept
+	}
+	primary, backup := keep(snapshot.primary), keep(snapshot.backup)
+	return endpointsSnapshot{primary: primary, backup: backup, byURL: indexEndpoints(primary, backup)}
+}
+
+// candidatesFor is what one selection for a subscription to method reads: the endpoints that may
+// take it (forMethod) and that this subscribe has not tried (without), and every endpoint's rank,
+// read once. Whether a url names the method in rotation is read before the tried urls leave, so a
+// url that names it and failed this subscribe still keeps the method off its provider's urls with no
+// list, as a relay that failed on a provider moves to another provider.
+func (se *subscriptionEndpoints) candidatesFor(method string, tried map[string]struct{}) (endpointsSnapshot, map[string]int) {
+	whole := se.endpointsSnapshot()
+	ranks := se.rankURLs(whole.byURL)
+	return whole.forMethod(method, se.endpointNames.name, ranks).without(tried), ranks
 }
 
 // setEndpoints replaces both tiers and reports whether anything changed.
@@ -646,28 +719,36 @@ func sameEndpointURLs(a, b []*common.NodeUrl) bool {
 	return true
 }
 
-// selectEndpoint selects the endpoint a client's new subscription goes to.
-func (se *subscriptionEndpoints) selectEndpoint(ctx context.Context, clientKey string) (*common.NodeUrl, error) {
-	return se.selectUntriedEndpoint(ctx, clientKey, nil)
+// selectEndpoint selects the endpoint a client's new subscription goes to. method is the subscribe
+// api's name as the spec names it, which a node url's methods list is matched against (forMethod).
+func (se *subscriptionEndpoints) selectEndpoint(ctx context.Context, clientKey, method string) (*common.NodeUrl, error) {
+	return se.selectUntriedEndpoint(ctx, clientKey, method, nil)
 }
 
 // selectUntriedEndpoint is selectEndpoint over the endpoints not in tried, the ones this
-// subscribe has not failed on (subscribeWithFailover). A tried endpoint is left out of every
+// subscribe has not failed on (subscribeWithFailover). An endpoint that may not take method is
+// left out as a tried one is (candidatesFor). A tried endpoint is left out of every
 // step: a sticky one is passed over, and the ranks and the hold-off are read among the rest,
-// so a held-off endpoint is tried before the backup tier when the ready one has failed. Its one
-// error is the exhausted sentence the endpoints were made with, which names no endpoint: the
-// WebSocket manager tells the client that refusal as it is.
-func (se *subscriptionEndpoints) selectUntriedEndpoint(ctx context.Context, clientKey string, tried map[string]struct{}) (*common.NodeUrl, error) {
+// so a held-off endpoint is tried before the backup tier when the ready one has failed. Its
+// error is the exhausted sentence the endpoints were made with, or, when every url's methods
+// list leaves method out, a sentence that says so; neither names an endpoint: the WebSocket
+// manager tells the client that refusal as it is.
+func (se *subscriptionEndpoints) selectUntriedEndpoint(ctx context.Context, clientKey, method string, tried map[string]struct{}) (*common.NodeUrl, error) {
 	// One snapshot for the whole cascade: setEndpoints can swap the tiers underneath
 	// us, and re-reading between tiers could see primary from before the swap and
 	// backup from after.
-	snapshot := se.endpointsSnapshot().without(tried)
-
+	//
 	// One ranking for the whole selection too: a url's state can change while it runs, and the
-	// sticky check and every pass below must read the same one. Without a lookup every url
-	// ranks in rotation and this is the cascade as it always was.
-	ranks := se.rankURLs(snapshot.byURL)
-	candidates := candidateRanks(ranks)
+	// method rule, the sticky check and every pass below must read the same one. Without a lookup
+	// every url ranks in rotation and this is the cascade as it always was.
+	snapshot, ranks := se.candidatesFor(method, tried)
+	if len(snapshot.byURL) == 0 && method != "" && len(tried) == 0 && len(se.endpointsSnapshot().byURL) > 0 {
+		// Every url has a methods list, and none names method (forMethod): nothing is exhausted,
+		// the configuration sends the subscription to no url, and the client is told so rather
+		// than that every endpoint is gone.
+		return nil, fmt.Errorf("no endpoint may take %s: the methods list of every url leaves it out", method)
+	}
+	candidates := candidateRanks(ranks, snapshot.byURL)
 	// And one reading of which urls would refuse the subscription (refusing): asked once a url.
 	open := se.openURLs(snapshot.byURL)
 
@@ -829,12 +910,16 @@ func (se *subscriptionEndpoints) selectFromTiers(ctx context.Context, primary, b
 //
 // subscribe gets each attempt's context: ctx, marked so that a gRPC dial gives up on its first
 // failed connection attempt while another endpoint is left to try (withDialGivingUpOnFailure).
-func (se *subscriptionEndpoints) subscribeWithFailover(ctx context.Context, clientKey string, endpoint *common.NodeUrl, isWrite bool, subscribe func(attemptCtx context.Context, endpoint *common.NodeUrl) error) (*common.NodeUrl, error) {
-	return se.continueSubscribeWalk(ctx, clientKey, endpoint, isWrite, nil, subscribe)
+func (se *subscriptionEndpoints) subscribeWithFailover(ctx context.Context, clientKey, method string, endpoint *common.NodeUrl, isWrite bool, subscribe func(attemptCtx context.Context, endpoint *common.NodeUrl) error) (*common.NodeUrl, error) {
+	return se.continueSubscribeWalk(ctx, clientKey, method, endpoint, isWrite, nil, subscribe)
 }
 
 // subscribeWalk is where a walk stands (subscribeWithFailover): the urls it has tried and the
-// retries it has spent.
+// retries it has spent. The gRPC manager keeps a new subscription's walk past the walk's end, until
+// the stream it placed delivers its first message, so that a stream the node ends before then is
+// that attempt failing and the walk goes on from where it stopped
+// (DirectGRPCSubscriptionManager.moveRefusedStream, MAG-5849). One walk is used by one goroutine at
+// a time.
 type subscribeWalk struct {
 	tried map[string]struct{}
 	used  int
@@ -843,7 +928,7 @@ type subscribeWalk struct {
 // continueSubscribeWalk is subscribeWithFailover from walk on: the urls walk tried are left out, and
 // the retries it spent are spent. A nil walk starts a new one. selectPastWalk gives the walk a
 // client goes on with after a replacement's failed attempts.
-func (se *subscriptionEndpoints) continueSubscribeWalk(ctx context.Context, clientKey string, endpoint *common.NodeUrl, isWrite bool, walk *subscribeWalk, subscribe func(attemptCtx context.Context, endpoint *common.NodeUrl) error) (*common.NodeUrl, error) {
+func (se *subscriptionEndpoints) continueSubscribeWalk(ctx context.Context, clientKey, method string, endpoint *common.NodeUrl, isWrite bool, walk *subscribeWalk, subscribe func(attemptCtx context.Context, endpoint *common.NodeUrl) error) (*common.NodeUrl, error) {
 	retries := se.retryLimit()
 	if walk == nil {
 		walk = &subscribeWalk{}
@@ -857,7 +942,7 @@ func (se *subscriptionEndpoints) continueSubscribeWalk(ctx context.Context, clie
 		// attempt, the only one when no other endpoint is left or the limit allows no retry, waits
 		// for the node instead, as a subscribe with one attempt always did.
 		attemptCtx := ctx
-		if walk.used < retries && se.untriedEndpointLeft(walk.tried) {
+		if walk.used < retries && se.untriedEndpointLeft(method, walk.tried) {
 			attemptCtx = withDialGivingUpOnFailure(ctx)
 		}
 		err := subscribe(attemptCtx, endpoint)
@@ -869,7 +954,7 @@ func (se *subscriptionEndpoints) continueSubscribeWalk(ctx context.Context, clie
 		if ctx.Err() != nil {
 			return nil, err
 		}
-		next := se.nextAfterFailure(ctx, clientKey, isWrite, walk, retries, endpoint.Url, err)
+		next := se.nextAfterFailure(ctx, clientKey, method, isWrite, walk, retries, endpoint.Url, err)
 		if next == nil {
 			return nil, err
 		}
@@ -879,7 +964,7 @@ func (se *subscriptionEndpoints) continueSubscribeWalk(ctx context.Context, clie
 
 // nextAfterFailure is the endpoint a walk goes on to after an attempt failed on url with err, nil
 // when the walk ends there and the client gets err. It spends the retry the attempt cost (walk).
-func (se *subscriptionEndpoints) nextAfterFailure(ctx context.Context, clientKey string, isWrite bool, walk *subscribeWalk, retries int, url string, err error) *common.NodeUrl {
+func (se *subscriptionEndpoints) nextAfterFailure(ctx context.Context, clientKey, method string, isWrite bool, walk *subscribeWalk, retries int, url string, err error) *common.NodeUrl {
 	// Every endpoint asked again with a request the node refused for good would be charged a
 	// failure too: one malformed subscribe would cost each of them a round trip and a failure in
 	// its score.
@@ -913,7 +998,7 @@ func (se *subscriptionEndpoints) nextAfterFailure(ctx context.Context, clientKey
 	if spendsRetry && walk.used >= retries {
 		return nil
 	}
-	next, selectErr := se.selectUntriedEndpoint(ctx, clientKey, walk.tried)
+	next, selectErr := se.selectUntriedEndpoint(ctx, clientKey, method, walk.tried)
 	if selectErr != nil {
 		// Every endpoint failed. The client gets the last one's error, which is also the
 		// attempt its relay record names.
@@ -982,16 +1067,16 @@ func (missed *missedWalk) failed(url string, err error) {
 // every retry, the client would get the replacement's error where main opens the subscription
 // there. So the client makes that attempt, as its last one (830-20). Where its own first choice is
 // a url the replacement failed on, the replacement's attempt was that attempt.
-func (se *subscriptionEndpoints) selectPastWalk(ctx context.Context, clientKey string, missed *missedWalk) (*common.NodeUrl, *subscribeWalk, error) {
+func (se *subscriptionEndpoints) selectPastWalk(ctx context.Context, clientKey, method string, missed *missedWalk) (*common.NodeUrl, *subscribeWalk, error) {
 	retries := se.retryLimit()
 	walk := &subscribeWalk{tried: maps.Clone(missed.tried), used: missed.used}
-	if next := se.nextAfterFailure(ctx, clientKey, false, walk, retries, missed.lastURL, missed.lastErr); next != nil {
+	if next := se.nextAfterFailure(ctx, clientKey, method, false, walk, retries, missed.lastURL, missed.lastErr); next != nil {
 		return next, walk, nil
 	}
 	// Ended on the retry limit alone, not on a failure every endpoint would repeat or a url's own
 	// pool without room (nextAfterFailure).
 	if walk.used >= retries && !se.everyEndpointWouldRefuse(missed.lastErr) && !reserveRefusedForRoom(missed.lastErr) {
-		if own, err := se.selectEndpoint(ctx, clientKey); err == nil {
+		if own, err := se.selectEndpoint(ctx, clientKey, method); err == nil {
 			if _, failed := walk.tried[own.Url]; !failed {
 				return own, walk, nil
 			}
@@ -1024,9 +1109,10 @@ func (se *subscriptionEndpoints) urlInRotation(url string) bool {
 }
 
 // untriedEndpointLeft reports whether an endpoint not in tried is left for selectUntriedEndpoint to
-// pick, in rotation or not.
-func (se *subscriptionEndpoints) untriedEndpointLeft(tried map[string]struct{}) bool {
-	return len(se.endpointsSnapshot().without(tried).byURL) > 0
+// pick for a subscription to method, in rotation or not.
+func (se *subscriptionEndpoints) untriedEndpointLeft(method string, tried map[string]struct{}) bool {
+	snapshot, _ := se.candidatesFor(method, tried)
+	return len(snapshot.byURL) > 0
 }
 
 // retryLimit is the number of retries a new subscription gets after its first attempt fails.

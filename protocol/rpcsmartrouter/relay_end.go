@@ -53,8 +53,9 @@ const (
 	// attemptOutcomeNotSent is an attempt the router gave up on before the request reached the
 	// upstream (requestNeverSent): no provider of the chain has given a definition of the gRPC method
 	// the request needs (routersession.ErrNoMethodDescriptor, MAG-5134), the upstream's lookup of a
-	// type the request names failed (routersession.ErrTypeLookupFailed, MAG-5676), or the request is
-	// not JSON the method's message reads (routersession.ErrGRPCRequestNotValidJSON, MAG-5676). The
+	// type the request names failed (routersession.ErrTypeLookupFailed), or the request is
+	// not JSON the method's message reads (routersession.ErrGRPCRequestNotValidJSON); or a
+	// gRPC subscription request that is its own fault (subscriptionRequestFaultVerdict). The
 	// request never reached the upstream, and nothing counts against it: the attempt has no batch,
 	// no sent_ms, and no error_code that names the upstream.
 	attemptOutcomeNotSent = "not_sent"
@@ -130,6 +131,7 @@ type relayEndAttempt struct {
 	writeOutcome     string        // what the copy says of the transaction, on a write its chain's list reads
 	nodeStatus       int           // a REST write copy's reply status, when it failed with one (readNodeReasons)
 	nodeReason       string        // the start of that reply's body, cut and redacted (readNodeReasons)
+	responseHash     string        // the hash a cross-validated round compared the answer by, in hex (readResponseHashes)
 	latency          time.Duration // zero when unknown
 	returnedToClient bool
 	sent             bool // went out as a dispatch, so batch and sentAfter are known
@@ -139,8 +141,9 @@ type relayEndAttempt struct {
 
 	// Not written: what the relay-level fields are derived from.
 	reply       *pairingtypes.RelayReply
-	statusCode  int    // the reply's HTTP status, which a GraphQL write's rows read beside its body
-	statusBody  []byte // the body of an upstream's error status on a transport attempt (a gateway's 503), read the same way
+	contentHash [32]byte // the success's ResponseHash, zero when nothing was hashed
+	statusCode  int      // the reply's HTTP status, which a GraphQL write's rows read beside its body
+	statusBody  []byte   // the body of an upstream's error status on a transport attempt (a gateway's 503), read the same way
 	routerError *common.RouterError
 	transport   bool // a protocol error: no node reply came back
 	// redirectNotFollowed: the attempt ended on a redirect the REST sender did not follow
@@ -357,6 +360,9 @@ func (a *relayEndAttempt) MarshalZerologObject(event *zerolog.Event) {
 		event.Int("node_status", a.nodeStatus).
 			Str("node_reason", a.nodeReason)
 	}
+	if a.responseHash != "" {
+		event.Str("response_hash", a.responseHash)
+	}
 	if a.errorCode != "" {
 		event.Bool("retryable", a.retryable())
 	}
@@ -471,6 +477,9 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 		end.attempts.readWriteOutcomes(in.protocolMessage, end.stateful)
 		if end.stateful && end.apiInterface == spectypes.APIInterfaceRest {
 			end.attempts.readNodeReasons(logged)
+		}
+		if in.processor.GetSelection() == relaycore.CrossValidation {
+			end.attempts.readResponseHashes()
 		}
 		// An attempt the router never sent asked no upstream, so a relay whose every attempt is one
 		// was rejected before dispatch, not answered by no one (MAG-5134).
@@ -604,6 +613,13 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 		if errors.Is(in.err, chainlib.ErrSubscriptionOverHTTP) {
 			end.status = chainlib.SubscriptionOverHTTPStatus
 		}
+		// Every HTTP listener refuses cross-validation only the caller's headers make impossible with
+		// 400 while the router's result carries 500: the status is the one the client gets (MAG-6223).
+		// REST, JSON-RPC and Tendermint RPC take their listener's status below, which is this 400 too;
+		// GraphQL takes it here.
+		if end.apiInterface != spectypes.APIInterfaceGrpc && errors.Is(cause, chainlib.ErrCrossValidationHeadersAskTooMuch) {
+			end.status = http.StatusBadRequest
+		}
 	}
 	// A failed REST, JSON-RPC or Tendermint RPC request's status is the one the listener answers with
 	// over HTTP, the router's own refusals and replies included (MAG-5255, MAG-5247): the relay's
@@ -691,11 +707,12 @@ func relayEndAttemptsPaired(dispatched []routersession.Dispatch, start time.Time
 // relayEndSuccessAttempt is the attempt a success records.
 func relayEndSuccessAttempt(success *common.RelayResult) relayEndAttempt {
 	return relayEndAttempt{
-		upstream:   relayEndUpstream(success),
-		outcome:    attemptOutcomeOK,
-		latency:    success.AttemptLatency,
-		reply:      success.Reply,
-		statusCode: success.StatusCode,
+		upstream:    relayEndUpstream(success),
+		outcome:     attemptOutcomeOK,
+		latency:     success.AttemptLatency,
+		reply:       success.Reply,
+		statusCode:  success.StatusCode,
+		contentHash: success.ResponseHash,
 	}
 }
 
@@ -768,6 +785,18 @@ func (attempts relayEndAttempts) readWriteOutcomes(protocolMessage chainlib.Prot
 // (MAG-5256 Expected 9).
 const relayEndNodeReasonLimit = 200
 
+// readResponseHashes writes, on a cross-validated relay, each answer's hash: the one its round
+// compared it by, so the attempts that share one gave the same answer (MAG-5347). It is the digest
+// the cross-validation record gives the same provider (crossValidationHashHex). A node error is no
+// answer the round compares, and an empty reply was hashed as nothing: neither has one.
+func (attempts relayEndAttempts) readResponseHashes() {
+	for i := range attempts {
+		if attempts[i].outcome == attemptOutcomeOK {
+			attempts[i].responseHash = crossValidationHashHex(attempts[i].contentHash)
+		}
+	}
+}
+
 // readNodeReasons fills node_status and node_reason on each attempt of a REST write that failed with
 // a reply from its upstream (MAG-5256 Expected 9): the reply's status, and the first 200 bytes of its
 // body, rewritten by logged (a write's signed bytes, which a reply can echo) and redacted before the
@@ -821,6 +850,38 @@ func (attempts relayEndAttempts) notSentCode() string {
 		}
 	}
 	return ""
+}
+
+// relayEndConnectionError is the connection-level verdict of a relay's error (common.DetectConnectionError),
+// read only when one of its attempts went to an upstream and the error is not the router's refusal of
+// a gRPC body the method cannot read (grpcBodyRefused). A relay with no attempt asked no upstream, so
+// no connection of its own failed: its error is the router's refusal of the request, whose text or the
+// parser's error inside it can say "unexpected EOF" (a body cut short, a binary body that is not a
+// protobuf message) or any words the caller wrote. A body refusal's words are the parser's too, beside
+// an attempt that went out: that attempt's own code names its connection's fault. Only the budget
+// running out or the caller going away is read from such an error, and only by its sentinel: its words
+// can be the caller's, so no words in it are read, those two's included.
+func relayEndConnectionError(cause error, attempts relayEndAttempts) *common.RouterError {
+	if cause == nil {
+		return nil
+	}
+	if len(attempts) > attempts.notSent() && !grpcBodyRefused(cause) {
+		return common.DetectConnectionError(cause)
+	}
+	switch {
+	case errors.Is(cause, context.DeadlineExceeded):
+		return common.RouterErrorContextDeadline
+	case errors.Is(cause, context.Canceled):
+		return common.RouterErrorContextCanceled
+	}
+	return nil
+}
+
+// grpcBodyRefused reports whether err is the router's refusal of a gRPC request whose body the
+// method cannot read, the caller's mistake, refused with INVALID_ARGUMENT: JSON that is not JSON the
+// method's message reads or a binary body that is not a protobuf message.
+func grpcBodyRefused(err error) bool {
+	return errors.Is(err, routersession.ErrGRPCRequestNotValidJSON) || errors.Is(err, chainlib.GrpcRequestNotProtobufError)
 }
 
 // retryable is the router's verdict on the attempt's error, the registry's Retryable flag the
@@ -921,7 +982,13 @@ func protocolErrorOutcome(protocolError relaycore.RelayError, ranOutOfRoad bool)
 // relayEndErrorCode names, from the error registry, why a relay that did not end on an answer
 // ended. The first rule that applies wins; docs/RELAY-END-EVENT.md lists them in this order.
 func relayEndErrorCode(cause error, result *common.RelayResult, attempts relayEndAttempts) string {
-	// First: a cross-validation staffing refusal also wraps PairingListEmptyError.
+	// Cross-validation only the caller's own headers make impossible is refused as the caller's to fix
+	// (400 REQUEST_REFUSED, INVALID_ARGUMENT on gRPC; MAG-6223), so the line names the caller's error,
+	// as the reply does. Its cross_validation.reason keeps the staffing reason.
+	if errors.Is(cause, chainlib.ErrCrossValidationHeadersAskTooMuch) {
+		return common.RouterErrorUserInvalidRequest.Name
+	}
+	// Then: a cross-validation staffing refusal also wraps PairingListEmptyError.
 	if result != nil {
 		switch result.CrossValidationFailureReason {
 		case common.CrossValidationReasonInsufficientCapacity, common.CrossValidationReasonInsufficientGroups:
@@ -947,6 +1014,11 @@ func relayEndErrorCode(cause error, result *common.RelayResult, attempts relayEn
 	case errors.Is(cause, chainlib.ErrSubscriptionOverHTTP):
 		// The router refused it, the caller's error (400 REQUEST_REFUSED, MAG-5279).
 		return common.RouterErrorUserInvalidRequest.Name
+	case grpcBodyRefused(cause) && attempts.notSent() == len(attempts):
+		// The router refused a gRPC request whose body the method cannot read, the caller's mistake,
+		// with INVALID_ARGUMENT, and sent it to no upstream: the verdict a not_sent attempt refused the
+		// same way carries. Beside an attempt that went out, the rules below read the attempts.
+		return common.RouterErrorUserInvalidParams.Name
 	}
 	// A relay none of whose attempts went out failed on the router's verdict on them, which their
 	// own error_code leaves out (MAG-5134). Read before the cause's text, which can name a lookup's
@@ -954,7 +1026,7 @@ func relayEndErrorCode(cause error, result *common.RelayResult, attempts relayEn
 	if code := attempts.notSentCode(); code != "" {
 		return code
 	}
-	if connectionError := common.DetectConnectionError(cause); connectionError != nil {
+	if connectionError := relayEndConnectionError(cause, attempts); connectionError != nil {
 		return connectionError.Name
 	}
 	for i := len(attempts) - 1; i >= 0; i-- {
