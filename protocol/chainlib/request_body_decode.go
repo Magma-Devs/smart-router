@@ -29,9 +29,10 @@ var (
 //
 //   - No Content-Encoding, only identity, or no body: the request goes on as it came, without the
 //     Content-Encoding.
-//   - One coding the router decodes, gzip, deflate or br, in any case: decoded. A decoded body over
-//     the body limit is refused as a body over the limit is (fiber.ErrRequestEntityTooLarge, which
-//     each listener answers in its own reply), and a body that does not decode with 400.
+//   - One coding the router decodes, gzip, deflate or br, in any case: decoded. x-gzip is read as
+//     gzip (RFC 9110 8.4.1.3), and brotli as br, as the framework's own Body() read both. A decoded
+//     body over the body limit is refused as a body over the limit is (fiber.ErrRequestEntityTooLarge,
+//     which each listener answers in its own reply), and a body that does not decode with 400.
 //   - More than one coding, or any other: 415, with Accept-Encoding naming the codings the router
 //     decodes.
 func decodeRequestBody(c *fiber.Ctx) error {
@@ -64,11 +65,11 @@ func decodeRequestBody(c *fiber.Ctx) error {
 	var decoded []byte
 	var err error
 	switch codings[0] {
-	case "gzip":
+	case "gzip", "x-gzip":
 		decoded, err = request.BodyGunzipWithLimit(limit)
 	case "deflate":
 		decoded, err = request.BodyInflateWithLimit(limit)
-	case "br":
+	case "br", "brotli":
 		decoded, err = request.BodyUnbrotliWithLimit(limit)
 	default:
 		return refuseRequestBodyCoding(c)

@@ -68,6 +68,8 @@ func TestDecodeRequestBody_TheRouteReadsTheDecodedBody(t *testing.T) {
 		{"gzip", gzipped(plain), []string{"gzip"}, string(plain)},
 		{"deflate", fasthttp.AppendDeflateBytes(nil, plain), []string{"deflate"}, string(plain)},
 		{"br", fasthttp.AppendBrotliBytes(nil, plain), []string{"br"}, string(plain)},
+		{"x-gzip, gzip's other name", gzipped(plain), []string{"x-gzip"}, string(plain)},
+		{"brotli, br's other name", fasthttp.AppendBrotliBytes(nil, plain), []string{"brotli"}, string(plain)},
 		{"a coding in capitals", gzipped(plain), []string{"GZIP"}, string(plain)},
 		{"identity", plain, []string{"identity"}, string(plain)},
 		{"no Content-Encoding", plain, nil, string(plain)},
