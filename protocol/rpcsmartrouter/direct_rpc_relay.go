@@ -375,9 +375,12 @@ func unmarshalEVMResponseData(responseData []byte) (interface{}, error) {
 // extractBlockHeightFromGRPCResponse extracts block height from gRPC response using spec-driven parsing.
 // This follows the same pattern as ChainFetcher.FetchLatestBlockNum() for consistency.
 // Returns 0 if parsing fails or no block height is available in the response.
+// parsing is the request's message carrying the method's descriptor (GrpcMessage.WithParsingData),
+// a copy of its own: the request's message is shared by every provider answering it.
 func extractBlockHeightFromGRPCResponse(
 	responseData []byte,
 	chainMessage chainlib.ChainMessage,
+	parsing *rpcInterfaceMessages.GrpcMessage,
 ) int64 {
 	// Guard: skip block extraction for pathologically large responses (MAG-2557).
 	// Extraction here is not a single parse but a three-step expansion — proto.Unmarshal
@@ -404,11 +407,11 @@ func extractBlockHeightFromGRPCResponse(
 		return 0
 	}
 
-	// Format response for parsing using the chainMessage's RPC type
-	parserInput, err := chainlib.FormatResponseForParsing(
-		&pairingtypes.RelayReply{Data: responseData},
-		chainMessage,
-	)
+	// Format the reply for parsing with the descriptor parsing carries.
+	if len(responseData) == 0 {
+		return 0
+	}
+	parserInput, err := parsing.NewParsableRPCInput(responseData)
 	if err != nil {
 		utils.FormatTrace("failed to format gRPC response for block parsing",
 			utils.LogAttr("error", err))
@@ -1488,24 +1491,26 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 		)
 	}
 
-	// Set parsing data on grpcMessage for block height extraction (QoS sync tracking)
-	// This is required because FormatResponseForParsing needs the method descriptor and formatter
-	// to properly parse the binary protobuf response into JSON for block extraction.
-	// The descriptor comes from the connection's cache. For a JSON request it is there, because
-	// the send resolved it. A binary request goes out without one (invokeRaw), and
-	// relayInnerDirect's streaming check does not wait for it either: it is cached once the
-	// warm-up sweep, a JSON request on the same service (the endpoint poller) or the background
-	// lookup an earlier relay started has resolved it. Until then, and on a node without working
-	// reflection, a binary reply's block is not extracted.
+	// Extract the reply's block height (QoS sync tracking). Parsing the binary protobuf reply into
+	// JSON needs the method's descriptor and a formatter built from it. The descriptor comes from
+	// the connection's cache. For a JSON request it is there, because the send resolved it. A
+	// binary request goes out without one (invokeRaw), and relayInnerDirect's streaming check does
+	// not wait for it either: it is cached once the warm-up sweep, a JSON request on the same
+	// service (the endpoint poller) or the background lookup an earlier relay started has resolved
+	// it. Until then, and on a node without working reflection, a binary reply's block is not
+	// extracted.
+	//
+	// The reply is parsed on a copy of the request's message that carries this connection's
+	// descriptor (WithParsingData). A request answered by several providers at once shares the
+	// message across its relay goroutines, so writing the descriptor onto it here was a data race
+	// (MAG-5680).
+	var latestBlockFromResponse int64
 	if descriptorProvider, ok := d.directConnection.(routersession.GRPCDescriptorProvider); ok {
 		if methodDesc := descriptorProvider.GetCachedMethodDescriptor(methodPath); methodDesc != nil {
-			formatter := createGRPCFormatter(methodDesc)
-			grpcMessage.SetParsingData(methodDesc, formatter)
+			parsing := grpcMessage.WithParsingData(methodDesc, createGRPCFormatter(methodDesc))
+			latestBlockFromResponse = extractBlockHeightFromGRPCResponse(response.Data, chainMessage, parsing)
 		}
 	}
-
-	// Extract block height from gRPC response using spec-driven parsing (for QoS sync tracking)
-	latestBlockFromResponse := extractBlockHeightFromGRPCResponse(response.Data, chainMessage)
 
 	// Build result with response metadata
 	providerAddress := d.upstreamName()

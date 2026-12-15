@@ -1,4 +1,4 @@
-# Per-chain error classification in lava-specs (MAG-4910, revision 19)
+# Per-chain error classification in lava-specs (MAG-4910, revision 20)
 
 Implementation spec. Approval, by Nimrod or Tom: the **contract**, which freezes `schema_version` 1
 so MAG-4898 can start on it: the `errors` section, rows, shapes, classes and reasons, write verdicts
@@ -545,13 +545,20 @@ Checked per interface the row applies to:
 ### 4.4 Source and evidence
 
 `source`: the node software's official definition, on the router's allowlist of node-software and
-protocol-spec origins (MAG-4898 completes it), pinned to a tag or commit; never one vendor's codes,
-wording or fields (R-0.2). CI fetches it at that commit and requires representative replies for
-every matcher and regex alternative (longest-literal check is lint only); each names the node
-software and version it came from, the versions checked. Each new row also needs a production
-example from the last 7 days with its Router-Guid (Q229), kept in the PR's private evidence and never
-in lava-specs, which is public: no documentation or no production example, no row (on a write the
-reply stays may have run). R&D proposes and reviews matchers, classes, reasons and shapes; product
+protocol-spec origins (MAG-4898 completes it; go-ethereum, bor, bsc, op-geth and Erigon join it for
+ETH1's rows, §7 Step 2), pinned to a tag or commit; never one vendor's codes, wording or fields
+(R-0.2). CI fetches it at that commit and requires representative replies for every matcher and
+regex alternative (longest-literal check is lint only); each names the node software and version it
+came from, the versions checked. The node software's documentation, its source included, is what
+admits a row: Q229's rule is "no documentation and no production example → no row" (Omer, 2 Nov),
+so a reply the node software documents gets a row even before production has sent it, and a reply
+no node software documents gets none (on a write it stays may have run). When the logs hold a
+production example from the last 7 days, its Router-Guid goes with the row, kept in the PR's private
+evidence and never in lava-specs, which is public: it shows the reply as it reaches the router, a
+gateway's wrapper or status around the node's words included, and traffic decides which rows go
+first (Avi, 14 Dec 2026). A row moved from router code with no verdict change cites its source the
+same way and passes the family check (§7 Step 1) with no difference from main. R&D proposes and
+reviews matchers, classes, reasons and shapes; product
 (Omer) approves each row's `write` and the chain's `write_rows`, and only those (Q229). The
 validator replays the router's write-safety evidence through each chain's effective policy as write
 copies, with its write rows on, and rejects a policy that gives a fixture a verdict outside the
@@ -885,11 +892,14 @@ coverage at the family stage as well as the final verdict, per interface. One ex
 13 Dec 2026, MAG-5609): the side by side compares only the families whose tables Step 1 moved
 (`SpecRowFamilies`). Every other family's row hits count as `spec_only`, and those counts are left
 out of the windows. Today that's Cardano and Tezos, which have no table in router code, and
-Stellar, whose table came after this spec's baseline and stays in router code. Each includes its
-testnets. MAG-4898's rows on any other family join them as they land, EVM's and Substrate's write
-rows first (MAG-4898 comment 33990), so live traffic checks only the six moved families' rows. The
-other rows are checked by the review of their verdicts against the rulebook, by their fixtures, and
-by the router CI family check above, which compares them with main's verdicts but isn't required.
+Stellar, whose table came after this spec's baseline and moves into its spec before `reads` without
+being compared (Step 2). Each includes its testnets. MAG-4898's rows on any other family join them as
+they land, and so do the rows moved from router code before `reads`, ETH1's geth rows included
+(Step 2): EVM isn't one of the six, because its rows are transport rows in `genericErrorMappings`,
+not a family table. So live traffic checks only the six moved families' rows. The other rows are
+checked by the review of their verdicts against the rulebook, by their fixtures, and by the router
+CI family check above, which compares them with main's verdicts but isn't required; a row copied
+from router code unchanged shows no difference there.
 Adding tables only to compare against, then deleting them with the rest, would add nothing. On a
 moved family, `spec_only` is a real gap and counts.
 
@@ -905,9 +915,18 @@ moved family, `spec_only` is a real gap and counts.
 `all` decides which rows classify; it is not `write_rows`, which alone switches on write verdicts
 read from a body (§2.1). Before `reads`, in this order (Avi, 13 Dec 2026, MAG-5609):
 
-1. MAG-4898's researched rows are on lava-specs main (Step 3), so the windows run once, on the full
-   set. On a family outside the six moved ones, their hits are left out (Step 1): the windows test
-   only the moved families' rows.
+1. All error classification is in the specs (Avi, 14 Dec 2026, MAG-4898 comment 34732), so the
+   windows run once, on the full set: MAG-4898's researched rows (Step 3), and every row still in
+   router code that reads one node software's replies, each in the spec of the chains that node
+   software serves. That covers the geth-wording rows (§10, R-0.2), the REST tier's node-software
+   rows (§10, MAG-5253) and the tables that came after the baseline (Tron, Stellar and Aptos). Only
+   what is router code by design stays there: the prefix (§3.2 steps 1 to 3), the transport rows
+   that read no node software's wording, XRP's four rows (§5.5), the Cosmos broadcast refusal rows
+   (MAG-5606), the §5.2 signatures, the XRPL reader, and a rule that reads the signed transaction's
+   bytes, which no row can (MAG-5268's `insufficient funds` on a type-3 send, which may have run
+   only there). A moved row keeps its router copy until the
+   tables are deleted. On a family outside the six moved ones, the rows' hits are left out (Step 1):
+   the windows test only the moved families' rows.
 2. A router release lets a pinned source's rows act (§5.4). This replaces MAG-2673 as the
    prerequisite Omer set on 17 Nov (§6).
 3. Every deployment pins one lava-specs commit (§6) and keeps it for the length of its windows.
@@ -921,7 +940,8 @@ window passes only on fixtures: one for each interface it names, from its source
 production example (§8.2). Most write rows will pass this way, because 7 days of writes won't hit
 them. Rollback before deletion = previous setting; after deletion = previous router release. The
 six moved families' tables and the 41 code verdict definitions are deleted in the release after
-`all` has passed one canary. The tables that came later are an open decision (§10). The families
+`all` has passed one canary, with the router copies of every row moved before `reads` (item 1). The
+families
 stay (`rootChainFamilies`, `resolveChainFamily`): the fault axis, transport rows, signatures, the
 XRPL reader and `IsSolanaFamily` read them.
 
@@ -953,7 +973,7 @@ they read, ship before MAG-5258's new success rate.
   `CODEOWNERS` file names the owners teams (spec owners, write-safety owners, product, R&D); since
   it can't target a JSON section, the required checks compute what changed and demand the right
   approval on the current head.
-- Source evidence, production examples included (§4.4); every root and descendant policy passes
+- Source evidence, and a production example where the logs hold one (§4.4); every root and descendant policy passes
   validation and compatibility before it merges, so any commit a deployment pins has passed them.
 - R&D review (required check) for a new verdict, a class or reason change or a shape change in any
   chain's effective policy; also fails a migrated verdict whose class and reason no longer give the
@@ -1166,18 +1186,18 @@ description names the rule (`stateful`).
 | Retry by class on JSON-RPC and Tendermint (§3.3; main lets a 5xx decide, a caller's mistake apart since #723; MAG-5248 item 5) | a spec relies on a `C2` row under a JSON-RPC 5xx |
 | MAG-5324's acceptance would stop reading grpc-go's "unexpected HTTP status code received from server: NNN", which §3.1 reads as the HTTP status (Part III D12): reconcile MAG-5324 with MAG-5132 | MAG-5324 ships |
 | Per-method empty shapes and never-cache fields (R-F; Part II §7): a later `schema_version`, with MAG-5249 and MAG-5123 | a chain needs them in its spec |
-| R-0.2: the generic geth-wording rows (in `genericErrorMappings`, minus the rate-limit rows MAG-5248 removes and the already-known rows MAG-5242 moves) move to ETH1, after 30 days of hits data; the 17 specs that serve `eth_*` without reaching ETH1 (TRX, VECHAIN, ACA, QUAI, HYPERLIQUID, …) get an import or their own rows first; the router's vendor rows (Alchemy `-32600`, QuickNode's `blocked …` row) go with MAG-5248 (decided 12 Nov) | those behaviour changes ship |
-| REST: the generic table's seven node-software text rows become chain rows (COSMOSSDK `rest`, POLKADOTASSETHUB, POLYMESH, EOS, MULTIVERSX) under MAG-5253 | MAG-5253 ships |
+| R-0.2: the generic geth-wording rows (in `genericErrorMappings`, minus the rate-limit rows MAG-5248 removes and the already-known rows MAG-5242 moves) move to ETH1 before `reads` (§7 Step 2; Avi, 14 Dec 2026, MAG-4898 comment 34732), not after 30 days of hits data; first a router release puts go-ethereum, bor, bsc, op-geth and Erigon on the allowlist (§4.4), and the 17 specs that serve `eth_*` without reaching ETH1 (TRX, VECHAIN, ACA, QUAI, HYPERLIQUID, …) get an import or their own rows; the router's vendor rows (Alchemy `-32600`, QuickNode's `blocked …` row) go with MAG-5248 (decided 12 Nov) | Step 2 `reads` |
+| REST: the generic table's seven node-software text rows become chain rows (COSMOSSDK `rest`, POLKADOTASSETHUB, POLYMESH, EOS, MULTIVERSX) under MAG-5253 | Step 2 `reads` (§7) |
 | bitcoind `-8` (`C3` `behind`, Q146) and `-5` rows for BTC's spec (MAG-4448's open part); Solana `-32009` as `C3` `not_found` (MAG-5279) | MAG-4898's Bitcoin and Solana rows |
 | Initial write-method table | Step 0 write guards ship |
 | Docs: verdict names can come from a chain's spec, with no number (`ERROR-REGISTRY-DESIGN.md`, public docs, and `docs/RELAY-END-EVENT.md`'s `error_code` field say "error registry name") | Step 2 |
-| Source evidence and production examples for migrated rows; the R&D owners team for verdict, class, reason and shape review | Step 1 |
+| Source evidence for migrated rows, with a production example where the logs hold one (§4.4); the R&D owners team for verdict, class, reason and shape review | Step 1 |
 | Signing, so a policy can act from any source (§5.4): MAG-5612, a later ticket | rows must act from a source that isn't pinned |
 | MAG-5609: a release in which a pinned source's rows act (§5.4). The gate moved here from MAG-2673 (Nimrod, in the epic), which closed 13 Dec without tags, a change log per tag or the dashboard view of the loaded version: the commit each deployment pins is the version (§6). MAG-2673 was the prerequisite Omer set for rows acting on live traffic (17 Nov; §6), and this gate replaces it (Avi, 13 Dec). Images after v1.8.0 carry no specs (Nimrod, 8 Dec, MAG-6194; §6), so on them no row acts until it ships | Step 2 `reads` |
 | MAG-4898's researched rows on lava-specs main (§7 Step 3; Avi, 13 Dec 2026) | Step 2 `reads` |
 | lava-specs main is unprotected (13 Dec 2026: no ruleset, no required checks or reviews). Once a pinned commit's rows act, §8.1's required checks and owner reviews are what proves a row was approved (§5.4), so they must be enforced on main | Step 2 `reads` |
 | How the gate proves a pinned commit is on lava-specs main (§5.4). The URL can't show it: GitHub serves an open PR's head and a fork's commits under the lava-specs URL. The router could ask the repository at boot (GitHub's compare API, with the router's `--github-token`) and count the rows of a commit main doesn't contain, or the review of each pin could be the only check | Step 2 `reads` |
-| Router tables that came after this spec's baseline (Tron, Stellar and Aptos; `familiesNotYetInSpecs` in `family_spec_rows_test.go`) stay in router code, and the side by side doesn't compare them (`SpecRowFamilies`). Either they move into their specs, or the "tables deleted" setting keeps them (#661 review) | tables deleted |
+| Router tables that came after this spec's baseline (Tron, Stellar and Aptos; `familiesNotYetInSpecs` in `family_spec_rows_test.go`) move into their specs, and their router copies are deleted with the other tables (Avi, 14 Dec 2026, MAG-4898 comment 34732; #661 review). The side by side doesn't compare them (`SpecRowFamilies`), so their hits stay out of the windows (§7 Step 1) | Step 2 `reads` |
 | `source="client"` in infra's `docs/SLA-QUERIES.md` and `scripts/investigate.py` and in the dashboard's error pivots (§7 Step 0), in place of today's `source=~"client\|"`: MAG-5598's infra and dashboard steps, once the fleet is on v1.7.4 or later | Step 0's `source` label ships on every router |
 | Signature, duplicate and shape candidates per interface (§5.2, §2.4): MAG-4898's evidence for each | each ships |
 | create-spec agent keeps unknown keys in update modes by construction; new-chain mode needs a template (MAG-4898 part 3); add a test in `scripts/test_*.sh` | Step 3 |
@@ -1302,3 +1322,20 @@ is open (§5.4, §6, §8.2, §10).
 It also adds three open decisions: lava-specs main is unprotected, how the gate proves a pinned
 commit is on main, and the router tables added after the baseline (§10). The `schema_version` 1
 contract doesn't change.
+
+Revision 20 records Avi's 14 Dec decisions on Anna's MAG-4898 scope question (comment 34652,
+answered in 34732):
+- All error classification is in the specs before `reads` (§7 Step 2), ETH1 included. The
+  geth-wording rows move to ETH1 then, not after 30 days of hits data (§10, R-0.2) or at the tables'
+  deletion (MAG-5268 comment 34425), behind a router release that puts go-ethereum, bor, bsc,
+  op-geth and Erigon on the allowlist (§4.4). The REST tier's node-software rows and the tables
+  that came after the baseline (Tron, Stellar, Aptos) move too, which settles revision 19's open
+  decision on those tables (§10).
+- A row stands on the node software's documentation (§4.4). Q229's rule is "no documentation and no
+  production example → no row" (Omer, 2 Nov). Until this revision §4.4 read it as "no
+  documentation or no production example", which left a reply the node software documents, but
+  production hadn't sent in the last 7 days, misread for good (geth's blob refusals, for one). A
+  production example goes with the row's private evidence when the logs hold one. A row moved from
+  router code cites its source and passes the family check with no difference from main (§7 Step 1).
+
+The `schema_version` 1 contract doesn't change.

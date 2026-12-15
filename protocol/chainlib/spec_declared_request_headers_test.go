@@ -1,7 +1,9 @@
 package chainlib
 
 import (
+	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
@@ -12,8 +14,8 @@ import (
 )
 
 // The three request-header directives a spec can declare, plus a header it does not declare.
-// HandleHeaders lowercases the caller's header before looking it up and looks the spec's name up as
-// written, so the declared names are lowercase, as in every spec.
+// Header names are case-insensitive: the parser keys the spec's names lowercase and lowercases the
+// caller's before the lookup (MAG-6299), so the case either side writes does not matter.
 const (
 	specHeaderPassed     = "x-spec-passed"
 	specHeaderOverridden = "x-spec-overridden"
@@ -26,17 +28,32 @@ const (
 // Tendermint (none on lava-specs main either, checked 2026-11-08), so the declarations are added here.
 func specWithRequestHeaders(t *testing.T, specIndex, apiInterface string) spectypes.Spec {
 	t.Helper()
-	spec, err := specutils.GetSpecFromLocalDirs([]string{"../../specs/"}, specIndex)
-	require.NoError(t, err)
+	return specWithRequestHeadersNamed(t, specIndex, apiInterface, func(name string) string { return name })
+}
+
+// specWithRequestHeadersNamed is specWithRequestHeaders with each declared name passed through
+// spell first, so a test can declare the same three headers in another case.
+func specWithRequestHeadersNamed(t *testing.T, specIndex, apiInterface string, spell func(string) string) spectypes.Spec {
+	t.Helper()
+	var spec spectypes.Spec
+	if apiInterface == spectypes.APIInterfaceGraphQL {
+		// No bundled spec has a GraphQL collection. graphqlTestSpec has the shape of lava-specs
+		// sui.json's.
+		spec = graphqlTestSpec()
+	} else {
+		var err error
+		spec, err = specutils.GetSpecFromLocalDirs([]string{"../../specs/"}, specIndex)
+		require.NoError(t, err)
+	}
 	declaredOn := 0
 	for _, collection := range spec.ApiCollections {
 		if collection.CollectionData.ApiInterface != apiInterface {
 			continue
 		}
 		collection.Headers = append(collection.Headers,
-			&spectypes.Header{Name: specHeaderPassed, Kind: spectypes.Header_pass_send},
-			&spectypes.Header{Name: specHeaderOverridden, Kind: spectypes.Header_pass_override, Value: "from-spec"},
-			&spectypes.Header{Name: specHeaderNullified, Kind: spectypes.Header_pass_nullify},
+			&spectypes.Header{Name: spell(specHeaderPassed), Kind: spectypes.Header_pass_send},
+			&spectypes.Header{Name: spell(specHeaderOverridden), Kind: spectypes.Header_pass_override, Value: "from-spec"},
+			&spectypes.Header{Name: spell(specHeaderNullified), Kind: spectypes.Header_pass_nullify},
 		)
 		declaredOn++
 	}
@@ -74,26 +91,28 @@ func requireSpecHeadersApplied(t *testing.T, headers []pairingtypes.Metadata) {
 	require.Empty(t, sent.Values(undeclaredHeader), "a header the spec does not declare is not sent")
 }
 
-// TestSpecDeclaredRequestHeadersAreSentOnEveryInterface pins MAG-3079: a request header the spec
-// declares is applied the same way on all four interfaces. JSON-RPC and Tendermint filtered the
-// headers correctly and then wrote them to a copy of the request element (the range variable),
-// while the message sent to the node was built from the element itself, so they sent none; a
-// batch sent none on any path, because the batch message never carried headers.
-func TestSpecDeclaredRequestHeadersAreSentOnEveryInterface(t *testing.T) {
+// requestHeaderCase is one request shape the header tests parse: a spec, an interface, and the
+// url, connection type and body ParseMsg reads.
+type requestHeaderCase struct {
+	name           string
+	specIndex      string
+	apiInterface   string
+	url            string
+	connectionType string
+	body           string
+}
+
+// requestHeaderCases covers the five interfaces, a batch where the interface has one, and the
+// Tendermint URI form. GraphQL applies the headers on its own path (once per root field), so it has
+// a case of its own.
+func requestHeaderCases() []requestHeaderCase {
 	const (
 		ethBlockNumber = `{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}`
 		ethChainID     = `{"jsonrpc":"2.0","id":2,"method":"eth_chainId","params":[]}`
 		tmStatus       = `{"jsonrpc":"2.0","id":1,"method":"status","params":[]}`
 		tmAbciInfo     = `{"jsonrpc":"2.0","id":2,"method":"abci_info","params":[]}`
 	)
-	cases := []struct {
-		name           string
-		specIndex      string
-		apiInterface   string
-		url            string
-		connectionType string
-		body           string
-	}{
+	return []requestHeaderCase{
 		{name: "jsonrpc", specIndex: "ETH1", apiInterface: spectypes.APIInterfaceJsonRPC, connectionType: http.MethodPost, body: ethBlockNumber},
 		{name: "jsonrpc batch", specIndex: "ETH1", apiInterface: spectypes.APIInterfaceJsonRPC, connectionType: http.MethodPost, body: "[" + ethBlockNumber + "," + ethChainID + "]"},
 		{name: "tendermintrpc", specIndex: "COSMOSHUB", apiInterface: spectypes.APIInterfaceTendermintRPC, body: tmStatus},
@@ -101,14 +120,56 @@ func TestSpecDeclaredRequestHeadersAreSentOnEveryInterface(t *testing.T) {
 		{name: "tendermintrpc batch", specIndex: "COSMOSHUB", apiInterface: spectypes.APIInterfaceTendermintRPC, body: "[" + tmStatus + "," + tmAbciInfo + "]"},
 		{name: "rest", specIndex: "COSMOSHUB", apiInterface: spectypes.APIInterfaceRest, url: "/cosmos/base/tendermint/v1beta1/blocks/latest", connectionType: http.MethodGet},
 		{name: "grpc", specIndex: "COSMOSHUB", apiInterface: spectypes.APIInterfaceGrpc, url: "cosmos.base.tendermint.v1beta1.Service/GetLatestBlock"},
+		{name: "graphql", specIndex: "SUI", apiInterface: spectypes.APIInterfaceGraphQL, connectionType: graphqlConnectionType, body: `{"query":"{ chainIdentifier }"}`},
 	}
-	for _, tc := range cases {
+}
+
+// TestSpecDeclaredRequestHeadersAreSentOnEveryInterface pins MAG-3079: a request header the spec
+// declares is applied the same way on every interface. JSON-RPC and Tendermint filtered the
+// headers correctly and then wrote them to a copy of the request element (the range variable),
+// while the message sent to the node was built from the element itself, so they sent none; a
+// batch sent none on any path, because the batch message never carried headers.
+func TestSpecDeclaredRequestHeadersAreSentOnEveryInterface(t *testing.T) {
+	for _, tc := range requestHeaderCases() {
 		t.Run(tc.name, func(t *testing.T) {
 			chainParser := parserForSpec(t, tc.apiInterface, specWithRequestHeaders(t, tc.specIndex, tc.apiInterface))
 			chainMessage, err := chainParser.ParseMsg(tc.url, []byte(tc.body), tc.connectionType, callerHeaders(), extensionslib.ExtensionInfo{LatestBlock: 0})
 			require.NoError(t, err)
 			requireSpecHeadersApplied(t, chainMessage.GetRPCMessage().GetHeaders())
 		})
+	}
+}
+
+// TestSpecHeaderNamesAreCaseInsensitive pins MAG-6299: a spec that declares a request header with
+// capital letters ("X-Block-Height", Algorand's "X-Algo-API-Token") applies it like the lowercase
+// spelling, whatever case the caller sends. The parser stored the spec's name as written and
+// lowercased only the caller's, so a pass_send header with a capital was never forwarded: the node
+// answered as if the caller had not asked (latest state for a past height, no API token).
+func TestSpecHeaderNamesAreCaseInsensitive(t *testing.T) {
+	spellings := map[string]func(string) string{
+		"upper":      strings.ToUpper,
+		"title case": http.CanonicalHeaderKey,
+	}
+	callerSpellings := map[string]func(string) string{
+		"lowercase":  strings.ToLower,
+		"upper":      strings.ToUpper,
+		"title case": http.CanonicalHeaderKey,
+	}
+	for specName, spell := range spellings {
+		for callerName, callerSpell := range callerSpellings {
+			for _, tc := range requestHeaderCases() {
+				t.Run(fmt.Sprintf("spec %s, caller %s, %s", specName, callerName, tc.name), func(t *testing.T) {
+					chainParser := parserForSpec(t, tc.apiInterface, specWithRequestHeadersNamed(t, tc.specIndex, tc.apiInterface, spell))
+					caller := callerHeaders()
+					for i := range caller {
+						caller[i].Name = callerSpell(caller[i].Name)
+					}
+					chainMessage, err := chainParser.ParseMsg(tc.url, []byte(tc.body), tc.connectionType, caller, extensionslib.ExtensionInfo{LatestBlock: 0})
+					require.NoError(t, err)
+					requireSpecHeadersApplied(t, chainMessage.GetRPCMessage().GetHeaders())
+				})
+			}
+		}
 	}
 }
 
