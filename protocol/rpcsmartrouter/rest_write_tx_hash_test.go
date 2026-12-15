@@ -1193,6 +1193,54 @@ func TestRESTWriteTxHash_TronJSONSignedForAnotherRawDataIsAKnownResidual(t *test
 	require.Equal(t, restTxTronMainnetTxID, server.writeTxHash(protocolMessage, nil), "with no reply, the formula's")
 }
 
+// An owner_address of another length than an address's names no hash, and is not decoded: the real
+// mainnet transfer names its hash with its owner in base58check (visible true) and in hex, and its
+// owner is decoded; with the owner one character shorter or longer in base58check, or one byte in
+// hex, it names none, and that text is never decoded.
+func TestRESTWriteTxHash_TronOwnerAddressIsReadOnlyAtAnAddressLength(t *testing.T) {
+	var read []string
+	readBase58, readHex := tronOwnerBase58Decode, tronOwnerHexDecode
+	t.Cleanup(func() { tronOwnerBase58Decode, tronOwnerHexDecode = readBase58, readHex })
+	tronOwnerBase58Decode = func(text string) ([]byte, error) {
+		read = append(read, text)
+		return readBase58(text)
+	}
+	tronOwnerHexDecode = func(text string) ([]byte, error) {
+		read = append(read, text)
+		return readHex(text)
+	}
+
+	const base58Owner, hexOwner = "TXcdy8VnfkXMwfthTCqnrsTMsjjSnPESNc", "41ed6edf8c2c177b62c0873d754e2fdc554698016e"
+	require.Len(t, base58Owner, tronBase58AddressLength, "the case under test: an address in base58check")
+	require.Len(t, hexOwner, tronHexAddressLength, "the case under test: an address in hex")
+	tail := `,"raw_data_hex":"` + restTxTronMainnetRawData + `","signature":["` + restTxTronMainnetSignature + `"]}`
+	for _, c := range []struct {
+		name, body, owner string
+		others            []string
+	}{
+		{"base58check", `{"visible":true,"raw_data":` + restTxTronMainnetVisibleRawDataJSON + tail, base58Owner, []string{base58Owner[:len(base58Owner)-1], base58Owner + "z"}},
+		{"hex", `{"raw_data":` + restTxTronMainnetRawDataJSON + tail, hexOwner, []string{hexOwner[:len(hexOwner)-2], hexOwner + "00"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			read = nil
+			hash, ok := restWriteTxHash("TRX", "/wallet/broadcasttransaction", []byte(c.body))
+			require.True(t, ok, "the case under test: the real owner names the hash")
+			require.Equal(t, restTxTronMainnetTxID, hash)
+			require.Contains(t, read, c.owner, "the case under test: the owner is decoded")
+
+			for _, other := range c.others {
+				otherBody := strings.Replace(c.body, `"owner_address":"`+c.owner+`"`, `"owner_address":"`+other+`"`, 1)
+				require.NotEqual(t, c.body, otherBody)
+				read = nil
+				hash, ok := restWriteTxHash("TRX", "/wallet/broadcasttransaction", []byte(otherBody))
+				require.False(t, ok, "an owner of %d characters", len(other))
+				require.Empty(t, hash)
+				require.NotContains(t, read, other, "an owner of %d characters is not decoded", len(other))
+			}
+		})
+	}
+}
+
 // TestRESTWriteTxFormulasAreLavaSpecsWrites checks the REST submits that name a hash against
 // lava-specs:
 //   - every chain and path restWriteSubmits names, and every chain in cosmosRESTChains or

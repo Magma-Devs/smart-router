@@ -884,16 +884,29 @@ func tronBroadcastTxID(body []byte) (string, bool) {
 	return txID, true
 }
 
-// tronAddressPrefix is the byte a Tron address's 20 bytes follow, and tronAddressSize its size.
+// tronAddressPrefix is the byte a Tron address's 20 bytes follow, and tronAddressSize its size. In
+// text an address is tronHexAddressLength hex digits, or tronBase58AddressLength characters of
+// base58check: its 21 bytes and a 4-byte checksum, which with the prefix 0x41 always take 34.
 const (
-	tronAddressPrefix = 0x41
-	tronAddressSize   = 21
+	tronAddressPrefix       = 0x41
+	tronAddressSize         = 21
+	tronHexAddressLength    = 2 * tronAddressSize
+	tronBase58AddressLength = 34
+)
+
+// tronOwnerBase58Decode and tronOwnerHexDecode read an owner_address's text, in base58check and in
+// hex. tronBroadcastOwner calls them through these variables, which a test replaces to see the texts
+// they read.
+var (
+	tronOwnerBase58Decode = base58Decode
+	tronOwnerHexDecode    = hex.DecodeString
 )
 
 // tronBroadcastOwner is the owner_address of the one contract in a broadcasttransaction body's
 // raw_data, read as java-tron reads it (Util.getVisiblePost, then JsonFormat): in hex, or in
 // base58check where the body's visible is true. ok is false for a raw_data with other than one
-// contract, which java-tron refuses, and for a visible or an address in any other form.
+// contract, which java-tron refuses, and for a visible or an address in any other form. A text of
+// another length than an address's is no address, and is not decoded.
 func tronBroadcastOwner(body []byte) ([]byte, bool) {
 	visible := false
 	if raw, written := jsonRawField(body, "visible"); written {
@@ -917,13 +930,19 @@ func tronBroadcastOwner(body []byte) ([]byte, bool) {
 	}
 	var owner []byte
 	if visible {
-		decoded, err := base58Decode(ownerText)
+		if len(ownerText) != tronBase58AddressLength {
+			return nil, false
+		}
+		decoded, err := tronOwnerBase58Decode(ownerText)
 		if err != nil || len(decoded) != tronAddressSize+4 || base58CheckEncode(nil, decoded[:tronAddressSize]) != ownerText {
 			return nil, false
 		}
 		owner = decoded[:tronAddressSize]
 	} else {
-		decoded, err := hex.DecodeString(ownerText)
+		if len(ownerText) != tronHexAddressLength {
+			return nil, false
+		}
+		decoded, err := tronOwnerHexDecode(ownerText)
 		if err != nil {
 			return nil, false
 		}
