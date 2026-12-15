@@ -1423,7 +1423,8 @@ type nodeUrlOutcome struct {
 	verified common.NodeUrl
 	// unlisted are the url's checks outside its methods list, by verdictKey, with the method the list
 	// leaves out: asked anyway (leaveToSiblings), taken from another url (resolveBorrowed), or asked
-	// after all (askItself). settleUnlisted reads their verdicts once the pass is over.
+	// after all (askItself). settleIdentity and settleUnlisted read their verdicts once the pass is
+	// over.
 	unlisted map[string]string
 }
 
@@ -1645,8 +1646,8 @@ func admit(outcomes []nodeUrlOutcome, logRefusals bool) (ProviderAdmission, erro
 //
 // A url whose methods list leaves out a check's method takes another url's verdict for it once
 // every url is verified (resolveBorrowed, MAG-5861), and is asked the ones it could not take in a
-// second round over the same connections (askItself). Every check outside a url's list is then
-// read (settleUnlisted).
+// second round over the same connections (askItself). The checks of the node's chain and every
+// other check outside a url's list are then read (settleIdentity, settleUnlisted).
 func (cf *ChainFetcher) verifyNodeUrls(ctx context.Context, opts verifyOptions) []nodeUrlOutcome {
 	outcomes := make([]nodeUrlOutcome, len(cf.endpoint.NodeUrls))
 	cover := cf.methodCoverOf()
@@ -1675,6 +1676,7 @@ func (cf *ChainFetcher) verifyNodeUrls(ctx context.Context, opts verifyOptions) 
 		}
 		outcomes[index] = group.verify(ctx, index, cf.endpoint.NodeUrls[index], opts, opts.kept(index), cover)
 	})
+	settleIdentity(outcomes)
 	resolveBorrowed(outcomes, opts)
 	inEachGroup(func(group *connectionGroup, index int) { group.askItself(ctx, &outcomes[index]) })
 	for index := range outcomes {

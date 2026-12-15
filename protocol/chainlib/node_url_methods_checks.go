@@ -25,7 +25,9 @@ import (
 // read as the rulebook reads a boot check (Q156, settleUnlisted): a node that does not know the
 // method fails only that method's route, which the list already keeps off the url, so the url keeps
 // its listed methods; a wrong value fails the url, as before; a verdict that decided nothing holds
-// the url as a route's last url until the check passes.
+// the url as a route's last url until the check passes. A check of the chain is the exception to the
+// first: a node that does not know the method cannot tell its chain, and passes only when another
+// url of its provider entry passed the check itself (settleIdentity).
 //
 // A check needs the method it calls, and a check measured from the chain head needs the head
 // read's method as well. Leaving either out of the list puts the check outside it.
@@ -267,7 +269,7 @@ func (e *unlistedMethodFailure) Unwrap() error { return e.err }
 // removes the last provider that can serve a method).
 //
 // A method-unknown failure costs the url what a Warning check costs: nothing, and it is published
-// (admit's warning, the health row). A failure that decided nothing is undecided: it holds the url
+// (admit's warning, the health row), but on a check of the node's chain, which settleIdentity reads. A failure that decided nothing is undecided: it holds the url
 // out of rotation, still a route's last url, and a retry runs it on the backoff (holdsUndecided). A
 // wrong value fails the url as it always has. The reading rests on the verdict alone, so a verdict a
 // retry keeps reads as it did when it ran; only one that ran this pass is logged.
@@ -280,6 +282,11 @@ func settleUnlisted(checks []checkOutcome, unlisted map[string]string, logName s
 		check := &checks[i]
 		switch readUnlisted(check.err) {
 		case unlistedMethodUnknown:
+			if chainIdentity(check.verification) {
+				// The node cannot tell its chain: settleIdentity reads it, and it costs no less than a
+				// wrong value here.
+				continue
+			}
 			check.verification.Severity = spectypes.ParseValue_Warning
 			var settled *unlistedMethodFailure
 			if !errors.As(check.err, &settled) {
@@ -323,6 +330,71 @@ func chainUnconfirmed(outcome nodeUrlOutcome) bool {
 	return slices.ContainsFunc(outcome.checks, func(check checkOutcome) bool {
 		return check.checkedAt == "" && check.err != nil && chainIdentity(check.verification)
 	})
+}
+
+// unverifiedChain is a check of the node's chain a url fails: its node does not know the method,
+// which the url's methods list leaves out, and no other url of the provider passed the check itself.
+type unverifiedChain struct {
+	method string
+	err    error
+}
+
+func (e *unverifiedChain) Error() string {
+	return fmt.Sprintf("its chain cannot be verified: the node does not know %s, which the url's methods list leaves out, and no other url of the provider passed the check: %s", e.method, e.err)
+}
+func (e *unverifiedChain) Unwrap() error { return e.err }
+
+// settleIdentity reads, once every url is verified, a check of the node's chain (chainIdentity) a
+// url was asked although its methods list leaves out the method, when the node says it does not
+// know the method. The url's own answer decides whenever it gives one: the chain's value passes, a
+// wrong value refuses the url, and an answer that decided nothing holds it (settleUnlisted). A node
+// that does not know the method cannot tell its chain. The check passes when another url of the
+// provider entry passed it itself in this pass: the urls of one entry are one node (urls that act
+// as independent nodes go in separate entries), and that url's node told the chain. The verdict is
+// then that url's (checkedAt). With no such url, the url's chain cannot be verified, and the url is
+// refused as it was before methods lists restricted the router's checks.
+func settleIdentity(outcomes []nodeUrlOutcome) {
+	for index := range outcomes {
+		outcome := &outcomes[index]
+		for i := range outcome.checks {
+			check := &outcome.checks[i]
+			method, outside := outcome.unlisted[verdictKey(check.verification)]
+			if !outside || check.checkedAt != "" || !chainIdentity(check.verification) || !nodeSaysMethodUnknown(check.err) {
+				continue
+			}
+			if at, passed := chainPassedAt(outcomes, index, check.verification); passed {
+				check.err, check.checkedAt = nil, at
+				utils.FormatInfo("this node url's chain is its provider's: its node does not know a method of the chain's check, which its methods list leaves out, and another url of the provider passed the check",
+					utils.LogAttr("endpoint", outcome.logName()),
+					utils.LogAttr("verification", check.verification.Name),
+					utils.LogAttr("method", method),
+					utils.LogAttr("checkedAt", at),
+				)
+				continue
+			}
+			var unverified *unverifiedChain
+			if !errors.As(check.err, &unverified) {
+				check.err = &unverifiedChain{method: method, err: check.err}
+			}
+		}
+	}
+}
+
+// chainPassedAt names a url of the provider, other than the one at index, that passed verification
+// itself in this pass.
+func chainPassedAt(outcomes []nodeUrlOutcome, index int, verification VerificationContainer) (string, bool) {
+	key := verdictKey(verification)
+	for position, other := range outcomes {
+		if position == index || other.err != nil {
+			continue
+		}
+		for _, check := range other.checks {
+			if check.checkedAt == "" && check.err == nil && verdictKey(check.verification) == key {
+				return other.logName(), true
+			}
+		}
+	}
+	return "", false
 }
 
 // resolveBorrowed gives each check a url left to another url that url's verdict in this pass,

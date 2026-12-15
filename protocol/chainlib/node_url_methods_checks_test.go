@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/stretchr/testify/require"
@@ -339,19 +340,26 @@ func TestSettleUnlisted_AdmitsAsTheRulebookReadsABootCheck(t *testing.T) {
 	}
 
 	t.Run("the node does not know the method: the url keeps its listed methods", func(t *testing.T) {
-		admission, check := admitted(t, chainID, failedFor(ReasonNodeError, answeredWith(common.RouterErrorNodeMethodNotFound, errors.New("method not found"))))
+		admission, check := admitted(t, trustlessRPC(), methodUnknown())
 		require.False(t, admission.URLRefused(0))
 		require.False(t, admission.URLHeld(0))
-		require.Equal(t, []Warning{{Check: "chain-id"}}, admission.Warnings(), "published, switching nothing off")
+		require.Equal(t, []Warning{{Check: "trustless-rpc"}}, admission.Warnings(), "published, switching nothing off")
 		require.Empty(t, admission.Retries(), "nothing to run again: the list keeps the method off the url")
 		require.False(t, admission.URLRefusalRan(0))
 		require.Contains(t, check.err.Error(), "costs this url nothing")
 
 		// A retry that keeps the verdict reads it alike, and says so once.
-		again := []checkOutcome{{verification: chainID, err: check.err, kept: true}}
-		settleUnlisted(again, map[string]string{verdictKey(chainID): "eth_chainId"}, "p/restricted")
+		again := []checkOutcome{{verification: trustlessRPC(), err: check.err, kept: true}}
+		settleUnlisted(again, map[string]string{verdictKey(trustlessRPC()): "eth_getCode"}, "p/restricted")
 		require.Equal(t, spectypes.ParseValue_Warning, again[0].verification.Severity)
 		require.Equal(t, check.err.Error(), again[0].err.Error())
+	})
+
+	t.Run("a node that does not know the chain's method is no warning: settleIdentity reads it", func(t *testing.T) {
+		admission, check := admitted(t, chainID, methodUnknown())
+		require.Equal(t, spectypes.ParseValue_Fail, EffectiveSeverity(check.verification))
+		require.True(t, admission.URLRefused(0), "left alone, it refuses the url")
+		require.Empty(t, admission.Warnings())
 	})
 
 	t.Run("a verdict that decided nothing holds the url as a route's last url", func(t *testing.T) {
@@ -393,6 +401,96 @@ func TestSettleUnlisted_AdmitsAsTheRulebookReadsABootCheck(t *testing.T) {
 		checks := []checkOutcome{{verification: chainID, err: failedFor(ReasonRequestFailed, errors.New("500 Internal Server Error"))}}
 		settleUnlisted(checks, nil, "p/restricted")
 		admission, _ := admissionFrom([]nodeUrlOutcome{{url: restricted, served: restricted, checks: checks}})
+		require.True(t, admission.URLRefused(0))
+	})
+}
+
+// A url's own node answers for its chain: the chain's value passes, a wrong value refuses the url,
+// an answer that decided nothing holds it. A node that answers only the listed methods cannot tell
+// its chain: its check passes when another url of the provider entry passed it itself (one entry,
+// one node), and refuses the url otherwise (settleIdentity).
+func TestSettleIdentity(t *testing.T) {
+	restricted := common.NodeUrl{Url: "http://restricted:8545", Methods: []string{"eth_call"}}
+	pass := func(own error, siblings ...nodeUrlOutcome) (ProviderAdmission, checkOutcome) {
+		t.Helper()
+		outcomes := append([]nodeUrlOutcome{{
+			url: restricted, served: restricted, provider: "p",
+			checks:   []checkOutcome{{verification: chainCheck(), err: own}},
+			unlisted: map[string]string{verdictKey(chainCheck()): "eth_chainId"},
+		}}, siblings...)
+		settleIdentity(outcomes)
+		for index := range outcomes {
+			settleUnlisted(outcomes[index].checks, outcomes[index].unlisted, outcomes[index].logName())
+		}
+		admission, _ := admissionFrom(outcomes)
+		return admission, outcomes[0].checks[0]
+	}
+	sibling := func(checks ...checkOutcome) nodeUrlOutcome {
+		return nodeUrlOutcome{url: siblingURL(), served: siblingURL(), provider: "p", checks: checks}
+	}
+	passedChain := sibling(checkOutcome{verification: chainCheck()})
+
+	t.Run("the url's node answers the chain's value: passed", func(t *testing.T) {
+		admission, check := pass(nil, sibling(checkOutcome{verification: chainCheck(), err: failedFor(ReasonMismatch, errors.New("expected 0x1, got 0x89"))}))
+		require.NoError(t, check.err)
+		require.Empty(t, check.checkedAt, "the url's own verdict")
+		require.False(t, admission.URLRefused(0))
+	})
+
+	t.Run("the url's node answers another chain's value: refused, whatever its sibling answers", func(t *testing.T) {
+		admission, check := pass(failedFor(ReasonMismatch, errors.New("expected 0x1, got 0x89")), passedChain)
+		require.Empty(t, check.checkedAt)
+		require.True(t, admission.URLRefused(0))
+		require.False(t, admission.URLRefused(1))
+	})
+
+	t.Run("the url's node does not know the method, and its sibling passed the check: passed at the sibling", func(t *testing.T) {
+		admission, check := pass(methodUnknown(), passedChain)
+		require.NoError(t, check.err)
+		require.Equal(t, metrics.NodeLogName("p", siblingURL().Url), check.checkedAt, "the sibling's verdict")
+		require.False(t, admission.URLRefused(0))
+		require.False(t, admission.URLHeld(0))
+		require.Empty(t, admission.Warnings(), "the chain is confirmed: nothing to publish")
+	})
+
+	t.Run("the url's node does not know the method, and no sibling passed the check: refused", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			siblings []nodeUrlOutcome
+		}{
+			{"a lone url", nil},
+			{"the sibling on another chain", []nodeUrlOutcome{sibling(checkOutcome{verification: chainCheck(), err: failedFor(ReasonMismatch, errors.New("expected 0x1, got 0x89"))})}},
+			{"the sibling's check decided nothing", []nodeUrlOutcome{sibling(checkOutcome{verification: chainCheck(), err: failedFor(ReasonRequestFailed, errors.New("503 Service Unavailable"))})}},
+			{"the sibling could not be dialed", []nodeUrlOutcome{{url: siblingURL(), served: siblingURL(), err: &VerificationFailure{Check: CheckConnect, Err: errors.New("connect: refused")}}}},
+			{"the sibling's node does not know the method either", []nodeUrlOutcome{{
+				url: siblingURL(), served: siblingURL(), provider: "p",
+				checks:   []checkOutcome{{verification: chainCheck(), err: methodUnknown()}},
+				unlisted: map[string]string{verdictKey(chainCheck()): "eth_chainId"},
+			}}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				admission, check := pass(methodUnknown(), tc.siblings...)
+				require.Empty(t, check.checkedAt)
+				require.ErrorContains(t, check.err, "its chain cannot be verified")
+				require.True(t, nodeSaysMethodUnknown(check.err), "the node's own answer is kept beneath")
+				require.True(t, admission.URLRefused(0), "refused, as before methods lists restricted the router's checks")
+				require.True(t, admission.URLRefusalRan(0))
+				require.Empty(t, admission.Warnings())
+			})
+		}
+	})
+
+	t.Run("the url's node answer decided nothing: held, whatever its sibling answers", func(t *testing.T) {
+		admission, check := pass(failedFor(ReasonRequestFailed, errors.New("503 Service Unavailable")), passedChain)
+		require.True(t, check.undecided)
+		require.False(t, admission.URLRefused(0))
+		require.True(t, admission.URLHeld(0))
+	})
+
+	t.Run("a chain check inside the url's list is read as it always was", func(t *testing.T) {
+		outcomes := []nodeUrlOutcome{{url: restricted, served: restricted, checks: []checkOutcome{{verification: chainCheck(), err: methodUnknown()}}}, passedChain}
+		settleIdentity(outcomes)
+		admission, _ := admissionFrom(outcomes)
 		require.True(t, admission.URLRefused(0))
 	})
 }

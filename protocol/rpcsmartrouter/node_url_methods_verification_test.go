@@ -151,11 +151,12 @@ func TestNodeUrlMethodsListBootPollsTheRestrictedUrlWithNoSiblingReadingTheHead(
 }
 
 // With no url of the provider running the checks, the restricted url is asked them anyway, and its
-// node, answering only eth_call, says it does not know eth_chainId, eth_getCode or eth_blockNumber.
-// The rulebook fails only that method's route on such a reply (Q156), and the url's list already
-// keeps those methods off it: the url stays in rotation for eth_call.
+// node, answering only eth_call and eth_chainId, says it does not know eth_getCode or
+// eth_blockNumber. The rulebook fails only that method's route on such a reply (Q156), and the url's
+// list already keeps those methods off it: the url, whose node told its chain, stays in rotation for
+// eth_call.
 func TestNodeUrlMethodsListBootKeepsTheUrlWhoseNodeDoesNotKnowTheCheckMethods(t *testing.T) {
-	restricted := newListedNode(t, upArchive, "eth_call")
+	restricted := newListedNode(t, upArchive, "eth_call", "eth_chainId")
 	server := bootETH1Endpoint(t, []*routersession.RPCStaticProviderEndpoint{
 		{Name: "listed-only-provider", ChainID: "ETH1", ApiInterface: "jsonrpc", NodeUrls: []common.NodeUrl{
 			{Url: restricted.url, Methods: []string{"eth_call"}},
@@ -163,6 +164,7 @@ func TestNodeUrlMethodsListBootKeepsTheUrlWhoseNodeDoesNotKnowTheCheckMethods(t 
 	}, nil, nil)
 
 	require.NotZero(t, restricted.counts()["eth_chainId"], "with no sibling, the url is asked its checks itself")
+	require.NotZero(t, restricted.counts()["eth_getCode"])
 	held, found := heldEndpoint(server, restricted.url)
 	require.True(t, found, "the url is kept")
 	require.False(t, held, "in rotation, not only a route's last url")
@@ -172,6 +174,46 @@ func TestNodeUrlMethodsListBootKeepsTheUrlWhoseNodeDoesNotKnowTheCheckMethods(t 
 		relayMethod(t, server, "eth_call", ethCallParams)
 	}
 	require.Equal(t, calls, restricted.counts()["eth_call"])
+}
+
+// A node that answers only eth_call cannot tell its chain. With no other url in its provider entry
+// to have told it, the url is refused, as it was before methods lists restricted the router's
+// checks: its chain cannot be verified.
+func TestNodeUrlMethodsListBootRefusesALoneUrlWhoseNodeCannotTellItsChain(t *testing.T) {
+	other := newListedNode(t, upArchive)
+	restricted := newListedNode(t, upArchive, "eth_call")
+	server := bootETH1Endpoint(t, []*routersession.RPCStaticProviderEndpoint{
+		{Name: "full-provider", ChainID: "ETH1", ApiInterface: "jsonrpc", NodeUrls: []common.NodeUrl{{Url: other.url}}},
+		{Name: "listed-only-provider", ChainID: "ETH1", ApiInterface: "jsonrpc", NodeUrls: []common.NodeUrl{
+			{Url: restricted.url, Methods: []string{"eth_call"}},
+		}},
+	}, nil, nil)
+
+	require.NotZero(t, restricted.counts()["eth_chainId"], "asked its chain")
+	_, found := heldEndpoint(server, restricted.url)
+	require.False(t, found, "refused: its chain cannot be verified")
+
+	const calls = 10
+	for range calls {
+		relayMethod(t, server, "eth_call", ethCallParams)
+	}
+	require.Zero(t, restricted.counts()["eth_call"])
+	require.Equal(t, calls, other.counts()["eth_call"])
+}
+
+// A node that answers only eth_call, in a provider entry whose other url is on another chain: no url
+// of the entry told the chain, and the restricted url is refused with its sibling.
+func TestNodeUrlMethodsListRefusesAUrlWhoseNodeCannotTellItsChainBesideAWrongChainSibling(t *testing.T) {
+	restricted := newListedNode(t, upArchive, "eth_call")
+	sibling := newListedNode(t, upWrongChain)
+	provider := staticProvider("ETH1",
+		common.NodeUrl{Url: restricted.url, Methods: []string{"eth_call"}},
+		common.NodeUrl{Url: sibling.url},
+	)
+	admission, _ := validateProviderCollections(t.Context(), provider, liveParser(t, "ETH1", true), 20*time.Second)
+	require.True(t, admission.URLRefused(0), "no url of the entry told the chain")
+	require.ErrorContains(t, admission.URLRefusal(0), "its chain cannot be verified")
+	require.True(t, admission.URLRefused(1), "on another chain")
 }
 
 // A restricted url whose sibling gives no verdict of its node, at boot, is asked the checks itself,
