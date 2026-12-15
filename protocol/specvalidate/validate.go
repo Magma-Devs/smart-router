@@ -420,13 +420,6 @@ func (v *validator) matchers(row *spectypes.ErrorRow) {
 	if appliesToAny(row, spectypes.APIInterfaceGrpc) && matches(common.GRPCGatewayStatusText) {
 		v.add(id, "4.3/text", ReasonRuleViolation, "matches grpc-go's %q: a gateway's status, not the node's answer", common.GRPCGatewayStatusText)
 	}
-	if appliesToAny(row, spectypes.APIInterfaceRest, spectypes.APIInterfaceGraphQL) {
-		for _, phrase := range common.RouteRefusalPhrases() {
-			if matches(phrase) {
-				v.add(id, "4.3/text", ReasonRuleViolation, "matches the route-refusal phrase %q the router's REST rows read (until MAG-5840)", phrase)
-			}
-		}
-	}
 }
 
 // status checks a row's status against each interface it applies to (§2.2, §4.3).

@@ -191,12 +191,14 @@ var rateLimitTextSignatures = []string{
 
 // IsRateLimitFailure reports whether a failure was the upstream refusing us for asking too
 // fast, rather than the upstream being unable to serve what it declares. Such a failure says
-// nothing about the node: callers back off and must not refuse or demote on it.
+// nothing about the node: callers back off and must not refuse or demote on it. A server's HTTP/2
+// ENHANCE_YOUR_CALM is one too (common.RefusedForRate): it has no status, so a head read cut off by
+// it was charged as a failed check and the url refused, where a 429 throttles it (MAG-5866).
 func IsRateLimitFailure(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, common.StatusCodeError429) {
+	if common.RefusedForRate(err) {
 		return true
 	}
 	msg := err.Error()
