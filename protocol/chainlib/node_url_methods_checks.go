@@ -1,6 +1,7 @@
 package chainlib
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -15,13 +16,16 @@ import (
 // router's own checks follow the list too (MAG-5861). A check whose method the list leaves out is
 // not sent to the url when another url of the same provider runs that check itself: the url takes
 // that url's verdict for it, since the urls of one provider entry are one node (urls that act as
-// independent nodes go in separate entries). A check of the node's chain is the exception
-// (chainIdentity): every url is asked its own, since a url on another chain would serve that
-// chain's data. A check no other url runs, or a check of the chain, is asked anyway, and its
-// verdict is read as the rulebook reads a boot check (Q156, settleUnlisted): a node that does not
-// know the method fails only that method's route, which the list already keeps off the url, so the
-// url keeps its listed methods; a wrong value fails the url, as before; a verdict that decided
-// nothing holds the url as a route's last url until the check passes.
+// independent nodes go in separate entries). It takes only a verdict that url's node gave (a pass,
+// a wrong value, or the node not knowing the method), and only from a url that did not fail its own
+// check of the chain in the pass; otherwise, once every url is verified, the url is asked the check
+// itself (askItself). A check of the node's chain is never taken (chainIdentity): every url is asked
+// its own, since a url on another chain would serve that chain's data. A check no other url runs, a
+// check of the chain, and a check the url is asked after all, is asked anyway, and its verdict is
+// read as the rulebook reads a boot check (Q156, settleUnlisted): a node that does not know the
+// method fails only that method's route, which the list already keeps off the url, so the url keeps
+// its listed methods; a wrong value fails the url, as before; a verdict that decided nothing holds
+// the url as a route's last url until the check passes.
 //
 // A check needs the method it calls, and a check measured from the chain head needs the head
 // read's method as well. Leaving either out of the list puts the check outside it.
@@ -301,6 +305,26 @@ func settleUnlisted(checks []checkOutcome, unlisted map[string]string, logName s
 	}
 }
 
+// nodeVerdict reports whether a check's verdict is one the node gave: a pass, a value that is not
+// the spec's (another chain's id, a block the node has pruned, a head too low), or the node saying
+// it does not know the method, the rulebook's pass and fail (Q156). Any other verdict decided
+// nothing about the node: a timeout, a transport failure, an HTTP error status, an error reply that
+// is not method-unknown, a reply that is not the protocol's, a failed head read, a rate limit, a
+// check the deadline cut off or a pass never ran. Only a verdict the node gave is taken from another
+// url of the provider (borrowedVerdict).
+func nodeVerdict(err error) bool {
+	return err == nil || FailureReason(err) == ReasonMismatch || nodeSaysMethodUnknown(err)
+}
+
+// chainUnconfirmed reports whether a url did not pass, in this pass, a check of the node's chain it
+// was asked itself (chainIdentity): its node may be another chain's, and its other verdicts that
+// chain's node's. No url takes a verdict from it (borrowedVerdict).
+func chainUnconfirmed(outcome nodeUrlOutcome) bool {
+	return slices.ContainsFunc(outcome.checks, func(check checkOutcome) bool {
+		return check.checkedAt == "" && check.err != nil && chainIdentity(check.verification)
+	})
+}
+
 // resolveBorrowed gives each check a url left to another url that url's verdict in this pass,
 // once every url has been verified. The verdict is kept, not run: the url was not asked, so the
 // failed run is the other url's alone (Rerun, the failed-check counter). A url whose check failed
@@ -309,47 +333,134 @@ func settleUnlisted(checks []checkOutcome, unlisted map[string]string, logName s
 // toward this url's grace too (ranAtSibling, URLRefusalRan), so re-verification refuses both on
 // the same pass, as it would a url asked the check itself. When more than one
 // other url runs the check, the verdict is the first one's in configured order (methodCover.sibling).
+//
+// A check whose verdict the url cannot take (borrowedVerdict) goes to askItself: the url is asked
+// it once the pass is over. Every verdict is read as one of a check outside the url's methods list
+// (unlisted, settleUnlisted).
 func resolveBorrowed(outcomes []nodeUrlOutcome, opts verifyOptions) {
 	for index := range outcomes {
-		for _, check := range outcomes[index].borrowed {
-			outcomes[index].checks = append(outcomes[index].checks, borrowedVerdict(outcomes, index, check, opts))
+		outcome := &outcomes[index]
+		for _, check := range outcome.borrowed {
+			verdict, taken := borrowedVerdict(outcomes, index, check, opts)
+			if !taken {
+				utils.FormatInfo("asking this node url a check whose method its methods list leaves out: the provider's url that runs the check gave no verdict of its node, or did not pass the chain's check",
+					utils.LogAttr("endpoint", outcome.logName()),
+					utils.LogAttr("verification", check.verification.Name),
+					utils.LogAttr("method", check.method),
+					utils.LogAttr("checkedAt", outcomes[check.sibling].logName()),
+				)
+				outcome.askItself = append(outcome.askItself, check)
+				continue
+			}
+			outcome.checks = append(outcome.checks, verdict)
+			outcome.leftOut(check)
 		}
 	}
 }
 
-// borrowedVerdict is the verdict of the url that runs check for the url at index. When that url
-// gave none (it could not be dialed, was held off, or the deadline came first), a retry keeps
-// the url's own verdict from the pass it retries, if it has one. Otherwise the check is not run:
-// inconclusive, so no strike, and admission treats it as a check the deadline cut off.
-func borrowedVerdict(outcomes []nodeUrlOutcome, index int, check borrowedCheck, opts verifyOptions) checkOutcome {
+// leftOut lists check among the ones whose verdict is read as one of a check outside the url's
+// methods list (settleUnlisted).
+func (o *nodeUrlOutcome) leftOut(check borrowedCheck) {
+	if o.unlisted == nil {
+		o.unlisted = map[string]string{}
+	}
+	o.unlisted[verdictKey(check.verification)] = check.method
+}
+
+// borrowedVerdict is the verdict of the url that runs check for the url at index: one its node gave
+// (nodeVerdict), at a url that did not fail its own check of the chain in this pass
+// (chainUnconfirmed). When that url gave none (it could not be dialed, was held off, the deadline
+// came first, or its node's answer decided nothing), a retry keeps the url's own verdict from the
+// pass it retries, if it has one the retry does not run again. Otherwise the verdict is not taken:
+// the url is asked the check itself (askItself).
+func borrowedVerdict(outcomes []nodeUrlOutcome, index int, check borrowedCheck, opts verifyOptions) (checkOutcome, bool) {
 	sibling := outcomes[check.sibling]
 	at := sibling.logName()
 	key := verdictKey(check.verification)
-	verdict := checkOutcome{verification: check.verification, kept: true, checkedAt: at}
-	for _, ran := range sibling.checks {
-		if ran.checkedAt != "" || verdictKey(ran.verification) != key {
-			continue
+	if sibling.err == nil && !chainUnconfirmed(sibling) {
+		for _, ran := range sibling.checks {
+			if ran.checkedAt != "" || verdictKey(ran.verification) != key {
+				continue
+			}
+			if !nodeVerdict(ran.err) {
+				break
+			}
+			verdict := checkOutcome{verification: check.verification, kept: true, checkedAt: at, ranAtSibling: !ran.kept}
+			if ran.err != nil {
+				verdict.err = fmt.Errorf("checked at %s, since this url's methods list leaves out %s: %w", at, check.method, ran.err)
+			}
+			return verdict, true
 		}
-		verdict.ranAtSibling = !ran.kept
-		if ran.err != nil {
-			verdict.err = fmt.Errorf("checked at %s, since this url's methods list leaves out %s: %w", at, check.method, ran.err)
-		}
-		return verdict
 	}
 	if kept := opts.kept(index); kept != nil {
 		for _, previous := range kept.checks {
-			if previous.checkedAt != "" && verdictKey(previous.verification) == key {
+			if (previous.checkedAt != "" || previous.askedAfter) && verdictKey(previous.verification) == key && !opts.reruns(check.verification, previous.err, true) {
 				previous.kept, previous.ranAtSibling = true, false
-				return previous
+				return previous, true
 			}
 		}
 	}
-	verdict.err = &VerificationFailure{Check: CheckNotRun, Err: fmt.Errorf("not checked: this url's methods list leaves out %s, and %s, the provider's url that runs the check, gave no verdict", check.method, at)}
-	return verdict
+	return checkOutcome{}, false
 }
 
-// ownChecks drops the checks a url took from another url: a retry keeps only the verdicts the url
-// gave itself, and takes the others afresh from the url that runs them (resolveBorrowed).
+// askItself asks a url, once every url is verified, the checks it left to another url of its
+// provider whose verdict it could not take (resolveBorrowed), on its own connection, as its pass
+// asks a check: a check measured from the head reads the url's head first, and the pass's deadline
+// stops what has not started. The url waited on the other url before it was asked, so a check the
+// deadline cut off decided nothing, as any undecided check outside its list (holdsUndecided): it
+// holds the url, and is no strike. A url that could not be dialed or listed is not asked, and one
+// the pass has not dialed is dialed only before the deadline.
+func (g *connectionGroup) askItself(ctx context.Context, outcome *nodeUrlOutcome) {
+	if len(outcome.askItself) == 0 || outcome.err != nil {
+		return
+	}
+	var router ChainRouter
+	if ctx.Err() == nil {
+		var err error
+		if router, err = g.dial(ctx); err != nil {
+			outcome.err = chargedTo(CheckConnect, deadlineContext(ctx, fmt.Errorf("connect: %w", err)))
+			outcome.head = spectypes.NOT_APPLICABLE
+			return
+		}
+	}
+	verifications := make([]VerificationContainer, len(outcome.askItself))
+	for i, check := range outcome.askItself {
+		verifications[i] = check.verification
+	}
+	var latestBlock uint64
+	var headErr error
+	if needsLatestBlock(outcome.verified, verifications) && ctx.Err() == nil {
+		var head int64
+		head, headErr = g.head(ctx, router, outcome.verified)
+		outcome.head, outcome.headErr = head, headErr
+		if headErr == nil {
+			latestBlock = uint64(head)
+		}
+	}
+	for _, check := range outcome.askItself {
+		verification := check.verification
+		var verifyErr error
+		switch {
+		case verificationNeedsHead(verification) && headErr != nil:
+			verifyErr = &VerificationFailure{Check: CheckLatestBlock, Err: fmt.Errorf("latest block unavailable: %w", headErr)}
+		case ctx.Err() != nil:
+			verifyErr = errCheckNotRun
+		default:
+			verifyErr = g.check(ctx, router, verification, latestBlock)
+		}
+		verdict := checkOutcome{verification: verification, err: verifyErr, askedAfter: true, undecided: FailedCheck(verifyErr) == CheckNotRun}
+		outcome.checks = append(outcome.checks, verdict)
+		outcome.leftOut(check)
+		if verifyErr != nil && readUnlisted(verifyErr) == unlistedAsIs && !verdict.undecided {
+			utils.FormatWarning("failed verification on provider startup", outcome.nodeError(verifyErr), utils.LogAttr("verification", verification.Name), utils.LogAttr("endpoint", outcome.logName()))
+		}
+	}
+}
+
+// ownChecks drops the checks a url took from another url, and the ones it left to another url and
+// was asked after all (askedAfter): a retry keeps only the verdicts of the checks the url is asked
+// in its pass, and takes the others afresh from the url that runs them (resolveBorrowed), which
+// falls back on the dropped verdicts.
 func ownChecks(checks []checkOutcome) []checkOutcome {
-	return slices.DeleteFunc(slices.Clone(checks), func(check checkOutcome) bool { return check.checkedAt != "" })
+	return slices.DeleteFunc(slices.Clone(checks), func(check checkOutcome) bool { return check.checkedAt != "" || check.askedAfter })
 }

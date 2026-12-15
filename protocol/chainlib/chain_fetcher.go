@@ -1330,6 +1330,18 @@ type verifyOptions struct {
 	skip map[int]struct{}
 }
 
+// reruns reports whether a retry runs a check again rather than keep the verdict the pass it retries
+// gave the url (known: it gave one). A due check runs again where this url failed it. A url that
+// passed it keeps that verdict when another url failed it in the kept pass, since the retry is for
+// that url (MAG-4505 finding 16); when no url did, the kept pass is older than what made it due, and
+// it runs here too. A check with no verdict to keep runs too, whether the url's checks changed since
+// the kept pass or its verdict there was inconclusive.
+func (o verifyOptions) reruns(verification VerificationContainer, verdict error, known bool) bool {
+	_, due := o.only[checkIDOf(verification)]
+	_, failedElsewhere := o.failing[checkIDOf(verification)]
+	return !known || inconclusive(verdict) || (due && (verdict != nil || !failedElsewhere))
+}
+
 // kept is the outcome previous gave the url at index, when this pass keeps verdicts
 // from it: nil when it re-runs everything, or previous could not dial or list that url.
 func (o verifyOptions) kept(index int) *nodeUrlOutcome {
@@ -1357,6 +1369,10 @@ type checkOutcome struct {
 	// the method the check needs, that decided nothing about the node (settleUnlisted, MAG-5861).
 	// It costs what a check that could not run costs (holdsUndecided).
 	undecided bool
+	// askedAfter is the verdict of a check the url left to another url of its provider and was asked
+	// itself once every url was verified, since that url gave no verdict it could take (askItself).
+	// A retry resolves it afresh, as every check the url leaves to another url (ownChecks).
+	askedAfter bool
 }
 
 // keptFromEarlier reports whether a check's verdict comes from an earlier pass, kept by a retry
@@ -1400,6 +1416,15 @@ type nodeUrlOutcome struct {
 	// borrowed are the checks the url left to another url of its provider (leaveToSiblings).
 	// resolveBorrowed adds their verdicts to checks once the pass is over.
 	borrowed []borrowedCheck
+	// askItself are the borrowed checks whose verdict the url could not take (resolveBorrowed): the
+	// url is asked them once every url is verified (connectionGroup.askItself).
+	askItself []borrowedCheck
+	// verified is the url as its checks are asked (urlChecks).
+	verified common.NodeUrl
+	// unlisted are the url's checks outside its methods list, by verdictKey, with the method the list
+	// leaves out: asked anyway (leaveToSiblings), taken from another url (resolveBorrowed), or asked
+	// after all (askItself). settleUnlisted reads their verdicts once the pass is over.
+	unlisted map[string]string
 }
 
 func (o nodeUrlOutcome) report(index int, admission ProviderAdmission) NodeURLValidation {
@@ -1617,26 +1642,44 @@ func admit(outcomes []nodeUrlOutcome, logRefusals bool) (ProviderAdmission, erro
 // once and asked each check once, in order; urls that do not are asked
 // concurrently, so one that hangs costs only itself. Outcomes are in configured
 // order.
+//
+// A url whose methods list leaves out a check's method takes another url's verdict for it once
+// every url is verified (resolveBorrowed, MAG-5861), and is asked the ones it could not take in a
+// second round over the same connections (askItself). Every check outside a url's list is then
+// read (settleUnlisted).
 func (cf *ChainFetcher) verifyNodeUrls(ctx context.Context, opts verifyOptions) []nodeUrlOutcome {
 	outcomes := make([]nodeUrlOutcome, len(cf.endpoint.NodeUrls))
 	cover := cf.methodCoverOf()
-	var wg sync.WaitGroup
-	for _, positions := range connectionGroups(cf.endpoint.NodeUrls) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			group := cf.newConnectionGroup(cf.endpoint.NodeUrls[positions[0]])
-			for _, index := range positions {
-				if _, skipped := opts.skip[index]; skipped {
-					outcomes[index] = group.notAsked(cf.endpoint.NodeUrls[index])
-					continue
-				}
-				outcomes[index] = group.verify(ctx, index, cf.endpoint.NodeUrls[index], opts, opts.kept(index), cover)
-			}
-		}()
+	positions := connectionGroups(cf.endpoint.NodeUrls)
+	groups := make([]*connectionGroup, len(positions))
+	for i, members := range positions {
+		groups[i] = cf.newConnectionGroup(cf.endpoint.NodeUrls[members[0]])
 	}
-	wg.Wait()
+	inEachGroup := func(ask func(group *connectionGroup, index int)) {
+		var wg sync.WaitGroup
+		for i, members := range positions {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for _, index := range members {
+					ask(groups[i], index)
+				}
+			}()
+		}
+		wg.Wait()
+	}
+	inEachGroup(func(group *connectionGroup, index int) {
+		if _, skipped := opts.skip[index]; skipped {
+			outcomes[index] = group.notAsked(cf.endpoint.NodeUrls[index])
+			return
+		}
+		outcomes[index] = group.verify(ctx, index, cf.endpoint.NodeUrls[index], opts, opts.kept(index), cover)
+	})
 	resolveBorrowed(outcomes, opts)
+	inEachGroup(func(group *connectionGroup, index int) { group.askItself(ctx, &outcomes[index]) })
+	for index := range outcomes {
+		settleUnlisted(outcomes[index].checks, outcomes[index].unlisted, outcomes[index].logName())
+	}
 	return outcomes
 }
 
@@ -1745,12 +1788,9 @@ func (g *connectionGroup) verify(ctx context.Context, index int, url common.Node
 	var unlisted map[string]string
 	verifications, outcome.borrowed, unlisted = g.leaveToSiblings(index, url, verifications, cover, outcome.logName())
 
-	// The checks this pass runs, and the verdicts it keeps for the others. A due check
-	// runs again where this url failed it. A url that passed it keeps that verdict when
-	// another url failed it in the kept pass, since the retry is for that url (MAG-4505
-	// finding 16); when no url did, the kept pass is older than what made it due, and it
-	// runs here too. A check with no verdict to keep runs too, whether the url's checks
-	// changed since the kept pass or its verdict there was inconclusive.
+	outcome.verified, outcome.unlisted = url, unlisted
+
+	// The checks this pass runs (opts.reruns), and the verdicts it keeps for the others.
 	var keptVerdicts map[string]error
 	toRun := verifications
 	if kept != nil {
@@ -1760,10 +1800,8 @@ func (g *connectionGroup) verify(ctx context.Context, index int, url common.Node
 		}
 		toRun = nil
 		for _, verification := range verifications {
-			_, due := opts.only[checkIDOf(verification)]
-			_, failedElsewhere := opts.failing[checkIDOf(verification)]
 			verdict, known := keptVerdicts[verdictKey(verification)]
-			if (!known || inconclusive(verdict) || (due && (verdict != nil || !failedElsewhere))) && !skipVerification(url, verification.Name) {
+			if opts.reruns(verification, verdict, known) && !skipVerification(url, verification.Name) {
 				toRun = append(toRun, verification)
 			}
 		}
@@ -1775,7 +1813,8 @@ func (g *connectionGroup) verify(ctx context.Context, index int, url common.Node
 				check.kept = true
 				whole.checks[i] = check
 			}
-			whole.borrowed = outcome.borrowed
+			whole.borrowed, whole.askItself = outcome.borrowed, nil
+			whole.verified, whole.unlisted = url, unlisted
 			return whole
 		}
 	}
@@ -1850,7 +1889,6 @@ func (g *connectionGroup) verify(ctx context.Context, index int, url common.Node
 			utils.FormatWarning("failed verification on provider startup", outcome.nodeError(verifyErr), utils.LogAttr("verification", verification.Name), utils.LogAttr("endpoint", outcome.logName()))
 		}
 	}
-	settleUnlisted(outcome.checks, unlisted, outcome.logName())
 	return outcome
 }
 

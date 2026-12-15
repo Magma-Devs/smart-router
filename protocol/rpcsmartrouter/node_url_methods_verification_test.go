@@ -174,6 +174,69 @@ func TestNodeUrlMethodsListBootKeepsTheUrlWhoseNodeDoesNotKnowTheCheckMethods(t 
 	require.Equal(t, calls, restricted.counts()["eth_call"])
 }
 
+// A restricted url whose sibling gives no verdict of its node, at boot, is asked the checks itself,
+// by the rules of a check outside its list, and its own node decides: a node that answers every
+// method is admitted, in rotation, as it would be with no list. The sibling cannot be dialed, its
+// gateway answers 503, or it is on another chain and its other verdicts may be that chain's node's.
+func TestNodeUrlMethodsListAsksTheRestrictedUrlItselfWhenItsSiblingGivesNoVerdict(t *testing.T) {
+	closed := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	closedURL := closed.URL
+	closed.Close()
+	every := []string{"eth_blockNumber", "eth_getBlockByNumber", "eth_getCode"}
+	for _, tc := range []struct {
+		name    string
+		sibling func(t *testing.T) string
+		// asked are the methods outside the restricted url's list it is asked: the checks whose
+		// verdict it could not take, and the head read for the pruning check.
+		asked []string
+	}{
+		{"the sibling is down", func(*testing.T) string { return closedURL }, every},
+		{"the sibling's gateway answers 503", func(t *testing.T) string {
+			gateway := newListedNode(t, upArchive)
+			for _, method := range []string{"eth_chainId", "eth_blockNumber", "eth_getBlockByNumber", "eth_getCode"} {
+				gateway.failWith(method, http.StatusServiceUnavailable)
+			}
+			return gateway.url
+		}, every},
+		// The sibling's node passed trustless-rpc, which the restricted url takes.
+		{"the sibling's node fails its head read", func(t *testing.T) string {
+			return newFakeUpstreams(t).httpURL("/s/" + upNoHead)
+		}, []string{"eth_blockNumber", "eth_getBlockByNumber"}},
+		{"the sibling is on another chain", func(t *testing.T) string { return newListedNode(t, upPrunedWrongChain).url }, every},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			restricted := newListedNode(t, upArchive)
+			provider := staticProvider("ETH1",
+				common.NodeUrl{Url: restricted.url, Methods: []string{"eth_call"}},
+				common.NodeUrl{Url: tc.sibling(t)},
+			)
+			admission, _ := validateProviderCollections(t.Context(), provider, liveParser(t, "ETH1", true), 20*time.Second)
+			require.False(t, admission.URLRefused(0), "the restricted url's own node decides: %v", admission.URLRefusal(0))
+			require.False(t, admission.URLHeld(0), "in rotation")
+			require.True(t, admission.URLRefused(1))
+			asked := restricted.others("eth_call", "eth_chainId")
+			require.Equal(t, tc.asked, slices.Sorted(maps.Keys(asked)), "asked itself the checks it could not take")
+		})
+	}
+}
+
+// A sibling on another chain answers the archive check for that chain's node: the restricted url,
+// whose own node is an ETH1 archive node, is asked the check itself and keeps archive.
+func TestNodeUrlMethodsListKeepsArchiveOfARestrictedUrlBesideAWrongChainSibling(t *testing.T) {
+	archiveNode := newListedNode(t, upArchive)
+	wrong := newListedNode(t, upPrunedWrongChain)
+	restricted := common.NodeUrl{Url: archiveNode.url, Methods: []string{"eth_call"}, Addons: []string{"archive"}}
+	provider := staticProvider("ETH1", restricted, common.NodeUrl{Url: wrong.url, Addons: []string{"archive"}})
+	admission, err := validateProviderCollections(t.Context(), provider, liveParser(t, "ETH1", true), 20*time.Second)
+	require.NoError(t, err)
+	require.False(t, admission.URLRefused(0))
+	require.True(t, admission.URLRefused(1), "the sibling is on another chain")
+	services, keep := admission.AdmittedServices(restricted)
+	require.True(t, keep)
+	require.Contains(t, services, "archive", "the archive verdict is the restricted url's own node's")
+	require.NotZero(t, archiveNode.counts()["eth_getBlockByNumber"], "asked the archive check itself")
+}
+
 // A restricted url with no sibling whose node answers eth_chainId with another chain's id fails
 // chain-id and is refused, as before: a wrong chain id is a failure whatever the url's list says.
 func TestNodeUrlMethodsListBootRefusesTheUrlWhoseNodeIsOnTheWrongChain(t *testing.T) {
@@ -255,6 +318,9 @@ func TestNodeUrlMethodsListBootAsksEveryUrlItsOwnChain(t *testing.T) {
 				}, nil, nil)
 
 				require.NotZero(t, restricted.counts()["eth_chainId"], "the restricted url is asked its own chain")
+				if tc.siblingOn == upWrongChain {
+					require.NotZero(t, restricted.counts()["eth_getCode"], "no verdict is taken from a sibling on another chain: the url is asked itself")
+				}
 				_, restrictedFound := heldEndpoint(server, restricted.url)
 				_, siblingFound := heldEndpoint(server, sibling.url)
 				require.Equal(t, tc.restrictedKept, restrictedFound, "the restricted url's own node decides")
@@ -275,9 +341,10 @@ func TestNodeUrlMethodsListBootAsksEveryUrlItsOwnChain(t *testing.T) {
 }
 
 // Re-verification refuses a restricted url with its sibling, on the sibling's grace, as it would
-// a url asked the check itself. The provider's node loses its head after boot: the sibling's head
-// read fails, and the restricted url, whose list leaves out eth_blockNumber, takes the sibling's
-// pruning verdict, found in that very pass. The failed run is the sibling's alone (Rerun).
+// a url asked the check itself. The provider's node falls behind after boot: its head is below the
+// pruning check's distance, and the restricted url, whose list leaves out eth_blockNumber, takes the
+// sibling's pruning verdict, a wrong value its node gave in that very pass. The failed run is the
+// sibling's alone (Rerun).
 func TestNodeUrlMethodsListReverifyRefusesTheRestrictedUrlWithItsSibling(t *testing.T) {
 	up := newFakeUpstreams(t)
 	restricted, sibling := "/v/a/"+upArchive, "/v/b/"+upArchive
@@ -293,8 +360,8 @@ func TestNodeUrlMethodsListReverifyRefusesTheRestrictedUrlWithItsSibling(t *test
 	require.False(t, boot.URLRefused(0))
 	registry.record(provider, boot)
 
-	up.become(restricted, upNoHead)
-	up.become(sibling, upNoHead)
+	up.become(restricted, upLowHead)
+	up.become(sibling, upLowHead)
 	for pass := 1; pass <= reverifyDemoteThreshold; pass++ {
 		admission, _ := validateProviderCollections(t.Context(), provider, parser, 20*time.Second)
 		require.True(t, admission.URLRefused(0), "pass %d: the sibling's failure refuses the restricted url", pass)
@@ -308,6 +375,61 @@ func TestNodeUrlMethodsListReverifyRefusesTheRestrictedUrlWithItsSibling(t *test
 	}
 	require.False(t, registry.admissionFor(provider).URLRefused(2), "the provider's healthy url stays")
 	require.NotContains(t, up.methods("http", restricted), "eth_blockNumber", "the restricted url's head is never read")
+}
+
+// Re-verification takes no verdict from a sibling whose node gave none: the restricted url is asked
+// the check itself, and stays as its own node leaves it. After boot the sibling's gateway answers
+// 503, or its node's head read fails; the restricted url's node answers every method, and the url
+// stays in rotation, never refused, while the sibling is refused on its grace.
+func TestNodeUrlMethodsListReverifyAsksTheRestrictedUrlItselfWhenItsSiblingGivesNoVerdict(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T) (sibling string, fail func())
+		asked []string
+	}{
+		{"the sibling's gateway answers 503", func(t *testing.T) (string, func()) {
+			gateway := newListedNode(t, upArchive)
+			return gateway.url, func() {
+				for _, method := range []string{"eth_chainId", "eth_blockNumber", "eth_getBlockByNumber", "eth_getCode"} {
+					gateway.failWith(method, http.StatusServiceUnavailable)
+				}
+			}
+		}, []string{"eth_blockNumber", "eth_getBlockByNumber", "eth_getCode"}},
+		// The sibling's node still passes trustless-rpc, which the restricted url takes.
+		{"the sibling's node fails its head read", func(t *testing.T) (string, func()) {
+			up := newFakeUpstreams(t)
+			path := "/s/" + upArchive
+			return up.httpURL(path), func() { up.become(path, upNoHead) }
+		}, []string{"eth_blockNumber", "eth_getBlockByNumber"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			restricted := newListedNode(t, upArchive)
+			siblingURL, fail := tc.setup(t)
+			provider := staticProvider("ETH1",
+				common.NodeUrl{Url: restricted.url, Methods: []string{"eth_call"}},
+				common.NodeUrl{Url: siblingURL},
+			)
+			parser := liveParser(t, "ETH1", true)
+			registry := newAdmissionRegistry()
+			boot, err := validateProviderCollections(t.Context(), provider, parser, 20*time.Second)
+			require.NoError(t, err)
+			require.False(t, boot.URLRefused(0))
+			require.Empty(t, restricted.others("eth_call", "eth_chainId"), "at boot the sibling's verdicts are taken")
+			registry.record(provider, boot)
+
+			fail()
+			for pass := 1; pass <= reverifyDemoteThreshold; pass++ {
+				admission, _ := validateProviderCollections(t.Context(), provider, parser, 20*time.Second)
+				require.False(t, admission.URLRefused(0), "pass %d: %v", pass, admission.URLRefusal(0))
+				require.False(t, admission.URLHeld(0), "pass %d", pass)
+				registry.recordReverified(provider, admission)
+			}
+			got := registry.admissionFor(provider)
+			require.False(t, got.URLRefused(0), "the restricted url's own node answers")
+			require.True(t, got.URLRefused(1), "the sibling, on its grace")
+			require.Equal(t, tc.asked, slices.Sorted(maps.Keys(restricted.others("eth_call", "eth_chainId"))), "asked itself the checks it could not take")
+		})
+	}
 }
 
 // Re-verification leaves a url as it was on a check asked outside its methods list that decided

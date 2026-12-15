@@ -34,6 +34,22 @@ func borrowingPass(sibling nodeUrlOutcome) []nodeUrlOutcome {
 
 func siblingURL() common.NodeUrl { return common.NodeUrl{Url: "http://sibling:8545"} }
 
+// wrongValue is a verdict the node gave: an answer that is not the spec's value.
+func wrongValue() error {
+	return &VerificationFailure{Check: "trustless-rpc", Err: failedFor(ReasonMismatch, errors.New("expected and received are different"))}
+}
+
+// chainCheck is ETH1's chain-id check: the url's own node answers for its chain (chainIdentity).
+func chainCheck() VerificationContainer {
+	v := baseCollectionOnly("chain-id")
+	v.Value, v.ParseDirective.ApiName = "0x1", "eth_chainId"
+	return v
+}
+
+func methodUnknown() error {
+	return failedFor(ReasonNodeError, answeredWith(common.RouterErrorNodeMethodNotFound, errors.New("the method does not exist/is not available")))
+}
+
 func TestResolveBorrowed_TakesTheSiblingsVerdict(t *testing.T) {
 	t.Run("passed", func(t *testing.T) {
 		outcomes := borrowingPass(nodeUrlOutcome{url: siblingURL(), served: siblingURL(), checks: []checkOutcome{{verification: trustlessRPC()}}})
@@ -50,7 +66,7 @@ func TestResolveBorrowed_TakesTheSiblingsVerdict(t *testing.T) {
 	})
 
 	t.Run("failed: the url is refused with its sibling, on the same grace, and the failed run is the sibling's", func(t *testing.T) {
-		noCode := &VerificationFailure{Check: "trustless-rpc", Err: errors.New("eth_getCode: missing trie node")}
+		noCode := wrongValue()
 		outcomes := borrowingPass(nodeUrlOutcome{url: siblingURL(), served: siblingURL(), checks: []checkOutcome{{verification: trustlessRPC(), err: noCode}}})
 		resolveBorrowed(outcomes, verifyOptions{})
 		check := outcomes[0].checks[0]
@@ -67,7 +83,7 @@ func TestResolveBorrowed_TakesTheSiblingsVerdict(t *testing.T) {
 	})
 
 	t.Run("failed, kept by the sibling's retry: no new count toward either url's grace", func(t *testing.T) {
-		noCode := &VerificationFailure{Check: "trustless-rpc", Err: errors.New("eth_getCode: missing trie node")}
+		noCode := wrongValue()
 		outcomes := borrowingPass(nodeUrlOutcome{url: siblingURL(), served: siblingURL(), checks: []checkOutcome{{verification: trustlessRPC(), err: noCode, kept: true}}})
 		resolveBorrowed(outcomes, verifyOptions{})
 		admission, _ := admissionFrom(outcomes)
@@ -76,14 +92,63 @@ func TestResolveBorrowed_TakesTheSiblingsVerdict(t *testing.T) {
 		require.False(t, admission.URLRefusalRan(1))
 	})
 
-	t.Run("no verdict at the sibling: not run, which is no strike", func(t *testing.T) {
-		outcomes := borrowingPass(nodeUrlOutcome{url: siblingURL(), served: siblingURL(), err: &VerificationFailure{Check: CheckConnect, Err: errors.New("connect: refused")}})
+	t.Run("the node does not know the method: taken, and it costs the url nothing, its list keeping the method off it", func(t *testing.T) {
+		outcomes := borrowingPass(nodeUrlOutcome{url: siblingURL(), served: siblingURL(), checks: []checkOutcome{{verification: trustlessRPC(), err: methodUnknown()}}})
 		resolveBorrowed(outcomes, verifyOptions{})
-		check := outcomes[0].checks[0]
-		require.Equal(t, CheckNotRun, FailedCheck(check.err))
-		require.True(t, inconclusive(check.err))
+		require.Empty(t, outcomes[0].askItself)
+		settleUnlisted(outcomes[0].checks, outcomes[0].unlisted, "p/restricted")
 		admission, _ := admissionFrom(outcomes)
-		require.False(t, admission.URLRefusalRan(0))
+		require.False(t, admission.URLRefused(0))
+		require.True(t, admission.URLRefused(1), "the sibling's list takes the method: it fails as before")
+	})
+
+	// A verdict the sibling's node did not give decides nothing about the node, there or here: the
+	// url is asked the check itself (askItself), and is not refused for want of the sibling's.
+	noVerdict := []struct {
+		name    string
+		sibling nodeUrlOutcome
+	}{
+		{"the sibling could not be dialed", nodeUrlOutcome{err: &VerificationFailure{Check: CheckConnect, Err: errors.New("connect: refused")}}},
+		{"the sibling was held off", nodeUrlOutcome{err: ErrNotAskedHeldOff}},
+		{"the sibling's gateway answered 503", nodeUrlOutcome{checks: []checkOutcome{{verification: trustlessRPC(), err: failedFor(ReasonRequestFailed, errors.New("503 Service Unavailable"))}}}},
+		{"the sibling's node answered an error that is not method-unknown", nodeUrlOutcome{checks: []checkOutcome{{verification: trustlessRPC(), err: failedFor(ReasonNodeError, errors.New("missing trie node"))}}}},
+		{"the sibling timed out", nodeUrlOutcome{checks: []checkOutcome{{verification: trustlessRPC(), err: &deadlineFailure{err: errors.New("i/o timeout")}}}}},
+		{"the deadline cut the sibling's check off", nodeUrlOutcome{checks: []checkOutcome{{verification: trustlessRPC(), err: errCheckNotRun}}}},
+		{"the sibling was rate-limited", nodeUrlOutcome{checks: []checkOutcome{{verification: trustlessRPC(), err: common.RateLimited(errors.New("slow down"), 0)}}}},
+		{"the sibling's head read failed", nodeUrlOutcome{checks: []checkOutcome{{verification: trustlessRPC(), err: &VerificationFailure{Check: CheckLatestBlock, Err: errors.New("latest block unavailable: EOF")}}}}},
+		{"the sibling did not run the check", nodeUrlOutcome{}},
+		{"the sibling failed its own chain-id: its node may be another chain's", nodeUrlOutcome{checks: []checkOutcome{
+			{verification: chainCheck(), err: failedFor(ReasonMismatch, errors.New("expected 0x1, got 0x89"))},
+			{verification: trustlessRPC()},
+		}}},
+		{"the sibling's chain-id decided nothing", nodeUrlOutcome{checks: []checkOutcome{
+			{verification: chainCheck(), err: failedFor(ReasonRequestFailed, errors.New("500 Internal Server Error"))},
+			{verification: trustlessRPC()},
+		}}},
+	}
+	for _, tc := range noVerdict {
+		t.Run("not taken: "+tc.name, func(t *testing.T) {
+			sibling := tc.sibling
+			sibling.url, sibling.served = siblingURL(), siblingURL()
+			outcomes := borrowingPass(sibling)
+			resolveBorrowed(outcomes, verifyOptions{})
+			require.Empty(t, outcomes[0].checks, "no verdict is taken")
+			require.Equal(t, []borrowedCheck{{verification: trustlessRPC(), method: "eth_getCode", sibling: 1}}, outcomes[0].askItself, "the url is asked the check itself")
+			admission, _ := admissionFrom(outcomes)
+			require.False(t, admission.URLRefused(0), "not refused for want of the sibling's verdict")
+			require.False(t, admission.URLRefusalRan(0))
+		})
+	}
+
+	t.Run("a sibling whose chain-id passed gives its verdict", func(t *testing.T) {
+		outcomes := borrowingPass(nodeUrlOutcome{url: siblingURL(), served: siblingURL(), checks: []checkOutcome{
+			{verification: chainCheck()},
+			{verification: trustlessRPC(), err: wrongValue()},
+		}})
+		resolveBorrowed(outcomes, verifyOptions{})
+		require.Empty(t, outcomes[0].askItself)
+		admission, _ := admissionFrom(outcomes)
+		require.True(t, admission.URLRefused(0))
 	})
 
 	t.Run("a retry keeps the url's verdict when the sibling gives none this time", func(t *testing.T) {
@@ -97,8 +162,27 @@ func TestResolveBorrowed_TakesTheSiblingsVerdict(t *testing.T) {
 		require.True(t, check.kept)
 	})
 
+	t.Run("a retry keeps the verdict the url was asked itself when the sibling gives none this time", func(t *testing.T) {
+		previous := borrowingPass(nodeUrlOutcome{url: siblingURL(), served: siblingURL(), err: ErrNotAskedHeldOff})
+		resolveBorrowed(previous, verifyOptions{})
+		previous[0].checks = append(previous[0].checks, checkOutcome{verification: trustlessRPC(), askedAfter: true})
+		retry := borrowingPass(nodeUrlOutcome{url: siblingURL(), served: siblingURL(), err: ErrNotAskedHeldOff})
+		resolveBorrowed(retry, verifyOptions{only: map[CheckID]struct{}{{Name: CheckConnect}: {}}, previous: previous})
+		require.Empty(t, retry[0].askItself, "not due: the verdict stands")
+		require.Len(t, retry[0].checks, 1)
+		require.NoError(t, retry[0].checks[0].err)
+		require.True(t, retry[0].checks[0].kept)
+
+		// Due, because it failed: the url is asked it again.
+		previous[0].checks[0].err = failedFor(ReasonRequestFailed, errors.New("503 Service Unavailable"))
+		retry = borrowingPass(nodeUrlOutcome{url: siblingURL(), served: siblingURL(), err: ErrNotAskedHeldOff})
+		resolveBorrowed(retry, verifyOptions{only: map[CheckID]struct{}{{Name: "trustless-rpc"}: {}}, previous: previous})
+		require.Empty(t, retry[0].checks)
+		require.Len(t, retry[0].askItself, 1)
+	})
+
 	t.Run("a failure a retry keeps from the retried pass counts no second time", func(t *testing.T) {
-		noCode := &VerificationFailure{Check: "trustless-rpc", Err: errors.New("eth_getCode: missing trie node")}
+		noCode := wrongValue()
 		previous := borrowingPass(nodeUrlOutcome{url: siblingURL(), served: siblingURL(), checks: []checkOutcome{{verification: trustlessRPC(), err: noCode}}})
 		resolveBorrowed(previous, verifyOptions{})
 		require.True(t, previous[0].checks[0].ranAtSibling)
@@ -137,14 +221,16 @@ func TestMethodCover_MatchesTheCollection(t *testing.T) {
 	otherPath := nodeUrlOutcome{url: siblingURL(), served: siblingURL(), checks: []checkOutcome{{verification: onPath("/X"), err: &VerificationFailure{Check: "trustless-rpc", Err: errors.New("missing trie node")}}}}
 	outcomes := []nodeUrlOutcome{{url: restricted, served: restricted, borrowed: []borrowedCheck{{verification: onPath("/C/rpc"), method: "eth_getCode", sibling: 1}}}, otherPath}
 	resolveBorrowed(outcomes, verifyOptions{})
-	require.Equal(t, CheckNotRun, FailedCheck(outcomes[0].checks[0].err), "the sibling's verdict on another path is not this url's")
+	require.Empty(t, outcomes[0].checks, "the sibling's verdict on another path is not this url's")
+	require.Len(t, outcomes[0].askItself, 1, "the url is asked the check itself")
 }
 
 // A retry keeps only the verdicts a url gave itself, and takes the borrowed ones afresh.
 func TestOwnChecks_DropsBorrowedVerdicts(t *testing.T) {
 	own := checkOutcome{verification: baseCollectionOnly("chain-id")}
 	borrowed := checkOutcome{verification: trustlessRPC(), kept: true, checkedAt: "p/abc"}
-	require.Equal(t, []checkOutcome{own}, ownChecks([]checkOutcome{own, borrowed}))
+	askedAfter := checkOutcome{verification: trustlessRPC(), askedAfter: true}
+	require.Equal(t, []checkOutcome{own}, ownChecks([]checkOutcome{own, borrowed, askedAfter}))
 }
 
 // No url takes another url's verdict on its chain: a check that compares the node's answer with the
