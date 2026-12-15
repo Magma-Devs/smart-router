@@ -639,3 +639,32 @@ func TestNodeUrlMethodsListReverificationKeepsTheStrikesThroughAPassThatDecidedN
 	refused, _ = passes[2](1)
 	require.False(t, refused, "the other url serves throughout")
 }
+
+// A url refused at re-verification stays refused through a later pass whose check outside its list
+// decides nothing (Q156: "the URL keeps its state"), as main keeps it refused. The url on the wrong
+// chain is struck at pass 1, refused at pass 2, and answers eth_chainId with an HTTP 500 at pass 3;
+// it is not let back as a route's last url.
+func TestNodeUrlMethodsListReverificationKeepsARefusedUrlRefusedThroughAPassThatDecidedNothing(t *testing.T) {
+	wrongChain := newListedNode(t, upWrongChain)
+	healthy := newListedNode(t, upArchive)
+	provider := staticProvider("ETH1",
+		common.NodeUrl{Url: wrongChain.url, Methods: []string{"eth_call"}},
+		common.NodeUrl{Url: healthy.url, Methods: []string{"eth_call"}},
+	)
+	asked := 0
+	passes := reverifyListedProvider(t, provider, newAdmissionRegistry(), func(pass int) {
+		if pass == 3 {
+			asked = wrongChain.counts()["eth_chainId"]
+			wrongChain.failWith("eth_chainId", http.StatusInternalServerError)
+		}
+	})
+	refused, _ := passes[1](0)
+	require.True(t, refused, "setup: refused at pass 2, its second strike")
+	require.Greater(t, wrongChain.counts()["eth_chainId"], asked, "pass 3 asked the url its chain again")
+	refused, held := passes[2](0)
+	require.True(t, refused, "pass 3 decided nothing: the url stays refused")
+	require.False(t, held)
+	refused, held = passes[2](1)
+	require.False(t, refused, "the other url serves throughout")
+	require.False(t, held)
+}

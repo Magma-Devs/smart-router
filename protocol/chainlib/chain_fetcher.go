@@ -820,6 +820,18 @@ func (a ProviderAdmission) WithoutURLHolds(indices []int) ProviderAdmission {
 	return kept
 }
 
+// WithURLRefusalsOf keeps the node urls at these positions refused, for the cause previous refused
+// them for, and drops this pass's hold on them: a url refused before, that a re-verification holds
+// only for undecided checks outside its methods list, keeps its state (Q156, MAG-5861).
+func (a ProviderAdmission) WithURLRefusalsOf(previous ProviderAdmission, indices []int) ProviderAdmission {
+	kept := a.WithoutURLRefusals(nil)
+	for _, index := range indices {
+		delete(kept.heldURLs, index)
+		kept.refuseURL(index, previous.URLRefusal(index))
+	}
+	return kept
+}
+
 // HoldsURL is URLHeld, found by value in the list the pass verified, as RefusesURL is.
 func (a ProviderAdmission) HoldsURL(url common.NodeUrl) bool {
 	for index, verified := range a.urls {
