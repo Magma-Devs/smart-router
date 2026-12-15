@@ -598,10 +598,13 @@ func (dwsm *DirectWSSubscriptionManager) performCleanup() {
 // (holdOffSubscriptionsOn), so the url's chain tracker, which reads the shared registry, goes on
 // polling it. A subscribe that never reached the node (subscribeNeverSent) says nothing about it
 // and books nothing, one the url's full pool refused included: selection leaves that url out
-// while its pool stays full (refusesSubscription), so nothing is held against it. Any other
-// failure, where no answer came back, penalizes the optimizer as before. The WS path works on
-// bare node URLs with no provider name in scope, so the URL keys both registry tiers — WS
-// hold-offs are per-URL and do not escalate across a vendor.
+// while its pool stays full (refusesSubscription), so nothing is held against it. An upgrade the
+// node refused with HTTP 401, 402 or 403 is a refusal of the router: the listener's refusal path
+// counts it and probes the url, and it is neither scored nor held off (rulebook Part I R-I, "For
+// this request: like C3 - retry elsewhere, not scored, no pause"; MAG-6269). Any other failure,
+// where no answer came back, penalizes the optimizer as before. The WS path works on bare node
+// URLs with no provider name in scope, so the URL keys both registry tiers — WS hold-offs are
+// per-URL and do not escalate across a vendor.
 func (dwsm *DirectWSSubscriptionManager) noteSubscribeFailure(url string, err error) {
 	if subscribeNeverSent(err) {
 		return
@@ -610,6 +613,11 @@ func (dwsm *DirectWSSubscriptionManager) noteSubscribeFailure(url string, err er
 	// listener's refusal path counts and probes (rulebook Part I R-I; MAG-6269).
 	if observer := dwsm.refusalObserver.Load(); observer != nil {
 		(*observer)(url, err)
+	}
+	if status, ok := rpcclient.HandshakeStatusCode(err); ok && common.RESTStatusRefusesRouter(status) {
+		// Not scored, no pause: the refusal is about the router's key, plan or address, which the
+		// refusal path handles, not about whether the url serves.
+		return
 	}
 	if errors.Is(err, common.StatusCodeError429) {
 		retryAfter, _ := common.RetryAfterFrom(err)

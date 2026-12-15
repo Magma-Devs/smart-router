@@ -74,8 +74,9 @@ func TestSubscriptionRefusal_AWebSocketUpgradeTheNodeRefuses_MAG6269(t *testing.
 			withFreshRelayHoldoff(t)
 			url := upgradeRefusingServer(t, tc.status)
 			rp, m, p := subscriptionRefusalPath(t, url)
+			optimizer := &recordingOptimizer{}
 			manager := NewDirectWSSubscriptionManager(getTestMetricsManager(), "jsonrpc", "ETH1", "jsonrpc",
-				[]*common.NodeUrl{{Url: url}}, nil, &recordingOptimizer{}, nil)
+				[]*common.NodeUrl{{Url: url}}, nil, optimizer, nil)
 			t.Cleanup(manager.Close)
 			manager.SetRefusalObserver(rp.observeSubscription)
 
@@ -85,8 +86,10 @@ func TestSubscriptionRefusal_AWebSocketUpgradeTheNodeRefuses_MAG6269(t *testing.
 				require.Zero(t, m.counted(refusalSourceSubscription))
 				require.Empty(t, m.series())
 				require.Zero(t, p.calls.Load())
+				require.NotEmpty(t, optimizer.snapshotFailures(), "the control: a node that is down is scored, as before")
 				return
 			}
+			require.Empty(t, optimizer.snapshotFailures(), "a refusal is not scored (rulebook Part I R-I: \"not scored, no pause\")")
 			require.Positive(t, m.counted(refusalSourceSubscription), "the refused upgrade is counted under source subscription")
 			for _, counted := range m.refused {
 				require.Equal(t, refusalCount{"A", url, refusalSourceSubscription, strconv.Itoa(tc.status)}, counted)
@@ -102,11 +105,13 @@ func TestSubscriptionRefusal_NoObserverNoRefusal_MAG6269(t *testing.T) {
 	withFreshRelayHoldoff(t)
 	url := upgradeRefusingServer(t, http.StatusUnauthorized)
 	_, m, _ := subscriptionRefusalPath(t, url)
+	optimizer := &recordingOptimizer{}
 	manager := NewDirectWSSubscriptionManager(getTestMetricsManager(), "jsonrpc", "ETH1", "jsonrpc",
-		[]*common.NodeUrl{{Url: url}}, nil, &recordingOptimizer{}, nil)
+		[]*common.NodeUrl{{Url: url}}, nil, optimizer, nil)
 	t.Cleanup(manager.Close)
 	require.Error(t, subscribeNewHeads(t, manager))
 	require.Zero(t, m.counted(refusalSourceSubscription))
+	require.Empty(t, optimizer.snapshotFailures(), "a refusal is not scored, observer or not")
 }
 
 func TestSubscriptionRefusal_AGRPCStreamTheNodeRefuses_MAG6269(t *testing.T) {
