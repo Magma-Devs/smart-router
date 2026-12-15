@@ -53,9 +53,9 @@ const (
 	// attemptOutcomeNotSent is an attempt the router gave up on before the request reached the
 	// upstream (requestNeverSent): no provider of the chain has given a definition of the gRPC method
 	// the request needs (routersession.ErrNoMethodDescriptor, MAG-5134), the upstream's lookup of a
-	// type the request names failed (routersession.ErrTypeLookupFailed, MAG-5676), or the request is
-	// not JSON the method's message reads (routersession.ErrGRPCRequestNotValidJSON, MAG-5676); or a
-	// gRPC subscription request that is its own fault (subscriptionRequestFaultVerdict, MAG-5835). The
+	// type the request names failed (routersession.ErrTypeLookupFailed), or the request is
+	// not JSON the method's message reads (routersession.ErrGRPCRequestNotValidJSON); or a
+	// gRPC subscription request that is its own fault (subscriptionRequestFaultVerdict). The
 	// request never reached the upstream, and nothing counts against it: the attempt has no batch,
 	// no sent_ms, and no error_code that names the upstream.
 	attemptOutcomeNotSent = "not_sent"
@@ -851,7 +851,7 @@ func relayEndConnectionError(cause error, attempts relayEndAttempts) *common.Rou
 
 // grpcBodyRefused reports whether err is the router's refusal of a gRPC request whose body the
 // method cannot read, the caller's mistake, refused with INVALID_ARGUMENT: JSON that is not JSON the
-// method's message reads (MAG-5676) or a binary body that is not a protobuf message (MAG-5421).
+// method's message reads or a binary body that is not a protobuf message.
 func grpcBodyRefused(err error) bool {
 	return errors.Is(err, routersession.ErrGRPCRequestNotValidJSON) || errors.Is(err, chainlib.GrpcRequestNotProtobufError)
 }
@@ -982,9 +982,8 @@ func relayEndErrorCode(cause error, result *common.RelayResult, attempts relayEn
 		return common.RouterErrorUserInvalidRequest.Name
 	case grpcBodyRefused(cause) && attempts.notSent() == len(attempts):
 		// The router refused a gRPC request whose body the method cannot read, the caller's mistake,
-		// with INVALID_ARGUMENT (MAG-5676, MAG-5421), and sent it to no upstream: the verdict a
-		// not_sent attempt refused the same way carries (MAG-5835). Beside an attempt that went out,
-		// the rules below read the attempts.
+		// with INVALID_ARGUMENT, and sent it to no upstream: the verdict a not_sent attempt refused the
+		// same way carries. Beside an attempt that went out, the rules below read the attempts.
 		return common.RouterErrorUserInvalidParams.Name
 	}
 	// A relay none of whose attempts went out failed on the router's verdict on them, which their

@@ -57,7 +57,7 @@ func (rpcss *RPCSmartRouterServer) buildSubscriptionRelayEnd(ctx context.Context
 		end.outcome, end.errorCode = relayOutcomeRouterError, common.RouterErrorSubscriptionInitFailed.Name
 	case upstream.Sent && upstream.Tries == 1 && end.attempts.notSent() == len(end.attempts):
 		// The router gave the request up before it reached the upstream (subscriptionRequestFaultVerdict):
-		// no upstream was asked, and the relay's code is the router's verdict (MAG-5835). Only on the
+		// no upstream was asked, and the relay's code is the router's verdict. Only on the
 		// walk's one try: a walk that failed over had an earlier try go to another endpoint, which
 		// the record does not keep and which may have reached its node, so the request is no_answer
 		// below, with the same code.
@@ -89,7 +89,7 @@ func (rpcss *RPCSmartRouterServer) subscriptionAttempt(upstream chainlib.Subscri
 	// A gRPC subscribe the router gave up on before the request reached the node, the request's own
 	// fault (requestFault): read by type, never by the parser's words in its text, which can say
 	// "unexpected EOF" or repeat the caller's JSON. Not sent, as a unary request the router never sent
-	// is (MAG-5134): no batch or sent_ms, and nothing against the upstream (MAG-5835).
+	// is (MAG-5134): no batch or sent_ms, and nothing against the upstream.
 	if verdict := subscriptionRequestFaultVerdict(upstream.Err); verdict != nil {
 		attempt.outcome, attempt.sent, attempt.sentAfter = attemptOutcomeNotSent, false, 0
 		attempt.notSentVerdict, attempt.routerError, attempt.errorCode = verdict, verdict, verdict.Name
@@ -170,7 +170,7 @@ func subscriptionAnswerText(err error, text string) string {
 // subscriptionRequestFaultVerdict is the router's verdict on a gRPC subscribe it gave up on before
 // the request reached the node because the request is its own fault (requestFault), nil for any
 // other failure. JSON or a binary body the method's input message does not read is the caller's
-// mistake in the request's value, USER_INVALID_PARAMS, as a unary JSON request's is (MAG-5676). A
+// mistake in the request's value, USER_INVALID_PARAMS, as a unary JSON request's is. A
 // method the node does not describe as server-streaming has no stream to subscribe to: the caller
 // sent a subscription to a single-reply method, USER_INVALID_REQUEST, as a subscription method sent
 // over HTTP is (MAG-5279). The client gets INVALID_ARGUMENT and UNIMPLEMENTED

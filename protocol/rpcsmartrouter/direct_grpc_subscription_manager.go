@@ -1259,12 +1259,11 @@ func (dgm *DirectGRPCSubscriptionManager) createUpstreamStream(
 		// A JSON field the input message does not have is skipped, as the single-reply path's
 		// conversion skips it (routersession parseInputMessage), so a body that path accepts is not
 		// refused here. The parser's error is kept as text only, so errors.Is finds no transport
-		// sentinel in it, and relay_end reads the refusal by its type, never by those words
-		// (MAG-5835).
+		// sentinel in it, and relay_end reads the refusal by its type, never by those words.
 		//
 		// Read before the stream is opened, so a request the router refuses never reaches the node:
 		// not even the call's headers, which a stream opened and then closed without its message
-		// would send (MAG-5835).
+		// would send.
 		if requestData[0] == '{' || requestData[0] == '[' {
 			if err := inputMsg.UnmarshalJSONPB(&jsonpb.Unmarshaler{AllowUnknownFields: true}, requestData); err != nil {
 				return nil, fmt.Errorf("failed to parse JSON request: %w: %v", chainlib.ErrSubscriptionRequestNotValidJSON, err)

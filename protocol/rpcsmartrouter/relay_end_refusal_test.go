@@ -21,7 +21,7 @@ import (
 	"github.com/magma-Devs/smart-router/utils"
 )
 
-// MAG-5835: what relay_end records for a request the router refused before any upstream was asked.
+// What relay_end records for a request the router refused before any upstream was asked.
 // A refusal names no transport fault, and its code is the router's verdict, never one read from the
 // refusal's words or the parser error inside it.
 
@@ -67,7 +67,7 @@ func TestRelayEnd_AGRPCRequestRefusedBeforeAProviderIsPickedNamesNoConnectionFau
 }
 
 // A JSON gRPC request whose value the method's message does not read is refused when it is sent,
-// after a provider is picked, and nothing is sent (MAG-5676). The conversion's error repeats the
+// after a provider is picked, and nothing is sent. The conversion's error repeats the
 // caller's value, so its text named the verdict: a value reading "rate limit exceeded" was recorded
 // NODE_RATE_LIMITED, "connection reset by peer" PROTOCOL_CONNECTION_RESET, and so on, in relay_end
 // and in smartrouter_errors_total. Each attempt is filed by the sender's verdict instead
