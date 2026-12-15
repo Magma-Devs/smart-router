@@ -251,6 +251,15 @@ type subscriptionEndpoints struct {
 	replacementHoldoff     *holdoff.Registry
 	replacementHoldoffOnce sync.Once
 
+	// leftRotation is, per url out of rotation that live subscriptions with clients were on, the
+	// clock leftRotationURLs keeps for ending them (MAG-5868): when the current wait began and how
+	// many times the url's subscriptions were ended since it left rotation, each end doubling the
+	// next wait. A url seen back in rotation is forgotten, so the next time it goes out the wait is
+	// the grace again. Guarded by leftRotationLock, a leaf lock: nothing else is taken while it is
+	// held.
+	leftRotationLock sync.Mutex
+	leftRotation     map[string]leftRotationClock
+
 	// The tiers are mutable: SetEndpoints swaps them (copy-on-write) whenever the live
 	// pairing changes, so a provider that was down at boot joins the tier once it recovers.
 	// Guarded by tiersLock — read them via endpointsSnapshot, never directly, or selection
@@ -325,8 +334,9 @@ func (se *subscriptionEndpoints) rankURLs(byURL map[string]*common.NodeUrl) map[
 // tier, ranked in rotation, and not held off after a 429. A new subscription would be opened
 // there, so a live subscription on url is not the one a client arriving now is placed on: the
 // client is still served by it at once, and a replacement is opened on the usable url in the
-// background (joinAtOnce, MAG-5405). The clients the subscription has stay on it: moving a live
-// subscription is separate work.
+// background (joinAtOnce, MAG-5405). The clients the subscription has stay on it, since nothing
+// moves a live subscription, until its url has been out of rotation for its wait: then the probe
+// cycle ends them, for them to subscribe again (EndSubscriptionsOutOfRotation, MAG-5868).
 //
 // That is the case for a url out of rotation (switched off after node errors, or head-stalled)
 // while a usable url is left: the managers look for a matching live subscription before they

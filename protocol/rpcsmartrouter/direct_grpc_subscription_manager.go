@@ -47,6 +47,10 @@ var (
 	errSubscriptionLost = status.Error(codes.Unavailable, "upstream subscription lost")
 	errUpstreamRefused  = status.Error(codes.Unavailable, "upstream refused the subscription")
 	errRouterStopping   = status.Error(codes.Unavailable, "router is shutting down")
+	// errSubscriptionLeftRotation ends a stream whose url left rotation and stayed out
+	// (EndSubscriptionsOutOfRotation, MAG-5868), in the words a WebSocket client's close frame
+	// carries (chainlib.ErrSubscriptionUpstreamLeftRotation).
+	errSubscriptionLeftRotation = status.Error(codes.Unavailable, chainlib.ErrSubscriptionUpstreamLeftRotation.Error())
 )
 
 // grpcActiveSubscription holds state for an active upstream gRPC stream
@@ -118,7 +122,8 @@ type grpcActiveSubscription struct {
 
 	// endErr is the status every client of this subscription is ended with when the router
 	// gives the subscription up, rather than seeing its upstream end or its last client
-	// leave. Set before cleanup; the first reason recorded wins.
+	// leave. Set before cleanup, the first reason recorded winning (giveUp), or by the call that
+	// won the cleanup when no end reason was recorded before it (endSubscriptionFor).
 	endErr atomic.Pointer[error]
 
 	// clientRecords is what each attached client's subscription_end reports, under lock; endReason
@@ -1956,7 +1961,39 @@ func (dgm *DirectGRPCSubscriptionManager) cleanupSubscription(hashedParams strin
 	if !activeSub.cleanedUp.CompareAndSwap(false, true) {
 		return
 	}
+	dgm.releaseSubscription(hashedParams, activeSub)
+}
 
+// endSubscriptionFor is cleanupSubscription for a subscription the router ends for a reason of its
+// own: every client still attached is ended with endErr and reports reason. It records them only
+// once it has won the cleanup, and only when no other path has recorded an end reason first. Recorded
+// before the cleanup, as giveUp and endsFor are elsewhere, they could reach the clients of a path
+// that won it: that path's own records lose to a reason recorded first, so its clients could be
+// ended with this call's status and report its own subscription_end, or report this call's while
+// this call counted nothing.
+//
+// A reason another path recorded first stands, its status with it: the node's OK or refusal, a
+// failed restore, or a stopping router, which has already written its clients' subscription_end.
+// This call still releases the subscription, since it won the cleanup, but the end is that path's.
+// giveUp is always paired with endsFor, so a status recorded alone, by a path still on its way to
+// endsFor, is this call's to replace.
+//
+// It reports whether the subscription ended for this call's reason: false when another caller had
+// cleaned it up, or had recorded its own end.
+func (dgm *DirectGRPCSubscriptionManager) endSubscriptionFor(hashedParams string, activeSub *grpcActiveSubscription, endErr error, reason string) bool {
+	if !activeSub.cleanedUp.CompareAndSwap(false, true) {
+		return false
+	}
+	own := activeSub.endReason.CompareAndSwap(nil, &reason)
+	if own {
+		activeSub.endErr.Store(&endErr)
+	}
+	dgm.releaseSubscription(hashedParams, activeSub)
+	return own
+}
+
+// releaseSubscription is the release cleanupSubscription runs once it has won the cleanedUp latch.
+func (dgm *DirectGRPCSubscriptionManager) releaseSubscription(hashedParams string, activeSub *grpcActiveSubscription) {
 	activeSub.cancel()
 
 	// Close client channels, and snapshot what the release below needs — upstreamConnection
@@ -2077,7 +2114,8 @@ func (dgm *DirectGRPCSubscriptionManager) joinableNowLocked(hashedParams string)
 
 // displaceSubscriptionLocked stops a live subscription being the one a client arriving with its
 // params joins by default: selection reaches a usable url before its url, or another live
-// subscription's url first. The clients it has stay on it, and it keeps its entry in
+// subscription's url first. The clients it has stay on it, until its url has been out of rotation
+// for its wait (EndSubscriptionsOutOfRotation, MAG-5868), and it keeps its entry in
 // activeSubscriptions, so it is still swept, still restored, still torn down by its own key when
 // its last client goes. It stays in liveSubscriptions, so it takes clients again once nothing
 // comes before its url, and is the last chance when the url in rotation cannot take a
