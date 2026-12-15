@@ -587,6 +587,10 @@ func TestRESTWriteTxHash_UnreadableBodies(t *testing.T) {
 	dataTwice := restTxProtoBytes(celestiaBlob, 2, []byte("data"))
 	signerVarint := protowire.AppendVarint(protowire.AppendTag(append([]byte{}, celestiaBlob...), 5, protowire.VarintType), 1)
 	unknownBlobField := restTxProtoBytes(celestiaBlob, 6, []byte("x"))
+	// A BlobTx's or a Blob's own field also written in another wire type than its own: celestia-core
+	// reads no BlobTx in such bytes and hashes them whole, and their type ID BLOB keeps them from
+	// naming that hash either.
+	innerVarint := protowire.AppendVarint(protowire.AppendTag(nil, 1, protowire.VarintType), 1)
 
 	cases := []struct {
 		name, chainID, path, body string
@@ -697,6 +701,7 @@ func TestRESTWriteTxHash_UnreadableBodies(t *testing.T) {
 		{"celestia_blob_inner_empty", "CELESTIA", "/cosmos/tx/v1beta1/txs", celestiaBlobTx(field(1, nil), field(2, celestiaBlob), blobType)},
 		{"celestia_blob_no_blob", "CELESTIA", "/cosmos/tx/v1beta1/txs", celestiaBlobTx(field(1, celestiaInner), blobType)},
 		{"celestia_blob_unknown_field", "CELESTIA", "/cosmos/tx/v1beta1/txs", celestiaBlobTx(field(1, celestiaInner), field(2, celestiaBlob), blobType, field(4, []byte("x")))},
+		{"celestia_blob_inner_also_varint", "CELESTIA", "/cosmos/tx/v1beta1/txs", celestiaBlobTx(field(1, celestiaInner), field(2, celestiaBlob), blobType, innerVarint)},
 		{"celestia_blob_namespace_not_28_bytes", "CELESTIA", "/cosmos/tx/v1beta1/txs", celestiaBlobTx(field(1, celestiaInner), field(2, shortNamespace), blobType)},
 		{"celestia_blob_field_twice", "CELESTIA", "/cosmos/tx/v1beta1/txs", celestiaBlobTx(field(1, celestiaInner), field(2, dataTwice), blobType)},
 		{"celestia_blob_signer_not_bytes", "CELESTIA", "/cosmos/tx/v1beta1/txs", celestiaBlobTx(field(1, celestiaInner), field(2, signerVarint), blobType)},
