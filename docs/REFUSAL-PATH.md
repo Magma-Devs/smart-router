@@ -38,8 +38,9 @@ It ends in one of two ways (rulebook Part I R-I):
   the provider arrived for the quiet window, `--refusal-episode-quiet-window` (default 10m, the
   rulebook's "Refusal episode quiet window"; 0 or less keeps the default); or
 - every url it refused is out for faults (an ejection for another reason), held out by a check
-  (`verification-inconclusive`), refused by a check for another reason, or gone from the
-  configuration. This way needs no quiet window. A url a check left out for the refusal itself is
+  (`verification-inconclusive`), refused by a check for another reason, or gone from the pairing
+  (removed from the configuration, or its provider demoted by a re-verification). This way needs no
+  quiet window. A url a check left out for the refusal itself is
   out for the refusal, as an ejected url is, and keeps the episode open (below).
 
 A mix of the two keeps it open: one url answered and another ejected for faults is neither. A url
@@ -72,13 +73,19 @@ and handed to the path, in order, when the listener starts.
 
 **Subscriptions.** A WebSocket upgrade the node answers 401, 402 or 403, or a gRPC stream it answers
 7 or 16, is a refusal under `source` `subscription`. The url, when the listener's pairing has it,
-is probed at once over its relay connection.
+is probed at once over its relay connection. Like any refusal, it is not scored: a refused upgrade
+books no optimizer failure and no hold-off on the url.
 
 ## The alert rules
 
-The alert rules live in the infrastructure repository: a warning on
-`max by (spec, apiInterface, provider) (smartrouter_provider_refusal_episode{state="open"}) == 1`
-and a critical on `state="escalated"`, on a 1-minute rule-group interval.
+The alert rules live in the infrastructure repository (smart-router-infrastructure #1954, a draft
+until this change merges), on a 1-minute rule-group interval: a warning while
+`smartrouter_provider_refusal_episode{state="open"}` is 1, and a critical while
+`state="escalated"` is. Each is the rulebook's `max by (spec, apiInterface, provider)` read per
+tenant: it groups by the tenant's `cluster`, `location`, `router` and `chain` labels, `spec`,
+`apiInterface`, `endpoint_id` and `key_owner`, and the notification groups by `endpoint_id`, so one
+refusing provider is one message for every router of the tenant it hits. A provider configured as a
+url reaches the alert as its scheme and host. Both resolve when the episode ends.
 
 ## key-owner
 
@@ -125,9 +132,10 @@ contract for `schema` 1.
 
 - A url a check left out for its refusal is asked again on the verification retry's schedule (30 s,
   doubling to 15 min), not the rulebook's probe backoff (doubling to 30 min).
-- A subscription the node refused is still scored as before (a WebSocket upgrade's refusal is an
-  optimizer failure of the url), where the rulebook says a refusal is not scored. A refused
-  WebSocket upgrade's body is not read, so its event's `reply_head` is empty.
+- A refused WebSocket upgrade's body is not read, so its event's `reply_head` is empty.
+- A url the pass keeps whose refused check (an add-on or a Warning check) is asked only by the
+  periodic pass, every 15 min, opens an episode at each pass that ends 10 min later under the
+  default quiet window, so its warning opens and resolves once per pass.
 - A url whose spec has no latest-block read cannot be probed, so a client refusal opens the episode
   and counts, but never ejects it. Its polls cannot run either.
 - While a url is ejected, its tracker polls stand in for the rulebook's probe backoff (30 s,

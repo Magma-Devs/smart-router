@@ -43,8 +43,9 @@ import (
 //     changes nothing on it.
 //   - An episode ends when every url it refused has answered since its last refusal and no refusal
 //     from the provider arrived for the quiet window (--refusal-episode-quiet-window); or, at once,
-//     when every url it refused is out for faults, removed by a check or gone from the
-//     configuration. It escalates once, on the first refused probe.
+//     when every url it refused is out for faults, removed by a check or gone from the pairing
+//     (removed from the configuration, or its provider demoted by a re-verification). It escalates
+//     once, on the first refused probe.
 //
 // Refusals are read on every path the rulebook names: client requests (relayInnerDirect, the
 // router's own health check read as a poll), the tracker's polls, the probe, the boot check and
@@ -150,8 +151,8 @@ type refusalPath struct {
 	apiInterface string
 	metrics      refusalMetrics
 	probe        refusalProber
-	// endpoints lists the listener's urls with their providers; the poll side reads a url's
-	// providers from it, and an episode's end whether its urls are still configured.
+	// endpoints lists the listener's urls in the pairing with their providers; the poll side reads a
+	// url's providers from it, and an episode's end whether its urls are still in the pairing.
 	endpoints    func() []*routersession.EndpointWithDirectConnection
 	now          func() time.Time
 	probeTimeout time.Duration
@@ -216,7 +217,10 @@ func (rp *refusalPath) observe(r refusal) {
 		rp.episodes[r.provider] = episode
 		rp.publishEpisode(r.provider, episode)
 	} else if episode.keyOwner != r.keyOwner {
-		// The provider's key-owner changed with a configuration reload: its series moves with it.
+		// A guard, not a path the router takes today: every source of a refusal (the sessions of
+		// both tiers, the verification passes) reads the provider's one configured key-owner, and
+		// the router has no configuration reload. Should two sources ever disagree, the series
+		// follows the latest rather than leaving one under each key-owner.
 		rp.unpublishEpisode(r.provider, episode.keyOwner)
 		episode.keyOwner = r.keyOwner
 		rp.publishEpisode(r.provider, episode)
@@ -365,7 +369,9 @@ func (rp *refusalPath) answered(url string) {
 // expire ends every episode that is over (rulebook Part I R-I): "when every refused URL's probe has
 // been answered and no refusal from the provider arrived for 10 min (a setting); or when every
 // refused URL is ejected for faults, removed by a check, or deleted from the configuration". The
-// second way needs no quiet window. The probe loop calls it once per cycle.
+// second way needs no quiet window; it reads the live pairing, so a url gone from it (removed from
+// the configuration, or its provider demoted by a re-verification) is gone. The probe loop calls it
+// once per cycle.
 func (rp *refusalPath) expire() {
 	if rp == nil {
 		return
@@ -377,13 +383,13 @@ func (rp *refusalPath) expire() {
 		return
 	}
 	// Read before mu: the listener's urls come from the session manager, under its own lock.
-	var configured map[*routersession.Endpoint]struct{}
+	var inPairing map[*routersession.Endpoint]struct{}
 	paired := map[providerURL]*routersession.Endpoint{}
 	if rp.endpoints != nil {
-		configured = map[*routersession.Endpoint]struct{}{}
+		inPairing = map[*routersession.Endpoint]struct{}{}
 		for _, ep := range rp.endpoints() {
 			if ep != nil && ep.Endpoint != nil {
-				configured[ep.Endpoint] = struct{}{}
+				inPairing[ep.Endpoint] = struct{}{}
 				paired[providerURL{ep.ProviderAddress, ep.Endpoint.NetworkAddress}] = ep.Endpoint
 			}
 		}
@@ -401,7 +407,7 @@ func (rp *refusalPath) expire() {
 		}
 		var reason string
 		switch {
-		case everyRefusedURL(episode, func(held *refusedURL) bool { return refusedURLGone(held, configured) }):
+		case everyRefusedURL(episode, func(held *refusedURL) bool { return refusedURLGone(held, inPairing) }):
 			reason = "out for another reason"
 		case now.Sub(episode.lastRefusal) >= rp.quietWindow && everyRefusedURL(episode, func(held *refusedURL) bool { return held.answered }):
 			reason = "answered and quiet"
@@ -433,10 +439,11 @@ func everyRefusedURL(episode *refusalEpisode, holds func(*refusedURL) bool) bool
 
 // refusedURLGone says one refused url left the episode's reach another way: it is out of rotation
 // for faults (an event-slot reason other than the refusal), held out by a check
-// (verification-inconclusive), or gone from the configuration, a url a check refused included
-// (configured is nil when the listener's urls cannot be read). A url out because its block stopped
-// moving is not: that is neither a fault ejection nor a check.
-func refusedURLGone(held *refusedURL, configured map[*routersession.Endpoint]struct{}) bool {
+// (verification-inconclusive), or gone from the pairing (removed from the configuration, or its
+// provider demoted by a re-verification), a url a check refused included (inPairing is nil when the
+// listener's urls cannot be read). A url out because its block stopped moving is not: that is
+// neither a fault ejection nor a check.
+func refusedURLGone(held *refusedURL, inPairing map[*routersession.Endpoint]struct{}) bool {
 	switch {
 	case held.byCheck:
 		// Out of rotation for the refusal itself, as an ejected url is.
@@ -444,8 +451,8 @@ func refusedURLGone(held *refusedURL, configured map[*routersession.Endpoint]str
 	case held.removedByCheck, held.endpoint == nil:
 		return true
 	}
-	if configured != nil {
-		if _, ok := configured[held.endpoint]; !ok {
+	if inPairing != nil {
+		if _, ok := inPairing[held.endpoint]; !ok {
 			return true
 		}
 	}
