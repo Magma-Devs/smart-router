@@ -1,10 +1,12 @@
 package rpcsmartrouter
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -211,6 +213,25 @@ func TestBase58(t *testing.T) {
 	}
 	_, err := base58Decode("0OIl")
 	require.ErrorIs(t, err, errNotBase58)
+}
+
+// base58Decode reads a text of up to base58MaxTextLength characters, longer than any it is given, and
+// refuses a longer one. The longest it is given is a Solana transaction: 1232 bytes take at most 1683
+// characters in base58, agave's MAX_BASE58_SIZE (its golden test encodes 1232 bytes of 0xff).
+func TestBase58DecodeReadsUpToBase58MaxTextLength(t *testing.T) {
+	longestTransaction := base58Encode(bytes.Repeat([]byte{0xff}, 1232))
+	require.Len(t, longestTransaction, 1683, "agave's MAX_BASE58_SIZE")
+	decoded, err := base58Decode(longestTransaction)
+	require.NoError(t, err)
+	require.Equal(t, bytes.Repeat([]byte{0xff}, 1232), decoded)
+
+	longest := strings.Repeat("z", base58MaxTextLength)
+	decoded, err = base58Decode(longest)
+	require.NoError(t, err)
+	require.Equal(t, longest, base58Encode(decoded))
+
+	_, err = base58Decode(longest + "z")
+	require.ErrorIs(t, err, errBase58TooLong)
 }
 
 // Solana's compact-u16: seven bits a byte, low bits first, at most three bytes.

@@ -7,9 +7,12 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"math/big"
 	"net/url"
+	"slices"
 	"strings"
 
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/crypto/blake2b"
 	"google.golang.org/protobuf/encoding/protowire"
 
@@ -31,18 +34,20 @@ import (
 //
 // Both are keyed by chain ID and the submit's path as the spec names it. Cosmos SDK's broadcast path
 // is read for the chains in cosmosRESTChains, whose nodes were each checked to hash a transaction
-// as CometBFT does.
+// as CometBFT does, and for Celestia's (celestiaRESTChains), whose node unwraps a blob transaction.
 //
 // A wrong hash is worse than none: a client told to look up a hash that names nothing signs again.
 // So a formula names a hash only for a body the node reads as the same transaction: a JSON field is
 // read by its key as the node reads it, never by Go's case-insensitive match, and a body the node
 // would visibly shorten or rewrite (bytes past an extrinsic's stated length, a length prefix longer
-// than it needs, a blob transaction) names none. Three rewrites are left, each needing an encoder no
-// SDK is: bytes inside an extrinsic's stated length past its call, which Sidecar drops when it encodes
-// the extrinsic again; a compact integer inside the extrinsic written longer than it needs (a nonce, a
-// tip or a Compact call argument), which polkadot.js decodes and Sidecar submits written short; and a
-// Tron protobuf java-tron serializes differently from how it came. A reply that names the node's own
-// hash corrects relay_end in each.
+// than it needs, a blob transaction in any but its plain form) names none. Four rewrites are left,
+// each needing a client no SDK is: bytes inside an extrinsic's stated length past its call, which
+// Sidecar drops when it encodes the extrinsic again; a compact integer inside the extrinsic written
+// longer than it needs (a nonce, a tip or a Compact call argument), which polkadot.js decodes and
+// Sidecar submits written short; a Tron protobuf java-tron serializes differently from how it came;
+// and a Tron broadcasttransaction signed for one raw_data and sent with another, from an account that
+// first listed on its own permission the key that signature recovers to (tronBroadcastTxID). A reply
+// that names the node's own hash corrects relay_end in each.
 
 // restTxFormula is one submit's formula: the hash of the transaction body carries, written as the
 // chain writes it, and false when body carries none the formula can read.
@@ -68,7 +73,14 @@ const cosmosRESTSubmitPath = "/cosmos/tx/v1beta1/txs"
 // fork), named in its go.mod as upstream, or, for the forks whose source is not public (Injective,
 // Fetch.ai), seen on a live node to report SHA-256 of the bytes it holds. A chain lava-specs adds with
 // the broadcast path fails TestRESTWriteTxFormulasAreLavaSpecsWrites until it is checked and listed
-// here or in cosmosRESTExcluded. The relay_end reads the reply's tx_response.txhash on any chain.
+// here or in celestiaRESTChains. The relay_end reads the reply's tx_response.txhash on any chain.
+//
+// 22 of them are also checked against a real transaction of their own network, the hash a public
+// node's tx_search gave it (testdata/rest_tx_hash/cosmos_vectors.json, TestRESTWriteTxHash_CosmosChains;
+// MAG-6229). For the other 20 no public node of the spec's network was found serving tx_search: AGRT,
+// CANTO, ELYS, EVMOS, EVMOST, JUNT1, LAV1, NEUTRONT, SECRET, SECRETP, SEI, SEIT, SIDET, STRGZ, STRGZT,
+// STRIDE, STRIDET, TSC, TSCT and UNIONT. They, and the three base specs, which name no network, stay
+// listed on their source check.
 var cosmosRESTChains = map[string]struct{}{
 	// the base specs: Cosmos SDK on upstream CometBFT
 	"COSMOSSDK":     {},
@@ -121,13 +133,14 @@ var cosmosRESTChains = map[string]struct{}{
 	"INJECTIVET": {},
 }
 
-// cosmosRESTExcluded are the chains whose node hashes some transactions otherwise: their broadcast
-// gets no hash from the request, only the one its reply names.
-var cosmosRESTExcluded = map[string]string{
-	// celestia-core's Tx.Hash hashes the transaction inside a blob transaction or an index wrapper.
-	"CELESTIA":   "celestia-core unwraps blob transactions",
-	"CELESTIATA": "celestia-core unwraps blob transactions",
-	"CELESTIATM": "celestia-core unwraps blob transactions",
+// celestiaRESTChains are Celestia's chains, whose node, celestia-core, hashes a blob transaction's
+// inner transaction rather than its bytes (celestiaTxBytesHash). CELESTIA is checked against a real
+// mainnet transaction and blob transaction, and CELESTIATM against Mocha's; CELESTIATA, Arabica, runs
+// the same software and had no public node to check.
+var celestiaRESTChains = map[string]struct{}{
+	"CELESTIA":   {},
+	"CELESTIATA": {},
+	"CELESTIATM": {},
 }
 
 // The networks' passphrases, from which a Stellar transaction's hash starts. Each chain's spec
@@ -138,37 +151,48 @@ const (
 )
 
 var (
-	// Substrate API Sidecar's submit to the chain itself, and the one whose chain has no checked
-	// vector, which names only the reply's hash. Its /rc/transaction, a submit to the relay chain an
-	// Asset Hub follows, has no formula: no relay chain extrinsic was checked against it.
+	// Substrate API Sidecar's submits: /transaction, to the chain itself, and an Asset Hub's
+	// /rc/transaction, to the relay chain it follows, whose hash is that relay chain's. Sidecar submits
+	// both alike, on the chain's API or the relay chain's (TransactionSubmitService.submitTransaction).
 	sidecarSubmit      = restSubmit{request: substrateExtrinsicHash, reply: sidecarReplyHash}
-	sidecarReplyOnly   = restSubmit{reply: sidecarReplyHash}
-	assetHubSubmits    = map[string]restSubmit{"/transaction": sidecarSubmit, "/rc/transaction": sidecarReplyOnly}
-	assetHubReplyOnly  = map[string]restSubmit{"/transaction": sidecarReplyOnly, "/rc/transaction": sidecarReplyOnly}
+	sidecarSubmits     = map[string]restSubmit{"/transaction": sidecarSubmit}
+	assetHubSubmits    = map[string]restSubmit{"/transaction": sidecarSubmit, "/rc/transaction": sidecarSubmit}
 	cardanoSubmits     = map[string]restSubmit{"/tx/submit": {request: cardanoTxHash, reply: blockfrostReplyTxID}}
 	tezosSubmits       = map[string]restSubmit{"/injection/operation": {request: tezosOperationHash, reply: tezosReplyOperationHash}}
 	stellarMainnetSubs = stellarSubmits(stellarMainnetPassphrase)
 	stellarTestnetSubs = stellarSubmits(stellarTestnetPassphrase)
-	// java-tron's broadcasttransaction builds the transaction from its raw_data in JSON, so the
-	// body's raw_data_hex and txID are the client's claims: it has no formula, only the reply's txid.
-	tronSubmits = map[string]restSubmit{
+	tronSubmits        = map[string]restSubmit{
 		"/wallet/broadcasthex":         {request: tronBroadcastHexTxID, reply: tronReplyTxID},
-		"/wallet/broadcasttransaction": {reply: tronReplyTxID},
+		"/wallet/broadcasttransaction": {request: tronBroadcastTxID, reply: tronReplyTxID},
 	}
+	// Blockdaemon Ubiquity's submit, the Bitcoin family's REST write. Bitcoin reads a segwit
+	// transaction, and Bitcoin Cash never does.
+	bitcoinSubmits     = map[string]restSubmit{ubiquityTxSendPath: {request: bitcoinTxSendTxID, reply: ubiquityReplyTxID}}
+	bitcoinCashSubmits = map[string]restSubmit{ubiquityTxSendPath: {request: bitcoinCashTxSendTxID, reply: ubiquityReplyTxID}}
 )
 
 // restWriteSubmits are the REST submits that name a hash, by chain ID and then by path. Cosmos SDK's
-// broadcast is cosmosRESTChains'.
+// broadcast is cosmosRESTChains' and celestiaRESTChains'.
+//
+// Every formula here is checked against real transactions in rest_write_tx_hash_test.go: each chain's
+// own network's, and the hash its chain's software or explorer gave each (MAG-5257, MAG-6229). One
+// chain has no vector of its own: KUSAMAASSETHUBT is Westend Asset Hub, as POLKADOTASSETHUBT is (the
+// same genesis and chain name), and its /rc/transaction is Westend's, as POLKADOTASSETHUBT's is, so
+// one vector checks both.
+//
+// Each chain's submit names a hash; none on the ticket is left reply-only. Outside it, DASH, DOGE, LTC,
+// PEP, QTUM and ZCASH serve the same Ubiquity /tx/send and name none: their serializations (Litecoin's
+// MWEB, Zcash's v5 transactions, Qtum's own) were not checked.
 var restWriteSubmits = map[string]map[string]restSubmit{
 	"POLKADOTASSETHUB":  assetHubSubmits,
 	"POLKADOTASSETHUBT": assetHubSubmits,
 	"KUSAMAASSETHUBT":   assetHubSubmits, // Westend Asset Hub, as POLKADOTASSETHUBT is
-	"POLKADOTASSETHUBP": assetHubReplyOnly,
-	"KUSAMAASSETHUB":    assetHubReplyOnly,
-	"POLKADOT":          {"/transaction": sidecarReplyOnly},
-	"POLKADOTT":         {"/transaction": sidecarReplyOnly},
-	"POLYMESH":          {"/transaction": sidecarSubmit},
-	"POLYMESHT":         {"/transaction": sidecarReplyOnly},
+	"POLKADOTASSETHUBP": assetHubSubmits,
+	"KUSAMAASSETHUB":    assetHubSubmits,
+	"POLKADOT":          sidecarSubmits,
+	"POLKADOTT":         sidecarSubmits, // Westend
+	"POLYMESH":          sidecarSubmits,
+	"POLYMESHT":         sidecarSubmits,
 	"XLM":               stellarMainnetSubs,
 	"XLMT":              stellarTestnetSubs,
 	"CARDANO":           cardanoSubmits,
@@ -178,6 +202,11 @@ var restWriteSubmits = map[string]map[string]restSubmit{
 	"TRX":               tronSubmits,
 	"TRXN":              tronSubmits,
 	"TRXT":              tronSubmits,
+	"BTC":               bitcoinSubmits,
+	"BTCT":              bitcoinSubmits,
+	"BTCT4":             bitcoinSubmits,
+	"BCH":               bitcoinCashSubmits,
+	"BCHT":              bitcoinCashSubmits,
 }
 
 // restWriteTxHash is the hash of the transaction a REST submit to path on chainID sends in body, by
@@ -186,10 +215,13 @@ var restWriteSubmits = map[string]map[string]restSubmit{
 func restWriteTxHash(chainID, path string, body []byte) (hash string, ok bool) {
 	path = "/" + strings.TrimPrefix(path, "/")
 	if path == cosmosRESTSubmitPath {
-		if _, listed := cosmosRESTChains[chainID]; !listed {
-			return "", false
+		if _, listed := cosmosRESTChains[chainID]; listed {
+			return cosmosTxBytesHash(body)
 		}
-		return cosmosTxBytesHash(body)
+		if _, celestia := celestiaRESTChains[chainID]; celestia {
+			return celestiaTxBytesHash(body)
+		}
+		return "", false
 	}
 	submit, found := restWriteSubmits[chainID][path]
 	if !found || submit.request == nil {
@@ -261,6 +293,27 @@ func jsonStringField(body []byte, key string) (string, bool) {
 	}
 	var value string
 	if json.Unmarshal(raw, &value) != nil {
+		return "", false
+	}
+	return value, true
+}
+
+// jsonStringFieldOnly is jsonStringField for a node whose JSON parser is not known: the string under
+// key only when no other key in body matches key in another case. Go's struct decoding takes such a
+// key for key, and the last one written, while JavaScript and Java read only key; a body with both
+// is read otherwise by each, and names none.
+func jsonStringFieldOnly(body []byte, key string) (string, bool) {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(body, &fields) != nil {
+		return "", false
+	}
+	for name := range fields {
+		if name != key && strings.EqualFold(name, key) {
+			return "", false
+		}
+	}
+	var value string
+	if raw, found := fields[key]; !found || json.Unmarshal(raw, &value) != nil {
 		return "", false
 	}
 	return value, true
@@ -354,6 +407,16 @@ func tronReplyTxID(reply []byte) string {
 	return strings.ToLower(txID)
 }
 
+// ubiquityReplyTxID is the txid Ubiquity's /tx/send answers, {"id": "<txid>"} (its OpenAPI,
+// tx_receipt), in lowercase hex. Its error ({"type", "code", "title", "status", "detail"}) names none.
+func ubiquityReplyTxID(reply []byte) string {
+	txID, found := jsonStringField(reply, "id")
+	if !found || !isHash32Hex(txID) {
+		return ""
+	}
+	return strings.ToLower(txID)
+}
+
 // substrateExtrinsicHash is a Substrate extrinsic's hash, as Sidecar's submit answers it:
 // BLAKE2b-256 of the extrinsic's bytes, 0x-hex. The body is {"tx": "0x…"}, the extrinsic in 0x-hex.
 //
@@ -422,23 +485,55 @@ func scaleCompactLength(data []byte) (value uint64, size int, ok bool) {
 }
 
 // cosmosTxBytesHash is a Cosmos transaction's hash, as CometBFT names it: SHA-256 of the
-// transaction's bytes, in uppercase hex. The body is {"tx_bytes": "<base64>", "mode": …}, read as the
-// SDK's REST gateway reads it (gogoproto jsonpb): the field's camelCase name, txBytes, wherever the
-// body writes it, and its proto name, tx_bytes, otherwise. A transaction Celestia's node would unwrap
-// names none (cosmosTxMayBeWrapped).
+// transaction's bytes, in uppercase hex. The body is the broadcast's (cosmosBroadcastTxBytes). A
+// transaction Celestia's node would unwrap names none (cosmosTxMayBeWrapped).
 func cosmosTxBytesHash(body []byte) (string, bool) {
+	tx, found := cosmosBroadcastTxBytes(body)
+	if !found || cosmosTxMayBeWrapped(tx) {
+		return "", false
+	}
+	hash := sha256.Sum256(tx)
+	return strings.ToUpper(hex.EncodeToString(hash[:])), true
+}
+
+// cosmosBroadcastTxBytes is the transaction a Cosmos SDK broadcast's body, {"tx_bytes": "<base64>",
+// "mode": …}, carries, read as the SDK's REST gateway reads it (gogoproto jsonpb): the field's
+// camelCase name, txBytes, wherever the body writes it, and its proto name, tx_bytes, otherwise.
+func cosmosBroadcastTxBytes(body []byte) ([]byte, bool) {
 	txBytes, found := jsonStringField(body, "txBytes")
 	if !found {
 		if _, written := jsonRawField(body, "txBytes"); written {
-			return "", false // txBytes is there, and no string: the gateway reads it, not tx_bytes
+			return nil, false // txBytes is there, and no string: the gateway reads it, not tx_bytes
 		}
 		txBytes, found = jsonStringField(body, "tx_bytes")
 	}
 	if !found || txBytes == "" {
-		return "", false
+		return nil, false
 	}
 	tx, err := base64.StdEncoding.DecodeString(txBytes)
-	if err != nil || len(tx) == 0 || cosmosTxMayBeWrapped(tx) {
+	if err != nil || len(tx) == 0 {
+		return nil, false
+	}
+	return tx, true
+}
+
+// celestiaTxBytesHash is a Celestia transaction's hash, as celestia-core names it (types/tx.go,
+// Tx.Hash): SHA-256 of a blob transaction's inner transaction, and of any other transaction's bytes,
+// in uppercase hex. The body is the broadcast's (cosmosBroadcastTxBytes).
+//
+// celestia-core reads a blob transaction by its legacy rules at every app version
+// (unwrapLegacyBlobTx): a BlobTx whose last type ID is "BLOB", with at least one blob and each blob's
+// namespace ID 28 bytes; and an IndexWrapper, type ID "INDX", which older releases read first. A hash
+// is named only where every reading agrees: a blob transaction in its plain form
+// (celestiaBlobTxInner), or bytes neither reading unwraps (cosmosTxMayBeWrapped).
+func celestiaTxBytesHash(body []byte) (string, bool) {
+	tx, found := cosmosBroadcastTxBytes(body)
+	if !found {
+		return "", false
+	}
+	if inner, isBlobTx := celestiaBlobTxInner(tx); isBlobTx {
+		tx = inner
+	} else if cosmosTxMayBeWrapped(tx) {
 		return "", false
 	}
 	hash := sha256.Sum256(tx)
@@ -451,6 +546,97 @@ const (
 	celestiaBlobTxTypeID       = "BLOB"
 	celestiaIndexWrapperTypeID = "INDX"
 )
+
+// celestiaNamespaceIDSize is the size of a blob's namespace ID (go-square share.NamespaceIDSize): its
+// namespace without the version byte.
+const celestiaNamespaceIDSize = 28
+
+// celestiaBlobFieldTypes are the fields of celestia-core's Blob, by number, with their wire types:
+// namespace_id, data, share_version, namespace_version and signer.
+var celestiaBlobFieldTypes = map[protowire.Number]protowire.Type{
+	1: protowire.BytesType,
+	2: protowire.BytesType,
+	3: protowire.VarintType,
+	4: protowire.VarintType,
+	5: protowire.BytesType,
+}
+
+// celestiaBlobTxInner is the inner transaction of tx when tx is a BlobTx in its plain form: only the
+// BlobTx's fields, each bytes (tx once and not empty, at least one blob, type_id once and "BLOB"), and
+// each blob in its plain form (celestiaBlobIsPlain). Every reading of a BlobTx gives such bytes the
+// same inner transaction: celestia-core's legacy rules and its generated decoder, whose last
+// occurrence of a field wins, and an IndexWrapper's, whose type ID it is not.
+func celestiaBlobTxInner(tx []byte) ([]byte, bool) {
+	var inner, typeID []byte
+	txs, blobs, typeIDs := 0, 0, 0
+	plain := true
+	if !celestiaProtoFields(tx, func(num protowire.Number, typ protowire.Type, value []byte) {
+		if typ != protowire.BytesType {
+			plain = false
+			return
+		}
+		switch num {
+		case 1:
+			inner, txs = value, txs+1
+		case 2:
+			blobs++
+			plain = plain && celestiaBlobIsPlain(value)
+		case 3:
+			typeID, typeIDs = value, typeIDs+1
+		default:
+			plain = false
+		}
+	}) || !plain || txs != 1 || len(inner) == 0 || blobs == 0 || typeIDs != 1 || string(typeID) != celestiaBlobTxTypeID {
+		return nil, false
+	}
+	return inner, true
+}
+
+// celestiaBlobIsPlain reports whether blob holds only a Blob's fields, each at most once and of its
+// wire type, with a namespace ID of celestiaNamespaceIDSize bytes.
+func celestiaBlobIsPlain(blob []byte) bool {
+	var seen [6]bool
+	namespaceSize := -1
+	plain := true
+	return celestiaProtoFields(blob, func(num protowire.Number, typ protowire.Type, value []byte) {
+		want, known := celestiaBlobFieldTypes[num]
+		if !known || typ != want || seen[num] {
+			plain = false
+			return
+		}
+		seen[num] = true
+		if num == 1 {
+			namespaceSize = len(value)
+		}
+	}) && plain && namespaceSize == celestiaNamespaceIDSize
+}
+
+// celestiaProtoFields calls field for each top-level field of a protobuf message, in wire order, with
+// its wire type and, for a bytes field, its value; false when the message does not decode. Unlike
+// rpcInterfaceMessages.ProtoWireFields, it also reports a fixed32, fixed64 or group field: celestia-core
+// reads a BlobTx or a Blob with its own field written in another wire type as no BlobTx
+// (types/blob_tx.go, scanLegacyBlobTx), so the plain form is decided on every field.
+func celestiaProtoFields(message []byte, field func(num protowire.Number, typ protowire.Type, value []byte)) bool {
+	for len(message) > 0 {
+		num, typ, n := protowire.ConsumeTag(message)
+		if n < 0 {
+			return false
+		}
+		message = message[n:]
+		var value []byte
+		if typ == protowire.BytesType {
+			value, n = protowire.ConsumeBytes(message)
+		} else {
+			n = protowire.ConsumeFieldValue(num, typ, message)
+		}
+		if n < 0 {
+			return false
+		}
+		field(num, typ, value)
+		message = message[n:]
+	}
+	return true
+}
 
 // cosmosTxMayBeWrapped reports whether tx may be one Celestia's node unwraps before it hashes it
 // (celestia-core types/tx.go, Tx.Hash): its hash is then the inner transaction's, not tx's. It is
@@ -472,6 +658,7 @@ func cosmosTxMayBeWrapped(tx []byte) bool {
 
 // The Stellar envelope types a submit may carry (Stellar-transaction.x, EnvelopeType).
 const (
+	stellarEnvelopeTypeTxV0      = 0
 	stellarEnvelopeTypeTx        = 2
 	stellarEnvelopeTypeTxFeeBump = 5
 )
@@ -498,8 +685,15 @@ func stellarSubmits(passphrase string) map[string]restSubmit {
 // TransactionSignaturePayload the signatures sign), in lowercase hex. The body is the form Horizon
 // reads, tx=<the envelope's XDR in base64>; the spec sends every Stellar POST as one.
 //
-// A transaction envelope and a fee-bump envelope are read; a fee-bump's hash is its own fee-bump
-// transaction's, which wraps the inner one. The legacy v0 envelope is not read.
+// A transaction envelope, a fee-bump envelope and the legacy v0 envelope are read; a fee-bump's hash
+// is its own fee-bump transaction's, which wraps the inner one.
+//
+// stellar-core hashes a v0 transaction as the transaction it stands for
+// (TransactionFrame::getContentsHash): the network's ID, the type ENVELOPE_TYPE_TX, the source
+// account as a MuxedAccount of type KEY_TYPE_ED25519, which is 0, and the v0 transaction's XDR, which
+// from its source account's key on is that transaction's own (its optional time bounds encode as
+// Preconditions' PRECOND_NONE or PRECOND_TIME). The v0 envelope starts with its own type, also 0, so
+// the payload is the network's ID, ENVELOPE_TYPE_TX, then the envelope up to its signatures.
 func stellarTxHash(networkID [32]byte, body []byte) (string, bool) {
 	form, err := url.ParseQuery(string(body))
 	if err != nil {
@@ -510,17 +704,20 @@ func stellarTxHash(networkID [32]byte, body []byte) (string, bool) {
 		return "", false
 	}
 	envelopeType := binary.BigEndian.Uint32(envelope)
-	if envelopeType != stellarEnvelopeTypeTx && envelopeType != stellarEnvelopeTypeTxFeeBump {
+	if envelopeType != stellarEnvelopeTypeTxV0 && envelopeType != stellarEnvelopeTypeTx && envelopeType != stellarEnvelopeTypeTxFeeBump {
 		return "", false
 	}
 	end, ok := stellarSignaturesStart(envelope)
 	if !ok {
 		return "", false
 	}
-	payload := make([]byte, 0, len(networkID)+end)
+	payload := make([]byte, 0, len(networkID)+4+end)
 	payload = append(payload, networkID[:]...)
-	payload = append(payload, envelope[:4]...) // the envelope's type is the payload's tag too
-	payload = append(payload, envelope[4:end]...)
+	if envelopeType == stellarEnvelopeTypeTxV0 {
+		// ENVELOPE_TYPE_TX, then the envelope's type, 0, which is the MuxedAccount's KEY_TYPE_ED25519.
+		payload = binary.BigEndian.AppendUint32(payload, stellarEnvelopeTypeTx)
+	}
+	payload = append(payload, envelope[:end]...) // a v1 or fee-bump envelope's type is the payload's tag too
 	hash := sha256.Sum256(payload)
 	return hex.EncodeToString(hash[:]), true
 }
@@ -656,6 +853,300 @@ func tronBroadcastHexTxID(body []byte) (string, bool) {
 	}
 	hash := sha256.Sum256(rawData)
 	return hex.EncodeToString(hash[:]), true
+}
+
+// tronBroadcastTxID is a Tron transaction's ID for broadcasttransaction's body, the transaction in
+// JSON as java-tron writes it: {"txID", "raw_data", "raw_data_hex", "signature": […], "visible"}.
+// java-tron builds the transaction from raw_data (Util.packTransaction), so raw_data_hex and txID are
+// the client's claims, and computing java-tron's own ID of raw_data takes its JSON format for every
+// contract type. The claim, SHA-256 of raw_data_hex in lowercase hex, is named only when the first
+// signature proves it: recovered over the claim, it gives the key of the owner_address of raw_data's
+// one contract, the account the transaction runs as; and txID, where written, is the claim.
+//
+// java-tron runs a transaction only when each signature, recovered over java-tron's own ID, gives a
+// key the account's permission lists. Recovered over another hash, a signature gives another key,
+// which a permission lists only when the account listed it first, knowing both hashes. So a
+// transaction java-tron runs under such a body has the claimed ID, and one it refuses ran under none.
+// That listing is the residual: only an account that deliberately lists the address a mismatched
+// signature recovers to reaches it, and only that account is misled. java-tron's reply, whose txid
+// names its own ID, corrects relay_end and a rejected verdict whenever any node answers. It is
+// accepted as the two Substrate residuals are (owner sign-off, 9 Dec), and
+// TestRESTWriteTxHash_TronJSONSignedForAnotherRawDataIsAKnownResidual pins it.
+func tronBroadcastTxID(body []byte) (string, bool) {
+	rawDataHex, found := jsonStringField(body, "raw_data_hex")
+	if !found {
+		return "", false
+	}
+	rawData, err := hex.DecodeString(rawDataHex)
+	if err != nil || len(rawData) == 0 {
+		return "", false
+	}
+	claim := sha256.Sum256(rawData)
+	txID := hex.EncodeToString(claim[:])
+	if _, written := jsonRawField(body, "txID"); written {
+		if stated, isString := jsonStringField(body, "txID"); !isString || !strings.EqualFold(stated, txID) {
+			return "", false
+		}
+	}
+	owner, ok := tronBroadcastOwner(body)
+	if !ok {
+		return "", false
+	}
+	var signatures []string
+	if raw, found := jsonRawField(body, "signature"); !found || json.Unmarshal(raw, &signatures) != nil || len(signatures) == 0 {
+		return "", false
+	}
+	signature, err := hex.DecodeString(signatures[0])
+	if err != nil || len(signature) != crypto.SignatureLength {
+		return "", false
+	}
+	recoveryID := signature[crypto.RecoveryIDOffset]
+	if recoveryID >= 27 {
+		recoveryID -= 27 // java-tron takes the recovery ID as 0 or 1, and as 27 or 28
+	}
+	signer, ok := recoverSender(claim[:], new(big.Int).SetUint64(uint64(recoveryID)), new(big.Int).SetBytes(signature[:32]), new(big.Int).SetBytes(signature[32:64]))
+	if !ok || signer != "0x"+hex.EncodeToString(owner[1:]) {
+		return "", false
+	}
+	return txID, true
+}
+
+// tronAddressPrefix is the byte a Tron address's 20 bytes follow, and tronAddressSize its size. In
+// text an address is tronHexAddressLength hex digits, or tronBase58AddressLength characters of
+// base58check: its 21 bytes and a 4-byte checksum, which with the prefix 0x41 always take 34.
+const (
+	tronAddressPrefix       = 0x41
+	tronAddressSize         = 21
+	tronHexAddressLength    = 2 * tronAddressSize
+	tronBase58AddressLength = 34
+)
+
+// tronOwnerBase58Decode and tronOwnerHexDecode read an owner_address's text, in base58check and in
+// hex. tronBroadcastOwner calls them through these variables, which a test replaces to see the texts
+// they read.
+var (
+	tronOwnerBase58Decode = base58Decode
+	tronOwnerHexDecode    = hex.DecodeString
+)
+
+// tronBroadcastOwner is the owner_address of the one contract in a broadcasttransaction body's
+// raw_data, read as java-tron reads it (Util.getVisiblePost, then JsonFormat): in hex, or in
+// base58check where the body's visible is true. ok is false for a raw_data with other than one
+// contract, which java-tron refuses, and for a visible or an address in any other form. A text of
+// another length than an address's is no address, and is not decoded.
+func tronBroadcastOwner(body []byte) ([]byte, bool) {
+	visible := false
+	if raw, written := jsonRawField(body, "visible"); written {
+		switch string(bytes.TrimSpace(raw)) {
+		case "true":
+			visible = true
+		case "false":
+		default:
+			return nil, false
+		}
+	}
+	contracts, found := jsonRawPath(body, "raw_data", "contract")
+	var contract []json.RawMessage
+	if !found || json.Unmarshal(contracts, &contract) != nil || len(contract) != 1 {
+		return nil, false
+	}
+	ownerJSON, found := jsonRawPath(contract[0], "parameter", "value", "owner_address")
+	var ownerText string
+	if !found || json.Unmarshal(ownerJSON, &ownerText) != nil {
+		return nil, false
+	}
+	var owner []byte
+	if visible {
+		if len(ownerText) != tronBase58AddressLength {
+			return nil, false
+		}
+		decoded, err := tronOwnerBase58Decode(ownerText)
+		if err != nil || len(decoded) != tronAddressSize+4 || base58CheckEncode(nil, decoded[:tronAddressSize]) != ownerText {
+			return nil, false
+		}
+		owner = decoded[:tronAddressSize]
+	} else {
+		if len(ownerText) != tronHexAddressLength {
+			return nil, false
+		}
+		decoded, err := tronOwnerHexDecode(ownerText)
+		if err != nil {
+			return nil, false
+		}
+		owner = decoded
+	}
+	if len(owner) != tronAddressSize || owner[0] != tronAddressPrefix {
+		return nil, false
+	}
+	return owner, true
+}
+
+// jsonRawPath is the JSON value under keys, each by its exact key, in nested JSON objects from body.
+func jsonRawPath(body []byte, keys ...string) (json.RawMessage, bool) {
+	value := json.RawMessage(body)
+	for _, key := range keys {
+		var found bool
+		if value, found = jsonRawField(value, key); !found {
+			return nil, false
+		}
+	}
+	return value, true
+}
+
+// ubiquityTxSendPath is Blockdaemon Ubiquity's submit, the Bitcoin family's REST write. Its OpenAPI:
+// POST /{protocol}/{network}/tx/send takes signed_tx, {"tx": "<the signed transaction in hex>"}, and
+// answers tx_receipt, {"id": "<txid>"}.
+const ubiquityTxSendPath = "/tx/send"
+
+// bitcoinMaxSize is the largest count or length a Bitcoin node reads in a CompactSize (MAX_SIZE in
+// serialize.h, Bitcoin Core's and Bitcoin Cash Node's alike).
+const bitcoinMaxSize = 0x02000000
+
+// bitcoinTxSendTxID and bitcoinCashTxSendTxID are ubiquityTxID on a chain that reads a segwit
+// transaction (Bitcoin, since BIP 144) and on one that never does (Bitcoin Cash).
+func bitcoinTxSendTxID(body []byte) (string, bool)     { return ubiquityTxID(body, true) }
+func bitcoinCashTxSendTxID(body []byte) (string, bool) { return ubiquityTxID(body, false) }
+
+// ubiquityTxID is the txid of the transaction a Ubiquity /tx/send carries, as the node names it:
+// SHA-256 of SHA-256 of the transaction written without its witness, its bytes reversed, in lowercase
+// hex. segwit is whether the chain reads a witness. A txid hashes no witness, so a service that writes
+// the transaction again before the node gets it names the same one.
+//
+// Ubiquity's JSON parser is not public, so tx is read only where every parser reads the same field
+// (jsonStringFieldOnly).
+func ubiquityTxID(body []byte, segwit bool) (string, bool) {
+	txHex, found := jsonStringFieldOnly(body, "tx")
+	if !found {
+		return "", false
+	}
+	tx, err := hex.DecodeString(txHex)
+	if err != nil {
+		return "", false
+	}
+	stripped, ok := bitcoinTxWithoutWitness(tx, segwit)
+	if !ok {
+		return "", false
+	}
+	first := sha256.Sum256(stripped)
+	txID := sha256.Sum256(first[:])
+	slices.Reverse(txID[:])
+	return hex.EncodeToString(txID[:]), true
+}
+
+// bitcoinTxWithoutWitness is tx written without its witness, the bytes its txid hashes, read as
+// bitcoind's sendrawtransaction reads it (DecodeHexTx, then UnserializeTransaction, which must end
+// where tx does): the version, the inputs, the outputs and the lock time, and where segwit, after the
+// version a marker byte of zero and a flag of exactly one, and after the outputs each input's witness,
+// at least one of them not empty. ok is false for any other bytes, which the node refuses, and for a
+// transaction with no input, which it refuses too.
+func bitcoinTxWithoutWitness(tx []byte, segwit bool) ([]byte, bool) {
+	r := bitcoinReader{data: tx}
+	r.skip(4) // the version
+	witness := segwit && len(tx) > 5 && tx[4] == 0
+	if witness {
+		if tx[5] != 1 {
+			return nil, false // a flag the node does not know
+		}
+		r.skip(2)
+	}
+	inputsAt := r.at
+	inputs := r.compactSize()
+	if inputs == 0 {
+		return nil, false
+	}
+	for range inputs {
+		r.skip(32 + 4)          // the outpoint: the previous transaction's ID and its output's index
+		r.skip(r.compactSize()) // the script
+		r.skip(4)               // the sequence
+		if r.failed {
+			return nil, false
+		}
+	}
+	for range r.compactSize() {
+		r.skip(8)               // the amount
+		r.skip(r.compactSize()) // the script
+		if r.failed {
+			return nil, false
+		}
+	}
+	outputsEnd := r.at
+	if witness {
+		empty := true
+		for range inputs {
+			for range r.compactSize() {
+				r.skip(r.compactSize()) // one item of the input's witness stack
+				empty = false
+				if r.failed {
+					return nil, false
+				}
+			}
+		}
+		if empty {
+			return nil, false // the node's "Superfluous witness record"
+		}
+	}
+	r.skip(4) // the lock time
+	if r.failed || r.at != len(tx) {
+		return nil, false
+	}
+	stripped := make([]byte, 0, 4+outputsEnd-inputsAt+4)
+	stripped = append(stripped, tx[:4]...)
+	stripped = append(stripped, tx[inputsAt:outputsEnd]...)
+	return append(stripped, tx[len(tx)-4:]...), true
+}
+
+// bitcoinReader reads a Bitcoin transaction's fields in order. Once a read fails, every later one
+// fails too, and failed says so.
+type bitcoinReader struct {
+	data   []byte
+	at     int
+	failed bool
+}
+
+// skip passes n bytes.
+func (r *bitcoinReader) skip(n uint64) {
+	if r.failed || n > uint64(len(r.data)-r.at) {
+		r.failed = true
+		return
+	}
+	r.at += int(n)
+}
+
+// compactSize reads a CompactSize as the node reads a count or a length (ReadCompactSize, with its
+// range check): in its shortest form, and no more than bitcoinMaxSize.
+func (r *bitcoinReader) compactSize() uint64 {
+	if r.failed || r.at >= len(r.data) {
+		r.failed = true
+		return 0
+	}
+	first := r.data[r.at]
+	r.at++
+	var size int
+	var least uint64
+	switch first {
+	case 0xfd:
+		size, least = 2, 0xfd
+	case 0xfe:
+		size, least = 4, 1<<16
+	case 0xff:
+		size, least = 8, 1<<32
+	default:
+		return uint64(first)
+	}
+	if len(r.data)-r.at < size {
+		r.failed = true
+		return 0
+	}
+	var value uint64
+	for i := size - 1; i >= 0; i-- {
+		value = value<<8 | uint64(r.data[r.at+i])
+	}
+	r.at += size
+	if value < least || value > bitcoinMaxSize {
+		r.failed = true
+		return 0
+	}
+	return value
 }
 
 // The CBOR major types the readers below name (RFC 8949 section 3.1).
