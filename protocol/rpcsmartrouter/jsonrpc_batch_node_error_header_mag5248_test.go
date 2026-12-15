@@ -82,6 +82,11 @@ func TestBatch_TheNodeErrorHeaderFollowsHowTheBatchIsFiled_MAG5248(t *testing.T)
 // held, so not counted when no other provider answers, when the reply carries the node's own error
 // object, and counted at once when it carries none.
 //
+//   - J2 (Avi 2026-12-15, 956-6): a reply of the batch's shape whose element holds neither result nor
+//     error. The sender reads it element by element (common.RelayResult.BatchReading), so it carries
+//     the header, as the header table puts it "on a composite, when any element is not C1", though
+//     that element is no JSON-RPC reply (identifiedNodeError). It carries no error object: a strike
+//     at once.
 //   - 956-8 (Avi 2026-12-15): a reply not of the batch's shape (markUnpairedReply), NODE_MALFORMED_REPLY.
 //     The router answers in a node's place only where R-C's closed list says (R-A), so the client
 //     gets the node's reply (R-K), not the router's own error.
@@ -108,6 +113,7 @@ func TestBatch_AReadBatchFiledAsAProvidersFaultIsTheNodesReplyWithTheHeader_MAG5
 		reply   string
 		strikes uint64
 	}{
+		{"J2: an element with neither result nor error, in a reply of the batch's shape", jsonrpc, readBatch, `[{"jsonrpc":"2.0","id":1,"result":"0x10"},{"jsonrpc":"2.0","id":2}]`, 1},
 		{"geth's batch too large under the first id", jsonrpc, readBatch, `[{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"batch too large"}}]`, 0},
 		{"geth's batch too large under id null", jsonrpc, readBatch, `[{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"batch too large"}}]`, 0},
 		{"an error element under an id the batch did not send", jsonrpc, readBatch, `[{"jsonrpc":"2.0","id":1,"result":"0x10"},{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"internal error"}}]`, 0},
