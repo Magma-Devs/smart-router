@@ -34,7 +34,9 @@ import (
 // beside the request's write, its write's outcome (Router-Write-Outcome), whether the client hung up
 // first, and whether its method is an unlisted api named by URL, withheld (ofRequest). The zero
 // outcome is not counted: a cross-validated request, which R-D leaves to
-// smartrouter_cross_validation_*, and a subscribe or unsubscribe request (subscriptionRequest). One
+// smartrouter_cross_validation_* (one only the caller's own cross-validation headers make impossible
+// is the router's refusal, router:REQUEST_REFUSED: no cross-validation series counts it), and a
+// subscribe or unsubscribe request (subscriptionRequest). One
 // opened over a WebSocket is on smartrouter_ws_subscription*. One sent over HTTP is refused before
 // any provider is asked (chainlib.ErrSubscriptionOverHTTP), and is on no outcome family: not here,
 // not on smartrouter_ws_subscription*, which counts only the WebSocket's, and not on
@@ -141,6 +143,15 @@ func customerOutcomeOf(in relayEndInput, end *relayEnd, returned *relayEndAttemp
 	if in.parseRefused {
 		// What the caller sent does not read as a request of the chain's spec: the router refuses it
 		// (REQUEST_REFUSED, Part I R-C).
+		return outcomeRefused
+	}
+	if errors.Is(in.err, chainlib.ErrCrossValidationHeadersAskTooMuch) || errors.Is(in.cause, chainlib.ErrCrossValidationHeadersAskTooMuch) {
+		// Cross-validation only the caller's own headers make impossible: the router refused the
+		// request before asking any provider, as the caller's to fix (400 REQUEST_REFUSED,
+		// INVALID_ARGUMENT on gRPC). Nothing was cross-validated, and no smartrouter_cross_validation_*
+		// series counts it, so it is counted here as the router's refusal of the caller's own request,
+		// outside the rate. A request the providers cannot staff even without those headers is the
+		// fleet's: a cross-validated request, below.
 		return outcomeRefused
 	}
 	if end.crossValidation != nil || (in.result != nil && in.result.CrossValidationFailureReason != "") {
