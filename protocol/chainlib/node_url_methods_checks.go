@@ -299,10 +299,12 @@ func settleUnlisted(checks []checkOutcome, unlisted map[string]string, logName s
 }
 
 // resolveBorrowed gives each check a url left to another url that url's verdict in this pass,
-// once every url has been verified. The verdict is kept, not run: the url was not asked, so a
-// failure is no strike against it (URLRefusalRan, Rerun), while the url that ran the check is
-// struck as usual. A url whose check failed at its sibling is refused with it: the urls of one
-// provider entry are one node, so what the check found there it found here. When more than one
+// once every url has been verified. The verdict is kept, not run: the url was not asked, so the
+// failed run is the other url's alone (Rerun, the failed-check counter). A url whose check failed
+// at its sibling is refused with it: the urls of one provider entry are one node, so what the
+// check found there it found here. When the sibling ran the check this pass, the failure counts
+// toward this url's grace too (ranAtSibling, URLRefusalRan), so re-verification refuses both on
+// the same pass, as it would a url asked the check itself. When more than one
 // other url runs the check, the verdict is the first one's in configured order (methodCover.sibling).
 func resolveBorrowed(outcomes []nodeUrlOutcome, opts verifyOptions) {
 	for index := range outcomes {
@@ -325,6 +327,7 @@ func borrowedVerdict(outcomes []nodeUrlOutcome, index int, check borrowedCheck, 
 		if ran.checkedAt != "" || checkIDOf(ran.verification) != id {
 			continue
 		}
+		verdict.ranAtSibling = !ran.kept
 		if ran.err != nil {
 			verdict.err = fmt.Errorf("checked at %s, since this url's methods list leaves out %s: %w", at, check.method, ran.err)
 		}
@@ -333,7 +336,7 @@ func borrowedVerdict(outcomes []nodeUrlOutcome, index int, check borrowedCheck, 
 	if kept := opts.kept(index); kept != nil {
 		for _, previous := range kept.checks {
 			if previous.checkedAt != "" && checkIDOf(previous.verification) == id {
-				previous.kept = true
+				previous.kept, previous.ranAtSibling = true, false
 				return previous
 			}
 		}

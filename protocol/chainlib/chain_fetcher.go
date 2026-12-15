@@ -413,7 +413,9 @@ func (a ProviderAdmission) URLAsked(index int) bool {
 
 // URLRefusalRan reports whether this pass itself found what refuses the node url at this
 // position: the url could not be dialed or listed, or a check it ran this time, one that
-// costs the url, failed. A url refused only by verdicts a retry kept from an earlier pass
+// costs the url, failed. So did a check whose verdict the url took from another url of its
+// provider that ran it this time (ranAtSibling, MAG-5861): it is refused on the same grace as
+// that url. A url refused only by verdicts a retry kept from an earlier pass
 // is not: that failure was already counted, and the url grace must not count it twice.
 // Nor is one refused only by checks the deadline cut off, or a rate limit kept from
 // answering: they decided nothing, so they are no strike, and a url serving keeps its
@@ -427,7 +429,7 @@ func (a ProviderAdmission) URLRefusalRan(index int) bool {
 		return true
 	}
 	for _, check := range outcome.checks {
-		if check.err == nil || check.kept || inconclusive(check.err) || holdsUndecided(check) {
+		if check.err == nil || keptFromEarlier(check) || inconclusive(check.err) || holdsUndecided(check) {
 			continue
 		}
 		severity := EffectiveSeverity(check.verification)
@@ -458,7 +460,7 @@ func (a ProviderAdmission) urlKeptNothingRan(index int) bool {
 		return false
 	}
 	for _, check := range outcome.checks {
-		if check.err == nil || check.kept || inconclusive(check.err) || holdsUndecided(check) ||
+		if check.err == nil || keptFromEarlier(check) || inconclusive(check.err) || holdsUndecided(check) ||
 			EffectiveSeverity(check.verification) == spectypes.ParseValue_Warning {
 			continue
 		}
@@ -1323,10 +1325,22 @@ type checkOutcome struct {
 	// checkedAt names the provider's url whose verdict this is, when the url's methods list
 	// leaves out the method the check needs and that url runs the check (MAG-5861).
 	checkedAt string
+	// ranAtSibling is a verdict taken from another url (checkedAt) that ran the check in this
+	// pass, not one it kept from an earlier pass. A failure of it was found this pass for this url
+	// too, as it would have been had the url been asked: it counts toward the url's grace
+	// (URLRefusalRan), though the failed run is the other url's (Rerun).
+	ranAtSibling bool
 	// undecided is a failure of a check the url was asked although its methods list leaves out
 	// the method the check needs, that decided nothing about the node (settleUnlisted, MAG-5861).
 	// It costs what a check that could not run costs (holdsUndecided).
 	undecided bool
+}
+
+// keptFromEarlier reports whether a check's verdict comes from an earlier pass, kept by a retry
+// instead of running the check again: what refused the url then was counted then. A verdict
+// taken from another url that ran the check in this pass is not (ranAtSibling).
+func keptFromEarlier(check checkOutcome) bool {
+	return check.kept && !check.ranAtSibling
 }
 
 // holdsUndecided reports whether a check's failure decided nothing, and so costs what its failure

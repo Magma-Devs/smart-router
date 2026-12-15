@@ -253,3 +253,39 @@ func TestNodeUrlMethodsListBootAsksEveryUrlItsOwnChain(t *testing.T) {
 		}
 	}
 }
+
+// Re-verification refuses a restricted url with its sibling, on the sibling's grace, as it would
+// a url asked the check itself. The provider's node loses its head after boot: the sibling's head
+// read fails, and the restricted url, whose list leaves out eth_blockNumber, takes the sibling's
+// pruning verdict, found in that very pass. The failed run is the sibling's alone (Rerun).
+func TestNodeUrlMethodsListReverifyRefusesTheRestrictedUrlWithItsSibling(t *testing.T) {
+	up := newFakeUpstreams(t)
+	restricted, sibling := "/v/a/"+upArchive, "/v/b/"+upArchive
+	provider := staticProvider("ETH1",
+		common.NodeUrl{Url: up.httpURL(restricted), Methods: []string{"eth_call"}},
+		common.NodeUrl{Url: up.httpURL(sibling)},
+		common.NodeUrl{Url: up.httpURL("/v/c/" + upArchive)},
+	)
+	parser := liveParser(t, "ETH1", true)
+	registry := newAdmissionRegistry()
+	boot, err := validateProviderCollections(t.Context(), provider, parser, 20*time.Second)
+	require.NoError(t, err)
+	require.False(t, boot.URLRefused(0))
+	registry.record(provider, boot)
+
+	up.become(restricted, upNoHead)
+	up.become(sibling, upNoHead)
+	for pass := 1; pass <= reverifyDemoteThreshold; pass++ {
+		admission, _ := validateProviderCollections(t.Context(), provider, parser, 20*time.Second)
+		require.True(t, admission.URLRefused(0), "pass %d: the sibling's failure refuses the restricted url", pass)
+		require.True(t, admission.URLRefusalRan(0), "pass %d: the sibling ran the check this pass", pass)
+		require.False(t, admission.Rerun().URLRefused(0), "pass %d: the failed run is the sibling's", pass)
+		registry.recordReverified(provider, admission)
+		got := registry.admissionFor(provider)
+		last := pass == reverifyDemoteThreshold
+		require.Equal(t, last, got.URLRefused(1), "pass %d: the sibling, under its grace until the last pass", pass)
+		require.Equal(t, last, got.URLRefused(0), "pass %d: the restricted url, on the sibling's grace", pass)
+	}
+	require.False(t, registry.admissionFor(provider).URLRefused(2), "the provider's healthy url stays")
+	require.NotContains(t, up.methods("http", restricted), "eth_blockNumber", "the restricted url's head is never read")
+}

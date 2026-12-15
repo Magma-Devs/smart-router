@@ -48,7 +48,7 @@ func TestResolveBorrowed_TakesTheSiblingsVerdict(t *testing.T) {
 		require.True(t, admission.URLAsked(0), "the restricted url was dialed, as a url with no checks of its own is")
 	})
 
-	t.Run("failed: the url is refused with its sibling, and only the sibling is struck", func(t *testing.T) {
+	t.Run("failed: the url is refused with its sibling, on the same grace, and the failed run is the sibling's", func(t *testing.T) {
 		noCode := &VerificationFailure{Check: "trustless-rpc", Err: errors.New("eth_getCode: missing trie node")}
 		outcomes := borrowingPass(nodeUrlOutcome{url: siblingURL(), served: siblingURL(), checks: []checkOutcome{{verification: trustlessRPC(), err: noCode}}})
 		resolveBorrowed(outcomes, verifyOptions{})
@@ -58,8 +58,21 @@ func TestResolveBorrowed_TakesTheSiblingsVerdict(t *testing.T) {
 		admission, _ := admissionFrom(outcomes)
 		require.True(t, admission.URLRefused(0))
 		require.True(t, admission.URLRefused(1))
-		require.False(t, admission.URLRefusalRan(0), "the failure was found at the sibling, which carries the strike")
+		require.True(t, admission.URLRefusalRan(0), "the sibling ran the check this pass: what it found counts toward this url's grace too")
 		require.True(t, admission.URLRefusalRan(1))
+		rerun := admission.Rerun()
+		require.False(t, rerun.URLRefused(0), "the failed run is the sibling's: the failed-check counter counts it there alone")
+		require.True(t, rerun.URLRefused(1))
+	})
+
+	t.Run("failed, kept by the sibling's retry: no new count toward either url's grace", func(t *testing.T) {
+		noCode := &VerificationFailure{Check: "trustless-rpc", Err: errors.New("eth_getCode: missing trie node")}
+		outcomes := borrowingPass(nodeUrlOutcome{url: siblingURL(), served: siblingURL(), checks: []checkOutcome{{verification: trustlessRPC(), err: noCode, kept: true}}})
+		resolveBorrowed(outcomes, verifyOptions{})
+		admission, _ := admissionFrom(outcomes)
+		require.True(t, admission.URLRefused(0))
+		require.False(t, admission.URLRefusalRan(0), "the sibling kept its verdict from an earlier pass, which counted it then")
+		require.False(t, admission.URLRefusalRan(1))
 	})
 
 	t.Run("no verdict at the sibling: not run, which is no strike", func(t *testing.T) {
@@ -81,6 +94,21 @@ func TestResolveBorrowed_TakesTheSiblingsVerdict(t *testing.T) {
 		check := retry[0].checks[0]
 		require.NoError(t, check.err, "the passed verdict from the retried pass stands")
 		require.True(t, check.kept)
+	})
+
+	t.Run("a failure a retry keeps from the retried pass counts no second time", func(t *testing.T) {
+		noCode := &VerificationFailure{Check: "trustless-rpc", Err: errors.New("eth_getCode: missing trie node")}
+		previous := borrowingPass(nodeUrlOutcome{url: siblingURL(), served: siblingURL(), checks: []checkOutcome{{verification: trustlessRPC(), err: noCode}}})
+		resolveBorrowed(previous, verifyOptions{})
+		require.True(t, previous[0].checks[0].ranAtSibling)
+		retry := borrowingPass(nodeUrlOutcome{url: siblingURL(), served: siblingURL(), err: ErrNotAskedHeldOff})
+		resolveBorrowed(retry, verifyOptions{only: map[CheckID]struct{}{{Name: CheckConnect}: {}}, previous: previous})
+		check := retry[0].checks[0]
+		require.ErrorIs(t, check.err, noCode)
+		require.False(t, check.ranAtSibling)
+		admission, _ := admissionFrom(retry)
+		require.True(t, admission.URLRefused(0))
+		require.False(t, admission.URLRefusalRan(0), "counted in the pass that found it")
 	})
 }
 
