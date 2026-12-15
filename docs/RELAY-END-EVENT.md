@@ -288,6 +288,11 @@ registry rates non-retryable, other than a rate limit, or a gRPC request that is
 or a binary body the method's input message does not read, or a method that is not
 server-streaming).
 
+A gRPC stream the node ends before its first message moves to the next endpoint after the event is
+written (MAG-5849). The event its subscribe wrote stays as it is: `ok`, naming the node that ended
+the stream. The move writes no event, as a restore writes none; it is in the router's info log
+("refused subscription moved to the next endpoint", with both endpoints).
+
 The upstream is named by provider, as on every relay; the manager picks it by node URL, which may
 carry a credential. A node URL the manager holds no provider name for is named by its fingerprint,
 the `url` label of its per-url metrics (the first 8 hex digits of the URL's sha256). The messages a subscription pushes afterwards, and a subscription restored after
