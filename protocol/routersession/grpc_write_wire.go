@@ -218,7 +218,7 @@ func (g *GRPCDirectRPCConnection) invokeTransaction(ctx context.Context, method 
 			message = decoded
 		}
 		answered := transactionStatus(codes.Code(code), message, statusBlock.Get(grpcStatusDetailsTrailer))
-		return g.handleGRPCError(ctx, answered.Err(), withoutStatusDetails(headers), trailers, grpcCallAnswered)
+		return g.handleGRPCError(ctx, answered.Err(), WithoutStatusDetails(headers), trailers, grpcCallAnswered)
 	}
 	if !hasReply {
 		return nil, g.transactionReplyLost(ctx, status.Error(codes.Internal, "transaction reply has no message"))
