@@ -130,6 +130,25 @@ func TestNodeUrlMethodsListBootChecksTheRestrictedUrlAtItsSibling(t *testing.T) 
 	require.True(t, tracked, "the sibling keeps its tracker")
 }
 
+// A restricted url with no other url in its provider entry to read the head is polled as any url
+// is: the entry's head comes from nowhere else. Its node answers every method, as the docs ask of
+// a url with a list, and the chain's head is the node's.
+func TestNodeUrlMethodsListBootPollsTheRestrictedUrlWithNoSiblingReadingTheHead(t *testing.T) {
+	restricted := newListedNode(t, upArchive)
+	server := bootETH1Endpoint(t, []*routersession.RPCStaticProviderEndpoint{{
+		Name: "listed-only-provider", ChainID: "ETH1", ApiInterface: "jsonrpc",
+		NodeUrls: []common.NodeUrl{{Url: restricted.url, Methods: []string{"eth_call", "eth_estimateGas"}}},
+	}}, nil, nil)
+
+	require.Eventually(t, func() bool {
+		state, _, _ := server.endpointChainTrackerManager.GetTrackerState(restricted.url)
+		return state == endpointstate.EndpointChainTrackerPolling
+	}, 10*time.Second, 20*time.Millisecond, "the url has a tracker that polls")
+	require.Eventually(t, func() bool { return server.getLatestBlock() > 0 }, 10*time.Second, 20*time.Millisecond,
+		"the chain's head comes from the url's own polls")
+	require.NotZero(t, restricted.counts()["eth_blockNumber"])
+}
+
 // With no url of the provider running the checks, the restricted url is asked them anyway, and its
 // node, answering only eth_call, says it does not know eth_chainId, eth_getCode or eth_blockNumber.
 // The rulebook fails only that method's route on such a reply (Q156), and the url's list already

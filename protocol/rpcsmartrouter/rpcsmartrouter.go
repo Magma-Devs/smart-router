@@ -3105,6 +3105,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 				continue
 			}
 			warnMethodOnlyPaths(provider.Name, endpoints)
+			routersession.LinkProviderSiblings(endpoints)
 
 			// Create provider session with static configuration.
 			// If stake is specified in the static provider config, use it.
