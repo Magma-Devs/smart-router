@@ -90,9 +90,11 @@ var declaredDifferences = map[string]string{
 	"TEZOST rest: spec row tezos.invalid_signature gives CHAIN_INVALID_SIGNATURE where the Tezos family gives NODE_INTERNAL_ERROR (for example":                      tezosInvalidSignatureDifference,
 	"TEZOST rest: spec row tezos.invalid_signature gives CHAIN_INVALID_SIGNATURE where the Tezos family gives USER_INVALID_REQUEST (for example":                     tezosInvalidSignatureDifference,
 	"TEZOST: row tezos.invalid_signature gives a write verdict (refused_it); the Tezos family's rows give none":                                                      tezosInvalidSignatureWriteDifference,
+	"XLM rest: spec row stellar.not_found gives class C3/not_found where the Stellar family gives NODE_DATA_NOT_HELD (for example":                                   stellarNotFoundDifference,
 	"XLM rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives CHAIN_MEMPOOL_FULL (for example":                              stellarBadSequenceDifference,
 	"XLM rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives CHAIN_TX_REJECTED (for example":                               stellarBadSequenceDifference,
 	"XLM rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives USER_INVALID_REQUEST (for example":                            stellarBadSequenceDifference,
+	"XLMT rest: spec row stellar.not_found gives class C3/not_found where the Stellar family gives NODE_DATA_NOT_HELD (for example":                                  stellarNotFoundDifference,
 	"XLMT rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives CHAIN_MEMPOOL_FULL (for example":                             stellarBadSequenceDifference,
 	"XLMT rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives CHAIN_TX_REJECTED (for example":                              stellarBadSequenceDifference,
 	"XLMT rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives USER_INVALID_REQUEST (for example":                           stellarBadSequenceDifference,
@@ -249,6 +251,70 @@ var declaredDifferences = map[string]string{
 	"POLKADOTASSETHUBT rest: spec row substrate.sidecar_parse_failed gives class C2/invalid where the Substrate family gives USER_INVALID_REQUEST (for example":                  sidecarSubmitDifference,
 	"POLKADOTASSETHUBT rest: spec row substrate.sidecar_submit_refused gives CHAIN_TX_REJECTED where the Substrate family gives NODE_INTERNAL_ERROR (for example":                sidecarSubmitDifference,
 	"POLKADOTASSETHUBT rest: spec row substrate.sidecar_submit_refused gives CHAIN_TX_REJECTED where the Substrate family gives USER_INVALID_REQUEST (for example":               sidecarSubmitDifference,
+	"FVM jsonrpc: spec row evm.account_not_found gives CHAIN_ACCOUNT_NOT_FOUND where the EVM family gives CHAIN_NONCE_TOO_LOW (for example":                                      lotusReadErrorDifference,
+	"FVM jsonrpc: spec row evm.account_not_found gives CHAIN_ACCOUNT_NOT_FOUND where the EVM family gives NODE_INTERNAL_ERROR (for example":                                      lotusReadErrorDifference,
+	"FVM jsonrpc: spec row evm.account_not_found gives CHAIN_ACCOUNT_NOT_FOUND where the EVM family gives UNKNOWN_ERROR (for example":                                            lotusReadErrorDifference,
+	"FVM jsonrpc: spec row evm.event_index_incomplete gives CHAIN_DATA_NOT_AVAILABLE where the EVM family gives CHAIN_NONCE_TOO_LOW (for example":                                lotusReadErrorDifference,
+	"FVM jsonrpc: spec row evm.event_index_incomplete gives CHAIN_DATA_NOT_AVAILABLE where the EVM family gives NODE_INTERNAL_ERROR (for example":                                lotusReadErrorDifference,
+	"FVM jsonrpc: spec row evm.event_index_incomplete gives CHAIN_DATA_NOT_AVAILABLE where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                          lotusReadErrorDifference,
+	"FVM jsonrpc: spec row evm.event_index_incomplete gives CHAIN_DATA_NOT_AVAILABLE where the EVM family gives UNKNOWN_ERROR (for example":                                      lotusReadErrorDifference,
+	"FVM jsonrpc: spec row evm.gas_fee_cap_too_low gives CHAIN_MAX_FEE_BELOW_BASE where the EVM family gives NODE_INTERNAL_ERROR (for example":                                   lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.gas_fee_cap_too_low gives CHAIN_MAX_FEE_BELOW_BASE where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                             lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.gas_fee_cap_too_low gives CHAIN_MAX_FEE_BELOW_BASE where the EVM family gives UNKNOWN_ERROR (for example":                                         lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.height_index_cold gives NODE_SYNCING where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                                           lotusReadErrorDifference,
+	"FVM jsonrpc: spec row evm.insufficient_funds gives CHAIN_INSUFFICIENT_FUNDS where the EVM family gives NODE_INTERNAL_ERROR (for example":                                    lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.insufficient_funds gives CHAIN_INSUFFICIENT_FUNDS where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                              lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.insufficient_funds gives CHAIN_INSUFFICIENT_FUNDS where the EVM family gives UNKNOWN_ERROR (for example":                                          lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.message_too_big gives CHAIN_TX_TOO_LARGE where the EVM family gives NODE_INTERNAL_ERROR (for example":                                             lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.message_too_big gives CHAIN_TX_TOO_LARGE where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                                       lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.message_too_big gives CHAIN_TX_TOO_LARGE where the EVM family gives UNKNOWN_ERROR (for example":                                                   lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.module_disabled gives NODE_METHOD_NOT_SUPPORTED where the EVM family gives CHAIN_NONCE_TOO_LOW (for example":                                      lotusModuleDisabledDifference,
+	"FVM jsonrpc: spec row evm.module_disabled gives NODE_METHOD_NOT_SUPPORTED where the EVM family gives NODE_INTERNAL_ERROR (for example":                                      lotusModuleDisabledDifference,
+	"FVM jsonrpc: spec row evm.module_disabled gives NODE_METHOD_NOT_SUPPORTED where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                                lotusModuleDisabledDifference,
+	"FVM jsonrpc: spec row evm.module_disabled gives NODE_METHOD_NOT_SUPPORTED where the EVM family gives UNKNOWN_ERROR (for example":                                            lotusModuleDisabledDifference,
+	"FVM jsonrpc: spec row evm.nonce_gap gives CHAIN_NONCE_TOO_HIGH where the EVM family gives NODE_INTERNAL_ERROR (for example":                                                 lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.nonce_gap gives CHAIN_NONCE_TOO_HIGH where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                                           lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.nonce_gap gives CHAIN_NONCE_TOO_HIGH where the EVM family gives UNKNOWN_ERROR (for example":                                                       lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.nonce_too_low gives CHAIN_NONCE_TOO_LOW where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                                        lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.null_round gives class C2/invalid where the EVM family gives CHAIN_NONCE_TOO_LOW (for example":                                                    lotusReadErrorDifference,
+	"FVM jsonrpc: spec row evm.null_round gives class C2/invalid where the EVM family gives NODE_INTERNAL_ERROR (for example":                                                    lotusReadErrorDifference,
+	"FVM jsonrpc: spec row evm.null_round gives class C2/invalid where the EVM family gives UNKNOWN_ERROR (for example":                                                          lotusReadErrorDifference,
+	"FVM jsonrpc: spec row evm.state_fork_unavailable gives CHAIN_STATE_PRUNED where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                                lotusReadErrorDifference,
+	"FVM jsonrpc: spec row evm.value_exceeds_supply gives class C2/invalid where the EVM family gives NODE_INTERNAL_ERROR (for example":                                          lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.value_exceeds_supply gives class C2/invalid where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                                    lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.value_exceeds_supply gives class C2/invalid where the EVM family gives UNKNOWN_ERROR (for example":                                                lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.account_not_found gives CHAIN_ACCOUNT_NOT_FOUND where the EVM family gives CHAIN_NONCE_TOO_LOW (for example":                                     lotusReadErrorDifference,
+	"FVMT jsonrpc: spec row evm.account_not_found gives CHAIN_ACCOUNT_NOT_FOUND where the EVM family gives NODE_INTERNAL_ERROR (for example":                                     lotusReadErrorDifference,
+	"FVMT jsonrpc: spec row evm.account_not_found gives CHAIN_ACCOUNT_NOT_FOUND where the EVM family gives UNKNOWN_ERROR (for example":                                           lotusReadErrorDifference,
+	"FVMT jsonrpc: spec row evm.event_index_incomplete gives CHAIN_DATA_NOT_AVAILABLE where the EVM family gives CHAIN_NONCE_TOO_LOW (for example":                               lotusReadErrorDifference,
+	"FVMT jsonrpc: spec row evm.event_index_incomplete gives CHAIN_DATA_NOT_AVAILABLE where the EVM family gives NODE_INTERNAL_ERROR (for example":                               lotusReadErrorDifference,
+	"FVMT jsonrpc: spec row evm.event_index_incomplete gives CHAIN_DATA_NOT_AVAILABLE where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                         lotusReadErrorDifference,
+	"FVMT jsonrpc: spec row evm.event_index_incomplete gives CHAIN_DATA_NOT_AVAILABLE where the EVM family gives UNKNOWN_ERROR (for example":                                     lotusReadErrorDifference,
+	"FVMT jsonrpc: spec row evm.gas_fee_cap_too_low gives CHAIN_MAX_FEE_BELOW_BASE where the EVM family gives NODE_INTERNAL_ERROR (for example":                                  lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.gas_fee_cap_too_low gives CHAIN_MAX_FEE_BELOW_BASE where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                            lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.gas_fee_cap_too_low gives CHAIN_MAX_FEE_BELOW_BASE where the EVM family gives UNKNOWN_ERROR (for example":                                        lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.height_index_cold gives NODE_SYNCING where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                                          lotusReadErrorDifference,
+	"FVMT jsonrpc: spec row evm.insufficient_funds gives CHAIN_INSUFFICIENT_FUNDS where the EVM family gives NODE_INTERNAL_ERROR (for example":                                   lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.insufficient_funds gives CHAIN_INSUFFICIENT_FUNDS where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                             lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.insufficient_funds gives CHAIN_INSUFFICIENT_FUNDS where the EVM family gives UNKNOWN_ERROR (for example":                                         lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.message_too_big gives CHAIN_TX_TOO_LARGE where the EVM family gives NODE_INTERNAL_ERROR (for example":                                            lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.message_too_big gives CHAIN_TX_TOO_LARGE where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                                      lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.message_too_big gives CHAIN_TX_TOO_LARGE where the EVM family gives UNKNOWN_ERROR (for example":                                                  lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.module_disabled gives NODE_METHOD_NOT_SUPPORTED where the EVM family gives CHAIN_NONCE_TOO_LOW (for example":                                     lotusModuleDisabledDifference,
+	"FVMT jsonrpc: spec row evm.module_disabled gives NODE_METHOD_NOT_SUPPORTED where the EVM family gives NODE_INTERNAL_ERROR (for example":                                     lotusModuleDisabledDifference,
+	"FVMT jsonrpc: spec row evm.module_disabled gives NODE_METHOD_NOT_SUPPORTED where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                               lotusModuleDisabledDifference,
+	"FVMT jsonrpc: spec row evm.module_disabled gives NODE_METHOD_NOT_SUPPORTED where the EVM family gives UNKNOWN_ERROR (for example":                                           lotusModuleDisabledDifference,
+	"FVMT jsonrpc: spec row evm.nonce_gap gives CHAIN_NONCE_TOO_HIGH where the EVM family gives NODE_INTERNAL_ERROR (for example":                                                lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.nonce_gap gives CHAIN_NONCE_TOO_HIGH where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                                          lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.nonce_gap gives CHAIN_NONCE_TOO_HIGH where the EVM family gives UNKNOWN_ERROR (for example":                                                      lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.nonce_too_low gives CHAIN_NONCE_TOO_LOW where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                                       lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.null_round gives class C2/invalid where the EVM family gives CHAIN_NONCE_TOO_LOW (for example":                                                   lotusReadErrorDifference,
+	"FVMT jsonrpc: spec row evm.null_round gives class C2/invalid where the EVM family gives NODE_INTERNAL_ERROR (for example":                                                   lotusReadErrorDifference,
+	"FVMT jsonrpc: spec row evm.null_round gives class C2/invalid where the EVM family gives UNKNOWN_ERROR (for example":                                                         lotusReadErrorDifference,
+	"FVMT jsonrpc: spec row evm.state_fork_unavailable gives CHAIN_STATE_PRUNED where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                               lotusReadErrorDifference,
+	"FVMT jsonrpc: spec row evm.value_exceeds_supply gives class C2/invalid where the EVM family gives NODE_INTERNAL_ERROR (for example":                                         lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.value_exceeds_supply gives class C2/invalid where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                                   lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.value_exceeds_supply gives class C2/invalid where the EVM family gives UNKNOWN_ERROR (for example":                                               lotusMpoolRefusalDifference,
 }
 
 // blockfrostNotFoundDifference is lava-specs #246's: CARDANO, and CARDANOT through its import, read
@@ -295,6 +361,14 @@ const tezosInvalidSignatureWriteDifference = "lava-specs #286: product's refused
 const stellarBadSequenceDifference = "lava-specs #273: Horizon's tx_bad_seq in a 400 from POST /transactions is " +
 	"CHAIN_INVALID_SEQUENCE instead of the Stellar family's verdicts; the router acts on it from stage all on"
 
+// stellarNotFoundDifference is lava-specs #295's: XLM, and XLMT through its import, read Horizon's
+// not-found 404 ("Resource Missing") on GET /accounts/{account_id} and
+// GET /transactions/{transaction_hash} as the data's absence, where the Stellar family reads the 404
+// as a node that does not hold the data. The row is a read row, so the router acts on it only from
+// stage reads on; at stage shadow each hit is counted as a read mismatch.
+const stellarNotFoundDifference = "lava-specs #295: Horizon's not-found 404 on an account or transaction lookup is " +
+	"CHAIN_STELLAR_NOT_FOUND (C3, not_found), not NODE_DATA_NOT_HELD; the router acts on it from the reads stage on"
+
 // bitcoinRESTBroadcastDifference is lava-specs #252's: BTC, and BTCT, BTCT4, BCH and BCHT through their
 // imports, read bitcoind's words in a 400 from POST /tx/send (Blockdaemon's Universal API relays the
 // node's refusal there) as the verdict their JSON-RPC rows give, where the Bitcoin family reads the 400
@@ -322,6 +396,39 @@ const polkadotAuthorRefusalDifference = "lava-specs #258: polkadot-sdk's author 
 // the rows only at stage all; the declarations go stale as polkadotAuthorRefusalDifference's do.
 const sidecarSubmitDifference = "lava-specs #258: Substrate API Sidecar's error from POST /transaction gets the verdict " +
 	"its source documents instead of the Substrate family's; the router acts on it from stage all on"
+
+// lotusReadErrorDifference is lava-specs #241's: FVM, and FVMT through its import, read five Lotus
+// v1.39.1 errors on reads with the verdicts Lotus's source gives them: a null round
+// (CHAIN_EVM_NULL_ROUND, C2/invalid, code 12), receipts whose events the chain indexer has not caught
+// up on (CHAIN_DATA_NOT_AVAILABLE), a height index still behind (NODE_SYNCING, code -32002), an
+// explicit call on a state-migration epoch (CHAIN_STATE_PRUNED, code -32002) and an actor that doesn't
+// exist (CHAIN_ACCOUNT_NOT_FOUND, code 11). The EVM family has no row for Lotus's words, so it reads
+// these replies by their status or code: UNKNOWN_ERROR, NODE_INTERNAL_ERROR at a 500, and
+// NODE_RESOURCE_UNAVAILABLE under -32002. Its CHAIN_NONCE_TOO_LOW is for a reply the check builds with
+// Lotus's "message nonce too low" after the row's words, which no Lotus reply carries. The rows act on
+// reads, from stage reads on.
+const lotusReadErrorDifference = "lava-specs #241: Lotus's read errors get the verdicts its source gives them " +
+	"instead of the EVM family's fallback; the router acts on them from the reads stage on"
+
+// lotusModuleDisabledDifference is lava-specs #241's, for the same two chains: a Lotus node with its Eth
+// RPC or its chain indexer turned off answers eth_getTransactionReceipt, eth_getLogs,
+// eth_getBlockReceipts, eth_call and eth_sendRawTransaction, under both names, with "module disabled,
+// enable with Fevm.EnableEthRPC", which the row reads as NODE_METHOD_NOT_SUPPORTED. The EVM family
+// reads the reply by its status or code, as for lotusReadErrorDifference. The row acts on the reads
+// from stage reads on, and on eth_sendRawTransaction, a write, only at stage all.
+const lotusModuleDisabledDifference = "lava-specs #241: a Lotus node with its Eth RPC turned off is NODE_METHOD_NOT_SUPPORTED " +
+	"instead of the EVM family's fallback; the router acts on it from the reads stage on, and on a write from stage all on"
+
+// lotusMpoolRefusalDifference is lava-specs #241's, for the same two chains: Lotus's message pool refuses
+// a pushed message (Filecoin.MpoolBatchPush and eth_sendRawTransaction, under both names) whose nonce is
+// too low or leaves a gap, whose funds don't cover it, whose fee cap is below the base fee, which is too
+// large, or which sends more FIL than will ever exist (CHAIN_EVM_VALUE_EXCEEDS_SUPPLY, C2/invalid), and
+// the rows give each refusal the verdict Lotus's source gives it. The EVM family reads Lotus's words by
+// status or code, as for lotusReadErrorDifference; only "message nonce too low" is one its own nonce row
+// reads, the same way, except under -32002. The pushes are writes, so the router acts on the rows only
+// at stage all.
+const lotusMpoolRefusalDifference = "lava-specs #241: Lotus's message pool refusal of a pushed message gets the verdict " +
+	"its source gives it instead of the EVM family's fallback; the router acts on it from stage all on"
 
 // applyDeclaredDifferences drops the differences a declaration covers, and returns the declarations
 // that covered none.
@@ -617,6 +724,8 @@ func mappingInputs(t *testing.T, mapping errorMapping) (code *int, texts []strin
 		return &matcher.code, nil, nil, true
 	case codeAndMessageMatcher:
 		return &matcher.code, []string{matcher.substring}, nil, true
+	case codeAndMessageRegexMatcher:
+		return &matcher.code, regexSamples(t, matcher.re.String()), nil, true
 	case messageContainsMatcher:
 		return nil, []string{matcher.substring}, nil, true
 	case messageRegexMatcher:
@@ -653,12 +762,20 @@ func probeRecord(apiInterface string, code any, text string, context probeContex
 // per difference, sorted. Disabled specs are left out: no router serves them (Appendix B's five
 // disabled Cosmos roots). A chain whose section, or a parent's, can't be read runs on the router's
 // own rules with none of its rows compared, which is a difference itself.
+//
+// Chains that read the same rows in the same family get the same verdicts on an interface, and most
+// chains read only rows they inherit: every chain that imports ETH1 reads ETH1's. So each distinct
+// comparison runs once (comparisonKey), and every chain that makes it gets its lines under its own
+// name, the same lines as when each chain ran its own.
 func familyRowDifferences(t *testing.T, catalog map[string]spectypes.Spec) []string {
 	t.Helper()
 	// One line per chain, interface and row, with the first reply that showed it.
 	differences := map[string]string{}
 	pairs, replies := 0, 0
-	defer func() { t.Logf("family check: %d chain-interface pairs, %d replies compared", pairs, replies) }()
+	compared := map[string]map[string]string{}
+	defer func() {
+		t.Logf("family check: %d chain-interface pairs, %d distinct comparisons, %d replies compared", pairs, len(compared), replies)
+	}()
 	noteKeyed := func(key, format string, args ...any) {
 		if _, seen := differences[key]; !seen {
 			differences[key] = fmt.Sprintf(format, args...)
@@ -710,102 +827,146 @@ func familyRowDifferences(t *testing.T, catalog map[string]spectypes.Spec) []str
 		policy := &spectypes.ErrorsSection{SchemaVersion: spectypes.ErrorsSchemaVersion, Rows: resolved.rows, Shapes: resolved.shapes, WriteRows: resolved.writeRows}
 		for _, apiInterface := range servedInterfaces(expanded) {
 			pairs++
-			reaches := codeReachesRecord(apiInterface, resolved.shapes)
-			contexts := probeContexts(apiInterface, resolved.rows)
-			if apiInterface == spectypes.APIInterfaceRest {
-				contexts = append(contexts, familyStatusContexts(t, family)...)
+			key := comparisonKey(family, apiInterface, policy)
+			found, done := compared[key]
+			if !done {
+				var count int
+				found, count = compareInterface(t, family, apiInterface, policy)
+				compared[key] = found
+				replies += count
 			}
-
-			// Every reply: the same verdict with the chain's rows as with its family's.
-			codes, texts, detailTexts := probeInputs(t, family, resolved.rows, apiInterface, reaches)
-			compare := func(record ErrorRecord, context probeContext, ctx ReplyContext) {
-				replies++
-				withRows := RESTReadOnTop(ClassifyInOrder(policy, family, record, ctx), record, ctx)
-				familyOnly := RESTReadOnTop(ClassifyInOrder(nil, family, record, ctx), record, ctx)
-				if verdictKey(withRows) != verdictKey(familyOnly) {
-					decidedBy := "the router"
-					if withRows.Row != nil {
-						decidedBy = "spec row " + withRows.Row.ID
-					}
-					noteKeyed(strings.Join([]string{index, apiInterface, decidedBy, verdictKey(withRows), verdictKey(familyOnly)}, "|"),
-						"%s %s: %s gives %s where the %s family gives %s (for example %s, reply %s)",
-						index, apiInterface, decidedBy, verdictKey(withRows), family, verdictKey(familyOnly), context, describeRecord(record))
-				}
-			}
-			for _, context := range contexts {
-				ctx := ReplyContext{Method: context.method, IsWrite: context.isWrite, RESTRead: IsRESTReadMethod(apiInterface, context.method, context.isWrite)}
-				for _, code := range codes {
-					for _, text := range texts {
-						compare(probeRecord(apiInterface, code, text, context), context, ctx)
-					}
-					for _, detail := range detailTexts {
-						record := probeRecord(apiInterface, code, "family check probe", context)
-						encoded, err := json.Marshal(detail)
-						require.NoError(t, err)
-						record.Detail = encoded
-						compare(record, context, ctx)
-					}
-				}
-				if apiInterface == spectypes.APIInterfaceGraphQL {
-					for _, path := range rowPaths(resolved.rows) {
-						record := probeRecord(apiInterface, nil, "family check probe", context)
-						record.Path = path
-						compare(record, context, ctx)
-					}
-				}
-			}
-			if !checked {
-				continue
-			}
-
-			// Every family row: where it decides a reply on main, a spec row decides it too.
-			for position, mapping := range chainErrorMappings[family] {
-				if RouterOwnedFamilyRow(family, mapping) {
-					continue
-				}
-				code, mappingTexts, _, ok := mappingInputs(t, mapping)
-				if !ok {
-					note("%s %s: the check can't build a reply for the %s family's row %d (%T): teach mappingInputs its shape", index, apiInterface, family, position, mapping.Matcher)
-					continue
-				}
-				if code != nil && !reaches {
-					continue // ClassifyRecord reads a REST or gRPC status as the code there
-				}
-				var recordCode any
-				if code != nil {
-					recordCode = json.Number(strconv.Itoa(*code))
-				}
-				var probeTexts []string
-				for _, text := range mappingTexts {
-					probeTexts = append(probeTexts, textVariants(text)...)
-				}
-				if len(probeTexts) == 0 {
-					probeTexts = []string{"family check probe"}
-				}
-				for _, context := range contexts {
-					ctx := ReplyContext{Method: context.method, IsWrite: context.isWrite, RESTRead: IsRESTReadMethod(apiInterface, context.method, context.isWrite)}
-					for _, text := range probeTexts {
-						record := probeRecord(apiInterface, recordCode, text, context)
-						replies++
-						if _, rowCode, rowMessage := routerRowInputs(record); !mapping.Matcher.Matches(rowCode, rowMessage) {
-							continue // a variant this family row doesn't read (an anchored row and text before it)
-						}
-						familyOnly := RESTReadOnTop(ClassifyInOrder(nil, family, record, ctx), record, ctx)
-						if familyOnly.Classified() != mapping.RouterError {
-							continue // an earlier row decides this reply on main; not this family row's
-						}
-						withRows := RESTReadOnTop(ClassifyInOrder(policy, family, record, ctx), record, ctx)
-						if withRows.Stage != StageSpecRow || withRows.TookIt != familyOnly.TookIt {
-							noteKeyed(fmt.Sprintf("%s|%s|family row %d", index, apiInterface, position),
-								"%s %s: the %s family's row %d (%s) has no spec row (for example %s, reply %s)",
-								index, apiInterface, family, position, mapping.RouterError.Name, context, describeRecord(record))
-						}
-					}
-				}
+			for suffix, line := range found {
+				noteKeyed(index+"|"+suffix, "%s %s", index, line)
 			}
 		}
 	}
 	return slices.Sorted(maps.Values(differences))
+}
+
+// comparisonKey names what compareInterface reads: the family, the interface, and the policy's rows,
+// shapes and write_rows. Rows and shapes count by identity. A chain reads the very rows its imports
+// decoded (spectypes.MergeErrorsSections keeps them), so the chains that read one parent's rows share
+// a key, and a chain with a row of its own, or another set of parents, has a key of its own.
+func comparisonKey(family ChainFamily, apiInterface string, policy *spectypes.ErrorsSection) string {
+	var key strings.Builder
+	fmt.Fprintf(&key, "%s|%s|%q", family, apiInterface, policy.WriteRows)
+	for _, row := range policy.Rows {
+		fmt.Fprintf(&key, "|row %p", row)
+	}
+	for _, shape := range policy.Shapes {
+		fmt.Fprintf(&key, "|shape %p", shape)
+	}
+	return key.String()
+}
+
+// compareInterface compares, on apiInterface, every reply the check builds for policy's rows with
+// the verdict family's rows on main give it. It returns each difference keyed and worded without
+// the chain, whose name familyRowDifferences puts in front, and the number of replies it compared.
+func compareInterface(t *testing.T, family ChainFamily, apiInterface string, policy *spectypes.ErrorsSection) (map[string]string, int) {
+	t.Helper()
+	// One line per row, with the first reply that showed it.
+	differences := map[string]string{}
+	replies := 0
+	noteKeyed := func(key, format string, args ...any) {
+		if _, seen := differences[key]; !seen {
+			differences[key] = fmt.Sprintf(format, args...)
+		}
+	}
+	reaches := codeReachesRecord(apiInterface, policy.Shapes)
+	contexts := probeContexts(apiInterface, policy.Rows)
+	if apiInterface == spectypes.APIInterfaceRest {
+		contexts = append(contexts, familyStatusContexts(t, family)...)
+	}
+
+	// Every reply: the same verdict with the chain's rows as with its family's.
+	codes, texts, detailTexts := probeInputs(t, family, policy.Rows, apiInterface, reaches)
+	compare := func(record ErrorRecord, context probeContext, ctx ReplyContext) {
+		replies++
+		withRows := RESTReadOnTop(ClassifyInOrder(policy, family, record, ctx), record, ctx)
+		familyOnly := RESTReadOnTop(ClassifyInOrder(nil, family, record, ctx), record, ctx)
+		if verdictKey(withRows) != verdictKey(familyOnly) {
+			decidedBy := "the router"
+			if withRows.Row != nil {
+				decidedBy = "spec row " + withRows.Row.ID
+			}
+			noteKeyed(strings.Join([]string{apiInterface, decidedBy, verdictKey(withRows), verdictKey(familyOnly)}, "|"),
+				"%s: %s gives %s where the %s family gives %s (for example %s, reply %s)",
+				apiInterface, decidedBy, verdictKey(withRows), family, verdictKey(familyOnly), context, describeRecord(record))
+		}
+	}
+	for _, context := range contexts {
+		ctx := ReplyContext{Method: context.method, IsWrite: context.isWrite, RESTRead: IsRESTReadMethod(apiInterface, context.method, context.isWrite)}
+		for _, code := range codes {
+			for _, text := range texts {
+				compare(probeRecord(apiInterface, code, text, context), context, ctx)
+			}
+			for _, detail := range detailTexts {
+				record := probeRecord(apiInterface, code, "family check probe", context)
+				encoded, err := json.Marshal(detail)
+				require.NoError(t, err)
+				record.Detail = encoded
+				compare(record, context, ctx)
+			}
+		}
+		if apiInterface == spectypes.APIInterfaceGraphQL {
+			for _, path := range rowPaths(policy.Rows) {
+				record := probeRecord(apiInterface, nil, "family check probe", context)
+				record.Path = path
+				compare(record, context, ctx)
+			}
+		}
+	}
+	if !slices.Contains(SpecRowFamilies, family) {
+		return differences, replies
+	}
+
+	// Every family row: where it decides a reply on main, a spec row decides it too.
+	for position, mapping := range chainErrorMappings[family] {
+		if RouterOwnedFamilyRow(family, mapping) {
+			continue
+		}
+		code, mappingTexts, _, ok := mappingInputs(t, mapping)
+		if !ok {
+			line := fmt.Sprintf("%s: the check can't build a reply for the %s family's row %d (%T): teach mappingInputs its shape", apiInterface, family, position, mapping.Matcher)
+			noteKeyed(line, "%s", line)
+			continue
+		}
+		if code != nil && !reaches {
+			continue // ClassifyRecord reads a REST or gRPC status as the code there
+		}
+		var recordCode any
+		if code != nil {
+			recordCode = json.Number(strconv.Itoa(*code))
+		}
+		var probeTexts []string
+		for _, text := range mappingTexts {
+			probeTexts = append(probeTexts, textVariants(text)...)
+		}
+		if len(probeTexts) == 0 {
+			probeTexts = []string{"family check probe"}
+		}
+		for _, context := range contexts {
+			ctx := ReplyContext{Method: context.method, IsWrite: context.isWrite, RESTRead: IsRESTReadMethod(apiInterface, context.method, context.isWrite)}
+			for _, text := range probeTexts {
+				record := probeRecord(apiInterface, recordCode, text, context)
+				replies++
+				if _, rowCode, rowMessage := routerRowInputs(record); !mapping.Matcher.Matches(rowCode, rowMessage) {
+					continue // a variant this family row doesn't read (an anchored row and text before it)
+				}
+				familyOnly := RESTReadOnTop(ClassifyInOrder(nil, family, record, ctx), record, ctx)
+				if familyOnly.Classified() != mapping.RouterError {
+					continue // an earlier row decides this reply on main; not this family row's
+				}
+				withRows := RESTReadOnTop(ClassifyInOrder(policy, family, record, ctx), record, ctx)
+				if withRows.Stage != StageSpecRow || withRows.TookIt != familyOnly.TookIt {
+					noteKeyed(fmt.Sprintf("%s|family row %d", apiInterface, position),
+						"%s: the %s family's row %d (%s) has no spec row (for example %s, reply %s)",
+						apiInterface, family, position, mapping.RouterError.Name, context, describeRecord(record))
+				}
+			}
+		}
+	}
+	return differences, replies
 }
 
 // familyStatusContexts are the REST contexts a family's status-bound rows need (Aptos's rows read
@@ -1053,6 +1214,8 @@ func familyRowsAsSpecRows(t *testing.T, family ChainFamily, interfaces ...string
 			row.Code = json.RawMessage(strconv.Itoa(matcher.code))
 		case codeAndMessageMatcher:
 			row.Code, row.Contains = json.RawMessage(strconv.Itoa(matcher.code)), matcher.substring
+		case codeAndMessageRegexMatcher:
+			row.Code, row.Regex = json.RawMessage(strconv.Itoa(matcher.code)), matcher.re.String()
 		case messageContainsMatcher:
 			row.Contains = matcher.substring
 		case messageRegexMatcher:
@@ -1145,6 +1308,28 @@ func TestFamilyCheck_ARowWithAnotherVerdictFails(t *testing.T) {
 	rows[0] = &changed
 	differences := familyRowDifferences(t, map[string]spectypes.Spec{"STRK": familyCheckSpec("STRK", nil, rows)})
 	requireDifferenceContaining(t, differences, "STRK jsonrpc: spec row "+changed.ID+" gives "+changed.Error)
+}
+
+// Chains that read the same rows share one comparison, and a chain with a row of its own is compared
+// on its own: STRKB's replaced row is its difference alone, and STRKC, after it, reads STRK's rows.
+func TestFamilyCheck_AChildsOwnRowIsComparedOnTheChildAlone(t *testing.T) {
+	rows := familyRowsAsSpecRows(t, ChainFamilyStarknet, spectypes.APIInterfaceJsonRPC)
+	changed := *rows[0]
+	changed.Error = RouterErrorChainTxNotFound.Name
+	if rows[0].Error == changed.Error {
+		changed.Error = RouterErrorChainBlockNotFound.Name
+	}
+	catalog := map[string]spectypes.Spec{
+		"STRK":  familyCheckSpec("STRK", nil, rows),
+		"STRKA": familyCheckSpec("STRKA", []string{"STRK"}, nil),
+		"STRKB": familyCheckSpec("STRKB", []string{"STRK"}, []*spectypes.ErrorRow{&changed}),
+		"STRKC": familyCheckSpec("STRKC", []string{"STRK"}, nil),
+	}
+	differences := familyRowDifferences(t, catalog)
+	requireDifferenceContaining(t, differences, "STRKB jsonrpc: spec row "+changed.ID+" gives "+changed.Error)
+	for _, difference := range differences {
+		assert.True(t, strings.HasPrefix(difference, "STRKB jsonrpc: "), difference)
+	}
 }
 
 // Narrowing every row so it reads only reads, only one status or only one method leaves the family

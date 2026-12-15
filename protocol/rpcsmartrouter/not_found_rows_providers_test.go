@@ -136,6 +136,33 @@ func TestNotFoundRow_SolanaMinus32009IsOneInsideA500Too(t *testing.T) {
 	require.Equal(t, "true", read.nodeError, "a forwarded not-found row carries the node-error header")
 }
 
+// MAG-6412: -32009's words in a JSON-RPC request error are the request's, quoted back, and no
+// not-found row. agave answers a slot it cannot parse with -32602 and quotes it (jsonrpc-core 18
+// core/src/types/params.rs:28); the one provider asked gives the client that reply, as any
+// invalid-params reply, and no provider is blamed. Before, the words read as -32009, and one more
+// provider was asked.
+func TestNotFoundRow_SolanaWordsQuotedInARequestErrorAreNoNotFound(t *testing.T) {
+	const (
+		getBlockOfTheWords = `{"jsonrpc":"2.0","id":7,"method":"getBlock","params":["was skipped, or missing in long-term storage"]}`
+		quotesTheSlot      = `{"jsonrpc":"2.0","error":{"code":-32602,"message":"Invalid params: invalid type: string \"was skipped, or missing in long-term storage\", expected u64."},"id":7}`
+	)
+	rand.InitRandomSeed()
+	benchAfter(t, 1) // one strike would disable an endpoint
+	spy := newScoringSpy("SOLANA")
+	server, hits, endpoints := threeProviderRouter(t, "SOLANA", spy, func(int64) upstreamReply {
+		return upstreamReply{http.StatusOK, quotesTheSlot}
+	})
+
+	result, _, err := sendThroughRouter(t, server, "SOLANA", getBlockOfTheWords)
+
+	require.Equal(t, int64(1), hits.Load(), "no one more provider is asked")
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Equal(t, http.StatusOK, result.StatusCode, "the client gets the node's status")
+	require.JSONEq(t, quotesTheSlot, string(result.GetReply().GetData()), "and its reply")
+	requireNoProviderBlamed(t, spy, endpoints)
+}
+
 // Rulebook R-F for a batch, through the real JSON-RPC listener: with batch retries switched on, a
 // Solana batch every element of which answers -32009 is asked of one more provider, then the client
 // gets the node's array, and no provider is blamed. A batch one element of which failed otherwise

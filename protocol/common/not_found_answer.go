@@ -22,7 +22,9 @@ const bitcoinRPCInvalidAddressOrKey = -5
 //
 // Only bitcoind's -5 not-found rows are, on the Bitcoin family: "No such mempool or blockchain
 // transaction" and "Transaction not in mempool" (CHAIN_TX_NOT_FOUND), "Block not found" and "Block
-// hash not found" (CHAIN_BLOCK_NOT_FOUND). The same verdicts under another code are not: bitcoind's
+// hash not found" (CHAIN_BLOCK_NOT_FOUND). Each row reads bitcoind's sentence where it opens the
+// message (bitcoindSentence, MAG-6412), so a -5 that quotes the request after words of its own is
+// not one, whatever the request carried. The same verdicts under another code are not: bitcoind's
 // -8 for a height past the node's tip is the behind row (rulebook Reference Q146), asked of other
 // providers up to the error limit.
 func IsNotFoundAnswer(family ChainFamily, code int, verdict *RouterError) bool {

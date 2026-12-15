@@ -883,6 +883,8 @@ func createAndSetupBaseAppListener(cmdFlags common.ConsumerCmdFlags, healthCheck
 		faviconGetOnly = faviconGetOnly || option.faviconGetOnly
 	}
 	app := fiber.New(config)
+	// First, before any route reads the request body (decodeRequestBody).
+	app.Use(decodeRequestBody)
 	faviconConfig := favicon.ConfigDefault
 	if faviconGetOnly {
 		faviconConfig.Next = func(c *fiber.Ctx) bool {

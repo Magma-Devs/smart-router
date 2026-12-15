@@ -149,27 +149,27 @@ func TestNotFoundAnswerAppliesHeldStrikes_SolanaBatch(t *testing.T) {
 	}
 }
 
-// A not-found whose words the request itself carries, as when a node's error quotes the request,
-// settles no held strike: no provider is struck (common.RequestCarriesNotFoundWords).
+// A not-found to a request that itself carries the not-found's words settles no held strike: no
+// provider is struck (common.RequestCarriesNotFoundWords). A node may quote the request in its own
+// error, and the guard cannot tell a quote from the node's own sentence. A quote after bitcoind's own
+// words, or in a JSON-RPC request error on Solana, reads as no not-found at all (MAG-6412), so the
+// replies here are the nodes' own not-founds.
 func TestNotFoundAnswerAppliesHeldStrikes_NotWhenTheRequestCarriesItsWords(t *testing.T) {
 	const (
-		// A read with a parameter in the words of Solana's -32009, and a refusal that quotes it.
+		// A read with a parameter in the words of Solana's -32009.
 		solanaGetBlockInNotFoundWords = `{"jsonrpc":"2.0","id":7,"method":"getBlock","params":[397535724,{"encoding":"json","commitment":"was skipped, or missing in long-term storage"}]}`
-		solanaQuotedParameter         = "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32602,\"message\":\"Invalid params: `was skipped, or missing in long-term storage`\"},\"id\":7}"
-		// A read with a parameter in the words of bitcoind's -5 transaction not-found, and a -5 that
-		// quotes it.
+		// A read with a parameter that opens with the words of bitcoind's -5 transaction not-found,
+		// as a node's message that quotes it first would.
 		bitcoindReadInNotFoundWords = `{"jsonrpc":"1.0","id":"rf","method":"getrawtransaction","params":["no such mempool or blockchain transaction"]}`
-		bitcoindQuotedParameter     = `{"result":null,"error":{"code":-5,"message":"'no such mempool or blockchain transaction' is not valid"},"id":"rf"}`
 	)
 	solanaFault := upstreamReply{http.StatusOK, solanaInternalError}
-	solanaQuote := upstreamReply{http.StatusOK, solanaQuotedParameter}
 	bitcoindFault := upstreamReply{http.StatusInternalServerError, bitcoindInternalError}
 	for _, tc := range []struct {
 		chainID, request string
 		order            heldFaultOrder
 	}{
-		{"SOLANA", solanaGetBlockInNotFoundWords, heldFaultOrder{name: "fault, fault, a reply quoting the request", replies: []upstreamReply{solanaFault, solanaFault, solanaQuote}, asked: 3, status: http.StatusOK, code: -32602}},
-		{"BTC", bitcoindReadInNotFoundWords, heldFaultOrder{name: "fault, fault, a -5 quoting the request, inside a 500", replies: []upstreamReply{bitcoindFault, bitcoindFault, {http.StatusInternalServerError, bitcoindQuotedParameter}}, asked: 3, status: http.StatusInternalServerError, code: -5}},
+		{"SOLANA", solanaGetBlockInNotFoundWords, heldFaultOrder{name: "fault, fault, a -32009 to a read carrying its words", replies: []upstreamReply{solanaFault, solanaFault, {http.StatusOK, solanaSlotLongTerm}}, asked: 3, status: http.StatusOK, code: -32009}},
+		{"BTC", bitcoindReadInNotFoundWords, heldFaultOrder{name: "fault, fault, a -5 not-found to a read carrying its words, inside a 500", replies: []upstreamReply{bitcoindFault, bitcoindFault, {http.StatusInternalServerError, bitcoindTxNotFound}}, asked: 3, status: http.StatusInternalServerError, code: -5}},
 	} {
 		t.Run(tc.order.name, func(t *testing.T) {
 			runHeldFaultOrder(t, tc.chainID, tc.request, tc.order)

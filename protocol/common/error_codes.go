@@ -752,7 +752,9 @@ var (
 	// CHAIN_SOLANA_MISSING_LONG_TERM: -32009, "Slot N was skipped, or missing in long-term storage".
 	// A not-found row (rulebook Part I R-F, MAG-5279), not the caller's mistake: the slot has no block,
 	// or this node's long-term storage does not hold it. The router asks one more provider, then the
-	// client gets the node's reply (common.IsNotFoundRow); the endpoint is not blamed.
+	// client gets the node's reply (common.IsNotFoundRow); the endpoint is not blamed. Read by its code,
+	// or by its words under any code but -32001 to -32007, whose own rows come first, and -32700,
+	// -32600 and -32602: those describe the request, and may quote it (MAG-6412).
 	RouterErrorChainSolanaMissingLongTerm = registerError(&RouterError{
 		Code: 3302, Name: "CHAIN_SOLANA_MISSING_LONG_TERM", Category: CategoryExternal,
 		SubCategory: SubCategoryDataScope,
