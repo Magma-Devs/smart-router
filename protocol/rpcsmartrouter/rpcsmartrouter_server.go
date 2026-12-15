@@ -1597,7 +1597,28 @@ func (rpcss *RPCSmartRouterServer) SendRelay(
 		tracing.RecordRelayMethod(span, api.Name)
 	}
 
+	// A subscription method over HTTP is refused before any provider is asked, and so is a batch that
+	// holds one, whole (MAG-5279; rulebook Part I R-C, Part IV check J9): its notifications have no
+	// connection to arrive on. Only the HTTP listeners call SendRelay; the WebSocket listener parses a
+	// frame and serves a subscription itself.
+	if err := subscriptionOverHTTPRefusal(apiInterface, protocolMessage); err != nil {
+		tracing.RecordError(span, err)
+		rpcss.writeRelayEnd(ctx, relayEndInput{protocolMessage: protocolMessage, err: err, cause: err, start: start, dappID: dappID})
+		return nil, err
+	}
+
 	return rpcss.SendParsedRelay(ctx, analytics, protocolMessage)
+}
+
+// subscriptionOverHTTPRefusal is why protocolMessage, a request an HTTP listener received, is refused
+// as a JSON-RPC or Tendermint RPC subscription over HTTP (chainlib.SubscriptionOverHTTPRefusal): a
+// subscription method, or a batch that holds one (MAG-5279). nil for any other request, and on any
+// other interface. Subscriptions over WebSocket stay as they are.
+func subscriptionOverHTTPRefusal(apiInterface string, protocolMessage chainlib.ProtocolMessage) error {
+	if apiInterface != spectypes.APIInterfaceJsonRPC && apiInterface != spectypes.APIInterfaceTendermintRPC {
+		return nil
+	}
+	return chainlib.SubscriptionOverHTTPRefusal(protocolMessage)
 }
 
 // ParseRelay gets the relay request data from the ChainListener,
@@ -2581,8 +2602,8 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 		// A write pinned to a router-select-provider name the router does not have is refused before
 		// any provider is asked, so its reply says the write was never sent, as the listener's other
 		// refusals of a GraphQL write do (MAG-3800; Part I R-Q, Part II Q8). The listener writes the
-		// refusal, an HTTP 400 (GraphQL's REQUEST_REFUSED; on JSON-RPC and Tendermint RPC, -32000
-		// "Selected provider is not configured"), the one router reply to a write that is not HTTP 200
+		// refusal, an HTTP 400 with REQUEST_REFUSED ("Selected provider is not configured.", on JSON-RPC
+		// and Tendermint RPC with write_outcome not_sent in error.data), the one router reply to a write that is not HTTP 200
 		// (MAG-5232), and passes this reply's headers on; only this function knows the request is a
 		// write.
 		//
