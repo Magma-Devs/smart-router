@@ -143,7 +143,7 @@ Uses a **tiered classification system** (see Section 3 for details):
 | 3207 | `CHAIN_LOG_RESPONSE_TOO_LARGE` | Log query returned too many results | No | EVM |
 | 3208 | `CHAIN_RESPONSE_TOO_LARGE` | The answer is larger than the node serves in one reply, and every node of the chain refuses it alike: CometBFT's `genesis` for a genesis over its fixed 16 MiB chunk ("use the genesis_chunked API instead"). The node's answer goes back; not the node's fault | No | CometBFT (Tendermint RPC) |
 | **Solana-Specific (3300-3319) — Tier 2** |||||
-| 3302 | `CHAIN_SOLANA_MISSING_LONG_TERM` | Slot skipped, or missing in long-term storage (-32009). A not-found row (C3 `not_found`, MAG-5279): asked of one more provider, then the node's reply goes back; not the node's fault. Read by its code, or by its words under any code but -32700, -32600 and -32602, which describe the request and may quote it (MAG-6412) | Yes | Solana |
+| 3302 | `CHAIN_SOLANA_MISSING_LONG_TERM` | Slot skipped, or missing in long-term storage (-32009). A not-found row (C3 `not_found`, MAG-5279): asked of one more provider, then the node's reply goes back; not the node's fault. Read by its code, or by its words under any code but -32001 to -32007, whose own rows come first, and -32700, -32600 and -32602, which describe the request and may quote it (MAG-6412) | Yes | Solana |
 | 3303 | `CHAIN_SOLANA_LEDGER_JUMP` | Missing due to ledger jump/snapshot (-32007) | Yes | Solana |
 | 3304 | `CHAIN_SOLANA_BLOCKHASH_NOT_FOUND` | Blockhash not found/expired | No | Solana |
 | 3305 | `CHAIN_SOLANA_SIMULATION_FAILED` | Transaction simulation failed (-32002) | No | Solana |
