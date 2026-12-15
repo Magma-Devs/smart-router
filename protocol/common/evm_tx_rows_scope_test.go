@@ -136,7 +136,7 @@ func TestInsufficientFundsIsReadOnEveryChain_MAG5854(t *testing.T) {
 // the words there.
 func TestSlotAlreadyUsedSignaturesDoNotFollowTheRowsScope_MAG5854(t *testing.T) {
 	for _, family := range []ChainFamily{ChainFamilyEVM, ChainFamilySolana, ChainFamilyCosmosSDK, ChainFamilyUnknown} {
-		assert.True(t, IsSlotAlreadyUsed(family, spectypes.APIInterfaceJsonRPC, -32000, "nonce too low: next nonce 7, tx nonce 5"), "%s", family)
-		assert.True(t, IsSlotAlreadyUsed(family, spectypes.APIInterfaceJsonRPC, 0, "nonce is too low"), "%s", family)
+		assert.True(t, IsSlotAlreadyUsed(family, spectypes.APIInterfaceJsonRPC, SlotWrite{}, -32000, "nonce too low: next nonce 7, tx nonce 5"), "%s", family)
+		assert.True(t, IsSlotAlreadyUsed(family, spectypes.APIInterfaceJsonRPC, SlotWrite{}, 0, "nonce is too low"), "%s", family)
 	}
 }
