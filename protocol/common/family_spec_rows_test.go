@@ -466,6 +466,8 @@ func mappingInputs(t *testing.T, mapping errorMapping) (code *int, texts []strin
 		return &matcher.code, nil, nil, true
 	case codeAndMessageMatcher:
 		return &matcher.code, []string{matcher.substring}, nil, true
+	case codeAndMessageRegexMatcher:
+		return &matcher.code, regexSamples(t, matcher.re.String()), nil, true
 	case messageContainsMatcher:
 		return nil, []string{matcher.substring}, nil, true
 	case messageRegexMatcher:
@@ -902,6 +904,8 @@ func familyRowsAsSpecRows(t *testing.T, family ChainFamily, interfaces ...string
 			row.Code = json.RawMessage(strconv.Itoa(matcher.code))
 		case codeAndMessageMatcher:
 			row.Code, row.Contains = json.RawMessage(strconv.Itoa(matcher.code)), matcher.substring
+		case codeAndMessageRegexMatcher:
+			row.Code, row.Regex = json.RawMessage(strconv.Itoa(matcher.code)), matcher.re.String()
 		case messageContainsMatcher:
 			row.Contains = matcher.substring
 		case messageRegexMatcher:
