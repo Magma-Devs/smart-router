@@ -21,6 +21,8 @@ func TestJSONRPCBatchNotFound(t *testing.T) {
 		block8            = `{"jsonrpc":"2.0","result":{"blockhash":"x","parentSlot":397535724,"transactions":[]},"id":8}`
 		stringCode8       = `{"jsonrpc":"2.0","error":{"code":"-32009","message":"Slot 397535725 was skipped, or missing in long-term storage"},"id":8}`
 		noCode8           = `{"jsonrpc":"2.0","error":{"message":"Slot 397535725 was skipped, or missing in long-term storage"},"id":8}`
+		// -32009 whose message also names a connection fault: the prefix reads it as no reply.
+		solanaLongTermConnectionRefused8 = `{"jsonrpc":"2.0","error":{"code":-32009,"message":"Slot 397535725 was skipped, or missing in long-term storage: connection refused"},"id":8}`
 
 		bitcoindTxNotFound    = `{"result":null,"error":{"code":-5,"message":"No such mempool or blockchain transaction. Use gettransaction for wallet transactions."},"id":1}`
 		bitcoindBlockNotFound = `{"result":null,"error":{"code":-5,"message":"Block not found"},"id":2}`
@@ -44,6 +46,8 @@ func TestJSONRPCBatchNotFound(t *testing.T) {
 		{"-32009 beside an element that is no object", solana, "[" + solanaLongTerm7 + ",1]", false},
 		{"-32009 beside a string code", solana, "[" + solanaLongTerm7 + "," + stringCode8 + "]", false},
 		{"-32009 beside an error with no code", solana, "[" + solanaLongTerm7 + "," + noCode8 + "]", false},
+		{"-32009 naming a connection fault", solana, "[" + solanaLongTermConnectionRefused8 + "]", false},
+		{"-32009 beside a -32009 naming a connection fault", solana, "[" + solanaLongTerm7 + "," + solanaLongTermConnectionRefused8 + "]", false},
 		{"bitcoind's not-found beside its other -5", bitcoin, "[" + bitcoindTxNotFound + "," + bitcoindOtherMinus5 + "]", false},
 		{"-32009 on a chain of another family", evm, "[" + solanaLongTerm7 + "]", false},
 		{"bitcoind's -5 on a chain of another family", solana, "[" + bitcoindTxNotFound + "]", false},
@@ -56,4 +60,13 @@ func TestJSONRPCBatchNotFound(t *testing.T) {
 			require.Equal(t, tc.want, JSONRPCBatchNotFound(tc.scope, spectypes.APIInterfaceJsonRPC, http.StatusOK, []byte(tc.body)))
 		})
 	}
+}
+
+// The prefix reads each element of a batch as the results manager reads a single reply (MAG-6332): a
+// batch of not-founds under a 429 is a rate limit, not a not-found answer.
+func TestJSONRPCBatchNotFound_ThePrefixDecidesFirst(t *testing.T) {
+	const solanaLongTerm = `{"jsonrpc":"2.0","error":{"code":-32009,"message":"Slot 397535724 was skipped, or missing in long-term storage"},"id":7}`
+	solana := FamilyScope(ChainFamilySolana)
+	require.True(t, JSONRPCBatchNotFound(solana, spectypes.APIInterfaceJsonRPC, http.StatusOK, []byte("["+solanaLongTerm+"]")))
+	require.False(t, JSONRPCBatchNotFound(solana, spectypes.APIInterfaceJsonRPC, http.StatusTooManyRequests, []byte("["+solanaLongTerm+"]")))
 }
