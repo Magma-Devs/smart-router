@@ -34,9 +34,11 @@ func unusablePinRelayError(sentence string, sentinel error) error {
 
 // A pin the router cannot use (a provider that is configured but blocked, a backup, or one that does
 // not serve the request; one it cannot send the request to again; a name that matches two providers)
-// is answered on every HTTP interface with the refusal's sentence alone, as the gRPC listener answers
-// it: the status stays 500, and the reply holds the request's Router-Guid and none of the text the
-// router logs beside the sentence. Masked builds answer it the same way.
+// is answered on every HTTP interface with a sentence of the router's alone: JSON-RPC, Tendermint RPC
+// and REST with the router's own PROVIDER_UNAVAILABLE reply, GraphQL with the refusal's sentence in
+// its error body, as the gRPC listener answers it. The status stays 500, and the reply holds the
+// request's Router-Guid and none of the text the router logs beside the sentence. Masked builds
+// answer it the same way.
 func TestListeners_APinTheRouterCannotUseIsAnsweredWithItsSentenceAlone(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
@@ -93,7 +95,9 @@ func TestListeners_APinTheRouterCannotUseIsAnsweredWithItsSentenceAlone(t *testi
 							require.Contains(t, text, guid, "the body's guid is the header's")
 
 							switch req.name {
-							case "jsonrpc POST":
+							case "jsonrpc POST", "tendermintrpc POST", "tendermintrpc GET":
+								// The router's own JSON-RPC error object: PROVIDER_UNAVAILABLE and its sentence,
+								// under the caller's id (-1 for a Tendermint GET, which has none).
 								var reply struct {
 									ID    json.RawMessage `json:"id"`
 									Error struct {
@@ -103,21 +107,15 @@ func TestListeners_APinTheRouterCannotUseIsAnsweredWithItsSentenceAlone(t *testi
 									} `json:"error"`
 								}
 								require.NoError(t, json.Unmarshal(respBody, &reply), text)
-								require.Equal(t, "42", string(reply.ID), "the caller's id")
-								require.Equal(t, -32000, reply.Error.Code)
-								require.Equal(t, refusal.sentence, reply.Error.Message)
-								require.Equal(t, map[string]string{"guid": guid, "error": refusal.sentence}, reply.Error.Data)
-							case "tendermintrpc POST":
-								var reply struct {
-									Error struct {
-										Code int    `json:"code"`
-										Data string `json:"data"`
-									} `json:"error"`
+								wantID := "42"
+								if req.method == http.MethodGet {
+									wantID = "-1"
 								}
-								require.NoError(t, json.Unmarshal(respBody, &reply), text)
-								require.Equal(t, 555, reply.Error.Code)
-								requireSentenceEnvelope(t, reply.Error.Data, guid, refusal.sentence)
-							case "tendermintrpc GET", "graphql POST":
+								require.Equal(t, wantID, string(reply.ID), "the caller's id")
+								require.Equal(t, RouterReplyProviderUnavailable.Code, reply.Error.Code)
+								require.Equal(t, providerUnavailableSentence, reply.Error.Message)
+								require.Equal(t, map[string]string{"guid": guid, "router_error": RouterReplyProviderUnavailable.Name}, reply.Error.Data)
+							case "graphql POST":
 								var reply struct {
 									Error string `json:"error"`
 								}
@@ -130,7 +128,7 @@ func TestListeners_APinTheRouterCannotUseIsAnsweredWithItsSentenceAlone(t *testi
 									} `json:"error"`
 								}
 								require.NoError(t, json.Unmarshal(respBody, &reply), text)
-								require.Equal(t, "PROVIDER_UNAVAILABLE", reply.Error.Code)
+								require.Equal(t, RouterReplyProviderUnavailable.Name, reply.Error.Code)
 							}
 						})
 					}
@@ -140,8 +138,12 @@ func TestListeners_APinTheRouterCannotUseIsAnsweredWithItsSentenceAlone(t *testi
 	}
 }
 
-// requireSentenceEnvelope requires envelope, the {"Error_GUID":…,"Error":…} text a Tendermint RPC
-// or GraphQL error carries, to hold guid and sentence and nothing else.
+// providerUnavailableSentence is the sentence of the router's own PROVIDER_UNAVAILABLE reply on
+// JSON-RPC, Tendermint RPC and REST.
+const providerUnavailableSentence = "The selected provider cannot be asked."
+
+// requireSentenceEnvelope requires envelope, the {"Error_GUID":…,"Error":…} text a GraphQL error
+// carries, to hold guid and sentence and nothing else.
 func requireSentenceEnvelope(t *testing.T, envelope, guid, sentence string) {
 	t.Helper()
 	var parsed map[string]string
@@ -168,8 +170,9 @@ func sendToListener(t *testing.T, ctx context.Context, method, url, body string)
 	return resp.StatusCode, resp.Header, respBody
 }
 
-// The same pin over a JSON-RPC or Tendermint RPC WebSocket: the frame is the JSON-RPC error under
-// the caller's id, with the sentence alone and the request's guid in error.data.
+// The same pin over a JSON-RPC or Tendermint RPC WebSocket: the frame is the router's
+// PROVIDER_UNAVAILABLE error under the caller's id, with its sentence alone and the request's guid in
+// error.data.
 func TestWebSocketFrame_APinTheRouterCannotUseIsAnsweredWithItsSentenceAlone(t *testing.T) {
 	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
 	require.NoError(t, err)
@@ -190,7 +193,7 @@ func TestWebSocketFrame_APinTheRouterCannotUseIsAnsweredWithItsSentenceAlone(t *
 			for _, name := range append(append([]string(nil), configuredProviderNames...), configuredHostPortName) {
 				require.NotContains(t, string(reply.body), name, "the frame holds the sentence alone")
 			}
-			require.Contains(t, string(reply.body), sentence)
+			require.Equal(t, providerUnavailableSentence, frame.Error.Message)
 			require.Contains(t, string(reply.body), `"42"`, "the frame carries the request's guid")
 		})
 	}
