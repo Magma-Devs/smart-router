@@ -47,6 +47,8 @@ const (
 	upDebugHang = "debughang"
 	// full ETH1 node that holds every eth_blockNumber until the caller gives up
 	upHeadHang = "headhang"
+	// ETH1 node whose head is below the pruning check's distance: fails pruning with a wrong value
+	upLowHead = "lowhead"
 )
 
 // heldMethod is the one method a personality holds until the caller gives up.
@@ -287,6 +289,9 @@ func reply(p string, request map[string]any) map[string]any {
 	case "eth_blockNumber":
 		if p == upNoHead {
 			return failure(-32000, "head unavailable")
+		}
+		if p == upLowHead {
+			return result("0x10")
 		}
 		return result(fmt.Sprintf("0x%x", upLatest))
 	case "eth_getBlockByNumber":

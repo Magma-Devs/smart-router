@@ -480,9 +480,21 @@ func TestCrossValidationTheCallersHeadersMakeImpossible_EndToEnd(t *testing.T) {
 						require.EqualValues(t, read.status, relayEnd["status"], "relay_end records the status the client got")
 						return
 					}
-					// GraphQL answers it as before: the server error with the guard's text.
+					// GraphQL answers it with the server error as before, and with the guard's sentence
+					// alone, as gRPC does: none of the fields the guard logs beside it.
 					require.Equal(t, http.StatusInternalServerError, read.status, read.body)
-					require.Contains(t, read.body, routersession.PairingListEmptyError.Error(), "the reply reads as before")
+					var reply struct {
+						Error string `json:"error"`
+					}
+					require.NoError(t, json.Unmarshal([]byte(read.body), &reply), read.body)
+					var envelope map[string]string
+					require.NoError(t, json.Unmarshal([]byte(reply.Error), &envelope), reply.Error)
+					require.Equal(t, map[string]string{"Error_GUID": read.guid, "Error": envelope["Error"]}, envelope, "the guid and the sentence alone")
+					require.Contains(t, []string{
+						"requested cross-validation maxParticipants exceeds available candidate endpoints",
+						"cross-validation minGroups exceeds available distinct candidate provider groups",
+						"per-group cross-validation requires maxParticipants >= minGroups * agreementThreshold",
+					}, envelope["Error"], "the guard's sentence alone")
 				})
 			}
 		})

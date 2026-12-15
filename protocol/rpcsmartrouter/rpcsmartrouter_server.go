@@ -1876,6 +1876,14 @@ var (
 	errUnclearWriteNoAnswer = &unclearWriteError{reason: "a request to a node ended without an answer"}
 )
 
+// errUnclearWriteWatchStopped is the reason of a write subscription (a submit-and-watch) the router
+// ended on purpose because the url it was open on left rotation and stayed out
+// (EndSubscriptionsOutOfRotation, MAG-5868). The write was sent and nothing broke: the router stopped
+// watching it, so the status the node would have pushed will not reach the client. Only an ended
+// write subscription's final frame carries it (writeEndedReason); unclearWriteReason never returns
+// it.
+var errUnclearWriteWatchStopped = &unclearWriteError{reason: "the router stopped watching it after its node left rotation"}
+
 // conversionRefusal returns the error of an attempt whose JSON gRPC request the method's message
 // could not read, when no attempt got an answer; nil otherwise. That refusal is the caller's mistake
 // and ends the relay (MAG-5676), so it is the reply: the listener answers it INVALID_ARGUMENT. The
@@ -3117,6 +3125,19 @@ func (rpcss *RPCSmartRouterServer) ProcessRelaySend(ctx context.Context, protoco
 	ctx = withReadFaultHolder(ctx)
 	usedProviders := routersession.NewUsedProviders(protocolMessage)
 	usedProviders.SetChainID(rpcss.listenEndpoint.ChainID)
+	// A not-found the not-found rule treats as the answer answers the read, as data does: the faults
+	// held for its other providers now count, and a later one counts at once (MAG-6332). The relay
+	// processor reports each one it counts, read by the verdict the read's policy acts on, on every
+	// interface (relaycore.WithNotFoundAnswerHook), unless the request itself carries a not-found row's
+	// words, which a node may quote back. The provider that gave it is scored as before: a
+	// not-found is no proof its endpoint serves (relayProvesEndpointHealthy). Not for the router's own
+	// health check, as for an answer with data.
+	holder := readFaultHolderOf(ctx)
+	ctx = relaycore.WithNotFoundAnswerHook(ctx, func() {
+		if !usedProviders.IsRouterHealthCheck() {
+			holder.answer()
+		}
+	})
 	// A read whose attempts all met such a fault makes one more attempt past its limits, when a
 	// provider not yet asked could take it (relaycore.DecidingAttemptGate).
 	ctx = relaycore.WithDecidingAttemptGate(ctx, rpcss.newReadDecidingAttemptGate(ctx, protocolMessage, usedProviders))
@@ -5288,6 +5309,9 @@ func (rpcss *RPCSmartRouterServer) runProbeCycle(appender probeQoSAppender, cfg 
 	stallAddPaused := rpcss.runHeadStall(endpoints, startedAt)
 	// MAG-5244: last, so the per-url gauge shows what the re-enable pass and the head-stall step left.
 	rpcss.publishURLsOutOfRotation(endpoints)
+	// MAG-5868: on the rotation this cycle settled, end the subscriptions still on a url that left
+	// it and stayed out for the head-stall grace, for their clients to subscribe again elsewhere.
+	rpcss.endSubscriptionsOutOfRotation(startedAt)
 	rpcss.probeStats.recordCycle(startedAt, time.Since(startedAt), scored, reEnabled, syncOmitted, feedPaused, stallAddPaused)
 }
 
