@@ -2,13 +2,18 @@ package rpcsmartrouter
 
 import (
 	"context"
+	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
+	"github.com/magma-Devs/smart-router/protocol/chainlib/grpcproxy"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -206,4 +211,120 @@ func TestGRPCSubscribe_ARefusedStreamIsChargedAsARelayIs(t *testing.T) {
 			require.Zero(t, optimizer.failures()["grpc://"+primary2.addr], "the endpoint that serves is not charged")
 		})
 	}
+}
+
+// scriptedStreamNode is a gRPC node that runs script on each stream once it has read the request,
+// with the stream's number on this node, from 1. opened counts the streams.
+type scriptedStreamNode struct {
+	addr   string
+	opened atomic.Int32
+}
+
+func startScriptedStreamNode(t *testing.T, script func(n int, stream grpc.ServerStream) error) *scriptedStreamNode {
+	t.Helper()
+	node := &scriptedStreamNode{}
+	handler := func(_ any, stream grpc.ServerStream) error {
+		var request []byte
+		if err := stream.RecvMsg(&request); err != nil {
+			return err
+		}
+		return script(int(node.opened.Add(1)), stream)
+	}
+	server := grpc.NewServer(grpc.UnknownServiceHandler(handler), grpc.ForceServerCodec(grpcproxy.RawBytesCodec{}))
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(server.Stop)
+	node.addr = listener.Addr().String()
+	return node
+}
+
+// sendOnceAndHold sends marker as the stream's one message and holds the stream open until the
+// router ends it.
+func sendOnceAndHold(t *testing.T, stream grpc.ServerStream, marker string) error {
+	if err := stream.SendMsg(marshalStreamPayload(t, marker)); err != nil {
+		return err
+	}
+	<-stream.Context().Done()
+	return nil
+}
+
+// subscriptionParamsKey is the key a subscription whose request names host is shared under.
+func subscriptionParamsKey(t *testing.T, manager *DirectGRPCSubscriptionManager, host string) (string, *rpcInterfaceMessages.GrpcMessage) {
+	t.Helper()
+	message := newGrpcSubscriptionMessageWithCategory(t, []byte(`{"host":"`+host+`"}`), spectypes.SpecCategory{HangingApi: true})
+	grpcMessage, ok := message.GetRPCMessage().(*rpcInterfaceMessages.GrpcMessage)
+	require.True(t, ok)
+	return manager.hashSubscriptionParams(grpcMessage.Path, grpcMessage.Msg), grpcMessage
+}
+
+// A client arriving with the same params asks, under the manager's lock alone, which url a live
+// stream is on (liveStreamIsOn, joinableNowLocked, displaceSubscriptionLocked), so the move writes
+// the url under that lock as well as the subscription's. Run with -race: a url written under the
+// subscription's lock alone races with each of those reads.
+func TestGRPCSubscribe_TheURLOfAMovingStreamIsReadSafelyByArrivingClients(t *testing.T) {
+	primary1, primary2 := startRestoreUpstream(t), startRestoreUpstream(t)
+	primary1.reject("h", codes.PermissionDenied)
+	manager := newGRPCFailoverManager(t, []string{primary1.addr, primary2.addr}, nil)
+	require.True(t, manager.config.SubscriptionSharingEnabled)
+	paramsKey, _ := subscriptionParamsKey(t, manager, "h")
+
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				manager.liveStreamIsOn(paramsKey, "grpc://"+primary2.addr)
+			}
+		}
+	}()
+	replies := subscribeHostWith(t, manager, "h", spectypes.SpecCategory{HangingApi: true})
+	require.Equal(t, "h", awaitStreamPayload(t, replies), "the second primary serves the subscription")
+	close(stop)
+	<-stopped
+	require.True(t, manager.liveStreamIsOn(paramsKey, "grpc://"+primary2.addr), "the moved stream is on the second primary")
+}
+
+// The move opens no second stream for one feed on a node that already holds a live one for it (a
+// replacement opened in the background while the stream was displaced, or another displaced
+// stream): main's walk opens none either (createNewSubscription). The refused stream is then
+// handled as when the walk cannot go on: a refusal of the router ends it with UNAVAILABLE, and the
+// live stream is untouched.
+func TestGRPCSubscribe_ARefusedStreamDoesNotMoveOntoANodeThatHoldsALiveStreamForItsFeed(t *testing.T) {
+	refuse := make(chan struct{})
+	primary1 := startScriptedStreamNode(t, func(_ int, stream grpc.ServerStream) error {
+		select {
+		case <-refuse:
+			return status.Error(codes.PermissionDenied, "api key has expired")
+		case <-stream.Context().Done():
+			return nil
+		}
+	})
+	primary2 := startScriptedStreamNode(t, func(_ int, stream grpc.ServerStream) error { return sendOnceAndHold(t, stream, "live") })
+	manager := newGRPCFailoverManager(t, []string{primary1.addr, primary2.addr}, nil)
+	paramsKey, grpcMessage := subscriptionParamsKey(t, manager, "h")
+
+	// The client's stream opens on the first primary, which sends nothing yet.
+	replies := subscribeHostWith(t, manager, "h", spectypes.SpecCategory{HangingApi: true})
+	require.Eventually(t, func() bool { return primary1.opened.Load() == 1 }, 3*time.Second, 10*time.Millisecond)
+
+	// A second live stream for the same feed is open on the second primary.
+	second := &common.NodeUrl{Url: "grpc://" + primary2.addr, GrpcConfig: common.GrpcConfig{AllowInsecure: true}}
+	_, live, err := manager.createNewSubscription(context.Background(), second, nil, grpcMessage.Path, grpcMessage.Msg, paramsKey,
+		manager.ClientKey("dapp", "1.1.1.1", "conn-live"), false)
+	require.NoError(t, err)
+	require.Equal(t, "live", awaitStreamPayload(t, live))
+	require.True(t, manager.liveStreamIsOn(paramsKey, second.Url))
+
+	// The first primary now refuses the client's stream before its first message.
+	close(refuse)
+	awaitClosed(t, replies, 3*time.Second)
+	require.Equal(t, codes.Unavailable, status.Code(manager.SubscriptionEndError(clientKeyOf(manager, "h"))))
+	// A move, had one started, would have opened its stream well within this.
+	time.Sleep(300 * time.Millisecond)
+	require.Equal(t, int32(1), primary2.opened.Load(), "no second stream for the feed on the node that holds one")
+	requireStillOpen(t, live)
 }
