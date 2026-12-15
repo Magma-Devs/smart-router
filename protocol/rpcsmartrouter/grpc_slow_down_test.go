@@ -186,6 +186,30 @@ func TestGRPCListener_SlowDownReadIsAnsweredByTheNextProviderAndHeldOff(t *testi
 	}
 }
 
+// A read every provider asks to slow down is answered as one no provider answered, as JSON-RPC and
+// REST answer it (their 502): UNAVAILABLE, NO_PROVIDER_ANSWER, each provider held off. It used to
+// get grpc-go's own RESOURCE_EXHAUSTED or UNAVAILABLE and its text, as if a node had sent it
+// (MAG-5865).
+func TestGRPCListener_SlowDownReadOfEveryProviderIsNoProviderAnswer(t *testing.T) {
+	for _, tc := range slowDownForms {
+		t.Run(tc.name, func(t *testing.T) {
+			registry := withFreshRelayHoldoff(t)
+			addrA, nodeA := startSlowDownNode(t, tc.goAway)
+			addrB, nodeB := startSlowDownNode(t, tc.goAway)
+			client := startGRPCRouterOverNodes(t, replyLostAPI(common.NO_STATE), grpcReplyLostNode{"node-a", addrA}, grpcReplyLostNode{"node-b", addrB})
+
+			_, trailer, err := callRouter(t, client, "")
+			requireGRPCRouterReply(t, err, trailer, codes.Unavailable, chainlib.RouterReplyNoProviderAnswer)
+			require.Positive(t, nodeA.calls.Load(), "each provider was asked")
+			require.Positive(t, nodeB.calls.Load(), "each provider was asked")
+			for name, addr := range map[string]string{"node-a": addrA, "node-b": addrB} {
+				require.True(t, registry.HeldOff(holdoff.ProviderKey("GRPCTEST", spectypes.APIInterfaceGrpc, name), "grpc://"+addr),
+					"%s asked the router to slow down: held off", name)
+			}
+		})
+	}
+}
+
 // A write asked to slow down by every provider is sent once to each, and the client is told it may
 // have run: each server took the stream it reset or closed. The request to slow down is still a rate
 // limit: each provider is held off, as after a read.
