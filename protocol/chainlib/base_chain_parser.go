@@ -583,9 +583,10 @@ func (apip *BaseChainParser) getSupportedApi(apiKey ApiKey) (*ApiContainer, erro
 		return apip.defaultApiContainer(apiKey)
 	}
 
-	// Return an error if api is disabled
+	// Return an error if api is disabled: common.APIDisabledError, which the JSON-RPC and Tendermint
+	// RPC listeners refuse with 400 and REQUEST_REFUSED (MAG-5247).
 	if !apiCont.api.Enabled {
-		return nil, utils.FormatInfo("api is disabled", utils.Attribute{Key: "apiKey", Value: apiKey})
+		return nil, utils.FormatLog("api is disabled", common.APIDisabledError, []utils.Attribute{{Key: "apiKey", Value: apiKey}}, utils.LOG_INFO)
 	}
 
 	return &apiCont, nil
@@ -680,6 +681,43 @@ func (apip *BaseChainParser) ApiNamesLike(name string) []string {
 	}
 	sort.Strings(like)
 	return like
+}
+
+// baseCollectionPaths is the internal paths the spec's enabled base collections (no add-on) serve
+// requests of connectionType on, sorted, the root written "/": the paths a request the router could
+// not place on a collection can be sent to (JSONRPCPathNotServedError).
+func (apip *BaseChainParser) baseCollectionPaths(connectionType string) []string {
+	if apip == nil {
+		return nil
+	}
+	apip.rwLock.RLock()
+	defer apip.rwLock.RUnlock()
+	var paths []string
+	for key := range apip.apiCollections {
+		if key.ConnectionType != connectionType || key.Addon != "" {
+			continue
+		}
+		path := key.InternalPath
+		if path == "" {
+			path = "/"
+		}
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	return paths
+}
+
+// hasRootBaseCollection reports whether an enabled base collection (no add-on) serves requests of
+// connectionType on the root, as it does on every spec but those whose collections all sit on
+// internal paths.
+func (apip *BaseChainParser) hasRootBaseCollection(connectionType string) bool {
+	if apip == nil {
+		return false
+	}
+	apip.rwLock.RLock()
+	defer apip.rwLock.RUnlock()
+	_, ok := apip.apiCollections[CollectionKey{ConnectionType: connectionType}]
+	return ok
 }
 
 func (apip *BaseChainParser) isValidInternalPath(path string) bool {
