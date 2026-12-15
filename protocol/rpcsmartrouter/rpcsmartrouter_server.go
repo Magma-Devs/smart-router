@@ -3125,6 +3125,19 @@ func (rpcss *RPCSmartRouterServer) ProcessRelaySend(ctx context.Context, protoco
 	ctx = withReadFaultHolder(ctx)
 	usedProviders := routersession.NewUsedProviders(protocolMessage)
 	usedProviders.SetChainID(rpcss.listenEndpoint.ChainID)
+	// A not-found the not-found rule treats as the answer answers the read, as data does: the faults
+	// held for its other providers now count, and a later one counts at once (MAG-6332). The relay
+	// processor reports each one it counts, read by the verdict the read's policy acts on, on every
+	// interface (relaycore.WithNotFoundAnswerHook), unless the request itself carries a not-found row's
+	// words, which a node may quote back. The provider that gave it is scored as before: a
+	// not-found is no proof its endpoint serves (relayProvesEndpointHealthy). Not for the router's own
+	// health check, as for an answer with data.
+	holder := readFaultHolderOf(ctx)
+	ctx = relaycore.WithNotFoundAnswerHook(ctx, func() {
+		if !usedProviders.IsRouterHealthCheck() {
+			holder.answer()
+		}
+	})
 	// A read whose attempts all met such a fault makes one more attempt past its limits, when a
 	// provider not yet asked could take it (relaycore.DecidingAttemptGate).
 	ctx = relaycore.WithDecidingAttemptGate(ctx, rpcss.newReadDecidingAttemptGate(ctx, protocolMessage, usedProviders))

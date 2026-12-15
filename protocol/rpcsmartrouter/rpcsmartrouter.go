@@ -2566,7 +2566,10 @@ func dialedNodeUrls(nodeUrls []common.NodeUrl, chainParser chainlib.ChainParser,
 //   - a url declaring none is the shared root: it yields one url per other
 //     internal path, with the path put under the url's own path and its query
 //     kept after it (common.NodeURLWithInternalPath, the join the chain router
-//     uses too, MAG-5259) — and stays
+//     uses too, MAG-5259). A url whose path already ends in one of the spec's
+//     paths serves that path as it stands and the others in its place, not
+//     under it: toncenter's `.../api/v2` serves `/v3` at `.../api/v3`
+//     (common.NodeURLForInternalPath, MAG-6275) — and stays
 //     itself only when the spec serves a root collection (servesRoot). On a
 //     spec with none (TON) no relay is ever routed to it, while its tracker
 //     polled the spec-wide head request at the bare base, got a 404 every
@@ -2657,7 +2660,9 @@ func expandInternalPaths(nodeUrls []common.NodeUrl, internalPaths []string, serv
 				generatedUrls = append(generatedUrls, generated)
 				continue
 			}
-			generated.Url = common.NodeURLWithInternalPath(nodeUrl.Url, internalPath)
+			// A url whose path ends in another of the spec's paths serves this one in that one's
+			// place (`.../api/v2` serves `/v3` at `.../api/v3`), not under it (MAG-6275).
+			generated.Url = common.NodeURLForInternalPath(nodeUrl.Url, internalPath, nonRoot)
 			generated.InternalPath = internalPath
 			generatedUrls = append(generatedUrls, generated)
 		}
@@ -3079,7 +3084,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 				}
 				if held {
 					endpoint.AddStateReason(routersession.EndpointDisableVerificationInconclusive, time.Now(), 0)
-					utils.FormatWarning("holding node url out of rotation: a verification check could not run", nil,
+					utils.FormatWarning("holding node url out of rotation: a verification check decided nothing about it", nil,
 						utils.LogAttr("endpoint", metrics.NodeLogName(provider.Name, url.Url)),
 						utils.LogAttr("provider", provider.Name),
 					)
@@ -3105,6 +3110,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 				continue
 			}
 			warnMethodOnlyPaths(provider.Name, endpoints)
+			routersession.LinkProviderSiblings(endpoints)
 
 			// Create provider session with static configuration.
 			// If stake is specified in the static provider config, use it.
@@ -4140,7 +4146,7 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 	// websocket flags
 	cmdRPCSmartRouter.Flags().IntVar(&chainlib.WebSocketRateLimit, common.RateLimitWebSocketFlag, chainlib.WebSocketRateLimit, "rate limit (per second) websocket requests per user connection, default is unlimited")
 	cmdRPCSmartRouter.Flags().Int64Var(&chainlib.MaximumNumberOfParallelWebsocketConnectionsPerIp, common.LimitParallelWebsocketConnectionsPerIpFlag, chainlib.MaximumNumberOfParallelWebsocketConnectionsPerIp, "limit number of parallel connections to websocket, per client address, default is unlimited (0). The client address is the connection's own, or the one X-Forwarded-For names through "+common.WebsocketTrustedProxiesFlag)
-	cmdRPCSmartRouter.Flags().Int(common.WebsocketUpstreamConnectionsPerURLFlag, DefaultWebsocketConfig().UpstreamPoolMaxConnections, "the most WebSocket connections the router opens to one node url for its subscriptions. An XRP Ledger subscription takes a connection of its own, so this is also how many of them one url serves at once, and one client holds at most half of them")
+	cmdRPCSmartRouter.Flags().Int(common.WebsocketUpstreamConnectionsPerURLFlag, DefaultWebsocketConfig().UpstreamPoolMaxConnections, "the most WebSocket connections the router opens to one node url for its subscriptions. An XRP Ledger subscription that follows an account, a book or an account's history takes a connection of its own, so one url serves at most this many of them at once. XRP Ledger subscriptions that follow streams alone share one connection for each set of streams open. One client holds at most half as many XRP Ledger subscriptions as this, and at least one, each distinct subscribe to streams alone counting as one subscription")
 	cmdRPCSmartRouter.Flags().String(common.WebsocketTrustedProxiesFlag, chainlib.DefaultWebSocketTrustedProxies, "the proxies trusted to name the client in X-Forwarded-For, for "+common.LimitParallelWebsocketConnectionsPerIpFlag+" and the per-client cap on XRP Ledger subscriptions: a comma-separated list of IP addresses and CIDR ranges, empty to trust none. A connection from a trusted proxy is counted against the first address, read from the right of X-Forwarded-For, that is not one; any other connection against its own address. List only proxies that append to X-Forwarded-For the address they received the request from. The default trusts loopback and the private ranges, where a gateway in the router's cluster lives. Add the ranges of a CDN in front of that gateway, or every client behind one CDN edge shares one allowance and one cap")
 	cmdRPCSmartRouter.Flags().Int64(common.LimitWebsocketIdleTimeFlag, chainlib.DefaultMaxIdleTimeInSeconds, "limit the idle time in seconds for a websocket connection, default is 20 minutes ( 20 * 60 )")
 	cmdRPCSmartRouter.Flags().DurationVar(&chainlib.WebSocketBanDuration, common.BanDurationForWebsocketRateLimitExceededFlag, chainlib.WebSocketBanDuration, "once websocket rate limit is reached, user will be banned Xfor a duration, default no ban")

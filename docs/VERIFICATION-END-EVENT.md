@@ -84,7 +84,7 @@ line of each failing url.
 | `duration_ms` | number | always | Milliseconds the provider's verification took. Providers of a tier are verified side by side (`SpecReVerifyConcurrency` at a time), so these overlap. |
 | `urls` | number | always | The node url entries the verification asked: the configured ones and the per-path urls the router generates for them. A url the config lists twice (a base and an `archive` entry) is two. `0` when the provider was refused before any was asked (`config`). |
 | `urls_refused` | array of strings | always | The fingerprints of the urls the router builds nothing for, each once. A fingerprint is the first 8 hex digits of the url's sha256, the `url` label of the per-url metrics (`metrics.URLFingerprint`). |
-| `urls_held` | array of strings | always | The fingerprints of the urls admitted but held out of rotation, because a check could not run for want of a method definition (`verification-inconclusive`). |
+| `urls_held` | array of strings | always | The fingerprints of the urls admitted but held out of rotation (`verification-inconclusive`): a check could not run for want of a method definition, or a check asked although the url's `methods` list leaves out its method decided nothing (a timeout, an HTTP error status, an error reply that is not method-unknown; MAG-5861). |
 | `services_refused` | array of objects | always | Each add-on or extension refused on some url, once, as `{"service":"archive","check":"pruning"}`: the service and the check that refused it. |
 | `checks` | array of objects | always | Each check the verification ran, once, over every url that ran it, in the order it met them; `[]` for a provider refused before any url was asked. |
 
@@ -98,7 +98,7 @@ line of each failing url.
 | `result` | string | always | `pass` when every url that ran it passed, `fail` otherwise. |
 | `reason` | string | `fail` | Why the first url that failed it failed; see [reason](#reason). |
 | `severity` | string | `fail` | What its failure costs, the `severity` label of the verification metrics: `Fail` (the url), `PartialFail` (the service on that url), `Warning` (nothing). |
-| `urls` | array of strings | `fail` | The fingerprints of the urls that failed it, each once. |
+| `urls` | array of strings | `fail` | The fingerprints of the urls that failed it, each once. A url whose `methods` list leaves out the check's method takes the verdict of the url of its provider entry that runs the check (MAG-5861): a failure there is listed under both urls, since it is the restricted url's verdict too. Which url ran it is not in this event; `smart-router health` names it in the row's `checked_on`. |
 
 A check that failed is not always a provider refused: a `PartialFail` costs one service, a
 `Warning` costs nothing, a rate limit or the deadline decides nothing. `verdict`, `urls_refused`,
