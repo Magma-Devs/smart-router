@@ -556,3 +556,21 @@ func TestNodeUrlMethodsListReverifyLeavesAHeldUrlDisabled(t *testing.T) {
 	require.Equal(t, uint64(routersession.MaxConsecutiveConnectionAttempts), heldEndpoint.ConnectionRefusals)
 	require.True(t, passingEndpoint.IsUsable(), "the url that passed is reset")
 }
+
+// A restricted url waits on its sibling before it is asked the checks it could not take. A sibling
+// that holds every request until the pass's deadline leaves the restricted url no time to be asked
+// them: they decided nothing, since the url only waited, and the url is held as a route's last url
+// until a retry asks them, not refused as a url whose own checks the deadline cut off.
+func TestNodeUrlMethodsListHoldsARestrictedUrlWhoseSiblingHangsPastTheDeadline(t *testing.T) {
+	restricted := newListedNode(t, upArchive)
+	up := newFakeUpstreams(t)
+	provider := staticProvider("ETH1",
+		common.NodeUrl{Url: restricted.url, Methods: []string{"eth_call"}},
+		common.NodeUrl{Url: up.httpURL("/s/" + upHang)},
+	)
+	admission, _ := validateProviderCollections(t.Context(), provider, liveParser(t, "ETH1", true), 2*time.Second)
+	require.False(t, admission.URLRefused(0), "%v", admission.URLRefusal(0))
+	require.True(t, admission.URLHeld(0), "held until a retry asks the checks")
+	require.Equal(t, []int{0}, admission.HeldUndecidedURLs())
+	require.Empty(t, restricted.others("eth_call", "eth_chainId"), "the deadline came before the url was asked them")
+}
