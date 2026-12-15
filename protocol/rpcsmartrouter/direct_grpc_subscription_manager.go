@@ -196,6 +196,10 @@ type DirectGRPCSubscriptionManager struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
+	// refusalObserver gets every stream error, with its url, for the listener's refusal path
+	// (subscriptionRefusalObserver, MAG-6269).
+	refusalObserver atomic.Pointer[subscriptionRefusalObserver]
+
 	// Guards the maps above. The endpoint tiers have their own leaf lock.
 	//
 	// Lock order: dgm.lock is the OUTER lock of the (dgm.lock, sub.lock) pair. Taking
@@ -733,6 +737,7 @@ func (dgm *DirectGRPCSubscriptionManager) createNewSubscription(
 		// Create the upstream stream
 		stream, err = dgm.createUpstreamStream(subCtx, conn.GetConn(), methodPath, requestData, methodDesc)
 		if err != nil {
+			dgm.observeRefusal(endpoint.Url, err)
 			subCancel()
 			pool.NotifyStreamRemoved(conn)
 			return fmt.Errorf("failed to create stream: %w", err)
@@ -919,6 +924,9 @@ func (dgm *DirectGRPCSubscriptionManager) listenForUpstreamMessages(
 				// is restored. Selection only reads hold-offs, so without one a client that
 				// resubscribes on the Unavailable it gets goes straight back to this endpoint.
 				dgm.noteStreamRateLimit(activeSub.endpointURL, err, activeSub.upstreamStream.Trailer())
+				// PERMISSION_DENIED or UNAUTHENTICATED is a refusal of the router, which the
+				// listener's refusal path counts and probes (rulebook Part I R-I; MAG-6269).
+				dgm.observeRefusal(activeSub.endpointURL, err)
 				// A refusal is the upstream's answer to this request or to the router's
 				// credentials, and a restore would only send the same request again: end
 				// the subscription with it instead (the deferred cleanup).
@@ -959,6 +967,22 @@ func (dgm *DirectGRPCSubscriptionManager) listenForUpstreamMessages(
 			// Route to all clients
 			dgm.routeMessageToClients(activeSub, msgBytes)
 		}
+	}
+}
+
+// SetRefusalObserver gives the manager what reads its stream errors for a refusal of the router.
+func (dgm *DirectGRPCSubscriptionManager) SetRefusalObserver(observer subscriptionRefusalObserver) {
+	if observer == nil {
+		dgm.refusalObserver.Store(nil)
+		return
+	}
+	dgm.refusalObserver.Store(&observer)
+}
+
+// observeRefusal hands a stream error of endpointURL to the refusal observer.
+func (dgm *DirectGRPCSubscriptionManager) observeRefusal(endpointURL string, err error) {
+	if observer := dgm.refusalObserver.Load(); observer != nil {
+		(*observer)(endpointURL, err)
 	}
 }
 

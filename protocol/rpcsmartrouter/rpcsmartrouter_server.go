@@ -170,6 +170,10 @@ type RPCSmartRouterServer struct {
 	// probed at once and leaves rotation when the probe is refused too. Nil — off — on a server
 	// ServeRPCRequests did not start, as in tests that build one by hand.
 	refusals *refusalPath
+	// checkRefusals carries the refusals the listener's verification passes meet to refusals,
+	// the boot pass's held until ServeRPCRequests builds it (check_refusals.go). Nil on a server
+	// built by hand.
+	checkRefusals *checkRefusalSink
 
 	// Cached API names of the two tip-defining spec methods (GET_BLOCKNUM / GET_BLOCK_BY_NUM), resolved
 	// once on the first relay via tipApiNamesOnce. tipBlockFromRelay runs on every successful relay;
@@ -321,6 +325,11 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 	// its polls' refusals and answers reach it through OnPollOutcome below.
 	rpcss.refusals = newRefusalPath(listenEndpoint.ChainID, listenEndpoint.ApiInterface, rpcss.smartRouterEndpointMetrics,
 		rpcss.refusalProbe, rpcss.directRPCEndpoints, cmdFlags.RefusalEpisodeQuietWindow)
+	// The refusals the boot checks met, and from now on every verification pass's (MAG-6269).
+	rpcss.checkRefusals.attach(rpcss.refusals)
+	// A gRPC stream the node refused is a refusal of the router too (the WebSocket manager is
+	// wired in setWSSubscriptionManager).
+	rpcss.wireGRPCSubscriptionRefusals()
 
 	// Initialize per-endpoint ChainTracker manager for continuous block polling
 	rpcss.endpointChainTrackerManager = endpointstate.NewEndpointMonitor(ctx, endpointstate.EndpointChainTrackerConfig{

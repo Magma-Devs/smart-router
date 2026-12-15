@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcclient"
 	"github.com/magma-Devs/smart-router/protocol/chaintracker"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/endpointstate"
@@ -45,16 +46,27 @@ import (
 //     when every url it refused is out for faults, removed by a check or gone from the
 //     configuration. It escalates once, on the first refused probe.
 //
-// Refusals are read from client requests (relayInnerDirect, the router's own health check read as
-// a poll) and from the tracker's polls. The boot check, re-verification and subscriptions do not
-// feed it yet.
+// Refusals are read on every path the rulebook names: client requests (relayInnerDirect, the
+// router's own health check read as a poll), the tracker's polls, the probe, the boot check and
+// re-verification (check_refusals.go), and subscriptions (a WebSocket upgrade or a gRPC stream the
+// node refused).
+//
+// A url a boot check or a re-verification refused for a refusal is out of rotation already: the
+// check left it out of the pairing, and a url is never admitted unverified. It has no connection to
+// probe, so its verification retry, on the retry schedule (30 s, doubling), stands in for the probe:
+// a refused retry escalates the episode as a refused probe does, and a retry the node answers
+// answers it. Such a url is out for the refusal, not "removed by a check": only a check that refuses
+// it for another reason removes it so.
 
 // The sources a refusal is counted under (rulebook Part I R-I, Metric: "source = client, boot,
 // reverify, poll, probe, subscription").
 const (
-	refusalSourceClient = "client"
-	refusalSourcePoll   = "poll"
-	refusalSourceProbe  = "probe"
+	refusalSourceClient       = "client"
+	refusalSourceBoot         = "boot"
+	refusalSourceReverify     = "reverify"
+	refusalSourcePoll         = "poll"
+	refusalSourceProbe        = "probe"
+	refusalSourceSubscription = "subscription"
 )
 
 // refusalEpisodeQuietWindow is --refusal-episode-quiet-window: how long a provider has to go
@@ -90,10 +102,16 @@ type refusalMetrics interface {
 type refusal struct {
 	provider string
 	keyOwner string
+	// endpoint is the url in the pairing, nil for a url a verification check refused, which has
+	// none: url names it then.
 	endpoint *routersession.Endpoint
-	conn     routersession.DirectRPCConnection
-	source   string
-	status   int
+	url      string
+	// byCheck says a boot check or a re-verification met the refusal and its admission left the
+	// url out of rotation for it.
+	byCheck bool
+	conn    routersession.DirectRPCConnection
+	source  string
+	status  int
 	// method is the client request's method, as relay_end names it; empty for the router's own
 	// requests, whose event leaves it out.
 	method string
@@ -114,8 +132,15 @@ type refusalEpisode struct {
 // refusedURL is one url an episode holds.
 type refusedURL struct {
 	endpoint *routersession.Endpoint
-	// answered says a probe or a poll got a clean answer from the url since its last refusal.
+	// answered says a probe, a poll or a verification pass got an answer from the url, and no
+	// refusal, since its last refusal.
 	answered bool
+	// byCheck says a verification check left the url out of rotation for its refusal (the check's
+	// way in, check_refusals.go); it holds until a pass admits the url again and the pairing has it.
+	byCheck bool
+	// removedByCheck says a later check refused the url for another reason: R-I's "removed by a
+	// check".
+	removedByCheck bool
 }
 
 // refusalPath is one listener's refusal path: its chain and interface, its providers' episodes and
@@ -161,13 +186,19 @@ func newRefusalPath(spec, apiInterface string, metrics refusalMetrics, probe ref
 // for a refusal that is not the probe's own, probes the url if it is in rotation and no probe of it
 // is in flight.
 func (rp *refusalPath) observe(r refusal) {
-	if rp == nil || r.endpoint == nil {
+	if rp == nil {
+		return
+	}
+	if r.endpoint != nil {
+		r.url = r.endpoint.NetworkAddress
+	}
+	if r.url == "" {
 		return
 	}
 	if r.keyOwner == "" {
 		r.keyOwner = routersession.KeyOwnerUnknown
 	}
-	url := r.endpoint.NetworkAddress
+	url := r.url
 	statusText := strconv.Itoa(r.status)
 	if rp.metrics != nil {
 		rp.metrics.RecordProviderAccessRefused(rp.spec, rp.apiInterface, r.provider, url, r.source, statusText)
@@ -196,7 +227,22 @@ func (rp *refusalPath) observe(r refusal) {
 		held = &refusedURL{}
 		episode.urls[url] = held
 	}
-	held.endpoint, held.answered = r.endpoint, false
+	if r.byCheck {
+		// The check left the url out of rotation for this refusal. A url a check already held out
+		// for a refusal was asked again by its verification retry, which stands in for its probe: a
+		// refused one escalates as a refused probe does.
+		again := held.byCheck
+		held.byCheck, held.removedByCheck, held.answered = true, false, false
+		if again && !episode.escalated {
+			episode.escalated = true
+			rp.publishEpisode(r.provider, episode)
+		}
+		return
+	}
+	held.endpoint, held.answered, held.byCheck, held.removedByCheck = r.endpoint, false, false, false
+	if r.endpoint == nil {
+		return
+	}
 	if r.source == refusalSourceProbe || rp.probe == nil || r.conn == nil || !r.endpoint.IsEnabled() {
 		// The probe's own refusal is the probe's verdict, not a reason for another. A url already
 		// out of rotation is not probed: its polls are its way back (rulebook Part I R-I, "a refusal
@@ -274,6 +320,22 @@ func (rp *refusalPath) observePoll(url string, err error) {
 		rp.answered(url)
 		return
 	}
+	rp.observeURL(url, refusalSourcePoll, err)
+}
+
+// observeSubscription reads a subscription the node at url refused: a WebSocket upgrade, or a gRPC
+// stream, the node answered with a refusal of the router. It is handled for every provider that
+// lists the url, and the url in rotation is probed over its relay connection.
+func (rp *refusalPath) observeSubscription(url string, err error) {
+	rp.observeURL(url, refusalSourceSubscription, err)
+}
+
+// observeURL handles err, a request of source to url, as a refusal for every provider that lists the
+// url, when it is one.
+func (rp *refusalPath) observeURL(url, source string, err error) {
+	if rp == nil || err == nil {
+		return
+	}
 	statusCode, body, refused := refusalInError(err)
 	if !refused || rp.endpoints == nil {
 		return
@@ -284,7 +346,7 @@ func (rp *refusalPath) observePoll(url string, err error) {
 		}
 		rp.observe(refusal{
 			provider: ep.ProviderAddress, keyOwner: ep.KeyOwner, endpoint: ep.Endpoint, conn: ep.DirectConnection,
-			source: refusalSourcePoll, status: statusCode, body: body,
+			source: source, status: statusCode, body: body,
 		})
 	}
 }
@@ -316,11 +378,13 @@ func (rp *refusalPath) expire() {
 	}
 	// Read before mu: the listener's urls come from the session manager, under its own lock.
 	var configured map[*routersession.Endpoint]struct{}
+	paired := map[providerURL]*routersession.Endpoint{}
 	if rp.endpoints != nil {
 		configured = map[*routersession.Endpoint]struct{}{}
 		for _, ep := range rp.endpoints() {
 			if ep != nil && ep.Endpoint != nil {
 				configured[ep.Endpoint] = struct{}{}
+				paired[providerURL{ep.ProviderAddress, ep.Endpoint.NetworkAddress}] = ep.Endpoint
 			}
 		}
 	}
@@ -328,6 +392,13 @@ func (rp *refusalPath) expire() {
 	rp.mu.Lock()
 	defer rp.mu.Unlock()
 	for provider, episode := range rp.episodes {
+		for url, held := range episode.urls {
+			// A url a check held out for its refusal is back once a pass admitted it and the
+			// pairing has it: it is held by its endpoint from then on.
+			if endpoint := paired[providerURL{provider, url}]; held.byCheck && endpoint != nil {
+				held.endpoint, held.byCheck = endpoint, false
+			}
+		}
 		var reason string
 		switch {
 		case everyRefusedURL(episode, func(held *refusedURL) bool { return refusedURLGone(held, configured) }):
@@ -366,6 +437,13 @@ func everyRefusedURL(episode *refusalEpisode, holds func(*refusedURL) bool) bool
 // (configured is nil when the listener's urls cannot be read). A url out because its block stopped
 // moving is not: that is neither a fault ejection nor a check.
 func refusedURLGone(held *refusedURL, configured map[*routersession.Endpoint]struct{}) bool {
+	switch {
+	case held.byCheck:
+		// Out of rotation for the refusal itself, as an ejected url is.
+		return false
+	case held.removedByCheck, held.endpoint == nil:
+		return true
+	}
 	if configured != nil {
 		if _, ok := configured[held.endpoint]; !ok {
 			return true
@@ -388,8 +466,8 @@ func (rp *refusalPath) writeEvent(r refusal, statusText string) {
 	if r.ctx != nil {
 		guid = r.ctx
 	}
-	attrs := accessRefusedAttrs(guid, rp.spec, rp.apiInterface, r.provider, metrics.URLFingerprint(r.endpoint.NetworkAddress),
-		statusText, r.source, r.keyOwner, refusalReplyHead(r.body, r.endpoint.NetworkAddress))
+	attrs := accessRefusedAttrs(guid, rp.spec, rp.apiInterface, r.provider, metrics.URLFingerprint(r.url),
+		statusText, r.source, r.keyOwner, refusalReplyHead(r.body, r.url))
 	if r.source == refusalSourceClient {
 		utils.FormatEvent(utils.LOG_INFO, EventAccessRefused, accessRefusedMessage, nil, append(attrs, utils.LogAttr("method", r.method))...)
 		return
@@ -500,10 +578,28 @@ func refusalIn(result *common.RelayResult, err error, grpcProtocol bool) (status
 	return 0, nil, false
 }
 
-// refusalInError is refusalIn for an attempt that ended in err: an upstream's HTTP status error, or a
-// gRPC status.
+// refusalInError is refusalIn for an attempt that ended in err: an upstream's HTTP status error (the
+// direct senders', the chainlib proxies', or a refused WebSocket upgrade's), a verification's
+// refusal (chainlib.NodeRefusal), or a gRPC status.
 func refusalInError(err error) (statusCode int, body []byte, refused bool) {
 	if err == nil {
+		return 0, nil, false
+	}
+	if refusal := chainlib.RefusalOf(err); refusal != nil {
+		return refusal.Status, refusal.Body, true
+	}
+	if code, ok := rpcclient.HandshakeStatusCode(err); ok {
+		// The upgrade's body is not read: the event's reply_head stays empty.
+		if common.RESTStatusRefusesRouter(code) {
+			return code, nil, true
+		}
+		return 0, nil, false
+	}
+	var clientErr rpcclient.HTTPError
+	if errors.As(err, &clientErr) {
+		if common.RESTStatusRefusesRouter(clientErr.StatusCode) {
+			return clientErr.StatusCode, clientErr.Body, true
+		}
 		return 0, nil, false
 	}
 	var httpErr *routersession.HTTPStatusError
@@ -523,20 +619,14 @@ func refusalInError(err error) (statusCode int, body []byte, refused bool) {
 	return 0, nil, false
 }
 
-// grpcRefusal reads a gRPC status for a refusal: code 7 or 16, or a gateway's HTTP 401, 402 or 403 in
-// grpc-go's "unexpected HTTP status code received from server" message, read as the error record
-// reads it (common.ReadGRPCReply), whatever code grpc-go gave it.
+// grpcRefusal reads a gRPC status for a refusal (common.GRPCStatusRefusesRouter), with the status
+// message as the body.
 func grpcRefusal(code int, message string) (statusCode int, body []byte, refused bool) {
-	if code == int(codes.PermissionDenied) || code == int(codes.Unauthenticated) {
-		return code, []byte(message), true
-	}
-	if code == int(codes.OK) {
+	statusCode, refused = common.GRPCStatusRefusesRouter(code, message)
+	if !refused {
 		return 0, nil, false
 	}
-	if _, records := common.ReadGRPCReply(code, message, nil, false); len(records) > 0 && common.RESTStatusRefusesRouter(records[0].Status) {
-		return records[0].Status, []byte(message), true
-	}
-	return 0, nil, false
+	return statusCode, []byte(message), true
 }
 
 // refusalProbe is the server's probe: the latest-block read the url's tracker polls with, built for

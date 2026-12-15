@@ -818,6 +818,46 @@ func (a ProviderAdmission) URLRefusal(index int) error {
 	return a.refusedURLs[index]
 }
 
+// URLRouterRefusal is one node url a pass asked, with the node's refusal of the router that one of
+// its requests in the pass met (NodeRefusal), nil when none did.
+type URLRouterRefusal struct {
+	URL common.NodeUrl
+	// Refused says the url's admission refuses it, for this refusal or any other failure.
+	Refused bool
+	// Throttled says the pass met only rate limits on the url: it could not tell whether the url
+	// serves (URLThrottled).
+	Throttled bool
+	Refusal   *NodeRefusal
+}
+
+// RouterRefusals lists every node url this pass asked (URLAsked), in the order it verified them,
+// each with the first refusal of the router (HTTP 401, 402 or 403, gRPC 7 or 16) that its dial, its
+// head read or a check it ran met. A verdict a retry kept from an earlier pass is not read again.
+// The router's refusal path reads it: a refusal a boot check or a re-verification met is counted
+// and alerts as a client's does (rulebook Part I R-I, MAG-6269). Only a pass's admission lists any.
+func (a ProviderAdmission) RouterRefusals() []URLRouterRefusal {
+	var asked []URLRouterRefusal
+	for index, outcome := range a.pass {
+		if !a.URLAsked(index) {
+			continue
+		}
+		entry := URLRouterRefusal{URL: outcome.url, Refused: a.URLRefused(index), Throttled: a.URLThrottled(index), Refusal: RefusalOf(outcome.err)}
+		if entry.Refusal == nil {
+			entry.Refusal = RefusalOf(outcome.headErr)
+		}
+		for _, check := range outcome.checks {
+			if entry.Refusal != nil {
+				break
+			}
+			if !check.kept {
+				entry.Refusal = RefusalOf(check.err)
+			}
+		}
+		asked = append(asked, entry)
+	}
+	return asked
+}
+
 // URLThrottled reports whether the pass met only rate limits on the node url at this
 // position, so it could not tell whether the url serves.
 func (a ProviderAdmission) URLThrottled(index int) bool {
@@ -2011,7 +2051,11 @@ func getExtensionsForVerification(verification VerificationContainer, chainParse
 	return extensions
 }
 
-func (cf *ChainFetcher) verifyVia(ctx context.Context, router ChainRouter, chainParser ChainParser, verification VerificationContainer, latestBlock uint64) error {
+func (cf *ChainFetcher) verifyVia(ctx context.Context, router ChainRouter, chainParser ChainParser, verification VerificationContainer, latestBlock uint64) (err error) {
+	// A node that refused the router (C6) is marked so on the check's error, whatever the check
+	// made of the reply, for the refusal path (NodeRefusal, MAG-6269).
+	var refusal *NodeRefusal
+	defer func() { err = refusedBy(refusal, err) }()
 	parsing := &verification.ParseDirective
 
 	collectionType := verification.ConnectionType
@@ -2066,6 +2110,9 @@ func (cf *ChainFetcher) verifyVia(ctx context.Context, router ChainRouter, chain
 	extensions := getExtensionsForVerification(verification, chainParser)
 
 	reply, proxyUrl, chainId, err := router.SendNodeMsg(ctx, chainMessage, extensions)
+	if refusal = sendRefusal(err); err == nil {
+		refusal = replyRefusal(reply, chainMessage)
+	}
 	if err != nil {
 		return failedFor(requestFailure(err), utils.FormatWarning("[-] verify failed sending chainMessage", metrics.NodeError(err, cf.providerName(), proxyUrl.Url),
 			utils.LogAttr("chainID", cf.endpoint.ChainID),
@@ -2254,7 +2301,10 @@ func (cf *ChainFetcher) FetchLatestBlockNumForCollection(ctx context.Context, ad
 	return cf.fetchLatestBlockNumVia(ctx, cf.chainRouter, cf.chainParser, addons, internalPath, allowBaseFallback)
 }
 
-func (cf *ChainFetcher) fetchLatestBlockNumVia(ctx context.Context, router ChainRouter, chainParser ChainParser, addons []string, internalPath string, allowBaseFallback bool) (int64, error) {
+func (cf *ChainFetcher) fetchLatestBlockNumVia(ctx context.Context, router ChainRouter, chainParser ChainParser, addons []string, internalPath string, allowBaseFallback bool) (_ int64, err error) {
+	// A node that refused the router (C6) is marked so on the read's error (NodeRefusal, MAG-6269).
+	var refusal *NodeRefusal
+	defer func() { err = refusedBy(refusal, err) }()
 	parsing, apiCollection, ok := chainParser.GetParsingByTagForCollection(spectypes.FUNCTION_TAG_GET_BLOCKNUM, addons, internalPath, allowBaseFallback)
 	tagName := spectypes.FUNCTION_TAG_GET_BLOCKNUM.String()
 	if !ok {
@@ -2272,6 +2322,9 @@ func (cf *ChainFetcher) fetchLatestBlockNumVia(ctx context.Context, router Chain
 		return spectypes.NOT_APPLICABLE, utils.FormatError(tagName+" failed creating chainMessage", err, []utils.Attribute{{Key: "chainID", Value: cf.endpoint.ChainID}, {Key: "APIInterface", Value: cf.endpoint.ApiInterface}}...)
 	}
 	reply, proxyUrl, chainId, err := router.SendNodeMsg(ctx, chainMessage, nil)
+	if refusal = sendRefusal(err); err == nil {
+		refusal = replyRefusal(reply, chainMessage)
+	}
 	if err != nil {
 		return spectypes.NOT_APPLICABLE, utils.FormatDebugErr(tagName+" failed sending chainMessage", err, []utils.Attribute{{Key: "chainID", Value: cf.endpoint.ChainID}, {Key: "APIInterface", Value: cf.endpoint.ApiInterface}}...)
 	}

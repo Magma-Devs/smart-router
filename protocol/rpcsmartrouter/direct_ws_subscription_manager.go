@@ -248,6 +248,9 @@ type DirectWSSubscriptionManager struct {
 	// errorFrameReporter writes the relay_end of an error frame a node sends on an open
 	// subscription (SetErrorFrameReporter; PRD §5.7, MAG-5598). Nil until the server sets it.
 	errorFrameReporter atomic.Pointer[subscriptionErrorFrameReporter]
+	// refusalObserver gets every failed connect or subscribe attempt, with its url, for the
+	// listener's refusal path (subscriptionRefusalObserver, MAG-6269).
+	refusalObserver atomic.Pointer[subscriptionRefusalObserver]
 
 	// Pending subscriptions for deduplication
 	pendingSubscriptions map[string]*pendingSubscriptionsBroadcastManager
@@ -398,6 +401,15 @@ func (dwsm *DirectWSSubscriptionManager) SetErrorFrameReporter(reporter subscrip
 		return
 	}
 	dwsm.errorFrameReporter.Store(&reporter)
+}
+
+// SetRefusalObserver gives the manager what reads its failed attempts for a refusal of the router.
+func (dwsm *DirectWSSubscriptionManager) SetRefusalObserver(observer subscriptionRefusalObserver) {
+	if observer == nil {
+		dwsm.refusalObserver.Store(nil)
+		return
+	}
+	dwsm.refusalObserver.Store(&observer)
 }
 
 // countRefusedSubscribe counts a subscribe the node refused with a JSON-RPC error (PRD §5.7). A
@@ -593,6 +605,11 @@ func (dwsm *DirectWSSubscriptionManager) performCleanup() {
 func (dwsm *DirectWSSubscriptionManager) noteSubscribeFailure(url string, err error) {
 	if subscribeNeverSent(err) {
 		return
+	}
+	// An upgrade the node refused with HTTP 401, 402 or 403 is a refusal of the router, which the
+	// listener's refusal path counts and probes (rulebook Part I R-I; MAG-6269).
+	if observer := dwsm.refusalObserver.Load(); observer != nil {
+		(*observer)(url, err)
 	}
 	if errors.Is(err, common.StatusCodeError429) {
 		retryAfter, _ := common.RetryAfterFrom(err)

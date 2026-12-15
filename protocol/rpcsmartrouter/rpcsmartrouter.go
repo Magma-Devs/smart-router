@@ -218,6 +218,10 @@ type RPCSmartRouter struct {
 	// guarded by rpsr.mu. The periodic full pass and failing-check retries share it;
 	// epoch rotation does no provider verification.
 	reverifyInputs map[string]*chainReverifyInputs // key: chainID-apiInterface
+	// checkRefusalSinks is each listener's way from its verification passes to its refusal path
+	// (check_refusals.go, MAG-6269): key chainID-apiInterface, value *checkRefusalSink. A sync.Map,
+	// so a pass that runs under mu or outside it reads it alike.
+	checkRefusalSinks sync.Map
 
 	// usageSink is the OTel usage emitter (or NoopUsageSink when telemetry is
 	// off). It must outlive Start() — Start returns once endpoints are wired,
@@ -3169,8 +3173,11 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 	// either tier boots but reports unhealthy on its health endpoint (see the
 	// relaysMonitor seeding below), so it is pulled from rotation rather than
 	// silently accepting traffic it cannot serve.
-	// The boot checks' errors are the router's own, counted with source="boot" (MAG-5598).
-	bootCtx := common.WithErrorSource(ctx, common.ErrorSourceBoot)
+	// The boot checks' errors are the router's own, counted with source="boot" (MAG-5598). The
+	// refusals they meet reach the listener's refusal path once it exists (MAG-6269).
+	checkRefusals := newCheckRefusalSink()
+	rpsr.checkRefusalSinks.Store(sessionManagerKey, checkRefusals)
+	bootCtx := withCheckRefusalSink(common.WithErrorSource(ctx, common.ErrorSourceBoot), checkRefusals)
 	// verification_end reports the run (docs/VERIFICATION-END-EVENT.md).
 	failedStaticSet, failedStaticEndpoints, failedBackupSet, failedBackupEndpoints := verifyProvidersAtStartup(
 		bootCtx, relevantStaticProviderList, relevantBackupProviderList, rpcEndpoint, chainParser, recordAdmission)
@@ -3344,7 +3351,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 		relaysMonitorAggregator.RegisterRelaysMonitor(rpcEndpoint.String(), relaysMonitor)
 	}
 
-	rpcSmartRouterServer := &RPCSmartRouterServer{relayErrors: rpsr.relayErrors}
+	rpcSmartRouterServer := &RPCSmartRouterServer{relayErrors: rpsr.relayErrors, checkRefusals: checkRefusals}
 
 	// Create WebSocket subscription manager. Interface-typed so a chain with no
 	// WebSocket endpoint gets the NoOp implementation instead of a real one.
