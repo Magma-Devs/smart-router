@@ -8989,7 +8989,7 @@ func isRateLimitedRelayOutcome(err error, relayResult *common.RelayResult) bool 
 	if relayResult != nil && relayResult.IsRateLimited {
 		return true
 	}
-	return err != nil && (errors.Is(err, common.StatusCodeError429) || common.DetectConnectionError(err).IsRateLimited())
+	return common.RefusedForRate(err)
 }
 
 // isDataScopeRelayOutcome reports an answer that the endpoint does not hold the requested data
