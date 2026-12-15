@@ -420,6 +420,47 @@ func (s *directActiveSubscription) addStreamSubscribeLocked(clientKey string, su
 	s.clientStreamSubscribes[clientKey] = append(s.clientStreamSubscribes[clientKey], *sub)
 }
 
+// placesOfLocked is how many places of holder's under the per-client cap on XRP Ledger
+// subscriptions (reserveSubscriptionPlace) this subscription takes: none when no client of holder's
+// is attached to it, one on any subscription but a stream subscription, and on a stream
+// subscription one for each distinct subscribe holder's clients hold there, as each took a
+// connection, and a place, of its own before subscriptions to streams were shared. A subscribe its
+// clients sent with the same params is one. Caller holds dwsm.lock.
+func (s *directActiveSubscription) placesOfLocked(holder string) int {
+	if s.holders[holder] <= 0 {
+		return 0
+	}
+	if s.streams == nil {
+		return 1
+	}
+	held := make(map[string]struct{})
+	for clientKey, subs := range s.clientStreamSubscribes {
+		if s.clientHolders[clientKey] != holder {
+			continue
+		}
+		for _, sub := range subs {
+			held[string(sub.params)] = struct{}{}
+		}
+	}
+	return max(1, len(held))
+}
+
+// holdsStreamSubscribeLocked reports whether a client of holder's holds a subscribe with params on
+// this stream subscription. Caller holds dwsm.lock.
+func (s *directActiveSubscription) holdsStreamSubscribeLocked(holder string, params []byte) bool {
+	for clientKey, subs := range s.clientStreamSubscribes {
+		if s.clientHolders[clientKey] != holder {
+			continue
+		}
+		for _, sub := range subs {
+			if string(sub.params) == string(params) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // removeStreamSubscribeLocked drops the client subscription with params from what clientKey holds
 // on activeSub, a stream subscription, and returns how many it still holds there. Caller holds
 // dwsm.lock.

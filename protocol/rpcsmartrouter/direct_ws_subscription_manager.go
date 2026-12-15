@@ -1060,8 +1060,9 @@ func subscriptionHolder(ctx context.Context, consumerIp string) string {
 // pool may open (UpstreamPoolMaxConnections). Each XRPL subscription takes a connection of its
 // own, and a client's subscriptions can all be on one url, where its affinity keeps them; at half,
 // a client holds no more of a url's connections than it leaves to every other client. At least
-// one, so a pool of one still serves a subscription. A stream subscription several clients share
-// counts once for each client on it, as one place.
+// one, so a pool of one still serves a subscription. On a stream subscription several clients
+// share, each subscribe a client holds there is one place, as it was when it took a connection of
+// its own (placesOfLocked).
 func (dwsm *DirectWSSubscriptionManager) subscriptionsPerHolder() int {
 	return max(1, dwsm.config.UpstreamPoolMaxConnections/2)
 }
@@ -1073,20 +1074,21 @@ var errTooManyXRPLSubscriptions = errors.New("subscription limit exceeded: the c
 // reserveSubscriptionPlace holds a place under the per-client cap on XRP Ledger subscriptions for a
 // subscribe of holder's to hashedParams, from here until the subscribe has attached its client or
 // failed; release gives it back. A place is a subscription the holder has a client attached to, on
-// any of its connections, or one it is opening or joining. A subscription the holder has a client
-// on already takes none. Refused when every place of the holder's is taken, before anything is
-// dialed or sent.
-func (dwsm *DirectWSSubscriptionManager) reserveSubscriptionPlace(holder, hashedParams string) (release func(), err error) {
+// any of its connections, or one it is opening or joining; on a stream subscription, each distinct
+// subscribe the holder's clients hold there (placesOfLocked). A subscription the holder has a client
+// on already takes none, unless it is a stream subscription and streamSubscribe, this subscribe on
+// it, is not one the holder holds there yet. Refused when every place of the holder's is taken,
+// before anything is dialed or sent.
+func (dwsm *DirectWSSubscriptionManager) reserveSubscriptionPlace(holder, hashedParams string, streamSubscribe *xrplStreamSubscribe) (release func(), err error) {
 	dwsm.lock.Lock()
 	defer dwsm.lock.Unlock()
-	if activeSub := dwsm.activeSubscriptions[hashedParams]; activeSub != nil && activeSub.holders[holder] > 0 {
+	if activeSub := dwsm.activeSubscriptions[hashedParams]; activeSub != nil && activeSub.holders[holder] > 0 &&
+		(activeSub.streams == nil || streamSubscribe == nil || activeSub.holdsStreamSubscribeLocked(holder, streamSubscribe.params)) {
 		return func() {}, nil
 	}
 	held := dwsm.opening[holder]
 	for _, activeSub := range dwsm.activeSubscriptions {
-		if activeSub.holders[holder] > 0 {
-			held++
-		}
+		held += activeSub.placesOfLocked(holder)
 	}
 	if limit := dwsm.subscriptionsPerHolder(); held >= limit {
 		return nil, fmt.Errorf("%w (%d)", errTooManyXRPLSubscriptions, limit)
@@ -1275,7 +1277,7 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 			ctx = withXRPLStreamSubscribe(ctx, &xrplStreamSubscribe{params: normalized, streams: streams})
 			hashedParams, subscriptionParams = versionKey, versionParams
 		}
-		release, err := dwsm.reserveSubscriptionPlace(holder, hashedParams)
+		release, err := dwsm.reserveSubscriptionPlace(holder, hashedParams, xrplStreamSubscribeFrom(ctx))
 		if err != nil {
 			utils.FormatWarning("DirectWS: client holds as many XRP Ledger subscriptions as one client may", nil,
 				utils.LogAttr("clientKey", clientKey),

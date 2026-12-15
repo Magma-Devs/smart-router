@@ -543,6 +543,49 @@ func TestXRPLStreamSharing_AClientsTwoSubscribesOnOneSubscriptionEndOneAtATime(t
 	require.Empty(t, node.unsubscribeRequests())
 }
 
+// Each subscribe a client holds on a stream subscription takes a place under the per-client cap, as
+// it did when it took a connection of its own: a subscribe past the client's share is refused,
+// however its streams are written, on any of the client's connections. One the client holds already,
+// sent again with the same params, takes no other place. Each subscribe the client holds is handed a
+// frame of its stream once, as before.
+func TestXRPLStreamSharing_EachSubscribeAClientHoldsTakesAPlace(t *testing.T) {
+	withFreshRelayHoldoff(t)
+	node := newStreamsRippled(t)
+	manager := streamingManager(t, nil, node.URL()) // ten connections a url, so five places a client
+
+	_, pushes := subscribeStreams(t, manager, "10.0.0.1", streamsParams("ledger"))
+	log := collectStreams(t, pushes)
+	for i, streams := range [][]string{
+		{"ledger", "ledger"},
+		{"ledger", "ledger", "ledger"},
+		{"ledger", "ledger", "ledger", "ledger"},
+		{"ledger", "ledger", "ledger", "ledger", "ledger"},
+	} {
+		_, more, err := subscribeXRPLFrom(t, manager, "10.0.0.1", "ws-10.0.0.1", fmt.Sprint(10+i), streamsParams(streams...))
+		require.NoError(t, err, "subscribe %d of the client's five", i+2)
+		require.Nil(t, more, "its frames come on the client's one stream")
+	}
+
+	_, _, err := subscribeXRPLFrom(t, manager, "10.0.0.1", "ws-10.0.0.1", `20`, streamsParams("ledger", "ledger", "ledger", "ledger", "ledger", "ledger"))
+	require.ErrorIs(t, err, errTooManyXRPLSubscriptions, "a sixth subscribe")
+	_, _, err = subscribeXRPLFrom(t, manager, "10.0.0.1", "ws-other", `21`, streamsParams("ledger", "server"))
+	require.ErrorIs(t, err, errTooManyXRPLSubscriptions, "a sixth subscribe, on another of the client's connections")
+
+	_, _, err = subscribeXRPLFrom(t, manager, "10.0.0.1", "ws-10.0.0.1", `22`, streamsParams("ledger", "ledger"))
+	require.NoError(t, err, "a subscribe the client holds, sent again")
+	_, again, err := subscribeXRPLFrom(t, manager, "10.0.0.1", "ws-again", `23`, streamsParams("ledger"))
+	require.NoError(t, err, "a subscribe the client holds, sent on another of its connections")
+	drainPushes(again)
+
+	_, otherPushes := subscribeStreams(t, manager, "10.0.0.2", streamsParams("ledger"))
+	otherLog := collectStreams(t, otherPushes)
+	require.Equal(t, 1, node.socketCount())
+
+	seq := settledTick(t, log, otherLog)
+	require.Equal(t, map[string]int{"ledgerClosed": 5}, log.kindsAt(seq), "a frame for each of the five subscribes the client holds")
+	require.Equal(t, map[string]int{"ledgerClosed": 1}, otherLog.kindsAt(seq))
+}
+
 // A stream subscription follows the proposed transaction stream rather than both: a connection that
 // followed both would get each validated transaction twice with nothing to tell the copies apart. The
 // proposed stream carries every validated transaction too, so a client that asked for transactions
