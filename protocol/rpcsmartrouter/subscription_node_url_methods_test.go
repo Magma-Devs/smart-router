@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -210,4 +212,103 @@ func TestGRPCSubscribe_ANodeURLsMethodsListRestrictsStreams(t *testing.T) {
 		5*time.Second, 10*time.Millisecond, "the url that names the streaming api opens every stream")
 	require.Zero(t, restricted.totalOpened(), "a url restricted to another api never opens the stream")
 	require.Zero(t, open.totalOpened(), "the provider's url with no list gives the api up to the url that names it")
+}
+
+// --- Displaced subscriptions (MAG-5405) --------------------------------------------------------
+
+// newMethodsListWSNode is a WebSocket node that takes every subscription, with an upstream id of
+// its own (digit, repeated).
+func newMethodsListWSNode(t *testing.T, digit string) *mockSubscriptionServer {
+	t.Helper()
+	srv := newMockSubscriptionServer()
+	srv.messageInterval = 20 * time.Millisecond
+	srv.subscriptionID = "0x" + strings.Repeat(digit, 32)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// newMethodsListWSHarness is the displacement harness over primary and backup nodes, each url with
+// the methods list methods gives it, every url in rotation at first.
+func newMethodsListWSHarness(t *testing.T, primary, backup []*mockSubscriptionServer, methods map[*mockSubscriptionServer][]string) *displacementHarness {
+	t.Helper()
+	urls := func(nodes []*mockSubscriptionServer) []*common.NodeUrl {
+		out := make([]*common.NodeUrl, 0, len(nodes))
+		for _, node := range nodes {
+			out = append(out, &common.NodeUrl{Url: node.URL(), Methods: methods[node]})
+		}
+		return out
+	}
+	manager := NewDirectWSSubscriptionManager(getTestMetricsManager(), "jsonrpc", "ETH", "jsonrpc", urls(primary), urls(backup), nil, nil)
+	t.Cleanup(manager.Close)
+	h := &displacementHarness{releaseHarness: &releaseHarness{t: t, srv: primary[0], manager: manager}, first: primary[0]}
+	h.ranks.Store(&map[string]int{})
+	manager.SetURLLendRank(func(url string) int { return (*h.ranks.Load())[url] })
+	return h
+}
+
+// A displaced subscription's replacement is placed by the selection a client's own subscribe uses,
+// so it reads the methods list too. The url restricted to eth_call is in rotation and comes before
+// the url with no list, and the replacement passes it.
+func TestWSJoin_AReplacementNeverOpensOnAUrlWhoseMethodsListLeavesTheSubscribeOut(t *testing.T) {
+	first, restricted, open := newMethodsListWSNode(t, "a"), newMethodsListWSNode(t, "b"), newMethodsListWSNode(t, "c")
+	h := newMethodsListWSHarness(t, []*mockSubscriptionServer{first, restricted, open}, nil,
+		map[*mockSubscriptionServer][]string{restricted: {"eth_call"}})
+
+	client := h.subscribe("ws-first")
+	t.Cleanup(client.disconnect)
+	require.Equal(t, first.URL(), h.urlOfSubscriptionFor(client.clientKey))
+
+	h.takeOutOfRotation(first)
+	joiner := h.subscribe("ws-joiner")
+	t.Cleanup(joiner.disconnect)
+	require.Equal(t, first.URL(), h.urlOfSubscriptionFor(joiner.clientKey), "the arriving client joins the live subscription at once")
+
+	h.awaitReplacementOn(open)
+	require.Zero(t, subscribeCalls(restricted), "the url restricted to eth_call never takes eth_subscribe, a replacement's included")
+	require.Equal(t, 1, subscribeCalls(open), "the replacement opens on the url with no list")
+}
+
+// newMethodsListGRPCManager is a gRPC manager over primary and backup, with the streaming method's
+// descriptor in each endpoint's cache, so no subscribe asks reflection.
+func newMethodsListGRPCManager(t *testing.T, primary, backup []*common.NodeUrl) (*DirectGRPCSubscriptionManager, *atomic.Pointer[map[string]int]) {
+	t.Helper()
+	config := DefaultGRPCStreamingConfig()
+	config.ConnectionTimeout = grpcFailoverDialTimeout
+	manager := NewDirectGRPCSubscriptionManager(nil, "SUI", spectypes.APIInterfaceGrpc, primary, backup, nil, config)
+	t.Cleanup(manager.Stop)
+	for _, endpoint := range slices.Concat(primary, backup) {
+		pool, err := manager.getOrCreatePool(endpoint)
+		require.NoError(t, err)
+		pool.descriptors.cache.Store("grpc.reflection.v1.ServerReflection.ServerReflectionInfo", streamingMethodDescriptor(t))
+	}
+	ranks := &atomic.Pointer[map[string]int]{}
+	ranks.Store(&map[string]int{})
+	manager.SetURLLendRank(func(url string) int { return (*ranks.Load())[url] })
+	return manager, ranks
+}
+
+func methodsListGRPCURL(upstream *restoreUpstream, methods ...string) *common.NodeUrl {
+	return &common.NodeUrl{Url: "grpc://" + upstream.addr, GrpcConfig: common.GrpcConfig{AllowInsecure: true}, Methods: methods}
+}
+
+// The gRPC manager's replacement reads the methods list as the WebSocket manager's does.
+func TestGRPCJoin_AReplacementNeverOpensOnAUrlWhoseMethodsListLeavesTheStreamOut(t *testing.T) {
+	first, restricted, open := startRestoreUpstream(t), startRestoreUpstream(t), startRestoreUpstream(t)
+	tier := []*common.NodeUrl{
+		methodsListGRPCURL(first),
+		methodsListGRPCURL(restricted, "cosmos.bank.v1beta1.Query/AllBalances"),
+		methodsListGRPCURL(open),
+	}
+	manager, ranks := newMethodsListGRPCManager(t, tier, nil)
+
+	subscribeHostFrom(t, manager, "feed", "stream-1")
+	require.Eventually(t, func() bool { return first.totalOpened() == 1 }, 5*time.Second, 10*time.Millisecond)
+
+	ranks.Store(&map[string]int{tier[0].Url: 2})
+	subscribeHostFrom(t, manager, "feed", "stream-2")
+	require.Equal(t, tier[0].Url, grpcEndpointOfClient(manager, manager.ClientKey("dapp", "1.1.1.1", "stream-2")),
+		"the arriving client joins the live stream at once")
+
+	awaitGRPCReplacementOn(t, manager, tier[2].Url)
+	require.Zero(t, restricted.totalOpened(), "the restricted url never opens the stream, a replacement's included")
 }
