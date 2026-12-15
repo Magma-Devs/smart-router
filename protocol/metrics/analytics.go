@@ -102,11 +102,11 @@ type RelayMetrics struct {
 	// MethodWithheld marks an unlisted api the request named by URL: its method label is
 	// DefaultMethodRedacted.
 	MethodWithheld bool
-	// RefusedMethod is, for a request a listener refused before the relay parsed it (ApiMethod
-	// empty), the method it named when the chain spec lists it: a gRPC call the listener's gate
-	// refused. It is the request's method label on smartrouter_requests_outcome_total in place of
-	// UnparsedRequestMethod. ApiMethod stays empty, so the customer families count the request no
-	// more than before.
+	// RefusedMethod is, for a request the router refused before it relayed it (ApiMethod empty), the
+	// method it named when the chain spec lists it: a gRPC call the listener's gate refused, or a
+	// batch refused over HTTP because it holds a subscription method. It is the request's method label
+	// on smartrouter_requests_outcome_total in place of UnparsedRequestMethod. ApiMethod stays empty,
+	// so the customer families count the request no more than before.
 	RefusedMethod       string
 	ComputeUnits        uint64
 	Origin              string

@@ -526,7 +526,7 @@ those are retired, kept or dual-written is a release step.
 | `provider_fault` | A provider fault (C5): a 5xx, a node that is syncing or broken. | failure |
 | `access_refused` | A provider refusing the router's key or plan (C6: 401, 402, 403). | failure |
 | `unknown` | An error no row recognises (Part I R-G): inside a 2xx reply, or a 1xx or 3xx. Under a 4xx it is `cannot_serve`. | failure |
-| `router:REQUEST_REFUSED`, `router:CLIENT_RATE_LIMITED` | The router refused the client's own request (a body that is not JSON, a batch over the limit, a `router-select-provider` name the router does not have, headers it cannot use, a WebSocket frame that does not parse, a gRPC call the listener's gate refuses (a method the spec switches off, a stream it does not serve)). | outside |
+| `router:REQUEST_REFUSED`, `router:CLIENT_RATE_LIMITED` | The router refused the client's own request (a body that is not JSON, a batch over the limit, a `router-select-provider` name the router does not have, headers it cannot use, a WebSocket frame that does not parse, a gRPC call the listener's gate refuses (a method the spec switches off, a stream it does not serve), a batch sent over HTTP that holds a subscription method beside other requests). | outside |
 | `router:NO_PROVIDERS`, `router:NO_PROVIDER_ANSWER`, `router:OUTCOME_UNKNOWN`, `router:ROUTER_FAULT`, `router:PROVIDER_UNAVAILABLE` | The router's own reply. | failure |
 
 One reply is counted by the nodes' verdict rather than by the router code the
@@ -574,13 +574,14 @@ a gRPC subscription the gate refuses because the listener serves none. A
 subscribe or unsubscribe is one whose spec entry carries a `SUBSCRIBE`,
 `UNSUBSCRIBE` or `UNSUBSCRIBE_ALL` directive, on every interface and however it
 came: a JSON-RPC `eth_subscribe` or a Tendermint `subscribe` sent over HTTP is
-relayed to a node like any request today, and is not counted either. A batch
-has no directive of its own, so a batch is one when every element is; a batch
-that mixes a subscribe with any other request is counted as any batch, by its
-reply. A subscribe sent over HTTP is on no outcome family: not this one, and
-not `smartrouter_ws_subscription*`, which counts the WebSocket's only.
-`smartrouter_customer_requests_total` counts it as a request, as it counts
-every request the router parsed.
+refused before any node is asked (400 `REQUEST_REFUSED`), and is not counted
+either. A batch has no directive of its own, so a batch is one when every
+element is; a batch that mixes a subscribe with any other request is refused
+whole over HTTP, and is counted as any batch, by its reply:
+`router:REQUEST_REFUSED`, under the batch's method. A subscribe sent over HTTP
+is on no outcome family: not this one, not `smartrouter_ws_subscription*`,
+which counts the WebSocket's only, and not `smartrouter_customer_requests_total`,
+which counts no request the router refuses before it relays it.
 Nor is a REST request the web framework refuses
 before the router reads it: a body or a header block over the limit, a request
 it cannot read, and a method it does not know (each a 400 or 405

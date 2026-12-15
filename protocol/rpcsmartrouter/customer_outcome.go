@@ -134,8 +134,8 @@ func customerOutcomeOf(in relayEndInput, end *relayEnd, returned *relayEndAttemp
 	if subscriptionRequest(in.protocolMessage) {
 		// Part I R-D: subscribe and unsubscribe requests are not counted here, on any interface and
 		// whichever way they came, until a subscription chapter defines their outcomes. One opened
-		// over a WebSocket is counted on smartrouter_ws_subscription*. One sent over HTTP reaches this
-		// relay like any request, and is on no outcome family.
+		// over a WebSocket is counted on smartrouter_ws_subscription*. One sent over HTTP is refused
+		// before any provider is asked (subscriptionOverHTTPRefusal), and is on no outcome family.
 		return customerOutcome{}
 	}
 	if in.parseRefused {
@@ -382,6 +382,7 @@ func refusedForTheRequest(err error) bool {
 		errors.Is(err, chainlib.ErrBatchRequestSizeExceeded),
 		errors.Is(err, rpcInterfaceMessages.ErrJsonrpcBatchRefused),
 		errors.Is(err, errBatchHoldsAWriteAndAnAddOnRequest),
+		errors.Is(err, chainlib.ErrSubscriptionOverHTTP),
 		rpcInterfaceMessages.GraphQLRefusalFrom(err) != nil:
 		return true
 	}

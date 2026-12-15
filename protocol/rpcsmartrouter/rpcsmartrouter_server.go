@@ -1604,7 +1604,15 @@ func (rpcss *RPCSmartRouterServer) SendRelay(
 	// frame and serves a subscription itself.
 	if err := subscriptionOverHTTPRefusal(apiInterface, protocolMessage); err != nil {
 		tracing.RecordError(span, err)
-		rpcss.writeRelayEnd(ctx, relayEndInput{protocolMessage: protocolMessage, err: err, cause: err, start: start, dappID: dappID})
+		// A subscription method alone, or a batch of nothing else, is not counted (Part I R-D). A batch
+		// that mixes one with other requests is counted as any batch, by the reply the client gets: the
+		// router's refusal, router:REQUEST_REFUSED, under the batch's method, which the parser read.
+		// ApiMethod stays empty, so the customer families count the request no more than before
+		// (MAG-5250).
+		rpcss.writeRelayEnd(ctx, relayEndInput{protocolMessage: protocolMessage, err: err, cause: err, start: start, dappID: dappID}).stamp(analytics)
+		if analytics != nil {
+			analytics.RefusedMethod = protocolMessage.GetApi().GetName()
+		}
 		return nil, err
 	}
 

@@ -2372,9 +2372,9 @@ func (m *SmartRouterMetricsManager) SetRelayMetrics(relayMetric *RelayMetrics, e
 // not-found reply and whether the client hung up first. customer is the request's label, already
 // normalised (SetRelayMetrics). method is normalised as on smartrouter_customer_requests_total,
 // except an unlisted api named by URL, which is DefaultMethodRedacted, and a request refused before
-// its method could be read, which is UnparsedRequestMethod, or its RefusedMethod when the listener
-// that refused it read a method the chain spec lists. A request with no outcome, or one outside R-D's
-// closed list, is not counted.
+// its method could be read, which is UnparsedRequestMethod, or its RefusedMethod when the router
+// refused it after reading a method the chain spec lists. A request with no outcome, or one outside
+// R-D's closed list, is not counted.
 func (m *SmartRouterMetricsManager) countRequestOutcome(relayMetric *RelayMetrics, customer string) {
 	outcome := relayMetric.Outcome
 	if !requestOutcomes[outcome] {
