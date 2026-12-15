@@ -50,6 +50,12 @@ another registry, and tests use `NewRegistry` or the jitter-free `NewRegistryWit
   reset connection) clears nothing either.
 - **Internal only.** The registry and the Retry-After values drive internal retry and
   scheduling decisions. Nothing here is surfaced to the customer.
+- **HTTP error bodies are released.** The RPC client's HTTP path closes a response
+  body before returning a status error, including 429, while retaining its
+  Retry-After. Otherwise the abandoned body can occupy a transport connection slot
+  and block a later request. Accepted bodies remain open for the caller to decode
+  and close. No extra draining is performed on the early status-error path, so
+  releasing a 429 does not wait for its body.
 - **A batch of reads refused for rate may be sent again; a write never is.** When every
   failure so far was a rate limit, the retry policy sends a batch of reads again even with
   batch retries off: the upstream refused before executing anything. The normal retry limits
