@@ -14,8 +14,8 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/endpointstate"
-	"github.com/magma-Devs/smart-router/protocol/lavasession"
 	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/rand"
 	"github.com/stretchr/testify/require"
@@ -31,22 +31,28 @@ type stickyClaimsTestRegistry struct {
 	flushes int
 }
 
-func (s *stickyClaimsTestRegistry) Fetch(_ context.Context, chainID, apiInterface, service, stickyID string) (string, uint64, bool, error) {
+// stickyClaimsTestHold is how long this registry says it still holds a claim it returns.
+const stickyClaimsTestHold = 30 * time.Minute
+
+func (s *stickyClaimsTestRegistry) Fetch(_ context.Context, chainID, apiInterface, service, stickyID string) (string, uint64, time.Duration, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	provider, ok := s.claims[chainID+apiInterface+service+stickyID]
-	return provider, 1, ok, nil
+	if !ok {
+		return "", 0, 0, false, nil
+	}
+	return provider, 1, stickyClaimsTestHold, true, nil
 }
 
-func (s *stickyClaimsTestRegistry) PublishIfAbsent(_ context.Context, chainID, apiInterface, service, stickyID, provider string, epoch uint64, _ time.Duration) (string, uint64, error) {
+func (s *stickyClaimsTestRegistry) PublishIfAbsent(_ context.Context, chainID, apiInterface, service, stickyID, provider string, epoch uint64, _ time.Duration) (string, uint64, time.Duration, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	key := chainID + apiInterface + service + stickyID
 	if existing, ok := s.claims[key]; ok {
-		return existing, epoch, nil
+		return existing, epoch, stickyClaimsTestHold, false, nil
 	}
 	s.claims[key] = provider
-	return provider, epoch, nil
+	return provider, epoch, stickyClaimsTestHold, true, nil
 }
 
 func (s *stickyClaimsTestRegistry) CacheActive() bool { return s.active }
@@ -61,25 +67,25 @@ func (s *stickyClaimsTestRegistry) Flush(_ context.Context) error {
 
 // stickyClaimsTestCSM builds a session manager the way the router does for a direct-RPC upstream,
 // with the registry wired when one is given.
-func stickyClaimsTestCSM(t *testing.T, chainID string, registry lavasession.SharedStickyStore) *lavasession.ConsumerSessionManager {
+func stickyClaimsTestCSM(t *testing.T, chainID string, registry routersession.SharedStickyStore) *routersession.ConsumerSessionManager {
 	t.Helper()
 	rand.InitRandomSeed()
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
 	t.Cleanup(upstream.Close)
-	conn, err := lavasession.NewDirectRPCConnection(context.Background(), common.NodeUrl{Url: upstream.URL}, 1, spectypes.APIInterfaceJsonRPC)
+	conn, err := routersession.NewDirectRPCConnection(context.Background(), common.NodeUrl{Url: upstream.URL}, 1, spectypes.APIInterfaceJsonRPC)
 	require.NoError(t, err)
 
-	endpoint := &lavasession.RPCEndpoint{ChainID: chainID, ApiInterface: spectypes.APIInterfaceJsonRPC, NetworkAddress: "127.0.0.1:0"}
+	endpoint := &routersession.RPCEndpoint{ChainID: chainID, ApiInterface: spectypes.APIInterfaceJsonRPC, NetworkAddress: "127.0.0.1:0"}
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, 1, nil, chainID)
-	csm := lavasession.NewConsumerSessionManager(endpoint, optimizer, nil, "test-router", lavasession.NewActiveSubscriptionProvidersStorage())
+	csm := routersession.NewConsumerSessionManager(endpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 	if registry != nil {
 		csm.SetSharedStickyStore(registry, 15*time.Minute)
 	}
-	provider := lavasession.NewConsumerSessionWithProvider("upstream-1",
-		[]*lavasession.Endpoint{{NetworkAddress: upstream.URL, Enabled: true, DirectConnections: []lavasession.DirectRPCConnection{conn}}},
+	provider := routersession.NewConsumerSessionWithProvider("upstream-1",
+		[]*routersession.Endpoint{{NetworkAddress: upstream.URL, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{conn}}},
 		999999999, 1, StaticProviderDummyStake)
 	provider.StaticProvider = true
-	require.NoError(t, csm.UpdateAllProviders(1, map[uint64]*lavasession.ConsumerSessionsWithProvider{0: provider}, nil))
+	require.NoError(t, csm.UpdateAllProviders(1, map[uint64]*routersession.ConsumerSessionsWithProvider{0: provider}, nil))
 	return csm
 }
 
@@ -89,9 +95,9 @@ func stickyClaimsMux(router *RPCSmartRouter, cache cacheFlusher) http.Handler {
 }
 
 // stickyRequest sends one request carrying a sticky id through csm and completes it.
-func stickyRequest(t *testing.T, csm *lavasession.ConsumerSessionManager, stickyID string) {
+func stickyRequest(t *testing.T, csm *routersession.ConsumerSessionManager, stickyID string) {
 	t.Helper()
-	sessions, err := csm.GetSessions(context.Background(), 1, 10, lavasession.NewUsedProviders(nil), spectypes.LATEST_BLOCK, "", nil, common.NO_STATE, 0, stickyID, "")
+	sessions, err := csm.GetSessions(context.Background(), 1, 10, routersession.NewUsedProviders(nil), spectypes.LATEST_BLOCK, "", nil, common.NO_STATE, 0, stickyID, "")
 	require.NoError(t, err)
 	for _, session := range sessions {
 		require.NoError(t, csm.OnSessionDone(session.Session, spectypes.LATEST_BLOCK, 10, time.Millisecond, time.Millisecond, 1, 1, 1, false, nil))
@@ -130,7 +136,7 @@ func readStickyClaims(t *testing.T, mux http.Handler) (map[string]stickyClaimsRo
 // reason) telling a router with the fleet registry from one without, and all seven outcome counts. The
 // ETH1 endpoint shares its registry with a peer pod that claims a session first, so its row carries the
 // adopted count a session crossing pods produces. The SOLANA endpoint serves sticky requests pod-locally
-// because nothing asked for a registry; the LAVA endpoint asked and got none, which is what a cache
+// because nothing asked for a registry; the COSMOSHUB endpoint asked and got none, which is what a cache
 // backend that cannot hold claims leaves behind.
 func TestDebugStickyClaims_ReportsEachEndpointsOutcomes(t *testing.T) {
 	registry := &stickyClaimsTestRegistry{claims: map[string]string{}}
@@ -143,12 +149,12 @@ func TestDebugStickyClaims_ReportsEachEndpointsOutcomes(t *testing.T) {
 	podLocal := stickyClaimsTestCSM(t, "SOLANA", nil)
 	stickyRequest(t, podLocal, "session-1")
 	stickyRequest(t, podLocal, "session-1")
-	refused := stickyClaimsTestCSM(t, "LAVA", nil)
+	refused := stickyClaimsTestCSM(t, "COSMOSHUB", nil)
 	refused.SetSharedStickyStore(nil, 15*time.Minute) // --shared-state on, backend cannot hold claims
 	stickyRequest(t, refused, "session-1")
 
 	router := createTestRPCSmartRouter()
-	for _, csm := range []*lavasession.ConsumerSessionManager{shared, podLocal, refused} {
+	for _, csm := range []*routersession.ConsumerSessionManager{shared, podLocal, refused} {
 		endpoint := csm.RPCEndpoint()
 		router.sessionManagers[endpoint.Key()] = csm
 	}
@@ -186,11 +192,11 @@ func TestDebugStickyClaims_ReportsEachEndpointsOutcomes(t *testing.T) {
 		require.Zero(t, count, "%s: pod-local stickiness resolves no claim", outcome)
 	}
 
-	lava := rows["LAVA"]
-	require.False(t, lava.SharedSticky)
-	require.Equal(t, "--shared-state set, but the cache backend cannot hold claims", lava.SharedStickyReason,
+	hub := rows["COSMOSHUB"]
+	require.False(t, hub.SharedSticky)
+	require.Equal(t, "--shared-state set, but the cache backend cannot hold claims", hub.SharedStickyReason,
 		"asked for a registry and got none, which reads as pod-local everywhere else")
-	for outcome, count := range lava.Outcomes {
+	for outcome, count := range hub.Outcomes {
 		require.Zero(t, count, "%s: no registry, no claim resolved", outcome)
 	}
 

@@ -8,9 +8,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jhump/protoreflect/desc"
+
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/common"
-	"github.com/magma-Devs/smart-router/protocol/lavasession"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -42,6 +44,15 @@ func (stalledReflectionCodec) Name() string { return "proto" }
 // which never answers: the stalled reflection service MAG-3886 was filed for.
 func startStalledReflectionNode(t *testing.T) string {
 	t.Helper()
+	return startStalledReflectionNodeAnswering(t, func(string, []byte) ([]byte, error) {
+		return []byte{0x08, 0x01}, nil
+	})
+}
+
+// startStalledReflectionNodeAnswering is startStalledReflectionNode whose methods answer with what
+// answer returns for the method and the request's bytes: a reply's bytes, or a status error.
+func startStalledReflectionNodeAnswering(t *testing.T, answer func(method string, body []byte) ([]byte, error)) string {
+	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	srv := grpc.NewServer(grpc.ForceServerCodec(stalledReflectionCodec{}), grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
@@ -54,7 +65,11 @@ func startStalledReflectionNode(t *testing.T) string {
 		if err := stream.RecvMsg(&body); err != nil {
 			return err
 		}
-		return stream.SendMsg([]byte{0x08, 0x01})
+		reply, err := answer(method, body)
+		if err != nil {
+			return err
+		}
+		return stream.SendMsg(reply)
 	}))
 	go func() { _ = srv.Serve(lis) }()
 	t.Cleanup(srv.Stop)
@@ -70,16 +85,16 @@ func TestRelayInnerDirect_BinaryCallDoesNotWaitOnStalledReflection(t *testing.T)
 	const reflectionTimeout = 3 * time.Second
 	addr := startStalledReflectionNode(t)
 	nodeUrl := common.NodeUrl{Url: "grpc://" + addr, GrpcConfig: common.GrpcConfig{AllowInsecure: true, ReflectionTimeout: reflectionTimeout}}
-	directConn, err := lavasession.NewDirectRPCConnection(context.Background(), nodeUrl, 5, "")
+	directConn, err := routersession.NewDirectRPCConnection(context.Background(), nodeUrl, 5, "")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = directConn.Close() })
 
-	endpoint := &lavasession.Endpoint{NetworkAddress: nodeUrl.Url, Enabled: true, DirectConnections: []lavasession.DirectRPCConnection{directConn}}
+	endpoint := &routersession.Endpoint{NetworkAddress: nodeUrl.Url, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{directConn}}
 	h := &directRelayHarness{
-		rpcss: &RPCSmartRouterServer{listenEndpoint: &lavasession.RPCEndpoint{ChainID: "GRPCTEST", ApiInterface: "grpc"}},
-		session: &lavasession.SingleConsumerSession{
-			Parent:     &lavasession.ConsumerSessionsWithProvider{PublicLavaAddress: "grpc-node-under-test", PairingEpoch: 100, Endpoints: []*lavasession.Endpoint{endpoint}},
-			Connection: &lavasession.DirectRPCSessionConnection{DirectConnection: directConn, EndpointAddress: nodeUrl.Url, Endpoint: endpoint},
+		rpcss: &RPCSmartRouterServer{listenEndpoint: &routersession.RPCEndpoint{ChainID: "GRPCTEST", ApiInterface: "grpc"}},
+		session: &routersession.SingleConsumerSession{
+			Parent:     &routersession.ConsumerSessionsWithProvider{PublicAddress: "grpc-node-under-test", PairingEpoch: 100, Endpoints: []*routersession.Endpoint{endpoint}},
+			Connection: &routersession.DirectRPCSessionConnection{DirectConnection: directConn, EndpointAddress: nodeUrl.Url, Endpoint: endpoint},
 		},
 		endpoint: endpoint,
 	}
@@ -119,4 +134,35 @@ func TestRelayInnerDirect_RefusesABinaryCallToAServerStreamingMethod(t *testing.
 		msg, msg.requestData, func() bool { return false }, nil, false)
 	require.ErrorContains(t, err, "is server-streaming upstream")
 	require.Nil(t, relayResult.GetReply(), "a refused call is never sent")
+}
+
+// ctxRecordingResolver is a GRPCMethodResolver that records the context of each lookup.
+type ctxRecordingResolver struct {
+	lookups chan context.Context
+}
+
+func (r ctxRecordingResolver) ResolveMethodDescriptor(ctx context.Context, _ string) (*desc.MethodDescriptor, error) {
+	r.lookups <- ctx
+	return nil, routersession.ErrNoMethodDescriptor
+}
+
+// The lookup a binary call starts for the next call is the router's own (MAG-5134): no request waits
+// on it, so it waits out the hold a failed lookup of the service left, where a JSON call, which
+// waits on its lookup, asks the node again.
+func TestGRPCMethodIsServerStreaming_ABinaryCallsLookupIsTheRoutersOwn(t *testing.T) {
+	resolver := ctxRecordingResolver{lookups: make(chan context.Context, 2)}
+	const method = "test.v1.Node/Call"
+	call := func(body []byte) context.Context {
+		msg := &mockChainMessage{apiInterface: "grpc", api: &spectypes.Api{Name: method}, rpcMessage: &rpcInterfaceMessages.GrpcMessage{Path: method, Msg: body}}
+		grpcMethodIsServerStreaming(context.Background(), resolver, nil, msg, method, time.Second)
+		select {
+		case ctx := <-resolver.lookups:
+			return ctx
+		case <-time.After(5 * time.Second):
+			t.Fatal("no lookup")
+			return nil
+		}
+	}
+	require.True(t, routersession.IsBackgroundLookup(call([]byte{0x08, 0x05})), "a binary call's lookup")
+	require.False(t, routersession.IsBackgroundLookup(call([]byte(`{"id":"5"}`))), "a JSON call's lookup")
 }

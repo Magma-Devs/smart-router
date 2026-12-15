@@ -2,6 +2,7 @@ package chainlib
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"testing"
 
@@ -9,6 +10,7 @@ import (
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
 )
 
 func TestUnsendableGrpcHeader(t *testing.T) {
@@ -54,18 +56,26 @@ func TestGrpcParseMsgRefusesAHeaderGRPCCannotSend(t *testing.T) {
 		return err
 	}
 	require.NoError(t, parse("244590"))
-	require.Error(t, parse("24459\xff"))
+	refusal := parse("24459\xff")
+	require.Error(t, refusal)
+	// The refusal is the router's sentence for the caller, a value the caller must fix: the gRPC
+	// listener answers it INVALID_ARGUMENT, with the sentence alone, the router error REQUEST_REFUSED
+	// and the request id (MAG-5131).
+	sentence := fmt.Sprintf("gRPC header %q has a value gRPC cannot send", header.GetApiName())
+	st, trailer := callGRPCListenerWith(t, nil, refusal)
+	requireGRPCRouterReply(t, st, trailer, codes.InvalidArgument, RouterReplyRequestRefused)
+	require.Equal(t, sentence, st.Message())
 }
 
 func TestReplyMetadataValuesAreSendable(t *testing.T) {
 	md := convertRelayMetaDataToMDMetaData([]pairingtypes.Metadata{
-		{Name: "lava-user-request-type", Value: "Default-cosmos.Foo/\xff 50%"},
-		{Name: "lava-identified-node-error", Value: "true"},
+		{Name: "router-user-request-type", Value: "Default-cosmos.Foo/\xff 50%"},
+		{Name: "router-identified-node-error", Value: "true"},
 		{Name: "trace-bin", Value: "\xff"},
 	})
-	require.Equal(t, []string{"Default-cosmos.Foo/%FF 50%25"}, md["lava-user-request-type"])
-	require.Equal(t, []string{"true"}, md["lava-identified-node-error"], "a sendable value is unchanged")
+	require.Equal(t, []string{"Default-cosmos.Foo/%FF 50%25"}, md["router-user-request-type"])
+	require.Equal(t, []string{"true"}, md["router-identified-node-error"], "a sendable value is unchanged")
 	require.Equal(t, []string{"\xff"}, md["trace-bin"], "binary headers are left alone")
-	_, bad := unsendableGrpcHeader([]pairingtypes.Metadata{{Name: "lava-user-request-type", Value: md["lava-user-request-type"][0]}})
+	_, bad := unsendableGrpcHeader([]pairingtypes.Metadata{{Name: "router-user-request-type", Value: md["router-user-request-type"][0]}})
 	require.False(t, bad)
 }

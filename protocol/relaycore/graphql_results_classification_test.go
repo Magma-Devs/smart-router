@@ -79,7 +79,7 @@ func graphQLNodeErrorResponse(provider, reply string) *RelayResponse {
 func captureNodeErrorReplies(t *testing.T, fn func()) (levels, metricNames []string) {
 	t.Helper()
 	var metricMu sync.Mutex
-	common.SetErrorMetricsCallback(func(_ uint32, errorName string, _ string, _ bool, _ string) {
+	common.SetErrorMetricsCallback(func(_ uint32, errorName string, _ string, _ bool, _ string, _ string, _ common.ErrorSource) {
 		metricMu.Lock()
 		defer metricMu.Unlock()
 		metricNames = append(metricNames, errorName)
@@ -115,42 +115,45 @@ func TestResultsManager_GraphQLInBodyFaultIsClassifiedByItsCode(t *testing.T) {
 		wantLevel   string
 	}{
 		{
-			name:        "INTERNAL_SERVER_ERROR is the node's internal error, logged at ERROR",
+			name:        "INTERNAL_SERVER_ERROR is the node's internal error, blamed and logged at debug",
 			request:     graphQLResultsCheckpointRead,
 			reply:       graphQLErrorReply("boom", "INTERNAL_SERVER_ERROR"),
-			wantName:    common.LavaErrorNodeInternalError.Name,
+			wantName:    common.RouterErrorNodeInternalError.Name,
 			wantAtFault: true,
-			wantLevel:   "error",
+			wantLevel:   "debug",
 		},
 		{
-			name:        "REQUEST_TIMEOUT is a gateway timeout, logged at ERROR",
-			request:     graphQLResultsCheckpointRead,
-			reply:       graphQLErrorReply("Request timed out", "REQUEST_TIMEOUT"),
-			wantName:    common.LavaErrorNodeGatewayTimeout.Name,
-			wantAtFault: true,
-			wantLevel:   "error",
+			// Sui's R20 (MAG-4909): a query timeout is the operator's setting, so another provider
+			// may serve the read. Filed as a capability this node does not offer, not blamed.
+			name:      "REQUEST_TIMEOUT on Sui is this operator's limit",
+			request:   graphQLResultsCheckpointRead,
+			reply:     graphQLErrorReply("Query timed out after 40.00s", "REQUEST_TIMEOUT"),
+			wantName:  common.RouterErrorNodeUnimplemented.Name,
+			wantLevel: "debug",
 		},
 		{
 			name:      "RESOURCE_EXHAUSTED is a rate limit: busy, not broken",
 			request:   graphQLResultsCheckpointRead,
 			reply:     graphQLErrorReply("slow down", "RESOURCE_EXHAUSTED"),
-			wantName:  common.LavaErrorNodeRateLimited.Name,
+			wantName:  common.RouterErrorNodeRateLimited.Name,
 			wantLevel: "debug",
 		},
 		{
+			// Retried on another provider, not blamed (MAG-5121): filed as the node not
+			// implementing what the query needs.
 			name:      "FEATURE_UNAVAILABLE is a capability this node does not offer",
 			request:   graphQLResultsCheckpointRead,
 			reply:     graphQLErrorReply("not available", "FEATURE_UNAVAILABLE"),
-			wantName:  common.LavaErrorNodeAccessDenied.Name,
+			wantName:  common.RouterErrorNodeUnimplemented.Name,
 			wantLevel: "debug",
 		},
 		{
-			// CheckResponseError's mutation rule: any error on a write is a node error, and
-			// ClassificationStatus files a code-less one as the caller's 400.
-			name:      "a code-less error on a mutation is the caller's invalid request",
+			// Any error on a write is a node error. Sui's W9 (MAG-4909): the network refused the
+			// copy, which ClassificationStatus files as the caller's 400.
+			name:      "a refused write is the caller's invalid request",
 			request:   graphQLResultsSubmit,
-			reply:     graphQLErrorReply("Invalid user signature", ""),
-			wantName:  common.LavaErrorUserInvalidRequest.Name,
+			reply:     graphQLErrorReply("Invalid argument: Invalid user signature: Signature is not valid", "BAD_USER_INPUT"),
+			wantName:  common.RouterErrorUserInvalidRequest.Name,
 			wantLevel: "debug",
 		},
 	}
@@ -164,10 +167,10 @@ func TestResultsManager_GraphQLInBodyFaultIsClassifiedByItsCode(t *testing.T) {
 			})
 
 			best := resultsManager.GetBestNodeErrorMessageForUser()
-			require.NotNil(t, best.LavaError)
+			require.NotNil(t, best.RouterError)
 			// assert, not require: a wrong classification shows in all four at once.
-			assert.Equal(t, test.wantName, best.LavaError.Name, "classified by the 200's status instead of the error's code")
-			assert.Equal(t, test.wantAtFault, best.LavaError.EndpointAtFault())
+			assert.Equal(t, test.wantName, best.RouterError.Name, "classified by the 200's status instead of the error's code")
+			assert.Equal(t, test.wantAtFault, best.RouterError.EndpointAtFault())
 			assert.Equal(t, []string{test.wantName}, metricNames, "the smartrouter_errors_total label")
 			assert.Equal(t, []string{test.wantLevel}, levels, "the level of the node-error line")
 
@@ -177,11 +180,11 @@ func TestResultsManager_GraphQLInBodyFaultIsClassifiedByItsCode(t *testing.T) {
 			require.True(t, hasError)
 			statusClassifier, ok := protocolMessage.GetRPCMessage().(replyStatusClassifier)
 			require.True(t, ok, "a GraphQL message classifies its own replies")
-			senderStatus := statusClassifier.ClassificationStatus([]byte(test.reply), http.StatusOK)
+			_, _, senderStatus, _ := statusClassifier.ReplyVerdict([]byte(test.reply), http.StatusOK)
 			sender := common.ClassifyNodeErrorForRetry(common.GetChainFamilyOrDefault("SUI"), common.TransportREST, senderStatus, message)
-			assert.Equal(t, sender.IsNodeAtFault, best.LavaError.EndpointAtFault(), "the results manager blames the endpoint differently from the sender")
-			assert.Equal(t, sender.IsRateLimited, best.LavaError.SubCategory.IsRateLimit())
-			assert.Equal(t, sender.IsNonRetryable, !best.LavaError.Retryable)
+			assert.Equal(t, sender.IsNodeAtFault, best.RouterError.EndpointAtFault(), "the results manager blames the endpoint differently from the sender")
+			assert.Equal(t, sender.IsRateLimited, best.RouterError.SubCategory.IsRateLimit())
+			assert.Equal(t, sender.IsNonRetryable, !best.RouterError.Retryable)
 		})
 	}
 }
@@ -204,13 +207,13 @@ func TestResultsManager_GraphQLBestErrorKeepsItsChoice(t *testing.T) {
 	best := resultsManager.GetBestNodeErrorMessageForUser()
 	require.NotNil(t, best.Response)
 	require.Equal(t, internal, string(best.Response.RelayResult.Reply.Data), "the two providers that agree are the answer")
-	require.Equal(t, common.LavaErrorNodeInternalError.Name, best.LavaError.Name)
+	require.Equal(t, common.RouterErrorNodeInternalError.Name, best.RouterError.Name)
 
-	require.Equal(t, common.CategoryExternal, common.LavaErrorUnknown.Category,
+	require.Equal(t, common.CategoryExternal, common.RouterErrorUnknown.Category,
 		"the old label was External too, so the category preference cannot have reordered the candidates")
 	for _, code := range []string{"INTERNAL_SERVER_ERROR", "REQUEST_TIMEOUT", "RESOURCE_EXHAUSTED", "FEATURE_UNAVAILABLE"} {
 		resultsManager := NewResultsManager(1, "SUI")
 		require.Error(t, resultsManager.SetResponse(graphQLNodeErrorResponse("provider-a", graphQLErrorReply("m", code)), protocolMessage))
-		require.Equal(t, common.CategoryExternal, resultsManager.GetBestNodeErrorMessageForUser().LavaError.Category, code)
+		require.Equal(t, common.CategoryExternal, resultsManager.GetBestNodeErrorMessageForUser().RouterError.Category, code)
 	}
 }

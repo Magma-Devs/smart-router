@@ -6,8 +6,9 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest/fixture"
 	"github.com/magma-Devs/smart-router/protocol/common"
-	"github.com/magma-Devs/smart-router/protocol/lavasession"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/stretchr/testify/require"
 )
@@ -45,7 +46,7 @@ func parserFor(t *testing.T, apiInterface string, collections []*spectypes.ApiCo
 	t.Helper()
 	chainParser, err := NewChainParser(apiInterface)
 	require.NoError(t, err)
-	spec := CreateMockSpec()
+	spec := fixture.CreateMockSpec()
 	spec.ApiCollections = collections
 	chainParser.SetSpec(spec)
 	return chainParser
@@ -112,8 +113,8 @@ func TestRealSpecRootEntryIsTheBaseCollection(t *testing.T) {
 func TestProviderShapeErrorAdmitsAPinnedUrlServingTheRoot(t *testing.T) {
 	apiInterface := spectypes.APIInterfaceJsonRPC
 	chainParser := parserFor(t, apiInterface, rootServedByVersionedPathCollections(apiInterface, []string{"a", "b"}))
-	endpoint := func(path string) *lavasession.RPCProviderEndpoint {
-		return &lavasession.RPCProviderEndpoint{
+	endpoint := func(path string) *routersession.RPCProviderEndpoint {
+		return &routersession.RPCProviderEndpoint{
 			ApiInterface: apiInterface,
 			NodeUrls: []common.NodeUrl{
 				{Url: "https://vendor.example/rpc/v1/key", InternalPath: path},

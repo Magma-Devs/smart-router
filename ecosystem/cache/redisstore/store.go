@@ -151,6 +151,7 @@ func New(cfg Config) (*Store, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	installClientLogger()
 	tlsCfg, err := cfg.TLS.build(cfg.LogName())
 	if err != nil {
 		return nil, err
@@ -212,7 +213,7 @@ func New(cfg Config) (*Store, error) {
 			// logging "connections=0" — which reads as "rotation applied in
 			// place" to an operator, the one thing that did NOT happen. Say
 			// once what actually holds instead of running a loop that cannot act.
-			utils.LavaFormatInfo(cfg.LogName()+" credential rotation under sentinel applies on the next reconnect or failover, not in place on live connections",
+			utils.FormatInfo(cfg.LogName()+" credential rotation under sentinel applies on the next reconnect or failover, not in place on live connections",
 				utils.LogAttr("password-file", cfg.PasswordFile),
 			)
 		} else {
@@ -336,7 +337,7 @@ func warnIfReadSplitIsDiscoveryScoped(cfg Config) {
 	if cfg.EffectiveTopology() == TopologyStandalone {
 		return
 	}
-	utils.LavaFormatWarning(cfg.LogName()+" read-addresses under a discovering topology: the read client performs its own discovery and resolves to the master(s) of the topology those addresses front — it yields replica reads only when it points at a separate replicated deployment (e.g. a regional cluster), not at replicas of the write topology", nil,
+	utils.FormatWarning(cfg.LogName()+" read-addresses under a discovering topology: the read client performs its own discovery and resolves to the master(s) of the topology those addresses front — it yields replica reads only when it points at a separate replicated deployment (e.g. a regional cluster), not at replicas of the write topology", nil,
 		utils.LogAttr("topology", cfg.EffectiveTopology()),
 		utils.LogAttr("read-addresses", cfg.ReadAddresses),
 	)
@@ -362,7 +363,7 @@ func warnIfCredentialsCrossPlaintext(cfg Config) {
 	if len(keys) == 0 {
 		return
 	}
-	utils.LavaFormatWarning(cfg.LogName()+" credentials are configured without tls: they cross the network readable on every new connection to the backend (set tls.enabled: true to protect them in transit; on a loopback or private-network backend this may be intended)", nil,
+	utils.FormatWarning(cfg.LogName()+" credentials are configured without tls: they cross the network readable on every new connection to the backend (set tls.enabled: true to protect them in transit; on a loopback or private-network backend this may be intended)", nil,
 		utils.LogAttr("addresses", cfg.Addresses),
 		utils.LogAttr("read-addresses", cfg.ReadAddresses),
 		utils.LogAttr("credential-keys", keys),
@@ -383,7 +384,7 @@ func warnIfTLSSkipsVerification(cfg Config) {
 	if !cfg.TLS.Enabled || !cfg.TLS.InsecureSkipVerify {
 		return
 	}
-	utils.LavaFormatWarning(cfg.LogName()+" tls.insecure-skip-verify is set: the connection is encrypted but the backend's certificate is NOT verified, so the store's identity is unchecked — a development setting that must not travel to production", nil,
+	utils.FormatWarning(cfg.LogName()+" tls.insecure-skip-verify is set: the connection is encrypted but the backend's certificate is NOT verified, so the store's identity is unchecked — a development setting that must not travel to production", nil,
 		utils.LogAttr("addresses", cfg.Addresses),
 		utils.LogAttr("read-addresses", cfg.ReadAddresses),
 	)
@@ -613,7 +614,7 @@ func (s *Store) GetEntries(ctx context.Context, keys []string) ([]*core.Envelope
 		}
 		env, decErr := decodeEnvelope(data)
 		if decErr != nil {
-			utils.LavaFormatError("corrupt cache entry in RESP backend, treating as miss", decErr, utils.LogAttr("key", s.key(keys[i])))
+			utils.FormatError("corrupt cache entry in RESP backend, treating as miss", decErr, utils.LogAttr("key", s.key(keys[i])))
 			continue
 		}
 		out[i] = env
@@ -649,6 +650,15 @@ func (s *Store) SetEntry(ctx context.Context, key string, env *core.Envelope, tt
 // cannot self-heal. That would make a foreign writer on a SHARED store able to
 // wedge tip publishing permanently, which is exactly the invariant GetInt64
 // states below.
+//
+// This is one of three compare-and-set scripts here, with
+// setChainTipGuardedScript and publishEndpointObservationScript. They share
+// the GET, compare, SET shape and stay three because each guards a different
+// stored value with its own rule: a bare number, rewritten on an equal write
+// and kept without expiry on a zero TTL; "block:deadline", which a lower block
+// replaces once the deadline has passed; "block|stamp|pod", stamped with the
+// server's TIME. One script would take a mode argument per difference, and
+// each rule's corrupt-value handling would be read through the others'.
 var setInt64GEScript = redis.NewScript(`
 local cur = redis.call('GET', KEYS[1])
 local curn = cur and tonumber(cur)
@@ -676,7 +686,7 @@ func (s *Store) GetInt64(ctx context.Context, key string) (int64, bool, error) {
 		// The in-memory adapter fatals on a corrupt shared-tip entry; a
 		// router-embedded backend on a SHARED store must not be crashable by a
 		// foreign writer, so corruption reads as a miss instead.
-		utils.LavaFormatError("corrupt int64 entry in RESP backend, treating as miss", parseErr, utils.LogAttr("key", s.key(key)), utils.LogAttr("value", raw))
+		utils.FormatError("corrupt int64 entry in RESP backend, treating as miss", parseErr, utils.LogAttr("key", s.key(key)), utils.LogAttr("value", raw))
 		return 0, false, nil
 	}
 	return value, true, nil
@@ -717,6 +727,9 @@ func (s *Store) SetInt64IfGreaterOrEqual(ctx context.Context, key string, value 
 // untestable under miniredis and invites someone to "fix" a script that is
 // already correct against a real backend. A value that is not
 // "block:deadline" fences nothing.
+//
+// It stays apart from the other two compare-and-set scripts here for the
+// reason setInt64GEScript gives: the deadline is a rule only this value has.
 var setChainTipGuardedScript = redis.NewScript(`
 local cur = redis.call('GET', KEYS[1])
 if cur then
@@ -761,7 +774,7 @@ func (s *Store) GetChainTip(ctx context.Context, key string) (int64, bool, error
 	}
 	block, deadlineUnixMs, ok := decodeChainTip(raw)
 	if !ok {
-		utils.LavaFormatError("corrupt chain-tip entry in RESP backend, treating as unknown", nil, utils.LogAttr("key", s.key(key)), utils.LogAttr("value", raw))
+		utils.FormatError("corrupt chain-tip entry in RESP backend, treating as unknown", nil, utils.LogAttr("key", s.key(key)), utils.LogAttr("value", raw))
 		return spectypes.NOT_APPLICABLE, false, nil
 	}
 	if time.Now().UnixMilli() < deadlineUnixMs {
@@ -861,9 +874,11 @@ type stickyPinValue struct {
 }
 
 // setStickyIfAbsentScript claims a key only when no live claim exists, and returns the
-// EFFECTIVE claim either way. It must stay a script rather than a GET-then-SET pair in the
-// adapter: resolving the race between two pods is the entire purpose, and two round trips
-// reintroduce the window the claim exists to close.
+// EFFECTIVE claim either way, as {claim, milliseconds it still has to live, 1 if this call
+// stored it or 0}. It must stay a script rather than a GET-then-SET pair in the adapter:
+// resolving the race between two pods is the entire purpose, and two round trips reintroduce
+// the window the claim exists to close. The remaining life is read inside the script for the
+// same reason: it belongs to the claim returned, never to one that replaced it a moment later.
 //
 // Deliberately not `SET ... NX GET`, which would do this in one command: that form needs
 // Redis 6.2 or newer, and a script keeps the adapter working against the same backend range
@@ -871,14 +886,29 @@ type stickyPinValue struct {
 var setStickyIfAbsentScript = redis.NewScript(`
 local cur = redis.call('GET', KEYS[1])
 if cur then
-  return cur
+  return {cur, redis.call('PTTL', KEYS[1]), 0}
 end
 redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
-return ARGV[1]
+return {ARGV[1], tonumber(ARGV[2]), 1}
 `)
 
+// GetSticky reads the claim and how long the backend will still hold it, in one round trip.
+//
+// PTTL is queued BEFORE GET on purpose. The two are not atomic, so a claim can expire and be
+// re-made between them. In this order the remaining life can only belong to the same claim or
+// to the one before it, which is the shorter of the two: a router that trusts a claim for too
+// short a time just asks again, while one that trusts it for too long routes a session to an
+// upstream the fleet has already left. A remaining life the backend did not report (the claim
+// appeared between the two commands, or the key carries no expiry) is left at zero, and the
+// router then judges the claim by its epoch.
 func (s *Store) GetSticky(ctx context.Context, key string) (core.StickyPin, bool, error) {
-	raw, err := s.read.Get(ctx, s.key(key)).Result()
+	pipe := s.read.Pipeline()
+	leftCmd := pipe.PTTL(ctx, s.key(key))
+	getCmd := pipe.Get(ctx, s.key(key))
+	if _, err := pipe.Exec(ctx); err != nil && err != redis.Nil {
+		return core.StickyPin{}, false, err
+	}
+	raw, err := getCmd.Result()
 	if err == redis.Nil {
 		return core.StickyPin{}, false, nil
 	}
@@ -894,6 +924,9 @@ func (s *Store) GetSticky(ctx context.Context, key string) (core.StickyPin, bool
 		// exist to prevent. Better to fail the request than to answer it from the wrong node.
 		return core.StickyPin{}, false, decodeErr
 	}
+	if left, leftErr := leftCmd.Result(); leftErr == nil && left > 0 {
+		pin.TimeLeft = left
+	}
 	return pin, true, nil
 }
 
@@ -905,18 +938,32 @@ func (s *Store) SetStickyIfAbsent(ctx context.Context, key string, pin core.Stic
 	if err != nil {
 		return core.StickyPin{}, err
 	}
-	raw, err := setStickyIfAbsentScript.Run(ctx, s.write, []string{s.key(key)}, string(encoded), ttl.Milliseconds()).Text()
+	reply, err := setStickyIfAbsentScript.Run(ctx, s.write, []string{s.key(key)}, string(encoded), ttl.Milliseconds()).Slice()
 	if err != nil {
 		return core.StickyPin{}, err
 	}
+	if len(reply) != 3 {
+		return core.StickyPin{}, fmt.Errorf("sticky pin claim: unexpected reply of %d fields", len(reply))
+	}
+	raw, _ := reply[0].(string)
+	leftMs, _ := reply[1].(int64)
+	created, _ := reply[2].(int64)
 	// The reply is whichever claim is now authoritative: ours, or the one that beat us.
-	return decodeStickyPin(raw)
+	effective, err := decodeStickyPin(raw)
+	if err != nil {
+		return core.StickyPin{}, err
+	}
+	if leftMs > 0 {
+		effective.TimeLeft = time.Duration(leftMs) * time.Millisecond
+	}
+	effective.Created = created == 1
+	return effective, nil
 }
 
 func decodeStickyPin(raw string) (core.StickyPin, error) {
 	var value stickyPinValue
 	if err := json.Unmarshal([]byte(raw), &value); err != nil {
-		utils.LavaFormatError("corrupt sticky pin in RESP backend", err, utils.LogAttr("value", raw))
+		utils.FormatError("corrupt sticky pin in RESP backend", err, utils.LogAttr("value", raw))
 		return core.StickyPin{}, err
 	}
 	return core.StickyPin{Provider: value.Provider, Epoch: value.Epoch}, nil
@@ -949,6 +996,9 @@ func decodeStickyPin(raw string) (core.StickyPin, error) {
 // TIME inside a writing script needs effects replication, which every Redis from 5.0 and every
 // Valkey uses by default; on the 3.x/4.x line it would need redis.replicate_commands(), which
 // this adapter does not target.
+//
+// It stays apart from the other two compare-and-set scripts here for the reason setInt64GEScript
+// gives: the stamp from the server's TIME is a rule only this value has.
 var publishEndpointObservationScript = redis.NewScript(`
 local cur = redis.call('GET', KEYS[1])
 if cur then
@@ -1005,7 +1055,7 @@ func (s *Store) GetEndpointObservation(ctx context.Context, key string) (core.En
 		// Same policy as the int64 tip: a router-embedded backend on a SHARED store must not
 		// be derailed by a foreign writer, so corruption reads as a miss (and the next publish
 		// overwrites it — see the script's fall-through).
-		utils.LavaFormatError("corrupt endpoint observation in RESP backend, treating as miss", nil, utils.LogAttr("key", s.key(key)), utils.LogAttr("value", getCmd.Val()))
+		utils.FormatError("corrupt endpoint observation in RESP backend, treating as miss", nil, utils.LogAttr("key", s.key(key)), utils.LogAttr("value", getCmd.Val()))
 		return core.EndpointObservation{}, 0, false, nil
 	}
 	age := time.Duration(now.UnixMilli()-storedAtMs) * time.Millisecond
@@ -1056,7 +1106,7 @@ func (s *Store) Purge(ctx context.Context) error {
 		return nil
 	}
 	if master, isReplica := s.readEndpointReplicaOf(ctx); isReplica {
-		utils.LavaFormatDebug("resp-cache purge: the read endpoint reports itself a replica, so it is not scanned; the write-side purge reaches it through replication",
+		utils.FormatDebug("resp-cache purge: the read endpoint reports itself a replica, so it is not scanned; the write-side purge reaches it through replication",
 			utils.LogAttr("read-endpoint", s.readEndpoint.current()),
 			utils.LogAttr("replica-of", master),
 			// A textual match: a hostname and the IP it resolves to differ, so this is a hint.
@@ -1065,7 +1115,7 @@ func (s *Store) Purge(ctx context.Context) error {
 	}
 	if err := purgeClient(ctx, s.read, match); err != nil {
 		if redis.HasErrorPrefix(err, "READONLY") {
-			utils.LavaFormatDebug("resp-cache purge: the read endpoint is a read-only replica, so the write-side purge reaches it through replication",
+			utils.FormatDebug("resp-cache purge: the read endpoint is a read-only replica, so the write-side purge reaches it through replication",
 				utils.LogAttr("read-endpoint", s.readEndpoint.current()))
 			return nil
 		}

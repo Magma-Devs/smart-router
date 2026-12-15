@@ -13,14 +13,13 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/common"
-	"github.com/magma-Devs/smart-router/protocol/lavasession"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/rand"
@@ -29,41 +28,25 @@ import (
 
 var updateListenerGolden = flag.Bool("update-listener-golden", false, "rewrite testdata/listener_handlers.golden.json")
 
-// scriptedRelay answers every relay with one fixed result and error, and records the arguments
-// the listener handed it: the url, body and connection type, the consumer IP, and the names of the
-// request headers it forwards (the values of most of them vary per connection, so only the golden
-// header's value is kept).
-type scriptedRelay struct {
-	result *common.RelayResult
-	err    error
-
-	mu    sync.Mutex
-	calls []string
-}
-
-func (r *scriptedRelay) SendRelay(ctx context.Context, url, req, connectionType, dappID, consumerIp string, analytics *metrics.RelayMetrics, metadataValues []pairingtypes.Metadata) (*common.RelayResult, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	names := make([]string, 0, len(metadataValues))
-	goldenHeader := ""
-	for _, md := range metadataValues {
-		names = append(names, md.Name)
-		if md.Name == goldenRequestHeader {
-			goldenHeader = md.Value
+// goldenRelayCalls renders the arguments the listener handed each relay: the url, body and
+// connection type, the consumer IP, and the names of the request headers it forwards (the values
+// of most of them vary per connection, so only the golden header's value is kept).
+func goldenRelayCalls(relay *recordingRelaySender) []string {
+	var calls []string
+	for _, call := range relay.sends() {
+		names := make([]string, 0, len(call.metadata))
+		goldenHeader := ""
+		for _, md := range call.metadata {
+			names = append(names, md.Name)
+			if md.Name == goldenRequestHeader {
+				goldenHeader = md.Value
+			}
 		}
+		sort.Strings(names)
+		calls = append(calls, fmt.Sprintf("url=%q req=%q connectionType=%q consumerIp=%q headers=%s %s=%q",
+			call.url, call.req, call.connectionType, call.consumerIp, strings.Join(names, ","), goldenRequestHeader, goldenHeader))
 	}
-	sort.Strings(names)
-	r.calls = append(r.calls, fmt.Sprintf("url=%q req=%q connectionType=%q consumerIp=%q headers=%s %s=%q",
-		url, req, connectionType, consumerIp, strings.Join(names, ","), goldenRequestHeader, goldenHeader))
-	return r.result, r.err
-}
-
-func (r *scriptedRelay) ParseRelay(ctx context.Context, url, req, connectionType, dappID, consumerIp string, metadata []pairingtypes.Metadata) (ProtocolMessage, error) {
-	return nil, errors.New("not used")
-}
-
-func (r *scriptedRelay) SendParsedRelay(ctx context.Context, analytics *metrics.RelayMetrics, protocolMessage ProtocolMessage) (*common.RelayResult, error) {
-	return nil, errors.New("not used")
+	return calls
 }
 
 // goldenRequestHeader is a request header every golden request carries, besides the IP-forwarding
@@ -118,9 +101,11 @@ func TestListenerHandlers_Golden(t *testing.T) {
 	}{
 		{"jsonrpc POST", spectypes.APIInterfaceJsonRPC, http.MethodPost, "/sub/path?q=1", jsonBody},
 		{"jsonrpc GET", spectypes.APIInterfaceJsonRPC, http.MethodGet, "/", ""},
+		{"jsonrpc DELETE", spectypes.APIInterfaceJsonRPC, http.MethodDelete, "/sub/path", `{"ignored":1}`},
 		{"tendermintrpc POST", spectypes.APIInterfaceTendermintRPC, http.MethodPost, "/sub/path?q=1", jsonBody},
 		{"tendermintrpc GET", spectypes.APIInterfaceTendermintRPC, http.MethodGet, "/status?height=7", ""},
 		{"tendermintrpc GET with body", spectypes.APIInterfaceTendermintRPC, http.MethodGet, "/status", jsonBody},
+		{"tendermintrpc DELETE", spectypes.APIInterfaceTendermintRPC, http.MethodDelete, "/status", `{"ignored":1}`},
 		{"rest POST", spectypes.APIInterfaceRest, http.MethodPost, "/cosmos/tx/v1beta1/simulate?x=1", `{"tx":1}`},
 		{"rest GET", spectypes.APIInterfaceRest, http.MethodGet, "/cosmos/base/v1beta1/blocks/latest?x=1", ""},
 		{"rest PUT", spectypes.APIInterfaceRest, http.MethodPut, "/v1/thing", `{"put":1}`},
@@ -131,16 +116,14 @@ func TestListenerHandlers_Golden(t *testing.T) {
 
 	got := map[string]string{}
 	for _, outcome := range outcomes {
-		relay := &scriptedRelay{result: outcome.result, err: outcome.err}
+		relay := &recordingRelaySender{send: answeringWith(outcome.result, outcome.err)}
 		addrs := map[string]string{}
 		ctx, cancel := context.WithCancel(context.Background())
 		for _, apiInterface := range []string{spectypes.APIInterfaceJsonRPC, spectypes.APIInterfaceTendermintRPC, spectypes.APIInterfaceRest, spectypes.APIInterfaceGraphQL} {
 			addrs[apiInterface] = serveGoldenListener(t, ctx, apiInterface, relay)
 		}
 		for _, req := range requests {
-			relay.mu.Lock()
-			relay.calls = nil
-			relay.mu.Unlock()
+			relay.reset()
 			var body io.Reader
 			if req.body != "" {
 				body = strings.NewReader(req.body)
@@ -163,12 +146,11 @@ func TestListenerHandlers_Golden(t *testing.T) {
 				if name == "Date" || name == "Content-Length" {
 					continue
 				}
-				headerLines = append(headerLines, name+": "+strings.Join(values, ", "))
+				// Router-Guid carries the per-request GUID too, so it is masked like the body's.
+				headerLines = append(headerLines, name+": "+guidPattern.ReplaceAllString(strings.Join(values, ", "), "<GUID>"))
 			}
 			sort.Strings(headerLines)
-			relay.mu.Lock()
-			calls := append([]string(nil), relay.calls...)
-			relay.mu.Unlock()
+			calls := goldenRelayCalls(relay)
 			got[req.name+" / "+outcome.name] = fmt.Sprintf("status %d\nheaders %s\nbody %s\nrelay %s",
 				resp.StatusCode, strings.Join(headerLines, " | "), guidPattern.ReplaceAllString(string(respBody), "<GUID>"), strings.Join(calls, " ; "))
 		}
@@ -192,7 +174,7 @@ func serveGoldenListener(t *testing.T, ctx context.Context, apiInterface string,
 	t.Helper()
 	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
 	require.NoError(t, err)
-	endpoint := &lavasession.RPCEndpoint{NetworkAddress: "127.0.0.1:0", ChainID: "LAV1", ApiInterface: apiInterface, HealthCheckPath: common.DEFAULT_HEALTH_PATH}
+	endpoint := &routersession.RPCEndpoint{NetworkAddress: "127.0.0.1:0", ChainID: "COSMOSHUB", ApiInterface: apiInterface, HealthCheckPath: common.DEFAULT_HEALTH_PATH}
 	var listener ChainListener
 	switch apiInterface {
 	case spectypes.APIInterfaceJsonRPC:

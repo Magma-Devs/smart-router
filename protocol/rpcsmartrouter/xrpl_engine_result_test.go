@@ -17,12 +17,12 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
-	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest/fixture"
 	"github.com/magma-Devs/smart-router/protocol/common"
-	"github.com/magma-Devs/smart-router/protocol/lavasession"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/rand"
 )
@@ -42,7 +42,7 @@ func xrplSubmitMessage(t *testing.T) chainlib.ChainMessage {
 	t.Helper()
 	chainParser, err := chainlib.NewChainParser(spectypes.APIInterfaceJsonRPC)
 	require.NoError(t, err)
-	chainParser.SetSpec(chainlib.CreateMockXRPLSpec("XRPT"))
+	chainParser.SetSpec(fixture.CreateMockXRPLSpec("XRPT"))
 	chainMessage, err := chainParser.ParseMsg("", []byte(xrplSubmitRequest), http.MethodPost, nil, extensionslib.ExtensionInfo{})
 	require.NoError(t, err)
 	return chainMessage
@@ -78,7 +78,7 @@ func TestDirectRPCRelaySender_XRPLSubmitVerdicts(t *testing.T) {
 			defer upstream.Close()
 
 			ctx := context.Background()
-			directConn, err := lavasession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL}, 5, "")
+			directConn, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL}, 5, "")
 			require.NoError(t, err)
 			t.Cleanup(func() { directConn.Close() })
 			sender := &DirectRPCRelaySender{
@@ -107,13 +107,13 @@ func TestDirectRPCRelaySender_XRPLSubmitVerdicts(t *testing.T) {
 // verdict. It returns the listener's address.
 func startXRPLRouter(t *testing.T, ctx context.Context, upstreams map[string]string) string {
 	t.Helper()
-	providers := map[uint64]*lavasession.ConsumerSessionsWithProvider{}
+	providers := map[uint64]*routersession.ConsumerSessionsWithProvider{}
 	for name, url := range upstreams {
-		conn, err := lavasession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: url}, 5, spectypes.APIInterfaceJsonRPC)
+		conn, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: url}, 5, spectypes.APIInterfaceJsonRPC)
 		require.NoError(t, err)
 		t.Cleanup(func() { conn.Close() })
-		endpoint := &lavasession.Endpoint{NetworkAddress: url, Enabled: true, DirectConnections: []lavasession.DirectRPCConnection{conn}}
-		provider := lavasession.NewConsumerSessionWithProvider(name, []*lavasession.Endpoint{endpoint}, 100000, 1, 1)
+		endpoint := &routersession.Endpoint{NetworkAddress: url, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{conn}}
+		provider := routersession.NewConsumerSessionWithProvider(name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
 		providers[uint64(len(providers))] = provider
 	}
@@ -123,7 +123,7 @@ func startXRPLRouter(t *testing.T, ctx context.Context, upstreams map[string]str
 
 	chainParser, err := chainlib.NewChainParser(spectypes.APIInterfaceJsonRPC)
 	require.NoError(t, err)
-	chainParser.SetSpec(chainlib.CreateMockXRPLSpec("XRPT"))
+	chainParser.SetSpec(fixture.CreateMockXRPLSpec("XRPT"))
 	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
 	require.NoError(t, err)
 	server := &RPCSmartRouterServer{
@@ -179,7 +179,7 @@ func TestJSONRPCListener_XRPLSubmitBroadcast(t *testing.T) {
 		wantNodeErrFlag bool
 	}{
 		{
-			// The dfns case: the rejection arrives first, and the caller must still see the success.
+			// The rejection arrives first, and the caller must still see the success.
 			name: "gossip rejection first", firstReply: xrplPastSeq, laterReply: xrplApplied,
 			wantReply: xrplApplied,
 		},
@@ -236,9 +236,9 @@ func TestJSONRPCListener_XRPLSubmitBroadcast(t *testing.T) {
 			require.Equal(t, http.StatusOK, response.StatusCode, string(body))
 			require.Equal(t, engineVerdictOf(t, []byte(tc.wantReply)), engineVerdictOf(t, body), string(body))
 			if tc.wantNodeErrFlag {
-				require.Equal(t, "true", response.Header.Get(common.LAVA_IDENTIFIED_NODE_ERROR_HEADER))
+				require.Equal(t, "true", response.Header.Get(common.IDENTIFIED_NODE_ERROR_HEADER))
 			} else {
-				require.Empty(t, response.Header.Get(common.LAVA_IDENTIFIED_NODE_ERROR_HEADER))
+				require.Empty(t, response.Header.Get(common.IDENTIFIED_NODE_ERROR_HEADER))
 			}
 		})
 	}
@@ -265,7 +265,8 @@ func engineVerdictOf(t *testing.T, reply []byte) string {
 // TestJSONRPCListener_XRPLBatchedSubmitRefused: rippled answers any JSON-RPC batch with HTTP 400
 // "Unable to parse request", so a batched submit reaches a node only through a gateway that splits
 // it — where the batch classifier would read a rejection inside it as a success. The router refuses
-// it the way the node would, before any upstream sees it, and still serves a batch of reads.
+// it before any upstream sees it, with 400 and its own REQUEST_REFUSED (MAG-5247; it was JSON-RPC's
+// -32600, the node's own answer), and still serves a batch of reads.
 func TestJSONRPCListener_XRPLBatchedSubmitRefused(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -290,10 +291,20 @@ func TestJSONRPCListener_XRPLBatchedSubmitRefused(t *testing.T) {
 
 	response, body := postToRouter(t, ctx, address, "["+xrplSubmitRequest+"]")
 	require.Equal(t, http.StatusBadRequest, response.StatusCode, string(body))
-	var refused common.JsonRPCErrorMessage
+	var refused struct {
+		ID    json.RawMessage `json:"id"`
+		Error struct {
+			Code    int               `json:"code"`
+			Message string            `json:"message"`
+			Data    map[string]string `json:"data"`
+		} `json:"error"`
+	}
 	require.NoError(t, json.Unmarshal(body, &refused), string(body))
-	require.Equal(t, -32600, refused.Error.Code)
-	require.Equal(t, rpcInterfaceMessages.ErrJsonrpcBatchRefused.Error(), refused.Error.Data)
+	require.JSONEq(t, `null`, string(refused.ID), "a batch refused as a whole is answered under id null")
+	require.Equal(t, chainlib.RouterReplyRequestRefused.Code, refused.Error.Code)
+	require.Equal(t, "This chain does not accept that request inside a batch: send it as a single request.", refused.Error.Message)
+	require.Equal(t, chainlib.RouterReplyRequestRefused.Name, refused.Error.Data["router_error"])
+	require.Equal(t, response.Header.Get(common.GUID_HEADER_NAME), refused.Error.Data["guid"])
 	require.Zero(t, submitsReceived.Load(), "a refused batch must not reach any upstream")
 
 	response, body = postToRouter(t, ctx, address, `[{"method":"account_info","params":[{"account":"rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"}]}]`)
@@ -335,11 +346,24 @@ func TestJSONRPCListener_XRPLBatchedSubmitRefusedOverWebsocket(t *testing.T) {
 	_, reply, err := conn.ReadMessage()
 	require.NoError(t, err)
 
-	var refused common.JsonRPCErrorMessage
+	var refused struct {
+		Error struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+			// A frame has no Router-Guid header, so the request's guid goes in error.data beside the
+			// router error (MAG-4478).
+			Data struct {
+				RouterError string `json:"router_error"`
+				GUID        string `json:"guid"`
+			} `json:"data"`
+		} `json:"error"`
+	}
 	require.NoError(t, json.Unmarshal(reply, &refused), string(reply))
-	require.Equal(t, -32600, refused.Error.Code, string(reply))
-	// The same text as the POST handler, whatever the log level: the wrapped parse error's text is
+	// The POST handler's reply (MAG-5247), whatever the log level: the wrapped parse error's text is
 	// log formatting, so it is not what the caller is told.
-	require.Equal(t, rpcInterfaceMessages.ErrJsonrpcBatchRefused.Error(), refused.Error.Data, string(reply))
+	require.Equal(t, chainlib.RouterReplyRequestRefused.Code, refused.Error.Code, string(reply))
+	require.Equal(t, "This chain does not accept that request inside a batch: send it as a single request.", refused.Error.Message, string(reply))
+	require.Equal(t, chainlib.RouterReplyRequestRefused.Name, refused.Error.Data.RouterError, string(reply))
+	require.NotEmpty(t, refused.Error.Data.GUID, string(reply))
 	require.Zero(t, submitsReceived.Load(), "a refused batch must not reach any upstream over ws either")
 }

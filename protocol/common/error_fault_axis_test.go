@@ -16,7 +16,7 @@ import (
 // This table is the contract. It exists to be a tripwire in two directions:
 //
 //   - Every Retryable value here is what it was BEFORE the fault axis was introduced, except the
-//     MAG-2771 rows, which moved routing on purpose. The subcategory re-labelling must not have
+//     MAG-2771 rows and Solana's -32009 (MAG-5279), which moved routing on purpose. The subcategory re-labelling must not have
 //     moved routing, and a diff in this column is how you find out that it did.
 //   - A new code added without a deliberate fault-axis decision fails
 //     TestFaultAxis_EveryRegisteredCodeIsAccountedFor below, rather than silently defaulting to
@@ -46,6 +46,7 @@ var faultAxisTable = []faultAxisCase{
 	// Not the endpoint's fault — healthy, just busy. Layer 6 owns these.
 	{2005, "NODE_RATE_LIMITED", SubCategoryRateLimit, true, "retryable AND rate limited"},
 	{2011, "NODE_LIMIT_EXCEEDED", SubCategoryRateLimit, false, "non-retryable AND rate limited"},
+	{2025, "NODE_HTTP2_RATE_LIMITED", SubCategoryRateLimit, true, "HTTP/2 ENHANCE_YOUR_CALM: held off, and a write cut off by it may have run (MAG-5487)"},
 
 	// Not the endpoint's fault — it answered truthfully about what it holds.
 	{2012, "NODE_RESOURCE_NOT_FOUND", SubCategoryDataScope, true, ""},
@@ -61,10 +62,14 @@ var faultAxisTable = []faultAxisCase{
 	{3303, "CHAIN_SOLANA_LEDGER_JUMP", SubCategoryDataScope, true, "missing due to ledger jump/snapshot"},
 	{3309, "CHAIN_SOLANA_BLOCK_STATUS_UNAVAILABLE", SubCategoryDataScope, true, ""},
 	{3311, "CHAIN_SOLANA_MIN_CONTEXT_SLOT_NOT_REACHED", SubCategoryDataScope, true, "this node's ledger does not reach that slot"},
+	{3348, "CHAIN_BITCOIN_TYPE_ERROR", SubCategoryDataScope, true, "bitcoind -3: versions disagree on some parameter types (MAG-5674)"},
 	{3331, "CHAIN_STARKNET_BLOCK_NOT_FOUND", SubCategoryDataScope, true, ""},
 	{3332, "CHAIN_STARKNET_TX_HASH_NOT_FOUND", SubCategoryDataScope, true, ""},
 	{3360, "CHAIN_NEAR_UNKNOWN_BLOCK", SubCategoryDataScope, true, "not found or garbage-collected"},
 	{3361, "CHAIN_NEAR_UNKNOWN_CHUNK", SubCategoryDataScope, true, ""},
+	{3345, "CHAIN_BITCOIN_INVALID_PARAMETER", SubCategoryDataScope, true, "bitcoind -8: the caller's parameter or this node's own state (MAG-4448)"},
+	{3346, "CHAIN_BITCOIN_INVALID_ADDRESS_OR_KEY", SubCategoryDataScope, true, "bitcoind -5: the caller's key or an object this node does not hold (MAG-4448)"},
+	{3302, "CHAIN_SOLANA_MISSING_LONG_TERM", SubCategoryDataScope, true, "Solana -32009: a not-found row, asked of one more provider (MAG-5279; was non-retryable)"},
 
 	// The endpoint's fault — it is telling us it is broken or not ready.
 	{2003, "NODE_INTERNAL_ERROR", SubCategoryNone, true, ""},
@@ -96,11 +101,17 @@ var faultAxisTable = []faultAxisCase{
 	// submission, and that is the client's call: ExecuteTransaction is stateful, so the router
 	// never re-sends a write. Non-retryable here keeps the answer out of the endpoint's score.
 	{2019, "NODE_ABORTED", SubCategoryNone, false, "validators' verdict on a Sui write; resubmitting is the client's call"},
+	{2020, "NODE_UNRECOGNIZED_ERROR", SubCategoryNodeCapability, true, "GraphQL: an error no row reads; when unsure, retry without blame (MAG-5121)"},
+	{2021, "NODE_URL_REFUSED", SubCategoryNone, true, "GraphQL: 404/405/redirect on the one url; the config is wrong (MAG-5121)"},
+	{2022, "NODE_UNLISTED_SERVER_ERROR", SubCategoryNone, true, "REST: a 5xx no status row names; a provider fault (MAG-5490)"},
+	{2023, "NODE_SUBSCRIPTION_LIMIT", SubCategoryNodeCapability, true, "CometBFT subscribe: the connection's cap, or already subscribed; the node's truthful limit"},
+	{2024, "NODE_SUBSCRIPTION_CAPACITY", SubCategoryNodeCapability, true, "CometBFT subscribe: the node serves as many subscribing clients as it allows; held off for subscriptions only"},
 	{3001, "CHAIN_NONCE_TOO_LOW", SubCategoryNone, false, ""},
 	{3002, "CHAIN_NONCE_TOO_HIGH", SubCategoryNone, false, ""},
 	{3003, "CHAIN_INSUFFICIENT_FUNDS", SubCategoryNone, false, ""},
 	{3004, "CHAIN_GAS_TOO_LOW", SubCategoryNone, false, ""},
 	{3207, "CHAIN_LOG_RESPONSE_TOO_LARGE", SubCategoryNone, false, "describes the query, not the node"},
+	{3208, "CHAIN_RESPONSE_TOO_LARGE", SubCategoryNone, false, "every node of the chain refuses the answer's size alike (CometBFT's chunked genesis)"},
 	{3005, "CHAIN_GAS_LIMIT_EXCEEDED", SubCategoryNone, false, ""},
 	{3006, "CHAIN_TX_UNDERPRICED", SubCategoryNone, false, ""},
 	{3007, "CHAIN_TX_ALREADY_KNOWN", SubCategoryNone, false, ""},
@@ -121,7 +132,6 @@ var faultAxisTable = []faultAxisCase{
 	{3106, "CHAIN_CONTRACT_SIZE_EXCEEDED", SubCategoryNone, false, ""},
 	{3107, "CHAIN_ACCOUNT_NOT_FOUND", SubCategoryNone, false, "non-retryable: the account exists nowhere"},
 	{3108, "CHAIN_ZKEVM_OUT_OF_COUNTERS", SubCategoryNone, false, ""},
-	{3302, "CHAIN_SOLANA_MISSING_LONG_TERM", SubCategoryNone, false, ""},
 	{3304, "CHAIN_SOLANA_BLOCKHASH_NOT_FOUND", SubCategoryNone, false, ""},
 	{3305, "CHAIN_SOLANA_SIMULATION_FAILED", SubCategoryNone, false, ""},
 	{3306, "CHAIN_SOLANA_SIGNATURE_VERIFY_FAILED", SubCategoryNone, false, ""},
@@ -145,14 +155,15 @@ var faultAxisTable = []faultAxisCase{
 	{3342, "CHAIN_BITCOIN_VERIFY_REJECTED", SubCategoryNone, false, ""},
 	{3343, "CHAIN_BITCOIN_ALREADY_IN_CHAIN", SubCategoryNone, false, ""},
 	{3344, "CHAIN_BITCOIN_WALLET_INSUFFICIENT_FUNDS", SubCategoryNone, false, ""},
+	{3347, "CHAIN_BITCOIN_DESERIALIZATION_ERROR", SubCategoryNone, false, "bitcoind -22: every node decodes the same bytes the same way (MAG-5674)"},
 	{3362, "CHAIN_NEAR_INVALID_SHARD_ID", SubCategoryNone, false, ""},
 }
 
 func TestFaultAxis_RegistryContract(t *testing.T) {
 	for _, tc := range faultAxisTable {
 		t.Run(tc.name, func(t *testing.T) {
-			le := getLavaError(tc.code)
-			require.NotEqual(t, LavaErrorUnknown, le, "code %d is not registered", tc.code)
+			le := getRouterError(tc.code)
+			require.NotEqual(t, RouterErrorUnknown, le, "code %d is not registered", tc.code)
 			require.Equal(t, tc.name, le.Name, "code %d changed name — this is an operator contract", tc.code)
 			require.Equal(t, tc.sub, le.SubCategory,
 				"%s fault axis moved. If deliberate, update this table and say why in the commit. %s", tc.name, tc.why)
@@ -168,7 +179,7 @@ func TestFaultAxis_RegistryContract(t *testing.T) {
 // of the Retryable flag — and stopping the retry would break the full-node-primary /
 // archive-backup routing that 2002 is the trigger for.
 func TestFaultAxis_CapabilityStillRetries(t *testing.T) {
-	le := getLavaError(LavaErrorNodeMethodNotSupported.Code)
+	le := getRouterError(RouterErrorNodeMethodNotSupported.Code)
 	require.True(t, le.Retryable, "2002 must stay retryable")
 	require.True(t, le.SubCategory.IsNodeCapability(), "and must carry the capability label")
 	require.False(t, le.SubCategory.IsUnsupportedMethod(),

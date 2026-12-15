@@ -11,7 +11,7 @@ import (
 
 // Registry events surface as metrics so a vendor cap tripping in production shows on a
 // dashboard instead of only in debug logs. Instrumented here, at the registry, so every
-// consumer path (re-verify, hot path, recovery probe, ws subscriptions) is covered
+// consumer path (re-verify, hot path, ws subscriptions) is covered
 // uniformly and a new consumer cannot forget to wire it. Registration is best-effort: an
 // existing collector is reused (tests, repeated init), and a failure never panics.
 var (
@@ -26,23 +26,46 @@ const (
 )
 
 func init() {
-	holdoffEvents = metrics.RegisterOrReuse(prometheus.DefaultRegisterer, prometheus.NewCounterVec(prometheus.CounterOpts{
+	holdoffEvents = metrics.RegisterOrReuse(prometheus.DefaultRegisterer, newHoldoffEvents(), metrics.KeepUnregisteredOnFailure)
+	holdoffDurations = metrics.RegisterOrReuse(prometheus.DefaultRegisterer, newHoldoffDurations(), metrics.KeepUnregisteredOnFailure)
+}
+
+func newHoldoffEvents() *prometheus.CounterVec {
+	return prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "smartrouter_rate_limit_holdoffs_total",
-		Help: "Rate-limit hold-off registry events: recorded (a 429 held an endpoint off), escalated (a vendor's hold-off widened to the provider name), cleared (an answer dropped the penalty).",
-	}, []string{"provider", "event"}), metrics.KeepUnregisteredOnFailure)
-	holdoffDurations = metrics.RegisterOrReuse(prometheus.DefaultRegisterer, prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Help: "Rate-limit hold-off registry events: recorded (a 429 held an endpoint off), escalated (a vendor's hold-off widened to the whole provider entry: its name on one chain and api-interface), cleared (an answer dropped the penalty).",
+	}, []string{"provider", "event"})
+}
+
+func newHoldoffDurations() *prometheus.HistogramVec {
+	return prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "smartrouter_rate_limit_holdoff_seconds",
 		Help:    "Applied hold-off durations, showing upstream Retry-After magnitudes against the exponential default.",
 		Buckets: []float64{15, 30, 60, 120, 300, 600, 1800, 3600},
-	}, []string{"provider"}), metrics.KeepUnregisteredOnFailure)
+	}, []string{"provider"})
+}
+
+// MetricCollectors returns a fresh, unregistered copy of the collectors this package registers at
+// init, for the telemetry catalog.
+func MetricCollectors() []prometheus.Collector {
+	return []prometheus.Collector{newHoldoffEvents(), newHoldoffDurations()}
+}
+
+// MetricUnits is the unit of each family MetricCollectors builds, for the telemetry catalog.
+var MetricUnits = map[string]metrics.FamilyUnit{
+	"smartrouter_rate_limit_holdoffs_total":  metrics.Unitless(metrics.UnitlessCount),
+	"smartrouter_rate_limit_holdoff_seconds": metrics.Measured(metrics.UnitSeconds),
 }
 
 // providerLabel makes a registry key safe as a metric label. The ws path keys the
 // registry by node URL, and node URLs can embed API keys in their path or query — those
 // must never become a Prometheus series. URL-shaped keys are reduced to scheme://host;
-// plain provider names pass through unchanged.
+// a ProviderKey is labelled with the provider name alone, as before it was scoped.
 func providerLabel(provider string) string {
 	if !strings.Contains(provider, "://") {
+		if i := strings.LastIndex(provider, providerScopeSeparator); i >= 0 {
+			return provider[i+len(providerScopeSeparator):]
+		}
 		return provider
 	}
 	u, err := url.Parse(provider)

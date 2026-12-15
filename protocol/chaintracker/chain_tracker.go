@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,18 +14,13 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/holdoff"
-	"github.com/magma-Devs/smart-router/protocol/lavasession"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	"github.com/magma-Devs/smart-router/utils"
 )
 
 // IChainTracker represents the interface for chain tracking functionality
 type IChainTracker interface {
-	// GetLatestBlockData returns block hashes for the specified block range and a specific block
-	GetLatestBlockData(fromBlock, toBlock, specificBlock int64) (latestBlock int64, requestedHashes []*BlockStore, changeTime time.Time, err error)
-
-	// GetLatestBlockNum returns the current latest block number and the time it was last changed
-	GetLatestBlockNum() (int64, time.Time)
-
 	// GetAtomicLatestBlockNum returns the current latest block number atomically
 	GetAtomicLatestBlockNum() int64
 
@@ -78,7 +73,7 @@ const (
 type ChainFetcher interface {
 	FetchLatestBlockNum(ctx context.Context) (int64, error)
 	FetchBlockHashByNum(ctx context.Context, blockNum int64) (string, error)
-	FetchEndpoint() lavasession.RPCProviderEndpoint
+	FetchEndpoint() routersession.RPCProviderEndpoint
 	CustomMessage(ctx context.Context, path string, data []byte, connectionType string, apiName string) ([]byte, error)
 }
 
@@ -99,26 +94,20 @@ func (cs *DefaultChainTrackerFetcher) FetchBlockHashByNum(ctx context.Context, b
 }
 
 type ChainTracker struct {
-	chainFetcher            ChainFetcher // used to communicate with the node
-	blocksToSave            uint64       // how many finalized blocks to keep
+	blocksToSave            uint64 // how many finalized blocks to keep
 	latestBlockNum          int64
 	blockQueueMu            sync.RWMutex
-	blocksQueue             []BlockStore                    // holds all past hashes up until latest block
-	forkCallback            func(int64)                     // a function to be called when a fork is detected
-	newLatestCallback       func(int64, int64, string)      // a function to be called when a new block is detected, from what block to what block including gaps
-	oldBlockCallback        func(latestBlockTime time.Time) // a function to be called when an old block is detected
+	blocksQueue             []BlockStore               // holds all past hashes up until latest block
+	forkCallback            func(int64)                // a function to be called when a fork is detected
+	newLatestCallback       func(int64, int64, string) // a function to be called when a new block is detected, from what block to what block including gaps
 	consistencyCallback     func(oldBlock int64, block int64)
 	fetchErrorCallback      func() // a function to be called when the latest-block fetch fails
 	serverBlockMemory       uint64
-	endpoint                lavasession.RPCProviderEndpoint
+	endpoint                routersession.RPCProviderEndpoint
 	blockCheckpointDistance uint64 // used to do something every X blocks
 	blockCheckpoint         uint64 // last time checkpoint was met
 	timer                   *time.Timer
-	latestChangeTime        time.Time
-	startupTime             time.Time
 
-	// initial config
-	averageBlockTime time.Duration
 	// flatPollInterval is the tracker's cadence: the poll runs at this interval capped at
 	// BACKOFF_MAX_TIME (HealthyPollInterval), slowed only by failure backoff. Always
 	// positive — NewChainTracker floors a non-positive config value to the average block
@@ -144,11 +133,13 @@ type ChainTracker struct {
 	// allows us to mock the chain fetcher for different use cases for example: Solana needs slot to block number
 	iChainFetcherWrapper IChainFetcherWrapper
 
-	// currentPollIntervalNanos publishes the interval updateTimer most recently scheduled: base
-	// cadence when healthy, stretched by exponentialBackoff when fetchFails > 0. fetchFails is
-	// goroutine-local, so this atomic is the only lock-free window into the live backoff state,
-	// surfaced by /debug/endpoint-state as PollIntervalMs (MAG-2395). Written only by the poll
-	// goroutine (updateTimer), read by any goroutine.
+	// currentPollIntervalNanos publishes the wait until the next poll as updateTimer last computed
+	// it: base cadence when healthy, stretched by exponentialBackoff when fetchFails > 0, or the
+	// remaining rate-limit hold-off when that is longer (the timer itself wakes at the cadence and
+	// re-reads the hold-off, MAG-4387). fetchFails is goroutine-local, so this atomic is the only
+	// lock-free window into the live backoff state, surfaced by /debug/endpoint-state as
+	// PollIntervalMs (MAG-2395). Written only by the poll goroutine (updateTimer), read by any
+	// goroutine.
 	currentPollIntervalNanos atomic.Int64
 	// rateLimitedUntil (unix nanos, 0 = none) is the instant until which the polled upstream is
 	// held off after a rate-limited fetch: the hold-off the registry applied — the upstream's
@@ -195,68 +186,12 @@ func FetchTimeout() time.Duration {
 	return max(10*time.Second, common.MinimumTimePerRelayDelay)
 }
 
-// this function returns block hashes of the blocks: [from block - to block] inclusive. an additional specific block hash can be provided. order is sorted ascending
-// it supports requests for [spectypes.LATEST_BLOCK-distance1, spectypes.LATEST_BLOCK-distance2)
-// spectypes.NOT_APPLICABLE in fromBlock or toBlock results in only returning specific block.
-// if specific block is spectypes.NOT_APPLICABLE it is ignored
-func (cs *ChainTracker) GetLatestBlockData(fromBlock, toBlock, specificBlock int64) (latestBlock int64, requestedHashes []*BlockStore, changeTime time.Time, err error) {
-	cs.blockQueueMu.RLock()
-	defer cs.blockQueueMu.RUnlock()
-
-	latestBlock = cs.GetAtomicLatestBlockNum()
-	// Head-only (MAG-2218): an empty queue is the steady state here, not a fault. Answer with
-	// the head and no hashes, the way DummyChainTracker does, rather than returning an error
-	// and logging at ERROR on every call. Chains in this mode must run with data reliability
-	// and finalization proofs off, since neither can be satisfied without hashes.
-	if cs.headOnly {
-		return latestBlock, []*BlockStore{}, cs.latestChangeTime, nil
-	}
-	if len(cs.blocksQueue) == 0 {
-		return latestBlock, nil, time.Time{}, utils.LavaFormatError("ChainTracker GetLatestBlockData had no blocks", nil, utils.Attribute{Key: "latestBlock", Value: latestBlock})
-	}
-	earliestBlockSaved := cs.getEarliestBlockUnsafe().Block
-	wantedBlocksData := WantedBlocksData{}
-	err = wantedBlocksData.New(fromBlock, toBlock, specificBlock, latestBlock, earliestBlockSaved)
-	if err != nil {
-		return latestBlock, nil, time.Time{}, utils.LavaFormatDebug("invalid input for GetLatestBlockData",
-			utils.LogAttr("err", err),
-			utils.LogAttr("fromBlock", fromBlock),
-			utils.LogAttr("toBlock", toBlock),
-			utils.LogAttr("specificBlock", specificBlock),
-			utils.LogAttr("latestBlock", latestBlock),
-			utils.LogAttr("earliestBlockSaved", earliestBlockSaved),
-		)
-	}
-
-	for _, blocksQueueIdx := range wantedBlocksData.IterationIndexes() {
-		blockStore := cs.blocksQueue[blocksQueueIdx]
-		if !wantedBlocksData.IsWanted(blockStore.Block) {
-			return latestBlock, nil, time.Time{}, utils.LavaFormatError("invalid wantedBlocksData Iteration", err, utils.Attribute{Key: "blocksQueueIdx", Value: blocksQueueIdx}, utils.Attribute{Key: "blockStore", Value: blockStore},
-				utils.Attribute{Key: "wantedBlocksData", Value: wantedBlocksData})
-		}
-		requestedHashes = append(requestedHashes, &blockStore)
-	}
-
-	return latestBlock, requestedHashes, cs.latestChangeTime, nil
-}
-
-// blockQueueMu must be locked
-func (cs *ChainTracker) getEarliestBlockUnsafe() BlockStore {
-	return cs.blocksQueue[0]
-}
-
 // blockQueueMu must be locked
 func (cs *ChainTracker) getLatestBlockUnsafe() BlockStore {
 	if len(cs.blocksQueue) == 0 {
 		return BlockStore{Hash: "BAD-HASH"}
 	}
 	return cs.blocksQueue[len(cs.blocksQueue)-1]
-}
-
-func (cs *ChainTracker) GetLatestBlockNum() (int64, time.Time) {
-	cs.blockQueueMu.RLock()
-	defer cs.blockQueueMu.RUnlock()
-	return atomic.LoadInt64(&cs.latestBlockNum), cs.latestChangeTime
 }
 
 func (cs *ChainTracker) GetAtomicLatestBlockNum() int64 {
@@ -286,30 +221,12 @@ func (cs *ChainTracker) advanceHeadOnly(latestBlock int64) {
 // reset, consistency pre-validation skips the lag check until the next poll
 // repopulates the value (validation_consistency.go treats endpointLatestBlock
 // <= 0 as "unknown, do not gate"). May be invoked concurrently with the poll
-// goroutine, so accesses outside this method's own locked region must go
-// through the locked helpers below.
+// goroutine; blockQueueMu is the lock both head writers (replaceBlocksQueue and
+// advanceHeadOnly) hold.
 func (cs *ChainTracker) ResetLatestBlock() {
 	cs.blockQueueMu.Lock()
 	defer cs.blockQueueMu.Unlock()
 	atomic.StoreInt64(&cs.latestBlockNum, 0)
-	cs.latestChangeTime = time.Time{}
-}
-
-// getLatestChangeTime/setLatestChangeTime serialize access to latestChangeTime.
-// The field used to be touched only by the poll goroutine, but ResetLatestBlock
-// and the locked readers in GetLatestBlockData/GetLatestBlockNum make it a
-// concurrent field. All paths outside an already-held blockQueueMu must go
-// through these helpers.
-func (cs *ChainTracker) getLatestChangeTime() time.Time {
-	cs.blockQueueMu.RLock()
-	defer cs.blockQueueMu.RUnlock()
-	return cs.latestChangeTime
-}
-
-func (cs *ChainTracker) setLatestChangeTime(t time.Time) {
-	cs.blockQueueMu.Lock()
-	defer cs.blockQueueMu.Unlock()
-	cs.latestChangeTime = t
 }
 
 // this function fetches all previous blocks from the node starting at the latest provided going backwards blocksToSave blocks
@@ -318,7 +235,7 @@ func (cs *ChainTracker) fetchAllPreviousBlocks(ctx context.Context, latestBlock 
 	newBlocksQueue := make([]BlockStore, int64(cs.blocksToSave))
 	currentLatestBlock := cs.GetAtomicLatestBlockNum()
 	if latestBlock < currentLatestBlock {
-		return "", utils.LavaFormatError("invalid latestBlock provided to fetch, it is older than the current state latest block", err, utils.Attribute{Key: "latestBlock", Value: latestBlock}, utils.Attribute{Key: "currentLatestBlock", Value: currentLatestBlock})
+		return "", utils.FormatError("invalid latestBlock provided to fetch, it is older than the current state latest block", err, utils.Attribute{Key: "latestBlock", Value: latestBlock}, utils.Attribute{Key: "currentLatestBlock", Value: currentLatestBlock})
 	}
 	readIndexDiff := latestBlock - currentLatestBlock
 	blocksQueueStartIndex, blocksQueueEndIndex, newQueueStartIndex := int64(0), int64(0), int64(0)
@@ -329,12 +246,12 @@ func (cs *ChainTracker) fetchAllPreviousBlocks(ctx context.Context, latestBlock 
 	blocksCopied := int64(cs.blocksToSave)
 	blocksCopied, blocksQueueLen, latestHash := cs.replaceBlocksQueue(latestBlock, newQueueStartIndex, blocksQueueStartIndex, blocksQueueEndIndex, newBlocksQueue, blocksCopied)
 	if blocksQueueLen < cs.blocksToSave {
-		return "", utils.LavaFormatError("fetchAllPreviousBlocks didn't save enough blocks in Chain Tracker", nil, utils.Attribute{Key: "blocksQueueLen", Value: blocksQueueLen})
+		return "", utils.FormatError("fetchAllPreviousBlocks didn't save enough blocks in Chain Tracker", nil, utils.Attribute{Key: "blocksQueueLen", Value: blocksQueueLen})
 	}
 	// only print logs if there is something interesting or we reached the checkpoint
 	if readIndexDiff > 1 || cs.blockCheckpoint+cs.blockCheckpointDistance < uint64(latestBlock) {
 		cs.blockCheckpoint = uint64(latestBlock)
-		utils.LavaFormatDebug("Chain Tracker Updated block hashes", utils.Attribute{Key: "latest_block", Value: latestBlock}, utils.Attribute{Key: "latestHash", Value: latestHash}, utils.Attribute{Key: "blocksQueueLen", Value: blocksQueueLen}, utils.Attribute{Key: "blocksQueried", Value: int64(cs.blocksToSave) - blocksCopied}, utils.Attribute{Key: "blocksKept", Value: blocksCopied}, utils.Attribute{Key: "ChainID", Value: cs.endpoint.ChainID}, utils.Attribute{Key: "ApiInterface", Value: cs.endpoint.ApiInterface}, utils.Attribute{Key: "nextBlocksUpdate", Value: cs.blockCheckpoint + cs.blockCheckpointDistance})
+		utils.FormatDebug("Chain Tracker Updated block hashes", utils.Attribute{Key: "latest_block", Value: latestBlock}, utils.Attribute{Key: "latestHash", Value: latestHash}, utils.Attribute{Key: "blocksQueueLen", Value: blocksQueueLen}, utils.Attribute{Key: "blocksQueried", Value: int64(cs.blocksToSave) - blocksCopied}, utils.Attribute{Key: "blocksKept", Value: blocksCopied}, utils.Attribute{Key: "ChainID", Value: cs.endpoint.ChainID}, utils.Attribute{Key: "ApiInterface", Value: cs.endpoint.ApiInterface}, utils.Attribute{Key: "nextBlocksUpdate", Value: cs.blockCheckpoint + cs.blockCheckpointDistance})
 	}
 	return latestHash, nil
 }
@@ -365,12 +282,12 @@ func (cs *ChainTracker) readHashes(latestBlock int64, ctx context.Context, block
 		blockNumToFetch := latestBlock - idx
 		newHashForBlock, err := cs.iChainFetcherWrapper.FetchBlockHashByNum(ctx, blockNumToFetch)
 		if err != nil {
-			return 0, 0, 0, utils.LavaFormatWarning("could not get block data in Chain Tracker", err, utils.Attribute{Key: "block", Value: blockNumToFetch}, utils.Attribute{Key: "ChainID", Value: cs.endpoint.ChainID}, utils.Attribute{Key: "ApiInterface", Value: cs.endpoint.ApiInterface})
+			return 0, 0, 0, utils.FormatWarning("could not get block data in Chain Tracker", cs.nodeError(err), utils.Attribute{Key: "block", Value: blockNumToFetch}, utils.Attribute{Key: "ChainID", Value: cs.endpoint.ChainID}, utils.Attribute{Key: "ApiInterface", Value: cs.endpoint.ApiInterface})
 		}
 		var foundOverlap bool
 		foundOverlap, blocksQueueStartIndex, blocksQueueEndIndex, newQueueStartIndex = cs.hashesOverlapIndexes(readIndexDiff, idx, blockNumToFetch, newHashForBlock)
 		if foundOverlap {
-			utils.LavaFormatDebug("Chain Tracker read a block Hash, and it existed, stopping fetch", utils.Attribute{Key: "block", Value: blockNumToFetch}, utils.Attribute{Key: "hash", Value: newHashForBlock}, utils.Attribute{Key: "KeptBlocks", Value: blocksQueueEndIndex - blocksQueueStartIndex}, utils.Attribute{Key: "ChainID", Value: cs.endpoint.ChainID}, utils.Attribute{Key: "ApiInterface", Value: cs.endpoint.ApiInterface})
+			utils.FormatDebug("Chain Tracker read a block Hash, and it existed, stopping fetch", utils.Attribute{Key: "block", Value: blockNumToFetch}, utils.Attribute{Key: "hash", Value: newHashForBlock}, utils.Attribute{Key: "KeptBlocks", Value: blocksQueueEndIndex - blocksQueueStartIndex}, utils.Attribute{Key: "ChainID", Value: cs.endpoint.ChainID}, utils.Attribute{Key: "ApiInterface", Value: cs.endpoint.ApiInterface})
 			break
 		}
 		// there is no existing hash for this block
@@ -392,7 +309,7 @@ func (cs *ChainTracker) hashesOverlapIndexes(readIndexDiff, newQueueIdx, fetched
 	if blocksQueueIdx > 0 && blocksQueueIdx <= savedBlocks-1 {
 		existingBlockStore := cs.blocksQueue[blocksQueueIdx]
 		if existingBlockStore.Block != fetchedBlockNum { // sanity
-			utils.LavaFormatError("mismatching blocksQueue Index and fetch index, blockStore isn't the right block", nil, utils.Attribute{
+			utils.FormatError("mismatching blocksQueue Index and fetch index, blockStore isn't the right block", nil, utils.Attribute{
 				Key: "block", Value: fetchedBlockNum,
 			}, utils.Attribute{Key: "existingBlockStore", Value: existingBlockStore},
 				utils.Attribute{Key: "blocksQueueIdx", Value: blocksQueueEnd}, utils.Attribute{Key: "newQueueIdx", Value: newQueueIdx}, utils.Attribute{Key: "readIndexDiff", Value: readIndexDiff})
@@ -401,7 +318,7 @@ func (cs *ChainTracker) hashesOverlapIndexes(readIndexDiff, newQueueIdx, fetched
 		if existingBlockStore.Hash == newHashForBlock { // means we already have that hash, since its a blockchain, this means all previous hashes are the same too
 			overwriteElements := blocksQueueIdx + 1
 			if overwriteElements < int64(cs.blocksToSave)-1-newQueueIdx || readIndexDiff > overwriteElements { // make sure that in the tail we updated and the existing block we have at least cs.blocksToSave
-				utils.LavaFormatError("mismatching blocksQueue Index and fetch index, there aren't enough blocks", nil, utils.Attribute{Key: "block", Value: fetchedBlockNum},
+				utils.FormatError("mismatching blocksQueue Index and fetch index, there aren't enough blocks", nil, utils.Attribute{Key: "block", Value: fetchedBlockNum},
 					utils.Attribute{Key: "existingBlockStore", Value: existingBlockStore},
 					utils.Attribute{Key: "overwriteElements", Value: overwriteElements}, utils.Attribute{Key: "newQueueIdx", Value: newQueueIdx}, utils.Attribute{Key: "readIndexDiff", Value: readIndexDiff})
 				return false, 0, 0, 0
@@ -442,7 +359,7 @@ func (cs *ChainTracker) gotNewBlock(newLatestBlock int64) (gotNewBlock bool) {
 }
 
 // this function is periodically called, it checks if there is a new block or a fork and fetches all necessary previous data in order to fill gaps if any.
-// if a new block or fork is not found, check the emergency mode.
+// a head that went backwards is reported through consistencyCallback.
 //
 // Returns skipped=true when the traffic gate suppressed the whole cycle (no upstream call, no
 // poll-health signal). The caller MUST treat a skip as distinct from a successful poll: a skip
@@ -486,15 +403,6 @@ func (cs *ChainTracker) fetchAllPreviousBlocksIfNecessary(ctx context.Context, f
 
 	newLatestBlock, err := cs.iChainFetcherWrapper.FetchLatestBlockNum(ctx)
 	if err != nil {
-		type wrappedError interface {
-			Unwrap() error
-		}
-		if wrapErr, ok := err.(wrappedError); ok {
-			// Check if the unwrapped error is a *net.OpError
-			if _, ok := wrapErr.Unwrap().(net.Error); ok {
-				cs.notUpdated()
-			}
-		}
 		if cs.fetchErrorCallback != nil {
 			cs.fetchErrorCallback()
 		}
@@ -513,15 +421,8 @@ func (cs *ChainTracker) fetchAllPreviousBlocksIfNecessary(ctx context.Context, f
 				// No hash to report: head-only keeps no block queue.
 				cs.newLatestCallback(prevLatest, newLatestBlock, "")
 			}
-			cs.setLatestChangeTime(time.Now())
 		} else if prevLatest > newLatestBlock && cs.consistencyCallback != nil {
 			cs.consistencyCallback(prevLatest, newLatestBlock)
-		} else if newLatestBlock == prevLatest {
-			// Same head as last cycle — feed the not-updated/emergency detection. The hashed
-			// path reaches this via `else if cs.oldBlockCallback != nil`; the guard is redundant
-			// because notUpdated() returns early on a nil callback, so call it unconditionally
-			// rather than duplicate the check.
-			cs.notUpdated()
 		}
 		return false, nil
 	}
@@ -529,7 +430,7 @@ func (cs *ChainTracker) fetchAllPreviousBlocksIfNecessary(ctx context.Context, f
 	gotNewBlock := cs.gotNewBlock(newLatestBlock)
 	forked, err := cs.forkChanged(ctx, newLatestBlock)
 	if err != nil {
-		return false, utils.LavaFormatDebugErr("could not fetchLatestBlock Hash in ChainTracker", err, utils.Attribute{Key: "block", Value: newLatestBlock}, utils.Attribute{Key: "endpoint", Value: cs.endpoint})
+		return false, utils.FormatDebugErr("could not fetchLatestBlock Hash in ChainTracker", cs.nodeError(err), utils.Attribute{Key: "block", Value: newLatestBlock}, utils.Attribute{Key: "endpoint", Value: cs.logName()})
 	}
 	prev_latest := cs.GetAtomicLatestBlockNum()
 	if gotNewBlock || forked {
@@ -541,7 +442,6 @@ func (cs *ChainTracker) fetchAllPreviousBlocksIfNecessary(ctx context.Context, f
 			if cs.newLatestCallback != nil {
 				cs.newLatestCallback(prev_latest, newLatestBlock, latestHash) // TODO: this is calling the latest hash only repeatedly, this is not precise, currently not used anywhere except for prints
 			}
-			cs.setLatestChangeTime(time.Now())
 		}
 		if forked {
 			if cs.forkCallback != nil {
@@ -552,26 +452,9 @@ func (cs *ChainTracker) fetchAllPreviousBlocksIfNecessary(ctx context.Context, f
 		if cs.consistencyCallback != nil {
 			cs.consistencyCallback(prev_latest, newLatestBlock)
 		}
-	} else if cs.oldBlockCallback != nil {
-		// if new block is not found we should check emergency mode
-		cs.notUpdated()
 	}
 
 	return false, err
-}
-
-func (cs *ChainTracker) notUpdated() {
-	// oldBlockCallback is optional and is never wired up in normal operation, so
-	// it is usually nil. With no callback there is nothing to notify; skip rather
-	// than dereference a nil func, which segfaults the tracker's poll goroutine.
-	if cs.oldBlockCallback == nil {
-		return
-	}
-	latestBlockTime := cs.getLatestChangeTime()
-	if latestBlockTime.IsZero() {
-		latestBlockTime = cs.startupTime
-	}
-	cs.oldBlockCallback(latestBlockTime)
 }
 
 // nextFetchFails returns the consecutive-poll-failure counter after one poll cycle. It is the ONE
@@ -598,8 +481,6 @@ func nextFetchFails(current uint64, skipped, failed bool) uint64 {
 
 // this function starts the fetching timer periodically checking by polling if updates are necessary
 func (cs *ChainTracker) start(ctx context.Context) error {
-	cs.setLatestChangeTime(time.Time{}) // we will discard the first change time, so this is uninitialized
-
 	err := cs.fetchInitDataWithRetry(ctx)
 	if err != nil {
 		if cs.timer != nil {
@@ -618,13 +499,29 @@ func (cs *ChainTracker) start(ctx context.Context) error {
 	// answer counts from that interval (MAG-4249), so a slow chain's first poll must not wait
 	// longer than its later ones.
 	cs.updateTimer(0)
-	utils.LavaFormatDebug("ChainTracker fetched init data successfully")
+	utils.FormatDebug("ChainTracker fetched init data successfully")
 	// Polls blocks and keeps a queue of them
 	go func() {
 		fetchFails := uint64(0)
 		for {
 			select {
 			case <-cs.timer.C:
+				// The timer wakes at the cadence, never at the end of a hold-off (updateTimer), so
+				// the hold-off is read here, as it stands now. While the url is held off nothing is
+				// sent — a poll into a standing limit re-arms a ban-type limit and is one more strike
+				// on the url — and the tracker wakes again one interval later to look again. A
+				// relay or probe answer that lifts the hold-off early therefore resumes the poll
+				// within one interval; a Retry-After the vendor named is still waited out in full,
+				// because the registry entry carries it (MAG-4387). fetchFails is left as it was:
+				// nothing was tried. The held wake re-checks at the base cadence, not the failure
+				// backoff: a refused poll counts as a failure, so a url whose own polls were refused
+				// would otherwise resume up to BACKOFF_MAX_TIME after an answer lifted the hold-off,
+				// and the probe would score its stale observation dead until then. The hold-off
+				// already paces the refusals; a wake that sends nothing costs nothing.
+				if cs.rateLimitHeldFor() > 0 {
+					cs.updateTimer(0)
+					continue
+				}
 				fetchTimeout := FetchTimeout()
 				fetchCtx, cancel := context.WithTimeout(ctx, fetchTimeout) // protect this flow from hanging code
 				skipped, err := cs.fetchAllPreviousBlocksIfNecessary(fetchCtx, false)
@@ -642,9 +539,9 @@ func (cs *ChainTracker) start(ctx context.Context) error {
 				cs.updateTimer(fetchFails)
 				if err != nil {
 					if fetchFails > maxFails {
-						utils.LavaFormatError("failed to fetch all previous blocks and was necessary", err, utils.Attribute{Key: "fetchFails", Value: fetchFails}, utils.Attribute{Key: "endpoint", Value: cs.endpoint.String()})
+						utils.FormatError("failed to fetch all previous blocks and was necessary", cs.nodeError(err), utils.Attribute{Key: "fetchFails", Value: fetchFails}, utils.Attribute{Key: "endpoint", Value: cs.logName()})
 					} else {
-						utils.LavaFormatDebug("failed to fetch all previous blocks", utils.Attribute{Key: "error", Value: err}, utils.Attribute{Key: "fetchFails", Value: fetchFails}, utils.Attribute{Key: "endpoint", Value: cs.endpoint.String()})
+						utils.FormatDebug("failed to fetch all previous blocks", utils.Attribute{Key: "error", Value: cs.nodeError(err)}, utils.Attribute{Key: "fetchFails", Value: fetchFails}, utils.Attribute{Key: "endpoint", Value: cs.logName()})
 					}
 				}
 			case req := <-cs.pollNowCh:
@@ -676,7 +573,7 @@ func (cs *ChainTracker) start(ctx context.Context) error {
 				// ban-type limit and add a strike (MAG-4165). It gets ErrorPollNowHeldOff — also the
 				// typed rate-limit error, the remaining wait as its Retry-After; nothing was sent, so
 				// nothing is recorded. An explicit PollNow (/debug/poll-now) goes through, as an explicit
-				// lava-select-provider outranks a relay hold-off: one asked-for request is the caller's call.
+				// router-select-provider outranks a relay hold-off: one asked-for request is the caller's call.
 				if heldFor := cs.rateLimitHeldFor(); req.respectHoldoff && heldFor > 0 {
 					req.resp <- common.RateLimited(fmt.Errorf("%w, %s left", ErrorPollNowHeldOff, heldFor.Round(time.Second)), heldFor)
 					continue
@@ -708,10 +605,16 @@ func (cs *ChainTracker) start(ctx context.Context) error {
 	return nil
 }
 
+// updateTimer schedules the next wake. The timer runs at the cadence alone; a rate-limit hold-off
+// is not folded into it, because the poll goroutine reads the hold-off when the timer fires and
+// skips the poll while it stands. Arming one timer with the whole hold-off is what froze the poll
+// for the hold-off's full length after an answer had already lifted it (MAG-4387). What is
+// published for /debug/endpoint-state is the wait until the next poll as known now: the cadence,
+// or the remaining hold-off when that is longer (MAG-2395).
 func (cs *ChainTracker) updateTimer(fetchFails uint64) {
-	interval := cs.computePollInterval(fetchFails)
-	cs.currentPollIntervalNanos.Store(int64(interval)) // publish live cadence for /debug/endpoint-state (MAG-2395)
-	cs.timer = time.NewTimer(interval)
+	cadence := cs.pollCadence(fetchFails)
+	cs.currentPollIntervalNanos.Store(int64(cs.floorWithRetryAfter(cadence)))
+	cs.timer = time.NewTimer(cadence)
 }
 
 // ResetBackoff clears the failure backoff so the next dedicated poll fires at base cadence. It is
@@ -809,19 +712,22 @@ func HealthyPollInterval(flatPollInterval time.Duration) time.Duration {
 	return exponentialBackoff(flatPollInterval, 0)
 }
 
-// computePollInterval is the interval the next dedicated poll waits.
+// pollCadence is the interval the next dedicated poll waits, before the rate-limit floor.
 //
 // A flat tracker's cadence is FIXED: flatPollInterval (avgBlockTime/divisor) capped at
 // BACKOFF_MAX_TIME (HealthyPollInterval), stretched only by exponentialBackoff on consecutive
-// failures and floored by a standing rate-limit hold-off.
+// failures.
 //
 // The legacy adaptive tiers that used to live here are gone (MAG-4398). They scheduled from a
 // block-gap sweep and were reachable only with flatPollInterval == 0, which no caller leaves:
 // the serving path (endpointstate) always resolves a positive interval, the global tracker that
 // once used the tiers went with MAG-2160 / Topic C, and the sweep had no test left after
 // PR #522 removed its only one.
-func (cs *ChainTracker) computePollInterval(fetchFails uint64) time.Duration {
-	return cs.floorWithRetryAfter(exponentialBackoff(cs.flatPollInterval, fetchFails))
+//
+// updateTimer publishes this floored by a standing rate-limit hold-off, which is when the next
+// poll can happen; the timer itself runs at the cadence and re-reads the hold-off on each wake.
+func (cs *ChainTracker) pollCadence(fetchFails uint64) time.Duration {
+	return exponentialBackoff(cs.flatPollInterval, fetchFails)
 }
 
 // noteFetchOutcome keeps the rate-limit floor current and the shared hold-off registry
@@ -839,7 +745,9 @@ func (cs *ChainTracker) computePollInterval(fetchFails uint64) time.Duration {
 // (docs/RATE-LIMIT-HOLDOFF.md, MAG-4165). Returns the hold-off applied to a rate-limited fetch,
 // 0 for any other outcome, so the start path can hand it to whoever retries the start.
 func (cs *ChainTracker) noteFetchOutcome(err error) time.Duration {
-	if errors.Is(err, common.StatusCodeError429) {
+	// A server's HTTP/2 ENHANCE_YOUR_CALM is a rate refusal too, though it carries no status and the
+	// connection rows below would read it as a connection error that clears nothing (MAG-5866).
+	if common.RefusedForRate(err) {
 		wait, _ := common.RetryAfterFrom(err)
 		if cs.rateLimitHoldoff != nil {
 			// The url-only key, never the relay path's (provider, url): relay selection holds a
@@ -869,7 +777,9 @@ func (cs *ChainTracker) noteFetchOutcome(err error) time.Duration {
 // re-polled at the backoff's 60s ceiling. The hold-off is rateLimitHeldFor: whatever the
 // registry holds for the url right now — this tracker's own 429s, a relay's, a probe's or a
 // subscription's hold-off, or the provider-wide escalation. The vendor said stop, whoever it
-// said it to. It never shortens an interval.
+// said it to. It never shortens an interval. It answers "when can the next poll happen, as of
+// now"; the poll goroutine enforces it by re-reading the hold-off each time the timer fires, so an
+// answer that lifts the hold-off early is honoured at the next wake (MAG-4387).
 func (cs *ChainTracker) floorWithRetryAfter(interval time.Duration) time.Duration {
 	return max(interval, cs.rateLimitHeldFor())
 }
@@ -895,18 +805,12 @@ func (cs *ChainTracker) rateLimitHeldFor() time.Duration {
 // holdoffReadyAt is when the registry stops holding this tracker's url off, the zero time when
 // it does not: the later of the url-only entry (this tracker's own 429s, a WS or gRPC
 // subscription's) and the relay path's (provider, url) entry, which also carries the provider
-// escalation.
+// escalation. The probe loop reads the same pair through holdoff.Registry.URLReadyAt.
 func (cs *ChainTracker) holdoffReadyAt() time.Time {
 	if cs.rateLimitHoldoff == nil {
 		return time.Time{}
 	}
-	readyAt := cs.rateLimitHoldoff.ReadyAt(cs.holdoffURL, cs.holdoffURL)
-	if cs.holdoffProvider != cs.holdoffURL {
-		if relayReadyAt := cs.rateLimitHoldoff.ReadyAt(cs.holdoffProvider, cs.holdoffURL); relayReadyAt.After(readyAt) {
-			readyAt = relayReadyAt
-		}
-	}
-	return readyAt
+	return cs.rateLimitHoldoff.URLReadyAt(cs.holdoffProvider, cs.holdoffURL)
 }
 
 // waitOutRateLimitHoldoff blocks until the registry stops holding this endpoint off, or ctx
@@ -927,95 +831,128 @@ func (cs *ChainTracker) waitOutRateLimitHoldoff(ctx context.Context) error {
 	if wait <= 0 {
 		return nil
 	}
-	utils.LavaFormatInfo("ChainTracker first fetch waits out a rate-limit hold-off",
-		utils.LogAttr("endpoint", cs.endpoint.String()),
+	utils.FormatInfo("ChainTracker first fetch waits out a rate-limit hold-off",
+		utils.LogAttr("endpoint", cs.logName()),
 		utils.LogAttr("wait", wait.Round(time.Second)),
 	)
 	return sleepCtx(ctx, wait)
 }
 
-func (cs *ChainTracker) fetchInitDataWithRetry(ctx context.Context) (err error) {
-	var newLatestBlock int64
-	for idx := 0; idx < initRetriesCount+1; idx++ {
+// retryInitFetch runs one init step, fetch, until it answers or its attempts are spent: the
+// first attempt and initRetriesCount retries. Both init steps (the head, then the previous
+// blocks) go through here, so they get the same attempts and the same spacing; they used to be
+// two loops that had drifted one attempt apart (MAG-5022).
+//
+// MAG-2159 finding 3: failed attempts on a per-endpoint (flat) tracker are spaced
+// flatPollInterval apart so a failing endpoint cannot burst the upstream at startup.
+// Cancellation stays prompt (sleepCtx returns at once on ctx.Done), and there is no delay after
+// the last attempt. Every outcome informs the rate-limit floor and the hold-off registry, as a
+// poll's does, and a rate-limited attempt ends the burst at once: another attempt now would re-arm
+// a ban-type limit. The applied hold-off rides the error as its Retry-After, so the caller retrying
+// the start (endpointstate.startTrackerWithRetry) waits it out with the tracker in retrying_start
+// naming the 429, not sleeping inside StartAndServe where the state would read "starting" with no
+// error for the whole wait.
+//
+// The spent-attempts failure is returned, not logged at ERROR. The one production caller
+// retries the start for as long as the endpoint is down and warns once per attempt with this
+// error (startTrackerWithRetry), so an ERROR here described a dead endpoint, a non-fatal
+// condition the router handles, as "critical" every 30 s or less for the whole outage.
+//
+// The returned error is built here and only logged at debug. A Format* call whose level is
+// off returns the bare cause, so at the router's default --log-level (info) the step, the
+// attempts and the timeout suggestion would have reached neither that WARN nor the tracker's
+// retrying_start state. The endpoint stays out of the text: the WARN names it.
+func (cs *ChainTracker) retryInitFetch(ctx context.Context, step string, fetch func(context.Context) error) error {
+	var err error
+	for attempt := 0; attempt <= initRetriesCount; attempt++ {
 		if err = cs.waitOutRateLimitHoldoff(ctx); err != nil {
 			return err
 		}
-		newLatestBlock, err = cs.iChainFetcherWrapper.FetchLatestBlockNum(ctx)
-		// Every init outcome informs the rate-limit floor and the registry, as a poll's does.
+		err = fetch(ctx)
 		heldFor := cs.noteFetchOutcome(err)
 		if err == nil {
+			return nil
+		}
+		// The same question noteFetchOutcome asks: a server's HTTP/2 ENHANCE_YOUR_CALM, which carries
+		// no status, ends the burst as a 429 does, typed as one with the hold-off it applied (MAG-5866).
+		if common.RefusedForRate(err) {
+			return utils.FormatWarning("chain tracker init: upstream rate-limited the "+step+", backing off", common.RateLimited(cs.nodeError(err), heldFor), utils.Attribute{Key: "endpoint", Value: cs.logName()})
+		}
+		if attempt == initRetriesCount {
 			break
 		}
-		if errors.Is(err, common.StatusCodeError429) {
-			// The upstream refused for rate: the burst ends here. Another attempt now would
-			// re-arm a ban-type limit. The applied hold-off rides the error as its Retry-After, so
-			// the caller retrying the start (endpointstate.startTrackerWithRetry) waits it out with
-			// the tracker in retrying_start naming the 429 — not sleeping inside StartAndServe,
-			// where the state would read "starting" with no error for the whole wait.
-			return utils.LavaFormatWarning("chain tracker init: upstream rate-limited the first fetch, backing off", common.RateLimited(err, heldFor), utils.Attribute{Key: "endpoint", Value: cs.endpoint.String()})
-		}
-		utils.LavaFormatDebug("failed fetching block num data on chain tracker init, retry", utils.Attribute{Key: "retry Num", Value: idx}, utils.Attribute{Key: "endpoint", Value: cs.endpoint})
-		// MAG-2159 finding 3: space out failed init retries for per-endpoint (flat) trackers
-		// so a failing endpoint cannot burst the upstream at startup. Cancellation stays
-		// prompt (sleepCtx returns immediately on ctx.Done). No delay after the last attempt.
-		if cs.flatPollInterval > 0 && idx < initRetriesCount {
+		utils.FormatDebug("chain tracker init: "+step+" failed, retrying",
+			utils.Attribute{Key: "attempt", Value: attempt + 1},
+			utils.Attribute{Key: "error", Value: cs.nodeError(err)},
+			utils.Attribute{Key: "endpoint", Value: cs.logName()},
+		)
+		if cs.flatPollInterval > 0 {
 			if ctxErr := sleepCtx(ctx, cs.flatPollInterval); ctxErr != nil {
 				return ctxErr
 			}
 		}
 	}
+	failure := fmt.Errorf("chain tracker init: failed fetching data from the node: %s failed after %d attempts: %w", step, initRetriesCount+1, cs.nodeError(err))
+	if errors.Is(err, common.ContextDeadlineExceededError) {
+		failure = fmt.Errorf("%w (suggestion: consider increasing the timeout configuration in the 'node-url' config option; the initial HTTPS/WSS communication sometimes takes a long time to establish a connection)", failure)
+	}
+	utils.FormatDebug(failure.Error(), utils.Attribute{Key: "endpoint", Value: cs.logName()})
+	return failure
+}
+
+// logName names the tracker's node urls in its log lines by their fingerprints
+// (metrics.NodeLogName): one tracker polls a url for every provider that lists it.
+func (cs *ChainTracker) logName() string {
+	names := make([]string, 0, len(cs.endpoint.NodeUrls))
+	for _, url := range cs.endpoint.NodeUrls {
+		names = append(names, metrics.NodeLogName("", url.Url))
+	}
+	return strings.Join(names, ", ")
+}
+
+// nodeError is err with each of the tracker's node urls named by its fingerprint
+// (metrics.NodeError).
+func (cs *ChainTracker) nodeError(err error) error {
+	for _, url := range cs.endpoint.NodeUrls {
+		err = metrics.NodeError(err, "", url.Url)
+	}
+	return err
+}
+
+func (cs *ChainTracker) fetchInitDataWithRetry(ctx context.Context) error {
+	var newLatestBlock int64
+	err := cs.retryInitFetch(ctx, "head fetch", func(ctx context.Context) (err error) {
+		newLatestBlock, err = cs.iChainFetcherWrapper.FetchLatestBlockNum(ctx)
+		return err
+	})
 	if err != nil {
-		// Add suggestion if error is due to context deadline exceeded
-		if errors.Is(err, common.ContextDeadlineExceededError) {
-			utils.LavaFormatError("suggestion -- If you encounter a 'context deadline exceeded' error, consider increasing the timeout configuration in the 'node-url' config option. Sometimes, the initial HTTPS/WSS communication takes a long time to establish a connection.", nil)
-		}
-		return utils.LavaFormatError("critical -- failed fetching data from the node, chain tracker creation error", err, utils.Attribute{Key: "endpoint", Value: cs.endpoint})
+		return err
 	}
 	// Head-only (MAG-2218): there is no hash to seed a block queue with, and retrying
-	// fetchAllPreviousBlocks would exhaust its attempts and return the "chain tracker creation
-	// error" below — which start() propagates, leaving startTrackerWithRetry looping forever on a
-	// chain that is in fact healthy. Publish the head we just fetched and finish init.
+	// fetchAllPreviousBlocks would exhaust its attempts and return the init failure below, which
+	// start() propagates, leaving startTrackerWithRetry looping forever on a chain that is in fact
+	// healthy. Publish the head we just fetched and finish init.
 	if cs.headOnly {
 		// A reply can parse cleanly and still carry no usable height: an SVM result object with
 		// no context.slot unmarshals to slot 0 with a nil error. Nothing below this branch would
 		// catch it, so reject it here — publishing head 0 and reporting the tracker started
 		// leaves an endpoint whose tip reads as "unknown" to consistency pre-validation.
 		if newLatestBlock <= 0 {
-			return utils.LavaFormatError("critical -- node reported no usable latest block, chain tracker creation error", nil,
+			return utils.FormatError("critical -- node reported no usable latest block, chain tracker creation error", nil,
 				utils.Attribute{Key: "latestBlock", Value: newLatestBlock},
-				utils.Attribute{Key: "endpoint", Value: cs.endpoint})
+				utils.Attribute{Key: "endpoint", Value: cs.logName()})
 		}
 		cs.advanceHeadOnly(newLatestBlock)
-		cs.setLatestChangeTime(time.Now())
 		cs.lastRealPoll = time.Now() // the init fetch is this tracker's first real poll
 		return nil
 	}
 
-	for idx := 0; idx < initRetriesCount; idx++ {
-		_, err = cs.fetchAllPreviousBlocks(ctx, newLatestBlock)
-		if err == nil {
-			break
-		}
-		if errors.Is(err, common.StatusCodeError429) {
-			// Same rule as the head fetch: a rate limit ends the burst, and the applied hold-off
-			// rides the error for the start retry to wait out.
-			heldFor := cs.noteFetchOutcome(err)
-			return utils.LavaFormatWarning("chain tracker init: upstream rate-limited the block fetch, backing off", common.RateLimited(err, heldFor), utils.Attribute{Key: "endpoint", Value: cs.endpoint.String()})
-		}
-		utils.LavaFormatDebug("failed fetching data on chain tracker init, retry", utils.Attribute{Key: "retry Num", Value: idx}, utils.Attribute{Key: "endpoint", Value: cs.endpoint.String()})
-		// MAG-2159 finding 3: same startup spacing for the previous-blocks init retries.
-		if cs.flatPollInterval > 0 && idx < initRetriesCount-1 {
-			if ctxErr := sleepCtx(ctx, cs.flatPollInterval); ctxErr != nil {
-				return ctxErr
-			}
-		}
-	}
+	err = cs.retryInitFetch(ctx, "block fetch", func(ctx context.Context) error {
+		_, err := cs.fetchAllPreviousBlocks(ctx, newLatestBlock)
+		return err
+	})
 	if err != nil {
-		// Add suggestion if error is due to context deadline exceeded
-		if errors.Is(err, common.ContextDeadlineExceededError) {
-			utils.LavaFormatError("suggestion -- If you encounter a 'context deadline exceeded' error, consider increasing the timeout configuration in the 'node-url' config option. Sometimes, the initial HTTPS/WSS communication takes a long time to establish a connection.", nil)
-		}
-		return utils.LavaFormatError("critical -- failed fetching data from the node, chain tracker creation error", err, utils.Attribute{Key: "endpoint", Value: cs.endpoint})
+		return err
 	}
 	cs.lastRealPoll = time.Now() // the init fetch is this tracker's first real poll
 	return nil
@@ -1043,7 +980,7 @@ func newCustomChainTracker(chainFetcher ChainFetcher, config ChainTrackerConfig)
 	flatPollInterval := config.FlatPollInterval
 	if flatPollInterval <= 0 {
 		flatPollInterval = config.AverageBlockTime
-		utils.LavaFormatInfo("chain tracker given no poll interval, polling once per average block time",
+		utils.FormatInfo("chain tracker given no poll interval, polling once per average block time",
 			utils.LogAttr("chainID", config.ChainId),
 			utils.LogAttr("pollInterval", flatPollInterval),
 		)
@@ -1056,7 +993,7 @@ func newCustomChainTracker(chainFetcher ChainFetcher, config ChainTrackerConfig)
 	}
 
 	if chainFetcher == nil {
-		utils.LavaFormatFatal("can't start chainTracker with nil chainFetcher argument", nil)
+		utils.FormatFatal("can't start chainTracker with nil chainFetcher argument", nil)
 	}
 	endpoint := chainFetcher.FetchEndpoint()
 
@@ -1080,15 +1017,11 @@ func newCustomChainTracker(chainFetcher ChainFetcher, config ChainTrackerConfig)
 		consistencyCallback:     config.ConsistencyCallback,
 		forkCallback:            config.ForkCallback,
 		newLatestCallback:       config.NewLatestCallback,
-		oldBlockCallback:        config.OldBlockCallback,
 		fetchErrorCallback:      config.FetchErrorCallback,
 		blocksToSave:            config.BlocksToSave,
-		chainFetcher:            chainFetcher,
 		latestBlockNum:          0,
 		serverBlockMemory:       config.ServerBlockMemory,
 		blockCheckpointDistance: config.BlocksCheckpointDistance,
-		startupTime:             time.Now(),
-		averageBlockTime:        config.AverageBlockTime,
 		flatPollInterval:        flatPollInterval,
 		headOnly:                config.HeadOnlyTracking,
 		relayTipFresh:           config.RelayTipFresh,
@@ -1105,11 +1038,11 @@ func newCustomChainTracker(chainFetcher ChainFetcher, config ChainTrackerConfig)
 	// before the first poll reschedules it. See CurrentPollInterval / updateTimer (MAG-2395).
 	chainTracker.currentPollIntervalNanos.Store(int64(flatPollInterval))
 
-	switch config.ChainId {
-	// TODO: we can do it better by creating a spec fields for custom trackers.
-	// By applying a name SVM for example
-	case "SOLANA", "SOLANAT", "KOII", "KOIIT":
-		utils.LavaFormatInfo("using SVMChainTracker", utils.Attribute{Key: "chainID", Value: config.ChainId}, utils.Attribute{Key: "headOnly", Value: config.HeadOnlyTracking})
+	// The wrapper comes from fetcherWrapperKindByChainID (fetcher_wrapper_table.go); a chain
+	// with no entry there gets the default wrapper.
+	switch fetcherWrapperKindByChainID[config.ChainId] {
+	case FetcherWrapperSVM:
+		utils.FormatDebug("using SVMChainTracker", utils.Attribute{Key: "chainID", Value: config.ChainId}, utils.Attribute{Key: "headOnly", Value: config.HeadOnlyTracking})
 		svm := &SVMChainTracker{
 			dataFetcher:  chainTracker,
 			chainFetcher: chainFetcher,
@@ -1121,11 +1054,11 @@ func newCustomChainTracker(chainFetcher ChainFetcher, config ChainTrackerConfig)
 		if !config.HeadOnlyTracking {
 			slotCache, err := ristretto.NewCache(&ristretto.Config[int64, int64]{NumCounters: CacheNumCounters, MaxCost: CacheMaxCost, BufferItems: 64, IgnoreInternalCost: true})
 			if err != nil {
-				utils.LavaFormatFatal("could not create cache", err)
+				utils.FormatFatal("could not create cache", err)
 			}
 			hashCache, err := ristretto.NewCache(&ristretto.Config[int64, string]{NumCounters: CacheNumCounters, MaxCost: CacheMaxCost, BufferItems: 64, IgnoreInternalCost: true})
 			if err != nil {
-				utils.LavaFormatFatal("could not create cache", err)
+				utils.FormatFatal("could not create cache", err)
 			}
 			svm.slotCache = slotCache
 			svm.hashCache = hashCache
@@ -1142,7 +1075,7 @@ func newCustomChainTracker(chainFetcher ChainFetcher, config ChainTrackerConfig)
 
 func NewChainTracker(ctx context.Context, chainFetcher ChainFetcher, config ChainTrackerConfig) (chainTracker IChainTracker, err error) {
 	if !rand.Initialized() {
-		utils.LavaFormatFatal("can't start chainTracker with nil rand source", nil)
+		utils.FormatFatal("can't start chainTracker with nil rand source", nil)
 	}
 	err = config.validate()
 	if err != nil {

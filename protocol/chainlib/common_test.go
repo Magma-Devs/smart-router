@@ -127,154 +127,6 @@ func TestConvertToJsonError(t *testing.T) {
 	}
 }
 
-// TestConvertToJsonRpcError verifies the spec-compliant JSON-RPC 2.0 error
-// envelope: `error` is an Object with code/message, not a stringified envelope.
-// Regression coverage for MAG-1866.
-func TestConvertToJsonRpcError(t *testing.T) {
-	t.Parallel()
-
-	rawErrMsg := `{"Error_GUID":"3789588031954078542","Error":"Selected provider not available {selectedProvider:quicknode1,validProviders:google1,GUID:3789588031954078542}"}`
-	reqBody := []byte(`{"jsonrpc":"2.0","id":42,"method":"engine_getPayloadV3","params":[]}`)
-
-	result := convertToJsonRpcError(rawErrMsg, reqBody)
-
-	var parsed map[string]any
-	if err := json.Unmarshal(result, &parsed); err != nil {
-		t.Fatalf("result is not valid JSON: %v. Result: %s", err, result)
-	}
-
-	if v, _ := parsed["jsonrpc"].(string); v != "2.0" {
-		t.Errorf("expected jsonrpc=\"2.0\", got %v", parsed["jsonrpc"])
-	}
-	// id must round-trip the request id as a JSON number.
-	if v, _ := parsed["id"].(float64); v != 42 {
-		t.Errorf("expected id=42, got %v (%T)", parsed["id"], parsed["id"])
-	}
-
-	errObj, ok := parsed["error"].(map[string]any)
-	if !ok {
-		t.Fatalf("error must be an Object per JSON-RPC 2.0 §5.1, got %T: %v", parsed["error"], parsed["error"])
-	}
-	if code, _ := errObj["code"].(float64); int(code) != -32000 {
-		t.Errorf("expected error.code=-32000, got %v", errObj["code"])
-	}
-	msg, _ := errObj["message"].(string)
-	if msg == "" {
-		t.Errorf("error.message must be a non-empty string, got %v", errObj["message"])
-	}
-	if !strings.Contains(msg, "Selected provider not available") {
-		t.Errorf("error.message should preserve inner error context, got %q", msg)
-	}
-	data, ok := errObj["data"].(map[string]any)
-	if !ok {
-		t.Fatalf("error.data must be an Object, got %T", errObj["data"])
-	}
-	if g, _ := data["guid"].(string); g != "3789588031954078542" {
-		t.Errorf("expected data.guid to be preserved, got %v", data["guid"])
-	}
-}
-
-// TestConvertToJsonRpcError_FallbackOnUnparseable verifies that when the raw
-// error message is not the expected GetUniqueGuidResponseForError shape, the
-// envelope still passes JSON-RPC 2.0 validation.
-func TestConvertToJsonRpcError_FallbackOnUnparseable(t *testing.T) {
-	t.Parallel()
-
-	result := convertToJsonRpcError("plain text error, not JSON", []byte(`{}`))
-	var parsed map[string]any
-	if err := json.Unmarshal(result, &parsed); err != nil {
-		t.Fatalf("result is not valid JSON: %v", err)
-	}
-	errObj, ok := parsed["error"].(map[string]any)
-	if !ok {
-		t.Fatalf("error must be an Object, got %T", parsed["error"])
-	}
-	code, ok := errObj["code"].(float64)
-	if !ok {
-		t.Fatalf("error.code must be a number, got %T", errObj["code"])
-	}
-	if int(code) != -32000 {
-		t.Errorf("expected error.code=-32000, got %v", errObj["code"])
-	}
-	if msg, _ := errObj["message"].(string); msg != "plain text error, not JSON" {
-		t.Errorf("expected raw message to pass through, got %q", msg)
-	}
-	// id absent in request body → null in response (still spec-valid).
-	if v, exists := parsed["id"]; !exists || v != nil {
-		t.Errorf("expected id=null when request has no id, got %v", v)
-	}
-}
-
-// TestConvertToJsonRpcError_MaskedModeOmitsErrorField covers the
-// ReturnMaskedErrors=true path where GetUniqueGuidResponseForError elides
-// the Error field via ,omitempty. Without the masked-mode branch in the
-// helper, error.message would surface the raw `{"Error_GUID":"..."}`
-// envelope — defeating the spec-compliance goal one layer in.
-func TestConvertToJsonRpcError_MaskedModeOmitsErrorField(t *testing.T) {
-	t.Parallel()
-
-	// Masked-mode envelope: Error_GUID only, Error elided by ,omitempty.
-	rawErrMsg := `{"Error_GUID":"3789588031954078542"}`
-	reqBody := []byte(`{"jsonrpc":"2.0","id":42,"method":"engine_getPayloadV3","params":[]}`)
-
-	result := convertToJsonRpcError(rawErrMsg, reqBody)
-
-	var parsed map[string]any
-	if err := json.Unmarshal(result, &parsed); err != nil {
-		t.Fatalf("result is not valid JSON: %v. Result: %s", err, result)
-	}
-
-	errObj, ok := parsed["error"].(map[string]any)
-	if !ok {
-		t.Fatalf("error must be an Object, got %T", parsed["error"])
-	}
-	msg, _ := errObj["message"].(string)
-	if msg == "" {
-		t.Errorf("error.message must be non-empty")
-	}
-	if strings.Contains(msg, "Error_GUID") || strings.Contains(msg, "{") {
-		t.Errorf("error.message must not leak the raw JSON envelope under masking; got %q", msg)
-	}
-	// data.guid is still useful debugging info even when message is generic.
-	data, ok := errObj["data"].(map[string]any)
-	if !ok {
-		t.Fatalf("error.data must be an Object, got %T", errObj["data"])
-	}
-	if g, _ := data["guid"].(string); g != "3789588031954078542" {
-		t.Errorf("expected data.guid to be preserved under masking, got %v", data["guid"])
-	}
-}
-
-func TestAddAttributeToError(t *testing.T) {
-	t.Parallel()
-
-	testTable := []struct {
-		name         string
-		key          string
-		value        string
-		errorMessage string
-		expected     string
-	}{
-		{
-			name:         "Valid conversion",
-			key:          "key1",
-			value:        "value1",
-			errorMessage: `"errorKey": "error_value"`,
-			expected:     `"errorKey": "error_value", "key1": "value1"`,
-		},
-	}
-
-	for _, testCase := range testTable {
-		t.Run(testCase.name, func(t *testing.T) {
-			t.Parallel()
-			result := addAttributeToError(testCase.key, testCase.value, testCase.errorMessage)
-			if result != testCase.expected {
-				t.Errorf("addAttributeToError(%q, %q, %q) = %q; expected %q", testCase.key, testCase.value, testCase.errorMessage, result, testCase.expected)
-			}
-		})
-	}
-}
-
 func TestExtractDappIDFromWebsocketConnection(t *testing.T) {
 	testCases := []struct {
 		name     string
@@ -547,37 +399,64 @@ func TestGetServiceApis(t *testing.T) {
 	require.Equal(t, 3, enabled)
 }
 
-// utxoFamilyChainIDsForTest lists every chain id isUTXOFamily accepts. Derived from the
-// production set rather than restated, so the null-body regression below cannot silently
-// stop covering a chain that gets added later. TestIsUTXOFamily pins what that set is
-// allowed to contain.
-var utxoFamilyChainIDsForTest = func() []string {
-	ids := make([]string, 0, len(utxoFamilyChainIDs))
-	for id := range utxoFamilyChainIDs {
-		ids = append(ids, id)
+// utxoTestSpecs is the BTC-derived part of the lava-specs catalog (main 4bbb5e9), each spec with
+// what it imports, beside specs that must not take the UTXO path. The UTXO tests register it the way
+// the router registers the catalog it loads, so they need no lava-specs checkout;
+// TestEveryLavaSpecHasAChainFamily (protocol/common) holds the real catalog to the same rule.
+var utxoTestSpecs = func() map[string]spectypes.Spec {
+	imports := map[string][]string{
+		"BTC": nil, "BTCT": {"BTC"}, "BTCT4": {"BTC"}, "BTCS": {"BTC"}, // btc.json
+		"LTC": {"BTC"}, "LTCT": {"LTC"}, // litecoin.json
+		"DOGE": {"BTC"}, "DOGET": {"DOGE"}, // doge.json
+		"PEP": {"DOGE"}, "PEPT": {"PEP"}, // pep.json, BTC through DOGE
+		"BCH": {"BTC"}, "BCHT": {"BCH"}, // bch.json
+		"DASH": {"BTC"}, "DASHT": {"DASH"}, // dash.json
+		"QTUM": {"BTC"}, "QTUMT": {"QTUM"}, // qtum.json
+		"ZCASH": {"BTC"}, "ZCASHT": {"ZCASH"}, // zcash.json
+		"MONERO": nil, "MONEROT": {"MONERO"}, // monero.json
+		"ETH1": nil, "SOLANA": nil,
+	}
+	specs := make(map[string]spectypes.Spec, len(imports))
+	for index, parents := range imports {
+		specs[index] = spectypes.Spec{Index: index, Imports: parents}
+	}
+	return specs
+}()
+
+// utxoFamilyChainIDsForTest lists every chain id of utxoTestSpecs that isUTXOFamily accepts, once
+// the specs are registered. Derived rather than restated, so the null-body regression below cannot
+// silently stop covering a BTC-derived chain added to the catalog. TestIsUTXOFamily pins what the
+// set is allowed to contain.
+func utxoFamilyChainIDsForTest() []string {
+	common.RegisterChainFamilies(utxoTestSpecs)
+	var ids []string
+	for id := range utxoTestSpecs {
+		if isUTXOFamily(id) {
+			ids = append(ids, id)
+		}
 	}
 	sort.Strings(ids)
 	return ids
-}()
+}
 
 func TestIsUTXOFamily(t *testing.T) {
-	// Membership is exactly "the chain's spec transitively imports BTC", which is what makes
-	// the node a Bitcoin Core derivative speaking JSON-RPC 1.0. Resolved against the
-	// lava-specs catalog (255 specs): these 14 enabled specs reach BTC via imports, and
-	// nothing else does (MAG-3077).
+	// Membership is exactly "the chain's spec is BTC or imports it", which is what makes the
+	// node a Bitcoin Core derivative speaking JSON-RPC 1.0. In the lava-specs catalog these 18
+	// specs reach BTC through their imports, and nothing else does. A hand-kept list missed six
+	// of them (MAG-3077), then PEP, PEPT, QTUM and QTUMT (MAG-5246); the set now comes from the
+	// imports.
 	btcDerived := []string{
 		"BTC", "BTCT", "BTCT4", "BTCS", // btc.json
 		"LTC", "LTCT", // litecoin.json -> BTC
 		"DOGE", "DOGET", // doge.json     -> BTC
+		"PEP", "PEPT", // pep.json      -> DOGE -> BTC
 		"BCH", "BCHT", // bch.json      -> BTC
 		"DASH", "DASHT", // dash.json     -> BTC
+		"QTUM", "QTUMT", // qtum.json     -> BTC
 		"ZCASH", "ZCASHT", // zcash.json    -> BTC
 	}
-	for _, chainID := range btcDerived {
-		require.True(t, isUTXOFamily(chainID),
-			"%s derives from the BTC spec and needs the JSON-RPC 1.0 fixup", chainID)
-	}
-	require.Len(t, utxoFamilyChainIDs, len(btcDerived),
+	sort.Strings(btcDerived)
+	require.Equal(t, btcDerived, utxoFamilyChainIDsForTest(),
 		"the UTXO set must hold exactly the BTC-derived chains — adding one that is not, or "+
 			"dropping one that is, changes response formatting on a live chain")
 
@@ -596,6 +475,9 @@ func TestIsUTXOFamily(t *testing.T) {
 }
 
 func TestCheckUTXOResponseAndFixReply(t *testing.T) {
+	// DOGE is Bitcoin through its import of BTC, which the router learns when it loads the catalog.
+	utxoChainIDs := utxoFamilyChainIDsForTest()
+
 	t.Run("single_response_preserves_error_null", func(t *testing.T) {
 		// BTC-family nodes return "error":null; the relay pipeline uses omitempty which strips it
 		input := `{"jsonrpc":"2.0","id":"1","result":"abc","error":null}`
@@ -664,7 +546,7 @@ func TestCheckUTXOResponseAndFixReply(t *testing.T) {
 	// pre-existing case in this suite used null only as a *field* value ("error":null),
 	// which is why none of them caught it.
 	t.Run("whole_body_null_is_returned_unchanged", func(t *testing.T) {
-		for _, chainID := range utxoFamilyChainIDsForTest {
+		for _, chainID := range utxoChainIDs {
 			t.Run(chainID, func(t *testing.T) {
 				require.NotPanics(t, func() {
 					result := checkUTXOResponseAndFixReply(chainID, []byte("null"))
@@ -1450,7 +1332,7 @@ func TestRestApiKeyCollapsesNamesWithTheSameShape(t *testing.T) {
 	require.Len(t, serverApis, 1)
 
 	for i := 0; i < 32; i++ {
-		api, ok := matchSpecApiByName("/cosmos/auth/v1beta1/bech32/lava@1abc/", "GET", serverApis)
+		api, ok := matchSpecApiByName("/cosmos/auth/v1beta1/bech32/cosmos1abc/", "GET", serverApis)
 		require.True(t, ok)
 		require.Equal(t, "/cosmos/auth/v1beta1/bech32/{address_bytes}", api.api.Name)
 	}
@@ -1571,6 +1453,49 @@ func BenchmarkMatchSpecApiByName(b *testing.B) {
 			for i := 0; i < b.N; i++ {
 				matchSpecApiByName(benchCase.path, "GET", serverApis)
 			}
+		})
+	}
+}
+
+// TestCreateAndSetupBaseAppListener_CORSOriginList pins the --cors-origin contract on the HTTP
+// listener: a list answers with the caller's own origin when it is listed and with no
+// Access-Control-Allow-Origin when it is not, always with Vary: Origin; "*" stays a literal "*".
+// Before, the whole list was sent as one header value, which every browser refuses.
+func TestCreateAndSetupBaseAppListener_CORSOriginList(t *testing.T) {
+	cases := []struct {
+		name       string
+		configured string
+		method     string
+		origin     string
+		wantAllow  string // "" means the header is absent
+		wantVary   bool
+	}{
+		{"list echoes a listed origin", "https://a.example,https://b.example", fiber.MethodGet, "https://b.example", "https://b.example", true},
+		{"list answers a listed preflight", "https://a.example,https://b.example", fiber.MethodOptions, "https://a.example", "https://a.example", true},
+		{"list refuses an unlisted origin", "https://a.example,https://b.example", fiber.MethodGet, "https://evil.example", "", true},
+		{"wildcard stays literal", "*", fiber.MethodGet, "https://evil.example", "*", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cmdFlags := common.ConsumerCmdFlags{
+				HeadersFlag:      "*",
+				CredentialsFlag:  "true",
+				OriginFlag:       tc.configured,
+				MethodsFlag:      "GET,POST,OPTIONS",
+				CDNCacheDuration: "86400",
+			}
+			app := createAndSetupBaseAppListener(cmdFlags, "/health", alwaysHealthyReporter{}, false)
+			app.Get("/", func(c *fiber.Ctx) error { return c.SendString("ok") })
+
+			req := httptest.NewRequest(tc.method, "/", nil)
+			req.Header.Set(fiber.HeaderOrigin, tc.origin)
+			resp, err := app.Test(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+
+			require.Equal(t, tc.wantAllow, resp.Header.Get(fiber.HeaderAccessControlAllowOrigin))
+			require.Equal(t, tc.wantVary, strings.Contains(resp.Header.Get(fiber.HeaderVary), fiber.HeaderOrigin),
+				"Vary = %q", resp.Header.Get(fiber.HeaderVary))
 		})
 	}
 }

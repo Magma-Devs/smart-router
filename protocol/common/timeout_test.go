@@ -185,7 +185,7 @@ func TestGetTimePerCu_FloorAfterValidation(t *testing.T) {
 	require.Equal(t, 20*time.Second, GetTimePerCu(200))
 }
 
-// --- BoundCallerRelayTimeout: a caller's lava-relay-timeout (MAG-3600) ---
+// --- BoundCallerRelayTimeout: a caller's router-relay-timeout (MAG-3600) ---
 
 func TestBoundCallerRelayTimeout(t *testing.T) {
 	light := TimeoutInfo{CU: 20}                                                // budget: DefaultTimeout
@@ -298,10 +298,10 @@ func TestBoundCallerRelayTimeout_NeverZeroAndNeverPastTheBound(t *testing.T) {
 					budget := GetTimeoutForProcessing(window, info)
 					require.Positive(t, window, "an accepted window must be positive (%s)", value)
 					require.LessOrEqual(t, budget, max(ownBudget, maxCaller),
-						"lava-relay-timeout: %s stretched the budget past the bound (max-caller-relay-timeout %s, own window %s, info %+v)", value, maxCaller, ownWindow, info)
+						"router-relay-timeout: %s stretched the budget past the bound (max-caller-relay-timeout %s, own window %s, info %+v)", value, maxCaller, ownWindow, info)
 					if value >= ownWindow {
 						require.GreaterOrEqual(t, budget, ownBudget,
-							"lava-relay-timeout: %s asked for more than the router's own window %s and got a smaller budget than no header (%s < %s)", value, ownWindow, budget, ownBudget)
+							"router-relay-timeout: %s asked for more than the router's own window %s and got a smaller budget than no header (%s < %s)", value, ownWindow, budget, ownBudget)
 					}
 				}
 			}
@@ -349,4 +349,38 @@ func TestValidateAndCapMaxCallerRelayTimeout(t *testing.T) {
 			require.Equal(t, tt.want, MaxCallerRelayTimeout)
 		})
 	}
+}
+
+// TestWriteCopyBudget pins the rule MAG-4067 set for one copy of a write: its attempt window, no
+// less than the 60s floor, and never past the request's processing budget. The windows are a
+// deployed router's, with the chart's 10s --min-relay-timeout.
+func TestWriteCopyBudget(t *testing.T) {
+	require.Equal(t, 60*time.Second, writeCopyFloor(), "premise: no test override is in force")
+
+	for _, tc := range []struct {
+		name           string
+		window, budget time.Duration
+		want           time.Duration
+	}{
+		{"a non-hanging submit gets the floor (Stellar, TRON)", 10 * time.Second, 180 * time.Second, 60 * time.Second},
+		{"XRPL submit", 18 * time.Second, 180 * time.Second, 60 * time.Second},
+		{"Ethereum eth_sendRawTransaction", 36 * time.Second, 180 * time.Second, 60 * time.Second},
+		{"a window past the floor is kept (Sui gRPC execute)", 80 * time.Second, 180 * time.Second, 80 * time.Second},
+		{"a window that is the budget (Bitcoin sendrawtransaction)", 1210 * time.Second, 1210 * time.Second, 1210 * time.Second},
+		{"never past the budget", time.Second, 12 * time.Second, 12 * time.Second},
+		{"a longer processing budget does not lengthen it (--default-processing-timeout 60s)", 36 * time.Second, 360 * time.Second, 60 * time.Second},
+		{"a processing budget under the floor is the budget (--default-processing-timeout 5s)", 10 * time.Second, 30 * time.Second, 30 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, WriteCopyBudget(tc.window, tc.budget))
+		})
+	}
+}
+
+// A test's floor replaces the fixed one until its restore runs.
+func TestSwapWriteCopyFloorForTest(t *testing.T) {
+	restore := SwapWriteCopyFloorForTest(2 * time.Second)
+	require.Equal(t, 2*time.Second, WriteCopyBudget(time.Second, 180*time.Second))
+	restore()
+	require.Equal(t, 60*time.Second, WriteCopyBudget(time.Second, 180*time.Second))
 }

@@ -41,7 +41,7 @@ func TestHydrateGrpcResponseParsing_Guards(t *testing.T) {
 			apiCollections: map[CollectionKey]*spectypes.ApiCollection{{ConnectionType: connectionType_test}: {Enabled: true, CollectionData: spectypes.CollectionData{ApiInterface: spectypes.APIInterfaceGrpc}}},
 		},
 	}
-	grpcMsg, err := grpcParser.ParseMsg("API1", []byte("x"), connectionType_test, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
+	grpcMsg, err := grpcParser.ParseMsg("API1", []byte{0x0a, 0x01, 'x'}, connectionType_test, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
 	require.NoError(t, err)
 	_, ok := grpcMsg.GetRPCMessage().(*rpcInterfaceMessages.GrpcMessage)
 	require.True(t, ok, "crafted gRPC message must expose a *GrpcMessage for the helper to hydrate")
@@ -61,14 +61,16 @@ func TestGRPCParseMessage(t *testing.T) {
 		},
 	}
 
-	msg, err := apip.ParseMsg("API1", []byte("test message"), connectionType_test, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
+	// Field 1, the string "test message".
+	body := append([]byte{0x0a, 12}, "test message"...)
+	msg, err := apip.ParseMsg("API1", body, connectionType_test, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
 
 	assert.Nil(t, err)
 	assert.Equal(t, msg.GetApi().Name, apip.serverApis[ApiKey{Name: "API1", ConnectionType: connectionType_test}].api.Name)
 	assert.Equal(t, msg.GetApiCollection().CollectionData.ApiInterface, spectypes.APIInterfaceGrpc)
 
 	grpcMessage := rpcInterfaceMessages.GrpcMessage{
-		Msg:         []byte("test message"),
+		Msg:         body,
 		Path:        "API1",
 		BaseMessage: chainproxy.BaseMessage{Headers: []pairingtypes.Metadata{}},
 	}
@@ -98,71 +100,19 @@ func TestGrpcChainProxy(t *testing.T) {
 }
 
 func TestParsingRequestedBlocksHeadersGrpc(t *testing.T) {
-	ctx := context.Background()
-	callbackHeaderNameToCheck := ""
-	serverHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Handle the incoming request and provide the desired response
-		headers := r.Header[callbackHeaderNameToCheck]
-		if len(headers) > 0 && headers[0] != "" {
-			block, err := strconv.Atoi(headers[0])
-			require.NoError(t, err)
-			w.WriteHeader(block)
-		} else {
-			w.WriteHeader(244591)
-		}
-	})
-	chainParser, chainRouter, _, closeServer, _, err := CreateChainLibMocks(ctx, "GRPCTEST", spectypes.APIInterfaceGrpc, serverHandler, nil, "../../", nil)
-	require.NoError(t, err)
-	defer func() {
-		if closeServer != nil {
-			closeServer()
-		}
-	}()
-	parsingForCrafting, apiCollection, ok := chainParser.GetParsingByTag(spectypes.FUNCTION_TAG_GET_BLOCKNUM)
-	require.True(t, ok)
-	collectionData := apiCollection.CollectionData
-	headerParsingDirective, _, ok := chainParser.GetParsingByTag(spectypes.FUNCTION_TAG_SET_LATEST_IN_METADATA)
-	callbackHeaderNameToCheck = headerParsingDirective.GetApiName() // this causes the callback to modify the response to simulate a real behavior
-	require.True(t, ok)
-	block := 244590
-	metadata := []pairingtypes.Metadata{{Name: headerParsingDirective.GetApiName(), Value: fmt.Sprintf(headerParsingDirective.FunctionTemplate, block)}}
-
-	tests := []struct {
-		desc           string
-		metadata       []pairingtypes.Metadata
-		block          int64
-		requestedBlock int64
-	}{
-		{
-			desc:           "no metadata",
-			metadata:       []pairingtypes.Metadata{},
-			block:          244591,
-			requestedBlock: spectypes.LATEST_BLOCK,
-		},
-		{
-			desc:           "with-metadata",
-			metadata:       metadata,
-			block:          244590,
-			requestedBlock: 244590,
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.desc, func(t *testing.T) {
-			chainMessage, err := chainParser.ParseMsg(parsingForCrafting.ApiName, []byte{}, collectionData.Type, test.metadata, extensionslib.ExtensionInfo{LatestBlock: 0})
-			require.NoError(t, err)
-			require.NoError(t, err)
-
-			requestedBlock, _ := chainMessage.RequestedBlock()
-			require.Equal(t, test.requestedBlock, requestedBlock)
-			reply, _, _, err := chainRouter.SendNodeMsg(ctx, chainMessage, nil)
-			require.NoError(t, err)
-			parserInput, err := FormatResponseForParsing(reply.RelayReply, chainMessage)
-			require.NoError(t, err)
-			parsedInput := parser.ParseBlockFromReply(parserInput, parsingForCrafting.ResultParsing, nil)
-			require.Equal(t, test.block, parsedInput.GetBlock())
+	requireLatestInMetadataSetsTheRequestedBlock(t, "GRPCTEST", spectypes.APIInterfaceGrpc, func(headerName *string) http.HandlerFunc {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// The mock gRPC node carries the block in the status it answers with.
+			headers := r.Header[*headerName]
+			if len(headers) > 0 && headers[0] != "" {
+				block, err := strconv.Atoi(headers[0])
+				require.NoError(t, err)
+				w.WriteHeader(block)
+			} else {
+				w.WriteHeader(244591)
+			}
 		})
-	}
+	})
 }
 
 func TestSettingBlocksHeadersGrpc(t *testing.T) {

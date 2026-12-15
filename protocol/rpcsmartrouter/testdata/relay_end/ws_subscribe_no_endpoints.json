@@ -15,7 +15,7 @@
     "duration_ms": "<ms>",
     "error_category": "external",
     "error_code": 0,
-    "error_message": "WebSocket subscriptions not available: no ws:// or wss:// endpoints configured for chain ETH1. Add WebSocket URLs to your static-providers-list configuration to enable subscriptions",
+    "error_message": "Unclassified error — no matcher matched",
     "error_name": "UNKNOWN_ERROR",
     "has_reply": false,
     "outcome": "failure",

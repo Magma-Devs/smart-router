@@ -262,3 +262,23 @@ func TestRelayError(t *testing.T) {
 		})
 	}
 }
+
+// Two nodes that refused the connection, on urls that are IP addresses, read alike once their
+// addresses are "[address]", but they are two nodes' own failures, not agreement on an answer: as on
+// urls named by their hosts, the node's answer wins by the external preference.
+func TestRelayError_NodesOnIPAddressesDoNotAgreeByTheirRedactedAddress(t *testing.T) {
+	refused := func(ip, name string) error {
+		url := "http://" + ip + ":8545"
+		return common.WithNodeAddressAs(fmt.Errorf(`Post "%s/": dial tcp %s:8545: connect: connection refused`, url, ip), url, name)
+	}
+	scored := common.ProviderInfo{ProviderReputationSummary: 1.0, ProviderStake: 1}
+	nodeAnswer := fmt.Errorf("execution reverted")
+	relayErrors := RelayErrors{RelayErrors: []RelayError{
+		{Err: refused("10.0.0.1", "node-a"), ProviderInfo: scored, RouterError: common.RouterErrorConnectionRefused},
+		{Err: refused("10.0.0.2", "node-b"), ProviderInfo: scored, RouterError: common.RouterErrorConnectionRefused},
+		{Err: nodeAnswer, ProviderInfo: scored, RouterError: common.RouterErrorChainExecutionReverted},
+		{Err: fmt.Errorf("context deadline exceeded"), ProviderInfo: scored, RouterError: common.RouterErrorContextDeadline},
+	}}
+	require.Equal(t, refused("10.0.0.1", "node-a").Error(), refused("10.0.0.2", "node-b").Error(), "both read [address]")
+	require.Equal(t, nodeAnswer, relayErrors.GetBestErrorMessageForUser().Err)
+}

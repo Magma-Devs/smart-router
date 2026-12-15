@@ -16,7 +16,7 @@ import (
 
 // handleConnectionError runs only on handleAndClassify's Unknown branch, so a connection shape
 // common.DetectConnectionError names never reaches it. These are the shapes it used to reword as
-// well; each one is classified centrally and returned as its LavaError, not as reworded text.
+// well; each one is classified centrally and returned as its RouterError, not as reworded text.
 func TestConnectionShapes_AreDecidedByDetectConnectionError(t *testing.T) {
 	refused := errors.New("connect: connection refused")
 	shapes := map[string]error{
@@ -33,7 +33,7 @@ func TestConnectionShapes_AreDecidedByDetectConnectionError(t *testing.T) {
 			connError := common.DetectConnectionError(shape)
 			require.NotNil(t, connError, "the shared detector names this shape")
 
-			result := handleAndClassify(context.Background(), shape, common.TransportJsonRPC, common.ChainFamilyEVM, "ETH1", &genericErrorHandler{})
+			result := handleAndClassify(context.Background(), shape, common.TransportJsonRPC, common.ChainFamilyEVM, "ETH1", "jsonrpc", &genericErrorHandler{})
 			assert.ErrorIs(t, result, connError, "classified centrally, never reworded by handleConnectionError")
 		})
 	}

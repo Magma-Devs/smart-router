@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/magma-Devs/smart-router/ecosystem/cache/core"
-	"github.com/magma-Devs/smart-router/protocol/lavasession"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	"github.com/magma-Devs/smart-router/utils"
 )
 
@@ -18,7 +18,7 @@ type cacheStickyStore struct {
 	backend StickySessionBackend
 }
 
-var _ lavasession.SharedStickyStore = (*cacheStickyStore)(nil)
+var _ routersession.SharedStickyStore = (*cacheStickyStore)(nil)
 
 // NewCacheStickyStore wraps a cache backend as the fleet claim registry, or returns nil when the
 // configured backend cannot carry claims. Nil leaves stickiness pod-local.
@@ -28,7 +28,7 @@ var _ lavasession.SharedStickyStore = (*cacheStickyStore)(nil)
 // had before this feature existed. Once a registry IS wired, an unreachable one fails requests
 // rather than falling back — the difference is between "cross-pod stickiness was never enabled
 // here" and "it is enabled and we cannot honour it".
-func NewCacheStickyStore(cache CacheBackend) lavasession.SharedStickyStore {
+func NewCacheStickyStore(cache CacheBackend) routersession.SharedStickyStore {
 	if cache == nil {
 		return nil
 	}
@@ -40,25 +40,25 @@ func NewCacheStickyStore(cache CacheBackend) lavasession.SharedStickyStore {
 	}
 	backend, ok := cache.(StickySessionBackend)
 	if !ok {
-		utils.LavaFormatWarning("cross-pod sticky sessions: the configured cache backend cannot hold claims; stickiness stays pod-local", nil,
+		utils.FormatWarning("cross-pod sticky sessions: the configured cache backend cannot hold claims; stickiness stays pod-local", nil,
 			utils.LogAttr("backend", fmt.Sprintf("%T", cache)))
 		return nil
 	}
 	return &cacheStickyStore{backend: backend}
 }
 
-func (c *cacheStickyStore) Fetch(ctx context.Context, chainID, apiInterface, service, stickyID string) (string, uint64, bool, error) {
+func (c *cacheStickyStore) Fetch(ctx context.Context, chainID, apiInterface, service, stickyID string) (string, uint64, time.Duration, bool, error) {
 	pin, found, err := c.backend.GetStickySession(ctx, chainID, apiInterface, service, stickyID)
 	if err != nil {
-		return "", 0, false, err
+		return "", 0, 0, false, err
 	}
-	return pin.Provider, pin.Epoch, found, nil
+	return pin.Provider, pin.Epoch, pin.TimeLeft, found, nil
 }
 
-func (c *cacheStickyStore) PublishIfAbsent(ctx context.Context, chainID, apiInterface, service, stickyID, provider string, epoch uint64, ttl time.Duration) (string, uint64, error) {
+func (c *cacheStickyStore) PublishIfAbsent(ctx context.Context, chainID, apiInterface, service, stickyID, provider string, epoch uint64, ttl time.Duration) (string, uint64, time.Duration, bool, error) {
 	winner, err := c.backend.SetStickySessionIfAbsent(ctx, chainID, apiInterface, service, stickyID, core.StickyPin{Provider: provider, Epoch: epoch}, ttl)
 	if err != nil {
-		return "", 0, err
+		return "", 0, 0, false, err
 	}
-	return winner.Provider, winner.Epoch, nil
+	return winner.Provider, winner.Epoch, winner.TimeLeft, winner.Created, nil
 }

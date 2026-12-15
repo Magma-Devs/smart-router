@@ -18,21 +18,26 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/common"
-	"github.com/magma-Devs/smart-router/protocol/lavasession"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/parser"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	"github.com/magma-Devs/smart-router/protocol/tracing"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
 	"github.com/tidwall/gjson"
+	"google.golang.org/grpc/codes"
 )
 
 // DirectRPCRelaySender handles sending relay requests directly to RPC endpoints
-// (bypassing the Lava provider-relay protocol)
+// (bypassing the provider-relay protocol)
 type DirectRPCRelaySender struct {
-	directConnection    lavasession.DirectRPCConnection
-	endpointName        string             // Sanitized endpoint name (no API keys)
+	directConnection routersession.DirectRPCConnection
+	// endpointName is the provider's name in the router's configuration, which the config loader
+	// refuses to leave empty. relay_end and the logs name the upstream by it (upstreamName).
+	endpointName        string
 	originalRequestData []byte             // Original request bytes (for batch support)
+	chainID             string             // The listener's chain, for its scope on the JSON-RPC path (chainScope)
 	chainFamily         common.ChainFamily // Chain family for Tier 2 classification (-1 if unknown)
 	groupLabel          string             // Cross-validation group label of this provider (may be empty)
 	// replyHeaderDirectives is the reply-direction header directives of the relay's API
@@ -101,7 +106,7 @@ func extractBlockHeightFromJSONResponse(
 	// tip — see maxJSONRPCResponseSizeForBlockExtraction for what the skip gives up.
 	// Per-endpoint ChainTracker provides block tracking independently when it fires.
 	if len(responseData) > maxJSONRPCResponseSizeForBlockExtraction {
-		utils.LavaFormatDebug("skipping block extraction for large response",
+		utils.FormatDebug("skipping block extraction for large response",
 			utils.LogAttr("response_size", len(responseData)),
 			utils.LogAttr("threshold", maxJSONRPCResponseSizeForBlockExtraction),
 			utils.LogAttr("method", chainMessage.GetApi().Name),
@@ -207,37 +212,45 @@ func extractSolanaContextSlot(data []byte) (int64, bool) {
 // first not an object (the first decides; gjson goes on to the second), and bytes that are not
 // valid JSON (no slot; gjson reads leniently and can find one). No node sends either.
 func resultIsNotAnObject(obj []byte) bool {
+	i := resultValueIndex(obj)
+	return i >= 0 && obj[i] != '{'
+}
+
+// resultValueIndex returns the index in obj, a JSON object, at which the value of its top-level
+// result member starts, reading only the members in front of it by the rules resultIsNotAnObject
+// describes. It returns -1 whenever it cannot tell cheaply.
+func resultValueIndex(obj []byte) int {
 	i := 1 // past the opening brace
 	for {
 		i = rpcInterfaceMessages.SkipJSONWhitespace(obj, i)
 		if i >= len(obj) || obj[i] != '"' {
-			return false
+			return -1
 		}
 		nameEnd := bytes.IndexByte(obj[i+1:], '"')
 		if nameEnd < 0 {
-			return false
+			return -1
 		}
 		name := obj[i+1 : i+1+nameEnd]
 		if bytes.IndexByte(name, '\\') >= 0 {
-			return false // an escaped name; leave it to the full read
+			return -1 // an escaped name; leave it to the full read
 		}
 		i = rpcInterfaceMessages.SkipJSONWhitespace(obj, i+nameEnd+2)
 		if i >= len(obj) || obj[i] != ':' {
-			return false
+			return -1
 		}
 		i = rpcInterfaceMessages.SkipJSONWhitespace(obj, i+1)
 		if i >= len(obj) {
-			return false
+			return -1
 		}
 		if string(name) == "result" {
-			return obj[i] != '{'
+			return i
 		}
 		if i = skipJSONScalar(obj, i); i < 0 {
-			return false
+			return -1
 		}
 		i = rpcInterfaceMessages.SkipJSONWhitespace(obj, i)
 		if i >= len(obj) || obj[i] != ',' {
-			return false // the object ended, or a member was malformed, before result
+			return -1 // the object ended, or a member was malformed, before result
 		}
 		i++
 	}
@@ -342,7 +355,7 @@ func extractBlockHeightFromEVMResponse(responseData []byte, method string) int64
 		}
 	}
 
-	utils.LavaFormatDebug("EVM fallback: no block height for method",
+	utils.FormatDebug("EVM fallback: no block height for method",
 		utils.LogAttr("method", method),
 		utils.LogAttr("response_size", len(responseData)),
 	)
@@ -362,9 +375,12 @@ func unmarshalEVMResponseData(responseData []byte) (interface{}, error) {
 // extractBlockHeightFromGRPCResponse extracts block height from gRPC response using spec-driven parsing.
 // This follows the same pattern as ChainFetcher.FetchLatestBlockNum() for consistency.
 // Returns 0 if parsing fails or no block height is available in the response.
+// parsing is the request's message carrying the method's descriptor (GrpcMessage.WithParsingData),
+// a copy of its own: the request's message is shared by every provider answering it.
 func extractBlockHeightFromGRPCResponse(
 	responseData []byte,
 	chainMessage chainlib.ChainMessage,
+	parsing *rpcInterfaceMessages.GrpcMessage,
 ) int64 {
 	// Guard: skip block extraction for pathologically large responses (MAG-2557).
 	// Extraction here is not a single parse but a three-step expansion — proto.Unmarshal
@@ -377,7 +393,7 @@ func extractBlockHeightFromGRPCResponse(
 	// rather than at some smaller round number. Per-endpoint ChainTracker provides block
 	// tracking independently as a fallback when it does fire.
 	if len(responseData) > maxGRPCResponseSizeForBlockExtraction {
-		utils.LavaFormatDebug("skipping gRPC block extraction for large response",
+		utils.FormatDebug("skipping gRPC block extraction for large response",
 			utils.LogAttr("response_size", len(responseData)),
 			utils.LogAttr("threshold", maxGRPCResponseSizeForBlockExtraction),
 			utils.LogAttr("method", chainMessage.GetApi().Name),
@@ -391,13 +407,13 @@ func extractBlockHeightFromGRPCResponse(
 		return 0
 	}
 
-	// Format response for parsing using the chainMessage's RPC type
-	parserInput, err := chainlib.FormatResponseForParsing(
-		&pairingtypes.RelayReply{Data: responseData},
-		chainMessage,
-	)
+	// Format the reply for parsing with the descriptor parsing carries.
+	if len(responseData) == 0 {
+		return 0
+	}
+	parserInput, err := parsing.NewParsableRPCInput(responseData)
 	if err != nil {
-		utils.LavaFormatTrace("failed to format gRPC response for block parsing",
+		utils.FormatTrace("failed to format gRPC response for block parsing",
 			utils.LogAttr("error", err))
 		return 0
 	}
@@ -437,8 +453,31 @@ func createGRPCFormatter(methodDesc *desc.MethodDescriptor) grpcurl.Formatter {
 	}
 }
 
-// sanitizeEndpointURL removes sensitive information (API keys, tokens) from URLs
-// Returns just the hostname, or a configured name if available
+// upstreamName names the upstream in the result and the logs: its provider name, or, for a sender
+// built without one, its url's fingerprint, the url label of its per-url series. Never empty: an
+// empty provider names a cache answer (relaycore's servedFromCache).
+func (d *DirectRPCRelaySender) upstreamName() string {
+	if d.endpointName != "" {
+		return d.endpointName
+	}
+	return metrics.URLFingerprint(d.directConnection.GetURL())
+}
+
+// logName names the upstream in the sender's log lines: its provider name and its url's
+// fingerprint (metrics.NodeLogName), which config_effective maps to the provider's url.
+func (d *DirectRPCRelaySender) logName() string {
+	return metrics.NodeLogName(d.endpointName, d.directConnection.GetURL())
+}
+
+// namedError is err with the node named as relay_end names it: the url's host as upstreamName,
+// an IP address as [address] (common.WithNodeAddressAs). errors.Is and errors.As still reach err.
+func (d *DirectRPCRelaySender) namedError(err error) error {
+	return common.WithNodeAddressAs(err, d.directConnection.GetURL(), d.upstreamName())
+}
+
+// sanitizeEndpointURL is the url's host and port, without its user, path and query, for the text
+// of the subscription pools' errors, in which the managers name the node as relay_end does
+// (common.WithNodeAddressAs). No log line names a node by it (metrics.NodeLogName).
 func sanitizeEndpointURL(rawURL string) string {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
@@ -460,6 +499,16 @@ func sanitizeEndpointURL(rawURL string) string {
 	return host
 }
 
+// chainScope is the scope the JSON-RPC path classifies a reply in: the chain's (common.ChainScopeOf),
+// so a chain of another family that serves EVM JSON-RPC reads the EVM node software's rows. A sender
+// built without a chain id (tests) is scoped by its family.
+func (d *DirectRPCRelaySender) chainScope() common.ChainScope {
+	if d.chainID == "" {
+		return common.FamilyScope(d.chainFamily)
+	}
+	return common.ChainScopeOf(d.chainID)
+}
+
 // SendDirectRelay sends a relay request directly to an RPC endpoint
 // SendDirectRelay routes to the appropriate protocol handler (JSON-RPC or REST)
 //
@@ -472,11 +521,18 @@ func (d *DirectRPCRelaySender) SendDirectRelay(
 ) (*common.RelayResult, error) {
 	apiCollection := chainMessage.GetApiCollection()
 	result, err := d.sendForInterface(ctx, chainMessage, apiCollection, attemptBudget)
+	// relay_end names the upstream by provider, so the error it records and SendRelay returns names
+	// the node so too, and an IP address as [address]. errors.Is and errors.As still reach the cause,
+	// which the classifiers read. The reply to a relay no node answered is built from the cause under
+	// the registry wrapper, which relaycore names the same way (common.NodeAddressAsIn).
+	err = d.namedError(err)
 	if result != nil && result.Reply != nil {
 		// An upstream's headers reach the client only through this filter (MAG-3104). It
 		// runs here, once, for every transport and every arm of the senders, a gRPC error
-		// body returned as a result included; the senders hand it the raw set.
+		// body returned as a result included; the senders hand it the raw set. A gRPC
+		// node's trailers pass the same filter (MAG-5129).
 		result.Reply.Metadata = common.FilterUpstreamReplyMetadata(result.Reply.Metadata, d.replyHeaderDirectives, apiCollection.Headers)
+		result.Reply.Trailers = common.FilterUpstreamReplyMetadata(result.Reply.Trailers, d.replyHeaderDirectives, apiCollection.Headers)
 	}
 	return result, err
 }
@@ -488,6 +544,11 @@ func (d *DirectRPCRelaySender) sendForInterface(
 	apiCollection *spectypes.ApiCollection,
 	attemptBudget time.Duration,
 ) (*common.RelayResult, error) {
+	// A write's HTTP sender reads an answer from a later hop of a redirect as one that may have run
+	// (routersession.WithWriteRequest, MAG-5256).
+	if chainlib.GetStateful(chainMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS {
+		ctx = routersession.WithWriteRequest(ctx)
+	}
 	switch apiCollection.CollectionData.ApiInterface {
 	case spectypes.APIInterfaceJsonRPC, spectypes.APIInterfaceTendermintRPC:
 		return d.sendJSONRPCRelay(ctx, chainMessage, attemptBudget)
@@ -534,13 +595,9 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 		}
 	}
 
-	// Use sanitized endpoint identifier for logging (no API keys)
-	endpointIdentifier := d.endpointName
-	if endpointIdentifier == "" {
-		endpointIdentifier = sanitizeEndpointURL(d.directConnection.GetURL())
-	}
+	endpointIdentifier := d.logName()
 
-	utils.LavaFormatTrace("sending direct RPC request",
+	utils.FormatTrace("sending direct RPC request",
 		utils.LogAttr("endpoint", endpointIdentifier),
 		utils.LogAttr("protocol", d.directConnection.GetProtocol()),
 		utils.LogAttr("method", chainMessage.GetApi().Name),
@@ -549,23 +606,38 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 
 	// Use DoHTTPRequest with []Metadata (preserves duplicates, supports delete semantics)
 	// Instead of map[string]string which loses duplicates and doesn't support delete (empty = delete)
-	httpDoer, ok := d.directConnection.(lavasession.HTTPDirectRPCDoer)
+	httpDoer, ok := d.directConnection.(routersession.HTTPDirectRPCDoer)
 	if !ok {
 		return nil, fmt.Errorf("connection does not support HTTP requests (protocol: %s)", d.directConnection.GetProtocol())
 	}
 
 	// Build HTTP request params (same as REST path for consistency)
-	httpParams := lavasession.HTTPRequestParams{
+	httpParams := routersession.HTTPRequestParams{
 		Method:      "POST",
 		URL:         nodeUrl.Url,
 		Body:        requestData,
 		Headers:     chainMessage.GetRPCMessage().GetHeaders(), // Preserves duplicates, empty value = delete
 		ContentType: common.JSONContentType,
 	}
+	// A client's Tendermint GET goes to the node as that GET, with the client's own path and query
+	// and no body. It used to be rewritten into a JSON-RPC POST built from the parsed method and
+	// params (MAG-5267); the router is a proxy (Part I R-0). The parsed message still drives routing
+	// and caching. CometBFT serves both forms on the same port.
+	uriGET := false
+	if tendermintMessage, ok := chainMessage.GetRPCMessage().(*rpcInterfaceMessages.TendermintrpcMessage); ok {
+		if uri, fromURI := tendermintMessage.URIRequest(); fromURI {
+			fullURL, err := tendermintURIRequestURL(nodeUrl, uri)
+			if err != nil {
+				return nil, fmt.Errorf("failed to build Tendermint RPC URL: %w", err)
+			}
+			httpParams.Method, httpParams.URL, httpParams.Body = http.MethodGet, fullURL, nil
+			uriGET = true
+		}
+	}
 
 	requestCtx, span := tracing.StartClientSpan(requestCtx, tracing.SpanSendJSONRPCRelay)
 	defer span.End()
-	tracing.RecordHTTPRequest(span, httpParams.Method, httpParams.URL)
+	tracing.RecordHTTPRequest(span, httpParams.Method, httpParams.URL, d.logName())
 	httpParams.Headers = tracing.InjectHTTP(requestCtx, httpParams.Headers)
 
 	// STEP 3: Send request using DoHTTPRequest (returns headers + body)
@@ -575,36 +647,40 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	tracing.RecordHTTPResponse(span, response)
 
 	if err != nil {
-		tracing.RecordError(span, err)
-		utils.LavaFormatDebug("direct RPC request failed",
+		tracing.RecordError(span, d.namedError(err))
+		utils.FormatDebug("direct RPC request failed",
 			utils.LogAttr("endpoint", endpointIdentifier),
 			utils.LogAttr("protocol", d.directConnection.GetProtocol()),
-			utils.LogAttr("error", err.Error()),
+			utils.LogAttr("error", d.namedError(err).Error()),
 			utils.LogAttr("latency", latency),
 		)
-		return nil, classifyAndWrap(err, d.chainFamily, common.TransportJsonRPC)
+		return nil, classifyAndWrapIn(err, d.chainScope(), common.TransportJsonRPC)
 	}
 
 	statusCode := response.StatusCode
 	responseData := response.Body
 
-	// Handle HTTP error status codes
-	if statusCode >= 500 {
-		utils.LavaFormatDebug("direct RPC request returned server error",
+	// Handle HTTP error status codes. A client's Tendermint GET that the node answered with its
+	// JSON-RPC error is the exception (uriServerErrorIsNodeReply): that 5xx is the node's reply, and
+	// it goes on below to be read by its body, as the same error over POST is.
+	if statusCode >= 500 && !(uriGET && uriServerErrorIsNodeReply(statusCode, responseData)) {
+		utils.FormatDebug("direct RPC request returned server error",
 			utils.LogAttr("endpoint", endpointIdentifier),
 			utils.LogAttr("status", statusCode),
 			utils.LogAttr("latency", latency),
 		)
-		httpErr := &lavasession.HTTPStatusError{
+		httpErr := &routersession.HTTPStatusError{
 			StatusCode:  statusCode,
 			Status:      response.Status, // the upstream's own status line, for the client reply (MAG-4218)
 			Body:        responseData,
 			ContentType: http.Header(response.Headers).Get("Content-Type"),
 		}
-		return nil, classifyAndWrap(httpErr, d.chainFamily, common.TransportJsonRPC)
+		_, wrapped := classifyDirectRPCErrorWithSpecRows(httpErr, d.chainScope(),
+			specRowsRequestOf(d.chainID, apiInterfaceOfMessage(chainMessage), chainMessage))
+		return nil, wrapped
 	}
 
-	utils.LavaFormatTrace("direct RPC request succeeded",
+	utils.FormatTrace("direct RPC request succeeded",
 		utils.LogAttr("endpoint", endpointIdentifier),
 		utils.LogAttr("latency", latency),
 		utils.LogAttr("status_code", statusCode),
@@ -619,21 +695,21 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	// error. Schema-level malformation (well-formed JSON missing required
 	// fields) is detected later by CheckResponseError on the node-error path.
 	if statusCode >= 200 && statusCode < 300 && len(responseData) > 0 && !json.Valid(responseData) {
-		utils.LavaFormatDebug("direct RPC response is not valid JSON",
+		utils.FormatDebug("direct RPC response is not valid JSON",
 			utils.LogAttr("endpoint", endpointIdentifier),
 			utils.LogAttr("status_code", statusCode),
 			utils.LogAttr("response_size", len(responseData)),
 		)
-		return nil, classifyAndWrap(
+		return nil, classifyAndWrapIn(
 			fmt.Errorf("malformed JSON-RPC response: body is not valid JSON"),
-			d.chainFamily, common.TransportJsonRPC,
+			d.chainScope(), common.TransportJsonRPC,
 		)
 	}
 
 	// STEP 4: Check response for errors using chainMessage (with actual HTTP status)
 	hasError, errorMessage := chainMessage.CheckResponseError(responseData, statusCode)
 	if hasError {
-		utils.LavaFormatDebug("RPC response contains error",
+		utils.FormatDebug("RPC response contains error",
 			utils.LogAttr("endpoint", endpointIdentifier),
 			utils.LogAttr("error", errorMessage),
 		)
@@ -641,18 +717,23 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	}
 
 	// STEP 5: Build RelayResult compatible with existing smart router flow
-	providerAddress := d.endpointName
-	if providerAddress == "" {
-		providerAddress = sanitizeEndpointURL(d.directConnection.GetURL())
-	}
+	providerAddress := d.upstreamName()
 
 	// Extract latest block from response if possible (for QoS sync tracking)
 	// Uses spec-driven parsing for all API interfaces (EVM, Tendermint, etc.)
 	latestBlockFromResponse := extractBlockHeightFromJSONResponse(responseData, chainMessage)
 
 	// Convert response headers to metadata (same as REST path)
-	// This enables Provider-Latest-Block, lava-identified-node-error, and upstream hints
+	// This enables Provider-Latest-Block, router-identified-node-error, and upstream hints
 	responseMetadata := convertHTTPHeadersToMetadata(response.Headers)
+
+	// A 429 is not a node error whatever its body says, as on REST and GraphQL: the upstream refused
+	// for rate before any node answered, and relayInnerDirect fails the attempt on the status alone.
+	// CheckResponseError reads the body only, as its other callers need, and finds a prose or HTML
+	// 429 a malformed reply, so the flag rode the failed relay out to the client as
+	// router-identified-node-error: true on a request no node answered (MAG-3030). The classification
+	// below still runs on hasError, so the rate limit keeps its flags.
+	isNodeError := hasError && statusCode != http.StatusTooManyRequests
 
 	result := &common.RelayResult{
 		Reply: &pairingtypes.RelayReply{
@@ -666,20 +747,121 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 			ProviderAddress: providerAddress,
 			ProviderGroup:   d.groupLabel,
 		},
-		IsNodeError: hasError,
+		IsNodeError: isNodeError,
 	}
 	if hasError {
-		classifyJSONRPCNodeError(result, d.chainFamily, statusCode, responseData, errorMessage)
+		classifyJSONRPCNodeErrorWithSpecRows(result, d.chainScope(), specRowsRequestOf(d.chainID, apiInterfaceOfMessage(chainMessage), chainMessage), statusCode, responseData, errorMessage)
+		// CometBFT answers a client's Tendermint GET with the JSON-RPC error a POST gets inside a
+		// 200, under a 500 (uriServerErrorIsNodeReply kept it as the node's reply). Its session is
+		// scored by that verdict, as the same answer inside a 200 is, not by the status
+		// (shouldFailSessionForResult): a verdict that excuses the endpoint does not fail the session,
+		// and one that blames it, or that no row reads, still does. Another 5xx keeps its status's
+		// reading, as a REST body under one does.
+		if uriGET && statusCode == http.StatusInternalServerError {
+			result.IsChainClaimedServerError = true
+		}
+	} else {
+		// The results manager asks the same question of the same bytes, and a block reply is
+		// megabytes: it takes this answer instead of reading the reply again (MAG-5810).
+		result.MarkReplyCheckedClean()
 	}
 
 	return result, nil
+}
+
+// tendermintURIRequestURL is the URL a client's Tendermint GET goes to: the client's path under the
+// node url's own path, and the client's query after the node url's own query, which goes as
+// configured, as every request a node url carries is joined (NodeUrl.RequestURL, MAG-5699). A node
+// url can name its key in its path or its query, and the JSON-RPC POST goes to the node url as
+// configured, so the GET keeps both (MAG-5267). uri is the client's path and query without the
+// leading "/" (URIRequest), its dot segments already resolved by the parser.
+func tendermintURIRequestURL(nodeURL *common.NodeUrl, uri string) (string, error) {
+	return nodeURL.RequestURL(uri)
+}
+
+// uriServerErrorIsNodeReply reports whether a 5xx that answered a client's Tendermint GET is the
+// node's own reply, to be read by its body. CometBFT answers a URI request that fails with a 500 and
+// the JSON-RPC error that a JSON-RPC POST gets with a 200 (rpc/jsonrpc/server/http_uri_handler.go):
+// the status adds nothing the body does not say. The rule is REST's, ServerErrorIsNodeReply: the
+// body is JSON, and the registry does not mark the status as one that may come from a gateway that
+// had already sent the request on, as it marks a 502, a 504 and a status it does not list. On top of
+// it, the body must be a JSON-RPC error, its error member an object. An empty, HTML or text body, or
+// JSON that is not a JSON-RPC error, stays a failure in front of the node (MAG-5267).
+func uriServerErrorIsNodeReply(statusCode int, body []byte) bool {
+	return rpcInterfaceMessages.ServerErrorIsNodeReply(statusCode, body) && gjson.GetBytes(body, "error").IsObject()
 }
 
 // classifyJSONRPCNodeError stamps the registry's verdict on a JSON-RPC or Tendermint reply that
 // CheckResponseError judged a node error. statusCode is the reply's HTTP status, responseData its
 // body, and errorMessage the text CheckResponseError found. The live sender and both cache tiers
 // (classifyCachedNodeError) call it, so a node error gets the same verdict from either source.
-func classifyJSONRPCNodeError(result *common.RelayResult, family common.ChainFamily, statusCode int, responseData []byte, errorMessage string) {
+func classifyJSONRPCNodeError(result *common.RelayResult, scope common.ChainScope, statusCode int, responseData []byte, errorMessage string) {
+	classifyJSONRPCNodeErrorWithSpecRows(result, scope, specRowsRequest{}, statusCode, responseData, errorMessage)
+}
+
+// specRowsRequest is what the spec rows need to know about the request a reply answers (MAG-5609):
+// the chain, whose policy says whether they act, and the api and whether it is a write. The zero
+// value is a request no spec row acts on.
+type specRowsRequest struct {
+	chainID      string
+	apiInterface string
+	ctx          common.ReplyContext
+}
+
+// apiInterfaceOfMessage is the interface of chainMessage's collection, jsonrpc when it names none: the
+// JSON-RPC sender serves jsonrpc and tendermintrpc.
+func apiInterfaceOfMessage(chainMessage chainlib.ChainMessage) string {
+	if chainMessage != nil {
+		if collection := chainMessage.GetApiCollection(); collection != nil && collection.CollectionData.ApiInterface != "" {
+			return collection.CollectionData.ApiInterface
+		}
+	}
+	return spectypes.APIInterfaceJsonRPC
+}
+
+// specRowsRequestOf is the request facts of chainMessage on chainID's apiInterface.
+func specRowsRequestOf(chainID, apiInterface string, chainMessage chainlib.ChainMessage) specRowsRequest {
+	request := specRowsRequest{chainID: chainID, apiInterface: apiInterface}
+	if chainMessage == nil || chainMessage.GetApi() == nil {
+		return request
+	}
+	verb := ""
+	if collection := chainMessage.GetApiCollection(); collection != nil {
+		verb = collection.CollectionData.Type
+	}
+	restMessage, isREST := chainMessage.GetRPCMessage().(*rpcInterfaceMessages.RestMessage)
+	request.ctx = common.ReplyContext{
+		Method:   common.ErrorRowMethod(apiInterface, verb, chainMessage.GetApi().Name),
+		IsWrite:  chainMessage.GetApi().Category.Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS,
+		RESTRead: isREST && restMessage.IsRead(),
+	}
+	return request
+}
+
+// actOnSpecRows gives result the flags of the verdict the chain's spec rows give its reply, where the
+// switch lets them act (common.ChainErrorPolicy.ActingVerdict, MAG-5609). The reply is read through the chain's shapes, as the results manager reads it. Each sender
+// calls it where its router rows decided, so a spec row takes the family rows' place in that sender's
+// order and what runs after the rows today still runs after it.
+func actOnSpecRows(result *common.RelayResult, request specRowsRequest, status int, body []byte, checkerText string) {
+	policy := common.ChainErrorPolicyOf(request.chainID)
+	if !policy.ActsOn(request.ctx.IsWrite) {
+		return
+	}
+	records := chainlib.RecordsFromReply(policy.Section(), request.apiInterface, request.ctx.Method, status, body, checkerText)
+	if len(records) == 0 {
+		return
+	}
+	ctx := request.ctx
+	ctx.Body = body
+	if verdict, acts := policy.ActingVerdict(common.ChainScopeOf(request.chainID), records[0], ctx); acts {
+		result.ApplyRouterErrorClassification(verdict.Classified())
+	}
+}
+
+// classifyJSONRPCNodeErrorWithSpecRows is classifyJSONRPCNodeError with the chain's spec rows in the
+// family rows' place where the switch lets them act: the body's verdict, then the batch's rate limit,
+// then the MAG-1870 status pass, as on main.
+func classifyJSONRPCNodeErrorWithSpecRows(result *common.RelayResult, scope common.ChainScope, request specRowsRequest, statusCode int, responseData []byte, errorMessage string) {
 	// JSON-RPC node errors come back as HTTP 200 with the real code inside
 	// error.code. Prefer the body code over the HTTP status so registry
 	// code-based matchers (e.g. -32700, -32602) fire.
@@ -701,7 +883,14 @@ func classifyJSONRPCNodeError(result *common.RelayResult, family common.ChainFam
 	if statusCode < 200 || statusCode >= 300 {
 		classifierMessage = fmt.Sprintf("HTTP %d: %s", statusCode, errorMessage)
 	}
-	result.ApplyNodeErrorClassification(family, common.TransportJsonRPC, errorCode, classifierMessage)
+	result.ApplyNodeErrorClassificationIn(scope, common.TransportJsonRPC, errorCode, classifierMessage)
+	actOnSpecRows(result, request, statusCode, responseData, errorMessage)
+	// A batch reply carries no one code: the rows above read its elements' joined messages under the
+	// batch's status. When every element is a rate limit by its own code and message, so is the batch
+	// (common.JSONRPCBatchRateLimit, MAG-5487): it is held off and asked of another provider.
+	if verdict := common.JSONRPCBatchRateLimit(scope.Family, spectypes.APIInterfaceJsonRPC, statusCode, responseData); verdict != nil {
+		result.ApplyRouterErrorClassification(verdict)
+	}
 
 	// MAG-1870 — HTTP status must be authoritative for 4xx-class transport
 	// errors. The single-pass classification above iterates matchers in
@@ -720,7 +909,7 @@ func classifyJSONRPCNodeError(result *common.RelayResult, family common.ChainFam
 	// upstream rejected the request shape itself (not a node-internal
 	// hiccup), trust that verdict. We only escalate to non-retryable —
 	// never demote — so 2xx body errors keep their existing semantics
-	// and 5xx (which already map to retryable LavaErrors) are unaffected.
+	// and 5xx (which already map to retryable RouterErrors) are unaffected.
 	//
 	// The statusCode != errorCode guard skips the redundant pass in the
 	// bare-body fallback case where ExtractJSONRPCErrorCode returned 0
@@ -741,7 +930,7 @@ func classifyJSONRPCNodeError(result *common.RelayResult, family common.ChainFam
 	// carve-out is what keeps the reply out of the score now, so the
 	// endpoint is scored exactly as it was before.
 	if !result.IsNonRetryable && (statusCode < 200 || statusCode >= 300) && statusCode != errorCode {
-		statusVerdict := common.ClassifyNodeErrorForRetry(family, common.TransportJsonRPC, statusCode, classifierMessage)
+		statusVerdict := common.ClassifyNodeErrorForRetryIn(scope, common.TransportJsonRPC, statusCode, classifierMessage)
 		result.IsNonRetryable = statusVerdict.IsNonRetryable
 		if statusVerdict.IsNodeCapability {
 			result.IsNodeCapability = true
@@ -789,15 +978,16 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	// Extract headers as Metadata (preserves delete semantics)
 	headers := restMessage.GetHeaders()
 
-	// Robust URL joining
-	baseURL := d.directConnection.GetURL()
-	fullURL, err := common.JoinURLPath(baseURL, restPath)
+	// The client's path goes under the node url's own path and its query after the node url's own,
+	// with the node url's parameters, auth-query included, as configured (MAG-5699). DoHTTPRequest
+	// adds the auth-query itself.
+	fullURL, err := nodeUrl.RequestURL(restPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build REST URL: %w", err)
 	}
 
 	// Type-assert to HTTP doer
-	httpDoer, ok := d.directConnection.(lavasession.HTTPDirectRPCDoer)
+	httpDoer, ok := d.directConnection.(routersession.HTTPDirectRPCDoer)
 	if !ok {
 		return nil, fmt.Errorf("connection doesn't support REST (HTTP)")
 	}
@@ -805,24 +995,42 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	// Send request
 	requestCtx, span := tracing.StartClientSpan(requestCtx, tracing.SpanSendRESTRelay)
 	defer span.End()
-	tracing.RecordHTTPRequest(span, httpMethod, fullURL)
+	tracing.RecordHTTPRequest(span, httpMethod, fullURL, d.logName())
 	headers = tracing.InjectHTTP(requestCtx, headers)
 
+	// A read follows a redirect to the configured url's own site only, a read of a method other than
+	// GET or HEAD a 307 or 308 only; a write or a broadcast its own site's 307 or 308 only, sent again
+	// unchanged (rulebook Part V row 11, MAG-5254; routersession.RedirectsSameSite and
+	// RedirectsSameSiteResend).
+	redirects := routersession.RESTRedirects(restMessage.IsRead())
 	startTime := time.Now()
-	response, err := httpDoer.DoHTTPRequest(requestCtx, lavasession.HTTPRequestParams{
+	response, err := httpDoer.DoHTTPRequest(requestCtx, routersession.HTTPRequestParams{
 		Method:      httpMethod,
 		URL:         fullURL,
 		Body:        restBody, // As-is for a body method; nil for every other method (above)
 		Headers:     headers,  // Use Metadata (preserves delete semantics)
 		ContentType: common.JSONContentType,
+		Redirects:   redirects,
 	})
 	latency := time.Since(startTime)
 	tracing.RecordHTTPResponse(span, response)
 
 	// Handle transport errors
 	if err != nil {
-		tracing.RecordError(span, err)
+		tracing.RecordError(span, d.namedError(err))
 		return nil, classifyAndWrap(err, d.chainFamily, common.TransportREST)
+	}
+
+	// A redirect the policy did not follow got no answer (rulebook Part V row 11, MAG-5254): one to
+	// another site, an https to http one, one past ten hops, and a 301, 302 or 303 to a read of a
+	// method other than GET or HEAD, to a write or to a broadcast. Nothing of it, the place it points
+	// to or its body, reaches the client: when every provider answers so, the client gets the
+	// router's own 502 sentence. The fault is the url's (NODE_URL_REFUSED), and a read fault counts
+	// against a provider only once another provider answered the same request (readFaultHolder). A
+	// write's or a broadcast's strike counts at once, and a write's copy that ends so may have run
+	// (unclearWriteOutcomeFor, MAG-6236).
+	if routersession.RedirectOrInformational(response.StatusCode) {
+		return nil, common.NewRouterErrorWrapping(common.RouterErrorNodeURLRefused, routersession.ErrRedirectNotFollowed)
 	}
 
 	// Transport-level malformed detection for REST 2xx responses. Unlike
@@ -832,8 +1040,8 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	// parseable is treated as a transport failure (truncated bytes or
 	// corrupted upstream encoder).
 	if response.StatusCode >= 200 && response.StatusCode < 300 && looksLikeJSONOpening(response.Body) && !json.Valid(response.Body) {
-		utils.LavaFormatDebug("direct REST response opens as JSON but is not valid",
-			utils.LogAttr("endpoint", d.endpointName),
+		utils.FormatDebug("direct REST response opens as JSON but is not valid",
+			utils.LogAttr("endpoint", d.logName()),
 			utils.LogAttr("status_code", response.StatusCode),
 			utils.LogAttr("response_size", len(response.Body)),
 		)
@@ -847,9 +1055,10 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	// and say whether the status is a success at all.
 	hasError, errorMessage := chainMessage.CheckResponseError(response.Body, response.StatusCode)
 	if hasError && errorMessage != "" {
-		utils.LavaFormatDebug("REST response contains error",
-			utils.LogAttr("endpoint", d.endpointName),
-			utils.LogAttr("error", errorMessage),
+		utils.FormatDebug("REST response contains error",
+			utils.LogAttr("endpoint", d.logName()),
+			// A node can echo a write's signed bytes (MAG-5256).
+			utils.LogAttr("error", chainlib.RedactSignedBytesForLog(chainMessage, errorMessage)),
 		)
 	}
 
@@ -859,12 +1068,31 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	// own it, and the flag stays false so the availability gate reads the carve-out), and a 2xx
 	// carrying an application error in its body (a Cosmos tx_response.code) is a
 	// request/application error, not a node error at the transport level.
+	//
+	// A 2xx that is the node refusing the broadcast transaction the request sent (Tron's, MAG-5323;
+	// a Cosmos tx_response.code, MAG-5451) is a node error, as on JSON-RPC and gRPC: the reply says
+	// the node answered with an error, and it is no proof the endpoint is healthy.
+	//
+	// A 2xx that is java-tron's servlet-error shape (restMessage.IsTronServletError, MAG-5449) is
+	// a node error at the transport level too: unlike the Cosmos carve-out for a read, it is never
+	// the chain's answer about anything, on a read or a write, so the broadcast waits for a sibling
+	// and the reply never reaches the cache (tryCacheWriteResolved's node-error gate).
+	//
+	// A 2xx that is not the node's answer to a write (restMessage.IsNotTheNodesWriteAnswer) is a node
+	// error too: an HTML page (MAG-3971), or a body that is not JSON, an empty or plain-text one
+	// included, where the chain's list reads only JSON (MAG-6260). It is not the node's answer at all,
+	// and must not count as proof the endpoint served: the broadcast waits for a sibling, and the
+	// write's outcome reads the copy as one that may have run. So is a 2xx that is not the node's
+	// answer to a read: an HTML page, or a body that is not JSON where the chain's list reads only
+	// JSON (restMessage.IsNotTheNodesAnswer, MAG-5254). Another provider is asked.
+	notTheNodesAnswer := restMessage.IsNotTheNodesAnswer(response.Body, response.StatusCode)
 	var isNodeError bool
 	switch {
 	case response.StatusCode == 429:
 		isNodeError = false
 	case response.StatusCode == 0 || (response.StatusCode >= 200 && response.StatusCode < 300):
-		isNodeError = false
+		isNodeError = hasError && (restMessage.RefusesTransaction(response.Body) || restMessage.IsTronServletError(response.Body) ||
+			restMessage.IsNotTheNodesWriteAnswer(response.Body, response.StatusCode) || notTheNodesAnswer)
 	default:
 		isNodeError = hasError
 	}
@@ -873,10 +1101,7 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	responseMetadata := convertHTTPHeadersToMetadata(response.Headers)
 
 	// Build result (include body even for 4xx/5xx!)
-	providerAddress := d.endpointName
-	if providerAddress == "" {
-		providerAddress = sanitizeEndpointURL(d.directConnection.GetURL())
-	}
+	providerAddress := d.upstreamName()
 
 	result := &common.RelayResult{
 		Reply: &pairingtypes.RelayReply{
@@ -892,10 +1117,26 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 		IsNodeError: isNodeError, // Correct transport-level classification
 	}
 	if hasError {
-		result.ApplyNodeErrorClassification(d.chainFamily, common.TransportREST, response.StatusCode, errorMessage)
+		if !restMessage.IsRead() {
+			result.ApplyNodeErrorClassificationForInterface(d.chainFamily, spectypes.APIInterfaceRest, response.StatusCode, errorMessage)
+		} else {
+			// A read's reply is read in the chapter's order on top of the rows (common.RESTReadVerdict,
+			// MAG-5254): the status decides a 401, 402 or 403, a bare 409 or any other bare 4xx cannot
+			// be served here, and a reply no row reads is tried elsewhere unblamed.
+			rowsVerdict := common.ClassifyReply(d.chainFamily, spectypes.APIInterfaceRest, response.StatusCode, errorMessage)
+			result.ApplyRouterErrorClassification(common.RESTReadVerdict(rowsVerdict, response.StatusCode, notTheNodesAnswer))
+		}
+		actOnSpecRows(result, specRowsRequestOf(d.chainID, spectypes.APIInterfaceRest, chainMessage), response.StatusCode, response.Body, errorMessage)
+		// A JSON 500 whose verdict excuses the endpoint, or a 5xx no status row names whose body the
+		// chain's own row reads, is the node's answer, filed by that verdict: the relay path serves it
+		// rather than taking the status as a transport failure (common.ChainClaimsServerErrorReply).
+		if common.ChainClaimsServerErrorReply(d.chainFamily, response.StatusCode, response.Body, errorMessage) {
+			result.IsOwnVerdict = true
+			result.IsChainClaimedServerError = true
+		}
 	}
 
-	utils.LavaFormatTrace("REST request completed",
+	utils.FormatTrace("REST request completed",
 		utils.LogAttr("method", httpMethod),
 		utils.LogAttr("status", response.StatusCode),
 		utils.LogAttr("response_size", len(response.Body)),
@@ -909,9 +1150,9 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 // sendGraphQLRelay posts a GraphQL document to the endpoint's base URL.
 //
 // Every operation shares that one URL, so the body is the request: it is sent exactly as the
-// caller wrote it. Errors are classified on the REST transport, which GraphQL-over-HTTP shares
-// (see common.ApiInterfaceToTransport); what counts as a node error is decided by
-// GraphQLMessage.CheckResponseError, since GraphQL reports most failures inside a 200.
+// caller wrote it. What counts as a node error is decided by GraphQLMessage.CheckResponseError,
+// since GraphQL reports most failures inside a 200. A read's error is filed by GraphQL's own rows
+// (MAG-5121); a write's by the shared REST rows, until MAG-5122.
 func (d *DirectRPCRelaySender) sendGraphQLRelay(
 	ctx context.Context,
 	chainMessage chainlib.ChainMessage,
@@ -927,12 +1168,12 @@ func (d *DirectRPCRelaySender) sendGraphQLRelay(
 		return nil, fmt.Errorf("expected GraphQLMessage for GraphQL API, got %T", rpcMessage)
 	}
 
-	httpDoer, ok := d.directConnection.(lavasession.HTTPDirectRPCDoer)
+	httpDoer, ok := d.directConnection.(routersession.HTTPDirectRPCDoer)
 	if !ok {
 		return nil, fmt.Errorf("connection doesn't support GraphQL (HTTP)")
 	}
 
-	httpParams := lavasession.HTTPRequestParams{
+	httpParams := routersession.HTTPRequestParams{
 		Method:      "POST",
 		URL:         nodeUrl.Url,
 		Body:        graphqlMessage.Msg,
@@ -942,7 +1183,7 @@ func (d *DirectRPCRelaySender) sendGraphQLRelay(
 
 	requestCtx, span := tracing.StartClientSpan(requestCtx, tracing.SpanSendGraphQLRelay)
 	defer span.End()
-	tracing.RecordHTTPRequest(span, httpParams.Method, httpParams.URL)
+	tracing.RecordHTTPRequest(span, httpParams.Method, httpParams.URL, d.logName())
 	httpParams.Headers = tracing.InjectHTTP(requestCtx, httpParams.Headers)
 
 	startTime := time.Now()
@@ -951,15 +1192,21 @@ func (d *DirectRPCRelaySender) sendGraphQLRelay(
 	tracing.RecordHTTPResponse(span, response)
 
 	if err != nil {
-		tracing.RecordError(span, err)
+		tracing.RecordError(span, d.namedError(err))
 		return nil, classifyAndWrap(err, d.chainFamily, common.TransportREST)
 	}
 
-	// Every GraphQL reply is a JSON document, errors included, so a 2xx body that does not
-	// parse is a truncated or corrupted reply: a transport failure, as on JSON-RPC.
-	if response.StatusCode >= 200 && response.StatusCode < 300 && len(response.Body) > 0 && !json.Valid(response.Body) {
-		utils.LavaFormatDebug("direct GraphQL response is not valid JSON",
-			utils.LogAttr("endpoint", d.endpointName),
+	// Every GraphQL reply is a JSON document, errors included. A 2xx body that starts like one
+	// and does not parse was cut on the way: a dropped connection, a transport failure, as on
+	// JSON-RPC. A body that does not start like JSON at all (an HTML or text page) is a whole
+	// reply from whatever answered: on a read it goes on as this provider's reply, which the
+	// verdict blames as a bad gateway and the client gets as is when no provider answers
+	// (MAG-5121). A write keeps the transport failure, which tells the broadcast that it may
+	// have run (MAG-5122).
+	if response.StatusCode >= 200 && response.StatusCode < 300 && len(response.Body) > 0 &&
+		(graphqlMessage.IsMutation() || looksLikeJSONOpening(response.Body)) && !json.Valid(response.Body) {
+		utils.FormatDebug("direct GraphQL response is not valid JSON",
+			utils.LogAttr("endpoint", d.logName()),
 			utils.LogAttr("status_code", response.StatusCode),
 			utils.LogAttr("response_size", len(response.Body)),
 		)
@@ -969,11 +1216,13 @@ func (d *DirectRPCRelaySender) sendGraphQLRelay(
 		)
 	}
 
-	hasError, errorMessage := chainMessage.CheckResponseError(response.Body, response.StatusCode)
+	// One reading of the body for both the verdict and the status the registry files it under: a
+	// read's reply can be megabytes. chainMessage.CheckResponseError is this same method.
+	hasError, errorMessage, classificationStatus, ownClassification := graphqlMessage.ReplyVerdict(response.Body, response.StatusCode)
 	if hasError && errorMessage != "" {
-		utils.LavaFormatDebug("GraphQL response contains error",
-			utils.LogAttr("endpoint", d.endpointName),
-			utils.LogAttr("error", errorMessage),
+		utils.FormatDebug("GraphQL response contains error",
+			utils.LogAttr("endpoint", d.logName()),
+			utils.LogAttr("error", rpcInterfaceMessages.RedactGraphQLSignedBytes(errorMessage)),
 		)
 	}
 
@@ -983,10 +1232,7 @@ func (d *DirectRPCRelaySender) sendGraphQLRelay(
 	// rate limit does.
 	isNodeError := hasError && response.StatusCode != 429
 
-	providerAddress := d.endpointName
-	if providerAddress == "" {
-		providerAddress = sanitizeEndpointURL(d.directConnection.GetURL())
-	}
+	providerAddress := d.upstreamName()
 
 	result := &common.RelayResult{
 		// No block is read out of the reply (MAG-4373). A GraphQL caller names the fields of its
@@ -1009,16 +1255,22 @@ func (d *DirectRPCRelaySender) sendGraphQLRelay(
 			ProviderGroup:   d.groupLabel,
 		},
 		IsNodeError: isNodeError,
+		// A Sui transaction looked up by its digest and answered null (MAG-5121 P6, R23).
+		IsNotFoundAnswer: hasError && graphqlMessage.ReplyIsNotFound(response.Body, response.StatusCode),
 	}
-	if hasError {
-		// A GraphQL node error usually arrives inside a 200, so the status alone would leave
-		// the registry with nothing to go on: the message stands in for it (RESOURCE_EXHAUSTED
-		// classifies as a 429, a caller's error on a mutation as a 400).
-		classificationStatus := graphqlMessage.ClassificationStatus(response.Body, response.StatusCode)
-		result.ApplyNodeErrorClassification(d.chainFamily, common.TransportREST, classificationStatus, errorMessage)
+	switch {
+	case ownClassification != nil:
+		// Preserve the body verdict from GraphQL's read or chain write rows even under a 5xx.
+		result.ApplyRouterErrorClassification(ownClassification)
+		result.IsOwnVerdict = true
+	case hasError:
+		// A write without chain rows is still filed by the shared rows under the status its verdict
+		// stands for (a caller's error as a 400), until the write verdicts land (MAG-5122).
+		result.ApplyNodeErrorClassificationForInterface(d.chainFamily, spectypes.APIInterfaceGraphQL, classificationStatus, errorMessage)
+		actOnSpecRows(result, specRowsRequestOf(d.chainID, spectypes.APIInterfaceGraphQL, chainMessage), response.StatusCode, response.Body, errorMessage)
 	}
 
-	utils.LavaFormatTrace("GraphQL request completed",
+	utils.FormatTrace("GraphQL request completed",
 		utils.LogAttr("method", chainMessage.GetApi().Name),
 		utils.LogAttr("status", response.StatusCode),
 		utils.LogAttr("response_size", len(response.Body)),
@@ -1064,7 +1316,7 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 
 	// Build headers with required gRPC method header
 	headers := make(map[string]string)
-	headers[lavasession.GRPCMethodHeader] = methodPath
+	headers[routersession.GRPCMethodHeader] = methodPath
 
 	// Add any additional headers from the RPC message
 	for _, meta := range grpcMessage.GetHeaders() {
@@ -1073,14 +1325,10 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 		}
 	}
 
-	// Use sanitized endpoint identifier for logging
-	endpointIdentifier := d.endpointName
-	if endpointIdentifier == "" {
-		endpointIdentifier = sanitizeEndpointURL(d.directConnection.GetURL())
-	}
+	endpointIdentifier := d.upstreamName()
 
-	utils.LavaFormatTrace("sending direct gRPC request",
-		utils.LogAttr("endpoint", endpointIdentifier),
+	utils.FormatTrace("sending direct gRPC request",
+		utils.LogAttr("endpoint", d.logName()),
 		utils.LogAttr("method", methodPath),
 		utils.LogAttr("timeout", attemptBudget),
 	)
@@ -1088,7 +1336,7 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 	// Send gRPC request via DirectRPCConnection
 	requestCtx, span := tracing.StartClientSpan(requestCtx, tracing.SpanSendGRPCRelay)
 	defer span.End()
-	tracing.RecordGRPCRequest(span, methodPath, d.directConnection.GetURL())
+	tracing.RecordGRPCRequest(span, methodPath, d.directConnection.GetURL(), d.logName())
 	tracing.InjectGRPC(requestCtx, headers)
 
 	startTime := time.Now()
@@ -1097,11 +1345,11 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 	tracing.RecordGRPCResponse(span, response)
 
 	if err != nil {
-		tracing.RecordError(span, err)
-		utils.LavaFormatDebug("direct gRPC request failed",
-			utils.LogAttr("endpoint", endpointIdentifier),
+		tracing.RecordError(span, d.namedError(err))
+		utils.FormatDebug("direct gRPC request failed",
+			utils.LogAttr("endpoint", d.logName()),
 			utils.LogAttr("method", methodPath),
-			utils.LogAttr("error", err.Error()),
+			utils.LogAttr("error", d.namedError(err).Error()),
 			utils.LogAttr("latency", latency),
 		)
 
@@ -1109,7 +1357,7 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 		// Unwrap, so it is meant to be inspected through wrapping. A plain assertion
 		// would silently stop matching the moment anything wraps the error on its way
 		// here, rerouting node errors into classifyAndWrap with no visible cause.
-		var grpcErr *lavasession.GRPCStatusError
+		var grpcErr *routersession.GRPCStatusError
 		isGRPCErr := errors.As(err, &grpcErr)
 
 		if isGRPCErr && response != nil {
@@ -1118,12 +1366,10 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 			// steps every other node-error path uses — CheckResponseError, StatusCode,
 			// ApplyNodeErrorClassification — rather than applying a separate rule here.
 			//
-			// Note this arm is the ONLY one that classifies a gRPC node error. The
-			// success path 40 lines below runs the same three steps, but its
-			// CheckResponseError can never report an error: it is reached only with
-			// StatusCode = http.StatusOK, which GrpcMessage.CheckResponseError treats
-			// as "no error" by definition. Its shape is the model to copy; its
-			// hasError branch is unreachable on this transport.
+			// The success path below runs the same three steps. It is reached only
+			// with StatusCode = http.StatusOK, which GrpcMessage.CheckResponseError
+			// treats as "no error" except on a BroadcastTx reply that refuses the
+			// transaction: the one node error a gRPC OK carries (MAG-5323).
 			//
 			// This arm previously left StatusCode at its 0 default and derived
 			// IsNodeError from `Code >= 13`. Both were wrong, independently:
@@ -1134,13 +1380,18 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 			//     was served to the client as a success and was cacheable (MAG-2549).
 			//   - `Code >= 13` additionally left DeadlineExceeded (4) and every other
 			//     sub-13 code marked as not-a-node-error, which is what gates the
-			//     cache write and the lava-identified-node-error header.
+			//     cache write and the router-identified-node-error header.
 			//
 			// response.StatusCode is the same value the error carried (handleGRPCError
 			// builds both from one errorCode), so this loses nothing.
 			hasError, errorMessage := chainMessage.CheckResponseError(response.Data, response.StatusCode)
+			// Whether the checker wrote an application's own text, such as a failed contract query's.
+			// Read before the fallbacks below: they put the node's own status message here, and that
+			// is the node's words whatever it starts with.
+			checkerWroteApplicationText := common.IsApplicationText(errorMessage)
 			// GrpcMessage.CheckResponseError decides hasError from the status code alone
-			// and always returns an EMPTY message. Classifying on "" would reduce the
+			// and returns an EMPTY message, except for a failed contract query, whose
+			// message is the contract's text. Classifying on "" would reduce the
 			// gRPC registry to its three code matchers and silently disable every
 			// message-based row it has — "rate limit", "unimplemented", ENHANCE_YOUR_CALM
 			// — so a RESOURCE_EXHAUSTED saying "rate limit exceeded" would be scored as
@@ -1161,6 +1412,7 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 				Reply: &pairingtypes.RelayReply{
 					Data:     response.Data,                                   // Error response in JSON format
 					Metadata: convertHTTPHeadersToMetadata(response.Metadata), // Include metadata even for errors
+					Trailers: convertHTTPHeadersToMetadata(response.Trailers),
 				},
 				Finalized:  true,
 				StatusCode: response.StatusCode,
@@ -1183,14 +1435,36 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 			// IsUnsupportedMethod is what gates the zero-CU carve-out — setting only
 			// IsNonRetryable is how both ended up classified but never assigned before.
 			if hasError {
-				result.ApplyNodeErrorClassification(d.chainFamily, common.TransportGRPC, response.StatusCode, errorMessage)
-				// RESOURCE_EXHAUSTED with a retry delay and no rate-limit text is a rate limit only
-				// the metadata shows. The transport typed it (GRPCStatusError.RateLimited); the
-				// registry sees a code and a message and has no row for it, so without this it was
-				// UNKNOWN_ERROR and scored against the endpoint (MAG-4278 item 5). A verdict the
-				// registry did give is left alone.
-				if grpcErr.RateLimited() && common.ClassifyError(nil, d.chainFamily, common.TransportGRPC, response.StatusCode, errorMessage) == common.LavaErrorUnknown {
-					result.ApplyLavaErrorClassification(common.LavaErrorNodeRateLimited)
+				result.ApplyNodeErrorClassificationForInterface(d.chainFamily, spectypes.APIInterfaceGrpc, response.StatusCode, errorMessage)
+				actOnSpecRows(result, specRowsRequestOf(d.chainID, spectypes.APIInterfaceGrpc, chainMessage), response.StatusCode, response.Data, errorMessage)
+				// The wait the node asked for rides on err, which this branch does not return, so the
+				// hold-off read 0 and held the endpoint off for its default whatever was asked: a vendor
+				// that asked for ten minutes was asked again after about 30 s (MAG-4914).
+				result.RetryAfter, _ = common.RetryAfterFrom(err)
+				// A rate limit the transport typed (GRPCStatusError.RateLimited) that the registry
+				// cannot see: the registry reads a code and a message, not the metadata.
+				//   - RESOURCE_EXHAUSTED that asks for a wait (grpc-retry-pushback-ms or retry-after)
+				//     is a rate limit whatever its message says (rulebook Part I 1; Part III). Only a
+				//     chain's over-limit row would beat it, and no chain has one on gRPC. A row used to
+				//     win here, so "limit 500 requests per minute" was read as an HTTP 500: the
+				//     endpoint was blamed and the wait never applied (MAG-5488).
+				//   - Any other typed rate limit applies only where the registry found nothing; without
+				//     it the reply was UNKNOWN_ERROR and scored against the endpoint (MAG-4278 item 5).
+				//   - None applies to an application's own text that the checker wrote
+				//     (checkerWroteApplicationText), such as a failed contract query's: the transport
+				//     typed it from the same words the registry reads, and those words are the
+				//     application's, not the node's. A status message the checker did not write is the
+				//     node's own, even when it starts like such a text, and keeps its rate limit.
+				asksForAWait := grpcErr.Code == uint32(codes.ResourceExhausted) && result.RetryAfter > 0
+				if grpcErr.RateLimited() && !checkerWroteApplicationText && (asksForAWait ||
+					common.ClassifyReply(d.chainFamily, spectypes.APIInterfaceGrpc, response.StatusCode, errorMessage) == common.RouterErrorUnknown) {
+					result.ApplyRouterErrorClassification(common.RouterErrorNodeRateLimited)
+				}
+				// A copy of the chain's write is read by the chain's own list (MAG-5186), which files
+				// some statuses unlike the status table: on Sui, RESOURCE_EXHAUSTED is a throttle with
+				// or without a wait, and FAILED_PRECONDITION is a lock conflict the caller caused.
+				if copyReading, known := grpcMessage.WriteCopy(grpcErr.Code, grpcErr.Message); known && copyReading.Verdict != nil {
+					result.ApplyRouterErrorClassification(copyReading.Verdict)
 				}
 			}
 			return result, nil
@@ -1199,53 +1473,54 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 		return nil, classifyAndWrap(err, d.chainFamily, common.TransportGRPC)
 	}
 
-	utils.LavaFormatTrace("direct gRPC request succeeded",
-		utils.LogAttr("endpoint", endpointIdentifier),
+	utils.FormatTrace("direct gRPC request succeeded",
+		utils.LogAttr("endpoint", d.logName()),
 		utils.LogAttr("method", methodPath),
 		utils.LogAttr("latency", latency),
 		utils.LogAttr("response_size", len(response.Data)),
 	)
 
-	// Check for errors in response using chainMessage
+	// Check for errors in response using chainMessage. Under gRPC OK that is a BroadcastTx refusing
+	// the transaction (MAG-5323), with its message, which the registry's refusal rows classify.
 	hasError, errorMessage := chainMessage.CheckResponseError(response.Data, response.StatusCode)
 	if hasError {
-		utils.LavaFormatDebug("gRPC response contains error",
-			utils.LogAttr("endpoint", endpointIdentifier),
+		utils.FormatDebug("gRPC response contains error",
+			utils.LogAttr("endpoint", d.logName()),
 			utils.LogAttr("method", methodPath),
 			utils.LogAttr("error", errorMessage),
 		)
 	}
 
-	// Set parsing data on grpcMessage for block height extraction (QoS sync tracking)
-	// This is required because FormatResponseForParsing needs the method descriptor and formatter
-	// to properly parse the binary protobuf response into JSON for block extraction.
-	// The descriptor comes from the connection's cache. For a JSON request it is there, because
-	// the send resolved it. A binary request goes out without one (invokeRaw), and
-	// relayInnerDirect's streaming check does not wait for it either: it is cached once the
-	// warm-up sweep, a JSON request on the same service (the endpoint poller) or the background
-	// lookup an earlier relay started has resolved it. Until then, and on a node without working
-	// reflection, a binary reply's block is not extracted.
-	if descriptorProvider, ok := d.directConnection.(lavasession.GRPCDescriptorProvider); ok {
+	// Extract the reply's block height (QoS sync tracking). Parsing the binary protobuf reply into
+	// JSON needs the method's descriptor and a formatter built from it. The descriptor comes from
+	// the connection's cache. For a JSON request it is there, because the send resolved it. A
+	// binary request goes out without one (invokeRaw), and relayInnerDirect's streaming check does
+	// not wait for it either: it is cached once the warm-up sweep, a JSON request on the same
+	// service (the endpoint poller) or the background lookup an earlier relay started has resolved
+	// it. Until then, and on a node without working reflection, a binary reply's block is not
+	// extracted.
+	//
+	// The reply is parsed on a copy of the request's message that carries this connection's
+	// descriptor (WithParsingData). A request answered by several providers at once shares the
+	// message across its relay goroutines, so writing the descriptor onto it here was a data race
+	// (MAG-5680).
+	var latestBlockFromResponse int64
+	if descriptorProvider, ok := d.directConnection.(routersession.GRPCDescriptorProvider); ok {
 		if methodDesc := descriptorProvider.GetCachedMethodDescriptor(methodPath); methodDesc != nil {
-			formatter := createGRPCFormatter(methodDesc)
-			grpcMessage.SetParsingData(methodDesc, formatter)
+			parsing := grpcMessage.WithParsingData(methodDesc, createGRPCFormatter(methodDesc))
+			latestBlockFromResponse = extractBlockHeightFromGRPCResponse(response.Data, chainMessage, parsing)
 		}
 	}
 
-	// Extract block height from gRPC response using spec-driven parsing (for QoS sync tracking)
-	latestBlockFromResponse := extractBlockHeightFromGRPCResponse(response.Data, chainMessage)
-
 	// Build result with response metadata
-	providerAddress := d.endpointName
-	if providerAddress == "" {
-		providerAddress = sanitizeEndpointURL(d.directConnection.GetURL())
-	}
+	providerAddress := d.upstreamName()
 
 	result := &common.RelayResult{
 		Reply: &pairingtypes.RelayReply{
 			Data:        response.Data,
 			LatestBlock: latestBlockFromResponse,
 			Metadata:    convertHTTPHeadersToMetadata(response.Metadata), // Include gRPC response metadata
+			Trailers:    convertHTTPHeadersToMetadata(response.Trailers),
 		},
 		Finalized:  true,
 		StatusCode: response.StatusCode,
@@ -1257,6 +1532,7 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 	}
 	if hasError {
 		result.ApplyNodeErrorClassification(d.chainFamily, common.TransportGRPC, response.StatusCode, errorMessage)
+		actOnSpecRows(result, specRowsRequestOf(d.chainID, spectypes.APIInterfaceGrpc, chainMessage), response.StatusCode, response.Data, errorMessage)
 	}
 
 	return result, nil
@@ -1276,8 +1552,8 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 // service and bounded by the node's reflection-timeout, so it always ends.
 func grpcMethodIsServerStreaming(
 	ctx context.Context,
-	resolver lavasession.GRPCMethodResolver,
-	conn lavasession.DirectRPCConnection,
+	resolver routersession.GRPCMethodResolver,
+	conn routersession.DirectRPCConnection,
 	chainMessage chainlib.ChainMessage,
 	methodPath string,
 	window time.Duration,
@@ -1291,7 +1567,10 @@ func grpcMethodIsServerStreaming(
 	if methodDesc := cachedGRPCMethodDescriptor(conn, methodPath); methodDesc != nil {
 		return methodDesc.IsServerStreaming()
 	}
-	go func() { _, _ = resolver.ResolveMethodDescriptor(context.Background(), methodPath) }()
+	// The router's own lookup: no request waits on it, so it waits out a failed lookup's hold.
+	go func() {
+		_, _ = resolver.ResolveMethodDescriptor(routersession.WithBackgroundLookup(context.Background()), methodPath)
+	}()
 	return false
 }
 
@@ -1303,13 +1582,13 @@ func grpcRelayNeedsDescriptor(chainMessage chainlib.ChainMessage) bool {
 	if !ok {
 		return true
 	}
-	return lavasession.GRPCRequestNeedsDescriptor(grpcMessage.Msg)
+	return routersession.GRPCRequestNeedsDescriptor(grpcMessage.Msg)
 }
 
 // cachedGRPCMethodDescriptor returns the connection's cached descriptor for methodPath,
 // or nil when it has none, without waiting on a lookup.
-func cachedGRPCMethodDescriptor(conn lavasession.DirectRPCConnection, methodPath string) *desc.MethodDescriptor {
-	provider, ok := conn.(lavasession.GRPCDescriptorProvider)
+func cachedGRPCMethodDescriptor(conn routersession.DirectRPCConnection, methodPath string) *desc.MethodDescriptor {
+	provider, ok := conn.(routersession.GRPCDescriptorProvider)
 	if !ok {
 		return nil
 	}

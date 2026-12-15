@@ -10,44 +10,44 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/common"
 )
 
-// TestRESTRowsDoNotShadowTheRouteRefusalRows guards the reach of the REST status rows beyond
-// ClassifyError.
+// TestRESTRouteRefusalTextIsReadByItsStatusBeyondClassifyError guards the reach of the REST status
+// rows beyond ClassifyError.
 //
 // TestRESTStatusRowsDoNotReachOtherTransports only exercises ClassifyError with an explicit
 // transport, and that is not the whole story: IsUnsupportedMethodError here, and
 // common.IsUnsupportedMethodError / IsNonRetryableNodeError, LOOP over every transport including
 // REST whatever the caller's transport is. ExtractNodeErrorDetails returns a bare
-// rpcclient.HTTPError's status as the error code, so a gateway refusing a route with an HTTP 400
-// reaches the REST table's CodeEquals rows from the protocol-error path in relay_processor.
+// rpcclient.HTTPError's status as the error code, so a gateway's reply reaches the REST table's
+// CodeEquals rows from the protocol-error path in relay_processor.
 //
-// When the status rows were declared ABOVE the REST table's message rows, that is exactly what
-// went wrong: a 400 whose body said "method not allowed" or "route not found" classified as a
-// plain bad request. Since MAG-2771 that matters more, not less: the route refusal is the node's
-// claim about itself and is retried on another provider, while a bad request is the caller's
-// mistake and ends the request.
-func TestRESTRowsDoNotShadowTheRouteRefusalRows(t *testing.T) {
+// A body that names a missing route or a disallowed method is read by its status there too:
+// a 400 is the caller's and not retried, a 404 or a 405 is asked of another provider,
+// and none of them is a router-terminal unsupported method.
+func TestRESTRouteRefusalTextIsReadByItsStatusBeyondClassifyError(t *testing.T) {
 	for _, tc := range []struct {
-		status int
-		body   string
-		want   *common.LavaError
+		status       int
+		body         string
+		want         *common.RouterError
+		nonRetryable bool
 	}{
-		{400, "method not allowed", common.LavaErrorNodeMethodNotAllowed},
-		{400, "route not found", common.LavaErrorNodeEndpointNotFound},
-		{400, `{"message":"endpoint not found"}`, common.LavaErrorNodeEndpointNotFound},
-		{404, "route not found", common.LavaErrorNodeEndpointNotFound},
-		{405, `{"message":"method not allowed","error_code":"web_framework_error"}`, common.LavaErrorNodeMethodNotAllowed},
+		{400, "method not allowed", common.RouterErrorUserInvalidRequest, true},
+		{400, "route not found", common.RouterErrorUserInvalidRequest, true},
+		{400, `{"message":"endpoint not found"}`, common.RouterErrorUserInvalidRequest, true},
+		{404, "route not found", common.RouterErrorNodeDataNotHeld, false},
+		{405, `{"message":"method not allowed","error_code":"web_framework_error"}`, common.RouterErrorNodeMethodNotAllowed, false},
+		{500, "path not found", common.RouterErrorNodeInternalError, false},
 	} {
 		t.Run(fmt.Sprintf("%d %.24s", tc.status, tc.body), func(t *testing.T) {
 			require.Equal(t, tc.want, common.ClassifyError(nil, common.ChainFamilyUnknown, common.TransportREST, tc.status, tc.body),
-				"a %d saying %q is the route refusal, whatever its status", tc.status, tc.body)
-			require.False(t, common.IsNonRetryableNodeError("", tc.status, tc.body),
-				"and it stays retryable through the transport loop")
+				"a %d saying %q is read by its status", tc.status, tc.body)
+			require.Equal(t, tc.nonRetryable, common.IsNonRetryableNodeError("", tc.status, tc.body),
+				"and the transport loop agrees on whether another provider is asked")
 			err := rpcclient.HTTPError{
 				StatusCode: tc.status,
 				Status:     fmt.Sprintf("%d", tc.status),
 				Body:       []byte(tc.body),
 			}
-			require.False(t, IsUnsupportedMethodError(err), "a node's route refusal is not a router-terminal unsupported method")
+			require.False(t, IsUnsupportedMethodError(err), "not a router-terminal unsupported method")
 			require.False(t, common.IsUnsupportedMethodError("", tc.status, tc.body), "and the common helper must agree")
 		})
 	}

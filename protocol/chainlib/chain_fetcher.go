@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"mime"
+	"net/http"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -15,22 +18,25 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib/cacheformat"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy"
+	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/common"
-	"github.com/magma-Devs/smart-router/protocol/lavasession"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/parser"
 	"github.com/magma-Devs/smart-router/protocol/performance"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
 	"github.com/magma-Devs/smart-router/utils/sigs"
+	"google.golang.org/grpc/codes"
 )
 
 const (
-	ChainFetcherHeaderName = "X-LAVA-Provider"
+	ChainFetcherHeaderName = "X-Router-Provider"
 )
 
 type ChainFetcher struct {
-	endpoint      *lavasession.RPCProviderEndpoint
+	endpoint      *routersession.RPCProviderEndpoint
 	chainRouter   ChainRouter
 	nodeUrlRouter NodeUrlRouterFactory
 	chainParser   ChainParser
@@ -38,7 +44,7 @@ type ChainFetcher struct {
 	latestBlock   int64
 }
 
-func (cf *ChainFetcher) FetchEndpoint() lavasession.RPCProviderEndpoint {
+func (cf *ChainFetcher) FetchEndpoint() routersession.RPCProviderEndpoint {
 	return *cf.endpoint
 }
 
@@ -75,9 +81,9 @@ func verificationsForNodeUrl(url common.NodeUrl, verifications []VerificationCon
 	kept := make([]VerificationContainer, 0, len(verifications))
 	for _, verification := range verifications {
 		if verification.Addon == "" {
-			utils.LavaFormatDebug("skipping base-collection verification for a standalone-addons url",
+			utils.FormatDebug("skipping base-collection verification for a standalone-addons url",
 				utils.LogAttr("verification", verification.Name),
-				utils.LogAttr("url", url.UrlStr()),
+				utils.LogAttr("endpoint", metrics.NodeLogName("", url.Url)),
 				utils.LogAttr("addons", url.Addons),
 			)
 			continue
@@ -85,6 +91,30 @@ func verificationsForNodeUrl(url common.NodeUrl, verifications []VerificationCon
 		kept = append(kept, verification)
 	}
 	return kept
+}
+
+// inCostOrder sorts a url's checks by what failing one costs, keeping the spec's order
+// among equals: first the checks that refuse the url (a basic check, or an add-on check
+// the spec made Fail), then the ones that refuse one service, then the Warnings.
+// GetVerifications lists a url's add-on checks before the base collection's, and one
+// deadline covers the url's whole pass: a debug check that hung until it ran out left
+// chain-id unrun, and the url was refused for it (MAG-3950).
+func inCostOrder(verifications []VerificationContainer) []VerificationContainer {
+	ordered := slices.Clone(verifications)
+	slices.SortStableFunc(ordered, func(x, y VerificationContainer) int { return costRank(x) - costRank(y) })
+	return ordered
+}
+
+// costRank is what failing a check costs: 0 the url, 1 one service, 2 nothing.
+func costRank(verification VerificationContainer) int {
+	severity := EffectiveSeverity(verification)
+	switch {
+	case severity == spectypes.ParseValue_Warning:
+		return 2
+	case refusedServiceFor(verification) == "" || severity == spectypes.ParseValue_Fail:
+		return 0
+	}
+	return 1
 }
 
 // needsLatestBlock reports whether any verification that will ACTUALLY RUN for this
@@ -116,18 +146,36 @@ func verificationNeedsHead(v VerificationContainer) bool {
 	return v.Value == "" && v.LatestDistance != 0
 }
 
+// comparesValue reports whether a verification compares the node's answer with the spec's value:
+// any value but "*" (a valid answer is enough) and the height a GET_BLOCK_BY_NUM check fetches.
+func comparesValue(v VerificationContainer) bool {
+	return v.Value != "*" && v.Value != "" && v.ParseDirective.FunctionTag != spectypes.FUNCTION_TAG_GET_BLOCK_BY_NUM
+}
+
 // stopValidateRetries reports whether a failed attempt should end Validate's zero-delay
 // retry budget early. The budget exists for a cold-booting node; a rate-limited attempt
 // is different in kind — the extra requests land inside the same limiter window and only
 // add to the load that produced the 429. It reads a rate limit the way admission does, so
 // a gRPC 429 that survives only in the status text stops the burst too.
 func stopValidateRetries(err error) bool {
-	return err == nil || IsRateLimitFailure(err)
+	return err == nil || IsRateLimitFailure(err) || noMethodDefinition(err)
 }
 
-// isWebSocketUrl reports whether a node url is dialed as a websocket. A gRPC
-// host:port does not parse as a url and is not one.
-func isWebSocketUrl(rawURL string) bool {
+// noMethodDefinition reports a check that could not run because no provider of the chain has given
+// the router a definition of the gRPC method it calls (routersession.ErrNoMethodDescriptor). It is
+// no verdict on the node but an inconclusive check, and costs what its failure would cost, no more
+// (admit, MAG-5134): a basic check, or an add-on check the spec made mandatory, holds the url out of
+// rotation (ProviderAdmission.HoldsURL), and any other add-on check refuses only its add-on on the
+// url, as not run. Asking again in the same pass cannot help, so it also ends the retries.
+func noMethodDefinition(err error) bool {
+	return errors.Is(err, routersession.ErrNoMethodDescriptor)
+}
+
+// IsWebSocketURL reports whether a node url is dialed as a websocket, as verification
+// reads it. A gRPC host:port does not parse as a url and is not one. The publisher of
+// the websocket part (refusalsOf in rpcsmartrouter) reads urls through it too, so the
+// two cannot drift.
+func IsWebSocketURL(rawURL string) bool {
 	isWs, err := IsUrlWebSocket(rawURL)
 	return err == nil && isWs
 }
@@ -135,7 +183,7 @@ func isWebSocketUrl(rawURL string) bool {
 // rateLimitTextSignatures covers the one transport where no status code exists to check.
 //
 // Every HTTP-family transport reaches us as common.StatusCodeError429 — ValidateStatusCodes
-// mints it, each proxy propagates it as LavaFormat's cause, so Unwrap survives and errors.Is
+// mints it, each proxy propagates it as Format's cause, so Unwrap survives and errors.Is
 // below is the real check. gRPC is different in kind: there is no HTTP status in the error at
 // all. grpc-go reports codes.Unavailable and the vendor's 429 survives only inside the status
 // description, so there is nothing structural to match on.
@@ -149,12 +197,14 @@ var rateLimitTextSignatures = []string{
 
 // IsRateLimitFailure reports whether a failure was the upstream refusing us for asking too
 // fast, rather than the upstream being unable to serve what it declares. Such a failure says
-// nothing about the node: callers back off and must not refuse or demote on it.
+// nothing about the node: callers back off and must not refuse or demote on it. A server's HTTP/2
+// ENHANCE_YOUR_CALM is one too (common.RefusedForRate): it has no status, so a head read cut off by
+// it was charged as a failed check and the url refused, where a 429 throttles it (MAG-5866).
 func IsRateLimitFailure(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, common.StatusCodeError429) {
+	if common.RefusedForRate(err) {
 		return true
 	}
 	msg := err.Error()
@@ -173,10 +223,15 @@ const (
 	CheckUnsupportedAddon = "unsupported-addon"
 	CheckConnect          = "connect"
 	// CheckConfig is a provider whose configured urls cannot work as given: no
-	// http(s) url, or no websocket url on a chain that subscribes.
+	// http(s) url.
 	CheckConfig = "config"
+	// CheckMissingURL is a part the provider has no node url for: a websocket url on
+	// a chain that subscribes (MissingWebsocket). Nothing ran; no retry can fix it.
+	CheckMissingURL = "missing-url"
 	// CheckNotRun is a check its pass never started, because the provider's
-	// verification deadline had passed. It says nothing about the check itself.
+	// verification deadline had passed, or an add-on or extension check that could
+	// not run because no provider of the chain has given a definition of the method
+	// it calls (MAG-5134, R&D rule 7). It says nothing about the check itself.
 	CheckNotRun = "not-run"
 )
 
@@ -209,6 +264,13 @@ func chargedTo(check string, err error) error {
 	return &VerificationFailure{Check: check, Err: err}
 }
 
+// Warning is one Warning-severity check a provider is failing, and the service it
+// covers ("" for a basic check). It switches nothing off (MAG-3950).
+type Warning struct {
+	Service string
+	Check   string
+}
+
 // RefusedService is one service a provider was refused, and the check that refused it.
 type RefusedService struct {
 	Service string
@@ -226,15 +288,20 @@ type admissionKey struct {
 
 // ProviderAdmission records what a provider's node urls failed to verify, so a
 // failure costs the narrowest thing that owns it: one service on one url
-// (MAG-3326), else that url — and the whole provider only when a path it serves
-// has no url left. Urls are the provider's configured node urls, by position.
+// (MAG-3326), else that url, else the internal path that url served — and the
+// whole provider only when no path it serves has a url left (MAG-4214). Positions
+// are into the list the pass verified: the urls the router dials, the generated
+// per-path ones included. RefusesURL answers for a url by value, so a caller
+// holding the configured list does not depend on those positions.
 //
 // "Service" is a name as it appears in NodeUrl.Addons, which mixes add-on and
 // extension names — the router's own config makes no distinction, and neither
 // does Endpoint.Addons/.Extensions, both of which are built from that one list.
 //
 // A failure that was only a rate limit refuses nothing: it says nothing about the
-// node. It is held apart (Throttled) so re-verification can keep what it knew.
+// node. It is held apart (Throttled) so re-verification can keep what it knew, and so
+// is a service check the deadline cut off. A basic check the deadline cut off still
+// refuses its url, but it is no strike (URLRefusalRan).
 //
 // Empty means everything a url declared was admitted.
 type ProviderAdmission struct {
@@ -243,7 +310,295 @@ type ProviderAdmission struct {
 	refusedURLs       map[int]error
 	throttledServices map[admissionKey]struct{}
 	throttledURLs     map[int]error
-	throttle          error
+	// The url at each throttled position, so the verdicts on its services can be
+	// kept too: a pass that could not ask a url re-checked none of its services.
+	throttledURLAt map[int]common.NodeUrl
+	throttle       error
+	// warned are the failed checks whose severity is Warning, and unsettled the ones
+	// a rate limit or the deadline kept from answering, which keep what the last pass
+	// knew. Neither switches anything off (MAG-3950).
+	warned    map[warningKey]struct{}
+	unsettled map[warningKey]struct{}
+	// heldURLs are the node urls, by position, admitted while a check that would cost something
+	// could not run for want of a method definition, with the checks (MAG-5134). The router builds
+	// their endpoints held out of rotation (routersession.EndpointDisableVerificationInconclusive).
+	heldURLs map[int][]string
+	// pass is every verdict the admission was computed from, per node url by position.
+	// A retry re-runs only the checks it is due for and keeps the rest from it
+	// (ValidateCollectionsAgain). Nil when no pass ran: a test's or a config error's.
+	pass []nodeUrlOutcome
+	// urls is the list the pass verified, by position; nil for an admission no pass
+	// produced (every url admitted).
+	urls []common.NodeUrl
+}
+
+// CheckID names one verification value of a spec: its verification's name, and the
+// add-on and extension the value covers. ETH1's pruning is four of them: the base
+// one, archive, trace, and trace's archive. The zero CheckID is the whole pass, what a
+// retry re-runs for a provider whose pass gave no verdicts to keep. A url that could
+// not be dialed, or that the pass left out for its hold-off, has no verdicts to keep
+// either, but only that url: its retry is its dial, CheckID{Name: CheckConnect}, which
+// no check of another url answers to.
+type CheckID struct {
+	Name      string
+	Addon     string
+	Extension string
+}
+
+// WholePass reports whether id is the whole pass rather than one check.
+func (id CheckID) WholePass() bool { return id == CheckID{} }
+
+func checkIDOf(verification VerificationContainer) CheckID {
+	return CheckID{Name: verification.Name, Addon: verification.Addon, Extension: verification.Extension}
+}
+
+// refusedPass is a provider's refusal, carrying the pass that refused it, so a retry
+// of a provider out of the pairing can re-run only what failed (FailedPass).
+type refusedPass struct {
+	admission ProviderAdmission
+	err       error
+}
+
+func (e *refusedPass) Error() string { return e.err.Error() }
+func (e *refusedPass) Unwrap() error { return e.err }
+
+// FailedPass is the pass that refused a provider, when err is such a refusal.
+func FailedPass(err error) (ProviderAdmission, bool) {
+	var refusal *refusedPass
+	if errors.As(err, &refusal) {
+		return refusal.admission, true
+	}
+	return ProviderAdmission{}, false
+}
+
+// Verified reports whether the admission comes from a verification pass, so it has
+// verdicts a retry can keep (ValidateCollectionsAgain) and checks to retry (Retries).
+func (a ProviderAdmission) Verified() bool { return a.pass != nil }
+
+// Rerun is the admission of only the checks this pass ran, as if every verdict it kept
+// from an earlier pass had passed: what a counter of failed check runs counts. A pass
+// that ran every check is its own Rerun.
+func (a ProviderAdmission) Rerun() ProviderAdmission {
+	kept := false
+	for _, outcome := range a.pass {
+		kept = kept || slices.ContainsFunc(outcome.checks, func(c checkOutcome) bool { return c.kept })
+	}
+	if !kept {
+		return a
+	}
+	outcomes := make([]nodeUrlOutcome, len(a.pass))
+	for index, outcome := range a.pass {
+		outcome.checks = slices.DeleteFunc(slices.Clone(outcome.checks), func(c checkOutcome) bool { return c.kept })
+		outcomes[index] = outcome
+	}
+	rerun, _ := admit(outcomes, false)
+	return rerun
+}
+
+// URLAsked reports whether this pass sent the node url at this position a request: it
+// was dialed, or a check ran on it rather than keeping its verdict from an earlier pass.
+// A url left out because it is held off (ErrNotAskedHeldOff), or one a retry kept whole
+// without dialing, was not. A verdict the url took from another url of its provider
+// (checkedAt) says nothing either way: a url whose every check is one is only dialed, as a
+// url with no checks is. Only a pass's admission knows; any other answers false.
+func (a ProviderAdmission) URLAsked(index int) bool {
+	if index >= len(a.pass) {
+		return false
+	}
+	outcome := a.pass[index]
+	if outcome.err != nil {
+		return !errors.Is(outcome.err, ErrNotAskedHeldOff)
+	}
+	own := ownChecks(outcome.checks)
+	return len(own) == 0 || slices.ContainsFunc(own, func(c checkOutcome) bool { return !c.kept })
+}
+
+// URLRefusalRan reports whether this pass itself found what refuses the node url at this
+// position: the url could not be dialed or listed, or a check it ran this time, one that
+// costs the url, failed. So did a check whose verdict the url took from another url of its
+// provider that ran it this time (ranAtSibling, MAG-5861): it is refused on the same grace as
+// that url. A url refused only by verdicts a retry kept from an earlier pass
+// is not: that failure was already counted, and the url grace must not count it twice.
+// Nor is one refused only by checks the deadline cut off, or a rate limit kept from
+// answering: they decided nothing, so they are no strike, and a url serving keeps its
+// place (MAG-3950).
+func (a ProviderAdmission) URLRefusalRan(index int) bool {
+	if index >= len(a.pass) {
+		return true
+	}
+	outcome := a.pass[index]
+	if outcome.err != nil {
+		return true
+	}
+	for _, check := range outcome.checks {
+		if check.err == nil || keptFromEarlier(check) || inconclusive(check.err) || holdsUndecided(check) {
+			continue
+		}
+		severity := EffectiveSeverity(check.verification)
+		if severity != spectypes.ParseValue_Warning && (refusedServiceFor(check.verification) == "" || severity == spectypes.ParseValue_Fail) {
+			return true
+		}
+	}
+	return false
+}
+
+// urlKeptNothingRan reports whether this pass itself took the last service from the node
+// url at this position: a url that serves only its add-ons, left with none (errKeepsNothing),
+// one of them refused by a check it ran this time. Such a url is not refused as a url
+// (URLRefusalRan answers for those), yet it serves nothing, and servingError counts it
+// against its path as it does a refused one (MAG-5855). The same verdicts are no strike
+// here as there: one a retry kept, one a rate limit or the deadline kept from answering,
+// one that decided nothing and holds instead (holdsUndecided: no method definition, MAG-5134, or
+// undecided outside a url's methods list, MAG-5861), and a Warning, which switches nothing off.
+func (a ProviderAdmission) urlKeptNothingRan(index int) bool {
+	if index >= len(a.pass) {
+		return false
+	}
+	outcome := a.pass[index]
+	if _, refused := a.refusedURLs[index]; refused || IsWebSocketURL(outcome.served.Url) {
+		return false
+	}
+	if _, keep := a.AdmittedServices(outcome.served); keep {
+		return false
+	}
+	for _, check := range outcome.checks {
+		if check.err == nil || keptFromEarlier(check) || inconclusive(check.err) || holdsUndecided(check) ||
+			EffectiveSeverity(check.verification) == spectypes.ParseValue_Warning {
+			continue
+		}
+		if _, refused := a.refused[serviceKey(outcome.served, refusedServiceFor(check.verification))]; refused {
+			return true
+		}
+	}
+	return false
+}
+
+// RefusalRan reports whether this pass itself found what leaves one of the provider's
+// node urls serving nothing: a refusal of the url (URLRefusalRan), or of the last service
+// of a url that serves only its add-ons (urlKeptNothingRan). A provider refused only on
+// verdicts a retry kept has failed no check this time, so its demote grace must not
+// advance.
+func (a ProviderAdmission) RefusalRan() bool {
+	if a.pass == nil {
+		return true
+	}
+	for index := range a.refusedURLs {
+		if a.URLRefusalRan(index) {
+			return true
+		}
+	}
+	for index := range a.pass {
+		if a.urlKeptNothingRan(index) {
+			return true
+		}
+	}
+	return false
+}
+
+// Ran reports whether this pass ran a check of that name rather than keeping its verdict
+// from an earlier pass. A check no single verification owns (connect, config) always
+// ran, and so does every check of an admission that is no pass.
+func (a ProviderAdmission) Ran(check string) bool {
+	kept := false
+	for _, outcome := range a.pass {
+		for _, c := range outcome.checks {
+			if c.verification.Name != check {
+				continue
+			}
+			if !c.kept {
+				return true
+			}
+			kept = true
+		}
+	}
+	return !kept
+}
+
+// Retries is what a retry of this pass re-runs (MAG-3950), once each and sorted: every
+// check that failed, or that a rate limit or the deadline kept from answering, and the
+// dial of a url that could not be dialed, or that the pass did not ask because it is
+// held off after a rate limit (ErrNotAskedHeldOff). That retry dials the url again, and
+// runs its checks once it answers; the provider's other urls keep their verdicts, so a
+// dead websocket url, or a url waiting out its hold-off, costs no re-run of the http
+// checks that passed (MAG-4505). A Warning check is not retried: it switches nothing
+// off, and the epoch re-runs it. Neither is an add-on name the spec does not define:
+// the router reads its config once.
+func (a ProviderAdmission) Retries() []CheckID {
+	var ids []CheckID
+	add := func(id CheckID) {
+		if !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	for _, outcome := range a.pass {
+		if outcome.err != nil {
+			switch {
+			case FailedCheck(outcome.err) == CheckUnsupportedAddon:
+			case FailedCheck(outcome.err) == CheckConnect, errors.Is(outcome.err, ErrNotAskedHeldOff):
+				add(CheckID{Name: CheckConnect})
+			default:
+				add(CheckID{})
+			}
+			continue
+		}
+		for _, check := range outcome.checks {
+			if check.err != nil && EffectiveSeverity(check.verification) != spectypes.ParseValue_Warning {
+				add(checkIDOf(check.verification))
+			}
+		}
+	}
+	slices.SortFunc(ids, func(x, y CheckID) int {
+		return strings.Compare(x.Name+"\x00"+x.Addon+"\x00"+x.Extension, y.Name+"\x00"+y.Addon+"\x00"+y.Extension)
+	})
+	return ids
+}
+
+// FailedAs is the name a failure of id was charged to in this pass, when it is not id's
+// own (MAG-5729): a check that measures from the node's head fails as latest-block when
+// the head read failed, and that is the check the gauge and the logs name when this
+// failure is the one they publish, while its retry re-runs the check by its own name
+// (Retries). It describes the check, not the url: a url refused first under an earlier
+// check is published under that one. Empty when the check did not fail, failed under its
+// own name, or its verdict was inconclusive (a rate limit, or the deadline), which is
+// never published as a failure, at every url.
+func (a ProviderAdmission) FailedAs(id CheckID) string {
+	if id.WholePass() || id.Name == CheckConnect {
+		return ""
+	}
+	for _, outcome := range a.pass {
+		for _, check := range outcome.checks {
+			if check.err == nil || inconclusive(check.err) || checkIDOf(check.verification) != id {
+				continue
+			}
+			if name := FailedCheck(check.err); name != "" && name != id.Name {
+				return name
+			}
+		}
+	}
+	return ""
+}
+
+// warningKey is one Warning-severity check of one service of one node url.
+type warningKey struct {
+	admissionKey
+	check string
+}
+
+// EffectiveSeverity is what a failed check costs (MAG-3950). A value whose spec sets
+// no severity takes the default for where its check sits, which is what the router
+// has always done: Fail for a basic check, PartialFail for an add-on or extension
+// check. An explicit Fail on an add-on check makes the add-on mandatory: its failure
+// takes the url out. PartialFail on a basic check has no smaller part to switch off,
+// so it acts as Fail.
+func EffectiveSeverity(verification VerificationContainer) spectypes.ParseValue_VerificationSeverity {
+	switch verification.Severity {
+	case spectypes.ParseValue_Warning, spectypes.ParseValue_Fail:
+		return verification.Severity
+	}
+	if refusedServiceFor(verification) == "" {
+		return spectypes.ParseValue_Fail
+	}
+	return spectypes.ParseValue_PartialFail
 }
 
 // refusedServiceFor returns the service a failed verification should be charged
@@ -326,6 +681,47 @@ func (a ProviderAdmission) RefusedURLChecks() []string {
 	return checks
 }
 
+func (a *ProviderAdmission) warn(url common.NodeUrl, service, check string) {
+	if a.warned == nil {
+		a.warned = map[warningKey]struct{}{}
+	}
+	a.warned[warningKey{serviceKey(url, service), check}] = struct{}{}
+}
+
+// unsettle marks a Warning check this pass did not decide, and like a rate limit it
+// makes re-verification keep what the last pass knew (KeepingThrottledFrom).
+func (a *ProviderAdmission) unsettle(url common.NodeUrl, service, check string, cause error) {
+	if a.unsettled == nil {
+		a.unsettled = map[warningKey]struct{}{}
+	}
+	a.unsettled[warningKey{serviceKey(url, service), check}] = struct{}{}
+	if a.throttle == nil {
+		a.throttle = cause
+	}
+}
+
+// Warnings lists each failing Warning-severity check once, sorted for a stable order.
+// A check failing on several urls appears once.
+func (a ProviderAdmission) Warnings() []Warning {
+	if len(a.warned) == 0 {
+		return nil
+	}
+	out := make([]Warning, 0, len(a.warned))
+	for key := range a.warned {
+		w := Warning{Service: key.service, Check: key.check}
+		if !slices.Contains(out, w) {
+			out = append(out, w)
+		}
+	}
+	slices.SortFunc(out, func(x, y Warning) int {
+		if c := strings.Compare(x.Service, y.Service); c != 0 {
+			return c
+		}
+		return strings.Compare(x.Check, y.Check)
+	})
+	return out
+}
+
 func (a *ProviderAdmission) throttleService(url common.NodeUrl, service string, cause error) {
 	if a.throttledServices == nil {
 		a.throttledServices = map[admissionKey]struct{}{}
@@ -343,22 +739,152 @@ func (a *ProviderAdmission) refuseURL(index int, cause error) {
 	a.refusedURLs[index] = cause
 }
 
-func (a *ProviderAdmission) throttleURL(index int, cause error) {
+func (a *ProviderAdmission) holdURL(index int, checks []string) {
+	if a.heldURLs == nil {
+		a.heldURLs = map[int][]string{}
+	}
+	a.heldURLs[index] = slices.Clone(checks)
+}
+
+// URLHeld reports whether the node url at this position is admitted but held out of rotation: a
+// check that would cost it something could not run, for want of a method definition no provider of
+// the chain has given (MAG-5134), or decided nothing when asked of a url whose methods list leaves
+// out its method (MAG-5861). It is asked only as a route's last url, and its replies are never
+// cached.
+func (a ProviderAdmission) URLHeld(index int) bool {
+	_, held := a.heldURLs[index]
+	return held
+}
+
+// AwaitsDefinition reports whether a check of this pass could not run for want of a method
+// definition no provider of the chain has given, and cost something: a url it holds out of rotation
+// (URLHeld), or a url's add-on service it refused (MAG-5134). The chain's retry loop verifies such a
+// provider again as soon as the chain gains a definition. A url held only for undecided checks
+// outside its methods list (MAG-5861) awaits no definition: its retry comes on the backoff.
+func (a ProviderAdmission) AwaitsDefinition() bool {
+	for index, checks := range a.heldURLs {
+		if !a.heldUndecidedOnly(index, checks) {
+			return true
+		}
+	}
+	for _, outcome := range a.pass {
+		for _, check := range outcome.checks {
+			if noMethodDefinition(check.err) && EffectiveSeverity(check.verification) != spectypes.ParseValue_Warning {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// heldUndecidedOnly reports whether every check that holds the url at index is an undecided one
+// outside its methods list (checkOutcome.undecided). A hold kept from an earlier pass, for a url this
+// pass did not ask, is not: this pass has no verdict to tell why it holds.
+func (a ProviderAdmission) heldUndecidedOnly(index int, checks []string) bool {
+	if index >= len(a.pass) {
+		return false
+	}
+	for _, name := range checks {
+		if !slices.ContainsFunc(a.pass[index].checks, func(check checkOutcome) bool { return check.undecided && check.verification.Name == name }) {
+			return false
+		}
+	}
+	return true
+}
+
+// HeldUndecidedURLs are the positions of the node urls this pass holds only for undecided checks
+// outside their methods lists (MAG-5861), sorted. Re-verification lets such a url keep the state
+// it had (Q156), where boot holds it.
+func (a ProviderAdmission) HeldUndecidedURLs() []int {
+	var indices []int
+	for index, checks := range a.heldURLs {
+		if a.heldUndecidedOnly(index, checks) {
+			indices = append(indices, index)
+		}
+	}
+	slices.Sort(indices)
+	return indices
+}
+
+// URLHeldUndecided reports whether this pass holds the node url at this position only for undecided
+// checks outside its methods list (HeldUndecidedURLs).
+func (a ProviderAdmission) URLHeldUndecided(index int) bool {
+	checks, held := a.heldURLs[index]
+	return held && a.heldUndecidedOnly(index, checks)
+}
+
+// WithoutURLHolds lets the node urls at these positions back into rotation.
+func (a ProviderAdmission) WithoutURLHolds(indices []int) ProviderAdmission {
+	kept := a.WithoutURLRefusals(nil)
+	for _, index := range indices {
+		delete(kept.heldURLs, index)
+	}
+	return kept
+}
+
+// WithURLRefusalsOf keeps the node urls at these positions refused, for the cause previous refused
+// them for, and drops this pass's hold on them: a url refused before, that a re-verification holds
+// only for undecided checks outside its methods list, keeps its state (Q156, MAG-5861).
+func (a ProviderAdmission) WithURLRefusalsOf(previous ProviderAdmission, indices []int) ProviderAdmission {
+	kept := a.WithoutURLRefusals(nil)
+	for _, index := range indices {
+		delete(kept.heldURLs, index)
+		kept.refuseURL(index, previous.URLRefusal(index))
+	}
+	return kept
+}
+
+// HoldsURL is URLHeld, found by value in the list the pass verified, as RefusesURL is.
+func (a ProviderAdmission) HoldsURL(url common.NodeUrl) bool {
+	for index, verified := range a.urls {
+		if reflect.DeepEqual(verified, url) {
+			return a.URLHeld(index)
+		}
+	}
+	return false
+}
+
+func (a *ProviderAdmission) throttleURL(index int, url common.NodeUrl, cause error) {
 	if a.throttledURLs == nil {
 		a.throttledURLs = map[int]error{}
+		a.throttledURLAt = map[int]common.NodeUrl{}
 	}
 	a.throttledURLs[index] = cause
+	a.throttledURLAt[index] = url
 	if a.throttle == nil {
 		a.throttle = cause
 	}
 }
 
-// URLRefused reports whether the configured node url at this position could not be
-// dialed or failed a check no single service owns. The router builds no endpoint
+// URLRefused reports whether the node url at this position of the list the pass
+// verified (URLAt) could not be dialed or failed a check no single service owns. The router builds no endpoint
 // for it and hands it no subscription.
 func (a ProviderAdmission) URLRefused(index int) bool {
 	_, refused := a.refusedURLs[index]
 	return refused
+}
+
+// RefusesURL reports whether this node url was refused, found by value in the list
+// the pass verified. A url the pass did not verify is not refused. The match is on
+// the whole entry: two entries on one url that differ in their key or timeout are
+// verified apart, and one's verdict says nothing about the other.
+func (a ProviderAdmission) RefusesURL(url common.NodeUrl) bool {
+	for index, verified := range a.urls {
+		if reflect.DeepEqual(verified, url) {
+			return a.URLRefused(index)
+		}
+	}
+	return false
+}
+
+// URLAt is the node url the pass verified at this position. Positions are into that
+// list, the dialed one with its generated per-path urls (MAG-4214), not into the
+// configured one. ok is false for a position the pass did not verify.
+func (a ProviderAdmission) URLAt(index int) (url common.NodeUrl, ok bool) {
+	if index < 0 || index >= len(a.urls) {
+		return common.NodeUrl{}, false
+	}
+	return a.urls[index], true
 }
 
 // URLRefusal is why the node url at this position was refused, nil when it was not.
@@ -371,6 +897,11 @@ func (a ProviderAdmission) URLRefusal(index int) error {
 func (a ProviderAdmission) URLThrottled(index int) bool {
 	_, throttled := a.throttledURLs[index]
 	return throttled
+}
+
+// URLRateLimit is the rate limit the node url at this position met, nil when it met none.
+func (a ProviderAdmission) URLRateLimit(index int) error {
+	return a.throttledURLs[index]
 }
 
 // URLThrottle is the rate limit a whole node url met, the first by position: nil when
@@ -398,13 +929,15 @@ func (a ProviderAdmission) RefusedURLs() []int {
 	return indices
 }
 
-// Throttled is the first rate limit this pass met in place of an answer, or nil.
+// Throttled is the first rate limit this pass met in place of an answer, or nil. A
+// Warning or service check the deadline cut off counts too: it decided nothing either.
 func (a ProviderAdmission) Throttled() error { return a.throttle }
 
 // Any reports whether any service or url was refused.
 func (a ProviderAdmission) Any() bool { return len(a.refused) > 0 || len(a.refusedURLs) > 0 }
 
 // Equal reports whether two admissions refuse exactly the same services and urls.
+// Warnings are not compared: they switch nothing off, so they never move a session.
 // The epoch path uses it to notice that a provider's admitted set has moved, which
 // is the trigger for rebuilding its session — an active session reuses the
 // endpoints it was built with, so a recovered service is not picked up by
@@ -423,31 +956,75 @@ func (a ProviderAdmission) Equal(other ProviderAdmission) bool {
 			return false
 		}
 	}
+	// A url held out of rotation, or let back in, moves the session too: its endpoint is built
+	// held (MAG-5134).
+	if len(a.heldURLs) != len(other.heldURLs) {
+		return false
+	}
+	for index := range a.heldURLs {
+		if _, ok := other.heldURLs[index]; !ok {
+			return false
+		}
+	}
 	return true
 }
 
 // KeepingThrottledFrom settles what this pass could not: each url or service the
-// vendor only rate-limited keeps the verdict previous gave it. Nothing in the result
+// vendor only rate-limited keeps the verdict previous gave it. A url this pass saw
+// only rate-limited, or did not ask because it was held off, also keeps every
+// service refusal previous gave it: none of its services was checked again. Nothing in the result
 // is throttled any more, but it still names the urls this pass could only see
 // rate-limited (URLThrottled): the url grace reads that, since a rate limit settles a
 // url's strike no more than its verdict.
 func (a ProviderAdmission) KeepingThrottledFrom(previous ProviderAdmission) ProviderAdmission {
 	kept := a.refusals()
+	kept.pass = a.pass
+	kept.warned = maps.Clone(a.warned)
+	for key := range a.unsettled {
+		if _, warned := previous.warned[key]; warned {
+			if kept.warned == nil {
+				kept.warned = map[warningKey]struct{}{}
+			}
+			kept.warned[key] = struct{}{}
+		}
+	}
+	keep := func(key admissionKey, check string) {
+		if kept.refused == nil {
+			kept.refused = map[admissionKey]string{}
+		}
+		kept.refused[key] = check
+	}
 	for index, cause := range a.throttledURLs {
 		if previousCause, refused := previous.refusedURLs[index]; refused {
 			kept.refuseURL(index, previousCause)
 		}
+		// None of its checks ran, so a url held out of rotation stays held.
+		if checks, held := previous.heldURLs[index]; held && !kept.URLRefused(index) {
+			kept.holdURL(index, checks)
+		}
 		if kept.throttledURLs == nil {
 			kept.throttledURLs = map[int]error{}
+			kept.throttledURLAt = map[int]common.NodeUrl{}
 		}
 		kept.throttledURLs[index] = cause
+		url := a.throttledURLAt[index]
+		for key, check := range previous.refused {
+			if key.url == url.Url && key.internalPath == url.InternalPath {
+				keep(key, check)
+			}
+		}
+		for key := range previous.warned {
+			if key.url == url.Url && key.internalPath == url.InternalPath {
+				if kept.warned == nil {
+					kept.warned = map[warningKey]struct{}{}
+				}
+				kept.warned[key] = struct{}{}
+			}
+		}
 	}
 	for key := range a.throttledServices {
 		if check, refused := previous.refused[key]; refused {
-			if kept.refused == nil {
-				kept.refused = map[admissionKey]string{}
-			}
-			kept.refused[key] = check
+			keep(key, check)
 		}
 	}
 	return kept
@@ -456,7 +1033,8 @@ func (a ProviderAdmission) KeepingThrottledFrom(previous ProviderAdmission) Prov
 // WithoutURLRefusals admits the node urls at these positions again.
 func (a ProviderAdmission) WithoutURLRefusals(indices []int) ProviderAdmission {
 	kept := a.refusals()
-	kept.throttledURLs, kept.throttledServices, kept.throttle = a.throttledURLs, a.throttledServices, a.throttle
+	kept.throttledURLs, kept.throttledURLAt, kept.throttledServices, kept.throttle = a.throttledURLs, a.throttledURLAt, a.throttledServices, a.throttle
+	kept.warned, kept.unsettled, kept.pass = a.warned, a.unsettled, a.pass
 	for _, index := range indices {
 		delete(kept.refusedURLs, index)
 	}
@@ -465,7 +1043,7 @@ func (a ProviderAdmission) WithoutURLRefusals(indices []int) ProviderAdmission {
 
 // refusals is a copy of the refusals alone, sharing no map with a.
 func (a ProviderAdmission) refusals() ProviderAdmission {
-	var copied ProviderAdmission
+	copied := ProviderAdmission{urls: a.urls}
 	for key, check := range a.refused {
 		if copied.refused == nil {
 			copied.refused = map[admissionKey]string{}
@@ -474,6 +1052,9 @@ func (a ProviderAdmission) refusals() ProviderAdmission {
 	}
 	for index, cause := range a.refusedURLs {
 		copied.refuseURL(index, cause)
+	}
+	for index, checks := range a.heldURLs {
+		copied.holdURL(index, checks)
 	}
 	return copied
 }
@@ -489,7 +1070,7 @@ func (a ProviderAdmission) refusals() ProviderAdmission {
 // failure, re-entered from the other side.
 func (a ProviderAdmission) AdmittedServices(url common.NodeUrl) (services []string, keep bool) {
 	// The common case by far — every healthy provider, on every session rebuild
-	// (boot, each failed-provider retry, each epoch tick). Returning the input
+	// (boot, each failed-provider retry, each full pass). Returning the input
 	// avoids an allocation per url per rebuild; the test pins slice identity
 	// rather than equality, since a deep compare would not notice its loss.
 	if len(a.refused) == 0 || len(url.Addons) == 0 {
@@ -528,8 +1109,12 @@ var errKeepsNothing = errors.New("every service it declares was refused, and it 
 // declares a non-websocket url for has failed when every url there was refused,
 // and is unknown when the rest were only rate-limited. A path that declares a url
 // serving the base collection needs one of those left: a standalone-addons url
-// carries no base traffic. A failed path makes the error a failure; only unknown
-// ones make it the rate limit, which re-verification reads as inconclusive.
+// carries no base traffic.
+//
+// A failed path costs that path, not the provider (MAG-4214): while another path
+// is served, the provider stays and is simply not a candidate for the failed
+// path's apis. So the error is a failure only when no path is served; an unknown
+// path makes it the rate limit, which re-verification reads as inconclusive.
 func (a ProviderAdmission) servingError(nodeUrls []common.NodeUrl) error {
 	type pathState struct {
 		served, base, servedBase bool
@@ -538,7 +1123,7 @@ func (a ProviderAdmission) servingError(nodeUrls []common.NodeUrl) error {
 	paths := map[string]*pathState{}
 	var order []string
 	for index, url := range nodeUrls {
-		if isWebSocketUrl(url.Url) {
+		if IsWebSocketURL(url.Url) {
 			continue
 		}
 		state, seen := paths[url.InternalPath]
@@ -569,7 +1154,9 @@ func (a ProviderAdmission) servingError(nodeUrls []common.NodeUrl) error {
 		}
 		return "internal path " + path
 	}
-	var unknown error
+	var failed, unknown error
+	var lost []string
+	anyServed := false
 	for _, path := range order {
 		state := paths[path]
 		served := state.served
@@ -578,24 +1165,48 @@ func (a ProviderAdmission) servingError(nodeUrls []common.NodeUrl) error {
 		}
 		switch {
 		case served:
+			anyServed = true
 		case len(state.throttle) == 0:
-			return fmt.Errorf("no node url left serving %s: %w", where(path), state.refused[0])
+			lost = append(lost, path)
+			if failed == nil {
+				failed = fmt.Errorf("no node url left serving %s: %w", where(path), firstFailure(state.refused))
+			}
 		case unknown == nil:
 			unknown = fmt.Errorf("no node url verified serving %s: %w", where(path), state.throttle[0])
 		}
 	}
+	if !anyServed && failed != nil {
+		return failed
+	}
+	for _, path := range lost {
+		utils.FormatWarning("no node url left serving "+where(path)+"; keeping the provider for its other paths", nil,
+			utils.LogAttr("internalPath", path))
+	}
 	return unknown
 }
 
-// Validate reports the first Fail-severity failure on any node url, or nil.
+// firstFailure is the first of a path's url refusals that a check failed, not the
+// deadline cut off, so a provider refused on several urls is refused under what failed;
+// the first refusal when the deadline cut off every one.
+func firstFailure(refusals []error) error {
+	for _, cause := range refusals {
+		if FailedCheck(cause) != CheckNotRun {
+			return cause
+		}
+	}
+	return refusals[0]
+}
+
+// Validate reports the first failure on any node url that costs anything (Fail or
+// PartialFail), or nil.
 func (cf *ChainFetcher) Validate(ctx context.Context) error {
 	for _, outcome := range cf.verifyNodeUrls(ctx, verifyOptions{}) {
 		if outcome.err != nil {
 			return outcome.err
 		}
 		for _, check := range outcome.checks {
-			if check.err != nil && check.verification.Severity == spectypes.ParseValue_Fail {
-				return chargedTo(check.verification.Name, utils.LavaFormatError("invalid Verification on provider startup", check.err,
+			if check.err != nil && EffectiveSeverity(check.verification) != spectypes.ParseValue_Warning {
+				return chargedTo(check.verification.Name, utils.FormatError("invalid Verification on provider startup", check.err,
 					utils.Attribute{Key: "Addons", Value: outcome.url.Addons}, utils.Attribute{Key: "verification", Value: check.verification.Name}))
 			}
 		}
@@ -604,15 +1215,57 @@ func (cf *ChainFetcher) Validate(ctx context.Context) error {
 }
 
 // ValidateCollections runs the same verifications Validate does, on every node
-// url, and charges each Fail-severity failure to the narrowest thing that owns it:
-// one service (MAG-3326), else the url. The provider is refused only when a path it
-// serves has no url left — see servingError.
+// url, and charges each failure that costs anything to what its severity names
+// (EffectiveSeverity): a PartialFail to its one service (MAG-3326), a Fail to the
+// url. The provider is refused only when a path it serves has no url left — see
+// servingError.
 //
 // Deliberately NOT derived: a base-collection failure does not turn a url into a
 // standalone-addons one. Only an operator can tell "serves only EVM by design"
 // from "its Substrate side is down right now".
 func (cf *ChainFetcher) ValidateCollections(ctx context.Context) (ProviderAdmission, error) {
 	return admissionFrom(cf.verifyNodeUrls(ctx, verifyOptions{}))
+}
+
+// ErrNotAskedHeldOff stands in for the checks of a node url a pass left out because the
+// url is held off after a rate limit. It is a rate limit, so the pass reads the url as
+// only rate-limited: it decides nothing, and re-verification keeps the url's last verdict
+// (KeepingThrottledFrom) without sending it a request (MAG-4733).
+var ErrNotAskedHeldOff = fmt.Errorf("not asked: held off after a rate limit: %w", common.StatusCodeError429)
+
+// ValidateCollectionsExcept is ValidateCollections that does not ask the node urls at the
+// positions in skip. Each reads as rate-limited with ErrNotAskedHeldOff, and a connection
+// whose every url is skipped is not dialed.
+func (cf *ChainFetcher) ValidateCollectionsExcept(ctx context.Context, skip map[int]struct{}) (ProviderAdmission, error) {
+	return admissionFrom(cf.verifyNodeUrls(ctx, verifyOptions{skip: skip}))
+}
+
+// ValidateCollectionsAgain re-runs only the checks in only, at each node url that failed
+// them in previous (at every url that has them, when previous holds one passing
+// everywhere), keeps every other verdict from previous, and admits from the result as
+// ValidateCollections does (MAG-3950). A url with none of them to re-run is not dialed. A url
+// previous could not dial or list has no verdicts to keep, so it is verified whole, and
+// so is every url when previous is no pass of this provider's urls or only names the
+// whole pass. A retry of a dial (CheckConnect) names no check of any url, so it dials
+// only the urls previous could not dial. The node urls at the positions in skip are not
+// asked, as in ValidateCollectionsExcept.
+func (cf *ChainFetcher) ValidateCollectionsAgain(ctx context.Context, previous ProviderAdmission, only []CheckID, skip map[int]struct{}) (ProviderAdmission, error) {
+	if len(previous.pass) != len(cf.endpoint.NodeUrls) || len(only) == 0 || slices.ContainsFunc(only, CheckID.WholePass) {
+		return cf.ValidateCollectionsExcept(ctx, skip)
+	}
+	set := make(map[CheckID]struct{}, len(only))
+	for _, id := range only {
+		set[id] = struct{}{}
+	}
+	failing := map[CheckID]struct{}{}
+	for _, outcome := range previous.pass {
+		for _, check := range outcome.checks {
+			if _, due := set[checkIDOf(check.verification)]; due && check.err != nil {
+				failing[checkIDOf(check.verification)] = struct{}{}
+			}
+		}
+	}
+	return admissionFrom(cf.verifyNodeUrls(ctx, verifyOptions{only: set, previous: previous.pass, failing: failing, skip: skip}))
 }
 
 // VerificationResult is the outcome of running a single spec verification against one node URL.
@@ -629,6 +1282,9 @@ type VerificationResult struct {
 	Severity string `json:"severity"`
 	Ok       bool   `json:"ok"`
 	Error    string `json:"error,omitempty"`
+	// CheckedOn names the provider's url whose verdict this url took, when its methods list
+	// leaves out the method the check needs (MAG-5861). Empty when the url was asked itself.
+	CheckedOn string `json:"checked_on,omitempty"`
 }
 
 // NodeURLValidation is one node url's health outcome, verified over its own
@@ -646,12 +1302,17 @@ type NodeURLValidation struct {
 	// Refused: the router builds nothing for this url, for the reason Refusal
 	// gives. Throttled: its checks were only rate-limited, which decides nothing.
 	// RefusedServices / ThrottledServices: the same, for one service of a url the
-	// router otherwise admits.
+	// router otherwise admits; a service check the deadline cut off is throttled too.
+	// UnknownServices are the refused ones the spec does not define at all.
+	// Held names the checks that could not run for want of a method definition: the
+	// url is admitted, held out of rotation (ProviderAdmission.URLHeld).
 	Refused           bool
 	Refusal           string
 	Throttled         string
+	Held              string
 	RefusedServices   []string
 	ThrottledServices []string
+	UnknownServices   []string
 }
 
 // ValidateReport verifies every node url over its own connection, reads each url's
@@ -676,16 +1337,93 @@ var errCheckNotRun error = &VerificationFailure{Check: CheckNotRun, Err: errors.
 type verifyOptions struct {
 	// readEveryHead reads every url's height, not just the ones a check needs.
 	readEveryHead bool
+	// only, when set, is the checks this pass re-runs; previous is the pass whose
+	// verdicts it keeps for the rest, per node url by position.
+	only     map[CheckID]struct{}
+	previous []nodeUrlOutcome
+	// failing is the checks of only that previous holds failing, or undecided, at some
+	// url. A url that passed one of them keeps that verdict: the retry is for the urls
+	// that did not (MAG-4505 finding 16). A check of only that previous holds passing at
+	// every url was made due by a pass that previous is not, one a rate limit left
+	// unrecorded, so it runs at every url.
+	failing map[CheckID]struct{}
+	// skip are the positions of urls not to ask (ValidateCollectionsExcept).
+	skip map[int]struct{}
+}
+
+// reruns reports whether a retry runs a check again rather than keep the verdict the pass it retries
+// gave the url (known: it gave one). A due check runs again where this url failed it. A url that
+// passed it keeps that verdict when another url failed it in the kept pass, since the retry is for
+// that url (MAG-4505 finding 16); when no url did, the kept pass is older than what made it due, and
+// it runs here too. A check with no verdict to keep runs too, whether the url's checks changed since
+// the kept pass or its verdict there was inconclusive.
+func (o verifyOptions) reruns(verification VerificationContainer, verdict error, known bool) bool {
+	_, due := o.only[checkIDOf(verification)]
+	_, failedElsewhere := o.failing[checkIDOf(verification)]
+	return !known || inconclusive(verdict) || (due && (verdict != nil || !failedElsewhere))
+}
+
+// kept is the outcome previous gave the url at index, when this pass keeps verdicts
+// from it: nil when it re-runs everything, or previous could not dial or list that url.
+func (o verifyOptions) kept(index int) *nodeUrlOutcome {
+	if o.only == nil || index >= len(o.previous) || o.previous[index].err != nil {
+		return nil
+	}
+	return &o.previous[index]
 }
 
 type checkOutcome struct {
 	verification VerificationContainer
 	err          error
+	// kept is a verdict a retry kept from an earlier pass instead of running the check, or one
+	// taken from another url of the provider (checkedAt).
+	kept bool
+	// checkedAt names the provider's url whose verdict this is, when the url's methods list
+	// leaves out the method the check needs and that url runs the check (MAG-5861).
+	checkedAt string
+	// ranAtSibling is a verdict taken from another url (checkedAt) that ran the check in this
+	// pass, not one it kept from an earlier pass. A failure of it was found this pass for this url
+	// too, as it would have been had the url been asked: it counts toward the url's grace
+	// (URLRefusalRan), though the failed run is the other url's (Rerun).
+	ranAtSibling bool
+	// undecided is a failure of a check the url was asked although its methods list leaves out
+	// the method the check needs, that decided nothing about the node (settleUnlisted, MAG-5861).
+	// It costs what a check that could not run costs (holdsUndecided).
+	undecided bool
+	// askedAfter is the verdict of a check the url left to another url of its provider and was asked
+	// itself once every url was verified, since that url gave no verdict it could take (askItself).
+	// A retry resolves it afresh, as every check the url leaves to another url (ownChecks).
+	askedAfter bool
+}
+
+// keptFromEarlier reports whether a check's verdict comes from an earlier pass, kept by a retry
+// instead of running the check again: what refused the url then was counted then. A verdict
+// taken from another url that ran the check in this pass is not (ranAtSibling).
+func keptFromEarlier(check checkOutcome) bool {
+	return check.kept && !check.ranAtSibling
+}
+
+// holdsUndecided reports whether a check's failure decided nothing, and so costs what its failure
+// would cost no more than a hold: a check no provider of the chain has a method definition for
+// (noMethodDefinition, MAG-5134), or an undecided check outside a url's methods list (MAG-5861). A
+// basic check, or an add-on check the spec made mandatory, holds the url out of rotation; any other
+// add-on check refuses only its add-on on the url, as not run. Neither is a strike.
+func holdsUndecided(check checkOutcome) bool {
+	return check.undecided || noMethodDefinition(check.err)
+}
+
+// inconclusive reports whether a verdict decided nothing about the node: a rate limit,
+// or a check the deadline cut off. A retry never keeps one; it runs the check again.
+func inconclusive(err error) bool {
+	return err != nil && (IsRateLimitFailure(err) || FailedCheck(err) == CheckNotRun)
 }
 
 // nodeUrlOutcome is one node url's pass: its connection, its head, every check.
 type nodeUrlOutcome struct {
 	url common.NodeUrl
+	// provider is the name of the url's provider, which the log lines name the url by
+	// (logName), with its fingerprint.
+	provider string
 	// served is url as its relay endpoint serves it (ServedAs).
 	served common.NodeUrl
 	// err is set when the url could not be dialed or its checks could not be listed.
@@ -693,6 +1431,22 @@ type nodeUrlOutcome struct {
 	head    int64
 	headErr error
 	checks  []checkOutcome
+	// unknown are the names in the url's addons the spec does not define. The url is
+	// verified without them, and admission refuses each as a service.
+	unknown []string
+	// borrowed are the checks the url left to another url of its provider (leaveToSiblings).
+	// resolveBorrowed adds their verdicts to checks once the pass is over.
+	borrowed []borrowedCheck
+	// askItself are the borrowed checks whose verdict the url could not take (resolveBorrowed): the
+	// url is asked them once every url is verified (connectionGroup.askItself).
+	askItself []borrowedCheck
+	// verified is the url as its checks are asked (urlChecks).
+	verified common.NodeUrl
+	// unlisted are the url's checks outside its methods list, by verdictKey, with the method the list
+	// leaves out: asked anyway (leaveToSiblings), taken from another url (resolveBorrowed), or asked
+	// after all (askItself). settleIdentity and settleUnlisted read their verdicts once the pass is
+	// over.
+	unlisted map[string]string
 }
 
 func (o nodeUrlOutcome) report(index int, admission ProviderAdmission) NodeURLValidation {
@@ -702,26 +1456,30 @@ func (o nodeUrlOutcome) report(index int, admission ProviderAdmission) NodeURLVa
 		Verifications: make([]VerificationResult, 0, len(o.checks)),
 	}
 	if o.err != nil {
-		result.Error = o.err.Error()
+		result.Error = reportText(o.err)
 	}
 	if o.headErr != nil {
-		result.LatestBlockError = o.headErr.Error()
+		result.LatestBlockError = reportText(o.headErr)
 	}
 	for _, check := range o.checks {
 		verification := VerificationResult{
 			Name:      check.verification.Name,
 			Addon:     check.verification.Addon,
 			Extension: check.verification.Extension,
-			Severity:  check.verification.Severity.String(),
+			Severity:  EffectiveSeverity(check.verification).String(),
 			Ok:        check.err == nil,
+			CheckedOn: check.checkedAt,
 		}
 		if check.err != nil {
-			verification.Error = check.err.Error()
+			verification.Error = reportText(check.err)
 		}
 		result.Verifications = append(result.Verifications, verification)
 	}
+	// Named whatever else the url's verdict is: a url refused for another check
+	// still carries the typo, and health should say both at once.
+	result.UnknownServices = o.unknown
 	if cause, refused := admission.refusedURLs[index]; refused {
-		result.Refused, result.Refusal = true, cause.Error()
+		result.Refused, result.Refusal = true, reportText(cause)
 		return result
 	}
 	if _, keep := admission.AdmittedServices(o.served); !keep {
@@ -729,26 +1487,49 @@ func (o nodeUrlOutcome) report(index int, admission ProviderAdmission) NodeURLVa
 		return result
 	}
 	if cause, throttled := admission.throttledURLs[index]; throttled {
-		result.Throttled = cause.Error()
+		result.Throttled = reportText(cause)
+	}
+	if checks, held := admission.heldURLs[index]; held {
+		result.Held = strings.Join(checks, ", ")
 	}
 	result.RefusedServices = servicesIn(admission.refused, o.url)
 	result.ThrottledServices = servicesIn(admission.throttledServices, o.url)
 	return result
 }
 
-// admissionFrom charges every failed Fail-severity check to the narrowest thing
-// that owns it — one service on one url, else the url — setting a rate limit apart
-// from a refusal, and refuses the provider only when a path it serves is left with
-// no url (servingError).
+// reportText is an error's text as a health row carries it: redacted, as a log line is
+// (utils.RedactSecrets). `smartrouter health` prints the report.
+func reportText(err error) string {
+	return utils.RedactSecrets(err.Error())
+}
+
+// admissionFrom charges every failed check that costs anything to what its severity
+// names (EffectiveSeverity) — one service on one url for a PartialFail, the url for a
+// Fail — setting a rate limit apart from a refusal, and refuses the provider only
+// when a path it serves is left with no url (servingError).
 func admissionFrom(outcomes []nodeUrlOutcome) (ProviderAdmission, error) {
+	return admit(outcomes, true)
+}
+
+// admit is admissionFrom, logging what it refuses only with logRefusals: Rerun admits a
+// pass's verdicts a second time, and its refusals were logged the first.
+func admit(outcomes []nodeUrlOutcome, logRefusals bool) (ProviderAdmission, error) {
 	var admission ProviderAdmission
 	for index, outcome := range outcomes {
-		var failed, throttled error
+		var failed, throttled, cutOff error
+		// held are the checks no provider of the chain has a method definition for (MAG-5134).
+		var held []string
 		charge := func(err error) {
 			switch {
 			case IsRateLimitFailure(err):
 				if throttled == nil {
 					throttled = err
+				}
+			case FailedCheck(err) == CheckNotRun:
+				// Charged only when nothing that ran failed: a url is refused under the
+				// check that failed, not under one the deadline never reached.
+				if cutOff == nil {
+					cutOff = err
 				}
 			case failed == nil:
 				failed = err
@@ -757,20 +1538,80 @@ func admissionFrom(outcomes []nodeUrlOutcome) (ProviderAdmission, error) {
 		if outcome.err != nil {
 			charge(outcome.err)
 		}
-		for _, check := range outcome.checks {
-			if check.err == nil || check.verification.Severity != spectypes.ParseValue_Fail {
+		for _, name := range outcome.unknown {
+			admission.fail(outcome.url, name, CheckUnsupportedAddon)
+			if !logRefusals {
 				continue
 			}
+			utils.FormatWarning("ignoring a node url add-on this spec does not define; the url serves the rest", nil,
+				utils.LogAttr("endpoint", outcome.logName()),
+				utils.LogAttr("addon", name),
+				utils.LogAttr("hint", "fix the name in the url's addons, or remove it"),
+			)
+		}
+		for _, check := range outcome.checks {
+			if check.err == nil {
+				continue
+			}
+			severity := EffectiveSeverity(check.verification)
 			service := refusedServiceFor(check.verification)
+			if holdsUndecided(check) {
+				// Inconclusive: it decided nothing (MAG-5134, MAG-5861), and costs what its failure would
+				// cost, no more. A check whose failure costs the url, a basic one or an add-on check the
+				// spec made mandatory, holds the url out of rotation: asked only as a route's last url, and
+				// never cached. One whose failure costs only its add-on costs only that: admission holds
+				// whole urls, not one service of a url, so that add-on's service is refused on this url
+				// as a failed check refuses it, and the url's other traffic stays in rotation. Neither is
+				// a strike. A retry runs the check again (Retries), and the chain's retry loop runs one no
+				// definition let run as soon as the chain gains a definition (AwaitsDefinition). A Warning
+				// check switches nothing off, failed or not.
+				switch {
+				case severity == spectypes.ParseValue_Warning:
+				case service == "" || severity == spectypes.ParseValue_Fail:
+					held = append(held, check.verification.Name)
+				default:
+					// Refused as not run: it is no failed run of the check (R&D rule 7).
+					admission.fail(outcome.url, service, CheckNotRun)
+					if !logRefusals {
+						break
+					}
+					why := "refusing one service for this url until its check can run: no provider of the chain has given a definition of the method it calls"
+					if check.undecided {
+						why = "refusing one service for this url until its check passes: the check, whose method the url's methods list leaves out, decided nothing"
+					}
+					utils.FormatWarning(why, outcome.nodeError(check.err),
+						utils.LogAttr("endpoint", outcome.logName()),
+						utils.LogAttr("service", service),
+						utils.LogAttr("verification", check.verification.Name),
+					)
+				}
+				continue
+			}
+			if severity == spectypes.ParseValue_Warning {
+				// Switches nothing off; published so it is seen (MAG-3950). A rate
+				// limit or the deadline decided nothing, so it is not a failure.
+				if IsRateLimitFailure(check.err) || FailedCheck(check.err) == CheckNotRun {
+					admission.unsettle(outcome.url, service, check.verification.Name, check.err)
+				} else {
+					admission.warn(outcome.url, service, check.verification.Name)
+				}
+				continue
+			}
 			switch {
-			case service == "":
+			case service == "" || severity == spectypes.ParseValue_Fail:
+				// A basic check, or an add-on check the spec made mandatory: the url goes.
 				charge(chargedTo(check.verification.Name, fmt.Errorf("%s verification failed: %w", check.verification.Name, check.err)))
-			case IsRateLimitFailure(check.err):
+			case inconclusive(check.err):
+				// A rate limit, or the deadline cut the check off: it decided nothing, and
+				// the service keeps what the last pass knew (KeepingThrottledFrom).
 				admission.throttleService(outcome.url, service, check.err)
 			default:
 				admission.fail(outcome.url, service, FailedCheck(chargedTo(check.verification.Name, check.err)))
-				utils.LavaFormatWarning("refusing one service for this url, keeping the provider", check.err,
-					utils.LogAttr("url", outcome.url.String()),
+				if !logRefusals {
+					continue
+				}
+				utils.FormatWarning("refusing one service for this url, keeping the provider", outcome.nodeError(check.err),
+					utils.LogAttr("endpoint", outcome.logName()),
 					utils.LogAttr("service", service),
 					utils.LogAttr("addon", check.verification.Addon),
 					utils.LogAttr("extension", check.verification.Extension),
@@ -778,20 +1619,44 @@ func admissionFrom(outcomes []nodeUrlOutcome) (ProviderAdmission, error) {
 				)
 			}
 		}
+		// A refused url is said to fail its checks here, not to be refused: whether the
+		// refusal takes effect is the router's to decide. It keeps a url that served under
+		// a grace for its first failed pass, and writes "refusing node url" once the
+		// refusal does take effect (MAG-5731).
 		switch {
 		case failed != nil:
 			admission.refuseURL(index, failed)
-			utils.LavaFormatWarning("refusing node url", failed, utils.LogAttr("url", outcome.url.String()))
+			if logRefusals {
+				utils.FormatWarning("node url failed its checks", outcome.nodeError(failed), utils.LogAttr("endpoint", outcome.logName()))
+			}
 		case throttled != nil:
-			admission.throttleURL(index, throttled)
-			utils.LavaFormatWarning("node url rate-limited its checks; not refusing it", throttled, utils.LogAttr("url", outcome.url.String()))
+			admission.throttleURL(index, outcome.url, throttled)
+			if logRefusals && !errors.Is(throttled, ErrNotAskedHeldOff) {
+				utils.FormatWarning("node url rate-limited its checks; not refusing it", outcome.nodeError(throttled), utils.LogAttr("endpoint", outcome.logName()))
+			}
+		case cutOff != nil:
+			// Refused, since nothing proves the url serves, but no strike against one
+			// that does (URLRefusalRan).
+			admission.refuseURL(index, cutOff)
+			if logRefusals {
+				utils.FormatWarning("node url's checks did not finish before the deadline", outcome.nodeError(cutOff), utils.LogAttr("endpoint", outcome.logName()))
+			}
+		}
+		if len(held) > 0 && !admission.URLRefused(index) {
+			admission.holdURL(index, held)
 		}
 	}
 	served := make([]common.NodeUrl, len(outcomes))
+	admission.urls = make([]common.NodeUrl, len(outcomes))
 	for index, outcome := range outcomes {
 		served[index] = outcome.served
+		admission.urls[index] = outcome.url
 	}
-	return admission, admission.servingError(served)
+	admission.pass = outcomes
+	if err := admission.servingError(served); err != nil {
+		return admission, &refusedPass{admission: admission, err: err}
+	}
+	return admission, nil
 }
 
 // verifyNodeUrls runs each node url's verifications over its own connection. Urls
@@ -799,20 +1664,45 @@ func admissionFrom(outcomes []nodeUrlOutcome) (ProviderAdmission, error) {
 // once and asked each check once, in order; urls that do not are asked
 // concurrently, so one that hangs costs only itself. Outcomes are in configured
 // order.
+//
+// A url whose methods list leaves out a check's method takes another url's verdict for it once
+// every url is verified (resolveBorrowed, MAG-5861), and is asked the ones it could not take in a
+// second round over the same connections (askItself). The checks of the node's chain and every
+// other check outside a url's list are then read (settleIdentity, settleUnlisted).
 func (cf *ChainFetcher) verifyNodeUrls(ctx context.Context, opts verifyOptions) []nodeUrlOutcome {
 	outcomes := make([]nodeUrlOutcome, len(cf.endpoint.NodeUrls))
-	var wg sync.WaitGroup
-	for _, positions := range connectionGroups(cf.endpoint.NodeUrls) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			group := cf.newConnectionGroup(cf.endpoint.NodeUrls[positions[0]])
-			for _, index := range positions {
-				outcomes[index] = group.verify(ctx, cf.endpoint.NodeUrls[index], opts)
-			}
-		}()
+	cover := cf.methodCoverOf()
+	positions := connectionGroups(cf.endpoint.NodeUrls)
+	groups := make([]*connectionGroup, len(positions))
+	for i, members := range positions {
+		groups[i] = cf.newConnectionGroup(cf.endpoint.NodeUrls[members[0]])
 	}
-	wg.Wait()
+	inEachGroup := func(ask func(group *connectionGroup, index int)) {
+		var wg sync.WaitGroup
+		for i, members := range positions {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for _, index := range members {
+					ask(groups[i], index)
+				}
+			}()
+		}
+		wg.Wait()
+	}
+	inEachGroup(func(group *connectionGroup, index int) {
+		if _, skipped := opts.skip[index]; skipped {
+			outcomes[index] = group.notAsked(cf.endpoint.NodeUrls[index])
+			return
+		}
+		outcomes[index] = group.verify(ctx, index, cf.endpoint.NodeUrls[index], opts, opts.kept(index), cover)
+	})
+	settleIdentity(outcomes)
+	resolveBorrowed(outcomes, opts)
+	inEachGroup(func(group *connectionGroup, index int) { group.askItself(ctx, &outcomes[index]) })
+	for index := range outcomes {
+		settleUnlisted(outcomes[index].checks, outcomes[index].unlisted, outcomes[index].logName())
+	}
 	return outcomes
 }
 
@@ -885,29 +1775,75 @@ func (g *connectionGroup) dial(ctx context.Context) (ChainRouter, error) {
 	return g.router, g.dialErr
 }
 
+// notAsked is the share of a pass of a url the pass leaves out: rate-limited, with nothing
+// sent (ErrNotAskedHeldOff).
+func (g *connectionGroup) notAsked(url common.NodeUrl) nodeUrlOutcome {
+	outcome := nodeUrlOutcome{url: url, served: url, provider: g.cf.providerName(), err: ErrNotAskedHeldOff, head: spectypes.NOT_APPLICABLE}
+	if served, err := ServedAs(g.parser, url); err == nil {
+		outcome.served = served
+	}
+	return outcome
+}
+
 // verify is one url's share of a pass. A websocket url answers only for the checks
 // the router widens to the websocket extension, and for none when websocket
 // verification is off — it is then only dialed.
-func (g *connectionGroup) verify(ctx context.Context, url common.NodeUrl, opts verifyOptions) (outcome nodeUrlOutcome) {
-	outcome.url, outcome.served = url, url
-	utils.LavaFormatInfo("starting validation for url", utils.LogAttr("url", url.String()))
-	url, err := ServedAs(g.parser, url)
+//
+// With kept, the url's outcome in the pass a retry keeps verdicts from, it re-runs only
+// the checks in opts.only that it failed, and keeps the verdicts of the rest. A url with
+// none of them to re-run is not dialed: its outcome is kept whole.
+//
+// A check outside the url's methods list that another url of the provider runs itself is not asked
+// here (leaveToSiblings): the pass gives the url that url's verdict once every url is verified
+// (resolveBorrowed, MAG-5861).
+func (g *connectionGroup) verify(ctx context.Context, index int, url common.NodeUrl, opts verifyOptions, kept *nodeUrlOutcome, cover methodCover) (outcome nodeUrlOutcome) {
+	outcome.url, outcome.served, outcome.provider = url, url, g.cf.providerName()
+	utils.FormatDebug("starting validation for url", utils.LogAttr("endpoint", outcome.logName()))
+	served, url, unknown, verifications, socket, err := g.cf.urlChecks(g.parser, url)
+	outcome.served, outcome.unknown = served, unknown
 	if err != nil {
 		outcome.err = err
 		return outcome
 	}
-	outcome.served = url
-	verifications, err := g.cf.nodeUrlVerifications(g.parser, url)
-	if err != nil {
-		// Listing a url's checks fails only on add-ons the spec does not define.
-		outcome.err = chargedTo(CheckUnsupportedAddon, err)
-		return outcome
+	if !socket && len(verifications) == 0 {
+		utils.FormatWarning("no verifications for url", nil, utils.LogAttr("endpoint", outcome.logName()))
 	}
-	socket := isWebSocketUrl(url.Url)
-	if socket {
-		verifications = socketVerifications(g.parser, verifications)
-	} else if len(verifications) == 0 {
-		utils.LavaFormatWarning("no verifications for url", nil, utils.LogAttr("url", url.String()))
+	var unlisted map[string]string
+	verifications, outcome.borrowed, unlisted = g.leaveToSiblings(index, url, verifications, cover, outcome.logName())
+
+	outcome.verified, outcome.unlisted = url, unlisted
+
+	// The checks this pass runs (opts.reruns), and the verdicts it keeps for the others.
+	var keptVerdicts map[string]error
+	toRun := verifications
+	if kept != nil {
+		keptVerdicts = make(map[string]error, len(kept.checks))
+		for _, check := range ownChecks(kept.checks) {
+			keptVerdicts[verdictKey(check.verification)] = check.err
+		}
+		toRun = nil
+		for _, verification := range verifications {
+			verdict, known := keptVerdicts[verdictKey(verification)]
+			if opts.reruns(verification, verdict, known) && !skipVerification(url, verification.Name) {
+				toRun = append(toRun, verification)
+			}
+		}
+		if len(toRun) == 0 {
+			whole := *kept
+			own := ownChecks(kept.checks)
+			whole.checks = make([]checkOutcome, len(own))
+			for i, check := range own {
+				check.kept = true
+				whole.checks[i] = check
+			}
+			whole.borrowed, whole.askItself = outcome.borrowed, nil
+			whole.verified, whole.unlisted = url, unlisted
+			return whole
+		}
+	}
+	rerun := make(map[string]struct{}, len(toRun))
+	for _, verification := range toRun {
+		rerun[verdictKey(verification)] = struct{}{}
 	}
 
 	router, err := g.dial(ctx)
@@ -919,9 +1855,16 @@ func (g *connectionGroup) verify(ctx context.Context, url common.NodeUrl, opts v
 		return outcome
 	}
 
-	needHead := needsLatestBlock(url, verifications)
-	if needHead || (opts.readEveryHead && readsOwnHead(g.parser, url, socket)) {
+	needHead := needsLatestBlock(url, toRun)
+	switch {
+	case ctx.Err() != nil:
+		// The deadline passed before this url's turn, on a connection another url kept
+		// busy: nothing is asked, and every check below is not run.
+		outcome.head = spectypes.NOT_APPLICABLE
+	case needHead || (opts.readEveryHead && readsOwnHead(g.parser, url, socket) && !headLeftOut(g.parser, url)):
 		outcome.head, outcome.headErr = g.head(ctx, router, url)
+	case kept != nil:
+		outcome.head, outcome.headErr = kept.head, kept.headErr
 	}
 	// Only a check that needs the head is handed one, so every mode verifies alike.
 	var latestBlock uint64
@@ -931,21 +1874,42 @@ func (g *connectionGroup) verify(ctx context.Context, url common.NodeUrl, opts v
 
 	for _, verification := range verifications {
 		if skipVerification(url, verification.Name) {
-			utils.LavaFormatInfo("Skipping Verification due to provider configuration (skip-verifications setting)", utils.LogAttr("verification", verification.Name))
+			utils.FormatDebug("Skipping Verification due to provider configuration (skip-verifications setting)", utils.LogAttr("verification", verification.Name))
+			continue
+		}
+		if _, runs := rerun[verdictKey(verification)]; !runs {
+			outcome.checks = append(outcome.checks, checkOutcome{verification: verification, err: keptVerdicts[verdictKey(verification)], kept: true})
 			continue
 		}
 		var verifyErr error
 		switch {
+		case verificationNeedsHead(verification) && outcome.headErr != nil:
+			// Before the deadline: a head read that ran and hung is the url's failure,
+			// not a check the deadline cut off, which is no strike.
+			verifyErr = &VerificationFailure{Check: CheckLatestBlock, Err: fmt.Errorf("latest block unavailable: %w", outcome.headErr)}
 		case ctx.Err() != nil:
 			verifyErr = errCheckNotRun
-		case verificationNeedsHead(verification) && outcome.headErr != nil:
-			verifyErr = &VerificationFailure{Check: CheckLatestBlock, Err: fmt.Errorf("latest block unavailable: %w", outcome.headErr)}
 		default:
 			verifyErr = g.check(ctx, router, verification, latestBlock)
 		}
+		// No provider of the chain has given a definition of the method this check calls, so the
+		// check cannot run. It is inconclusive and no strike, and admit decides what it costs: a basic
+		// or mandatory check holds the url out of rotation (served only as a route's last url, its
+		// replies never cached), and any other add-on check refuses only its add-on on the url
+		// (MAG-5134). A retry runs it again (Retries), by when another provider may have given a
+		// definition.
+		if noMethodDefinition(verifyErr) {
+			utils.FormatWarning("verification inconclusive: no provider of the chain has given a definition of the method it calls", outcome.nodeError(verifyErr),
+				utils.LogAttr("verification", verification.Name),
+				utils.LogAttr("endpoint", outcome.logName()))
+			outcome.checks = append(outcome.checks, checkOutcome{verification: verification, err: verifyErr})
+			continue
+		}
 		outcome.checks = append(outcome.checks, checkOutcome{verification: verification, err: verifyErr})
-		if verifyErr != nil {
-			utils.LavaFormatWarning("failed verification on provider startup", verifyErr, utils.LogAttr("verification", verification.Name))
+		// A check outside the url's methods list that settleUnlisted reads otherwise than as a
+		// failure gets its own line there.
+		if _, outside := unlisted[verdictKey(verification)]; verifyErr != nil && (!outside || readUnlisted(verifyErr) == unlistedAsIs) {
+			utils.FormatWarning("failed verification on provider startup", outcome.nodeError(verifyErr), utils.LogAttr("verification", verification.Name), utils.LogAttr("endpoint", outcome.logName()))
 		}
 	}
 	return outcome
@@ -959,6 +1923,17 @@ func (g *connectionGroup) head(ctx context.Context, router ChainRouter, url comm
 	block, err := g.cf.readHead(ctx, router, g.parser, url)
 	g.heads[key] = headRead{block: block, err: err}
 	return block, err
+}
+
+// verdictKey identifies one verification value among a url's checks, for keeping its
+// verdict: everything that makes it its own request and expectation.
+func verdictKey(verification VerificationContainer) string {
+	parsing := verification.ParseDirective
+	return strings.Join([]string{
+		verification.Name, verification.Addon, verification.Extension, verification.InternalPath,
+		verification.ConnectionType, parsing.ApiName, parsing.FunctionTemplate, verification.Value,
+		strconv.FormatUint(verification.LatestDistance, 10),
+	}, "\x00")
 }
 
 func (g *connectionGroup) check(ctx context.Context, router ChainRouter, verification VerificationContainer, latestBlock uint64) error {
@@ -1009,18 +1984,52 @@ func (cf *ChainFetcher) nodeUrlVerifications(chainParser ChainParser, url common
 // collections, so a url declaring only extensions serves the base collection.
 // Verification, the provider's serving check and the endpoint builder all read a
 // url's base traffic from it, so they cannot disagree.
+//
+// A name the spec does not define does not count as an add-on (MAG-3950). On a
+// standalone-addons url that defines no add-on, such a name may have been the url's
+// only add-on, and the url takes no base traffic, so it is refused: it keeps nothing.
 func ServedAs(chainParser ChainParser, url common.NodeUrl) (common.NodeUrl, error) {
 	if !url.StandaloneAddons || len(url.Addons) == 0 {
 		return url, nil
 	}
-	addons, _, err := chainParser.SeparateAddonsExtensions(context.Background(), url.Addons)
-	if err != nil {
-		return url, err
-	}
+	addons, extensions, err := chainParser.SeparateAddonsExtensions(context.Background(), url.Addons)
 	if len(addons) == 0 {
+		if err != nil {
+			_, unknown := definedServices(url.Addons, addons, extensions)
+			return url, &VerificationFailure{Check: CheckUnsupportedAddon, Err: fmt.Errorf(
+				"standalone-addons url declares no add-on this spec defines (%s is neither an add-on nor an extension), and serves no base traffic",
+				strings.Join(unknown, ", "))}
+		}
 		url.StandaloneAddons = false
 	}
 	return url, nil
+}
+
+// DefinedServices splits a url's addons into the names the spec defines, as an add-on
+// or an extension, and the ones it does not, each in the url's order. A name the spec
+// does not define is ignored where the url is served (MAG-3950): admission refuses it
+// as a service with check unsupported-addon, and the url serves the rest.
+func DefinedServices(chainParser ChainParser, declared []string) (defined, unknown []string) {
+	if len(declared) == 0 {
+		return declared, nil
+	}
+	addons, extensions, err := chainParser.SeparateAddonsExtensions(context.Background(), declared)
+	if err == nil {
+		return declared, nil
+	}
+	return definedServices(declared, addons, extensions)
+}
+
+func definedServices(declared, addons, extensions []string) (defined, unknown []string) {
+	for _, name := range declared {
+		switch {
+		case name == "" || slices.Contains(addons, name) || slices.Contains(extensions, name):
+			defined = append(defined, name)
+		case !slices.Contains(unknown, name):
+			unknown = append(unknown, name)
+		}
+	}
+	return defined, unknown
 }
 
 // socketVerifications keeps the checks a websocket url answers for: those in a
@@ -1081,11 +2090,25 @@ func (cf *ChainFetcher) verifyWithRetries(ctx context.Context, router ChainRoute
 
 // deadlineContext says so when a failure came with the pass's deadline: the
 // connector closes as the deadline passes, and its own words would hide why.
+//
+// The clock decides, not ctx.Err() alone. A dial or read that runs into the deadline
+// fails at the deadline's own time, and ctx.Err() stays nil until the runtime has run
+// the context's timer. Read in that gap, a dial the deadline cut off came back as a
+// bare "dial tcp ...: i/o timeout" (MAG-4919).
 func deadlineContext(ctx context.Context, err error) error {
-	if err == nil || ctx.Err() == nil {
+	if err == nil || !deadlinePassed(ctx) {
 		return err
 	}
-	return fmt.Errorf("verification deadline exceeded: %w", err)
+	return &deadlineFailure{err: err}
+}
+
+// deadlinePassed reports whether ctx has ended or its deadline is behind the clock.
+func deadlinePassed(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+	deadline, ok := ctx.Deadline()
+	return ok && !time.Now().Before(deadline)
 }
 
 func (cf *ChainFetcher) populateCache(relayData *pairingtypes.RelayPrivateData, reply *pairingtypes.RelayReply, requestedBlockHash []byte, finalized bool) {
@@ -1097,7 +2120,7 @@ func (cf *ChainFetcher) populateCache(relayData *pairingtypes.RelayPrivateData, 
 
 		hash, _, err := HashCacheRequest(relayData, cf.endpoint.ChainID)
 		if err != nil {
-			utils.LavaFormatError("populateCache Failed getting Hash for request", err)
+			utils.FormatError("populateCache Failed getting Hash for request", err)
 			return
 		}
 
@@ -1120,7 +2143,7 @@ func (cf *ChainFetcher) populateCache(relayData *pairingtypes.RelayPrivateData, 
 			AverageBlockTime: int64(averageBlockTime),
 		})
 		if err != nil {
-			utils.LavaFormatWarning("chain fetcher error updating cache with new entry", err)
+			utils.FormatWarning("chain fetcher error updating cache with new entry", err)
 		}
 	}
 }
@@ -1153,7 +2176,7 @@ func (cf *ChainFetcher) verifyVia(ctx context.Context, router ChainRouter, chain
 	data := []byte(parsing.FunctionTemplate)
 
 	if !verification.IsActive() {
-		utils.LavaFormatDebug("skipping disabled verification", []utils.Attribute{
+		utils.FormatDebug("skipping disabled verification", []utils.Attribute{
 			{Key: "Extension", Value: verification.Extension},
 			{Key: "Addon", Value: verification.Addon},
 			utils.LogAttr("name", verification.Name),
@@ -1170,131 +2193,151 @@ func (cf *ChainFetcher) verifyVia(ctx context.Context, router ChainRouter, chain
 			if latestBlock >= verification.LatestDistance {
 				data = []byte(fmt.Sprintf(parsing.FunctionTemplate, latestBlock-verification.LatestDistance))
 			} else {
-				return utils.LavaFormatWarning("[-] verify failed getting non-earliest block for chainMessage", fmt.Errorf("latestBlock is smaller than latestDistance"),
+				return failedFor(ReasonMismatch, utils.FormatWarning("[-] verify failed getting non-earliest block for chainMessage", fmt.Errorf("latestBlock is smaller than latestDistance"),
 					utils.LogAttr("path", path),
 					utils.LogAttr("latest_block", latestBlock),
 					utils.LogAttr("latest_distance", verification.LatestDistance),
-				)
+				))
 			}
 		} else if verification.Value != "" {
 			expectedValue, err := strconv.ParseInt(verification.Value, 10, 64)
 			if err != nil {
-				return utils.LavaFormatError("failed converting expected value to number", err, utils.LogAttr("value", verification.Value))
+				return failedFor(ReasonSpec, utils.FormatError("failed converting expected value to number", err, utils.LogAttr("value", verification.Value)))
 			}
 			data = []byte(fmt.Sprintf(parsing.FunctionTemplate, expectedValue))
 		} else {
-			return utils.LavaFormatWarning("[-] verification misconfiguration", fmt.Errorf("FUNCTION_TAG_GET_BLOCK_BY_NUM defined without LatestDistance or LatestBlock or a proper expected value"),
+			return failedFor(ReasonSpec, utils.FormatWarning("[-] verification misconfiguration", fmt.Errorf("FUNCTION_TAG_GET_BLOCK_BY_NUM defined without LatestDistance or LatestBlock or a proper expected value"),
 				utils.LogAttr("latest_block", latestBlock),
 				utils.LogAttr("latest_distance", verification.LatestDistance),
 				utils.LogAttr("expected_value", verification.Value),
-			)
+			))
 		}
 	}
 
 	craftData := &CraftData{Path: path, Data: data, ConnectionType: collectionType, InternalPath: verification.InternalPath}
 	chainMessage, err := CraftChainMessage(parsing, collectionType, chainParser, craftData, cf.ChainFetcherMetadata())
 	if err != nil {
-		return utils.LavaFormatError("[-] verify failed creating chainMessage", err, []utils.Attribute{{Key: "chainID", Value: cf.endpoint.ChainID}, {Key: "APIInterface", Value: cf.endpoint.ApiInterface}}...)
+		return failedFor(ReasonSpec, utils.FormatError("[-] verify failed creating chainMessage", err, []utils.Attribute{{Key: "chainID", Value: cf.endpoint.ChainID}, {Key: "APIInterface", Value: cf.endpoint.ApiInterface}}...))
 	}
 
 	extensions := getExtensionsForVerification(verification, chainParser)
 
 	reply, proxyUrl, chainId, err := router.SendNodeMsg(ctx, chainMessage, extensions)
 	if err != nil {
-		return utils.LavaFormatWarning("[-] verify failed sending chainMessage", err,
+		return failedFor(requestFailure(err), answeredWith(cf.sendVerdict(err), utils.FormatWarning("[-] verify failed sending chainMessage", metrics.NodeError(err, cf.providerName(), proxyUrl.Url),
 			utils.LogAttr("chainID", cf.endpoint.ChainID),
 			utils.LogAttr("APIInterface", cf.endpoint.ApiInterface),
 			utils.LogAttr("extensions", extensions),
-		)
+		)))
 	}
 	if reply == nil || reply.RelayReply == nil {
-		return utils.LavaFormatWarning("[-] verify failed sending chainMessage, reply or reply.RelayReply are nil", nil,
+		return failedFor(ReasonRequestFailed, utils.FormatWarning("[-] verify failed sending chainMessage, reply or reply.RelayReply are nil", nil,
 			utils.LogAttr("chainID", cf.endpoint.ChainID),
 			utils.LogAttr("APIInterface", cf.endpoint.ApiInterface),
-		)
+		))
+	}
+
+	// A reply the check cannot read is the node's error when the interface's checker says the node
+	// answered with one (a JSON-RPC error object, an error status).
+	unreadable := ReasonBadReply
+	if nodeError, _ := chainMessage.CheckResponseError(reply.RelayReply.Data, reply.StatusCode); nodeError {
+		unreadable = ReasonNodeError
+	}
+	// The registry's reading of the node's error reply rides on each failure below, so a check whose
+	// method a url's methods list leaves out tells a node that does not know the method from one
+	// that failed (MAG-5861).
+	nodeFailure := func(reason string, err error) error {
+		return failedFor(reason, answeredWith(cf.replyVerdict(chainMessage, reply), err))
+	}
+	if nodeErr := grpcNodeErrorReply(reply, chainMessage); nodeErr != nil {
+		return nodeFailure(ReasonNodeError, utils.FormatWarning("[-] verify failed: the node answered with an error", nodeErr,
+			utils.LogAttr("chain_id", chainId),
+			utils.LogAttr("Api_interface", cf.endpoint.ApiInterface),
+			utils.LogAttr("Method", parsing.GetApiName()),
+		))
 	}
 
 	parserInput, err := FormatResponseForParsing(reply.RelayReply, chainMessage)
 	if err != nil {
-		return utils.LavaFormatWarning("[-] verify failed to parse result", err,
+		return nodeFailure(unreadable, utils.FormatWarning("[-] verify failed to parse result", err,
 			utils.LogAttr("chain_id", chainId),
 			utils.LogAttr("Api_interface", cf.endpoint.ApiInterface),
 			utils.LogAttr("function_template", parsing.FunctionTemplate),
-		)
+		))
 	}
 
 	parsedInput := parser.ParseBlockFromReply(parserInput, parsing.ResultParsing, parsing.Parsers)
 	if parsedInput.GetRawParsedData() == "" {
-		return utils.LavaFormatWarning("[-] verify failed to parse result", nil,
+		return nodeFailure(unreadable, utils.FormatWarning("[-] verify failed to parse result", nil,
 			utils.LogAttr("chainId", chainId),
-			utils.LogAttr("nodeUrl", proxyUrl.UrlStr()),
+			utils.LogAttr("endpoint", metrics.NodeLogName(cf.providerName(), proxyUrl.Url)),
 			utils.LogAttr("Method", parsing.GetApiName()),
 			utils.LogAttr("Response", parser.CapStringLen(string(reply.RelayReply.Data))),
-		)
+		))
 	}
 
 	parserError := parsedInput.GetParserError()
 	if parserError != "" {
-		return utils.LavaFormatWarning("[-] parser returned an error", nil,
+		return nodeFailure(unreadable, utils.FormatWarning("[-] parser returned an error", nil,
 			utils.LogAttr("error", parserError),
 			utils.LogAttr("chainId", chainId),
-			utils.LogAttr("nodeUrl", proxyUrl.UrlStr()),
+			utils.LogAttr("endpoint", metrics.NodeLogName(cf.providerName(), proxyUrl.Url)),
 			utils.LogAttr("Method", parsing.GetApiName()),
 			utils.LogAttr("Response", parser.CapStringLen(string(reply.RelayReply.Data))),
-		)
+		))
 	}
 	if verification.LatestDistance != 0 && latestBlock != 0 && verification.ParseDirective.FunctionTag != spectypes.FUNCTION_TAG_GET_BLOCK_BY_NUM {
 		parsedResultAsNumber := parsedInput.GetBlock()
 		if parsedResultAsNumber == spectypes.NOT_APPLICABLE {
-			return utils.LavaFormatWarning("[-] verify failed to parse result as number", nil,
+			return nodeFailure(unreadable, utils.FormatWarning("[-] verify failed to parse result as number", nil,
 				utils.LogAttr("chainId", chainId),
-				utils.LogAttr("nodeUrl", proxyUrl.UrlStr()),
+				utils.LogAttr("endpoint", metrics.NodeLogName(cf.providerName(), proxyUrl.Url)),
 				utils.LogAttr("Method", parsing.GetApiName()),
 				utils.LogAttr("Response", parser.CapStringLen(string(reply.RelayReply.Data))),
 				utils.LogAttr("rawParsedData", parsedInput.GetRawParsedData()),
-			)
+			))
 		}
 		uint64ParsedResultAsNumber := uint64(parsedResultAsNumber)
 		if uint64ParsedResultAsNumber > latestBlock {
-			return utils.LavaFormatWarning("[-] verify failed parsed result is greater than latestBlock", nil,
+			return failedFor(ReasonMismatch, utils.FormatWarning("[-] verify failed parsed result is greater than latestBlock", nil,
 				utils.LogAttr("chainId", chainId),
-				utils.LogAttr("nodeUrl", proxyUrl.UrlStr()),
+				utils.LogAttr("endpoint", metrics.NodeLogName(cf.providerName(), proxyUrl.Url)),
 				utils.LogAttr("Method", parsing.GetApiName()),
 				utils.LogAttr("latestBlock", latestBlock),
 				utils.LogAttr("parsedResult", uint64ParsedResultAsNumber),
-			)
+			))
 		}
 		if latestBlock-uint64ParsedResultAsNumber < verification.LatestDistance {
-			return utils.LavaFormatWarning("[-] verify failed expected block distance is not sufficient", nil,
+			return failedFor(ReasonMismatch, utils.FormatWarning("[-] verify failed expected block distance is not sufficient", nil,
 				utils.LogAttr("chainId", chainId),
-				utils.LogAttr("nodeUrl", proxyUrl.UrlStr()),
+				utils.LogAttr("endpoint", metrics.NodeLogName(cf.providerName(), proxyUrl.Url)),
 				utils.LogAttr("Method", parsing.GetApiName()),
 				utils.LogAttr("latestBlock", latestBlock),
 				utils.LogAttr("parsedResult", uint64ParsedResultAsNumber),
 				utils.LogAttr("expected", verification.LatestDistance),
-			)
+			))
 		}
 	}
 	// some verifications only want the response to be valid, and don't care about the value
-	if verification.Value != "*" && verification.Value != "" && verification.ParseDirective.FunctionTag != spectypes.FUNCTION_TAG_GET_BLOCK_BY_NUM {
+	if comparesValue(verification) {
 		rawData := parsedInput.GetRawParsedData()
 		if rawData != verification.Value {
-			return utils.LavaFormatWarning("[-] verify failed expected and received are different", nil,
+			return failedFor(ReasonMismatch, utils.FormatWarning("[-] verify failed expected and received are different", nil,
 				utils.LogAttr("chainId", chainId),
-				utils.LogAttr("nodeUrl", proxyUrl.UrlStr()),
+				utils.LogAttr("endpoint", metrics.NodeLogName(cf.providerName(), proxyUrl.Url)),
 				utils.LogAttr("rawParsedBlock", rawData),
 				utils.LogAttr("verification.Value", verification.Value),
 				utils.LogAttr("Method", parsing.GetApiName()),
 				utils.LogAttr("Extension", verification.Extension),
 				utils.LogAttr("Addon", verification.Addon),
 				utils.LogAttr("Verification", verification.Name),
-			)
+			))
 		}
 	}
 
-	utils.LavaFormatInfo("[+] verified successfully",
+	utils.FormatDebug("[+] verified successfully",
 		utils.LogAttr("chainId", chainId),
-		utils.LogAttr("nodeUrl", proxyUrl.UrlStr()),
+		utils.LogAttr("endpoint", metrics.NodeLogName(cf.providerName(), proxyUrl.Url)),
 		utils.LogAttr("verification", verification.Name),
 		utils.LogAttr("block", parsedInput.GetBlock()),
 		utils.LogAttr("rawData", parsedInput.GetRawParsedData()),
@@ -1305,6 +2348,26 @@ func (cf *ChainFetcher) verifyVia(ctx context.Context, router ChainRouter, chain
 	return nil
 }
 
+// providerName is the name of the provider whose node urls the fetcher verifies, or "" for an
+// endpoint built without one.
+func (cf *ChainFetcher) providerName() string {
+	if cf.endpoint == nil {
+		return ""
+	}
+	return cf.endpoint.Name
+}
+
+// logName names the outcome's url in a log line: its provider's name and its fingerprint
+// (metrics.NodeLogName).
+func (o nodeUrlOutcome) logName() string {
+	return metrics.NodeLogName(o.provider, o.url.Url)
+}
+
+// nodeError is err with the outcome's url named as relay_end names an upstream (metrics.NodeError).
+func (o nodeUrlOutcome) nodeError(err error) error {
+	return metrics.NodeError(err, o.provider, o.url.Url)
+}
+
 func (cf *ChainFetcher) ChainFetcherMetadata() []pairingtypes.Metadata {
 	ret := []pairingtypes.Metadata{
 		{Name: ChainFetcherHeaderName, Value: cf.FetchEndpoint().NetworkAddress.Address},
@@ -1313,7 +2376,7 @@ func (cf *ChainFetcher) ChainFetcherMetadata() []pairingtypes.Metadata {
 }
 
 func (cf *ChainFetcher) CustomMessage(ctx context.Context, path string, data []byte, connectionType string, apiName string) ([]byte, error) {
-	utils.LavaFormatTrace("Sending CustomMessage", utils.Attribute{Key: "path", Value: path}, utils.Attribute{Key: "data", Value: data}, utils.Attribute{Key: "connectionType", Value: connectionType}, utils.Attribute{Key: "apiName", Value: apiName})
+	utils.FormatTrace("Sending CustomMessage", utils.Attribute{Key: "path", Value: path}, utils.Attribute{Key: "data", Value: data}, utils.Attribute{Key: "connectionType", Value: connectionType}, utils.Attribute{Key: "apiName", Value: apiName})
 	craftData := &CraftData{Path: path, Data: data, ConnectionType: connectionType}
 	parsing := &spectypes.ParseDirective{
 		ApiName:          apiName,
@@ -1326,7 +2389,7 @@ func (cf *ChainFetcher) CustomMessage(ctx context.Context, path string, data []b
 		return nil, err
 	}
 	reply, _, _, err := cf.chainRouter.SendNodeMsg(ctx, chainMessage, nil)
-	utils.LavaFormatTrace("CustomMessage", utils.Attribute{Key: "reply", Value: reply})
+	utils.FormatTrace("CustomMessage", utils.Attribute{Key: "reply", Value: reply})
 	if err != nil {
 		return nil, err
 	}
@@ -1358,7 +2421,7 @@ func (cf *ChainFetcher) fetchLatestBlockNumVia(ctx context.Context, router Chain
 	parsing, apiCollection, ok := chainParser.GetParsingByTagForCollection(spectypes.FUNCTION_TAG_GET_BLOCKNUM, addons, internalPath, allowBaseFallback)
 	tagName := spectypes.FUNCTION_TAG_GET_BLOCKNUM.String()
 	if !ok {
-		return spectypes.NOT_APPLICABLE, utils.LavaFormatError(tagName+" tag function not found", nil, []utils.Attribute{{Key: "chainID", Value: cf.endpoint.ChainID}, {Key: "APIInterface", Value: cf.endpoint.ApiInterface}}...)
+		return spectypes.NOT_APPLICABLE, utils.FormatError(tagName+" tag function not found", nil, []utils.Attribute{{Key: "chainID", Value: cf.endpoint.ChainID}, {Key: "APIInterface", Value: cf.endpoint.ApiInterface}}...)
 	}
 	collectionData := apiCollection.CollectionData
 	var craftData *CraftData
@@ -1369,39 +2432,57 @@ func (cf *ChainFetcher) fetchLatestBlockNumVia(ctx context.Context, router Chain
 	}
 	chainMessage, err := CraftChainMessage(parsing, collectionData.Type, chainParser, craftData, cf.ChainFetcherMetadata())
 	if err != nil {
-		return spectypes.NOT_APPLICABLE, utils.LavaFormatError(tagName+" failed creating chainMessage", err, []utils.Attribute{{Key: "chainID", Value: cf.endpoint.ChainID}, {Key: "APIInterface", Value: cf.endpoint.ApiInterface}}...)
+		return spectypes.NOT_APPLICABLE, utils.FormatError(tagName+" failed creating chainMessage", err, []utils.Attribute{{Key: "chainID", Value: cf.endpoint.ChainID}, {Key: "APIInterface", Value: cf.endpoint.ApiInterface}}...)
 	}
 	reply, proxyUrl, chainId, err := router.SendNodeMsg(ctx, chainMessage, nil)
 	if err != nil {
-		return spectypes.NOT_APPLICABLE, utils.LavaFormatDebugErr(tagName+" failed sending chainMessage", err, []utils.Attribute{{Key: "chainID", Value: cf.endpoint.ChainID}, {Key: "APIInterface", Value: cf.endpoint.ApiInterface}}...)
+		return spectypes.NOT_APPLICABLE, answeredWith(cf.sendVerdict(err), utils.FormatDebugErr(tagName+" failed sending chainMessage", err, []utils.Attribute{{Key: "chainID", Value: cf.endpoint.ChainID}, {Key: "APIInterface", Value: cf.endpoint.ApiInterface}}...))
+	}
+	// The registry's reading of the node's error reply rides on a failed read, as on a failed check
+	// (verifyVia), so a check whose head read a url's methods list leaves out tells a node that does
+	// not know the method from one that failed (MAG-5861).
+	nodeSaid := func(err error) error { return answeredWith(cf.replyVerdict(chainMessage, reply), err) }
+	if nodeErr := grpcNodeErrorReply(reply, chainMessage); nodeErr != nil {
+		return spectypes.NOT_APPLICABLE, nodeSaid(utils.FormatDebugErr(tagName+" the node answered with an error", nodeErr, []utils.Attribute{
+			{Key: "chainId", Value: chainId},
+			{Key: "endpoint", Value: metrics.NodeLogName(cf.providerName(), proxyUrl.Url)},
+			{Key: "Method", Value: parsing.ApiName},
+		}...))
 	}
 	parserInput, err := FormatResponseForParsing(reply.RelayReply, chainMessage)
 	if err != nil {
-		return spectypes.NOT_APPLICABLE, utils.LavaFormatDebug(tagName+" Failed formatResponseForParsing", []utils.Attribute{
+		return spectypes.NOT_APPLICABLE, utils.FormatDebug(tagName+" Failed formatResponseForParsing", []utils.Attribute{
 			{Key: "chainId", Value: chainId},
-			{Key: "nodeUrl", Value: proxyUrl.Url},
+			{Key: "endpoint", Value: metrics.NodeLogName(cf.providerName(), proxyUrl.Url)},
 			{Key: "Method", Value: parsing.ApiName},
 			{Key: "Response", Value: parser.CapStringLen(string(reply.RelayReply.Data))},
 			{Key: "error", Value: err},
 		}...)
 	}
 	if rateLimited := RateLimitedReplyError(cf.endpoint.ChainID, chainMessage, reply.RelayReply.Data, reply.StatusCode, parserInput); rateLimited != nil {
-		return spectypes.NOT_APPLICABLE, utils.LavaFormatDebugErr(tagName+" upstream refused the request for rate", rateLimited, []utils.Attribute{
+		return spectypes.NOT_APPLICABLE, utils.FormatDebugErr(tagName+" upstream refused the request for rate", rateLimited, []utils.Attribute{
 			{Key: "chainId", Value: chainId},
-			{Key: "nodeUrl", Value: proxyUrl.Url},
+			{Key: "endpoint", Value: metrics.NodeLogName(cf.providerName(), proxyUrl.Url)},
 			{Key: "Method", Value: parsing.ApiName},
 		}...)
+	}
+	if notAnAnswer := NotAnAnswerReplyError(chainMessage, reply.RelayReply.Data, reply.StatusCode); notAnAnswer != nil {
+		return spectypes.NOT_APPLICABLE, nodeSaid(utils.FormatDebugErr(tagName+" reply carries an error", notAnAnswer, []utils.Attribute{
+			{Key: "chainId", Value: chainId},
+			{Key: "endpoint", Value: metrics.NodeLogName(cf.providerName(), proxyUrl.Url)},
+			{Key: "Method", Value: parsing.ApiName},
+			{Key: "Response", Value: parser.CapStringLen(string(reply.RelayReply.Data))},
+		}...))
 	}
 	parsedInput := parser.ParseBlockFromReply(parserInput, parsing.ResultParsing, parsing.Parsers)
 	blockNum := parsedInput.GetBlock()
 	if blockNum == spectypes.NOT_APPLICABLE {
-		return spectypes.NOT_APPLICABLE, utils.LavaFormatDebug(tagName+" Failed to parse Response", []utils.Attribute{
+		return spectypes.NOT_APPLICABLE, nodeSaid(utils.FormatDebug(tagName+" Failed to parse Response", []utils.Attribute{
 			{Key: "chainId", Value: chainId},
-			{Key: "nodeUrl", Value: proxyUrl.Url},
+			{Key: "endpoint", Value: metrics.NodeLogName(cf.providerName(), proxyUrl.Url)},
 			{Key: "Method", Value: parsing.ApiName},
 			{Key: "Response", Value: parser.CapStringLen(string(reply.RelayReply.Data))},
-			{Key: "error", Value: err},
-		}...)
+		}...))
 	}
 	atomic.StoreInt64(&cf.latestBlock, blockNum)
 	return blockNum, nil
@@ -1426,16 +2507,16 @@ func (cf *ChainFetcher) FetchBlockHashByNum(ctx context.Context, blockNum int64)
 	parsing, apiCollection, ok := cf.chainParser.GetParsingByTag(spectypes.FUNCTION_TAG_GET_BLOCK_BY_NUM)
 	tagName := spectypes.FUNCTION_TAG_GET_BLOCK_BY_NUM.String()
 	if !ok {
-		return "", utils.LavaFormatError(tagName+" tag function not found", nil, []utils.Attribute{{Key: "chainID", Value: cf.endpoint.ChainID}, {Key: "APIInterface", Value: cf.endpoint.ApiInterface}}...)
+		return "", utils.FormatError(tagName+" tag function not found", nil, []utils.Attribute{{Key: "chainID", Value: cf.endpoint.ChainID}, {Key: "APIInterface", Value: cf.endpoint.ApiInterface}}...)
 	}
 	collectionData := apiCollection.CollectionData
 
 	if parsing.FunctionTemplate == "" {
-		return "", utils.LavaFormatError(tagName+" missing function template", nil, []utils.Attribute{{Key: "chainID", Value: cf.endpoint.ChainID}, {Key: "APIInterface", Value: cf.endpoint.ApiInterface}}...)
+		return "", utils.FormatError(tagName+" missing function template", nil, []utils.Attribute{{Key: "chainID", Value: cf.endpoint.ChainID}, {Key: "APIInterface", Value: cf.endpoint.ApiInterface}}...)
 	}
 
 	if blockNum < 0 {
-		return "", utils.LavaFormatError(tagName+" invalid negative block number", nil,
+		return "", utils.FormatError(tagName+" invalid negative block number", nil,
 			[]utils.Attribute{{Key: "blockNum", Value: blockNum}, {Key: "chainID", Value: cf.endpoint.ChainID}}...)
 	}
 
@@ -1449,13 +2530,13 @@ func (cf *ChainFetcher) FetchBlockHashByNum(ctx context.Context, blockNum int64)
 	}
 	hash, fetchedBlock, err := FetchBlockHashWithSolanaRetry(ctx, blockNum, SameSlotRetryDelay, fetchFn)
 	if err != nil {
-		return "", utils.LavaFormatError(tagName+" all block-not-available retries exhausted", err,
+		return "", utils.FormatError(tagName+" all block-not-available retries exhausted", err,
 			utils.LogAttr("originalBlock", blockNum),
 			utils.LogAttr("chainID", cf.endpoint.ChainID),
 		)
 	}
 	if fetchedBlock != blockNum {
-		utils.LavaFormatWarning("Chain Tracker fetched previous slot after block-not-available",
+		utils.FormatWarning("Chain Tracker fetched previous slot after block-not-available",
 			nil,
 			utils.LogAttr("originalBlock", blockNum),
 			utils.LogAttr("fetchedBlock", fetchedBlock),
@@ -1472,41 +2553,49 @@ func (cf *ChainFetcher) fetchSingleBlockHashByNum(ctx context.Context, blockNum 
 	data := []byte(fmt.Sprintf(parsing.FunctionTemplate, blockNum))
 	chainMessage, err := CraftChainMessage(parsing, collectionData.Type, cf.chainParser, &CraftData{Path: path, Data: data, ConnectionType: collectionData.Type}, cf.ChainFetcherMetadata())
 	if err != nil {
-		return "", nil, utils.LavaFormatError(tagName+" failed CraftChainMessage on function template", err, []utils.Attribute{{Key: "chainID", Value: cf.endpoint.ChainID}, {Key: "APIInterface", Value: cf.endpoint.ApiInterface}}...)
+		return "", nil, utils.FormatError(tagName+" failed CraftChainMessage on function template", err, []utils.Attribute{{Key: "chainID", Value: cf.endpoint.ChainID}, {Key: "APIInterface", Value: cf.endpoint.ApiInterface}}...)
 	}
 	start := time.Now()
 	reply, proxyUrl, chainId, err := cf.chainRouter.SendNodeMsg(ctx, chainMessage, nil)
 	if err != nil {
 		timeTaken := time.Since(start)
-		return "", nil, utils.LavaFormatDebugErr(tagName+" failed sending chainMessage", err, []utils.Attribute{{Key: "sendTime", Value: timeTaken}, {Key: "chainID", Value: cf.endpoint.ChainID}, {Key: "APIInterface", Value: cf.endpoint.ApiInterface}}...)
+		return "", nil, utils.FormatDebugErr(tagName+" failed sending chainMessage", err, []utils.Attribute{{Key: "sendTime", Value: timeTaken}, {Key: "chainID", Value: cf.endpoint.ChainID}, {Key: "APIInterface", Value: cf.endpoint.ApiInterface}}...)
 	}
 
 	responseData := reply.RelayReply.Data
 
+	if nodeErr := grpcNodeErrorReply(reply, chainMessage); nodeErr != nil {
+		return "", responseData, utils.FormatDebugErr(tagName+" the node answered with an error", nodeErr, []utils.Attribute{
+			{Key: "chainId", Value: chainId},
+			{Key: "endpoint", Value: metrics.NodeLogName(cf.providerName(), proxyUrl.Url)},
+			{Key: "Method", Value: parsing.ApiName},
+		}...)
+	}
+
 	parserInput, err := FormatResponseForParsing(reply.RelayReply, chainMessage)
 	if err != nil {
-		return "", responseData, utils.LavaFormatDebug(tagName+" Failed formatResponseForParsing", []utils.Attribute{
+		return "", responseData, utils.FormatDebug(tagName+" Failed formatResponseForParsing", []utils.Attribute{
 			{Key: "error", Value: err},
 			{Key: "chainId", Value: chainId},
-			{Key: "nodeUrl", Value: proxyUrl.Url},
+			{Key: "endpoint", Value: metrics.NodeLogName(cf.providerName(), proxyUrl.Url)},
 			{Key: "Method", Value: parsing.ApiName},
 			{Key: "Response", Value: parser.CapStringLen(string(responseData))},
 		}...)
 	}
 
 	if rateLimited := RateLimitedReplyError(cf.endpoint.ChainID, chainMessage, responseData, reply.StatusCode, parserInput); rateLimited != nil {
-		return "", responseData, utils.LavaFormatDebugErr(tagName+" upstream refused the request for rate", rateLimited, []utils.Attribute{
+		return "", responseData, utils.FormatDebugErr(tagName+" upstream refused the request for rate", rateLimited, []utils.Attribute{
 			{Key: "chainId", Value: chainId},
-			{Key: "nodeUrl", Value: proxyUrl.Url},
+			{Key: "endpoint", Value: metrics.NodeLogName(cf.providerName(), proxyUrl.Url)},
 			{Key: "Method", Value: parsing.ApiName},
 		}...)
 	}
 	res, err := parser.ParseBlockHashFromReplyAndDecode(parserInput, parsing.ResultParsing, parsing.Parsers)
 	if err != nil {
-		return "", responseData, utils.LavaFormatDebug(tagName+" Failed ParseMessageResponse", []utils.Attribute{
+		return "", responseData, utils.FormatDebug(tagName+" Failed ParseMessageResponse", []utils.Attribute{
 			{Key: "error", Value: err},
 			{Key: "chainId", Value: chainId},
-			{Key: "nodeUrl", Value: proxyUrl.Url},
+			{Key: "endpoint", Value: metrics.NodeLogName(cf.providerName(), proxyUrl.Url)},
 			{Key: "Method", Value: parsing.ApiName},
 			{Key: "Response", Value: parser.CapStringLen(string(responseData))},
 		}...)
@@ -1526,7 +2615,7 @@ func (cf *ChainFetcher) fetchSingleBlockHashByNum(ctx context.Context, blockNum 
 type ChainFetcherOptions struct {
 	ChainRouter ChainRouter
 	ChainParser ChainParser
-	Endpoint    *lavasession.RPCProviderEndpoint
+	Endpoint    *routersession.RPCProviderEndpoint
 	Cache       performance.CacheBackend
 	// NodeUrlRouter, when set, is what verification sends each node url's checks
 	// through: a router over that url alone, so no check lands on another url.
@@ -1553,8 +2642,9 @@ func NewChainFetcher(ctx context.Context, options *ChainFetcherOptions) *ChainFe
 // healthy but busy. A non-retryable limit (NODE_LIMIT_EXCEEDED, a request shape the node refuses)
 // is not a reason to hold the endpoint off (MAG-4165).
 //
-// Two body forms. A JSON-RPC error envelope is read through input. An interface that answers its
-// errors inside a 2xx in its own shape is read by its request message (replyStatusClassifier):
+// Two body forms. A JSON-RPC error envelope is read through input (RateLimitedErrorBody, which also
+// takes the rate-limit wording no row named, MAG-5487). An interface that answers its errors inside
+// a 2xx in its own shape is read by its request message (replyStatusClassifier):
 // Sui's GraphQL server answers a rate or query-cost limit as an error coded RESOURCE_EXHAUSTED in
 // a 200, which carries no JSON-RPC envelope, so the head poll failed as "failed to parse
 // response", recorded no hold-off and counted a poll failure every cycle (MAG-4378).
@@ -1581,13 +2671,18 @@ func RateLimitedReplyError(chainID string, chainMessage ChainMessageForSend, dat
 // can say which HTTP status the error registry should classify a reply under
 // (rpcInterfaceMessages.GraphQLMessage, which maps RESOURCE_EXHAUSTED to a 429).
 type replyStatusClassifier interface {
-	ClassificationStatus(data []byte, httpStatusCode int) int
+	// ReplyVerdict reads the reply once: whether it is an error, its message, the status it stands
+	// for, and the registry entry the interface's own rows file it under, or nil when the shared
+	// rows decide (GraphQL: a write, MAG-5121). Each reading decodes the whole reply.
+	ReplyVerdict(data []byte, httpStatusCode int) (hasError bool, errorMessage string, classificationStatus int, classified *common.RouterError)
 }
 
 // rateLimitedClassifiedReply is RateLimitedReplyError's reading of an error the request message
 // classifies itself. It classifies the reply the way the relay sender classifies the same reply
 // (sendGraphQLRelay): the message's own error verdict and status, on the transport the collection
-// maps to, so a poll and a relay can never disagree about whether an answer is a rate limit.
+// maps to, so on GraphQL a poll and a relay never disagree about whether an answer is a rate limit.
+// A JSON-RPC head read also takes rate-limit wording no row named (RateLimitedErrorBody, MAG-5487),
+// which a relay will not once the generic wording rows go (MAG-5248).
 func rateLimitedClassifiedReply(chainID string, chainMessage ChainMessageForSend, data []byte, httpStatusCode int) error {
 	if chainMessage == nil {
 		return nil
@@ -1596,7 +2691,9 @@ func rateLimitedClassifiedReply(chainID string, chainMessage ChainMessageForSend
 	if !ok {
 		return nil
 	}
-	hasError, message := chainMessage.CheckResponseError(data, httpStatusCode)
+	// One reading: the message's ReplyVerdict is the CheckResponseError the chain message forwards
+	// to, so the verdict, its status and its own registry entry come from one decode of the reply.
+	hasError, message, status, classified := classifier.ReplyVerdict(data, httpStatusCode)
 	if !hasError {
 		return nil
 	}
@@ -1604,36 +2701,100 @@ func rateLimitedClassifiedReply(chainID string, chainMessage ChainMessageForSend
 	if collection := chainMessage.GetApiCollection(); collection != nil {
 		transport = common.ApiInterfaceToTransport(collection.CollectionData.ApiInterface)
 	}
-	status := classifier.ClassificationStatus(data, httpStatusCode)
-	classified := common.ClassifyError(nil, common.GetChainFamilyOrDefault(chainID), transport, status, message)
+	if classified == nil {
+		classified = common.ClassifyErrorIn(nil, common.ChainScopeOf(chainID), transport, status, message)
+	}
 	if classified == nil || !classified.Retryable || !classified.SubCategory.IsRateLimit() {
 		return nil
 	}
 	return common.RateLimited(fmt.Errorf("reply error classified as %d: %s", status, message), 0)
 }
 
+// NotAnAnswerReplyError reads a head poll's reply the way a client request's reply is read, for
+// an interface that answers its errors inside a 2xx in its own shape (replyStatusClassifier:
+// GraphQL). It returns an error for any reply the request message does not read as an answer, and
+// nil for an answer and for every interface whose errors the transport already reports.
+//
+// Without it a head poll parses the head out of whatever the reply carries: a GraphQL 200 with an
+// errors list beside a readable head was a healthy poll, and healthy polls are what bring a
+// removed provider back (MAG-5124). The verdict is the message's own (MAG-5121), so a poll and a
+// relay can never disagree about whether an answer is one.
+//
+// Both head fetchers call it after RateLimitedReplyError, which keeps a rate limit typed as the
+// hold-off's 429 (MAG-4378). The node's message is redacted, as grpcNodeErrorReply's is: the
+// error takes the same way out.
+func NotAnAnswerReplyError(chainMessage ChainMessageForSend, data []byte, httpStatusCode int) error {
+	if chainMessage == nil {
+		return nil
+	}
+	if _, ok := chainMessage.GetRPCMessage().(replyStatusClassifier); !ok {
+		return nil
+	}
+	hasError, message := chainMessage.CheckResponseError(data, httpStatusCode)
+	if !hasError {
+		return nil
+	}
+	return fmt.Errorf("reply is not an answer: %s", utils.RedactSecrets(message))
+}
+
 // RateLimitedErrorBody is RateLimitedReplyError for a caller holding the JSON-RPC error's code
 // and message rather than a parsed reply: endpointstate.EndpointPoller.CustomMessage, behind the
 // SVM tracker's latest-slot poll, which reads the raw reply and never builds an RPCInput.
+//
+// A head or block-hash read also takes rate-limit wording that no row decided otherwise
+// (common.RateLimitWording), so it keeps reading it once the generic wording rows go, which waits
+// for MAG-5248 items 2 and 3 (MAG-5487): a hold-off it records by mistake costs a poll, while a rate
+// refusal it misses refuses the url at verification and has the tracker fail every poll (MAG-4165).
 func RateLimitedErrorBody(chainID string, code int, message string) error {
-	classified := common.ClassifyError(nil, common.GetChainFamilyOrDefault(chainID), common.TransportJsonRPC, code, message)
+	classified := common.ClassifyErrorIn(nil, common.ChainScopeOf(chainID), common.TransportJsonRPC, code, message)
 	if classified == nil || !classified.Retryable || !classified.SubCategory.IsRateLimit() {
-		return nil
+		if !headReadWordingDecides(classified) || !common.RateLimitWording(message) {
+			return nil
+		}
 	}
 	return common.RateLimited(fmt.Errorf("json-rpc error %d: %s", code, message), 0)
+}
+
+// headReadWordingDecides reports whether a head read's error is one no specific row decided: no
+// verdict, an unknown one, or JSON-RPC's -32000 catch-all. A revert, a chain's own row or any other
+// named verdict keeps its reading whatever its words say.
+func headReadWordingDecides(classified *common.RouterError) bool {
+	return classified == nil || classified == common.RouterErrorUnknown || classified == common.RouterErrorNodeServerError
+}
+
+// grpcNodeErrorReply returns the error a gRPC node answered with, or nil when reply is the method's
+// own reply. GrpcChainProxy.SendNodeMsg hands a node's error back as a reply, not as an error
+// (parseGrpcNodeErrorToReply): its body is a GrpcNodeErrorResponse in JSON and its StatusCode is
+// the node's gRPC code, where a served reply is the method's protobuf message with StatusCode 200.
+// Decoding that JSON as the method's reply can only fail, and it failed as "proto: bad wiretype",
+// which hid what the node said: a node that refuses a verification's method read as a router
+// that cannot parse the chain's replies (MAG-5002).
+//
+// The node's message is redacted here, as a logged one is: the head and block-hash reads return
+// this error, and `smartrouter health` prints what they return.
+func grpcNodeErrorReply(reply *RelayReplyWrapper, chainMessage ChainMessageForSend) error {
+	if _, isGrpc := chainMessage.GetRPCMessage().(*rpcInterfaceMessages.GrpcMessage); !isGrpc || reply.StatusCode == http.StatusOK {
+		return nil
+	}
+	nodeError := GrpcNodeErrorResponse{ErrorCode: uint32(reply.StatusCode)}
+	if reply.RelayReply != nil {
+		// A body that does not decode still leaves the status code, which is the node's.
+		_ = json.Unmarshal(reply.RelayReply.Data, &nodeError)
+	}
+	return fmt.Errorf("gRPC status %s: %s", codes.Code(nodeError.ErrorCode), utils.RedactSecrets(nodeError.ErrorMessage))
 }
 
 func FormatResponseForParsing(reply *pairingtypes.RelayReply, chainMessage ChainMessageForSend) (parsable parser.RPCInput, err error) {
 	var parserInput parser.RPCInput
 	respData := reply.Data
 	if len(respData) == 0 {
-		return nil, utils.LavaFormatDebug("result (reply.Data) is empty, can't be formatted for parsing", utils.Attribute{Key: "error", Value: err})
+		return nil, utils.FormatDebug("result (reply.Data) is empty, can't be formatted for parsing")
 	}
 	rpcMessage := chainMessage.GetRPCMessage()
 	if customParsingMessage, ok := rpcMessage.(chainproxy.CustomParsingMessage); ok {
 		parserInput, err = customParsingMessage.NewParsableRPCInput(respData)
 		if err != nil {
-			return nil, utils.LavaFormatError("failed creating NewParsableRPCInput from CustomParsingMessage", err, utils.Attribute{Key: "data", Value: string(respData)})
+			return nil, utils.FormatError("failed creating NewParsableRPCInput from CustomParsingMessage", err, utils.Attribute{Key: "data", Value: string(respData)})
 		}
 	} else {
 		parserInput = chainproxy.DefaultParsableRPCInput(respData)
@@ -1695,7 +2856,7 @@ func metadataForCacheKey(metadata []pairingtypes.Metadata) []pairingtypes.Metada
 }
 
 // hashCacheRequest derives the cache key for a relay. explicitExtensionDirective carries the
-// normalized value of the client's lava-extension directive header (empty when absent). When
+// normalized value of the client's router-extension directive header (empty when absent). When
 // present it is folded into the hash so an explicitly requested extension (e.g. "archive") lands
 // in its own cache lane and cannot collide with a request that was only auto-promoted to the same
 // resolved Extensions. Passing "" reproduces the historical hash, keeping existing entries valid.
@@ -1734,13 +2895,13 @@ func hashCacheRequest(relayData *pairingtypes.RelayPrivateData, chainId, explici
 	}
 	cashHashBytes, err := json.Marshal(cashHash)
 	if err != nil {
-		return nil, outputFormatter, utils.LavaFormatError("Failed marshalling cash hash in HashCacheRequest", err)
+		return nil, outputFormatter, utils.FormatError("Failed marshalling cash hash in HashCacheRequest", err)
 	}
 
-	// Fold an explicit lava-extension directive into the key so explicitly-requested extensions
+	// Fold an explicit router-extension directive into the key so explicitly-requested extensions
 	// get a dedicated cache lane, separate from requests auto-promoted to the same Extensions.
 	if explicitExtensionDirective != "" {
-		cashHashBytes = append(cashHashBytes, []byte("\x00lava-extension="+explicitExtensionDirective)...)
+		cashHashBytes = append(cashHashBytes, []byte("\x00router-extension="+explicitExtensionDirective)...)
 	}
 
 	// return the value

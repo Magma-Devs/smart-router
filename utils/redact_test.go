@@ -24,6 +24,16 @@ func TestRedactURL(t *testing.T) {
 		{"userinfo only", "https://user:s3cr3t@node.example.com", "https://node.example.com"},
 		{"key in fragment", "https://node.example.com#AbC123SecretKey", "https://node.example.com/[redacted]"},
 		{"scheme-less with key", "node.example.com/v2/AbC123SecretKey", "node.example.com/[redacted]"},
+		// A "://" past the start starts no scheme.
+		{"scheme-less with a url in its query", "node.example.com/v2/AbC123SecretKey?cb=https://x.example.com", "node.example.com/[redacted]"},
+		{"scheme-less with a scheme in its path", "node.example.com/a://b/AbC123SecretKey", "node.example.com/[redacted]"},
+		{"scheme-less with a key, then a scheme in its query", "node.example.com:443?apikey=AbC123SecretKey&q=a://b", "node.example.com:443/[redacted]"},
+		{"a scheme with +, - and .", "web+a-b.c://node.example.com/AbC123SecretKey", "web+a-b.c://node.example.com/[redacted]"},
+		// Bytes that end a url in text may come before its scheme.
+		{"a quote before the scheme", `"https://node.example.com/v2/AbC123SecretKey`, `"https://node.example.com/[redacted]`},
+		{"a space before the scheme", " https://node.example.com/v2/AbC123SecretKey", " https://node.example.com/[redacted]"},
+		{"a word before the scheme", "xhttps://node.example.com/v2/AbC123SecretKey", "xhttps://node.example.com/[redacted]"},
+		{"a host before the scheme", "node.example.com/v2/AbC123SecretKey https://x.example.com", "node.example.com/[redacted]"},
 
 		// Nothing secret to remove — these must survive intact so logs stay useful.
 		{"host only", "https://node.example.com", "https://node.example.com"},
@@ -40,6 +50,16 @@ func TestRedactURL(t *testing.T) {
 	}
 }
 
+// A scheme is a letter, then letters, digits, "+", "-" and ".", as the url patterns read one.
+func TestIsScheme(t *testing.T) {
+	for _, s := range []string{"https", "wss", "grpc+tls", "web+a-b.c", "a", "Z9"} {
+		assert.True(t, isScheme(s), s)
+	}
+	for _, s := range []string{"", "1x", "+a", "-a", ".a", "a/b", "a:b", "a?b", "a b", "host.example.com/v2/p?cb=https"} {
+		assert.False(t, isScheme(s), s)
+	}
+}
+
 func TestRedactSecrets_LeavesNonURLTextAlone(t *testing.T) {
 	// Anchoring on "://" is what keeps prose, listen addresses and dial errors
 	// readable. A regression here makes every log line worse.
@@ -49,8 +69,8 @@ func TestRedactSecrets_LeavesNonURLTextAlone(t *testing.T) {
 		"prometheus endpoint listening 0.0.0.0:7779",
 		"provider eth-primary-1 blocked",
 		"eth-primary-1",
-		"lava@harvestGenProvider",
-		"lava@1abcdefghijklmnop",
+		"provider@harvestGenProvider",
+		"cosmos1abcdefghijklmnop",
 		"ep:8545",
 		"",
 	} {
@@ -135,6 +155,7 @@ func TestRedactSecrets_Idempotent(t *testing.T) {
 		"https://node.example.com/v2/AbC123SecretKey",
 		"https://node.example.com:9090/rpc?apikey=AbC123SecretKey",
 		`Post "https://node.example.com/v2/AbC123SecretKey": connection reset`,
+		`https://node.example.com/abci_query?path="/store/acc/key"&apikey=AbC123SecretKey`,
 	} {
 		once := RedactSecrets(in)
 		assert.Equal(t, once, RedactSecrets(once), "second pass changed %q", once)
@@ -151,10 +172,10 @@ func TestRedactIfURL(t *testing.T) {
 		in   string
 		want string
 	}{
-		// Not urls — must survive byte-for-byte. A lava address carries an "@",
+		// Not urls — must survive byte-for-byte. A provider address carries an "@",
 		// which RedactURL would otherwise read as userinfo and strip.
-		{"lava provider address", "lava@harvestGenProvider", "lava@harvestGenProvider"},
-		{"lava bech32 address", "lava@1abcdefghijklmnop", "lava@1abcdefghijklmnop"},
+		{"provider address", "provider@harvestGenProvider", "provider@harvestGenProvider"},
+		{"cosmos bech32 address", "cosmos1abcdefghijklmnop", "cosmos1abcdefghijklmnop"},
 		{"provider name", "eth-primary-1", "eth-primary-1"},
 		{"host and port", "ep:8545", "ep:8545"},
 		{"empty", "", ""},

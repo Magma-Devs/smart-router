@@ -14,9 +14,8 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/grpcproxy"
 	"github.com/magma-Devs/smart-router/protocol/common"
-	"github.com/magma-Devs/smart-router/protocol/lavasession"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
-	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
 	"github.com/magma-Devs/smart-router/utils/rand"
@@ -36,34 +35,82 @@ func longBodyWithRunesAtTheCuts() (body, logged string) {
 	return a + "€" + strings.Repeat("b", 100) + "€" + c, a + "...truncated..." + c
 }
 
+// longProtobufBodyWithRunesAtTheCuts is longBodyWithRunesAtTheCuts for the gRPC listener, which
+// refuses a body that is not a protobuf message. Every byte is still printable: the body is a run of
+// length-delimited fields, each a tag 'z' (field 15), a one-byte length and its value, and the runes
+// at the cuts sit inside one field's value.
+func longProtobufBodyWithRunesAtTheCuts() (body, logged string) {
+	head, tail := relayMsgLogMaxChars-relayMsgLogMaxChars/3, relayMsgLogMaxChars/3
+	// fields fills size bytes with fields of 34 to 128 bytes, so each length is printable.
+	fields := func(size int, filler string) string {
+		var out strings.Builder
+		for size > 0 {
+			field := min(size, 128)
+			if rest := size - field; rest > 0 && rest < 34 {
+				field = size - 34
+			}
+			out.WriteString("z" + string(rune(field-2)) + strings.Repeat(filler, field-2))
+			size -= field
+		}
+		return out.String()
+	}
+	runes := "€" + strings.Repeat("b", 100) + "€"
+	// The field holding the runes starts two bytes before the head's cut, so its first rune spans it.
+	suffix := fields(tail-2, "c")
+	body = fields(head-3, "a") + "z" + string(rune(len(runes))) + runes + suffix
+	return body, body[:head-1] + "...truncated..." + suffix
+}
+
 func TestRelayBodyForLog(t *testing.T) {
 	body, logged := longBodyWithRunesAtTheCuts()
 	require.Equal(t, logged, relayBodyForLog(body, false))
 	require.True(t, utf8.ValidString(relayBodyForLog(body, false)))
 	require.Equal(t, body, relayBodyForLog(body, true), "--debug-relays logs the whole body")
 	require.Equal(t, `{"id":1}`, relayBodyForLog(`{"id":1}`, false), "a short body is logged whole")
+
+	body, logged = longProtobufBodyWithRunesAtTheCuts()
+	require.NoError(t, validProtobufWireFormat([]byte(body)))
+	require.Equal(t, logged, relayBodyForLog(body, false))
 }
 
-// failingRelay fails every request, so a listener writes its request line and then its failure
+// A body the cut shortens is redacted before it is cut. relayBodyForLog is the body redacted, then
+// cut, with a secret at every offset of a 400-byte body: a registered value, and a key in a url that
+// is not registered. No fragment of the secret survives in what the request line carries, which the
+// log layer redacts again: cut first, the log layer's pass missed a value the cut had split, and a
+// url's tail the cut had parted from its scheme.
+func TestRelayBodyForLog_RedactsBeforeItCuts(t *testing.T) {
+	const registered = "BodyValueK7mQ2xR9vT4wY8zB3nH6jL5"
+	utils.RegisterSecrets(registered)
+	filler := strings.Repeat(`{"id":1,"method":"abci_query","params":{}},`, 9)
+	for _, tc := range []struct{ name, token, secret string }{
+		{"a registered value", registered, registered},
+		{"a key in a url", `"https://node.example.com/v2/Zp7wNa4Ks8Dj1Fh6"`, "Zp7wNa4Ks8Dj1Fh6"},
+	} {
+		for i := 0; i <= len(filler); i++ {
+			body := filler[:i] + tc.token + filler[i:]
+			got := relayBodyForLog(body, false)
+			require.Equal(t, utils.FormatLongString(utils.RedactSecrets(body), relayMsgLogMaxChars), got, "%s, offset %d", tc.name, i)
+			logged := utils.RedactSecrets(got)
+			for j := 0; j+8 <= len(tc.secret); j++ {
+				require.NotContains(t, logged, tc.secret[j:j+8], "%s, offset %d: a fragment of the secret survived", tc.name, i)
+			}
+		}
+	}
+}
+
+// newFailingRelay fails every request, so a listener writes its request line and then its failure
 // lines: the UniqueGuidResponseForError line and the in/out line at error level.
-type failingRelay struct{}
-
-func (failingRelay) SendRelay(ctx context.Context, url, req, connectionType, dappID, consumerIp string, analytics *metrics.RelayMetrics, metadataValues []pairingtypes.Metadata) (*common.RelayResult, error) {
-	return nil, errors.New("no upstream answered")
+func newFailingRelay() *recordingRelaySender {
+	return &recordingRelaySender{
+		send:  answeringWith(nil, errors.New("no upstream answered")),
+		parse: func(relayCall) (ProtocolMessage, error) { return nil, errors.New("the frame does not parse") },
+	}
 }
 
-func (failingRelay) ParseRelay(ctx context.Context, url, req, connectionType, dappID, consumerIp string, metadata []pairingtypes.Metadata) (ProtocolMessage, error) {
-	return nil, errors.New("the frame does not parse")
-}
-
-func (failingRelay) SendParsedRelay(ctx context.Context, analytics *metrics.RelayMetrics, protocolMessage ProtocolMessage) (*common.RelayResult, error) {
-	return nil, errors.New("not used")
-}
-
-// streamingRelaySender is stubRelaySender with a gRPC subscription manager behind it, so a served
+// streamingRelaySender is a relay sender with a gRPC subscription manager behind it, so a served
 // gRPC listener takes its stream path.
 type streamingRelaySender struct {
-	*stubRelaySender
+	*recordingRelaySender
 	manager *stubGRPCSubscriptionManager
 }
 
@@ -71,14 +118,14 @@ func (s streamingRelaySender) GetGRPCSubscriptionManager() GRPCSubscriptionManag
 	return s.manager
 }
 
-// wsSendFailingStub parses every websocket frame as a plain relay and fails to send it.
-type wsSendFailingStub struct{ wsRelayStub }
-
-func (wsSendFailingStub) SendParsedRelay(ctx context.Context, analytics *metrics.RelayMetrics, protocolMessage ProtocolMessage) (*common.RelayResult, error) {
-	return nil, errors.New("no upstream answered")
+// newWSSendFailingRelay parses every websocket frame as a plain relay and fails to send it.
+func newWSSendFailingRelay() *recordingRelaySender {
+	relay := newWSRelay()
+	relay.sendParsed = answeringWith(nil, errors.New("no upstream answered"))
+	return relay
 }
 
-type newTestListener func(context.Context, *lavasession.RPCEndpoint, RelaySender, *metrics.RPCConsumerLogs) ChainListener
+type newTestListener func(context.Context, *routersession.RPCEndpoint, RelaySender, *metrics.RPCConsumerLogs) ChainListener
 
 // serveWithFlags starts a listener on an ephemeral port in front of relay, under cmdFlags, and
 // returns its address. The listener stops with the test.
@@ -93,9 +140,9 @@ func serveWithFlags(t *testing.T, newListener newTestListener, apiInterface stri
 	t.Cleanup(cancel)
 	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
 	require.NoError(t, err)
-	listener := newListener(ctx, &lavasession.RPCEndpoint{
+	listener := newListener(ctx, &routersession.RPCEndpoint{
 		NetworkAddress:  "127.0.0.1:0",
-		ChainID:         "LAV1",
+		ChainID:         "COSMOSHUB",
 		ApiInterface:    apiInterface,
 		HealthCheckPath: common.DEFAULT_HEALTH_PATH,
 	}, relay, logger)
@@ -142,7 +189,7 @@ func requireLinesOfGUID(t *testing.T, guid string) map[string]map[string]any {
 }
 
 // A request body holds what the client sent, a signed transaction included, and a listener logs it
-// on its request line at info and on its failure line at error. Both carry the body's head and
+// on its request line at debug and on its failure line at error. Both carry the body's head and
 // tail, cut on rune boundaries, unless --debug-relays asks for whole bodies. Every line of a failed
 // request carries its GUID under GUID, so a search for the request finds the failure too.
 func TestListeners_LogTheBodyCutUnlessDebugRelays(t *testing.T) {
@@ -150,16 +197,16 @@ func TestListeners_LogTheBodyCutUnlessDebugRelays(t *testing.T) {
 	t.Cleanup(utils.DisableDebugLogBuffer)
 
 	body, cut := longBodyWithRunesAtTheCuts()
-	newJsonRPC := func(ctx context.Context, endpoint *lavasession.RPCEndpoint, relay RelaySender, logger *metrics.RPCConsumerLogs) ChainListener {
+	newJsonRPC := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCConsumerLogs) ChainListener {
 		return NewJrpcChainListener(ctx, endpoint, relay, alwaysHealthyReporter{}, logger, nil, nil)
 	}
-	newRest := func(ctx context.Context, endpoint *lavasession.RPCEndpoint, relay RelaySender, logger *metrics.RPCConsumerLogs) ChainListener {
+	newRest := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCConsumerLogs) ChainListener {
 		return NewRestChainListener(ctx, endpoint, relay, alwaysHealthyReporter{}, logger)
 	}
-	newTendermint := func(ctx context.Context, endpoint *lavasession.RPCEndpoint, relay RelaySender, logger *metrics.RPCConsumerLogs) ChainListener {
+	newTendermint := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCConsumerLogs) ChainListener {
 		return NewTendermintRpcChainListener(ctx, endpoint, relay, alwaysHealthyReporter{}, logger, nil, nil)
 	}
-	newGraphQL := func(ctx context.Context, endpoint *lavasession.RPCEndpoint, relay RelaySender, logger *metrics.RPCConsumerLogs) ChainListener {
+	newGraphQL := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCConsumerLogs) ChainListener {
 		return NewGraphQLChainListener(ctx, endpoint, relay, alwaysHealthyReporter{}, logger)
 	}
 
@@ -189,7 +236,7 @@ func TestListeners_LogTheBodyCutUnlessDebugRelays(t *testing.T) {
 		} {
 			t.Run(name(tc.name), func(t *testing.T) {
 				utils.ClearDebugLogBuffer()
-				addr := serveWithFlags(t, tc.newListener, tc.apiInterface, failingRelay{}, flags)
+				addr := serveWithFlags(t, tc.newListener, tc.apiInterface, newFailingRelay(), flags)
 				requestID := "req-" + strings.ReplaceAll(name(tc.name), " ", "-")
 				req, err := http.NewRequest(tc.method, "http://"+addr+tc.path, strings.NewReader(body))
 				require.NoError(t, err)
@@ -209,7 +256,7 @@ func TestListeners_LogTheBodyCutUnlessDebugRelays(t *testing.T) {
 					}
 				}
 				require.NotNil(t, requestLine, "no %q line for the request", tc.requestLine)
-				require.Equal(t, "info", requestLine["level"])
+				require.Equal(t, "debug", requestLine["level"])
 				require.Equal(t, want, requestLine[tc.bodyKey], "the request line's body")
 
 				guid, _ := requestLine["GUID"].(string)
@@ -226,13 +273,13 @@ func TestListeners_LogTheBodyCutUnlessDebugRelays(t *testing.T) {
 			relay         RelaySender
 			subscriptions WSSubscriptionManager
 		}{
-			{"websocket frame that does not parse", failingRelay{}, nil},
-			{"websocket relay that fails", wsSendFailingStub{}, nil},
-			{"websocket subscribe that fails", wsSubscribeStub{}, failingSubscriptions{}},
+			{"websocket frame that does not parse", newFailingRelay(), nil},
+			{"websocket relay that fails", newWSSendFailingRelay(), nil},
+			{"websocket subscribe that fails", newWSSubscribeRelay(), failingSubscriptions{}},
 		} {
 			t.Run(name(ws.name), func(t *testing.T) {
 				utils.ClearDebugLogBuffer()
-				newListener := func(ctx context.Context, endpoint *lavasession.RPCEndpoint, relay RelaySender, logger *metrics.RPCConsumerLogs) ChainListener {
+				newListener := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCConsumerLogs) ChainListener {
 					return NewJrpcChainListener(ctx, endpoint, relay, alwaysHealthyReporter{}, logger, nil, ws.subscriptions)
 				}
 				addr := serveWithFlags(t, newListener, spectypes.APIInterfaceJsonRPC, ws.relay, flags)
@@ -263,8 +310,8 @@ func TestListeners_LogTheBodyCutUnlessDebugRelays(t *testing.T) {
 
 		t.Run(name("grpc unary"), func(t *testing.T) {
 			utils.ClearDebugLogBuffer()
-			sender := &stubRelaySender{parser: grpcParserWithSubscription()}
-			newGrpc := func(ctx context.Context, endpoint *lavasession.RPCEndpoint, relay RelaySender, logger *metrics.RPCConsumerLogs) ChainListener {
+			sender := newGrpcRelay()
+			newGrpc := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCConsumerLogs) ChainListener {
 				return NewGrpcChainListener(ctx, endpoint, relay, alwaysHealthyReporter{}, logger, sender.parser)
 			}
 			addr := serveWithFlags(t, newGrpc, spectypes.APIInterfaceGrpc, sender, flags)
@@ -295,11 +342,16 @@ func TestListeners_LogTheBodyCutUnlessDebugRelays(t *testing.T) {
 		})
 
 		t.Run(name("grpc stream subscribe"), func(t *testing.T) {
+			// The subscribe is parsed, so its body has to be a protobuf message.
+			body, want := longProtobufBodyWithRunesAtTheCuts()
+			if debugRelays {
+				want = body
+			}
 			utils.ClearDebugLogBuffer()
 			manager := newStubGRPCSubscriptionManager()
 			manager.startErr = errors.New("no upstream answered")
-			sender := streamingRelaySender{stubRelaySender: &stubRelaySender{parser: grpcParserWithSubscription()}, manager: manager}
-			newGrpc := func(ctx context.Context, endpoint *lavasession.RPCEndpoint, relay RelaySender, logger *metrics.RPCConsumerLogs) ChainListener {
+			sender := streamingRelaySender{recordingRelaySender: newGrpcRelay(), manager: manager}
+			newGrpc := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCConsumerLogs) ChainListener {
 				return NewGrpcChainListener(ctx, endpoint, relay, alwaysHealthyReporter{}, logger, sender.parser)
 			}
 			addr := serveWithFlags(t, newGrpc, spectypes.APIInterfaceGrpc, sender, flags)

@@ -40,21 +40,22 @@ response, not proof that the client's network received every byte.
   detached hedge loser is only attempt evidence, never the customer's verdict.
 - An unknown write is `failure` for reporting, with `write_outcome="unknown"`:
   this means no confirmed success, **not** proof the transaction was unexecuted.
-  Existing broadcast/retry/read-your-writes rules and client wording are retained.
+  The snapshot sets `retryable=false` for this case. Existing broadcast, retry,
+  read-your-writes rules and client wording are retained.
 
 `recovery` is an exclusive value on each terminal record:
 
 | Value | Evidence |
 | --- | --- |
 | `none` | No recovery, or final outcome was not successful |
-| `retry` | An observed failed provider and a different successful final provider |
+| `retry` | An observed failed provider and a different successful provider in a subsequent dispatch batch |
 | `reroute` | An actual selection bypassed an unavailable intended provider or an applicable blocked primary pool, and the selected alternative served successfully |
 | `both` | Both kinds of evidence on the same successful customer request |
 
 Recovered requests = successful `retry` + `reroute` + `both` records. `both`
 counts once. Normal load balancing, capability filtering, unrelated blocked
-providers, healthy parallel attempts, pending attempts and cancelled losers are
-not recovery evidence. Cache serving is reported separately from provider
+providers, pending attempts and cancelled losers are excluded. A failed attempt
+dispatched alongside or after the winner has `parallel=true` and is excluded as well. Cache serving is reported separately from provider
 recovery. Do not reconstruct recovery by multiplying provider downtime by total
 traffic or by treating attempts-minus-one as failed attempts.
 
@@ -149,7 +150,7 @@ The router enriches the existing `relay_end` event
 ([RELAY-END-EVENT.md](RELAY-END-EVENT.md)) with the final `customer_request`
 object after the listener resolves the protocol verdict. It writes no second
 per-relay line. Admission and reflection operations that never enter the relay
-server write `event="customer_request"` with the same nested object instead.
+server write `event="customer_request"` (schema 1) with the same nested object instead.
 Both forms are structured INFO events at every configured log level, independent
 of the optional usage/OTel sink. Internal relays have no customer object.
 
@@ -158,8 +159,8 @@ unknown-write and API-level verdicts, for parse and admission failures as well. 
 carries `schema_version`, `terminal`, `request_kind`, `GUID`, the propagated
 request id, `chain`, `api_interface`, `api_method`, start/completion/duration,
 `outcome`, `recovery`, `cache_hit` and cache tier, the serving provider, stop
-reason, the registry's error name/code/category/retryability, bounded redacted
-error text, the observed attempt outcomes and the causal reroute decisions. A
+reason, the registry's error name/code/category/retryability, the registry description
+without raw error text, the observed attempt outcomes and the causal reroute decisions. A
 pending attempt means no recorded result at completion, not a failed provider.
 Snapshot arrays are copied and closed at completion; later hedge/CV results
 cannot change them. Its `GUID` is the one `relay_end` and every narrative line of

@@ -49,6 +49,18 @@ func (r *RelayErrors) sanitizeError(err error) string {
 	return errMsg
 }
 
+// agreementKey is the text by which GetBestErrorMessageForUser counts providers that agree on an
+// error. An error that names its node (common.WithNodeAddressAs) is one node's failure: its key
+// holds the node's name, so two nodes whose IP addresses both read "[address]" in the text do not
+// count as agreeing, as two nodes named by their hosts do not.
+func (r *RelayErrors) agreementKey(err error) string {
+	key := r.sanitizeError(err)
+	if name := common.NodeNameIn(err); name != "" {
+		key += " {node:" + name + "}"
+	}
+	return key
+}
+
 // AddError adds a new error to the RelayErrors collection
 func (r *RelayErrors) AddError(err RelayError) {
 	r.RelayErrors = append(r.RelayErrors, err)
@@ -77,10 +89,10 @@ func (r *RelayErrors) GetBestErrorMessageForUser() RelayError {
 	bestIsExternal := false
 	errorMap := make(map[string][]int)
 	for idx, relayError := range r.RelayErrors {
-		errorMessage := r.sanitizeError(relayError.Err)
+		errorMessage := r.agreementKey(relayError.Err)
 		errorMap[errorMessage] = append(errorMap[errorMessage], idx)
 		currentResult := relayError.ProviderInfo.ProviderReputationSummary * float64(relayError.ProviderInfo.ProviderStake)
-		isExternal := relayError.LavaError != nil && relayError.LavaError.Category == common.CategoryExternal
+		isExternal := relayError.RouterError != nil && relayError.RouterError.Category == common.CategoryExternal
 
 		// Scored candidate: apply external-beats-internal preference, then
 		// score tiebreak. This result is only consulted if step 1 (majority
@@ -107,11 +119,11 @@ func (r *RelayErrors) GetBestErrorMessageForUser() RelayError {
 
 	// Step 2+3: external preference with score tiebreak (populated above).
 	if bestIndex != -1 {
-		utils.LavaFormatDebug("Failed all relays", utils.LogAttr("error_map", errorMap))
+		utils.FormatDebug("Failed all relays", utils.LogAttr("error_map", errorMap))
 		return r.RelayErrors[bestIndex]
 	}
 	// if we didn't manage to find any index return all.
-	utils.LavaFormatError("Failed finding the best error index in GetErrorMessageForUser", nil, utils.LogAttr("relayErrors", r.RelayErrors))
+	utils.FormatError("Failed finding the best error index in GetErrorMessageForUser", nil, utils.LogAttr("relayErrors", r.RelayErrors))
 	if r.OnFailureMergeAll {
 		return RelayError{Err: r.mergeAllErrors()}
 	}
@@ -153,6 +165,12 @@ func (r *RelayErrors) mergeAllErrors() error {
 type RelayResponse struct {
 	RelayResult common.RelayResult
 	Err         error
+
+	// answerRing and answerSeq name this answer's entry on the debug answer record (relay_answers.go),
+	// set by SetResponse before the answer is queued, so handleResponse can add its verdict. nil
+	// when nothing recorded it.
+	answerRing *relayAnswerRing
+	answerSeq  uint64
 }
 
 // TODO: there's no need to save error twice and provider info twice, this can just be a RelayResponse
@@ -160,10 +178,12 @@ type RelayError struct {
 	Err          error
 	ProviderInfo common.ProviderInfo
 	Response     *RelayResponse
-	LavaError    *common.LavaError // classified error code (nil if not yet classified)
+	RouterError  *common.RouterError // classified error code (nil if not yet classified)
 	// JSONRPCErrorCode is the code of a node's JSON-RPC error reply, the one the classifier reads;
 	// 0 for a reply that is not a JSON-RPC error with a code.
 	JSONRPCErrorCode int
+	// GRPCStatus is the status of a gRPC node error, 1 to 16; 0 for any other reply.
+	GRPCStatus int
 }
 
 func (re RelayError) String() string {

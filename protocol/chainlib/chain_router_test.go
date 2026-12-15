@@ -6,20 +6,22 @@ import (
 	"log"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	gojson "github.com/goccy/go-json"
 	"github.com/gofiber/fiber/v2"
 	"github.com/gofiber/fiber/v2/middleware/compress"
 	"github.com/gofiber/fiber/v2/middleware/favicon"
 	"github.com/gofiber/websocket/v2"
+	"github.com/magma-Devs/smart-router/internal/testutil"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcclient"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest/fixture"
 	"github.com/magma-Devs/smart-router/protocol/common"
-	"github.com/magma-Devs/smart-router/protocol/lavasession"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	epochstoragetypes "github.com/magma-Devs/smart-router/types/epoch"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
@@ -54,7 +56,7 @@ func testChainRouterWithWebSocketInSpec(t *testing.T, wsEnabled bool) {
 	addonsOptions := []string{"-addon-", "-addon2-"}
 	extensionsOptions := []string{"-test-", "-test2-", "-test3-"}
 
-	spec := CreateMockSpec()
+	spec := fixture.CreateMockSpec()
 	spec.ApiCollections = []*spectypes.ApiCollection{
 		{
 			Enabled: wsEnabled,
@@ -153,8 +155,8 @@ func testChainRouterWithWebSocketInSpec(t *testing.T, wsEnabled bool) {
 		},
 	}
 	chainParser.SetSpec(spec)
-	endpoint := &lavasession.RPCProviderEndpoint{
-		NetworkAddress: lavasession.NetworkAddressData{},
+	endpoint := &routersession.RPCProviderEndpoint{
+		NetworkAddress: routersession.NetworkAddressData{},
 		ChainID:        spec.Index,
 		ApiInterface:   apiInterface,
 		NodeUrls:       []common.NodeUrl{},
@@ -411,18 +413,19 @@ func testChainRouterWithWebSocketInSpec(t *testing.T, wsEnabled bool) {
 // `smartrouter health` flipped per endpoint while probing endpoints concurrently. Two
 // endpoints wanting opposite answers raced, and whichever wrote last decided for both —
 // so healthy legs reported red. The flag now lives on the parser and health builds one
-// parser per endpoint, so concurrent routers must each get the answer they asked for.
+// parser per endpoint, so concurrent routers must each keep the answer they asked for.
 //
-// The endpoint is deliberately http-only against a subscribe-capable spec: that is the
-// exact shape that trips enforcement, and the shape the existing ws tests never reach
-// because they always pair an http URL with a ws URL.
+// That branch is gone (MAG-3950): a provider with no ws url serves over http, and
+// verification publishes its missing url instead. So both routers accept the http-only
+// endpoint against a subscribe-capable spec, and what the test still pins is that
+// neither parser's flag leaks into the other or into the process default.
 func TestSkipWebsocketVerificationIsPerParser(t *testing.T) {
 	newSubscribeParser := func(skip bool) ChainParser {
 		t.Helper()
 		parser, err := NewChainParser(spectypes.APIInterfaceJsonRPC)
 		require.NoError(t, err)
 
-		spec := CreateMockSpec()
+		spec := fixture.CreateMockSpec()
 		spec.ApiCollections = []*spectypes.ApiCollection{{
 			Enabled:        true,
 			CollectionData: spectypes.CollectionData{ApiInterface: spectypes.APIInterfaceJsonRPC},
@@ -435,9 +438,9 @@ func TestSkipWebsocketVerificationIsPerParser(t *testing.T) {
 		return parser
 	}
 
-	httpOnlyEndpoint := func() *lavasession.RPCProviderEndpoint {
-		return &lavasession.RPCProviderEndpoint{
-			ChainID:      CreateMockSpec().Index,
+	httpOnlyEndpoint := func() *routersession.RPCProviderEndpoint {
+		return &routersession.RPCProviderEndpoint{
+			ChainID:      fixture.CreateMockSpec().Index,
 			ApiInterface: spectypes.APIInterfaceJsonRPC,
 			NodeUrls:     []common.NodeUrl{{Url: listenerAddressHttp}},
 		}
@@ -460,8 +463,8 @@ func TestSkipWebsocketVerificationIsPerParser(t *testing.T) {
 	}()
 	wg.Wait()
 
-	require.NoError(t, skipErr, "a parser that opted out of ws verification must accept an http-only endpoint")
-	require.Error(t, enforceErr, "a parser that did not opt out must still refuse an http-only endpoint for a subscribe-capable spec")
+	require.NoError(t, skipErr, "a parser that opted out of ws verification accepts an http-only endpoint")
+	require.NoError(t, enforceErr, "so does one that did not: a router serves a provider with no ws url over http")
 
 	// Neither router run may have leaked into the other parser or into the process default.
 	require.True(t, skipping.SkipWebsocketVerification())
@@ -470,7 +473,7 @@ func TestSkipWebsocketVerificationIsPerParser(t *testing.T) {
 }
 
 type chainProxyMock struct {
-	endpoint lavasession.RPCProviderEndpoint
+	endpoint routersession.RPCProviderEndpoint
 }
 
 func (m *chainProxyMock) GetChainProxyInformation() (common.NodeUrl, string) {
@@ -512,7 +515,7 @@ func TestChainRouterWithMethodRoutes(t *testing.T) {
 	addonsOptions := []string{"-addon-", "-addon2-"}
 	extensionsOptions := []string{"-test-", "-test2-", "-test3-"}
 
-	spec := CreateMockSpec()
+	spec := fixture.CreateMockSpec()
 	spec.ApiCollections = []*spectypes.ApiCollection{
 		{
 			Enabled: true,
@@ -592,8 +595,8 @@ func TestChainRouterWithMethodRoutes(t *testing.T) {
 		},
 	}
 	chainParser.SetSpec(spec)
-	endpoint := &lavasession.RPCProviderEndpoint{
-		NetworkAddress: lavasession.NetworkAddressData{},
+	endpoint := &routersession.RPCProviderEndpoint{
+		NetworkAddress: routersession.NetworkAddressData{},
 		ChainID:        spec.Index,
 		ApiInterface:   apiInterface,
 		NodeUrls:       []common.NodeUrl{},
@@ -604,6 +607,7 @@ func TestChainRouterWithMethodRoutes(t *testing.T) {
 		nodeUrls        []common.NodeUrl
 		success         bool
 		apiToUrlMapping map[string]string
+		batchKeyToUrl   map[string]string // when set, the batch BatchNodeUrlsByServices builds, key to the one url it holds
 	}{
 		{
 			name: "addon routing",
@@ -764,6 +768,41 @@ func TestChainRouterWithMethodRoutes(t *testing.T) {
 			},
 		},
 		{
+			// MAG-3081 (api-2 standing for the ticket's eth_call): the second url sharing a
+			// method list used to get route number 0, which RouterKey leaves out of the key, so
+			// it took the catch-all's key and replaced it, and the router refused to start for
+			// want of a catch-all.
+			name: "two urls sharing one method list keep the catch-all",
+			nodeUrls: []common.NodeUrl{
+				{
+					Url:     "-0-",
+					Methods: []string{},
+				},
+				{
+					Url:     "ws:-0-",
+					Methods: []string{},
+				},
+				{
+					Url:     "-1-",
+					Methods: []string{"api-2"},
+				},
+				{
+					Url:     "-2-",
+					Methods: []string{"api-2"},
+				},
+			},
+			success: true,
+			apiToUrlMapping: map[string]string{
+				"api-1": "-0-",
+				"api-2": "-2-", // one slot per router key, and the later url takes it, as for any repeated key
+			},
+			batchKeyToUrl: map[string]string{
+				"||":                "-0-",
+				"|websocket|":       "ws:-0-",
+				"||method-route:1|": "-2-",
+			},
+		},
+		{
 			name: "method routing without base",
 			nodeUrls: []common.NodeUrl{
 				{
@@ -797,7 +836,7 @@ func TestChainRouterWithMethodRoutes(t *testing.T) {
 			success: false,
 		},
 	}
-	mockProxyConstructor := func(_ context.Context, _ uint, endp lavasession.RPCProviderEndpoint, _ ChainParser) (ChainProxy, error) {
+	mockProxyConstructor := func(_ context.Context, _ uint, endp routersession.RPCProviderEndpoint, _ ChainParser) (ChainProxy, error) {
 		mockChainProxy := &chainProxyMock{endpoint: endp}
 		return mockChainProxy, nil
 	}
@@ -813,6 +852,16 @@ func TestChainRouterWithMethodRoutes(t *testing.T) {
 			chainRouter, err := newChainRouter(ctx, 1, *endpoint, chainParser, mockProxyConstructor)
 			if play.success {
 				require.NoError(t, err)
+				if play.batchKeyToUrl != nil {
+					batch, err := chainRouter.BatchNodeUrlsByServices(ctx, *endpoint, chainParser)
+					require.NoError(t, err)
+					batchKeyToUrl := map[string]string{}
+					for routerKey, batchEndpoint := range batch {
+						require.Len(t, batchEndpoint.NodeUrls, 1, routerKey)
+						batchKeyToUrl[routerKey] = batchEndpoint.NodeUrls[0].Url
+					}
+					require.Equal(t, play.batchKeyToUrl, batchKeyToUrl)
+				}
 				for api, url := range play.apiToUrlMapping {
 					extension := extensionslib.ExtensionInfo{}
 					if strings.Contains(api, extMarker) {
@@ -891,28 +940,52 @@ func createRPCServer() net.Listener {
 
 func TestMain(m *testing.M) {
 	listener := createRPCServer()
-	for {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_, err := rpcclient.DialContext(ctx, listenerAddressHttp, nil)
-		_, err2 := rpcclient.DialContext(ctx, listenerAddressWs, nil)
-		if err2 != nil {
-			utils.LavaFormatDebug("waiting for grpc server to launch")
-			continue
+	if err := testutil.WaitForServer(func(ctx context.Context) error {
+		for _, address := range []string{listenerAddressHttp, listenerAddressWs} {
+			client, err := rpcclient.DialContext(ctx, address, nil)
+			if err != nil {
+				return err
+			}
+			client.Close()
 		}
-		if err != nil {
-			utils.LavaFormatDebug("waiting for grpc server to launch")
-			continue
-		}
-		cancel()
-		break
+		return nil
+	}); err != nil {
+		fmt.Println("the test RPC server never answered:", err)
+		os.Exit(1)
 	}
 
-	utils.LavaFormatDebug("listening on", utils.LogAttr("address", listenerAddressHttp))
+	utils.FormatDebug("listening on", utils.LogAttr("address", listenerAddressHttp))
 
 	// Start running tests.
 	code := m.Run()
 	listener.Close()
 	os.Exit(code)
+}
+
+// internalPathSpec is the shape of a spec's POST collections on one interface, for
+// TestChainRouterWithInternalPaths: a root collection, disabled when rootDisabled, then one
+// collection per path that inherits the root's APIs. A path listed in subscribing carries a
+// subscribe directive, so it serves websocket subscriptions.
+type internalPathSpec struct {
+	rootDisabled bool
+	paths        []string
+	subscribing  []string
+}
+
+func (s internalPathSpec) collections(apiInterface string) []*spectypes.ApiCollection {
+	data := func(path string) spectypes.CollectionData {
+		return spectypes.CollectionData{ApiInterface: apiInterface, InternalPath: path, Type: "POST", AddOn: ""}
+	}
+	collections := []*spectypes.ApiCollection{{Enabled: !s.rootDisabled, CollectionData: data("")}}
+	for _, path := range s.paths {
+		root := data("")
+		collection := &spectypes.ApiCollection{Enabled: true, CollectionData: data(path), InheritanceApis: []*spectypes.CollectionData{&root}}
+		if slices.Contains(s.subscribing, path) {
+			collection.ParseDirectives = []*spectypes.ParseDirective{{FunctionTag: spectypes.FUNCTION_TAG_SUBSCRIBE}}
+		}
+		collections = append(collections, collection)
+	}
+	return collections
 }
 
 func TestChainRouterWithInternalPaths(t *testing.T) {
@@ -931,19 +1004,9 @@ func TestChainRouterWithInternalPaths(t *testing.T) {
 	for _, apiInterface := range apiInterfaces {
 		playBook = append(playBook, []play{
 			{
-				name:         "no_internal_paths_in_spec__single_http_node_url_configured",
-				apiInterface: apiInterface,
-				specApiCollections: []*spectypes.ApiCollection{
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "",
-							Type:         "POST",
-							AddOn:        "",
-						},
-					},
-				},
+				name:               "no_internal_paths_in_spec__single_http_node_url_configured",
+				apiInterface:       apiInterface,
+				specApiCollections: internalPathSpec{}.collections(apiInterface),
 				nodeUrls: []common.NodeUrl{
 					{
 						Url:          "https://localhost:1234",
@@ -955,19 +1018,9 @@ func TestChainRouterWithInternalPaths(t *testing.T) {
 				},
 			},
 			{
-				name:         "no_internal_paths_in_spec__multiple_http_node_urls_configured",
-				apiInterface: apiInterface,
-				specApiCollections: []*spectypes.ApiCollection{
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "",
-							Type:         "POST",
-							AddOn:        "",
-						},
-					},
-				},
+				name:               "no_internal_paths_in_spec__multiple_http_node_urls_configured",
+				apiInterface:       apiInterface,
+				specApiCollections: internalPathSpec{}.collections(apiInterface),
 				nodeUrls: []common.NodeUrl{
 					{
 						Url:          "https://localhost:1234",
@@ -986,19 +1039,9 @@ func TestChainRouterWithInternalPaths(t *testing.T) {
 				},
 			},
 			{
-				name:         "no_internal_paths_in_spec__single_ws_node_url__should_error",
-				apiInterface: apiInterface,
-				specApiCollections: []*spectypes.ApiCollection{
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "",
-							Type:         "POST",
-							AddOn:        "",
-						},
-					},
-				},
+				name:               "no_internal_paths_in_spec__single_ws_node_url__should_error",
+				apiInterface:       apiInterface,
+				specApiCollections: internalPathSpec{}.collections(apiInterface),
 				nodeUrls: []common.NodeUrl{
 					{
 						Url:          "wss://localhost:1234/ws",
@@ -1008,19 +1051,9 @@ func TestChainRouterWithInternalPaths(t *testing.T) {
 				expectedError: true,
 			},
 			{
-				name:         "no_internal_paths_in_spec__both_ws_and_http_node_urls",
-				apiInterface: apiInterface,
-				specApiCollections: []*spectypes.ApiCollection{
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "",
-							Type:         "POST",
-							AddOn:        "",
-						},
-					},
-				},
+				name:               "no_internal_paths_in_spec__both_ws_and_http_node_urls",
+				apiInterface:       apiInterface,
+				specApiCollections: internalPathSpec{}.collections(apiInterface),
 				nodeUrls: []common.NodeUrl{
 					{
 						Url:          "https://localhost:1234",
@@ -1037,53 +1070,9 @@ func TestChainRouterWithInternalPaths(t *testing.T) {
 				},
 			},
 			{
-				name:         "with_internal_paths_in_spec__single_http_node_url_configured__not_covering_all_internal_paths",
-				apiInterface: apiInterface,
-				specApiCollections: []*spectypes.ApiCollection{
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "",
-							Type:         "POST",
-							AddOn:        "",
-						},
-					},
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "/X",
-							Type:         "POST",
-							AddOn:        "",
-						},
-						InheritanceApis: []*spectypes.CollectionData{
-							{
-								ApiInterface: apiInterface,
-								InternalPath: "",
-								Type:         "POST",
-								AddOn:        "",
-							},
-						},
-					},
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "/Y",
-							Type:         "POST",
-							AddOn:        "",
-						},
-						InheritanceApis: []*spectypes.CollectionData{
-							{
-								ApiInterface: apiInterface,
-								InternalPath: "",
-								Type:         "POST",
-								AddOn:        "",
-							},
-						},
-					},
-				},
+				name:               "with_internal_paths_in_spec__single_http_node_url_configured__not_covering_all_internal_paths",
+				apiInterface:       apiInterface,
+				specApiCollections: internalPathSpec{paths: []string{"/X", "/Y"}}.collections(apiInterface),
 				nodeUrls: []common.NodeUrl{
 					{
 						Url:          "https://localhost:1234",
@@ -1097,53 +1086,99 @@ func TestChainRouterWithInternalPaths(t *testing.T) {
 				},
 			},
 			{
-				name:         "with_internal_paths_in_spec__multiple_http_node_urls_configured__covering_some_internal_paths",
-				apiInterface: apiInterface,
-				specApiCollections: []*spectypes.ApiCollection{
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "",
-							Type:         "POST",
-							AddOn:        "",
-						},
+				// MAG-5259: the path goes under the url's own path, its query kept after it and a
+				// trailing slash made one, as the relays' endpoint list builds it (expandInternalPaths).
+				name:               "with_internal_paths_in_spec__a_node_url_with_a_query_and_one_with_a_trailing_slash",
+				apiInterface:       apiInterface,
+				specApiCollections: internalPathSpec{paths: []string{"/X", "/Y"}}.collections(apiInterface),
+				nodeUrls: []common.NodeUrl{
+					{Url: "https://localhost:1234/gw/KEY?network=mainnet"},
+					{Url: "https://localhost:5678/gw/KEY/"},
+				},
+				expectedServicesToNodeUrls: map[string][]common.NodeUrl{
+					"||": {
+						{Url: "https://localhost:1234/gw/KEY?network=mainnet"},
+						{Url: "https://localhost:5678/gw/KEY/"},
 					},
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "/X",
-							Type:         "POST",
-							AddOn:        "",
-						},
-						InheritanceApis: []*spectypes.CollectionData{
-							{
-								ApiInterface: apiInterface,
-								InternalPath: "",
-								Type:         "POST",
-								AddOn:        "",
-							},
-						},
+					"||internal-path:/X|": {
+						{Url: "https://localhost:1234/gw/KEY/X?network=mainnet", InternalPath: "/X"},
+						{Url: "https://localhost:5678/gw/KEY/X", InternalPath: "/X"},
 					},
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "/Y",
-							Type:         "POST",
-							AddOn:        "",
-						},
-						InheritanceApis: []*spectypes.CollectionData{
-							{
-								ApiInterface: apiInterface,
-								InternalPath: "",
-								Type:         "POST",
-								AddOn:        "",
-							},
-						},
+					"||internal-path:/Y|": {
+						{Url: "https://localhost:1234/gw/KEY/Y?network=mainnet", InternalPath: "/Y"},
+						{Url: "https://localhost:5678/gw/KEY/Y", InternalPath: "/Y"},
 					},
 				},
+			},
+			// MAG-5259: a url that declares no internal-path but whose path already ends in one
+			// is that path's endpoint as it stands, a key in its query or a trailing slash after
+			// it included, as in the router's own endpoint list (expandInternalPaths). The path
+			// was asked for twice: `/gw/X/X`. The spec's other path is served in its place, at
+			// `/gw/Y`, not under it at `/gw/X/Y` (MAG-6275).
+			{
+				name:               "with_internal_paths_in_spec__a_node_url_whose_path_ends_in_a_path_is_that_paths_endpoint",
+				apiInterface:       apiInterface,
+				specApiCollections: internalPathSpec{paths: []string{"/X", "/Y"}}.collections(apiInterface),
+				nodeUrls:           []common.NodeUrl{{Url: "https://localhost:1234/gw/X"}},
+				expectedServicesToNodeUrls: map[string][]common.NodeUrl{
+					"||":                  {{Url: "https://localhost:1234/gw/X"}},
+					"||internal-path:/X|": {{Url: "https://localhost:1234/gw/X", InternalPath: "/X"}},
+					"||internal-path:/Y|": {{Url: "https://localhost:1234/gw/Y", InternalPath: "/Y"}},
+				},
+			},
+			{
+				name:               "with_internal_paths_in_spec__a_node_url_whose_path_ends_in_a_path_before_its_query_is_that_paths_endpoint",
+				apiInterface:       apiInterface,
+				specApiCollections: internalPathSpec{paths: []string{"/X", "/Y"}}.collections(apiInterface),
+				nodeUrls:           []common.NodeUrl{{Url: "https://localhost:1234/gw/X?apikey=KEY"}},
+				expectedServicesToNodeUrls: map[string][]common.NodeUrl{
+					"||":                  {{Url: "https://localhost:1234/gw/X?apikey=KEY"}},
+					"||internal-path:/X|": {{Url: "https://localhost:1234/gw/X?apikey=KEY", InternalPath: "/X"}},
+					"||internal-path:/Y|": {{Url: "https://localhost:1234/gw/Y?apikey=KEY", InternalPath: "/Y"}},
+				},
+			},
+			{
+				name:               "with_internal_paths_in_spec__a_node_url_whose_path_ends_in_a_path_before_a_trailing_slash_is_that_paths_endpoint",
+				apiInterface:       apiInterface,
+				specApiCollections: internalPathSpec{paths: []string{"/X", "/Y"}}.collections(apiInterface),
+				nodeUrls:           []common.NodeUrl{{Url: "https://localhost:1234/gw/X/"}},
+				expectedServicesToNodeUrls: map[string][]common.NodeUrl{
+					"||":                  {{Url: "https://localhost:1234/gw/X/"}},
+					"||internal-path:/X|": {{Url: "https://localhost:1234/gw/X/", InternalPath: "/X"}},
+					"||internal-path:/Y|": {{Url: "https://localhost:1234/gw/Y", InternalPath: "/Y"}},
+				},
+			},
+			{
+				// A query that only spells the path does not make the url that path's endpoint.
+				name:               "with_internal_paths_in_spec__a_node_url_whose_query_spells_a_path_gets_the_path_appended",
+				apiInterface:       apiInterface,
+				specApiCollections: internalPathSpec{paths: []string{"/X", "/Y"}}.collections(apiInterface),
+				nodeUrls:           []common.NodeUrl{{Url: "https://localhost:1234/gw?next=/X"}},
+				expectedServicesToNodeUrls: map[string][]common.NodeUrl{
+					"||":                  {{Url: "https://localhost:1234/gw?next=/X"}},
+					"||internal-path:/X|": {{Url: "https://localhost:1234/gw/X?next=/X", InternalPath: "/X"}},
+					"||internal-path:/Y|": {{Url: "https://localhost:1234/gw/Y?next=/X", InternalPath: "/Y"}},
+				},
+			},
+			{
+				name:               "with_internal_paths_and_ws_internal_paths_in_spec__a_ws_node_url_whose_path_ends_in_a_ws_path_is_that_paths_endpoint",
+				apiInterface:       apiInterface,
+				specApiCollections: internalPathSpec{paths: []string{"/X", "/WS"}, subscribing: []string{"/WS"}}.collections(apiInterface),
+				nodeUrls: []common.NodeUrl{
+					{Url: "https://localhost:1234"},
+					{Url: "wss://localhost:5678/gw/WS?apikey=KEY"},
+				},
+				expectedServicesToNodeUrls: map[string][]common.NodeUrl{
+					"||":                            {{Url: "https://localhost:1234"}},
+					"||internal-path:/X|":           {{Url: "https://localhost:1234/X", InternalPath: "/X"}},
+					"|websocket|":                   {{Url: "wss://localhost:5678/gw/WS?apikey=KEY"}},
+					"|websocket|internal-path:/WS|": {{Url: "wss://localhost:5678/gw/WS?apikey=KEY", InternalPath: "/WS"}},
+				},
+			},
+			{
+				name:               "with_internal_paths_in_spec__multiple_http_node_urls_configured__covering_some_internal_paths",
+				apiInterface:       apiInterface,
+				specApiCollections: internalPathSpec{paths: []string{"/X", "/Y"}}.collections(apiInterface),
 				nodeUrls: []common.NodeUrl{
 					{
 						Url:          "https://localhost:1234",
@@ -1161,53 +1196,9 @@ func TestChainRouterWithInternalPaths(t *testing.T) {
 				},
 			},
 			{
-				name:         "with_internal_paths_in_spec__multiple_http_node_urls_configured__covering_all_internal_paths",
-				apiInterface: apiInterface,
-				specApiCollections: []*spectypes.ApiCollection{
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "",
-							Type:         "POST",
-							AddOn:        "",
-						},
-					},
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "/X",
-							Type:         "POST",
-							AddOn:        "",
-						},
-						InheritanceApis: []*spectypes.CollectionData{
-							{
-								ApiInterface: apiInterface,
-								InternalPath: "",
-								Type:         "POST",
-								AddOn:        "",
-							},
-						},
-					},
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "/Y",
-							Type:         "POST",
-							AddOn:        "",
-						},
-						InheritanceApis: []*spectypes.CollectionData{
-							{
-								ApiInterface: apiInterface,
-								InternalPath: "",
-								Type:         "POST",
-								AddOn:        "",
-							},
-						},
-					},
-				},
+				name:               "with_internal_paths_in_spec__multiple_http_node_urls_configured__covering_all_internal_paths",
+				apiInterface:       apiInterface,
+				specApiCollections: internalPathSpec{paths: []string{"/X", "/Y"}}.collections(apiInterface),
 				nodeUrls: []common.NodeUrl{
 					{
 						Url:          "https://localhost:1234",
@@ -1229,53 +1220,9 @@ func TestChainRouterWithInternalPaths(t *testing.T) {
 				},
 			},
 			{
-				name:         "with_internal_paths_in_spec__multiple_http_node_urls_configured__no_root_internal_path__should_error",
-				apiInterface: apiInterface,
-				specApiCollections: []*spectypes.ApiCollection{
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "",
-							Type:         "POST",
-							AddOn:        "",
-						},
-					},
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "/X",
-							Type:         "POST",
-							AddOn:        "",
-						},
-						InheritanceApis: []*spectypes.CollectionData{
-							{
-								ApiInterface: apiInterface,
-								InternalPath: "",
-								Type:         "POST",
-								AddOn:        "",
-							},
-						},
-					},
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "/Y",
-							Type:         "POST",
-							AddOn:        "",
-						},
-						InheritanceApis: []*spectypes.CollectionData{
-							{
-								ApiInterface: apiInterface,
-								InternalPath: "",
-								Type:         "POST",
-								AddOn:        "",
-							},
-						},
-					},
-				},
+				name:               "with_internal_paths_in_spec__multiple_http_node_urls_configured__no_root_internal_path__should_error",
+				apiInterface:       apiInterface,
+				specApiCollections: internalPathSpec{paths: []string{"/X", "/Y"}}.collections(apiInterface),
 				nodeUrls: []common.NodeUrl{
 					{
 						Url:          "https://localhost:1234/X",
@@ -1289,53 +1236,9 @@ func TestChainRouterWithInternalPaths(t *testing.T) {
 				expectedError: true,
 			},
 			{
-				name:         "with_internal_paths_in_spec__multiple_http_node_urls_and_ws_configured__covering_all_internal_paths",
-				apiInterface: apiInterface,
-				specApiCollections: []*spectypes.ApiCollection{
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "",
-							Type:         "POST",
-							AddOn:        "",
-						},
-					},
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "/X",
-							Type:         "POST",
-							AddOn:        "",
-						},
-						InheritanceApis: []*spectypes.CollectionData{
-							{
-								ApiInterface: apiInterface,
-								InternalPath: "",
-								Type:         "POST",
-								AddOn:        "",
-							},
-						},
-					},
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "/Y",
-							Type:         "POST",
-							AddOn:        "",
-						},
-						InheritanceApis: []*spectypes.CollectionData{
-							{
-								ApiInterface: apiInterface,
-								InternalPath: "",
-								Type:         "POST",
-								AddOn:        "",
-							},
-						},
-					},
-				},
+				name:               "with_internal_paths_in_spec__multiple_http_node_urls_and_ws_configured__covering_all_internal_paths",
+				apiInterface:       apiInterface,
+				specApiCollections: internalPathSpec{paths: []string{"/X", "/Y"}}.collections(apiInterface),
 				nodeUrls: []common.NodeUrl{
 					{
 						Url:          "wss://localhost:1234/ws",
@@ -1362,53 +1265,9 @@ func TestChainRouterWithInternalPaths(t *testing.T) {
 				},
 			},
 			{
-				name:         "with_internal_paths_in_spec__only_root_http_and_ws_configured",
-				apiInterface: apiInterface,
-				specApiCollections: []*spectypes.ApiCollection{
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "",
-							Type:         "POST",
-							AddOn:        "",
-						},
-					},
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "/X",
-							Type:         "POST",
-							AddOn:        "",
-						},
-						InheritanceApis: []*spectypes.CollectionData{
-							{
-								ApiInterface: apiInterface,
-								InternalPath: "",
-								Type:         "POST",
-								AddOn:        "",
-							},
-						},
-					},
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "/Y",
-							Type:         "POST",
-							AddOn:        "",
-						},
-						InheritanceApis: []*spectypes.CollectionData{
-							{
-								ApiInterface: apiInterface,
-								InternalPath: "",
-								Type:         "POST",
-								AddOn:        "",
-							},
-						},
-					},
-				},
+				name:               "with_internal_paths_in_spec__only_root_http_and_ws_configured",
+				apiInterface:       apiInterface,
+				specApiCollections: internalPathSpec{paths: []string{"/X", "/Y"}}.collections(apiInterface),
 				nodeUrls: []common.NodeUrl{
 					{
 						Url:          "https://localhost:1234",
@@ -1427,53 +1286,9 @@ func TestChainRouterWithInternalPaths(t *testing.T) {
 				},
 			},
 			{
-				name:         "with_internal_paths_in_spec__only_root_http_and_ws_and_one_out_of_two_internal_paths_are_configured",
-				apiInterface: apiInterface,
-				specApiCollections: []*spectypes.ApiCollection{
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "",
-							Type:         "POST",
-							AddOn:        "",
-						},
-					},
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "/X",
-							Type:         "POST",
-							AddOn:        "",
-						},
-						InheritanceApis: []*spectypes.CollectionData{
-							{
-								ApiInterface: apiInterface,
-								InternalPath: "",
-								Type:         "POST",
-								AddOn:        "",
-							},
-						},
-					},
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "/Y",
-							Type:         "POST",
-							AddOn:        "",
-						},
-						InheritanceApis: []*spectypes.CollectionData{
-							{
-								ApiInterface: apiInterface,
-								InternalPath: "",
-								Type:         "POST",
-								AddOn:        "",
-							},
-						},
-					},
-				},
+				name:               "with_internal_paths_in_spec__only_root_http_and_ws_and_one_out_of_two_internal_paths_are_configured",
+				apiInterface:       apiInterface,
+				specApiCollections: internalPathSpec{paths: []string{"/X", "/Y"}}.collections(apiInterface),
 				nodeUrls: []common.NodeUrl{
 					{
 						Url:          "https://localhost:1234",
@@ -1496,56 +1311,9 @@ func TestChainRouterWithInternalPaths(t *testing.T) {
 				},
 			},
 			{
-				name:         "with_internal_paths_and_ws_internal_paths_in_spec__only_http_is_configured",
-				apiInterface: apiInterface,
-				specApiCollections: []*spectypes.ApiCollection{
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "",
-							Type:         "POST",
-							AddOn:        "",
-						},
-					},
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "/X",
-							Type:         "POST",
-							AddOn:        "",
-						},
-						InheritanceApis: []*spectypes.CollectionData{
-							{
-								ApiInterface: apiInterface,
-								InternalPath: "",
-								Type:         "POST",
-								AddOn:        "",
-							},
-						},
-					},
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "/WS",
-							Type:         "POST",
-							AddOn:        "",
-						},
-						InheritanceApis: []*spectypes.CollectionData{
-							{
-								ApiInterface: apiInterface,
-								InternalPath: "",
-								Type:         "POST",
-								AddOn:        "",
-							},
-						},
-						ParseDirectives: []*spectypes.ParseDirective{{
-							FunctionTag: spectypes.FUNCTION_TAG_SUBSCRIBE,
-						}},
-					},
-				},
+				name:               "with_internal_paths_and_ws_internal_paths_in_spec__only_http_is_configured",
+				apiInterface:       apiInterface,
+				specApiCollections: internalPathSpec{paths: []string{"/X", "/WS"}, subscribing: []string{"/WS"}}.collections(apiInterface),
 				nodeUrls: []common.NodeUrl{
 					{
 						Url:          "https://localhost:1234",
@@ -1558,56 +1326,9 @@ func TestChainRouterWithInternalPaths(t *testing.T) {
 				},
 			},
 			{
-				name:         "with_internal_paths_and_ws_internal_paths_in_spec__http_and_ws_is_configured",
-				apiInterface: apiInterface,
-				specApiCollections: []*spectypes.ApiCollection{
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "",
-							Type:         "POST",
-							AddOn:        "",
-						},
-					},
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "/X",
-							Type:         "POST",
-							AddOn:        "",
-						},
-						InheritanceApis: []*spectypes.CollectionData{
-							{
-								ApiInterface: apiInterface,
-								InternalPath: "",
-								Type:         "POST",
-								AddOn:        "",
-							},
-						},
-					},
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "/WS",
-							Type:         "POST",
-							AddOn:        "",
-						},
-						InheritanceApis: []*spectypes.CollectionData{
-							{
-								ApiInterface: apiInterface,
-								InternalPath: "",
-								Type:         "POST",
-								AddOn:        "",
-							},
-						},
-						ParseDirectives: []*spectypes.ParseDirective{{
-							FunctionTag: spectypes.FUNCTION_TAG_SUBSCRIBE,
-						}},
-					},
-				},
+				name:               "with_internal_paths_and_ws_internal_paths_in_spec__http_and_ws_is_configured",
+				apiInterface:       apiInterface,
+				specApiCollections: internalPathSpec{paths: []string{"/X", "/WS"}, subscribing: []string{"/WS"}}.collections(apiInterface),
 				nodeUrls: []common.NodeUrl{
 					{
 						Url:          "https://localhost:1234",
@@ -1626,59 +1347,9 @@ func TestChainRouterWithInternalPaths(t *testing.T) {
 				},
 			},
 			{
-				name:         "with_internal_paths_and_multiple_ws_internal_paths_in_spec__http_and_ws_is_configured",
-				apiInterface: apiInterface,
-				specApiCollections: []*spectypes.ApiCollection{
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "",
-							Type:         "POST",
-							AddOn:        "",
-						},
-					},
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "/X",
-							Type:         "POST",
-							AddOn:        "",
-						},
-						InheritanceApis: []*spectypes.CollectionData{
-							{
-								ApiInterface: apiInterface,
-								InternalPath: "",
-								Type:         "POST",
-								AddOn:        "",
-							},
-						},
-						ParseDirectives: []*spectypes.ParseDirective{{
-							FunctionTag: spectypes.FUNCTION_TAG_SUBSCRIBE,
-						}},
-					},
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "/WS",
-							Type:         "POST",
-							AddOn:        "",
-						},
-						InheritanceApis: []*spectypes.CollectionData{
-							{
-								ApiInterface: apiInterface,
-								InternalPath: "",
-								Type:         "POST",
-								AddOn:        "",
-							},
-						},
-						ParseDirectives: []*spectypes.ParseDirective{{
-							FunctionTag: spectypes.FUNCTION_TAG_SUBSCRIBE,
-						}},
-					},
-				},
+				name:               "with_internal_paths_and_multiple_ws_internal_paths_in_spec__http_and_ws_is_configured",
+				apiInterface:       apiInterface,
+				specApiCollections: internalPathSpec{paths: []string{"/X", "/WS"}, subscribing: []string{"/X", "/WS"}}.collections(apiInterface),
 				nodeUrls: []common.NodeUrl{
 					{
 						Url:          "https://localhost:1234",
@@ -1697,56 +1368,9 @@ func TestChainRouterWithInternalPaths(t *testing.T) {
 				},
 			},
 			{
-				name:         "with_internal_paths_and_mixed_internal_paths_in_spec_and_root_is_disabled_http_only_is_configured",
-				apiInterface: apiInterface,
-				specApiCollections: []*spectypes.ApiCollection{
-					{
-						Enabled: false,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "",
-							Type:         "POST",
-							AddOn:        "",
-						},
-					},
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "/X",
-							Type:         "POST",
-							AddOn:        "",
-						},
-						InheritanceApis: []*spectypes.CollectionData{
-							{
-								ApiInterface: apiInterface,
-								InternalPath: "",
-								Type:         "POST",
-								AddOn:        "",
-							},
-						},
-					},
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "/WS",
-							Type:         "POST",
-							AddOn:        "",
-						},
-						InheritanceApis: []*spectypes.CollectionData{
-							{
-								ApiInterface: apiInterface,
-								InternalPath: "",
-								Type:         "POST",
-								AddOn:        "",
-							},
-						},
-						ParseDirectives: []*spectypes.ParseDirective{{
-							FunctionTag: spectypes.FUNCTION_TAG_SUBSCRIBE,
-						}},
-					},
-				},
+				name:               "with_internal_paths_and_mixed_internal_paths_in_spec_and_root_is_disabled_http_only_is_configured",
+				apiInterface:       apiInterface,
+				specApiCollections: internalPathSpec{rootDisabled: true, paths: []string{"/X", "/WS"}, subscribing: []string{"/WS"}}.collections(apiInterface),
 				nodeUrls: []common.NodeUrl{
 					{
 						Url:          "wss://localhost:1234",
@@ -1758,56 +1382,9 @@ func TestChainRouterWithInternalPaths(t *testing.T) {
 				},
 			},
 			{
-				name:         "with_internal_paths_and_mixed_internal_paths_in_spec_and_root_is_disabled_ws_only_is_configured",
-				apiInterface: apiInterface,
-				specApiCollections: []*spectypes.ApiCollection{
-					{
-						Enabled: false,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "",
-							Type:         "POST",
-							AddOn:        "",
-						},
-					},
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "/X",
-							Type:         "POST",
-							AddOn:        "",
-						},
-						InheritanceApis: []*spectypes.CollectionData{
-							{
-								ApiInterface: apiInterface,
-								InternalPath: "",
-								Type:         "POST",
-								AddOn:        "",
-							},
-						},
-					},
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "/WS",
-							Type:         "POST",
-							AddOn:        "",
-						},
-						InheritanceApis: []*spectypes.CollectionData{
-							{
-								ApiInterface: apiInterface,
-								InternalPath: "",
-								Type:         "POST",
-								AddOn:        "",
-							},
-						},
-						ParseDirectives: []*spectypes.ParseDirective{{
-							FunctionTag: spectypes.FUNCTION_TAG_SUBSCRIBE,
-						}},
-					},
-				},
+				name:               "with_internal_paths_and_mixed_internal_paths_in_spec_and_root_is_disabled_ws_only_is_configured",
+				apiInterface:       apiInterface,
+				specApiCollections: internalPathSpec{rootDisabled: true, paths: []string{"/X", "/WS"}, subscribing: []string{"/WS"}}.collections(apiInterface),
 				nodeUrls: []common.NodeUrl{
 					{
 						Url:          "wss://localhost:1234",
@@ -1819,56 +1396,9 @@ func TestChainRouterWithInternalPaths(t *testing.T) {
 				},
 			},
 			{
-				name:         "with_internal_paths_and_mixed_internal_paths_in_spec_and_root_is_disabled_http_and_ws_is_configured",
-				apiInterface: apiInterface,
-				specApiCollections: []*spectypes.ApiCollection{
-					{
-						Enabled: false,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "",
-							Type:         "POST",
-							AddOn:        "",
-						},
-					},
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "/X",
-							Type:         "POST",
-							AddOn:        "",
-						},
-						InheritanceApis: []*spectypes.CollectionData{
-							{
-								ApiInterface: apiInterface,
-								InternalPath: "",
-								Type:         "POST",
-								AddOn:        "",
-							},
-						},
-					},
-					{
-						Enabled: true,
-						CollectionData: spectypes.CollectionData{
-							ApiInterface: apiInterface,
-							InternalPath: "/WS",
-							Type:         "POST",
-							AddOn:        "",
-						},
-						InheritanceApis: []*spectypes.CollectionData{
-							{
-								ApiInterface: apiInterface,
-								InternalPath: "",
-								Type:         "POST",
-								AddOn:        "",
-							},
-						},
-						ParseDirectives: []*spectypes.ParseDirective{{
-							FunctionTag: spectypes.FUNCTION_TAG_SUBSCRIBE,
-						}},
-					},
-				},
+				name:               "with_internal_paths_and_mixed_internal_paths_in_spec_and_root_is_disabled_http_and_ws_is_configured",
+				apiInterface:       apiInterface,
+				specApiCollections: internalPathSpec{rootDisabled: true, paths: []string{"/X", "/WS"}, subscribing: []string{"/WS"}}.collections(apiInterface),
 				nodeUrls: []common.NodeUrl{
 					{
 						Url:          "https://localhost:1234",
@@ -1925,12 +1455,12 @@ func TestChainRouterWithInternalPaths(t *testing.T) {
 			chainParser, err := NewChainParser(play.apiInterface)
 			require.NoError(t, err)
 
-			spec := CreateMockSpec()
+			spec := fixture.CreateMockSpec()
 			spec.ApiCollections = play.specApiCollections
 			chainParser.SetSpec(spec)
 
-			endpoint := lavasession.RPCProviderEndpoint{
-				NetworkAddress: lavasession.NetworkAddressData{},
+			endpoint := routersession.RPCProviderEndpoint{
+				NetworkAddress: routersession.NetworkAddressData{},
 				ChainID:        spec.Index,
 				ApiInterface:   play.apiInterface,
 				NodeUrls:       play.nodeUrls,

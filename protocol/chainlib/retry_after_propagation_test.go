@@ -13,7 +13,7 @@ import (
 )
 
 // Capturing Retry-After is only worth anything if it survives the trip out of the chain proxy.
-// Each of the three status-code call sites hands its error to LavaFormatWarning, where passing
+// Each of the three status-code call sites hands its error to FormatWarning, where passing
 // it as an attribute instead of the cause severs the chain silently — the error still reads
 // right in the log and no longer unwraps. These pin the whole path per interface.
 func TestRetryAfterPropagatesOutOfChainProxies(t *testing.T) {
@@ -33,7 +33,7 @@ func TestRetryAfterPropagatesOutOfChainProxies(t *testing.T) {
 
 	t.Run("rest", func(t *testing.T) {
 		ctx := context.Background()
-		chainParser, chainRouter, _, closeServer, _, err := CreateChainLibMocks(ctx, "LAVA", spectypes.APIInterfaceRest, rateLimitHandler, nil, "../../", nil)
+		chainParser, chainRouter, _, closeServer, _, err := CreateChainLibMocks(ctx, "COSMOSHUB", spectypes.APIInterfaceRest, rateLimitHandler, nil, "../../", nil)
 		require.NoError(t, err)
 		if closeServer != nil {
 			defer closeServer()
@@ -68,7 +68,7 @@ func TestRetryAfterPropagatesOutOfChainProxies(t *testing.T) {
 
 	t.Run("tendermint uri", func(t *testing.T) {
 		ctx := context.Background()
-		chainParser, chainRouter, _, closeServer, _, err := CreateChainLibMocks(ctx, "LAVA", spectypes.APIInterfaceTendermintRPC, rateLimitHandler, nil, "../../", nil)
+		chainParser, chainRouter, _, closeServer, _, err := CreateChainLibMocks(ctx, "COSMOSHUB", spectypes.APIInterfaceTendermintRPC, rateLimitHandler, nil, "../../", nil)
 		require.NoError(t, err)
 		if closeServer != nil {
 			defer closeServer()

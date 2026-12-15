@@ -14,7 +14,7 @@
     "duration_ms": "<ms>",
     "error_category": "internal",
     "error_code": 1012,
-    "error_message": "Selected provider not available ErrMsg: Header-selected provider is not a valid provider for this request {selectedProvider:node-z,validProviders:grpc-node,addon:,extensions:,GUID:<GUID>}",
+    "error_message": "Provider service unavailable (gRPC UNAVAILABLE)",
     "error_name": "PROTOCOL_PROVIDER_UNAVAILABLE",
     "has_reply": false,
     "outcome": "failure",
@@ -30,7 +30,7 @@
     "stop_reason": "PinnedProviderUnavailable",
     "terminal": true
   },
-  "error": "Selected provider not available ErrMsg: Header-selected provider is not a valid provider for this request {selectedProvider:node-z,validProviders:grpc-node,addon:,extensions:,GUID:<GUID>}",
+  "error": "Selected provider is not configured: Selected provider not available ErrMsg: Header-selected provider is not a valid provider for this request {selectedProvider:node-z,validProviders:grpc-node,addon:,extensions:,GUID:<GUID>}",
   "error_code": "PROTOCOL_PROVIDER_UNAVAILABLE",
   "event": "relay_end",
   "has_reply": false,

@@ -1,18 +1,23 @@
 package rpcsmartrouter
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	commonlib "github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	"github.com/magma-Devs/smart-router/utils"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -89,6 +94,15 @@ func TestApplyValidation(t *testing.T) {
 			Verifications: []chainlib.VerificationResult{{Name: "tokens-owner-indexed", Severity: "Warning", Ok: false, Error: "unavailable"}},
 		})
 		assert.False(t, row.Ok)
+	})
+	t.Run("an add-on the spec does not define fails the row and names it", func(t *testing.T) {
+		row := healthEndpointResult{Verifications: []healthVerification{}}
+		applyValidation(&row, chainlib.NodeURLValidation{
+			Verifications:   []chainlib.VerificationResult{{Name: "chain-id", Severity: "Fail", Ok: true}},
+			UnknownServices: []string{"archiv"},
+		})
+		assert.False(t, row.Ok)
+		assert.Equal(t, "addons the spec does not define: archiv", row.Error)
 	})
 	t.Run("an unreachable url is not ok with no check run", func(t *testing.T) {
 		row := healthEndpointResult{Verifications: []healthVerification{}}
@@ -225,6 +239,84 @@ func TestCollectHealthProviders_InlineNameIsRedacted(t *testing.T) {
 	assert.True(t, providers[0].nodeUrls[0].AuthConfig.AllowInsecure)
 }
 
+// healthConfigWarnings runs the health command's config read over yaml and returns what it logged.
+func healthConfigWarnings(t *testing.T, yaml string) string {
+	t.Helper()
+	config := filepath.Join(t.TempDir(), "router.yml")
+	require.NoError(t, os.WriteFile(config, []byte(yaml), 0o600))
+	var logged bytes.Buffer
+	t.Cleanup(utils.SetStdLogger(zerolog.New(&logged)))
+	providers, err := collectHealthProviders([]string{config}, false, commonlib.AuthConfig{})
+	require.NoError(t, err)
+	require.NotEmpty(t, providers, "the config is probed anyway")
+	return logged.String()
+}
+
+// This command is what an operator reaches for when a config misbehaves, so it reports what the
+// router's boot does with a gRPC grpc-config (MAG-5134), the same verdict, and still probes every
+// url: a url the router refuses, while the router starts on the rest.
+func TestCollectHealthProviders_WarnsOfAGRPCNodeURLTheRouterRefuses(t *testing.T) {
+	logged := healthConfigWarnings(t, `endpoints:
+  - chain-id: "COSMOSHUB"
+    api-interface: "grpc"
+    network-address: "127.0.0.1:0"
+direct-rpc:
+  - name: "cosmos-grpc"
+    chain-id: "COSMOSHUB"
+    api-interface: "grpc"
+    node-urls:
+      - url: "grpcs://cosmos-grpc.example:443"
+      - url: "grpcs://cosmos-grpc-file.example:443"
+        grpc-config:
+          descriptor-source: "file"
+`)
+	require.Contains(t, logged, "the router will refuse this gRPC node url for its grpc-config")
+	require.Contains(t, logged, "descriptor-set-path is required")
+}
+
+// A chain every static gRPC url of which has an invalid grpc-config keeps them, as boot keeps them:
+// the router starts as it always did, and health says the url fails every request before dialing
+// rather than that it is refused (MAG-5134).
+func TestCollectHealthProviders_AChainWhoseEveryStaticURLIsInvalidStarts(t *testing.T) {
+	logged := healthConfigWarnings(t, `endpoints:
+  - chain-id: "COSMOSHUB"
+    api-interface: "grpc"
+    network-address: "127.0.0.1:0"
+direct-rpc:
+  - name: "cosmos-grpc"
+    chain-id: "COSMOSHUB"
+    api-interface: "grpc"
+    node-urls:
+      - url: "grpcs://cosmos-grpc.example:443"
+        grpc-config:
+          descriptor-source: "file"
+`)
+	require.Contains(t, logged, "the router runs this gRPC node url other than its grpc-config reads")
+	require.Contains(t, logged, "fails every request before dialing")
+	require.NotContains(t, logged, "will refuse")
+}
+
+// Hybrid with no descriptor-set-path runs as reflection alone, as boot runs it: health warns of it and
+// does not say the router refuses it.
+func TestCollectHealthProviders_HybridWithoutAPathRunsAsReflection(t *testing.T) {
+	logged := healthConfigWarnings(t, `endpoints:
+  - chain-id: "COSMOSHUB"
+    api-interface: "grpc"
+    network-address: "127.0.0.1:0"
+direct-rpc:
+  - name: "cosmos-grpc"
+    chain-id: "COSMOSHUB"
+    api-interface: "grpc"
+    node-urls:
+      - url: "grpcs://cosmos-grpc.example:443"
+        grpc-config:
+          descriptor-source: "hybrid"
+`)
+	require.Contains(t, logged, "the router runs this gRPC node url other than its grpc-config reads")
+	require.Contains(t, logged, "runs as reflection alone")
+	require.NotContains(t, logged, "refuse")
+}
+
 // --- the per-url probe, against local upstreams ---------------------------------
 
 func healthProbe(t *testing.T, chainID string, skipWebsocket bool, timeout time.Duration, urls ...commonlib.NodeUrl) []healthEndpointResult {
@@ -324,6 +416,46 @@ func TestHealth_TwoPlainUrlsAreCheckedApart(t *testing.T) {
 		assert.Equal(t, routerAdmitted, byURL[good.Url].Router.Verdict)
 		assert.Contains(t, up.methods("http", "/d/"+upDead), "eth_chainId", "the dead url was asked")
 	}
+}
+
+// A url whose methods list leaves out a check's method takes the verdict of the provider's url that
+// runs it, and its row names that url in checked_on (MAG-5861). Its own chain is asked of it, and
+// carries no checked_on.
+func TestHealth_ARestrictedUrlNamesTheUrlItsChecksRanOn(t *testing.T) {
+	up := newFakeUpstreams(t)
+	restricted := commonlib.NodeUrl{Url: up.httpURL("/r/" + upArchive), Methods: []string{"eth_call"}}
+	sibling := commonlib.NodeUrl{Url: up.httpURL("/s/" + upArchive)}
+	rows := healthProbe(t, "ETH1", true, 20*time.Second, restricted, sibling)
+	require.Len(t, rows, 2)
+	checks := map[string]healthVerification{}
+	for _, v := range rows[0].Verifications {
+		if v.Extension == "" {
+			checks[v.Name] = v
+		}
+	}
+	at := metrics.NodeLogName("p", sibling.Url)
+	assert.Empty(t, checks["chain-id"].CheckedOn, "asked of the url itself")
+	assert.Equal(t, at, checks["pruning"].CheckedOn)
+	assert.Equal(t, at, checks["trustless-rpc"].CheckedOn)
+	for _, v := range rows[1].Verifications {
+		assert.Empty(t, v.CheckedOn, "the sibling ran its own checks")
+	}
+
+	raw, err := json.Marshal(rows[0].Verifications)
+	require.NoError(t, err)
+	var decoded []map[string]any
+	require.NoError(t, json.Unmarshal(raw, &decoded))
+	byName := map[string]map[string]any{}
+	for _, v := range decoded {
+		name, ok := v["name"].(string)
+		require.True(t, ok)
+		if v["extension"] == "" {
+			byName[name] = v
+		}
+	}
+	assert.Equal(t, at, byName["pruning"]["checked_on"])
+	assert.NotContains(t, byName["chain-id"], "checked_on", "omitted when the url was asked")
+	assert.NotContains(t, up.methods("http", "/r/"+upArchive), "eth_getCode")
 }
 
 // A failed head read fails the checks measured against the head — they are not run
@@ -513,7 +645,21 @@ func TestEndpointsForProviders(t *testing.T) {
 // TestHealthCommand_RejectsUnbootableCrossValidation drives the real health command against a config whose
 // cross-validation policy names a chain/api no endpoint serves. The router refuses to boot on it, so the
 // diagnostic command an operator reaches for to find out why must fail too, non-zero (MAG-3604).
+// The command's RunE sets the process's log format and level, and the tests after this one run at
+// the package's: debug, as text.
 func TestHealthCommand_RejectsUnbootableCrossValidation(t *testing.T) {
+	t.Run("the command fails", testHealthCommandRejectsUnbootableCrossValidation)
+	require.True(t, utils.IsDebugEnabled(), "the health command left the process above debug")
+	require.False(t, utils.JsonFormat, "the health command left the process logging JSON")
+}
+
+func testHealthCommandRejectsUnbootableCrossValidation(t *testing.T) {
+	jsonFormat := utils.JsonFormat
+	t.Cleanup(func() {
+		utils.JsonFormat = jsonFormat        // first: SetGlobalLoggingLevel builds the sink in this format
+		utils.SetGlobalLoggingLevel("debug") // utils' package default
+	})
+
 	dir := t.TempDir()
 	cfg := dir + "/router.yml"
 	require.NoError(t, os.WriteFile(cfg, []byte(

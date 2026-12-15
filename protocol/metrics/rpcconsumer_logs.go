@@ -10,6 +10,7 @@ import (
 	"github.com/goccy/go-json"
 
 	"github.com/gofiber/fiber/v2"
+	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/parser"
 	"github.com/magma-Devs/smart-router/utils"
 	"google.golang.org/grpc/metadata"
@@ -63,6 +64,14 @@ func (rpccl *RPCConsumerLogs) SetRelayNodeErrorMetric(chainId, apiInterface, pro
 	rpccl.consumerOptimizerQoSClient.SetNodeErrorToProvider(providerAddress, chainId)
 }
 
+func (rpccl *RPCConsumerLogs) SetRelayNodeResultMetric(chainId, apiInterface, providerAddress, method string) {
+	if providerAddress == "" {
+		// a reply with no provider (the cache) is not an endpoint's answer
+		return
+	}
+	rpccl.consumerMetricsManager.SetRelayNodeResultMetric(chainId, apiInterface, providerAddress, method)
+}
+
 func (rpccl *RPCConsumerLogs) SetCrossValidationMetric(
 	chainId, apiInterface, method string,
 	success bool,
@@ -88,10 +97,6 @@ func (rpccl *RPCConsumerLogs) GetMessageSeed() string {
 	return "GUID_" + strconv.Itoa(rand.Intn(10000000000))
 }
 
-func (rpccl *RPCConsumerLogs) SetProtocolError(chainId string, apiInterface string, providerAddress string, method string) {
-	rpccl.consumerMetricsManager.SetProtocolError(chainId, apiInterface, providerAddress, method)
-}
-
 func (rpccl *RPCConsumerLogs) RecordIncidentRetry(chainId string, apiInterface string, method string, count uint64, success bool) {
 	rpccl.consumerMetricsManager.RecordIncidentRetry(chainId, apiInterface, method, count, success)
 }
@@ -106,6 +111,33 @@ func (rpccl *RPCConsumerLogs) RecordIncidentHedgeResult(chainId string, apiInter
 
 // Input will be masked with a random GUID if returnMaskedErrors is set to true
 func (rpccl *RPCConsumerLogs) GetUniqueGuidResponseForError(responseError error, msgSeed string) string {
+	message := ""
+	if ReturnMaskedErrors == "false" {
+		// Every client-facing error envelope — jsonrpc, tendermint, rest, grpc and
+		// ws — is built here, so this is the one place that has to strip upstream
+		// credentials and addresses. net/http's *url.Error embeds the full request
+		// url and Go masks only the userinfo password, and a socket error names both
+		// ends of the connection, the router's pod among them: an error no row
+		// classifies (a broken pipe, a certificate the router refused) would hand the
+		// caller the node-url's api key, the node's host and address, and the pod's
+		// (MAG-5200). The line logged below keeps the full text.
+		message = common.RedactAddresses(responseError.Error())
+	}
+	return rpccl.uniqueGuidResponse(responseError, message, msgSeed)
+}
+
+// GetUniqueGuidResponseWithMessage is GetUniqueGuidResponseForError for an answer whose text the
+// router wrote, message, rather than responseError's own: the envelope holds message, with each
+// address and secret in it withheld (common.RedactAddresses), as in every envelope the router
+// writes, since a router sentence can quote the client's request; responseError goes to the line
+// written for it, under the request's GUID. The caller chooses a message that suits masked errors.
+func (rpccl *RPCConsumerLogs) GetUniqueGuidResponseWithMessage(responseError error, message, msgSeed string) string {
+	return rpccl.uniqueGuidResponse(responseError, common.RedactAddresses(message), msgSeed)
+}
+
+// uniqueGuidResponse writes responseError's line under the request's GUID, msgSeed, and returns the
+// envelope the client reads: the GUID and message, when there is one.
+func (rpccl *RPCConsumerLogs) uniqueGuidResponse(responseError error, message, msgSeed string) string {
 	type ErrorData struct {
 		Error_GUID string `json:"Error_GUID"`
 		Error      string `json:"Error,omitempty"`
@@ -113,19 +145,14 @@ func (rpccl *RPCConsumerLogs) GetUniqueGuidResponseForError(responseError error,
 
 	data := ErrorData{
 		Error_GUID: msgSeed,
-	}
-	if ReturnMaskedErrors == "false" {
-		// Every client-facing error envelope — jsonrpc, tendermint, rest, grpc and
-		// ws — is built here, so this is the one place that has to strip upstream
-		// credentials. net/http's *url.Error embeds the full request url and Go
-		// masks only the userinfo password, so a transport failure would otherwise
-		// hand the caller the node-url's api key.
-		data.Error = utils.RedactSecrets(responseError.Error())
+		Error:      message,
 	}
 
 	// The listeners pass the request's GUID in decimal, so GUID reads as it does on the request's
-	// other lines and a search for the request finds this one. msgSeed stays for its readers.
-	utils.LavaFormatError("UniqueGuidResponseForError", responseError, utils.Attribute{Key: "GUID", Value: msgSeed}, utils.Attribute{Key: "msgSeed", Value: msgSeed})
+	// other lines and a search for the request finds this one. msgSeed stays for its readers. A
+	// debug line: the request's in/out failure line, written at ERROR beside it, and its relay_end
+	// carry the same error under the same GUID.
+	utils.FormatDebugErr("UniqueGuidResponseForError", responseError, utils.Attribute{Key: "GUID", Value: msgSeed}, utils.Attribute{Key: "msgSeed", Value: msgSeed})
 
 	ret, _ := json.Marshal(data)
 
@@ -139,7 +166,7 @@ func (rpccl *RPCConsumerLogs) AnalyzeWebSocketErrorAndGetFormattedMessage(webSoc
 	if err != nil {
 		errMessage := err.Error()
 		if strings.Contains(errMessage, webSocketCloseMessage) {
-			utils.LavaFormatDebug("Websocket connection closed by the user", utils.LogAttr("error", errMessage))
+			utils.FormatDebug("Websocket connection closed by the user", utils.LogAttr("error", errMessage))
 			return nil
 		}
 		rpccl.LogRequestAndResponse(rpcType+" ws msg", true, "ws", webSocketAddr, msg, "", msgSeed, timeTaken, err)
@@ -148,7 +175,7 @@ func (rpccl *RPCConsumerLogs) AnalyzeWebSocketErrorAndGetFormattedMessage(webSoc
 			"Error_Received": rpccl.GetUniqueGuidResponseForError(err, msgSeed),
 		})
 		if err != nil {
-			utils.LavaFormatError("AnalyzeWebSocketErrorAndGetFormattedMessage unexpected behavior, failed marshalling json response", err, utils.LogAttr("GUID", msgSeed), utils.LogAttr("seed", msgSeed))
+			utils.FormatError("AnalyzeWebSocketErrorAndGetFormattedMessage unexpected behavior, failed marshalling json response", err, utils.LogAttr("GUID", msgSeed), utils.LogAttr("seed", msgSeed))
 		}
 		return jsonResponse
 	}
@@ -161,10 +188,15 @@ func (rpccl *RPCConsumerLogs) AnalyzeWebSocketErrorAndGetFormattedMessage(webSoc
 // capped here.
 func (rpccl *RPCConsumerLogs) LogRequestAndResponse(module string, hasError bool, method, path, req, resp, msgSeed string, timeTaken time.Duration, err error) {
 	if hasError && err != nil {
-		utils.LavaFormatError(module, err, []utils.Attribute{{Key: "GUID", Value: msgSeed}, {Key: "timeTaken", Value: timeTaken}, {Key: "request", Value: req}, {Key: "response", Value: parser.CapStringLen(resp)}, {Key: "method", Value: method}, {Key: "path", Value: path}, {Key: "HasError", Value: hasError}}...)
+		utils.FormatError(module, err, []utils.Attribute{{Key: "GUID", Value: msgSeed}, {Key: "timeTaken", Value: timeTaken}, {Key: "request", Value: req}, {Key: "response", Value: parser.CapStringLen(resp)}, {Key: "method", Value: method}, {Key: "path", Value: path}, {Key: "HasError", Value: hasError}}...)
 		return
 	}
-	utils.LavaFormatDebug(module, []utils.Attribute{{Key: "GUID", Value: msgSeed}, {Key: "timeTaken", Value: timeTaken}, {Key: "request", Value: req}, {Key: "response", Value: parser.CapStringLen(resp)}, {Key: "method", Value: method}, {Key: "path", Value: path}, {Key: "HasError", Value: hasError}}...)
+	// A success is written at debug only, and the cap redacts a long resp before it cuts it
+	// (parser.CapStringLen): neither is worth doing for a line the level drops.
+	if !utils.IsDebugEnabled() {
+		return
+	}
+	utils.FormatDebug(module, []utils.Attribute{{Key: "GUID", Value: msgSeed}, {Key: "timeTaken", Value: timeTaken}, {Key: "request", Value: req}, {Key: "response", Value: parser.CapStringLen(resp)}, {Key: "method", Value: method}, {Key: "path", Value: path}, {Key: "HasError", Value: hasError}}...)
 }
 
 func (rpccl *RPCConsumerLogs) RecordEndToEndLatency(chainId string, apiInterface string, method string, latencyMs float64) {
@@ -246,5 +278,5 @@ func (rpccl *RPCConsumerLogs) LogTestMode(fiberCtx *fiber.Ctx) {
 	for header, HeaderVal := range headers {
 		st += fmt.Sprintf("Header %16s HeaderVal: %s\n", header, HeaderVal)
 	}
-	utils.LavaFormatInfo(st)
+	utils.FormatInfo(st)
 }

@@ -25,6 +25,10 @@ testutil/e2e/protocolLogs/
 debugging/
 testutil/e2e/logs/
 
+# Python
+__pycache__/
+*.pyc
+
 # Misc
 scripts/vars/
 rpcprovider.yml
@@ -58,6 +62,8 @@ config/health_examples/health_template_gen.yml
 
 # Release notes extracted from CHANGELOG.md by the release workflow
 .release-notes/
+# A lava-specs commit staged by scripts/fetch-lava-specs.sh.
+/lava-specs/
 
 agent_docs/
 /readme-docs/

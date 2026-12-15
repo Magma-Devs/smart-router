@@ -2,8 +2,13 @@ package grpcproxy
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
+	"runtime/debug"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gofiber/fiber/v2"
 	"github.com/improbable-eng/grpc-web/go/grpcweb"
@@ -13,13 +18,14 @@ import (
 	"golang.org/x/net/http2/h2c"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/health"
 	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
-type ProxyCallBack = func(ctx context.Context, method string, reqBody []byte) ([]byte, metadata.MD, error)
+// ProxyCallBack serves one unary call: the reply's bytes, its header metadata and its trailer
+// metadata, or the error status to end the call with.
+type ProxyCallBack = func(ctx context.Context, method string, reqBody []byte) (reply []byte, header, trailer metadata.MD, err error)
 
 // StreamProxyCallBack is the server-streaming counterpart of ProxyCallBack. It is
 // called before the unary callback for every incoming request.
@@ -41,6 +47,7 @@ type StreamResponse struct {
 	// Err, when set, is called once after Replies has closed. A non-nil error ends
 	// the client stream with that status instead of OK: the router gave the stream
 	// up rather than seeing it end, and the client should not take it for a normal end.
+	// An error that is a StreamEndTrailer sends its trailers with the status.
 	Err func() error
 
 	// Metadata is sent as response headers ahead of the first message. This is
@@ -56,55 +63,89 @@ type StreamResponse struct {
 	Close func()
 }
 
+// StreamEndTrailer is an error that ends a client's stream (StreamResponse.Err) with trailers sent
+// beside its status: the node's own, when the node ended the stream with a refusal the client gets
+// as the node wrote it, as a single-reply call's error carries the node's trailers (MAG-5853).
+type StreamEndTrailer interface {
+	error
+	StreamEndTrailer() metadata.MD
+}
+
 type HealthReporter interface {
 	IsHealthy() bool
+}
+
+// CallGate is asked about every call the proxy relays, with its method ("service/method") and
+// before any of its messages is read. A non-nil error refuses the call with that status, so a
+// client stream or a two-way stream is answered at once, even when its client sends nothing until
+// it gets a reply (MAG-5133).
+type CallGate = func(ctx context.Context, method string) error
+
+// ProxyOption configures NewGRPCProxyWithReflection.
+type ProxyOption func(*proxyOptions)
+
+type proxyOptions struct {
+	callGate           CallGate
+	requestObserver    RequestObserver
+	reflectionObserver ReflectionRequestObserver
+}
+
+// WithRequestObservers observes calls before admission and reflection streams at setup.
+func WithRequestObservers(request RequestObserver, reflection ReflectionRequestObserver) ProxyOption {
+	return func(o *proxyOptions) { o.requestObserver, o.reflectionObserver = request, reflection }
+}
+
+// WithCallGate has the proxy ask gate about every call it relays before reading it.
+func WithCallGate(gate CallGate) ProxyOption {
+	return func(o *proxyOptions) { o.callGate = gate }
 }
 
 // NewGRPCProxyWithReflection creates a gRPC proxy. A separate gRPC server answers
 // reflection, v1 and v1alpha, from reflectionSource, which is what lets tools like
 // grpcurl work against the router; without a source it answers for the reflection
-// services alone. Either way, no reflection request reaches cb.
+// services alone. Either way, no reflection request reaches cb. The same server answers
+// grpc.health.v1 from healthReporter, as the HTTP health check at healthCheckPath does.
 //
 // streamCallback is optional; when non-nil the proxy offers every request to it
 // first, so server-streaming methods are served as streams instead of being forced
 // through the single-message unary path.
-func NewGRPCProxyWithReflection(cb ProxyCallBack, healthCheckPath string, cmdFlags common.ConsumerCmdFlags, healthReporter HealthReporter, reflectionSource ReflectionSource, streamCallback StreamProxyCallBack, observers ...ReflectionRequestObserver) (*grpc.Server, *http.Server, error) {
-	var reflectionObserver ReflectionRequestObserver
-	if len(observers) > 0 {
-		reflectionObserver = observers[0]
+func NewGRPCProxyWithReflection(cb ProxyCallBack, healthCheckPath string, cmdFlags common.ConsumerCmdFlags, healthReporter HealthReporter, reflectionSource ReflectionSource, streamCallback StreamProxyCallBack, opts ...ProxyOption) (*grpc.Server, *http.Server, error) {
+	var options proxyOptions
+	for _, opt := range opts {
+		opt(&options)
 	}
-	return NewGRPCProxyWithObservers(cb, healthCheckPath, cmdFlags, healthReporter, reflectionSource, streamCallback, reflectionObserver, nil)
-}
-
-// NewGRPCProxyWithObservers adds one lifecycle around both streaming dispatch and
-// unary fallback. Dedicated health services remain outside customer accounting.
-func NewGRPCProxyWithObservers(cb ProxyCallBack, healthCheckPath string, cmdFlags common.ConsumerCmdFlags, healthReporter HealthReporter, reflectionSource ReflectionSource, streamCallback StreamProxyCallBack, reflectionObserver ReflectionRequestObserver, observer RequestObserver) (*grpc.Server, *http.Server, error) {
 	serverReceiveMaxMessageSize := grpc.MaxRecvMsgSize(common.GRPCMaxCallRecvMsgSize) // 512 MB instead of grpc-go's 4 MB default
-	proxyHandler := makeProxyFunc(cb, streamCallback)
-	if observer != nil {
-		proxyHandler = observeProxyRequests(proxyHandler, observer)
+	handlerForCalls := makeProxyFunc(cb, streamCallback, options.callGate)
+	if options.requestObserver != nil {
+		handlerForCalls = observeProxyRequests(handlerForCalls, options.requestObserver)
 	}
-	s := grpc.NewServer(grpc.UnknownServiceHandler(proxyHandler), grpc.ForceServerCodec(RawBytesCodec{}), serverReceiveMaxMessageSize)
-	grpc_health_v1.RegisterHealthServer(s, health.NewServer())
+	s := grpc.NewServer(grpc.UnknownServiceHandler(handlerForCalls), grpc.ForceServerCodec(RawBytesCodec{}), serverReceiveMaxMessageSize)
 
 	wrappedServer := grpcweb.WrapServer(s)
 
-	// Reflection gets a server of its own with the standard protobuf codec: the
-	// main server's RawBytesCodec cannot serialize reflection messages.
+	// The router's own services, reflection and health, get a server of their own with the
+	// standard protobuf codec: the main server's RawBytesCodec cannot read their messages.
 	if reflectionSource == nil {
 		reflectionSource = noUpstreamReflection{}
 	}
-	reflectionOptions := []grpc.ServerOption{serverReceiveMaxMessageSize}
-	if reflectionObserver != nil {
-		reflectionOptions = append(reflectionOptions, reflectionObserverOption(reflectionObserver))
+	serviceOptions := []grpc.ServerOption{serverReceiveMaxMessageSize}
+	if options.reflectionObserver != nil {
+		serviceOptions = append(serviceOptions, reflectionObserverOption(options.reflectionObserver))
 	}
-	reflectionGrpcServer := grpc.NewServer(reflectionOptions...)
-	RegisterReflection(reflectionGrpcServer, reflectionSource)
-	wrappedReflectionServer := grpcweb.WrapServer(reflectionGrpcServer)
+	ownServicesGrpcServer := grpc.NewServer(serviceOptions...)
+	RegisterReflection(ownServicesGrpcServer, reflectionSource)
+	grpc_health_v1.RegisterHealthServer(ownServicesGrpcServer, &listenerHealth{reporter: healthReporter})
+	wrappedOwnServicesServer := grpcweb.WrapServer(ownServicesGrpcServer)
 
 	handler := func(resp http.ResponseWriter, req *http.Request) {
-		// Set CORS headers
-		resp.Header().Set("Access-Control-Allow-Origin", cmdFlags.OriginFlag)
+		// Set CORS headers; a --cors-origin list answers with the caller's own origin when listed.
+		origin, send, vary := common.CORSAllowOrigin(cmdFlags.OriginFlag, req.Header.Get("Origin"))
+		if send {
+			resp.Header().Set("Access-Control-Allow-Origin", origin)
+		}
+		if vary {
+			resp.Header().Add("Vary", "Origin")
+		}
 
 		if req.Method == http.MethodOptions {
 			resp.Header().Set("Access-Control-Allow-Methods", cmdFlags.MethodsFlag)
@@ -135,9 +176,9 @@ func NewGRPCProxyWithObservers(cb ProxyCallBack, healthCheckPath string, cmdFlag
 			return
 		}
 
-		// Route reflection requests to the dedicated reflection server
-		if isReflectionRequest(req.URL.Path) {
-			wrappedReflectionServer.ServeHTTP(resp, req)
+		// Reflection and health are answered by the router itself.
+		if isReflectionRequest(req.URL.Path) || isHealthRequest(req.URL.Path) {
+			wrappedOwnServicesServer.ServeHTTP(resp, req)
 			return
 		}
 
@@ -151,22 +192,83 @@ func NewGRPCProxyWithObservers(cb ProxyCallBack, healthCheckPath string, cmdFlag
 	return s, httpServer, nil
 }
 
-func makeProxyFunc(callBack ProxyCallBack, streamCallBack StreamProxyCallBack) grpc.StreamHandler {
-	return func(srv interface{}, stream grpc.ServerStream) error {
+// HandlerFailedMessage is all a caller is told when the router fails while handling its request:
+// the details go to the router's log, under the request id the caller gets in router-guid.
+const HandlerFailedMessage = "the router failed to handle the request"
+
+// NoMethodNameMessage is what a caller is told when the call reaches the router without the method
+// name gRPC gives every call: the router's own failure.
+const NoMethodNameMessage = "unable to get method name"
+
+func makeProxyFunc(callBack ProxyCallBack, streamCallBack StreamProxyCallBack, callGate CallGate) grpc.StreamHandler {
+	handle := proxyHandler(callBack, streamCallBack, callGate)
+	return func(srv interface{}, stream grpc.ServerStream) (err error) {
+		// The request id is set here, before anything runs, so a failure below is logged and
+		// answered under the id the request's own log lines carry: the callbacks keep it.
+		ctx := stream.Context()
+		guid, found := utils.GetUniqueIdentifier(ctx)
+		if !found {
+			guid = utils.GenerateUniqueIdentifier()
+			ctx = utils.WithUniqueIdentifier(ctx, guid)
+		}
 		// currently the callback function does not account for headers.
 		methodName, ok := grpc.MethodFromServerStream(stream)
 		if !ok {
-			return status.Error(codes.Unavailable, "unable to get method name")
+			// The router's own failure, not the request's: INTERNAL, ROUTER_FAULT, with the request
+			// id (MAG-5131).
+			msgSeed := strconv.FormatUint(guid, 10)
+			utils.FormatError("gRPC call carries no method name", nil, utils.LogAttr("GUID", msgSeed))
+			trailer := metadata.MD{}
+			reply := RouterReplyError(trailer, codes.Internal, NoMethodNameMessage, routerErrorRouterFault, msgSeed)
+			stream.SetTrailer(trailer)
+			return reply
+		}
+		defer func() {
+			if failure := recover(); failure != nil {
+				err = handlerFailed(ctx, stream, methodName, failure)
+			}
+		}()
+		return handle(ctx, stream, methodName)
+	}
+}
+
+// handlerFailed answers a call whose handling stopped with a panic: INTERNAL with
+// HandlerFailedMessage, the router's own failure (ROUTER_FAULT, RouterReplyStatus), and the request
+// id in router-guid, while the failure and its stack go to the router's log at ERROR under that id.
+// The server keeps serving every other call.
+func handlerFailed(ctx context.Context, stream grpc.ServerStream, methodName string, failure any) error {
+	guid, _ := utils.GetUniqueIdentifier(ctx)
+	utils.FormatError("gRPC handler failed", fmt.Errorf("%v", failure),
+		utils.LogAttr("GUID", ctx),
+		utils.LogAttr("method", methodName),
+		utils.LogAttr("stack", string(debug.Stack())),
+	)
+	msgSeed := strconv.FormatUint(guid, 10)
+	trailer := metadata.MD{}
+	reply := RouterReplyError(trailer, codes.Internal, HandlerFailedMessage, routerErrorRouterFault, msgSeed)
+	stream.SetTrailer(trailer)
+	return reply
+}
+
+// proxyHandler serves one call: it refuses a call the router does not serve (callGate), reads the
+// request, offers it to the stream callback, and hands it to the unary callback when that callback
+// does not take it. ctx carries the request id.
+func proxyHandler(callBack ProxyCallBack, streamCallBack StreamProxyCallBack, callGate CallGate) func(ctx context.Context, stream grpc.ServerStream, methodName string) error {
+	return func(ctx context.Context, stream grpc.ServerStream, methodName string) error {
+		method := methodName[1:] // strip first '/' of the method name
+		if callGate != nil {
+			if err := callGate(ctx, method); err != nil {
+				return err
+			}
 		}
 		var reqBytes []byte
 		err := stream.RecvMsg(&reqBytes)
 		if err != nil {
 			return err
 		}
-		method := methodName[1:] // strip first '/' of the method name
 
 		if streamCallBack != nil {
-			streamResponse, streamErr := streamCallBack(stream.Context(), method, reqBytes)
+			streamResponse, streamErr := streamCallBack(ctx, method, reqBytes)
 			if streamErr != nil {
 				return streamErr
 			}
@@ -177,26 +279,84 @@ func makeProxyFunc(callBack ProxyCallBack, streamCallBack StreamProxyCallBack) g
 			// to the unary path, which is the whole of the pre-streaming behaviour.
 		}
 
-		respBytes, md, err := callBack(stream.Context(), method, reqBytes)
+		// The router relays one request message per call. A client that sends a second one is
+		// streaming its requests, which the router does not serve, and an answer to the first
+		// alone would drop the rest without a word (MAG-5133). The read runs beside the relay, so
+		// a single-message call waits for nothing extra: its client closed its side with the
+		// message, and the read ends at once.
+		sentMore := make(chan bool, 1)
+		go func() {
+			var next []byte
+			sentMore <- stream.RecvMsg(&next) == nil
+		}()
+
+		respBytes, md, trailer, err := callBack(ctx, method, reqBytes)
 
 		md = lowercaseMetadata(md)
+		trailer = lowercaseMetadata(trailer)
+
+		if clientSentMore(sentMore) {
+			// The first message was relayed, so the reply metadata names the request: its id, as
+			// every other refusal carries it, goes out in the trailers with the refusal, and so does
+			// the router error, REQUEST_REFUSED (RouterReplyError). The id is the one the relay's
+			// reply names, or the call's own when it names none. A write's outcome and hash in that
+			// metadata are in the refusal's detail too: the first message was relayed, so a write
+			// in it may have run.
+			var msgSeed string
+			if ids := md.Get(common.GUID_HEADER_NAME); len(ids) > 0 {
+				msgSeed = ids[0]
+			} else {
+				guid, _ := utils.GetUniqueIdentifier(ctx)
+				msgSeed = strconv.FormatUint(guid, 10)
+			}
+			refusal := RouterReplyError(md, codes.Unimplemented, common.UnservedGRPCCallError.Error(), routerErrorRequestRefused, msgSeed)
+			stream.SetTrailer(md)
+			return refusal
+		}
 
 		if err != nil {
 			// On error the handler returns no message, so gRPC sends a trailers-only response — SetHeader
 			// metadata is unreliable there, but trailers are always flushed with the status. Attach the
-			// reply metadata (e.g. lava-cross-validation-* failure headers) as trailers so error responses
-			// still carry it, matching the success path's SetHeader. Skipped when empty, so non-CV errors
-			// are unchanged.
-			if len(md) > 0 {
-				stream.SetTrailer(md)
+			// reply metadata (e.g. router-cross-validation-* failure headers) as trailers so error responses
+			// still carry it, matching the success path's SetHeader, together with the node's own
+			// trailers. Skipped when empty, so errors with neither are unchanged.
+			if all := metadata.Join(md, trailer); len(all) > 0 {
+				stream.SetTrailer(all)
 			}
 			return err
 		}
 
 		if err := stream.SetHeader(md); err != nil {
-			utils.LavaFormatError("Got error when setting header", err, utils.LogAttr("headers", utils.RedactHeaders(md)))
+			utils.FormatError("Got error when setting header", err, utils.LogAttr("headers", utils.RedactHeaders(md)))
+		}
+		// A node's trailers reach the client as trailers, sent with the status after the message.
+		if len(trailer) > 0 {
+			stream.SetTrailer(trailer)
 		}
 		return stream.SendMsg(respBytes)
+	}
+}
+
+// secondMessageWait bounds how long a reply waits for the read beside it, when that read has not
+// ended by the time the reply is ready: a client that has neither closed its side nor sent more.
+var secondMessageWait = 50 * time.Millisecond
+
+// clientSentMore reports whether the read beside the relay found a second request message. A read
+// still open when the reply is ready gets secondMessageWait to end: a single-message call ends it
+// at once, and a client streaming its requests sends its next one.
+func clientSentMore(sentMore <-chan bool) bool {
+	select {
+	case more := <-sentMore:
+		return more
+	default:
+	}
+	timer := time.NewTimer(secondMessageWait)
+	defer timer.Stop()
+	select {
+	case more := <-sentMore:
+		return more
+	case <-timer.C:
+		return false
 	}
 }
 
@@ -217,7 +377,7 @@ func serveServerStream(stream grpc.ServerStream, response *StreamResponse) error
 
 	if len(response.Metadata) > 0 {
 		if err := stream.SetHeader(lowercaseMetadata(response.Metadata)); err != nil {
-			utils.LavaFormatError("Got error when setting stream header", err, utils.LogAttr("headers", utils.RedactHeaders(response.Metadata)))
+			utils.FormatError("Got error when setting stream header", err, utils.LogAttr("headers", utils.RedactHeaders(response.Metadata)))
 		}
 	}
 
@@ -230,10 +390,17 @@ func serveServerStream(stream grpc.ServerStream, response *StreamResponse) error
 			return status.FromContextError(ctx.Err()).Err()
 		case msg, open := <-response.Replies:
 			if !open {
-				if response.Err != nil {
-					return response.Err()
+				if response.Err == nil {
+					return nil
 				}
-				return nil
+				err := response.Err()
+				var withTrailer StreamEndTrailer
+				if errors.As(err, &withTrailer) {
+					if trailer := withTrailer.StreamEndTrailer(); len(trailer) > 0 {
+						stream.SetTrailer(trailer)
+					}
+				}
+				return err
 			}
 			if err := stream.SendMsg(msg); err != nil {
 				return err
@@ -256,7 +423,7 @@ type RawBytesCodec struct{}
 func (RawBytesCodec) Marshal(v interface{}) ([]byte, error) {
 	bytes, ok := v.([]byte)
 	if !ok {
-		return nil, utils.LavaFormatError("cannot encode type", nil, utils.Attribute{Key: "v", Value: v})
+		return nil, utils.FormatError("cannot encode type", nil, utils.Attribute{Key: "v", Value: v})
 	}
 	return bytes, nil
 }
@@ -264,18 +431,23 @@ func (RawBytesCodec) Marshal(v interface{}) ([]byte, error) {
 func (RawBytesCodec) Unmarshal(data []byte, v interface{}) error {
 	bufferPtr, ok := v.(*[]byte)
 	if !ok {
-		return utils.LavaFormatDebug("cannot decode into type", utils.LogAttr("v", v), utils.LogAttr("data", data))
+		return utils.FormatDebug("cannot decode into type", utils.LogAttr("v", v), utils.LogAttr("data", data))
 	}
 	*bufferPtr = data
 	return nil
 }
 
 func (RawBytesCodec) Name() string {
-	return "lava/grpc-proxy-codec"
+	return "router/grpc-proxy-codec"
 }
 
 func (RawBytesCodec) String() string {
 	return RawBytesCodec{}.Name()
+}
+
+// isHealthRequest reports whether path is a call to the gRPC health service.
+func isHealthRequest(path string) bool {
+	return strings.HasPrefix(path, "/"+grpc_health_v1.Health_ServiceDesc.ServiceName+"/")
 }
 
 // isReflectionRequest checks if the request path is for gRPC reflection service

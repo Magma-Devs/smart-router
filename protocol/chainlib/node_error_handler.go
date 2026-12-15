@@ -2,6 +2,7 @@ package chainlib
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"regexp"
@@ -11,17 +12,13 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcclient"
 	"github.com/magma-Devs/smart-router/protocol/common"
-	"github.com/magma-Devs/smart-router/protocol/lavasession"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	"google.golang.org/grpc/status"
 
 	"github.com/itchyny/gojq"
 	"github.com/magma-Devs/smart-router/utils"
 )
-
-// NewSolanaNonRetryableError creates an error wrapping a LavaError with non-retryable classification.
-func NewSolanaNonRetryableError(err error) error {
-	return common.NewLavaError(common.LavaErrorChainSolanaMissingLongTerm, err.Error())
-}
 
 // ExtractNodeErrorDetails extracts the numeric error code and canonical message from a node error.
 // It handles three error shapes in priority order:
@@ -30,7 +27,7 @@ func NewSolanaNonRetryableError(err error) error {
 //  3. Raw HTTP status code        — extracts the HTTP status integer
 //
 // "HTTP-wrapped" means either HTTP error the router produces: rpcclient.HTTPError from the
-// chainlib proxies and *lavasession.HTTPStatusError from the direct senders (see httpErrorParts).
+// chainlib proxies and *routersession.HTTPStatusError from the direct senders (see httpErrorParts).
 // The direct one used to reach none of the three steps, so a direct-path 5xx carrying a JSON-RPC
 // error body was classified by its status line alone and its body's code was never read.
 //
@@ -68,7 +65,9 @@ func ExtractNodeErrorDetails(nodeError error) (errorCode int, errorMessage strin
 	// 1. HTTP-wrapped JSON-RPC body — the richest source, check first.
 	if jsonMsg := TryRecoverNodeErrorFromClientError(nodeError); jsonMsg != nil && jsonMsg.Error != nil {
 		if jsonMsg.Error.Message != "" {
-			errorMessage = jsonMsg.Error.Message
+			// With an internal error's data, as the reply's reader reads it inside a 2xx:
+			// CometBFT answers a GET URI request's failure with HTTP 500 and the same body (MAG-5325).
+			errorMessage = common.JSONRPCErrorText(jsonMsg.Error.Code, jsonMsg.Error.Message, jsonMsg.Error.Data)
 		}
 		// When the wrapping HTTPError carries a non-2xx status, prepend it
 		// so HTTPStatusContains(N) can fire. CodeEquals matchers run before
@@ -99,7 +98,7 @@ func ExtractNodeErrorDetails(nodeError error) (errorCode int, errorMessage strin
 	return 0, errorMessage
 }
 
-// ClassifyNodeError classifies a node error into a LavaError using the error registry.
+// ClassifyNodeError classifies a node error into a RouterError using the error registry.
 // It extracts error codes and messages from JSON-RPC, gRPC, and HTTP errors,
 // then delegates to common.ClassifyError for two-tier classification.
 //
@@ -107,7 +106,7 @@ func ExtractNodeErrorDetails(nodeError error) (errorCode int, errorMessage strin
 //   - nodeError: the error from the node
 //   - chainFamily: the chain family for Tier 2 lookups (use -1 if unknown)
 //   - transport: the transport type for Tier 1 generic matcher partitioning
-func ClassifyNodeError(nodeError error, chainFamily common.ChainFamily, transport common.TransportType) *common.LavaError {
+func ClassifyNodeError(nodeError error, chainFamily common.ChainFamily, transport common.TransportType) *common.RouterError {
 	classified, _, _ := ClassifyNodeErrorWithDetails(nodeError, chainFamily, transport)
 	return classified
 }
@@ -116,13 +115,19 @@ func ClassifyNodeError(nodeError error, chainFamily common.ChainFamily, transpor
 // error code and inner error message extracted from the raw node error. Callers that
 // emit structured logs should prefer this so they don't lose the precise code/message
 // that classification already computed. Returns (nil, 0, "") when nodeError is nil.
-func ClassifyNodeErrorWithDetails(nodeError error, chainFamily common.ChainFamily, transport common.TransportType) (*common.LavaError, int, string) {
+func ClassifyNodeErrorWithDetails(nodeError error, chainFamily common.ChainFamily, transport common.TransportType) (*common.RouterError, int, string) {
+	return ClassifyNodeErrorWithDetailsIn(nodeError, common.FamilyScope(chainFamily), transport)
+}
+
+// ClassifyNodeErrorWithDetailsIn is ClassifyNodeErrorWithDetails for a chain known by its scope
+// (common.ChainScopeOf), as common.ClassifyErrorIn is common.ClassifyError's.
+func ClassifyNodeErrorWithDetailsIn(nodeError error, scope common.ChainScope, transport common.TransportType) (*common.RouterError, int, string) {
 	if nodeError == nil {
 		return nil, 0, ""
 	}
 	connError := common.DetectConnectionError(nodeError)
 	errorCode, errorMessage := ExtractNodeErrorDetails(nodeError)
-	return common.ClassifyError(connError, chainFamily, transport, errorCode, errorMessage), errorCode, errorMessage
+	return common.ClassifyErrorIn(connError, scope, transport, errorCode, errorMessage), errorCode, errorMessage
 }
 
 // IsUnsupportedMethodError checks if an error indicates an unsupported method.
@@ -144,32 +149,17 @@ func IsUnsupportedMethodError(nodeError error) bool {
 	return false
 }
 
-// IsUnsupportedMethodErrorType checks if an error wraps a LavaError with unsupported method SubCategory.
+// IsUnsupportedMethodErrorType checks if an error wraps a RouterError with unsupported method SubCategory.
 func IsUnsupportedMethodErrorType(err error) bool {
-	if le := common.AsLavaError(err); le != nil {
+	if le := common.AsRouterError(err); le != nil {
 		return le.SubCategory.IsUnsupportedMethod()
 	}
 	return false
 }
 
-// IsSolanaNonRetryableError checks if an error indicates a Solana error that should not be retried.
-// Covers -32009 (missing in long-term storage) and -32602 (invalid params).
-// Note: -32007 (ledger jump) IS retryable as another provider may have the data.
-func IsSolanaNonRetryableError(nodeError error) bool {
-	if nodeError == nil {
-		return false
-	}
-	classified := ClassifyNodeError(nodeError, common.ChainFamilySolana, common.TransportJsonRPC)
-	switch classified {
-	case common.LavaErrorChainSolanaMissingLongTerm, common.LavaErrorUserInvalidParams:
-		return true
-	}
-	return false
-}
-
-// IsSolanaNonRetryableErrorType checks if an error wraps a non-retryable LavaError.
+// IsSolanaNonRetryableErrorType checks if an error wraps a non-retryable RouterError.
 func IsSolanaNonRetryableErrorType(err error) bool {
-	if le := common.AsLavaError(err); le != nil {
+	if le := common.AsRouterError(err); le != nil {
 		return !le.Retryable
 	}
 	return false
@@ -189,6 +179,16 @@ func ShouldRetryErrorWithContext(err error, chainFamily common.ChainFamily, tran
 		return false
 	}
 
+	// A call type the router does not serve is refused the same by every provider (MAG-5133).
+	if errors.Is(err, common.UnservedGRPCCallError) {
+		return false
+	}
+	// A refused HTTP request is a transport rate limit even when its JSON-RPC
+	// body reuses a permanent code such as -32005. Another provider may answer.
+	if errors.Is(err, common.StatusCodeError429) {
+		return true
+	}
+
 	// Check wrapped error types (these wrap the original error with retry intent)
 	if IsUnsupportedMethodErrorType(err) {
 		return false
@@ -199,7 +199,7 @@ func ShouldRetryErrorWithContext(err error, chainFamily common.ChainFamily, tran
 
 	// Classify using the registry with chain-specific and transport-specific matchers
 	classified := ClassifyNodeError(err, chainFamily, transport)
-	if classified != nil && classified != common.LavaErrorUnknown {
+	if classified != nil && classified != common.RouterErrorUnknown {
 		// Unsupported methods are never retried regardless of Retryable flag
 		if classified.SubCategory.IsUnsupportedMethod() {
 			return false
@@ -211,7 +211,21 @@ func ShouldRetryErrorWithContext(err error, chainFamily common.ChainFamily, tran
 	return true
 }
 
-type genericErrorHandler struct{}
+// genericErrorHandler names the node at nodeURL, when it is set, in the errors it logs and returns
+// (named).
+type genericErrorHandler struct {
+	nodeName, nodeURL string
+}
+
+// named is err with the node named as relay_end names an upstream: its provider's name, or its
+// url's fingerprint, where Go names its host (metrics.NodeError). The error is classified as the
+// node gave it: errors.Is and errors.As reach it through the name, a type switch does not.
+func (geh *genericErrorHandler) named(err error) error {
+	if geh == nil || geh.nodeURL == "" {
+		return err
+	}
+	return metrics.NodeError(err, geh.nodeName, geh.nodeURL)
+}
 
 func (geh *genericErrorHandler) handleConnectionError(err error) error {
 	// Generic error message
@@ -219,24 +233,24 @@ func (geh *genericErrorHandler) handleConnectionError(err error) error {
 
 	// Only shapes common.DetectConnectionError does not name get here: handleAndClassify calls this
 	// on its Unknown branch alone, and the timeouts, refusals, EOF, DNS failures and the
-	// http-served-as-https reply are classified there first (MAG-4242), as connection LavaErrors.
+	// http-served-as-https reply are classified there first (MAG-4242), as connection RouterErrors.
 	switch {
 	case err == net.ErrWriteToConnected:
-		return utils.LavaFormatProduction(genericMsg+", Reason: Write to connected connection", nil)
+		return utils.FormatProduction(genericMsg+", Reason: Write to connected connection", nil)
 	case err == net.ErrClosed:
-		return utils.LavaFormatProduction(genericMsg+", Reason: Operation on closed connection", nil)
+		return utils.FormatProduction(genericMsg+", Reason: Operation on closed connection", nil)
 	}
 
 	if _, ok := err.(*net.OpError); ok {
 		// Handle the OpError cases the detector does not name without exposing specific details
-		return utils.LavaFormatProduction(genericMsg+", Reason: Network operation error", nil)
+		return utils.FormatProduction(genericMsg+", Reason: Network operation error", nil)
 	}
 
 	// Mask IP addresses and potential secrets in the error message, and check if any secret was found
-	maskedError, foundSecret := maskSensitiveInfo(err.Error())
+	maskedError, foundSecret := maskSensitiveInfo(geh.named(err).Error())
 	if foundSecret {
 		// Log or handle the case when a secret was found, if necessary
-		utils.LavaFormatProduction(genericMsg+maskedError, nil)
+		utils.FormatProduction(genericMsg+maskedError, nil)
 	}
 	return nil
 }
@@ -265,12 +279,12 @@ func maskSensitiveInfo(errMsg string) (string, bool) {
 // is received, preserving pre-existing behavior for unrecognised error shapes.
 func (geh *genericErrorHandler) handleGenericErrors(ctx context.Context, nodeError error) error {
 	if nodeError == context.DeadlineExceeded || ctx.Err() == context.DeadlineExceeded {
-		return utils.LavaFormatProduction("Provider Failed Sending Message", common.ContextDeadlineExceededError)
+		return utils.FormatProduction("Provider Failed Sending Message", common.ContextDeadlineExceededError)
 	}
 	retError := geh.handleConnectionError(nodeError)
 	if retError != nil {
 		// printing the original error as  it was masked for the consumer to not see the private information such as ip address etc..
-		utils.LavaFormatProduction("Original Node Error", nodeError)
+		utils.FormatProduction("Original Node Error", geh.named(nodeError))
 	}
 	return retError
 }
@@ -282,7 +296,7 @@ func (geh *genericErrorHandler) HandleStatusError(statusCode int, strict bool) e
 func (geh *genericErrorHandler) HandleJSONFormatError(replyData []byte) error {
 	_, err := gojq.Parse(string(replyData))
 	if err != nil {
-		return utils.LavaFormatError("Rest reply is not in JSON format", err, utils.Attribute{Key: "reply.Data", Value: string(replyData)})
+		return utils.FormatError("Rest reply is not in JSON format", err, utils.Attribute{Key: "reply.Data", Value: string(replyData)})
 	}
 	return nil
 }
@@ -317,14 +331,14 @@ func (geh *genericErrorHandler) ValidateRequestAndResponseIds(nodeMessageID json
 }
 
 // httpErrorParts returns the status and body of either HTTP error the router produces:
-// rpcclient.HTTPError, from the chainlib proxies, and *lavasession.HTTPStatusError, from the
+// rpcclient.HTTPError, from the chainlib proxies, and *routersession.HTTPStatusError, from the
 // direct senders. Both are matched by type, not through wrapping, as the rpcclient one always
 // was: an error the direct path already classified and wrapped keeps the verdict it was given.
 func httpErrorParts(err error) (statusCode int, body []byte, ok bool) {
 	switch httpError := err.(type) {
 	case rpcclient.HTTPError:
 		return httpError.StatusCode, httpError.Body, true
-	case *lavasession.HTTPStatusError:
+	case *routersession.HTTPStatusError:
 		if httpError != nil {
 			return httpError.StatusCode, httpError.Body, true
 		}
@@ -339,7 +353,7 @@ func TryRecoverNodeErrorFromClientError(nodeErr error) *rpcclient.JsonrpcMessage
 		jsonMessage := &rpcclient.JsonrpcMessage{}
 		err := json.Unmarshal(body, jsonMessage)
 		if err == nil {
-			utils.LavaFormatDebug("Successfully recovered HTTPError to node message", utils.LogAttr("jsonMessage", jsonMessage))
+			utils.FormatDebug("Successfully recovered HTTPError to node message", utils.LogAttr("jsonMessage", jsonMessage))
 			return jsonMessage
 		}
 	}
@@ -349,24 +363,24 @@ func TryRecoverNodeErrorFromClientError(nodeErr error) *rpcclient.JsonrpcMessage
 // emitClassificationTelemetry emits structured log + metric for a node
 // failure, respecting the single-log invariant: if a downstream handler
 // already logged the same failure via a different path (e.g.
-// LavaFormatProduction inside handleGenericErrors), we emit the metric
+// FormatProduction inside handleGenericErrors), we emit the metric
 // only and skip our structured log so each failure produces at most one
 // log line.
 //
 // Passing alreadyLoggedElsewhere=true is the "metric-only" path; passing
 // false is the "log + metric" path.
-func emitClassificationTelemetry(nodeError error, classified *common.LavaError, chainID string, errorCode int, errorMessage string, alreadyLoggedElsewhere bool) {
+func emitClassificationTelemetry(nodeError error, classified *common.RouterError, chainID string, origin common.ErrorOrigin, errorCode int, errorMessage string, alreadyLoggedElsewhere bool) {
 	if alreadyLoggedElsewhere {
-		common.EmitErrorMetric(classified, chainID)
+		common.EmitErrorMetric(classified, chainID, origin)
 		return
 	}
-	_ = common.LogCodedError("provider node error", nodeError, classified, chainID, errorCode, errorMessage)
+	_ = common.LogCodedError("provider node error", nodeError, classified, chainID, origin, errorCode, errorMessage)
 }
 
 // handleAndClassify is the shared error handling path for all transports.
 // It composes three steps:
 //
-//  1. Classify — extract code/message and resolve to a *LavaError.
+//  1. Classify — extract code/message and resolve to a *RouterError.
 //  2. Route    — classified errors return immediately wrapped; Unknown
 //     errors fall through to handleGenericErrors for IP masking /
 //     transport-specific handling.
@@ -374,50 +388,79 @@ func emitClassificationTelemetry(nodeError error, classified *common.LavaError, 
 //     (see emitClassificationTelemetry for the single-log invariant).
 //
 // The Unknown branch is load-bearing: handleGenericErrors may log via
-// LavaFormatProduction for recognised connection shapes, and its return
+// FormatProduction for recognised connection shapes, and its return
 // value controls whether the caller falls back to the raw error. Callers
 // of HandleNodeError treat a nil return as "fall back to raw err" — see
 // jsonRPC.go: `if parsedError != nil { return parsedError } return err`.
-func handleAndClassify(ctx context.Context, nodeError error, transport common.TransportType, chainFamily common.ChainFamily, chainID string, geh *genericErrorHandler) error {
+func handleAndClassify(ctx context.Context, nodeError error, transport common.TransportType, chainFamily common.ChainFamily, chainID string, apiInterface string, geh *genericErrorHandler) error {
 	// Step 1: classify. Use the details variant so log/metric carries the
 	// real JSON-RPC / gRPC / HTTP code and the inner error message.
-	classified, errorCode, errorMessage := ClassifyNodeErrorWithDetails(nodeError, chainFamily, transport)
+	classified, errorCode, errorMessage := ClassifyNodeErrorWithDetailsIn(nodeError, handlerScope(chainFamily, chainID), transport)
+	// Who sent the attempt is the ctx's tag: the router's own checks tag theirs (MAG-5598).
+	origin := common.ErrorOriginOf(ctx, apiInterface)
 
 	// Step 2 + 3 (classified path): log + metric here, wrap, return.
 	// handleGenericErrors is not reached on this branch.
-	if classified != common.LavaErrorUnknown {
-		emitClassificationTelemetry(nodeError, classified, chainID, errorCode, errorMessage, false /* not already logged */)
-		return common.NewLavaError(classified, nodeError.Error())
+	// The log line and the error returned name the node as the handler names it; the classification
+	// above read the error as the node gave it.
+	named := geh.named(nodeError)
+	errorMessage = common.NodeAddressAsIn(named, errorMessage)
+	if classified != common.RouterErrorUnknown {
+		emitClassificationTelemetry(named, classified, chainID, origin, errorCode, errorMessage, false /* not already logged */)
+		return common.NewRouterError(classified, named.Error())
 	}
 
 	// Step 2 (Unknown path): delegate to handleGenericErrors. A non-nil
 	// return means it recognised a connection pattern and logged via
-	// LavaFormatProduction; a nil return means it didn't recognise the
+	// FormatProduction; a nil return means it didn't recognise the
 	// shape and the caller should fall back to the raw error.
 	parsed := geh.handleGenericErrors(ctx, nodeError)
 
 	// Step 3 (Unknown path): emit telemetry once. If handleGenericErrors
 	// logged, we take the metric-only path to preserve the single-log
 	// invariant; otherwise we emit our structured log as the sole entry.
-	emitClassificationTelemetry(nodeError, classified, chainID, errorCode, errorMessage, parsed != nil)
+	emitClassificationTelemetry(named, classified, chainID, origin, errorCode, errorMessage, parsed != nil)
 	return parsed
 }
 
-// nodeErrorHandler classifies a node's error by the transport its proxy speaks: REST and
-// GraphQL classify as REST, JSON-RPC and Tendermint as JSON-RPC, gRPC as gRPC.
-type nodeErrorHandler struct {
-	genericErrorHandler
-	transport   common.TransportType
-	chainFamily common.ChainFamily
-	chainID     string
+// handlerScope is the scope a chain proxy's error handler reads a node's error in: its chain's family,
+// and the EVM node software's rows wherever the chain serves EVM JSON-RPC, by its family or by its
+// spec (common.ChainScopeOf), as the router's direct senders read it. A chain of another family whose
+// spec enables eth_sendRawTransaction, such as Sei on the Cosmos SDK family, writes geth's words
+// (MAG-5489, MAG-5854).
+func handlerScope(chainFamily common.ChainFamily, chainID string) common.ChainScope {
+	scope := common.FamilyScope(chainFamily)
+	if chainID != "" && common.ChainScopeOf(chainID).ServesEVMJSONRPC {
+		scope.ServesEVMJSONRPC = true
+	}
+	return scope
 }
 
-func newNodeErrorHandler(transport common.TransportType, chainID string) *nodeErrorHandler {
-	return &nodeErrorHandler{transport: transport, chainFamily: common.GetChainFamilyOrDefault(chainID), chainID: chainID}
+// nodeErrorHandler classifies a node's error by the transport its proxy speaks: REST and
+// GraphQL classify as REST, JSON-RPC and Tendermint as JSON-RPC, gRPC as gRPC. apiInterface is
+// the proxy's own interface, which the error counter records: the transport is not one-to-one
+// with it (MAG-5598).
+type nodeErrorHandler struct {
+	genericErrorHandler
+	transport    common.TransportType
+	chainFamily  common.ChainFamily
+	chainID      string
+	apiInterface string
+}
+
+func newNodeErrorHandler(transport common.TransportType, chainID string, apiInterface string) *nodeErrorHandler {
+	return &nodeErrorHandler{transport: transport, chainFamily: common.GetChainFamilyOrDefault(chainID), chainID: chainID, apiInterface: apiInterface}
+}
+
+// forNode is the handler naming the node at nodeURL, of the provider name, in the errors it logs
+// and returns (genericErrorHandler.named).
+func (neh *nodeErrorHandler) forNode(name, nodeURL string) *nodeErrorHandler {
+	neh.nodeName, neh.nodeURL = name, nodeURL
+	return neh
 }
 
 func (neh *nodeErrorHandler) HandleNodeError(ctx context.Context, nodeError error) error {
-	return handleAndClassify(ctx, nodeError, neh.transport, neh.chainFamily, neh.chainID, &neh.genericErrorHandler)
+	return handleAndClassify(ctx, nodeError, neh.transport, neh.chainFamily, neh.chainID, neh.apiInterface, &neh.genericErrorHandler)
 }
 
 type ErrorHandler interface {

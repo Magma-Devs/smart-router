@@ -23,8 +23,8 @@ func TestSanitizeForeignCacheReplyDropsIdentityMetadataAndSignatures(t *testing.
 		FinalizedBlocksHashes: []byte(`{"1200":"0xabc"}`),
 		Metadata: []pairingtypes.Metadata{
 			// router-lineage identity headers
-			{Name: "Lava-Provider-Address", Value: "lava@provider1"},
-			{Name: "lava-cross-validation-all-providers", Value: "lava@p1,lava@p2"},
+			{Name: "Router-Provider-Address", Value: "provider@provider1"},
+			{Name: "router-cross-validation-all-providers", Value: "provider@p1,provider@p2"},
 			// arbitrary upstream provider-identifying headers no denylist could enumerate
 			{Name: "X-Provider-ID", Value: "prov-42"},
 			{Name: "X-Backend", Value: "geth-fra-03"},
@@ -119,13 +119,13 @@ func TestSanitizeForeignCacheReplyAppliesTheSpecsReplyDirectives(t *testing.T) {
 			{Name: "Content-Type", Value: "application/json"},
 			{Name: "X-Aptos-Ledger-Version", Value: "7479307940"},
 			{Name: "X-Aptos-Chain-Id", Value: "1"},
-			{Name: "Lava-Provider-Address", Value: "lava@provider1"},
+			{Name: "Router-Provider-Address", Value: "provider@provider1"},
 			{Name: "Server", Value: "cloudflare"},
 		},
 	}
 	interfaceDirectives := []*spectypes.Header{
 		{Name: "x-aptos-ledger-version", Kind: spectypes.Header_pass_reply},
-		{Name: "lava-provider-address", Kind: spectypes.Header_pass_reply},
+		{Name: "router-provider-address", Kind: spectypes.Header_pass_reply},
 	}
 	collectionDirectives := []*spectypes.Header{
 		{Name: "x-aptos-chain-id", Kind: spectypes.Header_pass_both},
@@ -138,6 +138,26 @@ func TestSanitizeForeignCacheReplyAppliesTheSpecsReplyDirectives(t *testing.T) {
 		{Name: "X-Aptos-Ledger-Version", Value: "7479307940"},
 		{Name: "X-Aptos-Chain-Id", Value: "1"},
 	}, reply.Metadata)
+}
+
+// A gRPC reply's trailers (MAG-5129) cross the trust boundary under the same filter as its
+// headers: a foreign entry's trailers keep only what the spec passes, and nothing the router owns.
+func TestSanitizeForeignCacheReplyFiltersTrailersLikeHeaders(t *testing.T) {
+	reply := &pairingtypes.RelayReply{
+		Trailers: []pairingtypes.Metadata{
+			{Name: "x-sui-checkpoint-height", Value: "346536121"},
+			{Name: "router-provider-address", Value: "provider@provider1"},
+			{Name: "x-backend", Value: "fullnode-fra-03"},
+		},
+	}
+	directives := []*spectypes.Header{
+		{Name: "x-sui-checkpoint-height", Kind: spectypes.Header_pass_reply},
+		{Name: "router-provider-address", Kind: spectypes.Header_pass_reply},
+	}
+
+	SanitizeForeignCacheReply(reply, directives)
+
+	require.Equal(t, []pairingtypes.Metadata{{Name: "x-sui-checkpoint-height", Value: "346536121"}}, reply.Trailers)
 }
 
 func TestSanitizeForeignCacheReplyNilAndEmptySafe(t *testing.T) {

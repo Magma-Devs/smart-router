@@ -11,8 +11,8 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
-	"github.com/magma-Devs/smart-router/protocol/lavasession"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	"github.com/magma-Devs/smart-router/utils"
 	"github.com/magma-Devs/smart-router/utils/rand"
 	"github.com/prometheus/client_golang/prometheus"
@@ -89,7 +89,7 @@ func TestCustomerTelemetryHTTPReconciles(t *testing.T) {
 			require.NoError(t, err)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			listener := chainlib.NewJrpcChainListener(ctx, &lavasession.RPCEndpoint{NetworkAddress: "127.0.0.1:0", ChainID: "ETH1", ApiInterface: "jsonrpc", HealthCheckPath: common.DEFAULT_HEALTH_PATH}, server, nil, logs, nil, nil)
+			listener := chainlib.NewJrpcChainListener(ctx, &routersession.RPCEndpoint{NetworkAddress: "127.0.0.1:0", ChainID: "ETH1", ApiInterface: "jsonrpc", HealthCheckPath: common.DEFAULT_HEALTH_PATH}, server, nil, logs, nil, nil)
 			go listener.Serve(ctx, common.ConsumerCmdFlags{})
 			t.Cleanup(func() {
 				shutdown, cancel := context.WithTimeout(context.Background(), time.Second)

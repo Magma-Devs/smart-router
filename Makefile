@@ -98,6 +98,10 @@ snapshot: setup
 	# --skip=sign: cosign keyless signing requires GitHub Actions OIDC,
 	# which isn't available locally. CI (.github/workflows/release.yml)
 	# does sign — see signs: in .goreleaser.yaml.
+	# The telemetry catalog the release attaches, stamped as release.yml stamps it.
+	mkdir -p .release-notes
+	go run -ldflags "-X github.com/magma-Devs/smart-router/version.Version=$(VERSION) -X github.com/magma-Devs/smart-router/version.Commit=$(COMMIT)" \
+	  ./cmd/telemetrycatalog -out .release-notes/telemetry-catalog.json
 	IS_SNAPSHOT=1 goreleaser release --snapshot --clean --skip=publish --skip=sign
 
 # Prepend a new release section to CHANGELOG.md for VERSION. Groups

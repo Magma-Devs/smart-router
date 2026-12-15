@@ -48,6 +48,9 @@ func (s *observedReflectionStream) SendMsg(message interface{}) error {
 
 func reflectionObserverOption(observer ReflectionRequestObserver) grpc.ServerOption {
 	return grpc.StreamInterceptor(func(srv interface{}, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		if !isReflectionRequest(info.FullMethod) {
+			return handler(srv, stream)
+		}
 		wrapped := &observedReflectionStream{ServerStream: stream, finish: observer(stream.Context(), info.FullMethod)}
 		err := handler(srv, wrapped)
 		terminalErr := err

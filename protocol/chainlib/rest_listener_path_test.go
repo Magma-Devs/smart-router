@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
-	"github.com/magma-Devs/smart-router/protocol/lavasession"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	"github.com/magma-Devs/smart-router/utils/rand"
 	"github.com/stretchr/testify/require"
 )
@@ -28,12 +28,12 @@ func TestRestChainListener_LeadingSlashesCollapseBeforeTheRelay(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	stub := &restHealthRelayStub{}
+	stub := newRestHealthRelay()
 	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
 	require.NoError(t, err)
-	endpoint := &lavasession.RPCEndpoint{
+	endpoint := &routersession.RPCEndpoint{
 		NetworkAddress:  "127.0.0.1:0",
-		ChainID:         "LAV1",
+		ChainID:         "COSMOSHUB",
 		ApiInterface:    "rest",
 		HealthCheckPath: common.DEFAULT_HEALTH_PATH,
 	}
@@ -55,9 +55,13 @@ func TestRestChainListener_LeadingSlashesCollapseBeforeTheRelay(t *testing.T) {
 		// Only the leading slashes collapse; a host-shaped first segment is still path text.
 		{http.MethodPost, "//127.0.0.1:9/cosmos/tx/v1beta1/txs", "/127.0.0.1:9/cosmos/tx/v1beta1/txs?"},
 		{http.MethodGet, "/cosmos/bank/v1beta1/balances/addr1", "/cosmos/bank/v1beta1/balances/addr1?"},
+		// The listener hands the relay the path as the client wrote it, an encoded slash included, in
+		// either case: the sender sends it to the node so (rulebook Part V §2.2, MAG-5259).
+		{http.MethodGet, "/cosmos/bank/v1beta1/denoms_metadata/ibc%2F27394FB0", "/cosmos/bank/v1beta1/denoms_metadata/ibc%2F27394FB0?"},
+		{http.MethodGet, "/cosmos/bank/v1beta1/denoms_metadata/ibc%2f27394FB0?x=1", "/cosmos/bank/v1beta1/denoms_metadata/ibc%2f27394FB0?x=1"},
 	} {
 		t.Run(tc.method+" "+tc.requestPath, func(t *testing.T) {
-			before := len(stub.seen())
+			before := len(stub.sentURLs())
 			var body io.Reader
 			if tc.method == http.MethodPost {
 				body = bytes.NewReader([]byte(`{"tx_bytes":"AA==","mode":"BROADCAST_MODE_SYNC"}`))
@@ -72,7 +76,7 @@ func TestRestChainListener_LeadingSlashesCollapseBeforeTheRelay(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, http.StatusOK, response.StatusCode, string(responseBody))
 
-			seen := stub.seen()
+			seen := stub.sentURLs()
 			require.Len(t, seen, before+1, "exactly one relay per request")
 			require.Equal(t, tc.wantRelayed, seen[before])
 		})

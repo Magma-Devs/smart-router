@@ -11,6 +11,7 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcclient"
 	common "github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	"github.com/magma-Devs/smart-router/utils"
 	"google.golang.org/grpc"
@@ -19,8 +20,16 @@ import (
 
 // nodeHTTPClient is the client the REST, GraphQL and Tendermint URI proxies send with. It is
 // built once for all of them: each proxy used to create its own on first send, unsynchronised,
-// so two concurrent first sends raced on the field.
-var nodeHTTPClient = sync.OnceValue(common.OptimizedHttpClient)
+// so two concurrent first sends raced on the field. Its redirect policy is the relays'
+// (routersession.CheckRedirect): the REST proxy's checks carry a REST request's policy
+// (RestChainProxy.SendNodeMsg), so a url that redirects off-site fails its checks as it fails every
+// relay, and the GraphQL and Tendermint URI proxies carry none, so they follow redirects as their
+// relays do.
+var nodeHTTPClient = sync.OnceValue(func() *http.Client {
+	client := common.OptimizedHttpClient()
+	client.CheckRedirect = routersession.CheckRedirect
+	return client
+})
 
 // nodeHTTPReply is the node's answer to doHTTP.
 type nodeHTTPReply struct {
@@ -68,7 +77,7 @@ func (bcp *BaseChainProxy) doHTTP(ctx context.Context, req *http.Request, nodeHe
 
 	if err := bcp.HandleStatusError(res.StatusCode, disableErrorHandling); err != nil {
 		err = common.WithRetryAfter(err, res.Header, time.Now())
-		return nil, utils.LavaFormatWarning("Received invalid status code", err,
+		return nil, utils.FormatWarning("Received invalid status code", err,
 			utils.Attribute{Key: "Status Code", Value: res.StatusCode},
 			utils.Attribute{Key: "chainID", Value: bcp.ChainID},
 			utils.Attribute{Key: "apiName", Value: apiName},
@@ -122,13 +131,13 @@ func (cp *JrpcChainProxy) callNodeRPC(ctx context.Context, chainMessage ChainMes
 	defer cancel()
 
 	cp.NodeUrl.SetIpForwardingIfNecessary(ctx, rpc.SetHeader)
-	rpcMessage, nodeErr := rpc.CallContext(connectCtx, id, method, params, isJsonRPC, disableErrorHandling)
+	rpcMessage, nodeErr := cp.callContext(connectCtx, rpc, id, method, params, isJsonRPC, disableErrorHandling)
 	if nodeErr == nil {
 		return rpcMessage, nil
 	}
 	// here we are getting an error for every code that is not 200-300
 	if errors.Is(nodeErr, common.StatusCodeError504) || errors.Is(nodeErr, common.StatusCodeError429) || errors.Is(nodeErr, common.StatusCodeErrorStrict) {
-		return nil, utils.LavaFormatWarning("Received invalid status code", nodeErr, utils.Attribute{Key: "chainID", Value: cp.BaseChainProxy.ChainID}, utils.Attribute{Key: "apiName", Value: chainMessage.GetApi().Name})
+		return nil, utils.FormatWarning("Received invalid status code", nodeErr, utils.Attribute{Key: "chainID", Value: cp.BaseChainProxy.ChainID}, utils.Attribute{Key: "apiName", Value: chainMessage.GetApi().Name})
 	}
 	// Validate if the error is related to the connection to the node or it is a valid error
 	// in case the error is valid (e.g. bad input parameters) the error will return in the form of a valid error reply
@@ -137,7 +146,7 @@ func (cp *JrpcChainProxy) callNodeRPC(ctx context.Context, chainMessage ChainMes
 	}
 	// try to parse node error as json message
 	if rpcMessage = TryRecoverNodeErrorFromClientError(nodeErr); rpcMessage == nil {
-		utils.LavaFormatDebug("got error from node", append([]utils.Attribute{utils.LogAttr("GUID", ctx), utils.LogAttr("nodeErr", nodeErr)}, unrecoveredAttrs...)...)
+		utils.FormatDebug("got error from node", append([]utils.Attribute{utils.LogAttr("GUID", ctx), utils.LogAttr("nodeErr", cp.nodeError(nodeErr))}, unrecoveredAttrs...)...)
 		return nil, nodeErr
 	}
 	return rpcMessage, nil

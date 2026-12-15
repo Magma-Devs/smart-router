@@ -35,7 +35,7 @@ func TestPrimaryCacheHitReplaysOnlyTheFilteredUpstreamHeaders(t *testing.T) {
 	reply := vendorEntry()
 	rpcss.filterCachedReplyMetadata(reply, protocolMessage)
 	require.Equal(t, []string{"Content-Type", "X-Cosmos-Block-Height"}, metadataNames(reply.Metadata),
-		"the LAVA REST spec inherits cosmossdk's block-height directive; everything else goes")
+		"the COSMOSHUB REST spec inherits cosmossdk's block-height directive; everything else goes")
 
 	// A server without a parser still filters on the matched collection's own directives.
 	bare := &RPCSmartRouterServer{}
@@ -46,6 +46,12 @@ func TestPrimaryCacheHitReplaysOnlyTheFilteredUpstreamHeaders(t *testing.T) {
 	for _, gone := range []string{"Server", "CF-Ray", "Set-Cookie", "X-RateLimit-Remaining", common.PROVIDER_ADDRESS_HEADER_NAME} {
 		require.NotContains(t, names, gone)
 	}
+
+	// A gRPC entry's trailers (MAG-5129) replay through the same filter, also on an entry that
+	// holds trailers alone.
+	reply = &pairingtypes.RelayReply{Trailers: vendorEntry().Metadata}
+	rpcss.filterCachedReplyMetadata(reply, protocolMessage)
+	require.Equal(t, []string{"Content-Type", "X-Cosmos-Block-Height"}, metadataNames(reply.Trailers))
 
 	// Nothing to filter is not an error.
 	bare.filterCachedReplyMetadata(nil, nil)

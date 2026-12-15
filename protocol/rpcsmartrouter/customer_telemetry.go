@@ -20,7 +20,7 @@ func captureCustomerDecision(data *metrics.RelayMetrics, message chainlib.Protoc
 		data.ApiMethod, data.ComputeUnits = api.Name, api.ComputeUnits
 	}
 	var attempts []metrics.CustomerAttempt
-	var classified *common.LavaError
+	var classified *common.RouterError
 	stopReason := ""
 	if processor != nil {
 		stopReason = processor.GetStopReason()
@@ -34,7 +34,7 @@ func captureCustomerDecision(data *metrics.RelayMetrics, message chainlib.Protoc
 		for _, failure := range nodeErrors {
 			provider := failure.GetProvider()
 			observed[provider] = true
-			name := common.LavaErrorUnknown.Name
+			name := common.RouterErrorUnknown.Name
 			if failure.CustomerError != nil {
 				name = failure.CustomerError.Name
 			}
@@ -43,18 +43,34 @@ func captureCustomerDecision(data *metrics.RelayMetrics, message chainlib.Protoc
 		for _, failure := range protocolErrors {
 			provider := failure.ProviderInfo.ProviderAddress
 			observed[provider] = true
-			outcome, name := "failure", common.LavaErrorUnknown.Name
+			outcome, name := "failure", common.RouterErrorUnknown.Name
 			if errors.Is(failure.Err, context.Canceled) {
 				outcome = "cancelled"
 			}
-			if failure.LavaError != nil {
-				name = failure.LavaError.Name
+			if failure.RouterError != nil {
+				name = failure.RouterError.Name
 			}
 			attempts = append(attempts, metrics.CustomerAttempt{Provider: provider, Outcome: outcome, ErrorName: name})
 		}
-		for _, provider := range processor.GetUsedProviders().DispatchedProviders() {
+		// A losing parallel attempt is not a retry. Count only failures
+		// dispatched in an earlier batch when both batches are known.
+		batches := make(map[string]int)
+		for _, dispatch := range processor.GetUsedProviders().Dispatches() {
+			provider := dispatch.Provider
+			if _, ok := batches[provider]; !ok {
+				batches[provider] = dispatch.Batch
+			}
 			if !observed[provider] {
 				attempts = append(attempts, metrics.CustomerAttempt{Provider: provider, Outcome: "pending"})
+			}
+		}
+		if result != nil {
+			if winner, ok := batches[result.GetProvider()]; ok {
+				for i, a := range attempts {
+					if batch, ok := batches[a.Provider]; ok && a.Outcome == "failure" && a.Provider != result.GetProvider() {
+						attempts[i].Parallel = batch >= winner
+					}
+				}
 			}
 		}
 		// Read already-observed identities only. GetBest*ErrorMessageForUser
@@ -65,9 +81,10 @@ func captureCustomerDecision(data *metrics.RelayMetrics, message chainlib.Protoc
 				classified = nodeErrors[0].CustomerError
 			}
 			if classified == nil && len(protocolErrors) > 0 {
-				classified = protocolErrors[0].LavaError
+				classified = protocolErrors[0].RouterError
 			}
 		}
 	}
-	data.CaptureCustomerResult(result, stopReason, attempts, classified, errors.Is(err, errUnknownWriteOutcome))
+	unclear, grpcUnclear := asUnclearWrite(err)
+	data.CaptureCustomerResult(result, stopReason, attempts, classified, unclear != nil || grpcUnclear != nil)
 }

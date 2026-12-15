@@ -253,3 +253,54 @@ func TestGetCrossValidationParameters(t *testing.T) {
 		assert.Equal(t, 51, params.AgreementThreshold)
 	})
 }
+
+// A cross-validation header the router cannot use is refused with the router's sentence for the
+// caller (common.RouterSentence), a value the caller must fix (common.IsCallerRefusal), which the
+// gRPC listener answers INVALID_ARGUMENT with alone.
+func TestGetCrossValidationParameters_ARefusalIsTheRoutersSentence(t *testing.T) {
+	for _, tc := range []struct {
+		headers  map[string]string
+		sentence string
+	}{
+		{map[string]string{common.CROSS_VALIDATION_HEADER_MAX_PARTICIPANTS: "0", common.CROSS_VALIDATION_HEADER_AGREEMENT_THRESHOLD: "1"}, "invalid cross-validation max-participants: must be a positive integer"},
+		{map[string]string{common.CROSS_VALIDATION_HEADER_AGREEMENT_THRESHOLD: "1"}, "cross-validation max-participants header is required when using cross-validation"},
+		{map[string]string{common.CROSS_VALIDATION_HEADER_MAX_PARTICIPANTS: "3", common.CROSS_VALIDATION_HEADER_AGREEMENT_THRESHOLD: "0"}, "invalid cross-validation agreement-threshold: must be a positive integer"},
+		{map[string]string{common.CROSS_VALIDATION_HEADER_MAX_PARTICIPANTS: "3"}, "cross-validation agreement-threshold header is required when using cross-validation"},
+		{map[string]string{common.CROSS_VALIDATION_HEADER_MAX_PARTICIPANTS: "3", common.CROSS_VALIDATION_HEADER_AGREEMENT_THRESHOLD: "5"}, "cross-validation agreement-threshold cannot be greater than max-participants"},
+	} {
+		_, present, err := (&BaseProtocolMessage{directiveHeaders: tc.headers}).GetCrossValidationParameters()
+		require.True(t, present)
+		var sentence common.RouterSentence
+		require.ErrorAs(t, err, &sentence)
+		require.Equal(t, tc.sentence, sentence.RouterSentence())
+		require.True(t, common.IsCallerRefusal(sentence), "%s", tc.sentence)
+	}
+}
+
+// TestCrossValidationGroups reads the router-cross-validation-groups header (MAG-6214).
+func TestCrossValidationGroups(t *testing.T) {
+	with := func(headers map[string]string) ProtocolMessage {
+		return &BaseProtocolMessage{directiveHeaders: headers}
+	}
+
+	groups, present, err := CrossValidationGroups(with(nil))
+	require.NoError(t, err)
+	assert.False(t, present)
+	assert.Empty(t, groups)
+
+	groups, present, err = CrossValidationGroups(with(map[string]string{common.CROSS_VALIDATION_HEADER_GROUPS: " external ,vendors,, external"}))
+	require.NoError(t, err)
+	assert.True(t, present)
+	assert.Equal(t, []string{"external", "vendors"}, groups)
+
+	// A header that names no group is the caller's mistake, and is answered as the other
+	// cross-validation header mistakes are.
+	for _, empty := range []string{"", "  ", ",", " , ,"} {
+		groups, present, err = CrossValidationGroups(with(map[string]string{common.CROSS_VALIDATION_HEADER_GROUPS: empty}))
+		require.ErrorIs(t, err, ErrInvalidCrossValidationHeaders, "value %q", empty)
+		assert.True(t, present)
+		assert.Empty(t, groups)
+	}
+
+	require.ErrorIs(t, CrossValidationGroupsWithoutCrossValidationError(), ErrInvalidCrossValidationHeaders)
+}

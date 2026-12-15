@@ -1,7 +1,6 @@
 package metrics
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,7 +10,6 @@ import (
 	"time"
 
 	gojson "github.com/goccy/go-json"
-	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/utils"
 	"github.com/rs/zerolog"
@@ -26,6 +24,7 @@ import (
 type CustomerRequest struct {
 	mu              sync.Mutex
 	finished        bool
+	relayObserved   bool
 	guid, requestID string
 	method          string
 	reroutes        []CustomerReroute
@@ -55,20 +54,32 @@ func DeferCustomerTerminalLog(ctx context.Context, emit func(CustomerTerminal)) 
 
 // ObserveCustomerError retains the existing relay event's registry classification
 // for final failures that never produced a provider result.
-func ObserveCustomerError(ctx context.Context, classified *common.LavaError) {
+func ObserveCustomerError(ctx context.Context, classified *common.RouterError) {
 	state, _ := ctx.Value(customerRequestKey{}).(*CustomerRequest)
-	if state == nil || classified == nil || classified == common.LavaErrorUnknown {
+	if state == nil || classified == nil || classified == common.RouterErrorUnknown {
 		return
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	if !state.finished && (state.result.Error == nil || state.result.Error == common.LavaErrorUnknown) {
+	if !state.finished && (state.result.Error == nil || state.result.Error == common.RouterErrorUnknown) {
 		state.result.Error = classified
 	}
 }
 
-// ObserveCustomerRelay fills subscription/admission details from the existing
-// relay event. Normal relay decision evidence takes precedence when present.
+// ObserveCustomerMethod records the listener method even before the request can be parsed.
+func ObserveCustomerMethod(ctx context.Context, method string) {
+	state, _ := ctx.Value(customerRequestKey{}).(*CustomerRequest)
+	if state == nil || method == "" {
+		return
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if !state.finished {
+		state.method = method
+	}
+}
+
+// ObserveCustomerRelay records the final status and what was actually served.
 func ObserveCustomerRelay(ctx context.Context, method string, result CustomerResult, attempts []CustomerAttempt) {
 	state, _ := ctx.Value(customerRequestKey{}).(*CustomerRequest)
 	if state == nil {
@@ -85,9 +96,14 @@ func ObserveCustomerRelay(ctx context.Context, method string, result CustomerRes
 	if state.result.Provider == "" {
 		state.result.Provider = result.Provider
 	}
-	state.result.HasReply = state.result.HasReply || result.HasReply
-	if state.result.StatusCode == 0 {
-		state.result.StatusCode = result.StatusCode
+	// The relay knows whether an upstream answer was actually served. Some
+	// rejections and uncertain writes carry a synthetic reply for the listener.
+	state.relayObserved = true
+	state.result.HasReply = result.HasReply
+	state.result.StatusCode = result.StatusCode
+	state.result.WriteOutcomeUnknown = state.result.WriteOutcomeUnknown || result.WriteOutcomeUnknown
+	if !result.HasReply {
+		state.result.ReplySize = 0
 	}
 	if len(state.attempts) == 0 {
 		state.attempts = append([]CustomerAttempt(nil), attempts...)
@@ -104,6 +120,7 @@ type CustomerAttempt struct {
 	Provider  string `json:"provider"`
 	Outcome   string `json:"outcome"`
 	ErrorName string `json:"error_name,omitempty"`
+	Parallel  bool   `json:"parallel,omitempty"` // failure dispatched alongside or after the winner
 }
 
 // CustomerResult is supplied by the relay decision, before the listener emits.
@@ -111,7 +128,7 @@ type CustomerAttempt struct {
 type CustomerResult struct {
 	Provider, CacheTier, StopReason string
 	NodeError                       bool
-	Error                           *common.LavaError
+	Error                           *common.RouterError
 	PartialBatch                    bool
 	WriteOutcomeUnknown             bool
 	StatusCode                      int
@@ -170,7 +187,7 @@ func (rpccl *RPCConsumerLogs) BeginCustomerRequest(ctx context.Context, data *Re
 	}
 	requestID, _ := utils.GetRequestId(ctx)
 	data.RequestKind = "customer"
-	data.Customer = &CustomerRequest{guid: strconv.FormatUint(guid, 10), requestID: strings.Clone(requestID)}
+	data.Customer = &CustomerRequest{guid: strconv.FormatUint(guid, 10), requestID: strings.Clone(utils.EventCallerText(requestID, 128))}
 	if recorder, ok := rpccl.consumerMetricsManager.(CustomerMetricsRecorder); ok {
 		recorder.RecordCustomerReceived(data.ChainID, data.APIType)
 	}
@@ -207,7 +224,7 @@ func ObserveCustomerProvider(ctx context.Context, provider string) {
 	}
 }
 
-func (data *RelayMetrics) CaptureCustomerResult(result *common.RelayResult, stopReason string, attempts []CustomerAttempt, classified *common.LavaError, writeOutcomeUnknown bool) {
+func (data *RelayMetrics) CaptureCustomerResult(result *common.RelayResult, stopReason string, attempts []CustomerAttempt, classified *common.RouterError, writeOutcomeUnknown bool) {
 	if data == nil || data.Customer == nil {
 		return
 	}
@@ -234,19 +251,19 @@ func (data *RelayMetrics) CaptureCustomerResult(result *common.RelayResult, stop
 	}
 }
 
-func customerError(err error, apiInterface string) *common.LavaError {
+func customerError(err error, apiInterface string) *common.RouterError {
 	if err == nil {
-		return common.LavaErrorUnknown
+		return common.RouterErrorUnknown
 	}
-	var classified *common.LavaError
+	var classified *common.RouterError
 	if errors.As(err, &classified) && classified != nil {
 		return classified
 	}
 	if errors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled {
-		return common.LavaErrorContextCanceled
+		return common.RouterErrorContextCanceled
 	}
 	if errors.Is(err, context.DeadlineExceeded) || status.Code(err) == codes.DeadlineExceeded {
-		return common.LavaErrorContextDeadline
+		return common.RouterErrorContextDeadline
 	}
 	if grpcStatus, ok := status.FromError(err); ok {
 		return common.ClassifyError(nil, common.ChainFamilyUnknown, common.TransportGRPC, int(grpcStatus.Code()), grpcStatus.Message())
@@ -254,7 +271,7 @@ func customerError(err error, apiInterface string) *common.LavaError {
 	var syntax *json.SyntaxError
 	var fastSyntax *gojson.SyntaxError
 	if errors.As(err, &syntax) || errors.As(err, &fastSyntax) {
-		return common.LavaErrorUserParseError
+		return common.RouterErrorUserParseError
 	}
 	// An error with no registry identity is classified by its text, the way an attempt's
 	// transport error is: a connection fault first, then the registry's message patterns.
@@ -264,7 +281,7 @@ func customerError(err error, apiInterface string) *common.LavaError {
 // ObserveCustomerReply reads only the winning reply. Batch reporting uses a
 // stricter envelope definition (any failed item fails the envelope), independently
 // of the retry policy's BatchNodeErrorOnAny setting. No routing flag is mutated.
-func (rpccl *RPCConsumerLogs) ObserveCustomerReply(data *RelayMetrics, reply *common.RelayResult) {
+func (data *RelayMetrics) ObserveCustomerReply(reply *common.RelayResult, batchError *common.RouterError, partial bool) {
 	if data == nil || data.Customer == nil || reply == nil {
 		return
 	}
@@ -274,34 +291,28 @@ func (rpccl *RPCConsumerLogs) ObserveCustomerReply(data *RelayMetrics, reply *co
 	if state.finished {
 		return
 	}
-	state.result.StatusCode = reply.StatusCode
-	state.result.HasReply = reply.Reply != nil
-	if reply.Reply != nil {
+	if !state.relayObserved {
+		state.result.StatusCode = reply.StatusCode
+		state.result.HasReply = reply.Reply != nil
+	}
+	if state.result.HasReply && reply.Reply != nil {
 		state.result.ReplySize = len(reply.Reply.Data)
 	}
-	state.result.Provider = reply.GetProvider()
+	if provider := reply.GetProvider(); provider != "" {
+		state.result.Provider = provider
+	}
 	state.result.CacheTier = reply.CacheLookup.TierHeaderValue()
 	state.result.NodeError = reply.IsNodeError || reply.CustomerError != nil
 	if reply.CustomerError != nil {
 		state.result.Error = reply.CustomerError
 	}
-	if reply.Reply == nil || (data.APIType != "jsonrpc" && data.APIType != "tendermintrpc") {
-		return
-	}
-	body := bytes.TrimSpace(reply.Reply.Data)
-	// Single responses are already classified by the relay. Avoid parsing their
-	// entire payload a second time on the overwhelmingly common path.
-	if len(body) == 0 || body[0] != '[' {
-		return
-	}
-	successes, failures, errorCode, errorMessage := rpcInterfaceMessages.SummarizeJSONRPCBatch(body)
-	if failures > 0 {
+	if batchError != nil {
 		state.result.NodeError = true
 		if state.result.Error == nil {
-			state.result.Error = common.ClassifyError(nil, common.GetChainFamilyOrDefault(data.ChainID), common.TransportJsonRPC, errorCode, errorMessage)
+			state.result.Error = batchError
 		}
 	}
-	state.result.PartialBatch = failures > 0 && successes > 0
+	state.result.PartialBatch = partial
 }
 
 func (rpccl *RPCConsumerLogs) finishCustomer(data *RelayMetrics, err error) bool {
@@ -315,7 +326,7 @@ func (rpccl *RPCConsumerLogs) finishCustomer(data *RelayMetrics, err error) bool
 		return false
 	}
 	result := state.result
-	terminal := CustomerTerminal{SchemaVersion: 1, Terminal: true, RequestKind: "customer", GUID: state.guid, RequestID: state.requestID, Chain: data.ChainID, APIInterface: data.APIType, APIMethod: data.ApiMethod, StartedAtNs: data.Timestamp.UnixNano(), CompletedAtNs: time.Now().UnixNano(), Outcome: "success", Recovery: "none", CacheTier: result.CacheTier, Provider: result.Provider, StopReason: result.StopReason, ErrorName: "none", Attempts: state.attempts, Reroutes: state.reroutes}
+	terminal := CustomerTerminal{SchemaVersion: CustomerRequestSchema, Terminal: true, RequestKind: "customer", GUID: state.guid, RequestID: state.requestID, Chain: data.ChainID, APIInterface: data.APIType, APIMethod: data.ApiMethod, StartedAtNs: data.Timestamp.UnixNano(), CompletedAtNs: time.Now().UnixNano(), Outcome: "success", Recovery: "none", CacheTier: result.CacheTier, Provider: result.Provider, StopReason: result.StopReason, ErrorName: "none", Attempts: state.attempts, Reroutes: state.reroutes}
 	terminal.DurationMs = (terminal.CompletedAtNs - terminal.StartedAtNs) / int64(time.Millisecond)
 	if state.method != "" {
 		terminal.APIMethod = state.method
@@ -324,7 +335,7 @@ func (rpccl *RPCConsumerLogs) finishCustomer(data *RelayMetrics, err error) bool
 	terminal.StatusCode, terminal.HasReply, terminal.ReplySize = result.StatusCode, result.HasReply, result.ReplySize
 	if result.WriteOutcomeUnknown {
 		terminal.WriteOutcome = "unknown"
-		result.Error = common.LavaErrorUnknown
+		result.Error = common.RouterErrorUnknown
 	}
 	if terminal.CacheTier == "" {
 		terminal.CacheTier = common.CacheTierNone
@@ -345,13 +356,13 @@ func (rpccl *RPCConsumerLogs) finishCustomer(data *RelayMetrics, err error) bool
 			classified = customerError(err, data.APIType)
 		}
 		terminal.ErrorName, terminal.ErrorCode = classified.Name, classified.Code
-		terminal.ErrorCategory, terminal.Retryable = classified.Category.String(), classified.Retryable
+		terminal.ErrorCategory, terminal.Retryable = classified.Category.String(), classified.Retryable && !result.WriteOutcomeUnknown
 		// An admission/decoder/router failure has no provider to blame. Require
 		// an actual node-error answer or a classified failed upstream attempt.
 		if terminal.Outcome == "failure" && !terminal.CacheHit && !result.WriteOutcomeUnknown && classified.EndpointAtFault() {
 			terminal.ProviderFault = result.NodeError && terminal.Provider != ""
 			for _, attempt := range terminal.Attempts {
-				if attempt.Outcome == "failure" && common.LookupLavaErrorByName(attempt.ErrorName).EndpointAtFault() {
+				if fault, ok := common.RouterErrorByName(attempt.ErrorName); ok && attempt.Outcome == "failure" && fault.EndpointAtFault() {
 					terminal.ProviderFault = true
 				}
 			}
@@ -359,17 +370,11 @@ func (rpccl *RPCConsumerLogs) finishCustomer(data *RelayMetrics, err error) bool
 		// Registry descriptions are bounded and contain no payload, URL, credentials
 		// or caller text. Detailed incidents join attempt logs using GUID/request_id.
 		terminal.ErrorMessage = classified.Description
-		if err != nil {
-			terminal.ErrorMessage = utils.RedactSecrets(err.Error())
-			if len(terminal.ErrorMessage) > 1024 {
-				terminal.ErrorMessage = terminal.ErrorMessage[:1024]
-			}
-		}
 	}
 	if terminal.Outcome == "success" && !terminal.CacheHit && terminal.Provider != "" {
 		retry, reroute := false, false
 		for _, attempt := range terminal.Attempts {
-			if attempt.Outcome == "failure" && attempt.Provider != "" && attempt.Provider != terminal.Provider {
+			if !attempt.Parallel && attempt.Outcome == "failure" && attempt.Provider != "" && attempt.Provider != terminal.Provider {
 				retry = true
 			}
 		}
@@ -403,7 +408,7 @@ func (rpccl *RPCConsumerLogs) finishCustomer(data *RelayMetrics, err error) bool
 	} else {
 		// Reflection and listener admission may complete without entering the relay
 		// server. They still need a durable terminal record, even with OTel disabled.
-		utils.LogEvent("customer_request", customerTerminalEvent{terminal})
+		utils.LogEvent(CustomerRequestEvent, terminal)
 	}
 	return true
 }
@@ -420,10 +425,13 @@ func (state *CustomerRequest) Snapshot() CustomerTerminal {
 	return snapshot
 }
 
-// customerTerminalEvent is used only when there is no relay_end to enrich.
-type customerTerminalEvent struct{ terminal CustomerTerminal }
+// CustomerRequestEvent is written only when there is no relay_end to enrich.
+const CustomerRequestEvent = "customer_request"
+const CustomerRequestSchema = 1
 
-func (e customerTerminalEvent) MarshalZerologObject(event *zerolog.Event) {
-	payload, _ := json.Marshal(e.terminal)
-	event.Str("event", "customer_request").Str("chain", e.terminal.Chain).Str("api_interface", e.terminal.APIInterface).Str("GUID", e.terminal.GUID).RawJSON("customer_request", payload)
+func (t CustomerTerminal) MarshalZerologObject(event *zerolog.Event) {
+	payload, _ := json.Marshal(t)
+	event.Str("event", CustomerRequestEvent).Int("schema", CustomerRequestSchema).
+		Str("chain", t.Chain).Str("api_interface", t.APIInterface).
+		Str("GUID", t.GUID).RawJSON("customer_request", payload)
 }

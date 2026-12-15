@@ -3,6 +3,7 @@ package rpcInterfaceMessages
 import (
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/goccy/go-json"
@@ -41,7 +42,7 @@ func (jm *JsonrpcMessage) GetRawRequestHash() ([]byte, error) {
 func (jm *JsonrpcMessage) rawRequestHashWithParams(identity string) ([]byte, error) {
 	paramsByteArray, err := json.Marshal(jm.Params)
 	if err != nil {
-		utils.LavaFormatError("Failed marshalling params on jsonRpc message", err, utils.LogAttr("headers", jm.Params))
+		utils.FormatError("Failed marshalling params on jsonRpc message", err, utils.LogAttr("headers", jm.Params))
 		return []byte{}, err
 	}
 	return rawRequestHash("jsonRpc", jm.GetHeaders(), identity, paramsByteArray)
@@ -66,11 +67,14 @@ func isZeroErrorCode(code json.RawMessage) bool {
 // would otherwise saturate the log pipeline.
 const maxLoggedBodyBytes = 2048
 
+// truncateForLog is a malformed reply as the warning carries it: its first maxLoggedBodyBytes bytes,
+// redacted before the cut so no part of a secret survives it (utils.CutHeadRedacted). A shorter one
+// is left to the log layer to redact.
 func truncateForLog(data []byte) string {
 	if len(data) <= maxLoggedBodyBytes {
 		return string(data)
 	}
-	return string(data[:maxLoggedBodyBytes]) + "...[truncated]"
+	return utils.CutHeadRedacted(string(data), maxLoggedBodyBytes, "...[truncated]")
 }
 
 // checkJsonrpcEnvelope runs the JSON-RPC envelope shape check shared by both
@@ -101,8 +105,15 @@ func truncateForLog(data []byte) string {
 // error object like any other.
 func checkJsonrpcEnvelope(data []byte, kind string) (hasError bool, errorMessage string, resultBytes []byte) {
 	scan, err := scanJsonrpcEnvelope(data)
+	return classifyJsonrpcEnvelope(scan, err, data, kind)
+}
+
+// classifyJsonrpcEnvelope is checkJsonrpcEnvelope's verdict for an envelope that is already
+// scanned: scan and err are what scanJsonrpcEnvelope returned for data. The batch walk scans
+// each element as it finds its end, and hands the scan here.
+func classifyJsonrpcEnvelope(scan jsonrpcScanResult, err error, data []byte, kind string) (hasError bool, errorMessage string, resultBytes []byte) {
 	if err != nil {
-		utils.LavaFormatWarning("malformed "+kind+" response", err, utils.LogAttr("data", truncateForLog(data)))
+		utils.FormatWarning("malformed "+kind+" response", err, utils.LogAttr("data", truncateForLog(data)))
 		return true, fmt.Sprintf("malformed %s response: %v", kind, err), nil
 	}
 	hasErr := scan.hasError && !isJSONNull(scan.errorBytes)
@@ -112,17 +123,21 @@ func checkJsonrpcEnvelope(data []byte, kind string) (hasError bool, errorMessage
 	if !hasErr {
 		return false, "", scan.resultBytes
 	}
-	// Code stays raw: only whether it is zero is read, so an off-spec type (a
-	// string, a float) cannot turn a readable message into a decode failure.
+	// Code stays raw: only whether it is zero or -32603 is read, so an off-spec
+	// type (a string, a float) cannot turn a readable message into a decode
+	// failure. Data is any JSON value for the same reason.
 	var je struct {
 		Code    json.RawMessage `json:"code"`
 		Message string          `json:"message"`
+		Data    any             `json:"data"`
 	}
 	if err := json.Unmarshal(scan.errorBytes, &je); err != nil {
 		return true, fmt.Sprintf("malformed %s response: error field is not a valid object", kind), nil
 	}
 	if je.Message != "" {
-		return true, je.Message, nil
+		// CometBFT's reason for an internal error is in data (MAG-5325).
+		code, _ := strconv.Atoi(string(je.Code))
+		return true, common.JSONRPCErrorText(code, je.Message, je.Data), nil
 	}
 	if scan.hasResult && isZeroErrorCode(je.Code) {
 		return false, "", scan.resultBytes
@@ -194,11 +209,13 @@ func ConvertBatchElement(batchElement rpcclient.BatchElemWithId) (JsonrpcMessage
 	return msg, nil
 }
 
+// NewParsableRPCInput writes no line for a reply that is not JSON: its one caller,
+// chainlib.FormatResponseForParsing, writes the ERROR line that carries this error.
 func (jm JsonrpcMessage) NewParsableRPCInput(input json.RawMessage) (parser.RPCInput, error) {
 	msg := &JsonrpcMessage{}
 	err := json.Unmarshal(input, msg)
 	if err != nil {
-		return nil, utils.LavaFormatError("failed unmarshaling JsonrpcMessage", err, utils.Attribute{Key: "input", Value: input})
+		return nil, utils.FormatErrorSilent("failed unmarshaling JsonrpcMessage", err, utils.Attribute{Key: "input", Value: input})
 	}
 
 	return ParsableRPCInput{Result: msg.Result, Error: msg.Error}, nil
@@ -214,7 +231,7 @@ func (jm JsonrpcMessage) GetMethod() string {
 
 func (jm JsonrpcMessage) GetResult() json.RawMessage {
 	if jm.Error != nil {
-		utils.LavaFormatWarning("GetResult() Request got an error from the node", nil, utils.Attribute{Key: "error", Value: jm.Error})
+		utils.FormatWarning("GetResult() Request got an error from the node", nil, utils.Attribute{Key: "error", Value: jm.Error})
 	}
 	return jm.Result
 }
@@ -232,10 +249,7 @@ func (jm JsonrpcMessage) GetError() *rpcclient.JsonError {
 // like [{"id":1,"method":"getblockhash","params":[100]}] which must be treated as batch
 // requests and receive array responses per the JSON-RPC spec.
 func ParseJsonRPCMsgWithBatchFlag(data []byte) (msgRet []JsonrpcMessage, isBatch bool, err error) {
-	// Strip UTF-8 BOM if present — some clients/proxies prepend it.
-	if len(data) >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
-		data = data[3:]
-	}
+	data = TrimUTF8BOM(data)
 
 	// Check if the data is a JSON array (batch request) by looking at the first non-whitespace byte.
 	// This must be done before unmarshaling because json.Unmarshal into a single struct may
@@ -266,6 +280,15 @@ func ParseJsonRPCMsgWithBatchFlag(data []byte) (msgRet []JsonrpcMessage, isBatch
 		msg.ID = []byte("null")
 	}
 	return []JsonrpcMessage{msg}, false, nil
+}
+
+// TrimUTF8BOM drops a UTF-8 byte order mark at the start of data, which some clients and proxies
+// prepend to a request.
+func TrimUTF8BOM(data []byte) []byte {
+	if len(data) >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+		return data[3:]
+	}
+	return data
 }
 
 // firstNonWhitespaceByte returns the first byte in data that is not
@@ -329,11 +352,11 @@ func NewBatchMessage(msgs []JsonrpcMessage) (JsonrpcBatchMessage, error) {
 // is treated as a faulty element. A malformed top-level array (truncated, not
 // an array) is itself classified as a wrong-data verdict so the relay pipeline
 // can retry against another provider. Sub-element classification reuses
-// checkJsonrpcEnvelope so the rules stay in lockstep with the single path,
-// including the error:null edge case.
+// classifyJsonrpcEnvelope, the verdict of checkJsonrpcEnvelope, so the rules
+// stay in lockstep with the single path, including the error:null edge case.
 func CheckResponseErrorForJsonRpcBatch(data []byte, httpStatusCode int) (hasError bool, errorMessage string) {
-	return checkResponseErrorForBatch(data, httpStatusCode, func(element []byte, _ int) (bool, string) {
-		elemHasErr, elemMsg, _ := checkJsonrpcEnvelope(element, "JSON-RPC batch element")
+	return checkResponseErrorForBatch(data, func(scan jsonrpcScanResult, scanErr error, element []byte) (bool, string) {
+		elemHasErr, elemMsg, _ := classifyJsonrpcEnvelope(scan, scanErr, element, "JSON-RPC batch element")
 		return elemHasErr, elemMsg
 	})
 }
@@ -344,12 +367,13 @@ func CheckResponseErrorForJsonRpcBatch(data []byte, httpStatusCode int) (hasErro
 // JSON-RPC walker above only reads the envelope, which is right for EVM-shaped replies and wrong
 // for Tendermint's 200-with-app-error shape.
 func CheckResponseErrorForTendermintBatch(data []byte, httpStatusCode int) (hasError bool, errorMessage string) {
-	return checkResponseErrorForBatch(data, httpStatusCode, TendermintrpcMessage{}.CheckResponseError)
+	return checkResponseErrorForBatch(data, TendermintrpcMessage{}.checkScannedResponse)
 }
 
-// checkResponseErrorForBatch walks a batch reply and classifies every element with elementCheck.
+// checkResponseErrorForBatch walks a batch reply and classifies every element with elementCheck,
+// which gets the element's envelope scan from the walk and does not scan it again.
 // Default mode: a single success masks any sibling faults; BatchNodeErrorOnAny flips that.
-func checkResponseErrorForBatch(data []byte, httpStatusCode int, elementCheck func(element []byte, httpStatusCode int) (bool, string)) (hasError bool, errorMessage string) {
+func checkResponseErrorForBatch(data []byte, elementCheck func(scan jsonrpcScanResult, scanErr error, element []byte) (bool, string)) (hasError bool, errorMessage string) {
 	var (
 		hasAnySuccess bool
 		aggregated    strings.Builder
@@ -361,8 +385,8 @@ func checkResponseErrorForBatch(data []byte, httpStatusCode int, elementCheck fu
 		aggregated.WriteString(msg)
 	}
 
-	walkErr := scanJsonrpcBatchElements(data, func(element []byte) bool {
-		elemHasErr, elemMsg := elementCheck(element, httpStatusCode)
+	walkErr := scanJsonrpcBatchEnvelopes(data, func(scan jsonrpcScanResult, scanErr error, element []byte) bool {
+		elemHasErr, elemMsg := elementCheck(scan, scanErr, element)
 		if elemHasErr {
 			appendFault(elemMsg)
 			return true
@@ -373,7 +397,7 @@ func checkResponseErrorForBatch(data []byte, httpStatusCode int, elementCheck fu
 	})
 
 	if walkErr != nil {
-		utils.LavaFormatWarning("malformed JSON-RPC batch response", walkErr, utils.LogAttr("data", truncateForLog(data)))
+		utils.FormatWarning("malformed JSON-RPC batch response", walkErr, utils.LogAttr("data", truncateForLog(data)))
 		return true, fmt.Sprintf("malformed JSON-RPC batch response: %v", walkErr)
 	}
 
@@ -391,9 +415,15 @@ func checkResponseErrorForBatch(data []byte, httpStatusCode int, elementCheck fu
 // SummarizeJSONRPCBatch observes each envelope using the same shape rules as the
 // retry pipeline, without consulting or changing BatchNodeErrorOnAny. It keeps
 // only counts and the first failure identity, never copies successful payloads.
-func SummarizeJSONRPCBatch(data []byte) (successful, failed, firstErrorCode int, firstErrorMessage string) {
-	walkErr := scanJsonrpcBatchElements(data, func(element []byte) bool {
-		faulty, message, _ := checkJsonrpcEnvelope(element, "JSON-RPC batch element")
+func SummarizeJSONRPCBatch(data []byte, tendermint bool) (successful, failed, firstErrorCode int, firstErrorMessage string) {
+	walkErr := scanJsonrpcBatchEnvelopes(data, func(scan jsonrpcScanResult, scanErr error, element []byte) bool {
+		var faulty bool
+		var message string
+		if tendermint {
+			faulty, message = (TendermintrpcMessage{}).checkScannedResponse(scan, scanErr, element)
+		} else {
+			faulty, message, _ = classifyJsonrpcEnvelope(scan, scanErr, element, "JSON-RPC batch element")
+		}
 		if !faulty {
 			successful++
 			return true

@@ -12,6 +12,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -49,10 +50,15 @@ func TestGetUniqueGuidResponseForError(t *testing.T) {
 }
 
 func TestGetUniqueGuidResponseDeterministic(t *testing.T) {
+	requireLogStateRestored(t, "the same error gets the same reply", testGetUniqueGuidResponseDeterministic)
+}
+
+func testGetUniqueGuidResponseDeterministic(t *testing.T) {
 	plog, err := NewRPCConsumerLogs(nil, nil, nil)
 	assert.Nil(t, err)
 
 	responseError := errors.New("response error")
+	t.Cleanup(func() { utils.SetGlobalLoggingLevel("debug") })
 	utils.SetGlobalLoggingLevel("fatal") // prevent spam.
 	errorMsg := plog.GetUniqueGuidResponseForError(responseError, "msgSeed")
 
@@ -65,8 +71,9 @@ func TestGetUniqueGuidResponseDeterministic(t *testing.T) {
 
 // A request's lines are found with the line filter |= "\"GUID\":\"<id>\"". The error-masking
 // line carries the GUID it is handed under GUID, byte for byte as the request's other lines render
-// it from the request's GUID or its context, and keeps msgSeed.
+// it from the request's GUID or its context, and keeps msgSeed. The line is debug.
 func TestGetUniqueGuidResponseForError_LogsTheGUID(t *testing.T) {
+	utils.SetGlobalLoggingLevel("debug")
 	// The debug ring gets the same fields as the stderr sink, and reading it does not
 	// depend on which stderr logger is installed.
 	utils.EnableDebugLogBuffer(100)
@@ -77,8 +84,8 @@ func TestGetUniqueGuidResponseForError_LogsTheGUID(t *testing.T) {
 	require.NoError(t, err)
 	plog.GetUniqueGuidResponseForError(errors.New("no upstream answered"), strconv.FormatUint(guid, 10))
 	// The forms a listener's request line uses: the GUID itself, and the context carrying it.
-	utils.LavaFormatError("request line", nil, utils.LogAttr("GUID", guid))
-	utils.LavaFormatError("request line from the context", nil, utils.LogAttr("GUID", utils.WithUniqueIdentifier(context.Background(), guid)))
+	utils.FormatError("request line", nil, utils.LogAttr("GUID", guid))
+	utils.FormatError("request line from the context", nil, utils.LogAttr("GUID", utils.WithUniqueIdentifier(context.Background(), guid)))
 
 	lines := map[string]string{}
 	for _, line := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 0) {
@@ -93,6 +100,38 @@ func TestGetUniqueGuidResponseForError_LogsTheGUID(t *testing.T) {
 		require.Contains(t, lines[message], filter, "the %q line", message)
 	}
 	require.Contains(t, lines["UniqueGuidResponseForError"], `"msgSeed":"`+strconv.FormatUint(guid, 10)+`"`)
+	require.Contains(t, lines["UniqueGuidResponseForError"], `"level":"debug"`)
+}
+
+// MAG-5200: an error no row classifies, here a broken pipe on a POST, reaches the caller through
+// this envelope. The reply names no address, neither the node's url, host and IP nor the router's
+// own pod address, and keeps the kind of failure; the line logged under the request's GUID keeps the
+// full text.
+func TestGetUniqueGuidResponseForError_NamesNoAddress(t *testing.T) {
+	utils.EnableDebugLogBuffer(100)
+	t.Cleanup(utils.DisableDebugLogBuffer)
+	brokenPipe := fmt.Errorf("http request failed: %w", &url.Error{Op: "Post", URL: "https://node.example.com/v2/SECRETKEY", Err: &net.OpError{
+		Op: "write", Net: "tcp",
+		Source: &net.TCPAddr{IP: net.ParseIP("10.42.1.188"), Port: 58708},
+		Addr:   &net.TCPAddr{IP: net.ParseIP("203.0.113.7"), Port: 443},
+		Err:    os.NewSyscallError("write", syscall.EPIPE),
+	}})
+	plog, err := NewRPCConsumerLogs(nil, nil, nil)
+	require.NoError(t, err)
+
+	reply := &ErrorData{}
+	require.NoError(t, json.Unmarshal([]byte(plog.GetUniqueGuidResponseForError(brokenPipe, "5200")), reply))
+	require.Equal(t, `http request failed: Post "[address]": write tcp [address]->[address]: write: broken pipe`, reply.Error1)
+
+	var logged string
+	for _, line := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 0) {
+		if strings.Contains(string(line), `"message":"UniqueGuidResponseForError"`) {
+			logged = string(line)
+		}
+	}
+	for _, kept := range []string{"node.example.com", "10.42.1.188:58708", "203.0.113.7:443", "broken pipe"} {
+		require.Contains(t, logged, kept, "the log line keeps the full text")
+	}
 }
 
 func TestAnalyzeWebSocketErrorAndWriteMessage(t *testing.T) {
@@ -116,7 +155,7 @@ func TestAnalyzeWebSocketErrorAndWriteMessage(t *testing.T) {
 	}
 	go func() {
 		if err := app.Listener(ln); err != nil {
-			utils.LavaFormatError("can't listen in unitests", err, utils.Attribute{Key: "address", Value: ln.Addr().String()})
+			utils.FormatError("can't listen in unitests", err, utils.Attribute{Key: "address", Value: ln.Addr().String()})
 		}
 	}()
 	defer func() {
@@ -152,7 +191,7 @@ func TestAnalyzeWebSocketErrorAndWriteMessage(t *testing.T) {
 }
 
 // captureStderr swaps os.Stderr with a pipe while fn runs, returning what was
-// written. Required because utils.LavaFormat* logs via the global zerolog
+// written. Required because utils.Format* logs via the global zerolog
 // logger bound to os.Stderr at SetGlobalLoggingLevel() time, and is not safe
 // for parallel tests (os.Stderr is process-global).
 func captureStderr(t *testing.T, fn func()) string {
@@ -178,17 +217,33 @@ func captureStderr(t *testing.T, fn func()) string {
 	return buf.String()
 }
 
+// requireLogStateRestored runs body as a subtest, then requires the process's log state to be the
+// package's: debug, as text, with the /debug/logs buffer off. All three are process-wide, and the
+// tests after this one log under whatever it leaves.
+func requireLogStateRestored(t *testing.T, name string, body func(t *testing.T)) {
+	t.Helper()
+	t.Run(name, body)
+	require.True(t, utils.IsDebugEnabled(), "the test left the process above debug")
+	require.False(t, utils.JsonFormat, "the test left the process logging JSON")
+	utils.FormatInfo("log state probe")
+	require.Empty(t, utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 0), "the test left the /debug/logs buffer on")
+}
+
 // TestSetGlobalLoggingLevel_VolumeChangesAcrossLevels backfills MAG-1872 item
 // 7: --log-level info/debug/warn parametrization. Existing tests in this file
-// only exercise "fatal". This asserts that LavaFormatLog's early-return
+// only exercise "fatal". This asserts that FormatLog's early-return
 // optimization filters lower-severity messages at higher levels, and emits
 // them at lower levels.
 func TestSetGlobalLoggingLevel_VolumeChangesAcrossLevels(t *testing.T) {
+	requireLogStateRestored(t, "each level", testSetGlobalLoggingLevel_VolumeChangesAcrossLevels)
+}
+
+func testSetGlobalLoggingLevel_VolumeChangesAcrossLevels(t *testing.T) {
 	origFormat := utils.JsonFormat
 	utils.JsonFormat = true // JSON output is easier to grep deterministically
 	t.Cleanup(func() {
 		utils.JsonFormat = origFormat
-		utils.SetGlobalLoggingLevel("info")
+		utils.SetGlobalLoggingLevel("debug") // utils' package default
 	})
 
 	const (
@@ -212,9 +267,9 @@ func TestSetGlobalLoggingLevel_VolumeChangesAcrossLevels(t *testing.T) {
 		t.Run(tc.level, func(t *testing.T) {
 			out := captureStderr(t, func() {
 				utils.SetGlobalLoggingLevel(tc.level)
-				utils.LavaFormatDebug(debugMarker)
-				utils.LavaFormatInfo(infoMarker)
-				utils.LavaFormatWarning(warnMarker, nil)
+				utils.FormatDebug(debugMarker)
+				utils.FormatInfo(infoMarker)
+				utils.FormatWarning(warnMarker, nil)
 			})
 			assert.Equal(t, tc.wantDebug, strings.Contains(out, debugMarker),
 				"debug visibility wrong at level=%s, output=%s", tc.level, out)
@@ -232,10 +287,14 @@ func TestSetGlobalLoggingLevel_VolumeChangesAcrossLevels(t *testing.T) {
 // which gates the writer choice in SetGlobalLoggingLevel. This asserts that
 // the produced output is JSON-parseable iff JsonFormat=true.
 func TestSetGlobalLoggingLevel_TextVsJsonFormat(t *testing.T) {
+	requireLogStateRestored(t, "each format", testSetGlobalLoggingLevel_TextVsJsonFormat)
+}
+
+func testSetGlobalLoggingLevel_TextVsJsonFormat(t *testing.T) {
 	origFormat := utils.JsonFormat
 	t.Cleanup(func() {
 		utils.JsonFormat = origFormat
-		utils.SetGlobalLoggingLevel("info")
+		utils.SetGlobalLoggingLevel("debug") // utils' package default
 	})
 
 	const marker = "format-test-marker"
@@ -253,7 +312,7 @@ func TestSetGlobalLoggingLevel_TextVsJsonFormat(t *testing.T) {
 			utils.JsonFormat = tc.json
 			out := captureStderr(t, func() {
 				utils.SetGlobalLoggingLevel("info")
-				utils.LavaFormatInfo(marker)
+				utils.FormatInfo(marker)
 			})
 
 			var markerLine string
@@ -280,17 +339,21 @@ func TestSetGlobalLoggingLevel_TextVsJsonFormat(t *testing.T) {
 	}
 }
 
-// TestLavaFormat_GUIDAttachedToNormalLogPaths backfills MAG-1872 item 9: GUID
+// TestFormat_GUIDAttachedToNormalLogPaths backfills MAG-1872 item 9: GUID
 // presence in non-error log lines. Existing tests assert Error_GUID in error
 // JSON only; this asserts that utils.LogAttr("GUID", ctx) on an Info log
 // surfaces the GUID as a top-level field via utils.StrValueForLog's GUID
-// extraction path (utils/lavalog.go:182).
-func TestLavaFormat_GUIDAttachedToNormalLogPaths(t *testing.T) {
+// extraction path (utils/log.go:182).
+func TestFormat_GUIDAttachedToNormalLogPaths(t *testing.T) {
+	requireLogStateRestored(t, "an info line", testFormat_GUIDAttachedToNormalLogPaths)
+}
+
+func testFormat_GUIDAttachedToNormalLogPaths(t *testing.T) {
 	origFormat := utils.JsonFormat
 	utils.JsonFormat = true
 	t.Cleanup(func() {
 		utils.JsonFormat = origFormat
-		utils.SetGlobalLoggingLevel("info")
+		utils.SetGlobalLoggingLevel("debug") // utils' package default
 	})
 
 	const (
@@ -301,7 +364,7 @@ func TestLavaFormat_GUIDAttachedToNormalLogPaths(t *testing.T) {
 
 	out := captureStderr(t, func() {
 		utils.SetGlobalLoggingLevel("info")
-		utils.LavaFormatInfo(marker, utils.LogAttr("GUID", ctx))
+		utils.FormatInfo(marker, utils.LogAttr("GUID", ctx))
 	})
 
 	var markerLine string
@@ -334,10 +397,15 @@ func TestLavaFormat_GUIDAttachedToNormalLogPaths(t *testing.T) {
 // ReturnMaskedErrors="false" (no -ldflags sets it), which is the branch that
 // copies the error text into the response, so that is the branch under test.
 func TestGetUniqueGuidResponseForError_RedactsUpstreamURL(t *testing.T) {
+	requireLogStateRestored(t, "the envelope", testGetUniqueGuidResponseForError_RedactsUpstreamURL)
+}
+
+func testGetUniqueGuidResponseForError_RedactsUpstreamURL(t *testing.T) {
 	require.Equal(t, "false", ReturnMaskedErrors, "the unmasked branch is the shipped default")
 
 	plog, err := NewRPCConsumerLogs(nil, nil, nil)
 	require.Nil(t, err)
+	t.Cleanup(func() { utils.SetGlobalLoggingLevel("debug") })
 	utils.SetGlobalLoggingLevel("fatal") // this path logs the error too; keep the output quiet
 
 	const secret = "AbC123SecretKey"
@@ -357,7 +425,8 @@ func TestGetUniqueGuidResponseForError_RedactsUpstreamURL(t *testing.T) {
 	errObject := &ErrorData{}
 	require.Nil(t, json.Unmarshal([]byte(envelope), errObject))
 	assert.Equal(t, "msgSeed", errObject.GUID)
-	// Still actionable: the host and the cause survive, only the credential goes.
-	assert.Contains(t, errObject.Error1, "eth-mainnet.example.com")
+	// The cause survives. The host goes too since MAG-5200: the reply names no address, and
+	// Router-Provider-Address names the providers that were tried.
+	assert.NotContains(t, errObject.Error1, "eth-mainnet.example.com")
 	assert.Contains(t, errObject.Error1, "connection reset by peer")
 }

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,8 +16,9 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chaintracker"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/endpointtip"
-	"github.com/magma-Devs/smart-router/protocol/lavasession"
+	"github.com/magma-Devs/smart-router/protocol/holdoff"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
 	"github.com/magma-Devs/smart-router/utils/backoff"
@@ -57,6 +60,11 @@ const (
 	EndpointChainTrackerPolling       EndpointChainTrackerState = "polling"
 	EndpointChainTrackerRetryingStart EndpointChainTrackerState = "retrying_start"
 	EndpointChainTrackerStopped       EndpointChainTrackerState = "stopped"
+	// EndpointChainTrackerNotTrackedByDesign is the state of a url that has no tracker on
+	// purpose: its add-on-only or explicit subscription-only collection has no way
+	// to read the head, or its methods list leaves out the method the head is read with.
+	// See EndpointMonitor.untracked.
+	EndpointChainTrackerNotTrackedByDesign EndpointChainTrackerState = "not_tracked_by_design"
 )
 
 // EndpointMonitor manages per-endpoint ChainTrackers for the Smart Router.
@@ -78,6 +86,28 @@ type EndpointMonitor struct {
 	// Map from endpoint URL to ChainTracker lifecycle state and last startup error.
 	trackerStates     map[string]EndpointChainTrackerState
 	trackerLastErrors map[string]string
+
+	// untracked holds the urls this monitor decided NOT to track (MAG-5349): a url that
+	// serves only its add-on collections (standalone-addons) where none of them declares
+	// GET_BLOCKNUM. Such a url has no head to read — a transaction-submit service is the
+	// case that forced this — and the base collection's head request is the very probe
+	// standalone-addons opted out of. A tracker for it could only fail its start and retry
+	// for the life of the url, so none is created.
+	// An explicit WS-ONLY connection on a custom-head chain is also held here: the
+	// fixed unary head request is outside its subscription-only surface (MAG-5934).
+	// So is a url whose `methods` list leaves out the method the head is read with, while another
+	// url of its provider entry reads the head: the router sends such a url only the methods the
+	// list names, and the entry's head comes from that url (MAG-5861).
+	// The decision (and its one log line) happens once per url instead of once per relay. Guarded by mu;
+	// a url is in at most one of trackers and untracked.
+	//
+	// The key is the url alone, and two providers can list one url. The entry then stands only
+	// while every endpoint on the url has no head: the first one that can read it (a provider
+	// that lists the url as a base url) moves the url to trackers. See GetOrCreateTracker.
+	//
+	// The value is the set of endpoint shapes (headlessShape) already found to have no head on
+	// the url, so a repeated call for the same endpoint costs no spec lookup.
+	untracked map[string]map[string]struct{}
 
 	// Per-endpoint observation records (MAG-2158 / Topic A): the side-effect-free
 	// telemetry the probing layer (Topic D) and the per-chain ChainState (Topic C)
@@ -172,10 +202,9 @@ type EndpointMonitor struct {
 	wakeBursts atomic.Uint64
 
 	// Callbacks for events (optional)
-	onFork        func(endpointURL string, blockNum int64)
-	onNewBlock    func(endpointURL string, fromBlock, toBlock int64)
-	onConsistency func(endpointURL string, oldBlock, newBlock int64)
-	onFetchError  func(endpointURL string)
+	onFork       func(endpointURL string, blockNum int64)
+	onNewBlock   func(endpointURL string, fromBlock, toBlock int64)
+	onFetchError func(endpointURL string)
 	// onTipObservation, if set, is invoked with every positive block observed by EITHER the
 	// poll path or the relay-harvest path (MAG-2160 / Topic C): it feeds the cheap monotonic
 	// per-chain ChainState tip (SetLatestBlock). Fired AFTER obsMu is released so the tip lock
@@ -189,6 +218,11 @@ type EndpointMonitor struct {
 	// onTipObservation. See EndpointChainTrackerConfig.OnPollBlock. Set once at construction;
 	// immutable.
 	onPollBlock func(endpointURL string, block int64)
+	// onAnswer, if set, is invoked with the url and the block of every answer this pod got from a
+	// live tracker's endpoint itself, poll or relay, fired AFTER obsMu is released and after
+	// onTipObservation for the same block. See EndpointChainTrackerConfig.OnAnswer. Set once at
+	// construction; immutable.
+	onAnswer func(endpointURL string, block int64)
 	// onGateSkip, if set, is invoked once per poll cycle the traffic gate suppressed, with the
 	// source that made the poll redundant (metrics.TrackerGateSkipSource*).
 	onGateSkip func(endpointURL, source string)
@@ -199,7 +233,10 @@ type EndpointMonitor struct {
 	// onTrackerRequest counts upstream tracker requests. Deliberately NOT generation-gated
 	// the way observations are: a late request from a replaced tracker still reached the
 	// node, so dropping it would under-report real load.
-	onTrackerRequest func(endpointURL, kind string)
+	onTrackerRequest func(endpointURL, kind string, err error)
+	// onBlockFetch reports the outcome of each block-by-number fetch a tracker makes. Not
+	// generation-gated either: a replaced tracker's fetch still asked the node.
+	onBlockFetch func(endpointURL string, success bool)
 
 	// Context for managing goroutines (parent context for all trackers)
 	ctx    context.Context
@@ -236,10 +273,9 @@ type EndpointChainTrackerConfig struct {
 	IdlePollInterval time.Duration
 
 	// Optional callbacks
-	OnFork        func(endpointURL string, blockNum int64)
-	OnNewBlock    func(endpointURL string, fromBlock, toBlock int64)
-	OnConsistency func(endpointURL string, oldBlock, newBlock int64)
-	OnFetchError  func(endpointURL string)
+	OnFork       func(endpointURL string, blockNum int64)
+	OnNewBlock   func(endpointURL string, fromBlock, toBlock int64)
+	OnFetchError func(endpointURL string)
 	// OnTipObservation, if set, feeds every positive poll/relay block into the per-chain
 	// ChainState tip (MAG-2160). See EndpointMonitor.onTipObservation.
 	OnTipObservation TipObservationFunc
@@ -252,6 +288,15 @@ type EndpointChainTrackerConfig struct {
 	// not reported (the observation's own generation gate), but the call runs after that
 	// gate's lock is released, so it can land just after the tracker is removed.
 	OnPollBlock func(endpointURL string, block int64)
+	// OnAnswer, if set, is invoked with the url and block of every answer this pod got first-hand
+	// from a live tracker's endpoint: each answered poll (what OnPollBlock reports) and each relay
+	// block RecordRelayObservation takes past the generation gate, whatever the endpoint's tip
+	// store then did with it — a straggler below a still-fresh stored tip is reported too. A peer
+	// pod's observation (the fleet gate) is not an answer and is never reported. It fires after
+	// OnTipObservation for the same block, so the per-chain tip has already judged it. The
+	// per-chain tip reads it to stay fresh past a url whose stored tip sits above the chain, and to
+	// tell a url that keeps answering a head from one that also answers the tip (MAG-5080).
+	OnAnswer func(endpointURL string, block int64)
 
 	// PeerObservations, when set, enables the fleet half of the traffic gate (MAG-2981): this
 	// pod publishes its successful polls to the store and borrows fresh observations from
@@ -267,9 +312,15 @@ type EndpointChainTrackerConfig struct {
 	OnGateError func(endpointURL, op string)
 
 	// OnTrackerRequest, if set, is invoked once per upstream request a tracker actually sends,
-	// with the endpoint URL and the request kind (metrics.TrackerRequestKind*). It backs the
-	// only metric that measures tracker REQUEST VOLUME — see RecordTrackerRequest.
-	OnTrackerRequest func(endpointURL, kind string)
+	// with the endpoint URL, the request kind (metrics.TrackerRequestKind*) and how the send
+	// ended (nil on success). It backs the metrics that measure tracker REQUEST VOLUME — see
+	// RecordTrackerRequest and RecordInternalOperation.
+	OnTrackerRequest func(endpointURL, kind string, err error)
+
+	// OnBlockFetch, if set, is invoked once per block-by-number fetch a tracker makes (fork
+	// detection's block hashes), with whether it got the block's hash. Backs
+	// rpc_endpoint_fetch_block_{success,fails}.
+	OnBlockFetch func(endpointURL string, success bool)
 }
 
 // NewEndpointMonitor creates a new manager for per-endpoint ChainTrackers.
@@ -318,6 +369,7 @@ func NewEndpointMonitor(ctx context.Context, config EndpointChainTrackerConfig) 
 		fetchers:          make(map[string]*EndpointPoller),
 		cancelFuncs:       make(map[string]context.CancelFunc),
 		trackerStates:     make(map[string]EndpointChainTrackerState),
+		untracked:         make(map[string]map[string]struct{}),
 		trackerLastErrors: make(map[string]string),
 		observations:      make(map[string]EndpointObservation),
 		generations:       make(map[string]uint64),
@@ -336,13 +388,14 @@ func NewEndpointMonitor(ctx context.Context, config EndpointChainTrackerConfig) 
 		relayGateFreshness: avgBlockTime,
 		onFork:             config.OnFork,
 		onNewBlock:         config.OnNewBlock,
-		onConsistency:      config.OnConsistency,
 		onFetchError:       config.OnFetchError,
 		onTipObservation:   config.OnTipObservation,
 		onPollBlock:        config.OnPollBlock,
+		onAnswer:           config.OnAnswer,
 		onGateSkip:         config.OnGateSkip,
 		onGateError:        config.OnGateError,
 		onTrackerRequest:   config.OnTrackerRequest,
+		onBlockFetch:       config.OnBlockFetch,
 		peerObservations:   config.PeerObservations,
 		podID:              LocalPodID(),
 		idleAfter:          idleAfter,
@@ -354,7 +407,7 @@ func NewEndpointMonitor(ctx context.Context, config EndpointChainTrackerConfig) 
 	// client relay, so a rollout never boots straight into paused polls.
 	manager.lastClientRelayNanos.Store(time.Now().UnixNano())
 	if idleAfter > 0 {
-		utils.LavaFormatInfo("chain tracker idle mode enabled: polls pause after a quiet window and resume on the next client relay",
+		utils.FormatInfo("chain tracker idle mode enabled: polls pause after a quiet window and resume on the next client relay",
 			utils.LogAttr("chainID", config.ChainID),
 			utils.LogAttr("apiInterface", config.ApiInterface),
 			utils.LogAttr("idleAfter", idleAfter),
@@ -370,7 +423,7 @@ func NewEndpointMonitor(ctx context.Context, config EndpointChainTrackerConfig) 
 	// appears when the answer is "off" leaves them with nothing to read when it is "on", and
 	// the spec reason can override the flag on some chains of a multichain process but not
 	// others. The reason attribute distinguishes the two ways it can be off.
-	utils.LavaFormatInfo("block-hash polling (fork detection) resolved",
+	utils.FormatInfo("block-hash polling (fork detection) resolved",
 		utils.LogAttr("chainID", config.ChainID),
 		utils.LogAttr("apiInterface", config.ApiInterface),
 		utils.LogAttr("enabled", !manager.hashPolling.HeadOnly()),
@@ -378,7 +431,7 @@ func NewEndpointMonitor(ctx context.Context, config EndpointChainTrackerConfig) 
 	)
 
 	if manager.peerObservations != nil {
-		utils.LavaFormatInfo("fleet tracker gate enabled: borrowing peer poll observations from the cache backend",
+		utils.FormatInfo("fleet tracker gate enabled: borrowing peer poll observations from the cache backend",
 			utils.LogAttr("chainID", config.ChainID),
 			utils.LogAttr("apiInterface", config.ApiInterface),
 			utils.LogAttr("podID", manager.podID),
@@ -395,7 +448,7 @@ func NewEndpointMonitor(ctx context.Context, config EndpointChainTrackerConfig) 
 	// arrived" — and the failure mode this knob actually has is a value that silently reverts
 	// (out of range, or truncated to the unset sentinel by an older binary). The resolved
 	// interval, not the requested divisor, is the thing worth stating.
-	utils.LavaFormatInfo("per-endpoint chain tracker poll cadence resolved",
+	utils.FormatInfo("per-endpoint chain tracker poll cadence resolved",
 		utils.LogAttr("chainID", config.ChainID),
 		utils.LogAttr("apiInterface", config.ApiInterface),
 		utils.LogAttr("averageBlockTime", avgBlockTime),
@@ -411,6 +464,9 @@ func NewEndpointMonitor(ctx context.Context, config EndpointChainTrackerConfig) 
 // GetOrCreateTracker returns an existing ChainTracker for the endpoint or creates a new one.
 // Thread-safe - uses lazy initialization to avoid creating trackers for unused endpoints.
 //
+// It returns (nil, nil) for a url that is not tracked by design (see untracked): no tracker
+// exists and none is missing. IsUntrackedByDesign tells that case from a tracked url.
+//
 // providerName is the name the relay path records rate-limit hold-offs under (the provider's
 // public address). The tracker reads the relay path's (provider, url) entry, so a relay's
 // hold-off or the provider escalation slows its poll; it records its own 429s under the url
@@ -418,8 +474,8 @@ func NewEndpointMonitor(ctx context.Context, config EndpointChainTrackerConfig) 
 // provider in hand pass "" and the tracker reads the url key alone (MAG-4165).
 func (m *EndpointMonitor) GetOrCreateTracker(
 	providerName string,
-	endpoint *lavasession.Endpoint,
-	directConnection lavasession.DirectRPCConnection,
+	endpoint *routersession.Endpoint,
+	directConnection routersession.DirectRPCConnection,
 ) (chaintracker.IChainTracker, error) {
 	endpointURL := endpoint.NetworkAddress
 
@@ -429,7 +485,14 @@ func (m *EndpointMonitor) GetOrCreateTracker(
 		m.mu.RUnlock()
 		return tracker, nil
 	}
+	// A url held as not tracked stays so only for an endpoint already found to have no head.
+	// Any other endpoint on the url (another provider lists it as a base url) falls through:
+	// if it can read the head, the url gets its tracker.
+	_, settled := m.untracked[endpointURL][headlessShape(endpoint)]
 	m.mu.RUnlock()
+	if settled {
+		return nil, nil
+	}
 
 	// Slow path: create new tracker
 	m.mu.Lock()
@@ -439,6 +502,50 @@ func (m *EndpointMonitor) GetOrCreateTracker(
 	if tracker, exists := m.trackers[endpointURL]; exists {
 		return tracker, nil
 	}
+	shapes, untracked := m.untracked[endpointURL]
+	if _, settled := shapes[headlessShape(endpoint)]; settled {
+		return nil, nil
+	}
+	noHead := m.hasNoHeadByDesign(endpoint)
+	leftOutMethod, leftOut := "", false
+	if !noHead {
+		leftOutMethod, leftOut = m.headMethodLeftOut(endpoint)
+		// With no other url of the provider entry reading the head, the url is polled as any
+		// url is: the provider's head comes from nowhere else.
+		leftOut = leftOut && m.headReadBySibling(endpoint)
+	}
+	if noHead || leftOut {
+		if untracked {
+			// Another endpoint on a url already held as not tracked: same decision, no new line.
+			shapes[headlessShape(endpoint)] = struct{}{}
+			return nil, nil
+		}
+		m.untracked[endpointURL] = map[string]struct{}{headlessShape(endpoint): {}}
+		m.trackerStates[endpointURL] = EndpointChainTrackerNotTrackedByDesign
+		delete(m.trackerLastErrors, endpointURL)
+		if leftOut {
+			utils.FormatInfo("no ChainTracker for endpoint: its methods list leaves out the method the head is read with, and another url of its provider reads the head",
+				utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
+				utils.LogAttr("chainID", m.chainID),
+				utils.LogAttr("apiInterface", m.apiInterface),
+				utils.LogAttr("method", leftOutMethod),
+			)
+		} else {
+			utils.FormatInfo("no ChainTracker for endpoint: its served collections declare no way to read the head",
+				utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
+				utils.LogAttr("chainID", m.chainID),
+				utils.LogAttr("apiInterface", m.apiInterface),
+				utils.LogAttr("addons", sortedAddons(endpoint)),
+			)
+		}
+		return nil, nil
+	}
+	// untracked here means: the url was held as not tracked for an endpoint that serves only
+	// add-on collections, and this endpoint can read the head on the same url (two providers
+	// list one url, one of them as a base url). The decision is per url, so it follows the
+	// endpoint that has a head; otherwise the base provider would lose its block height to the
+	// other's opt-out. The "not tracked" entry is dropped below, once the tracker is stored: if
+	// creating it fails, the url must keep the decision it has rather than be left with neither.
 
 	// Create the chain fetcher
 	fetcher := NewEndpointPoller(
@@ -472,8 +579,13 @@ func (m *EndpointMonitor) GetOrCreateTracker(
 	// Count every upstream request this tracker sends. Set only when a consumer is wired, so
 	// the transport pays nothing (a nil check) otherwise.
 	if m.onTrackerRequest != nil {
-		fetcher.onTrackerRequest = func(kind string) {
-			m.onTrackerRequest(endpointURL, kind)
+		fetcher.onTrackerRequest = func(kind string, err error) {
+			m.onTrackerRequest(endpointURL, kind, err)
+		}
+	}
+	if m.onBlockFetch != nil {
+		fetcher.onBlockFetch = func(success bool) {
+			m.onBlockFetch(endpointURL, success)
 		}
 	}
 
@@ -501,7 +613,7 @@ func (m *EndpointMonitor) GetOrCreateTracker(
 		FlatPollInterval: m.flatPollInterval,
 		// Rate-limit hold-off keys: the relay path's provider name (read only) and this url,
 		// which the tracker's own 429s are recorded under (MAG-4165).
-		RateLimitProvider: providerName,
+		RateLimitProvider: holdoff.ProviderKey(m.chainID, m.apiInterface, providerName),
 		RateLimitURL:      endpointURL,
 		// Traffic gate (Topic B): the dedicated poll skips its ENTIRE cycle when a fresh
 		// relay-harvested tip already covers the endpoint. The gate lives on the ChainTracker
@@ -557,12 +669,6 @@ func (m *EndpointMonitor) GetOrCreateTracker(
 		}
 	}
 
-	if m.onConsistency != nil {
-		config.ConsistencyCallback = func(oldBlock, newBlock int64) {
-			m.onConsistency(endpointURL, oldBlock, newBlock)
-		}
-	}
-
 	if m.onFetchError != nil {
 		config.FetchErrorCallback = func() {
 			m.onFetchError(endpointURL)
@@ -583,8 +689,8 @@ func (m *EndpointMonitor) GetOrCreateTracker(
 		m.obsMu.Lock()
 		delete(m.generations, endpointURL)
 		m.obsMu.Unlock()
-		return nil, utils.LavaFormatError("failed to create ChainTracker for endpoint", err,
-			utils.LogAttr("endpoint", endpointURL),
+		return nil, utils.FormatError("failed to create ChainTracker for endpoint", metrics.NodeError(err, "", endpointURL),
+			utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
 			utils.LogAttr("chainID", m.chainID),
 		)
 	}
@@ -595,18 +701,165 @@ func (m *EndpointMonitor) GetOrCreateTracker(
 	m.cancelFuncs[endpointURL] = trackerCancel
 	m.trackerStates[endpointURL] = EndpointChainTrackerNoBlockYet
 	delete(m.trackerLastErrors, endpointURL)
+	if untracked {
+		delete(m.untracked, endpointURL)
+		utils.FormatInfo("created ChainTracker for a url that was held as not tracked: another provider on the same url serves a collection with a head",
+			utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
+			utils.LogAttr("chainID", m.chainID),
+			utils.LogAttr("apiInterface", m.apiInterface),
+		)
+	}
 
 	// Start the tracker after registration. If startup probing fails, keep retrying
 	// until the endpoint recovers or this tracker is removed/stopped.
 	go m.startTrackerWithRetry(tracker, trackerCtx, endpointURL)
 
-	utils.LavaFormatInfo("created ChainTracker for endpoint",
-		utils.LogAttr("endpoint", endpointURL),
+	utils.FormatDebug("created ChainTracker for endpoint",
+		utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
 		utils.LogAttr("chainID", m.chainID),
 		utils.LogAttr("avgBlockTime", m.averageBlockTime),
 	)
 
 	return tracker, nil
+}
+
+// hasNoHeadByDesign reports whether a url must not get a tracker: it serves only its add-on
+// collections (standalone-addons) and none of them declares GET_BLOCKNUM. It asks the same
+// lookup the poller would (EndpointPoller.FetchLatestBlockNum), so the answer is exactly
+// "this url's tracker could never start".
+//
+// Narrow on purpose. A url that serves the base collection and finds no GET_BLOCKNUM is a
+// broken spec, not a design, and keeps failing loudly through the tracker's start. A chain
+// with a custom wrapper (Solana) does not read the head through the directive at all, so the
+// directive's absence says nothing about an ordinary RPC url. An explicit WS-ONLY
+// connection is different: its subscription ingredient can exclude that unary request.
+func (m *EndpointMonitor) hasNoHeadByDesign(endpoint *routersession.Endpoint) bool {
+	if endpoint == nil || m.chainParser == nil {
+		return false
+	}
+	if !chaintracker.PollsHeadBySpecDirective(m.chainID) && m.apiInterface == spectypes.APIInterfaceJsonRPC &&
+		endpoint.InternalPath == "WS-ONLY" && len(endpoint.Addons) == 0 &&
+		(strings.HasPrefix(endpoint.NetworkAddress, "ws://") || strings.HasPrefix(endpoint.NetworkAddress, "wss://")) {
+		// WS-ONLY may be a disabled inheritance ingredient, not an active API
+		// collection. Its SUBSCRIBE directive is inherited by the enabled root.
+		// Do not borrow the root's unary GET_BLOCKNUM for this explicit opt-out.
+		_, subscriptions, ok := m.chainParser.GetParsingByTag(spectypes.FUNCTION_TAG_SUBSCRIBE)
+		if ok && subscriptions != nil {
+			key := chainlib.CollectionKey{ConnectionType: subscriptions.CollectionData.Type, InternalPath: endpoint.InternalPath}
+			return !m.chainParser.IsTagInCollection(spectypes.FUNCTION_TAG_GET_BLOCKNUM, key)
+		}
+	}
+	if endpoint.ServesBaseCollection() {
+		return false
+	}
+	if !chaintracker.PollsHeadBySpecDirective(m.chainID) {
+		return false
+	}
+	_, _, ok := m.chainParser.GetParsingByTagForCollection(spectypes.FUNCTION_TAG_GET_BLOCKNUM, sortedAddons(endpoint), endpoint.InternalPath, false)
+	return !ok
+}
+
+// headMethodLeftOut is the method the url's tracker would read the head with, when the url's
+// `methods` list leaves it out (MAG-5861). The router sends such a url only the methods its list
+// names, so a tracker would send it a method it was told the url does not take, and the url's
+// node, answering only those, would fail every poll. The url gets no tracker, as a url whose
+// collections declare no head request gets none.
+//
+// The method is the one the poller asks: a custom wrapper's own request (CustomHeadMethod), else
+// the GET_BLOCKNUM directive of the collections the url serves (EndpointPoller.FetchLatestBlockNum).
+// A url with no list, or a spec with no head request, is left to the tracker as before.
+func (m *EndpointMonitor) headMethodLeftOut(endpoint *routersession.Endpoint) (string, bool) {
+	if endpoint == nil || len(endpoint.Methods) == 0 || m.chainParser == nil {
+		return "", false
+	}
+	method, custom := chaintracker.CustomHeadMethod(m.chainID)
+	if !custom {
+		parsing, _, ok := m.chainParser.GetParsingByTagForCollection(spectypes.FUNCTION_TAG_GET_BLOCKNUM, sortedAddons(endpoint), endpoint.InternalPath, endpoint.ServesBaseCollection())
+		if !ok || parsing == nil || parsing.ApiName == "" {
+			return "", false
+		}
+		method = parsing.ApiName
+	}
+	if _, listed := endpoint.Methods[method]; listed {
+		return "", false
+	}
+	return method, true
+}
+
+// headReadBySibling reports whether another url of the endpoint's provider entry reads the head
+// (routersession.LinkProviderSiblings): one the monitor tracks, or one it would track, since it has
+// a head and its methods list, if it has one, takes the head method. When every url of the entry
+// that has a head leaves the head method out, the first of them in configured order reads it for
+// the rest (EntryPosition), whichever of them the monitor is asked about first. Called with mu held.
+func (m *EndpointMonitor) headReadBySibling(endpoint *routersession.Endpoint) bool {
+	return slices.ContainsFunc(endpoint.Siblings(), func(sibling *routersession.Endpoint) bool {
+		if sibling == nil || sibling.NetworkAddress == endpoint.NetworkAddress {
+			return false
+		}
+		if _, tracked := m.trackers[sibling.NetworkAddress]; tracked {
+			return true
+		}
+		if m.hasNoHeadByDesign(sibling) {
+			return false
+		}
+		if _, leftOut := m.headMethodLeftOut(sibling); !leftOut {
+			return true
+		}
+		return sibling.EntryPosition() < endpoint.EntryPosition()
+	})
+}
+
+// IsUntrackedByDesign reports whether the url has no tracker on purpose (see untracked).
+// The probe loop reads it to leave such a url out of its provider's sample: it has no polls
+// to be judged by, and "never polled" must not read as "dead".
+func (m *EndpointMonitor) IsUntrackedByDesign(endpointURL string) bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	_, untracked := m.untracked[endpointURL]
+	return untracked
+}
+
+// IsSettledUntracked reports whether a call for this endpoint has nothing to do: its url is
+// held as not tracked by design, and this endpoint is one already found to have no head.
+// False for any other endpoint on such a url — GetOrCreateTracker must still run for it, and
+// gives the url its tracker if the endpoint can read the head (two providers on one url, one
+// of them as a base url).
+func (m *EndpointMonitor) IsSettledUntracked(endpoint *routersession.Endpoint) bool {
+	if m == nil || endpoint == nil {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	_, settled := m.untracked[endpoint.NetworkAddress][headlessShape(endpoint)]
+	return settled
+}
+
+// headlessShape is what hasNoHeadByDesign's and headMethodLeftOut's answers depend on, beside the
+// url: whether the endpoint serves the base collection, its add-ons, its internal path, its
+// methods list and, with a list, the urls of its provider entry and its place among them
+// (headReadBySibling). Two endpoints
+// on one url with the same shape get the same answer; an entry rebuilt without the url that read
+// its head is another shape, and is decided again.
+func headlessShape(endpoint *routersession.Endpoint) string {
+	if endpoint == nil {
+		return ""
+	}
+	base := "addons-only"
+	if endpoint.ServesBaseCollection() {
+		base = "base"
+	}
+	methods := slices.Sorted(maps.Keys(endpoint.Methods))
+	siblings := make([]string, 0, len(endpoint.Siblings()))
+	for _, sibling := range endpoint.Siblings() {
+		if sibling != nil {
+			siblings = append(siblings, sibling.NetworkAddress)
+		}
+	}
+	slices.Sort(siblings)
+	return base + "|" + strings.Join(sortedAddons(endpoint), ",") + "|" + endpoint.InternalPath + "|" + strings.Join(methods, ",") + "|" + strings.Join(siblings, ",") + "|" + strconv.Itoa(endpoint.EntryPosition())
 }
 
 func (m *EndpointMonitor) startTrackerWithRetry(tracker chaintracker.IChainTracker, trackerCtx context.Context, endpointURL string) {
@@ -628,12 +881,20 @@ func (m *EndpointMonitor) startTrackerWithRetry(tracker chaintracker.IChainTrack
 
 		retryDelay := m.trackerStartRetryDelayAfter(attempt, err)
 		m.setTrackerState(endpointURL, EndpointChainTrackerRetryingStart, err)
-		utils.LavaFormatWarning("ChainTracker startup failed; retrying", err,
-			utils.LogAttr("endpoint", endpointURL),
+		attrs := []utils.Attribute{
+			utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
 			utils.LogAttr("chainID", m.chainID),
 			utils.LogAttr("attempt", attempt+1),
 			utils.LogAttr("retryDelay", retryDelay),
-		)
+		}
+		// A start that fails for want of a gRPC method definition repeats for as long as the url is
+		// held for it (MAG-5134): the url's height is unknown, not the url down. It is logged once,
+		// on the first failed attempt; later ones are debug.
+		if attempt > 0 && errors.Is(err, routersession.ErrNoMethodDescriptor) {
+			utils.FormatDebug("ChainTracker startup failed; retrying", append(attrs, utils.LogAttr("error", metrics.NodeError(err, "", endpointURL).Error()))...)
+		} else {
+			utils.FormatWarning("ChainTracker startup failed; retrying", metrics.NodeError(err, "", endpointURL), attrs...)
+		}
 
 		timer := time.NewTimer(retryDelay)
 		select {
@@ -788,21 +1049,6 @@ func (m *EndpointMonitor) GetLatestBlockNum(endpointURL string) int64 {
 	return tracker.GetAtomicLatestBlockNum()
 }
 
-// GetLatestBlockData returns detailed block data for an endpoint.
-// Returns latest block number, change time, and whether data exists.
-func (m *EndpointMonitor) GetLatestBlockData(endpointURL string) (latestBlock int64, changeTime time.Time, exists bool) {
-	m.mu.RLock()
-	tracker, trackerExists := m.trackers[endpointURL]
-	m.mu.RUnlock()
-
-	if !trackerExists {
-		return 0, time.Time{}, false
-	}
-
-	latestBlock, changeTime = tracker.GetLatestBlockNum()
-	return latestBlock, changeTime, true
-}
-
 // ResetAllLatestBlocks clears BOTH per-endpoint tip sources so the next consistency
 // pre-validation skips the lag check until the poll loop repopulates them. Used by
 // /debug/reset-scores to clear per-endpoint chain-tracker pollution without restarting
@@ -890,8 +1136,8 @@ func (m *EndpointMonitor) PollNow(ctx context.Context, endpointURL string) (obse
 	// naming the tracker's lifecycle state when no poll can be vouched for.
 	ran, pollErr := m.triggerPoll(ctx, endpointURL, false)
 	if errors.Is(pollErr, errNoTrackerForEndpoint) {
-		return EndpointObservation{}, false, utils.LavaFormatError("poll-now: no ChainTracker for endpoint", nil,
-			utils.LogAttr("endpoint", endpointURL),
+		return EndpointObservation{}, false, utils.FormatError("poll-now: no ChainTracker for endpoint", nil,
+			utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
 			utils.LogAttr("chainID", m.chainID),
 		)
 	}
@@ -914,8 +1160,8 @@ func (m *EndpointMonitor) PollNow(ctx context.Context, endpointURL string) (obse
 			// tracker, the budget was too short for this upstream.
 			message = "poll-now: a poll is running but its result was not awaited; the record below predates it"
 		}
-		return observation, false, utils.LavaFormatError(message, pollErr,
-			utils.LogAttr("endpoint", endpointURL),
+		return observation, false, utils.FormatError(message, metrics.NodeError(pollErr, "", endpointURL),
+			utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
 			utils.LogAttr("chainID", m.chainID),
 			utils.LogAttr("trackerState", string(state)),
 		)
@@ -928,6 +1174,17 @@ func (m *EndpointMonitor) PollNow(ctx context.Context, endpointURL string) (obse
 func (m *EndpointMonitor) RemoveTracker(endpointURL string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	// A url that was never tracked (see untracked) has only its entry and its state to drop.
+	if _, untracked := m.untracked[endpointURL]; untracked {
+		delete(m.untracked, endpointURL)
+		delete(m.trackerStates, endpointURL)
+		utils.FormatInfo("forgot endpoint that had no ChainTracker by design",
+			utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
+			utils.LogAttr("chainID", m.chainID),
+		)
+		return
+	}
 
 	// Cancel the tracker's context first - this signals the goroutine to exit
 	if cancel, exists := m.cancelFuncs[endpointURL]; exists {
@@ -958,8 +1215,8 @@ func (m *EndpointMonitor) RemoveTracker(endpointURL string) {
 	// stale entry in the process-global map.
 	endpointtip.Default().Remove(m.tipKey(endpointURL))
 
-	utils.LavaFormatInfo("stopped and removed ChainTracker for endpoint",
-		utils.LogAttr("endpoint", endpointURL),
+	utils.FormatDebug("stopped and removed ChainTracker for endpoint",
+		utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
 		utils.LogAttr("chainID", m.chainID),
 	)
 }
@@ -1003,12 +1260,17 @@ func (m *EndpointMonitor) WorstCaseGapBetweenPolls() time.Duration {
 	return worstCaseGapBetweenPolls(m.PollInterval())
 }
 
-// GetAllEndpoints returns all endpoint URLs with active ChainTrackers.
+// GetAllEndpoints returns every endpoint URL this monitor knows: those with an active
+// ChainTracker, and those it holds as not tracked by design (see untracked). The second
+// kind is listed so the callers that drop a url which left the config (RemoveTracker)
+// drop it too.
 func (m *EndpointMonitor) GetAllEndpoints() []string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
-	return slices.Collect(maps.Keys(m.trackers))
+	urls := make([]string, 0, len(m.trackers)+len(m.untracked))
+	urls = slices.AppendSeq(urls, maps.Keys(m.trackers))
+	return slices.AppendSeq(urls, maps.Keys(m.untracked))
 }
 
 // GetEndpointCount returns the number of active ChainTrackers.
@@ -1041,6 +1303,7 @@ func (m *EndpointMonitor) Stop() {
 	m.cancelFuncs = make(map[string]context.CancelFunc)
 	m.trackerStates = make(map[string]EndpointChainTrackerState)
 	m.trackerLastErrors = make(map[string]string)
+	m.untracked = make(map[string]map[string]struct{})
 
 	// Mark stopped and clear observation state. stopped is sticky: recordPollObservation
 	// and RecordRelayObservation both bail when it is set, so an in-flight poll that
@@ -1057,7 +1320,7 @@ func (m *EndpointMonitor) Stop() {
 	m.lastPublished = make(map[string]time.Time)
 	m.obsMu.Unlock()
 
-	utils.LavaFormatInfo("stopped EndpointMonitor",
+	utils.FormatInfo("stopped EndpointMonitor",
 		utils.LogAttr("chainID", m.chainID),
 		utils.LogAttr("trackersStopped", trackerCount),
 	)

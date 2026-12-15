@@ -7,8 +7,8 @@ import (
 	"testing"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
-	"github.com/magma-Devs/smart-router/protocol/lavasession"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/stretchr/testify/require"
 )
@@ -55,7 +55,7 @@ func TestBlockNumRequestBody(t *testing.T) {
 // and returns the real response payload.
 func TestEndpointPoller_CustomMessage_POSTDelegatesToConnection(t *testing.T) {
 	const (
-		url        = "https://solana.lava.build:443/"
+		url        = "https://solana.example.com:443/"
 		svmRequest = `{"jsonrpc":"2.0","id":1,"method":"getLatestBlockhash","params":[{"commitment":"finalized"}]}`
 		svmResp    = `{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":100},"value":{"blockhash":"abc","lastValidBlockHeight":42}}}`
 	)
@@ -67,7 +67,7 @@ func TestEndpointPoller_CustomMessage_POSTDelegatesToConnection(t *testing.T) {
 		},
 	}
 	fetcher := NewEndpointPoller(
-		&lavasession.Endpoint{NetworkAddress: url, Enabled: true},
+		&routersession.Endpoint{NetworkAddress: url, Enabled: true},
 		conn,
 		nil, // chainParser unused by the POST path
 		"SOLANA",
@@ -89,6 +89,11 @@ func TestEndpointPoller_CustomMessage_POSTDelegatesToConnection(t *testing.T) {
 func TestEndpointMonitor_ForcesBlocksToSave1ForSolana(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	// SOLANAT and KOII take the Solana family from their imports when the router loads the catalog.
+	common.RegisterChainFamilies(map[string]spectypes.Spec{
+		"SOLANAT": {Index: "SOLANAT", Imports: []string{"SOLANA"}},
+		"KOII":    {Index: "KOII", Imports: []string{"SOLANA"}},
+	})
 
 	for _, tc := range []struct {
 		chainID  string
@@ -99,7 +104,7 @@ func TestEndpointMonitor_ForcesBlocksToSave1ForSolana(t *testing.T) {
 		{"SOLANAT", 1, "Solana testnet uses the same SVMChainTracker"},
 		{"KOII", 1, "KOII is a Solana fork — same chain tracker family"},
 		{"ETH", 10, "EVM chains keep the caller-requested blocksToSave"},
-		{"LAVA", 10, "non-SVM chains keep the caller-requested blocksToSave"},
+		{"COSMOSHUB", 10, "non-SVM chains keep the caller-requested blocksToSave"},
 	} {
 		t.Run(tc.chainID, func(t *testing.T) {
 			m := NewEndpointMonitor(ctx, EndpointChainTrackerConfig{
@@ -122,7 +127,7 @@ func TestEndpointMonitor_ForcesBlocksToSave1ForSolana(t *testing.T) {
 // a QoS penalty, instead of being pre-empted by a latched health bit.)
 func TestEndpointPoller_CustomMessage_PropagatesMissingConnection(t *testing.T) {
 	fetcher := NewEndpointPoller(
-		&lavasession.Endpoint{NetworkAddress: "https://solana.lava.build:443/", Enabled: true},
+		&routersession.Endpoint{NetworkAddress: "https://solana.example.com:443/", Enabled: true},
 		nil, // no direct connection
 		nil,
 		"SOLANA",
@@ -142,32 +147,39 @@ type recordingConnection struct {
 	url        string
 	statusCode int    // status returned by DoHTTPRequest; 0 means 200
 	respBody   []byte // body returned by both routes
+	err        error  // when set, SendRequest fails with it
 
-	httpCalls []lavasession.HTTPRequestParams
+	httpCalls []routersession.HTTPRequestParams
 	sendCalls []recordedSend
 }
 
 type recordedSend struct {
 	data    []byte
 	headers map[string]string
+	// background is whether the send's method lookups are the router's own
+	// (routersession.WithBackgroundLookup).
+	background bool
 }
 
-func (m *recordingConnection) SendRequest(ctx context.Context, data []byte, headers map[string]string) (*lavasession.DirectRPCResponse, error) {
-	m.sendCalls = append(m.sendCalls, recordedSend{data: data, headers: headers})
-	return &lavasession.DirectRPCResponse{Data: m.respBody, StatusCode: http.StatusOK}, nil
+func (m *recordingConnection) SendRequest(ctx context.Context, data []byte, headers map[string]string) (*routersession.DirectRPCResponse, error) {
+	m.sendCalls = append(m.sendCalls, recordedSend{data: data, headers: headers, background: routersession.IsBackgroundLookup(ctx)})
+	if m.err != nil {
+		return nil, m.err
+	}
+	return &routersession.DirectRPCResponse{Data: m.respBody, StatusCode: http.StatusOK}, nil
 }
 
-func (m *recordingConnection) DoHTTPRequest(ctx context.Context, params lavasession.HTTPRequestParams) (*lavasession.HTTPDirectRPCResponse, error) {
+func (m *recordingConnection) DoHTTPRequest(ctx context.Context, params routersession.HTTPRequestParams) (*routersession.HTTPDirectRPCResponse, error) {
 	m.httpCalls = append(m.httpCalls, params)
 	status := m.statusCode
 	if status == 0 {
 		status = http.StatusOK
 	}
-	return &lavasession.HTTPDirectRPCResponse{StatusCode: status, Body: m.respBody}, nil
+	return &routersession.HTTPDirectRPCResponse{StatusCode: status, Body: m.respBody}, nil
 }
 
-func (m *recordingConnection) GetProtocol() lavasession.DirectRPCProtocol {
-	return lavasession.DirectRPCProtocolHTTP
+func (m *recordingConnection) GetProtocol() routersession.DirectRPCProtocol {
+	return routersession.DirectRPCProtocolHTTP
 }
 func (m *recordingConnection) Close() error                { return nil }
 func (m *recordingConnection) GetURL() string              { return m.url }
@@ -248,7 +260,7 @@ func TestEndpointPoller_SendRawRequestRouting(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			conn := &recordingConnection{url: baseURL, respBody: []byte(`{"ok":true}`)}
 			poller := NewEndpointPoller(
-				&lavasession.Endpoint{NetworkAddress: baseURL, Enabled: true},
+				&routersession.Endpoint{NetworkAddress: baseURL, Enabled: true},
 				conn,
 				nil, // chainParser unused: sendRawRequest does no parsing
 				"TRX",
@@ -275,7 +287,7 @@ func TestEndpointPoller_SendRawRequestRouting(t *testing.T) {
 			call := conn.sendCalls[0]
 			require.Equal(t, tc.wantBody, string(call.data))
 			require.Equal(t, "application/json", call.headers["Content-Type"])
-			require.Equal(t, tc.wantGrpcHeader, call.headers[lavasession.GRPCMethodHeader],
+			require.Equal(t, tc.wantGrpcHeader, call.headers[routersession.GRPCMethodHeader],
 				"gRPC dials the method from this header; every other interface must leave it unset")
 		})
 	}
@@ -323,7 +335,7 @@ func TestEndpointPoller_CustomMessage_PathArgument(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			conn := &recordingConnection{url: baseURL, respBody: []byte(`{"ok":true}`)}
 			poller := NewEndpointPoller(
-				&lavasession.Endpoint{NetworkAddress: baseURL, Enabled: true},
+				&routersession.Endpoint{NetworkAddress: baseURL, Enabled: true},
 				conn,
 				nil,
 				"TRX",
@@ -341,7 +353,35 @@ func TestEndpointPoller_CustomMessage_PathArgument(t *testing.T) {
 
 			require.Empty(t, conn.httpCalls)
 			require.Len(t, conn.sendCalls, 1)
-			require.Equal(t, tc.wantGrpcHeader, conn.sendCalls[0].headers[lavasession.GRPCMethodHeader])
+			require.Equal(t, tc.wantGrpcHeader, conn.sendCalls[0].headers[routersession.GRPCMethodHeader])
+		})
+	}
+}
+
+// TestEndpointPoller_RESTNodeURLPathIsTheOneNetHTTPSends pins the poller's REST url on a node url
+// whose path holds escapes (MAG-5259): the poll goes under the path net/http writes for the node url
+// itself, as the relay path and the provider checks send it (common.JoinURLPath), a trailing encoded
+// slash included.
+func TestEndpointPoller_RESTNodeURLPathIsTheOneNetHTTPSends(t *testing.T) {
+	for _, tc := range []struct{ name, baseURL, wantURL string }{
+		{"an encoded slash", "https://node.example.com/gateway/K%2FEY", "https://node.example.com/gateway/K%2FEY/wallet/getnowblock"},
+		{"a trailing encoded slash", "https://node.example.com/gateway/KEY%2F", "https://node.example.com/gateway/KEY%2F/wallet/getnowblock"},
+		{"a path net/http encodes afresh", "https://node.example.com/gw/K%2FEY|v1?key=K", "https://node.example.com/gw/K/EY%7Cv1/wallet/getnowblock?key=K"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := &recordingConnection{url: tc.baseURL, respBody: []byte(`{"ok":true}`)}
+			poller := NewEndpointPoller(
+				&routersession.Endpoint{NetworkAddress: tc.baseURL, Enabled: true},
+				conn,
+				nil,
+				"TRX",
+				spectypes.APIInterfaceRest,
+			)
+
+			_, err := poller.CustomMessage(context.Background(), "/wallet/getnowblock", []byte(`{}`), "POST", "getnowblock")
+			require.NoError(t, err)
+			require.Len(t, conn.httpCalls, 1)
+			require.Equal(t, tc.wantURL, conn.httpCalls[0].URL)
 		})
 	}
 }
@@ -360,7 +400,7 @@ func TestEndpointPoller_RESTRejectionSurfacesHTTPStatus(t *testing.T) {
 		respBody:   []byte("405 Not Allowed"),
 	}
 	poller := NewEndpointPoller(
-		&lavasession.Endpoint{NetworkAddress: baseURL, Enabled: true},
+		&routersession.Endpoint{NetworkAddress: baseURL, Enabled: true},
 		conn,
 		nil,
 		"TRX",
@@ -370,7 +410,7 @@ func TestEndpointPoller_RESTRejectionSurfacesHTTPStatus(t *testing.T) {
 	_, err := poller.sendRawRequest(context.Background(), []byte(`{}`), "POST", "/wallet/getnowblock", metrics.TrackerRequestKindLatestBlock)
 	require.Error(t, err)
 
-	var statusErr *lavasession.HTTPStatusError
+	var statusErr *routersession.HTTPStatusError
 	require.True(t, errors.As(err, &statusErr), "REST rejections must stay typed for error classification")
 	require.Equal(t, http.StatusMethodNotAllowed, statusErr.StatusCode)
 	require.Equal(t, "405 Not Allowed", string(statusErr.Body), "the upstream body must survive for diagnostics")

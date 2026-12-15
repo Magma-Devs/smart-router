@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/magma-Devs/smart-router/ecosystem/cache/core"
-	"github.com/magma-Devs/smart-router/protocol/lavasession"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	"github.com/magma-Devs/smart-router/utils"
 	"google.golang.org/grpc"
@@ -94,7 +94,7 @@ func (r *relayerCacheClientStore) connectGRPCConnectionToRelayerCacheService() (
 	connectCtx, cancel := context.WithTimeout(r.ctx, 3*time.Second)
 	defer cancel()
 
-	conn, err := lavasession.ConnectGRPCClient(connectCtx, r.address, false, true)
+	conn, err := routersession.ConnectGRPCClient(connectCtx, r.address, false, true)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -106,7 +106,6 @@ func (r *relayerCacheClientStore) connectGRPCConnectionToRelayerCacheService() (
 func (r *relayerCacheClientStore) connectClient() error {
 	relayerCacheClient, conn, err := r.connectGRPCConnectionToRelayerCacheService()
 	if err == nil {
-		utils.LavaFormatInfo("cache service connected successfully", utils.LogAttr("address", r.address))
 		func() {
 			r.lock.Lock()
 			defer r.lock.Unlock()
@@ -114,7 +113,7 @@ func (r *relayerCacheClientStore) connectClient() error {
 			// client — release the fresh connection instead of installing it.
 			if r.closed.Load() {
 				if closeErr := conn.Close(); closeErr != nil {
-					utils.LavaFormatWarning("failed closing cache gRPC connection dialed after close", closeErr, utils.LogAttr("address", r.address))
+					utils.FormatWarning("failed closing cache gRPC connection dialed after close", closeErr, utils.LogAttr("address", r.address))
 				}
 				return
 			}
@@ -122,9 +121,9 @@ func (r *relayerCacheClientStore) connectClient() error {
 			// Each *grpc.ClientConn spawns internal goroutines (reader, writer, callback serializers)
 			// that only exit when conn.Close() is called.
 			if r.conn != nil {
-				utils.LavaFormatDebug("closing previous cache gRPC connection before replacing", utils.LogAttr("address", r.address))
+				utils.FormatDebug("closing previous cache gRPC connection before replacing", utils.LogAttr("address", r.address))
 				if err := r.conn.Close(); err != nil {
-					utils.LavaFormatWarning("failed to close previous cache gRPC connection", err, utils.LogAttr("address", r.address))
+					utils.FormatWarning("failed to close previous cache gRPC connection", err, utils.LogAttr("address", r.address))
 				}
 			}
 			r.client = relayerCacheClient
@@ -139,7 +138,7 @@ func (r *relayerCacheClientStore) connectClient() error {
 		return nil // connected
 	}
 
-	utils.LavaFormatDebug("cache service connection attempt failed", utils.LogAttr("address", r.address), utils.LogAttr("error", err))
+	utils.FormatDebug("cache service connection attempt failed", utils.LogAttr("address", r.address), utils.LogAttr("error", err))
 	return err
 }
 
@@ -155,23 +154,23 @@ func (r *relayerCacheClientStore) reconnectClient() {
 		return
 	}
 
-	utils.LavaFormatInfo("cache service reconnection loop started", utils.LogAttr("address", r.address))
+	utils.FormatInfo("cache service reconnection loop started", utils.LogAttr("address", r.address))
 
 	for {
 		if r.closed.Load() {
-			utils.LavaFormatInfo("cache service reconnection loop exiting (client closed)", utils.LogAttr("address", r.address))
+			utils.FormatInfo("cache service reconnection loop exiting (client closed)", utils.LogAttr("address", r.address))
 			return
 		}
 		// Dial first, sleep only between failed attempts. Otherwise a caller
 		// that just discovered client == nil waits a full reconnectInterval
 		// before any retry happens, leaving the cache silently skipped.
 		if r.connectClient() == nil {
-			utils.LavaFormatInfo("cache service reconnection succeeded, exiting reconnect loop", utils.LogAttr("address", r.address))
+			utils.FormatInfo("cache service reconnection succeeded, exiting reconnect loop", utils.LogAttr("address", r.address))
 			return
 		}
 		select {
 		case <-r.ctx.Done():
-			utils.LavaFormatInfo("cache service reconnection loop exiting (context cancelled)", utils.LogAttr("address", r.address))
+			utils.FormatInfo("cache service reconnection loop exiting (context cancelled)", utils.LogAttr("address", r.address))
 			return
 		case <-time.After(reconnectInterval):
 		}
@@ -207,7 +206,7 @@ func (r *relayerCacheClientStore) resetOnConnectionError(err error) {
 	if code != codes.Unavailable {
 		return
 	}
-	utils.LavaFormatWarning("cache service connection error detected, triggering reconnection", err, utils.LogAttr("address", r.address))
+	utils.FormatWarning("cache service connection error detected, triggering reconnection", err, utils.LogAttr("address", r.address))
 	r.lock.Lock()
 	r.client = nil
 	r.lock.Unlock()
@@ -313,7 +312,7 @@ func (cache *Cache) noteKeyspaceEcho(echo string) {
 	if !store.keyspaceWarned.CompareAndSwap(false, true) {
 		return
 	}
-	utils.LavaFormatWarning(CacheKeyPrefixFlagName+" is set but the cache server did not echo it: the server predates the field and isolates nothing, so this router reads and writes the shared keyspace (upgrade the cache server alongside the router; reported once per connection)", nil,
+	utils.FormatWarning(CacheKeyPrefixFlagName+" is set but the cache server did not echo it: the server predates the field and isolates nothing, so this router reads and writes the shared keyspace (upgrade the cache server alongside the router; reported once per connection)", nil,
 		utils.LogAttr("address", store.address),
 		utils.LogAttr("key-prefix", cache.keyPrefix),
 		utils.LogAttr("echoed", echo),
@@ -527,7 +526,17 @@ func (cache *Cache) GetStickySession(ctx context.Context, chainId, apiInterface,
 	if !reply.GetFound() {
 		return core.StickyPin{}, false, nil
 	}
-	return core.StickyPin{Provider: reply.GetProvider(), Epoch: reply.GetEpoch()}, true, nil
+	return core.StickyPin{Provider: reply.GetProvider(), Epoch: reply.GetEpoch(), TimeLeft: stickyTimeLeft(reply)}, true, nil
+}
+
+// stickyTimeLeft is the remaining life a sticky reply reports, or zero when it reports none: a
+// cache server older than MAG-4128 does not send the field, and a router must then judge the
+// claim by its epoch instead of reading the missing value as "already over".
+func stickyTimeLeft(reply *pairingtypes.StickySessionReply) time.Duration {
+	if ms := reply.GetTtlMs(); ms > 0 {
+		return time.Duration(ms) * time.Millisecond
+	}
+	return 0
 }
 
 // SetStickySessionIfAbsent claims an upstream for one sticky session id, first-writer-wins, and
@@ -553,5 +562,5 @@ func (cache *Cache) SetStickySessionIfAbsent(ctx context.Context, chainId, apiIn
 		return core.StickyPin{}, err
 	}
 	cache.noteKeyspaceEcho(reply.GetKeyPrefix())
-	return core.StickyPin{Provider: reply.GetProvider(), Epoch: reply.GetEpoch()}, nil
+	return core.StickyPin{Provider: reply.GetProvider(), Epoch: reply.GetEpoch(), TimeLeft: stickyTimeLeft(reply), Created: reply.GetCreated()}, nil
 }

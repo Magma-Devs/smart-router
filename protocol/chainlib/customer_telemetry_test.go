@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
-	"github.com/magma-Devs/smart-router/protocol/lavasession"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/metadata"
@@ -44,7 +44,7 @@ func (r *listenerCustomerRecorder) snapshot() (int, []metrics.CustomerTerminal) 
 	return r.received, append([]metrics.CustomerTerminal(nil), r.terminal...)
 }
 
-type listenerCustomerRelay struct{ headerKeepingRelay }
+type listenerCustomerRelay struct{ recordingRelaySender }
 
 func (r *listenerCustomerRelay) SendRelay(ctx context.Context, url, req, connectionType, dappID, consumerIp string, data *metrics.RelayMetrics, md []pairingtypes.Metadata) (*common.RelayResult, error) {
 	if data.Customer == nil {
@@ -55,7 +55,7 @@ func (r *listenerCustomerRelay) SendRelay(ctx context.Context, url, req, connect
 	case strings.Contains(req, "parse-failure"):
 		return nil, errors.New("malformed request")
 	case strings.Contains(req, "node-failure"):
-		return &common.RelayResult{StatusCode: 200, Reply: &pairingtypes.RelayReply{Data: []byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"node failed"}}`)}, IsNodeError: true, CustomerError: common.LavaErrorNodeServerError}, nil
+		return &common.RelayResult{StatusCode: 200, Reply: &pairingtypes.RelayReply{Data: []byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"node failed"}}`)}, IsNodeError: true, CustomerError: common.RouterErrorNodeServerError}, nil
 	case strings.Contains(req, "cache-primary"):
 		return &common.RelayResult{StatusCode: 200, Reply: &pairingtypes.RelayReply{Data: []byte(`{"result":1}`)}, CacheLookup: common.CacheLookupReport{ServedTier: common.CacheTierPrimary}}, nil
 	case strings.Contains(req, "cache-secondary"):
@@ -75,7 +75,7 @@ func TestCustomerHTTPListenersCountBeforeParseAndExcludeHealth(t *testing.T) {
 			recorder := &listenerCustomerRecorder{}
 			logger, err := metrics.NewRPCConsumerLogs(recorder, nil, nil)
 			require.NoError(t, err)
-			endpoint := &lavasession.RPCEndpoint{NetworkAddress: "127.0.0.1:0", ChainID: "ETH1", ApiInterface: tc.api, HealthCheckPath: common.DEFAULT_HEALTH_PATH}
+			endpoint := &routersession.RPCEndpoint{NetworkAddress: "127.0.0.1:0", ChainID: "ETH1", ApiInterface: tc.api, HealthCheckPath: common.DEFAULT_HEALTH_PATH}
 			relay := &listenerCustomerRelay{}
 			var listener ChainListener
 			switch tc.api {
@@ -134,9 +134,9 @@ func TestCustomerHTTPListenersCountBeforeParseAndExcludeHealth(t *testing.T) {
 func TestGRPCCustomerAdmissionSurvivesStreamingProbeAndUnaryFallback(t *testing.T) {
 	for _, malformed := range []bool{false, true} {
 		t.Run(fmt.Sprint(malformed), func(t *testing.T) {
-			sender := &stubRelaySender{parser: grpcParserWithSubscription()}
+			sender := newGrpcRelay()
 			if malformed {
-				sender.parseErr = errors.New("malformed chain request")
+				sender.parse = func(relayCall) (ProtocolMessage, error) { return nil, errors.New("malformed chain request") }
 			}
 			listener := newStreamingListener(t, sender)
 			recorder := &listenerCustomerRecorder{}
@@ -157,7 +157,7 @@ func TestGRPCCustomerAdmissionSurvivesStreamingProbeAndUnaryFallback(t *testing.
 			md := metadata.MD{}
 			var finalErr error
 			if malformed {
-				finalErr = common.LavaErrorUserParseError
+				finalErr = common.RouterErrorUserParseError
 			}
 			logger.AddMetricForGrpc(data, finalErr, &md)
 			finish(finalErr)
@@ -169,6 +169,39 @@ func TestGRPCCustomerAdmissionSurvivesStreamingProbeAndUnaryFallback(t *testing.
 			} else {
 				require.Equal(t, "success", terminal[0].Outcome)
 			}
+		})
+	}
+}
+
+func TestCustomerPartialBatchDoesNotAlterRoutingResult(t *testing.T) {
+	for _, body := range []struct {
+		name, body, outcome string
+		partial             bool
+	}{
+		{"success", `[{"id":1,"result":null},{"id":2,"result":3}]`, "success", false},
+		{"error null", `[{"id":1,"result":1,"error":null}]`, "success", false},
+		{"empty error beside result", `[{"id":1,"result":1,"error":{"code":0,"message":""}}]`, "success", false},
+		{"missing result", `[{"id":1,"result":3},{"id":2}]`, "failure", true},
+		{"malformed batch", `[{"id":1,"result":3},`, "failure", true},
+		{"empty error without result", `[{"id":1,"error":{}}]`, "failure", false},
+		{"partial", `[{"id":1,"result":3},{"id":2,"error":{"code":-32602,"message":"invalid params secret"}}]`, "failure", true},
+		{"all failed", `[{"id":1,"error":{"code":-32602,"message":"invalid params"}}]`, "failure", false},
+	} {
+		t.Run(body.name, func(t *testing.T) {
+			recorder := &listenerCustomerRecorder{}
+			logger, err := metrics.NewRPCConsumerLogs(recorder, nil, nil)
+			require.NoError(t, err)
+			data := metrics.NewRelayAnalytics("customer", "ETH1", "jsonrpc")
+			logger.BeginCustomerRequest(context.Background(), data)
+			result := &common.RelayResult{Reply: &pairingtypes.RelayReply{}, StatusCode: 200}
+			result.Reply.Data = []byte(body.body)
+			observeCustomerReply(data, result)
+			require.False(t, result.IsNodeError, "telemetry must not change retry classification")
+			require.Nil(t, result.CustomerError, "telemetry only owns its snapshot")
+			logger.AddMetricForHttp(data, nil, nil)
+			require.Equal(t, body.outcome, recorder.terminal[0].Outcome)
+			require.Equal(t, body.partial, recorder.terminal[0].PartialBatch)
+			require.NotContains(t, recorder.terminal[0].ErrorMessage, "secret")
 		})
 	}
 }

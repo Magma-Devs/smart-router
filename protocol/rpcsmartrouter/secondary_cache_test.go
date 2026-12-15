@@ -3,7 +3,6 @@ package rpcsmartrouter
 import (
 	"context"
 	"errors"
-	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -11,20 +10,21 @@ import (
 	"time"
 
 	ecocache "github.com/magma-Devs/smart-router/ecosystem/cache"
+	"github.com/magma-Devs/smart-router/internal/testutil/cachetest"
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
 	"github.com/magma-Devs/smart-router/protocol/chainstate"
 	"github.com/magma-Devs/smart-router/protocol/common"
-	"github.com/magma-Devs/smart-router/protocol/lavasession"
 	"github.com/magma-Devs/smart-router/protocol/performance"
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/relaycoretest"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc"
 )
 
 // ---------------------------------------------------------------------------
@@ -76,24 +76,15 @@ func (f *fakeCacheReader) recorded() []*pairingtypes.RelayCacheGet {
 // exercised — a fake that merely records SetEntry cannot prove a follow-up GET hits.
 func startCacheServerForTest(t *testing.T) (*performance.Cache, *ecocache.RelayerCacheServer) {
 	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
+	return startCacheServerWithNonFinalizedTTLForTest(t, 5*time.Second)
+}
 
-	cs := &ecocache.CacheServer{CacheMaxCost: 1 << 20}
-	cs.InitCache(ctx, time.Hour, 5*time.Second, 5*time.Second, time.Hour, "disabled", 1, 1)
-	rcs := &ecocache.RelayerCacheServer{CacheServer: cs}
-
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	grpcServer := grpc.NewServer()
-	pairingtypes.RegisterRelayerCacheServer(grpcServer, rcs)
-	go func() { _ = grpcServer.Serve(lis) }()
-	t.Cleanup(grpcServer.Stop)
-
-	client, err := performance.InitCache(ctx, lis.Addr().String())
-	require.NoError(t, err)
-	require.True(t, client.CacheActive(), "test cache server must be connected")
-	return client, rcs
+// startCacheServerWithNonFinalizedTTLForTest is startCacheServerForTest with nonFinalized as the
+// shortest lifetime of an entry that is not final, for tests that watch one expire.
+func startCacheServerWithNonFinalizedTTLForTest(t *testing.T, nonFinalized time.Duration) (*performance.Cache, *ecocache.RelayerCacheServer) {
+	t.Helper()
+	rcs := cachetest.NewServer(t, cachetest.TTLs{Finalized: time.Hour, NonFinalized: nonFinalized, NodeErrors: 5 * time.Second})
+	return cachetest.Serve(t, rcs), rcs
 }
 
 // buildRestProtocolMessage builds a REAL protocol message (real chain parser, real
@@ -104,7 +95,7 @@ func startCacheServerForTest(t *testing.T) (*performance.Cache, *ecocache.Relaye
 func buildRestProtocolMessage(t *testing.T, ctx context.Context, seenBlock int64) (chainlib.ChainParser, chainlib.ProtocolMessage) {
 	t.Helper()
 	serverHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
-	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, "LAVA", spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
+	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, "COSMOSHUB", spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
 	if closeServer != nil {
 		t.Cleanup(closeServer)
 	}
@@ -128,7 +119,7 @@ func newSecondaryTestServer(chainParser chainlib.ChainParser, primary *performan
 		secondaryCache:        secondary,
 		secondaryCacheTimeout: timeout,
 		chainParser:           chainParser,
-		listenEndpoint:        &lavasession.RPCEndpoint{ChainID: "LAVA", ApiInterface: spectypes.APIInterfaceRest},
+		listenEndpoint:        &routersession.RPCEndpoint{ChainID: "COSMOSHUB", ApiInterface: spectypes.APIInterfaceRest},
 	}
 }
 
@@ -146,18 +137,18 @@ func runSecondaryLookup(t *testing.T, rpcss *RPCSmartRouterServer, protocolMessa
 // serve, which is what the resilience cases assert.
 func runSecondaryLookupWithReport(t *testing.T, rpcss *RPCSmartRouterServer, protocolMessage chainlib.ProtocolMessage, requestedBlockForCache int64) (bool, *common.RelayResult, common.CacheLookupReport) {
 	t.Helper()
-	return runSecondaryLookupOn(t, rpcss, "LAVA", protocolMessage, requestedBlockForCache)
+	return runSecondaryLookupOn(t, rpcss, "COSMOSHUB", protocolMessage, requestedBlockForCache)
 }
 
 // runSecondaryLookupOn is runSecondaryLookupWithReport for a chain other than the REST
-// harness's LAVA.
+// harness's COSMOSHUB.
 func runSecondaryLookupOn(t *testing.T, rpcss *RPCSmartRouterServer, chainID string, protocolMessage chainlib.ProtocolMessage, requestedBlockForCache int64) (bool, *common.RelayResult, common.CacheLookupReport) {
 	t.Helper()
 	ctx := context.Background()
 	hashKey, outputFormatter, err := protocolMessage.HashCacheRequest(chainID)
 	require.NoError(t, err)
 
-	usedProviders := lavasession.NewUsedProviders(nil)
+	usedProviders := routersession.NewUsedProviders(nil)
 	stateMachine, err := NewSmartRouterRelayStateMachine(ctx, usedProviders, &SmartRouterRelaySenderMock{retValue: nil}, protocolMessage, nil, false)
 	require.NoError(t, err)
 	relayProcessor := relaycore.NewRelayProcessor(ctx, &common.DefaultCrossValidationParams, relaycoretest.RelayProcessorMetrics, relaycoretest.RelayProcessorMetrics, stateMachine)
@@ -188,7 +179,7 @@ func runSecondaryLookupOn(t *testing.T, rpcss *RPCSmartRouterServer, chainID str
 }
 
 func directGet(rcs *ecocache.RelayerCacheServer, hashKey []byte, block, seenBlock int64) *pairingtypes.CacheRelayReply {
-	return directGetOn(rcs, "LAVA", hashKey, block, seenBlock)
+	return directGetOn(rcs, "COSMOSHUB", hashKey, block, seenBlock)
 }
 
 // ---------------------------------------------------------------------------
@@ -244,7 +235,7 @@ func TestSecondaryCacheTimeoutAndErrorAreMisses(t *testing.T) {
 			},
 		}
 		rpcss := newSecondaryTestServer(chainParser, nil, fake, 100*time.Millisecond)
-		hashKey, outputFormatter, err := protocolMessage.HashCacheRequest("LAVA")
+		hashKey, outputFormatter, err := protocolMessage.HashCacheRequest("COSMOSHUB")
 		require.NoError(t, err)
 		served := rpcss.trySecondaryCacheLookup(context.Background(), protocolMessage,
 			protocolMessage.RelayPrivateData(), nil, nil, hashKey, outputFormatter, 100, &common.CacheLookupReport{})
@@ -348,10 +339,10 @@ func TestSecondaryHitBackfillsPrimaryWithExactKeyAndValidSeenBlock(t *testing.T)
 	// The scenario says the guarded tip advanced to 100 by lookup time — that is
 	// where requestedBlockForCache=100 came from, and it is also what entitles the
 	// lift: the validity-floor clamp trusts resolvedBlock only up to this tip.
-	rpcss.chainState = chainstate.New("LAVA", chainstate.DefaultConfig(12*time.Second))
+	rpcss.chainState = chainstate.New("COSMOSHUB", chainstate.DefaultConfig(12*time.Second))
 	rpcss.chainState.SetLatestBlock(100)
 
-	hashKey, _, err := protocolMessage.HashCacheRequest("LAVA")
+	hashKey, _, err := protocolMessage.HashCacheRequest("COSMOSHUB")
 	require.NoError(t, err)
 	served, _ := runSecondaryLookup(t, rpcss, protocolMessage, 100)
 	require.True(t, served)
@@ -389,7 +380,7 @@ func TestSecondaryHitPreservesWriterRecordedStatusThroughBackfill(t *testing.T) 
 	}
 	rpcss := newSecondaryTestServer(chainParser, primary, fake, 100*time.Millisecond)
 
-	hashKey, _, err := protocolMessage.HashCacheRequest("LAVA")
+	hashKey, _, err := protocolMessage.HashCacheRequest("COSMOSHUB")
 	require.NoError(t, err)
 	served, result := runSecondaryLookup(t, rpcss, protocolMessage, 100)
 	require.True(t, served)
@@ -417,7 +408,7 @@ func TestSecondaryHitWithRejectedStatusServesButNeverBackfills(t *testing.T) {
 	}
 	rpcss := newSecondaryTestServer(chainParser, primary, fake, 100*time.Millisecond)
 
-	hashKey, _, err := protocolMessage.HashCacheRequest("LAVA")
+	hashKey, _, err := protocolMessage.HashCacheRequest("COSMOSHUB")
 	require.NoError(t, err)
 	served, result := runSecondaryLookup(t, rpcss, protocolMessage, 100)
 	require.True(t, served)
@@ -458,7 +449,7 @@ func TestSecondaryCachedNodeErrorsServeButNeverBackfill(t *testing.T) {
 			fake := &fakeCacheReader{active: true, reply: tc.reply}
 			rpcss := newSecondaryTestServer(chainParser, primary, fake, 100*time.Millisecond)
 
-			hashKey, _, err := protocolMessage.HashCacheRequest("LAVA")
+			hashKey, _, err := protocolMessage.HashCacheRequest("COSMOSHUB")
 			require.NoError(t, err)
 			served, result := runSecondaryLookup(t, rpcss, protocolMessage, 100)
 			require.True(t, served, "node errors are served (with GUID substitution), only backfill is rejected")
@@ -496,7 +487,7 @@ func TestSecondaryPoisonedEntrySanitizedForCallerAndBackfill(t *testing.T) {
 				Sig:         []byte{0xde, 0xad},
 				SigBlocks:   []byte{0xbe, 0xef},
 				Metadata: []pairingtypes.Metadata{
-					{Name: "Lava-Provider-Address", Value: "lava@provider1"},
+					{Name: "Router-Provider-Address", Value: "provider@provider1"},
 					{Name: "X-Provider-ID", Value: "prov-42"},
 					{Name: "X-Backend", Value: "geth-fra-03"},
 					{Name: "X-Served-By", Value: "edge-9.internal"},
@@ -514,7 +505,7 @@ func TestSecondaryPoisonedEntrySanitizedForCallerAndBackfill(t *testing.T) {
 	}
 	rpcss := newSecondaryTestServer(chainParser, primary, fake, 100*time.Millisecond)
 
-	hashKey, _, err := protocolMessage.HashCacheRequest("LAVA")
+	hashKey, _, err := protocolMessage.HashCacheRequest("COSMOSHUB")
 	require.NoError(t, err)
 	served, result := runSecondaryLookup(t, rpcss, protocolMessage, 100)
 	require.True(t, served)
@@ -524,7 +515,7 @@ func TestSecondaryPoisonedEntrySanitizedForCallerAndBackfill(t *testing.T) {
 	require.Nil(t, result.Reply.SigBlocks)
 	require.Equal(t, []pairingtypes.Metadata{{Name: "Content-Type", Value: "application/json"}}, result.Reply.Metadata,
 		"every identity-bearing header is dropped; only the transport allowlist survives")
-	require.Equal(t, "", result.ProviderInfo.ProviderAddress, "locally minted Lava-Provider-Address: Cached still applies downstream")
+	require.Equal(t, "", result.ProviderInfo.ProviderAddress, "locally minted Router-Provider-Address: Cached still applies downstream")
 	require.Equal(t, payload, result.Reply.Data)
 	require.Zero(t, result.Reply.LatestBlock, "a foreign chain height must not ride out on the served reply")
 
@@ -564,7 +555,7 @@ func TestSecondarySeenBlockNeverAdoptedIntoChainState(t *testing.T) {
 	}
 	rpcss := newSecondaryTestServer(chainParser, nil, fake, 100*time.Millisecond)
 	rpcss.sharedState = true
-	rpcss.chainState = chainstate.New("LAVA", chainstate.DefaultConfig(12*time.Second))
+	rpcss.chainState = chainstate.New("COSMOSHUB", chainstate.DefaultConfig(12*time.Second))
 
 	served, _ := runSecondaryLookup(t, rpcss, protocolMessage, 100)
 	require.True(t, served)
@@ -620,7 +611,7 @@ func TestSecondaryCacheFlagAndYamlWiring(t *testing.T) {
 func buildHashBearingProtocolMessage(t *testing.T, ctx context.Context, blockHash string) (chainlib.ChainParser, chainlib.ProtocolMessage) {
 	t.Helper()
 	serverHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
-	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, "ETH1", spectypes.APIInterfaceJsonRPC, serverHandler, nil, "../../", nil)
+	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, "ETH1", spectypes.APIInterfaceJsonRPC, serverHandler, nil, "../../", nil)
 	if closeServer != nil {
 		t.Cleanup(closeServer)
 	}
@@ -666,7 +657,7 @@ func TestSecondaryLookupNeverRequestsForeignBlockHashHeights(t *testing.T) {
 		},
 	}
 	rpcss := newSecondaryTestServer(chainParser, nil, fake, 100*time.Millisecond)
-	rpcss.listenEndpoint = &lavasession.RPCEndpoint{ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC}
+	rpcss.listenEndpoint = &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC}
 
 	hashKey, outputFormatter, err := protocolMessage.HashCacheRequest("ETH1")
 	require.NoError(t, err)
@@ -700,7 +691,7 @@ func TestSecondaryHitRestampsLatestBlockFromLocalTip(t *testing.T) {
 		},
 	}
 	rpcss := newSecondaryTestServer(chainParser, nil, fake, 100*time.Millisecond)
-	rpcss.chainState = chainstate.New("LAVA", chainstate.DefaultConfig(12*time.Second))
+	rpcss.chainState = chainstate.New("COSMOSHUB", chainstate.DefaultConfig(12*time.Second))
 	rpcss.chainState.SetLatestBlock(localTip)
 
 	served, result := runSecondaryLookup(t, rpcss, protocolMessage, localTip)
@@ -753,11 +744,11 @@ func TestSecondaryFutureKeyBackfillNeverRaisesPrimaryChainTip(t *testing.T) {
 	// tip at 100 and makes the final assertion non-vacuous — a nil LATEST result
 	// below could not be told apart from "no tip was ever published".
 	honestPayload := []byte(`{"block":{"header":{"height":"100"}}}`)
-	hashKey, _, err := protocolMessage.HashCacheRequest("LAVA")
+	hashKey, _, err := protocolMessage.HashCacheRequest("COSMOSHUB")
 	require.NoError(t, err)
 	_, err = rcs.SetRelay(context.Background(), &pairingtypes.RelayCacheSet{
 		RequestHash:      hashKey,
-		ChainId:          "LAVA",
+		ChainId:          "COSMOSHUB",
 		RequestedBlock:   localTip,
 		SeenBlock:        localTip,
 		Response:         &pairingtypes.RelayReply{Data: honestPayload, LatestBlock: localTip},
@@ -780,7 +771,7 @@ func TestSecondaryFutureKeyBackfillNeverRaisesPrimaryChainTip(t *testing.T) {
 		},
 	}
 	rpcss := newSecondaryTestServer(chainParser, primary, fake, 100*time.Millisecond)
-	rpcss.chainState = chainstate.New("LAVA", chainstate.DefaultConfig(12*time.Second))
+	rpcss.chainState = chainstate.New("COSMOSHUB", chainstate.DefaultConfig(12*time.Second))
 	rpcss.chainState.SetLatestBlock(localTip)
 
 	// Production shape for an explicit-block request: the lookup key is the raw
@@ -811,7 +802,7 @@ func TestSecondaryFutureKeyBackfillNeverRaisesPrimaryChainTip(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 // Entry-kind resolution is the single helper BOTH tiers call, which is what makes a
-// replayed node error carry lava-identified-node-error regardless of which cache
+// replayed node error carry router-identified-node-error regardless of which cache
 // answered. Pinning it here covers the primary tier's use too: that call site is two
 // lines inside sendRelayToEndpoint, which cannot be driven without a full session and
 // endpoint fixture, whereas the decision itself lives entirely in this function.

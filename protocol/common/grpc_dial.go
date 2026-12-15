@@ -53,24 +53,24 @@ func (ac *AuthConfig) TLSConfig() *tls.Config {
 		return tlsConf
 	}
 	if cacert := ac.GetCaCertificateParams(); cacert != "" {
-		utils.LavaFormatDebug("Loading ca certificate from local path", utils.LogAttr("cacert", cacert))
+		utils.FormatDebug("Loading ca certificate from local path", utils.LogAttr("cacert", cacert))
 		// An empty pool, not nil: nil means the system roots, and a CA that was configured
 		// but could not be loaded must not widen trust to them.
 		caCertPool := x509.NewCertPool()
 		caCert, err := os.ReadFile(cacert)
 		switch {
 		case err != nil:
-			utils.LavaFormatError("Failed loading CA certificate, no server will verify until it is fixed", err, utils.LogAttr("cacert", cacert))
+			utils.FormatError("Failed loading CA certificate, no server will verify until it is fixed", err, utils.LogAttr("cacert", cacert))
 		case !caCertPool.AppendCertsFromPEM(caCert):
-			utils.LavaFormatError("CA certificate file holds no PEM certificate, no server will verify until it is fixed", nil, utils.LogAttr("cacert", cacert))
+			utils.FormatError("CA certificate file holds no PEM certificate, no server will verify until it is fixed", nil, utils.LogAttr("cacert", cacert))
 		}
 		tlsConf.RootCAs = caCertPool
 	}
 	if keyPem, certPem := ac.GetLoadingCertificateParams(); keyPem != "" && certPem != "" {
-		utils.LavaFormatDebug("Loading certificate from local path", utils.LogAttr("certPem", certPem), utils.LogAttr("keyPem", keyPem))
+		utils.FormatDebug("Loading certificate from local path", utils.LogAttr("certPem", certPem), utils.LogAttr("keyPem", keyPem))
 		cert, err := tls.LoadX509KeyPair(certPem, keyPem)
 		if err != nil {
-			utils.LavaFormatError("Failed setting up tls certificate from local path, continuing with dynamic certificates", err)
+			utils.FormatError("Failed setting up tls certificate from local path, continuing with dynamic certificates", err)
 		} else {
 			tlsConf.Certificates = []tls.Certificate{cert}
 		}
@@ -101,13 +101,18 @@ func (ac *AuthConfig) GRPCTransportCredentials(secure bool) grpc.DialOption {
 // connector and the cache client dial blocking (grpc.WithBlock, they want a fast failure
 // for an unreachable endpoint), the stream pool dials lazily and adds the MAG-3887 idle
 // timeout and keepalive, which protect long-lived streams from a middlebox that forgot
-// the flow. Whether unary channels want the same keepalive is an open decision, not an
-// omission: a unary channel that sits idle is closed and redialled by the connector's
-// own retry, and a grpc-go server GOAWAYs a client that pings too often.
+// the flow. Unary channels deliberately do not inherit streaming keepalive (MAG-4924):
+// their calls have deadlines and the connector closes surplus clients handed back to it.
+// Unsolicited pings can make a grpc-go server GOAWAY a healthy channel. See
+// docs/DEDUPLICATION-FOLLOWUPS.md.
 func (nodeUrl *NodeUrl) GRPCDialOptions(transport grpc.DialOption, extra ...grpc.DialOption) []grpc.DialOption {
 	authOpts := nodeUrl.GrpcAuthDialOptions()
 	opts := make([]grpc.DialOption, 0, 2+len(authOpts)+len(extra))
-	opts = append(opts, transport, grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(GRPCMaxCallRecvMsgSize)))
+	limit := GRPCMaxCallRecvMsgSize
+	if nodeUrl.GrpcConfig.MaxReceiveMessageSize > 0 {
+		limit = nodeUrl.GrpcConfig.MaxReceiveMessageSize
+	}
+	opts = append(opts, transport, grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(limit)))
 	opts = append(opts, authOpts...)
 	return append(opts, extra...)
 }

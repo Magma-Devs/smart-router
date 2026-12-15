@@ -76,6 +76,7 @@ func TestCustomerOutcomeDecisionMatrix(t *testing.T) {
 		err                                     error
 	}{
 		{name: "ordinary selection", provider: "B", recovery: "none", outcome: "success"},
+		{name: "parallel failure alongside success", provider: "B", attempts: []CustomerAttempt{{Provider: "A", Outcome: "failure", Parallel: true}, {Provider: "B", Outcome: "success"}}, recovery: "none", outcome: "success"},
 		{name: "failed A successful B", provider: "B", attempts: []CustomerAttempt{{Provider: "A", Outcome: "failure"}, {Provider: "B", Outcome: "success"}}, recovery: "retry", outcome: "success"},
 		{name: "A unavailable before first attempt", provider: "B", rerouteProvider: "A", alternatives: []string{"B"}, recovery: "reroute", outcome: "success"},
 		{name: "both count once", provider: "B", attempts: []CustomerAttempt{{Provider: "A", Outcome: "failure"}}, rerouteProvider: "A", alternatives: []string{"B"}, recovery: "both", outcome: "success"},
@@ -99,7 +100,7 @@ func TestCustomerOutcomeDecisionMatrix(t *testing.T) {
 			result.IsNodeError = tc.nodeError
 			result.CacheLookup.ServedTier = tc.tier
 			if tc.nodeError {
-				result.CustomerError = common.LavaErrorNodeServerError
+				result.CustomerError = common.RouterErrorNodeServerError
 			}
 			data.CaptureCustomerResult(result, "test-stop", tc.attempts, nil, false)
 			MarkCustomerReroute(ctx, tc.rerouteProvider, "test-reason", tc.alternatives)
@@ -163,35 +164,6 @@ func TestCustomerExactlyOnceAndLateResultsAreImmutable(t *testing.T) {
 	require.Equal(t, frozen, data.Customer.Snapshot())
 }
 
-func TestCustomerPartialBatchDoesNotAlterRoutingResult(t *testing.T) {
-	for _, body := range []struct {
-		name, body, outcome string
-		partial             bool
-	}{
-		{"success", `[{"id":1,"result":null},{"id":2,"result":3}]`, "success", false},
-		{"error null", `[{"id":1,"result":1,"error":null}]`, "success", false},
-		{"empty error beside result", `[{"id":1,"result":1,"error":{"code":0,"message":""}}]`, "success", false},
-		{"missing result", `[{"id":1,"result":3},{"id":2}]`, "failure", true},
-		{"malformed batch", `[{"id":1,"result":3},`, "failure", true},
-		{"empty error without result", `[{"id":1,"error":{}}]`, "failure", false},
-		{"partial", `[{"id":1,"result":3},{"id":2,"error":{"code":-32602,"message":"invalid params secret"}}]`, "failure", true},
-		{"all failed", `[{"id":1,"error":{"code":-32602,"message":"invalid params"}}]`, "failure", false},
-	} {
-		t.Run(body.name, func(t *testing.T) {
-			logger, recorder, _, data, _ := customerFixture(t)
-			result := providerResult("B")
-			result.Reply.Data = []byte(body.body)
-			logger.ObserveCustomerReply(data, result)
-			require.False(t, result.IsNodeError, "telemetry must not change retry classification")
-			require.Nil(t, result.CustomerError, "telemetry only owns its snapshot")
-			logger.AddMetricForHttp(data, nil, nil)
-			require.Equal(t, body.outcome, recorder.outcomes[0].Outcome)
-			require.Equal(t, body.partial, recorder.outcomes[0].PartialBatch)
-			require.NotContains(t, recorder.outcomes[0].ErrorMessage, "secret")
-		})
-	}
-}
-
 func TestCustomerInternalAndNotificationsExcludedButSameMethodCustomerIncluded(t *testing.T) {
 	recorder, sink := &customerRecorder{}, &customerSink{}
 	logger, err := NewRPCConsumerLogs(recorder, sink, nil)
@@ -219,15 +191,16 @@ func TestCustomerUnknownWriteRemainsFailureWithoutRecovery(t *testing.T) {
 	logger, recorder, _, data, ctx := customerFixture(t)
 	result := providerResult("A")
 	result.IsNodeError = true
-	result.CustomerError = common.LavaErrorNodeServerError
+	result.CustomerError = common.RouterErrorNodeServerError
 	data.CaptureCustomerResult(result, "Stateful", []CustomerAttempt{{Provider: "B", Outcome: "failure"}}, nil, true)
-	logger.ObserveCustomerReply(data, result)
+	data.ObserveCustomerReply(result, nil, false)
 	MarkCustomerReroute(ctx, "B", "blocked", []string{"A"})
 	logger.AddMetricForHttp(data, errors.New("unclear write"), nil)
 	require.Equal(t, "failure", recorder.outcomes[0].Outcome)
 	require.Equal(t, "none", recorder.outcomes[0].Recovery)
 	require.Equal(t, "unknown", recorder.outcomes[0].WriteOutcome)
-	require.Equal(t, common.LavaErrorUnknown.Name, recorder.outcomes[0].ErrorName)
+	require.False(t, recorder.outcomes[0].Retryable)
+	require.Equal(t, common.RouterErrorUnknown.Name, recorder.outcomes[0].ErrorName)
 }
 
 func TestCustomerPrometheusReconcilesByChainWithoutLegacyCounterChanges(t *testing.T) {
@@ -280,8 +253,8 @@ func TestCustomerPrometheusReconcilesByChainWithoutLegacyCounterChanges(t *testi
 		require.Equal(t, 40, successes)
 		require.Equal(t, 20, recovered)
 		for _, tuple := range []struct{ outcome, recovery, hit, name string }{
-			{"failure", "none", "false", common.LavaErrorUnknown.Name},
-			{"cancelled", "none", "false", common.LavaErrorContextCanceled.Name},
+			{"failure", "none", "false", common.RouterErrorUnknown.Name},
+			{"cancelled", "none", "false", common.RouterErrorContextCanceled.Name},
 			{"success", "none", "true", "none"},
 			{"success", "both", "false", "none"},
 		} {
@@ -340,7 +313,7 @@ func TestCustomerTypedParseFailureUsesExistingRegistry(t *testing.T) {
 	err := gojson.Unmarshal([]byte("{malformed"), &parsed)
 	require.Error(t, err)
 	logger.AddMetricForHttp(data, fmt.Errorf("parse wrapper: %w", err), nil)
-	require.Equal(t, common.LavaErrorUserParseError.Name, recorder.outcomes[0].ErrorName)
+	require.Equal(t, common.RouterErrorUserParseError.Name, recorder.outcomes[0].ErrorName)
 	require.False(t, recorder.outcomes[0].Retryable)
 }
 
@@ -361,9 +334,9 @@ func TestCustomerExistingParsedCountersShareFinalVerdict(t *testing.T) {
 		result := providerResult("provider")
 		if failure {
 			result.IsNodeError = true
-			result.CustomerError = common.LavaErrorNodeServerError
+			result.CustomerError = common.RouterErrorNodeServerError
 		}
-		logger.ObserveCustomerReply(data, result)
+		data.ObserveCustomerReply(result, nil, false)
 		logger.AddMetricForHttp(data, nil, nil)
 		logger.AddMetricForHttp(data, nil, nil)
 	}
@@ -384,11 +357,11 @@ func TestCustomerExistingParsedCountersShareFinalVerdict(t *testing.T) {
 func TestCustomerGRPCCancellationIsNotAProviderFailure(t *testing.T) {
 	logger, recorder, _, data, _ := customerFixture(t)
 	data.APIType = "grpc"
-	data.CaptureCustomerResult(nil, "", nil, common.LavaErrorConnectionRefused, false)
+	data.CaptureCustomerResult(nil, "", nil, common.RouterErrorConnectionRefused, false)
 	logger.AddMetricForWebSocket(data, status.Error(codes.Canceled, "client closed stream"))
 	require.Len(t, recorder.outcomes, 1)
 	require.Equal(t, "cancelled", recorder.outcomes[0].Outcome)
-	require.Equal(t, common.LavaErrorContextCanceled.Name, recorder.outcomes[0].ErrorName)
+	require.Equal(t, common.RouterErrorContextCanceled.Name, recorder.outcomes[0].ErrorName)
 	require.False(t, recorder.outcomes[0].ProviderFault)
 }
 
@@ -399,10 +372,10 @@ func TestCustomerAdmissionMethodDoesNotCreateAParsedLegacyRequest(t *testing.T) 
 	require.NoError(t, err)
 	data := NewRelayAnalytics("tenant", "ADMISSION-ONLY", "grpc")
 	ctx := logger.BeginCustomerRequest(context.Background(), data)
-	ObserveCustomerRelay(ctx, "test.v1.Node/Call", CustomerResult{}, nil)
+	ObserveCustomerMethod(ctx, "test.v1.Node/Call")
 	ObserveCustomerRelay(ctx, "", CustomerResult{}, nil)
 	md := metadata.MD{}
-	logger.AddMetricForGrpc(data, common.LavaErrorUserParseError, &md)
+	logger.AddMetricForGrpc(data, common.RouterErrorUserParseError, &md)
 	require.Empty(t, data.ApiMethod, "the legacy family counts parsed methods only")
 	require.Equal(t, "test.v1.Node/Call", data.Customer.Snapshot().APIMethod)
 	require.Len(t, sink.events, 1)
@@ -431,12 +404,12 @@ func TestCustomerProviderFaultRequiresFailedUpstreamEvidence(t *testing.T) {
 	}{
 		{name: "admission before any upstream"},
 		{name: "router failure after a healthy upstream", attempts: []CustomerAttempt{{Provider: "A", Outcome: "success"}}},
-		{name: "observed connection failure", attempts: []CustomerAttempt{{Provider: "A", Outcome: "failure", ErrorName: common.LavaErrorConnectionRefused.Name}}, fault: true},
+		{name: "observed connection failure", attempts: []CustomerAttempt{{Provider: "A", Outcome: "failure", ErrorName: common.RouterErrorConnectionRefused.Name}}, fault: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logger, recorder, _, data, _ := customerFixture(t)
-			data.CaptureCustomerResult(nil, "", tc.attempts, common.LavaErrorConnectionRefused, false)
-			logger.AddMetricForWebSocket(data, common.LavaErrorConnectionRefused)
+			data.CaptureCustomerResult(nil, "", tc.attempts, common.RouterErrorConnectionRefused, false)
+			logger.AddMetricForWebSocket(data, common.RouterErrorConnectionRefused)
 			require.Equal(t, tc.fault, recorder.outcomes[0].ProviderFault)
 		})
 	}

@@ -15,7 +15,7 @@
     "duration_ms": "<ms>",
     "error_category": "external",
     "error_code": 4001,
-    "error_message": "unexpected end of JSON input",
+    "error_message": "Invalid JSON in request",
     "error_name": "USER_PARSE_ERROR",
     "has_reply": false,
     "outcome": "failure",
@@ -27,7 +27,7 @@
     "retryable": false,
     "schema_version": 1,
     "started_at_ns": "<ns>",
-    "status": 0,
+    "status": 400,
     "terminal": true
   },
   "error": "unexpected end of JSON input",
@@ -44,6 +44,6 @@
   "selection": "",
   "served_by": "",
   "stateful": false,
-  "status": 0,
+  "status": 400,
   "stop_reason": ""
 }

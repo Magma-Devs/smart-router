@@ -10,12 +10,14 @@ package endpointstate
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/magma-Devs/smart-router/protocol/lavasession"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/stretchr/testify/require"
 )
@@ -52,10 +54,10 @@ func TestSendRawRequest_CountsRequestsThatReachTheTransport(t *testing.T) {
 	rec := &requestRecorder{}
 	conn := &recordingConnection{url: "http://node.example", respBody: []byte(`{"ok":true}`)}
 	poller := NewEndpointPoller(
-		&lavasession.Endpoint{NetworkAddress: "http://node.example", Enabled: true},
+		&routersession.Endpoint{NetworkAddress: "http://node.example", Enabled: true},
 		conn, nil, "ETH1", spectypes.APIInterfaceJsonRPC,
 	)
-	poller.onTrackerRequest = func(kind string) { rec.record("http://node.example", kind) }
+	poller.onTrackerRequest = func(kind string, _ error) { rec.record("http://node.example", kind) }
 
 	for i := 0; i < 3; i++ {
 		_, err := poller.sendRawRequest(context.Background(), []byte("{}"), "POST", "eth_blockNumber", metrics.TrackerRequestKindLatestBlock)
@@ -69,17 +71,75 @@ func TestSendRawRequest_CountsRequestsThatReachTheTransport(t *testing.T) {
 		"block-hash requests must be counted separately — this is the series that goes to zero when fork detection is off")
 }
 
+// The hook is told how each send ended, for rpc_endpoint_internal_operations_total's outcome
+// label (MAG-4563): nil for an answered request, the error for a failed one, which still counts.
+func TestSendRawRequest_ReportsHowTheSendEnded(t *testing.T) {
+	var outcomes []error
+	conn := &recordingConnection{url: "http://node.example", respBody: []byte(`{"ok":true}`)}
+	poller := NewEndpointPoller(
+		&routersession.Endpoint{NetworkAddress: "http://node.example", Enabled: true},
+		conn, nil, "ETH1", spectypes.APIInterfaceJsonRPC,
+	)
+	poller.onTrackerRequest = func(_ string, err error) { outcomes = append(outcomes, err) }
+
+	_, err := poller.sendRawRequest(context.Background(), []byte("{}"), "POST", "eth_blockNumber", metrics.TrackerRequestKindLatestBlock)
+	require.NoError(t, err)
+	conn.err = errors.New("connection reset")
+	_, err = poller.sendRawRequest(context.Background(), []byte("{}"), "POST", "eth_blockNumber", metrics.TrackerRequestKindLatestBlock)
+	require.Error(t, err)
+
+	require.Len(t, outcomes, 2, "both requests went out")
+	require.NoError(t, outcomes[0])
+	require.ErrorIs(t, outcomes[1], conn.err)
+}
+
 // TestSendRawRequest_NotCountedWhenNothingIsSent: with no connection the request never
 // leaves, so counting it would over-report load the customer's node never saw.
 func TestSendRawRequest_NotCountedWhenNothingIsSent(t *testing.T) {
 	rec := &requestRecorder{}
 	poller := &EndpointPoller{endpointURL: "http://node.example"}
-	poller.onTrackerRequest = func(kind string) { rec.record("http://node.example", kind) }
+	poller.onTrackerRequest = func(kind string, _ error) { rec.record("http://node.example", kind) }
 
 	_, err := poller.sendRawRequest(context.Background(), []byte("{}"), "POST", "eth_blockNumber", metrics.TrackerRequestKindLatestBlock)
 	require.Error(t, err, "no direct connection is wired")
 	require.Zero(t, rec.count(metrics.TrackerRequestKindLatestBlock),
 		"a request that never left must not be counted as upstream load")
+}
+
+// A gRPC poll the router could not build, for want of a method definition no provider of the chain
+// has given, never left the router, so it is not counted (MAG-5134): the counter is the load the
+// node saw. A poll that failed on the wire still counts.
+func TestSendRawRequest_NotCountedWhenTheRouterCouldNotBuildIt(t *testing.T) {
+	var outcomes []error
+	conn := &recordingConnection{url: "node.example:9090", err: fmt.Errorf("convert: %w", routersession.ErrNoMethodDescriptor)}
+	poller := NewEndpointPoller(
+		&routersession.Endpoint{NetworkAddress: "node.example:9090", Enabled: true},
+		conn, nil, "GRPCTEST", spectypes.APIInterfaceGrpc,
+	)
+	poller.onTrackerRequest = func(_ string, err error) { outcomes = append(outcomes, err) }
+
+	_, err := poller.sendRawRequest(context.Background(), []byte("{}"), "", "routertest.v1.BlockService/GetLatestBlock", metrics.TrackerRequestKindLatestBlock)
+	require.ErrorIs(t, err, routersession.ErrNoMethodDescriptor)
+	require.Empty(t, outcomes, "a poll that never left the router is no request the node received")
+
+	conn.err = errors.New("connection reset")
+	_, err = poller.sendRawRequest(context.Background(), []byte("{}"), "", "routertest.v1.BlockService/GetLatestBlock", metrics.TrackerRequestKindLatestBlock)
+	require.Error(t, err)
+	require.Len(t, outcomes, 1, "a poll that failed on the wire still counts")
+}
+
+// A gRPC poll is the router's own request (MAG-5134): its method lookup waits out the hold a
+// failed lookup of the service left on the node, where a customer's request asks the node again.
+func TestSendRawRequest_AGRPCPollsLookupIsTheRoutersOwn(t *testing.T) {
+	conn := &recordingConnection{url: "node.example:9090", respBody: []byte("{}")}
+	poller := NewEndpointPoller(
+		&routersession.Endpoint{NetworkAddress: "node.example:9090", Enabled: true},
+		conn, nil, "GRPCTEST", spectypes.APIInterfaceGrpc,
+	)
+	_, err := poller.sendRawRequest(context.Background(), []byte("{}"), "", "routertest.v1.BlockService/GetLatestBlock", metrics.TrackerRequestKindLatestBlock)
+	require.NoError(t, err)
+	require.Len(t, conn.sendCalls, 1)
+	require.True(t, conn.sendCalls[0].background)
 }
 
 // TestSendRawRequest_NoHookIsSafe: the hook is only set when a consumer is wired.
@@ -134,7 +194,7 @@ func TestTrackerRequestCounter_ByKind_EndToEnd(t *testing.T) {
 			AverageBlockTime:    100 * time.Millisecond,
 			BlocksToSave:        1,
 			EnableForkDetection: enableForkDetection,
-			OnTrackerRequest: func(endpointURL, kind string) {
+			OnTrackerRequest: func(endpointURL, kind string, _ error) {
 				mu.Lock()
 				defer mu.Unlock()
 				counts[kind]++
@@ -144,7 +204,7 @@ func TestTrackerRequestCounter_ByKind_EndToEnd(t *testing.T) {
 		defer m.Stop()
 
 		url := "http://eth-ep:8545"
-		_, err := m.GetOrCreateTracker("", &lavasession.Endpoint{NetworkAddress: url, Enabled: true}, &mockDirectRPCConnection{url: url})
+		_, err := m.GetOrCreateTracker("", &routersession.Endpoint{NetworkAddress: url, Enabled: true}, &mockDirectRPCConnection{url: url})
 		require.NoError(t, err)
 
 		// Let the poll loop run a few cycles at the 50ms flat cadence (avgBlockTime/2).

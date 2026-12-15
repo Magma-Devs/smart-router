@@ -3,6 +3,7 @@ package common
 import (
 	"context"
 	"math"
+	"sync/atomic"
 	"time"
 
 	"github.com/magma-Devs/smart-router/utils"
@@ -18,6 +19,8 @@ const (
 
 // DefaultTimeout is the configurable default timeout for relay processing.
 // It can be overridden via the --default-processing-timeout flag on consumer and smart router commands.
+// Raising it does not give a copy of a write more time past its own budget, max(its window, 60s):
+// see WriteCopyBudget.
 var DefaultTimeout = time.Duration(DefaultTimeoutSeconds) * time.Second
 
 // CacheTimeout is the per-relay cache LOOKUP budget (reads only; writes are
@@ -51,7 +54,7 @@ var CacheTimeout = DefaultCacheTimeout
 // It can be overridden via the --min-relay-timeout flag on consumer and smart router commands.
 var MinimumTimePerRelayDelay = time.Second
 
-// MaxCallerRelayTimeout is the longest a caller's lava-relay-timeout header may make the router
+// MaxCallerRelayTimeout is the longest a caller's router-relay-timeout header may make the router
 // hold one request. It can be overridden via the --max-caller-relay-timeout flag on the smart
 // router command.
 //
@@ -64,7 +67,7 @@ var MinimumTimePerRelayDelay = time.Second
 // shortens a budget.
 var MaxCallerRelayTimeout time.Duration
 
-// MinCallerRelayTimeout is the shortest attempt window a caller's lava-relay-timeout header can ask
+// MinCallerRelayTimeout is the shortest attempt window a caller's router-relay-timeout header can ask
 // for. The window is the hedge interval, so a value far below one round trip makes the state
 // machine dispatch every attempt the retry limits allow before any endpoint could have answered:
 // a per-request fan-out, whatever the endpoints' health. It sits well under --min-relay-timeout on
@@ -81,7 +84,7 @@ func ValidateAndCapMinRelayTimeout() {
 	// CapContextTimeout — values below 1s cause immediate DeadlineExceeded on every relay.
 	reset := time.Duration(DefaultTimeoutSeconds) * time.Second
 	if DefaultTimeout < time.Second {
-		utils.LavaFormatWarning("default-processing-timeout is unreasonably small, resetting to default",
+		utils.FormatWarning("default-processing-timeout is unreasonably small, resetting to default",
 			nil,
 			utils.LogAttr("invalid_value", DefaultTimeout),
 			utils.LogAttr("reset_to", reset),
@@ -96,7 +99,7 @@ func ValidateAndCapMinRelayTimeout() {
 		if capped <= 0 {
 			capped = time.Millisecond
 		}
-		utils.LavaFormatWarning("min-relay-timeout >= default-processing-timeout, capping to 50% of processing timeout",
+		utils.FormatWarning("min-relay-timeout >= default-processing-timeout, capping to 50% of processing timeout",
 			nil,
 			utils.LogAttr("min_relay_timeout", MinimumTimePerRelayDelay),
 			utils.LogAttr("default_processing_timeout", DefaultTimeout),
@@ -108,7 +111,7 @@ func ValidateAndCapMinRelayTimeout() {
 	// Guard MinimumTimePerRelayDelay <= 0: GetTimePerCu returns 0 for low-CU methods,
 	// which feeds into CapContextTimeout and causes immediate timeouts.
 	if MinimumTimePerRelayDelay <= 0 {
-		utils.LavaFormatWarning("min-relay-timeout is zero or negative, resetting to 1s",
+		utils.FormatWarning("min-relay-timeout is zero or negative, resetting to 1s",
 			nil,
 			utils.LogAttr("invalid_value", MinimumTimePerRelayDelay),
 		)
@@ -118,7 +121,7 @@ func ValidateAndCapMinRelayTimeout() {
 	// Guard CacheTimeout <= 0: the lookup context would be born expired and
 	// every cache read would fail immediately — a silently disabled cache.
 	if CacheTimeout <= 0 {
-		utils.LavaFormatWarning("cache-timeout is zero or negative, resetting to default",
+		utils.FormatWarning("cache-timeout is zero or negative, resetting to default",
 			nil,
 			utils.LogAttr("invalid_value", CacheTimeout),
 			utils.LogAttr("reset_to", DefaultCacheTimeout),
@@ -129,7 +132,7 @@ func ValidateAndCapMinRelayTimeout() {
 	// Guard MaxCallerRelayTimeout < 0: a negative ceiling has no meaning. 0 is the default, and
 	// means a caller cannot extend a request's budget.
 	if MaxCallerRelayTimeout < 0 {
-		utils.LavaFormatWarning("max-caller-relay-timeout is negative, resetting to 0 (a caller's lava-relay-timeout cannot extend a request's budget)",
+		utils.FormatWarning("max-caller-relay-timeout is negative, resetting to 0 (a caller's router-relay-timeout cannot extend a request's budget)",
 			nil,
 			utils.LogAttr("invalid_value", MaxCallerRelayTimeout),
 		)
@@ -140,7 +143,7 @@ func ValidateAndCapMinRelayTimeout() {
 	// Below the default budget it cannot extend anything, and it never shortens anything, so an
 	// operator who set it to cut requests short would otherwise see no effect and no reason.
 	if MaxCallerRelayTimeout > 0 && MaxCallerRelayTimeout <= DefaultTimeout {
-		utils.LavaFormatWarning("max-caller-relay-timeout is not above default-processing-timeout, so it has no effect: it only lets a caller's lava-relay-timeout extend a request's budget, it never shortens one",
+		utils.FormatWarning("max-caller-relay-timeout is not above default-processing-timeout, so it has no effect: it only lets a caller's router-relay-timeout extend a request's budget, it never shortens one",
 			nil,
 			utils.LogAttr("max_caller_relay_timeout", MaxCallerRelayTimeout),
 			utils.LogAttr("default_processing_timeout", DefaultTimeout),
@@ -185,6 +188,63 @@ type TimeoutInfo struct {
 	Stateful uint32
 }
 
+// minWriteCopyBudget is the floor of a write copy's budget (WriteCopyBudget, MAG-4067), the same on
+// every chain. A copy gets at least min(this floor, the processing budget). The processing budget
+// is the shorter only when --default-processing-timeout is under 10s, since a write's processing
+// budget is 6 times the flag.
+const minWriteCopyBudget = 60 * time.Second
+
+// writeCopyFloorOverride, when positive, replaces minWriteCopyBudget (writeCopyFloor). Only tests
+// set it, through SwapWriteCopyFloorForTest. A test shortens the floor while relay goroutines an
+// earlier test left running may still read it, so the override is an atomic, as the relay hold-off
+// registry's is (MAG-5383).
+var writeCopyFloorOverride atomic.Int64
+
+// writeCopyFloor returns the floor in force: minWriteCopyBudget, or a test's override.
+func writeCopyFloor() time.Duration {
+	if floor := time.Duration(writeCopyFloorOverride.Load()); floor > 0 {
+		return floor
+	}
+	return minWriteCopyBudget
+}
+
+// SwapWriteCopyFloorForTest makes floor the least time one copy of a write gets until the returned
+// restore runs. For tests only: a router's floor is fixed. Zero clears the override.
+func SwapWriteCopyFloorForTest(floor time.Duration) (restore func()) {
+	previous := writeCopyFloorOverride.Swap(int64(floor))
+	return func() { writeCopyFloorOverride.Store(previous) }
+}
+
+// WriteCopyBudget is how long one copy of a write may wait for its node: the write's attempt
+// window, never less than the floor (minWriteCopyBudget), and never past the request's processing
+// budget.
+//
+// A write goes to every provider at once and is never sent again, so its copies have no reason to
+// outlive their window by much. They used to live the whole processing budget (180s): when every
+// node that answered refused the write and one stayed silent, the caller waited all of it for
+// "transaction status unclear", and a wallet that resubmits until validated stalled that long on
+// every resubmit (MAG-4067). The verdict does not change: a copy cut off here is a timeout, so the
+// write is still reported unclear, never refused, while that node may hold the transaction. And
+// it ends on the router's own deadline, so the endpoint is blamed as for any hang, where cancelling
+// the copy would read as the client's doing and leave a hung node in rotation.
+//
+// The floor keeps a window shorter than a node's ordinary submit time from cutting a write that
+// would have succeeded: a non-hanging submit's window is the relay-timeout floor, and Stellar's
+// Horizon answers POST /transactions only once a ledger closes. At 60s it also keeps the late
+// acceptance the product tests require (a node accepting 40s in wins, MAG-3915). A copy that
+// answers after its budget is reported unclear instead of with its answer, and is blamed as a
+// hang. That is the cost, and unclear is the recoverable direction.
+//
+// The floor is fixed: --default-processing-timeout does not move it. The flag sets the processing
+// budget (6 times the flag for a write), and that budget only caps a copy. Raising the flag no
+// longer gives a copy more time than max(window, 60s), as it did while copies lived the whole
+// processing budget. A node that accepts a write after that is reported unclear and blamed as a
+// hang, however long the processing budget. A chain whose write needs more than 60s gets it from
+// its window: the method's timeout_ms in the spec, plus twice the block time for a hanging call.
+func WriteCopyBudget(window, budget time.Duration) time.Duration {
+	return min(budget, max(window, writeCopyFloor()))
+}
+
 func GetTimeoutForProcessing(relayTimeout time.Duration, timeoutInfo TimeoutInfo) time.Duration {
 	ctxTimeout := DefaultTimeout
 	if timeoutInfo.CU >= 50 {
@@ -199,7 +259,7 @@ func GetTimeoutForProcessing(relayTimeout time.Duration, timeoutInfo TimeoutInfo
 	return ctxTimeout
 }
 
-// BoundCallerRelayTimeout turns the value of a caller's lava-relay-timeout header into the attempt
+// BoundCallerRelayTimeout turns the value of a caller's router-relay-timeout header into the attempt
 // window the router will use, and reports false when the value must be ignored in favour of
 // ownWindow, the window the router computes for the request by itself.
 //

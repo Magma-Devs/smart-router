@@ -10,7 +10,8 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/grpcproxy/dyncodec"
-	"github.com/magma-Devs/smart-router/protocol/lavasession"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/stretchr/testify/require"
 )
@@ -77,7 +78,7 @@ func TestRevalidateTier_DoesNotRebindLiveGrpcParser(t *testing.T) {
 	// i.e. the parser arrives already bound the way boot leaves it in production.
 	// The router it returns is the SERVING router, the one live relays would use.
 	noop := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
-	chainParser, servingRouter, _, closeServer, endpoint, err := chainlib.CreateChainLibMocks(
+	chainParser, servingRouter, _, closeServer, endpoint, err := chainlibtest.CreateChainLibMocks(
 		ctx, "GRPCTEST", spectypes.APIInterfaceGrpc, noop, nil, "../../", nil)
 	require.NoError(t, err)
 	t.Cleanup(func() {
@@ -90,13 +91,13 @@ func TestRevalidateTier_DoesNotRebindLiveGrpcParser(t *testing.T) {
 	require.NotNil(t, servingRegistry,
 		"precondition: boot must leave the live parser bound, or there is nothing for recovery to break")
 
-	provider := &lavasession.RPCStaticProviderEndpoint{
+	provider := &routersession.RPCStaticProviderEndpoint{
 		Name:         "recovering-provider",
 		ChainID:      endpoint.ChainID,
 		ApiInterface: endpoint.ApiInterface,
 		NodeUrls:     endpoint.NodeUrls,
 	}
-	rpcEndpoint := &lavasession.RPCEndpoint{
+	rpcEndpoint := &routersession.RPCEndpoint{
 		ChainID:      endpoint.ChainID,
 		ApiInterface: endpoint.ApiInterface,
 	}
@@ -106,10 +107,12 @@ func TestRevalidateTier_DoesNotRebindLiveGrpcParser(t *testing.T) {
 	// node url, with validateProviderCollections' own attemptCtx cancelled on the way out.
 	recovered, stillFailed := (&RPCSmartRouter{}).revalidateTier(
 		ctx,
-		[]*lavasession.RPCStaticProviderEndpoint{provider},
+		[]*routersession.RPCStaticProviderEndpoint{provider},
 		chainParser,
 		rpcEndpoint,
 		reverifyTierStatic,
+		nil,
+		true,
 	)
 
 	// Verification has to have reached the mutation for the assertions below to mean

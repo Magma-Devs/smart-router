@@ -112,6 +112,12 @@ type UpstreamScoreDetails struct {
 	Sync         float64 // Sync score (0-1)
 	Stake        float64 // Stake score (0-1)
 	Composite    float64 // Combined QoS score (0-1)
+
+	// The inputs the scores came from, for the pick's debug record (MAG-3152)
+	RawAvailability float64 // Availability EWMA (0-1)
+	RawLatency      float64 // Latency EWMA (seconds)
+	RawSync         float64 // Sync lag EWMA (seconds)
+	RawStake        int64   // Stake as configured (raw amount)
 }
 
 // UpstreamSelectorConfig holds configuration options for creating a UpstreamSelector
@@ -150,7 +156,7 @@ func NewUpstreamSelector(config UpstreamSelectorConfig) *UpstreamSelector {
 	// other user choices (Strategy / SelectionMode / MinSelectionChance) intact.
 	validateWeight := func(name string, w float64) bool {
 		if math.IsNaN(w) || math.IsInf(w, 0) || w < 0 {
-			utils.LavaFormatWarning("invalid endpoint selector weight, must be finite and >= 0",
+			utils.FormatWarning("invalid endpoint selector weight, must be finite and >= 0",
 				nil,
 				utils.LogAttr("weightName", name),
 				utils.LogAttr("weight", w),
@@ -167,7 +173,7 @@ func NewUpstreamSelector(config UpstreamSelectorConfig) *UpstreamSelector {
 
 	totalWeight := config.AvailabilityWeight + config.LatencyWeight + config.SyncWeight + config.StakeWeight
 	if !weightsValid || math.IsNaN(totalWeight) || math.IsInf(totalWeight, 0) || totalWeight <= 0 {
-		utils.LavaFormatWarning("endpoint selector weights sum to zero/negative or contain invalid values, using default weights", nil,
+		utils.FormatWarning("endpoint selector weights sum to zero/negative or contain invalid values, using default weights", nil,
 			utils.LogAttr("totalWeight", totalWeight),
 			utils.LogAttr("availabilityWeight", config.AvailabilityWeight),
 			utils.LogAttr("latencyWeight", config.LatencyWeight),
@@ -198,7 +204,7 @@ func NewUpstreamSelector(config UpstreamSelectorConfig) *UpstreamSelector {
 	if math.IsNaN(config.MinSelectionChance) || math.IsInf(config.MinSelectionChance, 0) ||
 		config.MinSelectionChance < 0 || config.MinSelectionChance > 1 {
 		defaultChance := DefaultUpstreamSelectorConfig().MinSelectionChance
-		utils.LavaFormatWarning("invalid min selection chance, must be finite and within [0, 1], using default", nil,
+		utils.FormatWarning("invalid min selection chance, must be finite and within [0, 1], using default", nil,
 			utils.LogAttr("minSelectionChance", config.MinSelectionChance),
 			utils.LogAttr("usingInstead", defaultChance),
 		)
@@ -206,7 +212,7 @@ func NewUpstreamSelector(config UpstreamSelectorConfig) *UpstreamSelector {
 	}
 
 	if math.Abs(totalWeight-1.0) > 0.001 {
-		utils.LavaFormatWarning("endpoint selector weights do not sum to 1.0, normalizing",
+		utils.FormatWarning("endpoint selector weights do not sum to 1.0, normalizing",
 			nil,
 			utils.LogAttr("totalWeight", totalWeight),
 			utils.LogAttr("availabilityWeight", config.AvailabilityWeight),
@@ -246,7 +252,7 @@ func (ws *UpstreamSelector) SetDeterministicSeed(seed int64) {
 }
 
 // CalculateScore computes a composite score for a provider based on QoS metrics and stake.
-// stake and totalStake are raw stake amounts (e.g. in ulava).
+// stake and totalStake are raw stake amounts.
 // Returns a normalized score between 0 and 1, where higher is better
 func (ws *UpstreamSelector) CalculateScore(
 	qos *pairingtypes.QualityOfServiceReport,
@@ -308,8 +314,12 @@ func (ws *UpstreamSelector) CalculateScore(
 		composite = 1.0
 	}
 
-	// Log comprehensive score breakdown for analysis
-	utils.LavaFormatDebug("Provider score calculation breakdown",
+	// Trace, not debug: this runs for every candidate of every pick, and at debug its N records
+	// per relay filled the --debug-address ring until nothing else was left in it (MAG-3152).
+	// At debug the pick's one "Provider selection completed" record carries every candidate's
+	// scores and raw inputs, and the weights, from which the rest of this line follows
+	// (buildSelectionResult).
+	utils.FormatTrace("Provider score calculation breakdown",
 		utils.LogAttr("provider", providerAddress),
 		utils.LogAttr("raw_availability", availability),
 		utils.LogAttr("raw_latency_sec", latency),
@@ -363,9 +373,10 @@ func (ws *UpstreamSelector) normalizeAvailability(availability float64) float64 
 	const minAcceptable = score.MinAcceptableAvailability // currently 0.80
 	const maxAvailability = 1.0
 
-	// Below minimum threshold = score of 0
+	// Below minimum threshold = score of 0. Logged at trace, as is every line here: this runs
+	// for every candidate of every pick, twice (MAG-3152, see CalculateScore).
 	if availability < minAcceptable {
-		utils.LavaFormatDebug("availability below minimum threshold",
+		utils.FormatTrace("availability below minimum threshold",
 			utils.LogAttr("raw_availability", availability),
 			utils.LogAttr("min_acceptable", minAcceptable),
 			utils.LogAttr("normalized_score", 0.0),
@@ -386,7 +397,7 @@ func (ws *UpstreamSelector) normalizeAvailability(availability float64) float64 
 		normalized = 0.0
 	}
 
-	utils.LavaFormatDebug("normalized availability (Phase 1 rescaling)",
+	utils.FormatTrace("normalized availability (Phase 1 rescaling)",
 		utils.LogAttr("raw_availability", availability),
 		utils.LogAttr("min_acceptable", minAcceptable),
 		utils.LogAttr("rescale_range", maxAvailability-minAcceptable),
@@ -476,7 +487,7 @@ func normalizeInverted(value float64, adaptive bool, bounds func() (p10, p90 flo
 
 		if math.IsNaN(p10) || math.IsNaN(p90) || math.IsInf(p10, 0) || math.IsInf(p90, 0) || p10 <= 0 || p90 <= 0 || p90 <= p10 {
 			// Bounds that cannot describe a range: fall back to the fixed maximum.
-			utils.LavaFormatWarning(n.invalidBoundsMsg,
+			utils.FormatWarning(n.invalidBoundsMsg,
 				nil,
 				utils.LogAttr("p10", p10),
 				utils.LogAttr("p90", p90),
@@ -506,7 +517,7 @@ func normalizeInverted(value float64, adaptive bool, bounds func() (p10, p90 flo
 				normalized = 1.0
 			}
 
-			utils.LavaFormatTrace(n.adaptiveAppliedMsg,
+			utils.FormatTrace(n.adaptiveAppliedMsg,
 				utils.LogAttr(n.rawKey, value),
 				utils.LogAttr(n.clampedKey, clamped),
 				utils.LogAttr("p10", p10),
@@ -522,7 +533,7 @@ func normalizeInverted(value float64, adaptive bool, bounds func() (p10, p90 flo
 	}
 
 	if value <= 0 {
-		utils.LavaFormatTrace(n.perfectMsg,
+		utils.FormatTrace(n.perfectMsg,
 			utils.LogAttr(n.valueKey, value),
 			utils.LogAttr("normalized_score", 1.0),
 		)
@@ -535,7 +546,7 @@ func normalizeInverted(value float64, adaptive bool, bounds func() (p10, p90 flo
 		normalized = 0
 	}
 
-	utils.LavaFormatTrace(n.fixedAppliedMsg,
+	utils.FormatTrace(n.fixedAppliedMsg,
 		utils.LogAttr(n.rawKey, value),
 		n.maxAttr,
 		utils.LogAttr("normalized_score", normalized),
@@ -572,7 +583,8 @@ func (ws *UpstreamSelector) normalizeStake(stake float64, totalStake float64) fl
 	// This reduces the gap between large and small stakers by ~17%
 	normalized := math.Sqrt(stakeRatio)
 
-	utils.LavaFormatDebug("normalized stake (square root scaling)",
+	// Trace: runs for every candidate of every pick, twice (MAG-3152, see CalculateScore)
+	utils.FormatTrace("normalized stake (square root scaling)",
 		utils.LogAttr("stake", stakeFloat),
 		utils.LogAttr("total_stake", totalStakeFloat),
 		utils.LogAttr("stake_ratio", stakeRatio),
@@ -671,7 +683,7 @@ func (ws *UpstreamSelector) SelectUpstreamWithStats(
 		if ws.selectionMode != SelectionModeBest {
 			selectedIndex = ws.rng.Intn(len(providerScores))
 		}
-		utils.LavaFormatWarning("all provider scores are zero, falling back to a flat pick", nil,
+		utils.FormatWarning("all provider scores are zero, falling back to a flat pick", nil,
 			utils.LogAttr("selectionMode", ws.selectionMode.String()),
 			utils.LogAttr("numCandidates", len(providerScores)),
 			utils.LogAttr("hint", "every upstream scored zero — reachable only with --qos-min-selection-chance 0"),
@@ -709,7 +721,7 @@ func (ws *UpstreamSelector) pickWeightedIndex(providerScores []UpstreamScore, to
 	}
 
 	// Fallback to last provider (should rarely happen due to floating point precision)
-	utils.LavaFormatWarning("weighted selection fallback to last provider", nil,
+	utils.FormatWarning("weighted selection fallback to last provider", nil,
 		utils.LogAttr("totalScore", totalScore),
 		utils.LogAttr("randomValue", randomValue),
 	)
@@ -797,6 +809,10 @@ func (ws *UpstreamSelector) buildSelectionResult(
 			utils.LogAttr("total_score", totalScore),
 			utils.LogAttr("random_value", randomValue),
 			utils.LogAttr("num_candidates", len(providerScores)),
+			utils.LogAttr("availability_weight", ws.availabilityWeight),
+			utils.LogAttr("latency_weight", ws.latencyWeight),
+			utils.LogAttr("sync_weight", ws.syncWeight),
+			utils.LogAttr("stake_weight", ws.stakeWeight),
 		}
 
 		for i, p := range providerScores {
@@ -815,11 +831,15 @@ func (ws *UpstreamSelector) buildSelectionResult(
 					utils.LogAttr(prefix+"_sync", detail.Sync),
 					utils.LogAttr(prefix+"_stake", detail.Stake),
 					utils.LogAttr(prefix+"_composite", detail.Composite),
+					utils.LogAttr(prefix+"_raw_availability", detail.RawAvailability),
+					utils.LogAttr(prefix+"_raw_latency_sec", detail.RawLatency),
+					utils.LogAttr(prefix+"_raw_sync_sec", detail.RawSync),
+					utils.LogAttr(prefix+"_raw_stake", detail.RawStake),
 				)
 			}
 		}
 
-		utils.LavaFormatDebug("Provider selection completed", logAttrs...)
+		utils.FormatDebug("Provider selection completed", logAttrs...)
 	}
 
 	return selected.Address, &SelectionStats{
@@ -860,7 +880,7 @@ func (ws *UpstreamSelector) CalculateUpstreamScores(
 
 		qos, _, found := providerDataGetter(providerAddress)
 		if !found || qos == nil {
-			utils.LavaFormatWarning("[UpstreamSelector] could not get QoS for provider",
+			utils.FormatWarning("[UpstreamSelector] could not get QoS for provider",
 				nil,
 				utils.LogAttr("provider", providerAddress),
 			)
@@ -893,12 +913,16 @@ func (ws *UpstreamSelector) CalculateUpstreamScores(
 
 		// Store detailed scores for selection stats
 		scoreDetails = append(scoreDetails, UpstreamScoreDetails{
-			Address:      providerAddress,
-			Availability: availabilityScore,
-			Latency:      latencyScore,
-			Sync:         syncScore,
-			Stake:        stakeScore,
-			Composite:    compositeScore,
+			Address:         providerAddress,
+			Availability:    availabilityScore,
+			Latency:         latencyScore,
+			Sync:            syncScore,
+			Stake:           stakeScore,
+			Composite:       compositeScore,
+			RawAvailability: availability,
+			RawLatency:      latency,
+			RawSync:         sync,
+			RawStake:        stake,
 		})
 
 		// Create QoS report for metrics
@@ -921,7 +945,7 @@ func (ws *UpstreamSelector) CalculateUpstreamScores(
 			StakeContribution:        stakeScore * ws.stakeWeight,
 		}
 
-		utils.LavaFormatTrace("[UpstreamSelector] calculated provider score",
+		utils.FormatTrace("[UpstreamSelector] calculated provider score",
 			utils.LogAttr("provider", providerAddress),
 			utils.LogAttr("compositeScore", compositeScore),
 			utils.LogAttr("availability", availability),

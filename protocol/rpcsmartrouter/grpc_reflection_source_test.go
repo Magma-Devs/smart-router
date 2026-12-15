@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
-	"github.com/magma-Devs/smart-router/protocol/lavasession"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	"github.com/stretchr/testify/require"
 )
 
@@ -18,26 +18,30 @@ import (
 // counts the calls that may start a refresh.
 type fakeSnapshotter struct {
 	mu        sync.Mutex
-	held      *lavasession.GRPCReflectionSnapshot
-	fresh     *lavasession.GRPCReflectionSnapshot
+	held      *routersession.GRPCReflectionSnapshot
+	fresh     *routersession.GRPCReflectionSnapshot
 	err       error
 	hang      bool
 	refreshes atomic.Int32
 	awaits    atomic.Int32
+	// failing is what ReflectionSnapshotFailing says: the last attempt to take a snapshot failed.
+	failing bool
 }
 
-func (f *fakeSnapshotter) PeekReflectionSnapshot() *lavasession.GRPCReflectionSnapshot {
+func (f *fakeSnapshotter) ReflectionSnapshotFailing() bool { return f.failing }
+
+func (f *fakeSnapshotter) PeekReflectionSnapshot() *routersession.GRPCReflectionSnapshot {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.held
 }
 
-func (f *fakeSnapshotter) ReflectionSnapshot() *lavasession.GRPCReflectionSnapshot {
+func (f *fakeSnapshotter) ReflectionSnapshot() *routersession.GRPCReflectionSnapshot {
 	f.refreshes.Add(1)
 	return f.PeekReflectionSnapshot()
 }
 
-func (f *fakeSnapshotter) AwaitReflectionSnapshot(ctx context.Context) (*lavasession.GRPCReflectionSnapshot, error) {
+func (f *fakeSnapshotter) AwaitReflectionSnapshot(ctx context.Context) (*routersession.GRPCReflectionSnapshot, error) {
 	f.awaits.Add(1)
 	if held := f.PeekReflectionSnapshot(); held != nil {
 		return held, nil
@@ -55,12 +59,12 @@ func (f *fakeSnapshotter) AwaitReflectionSnapshot(ctx context.Context) (*lavases
 	return f.fresh, nil
 }
 
-func snapshotNamed(name string, complete bool, age time.Duration) *lavasession.GRPCReflectionSnapshot {
-	return &lavasession.GRPCReflectionSnapshot{Services: []string{name}, Complete: complete, Taken: time.Now().Add(-age)}
+func snapshotNamed(name string, complete bool, age time.Duration) *routersession.GRPCReflectionSnapshot {
+	return &routersession.GRPCReflectionSnapshot{Services: []string{name}, Complete: complete, Taken: time.Now().Add(-age)}
 }
 
-func snapshotters(fakes ...*fakeSnapshotter) []lavasession.GRPCReflectionSnapshotter {
-	out := make([]lavasession.GRPCReflectionSnapshotter, 0, len(fakes))
+func snapshotters(fakes ...*fakeSnapshotter) []routersession.GRPCReflectionSnapshotter {
+	out := make([]routersession.GRPCReflectionSnapshotter, 0, len(fakes))
 	for _, fake := range fakes {
 		out = append(out, fake)
 	}
@@ -183,11 +187,11 @@ func TestPickReflectionSnapshot_ReportsFailure(t *testing.T) {
 // the order has to be imposed here, by provider and then by address.
 func TestOrderSnapshotters_ByTierThenProviderThenAddress(t *testing.T) {
 	ctx := context.Background()
-	endpoint := func(provider, address string, backup bool) *lavasession.EndpointWithDirectConnection {
-		conn, err := lavasession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: "grpcs://" + address + ":443"}, 5, "")
+	endpoint := func(provider, address string, backup bool) *routersession.EndpointWithDirectConnection {
+		conn, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: "grpcs://" + address + ":443"}, 5, "")
 		require.NoError(t, err)
-		return &lavasession.EndpointWithDirectConnection{
-			Endpoint:         &lavasession.Endpoint{NetworkAddress: address},
+		return &routersession.EndpointWithDirectConnection{
+			Endpoint:         &routersession.Endpoint{NetworkAddress: address},
 			DirectConnection: conn,
 			ProviderAddress:  provider,
 			Backup:           backup,
@@ -198,13 +202,68 @@ func TestOrderSnapshotters_ByTierThenProviderThenAddress(t *testing.T) {
 	aA := endpoint("alpha", "a.example", false)
 	backup := endpoint("aaa-backup", "c.example", true)
 
-	snapshotterOf := func(e *lavasession.EndpointWithDirectConnection) lavasession.GRPCReflectionSnapshotter {
-		snapshotter, ok := e.DirectConnection.(lavasession.GRPCReflectionSnapshotter)
+	snapshotterOf := func(e *routersession.EndpointWithDirectConnection) routersession.GRPCReflectionSnapshotter {
+		snapshotter, ok := e.DirectConnection.(routersession.GRPCReflectionSnapshotter)
 		require.True(t, ok)
 		return snapshotter
 	}
 
-	primaries, backups := orderSnapshotters([]*lavasession.EndpointWithDirectConnection{bB, backup, aZ, aA})
-	require.Equal(t, []lavasession.GRPCReflectionSnapshotter{snapshotterOf(aA), snapshotterOf(aZ), snapshotterOf(bB)}, primaries)
-	require.Equal(t, []lavasession.GRPCReflectionSnapshotter{snapshotterOf(backup)}, backups)
+	primaries, backups := orderSnapshotters([]*routersession.EndpointWithDirectConnection{bB, backup, aZ, aA})
+	require.Equal(t, []routersession.GRPCReflectionSnapshotter{snapshotterOf(aA), snapshotterOf(aZ), snapshotterOf(bB)}, primaries)
+	require.Equal(t, []routersession.GRPCReflectionSnapshotter{snapshotterOf(backup)}, backups)
+}
+
+// snapshottingConn is a direct connection that holds a reflection snapshot.
+type snapshottingConn struct {
+	routersession.DirectRPCConnection
+	*fakeSnapshotter
+}
+
+// A url verification holds out of rotation gives the chain nothing (MAG-5134), so neither the
+// client's reflection nor the listener's decode registry, which reads the same snapshots, is taken
+// from it while another url is admitted, even where it sorts first. One admitted entry of a url (the
+// chart lists an archive url twice) proves its node. With every url held there is nothing admitted
+// to read, and the snapshots are read as they always were.
+func TestOrderSnapshotters_AHeldURLGivesNoSnapshotWhileAURLIsAdmitted(t *testing.T) {
+	endpoint := func(provider, address string, held bool) *routersession.EndpointWithDirectConnection {
+		e := &routersession.Endpoint{NetworkAddress: address, Enabled: true}
+		if held {
+			e.AddStateReason(routersession.EndpointDisableVerificationInconclusive, time.Now(), 0)
+		}
+		return &routersession.EndpointWithDirectConnection{
+			Endpoint:         e,
+			ProviderAddress:  provider,
+			DirectConnection: snapshottingConn{fakeSnapshotter: &fakeSnapshotter{held: snapshotNamed(provider+"-"+address, true, 0)}},
+		}
+	}
+	answeredFrom := func(endpoints ...*routersession.EndpointWithDirectConnection) []string {
+		primaries, backups := orderSnapshotters(endpoints)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		snapshot, err := pickReflectionSnapshot(ctx, primaries, backups)
+		require.NoError(t, err)
+		return snapshot.Services
+	}
+
+	require.Equal(t, []string{"b-admitted"}, answeredFrom(endpoint("a", "held", true), endpoint("b", "admitted", false)),
+		"the admitted url's snapshot, though the held one sorts first")
+	require.Equal(t, []string{"a-archive"}, answeredFrom(endpoint("a", "archive", true), endpoint("a", "archive", false), endpoint("b", "admitted", false)),
+		"a url with an admitted entry is admitted")
+	require.Equal(t, []string{"a-held"}, answeredFrom(endpoint("a", "held", true), endpoint("b", "held-too", true)),
+		"with no url admitted, as before")
+}
+
+// The listener's parser reads a block it has no snapshot for as upstream_lookup_failed, not
+// no_snapshot, while an endpoint's last attempt to take one failed (MAG-4563): none of the
+// endpoints holds one, and one of them says its last attempt failed.
+func TestSnapshotsFailing_NoneHeldAndOneWhoseLastAttemptFailed(t *testing.T) {
+	failed := &fakeSnapshotter{failing: true}
+	taking := &fakeSnapshotter{}
+	holding := &fakeSnapshotter{held: snapshotNamed("held", true, 0)}
+
+	require.True(t, snapshotsFailing(snapshotters(failed)))
+	require.True(t, snapshotsFailing(snapshotters(taking, failed)), "one endpoint failed, another is still taking its first")
+	require.False(t, snapshotsFailing(snapshotters(taking)), "none taken yet, none failed")
+	require.False(t, snapshotsFailing(snapshotters(failed, holding)), "a snapshot is held")
+	require.False(t, snapshotsFailing(nil))
 }

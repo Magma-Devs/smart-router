@@ -3,7 +3,6 @@ package chainlib
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -13,11 +12,11 @@ import (
 	"github.com/gofiber/fiber/v2"
 	"github.com/gofiber/websocket/v2"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
+	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcclient"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
 	"github.com/magma-Devs/smart-router/protocol/common"
-	"github.com/magma-Devs/smart-router/protocol/lavasession"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
-	"github.com/magma-Devs/smart-router/protocol/parser"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
@@ -87,155 +86,51 @@ func (apip *JsonRPCChainParser) ParseMsg(url string, data []byte, connectionType
 
 	// connectionType is currently only used in rest API.
 	// Unmarshal request
-	msgs, isBatch, err := rpcInterfaceMessages.ParseJsonRPCMsgWithBatchFlag(data)
-	if err != nil {
-		return nil, err
+	// A body that is JSON but no request, an empty batch, a request with no method and a batch no
+	// request of which names one are refused here, before any provider is asked (parseJsonRPCRequests,
+	// MAG-5247). An element that names no method beside one that does is relayed (Part I R-A).
+	msgs, isBatch, err := parseJsonRPCRequests(data)
+	internalPath := ""
+	if apip.isValidInternalPath(url) {
+		internalPath = url
+	} else if !apip.hasRootBaseCollection(connectionType) {
+		// A request on no path of a spec that serves one internal path and no root goes to that path
+		// (Part I R-C: "a one-path spec forwards it to that path"). A method the spec lists already
+		// went there; a method it does not list now does too, as a read (section 1, "Unknown methods").
+		if served := apip.baseCollectionPaths(connectionType); len(served) == 1 {
+			internalPath = served[0]
+		}
 	}
-	if len(msgs) == 0 {
-		return nil, errors.New("empty unmarshaled json")
+	if err != nil {
+		// A refused body still states the outcome of each write it names (parseJsonRPCRequests).
+		return nil, apip.withRequestWrites(err, msgs, connectionType, internalPath)
 	}
 	// Check batch size limit
 	if MaxBatchRequestSize > 0 && len(msgs) > MaxBatchRequestSize {
-		return nil, utils.LavaFormatWarning("batch request size exceeded", ErrBatchRequestSizeExceeded,
+		return nil, apip.withRequestWrites(utils.FormatWarning("batch request size exceeded", ErrBatchRequestSizeExceeded,
 			utils.LogAttr("batchSize", len(msgs)),
 			utils.LogAttr("maxAllowed", MaxBatchRequestSize),
-		)
+		), msgs, connectionType, internalPath)
 	}
 	if isBatch {
 		if err := rpcInterfaceMessages.CheckJsonrpcBatch(apip.chainFamily(), msgs); err != nil {
-			return nil, utils.LavaFormatWarning("JSON-RPC batch refused", err, utils.LogAttr("batchSize", len(msgs)))
+			return nil, apip.withRequestWrites(utils.FormatWarning("JSON-RPC batch refused", err, utils.LogAttr("batchSize", len(msgs))), msgs, connectionType, internalPath)
 		}
 	}
-	var api *spectypes.Api
-	var apiCollection *spectypes.ApiCollection
-	var blockFold requestedBlockFold
-	blockHashes := []string{}
-	parsedDefault := true
-	for idx, msg := range msgs {
-		parsedInput := parser.NewParsedInput()
-		internalPath := ""
-		if apip.isValidInternalPath(url) {
-			internalPath = url
+	walk, err := apip.BaseChainParser.walkRPCMessages(msgs, connectionType, internalPath, metadata, isBatch, true, &extensionInfo)
+	if err != nil {
+		if errors.Is(err, common.APINotSupportedError) {
+			// A method the spec does not list is relayed as a Default- api on any path a collection
+			// serves (Part I section 1, "Unknown methods"), so the walk only misses a collection for one
+			// sent on no path of a spec whose collections sit on more than one: it matches no single
+			// internal path, refused with the paths that are served (R-C).
+			return nil, &JSONRPCPathNotServedError{Served: apip.baseCollectionPaths(connectionType), err: err}
 		}
-		// Check api is supported and save it in nodeMsg
-		apiCont, err := apip.getSupportedApi(msg.Method, connectionType, internalPath)
-		if err != nil {
-			utils.LavaFormatError("getSupportedApi jsonrpc failed",
-				err,
-				utils.LogAttr("method", msg.Method),
-				utils.LogAttr("connectionType", connectionType),
-				utils.LogAttr("internalPath", internalPath),
-				utils.LogAttr("error", err),
-			)
-
-			return nil, err
-		}
-
-		apiCollectionForMessage, err := apip.getApiCollection(connectionType, apiCont.collectionKey.InternalPath, apiCont.collectionKey.Addon)
-		if err != nil {
-			return nil, fmt.Errorf("could not find the interface %s in the service %s, %w", connectionType, apiCont.api.Name, err)
-		}
-
-		metadata, overwriteReqBlock, _ := apip.HandleHeaders(metadata, apiCollectionForMessage, spectypes.Header_pass_send)
-		settingHeaderDirective, _, _ := apip.GetParsingByTag(spectypes.FUNCTION_TAG_SET_LATEST_IN_METADATA)
-		msg.BaseMessage = chainproxy.BaseMessage{Headers: metadata, LatestBlockHeaderSetter: settingHeaderDirective}
-
-		if overwriteReqBlock == "" {
-			// Fetch requested block, it is used for data reliability
-			parsedInput = parser.ParseBlockFromParams(msg, apiCont.api.BlockParsing, apiCont.api.Parsers)
-			if hashes, err := parsedInput.GetBlockHashes(); err == nil {
-				blockHashes = append(blockHashes, hashes...)
-			}
-			if !parsedInput.UsedDefaultValue {
-				parsedDefault = false
-			}
-		} else {
-			parsedBlock, err := msg.ParseBlock(overwriteReqBlock)
-			parsedInput.SetBlock(parsedBlock)
-			if err != nil {
-				utils.LavaFormatError("failed parsing block from an overwrite header", err,
-					utils.LogAttr("chain", apip.spec.Name),
-					utils.LogAttr("overwriteReqBlock", overwriteReqBlock),
-				)
-				parsedInput.SetBlock(spectypes.NOT_APPLICABLE)
-			} else {
-				parsedInput.UsedDefaultValue = false
-			}
-		}
-
-		parsedBlock := parsedInput.GetBlock()
-
-		// Route eth_call requests for blocks deeper than ethCallArchiveBlockDepth behind the head to
-		// archive. Guard the subtraction: when the head is unknown (LatestBlock == 0) or the chain is
-		// younger than the depth, LatestBlock-ethCallArchiveBlockDepth would underflow (uint64) and force
-		// archive for EVERY eth_call. Negative parsedBlock values are latest/pending sentinels, never
-		// historical, so they are excluded too.
-		if msg.Method == "eth_call" && parsedBlock >= 0 &&
-			extensionInfo.LatestBlock > ethCallArchiveBlockDepth &&
-			uint64(parsedBlock) < extensionInfo.LatestBlock-ethCallArchiveBlockDepth {
-			utils.LavaFormatInfo("adding extension requirement to archive since block is 127 before lastest block")
-			// change to archive. The router asks for it, not the caller, so a fleet without an
-			// archive node serves the call without it and does not report it back (MAG-3935).
-			extensionInfo.RouterExtensions = append(extensionInfo.RouterExtensions, extensionslib.ArchiveExtension)
-		}
-
-		// What this element adds to a batch's earliest block. RequestedBlock reads an earliest block
-		// of 0 as "unset", so an element at block 0, the chain's first block, joins it as
-		// EARLIEST_BLOCK, as a range lower bound of 0 does in foldParsedEarliest. Kept as 0, it
-		// either lowered the earliest block to "unset" or lost to a "latest"-style sentinel, and
-		// the archive rule judged the batch without its genesis element.
-		elementEarliest := parsedBlock
-		if isBatch && elementEarliest == 0 {
-			elementEarliest = spectypes.EARLIEST_BLOCK
-		}
-
-		// The earliest block starts at the first element that names a block, not at the "unset" 0:
-		// CompareRequestedBlockInBatch only lowers it, and 0 made every later combination come out
-		// 0, so RequestedBlock reported the newest block as the earliest and the archive rule never
-		// saw a batch's deep element (MAG-4242). An element that names no block (eth_chainId) does
-		// not decide the batch's block at all; see requestedBlockFold (MAG-4381).
-		blockFold.add(parsedBlock, elementEarliest, parsedInput, overwriteReqBlock == "" && apiNamesNoBlock(apiCont.api))
-
-		if idx == 0 {
-			// on the first entry store them.
-			api = apiCont.api
-			apiCollection = apiCollectionForMessage
-		} else {
-			// on next entries we need to compare to existing data
-			if api == nil {
-				utils.LavaFormatFatal("invalid parsing, api is nil", nil)
-			}
-			// on a batch request we need to do the following:
-			// 1. create a new api object, since it's not a single one
-			// 2. we need to add the compute units
-			// 3. we need to set the requested block to be the latest of them all or not_applicable
-			// 4. we need to take the most comprehensive apiCollection (addon)
-			// 5. take the strictest category
-			category := api.GetCategory()
-			category = category.Combine(apiCont.api.GetCategory())
-			if apiCollectionForMessage.CollectionData.AddOn != "" && apiCollectionForMessage.CollectionData.AddOn != apiCollection.CollectionData.AddOn {
-				if apiCollection.CollectionData.AddOn != "" {
-					return nil, utils.LavaFormatError("unable to parse batch request with api from multiple addons", nil,
-						utils.Attribute{Key: "first addon", Value: apiCollection.CollectionData.AddOn},
-						utils.Attribute{Key: "second addon", Value: apiCollectionForMessage.CollectionData.AddOn})
-				}
-				apiCollection = apiCollectionForMessage // overwrite apiColleciton to take the addon
-			}
-			api = &spectypes.Api{
-				Enabled:      api.Enabled && apiCont.api.Enabled,
-				Name:         api.Name + SEP + apiCont.api.Name,
-				ComputeUnits: api.ComputeUnits + apiCont.api.ComputeUnits,
-				Category:     category,
-				BlockParsing: spectypes.BlockParser{
-					ParserArg:    []string{},
-					ParserFunc:   spectypes.PARSER_FUNC_EMPTY,
-					DefaultValue: "",
-					Encoding:     "",
-				},
-			}
-		}
+		return nil, err
 	}
-	latestRequestedBlock, earliestRequestedBlock := blockFold.blocks()
+	api, apiCollection := walk.api, walk.collection
+	latestRequestedBlock, earliestRequestedBlock := walk.latest, walk.earliest
+	blockHashes, parsedDefault := walk.hashes, walk.usedDefault
 
 	var nodeMsg *baseChainMessageContainer
 	if len(msgs) == 1 && !isBatch {
@@ -246,36 +141,46 @@ func (apip *JsonRPCChainParser) ParseMsg(url string, data []byte, connectionType
 			nodeMsg.earliestRequestedBlock = earliestRequestedBlock
 		}
 	} else {
-		nodeMsg, err = apip.newBatchChainMessage(api, latestRequestedBlock, earliestRequestedBlock, blockHashes, msgs, apiCollection, parsedDefault)
+		nodeMsg, err = apip.newBatchChainMessage(api, latestRequestedBlock, earliestRequestedBlock, blockHashes, msgs, apiCollection, parsedDefault, apip.jsonrpcBatchBaseMessage(metadata, apiCollection))
 		if err != nil {
 			return nil, err
 		}
 	}
+	// The cache never writes the request as final when the fold left an element out (MAG-4650).
+	nodeMsg.blocklessElement = walk.blockless
+	nodeMsg.batchElements = walk.elements
 	apip.BaseChainParser.ExtensionParsing(apiCollection.CollectionData.AddOn, nodeMsg, extensionInfo)
 	return nodeMsg, nil
 }
 
-func (*JsonRPCChainParser) newBatchChainMessage(serviceApi *spectypes.Api, requestedBlock int64, earliestRequestedBlock int64, requestedBlockHashes []string, msgs []rpcInterfaceMessages.JsonrpcMessage, apiCollection *spectypes.ApiCollection, usedDefaultValue bool) (*baseChainMessageContainer, error) {
-	batchMessage, err := rpcInterfaceMessages.NewBatchMessage(msgs)
-	if err != nil {
-		return nil, err
-	}
-	nodeMsg := &baseChainMessageContainer{
-		api:                      serviceApi,
-		apiCollection:            apiCollection,
-		latestRequestedBlock:     requestedBlock,
-		requestedBlockHashes:     requestedBlockHashes,
-		msg:                      &batchMessage,
-		earliestRequestedBlock:   earliestRequestedBlock,
-		resultErrorParsingMethod: rpcInterfaceMessages.CheckResponseErrorForJsonRpcBatch,
-		parseDirective:           nil,
-		usedDefaultValue:         usedDefaultValue,
-	}
-	return nodeMsg, err
+func (apip *JsonRPCChainParser) newBatchChainMessage(serviceApi *spectypes.Api, requestedBlock int64, earliestRequestedBlock int64, requestedBlockHashes []string, msgs []rpcInterfaceMessages.JsonrpcMessage, apiCollection *spectypes.ApiCollection, usedDefaultValue bool, baseMessage chainproxy.BaseMessage) (*baseChainMessageContainer, error) {
+	return newRPCBatchChainMessage(serviceApi, requestedBlock, earliestRequestedBlock, requestedBlockHashes, msgs, apiCollection, usedDefaultValue, baseMessage, rpcInterfaceMessages.JsonrpcBatchResponseErrorChecker(apip.chainFamily()), nil)
 }
 
 func (apip *JsonRPCChainParser) newChainMessage(serviceApi *spectypes.Api, requestedBlock int64, requestedBlockHashes []string, msg *rpcInterfaceMessages.JsonrpcMessage, apiCollection *spectypes.ApiCollection, usedDefaultValue bool) *baseChainMessageContainer {
 	return newSingleChainMessage(serviceApi, apiCollection, requestedBlock, requestedBlockHashes, msg, rpcInterfaceMessages.JsonrpcResponseErrorChecker(apip.chainFamily(), msg), usedDefaultValue)
+}
+
+// jsonrpcBatchBaseMessage is the header part of a JSON-RPC or Tendermint batch, which goes to the
+// node as one request: the request's headers as the spec lets them through for the batch's
+// collection (MAG-3079). NewBatchMessage keeps only each element's method, params and id, so the
+// batch carries headers only if they are set on it.
+func (bcp *BaseChainParser) jsonrpcBatchBaseMessage(metadata []pairingtypes.Metadata, apiCollection *spectypes.ApiCollection) chainproxy.BaseMessage {
+	headers, _, _ := bcp.HandleHeaders(metadata, apiCollection, spectypes.Header_pass_send)
+	settingHeaderDirective, _, _ := bcp.GetParsingByTag(spectypes.FUNCTION_TAG_SET_LATEST_IN_METADATA)
+	return jsonrpcBaseMessage(headers, settingHeaderDirective)
+}
+
+// jsonrpcBaseMessage is the header part of a JSON-RPC or Tendermint request: the headers the spec
+// lets through (HandleHeaders) and its latest-block header directive. An empty header list is kept
+// nil, which is what every JSON-RPC and Tendermint request carried before MAG-3079: the cache key
+// marshals nil and empty differently ("null" against "[]"), so an empty list would move the key of
+// every request on a chain whose spec declares no header, which is every chain today.
+func jsonrpcBaseMessage(headers []pairingtypes.Metadata, latestBlockHeaderSetter *spectypes.ParseDirective) chainproxy.BaseMessage {
+	if len(headers) == 0 {
+		headers = nil
+	}
+	return chainproxy.BaseMessage{Headers: headers, LatestBlockHeaderSetter: latestBlockHeaderSetter}
 }
 
 // SetSpec sets the spec for the JsonRPCChainParser
@@ -316,11 +221,10 @@ func (apip *JsonRPCChainParser) ChainBlockStats() (allowedBlockLagForQosSync int
 type JsonRPCChainListener struct {
 	chainListenerBase
 	wsListenerBase
-	app *fiber.App // captured during Serve so Shutdown can drain HTTP
 }
 
 // NewJrpcChainListener creates a new instance of JsonRPCChainListener
-func NewJrpcChainListener(ctx context.Context, listenEndpoint *lavasession.RPCEndpoint,
+func NewJrpcChainListener(ctx context.Context, listenEndpoint *routersession.RPCEndpoint,
 	relaySender RelaySender, healthReporter HealthReporter,
 	rpcConsumerLogs *metrics.RPCConsumerLogs,
 	refererData *RefererData,
@@ -346,11 +250,14 @@ func (apil *JsonRPCChainListener) Serve(ctx context.Context, cmdFlags common.Con
 	// Setup HTTP Server
 	// true: this listener registers a GET catch-all that upgrades, so the health
 	// route may hand an upgrade on its own path past the health handler.
-	app := createAndSetupBaseAppListener(cmdFlags, apil.endpoint.HealthCheckPath, apil.healthReporter, true)
-	apil.app = app
+	// A DELETE goes on to this listener's own refusal below (MAG-4524). What the web framework
+	// refuses, and the 405s below, are answered with the router's JSON-RPC error (MAG-5247).
+	app := createAndSetupBaseAppListener(cmdFlags, apil.endpoint.HealthCheckPath, apil.healthReporter, true, jsonRPCListenerOptions(cmdFlags, apil.endpoint.ChainID))
+	refuseUnknownMethodsJSONRPC(app, cmdFlags, apil.endpoint.ChainID, jsonRPCServedMethods)
+	refuseOtherFaviconMethodsJSONRPC(app)
 
 	// ConnectionType POST: ParseMsg needs it to find the subscription method in the spec.
-	wsUpgradeMiddleware, websocketCallbackWithDappID := apil.websocketRoutes(ctx, app, &apil.chainListenerBase, cmdFlags, "jsonrpc", fiber.MethodPost)
+	wsUpgradeMiddleware, websocketCallbackWithDappID := apil.websocketRoutes(ctx, app, &apil.chainListenerBase, cmdFlags, "jsonrpc", fiber.MethodPost, jsonRPCServedMethods, jsonRPCFailedRelay)
 
 	chainID := apil.endpoint.ChainID
 	app.Post("/*", apil.relayHTTP(httpRelaySpec{
@@ -364,7 +271,7 @@ func (apil *JsonRPCChainListener) Serve(ctx context.Context, cmdFlags common.Con
 			}
 		},
 		logReceived: func(ctx context.Context, guid uint64, msgSeed, dappID string, req httpRelayRequest, headers []pairingtypes.Metadata) {
-			utils.LavaFormatInfo("Consumer received a new JSON-RPC request", receivedAttrs(ctx, guid,
+			utils.FormatDebug("Consumer received a new JSON-RPC request", receivedAttrs(ctx, guid,
 				utils.LogAttr("path", req.path),
 				utils.LogAttr("seed", msgSeed),
 				utils.LogAttr("body", req.loggedBody),
@@ -373,29 +280,7 @@ func (apil *JsonRPCChainListener) Serve(ctx context.Context, cmdFlags common.Con
 			)...)
 		},
 		logModule: "jsonrpc http",
-		noAnswer:  noAnswerJsonRpc,
-		answerError: func(_ context.Context, fiberCtx *fiber.Ctx, err error, reply *pairingtypes.RelayReply) (bool, error) {
-			if handled, sendErr := answerJsonRpcBatchTooLarge(fiberCtx, err); handled {
-				return true, sendErr
-			}
-			if handled, sendErr := answerJsonRpcBatchRefused(fiberCtx, err); handled {
-				return true, sendErr
-			}
-			if handled, sendErr := answerJsonRpcMethodNotFound(fiberCtx, err, reply); handled {
-				return true, sendErr
-			}
-			if _, ok := err.(*json.SyntaxError); ok {
-				errorResponse, _ := json.Marshal(common.JsonRpcParseError)
-				return true, addHeadersAndSendBytes(fiberCtx, reply.GetMetadata(), errorResponse)
-			}
-			return false, nil
-		},
-		// A spec-compliant JSON-RPC 2.0 error envelope (see convertToJsonRpcError for the
-		// rationale — `error` must be an Object with code/message per §5.1, not a stringified
-		// envelope).
-		errorBody: func(fiberCtx *fiber.Ctx, _ *common.RelayResult, errMasking, _ string) []byte {
-			return convertToJsonRpcError(errMasking, fiberCtx.Body())
-		},
+		failed:    jsonRPCFailedRelay,
 		replyBody: func(data []byte) []byte {
 			return checkUTXOResponseAndFixReply(chainID, data)
 		},
@@ -417,6 +302,20 @@ func (apil *JsonRPCChainListener) Serve(ctx context.Context, cmdFlags common.Con
 		}
 		return fiberCtx.Next()
 	}, wsUpgradeMiddleware, websocketCallbackWithDappID)
+	// A DELETE, a PUT, a PATCH, a TRACE and a CONNECT are refused the way a GET without an upgrade
+	// is: 405 and Allow: POST, the only method this listener serves outside the upgrade, at any path
+	// (MAG-4524; rulebook Part IV, section 1). Left to fiber, they got an Allow of every method with a
+	// route (GET, HEAD, POST), and a GET is served only as an upgrade. It is a Use handler,
+	// not routes for these methods: fiber builds a 405's Allow from the routes of the other methods,
+	// so such routes would show up in each other's Allow, and Use handlers are left out of it.
+	app.Use("/*", func(fiberCtx *fiber.Ctx) error {
+		switch fiberCtx.Method() {
+		case fiber.MethodDelete, fiber.MethodPut, fiber.MethodPatch, fiber.MethodTrace, fiber.MethodConnect:
+			fiberCtx.Set(fiber.HeaderAllow, fiber.MethodPost)
+			return fiber.ErrMethodNotAllowed
+		}
+		return fiberCtx.Next()
+	})
 
 	apil.listen(ctx, app)
 }
@@ -424,9 +323,14 @@ func (apil *JsonRPCChainListener) Serve(ctx context.Context, cmdFlags common.Con
 type JrpcChainProxy struct {
 	BaseChainProxy
 	conn *chainproxy.Connector
+	// flattenXRPLParams is set for an XRP Ledger node over a WebSocket url. rippled and Clio read a
+	// WebSocket request's fields from its top level and ignore a nested "params", so a call sends
+	// its one params object as top-level fields, as WebSocketDirectRPCConnection does (MAG-5452).
+	// Boot and epoch verification reach a node through this proxy, not through that connection.
+	flattenXRPLParams bool
 }
 
-func NewJrpcChainProxy(ctx context.Context, nConns uint, rpcProviderEndpoint lavasession.RPCProviderEndpoint, chainParser ChainParser) (ChainProxy, error) {
+func NewJrpcChainProxy(ctx context.Context, nConns uint, rpcProviderEndpoint routersession.RPCProviderEndpoint, chainParser ChainParser) (ChainProxy, error) {
 	if err := requireNodeUrl(rpcProviderEndpoint); err != nil {
 		return nil, err
 	}
@@ -439,10 +343,11 @@ func NewJrpcChainProxy(ctx context.Context, nConns uint, rpcProviderEndpoint lav
 		BaseChainProxy: BaseChainProxy{
 			averageBlockTime: averageBlockTime,
 			NodeUrl:          nodeUrl,
-			ErrorHandler:     newNodeErrorHandler(common.TransportJsonRPC, rpcProviderEndpoint.ChainID),
+			ErrorHandler:     newNodeErrorHandler(common.TransportJsonRPC, rpcProviderEndpoint.ChainID, rpcProviderEndpoint.ApiInterface).forNode(rpcProviderEndpoint.Name, rpcProviderEndpoint.NodeUrls[0].Url),
 			ChainID:          rpcProviderEndpoint.ChainID,
 		},
-		conn: nil,
+		conn:              nil,
+		flattenXRPLParams: common.GetChainFamilyOrDefault(rpcProviderEndpoint.ChainID) == common.ChainFamilyXRP && IsWebSocketURL(nodeUrl.Url),
 	}
 
 	validateEndpoints(rpcProviderEndpoint.NodeUrls, spectypes.APIInterfaceJsonRPC)
@@ -457,7 +362,8 @@ func (cp *JrpcChainProxy) start(ctx context.Context, nConns uint, nodeUrl common
 		if parseErr == nil && isWs {
 			newUrl := strings.TrimSuffix(nodeUrl.Url, "/") + "/ws"
 			originalUrl := nodeUrl.Url
-			utils.LavaFormatWarning("Failed creating connector for ws, trying to create with /ws path", err, utils.LogAttr("url", nodeUrl.UrlStr()), utils.LogAttr("newUrl", newUrl))
+			utils.FormatWarning("Failed creating connector for ws, trying to create with /ws path", metrics.NodeError(err, "", nodeUrl.Url),
+				utils.LogAttr("endpoint", metrics.NodeLogName("", nodeUrl.Url)), utils.LogAttr("newEndpoint", metrics.NodeLogName("", newUrl)))
 			nodeUrl.Url = newUrl
 			conn, newConnErr := chainproxy.NewConnector(ctx, nConns, nodeUrl)
 			if newConnErr == nil {
@@ -471,6 +377,18 @@ func (cp *JrpcChainProxy) start(ctx context.Context, nConns uint, nodeUrl common
 
 	cp.conn = conn
 	return nil
+}
+
+// callContext sends one call over rpc. On an XRP Ledger WebSocket url (flattenXRPLParams) a call
+// with one params object sends that object's fields at the top level of the message; every other
+// call goes out as CallContext builds it.
+func (cp *JrpcChainProxy) callContext(ctx context.Context, rpc *rpcclient.Client, id []byte, method string, params interface{}, isJsonRPC, strict bool) (*rpcclient.JsonrpcMessage, error) {
+	if cp.flattenXRPLParams {
+		if fields, ok := rpcInterfaceMessages.FlattenXRPLWebSocketParams(params); ok {
+			return rpc.CallContextFlat(ctx, id, method, fields)
+		}
+	}
+	return rpc.CallContext(ctx, id, method, params, isJsonRPC, strict)
 }
 
 func (cp *JrpcChainProxy) sendBatchMessage(ctx context.Context, nodeMessage *rpcInterfaceMessages.JsonrpcBatchMessage, chainMessage ChainMessageForSend) (relayReply *RelayReplyWrapper, err error) {
@@ -540,13 +458,13 @@ func (cp *JrpcChainProxy) SendNodeMsg(ctx context.Context, chainMessage ChainMes
 		// this could be a batch message
 		batchMessage, ok := rpcInputMessage.(*rpcInterfaceMessages.JsonrpcBatchMessage)
 		if !ok {
-			return nil, utils.LavaFormatError("invalid message type in jsonrpc failed to cast JsonrpcMessage or JsonrpcBatchMessage from chainMessage", nil, traceAttrs(ctx, utils.Attribute{Key: "rpcMessage", Value: rpcInputMessage})...)
+			return nil, utils.FormatError("invalid message type in jsonrpc failed to cast JsonrpcMessage or JsonrpcBatchMessage from chainMessage", nil, traceAttrs(ctx, utils.Attribute{Key: "rpcMessage", Value: rpcInputMessage})...)
 		}
 		return cp.sendBatchMessage(ctx, batchMessage, chainMessage)
 	}
 
 	rpcMessage, err := cp.callNodeRPC(ctx, chainMessage, nodeMessage.ID, nodeMessage.Method, nodeMessage.Params, nodeMessage.GetHeaders(), true, nodeMessage.GetDisableErrorHandling(),
-		utils.LogAttr("nodeUrl", cp.NodeUrl.UrlStr()))
+		utils.LogAttr("endpoint", metrics.NodeLogName("", cp.NodeUrl.Url)))
 	if err != nil {
 		return nil, err
 	}
@@ -554,7 +472,7 @@ func (cp *JrpcChainProxy) SendNodeMsg(ctx context.Context, chainMessage ChainMes
 	var replyMsg *rpcInterfaceMessages.JsonrpcMessage
 	replyMsg, err = rpcInterfaceMessages.ConvertJsonRPCMsg(rpcMessage)
 	if err != nil {
-		return nil, utils.LavaFormatError("jsonRPC error", err, traceAttrs(ctx)...)
+		return nil, utils.FormatError("jsonRPC error", err, traceAttrs(ctx)...)
 	}
 
 	err = cp.ValidateRequestAndResponseIds(nodeMessage.ID, replyMsg.ID)
@@ -565,7 +483,7 @@ func (cp *JrpcChainProxy) SendNodeMsg(ctx context.Context, chainMessage ChainMes
 		if replyMsg.Error != nil {
 			responseError = replyMsg.Error.Message
 		}
-		return nil, utils.LavaFormatError("jsonRPC ID mismatch error", err, traceAttrs(ctx,
+		return nil, utils.FormatError("jsonRPC ID mismatch error", err, traceAttrs(ctx,
 			utils.Attribute{Key: "nodeMessageRequestId", Value: nodeMessage.ID},
 			utils.Attribute{Key: "responseId", Value: rpcMessage.ID},
 			utils.Attribute{Key: "responseError", Value: responseError},
@@ -603,5 +521,5 @@ func (apil *JsonRPCChainListener) Shutdown(ctx context.Context) error {
 	if apil == nil {
 		return nil
 	}
-	return drainHTTPThenWS(ctx, apil.app, &apil.wsWG, "JSONRPC")
+	return drainHTTPThenWS(ctx, &apil.gate, &apil.wsWG, "JSONRPC")
 }

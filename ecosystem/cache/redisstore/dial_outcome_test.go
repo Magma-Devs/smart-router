@@ -339,7 +339,7 @@ func TestASuccessfulDialRetiresOnlyFaultsBeforeItBegan(t *testing.T) {
 func TestSentinelControlPlaneDialsNeverReportTheDataEndpointGone(t *testing.T) {
 	downSentinel := refusedAddr(t)
 	tracker := &endpointTracker{}
-	dial := trackingDialerMarkedOnly(nil, time.Second, tracker)
+	dial := sentinelDialer(nil, time.Second, tracker)
 
 	before := time.Now()
 	conn, err := dial(context.Background(), "tcp", downSentinel) // unmarked: control-plane
@@ -405,4 +405,10 @@ func TestOnlyStandaloneOptionsRecordReachability(t *testing.T) {
 			}
 		})
 	}
+}
+
+// unreachable reports whether the endpoint faulted during this window. For
+// tests; the relay path wants Annotate, which carries the reason out too.
+func (w OpWindow) unreachable() bool {
+	return w.endpoint != nil && w.endpoint.faultSince(w.since) != nil
 }

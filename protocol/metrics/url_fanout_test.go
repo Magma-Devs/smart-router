@@ -3,43 +3,22 @@ package metrics
 import (
 	"testing"
 
-	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
-
-// newSmartRouterForURLFanoutTest builds a SmartRouterMetricsManager with only the
-// fields the fan-out tests exercise. Gauges/counters are registered without a
-// Registerer to avoid polluting the process-global Prometheus registry across
-// parallel test packages.
-func newSmartRouterForURLFanoutTest() *SmartRouterMetricsManager {
-	endpointLabels := []string{"spec", "apiInterface", "endpoint_id"}
-	return &SmartRouterMetricsManager{
-		endpointLatestBlock:        prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "t_sr_endpoint_latest_block"}, endpointLabels),
-		endpointURLLatestBlock:     prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "t_sr_endpoint_url_latest_block"}, []string{"spec", "apiInterface", "endpoint_id", "url", "internal_path"}),
-		endpointURLAnsweredUntil:   prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "t_sr_endpoint_url_answered_until_seconds"}, []string{"spec", "apiInterface", "endpoint_id", "url", "internal_path"}),
-		endpointURLRelaysServiced:  prometheus.NewCounterVec(prometheus.CounterOpts{Name: "t_sr_endpoint_url_relays_serviced_total"}, []string{"spec", "apiInterface", "endpoint_id", "url", "internal_path"}),
-		endpointFetchLatestSuccess: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "t_sr_endpoint_fetch_latest_success"}, endpointLabels),
-		endpointFetchLatestFails:   prometheus.NewCounterVec(prometheus.CounterOpts{Name: "t_sr_endpoint_fetch_latest_fails"}, endpointLabels),
-		endpointFetchBlockSuccess:  prometheus.NewCounterVec(prometheus.CounterOpts{Name: "t_sr_endpoint_fetch_block_success"}, endpointLabels),
-		endpointFetchBlockFails:    prometheus.NewCounterVec(prometheus.CounterOpts{Name: "t_sr_endpoint_fetch_block_fails"}, endpointLabels),
-		endpointOverallHealth:      prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "t_sr_endpoint_overall_health"}, endpointLabels),
-		urlToProviderNames:         make(map[string][]string),
-	}
-}
 
 // TestResolveProviderNames_FansOutAcrossSharedURL is the core fan-out guarantee:
 // registering two providers at the same URL must cause resolveProviderNames(URL)
 // to return both, so URL-keyed metric emissions reach every provider.
 func TestResolveProviderNames_FansOutAcrossSharedURL(t *testing.T) {
-	m := newSmartRouterForURLFanoutTest()
-	const sharedURL = "https://base.lava.build:443/"
+	m := newTestMetricsManager(t)
+	const sharedURL = "https://base.example.com:443/"
 
-	m.RegisterEndpoint("BASE", "jsonrpc", sharedURL, "lava1")
-	m.RegisterEndpoint("BASE", "jsonrpc", sharedURL, "lava2")
+	m.RegisterEndpoint("BASE", "jsonrpc", sharedURL, "endpoint1")
+	m.RegisterEndpoint("BASE", "jsonrpc", sharedURL, "endpoint2")
 
 	names := m.resolveProviderNames(sharedURL)
-	require.ElementsMatch(t, []string{"lava1", "lava2"}, names,
+	require.ElementsMatch(t, []string{"endpoint1", "endpoint2"}, names,
 		"both providers on a shared URL must resolve together")
 }
 
@@ -48,7 +27,7 @@ func TestResolveProviderNames_FansOutAcrossSharedURL(t *testing.T) {
 // pointing at a single upstream). RegisterEndpoint is called once per url, but the
 // set of names per URL should not grow duplicates for the same provider.
 func TestResolveProviderNames_DeduplicatesSameProvider(t *testing.T) {
-	m := newSmartRouterForURLFanoutTest()
+	m := newTestMetricsManager(t)
 	const sharedURL = "https://base.blockpi.network/v1/rpc/abc"
 
 	m.RegisterEndpoint("BASE", "jsonrpc", sharedURL, "blockpi1")
@@ -64,7 +43,7 @@ func TestResolveProviderNames_DeduplicatesSameProvider(t *testing.T) {
 // already knows the provider it's hitting). An unknown key must round-trip as a
 // single-element slice so existing callers keep working.
 func TestResolveProviderNames_FallsBackToInput(t *testing.T) {
-	m := newSmartRouterForURLFanoutTest()
+	m := newTestMetricsManager(t)
 
 	names := m.resolveProviderNames("provider-not-registered-as-url")
 	require.Equal(t, []string{"provider-not-registered-as-url"}, names)
@@ -79,26 +58,26 @@ func TestResolveProviderNames_FallsBackToInput(t *testing.T) {
 // the gauge for every provider sharing that URL. Before the fan-out fix, only the
 // last-registered provider got the metric — the rest stayed at zero.
 func TestSetEndpointLatestBlock_FansOutAcrossSharedURL(t *testing.T) {
-	m := newSmartRouterForURLFanoutTest()
-	const sharedURL = "https://base.lava.build:443/"
+	m := newTestMetricsManager(t)
+	const sharedURL = "https://base.example.com:443/"
 	const block int64 = 44615090
 
-	m.RegisterEndpoint("BASE", "jsonrpc", sharedURL, "lava1")
-	m.RegisterEndpoint("BASE", "jsonrpc", sharedURL, "lava2")
+	m.RegisterEndpoint("BASE", "jsonrpc", sharedURL, "endpoint1")
+	m.RegisterEndpoint("BASE", "jsonrpc", sharedURL, "endpoint2")
 
 	m.SetEndpointLatestBlock("BASE", "jsonrpc", sharedURL, block)
 
-	lava1 := testutil.ToFloat64(m.endpointLatestBlock.WithLabelValues("BASE", "jsonrpc", "lava1"))
-	lava2 := testutil.ToFloat64(m.endpointLatestBlock.WithLabelValues("BASE", "jsonrpc", "lava2"))
-	require.Equal(t, float64(block), lava1, "lava1 must receive the block update from the shared URL")
-	require.Equal(t, float64(block), lava2, "lava2 must receive the block update from the shared URL")
+	endpoint1 := testutil.ToFloat64(m.endpointLatestBlock.WithLabelValues("BASE", "jsonrpc", "endpoint1"))
+	endpoint2 := testutil.ToFloat64(m.endpointLatestBlock.WithLabelValues("BASE", "jsonrpc", "endpoint2"))
+	require.Equal(t, float64(block), endpoint1, "endpoint1 must receive the block update from the shared URL")
+	require.Equal(t, float64(block), endpoint2, "endpoint2 must receive the block update from the shared URL")
 }
 
 // TestRecordBlockFetch_FansOutAcrossSharedURL covers the other URL-keyed emitter
 // (chain tracker success/fail counters). Each call must increment counters for
 // every provider on the URL so the fetch success rate reflects reality per-provider.
 func TestRecordBlockFetch_FansOutAcrossSharedURL(t *testing.T) {
-	m := newSmartRouterForURLFanoutTest()
+	m := newTestMetricsManager(t)
 	const sharedURL = "https://base.blockpi.network/v1/rpc/abc"
 
 	m.RegisterEndpoint("BASE", "jsonrpc", sharedURL, "blockpi1")
@@ -111,13 +90,22 @@ func TestRecordBlockFetch_FansOutAcrossSharedURL(t *testing.T) {
 	bp2 := testutil.ToFloat64(m.endpointFetchLatestSuccess.WithLabelValues("BASE", "jsonrpc", "blockpi2"))
 	require.Equal(t, float64(1), bp1, "blockpi1 must be incremented")
 	require.Equal(t, float64(1), bp2, "blockpi2 must be incremented")
+
+	// isLatest=false: a block-by-number fetch, its outcome on the fetch_block pair.
+	m.RecordBlockFetch("BASE", "jsonrpc", sharedURL, false, true)
+	m.RecordBlockFetch("BASE", "jsonrpc", sharedURL, false, false)
+	for _, provider := range []string{"blockpi1", "blockpi2"} {
+		require.Equal(t, float64(1), testutil.ToFloat64(m.endpointFetchBlockSuccess.WithLabelValues("BASE", "jsonrpc", provider)), provider)
+		require.Equal(t, float64(1), testutil.ToFloat64(m.endpointFetchBlockFails.WithLabelValues("BASE", "jsonrpc", provider)), provider)
+	}
 }
 
-// TestRecordTrackerRequest_PartialManagerIsSafe: this fixture builds only the counters it
-// asserts on, which is exactly the shape that would panic if the helper trusted its counter
-// to be non-nil. The poll goroutine calls this on every upstream request, so it must not.
+// TestRecordTrackerRequest_PartialManagerIsSafe: a manager without the tracker-request counter
+// is exactly the shape that would panic if the helper trusted its counter to be non-nil. The
+// poll goroutine calls this on every upstream request, so it must not.
 func TestRecordTrackerRequest_PartialManagerIsSafe(t *testing.T) {
-	m := newSmartRouterForURLFanoutTest()
+	m := newTestMetricsManager(t)
+	m.endpointTrackerRequests = nil
 	m.RegisterEndpoint("BASE", "jsonrpc", "https://base.example/rpc", "vendor1")
 	require.NotPanics(t, func() {
 		m.RecordTrackerRequest("BASE", "jsonrpc", "https://base.example/rpc", TrackerRequestKindLatestBlock)

@@ -92,11 +92,14 @@ expect_result() {
 
 # expect_clean_error <label> <method> <params> — pass if we get a well-formed JSON-RPC
 # error (or result) rather than an empty body / router-level failure. Used for the
-# skipped-slot path where an error IS the correct, graceful outcome.
+# skipped-slot path where an error IS the correct, graceful outcome. A reply the router
+# wrote itself (NO_PROVIDERS, NO_PROVIDER_ANSWER, REQUEST_REFUSED, ...) names its router
+# error in error.data.router_error; a node's own error does not. Older builds wrote
+# "No pairings available" instead.
 expect_clean_error() {
     local label="$1" method="$2" params="$3" resp
     resp="$(rpc "$method" "$params")"
-    if echo "$resp" | grep -Eq '"(result|error)"' && ! echo "$resp" | grep -qi 'No pairings'; then
+    if echo "$resp" | grep -Eq '"(result|error)"' && ! echo "$resp" | grep -Eqi '"router_error"|No pairings'; then
         green "  PASS  $label (graceful response)"
         PASS=$((PASS + 1))
     else
@@ -316,13 +319,13 @@ else
 $ws_log"
     [ -n "${WS_DEBUG:-}" ] && echo "      [debug] ws_mark=$ws_mark ws_out=[${ws_out:0:60}] ws_log_lines=$(echo "$ws_log" | grep -c .)" >&2
     # Upstream-can't-serve-subscriptions signature (gateway accepts the ws but the
-    # backend refuses/aborts the sub): Lava 'code 889 SubscriptionInitiationError',
-    # ZAN 'close 1011', a plain 'failed to dial WebSocket'. Deliberately NARROW — it
+    # backend refuses/aborts the sub): ZAN
+    # 'close 1011', a plain 'failed to dial WebSocket'. Deliberately NARROW — it
     # must NOT swallow a router defect such as 'unknown parameters type'.
     # Two SKIP reasons (neither is a router defect): (a) no ws:// endpoint configured
     # at all — HTTP-only setup, the NoOp manager returns "no ws:// or wss:// endpoints
     # configured"; (b) the upstream accepts the ws but can't serve the sub.
-    ws_unsupported_re='SubscriptionInitiationError|[Cc]ode 889|close 1011|failed to dial WebSocket|Provider failed initiating subscription|no ws:// or wss:// endpoints configured|WebSocket subscriptions not available'
+    ws_unsupported_re='close 1011|failed to dial WebSocket|Provider failed initiating subscription|no ws:// or wss:// endpoints configured|WebSocket subscriptions not available'
     # Success: a subscription id (rs_…) over the wire or 'DirectWS: subscription started'
     # in the log. Notifications are a bonus. A consumer-path error means the router
     # tried but failed — SKIP if the cause is the upstream signature, else FAIL.

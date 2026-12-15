@@ -3,17 +3,14 @@ package rpcsmartrouter
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
-	"github.com/magma-Devs/smart-router/protocol/lavasession"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
-	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -29,54 +26,14 @@ const (
 	grpcDirectivesPassthroughHeader = "x-passthrough"
 )
 
-// parsingRelaySender stands in for the router behind a real gRPC listener: SendRelay
-// runs the router's own ParseRelay on exactly what the listener handed over, keeps the
-// protocol message, and answers with an empty body instead of relaying upstream.
-type parsingRelaySender struct {
-	rpcss *RPCSmartRouterServer
-
-	mu     sync.Mutex
-	parsed []chainlib.ProtocolMessage
-}
-
-func (s *parsingRelaySender) SendRelay(ctx context.Context, url, req, connectionType, dappID, consumerIp string, analytics *metrics.RelayMetrics, metadataValues []pairingtypes.Metadata) (*common.RelayResult, error) {
-	protocolMessage, err := s.rpcss.ParseRelay(ctx, url, req, connectionType, dappID, consumerIp, metadataValues)
-	if err != nil {
-		return nil, err
-	}
-	s.mu.Lock()
-	s.parsed = append(s.parsed, protocolMessage)
-	s.mu.Unlock()
-	return &common.RelayResult{Reply: &pairingtypes.RelayReply{Data: []byte{}}}, nil
-}
-
-func (s *parsingRelaySender) ParseRelay(ctx context.Context, url, req, connectionType, dappID, consumerIp string, metadataValues []pairingtypes.Metadata) (chainlib.ProtocolMessage, error) {
-	return s.rpcss.ParseRelay(ctx, url, req, connectionType, dappID, consumerIp, metadataValues)
-}
-
-func (s *parsingRelaySender) SendParsedRelay(ctx context.Context, analytics *metrics.RelayMetrics, protocolMessage chainlib.ProtocolMessage) (*common.RelayResult, error) {
-	return nil, errors.New("not used")
-}
-
-func (s *parsingRelaySender) only(t *testing.T) chainlib.ProtocolMessage {
-	t.Helper()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	require.Len(t, s.parsed, 1, "the call must reach the router exactly once")
-	return s.parsed[0]
-}
-
 type healthyReporter struct{}
 
 func (healthyReporter) IsHealthy() bool { return true }
 
 // dialGrpcDirectivesListener starts a real gRPC listener in front of a router that
 // parses with a one-method gRPC spec, and returns a client connection to it.
-func dialGrpcDirectivesListener(t *testing.T) (*grpc.ClientConn, *parsingRelaySender) {
+func dialGrpcDirectivesListener(t *testing.T) (*grpc.ClientConn, *routerRelaySender) {
 	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-
 	raw := `{
       "index": "SUIT", "name": "Sui Testnet", "enabled": true, "average_block_time": 222,
       "api_collections": [{
@@ -95,15 +52,24 @@ func dialGrpcDirectivesListener(t *testing.T) (*grpc.ClientConn, *parsingRelaySe
 	// fail; the ordinary header shows the forwarding path is live.
 	collection := spec.ApiCollections[0]
 	collection.Headers = append(collection.Headers, &spectypes.Header{Name: grpcDirectivesPassthroughHeader, Kind: spectypes.Header_pass_send})
-	for name := range common.SPECIAL_LAVA_DIRECTIVE_HEADERS {
+	for name := range common.SPECIAL_DIRECTIVE_HEADERS {
 		collection.Headers = append(collection.Headers, &spectypes.Header{Name: name, Kind: spectypes.Header_pass_send})
 	}
 	parser, err := chainlib.NewGrpcChainParser()
 	require.NoError(t, err)
 	parser.SetSpec(spec)
 
-	endpoint := &lavasession.RPCEndpoint{NetworkAddress: "127.0.0.1:0", ChainID: "SUIT", ApiInterface: spectypes.APIInterfaceGrpc}
-	sender := &parsingRelaySender{rpcss: &RPCSmartRouterServer{chainParser: parser, listenEndpoint: endpoint}}
+	endpoint := &routersession.RPCEndpoint{NetworkAddress: "127.0.0.1:0", ChainID: "SUIT", ApiInterface: spectypes.APIInterfaceGrpc}
+	sender := &routerRelaySender{rpcss: &RPCSmartRouterServer{chainParser: parser, listenEndpoint: endpoint}, keep: true}
+	return dialGRPCListener(t, endpoint, sender, parser), sender
+}
+
+// dialGRPCListener starts the router's real gRPC listener on endpoint, in front of sender, and
+// returns a client connection to it. Both are stopped when the test ends.
+func dialGRPCListener(t *testing.T, endpoint *routersession.RPCEndpoint, sender chainlib.RelaySender, parser chainlib.ChainParser) *grpc.ClientConn {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
 	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
 	require.NoError(t, err)
 
@@ -137,7 +103,7 @@ func dialGrpcDirectivesListener(t *testing.T) (*grpc.ClientConn, *parsingRelaySe
 	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
-	return conn, sender
+	return conn
 }
 
 func invokeWithMetadata(t *testing.T, conn *grpc.ClientConn, kv ...string) {
@@ -158,11 +124,11 @@ func forwardedHeaders(protocolMessage chainlib.ProtocolMessage) map[string]strin
 	return forwarded
 }
 
-// A gRPC client pins a unary call the same way an HTTP client does: lava-select-provider
+// A gRPC client pins a unary call the same way an HTTP client does: router-select-provider
 // travels as call metadata, the gRPC listener hands its metadata to the same
 // directive parser as an HTTP header, the pin is kept out of the metadata the node
 // receives, and it reaches resolvePinDirectives. What the session manager does with a
-// pin is covered in lavasession; this guards the listener-to-directive seam no other
+// pin is covered in routersession; this guards the listener-to-directive seam no other
 // test crosses for gRPC.
 //
 // Unary calls only. A server-streaming subscription parses the pin into the same
@@ -206,7 +172,7 @@ func TestGrpcMetadataCarriesEveryDirective(t *testing.T) {
 		// An extension the spec doesn't declare; the directive is still read.
 		common.EXTENSION_OVERRIDE_HEADER_NAME: "archive",
 	}
-	for name := range common.SPECIAL_LAVA_DIRECTIVE_HEADERS {
+	for name := range common.SPECIAL_DIRECTIVE_HEADERS {
 		t.Run(name, func(t *testing.T) {
 			conn, sender := dialGrpcDirectivesListener(t)
 			value, ok := values[name]

@@ -13,8 +13,8 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcclient"
 	"github.com/magma-Devs/smart-router/protocol/common"
-	"github.com/magma-Devs/smart-router/protocol/lavasession"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
 	"github.com/magma-Devs/smart-router/utils/rand"
@@ -32,7 +32,7 @@ func serveRelayEndSubscriptions(t *testing.T, server *RPCSmartRouterServer, mana
 	t.Cleanup(cancel)
 	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
 	require.NoError(t, err)
-	endpoint := &lavasession.RPCEndpoint{NetworkAddress: "127.0.0.1:0", ChainID: server.listenEndpoint.ChainID, ApiInterface: spectypes.APIInterfaceJsonRPC, HealthCheckPath: common.DEFAULT_HEALTH_PATH}
+	endpoint := &routersession.RPCEndpoint{NetworkAddress: "127.0.0.1:0", ChainID: server.listenEndpoint.ChainID, ApiInterface: spectypes.APIInterfaceJsonRPC, HealthCheckPath: common.DEFAULT_HEALTH_PATH}
 	listener := chainlib.NewJrpcChainListener(ctx, endpoint, server, nil, logs, nil, manager)
 	go listener.Serve(ctx, common.ConsumerCmdFlags{})
 	t.Cleanup(func() {
@@ -71,11 +71,22 @@ func relayEndSubscriptionID(t *testing.T, ack string) string {
 	return reply.Result
 }
 
-// requireSubscriptionGoldens compares a socket's events, in order, with their golden files.
-func requireSubscriptionGoldens(t *testing.T, read func() []string, seen int, names ...string) {
+// requestBytesPlaceholder checks that event's request_bytes is want, the length of the frame
+// the test sent, and replaces it with "<bytes>" for a golden whose frame length varies.
+func requestBytesPlaceholder(t *testing.T, event string, want int) string {
 	t.Helper()
-	require.Eventually(t, func() bool { return len(newRelayEndsSince(read, seen)) >= len(names) }, time.Second, time.Millisecond)
-	events := newRelayEndsSince(read, seen)
+	var fields map[string]any
+	require.NoError(t, json.Unmarshal([]byte(event), &fields), event)
+	require.EqualValues(t, want, fields["request_bytes"], "request_bytes is the frame the client sent")
+	fields["request_bytes"] = "<bytes>"
+	out, err := json.Marshal(fields)
+	require.NoError(t, err)
+	return string(out)
+}
+
+// requireSubscriptionGoldens compares a socket's events, in order, with their golden files.
+func requireSubscriptionGoldens(t *testing.T, events []string, names ...string) {
+	t.Helper()
 	require.Len(t, events, len(names), "one relay_end per subscription request")
 	for i, name := range names {
 		t.Logf("relay_end: %s", events[i])
@@ -118,7 +129,15 @@ func TestRelayEnd_WebSocketSubscriptions(t *testing.T) {
 	relayEndExchange(t, second, unsubscribe(secondID))
 	relayEndExchange(t, first, unsubscribe(firstID))
 
-	requireSubscriptionGoldens(t, read, seen,
+	require.Eventually(t, func() bool { return len(newRelayEndsSince(read, seen)) >= 4 }, time.Second, time.Millisecond)
+	events := newRelayEndsSince(read, seen)
+	require.Len(t, events, 4, "one relay_end per subscription request")
+	// An unsubscribe frame carries the router's rs_ id, whose counter moves by a random step
+	// (MAG-5438), so the frame's length varies from run to run: each unsubscribe's
+	// request_bytes is checked against the frame sent, and the goldens hold a placeholder.
+	events[2] = requestBytesPlaceholder(t, events[2], len(unsubscribe(secondID)))
+	events[3] = requestBytesPlaceholder(t, events[3], len(unsubscribe(firstID)))
+	requireSubscriptionGoldens(t, events,
 		"ws_subscribe", "ws_subscribe_joined", "ws_unsubscribe_answered_by_router", "ws_unsubscribe_last_client")
 	require.Equal(t, []string{"eth_subscribe", "eth_unsubscribe"}, node.ObservedMethods(),
 		"the join and the router's own answer sent the node nothing")
@@ -161,7 +180,8 @@ func TestRelayEnd_SubmitAndWatchIsAWrite(t *testing.T) {
 
 	seen := len(read())
 	relayEndSubscriptionID(t, relayEndExchange(t, client, `{"jsonrpc":"2.0","id":1,"method":"author_submitAndWatchExtrinsic","params":["0x2d0284d43593c715fdd31c61141abd04a99fd6822c8558854ccde39a5684e7a56da27d"]}`))
-	requireSubscriptionGoldens(t, read, seen, "ws_submit_and_watch")
+	require.Eventually(t, func() bool { return len(newRelayEndsSince(read, seen)) > 0 }, time.Second, time.Millisecond)
+	requireSubscriptionGoldens(t, newRelayEndsSince(read, seen), "ws_submit_and_watch")
 }
 
 // A chain with no WebSocket upstream refuses every subscribe, and each refusal is a relay too.
@@ -173,7 +193,8 @@ func TestRelayEnd_SubscriptionWithoutEndpoints(t *testing.T) {
 
 	seen := len(read())
 	relayEndExchange(t, client, `{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newHeads"]}`)
-	requireSubscriptionGoldens(t, read, seen, "ws_subscribe_no_endpoints")
+	require.Eventually(t, func() bool { return len(newRelayEndsSince(read, seen)) > 0 }, time.Second, time.Millisecond)
+	requireSubscriptionGoldens(t, newRelayEndsSince(read, seen), "ws_subscribe_no_endpoints")
 }
 
 // What a subscription manager records decides the outcome: nothing sent is a refusal before
@@ -199,7 +220,7 @@ func TestRelayEnd_SubscriptionOutcomes(t *testing.T) {
 	})
 	t.Run("an unsubscribe of an unknown subscription", func(t *testing.T) {
 		end := build(subscribe, nothing, common.SubscriptionNotFoundError)
-		require.Equal(t, common.LavaErrorSubscriptionNotFound.Name, end.errorCode)
+		require.Equal(t, common.RouterErrorSubscriptionNotFound.Name, end.errorCode)
 	})
 	t.Run("the node refused the subscribe", func(t *testing.T) {
 		refusal := fmt.Errorf("upstream rejected subscribe: %w", &rpcclient.JsonError{Code: -32601, Message: "the method eth_subscribe does not exist/is not available"})
@@ -212,6 +233,24 @@ func TestRelayEnd_SubscriptionOutcomes(t *testing.T) {
 		require.Equal(t, -32601, end.attempts[0].nodeCode, "the node's JSON-RPC error code")
 		require.Equal(t, end.attempts[0].errorCode, end.errorCode)
 	})
+	// A CometBFT -32603 names its reason in data, and the attempt is read as the manager read it
+	// to book the refusal: the connection's subscription cap, not the node's internal error.
+	t.Run("a CometBFT refusal is read by its data", func(t *testing.T) {
+		refusal := fmt.Errorf("upstream rejected subscribe: %w", &rpcclient.JsonError{Code: -32603, Message: "Internal error", Data: "max_subscriptions_per_client 5 reached"})
+		end := build(subscribe, func(u *chainlib.SubscriptionUpstream) { u.Sent("node-ws", start, 3*time.Millisecond, refusal) },
+			fmt.Errorf("failed to create upstream subscription: %w", refusal))
+		require.Len(t, end.attempts, 1)
+		require.Equal(t, common.RouterErrorNodeSubscriptionLimit.Name, end.attempts[0].errorCode)
+		require.Equal(t, "Internal error: max_subscriptions_per_client 5 reached", end.attempts[0].message)
+	})
+	// The node serving as many subscribing clients as it allows is its own code, not a rate limit.
+	t.Run("a CometBFT node at its subscriber limit", func(t *testing.T) {
+		refusal := fmt.Errorf("upstream rejected subscribe: %w", &rpcclient.JsonError{Code: -32603, Message: "Internal error", Data: "max_subscription_clients 100 reached"})
+		end := build(subscribe, func(u *chainlib.SubscriptionUpstream) { u.Sent("node-ws", start, 3*time.Millisecond, refusal) },
+			fmt.Errorf("failed to create upstream subscription: %w", refusal))
+		require.Len(t, end.attempts, 1)
+		require.Equal(t, common.RouterErrorNodeSubscriptionCapacity.Name, end.attempts[0].errorCode)
+	})
 	t.Run("the connection failed", func(t *testing.T) {
 		dial := errors.New("dial tcp 127.0.0.1:1: connect: connection refused")
 		end := build(subscribe, func(u *chainlib.SubscriptionUpstream) { u.Sent("node-ws", start, time.Millisecond, dial) },
@@ -219,19 +258,32 @@ func TestRelayEnd_SubscriptionOutcomes(t *testing.T) {
 		require.Equal(t, relayOutcomeNoAnswer, end.outcome)
 		require.Equal(t, attemptOutcomeTransportError, end.attempts[0].outcome)
 		require.Zero(t, end.attempts[0].nodeCode, "no node reply, so no node code")
-		require.Equal(t, common.LavaErrorConnectionRefused.Name, end.attempts[0].errorCode)
+		require.Equal(t, common.RouterErrorConnectionRefused.Name, end.attempts[0].errorCode)
 		require.True(t, end.attempts[0].retryable())
 	})
 	t.Run("the router failed after the node answered", func(t *testing.T) {
 		end := build(subscribe, func(u *chainlib.SubscriptionUpstream) { u.Sent("node-ws", start, time.Millisecond, nil) },
 			errors.New("failed to create subscription reply: unexpected result shape"))
 		require.Equal(t, relayOutcomeRouterError, end.outcome)
-		require.Equal(t, common.LavaErrorSubscriptionInitFailed.Name, end.errorCode)
+		require.Equal(t, common.RouterErrorSubscriptionInitFailed.Name, end.errorCode)
 	})
 	t.Run("joined an open subscription", func(t *testing.T) {
 		end := build(subscribe, func(u *chainlib.SubscriptionUpstream) { u.Joined("node-ws") }, nil)
 		require.Equal(t, relayOutcomeOK, end.outcome)
 		require.Equal(t, "node-ws", end.servedBy)
 		require.Empty(t, end.attempts, "nothing was sent")
+	})
+	t.Run("sent, failed, then joined an open subscription on another node (the last chance)", func(t *testing.T) {
+		dial := errors.New("dial tcp 127.0.0.1:1: connect: connection refused")
+		end := build(subscribe, func(u *chainlib.SubscriptionUpstream) {
+			u.Sent("node-in-rotation", start, time.Millisecond, dial)
+			u.Joined("node-out-of-rotation")
+		}, nil)
+		require.Equal(t, relayOutcomeOK, end.outcome)
+		require.Equal(t, "node-out-of-rotation", end.servedBy, "the node whose subscription it joined served it")
+		require.Len(t, end.attempts, 1, "the failed attempt is kept")
+		require.Equal(t, "node-in-rotation", end.attempts[0].upstream)
+		require.Equal(t, attemptOutcomeTransportError, end.attempts[0].outcome)
+		require.False(t, end.attempts[0].returnedToClient, "the client got the joined subscription's reply, not this attempt's")
 	})
 }
