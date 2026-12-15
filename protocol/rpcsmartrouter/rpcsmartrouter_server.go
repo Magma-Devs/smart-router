@@ -1769,6 +1769,14 @@ var (
 	errUnclearWriteNoAnswer = &unclearWriteError{reason: "a request to a node ended without an answer"}
 )
 
+// errUnclearWriteWatchStopped is the reason of a write subscription (a submit-and-watch) the router
+// ended on purpose because the url it was open on left rotation and stayed out
+// (EndSubscriptionsOutOfRotation, MAG-5868). The write was sent and nothing broke: the router stopped
+// watching it, so the status the node would have pushed will not reach the client. Only an ended
+// write subscription's final frame carries it (writeEndedReason); unclearWriteReason never returns
+// it.
+var errUnclearWriteWatchStopped = &unclearWriteError{reason: "the router stopped watching it after its node left rotation"}
+
 // conversionRefusal returns the error of an attempt whose JSON gRPC request the method's message
 // could not read, when no attempt got an answer; nil otherwise. That refusal is the caller's mistake
 // and ends the relay (MAG-5676), so it is the reply: the listener answers it INVALID_ARGUMENT. The

@@ -1657,9 +1657,11 @@ func (dgm *DirectGRPCSubscriptionManager) handleUpstreamDisconnect(
 // Cancellation lives here, not at the call sites, so the stale sweep can never observe a
 // cancelled-but-unreleased subscription. Same placement as
 // DirectWSSubscriptionManager.cleanupSubscription.
-func (dgm *DirectGRPCSubscriptionManager) cleanupSubscription(hashedParams string, activeSub *grpcActiveSubscription) {
+//
+// It reports whether this call cleaned the subscription up: false when another caller already had.
+func (dgm *DirectGRPCSubscriptionManager) cleanupSubscription(hashedParams string, activeSub *grpcActiveSubscription) bool {
 	if !activeSub.cleanedUp.CompareAndSwap(false, true) {
-		return
+		return false
 	}
 
 	activeSub.cancel()
@@ -1737,6 +1739,7 @@ func (dgm *DirectGRPCSubscriptionManager) cleanupSubscription(hashedParams strin
 	utils.FormatDebug("DirectGRPC: subscription cleaned up",
 		utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
 	)
+	return true
 }
 
 // registerSubscriptionLocked publishes a new subscription and returns the key

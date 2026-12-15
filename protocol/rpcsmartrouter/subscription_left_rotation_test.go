@@ -2,6 +2,7 @@ package rpcsmartrouter
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/endpointstate"
+	"github.com/magma-Devs/smart-router/protocol/holdoff"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/rand"
 	"github.com/stretchr/testify/assert"
@@ -42,6 +44,9 @@ func TestLeftRotationForAnother(t *testing.T) {
 		heldOffForSubscriptions []string
 		// refusing names the endpoints that would refuse a subscription now (a full pool).
 		refusing []string
+		// heldOffForReplacements names the endpoints held off for replacements after one failed
+		// there (replacementHoldoff).
+		heldOffForReplacements []string
 		// url is the endpoint the live subscription is on.
 		url  string
 		want bool
@@ -93,6 +98,14 @@ func TestLeftRotationForAnother(t *testing.T) {
 			url:      "primary-1",
 		},
 		{
+			// A replacement already failed there (MAG-5405's signal): a client sent there would most
+			// likely fail as it did and fall back to the url it just left.
+			name:                   "out of rotation while the only url in rotation is held off for replacements",
+			ranks:                  map[string]int{"primary-1": switchedOff, "primary-2": inRotation, "backup-1": switchedOff},
+			heldOffForReplacements: []string{"primary-2"},
+			url:                    "primary-1",
+		},
+		{
 			name:     "out of rotation while one url in rotation refuses and another takes it",
 			ranks:    map[string]int{"primary-1": switchedOff, "primary-2": inRotation, "backup-1": inRotation},
 			refusing: []string{"primary-2"},
@@ -123,6 +136,9 @@ func TestLeftRotationForAnother(t *testing.T) {
 				for _, name := range scenario.heldOff {
 					registry.RecordRateLimit(manager.url(name), manager.url(name), time.Minute)
 				}
+				for _, name := range scenario.heldOffForReplacements {
+					cascade.endpoints.replacementHoldoffs().RecordRateLimit(manager.url(name), manager.url(name), 0)
+				}
 				named := func(names []string) func(url string) bool {
 					return func(url string) bool {
 						return slices.ContainsFunc(names, func(name string) bool { return manager.url(name) == url })
@@ -142,9 +158,10 @@ func TestLeftRotationForAnother(t *testing.T) {
 }
 
 // TestURLsLeftRotation is the clock the probe cycle keeps per url: a url is ended once it has been
-// out of rotation, with another url to go to, for the grace since a cycle first saw it so. Back in
-// rotation, without a url to go to, or without a live subscription, it is forgotten, and the next
-// time it goes out the grace starts over.
+// out of rotation, with another url to go to, for its wait since a cycle first saw it so or last
+// ended it: the grace, doubled per end since it left rotation. Without a url to go to, or without a
+// live subscription, the clock pauses and keeps its count of ends; seen back in rotation, live
+// subscription or not, it is forgotten, and the next time it goes out the wait is the grace again.
 func TestURLsLeftRotation(t *testing.T) {
 	const grace = leftRotationTestGrace
 	for _, manager := range subscriptionManagerCases() {
@@ -182,22 +199,59 @@ func TestURLsLeftRotation(t *testing.T) {
 			require.Empty(t, endsAt(out.Add(grace-time.Second)))
 			require.Equal(t, []string{first}, endsAt(out.Add(grace)))
 
-			// No live subscription on it at one cycle: forgotten too.
+			// No live subscription on it at one cycle: the clock pauses, and runs again once a
+			// subscription is on it again, for twice the grace: it was ended once since it left.
 			live = map[string]struct{}{}
 			require.Empty(t, endsAt(out.Add(grace+time.Second)))
 			live = map[string]struct{}{first: {}}
-			require.Empty(t, endsAt(out.Add(2*grace)), "the grace starts over once a subscription is on it again")
+			again := out.Add(2 * grace)
+			require.Empty(t, endsAt(again), "the wait starts over once a subscription is on it again")
+			require.Empty(t, endsAt(again.Add(2*grace-time.Second)), "not within twice the grace")
+			require.Equal(t, []string{first}, endsAt(again.Add(2*grace)), "ended a second time")
 
-			// With no url left to go to the clock does not run, and starts once one is back.
+			// With no url left to go to the clock does not run, and starts once one is back, for
+			// four times the grace now.
 			rank(map[string]int{first: 2, second: 2})
-			noneLeft := out.Add(3 * grace)
+			noneLeft := again.Add(3 * grace)
 			require.Empty(t, endsAt(noneLeft))
 			require.Empty(t, endsAt(noneLeft.Add(10*grace)), "never, while no url is left to go to")
 			rank(map[string]int{first: 2})
 			back := noneLeft.Add(11 * grace)
-			require.Empty(t, endsAt(back), "a url to go to is back: the grace starts now")
-			require.Equal(t, []string{first}, endsAt(back.Add(grace)))
+			require.Empty(t, endsAt(back), "a url to go to is back: the wait starts now")
+			require.Empty(t, endsAt(back.Add(4*grace-time.Second)))
+			require.Equal(t, []string{first}, endsAt(back.Add(4*grace)))
+
+			// Seen back in rotation with no live subscription on it, it is forgotten all the same:
+			// out again, the wait is the grace.
+			live = map[string]struct{}{}
+			rank(map[string]int{})
+			require.Empty(t, endsAt(back.Add(5*grace)))
+			live = map[string]struct{}{first: {}}
+			rank(map[string]int{first: 2})
+			outAgain := back.Add(6 * grace)
+			require.Empty(t, endsAt(outAgain))
+			require.Equal(t, []string{first}, endsAt(outAgain.Add(grace)), "the grace, not eight times it")
 		})
+	}
+}
+
+// TestLeftRotationWait is the wait before a url's subscriptions are ended once more: the grace,
+// doubled per earlier end, up to the probe backoff's ceiling of 30 min (holdoff.MaxHoldoff). A grace
+// already past the ceiling is never shortened.
+func TestLeftRotationWait(t *testing.T) {
+	require.Equal(t, 30*time.Minute, holdoff.MaxHoldoff)
+	for _, tc := range []struct {
+		grace time.Duration
+		want  []time.Duration // by ends: 0, 1, 2, ...
+	}{
+		{grace: 72 * time.Second, want: []time.Duration{72 * time.Second, 144 * time.Second, 288 * time.Second, 576 * time.Second, 1152 * time.Second, 30 * time.Minute, 30 * time.Minute}},
+		{grace: 30 * time.Second, want: []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute, 16 * time.Minute, 30 * time.Minute}},
+		{grace: time.Hour, want: []time.Duration{time.Hour, time.Hour, time.Hour}},
+	} {
+		for ends, want := range tc.want {
+			require.Equal(t, want, leftRotationWait(tc.grace, ends), "grace %s, %d ends", tc.grace, ends)
+		}
+		require.Equal(t, max(tc.grace, holdoff.MaxHoldoff), leftRotationWait(tc.grace, 1000), "grace %s: capped, never overflowing", tc.grace)
 	}
 }
 
@@ -376,7 +430,8 @@ func TestWSLeftRotation_AWriteSubscriptionGetsItsFinalFrameAndIsNotSentAgain(t *
 	frame := requireFinalWriteFrame(t, sub)
 	require.Equal(t, sub.routerID, frame.Params.Subscription)
 	require.NotZero(t, frame.Params.Error.Code)
-	require.NotEmpty(t, frame.Params.Error.Message)
+	require.Equal(t, errUnclearWriteWatchStopped.Error(), frame.Params.Error.Message,
+		"the true reason (MAG-4380): nothing broke, the router stopped watching the write")
 	require.NoError(t, h.manager.SubscriptionEndError("dapp", "10.0.0.1", sub.uid),
 		"an ended write subscription must not close the client's socket")
 	require.Nil(t, sub.ctx.Err())
@@ -385,6 +440,90 @@ func TestWSLeftRotation_AWriteSubscriptionGetsItsFinalFrameAndIsNotSentAgain(t *
 
 	require.Equal(t, 1, writeSubscribeCalls(h.first), "the write is never sent again")
 	require.Equal(t, 0, writeSubscribeCalls(h.second), "nor moved to the node in rotation")
+}
+
+// TestWSLeftRotation_AConnectionWithAReadAndAWriteOnTheUrl: one connection holds a read and a write
+// subscription on the url that left rotation (polkadot.js keeps a feed and a submit-and-watch on one
+// socket). The write is ended first, its final frame queued with the true reason, and sent to no node
+// again; the read's end then marks the connection, so the ingress closes it with 1013, write and all.
+func TestWSLeftRotation_AConnectionWithAReadAndAWriteOnTheUrl(t *testing.T) {
+	const grace = leftRotationTestGrace
+	read := captureSubscriptionEnds(t)
+	h := newDisplacementHarness(t)
+	heads := h.subscribe("conn-1")
+	t.Cleanup(heads.disconnect)
+	write := h.subscribeWrite("conn-1")
+	t.Cleanup(write.disconnect)
+	require.Equal(t, h.first.URL(), h.urlOfSubscriptionFor(heads.clientKey))
+	require.Equal(t, 1, writeSubscribeCalls(h.first))
+
+	h.takeOutOfRotation(h.first)
+	t0 := time.Now()
+	require.Zero(t, h.manager.EndSubscriptionsOutOfRotation(t0, grace))
+	require.Equal(t, 2, h.manager.EndSubscriptionsOutOfRotation(t0.Add(grace), grace))
+
+	frame := requireFinalWriteFrame(t, write)
+	require.Equal(t, errUnclearWriteWatchStopped.Error(), frame.Params.Error.Message)
+	require.True(t, channelClosed(heads.replies, 5*time.Second))
+	require.ErrorIs(t, h.manager.SubscriptionEndError("dapp", "10.0.0.1", "conn-1"), chainlib.ErrSubscriptionUpstreamLeftRotation,
+		"the read's end marks the connection the write is on: the ingress closes it with 1013")
+	events := subscriptionEnds(t, read, 2)
+	require.Equal(t, writeSubscribeMethod, events[0]["method"], "the write is ended first, so its frame is queued before the close")
+	require.Equal(t, "eth_subscribe", events[1]["method"])
+	for _, event := range events {
+		require.Equal(t, "left_rotation", event["end_reason"])
+	}
+	require.Equal(t, 1, writeSubscribeCalls(h.first), "the write is never sent again")
+	require.Equal(t, 0, writeSubscribeCalls(h.second), "nor moved to the node in rotation")
+}
+
+// TestWSLeftRotation_AClientBackOnTheUrlWaitsTwiceAsLong: the url in rotation refuses every
+// connection, so a client ended off the url out of rotation subscribes again, and selection falls
+// back to that same url, its last chance. It is not ended again at the next probe cycle, 5 s later,
+// but once twice the grace has passed, then four times it. Once the url is seen back in rotation the
+// count is forgotten: out again, its clients wait the grace.
+func TestWSLeftRotation_AClientBackOnTheUrlWaitsTwiceAsLong(t *testing.T) {
+	const grace = leftRotationTestGrace
+	const cycle = 5 * time.Second
+	h := newDisplacementHarness(t)
+	sub := h.subscribe("ws-1")
+	t.Cleanup(sub.disconnect)
+	h.takeOutOfRotation(h.first)
+	h.second.setRefusing(true)
+
+	t0 := time.Now()
+	require.Zero(t, h.manager.EndSubscriptionsOutOfRotation(t0, grace))
+	require.Equal(t, 1, h.manager.EndSubscriptionsOutOfRotation(t0.Add(grace), grace))
+	require.True(t, channelClosed(sub.replies, 5*time.Second))
+
+	backOnTheURL := func(name string) subscription {
+		t.Helper()
+		again := h.subscribe(name)
+		t.Cleanup(again.disconnect)
+		require.Equal(t, h.first.URL(), h.urlOfSubscriptionFor(again.clientKey),
+			"the url in rotation refused it: back on its last chance, the url it left")
+		requirePush(t, again.replies, name)
+		return again
+	}
+	endedAt := t0.Add(grace)
+	for round, wait := range []time.Duration{2 * grace, 4 * grace} {
+		again := backOnTheURL(fmt.Sprintf("ws-again-%d", round))
+		require.Zero(t, h.manager.EndSubscriptionsOutOfRotation(endedAt.Add(cycle), grace), "round %d: not at the next probe cycle", round)
+		require.Zero(t, h.manager.EndSubscriptionsOutOfRotation(endedAt.Add(wait-time.Second), grace), "round %d: not within %s", round, wait)
+		require.Equal(t, 1, h.manager.EndSubscriptionsOutOfRotation(endedAt.Add(wait), grace), "round %d", round)
+		require.True(t, channelClosed(again.replies, 5*time.Second))
+		endedAt = endedAt.Add(wait)
+	}
+
+	again := backOnTheURL("ws-again-before-recovery")
+	h.setRanks(map[*mockSubscriptionServer]int{}) // the node comes back
+	require.Zero(t, h.manager.EndSubscriptionsOutOfRotation(endedAt.Add(cycle), grace))
+	h.takeOutOfRotation(h.first)
+	out := endedAt.Add(2 * cycle)
+	require.Zero(t, h.manager.EndSubscriptionsOutOfRotation(out, grace))
+	require.Equal(t, 1, h.manager.EndSubscriptionsOutOfRotation(out.Add(grace), grace), "out again: the grace, not eight times it")
+	require.True(t, channelClosed(again.replies, 5*time.Second))
+	require.Equal(t, 0, subscribeCalls(h.second), "the url in rotation never opened a subscription")
 }
 
 // --- gRPC --------------------------------------------------------------------
@@ -497,6 +636,40 @@ func TestGRPCLeftRotation_TheClientsStreamEndsWithUnavailable(t *testing.T) {
 	event := subscriptionEnds(t, read, 1)[0]
 	require.Equal(t, "left_rotation", event["end_reason"])
 	requireGRPCEvent(t, event, upstream.addr, "host-param-1")
+}
+
+// TestGRPCLeftRotation_AClientBackOnTheUrlWaitsTwiceAsLong is the gRPC half: the url in rotation
+// cannot be dialled, so a client whose stream was ended off the url out of rotation subscribes again
+// on that same url. It is not ended at the next probe cycle, but once twice the grace has passed.
+func TestGRPCLeftRotation_AClientBackOnTheUrlWaitsTwiceAsLong(t *testing.T) {
+	const grace = leftRotationTestGrace
+	read := captureSubscriptionEnds(t)
+	upstream := startFakeStreamingUpstream(t)
+	manager, nodeURL, idleURL := newGRPCManagerWithAnIdleSecondURL(t, upstream.addr)
+	t.Cleanup(manager.Stop)
+	var ranks atomic.Pointer[map[string]int]
+	ranks.Store(&map[string]int{idleURL: 2}) // the first subscribe goes to the node
+	manager.SetURLLendRank(func(url string) int { return (*ranks.Load())[url] })
+	h := &grpcSubscriptionEndHarness{manager: manager, conn: dialRestoreListener(t, manager), read: read}
+
+	stream, _ := h.subscribe(t, "host-param-1")
+	requireUpstreamStreamOpened(t, upstream)
+	h.attached(t, 1)
+
+	ranks.Store(&map[string]int{nodeURL: 2})
+	t0 := time.Now()
+	require.Zero(t, manager.EndSubscriptionsOutOfRotation(t0, grace))
+	require.Equal(t, 1, manager.EndSubscriptionsOutOfRotation(t0.Add(grace), grace))
+	require.Equal(t, codes.Unavailable, status.Code(streamEndsWith(t, stream)))
+
+	again, _ := h.subscribe(t, "host-param-1")
+	requireUpstreamStreamOpened(t, upstream) // the url in rotation could not be dialled: back on the node
+	h.attached(t, 1)
+	endedAt := t0.Add(grace)
+	require.Zero(t, manager.EndSubscriptionsOutOfRotation(endedAt.Add(5*time.Second), grace), "not at the next probe cycle")
+	require.Zero(t, manager.EndSubscriptionsOutOfRotation(endedAt.Add(2*grace-time.Second), grace))
+	require.Equal(t, 1, manager.EndSubscriptionsOutOfRotation(endedAt.Add(2*grace), grace))
+	require.Equal(t, codes.Unavailable, status.Code(streamEndsWith(t, again)))
 }
 
 // TestGRPCLeftRotation_AStallThatClearsWithinTheGraceEndsNobody is the gRPC half: the node

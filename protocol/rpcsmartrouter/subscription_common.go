@@ -251,13 +251,14 @@ type subscriptionEndpoints struct {
 	replacementHoldoff     *holdoff.Registry
 	replacementHoldoffOnce sync.Once
 
-	// leftRotationSince is, per url a live subscription with clients is open on, when the probe
-	// cycle first saw that url out of rotation with another url left to place the subscription on
-	// (urlsLeftRotation, MAG-5868). A url back in rotation, with no such url left, or with no live
-	// subscription any more is forgotten, so the grace starts again the next time it goes out.
-	// Guarded by leftRotationLock, a leaf lock: nothing else is taken while it is held.
-	leftRotationLock  sync.Mutex
-	leftRotationSince map[string]time.Time
+	// leftRotation is, per url out of rotation that live subscriptions with clients were on, the
+	// clock urlsLeftRotation keeps for ending them (MAG-5868): when the current wait began and how
+	// many times the url's subscriptions were ended since it left rotation, each end doubling the
+	// next wait. A url seen back in rotation is forgotten, so the next time it goes out the wait is
+	// the grace again. Guarded by leftRotationLock, a leaf lock: nothing else is taken while it is
+	// held.
+	leftRotationLock sync.Mutex
+	leftRotation     map[string]leftRotationClock
 
 	// The tiers are mutable: SetEndpoints swaps them (copy-on-write) whenever the live
 	// pairing changes, so a provider that was down at boot joins the tier once it recovers.

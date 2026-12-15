@@ -3240,19 +3240,24 @@ func (dwsm *DirectWSSubscriptionManager) handleUpstreamDisconnect(
 // extrinsic — and handleUpstreamDisconnect's ordinary restore replays them to the node verbatim,
 // resending something that may already have executed. Called in place of the restore, for every
 // cause handleUpstreamDisconnect handles (a dropped socket, ErrClientReconnected,
-// ErrSubscriptionQueueOverflow): a write subscription is never re-subscribed, whatever ended it.
+// ErrSubscriptionQueueOverflow), and by EndSubscriptionsOutOfRotation for a write whose url left
+// rotation and stayed out (MAG-5868): a write subscription is never re-subscribed, whatever ended
+// it.
 //
 // Every attached client is sent one final frame naming the subscription's outcome as unknown, on
 // its own router id, before the subscription is torn down the same way an explicit unsubscribe or
 // the periodic sweep would — the node told to drop it when it still can be, the manager and pool
-// left holding nothing for it. The client's socket is untouched: only this subscription ends, and
-// only with a frame, never a close.
+// left holding nothing for it. This never closes the client's socket: only this subscription ends,
+// and only with a frame. Another subscription of the same connection ended with a reason the
+// ingress closes on (EndSubscriptionsOutOfRotation ends a read on the same url with it) still closes
+// the connection.
 //
 // endReason is what each client's subscription_end reports: write_ended for an upstream that
 // dropped, left_rotation for a write whose url left rotation and stayed out
 // (EndSubscriptionsOutOfRotation, MAG-5868), which ends it the same way, since it too is never sent
-// again.
-func (dwsm *DirectWSSubscriptionManager) endWriteSubscription(hashedParams string, activeSub *directActiveSubscription, cause error, endReason string) {
+// again. The final frame's reason follows it (writeEndedReason). It reports whether it ended
+// activeSub: false when another path had torn it down already.
+func (dwsm *DirectWSSubscriptionManager) endWriteSubscription(hashedParams string, activeSub *directActiveSubscription, cause error, endReason string) bool {
 	type endingClient struct {
 		sender   *common.SafeChannelSender[*pairingtypes.RelayReply]
 		routerID string
@@ -3270,7 +3275,7 @@ func (dwsm *DirectWSSubscriptionManager) endWriteSubscription(hashedParams strin
 	if !stillOwner {
 		// Torn down already by another path (an explicit unsubscribe, the periodic sweep);
 		// nothing here is this subscription's to end.
-		return
+		return false
 	}
 
 	utils.FormatWarning("DirectWS: write subscription ended instead of restored", dwsm.subscriptionError(activeSub, cause),
@@ -3289,8 +3294,9 @@ func (dwsm *DirectWSSubscriptionManager) endWriteSubscription(hashedParams strin
 
 	// Sent before any client is released below: releaseClientLocked closes the same channel
 	// this writes to, and a send to it afterward would just report TrySendClosed.
+	reason := writeEndedReason(endReason)
 	for _, client := range clients {
-		frame, err := writeSubscriptionEndedFrame(frameMethod, client.routerID, numericIDs)
+		frame, err := writeSubscriptionEndedFrame(frameMethod, client.routerID, numericIDs, reason)
 		if err != nil {
 			utils.FormatError("DirectWS: failed to build the final frame for an ended write subscription", err,
 				utils.LogAttr("routerID", client.routerID),
@@ -3305,7 +3311,18 @@ func (dwsm *DirectWSSubscriptionManager) endWriteSubscription(hashedParams strin
 	// matter — teardownUpstreamSubscription no-ops on a dead connection), and takes the
 	// subscription out of the map so nothing can join it again under this key.
 	activeSub.endsFor(endReason)
-	dwsm.cleanupSubscription(hashedParams, activeSub)
+	return dwsm.cleanupSubscription(hashedParams, activeSub)
+}
+
+// writeEndedReason is the reason the final frame of a write subscription ended for endReason gives
+// (MAG-4380: the true one). A write whose url left rotation was ended by the router on purpose, with
+// nothing broken: the router stopped watching it (errUnclearWriteWatchStopped). Every other end is
+// an upstream that dropped after the write was sent (errUnclearWriteAnswerLost).
+func writeEndedReason(endReason string) *unclearWriteError {
+	if endReason == subscriptionEndLeftRotation {
+		return errUnclearWriteWatchStopped
+	}
+	return errUnclearWriteAnswerLost
 }
 
 // writeSubscriptionEndedFrame builds the final frame endWriteSubscription sends a client whose
@@ -3323,10 +3340,12 @@ func (dwsm *DirectWSSubscriptionManager) endWriteSubscription(hashedParams strin
 // acceptance criteria pending a docs/compatibility decision — treat this as the provisional
 // answer, not a settled contract.
 //
-// The error reuses errUnclearWriteAnswerLost's text: the connection that would have carried the
-// write's final status broke after the write was already sent, which is exactly that case, not
-// a timeout (errUnknownWriteOutcome) — nothing here waited for a deadline.
-func writeSubscriptionEndedFrame(method, routerID string, numericIDs bool) ([]byte, error) {
+// reason is the unclear-write error whose text the frame carries (writeEndedReason): for a dropped
+// upstream errUnclearWriteAnswerLost, since the connection that would have carried the write's
+// final status broke after the write was already sent, not a timeout (errUnknownWriteOutcome) —
+// nothing here waited for a deadline; for a write whose url left rotation
+// errUnclearWriteWatchStopped, since nothing broke and the router stopped watching it.
+func writeSubscriptionEndedFrame(method, routerID string, numericIDs bool, reason *unclearWriteError) ([]byte, error) {
 	response := map[string]any{
 		"jsonrpc": "2.0",
 		"method":  method,
@@ -3334,7 +3353,7 @@ func writeSubscriptionEndedFrame(method, routerID string, numericIDs bool) ([]by
 			"subscription": subscriptionIDValue(routerID, numericIDs),
 			"error": map[string]any{
 				"code":    -32000,
-				"message": errUnclearWriteAnswerLost.Error(),
+				"message": reason.Error(),
 			},
 		},
 	}
@@ -3731,8 +3750,8 @@ func (dwsm *DirectWSSubscriptionManager) unsubscribeParams(upstreamID string, nu
 // is keyed by params alone, so once owner has been torn down a new client can register a
 // fresh subscription under the same key; a late caller (a listener ending, a restore
 // failing) that cleaned up by key would then destroy that newer subscription.
-func (dwsm *DirectWSSubscriptionManager) cleanupSubscription(hashedParams string, owner *directActiveSubscription) {
-	dwsm.endSubscription(hashedParams, owner, nil)
+func (dwsm *DirectWSSubscriptionManager) cleanupSubscription(hashedParams string, owner *directActiveSubscription) bool {
+	return dwsm.endSubscription(hashedParams, owner, nil)
 }
 
 // giveUpSubscription is cleanupSubscription for a subscription the router gives up: it was lost
@@ -3759,20 +3778,22 @@ func (dwsm *DirectWSSubscriptionManager) markEndLocked(clientKey string, reason 
 	}
 }
 
-// endSubscription is cleanupSubscription with the reason its clients are told, nil for none.
-func (dwsm *DirectWSSubscriptionManager) endSubscription(hashedParams string, owner *directActiveSubscription, reason error) {
+// endSubscription is cleanupSubscription with the reason its clients are told, nil for none. It
+// reports whether it ended owner: false when owner was no longer the subscription under its key,
+// torn down already by another path.
+func (dwsm *DirectWSSubscriptionManager) endSubscription(hashedParams string, owner *directActiveSubscription, reason error) bool {
 	dwsm.lock.Lock()
 	defer dwsm.lock.Unlock()
 
 	activeSub, found := dwsm.activeSubscriptions[hashedParams]
 	if !found {
-		return
+		return false
 	}
 	if activeSub != owner {
 		utils.FormatTrace("DirectWS: subscription under this key is not the one being cleaned up, leaving it",
 			utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
 		)
-		return
+		return false
 	}
 
 	if reason != nil {
@@ -3794,6 +3815,7 @@ func (dwsm *DirectWSSubscriptionManager) endSubscription(hashedParams string, ow
 	utils.FormatTrace("DirectWS: subscription cleaned up",
 		utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
 	)
+	return true
 }
 
 var _ chainlib.WSSubscriptionEndReporter = (*DirectWSSubscriptionManager)(nil)
