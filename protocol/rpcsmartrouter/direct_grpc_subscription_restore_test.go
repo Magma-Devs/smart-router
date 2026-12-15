@@ -44,6 +44,8 @@ type restoreUpstream struct {
 	rejected     map[string]codes.Code    // answers every stream of that host with this code
 	details      map[string][]*anypb.Any  // status details sent with that host's rejection
 	pushback     map[string]string        // grpc-retry-pushback-ms trailer sent with that host's rejection
+	trailers     map[string]metadata.MD   // trailer metadata sent with that host's rejection
+	headers      map[string]metadata.MD   // header metadata sent ahead of that host's rejection
 	quietReopens bool                     // a reopened stream sends nothing
 	failReopens  bool                     // a reopened stream fails at once with Internal
 	flapReopens  bool                     // a reopened stream sends its message, then fails with Internal
@@ -63,6 +65,8 @@ func startRestoreUpstream(t *testing.T) *restoreUpstream {
 		rejected:  map[string]codes.Code{},
 		details:   map[string][]*anypb.Any{},
 		pushback:  map[string]string{},
+		trailers:  map[string]metadata.MD{},
+		headers:   map[string]metadata.MD{},
 		refuse:    make(chan struct{}),
 	}
 
@@ -87,6 +91,8 @@ func startRestoreUpstream(t *testing.T) *restoreUpstream {
 		code, rejected := upstream.rejected[host]
 		details := upstream.details[host]
 		pushback := upstream.pushback[host]
+		trailer := upstream.trailers[host]
+		header := upstream.headers[host]
 		quiet := upstream.quietReopens && opened > 1
 		failNow := upstream.failReopens && opened > 1
 		flap := upstream.flapReopens && opened > 1
@@ -94,8 +100,16 @@ func startRestoreUpstream(t *testing.T) *restoreUpstream {
 
 		switch {
 		case rejected:
+			if len(header) > 0 {
+				if err := stream.SendHeader(header); err != nil {
+					return err
+				}
+			}
 			if pushback != "" {
 				stream.SetTrailer(metadata.Pairs("grpc-retry-pushback-ms", pushback))
+			}
+			if len(trailer) > 0 {
+				stream.SetTrailer(trailer)
 			}
 			return status.FromProto(&spb.Status{Code: int32(code), Message: "the upstream rejected " + host, Details: details}).Err()
 		case upstream.refusing.Load():
@@ -149,6 +163,21 @@ func (u *restoreUpstream) reject(host string, code codes.Code, details ...*anypb
 	defer u.mu.Unlock()
 	u.rejected[host] = code
 	u.details[host] = details
+}
+
+// trailWith sends trailer with every rejection of host's streams (reject).
+func (u *restoreUpstream) trailWith(host string, trailer metadata.MD) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.trailers[host] = trailer
+}
+
+// headWith sends header as the stream's header, ahead of every rejection of host's streams (reject):
+// a server that sends its headers before it ends the stream with a status.
+func (u *restoreUpstream) headWith(host string, header metadata.MD) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.headers[host] = header
 }
 
 // rateLimit answers every stream of host with RESOURCE_EXHAUSTED and, unless pushback is 0, the
@@ -629,6 +658,13 @@ func (restoreHealthyReporter) IsHealthy() bool { return true }
 // connection to it.
 func dialRestoreListener(t *testing.T, manager *DirectGRPCSubscriptionManager) *grpc.ClientConn {
 	t.Helper()
+	return dialRestoreListenerWithHeaders(t, manager, nil)
+}
+
+// dialRestoreListenerWithHeaders is dialRestoreListener with the feed's api collection declaring
+// headers.
+func dialRestoreListenerWithHeaders(t *testing.T, manager *DirectGRPCSubscriptionManager, headers []*spectypes.Header) *grpc.ClientConn {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
@@ -651,6 +687,7 @@ func dialRestoreListener(t *testing.T, manager *DirectGRPCSubscriptionManager) *
 				FunctionTag: spectypes.FUNCTION_TAG_SUBSCRIBE,
 				ApiName:     restoreFeedMethod,
 			}},
+			Headers: headers,
 		}},
 	})
 

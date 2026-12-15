@@ -420,13 +420,6 @@ func (v *validator) matchers(row *spectypes.ErrorRow) {
 	if appliesToAny(row, spectypes.APIInterfaceGrpc) && matches(common.GRPCGatewayStatusText) {
 		v.add(id, "4.3/text", ReasonRuleViolation, "matches grpc-go's %q: a gateway's status, not the node's answer", common.GRPCGatewayStatusText)
 	}
-	if appliesToAny(row, spectypes.APIInterfaceRest, spectypes.APIInterfaceGraphQL) {
-		for _, phrase := range common.RouteRefusalPhrases() {
-			if matches(phrase) {
-				v.add(id, "4.3/text", ReasonRuleViolation, "matches the route-refusal phrase %q the router's REST rows read (until MAG-5840)", phrase)
-			}
-		}
-	}
 }
 
 // status checks a row's status against each interface it applies to (§2.2, §4.3).
@@ -518,7 +511,10 @@ func (v *validator) verdict(row *spectypes.ErrorRow) {
 // for it (§4.1): a chain's own verdict declares its class, and a C3 its reason, where it is
 // registered (common.RouterError.Class), and a row naming it gives exactly those; a verdict the
 // router relies on declares none, and an error row naming it gives none. An answer row's not-found
-// keeps the C3 and not_found answerRow requires, whatever verdict it names.
+// keeps the C3 and not_found answerRow requires, whatever verdict it names. A verdict whose class or
+// reason the router changed before lava-specs main's rows followed (common.RowClassesPendingInLavaSpecs)
+// also takes an error row giving what the entry says those rows give: the registered class acts for
+// it.
 func (v *validator) registeredClass(row *spectypes.ErrorRow, routerError *common.RouterError) {
 	id := row.ID
 	if routerError.Class != "" {
@@ -534,6 +530,10 @@ func (v *validator) registeredClass(row *spectypes.ErrorRow, routerError *common
 		if !row.Answer && (row.Class != "" || row.Reason != "") {
 			v.add(id, "4.1/class", ReasonRuleViolation, "%s declares no class where it is registered (the router relies on it, or its family's table has not moved): a row naming it gives none", row.Error)
 		}
+		return
+	}
+	if pending, ok := common.RowClassesPendingInLavaSpecs[routerError.Name]; ok && !row.Answer && row.Class == pending.Class && row.Reason == pending.Reason {
+		// A row written before the router changed the class: the registered class acts.
 		return
 	}
 	if row.Class != routerError.Class {
