@@ -586,6 +586,7 @@ func TestNodeURLForInternalPath(t *testing.T) {
 		{"TON v2 serves v3 beside it, its key kept", "https://toncenter.example/api/v2?api_key=KEY", "/v3", ton, "https://toncenter.example/api/v3?api_key=KEY"},
 		{"TON v3 serves v2 beside it", "https://toncenter.example/api/v3", "/v2", ton, "https://toncenter.example/api/v2"},
 		{"the url's own path is served as it stands", "https://toncenter.example/api/v2?api_key=KEY", "/v2", ton, "https://toncenter.example/api/v2?api_key=KEY"},
+		{"the url's user and password stay", "https://user:p%40ss@toncenter.example/api/v2?api_key=KEY", "/v3", ton, "https://user:p%40ss@toncenter.example/api/v3?api_key=KEY"},
 		{"Starknet v0_8 serves v0_9 beside it", "https://strk.example/rpc/v0_8", "/rpc/v0_9", starknet, "https://strk.example/rpc/v0_9"},
 		{"Starknet v0_8 serves pathfinder beside it", "https://strk.example/rpc/v0_8", "/rpc/pathfinder/v0.1", starknet, "https://strk.example/rpc/pathfinder/v0.1"},
 		{"a trailing slash after the path goes with it", "https://strk.example/rpc/v0_9/?apikey=KEY", "/rpc/v0_8", starknet, "https://strk.example/rpc/v0_8?apikey=KEY"},
