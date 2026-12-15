@@ -182,6 +182,7 @@ errors, successes, not by time.
 | `write_outcome` | string | On a write whose chain list reads each copy, Sui's gRPC `ExecuteTransaction` (MAG-5186) and Sui's GraphQL `executeTransaction` (MAG-4909): what the copy says of the transaction. `accepted` (the copy succeeded: the transaction ran), `rejected` (refused before it was submitted: by the node, or by a vendor in front of it) or `may_have_run` (a reply that cannot rule out that it ran, a throttle among them: Sui goes on sending a transaction its validators were too busy for). Read by Sui's rows: over gRPC from the node's status and message, over GraphQL from the reply's body and HTTP status, an upstream's error status with a body included (a gateway's 503 is `may_have_run`; its attempt's `outcome` stays `transport_error`). On any write, `not_sent` on an attempt the router never sent (attempt `outcome` `not_sent`): the transaction ran nowhere through it (MAG-5134). Absent on every other request, and on an attempt with no reply (`timeout`, `cancelled`, a `transport_error` with no body). |
 | `node_status` | number | On an attempt of a REST write that failed with a reply from its upstream (a node error, or an error status the attempt failed on): the reply's HTTP status (MAG-5256). Absent otherwise. |
 | `node_reason` | string | Beside `node_status`: the start of the reply's body, at most 200 bytes, the write's signed bytes and configured secrets withheld before the cut. It is the node's own reason, from which a chain's REST write rows are written; `message` is the router's reading of it, which can be one text for every such reply. Empty when the body was. |
+| `response_hash` | string | On a cross-validated request (`selection` `cross_validation`), on an `ok` attempt: the hash of its answer, SHA-256 in 64 lowercase hex digits, by the rule the round compares answers with. Attempts with one `response_hash` gave the same answer, so on a failed round they show which providers agreed and which differed, and on an agreed one which answered provider was outvoted. The answer is hashed with its JSON objects' keys sorted and its whitespace dropped, so two providers that write one answer in a different key order share a hash; a reply that is not one JSON value is hashed as it came. It is the `digest` the `cross-validation record` line gives the same provider, and the cross-validation outlier line's `consensusHashHex` and `outlierHashHex` are its first 16 digits (MAG-5347). Absent on every other request, on an attempt that is not `ok` (a node error is no answer the round compares), and on an answer with an empty body. |
 | `retryable` | boolean | The router's verdict on the attempt's error, the registry's `Retryable` flag that the narrative lines print as `retryable`: `true` when another upstream may succeed where this one failed. Present when `error_code` is set. |
 | `batch` | number | The batch the attempt went out in, counted from 0. A write's broadcast sends every upstream in one batch; each retry or hedge is the next batch, so a relay with more than one batch was retried. A batch that was taken and then not sent, such as one the consistency check emptied, leaves its number unused. Absent on an attempt that was not sent: a cache hit, or a `not_sent` attempt. |
 | `sent_ms` | number | Milliseconds from the relay's start, the origin of the event's `latency_ms`, to when the attempt was taken for sending. The attempt ended at `sent_ms` plus its `latency_ms`. Absent on an attempt that was not sent: a cache hit, or a `not_sent` attempt. |
@@ -208,7 +209,7 @@ otherwise. Its upstream may still act on the request: a stateful write keeps del
 A cross-validated request asks several providers and serves an answer only when enough of them
 agree. The object carries the rule as resolved for the request (the caller's headers within the
 method's policy) and the round as it stood when the relay ended. The providers themselves, with
-each one's outcome, are in `attempts`.
+each one's outcome and the hash of each answer (`response_hash`), are in `attempts`.
 
 | Field | Type | Value |
 | --- | --- | --- |
@@ -227,7 +228,8 @@ Absent when the relay ended before its selection was known: `selection` is `""`,
 cross-validation headers.
 
 The `cross-validation record` line, written once per cross-validated request for compliance, carries
-the same rule beside each provider's digest; `GUID` here is its `requestId`.
+the same rule beside each provider's digest, which is that provider's attempt's `response_hash`;
+`GUID` here is its `requestId`.
 
 ## error_code
 
@@ -288,6 +290,11 @@ endpoint would repeat ends the subscribe at the endpoint that gave it: a node's 
 registry rates non-retryable, other than a rate limit, or a gRPC request that is its own fault (JSON
 or a binary body the method's input message does not read, or a method that is not
 server-streaming).
+
+A gRPC stream the node ends before its first message moves to the next endpoint after the event is
+written (MAG-5849). The event its subscribe wrote stays as it is: `ok`, naming the node that ended
+the stream. The move writes no event, as a restore writes none; it is in the router's info log
+("refused subscription moved to the next endpoint", with both endpoints).
 
 The upstream is named by provider, as on every relay; the manager picks it by node URL, which may
 carry a credential. A node URL the manager holds no provider name for is named by its fingerprint,
