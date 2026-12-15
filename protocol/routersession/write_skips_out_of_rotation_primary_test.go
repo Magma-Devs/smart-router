@@ -29,6 +29,26 @@ func TestWrite_ACopyInRotationKeepsAnOutOfRotationPrimaryOutOfTheWrite(t *testin
 	require.False(t, out.Endpoints[0].IsEnabled(), "its endpoint was not lent, and stays out")
 }
 
+// A head-stalled url is out of rotation too (Endpoint.IsUsable), though it stays switched on: the
+// state reason keeps it out of normal selection, and the last chance lends it. So a write that has a
+// copy on a primary in rotation sends a head-stalled primary no copy either. Each write gets a new
+// manager, because the first write blocks the stalled primary and a later one would not pick it.
+func TestWrite_ACopyInRotationKeepsAHeadStalledPrimaryOutOfTheWrite(t *testing.T) {
+	for i := 0; i < 10; i++ { // selection walks the primaries in map order: both orders
+		inRotation := wbProviders(t, "primary", 1, false)
+		stalled := lcProvider(t, "stalled-0", "http://127.0.0.1:20204")
+		require.True(t, stalled.Endpoints[0].AddStateReason(EndpointDisableHeadStalled, probeBase, stalledBlock))
+		csm := lcCSM(t, append(inRotation, stalled), nil)
+
+		sessions, err := wbGet(csm, common.CONSISTENCY_SELECT_ALL_PROVIDERS)
+		require.NoError(t, err)
+		require.Equal(t, []string{"primary-0"}, wbNames(sessions), "write %d: no copy to the head-stalled primary", i+1)
+		for _, session := range sessions {
+			session.Session.Free(nil)
+		}
+	}
+}
+
 // A read still gets the last chance when nothing else serves it: the rule is the write's, which
 // already has a copy elsewhere.
 func TestWrite_AReadWithNothingElseIsStillLentTheOutOfRotationPrimary(t *testing.T) {
