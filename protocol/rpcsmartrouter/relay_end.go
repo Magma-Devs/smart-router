@@ -434,6 +434,24 @@ func (rpcss *RPCSmartRouterServer) ReportRejectedRelay(ctx context.Context, star
 	rpcss.smartRouterEndpointMetrics.SetRelayMetrics(analytics, err)
 }
 
+var _ chainlib.ClientRateLimitReporter = (*RPCSmartRouterServer)(nil)
+
+// ReportClientRateLimited counts a request the router refused because its client is over the
+// router's own rate limit (chainlib.ClientRateLimitReporter), a WebSocket frame over its connection's
+// limit: router:CLIENT_RATE_LIMITED, outside the success rate (Part I R-C's example for the code; R-D
+// counts it on its own line beside caller_error). The frame was never parsed, so its method label is
+// the unparsed one and a subscribe refused this way is counted too; like every request refused
+// before its method could be read, it is on no customer family and spends no customer budget. Only
+// the counter moves: the frame writes no relay_end and no usage event, as before.
+func (rpcss *RPCSmartRouterServer) ReportClientRateLimited(dappID string) {
+	if rpcss.listenEndpoint == nil {
+		return
+	}
+	analytics := metrics.NewRelayAnalytics(dappID, rpcss.listenEndpoint.ChainID, rpcss.listenEndpoint.ApiInterface)
+	outcomeOf(metrics.RequestOutcomeClientRateLimited).stamp(analytics)
+	rpcss.smartRouterEndpointMetrics.SetRelayMetrics(analytics, nil)
+}
+
 // disabledMethodOf is the method err, a parser's refusal, names when the request asked for a method
 // the chain spec lists but switches off (chainlib.DisabledMethodError), and "" for any other
 // refusal. A refused request keeps that method as its label on smartrouter_requests_outcome_total:

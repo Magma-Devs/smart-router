@@ -625,6 +625,12 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 		if (cwm.headerRateLimit > 0 && currentRequestsPerSecond > cwm.headerRateLimit) ||
 			(wsRateLimit > 0 && currentRequestsPerSecond > uint64(wsRateLimit)) {
 			endState.rateLimited.Add(1)
+			// The router's own per-client limit refused the client's request: counted
+			// router:CLIENT_RATE_LIMITED, outside the success rate (MAG-5250).
+			if reporter, ok := cwm.relaySender.(ClientRateLimitReporter); ok {
+				dappID, _ := websocketConn.Locals(CustomerIDHeader).(string)
+				reporter.ReportClientRateLimited(dappID)
+			}
 			rateLimitResponse, err := cwm.handleRateLimitReached(msg)
 			if err == nil && len(rateLimitResponse) > 0 {
 				sendWS(webSocketMsgWithType{messageType: messageType, msg: rateLimitResponse})

@@ -526,7 +526,8 @@ those are retired, kept or dual-written is a release step.
 | `provider_fault` | A provider fault (C5): a 5xx, a node that is syncing or broken. | failure |
 | `access_refused` | A provider refusing the router's key or plan (C6: 401, 402, 403). | failure |
 | `unknown` | An error no row recognises (Part I R-G): inside a 2xx reply, or a 1xx or 3xx. Under a 4xx it is `cannot_serve`. | failure |
-| `router:REQUEST_REFUSED`, `router:CLIENT_RATE_LIMITED` | The router refused the client's own request (a body that is not JSON, a batch over the limit, a `router-select-provider` name the router does not have, headers it cannot use, a WebSocket frame that does not parse, a gRPC call the listener's gate refuses (a method the spec switches off, a stream it does not serve), a batch sent over HTTP that holds a subscription method beside other requests). | outside |
+| `router:REQUEST_REFUSED` | The router refused the client's own request (a body that is not JSON, a batch over the limit, a `router-select-provider` name the router does not have, headers it cannot use, a WebSocket frame that does not parse, a gRPC call the listener's gate refuses (a method the spec switches off, a stream it does not serve), a batch sent over HTTP that holds a subscription method beside other requests). | outside |
+| `router:CLIENT_RATE_LIMITED` | The router's own per-client rate limit refused the client's request: a WebSocket frame over its connection's limit (`--rate-limit-websocket-requests-per-connection`, or the `x-router-websocket-rate-limit` header the connection opened with). The frame is answered with JSON-RPC's rate-limit error (code 429, `Too Many Requests`; the router's `CLIENT_RATE_LIMITED` reply code is reserved) and never parsed, so it is `method="unparsed"` whatever it holds, and on no customer family. | outside |
 | `router:NO_PROVIDERS`, `router:NO_PROVIDER_ANSWER`, `router:OUTCOME_UNKNOWN`, `router:ROUTER_FAULT`, `router:PROVIDER_UNAVAILABLE` | The router's own reply. | failure |
 
 One reply is counted by the nodes' verdict rather than by the router code the
@@ -573,7 +574,9 @@ GraphQL request (a WebSocket frame included) the parser refuses. On REST it is
 the spec's path, not the one the caller wrote, and a batch refused for such an
 element keeps that element's method. Only the spec's names are a bounded set.
 Cross-validated, subscribe and unsubscribe requests are not counted here, nor
-a gRPC subscription the gate refuses because the listener serves none. A
+a gRPC subscription the gate refuses because the listener serves none; a
+WebSocket frame the rate limit refuses is, whatever it holds, as the router
+never reads it (`router:CLIENT_RATE_LIMITED`). A
 subscribe or unsubscribe is one whose spec entry carries a `SUBSCRIBE`,
 `UNSUBSCRIBE` or `UNSUBSCRIBE_ALL` directive, on every interface and however it
 came: a JSON-RPC `eth_subscribe` or a Tendermint `subscribe` sent over HTTP is

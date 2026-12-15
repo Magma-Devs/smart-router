@@ -35,7 +35,9 @@ const (
 	RequestOutcomeUnknown       RequestOutcome = "unknown"
 	// The router's own replies, router:<code>. REQUEST_REFUSED and CLIENT_RATE_LIMITED refuse the
 	// client's own request: they are reported on their own line beside caller_error, outside the
-	// success rate. The others are failures.
+	// success rate. CLIENT_RATE_LIMITED is a WebSocket frame over its connection's rate limit, which
+	// the client reads as JSON-RPC's 429 error (the router's reply code is reserved). The others are
+	// failures.
 	RequestOutcomeRequestRefused      RequestOutcome = "router:REQUEST_REFUSED"
 	RequestOutcomeClientRateLimited   RequestOutcome = "router:CLIENT_RATE_LIMITED"
 	RequestOutcomeNoProviders         RequestOutcome = "router:NO_PROVIDERS"
