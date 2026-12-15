@@ -1,8 +1,12 @@
 package rpcsmartrouter
 
 import (
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -176,6 +180,75 @@ func TestNotFoundAnswerAppliesHeldStrikes_NotByABatchReplyNotOfTheBatchsShape(t 
 			relaycore.DisableBatchRequestRetry = !tc.batchRetries
 			t.Cleanup(func() { relaycore.DisableBatchRequestRetry = original })
 			runHeldFaultOrder(t, tc.chainID, tc.request, tc.order)
+		})
+	}
+}
+
+// A batch a node may answer under ids the router does not read from it is not paired with its reply
+// (common.JSONRPCBatchReplyMismatch, batchIDsReadOtherwise): the reply is read as main reads it, here
+// an answer, served as the node sent it, and the provider takes no strike. The node reads a batch as
+// go-ethereum does: with Go's encoding/json, which takes the last of two "id" members and matches "ID"
+// as "id", and it answers nothing to an element with an id and no method, which it reads as a response
+// (rpc/handler.go, handleResponses). One provider, three requests each.
+func TestJSONRPCBatch_ABatchANodeMayReadOtherwiseIsServedAsMainServesIt_MAG5248(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	originalTimeout := common.DefaultTimeout
+	common.DefaultTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { common.DefaultTimeout = originalTimeout })
+
+	const chainID = `{"jsonrpc":"2.0","id":3,"method":"eth_chainId","params":[]}`
+	for _, tc := range []struct{ name, request, reply string }{
+		{
+			"a read with two id members", `[{"jsonrpc":"2.0","id":1,"id":2,"method":"eth_blockNumber","params":[]},` + chainID + `]`,
+			`[{"jsonrpc":"2.0","id":2,"result":"0x1"},{"jsonrpc":"2.0","id":3,"result":"0x1"}]`,
+		},
+		{
+			"a read with an ID member beside id", `[{"jsonrpc":"2.0","id":1,"ID":2,"method":"eth_blockNumber","params":[]},` + chainID + `]`,
+			`[{"jsonrpc":"2.0","id":2,"result":"0x1"},{"jsonrpc":"2.0","id":3,"result":"0x1"}]`,
+		},
+		{
+			"a read with an element that has an id and no method", `[{"jsonrpc":"2.0","id":1,"result":"0x1"},` + chainID + `]`,
+			`[{"jsonrpc":"2.0","id":3,"result":"0x1"}]`,
+		},
+		{
+			"a write with two id members", `[{"jsonrpc":"2.0","id":1,"id":2,"method":"eth_sendRawTransaction","params":["0x00"]},` + chainID + `]`,
+			`[{"jsonrpc":"2.0","id":2,"result":"0x1"},{"jsonrpc":"2.0","id":3,"result":"0x1"}]`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			benchAfter(t, 50)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				var calls []struct {
+					ID     json.RawMessage `json:"id"`
+					Method string          `json:"method"`
+				}
+				if err := json.Unmarshal(body, &calls); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				replies := []string{}
+				for _, call := range calls {
+					if call.Method != "" {
+						replies = append(replies, `{"jsonrpc":"2.0","id":`+string(call.ID)+`,"result":"0x1"}`)
+					}
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte("[" + strings.Join(replies, ",") + "]"))
+			}))
+			t.Cleanup(upstream.Close)
+			iface := failedReplyInterfaces()[0]
+			iface.body = tc.request
+			send, endpoints := startFailedReplyRouterWithEndpoints(t, iface, upstream.URL)
+			for range 3 {
+				read := send()
+				require.Equal(t, http.StatusOK, read.status, "the node's status: %s", read.body)
+				require.JSONEq(t, tc.reply, read.body, "the node's reply as it came")
+			}
+			time.Sleep(100 * time.Millisecond)
+			require.Zero(t, endpoints[0].ConnectionRefusals, "no strike")
 		})
 	}
 }

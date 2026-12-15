@@ -101,6 +101,41 @@ func TestJSONRPCReplyMissing(t *testing.T) {
 }
 
 // Item 8: a batch reply whose element count or ids do not match the batch sent.
+// A batch a node may answer under ids the router does not read from it is not paired
+// (batchIDsReadOtherwise): Go's encoding/json, which go-ethereum and Erigon use, takes the last of two
+// "id" members and matches "ID" or "Id" as "id", and go-ethereum answers nothing to an element with an
+// id and no method, which it reads as a response. Each reply below is the node's to such a batch, and
+// is no reply to another batch. The same reply to the batch without that element's ambiguity is not
+// the batch's shape.
+func TestJSONRPCBatchReplyMismatch_ABatchANodeMayReadOtherwiseIsNotPaired(t *testing.T) {
+	const second = `{"jsonrpc":"2.0","id":3,"method":"eth_chainId","params":[]}`
+	for _, tc := range []struct {
+		name, element, plain, reply string
+	}{
+		{
+			"two id members", `{"jsonrpc":"2.0","id":1,"id":2,"method":"eth_blockNumber","params":[]}`, `{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}`,
+			`[{"jsonrpc":"2.0","id":2,"result":"0x1"},{"jsonrpc":"2.0","id":3,"result":"0x1"}]`,
+		},
+		{
+			"an ID member beside id", `{"jsonrpc":"2.0","id":1,"ID":2,"method":"eth_blockNumber","params":[]}`, `{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}`,
+			`[{"jsonrpc":"2.0","id":2,"result":"0x1"},{"jsonrpc":"2.0","id":3,"result":"0x1"}]`,
+		},
+		{
+			"an Id member alone", `{"jsonrpc":"2.0","Id":2,"method":"eth_blockNumber","params":[]}`, `{"jsonrpc":"2.0","method":"eth_blockNumber","params":[]}`,
+			`[{"jsonrpc":"2.0","id":2,"result":"0x1"},{"jsonrpc":"2.0","id":3,"result":"0x1"}]`,
+		},
+		{
+			"an element with an id and no method", `{"jsonrpc":"2.0","id":1,"result":"0x1"}`, `{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}`,
+			`[{"jsonrpc":"2.0","id":3,"result":"0x1"}]`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.False(t, JSONRPCBatchReplyMismatch([]byte("["+tc.element+","+second+"]"), []byte(tc.reply)), "the reply is not paired")
+			require.True(t, JSONRPCBatchReplyMismatch([]byte("["+tc.plain+","+second+"]"), []byte(tc.reply)), "setup: to the plain batch the reply is not the batch's shape")
+		})
+	}
+}
+
 func TestJSONRPCBatchReplyMismatch(t *testing.T) {
 	const request = `[{"jsonrpc":"2.0","id":1,"method":"a"},{"jsonrpc":"2.0","id":"b","method":"b"}]`
 	for _, tc := range []struct {
