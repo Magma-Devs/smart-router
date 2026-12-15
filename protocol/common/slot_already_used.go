@@ -49,11 +49,23 @@ var slotAlreadyUsedSignatures = []slotSignature{
 	{ChainFamilyStarknet, spectypes.APIInterfaceJsonRPC, CodeEquals(52)},                             // Starknet INVALID_TRANSACTION_NONCE: CHAIN_STARKNET_INVALID_NONCE
 }
 
-// IsSlotAlreadyUsed reports whether a reply from a chain of family on apiInterface, with the code and
-// text the reader found (a JSON-RPC error's code and message, a REST body, a gRPC status message),
-// carries a slot-already-used signature. apiInterface "" is unknown and leaves the interface rows in;
-// the family tells the chains apart on its own.
-func IsSlotAlreadyUsed(family ChainFamily, apiInterface string, code int, text string) bool {
+// SlotWrite is the write request a copy's reply answers, as far as the slot reading needs it: its
+// method's name and its first parameter when that is a string (an EVM submit's signed transaction).
+// The zero SlotWrite is a request the reader cannot read on its own, such as a batch, whose reply
+// answers several requests: only the table reads its reply.
+type SlotWrite struct {
+	Method     string
+	FirstParam string
+}
+
+// IsSlotAlreadyUsed reports whether a write copy's reply from a chain of family on apiInterface, to
+// write, with the code and text the reader found (a JSON-RPC error's code and message, a REST body, a
+// gRPC status message), says the write's slot is used: it carries a slot-already-used signature, or
+// it is a blob send's "insufficient funds" (blobSendSlotAlreadyUsed), which only the request tells
+// from the node's refusal. Every reader of a write copy's reply asks here, with the request that reply
+// answers, so none reads the reply alone and misses a rule that reads the request. apiInterface "" is
+// unknown and leaves the interface rows in; the family tells the chains apart on its own.
+func IsSlotAlreadyUsed(family ChainFamily, apiInterface string, write SlotWrite, code int, text string) bool {
 	lowered := strings.ToLower(text)
 	for _, signature := range slotAlreadyUsedSignatures {
 		if signature.family != ChainFamilyUnknown && signature.family != family {
@@ -66,5 +78,44 @@ func IsSlotAlreadyUsed(family ChainFamily, apiInterface string, code int, text s
 			return true
 		}
 	}
-	return false
+	if apiInterface != "" && apiInterface != spectypes.APIInterfaceJsonRPC {
+		return false
+	}
+	return blobSendSlotAlreadyUsed(write, code, text, lowered)
+}
+
+// A blob send's "insufficient funds" may have run too (MAG-5268 decision 3; PRD §7 Step 2 item 1).
+// geth's blob pool reads the sender's funds before it asks whether it already holds this very
+// transaction (core/txpool/blobpool/blobpool.go: ValidateTransactionWithState at L1728, the
+// already-known test at L1743-L1745). A copy of a blob transaction the pool already holds, through
+// another copy, is answered "insufficient funds" whenever the funds fall short of what the pool counts
+// against the sender, that held copy included: in core/txpool/validation.go L277's sentence (the
+// transaction's own cost) or in L286's with "tx bumped 0" (the pool counts the held copy at the same
+// cost, blobpool.go L359). The pool of every other type answers "already known" first
+// (core/txpool/legacypool/legacypool.go L666, before validateTx at L670). That is R-L's
+// slot-already-used reasoning. The words are the same on every type, so only the signed transaction's
+// type byte tells the two apart, which no spec row and no signature above can read: the rule sits
+// beside the table, not in it, and every other "insufficient funds" keeps its verdict, the node's
+// refusal (CHAIN_INSUFFICIENT_FUNDS). The rule reads every form, as decision 3 does, so a blob send
+// that node refused for its funds alone reads as may have run too, the safe side: L291's sentence,
+// which says the pool holds nothing at that nonce, and L286's with a bump other than 0, which says it
+// holds another transaction there.
+// Sources are geth v1.17.11, commit 8f1cb155.
+
+// blobSendInsufficientFunds reads geth's core.ErrInsufficientFunds ("insufficient funds for gas *
+// price + value", core/error.go L71) in each form ValidateTransactionWithState wraps it in
+// (core/txpool/validation.go L277, L286 and L291), wherever the words sit, as the text signatures do.
+// Its bare form (L128) is a value over 256 bits, which a blob transaction cannot carry.
+var blobSendInsufficientFunds = MessageContains("insufficient funds")
+
+// blobSendSlotAlreadyUsed reports whether a reply to write, an EVM raw-transaction submit
+// (EVMRawTxMethods) whose first parameter is a blob (type-3) transaction, with the code and text the
+// reader found (lowered, its lower case), is "insufficient funds": a reply this very transaction may
+// have caused, which IsSlotAlreadyUsed reads as it reads a slot-already-used signature. It is
+// unexported so that no reader asks it apart from the table, or the table apart from it.
+func blobSendSlotAlreadyUsed(write SlotWrite, code int, text, lowered string) bool {
+	if _, rawTx := EVMRawTxMethods[write.Method]; !rawTx || !isEVMBlobTx(write.FirstParam) {
+		return false
+	}
+	return matchMapping(blobSendInsufficientFunds, code, text, lowered)
 }
