@@ -80,22 +80,42 @@ var interfaceTablesNotYetInSpecs = map[ChainFamily]map[TransportType]string{
 // it covers that verdict and no other. A declaration that no longer matches a difference fails, so
 // the list can't go stale.
 var declaredDifferences = map[string]string{
-	"CARDANO rest: spec row blockfrost.not_found gives class C3/not_found where the Cardano family gives NODE_DATA_NOT_HELD (for example":        blockfrostNotFoundDifference,
-	"CARDANOT rest: spec row blockfrost.not_found gives class C3/not_found where the Cardano family gives NODE_DATA_NOT_HELD (for example":       blockfrostNotFoundDifference,
-	"CARDANO rest: spec row cardano.all_inputs_spent gives CHAIN_DOUBLE_SPEND where the Cardano family gives USER_INVALID_REQUEST (for example":  cardanoAllInputsSpentDifference,
-	"CARDANOT rest: spec row cardano.all_inputs_spent gives CHAIN_DOUBLE_SPEND where the Cardano family gives USER_INVALID_REQUEST (for example": cardanoAllInputsSpentDifference,
-	"TEZOS rest: spec row tezos.invalid_signature gives CHAIN_INVALID_SIGNATURE where the Tezos family gives NODE_INTERNAL_ERROR (for example":   tezosInvalidSignatureDifference,
-	"TEZOS rest: spec row tezos.invalid_signature gives CHAIN_INVALID_SIGNATURE where the Tezos family gives USER_INVALID_REQUEST (for example":  tezosInvalidSignatureDifference,
-	"TEZOS: row tezos.invalid_signature gives a write verdict (refused_it); the Tezos family's rows give none":                                   tezosInvalidSignatureWriteDifference,
-	"TEZOST rest: spec row tezos.invalid_signature gives CHAIN_INVALID_SIGNATURE where the Tezos family gives NODE_INTERNAL_ERROR (for example":  tezosInvalidSignatureDifference,
-	"TEZOST rest: spec row tezos.invalid_signature gives CHAIN_INVALID_SIGNATURE where the Tezos family gives USER_INVALID_REQUEST (for example": tezosInvalidSignatureDifference,
-	"TEZOST: row tezos.invalid_signature gives a write verdict (refused_it); the Tezos family's rows give none":                                  tezosInvalidSignatureWriteDifference,
-	"XLM rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives CHAIN_MEMPOOL_FULL (for example":          stellarBadSequenceDifference,
-	"XLM rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives CHAIN_TX_REJECTED (for example":           stellarBadSequenceDifference,
-	"XLM rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives USER_INVALID_REQUEST (for example":        stellarBadSequenceDifference,
-	"XLMT rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives CHAIN_MEMPOOL_FULL (for example":         stellarBadSequenceDifference,
-	"XLMT rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives CHAIN_TX_REJECTED (for example":          stellarBadSequenceDifference,
-	"XLMT rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives USER_INVALID_REQUEST (for example":       stellarBadSequenceDifference,
+	"CARDANO rest: spec row blockfrost.not_found gives class C3/not_found where the Cardano family gives NODE_DATA_NOT_HELD (for example":                            blockfrostNotFoundDifference,
+	"CARDANOT rest: spec row blockfrost.not_found gives class C3/not_found where the Cardano family gives NODE_DATA_NOT_HELD (for example":                           blockfrostNotFoundDifference,
+	"CARDANO rest: spec row cardano.all_inputs_spent gives CHAIN_DOUBLE_SPEND where the Cardano family gives USER_INVALID_REQUEST (for example":                      cardanoAllInputsSpentDifference,
+	"CARDANOT rest: spec row cardano.all_inputs_spent gives CHAIN_DOUBLE_SPEND where the Cardano family gives USER_INVALID_REQUEST (for example":                     cardanoAllInputsSpentDifference,
+	"TEZOS rest: spec row tezos.invalid_signature gives CHAIN_INVALID_SIGNATURE where the Tezos family gives NODE_INTERNAL_ERROR (for example":                       tezosInvalidSignatureDifference,
+	"TEZOS rest: spec row tezos.invalid_signature gives CHAIN_INVALID_SIGNATURE where the Tezos family gives USER_INVALID_REQUEST (for example":                      tezosInvalidSignatureDifference,
+	"TEZOS: row tezos.invalid_signature gives a write verdict (refused_it); the Tezos family's rows give none":                                                       tezosInvalidSignatureWriteDifference,
+	"TEZOST rest: spec row tezos.invalid_signature gives CHAIN_INVALID_SIGNATURE where the Tezos family gives NODE_INTERNAL_ERROR (for example":                      tezosInvalidSignatureDifference,
+	"TEZOST rest: spec row tezos.invalid_signature gives CHAIN_INVALID_SIGNATURE where the Tezos family gives USER_INVALID_REQUEST (for example":                     tezosInvalidSignatureDifference,
+	"TEZOST: row tezos.invalid_signature gives a write verdict (refused_it); the Tezos family's rows give none":                                                      tezosInvalidSignatureWriteDifference,
+	"XLM rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives CHAIN_MEMPOOL_FULL (for example":                              stellarBadSequenceDifference,
+	"XLM rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives CHAIN_TX_REJECTED (for example":                               stellarBadSequenceDifference,
+	"XLM rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives USER_INVALID_REQUEST (for example":                            stellarBadSequenceDifference,
+	"XLMT rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives CHAIN_MEMPOOL_FULL (for example":                             stellarBadSequenceDifference,
+	"XLMT rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives CHAIN_TX_REJECTED (for example":                              stellarBadSequenceDifference,
+	"XLMT rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives USER_INVALID_REQUEST (for example":                           stellarBadSequenceDifference,
+	"BTC rest: spec row bitcoin.rest_already_in_block_chain gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST (for example":   bitcoinRESTBroadcastDifference,
+	"BTC rest: spec row bitcoin.rest_already_in_utxo_set gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST (for example":      bitcoinRESTBroadcastDifference,
+	"BTC rest: spec row bitcoin.rest_inputs_missing_or_spent gives CHAIN_BITCOIN_VERIFY_ERROR where the Bitcoin family gives USER_INVALID_REQUEST (for example":      bitcoinRESTBroadcastDifference,
+	"BTC rest: spec row bitcoin.rest_tx_decode_failed gives CHAIN_BITCOIN_DESERIALIZATION_ERROR where the Bitcoin family gives USER_INVALID_REQUEST (for example":    bitcoinRESTBroadcastDifference,
+	"BTCT rest: spec row bitcoin.rest_already_in_block_chain gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST (for example":  bitcoinRESTBroadcastDifference,
+	"BTCT rest: spec row bitcoin.rest_already_in_utxo_set gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST (for example":     bitcoinRESTBroadcastDifference,
+	"BTCT rest: spec row bitcoin.rest_inputs_missing_or_spent gives CHAIN_BITCOIN_VERIFY_ERROR where the Bitcoin family gives USER_INVALID_REQUEST (for example":     bitcoinRESTBroadcastDifference,
+	"BTCT rest: spec row bitcoin.rest_tx_decode_failed gives CHAIN_BITCOIN_DESERIALIZATION_ERROR where the Bitcoin family gives USER_INVALID_REQUEST (for example":   bitcoinRESTBroadcastDifference,
+	"BTCT4 rest: spec row bitcoin.rest_already_in_block_chain gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST (for example": bitcoinRESTBroadcastDifference,
+	"BTCT4 rest: spec row bitcoin.rest_already_in_utxo_set gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST (for example":    bitcoinRESTBroadcastDifference,
+	"BTCT4 rest: spec row bitcoin.rest_inputs_missing_or_spent gives CHAIN_BITCOIN_VERIFY_ERROR where the Bitcoin family gives USER_INVALID_REQUEST (for example":    bitcoinRESTBroadcastDifference,
+	"BTCT4 rest: spec row bitcoin.rest_tx_decode_failed gives CHAIN_BITCOIN_DESERIALIZATION_ERROR where the Bitcoin family gives USER_INVALID_REQUEST (for example":  bitcoinRESTBroadcastDifference,
+	"BCH rest: spec row bitcoin.rest_already_in_block_chain gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST (for example":   bitcoinRESTBroadcastDifference,
+	"BCH rest: spec row bitcoin.rest_already_in_utxo_set gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST (for example":      bitcoinRESTBroadcastDifference,
+	"BCH rest: spec row bitcoin.rest_inputs_missing_or_spent gives CHAIN_BITCOIN_VERIFY_ERROR where the Bitcoin family gives USER_INVALID_REQUEST (for example":      bitcoinRESTBroadcastDifference,
+	"BCH rest: spec row bitcoin.rest_tx_decode_failed gives CHAIN_BITCOIN_DESERIALIZATION_ERROR where the Bitcoin family gives USER_INVALID_REQUEST (for example":    bitcoinRESTBroadcastDifference,
+	"BCHT rest: spec row bitcoin.rest_already_in_block_chain gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST (for example":  bitcoinRESTBroadcastDifference,
+	"BCHT rest: spec row bitcoin.rest_already_in_utxo_set gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST (for example":     bitcoinRESTBroadcastDifference,
+	"BCHT rest: spec row bitcoin.rest_inputs_missing_or_spent gives CHAIN_BITCOIN_VERIFY_ERROR where the Bitcoin family gives USER_INVALID_REQUEST (for example":     bitcoinRESTBroadcastDifference,
+	"BCHT rest: spec row bitcoin.rest_tx_decode_failed gives CHAIN_BITCOIN_DESERIALIZATION_ERROR where the Bitcoin family gives USER_INVALID_REQUEST (for example":   bitcoinRESTBroadcastDifference,
 }
 
 // blockfrostNotFoundDifference is lava-specs #246's: CARDANO, and CARDANOT through its import, read
@@ -141,6 +161,16 @@ const tezosInvalidSignatureWriteDifference = "lava-specs #286: product's refused
 // never carries them. POST /transactions is a write, so the router acts on the row only at stage all.
 const stellarBadSequenceDifference = "lava-specs #273: Horizon's tx_bad_seq in a 400 from POST /transactions is " +
 	"CHAIN_INVALID_SEQUENCE instead of the Stellar family's verdicts; the router acts on it from stage all on"
+
+// bitcoinRESTBroadcastDifference is lava-specs #252's: BTC, and BTCT, BTCT4, BCH and BCHT through their
+// imports, read bitcoind's words in a 400 from POST /tx/send (Blockdaemon's Universal API relays the
+// node's refusal there) as the verdict their JSON-RPC rows give, where the Bitcoin family reads the 400
+// as USER_INVALID_REQUEST. Both verdicts are C2. The rows are writes, so the router acts on them only
+// at stage all, and before then each hit counts as a write mismatch. The family check never reads the
+// stage: these declarations go stale only when the Bitcoin family table gives the same verdicts, or
+// the rows leave lava-specs.
+const bitcoinRESTBroadcastDifference = "lava-specs #252: bitcoind's refusal in a 400 from POST /tx/send gets its JSON-RPC rows' " +
+	"verdict (C2) instead of USER_INVALID_REQUEST (C2); the router acts on it from stage all on"
 
 // applyDeclaredDifferences drops the differences a declaration covers, and returns the declarations
 // that covered none.

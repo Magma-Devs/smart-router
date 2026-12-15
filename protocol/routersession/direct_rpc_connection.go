@@ -1714,7 +1714,7 @@ func (g *GRPCDirectRPCConnection) SendRequest(
 	return &DirectRPCResponse{
 		Data:       respBytes,
 		Metadata:   respHeaders, // gRPC metadata.MD is map[string][]string
-		Trailers:   withoutStatusDetails(respTrailers),
+		Trailers:   WithoutStatusDetails(respTrailers),
 		StatusCode: http.StatusOK,
 	}, nil
 }
@@ -2816,7 +2816,7 @@ func (g *GRPCDirectRPCConnection) invokeRaw(ctx context.Context, conn *grpc.Clie
 	return &DirectRPCResponse{
 		Data:       reply,
 		Metadata:   respHeaders,
-		Trailers:   withoutStatusDetails(respTrailers),
+		Trailers:   WithoutStatusDetails(respTrailers),
 		StatusCode: http.StatusOK,
 	}, nil
 }
@@ -2885,11 +2885,12 @@ var grpcNonGRPCReplyPrefixes = []string{
 // grpcLibraryEndedTheCall reports whether err is a status grpc-go wrote because the connection or
 // the stream ended, for a call whose node sent no status: UNAVAILABLE (a reset, a closed socket, a
 // failed keepalive, a draining connection), a stream the server reset without a status, or a
-// stream it closed without one (MAG-5130). A status that names ENHANCE_YOUR_CALM is left out: it
-// is the server asking the router to slow down, and the rate-limit rows read it, as before. That
-// is a stream reset with that code, and a call still in flight when the server sent a GOAWAY with
-// it and closed the connection ("received prior goaway: code: ENHANCE_YOUR_CALM"). The endpoint is
-// held off, not counted as unreachable.
+// stream it closed without one (MAG-5130). That includes the server asking the router to slow
+// down: a stream reset with ENHANCE_YOUR_CALM, or a call still in flight when the server sent a
+// GOAWAY with it and closed the connection ("received prior goaway: code: ENHANCE_YOUR_CALM").
+// Both come only on a stream the server took, so the request may have reached the node, and the
+// classifier reads them as a rate limit that may have: the endpoint is held off, not counted as
+// unreachable, and a write cut off this way may have run (MAG-5865).
 //
 // Statuses the client writes about a reply it did receive (too large, undecodable, a second
 // message for a one-reply call) are not on the list: the node answered.
@@ -2900,9 +2901,6 @@ func grpcLibraryEndedTheCall(err error) bool {
 		if strings.HasPrefix(msg, prefix) {
 			return false
 		}
-	}
-	if strings.Contains(msg, "ENHANCE_YOUR_CALM") {
-		return false
 	}
 	switch {
 	case strings.HasPrefix(msg, "stream terminated by RST_STREAM"):
@@ -3038,7 +3036,7 @@ func (g *GRPCDirectRPCConnection) handleGRPCError(ctx context.Context, err error
 	response := &DirectRPCResponse{
 		Data:       respBytes,
 		Metadata:   respHeaders, // Include any headers received before the error
-		Trailers:   withoutStatusDetails(respTrailers),
+		Trailers:   WithoutStatusDetails(respTrailers),
 		StatusCode: int(errorCode),
 	}
 	// A node's rate-limit wait may arrive in either block. A reply that is only a status has no

@@ -1087,8 +1087,21 @@ func base58Encode(data []byte) string {
 // errNotBase58 is base58Decode's error for a character outside the alphabet.
 var errNotBase58 = errors.New("not base58")
 
-// base58Decode reads text in base58, Bitcoin's alphabet.
+// base58MaxTextLength is the longest text base58Decode reads. Every text it is given is shorter: the
+// longest is a Solana transaction in base58, at most 1683 characters (1232 bytes), and agave refuses
+// a longer one (rpc/src/rpc.rs, MAX_BASE58_SIZE: base58 is deprecated and not extended to larger
+// transactions).
+const base58MaxTextLength = 2048
+
+// errBase58TooLong is base58Decode's error for a text longer than base58MaxTextLength.
+var errBase58TooLong = errors.New("base58 text too long")
+
+// base58Decode reads text in base58, Bitcoin's alphabet. A text longer than base58MaxTextLength is
+// refused.
 func base58Decode(text string) ([]byte, error) {
+	if len(text) > base58MaxTextLength {
+		return nil, errBase58TooLong
+	}
 	leadingZeros := len(text) - len(strings.TrimLeft(text, base58Alphabet[:1]))
 	value, radix, digit := new(big.Int), big.NewInt(58), new(big.Int)
 	for i := 0; i < len(text); i++ {

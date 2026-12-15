@@ -472,7 +472,7 @@ func TestSelectPastWalk_TheClientKeepsTheAttemptMainGivesIt(t *testing.T) {
 			missed := &missedWalk{}
 			missed.failed("ws://primary-1", lastErr)
 
-			next, walk, err := se.selectPastWalk(context.Background(), "client", missed)
+			next, walk, err := se.selectPastWalk(context.Background(), "client", "", missed)
 			if scenario.want == "" {
 				require.ErrorIs(t, err, lastErr, "the client gets the replacement's error")
 				require.Nil(t, next)
