@@ -584,9 +584,10 @@ func TestRESTWriteTxHash_UnreadableBodies(t *testing.T) {
 	field := func(num protowire.Number, value []byte) []byte { return restTxProtoBytes(nil, num, value) }
 	blobType := field(3, []byte(celestiaBlobTxTypeID))
 	shortNamespace := restTxProtoBytes(restTxProtoBytes(nil, 1, make([]byte, celestiaNamespaceIDSize+1)), 2, []byte("data"))
-	dataTwice := restTxProtoBytes(celestiaBlob, 2, []byte("data"))
+	// Each blob below is a copy: appended to celestiaBlob itself, one would overwrite another's bytes.
+	dataTwice := restTxProtoBytes(slices.Clone(celestiaBlob), 2, []byte("data"))
 	signerVarint := protowire.AppendVarint(protowire.AppendTag(append([]byte{}, celestiaBlob...), 5, protowire.VarintType), 1)
-	unknownBlobField := restTxProtoBytes(celestiaBlob, 6, []byte("x"))
+	unknownBlobField := restTxProtoBytes(slices.Clone(celestiaBlob), 6, []byte("x"))
 	// A BlobTx's or a Blob's own field also written in another wire type than its own: celestia-core
 	// reads no BlobTx in such bytes and hashes them whole, and their type ID BLOB keeps them from
 	// naming that hash either.
