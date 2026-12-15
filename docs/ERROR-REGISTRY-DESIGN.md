@@ -347,12 +347,18 @@ SDK), the Substrate chains with an EVM and VeChain serve it; TRX's spec disables
 `eth_sendRawTransaction`, so TRX does not. `init` builds the generic table twice, with these rows and
 without them, and `ClassifyErrorIn` picks one by the chain's scope (`genericErrorMappingsFor`). A caller
 that knows the chain classifies with `ChainScopeOf(chainID)`; one that knows only the family gets
-`FamilyScope`, which serves EVM JSON-RPC on `EVM` and `Quai` alone. `onlyOn` scopes a row to families.
+`FamilyScope`, which serves EVM JSON-RPC on `EVM` and `Quai` alone. A chain proxy's error handler
+(chainlib's `handleAndClassify`) knows its chain and reads by its spec too. `ShouldRetryError` knows no
+chain and reads none of these rows: the sender has already wrapped the error with the verdict it read in
+the chain's scope, and a verdict that is not retried decides before any text is read. `onlyOn` scopes a
+row to families.
 
 | row | read on | elsewhere |
 | --- | --- | --- |
 | "already known", "AlreadyKnown", "known transaction" → `CHAIN_TX_ALREADY_KNOWN` | chains that serve EVM JSON-RPC | the chain's own duplicate row (XRPL `tefALREADY`, Bitcoin -27, Starknet 59), else no verdict from these words (MAG-5489) |
 | geth's refusals of the transaction itself, under its -32000: its bytes ("typed transaction too short", an rlp error that names a transaction type, a value over 256 bits), its signature ("invalid sender: …"), a protocol limit or its blobs → `CHAIN_TX_REJECTED`, `CHAIN_INVALID_SIGNATURE`, `CHAIN_GAS_LIMIT_EXCEEDED`, `CHAIN_GAS_TOO_LOW`, `CHAIN_TX_UNDERPRICED` (MAG-5268) | chains that serve EVM JSON-RPC | no verdict from these words |
+| The transaction words of geth, Erigon and Nethermind: "nonce too low", "nonce is too low" → `CHAIN_NONCE_TOO_LOW`; "nonce too high", "nonce is too high" → `CHAIN_NONCE_TOO_HIGH`; "InsufficientFunds", "insufficient MaxFeePerGas", "insufficient sender balance" → `CHAIN_INSUFFICIENT_FUNDS`; "intrinsic gas too low", "IntrinsicGas", "gas limit below intrinsic gas" → `CHAIN_GAS_TOO_LOW`; "exceeds block gas limit" → `CHAIN_GAS_LIMIT_EXCEEDED`; "replacement transaction underpriced", "could not replace existing tx" → `CHAIN_TX_REPLACEMENT_UNDERPRICED`; "transaction underpriced", "underpriced", "fee too low" → `CHAIN_TX_UNDERPRICED`; "txpool is full" → `CHAIN_MEMPOOL_FULL`; "max fee per gas less than block base fee" → `CHAIN_MAX_FEE_BELOW_BASE` (MAG-5854) | chains that serve EVM JSON-RPC | the chain's own row for the same refusal (XRPL `tefPAST_SEQ` and `terPRE_SEQ`, Starknet 52 to 54, the Cosmos SDK's sequence and fee rows and broadcast codes, bitcoind -6, -25 and -26, Stellar `TRY_AGAIN_LATER`), else no verdict from these words: `UNKNOWN_ERROR` under a 2xx, and under any other status the status decides. The slot-already-used signatures still read "nonce too low" on every chain (§5.2 of the PRD) |
+| "insufficient funds" → `CHAIN_INSUFFICIENT_FUNDS` | every chain: not the EVM node software's words alone. The Cosmos SDK writes them (x/bank, in a failed `abci_query`'s log, such as a simulation's), bitcoind's wallet calls do (-4 from `fundrawtransaction`), and Solana's own sentences carry them | |
 | -32000 → `NODE_SERVER_ERROR` | chains that serve EVM JSON-RPC | `UNKNOWN_ERROR` under a 2xx, retried and not blamed; under any other status the status decides (MAG-5248 items 2 and 3) |
 
 ### Transport Types
@@ -481,8 +487,10 @@ var ChainErrorMappings = map[ChainFamily][]ChainErrorMapping{
 // Tier 1: Generic semantic (fallback), partitioned by transport type
 var GenericErrorMappings = map[TransportType][]GenericMapping{
     TransportJsonRPC: {
-        {MessageContains("nonce too low"),          CHAIN_NONCE_TOO_LOW},
-        {MessageContains("insufficient funds"),     CHAIN_INSUFFICIENT_FUNDS},
+        // The EVM node software's transaction words are all scoped like this one (§3, MAG-5854):
+        // "nonce too high", "underpriced", "txpool is full" and the rest, not listed here.
+        {onlyWhereEVMJSONRPC(MessageContains("nonce too low")), CHAIN_NONCE_TOO_LOW}, // scoped: see §3
+        {MessageContains("insufficient funds"),     CHAIN_INSUFFICIENT_FUNDS},  // every chain: see §3
         {MessageContains("execution reverted"),     CHAIN_EXECUTION_REVERTED},
         {onlyWhereEVMJSONRPC(MessageContains("already known")), CHAIN_TX_ALREADY_KNOWN}, // scoped: see §3
         {MessageContains("missing trie node"),      CHAIN_STATE_PRUNED},
@@ -729,7 +737,7 @@ _Blocked on protocol upgrade: sdkerrors carry ABCI codes used in the gRPC wire f
 
 5. **`RouterError` is a classification struct that also implements `error`.** It implements `Error()`, `Is()`, and `ABCICode()`. It is metadata *about* an error — used for logging, metrics, and retry decisions — but it can also participate in `errors.Is` chains. To attach classification to a real error (so both the original message and the classification travel together), use `RouterWrappedError` via `NewRouterError(classified, originalErr.Error())`. Callers use `errors.As(err, &RouterWrappedError{})` to extract the `*RouterError` from a wrapped error. _(Updated in Phase 7 — original design had RouterError as pure metadata; reversed to enable retry/health decisions via errors.Is.)_
 
-6. **Transport-scoped generic matching**: `ClassifyError` accepts a `TransportType` parameter. Generic (Tier 1) matchers are partitioned by transport (JSON-RPC, REST, gRPC) so that EVM/JSON-RPC chains never evaluate gRPC matchers and vice versa. Within a transport, a row in one node software's words reads only the chains that run it (§3, scoped generic rows): the EVM node software's duplicate rows and its -32000 read the chains that serve EVM JSON-RPC, by family or by spec (MAG-5489).
+6. **Transport-scoped generic matching**: `ClassifyError` accepts a `TransportType` parameter. Generic (Tier 1) matchers are partitioned by transport (JSON-RPC, REST, gRPC) so that EVM/JSON-RPC chains never evaluate gRPC matchers and vice versa. Within a transport, a row in one node software's words reads only the chains that run it (§3, scoped generic rows): the EVM node software's duplicate rows, its transaction words and its -32000 read the chains that serve EVM JSON-RPC, by family or by spec (MAG-5489, MAG-5854).
 
 7. **Unsupported methods use `SubCategoryUnsupportedMethod`.** Codes 2001, 2008, 2009, and 2010 have `SubCategory: SubCategoryUnsupportedMethod`. This replaces the current pattern-matching approach (`IsUnsupportedMethodError`, `IsUnsupportedMethodMessage`) with a subcategory check via `RouterError.SubCategory.IsUnsupportedMethod()`. The special behavior (zero CU, cached response, no provider scoring) is derived from the subcategory. The retry short-circuit itself runs off the registry's `Retryable` flag — see Decision 10. _(Note: 2002 `NODE_METHOD_NOT_SUPPORTED` was removed from this list during Phase 7 review — it represents a method that exists but is disabled on this node, which is a retryable condition on a different provider. It has `Retryable: true` and no subcategory.)_ _(Superseded by decision 11: no registered code carries `SubCategoryUnsupportedMethod` any more.)_
 
