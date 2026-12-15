@@ -160,7 +160,7 @@ func TestSectionReportsEachRule(t *testing.T) {
 	}
 }
 
-// MAG-5840: the router's generic REST table no longer reads a route-refusal phrase, so a spec row on
+// The router's generic REST table no longer reads a route-refusal phrase, so a spec row on
 // rest or graphql may match one, as a contains and as a regex in the casing a reply carries it
 // (PRD §4.3 refused them only while those rows stood).
 func TestARouteRefusalPhraseIsASpecRowsToRead(t *testing.T) {

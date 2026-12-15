@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// MAG-5840: the generic REST table reads a missing route or a disallowed method by its status alone.
+// The generic REST table reads a missing route or a disallowed method by its status alone.
 // No text row gives either verdict, so a body that names one under another status is read by that
 // status.
 func TestTheGenericRESTTableReadsRouteRefusalsByStatusOnly(t *testing.T) {

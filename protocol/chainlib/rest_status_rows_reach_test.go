@@ -20,8 +20,8 @@ import (
 // rpcclient.HTTPError's status as the error code, so a gateway's reply reaches the REST table's
 // CodeEquals rows from the protocol-error path in relay_processor.
 //
-// A body that names a missing route or a disallowed method is read by its status there too
-// (MAG-5840): a 400 is the caller's and not retried, a 404 or a 405 is asked of another provider,
+// A body that names a missing route or a disallowed method is read by its status there too:
+// a 400 is the caller's and not retried, a 404 or a 405 is asked of another provider,
 // and none of them is a router-terminal unsupported method.
 func TestRESTRouteRefusalTextIsReadByItsStatusBeyondClassifyError(t *testing.T) {
 	for _, tc := range []struct {

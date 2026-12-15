@@ -163,7 +163,7 @@ func TestRESTUnlistedServerErrorMayHaveReachedTheNode(t *testing.T) {
 }
 
 // TestRESTRouteRefusalTextIsReadByItsStatus: a body that names a missing route or a disallowed
-// method has no row of its own on REST, so its status decides it (MAG-5840). A row on the body still
+// method has no row of its own on REST, so its status decides it. A row on the body still
 // decides before the status (TestRESTUnlistedServerErrorMayHaveReachedTheNode), but none reads these
 // words.
 func TestRESTRouteRefusalTextIsReadByItsStatus(t *testing.T) {

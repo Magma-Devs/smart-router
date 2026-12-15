@@ -137,7 +137,7 @@ func TestChainClaimsA500ByItsVerdict_OnlyAJSONAnswer(t *testing.T) {
 		{"plain text quoting a row's words, no family", ChainFamilyUnknown, 500, []byte("upstream said: " + pruned), "upstream said: " + pruned},
 		{"under a 502", ChainFamilyCosmosSDK, 502, jsonError(pruned), pruned},
 		{"under a 503", ChainFamilyCosmosSDK, 503, jsonError(pruned), pruned},
-		// No row reads a missing route or a disallowed method, so the 500 decides it (MAG-5840).
+		// No row reads a missing route or a disallowed method, so the 500 decides it.
 		{"a route phrase", ChainFamilyCosmosSDK, 500, jsonError("method not allowed"), "method not allowed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -539,7 +539,7 @@ Checked per interface the row applies to:
 - `contains`/`regex` matching an `HTTP <status>: ` prefix of a status the status decides, or grpc-go's
   "unexpected HTTP status code received from server", whatever status the row names. The router's
   generic REST table no longer reads a route-refusal phrase ("endpoint not found", "route not
-  found", "path not found", "method not allowed"; MAG-5840), so a row on `rest` or `graphql` may
+  found", "path not found", "method not allowed"), so a row on `rest` or `graphql` may
   match one.
 
 ### 4.4 Source and evidence

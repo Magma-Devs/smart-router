@@ -68,7 +68,7 @@ Errors returned by the blockchain node itself (not execution/state errors).
 | 2006 | `NODE_SERVICE_UNAVAILABLE` | Node temporarily unavailable | Yes | HTTP 503 |
 | 2007 | `NODE_SYNCING` | Node is syncing/catching up | Yes | MessageContains("node is syncing" / "catching up to the chain") |
 | 2008 | `NODE_UNIMPLEMENTED` | Method not implemented on this node; another provider may serve it (SubCategoryNodeCapability, MAG-2771) | Yes | gRPC 12, HTTP 501 |
-| 2009 | `NODE_ENDPOINT_NOT_FOUND` | Endpoint not found on this node; another provider may serve it (SubCategoryNodeCapability, MAG-2771) | Yes | JSON-RPC and gRPC `HTTPStatusContains(404)`. A REST HTTP 404 is 2017 — see §9. A REST body that names a missing route has no row of its own: its status decides it (MAG-5840) |
+| 2009 | `NODE_ENDPOINT_NOT_FOUND` | Endpoint not found on this node; another provider may serve it (SubCategoryNodeCapability, MAG-2771) | Yes | JSON-RPC and gRPC `HTTPStatusContains(404)`. A REST HTTP 404 is 2017 — see §9. A REST body that names a missing route has no row of its own: its status decides it |
 | 2010 | `NODE_METHOD_NOT_ALLOWED` | HTTP method not allowed by this node; another provider may serve it (SubCategoryNodeCapability, MAG-2771) | Yes | HTTP 405 |
 | 2011 | `NODE_LIMIT_EXCEEDED` | Request exceeds node limit (e.g., eth_getLogs range) (SubCategoryRateLimit) | No | JSON-RPC -32005 |
 | 2012 | `NODE_RESOURCE_NOT_FOUND` | Resource not found at node level (SubCategoryDataScope) | Yes | JSON-RPC -32001; XRP `actNotFound`, `entryNotFound`, `objectNotFound` and the other account/object/credential not-found names (MAG-4817) |
@@ -821,7 +821,7 @@ POST to Cosmos SDK's broadcast path), relayed and retried as a read, is no read 
 used. A status code is the fallback, never the specialisation.
 
 **A missing route or a disallowed method is read by its status.** No generic REST row reads "endpoint
-not found", "route not found", "path not found" or "method not allowed" in a body (MAG-5840): a 404
+not found", "route not found", "path not found" or "method not allowed" in a body: a 404
 is `NODE_DATA_NOT_HELD`, retried and not blamed; a 405 `NODE_METHOD_NOT_ALLOWED`; a 500
 `NODE_INTERNAL_ERROR`, retried and blamed; a 400 `USER_INVALID_REQUEST`, not retried. Routers up to
 v1.8.0 read those phrases under any status as `NODE_ENDPOINT_NOT_FOUND` or `NODE_METHOD_NOT_ALLOWED`,

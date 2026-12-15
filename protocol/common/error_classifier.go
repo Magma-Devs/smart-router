@@ -988,7 +988,7 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 		//
 		// A body that names a missing route or a disallowed method ("route not found", "method not
 		// allowed") has no row of its own: the status decides it, a 404 as data this node does not
-		// hold, a 405 as a method this node does not allow, a 400 as the caller's (MAG-5840).
+		// hold, a 405 as a method this node does not allow, a 400 as the caller's.
 
 		// What one node software says (the Substrate sidecar, the Cosmos gRPC-gateway, nodeos,
 		// MultiversX) is not here: those rows are chain rows, keyed by family and interface in

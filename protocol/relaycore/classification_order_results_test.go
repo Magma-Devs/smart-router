@@ -172,7 +172,7 @@ func TestResultsManagerRunsThePrefixAheadOfTheRows(t *testing.T) {
 		classified := fileNodeError(t, restProtocolMessage(t), http.StatusBadRequest, `{"message":"account sequence mismatch, expected 5, got 4: incorrect account sequence"}`)
 		require.Equal(t, common.RouterErrorChainInvalidSequence.Name, classified.Name, "the text row, ahead of the 400 code row, as on main")
 		classified = fileNodeError(t, restProtocolMessage(t), http.StatusBadRequest, `{"message":"route not found"}`)
-		require.Equal(t, common.RouterErrorUserInvalidRequest.Name, classified.Name, "the 400 code row: no row reads a route phrase (MAG-5840)")
+		require.Equal(t, common.RouterErrorUserInvalidRequest.Name, classified.Name, "the 400 code row: no row reads a route phrase")
 		classified = fileNodeError(t, restProtocolMessage(t), http.StatusForbidden, `{"message":"forbidden"}`)
 		require.Equal(t, common.RouterErrorNodeAccessDenied.Name, classified.Name, "the 403 code row (MAG-5254 item 3 makes it the status's)")
 	})
