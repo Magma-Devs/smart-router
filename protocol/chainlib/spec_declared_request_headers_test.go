@@ -35,8 +35,16 @@ func specWithRequestHeaders(t *testing.T, specIndex, apiInterface string) specty
 // spell first, so a test can declare the same three headers in another case.
 func specWithRequestHeadersNamed(t *testing.T, specIndex, apiInterface string, spell func(string) string) spectypes.Spec {
 	t.Helper()
-	spec, err := specutils.GetSpecFromLocalDirs([]string{"../../specs/"}, specIndex)
-	require.NoError(t, err)
+	var spec spectypes.Spec
+	if apiInterface == spectypes.APIInterfaceGraphQL {
+		// No bundled spec has a GraphQL collection. graphqlTestSpec has the shape of lava-specs
+		// sui.json's.
+		spec = graphqlTestSpec()
+	} else {
+		var err error
+		spec, err = specutils.GetSpecFromLocalDirs([]string{"../../specs/"}, specIndex)
+		require.NoError(t, err)
+	}
 	declaredOn := 0
 	for _, collection := range spec.ApiCollections {
 		if collection.CollectionData.ApiInterface != apiInterface {
@@ -94,8 +102,9 @@ type requestHeaderCase struct {
 	body           string
 }
 
-// requestHeaderCases covers the four interfaces, a batch where the interface has one, and the
-// Tendermint URI form.
+// requestHeaderCases covers the five interfaces, a batch where the interface has one, and the
+// Tendermint URI form. GraphQL applies the headers on its own path (once per root field), so it has
+// a case of its own.
 func requestHeaderCases() []requestHeaderCase {
 	const (
 		ethBlockNumber = `{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}`
@@ -111,11 +120,12 @@ func requestHeaderCases() []requestHeaderCase {
 		{name: "tendermintrpc batch", specIndex: "COSMOSHUB", apiInterface: spectypes.APIInterfaceTendermintRPC, body: "[" + tmStatus + "," + tmAbciInfo + "]"},
 		{name: "rest", specIndex: "COSMOSHUB", apiInterface: spectypes.APIInterfaceRest, url: "/cosmos/base/tendermint/v1beta1/blocks/latest", connectionType: http.MethodGet},
 		{name: "grpc", specIndex: "COSMOSHUB", apiInterface: spectypes.APIInterfaceGrpc, url: "cosmos.base.tendermint.v1beta1.Service/GetLatestBlock"},
+		{name: "graphql", specIndex: "SUI", apiInterface: spectypes.APIInterfaceGraphQL, connectionType: graphqlConnectionType, body: `{"query":"{ chainIdentifier }"}`},
 	}
 }
 
 // TestSpecDeclaredRequestHeadersAreSentOnEveryInterface pins MAG-3079: a request header the spec
-// declares is applied the same way on all four interfaces. JSON-RPC and Tendermint filtered the
+// declares is applied the same way on every interface. JSON-RPC and Tendermint filtered the
 // headers correctly and then wrote them to a copy of the request element (the range variable),
 // while the message sent to the node was built from the element itself, so they sent none; a
 // batch sent none on any path, because the batch message never carried headers.
