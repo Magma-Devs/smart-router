@@ -832,11 +832,13 @@ func (rpce *RPCEndpoint) Key() string {
 }
 
 type ConsumerSessionsWithProvider struct {
-	Lock             sync.RWMutex
-	PublicAddress    string
-	Endpoints        []*Endpoint
-	Sessions         map[int64]*SingleConsumerSession
-	MaxComputeUnits  uint64
+	Lock            sync.RWMutex
+	PublicAddress   string
+	Endpoints       []*Endpoint
+	Sessions        map[int64]*SingleConsumerSession
+	MaxComputeUnits uint64
+	// UsedComputeUnits is written under Lock and with an atomic store (addUsedComputeUnits,
+	// decreaseUsedComputeUnits), so it may be read with the lock or with atomicReadUsedComputeUnits.
 	UsedComputeUnits uint64
 	PairingEpoch     uint64
 	stakeSize        int64 // the stake size the provider staked
@@ -976,7 +978,9 @@ func (cswp *ConsumerSessionsWithProvider) addUsedComputeUnits(cu, virtualEpoch u
 	if (cswp.UsedComputeUnits + cu) > cswp.MaxComputeUnits*(virtualEpoch+1) {
 		return MaxComputeUnitsExceededError
 	}
-	cswp.UsedComputeUnits += cu
+	// The lock orders the check above against this update; the store is atomic because the provider
+	// sorts read the field without the lock (atomicReadUsedComputeUnits).
+	atomic.AddUint64(&cswp.UsedComputeUnits, cu)
 	return nil
 }
 
@@ -1000,7 +1004,9 @@ func (cswp *ConsumerSessionsWithProvider) decreaseUsedComputeUnits(cu uint64) er
 	if cswp.UsedComputeUnits < cu {
 		return NegativeComputeUnitsAmountError
 	}
-	cswp.UsedComputeUnits -= cu
+	// Atomic for the same reason as addUsedComputeUnits's store. ^(cu - 1) is -cu in two's complement,
+	// and cu is at most the field's value, checked above under the lock.
+	atomic.AddUint64(&cswp.UsedComputeUnits, ^(cu - 1))
 	return nil
 }
 
