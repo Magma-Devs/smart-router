@@ -16,6 +16,7 @@ func TestLinkProviderSiblings(t *testing.T) {
 	require.Equal(t, []*Endpoint{full, other}, listed.Siblings(), "every other endpoint of the entry, not itself")
 	require.Nil(t, full.Siblings())
 	require.Nil(t, other.Siblings())
+	require.Equal(t, []int{0, 1, 2}, []int{listed.EntryPosition(), full.EntryPosition(), other.EntryPosition()}, "configured order")
 
 	alone := &Endpoint{NetworkAddress: "http://alone:8545", Methods: map[string]struct{}{"eth_call": {}}}
 	LinkProviderSiblings([]*Endpoint{alone})

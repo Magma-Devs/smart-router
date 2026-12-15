@@ -389,8 +389,17 @@ func TestUntrackedByDesign_MethodsListWithNoSiblingReadingTheHeadKeepsTheTracker
 		first := methodsEndpoint("http://eth-call-only:8545", "eth_call")
 		second := methodsEndpoint("http://eth-estimate-only:8545", "eth_estimateGas")
 		routersession.LinkProviderSiblings([]*routersession.Endpoint{first, second})
-		require.True(t, track(t, m, first), "polled: no other url reads the head yet")
+		require.True(t, track(t, m, first), "polled: the first url in configured order reads the entry's head")
 		require.False(t, track(t, m, second), "the first url reads the entry's head")
+	})
+
+	t.Run("every url's list leaves the head method out, asked in reverse order: the owner is the same", func(t *testing.T) {
+		m := newMonitor(t)
+		first := methodsEndpoint("http://eth-call-only:8545", "eth_call")
+		second := methodsEndpoint("http://eth-estimate-only:8545", "eth_estimateGas")
+		routersession.LinkProviderSiblings([]*routersession.Endpoint{first, second})
+		require.False(t, track(t, m, second), "not polled: the first url in configured order reads the head, though it is not tracked yet")
+		require.True(t, track(t, m, first), "the first url in configured order reads the entry's head")
 	})
 }
 

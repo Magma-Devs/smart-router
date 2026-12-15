@@ -5,6 +5,7 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -787,8 +788,9 @@ func (m *EndpointMonitor) headMethodLeftOut(endpoint *routersession.Endpoint) (s
 
 // headReadBySibling reports whether another url of the endpoint's provider entry reads the head
 // (routersession.LinkProviderSiblings): one the monitor tracks, or one it would track, since it has
-// a head and its methods list, if it has one, takes the head method. Two urls whose lists both
-// leave the head method out read it for neither, and both are polled. Called with mu held.
+// a head and its methods list, if it has one, takes the head method. When every url of the entry
+// that has a head leaves the head method out, the first of them in configured order reads it for
+// the rest (EntryPosition), whichever of them the monitor is asked about first. Called with mu held.
 func (m *EndpointMonitor) headReadBySibling(endpoint *routersession.Endpoint) bool {
 	return slices.ContainsFunc(endpoint.Siblings(), func(sibling *routersession.Endpoint) bool {
 		if sibling == nil || sibling.NetworkAddress == endpoint.NetworkAddress {
@@ -800,8 +802,10 @@ func (m *EndpointMonitor) headReadBySibling(endpoint *routersession.Endpoint) bo
 		if m.hasNoHeadByDesign(sibling) {
 			return false
 		}
-		_, leftOut := m.headMethodLeftOut(sibling)
-		return !leftOut
+		if _, leftOut := m.headMethodLeftOut(sibling); !leftOut {
+			return true
+		}
+		return sibling.EntryPosition() < endpoint.EntryPosition()
 	})
 }
 
@@ -835,7 +839,8 @@ func (m *EndpointMonitor) IsSettledUntracked(endpoint *routersession.Endpoint) b
 
 // headlessShape is what hasNoHeadByDesign's and headMethodLeftOut's answers depend on, beside the
 // url: whether the endpoint serves the base collection, its add-ons, its internal path, its
-// methods list and, with a list, the urls of its provider entry (headReadBySibling). Two endpoints
+// methods list and, with a list, the urls of its provider entry and its place among them
+// (headReadBySibling). Two endpoints
 // on one url with the same shape get the same answer; an entry rebuilt without the url that read
 // its head is another shape, and is decided again.
 func headlessShape(endpoint *routersession.Endpoint) string {
@@ -854,7 +859,7 @@ func headlessShape(endpoint *routersession.Endpoint) string {
 		}
 	}
 	slices.Sort(siblings)
-	return base + "|" + strings.Join(sortedAddons(endpoint), ",") + "|" + endpoint.InternalPath + "|" + strings.Join(methods, ",") + "|" + strings.Join(siblings, ",")
+	return base + "|" + strings.Join(sortedAddons(endpoint), ",") + "|" + endpoint.InternalPath + "|" + strings.Join(methods, ",") + "|" + strings.Join(siblings, ",") + "|" + strconv.Itoa(endpoint.EntryPosition())
 }
 
 func (m *EndpointMonitor) startTrackerWithRetry(tracker chaintracker.IChainTracker, trackerCtx context.Context, endpointURL string) {

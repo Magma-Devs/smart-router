@@ -285,6 +285,10 @@ type Endpoint struct {
 	// (LinkProviderSiblings, MAG-5861). Set before the endpoint is published and never written
 	// after, so no lock is taken.
 	siblings []*Endpoint
+	// position is the endpoint's place in its provider entry, in configured order
+	// (LinkProviderSiblings): the first of the entry's urls that all leave the head method out reads
+	// the head for the rest. Written as siblings is.
+	position int
 
 	// Per-endpoint observed tip lives in the shared endpointtip store (single source of
 	// truth), keyed by chain+apiInterface+NetworkAddress — not on the Endpoint — so the
@@ -361,7 +365,8 @@ func (e *Endpoint) servesCollection(addon string, extensions []string, restrictT
 // with takes the node's head from a sibling that reads it (MAG-5861). It runs once the entry's
 // endpoints are built, before any of them is published.
 func LinkProviderSiblings(endpoints []*Endpoint) {
-	for _, endpoint := range endpoints {
+	for position, endpoint := range endpoints {
+		endpoint.position = position
 		if len(endpoint.Methods) == 0 {
 			continue
 		}
@@ -378,6 +383,12 @@ func LinkProviderSiblings(endpoints []*Endpoint) {
 // (LinkProviderSiblings); nil for any other.
 func (e *Endpoint) Siblings() []*Endpoint {
 	return e.siblings
+}
+
+// EntryPosition is the endpoint's place in its provider entry, in configured order
+// (LinkProviderSiblings).
+func (e *Endpoint) EntryPosition() int {
+	return e.position
 }
 
 // servesMethod reports whether this endpoint may take a relay for method. One with a method list
