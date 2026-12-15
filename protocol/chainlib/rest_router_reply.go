@@ -421,6 +421,8 @@ func sendRESTRouterReply(fiberCtx *fiber.Ctx, guid string, reply restRouterReply
 //   - A body over the size limit, or a header block over the read buffer: 400 and REQUEST_REFUSED.
 //     The framework answered 413 and 431 with plain text; the ticket refuses a request the router
 //     will not read with 400, as it does every refusal but a method the path is not served with.
+//   - A body in a content coding the router does not decode, or one that does not decode
+//     (decodeRequestBody): 415 or 400 and REQUEST_REFUSED, with the refusal's own sentence.
 //   - Any other 4xx the framework gives (a request it cannot read, a read that timed out): its
 //     status, REQUEST_REFUSED.
 //   - Anything else: ROUTER_FAULT, 500, a 5xx of the framework's included (its 502 for a network
@@ -447,6 +449,9 @@ func restFrameworkErrorHandler(cmdFlags common.ConsumerCmdFlags, chainID string)
 func restFrameworkErrorReply(fiberCtx *fiber.Ctx, err error) restRouterReply {
 	refused := func(status int, message string) restRouterReply {
 		return restRouterReply{status: status, code: RouterReplyRequestRefused, message: message}
+	}
+	if refusal, ok := requestBodyRefusal(err); ok {
+		return refused(refusal.Code, refusal.Message)
 	}
 	switch {
 	case errors.Is(err, fiber.ErrRequestEntityTooLarge):
