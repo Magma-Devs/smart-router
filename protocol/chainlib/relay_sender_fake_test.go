@@ -39,6 +39,11 @@ type relayCall struct {
 //   - SendParsedRelay with sendParsed.
 //
 // A path with no hook answers errRelayPathNotUsed.
+//
+// rpcsmartrouter's routerRelaySender is the other RelaySender fake, kept on purpose: a _test.go
+// type is visible only in its own package, and a shared package would import chainlib, which
+// chainlib's own tests cannot import. The two also do different jobs: this one records calls and
+// answers from hooks, and that one parses with the real router.
 type recordingRelaySender struct {
 	send       func(call relayCall) (*common.RelayResult, error)
 	parse      func(call relayCall) (ProtocolMessage, error)
@@ -60,6 +65,9 @@ func answering(body string) func(relayCall) (*common.RelayResult, error) {
 func answeringWith(result *common.RelayResult, err error) func(relayCall) (*common.RelayResult, error) {
 	return func(relayCall) (*common.RelayResult, error) { return result, err }
 }
+
+// The fake fails to build here, not at some listener test, when RelaySender changes.
+var _ RelaySender = (*recordingRelaySender)(nil)
 
 // jsonRPCResultReply is a JSON-RPC answer a send hook can hand a listener.
 const jsonRPCResultReply = `{"jsonrpc":"2.0","id":1,"result":"0x1"}`

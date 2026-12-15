@@ -1008,7 +1008,7 @@ func TestCrossValidationFailFast_EmitsRequestFailedMetrics(t *testing.T) {
 	failBefore := cvRequestCounter(t, failName, method)
 	successBefore := cvRequestCounter(t, successName, method)
 
-	res := srv.crossValidationFailFast(common.CrossValidationReasonInsufficientGroups, pm)
+	res := srv.crossValidationFailFast(common.CrossValidationReasonInsufficientGroups, false, pm)
 
 	require.Equal(t, reqBefore+1, cvRequestCounter(t, reqName, method), "requests_total must increment once")
 	require.Equal(t, failBefore+1, cvRequestCounter(t, failName, method), "failed_total must increment once")
@@ -1024,7 +1024,7 @@ func TestCrossValidationFailFast_EmitsRequestFailedMetrics(t *testing.T) {
 	require.Equal(t, common.CrossValidationReasonInsufficientGroups, headers[common.CROSS_VALIDATION_FAILURE_REASON_HEADER])
 
 	// A second fail-fast increments again (no accidental once-only guard) — proves per-request counting.
-	res2 := srv.crossValidationFailFast(common.CrossValidationReasonInsufficientCapacity, pm)
+	res2 := srv.crossValidationFailFast(common.CrossValidationReasonInsufficientCapacity, false, pm)
 	require.NotNil(t, res2)
 	require.Equal(t, reqBefore+2, cvRequestCounter(t, reqName, method))
 	require.Equal(t, failBefore+2, cvRequestCounter(t, failName, method))
