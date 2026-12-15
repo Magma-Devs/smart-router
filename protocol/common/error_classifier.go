@@ -992,25 +992,20 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 	TransportREST: {
 		// ORDER IS THE CONTRACT HERE. First match wins, so the rows are arranged
 		// specific-to-general: what the node SAID, then what status it used. A status code is
-		// the fallback, never the specialisation — the reverse order silently reclassified
-		// anything whose body carried a specific message under a generic status (a 400 saying
-		// "method not allowed" or "route not found" lost its route-refusal verdict and was
-		// returned as the caller's bad request instead of going to another provider).
+		// the fallback, never the specialisation.
 		//
 		// Evidence for every row is recorded in MAG-3972, MAG-3974 and MAG-3976 (twelve families
 		// probed live 2026-09-27).
-
-		// --- 1. What the node said: the route does not exist, whoever answered. ---
-		{MessageContains("endpoint not found"), RouterErrorNodeEndpointNotFound},
-		{MessageContains("route not found"), RouterErrorNodeEndpointNotFound},
-		{MessageContains("path not found"), RouterErrorNodeEndpointNotFound},
-		{MessageContains("method not allowed"), RouterErrorNodeMethodNotAllowed},
+		//
+		// A body that names a missing route or a disallowed method ("route not found", "method not
+		// allowed") has no row of its own: the status decides it, a 404 as data this node does not
+		// hold, a 405 as a method this node does not allow, a 400 as the caller's.
 
 		// What one node software says (the Substrate sidecar, the Cosmos gRPC-gateway, nodeos,
 		// MultiversX) is not here: those rows are chain rows, keyed by family and interface in
 		// chainInterfaceErrorMappings, and run before this table (MAG-5253).
 
-		// --- 2. The status, as the fallback: 4xx that describe the request. ---
+		// --- The status, as the fallback: 4xx that describe the request. ---
 		// Non-retryable and never the endpoint's fault, so a read returns the answer as-is
 		// without a second attempt and nothing is scored.
 		{CodeEquals(400), RouterErrorUserInvalidRequest},
@@ -2031,12 +2026,27 @@ var stringConnectionFallbacks = []stringConnectionFallback{
 // returns the first matching result, or nil if no row matches. msg must
 // already be lowercased by the caller.
 func detectConnectionErrorFromString(msg string) *RouterError {
+	msg = withoutHTTP2GoAwayDebugData(msg)
 	for _, row := range stringConnectionFallbacks {
 		if row.matches(msg) {
 			return row.result
 		}
 	}
 	return nil
+}
+
+// http2GoAwayDebugData is where net/http's text for a GOAWAY that closed the connection puts the
+// frame's debug data: last, quoted (http2.GoAwayError, "ErrCode=%v, debug=%q").
+const http2GoAwayDebugData = `, debug="`
+
+// withoutHTTP2GoAwayDebugData is msg, a transport's lowered error text, cut where a GOAWAY's debug
+// data begins. The server writes the debug data, so the rows read net/http's own words and the
+// frame's code, and never the debug data (MAG-5866).
+func withoutHTTP2GoAwayDebugData(msg string) string {
+	if i := strings.Index(msg, http2GoAwayDebugData); i >= 0 {
+		return msg[:i]
+	}
+	return msg
 }
 
 // DetectConnectionErrorInReplyText reads a node's REPLY text against the string table, without
