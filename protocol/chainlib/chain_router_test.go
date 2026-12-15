@@ -1113,7 +1113,8 @@ func TestChainRouterWithInternalPaths(t *testing.T) {
 			// MAG-5259: a url that declares no internal-path but whose path already ends in one
 			// is that path's endpoint as it stands, a key in its query or a trailing slash after
 			// it included, as in the router's own endpoint list (expandInternalPaths). The path
-			// was asked for twice: `/gw/X/X`.
+			// was asked for twice: `/gw/X/X`. The spec's other path is served in its place, at
+			// `/gw/Y`, not under it at `/gw/X/Y` (MAG-6275).
 			{
 				name:               "with_internal_paths_in_spec__a_node_url_whose_path_ends_in_a_path_is_that_paths_endpoint",
 				apiInterface:       apiInterface,
@@ -1122,7 +1123,7 @@ func TestChainRouterWithInternalPaths(t *testing.T) {
 				expectedServicesToNodeUrls: map[string][]common.NodeUrl{
 					"||":                  {{Url: "https://localhost:1234/gw/X"}},
 					"||internal-path:/X|": {{Url: "https://localhost:1234/gw/X", InternalPath: "/X"}},
-					"||internal-path:/Y|": {{Url: "https://localhost:1234/gw/X/Y", InternalPath: "/Y"}},
+					"||internal-path:/Y|": {{Url: "https://localhost:1234/gw/Y", InternalPath: "/Y"}},
 				},
 			},
 			{
@@ -1133,7 +1134,7 @@ func TestChainRouterWithInternalPaths(t *testing.T) {
 				expectedServicesToNodeUrls: map[string][]common.NodeUrl{
 					"||":                  {{Url: "https://localhost:1234/gw/X?apikey=KEY"}},
 					"||internal-path:/X|": {{Url: "https://localhost:1234/gw/X?apikey=KEY", InternalPath: "/X"}},
-					"||internal-path:/Y|": {{Url: "https://localhost:1234/gw/X/Y?apikey=KEY", InternalPath: "/Y"}},
+					"||internal-path:/Y|": {{Url: "https://localhost:1234/gw/Y?apikey=KEY", InternalPath: "/Y"}},
 				},
 			},
 			{
@@ -1144,7 +1145,7 @@ func TestChainRouterWithInternalPaths(t *testing.T) {
 				expectedServicesToNodeUrls: map[string][]common.NodeUrl{
 					"||":                  {{Url: "https://localhost:1234/gw/X/"}},
 					"||internal-path:/X|": {{Url: "https://localhost:1234/gw/X/", InternalPath: "/X"}},
-					"||internal-path:/Y|": {{Url: "https://localhost:1234/gw/X/Y", InternalPath: "/Y"}},
+					"||internal-path:/Y|": {{Url: "https://localhost:1234/gw/Y", InternalPath: "/Y"}},
 				},
 			},
 			{

@@ -133,8 +133,7 @@ type ignoredProviders struct {
 	triedByThisRequest map[string]struct{}
 	currentEpoch       uint64
 	// preferredProvider is this request's GetSessionsOptions.PreferredProvider, carried here
-	// because this is the one piece of per-request state every level of selection receives. It
-	// survives the epoch reset that clears providers: it names a choice, not a failure.
+	// because this is the one piece of per-request state every level of selection receives.
 	preferredProvider string
 	// crossValidation is this request's GetSessionsOptions.CrossValidation, carried here for the
 	// same reason as preferredProvider.
@@ -282,6 +281,15 @@ type Endpoint struct {
 	Methods map[string]struct{}
 	mu      sync.RWMutex // Protects Connections, ConnectionRefusals, Enabled, consecutiveHealthyProbes, disabledAt, disableReason, lastRecoveryPoll, probeReenabled, reenableProbeFlaps, stateReasons, outOfRotationCounts
 
+	// siblings are the provider entry's other endpoints, for an endpoint with a methods list
+	// (LinkProviderSiblings, MAG-5861). Set before the endpoint is published and never written
+	// after, so no lock is taken.
+	siblings []*Endpoint
+	// position is the endpoint's place in its provider entry, in configured order
+	// (LinkProviderSiblings): the first of the entry's urls that all leave the head method out reads
+	// the head for the rest. Written as siblings is.
+	position int
+
 	// Per-endpoint observed tip lives in the shared endpointtip store (single source of
 	// truth), keyed by chain+apiInterface+NetworkAddress — not on the Endpoint — so the
 	// poll and relay-harvest writers and the QoS reader all touch one gated store instead
@@ -349,6 +357,38 @@ func (e *Endpoint) servesCollection(addon string, extensions []string, restrictT
 		return false
 	}
 	return e.ServesDirectRelays() && e.CheckSupportForServices(addon, extensions)
+}
+
+// LinkProviderSiblings gives each endpoint of one provider entry that has a methods list the
+// entry's other endpoints (Siblings). The urls of one entry are one node, since urls that act as
+// independent nodes go in separate entries: a url whose list leaves out the method the head is read
+// with takes the node's head from a sibling that reads it (MAG-5861). It runs once the entry's
+// endpoints are built, before any of them is published.
+func LinkProviderSiblings(endpoints []*Endpoint) {
+	for position, endpoint := range endpoints {
+		endpoint.position = position
+		if len(endpoint.Methods) == 0 {
+			continue
+		}
+		endpoint.siblings = make([]*Endpoint, 0, len(endpoints)-1)
+		for _, other := range endpoints {
+			if other != endpoint {
+				endpoint.siblings = append(endpoint.siblings, other)
+			}
+		}
+	}
+}
+
+// Siblings are the provider entry's other endpoints, for an endpoint with a methods list
+// (LinkProviderSiblings); nil for any other.
+func (e *Endpoint) Siblings() []*Endpoint {
+	return e.siblings
+}
+
+// EntryPosition is the endpoint's place in its provider entry, in configured order
+// (LinkProviderSiblings).
+func (e *Endpoint) EntryPosition() int {
+	return e.position
 }
 
 // servesMethod reports whether this endpoint may take a relay for method. One with a method list

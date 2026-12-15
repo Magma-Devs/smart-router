@@ -376,9 +376,12 @@ func unmarshalEVMResponseData(responseData []byte) (interface{}, error) {
 // extractBlockHeightFromGRPCResponse extracts block height from gRPC response using spec-driven parsing.
 // This follows the same pattern as ChainFetcher.FetchLatestBlockNum() for consistency.
 // Returns 0 if parsing fails or no block height is available in the response.
+// parsing is the request's message carrying the method's descriptor (GrpcMessage.WithParsingData),
+// a copy of its own: the request's message is shared by every provider answering it.
 func extractBlockHeightFromGRPCResponse(
 	responseData []byte,
 	chainMessage chainlib.ChainMessage,
+	parsing *rpcInterfaceMessages.GrpcMessage,
 ) int64 {
 	// Guard: skip block extraction for pathologically large responses (MAG-2557).
 	// Extraction here is not a single parse but a three-step expansion — proto.Unmarshal
@@ -405,11 +408,11 @@ func extractBlockHeightFromGRPCResponse(
 		return 0
 	}
 
-	// Format response for parsing using the chainMessage's RPC type
-	parserInput, err := chainlib.FormatResponseForParsing(
-		&pairingtypes.RelayReply{Data: responseData},
-		chainMessage,
-	)
+	// Format the reply for parsing with the descriptor parsing carries.
+	if len(responseData) == 0 {
+		return 0
+	}
+	parserInput, err := parsing.NewParsableRPCInput(responseData)
 	if err != nil {
 		utils.FormatTrace("failed to format gRPC response for block parsing",
 			utils.LogAttr("error", err))
@@ -721,19 +724,31 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	// sent, is no answer: a provider fault, retried and blamed (rulebook Part IV, Appendix C rows 15
 	// and 41; MAG-5248 items 6 and 8). The batch check compares the bytes that went upstream
 	// (httpParams.Body) with the reply as the node sent it, never the client's bytes: see
-	// JSONRPCBatchReplyMismatch. A batch reply that still carries the node's own JSON-RPC error object
-	// is the node's error document, and a read's fault on it is held as any read's is
-	// (batchReplyMismatchError, readFaultInMismatchedBatchReply). A write batch answered by one error
-	// element for the whole batch, as geth refuses a batch over its limit before running any call in
-	// it, is not filed here: it is the node's error reply, read below as any failed write batch's reply
-	// is and served as main serves it (writeBatchRefusedWhole; MAG-5248, 956-13).
+	// JSONRPCBatchReplyMismatch.
+	//
+	// A read batch's such reply is still the node's reply (markUnpairedReply, Avi 2026-12-15, 956-8):
+	// filed NODE_MALFORMED_REPLY, not sent again by default (R-O), and served to the client when no
+	// provider answers (R-A: the router answers in a node's place only where R-C's closed list says;
+	// R-K). Its strike goes through the node-error arm: held until another provider answers when the
+	// reply carries the node's own error object (geth's array of one -32600, an error element under an
+	// id the batch did not send), as any read's error document is (#914), and counted at once when it
+	// carries none (a short array of results). A write batch's copy so answered may have run and its
+	// reply cannot be read for the outcome, so it stays a failed attempt. A write batch answered by one
+	// error element for the whole batch, as geth refuses a batch over its limit before running any
+	// call in it, is not filed here: it is the node's error reply, read below as any failed write
+	// batch's reply is and served as main serves it (writeBatchRefusedWhole; MAG-5248, 956-13).
+	var unpaired error
 	if statusCode >= 200 && statusCode < 300 && !uriGET {
 		var noReply error
 		switch {
 		case common.JSONRPCReplyMissing(requestData, responseData):
 			noReply = errors.New(noJSONRPCReplyText)
 		case common.JSONRPCBatchReplyMismatch(httpParams.Body, responseData) && !writeBatchRefusedWhole(chainMessage, httpParams.Body, responseData):
-			noReply = &batchReplyMismatchError{errorDocument: rpcInterfaceMessages.IsJsonrpcErrorReply(responseData)}
+			if isReadRequest(chainMessage) {
+				unpaired = errBatchReplyNotTheBatchs
+			} else {
+				noReply = errBatchReplyNotTheBatchs
+			}
 		}
 		if noReply != nil {
 			utils.FormatDebug("direct RPC response holds no JSON-RPC reply to the request",
@@ -807,7 +822,9 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 		},
 		IsNodeError: isNodeError,
 	}
-	if hasError {
+	if unpaired != nil {
+		markUnpairedReply(result, unpaired)
+	} else if hasError {
 		rows := specRowsRequestOf(d.chainID, apiInterfaceOfMessage(chainMessage), chainMessage)
 		classifyJSONRPCNodeErrorWithSpecRows(result, d.chainScope(), rows, statusCode, responseData, errorMessage)
 		// A batch reply is read element by element, and its worst element is the attempt's kind
@@ -843,6 +860,26 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 // noJSONRPCReplyText is the text of the error the JSON-RPC sender files NODE_MALFORMED_REPLY.
 const noJSONRPCReplyText = "the node's reply holds no JSON-RPC reply to the request"
 
+// errBatchReplyNotTheBatchs is a 2xx batch reply whose element count or ids do not match the batch the
+// router sent (common.JSONRPCBatchReplyMismatch), which the JSON-RPC sender files
+// NODE_MALFORMED_REPLY: a read's reply is kept as the node's (markUnpairedReply), a write copy's
+// fails the attempt. A write batch answered by one error element for the whole batch
+// (writeBatchRefusedWhole) is no such reply: it is the node's error reply.
+var errBatchReplyNotTheBatchs = errors.New(noJSONRPCReplyText)
+
+// markUnpairedReply files a read's 2xx batch reply that is not the batch's shape
+// (errBatchReplyNotTheBatchs; rulebook Part I R-O, C5): the provider's fault, NODE_MALFORMED_REPLY,
+// whatever its elements say. The reply stays the node's, to serve when no provider answers (R-A,
+// R-K; Avi 2026-12-15, 956-8). Only the sender holds the batch it sent, so the results manager takes
+// this verdict instead of reading the reply's bytes (common.RelayResult.UnpairedReply). The strike is
+// the node-error arm's: held when the reply carries the node's own error object, as any read's error
+// document is (heldReadFault), and counted at once when it carries none.
+func markUnpairedReply(result *common.RelayResult, mismatch error) {
+	result.IsNodeError = true
+	result.UnpairedReply = mismatch
+	result.ApplyRouterErrorClassification(common.RouterErrorNodeMalformedReply)
+}
+
 // writeBatchRefusedWhole reports whether body, a node's 2xx reply to the batch sent, is the node
 // refusing a whole write batch (common.JSONRPCBatchRefusedWhole): one error element for the batch,
 // as geth answers a batch over its limit before running any call in it. chainMessage is a write when
@@ -851,7 +888,8 @@ const noJSONRPCReplyText = "the node's reply holds no JSON-RPC reply to the requ
 // reply is no provider fault. It is read as any failed write batch's reply is
 // (fileBatchReplyByElements), by its text, which no row reads for geth's: unknown, counted against no
 // provider, and the client gets the node's reply. A read batch's such reply stays a mismatch
-// (batchReplyMismatchError), held as a read's error document is.
+// (markUnpairedReply): NODE_MALFORMED_REPLY, held as a read's error document is, and the client
+// gets the node's reply when no provider answers.
 func writeBatchRefusedWhole(chainMessage chainlib.ChainMessage, sent, body []byte) bool {
 	if chainMessage == nil || chainMessage.GetApi() == nil ||
 		chainMessage.GetApi().Category.Stateful != common.CONSISTENCY_SELECT_ALL_PROVIDERS {
@@ -859,20 +897,6 @@ func writeBatchRefusedWhole(chainMessage chainlib.ChainMessage, sent, body []byt
 	}
 	return common.JSONRPCBatchRefusedWhole(sent, body)
 }
-
-// batchReplyMismatchError is a 2xx batch reply whose element count or ids do not match the batch the
-// router sent (common.JSONRPCBatchReplyMismatch), which the JSON-RPC sender files NODE_MALFORMED_REPLY.
-// errorDocument is whether the reply still carries the node's own JSON-RPC error object
-// (rpcInterfaceMessages.IsJsonrpcErrorReply), as geth's "batch too large" array of one -32600 does:
-// a read's fault on such a reply is held as any read's error document is
-// (readFaultInMismatchedBatchReply). A write batch answered by one error element for the whole batch
-// (writeBatchRefusedWhole) never gets here: it is the node's error reply. The reply's bytes are not
-// kept.
-type batchReplyMismatchError struct {
-	errorDocument bool
-}
-
-func (*batchReplyMismatchError) Error() string { return noJSONRPCReplyText }
 
 // answerFailedABCIQuery serves a Tendermint abci_query whose result.response.code is not 0 as the
 // answer it is (rulebook Part IV, Appendix F row F2; MAG-5248 item 10), after the rows have read it:
@@ -1146,7 +1170,8 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	// to or its body, reaches the client: when every provider answers so, the client gets the
 	// router's own 502 sentence. The fault is the url's (NODE_URL_REFUSED), and a read fault counts
 	// against a provider only once another provider answered the same request (readFaultHolder). A
-	// write's copy that ends so is no answer either, which the write's outcome reads.
+	// write's or a broadcast's strike counts at once, and a write's copy that ends so may have run
+	// (unclearWriteOutcomeFor, MAG-6236).
 	if routersession.RedirectOrInformational(response.StatusCode) {
 		return nil, common.NewRouterErrorWrapping(common.RouterErrorNodeURLRefused, routersession.ErrRedirectNotFollowed)
 	}
@@ -1196,11 +1221,13 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	// the chain's answer about anything, on a read or a write, so the broadcast waits for a sibling
 	// and the reply never reaches the cache (tryCacheWriteResolved's node-error gate).
 	//
-	// A 2xx that is an HTML page answering a write (restMessage.IsHTMLPageInPlaceOfAWriteReply,
-	// MAG-3971) is a node error too: it is not the node's answer at all, and must not count as proof
-	// the endpoint served. So is a 2xx that is not the node's answer to a read: an HTML page, or a
-	// body that is not JSON where the chain's list reads only JSON (restMessage.IsNotTheNodesAnswer,
-	// MAG-5254). Another provider is asked.
+	// A 2xx that is not the node's answer to a write (restMessage.IsNotTheNodesWriteAnswer) is a node
+	// error too: an HTML page (MAG-3971), or a body that is not JSON, an empty or plain-text one
+	// included, where the chain's list reads only JSON (MAG-6260). It is not the node's answer at all,
+	// and must not count as proof the endpoint served: the broadcast waits for a sibling, and the
+	// write's outcome reads the copy as one that may have run. So is a 2xx that is not the node's
+	// answer to a read: an HTML page, or a body that is not JSON where the chain's list reads only
+	// JSON (restMessage.IsNotTheNodesAnswer, MAG-5254). Another provider is asked.
 	notTheNodesAnswer := restMessage.IsNotTheNodesAnswer(response.Body, response.StatusCode)
 	var isNodeError bool
 	switch {
@@ -1208,7 +1235,7 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 		isNodeError = false
 	case response.StatusCode == 0 || (response.StatusCode >= 200 && response.StatusCode < 300):
 		isNodeError = hasError && (restMessage.RefusesTransaction(response.Body) || restMessage.IsTronServletError(response.Body) ||
-			restMessage.IsHTMLPageInPlaceOfAWriteReply(response.Body) || notTheNodesAnswer)
+			restMessage.IsNotTheNodesWriteAnswer(response.Body, response.StatusCode) || notTheNodesAnswer)
 	default:
 		isNodeError = hasError
 	}
@@ -1607,24 +1634,26 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 		)
 	}
 
-	// Set parsing data on grpcMessage for block height extraction (QoS sync tracking)
-	// This is required because FormatResponseForParsing needs the method descriptor and formatter
-	// to properly parse the binary protobuf response into JSON for block extraction.
-	// The descriptor comes from the connection's cache. For a JSON request it is there, because
-	// the send resolved it. A binary request goes out without one (invokeRaw), and
-	// relayInnerDirect's streaming check does not wait for it either: it is cached once the
-	// warm-up sweep, a JSON request on the same service (the endpoint poller) or the background
-	// lookup an earlier relay started has resolved it. Until then, and on a node without working
-	// reflection, a binary reply's block is not extracted.
+	// Extract the reply's block height (QoS sync tracking). Parsing the binary protobuf reply into
+	// JSON needs the method's descriptor and a formatter built from it. The descriptor comes from
+	// the connection's cache. For a JSON request it is there, because the send resolved it. A
+	// binary request goes out without one (invokeRaw), and relayInnerDirect's streaming check does
+	// not wait for it either: it is cached once the warm-up sweep, a JSON request on the same
+	// service (the endpoint poller) or the background lookup an earlier relay started has resolved
+	// it. Until then, and on a node without working reflection, a binary reply's block is not
+	// extracted.
+	//
+	// The reply is parsed on a copy of the request's message that carries this connection's
+	// descriptor (WithParsingData). A request answered by several providers at once shares the
+	// message across its relay goroutines, so writing the descriptor onto it here was a data race
+	// (MAG-5680).
+	var latestBlockFromResponse int64
 	if descriptorProvider, ok := d.directConnection.(routersession.GRPCDescriptorProvider); ok {
 		if methodDesc := descriptorProvider.GetCachedMethodDescriptor(methodPath); methodDesc != nil {
-			formatter := createGRPCFormatter(methodDesc)
-			grpcMessage.SetParsingData(methodDesc, formatter)
+			parsing := grpcMessage.WithParsingData(methodDesc, createGRPCFormatter(methodDesc))
+			latestBlockFromResponse = extractBlockHeightFromGRPCResponse(response.Data, chainMessage, parsing)
 		}
 	}
-
-	// Extract block height from gRPC response using spec-driven parsing (for QoS sync tracking)
-	latestBlockFromResponse := extractBlockHeightFromGRPCResponse(response.Data, chainMessage)
 
 	// Build result with response metadata
 	providerAddress := d.upstreamName()

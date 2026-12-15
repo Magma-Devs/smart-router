@@ -79,8 +79,8 @@ func TestTheSwitchLetsSpecRowsDecideInTheJSONRPCSender(t *testing.T) {
 // JSON-RPC 5xx ends the read also when a spec row names it. Since MAG-5248 item 5 a chain row's
 // verdict decides a 5xx's retry as it does a 2xx's, whether the family row or the spec row gives it
 // (TestClassifyDirectRPCError_A5xxWithAChainRowDecidesByTheBody). Solana's -32010 keeps main's
-// reading inside a 5xx until its ruling, and Solana's -32009 until MAG-5279 makes its row retryable
-// (common.ChainRowPendingInsideA5xx), from a spec row as from the family row: the read fails over.
+// reading inside a 5xx until its ruling (common.ChainRowPendingInsideA5xx), and Solana's -32009 is a
+// retryable not-found row since MAG-5279, from a spec row as from the family row: the read fails over.
 func TestA5xxCallersMistakeEndsTheReadAlsoWhenASpecRowNamesIt(t *testing.T) {
 	const chainID = "MAG5609RETRY"
 	registerSwitchChain(t, chainID, "SOLANA", true,

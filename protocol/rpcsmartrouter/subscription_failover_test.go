@@ -513,11 +513,11 @@ func TestSelectEndpoint_HeldOffEndpointIsTriedOnceTheReadyOneFailed(t *testing.T
 			cascade := manager.build([]*common.NodeUrl{{Url: heldOff}, {Url: ready}}, []*common.NodeUrl{{Url: backup}}, nil)
 			registry.RecordRateLimit(heldOff, heldOff, time.Minute)
 
-			ep, err := cascade.selectEndpoint(context.Background(), "client-1")
+			ep, err := cascade.selectEndpoint(context.Background(), "client-1", "")
 			require.NoError(t, err)
 			require.Equal(t, ready, ep.Url, "the ready primary goes first")
 
-			ep, err = cascade.selectUntriedEndpoint(context.Background(), "client-1", map[string]struct{}{ready: {}})
+			ep, err = cascade.selectUntriedEndpoint(context.Background(), "client-1", "", map[string]struct{}{ready: {}})
 			require.NoError(t, err)
 			require.Equal(t, heldOff, ep.Url, "with the ready primary tried, the held-off primary is next")
 		})
@@ -587,7 +587,7 @@ func TestSelectUntriedEndpoint_ReadsTheStickyAndTheRanksAmongTheUntried(t *testi
 						tried[manager.url(name)] = struct{}{}
 					}
 
-					ep, err := cascade.selectUntriedEndpoint(context.Background(), "client-1", tried)
+					ep, err := cascade.selectUntriedEndpoint(context.Background(), "client-1", "", tried)
 					if sc.want == "" {
 						require.EqualError(t, err, manager.exhausted)
 						return
@@ -657,7 +657,7 @@ func TestSubscribeWithFailover_DropsTheAffinityToAnEndpointThatFailed(t *testing
 			}
 
 			asked := 0
-			_, err := endpoints.subscribeWithFailover(ctx, client, primary[0], tc.write, func(_ context.Context, _ *common.NodeUrl) error {
+			_, err := endpoints.subscribeWithFailover(ctx, client, "", primary[0], tc.write, func(_ context.Context, _ *common.NodeUrl) error {
 				asked++
 				return tc.failure
 			})
@@ -684,7 +684,7 @@ func TestSubscribeWithFailover_APoolWithNoRoomKeepsTheAffinity(t *testing.T) {
 	endpoints.stickyStore.Set(client, &routersession.StickySession{Provider: primary[0].Url})
 
 	var asked []string
-	ep, err := endpoints.subscribeWithFailover(context.Background(), client, primary[0], false, func(_ context.Context, endpoint *common.NodeUrl) error {
+	ep, err := endpoints.subscribeWithFailover(context.Background(), client, "", primary[0], false, func(_ context.Context, endpoint *common.NodeUrl) error {
 		asked = append(asked, endpoint.Url)
 		if endpoint.Url == primary[0].Url {
 			return attemptNotSent(fmt.Errorf("failed to get WebSocket connection: %w", ErrNoFreeUpstreamConnection))
@@ -732,10 +732,10 @@ func TestSubscribeWithFailover_StopsAtTheRelayRetryLimit(t *testing.T) {
 			endpoints := newSubscriptionEndpoints("test", "no endpoints", wsFailoverChainID, primary, backup, nil)
 			endpoints.relayRetryLimit = tc.retryLimit
 
-			first, err := endpoints.selectEndpoint(context.Background(), "client-1")
+			first, err := endpoints.selectEndpoint(context.Background(), "client-1", "")
 			require.NoError(t, err)
 			var asked []string
-			ep, err := endpoints.subscribeWithFailover(context.Background(), "client-1", first, false, func(_ context.Context, endpoint *common.NodeUrl) error {
+			ep, err := endpoints.subscribeWithFailover(context.Background(), "client-1", "", first, false, func(_ context.Context, endpoint *common.NodeUrl) error {
 				asked = append(asked, endpoint.Url)
 				return fmt.Errorf("failed to get WebSocket connection: %w on %s", errors.New("websocket: bad handshake (HTTP status 503 Service Unavailable)"), endpoint.Url)
 			})
@@ -962,7 +962,7 @@ func TestSubscribeWithFailover_EndsWhenTheClientLeavesMidWalk(t *testing.T) {
 	defer leave()
 
 	var asked []string
-	_, err := endpoints.subscribeWithFailover(ctx, "client-1", primary[0], false, func(_ context.Context, endpoint *common.NodeUrl) error {
+	_, err := endpoints.subscribeWithFailover(ctx, "client-1", "", primary[0], false, func(_ context.Context, endpoint *common.NodeUrl) error {
 		asked = append(asked, endpoint.Url)
 		leave() // the client goes away while this attempt is out
 		return errors.New("websocket: bad handshake (HTTP status 503 Service Unavailable)")
@@ -1081,7 +1081,7 @@ func TestSubscribeWithFailover_TheWarningForAnEarlierAttemptCarriesTheGUID(t *te
 	endpoints := newSubscriptionEndpoints("test", "no endpoints", wsFailoverChainID, primary, nil, nil)
 	ctx := utils.WithUniqueIdentifier(context.Background(), 424242)
 
-	_, err := endpoints.subscribeWithFailover(ctx, "client-1", primary[0], false, func(_ context.Context, endpoint *common.NodeUrl) error {
+	_, err := endpoints.subscribeWithFailover(ctx, "client-1", "", primary[0], false, func(_ context.Context, endpoint *common.NodeUrl) error {
 		if endpoint.Url == primary[0].Url {
 			return fmt.Errorf("failed to get WebSocket connection: %w", errors.New("websocket: bad handshake (HTTP status 503 Service Unavailable)"))
 		}

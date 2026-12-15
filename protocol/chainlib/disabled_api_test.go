@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
+	"github.com/magma-Devs/smart-router/protocol/common"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	specutils "github.com/magma-Devs/smart-router/utils/keeper"
 	"github.com/stretchr/testify/require"
@@ -68,6 +69,7 @@ func TestDisabledApi_InheritedOverrideIsRefused(t *testing.T) {
 
 	_, err = parseJSONRPC(t, parser, "eth_sendTransaction")
 	require.ErrorContains(t, err, "api is disabled")
+	require.ErrorIs(t, err, common.APIDisabledError, "the listener refuses it with 400 REQUEST_REFUSED (MAG-5247)")
 
 	// The rest of the inherited spec is untouched, the write ETH1 keeps enabled included.
 	msg, err := parseJSONRPC(t, parser, "eth_sendRawTransaction")
@@ -87,6 +89,7 @@ func TestDisabledApi_InheritedOverrideIsRefused(t *testing.T) {
 	_, err = parser.ParseMsg("", []byte(`[{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]},{"jsonrpc":"2.0","id":2,"method":"eth_sendTransaction","params":[]}]`),
 		http.MethodPost, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
 	require.ErrorContains(t, err, "api is disabled")
+	require.ErrorIs(t, err, common.APIDisabledError)
 }
 
 // A method one collection disables and another serves stays served, whichever loads first.

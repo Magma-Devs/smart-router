@@ -45,9 +45,10 @@ import (
 // PRD §8.2 lets stand is declared in declaredDifferences.
 
 // familiesNotYetInSpecs are the family tables on main that Step 1 did not move into lava-specs:
-// they arrived after the PRD's baseline (Tron #781, Stellar #784, Aptos #829). Their tables are not
-// compared against spec rows until a step moves them; a chain of theirs is still compared wherever a
-// spec gives it rows. TestFamilyCheck_EveryFamilyTableIsComparedOrDeclared fails, in the required
+// they arrived after the PRD's baseline (Tron #781, Stellar #784, Aptos #829). They move into their
+// specs before reads (PRD §7 Step 2) and stay listed here until the tables are deleted, so the side
+// by side never compares them; a chain of theirs is still compared here wherever a spec gives it
+// rows. TestFamilyCheck_EveryFamilyTableIsComparedOrDeclared fails, in the required
 // unit tests, when main gains a family table listed in neither this nor SpecRowFamilies.
 var familiesNotYetInSpecs = []ChainFamily{ChainFamilyTron, ChainFamilyStellar, ChainFamilyAptos}
 
@@ -74,11 +75,47 @@ var interfaceTablesNotYetInSpecs = map[ChainFamily]map[TransportType]string{
 // CANTO stops inheriting), except its five disabled Cosmos roots, which no router serves and the
 // check leaves out. What is declared here now is a difference a lava-specs change makes on purpose,
 // with that change as its reason. A key runs through the family's verdict and the " (for example"
-// that follows it, so it covers that verdict and no longer one. A declaration that no longer matches
-// a difference fails, so the list can't go stale.
+// that follows it, so it covers that verdict and no longer one. A row's write verdict that no family
+// row gives has no example: its key runs through "give none", with the row's verdict inside it, so
+// it covers that verdict and no other. A declaration that no longer matches a difference fails, so
+// the list can't go stale.
 var declaredDifferences = map[string]string{
-	"CARDANO rest: spec row blockfrost.not_found gives class C3/not_found where the Cardano family gives NODE_DATA_NOT_HELD (for example":  blockfrostNotFoundDifference,
-	"CARDANOT rest: spec row blockfrost.not_found gives class C3/not_found where the Cardano family gives NODE_DATA_NOT_HELD (for example": blockfrostNotFoundDifference,
+	"CARDANO rest: spec row blockfrost.not_found gives class C3/not_found where the Cardano family gives NODE_DATA_NOT_HELD (for example":                            blockfrostNotFoundDifference,
+	"CARDANOT rest: spec row blockfrost.not_found gives class C3/not_found where the Cardano family gives NODE_DATA_NOT_HELD (for example":                           blockfrostNotFoundDifference,
+	"CARDANO rest: spec row cardano.all_inputs_spent gives CHAIN_DOUBLE_SPEND where the Cardano family gives USER_INVALID_REQUEST (for example":                      cardanoAllInputsSpentDifference,
+	"CARDANOT rest: spec row cardano.all_inputs_spent gives CHAIN_DOUBLE_SPEND where the Cardano family gives USER_INVALID_REQUEST (for example":                     cardanoAllInputsSpentDifference,
+	"TEZOS rest: spec row tezos.invalid_signature gives CHAIN_INVALID_SIGNATURE where the Tezos family gives NODE_INTERNAL_ERROR (for example":                       tezosInvalidSignatureDifference,
+	"TEZOS rest: spec row tezos.invalid_signature gives CHAIN_INVALID_SIGNATURE where the Tezos family gives USER_INVALID_REQUEST (for example":                      tezosInvalidSignatureDifference,
+	"TEZOS: row tezos.invalid_signature gives a write verdict (refused_it); the Tezos family's rows give none":                                                       tezosInvalidSignatureWriteDifference,
+	"TEZOST rest: spec row tezos.invalid_signature gives CHAIN_INVALID_SIGNATURE where the Tezos family gives NODE_INTERNAL_ERROR (for example":                      tezosInvalidSignatureDifference,
+	"TEZOST rest: spec row tezos.invalid_signature gives CHAIN_INVALID_SIGNATURE where the Tezos family gives USER_INVALID_REQUEST (for example":                     tezosInvalidSignatureDifference,
+	"TEZOST: row tezos.invalid_signature gives a write verdict (refused_it); the Tezos family's rows give none":                                                      tezosInvalidSignatureWriteDifference,
+	"XLM rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives CHAIN_MEMPOOL_FULL (for example":                              stellarBadSequenceDifference,
+	"XLM rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives CHAIN_TX_REJECTED (for example":                               stellarBadSequenceDifference,
+	"XLM rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives USER_INVALID_REQUEST (for example":                            stellarBadSequenceDifference,
+	"XLMT rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives CHAIN_MEMPOOL_FULL (for example":                             stellarBadSequenceDifference,
+	"XLMT rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives CHAIN_TX_REJECTED (for example":                              stellarBadSequenceDifference,
+	"XLMT rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives USER_INVALID_REQUEST (for example":                           stellarBadSequenceDifference,
+	"BTC rest: spec row bitcoin.rest_already_in_block_chain gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST (for example":   bitcoinRESTBroadcastDifference,
+	"BTC rest: spec row bitcoin.rest_already_in_utxo_set gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST (for example":      bitcoinRESTBroadcastDifference,
+	"BTC rest: spec row bitcoin.rest_inputs_missing_or_spent gives CHAIN_BITCOIN_VERIFY_ERROR where the Bitcoin family gives USER_INVALID_REQUEST (for example":      bitcoinRESTBroadcastDifference,
+	"BTC rest: spec row bitcoin.rest_tx_decode_failed gives CHAIN_BITCOIN_DESERIALIZATION_ERROR where the Bitcoin family gives USER_INVALID_REQUEST (for example":    bitcoinRESTBroadcastDifference,
+	"BTCT rest: spec row bitcoin.rest_already_in_block_chain gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST (for example":  bitcoinRESTBroadcastDifference,
+	"BTCT rest: spec row bitcoin.rest_already_in_utxo_set gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST (for example":     bitcoinRESTBroadcastDifference,
+	"BTCT rest: spec row bitcoin.rest_inputs_missing_or_spent gives CHAIN_BITCOIN_VERIFY_ERROR where the Bitcoin family gives USER_INVALID_REQUEST (for example":     bitcoinRESTBroadcastDifference,
+	"BTCT rest: spec row bitcoin.rest_tx_decode_failed gives CHAIN_BITCOIN_DESERIALIZATION_ERROR where the Bitcoin family gives USER_INVALID_REQUEST (for example":   bitcoinRESTBroadcastDifference,
+	"BTCT4 rest: spec row bitcoin.rest_already_in_block_chain gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST (for example": bitcoinRESTBroadcastDifference,
+	"BTCT4 rest: spec row bitcoin.rest_already_in_utxo_set gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST (for example":    bitcoinRESTBroadcastDifference,
+	"BTCT4 rest: spec row bitcoin.rest_inputs_missing_or_spent gives CHAIN_BITCOIN_VERIFY_ERROR where the Bitcoin family gives USER_INVALID_REQUEST (for example":    bitcoinRESTBroadcastDifference,
+	"BTCT4 rest: spec row bitcoin.rest_tx_decode_failed gives CHAIN_BITCOIN_DESERIALIZATION_ERROR where the Bitcoin family gives USER_INVALID_REQUEST (for example":  bitcoinRESTBroadcastDifference,
+	"BCH rest: spec row bitcoin.rest_already_in_block_chain gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST (for example":   bitcoinRESTBroadcastDifference,
+	"BCH rest: spec row bitcoin.rest_already_in_utxo_set gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST (for example":      bitcoinRESTBroadcastDifference,
+	"BCH rest: spec row bitcoin.rest_inputs_missing_or_spent gives CHAIN_BITCOIN_VERIFY_ERROR where the Bitcoin family gives USER_INVALID_REQUEST (for example":      bitcoinRESTBroadcastDifference,
+	"BCH rest: spec row bitcoin.rest_tx_decode_failed gives CHAIN_BITCOIN_DESERIALIZATION_ERROR where the Bitcoin family gives USER_INVALID_REQUEST (for example":    bitcoinRESTBroadcastDifference,
+	"BCHT rest: spec row bitcoin.rest_already_in_block_chain gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST (for example":  bitcoinRESTBroadcastDifference,
+	"BCHT rest: spec row bitcoin.rest_already_in_utxo_set gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST (for example":     bitcoinRESTBroadcastDifference,
+	"BCHT rest: spec row bitcoin.rest_inputs_missing_or_spent gives CHAIN_BITCOIN_VERIFY_ERROR where the Bitcoin family gives USER_INVALID_REQUEST (for example":     bitcoinRESTBroadcastDifference,
+	"BCHT rest: spec row bitcoin.rest_tx_decode_failed gives CHAIN_BITCOIN_DESERIALIZATION_ERROR where the Bitcoin family gives USER_INVALID_REQUEST (for example":   bitcoinRESTBroadcastDifference,
 }
 
 // blockfrostNotFoundDifference is lava-specs #246's: CARDANO, and CARDANOT through its import, read
@@ -87,6 +124,53 @@ var declaredDifferences = map[string]string{
 // verdict changes only when Cardano moves to the reads stage.
 const blockfrostNotFoundDifference = "lava-specs #246: Blockfrost's documented not-found 404 is CHAIN_CARDANO_NOT_FOUND " +
 	"(C3, not_found), not NODE_DATA_NOT_HELD; the router acts on it from the reads stage on"
+
+// cardanoAllInputsSpentDifference is lava-specs #271's: CARDANO, and CARDANOT through its import, read
+// Blockfrost's 400 from POST /tx/submit whose message carries the Conway mempool rule's "All inputs
+// are spent" as CHAIN_DOUBLE_SPEND, where the Cardano family reads the 400 as USER_INVALID_REQUEST.
+// Neither verdict is retried, and both forward the node's answer. The row is a write row, so the
+// router acts on it only at stage all.
+const cardanoAllInputsSpentDifference = "lava-specs #271: Blockfrost's 400 saying all inputs are spent is " +
+	"CHAIN_DOUBLE_SPEND instead of USER_INVALID_REQUEST; the router acts on it from stage all on"
+
+// tezosInvalidSignatureDifference is lava-specs #272's: TEZOS, and TEZOST through its import, read
+// Octez's refusal of an injected operation, "The operation signature is invalid", as
+// CHAIN_INVALID_SIGNATURE, which leaves the url blameless. The Tezos family reads the 500 Octez
+// answers with as NODE_INTERNAL_ERROR, which counts against the url (EndpointAtFault), and the same
+// text under a 400 as USER_INVALID_REQUEST: the row names no status, so the check compares both. The
+// injection is a write, sent to every provider at once and never again, so the verdicts differ in
+// blame, not in a retry. The row is a write row, so the router acts on it only at stage all.
+const tezosInvalidSignatureDifference = "lava-specs #272: Octez's injection refusal for an invalid signature is " +
+	"CHAIN_INVALID_SIGNATURE instead of NODE_INTERNAL_ERROR (its 500) or USER_INVALID_REQUEST (a 400); " +
+	"the router acts on it from stage all on"
+
+// tezosInvalidSignatureWriteDifference is lava-specs #286's: product ruled Octez's refusal of an
+// operation whose signature is invalid a refused write, so the tezos.invalid_signature row gives
+// refused_it on TEZOS, and on TEZOST through its import, where no family row gives a write verdict
+// (Step 1 moved the family tables as they are). The verdict acts only once TEZOS lists rest in
+// write_rows, from stage all on.
+const tezosInvalidSignatureWriteDifference = "lava-specs #286: product's refused_it verdict for Octez's invalid-signature refusal; " +
+	"it acts only once TEZOS lists rest in write_rows, from stage all on"
+
+// stellarBadSequenceDifference is lava-specs #273's: XLM, and XLMT through its import, read Horizon's
+// tx_bad_seq result code in a 400 from POST /transactions as CHAIN_INVALID_SEQUENCE, the verdict
+// stellar-rpc's "ERROR txBAD_SEQ" already gets, where the Stellar family reads the 400 as
+// USER_INVALID_REQUEST. The check also builds replies that pair the row's code with the family's
+// texts, which only rpcInterfaceMessages.CheckStellarResponseError writes, for a stellar-rpc
+// sendTransaction reply (TRY_AGAIN_LATER and ERROR); the row's code wins there too, and a Horizon reply
+// never carries them. POST /transactions is a write, so the router acts on the row only at stage all.
+const stellarBadSequenceDifference = "lava-specs #273: Horizon's tx_bad_seq in a 400 from POST /transactions is " +
+	"CHAIN_INVALID_SEQUENCE instead of the Stellar family's verdicts; the router acts on it from stage all on"
+
+// bitcoinRESTBroadcastDifference is lava-specs #252's: BTC, and BTCT, BTCT4, BCH and BCHT through their
+// imports, read bitcoind's words in a 400 from POST /tx/send (Blockdaemon's Universal API relays the
+// node's refusal there) as the verdict their JSON-RPC rows give, where the Bitcoin family reads the 400
+// as USER_INVALID_REQUEST. Both verdicts are C2. The rows are writes, so the router acts on them only
+// at stage all, and before then each hit counts as a write mismatch. The family check never reads the
+// stage: these declarations go stale only when the Bitcoin family table gives the same verdicts, or
+// the rows leave lava-specs.
+const bitcoinRESTBroadcastDifference = "lava-specs #252: bitcoind's refusal in a 400 from POST /tx/send gets its JSON-RPC rows' " +
+	"verdict (C2) instead of USER_INVALID_REQUEST (C2); the router acts on it from stage all on"
 
 // applyDeclaredDifferences drops the differences a declaration covers, and returns the declarations
 // that covered none.
@@ -761,6 +845,42 @@ func TestLavaSpecRowsMatchTheRouterFamilies(t *testing.T) {
 	if len(stale) > 0 {
 		t.Errorf("these declared differences no longer occur; remove them from declaredDifferences:\n  %s", strings.Join(stale, "\n  "))
 	}
+
+	t.Run("row classes pending in lava-specs", func(t *testing.T) {
+		for _, stale := range staleRowClassesPending(catalog, RowClassesPendingInLavaSpecs) {
+			t.Errorf("every lava-specs row naming %s now gives its registered class, or none names it. Remove its entry from "+
+				"RowClassesPendingInLavaSpecs (protocol/common/row_classes_pending.go), and what the entry names: %s",
+				stale, RowClassesPendingInLavaSpecs[stale].Change)
+		}
+	})
+}
+
+// staleRowClassesPending are the entries of pending (RowClassesPendingInLavaSpecs) no error row in
+// catalog still covers: none names the verdict giving the class and reason the entry says.
+func staleRowClassesPending(catalog map[string]spectypes.Spec, pending map[string]RowClassPending) []string {
+	covered := map[string]bool{}
+	for index := range catalog {
+		errors := catalog[index].Errors
+		if !errors.Readable() {
+			continue
+		}
+		for _, row := range errors.Rows {
+			if row == nil || row.Answer {
+				continue
+			}
+			if entry, ok := pending[row.Error]; ok && row.Class == entry.Class && row.Reason == entry.Reason {
+				covered[row.Error] = true
+			}
+		}
+	}
+	var stale []string
+	for name := range pending {
+		if !covered[name] {
+			stale = append(stale, name)
+		}
+	}
+	slices.Sort(stale)
+	return stale
 }
 
 // familyRowsAsSpecRows are spec rows equal to family's table on main, in its order, the

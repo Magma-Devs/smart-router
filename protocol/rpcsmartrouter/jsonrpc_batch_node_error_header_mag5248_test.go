@@ -75,3 +75,64 @@ func TestBatch_TheNodeErrorHeaderFollowsHowTheBatchIsFiled_MAG5248(t *testing.T)
 		})
 	}
 }
+
+// A read batch the router files as a provider's fault (C5) reaches the client as the node's reply,
+// with router-identified-node-error, when no provider answers it, read through a real listener and
+// router with one provider (a batch is asked of one provider by default). The strike follows #914:
+// held, so not counted when no other provider answers, when the reply carries the node's own error
+// object, and counted at once when it carries none.
+//
+//   - J2 (Avi 2026-12-15, 956-6): a reply of the batch's shape whose element holds neither result nor
+//     error. The sender reads it element by element (common.RelayResult.BatchReading), so it carries
+//     the header, as the header table puts it "on a composite, when any element is not C1", though
+//     that element is no JSON-RPC reply (identifiedNodeError). It carries no error object: a strike
+//     at once.
+//   - 956-8 (Avi 2026-12-15): a reply not of the batch's shape (markUnpairedReply), NODE_MALFORMED_REPLY.
+//     The router answers in a node's place only where R-C's closed list says (R-A), so the client
+//     gets the node's reply (R-K), not the router's own error.
+func TestBatch_AReadBatchFiledAsAProvidersFaultIsTheNodesReplyWithTheHeader_MAG5248(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	originalTimeout := common.DefaultTimeout
+	common.DefaultTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { common.DefaultTimeout = originalTimeout })
+
+	jsonrpc, tendermint := failedReplyInterfaces()[0], failedReplyInterfaces()[2]
+	require.Equal(t, "jsonrpc", jsonrpc.name)
+	require.Equal(t, "tendermintrpc", tendermint.name)
+
+	const (
+		readBatch       = `[{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]},{"jsonrpc":"2.0","id":2,"method":"eth_chainId","params":[]}]`
+		tendermintBatch = `[{"jsonrpc":"2.0","id":1,"method":"status","params":{}},{"jsonrpc":"2.0","id":2,"method":"net_info","params":{}}]`
+	)
+	for _, tc := range []struct {
+		name    string
+		iface   failedReplyInterface
+		request string
+		reply   string
+		strikes uint64
+	}{
+		{"J2: an element with neither result nor error, in a reply of the batch's shape", jsonrpc, readBatch, `[{"jsonrpc":"2.0","id":1,"result":"0x10"},{"jsonrpc":"2.0","id":2}]`, 1},
+		{"geth's batch too large under the first id", jsonrpc, readBatch, `[{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"batch too large"}}]`, 0},
+		{"geth's batch too large under id null", jsonrpc, readBatch, `[{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"batch too large"}}]`, 0},
+		{"an error element under an id the batch did not send", jsonrpc, readBatch, `[{"jsonrpc":"2.0","id":1,"result":"0x10"},{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"internal error"}}]`, 0},
+		{"a short array of results only", jsonrpc, readBatch, `[{"jsonrpc":"2.0","id":1,"result":"0x10"}]`, 1},
+		{"Tendermint RPC: a short array with an error", tendermint, tendermintBatch, `[{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"batch too large"}}]`, 0},
+		{"Tendermint RPC: a short array of results only", tendermint, tendermintBatch, `[{"jsonrpc":"2.0","id":1,"result":{}}]`, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			iface := tc.iface
+			iface.body = tc.request
+			send, endpoints := startFailedReplyRouterWithEndpoints(t, iface, answeringUpstream(t, http.StatusOK, tc.reply, "application/json"))
+			read := send()
+			require.Equal(t, http.StatusOK, read.status, "the node's status")
+			require.JSONEq(t, tc.reply, read.body, "the client gets the node's reply as it came, not the router's own error")
+			require.Equal(t, "true", read.nodeError, "router-identified-node-error")
+			require.Eventually(t, func() bool { return endpoints[0].ConnectionRefusals == tc.strikes }, time.Second, 10*time.Millisecond,
+				"strikes: %d", endpoints[0].ConnectionRefusals)
+			time.Sleep(100 * time.Millisecond)
+			require.Equal(t, tc.strikes, endpoints[0].ConnectionRefusals, "held with an error object, at once without one")
+		})
+	}
+}

@@ -20,13 +20,16 @@ import (
 // readFaultHolder holds, for one client request, the endpoint strikes of the read faults its attempts
 // got that another provider may answer: a GraphQL read's fault from an errors document (MAG-5417,
 // rpcInterfaceMessages.ReadFaultInErrorsDocument), a JSON-RPC or Tendermint RPC error object or a
-// REST JSON error body the node wrote as its own error document (readFaultInErrorsDocument), a batch
-// reply that is not the batch's shape but carries the node's error object
-// (readFaultInMismatchedBatchReply), a REST read's 2xx that is not the node's answer, and a redirect
-// the REST sender did not follow (MAG-5254; heldReadFault, routersession.ErrRedirectNotFollowed).
+// REST JSON error body the node wrote as its own error document (readFaultInErrorsDocument; a read
+// batch reply that is not the batch's shape but carries the node's error object is one,
+// markUnpairedReply), a REST read's 2xx that is not the node's answer, and a REST read's redirect
+// the sender did not follow (MAG-5254; heldReadFault, restReadRedirectNotFollowed).
 //
 // Such a fault counts toward --bench-after only once another provider has answered the same
-// request: then this provider failed a read another one served, which is what the count is for.
+// request: then this provider failed a read another one served, which is what the count is for. A
+// not-found the not-found rule treats as the answer is such an answer too, as the relay processor
+// counts it (relaycore.WithNotFoundAnswerHook, MAG-6332), unless the request itself carries a
+// not-found row's words (common.RequestCarriesNotFoundWords).
 // When no provider answers, the request failed the same way everywhere, and no provider is
 // counted for it. A strike held when an answer arrives is applied then, once; a fault that arrives
 // after an answer (a hedge's slower attempt) is not held and counts at once. Every other part of a
@@ -88,8 +91,9 @@ func (h *readFaultHolder) onlyHeldFaults() bool {
 	return !h.answered && h.heldCount > 0 && h.otherFailures == 0
 }
 
-// answer records that a provider answered the request, and applies every strike held so far, each
-// once. Later faults of the same request then count at once (hold returns false).
+// answer records that a provider answered the request, with data or with a not-found the not-found
+// rule treats as the answer, and applies every strike held so far, each once. Later faults of the
+// same request then count at once (hold returns false).
 func (h *readFaultHolder) answer() {
 	if h == nil {
 		return
@@ -144,10 +148,22 @@ func readFaultHolderOf(ctx context.Context) *readFaultHolder {
 // heldReadFault reports whether a node error result is a read fault a readFaultHolder holds: a read's
 // fault the node wrote as its own error document (readFaultInErrorsDocument), or a REST read's 2xx
 // that is not the node's answer (rpcInterfaceMessages.RestMessage.IsNotTheNodesAnswer, MAG-5254).
-// apiInterface is the interface the request came in on. A redirect the REST sender did not follow is
-// held on the relay's error path instead.
+// apiInterface is the interface the request came in on. A redirect the REST sender did not follow on
+// a read is held on the relay's error path instead (restReadRedirectNotFollowed).
 func heldReadFault(apiInterface string, chainMessage chainlib.ChainMessage, result *common.RelayResult) bool {
 	return readFaultInErrorsDocument(apiInterface, chainMessage, result) || restReadNotTheNodesAnswer(chainMessage, result)
+}
+
+// restReadRedirectNotFollowed reports whether err ends a REST read's attempt on a redirect the sender
+// did not follow (routersession.ErrRedirectNotFollowed, MAG-5254): a read fault the holder holds. A
+// write's or a broadcast's redirect is not held: its strike counts at once, as every other write
+// failure's does (MAG-6236). A write's copy may also have run (unclearWriteOutcomeFor).
+func restReadRedirectNotFollowed(chainMessage chainlib.ChainMessage, err error) bool {
+	if chainMessage == nil || !errors.Is(err, routersession.ErrRedirectNotFollowed) {
+		return false
+	}
+	restMessage, ok := chainMessage.GetRPCMessage().(*rpcInterfaceMessages.RestMessage)
+	return ok && restMessage.IsRead()
 }
 
 // restReadNotTheNodesAnswer reports whether result is a REST read's 2xx that is not the node's answer.
@@ -167,9 +183,10 @@ func restReadNotTheNodesAnswer(chainMessage chainlib.ChainMessage, result *commo
 //     is a write).
 //   - JSON-RPC and Tendermint RPC: a JSON-RPC reply that carries an error object, alone or in a
 //     batch (rpcInterfaceMessages.IsJsonrpcErrorReply), as the sender kept it: inside a 2xx or a
-//     4xx, or a Tendermint GET's under a 500. A JSON-RPC POST's 5xx reaches the error arm instead
-//     (readFaultInServerErrorDocument), and so does a batch reply that is not the batch's shape
-//     (readFaultInMismatchedBatchReply).
+//     4xx, or a Tendermint GET's under a 500. A read batch's 2xx that is not the batch's shape is
+//     one when it carries the node's error object (geth's array of one -32600, an error element
+//     under an id the batch did not send; markUnpairedReply), and a short array of results is not.
+//     A JSON-RPC POST's 5xx reaches the error arm instead (readFaultInServerErrorDocument).
 //   - REST: a JSON object body the sender kept as the node's reply: under a 2xx or a 4xx, or a 5xx
 //     the registry does not read as a gateway's. A REST 502 or 504 fails on its status before this
 //     is asked, and counts at once.
@@ -218,21 +235,6 @@ func readFaultInServerErrorDocument(apiInterface string, chainMessage chainlib.C
 		rpcInterfaceMessages.IsJsonrpcErrorReply(httpErr.Body)
 }
 
-// readFaultInMismatchedBatchReply reports whether err, a read's failure filed as the endpoint's
-// fault, is a 2xx batch reply that is not the batch's shape (NODE_MALFORMED_REPLY) but carries the
-// node's own JSON-RPC error object (batchReplyMismatchError): geth's "batch too large" array of one
-// -32600, or an error element under an id the batch did not send. The JSON-RPC sender, which serves
-// JSON-RPC and Tendermint RPC POSTs, fails such an attempt, so the fault reaches the error arm, not
-// the reply's; it is held as the same error object in a reply of the batch's shape is
-// (readFaultInErrorsDocument). A reply not of the batch's shape that carries no error object (a short
-// array of results) is no error document, and counts at once. A write batch answered by one error
-// element for the whole batch is no mismatch at all: the sender reads it as the node's error reply
-// (writeBatchRefusedWhole; MAG-5248, 956-13).
-func readFaultInMismatchedBatchReply(chainMessage chainlib.ChainMessage, err error) bool {
-	var mismatch *batchReplyMismatchError
-	return errors.As(err, &mismatch) && mismatch.errorDocument && isReadRequest(chainMessage)
-}
-
 // isReadRequest reports whether chainMessage is a read: its api is known and is not stateful, the
 // category writes are routed by.
 func isReadRequest(chainMessage chainlib.ChainMessage) bool {
@@ -246,7 +248,8 @@ func isReadRequest(chainMessage chainlib.ChainMessage) bool {
 // decidingAttemptRead reports whether chainMessage is a read that may make a deciding attempt: a read
 // (isReadRequest) that, on REST, is neither a write nor a broadcast (RestMessage.IsRead). A broadcast
 // the spec does not list, a POST to Cosmos SDK's broadcast path, is relayed and retried as a read,
-// and a fault of it can be held (a redirect not followed is held on any request), but it sends a
+// and a fault of it can be held (a JSON error body the node wrote, readFaultInErrorsDocument; a
+// redirect not followed is held on a read only, restReadRedirectNotFollowed), but it sends a
 // transaction: it makes no attempt past its retry budget.
 func decidingAttemptRead(chainMessage chainlib.ChainMessage) bool {
 	if !isReadRequest(chainMessage) {

@@ -177,9 +177,9 @@ func TestClassifyDirectRPCError_A5xxWithAChainRowDecidesByTheBody(t *testing.T) 
 	}
 }
 
-// Solana's -32009 inside a 5xx fails over, as on main, before MAG-5279 makes its row retryable and
-// after: until then its row is held at the status's reading (common.ChainRowPendingInsideA5xx), and
-// from then on its own verdict fails over. The body still decides the endpoint's health.
+// Solana's -32009 inside a 5xx fails over, as on main: since MAG-5279 its row is a retryable not-found
+// row, so its own verdict fails over, and common.ChainRowPendingInsideA5xx no longer holds it. The
+// body still decides the endpoint's health.
 func TestClassifyDirectRPCError_SolanasSlotMissingInsideA5xxFailsOver_MAG5248(t *testing.T) {
 	for _, body := range []string{
 		`{"jsonrpc":"2.0","id":1,"error":{"code":-32009,"message":"Slot 1 was skipped, or missing in long-term storage"}}`,

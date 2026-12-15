@@ -5,6 +5,7 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -61,7 +62,8 @@ const (
 	EndpointChainTrackerStopped       EndpointChainTrackerState = "stopped"
 	// EndpointChainTrackerNotTrackedByDesign is the state of a url that has no tracker on
 	// purpose: its add-on-only or explicit subscription-only collection has no way
-	// to read the head. See EndpointMonitor.untracked.
+	// to read the head, or its methods list leaves out the method the head is read with.
+	// See EndpointMonitor.untracked.
 	EndpointChainTrackerNotTrackedByDesign EndpointChainTrackerState = "not_tracked_by_design"
 )
 
@@ -93,6 +95,9 @@ type EndpointMonitor struct {
 	// for the life of the url, so none is created.
 	// An explicit WS-ONLY connection on a custom-head chain is also held here: the
 	// fixed unary head request is outside its subscription-only surface (MAG-5934).
+	// So is a url whose `methods` list leaves out the method the head is read with, while another
+	// url of its provider entry reads the head: the router sends such a url only the methods the
+	// list names, and the entry's head comes from that url (MAG-5861).
 	// The decision (and its one log line) happens once per url instead of once per relay. Guarded by mu;
 	// a url is in at most one of trackers and untracked.
 	//
@@ -509,7 +514,15 @@ func (m *EndpointMonitor) GetOrCreateTracker(
 	if _, settled := shapes[headlessShape(endpoint)]; settled {
 		return nil, nil
 	}
-	if m.hasNoHeadByDesign(endpoint) {
+	noHead := m.hasNoHeadByDesign(endpoint)
+	leftOutMethod, leftOut := "", false
+	if !noHead {
+		leftOutMethod, leftOut = m.headMethodLeftOut(endpoint)
+		// With no other url of the provider entry reading the head, the url is polled as any
+		// url is: the provider's head comes from nowhere else.
+		leftOut = leftOut && m.headReadBySibling(endpoint)
+	}
+	if noHead || leftOut {
 		if untracked {
 			// Another endpoint on a url already held as not tracked: same decision, no new line.
 			shapes[headlessShape(endpoint)] = struct{}{}
@@ -518,12 +531,21 @@ func (m *EndpointMonitor) GetOrCreateTracker(
 		m.untracked[endpointURL] = map[string]struct{}{headlessShape(endpoint): {}}
 		m.trackerStates[endpointURL] = EndpointChainTrackerNotTrackedByDesign
 		delete(m.trackerLastErrors, endpointURL)
-		utils.FormatInfo("no ChainTracker for endpoint: its served collections declare no way to read the head",
-			utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
-			utils.LogAttr("chainID", m.chainID),
-			utils.LogAttr("apiInterface", m.apiInterface),
-			utils.LogAttr("addons", sortedAddons(endpoint)),
-		)
+		if leftOut {
+			utils.FormatInfo("no ChainTracker for endpoint: its methods list leaves out the method the head is read with, and another url of its provider reads the head",
+				utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
+				utils.LogAttr("chainID", m.chainID),
+				utils.LogAttr("apiInterface", m.apiInterface),
+				utils.LogAttr("method", leftOutMethod),
+			)
+		} else {
+			utils.FormatInfo("no ChainTracker for endpoint: its served collections declare no way to read the head",
+				utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
+				utils.LogAttr("chainID", m.chainID),
+				utils.LogAttr("apiInterface", m.apiInterface),
+				utils.LogAttr("addons", sortedAddons(endpoint)),
+			)
+		}
 		return nil, nil
 	}
 	// untracked here means: the url was held as not tracked for an endpoint that serves only
@@ -748,6 +770,56 @@ func (m *EndpointMonitor) hasNoHeadByDesign(endpoint *routersession.Endpoint) bo
 	return !ok
 }
 
+// headMethodLeftOut is the method the url's tracker would read the head with, when the url's
+// `methods` list leaves it out (MAG-5861). The router sends such a url only the methods its list
+// names, so a tracker would send it a method it was told the url does not take, and the url's
+// node, answering only those, would fail every poll. The url gets no tracker, as a url whose
+// collections declare no head request gets none.
+//
+// The method is the one the poller asks: a custom wrapper's own request (CustomHeadMethod), else
+// the GET_BLOCKNUM directive of the collections the url serves (EndpointPoller.FetchLatestBlockNum).
+// A url with no list, or a spec with no head request, is left to the tracker as before.
+func (m *EndpointMonitor) headMethodLeftOut(endpoint *routersession.Endpoint) (string, bool) {
+	if endpoint == nil || len(endpoint.Methods) == 0 || m.chainParser == nil {
+		return "", false
+	}
+	method, custom := chaintracker.CustomHeadMethod(m.chainID)
+	if !custom {
+		parsing, _, ok := m.chainParser.GetParsingByTagForCollection(spectypes.FUNCTION_TAG_GET_BLOCKNUM, sortedAddons(endpoint), endpoint.InternalPath, endpoint.ServesBaseCollection())
+		if !ok || parsing == nil || parsing.ApiName == "" {
+			return "", false
+		}
+		method = parsing.ApiName
+	}
+	if _, listed := endpoint.Methods[method]; listed {
+		return "", false
+	}
+	return method, true
+}
+
+// headReadBySibling reports whether another url of the endpoint's provider entry reads the head
+// (routersession.LinkProviderSiblings): one the monitor tracks, or one it would track, since it has
+// a head and its methods list, if it has one, takes the head method. When every url of the entry
+// that has a head leaves the head method out, the first of them in configured order reads it for
+// the rest (EntryPosition), whichever of them the monitor is asked about first. Called with mu held.
+func (m *EndpointMonitor) headReadBySibling(endpoint *routersession.Endpoint) bool {
+	return slices.ContainsFunc(endpoint.Siblings(), func(sibling *routersession.Endpoint) bool {
+		if sibling == nil || sibling.NetworkAddress == endpoint.NetworkAddress {
+			return false
+		}
+		if _, tracked := m.trackers[sibling.NetworkAddress]; tracked {
+			return true
+		}
+		if m.hasNoHeadByDesign(sibling) {
+			return false
+		}
+		if _, leftOut := m.headMethodLeftOut(sibling); !leftOut {
+			return true
+		}
+		return sibling.EntryPosition() < endpoint.EntryPosition()
+	})
+}
+
 // IsUntrackedByDesign reports whether the url has no tracker on purpose (see untracked).
 // The probe loop reads it to leave such a url out of its provider's sample: it has no polls
 // to be judged by, and "never polled" must not read as "dead".
@@ -776,9 +848,12 @@ func (m *EndpointMonitor) IsSettledUntracked(endpoint *routersession.Endpoint) b
 	return settled
 }
 
-// headlessShape is what hasNoHeadByDesign's answer depends on, beside the url: whether the
-// endpoint serves the base collection, its add-ons and its internal path. Two endpoints on one
-// url with the same shape get the same answer.
+// headlessShape is what hasNoHeadByDesign's and headMethodLeftOut's answers depend on, beside the
+// url: whether the endpoint serves the base collection, its add-ons, its internal path, its
+// methods list and, with a list, the urls of its provider entry and its place among them
+// (headReadBySibling). Two endpoints
+// on one url with the same shape get the same answer; an entry rebuilt without the url that read
+// its head is another shape, and is decided again.
 func headlessShape(endpoint *routersession.Endpoint) string {
 	if endpoint == nil {
 		return ""
@@ -787,7 +862,15 @@ func headlessShape(endpoint *routersession.Endpoint) string {
 	if endpoint.ServesBaseCollection() {
 		base = "base"
 	}
-	return base + "|" + strings.Join(sortedAddons(endpoint), ",") + "|" + endpoint.InternalPath
+	methods := slices.Sorted(maps.Keys(endpoint.Methods))
+	siblings := make([]string, 0, len(endpoint.Siblings()))
+	for _, sibling := range endpoint.Siblings() {
+		if sibling != nil {
+			siblings = append(siblings, sibling.NetworkAddress)
+		}
+	}
+	slices.Sort(siblings)
+	return base + "|" + strings.Join(sortedAddons(endpoint), ",") + "|" + endpoint.InternalPath + "|" + strings.Join(methods, ",") + "|" + strings.Join(siblings, ",") + "|" + strconv.Itoa(endpoint.EntryPosition())
 }
 
 func (m *EndpointMonitor) startTrackerWithRetry(tracker chaintracker.IChainTracker, trackerCtx context.Context, endpointURL string) {
