@@ -1368,17 +1368,18 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 	}
 
 	// No active subscription found, create new one
-	// Select best endpoint using sticky session, optimizer, or first available
+	// Select best endpoint using sticky session, optimizer, or first available. The subscribe api's
+	// name is matched against each url's methods list, as a relay's is (MAG-5678).
 	var selectedEndpoint *common.NodeUrl
 	var walk *subscribeWalk
 	if missed != nil && !isWrite {
 		// The replacement's failed attempts count as this client's own: its walk goes on past them,
 		// or ends with the last one's error where the walk would have ended (selectPastWalk).
-		selectedEndpoint, walk, err = dwsm.selectPastWalk(ctx, clientKey, missed)
+		selectedEndpoint, walk, err = dwsm.selectPastWalk(ctx, clientKey, subscribeMethod, missed)
 		if err != nil {
 			return dwsm.openFailed(ctx, hashedParams, clientKey, holder, safeChannelSender, repliesChannel, requestID, err)
 		}
-	} else if selectedEndpoint, err = dwsm.selectEndpoint(ctx, clientKey); err != nil {
+	} else if selectedEndpoint, err = dwsm.selectEndpoint(ctx, clientKey, subscribeMethod); err != nil {
 		// Selection's one error is its own sentence that no endpoint is left (selectUntriedEndpoint),
 		// which names none, so the client is told it when no live subscription takes it.
 		return dwsm.openFailed(ctx, hashedParams, clientKey, holder, safeChannelSender, repliesChannel, requestID,
@@ -1410,7 +1411,7 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 	firstURL := selectedEndpoint.Url
 	liveOnURL := false
 	var lastAttemptErr error
-	selectedEndpoint, err = dwsm.continueSubscribeWalk(ctx, clientKey, selectedEndpoint, isWrite, walk, func(_ context.Context, endpoint *common.NodeUrl) (err error) {
+	selectedEndpoint, err = dwsm.continueSubscribeWalk(ctx, clientKey, subscribeMethod, selectedEndpoint, isWrite, walk, func(_ context.Context, endpoint *common.NodeUrl) (err error) {
 		// A client walks only for params that had no live subscription when it arrived (joinAtOnce),
 		// but one can open meanwhile, another client's or a replacement, and the walk, moving on past a
 		// url that could not take the subscription, can reach its url. A second one there would be a
@@ -2074,7 +2075,14 @@ func (dwsm *DirectWSSubscriptionManager) checkForActiveSubscriptionAndConnect(
 // holds dwsm.lock.
 func (dwsm *DirectWSSubscriptionManager) joinableNowLocked(hashedParams string) *directActiveSubscription {
 	joinable := dwsm.joinableSubscriptions[hashedParams]
-	activeSub, found := joinableNow(&dwsm.subscriptionEndpoints, joinable, dwsm.liveSubscriptions[hashedParams], upstreamURLOf)
+	live := dwsm.liveSubscriptions[hashedParams]
+	// Every live subscription for these params was opened with one subscribe method: the params
+	// key is read off it.
+	method := ""
+	if len(live) > 0 {
+		method = live[0].subscribeMethod
+	}
+	activeSub, found := joinableNow(&dwsm.subscriptionEndpoints, method, joinable, live, upstreamURLOf)
 	if joinable != nil && (!found || activeSub != joinable) {
 		dwsm.displaceSubscriptionLocked(joinable)
 	}
@@ -2173,7 +2181,7 @@ func (dwsm *DirectWSSubscriptionManager) joinAtOnce(
 		utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
 		utils.LogAttr("endpoint", dwsm.endpointNames.logName(upstreamURLOf(joined))),
 	)
-	if !isWrite && dwsm.usableURLBefore(upstreamURLOf(joined)) {
+	if !isWrite && dwsm.usableURLBefore(upstreamURLOf(joined), subscribeMethod) {
 		dwsm.replaceInBackground(hashedParams, subscriptionParams, subscribeMethod, unsubscribeMethod)
 	}
 	return joinedReply
@@ -2199,6 +2207,9 @@ func (dwsm *DirectWSSubscriptionManager) joinAtOnce(
 //
 // A replacement no client ever joins is closed by the sweep once its params have no client on any
 // live subscription (keepsForClientsLocked).
+//
+// Selection reads subscribeMethod against each url's methods list, as it does for a client's own
+// subscription (MAG-5678): a replacement never opens on a url whose list leaves it out.
 func (dwsm *DirectWSSubscriptionManager) replaceInBackground(hashedParams string, subscriptionParams []byte, subscribeMethod, unsubscribeMethod string) {
 	if dwsm.config.ShouldRejectOnTotalLimit() || !dwsm.claimReplacement(hashedParams) {
 		return
@@ -2215,14 +2226,14 @@ func (dwsm *DirectWSSubscriptionManager) replaceInBackground(hashedParams string
 		// Close ends it (replacements), and no client's relay record is on it.
 		ctx := dwsm.replacementContext()
 
-		endpoint, err := dwsm.selectEndpoint(ctx, "")
-		if err != nil || !dwsm.replacementGoesOn(hashedParams, endpoint.Url) {
+		endpoint, err := dwsm.selectEndpoint(ctx, "", subscribeMethod)
+		if err != nil || !dwsm.replacementGoesOn(hashedParams, subscribeMethod, endpoint.Url) {
 			return
 		}
 		var open upstreamOpen
 		stopped := false
-		endpoint, err = dwsm.subscribeWithFailover(ctx, "", endpoint, false, func(_ context.Context, endpoint *common.NodeUrl) error {
-			if !dwsm.replacementGoesOn(hashedParams, endpoint.Url) {
+		endpoint, err = dwsm.subscribeWithFailover(ctx, "", subscribeMethod, endpoint, false, func(_ context.Context, endpoint *common.NodeUrl) error {
+			if !dwsm.replacementGoesOn(hashedParams, subscribeMethod, endpoint.Url) {
 				stopped = true
 				return nil
 			}
@@ -2299,8 +2310,8 @@ func (dwsm *DirectWSSubscriptionManager) claimReplacement(hashedParams string) b
 
 // replacementGoesOn reports whether a replacement for these params may be opened on url: one that
 // takes a replacement (takesAReplacement) and holds no live subscription for the params already.
-func (dwsm *DirectWSSubscriptionManager) replacementGoesOn(hashedParams, url string) bool {
-	return dwsm.takesAReplacement(url) && !dwsm.liveSubscriptionIsOn(hashedParams, url)
+func (dwsm *DirectWSSubscriptionManager) replacementGoesOn(hashedParams, subscribeMethod, url string) bool {
+	return dwsm.takesAReplacement(url, subscribeMethod) && !dwsm.liveSubscriptionIsOn(hashedParams, url)
 }
 
 // keepsForClientsLocked reports whether the sweep keeps activeSub although no client is on it: it
