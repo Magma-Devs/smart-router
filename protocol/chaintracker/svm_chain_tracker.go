@@ -87,7 +87,7 @@ type SVMLatestBlockResponse struct {
 // returned slot is 0 so callers can treat it as a failed poll.
 func (cs *SVMChainTracker) fetchLatestBlockNumInner(ctx context.Context) (int64, time.Duration, error) {
 	reqStart := time.Now()
-	latestBlockResponse, err := cs.chainFetcher.CustomMessage(ctx, "", []byte(latestBlockRequest), "POST", "getLatestBlockhash")
+	latestBlockResponse, err := cs.chainFetcher.CustomMessage(ctx, "", []byte(latestBlockRequest), "POST", SVMHeadMethod)
 	transportLatency := time.Since(reqStart)
 	if err != nil {
 		return 0, transportLatency, err
