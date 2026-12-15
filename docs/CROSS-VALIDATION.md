@@ -569,8 +569,11 @@ scripts/pre_setups/init_smartrouter_cv_demo.sh --uc5
     all-providers                          sim-1,sim-2,sim-3,sim-4,sim-5,sim-6
 
 [2] STRUCTURAL failure: a caller asks for more providers than exist
+    http status                            400
     status                                 failed
     failure-reason                         insufficient-capacity
+  PASS  refused as the caller's to fix, not as the fleet's 503
+  PASS  the router's REQUEST_REFUSED names the headers to change
   PASS  no provider lists — nothing was queried, and the headers say so
 
 [3] the contrast: a REAL upstream error on a cross-validated method
@@ -599,10 +602,13 @@ The same split is on the metrics side, so alerts can distinguish them without pa
 
 ```
 smartrouter_cross_validation_failures_total{method="eth_getBalance",reason="no-agreement",…} 1
-smartrouter_cross_validation_failures_total{method="eth_getBlockByNumber",reason="insufficient-capacity",…} 1
 smartrouter_cross_validation_failures_total{method="eth_getTransactionCount",reason="diversity-unmet",…} 1
 smartrouter_cross_validation_failures_total{method="eth_call",reason="group-quorum-unmet",…} 1
 ```
+
+Step 2 adds no line here: its refusal is the caller's (see below), and a caller's refusal moves
+no `smartrouter_cross_validation_*` series. A set the providers cannot assemble is counted as
+`insufficient-capacity` or `insufficient-groups`, under the method it refused.
 
 Neither request was retried against a different provider set. That is deliberate: the router
 applies the policy, returns a structured result, and emits metrics; retry, fallback and
