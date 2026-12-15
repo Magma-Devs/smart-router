@@ -760,12 +760,20 @@ func probeRecord(apiInterface string, code any, text string, context probeContex
 // per difference, sorted. Disabled specs are left out: no router serves them (Appendix B's five
 // disabled Cosmos roots). A chain whose section, or a parent's, can't be read runs on the router's
 // own rules with none of its rows compared, which is a difference itself.
+//
+// Chains that read the same rows in the same family get the same verdicts on an interface, and most
+// chains read only rows they inherit: every chain that imports ETH1 reads ETH1's. So each distinct
+// comparison runs once (comparisonKey), and every chain that makes it gets its lines under its own
+// name, the same lines as when each chain ran its own.
 func familyRowDifferences(t *testing.T, catalog map[string]spectypes.Spec) []string {
 	t.Helper()
 	// One line per chain, interface and row, with the first reply that showed it.
 	differences := map[string]string{}
 	pairs, replies := 0, 0
-	defer func() { t.Logf("family check: %d chain-interface pairs, %d replies compared", pairs, replies) }()
+	compared := map[string]map[string]string{}
+	defer func() {
+		t.Logf("family check: %d chain-interface pairs, %d distinct comparisons, %d replies compared", pairs, len(compared), replies)
+	}()
 	noteKeyed := func(key, format string, args ...any) {
 		if _, seen := differences[key]; !seen {
 			differences[key] = fmt.Sprintf(format, args...)
@@ -817,102 +825,146 @@ func familyRowDifferences(t *testing.T, catalog map[string]spectypes.Spec) []str
 		policy := &spectypes.ErrorsSection{SchemaVersion: spectypes.ErrorsSchemaVersion, Rows: resolved.rows, Shapes: resolved.shapes, WriteRows: resolved.writeRows}
 		for _, apiInterface := range servedInterfaces(expanded) {
 			pairs++
-			reaches := codeReachesRecord(apiInterface, resolved.shapes)
-			contexts := probeContexts(apiInterface, resolved.rows)
-			if apiInterface == spectypes.APIInterfaceRest {
-				contexts = append(contexts, familyStatusContexts(t, family)...)
+			key := comparisonKey(family, apiInterface, policy)
+			found, done := compared[key]
+			if !done {
+				var count int
+				found, count = compareInterface(t, family, apiInterface, policy)
+				compared[key] = found
+				replies += count
 			}
-
-			// Every reply: the same verdict with the chain's rows as with its family's.
-			codes, texts, detailTexts := probeInputs(t, family, resolved.rows, apiInterface, reaches)
-			compare := func(record ErrorRecord, context probeContext, ctx ReplyContext) {
-				replies++
-				withRows := RESTReadOnTop(ClassifyInOrder(policy, family, record, ctx), record, ctx)
-				familyOnly := RESTReadOnTop(ClassifyInOrder(nil, family, record, ctx), record, ctx)
-				if verdictKey(withRows) != verdictKey(familyOnly) {
-					decidedBy := "the router"
-					if withRows.Row != nil {
-						decidedBy = "spec row " + withRows.Row.ID
-					}
-					noteKeyed(strings.Join([]string{index, apiInterface, decidedBy, verdictKey(withRows), verdictKey(familyOnly)}, "|"),
-						"%s %s: %s gives %s where the %s family gives %s (for example %s, reply %s)",
-						index, apiInterface, decidedBy, verdictKey(withRows), family, verdictKey(familyOnly), context, describeRecord(record))
-				}
-			}
-			for _, context := range contexts {
-				ctx := ReplyContext{Method: context.method, IsWrite: context.isWrite, RESTRead: IsRESTReadMethod(apiInterface, context.method, context.isWrite)}
-				for _, code := range codes {
-					for _, text := range texts {
-						compare(probeRecord(apiInterface, code, text, context), context, ctx)
-					}
-					for _, detail := range detailTexts {
-						record := probeRecord(apiInterface, code, "family check probe", context)
-						encoded, err := json.Marshal(detail)
-						require.NoError(t, err)
-						record.Detail = encoded
-						compare(record, context, ctx)
-					}
-				}
-				if apiInterface == spectypes.APIInterfaceGraphQL {
-					for _, path := range rowPaths(resolved.rows) {
-						record := probeRecord(apiInterface, nil, "family check probe", context)
-						record.Path = path
-						compare(record, context, ctx)
-					}
-				}
-			}
-			if !checked {
-				continue
-			}
-
-			// Every family row: where it decides a reply on main, a spec row decides it too.
-			for position, mapping := range chainErrorMappings[family] {
-				if RouterOwnedFamilyRow(family, mapping) {
-					continue
-				}
-				code, mappingTexts, _, ok := mappingInputs(t, mapping)
-				if !ok {
-					note("%s %s: the check can't build a reply for the %s family's row %d (%T): teach mappingInputs its shape", index, apiInterface, family, position, mapping.Matcher)
-					continue
-				}
-				if code != nil && !reaches {
-					continue // ClassifyRecord reads a REST or gRPC status as the code there
-				}
-				var recordCode any
-				if code != nil {
-					recordCode = json.Number(strconv.Itoa(*code))
-				}
-				var probeTexts []string
-				for _, text := range mappingTexts {
-					probeTexts = append(probeTexts, textVariants(text)...)
-				}
-				if len(probeTexts) == 0 {
-					probeTexts = []string{"family check probe"}
-				}
-				for _, context := range contexts {
-					ctx := ReplyContext{Method: context.method, IsWrite: context.isWrite, RESTRead: IsRESTReadMethod(apiInterface, context.method, context.isWrite)}
-					for _, text := range probeTexts {
-						record := probeRecord(apiInterface, recordCode, text, context)
-						replies++
-						if _, rowCode, rowMessage := routerRowInputs(record); !mapping.Matcher.Matches(rowCode, rowMessage) {
-							continue // a variant this family row doesn't read (an anchored row and text before it)
-						}
-						familyOnly := RESTReadOnTop(ClassifyInOrder(nil, family, record, ctx), record, ctx)
-						if familyOnly.Classified() != mapping.RouterError {
-							continue // an earlier row decides this reply on main; not this family row's
-						}
-						withRows := RESTReadOnTop(ClassifyInOrder(policy, family, record, ctx), record, ctx)
-						if withRows.Stage != StageSpecRow || withRows.TookIt != familyOnly.TookIt {
-							noteKeyed(fmt.Sprintf("%s|%s|family row %d", index, apiInterface, position),
-								"%s %s: the %s family's row %d (%s) has no spec row (for example %s, reply %s)",
-								index, apiInterface, family, position, mapping.RouterError.Name, context, describeRecord(record))
-						}
-					}
-				}
+			for suffix, line := range found {
+				noteKeyed(index+"|"+suffix, "%s %s", index, line)
 			}
 		}
 	}
 	return slices.Sorted(maps.Values(differences))
+}
+
+// comparisonKey names what compareInterface reads: the family, the interface, and the policy's rows,
+// shapes and write_rows. Rows and shapes count by identity. A chain reads the very rows its imports
+// decoded (spectypes.MergeErrorsSections keeps them), so the chains that read one parent's rows share
+// a key, and a chain with a row of its own, or another set of parents, has a key of its own.
+func comparisonKey(family ChainFamily, apiInterface string, policy *spectypes.ErrorsSection) string {
+	var key strings.Builder
+	fmt.Fprintf(&key, "%s|%s|%q", family, apiInterface, policy.WriteRows)
+	for _, row := range policy.Rows {
+		fmt.Fprintf(&key, "|row %p", row)
+	}
+	for _, shape := range policy.Shapes {
+		fmt.Fprintf(&key, "|shape %p", shape)
+	}
+	return key.String()
+}
+
+// compareInterface compares, on apiInterface, every reply the check builds for policy's rows with
+// the verdict family's rows on main give it. It returns each difference keyed and worded without
+// the chain, whose name familyRowDifferences puts in front, and the number of replies it compared.
+func compareInterface(t *testing.T, family ChainFamily, apiInterface string, policy *spectypes.ErrorsSection) (map[string]string, int) {
+	t.Helper()
+	// One line per row, with the first reply that showed it.
+	differences := map[string]string{}
+	replies := 0
+	noteKeyed := func(key, format string, args ...any) {
+		if _, seen := differences[key]; !seen {
+			differences[key] = fmt.Sprintf(format, args...)
+		}
+	}
+	reaches := codeReachesRecord(apiInterface, policy.Shapes)
+	contexts := probeContexts(apiInterface, policy.Rows)
+	if apiInterface == spectypes.APIInterfaceRest {
+		contexts = append(contexts, familyStatusContexts(t, family)...)
+	}
+
+	// Every reply: the same verdict with the chain's rows as with its family's.
+	codes, texts, detailTexts := probeInputs(t, family, policy.Rows, apiInterface, reaches)
+	compare := func(record ErrorRecord, context probeContext, ctx ReplyContext) {
+		replies++
+		withRows := RESTReadOnTop(ClassifyInOrder(policy, family, record, ctx), record, ctx)
+		familyOnly := RESTReadOnTop(ClassifyInOrder(nil, family, record, ctx), record, ctx)
+		if verdictKey(withRows) != verdictKey(familyOnly) {
+			decidedBy := "the router"
+			if withRows.Row != nil {
+				decidedBy = "spec row " + withRows.Row.ID
+			}
+			noteKeyed(strings.Join([]string{apiInterface, decidedBy, verdictKey(withRows), verdictKey(familyOnly)}, "|"),
+				"%s: %s gives %s where the %s family gives %s (for example %s, reply %s)",
+				apiInterface, decidedBy, verdictKey(withRows), family, verdictKey(familyOnly), context, describeRecord(record))
+		}
+	}
+	for _, context := range contexts {
+		ctx := ReplyContext{Method: context.method, IsWrite: context.isWrite, RESTRead: IsRESTReadMethod(apiInterface, context.method, context.isWrite)}
+		for _, code := range codes {
+			for _, text := range texts {
+				compare(probeRecord(apiInterface, code, text, context), context, ctx)
+			}
+			for _, detail := range detailTexts {
+				record := probeRecord(apiInterface, code, "family check probe", context)
+				encoded, err := json.Marshal(detail)
+				require.NoError(t, err)
+				record.Detail = encoded
+				compare(record, context, ctx)
+			}
+		}
+		if apiInterface == spectypes.APIInterfaceGraphQL {
+			for _, path := range rowPaths(policy.Rows) {
+				record := probeRecord(apiInterface, nil, "family check probe", context)
+				record.Path = path
+				compare(record, context, ctx)
+			}
+		}
+	}
+	if !slices.Contains(SpecRowFamilies, family) {
+		return differences, replies
+	}
+
+	// Every family row: where it decides a reply on main, a spec row decides it too.
+	for position, mapping := range chainErrorMappings[family] {
+		if RouterOwnedFamilyRow(family, mapping) {
+			continue
+		}
+		code, mappingTexts, _, ok := mappingInputs(t, mapping)
+		if !ok {
+			line := fmt.Sprintf("%s: the check can't build a reply for the %s family's row %d (%T): teach mappingInputs its shape", apiInterface, family, position, mapping.Matcher)
+			noteKeyed(line, "%s", line)
+			continue
+		}
+		if code != nil && !reaches {
+			continue // ClassifyRecord reads a REST or gRPC status as the code there
+		}
+		var recordCode any
+		if code != nil {
+			recordCode = json.Number(strconv.Itoa(*code))
+		}
+		var probeTexts []string
+		for _, text := range mappingTexts {
+			probeTexts = append(probeTexts, textVariants(text)...)
+		}
+		if len(probeTexts) == 0 {
+			probeTexts = []string{"family check probe"}
+		}
+		for _, context := range contexts {
+			ctx := ReplyContext{Method: context.method, IsWrite: context.isWrite, RESTRead: IsRESTReadMethod(apiInterface, context.method, context.isWrite)}
+			for _, text := range probeTexts {
+				record := probeRecord(apiInterface, recordCode, text, context)
+				replies++
+				if _, rowCode, rowMessage := routerRowInputs(record); !mapping.Matcher.Matches(rowCode, rowMessage) {
+					continue // a variant this family row doesn't read (an anchored row and text before it)
+				}
+				familyOnly := RESTReadOnTop(ClassifyInOrder(nil, family, record, ctx), record, ctx)
+				if familyOnly.Classified() != mapping.RouterError {
+					continue // an earlier row decides this reply on main; not this family row's
+				}
+				withRows := RESTReadOnTop(ClassifyInOrder(policy, family, record, ctx), record, ctx)
+				if withRows.Stage != StageSpecRow || withRows.TookIt != familyOnly.TookIt {
+					noteKeyed(fmt.Sprintf("%s|family row %d", apiInterface, position),
+						"%s: the %s family's row %d (%s) has no spec row (for example %s, reply %s)",
+						apiInterface, family, position, mapping.RouterError.Name, context, describeRecord(record))
+				}
+			}
+		}
+	}
+	return differences, replies
 }
 
 // familyStatusContexts are the REST contexts a family's status-bound rows need (Aptos's rows read
@@ -1252,6 +1304,28 @@ func TestFamilyCheck_ARowWithAnotherVerdictFails(t *testing.T) {
 	rows[0] = &changed
 	differences := familyRowDifferences(t, map[string]spectypes.Spec{"STRK": familyCheckSpec("STRK", nil, rows)})
 	requireDifferenceContaining(t, differences, "STRK jsonrpc: spec row "+changed.ID+" gives "+changed.Error)
+}
+
+// Chains that read the same rows share one comparison, and a chain with a row of its own is compared
+// on its own: STRKB's replaced row is its difference alone, and STRKC, after it, reads STRK's rows.
+func TestFamilyCheck_AChildsOwnRowIsComparedOnTheChildAlone(t *testing.T) {
+	rows := familyRowsAsSpecRows(t, ChainFamilyStarknet, spectypes.APIInterfaceJsonRPC)
+	changed := *rows[0]
+	changed.Error = RouterErrorChainTxNotFound.Name
+	if rows[0].Error == changed.Error {
+		changed.Error = RouterErrorChainBlockNotFound.Name
+	}
+	catalog := map[string]spectypes.Spec{
+		"STRK":  familyCheckSpec("STRK", nil, rows),
+		"STRKA": familyCheckSpec("STRKA", []string{"STRK"}, nil),
+		"STRKB": familyCheckSpec("STRKB", []string{"STRK"}, []*spectypes.ErrorRow{&changed}),
+		"STRKC": familyCheckSpec("STRKC", []string{"STRK"}, nil),
+	}
+	differences := familyRowDifferences(t, catalog)
+	requireDifferenceContaining(t, differences, "STRKB jsonrpc: spec row "+changed.ID+" gives "+changed.Error)
+	for _, difference := range differences {
+		assert.True(t, strings.HasPrefix(difference, "STRKB jsonrpc: "), difference)
+	}
 }
 
 // Narrowing every row so it reads only reads, only one status or only one method leaves the family
