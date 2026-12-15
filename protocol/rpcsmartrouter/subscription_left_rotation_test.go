@@ -155,7 +155,7 @@ func TestLeftRotationForAnother(t *testing.T) {
 					cascade.endpoints.refusing = named(scenario.refusing)
 				}
 
-				assert.Equal(t, scenario.want, cascade.endpoints.leftRotationForAnother(manager.url(scenario.url)))
+				assert.Equal(t, scenario.want, cascade.endpoints.leftRotationForAnother(manager.url(scenario.url), ""))
 			})
 		}
 	}
@@ -178,7 +178,10 @@ func TestURLsLeftRotation(t *testing.T) {
 			rank(map[string]int{})
 			cascade.setURLLendRank(func(url string) int { return (*ranks.Load())[url] })
 
-			live := map[string]struct{}{first: {}}
+			// live is each url a live subscription with clients is on, with the subscriptions'
+			// methods: the empty method, which every url may take.
+			subscribed := map[string]struct{}{"": {}}
+			live := map[string]map[string]struct{}{first: subscribed}
 			// endsAt is one probe cycle at at that ends every subscription of each url due, as the
 			// managers do: an end is counted against the url's wait once one is ended.
 			endsAt := func(at time.Time) []string {
@@ -210,9 +213,9 @@ func TestURLsLeftRotation(t *testing.T) {
 
 			// No live subscription on it at one cycle: the clock pauses, and runs again once a
 			// subscription is on it again, for twice the grace: it was ended once since it left.
-			live = map[string]struct{}{}
+			live = map[string]map[string]struct{}{}
 			require.Empty(t, endsAt(out.Add(grace+time.Second)))
-			live = map[string]struct{}{first: {}}
+			live = map[string]map[string]struct{}{first: subscribed}
 			again := out.Add(2 * grace)
 			require.Empty(t, endsAt(again), "the wait starts over once a subscription is on it again")
 			require.Empty(t, endsAt(again.Add(2*grace-time.Second)), "not within twice the grace")
@@ -232,10 +235,10 @@ func TestURLsLeftRotation(t *testing.T) {
 
 			// Seen back in rotation with no live subscription on it, it is forgotten all the same:
 			// out again, the wait is the grace.
-			live = map[string]struct{}{}
+			live = map[string]map[string]struct{}{}
 			rank(map[string]int{})
 			require.Empty(t, endsAt(back.Add(5*grace)))
-			live = map[string]struct{}{first: {}}
+			live = map[string]map[string]struct{}{first: subscribed}
 			rank(map[string]int{first: 2})
 			outAgain := back.Add(6 * grace)
 			require.Empty(t, endsAt(outAgain))
