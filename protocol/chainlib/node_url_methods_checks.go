@@ -36,10 +36,12 @@ type borrowedCheck struct {
 	sibling int
 }
 
-// methodCover holds, per position in a provider's node urls, the checks the url runs itself. It is
-// nil when no url of the provider has a methods list, and then no check is left to another url.
+// methodCover holds, per position in a provider's node urls, the checks the url runs itself, by
+// verdictKey: a check is taken only from a url that runs the same request on the same collection
+// (internal path, connection type), not from one whose check merely shares its name. It is nil
+// when no url of the provider has a methods list, and then no check is left to another url.
 type methodCover struct {
-	own []map[CheckID]struct{}
+	own []map[string]struct{}
 }
 
 // methodCoverOf lists, before a pass dials anything, which checks each of the provider's node urls
@@ -51,14 +53,14 @@ func (cf *ChainFetcher) methodCoverOf() methodCover {
 	if !slices.ContainsFunc(urls, func(url common.NodeUrl) bool { return len(url.Methods) > 0 }) {
 		return methodCover{}
 	}
-	cover := methodCover{own: make([]map[CheckID]struct{}, len(urls))}
+	cover := methodCover{own: make([]map[string]struct{}, len(urls))}
 	for index, url := range urls {
 		_, verified, _, verifications, _, err := cf.urlChecks(cf.chainParser, url)
 		if err != nil {
 			continue
 		}
 		head, headKnown := headMethod(cf.chainParser, verified)
-		own := make(map[CheckID]struct{}, len(verifications))
+		own := make(map[string]struct{}, len(verifications))
 		for _, verification := range verifications {
 			if skipVerification(verified, verification.Name) {
 				continue
@@ -66,7 +68,7 @@ func (cf *ChainFetcher) methodCoverOf() methodCover {
 			if _, outside := checkOutsideMethods(verified, verification, head, headKnown); outside {
 				continue
 			}
-			own[checkIDOf(verification)] = struct{}{}
+			own[verdictKey(verification)] = struct{}{}
 		}
 		cover.own[index] = own
 	}
@@ -75,12 +77,13 @@ func (cf *ChainFetcher) methodCoverOf() methodCover {
 
 // sibling is the first url of the provider, in configured order and other than the one at index,
 // that runs the check itself.
-func (c methodCover) sibling(index int, id CheckID) (int, bool) {
+func (c methodCover) sibling(index int, verification VerificationContainer) (int, bool) {
+	key := verdictKey(verification)
 	for position, own := range c.own {
 		if position == index {
 			continue
 		}
-		if _, runs := own[id]; runs {
+		if _, runs := own[key]; runs {
 			return position, true
 		}
 	}
@@ -178,7 +181,7 @@ func (g *connectionGroup) leaveToSiblings(index int, url common.NodeUrl, verific
 			asked = append(asked, verification)
 			continue
 		}
-		sibling, ok := cover.sibling(index, checkIDOf(verification))
+		sibling, ok := cover.sibling(index, verification)
 		if identity := chainIdentity(verification); identity || !ok {
 			why := "no other url of the provider runs the check"
 			if identity {
@@ -321,10 +324,10 @@ func resolveBorrowed(outcomes []nodeUrlOutcome, opts verifyOptions) {
 func borrowedVerdict(outcomes []nodeUrlOutcome, index int, check borrowedCheck, opts verifyOptions) checkOutcome {
 	sibling := outcomes[check.sibling]
 	at := sibling.logName()
-	id := checkIDOf(check.verification)
+	key := verdictKey(check.verification)
 	verdict := checkOutcome{verification: check.verification, kept: true, checkedAt: at}
 	for _, ran := range sibling.checks {
-		if ran.checkedAt != "" || checkIDOf(ran.verification) != id {
+		if ran.checkedAt != "" || verdictKey(ran.verification) != key {
 			continue
 		}
 		verdict.ranAtSibling = !ran.kept
@@ -335,7 +338,7 @@ func borrowedVerdict(outcomes []nodeUrlOutcome, index int, check borrowedCheck, 
 	}
 	if kept := opts.kept(index); kept != nil {
 		for _, previous := range kept.checks {
-			if previous.checkedAt != "" && checkIDOf(previous.verification) == id {
+			if previous.checkedAt != "" && verdictKey(previous.verification) == key {
 				previous.kept, previous.ranAtSibling = true, false
 				return previous
 			}

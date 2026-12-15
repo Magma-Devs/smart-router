@@ -113,6 +113,33 @@ func TestResolveBorrowed_TakesTheSiblingsVerdict(t *testing.T) {
 	})
 }
 
+// A check is taken only from a url that runs the same request on the same collection. A sibling on
+// another internal path runs a check of the same name for another collection, and answers nothing
+// for this url: the url is asked the check itself, or, already left to a sibling, gets no verdict.
+func TestMethodCover_MatchesTheCollection(t *testing.T) {
+	onPath := func(path string) VerificationContainer {
+		v := trustlessRPC()
+		v.InternalPath = path
+		return v
+	}
+	cover := methodCover{own: []map[string]struct{}{
+		nil,
+		{verdictKey(onPath("/X")): {}},
+		{verdictKey(onPath("/C/rpc")): {}},
+	}}
+	sibling, ok := cover.sibling(0, onPath("/C/rpc"))
+	require.True(t, ok)
+	require.Equal(t, 2, sibling, "the first url that runs the check on the same path, not the first that runs one of that name")
+	_, ok = cover.sibling(0, onPath("/P"))
+	require.False(t, ok, "no url runs the check on this path: the url is asked it")
+
+	restricted := common.NodeUrl{Url: "http://restricted:8545", InternalPath: "/C/rpc", Methods: []string{"eth_call"}}
+	otherPath := nodeUrlOutcome{url: siblingURL(), served: siblingURL(), checks: []checkOutcome{{verification: onPath("/X"), err: &VerificationFailure{Check: "trustless-rpc", Err: errors.New("missing trie node")}}}}
+	outcomes := []nodeUrlOutcome{{url: restricted, served: restricted, borrowed: []borrowedCheck{{verification: onPath("/C/rpc"), method: "eth_getCode", sibling: 1}}}, otherPath}
+	resolveBorrowed(outcomes, verifyOptions{})
+	require.Equal(t, CheckNotRun, FailedCheck(outcomes[0].checks[0].err), "the sibling's verdict on another path is not this url's")
+}
+
 // A retry keeps only the verdicts a url gave itself, and takes the borrowed ones afresh.
 func TestOwnChecks_DropsBorrowedVerdicts(t *testing.T) {
 	own := checkOutcome{verification: baseCollectionOnly("chain-id")}
