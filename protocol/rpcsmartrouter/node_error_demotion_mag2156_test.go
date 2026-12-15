@@ -2,6 +2,7 @@ package rpcsmartrouter
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -69,13 +70,27 @@ func TestNodeErrorProviderIsDemoted_MAG2156(t *testing.T) {
 	// one lucky stream.
 	seeds := []int64{1, 7, 42, 1337, 20260817}
 
+	// The optimizer's scores decay with the time between samples (a 10 s half-life here), so a seed
+	// alone did not make a run reproducible: under load the wall-clock gap between relays grew, the
+	// same seed gave a different share, and seed 42 crossed the 20% threshold about 1 run in 8
+	// (MAG-5894). The optimizer reads its clock through NowFunc, so it is driven here by a clock
+	// that moves relaySpacing per relay, whatever the machine is doing. 1 ms is the spacing an
+	// unloaded run had, so the thresholds below keep the margin they were written with.
+	const relaySpacing = time.Millisecond
+
 	run := func(t *testing.T, fixture nodeErrorFixture, seed int64) (avail map[string]float64, share map[string]int) {
 		t.Helper()
 		po := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, 10*time.Second, 1, nil, "test")
 		po.SetDeterministicSeed(seed)
+		// Starts after the optimizer's own creation time, which some of its state records from
+		// the wall clock, so no sample is older than the state it updates.
+		start := time.Now().Add(time.Hour)
+		var relaysSent atomic.Int64
+		po.NowFunc = func() time.Time { return start.Add(time.Duration(relaysSent.Load()) * relaySpacing) }
 		share = map[string]int{}
 
 		for i := 0; i < relays; i++ {
+			relaysSent.Add(1)
 			picked := po.ChooseUpstream(context.Background(), providers, nil, 10, spectypes.LATEST_BLOCK)
 			require.NotEmpty(t, picked, "optimizer must always return a candidate")
 			first := picked[0]
@@ -95,9 +110,13 @@ func TestNodeErrorProviderIsDemoted_MAG2156(t *testing.T) {
 			// OnSessionFailure / OnSessionDone.
 			if shouldFailSessionForResult(nil, result) {
 				po.AppendRelayFailure(first)
-				continue
+			} else {
+				po.AppendRelayData(first, 10*time.Millisecond, 10, uint64(1000+i))
 			}
-			po.AppendRelayData(first, 10*time.Millisecond, 10, uint64(1000+i))
+			// The optimizer's cache applies a provider's first score write asynchronously, so
+			// without this the next relay could read that provider's defaults and lose the sample,
+			// which is how the same seed still gave different shares on a loaded machine.
+			po.WaitForPendingWrites()
 		}
 
 		avail = map[string]float64{}

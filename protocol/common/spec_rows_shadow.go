@@ -37,8 +37,10 @@ const (
 
 // SpecRowFamilies are the families whose tables Step 1 moved into their root specs (PRD §7 Step 1,
 // MAG-5607): SOLANA, BTC, COSMOSSDK, STRK, NEAR and XRP. Their tables are the family stage the side by
-// side compares, and the ones the switch deletes (PRD §7 Step 2); a family table that arrived after
-// the PRD's baseline (Tron, Stellar, Aptos) stays, so it is not compared.
+// side compares, and the ones the switch deletes (PRD §7 Step 2). A family table that arrived after
+// the PRD's baseline (Tron, Stellar, Aptos) moves into its specs before reads and is deleted with
+// the rest, but it is not compared: its chains' row hits count as spec_only, which the windows
+// leave out (PRD §7 Step 1).
 var SpecRowFamilies = []ChainFamily{
 	ChainFamilySolana, ChainFamilyBitcoin, ChainFamilyNEAR, ChainFamilyStarknet, ChainFamilyXRP, ChainFamilyCosmosSDK,
 }

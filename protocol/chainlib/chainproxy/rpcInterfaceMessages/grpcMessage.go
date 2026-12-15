@@ -214,6 +214,17 @@ func (gm *GrpcMessage) SetParsingData(methodDesc *desc.MethodDescriptor, formatt
 	gm.methodDesc = methodDesc
 }
 
+// WithParsingData is a copy of gm that carries methodDesc and formatter for parsing a reply
+// (NewParsableRPCInput), gm itself unchanged. A request answered by several providers at once, a
+// write sent to every provider or a cross-validated read, shares one message across its relay
+// goroutines, and each parses its own reply with its own connection's descriptor: SetParsingData on
+// the shared message was a data race (MAG-5680).
+func (gm *GrpcMessage) WithParsingData(methodDesc *desc.MethodDescriptor, formatter grpcurl.Formatter) *GrpcMessage {
+	parsing := *gm
+	parsing.methodDesc, parsing.formatter = methodDesc, formatter
+	return &parsing
+}
+
 type ServerSource struct {
 	Client *grpcreflect.Client
 }

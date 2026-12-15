@@ -7,7 +7,6 @@ import (
 
 	"github.com/goccy/go-json"
 
-	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcclient"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/utils"
@@ -128,20 +127,6 @@ func GetTendermintRPCError(jsonError *rpcclient.JsonError) (*RPCError, error) {
 	return rpcError, nil
 }
 
-func ConvertErrorToRPCError(errString string, code int) *RPCError {
-	var rpcError *RPCError
-	unmarshalError := json.Unmarshal([]byte(errString), &rpcError)
-	if unmarshalError != nil || (rpcError.Data == "" && rpcError.Message == "") {
-		utils.FormatWarning("Failed unmarshalling error tendermintrpc", unmarshalError, utils.Attribute{Key: "err", Value: errString})
-		rpcError = &RPCError{
-			Code:    code,
-			Message: "Rpc Error",
-			Data:    errString,
-		}
-	}
-	return rpcError
-}
-
 type jsonrpcId interface {
 	isJSONRPCID()
 }
@@ -208,28 +193,4 @@ func ConvertTendermintMsg(rpcMsg *rpcclient.JsonrpcMessage) (*RPCResponse, error
 	}
 
 	return msg, nil
-}
-
-func ConvertToTendermintError(errString string, inputInfo []byte) string {
-	var msg JsonrpcMessage
-	err := json.Unmarshal(inputInfo, &msg)
-	if err == nil {
-		id, errId := IdFromRawMessage(msg.ID)
-		if errId != nil {
-			utils.FormatError("error idFromRawMessage", errId)
-			return chainproxy.InternalErrorString
-		}
-		res, merr := json.Marshal(&RPCResponse{
-			JSONRPC: msg.Version,
-			ID:      id,
-			Error:   ConvertErrorToRPCError(errString, chainproxy.RouterErrorCode),
-		})
-		if merr != nil {
-			utils.FormatError("convertToTendermintError json.Marshal", merr)
-			return chainproxy.InternalErrorString
-		}
-		return string(res)
-	}
-	utils.FormatError("error convertToTendermintError", err)
-	return chainproxy.InternalErrorString
 }
