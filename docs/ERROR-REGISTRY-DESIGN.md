@@ -68,7 +68,7 @@ Errors returned by the blockchain node itself (not execution/state errors).
 | 2006 | `NODE_SERVICE_UNAVAILABLE` | Node temporarily unavailable | Yes | HTTP 503 |
 | 2007 | `NODE_SYNCING` | Node is syncing/catching up | Yes | MessageContains("node is syncing" / "catching up to the chain") |
 | 2008 | `NODE_UNIMPLEMENTED` | Method not implemented on this node; another provider may serve it (SubCategoryNodeCapability, MAG-2771) | Yes | gRPC 12, HTTP 501 |
-| 2009 | `NODE_ENDPOINT_NOT_FOUND` | Endpoint not found on this node; another provider may serve it (SubCategoryNodeCapability, MAG-2771) | Yes | REST message rows ("endpoint/route/path not found"); JSON-RPC and gRPC `HTTPStatusContains(404)`. A REST HTTP 404 is 2017 — see §9 |
+| 2009 | `NODE_ENDPOINT_NOT_FOUND` | Endpoint not found on this node; another provider may serve it (SubCategoryNodeCapability, MAG-2771) | Yes | JSON-RPC and gRPC `HTTPStatusContains(404)`. A REST HTTP 404 is 2017 — see §9. A REST body that names a missing route has no row of its own: its status decides it |
 | 2010 | `NODE_METHOD_NOT_ALLOWED` | HTTP method not allowed by this node; another provider may serve it (SubCategoryNodeCapability, MAG-2771) | Yes | HTTP 405 |
 | 2011 | `NODE_LIMIT_EXCEEDED` | Request exceeds node limit (e.g., eth_getLogs range) (SubCategoryRateLimit) | No | JSON-RPC -32005 |
 | 2012 | `NODE_RESOURCE_NOT_FOUND` | Resource not found at node level (SubCategoryDataScope) | Yes | JSON-RPC -32001; XRP `actNotFound`, `entryNotFound`, `objectNotFound` and the other account/object/credential not-found names (MAG-4817) |
@@ -818,10 +818,19 @@ POST to Cosmos SDK's broadcast path), relayed and retried as a read, is no read 
 (`RestMessage.IsRead`): it sends a transaction, and makes no deciding attempt.
 
 **Order is the contract.** Rows run specific-to-general: what the node *said*, then what status it
-used. A status code is the fallback, never the specialisation. The reverse order silently
-reclassified anything whose body carried a specific message under a generic status — a 400 saying
-"method not allowed" or "route not found" lost its route-refusal verdict and was returned as the
-caller's bad request instead of going to another provider.
+used. A status code is the fallback, never the specialisation.
+
+**A missing route or a disallowed method is read by its status.** No generic REST row reads "endpoint
+not found", "route not found", "path not found" or "method not allowed" in a body, so the generic
+rows below decide such a reply by its status, as they decide any other: a 404 is
+`NODE_DATA_NOT_HELD`, retried and not blamed; a 405 `NODE_METHOD_NOT_ALLOWED` and a 501
+`NODE_UNIMPLEMENTED`, retried and not blamed; a 400, 413, 422 or another status the table files as
+the caller's is not retried; a 408 and every 5xx but 501 are retried and blamed. No row claims a JSON
+500 with these words as the node's answer, so a REST write whose every copy answered one gets the
+router's `OUTCOME_UNKNOWN`. Routers up to v1.8.0 read those phrases under any status as
+`NODE_ENDPOINT_NOT_FOUND` or `NODE_METHOD_NOT_ALLOWED`, retried and not blamed, and forwarded such a
+JSON 500 to a write's client as the node's answer. A 5xx whose body was not JSON, or whose status may
+have passed the request on (a gateway's 502 or 504), was still struck by its status.
 
 **What one node software writes is a chain row.** The Substrate sidecar, the Cosmos gRPC-gateway,
 nodeos and MultiversX each word their errors their own way, so their rows are keyed by chain family
@@ -891,8 +900,6 @@ The generic REST rows, for every chain:
 
 | matched on | code | retried | at fault |
 | --- | --- | --- | --- |
-| body: "endpoint/route/path not found" | `NODE_ENDPOINT_NOT_FOUND` | yes | no (node-capability) |
-| body: "method not allowed" | `NODE_METHOD_NOT_ALLOWED` | yes | no (node-capability) |
 | `400` `406` `411` `412` `414`–`417` `428` `431` | `USER_INVALID_REQUEST` | no | no |
 | `401` `402` `403` `407` `426` `451` | `NODE_ACCESS_DENIED` (2018); a read's `407` `426` `451`: `NODE_UNRECOGNIZED_ERROR` (2020, §9.6) | yes | no (node-capability) |
 | `404` | `NODE_DATA_NOT_HELD` | yes | no (data-scope) |
@@ -959,7 +966,7 @@ not at fault, and on a broadcast a sibling's acceptance still wins. A body no su
 A JSON `500` is claimed too, whenever its verdict does not put the endpoint at fault (MAG-4061),
 whichever row gives it: a REST chain row (§9.1: a Cosmos pruned height or malformed address, a Sidecar
 unknown block hash, a MultiversX missing transaction), a family row (a Cosmos `account sequence
-mismatch` on `/cosmos/tx/v1beta1/simulate`, `insufficient fees`) or a generic one. Those verdicts
+mismatch` on `/cosmos/tx/v1beta1/simulate`, `insufficient fees`). Those verdicts
 already took no strike, but the session release read the `500` before them and scored the endpoint
 as failed, so it lost availability on every such answer: a client asking for a pruned height, or a
 wallet simulating with a stale sequence, lowered the score of every endpoint it reached. A claimed
