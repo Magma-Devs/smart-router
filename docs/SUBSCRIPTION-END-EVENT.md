@@ -77,7 +77,7 @@ whose restores and failures stay narrative lines.
 | `upstream_ended` | The node ended the subscription. On WebSocket, with an error on a connection that stayed up. On gRPC, the node closed the stream with OK, which the client's stream ends with too, or with a status that refuses the request or the router's credentials, which a restore would only repeat. |
 | `upstream_lost` | The router lost the subscription upstream and could not restore it: the reconnect or the resubscribe failed, or it ran out of restores. The client's WebSocket connection is closed with 1013, its gRPC stream ends with UNAVAILABLE. |
 | `write_ended` | The subscription is a write (a submit-and-watch) and its upstream dropped. A write is never sent again, so it is ended, not restored. WebSocket only. |
-| `left_rotation` | The subscription's url left rotation (the router switched it off after node errors, or it head-stalled) and stayed out for the head-stall grace, 6 of the chain's block times and at least 30 s, while another url could take the subscription. The client's WebSocket connection is closed with 1013, its gRPC stream ends with UNAVAILABLE, so that it subscribes again on a url in rotation. A WebSocket write subscription gets the final frame naming its outcome unknown instead, on a connection that stays open, and is never sent again. |
+| `left_rotation` | The subscription's url left rotation (the router switched it off after node errors, or it head-stalled) and stayed out for the head-stall grace, 6 of the chain's block times and at least 30 s, while another url could take the subscription. Each time a url's subscriptions are ended while it stays out, the next wait doubles, up to 30 min; it is the grace again once the url is back in rotation. The client's WebSocket connection is closed with 1013, its gRPC stream ends with UNAVAILABLE, so that it subscribes again on a url in rotation. A WebSocket write subscription gets the final frame naming its outcome unknown instead ("the router stopped watching it after its node left rotation") and is never sent again. Its connection stays open unless a read subscription of the same connection is ended with it: that read's 1013 close ends the connection. The write's frame is queued first, but the client may see the close instead. |
 | `router_shutdown` | The router shut down. |
 | `subscription_closed` | The subscription was torn down with the client still on it for no reason above: the periodic sweep found it cancelled, or its listener stopped. |
 
@@ -98,8 +98,9 @@ manager stops, which reports `router_shutdown`. A stream its client ends before 
 ## Tests
 
 `protocol/rpcsmartrouter/subscription_end_test.go` drives the manager against a WebSocket node
-through each `end_reason`, and checks each event against the field list above: a field outside it
-fails the test. `protocol/rpcsmartrouter/grpc_subscription_end_test.go` does the same for gRPC: a
+through each `end_reason` but `left_rotation`, and checks each event against the field list above:
+a field outside it fails the test. `protocol/rpcsmartrouter/subscription_left_rotation_test.go`
+drives `left_rotation` on WebSocket and gRPC. `protocol/rpcsmartrouter/grpc_subscription_end_test.go` does the same for gRPC: a
 real client stream through the router's gRPC listener to a streaming node, ended by the client, by
 the node with OK and with a refusal, by a failure the router cannot restore, by a shutdown, and for
 two clients sharing one stream; a client that falls behind and an unsubscribe through the manager.
