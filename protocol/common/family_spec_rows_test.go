@@ -90,9 +90,11 @@ var declaredDifferences = map[string]string{
 	"TEZOST rest: spec row tezos.invalid_signature gives CHAIN_INVALID_SIGNATURE where the Tezos family gives NODE_INTERNAL_ERROR (for example":                      tezosInvalidSignatureDifference,
 	"TEZOST rest: spec row tezos.invalid_signature gives CHAIN_INVALID_SIGNATURE where the Tezos family gives USER_INVALID_REQUEST (for example":                     tezosInvalidSignatureDifference,
 	"TEZOST: row tezos.invalid_signature gives a write verdict (refused_it); the Tezos family's rows give none":                                                      tezosInvalidSignatureWriteDifference,
+	"XLM rest: spec row stellar.not_found gives class C3/not_found where the Stellar family gives NODE_DATA_NOT_HELD (for example":                                   stellarNotFoundDifference,
 	"XLM rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives CHAIN_MEMPOOL_FULL (for example":                              stellarBadSequenceDifference,
 	"XLM rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives CHAIN_TX_REJECTED (for example":                               stellarBadSequenceDifference,
 	"XLM rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives USER_INVALID_REQUEST (for example":                            stellarBadSequenceDifference,
+	"XLMT rest: spec row stellar.not_found gives class C3/not_found where the Stellar family gives NODE_DATA_NOT_HELD (for example":                                  stellarNotFoundDifference,
 	"XLMT rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives CHAIN_MEMPOOL_FULL (for example":                             stellarBadSequenceDifference,
 	"XLMT rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives CHAIN_TX_REJECTED (for example":                              stellarBadSequenceDifference,
 	"XLMT rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives USER_INVALID_REQUEST (for example":                           stellarBadSequenceDifference,
@@ -161,6 +163,14 @@ const tezosInvalidSignatureWriteDifference = "lava-specs #286: product's refused
 // never carries them. POST /transactions is a write, so the router acts on the row only at stage all.
 const stellarBadSequenceDifference = "lava-specs #273: Horizon's tx_bad_seq in a 400 from POST /transactions is " +
 	"CHAIN_INVALID_SEQUENCE instead of the Stellar family's verdicts; the router acts on it from stage all on"
+
+// stellarNotFoundDifference is lava-specs #295's: XLM, and XLMT through its import, read Horizon's
+// not-found 404 ("Resource Missing") on GET /accounts/{account_id} and
+// GET /transactions/{transaction_hash} as the data's absence, where the Stellar family reads the 404
+// as a node that does not hold the data. The row is a read row, so the router acts on it only from
+// stage reads on; at stage shadow each hit is counted as a read mismatch.
+const stellarNotFoundDifference = "lava-specs #295: Horizon's not-found 404 on an account or transaction lookup is " +
+	"CHAIN_STELLAR_NOT_FOUND (C3, not_found), not NODE_DATA_NOT_HELD; the router acts on it from the reads stage on"
 
 // bitcoinRESTBroadcastDifference is lava-specs #252's: BTC, and BTCT, BTCT4, BCH and BCHT through their
 // imports, read bitcoind's words in a 400 from POST /tx/send (Blockdaemon's Universal API relays the
