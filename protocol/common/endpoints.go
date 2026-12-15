@@ -748,6 +748,7 @@ type ProviderInfo struct {
 const DefaultProviderGroup = "default"
 
 type RelayResult struct {
+	CustomerError       *RouterError // immutable registry identity attached to an observed node error
 	Request             *pairingtypes.RelayRequest
 	Reply               *pairingtypes.RelayReply
 	ProviderInfo        ProviderInfo
@@ -902,7 +903,7 @@ func (rr *RelayResult) ApplyNodeErrorClassificationIn(scope ChainScope, transpor
 	if rr == nil {
 		return
 	}
-	rr.applyClassification(ClassifyNodeErrorForRetryIn(scope, transport, errorCode, message))
+	rr.ApplyRouterErrorClassification(ClassifyErrorIn(nil, scope, transport, errorCode, message))
 }
 
 // ApplyRouterErrorClassification sets the same flags from a verdict the caller already holds, for a
@@ -912,6 +913,7 @@ func (rr *RelayResult) ApplyRouterErrorClassification(classified *RouterError) {
 	if rr == nil {
 		return
 	}
+	rr.CustomerError = classified
 	rr.applyClassification(nodeErrorClassificationOf(classified))
 }
 

@@ -2913,6 +2913,13 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 		configuredNames = configuredProviderNames(options.staticProvidersList, options.backupProvidersList)
 	}
 	sessionManager.SetConfiguredProviderNames(configuredNames)
+	for _, primary := range relevantStaticProviderList {
+		for _, endpoint := range primary.NodeUrls {
+			if endpoint.ServesBaseCollection() && !strings.HasPrefix(endpoint.Url, "ws://") && !strings.HasPrefix(endpoint.Url, "wss://") {
+				sessionManager.SetCustomerPrimaryBaseConfigured(true)
+			}
+		}
+	}
 	// Cross-pod sticky sessions. Gated on --shared-state, the same operator signal the chain-tip
 	// and tracker-gate sharing use: "this chain runs on several replicas behind one cache". A
 	// single-replica router needs no registry, and its absence leaves stickiness pod-local.
@@ -3384,6 +3391,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 			optimizer, // Pass optimizer for endpoint selection
 			directWSConfig(),
 		)
+		directWSManager.SetCustomerPrimaryConfigured(len(collectEndpoints(wsSubscriptions, relevantStaticProviderList, nil, "")) > 0)
 		// Start background cleanup goroutine
 		directWSManager.SetEndpointNames(providerNamesByURL(relevantStaticProviderList, relevantBackupProviderList))
 		directWSManager.SetURLLendRank(sessionManager.URLLendRank)
@@ -3431,6 +3439,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 			optimizer, // Pass optimizer for endpoint selection (same as WS manager)
 			nil,       // Use default GRPCStreamingConfig
 		)
+		grpcSubManager.SetCustomerPrimaryConfigured(len(collectEndpoints(grpcSubscriptions, relevantStaticProviderList, nil, "")) > 0)
 		// Its pools read the chain's method definitions (MAG-5134) and count their lookups as
 		// the router's own (MAG-4563).
 		grpcSubManager.SetChainDescriptors(chainDescriptors, func(endpointURL string, err error) {

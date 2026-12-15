@@ -6,6 +6,7 @@ import (
 
 	zerolog "github.com/rs/zerolog"
 
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	"github.com/magma-Devs/smart-router/protocol/telemetrycatalog"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
@@ -57,7 +58,8 @@ func RelayEndCatalogEvent() (telemetrycatalog.Event, error) {
 func fullRelayEnd() *relayEnd {
 	txCode := uint32(5)
 	return &relayEnd{
-		guid: "1", connection: "2", customer: "c", requestID: "r", taskID: "t", txID: "x",
+		customerRequest: &metrics.CustomerTerminal{SchemaVersion: metrics.CustomerRequestSchema, Terminal: true},
+		guid:            "1", connection: "2", customer: "c", requestID: "r", taskID: "t", txID: "x",
 		chain: "ETH1", stateful: true, method: "eth_sendRawTransaction", apiInterface: "jsonrpc",
 		selection: "stateful", outcome: relayOutcomeNodeError, stopReason: "Stateful", status: 200,
 		errorCode: "E", errorText: "e", latency: time.Second,

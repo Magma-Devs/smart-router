@@ -559,6 +559,7 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 			payload = parser.CapStringLen(chainlib.RedactSignedBytesForLog(protocolMessage, string(response.RelayResult.Reply.Data)))
 			requestPayload = parser.CapStringLen(chainlib.RedactSignedBytesForLog(protocolMessage, reqPayload))
 		}
+		response.RelayResult.CustomerError = nodeClassified
 		common.LogCodedNodeAnswer("received node error reply from provider", loggedErr, nodeClassified, rp.chainID, rp.origin(protocolMessage), errorCode, loggedMessage,
 			utils.LogAttr("GUID", rp.guid),
 			utils.LogAttr("provider", response.RelayResult.ProviderInfo),

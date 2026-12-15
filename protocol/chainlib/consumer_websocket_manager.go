@@ -541,9 +541,10 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 	// the checker used to read the globals itself, from a goroutine nothing waits for, which raced
 	// any later write of them (a test that builds the root command registers the flags again).
 	wsRateLimit := WebSocketRateLimit
+	wsMaxIdle := GetMaxIdleTimeInSeconds()
 	wsBanDuration := WebSocketBanDuration
 	go func() {
-		if wsRateLimit <= 0 && cwm.headerRateLimit <= 0 && GetMaxIdleTimeInSeconds() <= 0 {
+		if wsRateLimit <= 0 && cwm.headerRateLimit <= 0 && wsMaxIdle <= 0 {
 			return
 		}
 		ticker := time.NewTicker(time.Second) // rate limit per second.
@@ -554,7 +555,7 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 				utils.FormatDebug("ctx done in time checker")
 				return
 			case <-ticker.C:
-				if maxIdleTime := GetMaxIdleTimeInSeconds(); maxIdleTime > 0 {
+				if maxIdleTime := wsMaxIdle; maxIdleTime > 0 {
 					utils.FormatDebug("checking idle time", utils.LogAttr("idleFor", idleFor.Load()), utils.LogAttr("maxIdleTime", maxIdleTime), utils.LogAttr("now", time.Now().Unix()))
 					idleDuration := idleFor.Load() + maxIdleTime
 					if time.Now().Unix() > idleDuration {
@@ -620,18 +621,6 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 		frameCtx := utils.WithUniqueIdentifier(webSocketCtx, frameGUID)
 		msgSeed := strconv.FormatUint(frameGUID, 10)
 
-		// Check rate limit is met
-		currentRequestsPerSecond := requestsPerSecond.Add(1)
-		if (cwm.headerRateLimit > 0 && currentRequestsPerSecond > cwm.headerRateLimit) ||
-			(wsRateLimit > 0 && currentRequestsPerSecond > uint64(wsRateLimit)) {
-			endState.rateLimited.Add(1)
-			rateLimitResponse, err := cwm.handleRateLimitReached(msg)
-			if err == nil && len(rateLimitResponse) > 0 {
-				sendWS(webSocketMsgWithType{messageType: messageType, msg: rateLimitResponse})
-			}
-			continue
-		}
-
 		dappID, ok := websocketConn.Locals(CustomerIDHeader).(string)
 		if !ok {
 			// Log and remove the analyze
@@ -639,6 +628,23 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 			if formatterMsg != nil {
 				sendWS(webSocketMsgWithType{messageType: messageType, msg: formatterMsg})
 			}
+		}
+
+		metricsData := metrics.NewRelayAnalytics(dappID, cwm.chainId, cwm.apiInterface)
+		metricsData.Origin = origin
+		frameCtx = logger.BeginCustomerRequest(frameCtx, metricsData)
+
+		// Check rate limit is met
+		currentRequestsPerSecond := requestsPerSecond.Add(1)
+		if (cwm.headerRateLimit > 0 && currentRequestsPerSecond > cwm.headerRateLimit) ||
+			(wsRateLimit > 0 && currentRequestsPerSecond > uint64(wsRateLimit)) {
+			endState.rateLimited.Add(1)
+			logger.AddMetricForWebSocket(metricsData, common.RouterErrorRateLimited)
+			rateLimitResponse, err := cwm.handleRateLimitReached(msg)
+			if err == nil && len(rateLimitResponse) > 0 {
+				sendWS(webSocketMsgWithType{messageType: messageType, msg: rateLimitResponse})
+			}
+			continue
 		}
 
 		userIp := websocketConn.RemoteAddr().String()
@@ -652,9 +658,6 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 			)
 		}
 
-		metricsData := metrics.NewRelayAnalytics(dappID, cwm.chainId, cwm.apiInterface)
-		metricsData.Origin = origin
-
 		// startTime is taken before the read blocks, so it counts the client's idle time too.
 		parseStart := time.Now()
 		protocolMessage, err := cwm.relaySender.ParseRelay(frameCtx, "", string(msg), cwm.connectionType, dappID, userIp, nil)
@@ -663,6 +666,7 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 			if reporter, ok := cwm.relaySender.(RelayRejectionReporter); ok {
 				reporter.ReportRejectedRelay(frameCtx, parseStart, dappID, err)
 			}
+			logger.AddMetricForWebSocket(metricsData, err)
 			// The same answer the POST handler gives the same request (failedFrame).
 			if frame := cwm.failedFrame(nil, err, msgSeed, msg, time.Since(startTime)); frame != nil {
 				sendWS(webSocketMsgWithType{messageType: messageType, msg: frame})
@@ -676,6 +680,7 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 				subscriptionCtx := WithSubscriptionUpstream(frameCtx)
 				responseData, err := cwm.wsSubscriptionManager.Unsubscribe(subscriptionCtx, protocolMessage, dappID, userIp, cwm.WebsocketConnectionUID, metricsData)
 				cwm.reportSubscriptionRelay(subscriptionCtx, protocolMessage, parseStart, err)
+				logger.AddMetricForWebSocket(metricsData, err)
 				if err != nil {
 					utils.FormatWarning("error unsubscribing from subscription", err, utils.LogAttr("GUID", frameCtx))
 					if err == common.SubscriptionNotFoundError {
@@ -717,6 +722,7 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 				subscriptionCtx := WithSubscriptionUpstream(frameCtx)
 				err := cwm.wsSubscriptionManager.UnsubscribeAll(subscriptionCtx, dappID, userIp, cwm.WebsocketConnectionUID, metricsData)
 				cwm.reportSubscriptionRelay(subscriptionCtx, protocolMessage, parseStart, err)
+				logger.AddMetricForWebSocket(metricsData, err)
 				// The manager tears this client's subscriptions down itself and hands back no
 				// node frame, so the router answers, as the node would have (MAG-4064). A
 				// failed teardown is answered too, under the same id, so the client waiting
@@ -745,6 +751,7 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 				} else {
 					utils.FormatError("Relay result is nil over websocket normal request flow, should not happen", err, utils.LogAttr("messageType", messageType))
 				}
+				observeCustomerReply(metricsData, relayResult)
 				// Emit the relay_usage event for every normal WS relay
 				// (success or failure). The pre-existing flow `continue`d
 				// before reaching AddMetricForWebSocket below, so normal WS
@@ -762,6 +769,7 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 		cwm.reportSubscriptionRelay(subscriptionCtx, protocolMessage, parseStart, err)
 		// A subscribe never passes SendParsedRelay, which stamps these for a normal request.
 		metricsData.ApiMethod = protocolMessage.GetApi().GetName()
+		metricsData.ComputeUnits = protocolMessage.GetApi().ComputeUnits
 		metricsData.Latency = time.Since(startTime).Milliseconds()
 		if err != nil {
 			// Every branch below ends in continue, so a failed subscribe is counted here; a
@@ -792,6 +800,8 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 		// mutates Success) — copy by value so each per-message
 		// goroutine works on its own struct.
 		subscriptionFields := *metricsData
+		subscriptionFields.Customer = nil
+		subscriptionFields.RequestKind = "notification"
 
 		if subscriptionMsgsChan != nil { // if == nil, it means that we already have an active subscription running on this query
 			// The pushes go out as the kind of frame the subscribe came as. Read here, in the read

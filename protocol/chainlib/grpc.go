@@ -483,12 +483,17 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 
 		grpcHeaders := convertToMetadataMapOfSlices(metadataValues)
 		logGrpcRelayReceived(ctx, method, grpcHeaders)
-		metricsData := metrics.NewRelayAnalytics(dappID, apil.endpoint.ChainID, apiInterface)
-		metricsData.SetProcessingTimestampBeforeRelay(startTime)
+		metricsData := grpcCustomerMetrics(ctx)
+		if metricsData == nil {
+			metricsData = metrics.NewRelayAnalytics(dappID, apil.endpoint.ChainID, apiInterface)
+			metricsData.SetProcessingTimestampBeforeRelay(startTime)
+		}
 		consumerIp := common.GetIpFromGrpcContext(ctx)
+		ctx = apil.logger.BeginCustomerRequest(ctx, metricsData)
 		relayResult, err := apil.relaySender.SendRelay(ctx, method, string(reqBody), "", dappID, consumerIp, metricsData, grpcHeaders)
 		relayReply := relayResult.GetReply()
-		apil.logger.AddMetricForGrpc(metricsData, err, &metadataValues)
+		observeCustomerReply(metricsData, relayResult)
+		defer func() { apil.logger.AddMetricForGrpc(metricsData, err, &metadataValues) }()
 
 		if err != nil {
 			// Every reply below is the router's own (grpcRouterReply): its status, its router error
@@ -609,7 +614,8 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 			// The node's status as it answered: code, message and details, the router's credentials
 			// withheld (MAG-5129). A node's refusal of the router (PermissionDenied, Unauthenticated)
 			// passes the same way: a node's reply is never rewritten.
-			return nil, headersToReply, trailersToReply, nodeError.Status().Err()
+			err = nodeError.Status().Err()
+			return nil, headersToReply, trailersToReply, err
 		}
 		return relayReply.Data, headersToReply, trailersToReply, nil
 	}
@@ -647,7 +653,15 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 		return apil.refuseUnservedCall(ctx, method, servesSubscriptions)
 	}
 
-	_, httpServer, err := grpcproxy.NewGRPCProxyWithReflection(sendRelayCallback, apil.endpoint.HealthCheckPath, cmdFlags, apil.healthReporter, reflectionSource, streamCallback, grpcproxy.WithCallGate(callGate))
+	observeReflection := func(ctx context.Context, method string) func(error) {
+		md, _ := metadata.FromIncomingContext(ctx)
+		ctx = utils.ExtractWantedHeadersFromCachedMap(md, ctx)
+		data := metrics.NewRelayAnalytics(extractDappIDFromGrpcHeader(md), apil.endpoint.ChainID, apiInterface)
+		data.ApiMethod = method
+		apil.logger.BeginCustomerRequest(ctx, data)
+		return func(err error) { apil.logger.AddMetricForGrpc(data, err, &md) }
+	}
+	_, httpServer, err := grpcproxy.NewGRPCProxyWithReflection(sendRelayCallback, apil.endpoint.HealthCheckPath, cmdFlags, apil.healthReporter, reflectionSource, streamCallback, grpcproxy.WithCallGate(callGate), grpcproxy.WithRequestObservers(apil.beginGRPCCustomerRequest, observeReflection))
 	if err != nil {
 		utils.FormatFatal("provider failure RegisterServer", err, utils.Attribute{Key: "listenAddr", Value: apil.endpoint.NetworkAddress})
 	}
@@ -740,7 +754,7 @@ func (apil *GrpcChainListener) refuseUnservedCall(ctx context.Context, method st
 		return nil
 	}
 	start := time.Now()
-	guid := utils.GenerateUniqueIdentifier()
+	guid := requestGUID(&ctx)
 	msgSeed := strconv.FormatUint(guid, 10)
 	trailer := metadata.MD{}
 	refusal := grpcRouterReply{code: codes.Unimplemented, message: message, routerError: RouterReplyRequestRefused}.err(msgSeed, trailer)
@@ -835,8 +849,11 @@ func (apil *GrpcChainListener) makeStreamRelayCallback(subscriptionManager GRPCS
 		clientKey := subscriptionManager.ClientKey(dappID, consumerIp, connectionUniqueId)
 
 		startTime := time.Now()
-		metricsData := metrics.NewRelayAnalytics(dappID, apil.endpoint.ChainID, apil.endpoint.ApiInterface)
-		metricsData.SetProcessingTimestampBeforeRelay(startTime)
+		metricsData := grpcCustomerMetrics(ctx)
+		if metricsData == nil {
+			metricsData = metrics.NewRelayAnalytics(dappID, apil.endpoint.ChainID, apil.endpoint.ApiInterface)
+			metricsData.SetProcessingTimestampBeforeRelay(parseStart)
+		}
 
 		utils.FormatInfo("in <<< GRPC stream subscribe",
 			utils.LogAttr("GUID", ctx),
@@ -847,6 +864,8 @@ func (apil *GrpcChainListener) makeStreamRelayCallback(subscriptionManager GRPCS
 			utils.LogAttr("dappID", dappID),
 		)
 
+		ctx = apil.logger.BeginCustomerRequest(ctx, metricsData)
+		metricsData.ComputeUnits = protocolMessage.GetApi().ComputeUnits
 		ctx = WithSubscriptionUpstream(ctx)
 		firstReply, repliesChan, err := subscriptionManager.StartSubscription(ctx, protocolMessage, dappID, consumerIp, connectionUniqueId, metricsData)
 		if reporter, ok := apil.relaySender.(SubscriptionRelayReporter); ok {
@@ -861,6 +880,8 @@ func (apil *GrpcChainListener) makeStreamRelayCallback(subscriptionManager GRPCS
 		// same fields for the life of the subscription — so each side needs its own
 		// copy. ConsumerWebsocketManager copies for the same reason.
 		subscriptionFields := *metricsData
+		subscriptionFields.Customer = nil
+		subscriptionFields.RequestKind = "notification"
 		apil.logger.AddMetricForGrpc(metricsData, err, &metadataValues)
 		if err != nil {
 			// The request log records the status the client is answered with, as the single-reply
@@ -1443,4 +1464,23 @@ func unsendableGrpcHeader(headers []pairingtypes.Metadata) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+type grpcCustomerMetricsKey struct{}
+
+func grpcCustomerMetrics(ctx context.Context) *metrics.RelayMetrics {
+	data, _ := ctx.Value(grpcCustomerMetricsKey{}).(*metrics.RelayMetrics)
+	return data
+}
+
+// One listener receipt survives exploratory stream parsing and unary fallback.
+func (apil *GrpcChainListener) beginGRPCCustomerRequest(ctx context.Context, method string) (context.Context, func(error)) {
+	md, _ := metadata.FromIncomingContext(ctx)
+	ctx = utils.ExtractWantedHeadersFromCachedMap(md, ctx)
+	data := metrics.NewRelayAnalytics(extractDappIDFromGrpcHeader(md), apil.endpoint.ChainID, apil.endpoint.ApiInterface)
+	data.SetProcessingTimestampBeforeRelay(data.Timestamp)
+	ctx = apil.logger.BeginCustomerRequest(ctx, data)
+	metrics.ObserveCustomerMethod(ctx, method)
+	ctx = context.WithValue(ctx, grpcCustomerMetricsKey{}, data)
+	return ctx, func(err error) { apil.logger.AddMetricForGrpc(data, err, &md) }
 }

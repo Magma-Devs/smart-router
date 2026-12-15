@@ -2034,6 +2034,7 @@ func (dwsm *DirectWSSubscriptionManager) checkForActiveSubscriptionAndConnect(
 	// Ahead of the rotation question below, so holding one is never what displaces it.
 	if activeSub := dwsm.subscriptionHoldingClientLocked(hashedParams, clientKey); activeSub != nil {
 		chainlib.SubscriptionUpstreamFrom(ctx).Joined(dwsm.upstreamNameOf(activeSub))
+		metrics.ObserveCustomerProvider(ctx, dwsm.upstreamNameOf(activeSub))
 		// On a stream subscription the client may hold it for another of its subscribes, to other
 		// streams it follows: this subscribe is served there too, from the client's one stream of
 		// pushes, as its first one is, and the client unsubscribes from each by its own params. A
@@ -2403,6 +2404,7 @@ func (dwsm *DirectWSSubscriptionManager) joinSubscriptionLocked(
 	requestID json.RawMessage,
 ) *pairingtypes.RelayReply {
 	chainlib.SubscriptionUpstreamFrom(ctx).Joined(dwsm.upstreamNameOf(activeSub))
+	metrics.ObserveCustomerProvider(ctx, dwsm.upstreamNameOf(activeSub))
 
 	// Generate a unique router ID for this joining client (for EVM deduplication)
 	// For Tendermint, we still generate IDs for internal tracking but don't expose them.

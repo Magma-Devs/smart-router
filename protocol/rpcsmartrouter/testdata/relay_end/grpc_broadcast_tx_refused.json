@@ -15,6 +15,41 @@
     }
   ],
   "chain": "GRPCTEST",
+  "customer_request": {
+    "GUID": "<customer request>",
+    "api_interface": "grpc",
+    "api_method": "cosmos.tx.v1beta1.Service/BroadcastTx",
+    "attempts": [
+      {
+        "error_name": "CHAIN_INSUFFICIENT_FUNDS",
+        "outcome": "failure",
+        "provider": "grpc-node"
+      }
+    ],
+    "cache_hit": false,
+    "cache_tier": "none",
+    "chain": "GRPCTEST",
+    "completed_at_ns": "<ns>",
+    "duration_ms": "<ms>",
+    "error_category": "external",
+    "error_code": 3003,
+    "error_message": "Insufficient funds for transfer/gas",
+    "error_name": "CHAIN_INSUFFICIENT_FUNDS",
+    "has_reply": true,
+    "outcome": "failure",
+    "partial_batch": false,
+    "provider": "grpc-node",
+    "provider_fault": false,
+    "recovery": "none",
+    "reply_size": 157,
+    "request_kind": "customer",
+    "retryable": false,
+    "schema_version": 1,
+    "started_at_ns": "<ns>",
+    "status": 200,
+    "stop_reason": "Stateful",
+    "terminal": true
+  },
   "error": "cosmos tx refused: code 5, codespace sdk: spendable balance 10uatom is smaller than 1000uatom: insufficient funds",
   "error_code": "CHAIN_INSUFFICIENT_FUNDS",
   "event": "relay_end",

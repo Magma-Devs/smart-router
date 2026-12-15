@@ -112,6 +112,7 @@ var sources = []componentSource{
 var events = []func() (telemetrycatalog.Event, error){
 	rpcsmartrouter.ConfigEffectiveCatalogEvent,
 	chainlib.ConnectionEndCatalogEvent,
+	customerRequestCatalogEvent,
 	rpcsmartrouter.RelayEndCatalogEvent,
 	rpcsmartrouter.RouterShutdownCatalogEvent,
 	rpcsmartrouter.SubscriptionEndCatalogEvent,
@@ -123,6 +124,19 @@ var events = []func() (telemetrycatalog.Event, error){
 	routersession.ProviderReconnectedCatalogEvent,
 	rpcsmartrouter.ProviderReverifiedCatalogEvent,
 	routersession.ProviderUnblockedCatalogEvent,
+}
+
+// The standalone event has a fixed envelope around the same terminal snapshot as relay_end.
+func customerRequestCatalogEvent() (telemetrycatalog.Event, error) {
+	sample := metrics.CustomerTerminal{SchemaVersion: metrics.CustomerRequestSchema, Terminal: true}
+	fields, err := telemetrycatalog.MarshalledFields(sample, sample)
+	if err != nil {
+		return telemetrycatalog.Event{}, fmt.Errorf("customer_request: %w", err)
+	}
+	return telemetrycatalog.Event{
+		Name: metrics.CustomerRequestEvent, Schema: metrics.CustomerRequestSchema, Level: "info",
+		Contract: "docs/CUSTOMER-REPORT-TELEMETRY.md", Fields: fields,
+	}, nil
 }
 
 // routerManagerCollectors builds a SmartRouterMetricsManager as the router does and returns what it

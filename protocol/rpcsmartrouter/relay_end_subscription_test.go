@@ -129,6 +129,7 @@ func TestRelayEnd_WebSocketSubscriptions(t *testing.T) {
 	relayEndExchange(t, second, unsubscribe(secondID))
 	relayEndExchange(t, first, unsubscribe(firstID))
 
+	require.Eventually(t, func() bool { return len(newRelayEndsSince(read, seen)) >= 4 }, time.Second, time.Millisecond)
 	events := newRelayEndsSince(read, seen)
 	require.Len(t, events, 4, "one relay_end per subscription request")
 	// An unsubscribe frame carries the router's rs_ id, whose counter moves by a random step
@@ -179,6 +180,7 @@ func TestRelayEnd_SubmitAndWatchIsAWrite(t *testing.T) {
 
 	seen := len(read())
 	relayEndSubscriptionID(t, relayEndExchange(t, client, `{"jsonrpc":"2.0","id":1,"method":"author_submitAndWatchExtrinsic","params":["0x2d0284d43593c715fdd31c61141abd04a99fd6822c8558854ccde39a5684e7a56da27d"]}`))
+	require.Eventually(t, func() bool { return len(newRelayEndsSince(read, seen)) > 0 }, time.Second, time.Millisecond)
 	requireSubscriptionGoldens(t, newRelayEndsSince(read, seen), "ws_submit_and_watch")
 }
 
@@ -191,6 +193,7 @@ func TestRelayEnd_SubscriptionWithoutEndpoints(t *testing.T) {
 
 	seen := len(read())
 	relayEndExchange(t, client, `{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newHeads"]}`)
+	require.Eventually(t, func() bool { return len(newRelayEndsSince(read, seen)) > 0 }, time.Second, time.Millisecond)
 	requireSubscriptionGoldens(t, newRelayEndsSince(read, seen), "ws_subscribe_no_endpoints")
 }
 

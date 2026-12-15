@@ -411,3 +411,35 @@ func checkResponseErrorForBatch(data []byte, elementCheck func(scan jsonrpcScanR
 	}
 	return true, aggregated.String()
 }
+
+// SummarizeJSONRPCBatch observes each envelope using the same shape rules as the
+// retry pipeline, without consulting or changing BatchNodeErrorOnAny. It keeps
+// only counts and the first failure identity, never copies successful payloads.
+func SummarizeJSONRPCBatch(data []byte, tendermint bool) (successful, failed, firstErrorCode int, firstErrorMessage string) {
+	walkErr := scanJsonrpcBatchEnvelopes(data, func(scan jsonrpcScanResult, scanErr error, element []byte) bool {
+		var faulty bool
+		var message string
+		if tendermint {
+			faulty, message = (TendermintrpcMessage{}).checkScannedResponse(scan, scanErr, element)
+		} else {
+			faulty, message, _ = classifyJsonrpcEnvelope(scan, scanErr, element, "JSON-RPC batch element")
+		}
+		if !faulty {
+			successful++
+			return true
+		}
+		if failed == 0 {
+			firstErrorCode = common.ExtractJSONRPCErrorCode(element)
+			firstErrorMessage = message
+		}
+		failed++
+		return true
+	})
+	if walkErr != nil {
+		if failed == 0 {
+			firstErrorMessage = "malformed JSON-RPC batch response"
+		}
+		failed++
+	}
+	return
+}

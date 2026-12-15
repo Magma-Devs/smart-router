@@ -82,35 +82,36 @@ func isRouterFault(err error) bool {
 }
 
 type relayEnd struct {
-	guid         string
-	connection   string
-	customer     string // the customer id, unless it is the listeners' default
-	requestID    string // the caller's X-Request-Id, X-Task-Id and X-Tx-Id
-	taskID       string
-	txID         string
-	chain        string
-	stateful     bool
-	method       string
-	apiInterface string
-	selection    string
-	outcome      string
-	stopReason   string
-	servedBy     string
-	status       int
-	hasReply     bool
-	errorCode    string
-	errorText    string
-	latency      time.Duration
-	isBatch      bool
-	writeOutcome string  // a REST write's verdict, as Router-Write-Outcome tells the client; "" when the reply has none
-	txHash       string  // the submitted transaction's id on its chain
-	txStatus     string  // its execution result, when the submit's reply reports one
-	txError      string  // the chain's execution error, when txStatus is a failure
-	txCode       *uint32 // a Cosmos transaction submit's code, read from the reply
-	txCodespace  string
-	txLog        string
-	skipped      relayEndSkips
-	attempts     relayEndAttempts
+	customerRequest *metrics.CustomerTerminal
+	guid            string
+	connection      string
+	customer        string // the customer id, unless it is the listeners' default
+	requestID       string // the caller's X-Request-Id, X-Task-Id and X-Tx-Id
+	taskID          string
+	txID            string
+	chain           string
+	stateful        bool
+	method          string
+	apiInterface    string
+	selection       string
+	outcome         string
+	stopReason      string
+	servedBy        string
+	status          int
+	hasReply        bool
+	errorCode       string
+	errorText       string
+	latency         time.Duration
+	isBatch         bool
+	writeOutcome    string  // a REST write's verdict, as Router-Write-Outcome tells the client; "" when the reply has none
+	txHash          string  // the submitted transaction's id on its chain
+	txStatus        string  // its execution result, when the submit's reply reports one
+	txError         string  // the chain's execution error, when txStatus is a failure
+	txCode          *uint32 // a Cosmos transaction submit's code, read from the reply
+	txCodespace     string
+	txLog           string
+	skipped         relayEndSkips
+	attempts        relayEndAttempts
 	// crossValidation is the rule a cross-validated request was held to and how its round went;
 	// nil on every other request.
 	crossValidation *relayEndCrossValidation
@@ -157,6 +158,10 @@ type relayEndAttempt struct {
 type relayEndAttempts []relayEndAttempt
 
 func (e *relayEnd) MarshalZerologObject(event *zerolog.Event) {
+	if e.customerRequest != nil {
+		payload, _ := json.Marshal(e.customerRequest)
+		event.RawJSON("customer_request", payload)
+	}
 	event.Str("event", relayEndEvent).
 		Int("schema", relayEndSchema).
 		Str("GUID", e.guid)
@@ -395,9 +400,44 @@ type relayEndInput struct {
 // silently stop it being called.
 var _ chainlib.RelayRejectionReporter = (*RPCSmartRouterServer)(nil)
 
+func asUnclearWrite(err error) (*unclearWriteError, *common.GRPCWriteOutcomeUnknownError) {
+	var unclear *unclearWriteError
+	var grpcUnclear *common.GRPCWriteOutcomeUnknownError
+	if !errors.As(err, &unclear) {
+		errors.As(err, &grpcUnclear)
+	}
+	return unclear, grpcUnclear
+}
+
 // writeRelayEnd writes the relay's relay_end event. Each exit calls it once.
 func (rpcss *RPCSmartRouterServer) writeRelayEnd(ctx context.Context, in relayEndInput) {
-	emitRelayEnd(rpcss.buildRelayEnd(ctx, in))
+	rpcss.emitRelayEnd(ctx, rpcss.buildRelayEnd(ctx, in))
+}
+
+func (rpcss *RPCSmartRouterServer) emitRelayEnd(ctx context.Context, end *relayEnd) {
+	if classified, ok := common.RouterErrorByName(end.errorCode); ok {
+		metrics.ObserveCustomerError(ctx, classified)
+	}
+	var attempts []metrics.CustomerAttempt
+	if end.selection == relayEndSelectionSubscription {
+		for _, attempt := range end.attempts {
+			outcome := "failure"
+			if attempt.outcome == attemptOutcomeOK {
+				outcome = "success"
+			} else if attempt.outcome == attemptOutcomeCancelled {
+				outcome = "cancelled"
+			}
+			attempts = append(attempts, metrics.CustomerAttempt{Provider: attempt.upstream, Outcome: outcome, ErrorName: attempt.errorCode})
+		}
+	}
+	metrics.ObserveCustomerRelay(ctx, end.method, metrics.CustomerResult{Provider: end.servedBy, HasReply: end.hasReply, StatusCode: end.status, WriteOutcomeUnknown: end.outcome == relayOutcomeWriteUnknown}, attempts)
+	if metrics.DeferCustomerTerminalLog(ctx, func(terminal metrics.CustomerTerminal) {
+		end.customerRequest = &terminal
+		emitRelayEnd(end)
+	}) {
+		return
+	}
+	emitRelayEnd(end)
 }
 
 // ReportRejectedRelay writes the relay_end of a request a listener parsed itself and could not hand
@@ -534,10 +574,9 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 	end.status = in.result.GetStatusCode()
 
 	// Every reason a write's outcome is unclear is one unclearWriteError, so match the type, not one value.
-	var unclearWrite *unclearWriteError
-	var grpcUnclear *common.GRPCWriteOutcomeUnknownError
+	unclearWrite, grpcUnclear := asUnclearWrite(in.err)
 	switch {
-	case errors.As(in.err, &unclearWrite) || errors.As(in.err, &grpcUnclear):
+	case unclearWrite != nil || grpcUnclear != nil:
 		end.outcome = relayOutcomeWriteUnknown
 	case in.err == nil && !served:
 		end.outcome = relayOutcomeRouterError // neither an answer nor an error: the router lost the result

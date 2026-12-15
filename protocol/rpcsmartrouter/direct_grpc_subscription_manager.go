@@ -1034,6 +1034,7 @@ func (dgm *DirectGRPCSubscriptionManager) joinExistingSubscription(
 	hashedParams string,
 ) (*pairingtypes.RelayReply, <-chan *pairingtypes.RelayReply, error) {
 	sub.lock.Lock()
+	metrics.ObserveCustomerProvider(ctx, dgm.endpointNames.name(sub.endpointURL))
 
 	// Liveness, under the same lock cleanupSubscription nils connectedClients beneath —
 	// StartSubscription reads the subscription out of the map under dgm.lock and then

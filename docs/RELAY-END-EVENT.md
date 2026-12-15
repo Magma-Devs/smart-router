@@ -69,6 +69,7 @@ the router (an HTTP 405, for one); the router's own health and probe relays.
 
 | Field | Type | Present | Value |
 | --- | --- | --- | --- |
+| `customer_request` | object | on customer requests | Final customer outcome, including retries and cache handling. See [customer request telemetry](CUSTOMER-REPORT-TELEMETRY.md). |
 | `event` | string | always | `"relay_end"` |
 | `schema` | number | always | `2` |
 | `GUID` | string | always | The request's GUID in decimal: the value every narrative line of the request carries under `GUID`, and the guid its client gets in an error reply (`error.data.guid` in the router's own replies on REST, MAG-5255, and on JSON-RPC and Tendermint RPC, MAG-5247; `Error_GUID` on the other interfaces), and the `Router-Guid` header. Each WebSocket frame is a relay with a GUID of its own. `""` if the context carries none. |
@@ -422,3 +423,17 @@ Each transaction copy uses a dedicated connection and one stream, with no
 transport reconnect/replay. This adds connection setup to a write's latency;
 reads and reflection retain the grpc-go pool. A reset or lost reply ends that
 copy as potentially submitted rather than replaying it on a replacement stream.
+
+
+## Customer lifecycle extension
+
+A request accepted by a customer listener carries a nested `customer_request`
+object on this same event. Its independent `schema_version=1` is described in
+[CUSTOMER-REPORT-TELEMETRY.md](CUSTOMER-REPORT-TELEMETRY.md). The listener publishes
+it once, after its final protocol verdict; the relay's existing outer schema,
+outcome and latency retain their definitions. Internal relays have no such
+object. A listener admission/reflection operation without a relay event writes
+`event="customer_request"` instead, never a second relay line. Customer reports
+select the nested schema, terminal marker, request kind and event type, excluding
+the optional usage-export copy. Existing relay-count readers select `relay_end`
+as before.

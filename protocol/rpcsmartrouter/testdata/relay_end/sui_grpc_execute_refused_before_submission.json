@@ -17,6 +17,41 @@
     }
   ],
   "chain": "SUI",
+  "customer_request": {
+    "GUID": "<customer request>",
+    "api_interface": "grpc",
+    "api_method": "sui.rpc.v2.TransactionExecutionService/ExecuteTransaction",
+    "attempts": [
+      {
+        "error_name": "USER_INVALID_PARAMS",
+        "outcome": "failure",
+        "provider": "grpc-node"
+      }
+    ],
+    "cache_hit": false,
+    "cache_tier": "none",
+    "chain": "SUI",
+    "completed_at_ns": "<ns>",
+    "duration_ms": "<ms>",
+    "error_category": "external",
+    "error_code": 4003,
+    "error_message": "Invalid method parameters",
+    "error_name": "USER_INVALID_PARAMS",
+    "has_reply": true,
+    "outcome": "failure",
+    "partial_batch": false,
+    "provider": "grpc-node",
+    "provider_fault": false,
+    "recovery": "none",
+    "reply_size": 76,
+    "request_kind": "customer",
+    "retryable": false,
+    "schema_version": 1,
+    "started_at_ns": "<ns>",
+    "status": 3,
+    "stop_reason": "Stateful",
+    "terminal": true
+  },
   "error": "{\"error_message\":\"invalid transaction: missing field `kind`\",\"error_code\":3}",
   "error_code": "USER_INVALID_PARAMS",
   "event": "relay_end",

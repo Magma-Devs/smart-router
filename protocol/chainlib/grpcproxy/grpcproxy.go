@@ -85,7 +85,14 @@ type CallGate = func(ctx context.Context, method string) error
 type ProxyOption func(*proxyOptions)
 
 type proxyOptions struct {
-	callGate CallGate
+	callGate           CallGate
+	requestObserver    RequestObserver
+	reflectionObserver ReflectionRequestObserver
+}
+
+// WithRequestObservers observes calls before admission and reflection streams at setup.
+func WithRequestObservers(request RequestObserver, reflection ReflectionRequestObserver) ProxyOption {
+	return func(o *proxyOptions) { o.requestObserver, o.reflectionObserver = request, reflection }
 }
 
 // WithCallGate has the proxy ask gate about every call it relays before reading it.
@@ -108,7 +115,11 @@ func NewGRPCProxyWithReflection(cb ProxyCallBack, healthCheckPath string, cmdFla
 		opt(&options)
 	}
 	serverReceiveMaxMessageSize := grpc.MaxRecvMsgSize(common.GRPCMaxCallRecvMsgSize) // 512 MB instead of grpc-go's 4 MB default
-	s := grpc.NewServer(grpc.UnknownServiceHandler(makeProxyFunc(cb, streamCallback, options.callGate)), grpc.ForceServerCodec(RawBytesCodec{}), serverReceiveMaxMessageSize)
+	handlerForCalls := makeProxyFunc(cb, streamCallback, options.callGate)
+	if options.requestObserver != nil {
+		handlerForCalls = observeProxyRequests(handlerForCalls, options.requestObserver)
+	}
+	s := grpc.NewServer(grpc.UnknownServiceHandler(handlerForCalls), grpc.ForceServerCodec(RawBytesCodec{}), serverReceiveMaxMessageSize)
 
 	wrappedServer := grpcweb.WrapServer(s)
 
@@ -117,7 +128,11 @@ func NewGRPCProxyWithReflection(cb ProxyCallBack, healthCheckPath string, cmdFla
 	if reflectionSource == nil {
 		reflectionSource = noUpstreamReflection{}
 	}
-	ownServicesGrpcServer := grpc.NewServer(serverReceiveMaxMessageSize)
+	serviceOptions := []grpc.ServerOption{serverReceiveMaxMessageSize}
+	if options.reflectionObserver != nil {
+		serviceOptions = append(serviceOptions, reflectionObserverOption(options.reflectionObserver))
+	}
+	ownServicesGrpcServer := grpc.NewServer(serviceOptions...)
 	RegisterReflection(ownServicesGrpcServer, reflectionSource)
 	grpc_health_v1.RegisterHealthServer(ownServicesGrpcServer, &listenerHealth{reporter: healthReporter})
 	wrappedOwnServicesServer := grpcweb.WrapServer(ownServicesGrpcServer)
@@ -190,8 +205,12 @@ func makeProxyFunc(callBack ProxyCallBack, streamCallBack StreamProxyCallBack, c
 	return func(srv interface{}, stream grpc.ServerStream) (err error) {
 		// The request id is set here, before anything runs, so a failure below is logged and
 		// answered under the id the request's own log lines carry: the callbacks keep it.
-		guid := utils.GenerateUniqueIdentifier()
-		ctx := utils.WithUniqueIdentifier(stream.Context(), guid)
+		ctx := stream.Context()
+		guid, found := utils.GetUniqueIdentifier(ctx)
+		if !found {
+			guid = utils.GenerateUniqueIdentifier()
+			ctx = utils.WithUniqueIdentifier(ctx, guid)
+		}
 		// currently the callback function does not account for headers.
 		methodName, ok := grpc.MethodFromServerStream(stream)
 		if !ok {

@@ -26,7 +26,7 @@ var _ chainlib.SubscriptionRelayReporter = (*RPCSmartRouterServer)(nil)
 // unsubscribe or unsubscribe-all frame, or a gRPC stream's open (chainlib.SubscriptionRelayReporter).
 // A subscription can carry a transaction (Substrate's submit-and-watch), so these are relays too.
 func (rpcss *RPCSmartRouterServer) ReportSubscriptionRelay(ctx context.Context, protocolMessage chainlib.ProtocolMessage, start time.Time, err error) {
-	emitRelayEnd(rpcss.buildSubscriptionRelayEnd(ctx, protocolMessage, start, err))
+	rpcss.emitRelayEnd(ctx, rpcss.buildSubscriptionRelayEnd(ctx, protocolMessage, start, err))
 }
 
 // buildSubscriptionRelayEnd reads the manager's record of what it did upstream: a request it sent is

@@ -15,6 +15,7 @@ import (
 	rpcclient "github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcclient"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/holdoff"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	"github.com/magma-Devs/smart-router/utils"
@@ -204,7 +205,8 @@ func subscriptionClientKey(dappID, consumerIp, connectionUniqueId string) string
 // Sticky entries are written by the managers once the upstream answered, not here, so a
 // primary that fails to connect does not pin the client and block the cascade.
 type subscriptionEndpoints struct {
-	logPrefix string // "DirectWS" or "DirectGRPC"
+	primaryConfigured bool
+	logPrefix         string // "DirectWS" or "DirectGRPC"
 	// endpointNames names each endpoint's provider for relay_end and the log lines
 	// (SetEndpointNames).
 	endpointNames subscriptionEndpointNames
@@ -272,14 +274,15 @@ type subscriptionEndpoints struct {
 
 func newSubscriptionEndpoints(logPrefix, exhausted, chainID string, primary, backup []*common.NodeUrl, optimizer WebSocketEndpointOptimizer) subscriptionEndpoints {
 	return subscriptionEndpoints{
-		logPrefix:      logPrefix,
-		exhausted:      exhausted,
-		chainID:        chainID,
-		optimizer:      optimizer,
-		stickyStore:    routersession.NewStickySessionStore(),
-		primary:        primary,
-		backup:         backup,
-		endpointsByURL: indexEndpoints(primary, backup),
+		primaryConfigured: len(primary) > 0,
+		logPrefix:         logPrefix,
+		exhausted:         exhausted,
+		chainID:           chainID,
+		optimizer:         optimizer,
+		stickyStore:       routersession.NewStickySessionStore(),
+		primary:           primary,
+		backup:            backup,
+		endpointsByURL:    indexEndpoints(primary, backup),
 	}
 }
 
@@ -559,18 +562,20 @@ func atRank(tier []*common.NodeUrl, ranks map[string]int, rank int) []*common.No
 // so a snapshot stays coherent for the duration of a selection — including across the
 // optimizer call, which must not run while the lock is held.
 type endpointsSnapshot struct {
-	primary []*common.NodeUrl
-	backup  []*common.NodeUrl
-	byURL   map[string]*common.NodeUrl
+	primaryUnavailable bool
+	primary            []*common.NodeUrl
+	backup             []*common.NodeUrl
+	byURL              map[string]*common.NodeUrl
 }
 
 func (se *subscriptionEndpoints) endpointsSnapshot() endpointsSnapshot {
 	se.tiersLock.RLock()
 	defer se.tiersLock.RUnlock()
 	return endpointsSnapshot{
-		primary: se.primary,
-		backup:  se.backup,
-		byURL:   se.endpointsByURL,
+		primary:            se.primary,
+		primaryUnavailable: se.primaryConfigured && len(se.primary) == 0,
+		backup:             se.backup,
+		byURL:              se.endpointsByURL,
 	}
 }
 
@@ -643,7 +648,10 @@ func (snapshot endpointsSnapshot) forMethod(method string, providerOf func(url s
 func (se *subscriptionEndpoints) candidatesFor(method string, tried map[string]struct{}) (endpointsSnapshot, map[string]int) {
 	whole := se.endpointsSnapshot()
 	ranks := se.rankURLs(whole.byURL)
-	return whole.forMethod(method, se.endpointNames.name, ranks).without(tried), ranks
+	candidates := whole.forMethod(method, se.endpointNames.name, ranks).without(tried)
+	// Filtering by method or by previous attempts is not an outage.
+	candidates.primaryUnavailable = whole.primaryUnavailable
+	return candidates, ranks
 }
 
 // setEndpoints replaces both tiers and reports whether anything changed.
@@ -733,7 +741,7 @@ func (se *subscriptionEndpoints) selectEndpoint(ctx context.Context, clientKey, 
 // error is the exhausted sentence the endpoints were made with, or, when every url's methods
 // list leaves method out, a sentence that says so; neither names an endpoint: the WebSocket
 // manager tells the client that refusal as it is.
-func (se *subscriptionEndpoints) selectUntriedEndpoint(ctx context.Context, clientKey, method string, tried map[string]struct{}) (*common.NodeUrl, error) {
+func (se *subscriptionEndpoints) selectUntriedEndpoint(ctx context.Context, clientKey, method string, tried map[string]struct{}) (selected *common.NodeUrl, errRet error) {
 	// One snapshot for the whole cascade: setEndpoints can swap the tiers underneath
 	// us, and re-reading between tiers could see primary from before the swap and
 	// backup from after.
@@ -742,6 +750,16 @@ func (se *subscriptionEndpoints) selectUntriedEndpoint(ctx context.Context, clie
 	// method rule, the sticky check and every pass below must read the same one. Without a lookup
 	// every url ranks in rotation and this is the cascade as it always was.
 	snapshot, ranks := se.candidatesFor(method, tried)
+	defer func() {
+		if selected == nil {
+			return
+		}
+		provider := se.endpointNames.name(selected.Url)
+		metrics.ObserveCustomerProvider(ctx, provider)
+		if snapshot.primaryUnavailable && len(tried) == 0 {
+			metrics.MarkCustomerReroute(ctx, "", "primary-pool-unavailable", []string{provider})
+		}
+	}()
 	if len(snapshot.byURL) == 0 && method != "" && len(tried) == 0 && len(se.endpointsSnapshot().byURL) > 0 {
 		// Every url has a methods list, and none names method (forMethod): nothing is exhausted,
 		// the configuration sends the subscription to no url, and the client is told so rather
@@ -1267,4 +1285,11 @@ func (se *subscriptionEndpoints) selectFromTier(ctx context.Context, tier []*com
 	)
 
 	return selectedEndpoint, nil
+}
+
+// SetCustomerPrimaryConfigured keeps configured intent through dark startup without changing selection.
+func (se *subscriptionEndpoints) SetCustomerPrimaryConfigured(configured bool) {
+	se.tiersLock.Lock()
+	defer se.tiersLock.Unlock()
+	se.primaryConfigured = configured
 }

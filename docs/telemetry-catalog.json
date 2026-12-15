@@ -989,6 +989,24 @@
       "notes": ""
     },
     {
+      "name": "smartrouter_customer_request_outcomes_total",
+      "type": "counter",
+      "help": "One terminal outcome per logical customer request, including node errors in successful HTTP responses.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "outcome",
+        "recovery",
+        "cache_hit",
+        "error_name"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
       "name": "smartrouter_customer_requests_failed_total",
       "type": "counter",
       "help": "Client requests that ended in an error to the client, by the caller's customer-id header. Success rate = 1 - failed / smartrouter_customer_requests_total.",
@@ -997,6 +1015,20 @@
         "apiInterface",
         "customer",
         "method"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_customer_requests_received_total",
+      "type": "counter",
+      "help": "Logical customer requests received at listeners; excludes internal activity and pushed notifications.",
+      "labels": [
+        "spec",
+        "apiInterface"
       ],
       "unit": "",
       "unitless": "count",
@@ -1016,6 +1048,19 @@
       ],
       "unit": "",
       "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_customer_telemetry_info",
+      "type": "gauge",
+      "help": "Customer telemetry schema supported by this router process; use to audit mixed-version coverage.",
+      "labels": [
+        "schema_version"
+      ],
+      "unit": "",
+      "unitless": "info",
       "component": "router",
       "requires": "",
       "notes": ""
@@ -2099,11 +2144,54 @@
       ]
     },
     {
+      "name": "customer_request",
+      "schema": 1,
+      "level": "info",
+      "contract": "docs/CUSTOMER-REPORT-TELEMETRY.md",
+      "fields": [
+        {
+          "name": "event",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "schema",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "chain",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "api_interface",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "GUID",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "customer_request",
+          "type": "object",
+          "always": true
+        }
+      ]
+    },
+    {
       "name": "relay_end",
       "schema": 2,
       "level": "info",
       "contract": "docs/RELAY-END-EVENT.md",
       "fields": [
+        {
+          "name": "customer_request",
+          "type": "object",
+          "always": false
+        },
         {
           "name": "event",
           "type": "string",

@@ -984,3 +984,10 @@ What one count is:
 | Once per failed client request, under `source="request"` | Every attempt of a client's request failed with an error the router classified, and the router answered with an error. Not for a request that ran out of time with no attempt back, nor for one answered with a node's error reply: `relay_end` has the request's `error_code` for every request. The router's own relays are not counted here, and neither is a cross-validated request: its failure is a missed quorum, which `relay_end`'s `cross_validation` fields and the cross-validation metrics report. | The verdict of the attempt the router reports, `relay_end`'s request `error_code`. |
 
 So `smartrouter_errors_total{source="client"}` (with `source=""` added on a router before v1.7.4) reads a client's failed attempts, the node error replies a relay processor read, and the REST requests refused for their method or their path, each once, and one `error_name` compares with another. Its failed attempts read beside `smartrouter_requests_failed_total`, which counts failed attempts by provider and method, the router's own relays included.
+
+## Weekly customer reports
+
+Use [Customer request telemetry](CUSTOMER-REPORT-TELEMETRY.md) for logical request
+counts, final outcomes, recovery attribution, customer cache rate and the terminal
+snapshot each customer request leaves on its usage event. Existing provider-attempt
+and lookup counters remain available with their original semantics.
