@@ -1405,10 +1405,10 @@ func (dgm *DirectGRPCSubscriptionManager) listenForUpstreamMessages(
 				// or is restored. Selection only reads hold-offs, so without one a client that
 				// resubscribes on the Unavailable it gets goes straight back to this endpoint.
 				dgm.noteStreamRateLimit(activeSub.endpointURL, err, activeSub.upstreamStream.Trailer())
-				// A stream the node ended before its first message, with a status that is not the
-				// request's own fault, is the walk's attempt on this endpoint failing: the walk
-				// that placed it, which the stream's first message ends, goes on to the next
-				// endpoint, as it would have past a failed dial. Not once the stream has stayed up
+				// A stream the node ended with a status before its first message is the walk's
+				// attempt on this endpoint failing: the walk that placed it, which the stream's
+				// first message ends, goes on to the next endpoint, as it would have past a failed
+				// dial, where its reading of the status allows. Not once the stream has stayed up
 				// for restoreStableAfter: the node accepted it, and a quiet feed can go minutes
 				// without a message, so its end is the stream failing after it opened, which a
 				// restore is for, as a restored stream's is (handleUpstreamDisconnect).
@@ -1473,23 +1473,27 @@ func (dgm *DirectGRPCSubscriptionManager) endOrRestore(ctx context.Context, hash
 }
 
 // streamEndIsAttemptFailure reports whether err, the status a node ended a new subscription's
-// stream with before its first message, is that attempt failing on this endpoint, which another
-// endpoint may not repeat: a refusal of the router's credentials or quota (PERMISSION_DENIED,
-// UNAUTHENTICATED, RESOURCE_EXHAUSTED), or the endpoint's own failure (UNAVAILABLE, INTERNAL,
-// DEADLINE_EXCEEDED, an unknown status, and every other code). An HTTP relay is tried on another
-// provider past each of these. The request's own faults are not: the client's stream ends with the
-// node's status as before (upstreamRefusal). The walk's own reading of the node's answer still
-// applies after this (nextAfterFailure): a status the error registry rates non-retryable ends the
-// walk.
+// stream with before its first message, is that attempt failing on this endpoint: any status the
+// node sent but OK and CANCELLED. Whether another endpoint may serve the request is the walk's own
+// reading of the status (nextAfterFailure, everyEndpointWouldRefuse), the error registry's, as on
+// an HTTP relay's retries:
+//   - a status the registry rates non-retryable (INVALID_ARGUMENT, ABORTED) ends the walk;
+//   - a refusal of the router's credentials or quota (PERMISSION_DENIED, UNAUTHENTICATED,
+//     RESOURCE_EXHAUSTED) and the endpoint's own failure (UNAVAILABLE, INTERNAL, DEADLINE_EXCEEDED)
+//     move on;
+//   - so does the node's claim about itself or its data, uncharged: NOT_FOUND and OUT_OF_RANGE
+//     (data this node does not hold), UNIMPLEMENTED (a method this node does not offer),
+//     FAILED_PRECONDITION and ALREADY_EXISTS, which the registry rates retryable.
+//
+// When the walk ends there, the client's stream ends with the node's status, or is restored, as
+// before (endOrRestore).
 func streamEndIsAttemptFailure(err error) bool {
 	st, ok := status.FromError(err)
 	if !ok {
 		return false
 	}
 	switch st.Code() {
-	case codes.OK, codes.Canceled,
-		codes.InvalidArgument, codes.NotFound, codes.OutOfRange, codes.AlreadyExists,
-		codes.FailedPrecondition, codes.Unimplemented:
+	case codes.OK, codes.Canceled:
 		return false
 	default:
 		return true

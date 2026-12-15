@@ -141,9 +141,9 @@ func TestGRPCSubscribe_ARefusedStreamMovesWithinTheRelayRetryLimit(t *testing.T)
 	}
 }
 
-// What does not move: a write, which may have reached the node; a request the node refused for its
-// own fault, which every node would refuse; and a stream that delivered before it was refused,
-// which the walk placed and is over.
+// What does not move: a write, which may have reached the node; a request the error registry reads
+// as its own fault (INVALID_ARGUMENT, rated non-retryable), which every node would refuse; and a
+// stream that delivered before it was refused, which the walk placed and is over.
 func TestGRPCSubscribe_WhatARefusedStreamDoesNotMovePast(t *testing.T) {
 	t.Run("a write is sent to one node", func(t *testing.T) {
 		primary1, primary2 := startRestoreUpstream(t), startRestoreUpstream(t)
@@ -157,7 +157,7 @@ func TestGRPCSubscribe_WhatARefusedStreamDoesNotMovePast(t *testing.T) {
 		require.Zero(t, primary2.totalOpened(), "the transaction is not submitted to a second node")
 	})
 
-	for _, code := range []codes.Code{codes.InvalidArgument, codes.NotFound, codes.FailedPrecondition, codes.Unimplemented} {
+	for _, code := range []codes.Code{codes.InvalidArgument} {
 		t.Run("the request's own fault: "+code.String(), func(t *testing.T) {
 			primary1, primary2 := startRestoreUpstream(t), startRestoreUpstream(t)
 			primary1.reject("bad", code)
@@ -358,4 +358,39 @@ func TestGRPCSubscribe_AQuietStreamTheNodeEndsAfterItWasUpIsRestoredNotMoved(t *
 	require.Equal(t, "restored", awaitStreamPayload(t, replies), "the stream is restored on its own endpoint")
 	require.Zero(t, primary2.opened.Load(), "the stream does not move")
 	require.Zero(t, optimizer.failures()["grpc://"+primary1.addr], "a stream that was up is not charged as a failed attempt")
+}
+
+// The node's claim about itself or its data moves on, as an HTTP relay is retried past it (the
+// error registry rates each retryable): NOT_FOUND and OUT_OF_RANGE (data this node does not hold),
+// UNIMPLEMENTED (a method this node does not offer), FAILED_PRECONDITION and ALREADY_EXISTS. The
+// node answered for itself, so it is not charged. When every node the walk reaches gives it, the
+// client's stream ends with the node's status, as before.
+func TestGRPCSubscribe_TheNodesClaimAboutItselfMovesUncharged(t *testing.T) {
+	for _, code := range []codes.Code{codes.NotFound, codes.OutOfRange, codes.Unimplemented, codes.FailedPrecondition, codes.AlreadyExists} {
+		t.Run(code.String(), func(t *testing.T) {
+			withFreshRelayHoldoff(t)
+			primary1, primary2 := startRestoreUpstream(t), startRestoreUpstream(t)
+			primary1.reject("h", code)
+			optimizer := &chargingOptimizer{charged: map[string]int{}}
+			manager := newChargedGRPCFailoverManager(t, []string{primary1.addr, primary2.addr}, nil, optimizer)
+
+			replies := subscribeHostWith(t, manager, "h", spectypes.SpecCategory{HangingApi: true})
+			require.Equal(t, "h", awaitStreamPayload(t, replies), "the second primary serves the subscription")
+			require.Equal(t, [2]int{1, 1}, [2]int{primary1.streamsOpened("h"), primary2.streamsOpened("h")})
+			require.Zero(t, optimizer.failures()["grpc://"+primary1.addr], "the node answered for itself")
+		})
+	}
+
+	t.Run("every node gives it: the client gets the node's status", func(t *testing.T) {
+		primary1, primary2 := startRestoreUpstream(t), startRestoreUpstream(t)
+		primary1.reject("h", codes.NotFound)
+		primary2.reject("h", codes.NotFound)
+		manager := newGRPCFailoverManager(t, []string{primary1.addr, primary2.addr}, nil)
+
+		replies := subscribeHostWith(t, manager, "h", spectypes.SpecCategory{HangingApi: true})
+		awaitClosed(t, replies, 3*time.Second)
+		endErr := manager.SubscriptionEndError(clientKeyOf(manager, "h"))
+		require.Equal(t, codes.NotFound, status.Code(endErr), "got %v", endErr)
+		require.Equal(t, [2]int{1, 1}, [2]int{primary1.streamsOpened("h"), primary2.streamsOpened("h")})
+	})
 }
