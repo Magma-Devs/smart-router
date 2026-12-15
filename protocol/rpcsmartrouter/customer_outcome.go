@@ -35,10 +35,10 @@ import (
 // first, and whether its method is an unlisted api named by URL, withheld (ofRequest). The zero
 // outcome is not counted: a cross-validated request, which R-D leaves to
 // smartrouter_cross_validation_*, and a subscribe or unsubscribe request (subscriptionRequest). One
-// opened over a WebSocket is on smartrouter_ws_subscription*. One sent over HTTP, which the router
-// relays to a node like any request, is on no outcome family: not here, and not on
-// smartrouter_ws_subscription*, which counts only the WebSocket's. smartrouter_customer_requests_total
-// counts it as a request, as it counts every request the router parsed.
+// opened over a WebSocket is on smartrouter_ws_subscription*. One sent over HTTP is refused before
+// any provider is asked (chainlib.ErrSubscriptionOverHTTP), and is on no outcome family: not here,
+// not on smartrouter_ws_subscription*, which counts only the WebSocket's, and not on
+// smartrouter_customer_requests_total, which counts no request the router refuses before it relays it.
 //
 // It is read from what the request's relay_end records (customerOutcomeOf), so the counter and the
 // event agree on how the request ended. relay_end names no router reply code (the client's

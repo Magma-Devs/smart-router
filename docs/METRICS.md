@@ -575,8 +575,8 @@ the spec's path, not the one the caller wrote, and a batch refused for such an
 element keeps that element's method. Only the spec's names are a bounded set.
 Cross-validated, subscribe and unsubscribe requests are not counted here, nor
 a gRPC subscription the gate refuses because the listener serves none; a
-WebSocket frame the rate limit refuses is, whatever it holds, as the router
-never reads it (`router:CLIENT_RATE_LIMITED`). A
+WebSocket frame the rate limit refuses is counted, whatever it holds, as the
+router never reads it (`router:CLIENT_RATE_LIMITED`). A
 subscribe or unsubscribe is one whose spec entry carries a `SUBSCRIBE`,
 `UNSUBSCRIBE` or `UNSUBSCRIBE_ALL` directive, on every interface and however it
 came: a JSON-RPC `eth_subscribe` or a Tendermint `subscribe` sent over HTTP is
