@@ -1515,17 +1515,12 @@ func ChainRowVerdictIn(scope ChainScope, errorCode int, errorMessage string) *Ro
 }
 
 // rowsPendingInsideA5xx are the chain rows whose reading inside a JSON-RPC 5xx still waits
-// (ChainRowPendingInsideA5xx), each named by its family table's own matcher:
-//   - Solana's -32010, waiting for a ruling: a node that excludes the key from its account secondary
-//     indexes, where a provider that indexes it may answer;
-//   - Solana's -32009 and its message row, a slot missing in this node's long-term storage: terminal
-//     on this table, so read by its row inside a 5xx it would end a read that main fails over.
-//     MAG-5279 makes the row a retryable not-found row, which fails over by its own verdict; its
-//     entries can be deleted then, a cleanup.
+// (ChainRowPendingInsideA5xx), each named by its family table's own matcher: Solana's -32010, waiting
+// for a ruling, a node that excludes the key from its account secondary indexes, where a provider that
+// indexes it may answer. Solana's -32009 is no longer held: since MAG-5279 its row is a retryable
+// not-found row, so inside a 5xx it fails over by its own verdict.
 var rowsPendingInsideA5xx = map[ChainFamily][]ErrorMatcher{
 	ChainFamilySolana: {
-		CodeEquals(-32009),
-		MessageContains("missing in long-term storage"),
 		CodeEquals(-32010),
 	},
 }

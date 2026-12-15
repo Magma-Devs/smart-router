@@ -8,14 +8,14 @@ import (
 )
 
 // TestChainRowPendingInsideA5xx_SolanasHeldRowsOnly_MAG5248: Solana's -32010 row waits for a ruling
-// inside a 5xx, and Solana's -32009 rows (by code and by message) until MAG-5279 makes them
-// retryable. The same -32010 is Nethermind's "AlreadyKnown" on EVM, which is no Solana row, and
+// inside a 5xx. Solana's -32009 rows (by code and by message) are no longer held: MAG-5279 made them
+// retryable not-found rows. The same -32010 is Nethermind's "AlreadyKnown" on EVM, which is no Solana row, and
 // another Solana row is not held.
 func TestChainRowPendingInsideA5xx_SolanasHeldRowsOnly_MAG5248(t *testing.T) {
 	solana := FamilyScope(ChainFamilySolana)
 	require.True(t, ChainRowPendingInsideA5xx(solana, -32010, "excluded from account secondary indexes; this RPC method unavailable for key"))
-	require.True(t, ChainRowPendingInsideA5xx(solana, -32009, "Slot 1 was skipped, or missing in long-term storage"))
-	require.True(t, ChainRowPendingInsideA5xx(solana, -32000, "Slot 1 was skipped, or missing in long-term storage"), "-32009's message row")
+	require.False(t, ChainRowPendingInsideA5xx(solana, -32009, "Slot 1 was skipped, or missing in long-term storage"), "a not-found row since MAG-5279")
+	require.False(t, ChainRowPendingInsideA5xx(solana, -32000, "Slot 1 was skipped, or missing in long-term storage"), "-32009's message row, a not-found row since MAG-5279")
 	require.False(t, ChainRowPendingInsideA5xx(solana, -32016, "Minimum context slot has not been reached"))
 	require.False(t, ChainRowPendingInsideA5xx(solana, -32002, "Transaction simulation failed: slot missing in long-term storage"),
 		"the simulation row reads it first: the held message row does not hold it")
