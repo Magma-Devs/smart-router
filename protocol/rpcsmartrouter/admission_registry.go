@@ -134,9 +134,10 @@ func (r *admissionRegistry) recordReverified(provider *routersession.RPCStaticPr
 	}
 	// A url that answered clears its count. One that was only rate-limited did not
 	// answer: alternating 429s would otherwise keep a failing url from ever reaching
-	// the threshold.
+	// the threshold. Nor did one held only for checks outside its methods list that
+	// decided nothing: it keeps its state, its count included (MAG-5861).
 	for index := range strikes {
-		if !admission.URLRefused(index) && !admission.URLThrottled(index) {
+		if !admission.URLRefused(index) && !admission.URLThrottled(index) && !admission.URLHeldUndecided(index) {
 			delete(strikes, index)
 		}
 	}

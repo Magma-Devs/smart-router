@@ -14,6 +14,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/endpointstate"
+	"github.com/magma-Devs/smart-router/protocol/holdoff"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	"github.com/stretchr/testify/require"
 )
@@ -75,6 +76,13 @@ func (n *listedNode) failWith(method string, status int) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.status[method] = status
+}
+
+// answerAgain undoes failWith: the node answers method again.
+func (n *listedNode) answerAgain(method string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	delete(n.status, method)
 }
 
 func (n *listedNode) counts() map[string]int {
@@ -573,4 +581,61 @@ func TestNodeUrlMethodsListHoldsARestrictedUrlWhoseSiblingHangsPastTheDeadline(t
 	require.True(t, admission.URLHeld(0), "held until a retry asks the checks")
 	require.Equal(t, []int{0}, admission.HeldUndecidedURLs())
 	require.Empty(t, restricted.others("eth_call", "eth_chainId"), "the deadline came before the url was asked them")
+}
+
+// reverifyListedProvider runs three re-verification passes on provider, recording into admissions,
+// and returns the admission after each pass.
+func reverifyListedProvider(t *testing.T, provider *routersession.RPCStaticProviderEndpoint, admissions *admissionRegistry, before func(pass int)) []func(index int) (refused, held bool) {
+	t.Helper()
+	inputs := &chainReverifyInputs{
+		chainParser:                liveParser(t, "ETH1", true),
+		rpcEndpoint:                &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"},
+		convertProvidersToSessions: fakeConvert,
+		configuredStatic:           []*routersession.RPCStaticProviderEndpoint{provider},
+		recordAdmission:            admissions.record,
+		recordReverifiedAdmission:  admissions.recordReverified,
+		admissionFor:               admissions.admissionFor,
+		rateLimitHoldoff:           holdoff.NewRegistry(),
+	}
+	var passes []func(index int) (refused, held bool)
+	for pass := 1; pass <= 3; pass++ {
+		before(pass)
+		active := map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeSession(provider.Name)}
+		probeAndApplyReverification(t.Context(), inputs, active, reverifyTierStatic, 100)
+		admission := admissions.admissionFor(provider)
+		passes = append(passes, func(index int) (bool, bool) { return admission.URLRefused(index), admission.URLHeld(index) })
+	}
+	return passes
+}
+
+// A pass whose check outside the url's list decided nothing keeps the url as it was, its strikes
+// included. A url on the wrong chain is struck at pass 1 and kept under the grace; pass 2 answers
+// eth_chainId with an HTTP 500, which decided nothing; pass 3 finds the wrong chain again, its
+// second strike, and refuses it, as main refuses at the second failed pass. Both urls of the
+// provider are restricted to eth_call, so each is asked its own checks, and the provider keeps a
+// url in rotation, which the url grace needs.
+func TestNodeUrlMethodsListReverificationKeepsTheStrikesThroughAPassThatDecidedNothing(t *testing.T) {
+	wrongChain := newListedNode(t, upWrongChain)
+	healthy := newListedNode(t, upArchive)
+	provider := staticProvider("ETH1",
+		common.NodeUrl{Url: wrongChain.url, Methods: []string{"eth_call"}},
+		common.NodeUrl{Url: healthy.url, Methods: []string{"eth_call"}},
+	)
+	passes := reverifyListedProvider(t, provider, newAdmissionRegistry(), func(pass int) {
+		switch pass {
+		case 2:
+			wrongChain.failWith("eth_chainId", http.StatusInternalServerError)
+		case 3:
+			wrongChain.answerAgain("eth_chainId")
+		}
+	})
+	refused, _ := passes[0](0)
+	require.False(t, refused, "pass 1: the first strike, kept under the grace")
+	refused, held := passes[1](0)
+	require.False(t, refused, "pass 2 decided nothing")
+	require.False(t, held, "pass 2 keeps the url as it was")
+	refused, _ = passes[2](0)
+	require.True(t, refused, "pass 3: the second strike refuses it")
+	refused, _ = passes[2](1)
+	require.False(t, refused, "the other url serves throughout")
 }

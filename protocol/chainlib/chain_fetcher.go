@@ -804,6 +804,13 @@ func (a ProviderAdmission) HeldUndecidedURLs() []int {
 	return indices
 }
 
+// URLHeldUndecided reports whether this pass holds the node url at this position only for undecided
+// checks outside its methods list (HeldUndecidedURLs).
+func (a ProviderAdmission) URLHeldUndecided(index int) bool {
+	checks, held := a.heldURLs[index]
+	return held && a.heldUndecidedOnly(index, checks)
+}
+
 // WithoutURLHolds lets the node urls at these positions back into rotation.
 func (a ProviderAdmission) WithoutURLHolds(indices []int) ProviderAdmission {
 	kept := a.WithoutURLRefusals(nil)
