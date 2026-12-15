@@ -251,6 +251,70 @@ var declaredDifferences = map[string]string{
 	"POLKADOTASSETHUBT rest: spec row substrate.sidecar_parse_failed gives class C2/invalid where the Substrate family gives USER_INVALID_REQUEST (for example":                  sidecarSubmitDifference,
 	"POLKADOTASSETHUBT rest: spec row substrate.sidecar_submit_refused gives CHAIN_TX_REJECTED where the Substrate family gives NODE_INTERNAL_ERROR (for example":                sidecarSubmitDifference,
 	"POLKADOTASSETHUBT rest: spec row substrate.sidecar_submit_refused gives CHAIN_TX_REJECTED where the Substrate family gives USER_INVALID_REQUEST (for example":               sidecarSubmitDifference,
+	"FVM jsonrpc: spec row evm.account_not_found gives CHAIN_ACCOUNT_NOT_FOUND where the EVM family gives CHAIN_NONCE_TOO_LOW (for example":                                      lotusReadErrorDifference,
+	"FVM jsonrpc: spec row evm.account_not_found gives CHAIN_ACCOUNT_NOT_FOUND where the EVM family gives NODE_INTERNAL_ERROR (for example":                                      lotusReadErrorDifference,
+	"FVM jsonrpc: spec row evm.account_not_found gives CHAIN_ACCOUNT_NOT_FOUND where the EVM family gives UNKNOWN_ERROR (for example":                                            lotusReadErrorDifference,
+	"FVM jsonrpc: spec row evm.event_index_incomplete gives CHAIN_DATA_NOT_AVAILABLE where the EVM family gives CHAIN_NONCE_TOO_LOW (for example":                                lotusReadErrorDifference,
+	"FVM jsonrpc: spec row evm.event_index_incomplete gives CHAIN_DATA_NOT_AVAILABLE where the EVM family gives NODE_INTERNAL_ERROR (for example":                                lotusReadErrorDifference,
+	"FVM jsonrpc: spec row evm.event_index_incomplete gives CHAIN_DATA_NOT_AVAILABLE where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                          lotusReadErrorDifference,
+	"FVM jsonrpc: spec row evm.event_index_incomplete gives CHAIN_DATA_NOT_AVAILABLE where the EVM family gives UNKNOWN_ERROR (for example":                                      lotusReadErrorDifference,
+	"FVM jsonrpc: spec row evm.gas_fee_cap_too_low gives CHAIN_MAX_FEE_BELOW_BASE where the EVM family gives NODE_INTERNAL_ERROR (for example":                                   lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.gas_fee_cap_too_low gives CHAIN_MAX_FEE_BELOW_BASE where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                             lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.gas_fee_cap_too_low gives CHAIN_MAX_FEE_BELOW_BASE where the EVM family gives UNKNOWN_ERROR (for example":                                         lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.height_index_cold gives NODE_SYNCING where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                                           lotusReadErrorDifference,
+	"FVM jsonrpc: spec row evm.insufficient_funds gives CHAIN_INSUFFICIENT_FUNDS where the EVM family gives NODE_INTERNAL_ERROR (for example":                                    lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.insufficient_funds gives CHAIN_INSUFFICIENT_FUNDS where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                              lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.insufficient_funds gives CHAIN_INSUFFICIENT_FUNDS where the EVM family gives UNKNOWN_ERROR (for example":                                          lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.message_too_big gives CHAIN_TX_TOO_LARGE where the EVM family gives NODE_INTERNAL_ERROR (for example":                                             lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.message_too_big gives CHAIN_TX_TOO_LARGE where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                                       lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.message_too_big gives CHAIN_TX_TOO_LARGE where the EVM family gives UNKNOWN_ERROR (for example":                                                   lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.module_disabled gives NODE_METHOD_NOT_SUPPORTED where the EVM family gives CHAIN_NONCE_TOO_LOW (for example":                                      lotusModuleDisabledDifference,
+	"FVM jsonrpc: spec row evm.module_disabled gives NODE_METHOD_NOT_SUPPORTED where the EVM family gives NODE_INTERNAL_ERROR (for example":                                      lotusModuleDisabledDifference,
+	"FVM jsonrpc: spec row evm.module_disabled gives NODE_METHOD_NOT_SUPPORTED where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                                lotusModuleDisabledDifference,
+	"FVM jsonrpc: spec row evm.module_disabled gives NODE_METHOD_NOT_SUPPORTED where the EVM family gives UNKNOWN_ERROR (for example":                                            lotusModuleDisabledDifference,
+	"FVM jsonrpc: spec row evm.nonce_gap gives CHAIN_NONCE_TOO_HIGH where the EVM family gives NODE_INTERNAL_ERROR (for example":                                                 lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.nonce_gap gives CHAIN_NONCE_TOO_HIGH where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                                           lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.nonce_gap gives CHAIN_NONCE_TOO_HIGH where the EVM family gives UNKNOWN_ERROR (for example":                                                       lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.nonce_too_low gives CHAIN_NONCE_TOO_LOW where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                                        lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.null_round gives class C2/invalid where the EVM family gives CHAIN_NONCE_TOO_LOW (for example":                                                    lotusReadErrorDifference,
+	"FVM jsonrpc: spec row evm.null_round gives class C2/invalid where the EVM family gives NODE_INTERNAL_ERROR (for example":                                                    lotusReadErrorDifference,
+	"FVM jsonrpc: spec row evm.null_round gives class C2/invalid where the EVM family gives UNKNOWN_ERROR (for example":                                                          lotusReadErrorDifference,
+	"FVM jsonrpc: spec row evm.state_fork_unavailable gives CHAIN_STATE_PRUNED where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                                lotusReadErrorDifference,
+	"FVM jsonrpc: spec row evm.value_exceeds_supply gives class C2/invalid where the EVM family gives NODE_INTERNAL_ERROR (for example":                                          lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.value_exceeds_supply gives class C2/invalid where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                                    lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.value_exceeds_supply gives class C2/invalid where the EVM family gives UNKNOWN_ERROR (for example":                                                lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.account_not_found gives CHAIN_ACCOUNT_NOT_FOUND where the EVM family gives CHAIN_NONCE_TOO_LOW (for example":                                     lotusReadErrorDifference,
+	"FVMT jsonrpc: spec row evm.account_not_found gives CHAIN_ACCOUNT_NOT_FOUND where the EVM family gives NODE_INTERNAL_ERROR (for example":                                     lotusReadErrorDifference,
+	"FVMT jsonrpc: spec row evm.account_not_found gives CHAIN_ACCOUNT_NOT_FOUND where the EVM family gives UNKNOWN_ERROR (for example":                                           lotusReadErrorDifference,
+	"FVMT jsonrpc: spec row evm.event_index_incomplete gives CHAIN_DATA_NOT_AVAILABLE where the EVM family gives CHAIN_NONCE_TOO_LOW (for example":                               lotusReadErrorDifference,
+	"FVMT jsonrpc: spec row evm.event_index_incomplete gives CHAIN_DATA_NOT_AVAILABLE where the EVM family gives NODE_INTERNAL_ERROR (for example":                               lotusReadErrorDifference,
+	"FVMT jsonrpc: spec row evm.event_index_incomplete gives CHAIN_DATA_NOT_AVAILABLE where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                         lotusReadErrorDifference,
+	"FVMT jsonrpc: spec row evm.event_index_incomplete gives CHAIN_DATA_NOT_AVAILABLE where the EVM family gives UNKNOWN_ERROR (for example":                                     lotusReadErrorDifference,
+	"FVMT jsonrpc: spec row evm.gas_fee_cap_too_low gives CHAIN_MAX_FEE_BELOW_BASE where the EVM family gives NODE_INTERNAL_ERROR (for example":                                  lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.gas_fee_cap_too_low gives CHAIN_MAX_FEE_BELOW_BASE where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                            lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.gas_fee_cap_too_low gives CHAIN_MAX_FEE_BELOW_BASE where the EVM family gives UNKNOWN_ERROR (for example":                                        lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.height_index_cold gives NODE_SYNCING where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                                          lotusReadErrorDifference,
+	"FVMT jsonrpc: spec row evm.insufficient_funds gives CHAIN_INSUFFICIENT_FUNDS where the EVM family gives NODE_INTERNAL_ERROR (for example":                                   lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.insufficient_funds gives CHAIN_INSUFFICIENT_FUNDS where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                             lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.insufficient_funds gives CHAIN_INSUFFICIENT_FUNDS where the EVM family gives UNKNOWN_ERROR (for example":                                         lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.message_too_big gives CHAIN_TX_TOO_LARGE where the EVM family gives NODE_INTERNAL_ERROR (for example":                                            lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.message_too_big gives CHAIN_TX_TOO_LARGE where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                                      lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.message_too_big gives CHAIN_TX_TOO_LARGE where the EVM family gives UNKNOWN_ERROR (for example":                                                  lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.module_disabled gives NODE_METHOD_NOT_SUPPORTED where the EVM family gives CHAIN_NONCE_TOO_LOW (for example":                                     lotusModuleDisabledDifference,
+	"FVMT jsonrpc: spec row evm.module_disabled gives NODE_METHOD_NOT_SUPPORTED where the EVM family gives NODE_INTERNAL_ERROR (for example":                                     lotusModuleDisabledDifference,
+	"FVMT jsonrpc: spec row evm.module_disabled gives NODE_METHOD_NOT_SUPPORTED where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                               lotusModuleDisabledDifference,
+	"FVMT jsonrpc: spec row evm.module_disabled gives NODE_METHOD_NOT_SUPPORTED where the EVM family gives UNKNOWN_ERROR (for example":                                           lotusModuleDisabledDifference,
+	"FVMT jsonrpc: spec row evm.nonce_gap gives CHAIN_NONCE_TOO_HIGH where the EVM family gives NODE_INTERNAL_ERROR (for example":                                                lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.nonce_gap gives CHAIN_NONCE_TOO_HIGH where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                                          lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.nonce_gap gives CHAIN_NONCE_TOO_HIGH where the EVM family gives UNKNOWN_ERROR (for example":                                                      lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.nonce_too_low gives CHAIN_NONCE_TOO_LOW where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                                       lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.null_round gives class C2/invalid where the EVM family gives CHAIN_NONCE_TOO_LOW (for example":                                                   lotusReadErrorDifference,
+	"FVMT jsonrpc: spec row evm.null_round gives class C2/invalid where the EVM family gives NODE_INTERNAL_ERROR (for example":                                                   lotusReadErrorDifference,
+	"FVMT jsonrpc: spec row evm.null_round gives class C2/invalid where the EVM family gives UNKNOWN_ERROR (for example":                                                         lotusReadErrorDifference,
+	"FVMT jsonrpc: spec row evm.state_fork_unavailable gives CHAIN_STATE_PRUNED where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                               lotusReadErrorDifference,
+	"FVMT jsonrpc: spec row evm.value_exceeds_supply gives class C2/invalid where the EVM family gives NODE_INTERNAL_ERROR (for example":                                         lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.value_exceeds_supply gives class C2/invalid where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                                   lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.value_exceeds_supply gives class C2/invalid where the EVM family gives UNKNOWN_ERROR (for example":                                               lotusMpoolRefusalDifference,
 }
 
 // blockfrostNotFoundDifference is lava-specs #246's: CARDANO, and CARDANOT through its import, read
@@ -332,6 +396,39 @@ const polkadotAuthorRefusalDifference = "lava-specs #258: polkadot-sdk's author 
 // the rows only at stage all; the declarations go stale as polkadotAuthorRefusalDifference's do.
 const sidecarSubmitDifference = "lava-specs #258: Substrate API Sidecar's error from POST /transaction gets the verdict " +
 	"its source documents instead of the Substrate family's; the router acts on it from stage all on"
+
+// lotusReadErrorDifference is lava-specs #241's: FVM, and FVMT through its import, read five Lotus
+// v1.39.1 errors on reads with the verdicts Lotus's source gives them: a null round
+// (CHAIN_EVM_NULL_ROUND, C2/invalid, code 12), receipts whose events the chain indexer has not caught
+// up on (CHAIN_DATA_NOT_AVAILABLE), a height index still behind (NODE_SYNCING, code -32002), an
+// explicit call on a state-migration epoch (CHAIN_STATE_PRUNED, code -32002) and an actor that doesn't
+// exist (CHAIN_ACCOUNT_NOT_FOUND, code 11). The EVM family has no row for Lotus's words, so it reads
+// these replies by their status or code: UNKNOWN_ERROR, NODE_INTERNAL_ERROR at a 500, and
+// NODE_RESOURCE_UNAVAILABLE under -32002. Its CHAIN_NONCE_TOO_LOW is for a reply the check builds with
+// Lotus's "message nonce too low" after the row's words, which no Lotus reply carries. The rows act on
+// reads, from stage reads on.
+const lotusReadErrorDifference = "lava-specs #241: Lotus's read errors get the verdicts its source gives them " +
+	"instead of the EVM family's fallback; the router acts on them from the reads stage on"
+
+// lotusModuleDisabledDifference is lava-specs #241's, for the same two chains: a Lotus node with its Eth
+// RPC or its chain indexer turned off answers eth_getTransactionReceipt, eth_getLogs,
+// eth_getBlockReceipts, eth_call and eth_sendRawTransaction, under both names, with "module disabled,
+// enable with Fevm.EnableEthRPC", which the row reads as NODE_METHOD_NOT_SUPPORTED. The EVM family
+// reads the reply by its status or code, as for lotusReadErrorDifference. The row acts on the reads
+// from stage reads on, and on eth_sendRawTransaction, a write, only at stage all.
+const lotusModuleDisabledDifference = "lava-specs #241: a Lotus node with its Eth RPC turned off is NODE_METHOD_NOT_SUPPORTED " +
+	"instead of the EVM family's fallback; the router acts on it from the reads stage on, and on a write from stage all on"
+
+// lotusMpoolRefusalDifference is lava-specs #241's, for the same two chains: Lotus's message pool refuses
+// a pushed message (Filecoin.MpoolBatchPush and eth_sendRawTransaction, under both names) whose nonce is
+// too low or leaves a gap, whose funds don't cover it, whose fee cap is below the base fee, which is too
+// large, or which sends more FIL than will ever exist (CHAIN_EVM_VALUE_EXCEEDS_SUPPLY, C2/invalid), and
+// the rows give each refusal the verdict Lotus's source gives it. The EVM family reads Lotus's words by
+// status or code, as for lotusReadErrorDifference; only "message nonce too low" is one its own nonce row
+// reads, the same way, except under -32002. The pushes are writes, so the router acts on the rows only
+// at stage all.
+const lotusMpoolRefusalDifference = "lava-specs #241: Lotus's message pool refusal of a pushed message gets the verdict " +
+	"its source gives it instead of the EVM family's fallback; the router acts on it from stage all on"
 
 // applyDeclaredDifferences drops the differences a declaration covers, and returns the declarations
 // that covered none.
