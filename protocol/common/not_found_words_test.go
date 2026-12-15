@@ -39,6 +39,11 @@ func TestRequestCarriesNotFoundWords(t *testing.T) {
 		{"a bitcoind read carrying -5's transaction not-found words", "BTC", bitcoindNoSuch, "", true},
 		{"a bitcoind read carrying -5's block not-found words", "BTC", bitcoindBlock, "", true},
 		{"a bitcoind read carrying a block not-found regex row's words", "BTC", `{"jsonrpc":"1.0","id":"rf","method":"getblock","params":["Block #42 not found"]}`, "", true},
+		// The -5 rows read bitcoind's sentence where it opens a message (MAG-6412), so each string of
+		// the request is read as a message that may open with it: words after other words in a string
+		// are no reply's opening.
+		{"a bitcoind read carrying -5's words in an output address", "BTC", `{"jsonrpc":"1.0","id":"rf","method":"createrawtransaction","params":[[],{"No such mempool or blockchain transaction":0.1}]}`, "", true},
+		{"a bitcoind read carrying -5's words after other words", "BTC", `{"jsonrpc":"1.0","id":"rf","method":"createrawtransaction","params":[[],{"bc1q no such mempool or blockchain transaction":0.1}]}`, "", false},
 		{"Solana's words on a Bitcoin chain", "BTC", solanaWords, "", false},
 		{"bitcoind's words on a Solana chain", "SOLANA", bitcoindNoSuch, "", false},
 		{"either's words on an EVM chain, which has no not-found row", "ETH1", solanaWords + bitcoindNoSuch, "", false},

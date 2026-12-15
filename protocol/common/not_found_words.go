@@ -3,6 +3,7 @@ package common
 import (
 	"encoding/json"
 	"net/url"
+	"regexp"
 	"strings"
 )
 
@@ -30,8 +31,8 @@ func RequestCarriesNotFoundWords(chainID, request string) bool {
 
 // specRowWordsIn reports whether request holds the words of one of policy's spec rows whose verdict
 // is a not-found the not-found rule treats as the answer (countsAsNotFound), read as errorRowMatches
-// reads a row's words: its contains in any case, its regex as written. The rows are read at every
-// stage, so their words count from the moment the rows act (ChainErrorPolicy.ActsOn).
+// reads a row's words: its contains in any case, its regex as written (regexInWords). The rows are
+// read at every stage, so their words count from the moment the rows act (ChainErrorPolicy.ActsOn).
 func specRowWordsIn(policy *ChainErrorPolicy, family ChainFamily, request, lowered string) bool {
 	section := policy.Section()
 	if section == nil {
@@ -45,7 +46,7 @@ func specRowWordsIn(policy *ChainErrorPolicy, family ChainFamily, request, lower
 			return true
 		}
 		if row.Regex != "" {
-			if re, err := compiledRowRegex(row.Regex); err == nil && re.MatchString(request) {
+			if re, err := compiledRowRegex(row.Regex); err == nil && regexInWords(re, request) {
 				return true
 			}
 		}
@@ -96,15 +97,31 @@ func rowWordsIn(matcher ErrorMatcher, request, lowered string) bool {
 	case codeAndMessageMatcher:
 		return strings.Contains(lowered, m.substring)
 	case messageRegexMatcher:
-		return m.re.MatchString(request)
+		return regexInWords(m.re, request)
 	case codeAndMessageRegexMatcher:
-		return m.re.MatchString(request)
+		return regexInWords(m.re, request)
 	case cometBFTInternalErrorMatcher:
-		return m.re.MatchString(request)
+		return regexInWords(m.re, request)
 	case familyScopedMatcher:
 		return rowWordsIn(m.ErrorMatcher, request, lowered)
 	case evmJSONRPCScopedMatcher:
 		return rowWordsIn(m.ErrorMatcher, request, lowered)
+	}
+	return false
+}
+
+// regexInWords reports whether re matches request as a whole or one of its lines on its own:
+// RequestWords writes each string of the request's JSON and each form of its url on a line of its
+// own. A row that reads a node's sentence at the start of its message (bitcoindSentence,
+// restNodeSentence) is read against each of them as a message that opens with it.
+func regexInWords(re *regexp.Regexp, request string) bool {
+	if re.MatchString(request) {
+		return true
+	}
+	for line := range strings.SplitSeq(request, "\n") {
+		if re.MatchString(line) {
+			return true
+		}
 	}
 	return false
 }
