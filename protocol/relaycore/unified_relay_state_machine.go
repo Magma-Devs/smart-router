@@ -185,6 +185,13 @@ func NewUnifiedRelayStateMachine(
 			if len(groups) > 0 {
 				narrowed := *cvOverride
 				narrowed.Groups = groups
+				if !cvOverride.FromCallerHeaders {
+					// The policy alone shaped the rest, so without the caller's groups the request
+					// is the policy's (MAG-6223, common.CrossValidationParams.WithoutCallerHeaders).
+					policyOnly := *cvOverride
+					narrowed.FromCallerHeaders = true
+					narrowed.WithoutCallerHeaders = &policyOnly
+				}
 				cvParams = &narrowed
 			}
 		}
@@ -255,6 +262,9 @@ func NewUnifiedRelayStateMachine(
 	} else if headersPresent {
 		selection = CrossValidation
 		crossValidationParams.Groups = groups
+		// The caller's headers alone cross-validate it: without them it would not be
+		// (WithoutCallerHeaders stays nil; MAG-6223).
+		crossValidationParams.FromCallerHeaders = true
 		cvParams = &crossValidationParams
 		utils.FormatDebug("[StateMachine] CrossValidation mode enabled",
 			utils.LogAttr("maxParticipants", crossValidationParams.MaxParticipants),

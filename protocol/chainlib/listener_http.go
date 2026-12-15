@@ -189,9 +189,12 @@ func (apil *chainListenerBase) relayHTTP(spec httpRelaySpec) fiber.Handler {
 // interface answers as a client error, and the one sentence the caller is given for it: a
 // router-select-provider name that none of the router's providers carries (MAG-3800), and on gRPC a
 // binary request that is not a protobuf message (MAG-5421) or a JSON request that is not JSON the
-// method's message reads (MAG-5676).
+// method's message reads (MAG-5676), and cross-validation only the caller's own headers make
+// impossible (ErrCrossValidationHeadersAskTooMuch, MAG-6223).
 func refusedRequestMessage(err error) (message string, ok bool) {
 	switch {
+	case errors.Is(err, ErrCrossValidationHeadersAskTooMuch):
+		return CrossValidationHeadersAskTooMuchMessage, true
 	case errors.Is(err, routersession.SelectedProviderNotConfiguredError):
 		// The sentinel's own text, a sentence with its full stop.
 		return routersession.SelectedProviderNotConfiguredError.Error() + ".", true
