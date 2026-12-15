@@ -53,8 +53,9 @@ const (
 	// attemptOutcomeNotSent is an attempt the router gave up on before the request reached the
 	// upstream (requestNeverSent): no provider of the chain has given a definition of the gRPC method
 	// the request needs (routersession.ErrNoMethodDescriptor, MAG-5134), the upstream's lookup of a
-	// type the request names failed (routersession.ErrTypeLookupFailed, MAG-5676), or the request is
-	// not JSON the method's message reads (routersession.ErrGRPCRequestNotValidJSON, MAG-5676). The
+	// type the request names failed (routersession.ErrTypeLookupFailed), or the request is
+	// not JSON the method's message reads (routersession.ErrGRPCRequestNotValidJSON); or a
+	// gRPC subscription request that is its own fault (subscriptionRequestFaultVerdict). The
 	// request never reached the upstream, and nothing counts against it: the attempt has no batch,
 	// no sent_ms, and no error_code that names the upstream.
 	attemptOutcomeNotSent = "not_sent"
@@ -851,6 +852,38 @@ func (attempts relayEndAttempts) notSentCode() string {
 	return ""
 }
 
+// relayEndConnectionError is the connection-level verdict of a relay's error (common.DetectConnectionError),
+// read only when one of its attempts went to an upstream and the error is not the router's refusal of
+// a gRPC body the method cannot read (grpcBodyRefused). A relay with no attempt asked no upstream, so
+// no connection of its own failed: its error is the router's refusal of the request, whose text or the
+// parser's error inside it can say "unexpected EOF" (a body cut short, a binary body that is not a
+// protobuf message) or any words the caller wrote. A body refusal's words are the parser's too, beside
+// an attempt that went out: that attempt's own code names its connection's fault. Only the budget
+// running out or the caller going away is read from such an error, and only by its sentinel: its words
+// can be the caller's, so no words in it are read, those two's included.
+func relayEndConnectionError(cause error, attempts relayEndAttempts) *common.RouterError {
+	if cause == nil {
+		return nil
+	}
+	if len(attempts) > attempts.notSent() && !grpcBodyRefused(cause) {
+		return common.DetectConnectionError(cause)
+	}
+	switch {
+	case errors.Is(cause, context.DeadlineExceeded):
+		return common.RouterErrorContextDeadline
+	case errors.Is(cause, context.Canceled):
+		return common.RouterErrorContextCanceled
+	}
+	return nil
+}
+
+// grpcBodyRefused reports whether err is the router's refusal of a gRPC request whose body the
+// method cannot read, the caller's mistake, refused with INVALID_ARGUMENT: JSON that is not JSON the
+// method's message reads or a binary body that is not a protobuf message.
+func grpcBodyRefused(err error) bool {
+	return errors.Is(err, routersession.ErrGRPCRequestNotValidJSON) || errors.Is(err, chainlib.GrpcRequestNotProtobufError)
+}
+
 // retryable is the router's verdict on the attempt's error, the registry's Retryable flag the
 // narrative lines print: whether another upstream may succeed where this one failed. An error the
 // registry did not classify takes UNKNOWN_ERROR's, as its error_code does.
@@ -981,6 +1014,11 @@ func relayEndErrorCode(cause error, result *common.RelayResult, attempts relayEn
 	case errors.Is(cause, chainlib.ErrSubscriptionOverHTTP):
 		// The router refused it, the caller's error (400 REQUEST_REFUSED, MAG-5279).
 		return common.RouterErrorUserInvalidRequest.Name
+	case grpcBodyRefused(cause) && attempts.notSent() == len(attempts):
+		// The router refused a gRPC request whose body the method cannot read, the caller's mistake,
+		// with INVALID_ARGUMENT, and sent it to no upstream: the verdict a not_sent attempt refused the
+		// same way carries. Beside an attempt that went out, the rules below read the attempts.
+		return common.RouterErrorUserInvalidParams.Name
 	}
 	// A relay none of whose attempts went out failed on the router's verdict on them, which their
 	// own error_code leaves out (MAG-5134). Read before the cause's text, which can name a lookup's
@@ -988,7 +1026,7 @@ func relayEndErrorCode(cause error, result *common.RelayResult, attempts relayEn
 	if code := attempts.notSentCode(); code != "" {
 		return code
 	}
-	if connectionError := common.DetectConnectionError(cause); connectionError != nil {
+	if connectionError := relayEndConnectionError(cause, attempts); connectionError != nil {
 		return connectionError.Name
 	}
 	for i := len(attempts) - 1; i >= 0; i-- {
