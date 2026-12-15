@@ -570,7 +570,7 @@ func celestiaBlobTxInner(tx []byte) ([]byte, bool) {
 	var inner, typeID []byte
 	txs, blobs, typeIDs := 0, 0, 0
 	plain := true
-	if !rpcInterfaceMessages.ProtoWireFields(tx, func(num protowire.Number, typ protowire.Type, _ uint64, value []byte) {
+	if !celestiaProtoFields(tx, func(num protowire.Number, typ protowire.Type, value []byte) {
 		if typ != protowire.BytesType {
 			plain = false
 			return
@@ -598,7 +598,7 @@ func celestiaBlobIsPlain(blob []byte) bool {
 	var seen [6]bool
 	namespaceSize := -1
 	plain := true
-	return rpcInterfaceMessages.ProtoWireFields(blob, func(num protowire.Number, typ protowire.Type, _ uint64, value []byte) {
+	return celestiaProtoFields(blob, func(num protowire.Number, typ protowire.Type, value []byte) {
 		want, known := celestiaBlobFieldTypes[num]
 		if !known || typ != want || seen[num] {
 			plain = false
@@ -609,6 +609,33 @@ func celestiaBlobIsPlain(blob []byte) bool {
 			namespaceSize = len(value)
 		}
 	}) && plain && namespaceSize == celestiaNamespaceIDSize
+}
+
+// celestiaProtoFields calls field for each top-level field of a protobuf message, in wire order, with
+// its wire type and, for a bytes field, its value; false when the message does not decode. Unlike
+// rpcInterfaceMessages.ProtoWireFields, it also reports a fixed32, fixed64 or group field: celestia-core
+// reads a BlobTx or a Blob with its own field written in another wire type as no BlobTx
+// (types/blob_tx.go, scanLegacyBlobTx), so the plain form is decided on every field.
+func celestiaProtoFields(message []byte, field func(num protowire.Number, typ protowire.Type, value []byte)) bool {
+	for len(message) > 0 {
+		num, typ, n := protowire.ConsumeTag(message)
+		if n < 0 {
+			return false
+		}
+		message = message[n:]
+		var value []byte
+		if typ == protowire.BytesType {
+			value, n = protowire.ConsumeBytes(message)
+		} else {
+			n = protowire.ConsumeFieldValue(num, typ, message)
+		}
+		if n < 0 {
+			return false
+		}
+		field(num, typ, value)
+		message = message[n:]
+	}
+	return true
 }
 
 // cosmosTxMayBeWrapped reports whether tx may be one Celestia's node unwraps before it hashes it

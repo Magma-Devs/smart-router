@@ -591,6 +591,10 @@ func TestRESTWriteTxHash_UnreadableBodies(t *testing.T) {
 	// reads no BlobTx in such bytes and hashes them whole, and their type ID BLOB keeps them from
 	// naming that hash either.
 	innerVarint := protowire.AppendVarint(protowire.AppendTag(nil, 1, protowire.VarintType), 1)
+	innerFixed64 := protowire.AppendFixed64(protowire.AppendTag(nil, 1, protowire.Fixed64Type), 1)
+	typeFixed32 := protowire.AppendFixed32(protowire.AppendTag(nil, 3, protowire.Fixed32Type), 1)
+	blobsGroup := protowire.AppendTag(protowire.AppendTag(nil, 2, protowire.StartGroupType), 2, protowire.EndGroupType)
+	namespaceFixed32 := protowire.AppendFixed32(protowire.AppendTag(slices.Clone(celestiaBlob), 1, protowire.Fixed32Type), 1)
 
 	cases := []struct {
 		name, chainID, path, body string
@@ -702,6 +706,10 @@ func TestRESTWriteTxHash_UnreadableBodies(t *testing.T) {
 		{"celestia_blob_no_blob", "CELESTIA", "/cosmos/tx/v1beta1/txs", celestiaBlobTx(field(1, celestiaInner), blobType)},
 		{"celestia_blob_unknown_field", "CELESTIA", "/cosmos/tx/v1beta1/txs", celestiaBlobTx(field(1, celestiaInner), field(2, celestiaBlob), blobType, field(4, []byte("x")))},
 		{"celestia_blob_inner_also_varint", "CELESTIA", "/cosmos/tx/v1beta1/txs", celestiaBlobTx(field(1, celestiaInner), field(2, celestiaBlob), blobType, innerVarint)},
+		{"celestia_blob_inner_also_fixed64", "CELESTIA", "/cosmos/tx/v1beta1/txs", celestiaBlobTx(field(1, celestiaInner), field(2, celestiaBlob), blobType, innerFixed64)},
+		{"celestia_blob_type_also_fixed32", "CELESTIA", "/cosmos/tx/v1beta1/txs", celestiaBlobTx(field(1, celestiaInner), field(2, celestiaBlob), blobType, typeFixed32)},
+		{"celestia_blob_blobs_also_group", "CELESTIA", "/cosmos/tx/v1beta1/txs", celestiaBlobTx(field(1, celestiaInner), field(2, celestiaBlob), blobsGroup, blobType)},
+		{"celestia_blob_namespace_also_fixed32", "CELESTIA", "/cosmos/tx/v1beta1/txs", celestiaBlobTx(field(1, celestiaInner), field(2, namespaceFixed32), blobType)},
 		{"celestia_blob_namespace_not_28_bytes", "CELESTIA", "/cosmos/tx/v1beta1/txs", celestiaBlobTx(field(1, celestiaInner), field(2, shortNamespace), blobType)},
 		{"celestia_blob_field_twice", "CELESTIA", "/cosmos/tx/v1beta1/txs", celestiaBlobTx(field(1, celestiaInner), field(2, dataTwice), blobType)},
 		{"celestia_blob_signer_not_bytes", "CELESTIA", "/cosmos/tx/v1beta1/txs", celestiaBlobTx(field(1, celestiaInner), field(2, signerVarint), blobType)},
