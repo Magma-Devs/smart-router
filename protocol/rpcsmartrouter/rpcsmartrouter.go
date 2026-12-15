@@ -3079,7 +3079,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 				}
 				if held {
 					endpoint.AddStateReason(routersession.EndpointDisableVerificationInconclusive, time.Now(), 0)
-					utils.FormatWarning("holding node url out of rotation: a verification check could not run", nil,
+					utils.FormatWarning("holding node url out of rotation: a verification check decided nothing about it", nil,
 						utils.LogAttr("endpoint", metrics.NodeLogName(provider.Name, url.Url)),
 						utils.LogAttr("provider", provider.Name),
 					)
