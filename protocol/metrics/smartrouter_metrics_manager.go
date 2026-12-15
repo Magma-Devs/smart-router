@@ -630,7 +630,7 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 	// as every per-provider family carries; url is the node url's fingerprint (URLFingerprint).
 	m.providerAccessRefusedTotal = registerAliased(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "smartrouter_provider_access_refused_total",
-		Help: "Replies in which one node url of a provider refused the router itself: HTTP 401, 402 or 403, or gRPC PERMISSION_DENIED (7) or UNAUTHENTICATED (16), whatever the body. source is the request that met it: client, poll or probe. status is the HTTP status, or the gRPC code. Each opens or joins the provider's refusal episode (smartrouter_provider_refusal_episode).",
+		Help: "Replies in which one node url of a provider refused the router itself: HTTP 401, 402 or 403, or gRPC PERMISSION_DENIED (7) or UNAUTHENTICATED (16), whatever the body. source is the request that met it: client, poll, probe, boot, reverify or subscription. status is the HTTP status, or the gRPC code. Each opens or joins the provider's refusal episode (smartrouter_provider_refusal_episode).",
 	}, []string{"spec", "apiInterface", "provider", "url", "source", "status"}), PanicOnRegisterFailure, AliasProviderEndpointID)
 	m.providerRefusalEpisode = registerAliased(registerer, prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "smartrouter_provider_refusal_episode",
@@ -1789,7 +1789,8 @@ func (m *SmartRouterMetricsManager) SetProviderRefusalMetric(chainId string, api
 
 // RecordProviderAccessRefused counts one reply in which the node url endpointURL of provider refused
 // the router itself, on smartrouter_provider_access_refused_total (rulebook Part I R-I, MAG-6269).
-// source is client, poll or probe; status the HTTP status, or the gRPC code, as text.
+// source is client, poll, probe, boot, reverify or subscription; status the HTTP status, or the gRPC
+// code, as text.
 func (m *SmartRouterMetricsManager) RecordProviderAccessRefused(spec, apiInterface, provider, endpointURL, source, status string) {
 	if m == nil {
 		return

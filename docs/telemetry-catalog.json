@@ -1276,7 +1276,7 @@
     {
       "name": "smartrouter_provider_access_refused_total",
       "type": "counter",
-      "help": "Replies in which one node url of a provider refused the router itself: HTTP 401, 402 or 403, or gRPC PERMISSION_DENIED (7) or UNAUTHENTICATED (16), whatever the body. source is the request that met it: client, poll or probe. status is the HTTP status, or the gRPC code. Each opens or joins the provider's refusal episode (smartrouter_provider_refusal_episode).",
+      "help": "Replies in which one node url of a provider refused the router itself: HTTP 401, 402 or 403, or gRPC PERMISSION_DENIED (7) or UNAUTHENTICATED (16), whatever the body. source is the request that met it: client, poll, probe, boot, reverify or subscription. status is the HTTP status, or the gRPC code. Each opens or joins the provider's refusal episode (smartrouter_provider_refusal_episode).",
       "labels": [
         "spec",
         "apiInterface",
