@@ -610,16 +610,19 @@ resubmission policy belong to the client, which is the only party that knows wha
 was for.
 
 Who must act decides the reply's status (MAG-6223). When only the caller's own
-cross-validation headers make the set impossible, the request is the caller's to fix. The
-providers could serve it without those headers: some provider can take the request, and it
-passes under the operator's policy alone, or with no cross-validation at all. The router refuses
-it with HTTP 400 `REQUEST_REFUSED` (`INVALID_ARGUMENT` on gRPC), and the sentence names the
-headers to change. Lowering `router-cross-validation-max-participants` or
-`router-cross-validation-agreement-threshold`, or naming more groups, helps; sending it again
-does not. When the providers cannot staff the operator's policy either, or no provider can take
-the request at all, the request keeps the fleet's reply, whatever the headers asked: `503`
-`NO_PROVIDERS` on REST, JSON-RPC and Tendermint RPC, `UNAVAILABLE` on gRPC, and the server error
-it always was on GraphQL. Either way `failure-reason` is the same `insufficient-capacity` or
+cross-validation headers make the set impossible, the request is the caller's to fix. Two things
+hold then. The headers ask for more than the router has for the request even with every
+provider it holds back in rotation; a configured primary that has not passed its verification yet
+counts as one it has. And the providers in rotation could serve the request without those
+headers: some provider can take it, and it passes under the operator's policy alone, or with no
+cross-validation at all. The router refuses it with HTTP 400 `REQUEST_REFUSED`
+(`INVALID_ARGUMENT` on gRPC), and the sentence names the headers to change. Lowering
+`router-cross-validation-max-participants` or `router-cross-validation-agreement-threshold`, or
+naming more groups, helps; sending it again does not. Every other refusal keeps the fleet's
+reply, whatever the headers asked: a request that fails only because a provider is blocked or
+otherwise out of rotation now, one the providers cannot staff under the operator's policy either,
+and one no provider can take at all. That reply is `503` `NO_PROVIDERS` on REST, JSON-RPC and
+Tendermint RPC, `UNAVAILABLE` on gRPC, and the server error it always was on GraphQL. Either way `failure-reason` is the same `insufficient-capacity` or
 `insufficient-groups`. Only the fleet's refusal is counted in the cross-validation metrics: the
 caller's moves no `smartrouter_cross_validation_*` series, since a caller's error is never a
 failure in any metric, dashboard or alert, and an alert on `insufficient-capacity` must not fire on
