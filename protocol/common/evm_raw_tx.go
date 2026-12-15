@@ -4,7 +4,7 @@ package common
 // hash is keccak-256 of those bytes: eth_sendRawTransaction and the variants chains add beside it
 // (a synchronous one, a conditional one, a private one, MegaETH's realtime one, Filecoin's EVM one).
 // The router reads such a submit's transaction for its hash (Router-Tx-Hash), for its acceptance and
-// for a blob send's funds refusal (IsBlobSendSlotAlreadyUsed), all from this one list, so the three
+// for a blob send's funds refusal (IsSlotAlreadyUsed), all from this one list, so the three
 // readings cover the same methods. Read only.
 var EVMRawTxMethods = map[string]struct{}{
 	evmJSONRPCWriteMethod:               {},

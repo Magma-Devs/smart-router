@@ -3,10 +3,13 @@ package common
 import (
 	"encoding/json"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
 )
 
 // PRD §5.2's table, one pair per row, and the near misses that must stay out: a slot-already-used
@@ -54,7 +57,7 @@ func TestIsSlotAlreadyUsed(t *testing.T) {
 		{"nothing", ChainFamilyUnknown, "", 0, "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, IsSlotAlreadyUsed(tc.family, tc.apiInterface, tc.code, tc.text))
+			require.Equal(t, tc.want, IsSlotAlreadyUsed(tc.family, tc.apiInterface, SlotWrite{}, tc.code, tc.text))
 		})
 	}
 }
@@ -83,7 +86,7 @@ func TestSlotSignaturesAgainstTheFixtures(t *testing.T) {
 	for _, fixture := range file.Fixtures {
 		family, ok := chainFamilyFromString[fixture.ChainFamily]
 		require.True(t, ok, "fixture %s names an unknown family %q", fixture.Name, fixture.ChainFamily)
-		matched := IsSlotAlreadyUsed(family, interfaceFromTransport[fixture.Transport], fixture.ErrorCode, fixture.ErrorMessage)
+		matched := IsSlotAlreadyUsed(family, interfaceFromTransport[fixture.Transport], SlotWrite{}, fixture.ErrorCode, fixture.ErrorMessage)
 		switch fixture.ExpectedName {
 		case "CHAIN_NONCE_TOO_LOW", "CHAIN_INVALID_SEQUENCE", "CHAIN_STARKNET_INVALID_NONCE":
 			assert.True(t, matched, "fixture %s (%s) must carry a slot-already-used signature", fixture.Name, fixture.ExpectedName)
@@ -143,10 +146,37 @@ func TestIsBlobSendSlotAlreadyUsed(t *testing.T) {
 		{"no transaction", "eth_sendRawTransaction", "", -32000, overshot, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, IsBlobSendSlotAlreadyUsed(tc.method, tc.rawTxHex, tc.code, tc.text))
+			require.Equal(t, tc.want, blobSendSlotAlreadyUsed(SlotWrite{Method: tc.method, FirstParam: tc.rawTxHex}, tc.code, tc.text, strings.ToLower(tc.text)))
 		})
 	}
 	for method := range EVMRawTxMethods {
-		require.True(t, IsBlobSendSlotAlreadyUsed(method, blobTx, -32000, overshot), "every raw-transaction submit carries the type byte: %s", method)
+		require.True(t, blobSendSlotAlreadyUsed(SlotWrite{Method: method, FirstParam: blobTx}, -32000, overshot, strings.ToLower(overshot)), "every raw-transaction submit carries the type byte: %s", method)
 	}
+}
+
+// IsSlotAlreadyUsed is the one reader of a write copy's reply, and it reads the blob rule only with the
+// request the reply answers: a reader that hands it the reply alone (the zero SlotWrite, a batch) gets
+// the table's reading, so a blob copy's "insufficient funds" stays the node's refusal there. The rule
+// is a JSON-RPC one, read as the table's interface rows are: on JSON-RPC and on an unknown interface.
+func TestIsSlotAlreadyUsed_BlobSendReadsTheRequest(t *testing.T) {
+	const funds = "insufficient funds for gas * price + value: balance 1000, queued cost 1200, tx bumped 0, overshot 200"
+	blobSend := SlotWrite{Method: "eth_sendRawTransaction", FirstParam: "0x03fa020a1ef8bf"}
+	dynamicFeeSend := SlotWrite{Method: "eth_sendRawTransaction", FirstParam: "0x02f8b20181"}
+	for _, tc := range []struct {
+		name         string
+		apiInterface string
+		write        SlotWrite
+		want         bool
+	}{
+		{"a blob send on JSON-RPC", spectypes.APIInterfaceJsonRPC, blobSend, true},
+		{"a blob send on an unknown interface", "", blobSend, true},
+		{"the reply alone", spectypes.APIInterfaceJsonRPC, SlotWrite{}, false},
+		{"a dynamic-fee send", spectypes.APIInterfaceJsonRPC, dynamicFeeSend, false},
+		{"another interface", spectypes.APIInterfaceRest, blobSend, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, IsSlotAlreadyUsed(ChainFamilyEVM, tc.apiInterface, tc.write, -32000, funds))
+		})
+	}
+	require.True(t, IsSlotAlreadyUsed(ChainFamilyEVM, spectypes.APIInterfaceJsonRPC, dynamicFeeSend, -32000, "nonce too low: next nonce 5, tx nonce 3"), "the table reads the reply whatever the request")
 }

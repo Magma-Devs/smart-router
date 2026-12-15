@@ -49,11 +49,23 @@ var slotAlreadyUsedSignatures = []slotSignature{
 	{ChainFamilyStarknet, spectypes.APIInterfaceJsonRPC, CodeEquals(52)},                             // Starknet INVALID_TRANSACTION_NONCE: CHAIN_STARKNET_INVALID_NONCE
 }
 
-// IsSlotAlreadyUsed reports whether a reply from a chain of family on apiInterface, with the code and
-// text the reader found (a JSON-RPC error's code and message, a REST body, a gRPC status message),
-// carries a slot-already-used signature. apiInterface "" is unknown and leaves the interface rows in;
-// the family tells the chains apart on its own.
-func IsSlotAlreadyUsed(family ChainFamily, apiInterface string, code int, text string) bool {
+// SlotWrite is the write request a copy's reply answers, as far as the slot reading needs it: its
+// method's name and its first parameter when that is a string (an EVM submit's signed transaction).
+// The zero SlotWrite is a request the reader cannot read on its own, such as a batch, whose reply
+// answers several requests: only the table reads its reply.
+type SlotWrite struct {
+	Method     string
+	FirstParam string
+}
+
+// IsSlotAlreadyUsed reports whether a write copy's reply from a chain of family on apiInterface, to
+// write, with the code and text the reader found (a JSON-RPC error's code and message, a REST body, a
+// gRPC status message), says the write's slot is used: it carries a slot-already-used signature, or
+// it is a blob send's "insufficient funds" (blobSendSlotAlreadyUsed), which only the request tells
+// from the node's refusal. Every reader of a write copy's reply asks here, with the request that reply
+// answers, so none reads the reply alone and misses a rule that reads the request. apiInterface "" is
+// unknown and leaves the interface rows in; the family tells the chains apart on its own.
+func IsSlotAlreadyUsed(family ChainFamily, apiInterface string, write SlotWrite, code int, text string) bool {
 	lowered := strings.ToLower(text)
 	for _, signature := range slotAlreadyUsedSignatures {
 		if signature.family != ChainFamilyUnknown && signature.family != family {
@@ -66,7 +78,10 @@ func IsSlotAlreadyUsed(family ChainFamily, apiInterface string, code int, text s
 			return true
 		}
 	}
-	return false
+	if apiInterface != "" && apiInterface != spectypes.APIInterfaceJsonRPC {
+		return false
+	}
+	return blobSendSlotAlreadyUsed(write, code, text, lowered)
 }
 
 // A blob send's "insufficient funds" may have run too (MAG-5268 decision 3; PRD §7 Step 2 item 1).
@@ -93,14 +108,14 @@ func IsSlotAlreadyUsed(family ChainFamily, apiInterface string, code int, text s
 // Its bare form (L128) is a value over 256 bits, which a blob transaction cannot carry.
 var blobSendInsufficientFunds = MessageContains("insufficient funds")
 
-// IsBlobSendSlotAlreadyUsed reports whether a reply to an EVM raw-transaction submit (EVMRawTxMethods)
-// named method, whose first parameter is rawTxHex, with the code and text the reader found, is
-// "insufficient funds" for a blob (type-3) transaction: a reply this very transaction may have
-// caused, which the router reads as it reads a slot-already-used signature
-// (RelayResult.IsSlotAlreadyUsed).
-func IsBlobSendSlotAlreadyUsed(method, rawTxHex string, code int, text string) bool {
-	if _, rawTx := EVMRawTxMethods[method]; !rawTx || !isEVMBlobTx(rawTxHex) {
+// blobSendSlotAlreadyUsed reports whether a reply to write, an EVM raw-transaction submit
+// (EVMRawTxMethods) whose first parameter is a blob (type-3) transaction, with the code and text the
+// reader found (lowered, its lower case), is "insufficient funds": a reply this very transaction may
+// have caused, which IsSlotAlreadyUsed reads as it reads a slot-already-used signature. It is
+// unexported so that no reader asks it apart from the table, or the table apart from it.
+func blobSendSlotAlreadyUsed(write SlotWrite, code int, text, lowered string) bool {
+	if _, rawTx := EVMRawTxMethods[write.Method]; !rawTx || !isEVMBlobTx(write.FirstParam) {
 		return false
 	}
-	return matchMapping(blobSendInsufficientFunds, code, text, strings.ToLower(text))
+	return matchMapping(blobSendInsufficientFunds, code, text, lowered)
 }
