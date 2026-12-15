@@ -45,9 +45,10 @@ import (
 // PRD §8.2 lets stand is declared in declaredDifferences.
 
 // familiesNotYetInSpecs are the family tables on main that Step 1 did not move into lava-specs:
-// they arrived after the PRD's baseline (Tron #781, Stellar #784, Aptos #829). Their tables are not
-// compared against spec rows until a step moves them; a chain of theirs is still compared wherever a
-// spec gives it rows. TestFamilyCheck_EveryFamilyTableIsComparedOrDeclared fails, in the required
+// they arrived after the PRD's baseline (Tron #781, Stellar #784, Aptos #829). They move into their
+// specs before reads (PRD §7 Step 2) and stay listed here until the tables are deleted, so the side
+// by side never compares them; a chain of theirs is still compared here wherever a spec gives it
+// rows. TestFamilyCheck_EveryFamilyTableIsComparedOrDeclared fails, in the required
 // unit tests, when main gains a family table listed in neither this nor SpecRowFamilies.
 var familiesNotYetInSpecs = []ChainFamily{ChainFamilyTron, ChainFamilyStellar, ChainFamilyAptos}
 
@@ -814,6 +815,42 @@ func TestLavaSpecRowsMatchTheRouterFamilies(t *testing.T) {
 	if len(stale) > 0 {
 		t.Errorf("these declared differences no longer occur; remove them from declaredDifferences:\n  %s", strings.Join(stale, "\n  "))
 	}
+
+	t.Run("row classes pending in lava-specs", func(t *testing.T) {
+		for _, stale := range staleRowClassesPending(catalog, RowClassesPendingInLavaSpecs) {
+			t.Errorf("every lava-specs row naming %s now gives its registered class, or none names it. Remove its entry from "+
+				"RowClassesPendingInLavaSpecs (protocol/common/row_classes_pending.go), and what the entry names: %s",
+				stale, RowClassesPendingInLavaSpecs[stale].Change)
+		}
+	})
+}
+
+// staleRowClassesPending are the entries of pending (RowClassesPendingInLavaSpecs) no error row in
+// catalog still covers: none names the verdict giving the class and reason the entry says.
+func staleRowClassesPending(catalog map[string]spectypes.Spec, pending map[string]RowClassPending) []string {
+	covered := map[string]bool{}
+	for index := range catalog {
+		errors := catalog[index].Errors
+		if !errors.Readable() {
+			continue
+		}
+		for _, row := range errors.Rows {
+			if row == nil || row.Answer {
+				continue
+			}
+			if entry, ok := pending[row.Error]; ok && row.Class == entry.Class && row.Reason == entry.Reason {
+				covered[row.Error] = true
+			}
+		}
+	}
+	var stale []string
+	for name := range pending {
+		if !covered[name] {
+			stale = append(stale, name)
+		}
+	}
+	slices.Sort(stale)
+	return stale
 }
 
 // familyRowsAsSpecRows are spec rows equal to family's table on main, in its order, the
