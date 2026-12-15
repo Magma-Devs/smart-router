@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -58,7 +59,7 @@ type restRouterWriteReply struct {
 
 // requireRESTRouterWriteReply asserts the router's own reply to a REST write (MAG-5256 Expected 2
 // and 3): status, Part I's envelope with code in error.code and error.data.router_error, write_outcome,
-// the guid Router-Guid carries, the outcome header, and no hash on a chain without a formula.
+// the guid Router-Guid carries, the outcome header, and no hash for a body the formula reads none from.
 func requireRESTRouterWriteReply(t *testing.T, read failedReplyClientRead, status int, code chainlib.RouterReplyCode, outcome string) restRouterWriteReply {
 	t.Helper()
 	require.Equal(t, status, read.status, "body=%s", read.body)
@@ -71,7 +72,9 @@ func requireRESTRouterWriteReply(t *testing.T, read failedReplyClientRead, statu
 	require.NotEmpty(t, read.guid)
 	require.Equal(t, read.guid, reply.Error.Data["guid"], "the body's guid is Router-Guid")
 	require.Equal(t, outcome, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
-	// This chain's REST submit has no hash formula on this branch: no header and no field.
+	// restWriteBody's tx_bytes, the bytes "tx", is no transaction, so COSMOSHUB's formula names no
+	// hash: no header and no field. A real transaction's hash reaches the client in
+	// TestRESTWrite_TheClientsTxHashIsTheChainsHashOfItsTransaction (MAG-6266).
 	require.Empty(t, read.header.Get(common.TX_HASH_HEADER_NAME))
 	require.NotContains(t, reply.Error.Data, "tx_hash")
 	require.Empty(t, read.nodeError, "the router's own reply is not a node's error")
@@ -181,6 +184,10 @@ func TestRESTWrite_UnknownOutcomeIsTheRoutersReply(t *testing.T) {
 	}{
 		{"every copy 503 with the node's JSON", []restCopy{{status: 503, body: tryAgainLater}, {status: 503, body: tryAgainLater}}},
 		{"every copy 500 in plain text", []restCopy{{status: 500, body: "internal error", contentType: "text/plain"}, {status: 500, body: "internal error", contentType: "text/plain"}}},
+		// A JSON 500 whose body names a missing route or a disallowed method is read by its status too:
+		// no row reads those words, so no row claims the 500 as the node's answer.
+		{"every copy a JSON 500 that names a missing route", []restCopy{{status: 500, body: `{"message":"route not found"}`}, {status: 500, body: `{"message":"route not found"}`}}},
+		{"every copy a JSON 500 that names a disallowed method", []restCopy{{status: 500, body: `{"message":"method not allowed"}`}, {status: 500, body: `{"message":"method not allowed"}`}}},
 		{"every copy 502 with a page", []restCopy{{status: 502, body: page, contentType: "text/html"}, {status: 502, body: page, contentType: "text/html"}}},
 		{"every copy 429", []restCopy{{status: 429, body: `{"message":"slow down"}`}, {status: 429, body: `{"message":"slow down"}`}}},
 		{"every copy a bare 404", []restCopy{{status: 404, body: notFound}, {status: 404, body: notFound}}},
@@ -230,7 +237,7 @@ func TestRESTWrite_RejectedByStatusIsTheNodesReply(t *testing.T) {
 	}
 	const refused = `{"message":"refused"}`
 	// A body a route phrase is in: the status decides a write's 401, 402 or 403 whatever the body says
-	// (MAG-5256 Expected 1), where a read's classification would name the route (NODE_ENDPOINT_NOT_FOUND).
+	// (MAG-5256 Expected 1).
 	const routePhrase = `{"message":"route not found"}`
 	for _, c := range []struct {
 		name     string
@@ -316,6 +323,79 @@ func TestRESTWrite_AnAlreadyInMempoolAnswerUnderA200KeepsMainsHandling(t *testin
 			require.Equal(t, http.StatusOK, read.status, read.body)
 			require.JSONEq(t, inMempool, read.body, "the node's answer as it came")
 			requireSentOnce(t, arrivals)
+		})
+	}
+}
+
+// The same already-in-mempool answer keeps main's handling beside a copy that met a redirect the
+// router does not follow (MAG-6236), as it does beside a 503: the redirected copy may have run, but
+// that alone does not make the write unknown here. The client gets the node's answer as it came, with
+// no Router-Write-Outcome, and relay_end files that answer (node_error, CHAIN_TX_ALREADY_KNOWN).
+// Beside a copy whose connection closed after the write went out, the write is unknown, as on main.
+func TestRESTWrite_AnAlreadyInMempoolAnswerBesideARedirectKeepsMainsHandling(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	ends := captureRelayEnds(t)
+	const inMempool = `{"tx_response":{"code":19,"codespace":"sdk","raw_log":"tx already in mempool","txhash":"ABC"}}`
+	var targetHits atomic.Int32
+	target := countingRESTUpstream(t, http.StatusOK, `{"tx_response":{"code":0,"txhash":"ABC"}}`, "application/json", 0, &targetHits)
+	offSite := strings.Replace(target, "127.0.0.1", "localhost", 1) + "/moved"
+	redirecting := func(status int, location string) func(*atomic.Int32) string {
+		return func(arrivals *atomic.Int32) string { return redirectingUpstream(t, status, location, arrivals) }
+	}
+	// closing reads the write, then closes the connection without an answer.
+	closing := func(arrivals *atomic.Int32) string {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			arrivals.Add(1)
+			_, _ = io.ReadAll(r.Body)
+			dropConnection(w, r)
+		}))
+		t.Cleanup(upstream.Close)
+		return upstream.URL
+	}
+	for _, c := range []struct {
+		name    string
+		sibling func(arrivals *atomic.Int32) string
+		unknown bool
+	}{
+		{"beside a 302 to the url's own host", redirecting(http.StatusFound, "/moved"), false},
+		{"beside a 303 to the url's own host", redirecting(http.StatusSeeOther, "/moved"), false},
+		{"beside a 301 to the url's own host", redirecting(http.StatusMovedPermanently, "/moved"), false},
+		{"beside a 307 to another site", redirecting(http.StatusTemporaryRedirect, offSite), false},
+		{"control: beside a 503", func(arrivals *atomic.Int32) string {
+			return countingRESTUpstream(t, http.StatusServiceUnavailable, `{"message":"down"}`, "application/json", 0, arrivals)
+		}, false},
+		{"control: beside a connection closed after the write went out", closing, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var first, second atomic.Int32
+			seen := len(ends())
+			read := startFailedReplyRouter(t, restWrite,
+				countingRESTUpstream(t, http.StatusOK, inMempool, "application/json", 0, &first), c.sibling(&second))()
+			require.EqualValues(t, 1, first.Load(), "the write goes to every provider once")
+			require.EqualValues(t, 1, second.Load(), "the write goes to every provider once")
+			require.Zero(t, targetHits.Load(), "the place a write's redirect points to is never asked")
+			var events []string
+			require.Eventually(t, func() bool {
+				events = newRelayEndsSince(ends, seen)
+				return len(events) > 0
+			}, 5*time.Second, 10*time.Millisecond, "the write's relay_end line is written")
+			require.Len(t, events, 1, "one relay_end per request")
+			require.Contains(t, events[0], `"GUID":"`+read.guid+`"`)
+			var event map[string]any
+			require.NoError(t, json.Unmarshal([]byte(events[0]), &event))
+			if c.unknown {
+				requireRESTUnknownWrite(t, read)
+				require.Equal(t, "write_unknown", event["outcome"], "relay_end=%s", events[0])
+				return
+			}
+			require.Equal(t, http.StatusOK, read.status, read.body)
+			require.JSONEq(t, inMempool, read.body, "the node's answer as it came")
+			require.Empty(t, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME), "no outcome until the chain's REST write rows ship")
+			require.Equal(t, "node_error", event["outcome"], "relay_end=%s", events[0])
+			require.Equal(t, common.RouterErrorChainTxAlreadyKnown.Name, event["error_code"], "relay_end=%s", events[0])
 		})
 	}
 }
@@ -1074,7 +1154,7 @@ func TestWrite_AnAnswerAfterARedirectThatChangedTheRequestMayHaveRun(t *testing.
 
 // A write whose server answered with a 307 or a 308 is read by the answer of the redirect's target,
 // as a direct reply (MAG-5256; a write follows a same-site 307 or 308, MAG-5254, Avi 2026-12-08): Go
-// sent the target the same method and body, and the server that redirected did not take the
+// sent the target the same method and body, and the server that redirected says it did not take the
 // request. A 200 is accepted, a 401 or 403 rejected, a 503 may have run. A JSON-RPC write follows no
 // redirect, a 307 or 308 included (MAG-5248 item 7, rulebook R-A: "The router follows no redirect, on
 // any interface"): the redirect is the copy's reply, which may have run, and the target is never asked.

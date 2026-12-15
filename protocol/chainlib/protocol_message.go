@@ -192,6 +192,49 @@ func ExtensionsNotTaken(protocolMessage ProtocolMessage) []string {
 // participants. The REST listener refuses such a request with 400 and REQUEST_REFUSED (MAG-5255).
 var ErrInvalidCrossValidationHeaders = errors.New("invalid cross-validation headers")
 
+// ErrInvalidCrossValidationGroups marks a router-cross-validation-groups header the router cannot
+// use: one that names no group, or one sent on a request that is not cross-validated (MAG-6214).
+// Such an error is an ErrInvalidCrossValidationHeaders too. The REST listener reads this one first,
+// so its 400 names the groups header and does not send the caller to fix two numbers that may be
+// right.
+var ErrInvalidCrossValidationGroups = errors.New("invalid cross-validation groups header")
+
+// ErrCrossValidationHeadersAskTooMuch marks a cross-validated request the router refused before asking
+// any provider because the cross-validation its caller's own headers ask for is more than the providers
+// the router holds for it could staff even with every one of them in rotation, while the providers in
+// rotation can staff what the operator's policy gives it without them, or the request would not be
+// cross-validated without them at all (MAG-6223). The caller's headers are its to fix, so every
+// interface refuses it as a request the caller must fix (refusedRequestMessage): 400 REQUEST_REFUSED,
+// INVALID_ARGUMENT on gRPC. A request the providers cannot staff even without the caller's headers, or
+// that fails only because providers are out of rotation now, is not one: it keeps 503 NO_PROVIDERS,
+// UNAVAILABLE on gRPC.
+var ErrCrossValidationHeadersAskTooMuch = errors.New("the cross-validation the caller's headers ask for cannot be staffed")
+
+// CrossValidationHeadersAskTooMuchMessage is the sentence every interface answers an
+// ErrCrossValidationHeadersAskTooMuch with.
+const CrossValidationHeadersAskTooMuchMessage = "The cross-validation headers ask for more providers or provider groups than can serve this request: lower router-cross-validation-max-participants or router-cross-validation-agreement-threshold, or name more groups in router-cross-validation-groups."
+
+// CrossValidationHeadersAskTooMuch marks err, the capacity guard's refusal of a request, as an
+// ErrCrossValidationHeadersAskTooMuch. Its text and everything it wraps are err's.
+func CrossValidationHeadersAskTooMuch(err error) error {
+	if err == nil {
+		return nil
+	}
+	return crossValidationHeadersAskTooMuch{err: err}
+}
+
+type crossValidationHeadersAskTooMuch struct {
+	err error
+}
+
+func (e crossValidationHeadersAskTooMuch) Error() string { return e.err.Error() }
+
+func (e crossValidationHeadersAskTooMuch) Unwrap() error { return e.err }
+
+func (e crossValidationHeadersAskTooMuch) Is(target error) bool {
+	return target == ErrCrossValidationHeadersAskTooMuch
+}
+
 // crossValidationHeaderError is one reason the caller's cross-validation headers cannot be used,
 // worded as before: a refusal of a value the caller must fix (common.NewCallerRefusal), which the
 // gRPC listener answers INVALID_ARGUMENT, and an ErrInvalidCrossValidationHeaders, which
@@ -200,16 +243,26 @@ func crossValidationHeaderError(text string) error {
 	return invalidCrossValidationHeader{refusal: common.NewCallerRefusal(text)}
 }
 
+// crossValidationGroupsHeaderError is crossValidationHeaderError for the groups header: it is an
+// ErrInvalidCrossValidationGroups as well.
+func crossValidationGroupsHeaderError(text string) error {
+	return invalidCrossValidationHeader{refusal: common.NewCallerRefusal(text), groups: true}
+}
+
 // invalidCrossValidationHeader is crossValidationHeaderError's error. It is not a
 // common.RouterSentence itself, so the sentence a listener finds is the caller refusal it wraps.
-type invalidCrossValidationHeader struct{ refusal error }
+// groups is set when the header the caller must fix is router-cross-validation-groups.
+type invalidCrossValidationHeader struct {
+	refusal error
+	groups  bool
+}
 
 func (e invalidCrossValidationHeader) Error() string { return e.refusal.Error() }
 
 func (e invalidCrossValidationHeader) Unwrap() error { return e.refusal }
 
 func (e invalidCrossValidationHeader) Is(target error) bool {
-	return target == ErrInvalidCrossValidationHeaders
+	return target == ErrInvalidCrossValidationHeaders || (e.groups && target == ErrInvalidCrossValidationGroups)
 }
 
 // GetCrossValidationParameters parses cross-validation headers from the request.
@@ -266,6 +319,37 @@ func (bpm *BaseProtocolMessage) GetCrossValidationParameters() (common.CrossVali
 		// "0 groups required" to any consumer that compares against MinGroups without the >1 guard.
 		MinGroups: 1,
 	}, true, nil
+}
+
+// CrossValidationGroups returns the provider groups the caller named with
+// router-cross-validation-groups, trimmed and without repeats, in the order given. present reports
+// whether the header arrived at all. A header that names no group is an error: the caller asked
+// for a filter and gave nothing to filter by.
+func CrossValidationGroups(protocolMessage ProtocolMessage) (groups []string, present bool, err error) {
+	value, present := protocolMessage.GetDirectiveHeaders()[common.CROSS_VALIDATION_HEADER_GROUPS]
+	if !present {
+		return nil, false, nil
+	}
+	seen := map[string]struct{}{}
+	for _, group := range strings.Split(value, ",") {
+		group = strings.TrimSpace(group)
+		if _, repeated := seen[group]; group == "" || repeated {
+			continue
+		}
+		seen[group] = struct{}{}
+		groups = append(groups, group)
+	}
+	if len(groups) == 0 {
+		return nil, true, crossValidationGroupsHeaderError("invalid cross-validation groups: name at least one provider group")
+	}
+	return groups, true, nil
+}
+
+// CrossValidationGroupsWithoutCrossValidationError is the refusal of a request that names provider
+// groups and is not cross-validated: the groups header narrows a cross-validated request, and on
+// any other request it would be a filter that filters nothing.
+func CrossValidationGroupsWithoutCrossValidationError() error {
+	return crossValidationGroupsHeaderError("cross-validation groups header requires a cross-validated request: send max-participants and agreement-threshold with it")
 }
 
 type ProtocolMessage interface {

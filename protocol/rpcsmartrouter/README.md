@@ -64,6 +64,8 @@ Cross-validation can be turned on two ways, which compose via `clamp(caller, flo
 - **Per-request headers** (the caller opts in per call):
   - `router-cross-validation-max-participants: N` — fan out to N providers.
   - `router-cross-validation-agreement-threshold: M` — require M identical responses.
+  - `router-cross-validation-groups: a,b` — optional. Ask only the providers whose `group-label`
+    is one of the named groups (see [Naming the groups a request may ask](../../docs/CROSS-VALIDATION.md#naming-the-groups-a-request-may-ask)).
 - **Per-method operator policy** (config-driven, below). An operator policy can *mandate*
   cross-validation even with no caller headers (`enabled: true`), set a **floor** the caller
   may exceed, a **cap** that overrides a stricter caller, or *forbid* caller-driven
@@ -224,8 +226,11 @@ A **request-time structural fail-fast** (a capacity/diversity check that aborts 
 upstream relay runs* — the `insufficient-capacity` / `insufficient-groups` reasons below) carries
 **only** `router-cross-validation-status: failed` and `router-cross-validation-failure-reason`. The
 provider-list headers are omitted because no providers were queried; `failure-reason` is the
-discriminator the client needs. (The request still increments
-`cross_validation_requests_total` / `cross_validation_failed_total`.)
+discriminator the client needs. A refusal the fleet causes still increments
+`cross_validation_requests_total` / `cross_validation_failed_total`. A refusal only the caller's own
+cross-validation headers cause is answered `400` `REQUEST_REFUSED` (`INVALID_ARGUMENT` on gRPC)
+instead of `503` `NO_PROVIDERS`, and moves no cross-validation counter: lower the headers, a retry
+does not help ([CROSS-VALIDATION.md](../../docs/CROSS-VALIDATION.md), MAG-6223).
 
 The router does **not** automatically retry with a different provider set on a quorum failure;
 the structured signal lets the client decide its next action. The failure headers reach clients on

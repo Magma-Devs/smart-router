@@ -22,9 +22,11 @@ import (
 //     it;
 //   - NO_PROVIDER_ANSWER: anything else.
 //
-// It is the one reading of these errors: the reply to a JSON-RPC or Tendermint RPC write that was
-// not sent and the gRPC listener's own replies both take it (MAG-5232, MAG-5131), so the two never
-// name the same failure differently.
+// It is the reading of these errors that the reply to a JSON-RPC or Tendermint RPC write that was
+// not sent and the gRPC listener's own replies both take (MAG-5232, MAG-5131). One error is read
+// apart before it: a router-providers-block that excludes every provider, which JSON-RPC and
+// Tendermint RPC answer PROVIDER_UNAVAILABLE (MAG-5247) and gRPC as NO_PROVIDERS here
+// (routersession.ProvidersBlockedByCallerError).
 func NotServedRouterReplyCode(cause error, nothingSent bool) RouterReplyCode {
 	if code, named := notServedNamedCode(cause, nothingSent); named {
 		return code

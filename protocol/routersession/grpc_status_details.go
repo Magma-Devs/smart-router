@@ -380,10 +380,11 @@ func maskAccountText(s string) string {
 
 var anyFullName = (&anypb.Any{}).ProtoReflect().Descriptor().FullName()
 
-// withoutStatusDetails is a reply's trailer metadata without grpc-status-details-bin. The details
+// WithoutStatusDetails is a reply's trailer metadata without grpc-status-details-bin. The details
 // travel inside the status, masked (redactStatusDetails); the raw copy must not travel beside it,
-// whatever a spec lists.
-func withoutStatusDetails(trailers metadata.MD) metadata.MD {
+// whatever a spec lists. A stream the node ends with a refusal sends its trailers back the same way
+// (MAG-5853).
+func WithoutStatusDetails(trailers metadata.MD) metadata.MD {
 	if _, ok := trailers[grpcStatusDetailsTrailer]; !ok {
 		return trailers
 	}

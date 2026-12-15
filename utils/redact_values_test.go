@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"math/rand"
 	"net/http"
@@ -113,6 +114,54 @@ func TestRedactSecrets_ARegisteredKeyIsWithheldInEveryEncoding(t *testing.T) {
 		strings.ReplaceAll(jsonEscaped, "/", `\/`),
 	} {
 		require.Equal(t, "token "+RedactedMark+" rejected", RedactSecrets("token "+form+" rejected"), form)
+	}
+}
+
+// A secret is withheld in its base64 forms too, in either alphabet, padded or not, and in the
+// forms those take in a url and in a JSON string. A padded form leaves no padding beside the mark.
+func TestRedactSecrets_ARegisteredKeyIsWithheldInItsBase64Forms(t *testing.T) {
+	// Their standard forms hold a "/" and a "+", so the url-safe forms differ from them, and both
+	// are padded.
+	for _, secret := range []string{"k3y>>?sec~ret", "K3Y>?>secret~?"} {
+		t.Run(secret, func(t *testing.T) {
+			withConfiguredSecrets(t)
+			RegisterSecrets(secret)
+			standard := base64.StdEncoding.EncodeToString([]byte(secret))
+			require.NotEqual(t, standard, base64.URLEncoding.EncodeToString([]byte(secret)))
+			require.True(t, strings.HasSuffix(standard, "="))
+			quoted, err := json.Marshal(standard)
+			require.NoError(t, err)
+			jsonEscaped := string(quoted[1 : len(quoted)-1])
+			for _, form := range []string{
+				standard,
+				base64.URLEncoding.EncodeToString([]byte(secret)),
+				base64.RawStdEncoding.EncodeToString([]byte(secret)),
+				base64.RawURLEncoding.EncodeToString([]byte(secret)),
+				url.QueryEscape(standard),
+				url.PathEscape(standard),
+				jsonEscaped,
+				strings.ReplaceAll(jsonEscaped, "/", `\/`),
+			} {
+				require.Equal(t, "token "+RedactedMark+" rejected", RedactSecrets("token "+form+" rejected"), form)
+			}
+		})
+	}
+}
+
+// A cut through a secret's base64 form is moved off it, as a cut through the secret is, so neither
+// part keeps a piece of it.
+func TestCutMiddleRedacted_DoesNotSplitABase64Form(t *testing.T) {
+	withConfiguredSecrets(t)
+	RegisterSecrets(testKey)
+	encoded := base64.StdEncoding.EncodeToString([]byte(testKey))
+	text := strings.Repeat("a", 40) + encoded + strings.Repeat("b", 40)
+	for head := 1; head < len(text); head++ {
+		for _, tail := range []int{0, 1, 7, 30} {
+			out := CutMiddleRedacted(text, head, tail, "~")
+			for i := 0; i+3 <= len(encoded); i++ {
+				require.NotContains(t, out, encoded[i:i+3], "head %d, tail %d: %q", head, tail, out)
+			}
+		}
 	}
 }
 

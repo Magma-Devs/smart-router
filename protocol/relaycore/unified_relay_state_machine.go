@@ -175,6 +175,26 @@ func NewUnifiedRelayStateMachine(
 		// policy-enabled method is never silently routed to Stateful (Finding A).
 		selection = CrossValidation
 		cvParams = cvOverride
+		// The caller's groups narrow a policy's cross-validation too, unless the operator keeps the
+		// caller's cross-validation headers out of this method.
+		if !forbidCallerCrossValidation {
+			groups, _, err := chainlib.CrossValidationGroups(protocolMessage)
+			if err != nil {
+				return nil, utils.FormatError("invalid cross-validation headers", err, utils.LogAttr("GUID", ctx))
+			}
+			if len(groups) > 0 {
+				narrowed := *cvOverride
+				narrowed.Groups = groups
+				if !cvOverride.FromCallerHeaders {
+					// The policy alone shaped the rest, so without the caller's groups the request
+					// is the policy's (MAG-6223, common.CrossValidationParams.WithoutCallerHeaders).
+					policyOnly := *cvOverride
+					narrowed.FromCallerHeaders = true
+					narrowed.WithoutCallerHeaders = &policyOnly
+				}
+				cvParams = &narrowed
+			}
+		}
 		utils.FormatDebug("[StateMachine] CrossValidation mode enabled (policy-resolved)",
 			utils.LogAttr("maxParticipants", cvOverride.MaxParticipants),
 			utils.LogAttr("agreementThreshold", cvOverride.AgreementThreshold),
@@ -233,8 +253,18 @@ func NewUnifiedRelayStateMachine(
 		selection = Stateful
 	} else if crossValidationParams, headersPresent, err := protocolMessage.GetCrossValidationParameters(); headersPresent && err != nil {
 		return nil, utils.FormatError("invalid cross-validation headers", err, utils.LogAttr("GUID", ctx))
+	} else if groups, groupsPresent, err := chainlib.CrossValidationGroups(protocolMessage); groupsPresent && err != nil {
+		return nil, utils.FormatError("invalid cross-validation headers", err, utils.LogAttr("GUID", ctx))
+	} else if groupsPresent && !headersPresent {
+		// Groups on a request that is not cross-validated: refused, so the caller never takes an
+		// answer from any provider for one from the groups it named (MAG-6214).
+		return nil, utils.FormatError("invalid cross-validation headers", chainlib.CrossValidationGroupsWithoutCrossValidationError(), utils.LogAttr("GUID", ctx))
 	} else if headersPresent {
 		selection = CrossValidation
+		crossValidationParams.Groups = groups
+		// The caller's headers alone cross-validate it: without them it would not be
+		// (WithoutCallerHeaders stays nil; MAG-6223).
+		crossValidationParams.FromCallerHeaders = true
 		cvParams = &crossValidationParams
 		utils.FormatDebug("[StateMachine] CrossValidation mode enabled",
 			utils.LogAttr("maxParticipants", crossValidationParams.MaxParticipants),

@@ -1014,6 +1014,12 @@ func solanaGetBlockReplyWithTxs(txCount int) []byte {
 	return []byte(b.String())
 }
 
+// extractGRPCBlockWithoutDescriptor runs the gRPC extractor with a message that holds no method
+// descriptor: the skips these tests pin come before the reply is formatted.
+func extractGRPCBlockWithoutDescriptor(data []byte, chainMessage chainlib.ChainMessage) int64 {
+	return extractBlockHeightFromGRPCResponse(data, chainMessage, &rpcInterfaceMessages.GrpcMessage{})
+}
+
 // TestBlockExtractionSkipsHashRule pins that neither extractor runs a GET_BLOCK_BY_NUM rule
 // as a height parse. That rule reads a block hash (it exists for the chain tracker's
 // hash-of-block-N lookup), so the parse could only fail, and it failed only after decoding
@@ -1044,7 +1050,7 @@ func TestBlockExtractionSkipsHashRule(t *testing.T) {
 		name    string
 		extract func([]byte, chainlib.ChainMessage) int64
 	}{
-		{"grpc", extractBlockHeightFromGRPCResponse},
+		{"grpc", extractGRPCBlockWithoutDescriptor},
 		{"jsonrpc", extractBlockHeightFromJSONResponse},
 	}
 	for _, extractor := range extractors {
@@ -1116,7 +1122,7 @@ func TestBlockExtractionResponseSizeGuard(t *testing.T) {
 		extract func([]byte, chainlib.ChainMessage) int64
 		limit   int
 	}{
-		{"grpc", extractBlockHeightFromGRPCResponse, maxGRPCResponseSizeForBlockExtraction},
+		{"grpc", extractGRPCBlockWithoutDescriptor, maxGRPCResponseSizeForBlockExtraction},
 		{"jsonrpc", extractBlockHeightFromJSONResponse, maxJSONRPCResponseSizeForBlockExtraction},
 	}
 

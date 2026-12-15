@@ -376,9 +376,12 @@ func unmarshalEVMResponseData(responseData []byte) (interface{}, error) {
 // extractBlockHeightFromGRPCResponse extracts block height from gRPC response using spec-driven parsing.
 // This follows the same pattern as ChainFetcher.FetchLatestBlockNum() for consistency.
 // Returns 0 if parsing fails or no block height is available in the response.
+// parsing is the request's message carrying the method's descriptor (GrpcMessage.WithParsingData),
+// a copy of its own: the request's message is shared by every provider answering it.
 func extractBlockHeightFromGRPCResponse(
 	responseData []byte,
 	chainMessage chainlib.ChainMessage,
+	parsing *rpcInterfaceMessages.GrpcMessage,
 ) int64 {
 	// Guard: skip block extraction for pathologically large responses (MAG-2557).
 	// Extraction here is not a single parse but a three-step expansion — proto.Unmarshal
@@ -405,11 +408,11 @@ func extractBlockHeightFromGRPCResponse(
 		return 0
 	}
 
-	// Format response for parsing using the chainMessage's RPC type
-	parserInput, err := chainlib.FormatResponseForParsing(
-		&pairingtypes.RelayReply{Data: responseData},
-		chainMessage,
-	)
+	// Format the reply for parsing with the descriptor parsing carries.
+	if len(responseData) == 0 {
+		return 0
+	}
+	parserInput, err := parsing.NewParsableRPCInput(responseData)
 	if err != nil {
 		utils.FormatTrace("failed to format gRPC response for block parsing",
 			utils.LogAttr("error", err))
@@ -1146,7 +1149,8 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	// to or its body, reaches the client: when every provider answers so, the client gets the
 	// router's own 502 sentence. The fault is the url's (NODE_URL_REFUSED), and a read fault counts
 	// against a provider only once another provider answered the same request (readFaultHolder). A
-	// write's copy that ends so is no answer either, which the write's outcome reads.
+	// write's or a broadcast's strike counts at once, and a write's copy that ends so may have run
+	// (unclearWriteOutcomeFor, MAG-6236).
 	if routersession.RedirectOrInformational(response.StatusCode) {
 		return nil, common.NewRouterErrorWrapping(common.RouterErrorNodeURLRefused, routersession.ErrRedirectNotFollowed)
 	}
@@ -1196,11 +1200,13 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	// the chain's answer about anything, on a read or a write, so the broadcast waits for a sibling
 	// and the reply never reaches the cache (tryCacheWriteResolved's node-error gate).
 	//
-	// A 2xx that is an HTML page answering a write (restMessage.IsHTMLPageInPlaceOfAWriteReply,
-	// MAG-3971) is a node error too: it is not the node's answer at all, and must not count as proof
-	// the endpoint served. So is a 2xx that is not the node's answer to a read: an HTML page, or a
-	// body that is not JSON where the chain's list reads only JSON (restMessage.IsNotTheNodesAnswer,
-	// MAG-5254). Another provider is asked.
+	// A 2xx that is not the node's answer to a write (restMessage.IsNotTheNodesWriteAnswer) is a node
+	// error too: an HTML page (MAG-3971), or a body that is not JSON, an empty or plain-text one
+	// included, where the chain's list reads only JSON (MAG-6260). It is not the node's answer at all,
+	// and must not count as proof the endpoint served: the broadcast waits for a sibling, and the
+	// write's outcome reads the copy as one that may have run. So is a 2xx that is not the node's
+	// answer to a read: an HTML page, or a body that is not JSON where the chain's list reads only
+	// JSON (restMessage.IsNotTheNodesAnswer, MAG-5254). Another provider is asked.
 	notTheNodesAnswer := restMessage.IsNotTheNodesAnswer(response.Body, response.StatusCode)
 	var isNodeError bool
 	switch {
@@ -1208,7 +1214,7 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 		isNodeError = false
 	case response.StatusCode == 0 || (response.StatusCode >= 200 && response.StatusCode < 300):
 		isNodeError = hasError && (restMessage.RefusesTransaction(response.Body) || restMessage.IsTronServletError(response.Body) ||
-			restMessage.IsHTMLPageInPlaceOfAWriteReply(response.Body) || notTheNodesAnswer)
+			restMessage.IsNotTheNodesWriteAnswer(response.Body, response.StatusCode) || notTheNodesAnswer)
 	default:
 		isNodeError = hasError
 	}
@@ -1607,24 +1613,26 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 		)
 	}
 
-	// Set parsing data on grpcMessage for block height extraction (QoS sync tracking)
-	// This is required because FormatResponseForParsing needs the method descriptor and formatter
-	// to properly parse the binary protobuf response into JSON for block extraction.
-	// The descriptor comes from the connection's cache. For a JSON request it is there, because
-	// the send resolved it. A binary request goes out without one (invokeRaw), and
-	// relayInnerDirect's streaming check does not wait for it either: it is cached once the
-	// warm-up sweep, a JSON request on the same service (the endpoint poller) or the background
-	// lookup an earlier relay started has resolved it. Until then, and on a node without working
-	// reflection, a binary reply's block is not extracted.
+	// Extract the reply's block height (QoS sync tracking). Parsing the binary protobuf reply into
+	// JSON needs the method's descriptor and a formatter built from it. The descriptor comes from
+	// the connection's cache. For a JSON request it is there, because the send resolved it. A
+	// binary request goes out without one (invokeRaw), and relayInnerDirect's streaming check does
+	// not wait for it either: it is cached once the warm-up sweep, a JSON request on the same
+	// service (the endpoint poller) or the background lookup an earlier relay started has resolved
+	// it. Until then, and on a node without working reflection, a binary reply's block is not
+	// extracted.
+	//
+	// The reply is parsed on a copy of the request's message that carries this connection's
+	// descriptor (WithParsingData). A request answered by several providers at once shares the
+	// message across its relay goroutines, so writing the descriptor onto it here was a data race
+	// (MAG-5680).
+	var latestBlockFromResponse int64
 	if descriptorProvider, ok := d.directConnection.(routersession.GRPCDescriptorProvider); ok {
 		if methodDesc := descriptorProvider.GetCachedMethodDescriptor(methodPath); methodDesc != nil {
-			formatter := createGRPCFormatter(methodDesc)
-			grpcMessage.SetParsingData(methodDesc, formatter)
+			parsing := grpcMessage.WithParsingData(methodDesc, createGRPCFormatter(methodDesc))
+			latestBlockFromResponse = extractBlockHeightFromGRPCResponse(response.Data, chainMessage, parsing)
 		}
 	}
-
-	// Extract block height from gRPC response using spec-driven parsing (for QoS sync tracking)
-	latestBlockFromResponse := extractBlockHeightFromGRPCResponse(response.Data, chainMessage)
 
 	// Build result with response metadata
 	providerAddress := d.upstreamName()

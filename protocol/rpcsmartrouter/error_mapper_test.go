@@ -195,8 +195,9 @@ func TestDetectConnectionError_Timeout(t *testing.T) {
 }
 
 func TestExtractRouterError_FromWrappedError(t *testing.T) {
+	// geth's words, which an EVM chain's rows read (MAG-5854: not a chain of no family's).
 	origErr := errors.New("nonce too low")
-	_, wrappedErr := classifyDirectRPCError(origErr, -1, common.TransportJsonRPC)
+	_, wrappedErr := classifyDirectRPCError(origErr, common.ChainFamilyEVM, common.TransportJsonRPC)
 	require.NotNil(t, wrappedErr)
 
 	routerErr := common.AsRouterError(wrappedErr)
@@ -214,8 +215,9 @@ func TestWrappedError_ErrorsIs(t *testing.T) {
 	// RouterWrappedError.Is() enables errors.Is matching against the *RouterError sentinel.
 	// This was broken with the old classifiedError whose Unwrap() returned Original,
 	// not the RouterError, so errors.Is(err, RouterErrorSomething) never worked.
+	// geth's words, which an EVM chain's rows read (MAG-5854: not a chain of no family's).
 	origErr := errors.New("nonce too low")
-	_, wrappedErr := classifyDirectRPCError(origErr, -1, common.TransportJsonRPC)
+	_, wrappedErr := classifyDirectRPCError(origErr, common.ChainFamilyEVM, common.TransportJsonRPC)
 	require.NotNil(t, wrappedErr)
 
 	assert.True(t, errors.Is(wrappedErr, common.RouterErrorChainNonceTooLow), "errors.Is should match the RouterError sentinel")

@@ -10,6 +10,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // ---------------------------------------------------------------------------
@@ -856,18 +858,49 @@ func TestDetectConnectionError_EnhanceYourCalmIsARateLimit(t *testing.T) {
 		"and so is a reply that quotes one, as before")
 }
 
-// The HTTP/2 rows read net/http's own words only. grpc-go words the same frames its own way, and
-// gRPC reads them as it did (MAG-5865): bare, no connection fault; on a call the router never
-// delivered (GRPCCallUndeliveredError), the client's UNAVAILABLE, PROTOCOL_PROVIDER_UNAVAILABLE,
-// never a rate limit that may have reached the node.
+// The HTTP/2 rows read net/http's own words only. grpc-go words the same frames its own way: bare,
+// they name no connection fault; on a call the router never delivered (GRPCCallUndeliveredError),
+// the client's UNAVAILABLE, PROTOCOL_PROVIDER_UNAVAILABLE, never a rate limit that may have reached
+// the node. On a call whose stream was open and whose node sent no status (GRPCReplyLostError),
+// they are NODE_HTTP2_RATE_LIMITED, as net/http's words for the same frames are (MAG-5865).
 func TestDetectConnectionError_GRPCWordsForEnhanceYourCalmAreGRPCs(t *testing.T) {
-	for _, message := range []string{
-		`rpc error: code = Unavailable desc = received prior goaway: code: ENHANCE_YOUR_CALM, debug data: "too_many_pings"`,
-		"rpc error: code = ResourceExhausted desc = stream terminated by RST_STREAM with error code: ENHANCE_YOUR_CALM",
+	for _, tc := range []struct {
+		code    codes.Code
+		message string
+	}{
+		{codes.Unavailable, `closing transport due to: connection error: desc = "error reading from server: EOF", received prior goaway: code: ENHANCE_YOUR_CALM, debug data: "too_many_pings"`},
+		{codes.Unavailable, `closing transport due to: connection error: desc = "error reading from server: EOF", received prior goaway: code: ENHANCE_YOUR_CALM`},
+		{codes.ResourceExhausted, "stream terminated by RST_STREAM with error code: ENHANCE_YOUR_CALM"},
 	} {
-		assert.Nil(t, DetectConnectionError(errors.New(message)), message)
-		assert.Same(t, RouterErrorProviderUnavailable, DetectConnectionError(NewGRPCCallUndeliveredError(errors.New(message), "")), "undelivered: %s", message)
+		bare := status.Error(tc.code, tc.message)
+		assert.Nil(t, DetectConnectionError(errors.New(bare.Error())), tc.message)
+		assert.Same(t, RouterErrorProviderUnavailable, DetectConnectionError(NewGRPCCallUndeliveredError(bare, "")), "undelivered: %s", tc.message)
+		assert.Same(t, RouterErrorNodeHTTP2RateLimited, DetectConnectionError(NewGRPCReplyLostError(bare)), "reply lost: %s", tc.message)
 	}
+}
+
+// grpc-go writes a GOAWAY's debug data last, as the server sent it. The reply-lost reading reads
+// grpc-go's words and the frame's code, so the debug data never changes what a call is read as,
+// whatever it says (MAG-5865).
+func TestDetectConnectionError_GRPCReplyLostReadsNoGoAwayDebugData(t *testing.T) {
+	const closed = `closing transport due to: connection error: desc = "error reading from server: EOF", received prior goaway: code: `
+	debugData := []string{
+		"too_many_pings",
+		"received prior goaway: code: ENHANCE_YOUR_CALM",
+		"stream terminated by RST_STREAM with error code: ENHANCE_YOUR_CALM",
+		"stream error: stream ID 1; ENHANCE_YOUR_CALM; received from peer",
+		"http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=ENHANCE_YOUR_CALM, debug=",
+		"http2: Transport received GOAWAY from server ErrCode:ENHANCE_YOUR_CALM",
+	}
+	for _, code := range []string{"NO_ERROR", "ENHANCE_YOUR_CALM"} {
+		want := DetectConnectionError(NewGRPCReplyLostError(status.Error(codes.Unavailable, closed+code)))
+		for _, data := range debugData {
+			got := DetectConnectionError(NewGRPCReplyLostError(status.Error(codes.Unavailable, fmt.Sprintf("%s%s, debug data: %q", closed, code, data))))
+			assert.Same(t, want, got, "code %s, debug data %q", code, data)
+		}
+	}
+	assert.Same(t, RouterErrorNodeHTTP2RateLimited, DetectConnectionError(NewGRPCReplyLostError(status.Error(codes.Unavailable, closed+"ENHANCE_YOUR_CALM"))))
+	assert.False(t, DetectConnectionError(NewGRPCReplyLostError(status.Error(codes.Unavailable, closed+"NO_ERROR"))).IsRateLimited())
 }
 
 // TestDetectConnectionError_StringFallbackTable exercises every row in
