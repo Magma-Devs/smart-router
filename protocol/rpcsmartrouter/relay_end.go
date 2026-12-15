@@ -85,6 +85,7 @@ type relayEnd struct {
 	guid         string
 	connection   string
 	customer     string // the customer id, unless it is the listeners' default
+	upstreamID   string // the ID supplied by the returned live upstream
 	requestID    string // the caller's X-Request-Id, X-Task-Id and X-Tx-Id
 	taskID       string
 	txID         string
@@ -122,6 +123,7 @@ type relayEnd struct {
 }
 
 type relayEndAttempt struct {
+	upstreamID       string
 	upstream         string
 	outcome          string
 	errorCode        string
@@ -165,6 +167,9 @@ func (e *relayEnd) MarshalZerologObject(event *zerolog.Event) {
 	}
 	if e.customer != "" {
 		event.Str("customer", e.customer)
+	}
+	if e.upstreamID != "" {
+		event.Str("upstream_request_id", e.upstreamID)
 	}
 	if e.requestID != "" {
 		event.Str("request_id", e.requestID)
@@ -347,6 +352,9 @@ func (a *relayEndAttempt) MarshalZerologObject(event *zerolog.Event) {
 		Str("outcome", a.outcome).
 		Str("error_code", a.errorCode).
 		Str("message", a.message)
+	if a.upstreamID != "" {
+		event.Str("upstream_request_id", a.upstreamID)
+	}
 	if a.nodeCode != 0 {
 		event.Int("node_code", a.nodeCode)
 	}
@@ -501,6 +509,9 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 		if servedFromCache(in.result) {
 			end.servedBy = relayEndCachedUpstream
 		}
+	}
+	if in.result != nil && !servedFromCache(in.result) {
+		end.upstreamID = in.result.UpstreamRequestID
 	}
 	end.hasReply = served
 	if in.processor != nil {
@@ -707,6 +718,7 @@ func relayEndAttemptsPaired(dispatched []routersession.Dispatch, start time.Time
 // relayEndSuccessAttempt is the attempt a success records.
 func relayEndSuccessAttempt(success *common.RelayResult) relayEndAttempt {
 	return relayEndAttempt{
+		upstreamID:  success.UpstreamRequestID,
 		upstream:    relayEndUpstream(success),
 		outcome:     attemptOutcomeOK,
 		latency:     success.AttemptLatency,
@@ -898,6 +910,7 @@ func relayEndNodeErrorAttempt(nodeError relaycore.RelayError, logged func(string
 	attempt := relayEndAttempt{outcome: attemptOutcomeNodeError, routerError: nodeError.RouterError, nodeCode: nodeError.JSONRPCErrorCode, grpcStatus: nodeError.GRPCStatus}
 	if nodeError.Response != nil {
 		result := &nodeError.Response.RelayResult
+		attempt.upstreamID = result.UpstreamRequestID
 		attempt.upstream = relayEndUpstream(result)
 		attempt.latency = result.AttemptLatency
 		attempt.reply = result.Reply
@@ -919,8 +932,11 @@ func relayEndNodeErrorAttempt(nodeError relaycore.RelayError, logged func(string
 }
 
 func relayEndProtocolErrorAttempt(protocolError relaycore.RelayError, ranOutOfRoad bool, logged func(string) string) relayEndAttempt {
-	attempt := relayEndAttempt{upstream: protocolError.ProviderInfo.ProviderAddress, routerError: protocolError.RouterError, transport: true}
+	attempt := relayEndAttempt{upstream: protocolError.ProviderInfo.ProviderAddress, routerError: protocolError.RouterError, transport: true, upstreamID: common.UpstreamRequestIDFromError(protocolError.Err)}
 	if protocolError.Response != nil {
+		if id := protocolError.Response.RelayResult.UpstreamRequestID; id != "" {
+			attempt.upstreamID = id
+		}
 		attempt.latency = protocolError.Response.RelayResult.AttemptLatency
 	}
 	attempt.outcome = protocolErrorOutcome(protocolError, ranOutOfRoad)
