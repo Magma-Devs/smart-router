@@ -27,18 +27,21 @@ import (
 // MEMPOOL rule's refusal of a transaction whose inputs are all spent, which the Cardano spec's write
 // row reads in cardano-submit-api's error (MAG-6250).
 //
-// PRD revision 20 puts every node software's rows in the specs before `reads`, so their origins join
-// here (MAG-6397): go-ethereum, bor, bsc, op-geth and Erigon, the EVM node software whose own words for
-// the same refusal the geth-family rows read (MAG-5268); java-tron, Tron's node, behind both its
-// JSON-RPC and its HTTP API; avalanchego, whose P-Chain API the AVALANCHEP spec reads; lotus,
-// Filecoin's node, whose Ethereum API the FVM spec reads; stellar-rpc, whose sendTransaction status
-// the Stellar rows read; aptos-core, the Aptos node's REST API and its error codes; spring, the
-// Antelope node software (nodeos) behind EOS's REST interface; and mx-chain-proxy-go, the MultiversX
-// gateway, whose error body the MultiversX REST rows read.
+// PRD revision 20 puts every node software's rows in the specs before `reads`, so their origins
+// join here (MAG-6397): go-ethereum, bor, bsc, op-geth, Erigon and Nethermind, the EVM node
+// software whose own words for the same refusal the geth-family rows read (MAG-5268); go-quai,
+// Quai's node, which keeps geth's words for its pool's refusals, read by the QUAI spec's own rows,
+// as QUAI does not import ETH1; java-tron, Tron's node, behind both its JSON-RPC and its HTTP API;
+// avalanchego, whose P-Chain API the AVALANCHEP spec reads; lotus, Filecoin's node, whose Ethereum
+// API the FVM spec reads; stellar-rpc, whose sendTransaction status the Stellar rows read;
+// aptos-core, the Aptos node's REST API and its error codes; spring, the Antelope node software
+// (nodeos) behind EOS's REST interface; and mx-chain-proxy-go, the MultiversX gateway, whose error
+// body the MultiversX REST rows read.
 var SourceOrigins = []string{
 	"github.com/0xPolygon/bor",
 	"github.com/AntelopeIO/spring",
 	"github.com/IntersectMBO/cardano-ledger",
+	"github.com/NethermindEth/nethermind",
 	"github.com/XRPLF/rippled",
 	"github.com/anza-xyz/agave",
 	"github.com/aptos-labs/aptos-core",
@@ -48,6 +51,7 @@ var SourceOrigins = []string{
 	"github.com/bnb-chain/bsc",
 	"github.com/cometbft/cometbft",
 	"github.com/cosmos/cosmos-sdk",
+	"github.com/dominant-strategies/go-quai",
 	"github.com/erigontech/erigon",
 	"github.com/ethereum-optimism/op-geth",
 	"github.com/ethereum/go-ethereum",
