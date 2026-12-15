@@ -184,6 +184,10 @@ func TestRESTWrite_UnknownOutcomeIsTheRoutersReply(t *testing.T) {
 	}{
 		{"every copy 503 with the node's JSON", []restCopy{{status: 503, body: tryAgainLater}, {status: 503, body: tryAgainLater}}},
 		{"every copy 500 in plain text", []restCopy{{status: 500, body: "internal error", contentType: "text/plain"}, {status: 500, body: "internal error", contentType: "text/plain"}}},
+		// A JSON 500 whose body names a missing route or a disallowed method is read by its status too:
+		// no row reads those words, so no row claims the 500 as the node's answer.
+		{"every copy a JSON 500 that names a missing route", []restCopy{{status: 500, body: `{"message":"route not found"}`}, {status: 500, body: `{"message":"route not found"}`}}},
+		{"every copy a JSON 500 that names a disallowed method", []restCopy{{status: 500, body: `{"message":"method not allowed"}`}, {status: 500, body: `{"message":"method not allowed"}`}}},
 		{"every copy 502 with a page", []restCopy{{status: 502, body: page, contentType: "text/html"}, {status: 502, body: page, contentType: "text/html"}}},
 		{"every copy 429", []restCopy{{status: 429, body: `{"message":"slow down"}`}, {status: 429, body: `{"message":"slow down"}`}}},
 		{"every copy a bare 404", []restCopy{{status: 404, body: notFound}, {status: 404, body: notFound}}},

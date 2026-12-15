@@ -821,11 +821,16 @@ POST to Cosmos SDK's broadcast path), relayed and retried as a read, is no read 
 used. A status code is the fallback, never the specialisation.
 
 **A missing route or a disallowed method is read by its status.** No generic REST row reads "endpoint
-not found", "route not found", "path not found" or "method not allowed" in a body: a 404
-is `NODE_DATA_NOT_HELD`, retried and not blamed; a 405 `NODE_METHOD_NOT_ALLOWED`; a 500
-`NODE_INTERNAL_ERROR`, retried and blamed; a 400 `USER_INVALID_REQUEST`, not retried. Routers up to
-v1.8.0 read those phrases under any status as `NODE_ENDPOINT_NOT_FOUND` or `NODE_METHOD_NOT_ALLOWED`,
-retried and not blamed.
+not found", "route not found", "path not found" or "method not allowed" in a body, so the generic
+rows below decide such a reply by its status, as they decide any other: a 404 is
+`NODE_DATA_NOT_HELD`, retried and not blamed; a 405 `NODE_METHOD_NOT_ALLOWED` and a 501
+`NODE_UNIMPLEMENTED`, retried and not blamed; a 400, 413, 422 or another status the table files as
+the caller's is not retried; a 408 and every 5xx but 501 are retried and blamed. No row claims a JSON
+500 with these words as the node's answer, so a REST write whose every copy answered one gets the
+router's `OUTCOME_UNKNOWN`. Routers up to v1.8.0 read those phrases under any status as
+`NODE_ENDPOINT_NOT_FOUND` or `NODE_METHOD_NOT_ALLOWED`, retried and not blamed, and forwarded such a
+JSON 500 to a write's client as the node's answer. A 5xx whose body was not JSON, or whose status may
+have passed the request on (a gateway's 502 or 504), was still struck by its status.
 
 **What one node software writes is a chain row.** The Substrate sidecar, the Cosmos gRPC-gateway,
 nodeos and MultiversX each word their errors their own way, so their rows are keyed by chain family
