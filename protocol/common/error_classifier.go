@@ -61,10 +61,10 @@ var chainErrorMappings = map[ChainFamily][]errorMapping{
 		// which answers a parameter it cannot parse with -32602 "Invalid params: invalid type: string
 		// \"<the parameter>\", expected u64." (core/src/types/params.rs:28). Each row gives the verdict
 		// the generic row for its code gives (MAG-6412). Only a text that also carries "blockhash not
-		// found", or "unsupported method" under -32600, reads otherwise than it would without them:
-		// the rows after these read those words, and it gets the code's verdict here.
-		{CodeAndMessage(-32700, "missing in long-term storage"), RouterErrorUserParseError},
-		{CodeAndMessage(-32600, "missing in long-term storage"), RouterErrorUserInvalidRequest},
+		// found" reads otherwise than it would without them: the row after these reads those words,
+		// and it gets the code's verdict here.
+		{CodeAndMessage(-32700, "missing in long-term storage"), RouterErrorNodeParseError},
+		{CodeAndMessage(-32600, "missing in long-term storage"), RouterErrorNodeRefusedRequest},
 		{CodeAndMessage(-32602, "missing in long-term storage"), RouterErrorUserInvalidParams},
 		{MessageContains("missing in long-term storage"), RouterErrorChainSolanaMissingLongTerm}, // message-based fallback
 		{CodeEquals(-32010), RouterErrorChainSolanaExcludedFromIndex},                            // "Excluded from account secondary indexes"
