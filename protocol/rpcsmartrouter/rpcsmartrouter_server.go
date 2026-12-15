@@ -152,6 +152,14 @@ type RPCSmartRouterServer struct {
 	// provider in flight could complete a quorum at all, which cannot change the outcome.
 	// Written once in ServeRPCRequests before the listener starts; read-only after that.
 	crossValidationGroupSizes map[string]int
+	// configuredPrimaryGroups is how many primaries the operator configured for this endpoint, by group,
+	// whether or not they have passed their verification: the session manager holds only the ones that
+	// have. The capacity guard counts a configured primary it does not hold as able to take any
+	// request, so that a primary down since startup never makes a refusal read as the caller's
+	// (validateCrossValidationCapacity, MAG-6223). Set for every endpoint, with or without
+	// cross-validation policies. Written once in ServeRPCRequests before the listener starts; read-only
+	// after that.
+	configuredPrimaryGroups map[string]int
 
 	// probeStats holds the most-recent runProbeLoop cycle telemetry for /debug/probe-loop
 	// (MAG-2202 endpoint 4). Written off the data plane by runProbeCycle; read by the debug handler.
@@ -232,6 +240,9 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 		primaryCount += len(group)
 	}
 	cvResolver.SetParticipantCounts(primaryCount, primaryCount+sessionManager.BackupProviderCount())
+	// The capacity guard counts a configured primary that has not passed its verification yet as able to
+	// take any request, when it tells the caller's refusal from the fleet's (MAG-6223).
+	rpcss.configuredPrimaryGroups = groupSizesOf(configuredProviderGroups)
 	// A provider whose node urls' methods lists keep a method off is left out of "primary"/"all" for
 	// that method, as the request-time guard leaves it out of the method's candidates (MAG-5857).
 	cvResolver.SetMethodGaps(sessionManager.ProvidersLackingURLForMethod)
@@ -1127,21 +1138,117 @@ func crossValidationFinality(requestedBlock, latestBlock, finalizationDistance i
 // the failure-reason header; it is "" when there is no error. Each refusal's description is also the
 // whole sentence a gRPC caller is answered with (common.WithRouterSentence), without the counts logged
 // after it; its text and errors.Is on PairingListEmptyError are unchanged.
+//
+// A refusal only the caller's own cross-validation headers cause is also a
+// chainlib.ErrCrossValidationHeadersAskTooMuch (MAG-6223), which every listener refuses as the caller's
+// to fix: 400 REQUEST_REFUSED, INVALID_ARGUMENT on gRPC. It is a refusal of a request those headers
+// shaped (common.CrossValidationParams.FromCallerHeaders) when both hold:
+//
+//   - the providers the router holds for the request could not staff it even with every one of them in
+//     rotation (crossValidationCandidates.held): a provider that is blocked, or out of rotation for
+//     another reason, is the fleet's state, and a configured primary that has not passed its
+//     verification yet counts as able to take the request (configuredPrimaryGroups);
+//   - the providers in rotation could serve it now without the caller's headers
+//     (crossValidationCandidates.servableWithoutCallerHeaders): some provider, primary or backup, can
+//     take it, and what the operator's policy gives the request alone (WithoutCallerHeaders) passes the
+//     guard, or no policy cross-validates the request at all.
+//
+// Any other refusal is the fleet's, whatever the headers asked, and keeps 503 NO_PROVIDERS: a fleet
+// short of providers right now, a policy the providers cannot staff, and a request no provider can take.
+// Every count is read from the session manager under one lock (CrossValidationCountsForRequest), so a
+// provider that leaves rotation between two reads cannot make the fleet's refusal read as the caller's.
+// Either way the reason, the text and the sentence are the same.
 func (rpcss *RPCSmartRouterServer) validateCrossValidationCapacity(ctx context.Context, selection relaycore.Selection, params *common.CrossValidationParams, addon string, extensions []string, method string) (string, error) {
 	if selection != relaycore.CrossValidation || params == nil {
 		return "", nil
 	}
-	candidateProviders, candidateGroups := rpcss.sessionManager.ProviderAndGroupCountsForRequest(addon, extensions, method, ctx)
+	counts := rpcss.sessionManager.CrossValidationCountsForRequest(addon, extensions, method, ctx)
+	inRotation := crossValidationCandidates{ctx: ctx, addon: addon, extensions: extensions, method: method, byGroup: counts.PrimariesByGroup, backups: counts.Backups}
+	refusal := inRotation.refusal(params)
+	if refusal == nil {
+		return "", nil
+	}
+	err := common.WithRouterSentence(refusal.sentence, utils.FormatError(refusal.sentence, routersession.PairingListEmptyError, refusal.attrs...))
+	if params.FromCallerHeaders && inRotation.held(counts, rpcss.configuredPrimaryGroups).refusal(params) != nil && inRotation.servableWithoutCallerHeaders(params.WithoutCallerHeaders) {
+		err = chainlib.CrossValidationHeadersAskTooMuch(err)
+	}
+	return refusal.reason, err
+}
+
+// capacityRefusal is why the capacity guard refuses a cross-validated request
+// (crossValidationCandidates.refusal): the structured reason, the router's sentence for the caller, and
+// the counts its log line carries after it.
+type capacityRefusal struct {
+	reason   string
+	sentence string
+	attrs    []utils.Attribute
+}
+
+// crossValidationCandidates is one count of what the capacity guard counts for a request: the primaries
+// that can take the request's route by group, and the backups that can take it
+// (routersession.CrossValidationCounts), beside the request's identity the guard's log line names.
+type crossValidationCandidates struct {
+	ctx        context.Context
+	addon      string
+	extensions []string
+	method     string
+
+	byGroup map[string]int
+	backups int
+}
+
+// providersAndGroups is the primaries that can take the request's route and their distinct groups.
+func (c crossValidationCandidates) providersAndGroups() (providers, groups int) {
+	for _, n := range c.byGroup {
+		providers += n
+	}
+	return providers, len(c.byGroup)
+}
+
+// held is c counted over every provider the router holds for the request, in rotation or not
+// (routersession.CrossValidationCounts' Held counts), with each configured primary that has not passed
+// its verification yet counted as able to take the request: configured is the primaries the operator
+// configured by group (configuredPrimaryGroups), and a group holding fewer of them than configured
+// gains the difference. A shape these can staff fails now only for the fleet's state (MAG-6223).
+func (c crossValidationCandidates) held(counts routersession.CrossValidationCounts, configured map[string]int) crossValidationCandidates {
+	byGroup := make(map[string]int, len(counts.HeldPrimariesByGroup)+len(configured))
+	for group, n := range counts.HeldPrimariesByGroup {
+		byGroup[group] = n
+	}
+	for group, n := range configured {
+		if missing := n - counts.PairedPrimariesByGroup[group]; missing > 0 {
+			byGroup[group] += missing
+		}
+	}
+	c.byGroup, c.backups = byGroup, counts.HeldBackups
+	return c
+}
+
+// servableWithoutCallerHeaders reports whether the candidates could serve the request without the
+// caller's cross-validation headers (validateCrossValidationCapacity): some provider, primary or backup,
+// can take it, and the shape the operator's policy gives it alone (without) passes the guard, or no
+// policy cross-validates it (without nil), when a backup serves it if no primary can. A request no
+// provider can take would fail without the headers too, so its refusal is the fleet's (MAG-6223).
+func (c crossValidationCandidates) servableWithoutCallerHeaders(without *common.CrossValidationParams) bool {
+	if providers, _ := c.providersAndGroups(); providers+c.backups == 0 {
+		return false
+	}
+	return without == nil || c.refusal(without) == nil
+}
+
+// refusal is why the candidates cannot staff params, or nil when they can (validateCrossValidationCapacity).
+func (c crossValidationCandidates) refusal(params *common.CrossValidationParams) *capacityRefusal {
+	ctx, addon, extensions, method := c.ctx, c.addon, c.extensions, c.method
 	// narrowed is the per-group candidate count of the groups the caller named with
 	// router-cross-validation-groups (MAG-6214), nil when it named none. The request can ask the
 	// providers of those groups alone, so they are all the guard counts: a group with no candidate,
 	// or a name no provider carries, adds nothing, and the request is refused below when what is
 	// left cannot fill max-participants.
 	var narrowed map[string]int
+	var candidateProviders, candidateGroups int
 	if len(params.Groups) > 0 {
-		all := rpcss.sessionManager.GroupCountsForRequest(addon, extensions, method, ctx)
+		all := c.byGroup
 		narrowed = make(map[string]int, len(params.Groups))
-		candidateProviders, candidateGroups = 0, 0
 		for _, group := range params.Groups {
 			if count := all[group]; count > 0 {
 				narrowed[group] = count
@@ -1149,14 +1256,16 @@ func (rpcss *RPCSmartRouterServer) validateCrossValidationCapacity(ctx context.C
 				candidateGroups++
 			}
 		}
+	} else {
+		candidateProviders, candidateGroups = c.providersAndGroups()
 	}
 	// A refusal of a request that named its groups says which, so its count of candidates reads as
 	// the named groups' and not the router's. A request that named none logs as before.
-	logAttrs := func(attrs ...utils.Attribute) []utils.Attribute {
+	refused := func(reason, sentence string, attrs ...utils.Attribute) *capacityRefusal {
 		if narrowed != nil {
 			attrs = append(attrs, utils.LogAttr("groups", params.Groups))
 		}
-		return attrs
+		return &capacityRefusal{reason: reason, sentence: sentence, attrs: attrs}
 	}
 	// A request that names its groups is not topped up from the backup tier here: max-participants: all
 	// resolves to every upstream, which the named groups cannot fill, so it is refused below either way.
@@ -1164,69 +1273,62 @@ func (rpcss *RPCSmartRouterServer) validateCrossValidationCapacity(ctx context.C
 		// max-participants: all (MAG-2783) fans out to the backup tier too, so a backup that can serve the
 		// request is a candidate as well. The group check below still counts the primaries' groups alone,
 		// as the selection does, although the quorum counts a backup's answer under its group-label.
-		candidateProviders += rpcss.sessionManager.BackupCountForRequest(addon, extensions, method, ctx)
+		candidateProviders += c.backups
 	}
 	if params.MaxParticipants > candidateProviders {
-		const sentence = "requested cross-validation maxParticipants exceeds available candidate endpoints"
-		return common.CrossValidationReasonInsufficientCapacity, common.WithRouterSentence(sentence, utils.FormatError(sentence,
-			routersession.PairingListEmptyError, logAttrs(
-				utils.LogAttr("maxParticipants", params.MaxParticipants),
-				utils.LogAttr("candidateEndpoints", candidateProviders),
-				utils.LogAttr("method", method),
-				utils.LogAttr("addon", addon),
-				utils.LogAttr("extensions", extensions),
-				utils.LogAttr("GUID", ctx))...))
+		return refused(common.CrossValidationReasonInsufficientCapacity, "requested cross-validation maxParticipants exceeds available candidate endpoints",
+			utils.LogAttr("maxParticipants", params.MaxParticipants),
+			utils.LogAttr("candidateEndpoints", candidateProviders),
+			utils.LogAttr("method", method),
+			utils.LogAttr("addon", addon),
+			utils.LogAttr("extensions", extensions),
+			utils.LogAttr("GUID", ctx))
 	}
 	if params.MinGroups > candidateGroups {
-		const sentence = "cross-validation minGroups exceeds available distinct candidate provider groups"
-		return common.CrossValidationReasonInsufficientGroups, common.WithRouterSentence(sentence, utils.FormatError(sentence,
-			routersession.PairingListEmptyError, logAttrs(
-				utils.LogAttr("minGroups", params.MinGroups),
-				utils.LogAttr("candidateProviderGroups", candidateGroups),
-				utils.LogAttr("method", method),
-				utils.LogAttr("addon", addon),
-				utils.LogAttr("extensions", extensions),
-				utils.LogAttr("GUID", ctx))...))
+		return refused(common.CrossValidationReasonInsufficientGroups, "cross-validation minGroups exceeds available distinct candidate provider groups",
+			utils.LogAttr("minGroups", params.MinGroups),
+			utils.LogAttr("candidateProviderGroups", candidateGroups),
+			utils.LogAttr("method", method),
+			utils.LogAttr("addon", addon),
+			utils.LogAttr("extensions", extensions),
+			utils.LogAttr("GUID", ctx))
 	}
 	// Per-group quorum (2.3) is stricter than MinGroups diversity: each of MinGroups groups must
 	// independently reach AgreementThreshold matching responses. Two extra request-time guards:
 	//   1. The shape must be self-consistent — MaxParticipants >= MinGroups * AgreementThreshold — so a
 	//      caller-loosened max (or any effective params) can physically fit a quorum per group. This catches
-	//      caller-induced impossibility that config-time Validate cannot (the caller raises the threshold).
+	//      a caller-raised threshold, which config-time Validate cannot see, and a policy whose
+	//      max-participants is primary or all and resolves too low here, which Validate skips.
 	//   2. At least MinGroups candidate groups must EACH have >= AgreementThreshold providers; distinct-group
 	//      count alone (checked above) is insufficient when a group has too few providers to ever corroborate.
 	if params.PerGroupQuorum {
 		if needed := params.MinGroups * params.AgreementThreshold; params.MaxParticipants < needed {
-			const sentence = "per-group cross-validation requires maxParticipants >= minGroups * agreementThreshold"
-			return common.CrossValidationReasonInsufficientCapacity, common.WithRouterSentence(sentence, utils.FormatError(sentence,
-				routersession.PairingListEmptyError, logAttrs(
-					utils.LogAttr("maxParticipants", params.MaxParticipants),
-					utils.LogAttr("minGroups", params.MinGroups),
-					utils.LogAttr("agreementThreshold", params.AgreementThreshold),
-					utils.LogAttr("needed", needed),
-					utils.LogAttr("method", method),
-					utils.LogAttr("GUID", ctx))...))
+			return refused(common.CrossValidationReasonInsufficientCapacity, "per-group cross-validation requires maxParticipants >= minGroups * agreementThreshold",
+				utils.LogAttr("maxParticipants", params.MaxParticipants),
+				utils.LogAttr("minGroups", params.MinGroups),
+				utils.LogAttr("agreementThreshold", params.AgreementThreshold),
+				utils.LogAttr("needed", needed),
+				utils.LogAttr("method", method),
+				utils.LogAttr("GUID", ctx))
 		}
 		groupCounts := narrowed
 		if groupCounts == nil {
-			groupCounts = rpcss.sessionManager.GroupCountsForRequest(addon, extensions, method, ctx)
+			groupCounts = c.byGroup
 		}
 		adequateGroups := relaycore.QualifyingGroupCount(groupCounts, params.AgreementThreshold)
 		if adequateGroups < params.MinGroups {
-			const sentence = "per-group cross-validation: too few candidate groups have enough providers to each reach the agreement threshold"
-			return common.CrossValidationReasonInsufficientGroups, common.WithRouterSentence(sentence, utils.FormatError(sentence,
-				routersession.PairingListEmptyError, logAttrs(
-					utils.LogAttr("minGroups", params.MinGroups),
-					utils.LogAttr("agreementThreshold", params.AgreementThreshold),
-					utils.LogAttr("groupsWithEnoughProviders", adequateGroups),
-					utils.LogAttr("candidateGroupCounts", groupCounts),
-					utils.LogAttr("method", method),
-					utils.LogAttr("addon", addon),
-					utils.LogAttr("extensions", extensions),
-					utils.LogAttr("GUID", ctx))...))
+			return refused(common.CrossValidationReasonInsufficientGroups, "per-group cross-validation: too few candidate groups have enough providers to each reach the agreement threshold",
+				utils.LogAttr("minGroups", params.MinGroups),
+				utils.LogAttr("agreementThreshold", params.AgreementThreshold),
+				utils.LogAttr("groupsWithEnoughProviders", adequateGroups),
+				utils.LogAttr("candidateGroupCounts", groupCounts),
+				utils.LogAttr("method", method),
+				utils.LogAttr("addon", addon),
+				utils.LogAttr("extensions", extensions),
+				utils.LogAttr("GUID", ctx))
 		}
 	}
-	return "", nil
+	return nil
 }
 
 // crossValidationGroupShortfall evaluates whether a set of per-group counts can still satisfy the group
@@ -1278,8 +1380,13 @@ func crossValidationFailFastResult(reason string) *common.RelayResult {
 // fail-fast and normal return paths are mutually exclusive, so this never double-counts a quorum-time
 // failure. No agreeing/disagreeing providers are reported because no relay completed. Emitted synchronously
 // (a cheap counter increment on an already-failing path) so the count is deterministic for callers/tests.
-func (rpcss *RPCSmartRouterServer) crossValidationFailFast(reason string, protocolMessage chainlib.ProtocolMessage) *common.RelayResult {
-	if rpcss.rpcSmartRouterLogs != nil && rpcss.listenEndpoint != nil {
+//
+// callersOwn is a refusal only the caller's own cross-validation headers made
+// (chainlib.ErrCrossValidationHeadersAskTooMuch, MAG-6223). It counts nowhere here: a caller's error is
+// never a failure in any metric, dashboard or alert (Part I R-0.3), and an alert on insufficient-capacity
+// would otherwise fire on a caller whose headers ask too much. relay_end counts it, under its error_code.
+func (rpcss *RPCSmartRouterServer) crossValidationFailFast(reason string, callersOwn bool, protocolMessage chainlib.ProtocolMessage) *common.RelayResult {
+	if !callersOwn && rpcss.rpcSmartRouterLogs != nil && rpcss.listenEndpoint != nil {
 		chainID, apiInterface, method := rpcss.listenEndpoint.ChainID, rpcss.listenEndpoint.ApiInterface, protocolMessage.GetApi().GetName()
 		rpcss.rpcSmartRouterLogs.SetCrossValidationMetric(chainID, apiInterface, method, false, nil, nil)
 		// Bounded by-reason breakdown for the structural fail-fast (insufficient-capacity / insufficient-groups).
@@ -2593,7 +2700,7 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 		// capacity/diversity failure from a generic upstream error (the "reuse header channel" contract).
 		if relayProcessor != nil {
 			if reason := relayProcessor.GetCrossValidationFailFastReason(); reason != "" {
-				failFast := rpcss.crossValidationFailFast(reason, protocolMessage)
+				failFast := rpcss.crossValidationFailFast(reason, errors.Is(err, chainlib.ErrCrossValidationHeadersAskTooMuch), protocolMessage)
 				rpcss.recordCrossValidationFailFast(ctx, relayProcessor, protocolMessage, analytics, reason, failFast)
 				return failFast, err
 			}
@@ -2602,8 +2709,8 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 		// A write pinned to a router-select-provider name the router does not have is refused before
 		// any provider is asked, so its reply says the write was never sent, as the listener's other
 		// refusals of a GraphQL write do (MAG-3800; Part I R-Q, Part II Q8). The listener writes the
-		// refusal, an HTTP 400 (GraphQL's REQUEST_REFUSED; on JSON-RPC and Tendermint RPC, -32000
-		// "Selected provider is not configured"), the one router reply to a write that is not HTTP 200
+		// refusal, an HTTP 400 with REQUEST_REFUSED ("Selected provider is not configured.", on JSON-RPC
+		// and Tendermint RPC with write_outcome not_sent in error.data), the one router reply to a write that is not HTTP 200
 		// (MAG-5232), and passes this reply's headers on; only this function knows the request is a
 		// write.
 		//

@@ -11,11 +11,6 @@ import (
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 )
 
-const (
-	RouterErrorCode     = 555
-	InternalErrorString = "Internal Error"
-)
-
 type CustomParsingMessage interface {
 	NewParsableRPCInput(input json.RawMessage) (parser.RPCInput, error)
 }

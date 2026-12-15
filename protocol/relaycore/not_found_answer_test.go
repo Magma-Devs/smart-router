@@ -136,7 +136,7 @@ func TestResultsSummary_SuiNullIsANotFoundAnswer(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := context.Background()
 			usedProviders := routersession.NewUsedProviders(nil)
-			rp := NewRelayProcessor(ctx, nil, RelayProcessorMetrics, chainGetter("SUI"),
+			rp := NewRelayProcessor(ctx, nil, RelayProcessorMetrics, &RelayProcessorMetricsMock{ChainID: "SUI", APIInterface: spectypes.APIInterfaceGraphQL},
 				newMockRelayStateMachineWithSelection(protocolMessage, usedProviders, Stateless))
 			require.NoError(t, usedProviders.TryLockSelection(ctx))
 			sessions := routersession.ConsumerSessionsMap{}

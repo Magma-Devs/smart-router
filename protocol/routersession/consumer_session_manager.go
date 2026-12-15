@@ -591,6 +591,57 @@ func (csm *ConsumerSessionManager) GroupCountsForRequest(addon string, extension
 	return csm.countByGroup(csm.candidateAddressesForRequestLocked(addon, extensions, method, ctx))
 }
 
+// CrossValidationCounts is everything the cross-validation capacity guard counts for one request
+// (CrossValidationCountsForRequest, MAG-6223).
+type CrossValidationCounts struct {
+	// PrimariesByGroup is the primaries in rotation that can take the request's route, by group, as
+	// GroupCountsForRequest counts them: their sum and the map's length are
+	// ProviderAndGroupCountsForRequest's two counts.
+	PrimariesByGroup map[string]int
+	// Backups is the backups the backup selector could pick for the request now, as
+	// BackupCountForRequest counts them.
+	Backups int
+	// HeldPrimariesByGroup and HeldBackups count the same way every provider this manager holds that
+	// can take the route, in rotation or not: a blocked primary and a blocked backup count. They are
+	// what the route has once every provider the manager holds is back in rotation.
+	HeldPrimariesByGroup map[string]int
+	HeldBackups          int
+	// PairedPrimariesByGroup is every primary this manager holds, by group, whatever its route: the
+	// count a configured layout is compared with. A configured primary missing from it has not passed
+	// its verification yet.
+	PairedPrimariesByGroup map[string]int
+}
+
+// CrossValidationCountsForRequest is everything the cross-validation capacity guard counts for a request
+// of method on addon and extensions (CrossValidationCounts), read under one lock so every count is of
+// the same moment (MAG-6223).
+func (csm *ConsumerSessionManager) CrossValidationCountsForRequest(addon string, extensions []string, method string, ctx context.Context) CrossValidationCounts {
+	csm.lock.RLock()
+	defer csm.lock.RUnlock()
+	route := newRelayRoute(nil, method)
+	paired := make([]string, 0, len(csm.pairing))
+	held := make([]string, 0, len(csm.pairing))
+	for address, provider := range csm.pairing {
+		paired = append(paired, address)
+		if provider.IsSupportingAddon(addon) && provider.IsSupportingExtensions(extensions, ctx) {
+			held = append(held, address)
+		}
+	}
+	heldBackups := 0
+	for _, provider := range csm.backupProviders {
+		if backupServesRoute(provider, addon, extensions, route, ctx) {
+			heldBackups++
+		}
+	}
+	return CrossValidationCounts{
+		PrimariesByGroup:       csm.countByGroup(csm.candidateAddressesForRequestLocked(addon, extensions, method, ctx)),
+		Backups:                len(csm.eligibleBackupAddresses(addon, extensions, route, nil, ctx)),
+		HeldPrimariesByGroup:   csm.countByGroup(csm.withoutProvidersLackingMethodLocked(held, addon, extensions, route)),
+		HeldBackups:            heldBackups,
+		PairedPrimariesByGroup: csm.countByGroup(paired),
+	}
+}
+
 // candidateAddressesForRequestLocked is the primaries the capacity guard counts for a request: those
 // supporting its addon + extensions, without the ones with no url for its method in their config, as
 // selectProviderAddresses offers them. csm.lock must be held.
@@ -3671,15 +3722,19 @@ func (csm *ConsumerSessionManager) eligibleBackupAddresses(addon string, extensi
 		if _, blocked := csm.blockedBackupProviders[providerAddress]; blocked {
 			continue
 		}
-		if !consumerSessionsWithProvider.IsSupportingAddon(addon) || !consumerSessionsWithProvider.IsSupportingExtensions(extensions, ctx) {
-			continue
-		}
-		if consumerSessionsWithProvider.lacksURLForMethod(addon, extensions, relayRoute) {
+		if !backupServesRoute(consumerSessionsWithProvider, addon, extensions, relayRoute, ctx) {
 			continue
 		}
 		addresses = append(addresses, providerAddress)
 	}
 	return addresses
+}
+
+// backupServesRoute reports whether a backup provider can take a request of relayRoute on addon and
+// extensions, blocked or not: it supports them (simplified validation for emergency scenarios), and it
+// has a url for relayRoute's method in its config (lacksURLForMethod), as a primary must have.
+func backupServesRoute(provider *ConsumerSessionsWithProvider, addon string, extensions []string, relayRoute *RelayRoute, ctx context.Context) bool {
+	return provider.IsSupportingAddon(addon) && provider.IsSupportingExtensions(extensions, ctx) && !provider.lacksURLForMethod(addon, extensions, relayRoute)
 }
 
 // getValidConsumerSessionsWithProviderFromBackupProviderList retrieves up to wantedCount valid
