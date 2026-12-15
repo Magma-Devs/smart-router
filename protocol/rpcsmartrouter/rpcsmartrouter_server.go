@@ -1589,8 +1589,12 @@ func (rpcss *RPCSmartRouterServer) SendRelay(
 	if err != nil {
 		tracing.RecordError(span, err)
 		// SendParsedRelay writes the event for every request that parses; this one never reaches it.
-		// A request the parser refused is counted router:REQUEST_REFUSED (MAG-5250).
+		// A request the parser refused is counted router:REQUEST_REFUSED (MAG-5250), under the method
+		// the spec switches off when that is why it was refused, and as unparsed otherwise.
 		rpcss.writeRelayEnd(ctx, relayEndInput{err: err, cause: err, start: start, dappID: dappID, parseRefused: true}).stamp(analytics)
+		if analytics != nil {
+			analytics.RefusedMethod = disabledMethodOf(err)
+		}
 		return nil, err
 	}
 

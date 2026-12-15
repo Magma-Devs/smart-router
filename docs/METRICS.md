@@ -566,9 +566,12 @@ one of the 32, on this family and on `smartrouter_customer_requests_total`
 alike (rulebook Part I, lines 904, 930 and 184): a 60 KiB gRPC method name,
 which the gRPC server takes, is labelled by its first 64 bytes, and so is one
 a Tendermint RPC body names. A request refused before the
-router parsed it is `method="unparsed"`, except a gRPC call the listener's
-gate refuses for a method the spec lists (a method the spec switches off),
-which keeps that method: only the spec's names are a bounded set.
+router parsed it is `method="unparsed"`, except a request for a method the
+spec lists but switches off, which keeps that method on every interface: a
+gRPC call the listener's gate refuses, and a JSON-RPC, Tendermint RPC, REST or
+GraphQL request (a WebSocket frame included) the parser refuses. On REST it is
+the spec's path, not the one the caller wrote, and a batch refused for such an
+element keeps that element's method. Only the spec's names are a bounded set.
 Cross-validated, subscribe and unsubscribe requests are not counted here, nor
 a gRPC subscription the gate refuses because the listener serves none. A
 subscribe or unsubscribe is one whose spec entry carries a `SUBSCRIBE`,

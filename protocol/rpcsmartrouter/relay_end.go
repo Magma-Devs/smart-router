@@ -411,8 +411,9 @@ func (rpcss *RPCSmartRouterServer) writeRelayEnd(ctx context.Context, in relayEn
 // to the same request), and a gRPC call the router does not serve (UNIMPLEMENTED, REQUEST_REFUSED).
 // It is counted as a request refused while it was parsed is, router:REQUEST_REFUSED, and on no
 // customer family. Its method label is the unparsed one, except a gRPC call the gate refused for a
-// method the chain spec lists, which keeps its method (chainlib.RejectedCallError). A gRPC
-// subscription the gate refused is not counted, as no subscribe is.
+// method the chain spec lists, which keeps its method (chainlib.RejectedCallError), and a WebSocket
+// frame for a method the spec switches off, which keeps that method (chainlib.DisabledMethodError).
+// A gRPC subscription the gate refused is not counted, as no subscribe is.
 func (rpcss *RPCSmartRouterServer) ReportRejectedRelay(ctx context.Context, start time.Time, dappID string, err error) {
 	outcome := rpcss.writeRelayEnd(ctx, relayEndInput{err: err, cause: err, start: start, dappID: dappID, parseRefused: true})
 	if rpcss.listenEndpoint == nil {
@@ -427,8 +428,22 @@ func (rpcss *RPCSmartRouterServer) ReportRejectedRelay(ctx context.Context, star
 	outcome.stamp(analytics)
 	if refusedByGate {
 		analytics.RefusedMethod = refusedCall.Method
+	} else {
+		analytics.RefusedMethod = disabledMethodOf(err)
 	}
 	rpcss.smartRouterEndpointMetrics.SetRelayMetrics(analytics, err)
+}
+
+// disabledMethodOf is the method err, a parser's refusal, names when the request asked for a method
+// the chain spec lists but switches off (chainlib.DisabledMethodError), and "" for any other
+// refusal. A refused request keeps that method as its label on smartrouter_requests_outcome_total:
+// the spec's names are a bounded set.
+func disabledMethodOf(err error) string {
+	var disabled *chainlib.DisabledMethodError
+	if errors.As(err, &disabled) {
+		return disabled.Method
+	}
+	return ""
 }
 
 // newRelayEnd fills what every exit's event shares: the request's identity, its caller's ids, its
