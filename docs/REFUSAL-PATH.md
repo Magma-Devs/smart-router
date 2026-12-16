@@ -65,8 +65,9 @@ end is checked once per probe cycle.
 **The boot check and re-verification.** A check's request the node refused (the same statuses) is a
 refusal under `source` `boot` or `reverify`. The url it was asked on:
 
-- **Left out of rotation by the check.** A url is never admitted unverified, so the check's refusal
-  keeps it out of the pairing, as before. It has no connection to probe: its verification retry,
+- **Left out of rotation by the check.** A refusal decides the check (only a check that decided
+  nothing, a 5xx or a timeout, admits a url held), so the check's refusal keeps the url out of the
+  pairing, as before. It has no connection to probe: its verification retry,
   30 s later and doubling, stands in for the probe. A refused retry escalates the episode, as a
   refused probe does (rulebook Part I R-I acceptance: "a new URL of a healthy provider has a wrong
   key, answers its boot check 401 and its probe is refused, Then only that URL is ejected ... and the
