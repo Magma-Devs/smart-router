@@ -157,7 +157,13 @@ var chainErrorMappings = map[ChainFamily][]errorMapping{
 		{MessageContains("account sequence mismatch"), RouterErrorChainInvalidSequence}, // Cosmos SDK x/auth
 		{MessageContains("insufficient fees"), RouterErrorChainInsufficientFee},         // Cosmos SDK x/auth plural
 		{MessageContains("insufficient fee"), RouterErrorChainInsufficientFee},          // Singular variant
-		// "account not found" is Cosmos SDK x/auth for a missing signer account.
+		// "account not found" anywhere in a message: a module's own error can carry it.
+		// Celestia's Fibre module (celestia-app v11) refuses a message whose signer has no
+		// escrow account with "escrow account not found for signer", which a simulate returns
+		// under Unknown, the gateway's 500 (reply_fixtures.json). x/auth's own words never
+		// match: a query for a missing account is "account <address> not found" under
+		// NotFound (NODE_DATA_NOT_HELD), and a signer with no account is refused with code 9,
+		// which cosmosTxRefusalRows read first (MAG-6429).
 		// Generic Tier-1 doesn't carry this matcher because EVM uses different
 		// phrasing and would false-match contract calls against unfunded addresses.
 		{MessageContains("account not found"), RouterErrorChainAccountNotFound},
