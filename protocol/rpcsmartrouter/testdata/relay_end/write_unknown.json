@@ -18,7 +18,7 @@
       "batch": 0,
       "error_code": "",
       "message": "",
-      "outcome": "timeout",
+      "outcome": "cancelled",
       "returned_to_client": false,
       "sent_ms": "<ms>",
       "upstream": "node-b"

@@ -112,6 +112,8 @@ func TestRelayEnd_TransactionFields(t *testing.T) {
 			body: rywSendRawTx(signed.raw),
 		},
 		{
+			// The delivery is cut 5 s after the request's 1.5 s, before its attempt window ends, so its
+			// attempt reads cancelled (MAG-6470).
 			name: "evm_tx_hash_write_unknown", chainID: "ETH1", apiInterface: spectypes.APIInterfaceJsonRPC, parser: ethJsonRPCParser,
 			node: relayEndSilent, body: rywSendRawTx(signed.raw), timeout: 1500 * time.Millisecond,
 			check: func(t *testing.T, _ *common.RelayResult, err error) { require.ErrorIs(t, err, errUnknownWriteOutcome) },
