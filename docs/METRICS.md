@@ -249,7 +249,7 @@ They split into **endpoint-scoped** (`rpc_endpoint_*`) and **router-scoped**
 | --- | --- | --- | --- |
 | `rpc_endpoint_total_relays_serviced` | Counter | `spec`, `apiInterface`, `endpoint_id`, `function`, `method` | Relays this endpoint answered. An answer that carries a node error counts here too, and on `smartrouter_node_errors_total` unless it is the caller's mistake (C2, such as `execution reverted`), which that family no longer counts (Part I R-0.3, MAG-5250). A C2 inside an upstream error status (a JSON-RPC 5xx whose body is the caller's mistake) also counts here, not on `rpc_endpoint_total_errored`; other upstream error statuses (a not-found answer aside), transport failures and timeouts go to `rpc_endpoint_total_errored`. So a query that subtracts `smartrouter_node_errors_total` from this counter, to find an endpoint that serves but fails, now keeps its C2 answers as served. Whether the endpoint answers clients' reads with results is `smartrouter_node_results_total`. |
 | `rpc_endpoint_total_errored` | Counter | `spec`, `apiInterface`, `endpoint_id`, `function`, `method` | Errored relays for this endpoint. Excludes relays the router itself cancelled — see `rpc_endpoint_total_cancelled`. Excludes a caller's mistake (C2) inside an upstream error status (a JSON-RPC 5xx whose body is the caller's mistake) too: that is the endpoint's answer, on `rpc_endpoint_total_relays_serviced` (Part I R-0.3, MAG-5250). |
-| `rpc_endpoint_total_cancelled` | Counter | `spec`, `apiInterface`, `endpoint_id`, `function`, `method` | Relays the router aborted before completion: the losing side of a hedged read, a broadcast delivery still running 5 s after the caller was answered, client disconnects, an attempt the request's budget cut before the attempt's window ran out, and gRPC attempts given up before anything was sent (see below). **Not an endpoint fault** — excluded from `rpc_endpoint_total_errored` and from QoS/availability scoring. An attempt still silent when the budget ran out with its whole window inside the budget counts on `rpc_endpoint_total_errored` instead: its window runs from when the router asked for the attempt, and the first attempt's from the start of the budget. A read's attempt that goes out only once the budget has ended stays here, however early the router asked for it. A broadcast delivery, which the budget's end cuts 5 s later, counts there when its whole window lay inside the budget and those 5 s (MAG-6428). |
+| `rpc_endpoint_total_cancelled` | Counter | `spec`, `apiInterface`, `endpoint_id`, `function`, `method` | Relays the router aborted before completion: the losing side of a hedged read, a broadcast delivery still running 5 s after the caller was answered, client disconnects, and gRPC attempts given up before anything was sent (see below). **Not an endpoint fault** — excluded from `rpc_endpoint_total_errored` and from QoS/availability scoring. |
 | `rpc_endpoint_requests_in_flight` | Gauge | `spec`, `apiInterface`, `endpoint_id`, `function`, `method` | Relays currently in flight to this endpoint. |
 | `rpc_endpoint_end_to_end_latency_milliseconds` | Histogram | `spec`, `apiInterface`, `endpoint_id`, `function`, `method` | End-to-end latency per function for this endpoint. |
 | `rpc_endpoint_overall_health_breakdown` | Gauge | `spec`, `apiInterface` | Aggregate health per chain/interface. |
@@ -793,17 +793,11 @@ Prometheus counter, so it answers on a router run without `--metrics-listen-addr
   request's budget, or an attempt still silent when its window ran out. The last one counts even
   when a retry then answers and the attempt is cancelled, because the silence came first: a
   provider in simulator mode `hang` behind a `router-relay-timeout: 300ms` window gets its row
-  although another provider answers the retry. A hang past the request's budget is read per
-  attempt: the budget running out counts an attempt only when the attempt's whole window lay
-  within the budget. The window runs from when the router asked for the attempt, and the first
-  attempt's from the start of the budget, so a first attempt silent through the whole budget counts
-  even when its window is the whole budget (MAG-6428). A read's attempt that goes out only once the
-  budget has ended does not count, however early the router asked for it. These are not counted: an
-  HTTP status (an answer), a request the router could not build, an attempt the router cancelled
-  inside its window (a race it lost, or the request's budget ending before the attempt's window
-  did), anything on gRPC, a write, and the router's own health check. A client that hangs up does
-  not end an attempt on the HTTP or WebSocket listeners: the attempt runs on, and the same rules
-  decide its row.
+  although another provider answers the retry. These are not counted: an HTTP status (an answer),
+  a request the router could not build, an attempt the router cancelled inside its window (a race
+  it lost), anything on gRPC, a write, and the router's own health check. A client that hangs up
+  does not end an attempt on the HTTP or WebSocket listeners: the attempt runs on, and the same
+  rules decide its row.
 * `Method` is the API name the request was relayed as, named as `relay_end` names it
   ([RELAY-END-EVENT.md](RELAY-END-EVENT.md)): without its leading slash, capped at 256 characters,
   and `Default-REDACTED` for an api the spec does not declare that the request named by URL (a REST
@@ -837,6 +831,14 @@ A hedged request is counted here as well. A hedge is an extra attempt, and these
 recorded from the same count as the `Router-Retries` header, which includes every attempt the
 router sent (MAG-1818), a hedge's losing attempt among them. The retry and hedging families
 therefore overlap, so do not add them together.
+
+A retry or a hedge goes out only with its whole attempt window inside what is left of the request's
+budget (MAG-6428). The router checks this when it would ask for the copy, and again where the copy
+would leave, after the cache lookup and session selection. A copy it does not send is no attempt:
+these series, the hedge count and `Router-Retries` leave it out, and `relay_end` lists no attempt for
+it. The request then sends nothing more and ends with `stop_reason` `NoWindowLeft`, unless an attempt
+still out when the budget ends makes it `ProcessingTimeout`
+([RELAY-END-EVENT.md](RELAY-END-EVENT.md)).
 
 #### Rate-limit hold-off
 

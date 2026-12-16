@@ -328,23 +328,6 @@ func TestUsedProviders_ConsistencySkipsAndStaleFallback(t *testing.T) {
 	require.Len(t, usedProviders.Dispatches(), 1)
 }
 
-// A dispatch whose attempt window runs past the request's budget is flagged on its own record: the
-// provider's latest, not an earlier one to the same provider (MAG-6428).
-func TestUsedProviders_MarkWindowOutlastsBudgetFlagsTheLatestDispatch(t *testing.T) {
-	usedProviders := NewUsedProviders(nil)
-	usedProviders.AddUsed(ConsumerSessionsMap{"provider@a": &SessionInfo{}}, nil)
-	usedProviders.AddUsed(ConsumerSessionsMap{"provider@b": &SessionInfo{}}, nil)
-	usedProviders.AddUsed(ConsumerSessionsMap{"provider@a": &SessionInfo{}}, nil)
-	usedProviders.MarkWindowOutlastsBudget("provider@a")
-	usedProviders.MarkWindowOutlastsBudget("provider@z") // never sent: nothing to flag
-
-	dispatches := usedProviders.Dispatches()
-	require.Len(t, dispatches, 3)
-	require.False(t, dispatches[0].WindowOutlastsBudget, "an earlier dispatch to the provider keeps its own reading")
-	require.False(t, dispatches[1].WindowOutlastsBudget)
-	require.True(t, dispatches[2].WindowOutlastsBudget)
-}
-
 // The reply's attempt headers name every attempt the request sent, including one that never
 // reported back (MAG-3762), so the names have to survive exactly as the count does: in the order
 // the batches went out, one per session, gone only when released before dispatch.

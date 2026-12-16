@@ -75,26 +75,40 @@ type RelayStateSendInstructions struct {
 	// every instruction that sends. A copy goes out only within the router timeout (rulebook Part I
 	// R-Q), so the relay path sends none once it has passed (MAG-6428). Zero when no end is known.
 	BudgetEnds time.Time
-	// WindowStarts is when the attempt window of the attempts this instruction sends starts, on
-	// every instruction that sends: when the state machine asked for them, and for the first
-	// instruction's when the request's budget began, as the two start together. A cut at the
-	// budget's end counts against an attempt only when its whole window, from here, lay within the
-	// budget (MAG-6428). Zero when no start is known.
-	WindowStarts time.Time
+	// SendBy is the last moment the copies of this instruction may go out with their whole attempt
+	// window inside what is left of the request's budget: BudgetEnds less one attempt window. A copy
+	// goes out only with its whole window inside the router timeout, so the state machine asks for
+	// none after it, and the relay path sends none later: neither when the instruction reaches it
+	// late, nor when the copy reaches the point where it would leave late (ErrNoWindowLeft,
+	// MAG-6428). Zero on the request's first instruction, whose copies always go out, and when no
+	// window is known.
+	SendBy time.Time
 }
 
 func (rssi *RelayStateSendInstructions) IsDone() bool {
 	return rssi.Done || rssi.Err != nil
 }
 
-// BudgetSpentAt reports whether the request's budget had ended by now (BudgetEnds).
-func (rssi *RelayStateSendInstructions) BudgetSpentAt(now time.Time) bool {
-	return BudgetSpent(rssi.BudgetEnds, now)
-}
-
 // BudgetSpent reports whether a budget that ends at ends had ended by now. A zero end never has.
 func BudgetSpent(ends, now time.Time) bool {
 	return !ends.IsZero() && !now.Before(ends)
+}
+
+// WindowFits reports whether a copy sent at now has its whole attempt window inside what is left of
+// the request's budget, sendBy being the last moment it does. A window that ends exactly as the
+// budget ends fits. A zero sendBy always fits.
+func WindowFits(sendBy, now time.Time) bool {
+	return sendBy.IsZero() || !now.After(sendBy)
+}
+
+// LastSendWithAWindow is the last moment a copy can go out with its whole attempt window inside a
+// budget that ends at budgetEnds (RelayStateSendInstructions.SendBy). Zero, so any moment fits, when
+// the end or the window is not known.
+func LastSendWithAWindow(budgetEnds time.Time, window time.Duration) time.Time {
+	if budgetEnds.IsZero() || window <= 0 {
+		return time.Time{}
+	}
+	return budgetEnds.Add(-window)
 }
 
 // RelaySenderInf is what the relay state machine needs from the router that owns it: the

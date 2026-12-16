@@ -24,15 +24,15 @@ import (
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 )
 
-// The reading of a budget cut is one function (budgetCutCounts), but each reader gets its inputs at its
-// own call site: the dispatcher fixes, from the dispatch's clock, whether the attempts' window runs past
-// the budget, and hands that to the attempt, to its result and to its dispatch record. Tests of the
-// function prove none of that wiring, so this drives the real dispatcher with an upstream that never
-// answers, ends the request on its budget, and reads every place the cut is counted: endpoint
+// A budget cut is read by one rule: a copy still silent when the router timeout ends is a timeout
+// for its endpoint (rulebook Part I R-Q), as the request's stop reason says (requestRanOutOfRoad).
+// Each reader reads it at its own call site, so this drives the real dispatcher with an upstream that
+// never answers, ends the request on its budget, and reads every place the cut is counted: endpoint
 // health, the session's release, the per-endpoint metric, the protocol-error count, and relay_end's
-// attempt, while it is still out and once it has come back (MAG-6428). The budget's end cuts a write's
-// delivery a linger later, and a deciding attempt that runs on past its read not at all, so the
-// dispatcher reads each of those against its own cut (attemptCutClock).
+// attempt, while it is still out and once it has come back. The budget the dispatch carries changes
+// none of that. It decides only whether the copy leaves at all: one that would leave once the budget
+// has ended, or with less than one attempt window of it left, is not sent (MAG-6428). Its endpoint is
+// never asked, its session goes back unused, and no reader has an attempt to count.
 func TestSendRelayToDirectEndpoints_EveryReaderTakesTheSameReadingOfABudgetCut(t *testing.T) {
 	const provider = "provider@budget-cut-readers"
 	for _, tc := range []struct {
@@ -42,58 +42,53 @@ func TestSendRelayToDirectEndpoints_EveryReaderTakesTheSameReadingOfABudgetCut(t
 		// deciding sends the attempt as a read's deciding attempt, which runs on past its read
 		// (decidingAttemptContext): only the router's end cuts it.
 		deciding bool
-		// clock is the dispatch's, for an attempt window of the given length.
-		clock       func(window time.Duration) relaycore.RelayStateSendInstructions
-		wantCounted bool
+		// budget is the request's budget the dispatch carries, read as the test sends; nil carries
+		// none.
+		budget   func() requestBudget
+		wantSent bool
 	}{
 		{
-			name: "silent through its whole window, which ended with the budget",
-			clock: func(window time.Duration) relaycore.RelayStateSendInstructions {
-				starts := time.Now()
-				return relaycore.RelayStateSendInstructions{WindowStarts: starts, BudgetEnds: starts.Add(window)}
+			name: "sent with its whole window inside the budget, and still silent when the budget ran out",
+			budget: func() requestBudget {
+				return requestBudget{ends: time.Now().Add(2 * time.Hour), sendBy: time.Now().Add(time.Hour)}
 			},
-			wantCounted: true,
+			wantSent: true,
 		},
 		{
-			name: "cut by the budget before its window ran out",
-			clock: func(window time.Duration) relaycore.RelayStateSendInstructions {
-				starts := time.Now()
-				return relaycore.RelayStateSendInstructions{WindowStarts: starts, BudgetEnds: starts.Add(window / 2)}
-			},
-			wantCounted: false,
+			name:     "no budget on the dispatch: read as it always was",
+			wantSent: true,
 		},
 		{
-			name: "no clock on the dispatch: read as it always was",
-			clock: func(time.Duration) relaycore.RelayStateSendInstructions {
-				return relaycore.RelayStateSendInstructions{}
-			},
-			wantCounted: true,
+			name:   "a read's copy that would leave once the budget had ended",
+			budget: func() requestBudget { return requestBudget{ends: time.Now().Add(-time.Millisecond)} },
 		},
 		{
-			name:      "a write's delivery, cut a linger after the budget, with its whole window before the cut",
+			name: "a copy that would leave with less than one attempt window of the budget left",
+			budget: func() requestBudget {
+				return requestBudget{ends: time.Now().Add(time.Hour), sendBy: time.Now().Add(-time.Millisecond)}
+			},
+		},
+		{
+			name:      "a write's delivery that would leave once the budget had ended",
 			selection: relaycore.Stateful,
-			clock: func(window time.Duration) relaycore.RelayStateSendInstructions {
-				starts := time.Now()
-				// The window runs past the budget's end, not past the cut a linger later.
-				return relaycore.RelayStateSendInstructions{WindowStarts: starts, BudgetEnds: starts.Add(window - statefulDeliveryLinger/2)}
-			},
-			wantCounted: true,
+			budget:    func() requestBudget { return requestBudget{ends: time.Now().Add(-time.Millisecond)} },
 		},
 		{
-			name:     "a deciding attempt that runs on past its read: the budget's end does not cut it",
+			name:     "a deciding attempt that would leave once the budget had ended",
 			deciding: true,
-			clock: func(window time.Duration) relaycore.RelayStateSendInstructions {
-				starts := time.Now()
-				return relaycore.RelayStateSendInstructions{WindowStarts: starts, BudgetEnds: starts.Add(window / 2)}
-			},
-			wantCounted: true,
+			budget:   func() requestBudget { return requestBudget{ends: time.Now().Add(-time.Millisecond)} },
+		},
+		{
+			name:      "a cross-validated request's copies that would leave once the budget had ended",
+			selection: relaycore.CrossValidation,
+			budget:    func() requestBudget { return requestBudget{ends: time.Now().Add(-time.Millisecond)} },
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 
 			// Never answers, so the only thing that can end its relay is the request's end.
-			arrived := make(chan struct{}, 1)
+			arrived := make(chan struct{}, 2)
 			release := make(chan struct{})
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				arrived <- struct{}{}
@@ -138,7 +133,11 @@ func TestSendRelayToDirectEndpoints_EveryReaderTakesTheSameReadingOfABudgetCut(t
 			usedProviders.AddUsed(sessions, nil)
 			require.NoError(t, session.SetUsageForSession(0, nil, usedProviders, routersession.NewRouterKey(nil)))
 
-			relayProcessor := relaycore.NewRelayProcessor(ctx, nil, hubRESTMetrics, hubRESTMetrics,
+			var crossValidation *common.CrossValidationParams
+			if tc.selection == relaycore.CrossValidation {
+				crossValidation = &common.CrossValidationParams{MaxParticipants: 1, AgreementThreshold: 1, MinGroups: 1}
+			}
+			relayProcessor := relaycore.NewRelayProcessor(ctx, crossValidation, hubRESTMetrics, hubRESTMetrics,
 				&selectionStateMachine{
 					budgetCallSiteStateMachine: budgetCallSiteStateMachine{usedProviders: usedProviders, protocolMessage: protocolMsg},
 					selection:                  tc.selection,
@@ -169,34 +168,59 @@ func TestSendRelayToDirectEndpoints_EveryReaderTakesTheSameReadingOfABudgetCut(t
 			cancelledBefore := endpointOutcomeCount(t, "rpc_endpoint_total_cancelled", provider)
 
 			start := time.Now()
-			dispatchCtx := withRequestClock(ctx, tc.clock(window))
+			dispatchCtx := ctx
+			if tc.budget != nil {
+				dispatchCtx = withRequestBudget(ctx, tc.budget())
+			}
 			if tc.deciding {
 				dispatchCtx = withDecidingDispatch(dispatchCtx)
 			}
+			if tc.selection == relaycore.CrossValidation {
+				// As session selection records it, before the copies would leave.
+				relayProcessor.SetCrossValidationQueriedProviders([]string{provider})
+			}
 			relayCtx, cut := context.WithCancel(dispatchCtx)
 			defer cut()
-			require.NoError(t, rpcss.sendRelayToDirectEndpoints(relayCtx, sessions, protocolMsg, relayProcessor, nil, nil, common.CacheLookupReport{}))
+			sendErr := rpcss.sendRelayToDirectEndpoints(relayCtx, sessions, protocolMsg, relayProcessor, nil, nil, common.CacheLookupReport{})
+			errBudget := errors.New("the request's budget ran out")
+			if !tc.wantSent {
+				require.ErrorIs(t, sendErr, relaycore.ErrNoWindowLeft, "the dispatcher reports that no copy was sent")
+				select {
+				case <-arrived:
+					t.Fatal("a copy reached the upstream")
+				case <-time.After(300 * time.Millisecond):
+				}
+				require.Zero(t, usedProviders.CurrentlyUsed(), "its session went back unused")
+				require.Empty(t, usedProviders.Dispatches(), "no attempt is listed")
+				_, sessionFree := session.TryUseSession()
+				require.True(t, sessionFree, "the session is free again")
+				require.Empty(t, rpcss.buildRelayEnd(ctx, relayEndInput{protocolMessage: protocolMsg, processor: relayProcessor, err: errBudget, cause: errBudget, start: start}).attempts,
+					"relay_end lists no attempt")
+				require.Empty(t, relayProcessor.GetCrossValidationQueriedProviders(), "no provider was queried")
+				require.Zero(t, endpoint.ConnectionRefusalCount(), "endpoint health")
+				require.Empty(t, session.ConsecutiveErrors, "the session's release")
+				require.Equal(t, []float64{0, 0}, []float64{
+					endpointOutcomeCount(t, "rpc_endpoint_total_errored", provider) - erroredBefore,
+					endpointOutcomeCount(t, "rpc_endpoint_total_cancelled", provider) - cancelledBefore,
+				}, "the per-endpoint metric")
+				require.Empty(t, rpcss.relayErrors.Counts(), "the protocol-error count")
+				return
+			}
+			require.NoError(t, sendErr)
 			select {
 			case <-arrived:
 			case <-time.After(5 * time.Second):
 				t.Fatal("the attempt never reached the upstream")
 			}
 
-			wantOutcome := attemptOutcomeCancelled
-			if tc.wantCounted {
-				wantOutcome = attemptOutcomeTimeout
-			}
-			errBudget := errors.New("the request's budget ran out")
+			const wantOutcome = attemptOutcomeTimeout
 			stillOut := rpcss.buildRelayEnd(ctx, relayEndInput{protocolMessage: protocolMsg, processor: relayProcessor, err: errBudget, cause: errBudget, start: start}).attempts
 			require.Len(t, stillOut, 1)
 			require.Equal(t, wantOutcome, stillOut[0].outcome, "relay_end, with the attempt still out")
 
 			time.Sleep(outFor)
 			cut() // the request's end, as ProcessRelaySend's deferred cancel
-			if tc.deciding {
-				endRouter() // the one cut a deciding attempt that ran on past its read gets
-			}
-			waitCtx, cancelWait := context.WithTimeout(ctx, 3*statefulDeliveryLinger)
+			waitCtx, cancelWait := context.WithTimeout(ctx, 5*time.Second)
 			defer cancelWait()
 			relayProcessor.WaitForResults(waitCtx)
 
@@ -206,19 +230,12 @@ func TestSendRelayToDirectEndpoints_EveryReaderTakesTheSameReadingOfABudgetCut(t
 			require.Len(t, cameBack, 1)
 			require.Equal(t, wantOutcome, cameBack[0].outcome, "relay_end, once the attempt came back")
 
-			wantCounts := uint64(0)
-			if tc.wantCounted {
-				wantCounts = 1
-			}
+			const wantCounts = uint64(1)
 			require.Equal(t, wantCounts, endpoint.ConnectionRefusalCount(), "endpoint health")
-			require.Equal(t, tc.wantCounted, len(session.ConsecutiveErrors) > 0, "the session's release")
+			require.NotEmpty(t, session.ConsecutiveErrors, "the session's release")
 			errored := endpointOutcomeCount(t, "rpc_endpoint_total_errored", provider) - erroredBefore
 			cancelled := endpointOutcomeCount(t, "rpc_endpoint_total_cancelled", provider) - cancelledBefore
-			if tc.wantCounted {
-				require.Equal(t, []float64{1, 0}, []float64{errored, cancelled}, "the per-endpoint metric: an error")
-			} else {
-				require.Equal(t, []float64{0, 1}, []float64{errored, cancelled}, "the per-endpoint metric: cancelled")
-			}
+			require.Equal(t, []float64{1, 0}, []float64{errored, cancelled}, "the per-endpoint metric: an error")
 			var protocolErrorCount uint64
 			for _, row := range rpcss.relayErrors.Counts() {
 				if row.ProviderAddress == provider {

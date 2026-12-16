@@ -109,10 +109,6 @@ type Dispatch struct {
 	// StaleFallback marks a session sent although the consistency check had passed its provider
 	// over, because no other provider was left: its answer may be stale.
 	StaleFallback bool
-	// WindowOutlastsBudget marks a session whose attempt window runs past the end of the request's
-	// budget: a cut at the budget's end comes before the attempt was silent through its whole window,
-	// so it does not count against the attempt (MAG-6428).
-	WindowOutlastsBudget bool
 }
 
 // ConsistencySkip is a provider the consistency check passed over before sending: it was Lag blocks
@@ -262,22 +258,6 @@ func (up *UsedProviders) MarkStaleFallback(provider string) {
 	for i := len(up.dispatched) - 1; i >= 0; i-- {
 		if up.dispatched[i].Provider == provider {
 			up.dispatched[i].StaleFallback = true
-			return
-		}
-	}
-}
-
-// MarkWindowOutlastsBudget flags provider's latest dispatch as one whose attempt window runs past
-// the end of the request's budget (Dispatch.WindowOutlastsBudget).
-func (up *UsedProviders) MarkWindowOutlastsBudget(provider string) {
-	if up == nil {
-		return
-	}
-	up.lock.Lock()
-	defer up.lock.Unlock()
-	for i := len(up.dispatched) - 1; i >= 0; i-- {
-		if up.dispatched[i].Provider == provider {
-			up.dispatched[i].WindowOutlastsBudget = true
 			return
 		}
 	}
