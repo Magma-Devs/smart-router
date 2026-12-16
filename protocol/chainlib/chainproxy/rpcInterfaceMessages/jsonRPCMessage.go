@@ -360,10 +360,13 @@ func NewBatchMessage(msgs []JsonrpcMessage) (JsonrpcBatchMessage, error) {
 // classifyJsonrpcEnvelope, the verdict of checkJsonrpcEnvelope, so the rules
 // stay in lockstep with the single path, including the error:null edge case.
 func CheckResponseErrorForJsonRpcBatch(data []byte, httpStatusCode int) (hasError bool, errorMessage string) {
-	return checkResponseErrorForBatch(data, func(scan jsonrpcScanResult, scanErr error, element []byte) (bool, string) {
-		elemHasErr, elemMsg, _ := classifyJsonrpcEnvelope(scan, scanErr, element, "JSON-RPC batch element")
-		return elemHasErr, elemMsg
-	})
+	return checkResponseErrorForBatch(data, jsonrpcBatchElement)
+}
+
+// jsonrpcBatchElement reads one element of a JSON-RPC batch reply with the single-reply envelope rule.
+func jsonrpcBatchElement(scan jsonrpcScanResult, scanErr error, element []byte) (bool, string) {
+	elemHasErr, elemMsg, _ := classifyJsonrpcEnvelope(scan, scanErr, element, "JSON-RPC batch element")
+	return elemHasErr, elemMsg
 }
 
 // CheckResponseErrorForTendermintBatch classifies each element with the single-reply Tendermint
@@ -375,45 +378,82 @@ func CheckResponseErrorForTendermintBatch(data []byte, httpStatusCode int) (hasE
 	return checkResponseErrorForBatch(data, TendermintrpcMessage{}.checkScannedResponse)
 }
 
-// checkResponseErrorForBatch walks a batch reply and classifies every element with elementCheck,
-// which gets the element's envelope scan from the walk and does not scan it again.
-// By default any faulty element makes the batch an error; BatchNodeErrorOnAny=false lets a single
-// success mask its siblings' faults.
-func checkResponseErrorForBatch(data []byte, elementCheck func(scan jsonrpcScanResult, scanErr error, element []byte) (bool, string)) (hasError bool, errorMessage string) {
-	var (
-		hasAnySuccess bool
-		aggregated    strings.Builder
-	)
-	appendFault := func(msg string) {
+// CheckTendermintBatchResponse is CheckResponseErrorForTendermintBatch's verdict together with whether
+// the reply holds an element that rule reads as failed, a sibling's success masking it or not, from one
+// walk of the reply (checkBatchResponse).
+func CheckTendermintBatchResponse(data []byte, _ int) (hasError bool, errorMessage string, hasFailedElement bool) {
+	return checkBatchResponse(data, TendermintrpcMessage{}.checkScannedResponse)
+}
+
+// batchElementCheck reads one element of a batch reply, given the envelope scan the walk made of it,
+// and reports whether the element failed and why.
+type batchElementCheck func(scan jsonrpcScanResult, scanErr error, element []byte) (bool, string)
+
+// batchElementFaults is what one walk over a batch reply found.
+type batchElementFaults struct {
+	anySuccess bool
+	faults     int
+	// messages joins the failed elements' messages, in order, with a separator no node writes.
+	messages string
+}
+
+// walkBatchElements walks a batch reply once and reads every element with elementCheck, which gets
+// the element's envelope scan from the walk and does not scan it again. walkErr is set when the reply
+// is not a batch array at all (truncated, or not an array).
+func walkBatchElements(data []byte, elementCheck batchElementCheck) (found batchElementFaults, walkErr error) {
+	var aggregated strings.Builder
+	walkErr = scanJsonrpcBatchEnvelopes(data, func(scan jsonrpcScanResult, scanErr error, element []byte) bool {
+		elemHasErr, elemMsg := elementCheck(scan, scanErr, element)
+		if !elemHasErr {
+			// Envelope success — element has a result (possibly null).
+			found.anySuccess = true
+			return true
+		}
+		found.faults++
 		if aggregated.Len() > 0 {
 			aggregated.WriteString(",-,") // unique separator between sub-messages
 		}
-		aggregated.WriteString(msg)
-	}
-
-	walkErr := scanJsonrpcBatchEnvelopes(data, func(scan jsonrpcScanResult, scanErr error, element []byte) bool {
-		elemHasErr, elemMsg := elementCheck(scan, scanErr, element)
-		if elemHasErr {
-			appendFault(elemMsg)
-			return true
-		}
-		// Envelope success — element has a result (possibly null).
-		hasAnySuccess = true
+		aggregated.WriteString(elemMsg)
 		return true
 	})
+	found.messages = aggregated.String()
+	return found, walkErr
+}
 
+// checkResponseErrorForBatch walks a batch reply and classifies every element with elementCheck.
+// By default any faulty element makes the batch an error; BatchNodeErrorOnAny=false lets a single
+// success mask its siblings' faults.
+func checkResponseErrorForBatch(data []byte, elementCheck batchElementCheck) (hasError bool, errorMessage string) {
+	hasError, errorMessage, _ = checkBatchResponse(data, elementCheck)
+	return hasError, errorMessage
+}
+
+// checkBatchResponse walks a batch reply once and gives both answers the router needs of it: the
+// batch's node-error verdict (checkResponseErrorForBatch) and whether it holds at least one element
+// elementCheck reads as failed, a success beside it or not, or is not a batch array at all.
+//
+// The verdict lets a success mask its siblings only with BatchNodeErrorOnAny off. The failed-element
+// answer is the other half of the rule (MAG-5061 item 3, Part I R-O): such a batch is still not a
+// clean answer, so it is never cached, and it carries the node-error header unless the sender reads
+// every failed element as an answer (a Tendermint abci_query's application error). Neither answer
+// applies a failed element's per-class side effect to its provider (Part I R-O), which the sender's
+// batch reading does (ticket 5248). Both come from the one walk, so a batch reply is read once however
+// large it is (MAG-5810).
+func checkBatchResponse(data []byte, elementCheck batchElementCheck) (hasError bool, errorMessage string, hasFailedElement bool) {
+	found, walkErr := walkBatchElements(data, elementCheck)
 	if walkErr != nil {
 		utils.FormatWarning("malformed JSON-RPC batch response", walkErr, utils.LogAttr("data", truncateForLog(data)))
-		return true, fmt.Sprintf("malformed JSON-RPC batch response: %v", walkErr)
+		return true, fmt.Sprintf("malformed JSON-RPC batch response: %v", walkErr), true
 	}
+	hasFailedElement = found.faults > 0
 
 	// --batch-node-error-on-any=false: a single success masks any sibling faults.
-	if !BatchNodeErrorOnAny && hasAnySuccess {
-		return false, ""
+	if !BatchNodeErrorOnAny && found.anySuccess {
+		return false, "", hasFailedElement
 	}
-	if aggregated.Len() == 0 {
+	if len(found.messages) == 0 {
 		// No successes and no faults — typically the empty-batch case.
-		return false, ""
+		return false, "", hasFailedElement
 	}
-	return true, aggregated.String()
+	return true, found.messages, hasFailedElement
 }

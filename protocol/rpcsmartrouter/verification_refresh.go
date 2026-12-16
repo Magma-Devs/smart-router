@@ -111,7 +111,7 @@ func (rpsr *RPCSmartRouter) reverifyChain(ctx context.Context, chainKey string) 
 	resets := inputs.pairingResets
 	rpsr.mu.Unlock()
 
-	reverifyCtx := common.WithErrorSource(ctx, common.ErrorSourceReverify)
+	reverifyCtx := withCheckRefusalSink(common.WithErrorSource(ctx, common.ErrorSourceReverify), rpsr.checkRefusalSink(chainKey))
 	static := probeReverification(reverifyCtx, inputs, inputs.configuredStatic, nil, nil)
 	backup := probeReverification(reverifyCtx, inputs, inputs.configuredBackup, nil, nil)
 

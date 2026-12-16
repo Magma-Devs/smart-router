@@ -58,6 +58,10 @@ type httpRelaySpec struct {
 	failed failedRelayShape
 	// replyBody rewrites a successful reply's body; nil sends it as the relay returned it.
 	replyBody func(data []byte) []byte
+	// untypedReplyContentType is the Content-Type of a node's reply whose headers name none, read
+	// off its body, "" for none: REST's (restUntypedReplyContentType). nil keeps the listener's
+	// application/json, the type of every body JSON-RPC, Tendermint RPC and GraphQL relay.
+	untypedReplyContentType func(body []byte) string
 	// testMode logs every request's URI and headers (common.IsTestMode).
 	testMode bool
 	// debugRelays logs whole request bodies instead of their cut form (--debug-relays).
@@ -163,7 +167,7 @@ func (apil *chainListenerBase) relayHTTP(spec httpRelaySpec) fiber.Handler {
 			if !failed.listenerAnswer {
 				apil.logger.LogRequestAndResponse(spec.logModule, true, req.logMethod, req.logPath, spec.loggedBody(req), loggedReply(spec.loggedReplyTo(req, string(failed.body))), msgSeed, time.Since(startTime), err)
 			}
-			return sendFailedRelayReply(fiberCtx, failed, reply.GetMetadata())
+			return sendFailedRelayReply(fiberCtx, failed, reply.GetMetadata(), spec.untypedReplyContentType)
 		}
 
 		response := reply.Data
@@ -181,7 +185,8 @@ func (apil *chainListenerBase) relayHTTP(spec httpRelaySpec) fiber.Handler {
 		if relayResult.GetStatusCode() != 0 {
 			fiberCtx.Status(relayResult.StatusCode)
 		}
-		return addHeadersAndSendBytes(fiberCtx, reply.GetMetadata(), response)
+		replyHeaders, _ := labelUntypedReply(fiberCtx, spec.untypedReplyContentType, reply.GetMetadata(), response)
+		return addHeadersAndSendBytes(fiberCtx, replyHeaders, response)
 	}
 }
 
