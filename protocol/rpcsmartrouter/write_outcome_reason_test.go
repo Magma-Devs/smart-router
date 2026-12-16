@@ -67,7 +67,8 @@ func shortenWriteWindow(t *testing.T, parser chainlib.ChainParser, chainID strin
 
 type restWriteOutcome struct {
 	status      int
-	clientError string           // the Error field of the router's error envelope
+	clientError string           // the message of the router's error envelope
+	routerError string           // the router error the envelope names (error.code, error.data.router_error)
 	relayEnd    map[string]any   // the relay's relay_end event, nil when none was logged
 	records     []map[string]any // every record logged while the write was served
 }
@@ -193,16 +194,19 @@ func sendRESTWriteThroughListener(t *testing.T, upstreams []restWriteUpstream) r
 	require.NoError(t, err)
 
 	outcome := restWriteOutcome{status: response.StatusCode}
-	// REST keeps the GUID envelope as a JSON string inside its error field.
-	var restError struct {
-		Error string `json:"error"`
+	// The router's own REST reply is Part I's envelope (MAG-5255).
+	var envelope struct {
+		Error struct {
+			Code    string            `json:"code"`
+			Message string            `json:"message"`
+			Data    map[string]string `json:"data"`
+		} `json:"error"`
 	}
-	if json.Unmarshal(body, &restError) == nil && restError.Error != "" {
-		var envelope struct {
-			Error string `json:"Error"`
-		}
-		require.NoError(t, json.Unmarshal([]byte(restError.Error), &envelope), "body=%s", body)
-		outcome.clientError = envelope.Error
+	if json.Unmarshal(body, &envelope) == nil && envelope.Error.Code != "" {
+		require.Equal(t, envelope.Error.Code, envelope.Error.Data["router_error"], "body=%s", body)
+		require.Equal(t, response.Header.Get(common.GUID_HEADER_NAME), envelope.Error.Data["guid"], "body=%s", body)
+		outcome.clientError = envelope.Error.Message
+		outcome.routerError = envelope.Error.Code
 	}
 
 	for _, line := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 100000) {
@@ -219,7 +223,8 @@ func sendRESTWriteThroughListener(t *testing.T, upstreams []restWriteUpstream) r
 }
 
 // TestUnclearWriteSaysWhy pins the reason an unclear write gives for each cause, end to end through
-// the REST listener: the reason travels to the client verbatim inside the router's error envelope.
+// the REST listener. The client reads Part I's sentence in the router's envelope, as on every
+// interface (MAG-5256), and relay_end logs the reason verbatim: the router's own account of why.
 func TestUnclearWriteSaysWhy(t *testing.T) {
 	badGateway := `<html><body>502 Bad Gateway</body></html>`
 	gatewayTimeout := `<html><body>504 Gateway Time-out</body></html>`
@@ -298,20 +303,17 @@ func TestUnclearWriteSaysWhy(t *testing.T) {
 			outcome := sendRESTWriteThroughListener(t, tc.upstreams)
 
 			require.Equal(t, http.StatusInternalServerError, outcome.status, "an unclear write is a 500")
-			require.True(t, strings.HasPrefix(outcome.clientError, unclearWritePrefix),
-				"the verdict the client reads first stays the same: %q", outcome.clientError)
-			require.True(t, strings.HasSuffix(outcome.clientError, unclearWriteSuffix),
-				"the advice stays the same: %q", outcome.clientError)
-			assert.Equal(t, unclearWritePrefix+tc.wantReason+unclearWriteSuffix, outcome.clientError,
-				"the reason must follow the cause")
+			require.Equal(t, chainlib.RouterReplyOutcomeUnknown.Name, outcome.routerError, "an unclear write is OUTCOME_UNKNOWN (MAG-5255)")
+			require.Equal(t, unknownWriteMessage(""), outcome.clientError, "the client reads Part I's sentence (MAG-5256)")
 
-			// relay_end logs what the client got: the 500 and the message with its reason. U-01's
-			// old "relay finished" line said status=200 for a reply the client got as a 500.
+			// relay_end logs the 500 the client got, and the router's message with its reason, which
+			// must follow the cause. U-01's old "relay finished" line said status=200 for a reply the
+			// client got as a 500.
 			require.NotNil(t, outcome.relayEnd, "the unclear write must end with a relay_end event")
 			assert.Equal(t, relayOutcomeWriteUnknown, outcome.relayEnd["outcome"], "relay_end=%v", outcome.relayEnd)
 			assert.Equal(t, "500", fmt.Sprint(outcome.relayEnd["status"]), "relay_end=%v", outcome.relayEnd)
 			assert.Equal(t, unclearWritePrefix+tc.wantReason+unclearWriteSuffix, outcome.relayEnd["error"],
-				"relay_end logs the message the client read, reason included: relay_end=%v", outcome.relayEnd)
+				"the reason must follow the cause: relay_end=%v", outcome.relayEnd)
 		})
 	}
 }
@@ -324,6 +326,7 @@ func TestUnclearWriteOutcomeFor_ReasonFollowsTheFailure(t *testing.T) {
 		noNodeResponded = "timeout reached before any node responded"
 		notEveryNode    = "timeout reached before every node responded"
 		answerLost      = "a node's answer was lost after the transaction was sent"
+		mayHaveRun      = "a node's answer does not show whether the transaction ran"
 		noAnswer        = "a request to a node ended without an answer"
 	)
 	dialTimeout := &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}
@@ -331,6 +334,8 @@ func TestUnclearWriteOutcomeFor_ReasonFollowsTheFailure(t *testing.T) {
 	unclassified := errors.New("zork")
 	// A server's HTTP/2 slow-down, as the JSON-RPC sender wraps it (MAG-5487).
 	calmReset := classifyAndWrap(errors.New(`Post "https://node.example/": stream error: stream ID 3; ENHANCE_YOUR_CALM; received from peer`), common.ChainFamilyEVM, common.TransportJsonRPC)
+	// A REST write's copy that met a redirect the sender did not follow (MAG-6236), as it wraps it.
+	redirected := common.NewRouterErrorWrapping(common.RouterErrorNodeURLRefused, routersession.ErrRedirectNotFollowed)
 	calmGoAway := classifyAndWrap(errors.New(`Post "https://node.example/": http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=ENHANCE_YOUR_CALM, debug=""`), common.ChainFamilyEVM, common.TransportJsonRPC)
 	type failure struct {
 		err  error
@@ -365,6 +370,19 @@ func TestUnclearWriteOutcomeFor_ReasonFollowsTheFailure(t *testing.T) {
 			failures:   []failure{{unclassified, common.RouterErrorUnknown}, {reset, common.RouterErrorConnectionReset}},
 			wantReason: answerLost,
 		},
+		// A REST write's 302 the router did not follow: the node received the write and answered
+		// with a redirect, which does not say whether it ran it (MAG-6236).
+		{name: "a REST write's redirect not followed", failures: []failure{{redirected, common.RouterErrorNodeURLRefused}}, wantReason: mayHaveRun},
+		{
+			name:       "a redirect not followed beside a reset: the lost answer wins",
+			failures:   []failure{{redirected, common.RouterErrorNodeURLRefused}, {reset, common.RouterErrorConnectionReset}},
+			wantReason: answerLost,
+		},
+		{
+			name:       "a redirect not followed beside an unclassified error: may have run wins",
+			failures:   []failure{{redirected, common.RouterErrorNodeURLRefused}, {unclassified, common.RouterErrorUnknown}},
+			wantReason: mayHaveRun,
+		},
 		// A rate limit, but the server had taken the stream: the copies may have run (MAG-5487).
 		{
 			name:       "every copy reset or GOAWAY'd with ENHANCE_YOUR_CALM",
@@ -397,6 +415,37 @@ func TestUnclearWriteOutcomeFor_ReasonFollowsTheFailure(t *testing.T) {
 			unclear := unclearWriteOutcomeFor(msg, processor)
 			require.NotNil(t, unclear, "every row is a write whose outcome is unknown")
 			assert.Equal(t, unclearWritePrefix+tc.wantReason+unclearWriteSuffix, unclear.Error())
+		})
+	}
+}
+
+// mainsHandling reads a REST write's redirect not followed as main did (MAG-6236): the redirect does
+// not leave the outcome open by itself. When another copy leaves it open, the redirect still names
+// the reason, "may have run". Everywhere else the redirect leaves the outcome open.
+func TestUnclearWriteOutcome_MainsReadingOfARedirectNotFollowed(t *testing.T) {
+	redirected := common.NewRouterErrorWrapping(common.RouterErrorNodeURLRefused, routersession.ErrRedirectNotFollowed)
+	for _, tc := range []struct {
+		name     string
+		failures []error
+		mains    *unclearWriteError // unclearWriteOutcome with redirectLeavesItOpen false
+	}{
+		{name: "a redirect alone", failures: []error{redirected}},
+		{name: "a redirect beside an unclassified error", failures: []error{redirected, errors.New("zork")}, mains: errUnclearWriteMayHaveRun},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := writeMessage(common.CONSISTENCY_SELECT_ALL_PROVIDERS)
+			processor := newWriteOutcomeProcessor(t, msg, len(tc.failures))
+			for i, err := range tc.failures {
+				relaycoretest.SendProtocolError(processor, "provider@"+string(rune('a'+i)), 0, err)
+			}
+			drain(t, processor)
+
+			require.Same(t, errUnclearWriteMayHaveRun, unclearWriteOutcomeFor(msg, processor))
+			if tc.mains == nil {
+				require.Nil(t, unclearWriteOutcome(msg, processor, false))
+				return
+			}
+			require.Same(t, tc.mains, unclearWriteOutcome(msg, processor, false))
 		})
 	}
 }
@@ -472,7 +521,7 @@ func TestWriteCutOffs_Classification(t *testing.T) {
 func TestUnclearWriteErrorsReachTheClientVerbatim(t *testing.T) {
 	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
 	require.NoError(t, err)
-	for _, unclear := range []*unclearWriteError{errUnknownWriteOutcome, errUnclearWriteNodeSilent, errUnclearWriteAnswerLost, errUnclearWriteNoAnswer} {
+	for _, unclear := range []*unclearWriteError{errUnknownWriteOutcome, errUnclearWriteNodeSilent, errUnclearWriteAnswerLost, errUnclearWriteNoAnswer, errUnclearWriteWatchStopped} {
 		t.Run(unclear.reason, func(t *testing.T) {
 			var body struct {
 				Error string `json:"Error"`

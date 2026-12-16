@@ -493,3 +493,26 @@ func TestTextNearMisses(t *testing.T) {
 	require.Equal(t, []string{"row test"}, textNearMisses("", ""))
 	require.Equal(t, "q", textNearMisses("a", "")[2], "a letter changed")
 }
+
+// The row tests predict a REST read as the router reads it (MAG-5254, common.RESTReadOnTop): a read's
+// bare 409 that no row reads cannot be served here (NODE_UNRECOGNIZED_ERROR), not the REST table's
+// "transaction already known", while a write's keeps the table's verdict. (A read's 401, 402 or 403
+// never reaches a row: the validator refuses a row keyed on one, rule 4.3/status.)
+func TestRowTests_ARESTReadIsPredictedAsTheRouterReadsIt_MAG5254(t *testing.T) {
+	specs := catalog(t, rowTestSpec("RESTREADS", "", rows(
+		`{"id": "solana.conflict_read", "interface": "rest", "scope": "read", "status": 409, "contains": "height conflict", "error": "CHAIN_SOLANA_CONFLICT", "class": "C5"}`,
+		`{"id": "solana.conflict_write", "interface": "rest", "scope": "write", "status": 409, "contains": "height conflict", "error": "CHAIN_SOLANA_CONFLICT_WRITE", "class": "C5"}`,
+	), "rest"))
+	results := runRowTests(t, specs)
+	for id, nearMiss := range map[string]string{
+		"solana.conflict_read":  "NODE_UNRECOGNIZED_ERROR",
+		"solana.conflict_write": "CHAIN_TX_ALREADY_KNOWN",
+	} {
+		result := rowResult(t, results, "RESTREADS", id)
+		require.Empty(t, result.Problems, id)
+		require.True(t, result.Cases[0].Wins, id)
+		require.Equal(t, RowCaseNearMiss, result.Cases[1].Kind, id)
+		require.Equal(t, 409, result.Cases[1].Reply.Status, id)
+		require.Equal(t, nearMiss, result.Cases[1].Outcome.Verdict, "%s: the bare 409 the row does not read", id)
+	}
+}

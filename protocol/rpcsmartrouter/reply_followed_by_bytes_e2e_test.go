@@ -84,20 +84,21 @@ func TestReplyFollowedByOtherBytes_IsNotTheNodesAnswer_MAG5819(t *testing.T) {
 				require.Equal(t, int32(1), asked, "whitespace after a reply is part of no value")
 				require.Empty(t, read.nodeError)
 			})
-			// Under a 403 every body is asked of both upstreams, so the header is all the tail changes.
-			t.Run("403 node error followed by a page", func(t *testing.T) {
-				alone, aloneAsked := answer(t, http.StatusForbidden, nodeError)
+			// Under a 400 every body is asked of both upstreams, so the header is all the tail changes. (Not a
+			// 403: a vendor's refusal never carries the header, whatever its body; MAG-5248 round 3.)
+			t.Run("400 node error followed by a page", func(t *testing.T) {
+				alone, aloneAsked := answer(t, http.StatusBadRequest, nodeError)
 				require.Equal(t, "true", alone.nodeError, "a JSON-RPC error alone is the node's answer")
-				require.Equal(t, int32(2), aloneAsked, "a 403 is asked of the next upstream")
+				require.Equal(t, int32(2), aloneAsked, "a 400 is asked of the next upstream")
 
-				read, asked := answer(t, http.StatusForbidden, nodeError+page)
+				read, asked := answer(t, http.StatusBadRequest, nodeError+page)
 				require.Empty(t, read.nodeError, "an error followed by a page is not a JSON-RPC reply")
 				require.Equal(t, int32(2), asked, "the tail changes the header only, not how many upstreams are asked")
 			})
-			t.Run("403 node error followed by a newline", func(t *testing.T) {
-				read, asked := answer(t, http.StatusForbidden, nodeError+"\r\n")
+			t.Run("400 node error followed by a newline", func(t *testing.T) {
+				read, asked := answer(t, http.StatusBadRequest, nodeError+"\r\n")
 				require.Equal(t, "true", read.nodeError, "whitespace after a reply is part of no value")
-				require.Equal(t, int32(2), asked, "a 403 is asked of the next upstream")
+				require.Equal(t, int32(2), asked, "a 400 is asked of the next upstream")
 			})
 			// Under a 2xx the sender's json.Valid refuses a body with a tail before the scan reads it:
 			// it is not the answer, as a web page alone is not, and the client gets the router's own

@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/magma-Devs/smart-router/protocol/common"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/rand"
 	"github.com/stretchr/testify/require"
@@ -42,8 +43,9 @@ func certificateForAnotherName() error {
 
 // MAG-5200, MAG-6084: an error no row classifies reaches the caller with no address in it on
 // every HTTP listener: not the router's own pod address, not the node's IP, host or key, and not
-// the names of a certificate. The kind of failure stays, and the full text is in the router's log
-// under the reply's guid.
+// the names of a certificate. The kind of failure stays on GraphQL only: REST (MAG-5255), JSON-RPC
+// and Tendermint RPC (MAG-5247) answer with one fixed sentence and no transport text, and the full
+// text is in the router's log under the reply's guid.
 func TestListeners_AnUnclassifiedTransportErrorNamesNoAddress(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
@@ -93,6 +95,32 @@ func TestListeners_AnUnclassifiedTransportErrorNamesNoAddress(t *testing.T) {
 				text := string(respBody)
 				for _, leak := range failure.leaks {
 					require.NotContains(t, text, leak, "the reply names no address")
+				}
+				if req.apiInterface == spectypes.APIInterfaceRest {
+					// MAG-5255: REST's own reply is Part I's envelope, one fixed sentence with no transport
+					// text, so it names no failure kind either. A provider attempt whose connection broke,
+					// or whose node showed a certificate for other names, is no provider answering: 502
+					// NO_PROVIDER_ANSWER.
+					require.Equal(t, http.StatusBadGateway, resp.StatusCode, text)
+					require.Equal(t, "No provider answered this request.", requireRESTRouterReply(t, respBody, resp.Header.Get(common.GUID_HEADER_NAME), RouterReplyNoProviderAnswer))
+					for _, transport := range []string{failure.kind, "write tcp", "http request failed", "x509"} {
+						require.NotContains(t, text, transport, "the reply names no transport text")
+					}
+					return
+				}
+				if req.apiInterface == spectypes.APIInterfaceJsonRPC || req.apiInterface == spectypes.APIInterfaceTendermintRPC {
+					// MAG-5247: the router's own JSON-RPC error, the same rule as REST's: 502
+					// NO_PROVIDER_ANSWER, one sentence, no transport text, the guid of Router-Guid.
+					require.Equal(t, http.StatusBadGateway, resp.StatusCode, text)
+					wantID := "42"
+					if req.method == http.MethodGet {
+						wantID = "-1"
+					}
+					require.Equal(t, "No provider answered this request.", requireJSONRPCRouterReply(t, resp.Header, respBody, wantID, RouterReplyNoProviderAnswer))
+					for _, transport := range []string{failure.kind, "write tcp", "http request failed", "x509"} {
+						require.NotContains(t, text, transport, "the reply names no transport text")
+					}
+					return
 				}
 				require.Contains(t, text, failure.kind, "the kind of failure stays")
 				require.Regexp(t, `(?i)guid`, text, "the reply carries the guid the full text is logged under")

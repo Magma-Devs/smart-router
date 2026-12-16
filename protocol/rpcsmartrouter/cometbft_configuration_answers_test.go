@@ -330,20 +330,41 @@ func TestCometBFTConfigurationAnswersOverGETAreNotScored(t *testing.T) {
 }
 
 // The control: the same harness with no data is NODE_INTERNAL_ERROR, so it does see a strike when
-// there is one.
+// there is one. That error object is the node's own document, so its strike is held until another
+// provider answers the same read (MAG-5867): three nodes that all fail strike none, and beside a
+// backup that answers each failing node is struck.
 func TestCometBFTConfigurationAnswers_ControlSeesAStrike(t *testing.T) {
 	rand.InitRandomSeed()
-	benchAfter(t, 1)
-	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "COSMOSHUB")
-	nodes, _ := threeCometBFTNodes(t, cometBFTInternalError("could not decode results for height 5"))
-	_, endpoints, _ := sendToCometBFTNodes(t, "COSMOSHUB", `{"jsonrpc":"2.0","id":1,"method":"block_results","params":{"height":"5"}}`, optimizer, nodes...)
-	struck := 0
-	for _, endpoint := range endpoints {
-		if endpoint.ConnectionRefusals > 0 {
-			struck++
+	const blockResults = `{"jsonrpc":"2.0","id":1,"method":"block_results","params":{"height":"5"}}`
+	const blockResultsAnswer = `{"jsonrpc":"2.0","id":1,"result":{"height":"5","txs_results":null}}`
+	struckOf := func(endpoints []*routersession.Endpoint) int {
+		struck := 0
+		for _, endpoint := range endpoints {
+			if endpoint.ConnectionRefusals > 0 {
+				struck++
+			}
 		}
+		return struck
 	}
-	require.Positive(t, struck, "the node failing to read what it keeps is still its fault")
+	t.Run("held while no other provider answers", func(t *testing.T) {
+		benchAfter(t, 1)
+		optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "COSMOSHUB")
+		nodes, hits := threeCometBFTNodes(t, cometBFTInternalError("could not decode results for height 5"))
+		_, endpoints, _ := sendToCometBFTNodes(t, "COSMOSHUB", blockResults, optimizer, nodes...)
+		require.Positive(t, hits.Load())
+		require.Zero(t, struckOf(endpoints), "no provider answered the read, so no strike counts")
+	})
+	t.Run("struck once a backup answers", func(t *testing.T) {
+		benchAfter(t, 1)
+		optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "COSMOSHUB")
+		nodes, _ := threeCometBFTNodes(t, cometBFTInternalError("could not decode results for height 5"))
+		var answered atomic.Int64
+		_, endpoints, _ := sendToCometBFTTiers(t, "COSMOSHUB", blockResults, optimizer, nodes,
+			[]string{cometBFTNode(t, http.StatusOK, blockResultsAnswer, &answered)})
+		require.Positive(t, answered.Load(), "the backup answered the read")
+		require.Equal(t, 3, struckOf(endpoints[:3]), "the node failing to read what it keeps is still its fault")
+		require.Zero(t, endpoints[3].ConnectionRefusals, "the backup that answered takes no strike")
+	})
 }
 
 // A Cosmos SDK node passes the same answers on through its gRPC-gateway as a 500, with CometBFT's

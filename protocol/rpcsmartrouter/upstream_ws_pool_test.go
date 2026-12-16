@@ -103,11 +103,12 @@ func TestUpstreamWSPool_AReconnectRacingCloseLeavesNoSocketOpen(t *testing.T) {
 }
 
 // TestUpstreamWSPool_ADialToAnUpstreamThatNeverAnswersTimesOut pins the WebSocket dial
-// deadline. The pool dials under its lock when it scales up, and the WebSocket dial had no
-// deadline of its own: a node that accepts the connection and never answers the upgrade held
-// the lock for as long as the subscribing caller's context allowed, and every subscribe and
-// release on the endpoint waited behind it. The gRPC pool bounds the same dial with its
-// connection timeout.
+// deadline. The WebSocket dial had no deadline of its own: a node that accepts the connection
+// and never answers the upgrade held the dial for as long as the subscribing caller's context
+// allowed, and while the pool dialed under its lock, every subscribe and release on the endpoint
+// waited behind it. The pool dials off its lock now, and the dial runs on the pool's behalf rather
+// than on that caller's context, so the deadline is all that ends it, for every caller sharing it.
+// The gRPC pool bounds the same dial with its connection timeout.
 func TestUpstreamWSPool_ADialToAnUpstreamThatNeverAnswersTimesOut(t *testing.T) {
 	upstream := newStallingWSUpstream(t)
 	pool := NewUpstreamWSPool(&common.NodeUrl{Url: upstream.url})

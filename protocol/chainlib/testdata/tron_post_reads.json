@@ -1,0 +1,109 @@
+{
+  "proposal": {
+    "title": "Tron REST reads by POST (test data)",
+    "description": "TRX from lava-specs tron.json, trimmed to its REST POST collection: two reads (getnowblock, getblockbynum) and one write (broadcasttransaction), with the GET_BLOCKNUM and GET_BLOCK_BY_NUM directives. Used by the MAG-5254 redirect tests: java-tron serves its HTTP API reads by POST.",
+    "specs": [
+      {
+        "index": "TRX",
+        "name": "Tron Mainnet",
+        "enabled": true,
+        "block_distance_for_finalized_data": 20,
+        "blocks_in_finalization_proof": 3,
+        "average_block_time": 3000,
+        "allowed_block_lag_for_qos_sync": 4,
+        "imports": [],
+        "api_collections": [
+          {
+            "enabled": true,
+            "collection_data": {
+              "api_interface": "rest",
+              "internal_path": "",
+              "type": "POST",
+              "add_on": ""
+            },
+            "apis": [
+              {
+                "name": "/wallet/broadcasttransaction",
+                "block_parsing": {
+                  "parser_arg": [
+                    "latest"
+                  ],
+                  "parser_func": "DEFAULT"
+                },
+                "compute_units": 10,
+                "enabled": true,
+                "category": {
+                  "deterministic": false,
+                  "stateful": 1
+                }
+              },
+              {
+                "name": "/wallet/getnowblock",
+                "block_parsing": {
+                  "parser_arg": [
+                    "latest"
+                  ],
+                  "parser_func": "DEFAULT"
+                },
+                "compute_units": 20,
+                "enabled": true,
+                "category": {
+                  "deterministic": true,
+                  "stateful": 0
+                }
+              },
+              {
+                "name": "/wallet/getblockbynum",
+                "block_parsing": {
+                  "parser_arg": [
+                    "0",
+                    "num"
+                  ],
+                  "parser_func": "PARSE_CANONICAL"
+                },
+                "compute_units": 20,
+                "enabled": true,
+                "category": {
+                  "deterministic": true,
+                  "stateful": 0
+                }
+              }
+            ],
+            "headers": [],
+            "inheritance_apis": [],
+            "parse_directives": [
+              {
+                "function_tag": "GET_BLOCK_BY_NUM",
+                "function_template": "{\"num\":%d}",
+                "result_parsing": {
+                  "parser_arg": [
+                    "0",
+                    "blockID"
+                  ],
+                  "parser_func": "PARSE_CANONICAL"
+                },
+                "api_name": "/wallet/getblockbynum"
+              },
+              {
+                "function_template": "{}",
+                "function_tag": "GET_BLOCKNUM",
+                "result_parsing": {
+                  "parser_arg": [
+                    "0",
+                    "block_header",
+                    "raw_data",
+                    "number"
+                  ],
+                  "parser_func": "PARSE_CANONICAL"
+                },
+                "api_name": "/wallet/getnowblock"
+              }
+            ],
+            "verifications": [],
+            "extensions": []
+          }
+        ]
+      }
+    ]
+  }
+}

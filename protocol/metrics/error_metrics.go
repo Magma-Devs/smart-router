@@ -41,8 +41,8 @@ func InitErrorMetrics() {
 		// ergonomics: "rate of retryable errors by chain" needs no join against a mapping table.
 		//
 		// Each failed attempt is counted once, by its sender; each node error reply a relay processor
-		// reads, once, by the results manager; and a REST request refused for a method the spec does not
-		// declare, once, by the REST listener (common.CreateRestMethodNotFoundError). docs/METRICS.md
+		// reads, once, by the results manager; and a REST request refused for its method or its path,
+		// once, by the REST listener (chainlib's logRESTRequestRefused). docs/METRICS.md
 		// names the attempts and replies counted nowhere. source is who sent the attempt
 		// (common.ErrorSource). Only client is a client's own attempt: the SLA queries and the dashboard's
 		// error pivots read source=~"client|", where "" matches a router before v1.7.4, and

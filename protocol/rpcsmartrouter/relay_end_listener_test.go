@@ -144,7 +144,7 @@ func TestRelayEnd_GRPCListener(t *testing.T) {
 				require.Error(t, err)
 				// A name no provider of the router carries is the caller's to fix (MAG-3800).
 				require.Equal(t, codes.InvalidArgument, status.Code(err), "%v", err)
-				require.Equal(t, routersession.SelectedProviderNotConfiguredError.Error(), status.Convert(err).Message())
+				require.Equal(t, routersession.SelectedProviderNotConfiguredError.Error()+".", status.Convert(err).Message())
 				require.NotEmpty(t, trailer.Get(common.GUID_HEADER_NAME), "the refusal carries the request id")
 			}
 
@@ -161,15 +161,18 @@ func TestRelayEnd_GRPCListener(t *testing.T) {
 
 // MAG-5076 on gRPC: a call pinned to a name the router does not have, or to a configured provider it
 // cannot use, is refused before any provider is asked, and its trailers carry the request's headers.
+// The first is the caller's mistake, INVALID_ARGUMENT, REQUEST_REFUSED (decision D14); the second a
+// pinned provider that cannot be asked, UNAVAILABLE, PROVIDER_UNAVAILABLE (decision D16, MAG-5131).
 func TestGRPCListener_ARefusedPinCarriesTheRequestHeaders_MAG5076(t *testing.T) {
 	client := startRelayEndGRPCRouter(t, `{"name": "`+relayEndGRPCMethod+`", "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": 0}}`, startStalledReflectionNode(t))
 	for _, tc := range []struct {
-		pin     string
-		code    codes.Code
-		message string
+		pin         string
+		code        codes.Code
+		routerError chainlib.RouterReplyCode
+		message     string
 	}{
-		{"node-z", codes.InvalidArgument, routersession.SelectedProviderNotConfiguredError.Error()}, // a name the router does not have (MAG-3800)
-		{"node-y", codes.Unknown, "Selected provider not available"},                                // configured, in no pool
+		{"node-z", codes.InvalidArgument, chainlib.RouterReplyRequestRefused, routersession.SelectedProviderNotConfiguredError.Error() + "."}, // a name the router does not have (MAG-3800)
+		{"node-y", codes.Unavailable, chainlib.RouterReplyProviderUnavailable, "Selected provider not available"},                             // configured, in no pool
 	} {
 		t.Run(tc.pin, func(t *testing.T) {
 			callCtx, callCancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -177,9 +180,8 @@ func TestGRPCListener_ARefusedPinCarriesTheRequestHeaders_MAG5076(t *testing.T) 
 			callCtx = metadata.AppendToOutgoingContext(callCtx, common.SELECT_PROVIDER_HEADER_NAME, tc.pin)
 			var trailer metadata.MD
 			err := client.Invoke(callCtx, "/"+relayEndGRPCMethod, wrapperspb.Int64(5), &wrapperspb.Int64Value{}, grpc.Trailer(&trailer))
-			require.Equal(t, tc.code, status.Code(err), "%v", err)
+			requireGRPCRouterReply(t, err, trailer, tc.code, tc.routerError)
 			require.Equal(t, tc.message, status.Convert(err).Message(), "the refusal's own sentence")
-			require.NotEmpty(t, trailer.Get(common.GUID_HEADER_NAME), "the refusal carries no router-guid")
 			require.Equal(t, []string{relayEndGRPCMethod}, trailer.Get(common.USER_REQUEST_TYPE))
 			require.Empty(t, trailer.Get(common.PROVIDER_ADDRESS_HEADER_NAME), "no provider was asked")
 		})
@@ -214,6 +216,13 @@ func grpcTestCollection(addOn, apis string) string {
 // startGRPCRouterWithCollections is startRelayEndGRPCRouterFor with the spec's api collections given
 // whole (grpcTestCollection, comma-separated). The one upstream declares no add-on.
 func startGRPCRouterWithCollections(t *testing.T, chainID, collections, nodeAddr string) *grpc.ClientConn {
+	t.Helper()
+	return startGRPCRouterConfigured(t, chainID, collections, nodeAddr, nil)
+}
+
+// startGRPCRouterConfigured is startGRPCRouterWithCollections with configure, when not nil, applied to
+// the router before its listener starts.
+func startGRPCRouterConfigured(t *testing.T, chainID, collections, nodeAddr string, configure func(*RPCSmartRouterServer)) *grpc.ClientConn {
 	t.Helper()
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
@@ -251,6 +260,9 @@ func startGRPCRouterWithCollections(t *testing.T, chainID, collections, nodeAddr
 		consistencyConfig:  relaycore.DefaultConsistencyValidationConfig(),
 		sessionManager:     csm,
 		rpcSmartRouterLogs: logs,
+	}
+	if configure != nil {
+		configure(server)
 	}
 
 	listenEndpoint := &routersession.RPCEndpoint{NetworkAddress: "127.0.0.1:0", ChainID: chainID, ApiInterface: spectypes.APIInterfaceGrpc}
