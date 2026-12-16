@@ -1,6 +1,9 @@
 package common
 
 import (
+	"encoding/json"
+	"net/http"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -80,5 +83,34 @@ func TestSolanaMinus32009IsANotFoundRow(t *testing.T) {
 		class, ok := ClassOfFlags(verdict)
 		require.True(t, ok)
 		require.Equal(t, spectypes.ErrorClassC3, class, "not C2, the caller's")
+	}
+}
+
+// MAG-6412: -32009's words under a JSON-RPC request error are the request's. agave answers a
+// parameter it cannot parse with -32602 and quotes it ("Invalid params: invalid type: string
+// \"<the parameter>\", expected u64.", jsonrpc-core 18 core/src/types/params.rs:28), and -32700 and
+// -32600 describe the request too. Such a reply gets the verdict the generic row for its code gives
+// it, inside a 200 or a 500, and is no not-found row. Under any other code, or none, the words are
+// still -32009's: a vendor that rewrites the code (-32000) keeps the not-found row.
+func TestSolanaMinus32009WordsUnderARequestErrorAreTheRequests(t *testing.T) {
+	const quoted = `Invalid params: invalid type: string "was skipped, or missing in long-term storage", expected u64.`
+	for code, want := range map[int]*RouterError{
+		-32700: RouterErrorUserParseError,
+		-32600: RouterErrorUserInvalidRequest,
+		-32602: RouterErrorUserInvalidParams,
+	} {
+		for _, status := range []int{http.StatusOK, http.StatusInternalServerError} {
+			record := ErrorRecord{Interface: spectypes.APIInterfaceJsonRPC, Status: status, Code: json.Number(strconv.Itoa(code)), Text: quoted}
+			verdict := ClassifyRecord(ChainFamilySolana, record)
+			require.Same(t, want, verdict, "code %d, status %d: verdict %s", code, status, verdict.Name)
+			require.Same(t, ClassifyRecord(ChainFamilyUnknown, record), verdict, "code %d, status %d: the generic row's verdict", code, status)
+			require.False(t, IsNotFoundRow(verdict), "code %d, status %d", code, status)
+		}
+	}
+	const message = "Slot 397535724 was skipped, or missing in long-term storage"
+	for _, code := range []any{json.Number("-32009"), json.Number("-32000"), json.Number("-32603"), nil} {
+		verdict := ClassifyRecord(ChainFamilySolana, ErrorRecord{Interface: spectypes.APIInterfaceJsonRPC, Status: http.StatusOK, Code: code, Text: message})
+		require.Same(t, RouterErrorChainSolanaMissingLongTerm, verdict, "code %v", code)
+		require.True(t, IsNotFoundRow(verdict), "code %v", code)
 	}
 }
