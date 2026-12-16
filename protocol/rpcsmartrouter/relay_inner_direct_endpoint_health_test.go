@@ -25,12 +25,11 @@ import (
 // neither direction.
 
 // benchAfter pins the disable threshold for one test and restores it. Low, so a case can cross the
-// threshold in a readable number of relays.
+// threshold in a readable number of relays. It goes through the threshold's atomic override, never
+// the var: a relay goroutine an earlier test left running may still read the threshold.
 func benchAfter(t *testing.T, value uint64) {
 	t.Helper()
-	original := routersession.MaxConsecutiveConnectionAttempts
-	t.Cleanup(func() { routersession.MaxConsecutiveConnectionAttempts = original })
-	routersession.MaxConsecutiveConnectionAttempts = value
+	t.Cleanup(routersession.SwapBenchAfterForTest(value))
 }
 
 // directRelayHarness wires one endpoint to one upstream through the real relay path.

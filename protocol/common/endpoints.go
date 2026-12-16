@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -45,12 +46,28 @@ const (
 	// can compute it from the request with the chain's formula: EVM's keccak-256 of the raw
 	// transaction, Solana's first signature (MAG-5232), Sui's digest (MAG-5122).
 	TX_HASH_HEADER_NAME = "Router-Tx-Hash"
+	// ROUTER_ERROR_HEADER_NAME carries, in the trailers of a reply the gRPC listener writes itself to a
+	// call, the router error's name: one of chainlib.RouterReplyCodes, the names JSON-RPC publishes in
+	// error.data.router_error (MAG-5131; Part I R-C). The reply's status carries the same name as the
+	// reason of a google.rpc.ErrorInfo detail, for a client that reads status details; the trailer is
+	// for one that cannot (gRPC-Web, Node.js). A node's reply the router passes on never carries it,
+	// so it tells the router's reply from a node's with the same status. An open server stream the
+	// router ends itself does not carry it yet, nor does the health service's NOT_FOUND for an
+	// unknown service name (grpcproxy.RouterReplyError lists the replies that do).
+	ROUTER_ERROR_HEADER_NAME = "Router-Error"
 	// WRITE_REPLY_PER_REQUEST names the shape of the router's own reply to a JSON-RPC or Tendermint
 	// RPC batch that holds a write (MAG-5232): a batch reply, each request with an id answered under
 	// its id by its kind, a write with the outcome reply and a read with the router's no-answer error.
 	// No reply carries the value: a router source that declares it is a build that answers a batch so,
 	// which a test suite reading this file can tell apart from one that does not.
 	WRITE_REPLY_PER_REQUEST = "per-request"
+	// WRITE_BATCH_READ_REPLY_COMPACT names the shape of a read's object in that batch reply (MAG-5939):
+	// a compact JSON-RPC error, its code, a short sentence about the request, and data with
+	// router_error alone (the code's name), on a WebSocket frame the guid too. Each write's object is
+	// the full outcome reply, write_outcome and guid among its data. On HTTP the batch's guid is in
+	// Router-Guid. No reply carries the value: a router source that declares it is a build that answers
+	// a batch so, which a test suite reading this file can tell apart from one that does not.
+	WRITE_BATCH_READ_REPLY_COMPACT = "compact"
 	// WRITE_ANSWER_FORWARDED_ALLOWLIST names the rule that reads a JSON-RPC or Tendermint RPC write
 	// copy's reply under a status other than a 2xx, 401, 402, 403 and 429 (MAG-5232): it is the node's
 	// answer, which goes back as it came, only when the registry flags its verdict
@@ -104,9 +121,20 @@ const (
 	// router-select-provider is a strict pin: the named provider answers or the request fails, with
 	// no retry, hedge or consistency-gate reroute on another provider (MAG-5711). router-stickiness
 	// is always strict, and this header does not loosen it.
-	SELECT_PROVIDER_ALLOW_RETRY_HEADER_NAME       = "router-select-provider-allow-retry"
-	CROSS_VALIDATION_HEADER_MAX_PARTICIPANTS      = "router-cross-validation-max-participants"
-	CROSS_VALIDATION_HEADER_AGREEMENT_THRESHOLD   = "router-cross-validation-agreement-threshold"
+	SELECT_PROVIDER_ALLOW_RETRY_HEADER_NAME     = "router-select-provider-allow-retry"
+	CROSS_VALIDATION_HEADER_MAX_PARTICIPANTS    = "router-cross-validation-max-participants"
+	CROSS_VALIDATION_HEADER_AGREEMENT_THRESHOLD = "router-cross-validation-agreement-threshold"
+	// CROSS_VALIDATION_HEADER_GROUPS names the provider groups (group-label values, separated by
+	// commas) a cross-validated request may ask. A provider of any other group, primary or backup,
+	// is left out of that request, the way router-providers-block leaves a named provider out. It
+	// changes who can be asked and nothing else: the two numbers and an operator's policy apply
+	// to the providers that remain. On a request that is not cross-validated it is refused, so a
+	// caller never takes an answer from any provider for a filtered one. The exception is where the
+	// caller's cross-validation headers are ignored altogether, a method in the stateful category, a
+	// method with forbid-caller-cv and a subscription: there this header is ignored with them. The
+	// caller tells by router-cross-validation-all-providers on the reply, which lists the providers
+	// asked: it is absent, or it lists a provider outside the named groups (MAG-6214).
+	CROSS_VALIDATION_HEADER_GROUPS                = "router-cross-validation-groups"
 	CROSS_VALIDATION_ALL_PROVIDERS_HEADER_NAME    = "router-cross-validation-all-providers"
 	CROSS_VALIDATION_STATUS_HEADER_NAME           = "router-cross-validation-status"
 	CROSS_VALIDATION_AGREEING_PROVIDERS_HEADER    = "router-cross-validation-agreeing-providers"
@@ -129,6 +157,12 @@ const (
 	DEFAULT_HEALTH_PATH                                       = "/router/health"
 	MAXIMUM_ALLOWED_TIMEOUT_EXTEND_MULTIPLIER_BY_THE_CONSUMER = 4
 )
+
+// FORCE_CACHE_REFRESH_SKIPS names what a request carrying FORCE_CACHE_REFRESH_HEADER_NAME skips: the
+// cache lookup and the cache write, so a refresh changes nothing another caller is served
+// (MAG-1765). Nothing in the router reads it. A test suite reads its declaration in a router's
+// source to tell a build with this contract from an older one, whose refresh still wrote.
+const FORCE_CACHE_REFRESH_SKIPS = "lookup and write"
 
 // Legacy cached node-error marker. Cache writers from the upstream lineage embed this exact JSON
 // fragment as the Error_GUID value when storing a node-error payload; on a cache hit
@@ -194,6 +228,7 @@ var SPECIAL_DIRECTIVE_HEADERS = map[string]struct{}{
 	INTERNAL_PROBE_HEADER_NAME:                  {},
 	CROSS_VALIDATION_HEADER_MAX_PARTICIPANTS:    {},
 	CROSS_VALIDATION_HEADER_AGREEMENT_THRESHOLD: {},
+	CROSS_VALIDATION_HEADER_GROUPS:              {},
 }
 
 type UserData struct {
@@ -270,14 +305,14 @@ func (nurl *NodeUrl) UpstreamAcceptEncoding() string {
 // ValidateAcceptEncoding refuses an accept-encoding the router does not implement.
 // An unknown value is an error rather than identity: whoever set it expects the
 // upstream to compress, and a silent identity would make any measurement of it
-// read as "no difference".
+// read as "no difference". The error names the url by its fingerprint (URLFingerprint).
 func (nurl *NodeUrl) ValidateAcceptEncoding() error {
 	switch strings.ToLower(strings.TrimSpace(nurl.AcceptEncoding)) {
 	case "", AcceptEncodingIdentity, AcceptEncodingGzip:
 		return nil
 	}
 	return fmt.Errorf("node url %s: unsupported accept-encoding %q, use %q or %q",
-		nurl.UrlStr(), nurl.AcceptEncoding, AcceptEncodingIdentity, AcceptEncodingGzip)
+		URLFingerprint(nurl.Url), nurl.AcceptEncoding, AcceptEncodingIdentity, AcceptEncodingGzip)
 }
 
 // SkipVerificationsWildcard is the sentinel a node-url's skip-verifications list can carry
@@ -461,12 +496,21 @@ type GrpcConfig struct {
 	// "reflection" or "hybrid".
 	// Default: 5s
 	//
-	// It is also how long the router remembers what the node does not describe: a service the
-	// node said it does not describe ("reflection" and "hybrid"), and a method missing from a
-	// service the router has read (every mode, "file" included). Where the node's reflection is
-	// its whole descriptor source, it is also how long a read of the node's service list is used
-	// (see DescriptorSource). A service the node starts describing is found within about one
-	// reflection-timeout.
+	// It is also how long the router remembers what the node does not describe: a service or a
+	// type the node said it does not describe ("reflection" and "hybrid"), and a method missing
+	// from a service the router has read (every mode, "file" included). Where the node's
+	// reflection is its whole descriptor source, it is also how long a read of the node's service
+	// list is used (see DescriptorSource). A service the node starts describing is found within
+	// about one reflection-timeout.
+	//
+	// It also bounds what the router asks a node's reflection. Once the node answers that it
+	// serves no reflection, it is not asked again for one reflection-timeout. A name the node's
+	// service list does not name is looked up one at a time per resolver, each waiting at most
+	// one reflection-timeout for its turn; one that waits longer gets no definition from that
+	// node, and a JSON request is tried on another provider. Each url has two resolvers, the
+	// unary connection's and the subscription stream pool's, so a url carries at most two such
+	// lookups at once. A service the node's list names, a name the descriptor set holds, and a
+	// name in a file the router already holds are not held to that.
 	ReflectionTimeout time.Duration `yaml:"reflection-timeout,omitempty" json:"reflection-timeout,omitempty" mapstructure:"reflection-timeout"`
 
 	// AllowInsecure permits grpc:// (non-TLS) connections.
@@ -496,6 +540,47 @@ func (gc *GrpcConfig) GetReflectionTimeout() time.Duration {
 		return 5 * time.Second
 	}
 	return gc.ReflectionTimeout
+}
+
+// GrpcDescriptorConfig is the descriptor resolution a gRPC node url's grpc-config asks for, as it
+// behaves: its descriptor source, and the descriptor set it reads, if any.
+type GrpcDescriptorConfig struct {
+	Source string
+	Path   string
+}
+
+func (c GrpcDescriptorConfig) String() string {
+	if c.Path == "" {
+		return c.Source
+	}
+	return c.Source + " (" + c.Path + ")"
+}
+
+// EffectiveDescriptorConfig is the descriptor resolution this grpc-config behaves as: its source,
+// and the descriptor set path only where the source reads one ("file" and "hybrid"), cleaned and
+// made absolute, so the same file written two ways ("./x.protoset", "/etc/router/x.protoset" run
+// from /etc/router) is one config. A path a "reflection" url leaves behind is not read, and is
+// not part of it. "hybrid" with no path runs as reflection alone (HybridWithoutPath), and is that.
+func (gc *GrpcConfig) EffectiveDescriptorConfig() GrpcDescriptorConfig {
+	if gc.HybridWithoutPath() {
+		return GrpcDescriptorConfig{Source: GrpcDescriptorSourceReflection}
+	}
+	effective := GrpcDescriptorConfig{Source: gc.GetDescriptorSource()}
+	if gc == nil || !gc.NeedsDescriptorFile() || gc.DescriptorSetPath == "" {
+		return effective
+	}
+	effective.Path = filepath.Clean(gc.DescriptorSetPath)
+	if absolute, err := filepath.Abs(effective.Path); err == nil {
+		effective.Path = absolute
+	}
+	return effective
+}
+
+// HybridWithoutPath reports a "hybrid" grpc-config with no descriptor-set-path. It runs as
+// reflection alone (DescriptorSourceForNode), as the router always ran it; the router warns of it at
+// boot rather than refusing the url (MAG-5134).
+func (gc *GrpcConfig) HybridWithoutPath() bool {
+	return gc != nil && gc.GetDescriptorSource() == GrpcDescriptorSourceHybrid && gc.DescriptorSetPath == ""
 }
 
 // NeedsDescriptorFile returns true if descriptor source requires a file path
@@ -528,8 +613,10 @@ func (gc *GrpcConfig) Validate() error {
 	}
 
 	// Validate descriptor path is provided when needed
-	if gc.NeedsDescriptorFile() && gc.DescriptorSetPath == "" {
-		return utils.FormatError("descriptor-set-path is required when descriptor-source is file or hybrid", nil,
+	// "file" reads nothing else, so it cannot run without a path. "hybrid" without one runs as
+	// reflection alone (HybridWithoutPath), and is not invalid.
+	if source == GrpcDescriptorSourceFile && gc.DescriptorSetPath == "" {
+		return utils.FormatError("descriptor-set-path is required when descriptor-source is file", nil,
 			utils.LogAttr("descriptor_source", source))
 	}
 
@@ -543,14 +630,13 @@ func (gc *GrpcConfig) Validate() error {
 
 // ValidateReflectionTimeout checks the reflection-timeout bounds on their own.
 //
-// Split out of Validate because the request path needs exactly this check and
-// nothing else. GetReflectionTimeout is what budgets gRPC descriptor lookups, so
-// an out-of-bounds value there is not cosmetic: a nanosecond timeout fails every
-// lookup on the endpoint, and a multi-minute one holds a pooled client for that
-// long. Validate as a whole cannot stand in — it also requires a descriptor-set
-// path for "hybrid", which DescriptorSourceForNode deliberately tolerates by
-// degrading to reflection, so calling it from the connection path would reject
-// configurations that work today.
+// Split out of Validate because the connection path needs exactly this check: the
+// rest of Validate, an unknown descriptor-source or "file" with no path, is what
+// loading the descriptor source rejects there (DescriptorSourceForNode).
+// GetReflectionTimeout is what budgets gRPC descriptor lookups, so an out-of-bounds
+// value there is not cosmetic: a nanosecond timeout fails every lookup on the
+// endpoint, and a multi-minute one holds a pooled client for that long. Boot checks
+// the whole of Validate for each gRPC node url (routersession.GRPCConfigRefusals).
 func (gc *GrpcConfig) ValidateReflectionTimeout() error {
 	// Bound what GetReflectionTimeout will actually return, which is the 5s default
 	// for anything <= 0. Rejecting a value the getter never yields would make a
@@ -573,13 +659,22 @@ func (gc *GrpcConfig) ValidateReflectionTimeout() error {
 	return nil
 }
 
+// URLFingerprint names a node url without holding any of it: the first 8 hex digits of its
+// sha256. It is the url label of the per-url series (metrics.URLFingerprint) and the name a log
+// line gives a url where no provider name is in reach (metrics.NodeLogName).
+func URLFingerprint(rawURL string) string {
+	return utils.Digest(rawURL, 4)
+}
+
+// ValidateEndpoint checks a node url's scheme for apiInterface. Its error names the url by its
+// fingerprint (URLFingerprint).
 func ValidateEndpoint(endpoint, apiInterface string) error {
 	switch apiInterface {
 	case spectypes.APIInterfaceRest, spectypes.APIInterfaceGraphQL:
 		parsedUrl, err := url.Parse(endpoint)
 		if err != nil {
-			return utils.FormatError("could not parse node url", err,
-				utils.LogAttr("url", endpoint),
+			return utils.FormatError("could not parse node url", WithNodeAddressAs(err, endpoint, URLFingerprint(endpoint)),
+				utils.LogAttr("endpoint", URLFingerprint(endpoint)),
 				utils.LogAttr("apiInterface", apiInterface),
 			)
 		}
@@ -589,15 +684,15 @@ func ValidateEndpoint(endpoint, apiInterface string) error {
 			return nil
 		default:
 			return utils.FormatError("URL scheme should be (http/https), got: "+parsedUrl.Scheme, nil,
-				utils.LogAttr("url", endpoint),
+				utils.LogAttr("endpoint", URLFingerprint(endpoint)),
 				utils.LogAttr("apiInterface", apiInterface),
 			)
 		}
 	case spectypes.APIInterfaceJsonRPC, spectypes.APIInterfaceTendermintRPC:
 		parsedUrl, err := url.Parse(endpoint)
 		if err != nil {
-			return utils.FormatError("could not parse node url", err,
-				utils.LogAttr("url", endpoint),
+			return utils.FormatError("could not parse node url", WithNodeAddressAs(err, endpoint, URLFingerprint(endpoint)),
+				utils.LogAttr("endpoint", URLFingerprint(endpoint)),
 				utils.LogAttr("apiInterface", apiInterface),
 			)
 		}
@@ -609,7 +704,7 @@ func ValidateEndpoint(endpoint, apiInterface string) error {
 			return nil
 		default:
 			return utils.FormatError("URL scheme should be websocket (ws/wss) or (http/https), got: "+parsedUrl.Scheme, nil,
-				utils.LogAttr("url", endpoint),
+				utils.LogAttr("endpoint", URLFingerprint(endpoint)),
 				utils.LogAttr("apiInterface", apiInterface),
 			)
 		}
@@ -630,7 +725,7 @@ func ValidateEndpoint(endpoint, apiInterface string) error {
 			if err == nil {
 				return nil
 			}
-			return utils.FormatError("invalid grpc URL, usage example: 127.0.0.1:9090 or my-node.com/grpc", nil, utils.Attribute{Key: "apiInterface", Value: apiInterface}, utils.Attribute{Key: "url", Value: endpoint})
+			return utils.FormatError("invalid grpc URL, usage example: 127.0.0.1:9090 or my-node.com/grpc", nil, utils.Attribute{Key: "apiInterface", Value: apiInterface}, utils.Attribute{Key: "endpoint", Value: URLFingerprint(endpoint)})
 		}
 	default:
 		return utils.FormatError("unsupported apiInterface", nil, utils.Attribute{Key: "apiInterface", Value: apiInterface})
@@ -707,19 +802,37 @@ type RelayResult struct {
 	// several providers, so there it is an answer from the start, and counts toward the quorum as
 	// any other reply does.
 	IsNotFoundAnswer bool
+	// HasFailedBatchElement — the reply is a batch with at least one element that is not an answer,
+	// each element read as the sender reads one reply forwarded alone, and the sender did not file it
+	// as a node error: with --batch-node-error-on-any off a success masks its siblings, and under
+	// either value a write batch with an accepted element is an answer. A batch the sender files as a
+	// node error carries IsNodeError instead. Either way the batch is not sent again (Part I R-O), and
+	// is served as the node sent it, with the node-error header, and never cached (MAG-5061 item 3),
+	// the same under both values of the flag. A Tendermint abci_query's application error is an
+	// answer, as one abci_query is: a batch whose failed elements are all such errors sets NeverCached
+	// instead, and carries no header. The flag moves nothing on the provider and nothing reads it for
+	// counting: R-O's per-class side effects are BatchReading's (ticket 5248), and R-0.3 keeps a C2
+	// element from ever counting against it.
+	HasFailedBatchElement bool
 	// IsNodeAtFault — positive evidence the endpoint itself is broken or unable to serve, as
 	// opposed to answering truthfully about a request it cannot satisfy. This is what the
 	// endpoint-health counter reads; see RouterError.EndpointAtFault for why it is not Retryable.
 	IsNodeAtFault bool
+	// Unscored — the reply gives its provider no score sample at all, neither the success arm's
+	// positive one nor the failure arm's negative one, and says why (UnscoredReply, MAG-5248 round
+	// 3). ScoredAsBefore leaves the scoring to the fault-axis flags above.
+	Unscored UnscoredReply
 	// IsOwnVerdict — the sender filed this reply by rows that read its body: its interface's own
-	// rows (a GraphQL read, MAG-5121), a chain's write rows (a Sui write, MAG-4909), or a chain's
-	// row that claims a REST 5xx no status row names (ChainClaimsServerErrorReply). The flags above
-	// are that verdict, so a status-only step must not decide the reply again by its status
-	// (sendRelayToDirectEndpoints).
+	// rows (a GraphQL read, MAG-5121), a chain's write rows (a Sui write, MAG-4909), or the claim of
+	// a JSON REST 500 or a 5xx no status row names (ChainClaimsServerErrorReply). The
+	// flags above are that verdict, so a status-only step must not decide the reply again by its
+	// status (sendRelayToDirectEndpoints).
 	IsOwnVerdict bool
-	// IsChainClaimedServerError — a chain's own row claimed this REST reply under a 5xx no status row
-	// names (ChainClaimsServerErrorReply). The session is then scored by the row's verdict,
-	// as the same answer inside a 2xx would be, not by the status (shouldFailSessionForResult).
+	// IsChainClaimedServerError — this JSON REST reply under a 500 or a 5xx no status row names was
+	// claimed as the node's answer (ChainClaimsServerErrorReply), or this 500 answered a client's
+	// Tendermint GET with the node's JSON-RPC error (uriServerErrorIsNodeReply). The session is then
+	// scored by its verdict, as the same answer inside a 2xx would be, not by the status
+	// (shouldFailSessionForResult).
 	IsChainClaimedServerError bool
 	// IsSlotAlreadyUsed — the reply says the write's nonce or sequence is already used, read by the
 	// slot-already-used signatures (IsSlotAlreadyUsed in slot_already_used.go; PRD §5.2, MAG-5593)
@@ -733,7 +846,7 @@ type RelayResult struct {
 	// above are today's verdict from the same reading; the spec rows (MAG-5606) match these.
 	ErrorRecords []ErrorRecord
 	// ClientFacing is what the listener shows the caller when the relay ends in a protocol error:
-	// the upstream's own answer when it gave one, else the leaf cause (MAG-4218).
+	// the upstream's own answer when it gave one, else the kind of failure (MAG-4218, MAG-5200).
 	ClientFacing *ClientFacingError
 	// CacheLookup is what each cache tier did on the attempt that produced this result,
 	// surfaced to the caller as Router-Cache-Tier / Router-Cache-Outcome when the request
@@ -744,6 +857,32 @@ type RelayResult struct {
 	// AttemptLatency is how long the upstream attempt behind this result took; zero when no
 	// upstream was asked (a cache hit, a result the router built itself).
 	AttemptLatency time.Duration
+	// FromUnverifiedURL — the result came from a url verification holds out of rotation, because a
+	// check it could not run left nothing to prove the url serves the chain (MAG-5134). Its reply is
+	// served to the caller and never cached, by whichever path writes the cache.
+	FromUnverifiedURL bool
+	// NeverCached — the reply is an answer that must not be written to the cache: a Tendermint
+	// abci_query whose result.response.code is not 0 and that no chain row marks not found or behind
+	// (MAG-5248 item 10). The application said no, which is an answer, but another moment's state may
+	// say yes.
+	NeverCached bool
+	// BatchReading is a JSON-RPC or Tendermint RPC read batch's reply read element by element, each
+	// by its own verdict (rulebook Part I R-O; MAG-5248 item 8), when an element failed. The flags
+	// above are its worst element's verdict, the attempt's kind. The results manager files the reply
+	// under that verdict, as its sender read it, and the classes the other elements hold add their
+	// side effects once: a provider fault beside a rate limit still counts toward N
+	// (BatchReading.HoldsProviderFault), and a rate limit among answers is no attempt refused for rate,
+	// so the batch is not sent again for it (BatchReading.Mixed). Nil on every other reply.
+	BatchReading *BatchReading
+	// UnpairedReply is why the JSON-RPC sender found that this read's 2xx batch reply is not the
+	// batch's shape: its element count or ids are not the batch's (JSONRPCBatchReplyMismatch), as
+	// geth's array of one -32600 for a batch over its limit, an element under an id the batch did not
+	// send, or a short array of results. Rulebook Part I R-O makes that C5, the provider's fault,
+	// whatever the reply's elements say, and only the sender holds the batch it sent, so the results
+	// manager files it under NODE_MALFORMED_REPLY without reading the bytes (MAG-5248). The reply is
+	// still the node's, served when no provider answers (R-A, R-K). Nil on every other reply. Ticket
+	// 5279 sets the same field for a reply that does not pair with the ids the router sent.
+	UnpairedReply error
 	// ReplyCheck is the sender's record that it read Reply.Data for a node error and found none,
 	// so the results manager does not read a multi-megabyte reply a second time (MAG-5810). Set it
 	// with MarkReplyCheckedClean and read it with ReplyCheckedClean; a code path that copies a
@@ -821,6 +960,7 @@ func (rr *RelayResult) applyClassification(classification NodeErrorClassificatio
 	rr.IsDataScope = classification.IsDataScope
 	rr.IsNodeCapability = classification.IsNodeCapability
 	rr.IsNodeAtFault = classification.IsNodeAtFault
+	rr.Unscored = classification.Unscored
 }
 
 func (rr *RelayResult) GetReply() *pairingtypes.RelayReply {

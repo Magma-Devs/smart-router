@@ -78,7 +78,8 @@ func TestGRPCListener_JSONRequestsTheMethodCannotReadAreRefusedAndLeaveEveryProv
 				} else {
 					// Refused when it is sent, and not retried: every node that describes the method
 					// refuses it the same way. A read ends on its one attempt; a write is sent to every
-					// provider once, as any write is.
+					// provider once, as any write is. Each attempt is not_sent, with the caller's
+					// verdict and no send (MAG-5134), and the relay was rejected before dispatch.
 					attempts, isList := relayEndField(t, events[0], "attempts").([]any)
 					require.True(t, isList, "%s %s: relay_end lists the attempts", method, name)
 					want := 1
@@ -86,6 +87,16 @@ func TestGRPCListener_JSONRequestsTheMethodCannotReadAreRefusedAndLeaveEveryProv
 						want = providers
 					}
 					require.Len(t, attempts, want, "%s %s: the refusal is not retried", method, name)
+					require.Equal(t, relayOutcomeRejectedBeforeDispatch, outcome, "%s %s: no upstream was asked", method, name)
+					require.Equal(t, common.RouterErrorUserInvalidParams.Name, relayEndField(t, events[0], "error_code"), "%s %s", method, name)
+					for _, raw := range attempts {
+						attempt, isObject := raw.(map[string]any)
+						require.True(t, isObject)
+						require.Equal(t, attemptOutcomeNotSent, attempt["outcome"], "%s %s: never sent", method, name)
+						require.Equal(t, common.RouterErrorUserInvalidParams.Name, attempt["error_code"], "%s %s: the caller's mistake", method, name)
+						require.NotContains(t, attempt, "batch", "%s %s", method, name)
+						require.NotContains(t, attempt, "sent_ms", "%s %s", method, name)
+					}
 				}
 			}
 		}
@@ -185,9 +196,10 @@ func TestGRPCListener_JSONRequestsTheConversionCannotReadAreNotCountedAsEndpoint
 
 // A write's attempt the router gave up on before the request reached the node settles that endpoint,
 // for either error that stops it there: no definition of the method (MAG-5675), or a request the
-// method's message cannot read (MAG-5676). Each is read by the error itself: the relay processor
-// files a protocol error by its text, and texts like these read UNKNOWN_ERROR, which may have reached
-// the node. An error nothing classifies still leaves the write's outcome unknown.
+// method's message cannot read (MAG-5676). Each is read by the error itself. The relay processor files
+// such an attempt by its sender's verdict, which says it did not reach the node (MAG-5134); its text
+// would read UNKNOWN_ERROR, which may have. An error nothing classifies still leaves the write's
+// outcome unknown.
 func TestUnclearWriteOutcomeFor_AnAttemptNeverSentSettlesItsEndpoint(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -207,8 +219,12 @@ func TestUnclearWriteOutcomeFor_AnAttemptNeverSentSettlesItsEndpoint(t *testing.
 
 			_, _, protocolErrors := processor.GetResultsData()
 			require.Len(t, protocolErrors, 1)
-			require.Same(t, common.RouterErrorUnknown, protocolErrors[0].RouterError, "the text alone reads UNKNOWN_ERROR")
-			require.True(t, protocolErrors[0].RouterError.MayHaveReachedNode, "which may have reached the node")
+			if tc.wantUnclear {
+				require.Same(t, common.RouterErrorUnknown, protocolErrors[0].RouterError, "the control's text reads UNKNOWN_ERROR")
+				require.True(t, protocolErrors[0].RouterError.MayHaveReachedNode, "which may have reached the node")
+			} else {
+				require.False(t, protocolErrors[0].RouterError.MayHaveReachedNode, "filed by its verdict, which did not reach the node")
+			}
 
 			unclear := unclearWriteOutcomeFor(msg, processor)
 			if tc.wantUnclear {

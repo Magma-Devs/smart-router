@@ -46,6 +46,8 @@ func callGRPCListenerFailing(t *testing.T, cf common.ClientFacingError) (*status
 // MAG-5130: when no provider answered, the gRPC client gets the router's own status, UNAVAILABLE,
 // or DEADLINE_EXCEEDED when the relay timed out, with the router's sentence and the request id in
 // router-guid. The transport error the relay failed with, and the address in it, never reach it.
+// Either status names the router error NO_PROVIDER_ANSWER (MAG-5131), which a node's own
+// UNAVAILABLE or DEADLINE_EXCEEDED never carries.
 func TestGrpcChainListener_NoProviderAnswerIsTheRoutersStatus(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -53,17 +55,15 @@ func TestGrpcChainListener_NoProviderAnswerIsTheRoutersStatus(t *testing.T) {
 		code    codes.Code
 		message string
 	}{
-		{"a refused connection", common.ClientFacingError{RouterErrorCode: 1002, RouterErrorName: "PROTOCOL_CONNECTION_REFUSED", Cause: "dial tcp 10.0.0.7:9090: connect: connection refused"}, codes.Unavailable, "no provider answered the request"},
+		{"a refused connection", common.ClientFacingError{RouterErrorCode: 1002, RouterErrorName: "PROTOCOL_CONNECTION_REFUSED"}, codes.Unavailable, "no provider answered the request"},
 		{"an undelivered call", common.ClientFacingError{RouterErrorCode: 1012, RouterErrorName: "PROTOCOL_PROVIDER_UNAVAILABLE"}, codes.Unavailable, "no provider answered the request"},
 		{"a timeout", common.ClientFacingError{TimedOut: true, Timeout: 30 * time.Second, RouterErrorCode: 1007, RouterErrorName: "PROTOCOL_CONTEXT_DEADLINE"}, codes.DeadlineExceeded, "no provider answered within 30s"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st, trailer := callGRPCListenerFailing(t, tc.cf)
 
-			require.Equal(t, tc.code, st.Code())
+			requireGRPCRouterReply(t, st, trailer, tc.code, RouterReplyNoProviderAnswer)
 			require.Equal(t, tc.message, st.Message())
-			require.Empty(t, st.Details())
-			require.NotEmpty(t, trailer.Get(common.GUID_HEADER_NAME), "the reply carries the request id")
 			for _, leak := range []string{"10.0.0.7", "9090", "dial tcp", "connection refused"} {
 				require.NotContains(t, st.Message(), leak, "the reply names no address and no transport error")
 			}

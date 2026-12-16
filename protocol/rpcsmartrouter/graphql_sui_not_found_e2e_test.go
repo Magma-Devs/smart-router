@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
@@ -164,7 +165,10 @@ func TestSuiGraphQLRelay_NullTransactionUnderCrossValidation(t *testing.T) {
 			})
 			require.NoError(t, sendErr)
 			require.NotNil(t, result.Reply)
-			require.Equal(t, []int64{1, 1, 1}, loadSuiLookupHits(hits), "one copy per provider")
+			// The reply leaves once two agree, and the third copy may still be on its way to its provider.
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
+				assert.Equal(c, []int64{1, 1, 1}, loadSuiLookupHits(hits), "one copy per provider")
+			}, 5*time.Second, 5*time.Millisecond)
 			require.Equal(t, http.StatusOK, result.StatusCode)
 			require.Empty(t, result.CrossValidationFailureReason)
 			require.GreaterOrEqual(t, result.CrossValidation, 2, "served by a quorum")

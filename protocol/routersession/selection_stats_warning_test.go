@@ -51,7 +51,7 @@ func TestSelectProviderAddresses_WarnsOnMissingSelectionStats(t *testing.T) {
 			var picked []string
 			records := captureLogs(t, func() {
 				var err error
-				picked, err = csm.getValidProviderAddresses(context.Background(), 1, map[string]struct{}{}, nil, 10, 100, "", nil, nil, common.NO_STATE, tc.stickiness, "")
+				picked, err = csm.getValidProviderAddresses(context.Background(), 1, map[string]struct{}{}, nil, 10, 100, "", nil, nil, common.NO_STATE, tc.stickiness, "", nil)
 				require.NoError(t, err)
 			})
 			require.Len(t, picked, 1)

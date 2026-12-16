@@ -50,11 +50,16 @@ request ──► primary cache ──hit──► served ("Cached")
   that carries neither a result nor an error, or a batch with such an element —
   is never served: it counts as a secondary error and the request proceeds to an
   upstream. A REST, GraphQL or gRPC entry is not judged this way.
+  A batch entry is never served as a node error: one with any failed element, or
+  with a different element count from the request, is passed over as a miss
+  whatever `--batch-node-error-on-any` says (rulebook Part I R-O, "cached only if
+  every element is a non-null C1"), and the request proceeds to an upstream.
   A retry after a cached node error goes to an upstream, and neither cache is
-  asked again for that request. On JSON-RPC and Tendermint the cached error first
-  gets the retry verdict a live one gets, so an error every node gives, such as
-  `execution reverted`, ends the request with the cached answer and is not
-  retried.
+  asked again for that request. On JSON-RPC and Tendermint a cached single-reply
+  error first gets the retry verdict a live one gets, so an error every node
+  gives, such as `execution reverted`, ends the request with the cached answer
+  and is not retried. A batch never gets here: it is passed over before it is
+  served.
 - **Independent of the primary.** The secondary keeps serving while the primary
   is down, and is even valid with no primary configured at all (reads work;
   nothing backfills — the router logs an advisory warning for this topology).
@@ -598,7 +603,6 @@ WRN cache service connection error detected, triggering reconnection  address=12
 INF cache service reconnection loop started                           address=127.0.0.1:20101
 DBG cache service connection attempt failed  error="context deadline exceeded"
 DBG cache service connection attempt failed  error="context deadline exceeded"
-INF cache service connected successfully                              address=127.0.0.1:20101
 INF cache service reconnection succeeded, exiting reconnect loop      address=127.0.0.1:20101
 ```
 

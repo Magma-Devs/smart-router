@@ -97,6 +97,10 @@ type mockSubscriptionServer struct {
 	// acceptedDials counts the connections the node accepted.
 	acceptedDials atomic.Int32
 
+	// subscribeGate, when set, holds every subscribe's answer until the channel closes, as a
+	// node that answers late does.
+	subscribeGate atomic.Pointer[chan struct{}]
+
 	// rejectWith is the error object a rejected subscribe is answered with; nil keeps the
 	// default, -32601 naming the method.
 	rejectWith atomic.Pointer[map[string]interface{}]
@@ -230,6 +234,9 @@ func (ms *mockSubscriptionServer) handleWS(w http.ResponseWriter, r *http.Reques
 			continue
 		}
 
+		if gate := ms.subscribeGate.Load(); gate != nil {
+			<-*gate
+		}
 		subID, wireID := ms.createSubscription()
 		subscribeMethod := req.Method
 		response := map[string]interface{}{
@@ -1036,9 +1043,10 @@ func TestMultiClientJoinExistingSubscription(t *testing.T) {
 	activeSub.connectedClients[client1Key] = client1Sender
 	activeSub.clientRouterIDs[client1Key] = client1RouterID
 
-	// Store in manager
+	// Store in manager, through its own registration so the subscription is joinable as a
+	// creator's is.
 	manager.lock.Lock()
-	manager.activeSubscriptions[hashedParams] = activeSub
+	manager.registerSubscriptionLocked(hashedParams, activeSub)
 	manager.connectedClients[client1Key] = make(map[string]*common.SafeChannelSender[*pairingtypes.RelayReply])
 	manager.connectedClients[client1Key][hashedParams] = client1Sender
 	manager.lock.Unlock()

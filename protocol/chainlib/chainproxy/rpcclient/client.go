@@ -17,14 +17,17 @@
 package rpcclient
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"net/url"
 	"reflect"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/goccy/go-json"
 
@@ -122,6 +125,10 @@ type Client struct {
 	reqSent     chan error               // signals write completion, releases write lock
 	reqTimeout  chan *requestOp          // removes response IDs when call timeout expires
 	subDone     chan *ClientSubscription // drops a subscription's dispatch entry after Unsubscribe
+
+	// nodeUnsubs counts the unsubscribes for subscriptions nobody holds that are still waiting
+	// on the node (startNodeUnsubscribe).
+	nodeUnsubs atomic.Int32
 }
 
 type reconnectFunc func(ctx context.Context) (ServerCodec, error)
@@ -138,6 +145,9 @@ func (c *Client) newClientConn(conn ServerCodec) *clientConn {
 	ctx = context.WithValue(ctx, clientContextKey{}, c)
 	ctx = context.WithValue(ctx, peerInfoContextKey{}, conn.peerInfo())
 	handler := newHandler(ctx, conn, c.idgen, c.services)
+	handler.endOnNode = func(method string, params interface{}) bool {
+		return c.startNodeUnsubscribe(conn, method, params)
+	}
 	return &clientConn{conn, handler}
 }
 
@@ -160,6 +170,21 @@ type requestOp struct {
 	// flat marks a request sent in rippled's WebSocket convention (CallContextFlat,
 	// SubscribeFlat): its error reply is read with rippledError.
 	flat bool
+	// nodeUnsub is how the node is told to end the subscription this op opens, for when its
+	// caller gives up (Subscribe sets it; see nodeUnsubscribe).
+	nodeUnsub nodeUnsubscribe
+	// conn is the connection the op was last registered on (addRequestOp), the one a
+	// subscription it opened lives on.
+	conn jsonWriter
+}
+
+// newRequestOp returns the op for a request whose replies carry ids. Its resp holds one reply
+// per id, and dispatch sends each reply at most once (handleResponse drops the id first), so
+// dispatch's send never waits on the caller. A caller whose context ended as its reply arrived
+// receives nothing; an unbuffered send would stop dispatch, and every call on the connection
+// and Close with it, for good (MAG-6043).
+func newRequestOp(ids []json.RawMessage) *requestOp {
+	return &requestOp{ids: ids, resp: make(chan *JsonrpcMessage, len(ids))}
 }
 
 func (op *requestOp) wait(ctx context.Context, c *Client) (*JsonrpcMessage, error) {
@@ -172,10 +197,206 @@ func (op *requestOp) wait(ctx context.Context, c *Client) (*JsonrpcMessage, erro
 			case <-c.closing:
 			}
 		}
+		op.endUnclaimedSubscription(c)
 		return nil, ctx.Err()
 	case resp := <-op.resp:
 		return resp, op.err
 	}
+}
+
+// endUnclaimedSubscription ends the subscription a subscribe's reply started after its caller
+// gave up. It runs once dispatch has taken the op's timeout, or has quit: no reply for the op
+// can arrive after that, so a reply in resp is the only one there will be. Its subscription is
+// running and registered, and nobody holds it. Unsubscribe stops its forwarding and has dispatch
+// drop its entry (forgetClientSub), which then tells the node, through unsubscribeOnNode on a
+// goroutine of its own, unless another subscription on the connection holds its key.
+func (op *requestOp) endUnclaimedSubscription(c *Client) {
+	if op.sub == nil {
+		return
+	}
+	select {
+	case msg, ok := <-op.resp:
+		if ok && msg != nil && op.err == nil {
+			if params, known := op.nodeUnsub.params(msg); known && op.nodeUnsub.method != "" {
+				op.sub.endOnNode = &pendingNodeEnd{method: op.nodeUnsub.method, params: params, conn: op.conn}
+			}
+			op.sub.Unsubscribe()
+		}
+	default:
+	}
+}
+
+// pendingNodeEnd is the unsubscribe a subscription nobody holds still owes the node: method with
+// params, over conn.
+type pendingNodeEnd struct {
+	method string
+	params interface{}
+	conn   jsonWriter
+}
+
+const (
+	// nodeUnsubscribeTimeout bounds the unsubscribe a client sends for a subscription nobody
+	// holds (unsubscribeOnNode).
+	nodeUnsubscribeTimeout = 5 * time.Second
+	// nodeUnsubscribeLimit bounds those unsubscribes in flight on one client.
+	nodeUnsubscribeLimit = 64
+)
+
+// nodeUnsubscribe is how the node is told to end one subscription: method, sent with the
+// Tendermint query the subscription was opened with, or else with the subscription id the
+// node's reply carried, as the node sent it (a number stays a number). An empty method means
+// the client has none for this subscription, and the node is told nothing.
+type nodeUnsubscribe struct {
+	method string
+	query  string
+	// subscribeMethod is the method the subscription was opened with, and named reports that
+	// its caller named method (SubscribeWithUnsubscribe) rather than leaving it derived.
+	subscribeMethod string
+	named           bool
+}
+
+// newNodeUnsubscribe returns how the node is told to end a subscription opened with
+// subscribeMethod (and query, for Tendermint). A caller that names the unsubscribe method
+// (SubscribeWithUnsubscribe) is taken at its word, an empty one included. For a caller that
+// names none (Subscribe), the method is derived where the name allows it:
+//
+//	subscribe method                   sent with              unsubscribe sent
+//	subscribe                          {"query": q}           unsubscribe {"query": q}
+//	<ns>_subscribe                     any other params       <ns>_unsubscribe [<id>]
+//	<x>Subscribe (Solana)                                     <x>Unsubscribe [<id>]
+//	<ns>_subscribe<X> (Substrate)                             <ns>_unsubscribe<X> [<id>]
+//	author_submitAndWatchExtrinsic                            author_unwatchExtrinsic [<id>]
+//
+// Any other subscribe gets no method.
+func newNodeUnsubscribe(subscribeMethod, query string, named bool, unsubscribeMethod string) nodeUnsubscribe {
+	if named {
+		return nodeUnsubscribe{method: unsubscribeMethod, query: query, subscribeMethod: subscribeMethod, named: true}
+	}
+	return nodeUnsubscribe{method: derivedNodeUnsubscribeMethod(subscribeMethod, query != ""), query: query, subscribeMethod: subscribeMethod}
+}
+
+// substrateExtrinsicWatch is the one Substrate subscribe whose unsubscribe no token
+// replacement reaches.
+const substrateExtrinsicWatch = "author_submitAndWatchExtrinsic"
+
+func derivedNodeUnsubscribeMethod(subscribeMethod string, tendermint bool) string {
+	if tendermint {
+		if subscribeMethod == "subscribe" {
+			return "unsubscribe"
+		}
+		return ""
+	}
+	switch {
+	case subscribeMethod == substrateExtrinsicWatch:
+		return "author_unwatchExtrinsic"
+	case strings.HasSuffix(subscribeMethod, subscribeMethodSuffix) && len(subscribeMethod) > len(subscribeMethodSuffix):
+		return strings.TrimSuffix(subscribeMethod, subscribeMethodSuffix) + unsubscribeMethodSuffix
+	case strings.HasSuffix(subscribeMethod, "Subscribe") && len(subscribeMethod) > len("Subscribe"):
+		return strings.TrimSuffix(subscribeMethod, "Subscribe") + "Unsubscribe"
+	}
+	if i := strings.Index(subscribeMethod, subscribeMethodSuffix); i > 0 {
+		rest := subscribeMethod[i+len(subscribeMethodSuffix):]
+		if rest != "" && unicode.IsUpper(rune(rest[0])) {
+			return subscribeMethod[:i] + unsubscribeMethodSuffix + rest
+		}
+	}
+	return ""
+}
+
+// params returns what the node is sent to end the subscription reply opened. known is false
+// when there is no method, or when the reply names no subscription: an id must be a JSON
+// string or number.
+func (u nodeUnsubscribe) params(reply *JsonrpcMessage) (params interface{}, known bool) {
+	if u.method == "" || reply == nil || reply.Error != nil {
+		return nil, false
+	}
+	if u.query != "" {
+		return map[string]interface{}{"query": u.query}, true
+	}
+	if !isScalarID(reply.Result) {
+		return nil, false
+	}
+	return []interface{}{reply.Result}, true
+}
+
+// subscriptionKey returns the key a subscription opened by reply is registered under in the
+// handler's clientSubs: the Tendermint query, or the id the reply carried, decoded.
+func (u nodeUnsubscribe) subscriptionKey(reply *JsonrpcMessage) string {
+	if u.query != "" {
+		return u.query
+	}
+	var id string
+	if json.Unmarshal(reply.Result, &id) == nil {
+		return id
+	}
+	return string(bytes.TrimSpace(reply.Result))
+}
+
+// isScalarID reports whether raw is a JSON string or number, the two shapes a node's
+// subscription id comes in.
+func isScalarID(raw json.RawMessage) bool {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 {
+		return false
+	}
+	switch b := raw[0]; {
+	case b == '"', b == '-', b >= '0' && b <= '9':
+		return json.Valid(raw)
+	}
+	return false
+}
+
+// startNodeUnsubscribe sends the node method with params over conn on a goroutine of its own
+// (unsubscribeOnNode) and reports whether it did: with nodeUnsubscribeLimit already in flight,
+// it sends nothing.
+func (c *Client) startNodeUnsubscribe(conn jsonWriter, method string, params interface{}) bool {
+	if c.nodeUnsubs.Add(1) > nodeUnsubscribeLimit {
+		c.nodeUnsubs.Add(-1)
+		return false
+	}
+	go func() {
+		defer c.nodeUnsubs.Add(-1)
+		c.unsubscribeOnNode(conn, method, params)
+	}()
+	return true
+}
+
+// unsubscribeOnNode sends the node method with params over conn and waits up to
+// nodeUnsubscribeTimeout for its reply, which it drops. It writes on no other connection and
+// never redials: a connection that is gone took the node's subscription with it, and the
+// subscription's id can name another one on the connection that replaced it. It runs on its own
+// goroutine, so neither dispatch nor the caller that gave up waits on it, and Client.Close ends
+// it.
+func (c *Client) unsubscribeOnNode(conn jsonWriter, method string, params interface{}) {
+	ctx, cancel := context.WithTimeout(context.Background(), nodeUnsubscribeTimeout)
+	defer cancel()
+	msg, err := c.newMessageArrayWithID(method, nil, params)
+	if err != nil {
+		return
+	}
+	op := newRequestOp([]json.RawMessage{msg.ID})
+	select {
+	case c.reqInit <- op:
+		err = errDead
+		if c.writeConn != nil && conn != nil && jsonWriter(c.writeConn) == conn {
+			if err = c.writeConn.writeJSON(ctx, msg); err != nil {
+				c.writeConn = nil
+			}
+		}
+		c.reqSent <- err
+	case <-ctx.Done():
+		return
+	case <-c.closing:
+		return
+	}
+	if err != nil {
+		utils.FormatTrace("rpcclient: the node was not told to end a subscription whose caller gave up",
+			utils.LogAttr("method", method),
+			utils.LogAttr("err", err),
+		)
+		return
+	}
+	_, _ = op.wait(ctx, c)
 }
 
 // DialContext creates a new RPC client, just like Dial.
@@ -324,7 +545,7 @@ func (c *Client) CallContext(ctx context.Context, id json.RawMessage, method str
 		msg.ID = c.nextID()
 	}
 
-	op := &requestOp{ids: []json.RawMessage{msg.ID}, resp: make(chan *JsonrpcMessage, 1)}
+	op := newRequestOp([]json.RawMessage{msg.ID})
 
 	if c.isHTTP {
 		err = c.sendHTTP(ctx, op, msg, isJsonRPC, strict)
@@ -371,7 +592,8 @@ func (c *Client) CallContextFlat(ctx context.Context, id json.RawMessage, method
 		callerID = wireID
 	}
 
-	op := &requestOp{ids: []json.RawMessage{wireID}, resp: make(chan *JsonrpcMessage, 1), flat: true}
+	op := newRequestOp([]json.RawMessage{wireID})
+	op.flat = true
 	if err := c.send(ctx, op, flatMessage(wireID, method, fields)); err != nil {
 		return nil, err
 	}
@@ -401,8 +623,9 @@ func flatMessage(wireID json.RawMessage, method string, fields map[string]interf
 // BatchCall sends all given requests as a single batch and waits for the server
 // to return a response for all of them.
 //
-// In contrast to Call, BatchCall only returns I/O errors. Any error specific to
-// a request is reported through the Error field of the corresponding BatchElem.
+// In contrast to Call, an error the server answers a request with is not returned:
+// it is reported through the Error field of the corresponding BatchElem. BatchCall
+// returns the errors BatchCallContext returns, with a context that has no deadline.
 //
 // Note that batch calls may not be executed atomically on the server side.
 func (c *Client) BatchCall(b []BatchElemWithId, strict bool) error {
@@ -414,20 +637,28 @@ func (c *Client) BatchCall(b []BatchElemWithId, strict bool) error {
 // to return a response for all of them. The wait duration is bounded by the
 // context's deadline.
 //
-// In contrast to CallContext, BatchCallContext only returns errors that have occurred
-// while sending the request. Any error specific to a request is reported through the
-// Error field of the corresponding BatchElem.
+// In contrast to CallContext, an error the server answers a request with is not
+// returned: it is reported through the Error field of the corresponding BatchElem.
+// BatchCallContext returns an error when:
+//   - a request cannot be built, the batch cannot be sent, or, over HTTP, the reply
+//     cannot be read;
+//   - over HTTP, the reply, read in full, has no answer for some of the requests. The
+//     error is "batch reply has no answer for N of M elements", and each element with
+//     no answer carries the same error in its Error field;
+//   - the context ends, or the connection closes, before every answer has come. When
+//     some answers came, the error is "partial batches response" and wraps the cause;
+//     when none came, it is the cause. The elements with no answer are left unchanged.
 //
 // Note that batch calls may not be executed atomically on the server side.
 func (c *Client) BatchCallContext(ctx context.Context, b []BatchElemWithId, strict bool) error {
 	var (
 		msgs = make([]*JsonrpcMessage, len(b))
 		byID = make(map[string]int, len(b))
+		// taken holds each id sent by JSON value (batchIDKey), which a reply is matched by: two
+		// elements whose ids differ only in their encoding ("a" and "\u0061") are one id there.
+		taken = make(map[string]struct{}, len(b))
 	)
-	op := &requestOp{
-		ids:  make([]json.RawMessage, len(b)),
-		resp: make(chan *JsonrpcMessage, len(b)),
-	}
+	op := newRequestOp(make([]json.RawMessage, len(b)))
 	for i, elem := range b {
 		// As in CallContext: over HTTP the element goes out under the id its
 		// caller gave it, on a socket under one the client draws.
@@ -454,17 +685,16 @@ func (c *Client) BatchCallContext(ctx context.Context, b []BatchElemWithId, stri
 		if id != nil {
 			msg.ID = id
 		}
-		_, exists := byID[string(msg.ID)]
+		_, exists := taken[batchIDKey(msg.ID)]
 		if exists {
 			nextID := c.nextID()
-			for _, exists := byID[string(nextID)]; exists; _, exists = byID[string(nextID)] {
+			for _, exists := taken[batchIDKey(nextID)]; exists; _, exists = taken[batchIDKey(nextID)] {
 				nextID = c.nextID() // in case the user specified something nextID also tries to send
 			}
 			msg.ID = nextID
-			byID[string(msg.ID)] = i
-		} else {
-			byID[string(msg.ID)] = i
 		}
+		taken[batchIDKey(msg.ID)] = struct{}{}
+		byID[string(msg.ID)] = i
 		msgs[i] = msg
 		op.ids[i] = msg.ID
 	}
@@ -474,15 +704,24 @@ func (c *Client) BatchCallContext(ctx context.Context, b []BatchElemWithId, stri
 		timeToSend = time.Until(deadline)
 	}
 	var err error
+	// Over HTTP the reply is read in full before sendBatchHTTP returns. When it lacks answers,
+	// the ones it has are already on op.resp: the loop below takes those only.
+	var missing *batchMissingAnswersError
+	expected := len(b)
 	if c.isHTTP {
 		err = c.sendBatchHTTP(ctx, op, msgs, strict)
+		if errors.As(err, &missing) {
+			err = nil
+			expected -= missing.missing
+		}
 	} else {
 		err = c.send(ctx, op, msgs)
 	}
 
 	// Wait for all responses to come back.
+	answered := make([]bool, len(b))
 	n := 0
-	for ; n < len(b) && err == nil; n++ {
+	for ; n < expected && err == nil; n++ {
 		var resp *JsonrpcMessage
 		resp, err = op.wait(ctx, c)
 		if err != nil {
@@ -496,6 +735,7 @@ func (c *Client) BatchCallContext(ctx context.Context, b []BatchElemWithId, stri
 			utils.FormatError("invalid ID returned", nil, utils.LogAttr("id", string(resp.ID)))
 		}
 		elem := &b[byOrder]
+		answered[byOrder] = true
 		if resp.Error != nil {
 			elem.Error = resp.Error
 		} else {
@@ -503,6 +743,15 @@ func (c *Client) BatchCallContext(ctx context.Context, b []BatchElemWithId, stri
 		}
 		// Release resp's Result immediately after use to allow GC of a large payload
 		resp.Result = nil
+	}
+	// Each element the reply did not answer carries the error, and so does the call.
+	if missing != nil && err == nil {
+		for i := range b {
+			if !answered[i] {
+				b[i].Error = missing
+			}
+		}
+		return missing
 	}
 	// when timing out, return extra data on partial ids support
 	if err != nil && n > 0 && n < len(b) {
@@ -547,7 +796,21 @@ func (c *Client) Notify(ctx context.Context, method string, args ...interface{})
 // before considering the subscriber dead. The subscription Err channel will receive
 // ErrSubscriptionQueueOverflow. Use a sufficiently large buffer on the channel or ensure
 // that the channel usually has at least one reader to prevent this issue.
+//
+// A subscription whose caller gives up before it receives the reply is ended on the node with
+// the method newNodeUnsubscribe derives from method.
 func (c *Client) Subscribe(ctx context.Context, id json.RawMessage, method string, channel, params interface{}) (*ClientSubscription, *JsonrpcMessage, error) {
+	return c.subscribe(ctx, id, method, channel, params, false, "")
+}
+
+// SubscribeWithUnsubscribe is Subscribe for a caller that knows the method the node ends this
+// subscription with (the router resolves it from the chain's spec). A subscription whose caller
+// gives up is ended on the node with unsubscribeMethod; an empty one tells the node nothing.
+func (c *Client) SubscribeWithUnsubscribe(ctx context.Context, id json.RawMessage, method, unsubscribeMethod string, channel, params interface{}) (*ClientSubscription, *JsonrpcMessage, error) {
+	return c.subscribe(ctx, id, method, channel, params, true, unsubscribeMethod)
+}
+
+func (c *Client) subscribe(ctx context.Context, id json.RawMessage, method string, channel, params interface{}, named bool, unsubscribeMethod string) (*ClientSubscription, *JsonrpcMessage, error) {
 	chanVal := subscriptionChannel(channel)
 	if c.isHTTP {
 		return nil, nil, ErrNotificationsUnsupported
@@ -579,12 +842,10 @@ func (c *Client) Subscribe(ctx context.Context, id json.RawMessage, method strin
 		return nil, nil, notSentError{err}
 	}
 
-	op := &requestOp{
-		ids:   []json.RawMessage{msg.ID},
-		resp:  make(chan *JsonrpcMessage),
-		sub:   newClientSubscription(c, method, chanVal),
-		subId: subId,
-	}
+	op := newRequestOp([]json.RawMessage{msg.ID})
+	op.sub = newClientSubscription(c, method, chanVal)
+	op.subId = subId
+	op.nodeUnsub = newNodeUnsubscribe(method, subId, named, unsubscribeMethod)
 
 	// Send the subscription request.
 	// The arrival and validity of the response is signaled on sub.quit.
@@ -625,12 +886,9 @@ func (c *Client) SubscribeFlat(ctx context.Context, method string, channel inter
 	wireID := c.nextID()
 	sub := newClientSubscription(c, method, chanVal)
 	sub.untagged = true
-	op := &requestOp{
-		ids:  []json.RawMessage{wireID},
-		resp: make(chan *JsonrpcMessage),
-		sub:  sub,
-		flat: true,
-	}
+	op := newRequestOp([]json.RawMessage{wireID})
+	op.sub = sub
+	op.flat = true
 	if err := c.send(ctx, op, flatMessage(wireID, method, fields)); err != nil {
 		return nil, nil, err
 	}
@@ -855,7 +1113,7 @@ func (c *Client) dispatch(codec ServerCodec) {
 			pendingReadErr = nil
 
 		case op := <-c.reqTimeout:
-			conn.handler.removeRequestOp(op)
+			conn.handler.giveUpRequestOp(op)
 
 		case sub := <-c.subDone:
 			conn.handler.forgetClientSub(sub)

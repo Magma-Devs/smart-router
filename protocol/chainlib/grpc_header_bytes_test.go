@@ -2,6 +2,7 @@ package chainlib
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"testing"
 
@@ -9,6 +10,7 @@ import (
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
 )
 
 func TestUnsendableGrpcHeader(t *testing.T) {
@@ -54,7 +56,15 @@ func TestGrpcParseMsgRefusesAHeaderGRPCCannotSend(t *testing.T) {
 		return err
 	}
 	require.NoError(t, parse("244590"))
-	require.Error(t, parse("24459\xff"))
+	refusal := parse("24459\xff")
+	require.Error(t, refusal)
+	// The refusal is the router's sentence for the caller, a value the caller must fix: the gRPC
+	// listener answers it INVALID_ARGUMENT, with the sentence alone, the router error REQUEST_REFUSED
+	// and the request id (MAG-5131).
+	sentence := fmt.Sprintf("gRPC header %q has a value gRPC cannot send", header.GetApiName())
+	st, trailer := callGRPCListenerWith(t, nil, refusal)
+	requireGRPCRouterReply(t, st, trailer, codes.InvalidArgument, RouterReplyRequestRefused)
+	require.Equal(t, sentence, st.Message())
 }
 
 func TestReplyMetadataValuesAreSendable(t *testing.T) {

@@ -6,7 +6,7 @@ import (
 	_ "net/http/pprof" // registers /debug/pprof/* on http.DefaultServeMux at init — the leak we guard against
 	"testing"
 
-	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -15,7 +15,7 @@ import (
 // same handler set the server exposes without standing up a real listener.
 func metricsMux() *http.ServeMux {
 	mux := http.NewServeMux()
-	mux.Handle("/metrics", promhttp.Handler())
+	mux.Handle("/metrics", newMetricsPageHandler(prometheus.DefaultRegisterer, prometheus.DefaultGatherer))
 	return mux
 }
 
@@ -59,4 +59,27 @@ func TestCacheMetricsMuxDoesNotExposePprof(t *testing.T) {
 		require.Equalf(t, http.StatusNotFound, rec.Code,
 			"%s must 404 on the cache metrics mux (pprof must not be exposed)", path)
 	}
+}
+
+// Every family the cache server's page serves when it starts has its row in MetricUnits, which the
+// telemetry catalog lists as the cache's: the collectors NewCacheMetricsServer registers, and the
+// page's own, which the client library registers and names.
+func TestCacheMetricsPage_ServesOnlyDeclaredFamilies(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	registry.MustRegister(newCacheMetrics().collectors()...)
+	page := newMetricsPageHandler(registry, registry)
+
+	scrape := httptest.NewRecorder()
+	page.ServeHTTP(scrape, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	require.Equal(t, http.StatusOK, scrape.Code)
+
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	var served []string
+	for _, family := range families {
+		served = append(served, family.GetName())
+		_, declared := MetricUnits[family.GetName()]
+		require.True(t, declared, "the cache's page serves %s, which MetricUnits lacks", family.GetName())
+	}
+	require.Contains(t, served, "promhttp_metric_handler_requests_total", "the page under test counts its scrapes")
 }

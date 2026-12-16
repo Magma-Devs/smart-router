@@ -113,18 +113,18 @@ func (t *TimeServer) GiveServerTime(args *Args, reply *int64) error {
 }
 
 func createGRPCServer(t *testing.T) *grpc.Server {
-	lis, err := net.Listen("tcp", listenerAddressGrpc)
-	listenerAddressGrpc = lis.Addr().String()
+	lis, err := net.Listen("tcp", "localhost:0")
 	require.NoError(t, err)
+	listenerAddressGrpc = lis.Addr().String()
 	s := grpc.NewServer()
 	go s.Serve(lis) // serve in a different thread
 	return s
 }
 
 func createGRPCServerWithRegisteredProto(t *testing.T) *grpc.Server {
-	lis, err := net.Listen("tcp", listenerAddressGrpc)
-	listenerAddressGrpc = lis.Addr().String()
+	lis, err := net.Listen("tcp", "localhost:0")
 	require.NoError(t, err)
+	listenerAddressGrpc = lis.Addr().String()
 	s := grpc.NewServer()
 	registerTestQueryServer(s, &testQueryServerImpl{})
 	go s.Serve(lis) // serve in a different thread

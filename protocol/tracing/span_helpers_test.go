@@ -377,6 +377,7 @@ const (
 	keyHTTPURL                   = "http.url"
 	keyHTTPStatusCode            = "http.status_code"
 	keyHTTPResponseContentLength = "http.response_content_length"
+	keyHTTPScheme                = "http.scheme"
 	keyNetPeerName               = "net.peer.name"
 	keyNetPeerPort               = "net.peer.port"
 	keyRPCSystem                 = "rpc.system"
@@ -386,73 +387,82 @@ const (
 )
 
 func TestRecordHTTPRequest(t *testing.T) {
-	// http.url is redacted to scheme://host before export (MAG-3330): spans leave
-	// the process for a collector, and upstream node-urls carry the vendor api key
-	// in their path or query. net.peer.* is derived from the raw url and is
-	// unaffected — a hostname and port are not credentials.
+	// Spans leave the process for a collector, and a vendor can put its api key in any part of a
+	// node url, its host included: the span holds the url's scheme and port, and names the node as
+	// the log lines do (peerName), never by the url's host, path or query.
 	tests := []struct {
-		name        string
-		method      string
-		url         string
-		expectURL   string
-		expectHost  string
-		expectPort  int64
-		expectNoNet bool
+		name         string
+		method       string
+		url          string
+		peerName     string
+		expectScheme string
+		expectPort   int64
 	}{
 		{
-			name:       "URL with explicit port",
-			method:     "POST",
-			url:        "https://provider.example.com:8443/jsonrpc",
-			expectURL:  "https://provider.example.com:8443/[redacted]",
-			expectHost: "provider.example.com",
-			expectPort: 8443,
+			name:         "URL with explicit port",
+			method:       "POST",
+			url:          "https://provider.example.com:8443/jsonrpc",
+			peerName:     "node-a/7b58e34d",
+			expectScheme: "https",
+			expectPort:   8443,
 		},
 		{
-			name:       "URL without port",
-			method:     "GET",
-			url:        "https://provider.example.com/jsonrpc",
-			expectURL:  "https://provider.example.com/[redacted]",
-			expectHost: "provider.example.com",
+			name:         "URL without port",
+			method:       "GET",
+			url:          "https://provider.example.com/jsonrpc",
+			peerName:     "node-a/7b58e34d",
+			expectScheme: "https",
 		},
 		{
-			name:       "api key in path never reaches the span",
-			method:     "POST",
-			url:        "https://provider.example.com/v2/AbC123SecretKey",
-			expectURL:  "https://provider.example.com/[redacted]",
-			expectHost: "provider.example.com",
+			name:         "api key in a host label never reaches the span",
+			method:       "POST",
+			url:          "https://AbC123SecretKey.provider.example.com/rpc",
+			peerName:     "node-a/7b58e34d",
+			expectScheme: "https",
 		},
 		{
-			name:       "api key in query never reaches the span",
-			method:     "POST",
-			url:        "https://provider.example.com/rpc?apikey=AbC123SecretKey",
-			expectURL:  "https://provider.example.com/[redacted]",
-			expectHost: "provider.example.com",
+			name:         "api key in path never reaches the span",
+			method:       "POST",
+			url:          "https://provider.example.com/v2/AbC123SecretKey",
+			peerName:     "node-a/7b58e34d",
+			expectScheme: "https",
 		},
 		{
-			name:        "malformed URL is best-effort skipped",
-			method:      "POST",
-			url:         "not-a-url",
-			expectURL:   "not-a-url",
-			expectNoNet: true,
+			name:         "api key in query never reaches the span",
+			method:       "POST",
+			url:          "https://provider.example.com/rpc?apikey=AbC123SecretKey",
+			peerName:     "node-a/7b58e34d",
+			expectScheme: "https",
+		},
+		{
+			name:   "malformed URL and no peer name record the method alone",
+			method: "POST",
+			url:    "not-a-url",
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			attrs := recordSpanWith(t, func(span trace.Span) {
-				RecordHTTPRequest(span, tc.method, tc.url)
+				RecordHTTPRequest(span, tc.method, tc.url, tc.peerName)
 			})
 
 			require.Equal(t, tc.method, attrs[keyHTTPMethod].AsString())
-			require.Equal(t, tc.expectURL, attrs[keyHTTPURL].AsString())
-			require.NotContains(t, attrs[keyHTTPURL].AsString(), "AbC123SecretKey")
-
-			if tc.expectNoNet {
-				require.NotContains(t, attrs, keyNetPeerName)
-				require.NotContains(t, attrs, keyNetPeerPort)
-				return
+			require.NotContains(t, attrs, keyHTTPURL)
+			for key, value := range attrs {
+				require.NotContains(t, value.String(), "AbC123SecretKey", key)
+				require.NotContains(t, value.String(), "provider.example.com", key)
 			}
-			require.Equal(t, tc.expectHost, attrs[keyNetPeerName].AsString())
+			if tc.expectScheme != "" {
+				require.Equal(t, tc.expectScheme, attrs[keyHTTPScheme].AsString())
+			} else {
+				require.NotContains(t, attrs, keyHTTPScheme)
+			}
+			if tc.peerName != "" {
+				require.Equal(t, tc.peerName, attrs[keyNetPeerName].AsString())
+			} else {
+				require.NotContains(t, attrs, keyNetPeerName)
+			}
 			if tc.expectPort != 0 {
 				require.Equal(t, tc.expectPort, attrs[keyNetPeerPort].AsInt64())
 			} else {
@@ -523,7 +533,7 @@ func TestRecordGRPCRequest(t *testing.T) {
 			url:           "grpc://provider.example.com:9090",
 			expectService: "cosmos.bank.v1beta1.Query",
 			expectMethod:  "TotalSupply",
-			expectHost:    "provider.example.com",
+			expectHost:    "node-a/7b58e34d",
 		},
 		{
 			name:          "leading slash is trimmed from service",
@@ -531,7 +541,7 @@ func TestRecordGRPCRequest(t *testing.T) {
 			url:           "grpc://provider.example.com",
 			expectService: "svc.Service",
 			expectMethod:  "Method",
-			expectHost:    "provider.example.com",
+			expectHost:    "node-a/7b58e34d",
 		},
 		{
 			name:         "method only (no slash)",
@@ -544,8 +554,11 @@ func TestRecordGRPCRequest(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			attrs := recordSpanWith(t, func(span trace.Span) {
-				RecordGRPCRequest(span, tc.methodPath, tc.url)
+				RecordGRPCRequest(span, tc.methodPath, tc.url, tc.expectHost)
 			})
+			for key, value := range attrs {
+				require.NotContains(t, value.String(), "provider.example.com", key)
+			}
 
 			require.Equal(t, "grpc", attrs[keyRPCSystem].AsString())
 			require.Equal(t, tc.expectMethod, attrs[keyRPCMethod].AsString())
@@ -722,8 +735,8 @@ func TestSpanStringsAreValidUTF8(t *testing.T) {
 
 	_, span := tracer.Start(context.Background(), "test")
 	RecordRelayMethod(span, "Default-/x/\xff")
-	RecordGRPCRequest(span, "cosmos.Foo/\xfe", "http://node.example:9090")
-	RecordHTTPRequest(span, "G\xffT", "http://node.example:1317/x")
+	RecordGRPCRequest(span, "cosmos.Foo/\xfe", "http://node.example:9090", "node-\xfd")
+	RecordHTTPRequest(span, "G\xffT", "http://node.example:1317/x", "node-\xfd")
 	RecordBody(span, "body", []byte(`{"a":"xé"}`)) // the limit falls inside é
 	RecordError(span, errors.New("bad \xff"))
 	span.End()

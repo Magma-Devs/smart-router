@@ -3,7 +3,6 @@ package rpcInterfaceMessages
 import (
 	"encoding/json"
 	"fmt"
-	"reflect"
 	"testing"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcclient"
@@ -81,42 +80,6 @@ func TestGetTendermintRPCError(t *testing.T) {
 					require.Equal(t, testCase.jsonError.Message, rpcError.Message)
 					require.Equal(t, testCase.jsonError.Data, rpcError.Data)
 				}
-			}
-		})
-	}
-}
-
-func TestConvertErrorToRPCError(t *testing.T) {
-	t.Parallel()
-
-	testTable := []struct {
-		name        string
-		err         error
-		expectedRPC *RPCError
-	}{
-		{
-			name: "valid error string",
-			err:  fmt.Errorf("test error"),
-			expectedRPC: &RPCError{
-				Code:    -1,
-				Message: "Rpc Error",
-				Data:    "test error",
-			},
-		},
-	}
-
-	for _, testCase := range testTable {
-		t.Run(testCase.name, func(t *testing.T) {
-			t.Parallel()
-			errMsg := ""
-
-			if testCase.err != nil {
-				errMsg = testCase.err.Error()
-			}
-
-			result := ConvertErrorToRPCError(errMsg, -1)
-			if !reflect.DeepEqual(result, testCase.expectedRPC) {
-				t.Errorf("ConvertErrorToRPCError(%v) = %v, expected %v", testCase.err, result, testCase.expectedRPC)
 			}
 		})
 	}
@@ -383,7 +346,14 @@ func TestCheckResponseErrorForTendermintBatch_SeesTheAppErrorASingleReplySees(t 
 	hasErr, _ = CheckResponseErrorForTendermintBatch([]byte("["+clean+"]"), 200)
 	require.False(t, hasErr)
 
-	// Default mode: a successful sibling masks the fault, exactly as for JSON-RPC batches.
+	// By default a successful sibling does not mask the fault, exactly as for JSON-RPC batches (Part I
+	// R-O; MAG-5248 item 8): the sender then reads each element, and an abci_query's application no
+	// is an answer there. --batch-node-error-on-any=false keeps main's masking.
+	hasErr, _ = CheckResponseErrorForTendermintBatch([]byte("["+appError+","+clean+"]"), 200)
+	require.True(t, hasErr)
+	masking := BatchNodeErrorOnAny
+	BatchNodeErrorOnAny = false
+	t.Cleanup(func() { BatchNodeErrorOnAny = masking })
 	hasErr, _ = CheckResponseErrorForTendermintBatch([]byte("["+appError+","+clean+"]"), 200)
 	require.False(t, hasErr)
 

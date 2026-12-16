@@ -2,13 +2,11 @@ package rpcsmartrouter
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/http2"
 
+	"github.com/magma-Devs/smart-router/internal/testutil"
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/holdoff"
@@ -48,65 +47,11 @@ var http2SlowDowns = []struct {
 	{"GOAWAY with the stream never received", func(framer *http2.Framer) { _ = framer.WriteGoAway(0, http2.ErrCodeEnhanceYourCalm, nil) }, common.RouterErrorNodeRateLimited, false},
 }
 
-// realHTTP2SlowDown is the error Go's own HTTP/2 client returns for a POST to a server that answers
-// the request's headers with answer and closes the connection: the text the senders get, not one
-// written by hand.
+// realHTTP2SlowDown is the error Go's own HTTP/2 client returns for a server that answers the
+// request's headers with answer (testutil.RealHTTP2SlowDown).
 func realHTTP2SlowDown(t *testing.T, answer func(framer *http2.Framer)) error {
 	t.Helper()
-	certificateServer := httptest.NewUnstartedServer(nil)
-	certificateServer.EnableHTTP2 = true
-	certificateServer.StartTLS() // only for its certificate
-	tlsConfig := certificateServer.TLS.Clone()
-	certificateServer.Close()
-	tlsConfig.NextProtos = []string{"h2"}
-	listener, err := tls.Listen("tcp", "127.0.0.1:0", tlsConfig)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = listener.Close() })
-
-	served := make(chan struct{})
-	go func() {
-		defer close(served)
-		conn, err := listener.Accept()
-		if err != nil {
-			return
-		}
-		defer conn.Close()
-		if _, err := io.ReadFull(conn, make([]byte, len(http2.ClientPreface))); err != nil {
-			return
-		}
-		framer := http2.NewFramer(conn, conn)
-		if err := framer.WriteSettings(); err != nil {
-			return
-		}
-		for {
-			frame, err := framer.ReadFrame()
-			if err != nil {
-				return
-			}
-			switch frame := frame.(type) {
-			case *http2.SettingsFrame:
-				if !frame.IsAck() {
-					_ = framer.WriteSettingsAck()
-				}
-			case *http2.HeadersFrame:
-				answer(framer)
-				time.Sleep(50 * time.Millisecond) // the client reads the frame before the connection closes
-				return
-			}
-		}
-	}()
-
-	transport := &http.Transport{ForceAttemptHTTP2: true, TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
-	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
-	response, err := client.Post("https://"+listener.Addr().String()+"/", "application/json",
-		strings.NewReader(`{"jsonrpc":"2.0","method":"eth_sendRawTransaction","params":["0x01"],"id":1}`))
-	if response != nil {
-		_ = response.Body.Close()
-	}
-	require.Error(t, err, "the server asked the client to slow down, so the request must fail")
-	<-served
-	return err
+	return testutil.RealHTTP2SlowDown(t, answer)
 }
 
 // slowDownConnection is an HTTP upstream connection whose every request ends with err, and which
@@ -266,10 +211,16 @@ func TestWrite_HTTP2SlowDownOnEveryCopy_MAG5487(t *testing.T) {
 				} else {
 					require.Error(t, err)
 					require.False(t, errors.As(err, &unclear), "no copy reached the server, so the outcome is known: %v", err)
-					if tc.apiInterface == spectypes.APIInterfaceJsonRPC {
+					if writeOutcomeStatedOn(tc.apiInterface) {
 						require.NotNil(t, result)
 						outcome, _ := replyHeader(result.GetReply().GetMetadata(), common.WRITE_OUTCOME_HEADER_NAME)
 						require.Equal(t, writeOutcomeNotSent, outcome, "the server received no copy, so the write was not sent")
+					}
+					if tc.apiInterface == spectypes.APIInterfaceRest {
+						// The router's REST reply that the write was not sent (MAG-5256): every copy failed
+						// before the server took a byte of it.
+						require.Equal(t, http.StatusBadGateway, result.GetClientFacing().UpstreamStatus)
+						require.Contains(t, string(result.GetClientFacing().UpstreamBody), `"router_error":"`+chainlib.RouterReplyNoProviderAnswer.Name+`"`)
 					}
 				}
 				time.Sleep(100 * time.Millisecond)

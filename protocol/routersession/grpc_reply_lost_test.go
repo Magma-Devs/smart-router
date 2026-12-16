@@ -84,8 +84,6 @@ func TestHandleGRPCError_UnansweredCallKeepsRepliesTheClientRead(t *testing.T) {
 		{"a gateway's HTTP 503", codes.Unavailable, "unexpected HTTP status code received from server: 503 (Service Unavailable); transport: received unexpected content-type \"text/html\""},
 		{"a gateway's HTTP 502", codes.Unavailable, "unexpected HTTP status code received from server: 502 (Bad Gateway)"},
 		{"no content-type", codes.Internal, "malformed header: missing HTTP content-type"},
-		{"slow down, by a stream reset", codes.ResourceExhausted, "stream terminated by RST_STREAM with error code: ENHANCE_YOUR_CALM"},
-		{"slow down, by a GOAWAY before the close", codes.Unavailable, grpcSlowDownGoAwayText},
 		{"reply too large", codes.ResourceExhausted, "grpc: received message larger than max (600000000 vs. 536870912)"},
 		{"two replies to a one-reply call", codes.Internal, "cardinality violation: expected <EOF> for non client-streaming RPCs, but received another message"},
 	} {
@@ -103,10 +101,12 @@ func TestHandleGRPCError_UnansweredCallKeepsRepliesTheClientRead(t *testing.T) {
 // GOAWAY with ENHANCE_YOUR_CALM and closed the connection.
 const grpcSlowDownGoAwayText = `closing transport due to: connection error: desc = "error reading from server: EOF", received prior goaway: code: ENHANCE_YOUR_CALM, debug data: "too_many_pings"`
 
-// A server asking the router to slow down is a rate limit, as before MAG-5130, in both forms: a
-// stream reset with ENHANCE_YOUR_CALM, and a GOAWAY with it before the server closed the
-// connection. Neither is a cut, so the endpoint is held off rather than counted as unreachable.
-func TestHandleGRPCError_SlowDownStaysARateLimit(t *testing.T) {
+// MAG-5865: grpc-go's two texts for a server asking the router to slow down, a stream reset with
+// ENHANCE_YOUR_CALM and a GOAWAY with it before the server closed the connection, come only on a
+// stream the server took. Read as JSON-RPC and REST read net/http's words for the same frames
+// (MAG-5487): no reply, a rate limit that may have reached the node, so the endpoint is held off
+// rather than counted as unreachable, and a write cut off this way may have run.
+func TestHandleGRPCError_SlowDownIsNoReplyThatMayHaveReachedTheNode(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		code codes.Code
@@ -114,16 +114,44 @@ func TestHandleGRPCError_SlowDownStaysARateLimit(t *testing.T) {
 	}{
 		{"a stream reset", codes.ResourceExhausted, "stream terminated by RST_STREAM with error code: ENHANCE_YOUR_CALM"},
 		{"a GOAWAY before the close", codes.Unavailable, grpcSlowDownGoAwayText},
+		{"a GOAWAY with no debug data before the close", codes.Unavailable, `closing transport due to: connection error: desc = "error reading from server: EOF", received prior goaway: code: ENHANCE_YOUR_CALM`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := &GRPCDirectRPCConnection{}
 			resp, err := g.handleGRPCError(context.Background(), status.Error(tc.code, tc.msg), nil, nil, grpcCallUnanswered)
-			require.NotNil(t, resp, "the node-error arm, where the rate-limit rows read it")
-			require.ErrorIs(t, err, common.StatusCodeError429)
+			require.Nil(t, resp, "the node sent no status")
 			var lost *common.GRPCReplyLostError
-			require.False(t, errors.As(err, &lost), "not a cut")
+			require.ErrorAs(t, err, &lost)
+			require.NotErrorIs(t, err, common.StatusCodeError429, "not the node's rate-limit answer")
+
+			routerErr := common.DetectConnectionError(err)
+			require.Same(t, common.RouterErrorNodeHTTP2RateLimited, routerErr)
+			require.True(t, routerErr.IsRateLimited(), "held off, not scored")
+			require.True(t, routerErr.MayHaveReachedNode, "the server took the stream: a write may have run")
+			require.Equal(t, tc.code, status.Code(err), "the status grpc-go wrote is kept for logs")
 		})
 	}
+}
+
+// A GOAWAY with another code is a cut, as before, whatever its debug data says.
+func TestHandleGRPCError_GoAwayWithAnotherCodeIsACut(t *testing.T) {
+	g := &GRPCDirectRPCConnection{}
+	_, err := g.handleGRPCError(context.Background(), status.Error(codes.Unavailable,
+		`closing transport due to: connection error: desc = "error reading from server: EOF", received prior goaway: code: NO_ERROR, debug data: "ENHANCE_YOUR_CALM"`), nil, nil, grpcCallUnanswered)
+	var lost *common.GRPCReplyLostError
+	require.ErrorAs(t, err, &lost)
+	require.False(t, common.DetectConnectionError(err).IsRateLimited(), "the GOAWAY's code is NO_ERROR")
+}
+
+// A status the node itself sent, its status frame read, is the node's answer even when its text
+// names ENHANCE_YOUR_CALM: the rate-limit rows read it there, as before.
+func TestHandleGRPCError_AnsweredSlowDownTextIsTheNodes(t *testing.T) {
+	g := &GRPCDirectRPCConnection{}
+	resp, err := g.handleGRPCError(context.Background(), status.Error(codes.ResourceExhausted, "stream terminated by RST_STREAM with error code: ENHANCE_YOUR_CALM"), nil, nil, grpcCallAnswered)
+	require.NotNil(t, resp, "the node-error arm")
+	require.ErrorIs(t, err, common.StatusCodeError429)
+	var lost *common.GRPCReplyLostError
+	require.False(t, errors.As(err, &lost))
 }
 
 // A node's own UNAVAILABLE, its status frame read, is the node's answer whatever its text says.
@@ -431,8 +459,8 @@ func TestSendRequest_DescriptorLookupThatCannotReachTheNodeCarriesNoAddress(t *t
 	}
 }
 
-// A pooled client that cannot be checked out: the error, which relay_end records, carries the
-// node's url as [address]. The line logged at the checkout names the node.
+// A pooled client that cannot be checked out: the error, which relay_end records, carries nothing
+// of the node's url. The line logged at the checkout names the node by its url's fingerprint.
 func TestSendRequest_FailedCheckoutCarriesNoAddress(t *testing.T) {
 	for _, nodeURL := range []string{"grpc://10.0.0.7:9090", "grpc://node.example.com:9090"} {
 		t.Run(nodeURL, func(t *testing.T) {
@@ -443,7 +471,7 @@ func TestSendRequest_FailedCheckoutCarriesNoAddress(t *testing.T) {
 			require.Contains(t, err.Error(), "gRPC get connection failed")
 			require.NotRegexp(t, addressInText, err.Error(), "relay_end and the logs get the node's address as [address]")
 			require.NotContains(t, err.Error(), "node.example.com")
-			require.Contains(t, err.Error(), "[address]")
+			require.NotContains(t, err.Error(), "10.0.0.7")
 		})
 	}
 }

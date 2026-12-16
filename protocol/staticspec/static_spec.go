@@ -164,9 +164,31 @@ func LoadSpecFromCatalog(chainParser chainlib.ChainParser, catalog *SpecCatalog,
 		// rows back. The refused section inherits nothing, rows or shapes (MAG-5606 reads it).
 		spec.Errors = spectypes.RefusedErrorsSection()
 	}
+	// The chain's error policy, from the effective section expansion left on the spec (PRD §2.5,
+	// MAG-5606): counted beside the router's own rows on every node error, acting only where the
+	// switch lets it (MAG-5609). Only bundled rows act (PRD §5.4): with a bundle every chain's
+	// section is the bundled one (LoadSpecCatalog), whatever source its apis came from; without
+	// one, a router run outside its image, the sources' rows are counted and never used.
+	common.RegisterChainErrorPolicy(rpcEndpoint.ChainID, common.NewChainErrorPolicy(rpcEndpoint.ChainID, spec.Errors, catalog.Bundled))
+	// The chain's opt-in to reading its REST reads' and writes' 2xx replies as JSON only, from the same
+	// effective section, whatever stage the rows are at (MAG-5254, MAG-6260,
+	// common.RegisterChainPlainText).
+	common.RegisterChainPlainText(rpcEndpoint.ChainID, spec.Errors, catalog.Bundled)
 
 	chainParser.SetSpec(*spec)
 	return LoadReport{WriteLock: writeLock, Policy: policy, SourceFileFailed: catalog.FailedFileChains[rpcEndpoint.ChainID]}, nil
+}
+
+// ExpandedSpec is chainID's spec expanded over the catalog's, as LoadSpecFromCatalog expands it,
+// with none of its registrations: for a reader that needs what the spec declares, such as its
+// internal paths, before the chain's endpoint boots.
+func ExpandedSpec(catalog *SpecCatalog, chainID string) (*spectypes.Spec, error) {
+	specs, err := expansionCopy(catalog.Specs, chainID)
+	if err != nil {
+		return nil, err
+	}
+	spec, _, err := speckeeper.ExpandSpecWithWriteLock(specs, chainID)
+	return spec, err
 }
 
 // expansionCopy is the specs one endpoint expands its chain over: the catalog's, with the api

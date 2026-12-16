@@ -66,7 +66,7 @@ func TestBootPublishesTheErrorsSectionItDropped(t *testing.T) {
 		}
 		return raw + `}`
 	}
-	invalid := `{"schema_version": 1, "rows": [{"id": "eth.made_up", "interface": "jsonrpc", "code": -32000, "error": "CHAIN_SOLANA_MADE_UP", "class": "C6", "source": "s"}]}`
+	invalid := `{"schema_version": 1, "rows": [{"id": "eth.made_up", "interface": "jsonrpc", "code": -32000, "error": "CHAIN_SOLANA_MADE_UP", "class": "C6", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}`
 	unknownKey := `{"schema_version": 1, "rows": [], "colour": "red"}`
 	valid := `{"schema_version": 1, "inherit": false}`
 	specs := []string{

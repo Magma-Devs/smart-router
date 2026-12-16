@@ -12,7 +12,8 @@ import (
 // "sdk/32", true or null) as raw JSON. Inheritance (DoExpandSpec, MAG-5606) and validation
 // (cmd/specvalidate, MAG-5604) read them; the router's readers act on them through
 // protocol/common's error record and shapes engine. A spec without the section keeps today's
-// behaviour; an older router drops the unknown key.
+// behaviour; an older router drops the unknown key. DoExpandSpec leaves a chain's effective section
+// on the expanded spec (errors_resolve.go).
 
 // ErrorsSchemaVersion is the schema_version this router reads. A section with another version is
 // dropped whole (PRD §2.1).
@@ -66,9 +67,13 @@ type ErrorsSection struct {
 	// WriteRows names the interfaces whose write rows have shipped; it acts only at stage `all`
 	// and is never inherited (PRD §2.1).
 	WriteRows []string `json:"write_rows,omitempty"`
-	// PlainText names the REST methods whose 2xx plain-text body is an answer (Part V R-D6).
+	// PlainText names the REST methods whose 2xx plain-text body is an answer (Part V R-D6). A
+	// section that writes the key, an empty list included, opts the chain in to reading every other
+	// REST read's and write's 2xx as JSON only (DeclaresPlainText; MAG-5254 for a read, MAG-6260 for
+	// a write); nil is a section that does not write it.
 	PlainText []string `json:"plain_text,omitempty"`
 	// Inherit false inherits no rows; the parents' shapes and plain_text still apply. Nil is true.
+	// Read it through TakesFromParents, which answers for every part.
 	Inherit *bool `json:"inherit,omitempty"`
 
 	// raw is the section as the spec file wrote it; decodeErr is why a section of this
@@ -77,6 +82,12 @@ type ErrorsSection struct {
 	decodeErr error
 	// refused marks the section the router's boot check put in place of one that failed (Refused).
 	refused bool
+	// effective marks a chain's section merged with its imports' (MergeErrorsSections, PRD §2.5);
+	// graphErrors are what that merge refused, and failedImport the import whose section can't be a
+	// policy (Usable).
+	effective    bool
+	graphErrors  []ErrorsGraphError
+	failedImport string
 }
 
 // UnmarshalJSON decodes a section without ever failing the spec that carries it (PRD §2.1, §5.6): a
@@ -129,7 +140,8 @@ func (s *ErrorsSection) DecodeError() error {
 // RefusedErrorsSection is what the router's boot check leaves on a chain whose own section, or one it
 // imports, fails validation (PRD §5.6, MAG-5847): the chain runs on the router's own rules, with no
 // rows or shapes of its own and none of its parents'. It is not "no section" (nil), which inherits
-// the parents' rows, so a reader resolving a chain's effective policy (MAG-5606) stops at it.
+// the parents' rows, so a reader resolving a chain's effective policy (MAG-5606) stops at it:
+// TakesFromParents is false for every part.
 func RefusedErrorsSection() *ErrorsSection {
 	return &ErrorsSection{SchemaVersion: ErrorsSchemaVersion, refused: true}
 }
@@ -145,13 +157,50 @@ func (s *ErrorsSection) Readable() bool {
 	return s != nil && !s.refused && s.SchemaVersion == ErrorsSchemaVersion && s.decodeErr == nil
 }
 
-// Inherits reports whether the section takes its parents' rows: the default, and a nil section's. A
-// refused section takes nothing.
-func (s *ErrorsSection) Inherits() bool {
-	if s.Refused() {
+// DeclaresPlainText reports whether the section writes plain_text, an empty list included: the
+// chain's opt-in to reading a REST read's or write's 2xx as JSON only, except on the methods the
+// list names (rulebook Part V R-D6; MAG-5254, MAG-6260). JSON decoding keeps the difference: "plain_text": [] decodes to
+// an empty list, a missing key or null to nil, and the merge keeps it (MergeErrorsSections). A
+// refused or unreadable section declares nothing.
+func (s *ErrorsSection) DeclaresPlainText() bool {
+	return s.Readable() && s.PlainText != nil
+}
+
+// ErrorsPart is one list of the `errors` section that a chain may take from the specs it imports
+// (PRD §2.1, §2.5).
+type ErrorsPart string
+
+const (
+	ErrorsPartRows      ErrorsPart = "rows"
+	ErrorsPartShapes    ErrorsPart = "shapes"
+	ErrorsPartPlainText ErrorsPart = "plain_text"
+	ErrorsPartWriteRows ErrorsPart = "write_rows"
+)
+
+// TakesFromParents reports whether a chain whose own section is s takes part from the specs it
+// imports (PRD §2.1, §2.5, and revision 15's ruling on "inherit": false). It is the one answer for
+// every part, so a reader resolving a chain's policy never works it out from Inherit or Refused:
+//
+//   - rows: unless "inherit" is false;
+//   - shapes and plain_text: always, whatever "inherit" says, so an opted-out chain still reads its
+//     replies as its parents do, and goes down with a parent whose section fails;
+//   - write_rows: never; each chain sets its own.
+//
+// A section the router can't read takes nothing (MergeErrorsSections returns it as it is), and the
+// one the boot check put in place of a failing one (Refused) is such a section. No section (nil)
+// takes all that a chain may take. A part this router doesn't know is never taken.
+func (s *ErrorsSection) TakesFromParents(part ErrorsPart) bool {
+	if s != nil && !s.Readable() {
 		return false
 	}
-	return s == nil || s.Inherit == nil || *s.Inherit
+	switch part {
+	case ErrorsPartRows:
+		return s == nil || s.Inherit == nil || *s.Inherit
+	case ErrorsPartShapes, ErrorsPartPlainText:
+		return true
+	default:
+		return false
+	}
 }
 
 // ErrorRow is one row of the section (PRD §2.2): an error row matches the error record a reply

@@ -189,7 +189,7 @@ func requireLinesOfGUID(t *testing.T, guid string) map[string]map[string]any {
 }
 
 // A request body holds what the client sent, a signed transaction included, and a listener logs it
-// on its request line at info and on its failure line at error. Both carry the body's head and
+// on its request line at debug and on its failure line at error. Both carry the body's head and
 // tail, cut on rune boundaries, unless --debug-relays asks for whole bodies. Every line of a failed
 // request carries its GUID under GUID, so a search for the request finds the failure too.
 func TestListeners_LogTheBodyCutUnlessDebugRelays(t *testing.T) {
@@ -256,7 +256,7 @@ func TestListeners_LogTheBodyCutUnlessDebugRelays(t *testing.T) {
 					}
 				}
 				require.NotNil(t, requestLine, "no %q line for the request", tc.requestLine)
-				require.Equal(t, "info", requestLine["level"])
+				require.Equal(t, "debug", requestLine["level"])
 				require.Equal(t, want, requestLine[tc.bodyKey], "the request line's body")
 
 				guid, _ := requestLine["GUID"].(string)

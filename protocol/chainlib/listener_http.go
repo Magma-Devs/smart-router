@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gofiber/fiber/v2"
@@ -24,10 +27,14 @@ type httpRelayRequest struct {
 	path           string // the request path, as the handler's received line names it
 	url            string // SendRelay's url argument
 	body           string // the relayed body, also the request on the debug-level success line
-	loggedBody     string // the body as the received and failure lines print it (relayBodyForLog); relayHTTP sets it
+	loggedBody     string // the body as the received and failure lines print it (relayBodyForLog); relayHTTP sets it for a line it writes
 	connectionType string // SendRelay's connection type
 	logMethod      string // the method on the in/out line
 	logPath        string // the path on the in/out line
+	// opaqueBody is set for a body no log line reads as text, which the lines print as its length
+	// only: on REST, one that is neither JSON nor a form (rpcInterfaceMessages.RESTBodyIsOpaque,
+	// MAG-5256), such as Aptos's BCS write. logSafe never sees it.
+	opaqueBody bool
 }
 
 // httpRelaySpec is what differs between the listeners' HTTP handlers. relayHTTP is the rest:
@@ -35,7 +42,8 @@ type httpRelayRequest struct {
 // the reply.
 type httpRelaySpec struct {
 	request func(fiberCtx *fiber.Ctx) httpRelayRequest
-	// logReceived writes the handler's "request received" line.
+	// logReceived writes the handler's "request received" line, at debug: relayHTTP calls it only
+	// when debug is enabled.
 	logReceived func(ctx context.Context, guid uint64, msgSeed, dappID string, req httpRelayRequest, headers []pairingtypes.Metadata)
 	// logModule names the in/out lines LogRequestAndResponse writes.
 	logModule string
@@ -46,12 +54,14 @@ type httpRelaySpec struct {
 	// beside Router-Guid (Router-Write-Outcome on a refused write, MAG-5120); ok false falls through.
 	// Unlike answerError, relayHTTP writes the failure line for it, with the cut body (MAG-4454).
 	refusal func(err error, msgSeed string) (status int, body []byte, loggedReply string, headers map[string]string, ok bool)
-	// noAnswer is the shape of the router's own 502/504 when no node answered (MAG-4481).
-	noAnswer noAnswerShape
-	// errorBody builds the masked error envelope.
-	errorBody func(fiberCtx *fiber.Ctx, relayResult *common.RelayResult, errMasking, msgSeed string) []byte
+	// failed is how the listener answers a failed request; its WebSocket frames use the same one.
+	failed failedRelayShape
 	// replyBody rewrites a successful reply's body; nil sends it as the relay returned it.
 	replyBody func(data []byte) []byte
+	// untypedReplyContentType is the Content-Type of a node's reply whose headers name none, read
+	// off its body, "" for none: REST's (restUntypedReplyContentType). nil keeps the listener's
+	// application/json, the type of every body JSON-RPC, Tendermint RPC and GraphQL relay.
+	untypedReplyContentType func(body []byte) string
 	// testMode logs every request's URI and headers (common.IsTestMode).
 	testMode bool
 	// debugRelays logs whole request bodies instead of their cut form (--debug-relays).
@@ -69,6 +79,31 @@ func (spec httpRelaySpec) logged(body string) string {
 	return spec.logSafe(body)
 }
 
+// loggedRequest is req's body as relayHTTP's log lines print it before any cut: through logSafe, or
+// only its length when the body is opaque (httpRelayRequest.opaqueBody).
+func (spec httpRelaySpec) loggedRequest(req httpRelayRequest) string {
+	if req.opaqueBody {
+		return rpcInterfaceMessages.OpaqueBodyForLog(len(req.body))
+	}
+	return spec.logged(req.body)
+}
+
+// loggedReplyTo is a reply body to req as relayHTTP's lines print it: an opaque request's body taken
+// out of it first (rpcInterfaceMessages.RedactOpaqueBody), since a node can echo the request it
+// refused and logSafe does not read binary, then through logSafe.
+func (spec httpRelaySpec) loggedReplyTo(req httpRelayRequest, body string) string {
+	if req.opaqueBody {
+		body = rpcInterfaceMessages.RedactOpaqueBody(body, []byte(req.body))
+	}
+	return spec.logged(body)
+}
+
+// loggedBody is req's body as the received and failure lines print it: loggedRequest, then cut
+// unless --debug-relays (relayBodyForLog).
+func (spec httpRelaySpec) loggedBody(req httpRelayRequest) string {
+	return relayBodyForLog(spec.loggedRequest(req), spec.debugRelays)
+}
+
 // relayHTTP is the handler every HTTP listener route relays through.
 func (apil *chainListenerBase) relayHTTP(spec httpRelaySpec) fiber.Handler {
 	chainID := apil.endpoint.ChainID
@@ -77,9 +112,6 @@ func (apil *chainListenerBase) relayHTTP(spec httpRelaySpec) fiber.Handler {
 		fiberCtx.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSONCharsetUTF8)
 		startTime := time.Now()
 		req := spec.request(fiberCtx)
-		// A body holds what the client sent, a signed transaction included; the received and
-		// failure lines carry its cut form unless --debug-relays (MAG-4454).
-		req.loggedBody = relayBodyForLog(spec.logged(req.body), spec.debugRelays)
 		dappID := extractDappIDFromFiberContext(fiberCtx)
 		analytics := metrics.NewRelayAnalytics(dappID, chainID, apiInterface)
 		analytics.SetProcessingTimestampBeforeRelay(startTime)
@@ -98,7 +130,13 @@ func (apil *chainListenerBase) relayHTTP(spec httpRelaySpec) fiber.Handler {
 		ctx = utils.ExtractWantedHeadersFromCachedMap(metadataValues, ctx)
 		userIp := GetHeaderFromCachedMap(metadataValues, common.IP_FORWARDING_HEADER_NAME, fiberCtx.IP())
 		headers := convertToMetadataMap(metadataValues)
-		spec.logReceived(ctx, guid, msgSeed, dappID, req, headers)
+		// A body holds what the client sent, a signed transaction included; the received and
+		// failure lines carry its cut form unless --debug-relays (MAG-4454). It is cut, and the
+		// received line's headers redacted, only for a line that is written.
+		if utils.IsDebugEnabled() {
+			req.loggedBody = spec.loggedBody(req)
+			spec.logReceived(ctx, guid, msgSeed, dappID, req, headers)
+		}
 
 		relayResult, err := apil.relaySender.SendRelay(ctx, req.url, req.body, req.connectionType, dappID, userIp, analytics, headers)
 		reply := relayResult.GetReply()
@@ -111,7 +149,7 @@ func (apil *chainListenerBase) relayHTTP(spec httpRelaySpec) fiber.Handler {
 			}
 			if spec.refusal != nil {
 				if status, body, loggedReply, headers, ok := spec.refusal(err, msgSeed); ok {
-					apil.logger.LogRequestAndResponse(spec.logModule, true, req.logMethod, req.logPath, req.loggedBody, loggedReply, msgSeed, time.Since(startTime), err)
+					apil.logger.LogRequestAndResponse(spec.logModule, true, req.logMethod, req.logPath, spec.loggedBody(req), loggedReply, msgSeed, time.Since(startTime), err)
 					fiberCtx.Status(status)
 					// A refusal is made before any provider is asked, so no relay ran to put the
 					// request's headers on it. The request id goes on here, the one the body's guid
@@ -123,29 +161,13 @@ func (apil *chainListenerBase) relayHTTP(spec httpRelaySpec) fiber.Handler {
 					return addHeadersAndSendBytes(fiberCtx, reply.GetMetadata(), body)
 				}
 			}
-			if message, ok := refusedRequestMessage(err); ok {
-				// The router refused the request itself before asking any provider: the request is
-				// the reason, so it is a client error, not the 500 that tells every alert rule and
-				// retry policy the router failed (MAG-3800). The listener's own error body carries
-				// one fixed sentence, never err's text, which lists the router's provider names.
-				// Masked mode keeps the sentence too: the router wrote it, so it holds nothing to hide.
-				response := spec.errorBody(fiberCtx, relayResult, refusalEnvelope(message, msgSeed), msgSeed)
-				apil.logger.LogRequestAndResponse(spec.logModule, true, req.logMethod, req.logPath, req.loggedBody, loggedReply(spec.logged(string(response))), msgSeed, time.Since(startTime), err)
-				fiberCtx.Status(fiber.StatusBadRequest)
-				fiberCtx.Set(common.GUID_HEADER_NAME, msgSeed)
-				return addHeadersAndSendBytes(fiberCtx, reply.GetMetadata(), response)
+			// The same rules answer the listener's WebSocket frames (failedRelayReplyFor). The
+			// request log records what the client is sent.
+			failed := failedRelayReplyFor(relayResult, err, msgSeed, fiberCtx.Body(), spec.failed, apil.logger)
+			if !failed.listenerAnswer {
+				apil.logger.LogRequestAndResponse(spec.logModule, true, req.logMethod, req.logPath, spec.loggedBody(req), loggedReply(spec.loggedReplyTo(req, string(failed.body))), msgSeed, time.Since(startTime), err)
 			}
-			errMasking := apil.logger.GetUniqueGuidResponseForError(err, msgSeed)
-			// MAG-4481: the upstream's own answer as is, or the router's 502/504 when none answered.
-			// The request log records what the client is sent.
-			if failed, ok := buildFailedRelayReply(relayResult, msgSeed, fiberCtx.Body(), spec.noAnswer); ok {
-				apil.logger.LogRequestAndResponse(spec.logModule, true, req.logMethod, req.logPath, req.loggedBody, loggedReply(spec.logged(string(failed.body))), msgSeed, time.Since(startTime), err)
-				return sendFailedRelayReply(fiberCtx, failed, reply.GetMetadata())
-			}
-			response := spec.errorBody(fiberCtx, relayResult, errMasking, msgSeed)
-			apil.logger.LogRequestAndResponse(spec.logModule, true, req.logMethod, req.logPath, req.loggedBody, loggedReply(spec.logged(string(response))), msgSeed, time.Since(startTime), err)
-			fiberCtx.Status(failedRelayStatus(relayResult))
-			return addHeadersAndSendBytes(fiberCtx, reply.GetMetadata(), response)
+			return sendFailedRelayReply(fiberCtx, failed, reply.GetMetadata(), spec.untypedReplyContentType)
 		}
 
 		response := reply.Data
@@ -157,13 +179,14 @@ func (apil *chainListenerBase) relayHTTP(spec httpRelaySpec) fiber.Handler {
 		// never printed.
 		loggedRequest, loggedResponse := req.body, ""
 		if utils.IsDebugEnabled() {
-			loggedRequest, loggedResponse = spec.logged(req.body), spec.logged(string(response))
+			loggedRequest, loggedResponse = spec.loggedRequest(req), spec.loggedReplyTo(req, string(response))
 		}
 		apil.logger.LogRequestAndResponse(spec.logModule, false, req.logMethod, req.logPath, loggedRequest, loggedResponse, msgSeed, time.Since(startTime), nil)
 		if relayResult.GetStatusCode() != 0 {
 			fiberCtx.Status(relayResult.StatusCode)
 		}
-		return addHeadersAndSendBytes(fiberCtx, reply.GetMetadata(), response)
+		replyHeaders, _ := labelUntypedReply(fiberCtx, spec.untypedReplyContentType, reply.GetMetadata(), response)
+		return addHeadersAndSendBytes(fiberCtx, replyHeaders, response)
 	}
 }
 
@@ -171,11 +194,15 @@ func (apil *chainListenerBase) relayHTTP(spec httpRelaySpec) fiber.Handler {
 // interface answers as a client error, and the one sentence the caller is given for it: a
 // router-select-provider name that none of the router's providers carries (MAG-3800), and on gRPC a
 // binary request that is not a protobuf message (MAG-5421) or a JSON request that is not JSON the
-// method's message reads (MAG-5676).
+// method's message reads (MAG-5676), and cross-validation only the caller's own headers make
+// impossible (ErrCrossValidationHeadersAskTooMuch, MAG-6223).
 func refusedRequestMessage(err error) (message string, ok bool) {
 	switch {
+	case errors.Is(err, ErrCrossValidationHeadersAskTooMuch):
+		return CrossValidationHeadersAskTooMuchMessage, true
 	case errors.Is(err, routersession.SelectedProviderNotConfiguredError):
-		return routersession.SelectedProviderNotConfiguredError.Error(), true
+		// The sentinel's own text, a sentence with its full stop.
+		return routersession.SelectedProviderNotConfiguredError.Error() + ".", true
 	case errors.Is(err, GrpcRequestNotProtobufError):
 		return GrpcRequestNotProtobufError.Error(), true
 	case errors.Is(err, routersession.ErrGRPCRequestNotValidJSON):
@@ -212,7 +239,7 @@ func receivedAttrs(ctx context.Context, guid uint64, attrs ...utils.Attribute) [
 // logReceivedWithSeedAfterDapp writes the received line the REST POST and GraphQL handlers share.
 func logReceivedWithSeedAfterDapp(message string) func(context.Context, uint64, string, string, httpRelayRequest, []pairingtypes.Metadata) {
 	return func(ctx context.Context, guid uint64, msgSeed, dappID string, req httpRelayRequest, headers []pairingtypes.Metadata) {
-		utils.FormatInfo(message, receivedAttrs(ctx, guid,
+		utils.FormatDebug(message, receivedAttrs(ctx, guid,
 			utils.LogAttr("path", req.path),
 			utils.LogAttr("dappID", dappID),
 			utils.LogAttr("msgSeed", msgSeed),
@@ -234,25 +261,6 @@ func (apil *chainListenerBase) listen(ctx context.Context, app *fiber.App) {
 	listenWithRetry(ctx, app, apil.endpoint.NetworkAddress, addrChannelSafe, &apil.gate)
 }
 
-// answerJsonRpcBatchTooLarge answers a batch over the operator's size limit with 429.
-func answerJsonRpcBatchTooLarge(fiberCtx *fiber.Ctx, err error) (bool, error) {
-	if !errors.Is(err, ErrBatchRequestSizeExceeded) {
-		return false, nil
-	}
-	errorResponse, _ := json.Marshal(common.JsonRpcBatchSizeExceededError)
-	return true, fiberCtx.Status(fiber.StatusTooManyRequests).SendString(string(errorResponse))
-}
-
-// answerJsonRpcMethodNotFound answers an api the spec does not declare with JSON-RPC's
-// method-not-found error.
-func answerJsonRpcMethodNotFound(fiberCtx *fiber.Ctx, err error, reply *pairingtypes.RelayReply) (bool, error) {
-	if !errors.Is(err, common.APINotSupportedError) {
-		return false, nil
-	}
-	errorResponse, _ := json.Marshal(common.JsonRpcMethodNotFoundError)
-	return true, addHeadersAndSendBytes(fiberCtx, reply.GetMetadata(), errorResponse)
-}
-
 // wsListenerBase is what the two listeners that serve WebSocket subscriptions, JSON-RPC and
 // Tendermint, add to chainListenerBase.
 type wsListenerBase struct {
@@ -260,6 +268,15 @@ type wsListenerBase struct {
 	wsSubscriptionManager      WSSubscriptionManager
 	websocketConnectionLimiter *WebsocketConnectionLimiter
 	wsWG                       sync.WaitGroup // tracks active downstream WS goroutines for Shutdown drain
+	// openWebSockets is the count wsWG holds, which a WaitGroup does not expose: it moves at each
+	// wsWG.Add and wsWG.Done.
+	openWebSockets atomic.Int64
+}
+
+// OpenWebSocketConnections is the number of WebSocket connections the listener's Shutdown waits
+// for: an upgrade being answered, or a connection being served.
+func (wsl *wsListenerBase) OpenWebSocketConnections() int64 {
+	return wsl.openWebSockets.Load()
 }
 
 func newWSListenerBase(refererData *RefererData, wsSubscriptionManager WSSubscriptionManager) wsListenerBase {
@@ -272,8 +289,14 @@ func newWSListenerBase(refererData *RefererData, wsSubscriptionManager WSSubscri
 
 // websocketRoutes registers /ws and /websocket on app and returns the upgrade middleware and the
 // callback, for a listener that also hands a bare-URL upgrade to them. name prefixes the
-// opened/closed log lines; connectionType is what ParseMsg looks the subscription method up with.
-func (wsl *wsListenerBase) websocketRoutes(ctx context.Context, app *fiber.App, base *chainListenerBase, cmdFlags common.ConsumerCmdFlags, name, connectionType string) (upgrade, callback fiber.Handler) {
+// opened/closed log lines; connectionType is what ParseMsg looks the subscription method up with;
+// failed is how the listener's HTTP handler answers a failed request, which its frames answer by too.
+//
+// allow is the methods the listener serves outside a WebSocket upgrade. A request to /ws or /websocket
+// that is not an upgrade is refused: a GET or HEAD the listener serves (Tendermint RPC) with 426
+// Upgrade Required and Upgrade: websocket, since only the upgrade is missing
+// (errWebSocketUpgradeMissing); any other method with 405 and that Allow (errWebSocketUpgradeRequired).
+func (wsl *wsListenerBase) websocketRoutes(ctx context.Context, app *fiber.App, base *chainListenerBase, cmdFlags common.ConsumerCmdFlags, name, connectionType string, allow []string, failed failedRelayShape) (upgrade, callback fiber.Handler) {
 	// wsWG.Add must run synchronously inside the request handler so that
 	// app.ShutdownWithContext (which waits for in-flight handlers but stops
 	// tracking hijacked WS connections) is guaranteed to observe the Add
@@ -288,14 +311,25 @@ func (wsl *wsListenerBase) websocketRoutes(ctx context.Context, app *fiber.App, 
 		// IsWebSocketUpgrade returns true if the client
 		// requested upgrade to the WebSocket protocol.
 		if !websocket.IsWebSocketUpgrade(c) {
-			return fiber.ErrUpgradeRequired
+			if (c.Method() == fiber.MethodGet || c.Method() == fiber.MethodHead) && slices.Contains(allow, fiber.MethodGet) {
+				// The listener serves GET, so a 405 whose Allow lists GET would contradict itself: the
+				// request lacks only the upgrade (RFC 9110 section 15.5.22: a 426 names the protocol
+				// in Upgrade).
+				c.Set(fiber.HeaderUpgrade, "websocket")
+				c.Set(fiber.HeaderConnection, fiber.HeaderUpgrade)
+				return errWebSocketUpgradeMissing
+			}
+			c.Set(fiber.HeaderAllow, strings.Join(allow, ", "))
+			return errWebSocketUpgradeRequired
 		}
 		wsl.wsWG.Add(1)
+		wsl.openWebSockets.Add(1)
 		c.Locals("allowed", true)
 		err := c.Next()
 		// If the upgrade did not succeed (anything other than 101 Switching
 		// Protocols), the websocket goroutine will not run, so balance the Add.
 		if c.Response().StatusCode() != fiber.StatusSwitchingProtocols {
+			wsl.openWebSockets.Add(-1)
 			wsl.wsWG.Done()
 		}
 		return err
@@ -305,6 +339,7 @@ func (wsl *wsListenerBase) websocketRoutes(ctx context.Context, app *fiber.App, 
 	apiInterface := base.endpoint.ApiInterface
 	webSocketCallback := websocket.New(func(websocketConn *websocket.Conn) {
 		defer wsl.wsWG.Done()
+		defer wsl.openWebSockets.Add(-1)
 		canOpenConnection, decreaseIpConnection := wsl.websocketConnectionLimiter.CanOpenConnection(websocketConn)
 		defer decreaseIpConnection()
 		if !canOpenConnection {
@@ -332,6 +367,7 @@ func (wsl *wsListenerBase) websocketRoutes(ctx context.Context, app *fiber.App, 
 			WsSubscriptionManager:  wsl.wsSubscriptionManager,
 			WebsocketConnectionUID: strconv.FormatUint(utils.GenerateUniqueIdentifier(), 10),
 			headerRateLimit:        uint64(rateLimit),
+			FailedRelay:            failed,
 		})
 
 		consumerWebsocketManager.ListenToMessages(ctx)
@@ -340,17 +376,4 @@ func (wsl *wsListenerBase) websocketRoutes(ctx context.Context, app *fiber.App, 
 	app.Get("/ws", upgrade, callback)
 	app.Get("/websocket", upgrade, callback) // catching http://HOST:PORT/1/websocket requests.
 	return upgrade, callback
-}
-
-// The batch refusal answer is JSON-RPC only: Tendermint batches carry no chain rule that refuses them.
-func answerJsonRpcBatchRefused(fiberCtx *fiber.Ctx, err error) (bool, error) {
-	if !errors.Is(err, rpcInterfaceMessages.ErrJsonrpcBatchRefused) {
-		return false, nil
-	}
-	// A batch the chain cannot take (an XRPL submit inside one). The node itself would refuse it
-	// with a 400, so the caller gets the same verdict, as a JSON-RPC invalid request.
-	refused := common.JsonRpcInvalidRequestError
-	refused.Error.Data = rpcInterfaceMessages.ErrJsonrpcBatchRefused.Error()
-	errorResponse, _ := json.Marshal(refused)
-	return true, fiberCtx.Status(fiber.StatusBadRequest).SendString(string(errorResponse))
 }

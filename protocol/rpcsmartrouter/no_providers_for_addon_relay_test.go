@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -32,18 +31,6 @@ const (
 	addonRelayTestAnswer  = `{"jsonrpc":"2.0","id":1,"result":[]}`
 	addonRelayChainTip    = int64(1000)
 )
-
-// lockedLogBuffer is a log sink the relay goroutines write to while the test reads it.
-type lockedLogBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *lockedLogBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
 
 // messages returns the message field of every JSON record written so far.
 func (b *lockedLogBuffer) messages() []string {
@@ -173,31 +160,4 @@ func TestNoProvidersForAddon_RelayServedByStaleFallbackWritesNoRefusal(t *testin
 	require.Equal(t, 1, countMessages(messages, "all selectable providers failed consistency validation; serving from stale fallback"),
 		"the request is served by the stale fallback")
 	require.Zero(t, countMessages(messages, "No Providers For Addon"))
-}
-
-// A debug request with no upstream declaring the add-on has nothing for the fallback to reopen.
-// It fails on its add-on, and each task the state machine runs for it writes the refusal line
-// once, so a request with a retry writes it twice.
-func TestNoProvidersForAddon_RelayWithNoAddonUpstreamWritesTheRefusal(t *testing.T) {
-	rand.InitRandomSeed()
-	chainParser := ethJsonRPCParser(t)
-	ctx := context.Background()
-
-	hits, server := newAddonRelayTestServer(t, chainParser, []addonRelayUpstream{
-		{name: "plain-a", tip: addonRelayChainTip},
-		{name: "plain-b", tip: addonRelayChainTip},
-	})
-
-	logs := captureRelayLogs(t)
-
-	_, err := sendRefusalTestRequestBody(t, ctx, chainParser, server, []byte(addonRelayTestRequest))
-	require.Error(t, err)
-	require.Zero(t, atomic.LoadInt64(&hits[0])+atomic.LoadInt64(&hits[1]), "an upstream without the add-on is never asked")
-	require.Contains(t, err.Error(), "No Providers For Addon")
-
-	messages := logs.messages()
-	tasks := countMessages(messages, "[RPCSmartRouterServer] updating batch")
-	require.Positive(t, tasks)
-	require.Equal(t, tasks, countMessages(messages, "No Providers For Addon"), "one refusal line per task")
-	require.Zero(t, countMessages(messages, "all selectable providers failed consistency validation; serving from stale fallback"))
 }

@@ -15,12 +15,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// stepOneFamilies are the families whose tables move into their root specs in Step 1 (PRD §7 Step 1,
-// MAG-5607): every verdict only one of these tables names is that chain's own and declares its class.
-var stepOneFamilies = []ChainFamily{
-	ChainFamilySolana, ChainFamilyBitcoin, ChainFamilyNEAR, ChainFamilyStarknet, ChainFamilyXRP, ChainFamilyCosmosSDK,
-}
-
 // verdictUse is where the router's own code names a registered verdict.
 type verdictUse struct {
 	// tables are the families whose own table names the verdict: their chainErrorMappings entry, or
@@ -237,7 +231,7 @@ func classOfFlags(routerError *RouterError) (class string, ok bool) {
 func TestFamilyOnlyVerdictsDeclareTheirClass(t *testing.T) {
 	uses := verdictUses(t)
 	stepOne := map[ChainFamily]bool{}
-	for _, family := range stepOneFamilies {
+	for _, family := range SpecRowFamilies {
 		stepOne[family] = true
 	}
 	declared := 0

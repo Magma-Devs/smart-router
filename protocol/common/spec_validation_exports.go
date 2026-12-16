@@ -3,6 +3,8 @@ package common
 import (
 	"sort"
 	"strings"
+
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
 )
 
 // The router's lists the spec validator reads (PRD §4: "rules are read from the router's registry,
@@ -51,8 +53,8 @@ func RegisteredRouterErrors() []*RouterError {
 
 // StatusDecidedHTTPStatuses are the HTTP statuses the status alone decides, whatever the body
 // (rulebook Part I §1; PRD §3.2 step 3): 401, 402 and 403 are C6, 429 is C4. A spec row may not
-// match them (PRD §4.3). The classifier's step 3 decides 429 today (ClassifyPrefix); the other three
-// are MAG-5248 item 1 and MAG-5254 item 3.
+// match them (PRD §4.3). The classifier's step 3 decides 429 on every interface (ClassifyPrefix), and
+// 401, 402 and 403 on a REST read (MAG-5254 item 3); JSON-RPC's three are MAG-5248 item 1.
 var StatusDecidedHTTPStatuses = []int{401, 402, 403, httpTooManyRequests}
 
 // StatusDecidedGRPCStatuses are the gRPC statuses the status alone decides (C6; PRD §3.2 step 3,
@@ -64,19 +66,19 @@ var StatusDecidedGRPCStatuses = []string{"PERMISSION_DENIED", "UNAUTHENTICATED"}
 // may name (PRD §4.2): the status decides them.
 var StatusDecidedVerdicts = []*RouterError{RouterErrorNodeUnauthorized, RouterErrorNodeAccessDenied}
 
-// RouteRefusalPhrases are the phrases the router's REST rows read as a node refusing the route
-// (genericErrorMappings), lower-cased. A spec row on rest or graphql may not match them until
-// MAG-5840 removes those rows (PRD §4.3). MAG-5253 moved the seven node-software REST rows and kept
-// these.
-func RouteRefusalPhrases() []string {
-	var phrases []string
-	for _, mapping := range genericErrorMappings[TransportREST] {
-		if mapping.RouterError != RouterErrorNodeEndpointNotFound && mapping.RouterError != RouterErrorNodeMethodNotAllowed {
-			continue
-		}
-		if contains, ok := mapping.Matcher.(messageContainsMatcher); ok {
-			phrases = append(phrases, contains.substring)
-		}
+// BundledGRPCMethods are the gRPC methods whose definitions the router bundles, by full
+// service/method name: a gRPC shape may only name these (PRD §4.1), since only a reply the router can
+// decode with a bundled definition has fields a shape's pointers can read (MAG-5128). The router
+// bundles none yet, so no gRPC shape passes: MAG-5128 fills this from its bundled descriptors.
+func BundledGRPCMethods() map[string]bool {
+	return map[string]bool{}
+}
+
+// ChainFamilyOfCatalog is the family a chain gets from the specs in catalog, as RegisterChainFamilies
+// gives it (the family of its first import that has one, #734); ChainFamilyUnknown when none does.
+func ChainFamilyOfCatalog(catalog map[string]spectypes.Spec, index string) ChainFamily {
+	if family, ok := resolveChainFamily(index, catalog, map[string]bool{}); ok {
+		return family
 	}
-	return phrases
+	return ChainFamilyUnknown
 }

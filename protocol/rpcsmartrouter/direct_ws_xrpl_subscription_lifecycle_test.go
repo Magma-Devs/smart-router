@@ -38,6 +38,7 @@ type streamingRippled struct {
 	sockets      []*streamingSocket
 	subscribes   int
 	unsubscribes int
+	paused       bool
 	done         chan struct{}
 }
 
@@ -203,6 +204,18 @@ func (n *streamingRippled) answer(sock *streamingSocket, req map[string]json.Raw
 	}
 }
 
+// pause stops the node's ticks, its ledger and its pushes, until resume is called.
+func (n *streamingRippled) pause() (resume func()) {
+	n.mu.Lock()
+	n.paused = true
+	n.mu.Unlock()
+	return func() {
+		n.mu.Lock()
+		n.paused = false
+		n.mu.Unlock()
+	}
+}
+
 func (n *streamingRippled) tick() {
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
@@ -213,6 +226,10 @@ func (n *streamingRippled) tick() {
 		case <-ticker.C:
 		}
 		n.mu.Lock()
+		if n.paused {
+			n.mu.Unlock()
+			continue
+		}
 		n.ledger++
 		ledger := n.ledger
 		sockets := append([]*streamingSocket(nil), n.sockets...)
@@ -481,7 +498,12 @@ func TestXRPLSubscription_ARestoreWithEveryConnectionTakenKeepsTheSubscription(t
 	old := node.socketFollowing("account:rAccount00")
 	require.NotNil(t, old)
 
+	// The flood holds the manager's lock, and the node's pushes to the other nine subscriptions
+	// would queue behind it. On a slow machine the flood takes seconds, and when the lock is
+	// released those pushes reach their clients at once, past the slow-consumer limit.
+	resume := node.pause()
 	overflowXRPLSubscription(t, manager, activeSub, old)
+	resume()
 
 	require.Eventually(t, func() bool { return node.subscribeCount() == 11 }, 10*time.Second, 10*time.Millisecond, "the subscription was opened again")
 	manager.lock.RLock()

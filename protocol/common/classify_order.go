@@ -18,12 +18,12 @@ import (
 // HTTPStatusContains text rows (httpStatusMessageMappings) are transport rows at the last stage,
 // where evm_http_429 and evm_http_503 keep their verdicts.
 //
-// What the prefix decides today is main's verdict on every interface: a 429 is a rate limit (the
-// senders fail the attempt on that status alone before the body is read; MAG-3030), and a
-// connection-level fault in the reply's text is no reply. The rulebook's other status rules (401,
-// 402 and 403 and gRPC PERMISSION_DENIED and UNAUTHENTICATED as C6, whatever the body) are MAG-5248
-// item 1's, MAG-5254 item 3's and MAG-5132's to add here; until they land those replies reach the
-// rows, as on main.
+// What the prefix decides on every interface: a 429 is a rate limit (the senders fail the attempt on
+// that status alone before the body is read; MAG-3030), and a connection-level fault in the reply's
+// text is no reply. On a REST read, a 401, 402 or 403 is the provider refusing the router (C6),
+// whatever the body (MAG-5254 item 3). The rulebook's other status rules (401, 402 and 403 on
+// JSON-RPC, gRPC PERMISSION_DENIED and UNAUTHENTICATED, as C6) are MAG-5248 item 1's and MAG-5132's
+// to add here; until they land those replies reach the rows, as on main.
 
 // Stage is the stage of the order that decided a reply.
 type Stage int
@@ -45,6 +45,12 @@ const (
 	// rows, the family's rows keyed by interface (chainInterfaceErrorMappings), and the transport
 	// rows with their status rows (ClassifyRecord).
 	StageRouterRows
+	// StageCosmosRefusal is the router stage the ten Cosmos broadcast refusal rows run as, ahead of the
+	// chain's spec rows (cosmosTxRefusalRows; MAG-5606, decided 2026-11-29): they read the text the
+	// broadcast checker writes ("cosmos tx refused: code N, codespace …"), which a shape would replace
+	// with the raw_log, so they can't wait for the family stage. Appended last: a stage's number says
+	// nothing about its place in the order.
+	StageCosmosRefusal
 )
 
 func (s Stage) String() string {
@@ -61,6 +67,8 @@ func (s Stage) String() string {
 		return "spec_row"
 	case StageRouterRows:
 		return "router_rows"
+	case StageCosmosRefusal:
+		return "cosmos_refusal"
 	default:
 		return "none"
 	}
@@ -73,6 +81,11 @@ type ReplyContext struct {
 	Method string
 	// IsWrite says the api is stateful: a write copy, which step 2 and a row's scope read.
 	IsWrite bool
+	// RESTRead says the reply answers a REST read: neither a write nor a broadcast, the one notion
+	// the REST sender and the results manager share (rpcInterfaceMessages.RestMessage.IsRead). A
+	// broadcast the spec does not mark stateful is no write (IsWrite false) and no read either. Step 3
+	// reads a REST read's 401, 402 and 403 by their status (MAG-5254).
+	RESTRead bool
 	// Body is the reply body, for a success row's `at` on a write copy (step 2). Decoded only then.
 	Body []byte
 	// ConnectionError is a connection-level fault the caller found in the reply's text
@@ -119,6 +132,9 @@ func ClassifyInOrderIn(policy *spectypes.ErrorsSection, scope ChainScope, record
 	if routerError, ok := classifyXRPFirst(family, record); ok {
 		return Verdict{Stage: StageXRPFirst, RouterError: routerError}
 	}
+	if routerError, ok := classifyCosmosRefusal(family, record); ok {
+		return Verdict{Stage: StageCosmosRefusal, RouterError: routerError}
+	}
 	if policy != nil {
 		if row, ok := MatchErrorRow(policy.Rows, record, ctx.Method, ctx.IsWrite); ok {
 			return specRowVerdict(StageSpecRow, row)
@@ -155,6 +171,17 @@ func ClassifyPrefix(policy *spectypes.ErrorsSection, family ChainFamily, record 
 	}
 	if record.Status == httpTooManyRequests {
 		return Verdict{Stage: StageStatus, RouterError: RouterErrorNodeRateLimited}, true
+	}
+	// A REST read's 401, 402 or 403 is the provider refusing the router, whatever the body says
+	// (MAG-5254 item 3; RESTReadVerdict): ahead of the chain's spec rows too.
+	if record.Interface == spectypes.APIInterfaceRest && ctx.RESTRead && RESTStatusRefusesRouter(record.Status) {
+		return Verdict{Stage: StageStatus, RouterError: RouterErrorNodeAccessDenied}, true
+	}
+	// A JSON-RPC or Tendermint RPC reply's 401, 402 or 403 is the provider refusing the router, whatever
+	// the body (rulebook Part IV, 3.1; MAG-5248 item 1), ahead of the chain's spec rows too. A write's
+	// copy refused so is refused by its status in the write's outcome as well.
+	if (record.Interface == spectypes.APIInterfaceJsonRPC || record.Interface == spectypes.APIInterfaceTendermintRPC) && RESTStatusRefusesRouter(record.Status) {
+		return Verdict{Stage: StageStatus, RouterError: JSONRPCRefusalVerdict(record.Status)}, true
 	}
 	return Verdict{}, false
 }
@@ -231,6 +258,32 @@ func specRowVerdict(stage Stage, row *spectypes.ErrorRow) Verdict {
 		}
 	}
 	return verdict
+}
+
+// classifyCosmosRefusal runs the ten Cosmos broadcast refusal rows (cosmosTxRefusalRows) as the
+// router stage ahead of the chain's spec rows (StageCosmosRefusal), with the inputs the family table
+// reads them with (routerRowInputs) and its rule for an application's own text. The family table
+// opens with the same rows, so a chain without spec rows gets the verdict it got before the stage.
+// They read the record's text, which is the broadcast checker's when no shape read the reply: a shape
+// would put the raw_log there and the code on the record, for the chain's code rows to read, and
+// lava-specs carries no Cosmos broadcast shape until a shape's `when` can say "code ≠ 0 and height 0"
+// (Avi, 29 Nov: a BLOCK-mode transaction that ran and failed is no refusal).
+func classifyCosmosRefusal(family ChainFamily, record ErrorRecord) (*RouterError, bool) {
+	if family != ChainFamilyCosmosSDK {
+		return nil, false
+	}
+	_, code, message := routerRowInputs(record)
+	fromApplication := applicationText(message)
+	lowered := strings.ToLower(message)
+	for _, mapping := range cosmosTxRefusalRows {
+		if fromApplication && speaksForTheNode(mapping.RouterError) {
+			continue
+		}
+		if matchMapping(mapping.Matcher, code, message, lowered) {
+			return mapping.RouterError, true
+		}
+	}
+	return nil, false
 }
 
 // classifyXRPFirst runs the router-owned XRP rows that come ahead of the chain's spec rows (PRD

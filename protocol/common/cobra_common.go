@@ -45,6 +45,11 @@ const (
 	// write (MAG-4032). 0 turns the pins off.
 	ReadYourWritesWindowFlag    = "read-your-writes-window"
 	DefaultReadYourWritesWindow = 30 * time.Second
+	// RefusalEpisodeQuietWindowFlag is how long a provider has to go without refusing the router
+	// before its refusal episode can end (rulebook Part I R-I, Settings: "Refusal episode quiet
+	// window | 10 min"; MAG-6269).
+	RefusalEpisodeQuietWindowFlag    = "refusal-episode-quiet-window"
+	DefaultRefusalEpisodeQuietWindow = 10 * time.Minute
 	// BatchNodeErrorOnAny controls batch request error detection for JSON-RPC batch requests
 	BatchNodeErrorOnAnyFlag = "batch-node-error-on-any"
 
@@ -78,13 +83,20 @@ const (
 	// For private GitHub/GitLab repositories, use the corresponding token flag.
 	UseStaticSpecFlag = "use-static-spec"
 
-	// BundledSpecDirFlag is the folder holding the lava-specs commit the router's image bundles, with
-	// its SPEC_COMMIT (MAG-5601). The router boots on it with no --use-static-spec, takes every chain's
-	// error rows from it, and falls back to it when a source fails. A folder that is not there, as
-	// outside the image, is no bundle: the router then needs --use-static-spec, as before.
+	// BundledSpecDirFlag is a folder holding one lava-specs commit, with its SPEC_COMMIT (MAG-5601;
+	// scripts/fetch-lava-specs.sh stages one). The router boots on it with no --use-static-spec, takes
+	// every chain's error rows from it, and falls back to it when a source fails. A folder that is not
+	// there is no bundle: the router then needs --use-static-spec. The released image has none.
 	BundledSpecDirFlag = "bundled-spec-dir"
-	// DefaultBundledSpecDir is where the image build puts the bundled specs.
+	// DefaultBundledSpecDir is where the router looks for a bundle: an image or a mount can put one there.
 	DefaultBundledSpecDir = "/smart-router/specs"
+
+	// SpecErrorRowsStageFlag is the switch (PRD per-chain error classification §7 Step 2; MAG-5609):
+	// which replies a chain's spec rows decide. shadow (default): none, they are counted beside the
+	// router's own rows; reads: reads; all: reads and writes, and each chain's write_rows. Only the
+	// specs of a bundle (--bundled-spec-dir) act: a router without one counts the rows of its
+	// --use-static-spec sources and never uses them.
+	SpecErrorRowsStageFlag = "spec-error-rows-stage"
 
 	// GitHubTokenFlag is a GitHub personal access token for accessing private repositories.
 	// Public repositories need no token: specs are fetched via a codeload tarball
@@ -141,6 +153,8 @@ const (
 	// ProbeLoopIntervalFlagName is the cadence of the MAG-2161 (Topic D) proactive health prober —
 	// the telemetry-driven loop that owns direct-RPC endpoint health and probe-fed QoS.
 	ProbeLoopIntervalFlagName = "probe-loop-interval"
+	VerificationsIntervalFlag = "verifications-interval"
+	VerificationsJitterFlag   = "verifications-jitter"
 	// VerificationRetryDelayFlag is how long a provider failing a spec verification waits for
 	// its first retry, and VerificationRetryMaxDelayFlag the longest it waits (MAG-3950).
 	VerificationRetryDelayFlag    = "verification-retry-delay"
@@ -156,7 +170,10 @@ const (
 	// BenchAfterFlagName is FAILOVER-TASKS section 6's `bench-after`: how many consecutive failed
 	// requests an endpoint may answer before it is taken out of rotation. Counts per endpoint
 	// address, not per provider and not per customer request — one customer request that retries
-	// across three endpoints writes one failure against each.
+	// across three endpoints writes one failure against each. A read whose reply is the node's own
+	// error document (a JSON-RPC error object, a REST JSON body, a GraphQL errors list) counts once
+	// another provider answers the same request, and not when none does (rpcsmartrouter's
+	// readFaultHolder).
 	BenchAfterFlagName               = "bench-after"
 	MaxSessionsPerProviderFlagName   = "max-sessions-per-provider"  // Max number of sessions allowed per provider
 	DefaultProcessingTimeoutFlagName = "default-processing-timeout" // default timeout for relay processing
@@ -211,6 +228,7 @@ type ConsumerCmdFlags struct {
 	ResponseCompression               string        // "gzip" (default), "brotli", or "off" — controls client-facing response compression
 	ShutdownGracePeriod               time.Duration // graceful shutdown deadline; passed to chain listeners and upstream cleanup
 	ReadYourWritesWindow              time.Duration // how long a write's sender and hash stay pinned to the upstream that accepted it; 0 = off
+	RefusalEpisodeQuietWindow         time.Duration // how long a provider goes without refusing the router before its refusal episode can end; 0 or less = the 10m default
 }
 
 // default rolling logs behavior (if enabled) will store 3 files each 100MB for up to 1 day every time.

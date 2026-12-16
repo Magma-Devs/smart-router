@@ -19,6 +19,7 @@ package rpcclient
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -64,6 +65,17 @@ func (e wsHandshakeError) Unwrap() error {
 		return &common.RateLimitedError{RetryAfter: e.retryAfter}
 	}
 	return e.err
+}
+
+// HandshakeStatusCode is the HTTP status a WebSocket server refused the upgrade with, when err is
+// that refusal (a refused handshake that came with a response). The refusal path reads a 401, 402
+// or 403 there as the node refusing the router (MAG-6269).
+func HandshakeStatusCode(err error) (int, bool) {
+	var handshake wsHandshakeError
+	if errors.As(err, &handshake) && handshake.statusCode != 0 {
+		return handshake.statusCode, true
+	}
+	return 0, false
 }
 
 // DialWebsocketWithDialer creates a new RPC client that communicates with a JSON-RPC server
