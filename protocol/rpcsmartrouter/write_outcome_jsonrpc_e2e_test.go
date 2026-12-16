@@ -1,6 +1,7 @@
 package rpcsmartrouter
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -465,6 +466,31 @@ func TestJSONRPCWrite_TxHashByChainFormula(t *testing.T) {
 				read := startFailedReplyRouter(t, iface,
 					answeringUpstream(t, 503, "down", "text/plain"), answeringUpstream(t, 503, "down", "text/plain"))()
 				requireUnknownWrite(t, read, `77`, base58Encode(signature))
+			})
+		}
+	})
+	t.Run("solana: the longest transaction in base58 names its first signature, a longer text none", func(t *testing.T) {
+		signature := bytes.Repeat([]byte{0xab}, solanaSignatureSize)
+		// One signature, then a message the router does not read, to Solana's largest transaction in
+		// base58, 1232 bytes; then the same with 400 bytes more, longer than base58MaxTextLength.
+		longest := append(append([]byte{1}, signature...), bytes.Repeat([]byte{0xff}, 1232-1-solanaSignatureSize)...)
+		longer := append(bytes.Clone(longest), bytes.Repeat([]byte{0xff}, 400)...)
+		require.LessOrEqual(t, len(base58Encode(longest)), base58MaxTextLength, "the case under test")
+		require.Greater(t, len(base58Encode(longer)), base58MaxTextLength, "the case under test")
+		for _, c := range []struct {
+			name   string
+			raw    []byte
+			txHash string
+		}{
+			{"1232 bytes", longest, base58Encode(signature)},
+			{"longer than base58MaxTextLength", longer, ""},
+		} {
+			t.Run(c.name, func(t *testing.T) {
+				iface := writeIface("solana", "SOLANA", spectypes.APIInterfaceJsonRPC, http.MethodPost, "/",
+					`{"jsonrpc":"2.0","id":77,"method":"sendTransaction","params":["`+base58Encode(c.raw)+`"]}`)
+				read := startFailedReplyRouter(t, iface,
+					answeringUpstream(t, 503, "down", "text/plain"), answeringUpstream(t, 503, "down", "text/plain"))()
+				requireUnknownWrite(t, read, `77`, c.txHash)
 			})
 		}
 	})
