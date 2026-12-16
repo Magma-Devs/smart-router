@@ -192,7 +192,9 @@ func startOnClock(t *testing.T, sender RelaySenderInf, policy RelayPolicyInf, ga
 		sender, newRetryTestProtocolMessage(t, nil, nil), nil, false,
 		StateMachineConfig{MaxRetries: 10, SendRelayAttempts: 3}, policy, nil, false)
 	require.NoError(t, err)
-	sm.(*UnifiedRelayStateMachine).now = clock.now
+	machine, ok := sm.(*UnifiedRelayStateMachine)
+	require.True(t, ok)
+	machine.now = clock.now
 	checker := blockingChecker{summary: ResultsSummary{NodeErrors: 4}, results: make(chan struct{}, 1)}
 	sm.SetResultsChecker(checker)
 	tasks, err := sm.GetRelayTaskChannel()
