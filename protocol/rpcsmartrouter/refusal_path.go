@@ -20,6 +20,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chaintracker"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/endpointstate"
+	"github.com/magma-Devs/smart-router/protocol/holdoff"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	"github.com/magma-Devs/smart-router/utils"
@@ -39,7 +40,9 @@ import (
 //     A url not tracked by design has no polls to bring it back, and is never probed.
 //   - Probe refused: the url leaves rotation (EndpointDisableAccessRefused) and the episode
 //     escalates (state="escalated", the critical alert). Probe answered: the url stays. Anything
-//     else: no change; the next client refusal, or a refused poll, sends the next probe.
+//     else: no change. The next probe a client's request or a subscription sends waits for the
+//     url's probe backoff (30 s, doubling to 30 min, for the episode); a refused poll, the probe's
+//     own read refused, sends one at once.
 //   - The way back is the fault ejection's: healthy polls, then the probation a probe re-enable
 //     starts (Endpoint.RecordProbeVerdict). A refusal on an url already out sends no probe and
 //     changes nothing on it.
@@ -71,6 +74,15 @@ const (
 	refusalSourcePoll         = "poll"
 	refusalSourceProbe        = "probe"
 	refusalSourceSubscription = "subscription"
+)
+
+// The probe backoff (rulebook Part I R-I, "probe it on the probe backoff"): after a probe of a url,
+// the next one a client's request or a subscription sends waits refusalProbeBackoffFirst, then
+// twice the last wait, up to refusalProbeBackoffMax. It ends with the episode. These are the
+// rulebook's probe backoff as the router keeps it elsewhere: 30 s, doubling to 30 min.
+const (
+	refusalProbeBackoffFirst = holdoff.InitialHoldoff
+	refusalProbeBackoffMax   = holdoff.MaxHoldoff
 )
 
 // refusalEpisodeQuietWindow is --refusal-episode-quiet-window: how long a provider has to go
@@ -145,6 +157,10 @@ type refusedURL struct {
 	// removedByCheck says a later check refused the url for another reason: R-I's "removed by a
 	// check".
 	removedByCheck bool
+	// probeAfter is when a client's or a subscription's refusal may next probe the url, and
+	// probeBackoff the wait the last probe set (backOffLocked).
+	probeAfter   time.Time
+	probeBackoff time.Duration
 }
 
 // refusalPath is one listener's refusal path: its chain and interface, its providers' episodes and
@@ -272,6 +288,13 @@ func (rp *refusalPath) observe(r refusal) {
 		// (expire).
 		return
 	}
+	if (r.source == refusalSourceClient || r.source == refusalSourceSubscription) && rp.now().Before(held.probeAfter) {
+		// On the probe backoff (rulebook Part I R-I): a url that was probed is probed again no
+		// sooner than its backoff allows, however many requests it refuses meanwhile. A refused
+		// poll is the probe's own read refused, and the checks run on their own schedule: they
+		// probe at once.
+		return
+	}
 	if _, inFlight := rp.probing[r.endpoint]; inFlight {
 		return
 	}
@@ -300,6 +323,7 @@ func (rp *refusalPath) runProbe(provider string, endpoint *routersession.Endpoin
 	defer func() {
 		rp.mu.Lock()
 		delete(rp.probing, endpoint)
+		rp.backOffLocked(provider, endpoint.NetworkAddress)
 		rp.mu.Unlock()
 	}()
 	base := rp.listenerCtx
@@ -317,8 +341,8 @@ func (rp *refusalPath) runProbe(provider string, endpoint *routersession.Endpoin
 	}
 	statusCode, body, refused := refusalInError(err)
 	if !refused {
-		// A timeout, a 5xx, a 429, a bare 4xx: no change (rulebook Part I R-I). The next client
-		// refusal, or a refused poll, sends the next probe.
+		// A timeout, a 5xx, a 429, a bare 4xx: no change (rulebook Part I R-I). The next probe
+		// waits for the url's probe backoff, unless a poll is refused.
 		return
 	}
 	rp.mu.Lock()
@@ -335,6 +359,22 @@ func (rp *refusalPath) runProbe(provider string, endpoint *routersession.Endpoin
 		episode.escalated = true
 		rp.publishEpisode(provider, episode)
 	}
+}
+
+// backOffLocked starts the probe backoff of provider's url after a probe of it, or doubles it, up to
+// refusalProbeBackoffMax. The backoff lives with the url in the episode, so it ends with it. Caller
+// holds mu.
+func (rp *refusalPath) backOffLocked(provider, url string) {
+	episode := rp.episodes[provider]
+	if episode == nil {
+		return
+	}
+	held := episode.urls[url]
+	if held == nil {
+		return
+	}
+	held.probeBackoff = min(max(2*held.probeBackoff, refusalProbeBackoffFirst), refusalProbeBackoffMax)
+	held.probeAfter = rp.now().Add(held.probeBackoff)
 }
 
 // observePoll reads one tracker poll of url: a refusal is handled for every provider that lists the

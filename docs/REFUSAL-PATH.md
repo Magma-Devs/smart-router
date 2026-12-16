@@ -17,10 +17,14 @@ refusing, so it does not keep taking a first pick that always costs the request 
   read for its interface and internal path, never the refused request. One probe is in flight per
   url at a time, whatever the number of refusals. A url the router does not track by design is
   never probed (below).
-  - **Answered:** the url stays in rotation. The next client refusal sends the next probe.
+  - **Answered:** the url stays in rotation.
   - **Refused:** the url leaves rotation, `rpc_endpoint_url_out_of_rotation{reason="access-refused"}`,
     and the provider's episode escalates. The provider's other urls stay unless they refuse too.
   - **Anything else** (a timeout, a 5xx, a 429, a bare 4xx): nothing changes.
+- **The probe backoff.** After a probe of a url, the next one a client's request or a subscription
+  sends waits 30 s, then twice the last wait, up to 30 min, however many requests the url refuses
+  meanwhile. A refused poll is the probe's own read refused and sends one at once, and a check's
+  refusal (below) is probed at once too. The backoff ends with the episode.
 - **The way back** is the fault ejection's: healthy polls after the ejection (3, then 6, then 12
   after each new ejection), then the probation every probe re-enable starts (3 failures put the url
   out again). A refused poll earns nothing, so the url stays out for as long as the key, plan or
@@ -68,15 +72,15 @@ refusal under `source` `boot` or `reverify`. The url it was asked on:
   by its endpoint again once the pairing has it. A pass that refuses it for another reason (a wrong
   chain, a 5xx) removed it by a check. A pass that met only rate limits on it changes nothing.
 - **Kept by the pass** (the check that was refused costs an add-on, or is a Warning): it is a url in
-  rotation refusing the router, probed at once as on any other path.
+  rotation refusing the router, and it is probed at once.
 
 The boot checks run before the listener, and so its refusal path, exists: what they meet is held
 and handed to the path, in order, when the listener starts.
 
 **Subscriptions.** A WebSocket upgrade the node answers 401, 402 or 403, or a gRPC stream it answers
 7 or 16, is a refusal under `source` `subscription`. The url, when the listener's pairing has it,
-is probed at once over its relay connection. Like any refusal, it is not scored: a refused upgrade
-books no optimizer failure and no hold-off on the url.
+is probed over its relay connection, on the probe backoff as for a client's refusal. Like any
+refusal, it is not scored: a refused upgrade books no optimizer failure and no hold-off on the url.
 
 ## The alert rules
 

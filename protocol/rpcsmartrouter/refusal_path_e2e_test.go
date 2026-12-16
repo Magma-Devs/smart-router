@@ -206,7 +206,7 @@ func TestRefusalPath_RESTT6_MAG6269(t *testing.T) {
 		server.refusals.probes.Wait()
 	}
 	require.Equal(t, int32(3), reads.Load(), "each read was asked of S1 first")
-	require.Equal(t, int32(3), probes.Load(), "each refusal sent one probe, none in flight at the next")
+	require.Equal(t, int32(1), probes.Load(), "the first refusal sent one probe; the next two came inside its probe backoff")
 	require.True(t, endpoints[0].IsEnabled(), "the answered probe keeps S1 in rotation")
 	require.Equal(t, []string{"upstream-1/unknown/open"}, m.series(), "one refusal episode, for S1 alone, open and not escalated")
 	require.Zero(t, m.escalations, "never escalated")

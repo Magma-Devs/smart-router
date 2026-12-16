@@ -162,11 +162,12 @@ var refused403 = func() error {
 }
 
 // "Given 100 client requests hit A's 401 within one second, Then at most one probe is in flight at a
-// time." And once it is answered, the next client refusal sends the next probe.
+// time." And once it is answered, the next client refusal after the probe backoff sends the next
+// probe.
 func TestRefusalPath_OneProbeInFlightPerURL_MAG6269(t *testing.T) {
 	m := newFakeRefusalMetrics()
 	p := &fakeProber{release: make(chan struct{}), answer: func() error { return nil }}
-	rp, _ := newTestRefusalPath(m, p, nil)
+	rp, clock := newTestRefusalPath(m, p, nil)
 	endpoint, conn := refusalTestEndpoint(t, "https://node-a.example/v1/secret-key")
 
 	var wg sync.WaitGroup
@@ -188,7 +189,64 @@ func TestRefusalPath_OneProbeInFlightPerURL_MAG6269(t *testing.T) {
 
 	rp.observe(clientRefusal("A", endpoint, conn, http.StatusUnauthorized))
 	rp.probes.Wait()
-	require.Equal(t, int32(2), p.calls.Load(), "while in rotation the next probe follows the next client refusal")
+	require.Equal(t, int32(1), p.calls.Load(), "inside the probe backoff a client refusal sends no probe")
+	clock.Advance(refusalProbeBackoffFirst)
+	rp.observe(clientRefusal("A", endpoint, conn, http.StatusUnauthorized))
+	rp.probes.Wait()
+	require.Equal(t, int32(2), p.calls.Load(), "while in rotation the next probe follows the next client refusal after the backoff")
+}
+
+// "Probe it on the probe backoff" (rulebook Part I R-I): after a probe of a url, the next one a
+// client's or a subscription's refusal sends waits 30 s, then twice the last wait, up to 30 min,
+// however many refusals arrive meanwhile. A refused poll is the probe's own read refused, and probes
+// at once. The backoff ends with the episode.
+func TestRefusalPath_ProbesOnTheBackoff_MAG6269(t *testing.T) {
+	m := newFakeRefusalMetrics()
+	p := &fakeProber{answer: func() error { return nil }}
+	endpoint, conn := refusalTestEndpoint(t, "https://node-a.example")
+	listed := []*routersession.EndpointWithDirectConnection{{Endpoint: endpoint, DirectConnection: conn, ProviderAddress: "A", KeyOwner: routersession.KeyOwnerMagma}}
+	rp, clock := newTestRefusalPath(m, p, func() []*routersession.EndpointWithDirectConnection { return listed })
+	refuse := func(source string) {
+		r := clientRefusal("A", endpoint, conn, http.StatusForbidden)
+		r.source = source
+		rp.observe(r)
+		rp.probes.Wait()
+	}
+
+	refuse(refusalSourceClient)
+	require.Equal(t, int32(1), p.calls.Load(), "the first refusal probes at once")
+	clock.Advance(refusalProbeBackoffFirst - time.Second)
+	refuse(refusalSourceClient)
+	refuse(refusalSourceSubscription)
+	require.Equal(t, int32(1), p.calls.Load(), "inside the first 30 s neither a client's nor a subscription's refusal probes")
+	clock.Advance(time.Second)
+	refuse(refusalSourceClient)
+	require.Equal(t, int32(2), p.calls.Load(), "after 30 s the next refusal probes")
+	clock.Advance(2*refusalProbeBackoffFirst - time.Second)
+	refuse(refusalSourceClient)
+	require.Equal(t, int32(2), p.calls.Load(), "the next wait is twice the last")
+	clock.Advance(time.Second)
+	refuse(refusalSourceClient)
+	require.Equal(t, int32(3), p.calls.Load())
+
+	refuse(refusalSourcePoll)
+	require.Equal(t, int32(4), p.calls.Load(), "a refused poll probes at once, backoff or not")
+
+	for range 10 {
+		clock.Advance(refusalProbeBackoffMax)
+		refuse(refusalSourceClient)
+	}
+	require.Equal(t, int32(14), p.calls.Load(), "no wait is longer than 30 min")
+	clock.Advance(refusalProbeBackoffMax - time.Second)
+	refuse(refusalSourceClient)
+	require.Equal(t, int32(14), p.calls.Load(), "and the wait stays at 30 min")
+
+	rp.observePoll(endpoint.NetworkAddress, nil)
+	clock.Advance(common.DefaultRefusalEpisodeQuietWindow)
+	rp.expire()
+	require.Empty(t, m.series(), "the episode ends")
+	refuse(refusalSourceClient)
+	require.Equal(t, int32(15), p.calls.Load(), "a new episode's first refusal probes at once: the backoff ended with the old one")
 }
 
 // "Given A answers 403 ... on a client request, Then ... A is probed at once; when the probe gets
