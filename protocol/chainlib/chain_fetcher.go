@@ -918,6 +918,10 @@ type URLRouterRefusal struct {
 	// Throttled says the pass met only rate limits on the url: it could not tell whether the url
 	// serves (URLThrottled).
 	Throttled bool
+	// Undecided says the pass holds the url only for checks that decided nothing about its node (a
+	// 5xx, a timeout; URLHeldUndecided): it could not tell either, so the url keeps the state it had
+	// (Q156, MAG-6424). A refusal of the router is never one (decidedNothing).
+	Undecided bool
 	Refusal   *NodeRefusal
 }
 
@@ -932,7 +936,10 @@ func (a ProviderAdmission) RouterRefusals() []URLRouterRefusal {
 		if !a.URLAsked(index) {
 			continue
 		}
-		entry := URLRouterRefusal{URL: outcome.url, Refused: a.URLRefused(index), Throttled: a.URLThrottled(index), Refusal: RefusalOf(outcome.err)}
+		entry := URLRouterRefusal{
+			URL: outcome.url, Refused: a.URLRefused(index), Throttled: a.URLThrottled(index), Undecided: a.URLHeldUndecided(index),
+			Refusal: RefusalOf(outcome.err),
+		}
 		if entry.Refusal == nil {
 			entry.Refusal = RefusalOf(outcome.headErr)
 		}

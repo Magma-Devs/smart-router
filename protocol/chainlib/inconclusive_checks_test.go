@@ -4,12 +4,22 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/reflection"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/dynamicpb"
+
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest/fixture"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
-	"github.com/stretchr/testify/require"
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	specutils "github.com/magma-Devs/smart-router/utils/keeper"
 )
 
 // A check passes on the node's answer with the spec's value, and fails on another value or on the
@@ -169,4 +179,128 @@ func TestProviderAdmission_WithUndecidedServicesOf(t *testing.T) {
 
 	decided := pass(checkOutcome{verification: archiveOnBaseCollection(), err: gatewayDown}, checkOutcome{verification: second, err: pruned})
 	require.False(t, servesArchive(decided.WithUndecidedServicesOf(admitted)), "a check of the service that failed decides")
+}
+
+// A refusal of the router is never a check that decided nothing (MAG-6424). Whatever the refusal path
+// reads as one (NodeRefusal: HTTP 401, 402 or 403, gRPC 7 or 16, a gateway's 401, 402 or 403 inside a
+// gRPC status), met by the check or by the head read the check needed, decides the check: the url is
+// refused, as the path expects of a check's refusal (ticket 6269), and never held. Each error is
+// marked as verifyVia and the head read mark it. A 402 and a gRPC refusal carry no reason of their
+// own that says so: read by its reason alone, each would decide nothing.
+func TestDecidedNothing_ARefusalOfTheRouterDecides(t *testing.T) {
+	gateway := func(statusCode int) error {
+		return status.Error(codes.Unavailable, fmt.Sprintf("unexpected HTTP status code received from server: %d (%s); transport: received unexpected content-type \"text/html\"", statusCode, http.StatusText(statusCode)))
+	}
+	for _, tc := range []struct {
+		name   string
+		raw    error
+		reason string
+	}{
+		{"an HTTP 401", &routersession.HTTPStatusError{StatusCode: http.StatusUnauthorized}, ReasonUnauthorized},
+		{"an HTTP 402", &routersession.HTTPStatusError{StatusCode: http.StatusPaymentRequired, Body: []byte(`{"message":"plan expired"}`)}, ReasonRequestFailed},
+		{"an HTTP 403", &routersession.HTTPStatusError{StatusCode: http.StatusForbidden}, ReasonUnauthorized},
+		{"a gRPC PERMISSION_DENIED", status.Error(codes.PermissionDenied, "plan does not include this method"), ReasonNodeError},
+		{"a gRPC UNAUTHENTICATED", status.Error(codes.Unauthenticated, "invalid api key"), ReasonNodeError},
+		{"a gateway's 402 inside a gRPC status", gateway(http.StatusPaymentRequired), ReasonRequestFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			refusal := sendRefusal(tc.raw)
+			require.NotNil(t, refusal, "the refusal path reads it as a refusal of the router")
+			check := failedFor(tc.reason, refusedBy(refusal, tc.raw))
+			require.False(t, decidedNothing(check), "the check's refusal decides it")
+			head := &VerificationFailure{Check: CheckLatestBlock, Err: fmt.Errorf("latest block unavailable: %w", refusedBy(refusal, tc.raw))}
+			require.False(t, decidedNothing(head), "so does the refusal of the head read the check needed")
+		})
+	}
+}
+
+// A boot check or a re-verification whose request the node refused (401, 402 or 403) still refuses
+// the url, never holds it, and the pass lists the url for the refusal path as one the check left out
+// for the refusal itself (RouterRefusals: Refused, not Undecided), the reading under which the path
+// keeps the provider's episode open (ticket 6269). A 402 is no reason of the check's own.
+func TestValidate_ARefusalOfTheRouterStillRefusesTheURL(t *testing.T) {
+	url := common.NodeUrl{Url: "http://127.0.0.1:1"}
+	for _, statusCode := range []int{http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden} {
+		t.Run(http.StatusText(statusCode), func(t *testing.T) {
+			cf := newEthChainFetcherWithRouterErr(t, &routersession.HTTPStatusError{StatusCode: statusCode})
+			cf.endpoint.NodeUrls = []common.NodeUrl{url}
+			admission, err := cf.ValidateCollections(context.Background())
+			require.Error(t, err, "the provider's only url is refused")
+			if failed, ok := FailedPass(err); ok {
+				admission = failed
+			}
+			require.True(t, admission.URLRefused(0))
+			require.False(t, admission.URLHeld(0), "never held as a check that decided nothing")
+			require.False(t, admission.DecidedNothing())
+			asked := admission.RouterRefusals()
+			require.Len(t, asked, 1)
+			require.True(t, asked[0].Refused, "left out by the check for the refusal itself")
+			require.False(t, asked[0].Undecided)
+			require.NotNil(t, asked[0].Refusal)
+			require.Equal(t, statusCode, asked[0].Refusal.Status)
+		})
+	}
+}
+
+// permissionDeniedBlockService refuses every GetLatestBlock as a node whose plan leaves the method
+// out does.
+type permissionDeniedBlockService struct{}
+
+func (permissionDeniedBlockService) GetLatestBlock(context.Context, *dynamicpb.Message) (*dynamicpb.Message, error) {
+	return nil, status.Error(codes.PermissionDenied, "plan does not include this method")
+}
+
+// A gRPC node that answers a check PERMISSION_DENIED or UNAUTHENTICATED refused the router: the check
+// is decided, never read as one that decided nothing, though its reason (node_error) alone would read
+// so, and so is a check whose head read the node refused (MAG-6424, ticket 6269).
+func TestGrpcCheck_ARefusalOfTheRouterDecides(t *testing.T) {
+	fixture.UseMockLogLevel()
+	for _, tc := range []struct {
+		name    string
+		service any
+		code    codes.Code
+	}{
+		{"PERMISSION_DENIED", permissionDeniedBlockService{}, codes.PermissionDenied},
+		{"UNAUTHENTICATED", unauthenticatedBlockService{}, codes.Unauthenticated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			spec, err := specutils.GetSpecFromLocalDirs([]string{"../../testdata/specs/"}, "GRPCTEST")
+			require.NoError(t, err)
+			chainParser, err := NewChainParser(spectypes.APIInterfaceGrpc)
+			require.NoError(t, err)
+			chainParser.SetSpec(spec)
+			lis, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			srv := grpc.NewServer()
+			srv.RegisterService(&fixture.BlockServiceDesc, tc.service)
+			reflection.Register(srv)
+			go func() { _ = srv.Serve(lis) }()
+			t.Cleanup(srv.Stop)
+			endpoint := &routersession.RPCProviderEndpoint{
+				ChainID: "GRPCTEST", ApiInterface: spectypes.APIInterfaceGrpc, NodeUrls: []common.NodeUrl{{Url: lis.Addr().String()}},
+			}
+			chainRouter, err := GetChainRouter(ctx, 1, endpoint, chainParser)
+			require.NoError(t, err)
+			chainFetcher := NewChainFetcher(ctx, &ChainFetcherOptions{ChainRouter: chainRouter, ChainParser: chainParser, Endpoint: endpoint})
+			parsing, apiCollection, ok := chainParser.GetParsingByTag(spectypes.FUNCTION_TAG_GET_BLOCKNUM)
+			require.True(t, ok)
+			directive := *parsing
+			directive.FunctionTag = spectypes.FUNCTION_TAG_VERIFICATION
+			verification := VerificationContainer{ConnectionType: apiCollection.CollectionData.Type, Name: "chain-id", ParseDirective: directive, Value: "expected-chain"}
+
+			verifyErr := chainFetcher.verifyVia(ctx, chainRouter, chainParser, verification, 0)
+			require.Error(t, verifyErr)
+			require.NotNil(t, RefusalOf(verifyErr))
+			require.Equal(t, int(tc.code), RefusalOf(verifyErr).Status)
+			require.Equal(t, ReasonNodeError, FailureReason(verifyErr), "a reason that, alone, reads as undecided")
+			require.False(t, inconclusiveCheck(verification, verifyErr), "the check's refusal decides it: the url is refused, never held")
+
+			_, headErr := chainFetcher.FetchLatestBlockNum(ctx)
+			require.NotNil(t, RefusalOf(headErr))
+			needsHead := &VerificationFailure{Check: CheckLatestBlock, Err: fmt.Errorf("latest block unavailable: %w", headErr)}
+			require.False(t, inconclusiveCheck(verification, needsHead), "so does the refused head read a check needed")
+		})
+	}
 }

@@ -142,6 +142,7 @@ func TestCheckRefusals_ANewURLWithAWrongKeyAtBoot_MAG6269(t *testing.T) {
 
 // The control: a provider whose urls all serve opens no episode and writes no access_refused line,
 // and the boot check of a url that answers 503 is no refusal: it is not counted, and opens nothing.
+// The 503 decided nothing about the node, so the url is held, a route's last url (Q156, MAG-6424).
 func TestCheckRefusals_ABootCheckThatIsNotARefusal_MAG6269(t *testing.T) {
 	captured := captureLogs(t)
 	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -157,7 +158,9 @@ func TestCheckRefusals_ABootCheckThatIsNotARefusal_MAG6269(t *testing.T) {
 	}
 	rpsr, key := bootRefusalTestEndpoint(t, provider)
 	server := rpsr.rpcServers[key]
-	require.Len(t, pairedURLsOf(server, "A"), 1, "the 503 url failed its check")
+	require.Len(t, pairedURLsOf(server, "A"), 2, "the 503 url decided nothing: it is held, not refused")
+	held, found := heldEndpoint(server, down.URL)
+	require.True(t, found && held, "held out of rotation until its checks pass")
 	require.Empty(t, accessRefusedLines(t, captured))
 	open, _ := episodeOf(server.refusals, "A")
 	require.False(t, open)

@@ -63,13 +63,16 @@ func checkReason(err error) string {
 // started, a check no method definition let run. Nor is a failure that is the node's answer: a wrong
 // value, the node saying it does not know the method (a method-unknown reply, or a gRPC node's
 // reflection that does not describe it), or that it does not hold the data the check asks for (a
-// pruning check's answer), and a refusal of the router (HTTP 401, 402 or 403, C6), which the refusal
-// path reads. Nor a check the spec cannot build.
+// pruning check's answer). Nor a check the spec cannot build. Nor a refusal of the router (C6): any
+// failure that carries the refusal path's own reading of one (NodeRefusal: HTTP 401, 402 or 403,
+// gRPC 7 or 16, a gateway's 401, 402 or 403 in a gRPC status), the check's or the head read it
+// needed, so the two readings cannot drift; the path counts it, and the check leaves the url out as
+// the path expects (ticket 6269). A refusal the registry reads in a reply's body is one too.
 func decidedNothing(err error) bool {
 	var undescribed *undescribedMethod
 	switch {
 	case err == nil, IsRateLimitFailure(err), FailedCheck(err) == CheckNotRun, noMethodDefinition(err),
-		nodeSaysMethodUnknown(err), errors.As(err, &undescribed):
+		nodeSaysMethodUnknown(err), errors.As(err, &undescribed), RefusalOf(err) != nil:
 		return false
 	}
 	if verdict := answerVerdict(err); verdict != nil && (verdict.SubCategory.IsDataScope() || refusesRouter(verdict)) {

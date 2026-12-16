@@ -199,3 +199,78 @@ func TestReverify_AnAddonCheckThatDecidedNothingKeepsTheAddon(t *testing.T) {
 	require.Contains(t, collectNames(active), provider.Name, "and keeps serving without debug")
 	require.Equal(t, []string{"enabled"}, counted, "a failed run")
 }
+
+// A check the node refuses (a 401, or a 402, which carries no check reason of its own) is never a
+// check that decided nothing (MAG-6424). At boot the url is refused, not held, and the refusal path
+// opens the provider's episode; at re-verification the url is refused too, and the path counts the
+// refusal and keeps the episode open: the url is left out for the refusal itself, as the path
+// expects of a check's refusal (ticket 6269).
+func TestCheckRefusals_ACheckTheNodeRefusesIsNeverHeld_MAG6424(t *testing.T) {
+	for _, statusCode := range []int{http.StatusUnauthorized, http.StatusPaymentRequired} {
+		t.Run(http.StatusText(statusCode), func(t *testing.T) {
+			t.Run("at boot", func(t *testing.T) {
+				good, refusing := newListedNode(t, upArchive), newListedNode(t, upArchive)
+				refusing.failWith("eth_chainId", statusCode)
+				rpsr, key := bootRefusalTestEndpoint(t, &routersession.RPCStaticProviderEndpoint{
+					Name: "A", ChainID: "ETH1", ApiInterface: "jsonrpc", NodeUrls: []common.NodeUrl{{Url: good.url}, {Url: refusing.url}},
+				})
+				server := rpsr.rpcServers[key]
+				require.NotNil(t, server)
+				require.NotZero(t, refusing.counts()["eth_chainId"])
+				require.Equal(t, []string{good.url}, pairedURLsOf(server, "A"), "the refusing url is refused, not held")
+				_, found := heldEndpoint(server, refusing.url)
+				require.False(t, found)
+				open, _ := episodeOf(server.refusals, "A")
+				require.True(t, open, "the refusal path saw the boot check's refusal")
+			})
+			t.Run("at re-verification", func(t *testing.T) {
+				good, refusing := newListedNode(t, upArchive), newListedNode(t, upArchive)
+				provider := staticProvider("ETH1", common.NodeUrl{Url: good.url}, common.NodeUrl{Url: refusing.url})
+				provider.Name = "A"
+				admissions := newAdmissionRegistry()
+				bootAdmitted(t, admissions, provider)
+				inputs := reverifyInputsFor(t, admissions, provider)
+				m := newFakeRefusalMetrics()
+				rp, clock := newTestRefusalPath(m, nil, nil)
+				sink := newCheckRefusalSink()
+				sink.attach(rp)
+
+				refusing.failWith("eth_chainId", statusCode)
+				ctx := withCheckRefusalSink(common.WithErrorSource(t.Context(), common.ErrorSourceReverify), sink)
+				active := map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeSession(provider.Name)}
+				// A url that newly fails keeps its place for a grace of passes (MAG-2445), refused once
+				// the grace runs out; it is held at none of them.
+				for pass := 1; pass <= reverifyDemoteThreshold; pass++ {
+					active, _, _ = probeAndApplyReverification(ctx, inputs, active, reverifyTierStatic, uint64(100+pass))
+					require.False(t, admissions.admissionFor(provider).URLHeld(1), "pass %d: never held", pass)
+				}
+				require.Contains(t, collectNames(active), provider.Name, "its other url serves")
+				require.True(t, admissions.admissionFor(provider).URLRefused(1), "the refusing url is refused")
+				require.Equal(t, reverifyDemoteThreshold, m.counted(refusalSourceReverify), "the refusal path counted each pass's refusal")
+				clock.Advance(time.Hour)
+				rp.expire()
+				require.Contains(t, m.series(), "A/unknown/open", "left out for the refusal itself: the episode stays open")
+			})
+		})
+	}
+}
+
+// A pass whose checks on a url decided nothing (a 5xx, a timeout: the check holds the url, which keeps
+// the state it had, Q156) is no answer to the url's refusal, as a rate-limited pass is not: the episode
+// stays open, even with the url in the pairing. Read as a pass that admitted the url, it would answer
+// the refusal and end the episode after the quiet window (MAG-6424, ticket 6269).
+func TestCheckRefusals_APassThatDecidedNothingAnswersNothing_MAG6424(t *testing.T) {
+	m := newFakeRefusalMetrics()
+	endpoint, conn := refusalTestEndpoint(t, "https://a.example/key")
+	var paired []*routersession.EndpointWithDirectConnection
+	rp, clock := newTestRefusalPath(m, &fakeProber{answer: func() error { return nil }}, func() []*routersession.EndpointWithDirectConnection { return paired })
+	rp.observeChecks(bootPassOf(checkRefusalOf(endpoint.NetworkAddress, true, http.StatusUnauthorized)))
+
+	undecided := checkRefusalOf(endpoint.NetworkAddress, false, 0)
+	undecided.Undecided = true
+	rp.observeChecks(checkPass{source: refusalSourceReverify, provider: "A", keyOwner: routersession.KeyOwnerCustomer, urls: []chainlib.URLRouterRefusal{undecided}})
+	paired = []*routersession.EndpointWithDirectConnection{{Endpoint: endpoint, DirectConnection: conn, ProviderAddress: "A", KeyOwner: routersession.KeyOwnerCustomer}}
+	clock.Advance(time.Hour)
+	rp.expire()
+	require.Equal(t, []string{"A/customer/open"}, m.series(), "a pass that decided nothing answers nothing: the episode stays open")
+}

@@ -235,10 +235,12 @@ const (
 )
 
 // readUnlisted reads a verdict of a check asked although the url's methods list leaves out the
-// method it needs, as the rulebook reads a boot check (Q156).
+// method it needs, as the rulebook reads a boot check (Q156). A refusal of the router (NodeRefusal:
+// HTTP 401, 402 or 403, gRPC 7 or 16) is read as is, as the refusal path reads it (ticket 6269), as
+// decidedNothing does for any other check (MAG-6424).
 func readUnlisted(err error) unlistedReading {
 	switch {
-	case err == nil, IsRateLimitFailure(err), FailedCheck(err) == CheckNotRun, noMethodDefinition(err):
+	case err == nil, IsRateLimitFailure(err), FailedCheck(err) == CheckNotRun, noMethodDefinition(err), RefusalOf(err) != nil:
 		return unlistedAsIs
 	case nodeSaysMethodUnknown(err):
 		return unlistedMethodUnknown

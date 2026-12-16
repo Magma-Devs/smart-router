@@ -70,7 +70,9 @@ refusal under `source` `boot` or `reverify`. The url it was asked on:
   key, answers its boot check 401 and its probe is refused, Then only that URL is ejected ... and the
   refusal alert fires once"). A pass that admits the url answers its refusal, and the url is held
   by its endpoint again once the pairing has it. A pass that refuses it for another reason (a wrong
-  chain, a 5xx) removed it by a check. A pass that met only rate limits on it changes nothing.
+  chain, a method the node says it does not know) removed it by a check. A pass that met only rate
+  limits on it changes nothing, and nor does one whose checks on it decided nothing (a 5xx, a
+  timeout): such a check holds the url and leaves it as it was (rulebook Q156, MAG-6424).
 - **Kept by the pass** (the check that was refused costs an add-on, or is a Warning): it is a url in
   rotation refusing the router, and it is probed at once.
 
