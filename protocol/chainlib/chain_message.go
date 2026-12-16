@@ -113,18 +113,22 @@ func (pm *baseChainMessageContainer) GetRawRequestHash() ([]byte, error) {
 // CheckResponseError says (hasError, errorMessage), and whether the reply holds an element its chain's
 // rule reads as failed, beside a success or not (hasFailedElement). isBatch is false, and nothing is
 // read, when msg is not a batch (a ProtocolMessage around one is unwrapped): the caller then asks
-// CheckResponseError itself. One walk serves both, so a batch reply is never read twice (MAG-5810).
+// CheckResponseError itself. One walk serves both, so this check reads a batch reply once (MAG-5810);
+// the sender reads the elements of a batch with a failed element once more, each by its own verdict.
 //
 // Whether a batch with a failed element beside an answer is a node error is
-// --batch-node-error-on-any's call (rpcInterfaceMessages.BatchNodeErrorOnAny): with it off, main's
-// default until ticket 5248 makes it on, the answer masks the failed element and it is not; with it
-// on, it is. Either way the batch is not a clean answer, so it carries the node-error header and is
-// never cached (MAG-5061 item 3; Part I R-O and the header's row: "on a composite, when any element is
-// not C1"; "cached only if every element is a non-null C1"), and a JSON-RPC batch is not sent again
-// (Part I R-O). What a failed element does to its provider is not decided here:
-// R-0.3 keeps a C2 element from ever counting against it, and R-O's side effects of the other
-// classes, once per class per reply (a C4 element pauses the provider, C5 elements count toward N, a
-// C6 element triggers a probe), are ticket 5248's (Part IV Appendix C row 29).
+// --batch-node-error-on-any's call (rpcInterfaceMessages.BatchNodeErrorOnAny): with it on, the
+// default since ticket 5248, it is; with it off, the answer masks the failed element and it is not.
+// Either way the batch is never cached (MAG-5061 item 3; Part I R-O: "cached only if every element
+// is a non-null C1"), and a JSON-RPC batch is not sent again unless every element is a rate limit
+// (Part I R-O). Whether it carries the node-error header is the sender's reading of each element
+// (Part I's header row: "on a composite, when any element is not C1"): a Tendermint abci_query's
+// application error, which this rule reads as failed, is the application's answer there, as one
+// abci_query is. What a failed element does to its provider is not decided here: R-0.3 keeps a C2
+// element from ever counting against it, and R-O's side effects of the other classes, once per
+// class per reply (a C4 element pauses the provider, C5 elements count toward N, a C6 element
+// triggers a probe), are the sender's batch reading (common.BatchReading, ticket 5248; Part IV
+// Appendix C row 29).
 func CheckBatchResponse(msg ChainMessage, data []byte, httpStatusCode int) (hasError bool, errorMessage string, hasFailedElement bool, isBatch bool) {
 	for {
 		switch m := msg.(type) {

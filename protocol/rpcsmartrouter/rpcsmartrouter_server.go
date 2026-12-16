@@ -3444,7 +3444,7 @@ type cachedEntryRead struct {
 // writer, and serving it would replay what the rule keeps out of the cache:
 //   - a JSON-RPC or Tendermint RPC result of null or [] (uncachedReplyReason, MAG-5249);
 //   - a batch reply whose element count differs from the request's (uncachedReplyReason, MAG-5061;
-//     Part I R-O). Which element answers which request, the ids, is ticket 5279's (#957);
+//     Part I R-O). Its ids are the sender's to read (common.JSONRPCBatchReplyMismatch, ticket 5248);
 //   - a batch with an element its chain's rule reads as failed, which the router never caches
 //     (MAG-5061 item 3; Part I R-O, "cached only if every element is a non-null C1"). That holds
 //     whatever --batch-node-error-on-any says: the flag decides whether such a batch is a node error,

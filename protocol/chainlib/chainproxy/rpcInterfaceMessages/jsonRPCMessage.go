@@ -432,12 +432,13 @@ func checkResponseErrorForBatch(data []byte, elementCheck batchElementCheck) (ha
 // batch's node-error verdict (checkResponseErrorForBatch) and whether it holds at least one element
 // elementCheck reads as failed, a success beside it or not, or is not a batch array at all.
 //
-// The verdict lets a success mask its siblings unless BatchNodeErrorOnAny, as on main. The
-// failed-element answer is the other half of the rule (MAG-5061 item 3, Part I R-O): such a batch is
-// still not a clean answer, so it carries the node-error header and is never cached. Neither answer
-// applies a failed element's per-class side effect to its provider (Part I R-O), which is ticket
-// 5248's. Both come from
-// the one walk, so a batch reply is read once however large it is (MAG-5810).
+// The verdict lets a success mask its siblings only with BatchNodeErrorOnAny off. The failed-element
+// answer is the other half of the rule (MAG-5061 item 3, Part I R-O): such a batch is still not a
+// clean answer, so it is never cached, and it carries the node-error header unless the sender reads
+// every failed element as an answer (a Tendermint abci_query's application error). Neither answer
+// applies a failed element's per-class side effect to its provider (Part I R-O), which the sender's
+// batch reading does (ticket 5248). Both come from the one walk, so a batch reply is read once however
+// large it is (MAG-5810).
 func checkBatchResponse(data []byte, elementCheck batchElementCheck) (hasError bool, errorMessage string, hasFailedElement bool) {
 	found, walkErr := walkBatchElements(data, elementCheck)
 	if walkErr != nil {

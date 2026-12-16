@@ -13,8 +13,8 @@ import (
 // each element with the same rule as the batch check does, ignores the masking, and says whether
 // any element failed. It never changes what the batch check says.
 func TestBatchFailedElement_ReadsEachElementByTheChainsRule(t *testing.T) {
-	// wantMasked is --batch-node-error-on-any=false's verdict, main's default until ticket 5248 (#956)
-	// makes it true; TestBatchFailedElement_IndependentOfBatchNodeErrorOnAny covers both values.
+	// wantMasked is --batch-node-error-on-any=false's verdict; true is the default since ticket 5248
+	// (#956). TestBatchFailedElement_IndependentOfBatchNodeErrorOnAny covers both values.
 	saved := BatchNodeErrorOnAny
 	t.Cleanup(func() { BatchNodeErrorOnAny = saved })
 	BatchNodeErrorOnAny = false
@@ -33,7 +33,7 @@ func TestBatchFailedElement_ReadsEachElementByTheChainsRule(t *testing.T) {
 		// No element to fail, so clean here, but only as an empty request's reply: this layer reads the
 		// elements a reply holds and knows nothing of the request. Against a request with elements, []
 		// is a count mismatch (C5, Part I R-O), which the cache gate refuses (rpcsmartrouter
-		// uncachedReplyReason); which element answers which request is ticket 5279's id pairing (#957).
+		// uncachedReplyReason) and the sender files NODE_MALFORMED_REPLY (ticket 5248).
 		{"an empty batch, as an empty request's reply", common.ChainFamilyUnknown, `[]`, false, true},
 		{"every element failed", common.ChainFamilyUnknown, "[" + internalError + "]", true, false},
 		{"not a batch array", common.ChainFamilyUnknown, `[` + ok, true, false},

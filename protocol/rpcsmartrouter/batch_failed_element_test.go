@@ -112,9 +112,9 @@ func startBatchRouter(t *testing.T, ctx context.Context, chainID, apiInterface s
 	return listener.GetListeningAddress()
 }
 
-// withBatchNodeErrorOnAny sets --batch-node-error-on-any to onAny for the rest of t. False is main's
-// default; ticket 5248 (#956) makes true the default (Part I R-O, Part IV T18). Called before the
-// router starts, its restore runs after the router's own cleanup.
+// withBatchNodeErrorOnAny sets --batch-node-error-on-any to onAny for the rest of t. True is the
+// default since ticket 5248 (#956; Part I R-O, Part IV T18). Called before the router starts, its
+// restore runs after the router's own cleanup.
 func withBatchNodeErrorOnAny(t *testing.T, onAny bool) {
 	t.Helper()
 	saved := rpcInterfaceMessages.BatchNodeErrorOnAny
@@ -432,13 +432,13 @@ func (m *checkCountingProtocolMessage) CheckResponseError(data []byte, httpStatu
 }
 
 // The sender marks a batch with a failed element so the header and the cache skip hold, under either
-// value of --batch-node-error-on-any. Off (main's default): a failed element beside an answer is not
-// a node error (the answer masks it in the batch check) and HasFailedBatchElement carries it; a batch
-// where every element failed is a node error and the flag stays off, since IsNodeError already gives
-// the header and the skip. On (ticket 5248's default, #956): any failed element makes the batch a
-// node error, so IsNodeError carries both. What the failed element does to its provider is not pinned here: R-0.3
+// value of --batch-node-error-on-any. Off: a failed element beside an answer is not a node error (the
+// answer masks it in the batch check) and HasFailedBatchElement carries it; a batch where every
+// element failed is a node error and the flag stays off, since IsNodeError already gives the header
+// and the skip. On (ticket 5248's default, #956): any failed element makes a read batch a node error,
+// so IsNodeError carries both. What the failed element does to its provider is not pinned here: R-0.3
 // keeps a C2 element from ever counting against it, and R-O's per-class side effects of the others
-// (worst element first) are ticket 5248's (Part IV Appendix C row 29).
+// (worst element first) are the sender's batch reading (ticket 5248; Part IV Appendix C row 29).
 func TestDirectRPCRelaySender_ABatchWithAFailedElementIsFlagged(t *testing.T) {
 	mixed := "[" + fmt.Sprintf(answeredElement, 1, 5) + "," + internalErrorElement + "," + fmt.Sprintf(answeredElement, 3, 7) + "]"
 	allFailed := `[{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"internal error"}},` + internalErrorElement + `,{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"internal error"}}]`
@@ -543,8 +543,8 @@ func TestCacheWrite_SkipsABatchWithAFailedElement(t *testing.T) {
 
 // A batch reply whose element count differs from its request's is never written (Part I R-O: "a batch
 // reply with fewer or more elements than the request, or foreign ids, is C5"). Only the count is read:
-// which element answers which request is ticket 5279's id pairing (#957). The reply with the right
-// count is written, so the harness reaches the write.
+// the ids are the sender's to read (common.JSONRPCBatchReplyMismatch, ticket 5248). The reply with the
+// right count is written, so the harness reaches the write.
 func TestCacheWrite_SkipsABatchReplyWhoseCountDiffers(t *testing.T) {
 	elements := func(n int) string {
 		parts := make([]string, n)

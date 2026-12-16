@@ -802,13 +802,16 @@ type RelayResult struct {
 	// several providers, so there it is an answer from the start, and counts toward the quorum as
 	// any other reply does.
 	IsNotFoundAnswer bool
-	// HasFailedBatchElement — the reply is a batch with at least one element its chain's rule reads
-	// as failed, and the batch check did not make it a node error: with --batch-node-error-on-any
-	// off (main's default until ticket 5248 makes it on), a success masks its siblings. With the
-	// flag on such a batch is a node error and IsNodeError carries it instead. It is not sent again
-	// (Part I R-O), and is served as the node sent it, with the node-error header, and never cached
-	// (MAG-5061 item 3). The flag moves nothing on the provider and nothing reads it for counting:
-	// R-O's per-class side effects of a failed element are ticket 5248's, and R-0.3 keeps a C2
+	// HasFailedBatchElement — the reply is a batch with at least one element that is not an answer,
+	// each element read as the sender reads one reply forwarded alone, and the sender did not file it
+	// as a node error: with --batch-node-error-on-any off a success masks its siblings, and under
+	// either value a write batch with an accepted element is an answer. A batch the sender files as a
+	// node error carries IsNodeError instead. Either way the batch is not sent again (Part I R-O), and
+	// is served as the node sent it, with the node-error header, and never cached (MAG-5061 item 3),
+	// the same under both values of the flag. A Tendermint abci_query's application error is an
+	// answer, as one abci_query is: a batch whose failed elements are all such errors sets NeverCached
+	// instead, and carries no header. The flag moves nothing on the provider and nothing reads it for
+	// counting: R-O's per-class side effects are BatchReading's (ticket 5248), and R-0.3 keeps a C2
 	// element from ever counting against it.
 	HasFailedBatchElement bool
 	// IsNodeAtFault — positive evidence the endpoint itself is broken or unable to serve, as
