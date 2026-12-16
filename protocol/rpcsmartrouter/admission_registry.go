@@ -95,7 +95,8 @@ func logURLVerdicts(provider *routersession.RPCStaticProviderEndpoint, admission
 // recordReverified gives a url the grace a whole provider gets (MAG-2445): one that
 // fails for the first time keeps its place until it has failed
 // reverifyDemoteThreshold passes running, full passes and the retries that re-ran
-// what refuses it.
+// what refuses it. The place of a url the last admission held is out of rotation: it stays
+// held under the grace, and never enters rotation on a pass that failed it (MAG-6424).
 //
 // A url the last admission had in rotation is not held for a check that decided nothing (a 5xx,
 // a timeout, a body that is not the protocol's shape, MAG-6424; first for a check asked outside the
@@ -144,7 +145,7 @@ func (r *admissionRegistry) recordReverified(provider *routersession.RPCStaticPr
 			delete(strikes, index)
 		}
 	}
-	var inRotation, refusedBefore []int
+	var inRotation, refusedBefore, heldBefore []int
 	for _, index := range admission.HeldUndecidedURLs() {
 		switch {
 		case previous.URLRefused(index):
@@ -153,7 +154,12 @@ func (r *admissionRegistry) recordReverified(provider *routersession.RPCStaticPr
 			inRotation = append(inRotation, index)
 		}
 	}
-	return r.store(provider, admission.WithoutURLRefusals(graced).WithoutURLHolds(inRotation).WithURLRefusalsOf(previous, refusedBefore).WithUndecidedServicesOf(previous))
+	for _, index := range graced {
+		if previous.URLHeld(index) {
+			heldBefore = append(heldBefore, index)
+		}
+	}
+	return r.store(provider, admission.WithoutURLRefusals(graced).WithoutURLHolds(inRotation).WithURLRefusalsOf(previous, refusedBefore).WithURLHoldsOf(previous, heldBefore).WithUndecidedServicesOf(previous))
 }
 
 // store reports whether the admitted set moved. applyReverification rebuilds a

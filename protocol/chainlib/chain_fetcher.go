@@ -851,6 +851,21 @@ func (a ProviderAdmission) WithURLRefusalsOf(previous ProviderAdmission, indices
 	return kept
 }
 
+// WithURLHoldsOf keeps the node urls at these positions held, for the checks previous held them for,
+// and admits them again where this pass refused them: a url a re-verification refuses under the
+// grace keeps its place for its first failed pass (MAG-2445), and the place of a url previous held
+// is out of rotation (MAG-6424). Such a hold reads as one kept from an earlier pass
+// (heldUndecidedOnly).
+func (a ProviderAdmission) WithURLHoldsOf(previous ProviderAdmission, indices []int) ProviderAdmission {
+	kept := a.WithoutURLRefusals(indices)
+	for _, index := range indices {
+		if checks, held := previous.heldURLs[index]; held {
+			kept.holdURL(index, checks)
+		}
+	}
+	return kept
+}
+
 // HoldsURL is URLHeld, found by value in the list the pass verified, as RefusesURL is.
 func (a ProviderAdmission) HoldsURL(url common.NodeUrl) bool {
 	for index, verified := range a.urls {

@@ -1,6 +1,7 @@
 package rpcsmartrouter
 
 import (
+	"context"
 	"net/http"
 	"testing"
 	"time"
@@ -273,4 +274,31 @@ func TestCheckRefusals_APassThatDecidedNothingAnswersNothing_MAG6424(t *testing.
 	clock.Advance(time.Hour)
 	rp.expire()
 	require.Equal(t, []string{"A/customer/open"}, m.series(), "a pass that decided nothing answers nothing: the episode stays open")
+}
+
+// A url held at boot for a check that decided nothing, whose node then answers another chain's id at
+// re-verification, keeps its place under the url grace (MAG-2445) for its first failed pass: held,
+// out of rotation, and refused on its second. The grace keeps a serving url in rotation; it used to
+// put a held url in rotation too, for a whole pass, while its node answered another chain.
+func TestReverify_AHeldURLThatFailsItsCheckStaysHeldUnderTheGrace(t *testing.T) {
+	serving := newListedNode(t, upArchive)
+	wrong := newListedNode(t, upWrongChain)
+	wrong.failWith("eth_chainId", http.StatusServiceUnavailable)
+	rpsr, server := bootEndpointRouter(t, "ETH1", "jsonrpc", "../../specs/ethereum.json", []*routersession.RPCStaticProviderEndpoint{{
+		Name: "P", ChainID: "ETH1", ApiInterface: "jsonrpc", NodeUrls: []common.NodeUrl{{Url: serving.url}, {Url: wrong.url}},
+	}}, nil, nil)
+	held, found := heldEndpoint(server, wrong.url)
+	require.True(t, found)
+	require.True(t, held, "a 503 decided nothing: the url is held at boot")
+
+	wrong.answerAgain("eth_chainId")
+	rpsr.verifyAndUpdateEpochForTest(context.Background(), rpsr.epochTimer.GetCurrentEpoch())
+	held, found = heldEndpoint(server, wrong.url)
+	require.True(t, found, "kept under the grace for its first failed pass")
+	require.True(t, held, "kept where it was: out of rotation")
+	held, _ = heldEndpoint(server, serving.url)
+	require.False(t, held)
+
+	rpsr.verifyAndUpdateEpochForTest(context.Background(), rpsr.epochTimer.GetCurrentEpoch())
+	require.Equal(t, []string{serving.url}, pairedURLsOf(server, "P"), "refused on its second failed pass")
 }
