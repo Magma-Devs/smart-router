@@ -183,6 +183,39 @@ func TestStateMachine_EveryRetryCarriesTheRequestClock(t *testing.T) {
 	})
 }
 
+// TestStateMachine_EveryRetryCarriesWhenTheRequestBudgetEnds: a send repeated after a dispatch that
+// reached no provider, and a retry after the attempts came back without an answer, carry the
+// request's processing deadline too, as the first attempt and a hedge do. The relay path reads it to
+// send no copy once the budget has ended, and, with the attempt window's start, to read a budget cut
+// (MAG-6470). stubRelaySender's window is 1 s, so no hedge comes in between.
+func TestStateMachine_EveryRetryCarriesWhenTheRequestBudgetEnds(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sm, err := NewUnifiedRelayStateMachine(ctx, routersession.NewUsedProviders(nil),
+		&stubRelaySender{t: t}, newRetryTestProtocolMessage(t, nil, nil), nil, false,
+		StateMachineConfig{MaxRetries: 10, SendRelayAttempts: 3}, &retrySendPolicy{}, nil, false)
+	require.NoError(t, err)
+	checker := blockingChecker{summary: ResultsSummary{NodeErrors: 1}, results: make(chan struct{}, 1)}
+	sm.SetResultsChecker(checker)
+
+	tasks, err := sm.GetRelayTaskChannel()
+	require.NoError(t, err)
+	first := <-tasks
+	require.False(t, first.IsDone(), "the first attempt")
+	require.False(t, first.BudgetEnds.IsZero(), "the first attempt carries the budget's end")
+
+	sm.UpdateBatch(errors.New("no session")) // the dispatch reached no provider, and the policy sends it again
+	repeated := <-tasks
+	require.False(t, repeated.IsDone(), "the send is repeated")
+	require.Equal(t, first.BudgetEnds, repeated.BudgetEnds, "a send repeated after a failed dispatch carries the same end")
+	sm.UpdateBatch(nil) // it went out
+
+	checker.results <- struct{}{} // the attempts came back without an answer, and the policy retries
+	retry := <-tasks
+	require.False(t, retry.IsDone(), "a retry after the results")
+	require.Equal(t, first.BudgetEnds, retry.BudgetEnds, "a retry after the results carries the same end")
+}
+
 func TestBudgetSpent(t *testing.T) {
 	ends := time.Now()
 	require.False(t, BudgetSpent(time.Time{}, ends.Add(time.Hour)), "no end known: never spent")
