@@ -473,8 +473,13 @@ func (rp *refusalPath) expire() {
 			case endpoint == nil:
 			case held.byCheck:
 				// A url a check held out for its refusal is back once a pass admitted it and the
-				// pairing has it: it is held by its endpoint from then on.
-				held.endpoint, held.byCheck = endpoint, false
+				// pairing has it: it is held by its endpoint from then on. One the pairing has only
+				// held (verification-inconclusive) is not back: the url grace keeps a held url a
+				// check refused where it was, held, for its first failed pass (MAG-6424), and it is
+				// still out for its refusal.
+				if !unverifiedURL(endpoint) {
+					held.endpoint, held.byCheck = endpoint, false
+				}
 			case held.endpoint != nil && !inPairingHas(inPairing, held.endpoint):
 				// The pairing has the url under another endpoint: a re-verification rebuilt the
 				// provider in place (its admitted services changed), which gives each of its urls

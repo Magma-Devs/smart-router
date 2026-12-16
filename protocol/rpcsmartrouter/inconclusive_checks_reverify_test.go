@@ -302,3 +302,35 @@ func TestReverify_AHeldURLThatFailsItsCheckStaysHeldUnderTheGrace(t *testing.T) 
 	rpsr.verifyAndUpdateEpochForTest(context.Background(), rpsr.epochTimer.GetCurrentEpoch())
 	require.Equal(t, []string{serving.url}, pairedURLsOf(server, "P"), "refused on its second failed pass")
 }
+
+// A url held at boot whose node then refuses the router at re-verification (401) is refused by the
+// check, and the url grace keeps it held for that first failed pass. The pairing still has it, held:
+// that is no pass admitting it, so the refusal path keeps it out for its refusal and the episode
+// open. It used to read the held url as back in the pairing and end the episode at the next cycle,
+// as a url held out by a check, while the url refused; the second pass then opened it again.
+func TestReverify_AHeldURLThatRefusesTheRouterKeepsItsEpisodeOpenUnderTheGrace(t *testing.T) {
+	serving := newListedNode(t, upArchive)
+	refusing := newListedNode(t, upArchive)
+	refusing.failWith("eth_chainId", http.StatusServiceUnavailable)
+	rpsr, server := bootEndpointRouter(t, "ETH1", "jsonrpc", "../../specs/ethereum.json", []*routersession.RPCStaticProviderEndpoint{{
+		Name: "P", ChainID: "ETH1", ApiInterface: "jsonrpc", NodeUrls: []common.NodeUrl{{Url: serving.url}, {Url: refusing.url}},
+	}}, nil, nil)
+	held, _ := heldEndpoint(server, refusing.url)
+	require.True(t, held, "a 503 decided nothing: the url is held at boot")
+
+	refusing.failWith("eth_chainId", http.StatusUnauthorized)
+	rpsr.verifyAndUpdateEpochForTest(context.Background(), rpsr.epochTimer.GetCurrentEpoch())
+	held, found := heldEndpoint(server, refusing.url)
+	require.True(t, found && held, "kept held under the grace for its first failed pass")
+	server.refusals.expire()
+	open, escalated := episodeOf(server.refusals, "P")
+	require.True(t, open, "held for the grace, not admitted: still out for its refusal")
+	require.False(t, escalated)
+
+	rpsr.verifyAndUpdateEpochForTest(context.Background(), rpsr.epochTimer.GetCurrentEpoch())
+	server.refusals.expire()
+	require.Equal(t, []string{serving.url}, pairedURLsOf(server, "P"), "refused on its second failed pass")
+	open, escalated = episodeOf(server.refusals, "P")
+	require.True(t, open)
+	require.True(t, escalated, "the second refused check escalates, as a refused retry does")
+}
