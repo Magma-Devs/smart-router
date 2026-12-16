@@ -2,10 +2,15 @@ package chainlib
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -18,6 +23,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlibtest/fixture"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
+	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	specutils "github.com/magma-Devs/smart-router/utils/keeper"
 )
@@ -127,7 +133,8 @@ func TestDecidedNothing(t *testing.T) {
 		{"the node does not know the method", failedFor(ReasonNodeError, answeredWith(common.RouterErrorNodeMethodNotFound, cause)), false},
 		{"a gRPC node's reflection does not describe the method", failedFor(ReasonRequestFailed, fmt.Errorf("send: %w", &undescribedMethod{err: errMethodNotDescribed})), false},
 		{"the node does not hold the data", failedFor(ReasonNodeError, answeredWith(common.RouterErrorNodeDataNotHeld, cause)), false},
-		{"the node refuses the router", failedFor(ReasonRequestFailed, answeredWith(common.RouterErrorNodeAccessDenied, cause)), false},
+		{"the node refuses the router", refusedBy(&NodeRefusal{Status: http.StatusForbidden}, failedFor(ReasonRequestFailed, answeredWith(common.RouterErrorNodeAccessDenied, cause))), false},
+		{"an access-denied verdict with no refusal status (a REST 407)", failedFor(ReasonNodeError, answeredWith(common.RouterErrorNodeAccessDenied, cause)), true},
 		{"a 401 or 403", failedFor(ReasonUnauthorized, cause), false},
 		{"a check the spec cannot build", failedFor(ReasonSpec, cause), false},
 		{"a rate limit, read by its own rule", fmt.Errorf("verify: %w", common.StatusCodeError429), false},
@@ -338,4 +345,221 @@ func TestFetchLatestBlock_AHeadReadTheSpecCannotBuildIsTheSpecs(t *testing.T) {
 	require.False(t, decidedNothing(head), "the spec's failure decides the check")
 	require.Equal(t, ReasonNoLatestBlock, FailureReason(head), "named for the head it could not read")
 	require.Equal(t, unlistedAsIs, readUnlisted(head))
+}
+
+// statusReplyRouter answers every SendNodeMsg with one HTTP status and body, as the REST proxy hands a
+// node's reply on: a 5xx other than a 504, and a 408, reach the check as a reply, not as an error.
+type statusReplyRouter struct {
+	status int
+	body   string
+}
+
+func (r statusReplyRouter) SendNodeMsg(ctx context.Context, chainMessage ChainMessageForSend, extensions []string) (*RelayReplyWrapper, common.NodeUrl, string, error) {
+	return &RelayReplyWrapper{StatusCode: r.status, RelayReply: &pairingtypes.RelayReply{Data: []byte(r.body)}}, common.NodeUrl{Url: "http://127.0.0.1:1"}, "", nil
+}
+
+func (r statusReplyRouter) ExtensionsSupported(internalPath string, extensions []string) bool {
+	return true
+}
+
+// A gRPC gateway's error reply carries the gRPC code in its body, and COSMOSSDK's simulate check reads
+// that code: it passes on the 400 {"code":3} the node gives the invalid transaction it sends. A 5xx or
+// a 408 is the node or its gateway failing (C5): the code in its body is no answer to the check, which
+// decided nothing (Q156), and the url is held. It used to read as a wrong value: a strike. Another
+// code on a 400 is still the node's answer.
+func TestValidate_AGatewaysErrorStatusIsNoAnswerToACheckThatReadsErrorBodies(t *testing.T) {
+	spec, err := specutils.GetSpecFromLocalDirs([]string{"../../specs/"}, "COSMOSHUB")
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name      string
+		status    int
+		body      string
+		undecided bool
+	}{
+		{"503 UNAVAILABLE", http.StatusServiceUnavailable, `{"code":14,"message":"connection refused","details":[]}`, true},
+		{"500 INTERNAL", http.StatusInternalServerError, `{"code":13,"message":"internal","details":[]}`, true},
+		{"408", http.StatusRequestTimeout, `{"code":4,"message":"timeout","details":[]}`, true},
+		{"400 with another code: the node's answer", http.StatusBadRequest, `{"code":5,"message":"not found","details":[]}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chainParser, err := NewChainParser(spectypes.APIInterfaceRest)
+			require.NoError(t, err)
+			chainParser.SetSpec(spec)
+			cf := &ChainFetcher{
+				endpoint:    &routersession.RPCProviderEndpoint{ChainID: "COSMOSHUB", ApiInterface: spectypes.APIInterfaceRest, NodeUrls: []common.NodeUrl{{Url: "http://127.0.0.1:1"}}},
+				chainRouter: statusReplyRouter{status: tc.status, body: tc.body},
+				chainParser: chainParser,
+			}
+			admission, _ := cf.ValidateCollections(context.Background())
+			require.Len(t, admission.pass, 1)
+			index := slices.IndexFunc(admission.pass[0].checks, func(check checkOutcome) bool { return check.verification.Name == "simulate" })
+			require.GreaterOrEqual(t, index, 0, "COSMOSHUB runs simulate")
+			simulate := admission.pass[0].checks[index]
+			require.Error(t, simulate.err)
+			require.Equal(t, tc.undecided, decidedNothing(simulate.err), "%v", simulate.err)
+			require.Equal(t, tc.undecided, simulate.undecided)
+			require.Equal(t, !tc.undecided, admission.URLRefused(0), "%v", admission.URLRefusal(0))
+			require.Equal(t, tc.undecided, admission.URLHeld(0))
+		})
+	}
+}
+
+// A refusal of the router is read by its status alone (C6, R-0.2), as the refusal path and
+// readUnlisted read it. A REST 407, which the registry reads as access denied, carries no such
+// status: an error reply that is not method-unknown, so the check decided nothing and the url is
+// held (Q156), as a JSON-RPC 407 already was and as readUnlisted reads it. It used to refuse the url,
+// a strike, outside the refusal path.
+func TestValidate_AnAccessDeniedReplyWithNoRefusalStatusHoldsTheURL(t *testing.T) {
+	spec, err := specutils.GetSpecFromLocalDirs([]string{"../../specs/"}, "COSMOSHUB")
+	require.NoError(t, err)
+	chainParser, err := NewChainParser(spectypes.APIInterfaceRest)
+	require.NoError(t, err)
+	chainParser.SetSpec(spec)
+	cf := &ChainFetcher{
+		endpoint:    &routersession.RPCProviderEndpoint{ChainID: "COSMOSHUB", ApiInterface: spectypes.APIInterfaceRest, NodeUrls: []common.NodeUrl{{Url: "http://127.0.0.1:1"}}},
+		chainRouter: statusReplyRouter{status: http.StatusProxyAuthRequired, body: `{"message":"proxy authentication required"}`},
+		chainParser: chainParser,
+	}
+	admission, _ := cf.ValidateCollections(context.Background())
+	require.Len(t, admission.pass, 1)
+	for _, check := range admission.pass[0].checks {
+		require.Nil(t, RefusalOf(check.err), "%s: no refusal status", check.verification.Name)
+		require.Equal(t, common.RouterErrorNodeAccessDenied, answerVerdict(check.err), "%s: the registry reads access denied", check.verification.Name)
+		require.True(t, decidedNothing(check.err), "%s", check.verification.Name)
+		require.Equal(t, unlistedUndecided, readUnlisted(check.err), "%s: the same reading outside a methods list", check.verification.Name)
+	}
+	require.False(t, admission.URLRefused(0), "%v", admission.URLRefusal(0))
+	require.True(t, admission.URLHeld(0))
+}
+
+// xrplCheckSpec is an XRP Ledger spec with its chain-id and pruning checks, as the XRP spec has them.
+const xrplCheckSpec = `{"proposal":{"specs":[
+{"index":"XRP","name":"Ripple Mainnet","enabled":true,"block_distance_for_finalized_data":4,"blocks_in_finalization_proof":3,"average_block_time":4000,"allowed_block_lag_for_qos_sync":3,"imports":[],
+ "api_collections":[{"enabled":true,"collection_data":{"api_interface":"jsonrpc","internal_path":"","type":"POST","add_on":""},
+  "apis":[
+   {"name":"ledger","block_parsing":{"parser_arg":["0","ledger_index"],"parser_func":"PARSE_CANONICAL","default_value":"validated"},"compute_units":20,"enabled":true,"category":{"deterministic":true,"stateful":0}},
+   {"name":"server_info","block_parsing":{"parser_arg":[""],"parser_func":"EMPTY"},"compute_units":10,"enabled":true,"category":{"deterministic":false,"stateful":0}}],
+  "parse_directives":[
+   {"function_tag":"GET_BLOCK_BY_NUM","function_template":"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ledger\",\"params\":[{\"ledger_index\":\"%d\",\"transactions\":false}]}","result_parsing":{"parser_arg":["0","ledger","ledger_hash"],"parser_func":"PARSE_CANONICAL"},"api_name":"ledger"},
+   {"function_tag":"GET_BLOCKNUM","function_template":"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ledger\",\"params\":[{\"ledger_index\":\"validated\",\"transactions\":false}]}","result_parsing":{"parser_arg":["0","ledger","ledger_index"],"parser_func":"PARSE_CANONICAL"},"api_name":"ledger"}],
+  "verifications":[
+   {"name":"chain-id","parse_directive":{"function_template":"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server_info\",\"params\":[{\"counters\":false}]}","function_tag":"VERIFICATION","result_parsing":{"parser_arg":["0","info","network_id"],"parser_func":"PARSE_CANONICAL"},"api_name":"server_info"},"values":[{"expected_value":"0"}]},
+   {"name":"pruning","parse_directive":{"function_tag":"GET_BLOCK_BY_NUM"},"values":[{"latest_distance":500}]}]}]}
+]}}`
+
+// An XRP Ledger node answers a command it refuses the caller inside the result, under HTTP 200:
+// noPermission (an admin-only command) or forbidden (the caller is barred). The registry reads both
+// as access denied, but neither carries a refusal status (C6 is status-only, R-0.2), and the refusal
+// path does not count them: an error reply that is not method-unknown, so the check decided nothing
+// and the url is held (Q156). unknownCmd is the node saying it does not know the method, and still
+// refuses the url.
+func TestValidate_AnXRPLRefusalInsideTheResultHoldsTheURL(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "ripple.json"), []byte(xrplCheckSpec), 0o600))
+	spec, err := specutils.GetSpecFromLocalDirs([]string{dir}, "XRP")
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		errName string
+		message string
+		held    bool
+	}{
+		{"noPermission", "You don't have permission for this command.", true},
+		{"forbidden", "Bad credentials.", true},
+		{"unknownCmd", "Unknown method.", false},
+	} {
+		t.Run(tc.errName, func(t *testing.T) {
+			chainParser, err := NewChainParser(spectypes.APIInterfaceJsonRPC)
+			require.NoError(t, err)
+			chainParser.SetSpec(spec)
+			body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{"error": tc.errName, "error_message": tc.message, "status": "error"}})
+			require.NoError(t, err)
+			cf := &ChainFetcher{
+				endpoint:    &routersession.RPCProviderEndpoint{ChainID: "XRP", ApiInterface: spectypes.APIInterfaceJsonRPC, NodeUrls: []common.NodeUrl{{Url: "http://127.0.0.1:1"}}},
+				chainRouter: statusReplyRouter{status: http.StatusOK, body: string(body)},
+				chainParser: chainParser,
+			}
+			admission, _ := cf.ValidateCollections(context.Background())
+			require.Len(t, admission.pass, 1)
+			for _, check := range admission.pass[0].checks {
+				require.Nil(t, RefusalOf(check.err), "%s: no refusal status", check.verification.Name)
+				if tc.held && check.verification.Name == "chain-id" {
+					require.Equal(t, common.RouterErrorNodeAccessDenied, answerVerdict(check.err), "the registry reads access denied")
+				}
+			}
+			require.Equal(t, tc.held, admission.URLHeld(0))
+			require.Equal(t, !tc.held, admission.URLRefused(0), "%v", admission.URLRefusal(0))
+		})
+	}
+}
+
+// A REST 2xx whose body is not JSON is not the protocol's shape: the check learned nothing about the
+// node, and the url is held (Q156). The REST proxy lets such a body through when it reads as a jq
+// program ("ok"), and the check used to read it as a bad reply that refused the url, where an HTML
+// page, which the proxy stops, held it. A JSON body that lacks what the check reads is still the
+// node's answer.
+func TestValidate_ARESTBodyThatIsNotJSONHoldsTheURL(t *testing.T) {
+	spec, err := specutils.GetSpecFromLocalDirs([]string{"../../specs/"}, "COSMOSHUB")
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name string
+		body string
+		held bool
+	}{
+		{"plain text", "ok", true},
+		{"a JSON object without the field", "{}", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chainParser, err := NewChainParser(spectypes.APIInterfaceRest)
+			require.NoError(t, err)
+			chainParser.SetSpec(spec)
+			cf := &ChainFetcher{
+				endpoint:    &routersession.RPCProviderEndpoint{ChainID: "COSMOSHUB", ApiInterface: spectypes.APIInterfaceRest, NodeUrls: []common.NodeUrl{{Url: "http://127.0.0.1:1"}}},
+				chainRouter: statusReplyRouter{status: http.StatusOK, body: tc.body},
+				chainParser: chainParser,
+			}
+			admission, _ := cf.ValidateCollections(context.Background())
+			require.Equal(t, tc.held, admission.URLHeld(0))
+			require.Equal(t, !tc.held, admission.URLRefused(0), "%v", admission.URLRefusal(0))
+			require.Equal(t, tc.held, admission.DecidedNothing())
+		})
+	}
+}
+
+// The same through the REST proxy a node url gets, which reads the body before the check does. An
+// HTML page, which the proxy stops, and a plain-text "ok", which it lets through, both hold the url;
+// a JSON object that lacks the field is the node's answer and refuses it.
+func TestValidate_ARESTBodyThatIsNotJSONHoldsTheURLThroughTheRESTProxy(t *testing.T) {
+	fixture.UseMockLogLevel()
+	spec, err := specutils.GetSpecFromLocalDirs([]string{"../../specs/"}, "COSMOSHUB")
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name        string
+		contentType string
+		body        string
+		held        bool
+	}{
+		{"an HTML page", "text/html", "<html><body>gateway</body></html>", true},
+		{"plain text", "text/plain", "ok", true},
+		{"a JSON object without the field", "application/json", "{}", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", tc.contentType)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			t.Cleanup(node.Close)
+			chainParser, err := NewChainParser(spectypes.APIInterfaceRest)
+			require.NoError(t, err)
+			chainParser.SetSpec(spec)
+			endpoint := &routersession.RPCProviderEndpoint{ChainID: "COSMOSHUB", ApiInterface: spectypes.APIInterfaceRest, NodeUrls: []common.NodeUrl{{Url: node.URL}}}
+			chainRouter, err := GetChainRouter(ctx, 1, endpoint, chainParser)
+			require.NoError(t, err)
+			chainFetcher := NewChainFetcher(ctx, &ChainFetcherOptions{ChainRouter: chainRouter, ChainParser: chainParser, Endpoint: endpoint})
+			admission, _ := chainFetcher.ValidateCollections(ctx)
+			require.Equal(t, tc.held, admission.URLHeld(0))
+			require.Equal(t, !tc.held, admission.URLRefused(0), "%v", admission.URLRefusal(0))
+		})
+	}
 }

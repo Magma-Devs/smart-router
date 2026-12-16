@@ -95,7 +95,7 @@ func logURLVerdicts(provider *routersession.RPCStaticProviderEndpoint, admission
 // recordReverified gives a url the grace a whole provider gets (MAG-2445): one that
 // fails for the first time keeps its place until it has failed
 // reverifyDemoteThreshold passes running, full passes and the retries that re-ran
-// what refuses it.
+// what refuses it. A url the last admission held gets none (below).
 //
 // A url the last admission had in rotation is not held for a check that decided nothing (a 5xx,
 // a timeout, a body that is not the protocol's shape, MAG-6424; first for a check asked outside the
@@ -107,12 +107,14 @@ func logURLVerdicts(provider *routersession.RPCStaticProviderEndpoint, admission
 //
 // A url the last admission held (for any reason: a check that decided nothing, no method definition)
 // gets no grace. The grace keeps a url that serves in rotation serving through a failing pass; a
-// held url serves no rotation, only a route's last url, and enters rotation only on a pass (rulebook
-// Part I, R-Q). A pass that refuses it on a check it ran (a wrong chain, a method the node says it
-// does not know, a node far behind) refuses it at once; its retry comes on the backoff. One that
-// refuses it only on what decided nothing (checks the deadline cut off, verdicts a retry kept) leaves
-// it held as it was (WithURLHoldsOf, Q156). The grace used to take such a url's refusal off with
-// nothing to put its hold back, so it entered rotation on the check it failed (MAG-6424).
+// held url serves no rotation, only a route's last url. A url is in rotation only once it "has passed
+// its boot check and has not failed its latest re-verification" (rulebook Part I, R-Q "In
+// rotation"), and a held url has not passed its checks: they decided nothing. A pass that refuses it
+// on a check it ran (a wrong chain, a method the node says it does not know, a node far behind)
+// refuses it at once; its retry comes on the backoff. One that refuses it only on what decided
+// nothing (checks the deadline cut off, verdicts a retry kept) leaves it held as it was
+// (WithURLHoldsOf, Q156). The grace used to take such a url's refusal off with nothing to put its
+// hold back, so it entered rotation on the check it failed (MAG-6424).
 func (r *admissionRegistry) recordReverified(provider *routersession.RPCStaticProviderEndpoint, admission chainlib.ProviderAdmission) bool {
 	var verdicts []urlVerdict
 	// Deferred before the lock is taken, so it runs after the lock is released.

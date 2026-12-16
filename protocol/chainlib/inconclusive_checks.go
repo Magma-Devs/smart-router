@@ -39,13 +39,6 @@ func answerVerdict(err error) *common.RouterError {
 	return answer.verdict
 }
 
-// refusesRouter reports whether a verdict is the node refusing the router itself: its credentials,
-// plan or access (rulebook class C6). A check that met one is read as before: the refusal path owns
-// it (ticket 6269).
-func refusesRouter(verdict *common.RouterError) bool {
-	return verdict.Code == common.RouterErrorNodeUnauthorized.Code || verdict.Code == common.RouterErrorNodeAccessDenied.Code
-}
-
 // checkReason is the reason a check's failure carries itself (failedFor), before the deadline it
 // may have run into: a wrong value found at the deadline is still a wrong value. FailureReason when
 // it carries none.
@@ -70,8 +63,10 @@ func checkReason(err error) string {
 // url as before. Nor a refusal of the router (C6): any failure that carries the refusal path's own
 // reading of one (NodeRefusal: HTTP 401, 402 or 403, gRPC 7 or 16, a gateway's 401, 402 or 403 in a
 // gRPC status), the check's or the head read it needed, so the two readings cannot drift; the path
-// counts it, and the check leaves the url out as the path expects (ticket 6269). A refusal the
-// registry reads in a reply's body is one too.
+// counts it, and the check leaves the url out as the path expects (ticket 6269). A refusal is read by
+// its status alone (R-0.2), as the path and readUnlisted read it: an access-denied verdict the
+// registry gives a reply with no such status (a REST 407 or 451, an XRPL noPermission) is an error
+// reply that is not method-unknown, and decided nothing.
 func decidedNothing(err error) bool {
 	var undescribed *undescribedMethod
 	switch {
@@ -79,7 +74,7 @@ func decidedNothing(err error) bool {
 		nodeSaysMethodUnknown(err), errors.As(err, &undescribed), RefusalOf(err) != nil:
 		return false
 	}
-	if verdict := answerVerdict(err); verdict != nil && (verdict.SubCategory.IsDataScope() || refusesRouter(verdict)) {
+	if verdict := answerVerdict(err); verdict != nil && verdict.SubCategory.IsDataScope() {
 		return false
 	}
 	switch checkReason(err) {

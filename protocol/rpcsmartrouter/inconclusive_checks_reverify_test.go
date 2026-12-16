@@ -1,7 +1,13 @@
 package rpcsmartrouter
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -273,4 +279,172 @@ func TestCheckRefusals_APassThatDecidedNothingAnswersNothing_MAG6424(t *testing.
 	clock.Advance(time.Hour)
 	rp.expire()
 	require.Equal(t, []string{"A/customer/open"}, m.series(), "a pass that decided nothing answers nothing: the episode stays open")
+}
+
+// A url held at boot for a check that decided nothing, whose node then answers another chain's id at
+// re-verification, is refused by that pass, with no url grace (MAG-2445): the grace keeps a url that
+// serves in rotation serving through a failing pass, and a held url serves no rotation. Under the
+// grace it used to enter rotation for a whole pass while its node answered another chain.
+func TestReverify_AHeldURLThatFailsItsCheckIsRefusedAtOnce(t *testing.T) {
+	serving := newListedNode(t, upArchive)
+	wrong := newListedNode(t, upWrongChain)
+	wrong.failWith("eth_chainId", http.StatusServiceUnavailable)
+	rpsr, server := bootEndpointRouter(t, "ETH1", "jsonrpc", "../../specs/ethereum.json", []*routersession.RPCStaticProviderEndpoint{{
+		Name: "P", ChainID: "ETH1", ApiInterface: "jsonrpc", NodeUrls: []common.NodeUrl{{Url: serving.url}, {Url: wrong.url}},
+	}}, nil, nil)
+	held, found := heldEndpoint(server, wrong.url)
+	require.True(t, found)
+	require.True(t, held, "a 503 decided nothing: the url is held at boot")
+
+	wrong.answerAgain("eth_chainId")
+	rpsr.verifyAndUpdateEpochForTest(context.Background(), rpsr.epochTimer.GetCurrentEpoch())
+	require.Equal(t, []string{serving.url}, pairedURLsOf(server, "P"), "refused on its first failed pass, with no grace")
+	held, _ = heldEndpoint(server, serving.url)
+	require.False(t, held)
+}
+
+// A url held at boot whose node then refuses the router at re-verification (401) is refused by the
+// check at once, with no url grace: out of the pairing, out for its refusal, and the episode open.
+// The second pass, the retry of the refused url, is refused again and escalates. Under the grace the
+// pairing kept it held for a pass, and the refusal path read that held url as back and ended the
+// episode while the url refused (TestCheckRefusals_AURLThePairingHasOnlyHeldIsNotBack_MAG6424 keeps
+// that reading for the pairing a refusing pass has not replaced yet).
+func TestReverify_AHeldURLThatRefusesTheRouterIsRefusedAndKeepsItsEpisodeOpen(t *testing.T) {
+	serving := newListedNode(t, upArchive)
+	refusing := newListedNode(t, upArchive)
+	refusing.failWith("eth_chainId", http.StatusServiceUnavailable)
+	rpsr, server := bootEndpointRouter(t, "ETH1", "jsonrpc", "../../specs/ethereum.json", []*routersession.RPCStaticProviderEndpoint{{
+		Name: "P", ChainID: "ETH1", ApiInterface: "jsonrpc", NodeUrls: []common.NodeUrl{{Url: serving.url}, {Url: refusing.url}},
+	}}, nil, nil)
+	held, _ := heldEndpoint(server, refusing.url)
+	require.True(t, held, "a 503 decided nothing: the url is held at boot")
+
+	refusing.failWith("eth_chainId", http.StatusUnauthorized)
+	rpsr.verifyAndUpdateEpochForTest(context.Background(), rpsr.epochTimer.GetCurrentEpoch())
+	require.Equal(t, []string{serving.url}, pairedURLsOf(server, "P"), "refused on its first failed pass, with no grace")
+	server.refusals.expire()
+	open, escalated := episodeOf(server.refusals, "P")
+	require.True(t, open, "out for its refusal: the episode stays open")
+	require.False(t, escalated)
+
+	rpsr.verifyAndUpdateEpochForTest(context.Background(), rpsr.epochTimer.GetCurrentEpoch())
+	server.refusals.expire()
+	require.Equal(t, []string{serving.url}, pairedURLsOf(server, "P"), "still refused")
+	open, escalated = episodeOf(server.refusals, "P")
+	require.True(t, open)
+	require.True(t, escalated, "the second refused check escalates, as a refused retry does")
+}
+
+// switchingNode is a fake ETH1 node whose answers a test switches: an archive node, one whose
+// eth_chainId answers a bare 503, or one that refuses every request with a 401.
+type switchingNode struct {
+	url  string
+	mode atomic.Int32
+}
+
+const (
+	nodeServes int32 = iota
+	nodeChainID503
+	nodeRefuses
+)
+
+func newSwitchingNode(t *testing.T, mode int32) *switchingNode {
+	t.Helper()
+	node := &switchingNode{}
+	node.mode.Store(mode)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var request map[string]any
+		_ = json.Unmarshal(raw, &request)
+		method, _ := request["method"].(string)
+		switch node.mode.Load() {
+		case nodeRefuses:
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"invalid api key"}`))
+			return
+		case nodeChainID503:
+			if method == "eth_chainId" {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+		}
+		answer := reply(upArchive, request)
+		if _, failed := answer["error"]; failed {
+			answer = map[string]any{"jsonrpc": "2.0", "id": request["id"], "result": "0x1"}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(answer)
+	}))
+	t.Cleanup(server.Close)
+	node.url = server.URL
+	return node
+}
+
+// A url held at boot for a check that decided nothing is still enabled: lent as a route's last url,
+// and probed. When its node refuses a client's request, the refusal is counted, the probe sent at
+// once is refused too, and the url is ejected for the refusal: the episode opens and escalates, and
+// it stays open while the url refuses, held or not. It used to end at the next probe cycle, the
+// hold read as the url being out for another reason. A pass the node answers brings the url back in
+// rotation, no longer held; once the url answered and no refusal came for the quiet window, the
+// episode ends.
+func TestRefusalPath_AHeldURLThatRefusesAClient_MAG6424(t *testing.T) {
+	captured := captureLogs(t)
+	node := newSwitchingNode(t, nodeChainID503)
+	rpsr, server := bootEndpointRouter(t, "ETH1", "jsonrpc", "../../specs/ethereum.json", []*routersession.RPCStaticProviderEndpoint{{
+		Name: "P", ChainID: "ETH1", ApiInterface: "jsonrpc", NodeUrls: []common.NodeUrl{{Url: node.url}},
+	}}, nil, nil)
+	held, found := heldEndpoint(server, node.url)
+	require.True(t, found && held, "a 503 decided nothing: the provider's only url is admitted held")
+
+	node.mode.Store(nodeRefuses)
+	require.Equal(t, http.StatusUnauthorized, relayMethodStatus(t, server, "eth_call", ethCallParams, nil), "the held url serves the route as its last url")
+	server.refusals.probes.Wait()
+	var sources []string
+	for _, line := range accessRefusedLines(t, captured) {
+		sources = append(sources, fmt.Sprint(line["source"]))
+	}
+	require.Equal(t, []string{refusalSourceClient, refusalSourceProbe}, sources, "the client's refusal is counted, and so is the probe's")
+	var endpoint *routersession.Endpoint
+	for _, ep := range server.sessionManager.GetAllDirectRPCEndpoints() {
+		if ep.Endpoint.NetworkAddress == node.url {
+			endpoint = ep.Endpoint
+		}
+	}
+	require.NotNil(t, endpoint)
+	snapshot := endpoint.HealthSnapshot()
+	require.False(t, snapshot.Enabled)
+	require.Equal(t, routersession.EndpointDisableAccessRefused, snapshot.DisableReason, "ejected for the refusal")
+	server.refusals.expire()
+	open, escalated := episodeOf(server.refusals, "P")
+	require.True(t, open, "held or not, the url is out for its refusal")
+	require.True(t, escalated)
+
+	node.mode.Store(nodeServes)
+	rpsr.verifyAndUpdateEpochForTest(context.Background(), rpsr.epochTimer.GetCurrentEpoch())
+	held, found = heldEndpoint(server, node.url)
+	require.True(t, found)
+	require.False(t, held, "a pass the node answered ends the hold")
+	var current *routersession.Endpoint
+	for _, ep := range server.sessionManager.GetAllDirectRPCEndpoints() {
+		if ep.Endpoint.NetworkAddress == node.url {
+			current = ep.Endpoint
+		}
+	}
+	require.NotNil(t, current)
+	snapshot = current.HealthSnapshot()
+	require.True(t, snapshot.Enabled, "back in rotation: the pairing the pass made has the url enabled")
+	require.True(t, snapshot.Usable)
+	require.Empty(t, snapshot.DisableReason)
+	require.Empty(t, snapshot.StateReasons, "and out for nothing")
+	server.refusals.expire()
+	open, _ = episodeOf(server.refusals, "P")
+	require.True(t, open, "not yet answered and quiet")
+
+	server.refusals.observePoll(node.url, nil)
+	server.refusals.mu.Lock()
+	server.refusals.episodes["P"].lastRefusal = server.refusals.now().Add(-server.refusals.quietWindow)
+	server.refusals.mu.Unlock()
+	server.refusals.expire()
+	open, _ = episodeOf(server.refusals, "P")
+	require.False(t, open, "answered, and quiet for the window: the episode ends")
 }

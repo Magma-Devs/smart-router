@@ -3186,6 +3186,11 @@
           "always": false
         },
         {
+          "name": "servedOnlyHeldURLs",
+          "type": "string",
+          "always": false
+        },
+        {
           "name": "demoteAfter",
           "type": "string",
           "always": false

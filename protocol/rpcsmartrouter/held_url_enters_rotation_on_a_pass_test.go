@@ -10,10 +10,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// A url held out of rotation never passed a check: it is asked only as a route's last url. Its way
-// into rotation is a pass (rulebook Part I, R-Q: "A boot URL enters rotation only on a pass"), and a
-// check it then fails outright decides against it. These tests hold a url at boot for a check that
-// decided nothing (MAG-6424), then let its node fail a check outright at a re-verification.
+// A url held out of rotation has not passed its checks: it is asked only as a route's last url. A
+// url is in rotation once it "has passed its boot check and has not failed its latest
+// re-verification" (rulebook Part I, R-Q "In rotation"): its way in is a pass, and a check it then
+// fails outright decides against it. These tests hold a url at boot for a check that decided
+// nothing (MAG-6424), then let its node fail a check outright at a re-verification.
 
 // reverifyHeldOnce runs one re-verification of provider, paired: the full pass, or with retry the
 // retry of what its boot pass left to retry (boot.Retries), the rest kept from boot, as the retry
