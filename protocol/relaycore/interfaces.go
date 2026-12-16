@@ -73,9 +73,14 @@ type RelayStateSendInstructions struct {
 	DecidingAttempt bool
 	// BudgetEnds is when the request's budget ends, the state machine's processing deadline, on
 	// every instruction that sends. A copy goes out only within the router timeout (rulebook Part I
-	// R-Q), so the relay path sends none once it has passed, and an attempt it sent after then never
-	// counts against its endpoint (MAG-6428). Zero when no end is known.
+	// R-Q), so the relay path sends none once it has passed (MAG-6470). Zero when no end is known.
 	BudgetEnds time.Time
+	// WindowStarts is when the attempt window of the attempts this instruction sends starts, on
+	// every instruction that sends: when the state machine asked for them, and for the first
+	// instruction's when the request's budget began, as the two start together. A cut at the
+	// budget's end counts against an attempt only when its whole window, from here, lay within the
+	// budget (MAG-6470). Zero when no start is known.
+	WindowStarts time.Time
 }
 
 func (rssi *RelayStateSendInstructions) IsDone() bool {

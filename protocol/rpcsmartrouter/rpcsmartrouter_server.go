@@ -3303,13 +3303,14 @@ type relayTaskSink interface {
 
 // runRelayTasks carries out the state machine's instructions until it says the request is done, and
 // returns that instruction's error with done set; done is false only if the channel closed first.
-// dispatch sends one instruction's attempts, on a context that carries when the request's budget ends
-// (withRequestBudgetEnds) and, for the deciding attempt, its mark (withDecidingDispatch); its result
-// goes back to the state machine through the sink's UpdateBatch.
+// dispatch sends one instruction's attempts, on a context that carries the instruction's clock, when
+// the request's budget ends and when the attempts' window starts (withRequestClock), and, for the
+// deciding attempt, its mark (withDecidingDispatch); its result goes back to the state machine through
+// the sink's UpdateBatch.
 //
 // A copy goes out only within the router timeout (rulebook Part I R-Q). An attempt the state machine
 // asked for just before the request's budget ended can reach this loop after it: it is not sent, and
-// the loop waits for the stop the state machine sends at the budget's end (MAG-6428). Nothing was
+// the loop waits for the stop the state machine sends at the budget's end (MAG-6470). Nothing was
 // taken for it, so nothing is released or reported to the batch.
 func runRelayTasks(ctx context.Context, tasks <-chan relaycore.RelayStateSendInstructions, sink relayTaskSink,
 	dispatch func(taskCtx context.Context, task relaycore.RelayStateSendInstructions) error,
@@ -3337,7 +3338,7 @@ func runRelayTasks(ctx context.Context, tasks <-chan relaycore.RelayStateSendIns
 		utils.FormatTrace("[RPCSmartRouterServer] ProcessRelaySend - task", utils.LogAttr("GUID", ctx), utils.LogAttr("numOfEndpoints", task.NumOfProviders))
 		// The deciding attempt's dispatch carries its own mark, so no other dispatch of the request
 		// is taken for it (withDecidingDispatch).
-		taskCtx := withRequestBudgetEnds(ctx, task.BudgetEnds)
+		taskCtx := withRequestClock(ctx, task)
 		if task.DecidingAttempt {
 			taskCtx = withDecidingDispatch(taskCtx)
 		}
@@ -4320,9 +4321,17 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 	// (decidingAttemptSlots); a deciding attempt that finds its provider's slot taken (another read
 	// took it since this one's gate was asked) goes out as an ordinary attempt, ending with its read.
 	decidingAttempt := isDecidingDispatch(ctx)
-	// When the request's budget ends: an attempt sent after then counts against its endpoint in no way
-	// (budgetSpentWhileOut, MAG-6428).
-	budgetEnds := requestBudgetEndsOf(ctx)
+	// Whether these attempts' window, from when the state machine asked for them, runs past the end of
+	// the request's budget. If it does, a cut at the budget's end comes before they were silent through
+	// their whole window, and does not count against them (budgetCutCounts, MAG-6470). Fixed here, for
+	// every reader: the attempt's own, its result's (relay_end and a write's unclear reason read a
+	// recorded attempt there), and its dispatch's (relay_end reads an attempt still out there).
+	windowOutlasts := windowOutlastsBudget(requestClockOf(ctx), relayTimeout)
+	if windowOutlasts {
+		for endpointAddress := range sessions {
+			relayProcessor.GetUsedProviders().MarkWindowOutlastsBudget(endpointAddress)
+		}
+	}
 
 	// Launch goroutines for each direct RPC endpoint (parallel relay pattern)
 	for endpointAddress, sessionInfo := range sessions {
@@ -4355,7 +4364,8 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 				// consulted, and whether the secondary missed, errored or timed out on
 				// the way is exactly what the resilience cases assert alongside "a
 				// provider answered". ServedTier stays "none" here.
-				CacheLookup: cacheReport,
+				CacheLookup:          cacheReport,
+				WindowOutlastsBudget: windowOutlasts,
 			}
 
 			var errResponse error
@@ -4434,9 +4444,10 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 			// deciding attempt is never opened past a failure of another kind.
 			var attemptHeld atomic.Bool
 			attemptCtx, attemptErrors := withAttemptErrorCount(spanCtx)
-			// Read as the attempt is sent: one sent once the request's budget had already ended was
-			// never out within it.
-			ranOutOfRoadWhileOut := budgetSpentWhileOut(relaycore.BudgetSpent(budgetEnds, time.Now()), relayProcessor.GetStopReason)
+			// Asked once the attempt has ended, when the request's stop reason is known.
+			budgetCut := func() bool {
+				return budgetCutCounts(requestRanOutOfRoad(relayProcessor.GetStopReason()), windowOutlasts)
+			}
 			relayLatency, err := rpcss.relayInnerDirect(
 				withAttemptHeldMark(attemptCtx, &attemptHeld),
 				singleConsumerSession,
@@ -4445,7 +4456,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 				attemptBudget,
 				chainMessage,
 				originalRequestData,
-				ranOutOfRoadWhileOut,
+				budgetCut,
 				lostBroadcast,
 				relayProcessor.GetUsedProviders().IsRouterHealthCheck(),
 			)
@@ -4466,9 +4477,10 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 				attemptErrors.emit(err, rpcss.listenEndpoint.ChainID, protocolMessage)
 			}
 
-			// Did the request run out of road while this attempt was out, or did we cut this attempt
-			// short? Decides below whether a relay that produced nothing is a hang or a race loser.
-			ranOutOfRoad := ranOutOfRoadWhileOut()
+			// Did the request run out of road with this attempt silent through its whole window, or
+			// did we cut this attempt short? Decides below whether a relay that produced nothing is a
+			// hang or a race loser (budgetCutCounts).
+			ranOutOfRoad := budgetCut()
 
 			// Did WE stop this relay? When a hedged read races two endpoints the first answer
 			// cancels the other, which lands here holding context.Canceled through no fault of its
@@ -4497,8 +4509,9 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 				outcome := metrics.RelayOutcomeSuccess
 				switch {
 				case isClientCancel && ranOutOfRoad:
-					// Silent when the budget ran out. Cancelled would keep it out of the error and
-					// latency series, which is right for a race loser and wrong for a hang.
+					// Silent through its whole window when the budget ran out. Cancelled would keep it
+					// out of the error and latency series, which is right for a race loser and wrong
+					// for a hang.
 					outcome = metrics.RelayOutcomeError
 				case isClientCancel, unservedCall, neverSent:
 					outcome = metrics.RelayOutcomeCancelled
@@ -4603,10 +4616,10 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 			}
 
 			if isClientCancel && ranOutOfRoad {
-				// Cancelled only because the request spent its whole budget with this endpoint
-				// still silent: a hang, not a race loser. A hang used to surface as DeadlineExceeded
-				// and land on the failure path by itself; now it is a cancellation, and without this
-				// branch it would take the MAG-2648 no-penalty path and be forgiven.
+				// Cancelled only because the request spent its budget with this endpoint silent
+				// through its whole window: a hang, not a race loser. A hang used to surface as
+				// DeadlineExceeded and land on the failure path by itself; now it is a cancellation,
+				// and without this branch it would take the MAG-2648 no-penalty path and be forgiven.
 				utils.FormatDebug("endpoint produced no response before the budget ran out",
 					utils.LogAttr("endpoint", endpointAddress),
 					utils.LogAttr("budget", attemptBudget),
@@ -4638,6 +4651,9 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 					)
 				}
 			} else if isClientCancel {
+				// An attempt the budget's end cut before its window ran out is released here too: it
+				// was not given its whole window (budgetCutCounts, MAG-6470).
+				//
 				// Cancelled while it still had budget left, so availability was never tested —
 				// release without a QoS penalty (MAG-2648). OnSessionFailure here would feed the
 				// optimizer a 0 for every race a healthy node happened to lose.
@@ -7556,12 +7572,12 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 // relayTimeout is the WINDOW — how long this endpoint is expected to take. attemptBudget is how
 // long the attempt may live. See sendRelayToDirectEndpoints for why the two must not be one value.
 //
-// budgetExpired reports whether the REQUEST ran out of budget while this attempt was out
-// (budgetSpentWhileOut: never for an attempt sent after the budget had ended, MAG-6428), read at the
-// moment the endpoint-health decision is made rather than passed as a value, because it is only
-// knowable once the attempt has ended. It is what separates a hang from a cancellation for the
-// per-URL health machinery: nil is treated as "not expired", which is the safe default for callers
-// with no request context (tests).
+// budgetExpired reports whether the REQUEST ran out of budget with this attempt silent through its
+// whole window (budgetCutCounts: never for an attempt the budget cut before its window ran out,
+// MAG-6470), read at the moment the endpoint-health decision is made rather than passed as a value,
+// because it is only knowable once the attempt has ended. It is what separates a hang from a
+// cancellation for the per-URL health machinery: nil is treated as "not expired", which is the safe
+// default for callers with no request context (tests).
 //
 // lostBroadcast reports whether this relay is a lostBroadcastRejection — a stateful delivery whose
 // rejection arrived after another upstream accepted the write — and is likewise asked only once the
@@ -7753,9 +7769,9 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 
 		// Decide endpoint health based on error classification.
 		//
-		// One condition, deliberately: if the REQUEST ran out of budget while this endpoint was still
-		// silent, that is a hang and it counts — whatever the context error happens to look like. Every
-		// other ending stays exempt, unchanged.
+		// One condition, deliberately: if the REQUEST ran out of budget with this endpoint silent through
+		// its whole window, that is a hang and it counts — whatever the context error happens to look
+		// like. Every other ending stays exempt, a cut before the window ran out included.
 		//
 		// Needed because a budget cancel reaches here indistinguishable from a race loser, and the
 		// client-cancellation carve-out returns early before looking at anything else. That carve-out is
@@ -8230,6 +8246,11 @@ func (rpcss *RPCSmartRouterServer) countUnavailableExtensions(unavailable []stri
 // Trade: an endpoint that hangs while a different one answers is not blamed for that request. We
 // cancelled it early, so we do not know it hung; a real hang is still caught on every request that
 // has no other answer.
+//
+// It is the request's half of the test. The attempt's half is its window: a request that ran out of
+// road counts against an attempt only when the attempt's whole window lay within the budget, so one
+// the budget cut before its window ran out does not count against its endpoint either
+// (budgetCutCounts, MAG-6470).
 func requestRanOutOfRoad(stopReason string) bool {
 	return stopReason == relaycore.StopReasonProcessingTimeout
 }

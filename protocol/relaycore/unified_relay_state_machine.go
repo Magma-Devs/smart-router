@@ -525,7 +525,7 @@ func (sm *UnifiedRelayStateMachine) processingEndReason(processingCtx context.Co
 // error, or DeadlineExceeded once its deadline has passed and its timer has not closed it yet. That
 // timer can run a moment after the deadline, after the attempt-window ticker due at the same moment
 // has already fired. In that gap the context still reads as live, and an attempt asked for then went
-// out after the budget (MAG-6428). The clock decides, as it does for the caller's own deadline
+// out after the budget (MAG-6470). The clock decides, as it does for the caller's own deadline
 // (common.CallerDeadlinePassed).
 func budgetEnded(processingCtx context.Context, now time.Time) error {
 	if err := processingCtx.Err(); err != nil {
@@ -578,6 +578,9 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 		if sm.debugRelays {
 			utils.FormatDebug("Relay initiated with the following timeout schedule", utils.LogAttr("processingTimeout", processingTimeout), utils.LogAttr("attemptWindow", relayTimeout), utils.LogAttr("GUID", sm.ctx))
 		}
+		// Read before the budget's deadline is set, so the first attempt's window starts no later than
+		// the budget: a window as long as the budget lies within it (WindowStarts).
+		budgetStarts := time.Now()
 		processingCtx, processingCtxCancel := context.WithTimeout(sm.ctx, processingTimeout)
 		defer processingCtxCancel()
 		// Carried on every instruction that sends, so the relay path sends no copy once it has passed.
@@ -626,6 +629,7 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 			RelayState:     sm.getLatestState(),
 			NumOfProviders: numProviders,
 			BudgetEnds:     budgetEnds,
+			WindowStarts:   budgetStarts,
 		}
 
 		// relayTimeout is the attempt WINDOW: when to dispatch another endpoint. It no longer also
@@ -733,7 +737,7 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 						}
 					}
 					utils.FormatTrace("[StateMachine] batchUpdate - send retry", utils.LogAttr("batch", sm.usedProviders.BatchNumber()), utils.LogAttr("GUID", sm.ctx))
-					relayTaskChannel <- RelayStateSendInstructions{RelayState: sm.getLatestState(), NumOfProviders: 1, DecidingAttempt: sm.decidingSendPending, BudgetEnds: budgetEnds}
+					relayTaskChannel <- RelayStateSendInstructions{RelayState: sm.getLatestState(), NumOfProviders: 1, DecidingAttempt: sm.decidingSendPending, BudgetEnds: budgetEnds, WindowStarts: time.Now()}
 				}
 
 			case success := <-gotResults:
@@ -783,7 +787,7 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 					sm.hedgePending = false
 					retriesAfterAnswers.Add(1)
 					sm.stateTransition(sm.getLatestState())
-					relayTaskChannel <- RelayStateSendInstructions{RelayState: sm.getLatestState(), NumOfProviders: 1, DecidingAttempt: output.Reason == DecisionReasonDecidingAttempt, BudgetEnds: budgetEnds}
+					relayTaskChannel <- RelayStateSendInstructions{RelayState: sm.getLatestState(), NumOfProviders: 1, DecidingAttempt: output.Reason == DecisionReasonDecidingAttempt, BudgetEnds: budgetEnds, WindowStarts: time.Now()}
 				} else {
 					// Held back, not filed, while relays are still in flight — the same reason the
 					// line below does not return immediately. One of them may still answer, and if
@@ -836,7 +840,7 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 						sm.notFoundHedges++
 					}
 					sm.stateTransition(sm.getLatestState())
-					relayTaskChannel <- RelayStateSendInstructions{RelayState: sm.getLatestState(), NumOfProviders: 1, BudgetEnds: budgetEnds}
+					relayTaskChannel <- RelayStateSendInstructions{RelayState: sm.getLatestState(), NumOfProviders: 1, BudgetEnds: budgetEnds, WindowStarts: time.Now()}
 					// Counted when the dispatch is confirmed, in the batchUpdate arm — asking for a
 					// hedge is not the same as sending one.
 					sm.hedgePending = true

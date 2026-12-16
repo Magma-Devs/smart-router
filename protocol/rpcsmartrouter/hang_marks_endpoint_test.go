@@ -15,8 +15,9 @@ import (
 // (MAG-2648) but also swallowed real hangs — so a single bad URL behind a provider with several was
 // never disabled and never probed for recovery.
 //
-// The rule is one condition: the REQUEST ran out of budget while this endpoint was still silent.
-// This test pins that single condition, in both directions, at the decision function.
+// The rule is one condition: the REQUEST ran out of budget with this endpoint silent through its whole
+// window (budgetCutCounts, MAG-6470). This test pins that single condition, in both directions, at the
+// decision function.
 func TestEndpointCancellationIsExempt(t *testing.T) {
 	expired := func() bool { return true }
 	notExpired := func() bool { return false }
