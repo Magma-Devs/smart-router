@@ -3188,14 +3188,26 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 	failedStaticSet, failedStaticEndpoints, failedBackupSet, failedBackupEndpoints := verifyProvidersAtStartup(
 		bootCtx, relevantStaticProviderList, relevantBackupProviderList, rpcEndpoint, chainParser, recordAdmission)
 
-	healthyStaticCount := len(relevantStaticProviderList) - len(failedStaticSet)
-	healthyBackupCount := len(relevantBackupProviderList) - len(failedBackupSet)
+	// A provider admitted only on urls held for checks that decided nothing stays in the pairing, a
+	// route's last url (Q156), but counts out of the serving tier and the health seed (bootServing).
+	serving := bootServingOf(relevantStaticProviderList, relevantBackupProviderList, failedStaticSet, failedBackupSet, admissionFor)
+	healthyStaticCount, healthyBackupCount := serving.static, serving.backup
+	heldStatic, heldBackup := serving.heldStatic, serving.heldBackup
 
 	// chainServable drives the initial health verdict and the retry cadence.
-	servingTier := metrics.ServingTier(healthyStaticCount, healthyBackupCount)
+	servingTier := serving.tier()
 	chainServable := servingTier > metrics.ServingTierDark
 
 	switch {
+	case !chainServable && len(heldStatic)+len(heldBackup) > 0:
+		utils.FormatWarning("ATTENTION: no provider passed verification — serving only from node urls held for checks that decided nothing, each a route's last url, until a check passes", nil,
+			utils.LogAttr("chain", rpcEndpoint.ChainID),
+			utils.LogAttr("apiInterface", rpcEndpoint.ApiInterface),
+			utils.LogAttr("staticConfigured", len(relevantStaticProviderList)),
+			utils.LogAttr("backupConfigured", len(relevantBackupProviderList)),
+			utils.LogAttr("heldOnlyProviders", append(heldStatic, heldBackup...)),
+			utils.LogAttr("hint", "endpoint reports unhealthy; the held checks are retried in the background, and a url whose check passes enters rotation"),
+		)
 	case !chainServable:
 		utils.FormatWarning("ATTENTION: no healthy providers for endpoint — serving unavailable until one recovers", nil,
 			utils.LogAttr("chain", rpcEndpoint.ChainID),
@@ -3209,6 +3221,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 			utils.LogAttr("chain", rpcEndpoint.ChainID),
 			utils.LogAttr("apiInterface", rpcEndpoint.ApiInterface),
 			utils.LogAttr("staticFailed", len(failedStaticSet)),
+			utils.LogAttr("staticHeldOnly", heldStatic),
 			utils.LogAttr("healthyBackups", healthyBackupCount),
 			utils.LogAttr("hint", "degraded: static providers are retried in the background"),
 		)
@@ -4387,13 +4400,80 @@ func (rpsr *RPCSmartRouter) publishServingTierLocked(chainKey string) {
 		rpsr.smartRouterMetricsManager.SetEndpointServingTier(
 			inputs.rpcEndpoint.ChainID,
 			inputs.rpcEndpoint.ApiInterface,
-			len(rpsr.providerSessions[chainKey]),
-			len(rpsr.backupProviderSessions[chainKey]),
+			inputs.servingSessions(reverifyTierStatic, rpsr.providerSessions[chainKey]),
+			inputs.servingSessions(reverifyTierBackup, rpsr.backupProviderSessions[chainKey]),
 		)
 	}
 	// Tracked whether or not metrics are published: the transition logs and
 	// /debug/verification read the same record (MAG-3950).
 	rpsr.publishVerificationFailedLocked(chainKey, inputs)
+}
+
+// servesOnlyHeld reports whether the admission last recorded for p serves it only as a route's
+// last url, on urls held for checks that decided nothing (ProviderAdmission.ServesOnlyUndecided,
+// MAG-6424). It reads the admission alone: the pairing, and what it routes, are unchanged.
+func (inputs *chainReverifyInputs) servesOnlyHeld(p *routersession.RPCStaticProviderEndpoint) bool {
+	return inputs.admissionFor != nil && inputs.admissionFor(p).ServesOnlyUndecided()
+}
+
+// servingSessions is how many of a tier's live sessions the serving tier counts: every one but a
+// configured provider served only by held urls (servesOnlyHeld), which stays in the pairing.
+func (inputs *chainReverifyInputs) servingSessions(tier reverifyTier, sessions map[uint64]*routersession.ConsumerSessionsWithProvider) int {
+	configured := make(map[string]*routersession.RPCStaticProviderEndpoint, len(inputs.configuredFor(tier)))
+	for _, p := range inputs.configuredFor(tier) {
+		configured[p.Name] = p
+	}
+	serving := 0
+	for _, s := range sessions {
+		if p := configured[s.PublicAddress]; p == nil || !inputs.servesOnlyHeld(p) {
+			serving++
+		}
+	}
+	return serving
+}
+
+// bootServing is what boot's verdicts leave serving, per tier: the providers it admitted, less the
+// ones admitted only on urls held for checks that decided nothing (heldStatic, heldBackup). Those stay
+// in the pairing, each url a route's last (Q156), but nothing proves they serve: they count out of the
+// serving tier, and so of the health seed, as they did when such a check refused them (MAG-6424). It
+// routes nothing.
+type bootServing struct {
+	static, backup         int
+	heldStatic, heldBackup []string
+}
+
+func bootServingOf(
+	static, backup []*routersession.RPCStaticProviderEndpoint,
+	failedStatic, failedBackup map[*routersession.RPCStaticProviderEndpoint]error,
+	admissionFor func(*routersession.RPCStaticProviderEndpoint) chainlib.ProviderAdmission,
+) bootServing {
+	serving := bootServing{heldStatic: heldOnlyProviders(static, failedStatic, admissionFor), heldBackup: heldOnlyProviders(backup, failedBackup, admissionFor)}
+	serving.static = len(static) - len(failedStatic) - len(serving.heldStatic)
+	serving.backup = len(backup) - len(failedBackup) - len(serving.heldBackup)
+	return serving
+}
+
+// tier is the serving tier boot leaves the listener on, as smartrouter_endpoint_serving_tier
+// publishes it.
+func (s bootServing) tier() int {
+	return metrics.ServingTier(s.static, s.backup)
+}
+
+// heldOnlyProviders names the providers boot admitted only on urls held for checks that decided
+// nothing (ProviderAdmission.ServesOnlyUndecided): in the pairing, but counted out of the serving
+// tier and the health seed (MAG-6424).
+func heldOnlyProviders(
+	providers []*routersession.RPCStaticProviderEndpoint,
+	failed map[*routersession.RPCStaticProviderEndpoint]error,
+	admissionFor func(*routersession.RPCStaticProviderEndpoint) chainlib.ProviderAdmission,
+) []string {
+	var held []string
+	for _, p := range providers {
+		if _, refused := failed[p]; !refused && admissionFor(p).ServesOnlyUndecided() {
+			held = append(held, p.Name)
+		}
+	}
+	return held
 }
 
 // publishVerificationFailedLocked publishes, for every configured provider, the
@@ -4404,6 +4484,12 @@ func (rpsr *RPCSmartRouter) publishServingTierLocked(chainKey string) {
 // configured provider out: failing it at boot, or being demoted by the epoch
 // re-verifier. Reading "missing" off the session maps rather than the failed lists
 // covers the demotion path too, which never writes those lists.
+//
+// A provider in the pairing that its admission serves only as a route's last url, on
+// urls held for checks that decided nothing (ProviderAdmission.ServesOnlyUndecided),
+// gets the same scope=provider series, named after the first check its first held url
+// is held for: nothing proves it serves, as when such a check refused it (MAG-6424).
+// It stays in the pairing; the series clears once a url's check passes.
 //
 // A provider in the pairing gets one scope=service series per add-on or extension
 // it was refused, so losing archive while still serving the base chain shows too,
@@ -4428,13 +4514,21 @@ func (rpsr *RPCSmartRouter) publishVerificationFailedLocked(chainKey string, inp
 		}
 		for _, p := range tier.configured {
 			var failures []metrics.ProviderVerificationFailure
-			if _, ok := admitted[p.Name]; !ok {
+			_, paired := admitted[p.Name]
+			switch {
+			case !paired:
 				check := inputs.lastFailure[tier.tier.String()+"|"+p.Name]
 				if check == "" {
 					check = "unknown"
 				}
 				failures = append(failures, metrics.ProviderVerificationFailure{Scope: metrics.VerificationScopeProvider, Check: check})
-			} else if inputs.refusedFor != nil {
+			case inputs.servesOnlyHeld(p):
+				check := inputs.admissionFor(p).HeldCheck()
+				if check == "" {
+					check = "unknown"
+				}
+				failures = append(failures, metrics.ProviderVerificationFailure{Scope: metrics.VerificationScopeProvider, Check: check})
+			case inputs.refusedFor != nil:
 				failures = append(failures, inputs.refusedFor(p)...)
 			}
 			tracked := inputs.trackFailures(tier.tier, p.Name, failures, now)

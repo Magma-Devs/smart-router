@@ -142,8 +142,8 @@ Top-level `ok` is the AND of all rows.
 
 | `verdict` | Meaning |
 | --- | --- |
-| `admitted` | Served, minus any `refusedServices` — the add-ons and extensions whose own checks failed, or that the spec does not define |
-| `refused` | Dropped: it failed a `Fail` check (a basic check, or an add-on check the spec makes mandatory), or could not be dialed. The provider serves from its other URLs |
+| `admitted` | Served, minus any `refusedServices` — the add-ons and extensions whose own checks failed, or that the spec does not define. This includes a URL held out of rotation, served only as a route's last URL and never cached, with `reason` saying why: a check that decided nothing about the node (a 5xx, a timeout, a transport failure such as a refused connection, a body that is not the protocol's shape; the router runs the check again on the backoff and the URL enters rotation once it passes), or no definition of the method a check calls. A provider admitted only on held URLs counts as serving nothing: the router publishes it failing its verification and counts it out of the serving tier |
+| `refused` | Dropped: it failed a `Fail` check decisively (a wrong value, a node that does not know the check's method, a refusal of the router's key: a basic check, or an add-on check the spec makes mandatory), or a gRPC URL could not be dialed. The provider serves from its other URLs |
 | `excluded` | The whole provider is dropped: a path it serves has no URL left, or its node URLs are a list the router cannot serve from (`reason` says which) |
 | `unknown` | The probe could not decide — its spec did not load, it timed out, or the URL's checks were only rate-limited |
 

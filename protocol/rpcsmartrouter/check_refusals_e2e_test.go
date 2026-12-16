@@ -38,6 +38,7 @@ func bootRefusalTestEndpoint(t *testing.T, primaries ...*routersession.RPCStatic
 	rpsr.reverifyInputs = make(map[string]*chainReverifyInputs)
 	endpoint := &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc", NetworkAddress: "127.0.0.1:0"}
 	metricsManager := metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{})
+	rpsr.smartRouterMetricsManager = metricsManager // as Start sets it, before any endpoint
 	logs, err := metrics.NewRPCConsumerLogs(metricsManager, nil, nil)
 	require.NoError(t, err)
 	options := &rpcSmartRouterStartOptions{
@@ -175,4 +176,55 @@ func episodeOf(rp *refusalPath, provider string) (open, escalated bool) {
 		return false, false
 	}
 	return true, episode.escalated
+}
+
+// A refusal episode stays open through a re-verification that decided nothing about the url: its node,
+// which refused the router's wrong key at boot, now answers 503. The pass holds the url for checks that
+// decided nothing and lists it Undecided for the refusal path (RouterRefusals), which answers no refusal
+// on it: the url keeps the state it had (Q156, MAG-6424), still refused and out of the pairing, and the
+// episode stays as it was. Read as an answer, the 503 would have closed the episode on a node that never
+// took the key.
+func TestCheckRefusals_AReverificationThatDecidesNothingKeepsTheEpisodeOpen(t *testing.T) {
+	captureLogs(t)
+	var answer atomic.Int32
+	answer.Store(http.StatusUnauthorized)
+	served := fleetTestUpstream(t)
+	flaky := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch answer.Load() {
+		case http.StatusUnauthorized:
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"invalid api key"}`))
+		case http.StatusServiceUnavailable:
+			http.Error(w, "Node temporarily unavailable", http.StatusServiceUnavailable)
+		default:
+			served.Config.Handler.ServeHTTP(w, r)
+		}
+	}))
+	t.Cleanup(flaky.Close)
+	good := fleetTestUpstream(t).URL
+	provider := &routersession.RPCStaticProviderEndpoint{
+		Name: "A", ChainID: "ETH1", ApiInterface: "jsonrpc", KeyOwner: routersession.KeyOwnerMagma,
+		NodeUrls: []common.NodeUrl{
+			{Url: good, SkipVerifications: []string{"chain-id", "pruning"}},
+			{Url: flaky.URL, SkipVerifications: []string{"chain-id", "pruning"}},
+		},
+	}
+	rpsr, key := bootRefusalTestEndpoint(t, provider)
+	server := rpsr.rpcServers[key]
+	require.NotNil(t, server)
+	open, _ := episodeOf(server.refusals, "A")
+	require.True(t, open, "setup: the boot check's 401 opens the episode")
+
+	answer.Store(http.StatusServiceUnavailable)
+	rpsr.verifyAndUpdateEpochForTest(context.Background(), rpsr.epochTimer.GetCurrentEpoch())
+	open, _ = episodeOf(server.refusals, "A")
+	require.True(t, open, "a pass that decided nothing about the url answers nothing")
+	server.refusals.mu.Lock()
+	held := server.refusals.episodes["A"].urls[flaky.URL]
+	require.NotNil(t, held)
+	byCheck, answered := held.byCheck, held.answered
+	server.refusals.mu.Unlock()
+	require.True(t, byCheck, "still held out by the check that refused it")
+	require.False(t, answered, "the 503 answers no refusal")
+	require.Equal(t, []string{good}, pairedURLsOf(server, "A"), "and the url keeps its state: refused, out of the pairing")
 }

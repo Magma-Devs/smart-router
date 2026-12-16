@@ -808,10 +808,15 @@ func decideReverification(
 		}
 
 		// Active and failing: demote only once the failure has persisted across
-		// reverifyDemoteThreshold consecutive passes (MAG-2445).
+		// reverifyDemoteThreshold consecutive passes (MAG-2445). A provider the last admission
+		// serves only as a route's last url, on urls held for checks that decided nothing, has no
+		// rotation for the grace to keep serving: a pass it fails on what it ran demotes it at once,
+		// as a held url's refusal is (recordReverified). Under the grace a node that came back on
+		// another chain kept answering the chain's clients for the passes it lasted (MAG-6424).
+		heldOnly := inputs.admissionFor != nil && inputs.admissionFor(p).ServesOnlyUndecided()
 		inputs.demoteFailStreak[streakKey]++
 		streak := inputs.demoteFailStreak[streakKey]
-		if streak < reverifyDemoteThreshold {
+		if streak < reverifyDemoteThreshold && !heldOnly {
 			healthyNames[p.Name] = struct{}{} // grace: stays paired this pass
 			utils.FormatEvent(utils.LOG_WARN, routersession.EventProviderReverified, "re-verify: active "+tier.String()+" failed but kept — under demote threshold", err,
 				append(reverifyLifecycleAttrs(inputs.rpcEndpoint, p.Name, tier, reverifyOutcomeKept),
@@ -824,6 +829,7 @@ func decideReverification(
 		utils.FormatEvent(utils.LOG_WARN, routersession.EventProviderReverified, "re-verify: demoting active "+tier.String(), err,
 			append(reverifyLifecycleAttrs(inputs.rpcEndpoint, p.Name, tier, reverifyOutcomeDemoted),
 				utils.LogAttr("consecutiveFailures", streak),
+				utils.LogAttr("servedOnlyHeldURLs", heldOnly),
 			)...)
 	}
 

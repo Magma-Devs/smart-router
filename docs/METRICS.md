@@ -1041,7 +1041,7 @@ remaining values are not to be trusted.
 
 | Metric | Type | Labels | Description |
 | --- | --- | --- | --- |
-| `smartrouter_endpoint_serving_tier` | Gauge | `spec`, `apiInterface` | Which provider tier the endpoint is serving from: `2` = primaries, `1` = degraded (backups only), `0` = dark (no healthy providers). |
+| `smartrouter_endpoint_serving_tier` | Gauge | `spec`, `apiInterface` | Which provider tier the endpoint is serving from: `2` = primaries, `1` = degraded (backups only), `0` = dark (no healthy providers). A provider admitted only on node URLs held for checks that decided nothing (a 5xx, a timeout, a 404 on a wrong path) counts as no healthy provider: it stays in the pairing, each URL asked only as a route's last URL, but nothing proves it serves (MAG-6424). |
 
 Before MAG-2525 an endpoint with no healthy provider exited the process, so a
 CrashLoopBackOff was the de-facto alert. It now boots and reports unhealthy instead,
@@ -1050,6 +1050,16 @@ not pod restarts, is the signal that a chain cannot serve**. It is republished f
 every path that mutates the live pairing (boot, background retry, periodic
 promote/demote, config reload), so it tracks the current state rather than the boot
 verdict.
+
+A provider whose every node URL is held for a check that decided nothing — the only URL of a
+chain answering 500, or 404 on a wrong path — is admitted and stays in the pairing (rulebook
+Q156): each URL is asked only as a route's last URL, so relays still reach it. The gauge counts
+it out all the same, as it did when such a check refused the URL, and the provider is published
+failing its verification (`smartrouter_provider_verification_failed`, `scope=provider`): a chain
+served only by such a provider reads `0`, and a held primary beside a backup that passes reads
+`1`. When a held check's retry passes, the URL enters rotation, the provider counts again and
+its series clears. The gauge reads verification alone: a provider in rotation whose node starts
+answering 5xx later stays counted until a re-verification fails it.
 
 Suggested alerts:
 
@@ -1078,7 +1088,7 @@ too.
 
 | Label | Values |
 | --- | --- |
-| `scope` | `provider`: the provider is out of the pairing. `service`: the provider still serves, but lost one add-on or extension: no url of it serves that service any more. `url`: the provider still serves, but one of its node urls was refused (MAG-4231 verifies every url on its own): whole when `service` is empty, else for that one service, which another url of the provider still serves. The websocket counts as a service: a ws(s) url carries only subscriptions, so a refused one is published with `service=websocket`, as `scope=service` when the provider has no ws(s) url left and `scope=url` while another still serves (MAG-3950). `none`: a check the spec gives severity `Warning` is failing; nothing was switched off. |
+| `scope` | `provider`: the provider is out of the pairing, or is admitted only on node urls held for checks that decided nothing, each a route's last url (MAG-6424): it stays in the pairing and serves no rotation, and its `check` is the first check that held its first held url. The series clears when a url's held check passes. `service`: the provider still serves, but lost one add-on or extension: no url of it serves that service any more. `url`: the provider still serves, but one of its node urls was refused (MAG-4231 verifies every url on its own): whole when `service` is empty, else for that one service, which another url of the provider still serves. The websocket counts as a service: a ws(s) url carries only subscriptions, so a refused one is published with `service=websocket`, as `scope=service` when the provider has no ws(s) url left and `scope=url` while another still serves (MAG-3950). `none`: a check the spec gives severity `Warning` is failing; nothing was switched off. |
 | `service` | The refused add-on or extension (`archive`, `debug`, ...), `websocket` for the provider's subscriptions (a refused ws(s) url, or none configured), or for `scope=none` the one the failing check covers; empty for `scope=provider`, for an http(s) url refused whole and for a basic check. |
 | `check` | The spec verification that failed (`chain-id`, `pruning`, ...), or one of: `latest-block` (the head probe before any verification), `unsupported-addon` (a node url's addons name something the spec does not define: `scope=service` with that name as `service`, while the url serves the rest; only a `standalone-addons` url that names no add-on the spec defines is refused whole), `connect` (no connection to the node), `config` (the configured urls cannot work as given: no http(s) url), `missing-url` (`service=websocket`, `scope=service`, `PartialFail`: the provider has no ws(s) url on a chain that subscribes, so it serves everything over http but subscriptions; nothing ran and no retry is scheduled, since only a config change fixes it; gauge only, never counted. It is published with `--skip-websocket-verification` too, which the helm chart sets on every router), `not-run` (the provider's verification deadline passed before this check ran; it is no strike, so a provider that serves keeps its place, and a provider out of the pairing keeps the check it last failed. Also an add-on or extension check that could not run because no provider of the chain has given a definition of the method it calls, which refuses that service on the url until the check runs, MAG-5134, and one whose check decided nothing at boot, until the check passes, MAG-6424), `rate-limited` (a provider out at boot whose only answer so far is a 429; gauge only, never counted), `unknown`. |
 | `severity` | As MAG-3950 names it: `Fail` when the failure takes a url or the provider out, `PartialFail` when it switches off only `service`, `Warning` when it switches off nothing (`scope=none`). A spec value that sets no severity takes the default for where its check sits: `Fail` for a basic check (the base collection's own, no add-on or extension), `PartialFail` for an add-on or extension check. An explicit `Fail` on an add-on check makes the add-on mandatory: its failure takes the url out. A rate-limited `Warning` check, or one the deadline never ran, is not counted: one that failed the last pass keeps its series, and a new one gets none. |

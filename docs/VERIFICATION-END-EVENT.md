@@ -64,7 +64,7 @@ line of each failing url.
 | `chain` | string | always | The listener's chain, as the spec names it: `ETH1`, `COSMOSHUB`. |
 | `api_interface` | string | always | The listener's interface, as the spec names it. |
 | `duration_ms` | number | always | Milliseconds from the start of the primary tier's verification to the end of the backup tier's. |
-| `serving_tier` | string | always | The tier the verdicts leave the listener on, as `smartrouter_endpoint_serving_tier` publishes it: `primary` (2) when a primary provider is admitted, `degraded` (1) when only backups are, `dark` (0) when none is. It is the verdicts' tier: a failure to register the providers afterwards stops the listener with an error line of its own. |
+| `serving_tier` | string | always | The tier the verdicts leave the listener on, as `smartrouter_endpoint_serving_tier` publishes it: `primary` (2) when a primary provider is admitted, `degraded` (1) when only backups are, `dark` (0) when none is. A provider admitted only on urls held for checks that decided nothing (each url in `urls_held`: a 5xx, a timeout, a body that is not the protocol's shape) is admitted and stays a route's last url, but does not count toward the tier, so `primary_admitted` can exceed what the tier counts. It is the verdicts' tier: a failure to register the providers afterwards stops the listener with an error line of its own. |
 | `primary_configured` | number | always | The primary (`direct-rpc`) providers configured for this chain and interface. |
 | `primary_admitted` | number | always | Those the verification admitted. |
 | `backup_configured` | number | always | The backup (`backup-direct-rpc`) providers configured for this chain and interface. |

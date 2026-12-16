@@ -2,6 +2,8 @@ package chainlib
 
 import (
 	"errors"
+	"maps"
+	"slices"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
@@ -63,11 +65,13 @@ func checkReason(err error) string {
 // started, a check no method definition let run. Nor is a failure that is the node's answer: a wrong
 // value, the node saying it does not know the method (a method-unknown reply, or a gRPC node's
 // reflection that does not describe it), or that it does not hold the data the check asks for (a
-// pruning check's answer). Nor a check the spec cannot build. Nor a refusal of the router (C6): any
-// failure that carries the refusal path's own reading of one (NodeRefusal: HTTP 401, 402 or 403,
-// gRPC 7 or 16, a gateway's 401, 402 or 403 in a gRPC status), the check's or the head read it
-// needed, so the two readings cannot drift; the path counts it, and the check leaves the url out as
-// the path expects (ticket 6269). A refusal the registry reads in a reply's body is one too.
+// pruning check's answer). Nor a check the spec cannot build, or whose head read it cannot build (no
+// head-read function for the url's collection, ReasonSpec): that is the spec's failure, and fails the
+// url as before. Nor a refusal of the router (C6): any failure that carries the refusal path's own
+// reading of one (NodeRefusal: HTTP 401, 402 or 403, gRPC 7 or 16, a gateway's 401, 402 or 403 in a
+// gRPC status), the check's or the head read it needed, so the two readings cannot drift; the path
+// counts it, and the check leaves the url out as the path expects (ticket 6269). A refusal the
+// registry reads in a reply's body is one too.
 func decidedNothing(err error) bool {
 	var undescribed *undescribedMethod
 	switch {
@@ -121,19 +125,58 @@ func settleInconclusive(checks []checkOutcome, unlisted map[string]string, logNa
 
 // DecidedNothing reports whether this pass admitted the provider only on node urls it holds for
 // checks that decided nothing (HeldUndecidedURLs, Q156): no url it verified for relays serves in
-// rotation, and one is so held. Re-verification reads such a pass as it reads a rate limit: a
-// provider in the pairing keeps its place and its demote count, and one out of it is not brought
-// back on it (MAG-6424). An admission no pass produced decided something.
+// rotation, one is so held, and none is held for anything else. Re-verification reads such a pass as
+// it reads a rate limit: a provider in the pairing keeps its place and its demote count, and one out
+// of it is not brought back on it (MAG-6424). A url a rate limit alone kept from answering has no
+// verdict here, as servingError reads it. A url held for want of a method definition (MAG-5134)
+// admits the provider as it did before: this pass decided that much. An admission no pass produced
+// decided something.
 func (a ProviderAdmission) DecidedNothing() bool {
+	return a.servesOnlyUndecided(false)
+}
+
+// ServesOnlyUndecided reports whether the admission leaves the provider no node url in rotation and
+// serves it only as a route's last url on urls held for checks that decided nothing about their node
+// (URLHeldUndecided: a 5xx, a timeout, a body that is not the protocol's shape, MAG-6424, or an
+// undecided check asked outside a url's methods list, MAG-5861). Such a provider stays in the pairing (Q156),
+// but nothing proves it serves: the router publishes it as failing its verification and counts it
+// out of the serving tier and the health seed, as it did when such a check refused it. A url a rate
+// limit kept from answering keeps the state the last pass gave it (KeepingThrottledFrom), so one in
+// rotation serves. A url held for want of a method definition (MAG-5134) serves the provider as it
+// did before MAG-6424. An admission no pass produced serves.
+func (a ProviderAdmission) ServesOnlyUndecided() bool {
+	return a.servesOnlyUndecided(true)
+}
+
+// HeldCheck names what holds the provider's first held node url, by position: the first check the
+// url is held for. It is the check a provider admitted only on held urls is published as failing
+// (ServesOnlyUndecided). A hold kept from an earlier admission names the check that admission held the
+// url for, so the name lasts as long as the hold. "" when no url is held.
+func (a ProviderAdmission) HeldCheck() string {
+	indices := slices.Sorted(maps.Keys(a.heldURLs))
+	for _, index := range indices {
+		if checks := a.heldURLs[index]; len(checks) > 0 {
+			return checks[0]
+		}
+	}
+	return ""
+}
+
+// servesOnlyUndecided is DecidedNothing, and with throttledServes ServesOnlyUndecided: a url a rate
+// limit alone kept from answering serves when it is in rotation.
+func (a ProviderAdmission) servesOnlyUndecided(throttledServes bool) bool {
 	undecided := false
 	for index, outcome := range a.pass {
 		if IsWebSocketURL(outcome.served.Url) {
 			continue
 		}
 		switch {
+		case a.URLRefused(index):
 		case a.URLHeldUndecided(index):
 			undecided = true
-		case a.URLRefused(index), a.URLHeld(index), a.URLThrottled(index):
+		case a.URLHeld(index):
+			return false
+		case a.URLThrottled(index) && !throttledServes:
 		default:
 			if _, keep := a.AdmittedServices(outcome.served); keep {
 				return false

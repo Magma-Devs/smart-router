@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -54,6 +55,9 @@ const (
 	upHeadUnknown = "headunknown"
 	// full ETH1 node that holds every eth_chainId until the caller gives up
 	upChainHang = "chainhang"
+	// upAnswering+"NNN" answers every request with HTTP status NNN: a node its gateway reports down
+	// (500, 503), a url on a wrong path (404)
+	upAnswering = "answering-"
 )
 
 // heldMethod is the one method a personality holds until the caller gives up.
@@ -172,6 +176,16 @@ func (u *fakeUpstreams) methods(transport, path string) []string {
 
 func (u *fakeUpstreams) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	raw, _ := io.ReadAll(r.Body)
+	if code, answering := strings.CutPrefix(u.personalityOf(r.URL.Path), upAnswering); answering {
+		u.record("http", r.URL.Path, raw)
+		status, err := strconv.Atoi(code)
+		if err != nil {
+			status = http.StatusInternalServerError
+		}
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(`{"error":"unavailable"}`))
+		return
+	}
 	switch u.personalityOf(r.URL.Path) {
 	case upHang:
 		u.record("http", r.URL.Path, raw)

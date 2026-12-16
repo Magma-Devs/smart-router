@@ -240,7 +240,8 @@ const (
 // decidedNothing does for any other check (MAG-6424).
 func readUnlisted(err error) unlistedReading {
 	switch {
-	case err == nil, IsRateLimitFailure(err), FailedCheck(err) == CheckNotRun, noMethodDefinition(err), RefusalOf(err) != nil:
+	case err == nil, IsRateLimitFailure(err), FailedCheck(err) == CheckNotRun, noMethodDefinition(err), RefusalOf(err) != nil,
+		checkReason(err) == ReasonSpec:
 		return unlistedAsIs
 	case nodeSaysMethodUnknown(err):
 		return unlistedMethodUnknown

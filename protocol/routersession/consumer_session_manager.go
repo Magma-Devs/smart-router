@@ -393,12 +393,30 @@ func (csm *ConsumerSessionManager) countByGroup(addresses []string) map[string]i
 // path. It holds only the providers that passed verification, so it describes the fleet serving now, not
 // the configured one: a provider that failed its boot verification is absent until it is re-admitted.
 func (csm *ConsumerSessionManager) ProviderGroupAssignments() map[string][]string {
+	return csm.groupAssignments(false)
+}
+
+// ProviderGroupAssignmentsInRotation is ProviderGroupAssignments for the providers in rotation alone
+// (inRotation): a provider every relay-capable url of which is out of rotation, held for a check that
+// decided nothing (MAG-6424) or for want of a method definition (MAG-5134), is asked only as a route's
+// last url. The probe that follows a pairing update blocks it, and the cross-validation capacity guard,
+// which counts the providers not blocked, leaves it out; the boot layout that predicts the guard
+// leaves it out from the start.
+func (csm *ConsumerSessionManager) ProviderGroupAssignmentsInRotation() map[string][]string {
+	return csm.groupAssignments(true)
+}
+
+func (csm *ConsumerSessionManager) groupAssignments(inRotationOnly bool) map[string][]string {
 	csm.lock.RLock()
 	defer csm.lock.RUnlock()
 	assignments := make(map[string][]string)
 	for _, addr := range csm.validAddresses {
+		cswp, ok := csm.pairing[addr]
+		if inRotationOnly && (!ok || cswp == nil || !cswp.inRotation()) {
+			continue
+		}
 		label := common.DefaultProviderGroup
-		if cswp, ok := csm.pairing[addr]; ok && cswp.GroupLabel != "" {
+		if ok && cswp.GroupLabel != "" {
 			label = cswp.GroupLabel
 		}
 		assignments[label] = append(assignments[label], addr)
@@ -454,6 +472,26 @@ func (csm *ConsumerSessionManager) BackupCountForRequest(addon string, extension
 	csm.lock.RLock()
 	defer csm.lock.RUnlock()
 	return len(csm.eligibleBackupAddresses(addon, extensions, newRelayRoute(nil, method), nil, ctx))
+}
+
+// InRotationCountsForRequest is GroupCountsForRequest and BackupCountForRequest for the providers in
+// rotation alone (inRotation), as ProviderGroupAssignmentsInRotation counts them: the candidates the
+// capacity guard counts once the probe has blocked every provider with no url in rotation (MAG-6424).
+func (csm *ConsumerSessionManager) InRotationCountsForRequest(addon string, extensions []string, method string, ctx context.Context) (primariesByGroup map[string]int, backups int) {
+	csm.lock.RLock()
+	defer csm.lock.RUnlock()
+	var primaries []string
+	for _, address := range csm.candidateAddressesForRequestLocked(addon, extensions, method, ctx) {
+		if provider := csm.pairing[address]; provider != nil && provider.inRotation() {
+			primaries = append(primaries, address)
+		}
+	}
+	for _, address := range csm.eligibleBackupAddresses(addon, extensions, newRelayRoute(nil, method), nil, ctx) {
+		if provider := csm.backupProviders[address]; provider != nil && provider.inRotation() {
+			backups++
+		}
+	}
+	return csm.countByGroup(primaries), backups
 }
 
 // ProvidersLackingURLForMethod counts the primaries, by cross-validation group (an empty label folds

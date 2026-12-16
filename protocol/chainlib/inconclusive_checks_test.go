@@ -304,3 +304,38 @@ func TestGrpcCheck_ARefusalOfTheRouterDecides(t *testing.T) {
 		})
 	}
 }
+
+// A url whose node answers its checks 503 is held for checks that decided nothing, and a real pass lists
+// it for the refusal path as Undecided, neither Refused nor carrying a refusal (RouterRefusals): the
+// reading under which the path leaves the url's refusal episode as it was, unanswered (MAG-6424, ticket
+// 6269).
+func TestValidate_A503ListsTheURLUndecidedForTheRefusalPath(t *testing.T) {
+	cf := newEthChainFetcherWithRouterErr(t, &routersession.HTTPStatusError{StatusCode: http.StatusServiceUnavailable})
+	cf.endpoint.NodeUrls = []common.NodeUrl{{Url: "http://127.0.0.1:1"}}
+	admission, err := cf.ValidateCollections(context.Background())
+	if failed, ok := FailedPass(err); ok {
+		admission = failed
+	}
+	require.True(t, admission.URLHeldUndecided(0), "setup: held for checks that decided nothing (%v)", err)
+	asked := admission.RouterRefusals()
+	require.Len(t, asked, 1)
+	require.True(t, asked[0].Undecided, "listed as held for checks that decided nothing")
+	require.False(t, asked[0].Refused)
+	require.Nil(t, asked[0].Refusal, "a 503 is no refusal of the router")
+}
+
+// A head read the spec gives the router no way to build (no GET_BLOCKNUM for the add-on asked) is the
+// spec's failure, not the node's: its reason is the spec's, so a check that needed the head decided
+// something and is never read as one that decided nothing (MAG-6424), and a check asked of a url whose
+// methods list leaves its method out reads it as is. The check is still named for the head it could
+// not read.
+func TestFetchLatestBlock_AHeadReadTheSpecCannotBuildIsTheSpecs(t *testing.T) {
+	cf := newEthChainFetcherWithRouterErr(t, nil)
+	_, err := cf.fetchLatestBlockNumVia(context.Background(), nil, cf.chainParser, []string{"no-such-addon"}, "", false)
+	require.ErrorContains(t, err, "tag function not found")
+	require.Equal(t, ReasonSpec, checkReason(err))
+	head := &VerificationFailure{Check: CheckLatestBlock, Err: fmt.Errorf("latest block unavailable: %w", err)}
+	require.False(t, decidedNothing(head), "the spec's failure decides the check")
+	require.Equal(t, ReasonNoLatestBlock, FailureReason(head), "named for the head it could not read")
+	require.Equal(t, unlistedAsIs, readUnlisted(head))
+}

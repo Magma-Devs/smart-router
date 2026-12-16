@@ -104,6 +104,15 @@ func logURLVerdicts(provider *routersession.RPCStaticProviderEndpoint, admission
 // already held stays held, one already refused stays refused, and boot holds such a url as before.
 // So does an add-on or extension an add-on check that decided nothing refused on a url: it keeps the
 // state the last admission gave it (WithUndecidedServicesOf), where boot refuses it as not run.
+//
+// A url the last admission held (for any reason: a check that decided nothing, no method definition)
+// gets no grace. The grace keeps a url that serves in rotation serving through a failing pass; a
+// held url serves no rotation, only a route's last url, and enters rotation only on a pass (rulebook
+// Part I, R-Q). A pass that refuses it on a check it ran (a wrong chain, a method the node says it
+// does not know, a node far behind) refuses it at once; its retry comes on the backoff. One that
+// refuses it only on what decided nothing (checks the deadline cut off, verdicts a retry kept) leaves
+// it held as it was (WithURLHoldsOf, Q156). The grace used to take such a url's refusal off with
+// nothing to put its hold back, so it entered rotation on the check it failed (MAG-6424).
 func (r *admissionRegistry) recordReverified(provider *routersession.RPCStaticProviderEndpoint, admission chainlib.ProviderAdmission) bool {
 	var verdicts []urlVerdict
 	// Deferred before the lock is taken, so it runs after the lock is released.
@@ -116,9 +125,17 @@ func (r *admissionRegistry) recordReverified(provider *routersession.RPCStaticPr
 		strikes = map[int]int{}
 		r.strikes[provider] = strikes
 	}
-	var graced []int
+	var graced, heldBefore []int
 	for _, index := range admission.RefusedURLs() {
 		if previous.URLRefused(index) {
+			continue
+		}
+		if previous.URLHeld(index) {
+			if admission.URLRefusalRan(index) {
+				verdicts = append(verdicts, urlVerdict{message: "refusing node url", index: index})
+			} else {
+				heldBefore = append(heldBefore, index)
+			}
 			continue
 		}
 		// A retry that kept the url's failing verdict instead of running the check again
@@ -153,7 +170,8 @@ func (r *admissionRegistry) recordReverified(provider *routersession.RPCStaticPr
 			inRotation = append(inRotation, index)
 		}
 	}
-	return r.store(provider, admission.WithoutURLRefusals(graced).WithoutURLHolds(inRotation).WithURLRefusalsOf(previous, refusedBefore).WithUndecidedServicesOf(previous))
+	return r.store(provider, admission.WithoutURLRefusals(graced).WithURLHoldsOf(previous, heldBefore).WithoutURLHolds(inRotation).
+		WithURLRefusalsOf(previous, refusedBefore).WithUndecidedServicesOf(previous))
 }
 
 // store reports whether the admitted set moved. applyReverification rebuilds a

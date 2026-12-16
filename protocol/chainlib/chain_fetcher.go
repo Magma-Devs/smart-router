@@ -323,6 +323,11 @@ type ProviderAdmission struct {
 	// could not run for want of a method definition, with the checks (MAG-5134). The router builds
 	// their endpoints held out of rotation (routersession.EndpointDisableVerificationInconclusive).
 	heldURLs map[int][]string
+	// keptUndecided are the held node urls, by position, whose hold this admission kept from an
+	// earlier one that held them only for checks that decided nothing (keepHoldOf): this pass asked
+	// them nothing that decides (a rate limit, a check the deadline cut off), so they read as held as
+	// that one read them (URLHeldUndecided, MAG-6424).
+	keptUndecided map[int]struct{}
 	// pass is every verdict the admission was computed from, per node url by position.
 	// A retry re-runs only the checks it is due for and keeps the rest from it
 	// (ValidateCollectionsAgain). Nil when no pass ran: a test's or a config error's.
@@ -746,6 +751,29 @@ func (a *ProviderAdmission) holdURL(index int, checks []string) {
 	a.heldURLs[index] = slices.Clone(checks)
 }
 
+// keepHoldOf holds the node url at index as previous held it, for the same checks, and reads it as
+// previous read it: held only for checks that decided nothing, or not (keptUndecided). A url previous
+// did not hold is left as it is.
+func (a *ProviderAdmission) keepHoldOf(previous ProviderAdmission, index int) {
+	checks, held := previous.heldURLs[index]
+	if !held {
+		return
+	}
+	a.holdURL(index, checks)
+	if previous.URLHeldUndecided(index) {
+		if a.keptUndecided == nil {
+			a.keptUndecided = map[int]struct{}{}
+		}
+		a.keptUndecided[index] = struct{}{}
+	}
+}
+
+// dropHold lets the node url at index out of its hold.
+func (a *ProviderAdmission) dropHold(index int) {
+	delete(a.heldURLs, index)
+	delete(a.keptUndecided, index)
+}
+
 // URLHeld reports whether the node url at this position is admitted but held out of rotation: a
 // check that would cost it something could not run, for want of a method definition no provider of
 // the chain has given (MAG-5134), or decided nothing (Q156: a 5xx, a timeout, a body that is not the
@@ -778,9 +806,13 @@ func (a ProviderAdmission) AwaitsDefinition() bool {
 }
 
 // heldUndecidedOnly reports whether every check that holds the url at index is one that decided
-// nothing (checkOutcome.undecided). A hold kept from an earlier pass, for a url this
-// pass did not ask, is not: this pass has no verdict to tell why it holds.
+// nothing (checkOutcome.undecided). A hold kept from an earlier admission, for a url this pass
+// asked nothing that decides, is one when that admission read it so (keptUndecided); else it is
+// not: this pass has no verdict to tell why it holds.
 func (a ProviderAdmission) heldUndecidedOnly(index int, checks []string) bool {
+	if _, kept := a.keptUndecided[index]; kept {
+		return true
+	}
 	if index >= len(a.pass) {
 		return false
 	}
@@ -834,7 +866,7 @@ func (a ProviderAdmission) URLHold(index int) error {
 func (a ProviderAdmission) WithoutURLHolds(indices []int) ProviderAdmission {
 	kept := a.WithoutURLRefusals(nil)
 	for _, index := range indices {
-		delete(kept.heldURLs, index)
+		kept.dropHold(index)
 	}
 	return kept
 }
@@ -845,8 +877,21 @@ func (a ProviderAdmission) WithoutURLHolds(indices []int) ProviderAdmission {
 func (a ProviderAdmission) WithURLRefusalsOf(previous ProviderAdmission, indices []int) ProviderAdmission {
 	kept := a.WithoutURLRefusals(nil)
 	for _, index := range indices {
-		delete(kept.heldURLs, index)
+		kept.dropHold(index)
 		kept.refuseURL(index, previous.URLRefusal(index))
+	}
+	return kept
+}
+
+// WithURLHoldsOf keeps the node urls at these positions held, for the checks previous held them
+// for, and drops this pass's refusal of them: a url held before, that a re-verification refuses only
+// on what decided nothing about it (checks the deadline cut off, verdicts a retry kept;
+// URLRefusalRan), keeps its state, as one a rate limit kept from answering does
+// (KeepingThrottledFrom; Q156, MAG-6424).
+func (a ProviderAdmission) WithURLHoldsOf(previous ProviderAdmission, indices []int) ProviderAdmission {
+	kept := a.WithoutURLRefusals(indices)
+	for _, index := range indices {
+		kept.keepHoldOf(previous, index)
 	}
 	return kept
 }
@@ -1062,9 +1107,9 @@ func (a ProviderAdmission) KeepingThrottledFrom(previous ProviderAdmission) Prov
 		if previousCause, refused := previous.refusedURLs[index]; refused {
 			kept.refuseURL(index, previousCause)
 		}
-		// None of its checks ran, so a url held out of rotation stays held.
-		if checks, held := previous.heldURLs[index]; held && !kept.URLRefused(index) {
-			kept.holdURL(index, checks)
+		// None of its checks ran, so a url held out of rotation stays held, as it was held.
+		if !kept.URLRefused(index) {
+			kept.keepHoldOf(previous, index)
 		}
 		if kept.throttledURLs == nil {
 			kept.throttledURLs = map[int]error{}
@@ -1119,6 +1164,12 @@ func (a ProviderAdmission) refusals() ProviderAdmission {
 	}
 	for index, checks := range a.heldURLs {
 		copied.holdURL(index, checks)
+	}
+	for index := range a.keptUndecided {
+		if copied.keptUndecided == nil {
+			copied.keptUndecided = map[int]struct{}{}
+		}
+		copied.keptUndecided[index] = struct{}{}
 	}
 	return copied
 }
@@ -2512,8 +2563,10 @@ func (cf *ChainFetcher) fetchLatestBlockNumVia(ctx context.Context, router Chain
 	defer func() { err = refusedBy(refusal, err) }()
 	parsing, apiCollection, ok := chainParser.GetParsingByTagForCollection(spectypes.FUNCTION_TAG_GET_BLOCKNUM, addons, internalPath, allowBaseFallback)
 	tagName := spectypes.FUNCTION_TAG_GET_BLOCKNUM.String()
+	// A read the spec gives the router no way to build is the spec's failure, not the node's: it
+	// decided something, as a check the spec cannot build does (ReasonSpec, decidedNothing; MAG-6424).
 	if !ok {
-		return spectypes.NOT_APPLICABLE, utils.FormatError(tagName+" tag function not found", nil, []utils.Attribute{{Key: "chainID", Value: cf.endpoint.ChainID}, {Key: "APIInterface", Value: cf.endpoint.ApiInterface}}...)
+		return spectypes.NOT_APPLICABLE, failedFor(ReasonSpec, utils.FormatError(tagName+" tag function not found", nil, []utils.Attribute{{Key: "chainID", Value: cf.endpoint.ChainID}, {Key: "APIInterface", Value: cf.endpoint.ApiInterface}}...))
 	}
 	collectionData := apiCollection.CollectionData
 	var craftData *CraftData
@@ -2524,7 +2577,7 @@ func (cf *ChainFetcher) fetchLatestBlockNumVia(ctx context.Context, router Chain
 	}
 	chainMessage, err := CraftChainMessage(parsing, collectionData.Type, chainParser, craftData, cf.ChainFetcherMetadata())
 	if err != nil {
-		return spectypes.NOT_APPLICABLE, utils.FormatError(tagName+" failed creating chainMessage", err, []utils.Attribute{{Key: "chainID", Value: cf.endpoint.ChainID}, {Key: "APIInterface", Value: cf.endpoint.ApiInterface}}...)
+		return spectypes.NOT_APPLICABLE, failedFor(ReasonSpec, utils.FormatError(tagName+" failed creating chainMessage", err, []utils.Attribute{{Key: "chainID", Value: cf.endpoint.ChainID}, {Key: "APIInterface", Value: cf.endpoint.ApiInterface}}...))
 	}
 	reply, proxyUrl, chainId, err := router.SendNodeMsg(ctx, chainMessage, nil)
 	if refusal = sendRefusal(err); err == nil {

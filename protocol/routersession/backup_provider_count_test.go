@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/stretchr/testify/require"
@@ -144,4 +145,34 @@ func TestUntriedProvidersForRequest(t *testing.T) {
 	require.Empty(t, primaries, "a busy primary is not offered")
 	require.Empty(t, backupsLeft, "nor a busy backup")
 	require.False(t, backupTried, "and a busy backup is not one the request reached")
+}
+
+// TestInRotationCounts_AProviderWhoseURLsAreAllHeldCountsOut pins the layout the boot logs and the route
+// shortfalls it warns of (MAG-6424): a provider every url of which is held for a check that decided
+// nothing stays paired, a route's last url, but is in no rotation. ProviderGroupAssignmentsInRotation and
+// InRotationCountsForRequest leave it out, as the capacity guard does once a relay finds no url of it in
+// rotation and blocks it; until then ProviderGroupAssignments and the guard's own counts still hold it.
+func TestInRotationCounts_AProviderWhoseURLsAreAllHeldCountsOut(t *testing.T) {
+	csm := createConsumerSessionManagerWithMetrics(nil)
+	primaries := createNamedPairingList("primary-a", "primary-b", "primary-c")
+	primaries[0].GroupLabel, primaries[1].GroupLabel, primaries[2].GroupLabel = "east", "east", "west"
+	backups := createNamedPairingList("backup-a", "backup-b")
+	for _, provider := range []*ConsumerSessionsWithProvider{primaries[2], backups[1]} {
+		for _, endpoint := range provider.Endpoints {
+			require.True(t, endpoint.AddStateReason(EndpointDisableVerificationInconclusive, time.Now(), 0))
+		}
+	}
+	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, primaries, backups))
+	ctx := context.Background()
+
+	require.Equal(t, map[string][]string{"east": {"primary-a", "primary-b"}, "west": {"primary-c"}}, csm.ProviderGroupAssignments(),
+		"primary-c is paired")
+	require.Equal(t, map[string][]string{"east": {"primary-a", "primary-b"}}, csm.ProviderGroupAssignmentsInRotation(),
+		"but in no rotation")
+	byGroup, inRotationBackups := csm.InRotationCountsForRequest("", nil, "", ctx)
+	require.Equal(t, map[string]int{"east": 2}, byGroup)
+	require.Equal(t, 1, inRotationBackups, "backup-b's only url is held")
+	require.Equal(t, map[string]int{"east": 2, "west": 1}, csm.GroupCountsForRequest("", nil, "", ctx),
+		"the guard counts primary-c until a relay blocks it")
+	require.Equal(t, 2, csm.BackupCountForRequest("", nil, "", ctx))
 }
