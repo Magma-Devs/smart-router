@@ -2,11 +2,14 @@ package chainlib
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 
@@ -392,6 +395,66 @@ func TestValidate_AnAccessDeniedReplyWithNoRefusalStatusHoldsTheURL(t *testing.T
 	}
 	require.False(t, admission.URLRefused(0), "%v", admission.URLRefusal(0))
 	require.True(t, admission.URLHeld(0))
+}
+
+// xrplCheckSpec is an XRP Ledger spec with its chain-id and pruning checks, as the XRP spec has them.
+const xrplCheckSpec = `{"proposal":{"specs":[
+{"index":"XRP","name":"Ripple Mainnet","enabled":true,"block_distance_for_finalized_data":4,"blocks_in_finalization_proof":3,"average_block_time":4000,"allowed_block_lag_for_qos_sync":3,"imports":[],
+ "api_collections":[{"enabled":true,"collection_data":{"api_interface":"jsonrpc","internal_path":"","type":"POST","add_on":""},
+  "apis":[
+   {"name":"ledger","block_parsing":{"parser_arg":["0","ledger_index"],"parser_func":"PARSE_CANONICAL","default_value":"validated"},"compute_units":20,"enabled":true,"category":{"deterministic":true,"stateful":0}},
+   {"name":"server_info","block_parsing":{"parser_arg":[""],"parser_func":"EMPTY"},"compute_units":10,"enabled":true,"category":{"deterministic":false,"stateful":0}}],
+  "parse_directives":[
+   {"function_tag":"GET_BLOCK_BY_NUM","function_template":"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ledger\",\"params\":[{\"ledger_index\":\"%d\",\"transactions\":false}]}","result_parsing":{"parser_arg":["0","ledger","ledger_hash"],"parser_func":"PARSE_CANONICAL"},"api_name":"ledger"},
+   {"function_tag":"GET_BLOCKNUM","function_template":"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ledger\",\"params\":[{\"ledger_index\":\"validated\",\"transactions\":false}]}","result_parsing":{"parser_arg":["0","ledger","ledger_index"],"parser_func":"PARSE_CANONICAL"},"api_name":"ledger"}],
+  "verifications":[
+   {"name":"chain-id","parse_directive":{"function_template":"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server_info\",\"params\":[{\"counters\":false}]}","function_tag":"VERIFICATION","result_parsing":{"parser_arg":["0","info","network_id"],"parser_func":"PARSE_CANONICAL"},"api_name":"server_info"},"values":[{"expected_value":"0"}]},
+   {"name":"pruning","parse_directive":{"function_tag":"GET_BLOCK_BY_NUM"},"values":[{"latest_distance":500}]}]}]}
+]}}`
+
+// An XRP Ledger node answers a command it refuses the caller inside the result, under HTTP 200:
+// noPermission (an admin-only command) or forbidden (the caller is barred). The registry reads both
+// as access denied, but neither carries a refusal status (C6 is status-only, R-0.2), and the refusal
+// path does not count them: an error reply that is not method-unknown, so the check decided nothing
+// and the url is held (Q156). unknownCmd is the node saying it does not know the method, and still
+// refuses the url.
+func TestValidate_AnXRPLRefusalInsideTheResultHoldsTheURL(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "ripple.json"), []byte(xrplCheckSpec), 0o600))
+	spec, err := specutils.GetSpecFromLocalDirs([]string{dir}, "XRP")
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		errName string
+		message string
+		held    bool
+	}{
+		{"noPermission", "You don't have permission for this command.", true},
+		{"forbidden", "Bad credentials.", true},
+		{"unknownCmd", "Unknown method.", false},
+	} {
+		t.Run(tc.errName, func(t *testing.T) {
+			chainParser, err := NewChainParser(spectypes.APIInterfaceJsonRPC)
+			require.NoError(t, err)
+			chainParser.SetSpec(spec)
+			body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{"error": tc.errName, "error_message": tc.message, "status": "error"}})
+			require.NoError(t, err)
+			cf := &ChainFetcher{
+				endpoint:    &routersession.RPCProviderEndpoint{ChainID: "XRP", ApiInterface: spectypes.APIInterfaceJsonRPC, NodeUrls: []common.NodeUrl{{Url: "http://127.0.0.1:1"}}},
+				chainRouter: statusReplyRouter{status: http.StatusOK, body: string(body)},
+				chainParser: chainParser,
+			}
+			admission, _ := cf.ValidateCollections(context.Background())
+			require.Len(t, admission.pass, 1)
+			for _, check := range admission.pass[0].checks {
+				require.Nil(t, RefusalOf(check.err), "%s: no refusal status", check.verification.Name)
+				if tc.held && check.verification.Name == "chain-id" {
+					require.Equal(t, common.RouterErrorNodeAccessDenied, answerVerdict(check.err), "the registry reads access denied")
+				}
+			}
+			require.Equal(t, tc.held, admission.URLHeld(0))
+			require.Equal(t, !tc.held, admission.URLRefused(0), "%v", admission.URLRefusal(0))
+		})
+	}
 }
 
 // A REST 2xx whose body is not JSON is not the protocol's shape: the check learned nothing about the
