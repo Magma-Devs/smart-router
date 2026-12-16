@@ -121,3 +121,45 @@ func TestRefusalPath_AServedListenerReadsItsPollsAndEndsTheEpisode_MAG6269(t *te
 		return !open
 	}, 10*time.Second, 50*time.Millisecond, "the clean poll answers the url's refusal and the probe loop ends the episode")
 }
+
+// A url whose methods list leaves out the latest-block read has no head poll of its own while another
+// url of its provider reads the head (it is not tracked by design), and the router's own traffic to
+// it keeps to its list. A client's request it refuses is counted and opens the episode, through the
+// real CreateSmartRouterEndpoint and ServeRPCRequests, but sends it no probe: the probe is the
+// latest-block read, which its list leaves out, and a refused probe would leave the url out of
+// rotation with no poll to bring it back.
+func TestRefusalPath_AURLWhoseMethodsListLeavesOutTheHeadReadIsNotProbed_MAG6269(t *testing.T) {
+	sibling := newListedNode(t, upArchive)
+	restricted := newListedNode(t, upArchive, "eth_call")
+	server := bootETH1Endpoint(t, []*routersession.RPCStaticProviderEndpoint{{
+		Name: "listed-provider", ChainID: "ETH1", ApiInterface: "jsonrpc",
+		NodeUrls: []common.NodeUrl{
+			{Url: restricted.url, Methods: []string{"eth_call"}},
+			{Url: sibling.url},
+		},
+	}}, nil, nil)
+	require.Eventually(t, func() bool {
+		state, _, _ := server.endpointChainTrackerManager.GetTrackerState(restricted.url)
+		return state == endpointstate.EndpointChainTrackerNotTrackedByDesign
+	}, 10*time.Second, 20*time.Millisecond, "the restricted url has no head poll of its own")
+
+	// The vendor now refuses the router on the restricted url, whatever the method.
+	restricted.failWith("eth_call", http.StatusForbidden)
+	restricted.failWith("eth_blockNumber", http.StatusForbidden)
+	require.Eventually(t, func() bool {
+		// The provider's eth_call goes to the url its list names: the client may get the refusal.
+		_ = relayMethodStatus(t, server, "eth_call", ethCallParams, nil)
+		open, _ := episodeOf(server.refusals, "listed-provider")
+		return open
+	}, 10*time.Second, 20*time.Millisecond, "a client's eth_call the url refused opens the episode")
+	server.refusals.probes.Wait()
+
+	require.Zero(t, restricted.counts()["eth_blockNumber"], "the url is not probed with a method its list leaves out")
+	_, escalated := episodeOf(server.refusals, "listed-provider")
+	require.False(t, escalated, "no probe, so none refused")
+	for _, ep := range server.directRPCEndpoints() {
+		if ep.Endpoint.NetworkAddress == restricted.url {
+			require.True(t, ep.Endpoint.IsEnabled(), "the url stays in rotation")
+		}
+	}
+}

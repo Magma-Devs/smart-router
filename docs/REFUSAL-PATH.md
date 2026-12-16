@@ -15,7 +15,8 @@ refusing, so it does not keep taking a first pick that always costs the request 
   a re-verification and a subscription (below).
 - **The url is probed at once.** The probe is the read the url's tracker polls with: the cheapest
   read for its interface and internal path, never the refused request. One probe is in flight per
-  url at a time, whatever the number of refusals.
+  url at a time, whatever the number of refusals. A url the router does not track by design is
+  never probed (below).
   - **Answered:** the url stays in rotation. The next client refusal sends the next probe.
   - **Refused:** the url leaves rotation, `rpc_endpoint_url_out_of_rotation{reason="access-refused"}`,
     and the provider's episode escalates. The provider's other urls stay unless they refuse too.
@@ -36,7 +37,8 @@ It ends in one of two ways (rulebook Part I R-I):
 
 - every url it refused has answered a probe or a poll since its last refusal, and no refusal from
   the provider arrived for the quiet window, `--refusal-episode-quiet-window` (default 10m, the
-  rulebook's "Refusal episode quiet window"; 0 or less keeps the default); or
+  rulebook's "Refusal episode quiet window"; 0 or less keeps the default). A url the router does
+  not track by design is neither probed nor polled, so for it the quiet window alone counts; or
 - every url it refused is out for faults (an ejection for another reason), held out by a check
   (`verification-inconclusive`), refused by a check for another reason, or gone from the pairing
   (removed from the configuration, or its provider demoted by a re-verification). This way needs no
@@ -136,8 +138,11 @@ contract for `schema` 1.
 - A url the pass keeps whose refused check (an add-on or a Warning check) is asked only by the
   periodic pass, every 15 min, opens an episode at each pass that ends 10 min later under the
   default quiet window, so its warning opens and resolves once per pass.
-- A url whose spec has no latest-block read cannot be probed, so a client refusal opens the episode
-  and counts, but never ejects it. Its polls cannot run either.
+- A url the router does not track by design is never probed: its served collections declare no
+  latest-block read, or its `methods` list leaves the read out while another url of its provider
+  reads the head. It has no polls, so a refused probe would leave it out of rotation with nothing to
+  bring it back, and the probe would send it a method its list leaves out. A refusal on it counts
+  and opens the episode, but never ejects it.
 - While a url is ejected, its tracker polls stand in for the rulebook's probe backoff (30 s,
   doubling to 30 min): each poll is a cheap read, and a refused one keeps the episode open.
 - The rulebook's `smartrouter_url_state` and `smartrouter_url_rotation_changes_total` are not on

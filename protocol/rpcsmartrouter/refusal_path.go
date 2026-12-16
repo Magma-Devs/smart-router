@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -35,14 +36,16 @@ import (
 //     (smartrouter_provider_refusal_episode{state="open"}), which the warning alert reads.
 //   - The url is probed at once, one probe in flight per url: the cheapest read for its interface
 //     and internal path, the latest-block read its tracker polls with, never the refused request.
+//     A url not tracked by design has no polls to bring it back, and is never probed.
 //   - Probe refused: the url leaves rotation (EndpointDisableAccessRefused) and the episode
 //     escalates (state="escalated", the critical alert). Probe answered: the url stays. Anything
 //     else: no change; the next client refusal, or a refused poll, sends the next probe.
 //   - The way back is the fault ejection's: healthy polls, then the probation a probe re-enable
 //     starts (Endpoint.RecordProbeVerdict). A refusal on an url already out sends no probe and
 //     changes nothing on it.
-//   - An episode ends when every url it refused has answered since its last refusal and no refusal
-//     from the provider arrived for the quiet window (--refusal-episode-quiet-window); or, at once,
+//   - An episode ends when every url it refused has answered since its last refusal (nothing can
+//     answer a url not tracked by design, so it counts as answered) and no refusal from the
+//     provider arrived for the quiet window (--refusal-episode-quiet-window); or, at once,
 //     when every url it refused is out for faults, removed by a check or gone from the pairing
 //     (removed from the configuration, or its provider demoted by a re-verification). It escalates
 //     once, on the first refused probe.
@@ -158,6 +161,9 @@ type refusalPath struct {
 	probeTimeout time.Duration
 	// quietWindow is how long the provider goes without a refusal before its episode can end.
 	quietWindow time.Duration
+	// untrackedByDesign is the listener's EndpointMonitor.IsUntrackedByDesign, once the monitor
+	// exists (setUntrackedByDesign); until then every url reads as tracked.
+	untrackedByDesign atomic.Pointer[func(url string) bool]
 
 	mu       sync.Mutex
 	episodes map[string]*refusalEpisode
@@ -200,6 +206,8 @@ func (rp *refusalPath) observe(r refusal) {
 		r.keyOwner = routersession.KeyOwnerUnknown
 	}
 	url := r.url
+	// Read before mu: the monitor answers under its own lock.
+	untracked := r.endpoint != nil && r.source != refusalSourceProbe && rp.untracked(url)
 	statusText := strconv.Itoa(r.status)
 	if rp.metrics != nil {
 		rp.metrics.RecordProviderAccessRefused(rp.spec, rp.apiInterface, r.provider, url, r.source, statusText)
@@ -251,6 +259,14 @@ func (rp *refusalPath) observe(r refusal) {
 		// The probe's own refusal is the probe's verdict, not a reason for another. A url already
 		// out of rotation is not probed: its polls are its way back (rulebook Part I R-I, "a refusal
 		// on an ejected url does not reset its probe backoff").
+		return
+	}
+	if untracked {
+		// A url not tracked by design has no polls, so nothing would bring it back once a refused
+		// probe took it out; and when its methods list leaves the latest-block read out, the probe
+		// would ask it a method the router's own traffic must not send it. It is not probed: its
+		// refusals are counted and keep its episode open, and the quiet window alone ends it
+		// (expire).
 		return
 	}
 	if _, inFlight := rp.probing[r.endpoint]; inFlight {
@@ -385,12 +401,18 @@ func (rp *refusalPath) expire() {
 	// Read before mu: the listener's urls come from the session manager, under its own lock.
 	var inPairing map[*routersession.Endpoint]struct{}
 	paired := map[providerURL]*routersession.Endpoint{}
+	// A url in the pairing that is not tracked by design: it can be neither probed nor polled, so
+	// nothing answers its refusal (observe).
+	untracked := map[string]bool{}
 	if rp.endpoints != nil {
 		inPairing = map[*routersession.Endpoint]struct{}{}
 		for _, ep := range rp.endpoints() {
 			if ep != nil && ep.Endpoint != nil {
 				inPairing[ep.Endpoint] = struct{}{}
 				paired[providerURL{ep.ProviderAddress, ep.Endpoint.NetworkAddress}] = ep.Endpoint
+				if rp.untracked(ep.Endpoint.NetworkAddress) {
+					untracked[ep.Endpoint.NetworkAddress] = true
+				}
 			}
 		}
 	}
@@ -416,9 +438,13 @@ func (rp *refusalPath) expire() {
 		}
 		var reason string
 		switch {
-		case everyRefusedURL(episode, func(held *refusedURL) bool { return refusedURLGone(held, inPairing) }):
+		case everyRefusedURL(episode, func(_ string, held *refusedURL) bool { return refusedURLGone(held, inPairing) }):
 			reason = "out for another reason"
-		case now.Sub(episode.lastRefusal) >= rp.quietWindow && everyRefusedURL(episode, func(held *refusedURL) bool { return held.answered }):
+		case now.Sub(episode.lastRefusal) >= rp.quietWindow && everyRefusedURL(episode, func(url string, held *refusedURL) bool {
+			// A url in the pairing that is not tracked by design has nothing to answer it: the
+			// quiet window alone ends its part.
+			return held.answered || (!held.byCheck && untracked[url])
+		}):
 			reason = "answered and quiet"
 		default:
 			continue
@@ -437,13 +463,33 @@ func (rp *refusalPath) expire() {
 }
 
 // everyRefusedURL says every url episode holds satisfies holds.
-func everyRefusedURL(episode *refusalEpisode, holds func(*refusedURL) bool) bool {
-	for _, held := range episode.urls {
-		if !holds(held) {
+func everyRefusedURL(episode *refusalEpisode, holds func(url string, held *refusedURL) bool) bool {
+	for url, held := range episode.urls {
+		if !holds(url, held) {
 			return false
 		}
 	}
 	return true
+}
+
+// setUntrackedByDesign hands the path the listener's EndpointMonitor.IsUntrackedByDesign: a url it
+// names has no tracker on purpose (its served collections declare no latest-block read, or its
+// methods list leaves the read out while another url of its provider reads the head), so it is
+// never probed, and the quiet window alone ends its part of an episode.
+func (rp *refusalPath) setUntrackedByDesign(untracked func(url string) bool) {
+	if rp == nil || untracked == nil {
+		return
+	}
+	rp.untrackedByDesign.Store(&untracked)
+}
+
+// untracked says url is not tracked by design, as setUntrackedByDesign was told; false before.
+func (rp *refusalPath) untracked(url string) bool {
+	if rp == nil {
+		return false
+	}
+	untracked := rp.untrackedByDesign.Load()
+	return untracked != nil && (*untracked)(url)
 }
 
 // inPairingHas says endpoint is one of the listener's endpoints in the pairing; every endpoint is
@@ -655,7 +701,7 @@ func grpcRefusal(code int, message string) (statusCode int, body []byte, refused
 
 // refusalProbe is the server's probe: the latest-block read the url's tracker polls with, built for
 // the url's interface and internal path the same way (endpointstate.EndpointPoller), and sent once.
-// A url whose spec has no latest-block read cannot be probed: the probe fails, which is no change.
+// A url not tracked by design is never asked it (observe).
 func (rpcss *RPCSmartRouterServer) refusalProbe(ctx context.Context, endpoint *routersession.Endpoint, conn routersession.DirectRPCConnection) error {
 	_, err := endpointstate.NewEndpointPoller(endpoint, conn, rpcss.chainParser, rpcss.listenEndpoint.ChainID, rpcss.listenEndpoint.ApiInterface).FetchLatestBlockNum(ctx)
 	return err

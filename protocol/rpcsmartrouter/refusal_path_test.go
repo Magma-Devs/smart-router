@@ -405,6 +405,34 @@ func TestRefusalPath_APairingRebuildKeepsTheEpisodeOpen_MAG6269(t *testing.T) {
 	require.Empty(t, m.series())
 }
 
+// A url the listener does not track by design (its served collections declare no latest-block read,
+// or its methods list leaves the read out) has no polls, so a refused probe would leave it out with
+// nothing to bring it back. It is not probed: a refusal on it still counts and opens the episode,
+// and with nothing that can answer it, the quiet window alone ends the episode.
+func TestRefusalPath_AURLNotTrackedByDesign_MAG6269(t *testing.T) {
+	m := newFakeRefusalMetrics()
+	endpoint, conn := refusalTestEndpoint(t, "https://node-a.example")
+	listed := []*routersession.EndpointWithDirectConnection{{Endpoint: endpoint, DirectConnection: conn, ProviderAddress: "A", KeyOwner: routersession.KeyOwnerMagma}}
+	p := &fakeProber{answer: refused403}
+	rp, clock := newTestRefusalPath(m, p, func() []*routersession.EndpointWithDirectConnection { return listed })
+	rp.setUntrackedByDesign(func(url string) bool { return url == endpoint.NetworkAddress })
+
+	rp.observe(clientRefusal("A", endpoint, conn, http.StatusForbidden))
+	rp.probes.Wait()
+	require.Zero(t, p.calls.Load(), "the url is not probed")
+	require.True(t, endpoint.IsEnabled(), "and stays in rotation")
+	require.Equal(t, []string{"A/magma/open"}, m.series(), "the refusal opens the episode")
+
+	clock.Advance(common.DefaultRefusalEpisodeQuietWindow - time.Second)
+	rp.observe(clientRefusal("A", endpoint, conn, http.StatusForbidden))
+	clock.Advance(common.DefaultRefusalEpisodeQuietWindow - time.Second)
+	rp.expire()
+	require.Equal(t, []string{"A/magma/open"}, m.series(), "a refusal inside the window keeps it open")
+	clock.Advance(time.Second)
+	rp.expire()
+	require.Empty(t, m.series(), "no refusal for the quiet window: the episode ends")
+}
+
 // The quiet window is --refusal-episode-quiet-window: a set window is honoured, 0 or less is the 10m
 // default.
 func TestRefusalPath_QuietWindowSetting_MAG6269(t *testing.T) {
