@@ -2662,9 +2662,9 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 		}).stamp(analytics)
 	}()
 
-	// A batch that holds a write and a request that needs an add-on no write in it needs is refused
-	// before anything is sent (MAG-5953): the write's reply says it was not sent, and each request's
-	// tells the client to send the write in its own request.
+	// A batch that holds a write and takes an add-on a write in it does not need is refused before
+	// anything is sent (MAG-5953, MAG-6398): each write's reply says it was not sent, and each
+	// request's tells the client to send the write in its own request.
 	if rpcss.refusesWriteBatchForAddOn(protocolMessage) {
 		cause = errBatchHoldsAWriteAndAnAddOnRequest
 		notSent := writeVerdict{outcome: writeOutcomeNotSent}
