@@ -697,13 +697,14 @@ const (
 	noProviderAnswerNotSentMessage    = "No provider answered - this transaction was not sent."
 )
 
-// errBatchHoldsAWriteAndAnAddOnRequest is why a batch that holds a write and a request that needs an
-// add-on no write in it needs is refused before anything is sent (refusesWriteBatchForAddOn).
-var errBatchHoldsAWriteAndAnAddOnRequest = errors.New("a batch that holds a write and a request that needs an add-on no write in it needs is refused")
+// errBatchHoldsAWriteAndAnAddOnRequest is why a batch that holds a write and takes an add-on that a
+// write in it does not need is refused before anything is sent (refusesWriteBatchForAddOn).
+var errBatchHoldsAWriteAndAnAddOnRequest = errors.New("a batch that holds a write and takes an add-on a write in it does not need is refused")
 
 // refusesWriteBatchForAddOn reports whether protocolMessage is a JSON-RPC or Tendermint RPC batch that
-// holds a write and takes an add-on, one a request in it needs, that no write in it needs. Such a
-// batch is refused before anything is sent (MAG-5953), with refusedWriteBatchReply.
+// holds a write and takes an add-on, one a request in it needs, that a write in it does not need. A
+// batch that holds a write takes an add-on only when every write in it needs that add-on; any other
+// is refused before anything is sent (MAG-5953, MAG-6398), with refusedWriteBatchReply.
 //
 // Each request is read as the parser recorded it when it parsed the batch (BatchElements): no
 // request is parsed again.
@@ -720,11 +721,11 @@ func (rpcss *RPCSmartRouterServer) refusesWriteBatchForAddOn(protocolMessage cha
 		return false
 	}
 	for _, element := range elements {
-		if element.Write && element.AddOn == addon {
-			return false
+		if element.Write && element.AddOn != addon {
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 // refusedWriteBatchSentence is the one sentence of refusedWriteBatchReply.

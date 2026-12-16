@@ -318,11 +318,11 @@ func TestWriteBatchReply_ABatchWithNoIDGetsNoBody(t *testing.T) {
 	}
 }
 
-// The body alone triggers the add-on refusal: a batch that holds a write and a request that needs an
-// add-on no write in it needs is refused before any provider is asked. The refusal is Part I R-C's
-// for a refused batch (Avi's ruling of 12-09 on ticket 5953): HTTP 400, one REQUEST_REFUSED object
-// under id null with write_outcome not_sent, and Router-Write-Outcome with one value per request of
-// the batch, the notification included: not_sent for the write, - for each read.
+// The body alone triggers the add-on refusal: a batch that holds a write and takes an add-on the
+// write does not need is refused before any provider is asked. The refusal is Part I R-C's for a
+// refused batch (Avi's ruling of 12-09 on ticket 5953): HTTP 400, one REQUEST_REFUSED object under id
+// null with write_outcome not_sent, and Router-Write-Outcome with one value per request of the batch,
+// the notification included: not_sent for the write, - for each read.
 func TestWriteBatchReply_TheAddOnRefusalIsOneObjectUnderIDNull(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()

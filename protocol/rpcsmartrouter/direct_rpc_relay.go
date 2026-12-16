@@ -851,13 +851,19 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 		}
 	}
 
-	// STEP 4: Check response for errors using chainMessage (with actual HTTP status). A request of
+	// STEP 4: Check response for errors using chainMessage (with actual HTTP status). A batch reply is
+	// walked once for both its verdict and whether an element failed beside a success (MAG-5810,
+	// MAG-5061 item 3); any other reply is read by CheckResponseError alone. A request of
 	// notifications alone asks for no reply (wireRequest.onlyNotifications): a 2xx with an empty body is
 	// the node's answer to it, not a malformed reply, so it scores no node error and is not asked again.
-	hasError, errorMessage := false, ""
+	hasError, errorMessage, hasFailedBatchElement := false, "", false
 	answeredNotifications := wire.onlyNotifications() && statusCode >= 200 && statusCode < 300 && len(bytes.TrimSpace(responseData)) == 0
 	if !answeredNotifications {
-		hasError, errorMessage = chainMessage.CheckResponseError(responseData, statusCode)
+		var isBatch bool
+		hasError, errorMessage, hasFailedBatchElement, isBatch = chainlib.CheckBatchResponse(chainMessage, responseData, statusCode)
+		if !isBatch {
+			hasError, errorMessage = chainMessage.CheckResponseError(responseData, statusCode)
+		}
 	}
 	// 401, 402 and 403 are the provider refusing the router, whatever the body holds (rulebook Part
 	// IV, 3.1; MAG-5248 item 1): a node error, read below as such even when the body looks like an
@@ -919,6 +925,8 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 		},
 		IsNodeError: isNodeError,
 	}
+	// reading is the batch reply read element by element, when the sender read it so.
+	var reading *common.BatchReading
 	if unpaired != nil {
 		markUnpairedReply(result, unpaired)
 	} else if hasError {
@@ -927,7 +935,7 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 		// A batch reply is read element by element, and its worst element is the attempt's kind
 		// (rulebook Part I R-O; MAG-5248 item 8): the rows above read only the elements' joined text.
 		if !uriGET {
-			fileBatchReplyByElements(result, chainMessage, d.chainScope(), rows, statusCode, requestData, responseData)
+			reading = fileBatchReplyByElements(result, chainMessage, d.chainScope(), rows, statusCode, requestData, responseData)
 		}
 		// CometBFT answers a client's Tendermint GET with the JSON-RPC error a POST gets inside a
 		// 200, under a 500 (uriServerErrorIsNodeReply kept it as the node's reply). Its session is
@@ -952,8 +960,41 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 		// megabytes: it takes this answer instead of reading the reply again (MAG-5810).
 		result.MarkReplyCheckedClean()
 	}
+	// A batch with an element that is not an answer carries router-identified-node-error and is never
+	// cached, under either value of --batch-node-error-on-any (MAG-5061 item 3; Part I R-O and the
+	// header's row: "on a composite, when any element is not C1"). Read after the reading above, which
+	// can make the batch an answer: a write batch with an accepted element, or a batch whose failed
+	// elements are all an abci_query's application error. A batch the sender files as a node error
+	// carries both through IsNodeError, and a 429 is no node's answer.
+	if hasFailedBatchElement && !result.IsNodeError && statusCode != http.StatusTooManyRequests {
+		if reading == nil {
+			// --batch-node-error-on-any=false: a success masked the failed element, so the reply was
+			// not read element by element above.
+			reading, _ = readJSONRPCBatchReply(chainMessage, d.chainScope(), specRowsRequestOf(d.chainID, apiInterfaceOfMessage(chainMessage), chainMessage), statusCode, requestData, responseData)
+		}
+		markFailedBatchElement(result, reading)
+	}
 
 	return result, nil
+}
+
+// markFailedBatchElement marks a batch reply that the sender did not file as a node error, though its
+// chain's rule found a failed element in it (chainlib.CheckBatchResponse). reading is the reply read
+// element by element, each as the sender reads one reply forwarded alone (readJSONRPCBatchReply), or
+// nil when the reply is not a 2xx batch array answering a batch: then the chain's rule decides alone.
+//
+//   - An element the reading finds is not an answer (reading.Worst) sets HasFailedBatchElement: the
+//     batch carries router-identified-node-error and is never cached (MAG-5061 item 3).
+//   - When the reading finds every element an answer, each failed element is one when read alone: a
+//     Tendermint abci_query whose result.response.code is not 0 (Part I's Tendermint RPC line; Part IV
+//     Appendix F row F2), as answerFailedABCIQuery reads one reply. The batch carries no header, as
+//     such an abci_query does not, and it is never cached, since the application's state moves.
+func markFailedBatchElement(result *common.RelayResult, reading *common.BatchReading) {
+	if reading != nil && reading.Worst == nil {
+		result.NeverCached = true
+		return
+	}
+	result.HasFailedBatchElement = true
 }
 
 // noJSONRPCReplyText is the text of the error the JSON-RPC sender files NODE_MALFORMED_REPLY.

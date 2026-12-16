@@ -804,7 +804,7 @@ func (rpsr *RPCSmartRouter) retryPaired(ctx context.Context, chainKey string, st
 	if inputs == nil {
 		return
 	}
-	reverifyCtx := common.WithErrorSource(ctx, common.ErrorSourceReverify)
+	reverifyCtx := withCheckRefusalSink(common.WithErrorSource(ctx, common.ErrorSourceReverify), rpsr.checkRefusalSink(chainKey))
 	probedStatic := probeReverification(reverifyCtx, inputs, static, due.of(reverifyTierStatic), lastStatic)
 	probedBackup := probeReverification(reverifyCtx, inputs, backup, due.of(reverifyTierBackup), lastBackup)
 
@@ -976,7 +976,7 @@ func (rpsr *RPCSmartRouter) retryOutOfPairing(
 		utils.LogAttr("failedStatic", len(static)),
 		utils.LogAttr("failedBackup", len(backup)),
 	)
-	reverifyCtx := common.WithErrorSource(ctx, common.ErrorSourceReverify)
+	reverifyCtx := withCheckRefusalSink(common.WithErrorSource(ctx, common.ErrorSourceReverify), rpsr.checkRefusalSink(chainKey))
 	primary := rpsr.probeFailedTier(reverifyCtx, static, chainParser, rpcEndpoint, reverifyTierStatic, due.of(reverifyTierStatic))
 	standby := rpsr.probeFailedTier(reverifyCtx, backup, chainParser, rpcEndpoint, reverifyTierBackup, due.of(reverifyTierBackup))
 	rpsr.mu.Lock()

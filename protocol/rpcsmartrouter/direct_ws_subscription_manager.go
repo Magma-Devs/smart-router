@@ -307,6 +307,9 @@ type DirectWSSubscriptionManager struct {
 	// errorFrameReporter writes the relay_end of an error frame a node sends on an open
 	// subscription (SetErrorFrameReporter; PRD §5.7, MAG-5598). Nil until the server sets it.
 	errorFrameReporter atomic.Pointer[subscriptionErrorFrameReporter]
+	// refusalObserver gets every failed connect or subscribe attempt, with its url, for the
+	// listener's refusal path (subscriptionRefusalObserver, MAG-6269).
+	refusalObserver atomic.Pointer[subscriptionRefusalObserver]
 
 	// Pending subscriptions for deduplication
 	pendingSubscriptions map[string]*pendingSubscriptionsBroadcastManager
@@ -483,6 +486,15 @@ func (dwsm *DirectWSSubscriptionManager) SetErrorFrameReporter(reporter subscrip
 		return
 	}
 	dwsm.errorFrameReporter.Store(&reporter)
+}
+
+// SetRefusalObserver gives the manager what reads its failed attempts for a refusal of the router.
+func (dwsm *DirectWSSubscriptionManager) SetRefusalObserver(observer subscriptionRefusalObserver) {
+	if observer == nil {
+		dwsm.refusalObserver.Store(nil)
+		return
+	}
+	dwsm.refusalObserver.Store(&observer)
 }
 
 // countRefusedSubscribe counts a subscribe the node refused with a JSON-RPC error (PRD §5.7). A
@@ -664,13 +676,26 @@ func (dwsm *DirectWSSubscriptionManager) performCleanup() {
 // (holdOffSubscriptionsOn), so the url's chain tracker, which reads the shared registry, goes on
 // polling it. A subscribe that never reached the node (subscribeNeverSent) says nothing about it
 // and books nothing, one the url's full pool refused included: selection leaves that url out
-// while its pool stays full (refusesSubscription), so nothing is held against it. Any other
-// failure, where no answer came back, penalizes the optimizer as before. An attempt the router sent
-// for itself (sentForRouter) is held off the same way and penalizes nothing: it gives no score
-// sample. The WS path works on bare node URLs with no provider name in scope, so the URL keys both
-// registry tiers — WS hold-offs are per-URL and do not escalate across a vendor.
+// while its pool stays full (refusesSubscription), so nothing is held against it. An upgrade the
+// node refused with HTTP 401, 402 or 403 is a refusal of the router: the listener's refusal path
+// counts it and probes the url, and it is neither scored nor held off (rulebook Part I R-I, "For
+// this request: like C3 - retry elsewhere, not scored, no pause"; MAG-6269). Any other failure,
+// where no answer came back, penalizes the optimizer as before. An attempt the router sent for
+// itself (sentForRouter) is held off the same way and penalizes nothing: it gives no score sample.
+// The WS path works on bare node URLs with no provider name in scope, so the URL keys both registry
+// tiers — WS hold-offs are per-URL and do not escalate across a vendor.
 func (dwsm *DirectWSSubscriptionManager) noteSubscribeFailure(url string, err error, sender attemptSender) {
 	if subscribeNeverSent(err) {
+		return
+	}
+	// An upgrade the node refused with HTTP 401, 402 or 403 is a refusal of the router, which the
+	// listener's refusal path counts and probes (rulebook Part I R-I; MAG-6269).
+	if observer := dwsm.refusalObserver.Load(); observer != nil {
+		(*observer)(url, err)
+	}
+	if status, ok := rpcclient.HandshakeStatusCode(err); ok && common.RESTStatusRefusesRouter(status) {
+		// Not scored, no pause: the refusal is about the router's key, plan or address, which the
+		// refusal path handles, not about whether the url serves.
 		return
 	}
 	if errors.Is(err, common.StatusCodeError429) {

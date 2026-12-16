@@ -45,6 +45,11 @@ const (
 	// write (MAG-4032). 0 turns the pins off.
 	ReadYourWritesWindowFlag    = "read-your-writes-window"
 	DefaultReadYourWritesWindow = 30 * time.Second
+	// RefusalEpisodeQuietWindowFlag is how long a provider has to go without refusing the router
+	// before its refusal episode can end (rulebook Part I R-I, Settings: "Refusal episode quiet
+	// window | 10 min"; MAG-6269).
+	RefusalEpisodeQuietWindowFlag    = "refusal-episode-quiet-window"
+	DefaultRefusalEpisodeQuietWindow = 10 * time.Minute
 	// BatchNodeErrorOnAny controls batch request error detection for JSON-RPC batch requests
 	BatchNodeErrorOnAnyFlag = "batch-node-error-on-any"
 
@@ -223,6 +228,7 @@ type ConsumerCmdFlags struct {
 	ResponseCompression               string        // "gzip" (default), "brotli", or "off" — controls client-facing response compression
 	ShutdownGracePeriod               time.Duration // graceful shutdown deadline; passed to chain listeners and upstream cleanup
 	ReadYourWritesWindow              time.Duration // how long a write's sender and hash stay pinned to the upstream that accepted it; 0 = off
+	RefusalEpisodeQuietWindow         time.Duration // how long a provider goes without refusing the router before its refusal episode can end; 0 or less = the 10m default
 }
 
 // default rolling logs behavior (if enabled) will store 3 files each 100MB for up to 1 day every time.
