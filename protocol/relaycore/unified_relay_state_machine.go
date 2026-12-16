@@ -509,7 +509,7 @@ func (sm *UnifiedRelayStateMachine) endOfRoadReason(err error) string {
 // A write keeps the processing timeout's reading. Its deliveries are detached from the caller and run
 // on after the request ends, until the router cuts them off (statefulDeliveryLinger in rpcsmartrouter),
 // so the caller's deadline ends none of them. A delivery still silent at that cut-off is a hang when
-// its whole attempt window lay before the cut-off (MAG-6470), and the write's outcome is unknown, as
+// its whole attempt window lay before the cut-off (MAG-6428), and the write's outcome is unknown, as
 // before. A write whose caller hung up still stops as CallerGone.
 //
 // The request ends when its deadline passes, read from the clock (budgetEnded), even before
@@ -526,7 +526,7 @@ func (sm *UnifiedRelayStateMachine) processingEndReason(processingCtx context.Co
 // error, or DeadlineExceeded once its deadline has passed and its timer has not closed it yet. That
 // timer can run a moment after the deadline, after the attempt-window ticker due at the same moment
 // has already fired. In that gap the context still reads as live, and an attempt asked for then went
-// out after the budget (MAG-6470). The clock decides, as it does for the caller's own deadline
+// out after the budget (MAG-6428). The clock decides, as it does for the caller's own deadline
 // (common.CallerDeadlinePassed).
 func budgetEnded(processingCtx context.Context, now time.Time) error {
 	if err := processingCtx.Err(); err != nil {

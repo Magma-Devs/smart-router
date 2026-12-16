@@ -30,7 +30,7 @@ import (
 // function prove none of that wiring, so this drives the real dispatcher with an upstream that never
 // answers, ends the request on its budget, and reads every place the cut is counted: endpoint
 // health, the session's release, the per-endpoint metric, the protocol-error count, and relay_end's
-// attempt, while it is still out and once it has come back (MAG-6470). The budget's end cuts a write's
+// attempt, while it is still out and once it has come back (MAG-6428). The budget's end cuts a write's
 // delivery a linger later, and a deciding attempt that runs on past its read not at all, so the
 // dispatcher reads each of those against its own cut (attemptCutClock).
 func TestSendRelayToDirectEndpoints_EveryReaderTakesTheSameReadingOfABudgetCut(t *testing.T) {

@@ -29,7 +29,7 @@ import (
 //
 // The dispatch can carry the request's clock, as the relay loop sets it (withRequestClock): when the
 // budget ends and when the attempt's window starts. A budget cut counts against the attempt only when
-// its whole window lay within the budget, so one sent after the end keeps the exemption (MAG-6470).
+// its whole window lay within the budget, so one sent after the end keeps the exemption (MAG-6428).
 // The session release, endpoint health and the protocol-error count all read the attempt the same
 // way.
 func TestBlameAtCallSite(t *testing.T) {
@@ -63,7 +63,7 @@ func TestBlameAtCallSite(t *testing.T) {
 			stopReason: relaycore.StopReasonProcessingTimeout,
 			budgetEnds: func() time.Time { return time.Now().Add(-time.Millisecond) },
 			wantBlamed: false,
-			why:        "MAG-6470: an attempt sent once the budget had ended was never out within it, so its window runs past the budget and the cut proves nothing about the endpoint",
+			why:        "MAG-6428: an attempt sent once the budget had ended was never out within it, so its window runs past the budget and the cut proves nothing about the endpoint",
 		},
 		{
 			name:       "budget expired, the attempt sent after it had ended, asked for a whole window before",

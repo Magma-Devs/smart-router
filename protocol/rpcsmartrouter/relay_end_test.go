@@ -418,7 +418,7 @@ func TestRelayEnd_ExitPaths(t *testing.T) {
 		{
 			// node-a answered and node-b never did, so the reason is a node still silent, not that
 			// nobody responded (MAG-4380). The request is given 1.5 s, and node-b's delivery is cut 5 s
-			// after that, before its attempt window ends, so its attempt reads cancelled (MAG-6470).
+			// after that, before its attempt window ends, so its attempt reads cancelled (MAG-6428).
 			name:   "write_unknown",
 			fanOut: true,
 			nodes: func(t *testing.T) []relayEndNode {
@@ -435,7 +435,7 @@ func TestRelayEnd_ExitPaths(t *testing.T) {
 			// and HTTP 200 (MAG-5232). That reply carries the request's headers, as a write some
 			// upstream answered does (MAG-3980): the GUID, and every upstream the write went to. Each
 			// delivery is cut 5 s after the request's 1.5 s, before its attempt window ends, so each
-			// attempt reads cancelled (MAG-6470).
+			// attempt reads cancelled (MAG-6428).
 			name:   "write_unknown_every_upstream_silent",
 			fanOut: true,
 			nodes: func(*testing.T) []relayEndNode {
@@ -500,7 +500,7 @@ func TestRelayEnd_ExitPaths(t *testing.T) {
 		{
 			// The only node takes the request and never answers: 504, no longer a 500 carrying
 			// "context deadline exceeded" (MAG-4481). The request's 1.5 s end before the attempt's
-			// window does, so the attempt reads cancelled (MAG-6470).
+			// window does, so the attempt reads cancelled (MAG-6428).
 			name:    "read_no_answer_in_time",
 			nodes:   func(*testing.T) []relayEndNode { return []relayEndNode{{"node-a", relayEndSilent}} },
 			body:    relayEndRead,

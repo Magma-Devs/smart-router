@@ -329,7 +329,7 @@ func TestUsedProviders_ConsistencySkipsAndStaleFallback(t *testing.T) {
 }
 
 // A dispatch whose attempt window runs past the request's budget is flagged on its own record: the
-// provider's latest, not an earlier one to the same provider (MAG-6470).
+// provider's latest, not an earlier one to the same provider (MAG-6428).
 func TestUsedProviders_MarkWindowOutlastsBudgetFlagsTheLatestDispatch(t *testing.T) {
 	usedProviders := NewUsedProviders(nil)
 	usedProviders.AddUsed(ConsumerSessionsMap{"provider@a": &SessionInfo{}}, nil)

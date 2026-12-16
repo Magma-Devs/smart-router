@@ -44,7 +44,7 @@ func (shortWindowSender) GetProcessingTimeout(chainlib.ChainMessage) (time.Durat
 // with a request whose deadline has passed while its context still reads as live. The attempt window
 // comes round many times in that gap, and the policy would hedge each time; the state machine asks for
 // no further attempt after the first, and stops the request on its budget at once, without waiting for
-// the context to close (MAG-6470).
+// the context to close (MAG-6428).
 func TestStateMachine_AsksForNoFurtherAttemptOnceTheRequestBudgetHasEnded(t *testing.T) {
 	requestCtx := &lateTimerContext{Context: context.Background(), deadline: time.Now().Add(-time.Millisecond), done: make(chan struct{})}
 	sm, err := NewUnifiedRelayStateMachine(requestCtx, routersession.NewUsedProviders(nil),
@@ -75,7 +75,7 @@ func TestStateMachine_AsksForNoFurtherAttemptOnceTheRequestBudgetHasEnded(t *tes
 // TestStateMachine_EverySendCarriesWhenTheRequestBudgetEnds: the first attempt and a hedge both carry
 // the request's processing deadline, which the relay path reads to send no copy after it, and when
 // their attempt window starts: the first attempt's with the budget, a hedge's when the state machine
-// asked for it (MAG-6470).
+// asked for it (MAG-6428).
 func TestStateMachine_EverySendCarriesWhenTheRequestBudgetEnds(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -126,7 +126,7 @@ func (quietWindowSender) GetProcessingTimeout(chainlib.ChainMessage) (time.Durat
 // TestStateMachine_EveryRetryCarriesTheRequestClock: the sends the state machine asks for after the
 // first, other than a hedge, carry the same budget end as the first, and an attempt window that starts
 // when the state machine asked for them: a send repeated after a dispatch that reached no provider,
-// a retry after an attempt came back, and the deciding attempt (MAG-6470).
+// a retry after an attempt came back, and the deciding attempt (MAG-6428).
 func TestStateMachine_EveryRetryCarriesTheRequestClock(t *testing.T) {
 	start := func(t *testing.T, policy RelayPolicyInf) (RelayStateMachine, chan RelayStateSendInstructions, blockingChecker, RelayStateSendInstructions) {
 		t.Helper()
@@ -187,7 +187,7 @@ func TestStateMachine_EveryRetryCarriesTheRequestClock(t *testing.T) {
 // reached no provider, and a retry after the attempts came back without an answer, carry the
 // request's processing deadline too, as the first attempt and a hedge do. The relay path reads it to
 // send no copy once the budget has ended, and, with the attempt window's start, to read a budget cut
-// (MAG-6470). stubRelaySender's window is 1 s, so no hedge comes in between.
+// (MAG-6428). stubRelaySender's window is 1 s, so no hedge comes in between.
 func TestStateMachine_EveryRetryCarriesWhenTheRequestBudgetEnds(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

@@ -16,7 +16,7 @@ import (
 // never disabled and never probed for recovery.
 //
 // The rule is one condition: the REQUEST ran out of budget with this endpoint silent through its whole
-// window (budgetCutCounts, MAG-6470). This test pins that single condition, in both directions, at the
+// window (budgetCutCounts, MAG-6428). This test pins that single condition, in both directions, at the
 // decision function.
 func TestEndpointCancellationIsExempt(t *testing.T) {
 	expired := func() bool { return true }

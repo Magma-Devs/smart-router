@@ -111,7 +111,7 @@ type Dispatch struct {
 	StaleFallback bool
 	// WindowOutlastsBudget marks a session whose attempt window runs past the end of the request's
 	// budget: a cut at the budget's end comes before the attempt was silent through its whole window,
-	// so it does not count against the attempt (MAG-6470).
+	// so it does not count against the attempt (MAG-6428).
 	WindowOutlastsBudget bool
 }
 

@@ -311,7 +311,7 @@ func classifyAndWrapIn(err error, scope common.ChainScope, transport common.Tran
 //
 // Exactly one condition lifts the exemption — the REQUEST ran out of budget with the attempt silent
 // through its whole window (budgetCutCounts): an attempt the budget cut before its window ran out keeps
-// it (MAG-6470). Every other way an attempt can be cut short stays exempt, unchanged. budgetExpired is
+// it (MAG-6428). Every other way an attempt can be cut short stays exempt, unchanged. budgetExpired is
 // a function because the answer is only knowable once the attempt has ended; nil means "not expired",
 // the safe default for callers with no request context.
 func endpointCancellationIsExempt(isClientCancel bool, budgetExpired func() bool) bool {

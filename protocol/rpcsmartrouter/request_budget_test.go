@@ -43,7 +43,7 @@ var errDispatchForTest = errors.New("dispatch result")
 
 // TestRunRelayTasks_SendsNoCopyOnceTheRequestBudgetHasEnded: an instruction that reaches the loop after
 // the request's budget ended sends nothing and reports nothing to the batch; the loop waits for the
-// state machine's stop (rulebook Part I R-Q, MAG-6470). One that arrives within the budget is sent on a
+// state machine's stop (rulebook Part I R-Q, MAG-6428). One that arrives within the budget is sent on a
 // context that carries its clock, the budget's end and its window's start, and its result goes back to
 // the batch.
 func TestRunRelayTasks_SendsNoCopyOnceTheRequestBudgetHasEnded(t *testing.T) {
@@ -164,7 +164,7 @@ func TestWindowOutlastsCut(t *testing.T) {
 // TestAttemptCutClock: an attempt's window is read against the moment the request's budget ending
 // cuts that attempt. A read's attempt is cut at the budget's end. A write's delivery is cut
 // statefulDeliveryLinger later. A cross-validation straggler and a detached deciding attempt run to
-// their own bound, so they carry no clock and a cut reads as it always did (MAG-6470).
+// their own bound, so they carry no clock and a cut reads as it always did (MAG-6428).
 func TestAttemptCutClock(t *testing.T) {
 	starts := time.Unix(1_000, 0)
 	clock := requestClock{windowStarts: starts, budgetEnds: starts.Add(10 * time.Second)}
@@ -200,7 +200,7 @@ func TestAttemptCutClock(t *testing.T) {
 // a hang only when the request stopped on its budget and the attempt's whole window lay within that
 // budget (budgetCutCounts). Endpoint health, the protocol-error count, relay_end's attempt (recorded,
 // or still out when the relay ended) and a write's unclear reason all read it the same way
-// (MAG-6470). An attempt still silent when its own window ran out stays a protocol error however it
+// (MAG-6428). An attempt still silent when its own window ran out stays a protocol error however it
 // ended (MAG-4718).
 func TestBudgetCut_EveryReaderTakesTheSameReading(t *testing.T) {
 	logged := func(text string) string { return text }

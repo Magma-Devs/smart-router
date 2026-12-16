@@ -859,7 +859,7 @@ type RelayResult struct {
 	AttemptLatency time.Duration
 	// WindowOutlastsBudget — the attempt behind this result had an attempt window that ran past the
 	// end of the request's budget, so a cut at the budget's end came before it was silent through its
-	// whole window and does not count against it (MAG-6470). False when no window or budget is known.
+	// whole window and does not count against it (MAG-6428). False when no window or budget is known.
 	WindowOutlastsBudget bool
 	// FromUnverifiedURL — the result came from a url verification holds out of rotation, because a
 	// check it could not run left nothing to prove the url serves the chain (MAG-5134). Its reply is

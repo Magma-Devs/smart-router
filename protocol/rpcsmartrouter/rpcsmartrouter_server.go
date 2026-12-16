@@ -3310,7 +3310,7 @@ type relayTaskSink interface {
 //
 // A copy goes out only within the router timeout (rulebook Part I R-Q). An attempt the state machine
 // asked for just before the request's budget ended can reach this loop after it: it is not sent, and
-// the loop waits for the stop the state machine sends at the budget's end (MAG-6470). Nothing was
+// the loop waits for the stop the state machine sends at the budget's end (MAG-6428). Nothing was
 // taken for it, so nothing is released or reported to the batch.
 func runRelayTasks(ctx context.Context, tasks <-chan relaycore.RelayStateSendInstructions, sink relayTaskSink,
 	dispatch func(taskCtx context.Context, task relaycore.RelayStateSendInstructions) error,
@@ -4654,7 +4654,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 				}
 			} else if isClientCancel {
 				// An attempt the budget's end cut before its window ran out is released here too: it
-				// was not given its whole window (budgetCutCounts, MAG-6470).
+				// was not given its whole window (budgetCutCounts, MAG-6428).
 				//
 				// Cancelled while it still had budget left, so availability was never tested —
 				// release without a QoS penalty (MAG-2648). OnSessionFailure here would feed the
@@ -7576,7 +7576,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 //
 // budgetExpired reports whether the REQUEST ran out of budget with this attempt silent through its
 // whole window (budgetCutCounts: never for an attempt the budget cut before its window ran out,
-// MAG-6470), read at the moment the endpoint-health decision is made rather than passed as a value,
+// MAG-6428), read at the moment the endpoint-health decision is made rather than passed as a value,
 // because it is only knowable once the attempt has ended. It is what separates a hang from a
 // cancellation for the per-URL health machinery: nil is treated as "not expired", which is the safe
 // default for callers with no request context (tests).
@@ -8252,7 +8252,7 @@ func (rpcss *RPCSmartRouterServer) countUnavailableExtensions(unavailable []stri
 // It is the request's half of the test. The attempt's half is its window: a request that ran out of
 // road counts against an attempt only when the attempt's whole window lay within the budget, so one
 // the budget cut before its window ran out does not count against its endpoint either
-// (budgetCutCounts, MAG-6470).
+// (budgetCutCounts, MAG-6428).
 func requestRanOutOfRoad(stopReason string) bool {
 	return stopReason == relaycore.StopReasonProcessingTimeout
 }

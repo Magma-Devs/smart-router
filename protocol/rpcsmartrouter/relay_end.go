@@ -750,7 +750,7 @@ func relayEndAttemptsPaired(dispatched []routersession.Dispatch, start time.Time
 			attempt = recorded[queue[0]]
 		} else {
 			// Still out when the relay ended: a timeout when the budget cut it with its whole window
-			// inside the budget, as the attempt reads itself (budgetCutCounts, MAG-6470).
+			// inside the budget, as the attempt reads itself (budgetCutCounts, MAG-6428).
 			attempt = relayEndAttempt{upstream: dispatch.Provider, outcome: attemptOutcomeCancelled}
 			if budgetCutCounts(ranOutOfRoad, dispatch.WindowOutlastsBudget) {
 				attempt.outcome = attemptOutcomeTimeout
@@ -1034,7 +1034,7 @@ func protocolErrorOutcome(protocolError relaycore.RelayError, ranOutOfRoad bool)
 		return attemptOutcomeRateLimited
 	case errors.Is(err, context.Canceled) || protocolError.RouterError == common.RouterErrorContextCanceled:
 		// Cancelled because the budget ran out with the attempt silent through its whole window is a
-		// timeout, as the attempt read itself (budgetCutCounts, MAG-6470); otherwise, a cut before its
+		// timeout, as the attempt read itself (budgetCutCounts, MAG-6428); otherwise, a cut before its
 		// window ran out included, the router stopped waiting.
 		windowOutlasts := protocolError.Response != nil && protocolError.Response.RelayResult.WindowOutlastsBudget
 		if budgetCutCounts(ranOutOfRoad, windowOutlasts) {

@@ -52,7 +52,7 @@ func windowOutlastsBudget(clock requestClock, window time.Duration) bool {
 // request's context, so the budget's end cuts it there. A write's delivery runs on, detached, and is
 // cut statefulDeliveryLinger after the request ends. A cross-validation straggler and a detached
 // deciding attempt (decidingAttemptContext) run to their own bound, so the budget's end cuts neither:
-// no clock is read for them, and a cut reads as it always did (MAG-6470).
+// no clock is read for them, and a cut reads as it always did (MAG-6428).
 func attemptCutClock(clock requestClock, selection relaycore.Selection, detached bool) requestClock {
 	switch {
 	case detached, selection == relaycore.CrossValidation:
@@ -84,7 +84,7 @@ func windowOutlastsCut(clock requestClock, selection relaycore.Selection, detach
 // counts against the attempt, lifting the cancellation exemption, only when the request stopped on
 // its budget (ranOutOfRoad, requestRanOutOfRoad) and the attempt's whole window lay within that
 // budget (windowOutlasts false). Endpoint health, the session's release, the per-endpoint metric,
-// the protocol-error count and relay_end's attempts all read a cut through it (MAG-6470).
+// the protocol-error count and relay_end's attempts all read a cut through it (MAG-6428).
 func budgetCutCounts(ranOutOfRoad, windowOutlasts bool) bool {
 	return ranOutOfRoad && !windowOutlasts
 }
