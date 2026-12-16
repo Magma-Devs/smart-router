@@ -126,6 +126,9 @@ func serveTestService(t *testing.T, service testgrpc.TestServiceServer, withRefl
 const (
 	callShapeUnary       = "grpc.testing.TestService/UnaryCall"
 	callShapeSwitchedOff = "grpc.testing.TestService/EmptyCall"
+	// callShapeSubscription is the server stream startCallShapeRouterNamingASubscription's spec names
+	// as a subscription.
+	callShapeSubscription = "grpc.testing.TestService/StreamingOutputCall"
 )
 
 // callShapeRouter is a router with a real gRPC listener over one provider per node.
@@ -140,6 +143,25 @@ type callShapeRouter struct {
 // first, as endpoint setup does before an endpoint serves.
 func startCallShapeRouter(t *testing.T, prewarm bool, nodeAddrs ...string) *callShapeRouter {
 	t.Helper()
+	return startCallShapeRouterOnSpec(t, false, prewarm, nodeAddrs...)
+}
+
+// startCallShapeRouterNamingASubscription starts one whose spec also names StreamingOutputCall as
+// a subscription. The router holds no subscription manager, so its listener serves none and its
+// gate refuses the call.
+func startCallShapeRouterNamingASubscription(t *testing.T, prewarm bool, nodeAddrs ...string) *callShapeRouter {
+	t.Helper()
+	return startCallShapeRouterOnSpec(t, true, prewarm, nodeAddrs...)
+}
+
+func startCallShapeRouterOnSpec(t *testing.T, namesASubscription bool, prewarm bool, nodeAddrs ...string) *callShapeRouter {
+	t.Helper()
+	subscriptionAPI, parseDirectives := "", "[]"
+	if namesASubscription {
+		subscriptionAPI = `,
+          {"name": "` + callShapeSubscription + `", "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": 0}}`
+		parseDirectives = `[{"function_tag": "SUBSCRIBE", "api_name": "` + callShapeSubscription + `"}]`
+	}
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}
@@ -154,8 +176,9 @@ func startCallShapeRouter(t *testing.T, prewarm bool, nodeAddrs ...string) *call
         "collection_data": {"api_interface": "grpc", "internal_path": "", "type": "", "add_on": ""},
         "apis": [
           {"name": "`+callShapeUnary+`", "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": 0}},
-          {"name": "`+callShapeSwitchedOff+`", "enabled": false, "compute_units": 10, "category": {"deterministic": false, "stateful": 0}}
-        ]
+          {"name": "`+callShapeSwitchedOff+`", "enabled": false, "compute_units": 10, "category": {"deterministic": false, "stateful": 0}}`+subscriptionAPI+`
+        ],
+        "parse_directives": `+parseDirectives+`
       }]
     }`), &spec))
 	parser, err := chainlib.NewGrpcChainParser()

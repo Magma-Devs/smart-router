@@ -207,6 +207,15 @@ func (apip *GrpcChainParser) methodInSpec(method string) (switchedOff, subscript
 	return false, directive != nil && directive.FunctionTag == spectypes.FUNCTION_TAG_SUBSCRIBE
 }
 
+// methodListed reports whether the chain spec lists a gRPC method, switched off or not.
+func (apip *GrpcChainParser) methodListed(method string) bool {
+	if apip == nil {
+		return false
+	}
+	_, _, ok := apip.specEntry(ApiKey{Name: method})
+	return ok
+}
+
 // setupForConsumer builds the listener's registry for block parsing on the router's
 // upstream reflection snapshots. It never relays reflection: the relay path refuses
 // it as a streaming method (MAG-4217). Without a source no descriptor resolves, and
@@ -732,8 +741,8 @@ func (apip *GrpcChainParser) methodIsWrite(method string) bool {
 // The refusal is UNIMPLEMENTED, gRPC's status for a call the server does not serve, with a fixed
 // sentence, the router error REQUEST_REFUSED and the request id (grpcRouterReply) in the trailers
 // and the status's detail. The relay sender records the refusal under that id
-// (RelayRejectionReporter), as it records every refused request. It ends this call only, never the
-// connection.
+// (RelayRejectionReporter), as it records every refused request, with the method when the chain
+// spec lists it (RejectedCallError). It ends this call only, never the connection.
 func (apil *GrpcChainListener) refuseUnservedCall(ctx context.Context, method string, servesSubscriptions bool) error {
 	reason, message := apil.unservedCallReason(method, servesSubscriptions)
 	if reason == "" {
@@ -756,10 +765,30 @@ func (apil *GrpcChainListener) refuseUnservedCall(ctx context.Context, method st
 	if reporter, ok := apil.relaySender.(RelayRejectionReporter); ok {
 		metadataValues, _ := metadata.FromIncomingContext(ctx)
 		reportCtx := utils.ExtractWantedHeadersFromCachedMap(metadataValues, utils.WithUniqueIdentifier(ctx, guid))
-		reporter.ReportRejectedRelay(reportCtx, start, extractDappIDFromGrpcHeader(metadataValues), errors.New(reason+": "+message))
+		rejected := &RejectedCallError{Err: errors.New(reason + ": " + message)}
+		if apil.chainParser.methodListed(method) {
+			rejected.Method = method
+			_, rejected.Subscription = apil.chainParser.methodInSpec(method)
+		}
+		reporter.ReportRejectedRelay(reportCtx, start, extractDappIDFromGrpcHeader(metadataValues), rejected)
 	}
 	return refusal
 }
+
+// RejectedCallError is the error the gRPC listener reports (RelayRejectionReporter) for a call its
+// gate refused before any provider was asked (refuseUnservedCall). Method is the call's method when
+// the chain spec lists it, switched off or not, and "" for a name the spec does not list: the caller
+// writes the name, and a name the spec lists is one of a bounded set. Subscription marks a method
+// the spec names as a subscription, refused because this listener serves none.
+type RejectedCallError struct {
+	Method       string
+	Subscription bool
+	Err          error
+}
+
+func (e *RejectedCallError) Error() string { return e.Err.Error() }
+
+func (e *RejectedCallError) Unwrap() error { return e.Err }
 
 // unservedCallReason returns why the router does not serve a call to method, and the sentence the
 // caller gets, or "" when it serves it or cannot tell yet.

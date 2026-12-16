@@ -109,6 +109,9 @@ var faultAxisTable = []faultAxisCase{
 	{2026, "NODE_REFUSED_REQUEST", SubCategoryNodeCapability, true, "JSON-RPC: a node's -32600 or bare 413 to a well-formed request; cannot serve here, never blamed (MAG-5248)"},
 	{2027, "NODE_PARSE_ERROR", SubCategoryNodeCapability, true, "JSON-RPC: a node's -32700 to valid JSON; parsers differ, so another may read it: cannot serve here, never blamed (MAG-5248)"},
 	{2028, "NODE_MALFORMED_REPLY", SubCategoryNone, true, "JSON-RPC: a 2xx with no JSON-RPC reply, or a batch reply that does not match the batch; no answer came (MAG-5248)"},
+	// Tron's "id must be legal block hash.": an id no block has, or a node behind the others. It had
+	// NODE_UNRECOGNIZED_ERROR's flags before it had its own verdict, and keeps them (MAG-5250).
+	{3380, "CHAIN_TRON_BLOCK_HASH_NOT_HELD", SubCategoryNodeCapability, true, "Tron: no block with this id here, or behind; another provider is asked without blame"},
 	{3001, "CHAIN_NONCE_TOO_LOW", SubCategoryNone, false, ""},
 	{3002, "CHAIN_NONCE_TOO_HIGH", SubCategoryNone, false, ""},
 	{3003, "CHAIN_INSUFFICIENT_FUNDS", SubCategoryNone, false, ""},

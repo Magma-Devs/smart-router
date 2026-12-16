@@ -273,9 +273,10 @@ func (apip *RestChainParser) getSupportedApi(name, connectionType string) (*ApiC
 	}
 	api := apiCont.api
 
-	// Return an error if api is disabled
+	// Return an error if api is disabled, naming the spec's api (DisabledMethodError), not the path
+	// the caller wrote.
 	if !api.Enabled {
-		return nil, common.APIDisabledError
+		return nil, &DisabledMethodError{Method: api.Name, Err: common.APIDisabledError}
 	}
 
 	return apiCont, nil
