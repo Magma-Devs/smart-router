@@ -93,14 +93,30 @@ var unsizedBodyChunks = make(chan *unsizedBodyChunk, unsizedBodyFreeChunks)
 // so far beside a read error included. The bytes are read into reused 64 KB buffers and copied
 // once into a slice of the body's size, which bytes.Join allocates without clearing. io.ReadAll
 // allocates and clears a chain of growing buffers instead: 15.6 MB for a 7 MB reply (MAG-5810).
+//
+// When no buffer is free, because reads in flight hold them all (as while large replies are read),
+// the first 64 KB are read as io.ReadAll reads them, and only a longer body takes fresh buffers: a
+// fresh, cleared 64 KB buffer would cost a 44-byte reply over a hundred times what io.ReadAll does.
 func readUnsizedBody(r io.Reader) ([]byte, error) {
 	var (
 		chunks  []*unsizedBodyChunk
 		filled  int // bytes in the last chunk
 		readErr error
 	)
+	select {
+	case chunk := <-unsizedBodyChunks:
+		chunks = append(chunks, chunk)
+	default:
+		head, err := io.ReadAll(io.LimitReader(r, unsizedBodyChunkBytes))
+		if err != nil || len(head) < unsizedBodyChunkBytes {
+			return head[:len(head):len(head)], err
+		}
+		chunk := new(unsizedBodyChunk)
+		filled = copy(chunk[:], head)
+		chunks = append(chunks, chunk)
+	}
 	for {
-		if len(chunks) == 0 || filled == unsizedBodyChunkBytes {
+		if filled == unsizedBodyChunkBytes {
 			var chunk *unsizedBodyChunk
 			select {
 			case chunk = <-unsizedBodyChunks:

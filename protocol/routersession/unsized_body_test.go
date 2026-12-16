@@ -181,6 +181,58 @@ func TestReadUnsizedBody_KeepsAtMostTheFreeListOfBuffers(t *testing.T) {
 	require.Equal(t, unsizedBodyFreeChunks, len(unsizedBodyChunks), "a read returns the buffers it took")
 }
 
+// While reads in flight hold every free buffer, as large replies do, a short reply allocates what
+// io.ReadAll allocates for it, not a fresh 64 KB buffer; a longer one still reads all its bytes.
+func TestReadUnsizedBody_AShortBodyTakesNoFreshBufferWhenNoneIsFree(t *testing.T) {
+	held := make([]*unsizedBodyChunk, 0, unsizedBodyFreeChunks+16)
+	holdAll := func() {
+		for len(unsizedBodyChunks) > 0 {
+			held = append(held, <-unsizedBodyChunks)
+		}
+	}
+	t.Cleanup(func() {
+		for _, chunk := range held {
+			select {
+			case unsizedBodyChunks <- chunk:
+			default:
+			}
+		}
+	})
+
+	short := patterned(44)
+	allocated := allocatedPerRead(t, func() []byte {
+		holdAll()
+		got, err := readUnsizedBody(&framedReader{data: short, frame: 1 << 14, failAfter: -1})
+		require.NoError(t, err)
+		require.True(t, bytes.Equal(short, got))
+		require.Equal(t, len(got), cap(got), "the slice is as long as the body")
+		return got
+	})
+	require.Less(t, allocated, uint64(unsizedBodyChunkBytes), "a 44-byte reply allocates less than one read buffer")
+	require.Zero(t, len(unsizedBodyChunks), "a short read puts no buffer on the free list")
+
+	for _, size := range []int{0, unsizedBodyChunkBytes - 1, unsizedBodyChunkBytes, unsizedBodyChunkBytes + 1, 3*unsizedBodyChunkBytes + 7} {
+		holdAll()
+		data := patterned(size)
+		got, err := readUnsizedBody(&framedReader{data: data, frame: 1000, failAfter: -1})
+		require.NoError(t, err)
+		require.NotNil(t, got, "size %d: an empty body is an empty slice, not nil", size)
+		require.True(t, bytes.Equal(data, got), "size %d", size)
+		require.Equal(t, len(got), cap(got), "size %d: the slice is as long as the body", size)
+	}
+
+	for _, failAfter := range []int{0, 100, unsizedBodyChunkBytes, unsizedBodyChunkBytes + 100} {
+		holdAll()
+		cut := errors.New("stream reset")
+		data := patterned(2 * unsizedBodyChunkBytes)
+		want, wantErr := io.ReadAll(&framedReader{data: data, frame: 1000, failAfter: failAfter, failWith: cut})
+		got, gotErr := readUnsizedBody(&framedReader{data: data, frame: 1000, failAfter: failAfter, failWith: cut})
+		require.ErrorIs(t, wantErr, cut)
+		require.ErrorIs(t, gotErr, cut, "cut after %d", failAfter)
+		require.True(t, bytes.Equal(want, got), "cut after %d", failAfter)
+	}
+}
+
 func BenchmarkUnsizedBody(b *testing.B) {
 	body := patterned(7 << 20)
 	b.Run("readUnsizedBody", func(b *testing.B) {
