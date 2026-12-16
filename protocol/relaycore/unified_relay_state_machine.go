@@ -510,11 +510,31 @@ func (sm *UnifiedRelayStateMachine) endOfRoadReason(err error) string {
 // on after the request ends, until the router cuts them off (statefulDeliveryLinger in rpcsmartrouter),
 // so the caller's deadline ends none of them. A delivery still silent at that cut-off is a hang, and
 // the write's outcome is unknown, as before. A write whose caller hung up still stops as CallerGone.
+//
+// The request ends when its deadline passes, read from the clock (budgetEnded), even before
+// processingCtx's own timer has run.
 func (sm *UnifiedRelayStateMachine) processingEndReason(processingCtx context.Context) string {
-	if sm.selection != Stateful && common.CallerDeadlinePassed(processingCtx, time.Now()) {
+	now := time.Now()
+	if sm.selection != Stateful && common.CallerDeadlinePassed(processingCtx, now) {
 		return sm.stopReasonOr(StopReasonCallerGone)
 	}
-	return sm.endOfRoadReason(processingCtx.Err())
+	return sm.endOfRoadReason(budgetEnded(processingCtx, now))
+}
+
+// budgetEnded is the error the request's budget ended with, nil while it lasts: processingCtx's own
+// error, or DeadlineExceeded once its deadline has passed and its timer has not closed it yet. That
+// timer can run a moment after the deadline, after the attempt-window ticker due at the same moment
+// has already fired. In that gap the context still reads as live, and an attempt asked for then went
+// out after the budget (MAG-6428). The clock decides, as it does for the caller's own deadline
+// (common.CallerDeadlinePassed).
+func budgetEnded(processingCtx context.Context, now time.Time) error {
+	if err := processingCtx.Err(); err != nil {
+		return err
+	}
+	if deadline, ok := processingCtx.Deadline(); ok && BudgetSpent(deadline, now) {
+		return context.DeadlineExceeded
+	}
+	return nil
 }
 
 // checkAndHandleTimeout checks if processingCtx has expired and handles cleanup if so.
@@ -524,7 +544,8 @@ func (sm *UnifiedRelayStateMachine) checkAndHandleTimeout(
 	processingTimeout time.Duration,
 	location string,
 ) bool {
-	if processingCtx.Err() == nil {
+	ended := budgetEnded(processingCtx, time.Now())
+	if ended == nil {
 		return false
 	}
 
@@ -541,7 +562,7 @@ func (sm *UnifiedRelayStateMachine) checkAndHandleTimeout(
 		utils.LogAttr("consecutiveBatchErrors", sm.policy.GetConsecutiveBatchErrors()),
 	)
 
-	relayTaskChannel <- RelayStateSendInstructions{Err: processingCtx.Err(), Done: true, StopReason: sm.processingEndReason(processingCtx)}
+	relayTaskChannel <- RelayStateSendInstructions{Err: ended, Done: true, StopReason: sm.processingEndReason(processingCtx)}
 	return true
 }
 
@@ -559,6 +580,8 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 		}
 		processingCtx, processingCtxCancel := context.WithTimeout(sm.ctx, processingTimeout)
 		defer processingCtxCancel()
+		// Carried on every instruction that sends, so the relay path sends no copy once it has passed.
+		budgetEnds, _ := processingCtx.Deadline()
 
 		readResultsFromProcessor := func() {
 			utils.FormatTrace("[StateMachine] Waiting for results", utils.LogAttr("batch", sm.usedProviders.BatchNumber()), utils.LogAttr("GUID", sm.ctx))
@@ -602,6 +625,7 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 			Analytics:      sm.analytics,
 			RelayState:     sm.getLatestState(),
 			NumOfProviders: numProviders,
+			BudgetEnds:     budgetEnds,
 		}
 
 		// relayTimeout is the attempt WINDOW: when to dispatch another endpoint. It no longer also
@@ -709,7 +733,7 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 						}
 					}
 					utils.FormatTrace("[StateMachine] batchUpdate - send retry", utils.LogAttr("batch", sm.usedProviders.BatchNumber()), utils.LogAttr("GUID", sm.ctx))
-					relayTaskChannel <- RelayStateSendInstructions{RelayState: sm.getLatestState(), NumOfProviders: 1, DecidingAttempt: sm.decidingSendPending}
+					relayTaskChannel <- RelayStateSendInstructions{RelayState: sm.getLatestState(), NumOfProviders: 1, DecidingAttempt: sm.decidingSendPending, BudgetEnds: budgetEnds}
 				}
 
 			case success := <-gotResults:
@@ -759,7 +783,7 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 					sm.hedgePending = false
 					retriesAfterAnswers.Add(1)
 					sm.stateTransition(sm.getLatestState())
-					relayTaskChannel <- RelayStateSendInstructions{RelayState: sm.getLatestState(), NumOfProviders: 1, DecidingAttempt: output.Reason == DecisionReasonDecidingAttempt}
+					relayTaskChannel <- RelayStateSendInstructions{RelayState: sm.getLatestState(), NumOfProviders: 1, DecidingAttempt: output.Reason == DecisionReasonDecidingAttempt, BudgetEnds: budgetEnds}
 				} else {
 					// Held back, not filed, while relays are still in flight — the same reason the
 					// line below does not return immediately. One of them may still answer, and if
@@ -812,7 +836,7 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 						sm.notFoundHedges++
 					}
 					sm.stateTransition(sm.getLatestState())
-					relayTaskChannel <- RelayStateSendInstructions{RelayState: sm.getLatestState(), NumOfProviders: 1}
+					relayTaskChannel <- RelayStateSendInstructions{RelayState: sm.getLatestState(), NumOfProviders: 1, BudgetEnds: budgetEnds}
 					// Counted when the dispatch is confirmed, in the batchUpdate arm — asking for a
 					// hedge is not the same as sending one.
 					sm.hedgePending = true

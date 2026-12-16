@@ -273,10 +273,11 @@ func classifyAndWrapIn(err error, scope common.ChainScope, transport common.Tran
 // swallowing the second: a single bad URL behind a provider with several was never disabled and
 // never probed for recovery, even though the provider's own QoS availability did drop.
 //
-// Exactly one condition lifts the exemption — the REQUEST ran out of budget. Every other way an
-// attempt can be cut short stays exempt, unchanged. budgetExpired is a function because the answer is
-// only knowable once the attempt has ended; nil means "not expired", the safe default for callers
-// with no request context.
+// Exactly one condition lifts the exemption — the REQUEST ran out of budget while the attempt was out
+// (budgetSpentWhileOut): an attempt sent after the budget had ended keeps it (MAG-6428). Every other
+// way an attempt can be cut short stays exempt, unchanged. budgetExpired is a function because the
+// answer is only knowable once the attempt has ended; nil means "not expired", the safe default for
+// callers with no request context.
 func endpointCancellationIsExempt(isClientCancel bool, budgetExpired func() bool) bool {
 	if !isClientCancel {
 		return false

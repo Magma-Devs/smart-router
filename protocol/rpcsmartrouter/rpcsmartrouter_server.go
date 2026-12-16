@@ -3229,7 +3229,51 @@ func (rpcss *RPCSmartRouterServer) ProcessRelaySend(ctx context.Context, protoco
 		utils.LogAttr("GUID", ctx),
 	)
 
-	for task := range relayTaskChannel {
+	taskErr, done := runRelayTasks(ctx, relayTaskChannel, relayProcessor, func(taskCtx context.Context, task relaycore.RelayStateSendInstructions) error {
+		return sendRelayTaskWithConsistencyFallback(
+			taskCtx,
+			stateMachine.GetSelection(),
+			consistencyFallback,
+			relayProcessor.GetUsedProviders(),
+			func() error {
+				return rpcss.sendRelayToEndpoint(taskCtx, task.NumOfProviders, task.RelayState, relayProcessor, consistencyFallback, task.Analytics)
+			},
+		)
+	})
+	if done {
+		if taskErr != nil {
+			tracing.RecordError(span, taskErr)
+		}
+		return relayProcessor, taskErr
+	}
+
+	// shouldn't happen.
+	utils.FormatError("CHANNEL CLOSED UNEXPECTEDLY", nil,
+		utils.LogAttr("GUID", ctx),
+	)
+	return relayProcessor, routerFault{utils.FormatError("ProcessRelaySend channel closed unexpectedly", nil)}
+}
+
+// relayTaskSink is what runRelayTasks tells about the request's tasks: the relay processor.
+type relayTaskSink interface {
+	SetStopReason(reason string)
+	UpdateBatch(err error)
+}
+
+// runRelayTasks carries out the state machine's instructions until it says the request is done, and
+// returns that instruction's error with done set; done is false only if the channel closed first.
+// dispatch sends one instruction's attempts, on a context that carries when the request's budget ends
+// (withRequestBudgetEnds) and, for the deciding attempt, its mark (withDecidingDispatch); its result
+// goes back to the state machine through the sink's UpdateBatch.
+//
+// A copy goes out only within the router timeout (rulebook Part I R-Q). An attempt the state machine
+// asked for just before the request's budget ended can reach this loop after it: it is not sent, and
+// the loop waits for the stop the state machine sends at the budget's end (MAG-6428). Nothing was
+// taken for it, so nothing is released or reported to the batch.
+func runRelayTasks(ctx context.Context, tasks <-chan relaycore.RelayStateSendInstructions, sink relayTaskSink,
+	dispatch func(taskCtx context.Context, task relaycore.RelayStateSendInstructions) error,
+) (taskErr error, done bool) {
+	for task := range tasks {
 		utils.FormatDebug("[RPCSmartRouterServer] task received",
 			utils.LogAttr("is_done", task.IsDone()),
 			utils.LogAttr("has_error", task.Err != nil),
@@ -3239,42 +3283,33 @@ func (rpcss *RPCSmartRouterServer) ProcessRelaySend(ctx context.Context, protoco
 
 		if task.IsDone() {
 			// Hand the state machine's reason to the processor for the request's final line.
-			relayProcessor.SetStopReason(task.StopReason)
-			if task.Err != nil {
-				tracing.RecordError(span, task.Err)
-			}
-			return relayProcessor, task.Err
+			sink.SetStopReason(task.StopReason)
+			return task.Err, true
+		}
+		if task.BudgetSpentAt(time.Now()) {
+			utils.FormatDebug("[RPCSmartRouterServer] request budget spent, sending no further copy",
+				utils.LogAttr("num_providers", task.NumOfProviders),
+				utils.LogAttr("GUID", ctx),
+			)
+			continue
 		}
 		utils.FormatTrace("[RPCSmartRouterServer] ProcessRelaySend - task", utils.LogAttr("GUID", ctx), utils.LogAttr("numOfEndpoints", task.NumOfProviders))
 		// The deciding attempt's dispatch carries its own mark, so no other dispatch of the request
 		// is taken for it (withDecidingDispatch).
-		taskCtx := ctx
+		taskCtx := withRequestBudgetEnds(ctx, task.BudgetEnds)
 		if task.DecidingAttempt {
-			taskCtx = withDecidingDispatch(ctx)
+			taskCtx = withDecidingDispatch(taskCtx)
 		}
-		err := sendRelayTaskWithConsistencyFallback(
-			taskCtx,
-			stateMachine.GetSelection(),
-			consistencyFallback,
-			relayProcessor.GetUsedProviders(),
-			func() error {
-				return rpcss.sendRelayToEndpoint(taskCtx, task.NumOfProviders, task.RelayState, relayProcessor, consistencyFallback, task.Analytics)
-			},
-		)
+		err := dispatch(taskCtx, task)
 
 		utils.FormatDebug("[RPCSmartRouterServer] updating batch",
 			utils.LogAttr("error", err),
 			utils.LogAttr("GUID", ctx),
 		)
 
-		relayProcessor.UpdateBatch(err)
+		sink.UpdateBatch(err)
 	}
-
-	// shouldn't happen.
-	utils.FormatError("CHANNEL CLOSED UNEXPECTEDLY", nil,
-		utils.LogAttr("GUID", ctx),
-	)
-	return relayProcessor, routerFault{utils.FormatError("ProcessRelaySend channel closed unexpectedly", nil)}
+	return nil, false
 }
 
 // getEarliestBlockHashRequestedFromCacheReply folds the reply's BlocksHashesToHeights into
@@ -4188,6 +4223,9 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 	// (decidingAttemptSlots); a deciding attempt that finds its provider's slot taken (another read
 	// took it since this one's gate was asked) goes out as an ordinary attempt, ending with its read.
 	decidingAttempt := isDecidingDispatch(ctx)
+	// When the request's budget ends: an attempt sent after then counts against its endpoint in no way
+	// (budgetSpentWhileOut, MAG-6428).
+	budgetEnds := requestBudgetEndsOf(ctx)
 
 	// Launch goroutines for each direct RPC endpoint (parallel relay pattern)
 	for endpointAddress, sessionInfo := range sessions {
@@ -4299,6 +4337,9 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 			// deciding attempt is never opened past a failure of another kind.
 			var attemptHeld atomic.Bool
 			attemptCtx, attemptErrors := withAttemptErrorCount(spanCtx)
+			// Read as the attempt is sent: one sent once the request's budget had already ended was
+			// never out within it.
+			ranOutOfRoadWhileOut := budgetSpentWhileOut(relaycore.BudgetSpent(budgetEnds, time.Now()), relayProcessor.GetStopReason)
 			relayLatency, err := rpcss.relayInnerDirect(
 				withAttemptHeldMark(attemptCtx, &attemptHeld),
 				singleConsumerSession,
@@ -4307,7 +4348,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 				attemptBudget,
 				chainMessage,
 				originalRequestData,
-				func() bool { return requestRanOutOfRoad(relayProcessor.GetStopReason()) },
+				ranOutOfRoadWhileOut,
 				lostBroadcast,
 				relayProcessor.GetUsedProviders().IsRouterHealthCheck(),
 			)
@@ -4328,9 +4369,9 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 				attemptErrors.emit(err, rpcss.listenEndpoint.ChainID, protocolMessage)
 			}
 
-			// Did the request run out of road, or did we cut this attempt short? Decides below
-			// whether a relay that produced nothing is a hang or a race loser.
-			ranOutOfRoad := requestRanOutOfRoad(relayProcessor.GetStopReason())
+			// Did the request run out of road while this attempt was out, or did we cut this attempt
+			// short? Decides below whether a relay that produced nothing is a hang or a race loser.
+			ranOutOfRoad := ranOutOfRoadWhileOut()
 
 			// Did WE stop this relay? When a hedged read races two endpoints the first answer
 			// cancels the other, which lands here holding context.Canceled through no fault of its
@@ -7375,10 +7416,12 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 // relayTimeout is the WINDOW — how long this endpoint is expected to take. attemptBudget is how
 // long the attempt may live. See sendRelayToDirectEndpoints for why the two must not be one value.
 //
-// budgetExpired reports whether the REQUEST ran out of budget, read at the moment the endpoint-health
-// decision is made rather than passed as a value, because it is only knowable once the attempt has
-// ended. It is what separates a hang from a cancellation for the per-URL health machinery: nil is
-// treated as "not expired", which is the safe default for callers with no request context (tests).
+// budgetExpired reports whether the REQUEST ran out of budget while this attempt was out
+// (budgetSpentWhileOut: never for an attempt sent after the budget had ended, MAG-6428), read at the
+// moment the endpoint-health decision is made rather than passed as a value, because it is only
+// knowable once the attempt has ended. It is what separates a hang from a cancellation for the
+// per-URL health machinery: nil is treated as "not expired", which is the safe default for callers
+// with no request context (tests).
 //
 // lostBroadcast reports whether this relay is a lostBroadcastRejection — a stateful delivery whose
 // rejection arrived after another upstream accepted the write — and is likewise asked only once the

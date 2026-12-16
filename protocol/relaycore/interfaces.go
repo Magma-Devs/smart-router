@@ -68,10 +68,25 @@ type RelayStateSendInstructions struct {
 	// DecidingAttempt marks the instruction that sends a read's deciding attempt
 	// (DecidingAttemptGate), so the relay path can tell that dispatch from every other one.
 	DecidingAttempt bool
+	// BudgetEnds is when the request's budget ends, the state machine's processing deadline, on
+	// every instruction that sends. A copy goes out only within the router timeout (rulebook Part I
+	// R-Q), so the relay path sends none once it has passed, and an attempt it sent after then never
+	// counts against its endpoint (MAG-6428). Zero when no end is known.
+	BudgetEnds time.Time
 }
 
 func (rssi *RelayStateSendInstructions) IsDone() bool {
 	return rssi.Done || rssi.Err != nil
+}
+
+// BudgetSpentAt reports whether the request's budget had ended by now (BudgetEnds).
+func (rssi *RelayStateSendInstructions) BudgetSpentAt(now time.Time) bool {
+	return BudgetSpent(rssi.BudgetEnds, now)
+}
+
+// BudgetSpent reports whether a budget that ends at ends had ended by now. A zero end never has.
+func BudgetSpent(ends, now time.Time) bool {
+	return !ends.IsZero() && !now.Before(ends)
 }
 
 // RelaySenderInf is what the relay state machine needs from the router that owns it: the
