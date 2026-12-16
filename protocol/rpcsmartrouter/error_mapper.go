@@ -159,9 +159,9 @@ func chainRowRead(err error, classified *common.RouterError, scope common.ChainS
 }
 
 // rowPendingInsideA5xx reports whether err's JSON-RPC body is read by a chain row whose reading
-// inside a 5xx still waits (common.ChainRowPendingInsideA5xx): Solana's -32010, and Solana's -32009
-// until MAG-5279 makes its row retryable. Its status decides its retry there, as on main, so the
-// relay fails over and another provider is asked.
+// inside a 5xx still waits (common.ChainRowPendingInsideA5xx): Solana's -32010. Its status decides
+// its retry there, as on main, so the relay fails over and another provider is asked. Solana's -32009
+// no longer waits: its row is a retryable not-found row, so it fails over by its own verdict.
 func rowPendingInsideA5xx(err error, scope common.ChainScope) bool {
 	errorCode, errorMessage := chainlib.ExtractNodeErrorDetails(err)
 	return common.ChainRowPendingInsideA5xx(scope, errorCode, errorMessage)

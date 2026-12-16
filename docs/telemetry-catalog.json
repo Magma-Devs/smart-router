@@ -3833,7 +3833,7 @@
       "code": 2027,
       "name": "NODE_PARSE_ERROR",
       "category": "external",
-      "sub_category": "none",
+      "sub_category": "node_capability",
       "retryable": true,
       "description": "Node answered JSON-RPC -32700 to a request the router sent as valid JSON"
     },

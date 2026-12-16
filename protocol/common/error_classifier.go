@@ -49,13 +49,23 @@ var chainErrorMappings = map[ChainFamily][]errorMapping{
 	ChainFamilyAptos: aptosServerErrorRows,
 	ChainFamilySolana: {
 		// Source: Solana RPC custom error codes (agave rpc-client-api/src/custom_error.rs)
-		{CodeEquals(-32001), RouterErrorChainStatePruned},                                        // "Block cleaned up, does not exist on node"
-		{CodeEquals(-32002), RouterErrorChainSolanaSimulationFailed},                             // "Transaction simulation failed"
-		{CodeEquals(-32003), RouterErrorChainSolanaSignatureVerifyFailed},                        // "Signature verification failure"
-		{CodeEquals(-32004), RouterErrorChainBlockNotFound},                                      // "Block not available for slot N"
-		{CodeEquals(-32005), RouterErrorNodeSolanaUnhealthy},                                     // "Node is unhealthy" / "Node is behind by N slots"
-		{CodeEquals(-32007), RouterErrorChainSolanaLedgerJump},                                   // "Slot skipped or missing"
-		{CodeEquals(-32009), RouterErrorChainSolanaMissingLongTerm},                              // "Slot missing in long-term storage"
+		{CodeEquals(-32001), RouterErrorChainStatePruned},                 // "Block cleaned up, does not exist on node"
+		{CodeEquals(-32002), RouterErrorChainSolanaSimulationFailed},      // "Transaction simulation failed"
+		{CodeEquals(-32003), RouterErrorChainSolanaSignatureVerifyFailed}, // "Signature verification failure"
+		{CodeEquals(-32004), RouterErrorChainBlockNotFound},               // "Block not available for slot N"
+		{CodeEquals(-32005), RouterErrorNodeSolanaUnhealthy},              // "Node is unhealthy" / "Node is behind by N slots"
+		{CodeEquals(-32007), RouterErrorChainSolanaLedgerJump},            // "Slot skipped or missing"
+		{CodeEquals(-32009), RouterErrorChainSolanaMissingLongTerm},       // "Slot missing in long-term storage"
+		// The words of -32009 under a JSON-RPC request error are the request's, not the node's: that
+		// message describes the request, and may quote it. agave serves JSON-RPC with jsonrpc-core 18,
+		// which answers a parameter it cannot parse with -32602 "Invalid params: invalid type: string
+		// \"<the parameter>\", expected u64." (core/src/types/params.rs:28). Each row gives the verdict
+		// the generic row for its code gives (MAG-6412). Only a text that also carries "blockhash not
+		// found" reads otherwise than it would without them: the row after these reads those words,
+		// and it gets the code's verdict here.
+		{CodeAndMessage(-32700, "missing in long-term storage"), RouterErrorNodeParseError},
+		{CodeAndMessage(-32600, "missing in long-term storage"), RouterErrorNodeRefusedRequest},
+		{CodeAndMessage(-32602, "missing in long-term storage"), RouterErrorUserInvalidParams},
 		{MessageContains("missing in long-term storage"), RouterErrorChainSolanaMissingLongTerm}, // message-based fallback
 		{CodeEquals(-32010), RouterErrorChainSolanaExcludedFromIndex},                            // "Excluded from account secondary indexes"
 		{CodeEquals(-32013), RouterErrorChainSolanaSignatureLengthMismatch},                      // "Signature length mismatch"
@@ -99,17 +109,33 @@ var chainErrorMappings = map[ChainFamily][]errorMapping{
 		// generic "block not found" row labelled it so before the catch-all below existed.
 		{CodeAndMessage(-8, "block not found"), RouterErrorChainBlockNotFound},
 		{CodeEquals(-8), RouterErrorChainBitcoinInvalidParameter},
+		// The -5 rows from here to "invalid address" read bitcoind's own sentence, which opens its
+		// message (bitcoindSentence): a -5 that quotes the request after words of its own is none of them.
+		//
 		// A transaction this node cannot look up because it keeps no transaction index, or has not
-		// finished building it: a node started with -txindex may answer.
-		{CodeAndMessage(-5, "use -txindex"), RouterErrorNodeDataNotHeld},
-		{CodeAndMessage(-5, "still in the process of being indexed"), RouterErrorNodeDataNotHeld},
-		{CodeAndMessage(-5, "block not found"), RouterErrorChainBlockNotFound},
-		{CodeAndMessage(-5, "block hash not found"), RouterErrorChainBlockNotFound}, // getrawtransaction with a block hash
-		{CodeAndMessage(-5, "no such"), RouterErrorChainTxNotFound},                 // getrawtransaction
-		{CodeAndMessage(-5, "transaction not in mempool"), RouterErrorChainTxNotFound},
-		// Zebra (Zcash) getrawtransaction: "Transaction not found in mempool or best chain". The
-		// generic "transaction not found" row labelled it so before the catch-all below existed.
-		{CodeAndMessage(-5, "transaction not found"), RouterErrorChainTxNotFound},
+		// finished building it: a node started with -txindex may answer. getrawtransaction's "No such
+		// mempool transaction. Use -txindex ..." and "... Blockchain transactions are still in the
+		// process of being indexed" (bitcoind v32.1 src/rpc/rawtransaction.cpp:340, :342).
+		{bitcoindSentence("No such", "use -txindex"), RouterErrorNodeDataNotHeld},
+		{bitcoindSentence("No such", "still in the process of being indexed"), RouterErrorNodeDataNotHeld},
+		// "Block not found": among others src/rpc/blockchain.cpp:187 (a hash_or_height argument), :695
+		// (getblockheader), :895 (getblock), :3038 (getblockfilter) and src/rpc/txoutproof.cpp:81
+		// (gettxoutproof); "Block not found in chain" (txoutproof.cpp:177, verifytxoutproof); Zebra's
+		// "block not found" (v8.0.0 zebra-rpc/src/methods.rs:2494, getrawtransaction with a block hash).
+		{bitcoindSentence("Block not found"), RouterErrorChainBlockNotFound},
+		// getrawtransaction with a block hash it does not know (rawtransaction.cpp:320).
+		{bitcoindSentence("Block hash not found"), RouterErrorChainBlockNotFound},
+		// getrawtransaction: "No such mempool or blockchain transaction", "No such transaction found
+		// in the provided block" (rawtransaction.cpp:338, :344, ". Use gettransaction for wallet
+		// transactions." after it at :346).
+		{bitcoindSentence("No such"), RouterErrorChainTxNotFound},
+		// getmempoolentry, getmempoolancestors, getmempooldescendants, getmempoolcluster
+		// (src/rpc/mempool.cpp:955, :807, :868, :920).
+		{bitcoindSentence("Transaction not in mempool"), RouterErrorChainTxNotFound},
+		// Zebra (Zcash) getrawtransaction: "Transaction not found in mempool or best chain" (v8.0.0
+		// zebra-rpc/src/methods.rs:1472, :2604). The generic "transaction not found" row labelled it
+		// so before the catch-all below existed.
+		{bitcoindSentence("Transaction not found"), RouterErrorChainTxNotFound},
 		// The one -5 the generic table already read as the caller's ("invalid address", e.g.
 		// verifymessage), kept as it was so this row changes nothing for it.
 		{CodeAndMessage(-5, "invalid address"), RouterErrorUserInvalidAddress},
@@ -131,7 +157,13 @@ var chainErrorMappings = map[ChainFamily][]errorMapping{
 		{MessageContains("account sequence mismatch"), RouterErrorChainInvalidSequence}, // Cosmos SDK x/auth
 		{MessageContains("insufficient fees"), RouterErrorChainInsufficientFee},         // Cosmos SDK x/auth plural
 		{MessageContains("insufficient fee"), RouterErrorChainInsufficientFee},          // Singular variant
-		// "account not found" is Cosmos SDK x/auth for a missing signer account.
+		// "account not found" anywhere in a message: a module's own error can carry it.
+		// Celestia's Fibre module (celestia-app v11) refuses a message whose signer has no
+		// escrow account with "escrow account not found for signer", which a simulate returns
+		// under Unknown, the gateway's 500 (reply_fixtures.json). x/auth's own words never
+		// match: a query for a missing account is "account <address> not found" under
+		// NotFound (NODE_DATA_NOT_HELD), and a signer with no account is refused with code 9,
+		// which cosmosTxRefusalRows read first (MAG-6429).
 		// Generic Tier-1 doesn't carry this matcher because EVM uses different
 		// phrasing and would false-match contract calls against unfunded addresses.
 		{MessageContains("account not found"), RouterErrorChainAccountNotFound},
@@ -481,6 +513,23 @@ func restNodeSentencePattern(sentence string) string {
 	return `(?i)^(?:HTTP \d+: )?(?:rpc error: code = [A-Za-z]+ desc = )?` + regexp.QuoteMeta(sentence)
 }
 
+// bitcoindSentence matches one of bitcoind's own sentences under -5 (RPC_INVALID_ADDRESS_OR_KEY):
+// the message opens with sentence, in any case, behind the "HTTP <status>: " the router writes ahead
+// of a non-2xx reply's text or without it (bitcoind answers a JSON-RPC 1.0 request's error with 500),
+// and then holds each of words in turn. bitcoind writes these sentences as fixed text that opens the
+// message. Its other errors under -5 quote the request after words of their own ("Invalid Bitcoin
+// address: <output>", "'<expression>' is not a valid descriptor function", `Pubkey "<key>" must be a
+// hex string`: bitcoind v32.1 src/rpc/rawtransaction_util.cpp:135, src/script/descriptor.cpp:2794,
+// src/rpc/util.cpp:227), so a sentence inside such a quote is not read as the node's (MAG-6412), as
+// restNodeSentence reads a REST node's.
+func bitcoindSentence(sentence string, words ...string) ErrorMatcher {
+	pattern := `(?i)^(?:HTTP \d+: )?` + regexp.QuoteMeta(sentence)
+	for _, word := range words {
+		pattern += `.*` + regexp.QuoteMeta(word)
+	}
+	return codeAndMessageRegex(bitcoinRPCInvalidAddressOrKey, pattern)
+}
+
 // familyScopedMatcher is a generic row read only on the chains of some families: one node
 // software's wording, kept in the generic table so it keeps its place in the match order.
 // ClassifyError skips it on a chain of any other family.
@@ -646,11 +695,11 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 		{CodeEquals(-32601), RouterErrorNodeMethodNotFound},
 		// -32700 and -32600 from a node are not the caller's mistake (rulebook Part IV, Appendix C row
 		// 13; MAG-5248 item 4). The router parsed the request and checked its shape before sending
-		// it, so a node that cannot parse it failed (C5), and one that calls it invalid cannot serve
-		// it here (C3): either way another provider is asked. A vendor's -32600 for a method it does
-		// not serve (Alchemy's "Unsupported method: <m> on <NETWORK>") needs no row of its own any
-		// more: every -32600 is now what that row made it, a node's refusal another provider may not
-		// share.
+		// it. Parsers differ, so a node that cannot parse it, like one that calls it invalid, cannot
+		// serve it here (C3): another provider is asked, and neither node is blamed. A vendor's -32600
+		// for a method it does not serve (Alchemy's "Unsupported method: <m> on <NETWORK>") needs no
+		// row of its own any more: every -32600 is now what that row made it, a node's refusal
+		// another provider may not share.
 		{CodeEquals(-32700), RouterErrorNodeParseError},
 		{CodeEquals(-32600), RouterErrorNodeRefusedRequest},
 		{CodeEquals(-32602), RouterErrorUserInvalidParams},

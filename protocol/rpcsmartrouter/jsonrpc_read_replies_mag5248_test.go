@@ -47,8 +47,10 @@ func TestJSONRPCRead_RepliesReadInTheChaptersOrder_MAG5248(t *testing.T) {
 		// Items 2 and 3: an error no row reads under a 2xx is unknown: asked elsewhere, never blamed.
 		{"an unmatched -32000 under a 200", "2, 3", refusalReply{http.StatusOK, `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"something no row reads"}}`}, false},
 		{"an unknown code under a 200", "2, 3", refusalReply{http.StatusOK, `{"jsonrpc":"2.0","id":1,"error":{"code":-31999,"message":"the node says something new"}}`}, false},
-		// Item 4: a node's -32700 is its failure (C5), its -32600 cannot serve here (C3).
-		{"a node's -32700", "4", refusalReply{http.StatusOK, `{"jsonrpc":"2.0","id":1,"error":{"code":-32700,"message":"Parse error"}}`}, true},
+		// Item 4: a node's -32700 and -32600 cannot serve here (C3): parsers differ, so another
+		// provider may read what this one refuses.
+		{"a node's -32700", "4", refusalReply{http.StatusOK, `{"jsonrpc":"2.0","id":1,"error":{"code":-32700,"message":"Parse error"}}`}, false},
+		{"a node's -32700 under a 400", "4", refusalReply{http.StatusBadRequest, `{"jsonrpc":"2.0","id":1,"error":{"code":-32700,"message":"Parse error"}}`}, false},
 		{"a node's -32600", "4", refusalReply{http.StatusOK, `{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"Invalid Request"}}`}, false},
 		{"Alchemy's -32600 for a method it does not serve", "4, vendor rows", refusalReply{http.StatusOK, `{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"Unsupported method: eth_getBalance on ETH_MAINNET"}}`}, false},
 		// Item 6: bare statuses, by their class.

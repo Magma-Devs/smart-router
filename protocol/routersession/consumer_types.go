@@ -413,6 +413,15 @@ func (e *Endpoint) IsEnabled() bool {
 	return e.Enabled
 }
 
+// ConnectionRefusalCount returns ConnectionRefusals under the endpoint mutex, which every write of it
+// holds. A read that can overlap a relay still running goes through here: a request that ended on its
+// budget can leave an attempt that strikes its endpoint after the caller has the reply.
+func (e *Endpoint) ConnectionRefusalCount() uint64 {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.ConnectionRefusals
+}
+
 // EndpointHealthSnapshot is a consistent, point-in-time view of an endpoint's enable/recovery state
 // for read-only debug introspection (MAG-2202 /debug/endpoint-state). Captured under e.mu so a caller
 // never observes a half-applied MarkUnhealthy / RecordProbeVerdict transition. DisabledAt and

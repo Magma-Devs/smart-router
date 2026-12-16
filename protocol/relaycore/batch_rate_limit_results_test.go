@@ -2,6 +2,7 @@ package relaycore
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"testing"
 
@@ -49,4 +50,41 @@ func TestResultsManager_ABatchOfRateLimitsIsOne(t *testing.T) {
 	require.False(t, fileNodeError(t,
 		`[{"jsonrpc":"2.0","id":1,"error":{"code":-32090,"message":"Too many requests"}},{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"method not found"}}]`).IsRateLimited(),
 		"a batch with another error in it is no rate limit")
+}
+
+// ethReadBatchProtocolMessage is an ETH1 read batch of two calls, parsed through the real chain parser.
+func ethReadBatchProtocolMessage(t *testing.T) chainlib.ProtocolMessage {
+	t.Helper()
+	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(context.Background(), "ETH1", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
+	if closeServer != nil {
+		t.Cleanup(closeServer)
+	}
+	require.NoError(t, err)
+	chainMessage, err := chainParser.ParseMsg("", []byte(`[{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]},{"jsonrpc":"2.0","id":2,"method":"eth_chainId","params":[]}]`),
+		http.MethodPost, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
+	require.NoError(t, err)
+	return chainlib.NewProtocolMessage(chainMessage, nil, nil, "dapp", "127.0.0.1")
+}
+
+// A read batch's reply that is not the batch's shape is the provider's fault whatever its elements
+// say (rulebook Part I R-O; MAG-5248, 956-8): the results manager files it NODE_MALFORMED_REPLY, as
+// the sender filed it (common.RelayResult.UnpairedReply), and the batch rule (common.JSONRPCBatchRateLimit)
+// does not read it as a rate limit even when its every element is one.
+func TestResultsManager_AReplyNotOfTheBatchsShapeIsNoBatchOfRateLimits(t *testing.T) {
+	protocolMessage := ethReadBatchProtocolMessage(t)
+	fileNodeError := func(t *testing.T, unpaired error) *common.RouterError {
+		t.Helper()
+		rm := NewResultsManager(1, "ETH1")
+		require.Error(t, rm.SetResponse(&RelayResponse{RelayResult: common.RelayResult{
+			Reply:      &pairingtypes.RelayReply{Data: []byte(`[{"jsonrpc":"2.0","id":1,"error":{"code":-32090,"message":"Too many requests"}}]`)},
+			StatusCode: http.StatusOK, IsNodeError: true, Finalized: true, UnpairedReply: unpaired,
+		}}, protocolMessage))
+		inst, ok := rm.(*ResultsManagerInst)
+		require.True(t, ok)
+		require.Len(t, inst.nodeResponseErrors.RelayErrors, 1)
+		return inst.nodeResponseErrors.RelayErrors[0].RouterError
+	}
+	require.Same(t, common.RouterErrorNodeMalformedReply, fileNodeError(t, errors.New("not the batch's shape")))
+	require.Same(t, common.RouterErrorNodeRateLimited, fileNodeError(t, nil), "setup: the same array, not filed unpaired, is a batch of rate limits")
 }

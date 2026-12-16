@@ -151,11 +151,19 @@ func TestJSONRPCReadBatch_TheWorstElementInRulebookOrderIsTheKind_MAG5248(t *tes
 		},
 		{
 			"C5 beside unknown: C5 is the kind, whichever comes first", "ETH1", ethTwoCalls,
-			batch(element("1", unknownError), element("2", parseError)), "NODE_PARSE_ERROR", false, true,
+			batch(element("1", unknownError), element("2", internalError)), "NODE_INTERNAL_ERROR", false, true,
 		},
 		{
 			"several C5 elements count once toward N", "ETH1", ethThreeCalls,
-			batch(element("1", parseError), element("2", internalError), element("3", parseError)), "NODE_PARSE_ERROR", false, true,
+			batch(element("1", internalError), element("2", internalError), element("3", internalError)), "NODE_INTERNAL_ERROR", false, true,
+		},
+		{
+			"a node's -32700 beside an answer: C3 is the kind, no fault", "ETH1", ethTwoCalls,
+			batch(element("1", answerElement), element("2", parseError)), "NODE_PARSE_ERROR", false, false,
+		},
+		{
+			"C5 beside a node's -32700: C5 is the kind", "ETH1", ethTwoCalls,
+			batch(element("1", parseError), element("2", internalError)), "NODE_INTERNAL_ERROR", false, true,
 		},
 		{
 			"unknown beside C3: unknown is the kind, not scored", "ETH1", ethTwoCalls,

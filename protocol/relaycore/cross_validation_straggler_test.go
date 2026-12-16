@@ -193,3 +193,22 @@ func TestWatchCrossValidationStragglers(t *testing.T) {
 		require.Equal(t, common.CrossValidationStragglerOutcomeAgreed, outcomes["p3"])
 	})
 }
+
+// A late read batch reply that is not the batch's shape is a node error, as the sender filed it
+// (common.RelayResult.UnpairedReply, rulebook Part I R-O; MAG-5248, 956-8): its bytes are not read
+// again, so it does not agree with a consensus it hashes as.
+func TestClassifyStragglerResponse_AReplyNotOfTheBatchsShapeIsANodeError(t *testing.T) {
+	protocolMessage := ethReadBatchProtocolMessage(t)
+	short := []byte(`[{"jsonrpc":"2.0","id":1,"result":"0x10"}]`)
+	consensus := responseContentHash(short)
+	late := func(unpaired error) *RelayResponse {
+		return &RelayResponse{RelayResult: common.RelayResult{
+			Reply: &pairingtypes.RelayReply{Data: short}, StatusCode: http.StatusOK, IsNodeError: unpaired != nil, Finalized: true, UnpairedReply: unpaired,
+		}}
+	}
+	outcome, _ := classifyStragglerResponse(late(errors.New("not the batch's shape")), consensus, protocolMessage)
+	require.Equal(t, common.CrossValidationStragglerOutcomeNodeError, outcome)
+	outcome, hash := classifyStragglerResponse(late(nil), consensus, protocolMessage)
+	require.Equal(t, common.CrossValidationStragglerOutcomeAgreed, outcome, "setup: the same bytes, not filed unpaired, agree")
+	require.Equal(t, consensus, hash)
+}

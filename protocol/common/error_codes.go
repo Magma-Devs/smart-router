@@ -516,13 +516,17 @@ var (
 		WriteAnswerForwarded: true,
 	})
 	// NODE_PARSE_ERROR (MAG-5248 item 4): a JSON-RPC or Tendermint RPC node answered -32700 "Parse
-	// error" to a request the router had already parsed as JSON. The bytes were valid, so the node
-	// failed to read them: a provider fault (C5), retried on another provider and blamed. A fault is
-	// never a write's answer (WriteAnswerForwarded): a write copy answered so under a non-2xx may have
-	// run, where USER_PARSE_ERROR forwarded it. Under a 2xx the write keeps main's handling.
+	// error" to a request the router had already parsed as JSON. It is not the caller's mistake, and
+	// not the node failing either: parsers differ, and a node or a gateway whose parser is stricter
+	// than the router's can refuse a body the router accepted. Like NODE_REFUSED_REQUEST, the node
+	// cannot serve this request here (rulebook class C3): another provider may, and this one is not
+	// blamed or scored. A write copy answered so did not run: under a non-2xx its answer goes back as
+	// it came, as USER_PARSE_ERROR's did before MAG-5248; under a 2xx it keeps main's handling.
 	RouterErrorNodeParseError = registerError(&RouterError{
 		Code: 2027, Name: "NODE_PARSE_ERROR", Category: CategoryExternal,
+		SubCategory: SubCategoryNodeCapability,
 		Description: "Node answered JSON-RPC -32700 to a request the router sent as valid JSON", Retryable: true,
+		WriteAnswerForwarded: true,
 	})
 	// NODE_MALFORMED_REPLY (MAG-5248 items 6 and 8): a JSON-RPC or Tendermint RPC node answered a
 	// request that has an id with a 2xx that holds no JSON-RPC reply (an empty body, {}, an object with
@@ -752,7 +756,9 @@ var (
 	// CHAIN_SOLANA_MISSING_LONG_TERM: -32009, "Slot N was skipped, or missing in long-term storage".
 	// A not-found row (rulebook Part I R-F, MAG-5279), not the caller's mistake: the slot has no block,
 	// or this node's long-term storage does not hold it. The router asks one more provider, then the
-	// client gets the node's reply (common.IsNotFoundRow); the endpoint is not blamed.
+	// client gets the node's reply (common.IsNotFoundRow); the endpoint is not blamed. Read by its code,
+	// or by its words under any code but -32001 to -32007, whose own rows come first, and -32700,
+	// -32600 and -32602: those describe the request, and may quote it (MAG-6412).
 	RouterErrorChainSolanaMissingLongTerm = registerError(&RouterError{
 		Code: 3302, Name: "CHAIN_SOLANA_MISSING_LONG_TERM", Category: CategoryExternal,
 		SubCategory: SubCategoryDataScope,

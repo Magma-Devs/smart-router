@@ -22,13 +22,13 @@ func TestRankBatchElement_TheRulebooksOrder(t *testing.T) {
 		{"C6, the provider refusing the router (402, 403)", ChainFamilyEVM, 0, RouterErrorNodeAccessDenied, BatchRankRefusesUs},
 		{"C4, a rate limit", ChainFamilyEVM, -32090, RouterErrorNodeRateLimited, BatchRankThrottled},
 		{"C5, a provider fault", ChainFamilyEVM, -32603, RouterErrorNodeInternalError, BatchRankProviderFault},
-		{"C5, a node's -32700", ChainFamilyEVM, -32700, RouterErrorNodeParseError, BatchRankProviderFault},
 		{"C5, a reply not in the protocol's shape", ChainFamilyEVM, 0, RouterErrorNodeMalformedReply, BatchRankProviderFault},
 		{"unknown, an error no row reads", ChainFamilyEVM, -31999, RouterErrorNodeUnrecognizedError, BatchRankProviderFault},
 		{"unknown, the router's own unknown", ChainFamilyEVM, 0, RouterErrorUnknown, BatchRankProviderFault},
 		{"C3, data this provider does not hold", ChainFamilyEVM, -32000, RouterErrorChainStatePruned, BatchRankCannotServe},
 		{"C3, a capability this provider lacks", ChainFamilyEVM, -32601, RouterErrorNodeMethodNotFound, BatchRankCannotServe},
 		{"C3, a node's -32600", ChainFamilyEVM, -32600, RouterErrorNodeRefusedRequest, BatchRankCannotServe},
+		{"C3, a node's -32700", ChainFamilyEVM, -32700, RouterErrorNodeParseError, BatchRankCannotServe},
 		{"C2, the caller's mistake", ChainFamilyEVM, -32602, RouterErrorUserInvalidParams, BatchRankCallerError},
 		{"C2, an element under id null with -32600", ChainFamilyEVM, -32600, JSONRPCNullIDElementVerdict(-32600), BatchRankCallerError},
 		{"C3 by a not-found row: bitcoind's -5", ChainFamilyBitcoin, bitcoinRPCInvalidAddressOrKey, RouterErrorChainTxNotFound, BatchRankNotFoundRow},
@@ -75,12 +75,12 @@ func TestBatchReading_WorstElementAndTheClassesPresent(t *testing.T) {
 	require.False(t, everyRateLimit.Mixed(), "every element a rate limit: the batch was refused for rate")
 	require.False(t, everyRateLimit.HoldsProviderFault())
 
-	faultAfterUnknown := read(RouterErrorNodeUnrecognizedError, RouterErrorNodeParseError, RouterErrorNodeUnrecognizedError)
-	require.Same(t, RouterErrorNodeParseError, faultAfterUnknown.Worst, "C5 stands ahead of an unknown of its rank")
+	faultAfterUnknown := read(RouterErrorNodeUnrecognizedError, RouterErrorNodeInternalError, RouterErrorNodeUnrecognizedError)
+	require.Same(t, RouterErrorNodeInternalError, faultAfterUnknown.Worst, "C5 stands ahead of an unknown of its rank")
 	require.True(t, faultAfterUnknown.HoldsProviderFault())
 
-	firstOfARank := read(RouterErrorNodeParseError, RouterErrorNodeInternalError)
-	require.Same(t, RouterErrorNodeParseError, firstOfARank.Worst, "the first element of the worst rank stands")
+	firstOfARank := read(RouterErrorNodeMalformedReply, RouterErrorNodeInternalError)
+	require.Same(t, RouterErrorNodeMalformedReply, firstOfARank.Worst, "the first element of the worst rank stands")
 	require.False(t, firstOfARank.Mixed())
 
 	unknownOnly := read(nil, RouterErrorNodeUnrecognizedError)

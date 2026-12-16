@@ -14,6 +14,7 @@ func TestUnscoredReply_VerdictsAndPauses(t *testing.T) {
 	require.Equal(t, UnscoredRefusal, RouterErrorNodeUnauthorized.Unscored())
 	require.Equal(t, UnscoredRefusal, RouterErrorNodeAccessDenied.Unscored())
 	require.Equal(t, UnscoredCannotServe, RouterErrorNodeRefusedRequest.Unscored())
+	require.Equal(t, UnscoredCannotServe, RouterErrorNodeParseError.Unscored())
 	for _, scored := range []*RouterError{nil, RouterErrorUnknown, RouterErrorNodeMethodNotSupported, RouterErrorNodeRateLimited, RouterErrorNodeMalformedReply} {
 		require.Equal(t, ScoredAsBefore, scored.Unscored(), "%v", scored)
 	}

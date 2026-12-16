@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"strconv"
+	"strings"
 
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/tidwall/gjson"
@@ -108,8 +109,10 @@ func JSONRPCReplyMissing(request, body []byte) bool {
 // (rippled), so the reply may only not be longer than the request. A reply element with no id (a
 // JSON-RPC 1.0 or rippled reply) or with id null is counted, its id not checked: JSON-RPC 2.0 answers
 // an element the node could not read (a null member, an object with no method) under id null. Ids are
-// compared as JSON values, so 1 and "1" differ. One error object for the whole batch, a reply that is
-// not an array, is not read here: the rows read it by its code (rulebook Part I R-O: "a batch
+// compared as JSON values, so 1 and "1" differ. A batch a node may answer under ids the router does
+// not read from it (batchIDsReadOtherwise) is not paired: its reply is read as main reads it, since a
+// reply under an id the node read otherwise is no reply to another batch. One error object for the
+// whole batch, a reply that is not an array, is not read here: the rows read it by its code (rulebook Part I R-O: "a batch
 // answered with a single well-formed JSON-RPC error object is one reply classified by its code under
 // §1 step 2 (for a batch the router parsed, -32600 is C3); it is not the short-array case"). An array
 // of one error answering a batch of two calls or more is that short-array case, whatever it says:
@@ -125,9 +128,13 @@ func JSONRPCBatchReplyMismatch(sentRequest, body []byte) bool {
 	if len(trimmedRequest) == 0 || trimmedRequest[0] != '[' || len(trimmed) == 0 || trimmed[0] != '[' {
 		return false
 	}
+	request := gjson.ParseBytes(trimmedRequest)
+	if batchIDsReadOtherwise(request) {
+		return false
+	}
 	owed := map[string]int{}
 	requested, withID := 0, 0
-	gjson.ParseBytes(trimmedRequest).ForEach(func(_, element gjson.Result) bool {
+	request.ForEach(func(_, element gjson.Result) bool {
 		requested++
 		if id := element.Get("id"); id.Exists() {
 			withID++
@@ -158,6 +165,37 @@ func JSONRPCBatchReplyMismatch(sentRequest, body []byte) bool {
 		return answered != requested
 	}
 	return answered > requested
+}
+
+// batchIDsReadOtherwise reports whether request, a JSON-RPC batch, holds an element whose reply a node
+// may send under another id than the one read here, or not send at all, so that its reply cannot be
+// paired with the batch: an element with more than one member named "id" in any case, or one so named
+// in another case ("ID", "Id"), which Go's encoding/json (go-ethereum, Erigon) matches without regard
+// to case, keeping the last; or an element that carries an id and names no method, which go-ethereum
+// reads as a response to a call of its own and answers with nothing (rpc/handler.go,
+// handleResponses). JSONRPCBatchReplyMismatch does not pair the reply to such a batch: it is read as
+// main reads it.
+func batchIDsReadOtherwise(request gjson.Result) bool {
+	readOtherwise := false
+	request.ForEach(func(_, element gjson.Result) bool {
+		if !element.IsObject() {
+			return true
+		}
+		idLike, exact := 0, 0
+		element.ForEach(func(key, _ gjson.Result) bool {
+			if strings.EqualFold(key.Str, "id") {
+				idLike++
+				if key.Str == "id" {
+					exact++
+				}
+			}
+			return true
+		})
+		method := element.Get("method")
+		readOtherwise = idLike > 1 || idLike != exact || (idLike > 0 && (method.Type != gjson.String || method.Str == ""))
+		return !readOtherwise
+	})
+	return readOtherwise
 }
 
 // JSONRPCBatchRefusedWhole reports whether body, a node's reply to the JSON-RPC batch sentRequest, is

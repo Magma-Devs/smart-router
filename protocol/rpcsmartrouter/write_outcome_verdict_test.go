@@ -116,6 +116,7 @@ func TestReadJSONRPCAnswer(t *testing.T) {
 		bitcoinInChain  = `{"result":null,"error":{"code":-27,"message":"Transaction already in block chain"},"id":1}`
 		invalidParams   = `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid argument 0: hex string has odd length"}}`
 		unread          = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"payload refused upstream"}}`
+		parseError      = `{"jsonrpc":"2.0","id":1,"error":{"code":-32700,"message":"Parse error"}}`
 	)
 	cosmos := common.ChainFamilyCosmosSDK
 	evm, bitcoin, xrp, solana := common.ChainFamilyEVM, common.ChainFamilyBitcoin, common.ChainFamilyXRP, common.ChainFamilySolana
@@ -171,6 +172,9 @@ func TestReadJSONRPCAnswer(t *testing.T) {
 		{"an error no row reads under a 404", evm, http.StatusNotFound, unread, false, not},
 		{"an error no row reads under a 405", evm, http.StatusMethodNotAllowed, unread, false, not},
 		{"the caller's invalid params under a 413", evm, http.StatusRequestEntityTooLarge, invalidParams, false, verdict},
+		// A node's -32700 (MAG-5248 item 4, C3): the node could not parse the write, so it did not run it.
+		{"a node's -32700 under a 400", evm, http.StatusBadRequest, parseError, false, verdict},
+		{"a node's -32700 under a 503", evm, http.StatusServiceUnavailable, parseError, false, verdict},
 		// A 3xx to a write copy may have run, whatever its body (rulebook R-A).
 		{"-32601 under a 307", evm, http.StatusTemporaryRedirect, noMethod, false, not},
 		{"a slot-already-used reply under a 308", evm, http.StatusPermanentRedirect, ethNonce, true, not},

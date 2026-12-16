@@ -9139,7 +9139,10 @@ func httpStatusRelayError(statusCode int, reply *pairingtypes.RelayReply) error 
 // batch's) is the node's answer to the batch, and carries the header when it is a node error, also
 // when an element holds neither result nor error: the rulebook's header table puts it "on a
 // composite, when any element is not C1" (Part I; Avi 2026-12-15, 956-6 J2), and MAG-5072's check
-// that every element is a JSON-RPC reply is for a body that may not be the node's. An error a
+// that every element is a JSON-RPC reply is for a body that may not be the node's. So does a read
+// batch's 2xx reply that is not the batch's shape (common.RelayResult.UnpairedReply, 956-8): a JSON
+// array the node sent, served as its reply when no provider answers, whatever its elements hold
+// ([], a short array, an element with neither result nor error). An error a
 // node reports inside a JSON-RPC result (a Tendermint broadcast's response code, XRPL's engine
 // result) is still its answer and keeps the header. An abci_query whose response code is not 0 is
 // an answer (C1, MAG-5248 item 10) and goes without it. On REST (MAG-5254 item 10) the header goes only on a reply
@@ -9168,7 +9171,8 @@ func identifiedNodeError(protocolMessage chainlib.ProtocolMessage, relayResult *
 	}
 	switch protocolMessage.GetApiCollection().CollectionData.ApiInterface {
 	case spectypes.APIInterfaceJsonRPC, spectypes.APIInterfaceTendermintRPC:
-		return relayResult.BatchReading != nil || rpcInterfaceMessages.IsJsonrpcReply(relayResult.GetReply().GetData())
+		return relayResult.BatchReading != nil || relayResult.UnpairedReply != nil ||
+			rpcInterfaceMessages.IsJsonrpcReply(relayResult.GetReply().GetData())
 	case spectypes.APIInterfaceRest:
 		body := relayResult.GetReply().GetData()
 		if cf := relayResult.GetClientFacing(); cf != nil && cf.UpstreamStatus != 0 {
