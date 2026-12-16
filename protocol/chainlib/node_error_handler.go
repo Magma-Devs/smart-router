@@ -407,6 +407,11 @@ func handleAndClassify(ctx context.Context, nodeError error, transport common.Tr
 	errorMessage = common.NodeAddressAsIn(named, errorMessage)
 	if classified != common.RouterErrorUnknown {
 		emitClassificationTelemetry(named, classified, chainID, origin, errorCode, errorMessage, false /* not already logged */)
+		if sendRefusal(nodeError) != nil {
+			// A node refusing the router keeps its status and body reachable behind the verdict, for
+			// a verification's refusal path (NodeRefusal, MAG-6269). The text is the same.
+			return common.NewRouterErrorWrapping(classified, named)
+		}
 		return common.NewRouterError(classified, named.Error())
 	}
 

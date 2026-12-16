@@ -1096,10 +1096,15 @@ func revalidateProviderCollections(
 		NodeUrlRouter: nodeUrlRouter,
 	})
 
+	var admission chainlib.ProviderAdmission
 	if len(only) > 0 {
-		return verificationFetcher.ValidateCollectionsAgain(attemptCtx, previous, only, skip)
+		admission, err = verificationFetcher.ValidateCollectionsAgain(attemptCtx, previous, only, skip)
+	} else {
+		admission, err = verificationFetcher.ValidateCollectionsExcept(attemptCtx, skip)
 	}
-	return verificationFetcher.ValidateCollectionsExcept(attemptCtx, skip)
+	// A refusal of the router the pass met is the listener's refusal path's too (MAG-6269).
+	checkRefusalSinkOf(ctx).observePass(ctx, provider, admission, err)
+	return admission, err
 }
 
 // providerNodeError is err with each of the provider's node urls named as relay_end names an

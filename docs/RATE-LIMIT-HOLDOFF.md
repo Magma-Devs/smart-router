@@ -23,11 +23,16 @@ another registry, and tests use `NewRegistry` or the jitter-free `NewRegistryWit
   hold-off by up to +20% and never shortens it, so a fleet held off by one vendor-wide
   limit does not return in a synchronized burst.
 - **One strike per hold-off.** A strike is a hold-off that ended in another 429, not a
-  429. A 429 that arrives while the URL is still held off adds no strike and leaves the
-  hold-off where it is — `RecordRateLimit` returns what is left of it — unless its
-  Retry-After asks for longer, which extends the hold-off to the ask, still without a
-  strike. A vendor's per-second quota answers a burst with one 429 per request already in
-  flight; counted one strike each, seven 429s inside one second took a 30s hold-off to
+  429. A 429 that arrives while the URL is still held off — by its own hold-off or by its
+  provider entry's escalation — adds no strike and leaves the hold-off where it is
+  (`RecordRateLimit` returns what is left of it), unless its Retry-After asks for longer,
+  which extends the hold-off to the ask, still without a strike (Part I R-H). A URL held
+  only by the escalation no longer gets a strike and a hold-off of its own (MAG-5061), but
+  Retry-After stays its floor: an ask shorter than the escalation still moves the URL's own
+  hold-off to it, so when a sibling's answer drops the escalation the URL stays held to the
+  vendor's wait. Only an ask past the whole pause extends it and is `recorded`. A
+  vendor's per-second quota answers a burst with one 429 per request already in flight;
+  counted one strike each, seven 429s inside one second took a 30s hold-off to
   the 30m cap (MAG-4386: QuickNode, 28 real 429s in about 2s, 31-35 min). The
   provider-name escalation is still checked on every 429.
 - **Only Retry-After is read.** Vendor quota headers are not: QuickNode answers a 429 with
@@ -36,10 +41,16 @@ another registry, and tests use `NewRegistry` or the jitter-free `NewRegistryWit
   (delta-seconds, epoch seconds, milliseconds), and the floor rule means a misread can
   only lengthen a hold-off; and the relay path never sees it, because the reply-header
   filter (MAG-3104) keeps only Retry-After and Date before the 429 is typed.
-- **Any answer clears.** An upstream that answered a request — success or a genuine
-  failure — is no longer refusing us for load: the URL's strikes and the provider
-  escalation are dropped, and later failures reach their normal handling at the normal
-  cadence. An answer recorded under a provider's name clears the URL's url-only entry too
+- **An answer clears; a refusal, an unknown reply or a fault does not.** An upstream that
+  answered a relay — a success, a caller's error, a node error that is the answer, or a
+  "cannot serve here" (C3: data it does not hold, a request it turned down, a bare 4xx
+  other than 401, 402 and 403) — is no longer refusing us for load: the URL's strikes and
+  the provider escalation are dropped, and later failures reach their normal handling at
+  the normal cadence. A 401, 402 or 403 (the provider refusing the router), an unknown
+  reply (a 1xx or 3xx, an error no row reads under a 2xx), a fault and a timeout clear
+  nothing (rulebook Part I, glossary, "Hold-off": "a fault on a relay or a probe, a
+  refusal on any path, and a timeout clear nothing"; MAG-5248, `UnscoredReply.ClearsPause`).
+  An answer recorded under a provider's name clears the URL's url-only entry too
   (the key the chain tracker and the WS / gRPC subscriptions record under), so a relay
   served by the URL lifts their hold-off as well. Strike memory becomes eligible for reclamation after 1h of quiet and is
   reclaimed lazily on the next recorded 429 anywhere in the registry. The one consumer
@@ -139,7 +150,10 @@ The registry emits its own events, so every consumer is covered without wiring
 
 - `smartrouter_rate_limit_holdoffs_total{provider, event}` (`provider` is the plain name, summed over chains and interfaces) — `recorded` (a 429 held an
   endpoint off), `escalated` (counted on the transition to a provider-wide hold-off),
-  `cleared` (an answer dropped a standing penalty).
+  `cleared` (an answer dropped a standing penalty), `suppressed` (a 429 that arrived
+  while its endpoint was already held off, by its own hold-off or by its provider's
+  escalation: it adds no strike and, unless its Retry-After asks for longer, moves nothing,
+  but shows how hard the vendor kept refusing; Part I R-H's name).
 - `smartrouter_rate_limit_holdoff_seconds{provider}` — histogram of applied hold-offs,
   showing upstream Retry-After magnitudes against the exponential default.
 

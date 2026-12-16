@@ -446,6 +446,8 @@ func TestRESTFrameworkErrorHandler_EveryErrorIsTheRoutersReply(t *testing.T) {
 	}{
 		{"body over the limit", fiber.ErrRequestEntityTooLarge, http.StatusBadRequest, RouterReplyRequestRefused, fmt.Sprintf("The request body is larger than the %d bytes the router accepts.", fiber.DefaultBodyLimit)},
 		{"headers over the read buffer", fiber.ErrRequestHeaderFieldsTooLarge, http.StatusBadRequest, RouterReplyRequestRefused, "The request headers are larger than the router accepts."},
+		{"a body in a coding the router does not decode", errRequestBodyCodingUnsupported, http.StatusUnsupportedMediaType, RouterReplyRequestRefused, errRequestBodyCodingUnsupported.Message},
+		{"a body that does not decode", errRequestBodyNotDecoded, http.StatusBadRequest, RouterReplyRequestRefused, errRequestBodyNotDecoded.Message},
 		{"a request the framework cannot read", fiber.NewError(http.StatusBadRequest, "cannot parse request line"), http.StatusBadRequest, RouterReplyRequestRefused, "The router could not read this request."},
 		{"a read that timed out", fiber.ErrRequestTimeout, http.StatusRequestTimeout, RouterReplyRequestRefused, "The router could not read this request."},
 		// ROUTER_FAULT is always 500 (ticket 5255): the framework's 502, for a network error reading

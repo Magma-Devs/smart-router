@@ -97,6 +97,7 @@ var configFlagVisibility = map[string]flagVisibility{
 	"qos-sync-weight":                                flagWritten,
 	"rate-limit-websocket-requests-per-connection":   flagWritten,
 	"read-your-writes-window":                        flagWritten,
+	"refusal-episode-quiet-window":                   flagWritten,
 	"relays-health-enable":                           flagWritten,
 	"relays-health-interval":                         flagWritten,
 	"relays-health-unhealthy-interval":               flagWritten,

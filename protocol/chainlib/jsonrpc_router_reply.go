@@ -596,6 +596,8 @@ func refuseOtherFaviconMethodsJSONRPC(app *fiber.App) {
 //     GET (errWebSocketUpgradeMissing): 426 and REQUEST_REFUSED, with Upgrade: websocket.
 //   - A body over the size limit, or a header block over the read buffer: 400 and REQUEST_REFUSED.
 //     The framework answered 413 and 431 with plain text.
+//   - A body in a content coding the router does not decode, or one that does not decode
+//     (decodeRequestBody): 415 or 400 and REQUEST_REFUSED, with the refusal's own sentence.
 //   - Any other 4xx the framework gives: its status, REQUEST_REFUSED; the sentence says the router
 //     could not read the request only for a 400.
 //   - Anything else: ROUTER_FAULT, at the framework's 5xx or 500.
@@ -626,6 +628,9 @@ func jsonRPCFrameworkErrorHandler(cmdFlags common.ConsumerCmdFlags, chainID stri
 func jsonRPCFrameworkErrorReply(fiberCtx *fiber.Ctx, err error) jsonRPCRouterReply {
 	refused := func(status int, message string) jsonRPCRouterReply {
 		return jsonRPCRouterReply{status: status, code: RouterReplyRequestRefused, message: message, wholeRequest: true}
+	}
+	if refusal, ok := requestBodyRefusal(err); ok {
+		return refused(refusal.Code, refusal.Message)
 	}
 	switch {
 	case errors.Is(err, errWebSocketUpgradeRequired):
