@@ -2566,7 +2566,10 @@ func dialedNodeUrls(nodeUrls []common.NodeUrl, chainParser chainlib.ChainParser,
 //   - a url declaring none is the shared root: it yields one url per other
 //     internal path, with the path put under the url's own path and its query
 //     kept after it (common.NodeURLWithInternalPath, the join the chain router
-//     uses too, MAG-5259) — and stays
+//     uses too, MAG-5259). A url whose path already ends in one of the spec's
+//     paths serves that path as it stands and the others in its place, not
+//     under it: toncenter's `.../api/v2` serves `/v3` at `.../api/v3`
+//     (common.NodeURLForInternalPath, MAG-6275) — and stays
 //     itself only when the spec serves a root collection (servesRoot). On a
 //     spec with none (TON) no relay is ever routed to it, while its tracker
 //     polled the spec-wide head request at the bare base, got a 404 every
@@ -2644,11 +2647,12 @@ func expandInternalPaths(nodeUrls []common.NodeUrl, internalPaths []string, serv
 				continue
 			}
 			generated := nodeUrl
-			if strings.HasSuffix(nodeUrl.Url, internalPath) {
-				// The url already ENDS in this path — an operator who baked the
-				// version into the url instead of declaring `internal-path`
-				// (`https://vendor/rpc/v0_8`, no field). It is the endpoint for
-				// that path as it stands; appending would ask the vendor for
+			if common.NodeURLEndsInPath(nodeUrl.Url, internalPath) {
+				// The url's path already ENDS in this path — an operator who baked
+				// the version into the url instead of declaring `internal-path`
+				// (`https://vendor/rpc/v0_8`, no field), a key in its query or a
+				// trailing slash after it included (MAG-5259). It is the endpoint
+				// for that path as it stands; appending would ask the vendor for
 				// `/rpc/v0_8/rpc/v0_8`. On a spec with a root collection it also
 				// stays the root endpoint, added below, which is what that config
 				// serves today.
@@ -2656,7 +2660,9 @@ func expandInternalPaths(nodeUrls []common.NodeUrl, internalPaths []string, serv
 				generatedUrls = append(generatedUrls, generated)
 				continue
 			}
-			generated.Url = common.NodeURLWithInternalPath(nodeUrl.Url, internalPath)
+			// A url whose path ends in another of the spec's paths serves this one in that one's
+			// place (`.../api/v2` serves `/v3` at `.../api/v3`), not under it (MAG-6275).
+			generated.Url = common.NodeURLForInternalPath(nodeUrl.Url, internalPath, nonRoot)
 			generated.InternalPath = internalPath
 			generatedUrls = append(generatedUrls, generated)
 		}
@@ -3078,7 +3084,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 				}
 				if held {
 					endpoint.AddStateReason(routersession.EndpointDisableVerificationInconclusive, time.Now(), 0)
-					utils.FormatWarning("holding node url out of rotation: a verification check could not run", nil,
+					utils.FormatWarning("holding node url out of rotation: a verification check decided nothing about it", nil,
 						utils.LogAttr("endpoint", metrics.NodeLogName(provider.Name, url.Url)),
 						utils.LogAttr("provider", provider.Name),
 					)
@@ -3104,6 +3110,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 				continue
 			}
 			warnMethodOnlyPaths(provider.Name, endpoints)
+			routersession.LinkProviderSiblings(endpoints)
 
 			// Create provider session with static configuration.
 			// If stake is specified in the static provider config, use it.
@@ -3431,6 +3438,8 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 		})
 		// Start background cleanup goroutine
 		grpcSubManager.SetEndpointNames(providerNamesByURL(relevantStaticProviderList, relevantBackupProviderList))
+		// A node's trailers on a refused stream pass the filter a single-reply call's do (MAG-5853).
+		grpcSubManager.SetReplyHeaderDirectives(rpcSmartRouterServer.replyHeaderDirectives)
 		grpcSubManager.SetURLLendRank(sessionManager.URLLendRank)
 		grpcSubManager.Start(ctx)
 		rpcSmartRouterServer.grpcSubscriptionManager = grpcSubManager
@@ -4130,14 +4139,14 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 	cmdRPCSmartRouter.Flags().IntVar(&relaycore.RelayRetryLimit, common.SetRelayRetryLimitFlag, relaycore.DefaultRelayRetryLimit, "max total relay retry attempts across all error types (node and protocol errors combined; 0 disables retries). Also bounds a new WebSocket or gRPC subscription: it tries at most this many more endpoints after the first, so 0 means one endpoint per subscribe. A url whose own pool has no room for the subscription is passed without spending a retry")
 	cmdRPCSmartRouter.Flags().Bool(common.StatefulToBackupFlag, false, "also broadcast stateful relays (transaction submission) to the backup tier. OFF by default: a stateful relay reaches every provider it selects, so this sends EVERY stateful request to the backup — including the ones the primaries serve fine — and a fast backup can answer the caller first. Turn it on to maximise the chance a transaction lands, accepting the backup spend. With it off, a write reaches the backup tier only when no primary of its route can take it: one copy to each backup and each ejected primary, 10 at most, when every primary of its route is ejected, and one backup when no primary serves its route at all. A write under the cost strategy, pinned with router-select-provider, sticky, or cross-validated is not broadcast that way")
 	cmdRPCSmartRouter.Flags().Duration(common.ReadYourWritesWindowFlag, common.DefaultReadYourWritesWindow, "how long an eth_sendRawTransaction's sender and hash stay pinned to the upstream that accepted it: the sender's pending-nonce reads and lookups of the hash go there, so a wallet reads back its own write instead of an upstream the write has not reached yet. Pod-local, and a preference — an upstream that cannot take the read gives way to ordinary selection. 0 turns it off")
-	cmdRPCSmartRouter.Flags().BoolVar(&rpcInterfaceMessages.BatchNodeErrorOnAny, common.BatchNodeErrorOnAnyFlag, false, "if true, batch requests are treated as node errors if ANY sub-request fails; if false (default), only if ALL fail. Either way a batch with a failed element carries router-identified-node-error and is never cached")
+	cmdRPCSmartRouter.Flags().BoolVar(&rpcInterfaceMessages.BatchNodeErrorOnAny, common.BatchNodeErrorOnAnyFlag, true, "if true (default), a batch reply is a node error if ANY sub-request fails, and is read by its worst element (rulebook Part I R-O): served as the node sent it, never cached, and not sent again unless every element is a rate limit; if false, only if ALL fail, as before. Either way a batch with a failed element carries router-identified-node-error and is never cached")
 	// optimizer qos sampling cadence — drives the in-memory /metrics
 	// selection-score cache and the OTel optimizer_qos emit.
 	cmdRPCSmartRouter.Flags().DurationVar(&metrics.OptimizerQosServerSamplingInterval, common.OptimizerQosServerSamplingIntervalFlag, time.Second*1, "interval to sample optimizer qos reports")
 	// websocket flags
 	cmdRPCSmartRouter.Flags().IntVar(&chainlib.WebSocketRateLimit, common.RateLimitWebSocketFlag, chainlib.WebSocketRateLimit, "rate limit (per second) websocket requests per user connection, default is unlimited")
 	cmdRPCSmartRouter.Flags().Int64Var(&chainlib.MaximumNumberOfParallelWebsocketConnectionsPerIp, common.LimitParallelWebsocketConnectionsPerIpFlag, chainlib.MaximumNumberOfParallelWebsocketConnectionsPerIp, "limit number of parallel connections to websocket, per client address, default is unlimited (0). The client address is the connection's own, or the one X-Forwarded-For names through "+common.WebsocketTrustedProxiesFlag)
-	cmdRPCSmartRouter.Flags().Int(common.WebsocketUpstreamConnectionsPerURLFlag, DefaultWebsocketConfig().UpstreamPoolMaxConnections, "the most WebSocket connections the router opens to one node url for its subscriptions. An XRP Ledger subscription takes a connection of its own, so this is also how many of them one url serves at once, and one client holds at most half of them")
+	cmdRPCSmartRouter.Flags().Int(common.WebsocketUpstreamConnectionsPerURLFlag, DefaultWebsocketConfig().UpstreamPoolMaxConnections, "the most WebSocket connections the router opens to one node url for its subscriptions. An XRP Ledger subscription that follows an account, a book or an account's history takes a connection of its own, so one url serves at most this many of them at once. XRP Ledger subscriptions that follow streams alone share one connection for each set of streams open. One client holds at most half as many XRP Ledger subscriptions as this, and at least one, each distinct subscribe to streams alone counting as one subscription")
 	cmdRPCSmartRouter.Flags().String(common.WebsocketTrustedProxiesFlag, chainlib.DefaultWebSocketTrustedProxies, "the proxies trusted to name the client in X-Forwarded-For, for "+common.LimitParallelWebsocketConnectionsPerIpFlag+" and the per-client cap on XRP Ledger subscriptions: a comma-separated list of IP addresses and CIDR ranges, empty to trust none. A connection from a trusted proxy is counted against the first address, read from the right of X-Forwarded-For, that is not one; any other connection against its own address. List only proxies that append to X-Forwarded-For the address they received the request from. The default trusts loopback and the private ranges, where a gateway in the router's cluster lives. Add the ranges of a CDN in front of that gateway, or every client behind one CDN edge shares one allowance and one cap")
 	cmdRPCSmartRouter.Flags().Int64(common.LimitWebsocketIdleTimeFlag, chainlib.DefaultMaxIdleTimeInSeconds, "limit the idle time in seconds for a websocket connection, default is 20 minutes ( 20 * 60 )")
 	cmdRPCSmartRouter.Flags().DurationVar(&chainlib.WebSocketBanDuration, common.BanDurationForWebsocketRateLimitExceededFlag, chainlib.WebSocketBanDuration, "once websocket rate limit is reached, user will be banned Xfor a duration, default no ban")
@@ -4160,7 +4169,7 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 	cmdRPCSmartRouter.Flags().DurationVar(&common.CacheTimeout, common.CacheTimeoutFlagName, common.CacheTimeout, "per-relay cache lookup budget; must exceed the network round trip to the cache backend, so raise it for a remote (e.g. cross-region RESP) backend (e.g., 400ms)")
 	cmdRPCSmartRouter.Flags().Int64(common.CacheMaxEntryBytesFlagName, common.DefaultCacheMaxEntryBytes, "largest reply body, in bytes, written to the cache (gRPC or RESP backend); a larger reply is served but not written, since encoding a multi-MB entry costs more than its rare hits save. Off by default (0); set a value to turn it on")
 	cmdRPCSmartRouter.Flags().Uint64(common.BenchAfterFlagName, routersession.DefaultBenchAfter,
-		"consecutive failed requests to one endpoint address before it is taken out of rotation; a successful relay resets the count. Must be > 0")
+		"consecutive failed requests to one endpoint address before it is taken out of rotation; a successful relay resets the count. A read whose reply is the node's own error document (a JSON-RPC error object, a REST JSON body, a GraphQL errors list) counts once another provider answers the same request, and not when none does. Must be > 0")
 	cmdRPCSmartRouter.Flags().IntVar(&routersession.MaxSessionsAllowedPerProvider, common.MaxSessionsPerProviderFlagName, routersession.MaxSessionsAllowedPerProvider, "max number of sessions allowed per provider")
 
 	// batch request size limit

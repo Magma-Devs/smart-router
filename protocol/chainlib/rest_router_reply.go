@@ -37,12 +37,13 @@ import (
 //	A body or a header block over the size limit                    400          REQUEST_REFUSED
 //	An api switched off, a path that cannot be read, a named
 //	provider not configured, unusable cross-validation headers,
+//	cross-validation only the caller's headers make impossible,
 //	a router-providers-block that excludes every provider           400          REQUEST_REFUSED
 //	Any method, on a spec with no enabled REST collection [2]       400          REQUEST_REFUSED
 //	A write whose outcome is unknown                                500          OUTCOME_UNKNOWN
 //	The pinned provider cannot be asked or has already failed       500 [1]      PROVIDER_UNAVAILABLE
 //	No provider can serve the request and none was asked,
-//	cross-validation cannot be staffed                              503          NO_PROVIDERS
+//	cross-validation the providers cannot staff                     503          NO_PROVIDERS
 //	No provider answered: refused, dropped (an unclassified broken
 //	connection included), or nothing to forward                    502          NO_PROVIDER_ANSWER
 //	No provider answered: timed out                                 504          NO_PROVIDER_ANSWER
@@ -73,8 +74,8 @@ import (
 // Allow.
 var restFailedRelay = failedRelayShape{routerReply: restFailedRelayReply}
 
-// ErrRESTRequestPathUnreadable is a REST request whose path the parser cannot read (an invalid
-// percent-escape). The listener refuses it with 400 and REQUEST_REFUSED.
+// ErrRESTRequestPathUnreadable is a REST request, or a Tendermint RPC GET, whose path the parser
+// cannot read (an invalid percent-escape). The listener refuses it with 400 and REQUEST_REFUSED.
 var ErrRESTRequestPathUnreadable = errors.New("the request path cannot be read")
 
 // ErrRESTSpecServesNothing is a REST request to a router whose spec has no enabled REST collection:
@@ -122,7 +123,7 @@ func (r restRouterReply) failedRelayReply(guid string) failedRelayReply {
 // restFailedRelayReply is the REST listener's reply to a request that failed with err: a refusal of
 // the request (restRefusal), a node's answer forwarded as it came, or the router's own reply
 // (restRouterReplyFor).
-func restFailedRelayReply(relayResult *common.RelayResult, err error, guid string, logger *metrics.RPCConsumerLogs) failedRelayReply {
+func restFailedRelayReply(relayResult *common.RelayResult, err error, guid string, _ []byte, _ bool, logger *metrics.RPCConsumerLogs) failedRelayReply {
 	if _, refused := restRefusal(err); !refused {
 		// The router's log line for the failure, under the request's guid: the reply names none of err.
 		logger.GetUniqueGuidResponseForError(err, guid)
@@ -161,8 +162,8 @@ func restFailedRelayReplyOf(relayResult *common.RelayResult, err error, guid str
 // restRefusal is the router's 400 to a request it refused, before asking any provider, for what the
 // request itself says: an api the spec switches off, a path that cannot be read, a
 // router-select-provider name none of the router's providers carries, cross-validation headers it
-// cannot use, or a router-providers-block that excludes every provider. ok is false for any other
-// error.
+// cannot use, cross-validation only the caller's own headers make impossible (MAG-6223), or a
+// router-providers-block that excludes every provider. ok is false for any other error.
 func restRefusal(err error) (reply restRouterReply, ok bool) {
 	refused := func(message string) (restRouterReply, bool) {
 		return restRouterReply{status: http.StatusBadRequest, code: RouterReplyRequestRefused, message: message}, true
@@ -179,6 +180,9 @@ func restRefusal(err error) (reply restRouterReply, ok bool) {
 		return refused("This API is disabled on this router.")
 	case errors.Is(err, ErrRESTRequestPathUnreadable):
 		return refused("The request path cannot be read.")
+	case errors.Is(err, ErrInvalidCrossValidationGroups):
+		// Read before the next case, which it is as well: the caller's numbers may be right.
+		return refused("The router-cross-validation-groups header cannot be used: name at least one provider group, and send it with router-cross-validation-max-participants and router-cross-validation-agreement-threshold.")
 	case errors.Is(err, ErrInvalidCrossValidationHeaders):
 		return refused("The cross-validation headers cannot be used: send router-cross-validation-max-participants and router-cross-validation-agreement-threshold together, as positive integers, the threshold no greater than the participants.")
 	case errors.Is(err, routersession.ProvidersBlockedByCallerError):
@@ -196,7 +200,8 @@ func restRefusal(err error) (reply restRouterReply, ok bool) {
 //     it (rpcsmartrouter's writeOutcomeReply, MAG-5256), so this answers only an unclear write that
 //     reaches the listener without one;
 //   - no provider answered (the relay's no-answer verdict): NO_PROVIDER_ANSWER, 502 or 504;
-//   - cross-validation could not be staffed: NO_PROVIDERS, 503; the providers did not agree, or too
+//   - cross-validation the providers could not staff: NO_PROVIDERS, 503 (one only the caller's
+//     headers make impossible is refused above, MAG-6223); the providers did not agree, or too
 //     few answered: NO_PROVIDER_ANSWER at the relay's status;
 //   - the pinned provider cannot be asked, or has already failed: PROVIDER_UNAVAILABLE at the relay's
 //     status;
@@ -416,6 +421,8 @@ func sendRESTRouterReply(fiberCtx *fiber.Ctx, guid string, reply restRouterReply
 //   - A body over the size limit, or a header block over the read buffer: 400 and REQUEST_REFUSED.
 //     The framework answered 413 and 431 with plain text; the ticket refuses a request the router
 //     will not read with 400, as it does every refusal but a method the path is not served with.
+//   - A body in a content coding the router does not decode, or one that does not decode
+//     (decodeRequestBody): 415 or 400 and REQUEST_REFUSED, with the refusal's own sentence.
 //   - Any other 4xx the framework gives (a request it cannot read, a read that timed out): its
 //     status, REQUEST_REFUSED.
 //   - Anything else: ROUTER_FAULT, 500, a 5xx of the framework's included (its 502 for a network
@@ -442,6 +449,9 @@ func restFrameworkErrorHandler(cmdFlags common.ConsumerCmdFlags, chainID string)
 func restFrameworkErrorReply(fiberCtx *fiber.Ctx, err error) restRouterReply {
 	refused := func(status int, message string) restRouterReply {
 		return restRouterReply{status: status, code: RouterReplyRequestRefused, message: message}
+	}
+	if refusal, ok := requestBodyRefusal(err); ok {
+		return refused(refusal.Code, refusal.Message)
 	}
 	switch {
 	case errors.Is(err, fiber.ErrRequestEntityTooLarge):

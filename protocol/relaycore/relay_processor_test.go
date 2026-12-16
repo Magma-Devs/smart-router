@@ -1675,7 +1675,7 @@ func TestIsNonRetryableNodeError_Classification(t *testing.T) {
 		{name: "execution reverted with data is non-retryable", chainID: "ETH1", status: 200, message: "execution reverted: NFT not found", want: true},
 		// MAG-2771: a claim about this node; another provider may serve the method.
 		{name: "a node's method not found is retryable", chainID: "ETH1", status: 404, message: "method not found", want: false},
-		{name: "user parse error is non-retryable", chainID: "ETH1", status: -32700, message: "parse error", want: true},
+		{name: "a node's parse error is retryable (MAG-5248 item 4)", chainID: "ETH1", status: -32700, message: "parse error", want: false},
 		{name: "generic transient error is retryable", chainID: "ETH1", status: 502, message: "bad gateway", want: false},
 		{name: "unknown message is retryable (returns false)", chainID: "ETH1", status: 0, message: "totally unfamiliar garbage", want: false},
 	}

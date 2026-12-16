@@ -81,22 +81,23 @@ func TestGethRefusalsReadAsTheTransactionsOwn_MAG5268(t *testing.T) {
 }
 
 // TestGethRepliesTheRowsLeaveAlone_MAG5268 pins the replies the geth write rows must not read: each
-// classifies as it did before them, and each waits on a decision (the numbers are MAG-5268's).
+// classifies as it would without them, and each waits on a decision (the numbers are MAG-5268's).
+// An unmatched -32000 has no row since MAG-5248, so those read as unknown.
 func TestGethRepliesTheRowsLeaveAlone_MAG5268(t *testing.T) {
 	for _, tc := range []gethReply{
 		// Decision 1: a default node answers success for these; one run with --txpool.nolocals refuses.
 		{"pool full", -32000, "txpool is full", RouterErrorChainMempoolFull},
 		{"underpriced", -32000, "transaction underpriced", RouterErrorChainTxUnderpriced},
-		{"future replaces pending", -32000, "future transaction tries to replace pending", RouterErrorNodeServerError},
-		{"gapped delegated", -32000, "gapped-nonce tx from delegated accounts", RouterErrorNodeServerError},
-		{"in-flight delegated", -32000, "in-flight transaction limit reached for delegated accounts", RouterErrorNodeServerError},
-		{"authority reserved", -32000, "authority already reserved", RouterErrorNodeServerError},
+		{"future replaces pending", -32000, "future transaction tries to replace pending", RouterErrorUnknown},
+		{"gapped delegated", -32000, "gapped-nonce tx from delegated accounts", RouterErrorUnknown},
+		{"in-flight delegated", -32000, "in-flight transaction limit reached for delegated accounts", RouterErrorUnknown},
+		{"authority reserved", -32000, "authority already reserved", RouterErrorUnknown},
 
 		// Decision 2: the node's own settings.
-		{"fee cap setting", -32000, "tx fee (1.83 ether) exceeds the configured cap (1.00 ether)", RouterErrorNodeServerError},
-		{"EIP-155 setting", -32000, "only replay-protected (EIP-155) transactions allowed over RPC", RouterErrorNodeServerError},
-		{"minimum tip setting", -32000, "transaction gas price below minimum: gas tip cap 0, minimum needed 1", RouterErrorNodeServerError},
-		{"bor's minimum tip", -32000, "transaction gas price below minimum: gas tip cap 1000000000, minimum needed 25000000000", RouterErrorNodeServerError},
+		{"fee cap setting", -32000, "tx fee (1.83 ether) exceeds the configured cap (1.00 ether)", RouterErrorUnknown},
+		{"EIP-155 setting", -32000, "only replay-protected (EIP-155) transactions allowed over RPC", RouterErrorUnknown},
+		{"minimum tip setting", -32000, "transaction gas price below minimum: gas tip cap 0, minimum needed 1", RouterErrorUnknown},
+		{"bor's minimum tip", -32000, "transaction gas price below minimum: gas tip cap 1000000000, minimum needed 25000000000", RouterErrorUnknown},
 
 		// Decision 3: not refusals.
 		{"request timed out", -32002, "request timed out", RouterErrorNodeResourceUnavailable},
@@ -107,30 +108,30 @@ func TestGethRepliesTheRowsLeaveAlone_MAG5268(t *testing.T) {
 		// and op-geth still do (geth v1.17.10 core/txpool/validation.go L140, L151 and L168); the rest
 		// are Erigon's and op-geth's.
 		{"intrinsic gas, geth's pool before v1.17.11", -32000, "intrinsic gas too low: gas 21000, minimum needed 53000", RouterErrorChainGasTooLow},
-		{"floor, geth's pool before v1.17.11", -32000, "insufficient gas for floor data gas cost: gas 21000, minimum needed 25000", RouterErrorNodeServerError},
-		{"empty auth list, geth's pool before v1.17.11", -32000, "set code tx must have at least one authorization tuple", RouterErrorNodeServerError},
-		{"Erigon's chain id", -32000, "invalid chain id, expected: 560048 got: 17000", RouterErrorNodeServerError},
-		{"Erigon's gas limit", -32000, "INTERNAL_ERROR: gas limit is too high", RouterErrorNodeServerError},
-		{"op-geth's gas limit", -32000, "exceeds maximum per-transaction gas limit: transaction gas 40000000, limit 30000000", RouterErrorNodeServerError},
+		{"floor, geth's pool before v1.17.11", -32000, "insufficient gas for floor data gas cost: gas 21000, minimum needed 25000", RouterErrorUnknown},
+		{"empty auth list, geth's pool before v1.17.11", -32000, "set code tx must have at least one authorization tuple", RouterErrorUnknown},
+		{"Erigon's chain id", -32000, "invalid chain id, expected: 560048 got: 17000", RouterErrorUnknown},
+		{"Erigon's gas limit", -32000, "INTERNAL_ERROR: gas limit is too high", RouterErrorUnknown},
+		{"op-geth's gas limit", -32000, "exceeds maximum per-transaction gas limit: transaction gas 40000000, limit 30000000", RouterErrorUnknown},
 
 		// Decision 5: a vendor's wording.
-		{"vendor gas limit", -32000, "gas limit too high - 20000000", RouterErrorNodeServerError},
-		{"vendor method", -32000, "method is not allowed on this endpoint", RouterErrorNodeServerError},
+		{"vendor gas limit", -32000, "gas limit too high - 20000000", RouterErrorUnknown},
+		{"vendor method", -32000, "method is not allowed on this endpoint", RouterErrorUnknown},
 
 		// Decision 6, the node's version: a type or a sidecar another version takes.
-		{"type not supported", -32000, "transaction type not supported", RouterErrorNodeServerError},
-		{"type not supported, signer", -32000, "invalid sender: transaction type not supported", RouterErrorNodeServerError},
-		{"type before its fork", -32000, "transaction type not supported: type 4 rejected, pool not yet in Prague", RouterErrorNodeServerError},
-		{"blob tx version", -32000, "unsupported blob tx version 2", RouterErrorNodeServerError},
-		{"sidecar conversion", -32000, "blob sidecar conversion failed: bad blob", RouterErrorNodeServerError},
-		{"sidecar version", -32000, "Wrong sidecar format: unexpected sidecar version, want: 1, got: 0", RouterErrorNodeServerError},
-		{"sidecar proofs", -32000, "Wrong sidecar format: invalid number of 1 blob proofs expected 128", RouterErrorNodeServerError},
-		{"rlp with no transaction type", -32000, "rlp: input contains more than one value", RouterErrorNodeServerError},
+		{"type not supported", -32000, "transaction type not supported", RouterErrorUnknown},
+		{"type not supported, signer", -32000, "invalid sender: transaction type not supported", RouterErrorUnknown},
+		{"type before its fork", -32000, "transaction type not supported: type 4 rejected, pool not yet in Prague", RouterErrorUnknown},
+		{"blob tx version", -32000, "unsupported blob tx version 2", RouterErrorUnknown},
+		{"sidecar conversion", -32000, "blob sidecar conversion failed: bad blob", RouterErrorUnknown},
+		{"sidecar version", -32000, "Wrong sidecar format: unexpected sidecar version, want: 1, got: 0", RouterErrorUnknown},
+		{"sidecar proofs", -32000, "Wrong sidecar format: invalid number of 1 blob proofs expected 128", RouterErrorUnknown},
+		{"rlp with no transaction type", -32000, "rlp: input contains more than one value", RouterErrorUnknown},
 
 		// Decision 7, the node's pool and load.
-		{"account limit", -32000, "account limit exceeded: pooled 16 txs", RouterErrorNodeServerError},
-		{"address reserved", -32000, "address already reserved", RouterErrorNodeServerError},
-		{"conversion queue", -32000, "conversion queue is overloaded", RouterErrorNodeServerError},
+		{"account limit", -32000, "account limit exceeded: pooled 16 txs", RouterErrorUnknown},
+		{"address reserved", -32000, "address already reserved", RouterErrorUnknown},
+		{"conversion queue", -32000, "conversion queue is overloaded", RouterErrorUnknown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want.Name, ClassifyReply(ChainFamilyEVM, "jsonrpc", tc.code, tc.message).Name)

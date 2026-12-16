@@ -153,6 +153,18 @@ where its check sits: `Fail` for a basic check, `PartialFail` for an add-on or e
 
 A failed `Warning` check fails the row but never the verdict: the router logs it and serves.
 
+`checked_on` is set on a verification the URL was not asked itself: its `methods` list leaves out
+the method the check calls (or the head read a check measures from), and another URL of the same
+provider runs that check on the same path, so the URL takes that URL's result. It names that URL
+as the logs do, `provider/fingerprint`. A result is taken only when that URL's node gave one (a
+pass, a wrong value, or the node not knowing the method) and that URL did not fail its own
+`chain-id`; otherwise the URL is asked the check itself, and the field is absent. A check of the
+URL's own chain, such as `chain-id`, is always asked of the URL itself. It has `checked_on` only
+when the URL's node does not know the check's method, which its list leaves out, and another URL of
+the same provider passed the check: the URLs of one provider entry are one node. With no such URL,
+the URL is refused: its chain cannot be verified. The field is absent when the URL was asked and
+answered.
+
 A name in a URL's `addons` that the spec does not define fails the row, with an `error` naming it,
 but not the verdict: the router ignores the name and serves the rest, and the verdict lists it in
 `refusedServices`, with `reason` saying it is not defined by the spec. Only a `standalone-addons` URL

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -94,6 +95,7 @@ type SmartRouterMetricsManager struct {
 
 	// Incident group metrics
 	incidentNodeErrorsTotalMetric    *prometheus.CounterVec   // smartrouter_node_errors_total         {spec, apiInterface, provider_address, method}
+	providerRefusalsTotalMetric      *prometheus.CounterVec   // smartrouter_provider_refusals_total   {spec, apiInterface, provider_address, status}
 	incidentNodeResultsTotalMetric   *prometheus.CounterVec   // smartrouter_node_results_total        {spec, apiInterface, provider_address, method}
 	incidentRetriesTotalMetric       *prometheus.CounterVec   // smartrouter_retries_total             {spec, apiInterface, method}
 	incidentRetriesSuccessMetric     *prometheus.CounterVec   // smartrouter_retries_success_total     {spec, apiInterface, method}
@@ -333,7 +335,7 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 	}, urlLabels))
 	m.endpointURLBlockTracking = registerOrReuse(registerer, prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "rpc_endpoint_url_block_tracking",
-		Help: "Whether the router tracks the head of a node url: 1 = tracked, 0 = not tracked by design (the url serves only add-on collections and none of them declares a way to read the head). A url at 0 has no block polls, so its health is known only from the relays it serves.",
+		Help: "Whether the router tracks the head of a node url: 1 = tracked, 0 = not tracked by design (the url serves only add-on collections and none of them declares a way to read the head, or its methods list leaves out the head method while another url of its provider reads the head). A url at 0 has no block polls, so its health is known only from the relays it serves.",
 	}, urlLabels))
 	m.endpointURLRelaysServiced = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "rpc_endpoint_url_relays_serviced_total",
@@ -438,9 +440,9 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 	// method definition, by reason (MAG-4563). The lookup runs in the parser, before an endpoint
 	// is chosen, so it is per chain: no_snapshot (none held and no attempt to take one failed: after
 	// boot), upstream_lookup_failed (the method's lookup failed, lately or now, or the attempts to
-	// take a snapshot fail), not_in_snapshot (the node's reflection does not describe the method);
-	// docs/METRICS.md has the detail. Such a request is still served, with its method's default
-	// block (or none) in place of the one it names.
+	// take a snapshot fail), not_in_snapshot (the node's reflection does not describe the method, or
+	// the lookup was not sent); docs/METRICS.md has the detail. Such a request is still served, with
+	// its method's default block (or none) in place of the one it names.
 	m.routerGRPCRequestBlockUnread = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "smartrouter_grpc_request_block_unread_total",
 		Help: "Total client gRPC requests whose block the router could not read for want of a method definition, by reason (no_snapshot, not_in_snapshot, upstream_lookup_failed).",
@@ -617,6 +619,10 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 		Name: "smartrouter_node_errors_total",
 		Help: "Total node errors received from RPC endpoints by the smart router.",
 	}, incidentProviderLabels), PanicOnRegisterFailure, AliasEndpointID)
+	m.providerRefusalsTotalMetric = registerAliased(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "smartrouter_provider_refusals_total",
+		Help: "Replies in which a provider refused the router itself (HTTP 401, 402 or 403: its key, plan or address), by provider and status. Reads and writes alike; the alert that a key is dead reads it.",
+	}, []string{"spec", "apiInterface", "provider_address", "status"}), PanicOnRegisterFailure, AliasEndpointID)
 	m.incidentNodeResultsTotalMetric = registerAliased(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "smartrouter_node_results_total",
 		Help: "Client reads an RPC endpoint answered with a result rather than a node error. Not counted: a stateful request (a write, broadcast to every provider), the router's own health check, and an attempt that got no answer.",
@@ -1757,6 +1763,15 @@ func (m *SmartRouterMetricsManager) SetRelayNodeErrorMetric(chainId string, apiI
 		return
 	}
 	incCounter(m.incidentNodeErrorsTotalMetric, chainId, apiInterface, providerAddress, m.normalizeMethodLabelFor(chainId, apiInterface, method))
+}
+
+// SetProviderRefusalMetric counts one reply in which a provider refused the router itself, HTTP 401,
+// 402 or 403 (rulebook class C6, MAG-5248 item 1), on smartrouter_provider_refusals_total.
+func (m *SmartRouterMetricsManager) SetProviderRefusalMetric(chainId string, apiInterface string, providerAddress string, status int) {
+	if m == nil {
+		return
+	}
+	incCounter(m.providerRefusalsTotalMetric, chainId, apiInterface, providerAddress, strconv.Itoa(status))
 }
 
 // SetRelayNodeResultMetric counts one client read an endpoint answered with a result, on

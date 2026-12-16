@@ -409,6 +409,33 @@ func (csm *ConsumerSessionManager) ProviderGroupAssignments() map[string][]strin
 	return assignments
 }
 
+// ProvidersOutsideGroups returns every provider this session manager holds, primary or backup,
+// whose cross-validation group is not one of groups (an empty label counts as
+// common.DefaultProviderGroup, as everywhere else), sorted. A request that names its groups with
+// router-cross-validation-groups leaves these providers out (MAG-6214).
+func (csm *ConsumerSessionManager) ProvidersOutsideGroups(groups []string) []string {
+	named := make(map[string]struct{}, len(groups))
+	for _, group := range groups {
+		named[group] = struct{}{}
+	}
+	csm.lock.RLock()
+	defer csm.lock.RUnlock()
+	var outside []string
+	for _, providers := range []map[string]*ConsumerSessionsWithProvider{csm.pairing, csm.backupProviders} {
+		for address, provider := range providers {
+			label := common.DefaultProviderGroup
+			if provider != nil && provider.GroupLabel != "" {
+				label = provider.GroupLabel
+			}
+			if _, in := named[label]; !in {
+				outside = append(outside, address)
+			}
+		}
+	}
+	sort.Strings(outside)
+	return outside
+}
+
 // BackupProviderCount reports how many backup providers this session manager currently holds.
 // Cross-validation's max-participants: all (MAG-2783) needs it — backups are otherwise invisible to
 // cross-validation's provider counting, which only ever looks at ProviderGroupAssignments' primaries.
@@ -521,6 +548,38 @@ func (csm *ConsumerSessionManager) ProviderAndGroupCountsForRequest(addon string
 	return len(addresses), csm.countDistinctGroups(addresses)
 }
 
+// UntriedProvidersForRequest returns the providers not in tried that could take a request of
+// method on addon and extensions now: the primaries in rotation that support them and have a url for
+// the method (candidateAddressesForRequestLocked), and the backups the backup selector could pick
+// (eligibleBackupAddresses), leaving out the ones in busy too. backupTried reports whether any
+// provider in tried is a backup, so the request has reached the backup tier. The relay path asks it
+// for a read's deciding attempt (relaycore.DecidingAttemptGate): whether there is a provider to give
+// it, and which tier to aim it at; busy is the providers already running another read's deciding
+// attempt. method is the api's name.
+func (csm *ConsumerSessionManager) UntriedProvidersForRequest(addon string, extensions []string, method string, tried, busy []string, ctx context.Context) (primaries, backups []string, backupTried bool) {
+	ignored := make(map[string]struct{}, len(tried)+len(busy))
+	for _, address := range tried {
+		ignored[address] = struct{}{}
+	}
+	csm.lock.RLock()
+	defer csm.lock.RUnlock()
+	for address := range ignored {
+		if _, isBackup := csm.backupProviders[address]; isBackup {
+			backupTried = true
+			break
+		}
+	}
+	for _, address := range busy {
+		ignored[address] = struct{}{}
+	}
+	for _, address := range csm.candidateAddressesForRequestLocked(addon, extensions, method, ctx) {
+		if _, left := ignored[address]; !left {
+			primaries = append(primaries, address)
+		}
+	}
+	return primaries, csm.eligibleBackupAddresses(addon, extensions, newRelayRoute(nil, method), ignored, ctx), backupTried
+}
+
 // GroupCountsForRequest returns the per-group provider count among the candidate set that supports the
 // request's addon + extensions and method (group label -> count, empty label folded into
 // common.DefaultProviderGroup). Used by the per-group-quorum capacity check, which needs to know not
@@ -530,6 +589,57 @@ func (csm *ConsumerSessionManager) GroupCountsForRequest(addon string, extension
 	csm.lock.RLock()
 	defer csm.lock.RUnlock()
 	return csm.countByGroup(csm.candidateAddressesForRequestLocked(addon, extensions, method, ctx))
+}
+
+// CrossValidationCounts is everything the cross-validation capacity guard counts for one request
+// (CrossValidationCountsForRequest, MAG-6223).
+type CrossValidationCounts struct {
+	// PrimariesByGroup is the primaries in rotation that can take the request's route, by group, as
+	// GroupCountsForRequest counts them: their sum and the map's length are
+	// ProviderAndGroupCountsForRequest's two counts.
+	PrimariesByGroup map[string]int
+	// Backups is the backups the backup selector could pick for the request now, as
+	// BackupCountForRequest counts them.
+	Backups int
+	// HeldPrimariesByGroup and HeldBackups count the same way every provider this manager holds that
+	// can take the route, in rotation or not: a blocked primary and a blocked backup count. They are
+	// what the route has once every provider the manager holds is back in rotation.
+	HeldPrimariesByGroup map[string]int
+	HeldBackups          int
+	// PairedPrimariesByGroup is every primary this manager holds, by group, whatever its route: the
+	// count a configured layout is compared with. A configured primary missing from it has not passed
+	// its verification yet.
+	PairedPrimariesByGroup map[string]int
+}
+
+// CrossValidationCountsForRequest is everything the cross-validation capacity guard counts for a request
+// of method on addon and extensions (CrossValidationCounts), read under one lock so every count is of
+// the same moment (MAG-6223).
+func (csm *ConsumerSessionManager) CrossValidationCountsForRequest(addon string, extensions []string, method string, ctx context.Context) CrossValidationCounts {
+	csm.lock.RLock()
+	defer csm.lock.RUnlock()
+	route := newRelayRoute(nil, method)
+	paired := make([]string, 0, len(csm.pairing))
+	held := make([]string, 0, len(csm.pairing))
+	for address, provider := range csm.pairing {
+		paired = append(paired, address)
+		if provider.IsSupportingAddon(addon) && provider.IsSupportingExtensions(extensions, ctx) {
+			held = append(held, address)
+		}
+	}
+	heldBackups := 0
+	for _, provider := range csm.backupProviders {
+		if backupServesRoute(provider, addon, extensions, route, ctx) {
+			heldBackups++
+		}
+	}
+	return CrossValidationCounts{
+		PrimariesByGroup:       csm.countByGroup(csm.candidateAddressesForRequestLocked(addon, extensions, method, ctx)),
+		Backups:                len(csm.eligibleBackupAddresses(addon, extensions, route, nil, ctx)),
+		HeldPrimariesByGroup:   csm.countByGroup(csm.withoutProvidersLackingMethodLocked(held, addon, extensions, route)),
+		HeldBackups:            heldBackups,
+		PairedPrimariesByGroup: csm.countByGroup(paired),
+	}
 }
 
 // candidateAddressesForRequestLocked is the primaries the capacity guard counts for a request: those
@@ -2396,6 +2506,19 @@ func (csm *ConsumerSessionManager) GetSessions(ctx context.Context, wantedProvid
 			// get the endpoint we got: the only one returned, since we asked with getAllEndpoints=false
 			endpoint := endpoints[0]
 			if pickMode == endpointPickLendDisabled {
+				// A write that already has a copy on a provider in rotation is not lent an endpoint out
+				// of rotation as its last chance, whether it is switched off or held by a state reason
+				// (head-stalled, which leaves it switched on): something else serves it, and a write
+				// goes to every provider in rotation, not to one taken out (MAG-6080). Selection picks
+				// a primary whose endpoints are all out while it is still in the valid list, blocks it
+				// on finding them out, and asks for one more provider; the blocked list's last chance
+				// handed that same primary back. A write with every primary of its route ejected is
+				// broadcast instead (ejectedPrimary), and one with no copy yet keeps its last chance.
+				// An endpoint usable again (a stale block) is served as before.
+				if sessionWithProvider.lastChance && stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS && len(sessions) > 0 && !endpoint.endpoint.IsUsable() {
+					tempIgnoredProviders.providers[providerAddress] = struct{}{}
+					continue
+				}
 				if snap := endpoint.endpoint.HealthSnapshot(); !snap.Enabled {
 					// An ejected primary of a write's broadcast is lent its endpoint whatever this
 					// request was lent before: the broadcast is the write's one send.
@@ -3599,15 +3722,19 @@ func (csm *ConsumerSessionManager) eligibleBackupAddresses(addon string, extensi
 		if _, blocked := csm.blockedBackupProviders[providerAddress]; blocked {
 			continue
 		}
-		if !consumerSessionsWithProvider.IsSupportingAddon(addon) || !consumerSessionsWithProvider.IsSupportingExtensions(extensions, ctx) {
-			continue
-		}
-		if consumerSessionsWithProvider.lacksURLForMethod(addon, extensions, relayRoute) {
+		if !backupServesRoute(consumerSessionsWithProvider, addon, extensions, relayRoute, ctx) {
 			continue
 		}
 		addresses = append(addresses, providerAddress)
 	}
 	return addresses
+}
+
+// backupServesRoute reports whether a backup provider can take a request of relayRoute on addon and
+// extensions, blocked or not: it supports them (simplified validation for emergency scenarios), and it
+// has a url for relayRoute's method in its config (lacksURLForMethod), as a primary must have.
+func backupServesRoute(provider *ConsumerSessionsWithProvider, addon string, extensions []string, relayRoute *RelayRoute, ctx context.Context) bool {
+	return provider.IsSupportingAddon(addon) && provider.IsSupportingExtensions(extensions, ctx) && !provider.lacksURLForMethod(addon, extensions, relayRoute)
 }
 
 // getValidConsumerSessionsWithProviderFromBackupProviderList retrieves up to wantedCount valid
@@ -3627,11 +3754,12 @@ func (csm *ConsumerSessionManager) getValidConsumerSessionsWithProviderFromBacku
 
 	currentEpoch := csm.atomicReadCurrentEpoch() // reading the epoch here while locked, to get the epoch of the pairing.
 	if ignoredProviders.currentEpoch < currentEpoch {
-		utils.FormatDebug("ignoredProviders epoch is not the current epoch, resetting ignoredProviders", utils.Attribute{Key: "ignoredProvidersEpoch", Value: ignoredProviders.currentEpoch}, utils.Attribute{Key: "currentEpoch", Value: currentEpoch}, utils.LogAttr("GUID", ctx))
-		ignoredProviders.providers = make(map[string]struct{}) // reset the old providers as epochs changed so we have a new pairing list.
+		// The epoch advanced after this selection built its set. The set is kept: a provider is
+		// named in the config, so a name means the same provider in the next epoch, and a provider
+		// the caller left out or this request already tried stays out. Only the stamp moves.
 		ignoredProviders.currentEpoch = currentEpoch
 	}
-	// After the reset, which forgets every provider set aside: see GetSessionsOptions.RequiredBlock.
+	// See GetSessionsOptions.RequiredBlock.
 	csm.ignoreProvidersBelowRequiredBlock(ctx, ignoredProviders)
 
 	// Check if backup providers exist
@@ -3792,13 +3920,14 @@ func (csm *ConsumerSessionManager) getValidConsumerSessionsWithProvider(ctx cont
 
 	currentEpoch := csm.atomicReadCurrentEpoch() // reading the epoch here while locked, to get the epoch of the pairing.
 	if ignoredProviders.currentEpoch < currentEpoch {
-		utils.FormatDebug("ignoredProviders epoch is not the current epoch, resetting ignoredProviders", utils.Attribute{Key: "ignoredProvidersEpoch", Value: ignoredProviders.currentEpoch}, utils.Attribute{Key: "currentEpoch", Value: currentEpoch}, utils.LogAttr("GUID", ctx))
-		ignoredProviders.providers = make(map[string]struct{}) // reset the old providers as epochs changed so we have a new pairing list.
+		// The epoch advanced after this selection built its set. The set is kept: a provider is
+		// named in the config, so a name means the same provider in the next epoch, and a provider
+		// the caller left out or this request already tried stays out. Only the stamp moves.
 		ignoredProviders.currentEpoch = currentEpoch
 	}
-	// After the reset, which forgets every provider set aside, and before anything below ranks a
-	// candidate: every path below (the group-diverse ranking, plain selection and the refill) reads
-	// the ignored set, so this one call keeps all of them off a provider below the required block.
+	// Before anything below ranks a candidate: every path below (the group-diverse ranking, plain
+	// selection and the refill) reads the ignored set, so this one call keeps all of them off a
+	// provider below the required block.
 	csm.ignoreProvidersBelowRequiredBlock(ctx, ignoredProviders)
 
 	// Fetch provider addresses. When a cross-validation policy requires group diversity (minGroups > 1)
@@ -4248,6 +4377,14 @@ func (csm *ConsumerSessionManager) OnSessionCancelled(consumerSession *SingleCon
 // not session scoring, is what keeps traffic away from it (docs/RATE-LIMIT-HOLDOFF.md).
 func (csm *ConsumerSessionManager) OnSessionRateLimited(consumerSession *SingleConsumerSession, reason error) error {
 	return csm.releaseWithoutPenalty(consumerSession, reason, "OnSessionRateLimited")
+}
+
+// OnSessionNotScored releases a session whose endpoint gave a reply that leaves its score untouched:
+// an unknown reply, a refusal of the router, or a well-formed request it turned down (rulebook Part
+// I: "'Not scored' means none: the score is untouched"; common.UnscoredReply). No availability or
+// latency sample lands, and the session's consecutive errors are neither added to nor cleared.
+func (csm *ConsumerSessionManager) OnSessionNotScored(consumerSession *SingleConsumerSession, reason error) error {
+	return csm.releaseWithoutPenalty(consumerSession, reason, "OnSessionNotScored")
 }
 
 // OnSessionDataNotHeld releases a session whose endpoint answered that it does not hold the

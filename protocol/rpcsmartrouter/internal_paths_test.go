@@ -143,7 +143,8 @@ func TestExpandInternalPaths(t *testing.T) {
 		// An operator who baked the version into the url instead of declaring
 		// `internal-path` — a config that works today, because before the
 		// endpoint list carried paths at all every relay went to that one url.
-		// Appending would ask the vendor for /rpc/v0_8/rpc/v0_8.
+		// Appending would ask the vendor for /rpc/v0_8/rpc/v0_8. Its sibling path is served in its
+		// place, at /rpc/v0_9, not under it (MAG-6275).
 		got := expandInternalPaths(
 			[]common.NodeUrl{{Url: "https://vendor.example/rpc/v0_8"}},
 			[]string{"", "/rpc/v0_8", "/rpc/v0_9"},
@@ -153,7 +154,111 @@ func TestExpandInternalPaths(t *testing.T) {
 		require.Equal(t, []common.NodeUrl{
 			{Url: "https://vendor.example/rpc/v0_8"},
 			{Url: "https://vendor.example/rpc/v0_8", InternalPath: "/rpc/v0_8"},
-			{Url: "https://vendor.example/rpc/v0_8/rpc/v0_9", InternalPath: "/rpc/v0_9"},
+			{Url: "https://vendor.example/rpc/v0_9", InternalPath: "/rpc/v0_9"},
+		}, got)
+	})
+
+	t.Run("a url whose path ends in the path before its query or trailing slash is that path's endpoint (MAG-5259)", func(t *testing.T) {
+		// The url's path is what ends in the internal path, as the request line carries it: a key in
+		// the url's query, or a trailing slash, does not make it a parent. Read as text, the url was
+		// taken for a parent and the path asked for twice: ".../api/v2/v2?api_key=KEY", which no
+		// vendor serves. On TON, which serves no root collection, the url as configured was then
+		// dropped, so every v2 relay went to the doubled url.
+		got := expandInternalPaths(
+			[]common.NodeUrl{{Url: "https://ton.example/api/v2?api_key=KEY"}},
+			[]string{"/v2", "/v3"},
+			false,
+			httpOnlyCollections,
+		)
+		require.Equal(t, []common.NodeUrl{
+			{Url: "https://ton.example/api/v2?api_key=KEY", InternalPath: "/v2"},
+			{Url: "https://ton.example/api/v3?api_key=KEY", InternalPath: "/v3"},
+		}, got)
+
+		got = expandInternalPaths(
+			[]common.NodeUrl{
+				{Url: "https://strk.example/rpc/v0_8/"},
+				{Url: "https://strk.example/rpc/v0_9/?apikey=KEY"},
+				{Url: "wss://strk.example/ws/rpc/v0_8?apikey=KEY"},
+			},
+			[]string{"", "/rpc/v0_8", "/rpc/v0_9", "/ws/rpc/v0_8"},
+			true,
+			func(internalPath string, _ []string) bool { return strings.HasPrefix(internalPath, "/ws/") },
+		)
+		require.Equal(t, []common.NodeUrl{
+			{Url: "https://strk.example/rpc/v0_8/"},
+			{Url: "https://strk.example/rpc/v0_8/", InternalPath: "/rpc/v0_8"},
+			{Url: "https://strk.example/rpc/v0_9", InternalPath: "/rpc/v0_9"},
+			{Url: "https://strk.example/rpc/v0_9/?apikey=KEY"},
+			{Url: "https://strk.example/rpc/v0_8?apikey=KEY", InternalPath: "/rpc/v0_8"},
+			{Url: "https://strk.example/rpc/v0_9/?apikey=KEY", InternalPath: "/rpc/v0_9"},
+			{Url: "wss://strk.example/ws/rpc/v0_8?apikey=KEY"},
+			{Url: "wss://strk.example/ws/rpc/v0_8?apikey=KEY", InternalPath: "/ws/rpc/v0_8"},
+		}, got)
+	})
+
+	t.Run("a url baked to one path serves the spec's other paths beside it, not under it (MAG-6275)", func(t *testing.T) {
+		// The url a person pastes from a vendor already names one version. Appending gave
+		// ".../api/v2/v3", ".../rpc/v0_8/rpc/v0_9" and ".../ext/bc/C/rpc/P", urls no vendor serves:
+		// the path's startup check failed against them and the provider never served that path.
+		got := expandInternalPaths(
+			[]common.NodeUrl{{Url: "https://toncenter.example/api/v2?api_key=KEY"}},
+			[]string{"/v2", "/v3"},
+			false,
+			httpOnlyCollections,
+		)
+		require.Equal(t, []common.NodeUrl{
+			{Url: "https://toncenter.example/api/v2?api_key=KEY", InternalPath: "/v2"},
+			{Url: "https://toncenter.example/api/v3?api_key=KEY", InternalPath: "/v3"},
+		}, got)
+
+		got = expandInternalPaths(
+			[]common.NodeUrl{
+				{Url: "https://strk.example/rpc/v0_8?apikey=KEY"},
+				{Url: "wss://strk.example/ws/rpc/v0_8?apikey=KEY"},
+			},
+			[]string{"", "/rpc/v0_8", "/rpc/v0_9", "/ws/rpc/v0_8", "/ws/rpc/v0_9"},
+			true,
+			func(internalPath string, _ []string) bool { return strings.HasPrefix(internalPath, "/ws/") },
+		)
+		require.Equal(t, []common.NodeUrl{
+			{Url: "https://strk.example/rpc/v0_8?apikey=KEY"},
+			{Url: "https://strk.example/rpc/v0_8?apikey=KEY", InternalPath: "/rpc/v0_8"},
+			{Url: "https://strk.example/rpc/v0_9?apikey=KEY", InternalPath: "/rpc/v0_9"},
+			{Url: "wss://strk.example/ws/rpc/v0_8?apikey=KEY"},
+			{Url: "wss://strk.example/ws/rpc/v0_8?apikey=KEY", InternalPath: "/ws/rpc/v0_8"},
+			{Url: "wss://strk.example/ws/rpc/v0_9?apikey=KEY", InternalPath: "/ws/rpc/v0_9"},
+		}, got, "a wss url swaps its whole /ws/rpc path, the longest it ends in")
+
+		// AVAX's /C/rpc inherits eth_subscribe, so an https url never generates it and the bare
+		// C-chain url stays the endpoint C-chain traffic reaches; the url's path still names it, so
+		// the P and X chains go in its place.
+		got = expandInternalPaths(
+			[]common.NodeUrl{{Url: "https://avax.example/ext/bc/C/rpc"}},
+			[]string{"", "/C/avax", "/C/rpc", "/P", "/X"},
+			true,
+			func(internalPath string, _ []string) bool { return internalPath == "/C/rpc" },
+		)
+		require.Equal(t, []common.NodeUrl{
+			{Url: "https://avax.example/ext/bc/C/rpc"},
+			{Url: "https://avax.example/ext/bc/C/avax", InternalPath: "/C/avax"},
+			{Url: "https://avax.example/ext/bc/P", InternalPath: "/P"},
+			{Url: "https://avax.example/ext/bc/X", InternalPath: "/X"},
+		}, got)
+	})
+
+	t.Run("a query that only spells the path does not make the url that path's endpoint (MAG-5259)", func(t *testing.T) {
+		// Read as text, "...?next=/v2" ended in "/v2", so the url was taken as the v2 endpoint as it
+		// stands and v2 relays went to its own path, which is not /v2.
+		got := expandInternalPaths(
+			[]common.NodeUrl{{Url: "https://ton.example/api?next=/v2"}},
+			[]string{"/v2", "/v3"},
+			false,
+			httpOnlyCollections,
+		)
+		require.Equal(t, []common.NodeUrl{
+			{Url: "https://ton.example/api/v2?next=/v2", InternalPath: "/v2"},
+			{Url: "https://ton.example/api/v3?next=/v2", InternalPath: "/v3"},
 		}, got)
 	})
 
@@ -228,7 +333,7 @@ func TestExpandInternalPaths(t *testing.T) {
 		}, got)
 	})
 
-	t.Run("with no root collection, a url baked to a path stays that path's endpoint only", func(t *testing.T) {
+	t.Run("with no root collection, a url baked to a path is that path's endpoint and its sibling's parent", func(t *testing.T) {
 		got := expandInternalPaths(
 			[]common.NodeUrl{{Url: "https://ton.example/api/v2"}},
 			[]string{"/v2", "/v3"},
@@ -237,7 +342,7 @@ func TestExpandInternalPaths(t *testing.T) {
 		)
 		require.Equal(t, []common.NodeUrl{
 			{Url: "https://ton.example/api/v2", InternalPath: "/v2"},
-			{Url: "https://ton.example/api/v2/v3", InternalPath: "/v3"},
+			{Url: "https://ton.example/api/v3", InternalPath: "/v3"},
 		}, got)
 	})
 
