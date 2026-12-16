@@ -435,7 +435,7 @@ The record carries digests and metadata only, **never** a request or response bo
 | `servedDigest` | which answer was served — empty on failure, where there was no winner |
 | `contained` | `true` when no response hash reached the quorum and the served reply is one that enough providers contain in full (see [Replies that differ in shape](#replies-that-differ-in-shape)); absent otherwise |
 | `pluralitySize`, `pluralityProviders` | on a failed quorum, the largest agreeing group's composition |
-| `endpoints` | every provider queried, each with its outcome (`agreed`/`disagreed`/`node-error`/`protocol-error`/`not-received`) and digest — a digest is only ever meaningful alongside its outcome, since an empty digest means both "answered with empty content" and "never answered" An `agreed` endpoint whose reply agrees by content, not by hash, keeps its own digest, which then differs from `servedDigest`. |
+| `endpoints` | every provider queried, each with its outcome (`agreed`/`disagreed`/`node-error`/`protocol-error`/`not-received`) and digest — a digest is only ever meaningful alongside its outcome, since an empty digest means both "answered with empty content" and "never answered". An `agreed` endpoint whose reply agrees by content, not by hash, keeps its own digest, which then differs from `servedDigest`. |
 | `lateResolutions` | stragglers that resolved after the reply, with how long that took — empty when nothing was still pending at reply time |
 | `digestAlgorithmVersion` | which canonicalization every digest in the record used |
 

@@ -2524,6 +2524,11 @@
               "always": true
             },
             {
+              "name": "contained",
+              "type": "boolean",
+              "always": false
+            },
+            {
               "name": "reason",
               "type": "string",
               "always": true

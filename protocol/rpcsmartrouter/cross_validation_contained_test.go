@@ -281,13 +281,38 @@ func TestCrossValidationContainedConsensus_ThroughTheRelayPath(t *testing.T) {
 		require.Equal(t, "", event["error_code"])
 		require.Equal(t, "node-2", event["served_by"])
 		require.Equal(t, "CrossValidation", event["stop_reason"])
+		// The round says it was agreed by containment: the two answers hash differently, so the
+		// largest set with one hash is below the threshold the request met.
+		round, ok := event["cross_validation"].(map[string]interface{})
+		require.True(t, ok, "a cross-validated relay has a cross_validation object")
+		require.Equal(t, true, round["contained"])
+		require.EqualValues(t, 1, round["most_agreeing"])
+		require.EqualValues(t, 2, round["agreement_threshold"])
 	})
 
 	t.Run("control: a value both carry differs", func(t *testing.T) {
+		relayEnds := captureRelayEnds(t)
 		result, err := send(t, 582_000_102, containedTestBlock(t, "blockTimestamp", ""), containedTestBlock(t, "", "0x1"))
 		require.Error(t, err)
 		require.NotNil(t, result)
 		require.Equal(t, "failed", header(result, common.CROSS_VALIDATION_STATUS_HEADER_NAME))
 		require.Equal(t, common.CrossValidationReasonNoAgreement, header(result, common.CROSS_VALIDATION_FAILURE_REASON_HEADER))
+		event := normalizeRelayEnd(t, onlyRelayEnd(t, relayEnds(), 582_000_102), true)
+		round, ok := event["cross_validation"].(map[string]interface{})
+		require.True(t, ok, "a cross-validated relay has a cross_validation object")
+		require.NotContains(t, round, "contained", "a failed round was not agreed by containment")
+	})
+
+	t.Run("control: identical answers agree by hash, not by containment", func(t *testing.T) {
+		relayEnds := captureRelayEnds(t)
+		plain := containedTestBlock(t, "", "")
+		result, err := send(t, 582_000_103, plain, plain)
+		require.NoError(t, err)
+		require.Equal(t, "success", header(result, common.CROSS_VALIDATION_STATUS_HEADER_NAME))
+		event := normalizeRelayEnd(t, onlyRelayEnd(t, relayEnds(), 582_000_103), true)
+		round, ok := event["cross_validation"].(map[string]interface{})
+		require.True(t, ok, "a cross-validated relay has a cross_validation object")
+		require.NotContains(t, round, "contained")
+		require.EqualValues(t, 2, round["most_agreeing"])
 	})
 }
