@@ -344,10 +344,12 @@ func endpointCancellationIsExempt(isClientCancel bool, budgetExpired func() bool
 //     test.
 //   - The router did not cut it short inside its window. An attempt cancelled before its window
 //     (relayTimeout) ran out, by a race it lost or by a client that hung up, is exempt, the same
-//     rule endpoint health follows. Two things lift that: the request ran out of budget, which makes
-//     the silence a hang, or the attempt was still silent when its own window ran out
-//     (silentThroughWindow). Then the silence came first, and a retry answering afterwards only cut
-//     it short, so the attempt counts however it ended (MAG-4718 criterion 2, review 626-4).
+//     rule endpoint health follows. Two things lift that: the request ran out of budget while the
+//     attempt was out (budgetSpentWhileOut; one sent after the budget had ended stays exempt,
+//     MAG-6428), which makes the silence a hang, or the attempt was still silent when its own
+//     window ran out (silentThroughWindow). Then the silence came first, and a retry answering
+//     afterwards only cut it short, so the attempt counts however it ended (MAG-4718 criterion 2,
+//     review 626-4).
 //     Endpoint health keeps its own rule, endpointCancellationIsExempt, unchanged.
 func isProtocolFailure(transport common.TransportType, err error, isClientCancel bool, budgetExpired func() bool, silentThroughWindow bool) bool {
 	if transport == common.TransportGRPC || err == nil || common.AsRouterError(err) == nil || errors.Is(err, routersession.ErrBuildHTTPRequest) {
