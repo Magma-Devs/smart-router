@@ -17,6 +17,8 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/rand"
 )
 
@@ -1280,6 +1282,32 @@ func TestCopyWriteVerdict_PartIS1sNullIDRefusalRefusesTheWriteWhateverTheRegistr
 	rpcss := &RPCSmartRouterServer{}
 	require.Equal(t, writeOutcomeRejected, rpcss.copyWriteVerdict(writeCopy{status: http.StatusOK, nullIDRefusal: true}, 0))
 	require.Equal(t, writeOutcomeUnknown, rpcss.copyWriteVerdict(writeCopy{status: http.StatusOK}, 0), "a copy with no object for the write may have run")
+}
+
+// A blob send's "insufficient funds" may be this very transaction landed (MAG-5268): a copy of a
+// split's write part that answers it is read with the request it answers (writeCopy.slot,
+// relaycore.SlotWriteOf), as the results manager reads that copy, so the write may have run: unknown,
+// not rejected. A dynamic-fee send's is the node's refusal, rejected; so is a copy read with no
+// request, as a part of several writes is read, whose reply answers several.
+func TestCopyWriteVerdict_ABlobSendsInsufficientFundsMayHaveRun(t *testing.T) {
+	rpcss := &RPCSmartRouterServer{listenEndpoint: &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC}}
+	funds := []byte(`{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"insufficient funds for gas * price + value: balance 1000, queued cost 1200, tx bumped 0, overshot 200"}}`)
+	send := func(raw string) common.SlotWrite {
+		return common.SlotWrite{Method: "eth_sendRawTransaction", FirstParam: raw}
+	}
+	for _, tc := range []struct {
+		name string
+		slot common.SlotWrite
+		want string
+	}{
+		{"a blob send", send(rywGethVectors[5].raw), writeOutcomeUnknown},
+		{"a dynamic-fee send", send(evmRawTx), writeOutcomeRejected},
+		{"no request", common.SlotWrite{}, writeOutcomeRejected},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, rpcss.copyWriteVerdict(writeCopy{status: http.StatusOK, unnamed: funds, slot: tc.slot}, 0))
+		})
+	}
 }
 
 // A read part's one-element array is held to the router's ids as any batch reply is: an element under
