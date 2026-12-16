@@ -49,6 +49,11 @@ func countSubscriptionNodeError(chainID, apiInterface, method string, isWrite bo
 	return routerError
 }
 
+// subscriptionRefusalObserver reads a failed subscription attempt of the node at url for a refusal of
+// the router (HTTP 401, 402 or 403 on the WebSocket upgrade, gRPC 7 or 16 on a stream): the
+// server's refusal path, source subscription (MAG-6269). It ignores any other error.
+type subscriptionRefusalObserver func(url string, err error)
+
 // subscriptionErrorFrameReporter writes the relay_end of an error frame a node sent on an open
 // subscription: method is the subscribe method, upstream the subscription's provider.
 type subscriptionErrorFrameReporter func(method, upstream string, nodeErr *rpcclient.JsonError, routerError *common.RouterError)
@@ -62,6 +67,22 @@ func (rpcss *RPCSmartRouterServer) setWSSubscriptionManager(manager chainlib.WSS
 		// An error frame on an open subscription answers no request in flight: the manager
 		// hands it here for its relay_end (MAG-5598).
 		direct.SetErrorFrameReporter(rpcss.reportSubscriptionErrorFrame)
+		// A refused upgrade is a refusal of the router (MAG-6269).
+		direct.SetRefusalObserver(rpcss.observeSubscriptionRefusal)
+	}
+}
+
+// observeSubscriptionRefusal is the server's subscriptionRefusalObserver: it reads the refusal path
+// when called, so a manager wired before ServeRPCRequests builds the path reads it too.
+func (rpcss *RPCSmartRouterServer) observeSubscriptionRefusal(url string, err error) {
+	rpcss.refusals.observeSubscription(url, err)
+}
+
+// wireGRPCSubscriptionRefusals hands the server's gRPC subscription manager, when it has one, the
+// refusal observer (MAG-6269).
+func (rpcss *RPCSmartRouterServer) wireGRPCSubscriptionRefusals() {
+	if rpcss.grpcSubscriptionManager != nil {
+		rpcss.grpcSubscriptionManager.SetRefusalObserver(rpcss.observeSubscriptionRefusal)
 	}
 }
 

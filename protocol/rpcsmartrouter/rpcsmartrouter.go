@@ -218,6 +218,10 @@ type RPCSmartRouter struct {
 	// guarded by rpsr.mu. The periodic full pass and failing-check retries share it;
 	// epoch rotation does no provider verification.
 	reverifyInputs map[string]*chainReverifyInputs // key: chainID-apiInterface
+	// checkRefusalSinks is each listener's way from its verification passes to its refusal path
+	// (check_refusals.go, MAG-6269): key chainID-apiInterface, value *checkRefusalSink. A sync.Map,
+	// so a pass that runs under mu or outside it reads it alike.
+	checkRefusalSinks sync.Map
 
 	// usageSink is the OTel usage emitter (or NoopUsageSink when telemetry is
 	// off). It must outlive Start() — Start returns once endpoints are wired,
@@ -3132,6 +3136,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 			)
 			providerEntry.StaticProvider = true
 			providerEntry.GroupLabel = provider.GroupLabel // cross-validation group-diversity label (may be empty)
+			providerEntry.KeyOwner = provider.EffectiveKeyOwner()
 			providerEntry.UnservedInternalPaths = unservedInternalPaths(dialed, endpoints)
 			sessions[uint64(idx)] = providerEntry
 		}
@@ -3174,8 +3179,11 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 	// either tier boots but reports unhealthy on its health endpoint (see the
 	// relaysMonitor seeding below), so it is pulled from rotation rather than
 	// silently accepting traffic it cannot serve.
-	// The boot checks' errors are the router's own, counted with source="boot" (MAG-5598).
-	bootCtx := common.WithErrorSource(ctx, common.ErrorSourceBoot)
+	// The boot checks' errors are the router's own, counted with source="boot" (MAG-5598). The
+	// refusals they meet reach the listener's refusal path once it exists (MAG-6269).
+	checkRefusals := newCheckRefusalSink()
+	rpsr.checkRefusalSinks.Store(sessionManagerKey, checkRefusals)
+	bootCtx := withCheckRefusalSink(common.WithErrorSource(ctx, common.ErrorSourceBoot), checkRefusals)
 	// verification_end reports the run (docs/VERIFICATION-END-EVENT.md).
 	failedStaticSet, failedStaticEndpoints, failedBackupSet, failedBackupEndpoints := verifyProvidersAtStartup(
 		bootCtx, relevantStaticProviderList, relevantBackupProviderList, rpcEndpoint, chainParser, recordAdmission)
@@ -3349,7 +3357,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 		relaysMonitorAggregator.RegisterRelaysMonitor(rpcEndpoint.String(), relaysMonitor)
 	}
 
-	rpcSmartRouterServer := &RPCSmartRouterServer{relayErrors: rpsr.relayErrors}
+	rpcSmartRouterServer := &RPCSmartRouterServer{relayErrors: rpsr.relayErrors, checkRefusals: checkRefusals}
 
 	// Create WebSocket subscription manager. Interface-typed so a chain with no
 	// WebSocket endpoint gets the NoOp implementation instead of a real one.
@@ -4000,6 +4008,7 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 				ResponseCompression:               viper.GetString(common.ResponseCompressionFlag),
 				ShutdownGracePeriod:               viper.GetDuration(common.ShutdownGracePeriodFlag),
 				ReadYourWritesWindow:              viper.GetDuration(common.ReadYourWritesWindowFlag),
+				RefusalEpisodeQuietWindow:         viper.GetDuration(common.RefusalEpisodeQuietWindowFlag),
 			}
 
 			rpcSmartRouterSharedState := viper.GetBool(common.SharedStateFlag)
@@ -4139,6 +4148,7 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 	cmdRPCSmartRouter.Flags().IntVar(&relaycore.RelayRetryLimit, common.SetRelayRetryLimitFlag, relaycore.DefaultRelayRetryLimit, "max total relay retry attempts across all error types (node and protocol errors combined; 0 disables retries). Also bounds a new WebSocket or gRPC subscription: it tries at most this many more endpoints after the first, so 0 means one endpoint per subscribe. A url whose own pool has no room for the subscription is passed without spending a retry")
 	cmdRPCSmartRouter.Flags().Bool(common.StatefulToBackupFlag, false, "also broadcast stateful relays (transaction submission) to the backup tier. OFF by default: a stateful relay reaches every provider it selects, so this sends EVERY stateful request to the backup — including the ones the primaries serve fine — and a fast backup can answer the caller first. Turn it on to maximise the chance a transaction lands, accepting the backup spend. With it off, a write reaches the backup tier only when no primary of its route can take it: one copy to each backup and each ejected primary, 10 at most, when every primary of its route is ejected, and one backup when no primary serves its route at all. A write under the cost strategy, pinned with router-select-provider, sticky, or cross-validated is not broadcast that way")
 	cmdRPCSmartRouter.Flags().Duration(common.ReadYourWritesWindowFlag, common.DefaultReadYourWritesWindow, "how long an eth_sendRawTransaction's sender and hash stay pinned to the upstream that accepted it: the sender's pending-nonce reads and lookups of the hash go there, so a wallet reads back its own write instead of an upstream the write has not reached yet. Pod-local, and a preference — an upstream that cannot take the read gives way to ordinary selection. 0 turns it off")
+	cmdRPCSmartRouter.Flags().Duration(common.RefusalEpisodeQuietWindowFlag, common.DefaultRefusalEpisodeQuietWindow, "how long a provider has to go without refusing the router (HTTP 401, 402 or 403, gRPC 7 or 16) before its refusal episode can end, with every url it refused answered since: smartrouter_provider_refusal_episode and its alerts resolve then. 0 or less keeps the default")
 	cmdRPCSmartRouter.Flags().BoolVar(&rpcInterfaceMessages.BatchNodeErrorOnAny, common.BatchNodeErrorOnAnyFlag, true, "if true (default), a read batch reply is a node error if ANY sub-request fails, and is read by its worst element (rulebook Part I R-O): served as the node sent it, never cached, and not sent again unless every element is a rate limit; if false, only if ALL fail, as before. A batch that holds a write is a node error only if ALL fail, under either value. Either way a 2xx batch reply with a failed element carries router-identified-node-error and is never cached, except that a Tendermint abci_query's application error (response code not 0) is the application's answer: never cached, and without the header")
 	// optimizer qos sampling cadence — drives the in-memory /metrics
 	// selection-score cache and the OTel optimizer_qos emit.
@@ -4290,6 +4300,7 @@ func freshenTier(
 		)
 		freshSession.StaticProvider = oldSession.StaticProvider
 		freshSession.GroupLabel = oldSession.GroupLabel
+		freshSession.KeyOwner = oldSession.KeyOwner
 		freshSession.UnservedInternalPaths = oldSession.UnservedInternalPaths
 		fresh[idx] = freshSession
 

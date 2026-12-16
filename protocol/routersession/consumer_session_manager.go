@@ -989,6 +989,9 @@ type EndpointWithDirectConnection struct {
 	// name on this chain and api-interface, the key the relay path holds its urls under.
 	HoldoffKey string
 	Backup     bool // from the backup provider list rather than the pairing
+	// KeyOwner is the provider's key-owner (ConsumerSessionsWithProvider.KeyOwner), for the refusal
+	// path's poll-side refusals (MAG-6269).
+	KeyOwner string
 }
 
 // GetAllDirectRPCEndpoints returns all endpoints with direct RPC connections from both
@@ -1023,6 +1026,7 @@ func (csm *ConsumerSessionManager) GetAllDirectRPCEndpoints() []*EndpointWithDir
 						ProviderAddress:  providerAddr,
 						HoldoffKey:       csm.holdoffKey(providerAddr),
 						Backup:           backup,
+						KeyOwner:         cswp.KeyOwner,
 					})
 				}
 			}

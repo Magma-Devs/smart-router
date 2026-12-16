@@ -174,6 +174,14 @@ type RPCSmartRouterServer struct {
 	// urlOutSeen is what the probe loop's last cycle saw of the urls out of rotation (MAG-5244,
 	// url_out_of_rotation.go). Touched only by the probe loop.
 	urlOutSeen urlOutSeen
+	// refusals is the refusal path (MAG-6269, refusal_path.go): a url that refuses the router is
+	// probed at once and leaves rotation when the probe is refused too. Nil — off — on a server
+	// ServeRPCRequests did not start, as in tests that build one by hand.
+	refusals *refusalPath
+	// checkRefusals carries the refusals the listener's verification passes meet to refusals,
+	// the boot pass's held until ServeRPCRequests builds it (check_refusals.go). Nil on a server
+	// built by hand.
+	checkRefusals *checkRefusalSink
 
 	// Cached API names of the two tip-defining spec methods (GET_BLOCKNUM / GET_BLOCK_BY_NUM), resolved
 	// once on the first relay via tipApiNamesOnce. tipBlockFromRelay runs on every successful relay;
@@ -324,6 +332,18 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 		})
 	}
 
+	// The refusal path (MAG-6269): a refused url is probed with the read its tracker polls with, and
+	// its polls' refusals and answers reach it through OnPollOutcome below.
+	rpcss.refusals = newRefusalPath(listenEndpoint.ChainID, listenEndpoint.ApiInterface, rpcss.smartRouterEndpointMetrics,
+		rpcss.refusalProbe, rpcss.directRPCEndpoints, cmdFlags.RefusalEpisodeQuietWindow)
+	// A probe in flight ends with the listener.
+	rpcss.refusals.listenerCtx = ctx
+	// The refusals the boot checks met, and from now on every verification pass's (MAG-6269).
+	rpcss.checkRefusals.attach(rpcss.refusals)
+	// A gRPC stream the node refused is a refusal of the router too (the WebSocket manager is
+	// wired in setWSSubscriptionManager).
+	rpcss.wireGRPCSubscriptionRefusals()
+
 	// Initialize per-endpoint ChainTracker manager for continuous block polling
 	rpcss.endpointChainTrackerManager = endpointstate.NewEndpointMonitor(ctx, endpointstate.EndpointChainTrackerConfig{
 		ChainParser:      chainParser,
@@ -356,6 +376,9 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 		OnAnswer: rpcss.onEndpointAnswer,
 		// Each url's head on rpc_endpoint_url_latest_block, on every answered poll (MAG-4204).
 		OnPollBlock: rpcss.onEndpointPollBlock,
+		// Every poll's outcome, for the refusal path: a refused poll is a refusal, a clean one
+		// answers the url's open refusals (MAG-6269).
+		OnPollOutcome: rpcss.refusals.observePoll,
 		// Fleet tracker gate (MAG-2981): with --shared-state AND a cache backend, pods share
 		// their poll observations so an endpoint is polled about once per interval fleet-wide.
 		// Gated on the same flag as the chain-level shared tip — it is the operator's "this
@@ -403,6 +426,9 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 			rpcss.smartRouterEndpointMetrics.RecordBlockFetch(listenEndpoint.ChainID, listenEndpoint.ApiInterface, endpointURL, true, false)
 		},
 	})
+	// A url the monitor does not track by design has no polls: the refusal path never probes it,
+	// and ends its part of an episode on the quiet window alone (MAG-6269).
+	rpcss.refusals.setUntrackedByDesign(rpcss.endpointChainTrackerManager.IsUntrackedByDesign)
 
 	// Consensus recompute tick (MAG-2160 / Topic C): periodically pull all per-endpoint
 	// observation snapshots and let ChainState recompute its strict-majority baseline +
@@ -5401,6 +5427,8 @@ func (rpcss *RPCSmartRouterServer) runProbeCycle(appender probeQoSAppender, cfg 
 	// MAG-5868: on the rotation this cycle settled, end the subscriptions still on a url that left
 	// it and stayed out for the head-stall grace, for their clients to subscribe again elsewhere.
 	rpcss.endSubscriptionsOutOfRotation(startedAt)
+	// MAG-6269: end the refusal episodes that are over, once per cycle.
+	rpcss.refusals.expire()
 	rpcss.probeStats.recordCycle(startedAt, time.Since(startedAt), scored, reEnabled, syncOmitted, feedPaused, stallAddPaused)
 }
 
@@ -7605,6 +7633,11 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 	if drsc, ok := singleConsumerSession.Connection.(*routersession.DirectRPCSessionConnection); ok {
 		targetEndpoint = drsc.Endpoint // Robust: use stored reference
 	}
+
+	// A url that refused the router (C6): the refusal path probes it, and takes it out of rotation
+	// when the probe is refused too (MAG-6269). The attempt itself goes on below as #956 left it:
+	// not scored, and retried elsewhere.
+	rpcss.observeRelayRefusal(ctx, singleConsumerSession, targetEndpoint, directConnection, chainMessage, originalRequestData, result, err, routerHealthCheck)
 
 	if err != nil {
 		utils.FormatDebug("direct RPC relay failed",

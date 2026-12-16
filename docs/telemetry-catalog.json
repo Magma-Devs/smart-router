@@ -439,7 +439,7 @@
     {
       "name": "rpc_endpoint_url_out_of_rotation",
       "type": "gauge",
-      "help": "1 while one node url of a provider is out of rotation, labelled with why: unreachable (requests got no answer), node-error (the node answered with its own failure), head-stalled (it answers, but its block stopped moving while another url moved on), unspecified (should not appear). A url out for two reasons has two series. The series exists only while the url is out. Written once per probe cycle. url and internal_path as rpc_endpoint_url_latest_block.",
+      "help": "1 while one node url of a provider is out of rotation, labelled with why: unreachable (requests got no answer), node-error (the node answered with its own failure), access-refused (the url refused the router, 401/402/403 or gRPC 7/16, and so did the probe sent at once), head-stalled (it answers, but its block stopped moving while another url moved on), unspecified (should not appear). A url out for two reasons has two series. The series exists only while the url is out. Written once per probe cycle. url and internal_path as rpc_endpoint_url_latest_block.",
       "labels": [
         "spec",
         "apiInterface",
@@ -457,7 +457,7 @@
     {
       "name": "rpc_endpoint_url_out_of_rotation_exits_total",
       "type": "counter",
-      "help": "Times one node url of a provider went from in rotation to out, under the reason that took it out (one of rpc_endpoint_url_out_of_rotation's). Gaining a second reason while out adds nothing. Counts a hold shorter than a scrape too, which the gauge cannot show. Starts at 0 for unreachable, node-error and head-stalled.",
+      "help": "Times one node url of a provider went from in rotation to out, under the reason that took it out (one of rpc_endpoint_url_out_of_rotation's). Gaining a second reason while out adds nothing. Counts a hold shorter than a scrape too, which the gauge cannot show. Starts at 0 for unreachable, node-error, access-refused, head-stalled and verification-inconclusive.",
       "labels": [
         "spec",
         "apiInterface",
@@ -1269,6 +1269,43 @@
       ],
       "unit": "",
       "unitless": "code",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_provider_access_refused_total",
+      "type": "counter",
+      "help": "Replies in which one node url of a provider refused the router itself: HTTP 401, 402 or 403, or gRPC PERMISSION_DENIED (7) or UNAUTHENTICATED (16), whatever the body. source is the request that met it: client, poll, probe, boot, reverify or subscription. status is the HTTP status, or the gRPC code. Each opens or joins the provider's refusal episode (smartrouter_provider_refusal_episode).",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "provider",
+        "url",
+        "source",
+        "status",
+        "endpoint_id"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_provider_refusal_episode",
+      "type": "gauge",
+      "help": "1 while a provider's refusal episode is open (state=open), and while one of its probes was refused in that episode (state=escalated). The series exists only while it is true. key_owner is the provider's configured key-owner: magma, customer or unknown. The warning alert reads state=open, the critical one state=escalated.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "provider",
+        "key_owner",
+        "state",
+        "endpoint_id"
+      ],
+      "unit": "",
+      "unitless": "flag",
       "component": "router",
       "requires": "",
       "notes": ""
@@ -3215,6 +3252,79 @@
           "name": "blocked_count",
           "type": "string",
           "always": true
+        }
+      ]
+    },
+    {
+      "name": "access_refused",
+      "schema": 1,
+      "level": "info",
+      "contract": "docs/REFUSAL-PATH.md",
+      "fields": [
+        {
+          "name": "event",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "schema",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "GUID",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "spec",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "api_interface",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "provider",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "url",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "status",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "source",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "probe",
+          "type": "boolean",
+          "always": true
+        },
+        {
+          "name": "key_owner",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "reply_head",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "method",
+          "type": "string",
+          "always": false
         }
       ]
     }
