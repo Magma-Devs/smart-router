@@ -120,7 +120,7 @@ canonical name beside it, with the same value on every series:
 | Old label | Canonical label | Families |
 | --- | --- | --- |
 | `function` | `method` | `rpc_endpoint_total_relays_serviced`, `rpc_endpoint_total_errored`, `rpc_endpoint_total_cancelled`, `rpc_endpoint_requests_in_flight`, `rpc_endpoint_end_to_end_latency_milliseconds`, `smartrouter_total_relays_serviced`, `smartrouter_total_errored`, `smartrouter_end_to_end_latency_milliseconds` |
-| `provider_address` | `endpoint_id` | `smartrouter_requests_*` (eight families), `smartrouter_node_errors_total`, `smartrouter_node_results_total`, `smartrouter_cross_validation_provider_agreements_total`, `smartrouter_cross_validation_provider_disagreements_total`, `smartrouter_csm_provider_blocked` |
+| `provider_address` | `endpoint_id` | `smartrouter_requests_*` (eight families), `smartrouter_node_errors_total`, `smartrouter_node_results_total`, `smartrouter_provider_refusals_total`, `smartrouter_cross_validation_provider_agreements_total`, `smartrouter_cross_validation_provider_disagreements_total`, `smartrouter_csm_provider_blocked` |
 | `provider` | `endpoint_id` | `smartrouter_provider_verification_failed`, `smartrouter_provider_verification_check_failures_total` |
 | `chain_id` | `spec` | `smartrouter_errors_total`, `smartrouter_spec_errors_section_dropped_total`, `smartrouter_spec_error_rows_hits_total`, `smartrouter_spec_error_rows_mismatch_total`, and the cache's `cache_api_specifics` |
 
@@ -247,19 +247,19 @@ They split into **endpoint-scoped** (`rpc_endpoint_*`) and **router-scoped**
 
 | Metric | Type | Labels | Description |
 | --- | --- | --- | --- |
-| `rpc_endpoint_total_relays_serviced` | Counter | `spec`, `apiInterface`, `endpoint_id`, `function`, `method` | Relays this endpoint answered. An answer that carries a node error counts here too (and on `smartrouter_node_errors_total`): only a transport failure or timeout goes to `rpc_endpoint_total_errored`. Whether the endpoint answers clients' reads with results is `smartrouter_node_results_total`. |
-| `rpc_endpoint_total_errored` | Counter | `spec`, `apiInterface`, `endpoint_id`, `function`, `method` | Errored relays for this endpoint. Excludes relays the router itself cancelled — see `rpc_endpoint_total_cancelled`. |
+| `rpc_endpoint_total_relays_serviced` | Counter | `spec`, `apiInterface`, `endpoint_id`, `function`, `method` | Relays this endpoint answered. An answer that carries a node error counts here too, and on `smartrouter_node_errors_total` unless it is the caller's mistake (C2, such as `execution reverted`), which that family no longer counts (Part I R-0.3, MAG-5250). A C2 inside an upstream error status (a JSON-RPC 5xx whose body is the caller's mistake) also counts here, not on `rpc_endpoint_total_errored`; other upstream error statuses (a not-found answer aside), transport failures and timeouts go to `rpc_endpoint_total_errored`. So a query that subtracts `smartrouter_node_errors_total` from this counter, to find an endpoint that serves but fails, now keeps its C2 answers as served. Whether the endpoint answers clients' reads with results is `smartrouter_node_results_total`. |
+| `rpc_endpoint_total_errored` | Counter | `spec`, `apiInterface`, `endpoint_id`, `function`, `method` | Errored relays for this endpoint. Excludes relays the router itself cancelled — see `rpc_endpoint_total_cancelled`. Excludes a caller's mistake (C2) inside an upstream error status (a JSON-RPC 5xx whose body is the caller's mistake) too: that is the endpoint's answer, on `rpc_endpoint_total_relays_serviced` (Part I R-0.3, MAG-5250). |
 | `rpc_endpoint_total_cancelled` | Counter | `spec`, `apiInterface`, `endpoint_id`, `function`, `method` | Relays the router aborted before completion: the losing side of a hedged read, a broadcast delivery still running 5 s after the caller was answered, client disconnects, and gRPC attempts given up before anything was sent (see below). **Not an endpoint fault** — excluded from `rpc_endpoint_total_errored` and from QoS/availability scoring. |
 | `rpc_endpoint_requests_in_flight` | Gauge | `spec`, `apiInterface`, `endpoint_id`, `function`, `method` | Relays currently in flight to this endpoint. |
 | `rpc_endpoint_end_to_end_latency_milliseconds` | Histogram | `spec`, `apiInterface`, `endpoint_id`, `function`, `method` | End-to-end latency per function for this endpoint. |
 | `rpc_endpoint_overall_health_breakdown` | Gauge | `spec`, `apiInterface` | Aggregate health per chain/interface. |
 | `rpc_endpoint_selection_score` | Gauge | `spec`, `apiInterface`, `endpoint_id`, `score_type` | Selection scores by `score_type` (availability / latency / sync / stake / composite). |
 | `rpc_endpoint_latest_block` | Gauge | `spec`, `apiInterface`, `endpoint_id` | Latest block reported by the endpoint. |
-| `rpc_endpoint_url_latest_block` | Gauge | `spec`, `apiInterface`, `endpoint_id`, `url`, `internal_path` | Latest block one node url of a provider answered with, written on every answered poll (the same block again included) and by the relay harvest: one series per (provider, url), for the stuck-provider alerts. `rpc_endpoint_latest_block` is written by every url of the provider, so it cannot show a url that froze while another moves on (MAG-4204). `url` is a fingerprint of the node url, the first 8 hex digits of its sha256, and nothing of the url itself, since a node url can hold an api key in any part of it; `/debug/endpoint-state` shows it as `URLFingerprint` beside each endpoint, on a router run with its debug server. Every log line that names a node url writes it in its `endpoint` field, after the provider name where the line has one (`node-a/7b58e34d`). `internal_path` is the spec path the url serves (`/v2`), empty for the root. ws/wss urls and unregistered urls have no series; a url whose tracker is removed loses it. |
+| `rpc_endpoint_url_latest_block` | Gauge | `spec`, `apiInterface`, `endpoint_id`, `url`, `internal_path` | Latest block one node url of a provider answered with, written on every answered poll (the same block again included) and by the relay harvest: one series per (provider, url), for the stuck-provider alerts. `rpc_endpoint_latest_block` is written by every url of the provider, so it cannot show a url that froze while another moves on (MAG-4204). `url` is a fingerprint of the node url, the first 8 hex digits of its sha256, and nothing of the url itself, since a node url can hold an api key in any part of it; `/debug/endpoint-state` shows it as `URLFingerprint` beside each endpoint, on a router run with its debug server. Every log line that names a node url writes it in its `endpoint` field, after the provider name where the line has one (`node-a/7b58e34d`). `internal_path` is the spec path the url serves (`/v2`), empty for the root. A url that declares no `internal-path` but whose path already ends in one (`.../rpc/v0_8`), on a spec with a root collection, is dialed as it stands for both, and its series carry the path: the label is kept per url, and the path's entry is registered after the root's. ws/wss urls and unregistered urls have no series; a url whose tracker is removed loses it. |
 | `rpc_endpoint_url_answered_until_seconds` | Gauge | as `rpc_endpoint_url_latest_block` | Unix time until which the url counts as answering: its last answer, an answered poll or a harvested relay, plus max(2m, 6 x the interval the url's tracker polls at): up to 4 polls the traffic gate skips, the poll after them, and one interval for that poll's answer. The tracker caps that interval at 1 minute, so BTC polls every minute and a BTC url that dies reads as down 6 minutes after its last answer; ETH and TON keep the 2-minute floor. Past it, the url has stopped answering: it is down, not stuck, and serves no stale block. Compare with `timestamp(rpc_endpoint_url_answered_until_seconds)`, the time the sample was scraped, not `time()`: with `time()` a scrape that arrives late flips an answering url to down, where `timestamp()` only delays the verdict. |
 | `rpc_endpoint_url_relays_serviced_total` | Counter | as `rpc_endpoint_url_latest_block` | Relays one node url of a provider answered, an answer carrying a node error included: the per-url counterpart of `rpc_endpoint_total_relays_serviced`, so a page about a url can ask whether customers' requests reach it. |
-| `rpc_endpoint_url_block_tracking` | Gauge | as `rpc_endpoint_url_latest_block` | Whether the router tracks the head of the url: `1` = it has a block tracker, `0` = not tracked by design. A url is not tracked by design when it serves only its add-on collections (`standalone-addons`) and none of them declares a way to read the head, for example a service that only accepts transactions. A custom-head chain such as Solana also leaves an explicitly configured `WS-ONLY` ws/wss connection untracked when it has no declared unary head method. The spec must support subscriptions; ordinary HTTP and general-purpose WebSocket RPC connections keep their head trackers. Such a url has no block polls, no `rpc_endpoint_url_latest_block` series and no probe score; its health is known only from the relays it serves. Use it to tell "no block height by design" from "block polls are missing". Unlike `rpc_endpoint_url_latest_block`, a ws/wss url has this series too: `0` for a subscription-only connection held untracked by design, otherwise `1`. The router writes it again for every url on each tracker reconcile pass (every 15 seconds), and deletes it when the url leaves the pairing: it is removed from the config, or periodic re-verification demotes its provider. |
-| `rpc_endpoint_url_out_of_rotation` | Gauge | as `rpc_endpoint_url_latest_block`, plus `reason` | 1 while one node url of a provider is out of rotation, labelled with why (MAG-5244). `reason` is `unreachable` (requests to it got no answer), `node-error` (the node answered with its own failure), `head-stalled` (it answers, but its block stopped moving while another url moved on), `verification-inconclusive` (verification could not run a check on it, for want of a gRPC method definition no provider of the chain has given: it is admitted, lent only as a route's last url, and its replies are never cached; MAG-5134) or `unspecified` (should not appear). A url out for two reasons has two series. The series exists only while the url is out, so "is anything out" is `count(rpc_endpoint_url_out_of_rotation)`. Absent does not mean the url gets traffic: a url held off after a 429 (rate-limit hold-off) is skipped by selection and has no series here. Written once per probe cycle (every 5s by default, `--probe-loop-interval`), from the same record `/debug/endpoint-state` shows, so it can be up to one cycle behind. ws/wss urls have no series: no relay is sent to one and the head-stall step skips them, so nothing takes one out of rotation. A url refused by a verification has none either; it is on `smartrouter_provider_verification_failed` with `scope="url"`. A url verification admitted held has one, `verification-inconclusive`, from its first cycle until a pass runs the check; the operator reset (`/debug/reset-all`) runs no check and leaves it. This is the cause behind a blocked provider: `smartrouter_csm_provider_blocked` says a provider has no usable url, and this says why each url is out. A provider demoted by a verification is not here; it is on `smartrouter_provider_verification_failed` with `scope="provider"`. When the chart lists one url twice (an `archive` entry), the url is out for a reason when either entry is. |
+| `rpc_endpoint_url_block_tracking` | Gauge | as `rpc_endpoint_url_latest_block` | Whether the router tracks the head of the url: `1` = it has a block tracker, `0` = not tracked by design. A url is not tracked by design when it serves only its add-on collections (`standalone-addons`) and none of them declares a way to read the head, for example a service that only accepts transactions. A custom-head chain such as Solana also leaves an explicitly configured `WS-ONLY` ws/wss connection untracked when it has no declared unary head method. The spec must support subscriptions; ordinary HTTP and general-purpose WebSocket RPC connections keep their head trackers. A url whose `methods` list leaves out the method the head is read with (`eth_blockNumber` on an EVM chain, the head request of a custom-head chain) is not tracked by design either, while another url of the same provider entry reads the head: one with no list, or with a list that names that method, and the provider's head comes from that url (MAG-5861). Such a url has no block polls, no `rpc_endpoint_url_latest_block` series and no probe score; its health is known only from the relays it serves. A url whose list leaves out the head method, with no other url in its entry that reads the head, is polled as any url is, and its series is `1`. When every url of the entry leaves the head method out, the first of them in the entry's configured order is polled and reads the head for the rest, which are `0`. Use it to tell "no block height by design" from "block polls are missing". Unlike `rpc_endpoint_url_latest_block`, a ws/wss url has this series too: `0` for a subscription-only connection held untracked by design, otherwise `1`. The router writes it again for every url on each tracker reconcile pass (every 15 seconds), and deletes it when the url leaves the pairing: it is removed from the config, or periodic re-verification demotes its provider. |
+| `rpc_endpoint_url_out_of_rotation` | Gauge | as `rpc_endpoint_url_latest_block`, plus `reason` | 1 while one node url of a provider is out of rotation, labelled with why (MAG-5244). `reason` is `unreachable` (requests to it got no answer), `node-error` (the node answered with its own failure), `head-stalled` (it answers, but its block stopped moving while another url moved on), `verification-inconclusive` (verification could not run a check on it, for want of a gRPC method definition no provider of the chain has given, MAG-5134, or a check asked although the url's `methods` list leaves out its method decided nothing: a timeout, an HTTP error status, an error reply that is not method-unknown, MAG-5861; it is admitted, lent only as a route's last url, and its replies are never cached) or `unspecified` (should not appear). A url out for two reasons has two series. The series exists only while the url is out, so "is anything out" is `count(rpc_endpoint_url_out_of_rotation)`. Absent does not mean the url gets traffic: a url held off after a 429 (rate-limit hold-off) is skipped by selection and has no series here. Written once per probe cycle (every 5s by default, `--probe-loop-interval`), from the same record `/debug/endpoint-state` shows, so it can be up to one cycle behind. ws/wss urls have no series: no relay is sent to one and the head-stall step skips them, so nothing takes one out of rotation. A url refused by a verification has none either; it is on `smartrouter_provider_verification_failed` with `scope="url"`. A url verification admitted held has one, `verification-inconclusive`, from its first cycle until a pass runs the check; the operator reset (`/debug/reset-all`) runs no check and leaves it. This is the cause behind a blocked provider: `smartrouter_csm_provider_blocked` says a provider has no usable url, and this says why each url is out. A provider demoted by a verification is not here; it is on `smartrouter_provider_verification_failed` with `scope="provider"`. When the chart lists one url twice (an `archive` entry), the url is out for a reason when either entry is. |
 | `rpc_endpoint_url_out_of_rotation_exits_total` | Counter | as `rpc_endpoint_url_out_of_rotation` | Times the url went from in rotation to out, under the reason that took it out. One outage is one exit: a url that is out and gains a second reason (a url out for `node-error` that the head-stall step also marks) adds nothing, and the gauge shows both reasons while they hold. When the url went out for several reasons within one probe cycle, the exit carries the first of them in this order: `unreachable`, `node-error`, `head-stalled`, `verification-inconclusive`. So `sum by (url) (increase(rpc_endpoint_url_out_of_rotation_exits_total[6h]))` is how many times the url went out, and the `reason` label why each time. It counts a hold shorter than a scrape interval too, which the gauge cannot show. Every url that takes relays has a series at 0 for `unreachable`, `node-error`, `head-stalled` and `verification-inconclusive` from the first probe cycle, in rotation or not, so `increase()` sees its first exit on a new pod as well. The exception is a url the router builds held (`verification-inconclusive`): it is out from its first cycle, so on a new pod that exit is born with its series and `increase()` cannot see it; the gauge shows it. A url a later verification pass holds after it served is counted. Not counted: a url that came back and went out again within one probe cycle (5 s by default), since it reads out at both; and an exit on an endpoint that a pairing rebuild replaced before the next cycle read it. When the chart lists the url twice (an `archive` entry), the url is out when either entry is, and the two going out are one exit. Not `rpc_endpoint_url_out_of_rotation_total`: in the OpenMetrics format that name would declare the gauge's family a second time and make the page invalid. |
 | `rpc_endpoint_fetch_latest_fails` | Counter | `spec`, `apiInterface`, `endpoint_id` | Latest-block fetch failures. An **event** counter, not a request counter — see the note below. |
 | `rpc_endpoint_fetch_block_fails` | Counter | `spec`, `apiInterface`, `endpoint_id` | Block-by-number fetches the chain tracker made that got no block hash: an error answer, a rate limit, a reply with no hash, a transport failure. Only fork detection (`--enable-fork-detection`, off by default) fetches blocks by number, so without it this series is absent. A failed fetch fails the poll cycle without counting in `rpc_endpoint_fetch_latest_fails`. One count per fetch: a Solana-family fetch that steps back over skipped slots is one fetch. |
@@ -424,7 +424,7 @@ other requests on its own behalf, and they are not in it:
 | `smartrouter_spec_source_fallback_total` | Counter | `reason` | Times the sources failed as a whole and the router fell back to its bundled specs; reasons as `smartrouter_spec_source_fallback`, each written at `0` at boot. The router loads its specs once, before the first scrape, so read the value, not `increase()`. |
 | `smartrouter_spec_write_rows` | Gauge | `spec`, `apiInterface` | `1` where the chain's write rows have shipped and act: `--spec-error-rows-stage=all`, the chain's policy comes from a bundle (`--bundled-spec-dir`; the released image has none), and the chain's own `write_rows` names the interface (PRD §2.1, §9; MAG-5609). `write_rows` is never inherited, so a child of a declaring chain reads `0`. The chain's unknown-write alert reads it. Written at boot for every chain and interface, `0` included. |
 | `smartrouter_spec_error_rows_hits_total` | Counter | `chain_id`, `apiInterface`, `row_id`, `scope`, `spec` | Node errors a chain's spec row read at the family stage, per row (PRD §7 Step 1, MAG-5606): which rows matter. The router evaluates every chain's effective rows (its imports' included, PRD §2.5) beside its own family rows on every node error, whatever the switch stage; a hit changes no verdict until the switch lets spec rows act. `scope`: `read`, or `write` for a stateful api. |
-| `smartrouter_spec_error_rows_mismatch_total` | Counter | `chain_id`, `apiInterface`, `kind`, `row_id`, `code_error`, `spec_error`, `scope`, `spec` | Node errors on which a chain's spec rows and the router's family rows disagree at the family stage (PRD §7 Step 1, MAG-5606), the switch's criterion: reads switch after 7 days with none on `scope="read"`, writes after 30 days with none on `scope="write"` (MAG-5609). `kind="differ"`: both read the reply with different verdicts (`code_error`, `spec_error`). `kind="code_only"`: a family row read it and no spec row did, counted even when the transport rows give the same final verdict, since deleting the family tables would lose that coverage. `kind="spec_only"`: a spec row read it and no family row did. `row_id` is the spec row, `""` for `code_only`. The stages ahead of the family stage (a 429, no reply, the XRP rows that come first, the Cosmos broadcast refusals) run on both sides and are compared nowhere; so is a family whose table Step 1 did not move (Tron, Stellar, Aptos). |
+| `smartrouter_spec_error_rows_mismatch_total` | Counter | `chain_id`, `apiInterface`, `kind`, `row_id`, `code_error`, `spec_error`, `scope`, `spec` | Node errors on which a chain's spec rows and the router's family rows disagree at the family stage (PRD §7 Step 1, MAG-5606), the switch's criterion: reads switch after 7 days with none on `scope="read"`, writes after 7 days with none on `scope="write"` (MAG-5609, PRD revision 19). `kind="differ"`: both read the reply with different verdicts (`code_error`, `spec_error`). `kind="code_only"`: a family row read it and no spec row did, counted even when the transport rows give the same final verdict, since deleting the family tables would lose that coverage. `kind="spec_only"`: a spec row read it and no family row did. `row_id` is the spec row, `""` for `code_only`. The stages ahead of the family stage (a 429, no reply, the XRP rows that come first, the Cosmos broadcast refusals) run on both sides and are compared nowhere. Only the families whose tables Step 1 moved are compared (Solana, Bitcoin, NEAR, Starknet, XRP, Cosmos SDK): on a chain of any other family, every reply a spec row reads counts as `kind="spec_only"` with an empty `code_error` (on lava-specs main, 13 Dec 2026: CARDANO, TEZOS, XLM and their testnets), and the windows leave those out (PRD §7 Step 1). |
 | `smartrouter_build_info` | Gauge | `version`, `commit`, `spec_version` | `1`, one series per process, naming the build. `version`: the release tag the binary was stamped with (`git describe` for a build past one, `dev` for an unstamped build). `commit`: the full commit the binary was built from (`none` unstamped). `spec_version`: the lava-specs commit the bundled specs name (`--bundled-spec-dir`, the `kind="bundled"` source of `smartrouter_spec_source_info`), `unknown` when the bundle names none, `none` when the router runs without a bundle, as the released image does. Written once the specs load, before the endpoints start. Join on it to read any series by release: `sum by (version) (rate(smartrouter_requests_total[5m]) * on (instance) group_left (version) smartrouter_build_info)`. |
 | `smartrouter_protocol_version` | Gauge | `version` | The release as a number, major×1,000,000 + minor×1,000 + patch, under the fixed label `version="version"`; a pre-release or a build past a tag reads as the tag. For ordering and comparing releases numerically; `smartrouter_build_info` names the build. |
 
@@ -446,8 +446,8 @@ with read/write.
 | Metric | Type | Labels | Description |
 | --- | --- | --- | --- |
 | `smartrouter_requests_total` | Counter | `spec`, `apiInterface`, `provider_address`, `method`, `endpoint_id` | All requests. |
-| `smartrouter_requests_success_total` | Counter | `spec`, `apiInterface`, `provider_address`, `method`, `endpoint_id` | Successful requests. |
-| `smartrouter_requests_failed_total` | Counter | `spec`, `apiInterface`, `provider_address`, `method`, `endpoint_id` | Failed requests. |
+| `smartrouter_requests_success_total` | Counter | `spec`, `apiInterface`, `provider_address`, `method`, `endpoint_id` | Successful requests. A caller's mistake (C2) inside an upstream error status (a JSON-RPC 5xx whose body is the caller's mistake) counts here, as the endpoint's answer, not on `smartrouter_requests_failed_total` (Part I R-0.3, MAG-5250). |
+| `smartrouter_requests_failed_total` | Counter | `spec`, `apiInterface`, `provider_address`, `method`, `endpoint_id` | Failed requests. Not a caller's mistake (C2) inside an upstream error status (a JSON-RPC 5xx whose body is the caller's mistake): that counts on `smartrouter_requests_success_total` (Part I R-0.3, MAG-5250). |
 | `smartrouter_requests_read_total` | Counter | `spec`, `apiInterface`, `provider_address`, `method`, `endpoint_id` | Read (stateless) requests. |
 | `smartrouter_requests_write_total` | Counter | `spec`, `apiInterface`, `provider_address`, `method`, `endpoint_id` | Write (stateful) requests. |
 | `smartrouter_requests_debug_trace_total` | Counter | `spec`, `apiInterface`, `provider_address`, `method`, `endpoint_id` | Debug/trace addon requests. |
@@ -502,6 +502,135 @@ sum by (customer, spec) (increase(smartrouter_customer_requests_total[1h]))
   / sum by (customer, method) (rate(smartrouter_customer_requests_total[5m]))
 # p95 per customer per chain
 histogram_quantile(0.95, sum by (customer, spec, le) (rate(smartrouter_customer_end_to_end_latency_milliseconds_bucket[5m])))
+```
+
+#### Per request outcome — the success rate (MAG-5250)
+
+`smartrouter_requests_outcome_total` counts each client request once, by the
+class of the reply the client got, from Part I R-D's closed list. It is one
+rule on every interface: JSON-RPC, Tendermint RPC, REST, GraphQL and gRPC. It
+sits beside the per-customer families above, which keep their meaning; whether
+those are retired, kept or dual-written is a release step.
+
+| Metric | Type | Labels | Description |
+| --- | --- | --- | --- |
+| `smartrouter_requests_outcome_total` | Counter | `spec`, `apiInterface`, `customer`, `method`, `outcome`, `write_outcome`, `write`, `not_found`, `client_gone` | Client requests, by outcome (below). |
+
+| `outcome` | What the client got | In the success rate |
+| --- | --- | --- |
+| `answer` | A node's answer (C1), a null or empty one and a cache hit included. A forwarded not-found reply too, with `not_found="true"`: a chain's not-found row (a C3 verdict whose reason is `not_found`), or an answer the router reads as "this provider does not hold the record" (a JSON-RPC null for a block named by its number, bitcoind's -5, Sui's null transaction). | success |
+| `caller_error` | The caller's mistake (C2, reason `invalid`), such as `execution reverted`. | outside |
+| `over_limit` | The caller's request over a limit every node enforces (C2, reason `over_limit`): a chain row that declares the reason, or a bare REST 413. | outside |
+| `cannot_serve` | C3 other than a not-found row: pruned, behind the block asked for, method off, a bare REST 404, 405, 410 or 501, a 4xx no row recognises. A gRPC method no provider describes, sent as JSON or binary (see below). | failure |
+| `throttled` | A provider's rate limit (C4). | failure |
+| `provider_fault` | A provider fault (C5): a 5xx, a node that is syncing or broken. | failure |
+| `access_refused` | A provider refusing the router's key or plan (C6: 401, 402, 403). | failure |
+| `unknown` | An error no row recognises (Part I R-G): inside a 2xx reply, or a 1xx or 3xx. Under a 4xx it is `cannot_serve`. | failure |
+| `router:REQUEST_REFUSED` | The router refused the client's own request (a body that is not JSON, a batch over the limit, a `router-select-provider` name the router does not have, headers it cannot use, a WebSocket frame that does not parse, a gRPC call the listener's gate refuses (a method the spec switches off, a stream it does not serve), a batch sent over HTTP that holds a subscription method beside other requests, cross-validation only the caller's own `router-cross-validation-*` headers make impossible). | outside |
+| `router:CLIENT_RATE_LIMITED` | The router's own per-client rate limit refused the client's request: a WebSocket frame over its connection's limit (`--rate-limit-websocket-requests-per-connection`, or the `x-router-websocket-rate-limit` header the connection opened with). The frame is answered with JSON-RPC's rate-limit error (code 429, `Too Many Requests`; the router's `CLIENT_RATE_LIMITED` reply code is reserved) and never parsed, so it is `method="unparsed"` whatever it holds, and on no customer family. | outside |
+| `router:NO_PROVIDERS`, `router:NO_PROVIDER_ANSWER`, `router:OUTCOME_UNKNOWN`, `router:ROUTER_FAULT`, `router:PROVIDER_UNAVAILABLE` | The router's own reply. | failure |
+
+One reply is counted by the nodes' verdict rather than by the router code the
+client got: a gRPC JSON request for a method every provider asked says it does
+not describe. The listener answers it UNIMPLEMENTED with `Router-Error:
+REQUEST_REFUSED`, as the router built the request for no provider, and its
+`relay_end` names the nodes' verdict (`error_code` `NODE_UNIMPLEMENTED`). It
+counts `cannot_serve`, by Part I: its gRPC status table reads 12 UNIMPLEMENTED
+as C3, whether or not the spec lists the method ("Unknown methods": a node's
+refusal of a method the spec does not list ends the request, as every provider
+is expected to refuse it; for one it lists another provider is asked), and R-D
+counts a C3 other than a not-found row `cannot_serve`. Every provider refusing
+the method is that C3, so the request counts as a binary call to the same
+method does by the nodes' own UNIMPLEMENTED, and as a JSON-RPC method the nodes
+answer `-32601`. Its method label follows the rule for a name the spec does not
+list (below).
+
+`write="true"` marks a write; `write_outcome` is the outcome its reply's
+`Router-Write-Outcome` names (`accepted`, `rejected`, `not_sent`, `unknown`),
+`none` on a read and on a write whose reply names none. `client_gone="true"`
+marks a request whose client hung up first; it is outside the success rate.
+Only WebSocket and gRPC see a hang-up today (the HTTP listeners build the
+request context from `Background`), so on HTTP the series reads zero and is no
+evidence. `customer` and `method` are normalized as on
+`smartrouter_customer_requests_total`, except an unlisted api a request named
+by URL (REST, Tendermint URI), which is `method="Default-REDACTED"` as in
+`relay_end.method`, and a request refused before its method could be read,
+which is `method="unparsed"`. A name the spec does not list is the caller's,
+so it never gets a label of its own past a bound, by one rule. A request the
+router parsed carries its `Default-*` shape, as on
+`smartrouter_customer_requests_total` (one named by URL is `Default-REDACTED`,
+above): each spec admits 32 shapes, and every later one is `Default-other`,
+counted on `smartrouter_default_method_overflow_total` (a gRPC JSON request
+for a method no provider describes included). Off REST, an unlisted name is
+cut to its first 64 bytes, with control characters escaped, before it spends
+one of the 32, on this family and on `smartrouter_customer_requests_total`
+alike (rulebook Part I, lines 904, 930 and 184): a 60 KiB gRPC method name,
+which the gRPC server takes, is labelled by its first 64 bytes, and so is one
+a Tendermint RPC body names. A request refused before the
+router parsed it is `method="unparsed"`, except a request for a method the
+spec lists but switches off, which keeps that method on every interface: a
+gRPC call the listener's gate refuses, and a JSON-RPC, Tendermint RPC, REST or
+GraphQL request (a WebSocket frame included) the parser refuses. On REST it is
+the spec's path, not the one the caller wrote, and a batch refused for such an
+element keeps that element's method. Only the spec's names are a bounded set.
+Cross-validated, subscribe and unsubscribe requests are not counted here (a
+cross-validated request the router refuses because only the caller's own
+cross-validation headers make it impossible is `router:REQUEST_REFUSED`: no
+`smartrouter_cross_validation_*` series counts it), nor
+a gRPC subscription the gate refuses because the listener serves none; a
+WebSocket frame the rate limit refuses is counted, whatever it holds, as the
+router never reads it (`router:CLIENT_RATE_LIMITED`). A
+subscribe or unsubscribe is one whose spec entry carries a `SUBSCRIBE`,
+`UNSUBSCRIBE` or `UNSUBSCRIBE_ALL` directive, on every interface and however it
+came: a JSON-RPC `eth_subscribe` or a Tendermint `subscribe` sent over HTTP is
+refused before any node is asked (400 `REQUEST_REFUSED`), and is not counted
+either. A batch has no directive of its own, so a batch is one when every
+element is; a batch that mixes a subscribe with any other request is refused
+whole over HTTP, and is counted as any batch, by its reply:
+`router:REQUEST_REFUSED`, under the batch's method. A subscribe sent over HTTP
+is on no outcome family: not this one, not `smartrouter_ws_subscription*`,
+which counts the WebSocket's only, and not `smartrouter_customer_requests_total`,
+which counts no request the router refuses before it relays it.
+Nor is a REST request the web framework refuses
+before the router reads it: a body or a header block over the limit, a request
+it cannot read, and a method it does not know (each a 400 or 405
+`REQUEST_REFUSED`), nor `/favicon.ico` in a method other than GET or HEAD,
+which is no chain request.
+
+A request refused before its method could be read spends no place in the
+per-spec customer budget, since the customer id is a header the caller sets:
+it keeps its customer's name only when that customer already counted a parsed
+request on the spec since the router started, and is `customer="other"`
+otherwise. One customer's refusals can so be split between its name and
+`other`, and the split starts again at every restart.
+
+The class is today's verdict for the reply. On an EVM chain a -32000 that no
+row matches is still read as the node software's server error, so it counts as
+`provider_fault`, not `unknown`. A verdict that declares no reason (such as
+`CHAIN_BLOCK_NOT_FOUND`, a gRPC `NotFound`, a Cosmos REST 404) is
+`cannot_serve`, not a not-found row, so a chain whose callers often ask for
+records no node holds reads a lower rate than its providers deserve. The
+router's own C2 verdicts declare no reason either, so only a chain row's or a bare
+REST 413 counts `over_limit`. A bare 413 on JSON-RPC or Tendermint RPC never
+does: it counts as today's verdict for any bare 4xx there, which is
+`caller_error` (the reply is marked not retryable). Part I R-E makes it C3,
+`cannot_serve`, and it counts so once that verdict is built. A chain's spec rows act only once the spec-rows
+stage reads them (`reads` or `all`; the default is `shadow`): until then
+Cardano's Blockfrost not-found 404 counts `cannot_serve`, not a not-found
+answer, so don't read Cardano's rate before the stage moves. A batch counts
+once, by the router's verdict on the whole reply, until the worst-element order
+(Part I R-O, ticket 5248) is built: `[ok, -32603]` and `[pruned, ok]` count
+`answer`, and two -32603 elements count `unknown` where one -32603 alone counts
+`provider_fault`.
+
+```promql
+# success rate per customer and method: caller errors, the client's refused requests and hang-ups are outside it
+sum by (customer, method) (rate(smartrouter_requests_outcome_total{outcome="answer", client_gone="false"}[5m]))
+  / sum by (customer, method) (rate(smartrouter_requests_outcome_total{outcome!~"caller_error|over_limit|router:REQUEST_REFUSED|router:CLIENT_RATE_LIMITED", client_gone="false"}[5m]))
+# caller errors and refused requests per customer
+sum by (customer, spec, outcome) (increase(smartrouter_requests_outcome_total{outcome=~"caller_error|over_limit|router:REQUEST_REFUSED|router:CLIENT_RATE_LIMITED"}[1h]))
+# failures by outcome
+sum by (spec, outcome) (rate(smartrouter_requests_outcome_total{outcome!~"answer|caller_error|over_limit|router:REQUEST_REFUSED|router:CLIENT_RATE_LIMITED"}[5m]))
 ```
 
 #### Batch requests and the `method` label
@@ -577,14 +706,34 @@ method, and every Tendermint RPC method. A Tendermint URI GET names its method b
 Tendermint parser gives an unlisted method the same name whether a URI or a JSON-RPC body named it
 (`Default-unlisted_method/x`, `Default-dump_consensus_state_v2`), and that name is also the reply's
 `router-user-request-type` and the usage record's `api_method`, so it is left as main writes it and
-labelled by main's rule. A Tendermint or JSON-RPC batch keeps its `batch:` signature, a body batch
+labelled by main's rule, with the 64-byte cut below. A Tendermint or JSON-RPC batch keeps its `batch:` signature, a body batch
 whose first method is written as a path (`Default-/x&status&abci_info`) included. An unmatched gRPC method is
 labelled by its own path (`Default-/pkg.v1.Service/Method`), and there, as for a JSON-RPC method a
 caller wrote as a path, a segment is a value only when it is digits, `0x` hex, or 43 or more of an
 address's or hash's characters with a digit, so a service name stays.
 
 A chain may register at most **32** distinct `Default-` shapes; the rest land in
-`method="Default-other"`. The rules are in
+`method="Default-other"`. The budget bounds how many unlisted names a chain keeps; a cut bounds how
+long one is. On every interface but REST (JSON-RPC, gRPC, GraphQL and Tendermint RPC) an unlisted
+name, in its shape, is cut to its first **64 bytes** with control characters escaped (`\n`, `\x00`)
+before it is admitted, and so is each unlisted name inside a `batch:` signature. Rulebook Part I
+line 904 cuts an unlisted method "to 64 bytes with control characters escaped" everywhere but REST
+and Tendermint URI, which are `Default-REDACTED`. Line 930 says that method is "normalised as the
+request counter's method label", and line 184 keeps the 32 shapes per spec. A listed name is the
+spec's and is never cut. REST keeps its path shape above. A Tendermint method a JSON-RPC body names
+(POST or WebSocket) is cut, as line 904 says. A Tendermint URI GET's unlisted name is
+`Default-REDACTED` on `smartrouter_requests_outcome_total`: the router reads a Tendermint request
+with no body as named by URL, as `relay_end.method` does. On the families that keep main's name,
+`smartrouter_customer_requests_total` and the per-endpoint families, a URI name keeps main's shape,
+now cut to 64 bytes. Main left it as long as the path. Every family the shared normaliser labels is
+cut. Two unlisted names that share their first 64 bytes share one label. `Default-` leaves 56 bytes
+of a gRPC name, since the listener drops the call's leading slash. So on a chain whose spec does not
+list them, the interchain-accounts controller's `Query/InterchainAccount` and `Query/Params` are
+both `Default-ibc.applications.interchain_accounts.controller.v1.Query`, and the seven
+`interchain_security.ccv.provider.v1.Query/QueryConsumer*` methods make three labels. The label
+counts the requests. `relay_end.method` keeps each name whole, up to 256 bytes, and that is where
+the weekly spec-gap review finds which method was asked. The
+rules are in
 [`url_method_label.go`](../protocol/metrics/url_method_label.go) and
 [`default_method_label.go`](../protocol/metrics/default_method_label.go).
 
@@ -613,7 +762,8 @@ or no block when the method has none, as any request whose block cannot be read 
 
 | Metric | Type | Labels | Description |
 | --- | --- | --- | --- |
-| `smartrouter_node_errors_total` | Counter | `spec`, `apiInterface`, `provider_address`, `method`, `endpoint_id` | Node errors returned by endpoints. Not counted on a stateful request (a write): it goes to every provider and all but one refuse it. |
+| `smartrouter_node_errors_total` | Counter | `spec`, `apiInterface`, `provider_address`, `method`, `endpoint_id` | Node errors returned by endpoints. Not counted on a stateful request (a write): it goes to every provider and all but one refuse it. Not counted for the caller's mistake (C2, such as `execution reverted`): it is the same from every provider and no provider's fault (Part I R-0.3, MAG-5250). |
+| `smartrouter_provider_refusals_total` | Counter | `spec`, `apiInterface`, `provider_address`, `status`, `endpoint_id` | Replies in which a provider refused the router itself: HTTP 401, 402 or 403 (its key, plan or address; rulebook class C6), on any HTTP interface, reads and writes alike, the router's own health check included. The request goes to another provider and the refusing one is not blamed, so this is where a dead key shows before every provider refuses a customer (MAG-5248 item 1): alert on `increase(smartrouter_provider_refusals_total[10m]) > 0` per `endpoint_id`. |
 | `smartrouter_node_results_total` | Counter | `spec`, `apiInterface`, `provider_address`, `method`, `endpoint_id` | Clients' reads an endpoint answered with a result: an answer, not a node error. Not counted: a stateful request (a write — its answers say nothing about who serves reads), the router's own health check, and an attempt that got no answer. This is the counter that says whether a provider is serving clients; `rpc_endpoint_total_relays_serviced` counts its node errors too. `provider_address` is the endpoint's name, the `endpoint_id` of the `rpc_endpoint_*` series. |
 
 An attempt its upstream never answered is counted in `smartrouter_errors_total`, by chain and
@@ -631,8 +781,8 @@ zero: `ChainID`, `ApiInterface`, `ProviderAddress`, `Method`, `NodeErrors`, `Pro
 Prometheus counter, so it answers on a router run without `--metrics-listen-address` too.
 
 * **Node errors** are counted where the router meters `smartrouter_node_errors_total`, under the
-  same rule: never on a stateful request (a write). The router's own health check is not counted
-  here either, although the metric counts it.
+  same rule: never on a stateful request (a write), and never for the caller's mistake (C2). The
+  router's own health check is not counted here either, although the metric counts it.
 * **Protocol errors** are counted where a direct attempt went out on the wire and got no answer
   from the upstream: a refused or dropped connection, a body cut off or not JSON, a hang past the
   request's budget, or an attempt still silent when its window ran out. The last one counts even
@@ -731,9 +881,9 @@ histogram_quantile(0.9,
 
 | Metric | Type | Labels | Description |
 | --- | --- | --- | --- |
-| `smartrouter_cross_validation_requests_total` | Counter | `spec`, `apiInterface`, `method` | Cross-validated requests. Includes request-time structural fail-fasts (`insufficient-capacity` / `insufficient-groups`) that abort **before fanning out to any provider**, so this is *not* the same as the number of provider fan-outs. |
+| `smartrouter_cross_validation_requests_total` | Counter | `spec`, `apiInterface`, `method` | Cross-validated requests. Includes request-time structural fail-fasts (`insufficient-capacity` / `insufficient-groups`) that abort **before fanning out to any provider**, so this is *not* the same as the number of provider fan-outs. A request refused only because the caller's own cross-validation headers ask for more than the router's providers could staff (HTTP 400 `REQUEST_REFUSED`, MAG-6223) is not counted in any `smartrouter_cross_validation_*` series: it is the caller's error, not a cross-validation failure. relay_end records it, with `error_code` `USER_INVALID_REQUEST`. Like every request that ends in an error to the client, it still counts in `smartrouter_customer_requests_failed_total`. |
 | `smartrouter_cross_validation_success_total` | Counter | `spec`, `apiInterface`, `method` | Requests that reached consensus. |
-| `smartrouter_cross_validation_failed_total` | Counter | `spec`, `apiInterface`, `method` | Requests that did not return a consensus answer — quorum-time failures (no-agreement / diversity / per-group) **and** request-time structural fail-fasts that never tried (`insufficient-capacity` / `insufficient-groups`). `requests_total == success_total + failed_total`. |
+| `smartrouter_cross_validation_failed_total` | Counter | `spec`, `apiInterface`, `method` | Requests that did not return a consensus answer — quorum-time failures (no-agreement / diversity / per-group) **and** request-time structural fail-fasts that never tried (`insufficient-capacity` / `insufficient-groups`), the caller's own refusal excepted (see `requests_total`). `requests_total == success_total + failed_total`. |
 | `smartrouter_cross_validation_provider_agreements_total` | Counter | `spec`, `apiInterface`, `method`, `provider_address`, `endpoint_id` | Times a provider agreed with consensus. |
 | `smartrouter_cross_validation_provider_disagreements_total` | Counter | `spec`, `apiInterface`, `method`, `provider_address`, `endpoint_id` | Times a provider disagreed with consensus. |
 | `smartrouter_cross_validation_mismatch_total` | Counter | `spec`, `apiInterface`, `method`, `group`, `finality` | **Content outliers** by group: one increment **per distinct outlier group per successful deterministic cross-validation request** (a response whose `SHA256(reply.data)` diverged from the reached consensus) — not a per-provider counter. Only emitted when a quorum was reached; quorum failures and node/protocol errors are excluded (failures report a `router-cross-validation-failure-reason` instead). `finality` is `finalized` / `not_finalized` / `unknown`; post-finality divergence is the high-signal alert. Bounded cardinality (keyed by operator-defined `group`, not provider address). |

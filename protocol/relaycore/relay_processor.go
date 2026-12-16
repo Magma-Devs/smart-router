@@ -20,6 +20,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
 )
 
@@ -634,11 +635,15 @@ func (rp *RelayProcessor) GetResultsSummary() ResultsSummary {
 	hasUnsupportedMethod := false
 	hasNodeCapabilityRefusal := false
 	restRead := rp.servesRESTRead()
+	apiInterface := ""
+	if rp.chainIdAndApiInterfaceGetter != nil {
+		_, apiInterface = rp.chainIdAndApiInterfaceGetter.GetChainIdAndApiInterface()
+	}
 	for _, result := range nodeErrorResults {
 		if result.IsNonRetryable {
 			hasNonRetryableNodeError = true
 		}
-		if refusesTheRequest(result, restRead) {
+		if refusesTheRequest(result, apiInterface, restRead) {
 			hasNodeCapabilityRefusal = true
 		}
 		if result.IsUnsupportedMethod {
@@ -691,52 +696,141 @@ func (rp *RelayProcessor) servesRESTRead() bool {
 
 // refusesTheRequest reports whether a node error is the node saying it does not serve this request
 // (ResultsSummary.HasNodeCapabilityRefusal), the refusal that ends a request for a method the spec
-// does not list. On a REST read (rulebook Part V row 0, MAG-5254) only a 404, 405 or 501 is one, by
-// its status, whatever a row made of the body: the node does not serve the path. Every other reply
-// asks another provider: a 401, 402 or 403 is the provider refusing the router (row 27), and any
-// other status, an unknown reply included, is not the node saying the path is not there. Anywhere
-// else, a REST broadcast included, it is a capability refusal, read by its flag.
-func refusesTheRequest(result common.RelayResult, restRead bool) bool {
-	if !restRead {
-		return result.IsNodeCapability
+// does not list. Only the node refusing the method is one (rulebook Part I, "Unknown methods": "Only
+// a node's method refusal ends it, per interface"):
+//
+//   - On a REST read (rulebook Part V row 0, MAG-5254) only a 404, 405 or 501, by its status,
+//     whatever a row made of the body: the node does not serve the path. Every other reply asks
+//     another provider: a 401, 402 or 403 is the provider refusing the router (row 27), and any other
+//     status, an unknown reply included, is not the node saying the path is not there.
+//   - On JSON-RPC and Tendermint RPC (MAG-5248) a capability verdict, except the three the chapter
+//     files as capability only so that they are retried without blame, which RelayResult.Unscored
+//     names: the provider refusing the router (401, 402, 403: "retried elsewhere like any C6"), an
+//     unknown reply (a 1xx or 3xx, an error no row reads under a 2xx, a bare 400 or 409: rulebook
+//     R-G, retried like a fault) and a request the node turned down or could not parse (-32600, a
+//     bare 413, -32700: C3, which another provider may accept). None of them says the method is not
+//     served. -32601, a "not supported" row and a bare 404, 405 or 501 still end the request, as on
+//     main.
+//   - Anywhere else, a REST broadcast included, a capability verdict, read by its flag, as on main.
+func refusesTheRequest(result common.RelayResult, apiInterface string, restRead bool) bool {
+	switch {
+	case restRead:
+		switch result.StatusCode {
+		case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+			return true
+		}
+		return false
+	case apiInterface == spectypes.APIInterfaceJsonRPC || apiInterface == spectypes.APIInterfaceTendermintRPC:
+		return result.IsNodeCapability && result.Unscored == common.ScoredAsBefore
 	}
-	switch result.StatusCode {
-	case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
-		return true
-	}
-	return false
+	return result.IsNodeCapability
 }
 
 // notFoundAnswers counts the node errors that answer a single stateless read with a not-found the
-// not-found rule treats as the answer (rulebook R-F): bitcoind's -5 transaction and block not-found
+// not-found rule treats as the answer (rulebook R-F): a not-found row, a verdict that declares C3
+// not_found (common.IsNotFoundRow, MAG-5279), bitcoind's -5 transaction and block not-found
 // (common.IsNotFoundAnswer, MAG-4448), a null Sui transaction looked up by its digest (MAG-4909 R23)
 // and a JSON-RPC null for a block named by its number (MAG-5933), the last two flagged by
 // their sender (common.RelayResult.IsNotFoundAnswer). bitcoind
 // answers a JSON-RPC 1.0 request's not-found with HTTP 500, and the direct dispatcher files that
 // reply as the node's too (rpcsmartrouter's notFoundAnswerInStatusError), so it is counted with the
 // same reply inside a 200.
+//
+// A batch of reads is read element by element: its reply counts when every element is such a
+// not-found (common.JSONRPCBatchNotFound), so a batch of not-found rows, with batch retries switched
+// on, is asked of one more provider and then answered, as a single read is (rulebook R-F). A batch
+// one element of which was answered or failed otherwise is not a not-found answer and fails over as
+// before, and so is a reply not of the batch's shape (common.RelayResult.UnpairedReply), whatever
+// its elements say. With batch retries off (the default) a batch is asked of one provider either way.
 func (rp *RelayProcessor) notFoundAnswers() int {
-	if rp.selection != Stateless || rp.RelayStateMachine == nil {
+	isNotFoundAnswer := rp.notFoundAnswerReader()
+	if isNotFoundAnswer == nil {
 		return 0
 	}
-	protocolMessage := rp.RelayStateMachine.GetProtocolMessage()
-	if protocolMessage == nil || isWrite(protocolMessage) || protocolMessage.IsBatch() {
-		return 0
-	}
-	chainID, _ := rp.chainIdAndApiInterfaceGetter.GetChainIdAndApiInterface()
-	family := common.GetChainFamilyOrDefault(chainID)
 	_, nodeErrors, _ := rp.GetResultsDetail()
 	count := 0
 	for _, nodeError := range nodeErrors {
-		// A null Sui transaction looked up by its digest (MAG-4909 R23) and a JSON-RPC null for a block
-		// named by its number (MAG-5933) are filed as node errors so that another provider is
-		// asked, and their sender marks them not-found answers.
-		flagged := nodeError.Response != nil && nodeError.Response.RelayResult.IsNotFoundAnswer
-		if flagged || common.IsNotFoundAnswer(family, nodeError.JSONRPCErrorCode, nodeError.RouterError) {
+		if isNotFoundAnswer(nodeError) {
 			count++
 		}
 	}
 	return count
+}
+
+// notFoundAnswerReader is how notFoundAnswers reads one of the request's node errors, nil when the
+// request is no single stateless read or batch of reads, none of whose node errors counts.
+func (rp *RelayProcessor) notFoundAnswerReader() func(RelayError) bool {
+	if rp.selection != Stateless || rp.RelayStateMachine == nil {
+		return nil
+	}
+	protocolMessage := rp.RelayStateMachine.GetProtocolMessage()
+	if protocolMessage == nil || isWrite(protocolMessage) {
+		return nil
+	}
+	chainID, _ := rp.chainIdAndApiInterfaceGetter.GetChainIdAndApiInterface()
+	if protocolMessage.IsBatch() {
+		scope, apiInterface := common.ChainScopeOf(chainID), apiInterfaceOf(protocolMessage)
+		return func(nodeError RelayError) bool {
+			// A reply not of the batch's shape is the provider's fault whatever its elements say
+			// (common.RelayResult.UnpairedReply, rulebook R-O; MAG-5248, 956-8): its not-founds answer
+			// nothing, so they neither end the read nor settle a held strike, its own included.
+			return nodeError.Response != nil && nodeError.Response.RelayResult.Reply != nil &&
+				nodeError.Response.RelayResult.UnpairedReply == nil &&
+				common.JSONRPCBatchNotFound(scope, apiInterface, nodeError.Response.RelayResult.StatusCode, nodeError.Response.RelayResult.Reply.Data)
+		}
+	}
+	family := common.GetChainFamilyOrDefault(chainID)
+	return func(nodeError RelayError) bool {
+		// A null Sui transaction looked up by its digest (MAG-4909 R23) and a JSON-RPC null for a block
+		// named by its number (MAG-5933) are filed as node errors so that another provider is
+		// asked, and their sender marks them not-found answers.
+		flagged := nodeError.Response != nil && nodeError.Response.RelayResult.IsNotFoundAnswer
+		return flagged || common.IsNotFoundRow(nodeError.RouterError) || common.IsNotFoundAnswer(family, nodeError.JSONRPCErrorCode, nodeError.RouterError)
+	}
+}
+
+// reportNotFoundAnswer calls the request's not-found answer hook (WithNotFoundAnswerHook) when
+// response, whose node error the results manager has just stored, is one notFoundAnswers counts: the
+// hook hears of the not-founds the policy acts on, read by the same verdict. It hears of none once
+// the request is over: rp.ctx is ProcessRelaySend's, cancelled when it returns, and a reply a later
+// NodeResults reads (readExistingResponses) is still stored and counted but settles nothing. Nor of
+// one to a request that itself carries the words of a not-found row (requestCarriesNotFoundWords):
+// it settles no held strike.
+func (rp *RelayProcessor) reportNotFoundAnswer(response *RelayResponse) {
+	hook := notFoundAnswerHookOf(rp.ctx)
+	if hook == nil || rp.ctx.Err() != nil {
+		return
+	}
+	isNotFoundAnswer := rp.notFoundAnswerReader()
+	if isNotFoundAnswer == nil {
+		return
+	}
+	_, nodeErrors, _ := rp.GetResultsDetail()
+	for i := len(nodeErrors) - 1; i >= 0; i-- {
+		if nodeErrors[i].Response == response {
+			if isNotFoundAnswer(nodeErrors[i]) && !rp.requestCarriesNotFoundWords() {
+				hook()
+			}
+			return
+		}
+	}
+}
+
+// requestCarriesNotFoundWords reports whether the request itself carries the words of a row that reads
+// a not-found on its chain (common.RequestCarriesNotFoundWords). A node may quote a request in its own
+// error, so a not-found read from a reply to such a request may be the request's words and not the
+// node's: it settles none of the read's held strikes (MAG-6332).
+func (rp *RelayProcessor) requestCarriesNotFoundWords() bool {
+	protocolMessage := rp.RelayStateMachine.GetProtocolMessage()
+	if protocolMessage == nil {
+		return false
+	}
+	data := protocolMessage.RelayPrivateData()
+	if data == nil {
+		return false
+	}
+	chainID, _ := rp.chainIdAndApiInterfaceGetter.GetChainIdAndApiInterface()
+	return common.RequestCarriesNotFoundWords(chainID, common.RequestWords(data.Data, data.ApiUrl))
 }
 
 func (rp *RelayProcessor) HasRequiredNodeResults(tries int) (bool, int) {
@@ -885,9 +979,24 @@ func (rp *RelayProcessor) handleResponse(response *RelayResponse) {
 	if response != nil {
 		recordAnswerOutcome(response, nodeError)
 	}
+	if nodeError != nil && response != nil {
+		rp.reportNotFoundAnswer(response)
+	}
+
+	// A provider that refused the router itself, its key, plan or address (HTTP 401, 402, 403; rulebook
+	// class C6, MAG-5248 item 1), is counted by provider, on reads and writes alike: the alert that a
+	// key is dead reads it before a customer sees every provider refuse.
+	if nodeError != nil && response != nil && common.RESTStatusRefusesRouter(response.RelayResult.StatusCode) {
+		chainId, apiInterface := rp.chainIdAndApiInterfaceGetter.GetChainIdAndApiInterface()
+		rp.metricsInf.SetProviderRefusalMetric(chainId, apiInterface, response.RelayResult.ProviderInfo.ProviderAddress, response.RelayResult.StatusCode)
+	}
 
 	// send relay error metrics only on non stateful queries, as stateful queries always return X-1/X errors.
-	if nodeError != nil && rp.selection != Stateful {
+	// A caller's mistake (C2) is the same from every provider and no provider's fault: it moves no
+	// provider failure count, the node-error metric and the debug tally included (Part I R-0.3,
+	// MAG-5250).
+	if nodeError != nil && rp.selection != Stateful &&
+		ClassOfAnswer(response.RelayResult.StatusCode, verdictOfNodeError(nodeError), response.RelayResult) != AnswerClassCallersMistake {
 		chainId, apiInterface := rp.chainIdAndApiInterfaceGetter.GetChainIdAndApiInterface()
 		rp.metricsInf.SetRelayNodeErrorMetric(chainId, apiInterface, response.RelayResult.ProviderInfo.ProviderAddress, rp.RelayStateMachine.GetProtocolMessage().GetApi().Name)
 		// The router's own health check is not a client request, so its attempts stay out of the
@@ -1131,8 +1240,9 @@ func classifyStragglerResponse(response *RelayResponse, consensusHash [32]byte, 
 	if reply == nil {
 		return common.CrossValidationStragglerOutcomeProtocolError, [32]byte{}
 	}
-	// A reply that does not pair with the ids the router sent is the provider's fault (Part I §1, C5),
-	// as the sender filed it (common.RelayResult.UnpairedReply): its bytes are not read again.
+	// A reply that does not pair with the ids the router sent (Part I §1), or a read batch reply that
+	// is not the batch's shape (Part I R-O), is the provider's fault (C5), as the sender filed it
+	// (common.RelayResult.UnpairedReply): its bytes are not read again.
 	if response.RelayResult.UnpairedReply != nil {
 		return common.CrossValidationStragglerOutcomeNodeError, [32]byte{}
 	}
@@ -1423,6 +1533,7 @@ func (rp *RelayProcessor) responsesCrossValidation(results []common.RelayResult,
 			// form a diverse quorum is still "nothing agreed", not a diversity failure).
 			if rp.selection == CrossValidation {
 				return nil, common.CrossValidationReasonNoAgreement, utils.FormatInfo("cross-validation failed: agreement threshold not reached",
+					utils.LogAttr("GUID", rp.guid),
 					utils.LogAttr("nilReplies", nilReplies),
 					utils.LogAttr("results", len(results)),
 					utils.LogAttr("maxMatchingResults", winner.maxCount),
@@ -1625,7 +1736,7 @@ func (rp *RelayProcessor) processNonCrossValidationResult(
 
 // onlyRateLimited reports whether at least one attempt failed and every failure was an
 // upstream rate limit — a typed 429 protocol error, or a node error the classifier flagged
-// IsRateLimited.
+// IsRateLimited (a batch reply only when every element is one).
 //
 // Pure over the slices handed to it: it takes no lock of its own, and it does not depend on
 // rp.lock. Callers pass the results they already read via GetResultsData, which snapshots
@@ -1636,7 +1747,10 @@ func onlyRateLimited(nodeErrorResults []common.RelayResult, protocolErrorResults
 		return false
 	}
 	for _, result := range nodeErrorResults {
-		if !result.IsRateLimited {
+		// A batch whose worst element is a rate limit beside answers or other errors was not refused
+		// for rate as a whole: it is not sent again (rulebook Part I R-O, "a read batch whose every
+		// attempt was rate-limited is retried on another provider, as on main"; MAG-5248 item 8).
+		if !result.IsRateLimited || result.BatchReading.Mixed() {
 			return false
 		}
 	}

@@ -222,7 +222,7 @@ func TestUpstreamID_AReplyUnderAnotherIDIsTheProvidersFault(t *testing.T) {
 					require.Equal(t, uint64(1), endpoint.Endpoint.ConnectionRefusals, "the provider's endpoint is struck")
 				}
 			}
-			require.Equal(t, common.RouterErrorNodeServerError.Name, relayEndAttemptErrorCode(t, relayEndOfGUID(t, relayEnds, guid), "wrong-ids"),
+			require.Equal(t, common.RouterErrorNodeServerError.Name, relayEndEventAttemptErrorCode(t, relayEndOfGUID(t, relayEnds, guid), "wrong-ids"),
 				"relay_end files the attempt under the verdict endpoint health reads")
 		})
 	}
@@ -274,15 +274,15 @@ func TestUpstreamID_AWritesCopyUnderAnotherIDIsFiledAsEndpointHealthReadsIt(t *t
 	const guid = 7530
 	_, err := sendRelayEnd(t, server, guid, relayEndShortWait, "", relayEndWrite)
 	require.Error(t, err, "the write's one copy did not pair")
-	require.Equal(t, common.RouterErrorNodeServerError.Name, relayEndAttemptErrorCode(t, relayEndOfGUID(t, relayEnds, guid), "wrong-ids"))
+	require.Equal(t, common.RouterErrorNodeServerError.Name, relayEndEventAttemptErrorCode(t, relayEndOfGUID(t, relayEnds, guid), "wrong-ids"))
 	for _, endpoint := range server.sessionManager.GetAllDirectRPCEndpoints() {
 		require.Equal(t, uint64(1), endpoint.Endpoint.ConnectionRefusals, "the provider's endpoint is struck")
 	}
 }
 
-// relayEndAttemptErrorCode is the error_code of the attempt asked of upstream in event, a decoded
+// relayEndEventAttemptErrorCode is the error_code of the attempt asked of upstream in event, a decoded
 // relay_end.
-func relayEndAttemptErrorCode(t *testing.T, event map[string]any, upstream string) string {
+func relayEndEventAttemptErrorCode(t *testing.T, event map[string]any, upstream string) string {
 	t.Helper()
 	attempts, _ := event["attempts"].([]any)
 	for _, attempt := range attempts {

@@ -384,7 +384,7 @@ func TestWriteBatchReply_APinToANameTheRouterDoesNotHaveIsTheListenersRefusal(t 
 		require.Equal(t, http.StatusBadRequest, response.StatusCode, "%s", body)
 		var reply routerWriteReply
 		require.NoError(t, json.Unmarshal(body, &reply), "one error object, not a batch reply: %s", body)
-		require.Equal(t, routersession.SelectedProviderNotConfiguredError.Error(), reply.Error.Message)
+		require.Equal(t, routersession.SelectedProviderNotConfiguredError.Error()+".", reply.Error.Message)
 		require.Equal(t, writeOutcomeNotSent+", -", response.Header.Get(common.WRITE_OUTCOME_HEADER_NAME),
 			"not_sent for each write, - for the read (Part I R-C, the refused batch that holds a write)")
 		require.Equal(t, "eth_sendRawTransaction&eth_chainId", response.Header.Get(common.USER_REQUEST_TYPE), "the client's whole batch")

@@ -322,7 +322,7 @@ type RedirectPolicy int
 
 const (
 	// RedirectsFollowed follows redirects anywhere, up to Go's own limit (ten requests in all), which
-	// JSON-RPC, Tendermint RPC and GraphQL keep.
+	// GraphQL keeps.
 	RedirectsFollowed RedirectPolicy = iota
 	// RedirectsSameSite is a REST read's, a REST check's and the REST poller's (rulebook Part V row 11,
 	// MAG-5254; Avi, 2026-12-06: a read follows a redirect to the url's own site only).
@@ -339,15 +339,22 @@ const (
 	// RedirectsSameSiteResend is a REST write's and broadcast's (RESTRedirects; Avi, 2026-12-08). It
 	// follows a redirect as RedirectsSameSite does, to the url's own site only, but a 307 or 308 only,
 	// whatever the request's method: Go sends that hop again with the same method and body, and the
-	// server that answered it did not take the request, so the transaction is delivered once. A 301,
-	// 302 or 303 would turn the write into a GET without its body, and a redirect off the url's own
-	// site would send the signed transaction somewhere the operator did not configure: neither is
+	// server that answered it says it did not take the request, so the transaction is delivered once.
+	// A 301, 302 or 303 would turn the write into a GET without its body, and a redirect off the url's
+	// own site would send the signed transaction somewhere the operator did not configure: neither is
 	// followed (followsRedirect).
 	RedirectsSameSiteResend
+	// RedirectsNever follows no redirect: a JSON-RPC or Tendermint RPC request's, on a relay, a check
+	// and a poll alike (rulebook Part IV, Appendix C row 16; MAG-5248 item 7). The redirect is the
+	// request's reply: a POST behind a 301, 302 or 303 would become a GET without its body, and a
+	// JSON-RPC url is configured to answer itself. On a relay it is the node's reply, read as unknown
+	// (rulebook R-A); a check and a poll end on it as ErrRedirectNotFollowed.
+	RedirectsNever
 )
 
 // ErrRedirectNotFollowed is the cause of an attempt the REST sender ends on a redirect its policy
-// did not follow (MAG-5254): the request got no answer. Its text is the sentence of the router's own
+// did not follow (MAG-5254), and of a JSON-RPC or Tendermint RPC check or poll a url answered with a
+// redirect (MAG-5248): the request got no answer. Its text is the sentence of the router's own
 // 502 and names no provider and nothing the redirect pointed to.
 var ErrRedirectNotFollowed = errors.New("the url answered with a redirect, which the router does not follow")
 
@@ -398,6 +405,8 @@ const maxSameSiteRedirects = 10
 func CheckRedirect(request *http.Request, via []*http.Request) error {
 	rule, _ := request.Context().Value(redirectPolicyKey{}).(redirectRule)
 	switch rule.policy {
+	case RedirectsNever:
+		return http.ErrUseLastResponse
 	case RedirectsSameSite, RedirectsSameSiteResend:
 		// via holds every request already made, the first one included: len(via) redirects so far.
 		if !followsRedirect(via[0].Method, request.Response, rule.policy == RedirectsSameSiteResend) || len(via) > maxSameSiteRedirects ||
@@ -882,10 +891,10 @@ func answeredAfterRedirect(req *http.Request, resp *http.Response) bool {
 
 // redirectsKeptTheRequest reports whether every redirect on the way to resp was a 307 or a 308, after
 // which Go's client sends the next hop the same method and body (RFC 9110 sections 15.4.8 and
-// 15.4.9): the server that answered such a redirect did not take the request, and the last hop's
-// answer is the request's own. A 301, 302 or 303 on the way, or a hop Go recorded no redirect for,
-// reports false. A write follows a same-site 307 or 308 (MAG-5254, Avi 2026-12-08), and is read by
-// the answer it gets.
+// 15.4.9): the server that answered such a redirect says it did not take the request, and the last
+// hop's answer is the request's own. A 301, 302 or 303 on the way, or a hop Go recorded no redirect
+// for, reports false. A write follows a same-site 307 or 308 (MAG-5254, Avi 2026-12-08), and is
+// read by the answer it gets.
 func redirectsKeptTheRequest(resp *http.Response) bool {
 	if resp == nil || resp.Request == nil || resp.Request.Response == nil {
 		return false
@@ -1158,6 +1167,12 @@ func (h *HTTPDirectRPCConnection) SendRequest(
 		Data:       resp.Body,
 		Metadata:   resp.Headers, // http.Header is map[string][]string
 		StatusCode: resp.StatusCode,
+	}
+
+	// A redirect the request's policy did not follow, or an informational status, is no answer
+	// (RedirectsNever, which the poll of a JSON-RPC or Tendermint RPC url carries, MAG-5248).
+	if RedirectOrInformational(resp.StatusCode) {
+		return response, ErrRedirectNotFollowed
 	}
 
 	// Check HTTP status code and return error for non-2xx responses
@@ -1714,7 +1729,7 @@ func (g *GRPCDirectRPCConnection) SendRequest(
 	return &DirectRPCResponse{
 		Data:       respBytes,
 		Metadata:   respHeaders, // gRPC metadata.MD is map[string][]string
-		Trailers:   withoutStatusDetails(respTrailers),
+		Trailers:   WithoutStatusDetails(respTrailers),
 		StatusCode: http.StatusOK,
 	}, nil
 }
@@ -2816,7 +2831,7 @@ func (g *GRPCDirectRPCConnection) invokeRaw(ctx context.Context, conn *grpc.Clie
 	return &DirectRPCResponse{
 		Data:       reply,
 		Metadata:   respHeaders,
-		Trailers:   withoutStatusDetails(respTrailers),
+		Trailers:   WithoutStatusDetails(respTrailers),
 		StatusCode: http.StatusOK,
 	}, nil
 }
@@ -2885,11 +2900,12 @@ var grpcNonGRPCReplyPrefixes = []string{
 // grpcLibraryEndedTheCall reports whether err is a status grpc-go wrote because the connection or
 // the stream ended, for a call whose node sent no status: UNAVAILABLE (a reset, a closed socket, a
 // failed keepalive, a draining connection), a stream the server reset without a status, or a
-// stream it closed without one (MAG-5130). A status that names ENHANCE_YOUR_CALM is left out: it
-// is the server asking the router to slow down, and the rate-limit rows read it, as before. That
-// is a stream reset with that code, and a call still in flight when the server sent a GOAWAY with
-// it and closed the connection ("received prior goaway: code: ENHANCE_YOUR_CALM"). The endpoint is
-// held off, not counted as unreachable.
+// stream it closed without one (MAG-5130). That includes the server asking the router to slow
+// down: a stream reset with ENHANCE_YOUR_CALM, or a call still in flight when the server sent a
+// GOAWAY with it and closed the connection ("received prior goaway: code: ENHANCE_YOUR_CALM").
+// Both come only on a stream the server took, so the request may have reached the node, and the
+// classifier reads them as a rate limit that may have: the endpoint is held off, not counted as
+// unreachable, and a write cut off this way may have run (MAG-5865).
 //
 // Statuses the client writes about a reply it did receive (too large, undecodable, a second
 // message for a one-reply call) are not on the list: the node answered.
@@ -2900,9 +2916,6 @@ func grpcLibraryEndedTheCall(err error) bool {
 		if strings.HasPrefix(msg, prefix) {
 			return false
 		}
-	}
-	if strings.Contains(msg, "ENHANCE_YOUR_CALM") {
-		return false
 	}
 	switch {
 	case strings.HasPrefix(msg, "stream terminated by RST_STREAM"):
@@ -3038,7 +3051,7 @@ func (g *GRPCDirectRPCConnection) handleGRPCError(ctx context.Context, err error
 	response := &DirectRPCResponse{
 		Data:       respBytes,
 		Metadata:   respHeaders, // Include any headers received before the error
-		Trailers:   withoutStatusDetails(respTrailers),
+		Trailers:   WithoutStatusDetails(respTrailers),
 		StatusCode: int(errorCode),
 	}
 	// A node's rate-limit wait may arrive in either block. A reply that is only a status has no

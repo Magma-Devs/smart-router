@@ -92,7 +92,7 @@ func TestUpstreamID_AReadAnsweredUnderNullOrNoIDIsAskedOfAnotherProvider(t *test
 					require.Equal(t, uint64(1), endpoint.Endpoint.ConnectionRefusals, "the provider's endpoint is struck")
 				}
 			}
-			require.Equal(t, common.RouterErrorNodeServerError.Name, relayEndAttemptErrorCode(t, relayEndOfGUID(t, relayEnds, guid), "unnamed"),
+			require.Equal(t, common.RouterErrorNodeServerError.Name, relayEndEventAttemptErrorCode(t, relayEndOfGUID(t, relayEnds, guid), "unnamed"),
 				"relay_end files the attempt under C5's code")
 		})
 	}
@@ -123,7 +123,7 @@ func TestUpstreamID_AReadsErrorUnderNullIsReadByItsCodeAsUnderItsOwnID(t *testin
 		require.NoError(t, err)
 		got := reading{
 			from:        result.ProviderInfo.ProviderAddress,
-			code:        relayEndAttemptErrorCode(t, relayEndOfGUID(t, relayEnds, guid), node.name),
+			code:        relayEndEventAttemptErrorCode(t, relayEndOfGUID(t, relayEnds, guid), node.name),
 			errorObject: gjson.GetBytes(result.Reply.Data, "error").Raw,
 			peerAsked:   len(good.postsOf()) > 0,
 		}
@@ -359,7 +359,7 @@ func TestUpstreamID_OneErrorObjectAnsweringABatchOfReadsIsReadByItsCode(t *testi
 		require.NoError(t, err)
 		event := relayEndOfGUID(t, relayEnds, guid)
 		got := reading{
-			code:        relayEndAttemptErrorCode(t, event, "node"),
+			code:        relayEndEventAttemptErrorCode(t, event, "node"),
 			errorObject: gjson.GetBytes(result.Reply.Data, "error").Raw,
 			nodeAsked:   int(hits.Load()),
 			peerAsked:   len(good.postsOf()),
@@ -518,7 +518,7 @@ func TestUpstreamID_AnArrayElementUnderNullOrNoIDAnsweringOneRequestIsC5(t *test
 			require.NoError(t, err)
 			require.JSONEq(t, `{"jsonrpc":"2.0","id":"c","result":"0x1"}`, string(result.Reply.Data), "the peer's answer, under the caller's id")
 			require.Equal(t, int32(1), hits.Load(), "the provider at fault was asked once")
-			require.Equal(t, common.RouterErrorNodeServerError.Name, relayEndAttemptErrorCode(t, relayEndOfGUID(t, relayEnds, guid), "unnamed"))
+			require.Equal(t, common.RouterErrorNodeServerError.Name, relayEndEventAttemptErrorCode(t, relayEndOfGUID(t, relayEnds, guid), "unnamed"))
 		})
 	}
 }

@@ -87,8 +87,10 @@ const (
 //   - not sent: the transport's proof that no byte of it left the router, read from the error's type
 //     (restTransportEvidence), never from its text;
 //   - may have run: anything else. Every 5xx, whatever its body (a Horizon 503 included), a 429, a
-//     bare 404, 405, 409 or 410, a 1xx or 3xx, any other 4xx, and a 2xx that is an HTML page
-//     (rpcInterfaceMessages.RestWriteReplyIsHTMLPage).
+//     bare 404, 405, 409 or 410, a 1xx or 3xx, any other 4xx, a 2xx that is an HTML page
+//     (rpcInterfaceMessages.RestWriteReplyIsHTMLPage), and on a chain that declares plain_text a
+//     2xx that is not JSON, an empty or plain-text one included, unless the list names the write
+//     (RestMessage.IsNotTheNodesWriteAnswer, MAG-6260).
 //
 // The node's own verdict, which a chain row claimed under its status and the registry flags as the
 // node's answer (Aptos's 507 mempool_is_full, common.ChainClaimsServerErrorReply), goes back as it
@@ -100,8 +102,10 @@ const (
 // Tron's refusal) goes back as today, keeping main's handling beside a copy that may have run too, as
 // JSON-RPC's 2xx answer does. Once the rows ship, a copy a row reads as refusing the write is
 // refused, and every other copy the statuses above leave to the rows may have run. An empty or
-// plain-text 2xx is a success, as it is today: it is the normal answer of some chains' writes
-// (Ethereum Beacon, Algorand's async submit, Esplora, Arweave).
+// plain-text 2xx follows the chain's plain_text opt-in (MAG-6260; Avi, 2026-12-06): on a chain that
+// declares plain_text it may have run, unless the list names the write; on any other chain it is a
+// success, as it was before: it is the normal answer of some chains' writes (Ethereum Beacon,
+// Algorand's async submit, Esplora, Arweave), and only the chain's list can say which.
 //
 // The client of an unknown or not-sent REST write gets the router's own reply in Part I's envelope
 // (restWriteOutcomeReply): HTTP 500 and OUTCOME_UNKNOWN for an unknown one, with Part I's sentence.
@@ -294,10 +298,12 @@ func writeVerdictFor(protocolMessage chainlib.ProtocolMessage, relayProcessor *r
 }
 
 // mainsHandling is main's verdict for a write a copy answered with the node's own reply: unknown when
-// main's rule finds the outcome unclear (unclearWriteOutcomeFor), else none, and that reply is
-// forwarded as it came.
+// main's rule finds the outcome unclear (unclearWriteOutcome), else none, and that reply is
+// forwarded as it came. A REST copy that met a redirect the router did not follow does not make it
+// unclear by itself, as on main (MAG-6236): beside an already-known answer under a 2xx, it is read as
+// a sibling's 503 is, and that answer goes back.
 func mainsHandling(protocolMessage chainlib.ProtocolMessage, relayProcessor *relaycore.RelayProcessor) (writeVerdict, bool) {
-	if unclear := unclearWriteOutcomeFor(protocolMessage, relayProcessor); unclear != nil {
+	if unclear := unclearWriteOutcome(protocolMessage, relayProcessor, false); unclear != nil {
 		return writeVerdict{outcome: writeOutcomeUnknown, unclear: unclear}, true
 	}
 	return writeVerdict{}, false
@@ -333,16 +339,19 @@ func protocolErrorAnswer(protocolError relaycore.RelayError, scope common.ChainS
 //     transaction (MAG-5593), which keeps main's handling when no copy may have run
 //     (slotUsedUnderStatus). Under those statuses it is read by its status, as under a 429;
 //   - one under any other status but those is the node's verdict when the registry flags it
-//     (forwardsWriteAnswer): bitcoind answers every error to a legacy JSON-RPC request under
-//     HTTP 500, a gateway can pass a node's "insufficient funds" on under a 5xx, and a node answers a
-//     method it does not serve with -32601 under a 404 or a 405;
+//     (forwardsWriteAnswer) and a row read the error itself, not its status alone (readByARow):
+//     bitcoind answers every error to a legacy JSON-RPC request under HTTP 500, a gateway can pass a
+//     node's "insufficient funds" on under a 5xx, and a node answers a method it does not serve with
+//     -32601 under a 404 or a 405;
 //   - anything else is not the node's answer, and that copy may have run.
 //
 // A 401, 402, 403 or 429 is read by its status (statusEvidence), whatever its body says, and so is a
 // status the registry reads as one that may have reached the node
 // (rpcInterfaceMessages.ServerStatusMayHaveReachedNode).
 func readJSONRPCAnswer(status int, body []byte, scope common.ChainScope, slotAlreadyUsed bool) jsonRPCAnswer {
-	if status == http.StatusTooManyRequests || statusEvidence(status) == copyRefused || rpcInterfaceMessages.ServerStatusMayHaveReachedNode(status) || !rpcInterfaceMessages.IsJsonrpcReply(body) {
+	// A 1xx or a 3xx to a write copy may have run (rulebook R-A), whatever its body.
+	if status == http.StatusTooManyRequests || statusEvidence(status) == copyRefused || rpcInterfaceMessages.ServerStatusMayHaveReachedNode(status) ||
+		routersession.RedirectOrInformational(status) || !rpcInterfaceMessages.IsJsonrpcReply(body) {
 		return notTheNodesAnswer
 	}
 	if status >= http.StatusOK && status < http.StatusMultipleChoices {
@@ -358,23 +367,36 @@ func readJSONRPCAnswer(status int, body []byte, scope common.ChainScope, slotAlr
 }
 
 // flaggedWriteAnswer reports whether body, a write copy's JSON-RPC reply under status, is a verdict the
-// registry flags as the node's own answer on the write (forwardsWriteAnswer): the caller's mistake
-// (-32600, -32602), the node's word on a method, or the chain's own verdict (a nonce too low,
-// "insufficient funds"). A gateway's internal error, a timeout, a throttle, EIP-1474's generic -32001
-// and -32002, a transaction already known and what the registry cannot read are not flagged: that copy
-// may have run.
+// registry flags as the node's own answer on the write (forwardsWriteAnswer) that a row read from the
+// error itself, not from its status alone (readByARow): the caller's mistake (-32602), the node's refusal
+// of the request (-32600, -32700), the node's word on a method, or the chain's own verdict (a nonce too
+// low, "insufficient funds"). A gateway's internal error, a timeout, a throttle, EIP-1474's generic
+// -32001 and -32002, a transaction already known and what the registry cannot read are not flagged:
+// that copy may have run.
 func flaggedWriteAnswer(status int, body []byte, scope common.ChainScope) bool {
 	verdict, _ := classifyDirectRPCErrorIn(&routersession.HTTPStatusError{StatusCode: status, Body: body}, scope, common.TransportJsonRPC)
-	return forwardsWriteAnswer(verdict)
+	return forwardsWriteAnswer(verdict) && readByARow(body, scope)
 }
 
 // slotUsedAnswer reports whether body, a write copy's reply on a chain chainID listener of apiInterface,
 // says the transaction's slot is already used, read as the results manager reads a write's reply
 // (common.IsSlotAlreadyUsed, which sets common.RelayResult.IsSlotAlreadyUsed): a nonce too low,
 // tefPAST_SEQ, an account sequence mismatch, inputs already spent. Such an answer may be this very
-// transaction landed, so it is never a refusal (MAG-5593; Part I change log, 4 Nov).
-func slotUsedAnswer(chainID, apiInterface string, body []byte) bool {
-	return common.IsSlotAlreadyUsed(common.GetChainFamilyOrDefault(chainID), apiInterface, common.ExtractJSONRPCErrorCode(body), string(body))
+// transaction landed, so it is never a refusal (MAG-5593; Part I change log, 4 Nov). write is the request
+// the reply answers (relaycore.SlotWriteOf), so a blob send's "insufficient funds" reads as the results
+// manager reads it (MAG-5268).
+func slotUsedAnswer(chainID, apiInterface string, write common.SlotWrite, body []byte) bool {
+	return common.IsSlotAlreadyUsed(common.GetChainFamilyOrDefault(chainID), apiInterface, write, common.ExtractJSONRPCErrorCode(body), string(body))
+}
+
+// readByARow reports whether a row reads a JSON-RPC reply's error itself: its code, message and data,
+// as they read under a 2xx. A verdict only the status gave is not the node's answer (MAG-5248; rulebook
+// R-L, "When R-L applies"): -32000 has no row, so a bare 413's NODE_REFUSED_REQUEST, or a 404's or a
+// 405's status row, named the verdict of a "-32000 ..." no row reads, and the write went back rejected
+// with the node's reply, where a non-2xx copy other than a 401, 402, 403 or 429 may have run.
+func readByARow(body []byte, scope common.ChainScope) bool {
+	verdict, _ := classifyDirectRPCErrorIn(&routersession.HTTPStatusError{StatusCode: http.StatusOK, Body: body}, scope, common.TransportJsonRPC)
+	return verdict != nil && verdict != common.RouterErrorUnknown
 }
 
 // forwardsWriteAnswer reports whether verdict, the registry's reading of a write copy's JSON-RPC
@@ -559,8 +581,10 @@ func alreadyKnownVerdict(verdict *common.RouterError) bool {
 //     is on JSON-RPC. A 400 that says the sequence is used beside a sibling's 503 or 409 is the
 //     sibling holding the transaction;
 //   - anything else may have run: every other 5xx whatever its body, a bare 404, 405, 409, 410, a 1xx
-//     or 3xx, any other 4xx, and a 2xx that is not JSON (an HTML page, which the REST sender makes a
-//     node error; an empty or plain-text 2xx is a success, not a copy that failed).
+//     or 3xx, any other 4xx, and a 2xx that is not JSON that the REST sender made a node error
+//     (RestMessage.IsNotTheNodesWriteAnswer): an HTML page, and on a chain that declares plain_text an
+//     empty or plain-text body the list does not name (MAG-6260). Any other empty or plain-text 2xx
+//     is a success, not a copy that failed.
 func readRESTWriteCopy(reply restWriteReply, rows *restWriteRows) (jsonRPCAnswer, copyEvidence) {
 	status, body := reply.status, reply.body
 	is2xx := status >= http.StatusOK && status < http.StatusMultipleChoices
@@ -645,8 +669,16 @@ func unknownWriteMessage(txHash string) string {
 
 // notSentWriteReply is the router's code and sentence for a write that was not sent: cause is the
 // error the relay ended with. One plain sentence, naming no provider and no transport. The code is
-// chainlib.NotServedRouterReplyCode's, the reading the gRPC listener's own reply takes too.
+// chainlib.NotServedRouterReplyCode's, the reading the gRPC listener's own reply takes too, except
+// for a router-providers-block that excludes every provider: PROVIDER_UNAVAILABLE here, NO_PROVIDERS
+// on gRPC (routersession.ProvidersBlockedByCallerError).
 func notSentWriteReply(cause error, dispatched int) (chainlib.RouterReplyCode, string) {
+	if errors.Is(cause, routersession.ProvidersBlockedByCallerError) {
+		// The request's own router-providers-block excludes every provider it could be sent to: a
+		// provider that cannot be asked, not_sent (Part I R-C, R-Q). A REST write is refused before
+		// this reply is made (SendParsedRelay), so this is JSON-RPC's and Tendermint RPC's (MAG-5247).
+		return chainlib.RouterReplyProviderUnavailable, providersBlockedNotSentMessage
+	}
 	switch code := chainlib.NotServedRouterReplyCode(cause, dispatched == 0); code {
 	case chainlib.RouterReplyProviderUnavailable:
 		return code, providerUnavailableNotSentMessage
@@ -660,6 +692,7 @@ func notSentWriteReply(cause error, dispatched int) (chainlib.RouterReplyCode, s
 // The not-sent sentences of the router's reply to a write (notSentWriteReply).
 const (
 	providerUnavailableNotSentMessage = "The selected provider cannot be asked - this transaction was not sent."
+	providersBlockedNotSentMessage    = "No provider this request could be sent to can be asked - this transaction was not sent."
 	noProvidersNotSentMessage         = "No provider can serve this request - this transaction was not sent."
 	noProviderAnswerNotSentMessage    = "No provider answered - this transaction was not sent."
 )
@@ -814,6 +847,9 @@ func readInBatchReply(verdict writeVerdict, cause error, dispatched int) (chainl
 func notServedReadReply(cause error, nothingSent bool) (chainlib.RouterReplyCode, string) {
 	switch code := chainlib.NotServedRouterReplyCode(cause, nothingSent); code {
 	case chainlib.RouterReplyProviderUnavailable:
+		if errors.Is(cause, routersession.ProvidersBlockedByCallerError) {
+			return code, chainlib.ProvidersBlockedMessage
+		}
 		return code, "The selected provider cannot be asked."
 	case chainlib.RouterReplyNoProviders:
 		return code, "No provider can serve this request."
@@ -1006,17 +1042,9 @@ func requestGUID(ctx context.Context) string {
 	return ""
 }
 
-// evmRawTxMethods are the EVM submits whose first parameter is the signed transaction itself, so its
-// hash is keccak-256 of those bytes: eth_sendRawTransaction and the variants chains add beside it
-// (a synchronous one, a conditional one, a private one, MegaETH's realtime one, Filecoin's EVM one).
-var evmRawTxMethods = map[string]struct{}{
-	rywWriteMethod:                      {},
-	"eth_sendRawTransactionSync":        {},
-	"eth_sendRawTransactionConditional": {},
-	"eth_sendPrivateRawTransaction":     {},
-	"realtime_sendRawTransaction":       {},
-	"Filecoin.EthSendRawTransaction":    {},
-}
+// evmRawTxMethods are the EVM submits whose first parameter is the signed transaction itself
+// (common.EVMRawTxMethods), so its hash is keccak-256 of those bytes.
+var evmRawTxMethods = common.EVMRawTxMethods
 
 // writeTxHash is the transaction's hash, computed from the request with the chain's formula (Part I
 // R-L, MAG-5232 Expected 7), or "" when the chain has none or the request carries no single
@@ -1185,8 +1213,21 @@ func base58Encode(data []byte) string {
 // errNotBase58 is base58Decode's error for a character outside the alphabet.
 var errNotBase58 = errors.New("not base58")
 
-// base58Decode reads text in base58, Bitcoin's alphabet.
+// base58MaxTextLength is the longest text base58Decode reads. Every text it is given is shorter: the
+// longest is a Solana transaction in base58, at most 1683 characters (1232 bytes), and agave refuses
+// a longer one (rpc/src/rpc.rs, MAX_BASE58_SIZE: base58 is deprecated and not extended to larger
+// transactions).
+const base58MaxTextLength = 2048
+
+// errBase58TooLong is base58Decode's error for a text longer than base58MaxTextLength.
+var errBase58TooLong = errors.New("base58 text too long")
+
+// base58Decode reads text in base58, Bitcoin's alphabet. A text longer than base58MaxTextLength is
+// refused.
 func base58Decode(text string) ([]byte, error) {
+	if len(text) > base58MaxTextLength {
+		return nil, errBase58TooLong
+	}
 	leadingZeros := len(text) - len(strings.TrimLeft(text, base58Alphabet[:1]))
 	value, radix, digit := new(big.Int), big.NewInt(58), new(big.Int)
 	for i := 0; i < len(text); i++ {

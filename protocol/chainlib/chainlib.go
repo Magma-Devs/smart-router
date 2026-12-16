@@ -301,6 +301,15 @@ type RelayRejectionReporter interface {
 	ReportRejectedRelay(ctx context.Context, start time.Time, dappID string, err error)
 }
 
+// ClientRateLimitReporter is implemented by a relay sender that counts each request the router
+// refuses because its client is over the router's own rate limit: a WebSocket frame over its
+// connection's limit (WebSocketRateLimit, or the WebSocketRateLimitHeader the connection opened with),
+// answered with the rate-limit error and never parsed. dappID is the customer id the frame's
+// connection came with.
+type ClientRateLimitReporter interface {
+	ReportClientRateLimited(dappID string)
+}
+
 type ChainListener interface {
 	Serve(ctx context.Context, cmdFlags common.ConsumerCmdFlags)
 	GetListeningAddress() string

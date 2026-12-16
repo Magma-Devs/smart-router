@@ -3,6 +3,7 @@ package relaycore
 import (
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 
@@ -63,6 +64,31 @@ func firstRecord(result common.RelayResult, apiInterface string) common.ErrorRec
 // at once and never again.
 func isWrite(protocolMessage chainlib.ProtocolMessage) bool {
 	return protocolMessage != nil && chainlib.GetStateful(protocolMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS
+}
+
+// slotAlreadyUsed reports whether a write copy's reply, with the code and text the reader found, says
+// the write's slot is used (common.IsSlotAlreadyUsed, PRD §5.2, MAG-5593), read with the request it
+// answers (SlotWriteOf): a blob send's "insufficient funds" is one only the request's type byte tells
+// from a refusal (MAG-5268 decision 3). Both places the flag is set ask here.
+func (rp *ResultsManagerInst) slotAlreadyUsed(protocolMessage chainlib.ProtocolMessage, code int, text string) bool {
+	return common.IsSlotAlreadyUsed(common.GetChainFamilyOrDefault(rp.chainID), apiInterfaceOf(protocolMessage), SlotWriteOf(protocolMessage), code, text)
+}
+
+// SlotWriteOf is the write protocolMessage asks, as the slot reading needs it (common.SlotWrite): one
+// request's method and its first parameter when that is a string. A batch is the zero SlotWrite: its
+// reply answers several requests, so only the signature table reads it. A split batch's write part
+// reads its copies' objects with the same request (MAG-5279), so both readers of a copy agree.
+func SlotWriteOf(protocolMessage chainlib.ProtocolMessage) common.SlotWrite {
+	if protocolMessage == nil || protocolMessage.IsBatch() || protocolMessage.GetApi() == nil {
+		return common.SlotWrite{}
+	}
+	write := common.SlotWrite{Method: protocolMessage.GetApi().Name}
+	if rpcMessage := protocolMessage.GetRPCMessage(); rpcMessage != nil {
+		if params, ok := rpcMessage.GetParams().([]interface{}); ok && len(params) > 0 {
+			write.FirstParam, _ = params[0].(string)
+		}
+	}
+	return write
 }
 
 // upstreamAnswerBody is the body an upstream answered a failed attempt with: the one the attempt's
@@ -199,11 +225,12 @@ func (rp *ResultsManagerInst) setErrorResponse(response *RelayResponse, protocol
 	//
 	// A REST request the node url answered with a redirect the router does not follow is filed by
 	// its sender's verdict too, NODE_URL_REFUSED (routersession.ErrRedirectNotFollowed, MAG-5254):
-	// the request got no answer, and the client's reply is the router's own 502
-	// (clientFacingFromProtocolError).
+	// the request got no answer to serve. A read's client, and a broadcast's that is not a write, gets
+	// the router's own 502 (clientFacingFromProtocolError); a write, whose copy may have run, gets the
+	// unclear-write reply instead (MAG-6236).
 	//
 	// So is a JSON-RPC write's copy whose 2xx reply does not pair with the request ids the router sent,
-	// NODE_SERVER_ERROR (routersession.ErrReplyIDMismatch, MAG-5279), the verdict endpoint health
+	// NODE_MALFORMED_REPLY (routersession.ErrReplyIDMismatch, MAG-5279), the verdict endpoint health
 	// reads: read from its text, it was UNKNOWN_ERROR, a second opinion about the same reply (Part I
 	// R-B).
 	var classified *common.RouterError
@@ -236,7 +263,7 @@ func (rp *ResultsManagerInst) setErrorResponse(response *RelayResponse, protocol
 	}
 	if isWrite(protocolMessage) {
 		if body := upstreamAnswerBody(response); len(body) > 0 {
-			response.RelayResult.IsSlotAlreadyUsed = common.IsSlotAlreadyUsed(common.GetChainFamilyOrDefault(rp.chainID), apiInterfaceOf(protocolMessage), common.ExtractJSONRPCErrorCode(body), string(body))
+			response.RelayResult.IsSlotAlreadyUsed = rp.slotAlreadyUsed(protocolMessage, common.ExtractJSONRPCErrorCode(body), string(body))
 		}
 	}
 	// This is a protocol-layer error (session not found, consumer blocked, etc.),
@@ -287,9 +314,16 @@ func ClassifyAttemptError(err error, chainID string, protocolMessage chainlib.Pr
 	if errors.Is(err, routersession.ErrRedirectNotFollowed) {
 		return common.RouterErrorNodeURLRefused
 	}
+	// A JSON-RPC or Tendermint RPC 2xx that holds no reply to the request, or a batch reply that does
+	// not answer the batch sent, is filed by its sender's verdict, NODE_MALFORMED_REPLY (MAG-5248): its
+	// text names no row, so the rows read it as UNKNOWN_ERROR.
+	if verdict := common.AsRouterError(err); verdict == common.RouterErrorNodeMalformedReply {
+		return verdict
+	}
+	// A write's copy whose 2xx reply does not pair with the request ids the router sent (MAG-5279):
+	// C5 (Part I §1), the same verdict.
 	if errors.Is(err, routersession.ErrReplyIDMismatch) {
-		// C5 (Part I §1); NODE_MALFORMED_REPLY once ticket 5248's code is on main.
-		return common.RouterErrorNodeServerError
+		return common.RouterErrorNodeMalformedReply
 	}
 	classified := common.ClassifyError(common.DetectConnectionError(err), common.ChainFamilyUnknown, common.TransportGRPC, 0, err.Error())
 	if status, ok := restUpstreamStatus(err, protocolMessage); ok && classified == common.RouterErrorUnknown {
@@ -329,6 +363,26 @@ func (rp *ResultsManagerInst) NodeErrors() (ret []common.RelayResult) {
 		ret = append(ret, relayError.Response.RelayResult)
 	}
 	return ret
+}
+
+// classifiedNodeError is the node error setValidResponse returns: the reply's error, with the verdict
+// the results manager filed it under (RelayError.RouterError), so the processor reads the reply's
+// class without a second lookup (verdictOfNodeError).
+type classifiedNodeError struct {
+	error
+	verdict *common.RouterError
+}
+
+func (e *classifiedNodeError) Unwrap() error { return e.error }
+
+// verdictOfNodeError is the verdict a node error setValidResponse returned was filed under; nil for
+// any other error.
+func verdictOfNodeError(err error) *common.RouterError {
+	var classified *classifiedNodeError
+	if errors.As(err, &classified) {
+		return classified.verdict
+	}
+	return nil
 }
 
 // returns an error if and only if it was a parsed node error
@@ -371,6 +425,16 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 	if !response.RelayResult.ReplyCheckedClean() {
 		foundError, errorMessage = protocolMessage.CheckResponseError(response.RelayResult.Reply.Data, response.RelayResult.StatusCode)
 	}
+	// A JSON-RPC or Tendermint RPC reply under 401, 402 or 403 is the provider refusing the router,
+	// whatever its body holds, as its sender read it (MAG-5248 item 1): a body that looks like an
+	// answer is not served.
+	// So is a reply under a 1xx or a 3xx: the node's reply, never an answer (rulebook R-A; MAG-5248
+	// round 2).
+	if apiInterface := apiInterfaceOf(protocolMessage); !foundError &&
+		(common.RESTStatusRefusesRouter(response.RelayResult.StatusCode) || routersession.RedirectOrInformational(response.RelayResult.StatusCode)) &&
+		(apiInterface == spectypes.APIInterfaceJsonRPC || apiInterface == spectypes.APIInterfaceTendermintRPC) {
+		foundError, errorMessage = true, http.StatusText(response.RelayResult.StatusCode)
+	}
 	// A not-found answer (common.RelayResult.IsNotFoundAnswer) is an answer under cross-validation and
 	// a node error otherwise, so that one more provider is asked. A JSON-RPC null for a block named
 	// by its number (MAG-5933) is clean bytes that only its sender knows to be a not-found, so the
@@ -386,9 +450,11 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 			errorMessage = "the provider answered null for a block named by its number"
 		}
 	}
-	// A JSON-RPC reply that does not pair with the request ids the router sent (MAG-5279) is the
-	// provider's fault whatever its elements say (Part I §1, C5), and only its sender holds the ids it
-	// sent: the verdict is the sender's (common.RelayResult.UnpairedReply).
+	// A JSON-RPC reply that does not pair with the request ids the router sent (MAG-5279), or a read
+	// batch's 2xx that is not the batch's shape (its element count or ids are not the batch's;
+	// MAG-5248), is the provider's fault whatever its elements say (Part I §1 and R-O, C5), and only its
+	// sender holds the ids and the batch it sent: the verdict is the sender's
+	// (common.RelayResult.UnpairedReply). A short array of results reads clean here, and it is no answer.
 	unpaired := response.RelayResult.UnpairedReply
 	if unpaired != nil {
 		foundError, errorMessage = true, unpaired.Error()
@@ -487,9 +553,8 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 			nodeClassified = common.RouterErrorNodeDataNotHeld
 		}
 		if unpaired != nil {
-			// C5 (Part I §1), as the sender filed it; NODE_MALFORMED_REPLY once ticket 5248's code
-			// is on main.
-			nodeClassified = common.RouterErrorNodeServerError
+			// C5 (rulebook Part I §1 and R-O), as the sender filed it (markUnpairedReply).
+			nodeClassified = common.RouterErrorNodeMalformedReply
 		}
 		if rowReader, ok := protocolMessage.GetRPCMessage().(chainRowVerdictReader); ok && nodeClassified == nil {
 			nodeClassified = rowReader.ChainRowVerdict(response.RelayResult.Reply.Data)
@@ -514,6 +579,13 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 				} else {
 					nodeClassified = common.ClassifyErrorIn(nil, common.ChainScopeOf(rp.chainID), transport, errorCode, err.Error())
 				}
+				// A JSON-RPC or Tendermint RPC reply is read in the chapter's order on top of the
+				// router's rows, as its sender read it (common.JSONRPCReplyVerdict, MAG-5248): 401, 402
+				// and 403 refuse the router whatever the body, and a reply no row reads is decided by
+				// its status, or under a 2xx is unknown and not counted against the provider.
+				if apiInterface := apiInterfaceOf(protocolMessage); apiInterface == spectypes.APIInterfaceJsonRPC || apiInterface == spectypes.APIInterfaceTendermintRPC {
+					nodeClassified = common.JSONRPCReplyVerdict(nodeClassified, response.RelayResult.StatusCode)
+				}
 				// A REST read's reply is read in the chapter's order on top of the router's rows, as
 				// its sender read it (common.RESTReadVerdict, MAG-5254).
 				if replyContext.RESTRead {
@@ -530,12 +602,20 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 				nodeClassified = verdict
 			}
 		}
+		// A read batch's reply its sender read element by element is filed under its worst element's
+		// verdict, the attempt's kind (common.RelayResult.BatchReading; rulebook Part I R-O, MAG-5248
+		// item 8): the steps above read only the elements' joined text. An unpaired reply keeps the
+		// sender's verdict (MAG-5279): its elements do not answer the batch the router sent.
+		if batch := response.RelayResult.BatchReading; unpaired == nil && batch != nil && batch.Worst != nil {
+			nodeClassified = batch.Worst
+		}
 		// A write's copy whose reply says the slot is already used may be this very transaction landed
 		// (PRD §5.2, MAG-5593). Read beside the row, not from it: whatever the row says, the copy is
 		// never refused and the write is not sent again (relaypolicy.Decide). The client still gets the
-		// node's reply as it came: a match never by itself makes the router speak (PRD §5.2).
+		// node's reply as it came: a match never by itself makes the router speak (PRD §5.2). A blob
+		// send's "insufficient funds" is read the same way, from the request's type byte (MAG-5268).
 		if isWrite(protocolMessage) {
-			response.RelayResult.IsSlotAlreadyUsed = common.IsSlotAlreadyUsed(chainFamily, apiInterfaceOf(protocolMessage), errorCode, err.Error())
+			response.RelayResult.IsSlotAlreadyUsed = rp.slotAlreadyUsed(protocolMessage, errorCode, err.Error())
 		}
 		// A debug line, whoever is to blame: the request's relay_end records the attempt (outcome
 		// node_error, its error_code and node_code), the fleet Loki counts it from there
@@ -566,7 +646,7 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 			utils.LogAttr("requestHeaders", reqHeaders),
 		)
 		rp.nodeResponseErrors.AddError(RelayError{Err: err, ProviderInfo: response.RelayResult.ProviderInfo, Response: response, RouterError: nodeClassified, JSONRPCErrorCode: jsonRPCErrorCode, GRPCStatus: grpcStatus})
-		return err
+		return &classifiedNodeError{error: err, verdict: nodeClassified}
 	}
 	rp.successResults = append(rp.successResults, response.RelayResult)
 	return nil

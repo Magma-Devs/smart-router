@@ -26,8 +26,8 @@ func (m *ingressSubscribeMessage) GetParseDirective() *spectypes.ParseDirective 
 	return &spectypes.ParseDirective{ApiName: m.method, FunctionTag: spectypes.FUNCTION_TAG_SUBSCRIBE}
 }
 
-// parseIngressSubscribe parses every frame a client sends as the subscribe it carries. The tests
-// here send nothing else.
+// parseIngressSubscribe parses every frame a client sends as the subscribe it carries, a write one
+// (stateful) for writeSubscribeMethod. The tests here send nothing else.
 func parseIngressSubscribe(req string) (chainlib.ProtocolMessage, error) {
 	var request struct {
 		Method string        `json:"method"`
@@ -37,7 +37,7 @@ func parseIngressSubscribe(req string) (chainlib.ProtocolMessage, error) {
 		return nil, err
 	}
 	return &ingressSubscribeMessage{mockWSProtocolMessageWithRawData{
-		mockWSProtocolMessage: mockWSProtocolMessage{method: request.Method, params: request.Params},
+		mockWSProtocolMessage: mockWSProtocolMessage{method: request.Method, params: request.Params, stateful: request.Method == writeSubscribeMethod},
 		rawData:               []byte(req),
 	}}, nil
 }

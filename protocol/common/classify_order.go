@@ -177,6 +177,12 @@ func ClassifyPrefix(policy *spectypes.ErrorsSection, family ChainFamily, record 
 	if record.Interface == spectypes.APIInterfaceRest && ctx.RESTRead && RESTStatusRefusesRouter(record.Status) {
 		return Verdict{Stage: StageStatus, RouterError: RouterErrorNodeAccessDenied}, true
 	}
+	// A JSON-RPC or Tendermint RPC reply's 401, 402 or 403 is the provider refusing the router, whatever
+	// the body (rulebook Part IV, 3.1; MAG-5248 item 1), ahead of the chain's spec rows too. A write's
+	// copy refused so is refused by its status in the write's outcome as well.
+	if (record.Interface == spectypes.APIInterfaceJsonRPC || record.Interface == spectypes.APIInterfaceTendermintRPC) && RESTStatusRefusesRouter(record.Status) {
+		return Verdict{Stage: StageStatus, RouterError: JSONRPCRefusalVerdict(record.Status)}, true
+	}
 	return Verdict{}, false
 }
 

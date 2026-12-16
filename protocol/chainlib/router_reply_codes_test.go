@@ -138,8 +138,10 @@ func TestConvertToJsonRpcRouterBatchReply_EachRequestByItsKind(t *testing.T) {
 }
 
 // A body is read the way the parser reads it: a UTF-8 byte order mark in front of a batch or of a
-// single request is dropped, so each request is answered under its own id, and a null member of a
-// batch, which the parser keeps and which has no id, gets no reply.
+// single request is dropped, so each request is answered under its own id. A null member of a batch
+// has no id and gets no reply, nor does an object member with no id: the parser relays such a batch
+// beside a request that names a method (rulebook Part I R-A), and the router's own reply to it
+// answers that request alone.
 func TestConvertToJsonRpcRouterError_ReadsABatchAsTheParserDoes(t *testing.T) {
 	reply := func(body string) []byte {
 		return ConvertToJsonRpcRouterError([]byte(body), RouterReplyNoProviderAnswer, "No provider answered this request.", nil)
@@ -159,8 +161,10 @@ func TestConvertToJsonRpcRouterError_ReadsABatchAsTheParserDoes(t *testing.T) {
 	require.NoError(t, json.Unmarshal(reply(bom+`{"jsonrpc":"2.0","id":9,"method":"eth_blockNumber","params":[]}`), &single))
 	require.JSONEq(t, `9`, string(single.ID))
 
-	replies = nil
-	require.NoError(t, json.Unmarshal(reply(`[{"jsonrpc":"2.0","id":"w1","method":"eth_sendRawTransaction","params":["0x01"]},null]`), &replies))
-	require.Len(t, replies, 1, "the null member has no id")
-	require.JSONEq(t, `"w1"`, string(replies[0].ID))
+	for _, member := range []string{"null", "{}"} {
+		replies = nil
+		require.NoError(t, json.Unmarshal(reply(`[{"jsonrpc":"2.0","id":"w1","method":"eth_sendRawTransaction","params":["0x01"]},`+member+`]`), &replies))
+		require.Len(t, replies, 1, "a %s member has no id", member)
+		require.JSONEq(t, `"w1"`, string(replies[0].ID))
+	}
 }

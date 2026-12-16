@@ -78,7 +78,7 @@ func subscriptionEnds(t *testing.T, read func() []map[string]any, count int) []m
 		}
 		require.Equal(t, "subscription_end", event["message"])
 		require.Equal(t, "info", event["level"])
-		require.Equal(t, float64(1), event["schema"])
+		require.Equal(t, float64(2), event["schema"])
 	}
 	return events
 }

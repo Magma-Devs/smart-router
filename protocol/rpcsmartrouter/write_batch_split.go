@@ -238,7 +238,16 @@ func (rpcss *RPCSmartRouterServer) sendWriteBatchSplit(ctx context.Context, anal
 	go func() { defer wg.Done(); writes = relayPart(split.writes) }()
 	wg.Wait()
 	defer func() {
-		emitRelayEnd(rpcss.splitRelayEnd(ctx, protocolMessage, split, start, reads, writes, relayResult, errRet))
+		end := rpcss.splitRelayEnd(ctx, protocolMessage, split, start, reads, writes, relayResult, errRet)
+		emitRelayEnd(end)
+		// The request is counted once on smartrouter_requests_outcome_total, from its one event, as a
+		// request that is not split is (writeRelayEnd): its parts count nothing (Part I R-O: "one
+		// relay_end, one increment of the per-request counter").
+		in := relayEndInput{protocolMessage: protocolMessage, result: relayResult, err: errRet, cause: errRet, start: start}
+		if in.result == nil {
+			in.result = &common.RelayResult{}
+		}
+		customerOutcomeOf(in, end, nil).ofRequest(ctx, in, end).stamp(analytics)
 	}()
 
 	// A pin on a name the router does not have is the listener's refusal of the whole request (MAG-3800):
@@ -382,7 +391,7 @@ func (rpcss *RPCSmartRouterServer) fillPartObjects(ctx context.Context, objects 
 	var copies []writeCopy
 	copiesOf := func() []writeCopy {
 		if copies == nil {
-			copies = rpcss.writePartCopies(outcome, elements, others)
+			copies = rpcss.writePartCopies(outcome, elements, others, relaycore.SlotWriteOf(part.message))
 		}
 		return copies
 	}
@@ -605,6 +614,10 @@ type writeCopy struct {
 	// nullIDRefusal: the copy answered a part of one write with Part I §1's null-id -32600 / -32700
 	// in a one-element array (oneElementWriteAnswer), its element for the write.
 	nullIDRefusal bool
+	// slot is the request the copy's reply answers, as the slot reading needs it: the part's own
+	// message read as the results manager reads that copy's reply (relaycore.SlotWriteOf), one write's
+	// method and first parameter for a part of one write, none for a part of several (MAG-5268).
+	slot common.SlotWrite
 	// wholeRefusal is the copy's one error element when its 2xx array refuses a part of two writes or
 	// more whole (wholePartRefusal), read as one object answering the part: it gives every write that
 	// copy's verdict, as R-O has a copy's non-array reply do. R-O itself reads such an array per
@@ -638,14 +651,14 @@ func wholePartRefusal(status int, trimmed []byte, elements []chainlib.BatchEleme
 // verdict reads them (writeVerdictFor), and one unknown copy for every copy dispatched that never came
 // back, which may hold the transaction. With no processor (a reply no attempt returned as it is), the
 // one reply the part forwarded is its only copy.
-func (rpcss *RPCSmartRouterServer) writePartCopies(outcome partOutcome, elements, others []chainlib.BatchElement) []writeCopy {
+func (rpcss *RPCSmartRouterServer) writePartCopies(outcome partOutcome, elements, others []chainlib.BatchElement, slot common.SlotWrite) []writeCopy {
 	read := func(status int, body []byte) writeCopy {
 		answers := outcome.hold.answersFor(body)
 		objects, unnamed := partReplyObjects(body, status, elements, others, answers)
 		trimmed, _ := trimmedJSON(body)
 		copied := writeCopy{
 			status: status, objects: objects, unnamed: unnamed, inArray: len(trimmed) > 0 && trimmed[0] == '[',
-			nullIDRefusal: len(answers) == 1 && answers[0] == answeredByNullIDRefusal,
+			nullIDRefusal: len(answers) == 1 && answers[0] == answeredByNullIDRefusal, slot: slot,
 		}
 		copied.wholeRefusal, _ = wholePartRefusal(status, trimmed, elements, answers)
 		if statusEvidence(status) == copyRefused {
@@ -735,13 +748,13 @@ func (rpcss *RPCSmartRouterServer) copyWriteVerdict(copied writeCopy, write int)
 	case copied.status < http.StatusOK || copied.status >= http.StatusMultipleChoices:
 		return writeOutcomeUnknown
 	case copied.wholeRefusal != nil:
-		return rpcss.oneObjectWriteVerdict(copied.status, copied.wholeRefusal)
+		return rpcss.oneObjectWriteVerdict(copied.status, copied.wholeRefusal, copied.slot)
 	case write < len(copied.objects) && copied.objects[write] != nil:
-		return rpcss.oneObjectWriteVerdict(copied.status, copied.objects[write])
+		return rpcss.oneObjectWriteVerdict(copied.status, copied.objects[write], copied.slot)
 	case copied.inArray:
 		return writeOutcomeUnknown
 	default:
-		return rpcss.oneObjectWriteVerdict(copied.status, copied.unnamed)
+		return rpcss.oneObjectWriteVerdict(copied.status, copied.unnamed, copied.slot)
 	}
 }
 
@@ -757,12 +770,12 @@ func (rpcss *RPCSmartRouterServer) copyWriteVerdict(copied writeCopy, write int)
 // router cannot place may have run (Part I R-L): a gateway's internal error, a timeout, a throttle, an
 // upstream's connect error, a transaction already known, what the registry cannot read, a result, and
 // no object at all.
-func (rpcss *RPCSmartRouterServer) oneObjectWriteVerdict(status int, object []byte) string {
+func (rpcss *RPCSmartRouterServer) oneObjectWriteVerdict(status int, object []byte, slot common.SlotWrite) string {
 	if object == nil || !gjson.GetBytes(object, "error").IsObject() || !rpcInterfaceMessages.IsJsonrpcReply(object) {
 		return writeOutcomeUnknown
 	}
 	scope := rpcss.directRelayChainScope()
-	slotUsed := slotUsedAnswer(rpcss.listenEndpoint.ChainID, rpcss.listenEndpoint.ApiInterface, object)
+	slotUsed := slotUsedAnswer(rpcss.listenEndpoint.ChainID, rpcss.listenEndpoint.ApiInterface, slot, object)
 	if !slotUsed && flaggedWriteAnswer(status, object, scope) {
 		return writeOutcomeRejected
 	}

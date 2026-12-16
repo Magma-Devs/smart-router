@@ -8,6 +8,7 @@
       "latency_ms": "<ms>",
       "message": "",
       "outcome": "ok",
+      "response_hash": "f1cb61eb1f74e73f3e854b8e9108377f1b2ee13c2ee2fcf59e1562f252c2b9ad",
       "returned_to_client": true,
       "sent_ms": "<ms>",
       "upstream": "node-a"
@@ -18,6 +19,7 @@
       "latency_ms": "<ms>",
       "message": "",
       "outcome": "ok",
+      "response_hash": "f1cb61eb1f74e73f3e854b8e9108377f1b2ee13c2ee2fcf59e1562f252c2b9ad",
       "returned_to_client": false,
       "sent_ms": "<ms>",
       "upstream": "node-b"
