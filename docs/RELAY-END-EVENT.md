@@ -204,9 +204,11 @@ An attempt with no result when the relay ends is `timeout` if the budget ran out
 whole window inside the budget, and `cancelled` otherwise. Its window runs from when the router asked
 for the attempt, and the first attempt's from the start of the budget, so an attempt the budget cut
 before its window ran out is `cancelled`, and a first attempt silent through the whole budget is
-`timeout` even when its window is the whole budget. An attempt that came back cancelled by the
-budget's end is read the same way, and endpoint health and the per-endpoint metric read a budget cut
-as relay_end does (MAG-6428). Its upstream may still act on the request: a stateful write keeps
+`timeout` even when its window is the whole budget. A read's attempt that goes out only once the
+budget has ended is `cancelled`, however early the router asked for it: it was never out within the
+budget. An attempt that came back cancelled by the budget's end is read the same way, and endpoint
+health and the per-endpoint metric read a budget cut as relay_end does (MAG-6428). Its upstream may
+still act on the request: a stateful write keeps
 delivering for up to 5 s after the relay ends, so a transaction reported this way may still land.
 The budget's end cuts such a delivery only those 5 s later, so its window is read against the budget
 and the 5 s. A cross-validation straggler and a read's deciding attempt run on to their own deadline,
