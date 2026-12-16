@@ -72,7 +72,8 @@ func TestJSONRPCRead_AByteOrderMarkNeverReachesTheNode_MAG5248(t *testing.T) {
 			require.JSONEq(t, tc.answer, string(result.Reply.Data), "the first node's answer is served")
 			require.Equal(t, [2]int64{1, 0}, loadRefusalHits(hits), "one node is asked")
 			sent, _ := sentFirst.Load().([]byte)
-			require.Equal(t, tc.request, string(sent), "the node gets the bytes the router read, without the mark")
+			// The router sends the request under its own ids (MAG-5279): compare under the caller's.
+			require.Equal(t, tc.request, string(echoRequestIDs([]byte(tc.request), sent)), "the node gets the bytes the router read, without the mark")
 			require.Zero(t, endpoints[0].ConnectionRefusals, "no provider is blamed")
 			require.Zero(t, endpoints[1].ConnectionRefusals)
 		})
@@ -122,7 +123,8 @@ func TestJSONRPCReadBatch_ANullMembersReplyUnderIDNullIsNoMismatch_MAG5248(t *te
 // reply whose count is right.
 func TestJSONRPCReadBatch_GethsBatchTooLargeIsAShortBatchReplyC5_MAG5248(t *testing.T) {
 	for _, id := range []string{"1", "null"} {
-		requireMismatchedReadBatchReply(t, "under id "+id, `[{"jsonrpc":"2.0","id":`+id+`,"error":{"code":-32600,"message":"batch too large"}}]`, true)
+		// Under the first id the node was sent, or under null as written.
+		requireMismatchedReadBatchReply(t, "under id "+id, `[{"jsonrpc":"2.0","id":`+id+`,"error":{"code":-32600,"message":"batch too large"}}]`, true, id == "null")
 	}
 }
 
@@ -132,8 +134,8 @@ func TestJSONRPCReadBatch_GethsBatchTooLargeIsAShortBatchReplyC5_MAG5248(t *test
 // error document, so the provider takes a strike at once, as #914 counts any fault outside one.
 func TestJSONRPCReadBatch_AReplyNotOfTheBatchsShapeIsHeldOnlyWithAnErrorObject_MAG5248(t *testing.T) {
 	requireMismatchedReadBatchReply(t, "an error element under an id the batch did not send",
-		`[{"jsonrpc":"2.0","id":1,"result":"0x10"},{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"internal error"}}]`, true)
-	requireMismatchedReadBatchReply(t, "a short array of results only", `[{"jsonrpc":"2.0","id":1,"result":"0x10"}]`, false)
+		`[{"jsonrpc":"2.0","id":1,"result":"0x10"},{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"internal error"}}]`, true, true)
+	requireMismatchedReadBatchReply(t, "a short array of results only", `[{"jsonrpc":"2.0","id":1,"result":"0x10"}]`, false, false)
 }
 
 // requireMismatchedReadBatchReply sends a read batch of two calls to a router whose first provider,
@@ -143,8 +145,9 @@ func TestJSONRPCReadBatch_AReplyNotOfTheBatchsShapeIsHeldOnlyWithAnErrorObject_M
 // router answers in a node's place only where R-C's closed list says, R-A; R-K; Avi 2026-12-15,
 // 956-8). heldFault is whether reply carries the node's own JSON-RPC error object: then the fault is
 // held as any read's error document is (holdReadFault), and counts only once another provider answers
-// the same batch. Otherwise it counts at once.
-func requireMismatchedReadBatchReply(t *testing.T, name, reply string, heldFault bool) {
+// the same batch. Otherwise it counts at once. underItsIDs is whether the node answers under the ids
+// reply names (null, or an id the batch did not send) rather than under the ids it was sent.
+func requireMismatchedReadBatchReply(t *testing.T, name, reply string, heldFault, underItsIDs bool) {
 	t.Helper()
 	rand.InitRandomSeed()
 	ctx := context.Background()
@@ -157,7 +160,7 @@ func requireMismatchedReadBatchReply(t *testing.T, name, reply string, heldFault
 	t.Run(name+", by default: asked of one provider, the node's reply served as a node error", func(t *testing.T) {
 		require.True(t, relaycore.DisableBatchRequestRetry, "setup: batch retries are off by default")
 		read := captureRelayEnds(t)
-		hits, server, endpoints := newRefusalTestServerForChain(t, "ETH1", chainParser, logs, refusalReply{http.StatusOK, reply}, refusalReply{http.StatusOK, answer})
+		hits, server, endpoints := newHandlerTestServer(t, chainParser, logs, nodeAnswering(reply, underItsIDs), nodeAnswering(answer, false))
 		result, _ := sendRefusalTestRequestBody(t, ctx, chainParser, server, request)
 		require.NotNil(t, result)
 		require.NotNil(t, result.Reply)
@@ -179,17 +182,11 @@ func requireMismatchedReadBatchReply(t *testing.T, name, reply string, heldFault
 		// One strike takes the refuser out of rotation, so the peer, when it is asked, sees whether the
 		// refuser's fault has been counted yet.
 		benchAfter(t, 1)
-		serve := func(body string) http.HandlerFunc {
-			return func(w http.ResponseWriter, _ *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(body))
-			}
-		}
 		var refuser atomic.Pointer[routersession.Endpoint]
 		var countedBeforeThePeerAnswered atomic.Bool
-		hits, server, endpoints := newHandlerTestServer(t, chainParser, logs, serve(reply), func(w http.ResponseWriter, r *http.Request) {
+		hits, server, endpoints := newHandlerTestServer(t, chainParser, logs, nodeAnswering(reply, underItsIDs), func(w http.ResponseWriter, r *http.Request) {
 			countedBeforeThePeerAnswered.Store(!refuser.Load().IsEnabled())
-			serve(answer)(w, r)
+			nodeAnswering(answer, false)(w, r)
 		})
 		refuser.Store(endpoints[0])
 		result, sendErr := sendRefusalTestRequestBody(t, ctx, chainParser, server, request)
@@ -227,14 +224,16 @@ func TestRelayInnerDirect_AReadBatchReplyNotOfTheBatchsShapeIsHeldPerRequest_MAG
 		name, body string
 		// writeStrike is whether a write batch's such reply counts against the endpoint at once.
 		writeStrike bool
+		// underItsIDs is whether the node answers under the ids body names: one the batch did not send.
+		underItsIDs bool
 	}{
-		{"geth's batch too large", `[{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"batch too large"}}]`, false},
-		{"an error element under an id the batch did not send", `[{"jsonrpc":"2.0","id":1,"result":"0x10"},{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"internal error"}}]`, true},
+		{"geth's batch too large", `[{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"batch too large"}}]`, false, false},
+		{"an error element under an id the batch did not send", `[{"jsonrpc":"2.0","id":1,"result":"0x10"},{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"internal error"}}]`, true, true},
 	} {
 		t.Run(reply.name+": a read's waits for the request's answer", func(t *testing.T) {
 			benchAfter(t, 1)
 			ctx := withReadFaultHolder(context.Background())
-			faulty := newDirectRelayHarness(t, http.StatusOK, reply.body)
+			faulty := newDirectRelayHarnessServing(t, nodeAnswering(reply.body, reply.underItsIDs))
 			require.True(t, relay(ctx, faulty, read), "the attempt is held")
 			require.True(t, faulty.endpoint.IsEnabled(), "held: no answer yet")
 			require.Zero(t, faulty.endpoint.ConnectionRefusals)
@@ -248,7 +247,7 @@ func TestRelayInnerDirect_AReadBatchReplyNotOfTheBatchsShapeIsHeldPerRequest_MAG
 		if reply.writeStrike {
 			t.Run(reply.name+": a write's counts at once", func(t *testing.T) {
 				benchAfter(t, 1)
-				faulty := newDirectRelayHarness(t, http.StatusOK, reply.body)
+				faulty := newDirectRelayHarnessServing(t, nodeAnswering(reply.body, reply.underItsIDs))
 				require.False(t, relay(withReadFaultHolder(context.Background()), faulty, write))
 				require.False(t, faulty.endpoint.IsEnabled())
 			})
@@ -256,7 +255,7 @@ func TestRelayInnerDirect_AReadBatchReplyNotOfTheBatchsShapeIsHeldPerRequest_MAG
 		}
 		t.Run(reply.name+": a write's is the node's error reply, counted against no one", func(t *testing.T) {
 			benchAfter(t, 1)
-			faulty := newDirectRelayHarness(t, http.StatusOK, reply.body)
+			faulty := newDirectRelayHarnessServing(t, nodeAnswering(reply.body, reply.underItsIDs))
 			require.False(t, relay(withReadFaultHolder(context.Background()), faulty, write), "nothing is held")
 			require.True(t, faulty.endpoint.IsEnabled(), "no strike")
 			require.Zero(t, faulty.endpoint.ConnectionRefusals)

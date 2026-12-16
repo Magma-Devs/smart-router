@@ -178,16 +178,20 @@ func TestJSONRPCReadBatch_AReplyForAnotherBatchIsAProviderFault_MAG5248(t *testi
 
 	request := []byte(`[{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]},{"jsonrpc":"2.0","id":2,"method":"eth_chainId","params":[]}]`)
 	peerAnswer := `[{"jsonrpc":"2.0","id":1,"result":"0x10"},{"jsonrpc":"2.0","id":2,"result":"0x1"}]`
-	for _, mismatched := range []string{
-		`[{"jsonrpc":"2.0","id":1,"result":"0x10"},{"jsonrpc":"2.0","id":3,"result":"0x1"}]`,
-		`[{"jsonrpc":"2.0","id":1,"result":"0x10"}]`,
+	for _, mismatched := range []struct {
+		reply string
+		// underItsIDs is whether the node answers under the ids reply names: one the batch did not send.
+		underItsIDs bool
+	}{
+		{`[{"jsonrpc":"2.0","id":1,"result":"0x10"},{"jsonrpc":"2.0","id":3,"result":"0x1"}]`, true},
+		{`[{"jsonrpc":"2.0","id":1,"result":"0x10"}]`, false},
 	} {
-		t.Run(mismatched, func(t *testing.T) {
-			_, server, endpoints := newRefusalTestServerForChain(t, "ETH1", chainParser, logs, refusalReply{http.StatusOK, mismatched}, refusalReply{http.StatusOK, peerAnswer})
+		t.Run(mismatched.reply, func(t *testing.T) {
+			_, server, endpoints := newHandlerTestServer(t, chainParser, logs, nodeAnswering(mismatched.reply, mismatched.underItsIDs), nodeAnswering(peerAnswer, false))
 			result, _ := sendRefusalTestRequestBody(t, ctx, chainParser, server, request)
 			require.NotNil(t, result)
 			require.NotNil(t, result.Reply)
-			require.JSONEq(t, mismatched, string(result.Reply.Data), "no provider answered: the client gets the node's reply")
+			require.JSONEq(t, mismatched.reply, string(result.Reply.Data), "no provider answered: the client gets the node's reply")
 			require.True(t, result.IsNodeError, "as a node error, never as an answer")
 			require.Equal(t, uint64(1), endpoints[0].ConnectionRefusals, "the provider takes a strike")
 		})
@@ -232,13 +236,15 @@ func TestABCIQueryFailureIsAnAnswer_MAG5248(t *testing.T) {
 	}
 }
 
-// newHandlerTestServer is newRefusalTestServerForChain on ETH1 with each upstream's own handler.
+// newHandlerTestServer is newRefusalTestServerForChain on ETH1 with each upstream's own handler. As
+// there, each upstream answers under the ids the request carried, unless its handler sets
+// keepIDsHeader (newIDEchoingServer).
 func newHandlerTestServer(t *testing.T, chainParser chainlib.ChainParser, logs *metrics.RPCConsumerLogs, refuser, peer http.HandlerFunc) (*[2]int64, *RPCSmartRouterServer, [2]*routersession.Endpoint) {
 	t.Helper()
 	hits, server, endpoints := newRefusalTestServerForChain(t, "ETH1", chainParser, logs, refusalReply{http.StatusOK, ""}, refusalReply{http.StatusOK, ""})
 	for i, handler := range []http.HandlerFunc{refuser, peer} {
 		counter, serve := &hits[i], handler
-		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstream := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			atomic.AddInt64(counter, 1)
 			serve(w, r)
 		}))

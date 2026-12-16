@@ -3,7 +3,6 @@ package rpcsmartrouter
 import (
 	"context"
 	"net/http"
-	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -159,7 +158,7 @@ func newFirstThenReplyTestServer(t *testing.T, chainID, apiInterface string, cha
 	tiers := []map[uint64]*routersession.ConsumerSessionsWithProvider{{}, {}}
 	var providers [2]*routersession.ConsumerSessionsWithProvider
 	for i, name := range []string{"refuser", "peer"} {
-		upstream := httptest.NewServer(handlers[i])
+		upstream := newIDEchoingServer(handlers[i])
 		t.Cleanup(upstream.Close)
 		if i == 0 {
 			refuserURL = upstream.URL

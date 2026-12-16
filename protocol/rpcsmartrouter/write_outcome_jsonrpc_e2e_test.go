@@ -732,8 +732,8 @@ func TestJSONRPCWrite_AStatusThatMayHaveReachedTheNodeIsUnknown(t *testing.T) {
 // -32600 for it is the caller's error. Here every node answers 503, so the client gets the router's
 // own batch reply: the write's OUTCOME_UNKNOWN under its id, since a copy went out, and nothing for the
 // member, which has no id (the router answers each request of a batch that has one, jsonRPCReplyTo).
-// Router-Write-Outcome is the one value a relayed batch carries
-// (TestWriteBatchReply_EveryWriteGetsItsFullReplyAndEveryReadACompactOne).
+// Router-Write-Outcome carries one value per member in the batch's order, "-" for the member that is
+// no write (MAG-5279; TestWriteBatchReply_EveryWriteGetsItsFullReplyAndEveryReadACompactOne).
 func TestJSONRPCWrite_ABatchWithAMemberThatNamesNoMethodIsRelayed(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
@@ -758,14 +758,15 @@ func TestJSONRPCWrite_ABatchWithAMemberThatNamesNoMethodIsRelayed(t *testing.T) 
 			}
 			read := startFailedReplyRouter(t, batch, recordingUpstream(), recordingUpstream())()
 			sent, _ := received.Load().(string)
-			require.Equal(t, body, sent, "the node gets the batch as the caller wrote it, the member included")
+			// The write goes under an id the router assigns (MAG-5279): compare under the caller's.
+			require.Equal(t, body, string(echoRequestIDs([]byte(body), []byte(sent))), "the node gets the batch as the caller wrote it, the member included")
 			require.Equal(t, http.StatusOK, read.status, read.body)
 			var replies []routerWriteReply
 			require.NoError(t, json.Unmarshal([]byte(read.body), &replies), "a batch reply is an array: %s", read.body)
 			require.Len(t, replies, 1, "the member has no id, so no reply of its own: %s", read.body)
 			require.JSONEq(t, `"w1"`, string(replies[0].ID))
 			require.Equal(t, chainlib.RouterReplyOutcomeUnknown.Code, replies[0].Error.Code, read.body)
-			require.Equal(t, writeOutcomeUnknown, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+			require.Equal(t, writeOutcomeUnknown+", -", read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
 		})
 	}
 }

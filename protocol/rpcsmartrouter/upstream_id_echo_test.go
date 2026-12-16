@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"testing"
 
 	"github.com/tidwall/gjson"
 )
@@ -127,4 +128,25 @@ func echoingRequestIDs(handler http.Handler) http.Handler {
 // (echoingRequestIDs).
 func newIDEchoingServer(handler http.Handler) *httptest.Server {
 	return httptest.NewServer(echoingRequestIDs(handler))
+}
+
+// nodeAnswering answers every request with a 200 and a JSON body. Served through newIDEchoingServer,
+// the body goes under the ids the request carried; with underItsIDs it goes under the ids it names
+// (keepIDsHeader): a node that answers under null, or under an id it was not sent.
+func nodeAnswering(body string, underItsIDs bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		if underItsIDs {
+			w.Header().Set(keepIDsHeader, "true")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	}
+}
+
+// upstreamAnswering is the address of a fake upstream that answers as nodeAnswering does.
+func upstreamAnswering(t *testing.T, body string, underItsIDs bool) string {
+	t.Helper()
+	upstream := newIDEchoingServer(nodeAnswering(body, underItsIDs))
+	t.Cleanup(upstream.Close)
+	return upstream.URL
 }
