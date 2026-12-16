@@ -8,6 +8,52 @@ Versions follow [Semantic Versioning](https://semver.org/). Commit hashes
 in `### Changes` link to the canonical commit on GitHub via reference-style
 links collected at the bottom of each section.
 
+## v1.7.7 — 2026-12-16
+
+### Highlights
+
+Smart Router v1.7.7 is v1.7.6 with three changes from main. Every HTTP listener now decodes a request body sent in a `Content-Encoding` once, within its body limit, before any route reads it. The text `base58Decode` reads is bounded. The release builds with Go 1.26.12. Nothing else changes.
+
+### What changes for clients
+
+Only a client that sends a request body in a `Content-Encoding` sees a difference:
+
+| The request body | v1.7.6 | v1.7.7 |
+| --- | --- | --- |
+| In one coding, `gzip`, `deflate` or `br`, decoding to 4 MiB or less | relayed, decoded | the same |
+| In one such coding, decoding to more than 4 MiB | relayed, decoded | 413, as a body over 4 MiB without a coding gets |
+| In two or more codings, or in another coding | relayed | 415, with `Accept-Encoding: gzip, deflate, br` |
+| Not decodable as its coding says | the decoder's error text relayed as the body | 400 |
+
+Each refusal is the framework's plain-text reply in this release.
+
+### Changes
+
+#### Bug fixes
+- fix(chainlib): decode a request body once, within the body limit: the same change as [#1018] on main.
+- fix(rpcsmartrouter): bound the text `base58Decode` reads, at 2048 characters: the bound [#1011] added on main. A Solana `sendTransaction` whose base58 text is longer, which no node takes, now names no signature.
+
+#### Dependencies
+- Go 1.26.12 and `golang.org/x/net` v0.64.0, as [#981] on main.
+
+[#1018]: https://github.com/magma-Devs/smart-router/pull/1018
+[#1011]: https://github.com/magma-Devs/smart-router/pull/1011
+[#981]: https://github.com/magma-Devs/smart-router/pull/981
+
+## v1.7.6 — 2026-12-01
+
+### Highlights
+
+Version 1.7.6 addresses connection lifecycle management within the RPC client and endpoint state tracker to prevent resource leaks during upstream instability. The router now actively preserves established JSON-RPC subscriptions when an upstream provider experiences temporary state changes or network interruptions. Alongside this subscription fix, the release corrects a bug that previously allowed interrupted requests to hang indefinitely. The gateway now explicitly finishes dropped calls, returning appropriate terminal states to the caller and freeing internal memory. For integrators, these fixes ensure more predictable client behavior and cleaner connection teardowns when upstream nodes fail.
+
+### Changes
+
+#### Bug fixes
+- fix(endpointstate,rpcclient): preserve subscriptions and finish dropped calls (MAG-5934) ([#867]) [`17c04841`]
+
+[#867]: https://github.com/magma-Devs/smart-router/pull/867
+[`17c04841`]: https://github.com/magma-Devs/smart-router/commit/17c04841e77ebd603a47281ab6a247a68317b404
+
 ## v1.7.5 — 2026-12-01
 
 ### Highlights
