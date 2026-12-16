@@ -167,6 +167,12 @@ func customerOutcomeOf(in relayEndInput, end *relayEnd, returned *relayEndAttemp
 		if end.outcome == relayOutcomeOK {
 			return outcomeAnswer
 		}
+		// A batch whose worst element is a not-found (common.BatchRankNotFoundRow: a not-found row, or
+		// bitcoind's -5 read with its code, common.IsNotFoundAnswer) is counted as an answer, as that
+		// element is when forwarded alone (R-D). The batch's verdict alone carries no code.
+		if in.result.BatchReading != nil && in.result.BatchReading.Rank == common.BatchRankNotFoundRow {
+			return outcomeNotFound
+		}
 		status, verdict := in.result.StatusCode, (*common.RouterError)(nil)
 		if returned != nil {
 			verdict = returned.routerError
