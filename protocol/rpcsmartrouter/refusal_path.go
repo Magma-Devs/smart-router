@@ -399,10 +399,19 @@ func (rp *refusalPath) expire() {
 	defer rp.mu.Unlock()
 	for provider, episode := range rp.episodes {
 		for url, held := range episode.urls {
-			// A url a check held out for its refusal is back once a pass admitted it and the
-			// pairing has it: it is held by its endpoint from then on.
-			if endpoint := paired[providerURL{provider, url}]; held.byCheck && endpoint != nil {
+			endpoint := paired[providerURL{provider, url}]
+			switch {
+			case endpoint == nil:
+			case held.byCheck:
+				// A url a check held out for its refusal is back once a pass admitted it and the
+				// pairing has it: it is held by its endpoint from then on.
 				held.endpoint, held.byCheck = endpoint, false
+			case held.endpoint != nil && !inPairingHas(inPairing, held.endpoint):
+				// The pairing has the url under another endpoint: a re-verification rebuilt the
+				// provider in place (its admitted services changed), which gives each of its urls
+				// a new one. The url is still in the pairing, so it is not gone from it: it is
+				// held by its new endpoint.
+				held.endpoint = endpoint
 			}
 		}
 		var reason string
@@ -437,6 +446,16 @@ func everyRefusedURL(episode *refusalEpisode, holds func(*refusedURL) bool) bool
 	return true
 }
 
+// inPairingHas says endpoint is one of the listener's endpoints in the pairing; every endpoint is
+// when the listener's urls cannot be read (inPairing is nil).
+func inPairingHas(inPairing map[*routersession.Endpoint]struct{}, endpoint *routersession.Endpoint) bool {
+	if inPairing == nil {
+		return true
+	}
+	_, ok := inPairing[endpoint]
+	return ok
+}
+
 // refusedURLGone says one refused url left the episode's reach another way: it is out of rotation
 // for faults (an event-slot reason other than the refusal), held out by a check
 // (verification-inconclusive), or gone from the pairing (removed from the configuration, or its
@@ -451,10 +470,8 @@ func refusedURLGone(held *refusedURL, inPairing map[*routersession.Endpoint]stru
 	case held.removedByCheck, held.endpoint == nil:
 		return true
 	}
-	if inPairing != nil {
-		if _, ok := inPairing[held.endpoint]; !ok {
-			return true
-		}
+	if !inPairingHas(inPairing, held.endpoint) {
+		return true
 	}
 	snapshot := held.endpoint.HealthSnapshot()
 	for _, state := range snapshot.StateReasons {

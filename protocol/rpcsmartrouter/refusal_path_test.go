@@ -366,6 +366,45 @@ func TestRefusalPath_EpisodeEnds_MAG6269(t *testing.T) {
 	})
 }
 
+// A re-verification that rebuilds a provider (its admitted services changed) gives every url of it a
+// new Endpoint. A url the provider refused is still in the pairing then, under its new endpoint: it
+// is not gone from the pairing, so the episode stays open and follows the new endpoint.
+func TestRefusalPath_APairingRebuildKeepsTheEpisodeOpen_MAG6269(t *testing.T) {
+	const url = "https://node-a.example"
+	m := newFakeRefusalMetrics()
+	before, beforeConn := refusalTestEndpoint(t, url)
+	var mu sync.Mutex
+	listed := []*routersession.EndpointWithDirectConnection{{Endpoint: before, DirectConnection: beforeConn, ProviderAddress: "A", KeyOwner: routersession.KeyOwnerMagma}}
+	endpoints := func() []*routersession.EndpointWithDirectConnection {
+		mu.Lock()
+		defer mu.Unlock()
+		return listed
+	}
+	p := &fakeProber{answer: refused403}
+	rp, clock := newTestRefusalPath(m, p, endpoints)
+	rp.observe(clientRefusal("A", before, beforeConn, http.StatusForbidden))
+	rp.probes.Wait()
+	require.False(t, before.IsEnabled(), "the refused probe ejects the url")
+	require.Equal(t, []string{"A/magma/escalated", "A/magma/open"}, m.series())
+
+	// The rebuild: the same provider and url, a new Endpoint, in rotation again.
+	after, afterConn := refusalTestEndpoint(t, url)
+	mu.Lock()
+	listed = []*routersession.EndpointWithDirectConnection{{Endpoint: after, DirectConnection: afterConn, ProviderAddress: "A", KeyOwner: routersession.KeyOwnerMagma}}
+	mu.Unlock()
+	rp.expire()
+	require.Equal(t, []string{"A/magma/escalated", "A/magma/open"}, m.series(), "the url is still in the pairing, and still refusing: the episode stays open")
+	rp.mu.Lock()
+	require.Same(t, after, rp.episodes["A"].urls[url].endpoint, "the episode holds the url by its endpoint in the pairing")
+	rp.mu.Unlock()
+
+	// It ends as any episode does: the url answers, and no refusal arrives for the window.
+	rp.observePoll(url, nil)
+	clock.Advance(common.DefaultRefusalEpisodeQuietWindow)
+	rp.expire()
+	require.Empty(t, m.series())
+}
+
 // The quiet window is --refusal-episode-quiet-window: a set window is honoured, 0 or less is the 10m
 // default.
 func TestRefusalPath_QuietWindowSetting_MAG6269(t *testing.T) {
