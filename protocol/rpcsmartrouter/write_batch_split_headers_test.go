@@ -2,7 +2,9 @@ package rpcsmartrouter
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -171,6 +173,63 @@ func TestWriteBatchSplit_TheRequestIsCountedOnceOnTheOutcomeCounter(t *testing.T
 					"answer only when both parts answered: %d %s", read.status, read.body)
 			})
 		}
+	}
+}
+
+// A split batch whose event is a node error is counted as the part that decided it counts alone
+// (splitCustomerOutcome): read with the attempt whose reply the client got. Before, the request was
+// read with no attempt, so the node error had no verdict and counted unknown, whatever the node said.
+func TestWriteBatchSplit_ANodeErrorIsCountedAsThePartThatDecidedItCountsAlone(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	result := func(value string) string { return `"result":"` + value + `"` }
+	nodeError := func(code, message string) string {
+		return `"error":{"code":` + code + `,"message":"` + message + `"}`
+	}
+	// node answers each request of the batch it gets, under the id it was sent: read for a read and
+	// write for a write.
+	node := func(read, write string) string {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			var requests []struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+			}
+			_ = json.Unmarshal(body, &requests)
+			answers := make([]string, 0, len(requests))
+			for _, request := range requests {
+				answer := read
+				if request.Method == "eth_sendRawTransaction" {
+					answer = write
+				}
+				answers = append(answers, `{"jsonrpc":"2.0","id":`+string(request.ID)+`,`+answer+`}`)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte("[" + strings.Join(answers, ",") + "]"))
+		}))
+		t.Cleanup(server.Close)
+		return server.URL
+	}
+	batch := "[" + chainIDRequest + "," + sendRawTransactionRequest(`"w"`, evmRawTx) + "]"
+	for _, tc := range []struct {
+		name, read, write string
+		outcome           metrics.RequestOutcome
+	}{
+		{"every copy refuses the write for its funds", result("0x1"), nodeError("-32000", "insufficient funds for gas * price + value"), metrics.RequestOutcomeCallerError},
+		{"the node refuses the read's params", nodeError("-32602", "invalid argument 0: too many arguments"), result(evmRawTxHash0), metrics.RequestOutcomeCallerError},
+		{"every copy already knows the write", result("0x1"), nodeError("-32000", "already known"), metrics.RequestOutcomeAnswer},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			counters := newOutcomeCounters(t)
+			read := countedListenerRouter(t, counters, writeIface("jsonrpc batch", "ETH1", "jsonrpc", http.MethodPost, "/", batch),
+				node(tc.read, tc.write), node(tc.read, tc.write))()
+			require.Eventually(t, func() bool { return counters.sum(t, "smartrouter_requests_outcome_total", nil) >= 1 }, 5*time.Second, 10*time.Millisecond,
+				"counted: %d %s", read.status, read.body)
+			require.Equal(t, 1.0, counters.sum(t, "smartrouter_requests_outcome_total", map[string]string{"outcome": string(tc.outcome)}),
+				"counted as %s: %d %s", tc.outcome, read.status, read.body)
+		})
 	}
 }
 

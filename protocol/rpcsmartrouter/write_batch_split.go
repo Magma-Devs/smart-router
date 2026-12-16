@@ -247,7 +247,7 @@ func (rpcss *RPCSmartRouterServer) sendWriteBatchSplit(ctx context.Context, anal
 		if in.result == nil {
 			in.result = &common.RelayResult{}
 		}
-		customerOutcomeOf(in, end, nil).ofRequest(ctx, in, end).stamp(analytics)
+		splitCustomerOutcome(in, end, writes.relayEnd, reads.relayEnd).ofRequest(ctx, in, end).stamp(analytics)
 	}()
 
 	// A pin on a name the router does not have is the listener's refusal of the whole request (MAG-3800):

@@ -123,6 +123,21 @@ func worseRelayEnd(writes, reads *relayEnd) *relayEnd {
 	return writes
 }
 
+// splitCustomerOutcome is how a split batch is counted on smartrouter_requests_outcome_total, read
+// from the request's one event, end. An event that ends ok or node_error is the worse part's ending
+// (worseRelayEnd), so the request is counted as that part's own event counts it: read with the
+// attempt whose reply the client got, which the request's event, of two parts, does not name. Read
+// with none, a node error has no verdict and would count unknown. Any other ending is read from the
+// request's event alone.
+func splitCustomerOutcome(in relayEndInput, end, writes, reads *relayEnd) customerOutcome {
+	decisive := worseRelayEnd(writes, reads)
+	if decisive != nil && decisive.outcome == end.outcome && decisive.clientOutcome.outcome != "" &&
+		(end.outcome == relayOutcomeOK || end.outcome == relayOutcomeNodeError) {
+		return decisive.clientOutcome
+	}
+	return customerOutcomeOf(in, end, nil)
+}
+
 // splitRelayEnd is the one relay_end of a split batch, the client's whole request: its guid, its
 // whole-batch method and size, and what the client got (result, err), with both parts' attempts, each
 // marked with its part. The outcome, the stop reason and the error are the worse part's
