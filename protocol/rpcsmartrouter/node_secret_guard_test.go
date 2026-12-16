@@ -83,8 +83,14 @@ func TestNodeURLSecretsNeverReachLogsOrSpans(t *testing.T) {
 			{Name: "node-b", ChainID: "ETH1", ApiInterface: "jsonrpc", NodeUrls: []common.NodeUrl{{Url: backupURL}}},
 		},
 		nil)
+	// The held url's endpoint is paired too and gets a tracker of its own, so the primary's and the
+	// backup's are found by node, not counted: a count of 2 holds only until the third is created.
+	trackerCreated := func(lines []string, nodeURL string) bool {
+		return someLineHolds(lines, `"message":"created ChainTracker for endpoint"`, `"endpoint":"`+metrics.NodeLogName("", nodeURL)+`"`)
+	}
 	require.Eventually(t, func() bool {
-		return linesHolding(captured.all(), "created ChainTracker for endpoint") == 2
+		lines := captured.all()
+		return trackerCreated(lines, primaryURL) && trackerCreated(lines, backupURL)
 	}, 20*time.Second, 50*time.Millisecond, "the chain trackers of the primary and the backup were not created")
 
 	// The primary goes away: its relays fail in transport (connection refused), and so do its polls.
@@ -145,17 +151,6 @@ func relayBlockNumber(t *testing.T, server *RPCSmartRouterServer) {
 	_, err = io.Copy(io.Discard, response.Body)
 	require.NoError(t, err)
 	require.NoError(t, response.Body.Close())
-}
-
-// linesHolding counts the lines that hold text.
-func linesHolding(lines []string, text string) int {
-	count := 0
-	for _, line := range lines {
-		if strings.Contains(line, text) {
-			count++
-		}
-	}
-	return count
 }
 
 // someLineHolds reports whether one line holds every text.
