@@ -145,7 +145,7 @@ func TestJSONRPCListener_ABatchWithAFailedElementIsFlaggedAndNotCached(t *testin
 			defer cancel()
 			var calls atomic.Int32
 			upstream := func() string {
-				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				server := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					_, _ = io.Copy(io.Discard, r.Body)
 					calls.Add(1)
 					w.Header().Set("Content-Type", "application/json")
@@ -233,7 +233,7 @@ func TestTendermintRPCListener_ABatchWithAFailedElementIsFlaggedAndNotCached(t *
 			defer cancel()
 			var calls atomic.Int32
 			upstream := func() string {
-				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				server := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					_, _ = io.Copy(io.Discard, r.Body)
 					calls.Add(1)
 					w.Header().Set("Content-Type", "application/json")
@@ -322,7 +322,7 @@ func TestJSONRPCListener_ACachedBatchWithAFailedElementIsNotServed(t *testing.T)
 					ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 					defer cancel()
 					var calls atomic.Int32
-					upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					upstream := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 						_, _ = io.Copy(io.Discard, r.Body)
 						calls.Add(1)
 						w.Header().Set("Content-Type", "application/json")
@@ -458,7 +458,7 @@ func TestDirectRPCRelaySender_ABatchWithAFailedElementIsFlagged(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			withBatchNodeErrorOnAny(t, tc.onAny)
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			upstream := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte(tc.reply))
