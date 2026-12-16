@@ -51,7 +51,7 @@ var (
 	invalidParams       = bitcoindError(-32602, "Only one of address and nodeid should be provided.")
 	bitcoindInternalErr = bitcoindError(-32603, "internal error")
 	// A rate limit, as a proxy in front of the node sends it.
-	rateLimit = bitcoindError(429, "Too Many Requests")
+	rateLimit = bitcoindError(-32090, "Too many requests")
 )
 
 // MAG-5674: which JSON-RPC 5xx the session release reads as the answer in its body, and with which
@@ -79,7 +79,7 @@ func TestAnswerInsideStatusError(t *testing.T) {
 		// bitcoind's -8 and -5 data-scope rows, inside the 500 bitcoind answers a JSON-RPC 1.0 request with.
 		{"bitcoind -8 inside a 500", btc, senderErr(btc, 500, bitcoindError(-8, "Block height out of range")), &answer{dataScope: true}},
 		{"bitcoind -5 not found inside a 500", btc, senderErr(btc, 500, bitcoindError(-5, "Transaction not in mempool")), &answer{dataScope: true}},
-		{"a rate limit inside a 503", evm, senderErr(evm, 503, `{"jsonrpc":"2.0","id":1,"error":{"code":429,"message":"Too Many Requests"}}`), &answer{rateLimited: true}},
+		{"a rate limit inside a 503", evm, senderErr(evm, 503, `{"jsonrpc":"2.0","id":1,"error":{"code":-32090,"message":"Too many requests"}}`), &answer{rateLimited: true}},
 
 		{"an internal error inside a 500", btc, senderErr(btc, 500, bitcoindInternalErr), nil},
 		{"a code no row knows inside a 500", btc, senderErr(btc, 500, bitcoindError(-12345, "something undocumented")), nil},

@@ -2,6 +2,7 @@ package grpcproxy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"runtime/debug"
@@ -46,6 +47,7 @@ type StreamResponse struct {
 	// Err, when set, is called once after Replies has closed. A non-nil error ends
 	// the client stream with that status instead of OK: the router gave the stream
 	// up rather than seeing it end, and the client should not take it for a normal end.
+	// An error that is a StreamEndTrailer sends its trailers with the status.
 	Err func() error
 
 	// Metadata is sent as response headers ahead of the first message. This is
@@ -59,6 +61,14 @@ type StreamResponse struct {
 	// from the upstream subscription; without it a disconnected client leaves the
 	// upstream stream running with nobody reading it.
 	Close func()
+}
+
+// StreamEndTrailer is an error that ends a client's stream (StreamResponse.Err) with trailers sent
+// beside its status: the node's own, when the node ended the stream with a refusal the client gets
+// as the node wrote it, as a single-reply call's error carries the node's trailers (MAG-5853).
+type StreamEndTrailer interface {
+	error
+	StreamEndTrailer() metadata.MD
 }
 
 type HealthReporter interface {
@@ -361,10 +371,17 @@ func serveServerStream(stream grpc.ServerStream, response *StreamResponse) error
 			return status.FromContextError(ctx.Err()).Err()
 		case msg, open := <-response.Replies:
 			if !open {
-				if response.Err != nil {
-					return response.Err()
+				if response.Err == nil {
+					return nil
 				}
-				return nil
+				err := response.Err()
+				var withTrailer StreamEndTrailer
+				if errors.As(err, &withTrailer) {
+					if trailer := withTrailer.StreamEndTrailer(); len(trailer) > 0 {
+						stream.SetTrailer(trailer)
+					}
+				}
+				return err
 			}
 			if err := stream.SendMsg(msg); err != nil {
 				return err

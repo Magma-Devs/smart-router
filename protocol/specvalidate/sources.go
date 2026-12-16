@@ -26,20 +26,64 @@ import (
 // commit is that release's. cardano-ledger holds Cardano's ledger rules: the Conway
 // MEMPOOL rule's refusal of a transaction whose inputs are all spent, which the Cardano spec's write
 // row reads in cardano-submit-api's error (MAG-6250).
+//
+// PRD revision 20 puts every node software's rows in the specs before `reads`, so their origins
+// join here (MAG-6397): go-ethereum, bor, bsc, op-geth, Erigon and Nethermind, the EVM node
+// software whose own words for the same refusal the geth-family rows read (MAG-5268); go-quai,
+// Quai's node, which keeps geth's words for its pool's refusals, read by the QUAI spec's own rows,
+// as QUAI does not import ETH1; java-tron, Tron's node, behind both its JSON-RPC and its HTTP API;
+// avalanchego, whose P-Chain API the AVALANCHEP spec reads; lotus, Filecoin's node, whose Ethereum
+// API the FVM spec reads; stellar-rpc, whose sendTransaction status the Stellar rows read;
+// aptos-core, the Aptos node's REST API and its error codes; spring, the Antelope node software
+// (nodeos) behind EOS's REST interface; and mx-chain-proxy-go, the MultiversX gateway, whose error
+// body the MultiversX REST rows read.
+//
+// The update runs of MAG-5904 wrote rows for chains whose node software is not above, so their
+// origins join here: flow-evm-gateway, Flow's EVM JSON-RPC server; snarkOS, Aleo's node, and
+// snarkVM, the ledger and VM library it runs; lineth-monorepo, Linea's monorepo
+// (Consensys/linea-monorepo before its rename); go-wemix, WEMIX's node; stacks-core, the Stacks
+// node, and stacks-blockchain-api, Hiro's REST API in front of it; go-flare, Flare's avalanchego
+// and coreth; and okx/reth and berachain/reth, the reth forks that X Layer's node
+// (okx/xlayer-reth) and Berachain's (berachain/bera-reth) pin by commit, so a row reads the fork
+// the chain runs, not upstream reth.
 var SourceOrigins = []string{
+	"github.com/0xPolygon/bor",
+	"github.com/AntelopeIO/spring",
 	"github.com/IntersectMBO/cardano-ledger",
+	"github.com/LFDT-Lineth/lineth-monorepo",
+	"github.com/NethermindEth/nethermind",
 	"github.com/XRPLF/rippled",
+	"github.com/aleo-labs-protocol/snarkOS",
+	"github.com/aleo-labs-protocol/snarkVM",
 	"github.com/anza-xyz/agave",
+	"github.com/aptos-labs/aptos-core",
+	"github.com/ava-labs/avalanchego",
+	"github.com/berachain/reth",
 	"github.com/bitcoin/bitcoin",
 	"github.com/blockfrost/openapi",
+	"github.com/bnb-chain/bsc",
 	"github.com/cometbft/cometbft",
 	"github.com/cosmos/cosmos-sdk",
+	"github.com/dominant-strategies/go-quai",
+	"github.com/erigontech/erigon",
+	"github.com/ethereum-optimism/op-geth",
+	"github.com/ethereum/go-ethereum",
+	"github.com/filecoin-project/lotus",
+	"github.com/flare-foundation/go-flare",
+	"github.com/hirosystems/stacks-blockchain-api",
+	"github.com/multiversx/mx-chain-proxy-go",
 	"github.com/near/nearcore",
+	"github.com/okx/reth",
+	"github.com/onflow/flow-evm-gateway",
 	"github.com/paritytech/polkadot-sdk",
 	"github.com/paritytech/substrate-api-sidecar",
+	"github.com/stacks-network/stacks-core",
 	"github.com/starkware-libs/starknet-specs",
 	"github.com/stellar/stellar-horizon",
+	"github.com/stellar/stellar-rpc",
 	"github.com/tezos/tezos-mirror",
+	"github.com/tronprotocol/java-tron",
+	"github.com/wemixarchive/go-wemix",
 }
 
 var (

@@ -687,6 +687,12 @@ func TestConnPool_ATakeWhoseDialFailedDialsNoMore(t *testing.T) {
 // that, the take failed at once with the failure of the dial that gave up.
 func TestConnPool_ATakeThatWaitsForTheNodeDialsAgainPastADialThatGaveUp(t *testing.T) {
 	gate := make(chan struct{})
+	// redialed holds the waiting take's own dial until the take that gave up has returned. A take
+	// whose dial failed still uses a healthy connection the pool has (pickConnectionLocked), so had
+	// that dial ended first, the take that gave up would have returned its connection, not the failure.
+	redialed := make(chan struct{})
+	releaseRedial := sync.OnceFunc(func() { close(redialed) })
+	t.Cleanup(releaseRedial)
 	var givingUp, waiting atomic.Int32
 	refused := errors.New("the node refused the connection")
 	pool := newFakeConnPool(grpcReconnectPolicy, func(ctx context.Context) (*fakePooledConn, error) {
@@ -696,6 +702,7 @@ func TestConnPool_ATakeThatWaitsForTheNodeDialsAgainPastADialThatGaveUp(t *testi
 			return nil, refused // gave up on the node's first failed connection attempt
 		}
 		waiting.Add(1)
+		<-redialed
 		return newFakePooledConn(), nil // waited for the node, which came back
 	})
 
@@ -715,6 +722,7 @@ func TestConnPool_ATakeThatWaitsForTheNodeDialsAgainPastADialThatGaveUp(t *testi
 	close(gate)
 
 	require.ErrorIs(t, <-givesUp, refused, "the take that gives up gets the dial's failure")
+	releaseRedial()
 	require.NoError(t, <-waits, "the take that waits for the node failed with the dial that gave up")
 	require.Equal(t, int32(1), givingUp.Load())
 	require.Equal(t, int32(1), waiting.Load(), "the take that waits for the node dialed once, itself")

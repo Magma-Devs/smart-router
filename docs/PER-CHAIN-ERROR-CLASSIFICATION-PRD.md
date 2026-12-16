@@ -536,11 +536,11 @@ Checked per interface the row applies to:
   or that isn't a status of that interface; gRPC RESOURCE_EXHAUSTED except on a `C2` `over_limit`
   or `C4` row.
 - `code: 429`, number or string: a 429 code inside a 2xx body is unknown (Part IV decision 1).
-- `contains`/`regex` matching an `HTTP <status>: ` prefix of a status the status decides, grpc-go's
-  "unexpected HTTP status code received from server", or, on `rest` and `graphql` while the router's
-  generic REST table still holds its route rows (MAG-5253 kept them, #813), a route-refusal phrase
-  ("endpoint not found", "route not found", "path not found", "method not allowed", in
-  `genericErrorMappings`), whatever status the row names.
+- `contains`/`regex` matching an `HTTP <status>: ` prefix of a status the status decides, or grpc-go's
+  "unexpected HTTP status code received from server", whatever status the row names. The router's
+  generic REST table no longer reads a route-refusal phrase ("endpoint not found", "route not
+  found", "path not found", "method not allowed"), so a row on `rest` or `graphql` may
+  match one.
 
 ### 4.4 Source and evidence
 
@@ -1025,7 +1025,7 @@ there lands; until then they assert main's order with spec rows in place of the 
   Agave `-32005` "Node is behind by 429 slots"; a rate-limit phrase inside gRPC 3/5/10/11/12 stays
   with its code row. Fail validation: `{status: 402, contains}`, `{status: 429, code}`,
   `{status: "PERMISSION_DENIED", contains}`, `{status: "RESOURCE_EXHAUSTED", contains}` on a row
-  that isn't `C2` `over_limit` or `C4`, `{contains: "route not found"}` on `rest` while the route rows stay.
+  that isn't `C2` `over_limit` or `C4`.
   Relay-policy: a stateful write whose every answer is the min-fee rejection stops after fan-out and
   holds nothing off; a stateful write whose every copy matches a spec `C4` row is not sent again,
   since MAG-5232 sends no write again at all (invariant 1).

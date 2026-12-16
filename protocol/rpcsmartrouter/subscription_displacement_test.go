@@ -151,7 +151,7 @@ func TestUsableURLBefore(t *testing.T) {
 					registry.RecordRateLimit(manager.url(name), manager.url(name), time.Minute)
 				}
 
-				assert.Equal(t, scenario.want, cascade.usableURLBefore(manager.url(scenario.url)))
+				assert.Equal(t, scenario.want, cascade.usableURLBefore(manager.url(scenario.url), ""))
 			})
 		}
 	}
@@ -207,7 +207,7 @@ func TestTakesAReplacement(t *testing.T) {
 			for _, name := range scenario.failedReplacement {
 				se.replacementFailed(context.Background(), "ws://"+name, errors.New("connection refused"))
 			}
-			assert.Equal(t, scenario.want, se.takesAReplacement("ws://"+scenario.url))
+			assert.Equal(t, scenario.want, se.takesAReplacement("ws://"+scenario.url, ""))
 		})
 	}
 }
@@ -241,7 +241,7 @@ func TestSelectionOrderNamesTheUrlSelectEndpointPicks(t *testing.T) {
 						return [2]int{0, byURL[url]}
 					}
 
-					selected, err := cascade.selectEndpoint(context.Background(), "")
+					selected, err := cascade.selectEndpoint(context.Background(), "", "")
 					require.NoError(t, err)
 					for _, opened := range permutationsOf([]string{primary[0].Url, primary[1].Url, backup[0].Url}) {
 						best, found := bestBySelectionOrder(cascade.endpoints, opened, func(url string) string { return url }, nil)
@@ -1763,7 +1763,7 @@ func TestGRPCJoin_WaiterAsksTheRotationQuestion(t *testing.T) {
 	}, 5*time.Second, 10*time.Millisecond, "the arriving client never waited on the creator")
 
 	// The creator's stream opens on the first node, which then leaves rotation, and the creator settles.
-	_, _, err := manager.createNewSubscription(ctx, endpoints[0], nil, grpcMessage.Path, grpcMessage.Msg, paramsKey,
+	_, _, err := manager.createNewSubscription(ctx, endpoints[0], nil, grpcMessage.Path, "", grpcMessage.Msg, nil, paramsKey,
 		manager.ClientKey("dapp", "1.1.1.1", "stream-1"), false)
 	require.NoError(t, err)
 	requireUpstreamStreamOpened(t, firstNode)

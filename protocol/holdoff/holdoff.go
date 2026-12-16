@@ -24,10 +24,12 @@
 //     what is left. A burst refused inside one quota window is one refusal, not one per
 //     request that was in flight.
 //
-//   - Any answer clears. An upstream that answered a request — even with a genuine
-//     failure — is no longer refusing us for load, so the URL's strikes and the
-//     provider escalation are dropped and later failures reach their normal handling
-//     at the normal cadence.
+//   - An answer clears. An upstream that answered a request is no longer refusing us for
+//     load, so the URL's strikes and the provider escalation are dropped and later
+//     failures reach their normal handling at the normal cadence. What counts as an
+//     answer is each consumer's (docs/RATE-LIMIT-HOLDOFF.md). On the relay path it is a
+//     success, a caller's error or a "cannot serve here"; a refusal (401, 402, 403), an
+//     unknown reply, a fault and a timeout clear nothing (UnscoredReply.ClearsPause).
 //
 // The registry never sleeps and never decides policy: consumers ask HeldOff/ReadyAt and
 // choose what "held off" means on their path (skip the probe, prefer another endpoint,
@@ -213,8 +215,9 @@ func (r *Registry) boundedWithJitterLocked(d time.Duration) time.Duration {
 	return d
 }
 
-// RecordAnswer notes that url answered a request — with anything at all, success or a
-// genuine failure. The URL starts clean and the provider escalation is dropped: an
+// RecordAnswer notes that url answered a request, as its consumer reads an answer: on the
+// relay path a success, a caller's error or a "cannot serve here", never a refusal, an
+// unknown reply, a fault or a timeout (docs/RATE-LIMIT-HOLDOFF.md). The URL starts clean and the provider escalation is dropped: an
 // account that is serving again must not stay locked out by stale strikes.
 //
 // The URL's url-only entry (provider == url: the per-url chain tracker, WS and gRPC

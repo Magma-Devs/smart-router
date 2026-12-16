@@ -38,6 +38,10 @@ type SubscriptionUpstreamRecord struct {
 	SentAt  time.Time
 	Latency time.Duration
 	Err     error
+	// Tries counts the requests recorded as sent (Sent): a subscribe that fails over to another
+	// endpoint (subscribeWithFailover) sends one per endpoint, and the record keeps the last. Above
+	// one, an earlier try went to another endpoint and failed, and may have reached its node.
+	Tries int
 }
 
 // Joined records that the request was answered from upstream's open subscription. A request
@@ -52,17 +56,19 @@ func (s *SubscriptionUpstream) Joined(upstream string) {
 	s.record = SubscriptionUpstreamRecord{Upstream: upstream, Joined: true}
 	if sent.Sent {
 		s.record.Sent, s.record.SentTo, s.record.SentAt, s.record.Latency, s.record.Err = true, sent.SentTo, sent.SentAt, sent.Latency, sent.Err
+		s.record.Tries = sent.Tries
 	}
 }
 
-// Sent records the request sent to upstream at sentAt, which ended latency later with err.
+// Sent records the request sent to upstream at sentAt, which ended latency later with err. It
+// replaces an earlier try's record and counts the try (Tries).
 func (s *SubscriptionUpstream) Sent(upstream string, sentAt time.Time, latency time.Duration, err error) {
 	if s == nil {
 		return
 	}
 	s.lock.Lock()
 	defer s.lock.Unlock()
-	s.record = SubscriptionUpstreamRecord{Upstream: upstream, Sent: true, SentTo: upstream, SentAt: sentAt, Latency: latency, Err: err}
+	s.record = SubscriptionUpstreamRecord{Upstream: upstream, Sent: true, SentTo: upstream, SentAt: sentAt, Latency: latency, Err: err, Tries: s.record.Tries + 1}
 }
 
 // Record returns what was recorded; the zero record when nothing was.

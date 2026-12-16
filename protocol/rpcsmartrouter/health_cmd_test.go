@@ -14,6 +14,7 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	commonlib "github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
 	"github.com/rs/zerolog"
@@ -415,6 +416,46 @@ func TestHealth_TwoPlainUrlsAreCheckedApart(t *testing.T) {
 		assert.Equal(t, routerAdmitted, byURL[good.Url].Router.Verdict)
 		assert.Contains(t, up.methods("http", "/d/"+upDead), "eth_chainId", "the dead url was asked")
 	}
+}
+
+// A url whose methods list leaves out a check's method takes the verdict of the provider's url that
+// runs it, and its row names that url in checked_on (MAG-5861). Its own chain is asked of it, and
+// carries no checked_on.
+func TestHealth_ARestrictedUrlNamesTheUrlItsChecksRanOn(t *testing.T) {
+	up := newFakeUpstreams(t)
+	restricted := commonlib.NodeUrl{Url: up.httpURL("/r/" + upArchive), Methods: []string{"eth_call"}}
+	sibling := commonlib.NodeUrl{Url: up.httpURL("/s/" + upArchive)}
+	rows := healthProbe(t, "ETH1", true, 20*time.Second, restricted, sibling)
+	require.Len(t, rows, 2)
+	checks := map[string]healthVerification{}
+	for _, v := range rows[0].Verifications {
+		if v.Extension == "" {
+			checks[v.Name] = v
+		}
+	}
+	at := metrics.NodeLogName("p", sibling.Url)
+	assert.Empty(t, checks["chain-id"].CheckedOn, "asked of the url itself")
+	assert.Equal(t, at, checks["pruning"].CheckedOn)
+	assert.Equal(t, at, checks["trustless-rpc"].CheckedOn)
+	for _, v := range rows[1].Verifications {
+		assert.Empty(t, v.CheckedOn, "the sibling ran its own checks")
+	}
+
+	raw, err := json.Marshal(rows[0].Verifications)
+	require.NoError(t, err)
+	var decoded []map[string]any
+	require.NoError(t, json.Unmarshal(raw, &decoded))
+	byName := map[string]map[string]any{}
+	for _, v := range decoded {
+		name, ok := v["name"].(string)
+		require.True(t, ok)
+		if v["extension"] == "" {
+			byName[name] = v
+		}
+	}
+	assert.Equal(t, at, byName["pruning"]["checked_on"])
+	assert.NotContains(t, byName["chain-id"], "checked_on", "omitted when the url was asked")
+	assert.NotContains(t, up.methods("http", "/r/"+upArchive), "eth_getCode")
 }
 
 // A failed head read fails the checks measured against the head — they are not run

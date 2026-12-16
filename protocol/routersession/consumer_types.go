@@ -281,6 +281,15 @@ type Endpoint struct {
 	Methods map[string]struct{}
 	mu      sync.RWMutex // Protects Connections, ConnectionRefusals, Enabled, consecutiveHealthyProbes, disabledAt, disableReason, lastRecoveryPoll, probeReenabled, reenableProbeFlaps, stateReasons, outOfRotationCounts
 
+	// siblings are the provider entry's other endpoints, for an endpoint with a methods list
+	// (LinkProviderSiblings, MAG-5861). Set before the endpoint is published and never written
+	// after, so no lock is taken.
+	siblings []*Endpoint
+	// position is the endpoint's place in its provider entry, in configured order
+	// (LinkProviderSiblings): the first of the entry's urls that all leave the head method out reads
+	// the head for the rest. Written as siblings is.
+	position int
+
 	// Per-endpoint observed tip lives in the shared endpointtip store (single source of
 	// truth), keyed by chain+apiInterface+NetworkAddress — not on the Endpoint — so the
 	// poll and relay-harvest writers and the QoS reader all touch one gated store instead
@@ -350,6 +359,38 @@ func (e *Endpoint) servesCollection(addon string, extensions []string, restrictT
 	return e.ServesDirectRelays() && e.CheckSupportForServices(addon, extensions)
 }
 
+// LinkProviderSiblings gives each endpoint of one provider entry that has a methods list the
+// entry's other endpoints (Siblings). The urls of one entry are one node, since urls that act as
+// independent nodes go in separate entries: a url whose list leaves out the method the head is read
+// with takes the node's head from a sibling that reads it (MAG-5861). It runs once the entry's
+// endpoints are built, before any of them is published.
+func LinkProviderSiblings(endpoints []*Endpoint) {
+	for position, endpoint := range endpoints {
+		endpoint.position = position
+		if len(endpoint.Methods) == 0 {
+			continue
+		}
+		endpoint.siblings = make([]*Endpoint, 0, len(endpoints)-1)
+		for _, other := range endpoints {
+			if other != endpoint {
+				endpoint.siblings = append(endpoint.siblings, other)
+			}
+		}
+	}
+}
+
+// Siblings are the provider entry's other endpoints, for an endpoint with a methods list
+// (LinkProviderSiblings); nil for any other.
+func (e *Endpoint) Siblings() []*Endpoint {
+	return e.siblings
+}
+
+// EntryPosition is the endpoint's place in its provider entry, in configured order
+// (LinkProviderSiblings).
+func (e *Endpoint) EntryPosition() int {
+	return e.position
+}
+
 // servesMethod reports whether this endpoint may take a relay for method. One with a method list
 // takes only what the list names. One without takes the rest: every method unless claimed, which
 // says a usable sibling that could take this request names the method (restrictsToMethodLocked).
@@ -370,6 +411,15 @@ func (e *Endpoint) IsEnabled() bool {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return e.Enabled
+}
+
+// ConnectionRefusalCount returns ConnectionRefusals under the endpoint mutex, which every write of it
+// holds. A read that can overlap a relay still running goes through here: a request that ended on its
+// budget can leave an attempt that strikes its endpoint after the caller has the reply.
+func (e *Endpoint) ConnectionRefusalCount() uint64 {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.ConnectionRefusals
 }
 
 // EndpointHealthSnapshot is a consistent, point-in-time view of an endpoint's enable/recovery state

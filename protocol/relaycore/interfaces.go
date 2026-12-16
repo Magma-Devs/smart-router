@@ -39,6 +39,9 @@ type MetricsInterface interface {
 	// SetRelayNodeResultMetric counts a client read the provider answered with a result: the
 	// answers handleResponse does not meter as node errors, less the ones that are not reads.
 	SetRelayNodeResultMetric(chainId string, apiInterface string, providerAddress string, method string)
+	// SetProviderRefusalMetric counts a reply in which the provider refused the router itself: HTTP
+	// 401, 402 or 403 (MAG-5248 item 1).
+	SetProviderRefusalMetric(chainId string, apiInterface string, providerAddress string, status int)
 }
 
 // ChainIdAndApiInterfaceGetter interface
@@ -93,7 +96,7 @@ type ResultsSummary struct {
 	SpecialNodeErrors         int
 	ProtocolErrors            int
 	HasNonRetryableNodeError  bool // any node error with IsNonRetryable flag (umbrella — THE RETRY GATE)
-	HasNodeCapabilityRefusal  bool // any node error that says the node does not serve this request: IsNodeCapability, and on a REST read a 404, 405 or 501 only (refusesTheRequest)
+	HasNodeCapabilityRefusal  bool // any node error that says the node does not serve this method: IsNodeCapability; on JSON-RPC and Tendermint RPC not a refusal of the router, an unknown reply or a refused request; on a REST read a 404, 405 or 501 only (refusesTheRequest)
 	HasUnsupportedMethod      bool // subset of non-retryable, for caching decisions and zero-CU
 	HasPermanentProtocolError bool // any non-retryable protocol error (excluding epoch mismatch)
 	HasEpochMismatch          bool // any protocol error is epoch mismatch
@@ -239,6 +242,29 @@ func decidingAttemptGateOf(ctx context.Context) DecidingAttemptGate {
 	}
 	gate, _ := ctx.Value(decidingAttemptGateKey{}).(DecidingAttemptGate)
 	return gate
+}
+
+type notFoundAnswerHookKey struct{}
+
+// WithNotFoundAnswerHook gives a request's context a hook its relay processor calls each time it
+// stores a node error it counts as a not-found the not-found rule treats as the answer (rulebook
+// R-F, ResultsSummary.NotFoundAnswers): read by the verdict the request's policy acts on, on every
+// interface. The rpcsmartrouter layer settles the faults held for the read's other providers with it
+// (MAG-6332). Once ctx is done the hook is not called: a reply the processor reads after the request
+// ended (a later NodeResults) is counted, but settles nothing. Nor is it called for a request that
+// itself carries the words of a row that reads a not-found (common.RequestCarriesNotFoundWords): a
+// node may quote the request in its own error, so such a not-found settles nothing.
+func WithNotFoundAnswerHook(ctx context.Context, hook func()) context.Context {
+	return context.WithValue(ctx, notFoundAnswerHookKey{}, hook)
+}
+
+// notFoundAnswerHookOf is the request's not-found answer hook, nil when it has none.
+func notFoundAnswerHookOf(ctx context.Context) func() {
+	if ctx == nil {
+		return nil
+	}
+	hook, _ := ctx.Value(notFoundAnswerHookKey{}).(func())
+	return hook
 }
 
 // RelayPolicyInf is the interface that the policy engine must implement.

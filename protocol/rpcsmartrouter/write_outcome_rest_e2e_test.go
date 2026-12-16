@@ -184,6 +184,10 @@ func TestRESTWrite_UnknownOutcomeIsTheRoutersReply(t *testing.T) {
 	}{
 		{"every copy 503 with the node's JSON", []restCopy{{status: 503, body: tryAgainLater}, {status: 503, body: tryAgainLater}}},
 		{"every copy 500 in plain text", []restCopy{{status: 500, body: "internal error", contentType: "text/plain"}, {status: 500, body: "internal error", contentType: "text/plain"}}},
+		// A JSON 500 whose body names a missing route or a disallowed method is read by its status too:
+		// no row reads those words, so no row claims the 500 as the node's answer.
+		{"every copy a JSON 500 that names a missing route", []restCopy{{status: 500, body: `{"message":"route not found"}`}, {status: 500, body: `{"message":"route not found"}`}}},
+		{"every copy a JSON 500 that names a disallowed method", []restCopy{{status: 500, body: `{"message":"method not allowed"}`}, {status: 500, body: `{"message":"method not allowed"}`}}},
 		{"every copy 502 with a page", []restCopy{{status: 502, body: page, contentType: "text/html"}, {status: 502, body: page, contentType: "text/html"}}},
 		{"every copy 429", []restCopy{{status: 429, body: `{"message":"slow down"}`}, {status: 429, body: `{"message":"slow down"}`}}},
 		{"every copy a bare 404", []restCopy{{status: 404, body: notFound}, {status: 404, body: notFound}}},
@@ -233,7 +237,7 @@ func TestRESTWrite_RejectedByStatusIsTheNodesReply(t *testing.T) {
 	}
 	const refused = `{"message":"refused"}`
 	// A body a route phrase is in: the status decides a write's 401, 402 or 403 whatever the body says
-	// (MAG-5256 Expected 1), where a read's classification would name the route (NODE_ENDPOINT_NOT_FOUND).
+	// (MAG-5256 Expected 1).
 	const routePhrase = `{"message":"route not found"}`
 	for _, c := range []struct {
 		name     string
@@ -1088,10 +1092,11 @@ func TestRESTWrite_RelayEndWithholdsTheSignedBytes(t *testing.T) {
 }
 
 // A write whose server answered with a 301, 302 or 303 may have run, whatever comes after
-// (MAG-5256). On JSON-RPC and GraphQL the answer comes from the redirect's target: Go sent the target
-// a GET without the body, so its 401 or 403 does not refuse the transaction the first server had, and
-// its 200 is not that server's acceptance. A REST write follows no 301, 302 or 303 (MAG-5254: only
-// its own site's 307 or 308), so its target is never asked. Either way the outcome is unknown, never
+// (MAG-5256). On GraphQL the answer comes from the redirect's target: Go sent the target a GET
+// without the body, so its 401 or 403 does not refuse the transaction the first server had, and its
+// 200 is not that server's acceptance. A REST write follows no 301, 302 or 303 (MAG-5254: only its
+// own site's 307 or 308), and a JSON-RPC write follows no redirect at all (MAG-5248 item 7, rulebook
+// R-A), so their targets are never asked. Either way the outcome is unknown, never
 // rejected, forwarded or accepted: every stateful request is marked a write (sendForInterface),
 // whatever its interface.
 func TestWrite_AnAnswerAfterARedirectThatChangedTheRequestMayHaveRun(t *testing.T) {
@@ -1121,12 +1126,12 @@ func TestWrite_AnAnswerAfterARedirectThatChangedTheRequestMayHaveRun(t *testing.
 		targetStatus int
 		targetBody   string
 		unknown      func(t *testing.T, read failedReplyClientRead)
-		followed     bool // false on REST, which follows no 301, 302 or 303 (MAG-5254)
+		followed     bool // false on REST, which follows no 301, 302 or 303 (MAG-5254), and on JSON-RPC, which follows none (MAG-5248)
 	}{
 		{"rest: 303 to a 403", restWrite, http.StatusSeeOther, http.StatusForbidden, `{"message":"forbidden"}`, rest, false},
 		{"rest: 302 to a 200", restWrite, http.StatusFound, http.StatusOK, `{"tx_response":{"code":0,"txhash":"ABC"}}`, rest, false},
 		{"rest: 301 to a 401", restWrite, http.StatusMovedPermanently, http.StatusUnauthorized, `{"message":"unauthorized"}`, rest, false},
-		{"jsonrpc: 303 to a 200", evmWrite, http.StatusSeeOther, http.StatusOK, `{"jsonrpc":"2.0","id":77,"result":"0xabc"}`, jsonrpc, true},
+		{"jsonrpc: 303 to a 200", evmWrite, http.StatusSeeOther, http.StatusOK, `{"jsonrpc":"2.0","id":77,"result":"0xabc"}`, jsonrpc, false},
 		{"graphql: 302 to a 200", graphQLWrite, http.StatusFound, http.StatusOK, `{"data":{"executeTransaction":{"digest":"D1"}}}`, graphql, true},
 		{"graphql: 303 to a 403", graphQLWrite, http.StatusSeeOther, http.StatusForbidden, `{"message":"forbidden"}`, graphql, true},
 	} {
@@ -1141,7 +1146,7 @@ func TestWrite_AnAnswerAfterARedirectThatChangedTheRequestMayHaveRun(t *testing.
 			if c.followed {
 				require.EqualValues(t, 2, target.Load(), "each copy's redirect reached the target")
 			} else {
-				require.Zero(t, target.Load(), "a REST write follows no 301, 302 or 303 (MAG-5254)")
+				require.Zero(t, target.Load(), "a REST write follows no 301, 302 or 303 (MAG-5254), a JSON-RPC write no redirect (MAG-5248)")
 			}
 		})
 	}
@@ -1150,7 +1155,9 @@ func TestWrite_AnAnswerAfterARedirectThatChangedTheRequestMayHaveRun(t *testing.
 // A write whose server answered with a 307 or a 308 is read by the answer of the redirect's target,
 // as a direct reply (MAG-5256; a write follows a same-site 307 or 308, MAG-5254, Avi 2026-12-08): Go
 // sent the target the same method and body, and the server that redirected says it did not take the
-// request. A 200 is accepted, a 401 or 403 rejected, a 503 may have run.
+// request. A 200 is accepted, a 401 or 403 rejected, a 503 may have run. A JSON-RPC write follows no
+// redirect, a 307 or 308 included (MAG-5248 item 7, rulebook R-A: "The router follows no redirect, on
+// any interface"): the redirect is the copy's reply, which may have run, and the target is never asked.
 func TestWrite_AnAnswerAfterA307Or308IsTheWritesOwn(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
@@ -1182,10 +1189,8 @@ func TestWrite_AnAnswerAfterA307Or308IsTheWritesOwn(t *testing.T) {
 		{"rest: 307 to a 503", restWrite, http.StatusTemporaryRedirect, http.StatusServiceUnavailable, `{"message":"down"}`, func(t *testing.T, read failedReplyClientRead, _ string) {
 			requireRESTUnknownWrite(t, read)
 		}},
-		{"jsonrpc: 307 to a 200", evmWrite, http.StatusTemporaryRedirect, http.StatusOK, `{"jsonrpc":"2.0","id":77,"result":"0xabc"}`, func(t *testing.T, read failedReplyClientRead, _ string) {
-			require.Equal(t, http.StatusOK, read.status, read.body)
-			require.Contains(t, read.body, `"result":"0xabc"`, "the target's acceptance is the reply")
-			require.NotEqual(t, writeOutcomeUnknown, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+		{"jsonrpc: 307 to a 200, not followed", evmWrite, http.StatusTemporaryRedirect, http.StatusOK, `{"jsonrpc":"2.0","id":77,"result":"0xabc"}`, func(t *testing.T, read failedReplyClientRead, _ string) {
+			requireUnknownWrite(t, read, `77`, evmRawTxKeccak(t))
 		}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -1195,6 +1200,9 @@ func TestWrite_AnAnswerAfterA307Or308IsTheWritesOwn(t *testing.T) {
 				redirectingUpstream(t, c.redirect, targetURL, &first), redirectingUpstream(t, c.redirect, targetURL, &second))()
 			c.check(t, read, c.targetBody)
 			require.LessOrEqual(t, target.Load(), int32(2), "each copy reached the target at most once")
+			if c.iface.apiInterface == spectypes.APIInterfaceJsonRPC {
+				require.Zero(t, target.Load(), "a JSON-RPC write follows no redirect (MAG-5248)")
+			}
 		})
 	}
 }

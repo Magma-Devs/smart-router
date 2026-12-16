@@ -20,12 +20,16 @@ import (
 // readFaultHolder holds, for one client request, the endpoint strikes of the read faults its attempts
 // got that another provider may answer: a GraphQL read's fault from an errors document (MAG-5417,
 // rpcInterfaceMessages.ReadFaultInErrorsDocument), a JSON-RPC or Tendermint RPC error object or a
-// REST JSON error body the node wrote as its own error document (readFaultInErrorsDocument), a REST
-// read's 2xx that is not the node's answer, and a REST read's redirect the sender did not follow
-// (MAG-5254; heldReadFault, restReadRedirectNotFollowed).
+// REST JSON error body the node wrote as its own error document (readFaultInErrorsDocument; a read
+// batch reply that is not the batch's shape but carries the node's error object is one,
+// markUnpairedReply), a REST read's 2xx that is not the node's answer, and a REST read's redirect
+// the sender did not follow (MAG-5254; heldReadFault, restReadRedirectNotFollowed).
 //
 // Such a fault counts toward --bench-after only once another provider has answered the same
-// request: then this provider failed a read another one served, which is what the count is for.
+// request: then this provider failed a read another one served, which is what the count is for. A
+// not-found the not-found rule treats as the answer is such an answer too, as the relay processor
+// counts it (relaycore.WithNotFoundAnswerHook, MAG-6332), unless the request itself carries a
+// not-found row's words (common.RequestCarriesNotFoundWords).
 // When no provider answers, the request failed the same way everywhere, and no provider is
 // counted for it. A strike held when an answer arrives is applied then, once; a fault that arrives
 // after an answer (a hedge's slower attempt) is not held and counts at once. Every other part of a
@@ -87,8 +91,9 @@ func (h *readFaultHolder) onlyHeldFaults() bool {
 	return !h.answered && h.heldCount > 0 && h.otherFailures == 0
 }
 
-// answer records that a provider answered the request, and applies every strike held so far, each
-// once. Later faults of the same request then count at once (hold returns false).
+// answer records that a provider answered the request, with data or with a not-found the not-found
+// rule treats as the answer, and applies every strike held so far, each once. Later faults of the
+// same request then count at once (hold returns false).
 func (h *readFaultHolder) answer() {
 	if h == nil {
 		return
@@ -178,8 +183,10 @@ func restReadNotTheNodesAnswer(chainMessage chainlib.ChainMessage, result *commo
 //     is a write).
 //   - JSON-RPC and Tendermint RPC: a JSON-RPC reply that carries an error object, alone or in a
 //     batch (rpcInterfaceMessages.IsJsonrpcErrorReply), as the sender kept it: inside a 2xx or a
-//     4xx, or a Tendermint GET's under a 500. A JSON-RPC POST's 5xx reaches the error arm instead
-//     (readFaultInServerErrorDocument).
+//     4xx, or a Tendermint GET's under a 500. A read batch's 2xx that is not the batch's shape is
+//     one when it carries the node's error object (geth's array of one -32600, an error element
+//     under an id the batch did not send; markUnpairedReply), and a short array of results is not.
+//     A JSON-RPC POST's 5xx reaches the error arm instead (readFaultInServerErrorDocument).
 //   - REST: a JSON object body the sender kept as the node's reply: under a 2xx or a 4xx, or a 5xx
 //     the registry does not read as a gateway's. A REST 502 or 504 fails on its status before this
 //     is asked, and counts at once.

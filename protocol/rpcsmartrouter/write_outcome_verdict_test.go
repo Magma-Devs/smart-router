@@ -1,10 +1,12 @@
 package rpcsmartrouter
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -113,6 +115,8 @@ func TestReadJSONRPCAnswer(t *testing.T) {
 		alreadyKnown    = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"already known"}}`
 		bitcoinInChain  = `{"result":null,"error":{"code":-27,"message":"Transaction already in block chain"},"id":1}`
 		invalidParams   = `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid argument 0: hex string has odd length"}}`
+		unread          = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"payload refused upstream"}}`
+		parseError      = `{"jsonrpc":"2.0","id":1,"error":{"code":-32700,"message":"Parse error"}}`
 	)
 	cosmos := common.ChainFamilyCosmosSDK
 	evm, bitcoin, xrp, solana := common.ChainFamilyEVM, common.ChainFamilyBitcoin, common.ChainFamilyXRP, common.ChainFamilySolana
@@ -161,6 +165,19 @@ func TestReadJSONRPCAnswer(t *testing.T) {
 		{"-32601 under a 404", evm, http.StatusNotFound, noMethod, false, verdict},
 		{"-32601 under a 405", evm, http.StatusMethodNotAllowed, noMethod, false, verdict},
 		{"-32601 under a 503", evm, http.StatusServiceUnavailable, noMethod, false, verdict},
+		// A verdict only the status gave is not the node's answer (MAG-5248): -32000 has no row, so a
+		// status row named the verdict, and a non-2xx copy other than a 401, 402, 403 or 429 may have
+		// run. A row that reads the body still decides under the same statuses.
+		{"an error no row reads under a 413", evm, http.StatusRequestEntityTooLarge, unread, false, not},
+		{"an error no row reads under a 404", evm, http.StatusNotFound, unread, false, not},
+		{"an error no row reads under a 405", evm, http.StatusMethodNotAllowed, unread, false, not},
+		{"the caller's invalid params under a 413", evm, http.StatusRequestEntityTooLarge, invalidParams, false, verdict},
+		// A node's -32700 (MAG-5248 item 4, C3): the node could not parse the write, so it did not run it.
+		{"a node's -32700 under a 400", evm, http.StatusBadRequest, parseError, false, verdict},
+		{"a node's -32700 under a 503", evm, http.StatusServiceUnavailable, parseError, false, verdict},
+		// A 3xx to a write copy may have run, whatever its body (rulebook R-A).
+		{"-32601 under a 307", evm, http.StatusTemporaryRedirect, noMethod, false, not},
+		{"a slot-already-used reply under a 308", evm, http.StatusPermanentRedirect, ethNonce, true, not},
 		{"a string error under a 200", evm, http.StatusOK, stringError, false, not},
 		{"a JSON-RPC error under a 401", evm, http.StatusUnauthorized, ethNonce, false, not},
 		{"a JSON-RPC error under a 402", evm, http.StatusPaymentRequired, ethNonce, false, not},
@@ -200,6 +217,25 @@ func TestBase58(t *testing.T) {
 	}
 	_, err := base58Decode("0OIl")
 	require.ErrorIs(t, err, errNotBase58)
+}
+
+// base58Decode reads a text of up to base58MaxTextLength characters, longer than any it is given, and
+// refuses a longer one. The longest it is given is a Solana transaction: 1232 bytes take at most 1683
+// characters in base58, agave's MAX_BASE58_SIZE (its golden test encodes 1232 bytes of 0xff).
+func TestBase58DecodeReadsUpToBase58MaxTextLength(t *testing.T) {
+	longestTransaction := base58Encode(bytes.Repeat([]byte{0xff}, 1232))
+	require.Len(t, longestTransaction, 1683, "agave's MAX_BASE58_SIZE")
+	decoded, err := base58Decode(longestTransaction)
+	require.NoError(t, err)
+	require.Equal(t, bytes.Repeat([]byte{0xff}, 1232), decoded)
+
+	longest := strings.Repeat("z", base58MaxTextLength)
+	decoded, err = base58Decode(longest)
+	require.NoError(t, err)
+	require.Equal(t, longest, base58Encode(decoded))
+
+	_, err = base58Decode(longest + "z")
+	require.ErrorIs(t, err, errBase58TooLong)
 }
 
 // Solana's compact-u16: seven bits a byte, low bits first, at most three bytes.

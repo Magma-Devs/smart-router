@@ -1010,8 +1010,12 @@ func getServiceApis(
 				addCollectionApi(serverApis, api, collectionKey, rpcInterface, true)
 			}
 			for _, header := range apiCollection.Headers {
+				// Keyed lowercase: HandleHeaders lowercases the caller's header name before the
+				// lookup, and header names are case-insensitive, so a spec that writes
+				// "X-Block-Height" must match a caller's "x-block-height" (MAG-6299). The
+				// directive itself keeps the spec's spelling.
 				headers[ApiKey{
-					Name:           header.Name,
+					Name:           strings.ToLower(header.Name),
 					ConnectionType: collectionKey.ConnectionType,
 				}] = header
 			}

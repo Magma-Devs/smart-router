@@ -22,7 +22,9 @@ const bitcoinRPCInvalidAddressOrKey = -5
 //
 // Only bitcoind's -5 not-found rows are, on the Bitcoin family: "No such mempool or blockchain
 // transaction" and "Transaction not in mempool" (CHAIN_TX_NOT_FOUND), "Block not found" and "Block
-// hash not found" (CHAIN_BLOCK_NOT_FOUND). The same verdicts under another code are not: bitcoind's
+// hash not found" (CHAIN_BLOCK_NOT_FOUND). Each row reads bitcoind's sentence where it opens the
+// message (bitcoindSentence, MAG-6412), so a -5 that quotes the request after words of its own is
+// not one, whatever the request carried. The same verdicts under another code are not: bitcoind's
 // -8 for a height past the node's tip is the behind row (rulebook Reference Q146), asked of other
 // providers up to the error limit.
 func IsNotFoundAnswer(family ChainFamily, code int, verdict *RouterError) bool {
@@ -60,7 +62,9 @@ func IsNotFoundRow(verdict *RouterError) bool {
 // an error with no integer code or an error of any other verdict is not: no provider answered all of
 // it that the record is not there, so the batch fails over as any other batch node error does. The
 // elements are read as JSONRPCBatchRateLimit reads them, by the router's own rows in the chain's
-// scope: a batch reply carries no one code for the rows to read.
+// scope: a batch reply carries no one code for the rows to read. Each is read first as the results
+// manager reads a single reply, by the prefix (ClassifyPrefix): an element whose text names a
+// connection fault is no reply, as a single -32009 that names one is (MAG-6332).
 func JSONRPCBatchNotFound(scope ChainScope, apiInterface string, status int, body []byte) bool {
 	trimmed := bytes.TrimLeft(body, " \t\r\n")
 	if len(trimmed) == 0 || trimmed[0] != '[' {
@@ -80,7 +84,7 @@ func JSONRPCBatchNotFound(scope ChainScope, apiInterface string, status int, bod
 			return false
 		}
 		record, isError := jsonRPCErrorRecord(apiInterface, status, object)
-		if !isError {
+		if !isError || readByPrefix(scope.Family, record) {
 			return false
 		}
 		verdict := ClassifyRecordIn(scope, record)
@@ -90,4 +94,18 @@ func JSONRPCBatchNotFound(scope ChainScope, apiInterface string, status int, bod
 		}
 	}
 	return true
+}
+
+// readByPrefix reports whether the prefix decides record, one JSON-RPC error object, as it decides a
+// single reply in the results manager (ClassifyPrefix): its text, as the JSON-RPC reader writes it
+// (JSONRPCErrorText), names a connection fault, or its status is a 429. No row is read then.
+func readByPrefix(family ChainFamily, record ErrorRecord) bool {
+	code, _ := record.IntCode()
+	var data any
+	if detail, ok := DecodeJSONDocument(record.Detail); ok {
+		data = detail
+	}
+	text := JSONRPCErrorText(code, record.Text, data)
+	_, decided := ClassifyPrefix(nil, family, record, ReplyContext{ConnectionError: DetectConnectionErrorInReplyText(text)})
+	return decided
 }

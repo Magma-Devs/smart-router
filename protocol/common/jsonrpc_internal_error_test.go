@@ -154,7 +154,8 @@ func TestCometBFTInternalErrorLeavesTheStatusPass(t *testing.T) {
 	message := "HTTP 413: " + JSONRPCErrorText(-32603, "Internal error", "failed to read request body")
 	require.Same(t, ClassifyError(nil, ChainFamilyUnknown, TransportJsonRPC, 413, "HTTP 413: Internal error"),
 		ClassifyError(nil, ChainFamilyUnknown, TransportJsonRPC, 413, message))
-	require.False(t, ClassifyError(nil, ChainFamilyUnknown, TransportJsonRPC, 413, message).Retryable)
+	require.Same(t, RouterErrorNodeRefusedRequest, ClassifyError(nil, ChainFamilyUnknown, TransportJsonRPC, 413, message),
+		"a bare 413 is the node's own size limit, cannot serve here (MAG-5248 item 6)")
 }
 
 // The CometBFT rows and the batch row run before the revert row, so they read only a text a

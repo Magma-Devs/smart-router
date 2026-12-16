@@ -91,18 +91,26 @@ func TestRESTStatusRows(t *testing.T) {
 
 // TestRESTStatusRowsDoNotReachOtherTransports: the REST rows must not change JSON-RPC or gRPC.
 // The JSON-RPC sender prefixes "HTTP <status>: " to the message of a non-2xx reply, which is the
-// string a shared HTTPStatusContains row would match, so that is what is asserted here.
+// string a shared HTTPStatusContains row would match, so that is what is asserted here. JSON-RPC
+// reads its own status rows (jsonRPCStatusMessageMappings, MAG-5248 item 6), not REST's.
 func TestRESTStatusRowsDoNotReachOtherTransports(t *testing.T) {
-	unchanged := map[int]*RouterError{
+	grpcUnchanged := map[int]*RouterError{
 		400: RouterErrorUnknown, 402: RouterErrorUnknown, 403: RouterErrorUnknown, 406: RouterErrorUnknown,
 		407: RouterErrorUnknown, 408: RouterErrorUnknown, 409: RouterErrorUnknown, 410: RouterErrorUnknown,
 		422: RouterErrorUnknown, 451: RouterErrorUnknown,
 		401: RouterErrorNodeUnauthorized, 404: RouterErrorNodeEndpointNotFound,
 		505: RouterErrorUnknown, 599: RouterErrorUnknown,
 	}
-	for status, want := range unchanged {
+	jsonRPC := map[int]*RouterError{
+		400: RouterErrorNodeUnrecognizedError, 402: RouterErrorNodeAccessDenied, 403: RouterErrorNodeAccessDenied,
+		406: RouterErrorNodeUnrecognizedError, 407: RouterErrorNodeUnrecognizedError, 408: RouterErrorNodeServiceUnavailable,
+		409: RouterErrorNodeUnrecognizedError, 410: RouterErrorNodeUnrecognizedError, 422: RouterErrorNodeUnrecognizedError,
+		451: RouterErrorNodeUnrecognizedError, 401: RouterErrorNodeUnauthorized, 404: RouterErrorNodeEndpointNotFound,
+		505: RouterErrorNodeUnlistedServerError, 599: RouterErrorNodeUnlistedServerError,
+	}
+	for status, want := range grpcUnchanged {
 		msg := fmt.Sprintf("HTTP %d: malformed JSON-RPC response: body is not valid JSON", status)
-		require.Same(t, want, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, status, msg), "JSON-RPC %d", status)
+		require.Same(t, jsonRPC[status], ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, status, msg), "JSON-RPC %d", status)
 		require.Same(t, want, ClassifyError(nil, ChainFamilyUnknown, TransportGRPC, status, msg), "gRPC %d", status)
 	}
 }
@@ -162,22 +170,28 @@ func TestRESTUnlistedServerErrorMayHaveReachedTheNode(t *testing.T) {
 		"a row on the body still decides before the status")
 }
 
-// TestRESTMessageRowsBeatTheStatusRow: the status code is the FALLBACK, never the specialisation.
-// With the status rows declared first, a body that said "method not allowed" or "route not found"
-// under a generic 400 was reclassified as a plain bad request and lost its unsupported-method
-// verdict — which chainlib.IsUnsupportedMethodError reads on the protocol-error path.
-func TestRESTMessageRowsBeatTheStatusRow(t *testing.T) {
+// TestRESTRouteRefusalTextIsReadByItsStatus: a body that names a missing route or a disallowed
+// method has no row of its own on REST, so its status decides it. A row on the body still
+// decides before the status (TestRESTUnlistedServerErrorMayHaveReachedTheNode), but none reads these
+// words.
+func TestRESTRouteRefusalTextIsReadByItsStatus(t *testing.T) {
 	cases := []struct {
 		status int
 		body   string
 		want   *RouterError
 	}{
-		{400, `{"message":"method not allowed"}`, RouterErrorNodeMethodNotAllowed},
-		{400, "route not found", RouterErrorNodeEndpointNotFound},
-		{400, `{"message":"endpoint not found"}`, RouterErrorNodeEndpointNotFound},
-		{403, "route not found", RouterErrorNodeEndpointNotFound},
-		{422, `{"ok":false,"error":"path not found"}`, RouterErrorNodeEndpointNotFound},
-		// and a body with nothing specific still falls through to the status row
+		{404, "route not found", RouterErrorNodeDataNotHeld},
+		{404, `{"message":"endpoint not found"}`, RouterErrorNodeDataNotHeld},
+		{500, "route not found", RouterErrorNodeInternalError},
+		{500, `{"message":"method not allowed"}`, RouterErrorNodeInternalError},
+		{400, `{"message":"method not allowed"}`, RouterErrorUserInvalidRequest},
+		{400, "route not found", RouterErrorUserInvalidRequest},
+		{400, `{"message":"endpoint not found"}`, RouterErrorUserInvalidRequest},
+		{405, "route not found", RouterErrorNodeMethodNotAllowed},
+		{405, `{"message":"method not allowed"}`, RouterErrorNodeMethodNotAllowed},
+		{403, "route not found", RouterErrorNodeAccessDenied},
+		{422, `{"ok":false,"error":"path not found"}`, RouterErrorUserInvalidParams},
+		// and a body with nothing specific reads the same
 		{400, `{"message":"The request you sent was invalid in some way."}`, RouterErrorUserInvalidRequest},
 		{403, `<!DOCTYPE html><html>blocked</html>`, RouterErrorNodeAccessDenied},
 	}
@@ -186,6 +200,16 @@ func TestRESTMessageRowsBeatTheStatusRow(t *testing.T) {
 			require.Same(t, tc.want, ClassifyError(nil, ChainFamilyUnknown, TransportREST, tc.status, tc.body))
 		})
 	}
+
+	// What each verdict does with the request and the endpoint.
+	notHeld := ClassifyError(nil, ChainFamilyUnknown, TransportREST, 404, "route not found")
+	require.True(t, notHeld.Retryable, "a 404 is asked of another provider")
+	require.False(t, notHeld.EndpointAtFault(), "and does not blame the endpoint")
+	internal := ClassifyError(nil, ChainFamilyUnknown, TransportREST, 500, "route not found")
+	require.True(t, internal.Retryable, "a 500 is asked of another provider")
+	require.True(t, internal.EndpointAtFault(), "and blames the endpoint")
+	require.False(t, ClassifyError(nil, ChainFamilyUnknown, TransportREST, 400, "route not found").Retryable,
+		"a 400 is the caller's: not asked again")
 }
 
 // TestRESTUnknownBlockIsGatedOnThe400: "unknown block" is two common English words, and on REST the

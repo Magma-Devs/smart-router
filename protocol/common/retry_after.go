@@ -104,6 +104,20 @@ func retryAfterReferenceTime(h http.Header, now time.Time) time.Time {
 	return now
 }
 
+// RefusedForRate reports whether err, a transport's error for one request, is the upstream
+// refusing the router for asking too fast, in either shape it takes: a typed 429
+// (StatusCodeError429, which RateLimited and WithRetryAfter put in the chain), or a server's HTTP/2
+// ENHANCE_YOUR_CALM, a stream reset or a GOAWAY that carries no status at all and that only the
+// connection rows read as a rate limit (DetectConnectionError, MAG-5487). The client relay path and
+// the router's own head and verification reads both ask this, so a server asking the router to slow
+// down holds the url off on either path instead of failing it on one (MAG-5866).
+func RefusedForRate(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, StatusCodeError429) || DetectConnectionError(err).IsRateLimited()
+}
+
 // RateLimited types err as an upstream rate refusal carrying retryAfter, for transports
 // where WithRetryAfter's HTTP-header form does not apply (gRPC metadata, WS handshakes).
 // The sentinel lands in the chain, so errors.Is(result, StatusCodeError429) holds, and

@@ -2506,6 +2506,19 @@ func (csm *ConsumerSessionManager) GetSessions(ctx context.Context, wantedProvid
 			// get the endpoint we got: the only one returned, since we asked with getAllEndpoints=false
 			endpoint := endpoints[0]
 			if pickMode == endpointPickLendDisabled {
+				// A write that already has a copy on a provider in rotation is not lent an endpoint out
+				// of rotation as its last chance, whether it is switched off or held by a state reason
+				// (head-stalled, which leaves it switched on): something else serves it, and a write
+				// goes to every provider in rotation, not to one taken out (MAG-6080). Selection picks
+				// a primary whose endpoints are all out while it is still in the valid list, blocks it
+				// on finding them out, and asks for one more provider; the blocked list's last chance
+				// handed that same primary back. A write with every primary of its route ejected is
+				// broadcast instead (ejectedPrimary), and one with no copy yet keeps its last chance.
+				// An endpoint usable again (a stale block) is served as before.
+				if sessionWithProvider.lastChance && stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS && len(sessions) > 0 && !endpoint.endpoint.IsUsable() {
+					tempIgnoredProviders.providers[providerAddress] = struct{}{}
+					continue
+				}
 				if snap := endpoint.endpoint.HealthSnapshot(); !snap.Enabled {
 					// An ejected primary of a write's broadcast is lent its endpoint whatever this
 					// request was lent before: the broadcast is the write's one send.
@@ -4364,6 +4377,14 @@ func (csm *ConsumerSessionManager) OnSessionCancelled(consumerSession *SingleCon
 // not session scoring, is what keeps traffic away from it (docs/RATE-LIMIT-HOLDOFF.md).
 func (csm *ConsumerSessionManager) OnSessionRateLimited(consumerSession *SingleConsumerSession, reason error) error {
 	return csm.releaseWithoutPenalty(consumerSession, reason, "OnSessionRateLimited")
+}
+
+// OnSessionNotScored releases a session whose endpoint gave a reply that leaves its score untouched:
+// an unknown reply, a refusal of the router, or a well-formed request it turned down (rulebook Part
+// I: "'Not scored' means none: the score is untouched"; common.UnscoredReply). No availability or
+// latency sample lands, and the session's consecutive errors are neither added to nor cleared.
+func (csm *ConsumerSessionManager) OnSessionNotScored(consumerSession *SingleConsumerSession, reason error) error {
+	return csm.releaseWithoutPenalty(consumerSession, reason, "OnSessionNotScored")
 }
 
 // OnSessionDataNotHeld releases a session whose endpoint answered that it does not hold the
