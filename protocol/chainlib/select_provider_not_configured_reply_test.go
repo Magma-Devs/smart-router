@@ -67,7 +67,7 @@ func TestListeners_ASelectedProviderThatIsNotConfiguredIsAClientError(t *testing
 
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			relay := &scriptedRelay{err: notConfiguredRelayError()}
+			relay := &recordingRelaySender{send: answeringWith(nil, notConfiguredRelayError())}
 			addrs := map[string]string{}
 			for _, apiInterface := range []string{spectypes.APIInterfaceJsonRPC, spectypes.APIInterfaceTendermintRPC, spectypes.APIInterfaceRest, spectypes.APIInterfaceGraphQL} {
 				addrs[apiInterface] = serveGoldenListener(t, ctx, apiInterface, relay)
@@ -90,7 +90,7 @@ func TestListeners_ASelectedProviderThatIsNotConfiguredIsAClientError(t *testing
 					text := string(respBody)
 
 					require.Equal(t, http.StatusBadRequest, resp.StatusCode, "a refused request is a client error: %s", text)
-					require.Contains(t, text, "Selected provider is not configured")
+					require.Contains(t, text, "Selected provider is not configured.")
 					for _, name := range configuredProviderNames {
 						require.NotContains(t, text, name, "the reply must not list the router's providers")
 					}
@@ -99,18 +99,26 @@ func TestListeners_ASelectedProviderThatIsNotConfiguredIsAClientError(t *testing
 					require.Contains(t, text, guid, "the body's guid is the header's")
 
 					switch req.apiInterface {
-					case spectypes.APIInterfaceJsonRPC:
+					case spectypes.APIInterfaceJsonRPC, spectypes.APIInterfaceTendermintRPC:
+						// The router's REQUEST_REFUSED (MAG-5247), under the caller's id; a Tendermint GET
+						// has none, so -1 (Part I R-C).
 						var reply struct {
 							ID    json.RawMessage `json:"id"`
 							Error struct {
-								Code    int    `json:"code"`
-								Message string `json:"message"`
+								Code    int               `json:"code"`
+								Message string            `json:"message"`
+								Data    map[string]string `json:"data"`
 							} `json:"error"`
 						}
 						require.NoError(t, json.Unmarshal(respBody, &reply))
-						require.Equal(t, "42", string(reply.ID), "the caller's id")
-						require.Equal(t, -32000, reply.Error.Code)
-						require.Equal(t, "Selected provider is not configured", reply.Error.Message)
+						wantID := "42"
+						if req.method == http.MethodGet {
+							wantID = "-1"
+						}
+						require.Equal(t, wantID, string(reply.ID), "the caller's id")
+						require.Equal(t, RouterReplyRequestRefused.Code, reply.Error.Code)
+						require.Equal(t, "Selected provider is not configured.", reply.Error.Message)
+						require.Equal(t, map[string]string{"router_error": RouterReplyRequestRefused.Name, "guid": guid}, reply.Error.Data)
 					case spectypes.APIInterfaceGraphQL:
 						var reply map[string]json.RawMessage
 						require.NoError(t, json.Unmarshal(respBody, &reply))
@@ -121,7 +129,7 @@ func TestListeners_ASelectedProviderThatIsNotConfiguredIsAClientError(t *testing
 						}
 						require.NoError(t, json.Unmarshal(reply["errors"], &errorsList))
 						require.Len(t, errorsList, 1)
-						require.Equal(t, "Selected provider is not configured", errorsList[0].Message)
+						require.Equal(t, "Selected provider is not configured.", errorsList[0].Message)
 						require.Equal(t, "REQUEST_REFUSED", errorsList[0].Extensions["code"])
 						require.Equal(t, guid, errorsList[0].Extensions["guid"])
 					}
@@ -139,7 +147,7 @@ func TestListeners_AnUnavailableSelectedProviderKeepsTheServerReply(t *testing.T
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	relay := &scriptedRelay{err: utils.FormatError("Selected provider not available", routersession.SelectedProviderUnavailableError)}
+	relay := &recordingRelaySender{send: answeringWith(nil, utils.FormatError("Selected provider not available", routersession.SelectedProviderUnavailableError))}
 	addr := serveGoldenListener(t, ctx, spectypes.APIInterfaceJsonRPC, relay)
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+"/", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}`))
@@ -154,7 +162,8 @@ func TestListeners_AnUnavailableSelectedProviderKeepsTheServerReply(t *testing.T
 // gRPC gives a wrong request INVALID_ARGUMENT. A plain error, which every other relay failure
 // returns, reaches the client as Unknown.
 func TestGrpcChainListener_ASelectedProviderThatIsNotConfiguredIsInvalidArgument(t *testing.T) {
-	sender := &stubRelaySender{parser: grpcParserWithSubscription(), sendErr: notConfiguredRelayError()}
+	sender := newGrpcRelay()
+	sender.send = answeringWith(nil, notConfiguredRelayError())
 	addr := startTestGrpcListener(t, sender)
 
 	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -171,7 +180,7 @@ func TestGrpcChainListener_ASelectedProviderThatIsNotConfiguredIsInvalidArgument
 	st, ok := status.FromError(err)
 	require.True(t, ok, "a gRPC status: %v", err)
 	require.Equal(t, codes.InvalidArgument, st.Code())
-	require.Equal(t, "Selected provider is not configured", st.Message())
+	require.Equal(t, "Selected provider is not configured.", st.Message())
 	for _, name := range configuredProviderNames {
 		require.NotContains(t, st.Message(), name)
 	}
@@ -188,7 +197,7 @@ func TestGraphQLListener_ARefusedPinnedWriteSaysNotSent(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	refused := &common.RelayResult{Reply: &pairingtypes.RelayReply{Metadata: []pairingtypes.Metadata{{Name: common.WRITE_OUTCOME_HEADER_NAME, Value: "not_sent"}}}}
-	relay := &scriptedRelay{result: refused, err: notConfiguredRelayError()}
+	relay := &recordingRelaySender{send: answeringWith(refused, notConfiguredRelayError())}
 	addr := serveGoldenListener(t, ctx, spectypes.APIInterfaceGraphQL, relay)
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+"/graphql", strings.NewReader(`{"query":"mutation { executeTransaction(transactionDataBcs: \"AA==\", signatures: []) { digest } }"}`))

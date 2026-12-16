@@ -20,6 +20,7 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest/fixture"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
@@ -119,7 +120,7 @@ type broadcastRefusalPath struct {
 func tendermintBroadcast(request string) broadcastRefusalPath {
 	return broadcastRefusalPath{
 		apiInterface: spectypes.APIInterfaceTendermintRPC,
-		spec:         chainlib.CreateMockCosmosBroadcastSpec("COSMOSREFUSE", spectypes.APIInterfaceTendermintRPC),
+		spec:         fixture.CreateMockCosmosBroadcastSpec("COSMOSREFUSE", spectypes.APIInterfaceTendermintRPC),
 		body:         []byte(request),
 	}
 }
@@ -127,7 +128,7 @@ func tendermintBroadcast(request string) broadcastRefusalPath {
 func tronBroadcast(path, request string) broadcastRefusalPath {
 	return broadcastRefusalPath{
 		apiInterface: spectypes.APIInterfaceRest,
-		spec:         chainlib.CreateMockTronSpec("TRONREFUSE"),
+		spec:         fixture.CreateMockTronSpec("TRONREFUSE"),
 		url:          path,
 		body:         []byte(request),
 	}
@@ -136,7 +137,7 @@ func tronBroadcast(path, request string) broadcastRefusalPath {
 func grpcBroadcast() broadcastRefusalPath {
 	return broadcastRefusalPath{
 		apiInterface: spectypes.APIInterfaceGrpc,
-		spec:         chainlib.CreateMockCosmosBroadcastSpec("COSMOSREFUSEG", spectypes.APIInterfaceGrpc),
+		spec:         fixture.CreateMockCosmosBroadcastSpec("COSMOSREFUSEG", spectypes.APIInterfaceGrpc),
 		url:          grpcBroadcastMethod,
 		body:         grpcBroadcastRequest,
 	}
@@ -375,7 +376,7 @@ func captureErrorVerdicts(t *testing.T, chainID string) func() []string {
 	t.Helper()
 	var mu sync.Mutex
 	var names []string
-	common.SetErrorMetricsCallback(func(_ uint32, errorName string, _ string, _ bool, errorChainID string) {
+	common.SetErrorMetricsCallback(func(_ uint32, errorName string, _ string, _ bool, errorChainID string, _ string, _ common.ErrorSource) {
 		if errorChainID != chainID {
 			return
 		}
@@ -428,8 +429,10 @@ func TestBroadcastRefusal_FanOut(t *testing.T) {
 		// Every node refuses: the client gets the first refusal as the node sent it, flagged.
 		{name: "every node refuses broadcast_tx_sync", path: syncPath, first: []byte(tmSyncSequence), later: []byte(tmSyncInMempool), wantReply: []byte(tmSyncSequence), wantNodeErrorFlag: true, wantVerdict: "CHAIN_INVALID_SEQUENCE", wantFirstRefusals: 3},
 		{name: "every node refuses broadcast_tx_commit", path: commitPath, first: []byte(tmCommitRefused), later: []byte(tmCommitRefused), wantReply: []byte(tmCommitRefused), wantNodeErrorFlag: true, wantVerdict: "CHAIN_INVALID_SEQUENCE", wantFirstRefusals: 3},
-		{name: "every node refuses BroadcastTx", path: grpcBroadcast(), first: grpcBroadcastSequence, later: grpcBroadcastInMempool, wantReply: grpcBroadcastSequence, wantNodeErrorFlag: true, wantVerdict: "CHAIN_INVALID_SEQUENCE", wantFirstRefusals: 3},
-		{name: "every node refuses BroadcastTx, the log naming a url", path: grpcBroadcast(), first: grpcBroadcastNamingAURL, later: grpcBroadcastInMempool, wantReply: grpcBroadcastNamingAURL, wantNodeErrorFlag: true, wantVerdict: "CHAIN_INVALID_SIGNATURE", wantFirstRefusals: 3},
+		// A refusal beside a code 19 (already in the mempool): the write is accepted, so the client
+		// gets the code-19 copy, as the node's answer.
+		{name: "BroadcastTx refused, then code 19", path: grpcBroadcast(), first: grpcBroadcastSequence, later: grpcBroadcastInMempool, wantReply: grpcBroadcastInMempool, wantNodeErrorFlag: false, wantVerdict: "CHAIN_INVALID_SEQUENCE", wantFirstRefusals: 3},
+		{name: "BroadcastTx refused with the log naming a url, then code 19", path: grpcBroadcast(), first: grpcBroadcastNamingAURL, later: grpcBroadcastInMempool, wantReply: grpcBroadcastInMempool, wantNodeErrorFlag: false, wantVerdict: "CHAIN_INVALID_SIGNATURE", wantFirstRefusals: 3},
 		{name: "every node refuses broadcasttransaction", path: tronTx, first: []byte(tronTxSigError), later: []byte(tronTxDuplicate), wantReply: []byte(tronTxSigError), wantNodeErrorFlag: true, wantVerdict: "CHAIN_INVALID_SIGNATURE", wantFirstRefusals: 3},
 		{name: "every node refuses broadcasthex", path: tronHex, first: []byte(tronHexDuplicate), later: []byte(tronHexSigError), wantReply: []byte(tronHexDuplicate), wantNodeErrorFlag: true, wantVerdict: "CHAIN_TX_ALREADY_KNOWN", wantFirstRefusals: 3},
 		{name: "every node answers P2P broadcast failed", path: tronHex, first: []byte(tronHexP2PFailed), later: []byte(tronHexP2PFailed), wantReply: []byte(tronHexP2PFailed), wantNodeErrorFlag: true, wantVerdict: "CHAIN_TX_ALREADY_KNOWN", wantFirstRefusals: 3},

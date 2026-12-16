@@ -2,16 +2,14 @@ package performance_test
 
 import (
 	"context"
-	"net"
 	"testing"
 	"time"
 
-	"github.com/magma-Devs/smart-router/ecosystem/cache"
 	"github.com/magma-Devs/smart-router/ecosystem/cache/core"
+	"github.com/magma-Devs/smart-router/internal/testutil/cachetest"
 	"github.com/magma-Devs/smart-router/protocol/performance"
 	relaytypes "github.com/magma-Devs/smart-router/types/relay"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -20,32 +18,8 @@ import (
 // round-trip through the hand-written JSON wire codec end to end, and that a cache backend
 // predating the RPCs is surfaced as an error rather than a fabricated "unclaimed".
 
-func startStickyCacheGRPC(t *testing.T, srv relaytypes.RelayerCacheServer) *performance.Cache {
-	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	s := grpc.NewServer()
-	relaytypes.RegisterRelayerCacheServer(s, srv)
-	go func() { _ = s.Serve(lis) }()
-	t.Cleanup(s.Stop)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	c, err := performance.InitCache(ctx, lis.Addr().String())
-	require.NoError(t, err)
-	require.Eventually(t, c.CacheActive, 5*time.Second, 10*time.Millisecond)
-	return c
-}
-
-func newStickyCacheServer(t *testing.T) *cache.RelayerCacheServer {
-	t.Helper()
-	cs := &cache.CacheServer{CacheMaxCost: 1 << 20}
-	cs.InitCache(context.Background(), time.Hour, time.Second, time.Second, time.Hour, "disabled", 1, 1)
-	return &cache.RelayerCacheServer{CacheServer: cs}
-}
-
 func TestStickySession_RoundTripOverGRPC(t *testing.T) {
-	client := startStickyCacheGRPC(t, newStickyCacheServer(t))
+	client := cachetest.Serve(t, cachetest.NewServer(t, cachetest.TTLs{Finalized: time.Hour, NonFinalized: time.Second, NodeErrors: time.Second}))
 	ctx := context.Background()
 
 	_, found, err := client.GetStickySession(ctx, "ETH1", "jsonrpc", "base", "digest-1")
@@ -67,9 +41,9 @@ func TestStickySession_RoundTripOverGRPC(t *testing.T) {
 
 // The requirement itself: two routers sharing one backend resolve a session id to one upstream.
 func TestStickySession_TwoRoutersAgreeOnOneUpstream(t *testing.T) {
-	srv := newStickyCacheServer(t)
-	podA := startStickyCacheGRPC(t, srv)
-	podB := startStickyCacheGRPC(t, srv)
+	srv := cachetest.NewServer(t, cachetest.TTLs{Finalized: time.Hour, NonFinalized: time.Second, NodeErrors: time.Second})
+	podA := cachetest.Serve(t, srv)
+	podB := cachetest.Serve(t, srv)
 	ctx := context.Background()
 
 	// Pod A sees the session first and claims its own optimizer pick.
@@ -95,7 +69,7 @@ func TestStickySession_TwoRoutersAgreeOnOneUpstream(t *testing.T) {
 // Under the fail-closed contract the caller turns that into a refused request; a silent
 // fallback to per-pod affinity would be the split the feature exists to remove.
 func TestStickySession_LegacyBackendIsUnimplementedNotSilent(t *testing.T) {
-	client := startStickyCacheGRPC(t, relaytypes.UnimplementedRelayerCacheServer{})
+	client := cachetest.Serve(t, relaytypes.UnimplementedRelayerCacheServer{})
 	ctx := context.Background()
 
 	_, _, err := client.GetStickySession(ctx, "ETH1", "jsonrpc", "base", "digest-1")
@@ -120,4 +94,81 @@ func TestStickySession_TypedNilCacheIsSafe(t *testing.T) {
 	_, err = backend.SetStickySessionIfAbsent(context.Background(), "ETH1", "jsonrpc", "base", "id",
 		core.StickyPin{Provider: "node-a"}, time.Minute)
 	require.ErrorIs(t, err, performance.NotInitializedError)
+}
+
+// How long the registry still holds a claim, and whether a write created it, reach the session
+// manager's registry through the real hop: store, cache server, JSON wire, cache client, adapter
+// (MAG-4128). A pod trusts its copy of a claim for the remaining life it is handed here.
+func TestStickySession_TimeLeftAndCreatedReachTheRouter(t *testing.T) {
+	srv := cachetest.NewServer(t, cachetest.TTLs{Finalized: time.Hour, NonFinalized: time.Second, NodeErrors: time.Second})
+	podA := performance.NewCacheStickyStore(cachetest.Serve(t, srv))
+	podB := performance.NewCacheStickyStore(cachetest.Serve(t, srv))
+	ctx := context.Background()
+	const lifetime = 30 * time.Minute
+
+	winner, _, left, created, err := podA.PublishIfAbsent(ctx, "ETH1", "jsonrpc", "base", "digest-1", "node-a", 1, lifetime)
+	require.NoError(t, err)
+	require.Equal(t, "node-a", winner)
+	require.True(t, created, "pod A's write stored the claim")
+	require.Greater(t, left, lifetime-time.Minute)
+	require.LessOrEqual(t, left, lifetime)
+
+	// Pod B names the same upstream, and still created nothing.
+	winner, _, left, created, err = podB.PublishIfAbsent(ctx, "ETH1", "jsonrpc", "base", "digest-1", "node-a", 1, lifetime)
+	require.NoError(t, err)
+	require.Equal(t, "node-a", winner)
+	require.False(t, created)
+	require.Greater(t, left, lifetime-time.Minute)
+	require.LessOrEqual(t, left, lifetime)
+
+	_, _, left, found, err := podB.Fetch(ctx, "ETH1", "jsonrpc", "base", "digest-1")
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Greater(t, left, lifetime-time.Minute)
+	require.LessOrEqual(t, left, lifetime)
+}
+
+// olderStickyServer is a cache server built before MAG-4128: its sticky replies carry neither the
+// remaining life nor whether the write created the claim.
+type olderStickyServer struct {
+	relaytypes.RelayerCacheServer
+}
+
+func (s olderStickyServer) GetStickySession(ctx context.Context, req *relaytypes.StickySessionGet) (*relaytypes.StickySessionReply, error) {
+	reply, err := s.RelayerCacheServer.GetStickySession(ctx, req)
+	if reply != nil {
+		reply.TtlMs, reply.Created = 0, false
+	}
+	return reply, err
+}
+
+func (s olderStickyServer) SetStickySession(ctx context.Context, req *relaytypes.StickySessionSet) (*relaytypes.StickySessionReply, error) {
+	reply, err := s.RelayerCacheServer.SetStickySession(ctx, req)
+	if reply != nil {
+		reply.TtlMs, reply.Created = 0, false
+	}
+	return reply, err
+}
+
+// During an upgrade a new router can sit in front of an older cache server. The claim itself
+// still arrives, with no remaining life: the session manager reads zero as "not reported" and
+// judges the claim by its epoch, as it did before the fields existed.
+func TestStickySession_AnOlderCacheServerReportsNoTimeLeft(t *testing.T) {
+	srv := cachetest.NewServer(t, cachetest.TTLs{Finalized: time.Hour, NonFinalized: time.Second, NodeErrors: time.Second})
+	pod := performance.NewCacheStickyStore(cachetest.Serve(t, olderStickyServer{srv}))
+	ctx := context.Background()
+
+	winner, epoch, left, created, err := pod.PublishIfAbsent(ctx, "ETH1", "jsonrpc", "base", "digest-1", "node-a", 4, 30*time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, "node-a", winner)
+	require.EqualValues(t, 4, epoch)
+	require.Zero(t, left)
+	require.False(t, created)
+
+	claimed, epoch, left, found, err := pod.Fetch(ctx, "ETH1", "jsonrpc", "base", "digest-1")
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, "node-a", claimed)
+	require.EqualValues(t, 4, epoch)
+	require.Zero(t, left)
 }

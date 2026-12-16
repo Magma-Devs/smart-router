@@ -12,6 +12,7 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
@@ -51,7 +52,7 @@ func TestNodeRefusal_AskedOfAPeerBeforeFailingTheCaller_MAG2771(t *testing.T) {
 	require.NoError(t, err)
 
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, "ETH1", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
+	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, "ETH1", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
 	if closeServer != nil {
 		defer closeServer()
 	}
@@ -172,7 +173,7 @@ func TestNodeRefusal_EveryProviderRefuses_TheCallerGetsTheRefusal_MAG2771(t *tes
 	require.NoError(t, err)
 
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, "ETH1", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
+	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, "ETH1", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
 	if closeServer != nil {
 		defer closeServer()
 	}
@@ -201,7 +202,7 @@ func TestNodeRefusal_UnlistedMethodRefusalIsFinal_MAG2771(t *testing.T) {
 	require.NoError(t, err)
 
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, "ETH1", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
+	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, "ETH1", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
 	if closeServer != nil {
 		defer closeServer()
 	}
@@ -239,7 +240,7 @@ func TestNodeRefusal_ThePeersTerminalAnswerReachesTheCaller_MAG2771(t *testing.T
 	require.NoError(t, err)
 
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, "ETH1", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
+	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, "ETH1", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
 	if closeServer != nil {
 		defer closeServer()
 	}
@@ -308,10 +309,19 @@ func classifyLikeTheJSONRPCSender(t *testing.T, chainParser chainlib.ChainParser
 // the refuser is never asked first tests nothing.
 func newRefusalTestServer(t *testing.T, chainParser chainlib.ChainParser, logs *metrics.RPCConsumerLogs, refuser, peer refusalReply) (*[2]int64, *RPCSmartRouterServer) {
 	t.Helper()
+	hits, server, _ := newRefusalTestServerForChain(t, "ETH1", chainParser, logs, refuser, peer)
+	return hits, server
+}
+
+// newRefusalTestServerForChain is newRefusalTestServer for another JSON-RPC chain. It also returns
+// the refuser's and the peer's endpoints, whose health a test can read.
+func newRefusalTestServerForChain(t *testing.T, chainID string, chainParser chainlib.ChainParser, logs *metrics.RPCConsumerLogs, refuser, peer refusalReply) (*[2]int64, *RPCSmartRouterServer, [2]*routersession.Endpoint) {
+	t.Helper()
 	ctx := context.Background()
 	hits := &[2]int64{}
-	rpcEndpoint := &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC}
-	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "ETH1")
+	var endpoints [2]*routersession.Endpoint
+	rpcEndpoint := &routersession.RPCEndpoint{ChainID: chainID, ApiInterface: spectypes.APIInterfaceJsonRPC}
+	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, chainID)
 	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 
 	tiers := []map[uint64]*routersession.ConsumerSessionsWithProvider{{}, {}}
@@ -330,6 +340,7 @@ func newRefusalTestServer(t *testing.T, chainParser chainlib.ChainParser, logs *
 		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL}, 5, "")
 		require.NoError(t, err)
 		endpoint := &routersession.Endpoint{NetworkAddress: upstream.URL, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
+		endpoints[i] = endpoint
 		provider := routersession.NewConsumerSessionWithProvider(upstreamCfg.name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
 		tiers[i][uint64(i)] = provider
@@ -342,7 +353,7 @@ func newRefusalTestServer(t *testing.T, chainParser chainlib.ChainParser, logs *
 		consistencyConfig:  relaycore.DefaultConsistencyValidationConfig(),
 		sessionManager:     csm,
 		rpcSmartRouterLogs: logs,
-	}
+	}, endpoints
 }
 
 // refusalTestRequest is the request every case sends unless it says otherwise: a method the spec lists.

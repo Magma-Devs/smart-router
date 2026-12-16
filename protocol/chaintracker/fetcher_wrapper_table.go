@@ -35,6 +35,20 @@ func CustomFetcherWrapperChainIDs() map[string]FetcherWrapperKind {
 	return out
 }
 
+// SVMHeadMethod is the method the Solana-family wrapper reads the head with (SVMChainTracker).
+const SVMHeadMethod = "getLatestBlockhash"
+
+// CustomHeadMethod is the method a chain's custom wrapper reads the head with, for a chain that
+// does not poll through the spec's GET_BLOCKNUM directive (PollsHeadBySpecDirective). A node url
+// whose methods list leaves it out has no head the router can poll (MAG-5861).
+func CustomHeadMethod(chainID string) (string, bool) {
+	switch fetcherWrapperKindByChainID[chainID] {
+	case FetcherWrapperSVM:
+		return SVMHeadMethod, true
+	}
+	return "", false
+}
+
 // PollsHeadBySpecDirective reports whether a chain's tracker reads the head through the
 // spec's GET_BLOCKNUM directive (the default wrapper). A chain with a custom wrapper sends
 // its own fixed request instead, so a url of such a chain can be tracked even when the

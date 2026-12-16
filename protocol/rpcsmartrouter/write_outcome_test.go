@@ -94,6 +94,12 @@ func TestMayHaveReachedNodeClassification(t *testing.T) {
 		// the request: the deadline case one hop further out.
 		{common.RouterErrorNodeGatewayTimeout, true},
 		{common.RouterErrorNodeBadGateway, true},
+		// The node's own answers that the transaction may still land, or is already in its mempool or
+		// on chain, which may be this very write (MAG-5232).
+		{common.RouterErrorNodeAborted, true},
+		{common.RouterErrorChainTxAlreadyKnown, true},
+		{common.RouterErrorChainStarknetDuplicateTx, true},
+		{common.RouterErrorChainBitcoinAlreadyInChain, true},
 
 		// Connect-phase failures do prove the request never left this process.
 		{common.RouterErrorConnectionRefused, false},
@@ -108,8 +114,11 @@ func TestMayHaveReachedNodeClassification(t *testing.T) {
 }
 
 // What the customer actually receives. The message travels to the client body verbatim — SendRelay
-// returns SendParsedRelay's error unwrapped, and the REST envelope carries err.Error() through
-// GetUniqueGuidResponseForError — so this pins the text end to end rather than trusting that chain.
+// returns SendParsedRelay's error unwrapped, and a listener that answers with the router's masked
+// error envelope carries err.Error() through GetUniqueGuidResponseForError — so this pins the text
+// end to end rather than trusting that chain. REST no longer sends this text: its OUTCOME_UNKNOWN
+// envelope carries Part I's sentence (chainlib.UnknownWriteMessage, MAG-5255), and this text stays
+// the router's own account in relay_end (TestUnclearWriteSaysWhy).
 //
 // It also guards the redaction step: that function runs every client-facing error through
 // RedactSecrets, and a message mangled there would reach the customer mangled.

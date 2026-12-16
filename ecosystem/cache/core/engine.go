@@ -189,7 +189,7 @@ func (e *Engine) getRelayInner(ctx context.Context, relayCacheGet *relaytypes.Re
 		utils.FormatDebug("returning response",
 			utils.Attribute{Key: "cache_source", Value: cacheSource},
 			utils.Attribute{Key: "hash", Value: "nil"},
-			utils.Attribute{Key: "response_data", Value: parser.CapStringLen(string(cacheVal.Response.Data))},
+			utils.Attribute{Key: "response_data", Value: parser.CapForDebugLine(cacheVal.Response.Data)},
 		)
 		return cacheVal.ToCacheReply(), nil
 	}
@@ -197,7 +197,7 @@ func (e *Engine) getRelayInner(ctx context.Context, relayCacheGet *relaytypes.Re
 		utils.FormatDebug("returning response",
 			utils.Attribute{Key: "cache_source", Value: cacheSource},
 			utils.Attribute{Key: "hash", Value: "match"},
-			utils.Attribute{Key: "response_data", Value: parser.CapStringLen(string(cacheVal.Response.Data))},
+			utils.Attribute{Key: "response_data", Value: parser.CapForDebugLine(cacheVal.Response.Data)},
 		)
 		return cacheVal.ToCacheReply(), nil
 	}
@@ -325,7 +325,7 @@ func (e *Engine) SetRelay(ctx context.Context, relayCacheSet *relaytypes.RelayCa
 		utils.Attribute{Key: "cacheKey", Value: cacheKey},
 		utils.Attribute{Key: "finalized", Value: relayCacheSet.Finalized},
 		utils.Attribute{Key: "requested_block", Value: relayCacheSet.RequestedBlock},
-		utils.Attribute{Key: "response_data", Value: parser.CapStringLen(string(relayCacheSet.Response.Data))},
+		utils.Attribute{Key: "response_data", Value: parser.CapForDebugLine(relayCacheSet.Response.Data)},
 		utils.Attribute{Key: "requestHash", Value: string(relayCacheSet.BlockHash)},
 		utils.Attribute{Key: "latestKnownBlock", Value: latestKnownBlock},
 		utils.Attribute{Key: "IsNodeError", Value: relayCacheSet.IsNodeError},

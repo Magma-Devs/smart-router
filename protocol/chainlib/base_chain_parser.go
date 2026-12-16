@@ -277,8 +277,12 @@ func (bcp *BaseChainParser) SeparateAddonsExtensions(ctx context.Context, suppor
 				extensions = append(extensions, supportedToCheck)
 				continue
 			}
-			// neither is an error
-			err = utils.FormatError("invalid supported to check, is neither an addon or an extension", err,
+			// Neither is an error, but not one to log here, on every call: the caller decides
+			// what it costs (MAG-5731). Verification warns about a node url's name once per
+			// pass ("ignoring a node url add-on this spec does not define"), and the url
+			// serves without it. The relay-time extension-override header logs a name it
+			// drops at debug. Other callers return the error.
+			err = utils.FormatErrorSilent("invalid supported to check, is neither an addon or an extension", err,
 				utils.Attribute{Key: "spec", Value: bcp.spec.Index},
 				utils.Attribute{Key: "supported", Value: supportedToCheck})
 		}
@@ -560,6 +564,21 @@ func (apip *BaseChainParser) defaultApiContainer(apiKey ApiKey) (*ApiContainer, 
 	return apiCont, nil
 }
 
+// DisabledMethodError is the parser's refusal of a request for a method the chain spec lists but
+// switches off (enabled: false), on every interface that parses one. Method is the spec entry's
+// name, one of a bounded set, and Err the refusal it wraps (common.APIDisabledError), word for word.
+// The router counts the refused request under Method on smartrouter_requests_outcome_total, as it
+// counts a gRPC call its gate refuses for a listed method (RejectedCallError), not as unparsed
+// (MAG-5250). A batch the parser refuses for one such element names that element.
+type DisabledMethodError struct {
+	Method string
+	Err    error
+}
+
+func (e *DisabledMethodError) Error() string { return e.Err.Error() }
+
+func (e *DisabledMethodError) Unwrap() error { return e.Err }
+
 // getSupportedApi fetches service api from spec by name
 func (apip *BaseChainParser) getSupportedApi(apiKey ApiKey) (*ApiContainer, error) {
 	// Guard that the GrpcChainParser instance exists
@@ -579,16 +598,23 @@ func (apip *BaseChainParser) getSupportedApi(apiKey ApiKey) (*ApiContainer, erro
 		return apip.defaultApiContainer(apiKey)
 	}
 
-	// Return an error if api is disabled
+	// Return an error if api is disabled: common.APIDisabledError, which the JSON-RPC and Tendermint
+	// RPC listeners refuse with 400 and REQUEST_REFUSED (MAG-5247), naming the method it switches off
+	// (DisabledMethodError).
 	if !apiCont.api.Enabled {
-		return nil, utils.FormatInfo("api is disabled", utils.Attribute{Key: "apiKey", Value: apiKey})
+		return nil, &DisabledMethodError{
+			Method: apiCont.api.Name,
+			Err:    utils.FormatLog("api is disabled", common.APIDisabledError, []utils.Attribute{{Key: "apiKey", Value: apiKey}}, utils.LOG_INFO),
+		}
 	}
 
 	return &apiCont, nil
 }
 
 // specEntry returns the spec's own entry for apiKey and the collection it came from, switched off
-// or not, and logs nothing. ok is false when the spec does not list it.
+// or not, and logs nothing. ok is false when the spec does not list it. An entry that only a
+// disabled collection declares comes back switched off with a nil collection, since that
+// collection is not served.
 func (apip *BaseChainParser) specEntry(apiKey ApiKey) (api *spectypes.Api, collection *spectypes.ApiCollection, ok bool) {
 	if apip == nil {
 		return nil, nil, false
@@ -674,6 +700,43 @@ func (apip *BaseChainParser) ApiNamesLike(name string) []string {
 	}
 	sort.Strings(like)
 	return like
+}
+
+// baseCollectionPaths is the internal paths the spec's enabled base collections (no add-on) serve
+// requests of connectionType on, sorted, the root written "/": the paths a request the router could
+// not place on a collection can be sent to (JSONRPCPathNotServedError).
+func (apip *BaseChainParser) baseCollectionPaths(connectionType string) []string {
+	if apip == nil {
+		return nil
+	}
+	apip.rwLock.RLock()
+	defer apip.rwLock.RUnlock()
+	var paths []string
+	for key := range apip.apiCollections {
+		if key.ConnectionType != connectionType || key.Addon != "" {
+			continue
+		}
+		path := key.InternalPath
+		if path == "" {
+			path = "/"
+		}
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	return paths
+}
+
+// hasRootBaseCollection reports whether an enabled base collection (no add-on) serves requests of
+// connectionType on the root, as it does on every spec but those whose collections all sit on
+// internal paths.
+func (apip *BaseChainParser) hasRootBaseCollection(connectionType string) bool {
+	if apip == nil {
+		return false
+	}
+	apip.rwLock.RLock()
+	defer apip.rwLock.RUnlock()
+	_, ok := apip.apiCollections[CollectionKey{ConnectionType: connectionType}]
+	return ok
 }
 
 func (apip *BaseChainParser) isValidInternalPath(path string) bool {
@@ -788,9 +851,9 @@ func (bcp *BaseChainParser) FinalityField() (path, finalValue string) {
 }
 
 // addServerApi stores apiContainer under key. An enabled api always replaces a disabled one
-// and a disabled one never replaces an enabled one, so a method that one collection disables
-// and another serves stays served whatever order the collections load in. Between two
-// entries of the same kind, overwrite decides.
+// and a disabled one never replaces an enabled one, so a method that one collection disables,
+// or that a disabled collection declares, and another collection serves stays served whatever
+// order the collections load in. Between two entries of the same kind, overwrite decides.
 func addServerApi(serverApis map[ApiKey]ApiContainer, key ApiKey, apiContainer ApiContainer, overwrite bool) {
 	if existing, ok := serverApis[key]; ok {
 		if existing.api.Enabled != apiContainer.api.Enabled {
@@ -802,6 +865,67 @@ func addServerApi(serverApis map[ApiKey]ApiContainer, key ApiKey, apiContainer A
 		}
 	}
 	serverApis[key] = apiContainer
+}
+
+// addCollectionApi stores one api of a collection under every key a request can look it up
+// by: on REST the pattern its path template compiles to; elsewhere its bare name, plus its name
+// on the collection's internal path when the collection has one. addServerApi settles a key
+// that two collections share, with overwrite for the keys the collection owns; the bare key
+// of a collection on an internal path keeps whichever collection set it first.
+func addCollectionApi(serverApis map[ApiKey]ApiContainer, api *spectypes.Api, collectionKey CollectionKey, rpcInterface string, overwrite bool) {
+	if rpcInterface == spectypes.APIInterfaceRest {
+		apiKey, apiContainer, err := newRestApiContainer(api, collectionKey)
+		if err != nil {
+			utils.FormatError("regex Compile api", err, utils.Attribute{Key: "apiName", Value: api.Name})
+			return
+		}
+		addServerApi(serverApis, apiKey, apiContainer, overwrite)
+		return
+	}
+	apiContainer := ApiContainer{
+		api:           api,
+		collectionKey: collectionKey,
+	}
+	bareKey := ApiKey{
+		Name:           api.Name,
+		ConnectionType: collectionKey.ConnectionType,
+	}
+	if collectionKey.InternalPath == "" {
+		addServerApi(serverApis, bareKey, apiContainer, overwrite)
+		return
+	}
+	// add another internal path entry so it can specifically be referenced
+	addServerApi(serverApis, ApiKey{
+		Name:           api.Name,
+		ConnectionType: collectionKey.ConnectionType,
+		InternalPath:   collectionKey.InternalPath,
+	}, apiContainer, overwrite)
+	// the bare key keeps whichever collection set it first
+	addServerApi(serverApis, bareKey, apiContainer, false)
+}
+
+// addDisabledCollectionApis stores the apis of a collection the spec disables as disabled
+// entries, under the keys addCollectionApi gives any api, so getSupportedApi refuses a method
+// that only this collection declares. Before, the lookup missed it and relayed it as a
+// Default- api (MAG-5931). getServiceApis calls it once every enabled collection is stored,
+// and it never overwrites: it only fills keys that no enabled collection declares, so an
+// entry an enabled collection made, served or switched off, stays exactly as it was.
+//
+// Each entry is a copy with Enabled false. The collection's own *Api is left alone: it is
+// usually enabled and shared with the collection it was inherited from (TEMPO's disabled
+// bundler collection holds ETH1's bundler apis), so switching it off in place would switch
+// the method off there too.
+func addDisabledCollectionApis(serverApis map[ApiKey]ApiContainer, apiCollection *spectypes.ApiCollection, rpcInterface string) {
+	collectionKey := CollectionKey{
+		ConnectionType: apiCollection.CollectionData.Type,
+		InternalPath:   apiCollection.CollectionData.InternalPath,
+		Addon:          apiCollection.CollectionData.AddOn,
+	}
+	for _, api := range apiCollection.Apis {
+		disabled := *api
+		disabled.Enabled = false
+		addCollectionApi(serverApis, &disabled, collectionKey, rpcInterface, false)
+	}
 }
 
 func getServiceApis(
@@ -824,11 +948,16 @@ func getServiceApis(
 	baseApis := map[string]map[baseApiKey]struct{}{}
 	subscriptionApis := map[string]struct{}{}
 	if spec.Enabled {
+		var disabledCollections []*spectypes.ApiCollection
 		for _, apiCollection := range spec.ApiCollections {
-			if !apiCollection.Enabled {
+			if apiCollection.CollectionData.ApiInterface != rpcInterface {
 				continue
 			}
-			if apiCollection.CollectionData.ApiInterface != rpcInterface {
+			if !apiCollection.Enabled {
+				// Not served: its internal path, parse directives, headers, verifications
+				// and extensions are never loaded, and it stays out of apiCollections. Only
+				// its apis are stored, below, once every enabled collection is in.
+				disabledCollections = append(disabledCollections, apiCollection)
 				continue
 			}
 			collectionKey := CollectionKey{
@@ -878,39 +1007,15 @@ func getServiceApis(
 			// defaultApiContainer, which relays the method as a cacheable single-provider read
 			// (MAG-4185). addServerApi keeps an enabled entry over a disabled one for the same key.
 			for _, api := range apiCollection.Apis {
-				if rpcInterface == spectypes.APIInterfaceRest {
-					apiKey, apiContainer, err := newRestApiContainer(api, collectionKey)
-					if err != nil {
-						utils.FormatError("regex Compile api", err, utils.Attribute{Key: "apiName", Value: api.Name})
-						continue
-					}
-					addServerApi(serverApis, apiKey, apiContainer, true)
-					continue
-				}
-				apiContainer := ApiContainer{
-					api:           api,
-					collectionKey: collectionKey,
-				}
-				bareKey := ApiKey{
-					Name:           api.Name,
-					ConnectionType: collectionKey.ConnectionType,
-				}
-				if apiCollection.CollectionData.InternalPath == "" {
-					addServerApi(serverApis, bareKey, apiContainer, true)
-					continue
-				}
-				// add another internal path entry so it can specifically be referenced
-				addServerApi(serverApis, ApiKey{
-					Name:           api.Name,
-					ConnectionType: collectionKey.ConnectionType,
-					InternalPath:   apiCollection.CollectionData.InternalPath,
-				}, apiContainer, true)
-				// the bare key keeps whichever collection set it first
-				addServerApi(serverApis, bareKey, apiContainer, false)
+				addCollectionApi(serverApis, api, collectionKey, rpcInterface, true)
 			}
 			for _, header := range apiCollection.Headers {
+				// Keyed lowercase: HandleHeaders lowercases the caller's header name before the
+				// lookup, and header names are case-insensitive, so a spec that writes
+				// "X-Block-Height" must match a caller's "x-block-height" (MAG-6299). The
+				// directive itself keeps the spec's spelling.
 				headers[ApiKey{
-					Name:           header.Name,
+					Name:           strings.ToLower(header.Name),
 					ConnectionType: collectionKey.ConnectionType,
 				}] = header
 			}
@@ -974,6 +1079,11 @@ func getServiceApis(
 				}
 			}
 			apiCollections[collectionKey] = apiCollection
+		}
+		// A method that only a disabled collection declares is refused like a disabled api,
+		// instead of missing the lookup and being relayed as a Default- api (MAG-5931).
+		for _, apiCollection := range disabledCollections {
+			addDisabledCollectionApis(serverApis, apiCollection, rpcInterface)
 		}
 	}
 	markPathsServingRoot(retInternalPaths, baseApis, subscriptionApis)
@@ -1177,6 +1287,20 @@ func (m *restApiMatcher) moreSpecificThan(exact bool, other *restApiMatcher, oth
 // the most specific one wins (see moreSpecificThan). The scan only stops early on a literal
 // name matching the path as sent, which nothing else can outrank.
 func matchSpecApiByName(name, connectionType string, serverApis map[ApiKey]ApiContainer) (*ApiContainer, bool) {
+	matched, ok, foundNameOnDifferentConnectionType := findSpecApiByName(name, connectionType, serverApis)
+	if !ok && foundNameOnDifferentConnectionType != "" { // its hard to notice when we have an API on only one connection type.
+		utils.FormatWarning("API was found on a different connection type", nil,
+			utils.Attribute{Key: "connection_type_found", Value: foundNameOnDifferentConnectionType},
+			utils.Attribute{Key: "connection_type_requested", Value: connectionType},
+			utils.LogAttr("requested_api", name),
+		)
+	}
+	return matched, ok
+}
+
+// findSpecApiByName is matchSpecApiByName without its log line: the match, and when there is none,
+// a connection type the name is served with instead ("" for none).
+func findSpecApiByName(name, connectionType string, serverApis map[ApiKey]ApiContainer) (*ApiContainer, bool, string) {
 	foundNameOnDifferentConnectionType := ""
 	trimmedName := trimOptionalTrailingSlash(name)
 	// Whether the request carried a trailing slash at all. When it did not, trimmedName is
@@ -1221,7 +1345,7 @@ func matchSpecApiByName(name, connectionType string, serverApis map[ApiKey]ApiCo
 			// A literal name matching the path as sent cannot be beaten: two distinct
 			// literal names cannot match one string, and every other candidate ranks lower.
 			matched := apiCont
-			return &matched, true
+			return &matched, true, ""
 		}
 		if best == nil || matcher.moreSpecificThan(exact, bestMatcher, bestExact) {
 			matched := apiCont
@@ -1230,14 +1354,7 @@ func matchSpecApiByName(name, connectionType string, serverApis map[ApiKey]ApiCo
 	}
 
 	if best != nil {
-		return best, true
+		return best, true, ""
 	}
-	if foundNameOnDifferentConnectionType != "" { // its hard to notice when we have an API on only one connection type.
-		utils.FormatWarning("API was found on a different connection type", nil,
-			utils.Attribute{Key: "connection_type_found", Value: foundNameOnDifferentConnectionType},
-			utils.Attribute{Key: "connection_type_requested", Value: connectionType},
-			utils.LogAttr("requested_api", name),
-		)
-	}
-	return nil, false
+	return nil, false, foundNameOnDifferentConnectionType
 }

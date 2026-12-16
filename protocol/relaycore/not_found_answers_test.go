@@ -10,26 +10,20 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 )
 
-// chainGetter names the chain a processor serves.
-type chainGetter string
-
-func (chainID chainGetter) GetChainIdAndApiInterface() (string, string) {
-	return string(chainID), spectypes.APIInterfaceJsonRPC
-}
-
-// newBitcoinProcessor builds a processor for one BTC JSON-RPC request asked of two providers, with
-// the chain its getter names.
-func newBitcoinProcessor(t *testing.T, chainID chainGetter, request string, selection Selection) *RelayProcessor {
+// newBitcoinProcessor builds a processor for one BTC JSON-RPC request asked of two providers, on
+// the JSON-RPC interface of the chain chainID names.
+func newBitcoinProcessor(t *testing.T, chainID string, request string, selection Selection) *RelayProcessor {
 	t.Helper()
 	ctx := context.Background()
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, "BTC", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
+	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, "BTC", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
 	if closeServer != nil {
 		t.Cleanup(closeServer)
 	}
@@ -37,7 +31,7 @@ func newBitcoinProcessor(t *testing.T, chainID chainGetter, request string, sele
 	chainMsg, err := chainParser.ParseMsg("", []byte(request), http.MethodPost, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
 	require.NoError(t, err)
 	usedProviders := routersession.NewUsedProviders(nil)
-	rp := NewRelayProcessor(ctx, nil, RelayProcessorMetrics, chainID,
+	rp := NewRelayProcessor(ctx, nil, RelayProcessorMetrics, &RelayProcessorMetricsMock{ChainID: chainID, APIInterface: spectypes.APIInterfaceJsonRPC},
 		newMockRelayStateMachineWithSelection(chainlib.NewProtocolMessage(chainMsg, nil, nil, "", ""), usedProviders, selection))
 	require.NoError(t, usedProviders.TryLockSelection(ctx))
 	usedProviders.AddUsed(routersession.ConsumerSessionsMap{"node@a": &routersession.SessionInfo{}, "node@b": &routersession.SessionInfo{}}, nil)
@@ -71,7 +65,7 @@ func TestResultsSummary_NotFoundAnswers(t *testing.T) {
 	)
 	for _, tc := range []struct {
 		name      string
-		chain     chainGetter
+		chain     string
 		request   string
 		selection Selection
 		first     string

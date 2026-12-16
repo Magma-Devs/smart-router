@@ -56,6 +56,7 @@ func TestConsistencyRejectionLine(t *testing.T) {
 	require.Contains(t, err.Error(), consistencyRejectedAllLine)
 	require.NotContains(t, err.Error(), "provider@behind")
 	require.NotContains(t, err.Error(), "700")
+	requireRouterSentence(t, err, consistencyRejectedAllLine)
 
 	var line map[string]any
 	for _, raw := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 1000) {

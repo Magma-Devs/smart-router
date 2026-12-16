@@ -162,6 +162,19 @@ func (r *Registry) HeldDescriptorByName(name protoreflect.FullName) (protoreflec
 	return nil, false
 }
 
+// UnreadBlockReason names why resolving name failed with err for want of a method definition, the
+// reason label of smartrouter_grpc_request_block_unread_total (MAG-4563), or returns "" for any
+// other failure. Only a registry over a SnapshotRemote, the gRPC listener's, names one.
+func (r *Registry) UnreadBlockReason(name protoreflect.FullName, err error) string {
+	if r == nil {
+		return ""
+	}
+	if remote, ok := r.remote.(*SnapshotRemote); ok {
+		return remote.UnreadBlockReason(name, err)
+	}
+	return ""
+}
+
 // newFile builds a file descriptor from a fetched proto, resolving its imports through the
 // registry. It takes the fetch's own result so a failed fetch passes straight through.
 func (r *Registry) newFile(dpb *descriptorpb.FileDescriptorProto, err error) (protoreflect.FileDescriptor, error) {

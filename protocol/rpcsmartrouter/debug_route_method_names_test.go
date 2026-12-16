@@ -10,6 +10,7 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/relaycoretest"
@@ -49,6 +50,11 @@ func TestRequestNamedByURL(t *testing.T) {
 	}
 }
 
+// debugRouteNodeError, under a 404, is a node error the tally counts against the provider: one that
+// does not serve what was asked. The caller's mistake (a 400, Cosmos code 3) is no provider's node
+// error and stays off the tally (MAG-5250, Part I R-0.3).
+const debugRouteNodeError = `{"code":5,"message":"block not found"}`
+
 // MAG-5422: GET /debug/relay-errors names a request as relay_end does, end to end through the relay,
 // for a node error and for a protocol error alike. An unlisted REST path, which is the caller's own
 // path and may carry a credential, is counted as Default-REDACTED; a listed one loses its leading
@@ -56,7 +62,7 @@ func TestRequestNamedByURL(t *testing.T) {
 func TestDebugRelayErrors_NameARequestAsRelayEndDoes(t *testing.T) {
 	rand.InitRandomSeed()
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(context.Background(), "COSMOSHUB", spectypes.APIInterfaceRest, noop, nil, "../../", nil)
+	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(context.Background(), "COSMOSHUB", spectypes.APIInterfaceRest, noop, nil, "../../", nil)
 	if closeServer != nil {
 		t.Cleanup(closeServer)
 	}
@@ -69,11 +75,11 @@ func TestDebugRelayErrors_NameARequestAsRelayEndDoes(t *testing.T) {
 		wantMethod string
 		nodeErrors bool
 	}{
-		{"a node error on an unlisted path", debugRouteUnlistedPath, relayEndNode{"node-a", relayEndReply(400, `{"code":3,"message":"bad request"}`, 0)}, "Default-REDACTED", true},
+		{"a node error on an unlisted path", debugRouteUnlistedPath, relayEndNode{"node-a", relayEndReply(http.StatusNotFound, debugRouteNodeError, 0)}, "Default-REDACTED", true},
 		{"a protocol error on an unlisted path", debugRouteUnlistedPath, relayEndNode{name: "node-a"}, "Default-REDACTED", false},
-		{"a node error on a listed path", debugRouteListedPath, relayEndNode{"node-a", relayEndReply(400, `{"code":3,"message":"bad request"}`, 0)}, "cosmos/base/tendermint/v1beta1/blocks/latest", true},
+		{"a node error on a listed path", debugRouteListedPath, relayEndNode{"node-a", relayEndReply(http.StatusNotFound, debugRouteNodeError, 0)}, "cosmos/base/tendermint/v1beta1/blocks/latest", true},
 		// The whole path is withheld, whatever characters it holds, as sent or escaped.
-		{"a node error on an unlisted path with a separator", "/v1/x&" + debugRouteSecret + "/status", relayEndNode{"node-a", relayEndReply(400, `{"code":3,"message":"bad request"}`, 0)}, "Default-REDACTED", true},
+		{"a node error on an unlisted path with a separator", "/v1/x&" + debugRouteSecret + "/status", relayEndNode{"node-a", relayEndReply(http.StatusNotFound, debugRouteNodeError, 0)}, "Default-REDACTED", true},
 		{"a protocol error on an unlisted path with an escaped separator", "/v1/x%26" + debugRouteSecret + "/status", relayEndNode{name: "node-a"}, "Default-REDACTED", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -110,7 +116,7 @@ func TestDebugRelayErrors_KeepABodyNamedRequestsNameAsRelayEndDoes(t *testing.T)
 		{"ETH1", spectypes.APIInterfaceJsonRPC},
 		{"COSMOSHUB", spectypes.APIInterfaceTendermintRPC},
 	} {
-		chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(context.Background(), listener.chainID, listener.apiInterface, noop, nil, "../../", nil)
+		chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(context.Background(), listener.chainID, listener.apiInterface, noop, nil, "../../", nil)
 		if closeServer != nil {
 			t.Cleanup(closeServer)
 		}

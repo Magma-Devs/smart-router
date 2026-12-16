@@ -874,9 +874,11 @@ type stickyPinValue struct {
 }
 
 // setStickyIfAbsentScript claims a key only when no live claim exists, and returns the
-// EFFECTIVE claim either way. It must stay a script rather than a GET-then-SET pair in the
-// adapter: resolving the race between two pods is the entire purpose, and two round trips
-// reintroduce the window the claim exists to close.
+// EFFECTIVE claim either way, as {claim, milliseconds it still has to live, 1 if this call
+// stored it or 0}. It must stay a script rather than a GET-then-SET pair in the adapter:
+// resolving the race between two pods is the entire purpose, and two round trips reintroduce
+// the window the claim exists to close. The remaining life is read inside the script for the
+// same reason: it belongs to the claim returned, never to one that replaced it a moment later.
 //
 // Deliberately not `SET ... NX GET`, which would do this in one command: that form needs
 // Redis 6.2 or newer, and a script keeps the adapter working against the same backend range
@@ -884,14 +886,29 @@ type stickyPinValue struct {
 var setStickyIfAbsentScript = redis.NewScript(`
 local cur = redis.call('GET', KEYS[1])
 if cur then
-  return cur
+  return {cur, redis.call('PTTL', KEYS[1]), 0}
 end
 redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
-return ARGV[1]
+return {ARGV[1], tonumber(ARGV[2]), 1}
 `)
 
+// GetSticky reads the claim and how long the backend will still hold it, in one round trip.
+//
+// PTTL is queued BEFORE GET on purpose. The two are not atomic, so a claim can expire and be
+// re-made between them. In this order the remaining life can only belong to the same claim or
+// to the one before it, which is the shorter of the two: a router that trusts a claim for too
+// short a time just asks again, while one that trusts it for too long routes a session to an
+// upstream the fleet has already left. A remaining life the backend did not report (the claim
+// appeared between the two commands, or the key carries no expiry) is left at zero, and the
+// router then judges the claim by its epoch.
 func (s *Store) GetSticky(ctx context.Context, key string) (core.StickyPin, bool, error) {
-	raw, err := s.read.Get(ctx, s.key(key)).Result()
+	pipe := s.read.Pipeline()
+	leftCmd := pipe.PTTL(ctx, s.key(key))
+	getCmd := pipe.Get(ctx, s.key(key))
+	if _, err := pipe.Exec(ctx); err != nil && err != redis.Nil {
+		return core.StickyPin{}, false, err
+	}
+	raw, err := getCmd.Result()
 	if err == redis.Nil {
 		return core.StickyPin{}, false, nil
 	}
@@ -907,6 +924,9 @@ func (s *Store) GetSticky(ctx context.Context, key string) (core.StickyPin, bool
 		// exist to prevent. Better to fail the request than to answer it from the wrong node.
 		return core.StickyPin{}, false, decodeErr
 	}
+	if left, leftErr := leftCmd.Result(); leftErr == nil && left > 0 {
+		pin.TimeLeft = left
+	}
 	return pin, true, nil
 }
 
@@ -918,12 +938,26 @@ func (s *Store) SetStickyIfAbsent(ctx context.Context, key string, pin core.Stic
 	if err != nil {
 		return core.StickyPin{}, err
 	}
-	raw, err := setStickyIfAbsentScript.Run(ctx, s.write, []string{s.key(key)}, string(encoded), ttl.Milliseconds()).Text()
+	reply, err := setStickyIfAbsentScript.Run(ctx, s.write, []string{s.key(key)}, string(encoded), ttl.Milliseconds()).Slice()
 	if err != nil {
 		return core.StickyPin{}, err
 	}
+	if len(reply) != 3 {
+		return core.StickyPin{}, fmt.Errorf("sticky pin claim: unexpected reply of %d fields", len(reply))
+	}
+	raw, _ := reply[0].(string)
+	leftMs, _ := reply[1].(int64)
+	created, _ := reply[2].(int64)
 	// The reply is whichever claim is now authoritative: ours, or the one that beat us.
-	return decodeStickyPin(raw)
+	effective, err := decodeStickyPin(raw)
+	if err != nil {
+		return core.StickyPin{}, err
+	}
+	if leftMs > 0 {
+		effective.TimeLeft = time.Duration(leftMs) * time.Millisecond
+	}
+	effective.Created = created == 1
+	return effective, nil
 }
 
 func decodeStickyPin(raw string) (core.StickyPin, error) {

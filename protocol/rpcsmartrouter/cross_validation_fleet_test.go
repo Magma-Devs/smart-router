@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
@@ -35,7 +36,7 @@ import (
 func fleetTestParser(t *testing.T) chainlib.ChainParser {
 	t.Helper()
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	parser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(context.Background(), "ETH1", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
+	parser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(context.Background(), "ETH1", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
 	if closeServer != nil {
 		t.Cleanup(closeServer)
 	}
@@ -214,10 +215,10 @@ func TestCreateSmartRouterEndpoint_GroupDownAtBoot(t *testing.T) {
 		require.NotNil(t, server)
 		params, applies := server.crossValidationResolver.Resolve("ETH1", "jsonrpc", "eth_getBalance", common.CrossValidationParams{}, false)
 		require.True(t, applies, "the policy from the config applies to the booted endpoint")
-		reason, err := server.validateCrossValidationCapacity(context.Background(), relaycore.CrossValidation, &params, "", nil)
+		reason, err := server.validateCrossValidationCapacity(context.Background(), relaycore.CrossValidation, &params, "", nil, "")
 		require.Error(t, err)
 		require.Equal(t, common.CrossValidationReasonInsufficientGroups, reason)
-		reason, err = server.validateCrossValidationCapacity(context.Background(), relaycore.Stateless, nil, "", nil)
+		reason, err = server.validateCrossValidationCapacity(context.Background(), relaycore.Stateless, nil, "", nil, "")
 		require.NoError(t, err, "a request without cross-validation is served")
 		require.Empty(t, reason)
 	})
@@ -263,18 +264,18 @@ func TestCrossValidationFleet_GroupDownAtBoot(t *testing.T) {
 	ctx := context.Background()
 	params, applies := degraded.crossValidationResolver.Resolve(degraded.listenEndpoint.ChainID, degraded.listenEndpoint.ApiInterface, "eth_getBalance", common.CrossValidationParams{}, false)
 	require.True(t, applies)
-	reason, err := degraded.validateCrossValidationCapacity(ctx, relaycore.CrossValidation, &params, "", nil)
+	reason, err := degraded.validateCrossValidationCapacity(ctx, relaycore.CrossValidation, &params, "", nil, "")
 	require.Error(t, err)
 	require.Equal(t, common.CrossValidationReasonInsufficientGroups, reason)
 
-	reason, err = degraded.validateCrossValidationCapacity(ctx, relaycore.Stateless, nil, "", nil)
+	reason, err = degraded.validateCrossValidationCapacity(ctx, relaycore.Stateless, nil, "", nil, "")
 	require.NoError(t, err, "the guard never holds back a request without cross-validation")
 	require.Empty(t, reason)
 
 	// The pairing after sim-3 is re-admitted (by retryFailedProviders or the epoch re-verification).
 	recovered := newCapacityTestServerFor(t, "ETH1", "jsonrpc", map[string]string{"sim-1": "group-a", "sim-2": "group-a", "sim-3": "group-b"})
 	recovered.crossValidationResolver = resolver
-	reason, err = recovered.validateCrossValidationCapacity(ctx, relaycore.CrossValidation, &params, "", nil)
+	reason, err = recovered.validateCrossValidationCapacity(ctx, relaycore.CrossValidation, &params, "", nil, "")
 	require.NoError(t, err)
 	require.Empty(t, reason)
 	advisory, err = validateCrossValidationFleet(resolver, parser, "ETH1", "jsonrpc", configured, recovered.sessionManager.ProviderGroupAssignments())

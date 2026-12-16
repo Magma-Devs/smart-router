@@ -25,6 +25,10 @@ FROM ${RUNNER_IMAGE}
 ARG TARGETARCH
 COPY dist/smartrouter_linux_${TARGETARCH}_*/smartrouter /bin/smart-router
 
+# The image carries no chain specs: the router loads them at boot from
+# --use-static-spec, which takes a lava-specs branch, tag or commit, so the
+# spec version is chosen where the router is deployed.
+
 ENV HOME=/smart-router
 WORKDIR $HOME
 

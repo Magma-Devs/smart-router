@@ -53,16 +53,6 @@ func LoadProtoset(path string) (grpcurl.DescriptorSource, error) {
 	return entry.source, entry.err
 }
 
-// ResetProtosetCacheForTest drops every memoized protoset. Tests that write a
-// descriptor set to a temp path and expect it to be re-read must call this;
-// production never does.
-func ResetProtosetCacheForTest() {
-	protosetCache.Range(func(key, _ any) bool {
-		protosetCache.Delete(key)
-		return true
-	})
-}
-
 // compositeDescriptorSource resolves symbols against a protoset first and falls
 // back to server reflection. This is "hybrid" mode.
 //
@@ -119,11 +109,11 @@ func (c compositeDescriptorSource) FindSymbol(fullyQualifiedName string) (desc.D
 
 	// Both halves missed. Surface both causes: in practice one of them is the
 	// actionable one (stale protoset vs. node not serving reflection) and which
-	// it is depends on the deployment.
-	return nil, utils.FormatError("symbol not found in protoset or via reflection", nil,
+	// it is depends on the deployment. The reflection error is the cause, so a
+	// caller can still tell the node's "not found" from its being unreachable.
+	return nil, utils.FormatError("symbol not found in protoset or via reflection", serverErr,
 		utils.LogAttr("symbol", fullyQualifiedName),
-		utils.LogAttr("protoset_error", fileErr),
-		utils.LogAttr("reflection_error", serverErr))
+		utils.LogAttr("protoset_error", fileErr))
 }
 
 func (c compositeDescriptorSource) AllExtensionsForType(typeName string) ([]*desc.FieldDescriptor, error) {

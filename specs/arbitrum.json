@@ -188,7 +188,7 @@
             },
             {
                 "index": "ARBITRUMN",
-                "name": "arbitrum nova testnet",
+                "name": "arbitrum nova mainnet",
                 "enabled": true,
                 "imports": [
                     "ARBITRUM"

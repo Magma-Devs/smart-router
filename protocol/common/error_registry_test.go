@@ -10,6 +10,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // ---------------------------------------------------------------------------
@@ -478,19 +480,22 @@ func TestClassifyError_LayerDCodesHaveMatchers(t *testing.T) {
 	// message) that should classify to it. Extending this list is the
 	// "contract" for adding a new Layer D error.
 	probes := map[uint32]struct {
+		family    ChainFamily
 		transport TransportType
 		code      int
 		msg       string
 	}{
-		4001: {TransportJsonRPC, -32700, ""},                        // USER_PARSE_ERROR
-		4002: {TransportJsonRPC, -32600, ""},                        // USER_INVALID_REQUEST
-		4003: {TransportJsonRPC, -32602, ""},                        // USER_INVALID_PARAMS
-		4004: {TransportJsonRPC, 0, "hex string without 0x prefix"}, // USER_INVALID_BLOCK_FORMAT
-		4005: {TransportJsonRPC, 0, "bad address checksum"},         // USER_INVALID_ADDRESS
+		// A node's -32700 and -32600 are not the caller's (MAG-5248 item 4): USER_PARSE_ERROR is
+		// java-tron's servlet parse error, and USER_INVALID_REQUEST a REST 400.
+		4001: {ChainFamilyTron, TransportREST, 0, "class org.tron.json.JSONException : bad json"}, // USER_PARSE_ERROR
+		4002: {ChainFamilyEVM, TransportREST, 400, ""},                                            // USER_INVALID_REQUEST
+		4003: {ChainFamilyEVM, TransportJsonRPC, -32602, ""},                                      // USER_INVALID_PARAMS
+		4004: {ChainFamilyEVM, TransportJsonRPC, 0, "hex string without 0x prefix"},               // USER_INVALID_BLOCK_FORMAT
+		4005: {ChainFamilyEVM, TransportJsonRPC, 0, "bad address checksum"},                       // USER_INVALID_ADDRESS
 		// 4006 is only wired on REST transport (HTTP 413 status code),
 		// so probe with REST rather than JSON-RPC.
-		4006: {TransportREST, 413, ""},                           // USER_REQUEST_TOO_LARGE
-		4007: {TransportJsonRPC, 0, "hex string has odd length"}, // USER_INVALID_HEX
+		4006: {ChainFamilyEVM, TransportREST, 413, ""},                           // USER_REQUEST_TOO_LARGE
+		4007: {ChainFamilyEVM, TransportJsonRPC, 0, "hex string has odd length"}, // USER_INVALID_HEX
 	}
 
 	for code, le := range errorRegistry {
@@ -502,7 +507,7 @@ func TestClassifyError_LayerDCodesHaveMatchers(t *testing.T) {
 			"Layer D code %d (%s) has no probe in TestClassifyError_LayerDCodesHaveMatchers — "+
 				"either wire a matcher and add a probe, or delete the code",
 			code, le.Name)
-		result := ClassifyError(nil, ChainFamilyEVM, probe.transport, probe.code, probe.msg)
+		result := ClassifyError(nil, probe.family, probe.transport, probe.code, probe.msg)
 		assert.Equal(t, le, result,
 			"Layer D code %d (%s) probe (%v, %d, %q) must classify to itself",
 			code, le.Name, probe.transport, probe.code, probe.msg)
@@ -513,11 +518,12 @@ func TestClassifyError_LayerDCodesHaveMatchers(t *testing.T) {
 // are classified as non-retryable but do NOT carry SubCategoryUnsupportedMethod
 // (which would zero out CU — providers should be paid for processing invalid input).
 func TestLayerDErrors_AreNonRetryable(t *testing.T) {
-	// JSON-RPC parse error code → USER_PARSE_ERROR → non-retryable
+	// A node's JSON-RPC parse error is not the caller's (MAG-5248 item 4): parsers differ, so the node
+	// cannot serve the request here (C3), retried elsewhere and not blamed.
 	le := ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, -32700, "parse error")
-	assert.Equal(t, RouterErrorUserParseError, le)
-	assert.False(t, le.Retryable)
-	assert.False(t, le.SubCategory.IsUnsupportedMethod())
+	assert.Equal(t, RouterErrorNodeParseError, le)
+	assert.True(t, le.Retryable)
+	assert.False(t, le.EndpointAtFault())
 
 	// JSON-RPC invalid params → USER_INVALID_PARAMS → non-retryable
 	le = ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, -32602, "invalid params")
@@ -560,12 +566,13 @@ func TestClassifyNodeErrorForRetry_DerivesAllFlagsFromSingleLookup(t *testing.T)
 			wantUnsupported:  false,
 		},
 		{
-			name:             "JSON-RPC body code -32700 parse error → terminal, not unsupported",
+			// A node's parse error is the node's failure, not the caller's (MAG-5248 item 4).
+			name:             "JSON-RPC body code -32700 parse error → retryable, not unsupported",
 			family:           ChainFamilyEVM,
 			transport:        TransportJsonRPC,
 			errorCode:        -32700,
 			message:          "parse error",
-			wantNonRetryable: true,
+			wantNonRetryable: false,
 		},
 		{
 			name:             "generic transient → retryable (all flags false)",
@@ -629,8 +636,9 @@ func TestIsNonRetryableNodeErrorWithContext_JSONRPCBodyCode(t *testing.T) {
 	// Using HTTP 200 (the wrapper status for JSON-RPC node errors) the
 	// registry never reaches the body-code matcher.
 	assert.False(t, IsNonRetryableNodeErrorWithContext(ChainFamilyEVM, TransportJsonRPC, 200, ""))
-	// Passing the body code unlocks the Tier-1 JSON-RPC matcher for USER_*.
-	assert.True(t, IsNonRetryableNodeErrorWithContext(ChainFamilyEVM, TransportJsonRPC, -32700, ""))
+	// Passing the body code unlocks the Tier-1 JSON-RPC matcher for USER_*. A node's -32700 is not
+	// the caller's (MAG-5248 item 4): retryable.
+	assert.False(t, IsNonRetryableNodeErrorWithContext(ChainFamilyEVM, TransportJsonRPC, -32700, ""))
 	assert.True(t, IsNonRetryableNodeErrorWithContext(ChainFamilyEVM, TransportJsonRPC, -32602, ""))
 }
 
@@ -817,12 +825,82 @@ func TestDetectConnectionError_NeverProducesUnknown(t *testing.T) {
 	}
 }
 
-func TestDetectConnectionError_GOAWAYEnhanceYourCalmNotCaught(t *testing.T) {
-	// ENHANCE_YOUR_CALM GOAWAY is a rate-limit signal — DetectConnectionError must NOT catch it
-	// so that transport-specific matchers can classify it as RouterErrorNodeRateLimited.
-	err := fmt.Errorf(`http2: server sent GOAWAY and closed the connection; ErrCode=ENHANCE_YOUR_CALM, debug=""`)
-	connErr := DetectConnectionError(err)
-	assert.Nil(t, connErr, "ENHANCE_YOUR_CALM GOAWAY should not be caught by DetectConnectionError")
+// Go's HTTP/2 stack telling us to slow down, a GOAWAY or a RST_STREAM with ENHANCE_YOUR_CALM, is a
+// rate limit: held off and not scored, as gRPC reads it (MAG-5487). On a stream the server received,
+// a reset or a GOAWAY that closed the connection with the stream in flight, it keeps a reset's
+// MayHaveReachedNode, so a write cut off this way may have run. Go writes "Transport received GOAWAY
+// from server" for a stream the server never received: that write did not run. A node's reply that
+// quotes any of them is no such signal, and keeps the reading it had before (main): the reply
+// proves the connection worked.
+func TestDetectConnectionError_EnhanceYourCalmIsARateLimit(t *testing.T) {
+	for _, tc := range []struct {
+		message        string
+		want           *RouterError
+		mayHaveReached bool
+		inReply        *RouterError
+	}{
+		{`http2: server sent GOAWAY and closed the connection; LastStreamID=7, ErrCode=ENHANCE_YOUR_CALM, debug=""`, RouterErrorNodeHTTP2RateLimited, true, nil},
+		{`Post "https://base.example.com/": stream error: stream ID 3; ENHANCE_YOUR_CALM; received from peer`, RouterErrorNodeHTTP2RateLimited, true, RouterErrorConnectionReset},
+		{`Post "https://base.example.com/": http2: Transport received GOAWAY from server ErrCode:ENHANCE_YOUR_CALM`, RouterErrorNodeRateLimited, false, nil},
+	} {
+		connErr := DetectConnectionError(errors.New(tc.message))
+		assert.Same(t, tc.want, connErr, tc.message)
+		assert.True(t, connErr.IsRateLimited(), "held off, not scored: %s", tc.message)
+		assert.Equal(t, tc.mayHaveReached, connErr.MayHaveReachedNode, "whether a write cut off this way may have run: %s", tc.message)
+		assert.False(t, connErr.EndpointAtFault(), "not the endpoint's fault: %s", tc.message)
+		assert.Same(t, tc.inReply, DetectConnectionErrorInReplyText(tc.message), "a node's reply that quotes it: %s", tc.message)
+		assert.Same(t, tc.want, ClassifyError(connErr, ChainFamilyEVM, TransportJsonRPC, 0, tc.message), "JSON-RPC: %s", tc.message)
+		assert.Same(t, tc.want, ClassifyError(DetectConnectionError(errors.New(tc.message)), ChainFamilyCosmosSDK, TransportREST, 0, tc.message), "REST: %s", tc.message)
+	}
+	assert.Same(t, RouterErrorConnectionReset, DetectConnectionError(errors.New(`http2: server sent GOAWAY and closed the connection; ErrCode=NO_ERROR, debug=""`)),
+		"any other GOAWAY is still a reset")
+	assert.Same(t, RouterErrorConnectionReset, DetectConnectionErrorInReplyText(`http2: server sent GOAWAY and closed the connection; ErrCode=NO_ERROR, debug=""`),
+		"and so is a reply that quotes one, as before")
+}
+
+// The HTTP/2 rows read net/http's own words only. grpc-go words the same frames its own way: bare,
+// they name no connection fault; on a call the router never delivered (GRPCCallUndeliveredError),
+// the client's UNAVAILABLE, PROTOCOL_PROVIDER_UNAVAILABLE, never a rate limit that may have reached
+// the node. On a call whose stream was open and whose node sent no status (GRPCReplyLostError),
+// they are NODE_HTTP2_RATE_LIMITED, as net/http's words for the same frames are (MAG-5865).
+func TestDetectConnectionError_GRPCWordsForEnhanceYourCalmAreGRPCs(t *testing.T) {
+	for _, tc := range []struct {
+		code    codes.Code
+		message string
+	}{
+		{codes.Unavailable, `closing transport due to: connection error: desc = "error reading from server: EOF", received prior goaway: code: ENHANCE_YOUR_CALM, debug data: "too_many_pings"`},
+		{codes.Unavailable, `closing transport due to: connection error: desc = "error reading from server: EOF", received prior goaway: code: ENHANCE_YOUR_CALM`},
+		{codes.ResourceExhausted, "stream terminated by RST_STREAM with error code: ENHANCE_YOUR_CALM"},
+	} {
+		bare := status.Error(tc.code, tc.message)
+		assert.Nil(t, DetectConnectionError(errors.New(bare.Error())), tc.message)
+		assert.Same(t, RouterErrorProviderUnavailable, DetectConnectionError(NewGRPCCallUndeliveredError(bare, "")), "undelivered: %s", tc.message)
+		assert.Same(t, RouterErrorNodeHTTP2RateLimited, DetectConnectionError(NewGRPCReplyLostError(bare)), "reply lost: %s", tc.message)
+	}
+}
+
+// grpc-go writes a GOAWAY's debug data last, as the server sent it. The reply-lost reading reads
+// grpc-go's words and the frame's code, so the debug data never changes what a call is read as,
+// whatever it says (MAG-5865).
+func TestDetectConnectionError_GRPCReplyLostReadsNoGoAwayDebugData(t *testing.T) {
+	const closed = `closing transport due to: connection error: desc = "error reading from server: EOF", received prior goaway: code: `
+	debugData := []string{
+		"too_many_pings",
+		"received prior goaway: code: ENHANCE_YOUR_CALM",
+		"stream terminated by RST_STREAM with error code: ENHANCE_YOUR_CALM",
+		"stream error: stream ID 1; ENHANCE_YOUR_CALM; received from peer",
+		"http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=ENHANCE_YOUR_CALM, debug=",
+		"http2: Transport received GOAWAY from server ErrCode:ENHANCE_YOUR_CALM",
+	}
+	for _, code := range []string{"NO_ERROR", "ENHANCE_YOUR_CALM"} {
+		want := DetectConnectionError(NewGRPCReplyLostError(status.Error(codes.Unavailable, closed+code)))
+		for _, data := range debugData {
+			got := DetectConnectionError(NewGRPCReplyLostError(status.Error(codes.Unavailable, fmt.Sprintf("%s%s, debug data: %q", closed, code, data))))
+			assert.Same(t, want, got, "code %s, debug data %q", code, data)
+		}
+	}
+	assert.Same(t, RouterErrorNodeHTTP2RateLimited, DetectConnectionError(NewGRPCReplyLostError(status.Error(codes.Unavailable, closed+"ENHANCE_YOUR_CALM"))))
+	assert.False(t, DetectConnectionError(NewGRPCReplyLostError(status.Error(codes.Unavailable, closed+"NO_ERROR"))).IsRateLimited())
 }
 
 // TestDetectConnectionError_StringFallbackTable exercises every row in
@@ -844,8 +922,16 @@ func TestDetectConnectionError_StringFallbackTable(t *testing.T) {
 		{"remote grpc canceled", "rpc error: code = Canceled desc = context canceled", nil},
 		// Row 3: HTTP/2 GOAWAY → connection reset
 		{"goaway protocol_error", `http2: server sent goaway and closed the connection; errcode=protocol_error`, RouterErrorConnectionReset},
-		// Row 3 carve-out: ENHANCE_YOUR_CALM → falls through (rate-limit, not connection)
-		{"goaway enhance_your_calm", `http2: server sent goaway; errcode=enhance_your_calm`, nil},
+		// ENHANCE_YOUR_CALM, in net/http's own words for a GOAWAY or a RST_STREAM, is read ahead of
+		// both as a rate limit
+		{"goaway enhance_your_calm", `http2: server sent goaway and closed the connection; laststreamid=1, errcode=enhance_your_calm, debug=""`, RouterErrorNodeHTTP2RateLimited},
+		{"rst_stream enhance_your_calm", "stream error: stream id 3; enhance_your_calm; received from peer", RouterErrorNodeHTTP2RateLimited},
+		{"rst_stream enhance_your_calm, no cause", "stream error: stream id 3; enhance_your_calm", RouterErrorNodeHTTP2RateLimited},
+		// ... and the GOAWAY net/http writes for a stream the server never received, ahead of both
+		{"goaway enhance_your_calm, stream never received", "http2: transport received goaway from server errcode:enhance_your_calm", RouterErrorNodeRateLimited},
+		// grpc-go's words for the same frames are not net/http's: gRPC reads them as it did (MAG-5865)
+		{"grpc-go goaway enhance_your_calm", `rpc error: code = unavailable desc = received prior goaway: code: enhance_your_calm, debug data: "too_many_pings"`, nil},
+		{"grpc-go rst_stream enhance_your_calm", "rpc error: code = resourceexhausted desc = stream terminated by rst_stream with error code: enhance_your_calm", nil},
 		// Row 4: HTTP/2 RST_STREAM
 		{"stream error", "stream error: stream id 77; internal_error; received from peer", RouterErrorConnectionReset},
 		// Row 5: connection refused (envoy wrap)
@@ -1086,13 +1172,16 @@ func TestClassifyError_GenericJsonRPCMappings(t *testing.T) {
 	}{
 		// JSON-RPC error codes
 		{"method not found code", -32601, "", RouterErrorNodeMethodNotFound},
-		{"parse error code", -32700, "", RouterErrorUserParseError},
-		{"invalid request code", -32600, "", RouterErrorUserInvalidRequest},
-		{"invalid request with message", -32600, "Invalid request", RouterErrorUserInvalidRequest},
-		{"alchemy unsupported method", -32600, "Unsupported method: bb_getaddress on BITCOIN_TESTNET4", RouterErrorNodeMethodNotSupported},
+		// A node's -32700 and -32600 are not the caller's (MAG-5248 item 4); Alchemy's -32600 for a
+		// method it does not serve is every -32600's verdict now, with no row of its own.
+		{"parse error code", -32700, "", RouterErrorNodeParseError},
+		{"invalid request code", -32600, "", RouterErrorNodeRefusedRequest},
+		{"invalid request with message", -32600, "Invalid request", RouterErrorNodeRefusedRequest},
+		{"alchemy unsupported method", -32600, "Unsupported method: bb_getaddress on BITCOIN_TESTNET4", RouterErrorNodeRefusedRequest},
 		{"invalid params code", -32602, "", RouterErrorUserInvalidParams},
 		{"internal error code", -32603, "", RouterErrorNodeInternalError},
-		{"server error code", -32000, "some error", RouterErrorNodeServerError},
+		// -32000 with no row is unknown (MAG-5248 item 2).
+		{"server error code", -32000, "some error", RouterErrorUnknown},
 		{"limit exceeded code", -32005, "query limit", RouterErrorNodeLimitExceeded},
 
 		// Message-based matchers
@@ -1102,7 +1191,8 @@ func TestClassifyError_GenericJsonRPCMappings(t *testing.T) {
 		{"execution reverted", 0, "execution reverted", RouterErrorChainExecutionReverted},
 		{"already known", 0, "already known", RouterErrorChainTxAlreadyKnown},
 		{"out of gas", 0, "out of gas", RouterErrorChainOutOfGas},
-		{"rate limit message", 0, "rate limit exceeded", RouterErrorNodeRateLimited},
+		// A vendor's rate-limit wording decides nothing outside a chain row (MAG-5248 vendor rows).
+		{"rate limit message", 0, "rate limit exceeded", RouterErrorUnknown},
 		{"missing trie node", 0, "missing trie node abcdef", RouterErrorChainStatePruned},
 		{"block not found", 0, "block not found", RouterErrorChainBlockNotFound},
 		{"underpriced", 0, "transaction underpriced", RouterErrorChainTxUnderpriced},
@@ -1113,6 +1203,60 @@ func TestClassifyError_GenericJsonRPCMappings(t *testing.T) {
 			result := ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, tt.code, tt.message)
 			assert.Equal(t, tt.expected, result, "expected %s but got %s", tt.expected.Name, result.Name)
 		})
+	}
+}
+
+// The generic duplicate rows are the EVM node software's words, read on a chain that serves EVM
+// JSON-RPC (rulebook R-0.2, R-L): one of the EVM or Quai family, whose go-quai keeps geth's
+// ErrAlreadyKnown at -32000, or one of any family whose spec enables eth_sendRawTransaction. Sei's
+// node, on a chain of the Cosmos SDK family, sends geth's -32000 "already known". Read on every chain,
+// any error that said "already known" was a duplicate: a read ended on the first node and the node
+// was never blamed (MAG-5489). On another chain the -32000 is unknown, and a chain's own duplicate
+// row still decides.
+func TestClassifyError_AlreadyKnownRowsAreReadWhereTheChainServesEVMJSONRPC(t *testing.T) {
+	messages := []string{"already known", "AlreadyKnown", "known transaction: 0xabc"}
+	for _, message := range messages {
+		assert.Same(t, RouterErrorChainTxAlreadyKnown, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, -32000, message), "EVM, %q", message)
+		// A Quai duplicate stays a duplicate: not the node's fault.
+		assert.Same(t, RouterErrorChainTxAlreadyKnown, ClassifyError(nil, ChainFamilyQuai, TransportJsonRPC, -32000, message), "Quai, %q", message)
+		for _, family := range []ChainFamily{
+			ChainFamilySolana, ChainFamilyBitcoin, ChainFamilyStarknet, ChainFamilyNEAR, ChainFamilyXRP,
+			ChainFamilyCosmosSDK, ChainFamilySubstrate, ChainFamilyTron, ChainFamilyUnknown,
+		} {
+			assert.Same(t, RouterErrorUnknown, ClassifyError(nil, family, TransportJsonRPC, -32000, message), "%s, %q", family, message)
+		}
+		// A chain of another family, or of none, whose spec serves EVM JSON-RPC: Sei and Evmos
+		// (Cosmos SDK), the Substrate chains with an EVM, VeChain, a chain no family covers.
+		for _, family := range []ChainFamily{ChainFamilyCosmosSDK, ChainFamilySubstrate, ChainFamilyVeChain, ChainFamilyUnknown} {
+			scope := ChainScope{Family: family, ServesEVMJSONRPC: true}
+			assert.Same(t, RouterErrorChainTxAlreadyKnown, ClassifyErrorIn(nil, scope, TransportJsonRPC, -32000, message), "%s serving EVM JSON-RPC, %q", family, message)
+		}
+	}
+	assert.Same(t, RouterErrorChainTxAlreadyKnown, ClassifyError(nil, ChainFamilyXRP, TransportJsonRPC, 0, "tefALREADY"))
+	assert.Same(t, RouterErrorChainBitcoinAlreadyInChain, ClassifyError(nil, ChainFamilyBitcoin, TransportJsonRPC, -27, "Transaction already in block chain"))
+	assert.Same(t, RouterErrorChainStarknetDuplicateTx, ClassifyError(nil, ChainFamilyStarknet, TransportJsonRPC, 59, "A transaction with the same hash already exists in the mempool"))
+	assert.Same(t, RouterErrorChainExecutionReverted, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, 3, "execution reverted: already known"),
+		"where the rows are read they keep their place: a revert is still read first")
+}
+
+// A -32000 no row reads is unknown on every chain under a 2xx, retried and not blamed
+// (JSONRPCReplyVerdict reads it as NODE_UNRECOGNIZED_ERROR), and is read by its status under any
+// other (MAG-5248 items 2 and 3). It was NODE_SERVER_ERROR on every chain until MAG-5489 scoped it to
+// the chains that serve EVM JSON-RPC, and NODE_SERVER_ERROR there until MAG-5248: blamed on the node
+// whatever the node meant by it.
+func TestClassifyError_UnmatchedMinus32000IsUnknown(t *testing.T) {
+	const message = "some other server error"
+	assert.Same(t, RouterErrorUnknown, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, -32000, message), "EVM")
+	assert.Same(t, RouterErrorUnknown, ClassifyError(nil, ChainFamilyQuai, TransportJsonRPC, -32000, message), "Quai")
+	assert.Same(t, RouterErrorUnknown, ClassifyErrorIn(nil, ChainScope{Family: ChainFamilyCosmosSDK, ServesEVMJSONRPC: true}, TransportJsonRPC, -32000, message),
+		"a Cosmos SDK chain that serves EVM JSON-RPC")
+	for _, family := range []ChainFamily{
+		ChainFamilyEVM, ChainFamilySolana, ChainFamilyBitcoin, ChainFamilyStarknet, ChainFamilyNEAR, ChainFamilyXRP,
+		ChainFamilyCosmosSDK, ChainFamilySubstrate, ChainFamilyTron, ChainFamilyUnknown,
+	} {
+		assert.Same(t, RouterErrorUnknown, ClassifyError(nil, family, TransportJsonRPC, -32000, message), "%s, under a 2xx", family)
+		assert.Same(t, ClassifyError(nil, family, TransportJsonRPC, 503, "HTTP 503: "), ClassifyError(nil, family, TransportJsonRPC, -32000, "HTTP 503: "+message),
+			"%s, under a 503: the status decides", family)
 	}
 }
 
@@ -1151,8 +1295,9 @@ func TestClassifyError_UnsupportedMethodMatchersAreNarrow(t *testing.T) {
 	}{
 		// "<keyword> ... is not available" — must match only when a method-ish
 		// keyword is present in the same clause.
-		{"method is not available (bare)", "method eth_getProof is not available", RouterErrorNodeMethodNotSupported},
-		{"rpc is not available", "the rpc method eth_getLogs is not available on this node", RouterErrorNodeMethodNotSupported},
+		// The generic "... is not available" row is gone (MAG-5248 vendor rows, item 3): unknown.
+		{"method is not available (bare)", "method eth_getProof is not available", RouterErrorUnknown},
+		{"rpc is not available", "the rpc method eth_getLogs is not available on this node", RouterErrorUnknown},
 		{"data is not available — must NOT match", "data is not available for this block", RouterErrorUnknown},
 		{"feature is not available — must NOT match", "feature is not available on this plan", RouterErrorUnknown},
 		{"block is not available (Solana) — must NOT match", "Block is not available for slot 1234567", RouterErrorUnknown},
@@ -1169,8 +1314,9 @@ func TestClassifyError_UnsupportedMethodMatchersAreNarrow(t *testing.T) {
 		{"invalid method signature — must NOT match", "invalid method signature: expected 3 got 2", RouterErrorUnknown},
 
 		// "blocked" provider-tier gating — must require method/rpc proximity.
-		{"blocked method", "method eth_traceCall is blocked on your plan", RouterErrorNodeMethodNotSupported},
-		{"blocked rpc", "blocked rpc eth_traceCall, upgrade required", RouterErrorNodeMethodNotSupported},
+		// QuickNode's "blocked method" row is gone (MAG-5248 vendor rows, item 2): unknown.
+		{"blocked method", "method eth_traceCall is blocked on your plan", RouterErrorUnknown},
+		{"blocked rpc", "blocked rpc eth_traceCall, upgrade required", RouterErrorUnknown},
 		{"blocked external request — must NOT match", "blocked external request by firewall", RouterErrorUnknown},
 		{"blocked by policy request — must NOT match", "blocked by policy: request denied", RouterErrorUnknown},
 	}
@@ -1192,7 +1338,7 @@ func TestClassifyError_UnsupportedMethodMatchersAreNarrow(t *testing.T) {
 // the refusal counter until the URL was switched off for every method. Clients differ on the code
 // (-32000, -32601), so the row matches the text. Under -32601 the same verdict comes from the
 // -32601 row, which runs first; under -32000 and with no code the text row decides.
-func TestClassifyError_PendingStateNotSupportedIsANodeCapability(t *testing.T) {
+func TestClassifyError_PendingStateNotSupportedIsNotBlamed(t *testing.T) {
 	const reply = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"pending state is not supported"}}`
 	var body struct {
 		Error struct {
@@ -1202,17 +1348,18 @@ func TestClassifyError_PendingStateNotSupportedIsANodeCapability(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(reply), &body))
 	require.Equal(t, -32000, ExtractJSONRPCErrorCode([]byte(reply)), "the code classifyJSONRPCNodeError hands the classifier")
 
+	// The vendor row is gone (MAG-5248 vendor rows, with item 2): the reply is unknown, which the
+	// reply's reading takes as NODE_UNRECOGNIZED_ERROR, retried and not blamed, as the row made it.
 	for _, code := range []int{-32000, -32601, 0} {
 		t.Run(fmt.Sprintf("code %d", code), func(t *testing.T) {
-			verdict := ClassifyNodeErrorForRetry(ChainFamilyEVM, TransportJsonRPC, code, body.Error.Message)
-			require.False(t, verdict.IsNodeAtFault, "a node that cannot serve pending state is not broken; blaming it is what switched the URL off")
-			require.True(t, verdict.IsNodeCapability, "the availability gate's carve-out, so the answer is not scored either")
-			require.False(t, verdict.IsNonRetryable, "another provider may serve pending state")
+			verdict := JSONRPCReplyVerdict(ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, code, body.Error.Message), 200)
+			require.False(t, verdict.EndpointAtFault(), "a node that cannot serve pending state is not broken; blaming it is what switched the URL off")
+			require.True(t, verdict.SubCategory.IsNodeCapability(), "the availability gate's carve-out, so the answer is not scored either")
+			require.True(t, verdict.Retryable, "another provider may serve pending state")
 		})
 	}
-	// Under the -32000 catch-all, and with no code at all, the text alone decides.
 	for _, code := range []int{-32000, 0} {
-		require.Same(t, RouterErrorNodeMethodNotSupported, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, code, body.Error.Message), "code %d", code)
+		require.Same(t, RouterErrorUnknown, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, code, body.Error.Message), "code %d: no row reads it", code)
 	}
 }
 
@@ -1287,7 +1434,8 @@ func TestClassifyError_GenericJsonRPCHTTPStatusMappings(t *testing.T) {
 	}{
 		{"404 not found", "HTTP 404: Not Found", RouterErrorNodeEndpointNotFound},
 		{"405 method not allowed", "HTTP 405: Method Not Allowed", RouterErrorNodeMethodNotAllowed},
-		{"413 too large", "HTTP 413: Request Entity Too Large", RouterErrorUserRequestTooLarge},
+		// A bare 413 is the node's own size limit; another provider's may differ (MAG-5248 item 6).
+		{"413 too large", "HTTP 413: Request Entity Too Large", RouterErrorNodeRefusedRequest},
 		{"429 rate limit", "HTTP 429: Too Many Requests", RouterErrorNodeRateLimited},
 		{"500 internal", "HTTP 500: Internal Server Error", RouterErrorNodeInternalError},
 		{"501 not implemented", "HTTP 501: Not Implemented", RouterErrorNodeUnimplemented},
@@ -1328,8 +1476,10 @@ func TestClassifyError_GenericGRPCMappings(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestClassifyError_NoShadowedMatchers(t *testing.T) {
-	// Tier 1: generic matchers, partitioned by transport
-	for transport, mappings := range genericErrorMappings {
+	// Tier 1: generic matchers, partitioned by transport, as a chain that serves EVM JSON-RPC reads
+	// them: every row in order, the onlyWhereEVMJSONRPC rows unwrapped. Any other chain reads the
+	// same rows without those.
+	for transport, mappings := range genericErrorMappingsWhereEVMJSONRPC {
 		t.Run(transport.String(), func(t *testing.T) {
 			checkMappingsForShadows(t, mappings)
 		})
@@ -1340,6 +1490,15 @@ func TestClassifyError_NoShadowedMatchers(t *testing.T) {
 		t.Run(family.String(), func(t *testing.T) {
 			checkMappingsForShadows(t, mappings)
 		})
+	}
+
+	// Tier 2b: chain rows keyed by interface, partitioned by family and transport (MAG-5253)
+	for family, transports := range chainInterfaceErrorMappings {
+		for transport, mappings := range transports {
+			t.Run(family.String()+"/"+transport.String(), func(t *testing.T) {
+				checkMappingsForShadows(t, mappings)
+			})
+		}
 	}
 }
 
@@ -1359,10 +1518,20 @@ func checkMappingsForShadows(t *testing.T, mappings []errorMapping) {
 	}
 }
 
+// unscopedMatcher is the matcher a family-scoped row wraps, or m itself.
+func unscopedMatcher(m ErrorMatcher) ErrorMatcher {
+	if scoped, ok := m.(familyScopedMatcher); ok {
+		return scoped.ErrorMatcher
+	}
+	return m
+}
+
 func checkShadow(t *testing.T, i, j int, a, b errorMapping) {
 	t.Helper()
 	// We can't generically test all possible inputs, but we can check
-	// specific known-ambiguous patterns:
+	// specific known-ambiguous patterns. A family-scoped row is checked by the
+	// matcher it wraps: on its families it shadows, and is shadowed, like any row.
+	a.Matcher, b.Matcher = unscopedMatcher(a.Matcher), unscopedMatcher(b.Matcher)
 
 	// MessageContains shadowing: if a.substring is a substring of b.substring
 	aMsg, aIsMsg := a.Matcher.(messageContainsMatcher)
@@ -1382,6 +1551,40 @@ func checkShadow(t *testing.T, i, j int, a, b errorMapping) {
 	if aIsCode && bIsCode && aCode.code == bCode.code {
 		t.Errorf("matcher[%d] CodeEquals(%d)→%s shadows matcher[%d] CodeEquals(%d)→%s",
 			i, aCode.code, a.RouterError.Name, j, bCode.code, b.RouterError.Name)
+	}
+
+	// codeAndMessageRegex shadowing: b reads one code and a node's sentence. An earlier row that reads
+	// b's sentence (its rowSample) under that code matches the error b is written for.
+	if bRegex, ok := b.Matcher.(codeAndMessageRegexMatcher); ok {
+		text, code, sampled := rowSample(bRegex)
+		if !sampled {
+			t.Errorf("matcher[%d] codeAndMessageRegex(%d, %q): no sample text for its pattern", j, bRegex.code, bRegex.re)
+		} else if a.Matcher.Matches(code, text) {
+			t.Errorf("matcher[%d] %+v→%s shadows matcher[%d] codeAndMessageRegex(%d, %q)→%s, which would never match",
+				i, a.Matcher, a.RouterError.Name, j, bRegex.code, bRegex.re, b.RouterError.Name)
+		}
+		return
+	}
+
+	// CodeAndMessage shadowing: b reads one code and a substring. An earlier row matches every error
+	// b does when it reads that code with a substring b's contains, reads that code alone, or reads
+	// a substring b's contains at any code.
+	bCodeMsg, bIsCodeMsg := b.Matcher.(codeAndMessageMatcher)
+	if !bIsCodeMsg {
+		return
+	}
+	shadows := false
+	switch aMatcher := a.Matcher.(type) {
+	case codeAndMessageMatcher:
+		shadows = aMatcher.code == bCodeMsg.code && strings.Contains(bCodeMsg.substring, aMatcher.substring)
+	case codeEqualsMatcher:
+		shadows = aMatcher.code == bCodeMsg.code
+	case messageContainsMatcher:
+		shadows = strings.Contains(bCodeMsg.substring, aMatcher.substring)
+	}
+	if shadows {
+		t.Errorf("matcher[%d] %+v→%s shadows matcher[%d] CodeAndMessage(%d, %q)→%s, which would never match",
+			i, a.Matcher, a.RouterError.Name, j, bCodeMsg.code, bCodeMsg.substring, b.RouterError.Name)
 	}
 }
 
@@ -1510,9 +1713,9 @@ func TestXRPLTerQueuedRowKeepsTheGateOff(t *testing.T) {
 	require.False(t, unmatched.IsNonRetryable, "an unmatched message is retryable and scored")
 }
 
-// The "not found" errors split by whose data is missing (MAG-4817). A node that does not hold the
-// ledger or the transaction is retried elsewhere without losing its score; an account or object
-// missing from a ledger the node holds is the chain's answer, neither retried nor blamed.
+// Every "not found" error is retried elsewhere and the node keeps its score (MAG-4817): a missing
+// ledger or transaction, and an account or object missing from the ledger the node read, which
+// may be a ledger behind.
 func TestXRPLNotFoundRows(t *testing.T) {
 	// Every "not found" is this node's answer, not the chain's: retried on another node, and the
 	// node keeps its score (MAG-4817 rule 2).
@@ -1589,7 +1792,7 @@ func TestTronServletErrorClassRows(t *testing.T) {
 		// block number is the request's mistake. The hash sentence is also what a node behind the
 		// others answers for a new block's hash, so it is asked of another provider.
 		{"num must be non-positive number.", RouterErrorUserInvalidParams},
-		{"id must be legal block hash.", RouterErrorNodeUnrecognizedError},
+		{"id must be legal block hash.", RouterErrorChainTronBlockHashNotHeld},
 		{"class java.lang.NullPointerException : null", RouterErrorNodeUnrecognizedError},
 		{"class org.tron.core.exception.StoreException : leveldb closed", RouterErrorNodeUnrecognizedError},
 	} {
@@ -1603,6 +1806,51 @@ func TestTronServletErrorClassRows(t *testing.T) {
 	require.False(t, RouterErrorUserParseError.Retryable, "the request's own mistake ends at the first node")
 	require.False(t, RouterErrorUserInvalidParams.Retryable)
 	require.True(t, RouterErrorNodeUnrecognizedError.Retryable, "another provider is asked")
+}
+
+// "id must be legal block hash." is a reply a row recognises on purpose (a node behind the others, or
+// an id no block has), so the row names a verdict of its own, CHAIN_TRON_BLOCK_HASH_NOT_HELD, not
+// NODE_UNRECOGNIZED_ERROR, which only an error no row recognises gets (the class catch-all). It
+// carries every flag NODE_UNRECOGNIZED_ERROR gave the row: the relay reads the same retry, scoring
+// and hold-off from it. Only its name and code differ, and errors.Is tells the two apart.
+func TestTronBlockHashRowHasItsOwnVerdictWithTheFlagsItHad(t *testing.T) {
+	const behind, servletError = "id must be legal block hash.", "class java.lang.NullPointerException : null"
+	for _, message := range []string{behind, "HTTP 200: " + behind} {
+		require.Same(t, RouterErrorChainTronBlockHashNotHeld, ClassifyError(nil, ChainFamilyTron, TransportREST, 200, message), message)
+	}
+	require.Same(t, RouterErrorNodeUnrecognizedError, ClassifyError(nil, ChainFamilyTron, TransportREST, 200, servletError),
+		"a servlet error whose class no row names is an error no row recognises")
+
+	// Every field but the name, the code and the description is the one the row had.
+	had, has := *RouterErrorNodeUnrecognizedError, *RouterErrorChainTronBlockHashNotHeld
+	require.NotEqual(t, had.Code, has.Code)
+	require.NotEqual(t, had.Name, has.Name)
+	has.Code, has.Name, has.Description = had.Code, had.Name, had.Description
+	require.Equal(t, had, has, "the flags NODE_UNRECOGNIZED_ERROR gave the row")
+	// So the relay reads the same flags from either reply: retried without blame, never a rate limit,
+	// never the endpoint's fault, no hold-off. These are the flags a verdict's fields give; a reading
+	// keyed to the verdict itself, as a rulebook class is, may tell the two apart.
+	flagsOf := func(c NodeErrorClassification) [6]bool {
+		return [6]bool{c.IsNonRetryable, c.IsUnsupportedMethod, c.IsRateLimited, c.IsDataScope, c.IsNodeCapability, c.IsNodeAtFault}
+	}
+	read := ClassifyNodeErrorForRetry(ChainFamilyTron, TransportREST, 200, behind)
+	require.Equal(t, flagsOf(ClassifyNodeErrorForRetry(ChainFamilyTron, TransportREST, 200, servletError)), flagsOf(read))
+	require.Equal(t, flagsOf(NodeErrorClassification{IsNodeCapability: true}), flagsOf(read))
+	var hadResult, hasResult RelayResult
+	hadResult.ApplyRouterErrorClassification(RouterErrorNodeUnrecognizedError)
+	hasResult.ApplyRouterErrorClassification(RouterErrorChainTronBlockHashNotHeld)
+	resultFlags := func(r RelayResult) [6]bool {
+		return [6]bool{r.IsNonRetryable, r.IsUnsupportedMethod, r.IsRateLimited, r.IsDataScope, r.IsNodeCapability, r.IsNodeAtFault}
+	}
+	require.Equal(t, resultFlags(hadResult), resultFlags(hasResult), "a sender that holds the verdict sets the same flags")
+	require.False(t, RouterErrorChainTronBlockHashNotHeld.EndpointAtFault())
+
+	// A verdict of its own: registered once, by name and by code, and not NODE_UNRECOGNIZED_ERROR.
+	registered, ok := RouterErrorByName("CHAIN_TRON_BLOCK_HASH_NOT_HELD")
+	require.True(t, ok)
+	require.Same(t, RouterErrorChainTronBlockHashNotHeld, registered)
+	require.Same(t, RouterErrorChainTronBlockHashNotHeld, getRouterError(3380))
+	require.NotErrorIs(t, RouterErrorChainTronBlockHashNotHeld, RouterErrorNodeUnrecognizedError)
 }
 
 // The class is read where java-tron writes it, first. The message after it is the request's text

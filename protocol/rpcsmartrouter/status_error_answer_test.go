@@ -13,12 +13,14 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/endpointtip"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
 	"github.com/magma-Devs/smart-router/protocol/qos"
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
+	"github.com/magma-Devs/smart-router/protocol/relaycoretest"
 	"github.com/magma-Devs/smart-router/protocol/relayprotocol"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
@@ -49,7 +51,7 @@ var (
 	invalidParams       = bitcoindError(-32602, "Only one of address and nodeid should be provided.")
 	bitcoindInternalErr = bitcoindError(-32603, "internal error")
 	// A rate limit, as a proxy in front of the node sends it.
-	rateLimit = bitcoindError(429, "Too Many Requests")
+	rateLimit = bitcoindError(-32090, "Too many requests")
 )
 
 // MAG-5674: which JSON-RPC 5xx the session release reads as the answer in its body, and with which
@@ -77,7 +79,7 @@ func TestAnswerInsideStatusError(t *testing.T) {
 		// bitcoind's -8 and -5 data-scope rows, inside the 500 bitcoind answers a JSON-RPC 1.0 request with.
 		{"bitcoind -8 inside a 500", btc, senderErr(btc, 500, bitcoindError(-8, "Block height out of range")), &answer{dataScope: true}},
 		{"bitcoind -5 not found inside a 500", btc, senderErr(btc, 500, bitcoindError(-5, "Transaction not in mempool")), &answer{dataScope: true}},
-		{"a rate limit inside a 503", evm, senderErr(evm, 503, `{"jsonrpc":"2.0","id":1,"error":{"code":429,"message":"Too Many Requests"}}`), &answer{rateLimited: true}},
+		{"a rate limit inside a 503", evm, senderErr(evm, 503, `{"jsonrpc":"2.0","id":1,"error":{"code":-32090,"message":"Too many requests"}}`), &answer{rateLimited: true}},
 
 		{"an internal error inside a 500", btc, senderErr(btc, 500, bitcoindInternalErr), nil},
 		{"a code no row knows inside a 500", btc, senderErr(btc, 500, bitcoindError(-12345, "something undocumented")), nil},
@@ -93,7 +95,7 @@ func TestAnswerInsideStatusError(t *testing.T) {
 		{"no error", btc, nil, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, status := answerInsideStatusError(tc.err, tc.family)
+			got, status := answerInsideStatusError(tc.err, common.FamilyScope(tc.family))
 			if tc.want == nil {
 				require.Nil(t, got)
 				require.Zero(t, status)
@@ -197,7 +199,7 @@ func scoreBitcoindRelay(t *testing.T, request string, selection relaycore.Select
 	// The relay processor, made below, for the upstreams that answer after an acceptance.
 	var processor atomic.Pointer[relaycore.RelayProcessor]
 
-	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(
+	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(
 		ctx, chainID, spectypes.APIInterfaceJsonRPC,
 		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }),
 		nil, "../../", nil)
@@ -280,7 +282,7 @@ func scoreBitcoindRelay(t *testing.T, request string, selection relaycore.Select
 		budgetCallSiteStateMachine: budgetCallSiteStateMachine{usedProviders: usedProviders, protocolMessage: protocolMsg},
 		selection:                  selection,
 	}
-	relayProcessor := relaycore.NewRelayProcessor(ctx, nil, cvGuardMetrics{}, cvGuardMetrics{}, sm)
+	relayProcessor := relaycore.NewRelayProcessor(ctx, nil, &relaycoretest.RelayProcessorMetricsMock{}, &relaycoretest.RelayProcessorMetricsMock{}, sm)
 	processor.Store(relayProcessor)
 	require.NoError(t, rpcss.sendRelayToDirectEndpoints(ctx, sessions, protocolMsg, relayProcessor, nil, nil, common.CacheLookupReport{}))
 
@@ -385,6 +387,13 @@ func TestARefusalOfAWriteAnotherProviderAcceptedScoresNothingInsideA500(t *testi
 // reply, through the real session manager, the real optimizer (behind a spy) and the real relay loop.
 func newBitcoindBurstServer(t *testing.T, chainParser chainlib.ChainParser, providers int, status int, reply string) (*RPCSmartRouterServer, []*routersession.Endpoint, *scoringSpyOptimizer, *atomic.Int64) {
 	t.Helper()
+	return newBitcoindServerWithBackup(t, chainParser, providers, status, reply, nil)
+}
+
+// newBitcoindServerWithBackup is newBitcoindBurstServer with one more provider in the backup tier,
+// answering every request with backup, when backup is not nil. Its endpoint is the last one.
+func newBitcoindServerWithBackup(t *testing.T, chainParser chainlib.ChainParser, providers int, status int, reply string, backup *upstreamReply) (*RPCSmartRouterServer, []*routersession.Endpoint, *scoringSpyOptimizer, *atomic.Int64) {
+	t.Helper()
 	ctx := context.Background()
 	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
 	require.NoError(t, err)
@@ -396,13 +405,22 @@ func newBitcoindBurstServer(t *testing.T, chainParser chainlib.ChainParser, prov
 
 	hits := &atomic.Int64{}
 	pairing := map[uint64]*routersession.ConsumerSessionsWithProvider{}
-	endpoints := make([]*routersession.Endpoint, 0, providers)
-	for i := range providers {
+	backups := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	endpoints := make([]*routersession.Endpoint, 0, providers+1)
+	all := providers
+	if backup != nil {
+		all++
+	}
+	for i := range all {
+		answerStatus, answer := status, reply
+		if i >= providers {
+			answerStatus, answer = backup.status, backup.body
+		}
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			hits.Add(1)
 			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(status)
-			_, _ = w.Write([]byte(reply))
+			w.WriteHeader(answerStatus)
+			_, _ = w.Write([]byte(answer))
 		}))
 		t.Cleanup(upstream.Close)
 		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL}, 5, "")
@@ -410,10 +428,14 @@ func newBitcoindBurstServer(t *testing.T, chainParser chainlib.ChainParser, prov
 		endpoint := &routersession.Endpoint{NetworkAddress: upstream.URL, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
 		provider := routersession.NewConsumerSessionWithProvider(fmt.Sprintf("btc-%d", i), []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
-		pairing[uint64(i)] = provider
+		if i < providers {
+			pairing[uint64(i)] = provider
+		} else {
+			backups[uint64(i)] = provider
+		}
 		endpoints = append(endpoints, endpoint)
 	}
-	require.NoError(t, csm.UpdateAllProviders(1, pairing, nil))
+	require.NoError(t, csm.UpdateAllProviders(1, pairing, backups))
 
 	return &RPCSmartRouterServer{
 		listenEndpoint:     rpcEndpoint,
@@ -433,7 +455,7 @@ func TestABurstOfBitcoindRefusalsLeavesEveryProviderOn(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, "BTC", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
+	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, "BTC", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
 	if closeServer != nil {
 		defer closeServer()
 	}
@@ -470,18 +492,22 @@ func TestABurstOfBitcoindRefusalsLeavesEveryProviderOn(t *testing.T) {
 		})
 	}
 
+	// The node's own fault counts once another provider answers the same read, so a backup answers
+	// the control's reads.
 	t.Run("control: an internal error is a strike", func(t *testing.T) {
-		server, endpoints, _, _ := newBitcoindBurstServer(t, chainParser, providers, http.StatusInternalServerError, bitcoindInternalErr)
+		answer := upstreamReply{http.StatusOK, `{"result":"000000000000000000000000000000000000000000000000000000000000beef","error":null,"id":1}`}
+		server, endpoints, _, _ := newBitcoindServerWithBackup(t, chainParser, providers, http.StatusInternalServerError, bitcoindInternalErr, &answer)
 
 		for range 5 {
 			_, sendErr := sendRefusalTestRequestBody(t, ctx, chainParser, server, []byte(getBlockHashOfText))
-			require.Error(t, sendErr)
+			require.NoError(t, sendErr, "the backup answers")
 		}
 
 		var strikes uint64
-		for _, endpoint := range endpoints {
+		for _, endpoint := range endpoints[:providers] {
 			strikes += endpoint.ConnectionRefusals
 		}
 		require.Positive(t, strikes, "the node's own fault still counts against it")
+		require.Zero(t, endpoints[providers].ConnectionRefusals, "the backup that answered is not counted")
 	})
 }

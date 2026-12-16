@@ -2,6 +2,7 @@ package chainlib
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -46,7 +47,13 @@ func NewChainListener(
 	case spectypes.APIInterfaceTendermintRPC:
 		return NewTendermintRpcChainListener(ctx, listenEndpoint, relaySender, healthReporter, rpcConsumerLogs, refererData, wsSubscriptionManager), nil
 	case spectypes.APIInterfaceRest:
-		return NewRestChainListener(ctx, listenEndpoint, relaySender, healthReporter, rpcConsumerLogs), nil
+		listener := NewRestChainListener(ctx, listenEndpoint, relaySender, healthReporter, rpcConsumerLogs)
+		if restParser, ok := chainParser.(interface {
+			MethodRefusal(method, path string) error
+		}); ok {
+			listener.methodRefusal = restParser.MethodRefusal
+		}
+		return listener, nil
 	case spectypes.APIInterfaceGrpc:
 		return NewGrpcChainListener(ctx, listenEndpoint, relaySender, healthReporter, rpcConsumerLogs, chainParser), nil
 	case spectypes.APIInterfaceGraphQL:
@@ -153,6 +160,13 @@ type GRPCSubscriptionManager interface {
 	// firstReply is the router's acknowledgement, carrying the assigned subscription
 	// id in its metadata. Its payload is deliberately not forwarded on the wire —
 	// see grpcproxy.StreamResponse.Metadata.
+	//
+	// err is for the router's log and relay_end: the client gets the listener's own
+	// status (grpcSubscriptionStartReply). A subscription turned away at a limit wraps
+	// ErrSubscriptionLimitReached. A request the method's input message does not read wraps
+	// ErrSubscriptionRequestNotValidJSON, or ErrSubscriptionRequestDoesNotDecode for a binary one,
+	// and a method the node does not describe as server-streaming wraps
+	// ErrSubscriptionMethodNotServerStreaming.
 	StartSubscription(
 		ctx context.Context,
 		chainMessage ChainMessage,
@@ -169,6 +183,55 @@ type GRPCSubscriptionManager interface {
 	// so the listener never has to reproduce the manager's key format.
 	ClientKey(dappID, consumerIp, connectionUniqueId string) string
 }
+
+// SubscriptionRefusedByRouter is what a WSSubscriptionManager returns for a subscribe or an
+// unsubscribe it refused itself, before it chose an endpoint or sent anything upstream: params it
+// does not send, a limit the client is at, or no endpoint configured or left for subscriptions. Its
+// text is the router's own, so the WebSocket client is answered with it, unless errors are masked.
+// Any other failure is answered with a fixed sentence, and its reason goes to the log and relay_end
+// only (webSocketSubscribeFailureMessage). Wrap only an error whose text the router wrote from the
+// client's request and its own state, never one an endpoint's dial or answer produced.
+type SubscriptionRefusedByRouter struct {
+	err error
+}
+
+// NewSubscriptionRefusedByRouter marks err as a refusal the router made itself
+// (SubscriptionRefusedByRouter), or returns nil for a nil err.
+func NewSubscriptionRefusedByRouter(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &SubscriptionRefusedByRouter{err: err}
+}
+
+func (e *SubscriptionRefusedByRouter) Error() string { return e.err.Error() }
+
+// Unwrap keeps the refusal's own error reachable for errors.Is and errors.As.
+func (e *SubscriptionRefusedByRouter) Unwrap() error { return e.err }
+
+// ErrSubscriptionLimitReached is what a GRPCSubscriptionManager wraps when it turns a
+// subscription away at its per-client or its global limit.
+var ErrSubscriptionLimitReached = errors.New("subscription limit reached")
+
+// ErrSubscriptionRequestNotValidJSON is what a GRPCSubscriptionManager wraps when a JSON request is
+// not JSON the method's input message reads: a value of the wrong type, or a body that does not
+// parse (a field the message does not have is skipped). A binary request the input message does not
+// decode wraps ErrSubscriptionRequestDoesNotDecode instead. Either is the client's to fix, so the client gets
+// INVALID_ARGUMENT with the sentence, and is not asked to resubscribe with the same request.
+var ErrSubscriptionRequestNotValidJSON = errors.New("the request message is not valid JSON for the method")
+
+// ErrSubscriptionMethodNotServerStreaming is what a GRPCSubscriptionManager wraps when the node
+// does not describe the method as server-streaming, so there is no stream to subscribe to. The
+// client gets UNIMPLEMENTED with the sentence.
+var ErrSubscriptionMethodNotServerStreaming = errors.New("the method is not a server-streaming method")
+
+// ErrSubscriptionRequestDoesNotDecode is a gRPC subscription whose binary request the method's
+// input message does not decode with the method's definition: a field sent with another wire type
+// than its type has, a proto2 required field missing, or bytes cut short. The listener's check of a
+// binary body reads its wire format, which a body like this can pass, so it is not "not a valid
+// protobuf message"; the subscription's request is decoded before it is sent, and the decoder's
+// reason goes to the log and relay_end. The listener answers it INVALID_ARGUMENT with this sentence.
+var ErrSubscriptionRequestDoesNotDecode = errors.New("the request message does not decode as the method's input message")
 
 // GRPCSubscriptionEndReporter is an optional interface on GRPCSubscriptionManager. A
 // manager that gives up on a subscription, rather than seeing its upstream end, reports
@@ -236,6 +299,15 @@ type RelaySender interface {
 // customer id the frame's connection came with.
 type RelayRejectionReporter interface {
 	ReportRejectedRelay(ctx context.Context, start time.Time, dappID string, err error)
+}
+
+// ClientRateLimitReporter is implemented by a relay sender that counts each request the router
+// refuses because its client is over the router's own rate limit: a WebSocket frame over its
+// connection's limit (WebSocketRateLimit, or the WebSocketRateLimitHeader the connection opened with),
+// answered with the rate-limit error and never parsed. dappID is the customer id the frame's
+// connection came with.
+type ClientRateLimitReporter interface {
+	ReportClientRateLimited(dappID string)
 }
 
 type ChainListener interface {

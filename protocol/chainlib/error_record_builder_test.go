@@ -5,6 +5,10 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	spb "google.golang.org/genproto/googleapis/rpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
@@ -91,6 +95,33 @@ func TestRecordsFromReply(t *testing.T) {
 		require.Equal(t, common.ErrorRecord{Interface: "grpc", Status: 5, GRPCCode: 5, Text: "account not found"}, records[0])
 		records = RecordsFromReply(nil, spectypes.APIInterfaceGrpc, "x/Y", 8, []byte(`{}`), "resource exhausted")
 		require.Equal(t, "resource exhausted", records[0].Text, "the checker's text comes first")
+	})
+	t.Run("grpc: the node's status details as the record's detail, which a spec row reads", func(t *testing.T) {
+		info, err := anypb.New(&errdetails.ErrorInfo{Reason: "ABOVE_LATEST_AVAILABLE", Domain: "sui.io", Metadata: map[string]string{"latest": "123"}})
+		require.NoError(t, err)
+		vendor := &anypb.Any{TypeUrl: "type.googleapis.com/vendor.v1.Limits", Value: []byte{0x08, 0x2a}}
+		carried, err := proto.Marshal(&spb.Status{Details: []*anypb.Any{info, vendor}})
+		require.NoError(t, err)
+		body, err := json.Marshal(GrpcNodeErrorResponse{ErrorMessage: "checkpoint 200 is above the latest", ErrorCode: 11, ErrorDetails: carried})
+		require.NoError(t, err)
+
+		records := RecordsFromReply(nil, spectypes.APIInterfaceGrpc, "sui.rpc.v2.SubscriptionService/SubscribeCheckpoints", 11, body, "")
+		require.Len(t, records, 1)
+		var details []map[string]any
+		require.NoError(t, json.Unmarshal(records[0].Detail, &details))
+		require.Len(t, details, 2, "every detail, in order")
+		require.Equal(t, "type.googleapis.com/google.rpc.ErrorInfo", details[0]["@type"])
+		require.Equal(t, "ABOVE_LATEST_AVAILABLE", details[0]["reason"])
+		require.Equal(t, "type.googleapis.com/vendor.v1.Limits", details[1]["@type"], "a type the router does not link keeps its type url")
+		require.Equal(t, "CCo=", details[1]["value"], "and its value")
+
+		row := &spectypes.ErrorRow{Interface: spectypes.InterfaceList{spectypes.APIInterfaceGrpc}, Status: json.RawMessage(`"OUT_OF_RANGE"`), Field: spectypes.ErrorRowFieldDetail, Contains: "ABOVE_LATEST_AVAILABLE"}
+		matched, ok := common.MatchErrorRow([]*spectypes.ErrorRow{row}, records[0], "sui.rpc.v2.SubscriptionService/SubscribeCheckpoints", false)
+		require.True(t, ok, "a row reading the detail matches the node's error")
+		require.Same(t, row, matched)
+
+		records = RecordsFromReply(nil, spectypes.APIInterfaceGrpc, "x/Y", 5, []byte(`{"error_message":"not found","error_code":5}`), "")
+		require.Nil(t, records[0].Detail, "no details, no detail")
 	})
 }
 

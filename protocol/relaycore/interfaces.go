@@ -39,6 +39,9 @@ type MetricsInterface interface {
 	// SetRelayNodeResultMetric counts a client read the provider answered with a result: the
 	// answers handleResponse does not meter as node errors, less the ones that are not reads.
 	SetRelayNodeResultMetric(chainId string, apiInterface string, providerAddress string, method string)
+	// SetProviderRefusalMetric counts a reply in which the provider refused the router itself: HTTP
+	// 401, 402 or 403 (MAG-5248 item 1).
+	SetProviderRefusalMetric(chainId string, apiInterface string, providerAddress string, status int)
 }
 
 // ChainIdAndApiInterfaceGetter interface
@@ -65,6 +68,9 @@ type RelayStateSendInstructions struct {
 	// on the Done instruction so the request's final log line can say why there was no further
 	// attempt. Empty on a non-Done instruction.
 	StopReason string
+	// DecidingAttempt marks the instruction that sends a read's deciding attempt
+	// (DecidingAttemptGate), so the relay path can tell that dispatch from every other one.
+	DecidingAttempt bool
 }
 
 func (rssi *RelayStateSendInstructions) IsDone() bool {
@@ -90,13 +96,13 @@ type ResultsSummary struct {
 	SpecialNodeErrors         int
 	ProtocolErrors            int
 	HasNonRetryableNodeError  bool // any node error with IsNonRetryable flag (umbrella — THE RETRY GATE)
-	HasNodeCapabilityRefusal  bool // any node error with IsNodeCapability: the node said it does not serve this request
+	HasNodeCapabilityRefusal  bool // any node error that says the node does not serve this method: IsNodeCapability; on JSON-RPC and Tendermint RPC not a refusal of the router, an unknown reply or a refused request; on a REST read a 404, 405 or 501 only (refusesTheRequest)
 	HasUnsupportedMethod      bool // subset of non-retryable, for caching decisions and zero-CU
 	HasPermanentProtocolError bool // any non-retryable protocol error (excluding epoch mismatch)
 	HasEpochMismatch          bool // any protocol error is epoch mismatch
 	// OnlyRateLimited is true when at least one attempt failed and every failure so far was
-	// an upstream rate limit — the one failure that is safe to retry even for a stateful
-	// relay or a batch, because the upstream refused before executing anything.
+	// an upstream rate limit: the one failure a batch of reads may be sent again after with batch
+	// retries off. A write is never sent again, whatever its copies answered (MAG-5232).
 	OnlyRateLimited bool
 	// SlotAlreadyUsed is true when a failed copy's reply says the write's nonce or sequence is
 	// already used (common.RelayResult.IsSlotAlreadyUsed; MAG-5593): this very transaction may be
@@ -104,8 +110,13 @@ type ResultsSummary struct {
 	// when every one of them also read as a rate limit.
 	SlotAlreadyUsed bool
 	// NotFoundAnswers counts the node errors that answer a single read with a not-found the
-	// not-found rule treats as the answer (common.IsNotFoundAnswer; rulebook R-F, MAG-4448). The
-	// policy asks one more provider after the first, then stops.
+	// not-found rule treats as the answer (rulebook R-F): a not-found row, a verdict that declares C3
+	// not_found (common.IsNotFoundRow, MAG-5279), bitcoind's -5 transaction and block
+	// not-found (common.IsNotFoundAnswer, MAG-4448), a null Sui transaction looked up by its digest
+	// (MAG-4909 R23) and a JSON-RPC null for a block named by its number (MAG-5933), the last
+	// two flagged by their sender (common.RelayResult.IsNotFoundAnswer). A batch of reads counts when
+	// every element of its reply is such a not-found (common.JSONRPCBatchNotFound). The policy asks one
+	// more provider after the first, then stops.
 	NotFoundAnswers int
 }
 
@@ -149,6 +160,9 @@ type DecisionOutput struct {
 	// Answered is set on a stop whose request already has its answer, so it ends now rather than
 	// waiting for an attempt still out: the not-found rule's second not-found (MAG-4448).
 	Answered bool
+	// AtLimit is set on a stop at the request's limits, its error tolerance or its attempt ceiling:
+	// the one stop a deciding attempt may replace (DecisionInput.DecidingAttemptOpen).
+	AtLimit bool
 }
 
 // DecisionInput is assembled by the state machine for the policy engine.
@@ -164,19 +178,11 @@ type DecisionInput struct {
 	// Pinned is true when the request is a strict pin (PinnedByDirectives): router-stickiness, or
 	// router-select-provider without router-select-provider-allow-retry: true. A pinned request is
 	// answered by that upstream or not at all: Decide never retries or hedges it on another one
-	// (MAG-2280, MAG-4123). A router-select-provider sent with the allow-retry header is not Pinned
-	// and keeps its failover (MAG-5711).
+	// (MAG-2280, MAG-4123). A sticky request for a method the session's provider has no url for in
+	// its config is answered by the one provider selection hands it to, or not at all (MAG-5857). A
+	// router-select-provider sent with the allow-retry header is not Pinned and keeps its failover
+	// (MAG-5711).
 	Pinned bool
-	// IsGraphQLWrite is true when the request is a GraphQL mutation (MAG-5122). It turns off the
-	// Stateful rate-limit carve-out below: a GraphQL write is never re-sent, including when every
-	// copy answered 429, because the interface's own clients treat one send as final and a second
-	// send risks the double-spend this subtask exists to prevent. Every other interface keeps the
-	// carve-out until MAG-5061 decides whether to remove it there too.
-	IsGraphQLWrite bool
-	// IsChainListWrite is true when the request is the chain's gRPC write on a chain whose list reads
-	// each copy (MAG-5186, Sui). That list files a throttle as a rate limit the client retries after,
-	// and the router never re-sends the write, so the carve-out is off for it as for a GraphQL write.
-	IsChainListWrite bool
 	// AttemptsInFlight is how many of the request's attempts are still out: dispatched and not yet
 	// released (UsedProviders.CurrentlyUsed). Once one attempt has answered not-found, an attempt
 	// still out is the one more provider the not-found rule asks, so no other is sent (MAG-4448).
@@ -188,6 +194,77 @@ type DecisionInput struct {
 	// NotFoundHedges is how many hedges the ticker has sent in place of a silent one more provider,
 	// after a not-found (MAG-4448).
 	NotFoundHedges int
+	// DecidingAttemptOpen is true when the request may make one attempt past its limits, its deciding
+	// attempt: the request's DecidingAttemptGate says every failure so far is a fault held until
+	// another provider answers, that none has answered, and that a provider not yet asked could take
+	// the request; and no deciding attempt has been made for it yet. The state machine asks the gate
+	// only when a completed attempt's decision stops at the limits (DecisionOutput.AtLimit), and then
+	// decides again with this set.
+	DecidingAttemptOpen bool
+}
+
+// StopReasonDecidingAttemptUnanswered marks a read that answered its client because its deciding
+// attempt had not answered within its attempt window. The read's own attempts had all failed, and
+// the client gets what they returned. The deciding attempt is not cut off: it runs on to its own
+// budget, detached from the read, and its outcome still settles the faults held for the read.
+const StopReasonDecidingAttemptUnanswered = "DecidingAttemptUnanswered"
+
+// DecisionReasonDecidingAttempt is the reason of the policy's retry that is a request's deciding
+// attempt (DecisionInput.DecidingAttemptOpen).
+const DecisionReasonDecidingAttempt = "DecidingAttempt"
+
+// DecidingAttemptGate decides a read's deciding attempt: the one attempt past the request's limits
+// a read may make when every failure so far is a fault held until another provider answers the same
+// request. Such a read is counted by nothing if it ends at its limits, and the deciding attempt is
+// the answer that settles it. The rpcsmartrouter layer puts one in the request's context
+// (WithDecidingAttemptGate).
+type DecidingAttemptGate interface {
+	// Open reports whether the request may make its deciding attempt now. The state machine asks
+	// it only when a completed attempt's decision stops at the limits.
+	Open() bool
+	// Aim is called once, just before the instruction that sends the deciding attempt
+	// (RelayStateSendInstructions.DecidingAttempt), so it goes to a tier the request has not
+	// reached when there is one: past primaries that would fail alike, to the backups.
+	Aim()
+}
+
+type decidingAttemptGateKey struct{}
+
+// WithDecidingAttemptGate gives a request's context its DecidingAttemptGate.
+func WithDecidingAttemptGate(ctx context.Context, gate DecidingAttemptGate) context.Context {
+	return context.WithValue(ctx, decidingAttemptGateKey{}, gate)
+}
+
+// decidingAttemptGateOf is the request's DecidingAttemptGate, nil when it has none.
+func decidingAttemptGateOf(ctx context.Context) DecidingAttemptGate {
+	if ctx == nil {
+		return nil
+	}
+	gate, _ := ctx.Value(decidingAttemptGateKey{}).(DecidingAttemptGate)
+	return gate
+}
+
+type notFoundAnswerHookKey struct{}
+
+// WithNotFoundAnswerHook gives a request's context a hook its relay processor calls each time it
+// stores a node error it counts as a not-found the not-found rule treats as the answer (rulebook
+// R-F, ResultsSummary.NotFoundAnswers): read by the verdict the request's policy acts on, on every
+// interface. The rpcsmartrouter layer settles the faults held for the read's other providers with it
+// (MAG-6332). Once ctx is done the hook is not called: a reply the processor reads after the request
+// ended (a later NodeResults) is counted, but settles nothing. Nor is it called for a request that
+// itself carries the words of a row that reads a not-found (common.RequestCarriesNotFoundWords): a
+// node may quote the request in its own error, so such a not-found settles nothing.
+func WithNotFoundAnswerHook(ctx context.Context, hook func()) context.Context {
+	return context.WithValue(ctx, notFoundAnswerHookKey{}, hook)
+}
+
+// notFoundAnswerHookOf is the request's not-found answer hook, nil when it has none.
+func notFoundAnswerHookOf(ctx context.Context) func() {
+	if ctx == nil {
+		return nil
+	}
+	hook, _ := ctx.Value(notFoundAnswerHookKey{}).(func())
+	return hook
 }
 
 // RelayPolicyInf is the interface that the policy engine must implement.

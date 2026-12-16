@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest/fixture"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/holdoff"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
@@ -49,7 +50,7 @@ func sendStellarTransaction(t *testing.T, first, second http.HandlerFunc) (*comm
 	ctx := context.Background()
 	chainParser, err := chainlib.NewChainParser(spectypes.APIInterfaceJsonRPC)
 	require.NoError(t, err)
-	chainParser.SetSpec(chainlib.CreateMockStellarSpec("XLMT"))
+	chainParser.SetSpec(fixture.CreateMockStellarSpec("XLMT"))
 
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: "XLMT", ApiInterface: spectypes.APIInterfaceJsonRPC}
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "XLMT")

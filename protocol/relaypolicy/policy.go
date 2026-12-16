@@ -31,47 +31,27 @@ func (p *Policy) Decide(input relaycore.DecisionInput) relaycore.DecisionOutput 
 	// sequence a sticky session protects, read the head then
 	// fetch that block, it is exactly how a false gap is produced: nothing here checks that the
 	// other node has reached the block. The pinned node's own answer, error included, goes back
-	// to the caller with Router-Retries 0. Checked before the stateful rate-limit carve-out, so a
-	// pinned write refused for rate is not broadcast elsewhere either. Cross-validation overrides
-	// pins and stopped above.
+	// to the caller with Router-Retries 0. Cross-validation overrides pins and stopped above.
 	if input.Pinned {
 		return relaycore.DecisionOutput{Action: relaycore.ActionStop, Reason: "Pinned"}
 	}
-	// A stateful relay is not retried because a possibly-executed write must not run
-	// twice. A rate limit is the one failure that concern does not cover: the upstream
-	// refused before executing anything, so the retry lands on a different endpoint
-	// with nothing at risk. The limit checks below still bound it.
-	//
-	// That is a claim about attempts that have COMPLETED, and only the gotResults path
-	// guarantees it — the ticker fires on a timer with a relay still in flight, which may
-	// already have broadcast. So the carve-out does not extend to a hedge.
-	//
-	// A GraphQL write has no such carve-out (MAG-5122, Part I R-L point 2): never re-sent,
-	// including when every copy answered 429. The interface's own clients treat the one send as
-	// final, so a retry here is a second send the ticket exists to rule out — unlike the other
-	// interfaces this carve-out still serves, which MAG-5061 owns. A gRPC write whose chain list reads
-	// each copy has none either (MAG-5186): that list files a throttle as the client's to retry after.
-	rateLimitRetrySafe := input.Summary.OnlyRateLimited && !input.IsTickerHedge && !input.IsGraphQLWrite && !input.IsChainListWrite
-	// A batch node error is not proof that nothing ran. Under --batch-node-error-on-any one failed
-	// element makes the whole reply a node error, classified by the failed elements' text alone, so a
-	// rate-limited sibling can stand for a batch whose eth_sendRawTransaction was accepted. Only a
-	// refusal of the whole batch at the transport (a protocol error) proves a stateful batch is safe
-	// to send again.
-	if input.Selection == relaycore.Stateful && input.IsBatch && input.Summary.NodeErrors+input.Summary.SpecialNodeErrors > 0 {
-		rateLimitRetrySafe = false
-	}
-	// A copy whose reply says the write's nonce or sequence is already used may be this very
-	// transaction, landed through another provider's copy or an earlier send (PRD §5.2, MAG-5593).
-	// The write is not sent again, however the other copies answered, and even when the same reply
-	// also read as a rate limit: a second copy is the double-spend the carve-out above is careful to
-	// rule out.
-	if input.Selection == relaycore.Stateful && input.Summary.SlotAlreadyUsed {
-		rateLimitRetrySafe = false
-	}
-
-	if input.Selection == relaycore.Stateful && !rateLimitRetrySafe {
+	// A write (a stateful relay) is sent once to each provider, all at once, and never again
+	// (MAG-5232, Part I R-L; MAG-5061 item 4), on every interface, single write or batch: not after
+	// every copy answered 429, and not after a refused connection. A 429 from a gateway in front of
+	// the node does not prove the node did not run the transaction, and a second send can come back
+	// as a refusal of bytes that already ran ("nonce too low"), which the client reads as "failed"
+	// and answers by signing a new transaction. Main used to send a write again, to a provider not
+	// yet used, when every copy so far had been refused for rate; MAG-5122 had already removed that
+	// for GraphQL writes, and MAG-5186 for Sui's gRPC write.
+	if input.Selection == relaycore.Stateful {
 		return relaycore.DecisionOutput{Action: relaycore.ActionStop, Reason: "Stateful"}
 	}
+
+	// A batch of reads that every upstream refused for rate executed nothing, so it may be sent again
+	// even with batch retries off. That is a claim about attempts that have COMPLETED, and only the
+	// gotResults path guarantees it: the ticker fires on a timer with a relay still in flight, so the
+	// carve-out does not extend to a hedge. The limit checks below still bound it.
+	rateLimitRetrySafe := input.Summary.OnlyRateLimited && !input.IsTickerHedge
 
 	// 2. PERMANENT FAILURE CHECKS
 	// HasNonRetryableNodeError is the umbrella flag — covers unsupported method,
@@ -86,13 +66,19 @@ func (p *Policy) Decide(input relaycore.DecisionInput) relaycore.DecisionOutput 
 	// (MAG-2771). That holds for a method the spec lists, not for one it does not: the parser
 	// forwards an unlisted method (a typo, a scanner, another chain's method) only because the spec
 	// cannot rule it out, and every provider is expected to refuse it. Retrying there costs a call
-	// per provider and serves nobody, so the first refusal is the answer.
+	// per provider and serves nobody, so the first refusal is the answer. Only the node refusing the
+	// method is such a refusal (ResultsSummary.HasNodeCapabilityRefusal): on a REST read a 404, 405 or
+	// 501 (MAG-5254); on JSON-RPC and Tendermint RPC not a 401, 402 or 403, an unknown reply or a
+	// -32600 (MAG-5248). Those ask another provider.
 	if input.IsDefaultApi && input.Summary.HasNodeCapabilityRefusal {
 		return relaycore.DecisionOutput{Action: relaycore.ActionStop, Reason: "UnlistedMethodRefused"}
 	}
-	// The not-found rule (rulebook R-F; MAG-4448): a not-found it treats as the answer
-	// (common.IsNotFoundAnswer: bitcoind's -5 transaction and block not-found) is asked of one more
-	// provider, then the node's reply is the answer.
+	// The not-found rule (rulebook R-F; MAG-4448): a not-found it treats as the answer (a not-found
+	// row, a verdict that declares C3 not_found, common.IsNotFoundRow, MAG-5279; bitcoind's -5
+	// transaction and block not-found, common.IsNotFoundAnswer; a null Sui transaction looked up by
+	// its digest, MAG-4909 R23; a JSON-RPC null for a block named by its number, MAG-5933) is
+	// asked of one more provider, then the node's reply is the answer. So is a batch of reads every
+	// element of which is one (common.JSONRPCBatchNotFound), when batch retries let it go further.
 	//   - Two not-founds answer the request: it ends now, without waiting for an attempt still out.
 	//   - After one, an attempt still out is the one more provider, and no other is sent: neither a
 	//     retry nor a hedge.
@@ -112,11 +98,19 @@ func (p *Policy) Decide(input relaycore.DecisionInput) relaycore.DecisionOutput 
 	}
 
 	// 3. LIMIT CHECKS
+	//
+	// A read whose failures are all faults held until another provider answers the same request
+	// (DecisionInput.DecidingAttemptOpen) makes one attempt past these limits, its deciding attempt,
+	// when a provider not yet asked could take it. Without it, a read every attempt of which met
+	// such a fault ended unanswered before the next provider or tier was asked, so nothing was ever
+	// counted against those providers and the read never reached one that serves it. The deciding
+	// attempt's answer counts the held faults; if it fails alike, nothing is counted.
 	if input.AttemptNumber >= p.config.MaxRetries {
-		return relaycore.DecisionOutput{Action: relaycore.ActionStop, Reason: "MaxRetriesReached"}
+		if p.decidingAttempt(input) {
+			return relaycore.DecisionOutput{Action: relaycore.ActionRetry, Reason: relaycore.DecisionReasonDecidingAttempt}
+		}
+		return relaycore.DecisionOutput{Action: relaycore.ActionStop, Reason: "MaxRetriesReached", AtLimit: true}
 	}
-	// Same reasoning for batches: a rate-limited batch executed nothing — and the same
-	// in-flight caveat, since a batch can carry an eth_sendRawTransaction.
 	if input.IsBatch && p.config.DisableBatchRetry && !rateLimitRetrySafe {
 		return relaycore.DecisionOutput{Action: relaycore.ActionStop, Reason: "BatchDisabled"}
 	}
@@ -140,7 +134,10 @@ func (p *Policy) Decide(input relaycore.DecisionInput) relaycore.DecisionOutput 
 		// 5. ERROR TOLERANCE
 		totalErrors := input.Summary.NodeErrors + input.Summary.SpecialNodeErrors + input.Summary.ProtocolErrors
 		if totalErrors > p.config.RelayRetryLimit {
-			return relaycore.DecisionOutput{Action: relaycore.ActionStop, Reason: "ErrorToleranceExceeded"}
+			if p.decidingAttempt(input) {
+				return relaycore.DecisionOutput{Action: relaycore.ActionRetry, Reason: relaycore.DecisionReasonDecidingAttempt}
+			}
+			return relaycore.DecisionOutput{Action: relaycore.ActionStop, Reason: "ErrorToleranceExceeded", AtLimit: true}
 		}
 	}
 
@@ -177,6 +174,20 @@ func (p *Policy) Decide(input relaycore.DecisionInput) relaycore.DecisionOutput 
 	// So a misclassified block height is now fixed where it is made — in the spec's rule.block
 	// threshold for that chain — and not compensated for once per request by spending a retry.
 	return relaycore.DecisionOutput{Action: relaycore.ActionRetry, Reason: "Default"}
+}
+
+// decidingAttempt reports whether a request stopped at its limits makes its deciding attempt
+// instead: the state machine opened it (DecisionInput.DecidingAttemptOpen), the decision follows a
+// completed attempt rather than a hedge, no other attempt of the request is still out, and the
+// request is not a batch with batch retries off. Cross-validation, pinned requests and writes stop
+// before the limits are read.
+//
+// A stop with an attempt still out does not end the request: it waits for that attempt, which may
+// still answer, and decides again when it comes back. A deciding attempt made beside it would end
+// the request one attempt window later and cut that attempt off.
+func (p *Policy) decidingAttempt(input relaycore.DecisionInput) bool {
+	return input.DecidingAttemptOpen && !input.IsTickerHedge && input.AttemptsInFlight == 0 &&
+		!(input.IsBatch && p.config.DisableBatchRetry)
 }
 
 // OnSendRelayResult handles pre-relay send decisions. Called from the state machine's

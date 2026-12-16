@@ -3,20 +3,18 @@ package rpcsmartrouter
 // The relay_end event of each recent request, kept by GUID and read back by GET /debug/relay-end
 // (MAG-4899), so a test asserts on the router's record of one request instead of searching the log.
 //
-// The record is the event's own object, rendered by the same MarshalZerologObject the log line is,
-// so the two cannot drift: docs/RELAY-END-EVENT.md is the contract of both.
+// The record is the event's own line, framed from the same marshal of the event the log sinks write
+// (utils.LogEventLine), so the two cannot drift: docs/RELAY-END-EVENT.md is the contract of both.
 //
 // Keeping records is DEBUG-MODE ONLY. The store is installed by enableDebugRecorders, which Start
 // calls when --debug-address is set, so a production router pays one atomic nil load per relay and
 // keeps nothing. It is bounded in records and in bytes (relayEndStoreByteBudget).
 
 import (
-	"bytes"
 	"sync"
 	"sync/atomic"
 
 	"github.com/magma-Devs/smart-router/utils"
-	zerolog "github.com/rs/zerolog"
 )
 
 // debugLogBufferCapacity is the number of lines the /debug/logs ring holds, and the most records
@@ -66,23 +64,31 @@ func enableRelayEndStore(capacity, byteBudget int) {
 	})
 }
 
-// emitRelayEnd writes the relay's relay_end event and keeps it for GET /debug/relay-end.
+// emitRelayEnd writes the relay's relay_end event and keeps it for GET /debug/relay-end. The event
+// is marshalled once for the log sinks and the record.
 func emitRelayEnd(end *relayEnd) {
-	utils.LogEvent(relayEndEvent, end)
-	recordRelayEnd(end)
-}
-
-// recordRelayEnd keeps end under its GUID, or does nothing when keeping records is off. An event
-// without a GUID is not kept: no reply names it, so nothing could ask for it.
-func recordRelayEnd(end *relayEnd) {
-	store := relayEndRecorder.Load()
-	if store == nil || end.guid == "" {
+	store := relayEndStoreFor(end)
+	if store == nil {
+		utils.LogEvent(relayEndEvent, end)
 		return
 	}
-	line := relayEndLine(end)
+	store.keep(end.guid, utils.LogEventLine(relayEndEvent, end))
+}
+
+// relayEndStoreFor is the store that keeps end, or nil when keeping records is off. An event without
+// a GUID is not kept: no reply names it, so nothing could ask for it.
+func relayEndStoreFor(end *relayEnd) *relayEndStore {
+	if end.guid == "" {
+		return nil
+	}
+	return relayEndRecorder.Load()
+}
+
+// keep holds line, an event's record, under guid.
+func (store *relayEndStore) keep(guid string, line []byte) {
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	if record, held := store.records[end.guid]; held {
+	if record, held := store.records[guid]; held {
 		// A rewrite keeps the GUID's place and drops nothing, so it cannot lose the record it
 		// counts. It can take the store past its byte bound until the next new record, which drops
 		// the oldest GUIDs, this one included once it is the oldest.
@@ -92,8 +98,8 @@ func recordRelayEnd(end *relayEnd) {
 		return
 	}
 	store.makeRoomFor(len(line))
-	store.order = append(store.order, end.guid)
-	store.records[end.guid] = &relayEndRecord{line: line, writes: 1}
+	store.order = append(store.order, guid)
+	store.records[guid] = &relayEndRecord{line: line, writes: 1}
 	store.bytes += len(line)
 }
 
@@ -125,13 +131,4 @@ func readRelayEnd(guid string) (line []byte, writes int, enabled bool) {
 		return nil, 0, true
 	}
 	return record.line, record.writes, true
-}
-
-// relayEndLine renders end as utils.LogEvent writes it: the event's fields at INFO, with the time
-// it was kept and the event's name as the message.
-func relayEndLine(end *relayEnd) []byte {
-	var line bytes.Buffer
-	logger := zerolog.New(&line).With().Timestamp().Logger()
-	logger.Info().EmbedObject(end).Msg(relayEndEvent)
-	return bytes.TrimSuffix(line.Bytes(), []byte("\n"))
 }

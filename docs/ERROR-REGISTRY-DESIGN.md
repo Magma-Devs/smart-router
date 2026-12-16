@@ -6,6 +6,11 @@ Four layers, each with a dedicated router error code range.
 
 > **Retryable** means: retrying the same relay (with the same parameters) to a different endpoint/provider has a chance of succeeding. `Yes` = retry on a different provider. `No` = do not retry.
 
+A typed upstream HTTP 429 permits another provider attempt within the configured
+retry limit. A JSON-RPC body inside that refused HTTP response can reuse a code
+such as `-32005`; it does not make the transport rate limit permanent. A JSON-RPC
+error in an HTTP 200 response keeps its registry retry verdict.
+
 ### Reserved Codes
 
 | Code | Name | Description | Retryable |
@@ -56,27 +61,33 @@ Errors returned by the blockchain node itself (not execution/state errors).
 |------|------|-------------|-----------|---------------|
 | **Generic Node Errors (2000-2099)** |||||
 | 2001 | `NODE_METHOD_NOT_FOUND` | Node reports the method is not on its surface; another provider may serve it (SubCategoryNodeCapability, MAG-2771) | Yes | JSON-RPC -32601 |
-| 2002 | `NODE_METHOD_NOT_SUPPORTED` | Method exists but is DISABLED on this specific node (provider tier / policy / admin config), or a part of it is, such as the pending block tag (MAG-5021). Retryable on a different provider (SubCategoryNodeCapability) | Yes | JSON-RPC -32004 / MessageContains("method not supported" / "pending state is not supported") |
+| 2002 | `NODE_METHOD_NOT_SUPPORTED` | Method exists but is DISABLED on this specific node (provider tier / policy / admin config), or a part of it is, such as the pending block tag (MAG-5021). Retryable on a different provider (SubCategoryNodeCapability) | Yes | JSON-RPC -32004 / MessageContains("method not supported" / "pending state is not supported"); a CometBFT node's answer about what its config leaves out: indexing switched off, the psql indexer, ABCI results it does not keep (rule 3 below), on gRPC and REST too where a Cosmos SDK node passes it on |
 | 2003 | `NODE_INTERNAL_ERROR` | Internal node error. CometBFT's -32603 is read with its `data` first, and the reasons rule 3 below names get their own codes (MAG-5325) | Yes | JSON-RPC -32603 |
 | 2004 | `NODE_SERVER_ERROR` | Generic server error | Yes | JSON-RPC -32000 |
-| 2005 | `NODE_RATE_LIMITED` | Rate limited by node (SubCategoryRateLimit) | Yes | HTTP 429 / JSON-RPC code 429 / MessageContains("rate limit", "too many requests") / Tron: the rate limiter's whole servlet-error message (§9.4) |
+| 2005 | `NODE_RATE_LIMITED` | Rate limited by node (SubCategoryRateLimit). On JSON-RPC the two wording rows still read "rate limit" and "too many requests" anywhere in a node's message, on every chain, until the release that ships MAG-5248 items 2 and 3; the provider rows decide once they go (MAG-5487). A node's "enhance_your_calm" is no rate limit: the HTTP/2 signal is read from the transport's error (2025). A JSON-RPC batch reply is one when every element is one by its own code and message (`common.JSONRPCBatchRateLimit`) | Yes | HTTP 429 / JSON-RPC code 429 / MessageContains("rate limit", "too many requests") on JSON-RPC, until MAG-5248 / a provider's code and sentence together: Ankr's -32090 "too many requests", QuickNode's -32007 "request limit reached" / proxyd's "over rate limit" on EVM / a chain's own row: XRPL `tooBusy`, Tron: the rate limiter's whole servlet-error message (§9.4) / gRPC: a status whose text names a rate limit / Go's HTTP/2 GOAWAY with ENHANCE_YOUR_CALM for a stream the server never received ("Transport received GOAWAY from server"), on JSON-RPC and REST |
 | 2006 | `NODE_SERVICE_UNAVAILABLE` | Node temporarily unavailable | Yes | HTTP 503 |
 | 2007 | `NODE_SYNCING` | Node is syncing/catching up | Yes | MessageContains("node is syncing" / "catching up to the chain") |
 | 2008 | `NODE_UNIMPLEMENTED` | Method not implemented on this node; another provider may serve it (SubCategoryNodeCapability, MAG-2771) | Yes | gRPC 12, HTTP 501 |
-| 2009 | `NODE_ENDPOINT_NOT_FOUND` | Endpoint not found on this node; another provider may serve it (SubCategoryNodeCapability, MAG-2771) | Yes | REST message rows ("endpoint/route/path not found"); JSON-RPC and gRPC `HTTPStatusContains(404)`. A REST HTTP 404 is 2017 — see §9 |
+| 2009 | `NODE_ENDPOINT_NOT_FOUND` | Endpoint not found on this node; another provider may serve it (SubCategoryNodeCapability, MAG-2771) | Yes | JSON-RPC and gRPC `HTTPStatusContains(404)`. A REST HTTP 404 is 2017 — see §9. A REST body that names a missing route has no row of its own: its status decides it |
 | 2010 | `NODE_METHOD_NOT_ALLOWED` | HTTP method not allowed by this node; another provider may serve it (SubCategoryNodeCapability, MAG-2771) | Yes | HTTP 405 |
 | 2011 | `NODE_LIMIT_EXCEEDED` | Request exceeds node limit (e.g., eth_getLogs range) (SubCategoryRateLimit) | No | JSON-RPC -32005 |
 | 2012 | `NODE_RESOURCE_NOT_FOUND` | Resource not found at node level (SubCategoryDataScope) | Yes | JSON-RPC -32001; XRP `actNotFound`, `entryNotFound`, `objectNotFound` and the other account/object/credential not-found names (MAG-4817) |
 | 2013 | `NODE_RESOURCE_UNAVAILABLE` | Resource exists but unavailable (SubCategoryDataScope) | Yes | JSON-RPC -32002 |
 | 2014 | `NODE_GATEWAY_TIMEOUT` | Gateway timeout (HTTP 504 from provider) | Yes | HTTP 504 |
-| 2015 | `NODE_BAD_GATEWAY` | Bad gateway (HTTP 502 from provider) | Yes | HTTP 502 |
-| 2016 | `NODE_UNAUTHORIZED` | Upstream rejected router credentials (HTTP 401); another provider may serve it (SubCategoryNodeCapability, MAG-2771) | Yes | JSON-RPC and gRPC `HTTPStatusContains(401)`. A REST HTTP 401 is 2018 — see §9 |
-| 2018 | `NODE_ACCESS_DENIED` | Endpoint refused the router itself — credentials, plan or quota, WAF or IP rule, proxy auth, protocol, region | Yes | REST HTTP 401, 402, 403, 407, 426, 451 |
+| 2015 | `NODE_BAD_GATEWAY` | Bad gateway (HTTP 502 from provider, or a REST read's 2xx that is not JSON on a chain that declares plain_text) | Yes | HTTP 502; a REST read's non-JSON 2xx on a chain that declares `plain_text` (MAG-5254) |
+| 2016 | `NODE_UNAUTHORIZED` | Upstream rejected router credentials (HTTP 401); another provider may serve it (SubCategoryNodeCapability, MAG-2771). On JSON-RPC and Tendermint RPC, a 401 whatever the body says (§13) | Yes | JSON-RPC and gRPC `HTTPStatusContains(401)`. A REST HTTP 401 is 2018 — see §9 |
+| 2018 | `NODE_ACCESS_DENIED` | Endpoint refused the router itself — credentials, plan or quota, WAF or IP rule, proxy auth, protocol, region. On a REST read, a 401, 402 or 403 whatever the body says (§9.6) | Yes | REST HTTP 401, 402, 403, 407, 426, 451 (a read's 407, 426 and 451 are 2020, §9.6); JSON-RPC and Tendermint RPC HTTP 402, 403 whatever the body (§13) |
 | 2017 | `NODE_DATA_NOT_HELD` | Endpoint does not hold the requested data — pruned or never existed (SubCategoryDataScope) | Yes | gRPC 5, gRPC 11 |
 | 2019 | `NODE_ABORTED` | Node aborted the operation. On Sui, the validators' answer to a submitted transaction: consensus rejection, expired status, an input object that does not exist yet, already finalized under other signatures, or another transient processing failure. Sui's own message calls it retriable with another submission, which is the client's call; not evidence against the endpoint, so not scored. CometBFT's `broadcast_tx_commit` answers the same kind with -32603 "timed out waiting for tx to be included in a block": the transaction passed CheckTx and may still land (MAG-5325) | No | gRPC 10; CometBFT -32603 commit timeout |
-| 2020 | `NODE_UNRECOGNIZED_ERROR` | An error the router has no row for. On GraphQL (MAG-5121): an error with no code or an unknown code inside a 200, or a 4xx status GraphQL's status table does not name (400, 409, 410, 413, 415, 422, ...). On Tron (MAG-5449): a java-tron servlet error whose exception class no Tron row names, and GetBlockServlet's `id must be legal block hash.` (§9.4). The router cannot tell whose mistake it is, so it asks another provider and does not blame this one; when every provider says the same, a provider's reply is served as is | Yes | GraphQL; Tron servlet error |
-| 2021 | `NODE_URL_REFUSED` | GraphQL only (MAG-5121): HTTP 404, 405 or a redirect on GraphQL's one url. Says the configured url is wrong, so every request to it fails the same way: retried and blamed on the endpoint | Yes | HTTP 404, 405, 3xx (GraphQL) |
-| 2022 | `NODE_UNLISTED_SERVER_ERROR` | REST (MAG-5490): a 5xx no status row names. A provider fault: retried and blamed. May have reached the node, like a 502 or 504 | Yes | HTTP 505–511, 528, 529, 531–599 (REST) |
+| 2020 | `NODE_UNRECOGNIZED_ERROR` | An error the router has no row for. On GraphQL (MAG-5121): an error with no code or an unknown code inside a 200, or a 4xx status GraphQL's status table does not name (400, 409, 410, 413, 415, 422, ...). On Tron (MAG-5449): a java-tron servlet error whose exception class no Tron row names (§9.4; GetBlockServlet's `id must be legal block hash.`, which a row names, is 3380 `CHAIN_TRON_BLOCK_HASH_NOT_HELD`). On a REST read (MAG-5254, §9.6): a bare 409, a 407, 426 or 451, a 4xx no status row names, and any reply no row reads. On JSON-RPC and Tendermint RPC (MAG-5248, §13): an error no row reads under a 2xx, and a bare 409 or a 4xx no status row names. The router cannot tell whose mistake it is, so it asks another provider and does not blame this one; when every provider says the same, a provider's reply is served as is | Yes | GraphQL; REST read; Tron servlet error; JSON-RPC |
+| 2021 | `NODE_URL_REFUSED` | GraphQL (MAG-5121): HTTP 404, 405 or a redirect on GraphQL's one url. REST (MAG-5254, §9.6): a redirect the router does not follow: a read's off its configured site, and a write's other than its own site's 307 or 308; the attempt gets no answer, and a read's client gets the router's own 502. A write's copy may have run (MAG-6236), and its client gets the unclear-write reply. Says the configured url is wrong, so every request to it fails the same way: retried and blamed on the endpoint (on a REST read, once another provider answered the same request) | Yes | HTTP 404, 405, 3xx (GraphQL); 1xx, 3xx not followed (REST) |
+| 2022 | `NODE_UNLISTED_SERVER_ERROR` | REST (MAG-5490) and JSON-RPC (MAG-5248, §13; the Cloudflare 520-530 rows are not read there): a 5xx no status row names. A provider fault: retried and blamed. May have reached the node, like a 502 or 504. A body a chain's own row reads is the node's answer instead, with that row's verdict (§9.2) | Yes | HTTP 505–511, 528, 529, 531–599 (REST); 505–599 (JSON-RPC) |
+| 2026 | `NODE_REFUSED_REQUEST` | JSON-RPC and Tendermint RPC (MAG-5248, §13): a node's -32600 to a request the router sent well-formed, and a bare HTTP 413 (the node's own size limit). Cannot serve here (C3): retried on another provider and not blamed (SubCategoryNodeCapability). A write copy keeps the forwarding of 4002 and 4006 | Yes | JSON-RPC -32600; JSON-RPC HTTP 413 |
+| 2027 | `NODE_PARSE_ERROR` | JSON-RPC and Tendermint RPC (MAG-5248, §13): a node's -32700 to a request the router had parsed as valid JSON. Parsers differ: a stricter parser can refuse a body the router accepted, so the node cannot serve it here (C3): retried, not blamed, not scored | Yes | JSON-RPC -32700 |
+| 2028 | `NODE_MALFORMED_REPLY` | JSON-RPC and Tendermint RPC (MAG-5248, §13): a 2xx that holds no JSON-RPC reply to a request owed one (empty, `{}`, neither result nor error), or a batch reply whose element count or ids are not the batch's. No answer came (C5): retried and blamed. A read batch's such reply is still the node's: blamed once another provider answers the same batch when it carries the node's error object (held, #914), at once when it carries none, and served to the client as a node error when no provider answers (956-8). A write batch answered by one error element for the whole batch (geth's "batch too large") is not this: it is the node's error reply, as on main (956-13). May have reached the node | Yes | the JSON-RPC sender's reply check |
+| 2025 | `NODE_HTTP2_RATE_LIMITED` | JSON-RPC and REST (MAG-5487), and gRPC (MAG-5865): the server asked the router to slow down at the HTTP/2 layer on a stream it had received, a stream reset with ENHANCE_YOUR_CALM or a GOAWAY with it that closed the connection while the stream was in flight (SubCategoryRateLimit). Held off and not scored, as 2005 is. May have reached the node, so a write cut off this way is unclear. A GOAWAY for a stream the server never received is 2005. Read from the transport's error only, never from a node's reply. On gRPC, read from grpc-go's status for a call whose node sent no status (`GRPCReplyLostError`); a stream above the GOAWAY's last id gets grpc-go's own draining status, which names no code, and grpc-go sends the call again by itself | Yes | Go's HTTP/2 transport: `stream error: ...; ENHANCE_YOUR_CALM`, `server sent GOAWAY and closed the connection; ... ErrCode=ENHANCE_YOUR_CALM`; grpc-go: `stream terminated by RST_STREAM with error code: ENHANCE_YOUR_CALM`, `... received prior goaway: code: ENHANCE_YOUR_CALM` |
+| 2023 | `NODE_SUBSCRIPTION_LIMIT` | WebSocket subscribe: the connection already holds as many subscriptions as the node allows one client, or already holds this one. The router puts many clients' subscriptions on one upstream connection, so CometBFT's default of 5 per client is routine. The node's truthful limit: neither scored nor held off | Yes | CometBFT -32603 `max_subscriptions_per_client N reached`, `already subscribed` (the whole data); `broadcast_tx_commit` refuses with the first before it sends the transaction, also under a GET URI request's 500 |
+| 2024 | `NODE_SUBSCRIPTION_CAPACITY` | WebSocket subscribe: the node serves as many subscribing clients as it allows, and refuses the next on any connection. Not the endpoint failing, so not scored; and it says nothing of the node's other requests, so no rate limit, which would hold the url off for its relays and its chain tracker's poll. The WebSocket manager holds the url off for subscriptions alone | Yes | CometBFT -32603 `max_subscription_clients N reached` (the whole data); `broadcast_tx_commit` refuses with it before it sends the transaction, also under a GET URI request's 500, and such a relay is neither scored nor held off |
 
 > **SubCategoryDataScope is no longer 2017 alone.** FAILOVER-TASKS section 2 extended it to every
 > "the answer you want is not here" code: 2012, 2013, 3201-3206, and the chain-specific not-found
@@ -94,7 +105,7 @@ Errors returned by the blockchain node itself (not execution/state errors).
 Errors from the blockchain execution/state layer — transaction failures, state queries, etc.
 
 Uses a **tiered classification system** (see Section 3 for details):
-- **Tier 1 (Generic):** Semantic codes covering all chains (e.g., `CHAIN_NONCE_TOO_LOW`)
+- **Tier 1 (Generic):** Semantic codes covering all chains (e.g., `CHAIN_NONCE_TOO_LOW`), except the rows in one node software's words, which read only the chains that run it (§3, scoped generic rows)
 - **Tier 2 (Chain-specific):** Distinct codes ONLY where retryability differs from the generic pattern
 
 | Code | Name | Description | Retryable | Chains |
@@ -133,8 +144,9 @@ Uses a **tiered classification system** (see Section 3 for details):
 | 3205 | `CHAIN_DATA_NOT_AVAILABLE` | Historical data not available | Yes | Universal |
 | 3206 | `CHAIN_BLOCK_TOO_OLD` | Block results only for recent blocks | Yes | Cosmos |
 | 3207 | `CHAIN_LOG_RESPONSE_TOO_LARGE` | Log query returned too many results | No | EVM |
+| 3208 | `CHAIN_RESPONSE_TOO_LARGE` | The answer is larger than the node serves in one reply, and every node of the chain refuses it alike: CometBFT's `genesis` for a genesis over its fixed 16 MiB chunk ("use the genesis_chunked API instead"). The node's answer goes back; not the node's fault | No | CometBFT (Tendermint RPC) |
 | **Solana-Specific (3300-3319) — Tier 2** |||||
-| 3302 | `CHAIN_SOLANA_MISSING_LONG_TERM` | Slot missing in long-term storage (-32009) | No | Solana |
+| 3302 | `CHAIN_SOLANA_MISSING_LONG_TERM` | Slot skipped, or missing in long-term storage (-32009). A not-found row (C3 `not_found`, MAG-5279): asked of one more provider, then the node's reply goes back; not the node's fault. Read by its code, or by its words under any code but -32001 to -32007, whose own rows come first, and -32700, -32600 and -32602, which describe the request and may quote it (MAG-6412) | Yes | Solana |
 | 3303 | `CHAIN_SOLANA_LEDGER_JUMP` | Missing due to ledger jump/snapshot (-32007) | Yes | Solana |
 | 3304 | `CHAIN_SOLANA_BLOCKHASH_NOT_FOUND` | Blockhash not found/expired | No | Solana |
 | 3305 | `CHAIN_SOLANA_SIMULATION_FAILED` | Transaction simulation failed (-32002) | No | Solana |
@@ -175,6 +187,8 @@ Uses a **tiered classification system** (see Section 3 for details):
 | 3361 | `CHAIN_NEAR_UNKNOWN_CHUNK` | Chunk not found (UNKNOWN_CHUNK) | Yes | NEAR |
 | 3362 | `CHAIN_NEAR_INVALID_SHARD_ID` | Shard ID does not exist (INVALID_SHARD_ID) | No | NEAR |
 | 3363 | `CHAIN_NEAR_NOT_SYNCED_YET` | Node still syncing (NOT_SYNCED_YET) | Yes | NEAR |
+| **Tron-Specific (3380-3399) — Tier 2** |||||
+| 3380 | `CHAIN_TRON_BLOCK_HASH_NOT_HELD` | GetBlockServlet's `id must be legal block hash.` (MAG-5449, MAG-5250): an id that is no block hash, or a new block's hash asked of a node behind the others, which the router cannot tell apart. Another provider is asked and none is blamed: the flags 2020 `NODE_UNRECOGNIZED_ERROR` gave the row before it had its own verdict (node capability, retried). A row recognises the reply, so the success rate counts it C3 (`cannot_serve`, "behind"), never R-G's unknown. The condition, a block this node does not hold, reads as the DataScope contract above (as 3360 does). The node-capability flags are kept on purpose so retry and scoring stay as they were. Moving it to DataScope would stop the availability sample, so it is a follow-up | Yes | Tron |
 
 ### Layer D: User Errors (`USER_*` — range 4000-4999) — Category: External
 Errors caused by malformed or invalid client requests — classified by nature of error, regardless of where caught (pre-forwarding by the router or returned by node).
@@ -183,12 +197,12 @@ Layer D codes are non-retryable but charge **normal CU** — the provider does r
 
 | Code | Name | Description | Retryable | Standard Code |
 |------|------|-------------|-----------|---------------|
-| 4001 | `USER_PARSE_ERROR` | Invalid JSON in request | No | JSON-RPC -32700 |
-| 4002 | `USER_INVALID_REQUEST` | Request is not a valid JSON-RPC/REST/gRPC object | No | JSON-RPC -32600 |
+| 4001 | `USER_PARSE_ERROR` | Invalid JSON in request | No | A java-tron servlet parse error (§9.4). A node's JSON-RPC -32700 is 2027 since MAG-5248 |
+| 4002 | `USER_INVALID_REQUEST` | Request is not a valid JSON-RPC/REST/gRPC object | No | REST HTTP 400 and kin. A node's JSON-RPC -32600 is 2026 since MAG-5248 |
 | 4003 | `USER_INVALID_PARAMS` | Invalid method parameters | No | JSON-RPC -32602 |
 | 4004 | `USER_INVALID_BLOCK_FORMAT` | Invalid block number format (e.g., non-hex) | No | MessageContains("hex string without 0x prefix" / "invalid block number" / "invalid block hash") |
 | 4005 | `USER_INVALID_ADDRESS` | Invalid address format | No | MessageContains("bad address checksum" / "invalid address") |
-| 4006 | `USER_REQUEST_TOO_LARGE` | Request body exceeds size limit | No | HTTP 413 |
+| 4006 | `USER_REQUEST_TOO_LARGE` | Request body exceeds size limit | No | REST HTTP 413. A JSON-RPC 413 is 2026 since MAG-5248 |
 | 4007 | `USER_INVALID_HEX` | Invalid hex encoding | No | MessageContains("hex string has odd length" / "invalid hex") |
 
 ---
@@ -203,6 +217,15 @@ Each router error has:
 - **Retryable** (bool): Whether the error warrants retry on a different provider
 - **Description** (string): Human-readable explanation
 
+A verdict name is either a registered router verdict, with the code above, or **a chain's own**,
+defined in its lava-specs spec by a row that gives it a class and reason (PRD
+`PER-CHAIN-ERROR-CLASSIFICATION-PRD.md` §2.3; MAG-5606). A chain's own verdict has no number: it is
+named in logs, metrics (`smartrouter_errors_total{error_name}`) and `relay_end` like any other, its
+flags follow its class (C2 not retryable; C3 retryable on the data-scope or capability axis; C4 the
+rate limit; C5 the node at fault), and it equals no other verdict under `errors.Is`. Because a chain
+may give one name another class than its parent does, one `error_name` can carry a different
+`retryable` per `chain_id`.
+
 ### Visibility Scope
 Router error codes are **internal only** — they live within the router protocol layer:
 - **Smart Router path:** Between router and endpoint (user and node never see router codes)
@@ -214,15 +237,24 @@ Router error codes are **internal only** — they live within the router protoco
 
 ## 3. Design: Tiered Error Classification System
 
-Errors are classified using a two-level lookup with chain-family awareness.
+Errors are classified in three tiers, by the chain's family and the reply's transport:
+
+1. the family's own rows (`chainErrorMappings`, Tier 2), which read every transport;
+2. on REST only, the rows of the node software behind the family's REST interface
+   (`chainInterfaceErrorMappings`, Tier 2b, §9.1). A chain with no family gets every node
+   software's REST rows;
+3. the transport's generic rows (`genericErrorMappings`, Tier 1), of which a row in one node
+   software's words reads only the chains that run it (scoped generic rows, below).
+
+The first row that matches decides; a reply no row matches is `UNKNOWN_ERROR`.
 
 ### Chain Families
 
-A chain's family comes from its spec's imports. `protocol/common/error_registry.go` names the family of each spec that imports nothing (`rootChainFamilies`); when the router loads its spec catalog (`statetracker.RegisterForSpecUpdatesOrSetStaticSpecsWithToken`), `RegisterChainFamilies` gives every other spec the family of its first import that has one, through the imports' own imports. HOD1 imports ETH1 and is `EVM`; PEP imports DOGE, which imports BTC, and is `Bitcoin`; CANTO imports ETH1 before the Cosmos SDK specs and is `EVM`, EVMOS imports COSMOSSDK50 first and is `CosmosSDK`. A spec added to lava-specs is classified with its parent's rows without a router release, and a spec with imports is never listed by hand, so its family cannot disagree with them (MAG-5246).
+A chain's family comes from its spec's imports. `protocol/common/error_registry.go` names the family of each spec that imports nothing (`rootChainFamilies`); when the router loads its spec catalog (`staticspec.Load`), `RegisterChainFamilies` gives every other spec the family of its first import that has one, through the imports' own imports. HOD1 imports ETH1 and is `EVM`; PEP imports DOGE, which imports BTC, and is `Bitcoin`; CANTO imports ETH1 before the Cosmos SDK specs and is `EVM`, EVMOS imports COSMOSSDK50 first and is `CosmosSDK`. A spec added to lava-specs is classified with its parent's rows without a router release, and a spec with imports is never listed by hand, so its family cannot disagree with them (MAG-5246).
 
-`GetChainFamilyOrDefault` returns `ChainFamilyUnknown` (a dedicated sentinel, NOT `EVM`) when a chain has no family — Tier-2 lookups against the sentinel intentionally miss so classification falls through to transport-scoped Tier-1 matchers rather than silently inheriting another family's semantics.
+`GetChainFamilyOrDefault` returns `ChainFamilyUnknown` (a dedicated sentinel, NOT `EVM`) when a chain has no family — Tier-2 lookups against the sentinel intentionally miss so classification falls through to transport-scoped Tier-1 matchers rather than silently inheriting another family's semantics. The REST chain rows (Tier 2b) are the exception: a chain with no family keeps every node software's, as every chain had them before MAG-5253 (§9.1), and the router warns at startup that the chain has no family.
 
-`common.IsSolanaFamily` and chainlib's `isUTXOFamily` (the JSON-RPC 1.0 reply fixup) read the same families, so there is a single source of truth. `TestEveryLavaSpecHasAChainFamily` reads lava-specs main in the `lava-specs chain families` check (on every PR, on main and nightly) and fails when a spec gets no family, when a spec with imports is listed in `rootChainFamilies`, or when a chain is `Bitcoin` without importing BTC. That check is not required, so a spec merged in lava-specs never blocks a smart-router merge; the required unit-tests skip the test.
+`common.IsSolanaFamily` and chainlib's `isUTXOFamily` (the JSON-RPC 1.0 reply fixup) read the same families, so there is a single source of truth. `TestEveryLavaSpecHasAChainFamily` reads lava-specs main in the `lava-specs chain families` check (on every PR, on main and nightly) and fails when a spec gets no family, when a spec with imports is listed in `rootChainFamilies`, or when a chain is `Bitcoin` without importing BTC. The same check runs `TestLavaSpecRowsMatchTheRouterFamilies`, the family check of PRD §8.2 (MAG-5607): for every enabled chain and interface it serves, the error rows the chain gets from lava-specs (through every import, in §2.5's order) must give the verdicts its family's rows on main give it, apart from the rows that stay in router code (the ten Cosmos broadcast refusal rows and XRP's `te[fmlr]` catch-all). It fails on a lava-specs change that gives a chain rows its family doesn't have or takes some away, gives a write verdict, or leaves a section the router can't read, until the switch deletes the family tables. The Tron, Stellar and Aptos tables came after Step 1 and are not yet in lava-specs (`familiesNotYetInSpecs`); a family table in neither list fails the required unit-tests. So do the family tables keyed by interface (`chainInterfaceErrorMappings`, Tier 2b), which no root spec carries yet: the check compares none of them, each is named in `interfaceTablesNotYetInSpecs`, and one that isn't fails the required unit-tests. A difference PRD §8.2 lets stand is declared in `declaredDifferences`, and a declaration that no longer matches fails. Row classes are the validator's to check (`cmd/specvalidate`). That check is not required, so a spec merged in lava-specs never blocks a smart-router merge; the required unit-tests skip both tests, and run the family check's own cases on catalogs built in the test.
 
 | ChainFamily | Root specs (every spec importing one takes its family) |
 |-------------|-----------|
@@ -241,9 +273,9 @@ A chain's family comes from its spec's imports. `protocol/common/error_registry.
 | `Cardano` | CARDANO |
 | `Tezos` | TEZOS |
 | `Substrate` | POLKADOT, POLKADOTASSETHUB, KUSAMA, KUSAMAASSETHUB, POLYMESH, ACA, AVT, BITTENSOR, BSX, ENJ, ENJIN, HYDRATION, LIT, TRAC, XRT |
-| One chain each | ALEO, ALGORAND, ARWEAVE, AVALANCHEP, CANTON, CASPER, CONCORDIUM, DCR, FUELNETWORK, ICP, ION, IOTA, KASPA, MINA, MONERO, MORALIS, MULTIVERSX, QUAI, SC, SQDSUBGRAPH, STACKS, VECHAIN — no rows yet |
+| One chain each | ALEO, ALGORAND, ARWEAVE, AVALANCHEP, CANTON, CASPER, CONCORDIUM, DCR, FUELNETWORK, ICP, ION, IOTA, KASPA, MINA, MONERO, MORALIS, MULTIVERSX, QUAI, SC, SQDSUBGRAPH, STACKS, VECHAIN — no rows yet, except MULTIVERSX's one REST row (§9.1) |
 | `PolygonZkEVM` | (no chain IDs currently map to this family — matchers live in Tier-1 EVM) |
-| `Unknown` | sentinel — Tier-2 lookups miss and fall through to Tier-1 |
+| `Unknown` | sentinel — Tier-2 lookups miss and fall through to Tier-1; on REST, every node software's REST rows (§9.1) come first |
 
 ### Classification Logic
 
@@ -264,11 +296,30 @@ func ClassifyError(connectionError *RouterError, chainFamily ChainFamily, transp
         }
     }
 
+    // Step 1b: REST replies only. What the node software behind the family's REST interface
+    // writes in its error body (§9.1)
+    if transport == TransportREST {
+        for _, mapping := range ChainInterfaceErrorMappings[chainFamily][TransportREST] {
+            if mapping.Matcher.Matches(errorCode, errorMessage) {
+                return mapping.RouterError
+            }
+        }
+    }
+
     // Step 2: Fall back to generic semantic mappings (Tier 1)
     // Only check matchers applicable to this transport type
-    // (e.g., EVM/JSON-RPC chains skip gRPC matchers, Cosmos/gRPC chains skip HTTP matchers)
-    for _, mapping := range GenericErrorMappings[transport] {
-        if mapping.Matcher.Matches(errorCode, errorMessage) {
+    // (e.g., EVM/JSON-RPC chains skip gRPC matchers, Cosmos/gRPC chains skip HTTP matchers),
+    // and of the rows in one node software's words only those the chain reads (scoped generic
+    // rows, below). ClassifyErrorIn takes the chain's scope; ClassifyError, the family's.
+    for _, mapping := range GenericErrorMappingsFor(FamilyScope(chainFamily))[transport] {
+        matcher := mapping.Matcher
+        if scoped, ok := matcher.(familyScopedMatcher); ok { // an onlyOn row
+            if !slices.Contains(scoped.families, chainFamily) {
+                continue
+            }
+            matcher = scoped.ErrorMatcher
+        }
+        if matcher.Matches(errorCode, errorMessage) {
             return mapping.RouterError
         }
     }
@@ -290,6 +341,30 @@ func ClassifyMessage(code int, message string) *RouterError {
     return RouterErrorUnknown
 }
 ```
+
+**Scoped generic rows.** A generic row in one node software's words reads only the chains that run
+it, and keeps its place in the match order there. `onlyWhereEVMJSONRPC` scopes a row to the chains
+that serve EVM JSON-RPC (`ChainScope.ServesEVMJSONRPC`): those of the `EVM` and `Quai` families, and
+any chain whose spec enables `eth_sendRawTransaction` in an enabled JSON-RPC collection, whatever its
+family. The router records the second when it loads the chain's spec (`RegisterEVMJSONRPCChain`), so a
+chain that adds EVM JSON-RPC in lava-specs reads these rows with no list to update. Sei and Evmos (Cosmos
+SDK), the Substrate chains with an EVM and VeChain serve it; TRX's spec disables
+`eth_sendRawTransaction`, so TRX does not. `init` builds the generic table twice, with these rows and
+without them, and `ClassifyErrorIn` picks one by the chain's scope (`genericErrorMappingsFor`). A caller
+that knows the chain classifies with `ChainScopeOf(chainID)`; one that knows only the family gets
+`FamilyScope`, which serves EVM JSON-RPC on `EVM` and `Quai` alone. A chain proxy's error handler
+(chainlib's `handleAndClassify`) knows its chain and reads by its spec too. `ShouldRetryError` knows no
+chain and reads none of these rows: the sender has already wrapped the error with the verdict it read in
+the chain's scope, and a verdict that is not retried decides before any text is read. `onlyOn` scopes a
+row to families.
+
+| row | read on | elsewhere |
+| --- | --- | --- |
+| "already known", "AlreadyKnown", "known transaction" → `CHAIN_TX_ALREADY_KNOWN` | chains that serve EVM JSON-RPC | the chain's own duplicate row (XRPL `tefALREADY`, Bitcoin -27, Starknet 59), else no verdict from these words (MAG-5489) |
+| geth's refusals of the transaction itself, under its -32000: its bytes ("typed transaction too short", an rlp error that names a transaction type, a value over 256 bits), its signature ("invalid sender: …"), a protocol limit or its blobs → `CHAIN_TX_REJECTED`, `CHAIN_INVALID_SIGNATURE`, `CHAIN_GAS_LIMIT_EXCEEDED`, `CHAIN_GAS_TOO_LOW`, `CHAIN_TX_UNDERPRICED` (MAG-5268) | chains that serve EVM JSON-RPC | no verdict from these words |
+| The transaction words of geth, Erigon and Nethermind: "nonce too low", "nonce is too low" → `CHAIN_NONCE_TOO_LOW`; "nonce too high", "nonce is too high" → `CHAIN_NONCE_TOO_HIGH`; "InsufficientFunds", "insufficient MaxFeePerGas", "insufficient sender balance" → `CHAIN_INSUFFICIENT_FUNDS`; "intrinsic gas too low", "IntrinsicGas", "gas limit below intrinsic gas" → `CHAIN_GAS_TOO_LOW`; "exceeds block gas limit" → `CHAIN_GAS_LIMIT_EXCEEDED`; "replacement transaction underpriced", "could not replace existing tx" → `CHAIN_TX_REPLACEMENT_UNDERPRICED`; "transaction underpriced", "underpriced", "fee too low" → `CHAIN_TX_UNDERPRICED`; "txpool is full" → `CHAIN_MEMPOOL_FULL`; "max fee per gas less than block base fee" → `CHAIN_MAX_FEE_BELOW_BASE` (MAG-5854) | chains that serve EVM JSON-RPC | the chain's own row for the same refusal (XRPL `tefPAST_SEQ` and `terPRE_SEQ`, Starknet 52 to 54, the Cosmos SDK's sequence and fee rows and broadcast codes, bitcoind -6, -25 and -26, Stellar `TRY_AGAIN_LATER`), else no verdict from these words: `UNKNOWN_ERROR` under a 2xx, and under any other status the status decides. The slot-already-used signatures still read "nonce too low" on every chain (§5.2 of the PRD) |
+| "insufficient funds" → `CHAIN_INSUFFICIENT_FUNDS` | every chain: not the EVM node software's words alone. The Cosmos SDK writes them (x/bank, in a failed `abci_query`'s log, such as a simulation's), bitcoind's wallet calls do (-4 from `fundrawtransaction`), and Solana's own sentences carry them | |
+| -32000 → `NODE_SERVER_ERROR` | chains that serve EVM JSON-RPC | `UNKNOWN_ERROR` under a 2xx, retried and not blamed; under any other status the status decides (MAG-5248 items 2 and 3) |
 
 ### Transport Types
 
@@ -343,9 +418,13 @@ func DetectConnectionError(err error) *RouterError {
 
 `ClassifyError` Step 0 returns `connectionError` immediately if non-nil — so a detected connection error **always** takes precedence and can never produce `UNKNOWN_ERROR`.
 
-A gRPC status needs the wrapper because grpc-go words a connection it could not use as `UNAVAILABLE`, the code a node also sends when it is shutting down; the code alone cannot tell the two apart. `routersession.GRPCDirectRPCConnection` reads the stream instead (`grpc.Peer` is set only once a stream to the node is open) and wraps the status in `GRPCCallUndeliveredError` when there was none, so a refused gRPC dial disables its endpoint as `unreachable`, as a refused JSON-RPC dial does. A node's own `UNAVAILABLE` arrives on an open stream and stays `NODE_SERVICE_UNAVAILABLE` (2006).
+A gRPC status needs the wrapper because grpc-go words a connection it could not use as `UNAVAILABLE`, the code a node also sends when it is shutting down; the code alone cannot tell the two apart. `routersession.GRPCDirectRPCConnection` reads the stream instead (`grpc.Peer` is set only once a stream to the node is open) and wraps the status in `GRPCCallUndeliveredError` when there was none, so a refused gRPC dial disables its endpoint as `unreachable`, as a refused JSON-RPC dial does. The wrapper's text has the node's address replaced (`common.NewGRPCCallUndeliveredError`); the rows still read the fault from it. A node's own `UNAVAILABLE` arrives on an open stream and stays `NODE_SERVICE_UNAVAILABLE` (2006).
 
-An open stream is not enough on its own: grpc-go also writes `UNAVAILABLE` when the connection breaks during the call ("error reading from server: ... connection reset by peer"). The connection's stats handler records whether the node's status frame arrived (`common.GRPCStatusFrame`). When it did not, a status grpc-go writes for a broken call (`UNAVAILABLE`, a stream reset, a stream closed without a status) is wrapped in `GRPCReplyLostError`: no reply, `PROTOCOL_CONNECTION_RESET` (1005) or `PROTOCOL_CONNECTION_CLOSED` (1006), so another provider is asked, the endpoint is counted, and a write it carried may have run (MAG-5130). A status that names `ENHANCE_YOUR_CALM` is not wrapped: a server asking the router to slow down, by a stream reset or by a GOAWAY before it closed the connection, stays a rate limit, and the endpoint is held off, not counted. The wrapper's text has the socket's addresses replaced. A gateway's non-gRPC HTTP reply stays a reply. When no provider answered, the gRPC listener replies `UNAVAILABLE` (`DEADLINE_EXCEEDED` when a provider timed out and none answered) with "no provider answered the request" and the guid in `router-guid`, never the transport error.
+An open stream is not enough on its own: grpc-go also writes `UNAVAILABLE` when the connection breaks during the call ("error reading from server: ... connection reset by peer"). The connection's stats handler records whether the node's status frame arrived (`common.GRPCStatusFrame`). When it did not, a status grpc-go writes for a broken call (`UNAVAILABLE`, a stream reset, a stream closed without a status) is wrapped in `GRPCReplyLostError`: no reply, `PROTOCOL_CONNECTION_RESET` (1005) or `PROTOCOL_CONNECTION_CLOSED` (1006), so another provider is asked, the endpoint is counted, and a write it carried may have run (MAG-5130). A server asking the router to slow down, by a stream reset with `ENHANCE_YOUR_CALM` or by a GOAWAY with it before it closed the connection, is wrapped too, and read as JSON-RPC and REST read the same frame on a stream the server received: `NODE_HTTP2_RATE_LIMITED` (2025), a rate limit, so the endpoint is held off, not counted, that may have reached the node, so a write cut off this way is unclear (MAG-5865). A read every provider cut off this way is answered `UNAVAILABLE` with `NO_PROVIDER_ANSWER`, as JSON-RPC and REST answer it with their 502, and with the router's general sentence, "the router could not complete the request", not "no provider answered the request": 2025 is not one of the codes that mean no upstream answered (`common.NoAnswerFailure`), so the relay carries no client-facing verdict for it. It used to get grpc-go's own `RESOURCE_EXHAUSTED` or `UNAVAILABLE` and its text, as if a node had sent it. Both grpc-go texts come only on a stream the server took: a GOAWAY closes every stream above its last stream id at once with grpc-go's own draining status, and grpc-go sends that call again by itself. The wrapper's text has the socket's addresses replaced. A gateway's non-gRPC HTTP reply stays a reply. Every reply the gRPC listener writes itself to a call (a unary call, or a server stream that cannot start), rather than a node's status it passes on, names its router error, one of the names JSON-RPC publishes in `error.data.router_error`, in the `Router-Error` trailer and as the reason of a `google.rpc.ErrorInfo` detail on the status (domain `smartrouter`), whose metadata holds the guid and, on a write, `write_outcome` and `tx_hash`; the guid is in `router-guid` too (MAG-5131). The trailer is for the clients that cannot read a status's details (gRPC-Web, Node.js). A node's reply carries neither, so a client tells the router's `UNAVAILABLE` or `DEADLINE_EXCEEDED` from a node's by them. An open server stream the router ends itself carries none of them, nor `router-guid` in its trailers: it ends with the subscription manager's bare `UNAVAILABLE` ("upstream refused the subscription", "upstream subscription lost", "router is shutting down", or a client that did not keep up with its pushes). Rules for streams and subscriptions wait for their own chapter, so on a stream a client cannot yet tell the router's `UNAVAILABLE` from a node's. Nor does the listener's own `grpc.health.v1` `Check` for a service name other than the server's own (`""`) carry them: it is `NOT_FOUND` "unknown service". The status follows the router error: `REQUEST_REFUSED` is `INVALID_ARGUMENT` for a request the caller must fix and `UNIMPLEMENTED` for a method or call shape the router does not serve; `PROVIDER_UNAVAILABLE` (a pinned provider, or a sticky session's fleet claim, the router cannot ask, or a pin on a provider the request's own `router-providers-block` names), `NO_PROVIDERS` (no provider can serve the request, and it was sent to none) and `NO_PROVIDER_ANSWER` (the request was sent and no provider answered it) are `UNAVAILABLE`, `NO_PROVIDER_ANSWER` being `DEADLINE_EXCEEDED` when every provider timed out or the request's time ran out before an attempt came back; `ROUTER_FAULT`, a failure the router marks as its own (`common.RouterFault`), a handler that stopped, a call without a method name, or a read that failed for a reason no other router error names with no provider asked, is `INTERNAL`; and `OUTCOME_UNKNOWN`, a write that may have run, is `UNKNOWN`, the one router reply with that status. A server stream that cannot start names its router error too: `REQUEST_REFUSED` for a request the method cannot read (`INVALID_ARGUMENT`), a method that does not stream (`UNIMPLEMENTED`) and the subscription limit (`RESOURCE_EXHAUSTED`), and otherwise `UNAVAILABLE` with `NO_PROVIDER_ANSWER` when a provider was asked to open it and `NO_PROVIDERS` when none was. A write the listener answers itself is `UNAVAILABLE` only when its reply says it was not sent (`Router-Write-Outcome: not_sent`), and `UNKNOWN` otherwise. When no provider answered, the gRPC listener replies `UNAVAILABLE` (`DEADLINE_EXCEEDED` when a provider timed out and none answered) with "no provider answered the request", never the transport error. A relay that fails for any other reason the listener has no reply of its own for gets the status of the router error it reads from the failure: a cross-validation the providers cannot staff is `NO_PROVIDERS`, one whose answers did not settle it `NO_PROVIDER_ANSWER`; a pin the router cannot use, or no provider to serve the request (an empty pool, every endpoint disabled or too far behind the chain tip, a JSON request the router could build for no provider), is read as JSON-RPC's reply to a write that was not sent reads it (`chainlib.NotServedRouterReplyCode`); then the request's time running out, `NO_PROVIDER_ANSWER`; then a read that named a provider in `Router-Provider-Address`, `NO_PROVIDER_ANSWER`; and the rest, which the router did not expect, `ROUTER_FAULT`. A value the caller must fix is `INVALID_ARGUMENT` (below). Outside cross-validation, `Router-Provider-Address` errs toward "may have been sent": it can name a provider whose one attempt never left the router, never the reverse. The router sets it only outside cross-validation, so a cross-validated read always looks unsent there; every way one fails carries a cross-validation failure reason or an error a rule before this one reads, so no reply is wrong for it. A refusal the router made itself is answered with its own sentence alone, without the fields the router logs beside it (`common.RouterSentence`), with each address in it withheld (`common.RedactAddresses`). When the refusal's own words wrap a sentinel, its words are the sentence, not the sentinel's (`common.WithRouterSentence`): a pin the router cannot use ("Selected provider not available", for a `router-select-provider` name that is a backup, blocked or unusable for the request; "Selected provider name matches more than one provider"; "Sticky session provider cannot take this request; a sticky request is not served by another provider"; "pinned provider is too far behind the chain tip; a pinned request is not served by another provider"), a pinned node the request cannot be sent to again ("Selected provider cannot be retried" for a busy one, "Sticky session provider cannot be retried" for a sticky session's node that already failed the request), a cross-validation the providers cannot staff (such as "requested cross-validation maxParticipants exceeds available candidate endpoints", with `insufficient-capacity` or `insufficient-groups` in the trailers), and "all endpoints failed consistency pre-validation". A cross-validation whose answers did not settle it gets the router's verdict, "cross-validation failed: insufficient successful responses" or "cross-validation failed: successful responses did not reach a diverse quorum", with the reason in the trailers. A request no provider can take gets "No pairings available.", and one whose add-on no provider serves "No Providers For Addon". A value the caller must fix (`common.NewCallerRefusal`), a cross-validation header the router cannot use or a header gRPC cannot send, gets `INVALID_ARGUMENT` with its own sentence and the guid in `router-guid`. A call on a chain spec that serves nothing on gRPC, a spec switched off as a whole (`"enabled": false`) or one whose gRPC collection is switched off and that does not list the method, fails to parse before any provider is picked (`common.APINotSupportedError`: the parser holds no collection for it). It gets the listener's refusal of a method the spec switches off, `UNIMPLEMENTED`, `REQUEST_REFUSED`, "The router does not serve this method", in masked builds too; nothing is sent. A write to one of the bundled transaction methods whose outcome the router cannot tell gets `UNKNOWN` with its `OUTCOME_UNKNOWN: ` sentence from its write verdict ([gRPC write verdicts](RELAY-END-EVENT.md#grpc-write-verdicts)); any other call that fans out to every provider and whose outcome is unclear gets `UNKNOWN` with "transaction status unclear: …" and the reason. Both name `OUTCOME_UNKNOWN`. Every other failure gets "the router could not complete the request". The relay's own headers, such as the cross-validation failure headers, still come in the trailers, and the reason is in the router's log under that guid. Masked builds keep their masked reply, `UNKNOWN` with the guid in its message and in `router-guid` and no router error (no `Router-Error` trailer, no detail), except for a value the caller must fix, which keeps its `INVALID_ARGUMENT`, sentence and router error there, as the listener's other refusals do.
+
+Unary gRPC relays reconcile endpoint health across a request's attempts using
+the configured provider name as its identity across URLs. A successful relay
+starts a new sequence of consecutive failures for its endpoint.
 
 ### Matching Rules
 
@@ -365,9 +444,22 @@ An open stream is not enough on its own: grpc-go also writes `UNAVAILABLE` when 
    | `height N must be less than or equal to the current blockchain height M` | 3201 `CHAIN_BLOCK_NOT_FOUND` |
    | `tx (HASH) not found` | 3202 `CHAIN_TX_NOT_FOUND` |
    | `timed out waiting for tx to be included in a block` | 2019 `NODE_ABORTED` |
+   | `height must be greater than 0, but got N`, `heights must be non-negative`, `page should be within [1, N] range, given M` with M below 1, an `order_by` error, `maximum query length exceeded`, a search query that does not parse or compile (bare from `tx_search` and `block_search`, behind `failed to parse query: ` from `subscribe`, with any character inside a quoted string), `no evidence was provided`, `evidence.ValidateBasic failed: …`, `failed to add evidence: Invalid evidence: …`, `error during searching for a hash in the query: encoding/hex: …` (a `tx.hash` that is not hex), `there are N chunks, M is invalid` | 4003 `USER_INVALID_PARAMS`: the first node's answer, no retry |
+   | `min height N can't be greater than max height M`, `page should be within [1, N] range, given M` with M of 1 or more | 3205 `CHAIN_DATA_NOT_AVAILABLE`: retried, not at fault. CometBFT clamps a range to the node's own base and height, and counts pages from its own index |
+   | `transaction indexing is disabled`, `block indexing is disabled` (`tx_index.indexer = "null"`); `the TxIndexer.Get method is not supported`, `the TxIndexer.Search method is not supported`, `the BlockIndexer.Search method is not supported` (the psql indexer, which serves no lookup or search); `node is not persisting abci responses` (v0.34, v0.37), `node is not persisting finalize block responses` (v0.38, v1.0) (`storage.discard_abci_responses`) | 2002 `NODE_METHOD_NOT_SUPPORTED`: retried, not at fault. The node's config leaves the capability out, and another node may have it |
+   | `genesis response is large, please use the genesis_chunked API instead` | 3208 `CHAIN_RESPONSE_TOO_LARGE`: the first node's answer, no retry, not at fault. CometBFT's chunk size is fixed (16 MiB), so every node of the chain answers it alike |
+   | `could not find results for height #N`, `could not find validator set for height #N`, `could not find consensus params for height #N: <the database's error>` | 3205 `CHAIN_DATA_NOT_AVAILABLE`: retried, not at fault. The node does not hold them for that height: state it pruned, or never had after a state sync |
    | anything else | 2003 `NODE_INTERNAL_ERROR`, as before |
 
    `broadcast_tx_commit` prefixes a mempool refusal with `error on broadcastTxCommit: `; the rows allow it. A batch is classified with its HTTP status for a code. A row anchored on an element's "Internal error: " gives an element's internal error with a sentence above the verdict it gets alone; with any other data it keeps main's batch verdict, `UNKNOWN_ERROR`, and the data reaches no row after it. A batch's text joins its elements' messages, which may echo the caller, so that row blames no endpoint.
+
+   The configuration sentences are the same in v0.34, v0.37, v0.38 and v1.0. A Cosmos SDK node passes some of them on through its gRPC services: the transaction index's (`transaction indexing is disabled`, `the TxIndexer.Get method is not supported`, `the TxIndexer.Search method is not supported`) from GetTx, and from GetTxsEvent behind "failed to search for txs: ", and `could not find validator set for height #N` from GetValidatorSetByHeight. The gRPC table reads them at the start of the status message under Unknown (2) or Internal (13), and the Cosmos gateway's REST rows under its 500, with the verdicts above (`cometBFTRelayedSentence`); the HTTP client's "error in json rpc client, ..." wrapper is allowed ahead of the sentence. The others are not served through the SDK's gRPC services.
+
+   GetTxsEvent hands on `tx_search`'s answers to the query as sent the same way, behind "failed to search for txs: " under Internal (13), and the gateway under its 500: `maximum query length exceeded`, a query that does not parse or compile, and a `tx.hash` that is not hex. The Cosmos gateway's REST rows read them under its 500 as `USER_INVALID_PARAMS` (`cometBFTRelayedRequestRESTRows`, built from the same list as the JSON-RPC rows). Such an answer may quote the query, so these rows open the REST list of each family that reads the gateway's rows, ahead of the gateway's other rows, of the Sidecar's and MultiversX's rows on a chain with no family, and of the generic REST rows; the chain family's own rows still run first (the Cosmos SDK's "account sequence mismatch", "insufficient fee(s)" and "account not found" read anywhere in a message), as they do for a Tendermint RPC reply. The gRPC table does not read them: under Internal (13) they keep `NODE_INTERNAL_ERROR`, the verdict the results manager's record gives a gRPC reply, which it reads as the router's JSON for the status. GetTxsEvent never hands on an `order_by` sentence (it sends `asc`, `desc` or none) or a page below 1 (it asks for page 1 at least).
+
+4. **An application's own text takes no verdict about the node.** A failed `abci_query` answers inside an ordinary reply with the application's code, codespace and log. The Tendermint reader writes it as `common.ABCIQueryFailureMessage`, "abci query failed: code <code>, codespace <codespace>: <log>". The log is the application's text, not the node's: an application error, or a CosmWasm contract's own error. `ClassifyError` skips every row whose verdict speaks for the node, at fault (`EndpointAtFault`) or rate-limited (`IsRateLimited`), for a text the reader wrote that way. Rows about the request or the chain still apply ("insufficient funds", "account not found"), and a log no such row reads is `UNKNOWN_ERROR`, as before. It is the move the JSON-RPC table makes for a revert's reason, which is read before the message rows.
+
+   A CosmWasm smart query whose run failed is read the same way on gRPC and REST. `common.CosmWasmQueryFailure` reads wasmd's error for it by the description of the error it wraps: `query wasm contract failed` around the contract's own error, `wasmvm error` around the contract virtual machine's, `no such contract` for an address that holds no contract, and Cosmos SDK's `out of gas` for a query that used up its gas. It reads each form a node sends (`<text>: <description>`, and `codespace <codespace> code <code>: <description>: <text>`). From wasmd v0.51 on, a VM error about the VM's own storage, cosmwasm-vm's `Cache error: …` (such as `Error opening Wasm file for reading` or `Wasm file does not exist`) or `Hash doesn't match stored data`, stays the node's: it is read right after libwasmvm's `Error calling the VM: ` at the start of the VM's text, where a contract's text does not reach. A node fault whose text a contract could also write is read as the contract's. The gRPC reader writes such a message on `cosmwasm.wasm.v1.Query/SmartContractState` under `UNKNOWN`, and the REST reader writes the gateway's 500 for it on `/cosmwasm/wasm/v1/contract/{address}/smart/{query_data}` (`{"code": 2, "message": …}`), as `common.ContractQueryFailureMessage`, "contract query failed: <the node's text>". The rows that speak for the node are skipped for it as for a failed `abci_query`, the REST 500 status rows included, and so is the gRPC transport's own rate-limit reading of the same text. Any other method, path, status, gateway code or message keeps its reading: a node's own `UNAVAILABLE` or 500 on the smart query is still the node's.
 
 ### Mapping Registration
 
@@ -377,7 +469,7 @@ All mappings live in the central registry file:
 // Tier 2: Chain-specific (checked first, overrides generic)
 var ChainErrorMappings = map[ChainFamily][]ChainErrorMapping{
     Solana: {
-        {CodeEquals(-32009), CHAIN_SOLANA_MISSING_LONG_TERM},   // non-retryable
+        {CodeEquals(-32009), CHAIN_SOLANA_MISSING_LONG_TERM},   // a not-found row: one more provider
         {CodeEquals(-32007), CHAIN_SOLANA_LEDGER_JUMP},         // retryable
         {CodeEquals(-32002), NODE_SOLANA_UNHEALTHY},             // retryable
     },
@@ -400,10 +492,12 @@ var ChainErrorMappings = map[ChainFamily][]ChainErrorMapping{
 // Tier 1: Generic semantic (fallback), partitioned by transport type
 var GenericErrorMappings = map[TransportType][]GenericMapping{
     TransportJsonRPC: {
-        {MessageContains("nonce too low"),          CHAIN_NONCE_TOO_LOW},
-        {MessageContains("insufficient funds"),     CHAIN_INSUFFICIENT_FUNDS},
+        // The EVM node software's transaction words are all scoped like this one (§3, MAG-5854):
+        // "nonce too high", "underpriced", "txpool is full" and the rest, not listed here.
+        {onlyWhereEVMJSONRPC(MessageContains("nonce too low")), CHAIN_NONCE_TOO_LOW}, // scoped: see §3
+        {MessageContains("insufficient funds"),     CHAIN_INSUFFICIENT_FUNDS},  // every chain: see §3
         {MessageContains("execution reverted"),     CHAIN_EXECUTION_REVERTED},
-        {MessageContains("already known"),          CHAIN_TX_ALREADY_KNOWN},
+        {onlyWhereEVMJSONRPC(MessageContains("already known")), CHAIN_TX_ALREADY_KNOWN}, // scoped: see §3
         {MessageContains("missing trie node"),      CHAIN_STATE_PRUNED},
         {MessageContains("historical state"),       CHAIN_STATE_PRUNED},
         {MessageContains("block not found"),        CHAIN_BLOCK_NOT_FOUND},
@@ -411,7 +505,7 @@ var GenericErrorMappings = map[TransportType][]GenericMapping{
         {CodeEquals(-32601),                        NODE_METHOD_NOT_FOUND},
         {CodeEquals(-32602),                        USER_INVALID_PARAMS},
         {CodeEquals(-32700),                        USER_PARSE_ERROR},
-        {CodeEquals(-32000),                        NODE_SERVER_ERROR},   // generic fallback — specific messages matched above
+        {onlyWhereEVMJSONRPC(CodeEquals(-32000)),   NODE_SERVER_ERROR},   // generic fallback — specific messages matched above
         // ...
     },
     TransportREST: {
@@ -434,7 +528,10 @@ var GenericErrorMappings = map[TransportType][]GenericMapping{
 
 ### Adding a New Chain
 1. **If its spec imports one that has a family (an EVM chain importing ETH1, say):** it takes that family when the router loads the catalog. Zero code changes. **If its spec imports nothing:** name its family in `rootChainFamilies`; the `lava-specs chain families` check fails until it has one.
-2. **If it has unique errors with different retryability:** Add entries to `ChainErrorMappings` and define new `RouterError` constants in the registry.
+2. **If it has unique errors with different retryability:** add rows, and new `RouterError` constants in the registry if no verdict fits. Where a row goes depends on whose words it reads:
+   - what the family's node software says on every interface: `chainErrorMappings` (Tier 2). `TestFamilyWideRowsLeaveAnotherNodeSoftwaresRESTReplies` fails if such a row reads another node software's REST replies on the family's chains;
+   - what one node software writes in a REST error body: `chainInterfaceErrorMappings` (Tier 2b, REST only), under each family whose chains' REST interface runs it;
+   - what one node software says over JSON-RPC or gRPC: the generic table of that transport, scoped with `onlyOn` or `onlyWhereEVMJSONRPC` (§3, scoped generic rows). The JSON-RPC table also reads Tendermint RPC replies, so write the row in its node software's own shape (anchored, or gated on the node's code): CANTO serves both.
 
 ---
 
@@ -639,25 +736,27 @@ _Blocked on protocol upgrade: sdkerrors carry ABCI codes used in the gRPC wire f
 
 2. **Error code visibility**: Router error codes are **internal only** — visible in logs and metrics. They live within the router protocol layer (Smart Router: between router and endpoint; Decentralized: between consumer and provider). Users and nodes never see router codes. External responses use standard protocol codes (JSON-RPC, gRPC, HTTP).
 
-3. **Chain-specific codes**: **Tiered approach (Option A hybrid)**. Distinct router codes exist for chain-specific errors where retryability differs from the generic pattern (Solana -32009 vs -32007, Bitcoin warmup, Starknet class errors, etc.). All other errors use generic semantic codes with chain detail in log attributes.
+3. **Chain-specific codes**: **Tiered approach (Option A hybrid)**. Distinct router codes exist for chain-specific errors where retryability or failover differs from the generic pattern (Solana -32009, a not-found row asked of one more provider, vs -32007, a pruned row asked of every provider, both retryable since MAG-5279; Bitcoin warmup, Starknet class errors, etc.). All other errors use generic semantic codes with chain detail in log attributes.
 
 4. **x/ module errors**: Left as-is — governed by Cosmos SDK conventions, only relevant on-chain.
 
 5. **`RouterError` is a classification struct that also implements `error`.** It implements `Error()`, `Is()`, and `ABCICode()`. It is metadata *about* an error — used for logging, metrics, and retry decisions — but it can also participate in `errors.Is` chains. To attach classification to a real error (so both the original message and the classification travel together), use `RouterWrappedError` via `NewRouterError(classified, originalErr.Error())`. Callers use `errors.As(err, &RouterWrappedError{})` to extract the `*RouterError` from a wrapped error. _(Updated in Phase 7 — original design had RouterError as pure metadata; reversed to enable retry/health decisions via errors.Is.)_
 
-6. **Transport-scoped generic matching**: `ClassifyError` accepts a `TransportType` parameter. Generic (Tier 1) matchers are partitioned by transport (JSON-RPC, REST, gRPC) so that EVM/JSON-RPC chains never evaluate gRPC matchers and vice versa.
+6. **Transport-scoped generic matching**: `ClassifyError` accepts a `TransportType` parameter. Generic (Tier 1) matchers are partitioned by transport (JSON-RPC, REST, gRPC) so that EVM/JSON-RPC chains never evaluate gRPC matchers and vice versa. Within a transport, a row in one node software's words reads only the chains that run it (§3, scoped generic rows): the EVM node software's duplicate rows, its transaction words and its -32000 read the chains that serve EVM JSON-RPC, by family or by spec (MAG-5489, MAG-5854).
 
 7. **Unsupported methods use `SubCategoryUnsupportedMethod`.** Codes 2001, 2008, 2009, and 2010 have `SubCategory: SubCategoryUnsupportedMethod`. This replaces the current pattern-matching approach (`IsUnsupportedMethodError`, `IsUnsupportedMethodMessage`) with a subcategory check via `RouterError.SubCategory.IsUnsupportedMethod()`. The special behavior (zero CU, cached response, no provider scoring) is derived from the subcategory. The retry short-circuit itself runs off the registry's `Retryable` flag — see Decision 10. _(Note: 2002 `NODE_METHOD_NOT_SUPPORTED` was removed from this list during Phase 7 review — it represents a method that exists but is disabled on this node, which is a retryable condition on a different provider. It has `Retryable: true` and no subcategory.)_ _(Superseded by decision 11: no registered code carries `SubCategoryUnsupportedMethod` any more.)_
 
 8. **Two-level error grouping: Category + SubCategory.** Category is `Internal` (errors the router introduces — protocol layer) vs `External` (errors the user would get regardless of the router — node, chain, user input). SubCategory provides finer classification within each category (e.g., UnsupportedMethod, Connection, Session, ChainExecution, ChainState, UserInput). SubCategories to be finalized before Phase 1 implementation.
 
-9. **Transparent hop: original errors pass through unchanged.** The router/consumer is a transparent hop — the user always receives the original error from the node, unmodified. `RouterError` classification is metadata for internal use only (logging, metrics, endpoint health). Unknown/unmatched errors default to `CategoryExternal` because they are node pass-throughs. _(Clarification added in Phase 7: `handleAndClassify` wraps classified errors in `RouterWrappedError` on the **Go error return path** — this is internal plumbing for retry/health decisions and never reaches the user. The actual node response body travels separately and is always returned unmodified to the user. The "transparent hop" principle applies to the response body, not the internal Go error return.)_
+9. **Transparent hop: original errors pass through unchanged.** The router/consumer is a transparent hop — the user always receives the original error from the node, unmodified. On gRPC (MAG-5129) that is the node's status code, message and details, with the router's credentials withheld, a PERMISSION_DENIED, UNAUTHENTICATED or RESOURCE_EXHAUSTED included. On those three, which are about the router's own account, the account the details name (a project number, a consumer id, an account email) is withheld the same way, and the rest of the details pass as sent (MAG-5134); a server stream the node ends with one of those three before its first message moves to the next node within the relay retry limit, as a unary call is retried (MAG-5849), and ends UNAVAILABLE, as before, when no node takes it or after its first message. `RouterError` classification is metadata for internal use only (logging, metrics, endpoint health). Unknown/unmatched errors default to `CategoryExternal` because they are node pass-throughs. _(Clarification added in Phase 7: `handleAndClassify` wraps classified errors in `RouterWrappedError` on the **Go error return path** — this is internal plumbing for retry/health decisions and never reaches the user. The actual node response body travels separately and is always returned unmodified to the user. The "transparent hop" principle applies to the response body, not the internal Go error return.)_
 
 10. **Retryable is the primary retry signal, not SubCategory.** The consumer and smart-router retry state machines short-circuit on `RouterError.Retryable=false` via `RelayResult.IsNonRetryable`, populated at classification time on both paths (consumer: `rpcconsumer_server.go`; smart-router: `direct_rpc_relay.go` / `rpcsmartrouter_server.go`). This covers every terminal classification — `CHAIN_EXECUTION_REVERTED`, `CHAIN_OUT_OF_GAS`, `CHAIN_DOUBLE_SPEND`, `CHAIN_INVALID_SIGNATURE`, all of 3000-range — not only unsupported methods. SubCategory continues to govern adjacent policy: `SubCategoryUnsupportedMethod` triggers the zero-CU carve-out and caching, and `SubCategoryRateLimit` drives backoff without marking the endpoint unhealthy. `SubCategoryDataScope` is the third such axis and the one Retryable cannot express: the errors are retryable (a pruned endpoint's miss may be another endpoint's hit; the retry no longer adds the archive extension, so it reaches an archive endpoint only if selection picks one or the caller sent `router-extension: archive`, which MAG-4142 settled as the supported route) yet must stay out of the availability signal, because the endpoint answered truthfully about its own data scope. `rpcsmartrouter.shouldFailSessionForResult` reads all three. Layer D user-input errors are non-retryable but charge normal CU — the provider does real work because responses are not cached. `relay_processor.HasNonRetryableUserFacingErrors` keys off the `IsNonRetryable` flag rather than re-classifying, so adding a new non-retryable error type requires no state-machine changes.
 
-11. **A node's refusal of its own is retried on another provider (MAG-2771).** A refusal ends the request only if it is a fact about the chain. A `NODE_*` refusal is a claim the node makes about itself — the methods it serves, the routes its front end knows, the credentials it was given — so it is provider-local until a peer confirms it. `NODE_METHOD_NOT_FOUND` (2001), `NODE_UNIMPLEMENTED` (2008), `NODE_ENDPOINT_NOT_FOUND` (2009), `NODE_METHOD_NOT_ALLOWED` (2010) and `NODE_UNAUTHORIZED` (2016) are therefore `Retryable: true` with `SubCategoryNodeCapability`, alongside 2002 and 2018: the request goes to another provider, and the endpoint that refused is neither blamed nor scored. `NODE_LIMIT_EXCEEDED` (2011) is left out for now: a `-32005` is usually a cap on the request that every provider shares, and its `SubCategoryRateLimit` hold-off would spread to every provider a retry reached, so retrying it needs its own hold-off design. On the wire a method a provider's plan disables cannot be told apart from one that does not exist (MAG-2735: one provider answered `-32601` for `net_listening` while its peer served it). With two providers, being wrong in the retry direction costs one extra call on a request that was already failing; being wrong in the other is a customer-visible failure. `CHAIN_*` and `USER_*` codes are the same answer from every node and stay non-retryable. Writes are unchanged: a stateful relay is already delivered to every upstream at once, and `relaypolicy` never re-sends one except after a rate limit — and not even then when a copy's reply says the write's nonce or sequence is already used (`common.IsSlotAlreadyUsed`, read beside the rows: that copy may be this very transaction landed, MAG-5593). Two rules keep the retry honest. A method the spec does not list (a `Default-` API: a typo, a scanner, another chain's method) is forwarded only because the spec cannot rule it out, so its refusal stays final (`relaypolicy`, `UnlistedMethodRefused`). And when a peer ends the request with a non-retryable answer, that answer is what the caller gets, not the refusal that came first (`relaycore.processNonCrossValidationResult`).
+11. **A node's refusal of its own is retried on another provider (MAG-2771).** A refusal ends the request only if it is a fact about the chain. A `NODE_*` refusal is a claim the node makes about itself — the methods it serves, the routes its front end knows, the credentials it was given — so it is provider-local until a peer confirms it. `NODE_METHOD_NOT_FOUND` (2001), `NODE_UNIMPLEMENTED` (2008), `NODE_ENDPOINT_NOT_FOUND` (2009), `NODE_METHOD_NOT_ALLOWED` (2010) and `NODE_UNAUTHORIZED` (2016) are therefore `Retryable: true` with `SubCategoryNodeCapability`, alongside 2002 and 2018: the request goes to another provider, and the endpoint that refused is neither blamed nor scored. `NODE_LIMIT_EXCEEDED` (2011) is left out for now: a `-32005` is usually a cap on the request that every provider shares, and its `SubCategoryRateLimit` hold-off would spread to every provider a retry reached, so retrying it needs its own hold-off design. On the wire a method a provider's plan disables cannot be told apart from one that does not exist (MAG-2735: one provider answered `-32601` for `net_listening` while its peer served it). With two providers, being wrong in the retry direction costs one extra call on a request that was already failing; being wrong in the other is a customer-visible failure. `CHAIN_*` and `USER_*` codes are the same answer from every node and stay non-retryable. Writes are unchanged: a stateful relay is already delivered to every upstream at once, and `relaypolicy` never re-sends one (MAG-5232). Two rules keep the retry honest. A method the spec does not list (a `Default-` API: a typo, a scanner, another chain's method) is forwarded only because the spec cannot rule it out, so its refusal stays final (`relaypolicy`, `UnlistedMethodRefused`). And when a peer ends the request with a non-retryable answer, that answer is what the caller gets, not the refusal that came first (`relaycore.processNonCrossValidationResult`).
 
-12. **A Bitcoin not-found is asked of one more provider, then answered (MAG-4448).** bitcoind's -5 not-found replies, "No such mempool or blockchain transaction" and "Transaction not in mempool" (`CHAIN_TX_NOT_FOUND`), "Block not found" and "Block hash not found" (`CHAIN_BLOCK_NOT_FOUND`), follow the rulebook's not-found rule (`common.IsNotFoundAnswer`). On a single read, one more provider is asked after the first not-found. If it has the data, its answer goes to the client. If it also says not found, the request ends at once (`relaypolicy`, `NotFound`), without waiting for an attempt still out: the client gets the first not-found, inside the node's 500 for a JSON-RPC 1.0 request, and the request counts as a success. Each not-found attempt counts as an answer, and no provider takes a strike, an availability failure or an error mark: the direct dispatcher scores the attempt as data scope, then hands the relay processor the 500's body as the node's reply, as the same reply inside a 200 already is. After the first not-found, no attempt is sent while another is still out, neither a retry nor a hedge, so a third provider is not asked while the second may still answer. A provider that fails without answering is not the one more provider: the request goes on to another, within the error limit. Nor is one that stays silent for a whole attempt window, counted from its dispatch: the ticker then sends one hedge in its place, so a silent provider holds the read for at most about two windows, not the whole budget. A retry after an answer still waits for a silent provider, so a slow first provider and its hedge stay two calls. Only one such hedge is sent: if it too fails without answering while the silent provider is still out, the request waits for that one. Every other -5 and -8 reply still fails over up to the error limit, the -8 height past the tip (the behind row, rulebook Reference Q146) and Zebra's -8 "Block not found" included. Other chains' not-found replies are unchanged, and so are writes, which are stateful broadcasts.
+12. **A Bitcoin not-found is asked of one more provider, then answered (MAG-4448).** bitcoind's -5 not-found replies, "No such mempool or blockchain transaction" and "Transaction not in mempool" (`CHAIN_TX_NOT_FOUND`), "Block not found" and "Block hash not found" (`CHAIN_BLOCK_NOT_FOUND`), follow the rulebook's not-found rule (`common.IsNotFoundAnswer`). Each row reads bitcoind's own sentence where it opens the message, behind the `HTTP <status>: ` the router writes ahead of a non-2xx reply's text or without it (MAG-6412): a -5 that quotes the request after words of its own, such as createrawtransaction's "Invalid Bitcoin address: <output>", is bitcoind's other -5 below, whatever the request carried. On a single read, one more provider is asked after the first not-found. If it has the data, its answer goes to the client. If it also says not found, the request ends at once (`relaypolicy`, `NotFound`), without waiting for an attempt still out: the client gets the first not-found, inside the node's 500 for a JSON-RPC 1.0 request, and the request counts as a success. As an answer, a not-found settles the faults held for the read's other providers (`readFaultHolder`, MAG-6332): a provider that wrote a fault in its error document on a read another provider answered with a not-found takes its strike, as it does when another provider answers with data. Each not-found attempt counts as an answer, and the provider that gave it takes no strike, availability failure or error mark: the direct dispatcher scores the attempt as data scope, then hands the relay processor the 500's body as the node's reply, as the same reply inside a 200 already is. After the first not-found, no attempt is sent while another is still out, neither a retry nor a hedge, so a third provider is not asked while the second may still answer. A provider that fails without answering is not the one more provider: the request goes on to another, within the error limit. Nor is one that stays silent for a whole attempt window, counted from its dispatch: the ticker then sends one hedge in its place, so a silent provider holds the read for at most about two windows, not the whole budget. A retry after an answer still waits for a silent provider, so a slow first provider and its hedge stay two calls. Only one such hedge is sent: if it too fails without answering while the silent provider is still out, the request waits for that one. Since MAG-5279 the rule covers every not-found row too (`common.IsNotFoundRow`): a verdict that declares class C3 with reason `not_found`, in the registry or in a chain's spec row. Solana's -32009 is one; its words under a JSON-RPC request error (-32700, -32600, -32602) are the request's, and get the verdict that code's generic row gives (MAG-6412). Such a row is read inside a 2xx or a 4xx, and inside a JSON-RPC 5xx whose body carries its JSON-RPC error, as bitcoind's 500 to a JSON-RPC 1.0 request does: a well-formed error is read by its code whatever the status (rulebook Part I §1). The rule counts these rows on every interface. Every other -5 and -8 reply still fails over up to the error limit: the -8 height past the tip (the behind row, rulebook Reference Q146), Zebra's -8 "Block not found", the -5 "use -txindex" (`NODE_DATA_NOT_HELD`), and bitcoind's other -5 (`CHAIN_BITCOIN_INVALID_ADDRESS_OR_KEY`, an RPC_INVALID_ADDRESS_OR_KEY that no narrower Bitcoin row reads, C3 `pruned`: a node with no transaction index, or one that has not reached the height, while another may answer; whether it should be a not-found row is an open product question) included. So do the router's own `CHAIN_BLOCK_NOT_FOUND`, `CHAIN_TX_NOT_FOUND`, `CHAIN_RECEIPT_NOT_FOUND` and `NODE_DATA_NOT_HELD` on other chains, and a C3 of any other reason, because their rows also read a node that is behind or pruned. NEAR's `UNKNOWN_BLOCK` and `UNKNOWN_CHUNK` (C3 pruned: not produced yet, or garbage-collected on this node) and Starknet's codes 24 and 29 (C3 behind: not seen yet by this node) are such rows, not not-found rows (R&D ruling 12-09). Writes are unchanged: they are stateful broadcasts.
+
+13. **A JSON-RPC null for a block named by its number is asked of one more provider, then answered (MAG-5933).** A single read that names a block by its number and is answered `"result": null` in a 2xx follows the same not-found rule as item 12. A load-balanced vendor whose nodes are not all at the head answers `eth_getBlockByNumber` and `eth_getBlockReceipts` with null for a block the chain has, and the router's own tip cannot tell that miss from the truth: a caller that reads the head from the provider furthest ahead names a block one or two past the router's tip, and the router has no fresh tip while its polls are stale. So every height is asked of one more provider. The direct dispatcher files the reply as `NODE_DATA_NOT_HELD` (data scope: no strike, no availability failure, no latency reward) and flags it a not-found answer (`RelayResult.IsNotFoundAnswer`). If the one more provider holds the block, its answer goes to the client. If it also answers null, the client gets the null as the answer, with no node-error header, and it is never cached. A null that is the truth, such as a block not produced yet, costs one extra call. Under cross-validation the null is an answer from the start and counts toward the quorum. A tag (`latest`, `safe`, `finalized`), a write, a batch and a subscription are served as before.
 
 ## 8. Chains Analyzed
 
@@ -665,7 +764,7 @@ _Blocked on protocol upgrade: sdkerrors carry ABCI codes used in the gRPC wire f
 |---|---|---|---|
 | **EVM** (ETH, Arbitrum, Optimism, Base, Polygon, Avalanche, Blast, Sonic) | No — all use standard -32000 range | No (message-based differentiation only) | L2 sequencer errors differ by message, not code |
 | **Polygon zkEVM** | Partial — `out of counters` is unique | Yes (1 code) | Prover constraint, non-retryable, no equivalent elsewhere |
-| **Solana** | Yes — codes -32001 to -32011 | Yes (4 codes in Layer C, 1 in Layer B) | -32009 vs -32007 have different retryability |
+| **Solana** | Yes — codes -32001 to -32011 | Yes (4 codes in Layer C, 1 in Layer B) | -32009 (a not-found row: one more provider) and -32007 (pruned: every provider) fail over differently; both are retryable since MAG-5279 |
 | **Bitcoin/UTXO** | Yes — codes -1 to -111 | Yes (5 codes) | Warmup, initial download, verify errors, UTXO-specific |
 | **Starknet** | Yes — 25+ codes (1-63) | Yes (4 codes) | Class system entirely unique, compilation errors |
 | **NEAR** | Yes — hierarchical error types | Yes (2 codes in Layer C, 1 in Layer B) | Shard/chunk unavailability retryable on diff provider |
@@ -674,7 +773,7 @@ _Blocked on protocol upgrade: sdkerrors carry ABCI codes used in the gRPC wire f
 | **Aptos** | Partial — custom REST error format | No (generic codes sufficient) | Error format differs but semantics map to generic codes |
 | **Stellar** | Yes — typed error URIs + result_codes | No (generic codes sufficient) | Horizon is REST-based, HTTP codes sufficient for retry decisions. Stellar RPC's `sendTransaction` answers inside a 200: PENDING and DUPLICATE are successes (the transaction is in the network); TRY_AGAIN_LATER is a node error, `CHAIN_MEMPOOL_FULL`, not at fault and not held off (stellar-core's queue declined it now: an account's pending transaction, a full queue's fee floor, or a hash applied within the last ten ledgers); ERROR is `CHAIN_INVALID_SEQUENCE` for txBAD_SEQ, else `CHAIN_TX_REJECTED` (MAG-5448) |
 | **Cosmos SDK** | Standard — tx_response.code | No (generic codes sufficient) | Standard patterns, well-covered by generic tier. A broadcast refusal is classified by its code (§10) |
-| **Tron** | Partial — a broadcast's response code inside a 200 | No (generic codes sufficient) | §10 |
+| **Tron** | Partial — a broadcast's response code inside a 200, and java-tron servlet errors inside a 200 | Yes (1 code, range 3380-3399) | §10; §9.4: GetBlockServlet's `id must be legal block hash.` is 3380 `CHAIN_TRON_BLOCK_HASH_NOT_HELD` (MAG-5250) |
 
 ## 9. REST replies: any status outside 2xx is a node error
 
@@ -700,10 +799,11 @@ unchanged. What "node error" changes is the same as on JSON-RPC:
   as the result (the empty-404 incident: a gateway's empty 404 ended the fan-out while the other
   vendor broadcast the transaction). This is the whole of what MAG-3972/3974/3976 need.
 - The error registry classifies the reply, and its REST status rows decide the rest.
-- Every REST node error is counted the way a JSON-RPC one is (`smartrouter_errors_total`,
-  `router-identified-node-error: true` on the reply) and logged as "received node error reply from
-  provider": at ERROR when the endpoint is at fault, at DEBUG when it is not (9.3, item 6). It is
-  not cached — no non-2xx reply ever was.
+- Every REST node error is counted the way a JSON-RPC one is (`smartrouter_errors_total`), recorded
+  in the request's `relay_end` as a `node_error` attempt, and logged as "received node error reply
+  from provider" at DEBUG. The reply carries `router-identified-node-error: true` only when its body
+  is a JSON error document and its status is not 401, 402 or 403 (§9.6). It is not cached — no
+  non-2xx reply ever was.
 
 ### 9.1 Status rows — current verdicts
 
@@ -711,29 +811,123 @@ Retried = the registry marks it retryable, so the relay policy has no stop reaso
 retry budget is spent (`relaycore.RelayRetryLimit`, default 3 ⇒ up to 4 upstream calls). At fault
 = `RouterError.EndpointAtFault`, which drives `MarkUnhealthy` and the endpoint's consecutive-refusal
 counter (`--bench-after`, default 50, reset only by a 2xx) — and, through
-`shouldFailSessionForResult`, the availability signal.
+`shouldFailSessionForResult`, the availability signal. One exception, reads whose fault the node
+wrote as its own error document (MAG-5417 for GraphQL, then the other interfaces): a GraphQL errors
+list, a JSON-RPC or Tendermint RPC error object (alone or in a batch, inside a 2xx or under a 5xx
+the registry does not read as a gateway's), or a REST JSON body. Such a fault counts toward
+`--bench-after` only once another provider answers the same request, and not at all when none does
+(`readFaultHolder`); it is still retried and still lowers the provider's score. A not-found the
+not-found rule answers with (items 12 and 13 above) is such an answer, as data is: a read that ends
+on one, or goes on past one, counts the faults held for its other providers then, and any later one
+at once (MAG-6332). It is the not-found the relay processor counts, read by the verdict the read's
+policy acts on, on every interface (`relaycore.WithNotFoundAnswerHook`): a reply the processor reads
+as something else, such as a -32009 whose message names a connection fault (alone or as a batch's
+element), settles nothing, and neither does a not-found read after the request ended. Nor does a
+not-found to a request that itself carries the words of a row that reads a not-found: a node may quote
+the request in its own error, so the rows can read the request's words in the reply
+(`common.RequestCarriesNotFoundWords`). A batch is asked of
+another provider only when `--disable-batch-request-retry` is false. Counted at once, as before: a
+write, the router's own health check, a gRPC fault (an `INTERNAL` is reconciled per request by
+provider name instead, below), and a fault read from anything else (a page, a text body, a 502 or a
+504, a transport failure). Two more REST faults are held the same way (§9.6, MAG-5254): a read's 2xx
+that is not the node's answer, and a redirect the REST sender did not follow. A read whose failures
+are all held faults, those two included, makes one attempt past the retry budget, its deciding
+attempt, when a provider it has not asked could take it and none of its attempts is still out: to the
+backup tier when it has asked primaries only (`relaypolicy`, `DecisionReasonDecidingAttempt`). Its
+answer counts the held faults. The client waits one attempt window for it; it then runs on after the
+read to its own budget, at most one at a provider at a time. A broadcast the spec does not list (a
+POST to Cosmos SDK's broadcast path), relayed and retried as a read, is no read here
+(`RestMessage.IsRead`): it sends a transaction, and makes no deciding attempt.
 
 **Order is the contract.** Rows run specific-to-general: what the node *said*, then what status it
-used. A status code is the fallback, never the specialisation. The reverse order silently
-reclassified anything whose body carried a specific message under a generic status — a 400 saying
-"method not allowed" or "route not found" lost its route-refusal verdict and was returned as the
-caller's bad request instead of going to another provider.
+used. A status code is the fallback, never the specialisation.
+
+**A missing route or a disallowed method is read by its status.** No generic REST row reads "endpoint
+not found", "route not found", "path not found" or "method not allowed" in a body, so the generic
+rows below decide such a reply by its status, as they decide any other: a 404 is
+`NODE_DATA_NOT_HELD`, retried and not blamed; a 405 `NODE_METHOD_NOT_ALLOWED` and a 501
+`NODE_UNIMPLEMENTED`, retried and not blamed; a 400, 413, 422 or another status the table files as
+the caller's is not retried; a 408 and every 5xx but 501 are retried and blamed. No row claims a JSON
+500 with these words as the node's answer, so a REST write whose every copy answered one gets the
+router's `OUTCOME_UNKNOWN`. Routers up to v1.8.0 read those phrases under any status as
+`NODE_ENDPOINT_NOT_FOUND` or `NODE_METHOD_NOT_ALLOWED`, retried and not blamed, and forwarded such a
+JSON 500 to a write's client as the node's answer. A 5xx whose body was not JSON, or whose status may
+have passed the request on (a gateway's 502 or 504), was still struck by its status.
+
+**What one node software writes is a chain row.** The Substrate sidecar, the Cosmos gRPC-gateway,
+nodeos and MultiversX each word their errors their own way, so their rows are keyed by chain family
+and transport (`chainInterfaceErrorMappings`) and run after the family's own rows and before the
+generic table (MAG-5253). A refused transaction's message carries the node's log, which is free
+text, so the broadcast-refusal rows (§10) read it by its code before any chain row does:
+`chainInterfaceVerdict` runs them ahead of a family's list, as they open the generic REST table, and
+`ClassifyErrorIn` then reads that table from past them, so they run once.
+`TestRESTChainRowsLeaveARefusedBroadcastToItsCode` walks every row of every list and checks that a
+refusal carrying its text keeps the refusal's verdict.
+They classify the chains that run that software, on the REST transport; the same body from any other
+chain, including a chain of a family that owns other rows here, is read by the generic rows below,
+which means by its status: a Substrate chain's 400 "unknown block" is `USER_INVALID_REQUEST`, as
+an Aptos chain's is. The REST transport includes a GraphQL write,
+which `ApiInterfaceToTransport` classifies as REST; no chain with these rows serves GraphQL today.
+The family's own rows (`chainErrorMappings`) stay family-wide and read every interface, so
+`TestFamilyWideRowsLeaveAnotherNodeSoftwaresRESTReplies` checks that none of them reads the REST
+replies of another node software on that family's chains (HEDERA's mirror node, ETHBEACON's beacon
+node, EOS's nodeos, CANTO's gateway, XLM's Horizon, and Blockdaemon's Universal API, the REST interface
+lava-specs gives BTC, which the other `Bitcoin` specs import). It also checks that a reply from software
+the family has no REST rows for is read as the generic table reads it. `EVM` has no family-wide
+rows today, so for `EVM` that second half is what it checks: the gateway's and nodeos's rows against
+the mirror node's and the beacon node's replies. CANTO imports ETH1 before the Cosmos SDK specs and
+EOS imports ETH1, so both are `EVM` and the `EVM` REST rows are the gateway's and nodeos's.
+
+**The tier is REST's only.** `chainInterfaceVerdict` reads no other transport, and
+`TestChainInterfaceRowsAreRESTOnly` fails if the table keys one. A row there runs ahead of every
+generic row of its transport, the broadcast-refusal rows included. A broad
+`EVM` row keyed to JSON-RPC would read a CANTO Tendermint RPC broadcast refusal's log ("account …
+not found") as `CHAIN_TX_NOT_FOUND`, which is retried, where the refusal's code makes it
+`CHAIN_ACCOUNT_NOT_FOUND`, which is not. A row written for one node software's JSON-RPC or gRPC
+replies belongs in the generic table of that transport, scoped to the chains that run it (§3, scoped
+generic rows): `onlyOn` for its families, `onlyWhereEVMJSONRPC` for the EVM node software's words.
+There it keeps its place after that table's refusal and code rows. The JSON-RPC table also reads
+Tendermint RPC replies (`ApiInterfaceToTransport` folds `tendermintrpc` into JSON-RPC), so such a row
+reads those of its chains too, CANTO's for an `EVM` row: write it in its node software's own shape
+(anchored, or gated on the node's code) so no Tendermint reply matches it.
+
+**A chain with no family keeps every node software's REST rows.** Its node software is not known,
+so no row can be ruled out, and a root spec missing from `rootChainFamilies` or a custom static spec
+would otherwise lose the ten rows below without a word. Such a chain's REST replies are read as
+every chain's were before MAG-5253, except that the rows now run ahead of the generic table, as a
+family's do.
+
+**The key is the family and the transport.** The router has no attribute that names a chain's node
+software, so the family stands in for it. Within a family the chains with a REST interface run the
+same software on it, except `EVM`. Its REST rows also read the REST replies of the other EVM chains
+with a REST interface: ETHBEACON and HEDERA, with their testnets. The gateway's rows read EOS's, and
+nodeos's row reads CANTO's. No reply from those chains is known to carry these words. If one turns up,
+the fallback is to scope the `EVM` REST rows by chain id: nodeos's to EOS and EOST, the gateway's to
+CANTO. That costs a list a new chain must be added to.
+
+| chains | matched on | code | retried | at fault |
+| --- | --- | --- | --- | --- |
+| CosmosSDK, EVM (CANTO's gateway) | `500` + CometBFT's answer to a `tx_search` query as sent, which GetTxsEvent hands on (`maximum query length exceeded`, a query that does not parse or compile, a `tx.hash` that is not hex), at the start of the message, behind "failed to search for txs: " | `USER_INVALID_PARAMS` | no | no |
+| Substrate (sidecar) | the sentence "Specified block number is larger than the current largest block", at the start of the message | `CHAIN_BLOCK_NOT_FOUND` | yes | no (data-scope) |
+| Substrate (sidecar) | `500` + "unable to retrieve header and parent" | `CHAIN_BLOCK_NOT_FOUND` | yes | no (data-scope) |
+| CosmosSDK, EVM (CANTO's gateway) | the sentence "requested block height is bigger then the chain length", at the start of the message | `CHAIN_BLOCK_NOT_FOUND` | yes | no (data-scope) |
+| CosmosSDK, EVM (CANTO's gateway) | `500` + "is not available, lowest height" | `CHAIN_STATE_PRUNED` | yes | no (data-scope) |
+| CosmosSDK, EVM (CANTO's gateway) | `500` + "decoding bech32 failed" | `USER_INVALID_PARAMS` | no | no |
+| CosmosSDK, EVM (CANTO's gateway) | `500` + CometBFT's "transaction indexing is disabled", "the TxIndexer.Get method is not supported" or "the TxIndexer.Search method is not supported", at the start of the message | `NODE_METHOD_NOT_SUPPORTED` | yes | no (node-capability) |
+| CosmosSDK, EVM (CANTO's gateway) | `500` + CometBFT's "could not find validator set for height #N", at the start of the message | `CHAIN_DATA_NOT_AVAILABLE` | yes | no (data-scope) |
+| EVM (EOS's nodeos) | `400` + nodeos's message "Unknown Block", at the start of the message with nothing after it | `CHAIN_BLOCK_NOT_FOUND` | yes | no (data-scope) |
+| MultiversX | `500` + "transaction not found" | `CHAIN_TX_NOT_FOUND` | yes | no (data-scope) |
+
+The generic REST rows, for every chain:
 
 | matched on | code | retried | at fault |
 | --- | --- | --- | --- |
-| body: "endpoint/route/path not found" | `NODE_ENDPOINT_NOT_FOUND` | yes | no (node-capability) |
-| body: "method not allowed" | `NODE_METHOD_NOT_ALLOWED` | yes | no (node-capability) |
-| body: sidecar/gateway "block beyond head"; `400` + "unknown block" | `CHAIN_BLOCK_NOT_FOUND` | yes | no (data-scope) |
-| `500` + "is not available, lowest height" (Cosmos) | `CHAIN_STATE_PRUNED` | yes | no (data-scope) |
-| `500` + "decoding bech32 failed" (Cosmos) | `USER_INVALID_PARAMS` | no | no |
-| `500` + "unable to retrieve header and parent" (sidecar) | `CHAIN_BLOCK_NOT_FOUND` | yes | no (data-scope) |
-| `500` + "transaction not found" (MultiversX) | `CHAIN_TX_NOT_FOUND` | yes | no (data-scope) |
 | `400` `406` `411` `412` `414`–`417` `428` `431` | `USER_INVALID_REQUEST` | no | no |
-| `401` `402` `403` `407` `426` `451` | `NODE_ACCESS_DENIED` (2018) | yes | no (node-capability) |
+| `401` `402` `403` `407` `426` `451` | `NODE_ACCESS_DENIED` (2018); a read's `407` `426` `451`: `NODE_UNRECOGNIZED_ERROR` (2020, §9.6) | yes | no (node-capability) |
 | `404` | `NODE_DATA_NOT_HELD` | yes | no (data-scope) |
 | `405` | `NODE_METHOD_NOT_ALLOWED` | yes | no (node-capability) |
 | `408` | `NODE_SERVICE_UNAVAILABLE` | yes | yes |
-| `409` | `CHAIN_TX_ALREADY_KNOWN` | no | no |
+| `409` | `CHAIN_TX_ALREADY_KNOWN`; a read's: `NODE_UNRECOGNIZED_ERROR` (2020, §9.6) | no; a read's yes | no |
 | `410` | `CHAIN_STATE_PRUNED` | yes | no (data-scope) |
 | `413` | `USER_REQUEST_TOO_LARGE` | no | no |
 | `422` | `USER_INVALID_PARAMS` | no | no |
@@ -741,8 +935,9 @@ caller's bad request instead of going to another provider.
 | `500` `503` `520`–`527` `530`, otherwise | `NODE_INTERNAL_ERROR` / `NODE_SERVICE_UNAVAILABLE` / `NODE_SERVER_ERROR` | yes | **yes** |
 | `501` | `NODE_UNIMPLEMENTED` | yes | no (node-capability) |
 | `502` `504` | `NODE_BAD_GATEWAY` / `NODE_GATEWAY_TIMEOUT` | yes | yes |
+| Aptos (chain row): an Aptos error with `error_code` `mempool_is_full`, which Aptos sends under `507` | `CHAIN_MEMPOOL_FULL` | no | no |
 | any other `5xx` (`505`–`511`, `528`, `529`, `531`–`599`) | `NODE_UNLISTED_SERVER_ERROR` (2022) | yes | yes |
-| no row (including every `3xx`) | `UNKNOWN_ERROR` | yes | no, but **scored** by the availability gate |
+| no row (including every `3xx`) | `UNKNOWN_ERROR`; on a read anything else no row reads is `NODE_UNRECOGNIZED_ERROR` (2020, §9.6), and a `1xx` or `3xx` never gets here: it is no answer, `NODE_URL_REFUSED` (2021) | yes | no, but **scored** by the availability gate; on a read not scored |
 
 Two rules hold the "at fault" column together:
 
@@ -751,11 +946,12 @@ Two rules hold the "at fault" column together:
   serve (`401`–`451`), and neither is evidence it cannot serve. Blaming it walks the refusal
   counter and disables the URL for *every* path, which is how a vendor gating one path behind a
   plan, or one wrong shared credential, could take an endpoint out.
-- **A 5xx the router cannot read as the caller's answer still is.** The four `500` rows above are
-  gated on bodies probed live on 2026-09-27, so an empty, HTML or unexplained 500 stays
+- **A 5xx the router cannot read as the caller's answer still is.** The four `500` chain rows above
+  are gated on bodies probed live on 2026-09-27, so an empty, HTML or unexplained 500 stays
   `NODE_INTERNAL_ERROR` and at fault. Four families answer a caller's mistake with a 500 (finding
   3 of the research doc), and excusing *every* 500 to cover them would have thrown away the signal
-  for a genuinely broken node.
+  for a genuinely broken node. The same reading decides the session's score: a JSON `500` whose
+  verdict does not blame the endpoint is scored by that verdict, not by its status (§9.2, MAG-4061).
 
 These rows live in the REST-only table on purpose: on JSON-RPC and gRPC a bare 400 or 403 is a
 gateway or WAF in front of the node, where "unknown ⇒ retry elsewhere" stays the right call.
@@ -776,6 +972,41 @@ stays "unclear". Blame and retry are unchanged by this step — the status rows 
 them. Since MAG-4481 a read that fails on that old path still reaches the client as the node's own
 status and body; only a write whose outcome is unclear gets the router's 500.
 
+A `5xx` no status row names (`505`–`599`) stays on the old path, unless a chain's own row reads its
+body as the node's error (`common.ChainClaimsServerErrorReply`). The table's contract is
+"what the node SAID, then what status it used", and GraphQL's own rows already decide a reply under
+any 5xx, so such a reply is the node's answer: a node error with the row's verdict, served to the
+client, and scored by that verdict rather than its status (`shouldFailSessionForResult`). Only rows
+in `chainServerErrorReplyRows` claim a reply, each a chain's structured error read by its own error
+code. Today that is Aptos: a transaction its mempool does not take, for a full mempool or a sender
+over its per-account capacity, is answered `507` with `error_code` `mempool_is_full` (aptos-core
+`api/src/transactions.rs`). The REST reader writes such a body as `common.AptosErrorMessage`, so the
+row reads the code and not the free text. The transaction was not submitted: `CHAIN_MEMPOOL_FULL`,
+not at fault, and on a broadcast a sibling's acceptance still wins. A body no such row reads keeps
+`NODE_UNLISTED_SERVER_ERROR`.
+
+A JSON `500` is claimed too, whenever its verdict does not put the endpoint at fault (MAG-4061),
+whichever row gives it: a REST chain row (§9.1: a Cosmos pruned height or malformed address, a Sidecar
+unknown block hash, a MultiversX missing transaction), a family row (a Cosmos `account sequence
+mismatch` on `/cosmos/tx/v1beta1/simulate`, `insufficient fees`). Those verdicts
+already took no strike, but the session release read the `500` before them and scored the endpoint
+as failed, so it lost availability on every such answer: a client asking for a pruned height, or a
+wallet simulating with a stale sequence, lowered the score of every endpoint it reached. A claimed
+`500` is now scored by its verdict. This is the rule JSON-RPC already keeps for a 5xx with a body
+(`answerInsideStatusError`, MAG-5674). A `500` whose verdict blames the endpoint (empty, or a body
+no row knows: `NODE_INTERNAL_ERROR`) is not claimed and is still scored. A client's Tendermint GET
+that CometBFT answered with its JSON-RPC error under a `500` (`uriServerErrorIsNodeReply`) is scored
+the same way, by its body's verdict, as the same error inside a JSON-RPC POST's `200` is.
+
+Only a JSON body is claimed, under any status. The rows read free text, so without that check a
+proxy's HTML or plain-text page that quotes a row's words (`transaction not found` in a stack trace)
+would be served as the node's answer and excused. The `500` claim is for the `500` only, the status
+the `CodeAndMessage(500, …)` rows were written from: under a `502`, `503` or `504` such a body keeps
+its status's reading. The two rows that read a node's sentence at the start of the message, whatever
+the status (`restNodeSentence`: the Sidecar's "Specified block number is larger than the current
+largest block", Cosmos's "requested block height is bigger then the chain length"), give their
+verdict under any status, and so are claimed under a JSON `500` as well.
+
 An attempt that fails on that path is recorded (the coded log line, the error metric, relay_end's
 `error_code`, the unclear-write check) by `relaycore`'s `setErrorResponse`, which reads the error's
 text, `HTTP 507 Insufficient Storage`, on the gRPC table. Those text rows name only the statuses
@@ -793,16 +1024,21 @@ reading was the wrong one.
    500. See the second rule in 9.1.
 3. **A 404 is retried.** It keeps the lagging-node and gateway case working, at up to 3 upstream
    calls per not-found read, which is the dominant REST read pattern (a client polling for an
-   unmined transaction). Accepted together with 6, which is what makes the cost bearable.
+   unmined transaction). Accepted together with 6, which is what makes the cost bearable. On a path
+   the spec does not list, a read's 404 ends the request after the first provider since MAG-5254
+   (§9.6): the node does not serve the path.
 4. **400, 409, 413 and 422 are not retried.** The research doc made every blockchain
    error retryable only because it deferred retry-worthiness to a later step; the probe data
    settles it, and no other node can answer these. 405 and 501 were in this list until MAG-2771:
    each is the gateway's own refusal of a verb or a route, which another provider may not share,
-   so both are now retried (decision 11).
-5. **Message rows above status rows.** The ordering contract in 9.1.
-6. **A not-at-fault node error logs at DEBUG**, not ERROR. The metric is unchanged
-   (`LogCodedNodeAnswer` fires `EmitErrorMetric` exactly as `LogCodedError` does), so
-   `smartrouter_errors_total` keeps counting; only the level moves.
+   so both are now retried (decision 11). On a REST read a bare 409 is retried since MAG-5254: it is
+   no transaction there, and another provider may serve the read (§9.6).
+5. **Message rows above status rows.** The ordering contract in 9.1. On a REST read a 401, 402 or
+   403 is decided by its status ahead of every row since MAG-5254 (§9.6).
+6. **A node error reply logs at DEBUG**, not ERROR, whether or not the endpoint is at fault. The
+   metric is unchanged (`LogCodedNodeAnswer` fires `EmitErrorMetric` exactly as `LogCodedError`
+   does), so `smartrouter_errors_total` keeps counting every attempt, and the request's
+   `relay_end` records each one as a `node_error` attempt.
 
 7. **The broadcast fix and the status map ship together.** Change 1 alone would make every REST
    non-2xx a node error with no row to govern it, and the table's default for a status with no
@@ -835,11 +1071,13 @@ reading was the wrong one.
   The request's own mistake ends at the first node, since every node answers it the same.
   `GetBlockServlet` writes two sentences without a class, each matched whole:
   `num must be non-positive number.` is 4003 `USER_INVALID_PARAMS`, and
-  `id must be legal block hash.` is 2020 `NODE_UNRECOGNIZED_ERROR`, because a node behind the
-  others also answers it for a new block's hash. TON's `{"ok":false}` is not read. TON's
+  `id must be legal block hash.` is 3380 `CHAIN_TRON_BLOCK_HASH_NOT_HELD`, because a node behind the
+  others also answers it for a new block's hash: retried without blame, as 2020 is, but a reply a
+  row recognises, so C3 in the success rate, where 2020 under a 200 is R-G's unknown. TON's `{"ok":false}` is not read. TON's
   `/sendBoc` refuses with a 500, which this section already reads.
 - An **empty 2xx** to a write is still served as the answer and still ends a broadcast, as is a
-  plain-text or binary 2xx. §9.5 explains why only HTML is read.
+  plain-text or binary 2xx, unless the write's chain declares `plain_text` and the list does not
+  name the write (§9.5, MAG-6260). §9.5 explains why only HTML is read on every chain.
 - A 5xx whose body is the JSON literal `null` passes `json.Valid` and reaches the client as the
   node's reply (MAG-4060).
 - Cross-validation counts only successes toward a quorum, so on a REST interface under a CV
@@ -862,10 +1100,10 @@ The REST parser sets `RestMessage.IsWrite` from the spec, so the one check that 
 results manager and cross-validation all call gives the same verdict. The sender flags the reply
 as a node error as well, so the health gate never counts it as proof the endpoint served. The
 registry reads it as retryable and not the endpoint's fault, so the provider is not scored. When
-every provider answers the same, a provider's reply goes back unchanged, with
-`router-identified-node-error: true`.
+every provider answers the same, no copy served the write, and the client gets the router's
+`OUTCOME_UNKNOWN` reply, HTTP 500 with `Router-Write-Outcome: unknown` (MAG-5256).
 
-**An empty 2xx is not read, on purpose.** A gateway can send one, but it is also the normal
+**An empty 2xx is not read on every chain, on purpose.** A gateway can send one, but it is also the normal
 success of real writes:
 
 | Chain, endpoint | Success reply |
@@ -877,9 +1115,10 @@ As a node error, an empty 2xx would make those writes wait for every sibling, an
 that hangs or fails it turns an accepted write into an "unclear" reply at the end of the write
 budget: 500 "unclear" at 60 s instead of 200 at 0.01 s. Telling a
 gateway's empty 200 from a node's needs the spec to say which write endpoints always answer
-with a body; that is a separate change.
+with a body, and `plain_text` says it (below).
 
-Every other 2xx body also stays a success, because real chains answer a write with it:
+On a chain that declares nothing, every other 2xx body also stays a success, because real chains
+answer a write with it:
 
 | Chain, endpoint | Success reply |
 |---|---|
@@ -891,7 +1130,118 @@ Every other 2xx body also stays a success, because real chains answer a write wi
 The response headers (`Content-Type: text/html`, Cloudflare's `cf-mitigated`) are not read: the
 shared check receives only the body and the status.
 
-A read's 2xx is not affected.
+**A chain that declares `plain_text` reads its writes' 2xx as JSON only** (MAG-6260, decision 2
+of MAG-5256; Avi, 2026-12-06), through the opt-in its reads follow (§9.6): on a write the list
+does not name, a 2xx that is not valid JSON, an empty or plain-text body included, is not the
+node's answer (`RestMessage.IsNotTheNodesWriteAnswer`). Any valid JSON value is an answer, a bare
+string included, and a 204 or 205, empty by protocol, stays a success. The sender and the results
+manager read such a reply as they read an HTML page above: a node error, retryable and not the
+endpoint's fault, so it does not end the broadcast. When no copy served the write, the write's
+outcome reads such a copy as one that may have run, and the client gets the router's
+`OUTCOME_UNKNOWN` reply, HTTP 500 with `Router-Write-Outcome: unknown`. A chain whose writes answer
+with no body or with text (Beacon's block publish, Esplora's txid) names those writes in the list,
+as `"POST /eth/v2/beacon/blocks"`, and keeps them as successes.
+
+A read's 2xx is read by §9.6: an HTML page is its answer unless its chain declared `plain_text`.
+
+### 9.6 A REST read's reply, in the chapter's order (MAG-5254)
+
+Rulebook Part V §3.1 to §3.5 orders the checks on a reply to a REST read. The router's rows read
+the reply first, as on every interface (the chain's rows, then the REST table above), and
+`common.RESTReadVerdict` puts the chapter's rules on top, in the sender (`sendRESTRelay`) and in the
+results manager alike. A read is a request that is neither a write (stateful) nor a broadcast
+(`RestMessage.IsRead`; an unlisted `POST /cosmos/tx/v1beta1/txs` is a broadcast), and the sender, the
+results manager and the prefix (`ReplyContext.RESTRead`) share that one notion. A write and a
+broadcast keep the rows' verdict: what their reply proves about the transaction is the write
+outcome's to read. Only a redirect is filed alike on both: one the request did not follow is
+`NODE_URL_REFUSED` (below), which is no answer on a read and a copy that may have run on a write. GraphQL reads its own rows (MAG-5121) and is unchanged.
+
+| A read's reply | Verdict | Retried | At fault |
+| --- | --- | --- | --- |
+| a 2xx that is not valid JSON (an HTML page, text, an empty body), on a chain that declared `plain_text` and a method the list does not name (`RestMessage.IsNotTheNodesAnswer`) | `NODE_BAD_GATEWAY` | yes | yes, once another provider answered the same request |
+| `401` `402` `403`, whatever the body (also ahead of the chain's spec rows, `ClassifyPrefix`) | `NODE_ACCESS_DENIED` | yes | no |
+| `1xx` `3xx` the read did not follow: off the configured url's own site, https to http, past ten hops, or a 301, 302 or 303 to a read of another method than GET or HEAD (`routersession.RedirectsSameSite`); the attempt ends with no answer | `NODE_URL_REFUSED` | yes | yes, once another provider answered the same request |
+| a bare `409`, the `407` `426` `451` the table reads as access denied, a `4xx` no row names, anything no row reads | `NODE_UNRECOGNIZED_ERROR` | yes | no, and not scored |
+| anything else | the rows' verdict | as above | as above |
+
+**The JSON-only rule is a chain's opt-in.** A chain whose spec's errors section declares `plain_text`,
+an empty list included, reads its REST reads' 2xx answers as JSON only, except on the methods the list
+names; any valid JSON value is an answer, a bare string included (R-D6). Its writes' 2xx follow the
+same list (§9.5, MAG-6260). A chain that declares nothing
+keeps every 2xx body as the answer, an HTML page included: some chains serve stored documents, HTML
+among them (Arweave's transaction data), and only the chain's list can say which reads those are.
+The opt-in does not wait on the spec rows' stage, whose go/no-go reads node errors only and cannot see
+these replies; like the rows, it acts only from the bundled specs (`common.RegisterChainPlainText`).
+JSON decoding keeps `"plain_text": []` apart from a missing key, and the merge keeps it on every chain
+that imports the one that declares it (`ErrorsSection.DeclaresPlainText`): a child of an opted-in
+chain is opted in too, whatever its `inherit` says (PRD §2.1, revision 15), and can only name more
+methods. The validator refuses an entry that
+is not `"VERB name"` (the verb, one space, then the api's name as the spec writes it, spaces
+included) or that names no REST api the chain or an import declares
+(`specvalidate.plainTextAPIs`): the list matches a read's or a write's method exactly, so a typo
+would leave the read or the write it meant JSON-only.
+
+**Redirects: a read follows its own site's, a write its own site's 307 or 308** (Avi, 2026-12-06 and
+2026-12-08). A REST read follows a redirect to the configured url's own host or a subdomain of it
+(the hostname, the port ignored), http to https allowed and never https to http, up to ten hops (`routersession.RedirectsSameSite`).
+Arweave's gateway answers a read of `/{id}` by redirecting to a subdomain of its own, and only the
+site the operator configured may answer for it. A GET or HEAD read follows any such redirect. A read
+of another method (java-tron's HTTP API reads by POST) follows a 307 or 308 only, which Go sends
+again with its method and body; a 301, 302 or 303 would turn it into a GET without its body, another
+request, so it is not followed (`followsRedirect`). Each followed hop carries the url's auth headers,
+as Go's client forwards them on a same-site hop, and its `auth-query`, which the router adds to the
+hop as to the first request. A redirect anywhere else is not followed: the url's headers would go
+with it. A write or a broadcast follows its own site's 307 or 308 only, whatever its method
+(`RedirectsSameSiteResend`, from `RestMessage.IsRead` through `routersession.RESTRedirects`; Avi,
+2026-12-08): Go sends that hop again with the same method and body, and the server that answered it
+says it did not take the request, so the transaction is delivered once. A 301, 302 or 303 would turn the
+write into a GET without its body, and a redirect off the url's own site would send the signed
+transaction somewhere the operator did not configure: neither is followed. A redirect the request did
+not follow ends the attempt with no answer to serve (`routersession.ErrRedirectNotFollowed`, `NODE_URL_REFUSED`).
+On a write the copy may have run, whatever the redirect's status (MAG-6236; Avi, 2026-12-08,
+ticket 5256: a 301-303 hop on a write stays "may have run"): the write reached the url, and a
+redirect does not prove the node behind it did not run the transaction first, so
+`unclearWriteOutcomeFor` reads the copy as "may have run" and the client gets the router's
+unclear-write reply. Beside another copy's answer under a 2xx that the transaction is already in a
+mempool (Cosmos's code 19), the redirect does not make the write unknown by itself, as a 503 does
+not (`mainsHandling`): that answer goes back as it came. A broadcast that is not a write is not
+stateful and keeps the 502. It is the
+upstream's answer, not a router protocol error (`isProtocolFailure`). The checks (boot verification, the spec re-verifier, `smart-router
+health`, `smart-router test`) send through chainlib's REST proxy with the same policy, so a url that
+redirects off-site fails its checks as it fails its relays.
+
+**A read fault's endpoint strike counts only once another provider answered the same request.** A
+read's 2xx that is not the node's answer and a read's redirect not followed are held in the request's
+`readFaultHolder`, as a GraphQL read's errors-document fault is (MAG-5417): the endpoint strike
+(`--bench-after`) counts only once another provider answered the same request, and not at all when
+none did. The provider's score is not held: `shouldFailSessionForResult` scores an unfollowed
+redirect (an error) and a non-JSON 2xx (a retryable node error no carve-out excuses) at once. The
+read is still retried. A write's or a broadcast's redirect not followed is not held: its strike
+counts at once.
+
+**What the client gets when no provider's redirect was followed** on a read, and on a broadcast that is not a write, is the router's own 502, in Part I's
+envelope with the sentence for no answer (MAG-5255): `NO_PROVIDER_ANSWER`, `No provider answered this
+request.` The redirect is named only in the router's log line, under the reply's guid. Nothing of the
+redirect reaches the client: no `Location`, no body. The REST endpoint
+poller follows the same rule as a read and fails its poll on a redirect it did not follow, so a url's
+polls and relays agree.
+
+On a path the spec does not list (the relay policy's `UnlistedMethodRefused`), a read's `404`, `405`
+or `501` ends the request after the first provider, and every other reply asks another: a `401`,
+`402` or `403` is the provider refusing the router, not the path, and any other status (a `409`, a
+`418`, a reply no row reads) is not the node saying the path isn't there
+(`ResultsSummary.HasNodeCapabilityRefusal`). A broadcast the spec does not list keeps main's rule:
+only a capability refusal ends it, so a `404` from one node does not.
+
+`router-identified-node-error: true` goes only on a reply whose body is a JSON object or array, and
+never on a `401`, `402` or `403` (a `429` is never a node error). A page, plain text or an empty body
+goes back without it. That is narrower than the chapter's "the chain's REST error shape": no spec
+carries REST error shapes yet, and a JSON document is the shape every REST node in the catalog writes
+its errors in.
+
+`smartrouter_errors_total{error_name="NODE_ACCESS_DENIED", apiInterface="rest"}` now counts every
+provider refusal of the router on a REST read, whatever its body said, so an alert on a dead key can
+read it.
 
 ## 10. A broadcast refused inside a success (MAG-5323)
 
@@ -948,7 +1298,8 @@ is not that: java-tron sends it after it took the transaction into its pending p
 had already announced the transaction, so the node holds it and is not blamed. Every refusal sets
 `router-identified-node-error: true` when it reaches the client, and is counted in
 `smartrouter_errors_total` under its code. A gRPC refusal is the node's protobuf message, so it is
-not redacted: a rewritten string would break it.
+not redacted: a rewritten string would break it. It is the one node error reply that is not, read by
+its method and status; the router's JSON for a failed gRPC status is redacted like any other.
 
 A Cosmos REST `POST /cosmos/tx/v1beta1/txs` refusal was already a node error to the relay processor
 (§9). The sender now flags it too, and it is classified by its code, because the `raw_log` alone is
@@ -967,7 +1318,7 @@ match: the **error record**, `common.ErrorRecord`.
 | `Status` | the HTTP status as received, on GraphQL too (an extension code never makes a status); the gRPC status code on grpc; 0 on a WebSocket frame |
 | `Code` | the chain's code: a `json.Number` (a JSON-RPC `error.code`, a shape's integer), a string (a GraphQL `extensions.code`, a shape's `<space>/<code>`), nil for none |
 | `Text` | `error.message`; on REST the shape's message, else the body's `message`, `error` or `error.message`, else the body; a GraphQL error's `message`; the gRPC status message. Never prefixed with the status |
-| `Detail` | JSON as received: `error.data`, a GraphQL error's `extensions`, gRPC status details once MAG-5129 carries them |
+| `Detail` | JSON as received: `error.data`, a GraphQL error's `extensions`, a gRPC node error's status details as a JSON array, one protojson object per detail (MAG-5129) |
 | `Path` | a GraphQL error's path |
 | `InSuccess` | a shape, or a chain's reply check in router code, found the error inside a 2xx |
 
@@ -987,9 +1338,14 @@ text is what the check found, and the shape Step 1 writes for it will give it it
 not in their place: `common.ClassifyRecord` gives those rows the same inputs from the record (the
 body code or the status, the status put back ahead of the text on a JSON-RPC non-2xx), and
 `TestClassifyRecordKeepsTheLegacyFixturesVerdicts` holds every legacy fixture to it. The spec rows
-that match the record are MAG-5606's; the switch that lets them classify is MAG-5609's. The spec's
+that match the record are read beside the router's rows (MAG-5606), and the switch lets them classify
+(MAG-5609): see §12. The spec's
 `errors` section (`spectypes.ErrorsSection`: rows, shapes, `write_rows`, `plain_text`, `inherit`) is
-decoded and carried on `Spec.Errors`, not yet inherited or validated (MAG-5606, MAG-5604).
+decoded and carried on `Spec.Errors`, and validated at boot with `cmd/specvalidate`'s rules
+(lava-specs CI is to run them too): a section that fails, or one a chain imports, is replaced by a
+refused section, with no rows or shapes and none inherited, before the parser reads the spec
+(`specvalidate.Chain`, `smartrouter_spec_policy_fallback`; MAG-5847). Spec expansion merges it with
+the sections the chain imports (§12).
 
 **Answer rows** (`common.MatchAnswerRow`, PRD §2.2 `answer: true`) read a reply's answer rather than
 an error: a success row (`write: took_it`) or a not-found row (`C3 not_found`) names its methods and
@@ -1021,7 +1377,7 @@ stage decided (`Verdict.Stage`):
 
 | Stage | PRD step | What decides |
 |---|---|---|
-| `no_reply` | 1 | a connection-level fault the caller found (`DetectConnectionError`, `DetectConnectionErrorInReplyText`) |
+| `no_reply` | 1 | a connection-level fault the caller found (`DetectConnectionError`, `DetectConnectionErrorInReplyText`); a reply's text names none when it is an application's text (a failed `abci_query`'s log) or CometBFT's answer to the request as the caller sent it in a sentence that can quote the request (v1.0's `order_by` sentence ends with the value sent, a query that does not parse or compile quotes the query, evidence that does not validate can quote the evidence; the list the CometBFT request rows giving `USER_INVALID_PARAMS` are built from marks them). Such an answer is read where the Tendermint RPC rows read it, and as a Cosmos SDK node hands it on through GetTxsEvent: the REST message, the gRPC status message, and that message in the router's JSON for a gRPC status. A batch that holds an application's text or such an answer is not read for one, its other elements included; an answer that quotes nothing leaves the text read as before |
 | `write_row` | 2 | on a write copy, once the chain's `write_rows` names the interface, its success and duplicate rows (`write: took_it`); a success row with `at` reads the body under any status, a plain success beats a duplicate; `Verdict.TookIt` |
 | `status` | 3 | HTTP 429 → `NODE_RATE_LIMITED`, whatever the body, on every interface; on gRPC RESOURCE_EXHAUSTED the chain's over-limit row (`class: C2, reason: over_limit`) first |
 | `xrp_first` | 4.1 | the router-owned XRP rows that come first: `tooBusy`/`slowDown`, `tefALREADY`, `noPermission`/`forbidden` (`xrpFirstRows`) |
@@ -1046,9 +1402,8 @@ body text beginning `HTTP 503: ` under a 200 is read there, not at `status`.
 only a gateway's, D12), as a name the gRPC status (`GRPCStatusCodeNamed`); `code` by JSON type and
 value; `contains` case-insensitively and `regex` (RE2) on the text, or on the detail with `field:
 detail` (a null or absent detail matches nothing); `path` on GraphQL as false, true or a root field.
-A row with no match key is inert. A row's `error` names a registry error (`RouterErrorByName`); a row
-with only a class leaves `Verdict.RouterError` nil (`Classified()` says `UNKNOWN_ERROR`), and what the
-router does with a chain's own class is MAG-5606's.
+A row with no match key is inert. A row's `error` names a registry error (`RouterErrorByName`) or the
+chain's own verdict, which the chain's policy defines (`ChainErrorPolicy.VerdictOf`, §12).
 
 **The XRP rows** (§5.5): `xrpFirstRows` run ahead of the family table in `ClassifyError` and at
 `xrp_first` in `ClassifyInOrder`; the `te[fmlr]…` catch-all stays in the family table, after the spec
@@ -1062,3 +1417,112 @@ main already gives that verdict or with the ticket that changes it and the case 
 form; `TestClassificationOrderKeepsTodaysVerdicts` holds Bitcoin's `-26` fee text, Agave's
 `-32005` "behind by 429 slots" and a rate-limit phrase inside gRPC 3/5/10/11/12 to their code rows;
 `TestClassificationOrderXRPRows` the XRP rows at their stages.
+
+## 12. The spec reader, the side by side and the switch (MAG-5606, MAG-5848, MAG-5609; PRD §2.5, §4, §7)
+
+**Inheritance.** `DoExpandSpec` merges a chain's `errors` section with its imports' as it merges the
+api collections (`spectypes.MergeErrorsSections`): the chain's new rows first, then each import's rows
+in import order, a replaced row in its parent row's place, a disabled one dropped, a diamond's rows
+once; shapes the same way whatever `inherit` says; `plain_text` adds the imports' methods, and a list any of them declares, an empty one included,
+stays a list (the chain's opt-in, MAG-5254);
+`write_rows` is the chain's own. What a chain takes from its imports is one method's answer,
+`ErrorsSection.TakesFromParents(part)` for rows, shapes, `plain_text` and `write_rows`, which the merge
+reads for each: `inherit: false` drops the rows only, and a section the router can't read, the refused
+one included, takes nothing. A reader resolving a chain's policy asks it rather than reading `Inherit`
+or `Refused` itself (MAG-5847). The expanded spec carries the result, a new value: a catalog's
+section never changes. `spectypes.ResolveErrors` gives the same result from unexpanded specs, for the
+validator and the family check. A graph error (two imports defining one id differently, a disabling
+entry naming nothing, one name with two classes, an import cycle) never fails the expansion: the boot
+check refuses the chain's policy, `rule_violation` for the spec whose merge found it and
+`dependency_invalid` for its dependants.
+
+**The policy.** The boot registers each chain's effective section as its policy
+(`common.ChainErrorPolicy`, `RegisterChainErrorPolicy`); a refused section, or one with no rows and no
+shapes, registers none. The chain's own verdicts live there, never in the registry (its maps are
+init-only, and `registerError` refuses a second definition of a name). A row naming a registered
+verdict resolves to the router's own `*RouterError`, the pointer its logic compares. Records are read
+through the chain's shapes, its imports' included, and a REST api is named verb and route
+(`ErrorRowMethod`). The ten Cosmos broadcast refusal rows run as a router stage ahead of the spec rows
+(`StageCosmosRefusal`, decided 29 Nov): they read the checker's text, which a shape would replace.
+
+**The side by side.** On every node error the results manager compares the chain's spec rows with
+the family rows at the family stage, the same stages ahead of it on both sides
+(`CompareAtFamilyStage`): `smartrouter_spec_error_rows_hits_total` per row, and
+`smartrouter_spec_error_rows_mismatch_total` with `kind` `differ`, `code_only` (a family row the spec
+lacks, counted even when the transport rows give the same verdict) or `spec_only`. Only the six tables
+Step 1 moved are the family stage (`SpecRowFamilies`); Tron, Stellar and Aptos stay.
+
+**The validator over effective rows** (`specvalidate.Chain`, the same in lava-specs CI): a source on
+the router's allowlist (`SourceOrigins`), pinned to a tag or commit; a gRPC shape only on a method whose
+definition the router bundles (none until MAG-5128); a migrated verdict's class against the router's
+flags; the write-safety replay of the router's evidence (`common.WriteSafetyEvidence`) through each
+chain's rows as write copies; and a parent's write verdict that reaches a stateful api only a
+descendant has, which the descendant restates or disables.
+
+**The generated row tests** (`specvalidate rows`, `specvalidate.RowTests`; PRD §8.2, MAG-5847): for each
+row of each enabled chain's effective policy, a positive reply built from the row's own keys (one per
+regex alternative, as the spec wrote it) and a near-miss with one key changed, each run through the
+chain's complete policy as at stage `all` (`ChainErrorPolicy.Classify`). Each case records the winning
+row, verdict, class, reason and write verdict, and the row's source. A row that wins none of its
+positive replies is unreachable: an earlier row, or a router stage ahead of the rows (the 429, the XRP
+rows that come first, the Cosmos refusal rows), takes all of them. A code on an interface whose replies
+can't carry one (REST and gRPC, without a shape that points at a code) is reported too. `-base` runs
+them only on the chains whose effective policy, served interfaces, enabled flag, boot result or family
+differs from the base catalog's (a chain that turns on an interface changes no policy, but can change
+what its rows reach), and marks the changed rows. The replies are built, not read from the row's
+source: these tests don't fetch it.
+
+**The switch** (`--spec-error-rows-stage`, `common.SpecRowsStage`): `shadow` (default) counts the spec
+rows and acts on none; `reads` lets them decide reads, ahead of the family table, in the results
+manager and in each sender (the JSON-RPC status pass, MAG-1870, still runs after them); `all` reads
+and writes, and a chain's `write_rows` acts on the interfaces it declares
+(`smartrouter_spec_write_rows`). Only a policy from a bundle (`--bundled-spec-dir`) acts (PRD §5.4,
+MAG-5601): with a bundle every chain's section is the bundled one, whatever `--use-static-spec` source
+its apis came from; a router without a bundle, as the released image is, counts its sources' rows and
+never uses them, and its boot warns when the stage is past `shadow`. The family tables stay in code at every stage; they go in the release
+after `all` passes its canary.
+
+## 13. JSON-RPC and Tendermint RPC replies, in the chapter's order (MAG-5248)
+
+Rulebook Part IV, sections 3.1 to 3.6 and Appendix F row F2. The rows still decide what they read;
+`common.JSONRPCReplyVerdict` puts the chapter's order around them, in the JSON-RPC sender and in the
+results manager alike, and the prediction tools read it through `common.JSONRPCReplyOnTop`.
+
+| Reply | Verdict | Retried | Blamed |
+| --- | --- | --- | --- |
+| 401 / 402 / 403, whatever the body (also ahead of spec rows, `ClassifyPrefix`) | 2016 / 2018, refuses us (C6) | yes | no |
+| An error no row reads, under a 2xx (an unmatched -32000, any unknown code) | 2020, unknown | yes | no |
+| An error no row reads, under any other status | the status rows below | | |
+| An error a row reads, under any other status (rulebook Part I: its code and message decide "whatever the HTTP status"). A 400, 404, 405, 409, 413 or 422 with -32603 is the node's fault (C5): until MAG-5248 round 5 the sender added the status's node-capability flag to the row's verdict, which excused it and ended a method the spec does not list | the row's, every flag; the MAG-1870 status pass may only make it terminal | by the verdict | by the verdict |
+| A node's -32700 (parsers differ: a stricter parser can refuse a body the router accepted) | 2027 (C3) | yes | no |
+| A node's -32600 | 2026 (C3) | yes | no |
+| A chain row's verdict inside a 5xx (family rows, spec rows), except Solana's -32010, which keeps main's reading by the status until its ruling (`common.ChainRowPendingInsideA5xx`); Solana's -32009 is a retryable not-found row (MAG-5279), so it fails over by its own verdict | the row's, for the retry too | by the verdict | by the verdict |
+| A bare 400, 404, 405, 409 (no chain row), 413, 501 and any other 4xx | 2020 / 2009 / 2010 / 2026 / 2008 (C3) | yes | no |
+| A bare 408, 500, 502, 503, 504 and any other 5xx | 2006 / 2003 / 2015 / 2006 / 2014 / 2022 (C5) | yes | yes |
+| A 2xx with no JSON-RPC reply to a request with an id (empty, `{}`, no result and no error) | 2028 (C5) | yes | yes |
+| A batch reply whose count or ids are not the batch's (ids checked where the reply carries them) | 2028 (C5); a read's is the node's reply, served with `router-identified-node-error` when no provider answers (956-8) | as a batch is | yes: a read's once another provider answers when it carries an error object (held, #914), else at once; a write copy's at once |
+| A write batch answered by one error element for the whole batch, under id null, no id or an id the batch sent: geth refuses a batch over its limit so, with -32600 "batch too large", before any call in it runs (956-13) | the node's error reply, read as any failed write batch's is, by its text: 2020, unknown, for geth's; served as it came | as a write is | no |
+| A 1xx or a 3xx: none is followed on a relay, a check or a poll. On a relay it is the node's reply (rulebook R-A), whatever its body; served as it came, without its Location, only when every provider failed (R-K). A write copy's may have run | 2020, unknown | yes | no |
+| A Tendermint `abci_query` with `result.response.code` not 0 and no chain row marking it not found or behind | an answer (C1), never cached | no | no |
+
+Removed vendor rows (decided 12 Nov, section 3.3; updated 15 Nov): Alchemy's -32600 "unsupported
+method", QuickNode's "blocked method", the 429 a gateway mirrors into a body's code (MAG-4165),
+Tatum's "pending state is not supported", the generic "... is not available", the "rate limit" and
+"too many requests" wording rows (Tatum's -16429 under 200 among what they caught: now unknown, not
+held off), and, on JSON-RPC only, the Cloudflare 520 to 530 rows. A rate limit is read by the 429
+status and by a provider's own code and sentence together (proxyd, Ankr, QuickNode's -32007). -32005's
+two meanings stay with their own ticket (4410).
+
+A write's outcome keeps its direction: 401, 402 and 403 were refused by status already; 2026 keeps
+the forwarding of 4002 and 4006, and 2027 that of 4001 (a node that could not parse the write did not
+run it); under a 2xx a write keeps main's handling.
+
+A method the spec does not list (the relay policy's `UnlistedMethodRefused`) ends after the first
+provider only when that node refuses the method: -32601, a "not supported" row, or a bare 404, 405 or
+501, as on main (rulebook Part I, "Unknown methods": "Only a node's method refusal ends it, per
+interface"). Each other "retried: yes" row above asks another provider there too, because it does not
+say the method is not served: 2016 and 2018 refuse the router (a C6 "is retried elsewhere like any
+C6"), 2020 is an unknown reply, and 2026 and 2027 are a request this node rejects or cannot parse
+that another may accept (`ResultsSummary.HasNodeCapabilityRefusal`). Alchemy's -32600 `"Unsupported method: <m> on <NETWORK>"`
+is a 2026 like any -32600: main's vendor row read it as not supported and ended the request there;
+with the row removed, every provider is asked.

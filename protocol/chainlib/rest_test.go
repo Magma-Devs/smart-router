@@ -2,14 +2,12 @@ package chainlib
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -78,69 +76,16 @@ func TestRestChainProxy(t *testing.T) {
 }
 
 func TestParsingRequestedBlocksHeadersRest(t *testing.T) {
-	ctx := context.Background()
-	callbackHeaderNameToCheck := ""
-	serverHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Handle the incoming request and provide the desired response
-		w.WriteHeader(http.StatusOK)
-		header := r.Header.Get(callbackHeaderNameToCheck)
-		if header != "" {
-			fmt.Fprint(w, `{"block": { "header": {"height": "244590"}}}`)
-		} else {
-			fmt.Fprint(w, `{"block": { "header": {"height": "244591"}}}`)
-		}
-	})
-	chainParser, chainRouter, _, closeServer, _, err := CreateChainLibMocks(ctx, "COSMOSHUB", spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
-	require.NoError(t, err)
-	defer func() {
-		if closeServer != nil {
-			closeServer()
-		}
-	}()
-	parsingForCrafting, apiCollection, ok := chainParser.GetParsingByTag(spectypes.FUNCTION_TAG_GET_BLOCKNUM)
-	require.True(t, ok)
-	collectionData := apiCollection.CollectionData
-	headerParsingDirective, _, ok := chainParser.GetParsingByTag(spectypes.FUNCTION_TAG_SET_LATEST_IN_METADATA)
-	callbackHeaderNameToCheck = headerParsingDirective.GetApiName() // this causes the callback to modify the response to simulate a real behavior
-	require.True(t, ok)
-	block := 244590
-	metadata := []pairingtypes.Metadata{{Name: headerParsingDirective.GetApiName(), Value: fmt.Sprintf(headerParsingDirective.FunctionTemplate, block)}}
-
-	tests := []struct {
-		desc           string
-		metadata       []pairingtypes.Metadata
-		block          int64
-		requestedBlock int64
-	}{
-		{
-			desc:           "no metadata",
-			metadata:       []pairingtypes.Metadata{},
-			block:          244591,
-			requestedBlock: spectypes.LATEST_BLOCK,
-		},
-		{
-			desc:           "with-metadata",
-			metadata:       metadata,
-			block:          244590,
-			requestedBlock: 244590,
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.desc, func(t *testing.T) {
-			chainMessage, err := chainParser.ParseMsg(parsingForCrafting.ApiName, []byte{}, collectionData.Type, test.metadata, extensionslib.ExtensionInfo{LatestBlock: 0})
-			require.NoError(t, err)
-			require.NoError(t, err)
-			latestReqBlock, _ := chainMessage.RequestedBlock()
-			require.Equal(t, test.requestedBlock, latestReqBlock)
-			reply, _, _, err := chainRouter.SendNodeMsg(ctx, chainMessage, nil)
-			require.NoError(t, err)
-			parserInput, err := FormatResponseForParsing(reply.RelayReply, chainMessage)
-			require.NoError(t, err)
-			parsedInput := parser.ParseBlockFromReply(parserInput, parsingForCrafting.ResultParsing, nil)
-			require.Equal(t, test.block, parsedInput.GetBlock())
+	requireLatestInMetadataSetsTheRequestedBlock(t, "COSMOSHUB", spectypes.APIInterfaceRest, func(headerName *string) http.HandlerFunc {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			if r.Header.Get(*headerName) != "" {
+				fmt.Fprint(w, `{"block": { "header": {"height": "244590"}}}`)
+			} else {
+				fmt.Fprint(w, `{"block": { "header": {"height": "244591"}}}`)
+			}
 		})
-	}
+	})
 }
 
 func TestSettingRequestedBlocksHeadersRest(t *testing.T) {
@@ -289,40 +234,10 @@ func TestRegexParsing(t *testing.T) {
 	}
 }
 
-func TestRestChainListener_Shutdown_NilApp(t *testing.T) {
-	listener := &RestChainListener{}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	// Should not panic when Shutdown is called before Serve has captured an app.
-	require.NoError(t, listener.Shutdown(ctx))
-}
-
-// restHealthRelayStub is the slice of RelaySender the rest relay path uses: it records
-// what it was asked to relay, so a test can prove the relay was never reached.
-type restHealthRelayStub struct {
-	mu   sync.Mutex
-	urls []string
-}
-
-func (s *restHealthRelayStub) SendRelay(ctx context.Context, url, req, connectionType, dappID, consumerIp string, analytics *metrics.RelayMetrics, metadataValues []pairingtypes.Metadata) (*common.RelayResult, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.urls = append(s.urls, url)
-	return &common.RelayResult{Reply: &pairingtypes.RelayReply{Data: []byte(`{"relayed":true}`)}, StatusCode: http.StatusOK}, nil
-}
-
-func (s *restHealthRelayStub) ParseRelay(ctx context.Context, url, req, connectionType, dappID, consumerIp string, metadata []pairingtypes.Metadata) (ProtocolMessage, error) {
-	return nil, errors.New("not used")
-}
-
-func (s *restHealthRelayStub) SendParsedRelay(ctx context.Context, analytics *metrics.RelayMetrics, protocolMessage ProtocolMessage) (*common.RelayResult, error) {
-	return nil, errors.New("not used")
-}
-
-func (s *restHealthRelayStub) seen() []string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return append([]string(nil), s.urls...)
+// newRestHealthRelay is the rest relay path behind the health route: it answers every relay, and
+// its sentURLs() tells a test whether the relay was reached.
+func newRestHealthRelay() *recordingRelaySender {
+	return &recordingRelaySender{send: answering(`{"relayed":true}`)}
 }
 
 // The health route hands a websocket upgrade past the health handler so a client
@@ -340,7 +255,7 @@ func TestRestChainListener_HealthPathNeverReachesTheRelay(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 
-			stub := &restHealthRelayStub{}
+			stub := newRestHealthRelay()
 			logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
 			require.NoError(t, err)
 			endpoint := &routersession.RPCEndpoint{
@@ -388,36 +303,9 @@ func TestRestChainListener_HealthPathNeverReachesTheRelay(t *testing.T) {
 			require.Equal(t, "Health status OK", string(upgradeBody),
 				"an upgrade on the health path must still be answered by the health check, not the chain")
 
-			require.Empty(t, stub.seen(), "the health path must never reach the relay")
+			require.Empty(t, stub.sentURLs(), "the health path must never reach the relay")
 		})
 	}
-}
-
-// restBodyRelayStub records the method and body of every request the listener relays.
-type restBodyRelayStub struct {
-	restHealthRelayStub
-	relayed []restRelayedRequest
-}
-
-type restRelayedRequest struct {
-	method string
-	body   string
-}
-
-func (s *restBodyRelayStub) SendRelay(ctx context.Context, url, req, connectionType, dappID, consumerIp string, analytics *metrics.RelayMetrics, metadataValues []pairingtypes.Metadata) (*common.RelayResult, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.relayed = append(s.relayed, restRelayedRequest{method: connectionType, body: req})
-	return &common.RelayResult{Reply: &pairingtypes.RelayReply{Data: []byte(`{}`)}, StatusCode: http.StatusOK}, nil
-}
-
-func (s *restBodyRelayStub) last() restRelayedRequest {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(s.relayed) == 0 {
-		return restRelayedRequest{}
-	}
-	return s.relayed[len(s.relayed)-1]
 }
 
 // The listener routes POST to its own handler and every other method to the catch-all.
@@ -431,7 +319,7 @@ func TestRestChainListener_RelaysTheBodyOfMethodsThatCarryOne(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	stub := &restBodyRelayStub{}
+	stub := &recordingRelaySender{send: answering(`{}`)}
 	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
 	require.NoError(t, err)
 	endpoint := &routersession.RPCEndpoint{
@@ -474,24 +362,17 @@ func TestRestChainListener_RelaysTheBodyOfMethodsThatCarryOne(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, http.StatusOK, resp.StatusCode)
 
-			got := stub.last()
-			require.Equal(t, tc.method, got.method)
-			require.Equal(t, tc.wantBody, got.body)
+			got := stub.lastSend()
+			require.Equal(t, tc.method, got.connectionType)
+			require.Equal(t, tc.wantBody, got.req)
 		})
 	}
 }
 
-// restRefusingRelayStub answers every relay with APINotSupportedError, the error ParseRelay
-// returns for a verb the spec does not declare.
-type restRefusingRelayStub struct{ restHealthRelayStub }
-
-func (s *restRefusingRelayStub) SendRelay(ctx context.Context, url, req, connectionType, dappID, consumerIp string, analytics *metrics.RelayMetrics, metadataValues []pairingtypes.Metadata) (*common.RelayResult, error) {
-	return nil, common.APINotSupportedError
-}
-
-// The catch-all handler maps an undeclared api to 501; the POST handler used to answer the same
-// refusal with a masked 500 (MAG-4278).
-func TestRestListener_UndeclaredVerbIs501OnEveryHandler(t *testing.T) {
+// Both handlers answer a method the spec has no collection for with 405 and REQUEST_REFUSED
+// (MAG-5255). The catch-all answered it 501, and the POST handler used to answer it with a masked 500
+// (MAG-4278).
+func TestRestListener_UndeclaredVerbIs405OnEveryHandler(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}
@@ -499,12 +380,13 @@ func TestRestListener_UndeclaredVerbIs501OnEveryHandler(t *testing.T) {
 	defer cancel()
 	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
 	require.NoError(t, err)
+	refused := &RESTMethodNotAllowedError{Method: http.MethodPost, Allow: []string{http.MethodGet}}
 	listener := NewRestChainListener(ctx, &routersession.RPCEndpoint{
 		NetworkAddress:  "127.0.0.1:0",
 		ChainID:         "COSMOSHUB",
 		ApiInterface:    "rest",
 		HealthCheckPath: common.DEFAULT_HEALTH_PATH,
-	}, &restRefusingRelayStub{}, alwaysHealthyReporter{}, logger)
+	}, &recordingRelaySender{send: answeringWith(nil, refused)}, alwaysHealthyReporter{}, logger)
 	go listener.Serve(ctx, common.ConsumerCmdFlags{})
 	var addr string
 	for deadline := time.Now().Add(3 * time.Second); addr == "" && time.Now().Before(deadline); {
@@ -524,7 +406,9 @@ func TestRestListener_UndeclaredVerbIs501OnEveryHandler(t *testing.T) {
 			require.NoError(t, err)
 			defer resp.Body.Close()
 			body, _ := io.ReadAll(resp.Body)
-			require.Equal(t, http.StatusNotImplemented, resp.StatusCode, "%s: %s", method, body)
+			require.Equal(t, http.StatusMethodNotAllowed, resp.StatusCode, "%s: %s", method, body)
+			require.Equal(t, http.MethodGet, resp.Header.Get("Allow"))
+			requireRESTRouterReply(t, body, resp.Header.Get(common.GUID_HEADER_NAME), RouterReplyRequestRefused)
 		})
 	}
 }
@@ -629,6 +513,219 @@ func TestRestParseMsg_DotSegmentsAreReadAsTheNodeGetsThem(t *testing.T) {
 			require.True(t, ok)
 			require.Equal(t, wantRest.Broadcast, gotRest.Broadcast)
 			require.Equal(t, wantRest.Path, gotRest.Path)
+		})
+	}
+}
+
+// The node is sent an encoded slash as the client wrote it (common.JoinURLPath, rulebook Part V §2.2,
+// MAG-5259), and may read it as a slash or keep it inside its segment. The router matches the decoded
+// path and takes the stricter of the two readings. Where keeping the encoded slash is no stricter, the
+// request is the decoded path's (its api, write handling, broadcast check and requested block), and
+// the message carries the path as the client wrote it, for the sender. supply/ibc%2FX decodes to
+// supply/ibc/X, an unlisted read, but a node that keeps the encoded slash serves the spec's
+// supply/{denom}, which the spec switches off: it is refused as that api is.
+func TestRestParseMsg_AnEncodedSlashIsReadBothWays(t *testing.T) {
+	parser := cosmosHubRESTParser(t, true)
+	body := []byte(`{"tx_bytes":"CpIB","mode":"BROADCAST_MODE_SYNC"}`)
+	for _, tc := range []struct {
+		name, method, path, decoded string
+		listed                      bool
+	}{
+		{"the broadcast with an encoded slash", http.MethodPost, "/cosmos/tx/v1beta1%2Ftxs", "/cosmos/tx/v1beta1/txs", true},
+		{"the broadcast with a lowercase one and a query", http.MethodPost, "/cosmos%2ftx/v1beta1/txs?x=1", "/cosmos/tx/v1beta1/txs?x=1", true},
+		{"a read with its block in the path", http.MethodGet, "/cosmos/base/tendermint/v1beta1%2Fblocks/244590", "/cosmos/base/tendermint/v1beta1/blocks/244590", true},
+		// Kept inside its segment, ibc%2F27394FB0 is the spec's enabled denoms_metadata/{denom}, a read
+		// as the decoded path's unlisted read is: no stricter.
+		{"a denom a node keeping the encoded slash reads as a listed read", http.MethodGet, "/cosmos/bank/v1beta1/denoms_metadata/ibc%2F27394FB0", "/cosmos/bank/v1beta1/denoms_metadata/ibc/27394FB0", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want, err := parser.ParseMsg(tc.decoded, body, tc.method, nil, extensionslib.ExtensionInfo{})
+			require.NoError(t, err)
+			got, err := parser.ParseMsg(tc.path, body, tc.method, nil, extensionslib.ExtensionInfo{})
+			require.NoError(t, err)
+			require.Equal(t, !tc.listed, strings.HasPrefix(want.GetApi().GetName(), DefaultApiName), "whether the decoded path is a spec api")
+			require.Equal(t, want.GetApi().GetName(), got.GetApi().GetName())
+			require.Equal(t, want.GetApi().Category.Stateful, got.GetApi().Category.Stateful)
+			wantBlock, _ := want.RequestedBlock()
+			gotBlock, _ := got.RequestedBlock()
+			require.Equal(t, wantBlock, gotBlock)
+			wantRest, ok := want.GetRPCMessage().(*rpcInterfaceMessages.RestMessage)
+			require.True(t, ok)
+			gotRest, ok := got.GetRPCMessage().(*rpcInterfaceMessages.RestMessage)
+			require.True(t, ok)
+			require.Equal(t, wantRest.Broadcast, gotRest.Broadcast)
+			require.Equal(t, tc.path, gotRest.Path, "the message carries the path as the client wrote it, for the sender")
+			require.False(t, gotRest.SegmentsKeepEncodedSlashes, "matched on the decoded path")
+		})
+	}
+
+	// supply/{denom} is in the spec, switched off: a denom with no slash is refused as that api, and
+	// so is one whose encoded slash a node may keep inside the segment.
+	for _, path := range []string{"/cosmos/bank/v1beta1/supply/uatom", "/cosmos/bank/v1beta1/supply/ibc%2F27394FB0", "/cosmos/bank/v1beta1/supply/ibc%2f27394FB0?x=1"} {
+		_, err := parser.ParseMsg(path, nil, http.MethodGet, nil, extensionslib.ExtensionInfo{})
+		require.ErrorIs(t, err, common.APIDisabledError, path)
+	}
+	// The decoded path, sent with a literal slash, is two segments: the unlisted read, as before.
+	got, err := parser.ParseMsg("/cosmos/bank/v1beta1/supply/ibc/27394FB0", nil, http.MethodGet, nil, extensionslib.ExtensionInfo{})
+	require.NoError(t, err)
+	require.True(t, strings.HasPrefix(got.GetApi().GetName(), DefaultApiName), "it is the unlisted read of the decoded path")
+}
+
+// A write that only a node keeping the encoded slash inside its segment reaches is handled as that
+// write (MAG-5259): the decoded path is an unlisted read, which the router would retry and could send
+// to more than one node, while the node is sent the client's "%2F" and may run the write. The write's
+// api, its write handling and its path parameters are the kept reading's.
+func TestRestParseMsg_AWriteOnlyAKeptEncodedSlashReachesIsThatWrite(t *testing.T) {
+	spec, err := specutils.GetSpecFromLocalDirs([]string{"../../specs/"}, "COSMOSHUB")
+	require.NoError(t, err)
+	const writeName = "/test/accounts/{address}/broadcast"
+	added := false
+	for _, collection := range spec.ApiCollections {
+		data := collection.CollectionData
+		if data.ApiInterface != spectypes.APIInterfaceRest || data.Type != http.MethodPost || data.InternalPath != "" || data.AddOn != "" || added {
+			continue
+		}
+		collection.Apis = append(collection.Apis, &spectypes.Api{
+			Enabled: true, Name: writeName, ComputeUnits: 10,
+			Category:     spectypes.SpecCategory{Stateful: common.CONSISTENCY_SELECT_ALL_PROVIDERS},
+			BlockParsing: spectypes.BlockParser{ParserFunc: spectypes.PARSER_FUNC_DEFAULT, ParserArg: []string{spectypes.ParserArgLatest}},
+		})
+		added = true
+	}
+	require.True(t, added, "COSMOSHUB has a REST POST collection")
+	parser, err := NewChainParser(spectypes.APIInterfaceRest)
+	require.NoError(t, err)
+	parser.SetSpec(spec)
+	body := []byte(`{"tx":"AA=="}`)
+
+	for _, path := range []string{"/test/accounts/a%2Fb/broadcast", "/test/accounts/a%2fb/broadcast?x=1"} {
+		t.Run(path, func(t *testing.T) {
+			got, err := parser.ParseMsg(path, body, http.MethodPost, nil, extensionslib.ExtensionInfo{})
+			require.NoError(t, err)
+			require.Equal(t, writeName, got.GetApi().GetName())
+			gotRest, ok := got.GetRPCMessage().(*rpcInterfaceMessages.RestMessage)
+			require.True(t, ok)
+			require.True(t, gotRest.IsWrite, "handled as the write")
+			require.True(t, gotRest.Broadcast)
+			require.True(t, gotRest.SegmentsKeepEncodedSlashes)
+			require.Equal(t, path, gotRest.Path, "the node is sent the path as the client wrote it")
+			params, ok := gotRest.GetParams().(map[string]interface{})
+			require.True(t, ok)
+			require.Equal(t, "a/b", params["address"], "the parameter is the kept reading's one segment, decoded")
+		})
+	}
+
+	// The same path with a literal slash is the unlisted read it always was.
+	got, err := parser.ParseMsg("/test/accounts/a/b/broadcast", body, http.MethodPost, nil, extensionslib.ExtensionInfo{})
+	require.NoError(t, err)
+	require.True(t, strings.HasPrefix(got.GetApi().GetName(), DefaultApiName))
+	gotRest, ok := got.GetRPCMessage().(*rpcInterfaceMessages.RestMessage)
+	require.True(t, ok)
+	require.False(t, gotRest.IsWrite)
+	require.False(t, gotRest.SegmentsKeepEncodedSlashes)
+}
+
+// Where both readings are writes, the request is the decoded path's write, as on main (MAG-5259): the
+// kept reading replaces the decoded path's api only where the decoded path is a read. Two writes are
+// added, one per reading of /test/accounts/a%2Fb/broadcast.
+func TestRestParseMsg_AWriteBothReadingsReachIsTheDecodedPathsWrite(t *testing.T) {
+	spec, err := specutils.GetSpecFromLocalDirs([]string{"../../specs/"}, "COSMOSHUB")
+	require.NoError(t, err)
+	const keptName, decodedName = "/test/accounts/{address}/broadcast", "/test/accounts/{owner}/{name}/broadcast"
+	added := false
+	for _, collection := range spec.ApiCollections {
+		data := collection.CollectionData
+		if data.ApiInterface != spectypes.APIInterfaceRest || data.Type != http.MethodPost || data.InternalPath != "" || data.AddOn != "" || added {
+			continue
+		}
+		for _, name := range []string{keptName, decodedName} {
+			collection.Apis = append(collection.Apis, &spectypes.Api{
+				Enabled: true, Name: name, ComputeUnits: 10,
+				Category:     spectypes.SpecCategory{Stateful: common.CONSISTENCY_SELECT_ALL_PROVIDERS},
+				BlockParsing: spectypes.BlockParser{ParserFunc: spectypes.PARSER_FUNC_DEFAULT, ParserArg: []string{spectypes.ParserArgLatest}},
+			})
+		}
+		added = true
+	}
+	require.True(t, added, "COSMOSHUB has a REST POST collection")
+	parser, err := NewChainParser(spectypes.APIInterfaceRest)
+	require.NoError(t, err)
+	parser.SetSpec(spec)
+
+	got, err := parser.ParseMsg("/test/accounts/a%2Fb/broadcast", []byte(`{"tx":"AA=="}`), http.MethodPost, nil, extensionslib.ExtensionInfo{})
+	require.NoError(t, err)
+	require.Equal(t, decodedName, got.GetApi().GetName(), "both readings are writes: the decoded path's")
+	gotRest, ok := got.GetRPCMessage().(*rpcInterfaceMessages.RestMessage)
+	require.True(t, ok)
+	require.True(t, gotRest.IsWrite)
+	require.False(t, gotRest.SegmentsKeepEncodedSlashes, "matched on the decoded path")
+	params, ok := gotRest.GetParams().(map[string]interface{})
+	require.True(t, ok)
+	require.Equal(t, "a", params["owner"])
+	require.Equal(t, "b", params["name"])
+}
+
+// A HEAD is looked up on each reading's own method (MAG-5259): on the HEAD collection where that
+// reading names a HEAD api, else on the GET one. No bundled spec has a REST HEAD collection, so one is
+// added: its /test/objects/{id} is switched off. HEAD /test/objects/a%2Fb names it only when the
+// encoded slash stays inside its segment, and is refused as that api is; looked up on the GET
+// collection, as the decoded path is, that reading was an unlisted read and the HEAD went through.
+func TestRestParseMsg_AHeadIsLookedUpOnEachReadingsOwnMethod(t *testing.T) {
+	spec, err := specutils.GetSpecFromLocalDirs([]string{"../../specs/"}, "COSMOSHUB")
+	require.NoError(t, err)
+	spec.ApiCollections = append(spec.ApiCollections, &spectypes.ApiCollection{
+		Enabled:        true,
+		CollectionData: spectypes.CollectionData{ApiInterface: spectypes.APIInterfaceRest, Type: http.MethodHead},
+		Apis: []*spectypes.Api{{
+			Enabled: false, Name: "/test/objects/{id}", ComputeUnits: 10,
+			BlockParsing: spectypes.BlockParser{ParserFunc: spectypes.PARSER_FUNC_DEFAULT, ParserArg: []string{spectypes.ParserArgLatest}},
+		}},
+	})
+	parser, err := NewChainParser(spectypes.APIInterfaceRest)
+	require.NoError(t, err)
+	parser.SetSpec(spec)
+
+	for _, path := range []string{"/test/objects/a%2Fb", "/test/objects/a%2fb?x=1"} {
+		_, err := parser.ParseMsg(path, nil, http.MethodHead, nil, extensionslib.ExtensionInfo{})
+		require.ErrorIs(t, err, common.APIDisabledError, path)
+	}
+	// With a literal slash the path is two segments, which no HEAD api names: the GET's unlisted read.
+	got, err := parser.ParseMsg("/test/objects/a/b", nil, http.MethodHead, nil, extensionslib.ExtensionInfo{})
+	require.NoError(t, err)
+	require.True(t, strings.HasPrefix(got.GetApi().GetName(), DefaultApiName))
+}
+
+// Encoded leading slashes are one slash, as the listener makes a client's literal ones
+// (restRequestPath): the api, the write handling, the broadcast check and the requested block are
+// those of the path with one leading slash, and the message carries that path, which the sender
+// asks the node for, so the router and the node read one path (MAG-5259).
+func TestRestParseMsg_EncodedLeadingSlashesAreOneSlash(t *testing.T) {
+	parser := cosmosHubRESTParser(t, true)
+	body := []byte(`{"tx_bytes":"CpIB","mode":"BROADCAST_MODE_SYNC"}`)
+	for _, tc := range []struct {
+		name, method, path, collapsed string
+		broadcast                     bool
+	}{
+		{"the broadcast under an encoded leading slash", http.MethodPost, "/%2Fcosmos/tx/v1beta1/txs", "/cosmos/tx/v1beta1/txs", true},
+		{"the broadcast under several, either case, and literal ones, with a query", http.MethodPost, "/%2f%2F/cosmos/tx/v1beta1/txs?x=1", "/cosmos/tx/v1beta1/txs?x=1", true},
+		{"a read with its block in the path", http.MethodGet, "/%2Fcosmos/base/tendermint/v1beta1/blocks/244590", "/cosmos/base/tendermint/v1beta1/blocks/244590", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want, err := parser.ParseMsg(tc.collapsed, body, tc.method, nil, extensionslib.ExtensionInfo{})
+			require.NoError(t, err)
+			got, err := parser.ParseMsg(tc.path, body, tc.method, nil, extensionslib.ExtensionInfo{})
+			require.NoError(t, err)
+			require.False(t, strings.HasPrefix(want.GetApi().GetName(), DefaultApiName), "the collapsed path is a spec api")
+			require.Equal(t, want.GetApi().GetName(), got.GetApi().GetName())
+			require.Equal(t, want.GetApi().Category.Stateful, got.GetApi().Category.Stateful)
+			wantBlock, _ := want.RequestedBlock()
+			gotBlock, _ := got.RequestedBlock()
+			require.Equal(t, wantBlock, gotBlock)
+			gotRest, ok := got.GetRPCMessage().(*rpcInterfaceMessages.RestMessage)
+			require.True(t, ok)
+			require.Equal(t, tc.broadcast, gotRest.Broadcast)
+			require.Equal(t, tc.broadcast, gotRest.IsWrite, "the broadcast is the write")
+			require.Equal(t, tc.collapsed, gotRest.Path, "the message carries the path with one leading slash, for the sender")
 		})
 	}
 }

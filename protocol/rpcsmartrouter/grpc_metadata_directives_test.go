@@ -3,9 +3,7 @@ package rpcsmartrouter
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -13,7 +11,6 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
-	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -29,54 +26,14 @@ const (
 	grpcDirectivesPassthroughHeader = "x-passthrough"
 )
 
-// parsingRelaySender stands in for the router behind a real gRPC listener: SendRelay
-// runs the router's own ParseRelay on exactly what the listener handed over, keeps the
-// protocol message, and answers with an empty body instead of relaying upstream.
-type parsingRelaySender struct {
-	rpcss *RPCSmartRouterServer
-
-	mu     sync.Mutex
-	parsed []chainlib.ProtocolMessage
-}
-
-func (s *parsingRelaySender) SendRelay(ctx context.Context, url, req, connectionType, dappID, consumerIp string, analytics *metrics.RelayMetrics, metadataValues []pairingtypes.Metadata) (*common.RelayResult, error) {
-	protocolMessage, err := s.rpcss.ParseRelay(ctx, url, req, connectionType, dappID, consumerIp, metadataValues)
-	if err != nil {
-		return nil, err
-	}
-	s.mu.Lock()
-	s.parsed = append(s.parsed, protocolMessage)
-	s.mu.Unlock()
-	return &common.RelayResult{Reply: &pairingtypes.RelayReply{Data: []byte{}}}, nil
-}
-
-func (s *parsingRelaySender) ParseRelay(ctx context.Context, url, req, connectionType, dappID, consumerIp string, metadataValues []pairingtypes.Metadata) (chainlib.ProtocolMessage, error) {
-	return s.rpcss.ParseRelay(ctx, url, req, connectionType, dappID, consumerIp, metadataValues)
-}
-
-func (s *parsingRelaySender) SendParsedRelay(ctx context.Context, analytics *metrics.RelayMetrics, protocolMessage chainlib.ProtocolMessage) (*common.RelayResult, error) {
-	return nil, errors.New("not used")
-}
-
-func (s *parsingRelaySender) only(t *testing.T) chainlib.ProtocolMessage {
-	t.Helper()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	require.Len(t, s.parsed, 1, "the call must reach the router exactly once")
-	return s.parsed[0]
-}
-
 type healthyReporter struct{}
 
 func (healthyReporter) IsHealthy() bool { return true }
 
 // dialGrpcDirectivesListener starts a real gRPC listener in front of a router that
 // parses with a one-method gRPC spec, and returns a client connection to it.
-func dialGrpcDirectivesListener(t *testing.T) (*grpc.ClientConn, *parsingRelaySender) {
+func dialGrpcDirectivesListener(t *testing.T) (*grpc.ClientConn, *routerRelaySender) {
 	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-
 	raw := `{
       "index": "SUIT", "name": "Sui Testnet", "enabled": true, "average_block_time": 222,
       "api_collections": [{
@@ -103,7 +60,16 @@ func dialGrpcDirectivesListener(t *testing.T) (*grpc.ClientConn, *parsingRelaySe
 	parser.SetSpec(spec)
 
 	endpoint := &routersession.RPCEndpoint{NetworkAddress: "127.0.0.1:0", ChainID: "SUIT", ApiInterface: spectypes.APIInterfaceGrpc}
-	sender := &parsingRelaySender{rpcss: &RPCSmartRouterServer{chainParser: parser, listenEndpoint: endpoint}}
+	sender := &routerRelaySender{rpcss: &RPCSmartRouterServer{chainParser: parser, listenEndpoint: endpoint}, keep: true}
+	return dialGRPCListener(t, endpoint, sender, parser), sender
+}
+
+// dialGRPCListener starts the router's real gRPC listener on endpoint, in front of sender, and
+// returns a client connection to it. Both are stopped when the test ends.
+func dialGRPCListener(t *testing.T, endpoint *routersession.RPCEndpoint, sender chainlib.RelaySender, parser chainlib.ChainParser) *grpc.ClientConn {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
 	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
 	require.NoError(t, err)
 
@@ -137,7 +103,7 @@ func dialGrpcDirectivesListener(t *testing.T) (*grpc.ClientConn, *parsingRelaySe
 	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
-	return conn, sender
+	return conn
 }
 
 func invokeWithMetadata(t *testing.T, conn *grpc.ClientConn, kv ...string) {

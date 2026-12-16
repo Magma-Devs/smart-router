@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/ethereum/go-ethereum/common/hexutil"
-	"github.com/ethereum/go-ethereum/crypto/blake2b"
 	"google.golang.org/protobuf/encoding/protowire"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
@@ -58,8 +57,9 @@ var cosmosTxSubmitMethods = map[string]struct{}{
 }
 
 // readTransaction fills the transaction fields from the reply the client got, nil when it got none or
-// one over relayEndTxReplyLimit, and for an EVM submit from the signed transaction it sends. A batch
-// is not read: its reply answers several requests.
+// one over relayEndTxReplyLimit, and for an EVM submit from the signed transaction it sends. A REST
+// submit's hash is the one its reply names, and with none, the one its chain's formula computes from
+// the request (restRequestTxHash). A batch is not read: its reply answers several requests.
 func (e *relayEnd) readTransaction(protocolMessage chainlib.ProtocolMessage, reply []byte) {
 	if e.isBatch || protocolMessage == nil {
 		return
@@ -85,23 +85,36 @@ func (e *relayEnd) readTransaction(protocolMessage chainlib.ProtocolMessage, rep
 		// One root field: a mutation that selects several has no single transaction to name.
 		if api.Name == suiGraphQLExecuteRootField {
 			e.txHash, e.txStatus, e.txError = suiGraphQLExecution(reply)
-		}
-	case spectypes.APIInterfaceTendermintRPC, spectypes.APIInterfaceRest:
-		// A Cosmos node answers a refused transaction with a normal reply, so the outcome stays ok and
-		// the reply's code says whether the node took it. Read on a write only: REST names the
-		// transaction query by events with the submit's path.
-		if len(reply) == 0 || !e.stateful {
-			return
-		}
-		tx, hash, found := cosmosTxOutcome(reply)
-		if found {
-			e.txCode, e.txCodespace = tx.Code, tx.Codespace
-			if *tx.Code != 0 {
-				e.txLog = relayEndText(cmp.Or(tx.Log, tx.RawLog))
+			// With no digest in the reply (the mutation did not select it, or the client got a node
+			// error, the router's unknown reply or none), the digest is computed from the
+			// transaction in the request (MAG-4909), the one the unknown reply hands the client.
+			if e.txHash == "" {
+				e.txHash = graphQLWriteDigest(protocolMessage)
 			}
 		}
-		if _, submit := cosmosTxSubmitMethods[strings.TrimPrefix(api.Name, "/")]; submit && isCosmosTxHash(hash) {
-			e.txHash = hash
+	case spectypes.APIInterfaceTendermintRPC, spectypes.APIInterfaceRest:
+		// Read on a write only: REST names the transaction query by events with the submit's path.
+		if !e.stateful {
+			return
+		}
+		if len(reply) > 0 {
+			// A Cosmos node answers a refused transaction with a normal reply, so the outcome stays ok
+			// and the reply's code says whether the node took it.
+			tx, hash, found := cosmosTxOutcome(reply)
+			if found {
+				e.txCode, e.txCodespace = tx.Code, tx.Codespace
+				if *tx.Code != 0 {
+					e.txLog = relayEndText(cmp.Or(tx.Log, tx.RawLog))
+				}
+			}
+			if _, submit := cosmosTxSubmitMethods[strings.TrimPrefix(api.Name, "/")]; submit && isCosmosTxHash(hash) {
+				e.txHash = hash
+			}
+		}
+		// A REST submit's hash is the one its reply names, the node's own word on the transaction it
+		// took, and with none, the one the chain's formula computes from the request (MAG-5257).
+		if e.apiInterface == spectypes.APIInterfaceRest {
+			e.txHash = restSubmitTxHash(e.chain, protocolMessage, reply)
 		}
 	case spectypes.APIInterfaceGrpc:
 		// Each submit has a method of its own, so the name says it is one.
@@ -205,9 +218,9 @@ func suiGRPCExecution(reply []byte) (hash, status, errorText string) {
 }
 
 // suiGRPCRequestDigest is the digest of the transaction an ExecuteTransaction request carries, by
-// Sui's formula (suiTransactionDataDigest), or "" when the request holds no transaction bytes. The
-// transaction is the request's field 1, a Transaction whose BCS is field 1, a Bcs whose value is
-// field 2. A JSON request names the same fields, with the bytes in base64.
+// Sui's formula (rpcInterfaceMessages.SuiTransactionDataDigest), or "" when the request holds no
+// transaction bytes. The transaction is the request's field 1, a Transaction whose BCS is field 1,
+// a Bcs whose value is field 2. A JSON request names the same fields, with the bytes in base64.
 func suiGRPCRequestDigest(protocolMessage chainlib.ProtocolMessage) string {
 	grpcMessage, ok := protocolMessage.GetRPCMessage().(*rpcInterfaceMessages.GrpcMessage)
 	if !ok || grpcMessage == nil {
@@ -250,48 +263,13 @@ func suiGRPCRequestDigest(protocolMessage chainlib.ProtocolMessage) string {
 	if len(transactionData) == 0 {
 		return ""
 	}
-	return suiTransactionDataDigest(transactionData)
+	return rpcInterfaceMessages.SuiTransactionDataDigest(transactionData)
 }
 
-// suiTransactionDigestSalt opens the bytes Sui hashes into a transaction's digest: the type's name and
-// "::" (sui-sdk-types, hash.rs, impl Transaction::digest).
-const suiTransactionDigestSalt = "TransactionData::"
-
-// suiTransactionDataDigest is Sui's transaction digest of a TransactionData's BCS bytes:
-// Base58(Blake2b-256("TransactionData::" || bytes)).
-func suiTransactionDataDigest(transactionData []byte) string {
-	hashed := make([]byte, 0, len(suiTransactionDigestSalt)+len(transactionData))
-	hashed = append(hashed, suiTransactionDigestSalt...)
-	hashed = append(hashed, transactionData...)
-	digest := blake2b.Sum256(hashed)
-	return base58Text(digest[:])
-}
-
-// base58Text writes data in base58, Bitcoin's alphabet: the bytes read as one big-endian number in
-// base 58, with a '1' for each leading zero byte.
-func base58Text(data []byte) string {
-	number := new(big.Int).SetBytes(data)
-	radix, remainder := big.NewInt(58), new(big.Int)
-	var reversed []byte
-	for number.Sign() > 0 {
-		number.QuoRem(number, radix, remainder)
-		reversed = append(reversed, base58Alphabet[remainder.Int64()])
-	}
-	for _, b := range data {
-		if b != 0 {
-			break
-		}
-		reversed = append(reversed, base58Alphabet[0])
-	}
-	text := make([]byte, len(reversed))
-	for i, c := range reversed {
-		text[len(reversed)-1-i] = c
-	}
-	return string(text)
-}
-
-// protoWireBytesField is a message's last top-level length-delimited field num, as protobuf's own
-// decoder keeps the last of a repeated singular field. found is false when the message does not
+// protoWireBytesField is a message's last top-level length-delimited field num, which is what
+// protobuf's own decoder keeps for a singular bytes or string field written more than once. A message
+// field written more than once is merged instead, its occurrences read as one message: a reader that
+// hashes one (tronBroadcastHexTxID) counts them itself. found is false when the message does not
 // decode or has none.
 func protoWireBytesField(message []byte, num protowire.Number) (value []byte, found bool) {
 	if !rpcInterfaceMessages.ProtoWireFields(message, func(fieldNum protowire.Number, typ protowire.Type, _ uint64, fieldValue []byte) {

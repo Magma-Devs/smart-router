@@ -3,26 +3,15 @@ package metrics
 import (
 	"testing"
 
-	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
-
-func newSmartRouterForSpecLockTest() *SmartRouterMetricsManager {
-	return &SmartRouterMetricsManager{
-		specLockEnforced: prometheus.NewGaugeVec(
-			prometheus.GaugeOpts{Name: "t_sr_spec_lock_enforced"},
-			[]string{"spec", "apiInterface", "rule"},
-		),
-		urlToProviderNames: make(map[string][]string),
-	}
-}
 
 // smartrouter_spec_lock_enforced is read as a value, not an increase: the lock runs before the first
 // scrape, so a zero is published for every endpoint and a non-zero stays until the spec is fixed and
 // the router restarts (PRD §9, MAG-5593).
 func TestSetSpecLockEnforced_PublishesAValuePerEndpointAndRule(t *testing.T) {
-	m := newSmartRouterForSpecLockTest()
+	m := newTestMetricsManager(t)
 
 	m.SetSpecLockEnforced("ETH1", "jsonrpc", SpecLockRuleStateful, 2)
 	m.SetSpecLockEnforced("ETH1", "rest", SpecLockRuleStateful, 0)

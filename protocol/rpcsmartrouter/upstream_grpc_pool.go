@@ -2,6 +2,7 @@ package rpcsmartrouter
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"slices"
@@ -12,11 +13,14 @@ import (
 
 	"github.com/jhump/protoreflect/desc"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	"github.com/magma-Devs/smart-router/utils"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/status"
 )
 
 // grpcChannelLiveness is the part of GRPCStreamingConfig every pooled channel dials with.
@@ -86,10 +90,10 @@ type grpcEndpointDescriptors struct {
 
 	// channels is every open channel of the endpoint, in dial order: the ones a lookup may
 	// borrow. It is kept here, under its own lock, rather than read from the pool's
-	// connection list, because the pool holds its lock across a dial when it scales up (up
-	// to connectTimeout). A lookup that waited on that lock ran past its reflection-timeout
-	// and its callers' deadlines while the channel its caller held was up all along. A
-	// channel joins once its dial succeeds and leaves as it closes.
+	// connection list, so a lookup never waits on the pool lock. When the pool held that lock
+	// across a scale-up dial (up to connectTimeout), a lookup that waited on it ran past its
+	// reflection-timeout and its callers' deadlines while the channel its caller held was up
+	// all along. A channel joins once its dial succeeds and leaves as it closes.
 	channelsMu sync.Mutex
 	channels   []*UpstreamGRPCStreamConnection
 }
@@ -143,7 +147,8 @@ func (d *grpcEndpointDescriptors) openChannels() []*UpstreamGRPCStreamConnection
 type UpstreamGRPCStreamConnection struct {
 	conn          *grpc.ClientConn
 	endpoint      string
-	sanitizedURL  string // For logging (no auth info)
+	sanitizedURL  string // the url's host and port, for the text of the connection's errors
+	logName       string // names the node in the connection's log lines (metrics.NodeLogName)
 	nodeUrl       *common.NodeUrl
 	liveness      grpcChannelLiveness
 	healthy       atomic.Bool
@@ -167,10 +172,19 @@ type UpstreamGRPCStreamConnection struct {
 // descriptors is the endpoint's shared cache and resolver, which the POOL owns: every
 // channel of one endpoint is given the same one, so the endpoint pays a cold service's
 // reflection lookup once (MAG-4397). The pool always passes its own.
+//
+// Its log lines name the node by its url's fingerprint.
 func NewUpstreamGRPCStreamConnection(ctx context.Context, nodeUrl *common.NodeUrl, timeout time.Duration, liveness grpcChannelLiveness, descriptors *grpcEndpointDescriptors) (*UpstreamGRPCStreamConnection, error) {
+	return newUpstreamGRPCStreamConnection(ctx, nodeUrl, timeout, liveness, descriptors, metrics.NodeLogName("", nodeUrl.Url))
+}
+
+// newUpstreamGRPCStreamConnection is NewUpstreamGRPCStreamConnection with the node named logName
+// in its log lines.
+func newUpstreamGRPCStreamConnection(ctx context.Context, nodeUrl *common.NodeUrl, timeout time.Duration, liveness grpcChannelLiveness, descriptors *grpcEndpointDescriptors, logName string) (*UpstreamGRPCStreamConnection, error) {
 	conn := &UpstreamGRPCStreamConnection{
 		endpoint:     nodeUrl.Url,
 		sanitizedURL: sanitizeEndpointURL(nodeUrl.Url),
+		logName:      logName,
 		nodeUrl:      nodeUrl,
 		liveness:     liveness,
 		createdAt:    time.Now(),
@@ -263,7 +277,9 @@ func (c *UpstreamGRPCStreamConnection) connect(ctx context.Context, timeout time
 	// WaitForStateChange returns on ANY state transition (including
 	// Connecting → TransientFailure), so a single call would accept a
 	// channel that's failing. Loop until we either reach Ready or the
-	// timeout fires — matching WithBlock semantics.
+	// timeout fires — matching WithBlock semantics — unless the caller
+	// asked to give up on the first failed attempt (withDialGivingUpOnFailure).
+	giveUpOnFailure := dialGivesUpOnFailure(ctx)
 	for {
 		state := grpcConn.GetState()
 		if state == connectivity.Ready {
@@ -275,6 +291,16 @@ func (c *UpstreamGRPCStreamConnection) connect(ctx context.Context, timeout time
 			c.healthy.Store(false)
 			c.lastError.Store(err)
 			return fmt.Errorf("failed to dial gRPC %s: %w", c.sanitizedURL, err)
+		}
+		if state == connectivity.TransientFailure && giveUpOnFailure {
+			if reason, failed := transientFailureReason(connectCtx, grpcConn); failed {
+				_ = grpcConn.Close()
+				err := connectAttemptFailure(reason)
+				c.healthy.Store(false)
+				c.lastError.Store(err)
+				return fmt.Errorf("failed to dial gRPC %s: %w", c.sanitizedURL, err)
+			}
+			continue // the channel connected meanwhile
 		}
 		if !grpcConn.WaitForStateChange(connectCtx, state) {
 			_ = grpcConn.Close()
@@ -289,10 +315,103 @@ func (c *UpstreamGRPCStreamConnection) connect(ctx context.Context, timeout time
 	c.healthy.Store(true)
 
 	utils.FormatDebug("gRPC streaming connection established",
-		utils.LogAttr("endpoint", c.sanitizedURL),
+		utils.LogAttr("endpoint", c.logName),
 	)
 
 	return nil
+}
+
+// dialGivesUpOnFailureKey marks a context whose gRPC dial gives up on the first failed connection
+// attempt (withDialGivingUpOnFailure).
+type dialGivesUpOnFailureKey struct{}
+
+// withDialGivingUpOnFailure returns ctx marked so that a gRPC channel dialed under it gives up as
+// soon as the channel reports TRANSIENT_FAILURE: the node refused or closed the connection, the TLS
+// handshake failed, or the name did not resolve. A new subscription's walk dials this way while
+// another endpoint is left to try (subscribeWithFailover), so a node that refuses costs it one
+// connection attempt instead of the whole connect timeout, and the walk reaches the next endpoint
+// within the client's deadline, as an HTTP relay's dial fails at once on a refused connection.
+//
+// Every other dial waits for READY until its timeout, as a blocking dial does, and grpc-go retries
+// the connection meanwhile. A restore dials once and gives the subscription up when that dial fails
+// (handleUpstreamDisconnect), so it must still catch a node that comes back within the timeout.
+func withDialGivingUpOnFailure(ctx context.Context) context.Context {
+	return context.WithValue(ctx, dialGivesUpOnFailureKey{}, true)
+}
+
+func dialGivesUpOnFailure(ctx context.Context) bool {
+	giveUp, _ := ctx.Value(dialGivesUpOnFailureKey{}).(bool)
+	return giveUp
+}
+
+// transientFailureReason returns why conn's last connection attempt failed, as grpc-go words it,
+// and false when conn connected meanwhile. A channel in TRANSIENT_FAILURE fails a call at once,
+// without the network, with UNAVAILABLE and that reason. The call never reaches a node: it carries
+// probeCredentials, which grpc-go asks for the call's metadata after it picks a connection and
+// before it writes anything, and which refuse. So on a channel that connected meanwhile the call
+// fails on the router's side, with another code.
+func transientFailureReason(ctx context.Context, conn *grpc.ClientConn) (reason string, failed bool) {
+	probeCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	_, err := conn.NewStream(probeCtx, &grpc.StreamDesc{}, "/grpc.health.v1.Health/Check", grpc.PerRPCCredentials(probeCredentials{}))
+	if status.Code(err) != codes.Unavailable {
+		return "", false
+	}
+	return status.Convert(err).Message(), true
+}
+
+// errProbeNotSent is what probeCredentials refuse a call with.
+var errProbeNotSent = errors.New("the connection probe is never sent")
+
+// probeCredentials are per-call credentials that refuse to give a call metadata, so a call that
+// carries them fails before anything is written to its connection (transientFailureReason).
+type probeCredentials struct{}
+
+func (probeCredentials) GetRequestMetadata(context.Context, ...string) (map[string]string, error) {
+	return nil, errProbeNotSent
+}
+
+func (probeCredentials) RequireTransportSecurity() bool { return false }
+
+// connectAttemptFailures name a failed connection attempt by the words grpc-go's reason holds, in
+// the router's own words, which the connection classifier reads (common.DetectConnectionError). The
+// first row whose words the reason holds wins.
+var connectAttemptFailures = []struct {
+	words  []string
+	reason string
+}{
+	{[]string{"connection refused"}, "connection refused"},
+	{[]string{"connection reset"}, "connection reset by peer"},
+	{[]string{"network is unreachable"}, "network is unreachable"},
+	{[]string{"no route to host"}, "no route to host"},
+	{[]string{"no such host"}, "dns resolution failed"},
+	{[]string{"produced zero addresses"}, "dns resolution failed"},
+	{[]string{"server preface", "eof"}, "the node closed the connection before the HTTP/2 handshake: unexpected EOF"},
+	{[]string{"authentication handshake failed"}, "the TLS handshake failed"},
+}
+
+// connectAttemptFailure is the error of a connection attempt that failed for grpc-go's reason. The
+// reason itself is not kept: it names the address dialed, and with it whatever of the node's URL
+// reached the dial target, which the node-address redaction cannot know to remove. A reason no row
+// names is "the connection attempt failed".
+//
+// The error is a call never delivered to the node (common.GRPCCallUndeliveredError): the
+// classifier reads a row's words first, and a reason no row names, such as a failed TLS handshake,
+// is still a connection fault rather than nobody's.
+func connectAttemptFailure(reason string) error {
+	lowered := strings.ToLower(reason)
+	failure := errors.New("the connection attempt failed")
+	for _, row := range connectAttemptFailures {
+		matched := true
+		for _, word := range row.words {
+			matched = matched && strings.Contains(lowered, word)
+		}
+		if matched {
+			failure = fmt.Errorf("the connection attempt failed: %s", row.reason)
+			break
+		}
+	}
+	return &common.GRPCCallUndeliveredError{Err: failure}
 }
 
 // GetConn returns the underlying grpc.ClientConn for stream operations
@@ -329,7 +448,7 @@ func (c *UpstreamGRPCStreamConnection) Close() error {
 		err := c.conn.Close()
 		c.conn = nil
 		utils.FormatDebug("gRPC streaming connection closed",
-			utils.LogAttr("endpoint", c.sanitizedURL),
+			utils.LogAttr("endpoint", c.logName),
 		)
 		return err
 	}
@@ -381,7 +500,7 @@ func (c *UpstreamGRPCStreamConnection) GetMethodDescriptor(
 		// Only reachable from a connection built as a bare literal in a test; the pool
 		// always hands its own. An error rather than a panic, naming the cause.
 		return nil, utils.FormatError("gRPC connection has no descriptor resolver", nil,
-			utils.LogAttr("endpoint", c.sanitizedURL),
+			utils.LogAttr("endpoint", c.logName),
 			utils.LogAttr("service", service),
 			utils.LogAttr("method", methodName))
 	}
@@ -402,8 +521,9 @@ type UpstreamGRPCPool struct {
 	descriptors *grpcEndpointDescriptors
 }
 
-// grpcReconnectPolicy keeps the gRPC pool's reconnect as it was before the two pools shared
-// one implementation; see reconnectPolicy for what each field does.
+// grpcReconnectPolicy retains per-attempt reconnect results and replacement dials even
+// when another channel is healthy. gRPC channels recover internally and are not pruned
+// like dead WebSocket sockets. See docs/DEDUPLICATION-FOLLOWUPS.md (MAG-4924).
 var grpcReconnectPolicy = reconnectPolicy{}
 
 // NewUpstreamGRPCPool creates a new gRPC connection pool for streaming
@@ -438,7 +558,7 @@ func NewUpstreamGRPCPool(nodeUrl *common.NodeUrl) *UpstreamGRPCPool {
 // The channels come from the endpoint descriptors' own list, never from the pool's, so a
 // lookup neither holds the pool lock nor waits on it. Holding it would deadlock a caller
 // that waits on the lookup under that lock. Waiting on it stalled every lookup behind a
-// scale-up dial, which runs under the pool lock for up to connectTimeout, while the
+// scale-up dial while the pool dialed under its lock (up to connectTimeout), and the
 // channel the caller already held was up.
 func (p *UpstreamGRPCPool) borrowAnyChannel(ctx context.Context) (*grpc.ClientConn, func(), error) {
 	if p.closed.Load() {
@@ -480,7 +600,7 @@ func NewUpstreamGRPCPoolWithConfig(nodeUrl *common.NodeUrl, config *GRPCStreamin
 // dial opens one channel to the endpoint with the pool's timeout, liveness and the
 // endpoint's shared descriptor resolver.
 func (p *UpstreamGRPCPool) dial(ctx context.Context) (*UpstreamGRPCStreamConnection, error) {
-	return NewUpstreamGRPCStreamConnection(ctx, p.nodeUrl, p.connectTimeout, p.liveness, p.descriptors)
+	return newUpstreamGRPCStreamConnection(ctx, p.nodeUrl, p.connectTimeout, p.liveness, p.descriptors, p.logName)
 }
 
 // ReserveConnectionForStream returns the best connection for a new stream and counts the

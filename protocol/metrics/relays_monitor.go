@@ -5,8 +5,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/magma-Devs/smart-router/utils"
 )
 
 // ProbeVerdict is what one health probe found out about a chain's upstreams. Readiness asks
@@ -145,12 +143,6 @@ func (sem *RelaysMonitor) startInner(ctx context.Context) {
 		case <-sem.ticker.C:
 			verdict := sem.relaySender()
 			sem.recordProbeResult(verdict)
-			utils.FormatInfo("Health Check Interval Check",
-				utils.LogAttr("chain", sem.chainID),
-				utils.LogAttr("apiInterface", sem.apiInterface),
-				utils.LogAttr("verdict", verdict.String()),
-				utils.LogAttr("health result", sem.IsHealthy()),
-			)
 		case <-ctx.Done():
 			sem.ticker.Stop()
 			return

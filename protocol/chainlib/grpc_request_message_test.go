@@ -212,7 +212,47 @@ func TestGrpcParseMsg_RefusesABodyThatIsNotAProtobufMessage(t *testing.T) {
 	require.NoError(t, parseGrpcRequest(parser, cosmosBalanceRequest))
 	require.NoError(t, parseGrpcRequest(parser, nil), "the empty message")
 	require.NoError(t, parseGrpcRequest(parser, []byte(`{"host": "x"}`)), "a JSON body is left to its conversion")
-	require.NoError(t, parseGrpcRequest(parser, []byte(`[`)), "even an unfinished one")
+	require.ErrorIs(t, parseGrpcRequest(parser, []byte(`[`)), routersession.ErrGRPCRequestNotValidJSON,
+		"but not an unfinished one, which no conversion reads (MAG-5676)")
+}
+
+// MAG-5676: a body that starts with { or [ is JSON to the router, and its first value is read while
+// the request is parsed, as the conversion that sends it reads it. One that does not read is refused
+// before a provider is picked, with an error the listeners answer as the caller's: not JSON, cut
+// short, or a leading { or [ in front of binary bytes. A value of the wrong type for its field is
+// valid JSON, and is left to the conversion, which has the method's descriptor.
+func TestGrpcParseMsg_RefusesAJSONBodyTheConversionCannotRead(t *testing.T) {
+	parser := grpcRequestCheckParser(t, nil)
+
+	for name, body := range map[string][]byte{
+		"cut short":                       []byte(`{"id":`),
+		"a syntax error":                  []byte(`{"id" 7}`),
+		"an unclosed array":               []byte(`[1,`),
+		"a { in front of binary bytes":    {'{', 0x00, 0x01, 0xff},
+		"a [ in front of binary bytes":    {'[', 0x00, 0x01, 0xff},
+		"a [ in front of a protobuf body": append([]byte{'['}, cosmosBalanceRequest...),
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := parseGrpcRequest(parser, body)
+			require.ErrorIs(t, err, routersession.ErrGRPCRequestNotValidJSON)
+			message, refused := refusedRequestMessage(err)
+			require.True(t, refused, "the listeners answer it as the caller's")
+			require.Equal(t, routersession.ErrGRPCRequestNotValidJSON.Error(), message)
+		})
+	}
+
+	for name, body := range map[string][]byte{
+		"an object":                        []byte(`{"host": "x"}`),
+		"the empty object":                 []byte(`{}`),
+		"a value of the wrong type":        []byte(`{"host": 5}`),
+		"an array":                         []byte(`[{"host": "x"}]`),
+		"a second value after the first":   []byte(`{"host": "x"} {"host": "y"}`),
+		"whitespace after the first value": []byte("{\"host\": \"x\"}\n"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.NoError(t, parseGrpcRequest(parser, body), "left to the conversion that sends it")
+		})
+	}
 }
 
 // With the method's descriptor held, the body is also decoded with it, which reads inside a
@@ -329,30 +369,25 @@ func TestCheckGrpcRequestMessage_ReadsWithTheBuildTheUpstreamServesNow(t *testin
 	require.NoError(t, checkGrpcRequestMessage(registry, "chainlib_test.build.Query/Get", newRequest), "field 2 is a string in the build served now")
 }
 
-// parseFirstRelaySender sends a relay the way the router does: it parses the request first and
-// fails with the parse's error. sent counts the requests that got past the parse.
-type parseFirstRelaySender struct {
-	*stubRelaySender
-	manager *stubGRPCSubscriptionManager
-	sent    *atomic.Int32
-}
-
-func (s parseFirstRelaySender) SendRelay(ctx context.Context, url, req, connectionType, dappID, consumerIp string, _ *metrics.RelayMetrics, metadataValues []pairingtypes.Metadata) (*common.RelayResult, error) {
-	if _, err := s.ParseRelay(ctx, url, req, connectionType, dappID, consumerIp, metadataValues); err != nil {
-		return nil, err
+// newParseFirstRelay sends a relay the way the router does: it parses the request first and fails
+// with the parse's error, so relayed() counts the requests that got past the parse.
+func newParseFirstRelay() *recordingRelaySender {
+	relay := newGrpcRelay()
+	relay.send = func(call relayCall) (*common.RelayResult, error) {
+		if _, err := relay.ParseRelay(call.ctx, call.url, call.req, call.connectionType, call.dappID, call.consumerIp, call.metadata); err != nil {
+			return nil, err
+		}
+		return &common.RelayResult{Reply: &pairingtypes.RelayReply{Data: []byte{}}}, nil
 	}
-	s.sent.Add(1)
-	return &common.RelayResult{Reply: &pairingtypes.RelayReply{Data: []byte{}}}, nil
+	return relay
 }
-
-func (s parseFirstRelaySender) GetGRPCSubscriptionManager() GRPCSubscriptionManager { return s.manager }
 
 // A server-streaming call whose body is not a protobuf message gets the unary call's refusal: the
 // stream path hands a failed parse back to the unary path, which refuses it, and no subscription
 // starts.
 func TestGrpcListener_RefusesAStreamCallWhoseBodyIsNotAProtobufMessage(t *testing.T) {
 	manager := newStubGRPCSubscriptionManager()
-	sender := parseFirstRelaySender{stubRelaySender: &stubRelaySender{parser: grpcParserWithSubscription()}, manager: manager, sent: &atomic.Int32{}}
+	sender := streamingRelaySender{recordingRelaySender: newParseFirstRelay(), manager: manager}
 	newGrpc := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCConsumerLogs) ChainListener {
 		return NewGrpcChainListener(ctx, endpoint, relay, alwaysHealthyReporter{}, logger, sender.parser)
 	}
@@ -380,7 +415,7 @@ func TestGrpcListener_RefusesAStreamCallWhoseBodyIsNotAProtobufMessage(t *testin
 		require.NotEmpty(t, stream.Trailer().Get(common.GUID_HEADER_NAME), name)
 		cancel()
 	}
-	require.Zero(t, sender.sent.Load(), "nothing is sent")
+	require.Zero(t, sender.relayed(), "nothing is sent")
 
 	// A readable subscribe is served as a stream, and gets the message no refused call took.
 	stream, cancel := subscribe([]byte(wire(nil).varint(1, 1)))
@@ -671,7 +706,11 @@ func TestDecodeAsMessage_AllocatesNothing(t *testing.T) {
 		"a packed list of one-byte varints": wire(nil).bytes(10, packed),
 	} {
 		require.NoError(t, decodeAsMessage(md, body), name)
-		require.Zero(t, testing.AllocsPerRun(5, func() { _ = decodeAsMessage(md, body) }), name)
+		// AllocsPerRun counts every goroutine's allocations and rounds the average down.
+		// Over 100 reads, the few that another goroutine makes in the window (fasthttp's
+		// once-a-second server date refresh, for one) round down to zero, while a single
+		// allocation per read still counts.
+		require.Zero(t, testing.AllocsPerRun(100, func() { _ = decodeAsMessage(md, body) }), name)
 	}
 }
 

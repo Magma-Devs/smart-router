@@ -17,8 +17,24 @@
 package rpcclient
 
 import (
+	"errors"
 	"fmt"
 )
+
+// ErrRequestNotSent is what a call's error Is when the call failed before anything was sent: its
+// arguments did not make a request. A caller that scores the server by its calls' outcomes has
+// nothing to score then.
+var ErrRequestNotSent = errors.New("request not sent")
+
+// notSentError marks err as one that failed a call before anything was sent (ErrRequestNotSent),
+// keeping its text.
+type notSentError struct{ err error }
+
+func (e notSentError) Error() string { return e.err.Error() }
+
+func (e notSentError) Unwrap() error { return e.err }
+
+func (e notSentError) Is(target error) bool { return target == ErrRequestNotSent }
 
 // HTTPError is returned by client operations when the HTTP status code of the
 // response is not a 2xx status.

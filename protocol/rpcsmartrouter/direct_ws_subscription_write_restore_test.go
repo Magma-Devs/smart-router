@@ -149,7 +149,8 @@ func TestWriteSubscriptionDrop_EndsInsteadOfResubscribing(t *testing.T) {
 	require.Equal(t, creator.routerID, creatorFrame.Params.Subscription,
 		"the final frame must name the creator's own subscription id, not the joiner's or the upstream's")
 	require.NotZero(t, creatorFrame.Params.Error.Code)
-	require.NotEmpty(t, creatorFrame.Params.Error.Message)
+	require.Equal(t, errUnclearWriteAnswerLost.Error(), creatorFrame.Params.Error.Message,
+		"an upstream that dropped after the write was sent: its answer was lost")
 
 	joinerFrame := requireFinalWriteFrame(t, joiner)
 	require.Equal(t, joiner.routerID, joinerFrame.Params.Subscription,
@@ -170,6 +171,12 @@ func TestWriteSubscriptionDrop_EndsInsteadOfResubscribing(t *testing.T) {
 
 	require.Nil(t, creator.ctx.Err(), "the client's own socket must stay open — only the subscription ends")
 	require.Nil(t, joiner.ctx.Err())
+	// What closes a client's socket is an end reason the ingress reads once the channel closes
+	// (SubscriptionEndError), as for a subscription the router gave up (MAG-5022). An ended write
+	// subscription leaves none.
+	require.NoError(t, h.manager.SubscriptionEndError("dapp", "10.0.0.1", creator.uid),
+		"an ended write subscription must not close the client's socket")
+	require.NoError(t, h.manager.SubscriptionEndError("dapp", "10.0.0.1", joiner.uid))
 }
 
 // TestWriteSubscriptionEndsForEveryDisconnectCause drives handleUpstreamDisconnect directly, the
@@ -237,7 +244,7 @@ func errSentinelSocketClosed() error {
 // subscription would carry, with "error" standing in for "result" instead of a close with
 // nothing on the wire at all.
 func TestWriteSubscriptionEndedFrame_Shape(t *testing.T) {
-	frame, err := writeSubscriptionEndedFrame(writeSubscribeMethod, "rs_abc123", false)
+	frame, err := writeSubscriptionEndedFrame(writeSubscribeMethod, "rs_abc123", false, errUnclearWriteAnswerLost)
 	require.NoError(t, err)
 
 	var decoded finalWriteFrame
@@ -246,4 +253,12 @@ func TestWriteSubscriptionEndedFrame_Shape(t *testing.T) {
 	require.Equal(t, "rs_abc123", decoded.Params.Subscription)
 	require.Equal(t, -32000, decoded.Params.Error.Code)
 	require.Equal(t, errUnclearWriteAnswerLost.Error(), decoded.Params.Error.Message)
+}
+
+// TestWriteEndedReason: the final frame of an ended write subscription gives the true reason
+// (MAG-4380). An upstream that dropped lost the node's answer; a write whose url left rotation was
+// ended by the router with nothing broken, so the router stopped watching it (MAG-5868).
+func TestWriteEndedReason(t *testing.T) {
+	require.Same(t, errUnclearWriteAnswerLost, writeEndedReason(subscriptionEndWriteEnded))
+	require.Same(t, errUnclearWriteWatchStopped, writeEndedReason(subscriptionEndLeftRotation))
 }

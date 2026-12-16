@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 
-	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest/fixture"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
@@ -24,7 +24,7 @@ import (
 func TestGRPCRepliesCarryTheNodesRecord(t *testing.T) {
 	const broadcast = "cosmos.tx.v1beta1.Service/BroadcastTx"
 	request := string([]byte{0x0a, 0x02, 0x01, 0x02, 0x10, 0x02}) // tx_bytes, mode SYNC
-	spec := chainlib.CreateMockCosmosBroadcastSpec("COSMOSBCASTG", spectypes.APIInterfaceGrpc)
+	spec := fixture.CreateMockCosmosBroadcastSpec("COSMOSBCASTG", spectypes.APIInterfaceGrpc)
 	recordOf := func(t *testing.T, status int, reply []byte) common.ErrorRecord {
 		t.Helper()
 		rp := newStatefulBroadcastProcessor(t, spec, spectypes.APIInterfaceGrpc, broadcast, request, "")

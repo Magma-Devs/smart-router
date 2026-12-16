@@ -8,6 +8,7 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
@@ -74,7 +75,7 @@ type restBenchHarness struct {
 func newRESTBenchHarness(t *testing.T, chainID string, status int, body string) *restBenchHarness {
 	t.Helper()
 	ctx := context.Background()
-	chainParser, _, _, closeServer, mockEndpoint, err := chainlib.CreateChainLibMocks(
+	chainParser, _, _, closeServer, mockEndpoint, err := chainlibtest.CreateChainLibMocks(
 		ctx, "COSMOSHUB", spectypes.APIInterfaceRest,
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")

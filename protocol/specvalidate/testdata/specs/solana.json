@@ -1,0 +1,23 @@
+{
+  "proposal": {
+    "title": "specvalidate fixture: a spec with an errors section",
+    "specs": [
+      {
+        "index": "SOLANA",
+        "name": "fixture",
+        "enabled": true,
+        "api_collections": [
+          { "enabled": true, "collection_data": { "api_interface": "jsonrpc", "internal_path": "", "type": "POST", "add_on": "" }, "apis": [] }
+        ],
+        "errors": {
+          "schema_version": 1,
+          "rows": [
+            { "id": "solana.block_cleaned_up", "interface": "jsonrpc", "code": -32001, "error": "CHAIN_STATE_PRUNED", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs" },
+            { "id": "solana.node_unhealthy", "interface": "jsonrpc", "code": -32005, "error": "NODE_SOLANA_UNHEALTHY", "class": "C5", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs" },
+            { "id": "solana.ledger_jump", "interface": "jsonrpc", "code": -32007, "error": "CHAIN_SOLANA_LEDGER_JUMP", "class": "C3", "reason": "pruned", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs" }
+          ]
+        }
+      }
+    ]
+  }
+}

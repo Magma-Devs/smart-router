@@ -325,7 +325,7 @@ func TestBuildReflectionSnapshot_LeavesOutWhatDoesNotResolve(t *testing.T) {
 			"grpc.health.v1.Health": wrappedService(t, healthpb.File_grpc_health_v1_health_proto, "grpc.health.v1.Health"),
 		},
 	}
-	snapshot, err := buildReflectionSnapshot(source)
+	snapshot, err := buildReflectionSnapshot(source, "")
 	require.NoError(t, err)
 	require.False(t, snapshot.Complete)
 	require.Equal(t, []string{"grpc.health.v1.Health"}, snapshot.Services)
@@ -374,7 +374,7 @@ func TestBuildReflectionSnapshot_OnePathOneBuild(t *testing.T) {
 			"x.S3": wrappedService(t, serviceFileImporting(t, "S3", oldBuild, ".x.A"), "x.S3"),
 		},
 	}
-	snapshot, err := buildReflectionSnapshot(source)
+	snapshot, err := buildReflectionSnapshot(source, "")
 	require.NoError(t, err)
 	require.False(t, snapshot.Complete)
 	require.Equal(t, []string{"x.S1", "x.S3"}, snapshot.Services, "the same build twice is fine; a second build is not")
@@ -394,7 +394,7 @@ func TestBuildReflectionSnapshot_TheWellKnownTypesMayComeTwice(t *testing.T) {
 			"x.S2": wrappedService(t, serviceFileImporting(t, "S2", secondEmpty, ".google.protobuf.Empty"), "x.S2"),
 		},
 	}
-	snapshot, err := buildReflectionSnapshot(source)
+	snapshot, err := buildReflectionSnapshot(source, "")
 	require.NoError(t, err)
 	require.True(t, snapshot.Complete)
 	require.Equal(t, []string{"x.S1", "x.S2"}, snapshot.Services)
@@ -426,7 +426,7 @@ func TestBuildReflectionSnapshot_TheSameContentFromTwoSourcesIsOneBuild(t *testi
 			"x.S2": wrappedService(t, serviceFileImporting(t, "S2", nodeBuild, ".x.A"), "x.S2"),
 		},
 	}
-	snapshot, err := buildReflectionSnapshot(source)
+	snapshot, err := buildReflectionSnapshot(source, "")
 	require.NoError(t, err)
 	require.True(t, snapshot.Complete, "identical content from two sources is one build")
 	require.Equal(t, []string{"x.S1", "x.S2"}, snapshot.Services)
@@ -567,7 +567,7 @@ func TestBuildReflectionSnapshot_AnUnchangedFileOverAChangedImportIsASecondBuild
 			"x.S2": wrappedService(t, s2File, "x.S2"),
 		},
 	}
-	snapshot, err := buildReflectionSnapshot(source)
+	snapshot, err := buildReflectionSnapshot(source, "")
 	require.NoError(t, err)
 	require.False(t, snapshot.Complete)
 	require.Equal(t, []string{"x.S1"}, snapshot.Services)

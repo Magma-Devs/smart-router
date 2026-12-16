@@ -1,7 +1,6 @@
 package chainlib
 
 import (
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -23,14 +22,14 @@ import (
 // no errors list, no Allow and no Router-Guid. OPTIONS keeps its 204, the health path its health
 // check, and a POST is served at any path.
 func TestGraphQLListener_AMethodOtherThanPostIsRefused(t *testing.T) {
-	relay := &parsingRelay{}
+	relay := newGraphQLParsingRelay()
 	send := sendToGraphQLListener(t, relay)
 	const request = `{"query":"{ chainIdentifier }"}`
 
 	for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodHead} {
 		for _, path := range []string{"/", "/graphql", "/x/y"} {
 			t.Run(method+" "+path, func(t *testing.T) {
-				relayed := relay.relayed
+				relayed := relay.relayed()
 				body := request
 				if method == http.MethodGet || method == http.MethodHead {
 					body = ""
@@ -41,7 +40,7 @@ func TestGraphQLListener_AMethodOtherThanPostIsRefused(t *testing.T) {
 				require.Equal(t, http.MethodPost, reply.header.Get(fiber.HeaderAllow), "the reply names the one method that is served")
 				guid := reply.header.Get(common.GUID_HEADER_NAME)
 				require.NotEmpty(t, guid, "the reply carries its request id in Router-Guid")
-				require.Equal(t, relayed, relay.relayed, "a refused method reaches no provider")
+				require.Equal(t, relayed, relay.relayed(), "a refused method reaches no provider")
 				if method == http.MethodHead {
 					require.Empty(t, reply.body, "a HEAD reply has no body")
 					return
@@ -55,11 +54,11 @@ func TestGraphQLListener_AMethodOtherThanPostIsRefused(t *testing.T) {
 	}
 
 	t.Run("control: OPTIONS keeps its 204 with no body", func(t *testing.T) {
-		relayed := relay.relayed
+		relayed := relay.relayed()
 		reply := send(http.MethodOptions, "/x/y", "")
 		require.Equal(t, http.StatusNoContent, reply.status)
 		require.Empty(t, reply.body)
-		require.Equal(t, relayed, relay.relayed)
+		require.Equal(t, relayed, relay.relayed())
 	})
 
 	t.Run("control: a GET on the health path is the health check", func(t *testing.T) {
@@ -68,28 +67,20 @@ func TestGraphQLListener_AMethodOtherThanPostIsRefused(t *testing.T) {
 	})
 
 	t.Run("control: a POST is served at any path", func(t *testing.T) {
-		relayed := relay.relayed
+		relayed := relay.relayed()
 		reply := send(http.MethodPost, "/x/y", request)
 		require.Equal(t, http.StatusOK, reply.status, "body: %s", reply.body)
-		require.Equal(t, relayed+1, relay.relayed, "the POST reaches the relay")
+		require.Equal(t, relayed+1, relay.relayed(), "the POST reaches the relay")
 	})
 }
 
-// The other listeners keep the shared DELETE answer until their own refusal is built: the base
-// listener answers a DELETE with 204 before any route runs, unless the listener routes it itself.
-func TestCreateAndSetupBaseAppListener_RoutesDeleteOnlyWhenAsked(t *testing.T) {
-	for _, routesDelete := range []bool{false, true} {
-		t.Run(fmt.Sprintf("routesDelete=%v", routesDelete), func(t *testing.T) {
-			app := createAndSetupBaseAppListener(common.ConsumerCmdFlags{}, "/health", alwaysHealthyReporter{}, false, routesDelete)
-			app.Delete("/*", func(c *fiber.Ctx) error { return c.Status(http.StatusTeapot).SendString("route") })
-			response, err := app.Test(httptest.NewRequest(http.MethodDelete, "/x/y", nil))
-			require.NoError(t, err)
-			defer response.Body.Close()
-			if routesDelete {
-				require.Equal(t, http.StatusTeapot, response.StatusCode, "the listener's own route answers")
-				return
-			}
-			require.Equal(t, http.StatusNoContent, response.StatusCode, "the shared 204, as before")
-		})
-	}
+// The base listener no longer answers a DELETE itself: it reaches the listener's own route, which
+// every listener has (REST since MAG-5255). It used to get 204 before any route ran.
+func TestCreateAndSetupBaseAppListener_ADeleteReachesTheListenersRoute(t *testing.T) {
+	app := createAndSetupBaseAppListener(common.ConsumerCmdFlags{}, "/health", alwaysHealthyReporter{}, false)
+	app.Delete("/*", func(c *fiber.Ctx) error { return c.Status(http.StatusTeapot).SendString("route") })
+	response, err := app.Test(httptest.NewRequest(http.MethodDelete, "/x/y", nil))
+	require.NoError(t, err)
+	defer response.Body.Close()
+	require.Equal(t, http.StatusTeapot, response.StatusCode, "the listener's own route answers")
 }

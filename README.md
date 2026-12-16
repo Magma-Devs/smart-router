@@ -12,7 +12,7 @@
 # Smart Router
 
 [![Build and Test](https://github.com/Magma-Devs/smart-router/actions/workflows/smartrouter.yml/badge.svg?branch=main)](https://github.com/Magma-Devs/smart-router/actions/workflows/smartrouter.yml)
-[![Release](https://img.shields.io/badge/release-v1.7.0-brightgreen)](https://github.com/Magma-Devs/smart-router/releases/latest)
+[![Release](https://img.shields.io/badge/release-v1.8.1-brightgreen)](https://github.com/Magma-Devs/smart-router/releases/latest)
 [![Go](https://img.shields.io/badge/go-1.26%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![License](https://img.shields.io/badge/license-source--available-orange.svg)](LICENSE.md)
 
@@ -153,6 +153,18 @@ where its check sits: `Fail` for a basic check, `PartialFail` for an add-on or e
 
 A failed `Warning` check fails the row but never the verdict: the router logs it and serves.
 
+`checked_on` is set on a verification the URL was not asked itself: its `methods` list leaves out
+the method the check calls (or the head read a check measures from), and another URL of the same
+provider runs that check on the same path, so the URL takes that URL's result. It names that URL
+as the logs do, `provider/fingerprint`. A result is taken only when that URL's node gave one (a
+pass, a wrong value, or the node not knowing the method) and that URL did not fail its own
+`chain-id`; otherwise the URL is asked the check itself, and the field is absent. A check of the
+URL's own chain, such as `chain-id`, is always asked of the URL itself. It has `checked_on` only
+when the URL's node does not know the check's method, which its list leaves out, and another URL of
+the same provider passed the check: the URLs of one provider entry are one node. With no such URL,
+the URL is refused: its chain cannot be verified. The field is absent when the URL was asked and
+answered.
+
 A name in a URL's `addons` that the spec does not define fails the row, with an `error` naming it,
 but not the verdict: the router ignores the name and serves the rest, and the verdict lists it in
 `refusedServices`, with `reason` saying it is not defined by the spec. Only a `standalone-addons` URL
@@ -262,7 +274,7 @@ The hot path for a single request:
 2. **Cache lookup** — for cacheable methods (historical block data, immutable receipts, etc.), the cache layer (`ecosystem/cache`) checks for a recent response. Hits return immediately. Methods the chain spec marks stateful (writes) and the node-bound family (filters, subscriptions, one node's keys, mempool and status; `protocol/rpcsmartrouter/node_bound_methods.go`) are never cached: their answers belong to the node that produced them. Nor is a JSON-RPC reply whose `result` is `null` or `[]` (or a batch with one), a GraphQL reply with an error or an empty root field, or the answer to a request pinned to a node with `router-select-provider` or `router-stickiness`, which reads the cache no more than it writes it: each is one node's view, not the chain's answer.
 3. **Upstream selection** — on cache miss, the upstream optimiser (`protocol/provideroptimizer`) picks an upstream from the configured pool using QoS-weighted scoring. Healthy/fast upstreams are preferred; flaky ones get backed off automatically.
 4. **Relay + failover** — the request is sent to the chosen upstream. On failure (timeout, malformed response, certain status codes), the retry state machine picks an alternate upstream and retries within a configurable budget.
-5. **Response** — returned to the client with metadata headers (`Router-Version`, `Router-Provider-Address`, retry counts, etc.) annotating which upstream served the response. Prometheus metrics are emitted in parallel. The upstream's own response headers are not passed through: apart from the transport headers (`Content-Type`, `Content-Encoding`, and `Retry-After` with the upstream's `Date`, read for a 429's wait) and the headers the chain spec declares in the reply direction for the API interface (today the Cosmos block-height header and Aptos's eight ledger-state headers, pagination cursor included), every header the client sees is the router's.
+5. **Response** — returned to the client with metadata headers (`Router-Version`, `Router-Provider-Address`, retry counts, etc.) annotating which upstream served the response. Prometheus metrics are emitted in parallel. The upstream's own response headers are not passed through: apart from the transport headers (`Content-Type`, `Content-Encoding`, and `Retry-After` with the upstream's `Date`, read for a 429's wait) and the headers the chain spec declares in the reply direction for the API interface (today the Cosmos block-height header and Aptos's eight ledger-state headers, pagination cursor included), every header the client sees is the router's. A REST reply whose upstream names no `Content-Type` is labelled by its body: `application/json` for any valid JSON value, `text/plain` for other text, `application/octet-stream` for bytes that are not UTF-8, and no type for an empty body.
 
 **Cross-validation (optional).** For read methods that warrant extra assurance, the relay step can instead fan out to several upstreams in parallel and only return an answer once a quorum agree on an identical response — optionally requiring the quorum to span multiple distinct upstream groups (or each group to reach its own quorum). It defends against a single upstream returning a wrong-but-well-formed answer, and surfaces dissent via response headers and a bounded mismatch metric. See [`docs/CROSS-VALIDATION.md`](docs/CROSS-VALIDATION.md) for an operator setup guide with runnable example configs, or [`protocol/rpcsmartrouter/README.md`](protocol/rpcsmartrouter/README.md#cross-validation) for the full knob/header reference.
 
@@ -284,7 +296,7 @@ Smart Router ships with specs for **120+ chain networks** — EVM L1s and L2s, C
 | Agoric Testnet | AGRT | gRPC, REST, Tendermint RPC |
 | Aptos Mainnet | APT1 | REST |
 | Arbitrum Mainnet | ARBITRUM | JSON-RPC |
-| Arbitrum Nova Testnet | ARBITRUMN | JSON-RPC |
+| Arbitrum Nova Mainnet | ARBITRUMN | JSON-RPC |
 | Arbitrum Sepolia Testnet | ARBITRUMS | JSON-RPC |
 | Avalanche C Chain Mainnet | AVALANCHEC | JSON-RPC |
 | Avalanche C Chain Testnet | AVALANCHECT | JSON-RPC |
@@ -296,9 +308,8 @@ Smart Router ships with specs for **120+ chain networks** — EVM L1s and L2s, C
 | Axelar Testnet | AXELART | gRPC, REST, Tendermint RPC |
 | Base Mainnet | BASE | JSON-RPC |
 | Base Sepolia Testnet | BASES | JSON-RPC |
-| Berachain Artio Mainnet | BERA | JSON-RPC |
-| Berachain Artio Testnet | BERAT | JSON-RPC |
 | Berachain Bartio Testnet | BERAT2 | JSON-RPC |
+| Berachain Mainnet | BERA | JSON-RPC |
 | Bitcoin | BTC | JSON-RPC |
 | Bitcoin Cash Mainnet | BCH | JSON-RPC |
 | Bitcoin Cash Testnet | BCHT | JSON-RPC |
@@ -350,7 +361,7 @@ Smart Router ships with specs for **120+ chain networks** — EVM L1s and L2s, C
 | Litecoin Testnet | LTCT | JSON-RPC |
 | Manta Pacific Mainnet | MANTAPACIFIC | JSON-RPC |
 | Manta Pacific Testnet | MANTAPACIFICT | JSON-RPC |
-| Mantle Testnet | MANTLE | JSON-RPC |
+| Mantle Mainnet | MANTLE | JSON-RPC |
 | Monad Mainnet | MONAD | JSON-RPC |
 | Monad Testnet | MONADT | JSON-RPC |
 | Moralis Advanced API | MORALIS | REST |
@@ -374,8 +385,8 @@ Smart Router ships with specs for **120+ chain networks** — EVM L1s and L2s, C
 | Secret Testnet | SECRETP | gRPC, REST, Tendermint RPC |
 | Side Testnet | SIDET | gRPC, REST, Tendermint RPC |
 | Solana Mainnet | SOLANA | JSON-RPC |
-| Sonic Blaze Testnet | SONICT | JSON-RPC |
 | Sonic Mainnet | SONIC | JSON-RPC |
+| Sonic Testnet | SONICT | JSON-RPC |
 | Stargaze Mainnet | STRGZ | gRPC, REST, Tendermint RPC |
 | Stargaze Testnet | STRGZT | gRPC, REST, Tendermint RPC |
 | Starknet Mainnet | STRK | JSON-RPC |
@@ -385,7 +396,7 @@ Smart Router ships with specs for **120+ chain networks** — EVM L1s and L2s, C
 | Stride Mainnet | STRIDE | gRPC, REST, Tendermint RPC |
 | Stride Testnet | STRIDET | gRPC, REST, Tendermint RPC |
 | Subsquid-Powered Subgraph | SQDSUBGRAPH | REST |
-| Sui Devnet | SUIT | JSON-RPC |
+| Sui Testnet | SUIT | JSON-RPC |
 | Tezos Mainnet | TEZOS | REST |
 | Tezos Shadownet Testnet | TEZOST | REST |
 | TON Mainnet | TON | REST |
@@ -440,7 +451,7 @@ When started with `--debug-address <addr>`, the router serves a small reset HTTP
 
 The reset tests rely on is **`POST /debug/reset-all`**, which drains the router's internal state stores (optimizer scores, Ristretto, seen-block caches, session-manager state) and — so a single call returns the router to a serving state after an all-providers-down stress burst — also **re-enables endpoint health and cold-rebuilds pairing**.
 
-Why that matters: an endpoint that hits `MaxConsecutiveConnectionAttempts` consecutive connection failures is disabled (`Endpoint.Enabled=false`), and the only paths back are a successful relay or the ~15-minute epoch tick. After a stress test drives every provider down, those endpoints stay disabled and contaminate later tests until a pod restart. `reset-all` now re-enables them and re-admits demoted providers via a cold `rebuildPairingFromConfig` (no re-probing). Every existing `reset-all` caller inherits this — no test migration.
+An endpoint that hits `MaxConsecutiveConnectionAttempts` consecutive connection failures is disabled (`Endpoint.Enabled=false`). Recovery follows a successful relay, the proactive health prober or a completed full verification pass; session rotation alone does not prove recovery. For an explicit test reset, `reset-all` re-enables endpoint health and re-admits demoted providers via a cold `rebuildPairingFromConfig` without re-probing.
 
 For tests that only need the endpoint-health reset, **`POST /debug/reset-endpoint-health`** does exactly that and nothing else; its name mirrors `Endpoint.ResetHealth()` in the source. Response (any method other than `POST` returns 405):
 
@@ -452,7 +463,30 @@ For tests that only need the endpoint-health reset, **`POST /debug/reset-endpoin
 
 For tests that only need a clean response cache, **`POST /debug/reset-cache`** runs `reset-all`'s cache flush and nothing else. It answers `{"reset": true, "cleared": ["cache-be"]}` after a flush, `"cleared": []` when there was nothing it could flush (no cache backend, a disconnected `--cache-be` pod, or a pod without the flush call), and 500 when the flush fails. What a flush empties, shared-state entries included, is in [docs/RESP-CACHE.md](docs/RESP-CACHE.md#flush-semantics).
 
-**`GET /debug/verification`** shows, per chain and configured provider, what it is failing (`scope`, `service`, `check`, `severity`, and `since`, the start `smartrouter_provider_verification_failed` publishes), whether it is in the pairing, and when each check it is failing is next retried (`retries`, one entry per check, earliest due first: `check`, `addon`, `extension`, or `wholePass` for a provider whose pass gave no verdicts to read, with `attempts`, `pendingSince` and `nextRetryAt`; a url that could not be dialed, or that a pass did not ask because it is held off after a rate limit, has the entry `check: connect`, and its retry dials that url alone), with the retry delays in force (MAG-3950). A test can shorten those with `--verification-retry-delay` and `--verification-retry-max-delay` instead of waiting 30s to 15m between retries.
+Provider capability verification runs independently of session epochs. Boot verifies
+once. With the defaults, each chain's first refresh starts 2–17 minutes later,
+spread across a full 15-minute interval even when every router starts together.
+Subsequent passes wait 15–17 minutes from completion. The interval is set by
+`--verifications-interval` (default `15m`) and the additional jitter by
+`--verifications-jitter` (default `2m`). The first refresh waits the smaller
+of those durations plus an offset inside the interval. Zero jitter disables
+all staggering and waits exactly the interval on every pass. Each router's random startup identifier and the chain key spread the checks even
+when replicas have identical hostnames and configuration. A slow
+pass never overlaps itself or triggers catch-up work.
+
+The synchronized epoch boundary rotates session objects without probing upstreams
+or resetting endpoint health. A completed full pass applies each verdict once;
+providers it genuinely failed keep their disabled URLs, and providers it verified
+can recover their health budget. The ordinary endpoint health prober and failing
+checks' existing retry/backoff schedules continue independently. A held-off URL keeps its health while a sibling is verified. A check that started
+before a URL was disabled cannot re-enable it. A recovered provider joins the
+epoch its chain is serving, even when a wall-clock boundary has just passed.
+An unchanged pairing keeps its session manager state. Context cancellation
+or a concurrent manual pairing reset discards the pass's verdicts.
+
+**`GET /debug/verification`** shows, per chain and configured provider, what it is failing (`scope`, `service`, `check`, `severity`, and `since`, the start `smartrouter_provider_verification_failed` publishes), whether it is in the pairing, and when each check it is failing is next retried (`retries`, one entry per check, earliest due first: `check`, `addon`, `extension`, or `wholePass` for a provider whose pass gave no verdicts to read, with `attempts`, `pendingSince` and `nextRetryAt`; a url that could not be dialed, or that a pass did not ask because it is held off after a rate limit, has the entry `check: connect`, and its retry dials that url alone), with the retry delays in force (MAG-3950). A test can shorten those with `--verification-retry-delay` and `--verification-retry-max-delay` instead of waiting 30s to 15m between retries. While a chain serves nothing, its entry also has `dark`, the cadence its providers out of the pairing are verified whole on (2s, doubling to 3m after each pass ends): `since` the chain went dark, the `passes` started since, `passInProgress`, and `nextPassAt` when none is (MAG-5728); `nextPassAt` can be past while each of those providers has its own retry in flight, and the pass starts once one ends. A dark pass counts as no attempt, so those providers' `nextRetryAt` does not move meanwhile, unless a rate limit kept the pass from answering, which pushes that provider's checks past the hold-off.
+
+A retry entry also has `failedAs` when its check's failure was charged to another check's name than the one the retry re-runs: `latest-block`, for a check that measures from the node's head when the head read failed (MAG-5729). That is the `check` the failing list and `smartrouter_provider_verification_failed` give the failure when it is the one they publish. It describes the check, not the url: a url refused first under an earlier check (`chain-id`, say) is published under that check, and a url or provider still within its grace is not published yet. A head read a rate limit refused, or a check the deadline cut off, gives no `failedAs`: neither is published as a failure.
 
 ## Releases
 

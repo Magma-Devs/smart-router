@@ -14,6 +14,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/grpcproxy"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/stretchr/testify/require"
@@ -110,7 +111,7 @@ func TestGRPCJoinExistingSubscription_RefusesSubscriptionBeingTornDown(t *testin
 		{
 			name: "last client left, cleanup still pending",
 			tearDown: func(t *testing.T, fixture grpcSubFixture) {
-				require.NoError(t, fixture.manager.removeClientFromSubscription(fixture.sub, fixture.hashedParams, testGRPCClientKey))
+				require.NoError(t, fixture.manager.removeClientFromSubscription(fixture.sub, fixture.hashedParams, testGRPCClientKey, subscriptionEndClientUnsubscribed))
 				require.True(t, fixture.isRegistered(t),
 					"the subscription must still be registered, or this is not the window a joiner sees")
 			},
@@ -250,8 +251,11 @@ func TestGRPCStartSubscription_ReplacesSubscriptionThatDiedBeforeJoin(t *testing
 	dead.cleanedUp.Store(true)
 	dead.connectedClients = nil
 
+	// Registered as a live stream is, so the lookup a joiner makes (joinableNowLocked, which reads
+	// joinableSubscriptions) finds it and the join turns it away. Planted in activeSubscriptions
+	// alone, the lookup never saw it, and the refused-join path this test is about never ran.
 	manager.lock.Lock()
-	manager.activeSubscriptions[hashedParams] = dead
+	manager.registerSubscriptionLocked(hashedParams, dead)
 	manager.lock.Unlock()
 
 	_, replies, err := manager.StartSubscription(context.Background(), message, "dapp", "1.1.1.1", "joiner-conn", nil)
@@ -357,7 +361,7 @@ func TestGRPCSubscription_RecordsUpstreamForRelayEnd(t *testing.T) {
 	record := chainlib.SubscriptionUpstreamFrom(failed).Record()
 	require.True(t, record.Sent)
 	require.Error(t, record.Err)
-	require.Equal(t, sanitizeEndpointURL("grpc://"+upstream.addr), record.Upstream, "a manager given no names falls back to the host")
+	require.Equal(t, metrics.URLFingerprint("grpc://"+upstream.addr), record.Upstream, "a manager given no names names the url by its metrics url label")
 }
 
 // TestGRPCSubscription_SurvivesCreatorDisconnect is the ownership rule that makes
@@ -440,7 +444,7 @@ func TestGRPCManagerStop_AfterLastClientLeft(t *testing.T) {
 
 	// Last client leaves. The listener has not run cleanup yet, so the subscription is
 	// still registered — exactly the state Stop must tolerate.
-	require.NoError(t, fixture.manager.removeClientFromSubscription(fixture.sub, fixture.hashedParams, testGRPCClientKey))
+	require.NoError(t, fixture.manager.removeClientFromSubscription(fixture.sub, fixture.hashedParams, testGRPCClientKey, subscriptionEndClientUnsubscribed))
 	require.True(t, fixture.isRegistered(t), "the fixture must still be registered for this to be the real window")
 
 	require.NotPanics(t, fixture.manager.Stop, "shutdown must tolerate a subscription whose last client already left")
@@ -619,6 +623,13 @@ func newGrpcSubscriptionMessage(t *testing.T) chainlib.ChainMessage {
 // payload — an empty one is the ordinary case for a no-options subscribe.
 func newGrpcSubscriptionMessageWithRequest(t *testing.T, requestData []byte) chainlib.ChainMessage {
 	t.Helper()
+	return newGrpcSubscriptionMessageWithCategory(t, requestData, spectypes.SpecCategory{HangingApi: true})
+}
+
+// newGrpcSubscriptionMessageWithCategory is the same, with control over the API's spec category
+// too: a stateful one makes the subscription a write.
+func newGrpcSubscriptionMessageWithCategory(t *testing.T, requestData []byte, category spectypes.SpecCategory) chainlib.ChainMessage {
+	t.Helper()
 
 	parser, err := chainlib.NewChainParser(spectypes.APIInterfaceGrpc)
 	require.NoError(t, err)
@@ -633,7 +644,7 @@ func newGrpcSubscriptionMessageWithRequest(t *testing.T, requestData []byte) cha
 				Name:         streamingMethodPath,
 				Enabled:      true,
 				ComputeUnits: 10,
-				Category:     spectypes.SpecCategory{HangingApi: true},
+				Category:     category,
 			}},
 			ParseDirectives: []*spectypes.ParseDirective{{
 				FunctionTag: spectypes.FUNCTION_TAG_SUBSCRIBE,

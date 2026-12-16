@@ -29,9 +29,10 @@ import (
 
 // grpcBenchHarness wires one endpoint to one gRPC node through the real relay path.
 type grpcBenchHarness struct {
-	rpcss    *RPCSmartRouterServer
-	session  *routersession.SingleConsumerSession
-	endpoint *routersession.Endpoint
+	rpcss       *RPCSmartRouterServer
+	session     *routersession.SingleConsumerSession
+	endpoint    *routersession.Endpoint
+	healthCheck bool
 }
 
 func newGRPCBenchHarness(t *testing.T, addr string) *grpcBenchHarness {
@@ -87,7 +88,7 @@ func (h *grpcBenchHarness) relayRequest(t *testing.T, method string, body []byte
 	_, _ = h.rpcss.relayInnerDirect(
 		context.Background(), h.session, result, 5*time.Second, 30*time.Second,
 		msg, body, func() bool { return false }, nil,
-		false, // not the router's health check
+		h.healthCheck,
 	)
 	return result, h.endpoint.ConnectionRefusals, h.endpoint.IsEnabled()
 }
@@ -97,7 +98,6 @@ func (h *grpcBenchHarness) relayRequest(t *testing.T, method string, body []byte
 // once, long before the router's deadline: a node's own answer, not the router's timeout echoed.
 func TestRelayInnerDirect_GRPCProviderFaultsDisableTheEndpoint(t *testing.T) {
 	for _, code := range []codes.Code{
-		codes.Internal,
 		codes.DataLoss,
 		codes.DeadlineExceeded,
 		codes.Canceled,
@@ -123,6 +123,16 @@ func TestRelayInnerDirect_GRPCProviderFaultsDisableTheEndpoint(t *testing.T) {
 				"the node answered, so the reason is node-error, never unreachable")
 		})
 	}
+}
+
+func TestRelayInnerDirect_GRPCInternalOnRouterHealthCheck(t *testing.T) {
+	node := startGRPCNode(t, func(grpc.ServerStream) error {
+		return status.Error(codes.Internal, "health service unavailable")
+	})
+	h := newGRPCBenchHarness(t, node)
+	h.healthCheck = true
+	refusals, _ := h.relay(t)
+	require.EqualValues(t, 1, refusals)
 }
 
 // The caller's mistakes and "cannot serve here" answers never move the counter, however many come.
