@@ -119,6 +119,17 @@ var declaredDifferences = map[string]string{
 	"BCHT rest: spec row bitcoin.rest_inputs_missing_or_spent gives CHAIN_BITCOIN_VERIFY_ERROR where the Bitcoin family gives USER_INVALID_REQUEST (for example":     bitcoinRESTBroadcastDifference,
 	"BCHT rest: spec row bitcoin.rest_tx_decode_failed gives CHAIN_BITCOIN_DESERIALIZATION_ERROR where the Bitcoin family gives USER_INVALID_REQUEST (for example":   bitcoinRESTBroadcastDifference,
 
+	"KOII jsonrpc: spec row solana.long_term_words_under_invalid_request gives USER_INVALID_REQUEST where the Solana family gives NODE_REFUSED_REQUEST (for example":    solanaLongTermWordsUnderRequestErrorDifference,
+	"KOII jsonrpc: spec row solana.long_term_words_under_parse_error gives USER_PARSE_ERROR where the Solana family gives NODE_PARSE_ERROR (for example":                solanaLongTermWordsUnderRequestErrorDifference,
+	"KOIIT jsonrpc: spec row solana.long_term_words_under_invalid_request gives USER_INVALID_REQUEST where the Solana family gives NODE_REFUSED_REQUEST (for example":   solanaLongTermWordsUnderRequestErrorDifference,
+	"KOIIT jsonrpc: spec row solana.long_term_words_under_parse_error gives USER_PARSE_ERROR where the Solana family gives NODE_PARSE_ERROR (for example":               solanaLongTermWordsUnderRequestErrorDifference,
+	"SOLANA jsonrpc: spec row solana.long_term_words_under_invalid_request gives USER_INVALID_REQUEST where the Solana family gives NODE_REFUSED_REQUEST (for example":  solanaLongTermWordsUnderRequestErrorDifference,
+	"SOLANA jsonrpc: spec row solana.long_term_words_under_parse_error gives USER_PARSE_ERROR where the Solana family gives NODE_PARSE_ERROR (for example":              solanaLongTermWordsUnderRequestErrorDifference,
+	"SOLANAD jsonrpc: spec row solana.long_term_words_under_invalid_request gives USER_INVALID_REQUEST where the Solana family gives NODE_REFUSED_REQUEST (for example": solanaLongTermWordsUnderRequestErrorDifference,
+	"SOLANAD jsonrpc: spec row solana.long_term_words_under_parse_error gives USER_PARSE_ERROR where the Solana family gives NODE_PARSE_ERROR (for example":             solanaLongTermWordsUnderRequestErrorDifference,
+	"SOLANAT jsonrpc: spec row solana.long_term_words_under_invalid_request gives USER_INVALID_REQUEST where the Solana family gives NODE_REFUSED_REQUEST (for example": solanaLongTermWordsUnderRequestErrorDifference,
+	"SOLANAT jsonrpc: spec row solana.long_term_words_under_parse_error gives USER_PARSE_ERROR where the Solana family gives NODE_PARSE_ERROR (for example":             solanaLongTermWordsUnderRequestErrorDifference,
+
 	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_ancient_birth_block gives class C2/invalid where the Substrate family gives NODE_INTERNAL_ERROR (for example":               polkadotAuthorRefusalDifference,
 	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_ancient_birth_block gives class C2/invalid where the Substrate family gives UNKNOWN_ERROR (for example":                     polkadotAuthorRefusalDifference,
 	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_bad_format gives class C2/invalid where the Substrate family gives NODE_INTERNAL_ERROR (for example":                        polkadotAuthorRefusalDifference,
@@ -378,6 +389,17 @@ const stellarNotFoundDifference = "lava-specs #295: Horizon's not-found 404 on a
 // the rows leave lava-specs.
 const bitcoinRESTBroadcastDifference = "lava-specs #252: bitcoind's refusal in a 400 from POST /tx/send gets its JSON-RPC rows' " +
 	"verdict (C2) instead of USER_INVALID_REQUEST (C2); the router acts on it from stage all on"
+
+// solanaLongTermWordsUnderRequestErrorDifference is lava-specs #329's: SOLANA, and SOLANAT, SOLANAD,
+// KOII and KOIIT through their imports, read Solana's -32009 words ("missing in long-term storage")
+// under a node's -32700 or -32600 with the verdict the generic row gives that code, as #1019 does.
+// Since #956, main names those verdicts NODE_PARSE_ERROR and NODE_REFUSED_REQUEST. lava-specs keeps
+// the names the newest release registers, USER_PARSE_ERROR and USER_INVALID_REQUEST, because its CI
+// validates rows against that release. These declarations go stale when lava-specs renames the two
+// rows, once a release carries #956's names.
+const solanaLongTermWordsUnderRequestErrorDifference = "lava-specs #329: Solana's -32009 words under a node's -32700 or -32600 " +
+	"keep the names the newest release gives the generic verdicts (USER_PARSE_ERROR, USER_INVALID_REQUEST); " +
+	"main names them NODE_PARSE_ERROR and NODE_REFUSED_REQUEST since #956"
 
 // polkadotAuthorRefusalDifference is lava-specs #258's: POLKADOTASSETHUB, and POLKADOTASSETHUBP and
 // POLKADOTASSETHUBT through their imports, read polkadot-sdk's author RPC refusals to
