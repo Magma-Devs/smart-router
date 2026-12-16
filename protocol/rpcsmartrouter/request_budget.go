@@ -27,7 +27,7 @@ func withRequestClock(ctx context.Context, task relaycore.RelayStateSendInstruct
 }
 
 // requestClockOf is the clock a dispatch's context carries; zero when it carries none, as for the
-// router's own health check.
+// router's own init relays and probes (sendRelayWithRetries).
 func requestClockOf(ctx context.Context) requestClock {
 	clock, _ := ctx.Value(requestClockKey{}).(requestClock)
 	return clock
@@ -45,6 +45,22 @@ func windowOutlastsBudget(clock requestClock, window time.Duration) bool {
 		return false
 	}
 	return clock.windowStarts.Add(window).After(clock.budgetEnds)
+}
+
+// attemptCutClock is the clock windowOutlastsBudget reads for one attempt: the request's, with its
+// budget's end moved to when that end cuts the attempt (relayContext). A read's attempt runs on the
+// request's context, so the budget's end cuts it there. A write's delivery runs on, detached, and is
+// cut statefulDeliveryLinger after the request ends. A cross-validation straggler and a detached
+// deciding attempt (decidingAttemptContext) run to their own bound, so the budget's end cuts neither:
+// no clock is read for them, and a cut reads as it always did (MAG-6470).
+func attemptCutClock(clock requestClock, selection relaycore.Selection, detached bool) requestClock {
+	switch {
+	case detached, selection == relaycore.CrossValidation:
+		return requestClock{}
+	case selection == relaycore.Stateful && !clock.budgetEnds.IsZero():
+		clock.budgetEnds = clock.budgetEnds.Add(statefulDeliveryLinger)
+	}
+	return clock
 }
 
 // budgetCutCounts is the one reading of an attempt the request's budget may have cut short: it

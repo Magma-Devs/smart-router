@@ -129,6 +129,41 @@ func TestWindowOutlastsBudget(t *testing.T) {
 	}
 }
 
+// TestAttemptCutClock: an attempt's window is read against the moment the request's budget ending
+// cuts that attempt. A read's attempt is cut at the budget's end. A write's delivery is cut
+// statefulDeliveryLinger later. A cross-validation straggler and a detached deciding attempt run to
+// their own bound, so they carry no clock and a cut reads as it always did (MAG-6470).
+func TestAttemptCutClock(t *testing.T) {
+	starts := time.Unix(1_000, 0)
+	clock := requestClock{windowStarts: starts, budgetEnds: starts.Add(10 * time.Second)}
+	for _, tc := range []struct {
+		name      string
+		clock     requestClock
+		selection relaycore.Selection
+		detached  bool
+		want      requestClock
+	}{
+		{"a read's attempt is cut at the budget's end", clock, relaycore.Stateless, false, clock},
+		{
+			"a write's delivery is cut the linger after it", clock, relaycore.Stateful, false,
+			requestClock{windowStarts: starts, budgetEnds: clock.budgetEnds.Add(statefulDeliveryLinger)},
+		},
+		{"a write with no budget end known keeps none", requestClock{windowStarts: starts}, relaycore.Stateful, false, requestClock{windowStarts: starts}},
+		{"a cross-validation straggler runs to its own bound", clock, relaycore.CrossValidation, false, requestClock{}},
+		{"a detached deciding attempt runs to its own bound", clock, relaycore.Stateless, true, requestClock{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, attemptCutClock(tc.clock, tc.selection, tc.detached))
+		})
+	}
+
+	// A window that ends inside the linger after the budget's end: a read's attempt is cut before it
+	// ran out, a write's delivery after.
+	window := 10*time.Second + statefulDeliveryLinger/2
+	require.True(t, windowOutlastsBudget(attemptCutClock(clock, relaycore.Stateless, false), window))
+	require.False(t, windowOutlastsBudget(attemptCutClock(clock, relaycore.Stateful, false), window))
+}
+
 // TestBudgetCut_EveryReaderTakesTheSameReading: an attempt cancelled when the request stopped counts as
 // a hang only when the request stopped on its budget and the attempt's whole window lay within that
 // budget (budgetCutCounts). Endpoint health, the protocol-error count, relay_end's attempt (recorded,

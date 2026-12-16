@@ -508,8 +508,9 @@ func (sm *UnifiedRelayStateMachine) endOfRoadReason(err error) string {
 //
 // A write keeps the processing timeout's reading. Its deliveries are detached from the caller and run
 // on after the request ends, until the router cuts them off (statefulDeliveryLinger in rpcsmartrouter),
-// so the caller's deadline ends none of them. A delivery still silent at that cut-off is a hang, and
-// the write's outcome is unknown, as before. A write whose caller hung up still stops as CallerGone.
+// so the caller's deadline ends none of them. A delivery still silent at that cut-off is a hang when
+// its whole attempt window lay before the cut-off (MAG-6470), and the write's outcome is unknown, as
+// before. A write whose caller hung up still stops as CallerGone.
 //
 // The request ends when its deadline passes, read from the clock (budgetEnded), even before
 // processingCtx's own timer has run.

@@ -30,11 +30,18 @@ import (
 // function prove none of that wiring, so this drives the real dispatcher with an upstream that never
 // answers, ends the request on its budget, and reads every place the cut is counted: endpoint
 // health, the session's release, the per-endpoint metric, the protocol-error count, and relay_end's
-// attempt, while it is still out and once it has come back (MAG-6470).
+// attempt, while it is still out and once it has come back (MAG-6470). The budget's end cuts a write's
+// delivery a linger later, and a deciding attempt that runs on past its read not at all, so the
+// dispatcher reads each of those against its own cut (attemptCutClock).
 func TestSendRelayToDirectEndpoints_EveryReaderTakesTheSameReadingOfABudgetCut(t *testing.T) {
 	const provider = "provider@budget-cut-readers"
 	for _, tc := range []struct {
 		name string
+		// selection is the request's; the zero value is a read's.
+		selection relaycore.Selection
+		// deciding sends the attempt as a read's deciding attempt, which runs on past its read
+		// (decidingAttemptContext): only the router's end cuts it.
+		deciding bool
 		// clock is the dispatch's, for an attempt window of the given length.
 		clock       func(window time.Duration) relaycore.RelayStateSendInstructions
 		wantCounted bool
@@ -59,6 +66,25 @@ func TestSendRelayToDirectEndpoints_EveryReaderTakesTheSameReadingOfABudgetCut(t
 			name: "no clock on the dispatch: read as it always was",
 			clock: func(time.Duration) relaycore.RelayStateSendInstructions {
 				return relaycore.RelayStateSendInstructions{}
+			},
+			wantCounted: true,
+		},
+		{
+			name:      "a write's delivery, cut a linger after the budget, with its whole window before the cut",
+			selection: relaycore.Stateful,
+			clock: func(window time.Duration) relaycore.RelayStateSendInstructions {
+				starts := time.Now()
+				// The window runs past the budget's end, not past the cut a linger later.
+				return relaycore.RelayStateSendInstructions{WindowStarts: starts, BudgetEnds: starts.Add(window - statefulDeliveryLinger/2)}
+			},
+			wantCounted: true,
+		},
+		{
+			name:     "a deciding attempt that runs on past its read: the budget's end does not cut it",
+			deciding: true,
+			clock: func(window time.Duration) relaycore.RelayStateSendInstructions {
+				starts := time.Now()
+				return relaycore.RelayStateSendInstructions{WindowStarts: starts, BudgetEnds: starts.Add(window / 2)}
 			},
 			wantCounted: true,
 		},
@@ -113,7 +139,10 @@ func TestSendRelayToDirectEndpoints_EveryReaderTakesTheSameReadingOfABudgetCut(t
 			require.NoError(t, session.SetUsageForSession(0, nil, usedProviders, routersession.NewRouterKey(nil)))
 
 			relayProcessor := relaycore.NewRelayProcessor(ctx, nil, hubRESTMetrics, hubRESTMetrics,
-				&budgetCallSiteStateMachine{usedProviders: usedProviders, protocolMessage: protocolMsg})
+				&selectionStateMachine{
+					budgetCallSiteStateMachine: budgetCallSiteStateMachine{usedProviders: usedProviders, protocolMessage: protocolMsg},
+					selection:                  tc.selection,
+				})
 			// Set before the cut, as ProcessRelaySend sets it before the deferred cancel that ends the
 			// request's attempts.
 			relayProcessor.SetStopReason(relaycore.StopReasonProcessingTimeout)
@@ -129,6 +158,9 @@ func TestSendRelayToDirectEndpoints_EveryReaderTakesTheSameReadingOfABudgetCut(t
 				relayErrors:                relaycore.NewRelayErrorTally(),
 				smartRouterEndpointMetrics: metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{}),
 			}
+			serveCtx, endRouter := context.WithCancel(ctx)
+			defer endRouter()
+			rpcss.serveCtx = serveCtx
 			window, _ := rpcss.attemptClocks(protocolMsg)
 			const outFor = 100 * time.Millisecond
 			require.Greater(t, window, 2*outFor,
@@ -137,7 +169,11 @@ func TestSendRelayToDirectEndpoints_EveryReaderTakesTheSameReadingOfABudgetCut(t
 			cancelledBefore := endpointOutcomeCount(t, "rpc_endpoint_total_cancelled", provider)
 
 			start := time.Now()
-			relayCtx, cut := context.WithCancel(withRequestClock(ctx, tc.clock(window)))
+			dispatchCtx := withRequestClock(ctx, tc.clock(window))
+			if tc.deciding {
+				dispatchCtx = withDecidingDispatch(dispatchCtx)
+			}
+			relayCtx, cut := context.WithCancel(dispatchCtx)
 			defer cut()
 			require.NoError(t, rpcss.sendRelayToDirectEndpoints(relayCtx, sessions, protocolMsg, relayProcessor, nil, nil, common.CacheLookupReport{}))
 			select {
@@ -157,7 +193,10 @@ func TestSendRelayToDirectEndpoints_EveryReaderTakesTheSameReadingOfABudgetCut(t
 
 			time.Sleep(outFor)
 			cut() // the request's end, as ProcessRelaySend's deferred cancel
-			waitCtx, cancelWait := context.WithTimeout(ctx, 5*time.Second)
+			if tc.deciding {
+				endRouter() // the one cut a deciding attempt that ran on past its read gets
+			}
+			waitCtx, cancelWait := context.WithTimeout(ctx, 3*statefulDeliveryLinger)
 			defer cancelWait()
 			relayProcessor.WaitForResults(waitCtx)
 

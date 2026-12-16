@@ -4321,23 +4321,24 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 	// (decidingAttemptSlots); a deciding attempt that finds its provider's slot taken (another read
 	// took it since this one's gate was asked) goes out as an ordinary attempt, ending with its read.
 	decidingAttempt := isDecidingDispatch(ctx)
-	// Whether these attempts' window, from when the state machine asked for them, runs past the end of
-	// the request's budget. If it does, a cut at the budget's end comes before they were silent through
-	// their whole window, and does not count against them (budgetCutCounts, MAG-6470). Fixed here, for
-	// every reader: the attempt's own, its result's (relay_end and a write's unclear reason read a
-	// recorded attempt there), and its dispatch's (relay_end reads an attempt still out there).
-	windowOutlasts := windowOutlastsBudget(requestClockOf(ctx), relayTimeout)
-	if windowOutlasts {
-		for endpointAddress := range sessions {
-			relayProcessor.GetUsedProviders().MarkWindowOutlastsBudget(endpointAddress)
-		}
-	}
+	clock := requestClockOf(ctx)
 
 	// Launch goroutines for each direct RPC endpoint (parallel relay pattern)
 	for endpointAddress, sessionInfo := range sessions {
-		go func(endpointAddress string, sessionInfo *routersession.SessionInfo) {
+		// Taken before the attempt goes out, so its reading below knows whether the budget's end cuts it.
+		detached := decidingAttempt && rpcss.decidingSlots.take(endpointAddress)
+		// Whether this attempt's window, from when the state machine asked for it, runs past the moment
+		// the request's budget ending cuts it (attemptCutClock). If it does, that cut comes before the
+		// attempt was silent through its whole window, and does not count against it (budgetCutCounts,
+		// MAG-6470). Fixed here, for every reader: the attempt's own, its result's (relay_end and a
+		// write's unclear reason read a recorded attempt there), and its dispatch's (relay_end reads an
+		// attempt still out there).
+		windowOutlasts := windowOutlastsBudget(attemptCutClock(clock, selection, detached), relayTimeout)
+		if windowOutlasts {
+			relayProcessor.GetUsedProviders().MarkWindowOutlastsBudget(endpointAddress)
+		}
+		go func(endpointAddress string, sessionInfo *routersession.SessionInfo, detached, windowOutlasts bool) {
 			goroutineCtx, goroutineCtxCancel := relayContext(ctx, selection, statefulDeliveryLinger)
-			detached := decidingAttempt && rpcss.decidingSlots.take(endpointAddress)
 			if detached {
 				goroutineCtxCancel()
 				goroutineCtx, goroutineCtxCancel = rpcss.decidingAttemptContext(ctx)
@@ -4821,7 +4822,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 			}
 
 			// NOTE: Don't call Free() here - OnSessionDone/OnSessionFailure already do it!
-		}(endpointAddress, sessionInfo)
+		}(endpointAddress, sessionInfo, detached, windowOutlasts)
 	}
 
 	// NOTE: Don't call WaitForResults here!
