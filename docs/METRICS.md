@@ -430,7 +430,9 @@ What is in them:
 - **gRPC:** each channel, and each connection the channel opens by itself when it reconnects. Of a
   reconnect, the dial is not timed, and a TCP connect that fails is not counted. The failure shows in
   `rpc_endpoint_total_errored` when a relay needs the channel. A url the router tries in plain text
-  and then with TLS counts each try.
+  and then with TLS counts each try. A transaction write (`BroadcastTx`, `ExecuteTransaction`,
+  `SendBlockItem`) is sent on a connection of its own, which no channel holds: it counts as one
+  opened connection, its dial and TLS handshake timed.
 
 ```promql
 # share of a provider's HTTP requests that reused a connection
