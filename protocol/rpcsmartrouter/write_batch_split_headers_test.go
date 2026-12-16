@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
@@ -131,6 +132,46 @@ func TestWriteBatchSplit_TheRequestIsOneLatencySample(t *testing.T) {
 		}
 	}
 	require.EqualValues(t, 1, samples, "one sample for the client's request")
+}
+
+// A split batch is one client request on smartrouter_requests_outcome_total too (Part I R-D: one
+// relay_end, one increment of the per-request counter): sendWriteBatchSplit counts it once, from the
+// request's one event, and it counts answer only when both parts answered.
+func TestWriteBatchSplit_TheRequestIsCountedOnceOnTheOutcomeCounter(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	for _, b := range batchInterfaces {
+		readMethod := gjson.Get(b.read(`1`), "method").String()
+		for _, tc := range []struct {
+			name string
+			// readStatus, when set, is every upstream's status for the read, with an empty body.
+			readStatus int
+			answer     float64
+		}{
+			{"both parts answered", 0, 1},
+			{"the read part failed", http.StatusServiceUnavailable, 0},
+		} {
+			t.Run(b.name+"/"+tc.name, func(t *testing.T) {
+				counters := newOutcomeCounters(t)
+				upstreams := []*recordingUpstream{newRecordingUpstream(t, recordedAnswer), newRecordingUpstream(t, recordedAnswer)}
+				for _, upstream := range upstreams {
+					if tc.readStatus != 0 {
+						upstream.status[readMethod] = tc.readStatus
+					}
+				}
+				iface := writeIface(b.name+" batch", b.chainID, b.apiInterface, http.MethodPost, "/", b.body([]batchRequest{{id: `"r"`}, {write: true, id: `"w"`}}))
+				read := countedListenerRouter(t, counters, iface, upstreams[0].url, upstreams[1].url)()
+				require.Eventually(t, func() bool { return counters.sum(t, "smartrouter_requests_outcome_total", nil) >= 1 }, 5*time.Second, 10*time.Millisecond,
+					"counted: %d %s", read.status, read.body)
+				time.Sleep(100 * time.Millisecond)
+				require.Equal(t, 1.0, counters.sum(t, "smartrouter_requests_outcome_total", nil), "the client's request, counted once: %d %s", read.status, read.body)
+				require.Equal(t, tc.answer, counters.sum(t, "smartrouter_requests_outcome_total", map[string]string{"outcome": string(metrics.RequestOutcomeAnswer)}),
+					"answer only when both parts answered: %d %s", read.status, read.body)
+			})
+		}
+	}
 }
 
 // A split batch's reply names the client's whole batch in Router-User-Request-Type, its methods in
