@@ -39,6 +39,9 @@ type MetricsInterface interface {
 	// SetRelayNodeResultMetric counts a client read the provider answered with a result: the
 	// answers handleResponse does not meter as node errors, less the ones that are not reads.
 	SetRelayNodeResultMetric(chainId string, apiInterface string, providerAddress string, method string)
+	// SetProviderRefusalMetric counts a reply in which the provider refused the router itself: HTTP
+	// 401, 402 or 403 (MAG-5248 item 1).
+	SetProviderRefusalMetric(chainId string, apiInterface string, providerAddress string, status int)
 }
 
 // ChainIdAndApiInterfaceGetter interface
@@ -93,7 +96,7 @@ type ResultsSummary struct {
 	SpecialNodeErrors         int
 	ProtocolErrors            int
 	HasNonRetryableNodeError  bool // any node error with IsNonRetryable flag (umbrella — THE RETRY GATE)
-	HasNodeCapabilityRefusal  bool // any node error that says the node does not serve this request: IsNodeCapability, and on a REST read a 404, 405 or 501 only (refusesTheRequest)
+	HasNodeCapabilityRefusal  bool // any node error that says the node does not serve this method: IsNodeCapability; on JSON-RPC and Tendermint RPC not a refusal of the router, an unknown reply or a refused request; on a REST read a 404, 405 or 501 only (refusesTheRequest)
 	HasUnsupportedMethod      bool // subset of non-retryable, for caching decisions and zero-CU
 	HasPermanentProtocolError bool // any non-retryable protocol error (excluding epoch mismatch)
 	HasEpochMismatch          bool // any protocol error is epoch mismatch

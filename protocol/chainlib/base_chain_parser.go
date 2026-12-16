@@ -564,6 +564,21 @@ func (apip *BaseChainParser) defaultApiContainer(apiKey ApiKey) (*ApiContainer, 
 	return apiCont, nil
 }
 
+// DisabledMethodError is the parser's refusal of a request for a method the chain spec lists but
+// switches off (enabled: false), on every interface that parses one. Method is the spec entry's
+// name, one of a bounded set, and Err the refusal it wraps (common.APIDisabledError), word for word.
+// The router counts the refused request under Method on smartrouter_requests_outcome_total, as it
+// counts a gRPC call its gate refuses for a listed method (RejectedCallError), not as unparsed
+// (MAG-5250). A batch the parser refuses for one such element names that element.
+type DisabledMethodError struct {
+	Method string
+	Err    error
+}
+
+func (e *DisabledMethodError) Error() string { return e.Err.Error() }
+
+func (e *DisabledMethodError) Unwrap() error { return e.Err }
+
 // getSupportedApi fetches service api from spec by name
 func (apip *BaseChainParser) getSupportedApi(apiKey ApiKey) (*ApiContainer, error) {
 	// Guard that the GrpcChainParser instance exists
@@ -584,9 +599,13 @@ func (apip *BaseChainParser) getSupportedApi(apiKey ApiKey) (*ApiContainer, erro
 	}
 
 	// Return an error if api is disabled: common.APIDisabledError, which the JSON-RPC and Tendermint
-	// RPC listeners refuse with 400 and REQUEST_REFUSED (MAG-5247).
+	// RPC listeners refuse with 400 and REQUEST_REFUSED (MAG-5247), naming the method it switches off
+	// (DisabledMethodError).
 	if !apiCont.api.Enabled {
-		return nil, utils.FormatLog("api is disabled", common.APIDisabledError, []utils.Attribute{{Key: "apiKey", Value: apiKey}}, utils.LOG_INFO)
+		return nil, &DisabledMethodError{
+			Method: apiCont.api.Name,
+			Err:    utils.FormatLog("api is disabled", common.APIDisabledError, []utils.Attribute{{Key: "apiKey", Value: apiKey}}, utils.LOG_INFO),
+		}
 	}
 
 	return &apiCont, nil

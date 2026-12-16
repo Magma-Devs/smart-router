@@ -66,6 +66,12 @@ type failedReplyInterface struct {
 	// optimizer, when set, is the session manager's optimizer, so a test can count the samples the
 	// relays hand it.
 	optimizer routersession.ProviderOptimizer
+	// configure, when set, is called with the router before its listener starts, for a test that
+	// sets a part ServeRPCRequests would (the refusal path, MAG-6269).
+	configure func(server *RPCSmartRouterServer)
+	// keyOwner, when set, is every provider's key-owner, as the boot path sets it from the
+	// provider's key-owner field (MAG-6269).
+	keyOwner string
 	// crossValidationPolicies, when set, are the router's per-method cross-validation policies. A
 	// max-participants of primary or all counts the upstreams given here.
 	crossValidationPolicies []CrossValidationPolicyEntry
@@ -179,6 +185,7 @@ func startFailedReplyListenerWithTiers(t *testing.T, iface failedReplyInterface,
 		endpoints = append(endpoints, endpoint)
 		provider := routersession.NewConsumerSessionWithProvider(fmt.Sprintf("upstream-%d", i+1), []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
+		provider.KeyOwner = iface.keyOwner
 		if i < len(iface.groupLabels) {
 			provider.GroupLabel = iface.groupLabels[i]
 		}
@@ -220,6 +227,9 @@ func startFailedReplyListenerWithTiers(t *testing.T, iface failedReplyInterface,
 			key := endpointtip.Key(iface.chainID, iface.apiInterface, upstreamURL)
 			t.Cleanup(func() { endpointtip.Default().Remove(key) })
 		}
+	}
+	if iface.configure != nil {
+		iface.configure(server)
 	}
 	listener, err := chainlib.NewChainListener(ctx, rpcEndpoint, server, nil, logs, parser, nil, NewNoOpWSSubscriptionManager(iface.chainID, iface.apiInterface))
 	require.NoError(t, err)

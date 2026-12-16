@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -48,13 +49,23 @@ var chainErrorMappings = map[ChainFamily][]errorMapping{
 	ChainFamilyAptos: aptosServerErrorRows,
 	ChainFamilySolana: {
 		// Source: Solana RPC custom error codes (agave rpc-client-api/src/custom_error.rs)
-		{CodeEquals(-32001), RouterErrorChainStatePruned},                                        // "Block cleaned up, does not exist on node"
-		{CodeEquals(-32002), RouterErrorChainSolanaSimulationFailed},                             // "Transaction simulation failed"
-		{CodeEquals(-32003), RouterErrorChainSolanaSignatureVerifyFailed},                        // "Signature verification failure"
-		{CodeEquals(-32004), RouterErrorChainBlockNotFound},                                      // "Block not available for slot N"
-		{CodeEquals(-32005), RouterErrorNodeSolanaUnhealthy},                                     // "Node is unhealthy" / "Node is behind by N slots"
-		{CodeEquals(-32007), RouterErrorChainSolanaLedgerJump},                                   // "Slot skipped or missing"
-		{CodeEquals(-32009), RouterErrorChainSolanaMissingLongTerm},                              // "Slot missing in long-term storage"
+		{CodeEquals(-32001), RouterErrorChainStatePruned},                 // "Block cleaned up, does not exist on node"
+		{CodeEquals(-32002), RouterErrorChainSolanaSimulationFailed},      // "Transaction simulation failed"
+		{CodeEquals(-32003), RouterErrorChainSolanaSignatureVerifyFailed}, // "Signature verification failure"
+		{CodeEquals(-32004), RouterErrorChainBlockNotFound},               // "Block not available for slot N"
+		{CodeEquals(-32005), RouterErrorNodeSolanaUnhealthy},              // "Node is unhealthy" / "Node is behind by N slots"
+		{CodeEquals(-32007), RouterErrorChainSolanaLedgerJump},            // "Slot skipped or missing"
+		{CodeEquals(-32009), RouterErrorChainSolanaMissingLongTerm},       // "Slot missing in long-term storage"
+		// The words of -32009 under a JSON-RPC request error are the request's, not the node's: that
+		// message describes the request, and may quote it. agave serves JSON-RPC with jsonrpc-core 18,
+		// which answers a parameter it cannot parse with -32602 "Invalid params: invalid type: string
+		// \"<the parameter>\", expected u64." (core/src/types/params.rs:28). Each row gives the verdict
+		// the generic row for its code gives (MAG-6412). Only a text that also carries "blockhash not
+		// found" reads otherwise than it would without them: the row after these reads those words,
+		// and it gets the code's verdict here.
+		{CodeAndMessage(-32700, "missing in long-term storage"), RouterErrorNodeParseError},
+		{CodeAndMessage(-32600, "missing in long-term storage"), RouterErrorNodeRefusedRequest},
+		{CodeAndMessage(-32602, "missing in long-term storage"), RouterErrorUserInvalidParams},
 		{MessageContains("missing in long-term storage"), RouterErrorChainSolanaMissingLongTerm}, // message-based fallback
 		{CodeEquals(-32010), RouterErrorChainSolanaExcludedFromIndex},                            // "Excluded from account secondary indexes"
 		{CodeEquals(-32013), RouterErrorChainSolanaSignatureLengthMismatch},                      // "Signature length mismatch"
@@ -98,17 +109,33 @@ var chainErrorMappings = map[ChainFamily][]errorMapping{
 		// generic "block not found" row labelled it so before the catch-all below existed.
 		{CodeAndMessage(-8, "block not found"), RouterErrorChainBlockNotFound},
 		{CodeEquals(-8), RouterErrorChainBitcoinInvalidParameter},
+		// The -5 rows from here to "invalid address" read bitcoind's own sentence, which opens its
+		// message (bitcoindSentence): a -5 that quotes the request after words of its own is none of them.
+		//
 		// A transaction this node cannot look up because it keeps no transaction index, or has not
-		// finished building it: a node started with -txindex may answer.
-		{CodeAndMessage(-5, "use -txindex"), RouterErrorNodeDataNotHeld},
-		{CodeAndMessage(-5, "still in the process of being indexed"), RouterErrorNodeDataNotHeld},
-		{CodeAndMessage(-5, "block not found"), RouterErrorChainBlockNotFound},
-		{CodeAndMessage(-5, "block hash not found"), RouterErrorChainBlockNotFound}, // getrawtransaction with a block hash
-		{CodeAndMessage(-5, "no such"), RouterErrorChainTxNotFound},                 // getrawtransaction
-		{CodeAndMessage(-5, "transaction not in mempool"), RouterErrorChainTxNotFound},
-		// Zebra (Zcash) getrawtransaction: "Transaction not found in mempool or best chain". The
-		// generic "transaction not found" row labelled it so before the catch-all below existed.
-		{CodeAndMessage(-5, "transaction not found"), RouterErrorChainTxNotFound},
+		// finished building it: a node started with -txindex may answer. getrawtransaction's "No such
+		// mempool transaction. Use -txindex ..." and "... Blockchain transactions are still in the
+		// process of being indexed" (bitcoind v32.1 src/rpc/rawtransaction.cpp:340, :342).
+		{bitcoindSentence("No such", "use -txindex"), RouterErrorNodeDataNotHeld},
+		{bitcoindSentence("No such", "still in the process of being indexed"), RouterErrorNodeDataNotHeld},
+		// "Block not found": among others src/rpc/blockchain.cpp:187 (a hash_or_height argument), :695
+		// (getblockheader), :895 (getblock), :3038 (getblockfilter) and src/rpc/txoutproof.cpp:81
+		// (gettxoutproof); "Block not found in chain" (txoutproof.cpp:177, verifytxoutproof); Zebra's
+		// "block not found" (v8.0.0 zebra-rpc/src/methods.rs:2494, getrawtransaction with a block hash).
+		{bitcoindSentence("Block not found"), RouterErrorChainBlockNotFound},
+		// getrawtransaction with a block hash it does not know (rawtransaction.cpp:320).
+		{bitcoindSentence("Block hash not found"), RouterErrorChainBlockNotFound},
+		// getrawtransaction: "No such mempool or blockchain transaction", "No such transaction found
+		// in the provided block" (rawtransaction.cpp:338, :344, ". Use gettransaction for wallet
+		// transactions." after it at :346).
+		{bitcoindSentence("No such"), RouterErrorChainTxNotFound},
+		// getmempoolentry, getmempoolancestors, getmempooldescendants, getmempoolcluster
+		// (src/rpc/mempool.cpp:955, :807, :868, :920).
+		{bitcoindSentence("Transaction not in mempool"), RouterErrorChainTxNotFound},
+		// Zebra (Zcash) getrawtransaction: "Transaction not found in mempool or best chain" (v8.0.0
+		// zebra-rpc/src/methods.rs:1472, :2604). The generic "transaction not found" row labelled it
+		// so before the catch-all below existed.
+		{bitcoindSentence("Transaction not found"), RouterErrorChainTxNotFound},
 		// The one -5 the generic table already read as the caller's ("invalid address", e.g.
 		// verifymessage), kept as it was so this row changes nothing for it.
 		{CodeAndMessage(-5, "invalid address"), RouterErrorUserInvalidAddress},
@@ -130,7 +157,13 @@ var chainErrorMappings = map[ChainFamily][]errorMapping{
 		{MessageContains("account sequence mismatch"), RouterErrorChainInvalidSequence}, // Cosmos SDK x/auth
 		{MessageContains("insufficient fees"), RouterErrorChainInsufficientFee},         // Cosmos SDK x/auth plural
 		{MessageContains("insufficient fee"), RouterErrorChainInsufficientFee},          // Singular variant
-		// "account not found" is Cosmos SDK x/auth for a missing signer account.
+		// "account not found" anywhere in a message: a module's own error can carry it.
+		// Celestia's Fibre module (celestia-app v11) refuses a message whose signer has no
+		// escrow account with "escrow account not found for signer", which a simulate returns
+		// under Unknown, the gateway's 500 (reply_fixtures.json). x/auth's own words never
+		// match: a query for a missing account is "account <address> not found" under
+		// NotFound (NODE_DATA_NOT_HELD), and a signer with no account is refused with code 9,
+		// which cosmosTxRefusalRows read first (MAG-6429).
 		// Generic Tier-1 doesn't carry this matcher because EVM uses different
 		// phrasing and would false-match contract calls against unfunded addresses.
 		{MessageContains("account not found"), RouterErrorChainAccountNotFound},
@@ -190,8 +223,11 @@ var chainErrorMappings = map[ChainFamily][]errorMapping{
 		// block hash." is an id that is not a block hash, or a well-formed hash whose block number
 		// (its first 8 bytes, BlockId) is above this node's head: a node behind the others, asked for
 		// a new block. The router cannot tell which, so another provider is asked and none is blamed.
+		// The row recognises the reply, so it has its own verdict, CHAIN_TRON_BLOCK_HASH_NOT_HELD, with
+		// the flags NODE_UNRECOGNIZED_ERROR gave it: counted C3 ("behind") in the success rate, never
+		// R-G's unknown, which only an error no row recognises is.
 		{MessageRegex(`^(?:HTTP \d+: )?num must be non-positive number\.$`), RouterErrorUserInvalidParams},
-		{MessageRegex(`^(?:HTTP \d+: )?id must be legal block hash\.$`), RouterErrorNodeUnrecognizedError},
+		{MessageRegex(`^(?:HTTP \d+: )?id must be legal block hash\.$`), RouterErrorChainTronBlockHashNotHeld},
 		{MessageRegex(`^(?:HTTP \d+: )?class [\w.$]+ : `), RouterErrorNodeUnrecognizedError},
 	},
 	ChainFamilyNEAR: {
@@ -480,6 +516,23 @@ func restNodeSentencePattern(sentence string) string {
 	return `(?i)^(?:HTTP \d+: )?(?:rpc error: code = [A-Za-z]+ desc = )?` + regexp.QuoteMeta(sentence)
 }
 
+// bitcoindSentence matches one of bitcoind's own sentences under -5 (RPC_INVALID_ADDRESS_OR_KEY):
+// the message opens with sentence, in any case, behind the "HTTP <status>: " the router writes ahead
+// of a non-2xx reply's text or without it (bitcoind answers a JSON-RPC 1.0 request's error with 500),
+// and then holds each of words in turn. bitcoind writes these sentences as fixed text that opens the
+// message. Its other errors under -5 quote the request after words of their own ("Invalid Bitcoin
+// address: <output>", "'<expression>' is not a valid descriptor function", `Pubkey "<key>" must be a
+// hex string`: bitcoind v32.1 src/rpc/rawtransaction_util.cpp:135, src/script/descriptor.cpp:2794,
+// src/rpc/util.cpp:227), so a sentence inside such a quote is not read as the node's (MAG-6412), as
+// restNodeSentence reads a REST node's.
+func bitcoindSentence(sentence string, words ...string) ErrorMatcher {
+	pattern := `(?i)^(?:HTTP \d+: )?` + regexp.QuoteMeta(sentence)
+	for _, word := range words {
+		pattern += `.*` + regexp.QuoteMeta(word)
+	}
+	return codeAndMessageRegex(bitcoinRPCInvalidAddressOrKey, pattern)
+}
+
 // familyScopedMatcher is a generic row read only on the chains of some families: one node
 // software's wording, kept in the generic table so it keeps its place in the match order.
 // ClassifyError skips it on a chain of any other family.
@@ -643,13 +696,15 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 
 		// Standard JSON-RPC 2.0 codes
 		{CodeEquals(-32601), RouterErrorNodeMethodNotFound},
-		{CodeEquals(-32700), RouterErrorUserParseError},
-		// Alchemy refuses a method it does not serve with -32600 "Unsupported method: <m> on
-		// <NETWORK>", not -32601. That is the node describing its own surface, not a malformed
-		// request, so it must reach a peer that may serve the method instead of being returned.
-		// Scoped to -32600 so the phrase in a revert or other error body is not read as one.
-		{CodeAndMessage(-32600, "unsupported method"), RouterErrorNodeMethodNotSupported},
-		{CodeEquals(-32600), RouterErrorUserInvalidRequest},
+		// -32700 and -32600 from a node are not the caller's mistake (rulebook Part IV, Appendix C row
+		// 13; MAG-5248 item 4). The router parsed the request and checked its shape before sending
+		// it. Parsers differ, so a node that cannot parse it, like one that calls it invalid, cannot
+		// serve it here (C3): another provider is asked, and neither node is blamed. A vendor's -32600
+		// for a method it does not serve (Alchemy's "Unsupported method: <m> on <NETWORK>") needs no
+		// row of its own any more: every -32600 is now what that row made it, a node's refusal
+		// another provider may not share.
+		{CodeEquals(-32700), RouterErrorNodeParseError},
+		{CodeEquals(-32600), RouterErrorNodeRefusedRequest},
 		{CodeEquals(-32602), RouterErrorUserInvalidParams},
 		// CometBFT's -32603 "Internal error", by the reason in its data (MAG-5325; cometbft v0.38
 		// mempool/errors.go, rpc/core). None is the endpoint failing: the transaction is a
@@ -666,6 +721,16 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 		{cometBFTInternalError(`tx pre check: tx size is too big`), RouterErrorChainTxTooLarge},
 		{cometBFTInternalError(`height \d+ is not available, lowest height is`), RouterErrorChainStatePruned},
 		{cometBFTInternalError(`height \d+ must be less than or equal to the current blockchain height`), RouterErrorChainBlockNotFound},
+		// Cosmos SDK's answer to an abci_query for a height this node does not hold, inside an
+		// ordinary reply (baseapp CreateQueryContext, v0.47 to v0.53): its state for the height is
+		// pruned, a pruned row; or the height is past its own, a behind row. An abci_query that
+		// failed is the application's answer (MAG-5248 item 10) unless a row marks it so (rulebook
+		// Part I, Tendermint RPC: "unless a chain row marks its code as a not-found or behind row",
+		// C3): another node, an archive node or one further on, is asked and none is blamed. The
+		// SDK's own sentence under its own code, in codespace sdk, the same on every Cosmos SDK
+		// chain, as CometBFT's rows above are on every CometBFT chain (abciQueryHeightRefusal).
+		{abciQueryHeightRefusal(`18|38`, `failed to load state at height \d+; `), RouterErrorChainStatePruned},
+		{abciQueryHeightRefusal(`26`, `cannot query with height in the future`), RouterErrorChainBlockNotFound},
 		{cometBFTInternalError(`tx \([0-9A-Fa-f]*\) not found`), RouterErrorChainTxNotFound},
 		{cometBFTInternalError(`timed out waiting for tx to be included in a block`), RouterErrorNodeAborted},
 		// CometBFT's refusals of a WebSocket subscribe (rpc/core/events.go, libs/pubsub): the
@@ -745,31 +810,21 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 		// "method" to appear alongside the trigger phrase.
 		{MessageContains("method not found"), RouterErrorNodeMethodNotFound},
 		{MessageContains("method not supported"), RouterErrorNodeMethodNotSupported},
-		// A node that does not serve pending state answers a call tagged "pending" with this (Tatum on
-		// Hoodi, eth_call; MAG-5021). The method is on its surface and the block tag is not, so
-		// it is "can't serve here", the verdict Sui's FEATURE_UNAVAILABLE gets: a peer is asked and
-		// the endpoint is not blamed. Under the -32000 catch-all it was NODE_SERVER_ERROR, at fault,
-		// and those calls alone switched the URL off for every method. Matched on the text because
-		// the code says nothing here; the whole phrase is the scope, so no "method" word is needed.
-		// Not geth's "pending state is not available": that node serves pending and has none yet.
-		{MessageContains("pending state is not supported"), RouterErrorNodeMethodNotSupported},
+		// A vendor's own wording decides nothing outside a chain row (MAG-5248, decided 12 Nov). Two
+		// rows were removed here once an error no row reads stopped counting against the provider
+		// (items 2 and 3): Tatum's "pending state is not supported" (MAG-5021) and the generic
+		// "<method|rpc|endpoint|api> ... is not available". Without a row each is unknown: asked of
+		// another provider and not held against this one, which is what the rows were for.
 		{MessageContains("unknown method"), RouterErrorNodeMethodNotFound},
 		{MessageContains("method does not exist"), RouterErrorNodeMethodNotFound},
 		{MessageRegex(`(?i)method .* does not exist`), RouterErrorNodeMethodNotFound},
-		// "<keyword> ... is not available" — require a method/rpc/endpoint/api keyword
-		// in the same clause so chain-native messages like Solana's "Block is not
-		// available for slot N" or generic "data is not available for block" don't
-		// get pinned as unsupported method.
-		{MessageRegex(`(?i)\b(?:method|rpc|endpoint|api)\b[^,;.]*\bis not available\b`), RouterErrorNodeMethodNotSupported},
 		// "invalid method" — match only when the phrase is terminal, quoted, or
 		// followed by "name"/colon. This rejects "invalid method argument",
 		// "invalid method parameters", "invalid method signature", etc., which
 		// would otherwise send a user-input error to another provider.
 		{MessageRegex(`(?i)invalid method(?:\s*$|\s*[:'"]|\s+name\b)`), RouterErrorNodeMethodNotFound},
-		// Provider-disabled methods (e.g. QuickNode paid tier). Require "method"
-		// or "rpc" near the "blocked" token so unrelated firewall/proxy messages
-		// ("blocked external request") aren't misclassified.
-		{MessageRegex(`(?i)blocked[^,]*\b(?:method|rpc)\b|(?i)\b(?:method|rpc)\b[^,]*\bblocked\b`), RouterErrorNodeMethodNotSupported},
+		// QuickNode's "blocked method" row is gone with the -32000 catch-all (MAG-5248 vendor rows,
+		// item 2): its words fall to unknown, retried and not blamed.
 
 		// --- User input validation (Layer D) ---
 		// These must be ordered BEFORE the broader chain-transaction matchers so
@@ -793,24 +848,22 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 		{MessageContains("hex string has odd length"), RouterErrorUserInvalidHex}, // Geth
 		{MessageContains("invalid hex"), RouterErrorUserInvalidHex},
 
-		// Rate limiting. The two wording rows, "rate limit" and "too many requests" anywhere in a
-		// node's message on every chain, stay until the release that ships MAG-5248 items 2 and 3, so
-		// a vendor that words its rate limit so and has no row of its own is not scored or blamed for
-		// it in the meantime (MAG-5487). A node's "enhance_your_calm" is no rate limit: that HTTP/2
-		// signal is the transport's, read by the connection rows (stringConnectionFallbacks).
-		{MessageContains("rate limit"), RouterErrorNodeRateLimited},
-		// A 429 a gateway mirrors into the error body — of a 200, or of a reply on an open
-		// WebSocket connection, where no HTTP status reaches the transport layer. JSON-RPC's
-		// standard codes are negative and no chain this router serves defines 429, so the code
-		// is that mirror; "Too Many Requests" is its reason phrase (MAG-4165).
-		{CodeEquals(429), RouterErrorNodeRateLimited},
-		{MessageContains("too many requests"), RouterErrorNodeRateLimited},
+		// Rate limiting. A rate limit is read by the HTTP status (429, the prefix ahead of every row)
+		// and by a provider's own code and sentence together (the rows below). The wording rows,
+		// "rate limit" and "too many requests" anywhere in a node's message on every chain, and the
+		// 429 a gateway mirrors into a body's code (MAG-4165), are gone (MAG-5248 vendor rows, decided
+		// 12 Nov; Part I R-0.2): a vendor's words decide nothing outside a chain row, and since items 2
+		// and 3 an error no row reads is unknown, retried on another provider, not held against this
+		// one and not paused. Tatum's -16429 "Too many requests to upstream" under HTTP 200 is such an
+		// error (Omer, 15 Nov). A node's "enhance_your_calm" is no rate limit: that HTTP/2 signal is
+		// the transport's, read by the connection rows (stringConnectionFallbacks).
+		//
 		// proxyd, the gateway in front of many public OP-stack and Base endpoints, refuses a caller
 		// over its limit with -32016 "over rate limit" or -32017 "sender is over rate limit" inside
 		// an HTTP 200, also as a batch element or a WebSocket message, where no code reaches the
 		// classifier. Its own sentence, anchored at the start and read on EVM chains only, since
-		// Solana owns -32016 (MAG-5487). The wording rows above read it first while they stand; this
-		// row, and Ankr's below, decide once they go (MAG-5248).
+		// Solana owns -32016 (MAG-5487). With the wording rows gone (MAG-5248), this row and Ankr's
+		// below decide.
 		{onlyOn(MessageRegex(`^(?:HTTP \d+: )?(?:sender is )?over rate limit\b`), ChainFamilyEVM), RouterErrorNodeRateLimited},
 		// Providers that refuse a caller over its limit inside an HTTP 200 under a code of their own,
 		// read by the code and the provider's own sentence together, so neither decides alone
@@ -980,11 +1033,10 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 
 		// Node server/generic errors — broadest matchers last
 		{MessageContains("all attempts exhausted"), RouterErrorNodeServerError},
-		// -32000 is the EVM node software's server error. Another chain's node gives it meanings of
-		// its own, which that chain's rows read. One no row reads is unknown there: retried and not
-		// blamed under a 2xx, and read by its status under any other (MAG-5248 items 2 and 3,
-		// MAG-5489).
-		{onlyWhereEVMJSONRPC(CodeEquals(-32000)), RouterErrorNodeServerError},
+		// -32000 has no row of its own (MAG-5248 item 2, MAG-5489): it is the EVM node software's
+		// catch-all and other chains' nodes give it meanings of their own, which a chain's rows read.
+		// One no row reads is unknown: under a 2xx, asked of another provider and not held against
+		// this one (JSONRPCReplyVerdict); under any other status, decided by the status rows below.
 
 		// HTTP status matchers are appended by init() via httpStatusMessageMappings()
 	}),
@@ -1206,6 +1258,40 @@ var httpStatusRows = []struct {
 	{530, RouterErrorNodeServerError, RouterErrorNodeServerError},       // Origin DNS error
 }
 
+// jsonRPCStatusMessageMappings are the JSON-RPC table's status rows, read after every code and text
+// row, so a status decides a reply that carries no JSON-RPC error a row reads (rulebook Part IV,
+// 3.1 and Appendix C row 15; MAG-5248 item 6):
+//   - 401, 402 and 403: the provider refuses the router (C6), as on REST. JSONRPCReplyVerdict
+//     applies the same verdict whatever the body says (item 1);
+//   - 408: the provider gave up waiting for the request (C5), as on REST;
+//   - 409 with no chain row, and a bare 413 (the node's own size limit): cannot serve here (C3),
+//     NODE_UNRECOGNIZED_ERROR and NODE_REFUSED_REQUEST;
+//   - the shared rows (404, 405, 429, 500 to 504), as before. The Cloudflare 520 to 530 rows are not
+//     read on JSON-RPC (MAG-5248 vendor rows): every 5xx is read by its class below;
+//   - any other 4xx: cannot serve here (C3), retried and not blamed (NODE_UNRECOGNIZED_ERROR);
+//   - any other 5xx: a provider fault (C5), retried and blamed (NODE_UNLISTED_SERVER_ERROR).
+//
+// REST and gRPC keep the shared rows as they are.
+func jsonRPCStatusMessageMappings() []errorMapping {
+	mappings := []errorMapping{
+		{HTTPStatusContains(402), RouterErrorNodeAccessDenied},
+		{HTTPStatusContains(403), RouterErrorNodeAccessDenied},
+		{HTTPStatusContains(408), RouterErrorNodeServiceUnavailable},
+		{HTTPStatusContains(409), RouterErrorNodeUnrecognizedError},
+		{HTTPStatusContains(413), RouterErrorNodeRefusedRequest},
+	}
+	for _, row := range httpStatusRows {
+		if row.status >= 520 && row.status <= 530 {
+			continue
+		}
+		mappings = append(mappings, errorMapping{HTTPStatusContains(row.status), row.byMessage})
+	}
+	return append(mappings,
+		errorMapping{HTTPStatusInRange(400, 499), RouterErrorNodeUnrecognizedError},
+		errorMapping{HTTPStatusInRange(500, 599), RouterErrorNodeUnlistedServerError},
+	)
+}
+
 // httpStatusCodeMappings returns CodeEquals matchers for common HTTP error status codes.
 // These are used for REST transport where the error code is the HTTP status code itself.
 func httpStatusCodeMappings() []errorMapping {
@@ -1238,8 +1324,9 @@ func init() {
 	genericErrorMappings[TransportGRPC] = slices.Concat(cosmosTxRefusalRows, genericErrorMappings[TransportGRPC])
 	genericErrorMappings[TransportREST] = slices.Concat(restRefusalRows, genericErrorMappings[TransportREST])
 
-	// Append shared HTTP status message matchers to JSON-RPC transport
-	genericErrorMappings[TransportJsonRPC] = append(genericErrorMappings[TransportJsonRPC], httpStatusMessageMappings()...)
+	// JSON-RPC's status rows: a status the JSON-RPC sender wrote ahead of a reply's text ("HTTP 403:
+	// …") decides what no code or text row above read (jsonRPCStatusMessageMappings, MAG-5248).
+	genericErrorMappings[TransportJsonRPC] = append(genericErrorMappings[TransportJsonRPC], jsonRPCStatusMessageMappings()...)
 
 	// Append both CodeEquals and HTTPStatusContains matchers to REST transport, with a 5xx no
 	// status row names between them: every 5xx but 501 is a provider fault (rulebook Part V 3.1 P8),
@@ -1394,6 +1481,9 @@ type NodeErrorClassification struct {
 	// retryability — positive evidence that the endpoint is broken or unable to serve.
 	// See RouterError.EndpointAtFault; callers read this rather than re-deriving it.
 	IsNodeAtFault bool
+	// Unscored says why the reply leaves its provider's score untouched, or ScoredAsBefore
+	// (RouterError.Unscored, MAG-5248 round 3).
+	Unscored UnscoredReply
 }
 
 // ClassifyNodeErrorForRetry runs ClassifyError exactly once and derives the
@@ -1427,6 +1517,7 @@ func nodeErrorClassificationOf(c *RouterError) NodeErrorClassification {
 		IsDataScope:         c.SubCategory.IsDataScope(),
 		IsNodeCapability:    c.SubCategory.IsNodeCapability(),
 		IsNodeAtFault:       c.EndpointAtFault(),
+		Unscored:            c.Unscored(),
 	}
 }
 
@@ -1448,6 +1539,73 @@ func ApiInterfaceToTransport(apiInterface string) TransportType {
 // JSON-RPC reads the EVM node software's rows.
 func ClassifyError(connectionError *RouterError, chainFamily ChainFamily, transport TransportType, errorCode int, errorMessage string) *RouterError {
 	return ClassifyErrorIn(connectionError, FamilyScope(chainFamily), transport, errorCode, errorMessage)
+}
+
+// ChainRowVerdictIn is the verdict the chain's own family rows give an error's code and message (the
+// XRP rows that come first, then the family's Tier-2 table, as ClassifyErrorIn reads them), or nil
+// when none of them reads it. A verdict a chain row gave decides a JSON-RPC 5xx's retry by its body
+// (MAG-5248 item 5), where a generic row's verdict read from the body does not.
+func ChainRowVerdictIn(scope ChainScope, errorCode int, errorMessage string) *RouterError {
+	loweredMessage := strings.ToLower(errorMessage)
+	if scope.Family == ChainFamilyXRP {
+		for _, mapping := range xrpFirstRows {
+			if matchMapping(mapping.Matcher, errorCode, errorMessage, loweredMessage) {
+				return mapping.RouterError
+			}
+		}
+	}
+	fromApplication := applicationText(errorMessage)
+	for _, mapping := range chainErrorMappings[scope.Family] {
+		if fromApplication && speaksForTheNode(mapping.RouterError) {
+			continue
+		}
+		if matchMapping(mapping.Matcher, errorCode, errorMessage, loweredMessage) {
+			return mapping.RouterError
+		}
+	}
+	return nil
+}
+
+// rowsPendingInsideA5xx are the chain rows whose reading inside a JSON-RPC 5xx still waits
+// (ChainRowPendingInsideA5xx), each named by its family table's own matcher: Solana's -32010, waiting
+// for a ruling, a node that excludes the key from its account secondary indexes, where a provider that
+// indexes it may answer. Solana's -32009 is no longer held: since MAG-5279 its row is a retryable
+// not-found row, so inside a 5xx it fails over by its own verdict.
+var rowsPendingInsideA5xx = map[ChainFamily][]ErrorMatcher{
+	ChainFamilySolana: {
+		CodeEquals(-32010),
+	},
+}
+
+// ChainRowPendingInsideA5xx reports whether the chain's row for an error's code and message is one
+// whose reading inside a JSON-RPC 5xx waits (rowsPendingInsideA5xx, MAG-5248): there the status
+// decides the retry, as on main, so the relay fails over. Under a 2xx the row decides, as on main. A
+// held row is named by its family table's own matcher, so the verdict stays the chain's own, and it
+// holds a reply only where it is the row that reads it: a held row that matches gives the verdict the
+// family rows give the reply (ChainRowVerdictIn).
+func ChainRowPendingInsideA5xx(scope ChainScope, errorCode int, errorMessage string) bool {
+	held := rowsPendingInsideA5xx[scope.Family]
+	if len(held) == 0 {
+		return false
+	}
+	verdict := ChainRowVerdictIn(scope, errorCode, errorMessage)
+	if verdict == nil {
+		return false
+	}
+	loweredMessage := strings.ToLower(errorMessage)
+	for _, mapping := range chainErrorMappings[scope.Family] {
+		if mapping.RouterError == verdict && slices.ContainsFunc(held, sameErrorMatcher(mapping.Matcher)) &&
+			matchMapping(mapping.Matcher, errorCode, errorMessage, loweredMessage) {
+			return true
+		}
+	}
+	return false
+}
+
+// sameErrorMatcher reports, for a matcher, whether another is the same row's matcher: of the same
+// type with the same fields.
+func sameErrorMatcher(matcher ErrorMatcher) func(ErrorMatcher) bool {
+	return func(other ErrorMatcher) bool { return reflect.DeepEqual(matcher, other) }
 }
 
 // ClassifyErrorIn classifies an error into a RouterError for internal use (logging, metrics, endpoint health).

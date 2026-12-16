@@ -413,6 +413,15 @@ func (e *Endpoint) IsEnabled() bool {
 	return e.Enabled
 }
 
+// ConnectionRefusalCount returns ConnectionRefusals under the endpoint mutex, which every write of it
+// holds. A read that can overlap a relay still running goes through here: a request that ended on its
+// budget can leave an attempt that strikes its endpoint after the caller has the reply.
+func (e *Endpoint) ConnectionRefusalCount() uint64 {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.ConnectionRefusals
+}
+
 // EndpointHealthSnapshot is a consistent, point-in-time view of an endpoint's enable/recovery state
 // for read-only debug introspection (MAG-2202 /debug/endpoint-state). Captured under e.mu so a caller
 // never observes a half-applied MarkUnhealthy / RecordProbeVerdict transition. DisabledAt and
@@ -654,6 +663,38 @@ func (e *Endpoint) markUnhealthySince(at time.Time, reason EndpointDisableReason
 	}
 }
 
+// EjectForRefusal takes the endpoint out of rotation because the probe the router sent after a
+// refusal was refused too (rulebook Part I R-I, "Probe refused (401 / 402 / 403) → that URL is
+// ejected", MAG-6269). It reports whether this call took it out: an endpoint already out, for any
+// reason, keeps the reason it went out for.
+//
+// It does not touch ConnectionRefusals: a refusal never counts toward --bench-after ("refusals never
+// count toward N"). The way back is the fault ejection's: healthy polls, then the probation a probe
+// re-enable starts. An endpoint the probe let back in that is refused out again before a client
+// request proved it escalates the polls the next re-enable needs, as a fault flap does ("3, then 6,
+// then 12 after each new ejection").
+func (e *Endpoint) EjectForRefusal(at time.Time) (ejected bool) {
+	e.mu.Lock()
+	if !e.Enabled {
+		e.mu.Unlock()
+		return false
+	}
+	e.disableLocked(at, EndpointDisableAccessRefused)
+	if e.probeReenabled && e.reenableProbeFlaps < maxReenableProbeFlaps {
+		e.reenableProbeFlaps++
+	}
+	e.probeReenabled = false
+	addr, isDirect := e.NetworkAddress, e.IsDirectRPC()
+	e.mu.Unlock()
+
+	utils.FormatWarning("disabled unhealthy endpoint", nil,
+		utils.LogAttr("endpoint", metrics.NodeLogName("", addr)),
+		utils.LogAttr("disable_reason", EndpointDisableAccessRefused),
+		utils.LogAttr("is_direct_rpc", isDirect),
+	)
+	return true
+}
+
 // RecordProbeVerdict applies one probe-cycle health verdict to the endpoint's enable state — the
 // PROACTIVE re-enable half of the Topic E contract (the O1 win). It is the only probe-driven
 // transition; the relay path stays the fast disabler (MarkUnhealthy at MaxConsecutiveConnectionAttempts).
@@ -851,6 +892,10 @@ type ConsumerSessionsWithProvider struct {
 	// It rides on the provider record so it can be read off a session's Parent without an address-keyed lookup.
 	// Empty string means the implicit common.DefaultProviderGroup.
 	GroupLabel string
+	// KeyOwner is the provider's configured key-owner (RPCStaticProviderEndpoint.EffectiveKeyOwner):
+	// who can act when it refuses the router. Read by the refusal path (MAG-6269); empty reads as
+	// unknown.
+	KeyOwner string
 	// UnservedInternalPaths are internal paths the provider is configured to serve
 	// but has no endpoint for: every url there was refused at admission, or could
 	// not be connected. Set at construction, read-only after. Selection passes the

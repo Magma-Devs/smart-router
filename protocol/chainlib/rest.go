@@ -273,9 +273,10 @@ func (apip *RestChainParser) getSupportedApi(name, connectionType string) (*ApiC
 	}
 	api := apiCont.api
 
-	// Return an error if api is disabled
+	// Return an error if api is disabled, naming the spec's api (DisabledMethodError), not the path
+	// the caller wrote.
 	if !api.Enabled {
-		return nil, common.APIDisabledError
+		return nil, &DisabledMethodError{Method: api.Name, Err: common.APIDisabledError}
 	}
 
 	return apiCont, nil
@@ -588,6 +589,8 @@ func (apil *RestChainListener) newApp(ctx context.Context, cmdFlags common.Consu
 		logSafe:     rpcInterfaceMessages.RedactRESTSignedBytes,
 		answerError: answerMethodNotAllowed,
 		failed:      failed,
+		// A node's reply with no Content-Type is labelled by its body, not as JSON (MAG-6399).
+		untypedReplyContentType: restUntypedReplyContentType,
 	}))
 	// Catch the others
 	app.Use("/*", apil.relayHTTP(httpRelaySpec{
@@ -619,6 +622,8 @@ func (apil *RestChainListener) newApp(ctx context.Context, cmdFlags common.Consu
 		logModule:   "http in/out",
 		answerError: answerMethodNotAllowed,
 		failed:      failed,
+		// A node's reply with no Content-Type is labelled by its body, not as JSON (MAG-6399).
+		untypedReplyContentType: restUntypedReplyContentType,
 	}))
 
 	return app

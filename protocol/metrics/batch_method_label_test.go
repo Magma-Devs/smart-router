@@ -98,7 +98,7 @@ func TestBuildBatchSignature(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			signature, size, tooWide := buildBatchSignature(tc.apiName)
+			signature, size, tooWide := buildBatchSignature(tc.apiName, true)
 			require.Equal(t, tc.wantSignature, signature)
 			require.Equal(t, tc.wantSize, size)
 			require.Equal(t, tc.wantTooWide, tooWide)

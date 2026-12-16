@@ -206,7 +206,7 @@ func (apip *TendermintChainParser) ParseMsg(urlPath string, data []byte, connect
 }
 
 func (*TendermintChainParser) newBatchChainMessage(serviceApi *spectypes.Api, requestedBlock int64, earliestRequestedBlock int64, requestedHashes []string, msgs []rpcInterfaceMessages.JsonrpcMessage, apiCollection *spectypes.ApiCollection, usedDefaultValue bool, baseMessage chainproxy.BaseMessage) (*baseChainMessageContainer, error) {
-	return newRPCBatchChainMessage(serviceApi, requestedBlock, earliestRequestedBlock, requestedHashes, msgs, apiCollection, usedDefaultValue, baseMessage, rpcInterfaceMessages.CheckResponseErrorForTendermintBatch, GetParseDirective(serviceApi, apiCollection))
+	return newRPCBatchChainMessage(serviceApi, requestedBlock, earliestRequestedBlock, requestedHashes, msgs, apiCollection, usedDefaultValue, baseMessage, rpcInterfaceMessages.CheckResponseErrorForTendermintBatch, rpcInterfaceMessages.CheckTendermintBatchResponse, GetParseDirective(serviceApi, apiCollection))
 }
 
 func (*TendermintChainParser) newChainMessage(serviceApi *spectypes.Api, requestedBlock int64, requestedHashes []string, msg *rpcInterfaceMessages.TendermintrpcMessage, apiCollection *spectypes.ApiCollection, usedDefaultValue bool) *baseChainMessageContainer {
@@ -409,6 +409,9 @@ func (cp *tendermintRpcChainProxy) SendURI(ctx context.Context, nodeMessage *rpc
 	// set context with timeout
 	connectCtx, cancel := cp.CapTimeoutForSend(ctx, chainMessage)
 	defer cancel()
+	// A Tendermint URI check follows no redirect, as the relay of the same GET does not (MAG-5248
+	// item 7).
+	connectCtx = routersession.WithRedirectPolicy(connectCtx, routersession.RedirectsNever, cp.NodeUrl.AuthConfig.AuthQuery)
 
 	// create a new http request
 	req, err := http.NewRequestWithContext(connectCtx, http.MethodGet, cp.NodeUrl.AuthConfig.AddAuthPath(url), nil)
@@ -425,6 +428,9 @@ func (cp *tendermintRpcChainProxy) SendURI(ctx context.Context, nodeMessage *rpc
 	res, err := cp.doHTTP(ctx, req, nodeMessage.GetHeaders(), nodeMessage.GetDisableErrorHandling(), chainMessage.GetApi().Name, nil)
 	if err != nil {
 		return nil, err
+	}
+	if routersession.RedirectOrInformational(res.status) {
+		return nil, routersession.ErrRedirectNotFollowed
 	}
 
 	// The URI path answers like the JSON-RPC path: status 200 and no node headers, where the REST

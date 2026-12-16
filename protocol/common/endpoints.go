@@ -802,10 +802,26 @@ type RelayResult struct {
 	// several providers, so there it is an answer from the start, and counts toward the quorum as
 	// any other reply does.
 	IsNotFoundAnswer bool
+	// HasFailedBatchElement — the reply is a batch with at least one element that is not an answer,
+	// each element read as the sender reads one reply forwarded alone, and the sender did not file it
+	// as a node error: with --batch-node-error-on-any off a success masks its siblings, and under
+	// either value a write batch with an accepted element is an answer. A batch the sender files as a
+	// node error carries IsNodeError instead. Either way the batch is not sent again (Part I R-O), and
+	// is served as the node sent it, with the node-error header, and never cached (MAG-5061 item 3),
+	// the same under both values of the flag. A Tendermint abci_query's application error is an
+	// answer, as one abci_query is: a batch whose failed elements are all such errors sets NeverCached
+	// instead, and carries no header. The flag moves nothing on the provider and nothing reads it for
+	// counting: R-O's per-class side effects are BatchReading's (ticket 5248), and R-0.3 keeps a C2
+	// element from ever counting against it.
+	HasFailedBatchElement bool
 	// IsNodeAtFault — positive evidence the endpoint itself is broken or unable to serve, as
 	// opposed to answering truthfully about a request it cannot satisfy. This is what the
 	// endpoint-health counter reads; see RouterError.EndpointAtFault for why it is not Retryable.
 	IsNodeAtFault bool
+	// Unscored — the reply gives its provider no score sample at all, neither the success arm's
+	// positive one nor the failure arm's negative one, and says why (UnscoredReply, MAG-5248 round
+	// 3). ScoredAsBefore leaves the scoring to the fault-axis flags above.
+	Unscored UnscoredReply
 	// IsOwnVerdict — the sender filed this reply by rows that read its body: its interface's own
 	// rows (a GraphQL read, MAG-5121), a chain's write rows (a Sui write, MAG-4909), or the claim of
 	// a JSON REST 500 or a 5xx no status row names (ChainClaimsServerErrorReply). The
@@ -845,6 +861,28 @@ type RelayResult struct {
 	// check it could not run left nothing to prove the url serves the chain (MAG-5134). Its reply is
 	// served to the caller and never cached, by whichever path writes the cache.
 	FromUnverifiedURL bool
+	// NeverCached — the reply is an answer that must not be written to the cache: a Tendermint
+	// abci_query whose result.response.code is not 0 and that no chain row marks not found or behind
+	// (MAG-5248 item 10). The application said no, which is an answer, but another moment's state may
+	// say yes.
+	NeverCached bool
+	// BatchReading is a JSON-RPC or Tendermint RPC read batch's reply read element by element, each
+	// by its own verdict (rulebook Part I R-O; MAG-5248 item 8), when an element failed. The flags
+	// above are its worst element's verdict, the attempt's kind. The results manager files the reply
+	// under that verdict, as its sender read it, and the classes the other elements hold add their
+	// side effects once: a provider fault beside a rate limit still counts toward N
+	// (BatchReading.HoldsProviderFault), and a rate limit among answers is no attempt refused for rate,
+	// so the batch is not sent again for it (BatchReading.Mixed). Nil on every other reply.
+	BatchReading *BatchReading
+	// UnpairedReply is why the JSON-RPC sender found that this read's 2xx batch reply is not the
+	// batch's shape: its element count or ids are not the batch's (JSONRPCBatchReplyMismatch), as
+	// geth's array of one -32600 for a batch over its limit, an element under an id the batch did not
+	// send, or a short array of results. Rulebook Part I R-O makes that C5, the provider's fault,
+	// whatever the reply's elements say, and only the sender holds the batch it sent, so the results
+	// manager files it under NODE_MALFORMED_REPLY without reading the bytes (MAG-5248). The reply is
+	// still the node's, served when no provider answers (R-A, R-K). Nil on every other reply. Ticket
+	// 5279 sets the same field for a reply that does not pair with the ids the router sent.
+	UnpairedReply error
 	// ReplyCheck is the sender's record that it read Reply.Data for a node error and found none,
 	// so the results manager does not read a multi-megabyte reply a second time (MAG-5810). Set it
 	// with MarkReplyCheckedClean and read it with ReplyCheckedClean; a code path that copies a
@@ -922,6 +960,7 @@ func (rr *RelayResult) applyClassification(classification NodeErrorClassificatio
 	rr.IsDataScope = classification.IsDataScope
 	rr.IsNodeCapability = classification.IsNodeCapability
 	rr.IsNodeAtFault = classification.IsNodeAtFault
+	rr.Unscored = classification.Unscored
 }
 
 func (rr *RelayResult) GetReply() *pairingtypes.RelayReply {

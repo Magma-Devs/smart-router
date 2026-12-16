@@ -331,6 +331,19 @@ func TestJSONRPCFrameworkErrorReply_SaysCouldNotReadOnlyForA400(t *testing.T) {
 	}
 }
 
+// decodeRequestBody's refusals keep their status and sentence in the JSON-RPC reply.
+func TestJSONRPCFrameworkErrorReply_RequestBodyRefusalsKeepTheirSentence(t *testing.T) {
+	app := fiber.New()
+	fiberCtx := app.AcquireCtx(&fasthttp.RequestCtx{})
+	defer app.ReleaseCtx(fiberCtx)
+	for _, refusal := range []*fiber.Error{errRequestBodyCodingUnsupported, errRequestBodyNotDecoded} {
+		reply := jsonRPCFrameworkErrorReply(fiberCtx, refusal)
+		require.Equal(t, refusal.Code, reply.status, refusal.Message)
+		require.Equal(t, RouterReplyRequestRefused, reply.code, refusal.Message)
+		require.Equal(t, refusal.Message, reply.message)
+	}
+}
+
 // MAG-5247 (MAG-5061 item 1): a body over the size limit is the caller's to fix, so it gets 400 and
 // REQUEST_REFUSED, not fiber's plain-text 413. The framework refuses on the Content-Length alone,
 // before it reads any of the body, so the request is sent as its headers (sendRawHeaders).

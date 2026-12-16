@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -94,6 +95,9 @@ type SmartRouterMetricsManager struct {
 
 	// Incident group metrics
 	incidentNodeErrorsTotalMetric    *prometheus.CounterVec   // smartrouter_node_errors_total         {spec, apiInterface, provider_address, method}
+	providerRefusalsTotalMetric      *prometheus.CounterVec   // smartrouter_provider_refusals_total   {spec, apiInterface, provider_address, status}
+	providerAccessRefusedTotal       *prometheus.CounterVec   // smartrouter_provider_access_refused_total {spec, apiInterface, provider, url, source, status} (R-I, MAG-6269)
+	providerRefusalEpisode           *prometheus.GaugeVec     // smartrouter_provider_refusal_episode {spec, apiInterface, provider, key_owner, state} (R-I, MAG-6269)
 	incidentNodeResultsTotalMetric   *prometheus.CounterVec   // smartrouter_node_results_total        {spec, apiInterface, provider_address, method}
 	incidentRetriesTotalMetric       *prometheus.CounterVec   // smartrouter_retries_total             {spec, apiInterface, method}
 	incidentRetriesSuccessMetric     *prometheus.CounterVec   // smartrouter_retries_success_total     {spec, apiInterface, method}
@@ -187,6 +191,7 @@ type SmartRouterMetricsManager struct {
 	customerRequestsTotal   *prometheus.CounterVec   // smartrouter_customer_requests_total
 	customerRequestsFailed  *prometheus.CounterVec   // smartrouter_customer_requests_failed_total
 	customerEndToEndLatency *prometheus.HistogramVec // smartrouter_customer_end_to_end_latency_milliseconds
+	requestsOutcomeTotal    *prometheus.CounterVec   // smartrouter_requests_outcome_total
 	customerOverflow        *prometheus.CounterVec   // smartrouter_customer_overflow_total
 	customers               *batchSignatureRegistry
 
@@ -346,13 +351,13 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 	urlReasonLabels := append(slices.Clone(urlLabels), "reason")
 	m.endpointURLOutOfRotation = registerOrReuse(registerer, prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "rpc_endpoint_url_out_of_rotation",
-		Help: "1 while one node url of a provider is out of rotation, labelled with why: unreachable (requests got no answer), node-error (the node answered with its own failure), head-stalled (it answers, but its block stopped moving while another url moved on), unspecified (should not appear). A url out for two reasons has two series. The series exists only while the url is out. Written once per probe cycle. url and internal_path as rpc_endpoint_url_latest_block.",
+		Help: "1 while one node url of a provider is out of rotation, labelled with why: unreachable (requests got no answer), node-error (the node answered with its own failure), access-refused (the url refused the router, 401/402/403 or gRPC 7/16, and so did the probe sent at once), head-stalled (it answers, but its block stopped moving while another url moved on), unspecified (should not appear). A url out for two reasons has two series. The series exists only while the url is out. Written once per probe cycle. url and internal_path as rpc_endpoint_url_latest_block.",
 	}, urlReasonLabels))
 	// Not rpc_endpoint_url_out_of_rotation_total: OpenMetrics names a counter's family without
 	// _total, which would declare the gauge's name a second time and make the page invalid.
 	m.endpointURLOutOfRotationExits = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "rpc_endpoint_url_out_of_rotation_exits_total",
-		Help: "Times one node url of a provider went from in rotation to out, under the reason that took it out (one of rpc_endpoint_url_out_of_rotation's). Gaining a second reason while out adds nothing. Counts a hold shorter than a scrape too, which the gauge cannot show. Starts at 0 for unreachable, node-error and head-stalled.",
+		Help: "Times one node url of a provider went from in rotation to out, under the reason that took it out (one of rpc_endpoint_url_out_of_rotation's). Gaining a second reason while out adds nothing. Counts a hold shorter than a scrape too, which the gauge cannot show. Starts at 0 for unreachable, node-error, access-refused, head-stalled and verification-inconclusive.",
 	}, urlReasonLabels))
 
 	m.endpointFetchLatestFails = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -617,6 +622,21 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 		Name: "smartrouter_node_errors_total",
 		Help: "Total node errors received from RPC endpoints by the smart router.",
 	}, incidentProviderLabels), PanicOnRegisterFailure, AliasEndpointID)
+	m.providerRefusalsTotalMetric = registerAliased(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "smartrouter_provider_refusals_total",
+		Help: "Replies in which a provider refused the router itself (HTTP 401, 402 or 403: its key, plan or address), by provider and status. Reads and writes alike; the alert that a key is dead reads it.",
+	}, []string{"spec", "apiInterface", "provider_address", "status"}), PanicOnRegisterFailure, AliasEndpointID)
+	// The refusal path's counter and episode gauge, under the rulebook's names and labels (Part I
+	// R-I, Metric; MAG-6269). provider is the provider's configured name, with endpoint_id beside it
+	// as every per-provider family carries; url is the node url's fingerprint (URLFingerprint).
+	m.providerAccessRefusedTotal = registerAliased(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "smartrouter_provider_access_refused_total",
+		Help: "Replies in which one node url of a provider refused the router itself: HTTP 401, 402 or 403, or gRPC PERMISSION_DENIED (7) or UNAUTHENTICATED (16), whatever the body. source is the request that met it: client, poll, probe, boot, reverify or subscription. status is the HTTP status, or the gRPC code. Each opens or joins the provider's refusal episode (smartrouter_provider_refusal_episode).",
+	}, []string{"spec", "apiInterface", "provider", "url", "source", "status"}), PanicOnRegisterFailure, AliasProviderEndpointID)
+	m.providerRefusalEpisode = registerAliased(registerer, prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "smartrouter_provider_refusal_episode",
+		Help: "1 while a provider's refusal episode is open (state=open), and while one of its probes was refused in that episode (state=escalated). The series exists only while it is true. key_owner is the provider's configured key-owner: magma, customer or unknown. The warning alert reads state=open, the critical one state=escalated.",
+	}, []string{"spec", "apiInterface", "provider", "key_owner", "state"}), PanicOnRegisterFailure, AliasProviderEndpointID)
 	m.incidentNodeResultsTotalMetric = registerAliased(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "smartrouter_node_results_total",
 		Help: "Client reads an RPC endpoint answered with a result rather than a node error. Not counted: a stateful request (a write, broadcast to every provider), the router's own health check, and an attempt that got no answer.",
@@ -827,6 +847,14 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 		Name: "smartrouter_customer_requests_failed_total",
 		Help: "Client requests that ended in an error to the client, by the caller's customer-id header. Success rate = 1 - failed / smartrouter_customer_requests_total.",
 	}, customerRequestLabels))
+	// The per-request outcome counter (Part I R-D, MAG-5250): one increment per client request, by
+	// the class of the reply the client got, from R-D's closed list. It sits beside the two families
+	// above, which keep their meaning; whether they are retired, kept or dual-written is a release
+	// step (R-D).
+	m.requestsOutcomeTotal = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "smartrouter_requests_outcome_total",
+		Help: `Client requests, once each, by the class of the reply the client got (Part I R-D). outcome="answer": a node's answer, a null or empty one or a cache hit included, and a forwarded not-found reply (not_found="true"). caller_error and over_limit: the caller's own mistake (C2), outside the success rate. cannot_serve, throttled, provider_fault, access_refused, unknown: the node reply's class (C3 other than not found, C4, C5, C6, unrecognised), failures. router:<code>: the router's own reply; router:REQUEST_REFUSED and router:CLIENT_RATE_LIMITED refuse the client's own request and are outside the success rate, the others are failures. write_outcome: the write's Router-Write-Outcome, none on a read. client_gone="true": the client hung up first, outside the success rate. method="unparsed": refused before the method could be read, or a gRPC call the listener's gate refused for a method the spec does not list. Success rate = answer / (answer + failures). Cross-validated, subscribe and unsubscribe requests are not counted here, nor a gRPC subscription the gate refuses; a cross-validated request refused because only the caller's own cross-validation headers make it impossible is counted router:REQUEST_REFUSED, and a WebSocket frame over its connection's rate limit is counted router:CLIENT_RATE_LIMITED, whatever it holds.`,
+	}, []string{"spec", "apiInterface", "customer", "method", "outcome", "write_outcome", "write", "not_found", "client_gone"}))
 	m.customerEndToEndLatency = registerOrReuse(registerer, prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "smartrouter_customer_end_to_end_latency_milliseconds",
 		Help:    "End-to-end latency of successful client requests in milliseconds, by the caller's customer-id header. Use histogram_quantile() for percentiles.",
@@ -1759,6 +1787,53 @@ func (m *SmartRouterMetricsManager) SetRelayNodeErrorMetric(chainId string, apiI
 	incCounter(m.incidentNodeErrorsTotalMetric, chainId, apiInterface, providerAddress, m.normalizeMethodLabelFor(chainId, apiInterface, method))
 }
 
+// SetProviderRefusalMetric counts one reply in which a provider refused the router itself, HTTP 401,
+// 402 or 403 (rulebook class C6, MAG-5248 item 1), on smartrouter_provider_refusals_total.
+func (m *SmartRouterMetricsManager) SetProviderRefusalMetric(chainId string, apiInterface string, providerAddress string, status int) {
+	if m == nil {
+		return
+	}
+	incCounter(m.providerRefusalsTotalMetric, chainId, apiInterface, providerAddress, strconv.Itoa(status))
+}
+
+// RecordProviderAccessRefused counts one reply in which the node url endpointURL of provider refused
+// the router itself, on smartrouter_provider_access_refused_total (rulebook Part I R-I, MAG-6269).
+// source is client, poll, probe, boot, reverify or subscription; status the HTTP status, or the gRPC
+// code, as text.
+func (m *SmartRouterMetricsManager) RecordProviderAccessRefused(spec, apiInterface, provider, endpointURL, source, status string) {
+	if m == nil {
+		return
+	}
+	m.lock.RLock()
+	fingerprint, ok := m.urlFingerprints[endpointURL]
+	m.lock.RUnlock()
+	if !ok {
+		fingerprint = URLFingerprint(endpointURL)
+	}
+	incCounter(m.providerAccessRefusedTotal, spec, apiInterface, provider, fingerprint, source, status)
+}
+
+// The states of smartrouter_provider_refusal_episode.
+const (
+	RefusalEpisodeOpen      = "open"
+	RefusalEpisodeEscalated = "escalated"
+)
+
+// SetProviderRefusalEpisode publishes a provider's refusal episode: state=open is 1 while open is
+// true, state=escalated while escalated is; a state that is false has no series (MAG-6269).
+func (m *SmartRouterMetricsManager) SetProviderRefusalEpisode(spec, apiInterface, provider, keyOwner string, open, escalated bool) {
+	if m == nil || m.providerRefusalEpisode == nil {
+		return
+	}
+	for state, on := range map[string]bool{RefusalEpisodeOpen: open, RefusalEpisodeEscalated: escalated && open} {
+		if on {
+			m.providerRefusalEpisode.WithLabelValues(spec, apiInterface, provider, keyOwner, state).Set(1)
+		} else {
+			m.providerRefusalEpisode.DeleteLabelValues(spec, apiInterface, provider, keyOwner, state)
+		}
+	}
+}
+
 // SetRelayNodeResultMetric counts one client read an endpoint answered with a result, on
 // smartrouter_node_results_total. The relay processor decides what counts (handleResponse); this
 // only increments.
@@ -2329,14 +2404,25 @@ func (m *SmartRouterMetricsManager) SetCSMReportedProvidersCount(chainId, apiInt
 // request's final outcome in Success. It does not touch the per-endpoint families: those are
 // per attempt and owned by RecordDirectRelayEnd, and counting them here too would double count.
 //
-// Not counted: a request the router could not parse (no method — it never reached a chain call),
-// and each push on an open subscription (the subscribe request itself is counted).
+// It also counts the request on smartrouter_requests_outcome_total by the outcome the router set
+// (countRequestOutcome, MAG-5250).
+//
+// Not counted on the customer families: a request the router could not parse (no method — it never
+// reached a chain call), and each push on an open subscription (the subscribe request itself is
+// counted).
 func (m *SmartRouterMetricsManager) SetRelayMetrics(relayMetric *RelayMetrics, err error) {
-	if m == nil || relayMetric == nil || relayMetric.ApiMethod == "" || relayMetric.ApiMethod == SubscriptionDeliveryMethod {
+	if m == nil || relayMetric == nil || relayMetric.ApiMethod == SubscriptionDeliveryMethod {
 		return
 	}
 	spec, apiInterface := relayMetric.ChainID, relayMetric.APIType
+	if relayMetric.ApiMethod == "" {
+		m.countRequestOutcome(relayMetric, m.customerLabelWithoutAdmitting(spec, relayMetric.ProjectHash))
+		return
+	}
+	// One normalisation per request: it admits the customer into the per-spec budget, or counts one
+	// overflow, for every family that counts the request.
 	customer := m.normalizeCustomerLabel(spec, relayMetric.ProjectHash)
+	m.countRequestOutcome(relayMetric, customer)
 	method := m.normalizeMethodLabelFor(spec, apiInterface, relayMetric.ApiMethod)
 	incCounter(m.customerRequestsTotal, spec, apiInterface, customer, method)
 	if !relayMetric.Success {
@@ -2344,6 +2430,42 @@ func (m *SmartRouterMetricsManager) SetRelayMetrics(relayMetric *RelayMetrics, e
 		return
 	}
 	observeHistogram(m.customerEndToEndLatency, float64(relayMetric.Latency), spec, apiInterface, customer)
+}
+
+// countRequestOutcome counts the request once on smartrouter_requests_outcome_total (Part I R-D):
+// under the outcome the router set, with the write's outcome, whether the reply is a forwarded
+// not-found reply and whether the client hung up first. customer is the request's label, already
+// normalised (SetRelayMetrics). method is normalised as on smartrouter_customer_requests_total,
+// except an unlisted api named by URL, which is DefaultMethodRedacted, and a request refused before
+// its method could be read, which is UnparsedRequestMethod, or its RefusedMethod when the router
+// refused it after reading a method the chain spec lists. A request with no outcome, or one outside
+// R-D's closed list, is not counted.
+func (m *SmartRouterMetricsManager) countRequestOutcome(relayMetric *RelayMetrics, customer string) {
+	outcome := relayMetric.Outcome
+	if !requestOutcomes[outcome] {
+		return
+	}
+	spec, apiInterface := relayMetric.ChainID, relayMetric.APIType
+	var method string
+	switch {
+	case relayMetric.ApiMethod == "" && relayMetric.RefusedMethod != "":
+		method = m.normalizeMethodLabelFor(spec, apiInterface, relayMetric.RefusedMethod)
+	case relayMetric.ApiMethod == "":
+		method = UnparsedRequestMethod
+	case relayMetric.MethodWithheld:
+		method = DefaultMethodRedacted
+	default:
+		method = m.normalizeMethodLabelFor(spec, apiInterface, relayMetric.ApiMethod)
+	}
+	writeOutcome := relayMetric.WriteOutcome
+	switch writeOutcome {
+	case WriteOutcomeAccepted, WriteOutcomeRejected, WriteOutcomeNotSent, WriteOutcomeUnknown:
+	default:
+		writeOutcome = WriteOutcomeNone
+	}
+	notFound := relayMetric.NotFound && outcome == RequestOutcomeAnswer
+	incCounter(m.requestsOutcomeTotal, spec, apiInterface, customer, method, string(outcome), writeOutcome,
+		strconv.FormatBool(relayMetric.Write), strconv.FormatBool(notFound), strconv.FormatBool(relayMetric.ClientGone))
 }
 
 // SetBuildInfo publishes smartrouter_build_info{version, commit, spec_version} = 1. A second call
