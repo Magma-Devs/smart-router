@@ -587,9 +587,9 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	// This approach works for both single and batch requests.
 	// A UTF-8 byte order mark ahead of the request is not sent on: the router read the request
 	// without it (rpcInterfaceMessages.TrimUTF8BOM), and a node that refuses it, as geth does with
-	// -32700, would be blamed for bytes the router chose to read (MAG-5248, NODE_PARSE_ERROR is a
-	// node's -32700 to a request the router parsed as valid JSON). Every check below reads the same
-	// bytes the node gets.
+	// -32700, would turn down bytes the router chose to read (MAG-5248, NODE_PARSE_ERROR is a node's
+	// -32700 to a request the router parsed as valid JSON). Every check below reads the same bytes
+	// the node gets.
 	requestData := rpcInterfaceMessages.TrimUTF8BOM(d.originalRequestData)
 	if len(requestData) == 0 {
 		// Fallback: marshal the RPC message (should not happen in normal flow)
@@ -1071,7 +1071,7 @@ func classifyJSONRPCNodeErrorWithSpecRows(result *common.RelayResult, scope comm
 	// the body is a well-formed error of the interface, its code and message decide, through a row of
 	// the table, whatever the HTTP status"; the C3 row: "a 4xx no row recognises"). Until MAG-5248
 	// round 5 this pass also copied the status's node-capability flag on top of a row's verdict, so a
-	// 400, 409 or 422 whose body a row reads as the node's fault (-32603, -32700) was both the node's
+	// 400, 409 or 422 whose body a row reads as the node's fault (-32603) was both the node's
 	// capability and its fault: it ended a method the spec does not list on the first provider, and the
 	// availability gate excused it as an answer. MAG-2771 had added the copy to keep a 401, 404 or 405
 	// with a blaming body code out of the score; a 401 stays out as a refusal, by its status, and a 404

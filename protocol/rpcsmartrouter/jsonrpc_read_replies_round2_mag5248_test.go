@@ -326,3 +326,27 @@ func TestJSONRPCWrite_AStatusAloneNeverMakesTheNodesReplyARefusal_MAG5248(t *tes
 		})
 	}
 }
+
+// A node's -32700 to a write copy is C3, as its -32600 is (MAG-5248 item 4): parsers differ, so a node
+// may fail to read a write the router accepted, and a node that could not read it did not run it.
+// When every copy is answered so under a non-2xx, the node's reply goes back as it came, as
+// USER_PARSE_ERROR's did on main, and no provider is struck. Read as the node's fault, each copy
+// struck its provider and the write was unknown.
+func TestJSONRPCWrite_ANodesParseErrorIsItsAnswerAndStrikesNoProvider_MAG5248(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	benchAfter(t, 50)
+	const parseError = `{"jsonrpc":"2.0","id":77,"error":{"code":-32700,"message":"Parse error"}}`
+	send, endpoints := startFailedReplyRouterWithEndpoints(t, evmWrite,
+		answeringUpstream(t, http.StatusBadRequest, parseError, "application/json"),
+		answeringUpstream(t, http.StatusBadRequest, parseError, "application/json"))
+	read := send()
+	require.Equal(t, http.StatusBadRequest, read.status, "the node's status")
+	require.JSONEq(t, parseError, read.body, "the client gets the node's reply")
+	require.Empty(t, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME), "no outcome is stated, as on main")
+	for _, endpoint := range endpoints {
+		require.Zero(t, endpoint.ConnectionRefusals, "the node's -32700 counts against no provider")
+	}
+}

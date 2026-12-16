@@ -518,12 +518,12 @@ func TestClassifyError_LayerDCodesHaveMatchers(t *testing.T) {
 // are classified as non-retryable but do NOT carry SubCategoryUnsupportedMethod
 // (which would zero out CU — providers should be paid for processing invalid input).
 func TestLayerDErrors_AreNonRetryable(t *testing.T) {
-	// A node's JSON-RPC parse error is not the caller's (MAG-5248 item 4): the node failed to read
-	// valid bytes, retried elsewhere and blamed.
+	// A node's JSON-RPC parse error is not the caller's (MAG-5248 item 4): parsers differ, so the node
+	// cannot serve the request here (C3), retried elsewhere and not blamed.
 	le := ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, -32700, "parse error")
 	assert.Equal(t, RouterErrorNodeParseError, le)
 	assert.True(t, le.Retryable)
-	assert.True(t, le.EndpointAtFault())
+	assert.False(t, le.EndpointAtFault())
 
 	// JSON-RPC invalid params → USER_INVALID_PARAMS → non-retryable
 	le = ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, -32602, "invalid params")

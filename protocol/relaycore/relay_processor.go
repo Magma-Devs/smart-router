@@ -707,9 +707,10 @@ func (rp *RelayProcessor) servesRESTRead() bool {
 //     files as capability only so that they are retried without blame, which RelayResult.Unscored
 //     names: the provider refusing the router (401, 402, 403: "retried elsewhere like any C6"), an
 //     unknown reply (a 1xx or 3xx, an error no row reads under a 2xx, a bare 400 or 409: rulebook
-//     R-G, retried like a fault) and a request the node turned down (-32600, a bare 413: C3, which
-//     another provider may accept). None of them says the method is not served. -32601, a "not
-//     supported" row and a bare 404, 405 or 501 still end the request, as on main.
+//     R-G, retried like a fault) and a request the node turned down or could not parse (-32600, a
+//     bare 413, -32700: C3, which another provider may accept). None of them says the method is not
+//     served. -32601, a "not supported" row and a bare 404, 405 or 501 still end the request, as on
+//     main.
 //   - Anywhere else, a REST broadcast included, a capability verdict, read by its flag, as on main.
 func refusesTheRequest(result common.RelayResult, apiInterface string, restRead bool) bool {
 	switch {

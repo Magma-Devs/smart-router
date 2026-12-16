@@ -31,7 +31,7 @@ func TestRefusesTheRequest_OnlyTheNodeRefusingTheMethod_MAG5248(t *testing.T) {
 		{"jsonrpc: a bare 501", spectypes.APIInterfaceJsonRPC, false, capability(common.ScoredAsBefore, http.StatusNotImplemented), true},
 		{"jsonrpc: 401, 402 or 403", spectypes.APIInterfaceJsonRPC, false, capability(common.UnscoredRefusal, http.StatusForbidden), false},
 		{"jsonrpc: an unknown reply", spectypes.APIInterfaceJsonRPC, false, capability(common.UnscoredUnknown, http.StatusMovedPermanently), false},
-		{"jsonrpc: -32600 or a bare 413", spectypes.APIInterfaceJsonRPC, false, capability(common.UnscoredCannotServe, http.StatusRequestEntityTooLarge), false},
+		{"jsonrpc: -32600, -32700 or a bare 413", spectypes.APIInterfaceJsonRPC, false, capability(common.UnscoredCannotServe, http.StatusRequestEntityTooLarge), false},
 		{"jsonrpc: not a capability verdict", spectypes.APIInterfaceJsonRPC, false, common.RelayResult{StatusCode: http.StatusInternalServerError}, false},
 		{"tendermintrpc: -32601", spectypes.APIInterfaceTendermintRPC, false, capability(common.ScoredAsBefore, http.StatusOK), true},
 		{"tendermintrpc: 401, 402 or 403", spectypes.APIInterfaceTendermintRPC, false, capability(common.UnscoredRefusal, http.StatusUnauthorized), false},

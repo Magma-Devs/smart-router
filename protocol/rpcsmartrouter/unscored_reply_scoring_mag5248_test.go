@@ -24,7 +24,8 @@ import (
 // TestJSONRPCRead_AnUnscoredReplyLeavesTheScoreUntouched_MAG5248 sends reads to a provider that
 // first fails one with a 500 (a fault: an availability sample of 0 and a consecutive error), then
 // answers every read with a reply that is not scored: an unknown reply (an unread -32000 under a 200,
-// a 301), a bare 400 (C3), a 401 (C6), or -32600 for a request the router sent well-formed (C3).
+// a 301), a bare 400 (C3), a 401 (C6), or -32600 or -32700 for a request the router sent well-formed
+// (C3).
 // Each read is served by the peer. The provider's score must stay exactly as the fault left it:
 // "'Not scored' means none: the score is untouched" (rulebook Part I, glossary; R-G; the class
 // table's scoring column). Before MAG-5248 round 3 these verdicts, all excused by the availability
@@ -52,6 +53,7 @@ func TestJSONRPCRead_AnUnscoredReplyLeavesTheScoreUntouched_MAG5248(t *testing.T
 		{"C3: a bare 400", refusalReply{http.StatusBadRequest, `bad`}},
 		{"C6: a 401", refusalReply{http.StatusUnauthorized, `{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"invalid api key"}}`}},
 		{"C3: -32600 for a well-formed request", refusalReply{http.StatusOK, `{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"Invalid Request"}}`}},
+		{"C3: -32700 for a request the router read as JSON", refusalReply{http.StatusOK, `{"jsonrpc":"2.0","id":1,"error":{"code":-32700,"message":"Parse error"}}`}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			withFreshRelayHoldoff(t)

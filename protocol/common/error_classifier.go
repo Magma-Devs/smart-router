@@ -689,11 +689,11 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 		{CodeEquals(-32601), RouterErrorNodeMethodNotFound},
 		// -32700 and -32600 from a node are not the caller's mistake (rulebook Part IV, Appendix C row
 		// 13; MAG-5248 item 4). The router parsed the request and checked its shape before sending
-		// it, so a node that cannot parse it failed (C5), and one that calls it invalid cannot serve
-		// it here (C3): either way another provider is asked. A vendor's -32600 for a method it does
-		// not serve (Alchemy's "Unsupported method: <m> on <NETWORK>") needs no row of its own any
-		// more: every -32600 is now what that row made it, a node's refusal another provider may not
-		// share.
+		// it. Parsers differ, so a node that cannot parse it, like one that calls it invalid, cannot
+		// serve it here (C3): another provider is asked, and neither node is blamed. A vendor's -32600
+		// for a method it does not serve (Alchemy's "Unsupported method: <m> on <NETWORK>") needs no
+		// row of its own any more: every -32600 is now what that row made it, a node's refusal
+		// another provider may not share.
 		{CodeEquals(-32700), RouterErrorNodeParseError},
 		{CodeEquals(-32600), RouterErrorNodeRefusedRequest},
 		{CodeEquals(-32602), RouterErrorUserInvalidParams},

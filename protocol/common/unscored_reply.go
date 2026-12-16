@@ -21,8 +21,8 @@ const (
 	// (C6, scored none). On REST NODE_ACCESS_DENIED also reads a 407, 426 or 451, which the bare-status
 	// table makes C3 ("any other 4xx"), scored none as well.
 	UnscoredRefusal
-	// UnscoredCannotServe: NODE_REFUSED_REQUEST, a request the router sent well-formed that the node
-	// turned down (C3, scored none).
+	// UnscoredCannotServe: NODE_REFUSED_REQUEST and NODE_PARSE_ERROR, a request the router sent
+	// well-formed that the node turned down or could not parse (C3, scored none).
 	UnscoredCannotServe
 )
 
@@ -36,7 +36,7 @@ func (le *RouterError) Unscored() UnscoredReply {
 		return UnscoredUnknown
 	case RouterErrorNodeUnauthorized, RouterErrorNodeAccessDenied:
 		return UnscoredRefusal
-	case RouterErrorNodeRefusedRequest:
+	case RouterErrorNodeRefusedRequest, RouterErrorNodeParseError:
 		return UnscoredCannotServe
 	}
 	return ScoredAsBefore

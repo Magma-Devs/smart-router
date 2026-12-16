@@ -51,9 +51,10 @@ func TestUnlistedMethod_OnlyTheNodeRefusingTheMethodEndsIt_MAG5248(t *testing.T)
 		// method is retried elsewhere like any C6 (main's stop also covers its 401 / 403 rows: that
 		// changes)").
 		{"401 with -32001", refusalReply{http.StatusUnauthorized, `{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"invalid api key"}}`}},
-		// -32600 and a bare 413 for a request the router parsed: C3, this node rejects what another
-		// accepts (Part IV §1), not a refusal of the method.
+		// -32600, -32700 and a bare 413 for a request the router parsed: C3, this node rejects what
+		// another accepts (Part IV §1), not a refusal of the method.
 		{"200 with -32600", refusalReply{http.StatusOK, `{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"Invalid Request"}}`}},
+		{"400 with -32700", refusalReply{http.StatusBadRequest, `{"jsonrpc":"2.0","id":1,"error":{"code":-32700,"message":"Parse error"}}`}},
 		// Alchemy's -32600 for a method it does not serve. Main read it by a vendor row as "not
 		// supported" and ended the request here; that row was removed (decided 12 Nov, section 3.3),
 		// so it is a -32600 like any other, and every provider is asked.
@@ -65,7 +66,6 @@ func TestUnlistedMethod_OnlyTheNodeRefusingTheMethodEndsIt_MAG5248(t *testing.T)
 		{"400 with -32603", faultUnder(http.StatusBadRequest)},
 		{"409 with -32603", faultUnder(http.StatusConflict)},
 		{"422 with -32603", faultUnder(http.StatusUnprocessableEntity)},
-		{"400 with -32700", refusalReply{http.StatusBadRequest, `{"jsonrpc":"2.0","id":1,"error":{"code":-32700,"message":"Parse error"}}`}},
 		// Control: a fault was always retried.
 		{"control: 500 with -32603", faultUnder(http.StatusInternalServerError)},
 	}
