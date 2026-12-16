@@ -27,6 +27,9 @@ func (romm *RelayProcessorMetricsMock) SetRelayNodeErrorMetric(chainId, apiInter
 func (romm *RelayProcessorMetricsMock) SetRelayNodeResultMetric(chainId, apiInterface, providerAddress, method string) {
 }
 
+func (romm *RelayProcessorMetricsMock) SetProviderRefusalMetric(chainId, apiInterface, providerAddress string, status int) {
+}
+
 func (romm *RelayProcessorMetricsMock) RecordHedgeRelaySent(chainId string, apiInterface string, method string) {
 }
 

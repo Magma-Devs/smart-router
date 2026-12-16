@@ -84,8 +84,11 @@ func TestARealUnmatchedRESTRequestIsLabelledByItsShape(t *testing.T) {
 // the reply's router-user-request-type (rpcsmartrouter_server.go, appendHeadersToRelayResult) and
 // the usage record's api_method (SendParsedRelay sets analytics.ApiMethod from it). Through the
 // real boot of a Tendermint RPC endpoint and a real URI GET: the name, the header and api_method are
-// main's, and so is the label, which no route word reshapes (boot registers none for Tendermint).
-func TestATendermintURIKeepsMainsNameHeaderAndLabel(t *testing.T) {
+// main's. The label keeps main's shape, which no route word reshapes (boot registers none for
+// Tendermint), cut to 64 bytes as every unlisted name off REST is (Part I line 904). Main labelled
+// this 70-byte name whole. On smartrouter_requests_outcome_total the same request is Default-REDACTED
+// (TestCustomerOutcome_AnUnlistedTendermintMethodIsCutInABodyAndWithheldInAURI).
+func TestATendermintURIKeepsMainsNameAndHeaderAndCutsItsLabel(t *testing.T) {
 	node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{}}`))
@@ -117,8 +120,10 @@ func TestATendermintURIKeepsMainsNameHeaderAndLabel(t *testing.T) {
 	require.Equal(t, name, header, "the client's router-user-request-type is main's api name")
 	require.Equal(t, name, analytics.ApiMethod, "the usage record's api_method is main's api name")
 
+	require.Greater(t, len(name), 64, "precondition: the name is longer than the cut")
 	labels := methodLabels(t, prometheus.DefaultGatherer, "COSMOSHUB", spectypes.APIInterfaceTendermintRPC)
-	require.True(t, labels[name], "the label follows main's rule, which keeps a name with no leading slash as it came; labels written: %v", labels)
+	require.True(t, labels[name[:64]], "the label is main's name, with no leading slash as it came, cut to 64 bytes; labels written: %v", labels)
+	require.False(t, labels[name], "the whole name is no label")
 }
 
 // A JSON-RPC body batch on Tendermint RPC whose first method is written as a path is a batch like any

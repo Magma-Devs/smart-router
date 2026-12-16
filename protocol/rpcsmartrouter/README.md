@@ -578,6 +578,22 @@ own headers are appended, the reply keeps only:
 | `Retry-After`, `Date` | a 429's wait is computed from them: an HTTP-date `Retry-After` is measured against the upstream's own `Date`. `Date` is kept for that reading; the HTTP response the client sees carries fasthttp's own |
 | headers the chain spec declares in the reply direction (`pass_reply`, `pass_both`, `pass_ignore`) | part of that chain's API contract: today the Cosmos block-height header and Aptos's eight ledger-state headers, pagination cursor included. Resolved for the whole API interface, not the matched collection: Aptos declares them on its GET collection, its nodes send them on POST too, and the Aptos Rust SDK fails a call that comes back without all seven |
 
+A REST upstream's reply that names no `Content-Type` is labelled by its body, where JSON-RPC,
+Tendermint RPC and GraphQL, which relay JSON bodies only, send `application/json`:
+
+| Body of a REST reply with no `Content-Type` | The client reads |
+| --- | --- |
+| any valid JSON value: an object, an array, a string, a number, `true`, `false` or `null`, a byte order mark ahead of it allowed | `application/json; charset=utf-8` |
+| any other valid UTF-8 | `text/plain; charset=utf-8` |
+| bytes that are not UTF-8 | `application/octet-stream` |
+| empty | no `Content-Type` |
+
+One reading serves a reply relayed as it came, a node error included, and a failed relay's reply.
+A `Content-Type` header with no value names no type, so the body is read. A relayed reply with a
+`Content-Encoding` other than `identity` and no `Content-Type` is not read, since its bytes are
+encoded: it keeps `application/json`. The rule is `restUntypedReplyContentType` in
+`protocol/chainlib/rest_reply_content_type.go` (MAG-6399).
+
 Everything else the upstream or its CDN sends — server and ray ids, its CORS policy, cookies,
 quota counters, product headers — is dropped, and so is any header an upstream sends under a
 name the router owns (`router-*`, `Provider-Latest-Block`,

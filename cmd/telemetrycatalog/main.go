@@ -123,6 +123,8 @@ var events = []func() (telemetrycatalog.Event, error){
 	routersession.ProviderReconnectedCatalogEvent,
 	rpcsmartrouter.ProviderReverifiedCatalogEvent,
 	routersession.ProviderUnblockedCatalogEvent,
+	// utils.FormatEvent: the refusal path's event (docs/REFUSAL-PATH.md).
+	rpcsmartrouter.AccessRefusedCatalogEvent,
 }
 
 // routerManagerCollectors builds a SmartRouterMetricsManager as the router does and returns what it
