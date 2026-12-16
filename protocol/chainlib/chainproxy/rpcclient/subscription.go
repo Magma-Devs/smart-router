@@ -203,6 +203,12 @@ type ClientSubscription struct {
 	// requestID is the id of the subscribe request that opened this subscription, as the
 	// handler's subsByRequestID keys it. Only the dispatch goroutine reads or writes it.
 	requestID string
+	// untagged marks a subscription whose pushes name no subscription (SubscribeFlat). Set
+	// before the subscribe is sent, and never changed.
+	untagged bool
+	// endOnNode is how the node is told to end this subscription once dispatch drops it
+	// (forgetClientSub), set by endUnclaimedSubscription before Unsubscribe; nil otherwise.
+	endOnNode *pendingNodeEnd
 
 	// The in channel receives notification values from client dispatcher.
 	in chan *JsonrpcMessage

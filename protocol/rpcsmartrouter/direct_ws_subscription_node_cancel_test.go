@@ -28,7 +28,9 @@ type cometBFTWSNode struct {
 	conns      int
 	subscribes map[string]int // per query
 	subs       map[string]cometBFTWSSubscription
-	writeMu    sync.Mutex
+	// refusal, when set, is the JSON-RPC error the node answers every subscribe with.
+	refusal map[string]any
+	writeMu sync.Mutex
 }
 
 type cometBFTWSSubscription struct {
@@ -67,6 +69,11 @@ func newCometBFTWSNode(t *testing.T) *cometBFTWSNode {
 			switch req.Method {
 			case "subscribe":
 				node.mu.Lock()
+				if refusal := node.refusal; refusal != nil {
+					node.mu.Unlock()
+					node.write(conn, map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": refusal})
+					continue
+				}
 				node.subscribes[req.Params.Query]++
 				node.subs[req.Params.Query] = cometBFTWSSubscription{conn: conn, requestID: req.ID}
 				node.mu.Unlock()
@@ -81,6 +88,13 @@ func newCometBFTWSNode(t *testing.T) *cometBFTWSNode {
 	}))
 	t.Cleanup(node.server.Close)
 	return node
+}
+
+// refuse makes the node answer every later subscribe with a JSON-RPC error.
+func (n *cometBFTWSNode) refuse(code int, message string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.refusal = map[string]any{"code": code, "message": message}
 }
 
 func (n *cometBFTWSNode) url() string { return "ws" + strings.TrimPrefix(n.server.URL, "http") }

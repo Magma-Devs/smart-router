@@ -235,61 +235,20 @@ func TestCheckResponseError_CosmosTransaction_SequenceMismatch(t *testing.T) {
 
 // TestCheckResponseError_CosmosTransaction_VariousErrorCodes tests various Cosmos transaction error codes
 func TestCheckResponseError_CosmosTransaction_VariousErrorCodes(t *testing.T) {
-	testCases := []struct {
-		name        string
-		code        int
-		rawLog      string
-		expectError bool
-	}{
-		{
-			name:        "Success (code=0)",
-			code:        0,
-			rawLog:      "[]",
-			expectError: false,
-		},
-		{
-			name:        "Invalid Signature (code=4)",
-			code:        4,
-			rawLog:      "signature verification failed",
-			expectError: true,
-		},
-		{
-			name:        "Out of Gas (code=11)",
-			code:        11,
-			rawLog:      "out of gas",
-			expectError: true,
-		},
-		{
-			name:        "Insufficient Fee (code=13)",
-			code:        13,
-			rawLog:      "insufficient fees",
-			expectError: true,
-		},
-		{
-			name:        "Invalid Transaction (code=18)",
-			code:        18,
-			rawLog:      "invalid transaction: must contain at least one message",
-			expectError: true,
-		},
-		{
-			name:        "TX Already in Cache (code=19)",
-			code:        19,
-			rawLog:      "tx already exists in cache",
-			expectError: true,
-		},
-		{
-			name:        "Sequence Mismatch (code=32)",
-			code:        32,
-			rawLog:      "account sequence mismatch",
-			expectError: true,
-		},
-	}
+	requireResponseErrors(t, RestMessage{Broadcast: true}, []responseErrorCase{
+		{name: "Success (code=0)", response: cosmosTxReply(0, "[]"), httpStatus: 200, expectedError: false},
+		{name: "Invalid Signature (code=4)", response: cosmosTxReply(4, "signature verification failed"), httpStatus: 200, expectedError: true, wantMessage: "signature verification failed"},
+		{name: "Out of Gas (code=11)", response: cosmosTxReply(11, "out of gas"), httpStatus: 200, expectedError: true, wantMessage: "out of gas"},
+		{name: "Insufficient Fee (code=13)", response: cosmosTxReply(13, "insufficient fees"), httpStatus: 200, expectedError: true, wantMessage: "insufficient fees"},
+		{name: "Invalid Transaction (code=18)", response: cosmosTxReply(18, "invalid transaction: must contain at least one message"), httpStatus: 200, expectedError: true, wantMessage: "invalid transaction: must contain at least one message"},
+		{name: "TX Already in Cache (code=19)", response: cosmosTxReply(19, "tx already exists in cache"), httpStatus: 200, expectedError: true, wantMessage: "tx already exists in cache"},
+		{name: "Sequence Mismatch (code=32)", response: cosmosTxReply(32, "account sequence mismatch"), httpStatus: 200, expectedError: true, wantMessage: "account sequence mismatch"},
+	})
+}
 
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			restMsg := RestMessage{Broadcast: true}
-
-			response := fmt.Sprintf(`{
+// cosmosTxReply is a Cosmos transaction reply carrying code and rawLog.
+func cosmosTxReply(code int, rawLog string) string {
+	return fmt.Sprintf(`{
 				"tx_response": {
 					"height": "12345",
 					"txhash": "ABC123DEF456",
@@ -299,13 +258,29 @@ func TestCheckResponseError_CosmosTransaction_VariousErrorCodes(t *testing.T) {
 					"gas_wanted": "200000",
 					"gas_used": "150000"
 				}
-			}`, tc.code, tc.rawLog)
+			}`, code, rawLog)
+}
 
-			hasError, errorMessage := restMsg.CheckResponseError([]byte(response), 200)
+// responseErrorCase is one reply CheckResponseError reads: its body and status, whether it is a
+// node error, and, when wantMessage is set, the error message it must give.
+type responseErrorCase struct {
+	name          string
+	response      string
+	httpStatus    int
+	expectedError bool
+	wantMessage   string
+}
 
-			require.Equal(t, tc.expectError, hasError, "Error detection mismatch for %s", tc.name)
-			if tc.expectError {
-				require.Equal(t, tc.rawLog, errorMessage, "Error message should match raw_log for %s", tc.name)
+// requireResponseErrors runs each case through restMsg's CheckResponseError: a broadcast's reply
+// (Broadcast set) or a read's, which reads a Cosmos transaction's code differently.
+func requireResponseErrors(t *testing.T, restMsg RestMessage, cases []responseErrorCase) {
+	t.Helper()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hasError, errorMessage := restMsg.CheckResponseError([]byte(tc.response), tc.httpStatus)
+			require.Equal(t, tc.expectedError, hasError, "Error detection mismatch for %s", tc.name)
+			if tc.wantMessage != "" {
+				require.Equal(t, tc.wantMessage, errorMessage, "Error message should match raw_log for %s", tc.name)
 			}
 		})
 	}
@@ -393,12 +368,7 @@ func TestCheckResponseError_HTTPStatusCodeVariations(t *testing.T) {
 
 // TestCheckResponseError_NonTransactionCalls tests non-transaction REST calls (regression)
 func TestCheckResponseError_NonTransactionCalls(t *testing.T) {
-	testCases := []struct {
-		name          string
-		response      string
-		httpStatus    int
-		expectedError bool
-	}{
+	requireResponseErrors(t, RestMessage{}, []responseErrorCase{
 		{
 			name: "Query Balance - Success",
 			response: `{
@@ -460,27 +430,12 @@ func TestCheckResponseError_NonTransactionCalls(t *testing.T) {
 			httpStatus:    200,
 			expectedError: false,
 		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			restMsg := RestMessage{}
-
-			hasError, _ := restMsg.CheckResponseError([]byte(tc.response), tc.httpStatus)
-
-			require.Equal(t, tc.expectedError, hasError, "Error detection mismatch for %s", tc.name)
-		})
-	}
+	})
 }
 
 // TestCheckResponseError_EdgeCases tests edge cases and malformed data
 func TestCheckResponseError_EdgeCases(t *testing.T) {
-	testCases := []struct {
-		name          string
-		response      string
-		httpStatus    int
-		expectedError bool
-	}{
+	requireResponseErrors(t, RestMessage{Broadcast: true}, []responseErrorCase{
 		{
 			name:          "Empty Response",
 			response:      "",
@@ -543,17 +498,7 @@ func TestCheckResponseError_EdgeCases(t *testing.T) {
 			httpStatus:    200,
 			expectedError: false, // Nested structure won't be parsed as tx_response
 		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			restMsg := RestMessage{Broadcast: true}
-
-			hasError, _ := restMsg.CheckResponseError([]byte(tc.response), tc.httpStatus)
-
-			require.Equal(t, tc.expectedError, hasError, "Error detection mismatch for %s", tc.name)
-		})
-	}
+	})
 }
 
 // TestCheckResponseError_RealWorldScenarios tests real-world response examples
@@ -1061,7 +1006,8 @@ func TestRestMessage_BlockModeOutcomeIsNoRefusal(t *testing.T) {
 
 // TestCheckResponseError_WriteReplyIsHTMLPage pins MAG-3971: on a write, a 2xx whose body is an HTML
 // page is a node error. Every other 2xx body stays a success, a binary one that starts with `<`, an empty one included (the normal
-// success of Ethereum Beacon's writes and Algorand's async submit), and a read is not affected.
+// success of Ethereum Beacon's writes and Algorand's async submit). A read keeps every body as its
+// answer, an HTML page included, unless its chain opted in (IsNotTheNodesAnswer, MAG-5254).
 func TestCheckResponseError_WriteReplyIsHTMLPage(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -1134,6 +1080,126 @@ func TestRestMessage_CheckResponseError_AptosServerError(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			_, message := RestMessage{SpecPath: "/transactions"}.CheckResponseError([]byte(tc.body), tc.status)
 			require.Equal(t, tc.want, message)
+		})
+	}
+}
+
+// A 2xx reply to a REST read is not the node's answer when the read's chain reads its answers as
+// JSON only (JSONAnswersOnly: the chain declared plain_text and the list does not name the method)
+// and the body is not valid JSON (rulebook Part V §3.1, R-D6; MAG-5254 item 2). Any valid JSON value
+// is an answer, a bare string included. On any other read every 2xx body is the answer, an HTML page
+// included, as a chain that stores documents serves them. A write, a broadcast, a status of 0 and a
+// non-2xx keep their own reading.
+func TestRestMessage_IsNotTheNodesAnswer_ARead(t *testing.T) {
+	cases := []struct {
+		name          string
+		status        int
+		body          string
+		notJSONAnswer bool // on a read whose chain reads only JSON answers
+	}{
+		{"a CDN challenge page", 200, "<!DOCTYPE html><title>Just a moment...</title>", true},
+		{"a maintenance page under a 203", 203, "<html><body>maintenance</body></html>", true},
+		{"a JSON object", 200, `{"block":{"header":{"height":"17"}}}`, false},
+		{"a JSON array", 200, `[1,2]`, false},
+		{"a bare JSON string (a txid)", 200, `"5a3e"`, false},
+		{"a JSON number", 200, `17`, false},
+		{"JSON true", 200, `true`, false},
+		{"JSON null", 200, `null`, false},
+		{"JSON after a byte order mark", 200, "\xef\xbb\xbf{\"a\":1}", false},
+		{"plain text (a block hash)", 200, "000000000000000000025a3e", true},
+		{"binary", 200, "\x00\x01\xff", true},
+		{"an empty body", 200, "", true},
+		{"whitespace", 200, " \n", true},
+		{"a 204: empty by protocol", 204, "", false},
+		{"a 205: empty by protocol", 205, "", false},
+		{"status 0: not set", 0, "<html></html>", false},
+		{"a 404 page is the status's to read", 404, "<html>404</html>", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			read := RestMessage{}
+			require.False(t, read.IsNotTheNodesAnswer([]byte(tc.body), tc.status), "a read of a chain that did not opt in keeps the body as its answer")
+			if tc.status >= 200 && tc.status < 300 {
+				hasError, _ := read.CheckResponseError([]byte(tc.body), tc.status)
+				require.False(t, hasError, "CheckResponseError agrees")
+			}
+
+			jsonOnly := RestMessage{JSONAnswersOnly: true}
+			require.Equal(t, tc.notJSONAnswer, jsonOnly.IsNotTheNodesAnswer([]byte(tc.body), tc.status), "a read whose chain reads only JSON")
+			if tc.status >= 200 && tc.status < 300 {
+				hasError, message := jsonOnly.CheckResponseError([]byte(tc.body), tc.status)
+				require.Equal(t, tc.notJSONAnswer, hasError, "CheckResponseError agrees")
+				if hasError {
+					require.Contains(t, message, "in place of the node's answer")
+				}
+			}
+
+			write := RestMessage{IsWrite: true, JSONAnswersOnly: true}
+			require.False(t, write.IsNotTheNodesAnswer([]byte(tc.body), tc.status), "a write is IsNotTheNodesWriteAnswer's")
+			broadcast := RestMessage{Broadcast: true, JSONAnswersOnly: true}
+			require.False(t, broadcast.IsNotTheNodesAnswer([]byte(tc.body), tc.status), "a broadcast is no read")
+		})
+	}
+}
+
+// A 2xx reply to a REST write is not the node's answer when it is an HTML page, on any chain
+// (MAG-3971), or, on a chain that reads its writes' answers as JSON only (JSONAnswersOnly: the chain
+// declared plain_text and the list does not name the write), when its body is not valid JSON, an
+// empty or plain-text one included (rulebook Part V R-D6; MAG-6260, decision 2 of MAG-5256). Any
+// valid JSON value is an answer, a bare string included. On any other chain an empty or plain-text
+// 2xx stays the answer: the normal success of Ethereum Beacon's and Algorand's writes, Esplora's and
+// Arweave's. CheckResponseError agrees, so the sender and the results manager read the reply alike.
+// A read and an unlisted broadcast keep their own reading.
+func TestRestMessage_IsNotTheNodesWriteAnswer(t *testing.T) {
+	const (
+		emptyBody = "empty body in place of the node's reply to a write"
+		notJSON   = "a body that is not JSON in place of the node's reply to a write"
+		htmlPage  = "HTML page in place of the node's reply to a write"
+	)
+	cases := []struct {
+		name         string
+		status       int
+		body         string
+		onAnyChain   bool   // not the node's answer to a write, whatever the chain declared
+		whereOptedIn bool   // not the node's answer to a write, on a chain that reads only JSON
+		reason       string // CheckResponseError's message for it, on a chain that reads only JSON
+	}{
+		{"an empty 200 (Beacon, Algorand async)", 200, "", false, true, emptyBody},
+		{"an empty 202", 202, "", false, true, emptyBody},
+		{"whitespace", 200, " \n\t ", false, true, emptyBody},
+		{"plain text OK (Arweave)", 200, "OK", false, true, notJSON},
+		{"plain text txid (Esplora)", 200, "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b", false, true, notJSON},
+		{"binary (Aptos BCS)", 202, "\x00\x01\xff", false, true, notJSON},
+		{"an HTML page", 200, "<html><body>Just a moment...</body></html>", true, true, htmlPage},
+		{"a bare JSON string (Stacks, Tezos, Cardano)", 202, `"0x5a3e"`, false, false, ""},
+		{"a JSON object", 201, `{"tx_status":"PENDING","hash":"ab"}`, false, false, ""},
+		{"JSON after a byte order mark", 200, "\xef\xbb\xbf{\"hash\":\"ab\"}", false, false, ""},
+		{"a 204: empty by protocol", 204, "", false, false, ""},
+		{"a 205: empty by protocol", 205, "", false, false, ""},
+		{"status 0: not set", 0, "", false, false, ""},
+		{"a 503 is the status's to read", 503, "", false, false, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			write := RestMessage{IsWrite: true}
+			require.Equal(t, tc.onAnyChain, write.IsNotTheNodesWriteAnswer([]byte(tc.body), tc.status), "a write of a chain that did not opt in")
+			if tc.status >= 200 && tc.status < 300 {
+				hasError, _ := write.CheckResponseError([]byte(tc.body), tc.status)
+				require.Equal(t, tc.onAnyChain, hasError, "CheckResponseError agrees")
+			}
+
+			jsonOnly := RestMessage{IsWrite: true, JSONAnswersOnly: true}
+			require.Equal(t, tc.whereOptedIn, jsonOnly.IsNotTheNodesWriteAnswer([]byte(tc.body), tc.status), "a write whose chain reads only JSON")
+			if tc.status >= 200 && tc.status < 300 {
+				hasError, message := jsonOnly.CheckResponseError([]byte(tc.body), tc.status)
+				require.Equal(t, tc.whereOptedIn, hasError, "CheckResponseError agrees")
+				require.Equal(t, tc.reason, message)
+			}
+
+			read := RestMessage{JSONAnswersOnly: true}
+			require.False(t, read.IsNotTheNodesWriteAnswer([]byte(tc.body), tc.status), "a read is IsNotTheNodesAnswer's")
+			broadcast := RestMessage{Broadcast: true, JSONAnswersOnly: true}
+			require.False(t, broadcast.IsNotTheNodesWriteAnswer([]byte(tc.body), tc.status), "a broadcast the spec does not list as a write keeps the rows' reading")
 		})
 	}
 }

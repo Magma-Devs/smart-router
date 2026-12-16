@@ -3,18 +3,32 @@ package rpcInterfaceMessages
 import (
 	"fmt"
 	"reflect"
+	"strings"
 
 	"github.com/goccy/go-json"
 
-	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcclient"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/utils"
+	"github.com/tidwall/gjson"
 )
 
 type TendermintrpcMessage struct {
 	JsonrpcMessage
 	Path string
+	// FromURI says the client sent the request as a GET URI, Path being its own path and query.
+	// It goes to the node as that GET, not rewritten into a JSON-RPC POST (MAG-5267). The router's
+	// own crafted requests set Path too, but never this.
+	FromURI bool `json:"-"`
+}
+
+// URIRequest returns the client's own path and query when the request came as a GET URI, without
+// the lone "?" the listener adds when the query is empty.
+func (tm *TendermintrpcMessage) URIRequest() (string, bool) {
+	if tm == nil || !tm.FromURI {
+		return "", false
+	}
+	return strings.TrimSuffix(tm.Path, "?"), true
 }
 
 // get msg hash byte array containing all the relevant information for a unique request. (headers / api / params)
@@ -70,6 +84,27 @@ func (jm TendermintrpcMessage) checkScannedResponse(scan jsonrpcScanResult, scan
 	return false, ""
 }
 
+// ABCIQueryMethod is CometBFT's abci_query, whose result.response carries the application's code.
+const ABCIQueryMethod = "abci_query"
+
+// ABCIQueryFailure returns the message a failed abci_query is read by (common.ABCIQueryFailureMessage)
+// when data, a reply to method, is abci_query's answer with a result.response.code other than 0, and
+// false for any other reply. Such an answer is the application's no, an answer (rulebook Part IV,
+// Appendix F row F2; MAG-5248 item 10), unless a chain row marks it not found or behind: the JSON-RPC
+// sender reads it through the rows (CheckResponseError still files it as a failure, so the rows see
+// it) and serves it as an answer, never cached, when no row says the node lacks the data.
+func ABCIQueryFailure(method string, data []byte) (string, bool) {
+	if method != ABCIQueryMethod {
+		return "", false
+	}
+	response := gjson.GetBytes(data, "result.response")
+	code := response.Get("code").Int()
+	if !response.Exists() || code == 0 {
+		return "", false
+	}
+	return common.ABCIQueryFailureMessage(response.Get("codespace").String(), int(code), response.Get("log").String()), true
+}
+
 // RPCError is the error object of a Tendermint JSON-RPC response, in the shape CometBFT's
 // rpc/jsonrpc/types.RPCError has (the only thing the router used that module for).
 type RPCError struct {
@@ -112,20 +147,6 @@ func GetTendermintRPCError(jsonError *rpcclient.JsonError) (*RPCError, error) {
 		Data:    errData,
 	}
 	return rpcError, nil
-}
-
-func ConvertErrorToRPCError(errString string, code int) *RPCError {
-	var rpcError *RPCError
-	unmarshalError := json.Unmarshal([]byte(errString), &rpcError)
-	if unmarshalError != nil || (rpcError.Data == "" && rpcError.Message == "") {
-		utils.FormatWarning("Failed unmarshalling error tendermintrpc", unmarshalError, utils.Attribute{Key: "err", Value: errString})
-		rpcError = &RPCError{
-			Code:    code,
-			Message: "Rpc Error",
-			Data:    errString,
-		}
-	}
-	return rpcError
 }
 
 type jsonrpcId interface {
@@ -194,28 +215,4 @@ func ConvertTendermintMsg(rpcMsg *rpcclient.JsonrpcMessage) (*RPCResponse, error
 	}
 
 	return msg, nil
-}
-
-func ConvertToTendermintError(errString string, inputInfo []byte) string {
-	var msg JsonrpcMessage
-	err := json.Unmarshal(inputInfo, &msg)
-	if err == nil {
-		id, errId := IdFromRawMessage(msg.ID)
-		if errId != nil {
-			utils.FormatError("error idFromRawMessage", errId)
-			return chainproxy.InternalErrorString
-		}
-		res, merr := json.Marshal(&RPCResponse{
-			JSONRPC: msg.Version,
-			ID:      id,
-			Error:   ConvertErrorToRPCError(errString, chainproxy.RouterErrorCode),
-		})
-		if merr != nil {
-			utils.FormatError("convertToTendermintError json.Marshal", merr)
-			return chainproxy.InternalErrorString
-		}
-		return string(res)
-	}
-	utils.FormatError("error convertToTendermintError", err)
-	return chainproxy.InternalErrorString
 }

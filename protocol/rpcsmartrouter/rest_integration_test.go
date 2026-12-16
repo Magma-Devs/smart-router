@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
@@ -18,7 +18,7 @@ import (
 
 func TestRESTRelay_GET_PathParameters(t *testing.T) {
 	ctx := context.Background()
-	chainParser, _, _, closeServer, endpoint, err := chainlib.CreateChainLibMocks(
+	chainParser, _, _, closeServer, endpoint, err := chainlibtest.CreateChainLibMocks(
 		ctx,
 		"COSMOSHUB",
 		spectypes.APIInterfaceRest,
@@ -67,7 +67,7 @@ func TestRESTRelay_GET_PathParameters(t *testing.T) {
 
 func TestRESTRelay_GET_QueryParameters(t *testing.T) {
 	ctx := context.Background()
-	chainParser, _, _, closeServer, endpoint, err := chainlib.CreateChainLibMocks(
+	chainParser, _, _, closeServer, endpoint, err := chainlibtest.CreateChainLibMocks(
 		ctx,
 		"COSMOSHUB",
 		spectypes.APIInterfaceRest,
@@ -117,7 +117,7 @@ func TestRESTRelay_GET_QueryParameters(t *testing.T) {
 
 func TestRESTRelay_POST_JSONBody(t *testing.T) {
 	ctx := context.Background()
-	chainParser, _, _, closeServer, endpoint, err := chainlib.CreateChainLibMocks(
+	chainParser, _, _, closeServer, endpoint, err := chainlibtest.CreateChainLibMocks(
 		ctx,
 		"COSMOSHUB",
 		spectypes.APIInterfaceRest,
@@ -166,7 +166,7 @@ func TestRESTRelay_POST_JSONBody(t *testing.T) {
 
 func TestRESTRelay_404_NotFound(t *testing.T) {
 	ctx := context.Background()
-	chainParser, _, _, closeServer, endpoint, err := chainlib.CreateChainLibMocks(
+	chainParser, _, _, closeServer, endpoint, err := chainlibtest.CreateChainLibMocks(
 		ctx,
 		"COSMOSHUB",
 		spectypes.APIInterfaceRest,
@@ -238,7 +238,7 @@ func sendRESTThroughMockUpstreamAs(t *testing.T, family common.ChainFamily, stat
 func sendRESTThroughMockUpstreamAt(t *testing.T, family common.ChainFamily, method, path string, requestBody []byte, status int, body string) *common.RelayResult {
 	t.Helper()
 	ctx := context.Background()
-	chainParser, _, _, closeServer, endpoint, err := chainlib.CreateChainLibMocks(
+	chainParser, _, _, closeServer, endpoint, err := chainlibtest.CreateChainLibMocks(
 		ctx,
 		"COSMOSHUB",
 		spectypes.APIInterfaceRest,
@@ -283,7 +283,7 @@ func sendRESTWriteAndCheck(t *testing.T, status int, body string) (*common.Relay
 func chainMessageCheck(t *testing.T, method, path string, requestBody []byte, result *common.RelayResult) bool {
 	t.Helper()
 	ctx := context.Background()
-	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, "COSMOSHUB", spectypes.APIInterfaceRest, http.HandlerFunc(http.NotFound), nil, "../../", nil)
+	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, "COSMOSHUB", spectypes.APIInterfaceRest, http.NotFound, nil, "../../", nil)
 	require.NoError(t, err)
 	t.Cleanup(closeServer)
 	chainMessage, err := chainParser.ParseMsg(path, requestBody, method, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
@@ -343,21 +343,37 @@ func TestRESTRelay_Write_OtherBodies200_AreSuccesses(t *testing.T) {
 	}
 }
 
-// TestRESTRelay_Read_EmptyOrHTML200_StaysASuccess: the MAG-3971 rule is for writes only. A read's
-// HTML 2xx is read as today, and so is its empty 2xx.
-func TestRESTRelay_Read_EmptyOrHTML200_StaysASuccess(t *testing.T) {
-	for name, body := range map[string]string{
-		"empty": "",
-		"html":  "<html><body>Please enable cookies.</body></html>",
-	} {
-		t.Run(name, func(t *testing.T) {
-			const path = "/cosmos/base/tendermint/v1beta1/blocks/17"
-			result := sendRESTThroughMockUpstreamAt(t, common.ChainFamilyUnknown, http.MethodGet, path, nil, http.StatusOK, body)
+// TestRESTRelay_Read_HTMLOrEmpty200_IsTheAnswerUntilTheChainOptsIn: a read's HTML or empty 2xx is
+// its answer, as on main, on a chain that declared no plain_text: a chain can serve stored HTML. Once
+// the chain declares plain_text (MAG-5254 item 2), a 2xx that is not JSON on a read the list does not
+// name is not the node's answer: a node error at fault, so another provider is asked. The sender and
+// the results manager read it alike.
+func TestRESTRelay_Read_HTMLOrEmpty200_IsTheAnswerUntilTheChainOptsIn(t *testing.T) {
+	const path = "/cosmos/base/tendermint/v1beta1/blocks/17"
+	bodies := map[string]string{"empty": "", "html": "<html><body>Please enable cookies.</body></html>"}
 
+	for name, body := range bodies {
+		t.Run(name+" on a chain that declared nothing", func(t *testing.T) {
+			result := sendRESTThroughMockUpstreamAt(t, common.ChainFamilyUnknown, http.MethodGet, path, nil, http.StatusOK, body)
 			assert.Equal(t, http.StatusOK, result.StatusCode)
 			assert.False(t, result.IsNodeError)
 			assert.False(t, chainMessageCheck(t, http.MethodGet, path, nil, result),
-				"the results manager must file a read's 2xx as a success too")
+				"the results manager must file it as a success too")
+		})
+	}
+
+	common.RegisterChainPlainText("COSMOSHUB", &spectypes.ErrorsSection{SchemaVersion: 1, PlainText: []string{}}, true)
+	t.Cleanup(func() { common.RegisterChainPlainText("COSMOSHUB", nil, false) })
+	for name, body := range bodies {
+		t.Run(name+" on a chain that declared plain_text", func(t *testing.T) {
+			result := sendRESTThroughMockUpstreamAt(t, common.ChainFamilyUnknown, http.MethodGet, path, nil, http.StatusOK, body)
+			assert.Equal(t, http.StatusOK, result.StatusCode)
+			assert.True(t, result.IsNodeError)
+			assert.False(t, result.IsNonRetryable)
+			assert.True(t, result.IsNodeAtFault, "a reply in place of the answer is the provider's fault")
+			assert.False(t, relayProvesEndpointHealthy(result))
+			assert.True(t, chainMessageCheck(t, http.MethodGet, path, nil, result),
+				"the results manager files it as a node error too")
 		})
 	}
 }
@@ -541,7 +557,7 @@ func TestRESTRelay_410_Pruned_IsRetriedElsewhere(t *testing.T) {
 
 func TestRESTRelay_429_RateLimit(t *testing.T) {
 	ctx := context.Background()
-	chainParser, _, _, closeServer, endpoint, err := chainlib.CreateChainLibMocks(
+	chainParser, _, _, closeServer, endpoint, err := chainlibtest.CreateChainLibMocks(
 		ctx,
 		"COSMOSHUB",
 		spectypes.APIInterfaceRest,
@@ -586,7 +602,7 @@ func TestRESTRelay_429_RateLimit(t *testing.T) {
 
 func TestRESTRelay_503_ServiceUnavailable(t *testing.T) {
 	ctx := context.Background()
-	chainParser, _, _, closeServer, endpoint, err := chainlib.CreateChainLibMocks(
+	chainParser, _, _, closeServer, endpoint, err := chainlibtest.CreateChainLibMocks(
 		ctx,
 		"COSMOSHUB",
 		spectypes.APIInterfaceRest,
@@ -635,7 +651,7 @@ func TestRESTRelay_503_ServiceUnavailable(t *testing.T) {
 // cosmossdk as pass_both) is kept under the upstream's spelling.
 func TestRESTRelay_ResponseHeaders(t *testing.T) {
 	ctx := context.Background()
-	chainParser, _, _, closeServer, endpoint, err := chainlib.CreateChainLibMocks(
+	chainParser, _, _, closeServer, endpoint, err := chainlibtest.CreateChainLibMocks(
 		ctx,
 		"COSMOSHUB",
 		spectypes.APIInterfaceRest,
@@ -705,7 +721,7 @@ func TestRESTRelay_ResponseHeaders(t *testing.T) {
 // NodeError the sender produced is preserved and returned to the client.
 func TestRESTRelay_501_NotImplemented_relayInnerDirect(t *testing.T) {
 	ctx := context.Background()
-	chainParser, _, _, closeServer, endpoint, err := chainlib.CreateChainLibMocks(
+	chainParser, _, _, closeServer, endpoint, err := chainlibtest.CreateChainLibMocks(
 		ctx,
 		"COSMOSHUB",
 		spectypes.APIInterfaceRest,
@@ -780,7 +796,7 @@ func TestRESTRelay_501_NotImplemented_relayInnerDirect(t *testing.T) {
 func relayInnerDirectREST(t *testing.T, status int, body string) (*common.RelayResult, error) {
 	t.Helper()
 	ctx := context.Background()
-	chainParser, _, _, closeServer, endpoint, err := chainlib.CreateChainLibMocks(
+	chainParser, _, _, closeServer, endpoint, err := chainlibtest.CreateChainLibMocks(
 		ctx,
 		"COSMOSHUB",
 		spectypes.APIInterfaceRest,
@@ -878,7 +894,7 @@ func TestRESTRelay_5xx_TransportPathUnchanged(t *testing.T) {
 // POST too: the directives are resolved for the whole API interface, and pass_ignore passes.
 func TestRESTRelay_AptosLedgerStateHeadersSurviveOnGETAndPOST(t *testing.T) {
 	ctx := context.Background()
-	chainParser, _, _, closeServer, endpoint, err := chainlib.CreateChainLibMocks(
+	chainParser, _, _, closeServer, endpoint, err := chainlibtest.CreateChainLibMocks(
 		ctx,
 		"APT1",
 		spectypes.APIInterfaceRest,

@@ -31,22 +31,28 @@ type stickyClaimsTestRegistry struct {
 	flushes int
 }
 
-func (s *stickyClaimsTestRegistry) Fetch(_ context.Context, chainID, apiInterface, service, stickyID string) (string, uint64, bool, error) {
+// stickyClaimsTestHold is how long this registry says it still holds a claim it returns.
+const stickyClaimsTestHold = 30 * time.Minute
+
+func (s *stickyClaimsTestRegistry) Fetch(_ context.Context, chainID, apiInterface, service, stickyID string) (string, uint64, time.Duration, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	provider, ok := s.claims[chainID+apiInterface+service+stickyID]
-	return provider, 1, ok, nil
+	if !ok {
+		return "", 0, 0, false, nil
+	}
+	return provider, 1, stickyClaimsTestHold, true, nil
 }
 
-func (s *stickyClaimsTestRegistry) PublishIfAbsent(_ context.Context, chainID, apiInterface, service, stickyID, provider string, epoch uint64, _ time.Duration) (string, uint64, error) {
+func (s *stickyClaimsTestRegistry) PublishIfAbsent(_ context.Context, chainID, apiInterface, service, stickyID, provider string, epoch uint64, _ time.Duration) (string, uint64, time.Duration, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	key := chainID + apiInterface + service + stickyID
 	if existing, ok := s.claims[key]; ok {
-		return existing, epoch, nil
+		return existing, epoch, stickyClaimsTestHold, false, nil
 	}
 	s.claims[key] = provider
-	return provider, epoch, nil
+	return provider, epoch, stickyClaimsTestHold, true, nil
 }
 
 func (s *stickyClaimsTestRegistry) CacheActive() bool { return s.active }

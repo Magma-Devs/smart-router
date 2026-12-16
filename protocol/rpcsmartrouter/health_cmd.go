@@ -14,7 +14,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy"
 	commonlib "github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
-	"github.com/magma-Devs/smart-router/protocol/statetracker"
+	"github.com/magma-Devs/smart-router/protocol/staticspec"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
 	"github.com/spf13/cobra"
@@ -281,6 +281,11 @@ func collectHealthProviders(args []string, includeBackup bool, inlineAuth common
 	if err := routersession.ValidateUniqueProviderNames(lists...); err != nil {
 		utils.FormatWarning("the router will REFUSE TO START on this config — probing it anyway", err)
 	}
+	// What boot does with the config's gRPC grpc-configs (MAG-5134), the same verdict
+	// (decideGRPCConfigs) over the same lists, backups included whether or not they are probed:
+	// each url it refuses or runs other than its config reads, each listener it does not start, and
+	// whether it starts at all. Every url is still probed.
+	reportGRPCConfigVerdict(lists, includeBackup)
 
 	var providers []healthProvider
 	for _, static := range lists {
@@ -294,6 +299,38 @@ func collectHealthProviders(args []string, includeBackup bool, inlineAuth common
 		}
 	}
 	return providers, nil
+}
+
+// reportGRPCConfigVerdict warns of what the router's boot does with the config's gRPC grpc-configs
+// (decideGRPCConfigs): a url it refuses, a url it runs other than its grpc-config reads. lists are
+// the provider lists read, the static one first, and the backup one when includeBackup; the backup
+// list is read here when it was not, since boot reads it.
+func reportGRPCConfigVerdict(lists [][]*routersession.RPCStaticProviderEndpoint, includeBackup bool) {
+	var static, backup []*routersession.RPCStaticProviderEndpoint
+	if len(lists) > 0 {
+		static = lists[0]
+	}
+	switch {
+	case includeBackup && len(lists) > 1:
+		backup = lists[1]
+	case !includeBackup && viper.IsSet(commonlib.BackupDirectRPCConfigName):
+		backup, _ = ParseStaticProviderEndpoints(viper.GetViper(), commonlib.BackupDirectRPCConfigName)
+	}
+	verdict := decideGRPCConfigs(static, backup)
+	for _, refusal := range verdict.refusals {
+		utils.FormatWarning("the router will refuse this gRPC node url for its grpc-config — probing it anyway", nil,
+			utils.LogAttr("chainID", refusal.ChainID),
+			utils.LogAttr("provider", refusal.Provider),
+			utils.LogAttr("endpoint", refusal.Endpoint),
+			utils.LogAttr("reason", refusal.Reason))
+	}
+	for _, warning := range verdict.warnings {
+		utils.FormatWarning("the router runs this gRPC node url other than its grpc-config reads", nil,
+			utils.LogAttr("chainID", warning.ChainID),
+			utils.LogAttr("provider", warning.Provider),
+			utils.LogAttr("endpoint", warning.Endpoint),
+			utils.LogAttr("reason", warning.Reason))
+	}
 }
 
 // runHealthProbes probes up to opts.concurrency providers at once and flattens their
@@ -407,7 +444,7 @@ func probeProvider(ctx context.Context, provider healthProvider, opts healthOpti
 	chainParser.SetSkipWebsocketVerification(opts.skipWebsocket)
 
 	rpcEndpoint := routersession.RPCEndpoint{ChainID: provider.chainID, ApiInterface: provider.apiInterface}
-	if err := statetracker.RegisterForSpecUpdatesOrSetStaticSpecsWithToken(ctx, chainParser, opts.staticSpecPaths, rpcEndpoint, opts.githubToken, opts.gitlabToken); err != nil {
+	if _, err := staticspec.Load(ctx, chainParser, opts.staticSpecPaths, rpcEndpoint, opts.githubToken, opts.gitlabToken); err != nil {
 		return rowsFromError(fmt.Errorf("load spec: %w", err))
 	}
 
@@ -421,10 +458,12 @@ func probeProvider(ctx context.Context, provider healthProvider, opts healthOpti
 
 	// The urls the router dials, generated per-path ones included, so health reports
 	// each one on its own path's checks, as admission judges it (MAG-4214).
+	// The provider's name names its urls in verification's log lines and errors.
 	endpoint := &routersession.RPCProviderEndpoint{
 		ChainID:      provider.chainID,
 		ApiInterface: provider.apiInterface,
 		NodeUrls:     dialedNodeUrls(provider.nodeUrls, chainParser, provider.apiInterface),
+		Name:         provider.name,
 	}
 	nodeUrlRouter, err := chainlib.NewNodeUrlRouterFactory(1, endpoint)
 	if err != nil {
@@ -561,6 +600,14 @@ func routerVerdict(v chainlib.NodeURLValidation, providerExcluded error) healthR
 	}
 	if len(v.ThrottledServices) > 0 {
 		reasons = append(reasons, "rate-limited or cut off by the deadline, not verified: "+strings.Join(v.ThrottledServices, ", "))
+	}
+	if v.Held != "" {
+		// Health verifies each provider on its own, and verification adds no definition to the chain's
+		// store, so this is the router's verdict on its first pass at boot. A later pass of the router
+		// reads the definitions its admitted urls of the chain gave (MAG-5134), and may then run these
+		// checks.
+		reasons = append(reasons, "held out of rotation, served only as a route's last url and never cached: no definition of the method these checks call ("+v.Held+
+			"), and health reads no other provider's; the router's first pass at boot holds the url too, and a later pass runs the checks with a definition an admitted url of the chain gave, if one has")
 	}
 	verdict.Reason = strings.Join(reasons, "; ")
 	return verdict

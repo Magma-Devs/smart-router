@@ -282,7 +282,7 @@ func (m *EndpointMonitor) runWake(done chan struct{}, urls []string, startedAt t
 		}(url)
 	}
 	wg.Wait()
-	utils.FormatInfo("wake burst finished",
+	utils.FormatDebug("wake burst finished",
 		utils.LogAttr("chainID", m.chainID),
 		utils.LogAttr("apiInterface", m.apiInterface),
 		utils.LogAttr("polled", polled.Load()),

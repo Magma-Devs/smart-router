@@ -34,15 +34,16 @@ func storeCreatedSubscription(t *testing.T, manager *DirectWSSubscriptionManager
 		upstreamID:       upstreamID,
 		clientRouterIDs:  make(map[string]string),
 		connectedClients: make(map[string]*common.SafeChannelSender[*pairingtypes.RelayReply]),
-		hashedParams:     hashedParams,
 		firstReply:       &pairingtypes.RelayReply{Data: firstReply},
 		ctx:              ctx,
 		cancel:           cancel,
 	}
-	activeSub.attachClientLocked(clientKey, routerID, sender)
+	activeSub.attachClientLocked(clientKey, subscriptionHolder(ctx, "10.0.0.1"), routerID, sender)
 	manager.lock.Lock()
-	manager.activeSubscriptions[hashedParams] = activeSub
-	manager.connectedClients[clientKey] = map[string]*common.SafeChannelSender[*pairingtypes.RelayReply]{hashedParams: sender}
+	// Through the manager's own registration, so this stays what a creator leaves behind: a
+	// subscription both findable by its key and joinable by its params.
+	key := manager.registerSubscriptionLocked(hashedParams, activeSub)
+	manager.connectedClients[clientKey] = map[string]*common.SafeChannelSender[*pairingtypes.RelayReply]{key: sender}
 	manager.lock.Unlock()
 	manager.totalSubscriptions.Add(1)
 	return activeSub
@@ -90,7 +91,7 @@ func TestDirectWS_PendingCheckJoinsASubscriptionStoredSinceTheActiveCheck(t *tes
 	joinerSender := common.NewSafeChannelSender(ctx, make(chan *pairingtypes.RelayReply, 10))
 
 	// The joiner's active check runs first and misses: nothing is stored yet.
-	reply, joined := manager.checkForActiveSubscriptionAndConnect(ctx, hashedParams, joinerKey, joinerSender, json.RawMessage("2"))
+	reply, joined := manager.checkForActiveSubscriptionAndConnect(ctx, hashedParams, joinerKey, subscriptionHolder(ctx, "10.0.0.2"), joinerSender, json.RawMessage("2"))
 	require.Nil(t, reply)
 	require.False(t, joined)
 
@@ -118,7 +119,7 @@ func TestDirectWS_PendingCheckJoinsASubscriptionStoredSinceTheActiveCheck(t *tes
 		"no pending entry may be registered for a subscription that is already active")
 
 	// Which is the join path StartSubscription takes on a true broadcast.
-	reply, joined = manager.checkForActiveSubscriptionAndConnect(ctx, hashedParams, joinerKey, joinerSender, json.RawMessage("2"))
+	reply, joined = manager.checkForActiveSubscriptionAndConnect(ctx, hashedParams, joinerKey, subscriptionHolder(ctx, "10.0.0.2"), joinerSender, json.RawMessage("2"))
 	require.True(t, joined)
 	require.NotNil(t, reply)
 

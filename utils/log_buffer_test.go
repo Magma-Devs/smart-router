@@ -8,6 +8,7 @@ import (
 	"time"
 
 	zerolog "github.com/rs/zerolog"
+	"github.com/stretchr/testify/require"
 )
 
 // resetDebugBuffer restores the debug-buffer package state to its disabled
@@ -222,4 +223,26 @@ func dump(recs [][]byte) string {
 		out += string(r)
 	}
 	return out
+}
+
+// The /debug/logs buffer records the lines at or above the configured level and every event, and
+// no line below the level: the level gate comes before every sink.
+func TestDebugLogBuffer_RecordsTheLinesAtOrAboveTheLevel(t *testing.T) {
+	captureLog(t, zerolog.InfoLevel, func() {
+		EnableDebugLogBuffer(100)
+		t.Cleanup(DisableDebugLogBuffer)
+		_ = FormatTrace("below-level trace line")
+		_ = FormatDebug("below-level debug line")
+		_ = FormatInfo("at-level info line")
+		_ = FormatWarning("above-level warning line", nil)
+		LogEvent("test_end", testEvent{})
+	})
+	var messages []string
+	for _, record := range ReadDebugLogBuffer("", time.Time{}, time.Time{}, 0) {
+		var line map[string]any
+		require.NoError(t, json.Unmarshal(record, &line))
+		message, _ := line["message"].(string)
+		messages = append(messages, message)
+	}
+	require.Equal(t, []string{"at-level info line", "above-level warning line", "test_end"}, messages)
 }

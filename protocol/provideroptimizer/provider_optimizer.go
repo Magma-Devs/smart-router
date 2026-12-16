@@ -39,6 +39,9 @@ type cacheInf interface {
 	// Clear empties the cache. Used by ResetState to discard future-dated entries
 	// after a debug clock reset so that real-time samples are no longer rejected.
 	Clear()
+	// Wait blocks until every write still in the cache's buffer is applied. Used by
+	// WaitForPendingWrites.
+	Wait()
 }
 
 type consumerOptimizerQoSClientInf interface {
@@ -868,17 +871,6 @@ func (s *relayTimeWindows) median(providerAddress string) (median time.Time, ok 
 	return window.median()
 }
 
-// size reports how many samples the provider's window holds.
-func (s *relayTimeWindows) size(providerAddress string) int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	window, found := s.windows[providerAddress]
-	if !found {
-		return 0
-	}
-	return len(window.times)
-}
-
 // Clear drops every window.
 func (s *relayTimeWindows) Clear() {
 	s.mu.Lock()
@@ -1037,6 +1029,17 @@ func (po *ProviderOptimizer) GetUpstreamSelectorConfig() UpstreamSelectorConfig 
 		return po.upstreamSelector.GetConfig()
 	}
 	return UpstreamSelectorConfig{}
+}
+
+// WaitForPendingWrites blocks until every score write the cache has accepted so far can be read
+// back. The scores live in a ristretto cache, which applies a provider's first write
+// asynchronously, so a read straight after it can still see the defaults (a later write to the same
+// provider is applied in place). No wait brings back a first write the cache did not keep: one it
+// dropped because its write buffer was full, or one its admission policy refused because the cache
+// was full. For tests that need each sample to build on the one before; production code does not
+// call it.
+func (po *ProviderOptimizer) WaitForPendingWrites() {
+	po.providersStorage.Wait()
 }
 
 // SetDeterministicSeed sets a deterministic seed for the weighted selector

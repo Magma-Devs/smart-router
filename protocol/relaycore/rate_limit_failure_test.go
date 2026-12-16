@@ -3,12 +3,14 @@ package relaycore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
@@ -19,7 +21,7 @@ func newTwoProviderProcessor(t *testing.T) (*RelayProcessor, *routersession.Used
 	t.Helper()
 	ctx := context.Background()
 	serverHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
-	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, "COSMOSHUB", spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
+	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, "COSMOSHUB", spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
 	require.NoError(t, err)
 	chainMsg, err := chainParser.ParseMsg("/cosmos/base/tendermint/v1beta1/blocks/17", nil, http.MethodGet, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
 	require.NoError(t, err)
@@ -57,6 +59,25 @@ func startBatch(t *testing.T, usedProviders *routersession.UsedProviders, provid
 // unwrapping to the typed rate-limit sentinel.
 func upstream429Err(body string, retryAfter time.Duration) error {
 	return &routersession.HTTPStatusError{StatusCode: http.StatusTooManyRequests, Body: []byte(body), RetryAfter: retryAfter}
+}
+
+func TestRateLimitedJSONRPCBodyDoesNotStopFailover(t *testing.T) {
+	for _, code := range []int{-32005, -32601, -32602} {
+		t.Run(fmt.Sprint(code), func(t *testing.T) {
+			rp, _, closer := newTwoProviderProcessor(t)
+			defer closer()
+			body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"error":{"code":%d,"message":"You've exceeded the RPS limit available on the current plan"}}`, code)
+			go SendProtocolError(rp, "provider@a", time.Millisecond, upstream429Err(body, time.Second))
+			go SendProtocolError(rp, "provider@b", 2*time.Millisecond, upstream429Err(body, time.Second))
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			_ = rp.WaitForResults(ctx)
+
+			summary := rp.GetResultsSummary()
+			require.True(t, summary.OnlyRateLimited)
+			require.False(t, summary.HasPermanentProtocolError, "the next eligible provider must remain reachable")
+		})
+	}
 }
 
 // Every attempt refused for rate: the policy summary says the failures were only rate limits, and

@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/endpointstate"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	"github.com/magma-Devs/smart-router/utils"
 )
@@ -243,7 +244,7 @@ func runHeadStallStep(
 		state.clearKept(g.url)
 		first := released[0]
 		utils.FormatInfo("head-stalled "+why, append([]utils.Attribute{
-			utils.LogAttr("endpoint", g.url),
+			utils.LogAttr("endpoint", metrics.NodeLogName(first.ProviderAddress, g.url)),
 			utils.LogAttr("provider", first.ProviderAddress),
 			utils.LogAttr("backup", first.Backup),
 			utils.LogAttr("entries", len(released)),
@@ -265,9 +266,19 @@ func runHeadStallStep(
 	// stalled when another one has gone above it: if nothing is ahead, the chain itself is quiet
 	// (a testnet with no traffic, a halt), every url answers the same block, and none of them is
 	// at fault. Marking them would take every url out of rotation for nothing.
-	// Every url counts as evidence the chain moved, including ws/wss urls that never serve a relay.
+	// Every url counts as evidence the chain moved, including ws/wss urls that never serve a relay,
+	// but a url verification holds out of rotation at every endpoint (MAG-5134): its node is not
+	// proven to serve the chain, and its block votes nothing on the chain tip either.
+	all := make([]*routersession.Endpoint, 0, len(seen))
+	for e := range seen {
+		all = append(all, e)
+	}
+	held := routersession.URLsHeldAtEveryEndpoint(all, routersession.EndpointDisableVerificationInconclusive)
 	var chainHigh int64
 	for e := range seen {
+		if _, isHeld := held[e.NetworkAddress]; isHeld {
+			continue
+		}
 		if obs, _ := getObservation(e.NetworkAddress); obs.HighestBlockSeen > chainHigh {
 			chainHigh = obs.HighestBlockSeen
 		}
@@ -341,7 +352,7 @@ func runHeadStallStep(
 			if state.markKept(g.url) {
 				res.kept++
 				utils.FormatInfo("head-stalled kept by never-empty", append([]utils.Attribute{
-					utils.LogAttr("endpoint", g.url),
+					utils.LogAttr("endpoint", metrics.NodeLogName(pending[0].ProviderAddress, g.url)),
 					utils.LogAttr("provider", pending[0].ProviderAddress),
 					utils.LogAttr("backup", pending[0].Backup),
 					utils.LogAttr("block", obs.HighestBlockSeen),
@@ -366,7 +377,7 @@ func runHeadStallStep(
 		}
 		res.added++
 		utils.FormatInfo("head-stalled added", append([]utils.Attribute{
-			utils.LogAttr("endpoint", g.url),
+			utils.LogAttr("endpoint", metrics.NodeLogName(pending[0].ProviderAddress, g.url)),
 			utils.LogAttr("provider", pending[0].ProviderAddress),
 			utils.LogAttr("backup", pending[0].Backup),
 			utils.LogAttr("entries", len(pending)),

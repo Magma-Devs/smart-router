@@ -97,7 +97,7 @@ func TestBackupTier_RequiredBlockSetsAsideAgainAfterItsEpochReset(t *testing.T) 
 		currentEpoch:       csm.atomicReadCurrentEpoch() - 1,
 		requiredBlock:      requiredBlock,
 	}
-	sessions, err := csm.getValidConsumerSessionsWithProviderFromBackupProviderList(context.Background(), 1, ignored, cuForFirstRequest, requiredBlock, "", nil, 0, NewUsedProviders(nil))
+	sessions, err := csm.getValidConsumerSessionsWithProviderFromBackupProviderList(context.Background(), 1, ignored, cuForFirstRequest, requiredBlock, "", nil, nil, 0, NewUsedProviders(nil))
 	require.Error(t, err, "a backup below the block was handed out after the epoch reset")
 	require.Empty(t, sessions)
 	require.Contains(t, ignored.providers, "backup-behind")

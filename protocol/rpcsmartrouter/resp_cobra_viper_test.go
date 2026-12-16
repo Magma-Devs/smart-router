@@ -62,8 +62,8 @@ func wireLikeRunE(t *testing.T, yamlBody string, flagArgs ...string) {
 		require.NoError(t, cmd.Flags().Parse(flagArgs))
 	}
 
-	// RunE order: bind the command's flags, then read the config file.
-	require.NoError(t, viper.BindPFlags(cmd.Flags()))
+	// RunE order: bind the command's flags with RunE's own bind, then read the config file.
+	require.NoError(t, rpcsmartrouter.BindFlagsToViper(cmd))
 	if yamlBody != "" {
 		require.NoError(t, viper.ReadInConfig())
 	}

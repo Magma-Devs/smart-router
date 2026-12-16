@@ -147,7 +147,8 @@ func TestClassifyCachedNodeError(t *testing.T) {
 		{name: "header not found is retried", data: headerNotFound},
 		// A 413 is the request refused by its shape, which the live path's second pass reads from the
 		// status (MAG-1870).
-		{name: "the recorded status counts like a live reply's", data: headerNotFound, recordedStatus: http.StatusRequestEntityTooLarge, nonRetryable: true},
+		// A bare 413 is the node's own size limit, cannot serve here (MAG-5248 item 6): retryable.
+		{name: "the recorded status counts like a live reply's", data: headerNotFound, recordedStatus: http.StatusRequestEntityTooLarge, nonRetryable: false},
 		{name: "an entry on another interface gets no verdict", rest: true, data: cachedRevert, recordedStatus: http.StatusBadRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

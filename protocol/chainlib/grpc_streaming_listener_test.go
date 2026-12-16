@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
+	"github.com/magma-Devs/smart-router/protocol/chainlib/grpcproxy"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
@@ -17,6 +18,7 @@ import (
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -29,6 +31,7 @@ import (
 type stubGRPCSubscriptionManager struct {
 	replies       chan *pairingtypes.RelayReply
 	startErr      error
+	sentTo        string // a provider StartSubscription records it asked, on the request's context
 	firstReply    *pairingtypes.RelayReply
 	startCalls    int
 	startedWith   string // clientKey passed to StartSubscription, via ClientKey
@@ -60,6 +63,9 @@ func (s *stubGRPCSubscriptionManager) StartSubscription(
 	s.startedWith = s.ClientKey(dappID, consumerIp, connectionUniqueId)
 	s.lastChainName = chainMessage.GetApi().Name
 	s.tracing = tracingIdsFromContext(ctx)
+	if s.sentTo != "" {
+		SubscriptionUpstreamFrom(ctx).Sent(s.sentTo, time.Now(), time.Millisecond, s.startErr)
+	}
 	if s.startErr != nil {
 		return nil, nil, s.startErr
 	}
@@ -75,65 +81,17 @@ func (s *stubGRPCSubscriptionManager) ClientKey(dappID, consumerIp, connectionUn
 	return dappID + ":" + consumerIp + ":" + connectionUniqueId
 }
 
-// stubRelaySender implements the slice of RelaySender the streaming callback uses, and
-// the unary path's SendRelay when a reply is configured.
-type stubRelaySender struct {
-	parser     *GrpcChainParser
-	parseErr   error
-	parseCalls int
-	reply      []byte // when set, SendRelay answers with it instead of refusing the call
-	sendErr    error  // when set, SendRelay fails with it
-	// failedResult is the result SendRelay returns beside sendErr, as a relay that recorded its
-	// failure does; nil when unset.
-	failedResult *common.RelayResult
-
-	mu      sync.Mutex
-	tracing *tracingIds // the caller ids on the context of the last ParseRelay or SendRelay
+// newGrpcRelay parses every call with grpcParserWithSubscription's parser. Its SendRelay is not
+// used unless the test gives it a send hook.
+func newGrpcRelay() *recordingRelaySender {
+	return &recordingRelaySender{parser: grpcParserWithSubscription()}
 }
 
-func (s *stubRelaySender) SendRelay(ctx context.Context, url, req, connectionType, dappID, consumerIp string, analytics *metrics.RelayMetrics, metadataValues []pairingtypes.Metadata) (*common.RelayResult, error) {
-	s.noteTracing(ctx)
-	if s.sendErr != nil {
-		return s.failedResult, s.sendErr
-	}
-	if s.reply == nil {
-		return nil, errors.New("not used")
-	}
-	return &common.RelayResult{Reply: &pairingtypes.RelayReply{Data: s.reply}}, nil
-}
-
-func (s *stubRelaySender) noteTracing(ctx context.Context) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	ids := tracingIdsFromContext(ctx)
-	s.tracing = &ids
-}
-
-// lastTracing reports the caller ids seen on the most recent call, and whether there was one.
-func (s *stubRelaySender) lastTracing() (tracingIds, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.tracing == nil {
-		return tracingIds{}, false
-	}
-	return *s.tracing, true
-}
-
-func (s *stubRelaySender) ParseRelay(ctx context.Context, url, req, connectionType, dappID, consumerIp string, metadata []pairingtypes.Metadata) (ProtocolMessage, error) {
-	s.noteTracing(ctx)
-	s.parseCalls++
-	if s.parseErr != nil {
-		return nil, s.parseErr
-	}
-	chainMessage, err := s.parser.ParseMsg(url, []byte(req), connectionType, metadata, extensionslib.ExtensionInfo{LatestBlock: 0})
-	if err != nil {
-		return nil, err
-	}
-	return NewProtocolMessage(chainMessage, nil, nil, dappID, consumerIp), nil
-}
-
-func (s *stubRelaySender) SendParsedRelay(ctx context.Context, analytics *metrics.RelayMetrics, protocolMessage ProtocolMessage) (*common.RelayResult, error) {
-	return nil, errors.New("not used")
+// newGrpcRelayAnswering is newGrpcRelay answering every unary call with body.
+func newGrpcRelayAnswering(body string) *recordingRelaySender {
+	relay := newGrpcRelay()
+	relay.send = answering(body)
+	return relay
 }
 
 // --- fixtures ---------------------------------------------------------------
@@ -178,17 +136,19 @@ func grpcParserWithSubscription() *GrpcChainParser {
 	return parser
 }
 
-func newStreamingListener(t *testing.T, sender *stubRelaySender) *GrpcChainListener {
+func newStreamingListener(t *testing.T, sender *recordingRelaySender) *GrpcChainListener {
 	t.Helper()
 	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
 	require.NoError(t, err)
+	parser, ok := sender.parser.(*GrpcChainParser)
+	require.True(t, ok, "a streaming listener needs a gRPC parser, got %T", sender.parser)
 	return &GrpcChainListener{
 		chainListenerBase: chainListenerBase{
 			endpoint:    &routersession.RPCEndpoint{ChainID: "SUI", ApiInterface: spectypes.APIInterfaceGrpc},
 			relaySender: sender,
 			logger:      logger,
 		},
-		chainParser: sender.parser,
+		chainParser: parser,
 	}
 }
 
@@ -267,7 +227,7 @@ func TestSpecSubscriptionTagGatesStreamingCallback(t *testing.T) {
 // a spec-declared streaming method reaches StartSubscription and its per-client channel
 // comes back as the payload channel grpcproxy pumps.
 func TestStreamRelayCallback_StreamsSubscription(t *testing.T) {
-	sender := &stubRelaySender{parser: grpcParserWithSubscription()}
+	sender := newGrpcRelay()
 	listener := newStreamingListener(t, sender)
 	manager := newStubGRPCSubscriptionManager()
 
@@ -300,7 +260,7 @@ func TestStreamRelayCallback_StreamsSubscription(t *testing.T) {
 // frame the client actually receives — those are application/grpc, a header the HTTP/2
 // transport writes itself. Forwarding the ack's metadata wholesale sent both.
 func TestStreamRelayCallback_DropsTransportOwnedHeaders(t *testing.T) {
-	sender := &stubRelaySender{parser: grpcParserWithSubscription()}
+	sender := newGrpcRelay()
 	listener := newStreamingListener(t, sender)
 	manager := newStubGRPCSubscriptionManager()
 
@@ -347,7 +307,7 @@ func TestStreamResponseHeaders_FiltersReservedKeys(t *testing.T) {
 // TestStreamRelayCallback_UnaryFallsThrough proves ordinary gRPC queries are untouched:
 // no subscription is started and the proxy is told to use the unary path.
 func TestStreamRelayCallback_UnaryFallsThrough(t *testing.T) {
-	sender := &stubRelaySender{parser: grpcParserWithSubscription()}
+	sender := newGrpcRelay()
 	listener := newStreamingListener(t, sender)
 	manager := newStubGRPCSubscriptionManager()
 
@@ -360,7 +320,7 @@ func TestStreamRelayCallback_UnaryFallsThrough(t *testing.T) {
 // TestStreamRelayCallback_UnparseableFallsThrough keeps error reporting where it was:
 // an unknown method must produce the unary path's existing error, not a new one.
 func TestStreamRelayCallback_UnparseableFallsThrough(t *testing.T) {
-	sender := &stubRelaySender{parser: grpcParserWithSubscription(), parseErr: errors.New("api not supported")}
+	sender := &recordingRelaySender{parse: func(relayCall) (ProtocolMessage, error) { return nil, errors.New("api not supported") }, parser: grpcParserWithSubscription()}
 	listener := newStreamingListener(t, sender)
 	manager := newStubGRPCSubscriptionManager()
 
@@ -373,7 +333,7 @@ func TestStreamRelayCallback_UnparseableFallsThrough(t *testing.T) {
 // TestStreamRelayCallback_ReleasesClientOnClose covers the disconnect half: the Close
 // grpcproxy runs when the client stream ends must drop this client upstream.
 func TestStreamRelayCallback_ReleasesClientOnClose(t *testing.T) {
-	sender := &stubRelaySender{parser: grpcParserWithSubscription()}
+	sender := newGrpcRelay()
 	listener := newStreamingListener(t, sender)
 	manager := newStubGRPCSubscriptionManager()
 
@@ -394,29 +354,35 @@ func TestStreamRelayCallback_ReleasesClientOnClose(t *testing.T) {
 // TestStreamRelayCallback_StartFailurePropagates: a failed subscribe (no endpoints, a node that is
 // down, reflection down, a limit, a request the method cannot read, a method that does not stream)
 // must surface to the client instead of an empty stream, with the router's own status: the
-// manager's reason is for the router's log and relay_end (MAG-5697).
+// manager's reason is for the router's log and relay_end (MAG-5697). The status names its router
+// error in an ErrorInfo detail, with the request id, as the router's replies to a call do
+// (MAG-5131): a stream that could not open on a provider the manager asked is NO_PROVIDER_ANSWER,
+// one no provider was asked for NO_PROVIDERS, and a refusal REQUEST_REFUSED.
 func TestStreamRelayCallback_StartFailurePropagates(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		startErr error
-		code     codes.Code
-		message  string
+		name        string
+		startErr    error
+		sentTo      string
+		code        codes.Code
+		message     string
+		routerError RouterReplyCode
 	}{
-		{"no endpoint", errors.New("failed to select endpoint: no gRPC endpoints available"), codes.Unavailable, "subscription could not be started"},
-		{"a node that is down", fmt.Errorf("failed to create stream: %w", status.Error(codes.Unavailable, `connection error: desc = "transport: Error while dialing: dial tcp 10.0.0.7:9090: connect: connection refused"`)), codes.Unavailable, "subscription could not be started"},
-		{"a client at its limit", fmt.Errorf("client %w (10)", ErrSubscriptionLimitReached), codes.ResourceExhausted, "subscription limit reached"},
-		{"the router at its limit", fmt.Errorf("global %w (5000)", ErrSubscriptionLimitReached), codes.ResourceExhausted, "subscription limit reached"},
-		{"a JSON request the method's input does not read", fmt.Errorf("failed to create stream: failed to parse JSON request: %w: %v", ErrSubscriptionRequestNotValidJSON, errors.New("bad input: expecting string ; instead got 5")), codes.InvalidArgument, "the request message is not valid JSON for the method"},
-		{"a binary request the method's input does not decode", fmt.Errorf("failed to create stream: failed to parse proto request: %w: %v", ErrSubscriptionRequestDoesNotDecode, errors.New("bad input; field x.Request.host requires length-delimited wire type")), codes.InvalidArgument, "the request message does not decode as the method's input message"},
-		{"a refusal the listeners give a single-reply call", fmt.Errorf("failed to select endpoint: %w", routersession.SelectedProviderNotConfiguredError), codes.InvalidArgument, routersession.SelectedProviderNotConfiguredError.Error()},
-		{"a method the node does not describe as server-streaming", fmt.Errorf("%w: test.v1.Feed/Subscribe", ErrSubscriptionMethodNotServerStreaming), codes.Unimplemented, "the method is not a server-streaming method"},
-		{"a request refusal under the address redaction", common.WithoutNodeAddress(fmt.Errorf("failed to create stream: failed to parse JSON request: %w: %v", ErrSubscriptionRequestNotValidJSON, errors.New(`json: unknown field "10.0.0.7:9090"`)), "grpc://10.0.0.7:9090"), codes.InvalidArgument, "the request message is not valid JSON for the method"},
+		{"no endpoint", errors.New("failed to select endpoint: no gRPC endpoints available"), "", codes.Unavailable, "subscription could not be started", RouterReplyNoProviders},
+		{"a node that is down", fmt.Errorf("failed to create stream: %w", status.Error(codes.Unavailable, `connection error: desc = "transport: Error while dialing: dial tcp 10.0.0.7:9090: connect: connection refused"`)), "node-a", codes.Unavailable, "subscription could not be started", RouterReplyNoProviderAnswer},
+		{"a client at its limit", fmt.Errorf("client %w (10)", ErrSubscriptionLimitReached), "", codes.ResourceExhausted, "subscription limit reached", RouterReplyRequestRefused},
+		{"the router at its limit", fmt.Errorf("global %w (5000)", ErrSubscriptionLimitReached), "", codes.ResourceExhausted, "subscription limit reached", RouterReplyRequestRefused},
+		{"a JSON request the method's input does not read", fmt.Errorf("failed to create stream: failed to parse JSON request: %w: %v", ErrSubscriptionRequestNotValidJSON, errors.New("bad input: expecting string ; instead got 5")), "node-a", codes.InvalidArgument, "the request message is not valid JSON for the method", RouterReplyRequestRefused},
+		{"a binary request the method's input does not decode", fmt.Errorf("failed to create stream: failed to parse proto request: %w: %v", ErrSubscriptionRequestDoesNotDecode, errors.New("bad input; field x.Request.host requires length-delimited wire type")), "node-a", codes.InvalidArgument, "the request message does not decode as the method's input message", RouterReplyRequestRefused},
+		{"a refusal the listeners give a single-reply call", fmt.Errorf("failed to select endpoint: %w", routersession.SelectedProviderNotConfiguredError), "", codes.InvalidArgument, routersession.SelectedProviderNotConfiguredError.Error() + ".", RouterReplyRequestRefused},
+		{"a method the node does not describe as server-streaming", fmt.Errorf("%w: test.v1.Feed/Subscribe", ErrSubscriptionMethodNotServerStreaming), "node-a", codes.Unimplemented, "the method is not a server-streaming method", RouterReplyRequestRefused},
+		{"a request refusal under the address redaction", common.WithoutNodeAddress(fmt.Errorf("failed to create stream: failed to parse JSON request: %w: %v", ErrSubscriptionRequestNotValidJSON, errors.New(`json: unknown field "10.0.0.7:9090"`)), "grpc://10.0.0.7:9090"), "node-a", codes.InvalidArgument, "the request message is not valid JSON for the method", RouterReplyRequestRefused},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			sender := &stubRelaySender{parser: grpcParserWithSubscription()}
+			sender := newGrpcRelay()
 			listener := newStreamingListener(t, sender)
 			manager := newStubGRPCSubscriptionManager()
 			manager.startErr = tc.startErr
+			manager.sentTo = tc.sentTo
 
 			response, err := listener.makeStreamRelayCallback(manager, false)(context.Background(), streamingApiName, []byte("{}"))
 			require.Nil(t, response)
@@ -424,13 +390,20 @@ func TestStreamRelayCallback_StartFailurePropagates(t *testing.T) {
 			require.True(t, ok, "a status of the router's own: %v", err)
 			require.Equal(t, tc.code, st.Code())
 			require.Equal(t, tc.message, st.Message())
+			details := st.Details()
+			require.Len(t, details, 1, "one detail, the router's ErrorInfo")
+			info, isInfo := details[0].(*errdetails.ErrorInfo)
+			require.True(t, isInfo, "an ErrorInfo detail, not %T", details[0])
+			require.Equal(t, tc.routerError.Name, info.GetReason())
+			require.Equal(t, grpcproxy.RouterErrorDomain, info.GetDomain())
+			require.NotEmpty(t, info.GetMetadata()["guid"], "the detail names the request id")
 		})
 	}
 }
 
 // reportingRelaySender records the subscription requests a listener reports.
 type reportingRelaySender struct {
-	*stubRelaySender
+	*recordingRelaySender
 	mu      sync.Mutex
 	reports []subscriptionReport
 }
@@ -467,8 +440,8 @@ func TestStreamRelayCallback_ReportsEachStreamOpen(t *testing.T) {
 		{"a unary call", unaryApiName, nil, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			sender := &reportingRelaySender{stubRelaySender: &stubRelaySender{parser: grpcParserWithSubscription()}}
-			listener := newStreamingListener(t, sender.stubRelaySender)
+			sender := &reportingRelaySender{recordingRelaySender: newGrpcRelay()}
+			listener := newStreamingListener(t, sender.recordingRelaySender)
 			listener.relaySender = sender
 			manager := newStubGRPCSubscriptionManager()
 			manager.startErr = tc.startErr
@@ -494,7 +467,7 @@ func TestStreamRelayCallback_ReportsEachStreamOpen(t *testing.T) {
 // leaking: once the client stream's context is done nobody reads the payload channel,
 // so an unconditional send would park this goroutine for the process lifetime.
 func TestForwardSubscriptionReplies_StopsWhenClientGone(t *testing.T) {
-	sender := &stubRelaySender{parser: grpcParserWithSubscription()}
+	sender := newGrpcRelay()
 	listener := newStreamingListener(t, sender)
 
 	replies := make(chan *pairingtypes.RelayReply, 4)
@@ -507,16 +480,21 @@ func TestForwardSubscriptionReplies_StopsWhenClientGone(t *testing.T) {
 	require.Equal(t, []byte("one"), receiveWithin(t, payloads))
 	cancel() // client disconnects with "two" still queued and nobody reading
 
-	select {
-	case _, open := <-payloads:
-		// Either the queued message lands first or the channel is already closed;
-		// both are fine. What matters is that the goroutine finished.
-		if open {
-			_, open = <-payloads
-			require.False(t, open, "forwarder must close its channel once the client is gone")
+	// Nobody reads once the client is gone, so the test only looks, never waits on a receive: a
+	// waiting receive is a reader, the forwarder may hand it "two", and it then waits on replies,
+	// which only the manager's teardown closes.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		select {
+		case payload, open := <-payloads:
+			require.False(t, open, "the forwarder sent %q after the client was gone", payload)
+			return
+		default:
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("forwarder is still parked on a send nobody will read")
+		if time.Now().After(deadline) {
+			t.Fatal("forwarder is still parked on a send nobody will read")
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 

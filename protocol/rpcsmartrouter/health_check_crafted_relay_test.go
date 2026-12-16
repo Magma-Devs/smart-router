@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
@@ -66,7 +67,7 @@ func newHealthRelayFleetServing(t *testing.T, policy *CrossValidationPolicy, han
 		served.Add(1)
 		handler(w, r)
 	})
-	chainParser, _, _, closeServer, providerEndpoint, err := chainlib.CreateChainLibMocks(
+	chainParser, _, _, closeServer, providerEndpoint, err := chainlibtest.CreateChainLibMocks(
 		ctx, "ETH1", spectypes.APIInterfaceJsonRPC, upstream, nil, "../../", nil)
 	var stopOnce sync.Once
 	stopUpstream := func() {
@@ -207,7 +208,7 @@ func TestHealthRelayUnderThePreFixWiring(t *testing.T) {
 		{name: "threshold 1, no min-groups: served", policy: thresholdOnlyPolicy(1), received: 1},
 		{name: "threshold 2, no min-groups: refused on the threshold", policy: thresholdOnlyPolicy(2), refusal: "insufficient sessions for cross-validation consensus"},
 		{name: "threshold 3, no min-groups: refused on the threshold", policy: thresholdOnlyPolicy(3), refusal: "insufficient sessions for cross-validation consensus"},
-		{name: "the report's policy at threshold 1: refused on min-groups", policy: theReportsPolicy(1), refusal: "insufficient provider groups for cross-validation"},
+		{name: "the report's policy at threshold 1: refused on min-groups", policy: theReportsPolicy(1), refusal: "insufficient provider groups for cross-validation after consistency filter (insufficient-groups)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fleet := newHealthRelayFleet(t, tc.policy)
@@ -237,6 +238,7 @@ func TestHealthRelayUnderThePreFixWiring(t *testing.T) {
 			require.Error(t, err, "one session cannot satisfy this policy")
 			require.ErrorIs(t, err, routersession.PairingListEmptyError)
 			require.Contains(t, err.Error(), tc.refusal, "the refusal an operator saw on every health check")
+			requireRouterSentence(t, err, tc.refusal)
 			require.Zero(t, fleet.served.Load(),
 				"refused before anything was sent — which is why no node was ever asked whether it was healthy")
 		})

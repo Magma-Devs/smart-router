@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest/fixture"
 	commonlib "github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
@@ -47,7 +48,7 @@ func (f *fakeTon) setRoot(root string) {
 
 func newFakeTon(t *testing.T, root string) *fakeTon {
 	t.Helper()
-	chainlib.UseMockLogLevel()
+	fixture.UseMockLogLevel()
 	f := &fakeTon{root: root, hits: map[string]int{}}
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
@@ -187,15 +188,17 @@ func TestDialedNodeUrls_RootCollectionCheckOnRealSpecs(t *testing.T) {
 	t.Run("AVAX: a bare C-chain url stays, as on main", func(t *testing.T) {
 		// /C/rpc inherits ETH1's eth_subscribe, so an https url never generates it.
 		// The bare url is then the only endpoint C-chain relays reach; dropping it
-		// sent every eth_* call to .../C/rpc/C/avax (MAG-4214 review).
+		// sent every eth_* call to .../C/rpc/C/avax (MAG-4214 review). The url's path
+		// ends in /C/rpc, so the other chains go in its place, under /ext/bc, not
+		// under /ext/bc/C/rpc (MAG-6275).
 		parser := realSpecParser(t, "AVAX", spectypes.APIInterfaceJsonRPC)
 		require.False(t, parser.IsInternalPathEnabled("", spectypes.APIInterfaceJsonRPC, ""), "AVAX serves no root collection")
 		base := "https://avax.example/ext/bc/C/rpc"
 		require.Equal(t, []commonlib.NodeUrl{
 			{Url: base},
-			{Url: base + "/C/avax", InternalPath: "/C/avax"},
-			{Url: base + "/P", InternalPath: "/P"},
-			{Url: base + "/X", InternalPath: "/X"},
+			{Url: "https://avax.example/ext/bc/C/avax", InternalPath: "/C/avax"},
+			{Url: "https://avax.example/ext/bc/P", InternalPath: "/P"},
+			{Url: "https://avax.example/ext/bc/X", InternalPath: "/X"},
 		}, dialedNodeUrls([]commonlib.NodeUrl{{Url: base}}, parser, spectypes.APIInterfaceJsonRPC))
 	})
 

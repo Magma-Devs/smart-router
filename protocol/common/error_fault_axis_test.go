@@ -16,7 +16,7 @@ import (
 // This table is the contract. It exists to be a tripwire in two directions:
 //
 //   - Every Retryable value here is what it was BEFORE the fault axis was introduced, except the
-//     MAG-2771 rows, which moved routing on purpose. The subcategory re-labelling must not have
+//     MAG-2771 rows and Solana's -32009 (MAG-5279), which moved routing on purpose. The subcategory re-labelling must not have
 //     moved routing, and a diff in this column is how you find out that it did.
 //   - A new code added without a deliberate fault-axis decision fails
 //     TestFaultAxis_EveryRegisteredCodeIsAccountedFor below, rather than silently defaulting to
@@ -69,6 +69,7 @@ var faultAxisTable = []faultAxisCase{
 	{3361, "CHAIN_NEAR_UNKNOWN_CHUNK", SubCategoryDataScope, true, ""},
 	{3345, "CHAIN_BITCOIN_INVALID_PARAMETER", SubCategoryDataScope, true, "bitcoind -8: the caller's parameter or this node's own state (MAG-4448)"},
 	{3346, "CHAIN_BITCOIN_INVALID_ADDRESS_OR_KEY", SubCategoryDataScope, true, "bitcoind -5: the caller's key or an object this node does not hold (MAG-4448)"},
+	{3302, "CHAIN_SOLANA_MISSING_LONG_TERM", SubCategoryDataScope, true, "Solana -32009: a not-found row, asked of one more provider (MAG-5279; was non-retryable)"},
 
 	// The endpoint's fault — it is telling us it is broken or not ready.
 	{2003, "NODE_INTERNAL_ERROR", SubCategoryNone, true, ""},
@@ -103,11 +104,20 @@ var faultAxisTable = []faultAxisCase{
 	{2020, "NODE_UNRECOGNIZED_ERROR", SubCategoryNodeCapability, true, "GraphQL: an error no row reads; when unsure, retry without blame (MAG-5121)"},
 	{2021, "NODE_URL_REFUSED", SubCategoryNone, true, "GraphQL: 404/405/redirect on the one url; the config is wrong (MAG-5121)"},
 	{2022, "NODE_UNLISTED_SERVER_ERROR", SubCategoryNone, true, "REST: a 5xx no status row names; a provider fault (MAG-5490)"},
+	{2023, "NODE_SUBSCRIPTION_LIMIT", SubCategoryNodeCapability, true, "CometBFT subscribe: the connection's cap, or already subscribed; the node's truthful limit"},
+	{2024, "NODE_SUBSCRIPTION_CAPACITY", SubCategoryNodeCapability, true, "CometBFT subscribe: the node serves as many subscribing clients as it allows; held off for subscriptions only"},
+	{2026, "NODE_REFUSED_REQUEST", SubCategoryNodeCapability, true, "JSON-RPC: a node's -32600 or bare 413 to a well-formed request; cannot serve here, never blamed (MAG-5248)"},
+	{2027, "NODE_PARSE_ERROR", SubCategoryNodeCapability, true, "JSON-RPC: a node's -32700 to valid JSON; parsers differ, so another may read it: cannot serve here, never blamed (MAG-5248)"},
+	{2028, "NODE_MALFORMED_REPLY", SubCategoryNone, true, "JSON-RPC: a 2xx with no JSON-RPC reply, or a batch reply that does not match the batch; no answer came (MAG-5248)"},
+	// Tron's "id must be legal block hash.": an id no block has, or a node behind the others. It had
+	// NODE_UNRECOGNIZED_ERROR's flags before it had its own verdict, and keeps them (MAG-5250).
+	{3380, "CHAIN_TRON_BLOCK_HASH_NOT_HELD", SubCategoryNodeCapability, true, "Tron: no block with this id here, or behind; another provider is asked without blame"},
 	{3001, "CHAIN_NONCE_TOO_LOW", SubCategoryNone, false, ""},
 	{3002, "CHAIN_NONCE_TOO_HIGH", SubCategoryNone, false, ""},
 	{3003, "CHAIN_INSUFFICIENT_FUNDS", SubCategoryNone, false, ""},
 	{3004, "CHAIN_GAS_TOO_LOW", SubCategoryNone, false, ""},
 	{3207, "CHAIN_LOG_RESPONSE_TOO_LARGE", SubCategoryNone, false, "describes the query, not the node"},
+	{3208, "CHAIN_RESPONSE_TOO_LARGE", SubCategoryNone, false, "every node of the chain refuses the answer's size alike (CometBFT's chunked genesis)"},
 	{3005, "CHAIN_GAS_LIMIT_EXCEEDED", SubCategoryNone, false, ""},
 	{3006, "CHAIN_TX_UNDERPRICED", SubCategoryNone, false, ""},
 	{3007, "CHAIN_TX_ALREADY_KNOWN", SubCategoryNone, false, ""},
@@ -128,7 +138,6 @@ var faultAxisTable = []faultAxisCase{
 	{3106, "CHAIN_CONTRACT_SIZE_EXCEEDED", SubCategoryNone, false, ""},
 	{3107, "CHAIN_ACCOUNT_NOT_FOUND", SubCategoryNone, false, "non-retryable: the account exists nowhere"},
 	{3108, "CHAIN_ZKEVM_OUT_OF_COUNTERS", SubCategoryNone, false, ""},
-	{3302, "CHAIN_SOLANA_MISSING_LONG_TERM", SubCategoryNone, false, ""},
 	{3304, "CHAIN_SOLANA_BLOCKHASH_NOT_FOUND", SubCategoryNone, false, ""},
 	{3305, "CHAIN_SOLANA_SIMULATION_FAILED", SubCategoryNone, false, ""},
 	{3306, "CHAIN_SOLANA_SIGNATURE_VERIFY_FAILED", SubCategoryNone, false, ""},

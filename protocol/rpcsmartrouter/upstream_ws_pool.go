@@ -9,6 +9,7 @@ import (
 
 	rpcclient "github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcclient"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/utils"
 )
 
@@ -16,7 +17,8 @@ import (
 type UpstreamWSConnection struct {
 	client            *rpcclient.Client
 	endpoint          string
-	sanitizedURL      string // For logging (no auth)
+	sanitizedURL      string // the url's host and port, for the text of the connection's errors
+	logName           string // names the node in the connection's log lines (metrics.NodeLogName)
 	nodeUrl           *common.NodeUrl
 	healthy           atomic.Bool
 	lastError         atomic.Value // stores error
@@ -26,11 +28,18 @@ type UpstreamWSConnection struct {
 	closed            atomic.Bool
 }
 
-// NewUpstreamWSConnection creates a new upstream WebSocket connection
+// NewUpstreamWSConnection creates a new upstream WebSocket connection, whose log lines name the
+// node by its url's fingerprint.
 func NewUpstreamWSConnection(ctx context.Context, nodeUrl *common.NodeUrl) (*UpstreamWSConnection, error) {
+	return newUpstreamWSConnection(ctx, nodeUrl, metrics.NodeLogName("", nodeUrl.Url))
+}
+
+// newUpstreamWSConnection is NewUpstreamWSConnection with the node named logName in its log lines.
+func newUpstreamWSConnection(ctx context.Context, nodeUrl *common.NodeUrl, logName string) (*UpstreamWSConnection, error) {
 	conn := &UpstreamWSConnection{
 		endpoint:     nodeUrl.Url,
 		sanitizedURL: sanitizeEndpointURL(nodeUrl.Url),
+		logName:      logName,
 		nodeUrl:      nodeUrl,
 		createdAt:    time.Now(),
 	}
@@ -75,7 +84,7 @@ func (c *UpstreamWSConnection) connect(ctx context.Context) error {
 	// The healthy flag indicates success; lastError is only set on failure
 
 	utils.FormatDebug("WebSocket connection established",
-		utils.LogAttr("endpoint", c.sanitizedURL),
+		utils.LogAttr("endpoint", c.logName),
 	)
 
 	return nil
@@ -116,7 +125,7 @@ func (c *UpstreamWSConnection) Close() error {
 	}
 
 	utils.FormatDebug("WebSocket connection closed",
-		utils.LogAttr("endpoint", c.sanitizedURL),
+		utils.LogAttr("endpoint", c.logName),
 	)
 
 	return nil
@@ -202,7 +211,7 @@ func NewUpstreamWSPoolWithConfig(nodeUrl *common.NodeUrl, config *WebsocketConfi
 func (p *UpstreamWSPool) dial(ctx context.Context) (*UpstreamWSConnection, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, p.dialTimeout)
 	defer cancel()
-	return NewUpstreamWSConnection(dialCtx, p.nodeUrl)
+	return newUpstreamWSConnection(dialCtx, p.nodeUrl, p.logName)
 }
 
 // ReserveConnectionForSubscription returns the best connection for a new subscription and
@@ -214,6 +223,13 @@ func (p *UpstreamWSPool) dial(ctx context.Context) (*UpstreamWSConnection, error
 // itself fails.
 func (p *UpstreamWSPool) ReserveConnectionForSubscription(ctx context.Context) (*UpstreamWSConnection, error) {
 	return p.take(ctx, true)
+}
+
+// ReserveReplacementConnection is ReserveConnectionForSubscription for a subscription that holds
+// a slot on this pool already and releases it once it has the new one, as a restore does. On an
+// exclusive pool the new connection takes the held slot's place, so a full pool still serves it.
+func (p *UpstreamWSPool) ReserveReplacementConnection(ctx context.Context) (*UpstreamWSConnection, error) {
+	return p.takeReplacement(ctx)
 }
 
 // NotifySubscriptionRemoved should be called when a subscription is removed from a connection.

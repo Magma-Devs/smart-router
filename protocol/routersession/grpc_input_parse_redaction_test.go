@@ -95,11 +95,12 @@ func TestSendRequest_InputConversionThatCannotReachTheNodeCarriesNoAddress(t *te
 			headers := map[string]string{GRPCMethodHeader: "routertest.anyinput.v1.Node/Call"}
 			body := []byte(`{"@type":"type.googleapis.com/routertest.anyinput.v1.Payload","note":"x"}`)
 
-			// Served while the node is up, which also has the router read the method's definition,
-			// which it keeps; the type the Any names is asked for on each conversion.
+			// Served while the node is up, which also has the router read the method's definition and
+			// the type's file, which it keeps. A type it holds no file of is asked of the node.
 			_, err = conn.SendRequest(context.Background(), body, headers)
 			require.NoError(t, err)
 			srv.Stop()
+			body = []byte(`{"@type":"type.googleapis.com/routertest.anyinput.v1.Absent","note":"x"}`)
 
 			// The router's connection may not have seen the node go yet: retry until a conversion fails
 			// on the lookup the node could not take, and check every error on the way.

@@ -10,6 +10,7 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest/fixture"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 )
 
@@ -30,7 +31,7 @@ func newTronProcessor(t *testing.T, path, body string, selection Selection) *Rel
 	ctx := context.Background()
 	chainParser, err := chainlib.NewChainParser("rest")
 	require.NoError(t, err)
-	chainParser.SetSpec(chainlib.CreateMockTronSpec("TRXT"))
+	chainParser.SetSpec(fixture.CreateMockTronSpec("TRXT"))
 	chainMsg, err := chainParser.ParseMsg(path, []byte(body), http.MethodPost, nil, extensionslib.ExtensionInfo{})
 	require.NoError(t, err)
 	protocolMessage := chainlib.NewProtocolMessage(chainMsg, nil, nil, "dapp", "127.0.0.1")

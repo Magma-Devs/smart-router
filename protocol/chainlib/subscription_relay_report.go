@@ -25,35 +25,50 @@ type SubscriptionUpstream struct {
 
 // SubscriptionUpstreamRecord is what a SubscriptionUpstream holds.
 type SubscriptionUpstreamRecord struct {
-	// Upstream names the provider the request went to, or whose open subscription it joined.
+	// Upstream names the provider that served the request: the one it went to, or the one whose
+	// open subscription it joined.
 	Upstream string
-	// Joined: answered from a subscription already open upstream, so nothing was sent.
+	// Joined: answered from a subscription already open upstream. Nothing was sent for the join
+	// itself, but a request sent before it that failed is kept (Sent): the last chance, where a
+	// client that could not open a subscription of its own joins one open on another node.
 	Joined bool
-	// Sent: a request went to Upstream at SentAt and ended Latency later, with Err.
+	// Sent: a request went to SentTo at SentAt and ended Latency later, with Err.
 	Sent    bool
+	SentTo  string
 	SentAt  time.Time
 	Latency time.Duration
 	Err     error
+	// Tries counts the requests recorded as sent (Sent): a subscribe that fails over to another
+	// endpoint (subscribeWithFailover) sends one per endpoint, and the record keeps the last. Above
+	// one, an earlier try went to another endpoint and failed, and may have reached its node.
+	Tries int
 }
 
-// Joined records that the request was answered from upstream's open subscription.
+// Joined records that the request was answered from upstream's open subscription. A request
+// recorded as sent before it stays recorded: it is the attempt that failed before the join.
 func (s *SubscriptionUpstream) Joined(upstream string) {
 	if s == nil {
 		return
 	}
 	s.lock.Lock()
 	defer s.lock.Unlock()
+	sent := s.record
 	s.record = SubscriptionUpstreamRecord{Upstream: upstream, Joined: true}
+	if sent.Sent {
+		s.record.Sent, s.record.SentTo, s.record.SentAt, s.record.Latency, s.record.Err = true, sent.SentTo, sent.SentAt, sent.Latency, sent.Err
+		s.record.Tries = sent.Tries
+	}
 }
 
-// Sent records the request sent to upstream at sentAt, which ended latency later with err.
+// Sent records the request sent to upstream at sentAt, which ended latency later with err. It
+// replaces an earlier try's record and counts the try (Tries).
 func (s *SubscriptionUpstream) Sent(upstream string, sentAt time.Time, latency time.Duration, err error) {
 	if s == nil {
 		return
 	}
 	s.lock.Lock()
 	defer s.lock.Unlock()
-	s.record = SubscriptionUpstreamRecord{Upstream: upstream, Sent: true, SentAt: sentAt, Latency: latency, Err: err}
+	s.record = SubscriptionUpstreamRecord{Upstream: upstream, Sent: true, SentTo: upstream, SentAt: sentAt, Latency: latency, Err: err, Tries: s.record.Tries + 1}
 }
 
 // Record returns what was recorded; the zero record when nothing was.

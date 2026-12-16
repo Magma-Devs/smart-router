@@ -8,6 +8,7 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
@@ -98,7 +99,7 @@ func TestResponsesCrossValidation_GroupDiversity(t *testing.T) {
 func TestRelayProcessor_CrossValidationOutlierRealPath(t *testing.T) {
 	ctx := context.Background()
 	serverHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, "COSMOSHUB", spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
+	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, "COSMOSHUB", spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
 	if closeServer != nil {
 		defer closeServer()
 	}
@@ -234,7 +235,7 @@ func TestResponsesCrossValidation_PerGroupQuorum(t *testing.T) {
 func TestRelayProcessor_CrossValidationFailureRealPath(t *testing.T) {
 	ctx := context.Background()
 	serverHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, "COSMOSHUB", spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
+	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, "COSMOSHUB", spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
 	if closeServer != nil {
 		defer closeServer()
 	}
@@ -265,6 +266,10 @@ func TestRelayProcessor_CrossValidationFailureRealPath(t *testing.T) {
 	require.NotNil(t, result, "failure must still return a minimal result so headers can be attached")
 	require.Equal(t, common.CrossValidationReasonNoAgreement, result.CrossValidationFailureReason)
 	require.Equal(t, http.StatusInternalServerError, result.StatusCode)
+	// The verdict is the router's sentence for a gRPC caller; the reason is in the header.
+	var sentence common.RouterSentence
+	require.ErrorAs(t, err, &sentence)
+	require.Equal(t, "cross-validation failed: successful responses did not reach a diverse quorum", sentence.RouterSentence())
 
 	// Both successful-but-disagreeing providers are available to the header path as dissenters.
 	successResults, _, _ := rp.GetResultsData()
@@ -487,7 +492,7 @@ func TestResponsesCrossValidation_LegacyNilFallback(t *testing.T) {
 func TestRelayProcessor_PerGroupNilReplyRealPath(t *testing.T) {
 	ctx := context.Background()
 	serverHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, "COSMOSHUB", spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
+	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, "COSMOSHUB", spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
 	if closeServer != nil {
 		defer closeServer()
 	}

@@ -1,6 +1,7 @@
 package chainlib
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/netip"
@@ -197,6 +198,22 @@ func websocketClientAddress(remote net.Addr, forwardedFor string, trusted []neti
 		client = hop
 	}
 	return client.String()
+}
+
+type subscriptionClientAddressCtxKey struct{}
+
+// WithSubscriptionClientAddress attaches to ctx the address of the client a subscribe came from:
+// the one the per-client connection limit counts its connection against (websocketClientAddress).
+// It has no port, so it is the same on every connection the client opens.
+func WithSubscriptionClientAddress(ctx context.Context, address string) context.Context {
+	return context.WithValue(ctx, subscriptionClientAddressCtxKey{}, address)
+}
+
+// SubscriptionClientAddressFrom returns the address WithSubscriptionClientAddress attached to ctx,
+// "" when none was.
+func SubscriptionClientAddressFrom(ctx context.Context) string {
+	address, _ := ctx.Value(subscriptionClientAddressCtxKey{}).(string)
+	return address
 }
 
 func isTrustedProxy(addr netip.Addr, trusted []netip.Prefix) bool {

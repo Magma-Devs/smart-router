@@ -62,11 +62,16 @@ type retryingDummyChainTracker struct {
 	attempts          atomic.Int32
 	started           chan struct{}
 	startedOnce       sync.Once
+	// failure is what a failed start returns; nil is a plain error.
+	failure error
 }
 
 func (r *retryingDummyChainTracker) StartAndServe(context.Context) error {
 	r.attempts.Add(1)
 	if r.failuresRemaining.Add(-1) >= 0 {
+		if r.failure != nil {
+			return r.failure
+		}
 		return errors.New("startup probe failed")
 	}
 	r.startedOnce.Do(func() {

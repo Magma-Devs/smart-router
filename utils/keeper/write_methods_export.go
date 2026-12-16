@@ -1,5 +1,9 @@
 package keeper
 
+import (
+	types "github.com/magma-Devs/smart-router/types/spec"
+)
+
 // WriteMethod is one entry of the write-method lock's table, as the spec validator exports it
 // (PRD §4.5, MAG-5604): lava-specs' stateful check reads this table instead of its own list.
 type WriteMethod struct {
@@ -23,4 +27,19 @@ func WriteMethods() []WriteMethod {
 		})
 	}
 	return methods
+}
+
+// LoadsStateful reports whether the router loads api, of a collection on apiInterface with verb and
+// internalPath, stateful on spec index of catalog: the spec marks it stateful, or the write-method
+// lock's table lists it for index (PRD §5.3). The spec validator reads it to know which apis are a
+// chain's writes (PRD §4.4, MAG-5848).
+func LoadsStateful(catalog map[string]types.Spec, index, apiInterface, verb, internalPath string, api *types.Api) bool {
+	if api == nil {
+		return false
+	}
+	if api.Category.Stateful == StatefulAllProviders {
+		return true
+	}
+	method, listed := writeMethods()[writeMethodKey(apiInterface, verb, internalPath, api.Name)]
+	return listed && appliesTo(method, index, catalog)
 }

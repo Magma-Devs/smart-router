@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 )
@@ -28,21 +29,23 @@ func NewNodeUrlRouterFactory(nConns uint, endpoint *routersession.RPCProviderEnd
 		single.NodeUrls = []common.NodeUrl{url}
 		proxy, err := newProxy(ctx, nConns, single, chainParser)
 		if err != nil {
-			return nil, err
+			return nil, metrics.NodeError(err, endpoint.Name, url.Url)
 		}
-		return nodeUrlRouter{proxy: proxy}, nil
+		return nodeUrlRouter{proxy: proxy, name: endpoint.Name}, nil
 	}, nil
 }
 
-// nodeUrlRouter sends every message to one node url's proxy.
+// nodeUrlRouter sends every message to one node url's proxy, of the provider name.
 type nodeUrlRouter struct {
 	proxy ChainProxy
+	name  string
 }
 
+// SendNodeMsg's error names the node as relay_end names an upstream (metrics.NodeError).
 func (r nodeUrlRouter) SendNodeMsg(ctx context.Context, chainMessage ChainMessageForSend, _ []string) (*RelayReplyWrapper, common.NodeUrl, string, error) {
 	reply, err := r.proxy.SendNodeMsg(ctx, chainMessage)
 	url, chainID := r.proxy.GetChainProxyInformation()
-	return reply, url, chainID, err
+	return reply, url, chainID, metrics.NodeError(err, r.name, url.Url)
 }
 
 func chainProxyConstructor(apiInterface string) (func(context.Context, uint, routersession.RPCProviderEndpoint, ChainParser) (ChainProxy, error), error) {

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
 	"github.com/magma-Devs/smart-router/protocol/qos"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
@@ -132,8 +133,7 @@ type ignoredProviders struct {
 	triedByThisRequest map[string]struct{}
 	currentEpoch       uint64
 	// preferredProvider is this request's GetSessionsOptions.PreferredProvider, carried here
-	// because this is the one piece of per-request state every level of selection receives. It
-	// survives the epoch reset that clears providers: it names a choice, not a failure.
+	// because this is the one piece of per-request state every level of selection receives.
 	preferredProvider string
 	// crossValidation is this request's GetSessionsOptions.CrossValidation, carried here for the
 	// same reason as preferredProvider.
@@ -204,6 +204,9 @@ type Endpoint struct {
 	DirectConnections []DirectRPCConnection // Direct RPC connections
 
 	ConnectionRefusals uint64
+	// healthResetGeneration identifies the current run of consecutive refusals.
+	// A failure awaiting confirmation belongs to the run in which it was observed.
+	healthResetGeneration uint64
 	// consecutiveHealthyProbes counts DISTINCT post-disable successful polls confirmed while the
 	// endpoint is DISABLED — the hysteresis used by the probe's proactive re-enable (Topic E / F1). It
 	// is reset on any non-recovery verdict (failed/stale/pre-disable poll) and on re-enable, and is
@@ -278,6 +281,15 @@ type Endpoint struct {
 	Methods map[string]struct{}
 	mu      sync.RWMutex // Protects Connections, ConnectionRefusals, Enabled, consecutiveHealthyProbes, disabledAt, disableReason, lastRecoveryPoll, probeReenabled, reenableProbeFlaps, stateReasons, outOfRotationCounts
 
+	// siblings are the provider entry's other endpoints, for an endpoint with a methods list
+	// (LinkProviderSiblings, MAG-5861). Set before the endpoint is published and never written
+	// after, so no lock is taken.
+	siblings []*Endpoint
+	// position is the endpoint's place in its provider entry, in configured order
+	// (LinkProviderSiblings): the first of the entry's urls that all leave the head method out reads
+	// the head for the rest. Written as siblings is.
+	position int
+
 	// Per-endpoint observed tip lives in the shared endpointtip store (single source of
 	// truth), keyed by chain+apiInterface+NetworkAddress — not on the Endpoint — so the
 	// poll and relay-harvest writers and the QoS reader all touch one gated store instead
@@ -347,6 +359,38 @@ func (e *Endpoint) servesCollection(addon string, extensions []string, restrictT
 	return e.ServesDirectRelays() && e.CheckSupportForServices(addon, extensions)
 }
 
+// LinkProviderSiblings gives each endpoint of one provider entry that has a methods list the
+// entry's other endpoints (Siblings). The urls of one entry are one node, since urls that act as
+// independent nodes go in separate entries: a url whose list leaves out the method the head is read
+// with takes the node's head from a sibling that reads it (MAG-5861). It runs once the entry's
+// endpoints are built, before any of them is published.
+func LinkProviderSiblings(endpoints []*Endpoint) {
+	for position, endpoint := range endpoints {
+		endpoint.position = position
+		if len(endpoint.Methods) == 0 {
+			continue
+		}
+		endpoint.siblings = make([]*Endpoint, 0, len(endpoints)-1)
+		for _, other := range endpoints {
+			if other != endpoint {
+				endpoint.siblings = append(endpoint.siblings, other)
+			}
+		}
+	}
+}
+
+// Siblings are the provider entry's other endpoints, for an endpoint with a methods list
+// (LinkProviderSiblings); nil for any other.
+func (e *Endpoint) Siblings() []*Endpoint {
+	return e.siblings
+}
+
+// EntryPosition is the endpoint's place in its provider entry, in configured order
+// (LinkProviderSiblings).
+func (e *Endpoint) EntryPosition() int {
+	return e.position
+}
+
 // servesMethod reports whether this endpoint may take a relay for method. One with a method list
 // takes only what the list names. One without takes the rest: every method unless claimed, which
 // says a usable sibling that could take this request names the method (restrictsToMethodLocked).
@@ -367,6 +411,15 @@ func (e *Endpoint) IsEnabled() bool {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return e.Enabled
+}
+
+// ConnectionRefusalCount returns ConnectionRefusals under the endpoint mutex, which every write of it
+// holds. A read that can overlap a relay still running goes through here: a request that ended on its
+// budget can leave an attempt that strikes its endpoint after the caller has the reply.
+func (e *Endpoint) ConnectionRefusalCount() uint64 {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.ConnectionRefusals
 }
 
 // EndpointHealthSnapshot is a consistent, point-in-time view of an endpoint's enable/recovery state
@@ -487,10 +540,11 @@ func (e *Endpoint) clearRecoveryTrackingLocked() {
 // MaxConsecutiveConnectionAttempts — bounding each flap cycle's client exposure (MAG-2550).
 // Caller must hold e.mu and logs the transition itself.
 func (e *Endpoint) reenableFromProbeLocked() {
+	e.healthResetGeneration++
 	e.Enabled = true
 	e.ConnectionRefusals = 0
-	if MaxConsecutiveConnectionAttempts > probeReenableTrialBudget {
-		e.ConnectionRefusals = MaxConsecutiveConnectionAttempts - probeReenableTrialBudget
+	if threshold := BenchAfter(); threshold > probeReenableTrialBudget {
+		e.ConnectionRefusals = threshold - probeReenableTrialBudget
 	}
 	// Mark the re-enable as probe-granted: a subsequent disable with this still set is a flap,
 	// a successful relay clears it (ResetHealth). clearRecoveryTrackingLocked deliberately does NOT
@@ -506,9 +560,11 @@ func (e *Endpoint) reenableFromProbeLocked() {
 // Extracted so the boundedness claim in common.go ("at most this many lines per disable episode")
 // is testable without capturing log output; it is the load-bearing property of the whole breadcrumb.
 // wasEnabled && !transitioned is what rules out both an underflow and a line on an already-disabled
-// endpoint: an enabled endpoint that did not transition has refusals < MaxConsecutiveConnectionAttempts.
-func endpointApproachingDisable(wasEnabled, transitioned bool, refusals uint64) bool {
-	return wasEnabled && !transitioned && refusals+endpointDisableWarningWindow >= MaxConsecutiveConnectionAttempts
+// endpoint: an enabled endpoint that did not transition has refusals < threshold. That holds only
+// when threshold is the value the disable decision read, so the caller reads BenchAfter once and
+// passes the same value here and to its log line.
+func endpointApproachingDisable(wasEnabled, transitioned bool, refusals, threshold uint64) bool {
+	return wasEnabled && !transitioned && refusals+endpointDisableWarningWindow >= threshold
 }
 
 // MarkUnhealthy increments connection refusals and disables the endpoint if the threshold is
@@ -553,10 +609,22 @@ func (e *Endpoint) disableLocked(at time.Time, reason EndpointDisableReason) {
 // must NOT push disabledAt forward, or it would silently invalidate post-disable poll evidence the
 // prober has already accumulated (F1).
 func (e *Endpoint) markUnhealthyAt(at time.Time, reason EndpointDisableReason) {
+	e.markUnhealthySince(at, reason, nil)
+}
+
+func (e *Endpoint) markUnhealthySince(at time.Time, reason EndpointDisableReason, reset *uint64) {
 	e.mu.Lock()
+	if reset != nil && *reset != e.healthResetGeneration {
+		e.mu.Unlock()
+		return
+	}
 	e.ConnectionRefusals++
 	wasEnabled := e.Enabled
-	disabled := e.ConnectionRefusals >= MaxConsecutiveConnectionAttempts
+	// One read of the threshold for the decision, the breadcrumb's window and its log line: a
+	// test's override swapped between reads would otherwise let them disagree, and the line's
+	// remaining count underflow.
+	threshold := BenchAfter()
+	disabled := e.ConnectionRefusals >= threshold
 	transitioned := false
 	if disabled && wasEnabled {
 		e.disableLocked(at, reason)
@@ -574,25 +642,57 @@ func (e *Endpoint) markUnhealthyAt(at time.Time, reason EndpointDisableReason) {
 	// normalises an empty reason, and the log line must not disagree with /debug/endpoint-state
 	// about why this endpoint went down.
 	recordedReason := e.disableReason
-	approaching := endpointApproachingDisable(wasEnabled, transitioned, refusals)
+	approaching := endpointApproachingDisable(wasEnabled, transitioned, refusals, threshold)
 	e.mu.Unlock()
 
 	if transitioned {
 		utils.FormatWarning("disabled unhealthy endpoint", nil,
-			utils.LogAttr("endpoint", addr),
+			utils.LogAttr("endpoint", metrics.NodeLogName("", addr)),
 			utils.LogAttr("disable_reason", recordedReason),
 			utils.LogAttr("refusals", refusals),
 			utils.LogAttr("is_direct_rpc", isDirect),
 		)
 	} else if approaching {
 		utils.FormatDebug("endpoint approaching the disable threshold",
-			utils.LogAttr("endpoint", addr),
+			utils.LogAttr("endpoint", metrics.NodeLogName("", addr)),
 			utils.LogAttr("refusals", refusals),
-			utils.LogAttr("threshold", MaxConsecutiveConnectionAttempts),
-			utils.LogAttr("remaining", MaxConsecutiveConnectionAttempts-refusals),
+			utils.LogAttr("threshold", threshold),
+			utils.LogAttr("remaining", threshold-refusals),
 			utils.LogAttr("is_direct_rpc", isDirect),
 		)
 	}
+}
+
+// EjectForRefusal takes the endpoint out of rotation because the probe the router sent after a
+// refusal was refused too (rulebook Part I R-I, "Probe refused (401 / 402 / 403) → that URL is
+// ejected", MAG-6269). It reports whether this call took it out: an endpoint already out, for any
+// reason, keeps the reason it went out for.
+//
+// It does not touch ConnectionRefusals: a refusal never counts toward --bench-after ("refusals never
+// count toward N"). The way back is the fault ejection's: healthy polls, then the probation a probe
+// re-enable starts. An endpoint the probe let back in that is refused out again before a client
+// request proved it escalates the polls the next re-enable needs, as a fault flap does ("3, then 6,
+// then 12 after each new ejection").
+func (e *Endpoint) EjectForRefusal(at time.Time) (ejected bool) {
+	e.mu.Lock()
+	if !e.Enabled {
+		e.mu.Unlock()
+		return false
+	}
+	e.disableLocked(at, EndpointDisableAccessRefused)
+	if e.probeReenabled && e.reenableProbeFlaps < maxReenableProbeFlaps {
+		e.reenableProbeFlaps++
+	}
+	e.probeReenabled = false
+	addr, isDirect := e.NetworkAddress, e.IsDirectRPC()
+	e.mu.Unlock()
+
+	utils.FormatWarning("disabled unhealthy endpoint", nil,
+		utils.LogAttr("endpoint", metrics.NodeLogName("", addr)),
+		utils.LogAttr("disable_reason", EndpointDisableAccessRefused),
+		utils.LogAttr("is_direct_rpc", isDirect),
+	)
+	return true
 }
 
 // RecordProbeVerdict applies one probe-cycle health verdict to the endpoint's enable state — the
@@ -660,7 +760,7 @@ func (e *Endpoint) RecordProbeVerdict(recoveryPoll time.Time, recoveryHealthy bo
 
 	e.reenableFromProbeLocked()
 	utils.FormatInfo("probe re-enabled recovered endpoint",
-		utils.LogAttr("endpoint", e.NetworkAddress),
+		utils.LogAttr("endpoint", metrics.NodeLogName("", e.NetworkAddress)),
 		utils.LogAttr("is_direct_rpc", e.IsDirectRPC()),
 		utils.LogAttr("re_enable_after_k", effectiveK),
 		utils.LogAttr("reenable_probe_flaps", e.reenableProbeFlaps),
@@ -672,7 +772,21 @@ func (e *Endpoint) RecordProbeVerdict(recoveryPoll time.Time, recoveryHealthy bo
 // Returns true if the endpoint was actually unhealthy and got reset.
 // No-ops silently when the endpoint is already healthy to avoid log spam.
 func (e *Endpoint) ResetHealth() bool {
+	return e.resetHealth(time.Time{})
+}
+
+// ResetHealthAfterVerification keeps a disable that happened during a slow pass.
+func (e *Endpoint) ResetHealthAfterVerification(started time.Time) {
+	e.resetHealth(started)
+}
+
+func (e *Endpoint) resetHealth(verificationStarted time.Time) bool {
 	e.mu.Lock()
+	if !verificationStarted.IsZero() && !e.disabledAt.IsZero() && !e.disabledAt.Before(verificationStarted) {
+		e.mu.Unlock()
+		return false
+	}
+	e.healthResetGeneration++
 	// A successful relay proves the endpoint healthy for REAL traffic (not just cheap polls), so it
 	// decays the flap escalation and clears the probe-grant flag — even on the already-healthy fast
 	// path below, where a clean success still counts as validation.
@@ -693,12 +807,12 @@ func (e *Endpoint) ResetHealth() bool {
 		// Already enabled with a nonzero refusal count — typically a probe-granted trial budget
 		// (reenableFromProbeLocked) that a real relay just validated. Not a re-enable transition.
 		utils.FormatDebug("relay success validated endpoint, full health restored",
-			utils.LogAttr("endpoint", addr),
+			utils.LogAttr("endpoint", metrics.NodeLogName("", addr)),
 			utils.LogAttr("is_direct_rpc", isDirect),
 		)
 	} else {
 		utils.FormatInfo("re-enabled healthy endpoint",
-			utils.LogAttr("endpoint", addr),
+			utils.LogAttr("endpoint", metrics.NodeLogName("", addr)),
 			utils.LogAttr("is_direct_rpc", isDirect),
 		)
 	}
@@ -759,11 +873,13 @@ func (rpce *RPCEndpoint) Key() string {
 }
 
 type ConsumerSessionsWithProvider struct {
-	Lock             sync.RWMutex
-	PublicAddress    string
-	Endpoints        []*Endpoint
-	Sessions         map[int64]*SingleConsumerSession
-	MaxComputeUnits  uint64
+	Lock            sync.RWMutex
+	PublicAddress   string
+	Endpoints       []*Endpoint
+	Sessions        map[int64]*SingleConsumerSession
+	MaxComputeUnits uint64
+	// UsedComputeUnits is written under Lock and with an atomic store (addUsedComputeUnits,
+	// decreaseUsedComputeUnits), so it may be read with the lock or with atomicReadUsedComputeUnits.
 	UsedComputeUnits uint64
 	PairingEpoch     uint64
 	stakeSize        int64 // the stake size the provider staked
@@ -776,6 +892,10 @@ type ConsumerSessionsWithProvider struct {
 	// It rides on the provider record so it can be read off a session's Parent without an address-keyed lookup.
 	// Empty string means the implicit common.DefaultProviderGroup.
 	GroupLabel string
+	// KeyOwner is the provider's configured key-owner (RPCStaticProviderEndpoint.EffectiveKeyOwner):
+	// who can act when it refuses the router. Read by the refusal path (MAG-6269); empty reads as
+	// unknown.
+	KeyOwner string
 	// UnservedInternalPaths are internal paths the provider is configured to serve
 	// but has no endpoint for: every url there was refused at admission, or could
 	// not be connected. Set at construction, read-only after. Selection passes the
@@ -903,7 +1023,9 @@ func (cswp *ConsumerSessionsWithProvider) addUsedComputeUnits(cu, virtualEpoch u
 	if (cswp.UsedComputeUnits + cu) > cswp.MaxComputeUnits*(virtualEpoch+1) {
 		return MaxComputeUnitsExceededError
 	}
-	cswp.UsedComputeUnits += cu
+	// The lock orders the check above against this update; the store is atomic because the provider
+	// sorts read the field without the lock (atomicReadUsedComputeUnits).
+	atomic.AddUint64(&cswp.UsedComputeUnits, cu)
 	return nil
 }
 
@@ -927,7 +1049,9 @@ func (cswp *ConsumerSessionsWithProvider) decreaseUsedComputeUnits(cu uint64) er
 	if cswp.UsedComputeUnits < cu {
 		return NegativeComputeUnitsAmountError
 	}
-	cswp.UsedComputeUnits -= cu
+	// Atomic for the same reason as addUsedComputeUnits's store. ^(cu - 1) is -cu in two's complement,
+	// and cu is at most the field's value, checked above under the lock.
+	atomic.AddUint64(&cswp.UsedComputeUnits, ^(cu - 1))
 	return nil
 }
 
@@ -1351,7 +1475,7 @@ func (cswp *ConsumerSessionsWithProvider) fetchEndpointConnectionFromConsumerSes
 				continue
 			}
 			if mode == endpointPickReconnectDisabled && !enabled {
-				utils.FormatDebug("retrying to connect to disabled endpoint", utils.LogAttr("endpoint", endpoint.NetworkAddress), utils.LogAttr("provider", cswp.PublicAddress), utils.LogAttr("GUID", ctx))
+				utils.FormatDebug("retrying to connect to disabled endpoint", utils.LogAttr("endpoint", metrics.NodeLogName(cswp.PublicAddress, endpoint.NetworkAddress)), utils.LogAttr("provider", cswp.PublicAddress), utils.LogAttr("GUID", ctx))
 			}
 			// connectEndpoint tries to get an existing connection or creates a new one.
 			// Uses explicit lock scopes to avoid holding lock during network calls.
@@ -1381,14 +1505,14 @@ func (cswp *ConsumerSessionsWithProvider) fetchEndpointConnectionFromConsumerSes
 					// instead of panicking the relay goroutine.
 					if len(endpoint.DirectConnections) > 0 && endpoint.DirectConnections[0] != nil {
 						utils.FormatTrace("using direct RPC connection",
-							utils.LogAttr("url", endpoint.DirectConnections[0].GetURL()),
+							utils.LogAttr("endpoint", metrics.NodeLogName(cswp.PublicAddress, endpoint.DirectConnections[0].GetURL())),
 							utils.LogAttr("protocol", endpoint.DirectConnections[0].GetProtocol()),
 							utils.LogAttr("GUID", ctx),
 						)
 						return nil, true
 					}
 					utils.FormatWarning("direct RPC endpoint has no connection object", nil,
-						utils.LogAttr("endpoint", endpoint.NetworkAddress),
+						utils.LogAttr("endpoint", metrics.NodeLogName(cswp.PublicAddress, endpoint.NetworkAddress)),
 						utils.LogAttr("GUID", ctx),
 					)
 					return nil, false
@@ -1414,7 +1538,7 @@ func (cswp *ConsumerSessionsWithProvider) fetchEndpointConnectionFromConsumerSes
 						// Log cleanup for visibility
 						utils.FormatDebug("Cleaning up dead connection",
 							utils.LogAttr("provider", cswp.PublicAddress),
-							utils.LogAttr("endpoint", endpoint.NetworkAddress),
+							utils.LogAttr("endpoint", metrics.NodeLogName(cswp.PublicAddress, endpoint.NetworkAddress)),
 							utils.LogAttr("reason", func() string {
 								if conn.disconnected {
 									return "marked disconnected"
@@ -1433,7 +1557,7 @@ func (cswp *ConsumerSessionsWithProvider) fetchEndpointConnectionFromConsumerSes
 					endpoint.Connections = cleanedConnections
 					utils.FormatDebug("Cleaned up dead connections",
 						utils.LogAttr("provider", cswp.PublicAddress),
-						utils.LogAttr("endpoint", endpoint.NetworkAddress),
+						utils.LogAttr("endpoint", metrics.NodeLogName(cswp.PublicAddress, endpoint.NetworkAddress)),
 						utils.LogAttr("removedCount", deadConnectionCount),
 						utils.LogAttr("remainingCount", len(cleanedConnections)),
 						utils.LogAttr("GUID", ctx))
@@ -1445,7 +1569,7 @@ func (cswp *ConsumerSessionsWithProvider) fetchEndpointConnectionFromConsumerSes
 					if endpointConnection.Client != nil && endpointConnection.connection != nil && !endpointConnection.disconnected {
 						// Check if the endpoint is not blocked
 						if endpointConnection.blockListed.Load() {
-							utils.FormatDebug("Skipping provider's endpoint as its block listed", utils.LogAttr("address", endpoint.NetworkAddress), utils.LogAttr("PublicAddress", cswp.PublicAddress), utils.LogAttr("GUID", ctx))
+							utils.FormatDebug("Skipping provider's endpoint as its block listed", utils.LogAttr("endpoint", metrics.NodeLogName(cswp.PublicAddress, endpoint.NetworkAddress)), utils.LogAttr("PublicAddress", cswp.PublicAddress), utils.LogAttr("GUID", ctx))
 							continue
 						}
 						connectionState := endpointConnection.connection.GetState()
@@ -1487,24 +1611,23 @@ func (cswp *ConsumerSessionsWithProvider) fetchEndpointConnectionFromConsumerSes
 					// increment refusals — unless the deadline was the caller's own.
 					if common.IsClientCancellation(err, ctx) {
 						utils.FormatDebug("skipping ConnectionRefusals increment: request context canceled (client disconnect)",
-							utils.LogAttr("err", err),
+							utils.LogAttr("err", common.WithNodeAddressAs(err, networkAddress, cswp.PublicAddress)),
 							utils.LogAttr("ctx_err", ctx.Err()),
-							utils.LogAttr("provider endpoint", networkAddress),
+							utils.LogAttr("provider endpoint", metrics.NodeLogName(cswp.PublicAddress, networkAddress)),
 							utils.LogAttr("GUID", ctx),
 						)
 						return nil, false
 					}
 					endpoint.ConnectionRefusals++
 					utils.FormatInfo("error connecting to provider",
-						utils.LogAttr("err", err),
-						utils.LogAttr("provider endpoint", networkAddress),
+						utils.LogAttr("err", common.WithNodeAddressAs(err, networkAddress, cswp.PublicAddress)),
+						utils.LogAttr("provider endpoint", metrics.NodeLogName(cswp.PublicAddress, networkAddress)),
 						utils.LogAttr("providerName", cswp.PublicAddress),
-						utils.LogAttr("endpoint", endpoint),
 						utils.LogAttr("refusals", endpoint.ConnectionRefusals),
 						utils.LogAttr("GUID", ctx),
 					)
 
-					if endpoint.ConnectionRefusals >= MaxConsecutiveConnectionAttempts {
+					if endpoint.ConnectionRefusals >= BenchAfter() {
 						// Edge-trigger the disable on the actual enabled→false transition, mirroring
 						// MarkUnhealthy (F1). This path disables only PROVIDER-RELAY endpoints (direct-RPC
 						// returns early above and is disabled solely via MarkUnhealthy), so it is inert for
@@ -1518,7 +1641,7 @@ func (cswp *ConsumerSessionsWithProvider) fetchEndpointConnectionFromConsumerSes
 							endpoint.disableLocked(time.Now(), EndpointDisableUnreachable)
 						}
 						utils.FormatWarning("disabling provider endpoint for the duration of current epoch.", nil,
-							utils.LogAttr("Endpoint", networkAddress),
+							utils.LogAttr("Endpoint", metrics.NodeLogName(cswp.PublicAddress, networkAddress)),
 							utils.LogAttr("address", cswp.PublicAddress),
 							// Read back rather than hardcoding, so this line cannot drift from what
 							// /debug/endpoint-state reports for the same endpoint.
@@ -1528,6 +1651,7 @@ func (cswp *ConsumerSessionsWithProvider) fetchEndpointConnectionFromConsumerSes
 					}
 					return nil, false
 				}
+				endpoint.healthResetGeneration++
 				endpoint.ConnectionRefusals = 0
 				newConnection := &EndpointConnection{connection: conn, Client: client, lbUniqueId: strconv.FormatUint(utils.GenerateUniqueIdentifier(), 10)}
 				endpoint.Connections = append(endpoint.Connections, newConnection)

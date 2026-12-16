@@ -2,12 +2,14 @@ package rpcsmartrouter
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/utils"
 )
 
@@ -65,10 +67,16 @@ type reconnectPolicy struct {
 // A connection is never closed under the pool lock: closing a WebSocket waits on the socket,
 // and every pick and release on the endpoint needs that lock meanwhile.
 type connPool[C pooledConn] struct {
-	vocabulary   poolVocabulary
+	vocabulary poolVocabulary
+	// sanitizedURL is the url's host and port, for the text of the pool's errors, which the
+	// managers name the node in as relay_end does.
 	sanitizedURL string
-	dial         func(context.Context) (C, error)
-	policy       reconnectPolicy
+	// url is the node url as configured. nodeName names the node in an error the pool logs, as
+	// relay_end names it, and logName names it in the pool's log lines (nameAs).
+	url, nodeName, logName string
+
+	dial   func(context.Context) (C, error)
+	policy reconnectPolicy
 
 	connections []C
 	backoff     *ExponentialBackoff
@@ -90,11 +98,27 @@ type connPool[C pooledConn] struct {
 	// dropped as dead, whose subscription is restoring and still holds its slot there.
 	// Taken under lock; released without it.
 	slotsHeld atomic.Int32
+	// dialing is the dial in flight to add a connection for a new slot, nil when none. Guarded
+	// by lock. See take.
+	dialing *slotDial[C]
 
 	minConnections int
 	maxConnections int
 	perConn        int // target slots per connection
+
+	// exclusive gives each slot a connection of its own (takeExclusive), and closes it when the
+	// slot is released (retire), for an upstream whose pushes do not say which subscription they
+	// belong to. Set when the pool is made, before its first take.
+	exclusive bool
+	// exclusiveDials counts an exclusive pool's dials in flight for new slots. Each holds a place in
+	// the pool while it runs, off the lock (takeExclusive). Guarded by lock.
+	exclusiveDials int
 }
+
+// ErrNoFreeUpstreamConnection is an exclusive pool's refusal of a slot when every connection it
+// may open already carries one. The router refuses the subscription itself, before anything is
+// sent upstream.
+var ErrNoFreeUpstreamConnection = errors.New("every upstream connection the pool may open already carries a subscription")
 
 func newConnPool[C pooledConn](
 	vocabulary poolVocabulary,
@@ -106,6 +130,9 @@ func newConnPool[C pooledConn](
 	return &connPool[C]{
 		vocabulary:     vocabulary,
 		sanitizedURL:   sanitizeEndpointURL(url),
+		url:            url,
+		nodeName:       metrics.URLFingerprint(url),
+		logName:        metrics.NodeLogName("", url),
 		dial:           dial,
 		policy:         policy,
 		connections:    make([]C, 0),
@@ -134,16 +161,129 @@ func (p *connPool[C]) SetReconnectCallback(callback func()) {
 // connection looks unused in the meantime, and maybeScaleDown closes a connection past
 // minConnections that carries no counted slot (MAG-4177, MAG-4278 item 11). The caller releases
 // a reserved slot with release, including when opening the subscription fails.
+//
+// A connection the pick has to add is dialed off the lock (dialLocked), and take waits for that
+// dial, until ctx ends. A dial can take up to its timeout, and every pick and release on the
+// endpoint needs the lock meanwhile: dialed under it, the subscriptions to every feed on an
+// endpoint that hangs were served one dial timeout after another. A take that needs a connection
+// while one is dialing waits for that dial rather than start another, so subscriptions arriving
+// together share one dial, and picks again once it ends. The take that started the dial gets the
+// connection it added, its slot counted with the addition (runDial). When the dial a take waited
+// for failed, its next pick dials no more: it uses a connection the pool holds, or fails with the
+// dial's error. The exception is a dial that gave up on the node's first failed connection attempt
+// (withDialGivingUpOnFailure), waited for by a take that waits for the node, such as a walk's last
+// attempt: that take dials again, as it would have had no dial been in flight, so a node that comes
+// back within the connect timeout still takes its subscription.
 func (p *connPool[C]) take(ctx context.Context, reserve bool) (C, error) {
 	var none C
-	if p.closed.Load() {
-		return none, fmt.Errorf("pool is closed")
+	if p.exclusive {
+		if p.closed.Load() {
+			return none, fmt.Errorf("pool is closed")
+		}
+		return p.takeExclusive(ctx, false)
 	}
+	var dialErr error
+	for {
+		if p.closed.Load() {
+			return none, fmt.Errorf("pool is closed")
+		}
+
+		p.lock.Lock()
+		// Checked again under the lock: a Close that ran between the check above and the lock
+		// has already taken the connection list, so a connection reserved now would be on a
+		// closed pool.
+		if p.closed.Load() {
+			p.lock.Unlock()
+			return none, fmt.Errorf("pool is closed")
+		}
+		var dropped []C
+		if p.policy.pruneDeadOnPick {
+			dropped = p.dropUnhealthyLocked()
+		}
+		inFlight := p.dialing
+		conn, dial, err := p.pickConnectionLocked(ctx, dialErr)
+		if err == nil && dial == nil && reserve {
+			conn.addSlots(1)
+			p.slotsHeld.Add(1)
+		}
+		started := dial != nil && dial != inFlight
+		if started {
+			dial.forReserve = reserve
+		}
+		p.lock.Unlock()
+
+		closeConns(dropped)
+		if dial == nil {
+			return conn, err
+		}
+		select {
+		case <-dial.done:
+			if started && p.claimDialed(dial) {
+				return dial.conn, nil
+			}
+			if dial.err != nil && dial.givesUpOnFailure && !dialGivesUpOnFailure(ctx) {
+				continue // a dial that gave up at once: this take waits for the node (above)
+			}
+			dialErr = dial.err
+		case <-ctx.Done():
+			if started && p.claimDialed(dial) {
+				p.release(dial.conn) // the slot counted for this caller, which left
+			}
+			return none, ctx.Err()
+		}
+	}
+}
+
+// claimDialed takes the slot runDial counted on dial's connection for the take that started the
+// dial, and reports whether there was one. A starter that claims nothing because the dial has not
+// ended yet marks itself gone, so runDial counts no slot for it. Takes the lock.
+func (p *connPool[C]) claimDialed(dial *slotDial[C]) bool {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+	held := dial.held
+	dial.held = false
+	dial.starterGone = true
+	return held
+}
+
+// takeReplacement is take for a slot that replaces one the caller holds on this pool and
+// releases once it has this one, as a restore does. On an exclusive pool the held slot's place is
+// this one's (takeExclusive). A shared pool never refuses a slot for room, so there it is take.
+func (p *connPool[C]) takeReplacement(ctx context.Context) (C, error) {
+	if p.exclusive {
+		var none C
+		if p.closed.Load() {
+			return none, fmt.Errorf("pool is closed")
+		}
+		return p.takeExclusive(ctx, true)
+	}
+	return p.take(ctx, true)
+}
+
+// takeExclusive is take for an exclusive pool, which always reserves. It dials a new connection for
+// every slot, and refuses with ErrNoFreeUpstreamConnection when every place in the pool is taken. It
+// never hands out a connection the pool holds: each is added with its slot counted, and leaves the
+// pool when the slot is released (retire), so one that carries no slot is one leaving. A place is a slot held, on a
+// connection the pool still has or on one it dropped as dead while its subscription restores, or
+// a dial in flight; maxConnections bounds them.
+//
+// The dial runs off the pool lock and holds its place while it runs, so dials to one url run side
+// by side, and a node slow to answer the upgrade holds up no other take, and no release, which
+// takes the lock to retire a connection. Room is decided before the dial, by the place the dial
+// holds, so no other take can claim it meanwhile; what can change while it runs is the pool
+// closing, which is checked again once it is up.
+//
+// replacing says the caller holds a slot on the pool that it releases once it has this one (a
+// restore). The new connection takes that slot's place: it is neither counted against the pool's
+// room nor refused for it, so every subscription of a full pool restores, however many restore at
+// once, as a node restart that drops every socket has them do. Its dial is retried on the pool's
+// ladder (dialReplacement).
+func (p *connPool[C]) takeExclusive(ctx context.Context, replacing bool) (C, error) {
+	var none C
 
 	p.lock.Lock()
-	// Checked again under the lock: a Close that ran between the check above and the lock
-	// has already taken the connection list, so a connection dialed now would be added to a
-	// closed pool and never closed.
+	// Checked under the lock, as take checks it: a Close that ran meanwhile has taken the
+	// connection list already.
 	if p.closed.Load() {
 		p.lock.Unlock()
 		return none, fmt.Errorf("pool is closed")
@@ -152,19 +292,110 @@ func (p *connPool[C]) take(ctx context.Context, reserve bool) (C, error) {
 	if p.policy.pruneDeadOnPick {
 		dropped = p.dropUnhealthyLocked()
 	}
-	conn, err := p.pickConnectionLocked(ctx)
-	if err == nil && reserve {
-		conn.addSlots(1)
-		p.slotsHeld.Add(1)
+	if !replacing && int(p.slotsHeld.Load())+p.exclusiveDials >= p.maxConnections {
+		p.lock.Unlock()
+		closeConns(dropped)
+		// The endpoint is logged, not put in the error: the error can reach the client. At debug:
+		// the subscribe that was refused warns once, with its request's GUID.
+		utils.FormatDebug(p.logPrefix()+"every connection carries a subscription, refusing another",
+			utils.LogAttr("endpoint", p.logName),
+			utils.LogAttr("maxConnections", p.maxConnections),
+		)
+		return none, ErrNoFreeUpstreamConnection
+	}
+	if !replacing {
+		p.exclusiveDials++
 	}
 	p.lock.Unlock()
-
 	closeConns(dropped)
-	return conn, err
+
+	var conn C
+	var err error
+	if replacing {
+		conn, err = p.dialReplacement(ctx)
+	} else {
+		conn, err = p.dial(ctx)
+	}
+
+	p.lock.Lock()
+	if !replacing {
+		p.exclusiveDials--
+	}
+	if err != nil {
+		p.lock.Unlock()
+		return none, err
+	}
+	if p.closed.Load() {
+		p.lock.Unlock()
+		conn.Close()
+		return none, fmt.Errorf("pool is closed")
+	}
+	p.connections = append(p.connections, conn)
+	p.backoff.Reset()
+	conn.addSlots(1)
+	p.slotsHeld.Add(1)
+	total := len(p.connections)
+	p.lock.Unlock()
+
+	utils.FormatDebug(p.logPrefix()+"connection added",
+		utils.LogAttr("endpoint", p.logName),
+		utils.LogAttr("totalConnections", total),
+	)
+	return conn, nil
 }
 
-// pickConnectionLocked chooses or creates the connection for a new slot. Caller holds p.lock.
-func (p *connPool[C]) pickConnectionLocked(ctx context.Context) (C, error) {
+// dialReplacement dials the connection a restore takes in its old one's place, on a fresh copy of
+// the pool's ladder, as the WebSocket pool's reconnect dials (reconnectOnFreshLadder): a node that
+// dropped the old connection may refuse the first dials while it comes back. It waits between
+// failed dials, floored by a Retry-After a dial carried, and gives up when the ladder runs out, ctx
+// ends or the pool closes. Called off the pool lock.
+func (p *connPool[C]) dialReplacement(ctx context.Context) (C, error) {
+	var none C
+	ladder := p.backoff.Clone()
+	for {
+		conn, err := p.dial(ctx)
+		if err == nil {
+			return conn, nil
+		}
+		delay, retry := ladder.NextBackoff()
+		if !retry {
+			return none, fmt.Errorf("max retries (%d) exceeded for endpoint %s: %w", ladder.MaxRetries, p.sanitizedURL, err)
+		}
+		delay = reconnectDelay(delay, err)
+		utils.FormatDebug(p.logPrefix()+"a restore's dial failed, retrying",
+			utils.LogAttr("endpoint", p.logName),
+			utils.LogAttr("attempt", ladder.Attempt()),
+			utils.LogAttr("next_delay", delay),
+			utils.LogAttr("error", p.namedError(err).Error()),
+		)
+		select {
+		case <-ctx.Done():
+			return none, err
+		case <-time.After(delay):
+		}
+		if p.closed.Load() {
+			return none, fmt.Errorf("pool is closed")
+		}
+	}
+}
+
+// full reports whether an exclusive pool has no place left for another slot (takeExclusive). A
+// shared pool is never full: it puts the next slot on its least loaded connection.
+func (p *connPool[C]) full() bool {
+	if !p.exclusive {
+		return false
+	}
+	p.lock.RLock()
+	defer p.lock.RUnlock()
+	return int(p.slotsHeld.Load())+p.exclusiveDials >= p.maxConnections
+}
+
+// pickConnectionLocked chooses the connection for a new slot, or returns the dial to wait for when
+// the pool has to add one (dialLocked). dialErr is the failure of the dial the caller last waited
+// for: then the pool adds no connection, and the pick uses one it holds or fails with dialErr.
+// Caller holds p.lock.
+func (p *connPool[C]) pickConnectionLocked(ctx context.Context, dialErr error) (C, *slotDial[C], error) {
+	var none C
 	// Find the best connection (healthy with the lowest slot count)
 	var bestConn C
 	found := false
@@ -183,41 +414,139 @@ func (p *connPool[C]) pickConnectionLocked(ctx context.Context) (C, error) {
 
 	// If we have a connection with capacity, use it
 	if found && lowestSlots < int32(p.perConn) {
-		return bestConn, nil
+		return bestConn, nil, nil
 	}
 
 	// Need to scale up if possible
 	if len(p.connections) < p.maxConnections {
-		newConn, err := p.createConnectionLocked(ctx)
-		if err != nil {
-			// If we can't create a new connection but have an existing one, use it
-			if found {
-				utils.FormatWarning(p.logPrefix()+"failed to scale up, using existing connection", err,
-					utils.LogAttr("endpoint", p.sanitizedURL),
-					utils.LogAttr("currentConnections", len(p.connections)),
-					utils.LogAttr(p.vocabulary.slotAttr, lowestSlots),
-				)
-				return bestConn, nil
-			}
-			var none C
-			return none, fmt.Errorf("failed to create connection: %w", err)
+		if dialErr == nil {
+			return none, p.dialLocked(ctx), nil
 		}
-
-		utils.FormatInfo(p.logPrefix()+"scaled up",
-			utils.LogAttr("endpoint", p.sanitizedURL),
-			utils.LogAttr("totalConnections", len(p.connections)),
-			utils.LogAttr("reason", "all connections near capacity"),
-		)
-		return newConn, nil
+		// If we can't create a new connection but have an existing one, use it
+		if found {
+			utils.FormatWarning(p.logPrefix()+"failed to scale up, using existing connection", p.namedError(dialErr),
+				utils.LogAttr("endpoint", p.logName),
+				utils.LogAttr("currentConnections", len(p.connections)),
+				utils.LogAttr(p.vocabulary.slotAttr, lowestSlots),
+			)
+			return bestConn, nil, nil
+		}
+		return none, nil, fmt.Errorf("failed to create connection: %w", dialErr)
 	}
 
 	// At max connections - use the one with the fewest slots even if over target
 	if found {
-		return bestConn, nil
+		return bestConn, nil, nil
 	}
 
 	// No healthy connections - try to create one
-	return p.createConnectionLocked(ctx)
+	if dialErr == nil {
+		return none, p.dialLocked(ctx), nil
+	}
+	return none, nil, dialErr
+}
+
+// slotDial is a dial take runs to add a connection. done closes once err, and conn when the dial
+// added one, hold its outcome.
+type slotDial[C pooledConn] struct {
+	done chan struct{}
+	err  error
+	conn C
+	// givesUpOnFailure is whether the dial gives up on the node's first failed connection attempt,
+	// as the take that started it asked (withDialGivingUpOnFailure). Set before the dial starts.
+	givesUpOnFailure bool
+
+	// The fields below are guarded by the pool lock. forReserve is whether the take that started
+	// the dial counts a slot on the connection, and starterGone whether that take has stopped
+	// waiting for it. held is whether conn carries that take's slot and the take has not claimed it
+	// yet (claimDialed): runDial counts it as it adds conn, so maybeScaleDown, which closes a
+	// connection past minConnections that carries no slot, never sees conn without it.
+	forReserve  bool
+	starterGone bool
+	held        bool
+}
+
+// dialLocked returns the dial in flight to add a connection, starting one when none is. The dial
+// runs on its own goroutine, off the lock, bounded by the pool's dial timeout (the dial func's)
+// rather than by the context of the take that started it: every take waiting for it shares its
+// outcome, and the connection it adds is the pool's, not that caller's. It keeps that context's
+// values, so it gives up on the node's first failed connection attempt when that take asked it to
+// (withDialGivingUpOnFailure). Caller holds p.lock.
+func (p *connPool[C]) dialLocked(ctx context.Context) *slotDial[C] {
+	if p.dialing != nil {
+		return p.dialing
+	}
+	dial := &slotDial[C]{done: make(chan struct{}), givesUpOnFailure: dialGivesUpOnFailure(ctx)}
+	p.dialing = dial
+	go p.runDial(context.WithoutCancel(ctx), dial)
+	return dial
+}
+
+// runDial dials, adds the connection to the pool unless the pool closed meanwhile, and wakes every
+// take waiting for the dial. Close marks the pool closed before it takes the lock, so checked under
+// the lock the new connection is either closed here or among those Close releases. The slot of the
+// take that started the dial is counted in the same locked step as the connection is added.
+func (p *connPool[C]) runDial(ctx context.Context, dial *slotDial[C]) {
+	conn, err := p.dial(ctx)
+
+	p.lock.Lock()
+	p.dialing = nil
+	discarded := false
+	if err == nil && p.closed.Load() {
+		err, discarded = fmt.Errorf("pool is closed"), true
+	} else if err == nil {
+		p.connections = append(p.connections, conn)
+		p.backoff.Reset()
+		dial.conn = conn
+		if dial.forReserve && !dial.starterGone {
+			conn.addSlots(1)
+			p.slotsHeld.Add(1)
+			dial.held = true
+		}
+	}
+	total := len(p.connections)
+	dial.err = err
+	p.lock.Unlock()
+	close(dial.done)
+
+	if discarded {
+		conn.Close()
+		return
+	}
+	if err == nil {
+		utils.FormatInfo(p.logPrefix()+"scaled up",
+			utils.LogAttr("endpoint", p.logName),
+			utils.LogAttr("totalConnections", total),
+			utils.LogAttr("reason", "no connection had room for a new slot"),
+		)
+	}
+}
+
+// discardIfIdle takes conn out of the pool and closes it when it carries no slot, and reports
+// whether it did. It is for a connection the node may still send something on that nothing will
+// read: closing the socket ends every subscription the node holds on it. Checked and removed under
+// the lock every take reserves under, so no slot lands on it meanwhile. Closed off the lock, as
+// maybeScaleDown closes.
+func (p *connPool[C]) discardIfIdle(conn C) bool {
+	p.lock.Lock()
+	held := false
+	kept := make([]C, 0, len(p.connections))
+	for _, candidate := range p.connections {
+		if candidate == conn {
+			held = true
+			continue
+		}
+		kept = append(kept, candidate)
+	}
+	if !held || conn.slots() > 0 {
+		p.lock.Unlock()
+		return false
+	}
+	p.connections = kept
+	p.lock.Unlock()
+
+	go closeConns([]C{conn})
+	return true
 }
 
 // dropUnhealthyLocked removes the connections marked unhealthy from the pool and returns them
@@ -232,31 +561,12 @@ func (p *connPool[C]) dropUnhealthyLocked() []C {
 		}
 		dropped = append(dropped, conn)
 		utils.FormatDebug(p.logPrefix()+"dropped a dead connection",
-			utils.LogAttr("endpoint", p.sanitizedURL),
+			utils.LogAttr("endpoint", p.logName),
 			utils.LogAttr("remainingConnections", len(kept)),
 		)
 	}
 	p.connections = kept
 	return dropped
-}
-
-// createConnectionLocked dials and adds a new connection. Caller holds p.lock.
-func (p *connPool[C]) createConnectionLocked(ctx context.Context) (C, error) {
-	conn, err := p.dial(ctx)
-	if err != nil {
-		var none C
-		return none, err
-	}
-
-	p.connections = append(p.connections, conn)
-	p.backoff.Reset()
-
-	utils.FormatDebug(p.logPrefix()+"connection added",
-		utils.LogAttr("endpoint", p.sanitizedURL),
-		utils.LogAttr("totalConnections", len(p.connections)),
-	)
-
-	return conn, nil
 }
 
 // release gives back a slot taken on conn, and lets the pool scale down if connections are
@@ -267,11 +577,40 @@ func (p *connPool[C]) release(conn C) {
 		return
 	}
 
+	if p.exclusive {
+		p.retire(conn)
+		return
+	}
+
 	conn.addSlots(-1)
 	p.slotsHeld.Add(-1)
 
 	// Consider scaling down if we have excess connections with no slots
 	p.maybeScaleDown()
+}
+
+// retire releases the one slot of an exclusive pool's conn and takes conn out of the pool, in one
+// step under the pool lock, then closes it. Nothing in a push on it says which subscription it is
+// for, so a connection handed to the next subscription delivers whatever the node still sends on it
+// for the last one: a stream the node went on with after it refused the unsubscribe or never
+// answered it, or frames it queued before it applied one. Closing the socket ends every
+// subscription the node held on it. The slot's place is free only once conn is out of the pool,
+// and the next slot dials a connection of its own (takeExclusive), the pool's first one included.
+func (p *connPool[C]) retire(conn C) {
+	p.lock.Lock()
+	conn.addSlots(-1)
+	p.slotsHeld.Add(-1)
+	kept := make([]C, 0, len(p.connections))
+	for _, held := range p.connections {
+		if held != conn {
+			kept = append(kept, held)
+		}
+	}
+	p.connections = kept
+	p.lock.Unlock()
+
+	// Closed off the lock, as maybeScaleDown closes: closing a socket waits on it.
+	go closeConns([]C{conn})
 }
 
 // maybeScaleDown removes empty connections if we have more than minConnections.
@@ -329,7 +668,7 @@ func (p *connPool[C]) maybeScaleDown() {
 		go func(conns []C) {
 			closeConns(conns)
 			utils.FormatDebug(p.logPrefix()+"scaled down",
-				utils.LogAttr("endpoint", p.sanitizedURL),
+				utils.LogAttr("endpoint", p.logName),
 				utils.LogAttr("removedConnections", len(conns)),
 				utils.LogAttr("remainingConnections", len(kept)),
 			)
@@ -436,10 +775,10 @@ func (p *connPool[C]) reconnectOnFreshLadder(ctx context.Context) error {
 		delay = reconnectDelay(delay, err)
 
 		utils.FormatDebug(p.logPrefix()+"reconnect failed, retrying",
-			utils.LogAttr("endpoint", p.sanitizedURL),
+			utils.LogAttr("endpoint", p.logName),
 			utils.LogAttr("attempt", ladder.Attempt()),
 			utils.LogAttr("next_delay", delay),
-			utils.LogAttr("error", err.Error()),
+			utils.LogAttr("error", p.namedError(err).Error()),
 		)
 
 		select {
@@ -464,7 +803,7 @@ func (p *connPool[C]) reconnectOnSharedLadder(ctx context.Context) error {
 	p.lock.RUnlock()
 
 	utils.FormatDebug(p.logPrefix()+"waiting before reconnect",
-		utils.LogAttr("endpoint", p.sanitizedURL),
+		utils.LogAttr("endpoint", p.logName),
 		utils.LogAttr("backoff", delay),
 	)
 
@@ -511,7 +850,7 @@ func (p *connPool[C]) adoptReconnected(conn C, logAttrs ...utils.Attribute) erro
 
 	utils.FormatInfo(p.logPrefix()+"reconnected successfully",
 		append([]utils.Attribute{
-			utils.LogAttr("endpoint", p.sanitizedURL),
+			utils.LogAttr("endpoint", p.logName),
 			utils.LogAttr("totalConnections", total),
 		}, logAttrs...)...,
 	)
@@ -552,7 +891,7 @@ func (p *connPool[C]) Close() error {
 	closeConns(conns)
 
 	utils.FormatDebug(p.logPrefix()+"closed",
-		utils.LogAttr("endpoint", p.sanitizedURL),
+		utils.LogAttr("endpoint", p.logName),
 		utils.LogAttr("closedConnections", len(conns)),
 	)
 
@@ -574,6 +913,18 @@ func (p *connPool[C]) IsHealthy() bool {
 		}
 	}
 	return false
+}
+
+// nameAs names the pool's node: name as relay_end names it, in the errors the pool logs, and
+// logName in its log lines (subscriptionEndpointNames). The manager calls it before the pool's
+// first dial; a pool it is not called on names the node by its url's fingerprint.
+func (p *connPool[C]) nameAs(name, logName string) {
+	p.nodeName, p.logName = name, logName
+}
+
+// namedError is err with the node named as relay_end names it (common.WithNodeAddressAs).
+func (p *connPool[C]) namedError(err error) error {
+	return common.WithNodeAddressAs(err, p.url, p.nodeName)
 }
 
 // GetEndpoint returns the sanitized endpoint URL

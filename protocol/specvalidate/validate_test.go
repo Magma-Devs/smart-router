@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/magma-Devs/smart-router/protocol/common"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/keeper"
 	"github.com/stretchr/testify/require"
@@ -40,27 +39,27 @@ func rules(findings []Finding) []string {
 func TestSectionAcceptsThePRDExamples(t *testing.T) {
 	examples := map[string][]string{
 		`{"schema_version": 1, "rows": [
-			{"id": "solana.block_cleaned_up", "interface": "jsonrpc", "code": -32001, "error": "CHAIN_STATE_PRUNED", "source": "s"},
-			{"id": "solana.node_unhealthy", "interface": "jsonrpc", "code": -32005, "error": "NODE_SOLANA_UNHEALTHY", "class": "C5", "source": "s"},
-			{"id": "solana.min_context_slot", "interface": "jsonrpc", "code": -32016, "error": "CHAIN_SOLANA_MIN_CONTEXT_SLOT_NOT_REACHED", "class": "C3", "reason": "behind", "source": "s"},
-			{"id": "solana.blockhash_not_found", "interface": "jsonrpc", "contains": "blockhash not found", "error": "CHAIN_SOLANA_BLOCKHASH_NOT_FOUND", "class": "C2", "source": "s"}]}`: {"jsonrpc"},
+			{"id": "solana.block_cleaned_up", "interface": "jsonrpc", "code": -32001, "error": "CHAIN_STATE_PRUNED", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"},
+			{"id": "solana.node_unhealthy", "interface": "jsonrpc", "code": -32005, "error": "NODE_SOLANA_UNHEALTHY", "class": "C5", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"},
+			{"id": "solana.min_context_slot", "interface": "jsonrpc", "code": -32016, "error": "CHAIN_SOLANA_MIN_CONTEXT_SLOT_NOT_REACHED", "class": "C3", "reason": "behind", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"},
+			{"id": "solana.blockhash_not_found", "interface": "jsonrpc", "contains": "blockhash not found", "error": "CHAIN_SOLANA_BLOCKHASH_NOT_FOUND", "class": "C2", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}`: {"jsonrpc"},
 		`{"schema_version": 1,
-			"shapes": [{"id": "ton.error", "interface": "rest", "code": "/code", "message": "/error", "source": "s"}],
+			"shapes": [{"id": "ton.error", "interface": "rest", "code": "/code", "message": "/error", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}],
 			"rows": [{"id": "ton.block_not_found", "interface": "rest", "scope": "read", "status": 500, "contains": "block not found",
-				"error": "CHAIN_TON_BLOCK_NOT_FOUND", "class": "C3", "reason": "not_found", "source": "s"}]}`: {"rest"},
+				"error": "CHAIN_TON_BLOCK_NOT_FOUND", "class": "C3", "reason": "not_found", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}`: {"rest"},
 		`{"schema_version": 1, "rows": [
-			{"id": "cosmos.broadcast_ok", "interface": "rest", "methods": ["POST /cosmos/tx/v1beta1/txs"], "answer": true, "at": "/tx_response/code", "code": 0, "write": "took_it", "source": "s"},
-			{"id": "cosmos.tx_in_mempool", "interface": "rest", "methods": ["POST /cosmos/tx/v1beta1/txs"], "code": "sdk/19", "error": "CHAIN_TX_ALREADY_KNOWN", "write": "took_it", "source": "s"}]}`: {"rest"},
+			{"id": "cosmos.broadcast_ok", "interface": "rest", "methods": ["POST /cosmos/tx/v1beta1/txs"], "answer": true, "at": "/tx_response/code", "code": 0, "write": "took_it", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"},
+			{"id": "cosmos.tx_in_mempool", "interface": "rest", "methods": ["POST /cosmos/tx/v1beta1/txs"], "code": "sdk/19", "error": "CHAIN_TX_ALREADY_KNOWN", "write": "took_it", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}`: {"rest"},
 		`{"schema_version": 1, "rows": [{"id": "sui.tx_not_found", "interface": "graphql", "methods": ["transaction"], "answer": true,
-			"at": "/data/transaction", "code": null, "error": "CHAIN_SUI_TX_NOT_FOUND", "class": "C3", "reason": "not_found", "source": "s"}]}`: {"graphql"},
+			"at": "/data/transaction", "code": null, "error": "CHAIN_SUI_TX_NOT_FOUND", "class": "C3", "reason": "not_found", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}`: {"graphql"},
 		`{"schema_version": 1, "rows": [{"id": "cosmossdk.account_not_found", "disabled": true}]}`: {"rest"},
 		// On grpc a number is a gateway's HTTP status (PRD §3.1, Part III D12), as the matcher reads it.
-		`{"schema_version": 1, "rows": [{"id": "sui.gateway_unavailable", "interface": "grpc", "status": 503, "error": "CHAIN_SUI_GATEWAY_DOWN", "class": "C5", "source": "s"}]}`: {"grpc"},
+		`{"schema_version": 1, "rows": [{"id": "sui.gateway_unavailable", "interface": "grpc", "status": 503, "error": "CHAIN_SUI_GATEWAY_DOWN", "class": "C5", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}`: {"grpc"},
 		// grpc-go's gateway text is checked on grpc rows only: on GraphQL a short contains is no gateway text.
-		`{"schema_version": 1, "rows": [{"id": "sui.x", "interface": "graphql", "contains": "x", "error": "CHAIN_SUI_X", "class": "C2", "source": "s"}]}`: {"graphql"},
+		`{"schema_version": 1, "rows": [{"id": "sui.x", "interface": "graphql", "contains": "x", "error": "CHAIN_SUI_X", "class": "C2", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}`: {"graphql"},
 		// A not-found answer row naming a verdict the router relies on keeps the C3 an answer row gives.
 		`{"schema_version": 1, "rows": [{"id": "bitcoin.tx_not_found", "interface": "jsonrpc", "methods": ["getrawtransaction"], "answer": true,
-			"at": "/result", "code": null, "error": "CHAIN_TX_NOT_FOUND", "class": "C3", "reason": "not_found", "source": "s"}]}`: {"jsonrpc"},
+			"at": "/result", "code": null, "error": "CHAIN_TX_NOT_FOUND", "class": "C3", "reason": "not_found", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}`: {"jsonrpc"},
 	}
 	for raw, served := range examples {
 		require.Empty(t, section(t, "CHAIN", served, raw), raw)
@@ -93,7 +92,6 @@ func TestSectionReportsEachRule(t *testing.T) {
 		{"code 429", `{"schema_version":1,"rows":[{"id":"x.a","interface":"jsonrpc","code":"429","error":"CHAIN_SOLANA_A","class":"C4"}]}`, "4.3/code", nil},
 		{"the router's status prefix", `{"schema_version":1,"rows":[{"id":"x.a","interface":"jsonrpc","contains":"HTTP 429","error":"CHAIN_SOLANA_A","class":"C4"}]}`, "4.3/text", nil},
 		{"grpc-go's gateway text", `{"schema_version":1,"rows":[{"id":"x.a","interface":"grpc","regex":"(?i)unexpected http status code","error":"CHAIN_SOLANA_A","class":"C5"}]}`, "4.3/text", nil},
-		{"a route-refusal phrase on rest", `{"schema_version":1,"rows":[{"id":"x.a","interface":"rest","contains":"route not found","error":"CHAIN_SOLANA_A","class":"C3","reason":"method_off"}]}`, "4.3/text", nil},
 		{"an answer row without methods", `{"schema_version":1,"rows":[{"id":"x.a","interface":"rest","answer":true,"write":"took_it"}]}`, "4.1/answer", nil},
 		{"an answer row giving neither", `{"schema_version":1,"rows":[{"id":"x.a","interface":"rest","methods":["GET /a"],"answer":true,"error":"CHAIN_SOLANA_A","class":"C2"}]}`, "4.1/answer", nil},
 		{"at on an error row", `{"schema_version":1,"rows":[{"id":"x.a","interface":"rest","at":"/a","code":1,"error":"CHAIN_SOLANA_A","class":"C2"}]}`, "4.1/at", nil},
@@ -130,9 +128,7 @@ func TestSectionReportsEachRule(t *testing.T) {
 		// Without the class rule this row beats the status: step 3 lets an over_limit row decide a RESOURCE_EXHAUSTED.
 		{"a router-owned verdict on RESOURCE_EXHAUSTED as C2 over_limit", `{"schema_version":1,"rows":[{"id":"x.a","interface":"grpc","status":"RESOURCE_EXHAUSTED","error":"NODE_SERVICE_UNAVAILABLE","class":"C2","reason":"over_limit"}]}`, "4.1/class", nil},
 		{"a regex with grpc-go's gateway text in its own casing", `{"schema_version":1,"rows":[{"id":"x.a","interface":"grpc","regex":"unexpected HTTP status code received from server","error":"CHAIN_SOLANA_A","class":"C5"}]}`, "4.3/text", nil},
-		{"a regex with a route phrase in the reply's casing", `{"schema_version":1,"rows":[{"id":"x.a","interface":"rest","regex":"Method Not Allowed","error":"CHAIN_SOLANA_A","class":"C2"}]}`, "4.3/text", nil},
-		{"a regex that reaches a route phrase only in another casing", `{"schema_version":1,"rows":[{"id":"x.a","interface":"rest","regex":"(Method|METHOD) Not Allowed","error":"CHAIN_SOLANA_A","class":"C2"}]}`, "4.3/text", nil},
-		{"a regex with a route phrase and more after it", `{"schema_version":1,"rows":[{"id":"x.a","interface":"rest","regex":"(?i)route not found: /v1","error":"CHAIN_SOLANA_A","class":"C2"}]}`, "4.3/text", nil},
+		{"a regex that reaches grpc-go's gateway text only in another casing", `{"schema_version":1,"rows":[{"id":"x.a","interface":"grpc","regex":"(Unexpected|UNEXPECTED) HTTP status code received from server","error":"CHAIN_SOLANA_A","class":"C5"}]}`, "4.3/text", nil},
 		{"a regex with the router's status prefix and more after it", `{"schema_version":1,"rows":[{"id":"x.a","interface":"jsonrpc","regex":"^HTTP 429: Too Many","error":"CHAIN_SOLANA_A","class":"C4"}]}`, "4.3/text", nil},
 		{"a row without its source", `{"schema_version":1,"rows":[{"id":"x.a","interface":"jsonrpc","code":1,"error":"CHAIN_SOLANA_A","class":"C2"}]}`, "2.2/source", nil},
 		{"a code that is an object", `{"schema_version":1,"rows":[{"id":"x.a","interface":"jsonrpc","code":{"a":1},"error":"CHAIN_SOLANA_A","class":"C2"}]}`, "2.2/code", nil},
@@ -146,6 +142,11 @@ func TestSectionReportsEachRule(t *testing.T) {
 		{"a shape's method named twice", `{"schema_version":1,"shapes":[{"id":"x.s","interface":"rest","methods":["GET /a","GET /a"],"code":"/c"}]}`, "2.4/methods", nil},
 		{"write_rows naming an interface twice", `{"schema_version":1,"write_rows":["rest","rest"]}`, "2.1/write_rows", nil},
 		{"plain_text naming a method twice", `{"schema_version":1,"plain_text":["GET /a","GET /a"]}`, "2.1/plain_text", nil},
+		{"plain_text naming a path without its verb", `{"schema_version":1,"plain_text":["/blocks/tip/hash"]}`, "2.1/plain_text", nil},
+		{"plain_text naming a verb in lower case", `{"schema_version":1,"plain_text":["get /blocks/tip/hash"]}`, "2.1/plain_text", nil},
+		{"plain_text naming a verb and no api", `{"schema_version":1,"plain_text":["GET "]}`, "2.1/plain_text", nil},
+		{"plain_text naming a verb alone", `{"schema_version":1,"plain_text":["GET"]}`, "2.1/plain_text", nil},
+		{"plain_text naming a method with two spaces", `{"schema_version":1,"plain_text":["GET  /blocks/tip/hash"]}`, "2.1/plain_text", nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -159,16 +160,15 @@ func TestSectionReportsEachRule(t *testing.T) {
 	}
 }
 
-// Every route-refusal phrase the router reads is refused on rest and graphql, as a contains and as a
-// regex in the casing a reply carries it.
-func TestEveryRouteRefusalPhraseIsRefused(t *testing.T) {
-	phrases := common.RouteRefusalPhrases()
-	require.NotEmpty(t, phrases)
-	for _, phrase := range phrases {
+// The router's generic REST table no longer reads a route-refusal phrase, so a spec row on
+// rest or graphql may match one, as a contains and as a regex in the casing a reply carries it
+// (PRD §4.3 refused them only while those rows stood).
+func TestARouteRefusalPhraseIsASpecRowsToRead(t *testing.T) {
+	for _, phrase := range []string{"endpoint not found", "route not found", "path not found", "method not allowed"} {
 		for _, apiInterface := range []string{"rest", "graphql"} {
 			for _, matcher := range []string{`"contains":"` + phrase + `"`, `"regex":"` + strings.ToUpper(phrase[:1]) + phrase[1:] + `"`} {
-				raw := `{"schema_version":1,"rows":[{"id":"x.a","interface":"` + apiInterface + `",` + matcher + `,"error":"CHAIN_SOLANA_A","class":"C2","source":"s"}]}`
-				require.Equal(t, []string{"4.3/text"}, rules(section(t, "SOLANA", []string{apiInterface}, raw)), raw)
+				raw := `{"schema_version":1,"rows":[{"id":"x.a","interface":"` + apiInterface + `",` + matcher + `,"error":"CHAIN_SOLANA_A","class":"C2","source":"https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}`
+				require.Empty(t, rules(section(t, "SOLANA", []string{apiInterface}, raw)), raw)
 			}
 		}
 	}
@@ -190,7 +190,7 @@ func TestASectionTheRouterCannotDecodeIsReported(t *testing.T) {
 func TestAKeyInAnotherCasingIsASchemaMismatch(t *testing.T) {
 	for _, raw := range []string{
 		`{"schema_version":1,"Rows":[]}`,
-		`{"schema_version":1,"rows":[{"id":"x.a","interface":"jsonrpc","code":1,"error":"CHAIN_SOLANA_A","Class":"C2","source":"s"}]}`,
+		`{"schema_version":1,"rows":[{"id":"x.a","interface":"jsonrpc","code":1,"error":"CHAIN_SOLANA_A","Class":"C2","source":"https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}`,
 		`{"schema_version":1,"shapes":[{"id":"x.s","interface":"rest","code":"/c","when":{"At":"/c","not":0}}]}`,
 	} {
 		_, err := DecodeSectionStrict(json.RawMessage(raw))
@@ -203,7 +203,7 @@ func TestAKeyInAnotherCasingIsASchemaMismatch(t *testing.T) {
 // names CHAIN_COSMOS_*, the CosmosSDK family's token, and the family's name upper-cased is not one.
 func TestOwnNamesUseTheFamilysToken(t *testing.T) {
 	raw := `{"schema_version":1,"rows":[{"id":"cosmos.insufficient_funds","interface":"rest","methods":["POST /cosmos/tx/v1beta1/txs"],"code":"sdk/5",
-		"error":"%s","class":"C2","write":"refused_it","source":"s"}]}`
+		"error":"%s","class":"C2","write":"refused_it","source":"https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}`
 	require.Empty(t, section(t, "COSMOSSDK", []string{"rest"}, strings.Replace(raw, "%s", "CHAIN_COSMOS_INSUFFICIENT_FUNDS", 1)))
 	require.Equal(t, []string{"4.1/error"}, rules(section(t, "COSMOSSDK", []string{"rest"}, strings.Replace(raw, "%s", "CHAIN_COSMOSSDK_INSUFFICIENT_FUNDS", 1))))
 	require.True(t, ownNamePattern().MatchString("CHAIN_ZKEVM_OUT_OF_COUNTERS"), "Polygon zkEVM's token is the registry's ZKEVM")
@@ -260,7 +260,7 @@ func TestServedInterfacesSkipDisabledCollections(t *testing.T) {
 func TestAMissingImportIsReported(t *testing.T) {
 	dir := t.TempDir()
 	proposal := `{"proposal":{"specs":[{"index":"COSMOSHUB","imports":["COSMOSSDK"],"api_collections":[{"enabled":true,"collection_data":{"api_interface":"grpc"}}],
-		"errors":{"schema_version":1,"rows":[{"id":"cosmos.a","interface":"rest","code":1,"error":"CHAIN_COSMOS_A","class":"C2","source":"s"}]}}]}}`
+		"errors":{"schema_version":1,"rows":[{"id":"cosmos.a","interface":"rest","code":1,"error":"CHAIN_COSMOS_A","class":"C2","source":"https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}}]}}`
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "cosmoshub.json"), []byte(proposal), 0o600))
 	loaded, err := LoadPath(dir)
 	require.NoError(t, err)
@@ -323,10 +323,18 @@ func TestTheSchemaNamesEveryFieldTheRouterDecodes(t *testing.T) {
 	require.Equal(t, jsonFields(reflect.TypeOf(spectypes.ShapeWhen{})), keys(schema.Defs["shape"].Properties["when"].Properties))
 }
 
-// The schema's enums and row id pattern are the validator's own vocabulary, so a class, reason,
-// write verdict, scope, field or interface added to one cannot be missing from the other.
+// The schema's enums, row id pattern and plain_text entry pattern are the validator's own vocabulary,
+// so a class, reason, write verdict, scope, field or interface added to one cannot be missing from
+// the other.
 func TestTheSchemaEnumsAreTheValidatorsVocabulary(t *testing.T) {
 	var schema struct {
+		Properties struct {
+			PlainText struct {
+				Items struct {
+					Pattern string `json:"pattern"`
+				} `json:"items"`
+			} `json:"plain_text"`
+		} `json:"properties"`
 		Defs struct {
 			Interface struct {
 				Enum []string `json:"enum"`
@@ -357,12 +365,12 @@ func TestTheSchemaEnumsAreTheValidatorsVocabulary(t *testing.T) {
 	require.Equal(t, copyOf(scopes), copyOf(row["scope"].Enum))
 	require.Equal(t, copyOf(fields), copyOf(row["field"].Enum))
 	require.Equal(t, rowIDPattern.String(), row["id"].Pattern)
+	require.Equal(t, plainTextMethodPattern.String(), schema.Properties.PlainText.Items.Pattern, "a plain_text entry")
 }
 
 // The lists the validator enforces are the router's own.
 func TestTheValidatorReadsTheRoutersLists(t *testing.T) {
 	require.True(t, ownNamePattern().MatchString("CHAIN_SOLANA_BLOCKHASH_NOT_FOUND"))
-	require.Contains(t, common.RouteRefusalPhrases(), "endpoint not found")
 	writes := keeper.WriteMethods()
 	require.NotEmpty(t, writes)
 	var sendRaw bool

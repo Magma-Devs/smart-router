@@ -105,13 +105,22 @@ func (e *Endpoint) StateReason(reason EndpointDisableReason) (StateReasonRecord,
 	return rec, held
 }
 
-// ClearStateReasons drops every state reason and returns how many were held. Only the operator
-// reset calls it: no automatic path may clear a state reason it does not own.
+// ClearStateReasons drops every state reason but verification-inconclusive, and returns how many it
+// dropped. Only the operator reset calls it: no automatic path may clear a state reason it does not
+// own. verification-inconclusive stays because verification alone owns it: the reset runs no check,
+// so nothing has yet shown that the url serves the chain, and a url held for that must stay out of
+// rotation and out of the cache (MAG-5134).
 func (e *Endpoint) ClearStateReasons() int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	n := len(e.stateReasons)
-	e.stateReasons = nil
+	n := 0
+	for reason := range e.stateReasons {
+		if reason == EndpointDisableVerificationInconclusive {
+			continue
+		}
+		delete(e.stateReasons, reason)
+		n++
+	}
 	return n
 }
 

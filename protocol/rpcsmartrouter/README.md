@@ -64,6 +64,8 @@ Cross-validation can be turned on two ways, which compose via `clamp(caller, flo
 - **Per-request headers** (the caller opts in per call):
   - `router-cross-validation-max-participants: N` — fan out to N providers.
   - `router-cross-validation-agreement-threshold: M` — require M identical responses.
+  - `router-cross-validation-groups: a,b` — optional. Ask only the providers whose `group-label`
+    is one of the named groups (see [Naming the groups a request may ask](../../docs/CROSS-VALIDATION.md#naming-the-groups-a-request-may-ask)).
 - **Per-method operator policy** (config-driven, below). An operator policy can *mandate*
   cross-validation even with no caller headers (`enabled: true`), set a **floor** the caller
   may exceed, a **cap** that overrides a stricter caller, or *forbid* caller-driven
@@ -224,8 +226,11 @@ A **request-time structural fail-fast** (a capacity/diversity check that aborts 
 upstream relay runs* — the `insufficient-capacity` / `insufficient-groups` reasons below) carries
 **only** `router-cross-validation-status: failed` and `router-cross-validation-failure-reason`. The
 provider-list headers are omitted because no providers were queried; `failure-reason` is the
-discriminator the client needs. (The request still increments
-`cross_validation_requests_total` / `cross_validation_failed_total`.)
+discriminator the client needs. A refusal the fleet causes still increments
+`cross_validation_requests_total` / `cross_validation_failed_total`. A refusal only the caller's own
+cross-validation headers cause is answered `400` `REQUEST_REFUSED` (`INVALID_ARGUMENT` on gRPC)
+instead of `503` `NO_PROVIDERS`, and moves no cross-validation counter: lower the headers, a retry
+does not help ([CROSS-VALIDATION.md](../../docs/CROSS-VALIDATION.md), MAG-6223).
 
 The router does **not** automatically retry with a different provider set on a quorum failure;
 the structured signal lets the client decide its next action. The failure headers reach clients on
@@ -532,16 +537,21 @@ inlinable no-op call and nothing else.
 
 A caller asks for an extension, such as `archive`, with the `router-extension` request header
 (comma-separated for several). When no node on the router offers one it asked for, the request is
-still served, from a node without it, and the reply says so:
+still served, from a node without it, and the reply says so. So does the reply to a request that
+holds a write, which takes no extension, named or added by the router: extensions describe the blocks
+a request reads, and a write reads none.
 
 | Header | Value |
 | --- | --- |
-| `Router-Extension-Unavailable` | The extensions the caller asked for with `router-extension` that no node on this router offers, or that the request does not take, comma-separated. The answer came from a node without them, so a caller that needs one of them should not trust it. A write, and a batch whose every request is a write, takes none: extensions describe the blocks a request reads. A batch that holds a read keeps them. |
+| `Router-Extension-Unavailable` | The extensions the request was served without, comma-separated: the ones the caller asked for with `router-extension` that no node on this router offers, and, on a request that holds a write, every one it would have taken, named or added by the router. The answer came from a node chosen without them, so a caller that needs one of them should not trust it. |
 
-The header is absent when every requested extension was applied, so its presence alone means the
-request was served without something the caller asked for. It only ever names extensions the
-caller requested: one the router adds on its own, such as `archive` for an `eth_call` deep behind
-the head, is never listed, and `router-extension: none` never produces it. The header arrives as an
+The header is absent when the request was served with every extension it asked for. On any request
+but one that holds a write, it names only extensions the caller requested: one the router adds on
+its own, such as `archive` for an `eth_call` deep behind the head, is never listed, and
+`router-extension: none` never produces it. A request that holds a write takes no extension, so its
+header names every one it would have taken: the ones the caller asked for, and one the router would
+have added, such as `archive` for an old-block read in the same batch, so the client learns that
+read was served without it. The header arrives as an
 HTTP response header on JSON-RPC, REST and Tendermint RPC, and as response metadata on gRPC;
 messages over a WebSocket carry no headers.
 
@@ -567,6 +577,22 @@ own headers are appended, the reply keeps only:
 | `Content-Type`, `Content-Encoding` | the client needs them to decode the body (`common.TransportReplyHeaders`) |
 | `Retry-After`, `Date` | a 429's wait is computed from them: an HTTP-date `Retry-After` is measured against the upstream's own `Date`. `Date` is kept for that reading; the HTTP response the client sees carries fasthttp's own |
 | headers the chain spec declares in the reply direction (`pass_reply`, `pass_both`, `pass_ignore`) | part of that chain's API contract: today the Cosmos block-height header and Aptos's eight ledger-state headers, pagination cursor included. Resolved for the whole API interface, not the matched collection: Aptos declares them on its GET collection, its nodes send them on POST too, and the Aptos Rust SDK fails a call that comes back without all seven |
+
+A REST upstream's reply that names no `Content-Type` is labelled by its body, where JSON-RPC,
+Tendermint RPC and GraphQL, which relay JSON bodies only, send `application/json`:
+
+| Body of a REST reply with no `Content-Type` | The client reads |
+| --- | --- |
+| any valid JSON value: an object, an array, a string, a number, `true`, `false` or `null`, a byte order mark ahead of it allowed | `application/json; charset=utf-8` |
+| any other valid UTF-8 | `text/plain; charset=utf-8` |
+| bytes that are not UTF-8 | `application/octet-stream` |
+| empty | no `Content-Type` |
+
+One reading serves a reply relayed as it came, a node error included, and a failed relay's reply.
+A `Content-Type` header with no value names no type, so the body is read. A relayed reply with a
+`Content-Encoding` other than `identity` and no `Content-Type` is not read, since its bytes are
+encoded: it keeps `application/json`. The rule is `restUntypedReplyContentType` in
+`protocol/chainlib/rest_reply_content_type.go` (MAG-6399).
 
 Everything else the upstream or its CDN sends — server and ray ids, its CORS policy, cookies,
 quota counters, product headers — is dropped, and so is any header an upstream sends under a

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -323,8 +324,12 @@ func TestClientRedial_RestoresEverySubscriptionOnTheKeptConnection(t *testing.T)
 	}, 10*time.Second, 10*time.Millisecond, "both subscriptions are restored after the redial")
 	time.Sleep(500 * time.Millisecond) // room for a wrong goodbye to land
 
-	require.Zero(t, h.upstreamCalls("eth_unsubscribe"),
-		"the replaced subscriptions died with the old socket; a goodbye travels over the new one")
+	// The mock node answers the redial's "status" call as a subscribe and pushes on it, and
+	// rpcclient ends that subscription nobody holds; the replaced ones get no goodbye.
+	for _, req := range h.srv.requestsFor("eth_unsubscribe") {
+		require.NotContains(t, []string{strconv.Quote(firstOldID), strconv.Quote(secondOldID)}, req[1],
+			"the replaced subscriptions died with the old socket; a goodbye travels over the new one")
+	}
 	require.True(t, conn.IsHealthy(), "a client that redialed on its own is not a dead socket")
 	require.True(t, h.poolHolds(conn))
 	require.Same(t, conn, mustConnOf(t, h, firstSub), "the restore re-subscribes over the kept connection")

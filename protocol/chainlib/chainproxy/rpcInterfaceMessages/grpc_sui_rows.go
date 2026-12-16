@@ -44,15 +44,12 @@ const suiGRPCUndecodableRequest = "failed to decode Protobuf message"
 // router dropped the answer.
 const grpcReplyOverLimit = "grpc: received message larger than max"
 
-// grpcEdgeRateLimited opens the error grpc-go gives when an HTTP proxy in front of the node answered
-// 429 instead of a gRPC reply (UNAVAILABLE "unexpected HTTP status code received from server: 429
-// (Too Many Requests)"): the vendor's edge refused the call, so no node saw it. The status table's
-// rate-limit text rows already file it as a rate limit.
-const grpcEdgeRateLimited = "unexpected HTTP status code received from server: 429"
-
 // suiGRPCWriteCopy reads one copy's error reply to an ExecuteTransaction, in order:
 //
-//	      A vendor's edge answered 429 instead of the node: rejected.
+//	      A vendor's edge answered 429 instead of the node (UNAVAILABLE "unexpected HTTP status
+//	      code received from server: 429"): may have run, as a 429 is on every interface. A
+//	      gateway can throttle after it passed the transaction on. The status table's rate-limit
+//	      text rows file it as a rate limit.
 //	G-W1  INVALID_ARGUMENT from the request's own checks, or with no message (a missing
 //	      transaction field): rejected.
 //	G-W3  INVALID_ARGUMENT "Invalid user signature: ...": may have run. The orchestrator checks the
@@ -78,11 +75,6 @@ const grpcEdgeRateLimited = "unexpected HTTP status code received from server: 4
 // PERMISSION_DENIED, UNAUTHENTICATED: the vendor in front of it) is rejected. Any other status may
 // have run. G-W10 (OK) is a success, which never reaches here: the copy ran.
 func suiGRPCWriteCopy(code uint32, message string) GRPCWriteCopy {
-	// Matched by the proxy's own wording only: a Sui text that mentions a rate limit (the last error
-	// of a timeout before finality) is still the node's, after submission.
-	if strings.HasPrefix(message, grpcEdgeRateLimited) {
-		return GRPCWriteCopy{Outcome: GRPCWriteRejected}
-	}
 	switch codes.Code(code) {
 	case codes.InvalidArgument:
 		if message == "" || grpcStartsWithAny(message, suiGRPCRefusedBeforeSubmission) || strings.Contains(message, suiGRPCSignatureLimit) { // G-W1

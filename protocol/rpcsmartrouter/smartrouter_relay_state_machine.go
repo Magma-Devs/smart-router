@@ -119,12 +119,16 @@ func NewSmartRouterRelayStateMachineWithPolicy(
 					return nil, utils.FormatError("invalid cross-validation headers", err, utils.LogAttr("GUID", ctx))
 				}
 			}
-			for _, policyMethod := range policyMethods {
-				if eff, applies := resolver.Resolve(chainID, apiInterface, policyMethod, caller, callerPresent); applies {
-					if cvOverride == nil || stricterCrossValidation(eff, *cvOverride) {
-						cvOverride = &eff
-					}
-				}
+			addon, extensions := chainlib.GetAddon(protocolMessage), common.GetExtensionNames(protocolMessage.GetExtensions())
+			cvOverride = strictestCrossValidation(resolver, chainID, apiInterface, policyMethods, addon, extensions, caller, callerPresent)
+			if cvOverride != nil && callerPresent {
+				// The caller's headers shaped this request. What the operator's policies give it
+				// without them lets the capacity guard tell a refusal the headers caused from a fleet
+				// too short for the policy itself (MAG-6223).
+				marked := *cvOverride
+				marked.FromCallerHeaders = true
+				marked.WithoutCallerHeaders = strictestCrossValidation(resolver, chainID, apiInterface, policyMethods, addon, extensions, common.CrossValidationParams{}, false)
+				cvOverride = &marked
 			}
 			if cvOverride != nil {
 				eff := *cvOverride
@@ -177,6 +181,21 @@ func crossValidationPolicyMethods(apiInterface, method string) []string {
 		return strings.Split(method, rpcInterfaceMessages.GraphQLMethodSeparator)
 	}
 	return []string{method}
+}
+
+// strictestCrossValidation is the strictest of the cross-validation shapes resolver gives a request of
+// policyMethods on addon and extensions, with the caller's parameters caller (callerPresent: the
+// request carried them), or nil when no policy applies to any of them.
+func strictestCrossValidation(resolver *CrossValidationPolicyResolver, chainID, apiInterface string, policyMethods []string, addon string, extensions []string, caller common.CrossValidationParams, callerPresent bool) *common.CrossValidationParams {
+	var strictest *common.CrossValidationParams
+	for _, policyMethod := range policyMethods {
+		if eff, applies := resolver.ResolveForRequest(chainID, apiInterface, policyMethod, addon, extensions, caller, callerPresent); applies {
+			if strictest == nil || stricterCrossValidation(eff, *strictest) {
+				strictest = &eff
+			}
+		}
+	}
+	return strictest
 }
 
 // stricterCrossValidation reports whether a demands more agreement than b: a higher agreement

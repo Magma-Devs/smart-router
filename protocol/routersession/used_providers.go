@@ -28,6 +28,17 @@ type BlockedProvidersInf interface {
 	GetBlockedProviders() []string
 }
 
+// CallerBlockedProviders is the request's own router-providers-block list: the providers the caller
+// excluded, without any the router added while it served the request.
+func (up *UsedProviders) CallerBlockedProviders() map[string]struct{} {
+	if up == nil {
+		return nil
+	}
+	up.lock.RLock()
+	defer up.lock.RUnlock()
+	return maps.Clone(up.originalUnwantedProviders)
+}
+
 func NewUsedProviders(blockedProviders BlockedProvidersInf) *UsedProviders {
 	// originalUnwantedProviders holds ONLY the user's blocklist. Each router key is seeded from a
 	// COPY of it (see newSeededUniqueUsedProviders), never a reference — sharing one reference let a
@@ -343,6 +354,25 @@ func (up *UsedProviders) createOrUseUniqueUsedProvidersForKey(key RouterKey) *Un
 	return uniqueUsedProviders
 }
 
+// ExcludeProviders leaves the given providers out of the whole request, on every extension route,
+// the way the caller's own router-providers-block list does: they join that list, so a route
+// opened later is seeded with them too, and callerBlockedEveryProvider counts them as the caller's
+// doing. The cross-validation groups header uses it for the providers outside the groups the caller
+// named (MAG-6214).
+func (up *UsedProviders) ExcludeProviders(addresses []string) {
+	if up == nil || len(addresses) == 0 {
+		return
+	}
+	up.lock.Lock()
+	defer up.lock.Unlock()
+	for _, address := range addresses {
+		up.originalUnwantedProviders[address] = struct{}{}
+		for _, unique := range up.uniqueUsedProviders {
+			unique.unwantedProviders[address] = struct{}{}
+		}
+	}
+}
+
 func (up *UsedProviders) AddUnwantedAddresses(address string, routerKey RouterKey) {
 	if up == nil {
 		utils.FormatError("UsedProviders.AddUnwantedAddresses is nil, misuse detected", nil)
@@ -357,7 +387,7 @@ func (up *UsedProviders) AddUnwantedAddresses(address string, routerKey RouterKe
 // ReleaseFromLatestBatch removes a provider from the current batch as if it
 // had never dispatched. Use when a session is dropped AFTER AddUsed but BEFORE
 // any response was sent to the RelayProcessor (e.g. by a pre-dispatch filter
-// such as filterEndpointsByConsistency in the smart router).
+// such as filterEndpointsByConsistencyWithLag in the smart router).
 //
 // Decrements sessionsLatestBatch so RelayProcessor.checkEndProcessing's
 // "all workers reported back" exit (responsesCount >= sessionsLatestBatch)
