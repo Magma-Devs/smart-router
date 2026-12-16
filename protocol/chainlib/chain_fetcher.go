@@ -2352,6 +2352,17 @@ func (cf *ChainFetcher) verifyVia(ctx context.Context, router ChainRouter, chain
 	nodeFailure := func(reason string, err error) error {
 		return failedFor(reason, answeredWith(cf.replyVerdict(chainMessage, reply), err))
 	}
+	// mismatch is a value the check read that is not the one it wants. Read from a reply whose status
+	// says the node or a gateway in front of it failed (a 5xx, a 408: C5), the value is no answer to
+	// the check but that failure's own: a gRPC gateway's 503 carries {"code":14}, and a check that
+	// reads an error reply's code (COSMOSSDK's simulate) read it as a wrong value. It decided nothing
+	// (Q156, MAG-6424).
+	mismatch := func(err error) error {
+		if reply.StatusCode >= http.StatusInternalServerError || reply.StatusCode == http.StatusRequestTimeout {
+			return nodeFailure(ReasonNodeError, err)
+		}
+		return failedFor(ReasonMismatch, err)
+	}
 	if nodeErr := grpcNodeErrorReply(reply, chainMessage); nodeErr != nil {
 		return nodeFailure(ReasonNodeError, utils.FormatWarning("[-] verify failed: the node answered with an error", nodeErr,
 			utils.LogAttr("chain_id", chainId),
@@ -2403,7 +2414,7 @@ func (cf *ChainFetcher) verifyVia(ctx context.Context, router ChainRouter, chain
 		}
 		uint64ParsedResultAsNumber := uint64(parsedResultAsNumber)
 		if uint64ParsedResultAsNumber > latestBlock {
-			return failedFor(ReasonMismatch, utils.FormatWarning("[-] verify failed parsed result is greater than latestBlock", nil,
+			return mismatch(utils.FormatWarning("[-] verify failed parsed result is greater than latestBlock", nil,
 				utils.LogAttr("chainId", chainId),
 				utils.LogAttr("endpoint", metrics.NodeLogName(cf.providerName(), proxyUrl.Url)),
 				utils.LogAttr("Method", parsing.GetApiName()),
@@ -2412,7 +2423,7 @@ func (cf *ChainFetcher) verifyVia(ctx context.Context, router ChainRouter, chain
 			))
 		}
 		if latestBlock-uint64ParsedResultAsNumber < verification.LatestDistance {
-			return failedFor(ReasonMismatch, utils.FormatWarning("[-] verify failed expected block distance is not sufficient", nil,
+			return mismatch(utils.FormatWarning("[-] verify failed expected block distance is not sufficient", nil,
 				utils.LogAttr("chainId", chainId),
 				utils.LogAttr("endpoint", metrics.NodeLogName(cf.providerName(), proxyUrl.Url)),
 				utils.LogAttr("Method", parsing.GetApiName()),
@@ -2426,7 +2437,7 @@ func (cf *ChainFetcher) verifyVia(ctx context.Context, router ChainRouter, chain
 	if comparesValue(verification) {
 		rawData := parsedInput.GetRawParsedData()
 		if rawData != verification.Value {
-			return failedFor(ReasonMismatch, utils.FormatWarning("[-] verify failed expected and received are different", nil,
+			return mismatch(utils.FormatWarning("[-] verify failed expected and received are different", nil,
 				utils.LogAttr("chainId", chainId),
 				utils.LogAttr("endpoint", metrics.NodeLogName(cf.providerName(), proxyUrl.Url)),
 				utils.LogAttr("rawParsedBlock", rawData),

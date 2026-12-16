@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -18,6 +19,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlibtest/fixture"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
+	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	specutils "github.com/magma-Devs/smart-router/utils/keeper"
 )
@@ -301,6 +303,63 @@ func TestGrpcCheck_ARefusalOfTheRouterDecides(t *testing.T) {
 			require.NotNil(t, RefusalOf(headErr))
 			needsHead := &VerificationFailure{Check: CheckLatestBlock, Err: fmt.Errorf("latest block unavailable: %w", headErr)}
 			require.False(t, inconclusiveCheck(verification, needsHead), "so does the refused head read a check needed")
+		})
+	}
+}
+
+// statusReplyRouter answers every SendNodeMsg with one HTTP status and body, as the REST proxy hands a
+// node's reply on: a 5xx other than a 504, and a 408, reach the check as a reply, not as an error.
+type statusReplyRouter struct {
+	status int
+	body   string
+}
+
+func (r statusReplyRouter) SendNodeMsg(ctx context.Context, chainMessage ChainMessageForSend, extensions []string) (*RelayReplyWrapper, common.NodeUrl, string, error) {
+	return &RelayReplyWrapper{StatusCode: r.status, RelayReply: &pairingtypes.RelayReply{Data: []byte(r.body)}}, common.NodeUrl{Url: "http://127.0.0.1:1"}, "", nil
+}
+
+func (r statusReplyRouter) ExtensionsSupported(internalPath string, extensions []string) bool {
+	return true
+}
+
+// A gRPC gateway's error reply carries the gRPC code in its body, and COSMOSSDK's simulate check reads
+// that code: it passes on the 400 {"code":3} the node gives the invalid transaction it sends. A 5xx or
+// a 408 is the node or its gateway failing (C5): the code in its body is no answer to the check, which
+// decided nothing (Q156), and the url is held. It used to read as a wrong value: a strike. Another
+// code on a 400 is still the node's answer.
+func TestValidate_AGatewaysErrorStatusIsNoAnswerToACheckThatReadsErrorBodies(t *testing.T) {
+	spec, err := specutils.GetSpecFromLocalDirs([]string{"../../specs/"}, "COSMOSHUB")
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name      string
+		status    int
+		body      string
+		undecided bool
+	}{
+		{"503 UNAVAILABLE", http.StatusServiceUnavailable, `{"code":14,"message":"connection refused","details":[]}`, true},
+		{"500 INTERNAL", http.StatusInternalServerError, `{"code":13,"message":"internal","details":[]}`, true},
+		{"408", http.StatusRequestTimeout, `{"code":4,"message":"timeout","details":[]}`, true},
+		{"400 with another code: the node's answer", http.StatusBadRequest, `{"code":5,"message":"not found","details":[]}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chainParser, err := NewChainParser(spectypes.APIInterfaceRest)
+			require.NoError(t, err)
+			chainParser.SetSpec(spec)
+			cf := &ChainFetcher{
+				endpoint:    &routersession.RPCProviderEndpoint{ChainID: "COSMOSHUB", ApiInterface: spectypes.APIInterfaceRest, NodeUrls: []common.NodeUrl{{Url: "http://127.0.0.1:1"}}},
+				chainRouter: statusReplyRouter{status: tc.status, body: tc.body},
+				chainParser: chainParser,
+			}
+			admission, _ := cf.ValidateCollections(context.Background())
+			require.Len(t, admission.pass, 1)
+			index := slices.IndexFunc(admission.pass[0].checks, func(check checkOutcome) bool { return check.verification.Name == "simulate" })
+			require.GreaterOrEqual(t, index, 0, "COSMOSHUB runs simulate")
+			simulate := admission.pass[0].checks[index]
+			require.Error(t, simulate.err)
+			require.Equal(t, tc.undecided, decidedNothing(simulate.err), "%v", simulate.err)
+			require.Equal(t, tc.undecided, simulate.undecided)
+			require.Equal(t, !tc.undecided, admission.URLRefused(0), "%v", admission.URLRefusal(0))
+			require.Equal(t, tc.undecided, admission.URLHeld(0))
 		})
 	}
 }
