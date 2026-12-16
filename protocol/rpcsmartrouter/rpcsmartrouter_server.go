@@ -4563,6 +4563,22 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 						utils.LogAttr("GUID", goroutineCtx),
 					)
 				}
+			} else if isUnscoredRelayOutcome(scoredErr, scored) {
+				// An unknown reply, a refusal, or a well-formed request the node turned down gives the
+				// provider no score sample at all (rulebook Part I: "'Not scored' means none: the score
+				// is untouched"; R-G; the class table's C3 and C6 rows; MAG-5248 round 3). The success
+				// arm below would sample availability 1 and the fast reply's latency, and clear the
+				// session's consecutive errors, so a URL that redirects or refuses every request would
+				// rank with a healthy one. Only a C3 among them ends a pause (UnscoredReply.ClearsPause).
+				if scored.Unscored.ClearsPause(statusCode) {
+					relayHoldoff().RecordAnswer(holdoffProvider, holdoffURL)
+				}
+				releaseErr := fmt.Errorf("upstream reply not scored (status %d)", statusCode)
+				if errSession := rpcss.sessionManager.OnSessionNotScored(singleConsumerSession, releaseErr); errSession != nil {
+					utils.FormatWarning("OnSessionNotScored failed for direct RPC", errSession,
+						utils.LogAttr("GUID", goroutineCtx),
+					)
+				}
 			} else if !shouldFailSession {
 				// The endpoint answered for real — success or a plain client error — so any
 				// standing rate-limit hold-off for it is stale.
@@ -6410,6 +6426,14 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 		return
 	}
 
+	// An answer that is never cached (a failed abci_query, MAG-5248 item 10).
+	if relayResult.NeverCached {
+		utils.FormatDebug("cache write skipped: an answer that is never cached",
+			utils.LogAttr("GUID", ctx),
+		)
+		return
+	}
+
 	// Skip if no reply data
 	if relayResult.Reply == nil {
 		utils.FormatDebug("cache write skipped: no reply data",
@@ -7600,7 +7624,9 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		// read (MAG-5254, restReadRedirectNotFollowed); a write's or a broadcast's counts at once, as
 		// every other failure does (MAG-6236). Both are held through holdReadFault, which marks the
 		// attempt held, so a read whose every attempt met such a fault still makes its deciding
-		// attempt. The router's own health check, and every other failure, counts at once.
+		// attempt. A read batch's 2xx that is not the batch's shape is the node's reply, and its fault
+		// is the node-error arm's below (markUnpairedReply). The router's own health check, and every
+		// other failure, counts at once.
 		if shouldMarkUnhealthy && targetEndpoint != nil {
 			strike := func() { targetEndpoint.MarkUnhealthy(endpointDisableReasonFor(classified)) }
 			heldFault := readFaultInServerErrorDocument(rpcss.listenEndpoint.ApiInterface, chainMessage, err) ||
@@ -7663,8 +7689,11 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		// incident two different ways depending only on the customer's api-interface, and a
 		// dashboard grouped by disable_reason would show two half-incidents. The one verdict decides
 		// both the health and the reason.
+		// The status reaches the rows as the JSON-RPC sender writes it ("HTTP 429"), so JSON-RPC's status
+		// rows read it, where its table has no row for the bare code since the body's mirrored 429 row
+		// went (MAG-5248); REST's code rows read the code first.
 		statusClassified := common.ClassifyError(nil,
-			rpcss.directRelayChainFamily(), rpcss.directRelayTransport(directConnection), statusCode, "")
+			rpcss.directRelayChainFamily(), rpcss.directRelayTransport(directConnection), statusCode, fmt.Sprintf("HTTP %d", statusCode))
 		shouldMarkUnhealthy, _ := classifyHTTPStatus(statusCode, statusClassified)
 		countAttemptError(ctx, common.ErrorOriginOf(ctx, rpcss.listenEndpoint.ApiInterface))
 
@@ -7694,6 +7723,7 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		relayResult.IsDataScope = result.IsDataScope
 		relayResult.IsNodeCapability = result.IsNodeCapability
 		relayResult.IsNodeAtFault = result.IsNodeAtFault
+		relayResult.Unscored = result.Unscored
 		relayResult.ProviderInfo = result.ProviderInfo
 
 		return relayLatency, httpStatusRelayError(statusCode, result.Reply)
@@ -7726,7 +7756,11 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 	// load-bearing — there IsNodeError comes from the HTTP status alone, so a 200 carrying a fault
 	// would take BOTH arms, counting up and then resetting to zero in the same relay. No registry
 	// row produces that shape today; the chaining is what keeps it impossible when one is added.
-	countNodeFault := result.IsNodeAtFault && targetEndpoint != nil && (lostBroadcast == nil || !lostBroadcast(result.IsNodeError))
+	//
+	// A batch reply counts once toward N when any element is a provider fault, whatever its worst
+	// element is: beside a rate limit, which pauses the provider, the fault still counts (rulebook
+	// Part I R-O, "one per class per reply"; common.RelayResult.BatchReading, MAG-5248 item 8).
+	countNodeFault := (result.IsNodeAtFault || result.BatchReading.HoldsProviderFault()) && targetEndpoint != nil && (lostBroadcast == nil || !lostBroadcast(result.IsNodeError))
 	clientGRPC := !routerHealthCheck && directConnection.GetProtocol() == routersession.DirectRPCProtocolGRPC
 	if clientGRPC && countNodeFault && statusCode == int(codes.Internal) {
 		health, _ := ctx.Value(grpcRequestHealthKey{}).(*routersession.RequestEndpointHealth)
@@ -7811,7 +7845,16 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 	relayResult.RetryAfter = result.RetryAfter
 	relayResult.IsDataScope = result.IsDataScope
 	relayResult.IsNodeCapability = result.IsNodeCapability
+	relayResult.Unscored = result.Unscored
 	relayResult.IsNotFoundAnswer = result.IsNotFoundAnswer
+	// A failed abci_query served as the application's answer is never cached (MAG-5248 item 10).
+	relayResult.NeverCached = result.NeverCached
+	// A batch reply read element by element: the results manager files it under its worst element,
+	// and a rate limit among answers does not send it again (MAG-5248 item 8).
+	relayResult.BatchReading = result.BatchReading
+	// A read batch's 2xx that is not the batch's shape: the results manager files it under the
+	// sender's verdict, NODE_MALFORMED_REPLY, without reading the bytes (MAG-5248, 956-8).
+	relayResult.UnpairedReply = result.UnpairedReply
 	relayResult.IsNodeAtFault = result.IsNodeAtFault
 	// The session release reads it: a chain's error claimed under a REST 5xx, and the node's error
 	// that answered a client's Tendermint GET under a 500, are scored by their verdict, not by their
@@ -9026,6 +9069,14 @@ func isDataScopeRelayOutcome(err error, relayResult *common.RelayResult) bool {
 		!shouldFailSessionForResult(err, relayResult)
 }
 
+// isUnscoredRelayOutcome reports a node error whose verdict leaves the provider's score untouched
+// (common.UnscoredReply: an unknown reply, a refusal, a well-formed request the node turned down)
+// and that the availability gate does not already count as a failure.
+func isUnscoredRelayOutcome(err error, relayResult *common.RelayResult) bool {
+	return relayResult != nil && relayResult.IsNodeError && relayResult.Unscored != common.ScoredAsBefore &&
+		!shouldFailSessionForResult(err, relayResult)
+}
+
 // httpStatusRelayError is the error relayInnerDirect fails a relay with when the upstream
 // answered a >=500/429 status. It carries the upstream's answer (status, body, Content-Type) so
 // the client can be given it as is when the relay fails (MAG-4481); Error() is one canonical text
@@ -9055,19 +9106,36 @@ func httpStatusRelayError(statusCode int, reply *pairingtypes.RelayReply) error 
 // the node answered with an error, so it is set only when the reply shows that. On JSON-RPC and
 // Tendermint RPC a node always answers in JSON-RPC, so a body that is not a JSON-RPC reply (a
 // gateway's 401, 403 or 404 page, an empty body) is not the node's answer: it is forwarded as is,
-// without the header (MAG-5072, Omer 12 Nov), as a refused 429 already is (MAG-3030). An error a
-// node reports inside a JSON-RPC result (Tendermint's response code, XRPL's engine result) is
-// still its answer and keeps the header. On REST (MAG-5254 item 10) the header goes only on a reply
+// without the header (MAG-5072, Omer 12 Nov), as a refused 429 already is (MAG-3030). A batch the
+// sender read element by element (common.RelayResult.BatchReading: its count and ids are the
+// batch's) is the node's answer to the batch, and carries the header when it is a node error, also
+// when an element holds neither result nor error: the rulebook's header table puts it "on a
+// composite, when any element is not C1" (Part I; Avi 2026-12-15, 956-6 J2), and MAG-5072's check
+// that every element is a JSON-RPC reply is for a body that may not be the node's. So does a read
+// batch's 2xx reply that is not the batch's shape (common.RelayResult.UnpairedReply, 956-8): a JSON
+// array the node sent, served as its reply when no provider answers, whatever its elements hold
+// ([], a short array, an element with neither result nor error). An error a
+// node reports inside a JSON-RPC result (a Tendermint broadcast's response code, XRPL's engine
+// result) is still its answer and keeps the header. An abci_query whose response code is not 0 is
+// an answer (C1, MAG-5248 item 10) and goes without it. On REST (MAG-5254 item 10) the header goes only on a reply
 // whose body is a JSON error document, an object or an array, the shape every REST node writes its
 // errors in, and never on a 401, 402 or 403: those are the provider refusing the router, not the node
 // answering the request (a 429 is never a node error). An HTML page, plain text or an empty body is
 // forwarded without it. The body read is the one the client gets: a read's 5xx the relay failed by
 // its status (a 502, a 504, a 5xx no row names) goes back as the upstream's own body, from the failed
 // relay's client-facing verdict and not from a reply. A write's goes back as the router's own
-// unclear-write reply (withUnclearWriteStatus), which is no node's answer. Other interfaces are
-// unchanged.
+// unclear-write reply (withUnclearWriteStatus), which is no node's answer.
+//
+// On every interface, a vendor's 401, 402, 403 or 429 never carries it, whatever the body holds: the
+// gateway speaking, not the node (rulebook Part I, the header table: "Never on a vendor's 429, 401,
+// 402 or 403 [...]: one rule on every interface (Omer, 16 Nov; Part IV decision 2 and J-D2)"). That
+// ruling replaces MAG-5072's, which kept the header on a node's JSON-RPC error under one of them.
+// A gRPC status is 0 to 16 and never one of these.
 func identifiedNodeError(protocolMessage chainlib.ProtocolMessage, relayResult *common.RelayResult) bool {
 	if relayResult == nil || !relayResult.IsNodeError {
+		return false
+	}
+	if common.RESTStatusRefusesRouter(relayResult.StatusCode) || relayResult.StatusCode == http.StatusTooManyRequests {
 		return false
 	}
 	if protocolMessage == nil || protocolMessage.GetApiCollection() == nil {
@@ -9075,7 +9143,8 @@ func identifiedNodeError(protocolMessage chainlib.ProtocolMessage, relayResult *
 	}
 	switch protocolMessage.GetApiCollection().CollectionData.ApiInterface {
 	case spectypes.APIInterfaceJsonRPC, spectypes.APIInterfaceTendermintRPC:
-		return rpcInterfaceMessages.IsJsonrpcReply(relayResult.GetReply().GetData())
+		return relayResult.BatchReading != nil || relayResult.UnpairedReply != nil ||
+			rpcInterfaceMessages.IsJsonrpcReply(relayResult.GetReply().GetData())
 	case spectypes.APIInterfaceRest:
 		body := relayResult.GetReply().GetData()
 		if cf := relayResult.GetClientFacing(); cf != nil && cf.UpstreamStatus != 0 {
@@ -9083,7 +9152,7 @@ func identifiedNodeError(protocolMessage chainlib.ProtocolMessage, relayResult *
 				body = cf.UpstreamBody
 			}
 		}
-		return !common.RESTStatusRefusesRouter(relayResult.StatusCode) && isJSONErrorDocument(body)
+		return isJSONErrorDocument(body)
 	}
 	return true
 }

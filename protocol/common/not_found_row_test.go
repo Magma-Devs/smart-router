@@ -95,8 +95,8 @@ func TestSolanaMinus32009IsANotFoundRow(t *testing.T) {
 func TestSolanaMinus32009WordsUnderARequestErrorAreTheRequests(t *testing.T) {
 	const quoted = `Invalid params: invalid type: string "was skipped, or missing in long-term storage", expected u64.`
 	for code, want := range map[int]*RouterError{
-		-32700: RouterErrorUserParseError,
-		-32600: RouterErrorUserInvalidRequest,
+		-32700: RouterErrorNodeParseError,
+		-32600: RouterErrorNodeRefusedRequest,
 		-32602: RouterErrorUserInvalidParams,
 	} {
 		for _, status := range []int{http.StatusOK, http.StatusInternalServerError} {

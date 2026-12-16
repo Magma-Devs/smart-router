@@ -83,14 +83,14 @@ func relayEndAttemptOutcome(t *testing.T, lines []string, upstream string) strin
 	return ""
 }
 
-// TestJSONRPCRead_VendorRateLimitWordingIsHeldOffNotScored_MAG5487 sends a read to a vendor that
-// refuses it inside an HTTP 200 in words of its own, with no row of its own: Tatum's -16429 "Too many
-// requests to upstream", and an EVM provider's -32000 "Rate limit exceeded". The two wording rows
-// read them as rate limits until the release that ships MAG-5248 items 2 and 3, so the vendor is
-// held off, its attempt is rate_limited and its session takes no failure; the read goes to the peer.
-// Without the rows, the first was UNKNOWN_ERROR and scored, toward the session block, and the second
-// the -32000 row's NODE_SERVER_ERROR, which blames the endpoint.
-func TestJSONRPCRead_VendorRateLimitWordingIsHeldOffNotScored_MAG5487(t *testing.T) {
+// TestJSONRPCRead_VendorRateLimitWordingIsUnknown_MAG5248 sends a read to a vendor that refuses it
+// inside an HTTP 200 in words of its own, with no row of its own: Tatum's -16429 "Too many requests
+// to upstream", and an EVM provider's -32000 "Rate limit exceeded". With MAG-5248 items 2 and 3 the
+// wording rows are gone (Omer, 15 Nov, Part I R-0.2): each reply is unknown, so the read goes to the
+// peer, the vendor is not held off (not paused), its attempt is a node error and its session takes no
+// failure (not counted against it), and its endpoint stays on. Before MAG-5487 the first was
+// UNKNOWN_ERROR and scored, and the second the -32000 row's NODE_SERVER_ERROR, which blamed it.
+func TestJSONRPCRead_VendorRateLimitWordingIsUnknown_MAG5248(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
 	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
@@ -110,21 +110,26 @@ func TestJSONRPCRead_VendorRateLimitWordingIsHeldOffNotScored_MAG5487(t *testing
 			registry := withFreshRelayHoldoff(t)
 			read := captureRelayEnds(t)
 			hits, server, providers := newScoredRefusalTestServer(t, chainParser, logs, refusalReply{http.StatusOK, body}, refusalReply{http.StatusOK, refusalPeerAnswer})
+			unscored := settledReport(t, server.sessionManager.GetProviderOptimizer(), "refuser")
 
 			result, sendErr := sendRefusalTestRequest(t, ctx, chainParser, server)
 			require.NoError(t, sendErr)
 			require.JSONEq(t, refusalPeerAnswer, string(result.Reply.Data), "the read is answered by the peer")
 			require.Equal(t, [2]int64{1, 1}, loadRefusalHits(hits))
-			require.Equal(t, attemptOutcomeRateLimited, relayEndAttemptOutcome(t, read(), "refuser"))
+			require.Equal(t, attemptOutcomeNodeError, relayEndAttemptOutcome(t, read(), "refuser"))
 			for _, endpoint := range server.sessionManager.GetAllDirectRPCEndpoints() {
-				require.Equal(t, endpoint.ProviderAddress == "refuser", registry.HeldOff(endpoint.HoldoffKey, endpoint.Endpoint.NetworkAddress),
-					"only the vendor that refused for rate is held off: %s", endpoint.ProviderAddress)
+				require.False(t, registry.HeldOff(endpoint.HoldoffKey, endpoint.Endpoint.NetworkAddress),
+					"an unknown reply holds no provider off: %s", endpoint.ProviderAddress)
 			}
+			// No failure is not enough: the reply is not a success either, so the vendor's score is
+			// untouched (rulebook Part I, R-G; TestJSONRPCRead_AnUnscoredReplyLeavesTheScoreUntouched_MAG5248).
+			require.Equal(t, unscored, settledReport(t, server.sessionManager.GetProviderOptimizer(), "refuser"),
+				"the vendor was scored for an unknown reply")
 			refuser := providers[0]
 			refuser.Lock.RLock()
 			defer refuser.Lock.RUnlock()
 			for _, session := range refuser.Sessions {
-				require.Empty(t, session.ConsecutiveErrors, "the vendor took a failure for its rate limit")
+				require.Empty(t, session.ConsecutiveErrors, "the vendor took a failure for an unknown reply")
 			}
 			for _, endpoint := range refuser.Endpoints {
 				require.True(t, endpoint.HealthSnapshot().Enabled, "the vendor's endpoint was switched off")
@@ -233,13 +238,15 @@ func TestJSONRPCReadBatch_EveryElementARateLimitIsOne_MAG5487(t *testing.T) {
 		second      string
 		rateLimited bool
 	}{
-		// Read by the batch rule: no element's message has the words the wording rows read.
-		{"every element a mirrored 429", `"code":429,"message":"Your app has exceeded its capacity"`, `"code":429,"message":"Your app has exceeded its capacity"`, true},
+		// Read by the batch rule: every element a rate limit by a provider's own code and sentence.
 		{"every element QuickNode's refusal", `"code":-32007,"message":"50/second request limit reached"`, `"code":-32007,"message":"50/second request limit reached"`, true},
 		{"every element Ankr's refusal", `"code":-32090,"message":"Too many requests"`, `"code":-32090,"message":"Too many requests"`, true},
-		// No code: read by the batch's joined text, by the wording rows while they stand (MAG-5248).
+		// No code: read by the batch's joined text, by proxyd's own sentence.
 		{"no code, proxyd's sentence", `"message":"over rate limit"`, `"message":"over rate limit"`, true},
-		{"no code, the reason phrase", `"message":"Too Many Requests"`, `"message":"Too Many Requests"`, true},
+		// A 429 mirrored into an element's code and the reason phrase alone are gone with the vendor
+		// rows (MAG-5248): no rate limit.
+		{"every element a mirrored 429", `"code":429,"message":"Your app has exceeded its capacity"`, `"code":429,"message":"Your app has exceeded its capacity"`, false},
+		{"no code, the reason phrase", `"message":"Too Many Requests"`, `"message":"Too Many Requests"`, false},
 		// Not every element a rate limit, and no wording in the joined text: not one.
 		{"a mirrored 429 beside another error", `"code":429,"message":"Your app has exceeded its capacity"`, `"code":-32601,"message":"the method eth_chainId does not exist/is not available"`, false},
 	} {
