@@ -4328,12 +4328,13 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 		// Taken before the attempt goes out, so its reading below knows whether the budget's end cuts it.
 		detached := decidingAttempt && rpcss.decidingSlots.take(endpointAddress)
 		// Whether this attempt's window, from when the state machine asked for it, runs past the moment
-		// the request's budget ending cuts it (attemptCutClock). If it does, that cut comes before the
-		// attempt was silent through its whole window, and does not count against it (budgetCutCounts,
-		// MAG-6470). Fixed here, for every reader: the attempt's own, its result's (relay_end and a
-		// write's unclear reason read a recorded attempt there), and its dispatch's (relay_end reads an
-		// attempt still out there).
-		windowOutlasts := windowOutlastsBudget(attemptCutClock(clock, selection, detached), relayTimeout)
+		// the request's budget ending cuts it (attemptCutClock), or the attempt goes out once that
+		// moment has passed (windowOutlastsCut). If so, that cut comes before the attempt was silent
+		// through its whole window, and does not count against it (budgetCutCounts, MAG-6428). Fixed
+		// here, for every reader: the attempt's own, its result's (relay_end and a write's unclear
+		// reason read a recorded attempt there), and its dispatch's (relay_end reads an attempt still
+		// out there).
+		windowOutlasts := windowOutlastsCut(clock, selection, detached, relayTimeout, time.Now())
 		if windowOutlasts {
 			relayProcessor.GetUsedProviders().MarkWindowOutlastsBudget(endpointAddress)
 		}

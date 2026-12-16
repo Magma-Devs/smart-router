@@ -63,6 +63,23 @@ func attemptCutClock(clock requestClock, selection relaycore.Selection, detached
 	return clock
 }
 
+// windowOutlastsCut is the reading the dispatcher fixes for one attempt as it sends it: whether the
+// cut the request's budget ending gives the attempt (attemptCutClock) comes before the attempt was
+// silent through its whole window. A read's attempt is cut when the request ends, so one sent once
+// the budget has ended is cut as it goes out. It was never out within the budget, wherever its
+// window starts: the state machine can ask for an attempt a whole window before the budget's end,
+// and its dispatch can then take longer than that. Such an attempt counts against its endpoint in no
+// way (MAG-6428). A write's delivery sent that late still gets its linger, so its window alone
+// decides. An attempt the budget's end does not cut has no reading, so a cut reads as it always did.
+func windowOutlastsCut(clock requestClock, selection relaycore.Selection, detached bool, window time.Duration, now time.Time) bool {
+	cut := attemptCutClock(clock, selection, detached)
+	// The budget's end itself cuts this attempt: attemptCutClock leaves a read's clock as it is.
+	if cut == clock && relaycore.BudgetSpent(clock.budgetEnds, now) {
+		return true
+	}
+	return windowOutlastsBudget(cut, window)
+}
+
 // budgetCutCounts is the one reading of an attempt the request's budget may have cut short: it
 // counts against the attempt, lifting the cancellation exemption, only when the request stopped on
 // its budget (ranOutOfRoad, requestRanOutOfRoad) and the attempt's whole window lay within that

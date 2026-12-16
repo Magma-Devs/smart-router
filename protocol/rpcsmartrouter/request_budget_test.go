@@ -129,6 +129,38 @@ func TestWindowOutlastsBudget(t *testing.T) {
 	}
 }
 
+// TestWindowOutlastsCut: the reading the dispatcher fixes for an attempt as it sends it. A read's
+// attempt sent once the budget has ended outlasts it however early the state machine asked for it:
+// its dispatch took longer than its window, and it was never out within the budget (MAG-6428). A
+// write's delivery that late still gets its linger, so its window decides, and an attempt the
+// budget's end does not cut has no reading.
+func TestWindowOutlastsCut(t *testing.T) {
+	now := time.Now()
+	const window = 300 * time.Millisecond
+	asked := now.Add(-time.Hour) // far more than a window before the budget's end
+	for _, tc := range []struct {
+		name      string
+		clock     requestClock
+		selection relaycore.Selection
+		detached  bool
+		want      bool
+	}{
+		{"a read's attempt sent before the budget's end, its window inside the budget", requestClock{windowStarts: asked, budgetEnds: now.Add(time.Millisecond)}, relaycore.Stateless, false, false},
+		{"a read's attempt sent before the budget's end, its window past it", requestClock{windowStarts: now, budgetEnds: now.Add(time.Millisecond)}, relaycore.Stateless, false, true},
+		{"a read's attempt sent once the budget had ended, asked for a whole window before", requestClock{windowStarts: asked, budgetEnds: now.Add(-time.Millisecond)}, relaycore.Stateless, false, true},
+		{"a read's attempt sent as the budget ends", requestClock{windowStarts: asked, budgetEnds: now}, relaycore.Stateless, false, true},
+		{"a write's delivery sent after the budget's end: its linger still runs, so its window decides", requestClock{windowStarts: asked, budgetEnds: now.Add(-time.Millisecond)}, relaycore.Stateful, false, false},
+		{"a write's delivery whose window runs past its cut", requestClock{windowStarts: now, budgetEnds: now.Add(-statefulDeliveryLinger + 100*time.Millisecond)}, relaycore.Stateful, false, true},
+		{"a detached deciding attempt, which the budget's end does not cut", requestClock{windowStarts: asked, budgetEnds: now.Add(-time.Millisecond)}, relaycore.Stateless, true, false},
+		{"a cross-validation straggler, which the budget's end does not cut", requestClock{windowStarts: asked, budgetEnds: now.Add(-time.Millisecond)}, relaycore.CrossValidation, false, false},
+		{"no clock on the dispatch", requestClock{}, relaycore.Stateless, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, windowOutlastsCut(tc.clock, tc.selection, tc.detached, window, now))
+		})
+	}
+}
+
 // TestAttemptCutClock: an attempt's window is read against the moment the request's budget ending
 // cuts that attempt. A read's attempt is cut at the budget's end. A write's delivery is cut
 // statefulDeliveryLinger later. A cross-validation straggler and a detached deciding attempt run to

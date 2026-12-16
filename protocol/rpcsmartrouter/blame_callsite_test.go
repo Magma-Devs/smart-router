@@ -39,6 +39,9 @@ func TestBlameAtCallSite(t *testing.T) {
 		// budgetEnds, when set, is the end of the budget the dispatch carries, read just before the
 		// attempt is sent, whose window starts then. Nil carries no clock.
 		budgetEnds func() time.Time
+		// askedEarly starts the attempt's window an hour before the budget's end instead: the state
+		// machine asked for it a whole window before then, and its dispatch took that long.
+		askedEarly bool
 		wantBlamed bool
 		why        string
 	}{
@@ -61,6 +64,14 @@ func TestBlameAtCallSite(t *testing.T) {
 			budgetEnds: func() time.Time { return time.Now().Add(-time.Millisecond) },
 			wantBlamed: false,
 			why:        "MAG-6470: an attempt sent once the budget had ended was never out within it, so its window runs past the budget and the cut proves nothing about the endpoint",
+		},
+		{
+			name:       "budget expired, the attempt sent after it had ended, asked for a whole window before",
+			stopReason: relaycore.StopReasonProcessingTimeout,
+			budgetEnds: func() time.Time { return time.Now().Add(-time.Millisecond) },
+			askedEarly: true,
+			wantBlamed: false,
+			why:        "MAG-6428: its window lay inside the budget, but it went out after the budget had ended, so it was never out within it",
 		},
 		{
 			name:       "another endpoint answered first",
@@ -146,7 +157,11 @@ func TestBlameAtCallSite(t *testing.T) {
 
 			dispatchCtx := ctx
 			if tc.budgetEnds != nil {
-				dispatchCtx = withRequestClock(ctx, relaycore.RelayStateSendInstructions{BudgetEnds: tc.budgetEnds(), WindowStarts: time.Now()})
+				ends, starts := tc.budgetEnds(), time.Now()
+				if tc.askedEarly {
+					starts = ends.Add(-time.Hour)
+				}
+				dispatchCtx = withRequestClock(ctx, relaycore.RelayStateSendInstructions{BudgetEnds: ends, WindowStarts: starts})
 			}
 			relayCtx, cancelRelay := context.WithCancel(dispatchCtx)
 			require.NoError(t, rpcss.sendRelayToDirectEndpoints(relayCtx, sessions, protocolMsg, relayProcessor, nil, nil, common.CacheLookupReport{}))
