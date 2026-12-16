@@ -342,10 +342,40 @@ func TestTendermintURIParsesAsTheMethodTheNodeIsAskedFor(t *testing.T) {
 		{url: "./status?", method: "status", uri: "status"},
 		{url: "%2e/status?", method: "status", uri: "status"},
 		{url: "/block?height=5", method: "block", uri: "block?height=5"}, // a GET of "//block?height=5"
+		// Encoded leading slashes are leading slashes too (MAG-5259): the decoded path's are trimmed.
+		{url: "%2Fblock?height=5", method: "block", uri: "block?height=5"},
+		{url: "%2f%2F/status?", method: "status", uri: "status"},
 	} {
 		chainMessage, err := chainParser.ParseMsg(tc.url, nil, "", nil, extensionslib.ExtensionInfo{})
 		require.NoError(t, err, tc.url)
 		require.Equal(t, tc.method, chainMessage.GetApi().Name, tc.url)
+		message, ok := chainMessage.GetRPCMessage().(*rpcInterfaceMessages.TendermintrpcMessage)
+		require.True(t, ok, tc.url)
+		uri, fromURI := message.URIRequest()
+		require.True(t, fromURI, tc.url)
+		require.Equal(t, tc.uri, uri, tc.url)
+	}
+}
+
+// A URI path goes to the node as the client wrote it, an encoded slash included (common.JoinURLPath,
+// MAG-5259), when the parser only drops the extra leading slashes the listener hands over: they are
+// literal, and the REST listener drops a client's the same way, escapes kept. An encoded leading slash
+// or a dot segment is resolved on the decoded path, which then goes decoded, as on REST.
+func TestTendermintURIKeepsTheClientsEncodedSlash(t *testing.T) {
+	chainParser, _, _, closeServer, _, err := CreateChainLibMocks(context.Background(), "COSMOSHUB", spectypes.APIInterfaceTendermintRPC, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}), nil, "../../", nil)
+	if closeServer != nil {
+		t.Cleanup(closeServer)
+	}
+	require.NoError(t, err)
+	for _, tc := range []struct{ url, uri string }{
+		{url: "a%2Fb?height=5", uri: "a%2Fb?height=5"},
+		{url: "/a%2Fb?height=5", uri: "a%2Fb?height=5"}, // a GET of "//a%2Fb?height=5"
+		{url: "/a%2fb?height=5", uri: "a%2fb?height=5"},
+		{url: "%2Fa%2Fb?height=5", uri: "a/b?height=5"}, // an encoded leading slash
+		{url: "/x/../a%2Fb?height=5", uri: "a/b?height=5"},
+	} {
+		chainMessage, err := chainParser.ParseMsg(tc.url, nil, "", nil, extensionslib.ExtensionInfo{})
+		require.NoError(t, err, tc.url)
 		message, ok := chainMessage.GetRPCMessage().(*rpcInterfaceMessages.TendermintrpcMessage)
 		require.True(t, ok, tc.url)
 		uri, fromURI := message.URIRequest()
@@ -686,6 +716,8 @@ func TestTendermintBatchParsedMessage_SeesTheAppErrorASingleReplySees(t *testing
 	require.Contains(t, msg, "account not found")
 
 	clean := `{"jsonrpc":"2.0","id":2,"result":{"response":{"code":0,"value":"AQ=="}}}`
+	// A successful sibling no longer masks the fault (Part I R-O; MAG-5248 item 8): the batch is read
+	// element by element by its sender, where an abci_query's application no is an answer.
 	hasErr, _ = chainMessage.CheckResponseError([]byte("["+fmt.Sprintf(appError, 1)+","+clean+"]"), http.StatusOK)
-	require.False(t, hasErr, "default mode: a successful sibling masks the fault")
+	require.True(t, hasErr, "a successful sibling does not mask the fault")
 }

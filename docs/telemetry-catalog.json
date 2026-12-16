@@ -208,6 +208,23 @@
       "notes": ""
     },
     {
+      "name": "rpc_endpoint_internal_operations_total",
+      "type": "counter",
+      "help": "Total requests the per-endpoint chain tracker sent or tried to send (latest_block, block_hash), and gRPC reflection sessions the router tried on an upstream (reflection), on the router's own behalf, by operation and outcome (success, failed).",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "endpoint_id",
+        "operation",
+        "outcome"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
       "name": "rpc_endpoint_latest_block",
       "type": "gauge",
       "help": "Latest block known by this RPC endpoint.",
@@ -355,7 +372,7 @@
     {
       "name": "rpc_endpoint_tracker_requests_total",
       "type": "counter",
-      "help": "Total upstream requests sent by the per-endpoint chain tracker, by kind (latest_block, block_hash).",
+      "help": "Deprecated: use rpc_endpoint_internal_operations_total{operation=~\"latest_block|block_hash\"} summed over outcome. Total upstream requests sent by the per-endpoint chain tracker, by kind (latest_block, block_hash).",
       "labels": [
         "spec",
         "apiInterface",
@@ -388,7 +405,7 @@
     {
       "name": "rpc_endpoint_url_block_tracking",
       "type": "gauge",
-      "help": "Whether the router tracks the head of a node url: 1 = tracked, 0 = not tracked by design (the url serves only add-on collections and none of them declares a way to read the head). A url at 0 has no block polls, so its health is known only from the relays it serves.",
+      "help": "Whether the router tracks the head of a node url: 1 = tracked, 0 = not tracked by design (the url serves only add-on collections and none of them declares a way to read the head, or its methods list leaves out the head method while another url of its provider reads the head). A url at 0 has no block polls, so its health is known only from the relays it serves.",
       "labels": [
         "spec",
         "apiInterface",
@@ -422,7 +439,7 @@
     {
       "name": "rpc_endpoint_url_out_of_rotation",
       "type": "gauge",
-      "help": "1 while one node url of a provider is out of rotation, labelled with why: unreachable (requests got no answer), node-error (the node answered with its own failure), head-stalled (it answers, but its block stopped moving while another url moved on), unspecified (should not appear). A url out for two reasons has two series. The series exists only while the url is out. Written once per probe cycle. url and internal_path as rpc_endpoint_url_latest_block.",
+      "help": "1 while one node url of a provider is out of rotation, labelled with why: unreachable (requests got no answer), node-error (the node answered with its own failure), access-refused (the url refused the router, 401/402/403 or gRPC 7/16, and so did the probe sent at once), head-stalled (it answers, but its block stopped moving while another url moved on), unspecified (should not appear). A url out for two reasons has two series. The series exists only while the url is out. Written once per probe cycle. url and internal_path as rpc_endpoint_url_latest_block.",
       "labels": [
         "spec",
         "apiInterface",
@@ -440,7 +457,7 @@
     {
       "name": "rpc_endpoint_url_out_of_rotation_exits_total",
       "type": "counter",
-      "help": "Times one node url of a provider went from in rotation to out, under the reason that took it out (one of rpc_endpoint_url_out_of_rotation's). Gaining a second reason while out adds nothing. Counts a hold shorter than a scrape too, which the gauge cannot show. Starts at 0 for unreachable, node-error and head-stalled.",
+      "help": "Times one node url of a provider went from in rotation to out, under the reason that took it out (one of rpc_endpoint_url_out_of_rotation's). Gaining a second reason while out adds nothing. Counts a hold shorter than a scrape too, which the gauge cannot show. Starts at 0 for unreachable, node-error, access-refused, head-stalled and verification-inconclusive.",
       "labels": [
         "spec",
         "apiInterface",
@@ -1035,7 +1052,7 @@
     {
       "name": "smartrouter_endpoint_serving_tier",
       "type": "gauge",
-      "help": "Which provider tier an endpoint is serving from: 2=primaries, 1=DEGRADED (backups only), 0=DARK (no healthy providers). Since MAG-2525 a dark chain no longer crash-loops, so this gauge — not pod restarts — is the signal that a chain cannot serve. While a chain is dark, at boot or after the epoch re-verifier demoted its last provider, its providers are retried from ~2s (doubling to a 3m ceiling). Size alert windows for the 3m ceiling.",
+      "help": "Which provider tier an endpoint is serving from: 2=primaries, 1=DEGRADED (backups only), 0=DARK (no healthy providers). Since MAG-2525 a dark chain no longer crash-loops, so this gauge — not pod restarts — is the signal that a chain cannot serve. While a chain is dark, at boot or after the periodic re-verifier demoted its last provider, its providers are retried from ~2s (doubling to a 3m ceiling). Size alert windows for the 3m ceiling.",
       "labels": [
         "spec",
         "apiInterface"
@@ -1073,6 +1090,21 @@
         "spec",
         "apiInterface",
         "extension"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_grpc_request_block_unread_total",
+      "type": "counter",
+      "help": "Total client gRPC requests whose block the router could not read for want of a method definition, by reason (no_snapshot, not_in_snapshot, upstream_lookup_failed).",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "reason"
       ],
       "unit": "",
       "unitless": "count",
@@ -1242,9 +1274,63 @@
       "notes": ""
     },
     {
+      "name": "smartrouter_provider_access_refused_total",
+      "type": "counter",
+      "help": "Replies in which one node url of a provider refused the router itself: HTTP 401, 402 or 403, or gRPC PERMISSION_DENIED (7) or UNAUTHENTICATED (16), whatever the body. source is the request that met it: client, poll, probe, boot, reverify or subscription. status is the HTTP status, or the gRPC code. Each opens or joins the provider's refusal episode (smartrouter_provider_refusal_episode).",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "provider",
+        "url",
+        "source",
+        "status",
+        "endpoint_id"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_provider_refusal_episode",
+      "type": "gauge",
+      "help": "1 while a provider's refusal episode is open (state=open), and while one of its probes was refused in that episode (state=escalated). The series exists only while it is true. key_owner is the provider's configured key-owner: magma, customer or unknown. The warning alert reads state=open, the critical one state=escalated.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "provider",
+        "key_owner",
+        "state",
+        "endpoint_id"
+      ],
+      "unit": "",
+      "unitless": "flag",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_provider_refusals_total",
+      "type": "counter",
+      "help": "Replies in which a provider refused the router itself (HTTP 401, 402 or 403: its key, plan or address), by provider and status. Reads and writes alike; the alert that a key is dead reads it.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "provider_address",
+        "status",
+        "endpoint_id"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
       "name": "smartrouter_provider_verification_check_failures_total",
       "type": "counter",
-      "help": "Failed verification check runs, one per run that failed. Labels as smartrouter_provider_verification_failed: scope=provider when the failure costs the whole provider, scope=service when it costs one add-on or extension (service), scope=url when it costs one node url, scope=none when it costs nothing (severity Warning). A failing provider, service or url is re-run on its retry backoff (30s doubling to 15m, by default) and on every 15m epoch, so each failure appears at that cadence. A rate-limited run is inconclusive and not counted, and a missing websocket url (check missing-url) ran nothing.",
+      "help": "Failed verification check runs, one per run that failed. Labels as smartrouter_provider_verification_failed: scope=provider when the failure costs the whole provider, scope=service when it costs one add-on or extension (service), scope=url when it costs one node url, scope=none when it costs nothing (severity Warning). A failing provider, service or url is re-run on its retry backoff (30s doubling to 15m, by default) and on each independent full verification pass; a provider out of the pairing for its configuration alone (config, or unsupported-addon with no other url to retry) only on the full pass. A rate-limited run is inconclusive and not counted, and a missing websocket url (check missing-url) ran nothing.",
       "labels": [
         "spec",
         "apiInterface",
@@ -1265,7 +1351,7 @@
     {
       "name": "smartrouter_provider_verification_failed",
       "type": "gauge",
-      "help": "While a configured provider is failing a verification: the unix time in seconds the failure started, labelled with the check it fails. A provider that moves to another check in the same scope and service keeps its start. scope=provider: the provider is out of the pairing (failed at boot, or demoted by the epoch re-verifier). scope=service: the provider still serves but lost one add-on or extension (service) to that check; service=websocket: it serves no subscriptions, every ws(s) url refused or none configured (check missing-url). scope=url: the provider still serves but one of its node urls was refused, whole (no service) or for one service another url still serves; a refused ws(s) url is service=websocket. scope=none: a check the spec gives severity Warning is failing, and nothing was switched off. severity: Fail when the failure takes an http(s) url or the provider out, PartialFail when it switches off only that service (a ws(s) url carries only the websocket), Warning when it switches off nothing. The series exists only while the failure lasts. check is the spec verification's name, or latest-block, unsupported-addon, connect, config, missing-url, not-run, rate-limited, unknown. A failing provider, service or url (not missing-url, which only a config change fixes) is retried from --verification-retry-delay (30s), doubling to --verification-retry-max-delay (15m), and from 2s doubling to 3m while its chain is dark; a Warning check is re-checked every 15m epoch. Size alert windows above 15m.",
+      "help": "While a configured provider is failing a verification: the unix time in seconds the failure started, labelled with the check it fails. A provider that moves to another check in the same scope and service keeps its start. scope=provider: the provider is out of the pairing (failed at boot, or demoted by the periodic re-verifier). scope=service: the provider still serves but lost one add-on or extension (service) to that check; service=websocket: it serves no subscriptions, every ws(s) url refused or none configured (check missing-url). scope=url: the provider still serves but one of its node urls was refused, whole (no service) or for one service another url still serves; a refused ws(s) url is service=websocket. scope=none: a check the spec gives severity Warning is failing, and nothing was switched off. severity: Fail when the failure takes an http(s) url or the provider out, PartialFail when it switches off only that service (a ws(s) url carries only the websocket), Warning when it switches off nothing. The series exists only while the failure lasts. check is the spec verification's name, or latest-block, unsupported-addon, connect, config, missing-url, not-run, rate-limited, unknown. A failing provider, service or url is retried from --verification-retry-delay (30s), doubling to --verification-retry-max-delay (15m), and from 2s doubling to 3m while its chain is dark; a Warning check is re-checked on the independent full verification schedule. Not retried: missing-url, and a provider out of the pairing for config, or for unsupported-addon with no other url to retry. Only a config change fixes those, and the router reads its config once, at boot, so their series last until a restart; the full verification pass still re-checks them. Size alert windows for the configured interval and jitter.",
       "labels": [
         "spec",
         "apiInterface",
@@ -1299,7 +1385,7 @@
     {
       "name": "smartrouter_rate_limit_holdoffs_total",
       "type": "counter",
-      "help": "Rate-limit hold-off registry events: recorded (a 429 held an endpoint off), escalated (a vendor's hold-off widened to the whole provider entry: its name on one chain and api-interface), cleared (an answer dropped the penalty).",
+      "help": "Rate-limit hold-off registry events: recorded (a rate-limit refusal held an endpoint off, or a Retry-After extended the pause), escalated (a vendor's hold-off widened to the whole provider entry: its name on one chain and api-interface), cleared (an answer dropped the penalty), suppressed (a rate-limit refusal arrived while its endpoint was already held off, by its own hold-off or its provider's escalation).",
       "labels": [
         "provider",
         "event"
@@ -1371,6 +1457,27 @@
         "provider_address",
         "method",
         "endpoint_id"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_requests_outcome_total",
+      "type": "counter",
+      "help": "Client requests, once each, by the class of the reply the client got (Part I R-D). outcome=\"answer\": a node's answer, a null or empty one or a cache hit included, and a forwarded not-found reply (not_found=\"true\"). caller_error and over_limit: the caller's own mistake (C2), outside the success rate. cannot_serve, throttled, provider_fault, access_refused, unknown: the node reply's class (C3 other than not found, C4, C5, C6, unrecognised), failures. router:<code>: the router's own reply; router:REQUEST_REFUSED and router:CLIENT_RATE_LIMITED refuse the client's own request and are outside the success rate, the others are failures. write_outcome: the write's Router-Write-Outcome, none on a read. client_gone=\"true\": the client hung up first, outside the success rate. method=\"unparsed\": refused before the method could be read, or a gRPC call the listener's gate refused for a method the spec does not list. Success rate = answer / (answer + failures). Cross-validated, subscribe and unsubscribe requests are not counted here, nor a gRPC subscription the gate refuses; a cross-validated request refused because only the caller's own cross-validation headers make it impossible is counted router:REQUEST_REFUSED, and a WebSocket frame over its connection's rate limit is counted router:CLIENT_RATE_LIMITED, whatever it holds.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "customer",
+        "method",
+        "outcome",
+        "write_outcome",
+        "write",
+        "not_found",
+        "client_gone"
       ],
       "unit": "",
       "unitless": "count",
@@ -1995,7 +2102,7 @@
     },
     {
       "name": "connection_end",
-      "schema": 1,
+      "schema": 2,
       "level": "info",
       "contract": "docs/CONNECTION-END-EVENT.md",
       "fields": [
@@ -2203,6 +2310,11 @@
           "always": false
         },
         {
+          "name": "write_outcome",
+          "type": "string",
+          "always": false
+        },
+        {
           "name": "tx_hash",
           "type": "string",
           "always": false
@@ -2300,6 +2412,21 @@
               "always": false
             },
             {
+              "name": "node_status",
+              "type": "number",
+              "always": false
+            },
+            {
+              "name": "node_reason",
+              "type": "string",
+              "always": false
+            },
+            {
+              "name": "response_hash",
+              "type": "string",
+              "always": false
+            },
+            {
               "name": "retryable",
               "type": "boolean",
               "always": false
@@ -2355,6 +2482,11 @@
               "name": "per_group_quorum",
               "type": "boolean",
               "always": true
+            },
+            {
+              "name": "groups",
+              "type": "array",
+              "always": false
             },
             {
               "name": "asked",
@@ -2475,7 +2607,7 @@
     },
     {
       "name": "subscription_end",
-      "schema": 1,
+      "schema": 2,
       "level": "info",
       "contract": "docs/SUBSCRIPTION-END-EVENT.md",
       "fields": [
@@ -3122,6 +3254,79 @@
           "always": true
         }
       ]
+    },
+    {
+      "name": "access_refused",
+      "schema": 1,
+      "level": "info",
+      "contract": "docs/REFUSAL-PATH.md",
+      "fields": [
+        {
+          "name": "event",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "schema",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "GUID",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "spec",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "api_interface",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "provider",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "url",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "status",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "source",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "probe",
+          "type": "boolean",
+          "always": true
+        },
+        {
+          "name": "key_owner",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "reply_head",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "method",
+          "type": "string",
+          "always": false
+        }
+      ]
     }
   ],
   "error_codes": [
@@ -3555,7 +3760,7 @@
       "category": "external",
       "sub_category": "none",
       "retryable": true,
-      "description": "Bad gateway (HTTP 502 from provider)"
+      "description": "Bad gateway (HTTP 502 from provider, or a REST read's 2xx that is not JSON on a chain that declares plain_text)"
     },
     {
       "code": 2016,
@@ -3595,7 +3800,7 @@
       "category": "external",
       "sub_category": "node_capability",
       "retryable": true,
-      "description": "Node answered an error the router has no row for (GraphQL, a Tron servlet error); another provider may serve it"
+      "description": "Node answered an error the router has no row for (GraphQL, a REST read, JSON-RPC and Tendermint RPC, a Tron servlet error); another provider may serve it"
     },
     {
       "code": 2021,
@@ -3603,7 +3808,7 @@
       "category": "external",
       "sub_category": "none",
       "retryable": true,
-      "description": "Endpoint url does not serve this interface (HTTP 404/405 or a redirect on GraphQL's one url)"
+      "description": "Endpoint url does not serve this interface (HTTP 404/405 or a redirect on GraphQL's one url, a REST redirect the router does not follow)"
     },
     {
       "code": 2022,
@@ -3611,7 +3816,7 @@
       "category": "external",
       "sub_category": "none",
       "retryable": true,
-      "description": "HTTP 5xx from provider that no status row names (REST)"
+      "description": "HTTP 5xx from provider that no status row names"
     },
     {
       "code": 2023,
@@ -3636,6 +3841,30 @@
       "sub_category": "rate_limit",
       "retryable": true,
       "description": "Server told the router to slow down on its HTTP/2 connection (ENHANCE_YOUR_CALM)"
+    },
+    {
+      "code": 2026,
+      "name": "NODE_REFUSED_REQUEST",
+      "category": "external",
+      "sub_category": "node_capability",
+      "retryable": true,
+      "description": "Node refused a request the router sent well-formed (JSON-RPC -32600, or a bare HTTP 413 on JSON-RPC); another provider may serve it"
+    },
+    {
+      "code": 2027,
+      "name": "NODE_PARSE_ERROR",
+      "category": "external",
+      "sub_category": "node_capability",
+      "retryable": true,
+      "description": "Node answered JSON-RPC -32700 to a request the router sent as valid JSON"
+    },
+    {
+      "code": 2028,
+      "name": "NODE_MALFORMED_REPLY",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": true,
+      "description": "Node's 2xx holds no JSON-RPC reply (empty, {}, no result and no error), or a batch reply's element count or ids do not match the request"
     },
     {
       "code": 2101,
@@ -3929,9 +4158,9 @@
       "code": 3302,
       "name": "CHAIN_SOLANA_MISSING_LONG_TERM",
       "category": "external",
-      "sub_category": "none",
-      "retryable": false,
-      "description": "Slot missing in long-term storage (-32009)"
+      "sub_category": "data_scope",
+      "retryable": true,
+      "description": "Slot skipped, or missing in long-term storage (-32009)"
     },
     {
       "code": 3303,
@@ -4228,6 +4457,14 @@
       "sub_category": "none",
       "retryable": true,
       "description": "Node still syncing (NOT_SYNCED_YET)"
+    },
+    {
+      "code": 3380,
+      "name": "CHAIN_TRON_BLOCK_HASH_NOT_HELD",
+      "category": "external",
+      "sub_category": "node_capability",
+      "retryable": true,
+      "description": "Tron: no block this node holds has the id (\"id must be legal block hash.\"): an id that is no block hash, or a new block on a node behind the others; another provider may serve it"
     },
     {
       "code": 4001,

@@ -964,7 +964,7 @@ func TestDebugRuntimeConfig_SmartRouter_ReturnsValues(t *testing.T) {
 
 	require.Equal(t, 1, resp.SchemaVersion)
 
-	require.Equal(t, routersession.MaxConsecutiveConnectionAttempts, resp.MaxConsecutiveConnectionAttempts)
+	require.Equal(t, routersession.BenchAfter(), resp.MaxConsecutiveConnectionAttempts, "the threshold in force, as the router reads it")
 	require.Equal(t, routersession.MaximumNumberOfFailuresAllowedPerConsumerSession, resp.MaximumNumberOfFailuresAllowedPerConsumerSession)
 
 	require.Equal(t, relaycore.RelayRetryLimit, resp.RelayRetryLimit)

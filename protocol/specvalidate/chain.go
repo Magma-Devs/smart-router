@@ -64,6 +64,9 @@ func own(specs map[string]spectypes.Spec, index string, strict *Finding) []Findi
 		}
 	}
 	findings = append(findings, Section(spec, served)...)
+	if len(missing) == 0 {
+		findings = append(findings, plainTextAPIs(specs, index)...)
+	}
 	findings = append(findings, graph(specs, index)...)
 	return append(findings, effective(specs, index, served)...)
 }

@@ -53,6 +53,12 @@ const (
 	bitcoindGetBlock            = `{"jsonrpc":"1.0","id":"rf","method":"getblock","params":["000000000000000000000000000000000000000000000000000000000000beef"]}`
 	bitcoindGetBlockHashNegated = `{"jsonrpc":"1.0","id":"rf","method":"getblockhash","params":[-1]}`
 	bitcoindGetRawTransactionV2 = `{"jsonrpc":"2.0","id":"rf","method":"getrawtransaction","params":["4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b"]}`
+
+	// A read whose output address carries the words of -5's transaction not-found, and the -5
+	// bitcoind answers it with, which quotes the address after its own words (bitcoind v32.1
+	// src/rpc/rawtransaction_util.cpp:135).
+	bitcoindCreateRawTxToTheWords = `{"jsonrpc":"1.0","id":"rf","method":"createrawtransaction","params":[[],{"No such mempool or blockchain transaction":0.1}]}`
+	bitcoindQuotesTheAddress      = `{"result":null,"error":{"code":-5,"message":"Invalid Bitcoin address: No such mempool or blockchain transaction"},"id":"rf"}`
 )
 
 // threeProviderRouter serves chainID over JSON-RPC from three providers in one tier, and returns the
@@ -297,7 +303,8 @@ func TestBitcoindNotFound_AWriteIsNotAnsweredWithIt(t *testing.T) {
 
 // Every other -5 and -8 reply keeps #748's handling: asked of every provider up to the error limit,
 // nothing held against any, and the relay ends as a failure with the node's reply forwarded. That
-// includes the -8 height past the tip, which is the behind row and not a not-found.
+// includes the -8 height past the tip, which is the behind row and not a not-found, and a -5 that
+// quotes the request's not-found words after its own (MAG-6412).
 func TestBitcoindOtherMinus5AndMinus8_StillAskEveryProvider(t *testing.T) {
 	rand.InitRandomSeed()
 	for _, tc := range []struct {
@@ -310,6 +317,7 @@ func TestBitcoindOtherMinus5AndMinus8_StillAskEveryProvider(t *testing.T) {
 		{"-8 height past the tip", bitcoindGetBlockHashNegated, bitcoindHeightOutOfRange},
 		{"-8 a parameter", bitcoindGetRawTransaction, bitcoindInvalidParameter},
 		{"-8 block not found (Zebra)", bitcoindGetBlock, zebraMinus8BlockNotFound},
+		{"-5 an output address quoting the not-found words", bitcoindCreateRawTxToTheWords, bitcoindQuotesTheAddress},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			benchAfter(t, 1)

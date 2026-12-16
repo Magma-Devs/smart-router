@@ -276,6 +276,13 @@ func TestWSSubscribe_FailsOverOnlyPastRefusalsAnotherEndpointCouldServe(t *testi
 			refusal:      rpcclient.JsonError{Code: -32603, Message: "Internal error", Data: "failed to parse query: offset 3: unexpected operator ="},
 			endsFailover: true,
 		},
+		{
+			// A condition that does not compile is the caller's as well (v0.38 on), behind the same
+			// "failed to parse query: ".
+			name:         "CometBFT: a subscribe query that does not compile, the reason in data",
+			refusal:      rpcclient.JsonError{Code: -32603, Message: "Internal error", Data: "failed to parse query: compile tm.event > 'x': invalid op/arg combination (>, string)"},
+			endsFailover: true,
+		},
 	}
 	for _, sc := range scenarios {
 		t.Run(sc.name, func(t *testing.T) {
@@ -334,12 +341,14 @@ func TestEveryEndpointWouldRefuse_ReadsTheErrorRegistry(t *testing.T) {
 		want bool
 	}{
 		{"JSON-RPC invalid params", jsonRPCAnswer(-32602, "invalid params"), true},
-		{"JSON-RPC invalid request", jsonRPCAnswer(-32600, "invalid request"), true},
+		// A node's -32600 is not the caller's (MAG-5248 item 4): another endpoint may serve.
+		{"JSON-RPC invalid request", jsonRPCAnswer(-32600, "invalid request"), false},
 		{"JSON-RPC method this node does not offer", jsonRPCAnswer(-32601, "the method eth_subscribe does not exist/is not available"), false},
 		{"JSON-RPC rate limit", jsonRPCAnswer(429, "Too Many Requests"), false},
 		{"EVM rate limit as -32005, which the registry rates non-retryable", jsonRPCAnswer(-32005, "Limit exceeded"), false},
 		{"JSON-RPC answer the registry does not know", jsonRPCAnswer(-31999, "the node says something new"), false},
 		{"CometBFT internal error whose data is a query that does not parse", jsonRPCAnswerWithData(-32603, "Internal error", "failed to parse query: offset 3: unexpected operator ="), true},
+		{"CometBFT internal error whose data is a query that does not compile", jsonRPCAnswerWithData(-32603, "Internal error", "failed to parse query: compile tm.event > 'x': invalid op/arg combination (>, string)"), true},
 		{"CometBFT internal error whose data is a query too long", jsonRPCAnswerWithData(-32603, "Internal error", "maximum query length exceeded"), true},
 		{"CometBFT internal error whose data is the node's own failure", jsonRPCAnswerWithData(-32603, "Internal error", "failed to subscribe: context deadline exceeded"), false},
 		{"gRPC InvalidArgument", grpcAnswer(codes.InvalidArgument, "invalid request"), true},
@@ -370,11 +379,13 @@ func redactedAttemptError(err error) error {
 	return redacted
 }
 
-// grpcFailoverDialTimeout bounds each gRPC dial in these tests. A subscribe's dial gives up on a
-// refused or closed connection at once (withDialGivingUpOnFailure), so a refusing endpoint costs
-// none of it; it bounds a dial that hangs instead, and a loopback endpoint is READY in a few
-// milliseconds.
-const grpcFailoverDialTimeout = 250 * time.Millisecond
+// grpcFailoverDialTimeout bounds each gRPC dial in these tests. A loopback endpoint is READY in a few
+// milliseconds, but under the race detector on a busy machine one has taken over 250 ms, and the walk
+// then counted the dial's timeout as the node's fault and asked the next node. A subscribe's dial
+// gives up on a refused or closed connection at once (withDialGivingUpOnFailure), so a refusing
+// endpoint costs none of it. Only a walk's last attempt waits for a refusing node, for the whole
+// limit; the one test that does that sets its own (TestGRPCSubscribe_StopsAtTheRelayRetryLimit).
+const grpcFailoverDialTimeout = 2 * time.Second
 
 // refusingGRPCEndpoint accepts every TCP connection and closes it before the HTTP/2 handshake,
 // as a node whose gRPC server is down behind its load balancer does: a dial to it never reaches
@@ -504,11 +515,11 @@ func TestSelectEndpoint_HeldOffEndpointIsTriedOnceTheReadyOneFailed(t *testing.T
 			cascade := manager.build([]*common.NodeUrl{{Url: heldOff}, {Url: ready}}, []*common.NodeUrl{{Url: backup}}, nil)
 			registry.RecordRateLimit(heldOff, heldOff, time.Minute)
 
-			ep, err := cascade.selectEndpoint(context.Background(), "client-1")
+			ep, err := cascade.selectEndpoint(context.Background(), "client-1", "")
 			require.NoError(t, err)
 			require.Equal(t, ready, ep.Url, "the ready primary goes first")
 
-			ep, err = cascade.selectUntriedEndpoint(context.Background(), "client-1", map[string]struct{}{ready: {}})
+			ep, err = cascade.selectUntriedEndpoint(context.Background(), "client-1", "", map[string]struct{}{ready: {}})
 			require.NoError(t, err)
 			require.Equal(t, heldOff, ep.Url, "with the ready primary tried, the held-off primary is next")
 		})
@@ -578,7 +589,7 @@ func TestSelectUntriedEndpoint_ReadsTheStickyAndTheRanksAmongTheUntried(t *testi
 						tried[manager.url(name)] = struct{}{}
 					}
 
-					ep, err := cascade.selectUntriedEndpoint(context.Background(), "client-1", tried)
+					ep, err := cascade.selectUntriedEndpoint(context.Background(), "client-1", "", tried)
 					if sc.want == "" {
 						require.EqualError(t, err, manager.exhausted)
 						return
@@ -648,7 +659,7 @@ func TestSubscribeWithFailover_DropsTheAffinityToAnEndpointThatFailed(t *testing
 			}
 
 			asked := 0
-			_, err := endpoints.subscribeWithFailover(ctx, client, primary[0], tc.write, func(_ context.Context, _ *common.NodeUrl) error {
+			_, err := endpoints.subscribeWithFailover(ctx, client, "", primary[0], tc.write, func(_ context.Context, _ *common.NodeUrl) error {
 				asked++
 				return tc.failure
 			})
@@ -675,7 +686,7 @@ func TestSubscribeWithFailover_APoolWithNoRoomKeepsTheAffinity(t *testing.T) {
 	endpoints.stickyStore.Set(client, &routersession.StickySession{Provider: primary[0].Url})
 
 	var asked []string
-	ep, err := endpoints.subscribeWithFailover(context.Background(), client, primary[0], false, func(_ context.Context, endpoint *common.NodeUrl) error {
+	ep, err := endpoints.subscribeWithFailover(context.Background(), client, "", primary[0], false, func(_ context.Context, endpoint *common.NodeUrl) error {
 		asked = append(asked, endpoint.Url)
 		if endpoint.Url == primary[0].Url {
 			return attemptNotSent(fmt.Errorf("failed to get WebSocket connection: %w", ErrNoFreeUpstreamConnection))
@@ -723,10 +734,10 @@ func TestSubscribeWithFailover_StopsAtTheRelayRetryLimit(t *testing.T) {
 			endpoints := newSubscriptionEndpoints("test", "no endpoints", wsFailoverChainID, primary, backup, nil)
 			endpoints.relayRetryLimit = tc.retryLimit
 
-			first, err := endpoints.selectEndpoint(context.Background(), "client-1")
+			first, err := endpoints.selectEndpoint(context.Background(), "client-1", "")
 			require.NoError(t, err)
 			var asked []string
-			ep, err := endpoints.subscribeWithFailover(context.Background(), "client-1", first, false, func(_ context.Context, endpoint *common.NodeUrl) error {
+			ep, err := endpoints.subscribeWithFailover(context.Background(), "client-1", "", first, false, func(_ context.Context, endpoint *common.NodeUrl) error {
 				asked = append(asked, endpoint.Url)
 				return fmt.Errorf("failed to get WebSocket connection: %w on %s", errors.New("websocket: bad handshake (HTTP status 503 Service Unavailable)"), endpoint.Url)
 			})
@@ -778,7 +789,12 @@ func TestWSSubscribe_StopsAtTheRelayRetryLimit(t *testing.T) {
 func TestGRPCSubscribe_StopsAtTheRelayRetryLimit(t *testing.T) {
 	refusing1, refusing2 := startRefusingGRPCEndpoint(t), startRefusingGRPCEndpoint(t)
 	backup := startRestoreUpstream(t)
-	manager := newGRPCFailoverManager(t, []string{refusing1.addr, refusing2.addr}, []string{backup.addr})
+	// The walk's last attempt, the one retry, waits for the second primary for the whole dial limit,
+	// and gRPC dials a node that refused again after about a second. One dial there needs a limit
+	// shorter than that, and no node in this test has to become READY.
+	config := DefaultGRPCStreamingConfig()
+	config.ConnectionTimeout = 250 * time.Millisecond
+	manager := newGRPCFailoverManagerWithConfig(t, []string{refusing1.addr, refusing2.addr}, []string{backup.addr}, config)
 	manager.relayRetryLimit = func() int { return 1 }
 
 	require.Equal(t, 1, grpcOpenFailoverSubscribes(t, manager, 1), "the retry was spent on the second primary")
@@ -953,7 +969,7 @@ func TestSubscribeWithFailover_EndsWhenTheClientLeavesMidWalk(t *testing.T) {
 	defer leave()
 
 	var asked []string
-	_, err := endpoints.subscribeWithFailover(ctx, "client-1", primary[0], false, func(_ context.Context, endpoint *common.NodeUrl) error {
+	_, err := endpoints.subscribeWithFailover(ctx, "client-1", "", primary[0], false, func(_ context.Context, endpoint *common.NodeUrl) error {
 		asked = append(asked, endpoint.Url)
 		leave() // the client goes away while this attempt is out
 		return errors.New("websocket: bad handshake (HTTP status 503 Service Unavailable)")
@@ -1072,7 +1088,7 @@ func TestSubscribeWithFailover_TheWarningForAnEarlierAttemptCarriesTheGUID(t *te
 	endpoints := newSubscriptionEndpoints("test", "no endpoints", wsFailoverChainID, primary, nil, nil)
 	ctx := utils.WithUniqueIdentifier(context.Background(), 424242)
 
-	_, err := endpoints.subscribeWithFailover(ctx, "client-1", primary[0], false, func(_ context.Context, endpoint *common.NodeUrl) error {
+	_, err := endpoints.subscribeWithFailover(ctx, "client-1", "", primary[0], false, func(_ context.Context, endpoint *common.NodeUrl) error {
 		if endpoint.Url == primary[0].Url {
 			return fmt.Errorf("failed to get WebSocket connection: %w", errors.New("websocket: bad handshake (HTTP status 503 Service Unavailable)"))
 		}
@@ -1252,17 +1268,19 @@ func TestWSSubscribe_AURLInRotationAtItsSubscriberLimitIsNotPassedForOneOutOfRot
 
 // The walk reads a node's refusal in the chain's scope (common.ChainScopeOf), as the WebSocket
 // manager reads it to score the endpoint (subscribeRefusalVerdict). On a chain of another family
-// whose spec serves EVM JSON-RPC, as Sei's does, a -32000 is the EVM node software's server error:
-// the endpoint is at fault, so the walk drops its affinity as the score charges it. Read by the
-// chain's family alone, the answer was unknown and the affinity stayed on the endpoint charged.
+// whose spec serves EVM JSON-RPC, as Sei's does, the EVM software's rows are read: its "already
+// known" is a duplicate there and nowhere else. A -32000 no row reads is unknown in every scope since
+// MAG-5248 item 2, so the walk keeps the affinity, as the score charges nothing.
 func TestSubscribeWithFailover_ReadsARefusalInTheChainsScope(t *testing.T) {
 	evmJSONRPCTestParsers(t) // registers COSMOSEVM: the Cosmos SDK family, serving EVM JSON-RPC
+	known := common.ClassifyErrorIn(nil, common.ChainScopeOf("COSMOSEVM"), common.TransportJsonRPC, -32000, "already known")
+	require.Same(t, common.RouterErrorChainTxAlreadyKnown, known, "precondition: the chain's scope reads the EVM software's rows")
 	refusal := &rpcclient.JsonError{Code: -32000, Message: "subscription failed"}
 	err := fmt.Errorf("failed to create upstream subscription: upstream rejected subscribe: %w", refusal)
 	scored := common.ClassifyErrorIn(nil, common.ChainScopeOf("COSMOSEVM"), common.TransportJsonRPC, refusal.Code, refusal.Message)
-	require.True(t, scored.EndpointAtFault(), "precondition: the score reads the refusal as the endpoint's fault, %s", scored.Name)
+	require.False(t, scored.EndpointAtFault(), "precondition: no row reads the refusal, %s", scored.Name)
 
 	endpoints := newSubscriptionEndpoints("test", "no endpoints", "COSMOSEVM", nil, nil, nil)
-	require.True(t, endpoints.endpointFailed(err), "the walk drops the affinity of the endpoint the score charges")
-	require.False(t, endpoints.everyEndpointWouldRefuse(err), "a node's server error is its own: another endpoint may serve")
+	require.False(t, endpoints.endpointFailed(err), "the walk keeps the affinity of an endpoint the score does not charge")
+	require.False(t, endpoints.everyEndpointWouldRefuse(err), "an unknown refusal is the node's own: another endpoint may serve")
 }

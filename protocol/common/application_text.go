@@ -26,6 +26,21 @@ func ABCIQueryFailureMessage(codespace string, code int, log string) string {
 	return message + ": " + log
 }
 
+// abciQueryHeightRefusal matches Cosmos SDK's own refusal of an abci_query for a height, as
+// ABCIQueryFailureMessage writes it: under one of codes (a regular expression's alternatives), in
+// codespace sdk, its log opening with sentence (a regular expression). It is read where the readers
+// write the message: at the start of the text, behind the direct-RPC sender's "HTTP <status>: "
+// prefix, or at the start of a batch element. A log is the application's text and can say anything
+// (applicationText), so the code, the codespace and the sentence's place at the log's start are what
+// make it the SDK's own: baseapp writes the sentence first under ErrNotFound (38; ErrInvalidRequest,
+// 18, before v0.50) or ErrInvalidHeight (26), while a module's or a contract's error reaches the log
+// under its own code, or behind its own words (a gRPC query's error is rewrapped as ErrUnknownRequest,
+// 6). Its verdicts say where the data is, never that the node failed, so even a forged log only sends
+// the request to another node.
+func abciQueryHeightRefusal(codes, sentence string) ErrorMatcher {
+	return MessageRegex(`(?:^(?:HTTP \d+: )?|,-,)` + regexp.QuoteMeta(abciQueryFailurePrefix) + `(?:` + codes + `), codespace sdk: ` + sentence)
+}
+
 // contractQueryFailurePrefix starts every message ContractQueryFailureMessage writes.
 const contractQueryFailurePrefix = "contract query failed: "
 

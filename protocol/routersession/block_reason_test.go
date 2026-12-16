@@ -708,18 +708,18 @@ func TestEndpointApproachingDisable_IsBoundedToTheEndOfTheBudget(t *testing.T) {
 	lines := 0
 	for refusals := uint64(1); refusals <= MaxConsecutiveConnectionAttempts; refusals++ {
 		transitioned := refusals >= MaxConsecutiveConnectionAttempts // the disable itself
-		if endpointApproachingDisable(true, transitioned, refusals) {
+		if endpointApproachingDisable(true, transitioned, refusals, MaxConsecutiveConnectionAttempts) {
 			lines++
 		}
 	}
 	require.EqualValues(t, endpointDisableWarningWindow, lines,
 		"a full disable episode must produce exactly the window's worth of breadcrumbs")
 
-	require.False(t, endpointApproachingDisable(false, false, MaxConsecutiveConnectionAttempts),
+	require.False(t, endpointApproachingDisable(false, false, MaxConsecutiveConnectionAttempts, MaxConsecutiveConnectionAttempts),
 		"an already-disabled endpoint stays silent")
-	require.False(t, endpointApproachingDisable(true, true, MaxConsecutiveConnectionAttempts),
+	require.False(t, endpointApproachingDisable(true, true, MaxConsecutiveConnectionAttempts, MaxConsecutiveConnectionAttempts),
 		"the transition itself is the WARN, not a breadcrumb")
-	require.False(t, endpointApproachingDisable(true, false, 1),
+	require.False(t, endpointApproachingDisable(true, false, 1, MaxConsecutiveConnectionAttempts),
 		"an endpoint at the start of its budget is not approaching anything")
 }
 

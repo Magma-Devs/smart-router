@@ -20,7 +20,7 @@ const (
 	// healthy verdict. The listener may already serve meanwhile: an upstream that stays unhealthy
 	// keeps its crafted relays boot's.
 	ErrorSourceBoot ErrorSource = "boot"
-	// ErrorSourceReverify is a provider verified again: the epoch pass and the retry loops.
+	// ErrorSourceReverify is a provider verified again: the periodic full pass and the retry loops.
 	ErrorSourceReverify ErrorSource = "reverify"
 	// ErrorSourcePoll is reserved for the endpoint pollers the chain trackers read heads through.
 	// They tag their ctx with it, but send over their own connection and reach no counted error

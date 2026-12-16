@@ -69,10 +69,12 @@ func TestSnapshotRemote(t *testing.T) {
 		require.ErrorIs(t, err, noSnapshot)
 	})
 
-	t.Run("a name the snapshot cannot find is NotFound", func(t *testing.T) {
+	// protodesc compares NotFound by identity: only NotFound itself lets it put a placeholder in for
+	// a type the snapshot lacks (MAG-4563 review).
+	t.Run("a name the snapshot cannot find is NotFound itself", func(t *testing.T) {
 		remote := NewSnapshotRemote(snapshotSource{snapshot: &globalSnapshot{}})
 		_, err := remote.ProtoFileContainingSymbol("does.not.Exist")
-		require.ErrorIs(t, err, protoregistry.NotFound)
+		require.Same(t, protoregistry.NotFound, err)
 	})
 
 	t.Run("without a source nothing resolves", func(t *testing.T) {

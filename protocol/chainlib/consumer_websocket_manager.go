@@ -154,10 +154,10 @@ type ConsumerWebsocketManagerOptions struct {
 func NewConsumerWebsocketManager(options ConsumerWebsocketManagerOptions) *ConsumerWebsocketManager {
 	failedRelay := options.FailedRelay
 	failedRelay.frameOnly = true
-	if failedRelay.errorBody == nil {
-		// A caller that names no shape gets the JSON-RPC error, so a failed frame never calls a nil
-		// errorBody (jsonFrameErrorBody).
-		failedRelay.errorBody = convertToJsonRpcError
+	if failedRelay.routerReply == nil && failedRelay.errorBody == nil {
+		// A caller that names no shape gets JSON-RPC's replies, so a failed frame never calls a nil
+		// errorBody.
+		failedRelay.routerReply = jsonRPCFailedRelayReply
 	}
 	cwm := &ConsumerWebsocketManager{
 		websocketConn:          options.WebsocketConn,
@@ -185,7 +185,7 @@ func NewConsumerWebsocketManager(options ConsumerWebsocketManagerOptions) *Consu
 func (cwm *ConsumerWebsocketManager) failedFrame(relayResult *common.RelayResult, err error, msgSeed string, request []byte, timeTaken time.Duration) []byte {
 	failed := failedRelayReplyFor(relayResult, err, msgSeed, request, cwm.failedRelay, cwm.rpcConsumerLogs)
 	// Every failed frame writes its failure line, the listener's own answers too (a parse error, a
-	// method the spec does not declare), as the frame loop always has: unlike the HTTP handlers. A
+	// path no collection serves), as the frame loop always has: unlike the HTTP handlers. A
 	// batch the chain refuses is the client's request, not a failure, and writes none, as before
 	// and as on POST.
 	if !errors.Is(err, rpcInterfaceMessages.ErrJsonrpcBatchRefused) {
@@ -625,6 +625,12 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 		if (cwm.headerRateLimit > 0 && currentRequestsPerSecond > cwm.headerRateLimit) ||
 			(wsRateLimit > 0 && currentRequestsPerSecond > uint64(wsRateLimit)) {
 			endState.rateLimited.Add(1)
+			// The router's own per-client limit refused the client's request: counted
+			// router:CLIENT_RATE_LIMITED, outside the success rate (MAG-5250).
+			if reporter, ok := cwm.relaySender.(ClientRateLimitReporter); ok {
+				dappID, _ := websocketConn.Locals(CustomerIDHeader).(string)
+				reporter.ReportClientRateLimited(dappID)
+			}
 			rateLimitResponse, err := cwm.handleRateLimitReached(msg)
 			if err == nil && len(rateLimitResponse) > 0 {
 				sendWS(webSocketMsgWithType{messageType: messageType, msg: rateLimitResponse})
@@ -829,8 +835,9 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 					utils.LogAttr("params", protocolMessage.GetRPCMessage().GetParams()),
 				)
 
-				// A client the manager dropped for not keeping up, or whose subscription the router
-				// lost and could not restore, is told the one way a WebSocket can tell it: its
+				// A client the manager dropped for not keeping up, whose subscription the router
+				// lost and could not restore, or whose subscription's url left rotation and stayed
+				// out (MAG-5868), is told the one way a WebSocket can tell it: its
 				// socket closes with 1013 (try again later), so it reconnects and resubscribes
 				// instead of waiting on a socket nothing will ever push to again. The frame goes
 				// through the writer like any other, and the writer then tears the connection
@@ -880,12 +887,14 @@ func (cwm *ConsumerWebsocketManager) reportSubscriptionRelay(ctx context.Context
 
 // subscriptionEndClosesSocket reports whether the reason a manager gave for ending a subscription
 // is one the client must hear by its socket closing with 1013 (try again later): the client did not
-// keep up with the pushes, or the router lost the subscription and could not restore it (MAG-5022).
-// Either way nothing will push on that subscription again, and the client reconnects and
+// keep up with the pushes, the router lost the subscription and could not restore it (MAG-5022), or
+// the router ended it because its url left rotation and stayed out (MAG-5868). Either way nothing
+// the client should read will push on that subscription again, and the client reconnects and
 // resubscribes. The set is closed on purpose: a reason the ingress does not know leaves the socket
 // open, as before.
 func subscriptionEndClosesSocket(endErr error) bool {
-	return errors.Is(endErr, ErrSubscriptionClientTooSlow) || errors.Is(endErr, ErrSubscriptionUpstreamLost)
+	return errors.Is(endErr, ErrSubscriptionClientTooSlow) || errors.Is(endErr, ErrSubscriptionUpstreamLost) ||
+		errors.Is(endErr, ErrSubscriptionUpstreamLeftRotation)
 }
 
 // subscriptionEndError asks the subscription manager why it ended a subscription of this
