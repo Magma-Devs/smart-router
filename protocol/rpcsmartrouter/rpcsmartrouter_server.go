@@ -336,6 +336,8 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 	// its polls' refusals and answers reach it through OnPollOutcome below.
 	rpcss.refusals = newRefusalPath(listenEndpoint.ChainID, listenEndpoint.ApiInterface, rpcss.smartRouterEndpointMetrics,
 		rpcss.refusalProbe, rpcss.directRPCEndpoints, cmdFlags.RefusalEpisodeQuietWindow)
+	// A probe in flight ends with the listener.
+	rpcss.refusals.listenerCtx = ctx
 	// The refusals the boot checks met, and from now on every verification pass's (MAG-6269).
 	rpcss.checkRefusals.attach(rpcss.refusals)
 	// A gRPC stream the node refused is a refusal of the router too (the WebSocket manager is

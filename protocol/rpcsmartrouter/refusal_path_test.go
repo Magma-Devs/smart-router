@@ -433,6 +433,33 @@ func TestRefusalPath_AURLNotTrackedByDesign_MAG6269(t *testing.T) {
 	require.Empty(t, m.series(), "no refusal for the quiet window: the episode ends")
 }
 
+// A probe in flight ends with the listener's context: a stopped listener leaves no probe running for
+// up to the probe timeout, and the probe it ended changes nothing.
+func TestRefusalPath_AProbeEndsWithTheListener_MAG6269(t *testing.T) {
+	m := newFakeRefusalMetrics()
+	p := &fakeProber{release: make(chan struct{}), answer: refused403}
+	rp, _ := newTestRefusalPath(m, p, nil)
+	listenerCtx, stop := context.WithCancel(context.Background())
+	rp.listenerCtx = listenerCtx
+	endpoint, conn := refusalTestEndpoint(t, "https://node-a.example")
+	rp.observe(clientRefusal("A", endpoint, conn, http.StatusForbidden))
+	require.Eventually(t, func() bool { return p.calls.Load() == 1 }, 5*time.Second, time.Millisecond, "the probe is in flight")
+
+	stop()
+	ended := make(chan struct{})
+	go func() {
+		rp.probes.Wait()
+		close(ended)
+	}()
+	select {
+	case <-ended:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the probe outlived the listener")
+	}
+	require.True(t, endpoint.IsEnabled(), "an ended probe takes nothing out")
+	require.Equal(t, []string{"A/magma/open"}, m.series(), "and does not escalate")
+}
+
 // The quiet window is --refusal-episode-quiet-window: a set window is honoured, 0 or less is the 10m
 // default.
 func TestRefusalPath_QuietWindowSetting_MAG6269(t *testing.T) {

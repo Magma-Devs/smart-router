@@ -164,6 +164,9 @@ type refusalPath struct {
 	// untrackedByDesign is the listener's EndpointMonitor.IsUntrackedByDesign, once the monitor
 	// exists (setUntrackedByDesign); until then every url reads as tracked.
 	untrackedByDesign atomic.Pointer[func(url string) bool]
+	// listenerCtx is the listener's context (ServeRPCRequests): a probe in flight ends with it. Set
+	// once, before the path meets its first refusal; nil reads as context.Background.
+	listenerCtx context.Context
 
 	mu       sync.Mutex
 	episodes map[string]*refusalEpisode
@@ -299,7 +302,11 @@ func (rp *refusalPath) runProbe(provider string, endpoint *routersession.Endpoin
 		delete(rp.probing, endpoint)
 		rp.mu.Unlock()
 	}()
-	ctx, cancel := context.WithTimeout(context.Background(), rp.probeTimeout)
+	base := rp.listenerCtx
+	if base == nil {
+		base = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(base, rp.probeTimeout)
 	defer cancel()
 	// A probe is the router's own request (MAG-5598).
 	ctx = common.WithErrorSource(ctx, common.ErrorSourceProbe)
