@@ -76,6 +76,19 @@ func TestSourceMustBeAPinnedDefinitionOnTheAllowlist(t *testing.T) {
 		"https://github.com/NethermindEth/nethermind/blob/1.37.2/src/Nethermind/x.cs":                     "", // Nethermind's tags carry no v
 		"https://github.com/NethermindEth/nethermind/tree/master/src/Nethermind":                          "not a tag or commit",
 		"https://github.com/dominant-strategies/go-quai/blob/v0.57.1/core/error.go#L95":                   "", // Quai's node, geth's words
+		"https://github.com/onflow/flow-evm-gateway/blob/v1.5.8/storage/pebble/storage.go#L36-L48":        "", // Flow's EVM JSON-RPC server
+		"https://github.com/aleo-labs-protocol/snarkOS/blob/v5.1.1/node/rest/src/routes.rs#L525":          "",
+		"https://github.com/aleo-labs-protocol/snarkVM/blob/v5.1.0/ledger/src/get.rs#L245-L277":           "",
+		"https://github.com/ProvableHQ/snarkOS/blob/v5.1.1/node/rest/src/routes.rs":                       "not on the router's allowlist", // snarkOS's former organisation
+		"https://github.com/LFDT-Lineth/lineth-monorepo/blob/v4.0-rc17.0/x.kt":                            "",
+		"https://github.com/Consensys/linea-monorepo/blob/v4.0-rc17.0/x.kt":                               "not on the router's allowlist", // the monorepo's former name
+		"https://github.com/wemixarchive/go-wemix/blob/w0.11.0/core/types/transaction_signing.go#L34":     "",
+		"https://github.com/stacks-network/stacks-core/blob/4.1.0/stackslib/src/x.rs":                     "",
+		"https://github.com/blockstack/stacks-blockchain/blob/2.5.0.0.7/x.rs":                             "not on the router's allowlist", // stacks-core's former name
+		"https://github.com/hirosystems/stacks-blockchain-api/blob/v9.10.2/src/errors.ts#L10-L40":         "",
+		"https://github.com/flare-foundation/go-flare/blob/v1.15.1/avalanchego/x.go":                      "",
+		"https://github.com/okx/reth/blob/f60420aaac6457295a38b66bd544bab28ab6ec5d/crates/x.rs":           "", // the commit okx/xlayer-reth pins
+		"https://github.com/berachain/reth/blob/862aeff14861aaebd72c74602c9d85b32ff96d33/crates/x.rs":     "", // the commit berachain/bera-reth pins
 		"https://github.com/anza-xyz/agave/blob/master/rpc-client-api/src/custom_error.rs":                "not a tag or commit",
 		"https://github.com/anza-xyz/agave/blob/main/x.rs":                                                "not a tag or commit",
 		"https://github.com/anza-xyz/agave":                                                               "cites a file or folder at a tag or commit",
