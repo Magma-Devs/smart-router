@@ -759,8 +759,8 @@ func TestJSONRPCWrite_ABatchWithAByteOrderMarkGetsABatchReply(t *testing.T) {
 	require.Equal(t, chainlib.RouterReplyNoProviderAnswer.Code, replies[1].Error.Code)
 }
 
-// A batch that holds a write and a request that needs an add-on no write in it needs is refused before
-// anything is sent: no upstream is asked, the write's reply says it was not sent, and each request's
+// A batch that holds a write and takes an add-on the write does not need is refused before anything
+// is sent: no upstream is asked, the write's reply says it was not sent, and each request's
 // reply tells the client to send the write in its own request. A batch whose reads need no add-on,
 // and a write alone, are sent as before.
 func TestJSONRPCWrite_ABatchWithAWriteAndAnAddOnRequestIsRefused(t *testing.T) {
