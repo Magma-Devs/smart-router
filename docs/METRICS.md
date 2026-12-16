@@ -542,6 +542,7 @@ off the client's connection and writing the reply to it are in neither part.
 | A subscribe or unsubscribe | The request. Its reply and the pushes after it are not counted | Not observed |
 | A request with no body, as a REST GET | `0` for the request | As any other |
 | A request that did not parse | Not counted | Not observed |
+| A subscription method over HTTP, or a batch that holds one, which the router refuses before it relays it | The request | Not observed |
 | A monitoring request from outside, as a serving probe | As any client's | As any client's |
 | The router's own health check and block polls | Not counted | Not observed |
 

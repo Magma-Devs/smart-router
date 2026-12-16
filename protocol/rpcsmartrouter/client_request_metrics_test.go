@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
@@ -232,6 +233,23 @@ func TestClientRequestMetrics_UnparsedRequest(t *testing.T) {
 	_, err := sendRelayEnd(t, server, 9400, relayEndShortWait, "", `{"jsonrpc":`)
 	require.Error(t, err)
 	require.Empty(t, series(t, "smartrouter_request_size_bytes", nil))
+	require.Empty(t, series(t, "smartrouter_own_latency_milliseconds", nil))
+}
+
+// A subscription method sent over HTTP is refused before it is relayed (MAG-5279): its request is
+// counted, and no own latency is observed for it, as for a subscribe on a WebSocket.
+func TestClientRequestMetrics_SubscriptionOverHTTP(t *testing.T) {
+	rand.InitRandomSeed()
+	server := newRelayEndServer(t, "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t), relayEndNode{"node-a", relayEndReply(200, relayEndBalance, 0)})
+	series := metricsOf(server)
+	const subscribe = `{"jsonrpc":"2.0","method":"eth_subscribe","params":["newHeads"],"id":1}`
+	_, err := sendRelayEnd(t, server, 9450, relayEndShortWait, "", subscribe)
+	require.ErrorIs(t, err, chainlib.ErrSubscriptionOverHTTP)
+	sizes := series(t, "smartrouter_request_size_bytes", map[string]string{"spec": "ETH1", "apiInterface": "jsonrpc"})
+	require.Len(t, sizes, 1)
+	require.EqualValues(t, 1, sizes[0].GetHistogram().GetSampleCount())
+	require.EqualValues(t, len(subscribe), sizes[0].GetHistogram().GetSampleSum())
+	require.Empty(t, series(t, "smartrouter_reply_size_bytes", nil))
 	require.Empty(t, series(t, "smartrouter_own_latency_milliseconds", nil))
 }
 
