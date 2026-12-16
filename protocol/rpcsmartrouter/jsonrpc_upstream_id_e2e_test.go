@@ -418,6 +418,70 @@ func TestUpstreamID_ARequestWithAnAmbiguousIDGoesAsTheCallerSentIt(t *testing.T)
 	}
 }
 
+// MAG-5279 item 2: a batch that holds an element with an id and no method goes as the caller sent it,
+// with no router id, as main's batch check reads it (common.JSONRPCBatchReplyMismatch,
+// batchIDsReadOtherwise). go-ethereum reads such an element as a response to a call of its own and
+// answers nothing for it (rpc/handler.go, handleResponses), so under the router's ids its reply would
+// hold fewer elements than the ids sent. A read batch and a batch that holds a write alike: the
+// node gets the caller's bytes, once per request, the client gets the node's reply, and no provider is
+// struck.
+func TestUpstreamID_ABatchWithAnElementThatHasAnIDAndNoMethodGoesAsTheCallerSentIt(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	originalTimeout := common.DefaultTimeout
+	common.DefaultTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { common.DefaultTimeout = originalTimeout })
+
+	const response = `{"jsonrpc":"2.0","id":"a","result":"0x1"}`
+	for _, tc := range []struct{ name, request string }{
+		{"a read batch", "[" + response + `,{"jsonrpc":"2.0","id":"b","method":"eth_chainId","params":[]}]`},
+		{"a batch that holds a write", "[" + response + `,{"jsonrpc":"2.0","id":"b","method":"eth_sendRawTransaction","params":["0x00"]}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			benchAfter(t, 50)
+			var bodies []string
+			var mu sync.Mutex
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				mu.Lock()
+				bodies = append(bodies, string(body))
+				mu.Unlock()
+				var calls []struct {
+					ID     json.RawMessage `json:"id"`
+					Method string          `json:"method"`
+				}
+				if err := json.Unmarshal(body, &calls); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				replies := []string{}
+				for _, call := range calls {
+					if call.Method != "" {
+						replies = append(replies, `{"jsonrpc":"2.0","id":`+string(call.ID)+`,"result":"0x1"}`)
+					}
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte("[" + strings.Join(replies, ",") + "]"))
+			}))
+			t.Cleanup(upstream.Close)
+			iface := failedReplyInterfaces()[0]
+			iface.body = tc.request
+			send, endpoints := startFailedReplyRouterWithEndpoints(t, iface, upstream.URL)
+			for range 3 {
+				read := send()
+				require.Equal(t, http.StatusOK, read.status, "the node's status: %s", read.body)
+				require.JSONEq(t, `[{"jsonrpc":"2.0","id":"b","result":"0x1"}]`, read.body, "the node's reply as it came")
+			}
+			time.Sleep(100 * time.Millisecond)
+			require.Zero(t, endpoints[0].ConnectionRefusals, "no strike")
+			mu.Lock()
+			defer mu.Unlock()
+			require.Equal(t, []string{tc.request, tc.request, tc.request}, bodies, "the batch goes whole, as the caller sent it, once per request")
+		})
+	}
+}
+
 // gethIDRuleUpstream answers as go-ethereum's JSON-RPC server answers a request or a batch, element by
 // element: one whose id is an object or an array is no call (rpc/json.go, hasValidID: "len(msg.ID) > 0
 // && msg.ID[0] != '{' && msg.ID[0] != '['"), answered -32600 "invalid request" under null without

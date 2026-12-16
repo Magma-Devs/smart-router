@@ -576,3 +576,38 @@ func TestWithWireIDs_AnIDJSONRPCDoesNotAllowLeavesTheRequestAsSent(t *testing.T)
 		})
 	}
 }
+
+// MAG-5279 item 2: a batch that holds an element with an id and no method gets no router id, as
+// common.JSONRPCBatchReplyMismatch does not pair it (batchIDsReadOtherwise). go-ethereum reads such an
+// element as a response to a call of its own and answers nothing for it (rpc/handler.go,
+// handleResponses), so under the router's ids its reply would hold fewer elements than the ids sent. The batch goes as the caller sent it and its reply is not paired. An element with no id, a
+// notification or a member that is no request, leaves the others' ids replaced, as before.
+func TestWithWireIDs_ABatchWithAnElementThatHasAnIDAndNoMethodGoesAsSent(t *testing.T) {
+	const call = `{"jsonrpc":"2.0","id":2,"method":"eth_chainId","params":[]}`
+	for _, element := range []string{
+		`{"jsonrpc":"2.0","id":1,"result":"0x1"}`,
+		`{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"x"}}`,
+		`{"jsonrpc":"2.0","id":null,"result":"0x1"}`,
+		`{"jsonrpc":"2.0","ID":1,"result":"0x1"}`,
+		`{"jsonrpc":"2.0","id":1,"method":""}`,
+		`{"jsonrpc":"2.0","id":1,"method":5}`,
+		`{"jsonrpc":"2.0","id":1,"method":null}`,
+	} {
+		t.Run(element, func(t *testing.T) {
+			body := "[" + element + "," + call + "]"
+			request := withWireIDs([]byte(body))
+			require.Equal(t, body, string(request.body), "the batch goes as the caller sent it")
+			require.Zero(t, request.ids)
+			reply := []byte(`[{"jsonrpc":"2.0","id":2,"result":"0x1"}]`)
+			restored, err := request.restoreCallerIDs(reply, true)
+			require.NoError(t, err, "its reply is not paired")
+			require.Equal(t, string(reply), string(restored))
+		})
+	}
+	for _, element := range []string{`{"jsonrpc":"2.0","method":"eth_chainId","params":[]}`, `{}`, `null`, `5`} {
+		t.Run("an element with no id leaves the call's id replaced: "+element, func(t *testing.T) {
+			request := withWireIDs([]byte("[" + element + "," + call + "]"))
+			require.Equal(t, 1, request.ids)
+		})
+	}
+}

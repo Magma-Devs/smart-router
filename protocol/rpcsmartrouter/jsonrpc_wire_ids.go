@@ -30,7 +30,9 @@ import (
 // A request whose id a node may read differently from the router (ambiguousID: a second "id", or a
 // member named "ID" or "Id"; disallowedID: an id that is not a string, a number or null, such as an
 // object a node refuses) gets no router id, and neither does any other request of its batch: the
-// body goes as the caller sent it and the reply is not paired, as before router ids. Part I's id check
+// body goes as the caller sent it and the reply is not paired, as before router ids. So does a batch
+// that holds an element with an id and no method (idWithNoMethod), which a node may answer with
+// nothing. Part I's id check
 // (C5: a reply whose id differs from the id the router assigned) is for an id the router assigned; a
 // request it sends with none is not checked, as a Tendermint URI request is not.
 //
@@ -208,7 +210,8 @@ func trimmedJSON(body []byte) (trimmed []byte, offset int) {
 // withWireIDs is body, a JSON-RPC request or batch, with each request's id replaced by one the router
 // assigns. A body that is neither an object nor an array, such as an empty one, goes as it is and
 // restoreCallerIDs leaves its reply alone. So does a request whose id a node may read differently
-// from the router (ambiguousID, disallowedID), and a batch that holds one.
+// from the router (ambiguousID, disallowedID), and a batch that holds one or an element with an id
+// and no method (holdsAmbiguousID).
 func withWireIDs(body []byte) *wireRequest {
 	trimmed, offset := trimmedJSON(body)
 	parsed := gjson.ParseBytes(trimmed)
@@ -353,17 +356,38 @@ func nullIDRefusal(element gjson.Result) bool {
 }
 
 // holdsAmbiguousID reports whether parsed, a request or a batch, holds a request with an ambiguous id
-// (ambiguousID) or an id JSON-RPC does not allow (disallowedID).
+// (ambiguousID) or an id JSON-RPC does not allow (disallowedID), or, in a batch, an element with an id
+// and no method (idWithNoMethod). These are the batches common.JSONRPCBatchReplyMismatch does not
+// pair either (batchIDsReadOtherwise): their reply is read as main reads it.
 func holdsAmbiguousID(parsed gjson.Result) bool {
 	if parsed.IsArray() {
 		for _, member := range arrayMembers(parsed) {
-			if ambiguousID(member) || disallowedID(member) {
+			if ambiguousID(member) || disallowedID(member) || idWithNoMethod(member) {
 				return true
 			}
 		}
 		return false
 	}
 	return ambiguousID(parsed) || disallowedID(parsed)
+}
+
+// idWithNoMethod reports whether obj, a batch's element, carries an id member (in any case) and names no
+// method: no "method" string, or an empty one. go-ethereum reads such an element as a response to a
+// call of its own and answers nothing for it (rpc/handler.go, handleResponses), so the batch's reply
+// can hold fewer elements than the ids the router would send, and could not be paired with them. The
+// batch goes as the caller sent it, as common.JSONRPCBatchReplyMismatch reads it
+// (batchIDsReadOtherwise).
+func idWithNoMethod(obj gjson.Result) bool {
+	if !obj.IsObject() {
+		return false
+	}
+	hasID := false
+	obj.ForEach(func(key, _ gjson.Result) bool {
+		hasID = strings.EqualFold(key.Str, "id")
+		return !hasID
+	})
+	method := obj.Get("method")
+	return hasID && (method.Type != gjson.String || method.Str == "")
 }
 
 // disallowedID reports whether obj, a JSON object, carries an id JSON-RPC 2.0 does not allow: anything
