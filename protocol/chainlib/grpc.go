@@ -1175,10 +1175,20 @@ func (cp *GrpcChainProxy) resolveMethod(ctx context.Context, descriptorSource gr
 	}
 	if cp.NodeUrl.GrpcConfig.EffectiveDescriptorConfig().Source == common.GrpcDescriptorSourceReflection &&
 		(errors.Is(err, errMethodNotDescribed) || routersession.NodeSaysNotDescribed(err)) {
-		return nil, nil, err
+		return nil, nil, &undescribedMethod{err: err}
 	}
 	return nil, nil, fmt.Errorf("%w: %w", routersession.ErrNoMethodDescriptor, err)
 }
+
+// undescribedMethod is resolveMethod's failure when the node's reflection, its whole descriptor
+// source, answered that it does not describe the method: the node's word that it does not know the
+// method, which fails a check as a method-unknown reply does (MAG-5134; rulebook Part I, R-Q
+// "Checks", Q156). A check that met it decided something (decidedNothing, MAG-6424). Its text is
+// the lookup's own.
+type undescribedMethod struct{ err error }
+
+func (e *undescribedMethod) Error() string { return e.err.Error() }
+func (e *undescribedMethod) Unwrap() error { return e.err }
 
 // rateLimitedLookup reports whether a definition lookup failed because the node refused it for
 // rate, read the way a relay's refusal is (common.RateLimitFromGRPC: a rate-limit text in the

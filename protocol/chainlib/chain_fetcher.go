@@ -449,7 +449,7 @@ func (a ProviderAdmission) URLRefusalRan(index int) bool {
 // against its path as it does a refused one (MAG-5855). The same verdicts are no strike
 // here as there: one a retry kept, one a rate limit or the deadline kept from answering,
 // one that decided nothing and holds instead (holdsUndecided: no method definition, MAG-5134, or
-// undecided outside a url's methods list, MAG-5861), and a Warning, which switches nothing off.
+// a check that decided nothing, MAG-5861, MAG-6424), and a Warning, which switches nothing off.
 func (a ProviderAdmission) urlKeptNothingRan(index int) bool {
 	if index >= len(a.pass) {
 		return false
@@ -748,9 +748,9 @@ func (a *ProviderAdmission) holdURL(index int, checks []string) {
 
 // URLHeld reports whether the node url at this position is admitted but held out of rotation: a
 // check that would cost it something could not run, for want of a method definition no provider of
-// the chain has given (MAG-5134), or decided nothing when asked of a url whose methods list leaves
-// out its method (MAG-5861). It is asked only as a route's last url, and its replies are never
-// cached.
+// the chain has given (MAG-5134), or decided nothing (Q156: a 5xx, a timeout, a body that is not the
+// protocol's shape, MAG-6424; first for a check asked outside a url's methods list, MAG-5861). It is
+// asked only as a route's last url, and its replies are never cached.
 func (a ProviderAdmission) URLHeld(index int) bool {
 	_, held := a.heldURLs[index]
 	return held
@@ -760,7 +760,7 @@ func (a ProviderAdmission) URLHeld(index int) bool {
 // definition no provider of the chain has given, and cost something: a url it holds out of rotation
 // (URLHeld), or a url's add-on service it refused (MAG-5134). The chain's retry loop verifies such a
 // provider again as soon as the chain gains a definition. A url held only for undecided checks
-// outside its methods list (MAG-5861) awaits no definition: its retry comes on the backoff.
+// that decided nothing (MAG-5861, MAG-6424) awaits no definition: its retry comes on the backoff.
 func (a ProviderAdmission) AwaitsDefinition() bool {
 	for index, checks := range a.heldURLs {
 		if !a.heldUndecidedOnly(index, checks) {
@@ -777,8 +777,8 @@ func (a ProviderAdmission) AwaitsDefinition() bool {
 	return false
 }
 
-// heldUndecidedOnly reports whether every check that holds the url at index is an undecided one
-// outside its methods list (checkOutcome.undecided). A hold kept from an earlier pass, for a url this
+// heldUndecidedOnly reports whether every check that holds the url at index is one that decided
+// nothing (checkOutcome.undecided). A hold kept from an earlier pass, for a url this
 // pass did not ask, is not: this pass has no verdict to tell why it holds.
 func (a ProviderAdmission) heldUndecidedOnly(index int, checks []string) bool {
 	if index >= len(a.pass) {
@@ -792,8 +792,8 @@ func (a ProviderAdmission) heldUndecidedOnly(index int, checks []string) bool {
 	return true
 }
 
-// HeldUndecidedURLs are the positions of the node urls this pass holds only for undecided checks
-// outside their methods lists (MAG-5861), sorted. Re-verification lets such a url keep the state
+// HeldUndecidedURLs are the positions of the node urls this pass holds only for checks that decided
+// nothing (MAG-5861, MAG-6424), sorted. Re-verification lets such a url keep the state
 // it had (Q156), where boot holds it.
 func (a ProviderAdmission) HeldUndecidedURLs() []int {
 	var indices []int
@@ -806,11 +806,28 @@ func (a ProviderAdmission) HeldUndecidedURLs() []int {
 	return indices
 }
 
-// URLHeldUndecided reports whether this pass holds the node url at this position only for undecided
-// checks outside its methods list (HeldUndecidedURLs).
+// URLHeldUndecided reports whether this pass holds the node url at this position only for checks
+// that decided nothing (HeldUndecidedURLs).
 func (a ProviderAdmission) URLHeldUndecided(index int) bool {
 	checks, held := a.heldURLs[index]
 	return held && a.heldUndecidedOnly(index, checks)
+}
+
+// URLHold is the failure of the first check this pass holds the node url at this position for
+// (URLHeld), in the order the url ran its checks; nil when the pass does not hold it. Whether the
+// url answered is read from it, as from URLRefusal for a refused url: a url held for a check that
+// met a transport failure or a timeout did not answer (MAG-4165, MAG-6424).
+func (a ProviderAdmission) URLHold(index int) error {
+	checks, held := a.heldURLs[index]
+	if !held || index >= len(a.pass) {
+		return nil
+	}
+	for _, check := range a.pass[index].checks {
+		if check.err != nil && slices.Contains(checks, check.verification.Name) {
+			return check.err
+		}
+	}
+	return nil
 }
 
 // WithoutURLHolds lets the node urls at these positions back into rotation.
@@ -824,7 +841,7 @@ func (a ProviderAdmission) WithoutURLHolds(indices []int) ProviderAdmission {
 
 // WithURLRefusalsOf keeps the node urls at these positions refused, for the cause previous refused
 // them for, and drops this pass's hold on them: a url refused before, that a re-verification holds
-// only for undecided checks outside its methods list, keeps its state (Q156, MAG-5861).
+// only for checks that decided nothing, keeps its state (Q156, MAG-5861, MAG-6424).
 func (a ProviderAdmission) WithURLRefusalsOf(previous ProviderAdmission, indices []int) ProviderAdmission {
 	kept := a.WithoutURLRefusals(nil)
 	for _, index := range indices {
@@ -1304,12 +1321,15 @@ type NodeURLValidation struct {
 	// RefusedServices / ThrottledServices: the same, for one service of a url the
 	// router otherwise admits; a service check the deadline cut off is throttled too.
 	// UnknownServices are the refused ones the spec does not define at all.
-	// Held names the checks that could not run for want of a method definition: the
-	// url is admitted, held out of rotation (ProviderAdmission.URLHeld).
+	// Held names the checks that could not run for want of a method definition, and
+	// Undecided the checks that decided nothing about the node (Q156: a 5xx, a timeout, a
+	// body that is not the protocol's shape, MAG-5861, MAG-6424): either holds the url,
+	// admitted but out of rotation (ProviderAdmission.URLHeld).
 	Refused           bool
 	Refusal           string
 	Throttled         string
 	Held              string
+	Undecided         string
 	RefusedServices   []string
 	ThrottledServices []string
 	UnknownServices   []string
@@ -1386,9 +1406,10 @@ type checkOutcome struct {
 	// too, as it would have been had the url been asked: it counts toward the url's grace
 	// (URLRefusalRan), though the failed run is the other url's (Rerun).
 	ranAtSibling bool
-	// undecided is a failure of a check the url was asked although its methods list leaves out
-	// the method the check needs, that decided nothing about the node (settleUnlisted, MAG-5861).
-	// It costs what a check that could not run costs (holdsUndecided).
+	// undecided is a failure that decided nothing about the node (Q156): of a check asked
+	// although the url's methods list leaves out the method it needs (settleUnlisted, MAG-5861),
+	// or of any other check (settleInconclusive, MAG-6424). It costs what a check that could not
+	// run costs (holdsUndecided).
 	undecided bool
 	// askedAfter is the verdict of a check the url left to another url of its provider and was asked
 	// itself once every url was verified, since that url gave no verdict it could take (askItself).
@@ -1405,7 +1426,7 @@ func keptFromEarlier(check checkOutcome) bool {
 
 // holdsUndecided reports whether a check's failure decided nothing, and so costs what its failure
 // would cost no more than a hold: a check no provider of the chain has a method definition for
-// (noMethodDefinition, MAG-5134), or an undecided check outside a url's methods list (MAG-5861). A
+// (noMethodDefinition, MAG-5134), or a check that decided nothing (MAG-5861, MAG-6424). A
 // basic check, or an add-on check the spec made mandatory, holds the url out of rotation; any other
 // add-on check refuses only its add-on on the url, as not run. Neither is a strike.
 func holdsUndecided(check checkOutcome) bool {
@@ -1490,7 +1511,15 @@ func (o nodeUrlOutcome) report(index int, admission ProviderAdmission) NodeURLVa
 		result.Throttled = reportText(cause)
 	}
 	if checks, held := admission.heldURLs[index]; held {
-		result.Held = strings.Join(checks, ", ")
+		var awaiting, undecided []string
+		for _, name := range checks {
+			if slices.ContainsFunc(o.checks, func(check checkOutcome) bool { return check.undecided && check.verification.Name == name }) {
+				undecided = append(undecided, name)
+			} else {
+				awaiting = append(awaiting, name)
+			}
+		}
+		result.Held, result.Undecided = strings.Join(awaiting, ", "), strings.Join(undecided, ", ")
 	}
 	result.RefusedServices = servicesIn(admission.refused, o.url)
 	result.ThrottledServices = servicesIn(admission.throttledServices, o.url)
@@ -1556,13 +1585,14 @@ func admit(outcomes []nodeUrlOutcome, logRefusals bool) (ProviderAdmission, erro
 			severity := EffectiveSeverity(check.verification)
 			service := refusedServiceFor(check.verification)
 			if holdsUndecided(check) {
-				// Inconclusive: it decided nothing (MAG-5134, MAG-5861), and costs what its failure would
-				// cost, no more. A check whose failure costs the url, a basic one or an add-on check the
-				// spec made mandatory, holds the url out of rotation: asked only as a route's last url, and
-				// never cached. One whose failure costs only its add-on costs only that: admission holds
-				// whole urls, not one service of a url, so that add-on's service is refused on this url
-				// as a failed check refuses it, and the url's other traffic stays in rotation. Neither is
-				// a strike. A retry runs the check again (Retries), and the chain's retry loop runs one no
+				// Inconclusive: it decided nothing (MAG-5134, MAG-5861, MAG-6424), and costs what its
+				// failure would cost, no more. A check whose failure costs the url, a basic one or an add-on
+				// check the spec made mandatory, holds the url out of rotation: asked only as a route's last
+				// url, and never cached. One whose failure costs only its add-on costs only that: admission
+				// holds whole urls, not one service of a url, so that add-on's service is refused on this
+				// url as a failed check refuses it, and the url's other traffic stays in rotation. Neither
+				// is a strike, and a re-verification keeps the url and the service as they were
+				// (WithoutURLHolds, WithUndecidedServicesOf). A retry runs the check again (Retries), and the chain's retry loop runs one no
 				// definition let run as soon as the chain gains a definition (AwaitsDefinition). A Warning
 				// check switches nothing off, failed or not.
 				switch {
@@ -1577,7 +1607,7 @@ func admit(outcomes []nodeUrlOutcome, logRefusals bool) (ProviderAdmission, erro
 					}
 					why := "refusing one service for this url until its check can run: no provider of the chain has given a definition of the method it calls"
 					if check.undecided {
-						why = "refusing one service for this url until its check passes: the check, whose method the url's methods list leaves out, decided nothing"
+						why = "refusing one service for this url until its check passes: the check decided nothing"
 					}
 					utils.FormatWarning(why, outcome.nodeError(check.err),
 						utils.LogAttr("endpoint", outcome.logName()),
@@ -1668,7 +1698,8 @@ func admit(outcomes []nodeUrlOutcome, logRefusals bool) (ProviderAdmission, erro
 // A url whose methods list leaves out a check's method takes another url's verdict for it once
 // every url is verified (resolveBorrowed, MAG-5861), and is asked the ones it could not take in a
 // second round over the same connections (askItself). The checks of the node's chain and every
-// other check outside a url's list are then read (settleIdentity, settleUnlisted).
+// other check outside a url's list are then read (settleIdentity, settleUnlisted), and every check
+// within it that decided nothing (settleInconclusive, MAG-6424).
 func (cf *ChainFetcher) verifyNodeUrls(ctx context.Context, opts verifyOptions) []nodeUrlOutcome {
 	outcomes := make([]nodeUrlOutcome, len(cf.endpoint.NodeUrls))
 	cover := cf.methodCoverOf()
@@ -1702,6 +1733,7 @@ func (cf *ChainFetcher) verifyNodeUrls(ctx context.Context, opts verifyOptions) 
 	inEachGroup(func(group *connectionGroup, index int) { group.askItself(ctx, &outcomes[index]) })
 	for index := range outcomes {
 		settleUnlisted(outcomes[index].checks, outcomes[index].unlisted, outcomes[index].logName())
+		settleInconclusive(outcomes[index].checks, outcomes[index].unlisted, outcomes[index].logName())
 	}
 	return outcomes
 }
@@ -1907,8 +1939,10 @@ func (g *connectionGroup) verify(ctx context.Context, index int, url common.Node
 		}
 		outcome.checks = append(outcome.checks, checkOutcome{verification: verification, err: verifyErr})
 		// A check outside the url's methods list that settleUnlisted reads otherwise than as a
-		// failure gets its own line there.
-		if _, outside := unlisted[verdictKey(verification)]; verifyErr != nil && (!outside || readUnlisted(verifyErr) == unlistedAsIs) {
+		// failure gets its own line there, and so does one within it that decided nothing
+		// (settleInconclusive).
+		_, outside := unlisted[verdictKey(verification)]
+		if verifyErr != nil && (outside && readUnlisted(verifyErr) == unlistedAsIs || !outside && !inconclusiveCheck(verification, verifyErr)) {
 			utils.FormatWarning("failed verification on provider startup", outcome.nodeError(verifyErr), utils.LogAttr("verification", verification.Name), utils.LogAttr("endpoint", outcome.logName()))
 		}
 	}
@@ -2259,11 +2293,12 @@ func (cf *ChainFetcher) verifyVia(ctx context.Context, router ChainRouter, chain
 
 	parserInput, err := FormatResponseForParsing(reply.RelayReply, chainMessage)
 	if err != nil {
-		return nodeFailure(unreadable, utils.FormatWarning("[-] verify failed to parse result", err,
+		// Not the protocol's shape: no body, or one the interface cannot read as its message (MAG-6424).
+		return nodeFailure(unreadable, &notProtocolShape{err: utils.FormatWarning("[-] verify failed to parse result", err,
 			utils.LogAttr("chain_id", chainId),
 			utils.LogAttr("Api_interface", cf.endpoint.ApiInterface),
 			utils.LogAttr("function_template", parsing.FunctionTemplate),
-		))
+		)})
 	}
 
 	parsedInput := parser.ParseBlockFromReply(parserInput, parsing.ResultParsing, parsing.Parsers)

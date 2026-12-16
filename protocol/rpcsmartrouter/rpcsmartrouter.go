@@ -4705,6 +4705,21 @@ func (batch failedTierProbes) applyLocked(inputs *chainReverifyInputs, rpcEndpoi
 			)
 			continue
 		}
+		if result.admission.DecidedNothing() {
+			// Every url it would serve from is held for a check that decided nothing (a 5xx, a
+			// timeout): no evidence it serves, and none that it failed (Q156). It stays out as it
+			// was, and its checks are run again on the backoff (MAG-6424).
+			stillFailed = append(stillFailed, provider)
+			if inputs != nil {
+				inputs.rescheduleFailed(tier, provider, result.ran, result.admission, nil, countAttempt)
+			}
+			utils.FormatWarning("retry: provider's checks decided nothing; keeping it out of the pairing", nil,
+				utils.LogAttr("chain", rpcEndpoint.ChainID),
+				utils.LogAttr("tier", tier.String()),
+				utils.LogAttr("provider", provider.Name),
+			)
+			continue
+		}
 		if inputs != nil {
 			if inputs.recordAdmission != nil {
 				inputs.recordAdmission(provider, result.admission)

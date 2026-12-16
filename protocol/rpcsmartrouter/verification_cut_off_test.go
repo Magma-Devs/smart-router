@@ -23,12 +23,13 @@ func shortenVerifyDeadlines(t *testing.T, d time.Duration) {
 var debugCheck = chainlib.CheckID{Name: "enabled", Addon: "debug"}
 
 // MAG-3950 scenario 6, the hang variant: at an epoch pass the debug check of a provider
-// that serves holds until the pass runs out. Only debug is switched off. The url's own
-// checks run first, so chain-id is asked and passes; the retries re-run the debug check
-// alone, and the provider keeps its place through them until debug answers again. On
-// main the debug check ran first, chain-id was cut off, and the provider was demoted at
-// the first retry.
-func TestVerificationRetries_AnAddonCheckThatHangsCostsOnlyItsAddon(t *testing.T) {
+// that serves holds until the pass runs out. A check that times out decided nothing about
+// the node, so debug keeps its place, as the url keeps its own (rulebook Q156, MAG-6424;
+// it used to switch debug off). The url's own checks run first, so chain-id is asked and
+// passes; the retries re-run the debug check alone, and the provider keeps its place
+// through them. On main before MAG-3950 the debug check ran first, chain-id was cut off,
+// and the provider was demoted at the first retry.
+func TestVerificationRetries_AnAddonCheckThatHangsKeepsItsAddon(t *testing.T) {
 	shortenRetryIntervals(t)
 	shortenVerifyDeadlines(t, time.Second)
 	up := newFakeUpstreams(t)
@@ -48,8 +49,7 @@ func TestVerificationRetries_AnAddonCheckThatHangsCostsOnlyItsAddon(t *testing.T
 	require.NotNil(t, rig.session(t, provider.Name), "the provider keeps its place")
 	require.False(t, admission.URLRefused(0), "its url is not refused")
 	require.False(t, rig.admissions.striking(provider), "and carries no strike")
-	require.Equal(t, []chainlib.RefusedService{{Service: "debug", Check: "enabled"}}, admission.Refused(),
-		"debug alone is switched off, for its own check")
+	require.Empty(t, admission.Refused(), "debug keeps its place: the check that timed out decided nothing")
 	require.Contains(t, up.methods("http", path)[asked:], "eth_chainId", "the url's own checks ran before the debug check")
 
 	runRetryLoop(t, rig.rpsr, rig.chainKey, rig.endpoint, fakeConvertSessions(0))
@@ -61,13 +61,14 @@ func TestVerificationRetries_AnAddonCheckThatHangsCostsOnlyItsAddon(t *testing.T
 	require.Zero(t, failed, "nothing is demoted")
 	require.NotNil(t, rig.session(t, provider.Name))
 	require.False(t, rig.admissions.admissionFor(provider).URLRefused(0))
+	require.Empty(t, rig.admissions.admissionFor(provider).Refused(), "debug kept its place through them")
 	require.Equal(t, 1, count(up.methods("http", path)[asked:], "eth_chainId"), "the retries re-ran only the debug check")
 
 	before := rig.session(t, provider.Name)
 	up.become(path, upDebug)
-	require.Eventually(t, func() bool {
-		return !rig.admissions.admissionFor(provider).Any() && rig.session(t, provider.Name) != before && !rig.pending()
-	}, 20*time.Second, 10*time.Millisecond, "debug is back at the first retry that passes, the session rebuilt with it")
+	require.Eventually(t, func() bool { return !rig.pending() }, 20*time.Second, 10*time.Millisecond, "the first retry that passes ends the retries")
+	require.False(t, rig.admissions.admissionFor(provider).Any())
+	require.Same(t, before, rig.session(t, provider.Name), "and moves nothing: debug never left")
 }
 
 // Two entries of one url share its connection and are asked in turn. When the first
@@ -95,8 +96,8 @@ func TestApplyReverification_AUrlTheDeadlineCutOffIsNoStrike(t *testing.T) {
 		require.False(t, rig.admissions.striking(provider), "pass %d: and carries no strike", pass)
 		require.NotNil(t, rig.session(t, provider.Name), "pass %d: the provider serves", pass)
 	}
-	require.Contains(t, counted, "enabled", "the debug check that ran and failed is a failed run")
-	require.NotContains(t, counted, chainlib.CheckNotRun, "the checks the deadline cut off are not")
+	require.NotContains(t, counted, "enabled", "the debug check that ran out of time decided nothing, and is no failed run (Q156, MAG-6424)")
+	require.NotContains(t, counted, chainlib.CheckNotRun, "nor are the checks the deadline cut off")
 }
 
 // A check the deadline cut off ran nothing: it is no failed run, and the check the
@@ -116,13 +117,28 @@ func TestNoteFailure_ACheckTheDeadlineCutOffIsNoFailedRun(t *testing.T) {
 	require.Equal(t, chainlib.CheckNotRun, inputs.lastFailure[retryKey(reverifyTierStatic, "b")], "one that failed nothing else reads as not-run")
 }
 
-// A head read that holds until the pass runs out is the url's own failure: the checks
-// measured from the head fail as latest-block, which is a strike, and the url is refused
-// under it, not under the checks the deadline then cut off.
-func TestValidateProviderCollections_AHeadReadThatHangsIsAFailure(t *testing.T) {
+// A head read that holds until the pass runs out timed out: it decided nothing about the
+// node (rulebook Q156), and neither did the checks measured from the head, so they are no
+// strike (MAG-6424; they used to be one, under latest-block). The url is refused at boot
+// only under the checks the deadline then cut off, which is no strike either (MAG-3950).
+func TestValidateProviderCollections_AHeadReadThatHangsIsNoStrike(t *testing.T) {
 	up := newFakeUpstreams(t)
 	provider := staticProvider("ETH1", commonlib.NodeUrl{Url: up.httpURL("/hh/a/" + upHeadHang)})
 	_, err := validateProviderCollections(t.Context(), provider, liveParser(t, "ETH1", true), time.Second)
+	require.Error(t, err)
+	require.Equal(t, chainlib.CheckNotRun, chainlib.FailedCheck(err))
+	pass, ok := chainlib.FailedPass(err)
+	require.True(t, ok)
+	require.False(t, pass.URLRefusalRan(0), "no strike")
+}
+
+// A head read the node fails on a reply that decides, that it does not know the method, is
+// the url's own failure: the checks measured from the head fail as latest-block, which is a
+// strike, and the url is refused under it.
+func TestValidateProviderCollections_AHeadReadTheNodeDoesNotKnowIsAFailure(t *testing.T) {
+	up := newFakeUpstreams(t)
+	provider := staticProvider("ETH1", commonlib.NodeUrl{Url: up.httpURL("/hu/a/" + upHeadUnknown)})
+	_, err := validateProviderCollections(t.Context(), provider, liveParser(t, "ETH1", true), 20*time.Second)
 	require.Error(t, err)
 	require.Equal(t, chainlib.CheckLatestBlock, chainlib.FailedCheck(err))
 	pass, ok := chainlib.FailedPass(err)

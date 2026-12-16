@@ -173,12 +173,22 @@ func bootFleetTestEndpoint(t *testing.T, primaries ...*routersession.RPCStaticPr
 }
 
 // TestCreateSmartRouterEndpoint_GroupDownAtBoot drives the real boot path of the ticket: three primaries in
-// two groups, the only member of group-b answering 503, and a min-groups 2 policy. Before MAG-3751 the
-// endpoint failed with "min-groups policy cannot be satisfied" and the process exited.
+// two groups, the only member of group-b failing its verification, and a min-groups 2 policy. Before
+// MAG-3751 the endpoint failed with "min-groups policy cannot be satisfied" and the process exited. In the
+// ticket that member answered 503; a 503 now decides nothing and holds the url, admitted (rulebook Q156,
+// MAG-6424), so here its node does not know the checks' methods, which still fails them.
 func TestCreateSmartRouterEndpoint_GroupDownAtBoot(t *testing.T) {
 	up1, up2 := fleetTestUpstream(t), fleetTestUpstream(t)
-	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, "Node temporarily unavailable", http.StatusServiceUnavailable)
+	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID json.RawMessage `json:"id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0", "id": req.ID,
+			"error": map[string]any{"code": -32601, "message": "the method does not exist/is not available"},
+		})
 	}))
 	t.Cleanup(down.Close)
 

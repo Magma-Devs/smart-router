@@ -601,6 +601,12 @@ func routerVerdict(v chainlib.NodeURLValidation, providerExcluded error) healthR
 	if len(v.ThrottledServices) > 0 {
 		reasons = append(reasons, "rate-limited or cut off by the deadline, not verified: "+strings.Join(v.ThrottledServices, ", "))
 	}
+	if v.Undecided != "" {
+		// A check that decided nothing about the node holds the url at boot (Q156, MAG-6424): a 5xx,
+		// a timeout, a transport failure, a body that is not the protocol's shape.
+		reasons = append(reasons, "held out of rotation, served only as a route's last url and never cached: these checks decided nothing about the node ("+v.Undecided+
+			"); the router runs them again on the backoff, and the url enters rotation once they pass")
+	}
 	if v.Held != "" {
 		// Health verifies each provider on its own, and verification adds no definition to the chain's
 		// store, so this is the router's verdict on its first pass at boot. A later pass of the router

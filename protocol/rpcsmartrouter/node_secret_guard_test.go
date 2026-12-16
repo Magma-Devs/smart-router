@@ -32,7 +32,8 @@ const nodeSecretGuardChild = "SMART_ROUTER_NODE_SECRET_GUARD_CHILD"
 
 // TestNodeURLSecretsNeverReachLogsOrSpans boots a router whose node urls carry a secret in a host
 // label, in the path and in the query, and runs it through boot, verification, the chain
-// trackers, a relay a primary fails in transport and a refused provider. No log line, at trace
+// trackers, a relay a primary fails in transport, a url verification holds and a refused
+// provider. No log line, at trace
 // level, and no exported span holds any of the three: a line names a node by provider name and url
 // fingerprint (metrics.NodeLogName), and an error by the same name (common.WithNodeAddressAs).
 func TestNodeURLSecretsNeverReachLogsOrSpans(t *testing.T) {
@@ -62,16 +63,21 @@ func TestNodeURLSecretsNeverReachLogsOrSpans(t *testing.T) {
 	}
 	primaryHost := hostSecret + "-p.vendor.test"
 	backupHost := hostSecret + "-b.vendor.test"
-	dns.answer(primaryHost, backupHost)
+	refusedHost := hostSecret + "-y.vendor.test"
+	dns.answer(primaryHost, backupHost, refusedHost)
 	primaryURL := nodeURL(failing, primaryHost, upArchive)
 	backupURL := nodeURL(reachable, backupHost, upArchive)
-	// No fake DNS answer: verification refuses the provider and keeps retrying it in the background.
+	// No fake DNS answer: its checks decided nothing, so verification holds the url, a route's last
+	// url, and keeps running them in the background (rulebook Q156, MAG-6424).
 	unresolvedURL := fmt.Sprintf("http://%s-x.vendor.invalid:1/%s/%s?apikey=%s", hostSecret, pathSecret, upArchive, querySecret)
+	// A node on another chain: verification refuses the provider.
+	refusedURL := nodeURL(reachable, refusedHost, upWrongChain)
 
 	_, server := bootEndpointRouter(t, "ETH1", "jsonrpc", "../../specs/ethereum.json",
 		[]*routersession.RPCStaticProviderEndpoint{
 			{Name: "node-p", ChainID: "ETH1", ApiInterface: "jsonrpc", NodeUrls: []common.NodeUrl{{Url: primaryURL}}},
 			{Name: "node-x", ChainID: "ETH1", ApiInterface: "jsonrpc", NodeUrls: []common.NodeUrl{{Url: unresolvedURL}}},
+			{Name: "node-y", ChainID: "ETH1", ApiInterface: "jsonrpc", NodeUrls: []common.NodeUrl{{Url: refusedURL}}},
 		},
 		[]*routersession.RPCStaticProviderEndpoint{
 			{Name: "node-b", ChainID: "ETH1", ApiInterface: "jsonrpc", NodeUrls: []common.NodeUrl{{Url: backupURL}}},
@@ -99,11 +105,13 @@ func TestNodeURLSecretsNeverReachLogsOrSpans(t *testing.T) {
 	}
 
 	// The checks below read what the router wrote, so the run must reach the paths they guard: boot,
-	// a refused provider's verification, a chain tracker's failed poll and a relay's failed send.
+	// a held url's and a refused provider's verification, a chain tracker's failed poll and a relay's
+	// failed send.
 	reached := []struct{ message, endpoint string }{
 		{"created direct RPC connection", metrics.NodeLogName("node-b", backupURL)},
 		{"created ChainTracker for endpoint", metrics.NodeLogName("", backupURL)},
-		{"failed verification on provider startup", metrics.NodeLogName("node-x", unresolvedURL)},
+		{"holding this node url as a route's last url until a check passes: the check decided nothing", metrics.NodeLogName("node-x", unresolvedURL)},
+		{"failed verification on provider startup", metrics.NodeLogName("node-y", refusedURL)},
 		{"GET_BLOCKNUM failed sending request", metrics.NodeLogName("", primaryURL)},
 		{"direct RPC request failed", metrics.NodeLogName("node-p", primaryURL)},
 	}

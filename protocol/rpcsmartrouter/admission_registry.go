@@ -97,11 +97,13 @@ func logURLVerdicts(provider *routersession.RPCStaticProviderEndpoint, admission
 // reverifyDemoteThreshold passes running, full passes and the retries that re-ran
 // what refuses it.
 //
-// A url the last admission had in rotation is not held for a check asked outside its methods
-// list that decided nothing (MAG-5861): Q156 leaves a url as it was on an inconclusive
-// re-verification. It keeps its place, and the pass's retry runs the check again on the
-// backoff (Retries). A url already held stays held, one already refused stays refused, and boot
-// holds such a url as before.
+// A url the last admission had in rotation is not held for a check that decided nothing (a 5xx,
+// a timeout, a body that is not the protocol's shape, MAG-6424; first for a check asked outside the
+// url's methods list, MAG-5861): Q156 leaves a url as it was on an inconclusive re-verification.
+// It keeps its place, and the pass's retry runs the check again on the backoff (Retries). A url
+// already held stays held, one already refused stays refused, and boot holds such a url as before.
+// So does an add-on or extension an add-on check that decided nothing refused on a url: it keeps the
+// state the last admission gave it (WithUndecidedServicesOf), where boot refuses it as not run.
 func (r *admissionRegistry) recordReverified(provider *routersession.RPCStaticProviderEndpoint, admission chainlib.ProviderAdmission) bool {
 	var verdicts []urlVerdict
 	// Deferred before the lock is taken, so it runs after the lock is released.
@@ -135,8 +137,8 @@ func (r *admissionRegistry) recordReverified(provider *routersession.RPCStaticPr
 	}
 	// A url that answered clears its count. One that was only rate-limited did not
 	// answer: alternating 429s would otherwise keep a failing url from ever reaching
-	// the threshold. Nor did one held only for checks outside its methods list that
-	// decided nothing: it keeps its state, its count included (MAG-5861).
+	// the threshold. Nor did one held only for checks that decided nothing: it keeps its
+	// state, its count included (MAG-5861, MAG-6424).
 	for index := range strikes {
 		if !admission.URLRefused(index) && !admission.URLThrottled(index) && !admission.URLHeldUndecided(index) {
 			delete(strikes, index)
@@ -151,7 +153,7 @@ func (r *admissionRegistry) recordReverified(provider *routersession.RPCStaticPr
 			inRotation = append(inRotation, index)
 		}
 	}
-	return r.store(provider, admission.WithoutURLRefusals(graced).WithoutURLHolds(inRotation).WithURLRefusalsOf(previous, refusedBefore))
+	return r.store(provider, admission.WithoutURLRefusals(graced).WithoutURLHolds(inRotation).WithURLRefusalsOf(previous, refusedBefore).WithUndecidedServicesOf(previous))
 }
 
 // store reports whether the admitted set moved. applyReverification rebuilds a

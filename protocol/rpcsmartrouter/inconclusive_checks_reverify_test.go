@@ -1,0 +1,201 @@
+package rpcsmartrouter
+
+import (
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/holdoff"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
+	"github.com/stretchr/testify/require"
+)
+
+// A check passes on the node's answer with the spec's value, and fails on another value or on the
+// node saying it does not know the method. Any other reply decided nothing about the node, and the
+// url keeps its rotation state (rulebook Part I, R-Q "Checks", Q156). These tests run the router's
+// own verification against fake nodes, at boot, at re-verification and in the retry of a provider
+// out of the pairing (MAG-6424).
+
+// reverifyInputsFor is the re-verification of an ETH1 JSON-RPC listener whose primaries are
+// providers, its admissions kept in admissions, as CreateSmartRouterEndpoint wires it.
+func reverifyInputsFor(t *testing.T, admissions *admissionRegistry, providers ...*routersession.RPCStaticProviderEndpoint) *chainReverifyInputs {
+	t.Helper()
+	return &chainReverifyInputs{
+		chainParser:                liveParser(t, "ETH1", true),
+		rpcEndpoint:                &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"},
+		convertProvidersToSessions: fakeConvert,
+		configuredStatic:           providers,
+		recordAdmission:            admissions.record,
+		recordReverifiedAdmission:  admissions.recordReverified,
+		admissionFor:               admissions.admissionFor,
+		rateLimitHoldoff:           holdoff.NewRegistry(),
+	}
+}
+
+// bootAdmitted verifies provider as boot does, and records what it admits.
+func bootAdmitted(t *testing.T, admissions *admissionRegistry, provider *routersession.RPCStaticProviderEndpoint) {
+	t.Helper()
+	admission, err := validateProviderCollections(t.Context(), provider, liveParser(t, "ETH1", true), 20*time.Second)
+	require.NoError(t, err)
+	admissions.record(provider, admission)
+}
+
+// A node a gateway reports down (521) on the chain-id check at boot decided nothing about itself:
+// its url is held, not refused, and as the chain's only url it still serves, a route's last url.
+// It used to be refused like a node of another chain, which left the chain with nothing to serve.
+func TestBoot_AUrlWhoseCheckAGatewayAnswers521IsHeldAndServes(t *testing.T) {
+	node := newListedNode(t, upArchive)
+	node.failWith("eth_chainId", 521)
+	gatewayDown := func() *routersession.RPCStaticProviderEndpoint {
+		return &routersession.RPCStaticProviderEndpoint{Name: "gateway-down", ChainID: "ETH1", ApiInterface: "jsonrpc", NodeUrls: []common.NodeUrl{{Url: node.url}}}
+	}
+
+	// The admission is read first: a url refused here leaves the chain without a provider, and the
+	// boot below would wait for a pairing that never comes instead of failing.
+	admission, err := validateProviderCollections(t.Context(), gatewayDown(), liveParser(t, "ETH1", true), 20*time.Second)
+	require.NoError(t, err)
+	require.True(t, admission.URLHeldUndecided(0), "held for a check that decided nothing, not refused (%v)", admission.URLRefusal(0))
+	require.NotZero(t, node.counts()["eth_chainId"])
+
+	server := bootETH1Endpoint(t, []*routersession.RPCStaticProviderEndpoint{gatewayDown()}, nil, nil)
+	held, found := heldEndpoint(server, node.url)
+	require.True(t, found, "admitted")
+	require.True(t, held, "held out of rotation until chain-id passes")
+
+	const calls = 5
+	for range calls {
+		relayMethod(t, server, "eth_call", ethCallParams)
+	}
+	require.Equal(t, calls, node.counts()["eth_call"], "the route's last url serves")
+}
+
+// The twin of TestApplyReverification_RateLimitNeverDemotes for a check that decided nothing: a
+// gateway's 521 for a node that is down, or a check that runs out of time, says nothing about
+// whether the node serves. However many passes it lasts, the provider stays paired, its demote count
+// does not move, and its url is neither refused nor held: it keeps its place in rotation. Each such
+// pass used to be a failure, and the second in a row demoted the provider.
+func TestApplyReverification_ACheckThatDecidedNothingNeverDemotes(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		cycles int
+		// node is the provider's one url, fail turns its chain-id check into one that decides
+		// nothing, and asked counts the eth_chainId requests it received.
+		node func(t *testing.T) (url string, fail func(), asked func() int)
+	}{
+		{"a gateway answers 521", 10, func(t *testing.T) (string, func(), func() int) {
+			node := newListedNode(t, upArchive)
+			return node.url, func() { node.failWith("eth_chainId", 521) }, func() int { return node.counts()["eth_chainId"] }
+		}},
+		{"the check runs out of time", 2 * reverifyDemoteThreshold, func(t *testing.T) (string, func(), func() int) {
+			shortenVerifyDeadlines(t, time.Second)
+			up := newFakeUpstreams(t)
+			const path = "/dn/a/node"
+			up.become(path, upArchive)
+			return up.httpURL(path), func() { up.become(path, upChainHang) }, func() int { return count(up.methods("http", path), "eth_chainId") }
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			url, fail, asked := tc.node(t)
+			provider := staticProvider("ETH1", common.NodeUrl{Url: url})
+			admissions := newAdmissionRegistry()
+			bootAdmitted(t, admissions, provider)
+			inputs := reverifyInputsFor(t, admissions, provider)
+
+			fail()
+			atBoot := asked()
+			got := runCycles(t, inputs, map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeSession(provider.Name)}, tc.cycles)
+			require.GreaterOrEqual(t, asked()-atBoot, tc.cycles, "every pass asked the check")
+			require.Contains(t, got, provider.Name, "the provider stays paired")
+			require.Empty(t, inputs.demoteFailStreak, "its demote count does not move")
+			admission := admissions.admissionFor(provider)
+			require.False(t, admission.URLRefused(0), "its url is not refused: %v", admission.URLRefusal(0))
+			require.False(t, admission.URLHeld(0), "and keeps its place in rotation")
+		})
+	}
+}
+
+// The twin of TestApplyReverification_RateLimitDoesNotPromote: a provider out of the pairing whose
+// pass decided nothing (a gateway's 521 on its chain-id check) gave no evidence that it serves. It
+// is not brought back on it, and nothing is recorded for it.
+func TestApplyReverification_ACheckThatDecidedNothingDoesNotPromote(t *testing.T) {
+	node := newListedNode(t, upArchive)
+	node.failWith("eth_chainId", 521)
+	provider := staticProvider("ETH1", common.NodeUrl{Url: node.url})
+	admissions := newAdmissionRegistry()
+	inputs := reverifyInputsFor(t, admissions, provider)
+	var converted []string
+	inputs.convertProvidersToSessions = func(p []*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ConsumerSessionsWithProvider {
+		for _, ep := range p {
+			converted = append(converted, ep.Name)
+		}
+		return fakeConvert(p)
+	}
+
+	got := runCycles(t, inputs, map[uint64]*routersession.ConsumerSessionsWithProvider{}, 3)
+	require.GreaterOrEqual(t, node.counts()["eth_chainId"], 3, "every pass asked the check")
+	require.Empty(t, got, "a pass that decided nothing is not evidence of health")
+	require.Empty(t, converted, "the provider is not promoted on it")
+	require.False(t, admissions.admissionFor(provider).Verified(), "and keeps the admission it had: none")
+	require.Empty(t, inputs.demoteFailStreak)
+}
+
+// The retry of a provider out of the pairing reads a pass that decided nothing as the full pass
+// does: every url it would serve from is held for a check that decided nothing, which is no
+// evidence that it serves. It stays out, nothing is recorded for it, and its checks wait on the
+// backoff.
+func TestVerificationRetries_ARetryThatDecidedNothingKeepsTheProviderOut(t *testing.T) {
+	node := newListedNode(t, upArchive)
+	node.failWith("eth_chainId", 521)
+	provider := staticProvider("ETH1", common.NodeUrl{Url: node.url})
+	admissions := newAdmissionRegistry()
+	inputs := reverifyInputsFor(t, admissions, provider)
+	inputs.retries = newRetrySchedule()
+	admission, err := validateProviderCollections(t.Context(), provider, inputs.chainParser, 20*time.Second)
+	require.NoError(t, err, "the url is held, not refused")
+	require.True(t, admission.DecidedNothing())
+
+	batch := failedTierProbes{probes: []reverifyProbe{{provider: provider, admission: admission, started: time.Now()}}}
+	recovered, stillFailed := batch.applyLocked(inputs, inputs.rpcEndpoint, reverifyTierStatic, true)
+	require.Empty(t, recovered, "not brought back on a pass that decided nothing")
+	require.Equal(t, []*routersession.RPCStaticProviderEndpoint{provider}, stillFailed)
+	require.False(t, admissions.admissionFor(provider).Verified(), "nothing is recorded for it")
+	require.Contains(t, inputs.retries.checksOf(reverifyTierStatic, provider.Name), chainlib.CheckID{Name: "chain-id"},
+		"chain-id waits on the backoff")
+}
+
+// An add-on check that decided nothing at re-verification leaves the add-on as the last admission
+// had it: debug, admitted at boot, stays admitted, whatever the number of passes, while its check
+// meets a gateway's 503, and the provider stays paired. Once the node answers that it does not know
+// the method, the check failed, and debug is refused.
+func TestReverify_AnAddonCheckThatDecidedNothingKeepsTheAddon(t *testing.T) {
+	node := newListedNode(t, upDebug)
+	provider := staticProvider("ETH1", common.NodeUrl{Url: node.url, Addons: []string{"debug"}})
+	admissions := newAdmissionRegistry()
+	bootAdmitted(t, admissions, provider)
+	require.Empty(t, admissions.admissionFor(provider).Refused(), "boot admitted debug")
+	inputs := reverifyInputsFor(t, admissions, provider)
+	var counted []string
+	inputs.countFailedCheck = func(_ reverifyTier, _ string, failure metrics.ProviderVerificationFailure) {
+		counted = append(counted, failure.Check)
+	}
+	active := map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeSession(provider.Name)}
+
+	node.failWith("debug_getRawHeader", http.StatusServiceUnavailable)
+	for pass := 1; pass <= 2*reverifyDemoteThreshold; pass++ {
+		active, _, _ = probeAndApplyReverification(t.Context(), inputs, active, reverifyTierStatic, uint64(100+pass))
+		require.Empty(t, admissions.admissionFor(provider).Refused(), "pass %d: debug keeps its place", pass)
+	}
+	require.GreaterOrEqual(t, node.counts()["debug_getRawHeader"], 1+2*reverifyDemoteThreshold, "every pass asked the check")
+	require.Contains(t, collectNames(active), provider.Name, "the provider stays paired")
+	require.Empty(t, counted, "no failed check run is counted")
+
+	node.forget("debug_getRawHeader")
+	active, _, _ = probeAndApplyReverification(t.Context(), inputs, active, reverifyTierStatic, 200)
+	require.Equal(t, []chainlib.RefusedService{{Service: "debug", Check: "enabled"}}, admissions.admissionFor(provider).Refused(),
+		"a node that does not know the method fails the check")
+	require.Contains(t, collectNames(active), provider.Name, "and keeps serving without debug")
+	require.Equal(t, []string{"enabled"}, counted, "a failed run")
+}
