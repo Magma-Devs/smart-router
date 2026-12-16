@@ -22,8 +22,11 @@ Only a client that sends a request body in a `Content-Encoding` sees a differenc
 | --- | --- | --- |
 | In one coding, `gzip`, `deflate` or `br`, decoding to 4 MiB or less | relayed, decoded | the same |
 | In one such coding, decoding to more than 4 MiB | relayed, decoded | 413, as a body over 4 MiB without a coding gets |
-| In two or more codings, or in another coding | relayed | 415, with `Accept-Encoding: gzip, deflate, br` |
+| In two or more codings | relayed, decoded | 415, with `Accept-Encoding: gzip, deflate, br` |
+| In another coding | relayed as it came | 415, with `Accept-Encoding: gzip, deflate, br` |
 | Not decodable as its coding says | the decoder's error text relayed as the body | 400 |
+
+A coding's name is read in any case, `x-gzip` as `gzip` and `brotli` as `br`. v1.8.0 decoded `brotli` too, but relayed `x-gzip`, and a name in capitals such as `GZIP`, as they came.
 
 Each refusal is the framework's plain-text reply in this release.
 
