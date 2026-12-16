@@ -582,6 +582,32 @@ func CosmosTxRefusalMessage(codespace string, code uint32, log string) string {
 	return message
 }
 
+// CosmosTxRefusalVerdict is the verdict the refusal rows (cosmosTxRefusalRows) give a Cosmos node's
+// refusal of a broadcast transaction with codespace, code and log, read as CosmosTxRefusalMessage writes
+// it, on any chain. It serves a reader that has the refusal's parts from somewhere other than a coded
+// reply, so the refusal gets a coded one's verdict: the Cosmos SDK's gRPC list reads them from the
+// status an SDK error builds itself (MAG-6471).
+func CosmosTxRefusalVerdict(codespace string, code uint32, log string) *RouterError {
+	message := CosmosTxRefusalMessage(codespace, code, log)
+	lowered := strings.ToLower(message)
+	for _, refusal := range cosmosTxRefusalRows {
+		if matchMapping(refusal.Matcher, 0, message, lowered) {
+			return refusal.RouterError
+		}
+	}
+	return RouterErrorChainTxRejected // The rows end in a catch-all for every code: never reached.
+}
+
+// cosmosTxDecodeRefusalData is ErrTxDecode's text as an error's own string writes it, the data of
+// CometBFT's internal error for it (a regular expression, for cometBFTInternalError): the decoder's
+// error, if any, then the SDK's description, then the error's source in brackets on some builds, up
+// to the end of the text or of a batch element. The decoder's error can hold commas, never a batch's
+// ",-," separator, so the row reads one element's data. The source is read as any bracketed text
+// without a comma: a write reads a copy's 5xx body after the router withheld what looks like a secret
+// in it (utils.RedactSecrets), which turns "[cosmos/cosmos-sdk@v0.50.13/x/auth/tx/decoder.go:23]"
+// into "[cosmos/cosmos-sdk@v0.50.13/[redacted]]".
+const cosmosTxDecodeRefusalData = `(?:(?:[^,]|,[^-])*: )?tx parse error(?: \[[^,]*\])?(?:$|,-,)`
+
 // sdkTxRefused matches CosmosTxRefusalMessage's message for one code of the Cosmos SDK's own
 // codespace, sdk, with or without the direct-RPC sender's "HTTP <status>: " prefix.
 func sdkTxRefused(code uint32) ErrorMatcher {
@@ -719,6 +745,15 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 		// The mempool's pre-check against the block's data size (mempool.PreCheckMaxBytes, set from the
 		// consensus params, so every node of the chain says the same).
 		{cometBFTInternalError(`tx pre check: tx size is too big`), RouterErrorChainTxTooLarge},
+		// The Cosmos SDK's refusal of bytes that do not decode as a transaction (ErrTxDecode, sdk 2),
+		// from an application whose CheckTx returns the decoder's error rather than a coded response,
+		// as celestia-app's does (MAG-6471). CometBFT answers it as its internal error, which some
+		// builds end with the error's source:
+		//   Internal error: invalid length; proto: invalid field number: tx parse error [cosmos/cosmos-sdk@v0.50.13/x/auth/tx/decoder.go:23]
+		// Not the node failing: every node refuses the same bytes, and they ran on none. The client
+		// gets the node's answer, as before. The SDK's own sentence, the same on every Cosmos SDK
+		// chain, as abciQueryHeightRefusal's are (cosmosTxDecodeRefusalData).
+		{cometBFTInternalError(cosmosTxDecodeRefusalData), RouterErrorChainTxRejected},
 		{cometBFTInternalError(`height \d+ is not available, lowest height is`), RouterErrorChainStatePruned},
 		{cometBFTInternalError(`height \d+ must be less than or equal to the current blockchain height`), RouterErrorChainBlockNotFound},
 		// Cosmos SDK's answer to an abci_query for a height this node does not hold, inside an

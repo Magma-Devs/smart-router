@@ -440,6 +440,7 @@ starts a new sequence of consecutive failures for its endpoint.
    | `mempool is full: …`, `mempool is still rechecking …` | 3009 `CHAIN_MEMPOOL_FULL` |
    | `Tx too large. Max size is …` | 3010 `CHAIN_TX_TOO_LARGE` |
    | `tx pre check: tx size is too big: …` | 3010 `CHAIN_TX_TOO_LARGE` |
+   | `…: tx parse error`, with at most the SDK's source after it: the Cosmos SDK's `ErrTxDecode`, which celestia-app's CheckTx answers for bytes that do not decode (MAG-6471) | 3014 `CHAIN_TX_REJECTED`: no retry, not at fault; a write forwards the node's answer |
    | `height N is not available, lowest height is M` | 3204 `CHAIN_STATE_PRUNED` |
    | `height N must be less than or equal to the current blockchain height M` | 3201 `CHAIN_BLOCK_NOT_FOUND` |
    | `tx (HASH) not found` | 3202 `CHAIN_TX_NOT_FOUND` |
@@ -1300,6 +1301,19 @@ had already announced the transaction, so the node holds it and is not blamed. E
 `smartrouter_errors_total` under its code. A gRPC refusal is the node's protobuf message, so it is
 not redacted: a rewritten string would break it. It is the one node error reply that is not, read by
 its method and status; the router's JSON for a failed gRPC status is redacted like any other.
+
+celestia-app refuses bytes that do not decode outside a success: its CheckTx returns the Cosmos
+SDK's error (`ErrTxDecode`, `sdk` 2 "tx parse error") instead of a coded response (MAG-6471). Over
+gRPC, `BroadcastTx` answers `UNKNOWN` with `codespace sdk code 2: tx parse error: …`. On a chain of
+the Cosmos SDK family, the Cosmos SDK's gRPC list reads an `UNKNOWN` status on `BroadcastTx` that
+opens with the SDK's `codespace <codespace> code <code>: ` by its codespace and code
+(`common.CosmosTxRefusalVerdict`), so it gets the verdict in the table above, not `UNKNOWN_ERROR`.
+The decode refusal is `rejected`: such bytes ran on no node. Any other code may have run, as
+before; celestia-app's blob transaction checks may answer that way too, and were not probed. The
+list declines every other status, and an `UNKNOWN` in other words, so the gRPC status table reads
+each as it did. Tendermint RPC's -32603 "Internal error" with the sentence in its `data` is read by
+a CometBFT row (Matching Rules, 3). The gateway's REST 500 for the same bytes (`{"code": 2, …}`) is
+not read here: it is left to the chain's REST write rows.
 
 A Cosmos REST `POST /cosmos/tx/v1beta1/txs` refusal was already a node error to the relay processor
 (§9). The sender now flags it too, and it is classified by its code, because the `raw_log` alone is

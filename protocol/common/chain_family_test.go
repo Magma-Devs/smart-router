@@ -46,6 +46,8 @@ func TestChainFamilyComesFromImports(t *testing.T) {
 		// Imports from two families: the first import that has a family decides.
 		"CANTO": {"ETH1", "COSMOSSDK", "COSMOSSDK45DEP"},
 		"EVMOS": {"COSMOSSDK50", "ETHERMINT", "ETH1"},
+		// celestia.json: its gRPC and Tendermint RPC rows are the Cosmos SDK's (MAG-6471).
+		"CELESTIA": {"COSMOSSDK50"}, "CELESTIATM": {"CELESTIA"}, "CELESTIATA": {"CELESTIA"},
 	}))
 
 	tests := []struct {
@@ -71,6 +73,9 @@ func TestChainFamilyComesFromImports(t *testing.T) {
 		{"MONEROT", ChainFamilyMonero}, // not Bitcoin: monero.json imports nothing
 		{"CANTO", ChainFamilyEVM},
 		{"EVMOS", ChainFamilyCosmosSDK},
+		{"CELESTIA", ChainFamilyCosmosSDK}, // through COSMOSSDK50
+		{"CELESTIATM", ChainFamilyCosmosSDK},
+		{"CELESTIATA", ChainFamilyCosmosSDK},
 	}
 	for tcIndex, tc := range tests {
 		family, ok := GetChainFamily(tc.chainID)

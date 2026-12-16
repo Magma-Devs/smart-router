@@ -368,6 +368,18 @@ for the other copies, as a refusal does: the copy that takes the transaction
 (code 0) is the reply when one comes, and otherwise the client gets a code-19
 copy, with status OK and `accepted`. The reply's headers name the copy it carries.
 
+On a chain of the Cosmos SDK family, the Cosmos SDK's gRPC list reads a `BroadcastTx`
+copy refused with `UNKNOWN` and the SDK's own error, `codespace <codespace> code
+<code>: <description>…` (MAG-6471). celestia-app answers bytes that do not decode
+that way, where other chains answer a coded `tx_response`. `codespace sdk code 2:
+tx parse error` is rejected: such bytes ran on no node, so when every copy says it
+the client gets the node's status, `rejected` and the hash. Any other code may have
+run, as before. Each such copy is filed under the refusal rows' verdict for its
+codespace and code (`CHAIN_TX_REJECTED` for the decode refusal), not
+`UNKNOWN_ERROR`, so it is not scored against the endpoint. Every other status, and
+an `UNKNOWN` in other words, keeps the table below. The list reads some statuses
+only, so the attempts carry no `write_outcome`.
+
 Without a matching chain status row, `PERMISSION_DENIED` and `UNAUTHENTICATED`
 are rejected, and so is `RESOURCE_EXHAUSTED` for a request over the node's own
 receive limit. Any other `RESOURCE_EXHAUSTED` is a rate limit and may have run,

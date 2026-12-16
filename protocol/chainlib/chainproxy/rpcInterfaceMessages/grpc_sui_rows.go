@@ -19,7 +19,10 @@ import (
 // answered (execute_transaction_with_retry), so the transaction can still run after such a reply.
 var suiGRPCRows = grpcChainRows{
 	writeMethod: "sui.rpc.v2.TransactionExecutionService/ExecuteTransaction",
-	writeCopy:   suiGRPCWriteCopy,
+	writeCopy: func(code uint32, message string) (GRPCWriteCopy, bool) {
+		return suiGRPCWriteCopy(code, message), true // Sui's list reads every status.
+	},
+	readsEveryCopy: true,
 }
 
 // suiGRPCRefusedBeforeSubmission are G-W1's texts: ExecuteTransaction's own checks of the request,
