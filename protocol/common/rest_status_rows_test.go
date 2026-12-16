@@ -91,18 +91,26 @@ func TestRESTStatusRows(t *testing.T) {
 
 // TestRESTStatusRowsDoNotReachOtherTransports: the REST rows must not change JSON-RPC or gRPC.
 // The JSON-RPC sender prefixes "HTTP <status>: " to the message of a non-2xx reply, which is the
-// string a shared HTTPStatusContains row would match, so that is what is asserted here.
+// string a shared HTTPStatusContains row would match, so that is what is asserted here. JSON-RPC
+// reads its own status rows (jsonRPCStatusMessageMappings, MAG-5248 item 6), not REST's.
 func TestRESTStatusRowsDoNotReachOtherTransports(t *testing.T) {
-	unchanged := map[int]*RouterError{
+	grpcUnchanged := map[int]*RouterError{
 		400: RouterErrorUnknown, 402: RouterErrorUnknown, 403: RouterErrorUnknown, 406: RouterErrorUnknown,
 		407: RouterErrorUnknown, 408: RouterErrorUnknown, 409: RouterErrorUnknown, 410: RouterErrorUnknown,
 		422: RouterErrorUnknown, 451: RouterErrorUnknown,
 		401: RouterErrorNodeUnauthorized, 404: RouterErrorNodeEndpointNotFound,
 		505: RouterErrorUnknown, 599: RouterErrorUnknown,
 	}
-	for status, want := range unchanged {
+	jsonRPC := map[int]*RouterError{
+		400: RouterErrorNodeUnrecognizedError, 402: RouterErrorNodeAccessDenied, 403: RouterErrorNodeAccessDenied,
+		406: RouterErrorNodeUnrecognizedError, 407: RouterErrorNodeUnrecognizedError, 408: RouterErrorNodeServiceUnavailable,
+		409: RouterErrorNodeUnrecognizedError, 410: RouterErrorNodeUnrecognizedError, 422: RouterErrorNodeUnrecognizedError,
+		451: RouterErrorNodeUnrecognizedError, 401: RouterErrorNodeUnauthorized, 404: RouterErrorNodeEndpointNotFound,
+		505: RouterErrorNodeUnlistedServerError, 599: RouterErrorNodeUnlistedServerError,
+	}
+	for status, want := range grpcUnchanged {
 		msg := fmt.Sprintf("HTTP %d: malformed JSON-RPC response: body is not valid JSON", status)
-		require.Same(t, want, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, status, msg), "JSON-RPC %d", status)
+		require.Same(t, jsonRPC[status], ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, status, msg), "JSON-RPC %d", status)
 		require.Same(t, want, ClassifyError(nil, ChainFamilyUnknown, TransportGRPC, status, msg), "gRPC %d", status)
 	}
 }

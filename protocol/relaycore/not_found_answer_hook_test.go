@@ -2,6 +2,7 @@ package relaycore
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"sync/atomic"
 	"testing"
@@ -189,6 +190,61 @@ func TestNotFoundAnswerHook_NotForARequestThatCarriesNotFoundWords(t *testing.T)
 				cancel()
 				require.Equal(t, want.calls, calls.Load(), "the hook hears of the not-founds to %s", want.request)
 			}
+		})
+	}
+}
+
+// MAG-5248 (956-8): a read batch's reply not of the batch's shape is the provider's fault whatever its
+// elements say (common.RelayResult.UnpairedReply, rulebook R-O). One Solana -32009 answering a batch of
+// two reads is no not-found answer: the summary counts none and the hook hears of none, so it neither
+// ends the read nor settles a held strike, its own included. The batch's own reply of two -32009 is
+// counted and heard.
+func TestNotFoundAnswerHook_NotForABatchReplyNotOfTheBatchsShape(t *testing.T) {
+	const (
+		batch     = `[{"jsonrpc":"2.0","id":"a","method":"getrawtransaction","params":["4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b"]},{"jsonrpc":"2.0","id":"b","method":"getblockcount","params":[]}]`
+		longTermA = `{"jsonrpc":"2.0","error":{"code":-32009,"message":"Slot 397535724 was skipped, or missing in long-term storage"},"id":"a"}`
+		longTermB = `{"jsonrpc":"2.0","error":{"code":-32009,"message":"Slot 397535724 was skipped, or missing in long-term storage"},"id":"b"}`
+	)
+	type reply struct {
+		body     string
+		unpaired error
+	}
+	theBatchs := reply{"[" + longTermA + "," + longTermB + "]", nil}
+	notTheBatchs := reply{"[" + longTermA + "]", errors.New("not the batch's reply")}
+	for _, tc := range []struct {
+		name          string
+		first, second reply
+		want          int32
+	}{
+		{"the batch's reply, twice", theBatchs, theBatchs, 2},
+		{"one not of the batch's shape, then the batch's", notTheBatchs, theBatchs, 1},
+		{"not of the batch's shape, twice", notTheBatchs, notTheBatchs, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rp, calls, _ := newHookedProcessor(t, "BTC", spectypes.APIInterfaceJsonRPC, "SOLANA", "", batch, http.MethodPost, Stateless)
+			require.True(t, rp.RelayStateMachine.GetProtocolMessage().IsBatch(), "setup: a batch")
+			send := func(provider string, delay time.Duration, r reply) {
+				time.Sleep(delay)
+				rp.GetUsedProviders().RemoveUsed(provider, routersession.NewRouterKey(nil), nil)
+				rp.SetResponse(&RelayResponse{RelayResult: common.RelayResult{
+					Request:       &pairingtypes.RelayRequest{RelaySession: &pairingtypes.RelaySession{}, RelayData: &pairingtypes.RelayPrivateData{}},
+					Reply:         &pairingtypes.RelayReply{Data: []byte(r.body)},
+					ProviderInfo:  common.ProviderInfo{ProviderAddress: provider},
+					StatusCode:    http.StatusOK,
+					IsNodeError:   true,
+					UnpairedReply: r.unpaired,
+				}})
+			}
+			go send("node@a", time.Millisecond, tc.first)
+			go send("node@b", 2*time.Millisecond, tc.second)
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			_ = rp.WaitForResults(ctx)
+
+			_, nodeErrors, _ := rp.GetResultsData()
+			require.Len(t, nodeErrors, 2, "setup: both replies are node errors")
+			require.Equal(t, int(tc.want), rp.GetResultsSummary().NotFoundAnswers, "the summary counts the batch's own not-founds only")
+			require.Equal(t, tc.want, calls.Load(), "the hook hears of each one the summary counts")
 		})
 	}
 }

@@ -91,6 +91,17 @@
       "expected_name": "NODE_DATA_NOT_HELD"
     },
     {
+      "name": "cosmos_rest_simulate_module_account_not_found",
+      "_comment": "The gRPC fixture grpc_simulate_module_account_not_found through the gateway: Unknown is its 500. The Cosmos SDK family's \"account not found\" row reads it; without the row the 500 would blame the node (MAG-6429).",
+      "interface": "rest", "chain_family": "CosmosSDK", "method": "POST /cosmos/tx/v1beta1/simulate", "status": 500,
+      "body": {"code": 2, "message": "failed to execute message; message index: 0: escrow account not found for signer: celestia1x: not found with gas used: '52174'", "details": []},
+      "checker_text": "failed to execute message; message index: 0: escrow account not found for signer: celestia1x: not found with gas used: '52174'",
+      "node_software": "celestia-app", "version": "v11.0.0",
+      "expected_kind": "bare",
+      "expected_records": [{"text": "failed to execute message; message index: 0: escrow account not found for signer: celestia1x: not found with gas used: '52174'"}],
+      "expected_name": "CHAIN_ACCOUNT_NOT_FOUND"
+    },
+    {
       "name": "cosmos_rest_broadcast_refused_inside_200_with_shape",
       "_comment": "PRD §8.2 Shapes: a broadcast refused inside a 200, the code with its codespace.",
       "interface": "rest", "chain_family": "CosmosSDK", "method": "POST /cosmos/tx/v1beta1/txs", "status": 200,
@@ -194,11 +205,22 @@
     },
     {
       "name": "grpc_not_found_status",
-      "interface": "grpc", "chain_family": "CosmosSDK", "method": "cosmos.bank.v1beta1.Query/Balance", "status": 5,
-      "body": {"error_message": "rpc error: code = NotFound desc = account not found", "error_code": 5},
+      "_comment": "x/auth's Account for an address with no account (grpc_query.go, status.Errorf(codes.NotFound, \"account %s not found\")): the address sits between the words, so the Cosmos SDK family's \"account not found\" row does not read it.",
+      "interface": "grpc", "chain_family": "CosmosSDK", "method": "cosmos.auth.v1beta1.Query/Account", "status": 5,
+      "body": {"error_message": "rpc error: code = NotFound desc = account cosmos1x not found", "error_code": 5},
       "node_software": "cosmos-sdk", "version": "v0.50.10",
       "expected_kind": "error",
-      "expected_records": [{"text": "rpc error: code = NotFound desc = account not found"}],
+      "expected_records": [{"text": "rpc error: code = NotFound desc = account cosmos1x not found"}],
+      "expected_name": "NODE_DATA_NOT_HELD"
+    },
+    {
+      "name": "grpc_simulate_module_account_not_found",
+      "_comment": "Celestia's Fibre module refuses a MsgPayForFibre whose signer has no escrow account (x/fibre/keeper/msg_server.go); Simulate returns the message's error under Unknown (celestiaorg/cosmos-sdk x/auth/tx/service.go). The Cosmos SDK family's \"account not found\" row reads it (MAG-6429).",
+      "interface": "grpc", "chain_family": "CosmosSDK", "method": "cosmos.tx.v1beta1.Service/Simulate", "status": 2,
+      "body": {"error_message": "rpc error: code = Unknown desc = failed to execute message; message index: 0: escrow account not found for signer: celestia1x: not found with gas used: '52174'", "error_code": 2},
+      "node_software": "celestia-app", "version": "v11.0.0",
+      "expected_kind": "error",
+      "expected_records": [{"text": "rpc error: code = Unknown desc = failed to execute message; message index: 0: escrow account not found for signer: celestia1x: not found with gas used: '52174'"}],
       "expected_name": "CHAIN_ACCOUNT_NOT_FOUND"
     },
     {

@@ -66,14 +66,17 @@ const (
 // collapses thousands of observed series onto one, and the magnitude that repetition
 // used to (uselessly) encode is recovered from the smartrouter_batch_size histogram.
 //
-// Sub-methods need no allowlist check: chainlib resolves every element against the spec
-// through getSupportedApi and hard-fails the parse before any batch name is built, so a
-// name reaching here only ever contains spec-declared api names, never raw client input.
+// A sub-method is not always one the spec lists: chainlib's getSupportedApi gives a method
+// the spec does not list its "Default-<method>" api, in a batch as alone, so a batch can
+// carry the caller's own names, of any length. Each such name takes the form it takes alone
+// (unlistedMethodLabel): its shape, then, when cut is set, its cut. So a signature holds at most
+// maxBatchSignatureElements names of at most maxUnlistedMethodLabelBytes each, and one name has
+// one label whether it came alone or in a batch.
 //
 // size is the batch's element count including repeats. tooWide reports a batch spanning
 // more than maxBatchSignatureElements distinct methods, for which the caller emits
 // BatchMethodOther instead of an unwieldy label value.
-func buildBatchSignature(apiName string) (signature string, size int, tooWide bool) {
+func buildBatchSignature(apiName string, cut bool) (signature string, size int, tooWide bool) {
 	parts := strings.Split(apiName, batchMethodSeparator)
 	seen := make(map[string]struct{}, len(parts))
 	distinct := make([]string, 0, len(parts))
@@ -82,6 +85,9 @@ func buildBatchSignature(apiName string) (signature string, size int, tooWide bo
 		part = strings.TrimSpace(part)
 		if part == "" {
 			continue
+		}
+		if strings.HasPrefix(part, defaultMethodPrefix) {
+			part = unlistedMethodLabel(part, cut)
 		}
 		size++
 		if _, duplicate := seen[part]; duplicate {
@@ -114,6 +120,17 @@ func newBatchSignatureRegistry() *batchSignatureRegistry {
 
 func newDefaultMethodRegistry() *batchSignatureRegistry {
 	return &batchSignatureRegistry{cap: maxDefaultMethodsPerSpec, admitted: make(map[string]map[string]struct{})}
+}
+
+// holds reports whether signature is already admitted for spec, admitting nothing.
+func (r *batchSignatureRegistry) holds(spec, signature string) bool {
+	if r == nil {
+		return false
+	}
+	r.lock.RLock()
+	defer r.lock.RUnlock()
+	_, admitted := r.admitted[spec][signature]
+	return admitted
 }
 
 // admit reports whether signature may be used as a label value for spec.
@@ -167,8 +184,16 @@ func (r *batchSignatureRegistry) admit(spec, signature string) bool {
 // A recorder never calls it: it calls normalizeMethodLabelFor with the request's interface, which
 // hands it the names not given by URL, so an unmatched REST name follows the 16-character rule
 // (MAG-5258). It was normalizeMethodLabel(spec, method); that name is gone so that a new recorder
-// written against it fails to build instead of keeping a REST path's long segments.
+// written against it fails to build instead of keeping a REST path's long segments. An unlisted
+// name is cut to maxUnlistedMethodLabelBytes, as on every interface but REST
+// (normalizeBodyNamedLabel, cutsUnlistedMethodLabel).
 func (m *SmartRouterMetricsManager) normalizeBodyNamedMethodLabel(spec, method string) string {
+	return m.normalizeBodyNamedLabel(spec, method, true)
+}
+
+// normalizeBodyNamedLabel is normalizeBodyNamedMethodLabel, where cut says whether an unlisted
+// single name is cut to maxUnlistedMethodLabelBytes (cutsUnlistedMethodLabel).
+func (m *SmartRouterMetricsManager) normalizeBodyNamedLabel(spec, method string, cut bool) string {
 	if m == nil {
 		return method
 	}
@@ -185,10 +210,10 @@ func (m *SmartRouterMetricsManager) normalizeBodyNamedMethodLabel(spec, method s
 	if !strings.Contains(method, batchMethodSeparator) {
 		// Single-method names have their own unbounded case: the synthetic
 		// "Default-<raw request>" apis minted for spec misses (default_method_label.go).
-		return m.normalizeDefaultMethodLabel(spec, method)
+		return m.normalizeDefaultMethodLabel(spec, method, cut)
 	}
 
-	signature, _, tooWide := buildBatchSignature(method)
+	signature, _, tooWide := buildBatchSignature(method, cut)
 	if tooWide {
 		m.recordBatchSignatureOverflow(spec, batchOverflowReasonWide)
 		return BatchMethodOther
@@ -221,7 +246,7 @@ func (m *SmartRouterMetricsManager) observeBatchSize(spec, apiInterface, method 
 		return
 	}
 
-	_, size, _ := buildBatchSignature(method)
+	_, size, _ := buildBatchSignature(method, false)
 	if size == 0 {
 		return
 	}
