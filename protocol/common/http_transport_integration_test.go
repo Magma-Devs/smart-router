@@ -347,7 +347,7 @@ func TestConnectionPoolingVsDefaultTransport(t *testing.T) {
 		Transport: defaultTransport,
 	}
 
-	defaultDuration := runLoadTest(t, defaultClient, server.URL, numRequests, concurrency)
+	defaultDuration, defaultFailures := runLoadTest(t, defaultClient, server.URL, numRequests, concurrency)
 
 	// Allow cleanup time for connections
 	time.Sleep(100 * time.Millisecond)
@@ -358,7 +358,7 @@ func TestConnectionPoolingVsDefaultTransport(t *testing.T) {
 		Transport: OptimizedHttpTransport(),
 	}
 
-	optimizedDuration := runLoadTest(t, optimizedClient, server.URL, numRequests, concurrency)
+	optimizedDuration, optimizedFailures := runLoadTest(t, optimizedClient, server.URL, numRequests, concurrency)
 
 	// Log comparison
 	improvement := float64(defaultDuration-optimizedDuration) / float64(defaultDuration) * 100
@@ -367,19 +367,20 @@ func TestConnectionPoolingVsDefaultTransport(t *testing.T) {
 	t.Logf("  Optimized Transport: %v", optimizedDuration)
 	t.Logf("  Improvement: %.2f%%", improvement)
 
-	// Verify optimized is faster or at least not slower
-	// Note: In some cases they might be similar, but optimized should never be significantly slower
-	// We allow a generous margin (2.0x) because in CI environments with low CPU resources,
-	// the scheduling overhead of connection pooling logic might momentarily exceed raw connection creation.
-	if optimizedDuration > defaultDuration*2 {
-		t.Errorf("Optimized transport is slower than default: optimized=%v, default=%v",
-			optimizedDuration, defaultDuration)
+	// Both transports must serve every request. Their times are logged, not compared: each run takes
+	// about 30 ms, so one scheduling stall on a busy machine can double either one. The connection
+	// counts in TestConnectionPoolingUnderLoad and TestConnectionPoolingOverhead check the pooling.
+	if defaultFailures > 0 || optimizedFailures > 0 {
+		t.Errorf("Requests failed: %d of %d with the default transport, %d of %d with the optimized one",
+			defaultFailures, numRequests, optimizedFailures, numRequests)
 	}
 }
 
-// runLoadTest is a helper that runs a load test and returns the duration
-func runLoadTest(t *testing.T, client *http.Client, url string, numRequests, concurrency int) time.Duration {
+// runLoadTest sends numRequests GETs to url from concurrency workers. It returns how long they took,
+// and how many failed: the request returned an error, or the reply's status was not 200.
+func runLoadTest(t *testing.T, client *http.Client, url string, numRequests, concurrency int) (time.Duration, int64) {
 	var wg sync.WaitGroup
+	var failures atomic.Int64
 	requestChan := make(chan int, numRequests)
 
 	for i := 0; i < numRequests; i++ {
@@ -395,7 +396,11 @@ func runLoadTest(t *testing.T, client *http.Client, url string, numRequests, con
 			for range requestChan {
 				resp, err := client.Get(url)
 				if err != nil {
+					failures.Add(1)
 					continue
+				}
+				if resp.StatusCode != http.StatusOK {
+					failures.Add(1)
 				}
 				io.Copy(io.Discard, resp.Body)
 				resp.Body.Close()
@@ -404,7 +409,7 @@ func runLoadTest(t *testing.T, client *http.Client, url string, numRequests, con
 	}
 
 	wg.Wait()
-	return time.Since(startTime)
+	return time.Since(startTime), failures.Load()
 }
 
 // TestConnectionPoolIdleTimeout verifies that idle connections are cleaned up properly
