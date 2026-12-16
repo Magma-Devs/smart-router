@@ -46,6 +46,8 @@ func TestResultsManager_NodeErrorPayloadIsBuiltOnlyAtDebug(t *testing.T) {
 	}
 
 	atInfo, atDebug := repliesAllocatedAt("info"), repliesAllocatedAt("debug")
-	// Building the payload allocates between three and four replies.
-	require.Greater(t, atDebug-atInfo, 1.5, "replies allocated for the payload at debug and not at info (debug %.2f, info %.2f)", atDebug, atInfo)
+	// Building the payload copies the reply into a string once, a whole reply. The redaction copies it
+	// again only when it takes bytes out (RedactGraphQLSignedBytes returns the text itself otherwise,
+	// MAG-6268), and this filler holds none. Half a reply is the line between built and not built.
+	require.Greater(t, atDebug-atInfo, 0.5, "replies allocated for the payload at debug and not at info (debug %.2f, info %.2f)", atDebug, atInfo)
 }

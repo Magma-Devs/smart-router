@@ -21,36 +21,63 @@ type fakeSharedSticky struct {
 	err     error
 	fetches int
 	writes  int
+	// left is how long the registry says it still holds a claim, on every reply that returns one.
+	left time.Duration
+	// legacy makes this a cache server older than MAG-4128: it reports neither how long it still
+	// holds a claim nor whether a write created it.
+	legacy bool
+	// lateForReads hides the claims from Fetch while PublishIfAbsent still finds them: a peer's
+	// write that lands between this pod's read and its own write, which is a real race.
+	lateForReads bool
+	// delay is how long a call takes before the registry answers it. The registry measures the
+	// remaining life it reports at the end of that time, as a real one does after the network hop.
+	delay time.Duration
 }
 
 func newFakeSharedSticky() *fakeSharedSticky {
-	return &fakeSharedSticky{claims: map[string]StickySession{}}
+	return &fakeSharedSticky{claims: map[string]StickySession{}, left: 30 * time.Minute}
 }
 
-func (f *fakeSharedSticky) Fetch(_ context.Context, chainID, apiInterface, service, stickyID string) (string, uint64, bool, error) {
+// reported is what this registry says about a claim it returns: nothing, when it is a legacy one.
+func (f *fakeSharedSticky) reported(created bool) (time.Duration, bool) {
+	if f.legacy {
+		return 0, false
+	}
+	return f.left, created
+}
+
+func (f *fakeSharedSticky) Fetch(_ context.Context, chainID, apiInterface, service, stickyID string) (string, uint64, time.Duration, bool, error) {
+	time.Sleep(f.delay)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.fetches++
 	if f.err != nil {
-		return "", 0, false, f.err
+		return "", 0, 0, false, f.err
 	}
 	claim, ok := f.claims[chainID+"|"+apiInterface+"|"+service+"|"+stickyID]
-	return claim.Provider, claim.Epoch, ok, nil
+	if !ok || f.lateForReads {
+		return "", 0, 0, false, nil
+	}
+	left, _ := f.reported(false)
+	return claim.Provider, claim.Epoch, left, true, nil
 }
 
-func (f *fakeSharedSticky) PublishIfAbsent(_ context.Context, chainID, apiInterface, service, stickyID, provider string, epoch uint64, _ time.Duration) (string, uint64, error) {
+func (f *fakeSharedSticky) PublishIfAbsent(_ context.Context, chainID, apiInterface, service, stickyID, provider string, epoch uint64, _ time.Duration) (string, uint64, time.Duration, bool, error) {
+	time.Sleep(f.delay)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.writes++
 	if f.err != nil {
-		return "", 0, f.err
+		return "", 0, 0, false, f.err
 	}
 	key := chainID + "|" + apiInterface + "|" + service + "|" + stickyID
 	if existing, ok := f.claims[key]; ok {
-		return existing.Provider, existing.Epoch, nil
+		left, created := f.reported(false)
+		return existing.Provider, existing.Epoch, left, created, nil
 	}
 	f.claims[key] = StickySession{Provider: provider, Epoch: epoch}
-	return provider, epoch, nil
+	left, created := f.reported(true)
+	return provider, epoch, left, created, nil
 }
 
 // purge drops every claim, which is what a cache purge does to the registry: /debug/reset-all flushes
@@ -499,7 +526,7 @@ func TestSharedSticky_NewSessionIsNotClaimedToAPrimaryWithNoUsableURL(t *testing
 		for provider := range sessions {
 			require.Equal(t, "primaryB", provider)
 		}
-		claimed, _, found, fetchErr := store.Fetch(context.Background(), csm.rpcEndpoint.ChainID, csm.rpcEndpoint.ApiInterface, scope, StickyIDDigest(id))
+		claimed, _, _, found, fetchErr := store.Fetch(context.Background(), csm.rpcEndpoint.ChainID, csm.rpcEndpoint.ApiInterface, scope, StickyIDDigest(id))
 		require.NoError(t, fetchErr)
 		require.True(t, found, "a live primary is there to claim")
 		require.Equal(t, "primaryB", claimed)
@@ -554,7 +581,7 @@ func TestSharedSticky_NewExtensionSessionIsNotClaimedToAPrimaryWhoseExtensionURL
 		for provider := range sessions {
 			require.Equal(t, "primaryB", provider)
 		}
-		claimed, _, found, fetchErr := store.Fetch(context.Background(), csm.rpcEndpoint.ChainID, csm.rpcEndpoint.ApiInterface, scope, StickyIDDigest(id))
+		claimed, _, _, found, fetchErr := store.Fetch(context.Background(), csm.rpcEndpoint.ChainID, csm.rpcEndpoint.ApiInterface, scope, StickyIDDigest(id))
 		require.NoError(t, fetchErr)
 		require.True(t, found, "a live primary is there to claim")
 		require.Equal(t, "primaryB", claimed)
@@ -575,7 +602,7 @@ func requireNewSessionServedByBackupUnclaimed(t *testing.T, csm *ConsumerSession
 	}
 
 	scope := StickyServiceScope("", nil)
-	_, _, claimedFleetWide, fetchErr := store.Fetch(context.Background(), csm.rpcEndpoint.ChainID, csm.rpcEndpoint.ApiInterface, scope, StickyIDDigest(stickyID))
+	_, _, _, claimedFleetWide, fetchErr := store.Fetch(context.Background(), csm.rpcEndpoint.ChainID, csm.rpcEndpoint.ApiInterface, scope, StickyIDDigest(stickyID))
 	require.NoError(t, fetchErr)
 	require.False(t, claimedFleetWide, "a new session must not be claimed fleet-wide while no primary can serve it")
 	_, pinned := csm.stickySessions.Get(StickyLocalKey(scope, stickyID))

@@ -47,7 +47,13 @@ func NewChainListener(
 	case spectypes.APIInterfaceTendermintRPC:
 		return NewTendermintRpcChainListener(ctx, listenEndpoint, relaySender, healthReporter, rpcConsumerLogs, refererData, wsSubscriptionManager), nil
 	case spectypes.APIInterfaceRest:
-		return NewRestChainListener(ctx, listenEndpoint, relaySender, healthReporter, rpcConsumerLogs), nil
+		listener := NewRestChainListener(ctx, listenEndpoint, relaySender, healthReporter, rpcConsumerLogs)
+		if restParser, ok := chainParser.(interface {
+			MethodRefusal(method, path string) error
+		}); ok {
+			listener.methodRefusal = restParser.MethodRefusal
+		}
+		return listener, nil
 	case spectypes.APIInterfaceGrpc:
 		return NewGrpcChainListener(ctx, listenEndpoint, relaySender, healthReporter, rpcConsumerLogs, chainParser), nil
 	case spectypes.APIInterfaceGraphQL:
@@ -156,7 +162,7 @@ type GRPCSubscriptionManager interface {
 	// see grpcproxy.StreamResponse.Metadata.
 	//
 	// err is for the router's log and relay_end: the client gets the listener's own
-	// status (grpcSubscriptionStartStatus). A subscription turned away at a limit wraps
+	// status (grpcSubscriptionStartReply). A subscription turned away at a limit wraps
 	// ErrSubscriptionLimitReached. A request the method's input message does not read wraps
 	// ErrSubscriptionRequestNotValidJSON, or ErrSubscriptionRequestDoesNotDecode for a binary one,
 	// and a method the node does not describe as server-streaming wraps
@@ -293,6 +299,15 @@ type RelaySender interface {
 // customer id the frame's connection came with.
 type RelayRejectionReporter interface {
 	ReportRejectedRelay(ctx context.Context, start time.Time, dappID string, err error)
+}
+
+// ClientRateLimitReporter is implemented by a relay sender that counts each request the router
+// refuses because its client is over the router's own rate limit: a WebSocket frame over its
+// connection's limit (WebSocketRateLimit, or the WebSocketRateLimitHeader the connection opened with),
+// answered with the rate-limit error and never parsed. dappID is the customer id the frame's
+// connection came with.
+type ClientRateLimitReporter interface {
+	ReportClientRateLimited(dappID string)
 }
 
 type ChainListener interface {

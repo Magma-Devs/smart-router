@@ -3,6 +3,7 @@ package relaycore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"sync"
 	"testing"
@@ -23,6 +24,7 @@ type answerMetrics struct {
 	mu         sync.Mutex
 	nodeErrors []string
 	results    []string
+	refusals   []string
 }
 
 func (m *answerMetrics) SetRelayNodeErrorMetric(_, _, providerAddress, _ string) {
@@ -35,6 +37,12 @@ func (m *answerMetrics) SetRelayNodeResultMetric(_, _, providerAddress, _ string
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.results = append(m.results, providerAddress)
+}
+
+func (m *answerMetrics) SetProviderRefusalMetric(_, _, providerAddress string, status int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.refusals = append(m.refusals, fmt.Sprintf("%s:%d", providerAddress, status))
 }
 
 func (m *answerMetrics) GetChainIdAndApiInterface() (string, string) {
@@ -176,4 +184,61 @@ func sendWithoutReply(relayProcessor *RelayProcessor, provider string, delay tim
 			StatusCode:   200,
 		},
 	})
+}
+
+// MAG-5248 item 1: a provider that refuses the router itself (HTTP 401, 402, 403) is counted by
+// provider and status on smartrouter_provider_refusals_total, on reads and writes alike, for the alert
+// that a key is dead. Any other node error is not.
+func TestRelayProcessor_MetersAProviderRefusal(t *testing.T) {
+	const provider = "provider@test1"
+	for _, tc := range []struct {
+		name      string
+		selection Selection
+		status    int
+		refusals  []string
+	}{
+		{"a read refused with 403", Stateless, http.StatusForbidden, []string{provider + ":403"}},
+		{"a write refused with 401", Stateful, http.StatusUnauthorized, []string{provider + ":401"}},
+		{"a read refused with 402", Stateless, http.StatusPaymentRequired, []string{provider + ":402"}},
+		{"another node error", Stateless, http.StatusInternalServerError, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+			chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, "COSMOSHUB", spectypes.APIInterfaceRest, handler, nil, "../../", nil)
+			if closeServer != nil {
+				defer closeServer()
+			}
+			require.NoError(t, err)
+			chainMsg, err := chainParser.ParseMsg("/cosmos/base/tendermint/v1beta1/blocks/17", nil, http.MethodGet, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
+			require.NoError(t, err)
+			protocolMessage := chainlib.NewProtocolMessage(chainMsg, nil, nil, "", "")
+			usedProviders := routersession.NewUsedProviders(nil)
+			recorded := &answerMetrics{}
+			relayProcessor := NewRelayProcessor(ctx, nil, recorded, recorded,
+				newMockRelayStateMachineWithSelection(protocolMessage, usedProviders, tc.selection))
+			lockCtx, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
+			defer cancel()
+			require.Nil(t, usedProviders.TryLockSelection(lockCtx))
+			usedProviders.AddUsed(routersession.ConsumerSessionsMap{provider: &routersession.SessionInfo{}}, nil)
+
+			go func() {
+				time.Sleep(time.Millisecond)
+				relayProcessor.GetUsedProviders().RemoveUsed(provider, routersession.NewRouterKey(nil), nil)
+				relayProcessor.SetResponse(&RelayResponse{RelayResult: common.RelayResult{
+					Request:      &pairingtypes.RelayRequest{RelaySession: &pairingtypes.RelaySession{}, RelayData: &pairingtypes.RelayPrivateData{}},
+					Reply:        &pairingtypes.RelayReply{Data: []byte(`{"message":"forbidden"}`)},
+					ProviderInfo: common.ProviderInfo{ProviderAddress: provider},
+					StatusCode:   tc.status,
+					IsNodeError:  true,
+				}})
+			}()
+			waitCtx, waitCancel := context.WithTimeout(ctx, 200*time.Millisecond)
+			defer waitCancel()
+			require.NoError(t, relayProcessor.WaitForResults(waitCtx))
+			recorded.mu.Lock()
+			defer recorded.mu.Unlock()
+			require.Equal(t, tc.refusals, recorded.refusals, "smartrouter_provider_refusals_total")
+		})
+	}
 }

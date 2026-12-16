@@ -40,13 +40,13 @@ func TestHandleAndClassify_NonRetryableError(t *testing.T) {
 }
 
 func TestHandleAndClassify_RetryableError(t *testing.T) {
-	// GIVEN a retryable error (e.g., rate limit)
+	// GIVEN a retryable error (e.g., a node that is syncing)
 	// WHEN handleAndClassify processes it
 	// THEN it is wrapped (classified) but not as unsupported-method or non-retryable
-	err := errors.New("rate limit exceeded")
+	err := errors.New("node is syncing")
 	result := handleAndClassify(context.Background(), err, common.TransportJsonRPC, common.ChainFamilyEVM, "", "jsonrpc", &genericErrorHandler{})
 	require.NotNil(t, result)
-	assert.True(t, errors.Is(result, common.RouterErrorNodeRateLimited))
+	assert.True(t, errors.Is(result, common.RouterErrorNodeSyncing))
 	assert.False(t, IsUnsupportedMethodErrorType(result))
 	assert.False(t, IsSolanaNonRetryableErrorType(result))
 }
@@ -128,8 +128,8 @@ func TestExtractNodeErrorDetails_JSONRPCBodyBeatsHTTPStatus(t *testing.T) {
 	// JSON-RPC code wins despite the new HTTP prefix on the message.
 	result := ClassifyNodeError(httpErr, -1, common.TransportJsonRPC)
 	require.NotNil(t, result)
-	assert.Equal(t, common.RouterErrorUserParseError, result,
-		"-32700 must classify as USER_PARSE_ERROR; if the HTTP status overwrote the code we'd get UNKNOWN")
+	assert.Equal(t, common.RouterErrorNodeParseError, result,
+		"-32700 must classify as NODE_PARSE_ERROR (MAG-5248 item 4); if the HTTP status overwrote the code we'd get the status's verdict")
 }
 
 // TestExtractNodeErrorDetails_HTTPStatusFallback covers the third-priority
@@ -236,8 +236,8 @@ func TestHandleAndClassify_SingleMetricPerCall(t *testing.T) {
 		},
 		{
 			name:         "classified retryable",
-			err:          errors.New("rate limit exceeded"),
-			expectedCode: common.RouterErrorNodeRateLimited.Code,
+			err:          errors.New("node is syncing"),
+			expectedCode: common.RouterErrorNodeSyncing.Code,
 		},
 		{
 			name:         "Unknown fall-through (handleGenericErrors returns nil)",

@@ -8,11 +8,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// A gateway that refuses a request for rate on an open WebSocket connection, or inside a 200,
-// has no HTTP status to say so with: it mirrors the 429 into the JSON-RPC error body. The
-// JSON-RPC table must read that body as the rate limit it is (MAG-4165) — the same verdict an
-// HTTP 429 gets: retryable, rate-limited, not the endpoint's fault.
-func TestJSONRPC_RateLimitBodyIsRateLimited(t *testing.T) {
+// A vendor's rate-limit wording in a JSON-RPC body decides nothing outside a chain row (rulebook Part
+// IV, 3.3, decided 12 Nov; MAG-5248 vendor rows): the wording rows and the 429 a gateway mirrors into
+// a body's code (MAG-4165) are gone. Such a reply is unknown, which the reply's reading takes under a
+// 2xx as NODE_UNRECOGNIZED_ERROR: asked of another provider, not held against this one, not held off.
+// A rate limit is read by the HTTP 429 status and by a provider's own code and sentence together.
+func TestJSONRPC_RateLimitWordingInABodyIsUnknown(t *testing.T) {
 	cases := []struct {
 		name    string
 		code    int
@@ -22,43 +23,52 @@ func TestJSONRPC_RateLimitBodyIsRateLimited(t *testing.T) {
 		{"mirrored HTTP code with a vendor message", 429, "Your app has exceeded its capacity"},
 		{"reason phrase under a generic server code", -32000, "Too many requests, please slow down"},
 		{"reason phrase, mixed case, no code", 0, "TOO MANY REQUESTS"},
-		{"rate limit text, pre-existing row", -32000, "rate limit exceeded"},
+		{"rate limit text", -32000, "rate limit exceeded"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got := ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, tc.code, tc.message)
-			require.Same(t, RouterErrorNodeRateLimited, got)
-			require.True(t, got.SubCategory.IsRateLimit())
-			require.True(t, got.Retryable)
+			require.Same(t, RouterErrorUnknown, got)
+			read := JSONRPCReplyVerdict(got, 200)
+			require.Same(t, RouterErrorNodeUnrecognizedError, read)
+			require.True(t, read.Retryable, "asked of another provider")
+			require.False(t, read.IsRateLimited(), "not held off")
+			require.False(t, read.EndpointAtFault(), "not blamed")
 		})
 	}
+	require.Same(t, RouterErrorNodeRateLimited, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, 0, "HTTP 429: Too Many Requests"),
+		"the status the sender wrote decides a rate limit")
+	require.Same(t, RouterErrorNodeRateLimited, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, -32090, "Too many requests"),
+		"a provider's own code and sentence together decide one")
 }
 
-// The new rows must not widen into verdicts that already exist: a request-shape limit stays a
-// non-retryable limit, Solana's -32005 stays its health signal, a standard code still wins over
-// the message, and a -32000 body with neither the code nor the phrase keeps its generic
-// server-error verdict. A chain family with no table of its own reads the same generic row.
+// The remaining rows keep their verdicts: a request-shape limit stays a non-retryable limit,
+// Solana's -32005 stays its health signal, and a standard code still wins over the message.
 func TestJSONRPC_RateLimitBodyRowsStayNarrow(t *testing.T) {
 	require.Same(t, RouterErrorNodeLimitExceeded, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, -32005, "Limit exceeded"))
 	require.Same(t, RouterErrorNodeSolanaUnhealthy, ClassifyError(nil, ChainFamilySolana, TransportJsonRPC, -32005, "Node is behind by 100 slots"))
 	require.Same(t, RouterErrorNodeInternalError, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, -32603, "Too Many Requests"))
-	require.Same(t, RouterErrorNodeServerError, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, -32000, "request limit reached"))
-	require.Same(t, RouterErrorNodeRateLimited, ClassifyError(nil, ChainFamilyUnknown, TransportJsonRPC, 429, "Too Many Requests"))
+	require.Same(t, RouterErrorUnknown, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, -32000, "request limit reached"))
+	require.Same(t, RouterErrorUnknown, ClassifyError(nil, ChainFamilyUnknown, TransportJsonRPC, 429, "Too Many Requests"))
 }
 
-// The two wording rows stay on a client relay until the release that ships MAG-5248 items 2 and 3
-// (MAG-5487): "rate limit" and "too many requests" anywhere in a node's message are a rate limit on
-// every chain, as before. A vendor that words its limit so and has no row of its own is held off,
-// not scored or blamed: Tatum's -16429 "Too many requests to upstream", and EVM providers' -32000
-// "Rate limit exceeded" and "Request rate limits have been exceeded".
-func TestJSONRPC_RateLimitWordingIsARateLimitUntilMAG5248(t *testing.T) {
-	require.Same(t, RouterErrorNodeRateLimited, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, -16429, "Too many requests to upstream"))
-	require.Same(t, RouterErrorNodeRateLimited, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, -32000, "Rate limit exceeded"))
-	require.Same(t, RouterErrorNodeRateLimited, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, -32000, "Request rate limits have been exceeded"))
+// Since MAG-5248 items 2 and 3 shipped, the two wording rows are gone (MAG-5487 kept them until then):
+// "rate limit" and "too many requests" in a node's message are unknown on every chain. A vendor that
+// words its limit so and has no row of its own is asked of another provider, not held against it and
+// not held off: Tatum's -16429 "Too many requests to upstream" under HTTP 200 (Omer, 15 Nov), and EVM
+// providers' -32000 "Rate limit exceeded" and "Request rate limits have been exceeded".
+func TestJSONRPC_RateLimitWordingIsUnknownSinceMAG5248(t *testing.T) {
+	for _, message := range []string{"Too many requests to upstream", "Rate limit exceeded", "Request rate limits have been exceeded"} {
+		for _, code := range []int{-16429, -32000} {
+			got := ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, code, message)
+			require.Same(t, RouterErrorUnknown, got, "code %d, %q", code, message)
+			require.Same(t, RouterErrorNodeUnrecognizedError, JSONRPCReplyVerdict(got, 200), "code %d, %q", code, message)
+		}
+	}
 	for _, family := range []ChainFamily{ChainFamilyEVM, ChainFamilySolana, ChainFamilyBitcoin, ChainFamilyUnknown} {
 		for _, code := range []int{-32000, 0} {
 			for _, message := range []string{"rate limit exceeded", "Rate limit reached for requests", "Too many requests, please slow down", "TOO MANY REQUESTS"} {
-				require.Same(t, RouterErrorNodeRateLimited, ClassifyError(nil, family, TransportJsonRPC, code, message), "family %d, code %d, %q", family, code, message)
+				require.False(t, ClassifyError(nil, family, TransportJsonRPC, code, message).IsRateLimited(), "family %d, code %d, %q", family, code, message)
 			}
 		}
 	}
@@ -189,11 +199,13 @@ func TestJSONRPCBatchRateLimit(t *testing.T) {
 		body   []byte
 		want   *RouterError
 	}{
-		{"every element a mirrored 429", ChainFamilyEVM, 200, batch(element(429, "Your app has exceeded its capacity"), element(429, "Your app has exceeded its capacity")), RouterErrorNodeRateLimited},
+		// A 429 mirrored into an element's code and the wording rows are gone (MAG-5248 vendor rows).
+		{"every element a mirrored 429", ChainFamilyEVM, 200, batch(element(429, "Your app has exceeded its capacity"), element(429, "Your app has exceeded its capacity")), nil},
 		{"every element Ankr's refusal", ChainFamilyEVM, 200, batch(element(-32090, "Too many requests"), element(-32090, "Too many requests")), RouterErrorNodeRateLimited},
-		{"QuickNode's and a mirrored 429", ChainFamilyUnknown, 200, batch(element(-32007, "50/second request limit reached"), element(429, "Too Many Requests")), RouterErrorNodeRateLimited},
-		{"under a 4xx, read as the sender reads it", ChainFamilyEVM, 400, batch(element(429, "Your app has exceeded its capacity")), RouterErrorNodeRateLimited},
-		{"wording, while the wording rows stand", ChainFamilyEVM, 200, batch(element(-32000, "rate limit exceeded"), element(-32000, "Too many requests")), RouterErrorNodeRateLimited},
+		{"QuickNode's twice", ChainFamilyUnknown, 200, batch(element(-32007, "50/second request limit reached"), element(-32007, "50/second request limit reached")), RouterErrorNodeRateLimited},
+		{"QuickNode's and a mirrored 429", ChainFamilyUnknown, 200, batch(element(-32007, "50/second request limit reached"), element(429, "Too Many Requests")), nil},
+		{"under a 4xx, read as the sender reads it", ChainFamilyEVM, 400, batch(element(-32090, "Too many requests")), RouterErrorNodeRateLimited},
+		{"wording, with the wording rows gone", ChainFamilyEVM, 200, batch(element(-32000, "rate limit exceeded"), element(-32000, "Too many requests")), nil},
 		{"one element answered", ChainFamilyEVM, 200, batch(element(429, "Too Many Requests"), `{"jsonrpc":"2.0","id":2,"result":"0x1"}`), nil},
 		{"one element another error", ChainFamilyEVM, 200, batch(element(429, "Too Many Requests"), element(-32601, "method not found")), nil},
 		{"elements with no code", ChainFamilyEVM, 200, []byte(`[{"jsonrpc":"2.0","id":1,"error":{"message":"Your app has exceeded its capacity"}}]`), nil},

@@ -265,7 +265,10 @@ func TestConfigEffective_DerivedURLs(t *testing.T) {
 	}
 	want := map[string]string{}
 	for _, path := range []string{"/C/avax", "/P", "/X"} {
-		want[path] = metrics.URLFingerprint(base + path)
+		// The path goes under the url's own path and its query stays after it (MAG-5259); appended
+		// as text it went inside the query.
+		derived := "https://" + secretHostLabel + ".example.com/ext/bc/" + secretPathKey + path + "?apikey=" + secretQueryKey
+		want[path] = metrics.URLFingerprint(derived)
 	}
 	require.Equal(t, want, got, "the urls the router dials for the base url, each by the url label of its series")
 	require.Empty(t, avax[1].Derived, "a url pinned to an internal path is dialed as configured")

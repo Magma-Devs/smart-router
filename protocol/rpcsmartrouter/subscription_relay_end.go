@@ -31,13 +31,15 @@ func (rpcss *RPCSmartRouterServer) ReportSubscriptionRelay(ctx context.Context, 
 
 // buildSubscriptionRelayEnd reads the manager's record of what it did upstream: a request it sent is
 // the event's one attempt, one answered from a subscription already open has none and names that
-// subscription's upstream, and one the router answered itself names no upstream.
+// subscription's upstream, and one the router answered itself names no upstream. A request that was
+// sent, failed, and was then answered by joining a subscription open on another node (the last
+// chance) has its failed attempt, not returned to the client, and names the joined one's upstream.
 func (rpcss *RPCSmartRouterServer) buildSubscriptionRelayEnd(ctx context.Context, protocolMessage chainlib.ProtocolMessage, start time.Time, err error) *relayEnd {
 	end := rpcss.newRelayEnd(ctx, protocolMessage, start, err)
 	end.selection = relayEndSelectionSubscription
 	upstream := chainlib.SubscriptionUpstreamFrom(ctx).Record()
 	if upstream.Sent {
-		end.attempts = relayEndAttempts{rpcss.subscriptionAttempt(upstream, start, err == nil, protocolMessage)}
+		end.attempts = relayEndAttempts{rpcss.subscriptionAttempt(upstream, start, err == nil && !upstream.Joined, protocolMessage)}
 	}
 	if err == nil {
 		end.outcome = relayOutcomeOK
@@ -53,6 +55,13 @@ func (rpcss *RPCSmartRouterServer) buildSubscriptionRelayEnd(ctx context.Context
 	case upstream.Sent && upstream.Err == nil:
 		// The upstream answered, so what failed was the router's own setup of the subscription.
 		end.outcome, end.errorCode = relayOutcomeRouterError, common.RouterErrorSubscriptionInitFailed.Name
+	case upstream.Sent && upstream.Tries == 1 && end.attempts.notSent() == len(end.attempts):
+		// The router gave the request up before it reached the upstream (subscriptionRequestFaultVerdict):
+		// no upstream was asked, and the relay's code is the router's verdict. Only on the
+		// walk's one try: a walk that failed over had an earlier try go to another endpoint, which
+		// the record does not keep and which may have reached its node, so the request is no_answer
+		// below, with the same code.
+		end.outcome, end.errorCode = relayOutcomeRejectedBeforeDispatch, relayEndErrorCode(err, nil, end.attempts)
 	case upstream.Sent:
 		end.outcome, end.errorCode = relayOutcomeNoAnswer, relayEndErrorCode(err, nil, end.attempts)
 	default:
@@ -67,7 +76,7 @@ func (rpcss *RPCSmartRouterServer) buildSubscriptionRelayEnd(ctx context.Context
 // transport's.
 func (rpcss *RPCSmartRouterServer) subscriptionAttempt(upstream chainlib.SubscriptionUpstreamRecord, start time.Time, returned bool, protocolMessage chainlib.ProtocolMessage) relayEndAttempt {
 	attempt := relayEndAttempt{
-		upstream:         upstream.Upstream,
+		upstream:         upstream.SentTo,
 		outcome:          attemptOutcomeOK,
 		latency:          upstream.Latency,
 		returnedToClient: returned,
@@ -75,6 +84,16 @@ func (rpcss *RPCSmartRouterServer) subscriptionAttempt(upstream chainlib.Subscri
 		sentAfter:        max(upstream.SentAt.Sub(start), 0),
 	}
 	if upstream.Err == nil {
+		return attempt
+	}
+	// A gRPC subscribe the router gave up on before the request reached the node, the request's own
+	// fault (requestFault): read by type, never by the parser's words in its text, which can say
+	// "unexpected EOF" or repeat the caller's JSON. Not sent, as a unary request the router never sent
+	// is (MAG-5134): no batch or sent_ms, and nothing against the upstream.
+	if verdict := subscriptionRequestFaultVerdict(upstream.Err); verdict != nil {
+		attempt.outcome, attempt.sent, attempt.sentAfter = attemptOutcomeNotSent, false, 0
+		attempt.notSentVerdict, attempt.routerError, attempt.errorCode = verdict, verdict, verdict.Name
+		attempt.message = relayEndText(upstream.Err.Error())
 		return attempt
 	}
 	scope, transport := common.FamilyScope(common.ChainFamilyUnknown), common.TransportJsonRPC
@@ -146,6 +165,24 @@ func subscriptionAnswerText(err error, text string) string {
 		nodeURL, name = endpoint.nodeURL, endpoint.name
 	}
 	return common.RedactNodeAddressAs(text, nodeURL, name)
+}
+
+// subscriptionRequestFaultVerdict is the router's verdict on a gRPC subscribe it gave up on before
+// the request reached the node because the request is its own fault (requestFault), nil for any
+// other failure. JSON or a binary body the method's input message does not read is the caller's
+// mistake in the request's value, USER_INVALID_PARAMS, as a unary JSON request's is. A
+// method the node does not describe as server-streaming has no stream to subscribe to: the caller
+// sent a subscription to a single-reply method, USER_INVALID_REQUEST, as a subscription method sent
+// over HTTP is (MAG-5279). The client gets INVALID_ARGUMENT and UNIMPLEMENTED
+// (chainlib.grpcSubscriptionStartReply).
+func subscriptionRequestFaultVerdict(err error) *common.RouterError {
+	switch {
+	case errors.Is(err, chainlib.ErrSubscriptionRequestNotValidJSON), errors.Is(err, chainlib.ErrSubscriptionRequestDoesNotDecode):
+		return common.RouterErrorUserInvalidParams
+	case errors.Is(err, chainlib.ErrSubscriptionMethodNotServerStreaming):
+		return common.RouterErrorUserInvalidRequest
+	}
+	return nil
 }
 
 func subscriptionTransportOutcome(routerError *common.RouterError) string {

@@ -409,6 +409,33 @@ func (csm *ConsumerSessionManager) ProviderGroupAssignments() map[string][]strin
 	return assignments
 }
 
+// ProvidersOutsideGroups returns every provider this session manager holds, primary or backup,
+// whose cross-validation group is not one of groups (an empty label counts as
+// common.DefaultProviderGroup, as everywhere else), sorted. A request that names its groups with
+// router-cross-validation-groups leaves these providers out (MAG-6214).
+func (csm *ConsumerSessionManager) ProvidersOutsideGroups(groups []string) []string {
+	named := make(map[string]struct{}, len(groups))
+	for _, group := range groups {
+		named[group] = struct{}{}
+	}
+	csm.lock.RLock()
+	defer csm.lock.RUnlock()
+	var outside []string
+	for _, providers := range []map[string]*ConsumerSessionsWithProvider{csm.pairing, csm.backupProviders} {
+		for address, provider := range providers {
+			label := common.DefaultProviderGroup
+			if provider != nil && provider.GroupLabel != "" {
+				label = provider.GroupLabel
+			}
+			if _, in := named[label]; !in {
+				outside = append(outside, address)
+			}
+		}
+	}
+	sort.Strings(outside)
+	return outside
+}
+
 // BackupProviderCount reports how many backup providers this session manager currently holds.
 // Cross-validation's max-participants: all (MAG-2783) needs it — backups are otherwise invisible to
 // cross-validation's provider counting, which only ever looks at ProviderGroupAssignments' primaries.
@@ -521,6 +548,38 @@ func (csm *ConsumerSessionManager) ProviderAndGroupCountsForRequest(addon string
 	return len(addresses), csm.countDistinctGroups(addresses)
 }
 
+// UntriedProvidersForRequest returns the providers not in tried that could take a request of
+// method on addon and extensions now: the primaries in rotation that support them and have a url for
+// the method (candidateAddressesForRequestLocked), and the backups the backup selector could pick
+// (eligibleBackupAddresses), leaving out the ones in busy too. backupTried reports whether any
+// provider in tried is a backup, so the request has reached the backup tier. The relay path asks it
+// for a read's deciding attempt (relaycore.DecidingAttemptGate): whether there is a provider to give
+// it, and which tier to aim it at; busy is the providers already running another read's deciding
+// attempt. method is the api's name.
+func (csm *ConsumerSessionManager) UntriedProvidersForRequest(addon string, extensions []string, method string, tried, busy []string, ctx context.Context) (primaries, backups []string, backupTried bool) {
+	ignored := make(map[string]struct{}, len(tried)+len(busy))
+	for _, address := range tried {
+		ignored[address] = struct{}{}
+	}
+	csm.lock.RLock()
+	defer csm.lock.RUnlock()
+	for address := range ignored {
+		if _, isBackup := csm.backupProviders[address]; isBackup {
+			backupTried = true
+			break
+		}
+	}
+	for _, address := range busy {
+		ignored[address] = struct{}{}
+	}
+	for _, address := range csm.candidateAddressesForRequestLocked(addon, extensions, method, ctx) {
+		if _, left := ignored[address]; !left {
+			primaries = append(primaries, address)
+		}
+	}
+	return primaries, csm.eligibleBackupAddresses(addon, extensions, newRelayRoute(nil, method), ignored, ctx), backupTried
+}
+
 // GroupCountsForRequest returns the per-group provider count among the candidate set that supports the
 // request's addon + extensions and method (group label -> count, empty label folded into
 // common.DefaultProviderGroup). Used by the per-group-quorum capacity check, which needs to know not
@@ -530,6 +589,57 @@ func (csm *ConsumerSessionManager) GroupCountsForRequest(addon string, extension
 	csm.lock.RLock()
 	defer csm.lock.RUnlock()
 	return csm.countByGroup(csm.candidateAddressesForRequestLocked(addon, extensions, method, ctx))
+}
+
+// CrossValidationCounts is everything the cross-validation capacity guard counts for one request
+// (CrossValidationCountsForRequest, MAG-6223).
+type CrossValidationCounts struct {
+	// PrimariesByGroup is the primaries in rotation that can take the request's route, by group, as
+	// GroupCountsForRequest counts them: their sum and the map's length are
+	// ProviderAndGroupCountsForRequest's two counts.
+	PrimariesByGroup map[string]int
+	// Backups is the backups the backup selector could pick for the request now, as
+	// BackupCountForRequest counts them.
+	Backups int
+	// HeldPrimariesByGroup and HeldBackups count the same way every provider this manager holds that
+	// can take the route, in rotation or not: a blocked primary and a blocked backup count. They are
+	// what the route has once every provider the manager holds is back in rotation.
+	HeldPrimariesByGroup map[string]int
+	HeldBackups          int
+	// PairedPrimariesByGroup is every primary this manager holds, by group, whatever its route: the
+	// count a configured layout is compared with. A configured primary missing from it has not passed
+	// its verification yet.
+	PairedPrimariesByGroup map[string]int
+}
+
+// CrossValidationCountsForRequest is everything the cross-validation capacity guard counts for a request
+// of method on addon and extensions (CrossValidationCounts), read under one lock so every count is of
+// the same moment (MAG-6223).
+func (csm *ConsumerSessionManager) CrossValidationCountsForRequest(addon string, extensions []string, method string, ctx context.Context) CrossValidationCounts {
+	csm.lock.RLock()
+	defer csm.lock.RUnlock()
+	route := newRelayRoute(nil, method)
+	paired := make([]string, 0, len(csm.pairing))
+	held := make([]string, 0, len(csm.pairing))
+	for address, provider := range csm.pairing {
+		paired = append(paired, address)
+		if provider.IsSupportingAddon(addon) && provider.IsSupportingExtensions(extensions, ctx) {
+			held = append(held, address)
+		}
+	}
+	heldBackups := 0
+	for _, provider := range csm.backupProviders {
+		if backupServesRoute(provider, addon, extensions, route, ctx) {
+			heldBackups++
+		}
+	}
+	return CrossValidationCounts{
+		PrimariesByGroup:       csm.countByGroup(csm.candidateAddressesForRequestLocked(addon, extensions, method, ctx)),
+		Backups:                len(csm.eligibleBackupAddresses(addon, extensions, route, nil, ctx)),
+		HeldPrimariesByGroup:   csm.countByGroup(csm.withoutProvidersLackingMethodLocked(held, addon, extensions, route)),
+		HeldBackups:            heldBackups,
+		PairedPrimariesByGroup: csm.countByGroup(paired),
+	}
 }
 
 // candidateAddressesForRequestLocked is the primaries the capacity guard counts for a request: those
@@ -879,6 +989,9 @@ type EndpointWithDirectConnection struct {
 	// name on this chain and api-interface, the key the relay path holds its urls under.
 	HoldoffKey string
 	Backup     bool // from the backup provider list rather than the pairing
+	// KeyOwner is the provider's key-owner (ConsumerSessionsWithProvider.KeyOwner), for the refusal
+	// path's poll-side refusals (MAG-6269).
+	KeyOwner string
 }
 
 // GetAllDirectRPCEndpoints returns all endpoints with direct RPC connections from both
@@ -913,6 +1026,7 @@ func (csm *ConsumerSessionManager) GetAllDirectRPCEndpoints() []*EndpointWithDir
 						ProviderAddress:  providerAddr,
 						HoldoffKey:       csm.holdoffKey(providerAddr),
 						Backup:           backup,
+						KeyOwner:         cswp.KeyOwner,
 					})
 				}
 			}
@@ -1209,7 +1323,7 @@ func (csm *ConsumerSessionManager) probeProvider(ctx context.Context, consumerSe
 	connected, endpoints, providerAddress, err := consumerSessionsWithProvider.fetchEndpointConnectionFromConsumerSessionWithProvider(ctx, pickMode, true, "", nil, nil, nil)
 	if err != nil || !connected {
 		if errors.Is(err, AllProviderEndpointsDisabledError) {
-			csm.blockProvider(ctx, providerAddress, BlockReasonAllEndpointsDisabled, true, epoch, MaxConsecutiveConnectionAttempts, 0, csm.GenerateReconnectCallback(consumerSessionsWithProvider)) // reporting and blocking provider this epoch
+			csm.blockProvider(ctx, providerAddress, BlockReasonAllEndpointsDisabled, true, epoch, BenchAfter(), 0, csm.GenerateReconnectCallback(consumerSessionsWithProvider)) // reporting and blocking provider this epoch
 		}
 		return providerAddress, err
 	}
@@ -1684,7 +1798,9 @@ func diffAddressSets(previous, current []string) (added, removed, carriedOver []
 	return added, removed, carriedOver
 }
 
-// reads cs.currentEpoch atomically
+// PairingEpoch returns the epoch actually installed in the serving session manager.
+func (csm *ConsumerSessionManager) PairingEpoch() uint64 { return csm.atomicReadCurrentEpoch() }
+
 func (csm *ConsumerSessionManager) atomicWriteCurrentEpoch(epoch uint64) {
 	atomic.StoreUint64(&csm.currentEpoch, epoch)
 }
@@ -2184,6 +2300,18 @@ func (csm *ConsumerSessionManager) GetSessions(ctx context.Context, wantedProvid
 		stickiness = ""
 	}
 
+	// A pool emptied by the caller's own router-providers-block is the caller's doing, not a router with
+	// no provider for the request: it is marked ProvidersBlockedByCallerError (MAG-5255), with the
+	// error's text unchanged. A pinned refusal keeps its own error. The deferred check reads relayRoute,
+	// set above from opts, when GetSessions returns.
+	defer func() {
+		if errors.Is(errRet, PairingListEmptyError) && !errors.Is(errRet, SelectedProviderUnavailableError) &&
+			!errors.Is(errRet, SelectedProviderAlreadyFailedError) &&
+			csm.callerBlockedEveryProvider(ctx, usedProviders, addon, common.GetExtensionNames(extensions), relayRoute) {
+			errRet = &providersBlockedByCaller{err: errRet}
+		}
+	}()
+
 	// The caller's own router-select-provider name, before a sticky claim below can fill
 	// selectedProvider. Only that name can be the caller's mistake: a refusal of it that names no
 	// provider of this router at all is marked SelectedProviderNotConfiguredError, which the
@@ -2361,7 +2489,7 @@ func (csm *ConsumerSessionManager) GetSessions(ctx context.Context, wantedProvid
 				// verify err is AllProviderEndpointsDisabled and report.
 				if errors.Is(err, AllProviderEndpointsDisabledError) {
 					tempIgnoredProviders.providers[providerAddress] = struct{}{}
-					err = csm.blockProvider(ctx, providerAddress, BlockReasonAllEndpointsDisabled, true, sessionEpoch, MaxConsecutiveConnectionAttempts, 0, csm.GenerateReconnectCallback(consumerSessionsWithProvider)) // reporting and blocking provider this epoch
+					err = csm.blockProvider(ctx, providerAddress, BlockReasonAllEndpointsDisabled, true, sessionEpoch, BenchAfter(), 0, csm.GenerateReconnectCallback(consumerSessionsWithProvider)) // reporting and blocking provider this epoch
 					if err != nil {
 						if !errors.Is(err, EpochMismatchError) {
 							// only acceptable error is EpochMismatchError so if different, throw fatal
@@ -2382,6 +2510,19 @@ func (csm *ConsumerSessionManager) GetSessions(ctx context.Context, wantedProvid
 			// get the endpoint we got: the only one returned, since we asked with getAllEndpoints=false
 			endpoint := endpoints[0]
 			if pickMode == endpointPickLendDisabled {
+				// A write that already has a copy on a provider in rotation is not lent an endpoint out
+				// of rotation as its last chance, whether it is switched off or held by a state reason
+				// (head-stalled, which leaves it switched on): something else serves it, and a write
+				// goes to every provider in rotation, not to one taken out (MAG-6080). Selection picks
+				// a primary whose endpoints are all out while it is still in the valid list, blocks it
+				// on finding them out, and asks for one more provider; the blocked list's last chance
+				// handed that same primary back. A write with every primary of its route ejected is
+				// broadcast instead (ejectedPrimary), and one with no copy yet keeps its last chance.
+				// An endpoint usable again (a stale block) is served as before.
+				if sessionWithProvider.lastChance && stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS && len(sessions) > 0 && !endpoint.endpoint.IsUsable() {
+					tempIgnoredProviders.providers[providerAddress] = struct{}{}
+					continue
+				}
 				if snap := endpoint.endpoint.HealthSnapshot(); !snap.Enabled {
 					// An ejected primary of a write's broadcast is lent its endpoint whatever this
 					// request was lent before: the broadcast is the write's one send.
@@ -2845,6 +2986,38 @@ func (csm *ConsumerSessionManager) selectedProviderConfigured(name string) bool 
 	return false
 }
 
+// callerBlockedEveryProvider reports whether the request's own router-providers-block names every
+// provider that could serve it: every primary or backup, blocked by the router or not, that supports
+// the request's add-on and extensions and has a url for its method on its route (as GetSessions
+// filters them). A request no provider could serve at all is not the caller's doing. It takes the
+// read lock itself, so the caller must not hold csm.lock.
+func (csm *ConsumerSessionManager) callerBlockedEveryProvider(ctx context.Context, usedProviders UsedProvidersInf, addon string, extensions []string, relayRoute *RelayRoute) bool {
+	caller, ok := usedProviders.(interface{ CallerBlockedProviders() map[string]struct{} })
+	if !ok {
+		return false
+	}
+	blocked := caller.CallerBlockedProviders()
+	if len(blocked) == 0 {
+		return false
+	}
+	csm.lock.RLock()
+	defer csm.lock.RUnlock()
+	eligible := 0
+	for _, providers := range []map[string]*ConsumerSessionsWithProvider{csm.pairing, csm.backupProviders} {
+		for address, provider := range providers {
+			if provider == nil || !provider.IsSupportingAddon(addon) || !provider.IsSupportingExtensions(extensions, ctx) ||
+				provider.lacksURLForMethod(addon, extensions, relayRoute) {
+				continue
+			}
+			if _, excluded := blocked[address]; !excluded {
+				return false
+			}
+			eligible++
+		}
+	}
+	return eligible > 0
+}
+
 // convertSelectionStatsToMetrics converts SelectionStats to metrics format with all provider scores
 func convertSelectionStatsToMetrics(stats *provideroptimizer.SelectionStats) (allScores []metrics.ProviderSelectionScores, rngValue float64) {
 	if stats == nil {
@@ -3109,16 +3282,18 @@ func (csm *ConsumerSessionManager) selectProviderAddresses(ctx context.Context, 
 			// Providers whose names differ only in case, and a header matching none of them
 			// exactly: which one the caller meant is unknowable. Pinning exists so a request
 			// is never served by a provider the caller did not ask for, so report the
-			// collision rather than picking one.
-			return nil, utils.FormatError(
-				"Selected provider name matches more than one provider",
+			// collision rather than picking one. Each refusal of a pin here is answered over gRPC
+			// with its description alone (common.WithRouterSentence), without the fields after it.
+			const sentence = "Selected provider name matches more than one provider"
+			return nil, common.WithRouterSentence(sentence, utils.FormatError(
+				sentence,
 				SelectedProviderUnavailableError,
 				utils.LogAttr("selectedProvider", selectedProvider),
 				utils.LogAttr("matchingProviders", ambiguous),
 				utils.LogAttr("addon", addon),
 				utils.LogAttr("extensions", extensions),
 				utils.LogAttr("GUID", ctx),
-			)
+			))
 		}
 
 		if providerAddress == "" {
@@ -3131,17 +3306,18 @@ func (csm *ConsumerSessionManager) selectProviderAddresses(ctx context.Context, 
 			// list. Calling that "unknown" would tell an operator their provider does not exist
 			// in the middle of an outage, which is the same class of misdirection the split of
 			// this error from SelectedProviderAlreadyFailedError exists to remove. The sentinel
-			// carries the precision; this description has to stay true for every way the branch
-			// is reached.
-			return nil, utils.FormatError(
-				"Selected provider not available",
+			// carries the precision; this description, which a gRPC caller reads alone, has to
+			// stay true for every way the branch is reached.
+			const sentence = "Selected provider not available"
+			return nil, common.WithRouterSentence(sentence, utils.FormatError(
+				sentence,
 				SelectedProviderUnavailableError,
 				utils.LogAttr("selectedProvider", selectedProvider),
 				utils.LogAttr("validProviders", validAddresses),
 				utils.LogAttr("addon", addon),
 				utils.LogAttr("extensions", extensions),
 				utils.LogAttr("GUID", ctx),
-			)
+			))
 		}
 
 		// If the pinned provider has already been added to ignoredProvidersList during this
@@ -3154,15 +3330,16 @@ func (csm *ConsumerSessionManager) selectProviderAddresses(ctx context.Context, 
 		// addresses that came out of the pairing, so folding case here as well would let a
 		// case-twin's failure reject a provider that never failed.
 		if _, ignored := ignoredProvidersList[providerAddress]; ignored {
-			return nil, utils.FormatWarning(
-				"Selected provider cannot be retried",
+			const sentence = "Selected provider cannot be retried"
+			return nil, common.WithRouterSentence(sentence, utils.FormatWarning(
+				sentence,
 				SelectedProviderAlreadyFailedError,
 				utils.LogAttr("provider", providerAddress),
 				utils.LogAttr("selectedProvider", selectedProvider),
 				utils.LogAttr("addon", addon),
 				utils.LogAttr("extensions", extensions),
 				utils.LogAttr("GUID", ctx),
-			)
+			))
 		}
 
 		addresses = []string{providerAddress}
@@ -3202,15 +3379,16 @@ func (csm *ConsumerSessionManager) selectProviderAddresses(ctx context.Context, 
 		// pin exists to prevent. Refuse the way router-select-provider does, and keep the session's
 		// choice: the provider answered, it is not unusable.
 		if _, failedThisRequest := triedByThisRequest[stickysession.Provider]; failedThisRequest {
-			return nil, utils.FormatWarning(
-				"Sticky session provider cannot be retried",
+			const sentence = "Sticky session provider cannot be retried"
+			return nil, common.WithRouterSentence(sentence, utils.FormatWarning(
+				sentence,
 				SelectedProviderAlreadyFailedError,
 				utils.LogAttr("provider", stickysession.Provider),
 				utils.LogAttr("id", stickiness),
 				utils.LogAttr("addon", addon),
 				utils.LogAttr("extensions", extensions),
 				utils.LogAttr("GUID", ctx),
-			)
+			))
 		}
 		if slices.Contains(validAddresses, stickysession.Provider) && !csm.methodURLsOutLocked(stickysession.Provider, addon, extensions, relayRoute) {
 			// A provider that is still a valid address but was set aside during this GetSessions
@@ -3227,15 +3405,16 @@ func (csm *ConsumerSessionManager) selectProviderAddresses(ctx context.Context, 
 			// When the caller already holds a session (a refill after a success), it keeps that
 			// session and ignores this error.
 			if _, setAside := ignoredProvidersList[stickysession.Provider]; setAside {
-				return nil, utils.FormatWarning(
-					"Sticky session provider cannot take this request; a sticky request is not served by another provider",
+				const sentence = "Sticky session provider cannot take this request; a sticky request is not served by another provider"
+				return nil, common.WithRouterSentence(sentence, utils.FormatWarning(
+					sentence,
 					SelectedProviderUnavailableError,
 					utils.LogAttr("provider", stickysession.Provider),
 					utils.LogAttr("id", stickiness),
 					utils.LogAttr("addon", addon),
 					utils.LogAttr("extensions", extensions),
 					utils.LogAttr("GUID", ctx),
-				)
+				))
 			}
 			addresses = []string{stickysession.Provider}
 			utils.FormatTrace("returning sticky session", utils.LogAttr("provider", stickysession.Provider), utils.LogAttr("id", stickiness), utils.LogAttr("GUID", ctx))
@@ -3547,15 +3726,19 @@ func (csm *ConsumerSessionManager) eligibleBackupAddresses(addon string, extensi
 		if _, blocked := csm.blockedBackupProviders[providerAddress]; blocked {
 			continue
 		}
-		if !consumerSessionsWithProvider.IsSupportingAddon(addon) || !consumerSessionsWithProvider.IsSupportingExtensions(extensions, ctx) {
-			continue
-		}
-		if consumerSessionsWithProvider.lacksURLForMethod(addon, extensions, relayRoute) {
+		if !backupServesRoute(consumerSessionsWithProvider, addon, extensions, relayRoute, ctx) {
 			continue
 		}
 		addresses = append(addresses, providerAddress)
 	}
 	return addresses
+}
+
+// backupServesRoute reports whether a backup provider can take a request of relayRoute on addon and
+// extensions, blocked or not: it supports them (simplified validation for emergency scenarios), and it
+// has a url for relayRoute's method in its config (lacksURLForMethod), as a primary must have.
+func backupServesRoute(provider *ConsumerSessionsWithProvider, addon string, extensions []string, relayRoute *RelayRoute, ctx context.Context) bool {
+	return provider.IsSupportingAddon(addon) && provider.IsSupportingExtensions(extensions, ctx) && !provider.lacksURLForMethod(addon, extensions, relayRoute)
 }
 
 // getValidConsumerSessionsWithProviderFromBackupProviderList retrieves up to wantedCount valid
@@ -3575,11 +3758,12 @@ func (csm *ConsumerSessionManager) getValidConsumerSessionsWithProviderFromBacku
 
 	currentEpoch := csm.atomicReadCurrentEpoch() // reading the epoch here while locked, to get the epoch of the pairing.
 	if ignoredProviders.currentEpoch < currentEpoch {
-		utils.FormatDebug("ignoredProviders epoch is not the current epoch, resetting ignoredProviders", utils.Attribute{Key: "ignoredProvidersEpoch", Value: ignoredProviders.currentEpoch}, utils.Attribute{Key: "currentEpoch", Value: currentEpoch}, utils.LogAttr("GUID", ctx))
-		ignoredProviders.providers = make(map[string]struct{}) // reset the old providers as epochs changed so we have a new pairing list.
+		// The epoch advanced after this selection built its set. The set is kept: a provider is
+		// named in the config, so a name means the same provider in the next epoch, and a provider
+		// the caller left out or this request already tried stays out. Only the stamp moves.
 		ignoredProviders.currentEpoch = currentEpoch
 	}
-	// After the reset, which forgets every provider set aside: see GetSessionsOptions.RequiredBlock.
+	// See GetSessionsOptions.RequiredBlock.
 	csm.ignoreProvidersBelowRequiredBlock(ctx, ignoredProviders)
 
 	// Check if backup providers exist
@@ -3740,13 +3924,14 @@ func (csm *ConsumerSessionManager) getValidConsumerSessionsWithProvider(ctx cont
 
 	currentEpoch := csm.atomicReadCurrentEpoch() // reading the epoch here while locked, to get the epoch of the pairing.
 	if ignoredProviders.currentEpoch < currentEpoch {
-		utils.FormatDebug("ignoredProviders epoch is not the current epoch, resetting ignoredProviders", utils.Attribute{Key: "ignoredProvidersEpoch", Value: ignoredProviders.currentEpoch}, utils.Attribute{Key: "currentEpoch", Value: currentEpoch}, utils.LogAttr("GUID", ctx))
-		ignoredProviders.providers = make(map[string]struct{}) // reset the old providers as epochs changed so we have a new pairing list.
+		// The epoch advanced after this selection built its set. The set is kept: a provider is
+		// named in the config, so a name means the same provider in the next epoch, and a provider
+		// the caller left out or this request already tried stays out. Only the stamp moves.
 		ignoredProviders.currentEpoch = currentEpoch
 	}
-	// After the reset, which forgets every provider set aside, and before anything below ranks a
-	// candidate: every path below (the group-diverse ranking, plain selection and the refill) reads
-	// the ignored set, so this one call keeps all of them off a provider below the required block.
+	// Before anything below ranks a candidate: every path below (the group-diverse ranking, plain
+	// selection and the refill) reads the ignored set, so this one call keeps all of them off a
+	// provider below the required block.
 	csm.ignoreProvidersBelowRequiredBlock(ctx, ignoredProviders)
 
 	// Fetch provider addresses. When a cross-validation policy requires group diversity (minGroups > 1)
@@ -4196,6 +4381,14 @@ func (csm *ConsumerSessionManager) OnSessionCancelled(consumerSession *SingleCon
 // not session scoring, is what keeps traffic away from it (docs/RATE-LIMIT-HOLDOFF.md).
 func (csm *ConsumerSessionManager) OnSessionRateLimited(consumerSession *SingleConsumerSession, reason error) error {
 	return csm.releaseWithoutPenalty(consumerSession, reason, "OnSessionRateLimited")
+}
+
+// OnSessionNotScored releases a session whose endpoint gave a reply that leaves its score untouched:
+// an unknown reply, a refusal of the router, or a well-formed request it turned down (rulebook Part
+// I: "'Not scored' means none: the score is untouched"; common.UnscoredReply). No availability or
+// latency sample lands, and the session's consecutive errors are neither added to nor cleared.
+func (csm *ConsumerSessionManager) OnSessionNotScored(consumerSession *SingleConsumerSession, reason error) error {
+	return csm.releaseWithoutPenalty(consumerSession, reason, "OnSessionNotScored")
 }
 
 // OnSessionDataNotHeld releases a session whose endpoint answered that it does not hold the
@@ -5215,10 +5408,13 @@ const (
 	// relay budget before any upstream is contacted. The backend is an in-cluster hop, so this
 	// is generous for a healthy one and still well inside a normal relay deadline.
 	stickyStoreTimeout = 300 * time.Millisecond
-	// StickyClaimEpochSpan sizes a claim's backstop TTL in epochs. It must cover the window the
-	// epoch rule accepts (an entry stays valid through the following epoch), or the store would
-	// drop claims that readers still honour — reopening the split this feature closes. Exported
-	// so the wiring site can warn when the configured epoch pushes the TTL past the ceiling.
+	// StickyClaimEpochSpan sizes a claim's lifetime in epochs: the store holds it this long, and a
+	// pod trusts its copy for as long as the store says it still holds it (MAG-4128). It must also
+	// cover the window the epoch rule accepts (an entry stays valid through the following epoch):
+	// a pod falls back to that rule when the store does not report the remaining time, and the
+	// store would otherwise drop claims such a pod still honours — reopening the split this
+	// feature closes. Exported so the wiring site can warn when the configured epoch pushes the
+	// TTL past the ceiling.
 	StickyClaimEpochSpan = 2
 )
 
@@ -5274,6 +5470,31 @@ func (csm *ConsumerSessionManager) stickyClaimTTL() time.Duration {
 	return csm.stickyEpochDuration * StickyClaimEpochSpan
 }
 
+// stickyPinLive reports whether a confirmed local claim may still be routed on. A claim that
+// carries its own end is live until that end and no longer, whatever its epoch: the end is the
+// registry's, so every pod stops trusting the claim when the registry forgets it. Before
+// MAG-4128 the epoch rule alone decided, and it ends earlier than the registry's hold by however
+// far into its epoch the claim was made. In that gap every request for the session read the
+// registry, proposed its own upstream and was refused: two round trips for a claim that had not
+// changed. Only a claim with no known end is still judged by its epoch.
+func (csm *ConsumerSessionManager) stickyPinLive(pin *StickySession) bool {
+	if !pin.Expires.IsZero() {
+		return time.Now().Before(pin.Expires)
+	}
+	return csm.stickyEpochValid(pin.Epoch)
+}
+
+// stickyClaimExpiry turns the remaining life the registry reported into the moment this pod stops
+// trusting the claim. It is counted from when the request was sent, not from when the reply
+// arrived: the registry measured the remaining life after that, so this pod's copy ends no later
+// than the registry's without a safety margin to tune. Zero in, zero out: no end is known.
+func stickyClaimExpiry(sent time.Time, timeLeft time.Duration) time.Time {
+	if timeLeft <= 0 {
+		return time.Time{}
+	}
+	return sent.Add(timeLeft)
+}
+
 // stickyCandidate picks the upstream this pod would choose for a session it has never seen,
 // using the ordinary optimizer path. Held under the read lock only for the pick itself: the
 // fleet-store round trip that follows must never happen while csm.lock is held, or a slow
@@ -5318,9 +5539,9 @@ func (csm *ConsumerSessionManager) stickyCandidate(ctx context.Context, cuNeeded
 // resolveStickyPin turns a client's sticky id into the upstream the WHOLE FLEET routes it to.
 //
 // The fast path is a locally confirmed claim, which costs nothing: a confirmed claim cannot go
-// stale while the epoch rule still accepts it, because the store keeps it for longer than that
-// and first-writer-wins stops any peer claiming a different upstream in the meantime. Only a
-// pod that has never seen the session pays a round trip.
+// stale while this pod still trusts it (stickyPinLive), because the store keeps it at least that
+// long and first-writer-wins stops any peer claiming a different upstream in the meantime. Only
+// a pod that does not hold the session's live claim pays a round trip.
 //
 // Every failure is returned, never swallowed. Answering "no claim" when the truth is "could not
 // find out" would let this pod invent its own upstream while a peer routes the same session
@@ -5329,7 +5550,7 @@ func (csm *ConsumerSessionManager) resolveStickyPin(ctx context.Context, stickin
 	scope := StickyServiceScope(addon, extensions)
 	localKey = StickyLocalKey(scope, stickiness)
 
-	if pin, ok := csm.stickySessions.Get(localKey); ok && pin.Confirmed && csm.stickyEpochValid(pin.Epoch) {
+	if pin, ok := csm.stickySessions.Get(localKey); ok && pin.Confirmed && csm.stickyPinLive(pin) {
 		csm.recordStickyOutcome(stickyOutcomeLocalHit)
 		return pin.Provider, localKey, nil
 	}
@@ -5339,15 +5560,18 @@ func (csm *ConsumerSessionManager) resolveStickyPin(ctx context.Context, stickin
 	apiInterface := csm.rpcEndpoint.ApiInterface
 
 	fetchCtx, cancelFetch := context.WithTimeout(ctx, stickyStoreTimeout)
-	claimed, epoch, found, fetchErr := csm.sharedSticky.Fetch(fetchCtx, chainID, apiInterface, scope, digest)
+	fetchSent := time.Now()
+	claimed, epoch, timeLeft, found, fetchErr := csm.sharedSticky.Fetch(fetchCtx, chainID, apiInterface, scope, digest)
 	cancelFetch()
 	if fetchErr != nil {
 		csm.recordStickyOutcome(stickyOutcomeError)
 		return "", localKey, utils.FormatWarning("sticky session: could not read the fleet claim", ErrStickyUnavailable,
 			utils.LogAttr("error", fetchErr), utils.LogAttr("chainID", chainID), utils.LogAttr("GUID", ctx))
 	}
-	if found && csm.stickyEpochValid(epoch) {
-		csm.stickySessions.Set(localKey, &StickySession{Provider: claimed, Epoch: epoch, Confirmed: true})
+	// A claim the registry returned with its remaining life is live, and is adopted whatever its
+	// epoch. Only a registry that does not report the remaining life leaves the epoch to decide.
+	if found && (timeLeft > 0 || csm.stickyEpochValid(epoch)) {
+		csm.stickySessions.Set(localKey, &StickySession{Provider: claimed, Epoch: epoch, Confirmed: true, Expires: stickyClaimExpiry(fetchSent, timeLeft)})
 		csm.recordStickyOutcome(stickyOutcomeAdopted)
 		return claimed, localKey, nil
 	}
@@ -5363,14 +5587,23 @@ func (csm *ConsumerSessionManager) resolveStickyPin(ctx context.Context, stickin
 	}
 
 	publishCtx, cancelPublish := context.WithTimeout(ctx, stickyStoreTimeout)
-	winner, winnerEpoch, publishErr := csm.sharedSticky.PublishIfAbsent(publishCtx, chainID, apiInterface, scope, digest, candidate, csm.atomicReadCurrentEpoch(), csm.stickyClaimTTL())
+	publishSent := time.Now()
+	winner, winnerEpoch, winnerLeft, created, publishErr := csm.sharedSticky.PublishIfAbsent(publishCtx, chainID, apiInterface, scope, digest, candidate, csm.atomicReadCurrentEpoch(), csm.stickyClaimTTL())
 	cancelPublish()
 	if publishErr != nil {
 		csm.recordStickyOutcome(stickyOutcomeError)
 		return "", localKey, utils.FormatWarning("sticky session: could not claim an upstream for the fleet", ErrStickyUnavailable,
 			utils.LogAttr("error", publishErr), utils.LogAttr("chainID", chainID), utils.LogAttr("GUID", ctx))
 	}
-	if winner == candidate {
+	// The registry says whether this write stored the claim, and that alone is a win: a peer's
+	// claim that happens to name the upstream this pod picked was still the peer's, and counting
+	// it here made claimed read higher than the number of claims that exist. A registry that does
+	// not report (no remaining life in its reply) leaves only the names to compare, as before.
+	won := created
+	if winnerLeft <= 0 {
+		won = winner == candidate
+	}
+	if won {
 		csm.recordStickyOutcome(stickyOutcomeClaimed)
 	} else {
 		// A peer claimed this session first. Adopting its winner here — rather than using our
@@ -5380,7 +5613,7 @@ func (csm *ConsumerSessionManager) resolveStickyPin(ctx context.Context, stickin
 		utils.FormatTrace("sticky session: adopting a peer's claim after losing the race",
 			utils.LogAttr("ourPick", candidate), utils.LogAttr("winner", winner), utils.LogAttr("GUID", ctx))
 	}
-	csm.stickySessions.Set(localKey, &StickySession{Provider: winner, Epoch: winnerEpoch, Confirmed: true})
+	csm.stickySessions.Set(localKey, &StickySession{Provider: winner, Epoch: winnerEpoch, Confirmed: true, Expires: stickyClaimExpiry(publishSent, winnerLeft)})
 	return winner, localKey, nil
 }
 

@@ -1368,6 +1368,16 @@ func TestSelectedProviderAlreadyFailedReturnsError(t *testing.T) {
 		"expected SelectedProviderAlreadyFailedError, got: %v", err)
 	// A provider that failed is not one that was never valid — must not alias.
 	require.False(t, errors.Is(err, SelectedProviderUnavailableError))
+	requireRouterSentence(t, err, "Selected provider cannot be retried")
+}
+
+// requireRouterSentence checks that err carries sentence as the router's sentence for the caller
+// (common.RouterSentence): the whole message a gRPC client is answered with.
+func requireRouterSentence(t *testing.T, err error, sentence string) {
+	t.Helper()
+	var carried common.RouterSentence
+	require.ErrorAs(t, err, &carried)
+	require.Equal(t, sentence, carried.RouterSentence())
 }
 
 // An unknown pinned name reported itself as "already failed", sending whoever
@@ -1385,6 +1395,7 @@ func TestSelectedProviderUnknownNameIsNotReportedAsAFailure(t *testing.T) {
 		"expected SelectedProviderUnavailableError, got: %v", err)
 	require.False(t, errors.Is(err, SelectedProviderAlreadyFailedError))
 	require.NotContains(t, err.Error(), "already failed")
+	requireRouterSentence(t, err, "Selected provider not available")
 }
 
 // The header naming the right provider in the wrong case: `router-select-provider:
@@ -1479,6 +1490,8 @@ func TestSelectedProviderAmbiguousCaseIsRejected(t *testing.T) {
 	require.Contains(t, err.Error(), "matches more than one provider")
 	require.Contains(t, err.Error(), "Llama")
 	require.Contains(t, err.Error(), "llama")
+	// The caller's sentence holds no name.
+	requireRouterSentence(t, err, "Selected provider name matches more than one provider")
 }
 
 func TestResolveSelectedProviderAddress(t *testing.T) {

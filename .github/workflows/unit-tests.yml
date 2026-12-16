@@ -53,12 +53,15 @@ jobs:
           # The race detector needs cgo, and slows the tests down. Under it
           # they are CPU-bound, so shards on the same runner only slow each
           # other down (measured: no faster, and timing tests failed); the
-          # leg runs every package in one process.
+          # leg runs every package in one process. protocol/rpcsmartrouter
+          # alone outgrew 20 minutes under it (21m44s on 2026-12-10), so each
+          # test binary gets 30. The job's 45 still covers that: the build,
+          # the reruns and the wizard module add about 5 (MAG-6261).
           - check: unit-tests-race
             cgo: "1"
             race: -race
             shards: 1
-            package-timeout: 20m
+            package-timeout: 30m
             job-timeout: 45
     env:
       CGO_ENABLED: ${{ matrix.cgo }}

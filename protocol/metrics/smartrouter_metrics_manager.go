@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -58,6 +59,8 @@ type SmartRouterMetricsManager struct {
 	endpointTrackerRequests        *prometheus.CounterVec // rpc_endpoint_tracker_requests_total
 	endpointTrackerGateSkips       *prometheus.CounterVec // rpc_endpoint_tracker_gate_skips_total
 	endpointTrackerGateErrors      *prometheus.CounterVec // rpc_endpoint_tracker_gate_errors_total
+	endpointInternalOperations     *prometheus.CounterVec // rpc_endpoint_internal_operations_total
+	routerGRPCRequestBlockUnread   *prometheus.CounterVec // smartrouter_grpc_request_block_unread_total
 
 	// Router-scoped metrics (labels: spec, apiInterface, function)
 	routerTotalRelaysServiced *prometheus.CounterVec   // smartrouter_total_relays_serviced
@@ -92,6 +95,9 @@ type SmartRouterMetricsManager struct {
 
 	// Incident group metrics
 	incidentNodeErrorsTotalMetric    *prometheus.CounterVec   // smartrouter_node_errors_total         {spec, apiInterface, provider_address, method}
+	providerRefusalsTotalMetric      *prometheus.CounterVec   // smartrouter_provider_refusals_total   {spec, apiInterface, provider_address, status}
+	providerAccessRefusedTotal       *prometheus.CounterVec   // smartrouter_provider_access_refused_total {spec, apiInterface, provider, url, source, status} (R-I, MAG-6269)
+	providerRefusalEpisode           *prometheus.GaugeVec     // smartrouter_provider_refusal_episode {spec, apiInterface, provider, key_owner, state} (R-I, MAG-6269)
 	incidentNodeResultsTotalMetric   *prometheus.CounterVec   // smartrouter_node_results_total        {spec, apiInterface, provider_address, method}
 	incidentRetriesTotalMetric       *prometheus.CounterVec   // smartrouter_retries_total             {spec, apiInterface, method}
 	incidentRetriesSuccessMetric     *prometheus.CounterVec   // smartrouter_retries_success_total     {spec, apiInterface, method}
@@ -175,6 +181,9 @@ type SmartRouterMetricsManager struct {
 	defaultMethodOverflow *prometheus.CounterVec
 	// defaultMethods bounds how many distinct Default-* names may become label values.
 	defaultMethods *batchSignatureRegistry
+	// routeWords is each chain's route words per interface, which an unmatched name a request gave
+	// by URL keeps (RegisterRouteWords, url_method_label.go).
+	routeWords *routeWordRegistry
 
 	// Per-customer request group (MAG-4081), recorded once per client request by
 	// SetRelayMetrics. The customer label is the caller's customer-id header, bounded by
@@ -182,6 +191,7 @@ type SmartRouterMetricsManager struct {
 	customerRequestsTotal   *prometheus.CounterVec   // smartrouter_customer_requests_total
 	customerRequestsFailed  *prometheus.CounterVec   // smartrouter_customer_requests_failed_total
 	customerEndToEndLatency *prometheus.HistogramVec // smartrouter_customer_end_to_end_latency_milliseconds
+	requestsOutcomeTotal    *prometheus.CounterVec   // smartrouter_requests_outcome_total
 	customerOverflow        *prometheus.CounterVec   // smartrouter_customer_overflow_total
 	customers               *batchSignatureRegistry
 
@@ -253,6 +263,7 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 	m := &SmartRouterMetricsManager{
 		batchSignatures: newBatchSignatureRegistry(),
 		defaultMethods:  newDefaultMethodRegistry(),
+		routeWords:      newRouteWordRegistry(),
 		customers:       newCustomerRegistry(),
 		// Start fail-closed (0 = not-ready) so /readyz reports 503 until the
 		// RelaysMonitorAggregator's first health check confirms at least one
@@ -327,7 +338,7 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 	}, urlLabels))
 	m.endpointURLBlockTracking = registerOrReuse(registerer, prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "rpc_endpoint_url_block_tracking",
-		Help: "Whether the router tracks the head of a node url: 1 = tracked, 0 = not tracked by design (the url serves only add-on collections and none of them declares a way to read the head). A url at 0 has no block polls, so its health is known only from the relays it serves.",
+		Help: "Whether the router tracks the head of a node url: 1 = tracked, 0 = not tracked by design (the url serves only add-on collections and none of them declares a way to read the head, or its methods list leaves out the head method while another url of its provider reads the head). A url at 0 has no block polls, so its health is known only from the relays it serves.",
 	}, urlLabels))
 	m.endpointURLRelaysServiced = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "rpc_endpoint_url_relays_serviced_total",
@@ -340,13 +351,13 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 	urlReasonLabels := append(slices.Clone(urlLabels), "reason")
 	m.endpointURLOutOfRotation = registerOrReuse(registerer, prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "rpc_endpoint_url_out_of_rotation",
-		Help: "1 while one node url of a provider is out of rotation, labelled with why: unreachable (requests got no answer), node-error (the node answered with its own failure), head-stalled (it answers, but its block stopped moving while another url moved on), unspecified (should not appear). A url out for two reasons has two series. The series exists only while the url is out. Written once per probe cycle. url and internal_path as rpc_endpoint_url_latest_block.",
+		Help: "1 while one node url of a provider is out of rotation, labelled with why: unreachable (requests got no answer), node-error (the node answered with its own failure), access-refused (the url refused the router, 401/402/403 or gRPC 7/16, and so did the probe sent at once), head-stalled (it answers, but its block stopped moving while another url moved on), unspecified (should not appear). A url out for two reasons has two series. The series exists only while the url is out. Written once per probe cycle. url and internal_path as rpc_endpoint_url_latest_block.",
 	}, urlReasonLabels))
 	// Not rpc_endpoint_url_out_of_rotation_total: OpenMetrics names a counter's family without
 	// _total, which would declare the gauge's name a second time and make the page invalid.
 	m.endpointURLOutOfRotationExits = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "rpc_endpoint_url_out_of_rotation_exits_total",
-		Help: "Times one node url of a provider went from in rotation to out, under the reason that took it out (one of rpc_endpoint_url_out_of_rotation's). Gaining a second reason while out adds nothing. Counts a hold shorter than a scrape too, which the gauge cannot show. Starts at 0 for unreachable, node-error and head-stalled.",
+		Help: "Times one node url of a provider went from in rotation to out, under the reason that took it out (one of rpc_endpoint_url_out_of_rotation's). Gaining a second reason while out adds nothing. Counts a hold shorter than a scrape too, which the gauge cannot show. Starts at 0 for unreachable, node-error, access-refused, head-stalled and verification-inconclusive.",
 	}, urlReasonLabels))
 
 	m.endpointFetchLatestFails = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -370,16 +381,20 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 	}, endpointLabels))
 
 	// Counts the actual upstream requests the per-endpoint ChainTracker sends, split by what
-	// the request was for. This is the ONLY metric that tracks tracker REQUEST VOLUME:
+	// the request was for. It measures tracker REQUEST VOLUME, as
+	// rpc_endpoint_internal_operations_total's latest_block and block_hash do:
 	// rpc_endpoint_fetch_latest_{success,fails} count EVENTS (a new block was detected / the
 	// latest-block fetch failed), so neither moves when the number of requests changes — which
 	// is why the tracker's block-hash traffic was invisible until it was measured by hand.
+	//
+	// Deprecated (MAG-4563) in favour of rpc_endpoint_internal_operations_total, beside which it
+	// is emitted with the same counts for at least one release.
 	//
 	// kind is bounded to trackerRequestKind* below. Watch kind="block_hash" go to zero when
 	// fork detection is off (--enable-fork-detection), and kind="latest_block" stay flat.
 	m.endpointTrackerRequests = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "rpc_endpoint_tracker_requests_total",
-		Help: "Total upstream requests sent by the per-endpoint chain tracker, by kind (latest_block, block_hash).",
+		Help: "Deprecated: use rpc_endpoint_internal_operations_total{operation=~\"latest_block|block_hash\"} summed over outcome. Total upstream requests sent by the per-endpoint chain tracker, by kind (latest_block, block_hash).",
 	}, []string{"spec", "apiInterface", "endpoint_id", "kind"}))
 
 	// Counts the poll cycles the tracker's traffic gate suppressed, split by what made the
@@ -387,7 +402,8 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 	// (another pod's poll, borrowed through the cache backend — the fleet gate, MAG-2981), or
 	// source="idle" (the chain served no client relay for the idle window, so nobody needs
 	// the poll's answer — idle mode).
-	// Together with rpc_endpoint_tracker_requests_total this shows both halves of the
+	// Together with rpc_endpoint_internal_operations_total{operation=~"latest_block|block_hash"}
+	// (and the deprecated rpc_endpoint_tracker_requests_total) this shows both halves of the
 	// tracker's cadence: requests sent, and ticks that sent nothing and why.
 	m.endpointTrackerGateSkips = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "rpc_endpoint_tracker_gate_skips_total",
@@ -401,6 +417,39 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 		Name: "rpc_endpoint_tracker_gate_errors_total",
 		Help: "Total failed fleet-observation-store calls made by the per-endpoint tracker gate, by op (fetch, publish).",
 	}, []string{"spec", "apiInterface", "endpoint_id", "op"}))
+
+	// Counts two kinds of request the router sends, or tries to send, an upstream on its own
+	// behalf, by operation and outcome (MAG-4563): the chain tracker's latest_block and block_hash
+	// requests (a poll can send more than one, and a Solana-family block fetch sends one per slot
+	// it steps back over), and reflection, the gRPC method-definition sessions of the router's
+	// connections and stream pools (the warm-up sweep, snapshot reads, lookups of names a snapshot
+	// lacks, and on-demand definition lookups), each counted once it tried to open a stream. One
+	// rule decides outcome for every operation: failed is a request that returned an error, a
+	// node's error status included (for reflection, a session one of whose requests did, the
+	// node's NotFound for a name included), success one that returned none. The one exception is
+	// a hybrid url's node that serves no reflection, which fails no reflection session its
+	// protoset answered for. The router's other own traffic is not here:
+	// the relays monitor's health relay (counted with client relays), boot verification and its
+	// re-verification, subscription restores, and verification's own reflection. It replaces
+	// rpc_endpoint_tracker_requests_total, which is still emitted for one release so dashboards
+	// and alerts can move: its kinds are this series' latest_block and block_hash summed over
+	// outcome. Nothing here touches a customer failure counter or provider QoS.
+	m.endpointInternalOperations = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "rpc_endpoint_internal_operations_total",
+		Help: "Total requests the per-endpoint chain tracker sent or tried to send (latest_block, block_hash), and gRPC reflection sessions the router tried on an upstream (reflection), on the router's own behalf, by operation and outcome (success, failed).",
+	}, []string{"spec", "apiInterface", "endpoint_id", "operation", "outcome"}))
+
+	// Counts the client gRPC requests whose block the router could not read for want of a
+	// method definition, by reason (MAG-4563). The lookup runs in the parser, before an endpoint
+	// is chosen, so it is per chain: no_snapshot (none held and no attempt to take one failed: after
+	// boot), upstream_lookup_failed (the method's lookup failed, lately or now, or the attempts to
+	// take a snapshot fail), not_in_snapshot (the node's reflection does not describe the method, or
+	// the lookup was not sent); docs/METRICS.md has the detail. Such a request is still served, with
+	// its method's default block (or none) in place of the one it names.
+	m.routerGRPCRequestBlockUnread = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "smartrouter_grpc_request_block_unread_total",
+		Help: "Total client gRPC requests whose block the router could not read for want of a method definition, by reason (no_snapshot, not_in_snapshot, upstream_lookup_failed).",
+	}, []string{"spec", "apiInterface", "reason"}))
 
 	// =========================================================================
 	// Endpoint-scoped histogram (labels: spec, apiInterface, endpoint_id, function)
@@ -573,6 +622,21 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 		Name: "smartrouter_node_errors_total",
 		Help: "Total node errors received from RPC endpoints by the smart router.",
 	}, incidentProviderLabels), PanicOnRegisterFailure, AliasEndpointID)
+	m.providerRefusalsTotalMetric = registerAliased(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "smartrouter_provider_refusals_total",
+		Help: "Replies in which a provider refused the router itself (HTTP 401, 402 or 403: its key, plan or address), by provider and status. Reads and writes alike; the alert that a key is dead reads it.",
+	}, []string{"spec", "apiInterface", "provider_address", "status"}), PanicOnRegisterFailure, AliasEndpointID)
+	// The refusal path's counter and episode gauge, under the rulebook's names and labels (Part I
+	// R-I, Metric; MAG-6269). provider is the provider's configured name, with endpoint_id beside it
+	// as every per-provider family carries; url is the node url's fingerprint (URLFingerprint).
+	m.providerAccessRefusedTotal = registerAliased(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "smartrouter_provider_access_refused_total",
+		Help: "Replies in which one node url of a provider refused the router itself: HTTP 401, 402 or 403, or gRPC PERMISSION_DENIED (7) or UNAUTHENTICATED (16), whatever the body. source is the request that met it: client, poll, probe, boot, reverify or subscription. status is the HTTP status, or the gRPC code. Each opens or joins the provider's refusal episode (smartrouter_provider_refusal_episode).",
+	}, []string{"spec", "apiInterface", "provider", "url", "source", "status"}), PanicOnRegisterFailure, AliasProviderEndpointID)
+	m.providerRefusalEpisode = registerAliased(registerer, prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "smartrouter_provider_refusal_episode",
+		Help: "1 while a provider's refusal episode is open (state=open), and while one of its probes was refused in that episode (state=escalated). The series exists only while it is true. key_owner is the provider's configured key-owner: magma, customer or unknown. The warning alert reads state=open, the critical one state=escalated.",
+	}, []string{"spec", "apiInterface", "provider", "key_owner", "state"}), PanicOnRegisterFailure, AliasProviderEndpointID)
 	m.incidentNodeResultsTotalMetric = registerAliased(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "smartrouter_node_results_total",
 		Help: "Client reads an RPC endpoint answered with a result rather than a node error. Not counted: a stateful request (a write, broadcast to every provider), the router's own health check, and an attempt that got no answer.",
@@ -660,9 +724,9 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 		Help: "Cross-pod sticky-session claim resolutions by outcome. " +
 			"local_hit: answered from this pod's confirmed table, no round trip. " +
 			"adopted: routed by a live claim read from the registry rather than one held in memory — normally another pod's, the signal that cross-pod stickiness is doing its job, and zero here on a multi-replica fleet means it is wired but never firing; a pod also reads back its own claim after dropping its local copy (see invalidated). " +
-			"claimed: this pod's write created the claim. " +
-			"lost_race: a peer's claim was already live and named a DIFFERENT upstream, so this pod adopted it. " +
-			"(A peer claim naming the same upstream this pod would have picked is indistinguishable from winning, and counts as claimed.) " +
+			"claimed: this pod's write created the claim, so the sum over a fleet's pods is the number of claims made. " +
+			"lost_race: this pod found no live claim and wrote one, but a peer's write landed first, so this pod adopted the peer's claim, whichever upstream it names. " +
+			"(A cache server too old to report whether a write created the claim leaves only the upstream names to compare; a peer's claim naming the upstream this pod picked then counts as claimed.) " +
 			"no_candidate: this pod had no upstream to offer, which is a pairing problem rather than a registry one. " +
 			"invalidated: a local claim was dropped because its upstream could not serve here; a climbing series means claims outlive the upstreams they name. " +
 			"error: the claim could not be established, and the request was failed rather than served off an unverified pin.",
@@ -673,7 +737,7 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 	}, csmStateLabels))
 	m.endpointServingTier = registerOrReuse(registerer, prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "smartrouter_endpoint_serving_tier",
-		Help: "Which provider tier an endpoint is serving from: 2=primaries, 1=DEGRADED (backups only), 0=DARK (no healthy providers). Since MAG-2525 a dark chain no longer crash-loops, so this gauge — not pod restarts — is the signal that a chain cannot serve. While a chain is dark, at boot or after the epoch re-verifier demoted its last provider, its providers are retried from ~2s (doubling to a 3m ceiling). Size alert windows for the 3m ceiling.",
+		Help: "Which provider tier an endpoint is serving from: 2=primaries, 1=DEGRADED (backups only), 0=DARK (no healthy providers). Since MAG-2525 a dark chain no longer crash-loops, so this gauge — not pod restarts — is the signal that a chain cannot serve. While a chain is dark, at boot or after the periodic re-verifier demoted its last provider, its providers are retried from ~2s (doubling to a 3m ceiling). Size alert windows for the 3m ceiling.",
 	}, csmStateLabels))
 	m.specLockEnforced = registerOrReuse(registerer, prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "smartrouter_spec_lock_enforced",
@@ -705,11 +769,11 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 	}, []string{"reason"}))
 	m.providerVerificationFailed = registerAliased(registerer, prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "smartrouter_provider_verification_failed",
-		Help: "While a configured provider is failing a verification: the unix time in seconds the failure started, labelled with the check it fails. A provider that moves to another check in the same scope and service keeps its start. scope=provider: the provider is out of the pairing (failed at boot, or demoted by the epoch re-verifier). scope=service: the provider still serves but lost one add-on or extension (service) to that check; service=websocket: it serves no subscriptions, every ws(s) url refused or none configured (check missing-url). scope=url: the provider still serves but one of its node urls was refused, whole (no service) or for one service another url still serves; a refused ws(s) url is service=websocket. scope=none: a check the spec gives severity Warning is failing, and nothing was switched off. severity: Fail when the failure takes an http(s) url or the provider out, PartialFail when it switches off only that service (a ws(s) url carries only the websocket), Warning when it switches off nothing. The series exists only while the failure lasts. check is the spec verification's name, or latest-block, unsupported-addon, connect, config, missing-url, not-run, rate-limited, unknown. A failing provider, service or url (not missing-url, which only a config change fixes) is retried from --verification-retry-delay (30s), doubling to --verification-retry-max-delay (15m), and from 2s doubling to 3m while its chain is dark; a Warning check is re-checked every 15m epoch. Size alert windows above 15m.",
+		Help: "While a configured provider is failing a verification: the unix time in seconds the failure started, labelled with the check it fails. A provider that moves to another check in the same scope and service keeps its start. scope=provider: the provider is out of the pairing (failed at boot, or demoted by the periodic re-verifier). scope=service: the provider still serves but lost one add-on or extension (service) to that check; service=websocket: it serves no subscriptions, every ws(s) url refused or none configured (check missing-url). scope=url: the provider still serves but one of its node urls was refused, whole (no service) or for one service another url still serves; a refused ws(s) url is service=websocket. scope=none: a check the spec gives severity Warning is failing, and nothing was switched off. severity: Fail when the failure takes an http(s) url or the provider out, PartialFail when it switches off only that service (a ws(s) url carries only the websocket), Warning when it switches off nothing. The series exists only while the failure lasts. check is the spec verification's name, or latest-block, unsupported-addon, connect, config, missing-url, not-run, rate-limited, unknown. A failing provider, service or url is retried from --verification-retry-delay (30s), doubling to --verification-retry-max-delay (15m), and from 2s doubling to 3m while its chain is dark; a Warning check is re-checked on the independent full verification schedule. Not retried: missing-url, and a provider out of the pairing for config, or for unsupported-addon with no other url to retry. Only a config change fixes those, and the router reads its config once, at boot, so their series last until a restart; the full verification pass still re-checks them. Size alert windows for the configured interval and jitter.",
 	}, verificationFailureLabels), PanicOnRegisterFailure, AliasProviderEndpointID)
 	m.verificationCheckFailures = registerAliased(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "smartrouter_provider_verification_check_failures_total",
-		Help: "Failed verification check runs, one per run that failed. Labels as smartrouter_provider_verification_failed: scope=provider when the failure costs the whole provider, scope=service when it costs one add-on or extension (service), scope=url when it costs one node url, scope=none when it costs nothing (severity Warning). A failing provider, service or url is re-run on its retry backoff (30s doubling to 15m, by default) and on every 15m epoch, so each failure appears at that cadence. A rate-limited run is inconclusive and not counted, and a missing websocket url (check missing-url) ran nothing.",
+		Help: "Failed verification check runs, one per run that failed. Labels as smartrouter_provider_verification_failed: scope=provider when the failure costs the whole provider, scope=service when it costs one add-on or extension (service), scope=url when it costs one node url, scope=none when it costs nothing (severity Warning). A failing provider, service or url is re-run on its retry backoff (30s doubling to 15m, by default) and on each independent full verification pass; a provider out of the pairing for its configuration alone (config, or unsupported-addon with no other url to retry) only on the full pass. A rate-limited run is inconclusive and not counted, and a missing websocket url (check missing-url) ran nothing.",
 	}, verificationFailureLabels), PanicOnRegisterFailure, AliasProviderEndpointID)
 
 	// =========================================================================
@@ -783,6 +847,14 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 		Name: "smartrouter_customer_requests_failed_total",
 		Help: "Client requests that ended in an error to the client, by the caller's customer-id header. Success rate = 1 - failed / smartrouter_customer_requests_total.",
 	}, customerRequestLabels))
+	// The per-request outcome counter (Part I R-D, MAG-5250): one increment per client request, by
+	// the class of the reply the client got, from R-D's closed list. It sits beside the two families
+	// above, which keep their meaning; whether they are retired, kept or dual-written is a release
+	// step (R-D).
+	m.requestsOutcomeTotal = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "smartrouter_requests_outcome_total",
+		Help: `Client requests, once each, by the class of the reply the client got (Part I R-D). outcome="answer": a node's answer, a null or empty one or a cache hit included, and a forwarded not-found reply (not_found="true"). caller_error and over_limit: the caller's own mistake (C2), outside the success rate. cannot_serve, throttled, provider_fault, access_refused, unknown: the node reply's class (C3 other than not found, C4, C5, C6, unrecognised), failures. router:<code>: the router's own reply; router:REQUEST_REFUSED and router:CLIENT_RATE_LIMITED refuse the client's own request and are outside the success rate, the others are failures. write_outcome: the write's Router-Write-Outcome, none on a read. client_gone="true": the client hung up first, outside the success rate. method="unparsed": refused before the method could be read, or a gRPC call the listener's gate refused for a method the spec does not list. Success rate = answer / (answer + failures). Cross-validated, subscribe and unsubscribe requests are not counted here, nor a gRPC subscription the gate refuses; a cross-validated request refused because only the caller's own cross-validation headers make it impossible is counted router:REQUEST_REFUSED, and a WebSocket frame over its connection's rate limit is counted router:CLIENT_RATE_LIMITED, whatever it holds.`,
+	}, []string{"spec", "apiInterface", "customer", "method", "outcome", "write_outcome", "write", "not_found", "client_gone"}))
 	m.customerEndToEndLatency = registerOrReuse(registerer, prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "smartrouter_customer_end_to_end_latency_milliseconds",
 		Help:    "End-to-end latency of successful client requests in milliseconds, by the caller's customer-id header. Use histogram_quantile() for percentiles.",
@@ -940,13 +1012,13 @@ func boolGauge(b bool) float64 {
 }
 
 // incForEveryProvider counts one event on vec for every provider configured with endpointID, on
-// the {spec, apiInterface, endpoint_id, <vec's fourth label>} series.
-func (m *SmartRouterMetricsManager) incForEveryProvider(vec *prometheus.CounterVec, spec, apiInterface, endpointID, value string) {
+// the {spec, apiInterface, endpoint_id, values...} series: values are vec's labels after those three.
+func (m *SmartRouterMetricsManager) incForEveryProvider(vec *prometheus.CounterVec, spec, apiInterface, endpointID string, values ...string) {
 	if vec == nil {
 		return
 	}
 	for _, providerName := range m.resolveProviderNames(endpointID) {
-		incCounter(vec, spec, apiInterface, providerName, value)
+		incCounter(vec, append([]string{spec, apiInterface, providerName}, values...)...)
 	}
 }
 
@@ -1239,7 +1311,7 @@ func (m *SmartRouterMetricsManager) AddEndpointRelayServiced(spec, apiInterface,
 	if m == nil {
 		return
 	}
-	incCounter(m.endpointTotalRelaysServiced, spec, apiInterface, endpointID, m.normalizeMethodLabel(spec, function))
+	incCounter(m.endpointTotalRelaysServiced, spec, apiInterface, endpointID, m.normalizeMethodLabelFor(spec, apiInterface, function))
 }
 
 // AddEndpointRelayCancelled increments the cancelled counter for an endpoint and function.
@@ -1249,7 +1321,7 @@ func (m *SmartRouterMetricsManager) AddEndpointRelayCancelled(spec, apiInterface
 	if m == nil {
 		return
 	}
-	incCounter(m.endpointTotalCancelled, spec, apiInterface, endpointID, m.normalizeMethodLabel(spec, function))
+	incCounter(m.endpointTotalCancelled, spec, apiInterface, endpointID, m.normalizeMethodLabelFor(spec, apiInterface, function))
 }
 
 // AddEndpointRelayErrored increments the error counter for an endpoint and function
@@ -1257,7 +1329,7 @@ func (m *SmartRouterMetricsManager) AddEndpointRelayErrored(spec, apiInterface, 
 	if m == nil {
 		return
 	}
-	incCounter(m.endpointTotalErrored, spec, apiInterface, endpointID, m.normalizeMethodLabel(spec, function))
+	incCounter(m.endpointTotalErrored, spec, apiInterface, endpointID, m.normalizeMethodLabelFor(spec, apiInterface, function))
 }
 
 // SetEndpointEndToEndLatency observes a latency sample for an endpoint and function
@@ -1265,7 +1337,7 @@ func (m *SmartRouterMetricsManager) SetEndpointEndToEndLatency(spec, apiInterfac
 	if m == nil {
 		return
 	}
-	observeHistogram(m.endpointEndToEndLatency, latencyMs, spec, apiInterface, endpointID, m.normalizeMethodLabel(spec, function))
+	observeHistogram(m.endpointEndToEndLatency, latencyMs, spec, apiInterface, endpointID, m.normalizeMethodLabelFor(spec, apiInterface, function))
 }
 
 // AddEndpointInFlightRequest increments the in-flight counter for an endpoint and function
@@ -1273,7 +1345,7 @@ func (m *SmartRouterMetricsManager) AddEndpointInFlightRequest(spec, apiInterfac
 	if m == nil {
 		return
 	}
-	addGauge(m.endpointInFlight, 1, spec, apiInterface, endpointID, m.normalizeMethodLabel(spec, function))
+	addGauge(m.endpointInFlight, 1, spec, apiInterface, endpointID, m.normalizeMethodLabelFor(spec, apiInterface, function))
 }
 
 // SubEndpointInFlightRequest decrements the in-flight counter for an endpoint and function
@@ -1281,7 +1353,7 @@ func (m *SmartRouterMetricsManager) SubEndpointInFlightRequest(spec, apiInterfac
 	if m == nil {
 		return
 	}
-	addGauge(m.endpointInFlight, -1, spec, apiInterface, endpointID, m.normalizeMethodLabel(spec, function))
+	addGauge(m.endpointInFlight, -1, spec, apiInterface, endpointID, m.normalizeMethodLabelFor(spec, apiInterface, function))
 }
 
 // AddEndpointFetchLatestFail increments the failed latest-block fetch counter
@@ -1440,7 +1512,7 @@ func (m *SmartRouterMetricsManager) resolveProviderName(urlOrName string) string
 // via RecordRouterEndToEndLatency from SendParsedRelay, which captures the full
 // request duration including provider selection overhead, not just the network hop.
 func (m *SmartRouterMetricsManager) recordRelayOutcome(spec, apiInterface, endpointID, function string, success bool, latencyMs float64) {
-	function = m.normalizeMethodLabel(spec, function)
+	function = m.normalizeMethodLabelFor(spec, apiInterface, function)
 	if !success {
 		incCounter(m.routerTotalErrored, spec, apiInterface, function)
 		m.AddEndpointRelayErrored(spec, apiInterface, endpointID, function)
@@ -1458,7 +1530,7 @@ func (m *SmartRouterMetricsManager) RecordRouterEndToEndLatency(spec, apiInterfa
 	if m == nil {
 		return
 	}
-	observeHistogram(m.routerEndToEndLatency, latencyMs, spec, apiInterface, m.normalizeMethodLabel(spec, function))
+	observeHistogram(m.routerEndToEndLatency, latencyMs, spec, apiInterface, m.normalizeMethodLabelFor(spec, apiInterface, function))
 }
 
 // =============================================================================
@@ -1504,9 +1576,9 @@ func (m *SmartRouterMetricsManager) RecordDirectRelayEnd(spec, apiInterface, end
 	// recorders normalize without observing and a batch is counted exactly once.
 	// A cancelled relay never completed, so it is not observed.
 	if outcome != RelayOutcomeCancelled {
-		m.observeBatchSize(spec, apiInterface, function)
+		m.observeBatchSizeFor(spec, apiInterface, function)
 	}
-	function = m.normalizeMethodLabel(spec, function)
+	function = m.normalizeMethodLabelFor(spec, apiInterface, function)
 
 	m.SubEndpointInFlightRequest(spec, apiInterface, endpointID, function)
 
@@ -1555,8 +1627,8 @@ func (m *SmartRouterMetricsManager) RecordCacheHitRequest(spec, apiInterface, fu
 	}
 	// Cache hits bypass RecordDirectRelayEnd entirely, so this path observes the batch
 	// size itself — otherwise cached batch traffic would be missing from the histogram.
-	m.observeBatchSize(spec, apiInterface, function)
-	function = m.normalizeMethodLabel(spec, function)
+	m.observeBatchSizeFor(spec, apiInterface, function)
+	function = m.normalizeMethodLabelFor(spec, apiInterface, function)
 
 	m.incRequestGroup(true, relay, spec, apiInterface, "Cached", function)
 }
@@ -1656,15 +1728,44 @@ func (m *SmartRouterMetricsManager) RecordTrackerGateSkip(spec, apiInterface, en
 // Fans out across every provider sharing the URL, the same way RecordBlockFetch does, so the
 // per-provider view reflects the real load each of them puts on that upstream.
 //
-// Counted at the transport chokepoint (EndpointPoller.sendRawRequest), so it reflects requests
-// the node actually received — not poll ticks. A tick suppressed by the relay traffic gate
-// sends nothing and is therefore not counted, which is the point: this is the series that
-// makes a traffic reduction provable.
+// Counted at the transport chokepoint (EndpointPoller.sendRawRequest), so it reflects the
+// requests the tracker tried on its connection, failed ones included — not poll ticks. A tick
+// suppressed by the relay traffic gate sends nothing and is therefore not counted, which is the
+// point: this is the series that makes a traffic reduction provable. Some requests counted failed
+// never reached the network (see sendRawRequest): the router failed them itself.
 func (m *SmartRouterMetricsManager) RecordTrackerRequest(spec, apiInterface, endpointID, kind string) {
 	if m == nil {
 		return
 	}
 	m.incForEveryProvider(m.endpointTrackerRequests, spec, apiInterface, endpointID, kind)
+}
+
+// InternalOperationReflection is the operation label of the router's gRPC method-definition
+// work on rpc_endpoint_internal_operations_total. The tracker's operations are its request kinds,
+// TrackerRequestKindLatestBlock and TrackerRequestKindBlockHash.
+const InternalOperationReflection = "reflection"
+
+// RecordInternalOperation records ONE chain-tracker request or gRPC reflection session the router
+// sent or tried on an upstream on its own behalf, success when err is nil, fanned out across every
+// provider sharing the URL like RecordTrackerRequest.
+func (m *SmartRouterMetricsManager) RecordInternalOperation(spec, apiInterface, endpointID, operation string, err error) {
+	if m == nil {
+		return
+	}
+	outcome := "success"
+	if err != nil {
+		outcome = "failed"
+	}
+	m.incForEveryProvider(m.endpointInternalOperations, spec, apiInterface, endpointID, operation, outcome)
+}
+
+// RecordGRPCRequestBlockUnread records ONE client gRPC request whose block could not be read for
+// want of a method definition, with the reason.
+func (m *SmartRouterMetricsManager) RecordGRPCRequestBlockUnread(spec, apiInterface, reason string) {
+	if m == nil {
+		return
+	}
+	incCounter(m.routerGRPCRequestBlockUnread, spec, apiInterface, reason)
 }
 
 // =============================================================================
@@ -1683,7 +1784,54 @@ func (m *SmartRouterMetricsManager) SetRelayNodeErrorMetric(chainId string, apiI
 	if m == nil {
 		return
 	}
-	incCounter(m.incidentNodeErrorsTotalMetric, chainId, apiInterface, providerAddress, m.normalizeMethodLabel(chainId, method))
+	incCounter(m.incidentNodeErrorsTotalMetric, chainId, apiInterface, providerAddress, m.normalizeMethodLabelFor(chainId, apiInterface, method))
+}
+
+// SetProviderRefusalMetric counts one reply in which a provider refused the router itself, HTTP 401,
+// 402 or 403 (rulebook class C6, MAG-5248 item 1), on smartrouter_provider_refusals_total.
+func (m *SmartRouterMetricsManager) SetProviderRefusalMetric(chainId string, apiInterface string, providerAddress string, status int) {
+	if m == nil {
+		return
+	}
+	incCounter(m.providerRefusalsTotalMetric, chainId, apiInterface, providerAddress, strconv.Itoa(status))
+}
+
+// RecordProviderAccessRefused counts one reply in which the node url endpointURL of provider refused
+// the router itself, on smartrouter_provider_access_refused_total (rulebook Part I R-I, MAG-6269).
+// source is client, poll, probe, boot, reverify or subscription; status the HTTP status, or the gRPC
+// code, as text.
+func (m *SmartRouterMetricsManager) RecordProviderAccessRefused(spec, apiInterface, provider, endpointURL, source, status string) {
+	if m == nil {
+		return
+	}
+	m.lock.RLock()
+	fingerprint, ok := m.urlFingerprints[endpointURL]
+	m.lock.RUnlock()
+	if !ok {
+		fingerprint = URLFingerprint(endpointURL)
+	}
+	incCounter(m.providerAccessRefusedTotal, spec, apiInterface, provider, fingerprint, source, status)
+}
+
+// The states of smartrouter_provider_refusal_episode.
+const (
+	RefusalEpisodeOpen      = "open"
+	RefusalEpisodeEscalated = "escalated"
+)
+
+// SetProviderRefusalEpisode publishes a provider's refusal episode: state=open is 1 while open is
+// true, state=escalated while escalated is; a state that is false has no series (MAG-6269).
+func (m *SmartRouterMetricsManager) SetProviderRefusalEpisode(spec, apiInterface, provider, keyOwner string, open, escalated bool) {
+	if m == nil || m.providerRefusalEpisode == nil {
+		return
+	}
+	for state, on := range map[string]bool{RefusalEpisodeOpen: open, RefusalEpisodeEscalated: escalated && open} {
+		if on {
+			m.providerRefusalEpisode.WithLabelValues(spec, apiInterface, provider, keyOwner, state).Set(1)
+		} else {
+			m.providerRefusalEpisode.DeleteLabelValues(spec, apiInterface, provider, keyOwner, state)
+		}
+	}
 }
 
 // SetRelayNodeResultMetric counts one client read an endpoint answered with a result, on
@@ -1693,14 +1841,14 @@ func (m *SmartRouterMetricsManager) SetRelayNodeResultMetric(chainId string, api
 	if m == nil {
 		return
 	}
-	incCounter(m.incidentNodeResultsTotalMetric, chainId, apiInterface, providerAddress, m.normalizeMethodLabel(chainId, method))
+	incCounter(m.incidentNodeResultsTotalMetric, chainId, apiInterface, providerAddress, m.normalizeMethodLabelFor(chainId, apiInterface, method))
 }
 
 func (m *SmartRouterMetricsManager) RecordCacheResult(chainId, apiInterface, method, cacheTier, outcome string, latencyMs float64) {
 	if m == nil {
 		return
 	}
-	method = m.normalizeMethodLabel(chainId, method)
+	method = m.normalizeMethodLabelFor(chainId, apiInterface, method)
 	incCounter(m.cacheRequestsTotalMetric, chainId, apiInterface, method, cacheTier)
 	if outcome == CacheOutcomeHit {
 		incCounter(m.cacheSuccessTotalMetric, chainId, apiInterface, method, cacheTier)
@@ -1730,7 +1878,7 @@ func (m *SmartRouterMetricsManager) RecordCacheWriteSkipped(chainId, apiInterfac
 	if m == nil {
 		return
 	}
-	incCounter(m.cacheWriteSkippedTotalMetric, chainId, apiInterface, m.normalizeMethodLabel(chainId, method), reason)
+	incCounter(m.cacheWriteSkippedTotalMetric, chainId, apiInterface, m.normalizeMethodLabelFor(chainId, apiInterface, method), reason)
 }
 
 // RecordCacheEntryWritten observes the body size of a reply handed to the cache backend.
@@ -1738,14 +1886,14 @@ func (m *SmartRouterMetricsManager) RecordCacheEntryWritten(chainId, apiInterfac
 	if m == nil {
 		return
 	}
-	observeHistogram(m.cacheEntryBytesHistogram, float64(bodyBytes), chainId, apiInterface, m.normalizeMethodLabel(chainId, method))
+	observeHistogram(m.cacheEntryBytesHistogram, float64(bodyBytes), chainId, apiInterface, m.normalizeMethodLabelFor(chainId, apiInterface, method))
 }
 
 func (m *SmartRouterMetricsManager) RecordIncidentRetry(chainId string, apiInterface string, method string, count uint64, success bool) {
 	if m == nil {
 		return
 	}
-	method = m.normalizeMethodLabel(chainId, method)
+	method = m.normalizeMethodLabelFor(chainId, apiInterface, method)
 	observeHistogram(m.incidentRetryAttemptsHistogram, float64(count), chainId, apiInterface, method)
 	incOutcome(m.incidentRetriesTotalMetric, m.incidentRetriesSuccessMetric, m.incidentRetriesFailedMetric, success, chainId, apiInterface, method)
 }
@@ -1754,7 +1902,7 @@ func (m *SmartRouterMetricsManager) RecordIncidentConsistency(chainId string, ap
 	if m == nil {
 		return
 	}
-	method = m.normalizeMethodLabel(chainId, method)
+	method = m.normalizeMethodLabelFor(chainId, apiInterface, method)
 	incOutcome(m.incidentConsistencyTotalMetric, m.incidentConsistencySuccessMetric, m.incidentConsistencyFailedMetric, success, chainId, apiInterface, method)
 }
 
@@ -1762,7 +1910,7 @@ func (m *SmartRouterMetricsManager) RecordIncidentHedgeResult(chainId string, ap
 	if m == nil {
 		return
 	}
-	method = m.normalizeMethodLabel(chainId, method)
+	method = m.normalizeMethodLabelFor(chainId, apiInterface, method)
 	observeHistogram(m.incidentHedgeAttemptsHistogram, float64(count), chainId, apiInterface, method)
 	incOutcome(m.incidentHedgeTotalMetric, m.incidentHedgeSuccessMetric, m.incidentHedgeFailedMetric, success, chainId, apiInterface, method)
 }
@@ -1771,7 +1919,7 @@ func (m *SmartRouterMetricsManager) SetCrossValidationMetric(chainId, apiInterfa
 	if m == nil {
 		return
 	}
-	method = m.normalizeMethodLabel(chainId, method)
+	method = m.normalizeMethodLabelFor(chainId, apiInterface, method)
 	incOutcome(m.crossValidationRequestsTotalMetric, m.crossValidationSuccessTotalMetric, m.crossValidationFailedTotalMetric, success, chainId, apiInterface, method)
 	for _, provider := range agreeingProviders {
 		incCounter(m.crossValidationProviderAgreementsTotalMetric, chainId, apiInterface, method, provider)
@@ -1795,7 +1943,7 @@ func (m *SmartRouterMetricsManager) SetCrossValidationMismatchMetric(chainId, ap
 	if group == "" {
 		group = common.DefaultProviderGroup
 	}
-	incCounter(m.crossValidationMismatchTotalMetric, chainId, apiInterface, m.normalizeMethodLabel(chainId, method), group, finality)
+	incCounter(m.crossValidationMismatchTotalMetric, chainId, apiInterface, m.normalizeMethodLabelFor(chainId, apiInterface, method), group, finality)
 }
 
 // SetCrossValidationFailureMetric records one cross-validation failure broken down by reason. reason is one
@@ -1808,7 +1956,7 @@ func (m *SmartRouterMetricsManager) SetCrossValidationFailureMetric(chainId, api
 	if m == nil || reason == "" {
 		return
 	}
-	incCounter(m.crossValidationFailuresTotalMetric, chainId, apiInterface, m.normalizeMethodLabel(chainId, method), reason)
+	incCounter(m.crossValidationFailuresTotalMetric, chainId, apiInterface, m.normalizeMethodLabelFor(chainId, apiInterface, method), reason)
 }
 
 // SetCrossValidationStragglerMetric records how a cross-validation straggler resolved (MAG-2187): a
@@ -1821,7 +1969,7 @@ func (m *SmartRouterMetricsManager) SetCrossValidationStragglerMetric(chainId, a
 	if m == nil || outcome == "" {
 		return
 	}
-	incCounter(m.crossValidationStragglerTotalMetric, chainId, apiInterface, m.normalizeMethodLabel(chainId, method), outcome)
+	incCounter(m.crossValidationStragglerTotalMetric, chainId, apiInterface, m.normalizeMethodLabelFor(chainId, apiInterface, method), outcome)
 }
 
 // SetCrossValidationRecordDroppedMetric records one structured compliance record (MAG-2787) lost
@@ -2256,21 +2404,68 @@ func (m *SmartRouterMetricsManager) SetCSMReportedProvidersCount(chainId, apiInt
 // request's final outcome in Success. It does not touch the per-endpoint families: those are
 // per attempt and owned by RecordDirectRelayEnd, and counting them here too would double count.
 //
-// Not counted: a request the router could not parse (no method — it never reached a chain call),
-// and each push on an open subscription (the subscribe request itself is counted).
+// It also counts the request on smartrouter_requests_outcome_total by the outcome the router set
+// (countRequestOutcome, MAG-5250).
+//
+// Not counted on the customer families: a request the router could not parse (no method — it never
+// reached a chain call), and each push on an open subscription (the subscribe request itself is
+// counted).
 func (m *SmartRouterMetricsManager) SetRelayMetrics(relayMetric *RelayMetrics, err error) {
-	if m == nil || relayMetric == nil || relayMetric.ApiMethod == "" || relayMetric.ApiMethod == SubscriptionDeliveryMethod {
+	if m == nil || relayMetric == nil || relayMetric.ApiMethod == SubscriptionDeliveryMethod {
 		return
 	}
 	spec, apiInterface := relayMetric.ChainID, relayMetric.APIType
+	if relayMetric.ApiMethod == "" {
+		m.countRequestOutcome(relayMetric, m.customerLabelWithoutAdmitting(spec, relayMetric.ProjectHash))
+		return
+	}
+	// One normalisation per request: it admits the customer into the per-spec budget, or counts one
+	// overflow, for every family that counts the request.
 	customer := m.normalizeCustomerLabel(spec, relayMetric.ProjectHash)
-	method := m.normalizeMethodLabel(spec, relayMetric.ApiMethod)
+	m.countRequestOutcome(relayMetric, customer)
+	method := m.normalizeMethodLabelFor(spec, apiInterface, relayMetric.ApiMethod)
 	incCounter(m.customerRequestsTotal, spec, apiInterface, customer, method)
 	if !relayMetric.Success {
 		incCounter(m.customerRequestsFailed, spec, apiInterface, customer, method)
 		return
 	}
 	observeHistogram(m.customerEndToEndLatency, float64(relayMetric.Latency), spec, apiInterface, customer)
+}
+
+// countRequestOutcome counts the request once on smartrouter_requests_outcome_total (Part I R-D):
+// under the outcome the router set, with the write's outcome, whether the reply is a forwarded
+// not-found reply and whether the client hung up first. customer is the request's label, already
+// normalised (SetRelayMetrics). method is normalised as on smartrouter_customer_requests_total,
+// except an unlisted api named by URL, which is DefaultMethodRedacted, and a request refused before
+// its method could be read, which is UnparsedRequestMethod, or its RefusedMethod when the router
+// refused it after reading a method the chain spec lists. A request with no outcome, or one outside
+// R-D's closed list, is not counted.
+func (m *SmartRouterMetricsManager) countRequestOutcome(relayMetric *RelayMetrics, customer string) {
+	outcome := relayMetric.Outcome
+	if !requestOutcomes[outcome] {
+		return
+	}
+	spec, apiInterface := relayMetric.ChainID, relayMetric.APIType
+	var method string
+	switch {
+	case relayMetric.ApiMethod == "" && relayMetric.RefusedMethod != "":
+		method = m.normalizeMethodLabelFor(spec, apiInterface, relayMetric.RefusedMethod)
+	case relayMetric.ApiMethod == "":
+		method = UnparsedRequestMethod
+	case relayMetric.MethodWithheld:
+		method = DefaultMethodRedacted
+	default:
+		method = m.normalizeMethodLabelFor(spec, apiInterface, relayMetric.ApiMethod)
+	}
+	writeOutcome := relayMetric.WriteOutcome
+	switch writeOutcome {
+	case WriteOutcomeAccepted, WriteOutcomeRejected, WriteOutcomeNotSent, WriteOutcomeUnknown:
+	default:
+		writeOutcome = WriteOutcomeNone
+	}
+	notFound := relayMetric.NotFound && outcome == RequestOutcomeAnswer
+	incCounter(m.requestsOutcomeTotal, spec, apiInterface, customer, method, string(outcome), writeOutcome,
+		strconv.FormatBool(relayMetric.Write), strconv.FormatBool(notFound), strconv.FormatBool(relayMetric.ClientGone))
 }
 
 // SetBuildInfo publishes smartrouter_build_info{version, commit, spec_version} = 1. A second call

@@ -39,6 +39,56 @@ func TestSourceMustBeAPinnedDefinitionOnTheAllowlist(t *testing.T) {
 		"https://github.com/blockfrost/openapi/tree/v0.1.93/src/responses/errors":                         "",
 		"https://github.com/blockfrost/openapi/blob/master/src/responses/errors/404.yaml":                 "not a tag or commit",
 		"https://blockfrost.dev/start-building/errors":                                                    "not on the router's allowlist",
+		"https://github.com/paritytech/polkadot-sdk/blob/ab6dc25243abd566abec27f3024e80b104759edc/x.rs":   "",
+		"https://github.com/paritytech/substrate-api-sidecar/tree/v20.14.1/src/services/transaction":      "",
+		"https://github.com/paritytech/polkadot-sdk/blob/polkadot-v1.26.0/x.rs":                           "",                    // the version tag on the same commit as polkadot-stable2611
+		"https://github.com/paritytech/polkadot-sdk/tree/polkadot-stable2506/substrate/client/rpc-api":    "not a tag or commit", // no version number in the name: cite its polkadot-vX.Y.Z tag or commit
+		"https://github.com/paritytech/substrate-api-sidecar/tree/master/src/services/transaction":        "not a tag or commit",
+		"https://github.com/IntersectMBO/cardano-ledger/blob/cardano-ledger-conway-1.20.0.0/x.hs":         "",
+		"https://github.com/IntersectMBO/cardano-ledger/tree/master/eras/conway":                          "not a tag or commit",
+		"https://github.com/stellar/stellar-horizon/blob/v30.0.1/internal/codes/main.go#L65-L66":          "",
+		"https://github.com/stellar/stellar-horizon/tree/master/internal/codes":                           "not a tag or commit",
+		"https://github.com/tezos/tezos-mirror/blob/39d08eeeb69828966bfa4eba86d7c9aa6bf759a6/src/x.ml":    "", // octez-v26.0's commit
+		"https://github.com/tezos/tezos-mirror/blob/master/src/x.ml":                                      "is not a commit",
+		"https://github.com/tezos/tezos-mirror/blob/v2222.2/src/x.ml":                                     "is not a commit",               // one of the test mirror's tags: a version number, no release
+		"https://github.com/tezos/tezos-mirror/blob/octez-v26.0/src/x.ml":                                 "is not a commit",               // a release's tag, but the mirror's tags are not trusted: cite its commit
+		"https://github.com/Tezos/Tezos-Mirror/blob/39d08ee/src/x.ml":                                     "",                              // a short commit, the origin in any case
+		"https://gitlab.com/tezos/tezos/-/blob/octez-v26.0/src/x.ml":                                      "not on the router's allowlist", // Octez's own GitLab: cite the mirror
+		"https://github.com/ethereum/go-ethereum/blob/v1.17.11/core/txpool/validation.go#L262":            "",
+		"https://github.com/ethereum/go-ethereum/blob/8f1cb1550562e2066276b9b815af025758e03926/x.go":      "", // v1.17.11's commit
+		"https://github.com/ethereum/go-ethereum/blob/master/core/txpool/validation.go":                   "not a tag or commit",
+		"https://github.com/0xPolygon/bor/blob/v2.11.2/core/txpool/validation.go#L146":                    "",
+		"https://github.com/maticnetwork/bor/blob/v2.11.2/core/txpool/validation.go":                      "not on the router's allowlist", // bor's former organisation: cite 0xPolygon
+		"https://github.com/bnb-chain/bsc/blob/v1.8.2/core/txpool/validation.go":                          "",
+		"https://github.com/ethereum-optimism/op-geth/blob/v1.101702.3/core/txpool/validation.go":         "",
+		"https://github.com/erigontech/erigon/blob/v3.8.3/rpc/jsonrpc/send_transaction.go#L60":            "",
+		"https://github.com/ledgerwatch/erigon/blob/v2.60.10/x.go":                                        "not on the router's allowlist", // Erigon's former organisation: cite erigontech
+		"https://github.com/tronprotocol/java-tron/blob/GreatVoyage-v4.8.2.4/x.java":                      "",                              // java-tron's release tags carry the version
+		"https://github.com/tronprotocol/java-tron/tree/develop/framework":                                "not a tag or commit",
+		"https://github.com/ava-labs/avalanchego/blob/v1.15.3/vms/platformvm/service.go":                  "",
+		"https://github.com/filecoin-project/lotus/blob/v1.39.1/api/api_errors.go#L22-L33":                "",
+		"https://github.com/filecoin-project/lotus/blob/miner/v1.39.1/api/api_errors.go":                  "not a tag or commit", // the miner's tags hold a slash: cite the node's v1.39.1
+		"https://github.com/stellar/stellar-rpc/blob/v30.0.1/x.go":                                        "",
+		"https://github.com/stellar/soroban-rpc/blob/v21.0.0/x.go":                                        "not on the router's allowlist", // stellar-rpc's former name
+		"https://github.com/aptos-labs/aptos-core/blob/aptos-node-v1.50.1/api/types/src/error.rs":         "",
+		"https://github.com/AntelopeIO/spring/blob/v1.2.2/x.hpp":                                          "", // nodeos
+		"https://github.com/multiversx/mx-chain-proxy-go/blob/v1.5.4/api/errors/errors.go":                "",
+		"https://github.com/NethermindEth/nethermind/blob/1.37.2/src/Nethermind/x.cs":                     "", // Nethermind's tags carry no v
+		"https://github.com/NethermindEth/nethermind/tree/master/src/Nethermind":                          "not a tag or commit",
+		"https://github.com/dominant-strategies/go-quai/blob/v0.57.1/core/error.go#L95":                   "", // Quai's node, geth's words
+		"https://github.com/onflow/flow-evm-gateway/blob/v1.5.8/storage/pebble/storage.go#L36-L48":        "", // Flow's EVM JSON-RPC server
+		"https://github.com/aleo-labs-protocol/snarkOS/blob/v5.1.1/node/rest/src/routes.rs#L525":          "",
+		"https://github.com/aleo-labs-protocol/snarkVM/blob/v5.1.0/ledger/src/get.rs#L245-L277":           "",
+		"https://github.com/ProvableHQ/snarkOS/blob/v5.1.1/node/rest/src/routes.rs":                       "not on the router's allowlist", // snarkOS's former organisation
+		"https://github.com/LFDT-Lineth/lineth-monorepo/blob/v4.0-rc17.0/x.kt":                            "",
+		"https://github.com/Consensys/linea-monorepo/blob/v4.0-rc17.0/x.kt":                               "not on the router's allowlist", // the monorepo's former name
+		"https://github.com/wemixarchive/go-wemix/blob/w0.11.0/core/types/transaction_signing.go#L34":     "",
+		"https://github.com/stacks-network/stacks-core/blob/4.1.0/stackslib/src/x.rs":                     "",
+		"https://github.com/blockstack/stacks-blockchain/blob/2.5.0.0.7/x.rs":                             "not on the router's allowlist", // stacks-core's former name
+		"https://github.com/hirosystems/stacks-blockchain-api/blob/v9.10.2/src/errors.ts#L10-L40":         "",
+		"https://github.com/flare-foundation/go-flare/blob/v1.15.1/avalanchego/x.go":                      "",
+		"https://github.com/okx/reth/blob/f60420aaac6457295a38b66bd544bab28ab6ec5d/crates/x.rs":           "", // the commit okx/xlayer-reth pins
+		"https://github.com/berachain/reth/blob/862aeff14861aaebd72c74602c9d85b32ff96d33/crates/x.rs":     "", // the commit berachain/bera-reth pins
 		"https://github.com/anza-xyz/agave/blob/master/rpc-client-api/src/custom_error.rs":                "not a tag or commit",
 		"https://github.com/anza-xyz/agave/blob/main/x.rs":                                                "not a tag or commit",
 		"https://github.com/anza-xyz/agave":                                                               "cites a file or folder at a tag or commit",

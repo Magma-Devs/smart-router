@@ -26,8 +26,8 @@ message text. This document is the contract for `schema` 1.
   (`protocol/rpcsmartrouter/config_effective.go`): `flagWritten` flags are written with their value,
   `flagWithheld` flags only with whether they hold one. A provider is written by its id, tier, chain,
   interface and group, and each of its urls by its fingerprint, scheme and the url's own settings,
-  with each url the router derives from it by its fingerprint and the internal path the chain's spec
-  appends. No url, host, path, query, userinfo, auth header, auth query or certificate of the
+  with each url the router derives from it by its fingerprint and the internal path of the chain's
+  spec it serves. No url, host, path, query, userinfo, auth header, auth query or certificate of the
   configuration is written. `TestConfigEffective_Golden` and `TestConfigEffective_DerivedURLs` fail
   when a key in a url's host, path or query, or in its auth headers, reaches the event.
   `TestConfigEffective_EveryFlagIsClassified` fails when a flag is added to the command without a
@@ -97,15 +97,19 @@ A flag is withheld when it is a credential or an address or url that can carry o
 
 A url that declares no `internal-path`, on a chain whose spec serves apis under internal paths
 (`/C/rpc` on Avalanche, `/rpc/v0_8` on Starknet), is the root of each path its transport serves: the
-router dials the url with the path appended, verifies it on that path's checks and writes its own
-per-url series for it (MAG-4214), under that url's fingerprint. These entries map
-each such fingerprint to its configured url. A url pinned to an `internal-path`, and a url that
-already ends in the path, are dialed as configured and derive none.
+router dials the url with the path appended (or in another path's place, below), verifies it on that
+path's checks and writes its own per-url series for it (MAG-4214), under that url's fingerprint.
+These entries map each such fingerprint to its configured url. A url pinned to an `internal-path`,
+and a url whose path already ends in the path (a query or a trailing slash after it aside), are
+dialed as configured and derive none for that path. A url whose path ends in another of the spec's
+paths derives each other path in that one's place, its query kept:
+`https://toncenter.com/api/v2?api_key=…` derives `/v3` at `https://toncenter.com/api/v3?api_key=…`,
+and `.../ext/bc/C/rpc` derives `/P` at `.../ext/bc/P` (MAG-6275).
 
 | Field | Type | Value |
 | --- | --- | --- |
 | `fingerprint` | string | The first 8 hex digits of the sha256 of the derived url: the `url` label of its per-url metrics. |
-| `internal_path` | string | The path the chain's spec appends (`/C/avax`). `""` when the path holds a value of the configured url that may be a key (a credential of its auth configuration, or a path segment, query value or userinfo the redactor counts as a secret): the entry is then named by its fingerprint alone. |
+| `internal_path` | string | The internal path of the chain's spec the derived url serves (`/C/avax`). `""` when the path holds a value of the configured url that may be a key (a credential of its auth configuration, or a path segment, query value or userinfo the redactor counts as a secret): the entry is then named by its fingerprint alone. |
 
 ## Changing the contract
 

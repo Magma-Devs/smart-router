@@ -518,7 +518,7 @@ func TestUpdateEpoch_PromotedProviderLeavesTheFailedList(t *testing.T) {
 		},
 	}
 
-	rpsr.updateEpoch(context.Background(), 2)
+	rpsr.verifyAndUpdateEpochForTest(context.Background(), 2)
 
 	require.Len(t, rpsr.providerSessions[chainKey], 1, "primary promoted")
 	require.Len(t, rpsr.backupProviderSessions[chainKey], 1, "backup promoted")
@@ -567,7 +567,7 @@ func TestUpdateEpoch_PromotionPrunesOnlyItsOwnTier(t *testing.T) {
 		},
 	}
 
-	rpsr.updateEpoch(context.Background(), 2)
+	rpsr.verifyAndUpdateEpochForTest(context.Background(), 2)
 
 	require.Empty(t, rpsr.failedStaticProviders[chainKey], "static promoted, so it leaves its own list")
 	require.Len(t, rpsr.failedBackupProviders[chainKey], 1,

@@ -6,6 +6,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
+	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/parser"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
@@ -19,6 +20,9 @@ type rpcMessageWalk struct {
 	latest, earliest int64
 	hashes           []string
 	usedDefault      bool
+	// elements are a batch's requests as the walk read them, in the batch's order; nil for a single
+	// request (BatchElements).
+	elements []BatchElement
 }
 
 // walkRPCMessages folds method costs, categories, headers and requested blocks for both
@@ -30,16 +34,30 @@ func (apip *BaseChainParser) walkRPCMessages(msgs []rpcInterfaceMessages.Jsonrpc
 	var blockFold requestedBlockFold
 	blockHashes := []string{}
 	parsedDefault := true
+	var elements []BatchElement
+	if isBatch {
+		elements = make([]BatchElement, 0, len(msgs))
+	}
 	for idx, msg := range msgs {
 		parsedInput := parser.NewParsedInput()
 		apiCont, err := apip.getSupportedApi(ApiKey{Name: msg.Method, ConnectionType: connectionType, InternalPath: internalPath})
 		if err != nil {
-			return nil, err
+			// A method the spec switches off: a write in the request is refused unsent.
+			return nil, apip.withRequestWrites(err, msgs, connectionType, internalPath)
 		}
 
 		apiCollectionForMessage, err := apip.getApiCollection(connectionType, apiCont.collectionKey.InternalPath, apiCont.collectionKey.Addon)
 		if err != nil {
 			return nil, fmt.Errorf("could not find the interface %s in the service %s, %w", connectionType, apiCont.api.Name, err)
+		}
+
+		if isBatch {
+			elements = append(elements, BatchElement{
+				Write:        apiCont.api.GetCategory().Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS,
+				Subscription: isSubscriptionDirective(GetParseDirective(apiCont.api, apiCollectionForMessage)),
+				AddOn:        apiCollectionForMessage.CollectionData.AddOn,
+				ID:           msg.ID,
+			})
 		}
 
 		metadata, overwriteReqBlock, _ := apip.HandleHeaders(metadata, apiCollectionForMessage, spectypes.Header_pass_send)
@@ -125,9 +143,9 @@ func (apip *BaseChainParser) walkRPCMessages(msgs []rpcInterfaceMessages.Jsonrpc
 			category = category.Combine(apiCont.api.GetCategory())
 			if apiCollectionForMessage.CollectionData.AddOn != "" && apiCollectionForMessage.CollectionData.AddOn != apiCollection.CollectionData.AddOn {
 				if apiCollection.CollectionData.AddOn != "" {
-					return nil, utils.FormatError("unable to parse batch request with api from multiple addons", nil,
+					return nil, apip.withRequestWrites(utils.FormatError("unable to parse batch request with api from multiple addons", ErrBatchSpansAddOns,
 						utils.Attribute{Key: "first addon", Value: apiCollection.CollectionData.AddOn},
-						utils.Attribute{Key: "second addon", Value: apiCollectionForMessage.CollectionData.AddOn})
+						utils.Attribute{Key: "second addon", Value: apiCollectionForMessage.CollectionData.AddOn}), msgs, connectionType, internalPath)
 				}
 				apiCollection = apiCollectionForMessage // overwrite apiColleciton to take the addon
 			}
@@ -150,13 +168,14 @@ func (apip *BaseChainParser) walkRPCMessages(msgs []rpcInterfaceMessages.Jsonrpc
 	return &rpcMessageWalk{
 		api: api, collection: apiCollection, latest: latestRequestedBlock,
 		earliest: earliestRequestedBlock, hashes: blockHashes, usedDefault: parsedDefault, blockless: blockFold.skippedBlocklessElement(),
+		elements: elements,
 	}, nil
 }
 
 // newRPCBatchChainMessage shares the batch envelope while callers retain their interface
 // directive policy. Tendermint needs its singleton directive for local unsubscribe_all;
 // JSON-RPC batches retain no standalone directive (MAG-4924).
-func newRPCBatchChainMessage(serviceApi *spectypes.Api, requestedBlock, earliestRequestedBlock int64, hashes []string, msgs []rpcInterfaceMessages.JsonrpcMessage, collection *spectypes.ApiCollection, usedDefault bool, baseMessage chainproxy.BaseMessage, checkError func([]byte, int) (bool, string), directive *spectypes.ParseDirective) (*baseChainMessageContainer, error) {
+func newRPCBatchChainMessage(serviceApi *spectypes.Api, requestedBlock, earliestRequestedBlock int64, hashes []string, msgs []rpcInterfaceMessages.JsonrpcMessage, collection *spectypes.ApiCollection, usedDefault bool, baseMessage chainproxy.BaseMessage, checkError func([]byte, int) (bool, string), checkBatch func([]byte, int) (bool, string, bool), directive *spectypes.ParseDirective) (*baseChainMessageContainer, error) {
 	batch, err := rpcInterfaceMessages.NewBatchMessage(msgs)
 	if err != nil {
 		return nil, err
@@ -165,6 +184,42 @@ func newRPCBatchChainMessage(serviceApi *spectypes.Api, requestedBlock, earliest
 	return &baseChainMessageContainer{
 		api: serviceApi, apiCollection: collection, latestRequestedBlock: requestedBlock,
 		earliestRequestedBlock: earliestRequestedBlock, requestedBlockHashes: hashes,
-		msg: &batch, resultErrorParsingMethod: checkError, usedDefaultValue: usedDefault, parseDirective: directive,
+		msg: &batch, resultErrorParsingMethod: checkError, batchResponseMethod: checkBatch,
+		usedDefaultValue: usedDefault, parseDirective: directive,
 	}, nil
+}
+
+// RequestWritesError is a request the router refused before any provider was asked (while parsing
+// it, or as a subscription over HTTP, SubscriptionOverHTTPRefusal) that holds a write: Writes says,
+// per request in the client's order, which is one (a single request has one entry). The listener's
+// refusal states the outcome every reply to a write states (Part I R-C, "A refused batch gets one
+// JSON-RPC error object ... with data.write_outcome: not_sent when it holds a write;
+// Lava-Write-Outcome then carries one value per element"): not_sent, since no byte of it left the
+// router. It is the error it wraps.
+type RequestWritesError struct {
+	Writes []bool
+	err    error
+}
+
+func (e *RequestWritesError) Error() string { return e.err.Error() }
+
+func (e *RequestWritesError) Unwrap() error { return e.err }
+
+// withRequestWrites is err, a refusal of msgs, as a RequestWritesError when the spec makes any of msgs
+// a write (Category.Stateful CONSISTENCY_SELECT_ALL_PROVIDERS), looked up under the key the walk reads
+// each with, a method the spec switches off included; err itself otherwise. A method the spec does
+// not list is no write (Part I section 1, "Unknown methods").
+func (apip *BaseChainParser) withRequestWrites(err error, msgs []rpcInterfaceMessages.JsonrpcMessage, connectionType, internalPath string) error {
+	writes := make([]bool, len(msgs))
+	anyWrite := false
+	for idx := range msgs {
+		api, _, ok := apip.specEntry(ApiKey{Name: msgs[idx].Method, ConnectionType: connectionType, InternalPath: internalPath})
+		if ok && api.GetCategory().Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS {
+			writes[idx], anyWrite = true, true
+		}
+	}
+	if !anyWrite {
+		return err
+	}
+	return &RequestWritesError{Writes: writes, err: err}
 }

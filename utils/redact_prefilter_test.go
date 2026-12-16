@@ -17,8 +17,7 @@ func redactSecretsAlways(r *secretRedactor, s string) string {
 	if strings.Contains(s, `:\/\/`) {
 		s = escapedURLInText.ReplaceAllStringFunc(s, redactEscapedURL)
 	}
-	redacted := urlInText.ReplaceAllStringFunc(s, RedactURL)
-	redacted = schemeLessURLInText.ReplaceAllStringFunc(redacted, RedactURL)
+	redacted := redactURLs(s)
 	if strings.Contains(redacted, RedactedURLMark+RedactedMark) {
 		redacted = repeatedURLMark.ReplaceAllString(redacted, RedactedURLMark)
 	}
@@ -27,7 +26,8 @@ func redactSecretsAlways(r *secretRedactor, s string) string {
 
 // urlPatternsChange reports whether any url pattern matches s.
 func urlPatternsChange(s string) bool {
-	return escapedURLInText.MatchString(s) || urlInText.MatchString(s) || schemeLessURLInText.MatchString(s)
+	return escapedURLInText.MatchString(s) || urlInText.MatchString(s) || schemeLessURLInText.MatchString(s) ||
+		rawURLInText.MatchString(s) || rawSchemeLessURLInText.MatchString(s)
 }
 
 const prefilterSecret = "prefilter-registered-value-0001"

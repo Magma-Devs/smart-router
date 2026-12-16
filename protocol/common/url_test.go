@@ -1,6 +1,7 @@
 package common
 
 import (
+	"net/url"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -225,6 +226,132 @@ func TestJoinURLPath(t *testing.T) {
 			description: "no dangling separator",
 		},
 		{
+			name:        "a client's encoded slash is sent as the client wrote it (MAG-5259)",
+			base:        "https://node.vendor.example/gateway/KEY",
+			path:        "/cosmos/bank/v1beta1/supply/ibc%2F27394FB0?x=1",
+			wantURL:     "https://node.vendor.example/gateway/KEY/cosmos/bank/v1beta1/supply/ibc%2F27394FB0?x=1",
+			description: "rulebook Part V §2.2: the path is not decoded and encoded again, so the denom stays one segment",
+		},
+		{
+			name:        "a client's lowercase encoded slash is sent as written",
+			base:        "https://node.vendor.example/gateway/KEY",
+			path:        "/a%2fb",
+			wantURL:     "https://node.vendor.example/gateway/KEY/a%2fb",
+			description: "the client's own spelling, not one the router chose",
+		},
+		{
+			name:        "a client's other escapes are sent as written",
+			base:        "https://node.vendor.example/gateway/KEY",
+			path:        "/a%41b%20c/d",
+			wantURL:     "https://node.vendor.example/gateway/KEY/a%41b%20c/d",
+			description: "an escape the router would not have written stays as the client wrote it",
+		},
+		{
+			name:        "a client path Go would not send as written is encoded afresh",
+			base:        "https://node.vendor.example/gateway/KEY",
+			path:        "/a%2Fb|c",
+			wantURL:     "https://node.vendor.example/gateway/KEY/a/b%7Cc",
+			description: "net/http encodes a path holding a character a request line may not carry, as it does every url it sends",
+		},
+		{
+			name:        "an encoded slash that holds a dot segment is resolved as a slash",
+			base:        "https://node.vendor.example/gateway/KEY",
+			path:        "/x/..%2F..%2Fadmin",
+			wantURL:     "https://node.vendor.example/gateway/KEY/admin",
+			description: "decoded, the path has dot segments; resolved, it stays under the base path",
+		},
+		{
+			name:        "an encoded slash beside an encoded dot-dot is resolved as a slash",
+			base:        "https://node.vendor.example/gateway/KEY",
+			path:        "/%2E%2E%2Fadmin%2Fx",
+			wantURL:     "https://node.vendor.example/gateway/KEY/admin/x",
+			description: "the same, every byte encoded",
+		},
+		{
+			name:        "the node url's own encoded slash goes as configured (MAG-5259)",
+			base:        "https://node.vendor.example/gateway/K%2FEY",
+			path:        "/x",
+			wantURL:     "https://node.vendor.example/gateway/K%2FEY/x",
+			description: "the router never matches the node url's path against the spec; a key in it can hold an encoded slash",
+		},
+		{
+			name:        "the node url's own encoded slash goes as configured with no request path",
+			base:        "https://node.vendor.example/gateway/K%2FEY/",
+			path:        "/",
+			wantURL:     "https://node.vendor.example/gateway/K%2FEY",
+			description: "the base path itself, its trailing literal slash dropped as for any base path",
+		},
+		{
+			name:        "the node url's trailing encoded slash is part of its last segment",
+			base:        "https://node.vendor.example/gateway/KEY%2F",
+			path:        "/x",
+			wantURL:     "https://node.vendor.example/gateway/KEY%2F/x",
+			description: "it is no separator, so it is not trimmed as the trailing slash is, and no escape is lost",
+		},
+		{
+			name:        "the node url's trailing encoded slash stays with no request path",
+			base:        "https://node.vendor.example/gateway/KEY%2F",
+			path:        "/",
+			wantURL:     "https://node.vendor.example/gateway/KEY%2F",
+			description: "the base path itself, as configured",
+		},
+		{
+			name:        "the node url's trailing encoded slash and literal slash",
+			base:        "https://node.vendor.example/gateway/KEY%2F/",
+			path:        "/x",
+			wantURL:     "https://node.vendor.example/gateway/KEY%2F/x",
+			description: "only the literal slash is the trailing slash",
+		},
+		{
+			name:        "the node url's own escapes stay beside a client's own",
+			base:        "https://node.vendor.example/gateway/K%41Y%2F",
+			path:        "/supply/ibc%2FX",
+			wantURL:     "https://node.vendor.example/gateway/K%41Y%2F/supply/ibc%2FX",
+			description: "the operator's path as configured, the client's as the client wrote it",
+		},
+		{
+			name:        "the node url's own escapes stay beside a client path whose dot segments are resolved",
+			base:        "https://node.vendor.example/gateway/K%41Y%2F",
+			path:        "/x/../supply/ibc%2FX",
+			wantURL:     "https://node.vendor.example/gateway/K%41Y%2F/supply/ibc/X",
+			description: "the client's path goes decoded once the join resolves it, and the operator's as configured",
+		},
+		{
+			name:        "the node url's escapes stay beside characters a request line carries as they are",
+			base:        "https://node.vendor.example/gw/K%2FEY!(x)*[y]'",
+			path:        "/x",
+			wantURL:     "https://node.vendor.example/gw/K%2FEY!(x)*[y]'/x",
+			description: "a valid encoding in Go's eyes: net/http sends the node url itself with the same path",
+		},
+		{
+			name:        "a node url path net/http encodes afresh is encoded afresh: |",
+			base:        "https://node.vendor.example/gw/K%2FEY|v1",
+			path:        "/x",
+			wantURL:     "https://node.vendor.example/gw/K/EY%7Cv1/x",
+			description: "net/http sends the node url itself as /gw/K/EY%7Cv1 (EscapedPath), so the node is relayed on the path it was checked on",
+		},
+		{
+			name:        "a node url path net/http encodes afresh is encoded afresh: braces, a caret and a space",
+			base:        "https://node.vendor.example/gw/{K%2FEY}^ v",
+			path:        "/x",
+			wantURL:     "https://node.vendor.example/gw/%7BK/EY%7D%5E%20v/x",
+			description: "as net/http sends the node url itself",
+		},
+		{
+			name:        "a node url path net/http encodes afresh is encoded afresh: non-ASCII",
+			base:        "https://node.vendor.example/gw/K%2F\u00c9",
+			path:        "/x",
+			wantURL:     "https://node.vendor.example/gw/K/%C3%89/x",
+			description: "as net/http sends the node url itself",
+		},
+		{
+			name:        "a trailing encoded slash net/http decodes is a trailing slash",
+			base:        "https://node.vendor.example/gw/KEY|%2F",
+			path:        "/x",
+			wantURL:     "https://node.vendor.example/gw/KEY%7C/x",
+			description: "net/http sends the node url itself as /gw/KEY%7C/, so it ends in a literal slash, dropped as any is",
+		},
+		{
 			name:        "invalid base URL",
 			base:        "://invalid",
 			path:        "/path",
@@ -297,6 +424,31 @@ func TestNodeUrlRequestURL(t *testing.T) {
 		})
 	}
 
+	t.Run("on the request line, a client's encoded slash is the client's and the node url's path is net/http's own (MAG-5259)", func(t *testing.T) {
+		escaped := &NodeUrl{
+			Url:        "https://gateway.example/v1/KEY%2F?network=mainnet",
+			AuthConfig: AuthConfig{AuthQuery: "apikey=OPERATOR"},
+		}
+		got, err := escaped.RequestURL("/cosmos/bank/v1beta1/supply/ibc%2F27394FB0?network=testnet")
+		require.NoError(t, err)
+		sent, err := url.Parse(escaped.AuthConfig.AddAuthPath(got))
+		require.NoError(t, err)
+		assert.Equal(t, "gateway.example", sent.Host, "the host is the node url's")
+		assert.Equal(t, "/v1/KEY%2F/cosmos/bank/v1beta1/supply/ibc%2F27394FB0?network=mainnet&apikey=OPERATOR", sent.RequestURI(),
+			"the request line an HTTP client writes for the URL the sender builds")
+
+		needsEscape := &NodeUrl{Url: "https://gateway.example/v1/K%2FEY|v1"}
+		got, err = needsEscape.RequestURL("/status")
+		require.NoError(t, err)
+		sent, err = url.Parse(got)
+		require.NoError(t, err)
+		asItself, err := url.Parse(needsEscape.Url)
+		require.NoError(t, err)
+		assert.Equal(t, asItself.RequestURI()+"/status", sent.RequestURI(),
+			"under the path net/http writes for the node url itself, which it encodes afresh")
+		assert.Equal(t, "/v1/K/EY%7Cv1/status", sent.RequestURI())
+	})
+
 	t.Run("no auth-query reserves nothing", func(t *testing.T) {
 		plain := &NodeUrl{Url: "https://gateway.example/v1"}
 		got, err := plain.RequestURL("/x?apikey=THEIRS")
@@ -343,5 +495,116 @@ func TestResolveDotSegments(t *testing.T) {
 		"/./../a//": "/a//",
 	} {
 		require.Equal(t, want, ResolveDotSegments(path), path)
+	}
+}
+
+// TestNodeURLEndsInPath pins when a node url declaring no internal path already serves one as it
+// stands (MAG-5259): its path, as the request line carries it, ends in the internal path. The url's
+// query and a trailing slash are not part of that path; text in the query is not a path.
+func TestNodeURLEndsInPath(t *testing.T) {
+	for _, tc := range []struct {
+		name, nodeURL, internalPath string
+		want                        bool
+	}{
+		{"the url's path ends in it", "https://ton.example/api/v2", "/v2", true},
+		{"a key in the query after it", "https://ton.example/api/v2?api_key=KEY", "/v2", true},
+		{"a trailing slash after it", "https://strk.example/rpc/v0_8/", "/rpc/v0_8", true},
+		{"a trailing slash and a query after it", "https://strk.example/rpc/v0_8/?apikey=KEY", "/rpc/v0_8", true},
+		{"a websocket url", "wss://strk.example/ws/rpc/v0_8?apikey=KEY", "/ws/rpc/v0_8", true},
+		{"a path of more than one segment", "https://avax.example/ext/bc/C/rpc", "/C/rpc", true},
+		{"a parent of the path", "https://ton.example/api", "/v2", false},
+		{"a host alone", "https://ton.example", "/v2", false},
+		{"a query that only spells the path", "https://ton.example/api?next=/v2", "/v2", false},
+		{"a fragment that only spells the path", "https://ton.example/api#/v2", "/v2", false},
+		{"an encoded slash is part of its segment, as the node reads it", "https://strk.example/rpc%2Fv0_8", "/rpc/v0_8", false},
+		{"a key after the path", "https://strk.example/rpc/v0_10/KEY", "/rpc/v0_10", false},
+		{"a gRPC host:port is compared as text", "grpc.example:9090/x", "/x", true},
+		{"a gRPC host:port that does not end in it", "grpc.example:9090", "/x", false},
+		{"two trailing slashes are not the one the request line drops", "https://strk.example/rpc/v0_8//", "/rpc/v0_8", false},
+		{"a segment that only ends in the path's text", "https://ton.example/api/xv2", "/v2", false},
+		{"the path's case counts", "https://avax.example/ext/bc/c/rpc", "/C/rpc", false},
+		// A spec's collection label is no path: with no leading "/" there is no segment boundary.
+		{"a label with no leading slash is no path", "https://ton.example/apiv2", "v2", false},
+		{"a label the url's path spells", "https://strk.example/HTTP-ONLY", "HTTP-ONLY", false},
+		{"a label beside a gRPC host:port", "grpc.example:9090/x", "x", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, NodeURLEndsInPath(tc.nodeURL, tc.internalPath))
+		})
+	}
+}
+
+// TestNodeURLWithInternalPath pins the url an internal path is served on when the node url declares
+// none (MAG-5259): the path under the node url's own path with one slash, the node url's query after
+// the whole path, and the request path then joined under it. Text appending put the path inside the
+// query or after a trailing slash.
+func TestNodeURLWithInternalPath(t *testing.T) {
+	for _, tc := range []struct {
+		name, nodeURL, internalPath, want string
+	}{
+		{"a bare host", "https://ton.example", "/api/v3", "https://ton.example/api/v3"},
+		{"a url path", "https://ton.example/api", "/v3", "https://ton.example/api/v3"},
+		{"a query stays on the url, after the path", "https://h.example/gw/KEY?network=mainnet", "/api/v3", "https://h.example/gw/KEY/api/v3?network=mainnet"},
+		{"a trailing slash is one slash", "https://h.example/gw/KEY/", "/rpc/v0_8", "https://h.example/gw/KEY/rpc/v0_8"},
+		{"a host with a trailing slash", "https://avax.example/", "/C/rpc", "https://avax.example/C/rpc"},
+		{"a trailing slash and a query", "https://h.example/gw/KEY/?network=mainnet", "/ext/bc/C/rpc", "https://h.example/gw/KEY/ext/bc/C/rpc?network=mainnet"},
+		{"the url's escapes as net/http sends them", "https://h.example/gw/KEY%2F", "/api/v3", "https://h.example/gw/KEY%2F/api/v3"},
+		{"a websocket url", "wss://h.example/gw/KEY?network=mainnet", "/ws/rpc/v0_8", "wss://h.example/gw/KEY/ws/rpc/v0_8?network=mainnet"},
+		{"a gRPC host:port has no path to join under", "grpc.example:9090", "/x", "grpc.example:9090/x"},
+		{"a gRPC ip:port has no path to join under", "127.0.0.1:9090", "/x", "127.0.0.1:9090/x"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, NodeURLWithInternalPath(tc.nodeURL, tc.internalPath))
+		})
+	}
+
+	t.Run("a request under the generated url keeps the path and the query apart", func(t *testing.T) {
+		generated := NodeUrl{
+			Url:        NodeURLWithInternalPath("https://h.example/gw/KEY?network=mainnet", "/api/v3"),
+			AuthConfig: AuthConfig{AuthQuery: "apikey=OPERATOR"},
+		}
+		got, err := generated.RequestURL("/masterchainInfo")
+		require.NoError(t, err)
+		sent, err := url.Parse(generated.AuthConfig.AddAuthPath(got))
+		require.NoError(t, err)
+		assert.Equal(t, "/gw/KEY/api/v3/masterchainInfo?network=mainnet&apikey=OPERATOR", sent.RequestURI())
+	})
+}
+
+// TestNodeURLForInternalPath pins the url an internal path is served on when the node url declares
+// none and its path already ends in another of the spec's paths (MAG-6275): the path goes in that
+// one's place, not under it. The paths are the real sets of TON, Starknet and Avalanche.
+func TestNodeURLForInternalPath(t *testing.T) {
+	ton := []string{"/v2", "/v3"}
+	starknet := []string{"", "/rpc/pathfinder/v0.1", "/rpc/v0_10", "/rpc/v0_8", "/rpc/v0_9", "/ws/rpc/v0_10", "/ws/rpc/v0_8", "/ws/rpc/v0_9", "HTTP-ONLY", "WS-ONLY"}
+	avalanche := []string{"", "/C/avax", "/C/rpc", "/P", "/X"}
+	for _, tc := range []struct {
+		name, nodeURL, internalPath string
+		siblings                    []string
+		want                        string
+	}{
+		{"TON v2 serves v3 beside it, its key kept", "https://toncenter.example/api/v2?api_key=KEY", "/v3", ton, "https://toncenter.example/api/v3?api_key=KEY"},
+		{"TON v3 serves v2 beside it", "https://toncenter.example/api/v3", "/v2", ton, "https://toncenter.example/api/v2"},
+		{"the url's own path is served as it stands", "https://toncenter.example/api/v2?api_key=KEY", "/v2", ton, "https://toncenter.example/api/v2?api_key=KEY"},
+		{"the url's user and password stay", "https://user:p%40ss@toncenter.example/api/v2?api_key=KEY", "/v3", ton, "https://user:p%40ss@toncenter.example/api/v3?api_key=KEY"},
+		{"Starknet v0_8 serves v0_9 beside it", "https://strk.example/rpc/v0_8", "/rpc/v0_9", starknet, "https://strk.example/rpc/v0_9"},
+		{"Starknet v0_8 serves pathfinder beside it", "https://strk.example/rpc/v0_8", "/rpc/pathfinder/v0.1", starknet, "https://strk.example/rpc/pathfinder/v0.1"},
+		{"a trailing slash after the path goes with it", "https://strk.example/rpc/v0_9/?apikey=KEY", "/rpc/v0_8", starknet, "https://strk.example/rpc/v0_8?apikey=KEY"},
+		{"the longest path the url ends in is the one replaced", "wss://strk.example/ws/rpc/v0_8?apikey=KEY", "/ws/rpc/v0_9", starknet, "wss://strk.example/ws/rpc/v0_9?apikey=KEY"},
+		{"a vendor prefix before the path stays", "https://vendor.example/starknet/mainnet/rpc/v0_8", "/rpc/v0_10", starknet, "https://vendor.example/starknet/mainnet/rpc/v0_10"},
+		{"Avalanche C/rpc serves P beside it", "https://avax.example/ext/bc/C/rpc", "/P", avalanche, "https://avax.example/ext/bc/P"},
+		{"Avalanche C/rpc serves C/avax beside it", "https://avax.example/ext/bc/C/rpc", "/C/avax", avalanche, "https://avax.example/ext/bc/C/avax"},
+		{"Avalanche P serves C/rpc beside it", "https://avax.example/ext/bc/P", "/C/rpc", avalanche, "https://avax.example/ext/bc/C/rpc"},
+		{"a url that ends in no path gets the path under it", "https://toncenter.example/api?api_key=KEY", "/v3", ton, "https://toncenter.example/api/v3?api_key=KEY"},
+		{"a query that only spells a path is no path", "https://ton.example/api?next=/v2", "/v3", ton, "https://ton.example/api/v3?next=/v2"},
+		{"a segment that only ends in a path's text is no path", "https://ton.example/api/xv2", "/v3", ton, "https://ton.example/api/xv2/v3"},
+		{"a label is no path to replace", "https://strk.example/HTTP-ONLY", "/rpc/v0_9", starknet, "https://strk.example/HTTP-ONLY/rpc/v0_9"},
+		{"with no siblings the path goes under the url", "https://ton.example/api/v2", "/v3", nil, "https://ton.example/api/v2/v3"},
+		{"the url's other escapes stay as net/http sends them", "https://h.example/gw/KEY%2F/v2", "/v3", ton, "https://h.example/gw/KEY%2F/v3"},
+		{"a gRPC host:port is cut as text", "grpc.example:9090/v2", "/v3", ton, "grpc.example:9090/v3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, NodeURLForInternalPath(tc.nodeURL, tc.internalPath, tc.siblings))
+		})
 	}
 }

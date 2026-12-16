@@ -50,6 +50,10 @@ type fakeFetcher struct {
 	customCalls atomic.Int64
 }
 
+// The fake fails to build here, not inside a test, when ChainFetcher changes. rpcsmartrouter keeps
+// a small fetcher fake of its own, headPollCounter, because it cannot reach this _test.go type.
+var _ ChainFetcher = (*fakeFetcher)(nil)
+
 // newFakeFetcher is a fakeFetcher whose head is head.
 func newFakeFetcher(head int64) *fakeFetcher {
 	return &fakeFetcher{head: head}
