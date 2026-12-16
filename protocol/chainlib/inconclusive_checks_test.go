@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"testing"
 
@@ -391,4 +392,76 @@ func TestValidate_AnAccessDeniedReplyWithNoRefusalStatusHoldsTheURL(t *testing.T
 	}
 	require.False(t, admission.URLRefused(0), "%v", admission.URLRefusal(0))
 	require.True(t, admission.URLHeld(0))
+}
+
+// A REST 2xx whose body is not JSON is not the protocol's shape: the check learned nothing about the
+// node, and the url is held (Q156). The REST proxy lets such a body through when it reads as a jq
+// program ("ok"), and the check used to read it as a bad reply that refused the url, where an HTML
+// page, which the proxy stops, held it. A JSON body that lacks what the check reads is still the
+// node's answer.
+func TestValidate_ARESTBodyThatIsNotJSONHoldsTheURL(t *testing.T) {
+	spec, err := specutils.GetSpecFromLocalDirs([]string{"../../specs/"}, "COSMOSHUB")
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name string
+		body string
+		held bool
+	}{
+		{"plain text", "ok", true},
+		{"a JSON object without the field", "{}", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chainParser, err := NewChainParser(spectypes.APIInterfaceRest)
+			require.NoError(t, err)
+			chainParser.SetSpec(spec)
+			cf := &ChainFetcher{
+				endpoint:    &routersession.RPCProviderEndpoint{ChainID: "COSMOSHUB", ApiInterface: spectypes.APIInterfaceRest, NodeUrls: []common.NodeUrl{{Url: "http://127.0.0.1:1"}}},
+				chainRouter: statusReplyRouter{status: http.StatusOK, body: tc.body},
+				chainParser: chainParser,
+			}
+			admission, _ := cf.ValidateCollections(context.Background())
+			require.Equal(t, tc.held, admission.URLHeld(0))
+			require.Equal(t, !tc.held, admission.URLRefused(0), "%v", admission.URLRefusal(0))
+			require.Equal(t, tc.held, admission.DecidedNothing())
+		})
+	}
+}
+
+// The same through the REST proxy a node url gets, which reads the body before the check does. An
+// HTML page, which the proxy stops, and a plain-text "ok", which it lets through, both hold the url;
+// a JSON object that lacks the field is the node's answer and refuses it.
+func TestValidate_ARESTBodyThatIsNotJSONHoldsTheURLThroughTheRESTProxy(t *testing.T) {
+	fixture.UseMockLogLevel()
+	spec, err := specutils.GetSpecFromLocalDirs([]string{"../../specs/"}, "COSMOSHUB")
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name        string
+		contentType string
+		body        string
+		held        bool
+	}{
+		{"an HTML page", "text/html", "<html><body>gateway</body></html>", true},
+		{"plain text", "text/plain", "ok", true},
+		{"a JSON object without the field", "application/json", "{}", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", tc.contentType)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			t.Cleanup(node.Close)
+			chainParser, err := NewChainParser(spectypes.APIInterfaceRest)
+			require.NoError(t, err)
+			chainParser.SetSpec(spec)
+			endpoint := &routersession.RPCProviderEndpoint{ChainID: "COSMOSHUB", ApiInterface: spectypes.APIInterfaceRest, NodeUrls: []common.NodeUrl{{Url: node.URL}}}
+			chainRouter, err := GetChainRouter(ctx, 1, endpoint, chainParser)
+			require.NoError(t, err)
+			chainFetcher := NewChainFetcher(ctx, &ChainFetcherOptions{ChainRouter: chainRouter, ChainParser: chainParser, Endpoint: endpoint})
+			admission, _ := chainFetcher.ValidateCollections(ctx)
+			require.Equal(t, tc.held, admission.URLHeld(0))
+			require.Equal(t, !tc.held, admission.URLRefused(0), "%v", admission.URLRefusal(0))
+		})
+	}
 }

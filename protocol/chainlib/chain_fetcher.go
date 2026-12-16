@@ -2381,25 +2381,36 @@ func (cf *ChainFetcher) verifyVia(ctx context.Context, router ChainRouter, chain
 		)})
 	}
 
+	// unshaped is a reply the check could not read whose body is not JSON at all, on REST: not the
+	// protocol's shape, so the check learned nothing about the node (Q156, MAG-6424). The REST proxy
+	// lets such a 2xx through when its body happens to read as a jq program ("ok"). A JSON body that
+	// lacks what the check reads is the node's answer.
+	unshaped := func(err error) error {
+		if cf.endpoint.ApiInterface == spectypes.APIInterfaceRest && !json.Valid(reply.RelayReply.Data) {
+			return &notProtocolShape{err: err}
+		}
+		return err
+	}
+
 	parsedInput := parser.ParseBlockFromReply(parserInput, parsing.ResultParsing, parsing.Parsers)
 	if parsedInput.GetRawParsedData() == "" {
-		return nodeFailure(unreadable, utils.FormatWarning("[-] verify failed to parse result", nil,
+		return nodeFailure(unreadable, unshaped(utils.FormatWarning("[-] verify failed to parse result", nil,
 			utils.LogAttr("chainId", chainId),
 			utils.LogAttr("endpoint", metrics.NodeLogName(cf.providerName(), proxyUrl.Url)),
 			utils.LogAttr("Method", parsing.GetApiName()),
 			utils.LogAttr("Response", parser.CapStringLen(string(reply.RelayReply.Data))),
-		))
+		)))
 	}
 
 	parserError := parsedInput.GetParserError()
 	if parserError != "" {
-		return nodeFailure(unreadable, utils.FormatWarning("[-] parser returned an error", nil,
+		return nodeFailure(unreadable, unshaped(utils.FormatWarning("[-] parser returned an error", nil,
 			utils.LogAttr("error", parserError),
 			utils.LogAttr("chainId", chainId),
 			utils.LogAttr("endpoint", metrics.NodeLogName(cf.providerName(), proxyUrl.Url)),
 			utils.LogAttr("Method", parsing.GetApiName()),
 			utils.LogAttr("Response", parser.CapStringLen(string(reply.RelayReply.Data))),
-		))
+		)))
 	}
 	if verification.LatestDistance != 0 && latestBlock != 0 && verification.ParseDirective.FunctionTag != spectypes.FUNCTION_TAG_GET_BLOCK_BY_NUM {
 		parsedResultAsNumber := parsedInput.GetBlock()
