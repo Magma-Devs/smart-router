@@ -47,7 +47,9 @@ It ends in one of two ways (rulebook Part I R-I):
   (`verification-inconclusive`), refused by a check for another reason, or gone from the pairing
   (removed from the configuration, or its provider demoted by a re-verification). This way needs no
   quiet window. A url a check left out for the refusal itself is
-  out for the refusal, as an ejected url is, and keeps the episode open (below).
+  out for the refusal, as an ejected url is, and keeps the episode open (below). So does a held url
+  whose probe was refused: a check holds a url for a 5xx or a timeout too, and a held url is still
+  probed and lent as a route's last url.
 
 A mix of the two keeps it open: one url answered and another ejected for faults is neither. A url
 out because its block stopped moving is not out for faults. The episode escalates once, on the

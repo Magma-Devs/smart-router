@@ -554,7 +554,9 @@ func inPairingHas(inPairing map[*routersession.Endpoint]struct{}, endpoint *rout
 // (verification-inconclusive), or gone from the pairing (removed from the configuration, or its
 // provider demoted by a re-verification), a url a check refused included (inPairing is nil when the
 // listener's urls cannot be read). A url out because its block stopped moving is not: that is
-// neither a fault ejection nor a check.
+// neither a fault ejection nor a check. Nor is a held url ejected for the refusal: a held url is
+// still probed and lent as a route's last url, and a check holds a url for a 5xx or a timeout
+// (MAG-6424), so the hold says nothing about the refusal.
 func refusedURLGone(held *refusedURL, inPairing map[*routersession.Endpoint]struct{}) bool {
 	switch {
 	case held.byCheck:
@@ -567,6 +569,10 @@ func refusedURLGone(held *refusedURL, inPairing map[*routersession.Endpoint]stru
 		return true
 	}
 	snapshot := held.endpoint.HealthSnapshot()
+	if !snapshot.Enabled && snapshot.DisableReason == routersession.EndpointDisableAccessRefused {
+		// Out of rotation for the refusal itself, held or not.
+		return false
+	}
 	for _, state := range snapshot.StateReasons {
 		if state.Reason == routersession.EndpointDisableVerificationInconclusive {
 			return true
