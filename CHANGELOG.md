@@ -12,36 +12,358 @@ links collected at the bottom of each section.
 
 ### Highlights
 
-Smart Router v1.8.1 is v1.8.0 with three changes from main. Every HTTP listener now decodes a request body sent in a `Content-Encoding` once, within its body limit, before any route reads it. The text `base58Decode` reads is bounded. The release builds with Go 1.26.12. Nothing else changes.
-
-### What changes for clients
-
-Only a client that sends a request body in a `Content-Encoding` sees a difference:
-
-| The request body | v1.8.0 | v1.8.1 |
-| --- | --- | --- |
-| In one coding, `gzip`, `deflate` or `br`, decoding to 4 MiB or less | relayed, decoded | the same |
-| In one such coding, decoding to more than 4 MiB | relayed, decoded | 413, as a body over 4 MiB without a coding gets |
-| In two or more codings | relayed, decoded | 415, with `Accept-Encoding: gzip, deflate, br` |
-| In another coding | relayed as it came | 415, with `Accept-Encoding: gzip, deflate, br` |
-| Not decodable as its coding says | the decoder's error text relayed as the body | 400 |
-
-A coding's name is read in any case, `x-gzip` as `gzip` and `brotli` as `br`. v1.8.0 decoded `brotli` too, but relayed `x-gzip`, and a name in capitals such as `GZIP`, as they came.
-
-Each refusal is the framework's plain-text reply in this release.
+Version 1.8.1 removes bundled `lava-specs` from the router image, requiring operators to supply a spec source at deploy time or pass `--use-static-spec` to prevent boot failures. Clients must now match on the error code because transport error text is no longer in the reply, parse a standard JSON-RPC error object for failed WebSocket requests since `{"Error_Received": ...}` is gone, and read HTTP 200 with `OUTCOME_UNKNOWN` as a signal that a write may have run. Operators must send a write in its own request if a batch also holds a request needing an add-on, stop using the `router-force-cache-refresh` header to replace cached entries for other callers, expect an "api is disabled" refusal when calling a method from a disabled collection, and lower `router-cross-validation-*` headers or name more groups if they trigger a 400 `REQUEST_REFUSED` by making staffing impossible. Upstream routing now bounds writes waiting on silent nodes to a 60-second window before reporting an unclear outcome, while full provider verification decouples from epoch boundaries to run on an independent `--verifications-interval` schedule. Telemetry accuracy improves as `smartrouter_requests_outcome_total` counts each client request exactly once to keep caller mistakes out of node error metrics, and REST writes now extract transaction hashes directly from replies across multiple chains. Finally, the router tightens protocol responses by returning precise HTTP statuses for unserved REST paths, appending a `Router-Error` trailer to gRPC failures, and evaluating REST and JSON-RPC replies strictly in rulebook order to ensure only a provider's actual faults count against its QoS score.
 
 ### Changes
 
+#### ⚠ Breaking changes
+- fix(common)!: the error reply names no host that Go writes on its own (MAG-6084) ([#928]) [`6e4cc661`]
+  - a router error reply that named a host in Go's certificate or DNS wording reads [address] there.
+- fix(common,chainlib,rpcsmartrouter)!: read a failed CosmWasm smart query on gRPC and REST as the contract's answer, not the node's (MAG-5858) ([#912]) [`9d59c18b`]
+  - the error code of these replies' metrics, log lines and relay_end moves. A failed smart query's text no longer takes an at-fault or rate-limit code on gRPC, and the gateway's 500 for it is no longer NODE_INTERNAL_ERROR on REST; a text no other row reads is UNKNOWN_ERROR. relay_end's error for such a reply is "contract query failed: <the node's text>". The client's reply is unchanged.
+- fix(chainlib,common,relaycore,routersession,rpcsmartrouter)!: answer a failed gRPC call with the router's sentence for its kind of failure (MAG-5837) ([#940]) [`57e403ac`]
+  - a gRPC call whose relay failed, other than the listener's refusals, its unserved-call and not-sent replies and its no-answer reply, is answered with the router's own sentence for the kind of failure, or "the router could not complete the request", instead of "Failed to SendRelay ErrMsg: " and the error's text. A refusal whose own words wrap a sentinel is answered with those words, for example "Selected provider not available" rather than "Header-selected provider is not a valid provider for this request". A cross-validation header the router cannot use, and a header value gRPC cannot send, are answered INVALID_ARGUMENT instead of UNKNOWN, in masked builds too; every other status code is unchanged. The request id is in the router-guid trailer.
+- fix(cache,routersession,performance,metrics)!: a pod trusts a sticky claim for as long as the registry holds it, and claimed counts only the writes that made one (MAG-4128) ([#946]) [`570ac1ca`]
+  - the values of two outcomes of smartrouter_csm_sticky_claims_total change. claimed no longer includes refused writes, and lost_race no longer grows while a claim's epoch has run out and the registry still holds the claim.
+- fix(common)!: read nodeos's unknown block by its whole message, and CometBFT's answer to a query it could not read by its rows (MAG-5860) ([#936]) [`2b4b45c5`]
+  - on an EVM chain and on a chain with no family, a REST 400 whose message holds "unknown block" inside other text is USER_INVALID_REQUEST and is not asked of another provider, where it was CHAIN_BLOCK_NOT_FOUND. relay_end and the node-error log line record CometBFT's answer to the request as the caller sent it with the rows' verdict, never as a connection fault named inside what it quotes. CometBFT's answer to a condition that does not compile behind a subscribe's prefix, or whose quoted string holds a line break, is USER_INVALID_PARAMS and is not retried, where it was NODE_INTERNAL_ERROR. CometBFT's answer to a query that GetTxsEvent hands on, under the REST gateway's 500 on a CosmosSDK, EVM or no-family chain, is USER_INVALID_PARAMS where it was NODE_INTERNAL_ERROR: not retried, and not counted against the endpoint.
+- fix(chainlib,rpcsmartrouter,common)!: answer each read of a batch holding a write with a compact error, and read the batch's writes and ids when it is parsed (MAG-5939) ([#937]) [`11cebbc3`]
+  - on JSON-RPC and Tendermint RPC over HTTP, in the router's own reply to a batch that holds a write and that no provider served, a read's error object carries router_error alone in error.data: its guid is gone from the body and stays in the Router-Guid header. Over a WebSocket, which has no headers, a read's error.data keeps the guid beside router_error.
+- fix(rpcsmartrouter)!: an EVM send a node already holds is accepted, ahead of every other copy (MAG-5242) ([#950]) [`5ef7071b`]
+  - a served EVM JSON-RPC transaction send carries Router-Write-Outcome: accepted and Router-Tx-Hash. When a copy answers "already known" and none served the send, the client gets that reply, HTTP 200 without router-identified-node-error, in place of another copy's "nonce too low", 5xx or 429, or the router's OUTCOME_UNKNOWN reply.
+- fix(common)!: stop blaming the endpoint for geth's refusals of the transaction itself (MAG-5268) ([#945]) [`b7fc4158`]
+  - on chains that serve EVM JSON-RPC, these replies under geth's -32000 move from NODE_SERVER_ERROR to CHAIN_TX_REJECTED, CHAIN_INVALID_SIGNATURE, CHAIN_GAS_LIMIT_EXCEEDED, CHAIN_GAS_TOO_LOW or CHAIN_TX_UNDERPRICED in the metrics, log lines and relay_end of a reply under a 2xx. They are no longer retried on another node or held against the endpoint, and a write that gets one under a status whose body the router reads (a 500, a 400) answers with the node's reply instead of the router's unknown outcome.
+- fix(rpcsmartrouter,common,routersession)!: bound how long a write waits for a silent node (MAG-4067) ([#922]) [`e8394491`]
+  - a write whose copies are refused beside a silent node, or that no node answers, is reported unclear after its copy budget, max(window, 60s) capped by the processing budget, instead of after the whole processing budget (180s by default). A node that would accept after that budget is reported unclear and takes a hang strike.
+- fix(rpcsmartrouter,routersession,common,metrics)!: spread full provider verification independently of epochs (MAG-2887) ([#897]) [`5ce86368`]
+  - full provider verification no longer runs at the epoch boundary. Each chain verifies on its own --verifications-interval schedule (default 15m, plus up to --verifications-jitter, default 2m), first 2 to 17 minutes after boot. An epoch boundary no longer re-enables disabled endpoint urls. They come back through the health prober, a successful relay, or a full pass that verifies them.
+- fix(chainlib,common,rpcsmartrouter)!: give each gRPC reply the router writes itself the status of its router error, and name that error in a Router-Error trailer and an ErrorInfo detail (MAG-5131) ([#944]) [`0182ff3c`]
+  - gRPC replies the router writes itself change status. A failure that ended UNKNOWN now ends UNAVAILABLE (PROVIDER_UNAVAILABLE, NO_PROVIDERS or NO_PROVIDER_ANSWER), DEADLINE_EXCEEDED (NO_PROVIDER_ANSWER) or INTERNAL (ROUTER_FAULT), and UNKNOWN is left for a write that may have run (OUTCOME_UNKNOWN). A call on a chain spec that serves nothing on gRPC is UNIMPLEMENTED with "The router does not serve this method", not UNKNOWN; a call without a method name is INTERNAL, not UNAVAILABLE. Each of these replies, and a server stream that cannot start, gains a Router-Error trailer with the router error's name and a google.rpc.ErrorInfo detail (domain smartrouter, reason the same name, metadata guid, write_outcome and tx_hash). On JSON-RPC and Tendermint RPC, a write not sent because selection refused its pin as already failed is -32091 PROVIDER_UNAVAILABLE, "The selected provider cannot be asked - this transaction was not sent.", instead of -32093 NO_PROVIDER_ANSWER, "No provider answered - this transaction was not sent.", and the reads of a batch that holds such a write follow it. A masked build's fallback for a relay that failed is unchanged: UNKNOWN, with Router-Guid and no Router-Error.
+- fix(common,chainlib,rpcsmartrouter)!: send the node url's path as the JSON-RPC sender does, for relays and checks alike, and collapse an encoded leading slash (MAG-5259) ([#921]) [`a69541d5`]
+  - the node url's own path reaches the node as net/http sends the node url itself, as the JSON-RPC sender does, on REST relays, Tendermint RPC URI GETs, the REST endpoint poller and a provider's REST and Tendermint RPC URI checks; those checks now ask for the path and query the relays ask for; an internal path's url puts the path under the node url's path, its query after it and one slash between them; and a REST path with encoded leading slashes is read and sent as one with a single slash. For a node url with a query or a trailing slash, the url derived for an internal path changes, so its per-url series restart under a new url label.
+- fix(common,chainlib,relaycore,relaypolicy,routersession,rpcsmartrouter,endpointstate,specvalidate)!: read a REST read's reply in the rulebook's order of checks (MAG-5254) ([#924]) [`8f820e48`]
+  - on a REST read, a 401, 402 or 403 is decided by its status whatever its body; a bare 409 and every other 4xx outside the status table are retried on another provider; on a path the spec does not list, a 404, 405 or 501 ends the read after one provider and any other reply asks another; a reply no row reads is no longer counted against the provider's availability; a REST read, a url's REST checks included, follows a redirect only to its configured url's own site (a read of another method than GET or HEAD a 307 or 308 only) and a write follows its own site's 307 or 308 only, and a redirect not followed is answered with the router's own 502; router-identified-node-error appears on a JSON object or array only and never on a 401, 402 or 403; a chain that declares plain_text in its spec, an empty list included, reads its REST reads' non-JSON 2xx as a provider fault, and a plain_text entry must be "VERB name"; a read's 407, 426 and 451 are NODE_UNRECOGNIZED_ERROR (they were NODE_ACCESS_DENIED), so smartrouter_errors_total stops counting them as NODE_ACCESS_DENIED and on an unlisted path they ask another provider; a 3xx that is not a followed redirect (a 300 with no Location, a 304) or a 1xx gets the router's own 502 (NODE_URL_REFUSED) and a score failure, where the client used to get it as it came; and the router's own unclear-write reply (every copy of a write answered a 502, a 504 or an unlisted 5xx) no longer carries router-identified-node-error, since it is the router's reply, not a node's.
+- fix(chainlib,rpcsmartrouter)!: answer a REST request the router refuses or cannot serve with the router's error object, and a method the path does not serve with 405 (MAG-5255, MAG-3525) ([#919]) [`3915396a`]
+  - on REST, every reply the router writes itself is Part I's envelope, `{"error":{"code":"<router error>","message":"<one sentence>","data":{"router_error":…,"guid":…}}}`, with Router-Guid, not a string or a JSON document inside a string. A method the spec has no collection for gets 405 with Allow, the methods its path is served with (PUT and PATCH were 501, DELETE 204 with nothing done, a method the web framework does not know a plain-text 400); a HEAD of a path the spec serves with GET is served as that GET without its body (was 501); any method on a path no method is served on, a switched-off api, a path that cannot be read, a single cross-validation header or a bad value, and a router-providers-block that excludes every provider that could serve the request get 400 REQUEST_REFUSED (501 or 500); a body over the size limit and a header block over the read buffer get 400 (413, 431); no provider to serve the request, when no provider was asked, and cross-validation that cannot be staffed get 503 NO_PROVIDERS (500), and once a provider was asked the same causes get 502 NO_PROVIDER_ANSWER; a relay with nothing to forward, or whose provider connection broke in a way no row classifies, gets 502 NO_PROVIDER_ANSWER, and one whose budget ran out 504 (500); a no-answer reply in masked mode keeps its 502 or 504 and its router error instead of becoming a masked 500; on a spec with no enabled REST collection every method gets 400 REQUEST_REFUSED (501); a failed relay whose result carries a provider's status gets 502 NO_PROVIDER_ANSWER instead of that status, and ROUTER_FAULT is always 500; a write whose outcome is unknown gets 500 OUTCOME_UNKNOWN with Part I's sentence instead of "transaction status unclear: <reason>"; a method other than GET and HEAD on /favicon.ico gets 405 with Allow: GET, HEAD (the favicon route's bare 405). relay_end's status on a failed REST request is the status the client got (it was the relay result's: 0 for a refusal, 500 beside unstaffable cross-validation). A REST request refused for its method or its path is counted in smartrouter_errors_total as USER_INVALID_REQUEST, source client (it was NODE_ENDPOINT_NOT_FOUND). A HEAD where the spec has no GET collection, or where the path's GET is a write, gets 405 (501). A DELETE is relayed where the spec has a DELETE collection (204 with nothing done; no bundled spec has one). OPTIONS on /favicon.ico gets the CORS preflight's 204 with the CORS headers (the favicon route's 200 with Allow: GET, HEAD, OPTIONS and no CORS headers). Every reply the web framework writes itself (a size limit, an unknown method, any framework error) carries the listener's CORS headers (none). relay_end's error_code for a router-providers-block that excludes every provider that could serve the request is USER_INVALID_REQUEST (PROTOCOL_NO_PROVIDERS). A spec with no enabled REST collection is no longer counted as NODE_ENDPOINT_NOT_FOUND.
+- build!: the router image carries no lava-specs; the spec version is chosen at deploy time (MAG-6194) ([#958]) [`763fb2eb`]
+  - an image run with no --use-static-spec refuses to start, where v1.8.0 boots on its bundled specs, and a spec source that cannot be loaded at boot stops the router, where v1.8.0 falls back to its bundled specs.
+- fix(rpcsmartrouter,chainlib,routersession)!: state a REST write's outcome when no copy served it, with the router's reply for an unknown or unsent write (MAG-5256) ([#925]) [`30181302`]
+  - on REST, a write whose outcome is unknown gets HTTP 500 with OUTCOME_UNKNOWN in Part I's envelope, Part I's sentence and Router-Write-Outcome: unknown, where it got "transaction status unclear: <reason> ...". A write every copy answered with a 5xx, a 429, a bare 404, 405, 409 or 410, a 3xx or an HTML 2xx gets that reply instead of a node's reply, and so does a bare caller status (a 400) beside a copy that may have run, and so does the node's refusal under a 2xx beside such a copy, and so does a 401, 402 or 403 beside such a copy. A write every copy refused with 401, 402 or 403 gains Router-Write-Outcome: rejected. A write that was not sent gets the router's reply that says so, under its router error's status, with Router-Write-Outcome: not_sent. On every interface, the router's own reply to a write no longer carries the node's Content-Type or Retry-After. On REST, JSON-RPC, Tendermint RPC and GraphQL, a write whose copies were redirected to a target that refused the connection gets OUTCOME_UNKNOWN, where it got the not-sent reply, and so does one whose copies were redirected by a 301, 302 or 303 to a target that answered, where it got the target's refusal, the target's reply or the target's acceptance.
+- fix(common,rpcsmartrouter): a node url whose path ends in an internal path serves it as it stands, a query or trailing slash after it included (MAG-5259) ([#968]) [`db9dd981`]
+  - a node url that declares no internal-path, and whose path ends in an internal path of its chain's spec followed by a query or a trailing slash, is now dialed as configured for that path, where the router asked for the path a second time; a node url whose query, not its path, ends in an internal path now derives that path's url. For such a url the config_effective event's derived urls change and its per-url series move: the doubled url's series end, the configured url carries that path's series (on a spec with a root collection, its internal_path label changes from "" to the path), and a url derived from a query that spelled the path starts series of its own.
+- fix(common,chainlib)!: send a client's encoded slash to the node as the client wrote it, and read the path both ways (MAG-5259) ([#976]) [`1927378c`]
+  - a client's REST or Tendermint RPC URI path reaches the node with its escapes as the client wrote them, "%2F" (either case) included, where the router decoded it and encoded it afresh: ".../denoms_metadata/ibc%2FX" is no longer sent as ".../ibc/X", nor "/a%41b" as "/aAb". A path with dot segments, a path that starts with an encoded slash, and a path net/http cannot send as written still go decoded, an inner "%2F" included. A REST path holding "%2F" that a node keeping "%2F" inside its segment reads as a switched-off api is refused as that api, with the router's 400 REQUEST_REFUSED, where it was relayed (".../supply/ibc%2FX" on COSMOSHUB). One that such a node reads as a write, where the decoded path is a read, is handled as that write.
+- fix(common,relaycore,chainlib,rpcsmartrouter)!: ask one more provider about every not-found row, read Solana's -32009 as one, and refuse a subscription method over HTTP (MAG-5279) ([#953]) [`3d7ce263`]
+  - a Solana read answered with -32009 goes on to one more provider that answers, and the client gets that provider's data or, when it has none either, the node's -32009. Before, the first provider's reply was the answer, except inside a JSON-RPC 5xx, where every provider was asked. With batch retries switched on (--disable-batch-request-retry=false), a batch every element of which answers a not-found (Solana's -32009, bitcoind's -5 transaction or block not-found) goes on to one more provider that answers; before, a Solana one was forwarded at once and a bitcoind one failed over to every provider. A Solana batch with another failed element beside its -32009 now fails over to every provider; before, it was forwarded at once. CHAIN_SOLANA_MISSING_LONG_TERM is now retryable, data scope, class C3 reason not_found. On JSON-RPC and Tendermint RPC over HTTP, a subscription method, or a batch that holds one, now gets HTTP 400 REQUEST_REFUSED and no provider is called; before, it was relayed. chainlib.NewSolanaNonRetryableError and chainlib.IsSolanaNonRetryableError are removed.
+- fix(chainlib,rpcsmartrouter,common)!: answer a JSON-RPC or Tendermint RPC request the router refuses or cannot serve with its own code, status and the caller's id (MAG-5247) ([#955]) [`cde8579f`]
+  - the router's own JSON-RPC and Tendermint RPC replies, over HTTP and in WebSocket frames, change code (-32000/555 to -32090..-32096; the router's own -32601 is gone), status (refusals 500/429 to 400, a parse error 200 to 400 under id null, no provider 500 to 503), error.data (router_error_code and router_error_name give way to router_error) and wording (a no-answer reply no longer names its cause). A request that names no method is refused with 400 instead of relayed. A Tendermint GET's {"error": "<text>"} body becomes a JSON-RPC error object under id -1.
+- fix(rpcsmartrouter,chainlib,relaycore,common)!: refuse cross-validation only the caller's own headers make impossible with 400 REQUEST_REFUSED (MAG-6223) ([#1004]) [`4c127812`]
+  - cross-validation that only the caller's own router-cross-validation-* headers make impossible is refused with HTTP 400 REQUEST_REFUSED (INVALID_ARGUMENT on gRPC) instead of the no-provider 5xx (UNAVAILABLE on gRPC); a client that retried it must lower its headers or name more groups instead.
+- fix(common)!: a REST body that names a missing route or a disallowed method is read by its status (MAG-5840) ([#994]) [`4df21882`]
+  - a REST reply whose body names a missing route or a disallowed method is classified by its HTTP status. A 400, 413, 422 or another status the table files as the caller's now ends the request with the node's reply instead of going to another provider. A 408 and every 5xx but 501 count against the endpoint. A REST write whose every copy answered a JSON 500 with such a body gets the router's OUTCOME_UNKNOWN (HTTP 500) instead of the node's reply.
+- fix(common)!: read the EVM node software's transaction words only on a chain that serves EVM JSON-RPC (MAG-5854) ([#1001]) [`0e74be23`]
+  - on a chain that does not serve EVM JSON-RPC, a JSON-RPC or Tendermint RPC error in one of these wordings no longer gets the EVM verdict (CHAIN_NONCE_TOO_LOW, CHAIN_GAS_TOO_LOW and the rest), which ended the request on the first node. Under a 2xx it is UNKNOWN_ERROR, retried on another provider and not blamed. Under any other status, the status decides.
+- fix(chainlib)!: an HTTP request pinned to a provider the router cannot use is answered with the router's sentence alone (MAG-6116) ([#997]) [`508fffbc`]
+  - on GraphQL, a failure the router states in a sentence of its own (a pin it cannot use, a cross-validation it cannot staff, an empty pool) carries that sentence alone instead of the router's full error text. A masked build now carries that sentence, where its reply carried no text before.
+- fix(routersession)!: a gRPC call cut off by HTTP/2 ENHANCE_YOUR_CALM may have reached the node, so a write cut off this way is unclear (MAG-5865) ([#993]) [`ea03e50f`]
+  - on gRPC, a call every provider cut off with an HTTP/2 ENHANCE_YOUR_CALM no longer gets grpc-go's RESOURCE_EXHAUSTED or UNAVAILABLE and its text. A write gets UNKNOWN with OUTCOME_UNKNOWN, and a read gets UNAVAILABLE with NO_PROVIDER_ANSWER. relay_end reads write_unknown or no_answer, with NODE_HTTP2_RATE_LIMITED on the attempts.
+- fix(rpcsmartrouter,chainlib)!: end a subscription whose url left rotation and stayed out for the head-stall grace, so its clients subscribe again elsewhere (MAG-5868) ([#1008]) [`3f74f493`]
+  - a WebSocket client whose subscription is on a url that left rotation, and stayed out for the head-stall grace while another url could take it, has its connection closed with 1013, and a gRPC client's stream ends with UNAVAILABLE; a WebSocket write subscription gets its final outcome-unknown frame instead and is never sent again. subscription_end is schema 2, with the end_reason left_rotation, and connection_end is schema 2, with the close_reason subscription_left_rotation; every other field and value is as in schema 1.
+- feat(chainlib,endpointstate,chaintracker,rpcsmartrouter)!: a node url's methods list keeps the router's own checks and head polls off it too, where another url of its provider runs them (MAG-5861) ([#1007]) [`c1d08fca`]
+  - a node url whose `methods` list leaves out the method the head is read with (eth_blockNumber on an EVM chain, the head request of a custom-head chain), in a provider entry with another url that is tracked, no longer gets a chain tracker of its own. It has no `rpc_endpoint_url_latest_block` series, its `rpc_endpoint_url_block_tracking` reads 0 instead of 1, and /debug/endpoint-state shows it as not_tracked_by_design. The provider's head comes from the tracked url. A url with no such sibling is polled as before.
+- fix(common,chainlib,rpcsmartrouter)!: a node url baked to one internal path serves the spec's other paths beside it, not under it (MAG-6275) ([#987]) [`26ac88ef`]
+  - a node url that declares no internal-path, and whose path ends in one of its chain's internal paths, is now dialed for each of the spec's other paths with that path in place of the one it ends in. Before, the router joined the other path under it. For such a url the config_effective event's derived urls change and its per-url series move: the doubled url's series end, and the swapped url starts series of its own. The provider can now serve those paths, which every check refused before. A url pinned to an internal-path is dialed as written, as before. A pinned url equal in full to a swapped one is merged with it, and one that differs in its key, timeout or add-ons is dialed beside it. So a config that pinned the other path's url next to an unpinned one can drop the pinned url.
+- fix(common,chainlib,relaycore,routersession,rpcsmartrouter,metrics)!: read a JSON-RPC reply in the chapter's order, so only a provider's own fault blames it (MAG-5248) ([#956]) [`4240eea0`]
+  - a JSON-RPC or Tendermint RPC provider url that redirects stops serving: its redirect is no longer followed, and when every provider redirects the client gets a node's 3xx without its Location header. A node's -32700 and -32600, a bare 4xx, an unknown error and a vendor's rate-limit wording are asked of another provider. Verdict names change in relay_end and smartrouter_errors_total: NODE_SERVER_ERROR becomes NODE_UNRECOGNIZED_ERROR; a node's -32700 is NODE_PARSE_ERROR (2027) and its -32600 NODE_REFUSED_REQUEST (2026), where they were USER_PARSE_ERROR and USER_INVALID_REQUEST (the USER_ names stay for the caller's own faults: the router's refusals, a batch element a node answers under id null, and other interfaces); and 2028 NODE_MALFORMED_REPLY is new. --batch-node-error-on-any defaults to true: a read batch with a failed element is a node error read by its worst element, carries router-identified-node-error and is never cached; a rate-limit element pauses its provider, and a provider-fault element counts toward --bench-after, held when it carries the node's error object. --batch-node-error-on-any=false restores the old reading, except for a batch reply whose element count or ids are not the batch's: that is NODE_MALFORMED_REPLY either way, and a read so answered is served as the node's reply with router-identified-node-error, never cached, and counted toward --bench-after, held when it carries the node's error object (main served a short array of results as an answer). An abci_query whose response code is not 0 no longer carries router-identified-node-error.
+- feat(metrics,relaycore,rpcsmartrouter,common)!: count each client request once on smartrouter_requests_outcome_total by Part I R-D's closed list, and keep the caller's mistakes off node errors (MAG-5250) ([#954]) [`8bc99b8f`]
+  - smartrouter_node_errors_total and GET /debug/relay-errors no longer count a caller's mistake (C2). A C2 inside a JSON-RPC 5xx now counts in rpc_endpoint_total_relays_serviced and smartrouter_requests_success_total, not in rpc_endpoint_total_errored and smartrouter_requests_failed_total. On every family, an unlisted method's label is cut to 64 bytes with control characters escaped (REST paths excepted), and an unlisted element of a batch label is shaped as it is alone, so those series change their method value. On TRX, "id must be legal block hash." reads CHAIN_TRON_BLOCK_HASH_NOT_HELD (3380), not NODE_UNRECOGNIZED_ERROR (2020), in smartrouter_errors_total, relay_end and the classified-error log line.
+- fix(chainlib,common,rpcsmartrouter,holdoff)!: flag a batch with a failed element and keep it out of the cache, and count the 429s that arrive during a hold-off (MAG-5061) ([#952]) [`11923742`]
+  - a 2xx JSON-RPC or Tendermint RPC batch reply with an element that is not an answer carries router-identified-node-error: true and is never cached under either value of --batch-node-error-on-any. This adds the header to a write batch with one send accepted and one refused, and to a read batch with a failed element beside an answer under --batch-node-error-on-any=false. A Tendermint abci_query application error is an answer: a batch whose failed elements are all such errors gets no header and is not cached. A cached batch with a failed element, or with an element count that differs from the request's, is passed over on both cache tiers, and a batch that holds a notification is no longer cached. A 429 that arrives during its provider's escalation no longer gives its URL a strike or a hold-off of its own; only its Retry-After can still hold the URL. A rate-limit refusal that arrives while its endpoint is already paused is counted as smartrouter_rate_limit_holdoffs_total{event="suppressed"}, a new event value.
+- fix(chainlib)!: a REST reply whose node names no Content-Type is labelled by its body, not as application/json (MAG-6399) ([#1022]) [`f3f31866`]
+  - on REST, a reply whose node sent no Content-Type no longer always carries application/json. A body that is not valid JSON carries text/plain; charset=utf-8 when it is valid UTF-8 and application/octet-stream when it is not, and an empty body carries no Content-Type. A failed relay's reply with no Content-Type from the node carries application/json when its body is valid JSON and application/octet-stream when it is not UTF-8, where both carried text/plain; charset=utf-8. A reply whose node sent a Content-Type header with no value carries the type of its body, where it carried text/plain; charset=utf-8. A valid JSON body on a relay that succeeded, and every reply whose node names a Content-Type, are unchanged, as are JSON-RPC, Tendermint RPC and GraphQL.
+- fix(rpcsmartrouter)!: refuse a batch that holds a write and takes an add-on unless every write in it needs that add-on (MAG-6398) ([#1020]) [`3f75d715`]
+  - a JSON-RPC or Tendermint RPC batch that holds a write needing an add-on and a write that does not need it is refused with REQUEST_REFUSED (-32090) and Router-Write-Outcome: not_sent; send each write in its own request.
+
+#### Dependency updates
+- chore(deps): bump the opentelemetry group with 7 updates ([#970]) [`3d97aa50`]
+- chore(deps): bump github.com/tidwall/gjson from 1.20.7 to 1.21.3 ([#971]) [`bb0f4fd5`]
+- chore(deps): bump github.com/valyala/fasthttp from 1.80.0 to 1.82.0 ([#972]) [`4f6e7046`]
+- chore(deps): bump github.com/tidwall/sjson from 1.2.11 to 1.2.12 ([#973]) [`927e85ed`]
+- chore(deps): bump github.com/ethereum/go-ethereum ([#974]) [`f8053a31`]
+
+#### New Features
+- feat(spec,specvalidate): the generated row tests, and one method for what a section takes from its parents (MAG-5847) ([#935]) [`6419d9ce`]
+- feat(metrics,routersession,chainlib,endpointstate,rpcsmartrouter): count the router's own upstream requests by operation and outcome, and the gRPC request blocks it could not read (MAG-4563) ([#943]) [`dc38f8cc`]
+- feat(rpcsmartrouter): name a REST write's transaction hash from its reply, or by its chain's formula (MAG-5257) ([#917]) [`9a345d06`]
+- feat(specvalidate): a Substrate row may cite polkadot-sdk and substrate-api-sidecar (MAG-6217) ([#963]) [`f855398c`]
+- feat(specvalidate): Stellar, Tezos and Cardano rows may cite stellar-horizon, tezos-mirror and cardano-ledger (MAG-6263) ([#967]) [`2522d6b4`]
+- feat(rpcsmartrouter,routersession): a request header that limits cross-validation to named provider groups, and an epoch change during selection no longer drops the providers a request left out (MAG-6214) ([#980]) [`f275632e`]
+- feat(rpcsmartrouter,relaycore): relay_end gives each answer of a cross-validated round its hash, and the agreement-threshold line names its request (MAG-5347) ([#986]) [`a792f24d`]
+- feat(chainlib,endpointstate,chaintracker,rpcsmartrouter)!: a node url's methods list keeps the router's own checks and head polls off it too, where another url of its provider runs them (MAG-5861) ([#1007]) [`c1d08fca`]
+- feat(rpcsmartrouter): name a REST write's transaction hash from the request on Bitcoin, Bitcoin Cash, Tron's JSON broadcast, every Sidecar submit, Celestia and Stellar's v0 envelope (MAG-6229) ([#1011]) [`c84207e5`]
+- feat(specvalidate): error rows may cite the EVM, Quai, Tron, Avalanche, Filecoin, Stellar RPC, Aptos, EOS and MultiversX node software (MAG-6397) ([#1012]) [`5d05900d`]
+- feat(specvalidate): error rows may cite the Flow EVM, Aleo, Linea, WEMIX, Stacks, Flare, X Layer and Berachain node software (MAG-5904) ([#1028]) [`5f47b3d5`]
+- feat(metrics,relaycore,rpcsmartrouter,common)!: count each client request once on smartrouter_requests_outcome_total by Part I R-D's closed list, and keep the caller's mistakes off node errors (MAG-5250) ([#954]) [`8bc99b8f`]
+- feat(rpcsmartrouter,routersession,metrics): probe a url that refuses the router and take it out of rotation when the probe is refused too (MAG-6269) ([#1010]) [`e948807f`]
+
 #### Bug fixes
-- fix(chainlib): decode a request body once, within the body limit: the same change as [#1018] on main.
-- fix(rpcsmartrouter): bound the text `base58Decode` reads, at 2048 characters: the bound [#1011] added on main. A Solana `sendTransaction` whose base58 text is longer, which no node takes, now names no signature.
+- fix(chainlib): read an XRP error inside a JSON-RPC batch element as a node error (MAG-5049) ([#927]) [`976555da`]
+- fix(common)!: the error reply names no host that Go writes on its own (MAG-6084) ([#928]) [`6e4cc661`]
+- fix(common,chainlib,rpcsmartrouter)!: read a failed CosmWasm smart query on gRPC and REST as the contract's answer, not the node's (MAG-5858) ([#912]) [`9d59c18b`]
+- fix(chainlib,common,relaycore,routersession,rpcsmartrouter)!: answer a failed gRPC call with the router's sentence for its kind of failure (MAG-5837) ([#940]) [`57e403ac`]
+- fix(cache,routersession,performance,metrics)!: a pod trusts a sticky claim for as long as the registry holds it, and claimed counts only the writes that made one (MAG-4128) ([#946]) [`570ac1ca`]
+- fix(common)!: read nodeos's unknown block by its whole message, and CometBFT's answer to a query it could not read by its rows (MAG-5860) ([#936]) [`2b4b45c5`]
+- fix(chainlib,rpcsmartrouter,common)!: answer each read of a batch holding a write with a compact error, and read the batch's writes and ids when it is parsed (MAG-5939) ([#937]) [`11cebbc3`]
+- fix(rpcsmartrouter)!: an EVM send a node already holds is accepted, ahead of every other copy (MAG-5242) ([#950]) [`5ef7071b`]
+- fix(routersession): mask a gRPC node error's message as the node wrote it (MAG-5941) ([#938]) [`d5e47822`]
+- fix(utils): read a url's escaped quoted query value whole, and take its scheme only from its start (MAG-5838) ([#939]) [`06a5abae`]
+- fix(common)!: stop blaming the endpoint for geth's refusals of the transaction itself (MAG-5268) ([#945]) [`b7fc4158`]
+- fix(rpcsmartrouter,common,routersession)!: bound how long a write waits for a silent node (MAG-4067) ([#922]) [`e8394491`]
+- fix(rpcsmartrouter,routersession,common,metrics)!: spread full provider verification independently of epochs (MAG-2887) ([#897]) [`5ce86368`]
+- fix(rpcsmartrouter): each provider's verification retry starts at its due time, whatever another provider's retry on the chain is doing (MAG-5727) ([#951]) [`6798bfd7`]
+- fix(chainlib,common,rpcsmartrouter)!: give each gRPC reply the router writes itself the status of its router error, and name that error in a Router-Error trailer and an ErrorInfo detail (MAG-5131) ([#944]) [`0182ff3c`]
+- fix(rpcsmartrouter): /debug/verification shows a dark chain's cadence: when its next dark pass starts, and how many have started since it went dark (MAG-5728) ([#959]) [`0790ebb2`]
+- fix(metrics,chainlib,rpcsmartrouter): keep no segment of 16 or more characters of an unmatched REST path in a method label, unless the spec names it (MAG-5258) ([#920]) [`5e75f917`]
+- fix(common,chainlib,rpcsmartrouter)!: send the node url's path as the JSON-RPC sender does, for relays and checks alike, and collapse an encoded leading slash (MAG-5259) ([#921]) [`a69541d5`]
+- fix(common,chainlib,relaycore,relaypolicy,routersession,rpcsmartrouter,endpointstate,specvalidate)!: read a REST read's reply in the rulebook's order of checks (MAG-5254) ([#924]) [`8f820e48`]
+- fix(rpcsmartrouter): read the retry intervals once per schedule, so the retry loop no longer races a test that sets them back (MAG-6224) ([#964]) [`a096f510`]
+- fix(chainlib,rpcsmartrouter): /debug/verification names a retried check's failure as the gauge does: failedAs latest-block for a check the head read failed (MAG-5729) ([#960]) [`a88b8765`]
+- fix(rpcsmartrouter): a provider refused only for its configuration is not retried on a backoff; the full pass still re-checks it (MAG-5730) ([#961]) [`5ca8a17c`]
+- fix(chainlib,rpcsmartrouter): verification logs say what happened: no ERROR line per undefined add-on, and "refusing node url" only once a refusal takes effect (MAG-5731) ([#962]) [`37f0c497`]
+- fix(chainlib,rpcsmartrouter)!: answer a REST request the router refuses or cannot serve with the router's error object, and a method the path does not serve with 405 (MAG-5255, MAG-3525) ([#919]) [`3915396a`]
+- fix(rpcsmartrouter,chainlib,routersession)!: state a REST write's outcome when no copy served it, with the router's reply for an unknown or unsent write (MAG-5256) ([#925]) [`30181302`]
+- fix(common,rpcsmartrouter): a node url whose path ends in an internal path serves it as it stands, a query or trailing slash after it included (MAG-5259) ([#968]) [`db9dd981`]
+- fix(routersession): ask a node's gRPC reflection one unlisted name at a time, and not at all for one reflection-timeout after it says it serves none (MAG-5834) ([#915]) [`97548f37`]
+- fix(chainlib): find a body's signed bytes for a log line in one pass, not by a 67-copy regular expression (MAG-6268) ([#969]) [`80cda0b6`]
+- fix(chainlib,relaycore,relaypolicy,routersession,rpcsmartrouter): count a JSON-RPC, Tendermint RPC or REST read's node error document toward --bench-after only once another provider answers the same request (MAG-5867) ([#914]) [`c6a6072b`]
+- fix(chainlib): the chain router takes a node url whose path ends in an internal path as that path's endpoint, as the router's endpoint list does (MAG-5259) ([#975]) [`ec8339e9`]
+- fix(common,chainlib)!: send a client's encoded slash to the node as the client wrote it, and read the path both ways (MAG-5259) ([#976]) [`1927378c`]
+- fix(chainlib,rpcsmartrouter): a REST write's empty or plain-text 2xx follows the chain's plain_text opt-in (MAG-6260) ([#977]) [`fc4c8666`]
+- fix(rpcsmartrouter): a REST write's or broadcast's redirect strike counts at once, and relay_end names the redirect that left a write open (MAG-6236) ([#965]) [`2745a1c1`]
+- fix(common,keeper): ALGORANDIDX and MULTIVERSXAPI take their node's chain family, and MULTIVERSXAPI's POST /batch joins the write-method table (MAG-6304) ([#983]) [`5ed02cc4`]
+- fix(common,relaycore,chainlib,rpcsmartrouter)!: ask one more provider about every not-found row, read Solana's -32009 as one, and refuse a subscription method over HTTP (MAG-5279) ([#953]) [`3d7ce263`]
+- fix(rpcsmartrouter): serve a client at once from a displaced subscription and open the replacement in the background (MAG-5405) ([#830]) [`7665ae00`]
+- fix(chainlib,rpcsmartrouter,common)!: answer a JSON-RPC or Tendermint RPC request the router refuses or cannot serve with its own code, status and the caller's id (MAG-5247) ([#955]) [`cde8579f`]
+- fix(rpcsmartrouter,chainlib,relaycore,common)!: refuse cross-validation only the caller's own headers make impossible with 400 REQUEST_REFUSED (MAG-6223) ([#1004]) [`4c127812`]
+- fix(rpcsmartrouter,chainlib): parse a gRPC reply's block on a copy of the request's message, not the message every provider shares (MAG-5680) ([#990]) [`b0b27eba`]
+- fix(chainlib): a spec header declared with capital letters is forwarded to the node (MAG-6299) ([#985]) [`af47bedb`]
+- fix(routersession): a write with a copy on a provider in rotation sends none to a primary out of rotation (MAG-6080) ([#996]) [`58bd8804`]
+- fix(common,chainlib,chaintracker): the router's own head read takes a server's HTTP/2 ENHANCE_YOUR_CALM as a rate limit (MAG-5866) ([#989]) [`1a97ff8c`]
+- fix(chainlib): take a REST write's values and an opaque body's pieces out of a log line in one pass, not one search each (MAG-6270) ([#1000]) [`aabdda25`]
+- fix(rpcsmartrouter,chainlib): a gRPC stream the node ends with a refusal brings the node's trailers back, as a unary call's error does (MAG-5853) ([#992]) [`85f45abb`]
+- fix(utils,common): mask a configured credential in its base64 forms, and a url's user:password pair (MAG-5940) ([#998]) [`18c7c365`]
+- fix(common)!: a REST body that names a missing route or a disallowed method is read by its status (MAG-5840) ([#994]) [`4df21882`]
+- fix(common)!: read the EVM node software's transaction words only on a chain that serves EVM JSON-RPC (MAG-5854) ([#1001]) [`0e74be23`]
+- fix(chainlib)!: an HTTP request pinned to a provider the router cannot use is answered with the router's sentence alone (MAG-6116) ([#997]) [`508fffbc`]
+- fix(routersession)!: a gRPC call cut off by HTTP/2 ENHANCE_YOUR_CALM may have reached the node, so a write cut off this way is unclear (MAG-5865) ([#993]) [`ea03e50f`]
+- fix(rpcsmartrouter): a gRPC subscription whose stream the node ends before its first message moves to the next node (MAG-5849) ([#999]) [`04da6419`]
+- fix(rpcsmartrouter,chainlib)!: end a subscription whose url left rotation and stayed out for the head-stall grace, so its clients subscribe again elsewhere (MAG-5868) ([#1008]) [`3f74f493`]
+- fix(rpcsmartrouter): relay_end records a request the router refused before asking an upstream under the router's verdict, never as a connection fault (MAG-5835) ([#1002]) [`a2681efc`]
+- fix(common,relaycore,rpcsmartrouter): a read that ends on a not-found answer applies the strikes held for its other providers (MAG-6332) ([#1003]) [`d80b7033`]
+- fix(common,chainlib,rpcsmartrouter)!: a node url baked to one internal path serves the spec's other paths beside it, not under it (MAG-6275) ([#987]) [`26ac88ef`]
+- fix(rpcsmartrouter): subscriptions to XRP Ledger streams alone share one upstream connection for each set of streams (MAG-5874) ([#1009]) [`a597b13f`]
+- fix(rpcsmartrouter): a node url's methods list restricts subscriptions as it restricts relays (MAG-5678) ([#991]) [`9804dc60`]
+- fix(keeper,rpcsmartrouter,common): the write-method table covers lava-specs main's new writes, COSMOSSDK53/54 name their REST broadcast's hash, and Polkadot Asset Hub's rows are declared (MAG-6409) ([#1014]) [`85bcb125`]
+- fix(common,relaycore): a blob send's insufficient funds may have run (MAG-5268) ([#1013]) [`59f23365`]
+- fix(chainlib): decode a request body once, within the body limit (MAG-6421) ([#1018]) [`808bdb28`]
+- fix(common): a request quoted in a Solana or bitcoind error no longer reads as a not-found (MAG-6412) ([#1019]) [`2f5e00ac`]
+- fix(common,chainlib,relaycore,routersession,rpcsmartrouter,metrics)!: read a JSON-RPC reply in the chapter's order, so only a provider's own fault blames it (MAG-5248) ([#956]) [`4240eea0`]
+- fix(chainlib,common,rpcsmartrouter,holdoff)!: flag a batch with a failed element and keep it out of the cache, and count the 429s that arrive during a hold-off (MAG-5061) ([#952]) [`11923742`]
+- fix(chainlib)!: a REST reply whose node names no Content-Type is labelled by its body, not as application/json (MAG-6399) ([#1022]) [`f3f31866`]
+- fix(routersession): store a provider's used compute units atomically, as the provider sorts read them (MAG-6381) ([#1017]) [`789df05d`]
+- fix(rpcsmartrouter)!: refuse a batch that holds a write and takes an add-on unless every write in it needs that add-on (MAG-6398) ([#1020]) [`3f75d715`]
 
-#### Dependencies
-- Go 1.26.12 and `golang.org/x/net` v0.64.0, as [#981] on main.
+#### Documentation updates
+- docs(prd): rows act from a pinned spec commit, both windows are 7 days, and unmoved families' spec_only stays out of them (MAG-5609) ([#984]) [`a7c65382`]
+- docs(prd): every node-software row is in the specs before reads, and the node's documentation admits a row (MAG-4910) ([#995]) [`adc15119`]
+- docs(changelog): add the v1.8.1 section (MAG-6450) ([#1034]) [`5a069113`]
+- docs(changelog): remove the v1.8.1 section (MAG-6450) ([#1035]) [`8a03d68d`]
 
-[#1018]: https://github.com/magma-Devs/smart-router/pull/1018
+#### Build process updates
+- build!: the router image carries no lava-specs; the spec version is chosen at deploy time (MAG-6194) ([#958]) [`763fb2eb`]
+- ci: give each test binary 30 minutes under the race detector, as protocol/rpcsmartrouter now takes more than 20 (MAG-6261) ([#966]) [`324baabd`]
+- build(deps): move to Go 1.26.12 and golang.org/x/net v0.64.0 so govulncheck passes (MAG-6297) ([#981]) [`5818b3af`]
+
+[#1000]: https://github.com/magma-Devs/smart-router/pull/1000
+[#1001]: https://github.com/magma-Devs/smart-router/pull/1001
+[#1002]: https://github.com/magma-Devs/smart-router/pull/1002
+[#1003]: https://github.com/magma-Devs/smart-router/pull/1003
+[#1004]: https://github.com/magma-Devs/smart-router/pull/1004
+[#1007]: https://github.com/magma-Devs/smart-router/pull/1007
+[#1008]: https://github.com/magma-Devs/smart-router/pull/1008
+[#1009]: https://github.com/magma-Devs/smart-router/pull/1009
+[#1010]: https://github.com/magma-Devs/smart-router/pull/1010
 [#1011]: https://github.com/magma-Devs/smart-router/pull/1011
+[#1012]: https://github.com/magma-Devs/smart-router/pull/1012
+[#1013]: https://github.com/magma-Devs/smart-router/pull/1013
+[#1014]: https://github.com/magma-Devs/smart-router/pull/1014
+[#1017]: https://github.com/magma-Devs/smart-router/pull/1017
+[#1018]: https://github.com/magma-Devs/smart-router/pull/1018
+[#1019]: https://github.com/magma-Devs/smart-router/pull/1019
+[#1020]: https://github.com/magma-Devs/smart-router/pull/1020
+[#1022]: https://github.com/magma-Devs/smart-router/pull/1022
+[#1028]: https://github.com/magma-Devs/smart-router/pull/1028
+[#1034]: https://github.com/magma-Devs/smart-router/pull/1034
+[#1035]: https://github.com/magma-Devs/smart-router/pull/1035
+[#830]: https://github.com/magma-Devs/smart-router/pull/830
+[#897]: https://github.com/magma-Devs/smart-router/pull/897
+[#912]: https://github.com/magma-Devs/smart-router/pull/912
+[#914]: https://github.com/magma-Devs/smart-router/pull/914
+[#915]: https://github.com/magma-Devs/smart-router/pull/915
+[#917]: https://github.com/magma-Devs/smart-router/pull/917
+[#919]: https://github.com/magma-Devs/smart-router/pull/919
+[#920]: https://github.com/magma-Devs/smart-router/pull/920
+[#921]: https://github.com/magma-Devs/smart-router/pull/921
+[#922]: https://github.com/magma-Devs/smart-router/pull/922
+[#924]: https://github.com/magma-Devs/smart-router/pull/924
+[#925]: https://github.com/magma-Devs/smart-router/pull/925
+[#927]: https://github.com/magma-Devs/smart-router/pull/927
+[#928]: https://github.com/magma-Devs/smart-router/pull/928
+[#935]: https://github.com/magma-Devs/smart-router/pull/935
+[#936]: https://github.com/magma-Devs/smart-router/pull/936
+[#937]: https://github.com/magma-Devs/smart-router/pull/937
+[#938]: https://github.com/magma-Devs/smart-router/pull/938
+[#939]: https://github.com/magma-Devs/smart-router/pull/939
+[#940]: https://github.com/magma-Devs/smart-router/pull/940
+[#943]: https://github.com/magma-Devs/smart-router/pull/943
+[#944]: https://github.com/magma-Devs/smart-router/pull/944
+[#945]: https://github.com/magma-Devs/smart-router/pull/945
+[#946]: https://github.com/magma-Devs/smart-router/pull/946
+[#950]: https://github.com/magma-Devs/smart-router/pull/950
+[#951]: https://github.com/magma-Devs/smart-router/pull/951
+[#952]: https://github.com/magma-Devs/smart-router/pull/952
+[#953]: https://github.com/magma-Devs/smart-router/pull/953
+[#954]: https://github.com/magma-Devs/smart-router/pull/954
+[#955]: https://github.com/magma-Devs/smart-router/pull/955
+[#956]: https://github.com/magma-Devs/smart-router/pull/956
+[#958]: https://github.com/magma-Devs/smart-router/pull/958
+[#959]: https://github.com/magma-Devs/smart-router/pull/959
+[#960]: https://github.com/magma-Devs/smart-router/pull/960
+[#961]: https://github.com/magma-Devs/smart-router/pull/961
+[#962]: https://github.com/magma-Devs/smart-router/pull/962
+[#963]: https://github.com/magma-Devs/smart-router/pull/963
+[#964]: https://github.com/magma-Devs/smart-router/pull/964
+[#965]: https://github.com/magma-Devs/smart-router/pull/965
+[#966]: https://github.com/magma-Devs/smart-router/pull/966
+[#967]: https://github.com/magma-Devs/smart-router/pull/967
+[#968]: https://github.com/magma-Devs/smart-router/pull/968
+[#969]: https://github.com/magma-Devs/smart-router/pull/969
+[#970]: https://github.com/magma-Devs/smart-router/pull/970
+[#971]: https://github.com/magma-Devs/smart-router/pull/971
+[#972]: https://github.com/magma-Devs/smart-router/pull/972
+[#973]: https://github.com/magma-Devs/smart-router/pull/973
+[#974]: https://github.com/magma-Devs/smart-router/pull/974
+[#975]: https://github.com/magma-Devs/smart-router/pull/975
+[#976]: https://github.com/magma-Devs/smart-router/pull/976
+[#977]: https://github.com/magma-Devs/smart-router/pull/977
+[#980]: https://github.com/magma-Devs/smart-router/pull/980
 [#981]: https://github.com/magma-Devs/smart-router/pull/981
+[#983]: https://github.com/magma-Devs/smart-router/pull/983
+[#984]: https://github.com/magma-Devs/smart-router/pull/984
+[#985]: https://github.com/magma-Devs/smart-router/pull/985
+[#986]: https://github.com/magma-Devs/smart-router/pull/986
+[#987]: https://github.com/magma-Devs/smart-router/pull/987
+[#989]: https://github.com/magma-Devs/smart-router/pull/989
+[#990]: https://github.com/magma-Devs/smart-router/pull/990
+[#991]: https://github.com/magma-Devs/smart-router/pull/991
+[#992]: https://github.com/magma-Devs/smart-router/pull/992
+[#993]: https://github.com/magma-Devs/smart-router/pull/993
+[#994]: https://github.com/magma-Devs/smart-router/pull/994
+[#995]: https://github.com/magma-Devs/smart-router/pull/995
+[#996]: https://github.com/magma-Devs/smart-router/pull/996
+[#997]: https://github.com/magma-Devs/smart-router/pull/997
+[#998]: https://github.com/magma-Devs/smart-router/pull/998
+[#999]: https://github.com/magma-Devs/smart-router/pull/999
+[`0182ff3c`]: https://github.com/magma-Devs/smart-router/commit/0182ff3ca26e4cee999d55ab852bc6c63042e16d
+[`04da6419`]: https://github.com/magma-Devs/smart-router/commit/04da64190fca7720aa6099f2bcb42c7e43350849
+[`06a5abae`]: https://github.com/magma-Devs/smart-router/commit/06a5abae0858bcc0d0a34522b64980028985f8fa
+[`0790ebb2`]: https://github.com/magma-Devs/smart-router/commit/0790ebb2b6e487de78c6c1d41dff1277cf39acaa
+[`0e74be23`]: https://github.com/magma-Devs/smart-router/commit/0e74be2342932c2cc4b8b8f237e999b4c0f49eca
+[`11923742`]: https://github.com/magma-Devs/smart-router/commit/11923742c532d0097c16bbcdc5123a999896f07d
+[`11cebbc3`]: https://github.com/magma-Devs/smart-router/commit/11cebbc38cf1ade6675f0b95dd2cd6ce126db1e8
+[`18c7c365`]: https://github.com/magma-Devs/smart-router/commit/18c7c365351ef8924d6f1e31b137a48c8003dbb8
+[`1927378c`]: https://github.com/magma-Devs/smart-router/commit/1927378c79110c86b01f420eeabeaa8bf1ebad37
+[`1a97ff8c`]: https://github.com/magma-Devs/smart-router/commit/1a97ff8ce19ff9abaf427cdbc76b13ed17887dde
+[`2522d6b4`]: https://github.com/magma-Devs/smart-router/commit/2522d6b4aec6fcaa9d5d987f91a35c96cffa2051
+[`26ac88ef`]: https://github.com/magma-Devs/smart-router/commit/26ac88ef04ade3a2821829ef754665f2956ca684
+[`2745a1c1`]: https://github.com/magma-Devs/smart-router/commit/2745a1c121f9bd8eddc42642126bbee6ac14c84c
+[`2b4b45c5`]: https://github.com/magma-Devs/smart-router/commit/2b4b45c555cfe79899bd497d9e294ee8d9988868
+[`2f5e00ac`]: https://github.com/magma-Devs/smart-router/commit/2f5e00ac7625b95388efd8448be3c3b4aeee2f4b
+[`30181302`]: https://github.com/magma-Devs/smart-router/commit/30181302bf5275db67d7e1c8ae15bcb3a1f445f5
+[`324baabd`]: https://github.com/magma-Devs/smart-router/commit/324baabd0a51dbf7f741485f9891c093435ea84e
+[`37f0c497`]: https://github.com/magma-Devs/smart-router/commit/37f0c497e8dce2133ff9d0912f818328413c45b3
+[`3915396a`]: https://github.com/magma-Devs/smart-router/commit/3915396aa0ded8b08b4b88d4c9ec8d7109a91ef2
+[`3d7ce263`]: https://github.com/magma-Devs/smart-router/commit/3d7ce263347d657df65a9da6490530d93bbdecac
+[`3d97aa50`]: https://github.com/magma-Devs/smart-router/commit/3d97aa50444867ab5d4bb39db109ca0c6ce265f5
+[`3f74f493`]: https://github.com/magma-Devs/smart-router/commit/3f74f493ac334938d219f6c672d7ccd633c79b5a
+[`3f75d715`]: https://github.com/magma-Devs/smart-router/commit/3f75d715a965a9ca9c2ec918f6a5748b7cdb0523
+[`4240eea0`]: https://github.com/magma-Devs/smart-router/commit/4240eea01662221aaae231300025f098d78e5f30
+[`4c127812`]: https://github.com/magma-Devs/smart-router/commit/4c127812ab985a8d757ea0d6f4a2ce2dc88e0373
+[`4df21882`]: https://github.com/magma-Devs/smart-router/commit/4df218824721db7635932a66af2290c55f99dbed
+[`4f6e7046`]: https://github.com/magma-Devs/smart-router/commit/4f6e70462d78b9a9d6b3539ea584f15279f5de2f
+[`508fffbc`]: https://github.com/magma-Devs/smart-router/commit/508fffbc28c1ffecbb4fe4d1e5c773a13cf3de10
+[`570ac1ca`]: https://github.com/magma-Devs/smart-router/commit/570ac1ca916baf3206b34f0d18333fa29c19617f
+[`57e403ac`]: https://github.com/magma-Devs/smart-router/commit/57e403ac7d67a4a47a9af0bb3ac5d7b680e057be
+[`5818b3af`]: https://github.com/magma-Devs/smart-router/commit/5818b3afe5556f5c859c20d5d73ed51ace80eb9a
+[`58bd8804`]: https://github.com/magma-Devs/smart-router/commit/58bd88046f07b8564ed0d21872148d98c1441a9f
+[`59f23365`]: https://github.com/magma-Devs/smart-router/commit/59f233659d85db5f85211a0076430f67fea63107
+[`5a069113`]: https://github.com/magma-Devs/smart-router/commit/5a0691130cf929a18f2809dd90268c26fcdb0e00
+[`5ca8a17c`]: https://github.com/magma-Devs/smart-router/commit/5ca8a17c7283845cbb9f25f7d9abbffaf5ff2c66
+[`5ce86368`]: https://github.com/magma-Devs/smart-router/commit/5ce86368ad68bcc88bb31b549bd0fb930fdcdb60
+[`5d05900d`]: https://github.com/magma-Devs/smart-router/commit/5d05900d932a74c324a6e0d26eaf03babb874420
+[`5e75f917`]: https://github.com/magma-Devs/smart-router/commit/5e75f91729dd681d874fa1b47ded10d7a158abcf
+[`5ed02cc4`]: https://github.com/magma-Devs/smart-router/commit/5ed02cc44e1562e531c520a965bb6d69063a0c07
+[`5ef7071b`]: https://github.com/magma-Devs/smart-router/commit/5ef7071b8b3141d2c07e561d7bcfd06585a42b0c
+[`5f47b3d5`]: https://github.com/magma-Devs/smart-router/commit/5f47b3d55acde2f3c6fcc0b0a38e855427c292ba
+[`6419d9ce`]: https://github.com/magma-Devs/smart-router/commit/6419d9cea3be9fa1a67fe27a88619bd5c4d25f90
+[`6798bfd7`]: https://github.com/magma-Devs/smart-router/commit/6798bfd7d5d1c17cf17b9f709baf6c5d76871ab4
+[`6e4cc661`]: https://github.com/magma-Devs/smart-router/commit/6e4cc6617bc03f7904f6531383e317fb52026178
+[`763fb2eb`]: https://github.com/magma-Devs/smart-router/commit/763fb2eb62d02f55b6e90e61ff140a48483dbc66
+[`7665ae00`]: https://github.com/magma-Devs/smart-router/commit/7665ae0027f61022daa74b92152358a6e062d030
+[`789df05d`]: https://github.com/magma-Devs/smart-router/commit/789df05d689fbc78764c9f62aa298b4accb7b6b1
+[`808bdb28`]: https://github.com/magma-Devs/smart-router/commit/808bdb28baa4be088cbc42aae7e7580aac23ef4c
+[`80cda0b6`]: https://github.com/magma-Devs/smart-router/commit/80cda0b672639790b95fb727c1f01b5d35f3dc64
+[`85bcb125`]: https://github.com/magma-Devs/smart-router/commit/85bcb125fba06d6ad4c69494b77847ed7105a957
+[`85f45abb`]: https://github.com/magma-Devs/smart-router/commit/85f45abb3e54614b5acd474aa182e83bf4adb6cd
+[`8a03d68d`]: https://github.com/magma-Devs/smart-router/commit/8a03d68d4cff2eeefda9ff2b835b07f685c85bf8
+[`8bc99b8f`]: https://github.com/magma-Devs/smart-router/commit/8bc99b8fe08f8e0336447cfb17233d3cdf1183ee
+[`8f820e48`]: https://github.com/magma-Devs/smart-router/commit/8f820e4845587521acdc962e68a9960afff6884e
+[`927e85ed`]: https://github.com/magma-Devs/smart-router/commit/927e85ed7f6538d47ae17f9739f507804c929da1
+[`97548f37`]: https://github.com/magma-Devs/smart-router/commit/97548f3777af4f203a318fd5094b2d159627bfb2
+[`976555da`]: https://github.com/magma-Devs/smart-router/commit/976555da08406ca22b03f60c63f67b0fee1b1eb9
+[`9804dc60`]: https://github.com/magma-Devs/smart-router/commit/9804dc60878eb541cc88d166302c2ae915087c6e
+[`9a345d06`]: https://github.com/magma-Devs/smart-router/commit/9a345d061a8d6c318d81df7ce4b1bd7d3ad2a2f6
+[`9d59c18b`]: https://github.com/magma-Devs/smart-router/commit/9d59c18b696b2fb21e2865d26f14c7d54691e906
+[`a096f510`]: https://github.com/magma-Devs/smart-router/commit/a096f5107300667439e8fce2ce7841548abe000f
+[`a2681efc`]: https://github.com/magma-Devs/smart-router/commit/a2681efc95cedda5af169eeab01fe905e4e5f4a0
+[`a597b13f`]: https://github.com/magma-Devs/smart-router/commit/a597b13fb268c4ef7b8d76eca05389266811e407
+[`a69541d5`]: https://github.com/magma-Devs/smart-router/commit/a69541d542cd117fb2871c07ad219e7fb1548eed
+[`a792f24d`]: https://github.com/magma-Devs/smart-router/commit/a792f24d7d84c9b36cb06680d9bb84c6287506bb
+[`a7c65382`]: https://github.com/magma-Devs/smart-router/commit/a7c653828931a0ef0e75e2a5ecf47b5c82940132
+[`a88b8765`]: https://github.com/magma-Devs/smart-router/commit/a88b8765246781d6c5cf9a2fdb9b83fd67a2820c
+[`aabdda25`]: https://github.com/magma-Devs/smart-router/commit/aabdda25243b933eb246246a54f2f8c653c6f52c
+[`adc15119`]: https://github.com/magma-Devs/smart-router/commit/adc15119dacd6ee4461654d24f16d341dd44a56a
+[`af47bedb`]: https://github.com/magma-Devs/smart-router/commit/af47bedb0d9fb2d62c92a70e2d278d533b7c9eb0
+[`b0b27eba`]: https://github.com/magma-Devs/smart-router/commit/b0b27eba478e31d56004418b754ceae5507bd3e2
+[`b7fc4158`]: https://github.com/magma-Devs/smart-router/commit/b7fc4158853345fbcf1bb352427638202c850820
+[`bb0f4fd5`]: https://github.com/magma-Devs/smart-router/commit/bb0f4fd56e89df6a65b97812778d916929a86ebe
+[`c1d08fca`]: https://github.com/magma-Devs/smart-router/commit/c1d08fcacab96dff1282d76307517f885972ffd7
+[`c6a6072b`]: https://github.com/magma-Devs/smart-router/commit/c6a6072bcdf8714fb9f7fec54e25a07b87997e07
+[`c84207e5`]: https://github.com/magma-Devs/smart-router/commit/c84207e5207b1012799aae7f6062e1bef0b014d0
+[`cde8579f`]: https://github.com/magma-Devs/smart-router/commit/cde8579fb6bf2ab4283e63e82cb2f674f7bd72d1
+[`d5e47822`]: https://github.com/magma-Devs/smart-router/commit/d5e478226e29878b381e3cfa9ecd1bb1e81dc8da
+[`d80b7033`]: https://github.com/magma-Devs/smart-router/commit/d80b70337c0b11b5e15cf5bdc5079c48702f75ce
+[`db9dd981`]: https://github.com/magma-Devs/smart-router/commit/db9dd981c90b19127edffd82564cff509997cfde
+[`dc38f8cc`]: https://github.com/magma-Devs/smart-router/commit/dc38f8ccb549dc81d04292a9f5b9b43b29badabe
+[`e8394491`]: https://github.com/magma-Devs/smart-router/commit/e83944918765e566ef4919a1a916d8f53b68a6e3
+[`e948807f`]: https://github.com/magma-Devs/smart-router/commit/e948807f65109ff94e6d61155b0b2eb217c6f223
+[`ea03e50f`]: https://github.com/magma-Devs/smart-router/commit/ea03e50fe48747e07aecd15631de9c8920f6dd77
+[`ec8339e9`]: https://github.com/magma-Devs/smart-router/commit/ec8339e9b2220cae71c06f6bb75b65b09ad995ae
+[`f275632e`]: https://github.com/magma-Devs/smart-router/commit/f275632eee1815eeed977b853dca2749a334afa7
+[`f3f31866`]: https://github.com/magma-Devs/smart-router/commit/f3f318663132b1b0d73e168d049373bc744b88e1
+[`f8053a31`]: https://github.com/magma-Devs/smart-router/commit/f8053a312de110aac3921f1660197aa48ab6fb21
+[`f855398c`]: https://github.com/magma-Devs/smart-router/commit/f855398c613aaf37902feaab64d20e49b21d31ab
+[`fc4c8666`]: https://github.com/magma-Devs/smart-router/commit/fc4c86669bd426a6574537a438d2f1a2ca6fc751
 
 ## v1.8.0 — 2026-12-06
 
