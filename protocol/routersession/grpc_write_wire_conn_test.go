@@ -38,6 +38,7 @@ func (r *wireConnReports) get(what string) int {
 func (r *wireConnReports) StageDone(stage common.UpstreamConnStage, _ time.Duration) {
 	r.add(string(stage) + " done")
 }
+
 func (r *wireConnReports) StageFailed(stage common.UpstreamConnStage) {
 	r.add(string(stage) + " failed")
 }
