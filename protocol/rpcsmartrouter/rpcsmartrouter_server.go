@@ -7913,8 +7913,19 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 	// A node's error goes back to the caller as the reply, so it is redacted like every error the
 	// router writes itself, before it is returned, cached or compared: a node that repeats the
 	// url it was called on, or the key, must not hand the operator's key to the caller (MAG-4863).
-	if result.IsNodeError && !isRefusedGRPCBroadcast(directConnection, chainMessage, result) {
+	// A batch reply with a failed element that the sender did not file as a node error
+	// (HasFailedBatchElement: a success masked the element, or an accepted send made a write batch
+	// an answer) holds a node's error too, and goes through the same pass: the redaction reads the
+	// two fields the node-error header reads (identifiedNodeError; MAG-5061). Such a batch keeps the
+	// sender's filing as an answer: the pass changes only text inside an element, so the results
+	// manager takes the sender's reading of the bytes it gets (markBatchAnAnswer) instead of reading
+	// them again under its own rule.
+	if (result.IsNodeError || result.HasFailedBatchElement) && !isRefusedGRPCBroadcast(directConnection, chainMessage, result) {
+		keepsItsFiling := !result.IsNodeError && result.ReplyCheckedClean()
 		redactNodeReply(result.Reply)
+		if keepsItsFiling {
+			result.MarkReplyCheckedClean()
+		}
 	}
 
 	// Update relayResult with the response
