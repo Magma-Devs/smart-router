@@ -519,10 +519,11 @@ func TestFailedRelayReply_BudgetExpiryKeepsTheRequestHeaders_MAG3980(t *testing.
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}
-	// Two windows: the ticker fires once inside the budget and hedges to the other upstream, with a
-	// window to spare. Its next tick finds both upstreams busy and sends nothing.
+	// Two and a half windows: the ticker fires once inside the budget and hedges to the other
+	// upstream, whose whole window fits in what is left of the budget (MAG-6428). Its next tick
+	// finds less than a window left and sends nothing.
 	originalTimeout := common.DefaultTimeout
-	common.DefaultTimeout = 2 * failedReplyRelayTimeout
+	common.DefaultTimeout = 2*failedReplyRelayTimeout + failedReplyRelayTimeout/2
 	t.Cleanup(func() { common.DefaultTimeout = originalTimeout })
 
 	jsonRPC := failedReplyInterfaces()[0]
