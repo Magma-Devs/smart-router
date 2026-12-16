@@ -409,12 +409,14 @@ func TestRefusalPath_AHeldURLThatRefusesAClient_MAG6424(t *testing.T) {
 		sources = append(sources, fmt.Sprint(line["source"]))
 	}
 	require.Equal(t, []string{refusalSourceClient, refusalSourceProbe}, sources, "the client's refusal is counted, and so is the probe's")
-	var snapshot routersession.EndpointHealthSnapshot
+	var endpoint *routersession.Endpoint
 	for _, ep := range server.sessionManager.GetAllDirectRPCEndpoints() {
 		if ep.Endpoint.NetworkAddress == node.url {
-			snapshot = ep.Endpoint.HealthSnapshot()
+			endpoint = ep.Endpoint
 		}
 	}
+	require.NotNil(t, endpoint)
+	snapshot := endpoint.HealthSnapshot()
 	require.False(t, snapshot.Enabled)
 	require.Equal(t, routersession.EndpointDisableAccessRefused, snapshot.DisableReason, "ejected for the refusal")
 	server.refusals.expire()
@@ -426,7 +428,19 @@ func TestRefusalPath_AHeldURLThatRefusesAClient_MAG6424(t *testing.T) {
 	rpsr.verifyAndUpdateEpochForTest(context.Background(), rpsr.epochTimer.GetCurrentEpoch())
 	held, found = heldEndpoint(server, node.url)
 	require.True(t, found)
-	require.False(t, held, "a pass the node answered brings it back in rotation")
+	require.False(t, held, "a pass the node answered ends the hold")
+	var current *routersession.Endpoint
+	for _, ep := range server.sessionManager.GetAllDirectRPCEndpoints() {
+		if ep.Endpoint.NetworkAddress == node.url {
+			current = ep.Endpoint
+		}
+	}
+	require.NotNil(t, current)
+	snapshot = current.HealthSnapshot()
+	require.True(t, snapshot.Enabled, "back in rotation: the pairing the pass made has the url enabled")
+	require.True(t, snapshot.Usable)
+	require.Empty(t, snapshot.DisableReason)
+	require.Empty(t, snapshot.StateReasons, "and out for nothing")
 	server.refusals.expire()
 	open, _ = episodeOf(server.refusals, "P")
 	require.True(t, open, "not yet answered and quiet")
