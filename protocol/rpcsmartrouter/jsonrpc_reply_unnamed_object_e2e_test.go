@@ -60,8 +60,8 @@ func countingNode(t *testing.T, body string, hits *atomic.Int32) string {
 
 // A read a provider answered with one object under id null without a well-formed error, or with no id
 // member, is that provider's fault (C5): its endpoint is struck, relay_end files the attempt under
-// NODE_SERVER_ERROR, and the read is asked of another provider, whose answer the client gets under its
-// own id. Before, the node's object was the read's answer: a result under null or no id was served,
+// NODE_MALFORMED_REPLY, and the read is asked of another provider, whose answer the client gets under
+// its own id. Before, the node's object was the read's answer: a result under null or no id was served,
 // and an error with no id was read by its code (here a -32602, the caller's, never asked again).
 func TestUpstreamID_AReadAnsweredUnderNullOrNoIDIsAskedOfAnotherProvider(t *testing.T) {
 	if !rand.Initialized() {
@@ -92,7 +92,7 @@ func TestUpstreamID_AReadAnsweredUnderNullOrNoIDIsAskedOfAnotherProvider(t *test
 					require.Equal(t, uint64(1), endpoint.Endpoint.ConnectionRefusals, "the provider's endpoint is struck")
 				}
 			}
-			require.Equal(t, common.RouterErrorNodeServerError.Name, relayEndEventAttemptErrorCode(t, relayEndOfGUID(t, relayEnds, guid), "unnamed"),
+			require.Equal(t, common.RouterErrorNodeMalformedReply.Name, relayEndEventAttemptErrorCode(t, relayEndOfGUID(t, relayEnds, guid), "unnamed"),
 				"relay_end files the attempt under C5's code")
 		})
 	}
@@ -142,14 +142,14 @@ func TestUpstreamID_AReadsErrorUnderNullIsReadByItsCodeAsUnderItsOwnID(t *testin
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"error":` + errorObject + `}`))
 	}})
-	require.NotEqual(t, common.RouterErrorNodeServerError.Name, underNull.code, "read by its code, not C5")
+	require.NotEqual(t, common.RouterErrorNodeMalformedReply.Name, underNull.code, "read by its code, not C5")
 	require.Equal(t, underItsID, underNull)
 	require.JSONEq(t, errorObject, underNull.errorObject, "the client gets the node's error")
 }
 
 // A write's copy answered with one object under id null without a well-formed error, or with no id
 // member, may have run, and its reply cannot be read for the outcome: the copy fails as C5
-// (NODE_SERVER_ERROR), never sent again, and with no copy that took the write the client gets the
+// (NODE_MALFORMED_REPLY), never sent again, and with no copy that took the write the client gets the
 // router's OUTCOME_UNKNOWN reply with the hash, relay_end write_unknown. Before, the node's object was
 // the write's answer: a result under null or no id accepted it, "already known" with no id accepted it,
 // and "insufficient funds" with no id rejected it.
@@ -173,7 +173,7 @@ func TestJSONRPCWrite_ACopyAnsweredUnderNullOrNoIDMayHaveRun(t *testing.T) {
 			require.Equal(t, "write_unknown", event.Outcome)
 			require.Len(t, event.Attempts, 2, "one copy to each provider, never sent again")
 			for _, attempt := range event.Attempts {
-				require.Equal(t, common.RouterErrorNodeServerError.Name, attempt.ErrorCode, "each copy is C5")
+				require.Equal(t, common.RouterErrorNodeMalformedReply.Name, attempt.ErrorCode, "each copy is C5")
 			}
 		})
 	}
@@ -309,7 +309,7 @@ func TestUpstreamID_ATendermintGETIsNotHeldToAReplyID(t *testing.T) {
 			read = startFailedReplyRouter(t, tendermint, countingNode(t, reply, &postHits), countingNode(t, reply, &postHits))()
 			require.Equal(t, int32(2), postHits.Load(), "a POST so answered is asked of the other node")
 			for _, attempt := range relayEndOfRead(t, relayEnds, read).Attempts {
-				require.Equal(t, common.RouterErrorNodeServerError.Name, attempt.ErrorCode, "each POST attempt is C5")
+				require.Equal(t, common.RouterErrorNodeMalformedReply.Name, attempt.ErrorCode, "each POST attempt is C5")
 			}
 		})
 	}
@@ -326,9 +326,9 @@ func batchRefusal(idMember string) string {
 // code under §1 step 2 (for a batch the router parsed, -32600 is C3); it is not the short-array case").
 // A batch has no one id the router assigned for the object's to differ from, so §1's id check (C5) does
 // not reach it: with no id, under one of the router's ids or under another id, the object reads exactly
-// as it does under null, the id §1 itself reads by code. Never NODE_SERVER_ERROR, never a strike. What
-// the code reads as is the rows' (on main's rows -32600 is USER_INVALID_REQUEST; ticket 5248's PR makes
-// a node's -32600 the C3 refusal), so the test pins the reading to the null-id one, not to a code.
+// as it does under null, the id §1 itself reads by code. Never NODE_MALFORMED_REPLY, never a strike.
+// What the code reads as is the rows' (a node's -32600 is the C3 refusal, NODE_REFUSED_REQUEST, since
+// ticket 5248's PR), so the test pins the reading to the null-id one, not to a code.
 func TestUpstreamID_OneErrorObjectAnsweringABatchOfReadsIsReadByItsCode(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
@@ -375,7 +375,7 @@ func TestUpstreamID_OneErrorObjectAnsweringABatchOfReadsIsReadByItsCode(t *testi
 	}
 
 	underNull, _ := read(t, 7560, func([]byte) string { return `"id":null,` })
-	require.NotEqual(t, common.RouterErrorNodeServerError.Name, underNull.code, "§1 reads a well-formed error under null by its code")
+	require.NotEqual(t, common.RouterErrorNodeMalformedReply.Name, underNull.code, "§1 reads a well-formed error under null by its code")
 	require.Zero(t, underNull.strikes)
 	for i, tc := range []struct {
 		name     string
@@ -450,7 +450,7 @@ func TestWriteBatchSplit_OneErrorObjectIsReadByItsCodeForTheReadPartAndIsC5ForTh
 		nullCodes, noIDCodes := readPartCodes(t, relayEnds, underNull), readPartCodes(t, relayEnds, noID)
 		require.NotEmpty(t, noIDCodes)
 		require.Equal(t, nullCodes, noIDCodes, "the read part reads the object with no id as under null")
-		require.NotContains(t, noIDCodes, common.RouterErrorNodeServerError.Name, "read by its code, not C5")
+		require.NotContains(t, noIDCodes, common.RouterErrorNodeMalformedReply.Name, "read by its code, not C5")
 	})
 
 	t.Run("the write part", func(t *testing.T) {
@@ -470,7 +470,7 @@ func TestWriteBatchSplit_OneErrorObjectIsReadByItsCodeForTheReadPartAndIsC5ForTh
 		require.NoError(t, err)
 		event := gjson.Parse(onlyRelayEnd(t, relayEnds(), guid))
 		require.Equal(t, relayOutcomeWriteUnknown, event.Get("outcome").String())
-		require.Equal(t, common.RouterErrorNodeServerError.Name, event.Get("error_code").String(), "C5's code")
+		require.Equal(t, common.RouterErrorNodeMalformedReply.Name, event.Get("error_code").String(), "C5's code")
 	})
 }
 
@@ -499,7 +499,7 @@ func TestUpstreamID_AnArrayElementUnderNullOrNoIDAnsweringOneRequestIsC5(t *test
 			require.Equal(t, "write_unknown", event.Outcome)
 			require.Len(t, event.Attempts, 2, "one copy to each provider, never sent again")
 			for _, attempt := range event.Attempts {
-				require.Equal(t, common.RouterErrorNodeServerError.Name, attempt.ErrorCode, "each copy is C5")
+				require.Equal(t, common.RouterErrorNodeMalformedReply.Name, attempt.ErrorCode, "each copy is C5")
 			}
 		})
 	}
@@ -518,7 +518,7 @@ func TestUpstreamID_AnArrayElementUnderNullOrNoIDAnsweringOneRequestIsC5(t *test
 			require.NoError(t, err)
 			require.JSONEq(t, `{"jsonrpc":"2.0","id":"c","result":"0x1"}`, string(result.Reply.Data), "the peer's answer, under the caller's id")
 			require.Equal(t, int32(1), hits.Load(), "the provider at fault was asked once")
-			require.Equal(t, common.RouterErrorNodeServerError.Name, relayEndEventAttemptErrorCode(t, relayEndOfGUID(t, relayEnds, guid), "unnamed"))
+			require.Equal(t, common.RouterErrorNodeMalformedReply.Name, relayEndEventAttemptErrorCode(t, relayEndOfGUID(t, relayEnds, guid), "unnamed"))
 		})
 	}
 }

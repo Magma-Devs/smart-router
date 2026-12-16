@@ -124,12 +124,13 @@ func TestWriteBatchSplit_AWritesOwnErrorUnderAnErrorStatusIsReadByItsStatusAlone
 		outcome string // each write's
 		// relay_end's error_code for a part of one write and for a part of two: the code of the
 		// attempt whose copy may have run, as its sender read it (splitWriteUnknownCode). The batch
-		// sender fails one object answering a batch of two as unpaired (NODE_SERVER_ERROR), and the
-		// lone sender a one-element array under an error status.
+		// sender's one object answering a batch of two, and the lone sender's one-element array, are
+		// read by the 400: a -32000 under a 400 is NODE_UNRECOGNIZED_ERROR (ticket 5248's PR; a split
+		// part reads as that request sent alone).
 		errorCodes [2]string
 	}{
-		{"a nonce too low under a 400", http.StatusBadRequest, own(nonceTooLow), writeOutcomeUnknown, [2]string{"CHAIN_NONCE_TOO_LOW", common.RouterErrorNodeServerError.Name}},
-		{"a nonce too low in an array under a 400", http.StatusBadRequest, "[" + own(nonceTooLow) + "]", writeOutcomeUnknown, [2]string{common.RouterErrorNodeServerError.Name, "CHAIN_NONCE_TOO_LOW"}},
+		{"a nonce too low under a 400", http.StatusBadRequest, own(nonceTooLow), writeOutcomeUnknown, [2]string{"CHAIN_NONCE_TOO_LOW", common.RouterErrorNodeUnrecognizedError.Name}},
+		{"a nonce too low in an array under a 400", http.StatusBadRequest, "[" + own(nonceTooLow) + "]", writeOutcomeUnknown, [2]string{common.RouterErrorNodeUnrecognizedError.Name, "CHAIN_NONCE_TOO_LOW"}},
 		{"-32602 under a 400", http.StatusBadRequest, own(invalidParams), writeOutcomeUnknown, [2]string{"USER_INVALID_PARAMS", "USER_INVALID_PARAMS"}},
 		{"insufficient funds under a 500", http.StatusInternalServerError, own(insufficientFunds), writeOutcomeUnknown, [2]string{common.RouterErrorNodeInternalError.Name, common.RouterErrorNodeInternalError.Name}},
 		{"a nonce too low under a 429", http.StatusTooManyRequests, own(nonceTooLow), writeOutcomeUnknown, [2]string{"NODE_RATE_LIMITED", "NODE_RATE_LIMITED"}},
@@ -241,7 +242,7 @@ func TestWriteBatchSplit_AWriteNoObjectNamesGetsTheRowsVerdict(t *testing.T) {
 		outcome   string // each write's
 		errorCode string // relay_end's; "" for any
 	}{
-		{"-32600 under a 200", http.StatusOK, `{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request"}}`, writeOutcomeRejected, "USER_INVALID_REQUEST"},
+		{"-32600 under a 200", http.StatusOK, `{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request"}}`, writeOutcomeRejected, "NODE_REFUSED_REQUEST"},
 		{"-32602 under a 200", http.StatusOK, `{"jsonrpc":"2.0","id":null,"error":{"code":-32602,"message":"invalid params"}}`, writeOutcomeRejected, "USER_INVALID_PARAMS"},
 		{"-32602 under a 400", http.StatusBadRequest, `{"jsonrpc":"2.0","id":null,"error":{"code":-32602,"message":"invalid params"}}`, writeOutcomeUnknown, ""},
 	} {
@@ -330,7 +331,7 @@ func TestWriteBatchSplit_EachWritesHashIsAtItsOwnPlace(t *testing.T) {
 // makes the request's relay_end write_unknown (R-D: the router's unknown write element "makes the
 // batch's outcome router:OUTCOME_UNKNOWN"), so relay_end says what the client is told. The event then
 // reads as RELAY-END-EVENT.md's write_unknown does: an error_code by the write_unknown rules, never
-// empty (the write part's node error, else NODE_SERVER_ERROR: the reply holds no element for the
+// empty (the write part's node error, else NODE_MALFORMED_REPLY: the reply holds no element for the
 // write, Part I §1's batch-shape row C5, which a result under null or with no id is too, never
 // UNKNOWN_ERROR), the error "transaction status unclear: …", and the write part's stop_reason, never the read
 // part's beside a write's code; has_reply false, no reply_bytes and an empty served_by, as a lone
@@ -373,11 +374,11 @@ func TestWriteBatchSplit_ARouterUnknownWriteElementMakesRelayEndWriteUnknown(t *
 		upstream         func(string) string
 		code, stopReason string
 	}{
-		{"one result under null", nullResult, answering, common.RouterErrorNodeServerError.Name, "Stateful"},
-		{"one result with no id", `{"jsonrpc":"2.0","result":"0x1234"}`, answering, common.RouterErrorNodeServerError.Name, "Stateful"},
-		{"an array of two results under null", "[" + nullResult + "," + nullResult + "]", answering, common.RouterErrorNodeServerError.Name, "Stateful"},
-		{"an array of one result under null for two writes", "[" + nullResult + "]", answering, common.RouterErrorNodeServerError.Name, "Stateful"},
-		{"one result under null, every read refused", nullResult, failingReads, common.RouterErrorNodeServerError.Name, "Stateful"},
+		{"one result under null", nullResult, answering, common.RouterErrorNodeMalformedReply.Name, "Stateful"},
+		{"one result with no id", `{"jsonrpc":"2.0","result":"0x1234"}`, answering, common.RouterErrorNodeMalformedReply.Name, "Stateful"},
+		{"an array of two results under null", "[" + nullResult + "," + nullResult + "]", answering, common.RouterErrorNodeMalformedReply.Name, "Stateful"},
+		{"an array of one result under null for two writes", "[" + nullResult + "]", answering, common.RouterErrorNodeMalformedReply.Name, "Stateful"},
+		{"one result under null, every read refused", nullResult, failingReads, common.RouterErrorNodeMalformedReply.Name, "Stateful"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			relayEnds := captureRelayEnds(t)
@@ -409,6 +410,20 @@ func TestWriteBatchSplit_ARouterUnknownWriteElementMakesRelayEndWriteUnknown(t *
 			require.False(t, event.Get("reply_bytes").Exists(), lines[0])
 			require.Empty(t, event.Get("served_by").String(), lines[0])
 		})
+	}
+}
+
+// splitWriteUnknownCode's last step names C5 by its code, NODE_MALFORMED_REPLY (Part I §1's
+// batch-shape row): a write part whose reply holds no element for a write, where no copy and no cause
+// names a verdict. End to end, the sender now fails such a copy with NODE_MALFORMED_REPLY itself, so
+// this step is reached only when no attempt names a code.
+func TestSplitWriteUnknownCode_AWriteNoCopyNamesIsC5(t *testing.T) {
+	for _, attempts := range []relayEndAttempts{
+		nil,
+		{{outcome: attemptOutcomeNodeError, statusCode: http.StatusOK, errorCode: common.RouterErrorUnknown.Name}},
+	} {
+		w := &relayEnd{attempts: attempts, errorCode: common.RouterErrorUnknown.Name}
+		require.Equal(t, common.RouterErrorNodeMalformedReply.Name, splitWriteUnknownCode(w, nil, false))
 	}
 }
 
@@ -620,7 +635,7 @@ func TestWriteBatchSplit_APartOfOneWriteTakesItsNodesOneObjectOnlyWhenItTookIt(t
 			if tc.relayOutcome == relayOutcomeWriteUnknown {
 				// A lone write_unknown names no code for these attempts (relayEndWriteUnknownCode); the
 				// split names the attempt whose copy may have run, here C5's (splitWriteUnknownCode).
-				require.Equal(t, common.RouterErrorNodeServerError.Name, event.Get("error_code").String(), lines[0])
+				require.Equal(t, common.RouterErrorNodeMalformedReply.Name, event.Get("error_code").String(), lines[0])
 			} else {
 				require.Equal(t, loneEvent.Get("error_code").String(), event.Get("error_code").String(), "the lone write's relay_end: %s", loneLine)
 			}
@@ -638,7 +653,7 @@ func TestWriteBatchSplit_APartOfOneWriteTakesItsNodesOneObjectOnlyWhenItTookIt(t
 //   - An element under id null, with no id member or under another id is no answer for the write,
 //     whatever it says: that copy may have run, so the write gets the router's OUTCOME_UNKNOWN element
 //     and relay_end says write_unknown. The copy "still counts once as C5 for scoring and N" (R-O): its
-//     attempt is NODE_SERVER_ERROR.
+//     attempt is NODE_MALFORMED_REPLY.
 //   - Part I §1's exception: "a batch element answered id: null with -32600 or -32700 matches the
 //     element the router forwarded as the caller wrote it, not a valid Request object, and is C2". That
 //     element is the write's own refusal, forwarded untouched, id null (R-O: "when a copy did return
@@ -647,8 +662,10 @@ func TestWriteBatchSplit_APartOfOneWriteTakesItsNodesOneObjectOnlyWhenItTookIt(t
 //     relay_end files the node's error, when no other copy took the write or may have run, as here,
 //     where both copies answer alike (R-O: "an element with an error is forwarded only when every other
 //     copy has come back without a result element and none may have run";
-//     TestWriteBatchSplit_APartOfOneWritesNullIDRefusalIsForwardedOnlyWhenNoOtherCopyMayHaveRun). A
-//     -32600 with no id member is not §1's case: unknown.
+//     TestWriteBatchSplit_APartOfOneWritesNullIDRefusalIsForwardedOnlyWhenNoOtherCopyMayHaveRun). The
+//     router sent the part well-formed, so the node's error reads as for that request sent alone:
+//     NODE_REFUSED_REQUEST or NODE_PARSE_ERROR (ticket 5248's PR). A -32600 with no id member is not
+//     §1's case: unknown.
 //   - An array of two or more for one write is unpaired (C5): unknown.
 //
 // Before, the sender took the one element out of the array whatever its id, and the write read it as a
@@ -680,17 +697,17 @@ func TestWriteBatchSplit_AWritePartsArrayIsReadPerElement(t *testing.T) {
 	}{
 		{"its own result", http.StatusOK, "[" + under("{id}", result) + "]", under(`"w"`, result), "-, accepted", relayOutcomeOK, ""},
 		{"its own insufficient funds", http.StatusOK, "[" + under("{id}", insufficientFunds) + "]", under(`"w"`, insufficientFunds), "", relayOutcomeNodeError, "CHAIN_INSUFFICIENT_FUNDS"},
-		{"a result under null", http.StatusOK, "[" + under("null", result) + "]", "", "-, unknown", relayOutcomeWriteUnknown, common.RouterErrorNodeServerError.Name},
-		{"a result with no id", http.StatusOK, "[" + noID(result) + "]", "", "-, unknown", relayOutcomeWriteUnknown, common.RouterErrorNodeServerError.Name},
-		{"a result under another id", http.StatusOK, "[" + under("999", result) + "]", "", "-, unknown", relayOutcomeWriteUnknown, common.RouterErrorNodeServerError.Name},
-		{"already known under null", http.StatusOK, "[" + under("null", alreadyKnown) + "]", "", "-, unknown", relayOutcomeWriteUnknown, common.RouterErrorNodeServerError.Name},
-		{"already known with no id", http.StatusOK, "[" + noID(alreadyKnown) + "]", "", "-, unknown", relayOutcomeWriteUnknown, common.RouterErrorNodeServerError.Name},
-		{"insufficient funds under null", http.StatusOK, "[" + under("null", insufficientFunds) + "]", "", "-, unknown", relayOutcomeWriteUnknown, common.RouterErrorNodeServerError.Name},
-		{"a nonce too low under null", http.StatusOK, "[" + under("null", nonceTooLow) + "]", "", "-, unknown", relayOutcomeWriteUnknown, common.RouterErrorNodeServerError.Name},
-		{"a -32600 with no id", http.StatusOK, "[" + noID(invalidRequest) + "]", "", "-, unknown", relayOutcomeWriteUnknown, common.RouterErrorNodeServerError.Name},
-		{"a -32600 under null", http.StatusOK, "[" + under("null", invalidRequest) + "]", under("null", invalidRequest), "", relayOutcomeNodeError, common.RouterErrorUserInvalidRequest.Name},
-		{"a -32700 under null", http.StatusOK, "[" + under("null", parseError) + "]", under("null", parseError), "", relayOutcomeNodeError, common.RouterErrorUserParseError.Name},
-		{"two results under null", http.StatusOK, "[" + under("null", result) + "," + under("null", result) + "]", "", "-, unknown", relayOutcomeWriteUnknown, common.RouterErrorNodeServerError.Name},
+		{"a result under null", http.StatusOK, "[" + under("null", result) + "]", "", "-, unknown", relayOutcomeWriteUnknown, common.RouterErrorNodeMalformedReply.Name},
+		{"a result with no id", http.StatusOK, "[" + noID(result) + "]", "", "-, unknown", relayOutcomeWriteUnknown, common.RouterErrorNodeMalformedReply.Name},
+		{"a result under another id", http.StatusOK, "[" + under("999", result) + "]", "", "-, unknown", relayOutcomeWriteUnknown, common.RouterErrorNodeMalformedReply.Name},
+		{"already known under null", http.StatusOK, "[" + under("null", alreadyKnown) + "]", "", "-, unknown", relayOutcomeWriteUnknown, common.RouterErrorNodeMalformedReply.Name},
+		{"already known with no id", http.StatusOK, "[" + noID(alreadyKnown) + "]", "", "-, unknown", relayOutcomeWriteUnknown, common.RouterErrorNodeMalformedReply.Name},
+		{"insufficient funds under null", http.StatusOK, "[" + under("null", insufficientFunds) + "]", "", "-, unknown", relayOutcomeWriteUnknown, common.RouterErrorNodeMalformedReply.Name},
+		{"a nonce too low under null", http.StatusOK, "[" + under("null", nonceTooLow) + "]", "", "-, unknown", relayOutcomeWriteUnknown, common.RouterErrorNodeMalformedReply.Name},
+		{"a -32600 with no id", http.StatusOK, "[" + noID(invalidRequest) + "]", "", "-, unknown", relayOutcomeWriteUnknown, common.RouterErrorNodeMalformedReply.Name},
+		{"a -32600 under null", http.StatusOK, "[" + under("null", invalidRequest) + "]", under("null", invalidRequest), "", relayOutcomeNodeError, common.RouterErrorNodeRefusedRequest.Name},
+		{"a -32700 under null", http.StatusOK, "[" + under("null", parseError) + "]", under("null", parseError), "", relayOutcomeNodeError, common.RouterErrorNodeParseError.Name},
+		{"two results under null", http.StatusOK, "[" + under("null", result) + "," + under("null", result) + "]", "", "-, unknown", relayOutcomeWriteUnknown, common.RouterErrorNodeMalformedReply.Name},
 		{"two already known under null, HTTP 400", http.StatusBadRequest, "[" + under("null", alreadyKnown) + "," + under("null", alreadyKnown) + "]", "", "-, unknown", relayOutcomeWriteUnknown, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -743,7 +760,9 @@ func TestWriteBatchSplit_AWritePartsArrayIsReadPerElement(t *testing.T) {
 //   - another copy took it ("already known" or a result under the write's own id): that copy's element,
 //     accepted;
 //   - every other copy refused it too (a 403, the same element): the node's element, untouched, id null
-//     included, with no Router-Write-Outcome ("Its place in Lava-Write-Outcome reads -").
+//     included, with no Router-Write-Outcome ("Its place in Lava-Write-Outcome reads -"). relay_end
+//     files the node's -32600 as for that request sent alone, since the router sent the part
+//     well-formed: NODE_REFUSED_REQUEST (ticket 5248's PR).
 //
 // Each row whose copies answer differently runs with A back first and with B back first, the other
 // copy held back 200 ms; a copy that never answers can only come back second.
@@ -762,8 +781,8 @@ func TestWriteBatchSplit_APartOfOneWritesNullIDRefusalIsForwardedOnlyWhenNoOther
 		{"A -32600, B timeout", refusal, writeCopyAnswer{hangs: true}, "", "-, unknown", relayOutcomeWriteUnknown, common.RouterErrorContextDeadline.Name, false},
 		{"A -32600, B already known", refusal, writeCopyAnswer{status: http.StatusOK, body: "[" + alreadyKnown + "]"}, `{"jsonrpc":"2.0","id":"w","error":{"code":-32000,"message":"already known"}}`, "-, accepted", relayOutcomeNodeError, "CHAIN_TX_ALREADY_KNOWN", true},
 		{"A -32600, B its result", refusal, writeCopyAnswer{status: http.StatusOK, body: "[" + ownResult + "]"}, `{"jsonrpc":"2.0","id":"w","result":"` + evmRawTxHash0 + `"}`, "-, accepted", relayOutcomeOK, "", true},
-		{"A -32600, B 403", refusal, writeCopyAnswer{status: http.StatusForbidden, body: "forbidden"}, invalidRequest, "", relayOutcomeNodeError, common.RouterErrorUserInvalidRequest.Name, true},
-		{"A -32600, B -32600", refusal, refusal, invalidRequest, "", relayOutcomeNodeError, common.RouterErrorUserInvalidRequest.Name, false},
+		{"A -32600, B 403", refusal, writeCopyAnswer{status: http.StatusForbidden, body: "forbidden"}, invalidRequest, "", relayOutcomeNodeError, common.RouterErrorNodeRefusedRequest.Name, true},
+		{"A -32600, B -32600", refusal, refusal, invalidRequest, "", relayOutcomeNodeError, common.RouterErrorNodeRefusedRequest.Name, false},
 	})
 }
 
@@ -803,7 +822,7 @@ func TestWriteBatchSplit_APartOfOneWritesErrorObjectIsForwardedOnlyWhenNoOtherCo
 		{"A insufficient funds, B 500", funds, writeCopyAnswer{status: http.StatusInternalServerError, body: "internal server error"}, "", "-, unknown", relayOutcomeWriteUnknown, common.RouterErrorNodeInternalError.Name, true},
 		{"A insufficient funds, B timeout", funds, writeCopyAnswer{hangs: true}, "", "-, unknown", relayOutcomeWriteUnknown, common.RouterErrorContextDeadline.Name, false},
 		{"A insufficient funds, B 400 insufficient funds", funds, writeCopyAnswer{status: http.StatusBadRequest, body: insufficientFunds}, "", "-, unknown", relayOutcomeWriteUnknown, "CHAIN_INSUFFICIENT_FUNDS", true},
-		{"A insufficient funds, B a result under null", funds, writeCopyAnswer{status: http.StatusOK, body: `{"jsonrpc":"2.0","id":null,"result":"` + evmRawTxHash0 + `"}`}, "", "-, unknown", relayOutcomeWriteUnknown, common.RouterErrorNodeServerError.Name, true},
+		{"A insufficient funds, B a result under null", funds, writeCopyAnswer{status: http.StatusOK, body: `{"jsonrpc":"2.0","id":null,"result":"` + evmRawTxHash0 + `"}`}, "", "-, unknown", relayOutcomeWriteUnknown, common.RouterErrorNodeMalformedReply.Name, true},
 		{"A insufficient funds, B its result", funds, writeCopyAnswer{status: http.StatusOK, body: "[" + ownResult + "]"}, `{"jsonrpc":"2.0","id":"w","result":"` + evmRawTxHash0 + `"}`, "-, accepted", relayOutcomeOK, "", true},
 		{"A insufficient funds, B 403", funds, writeCopyAnswer{status: http.StatusForbidden, body: "forbidden"}, underW(insufficientFunds), "", relayOutcomeNodeError, "CHAIN_INSUFFICIENT_FUNDS", true},
 		{"A insufficient funds, B insufficient funds", funds, funds, underW(insufficientFunds), "", relayOutcomeNodeError, "CHAIN_INSUFFICIENT_FUNDS", false},
@@ -977,28 +996,24 @@ func TestWriteBatchSplit_AWritesOwnElementInAnArrayUnderARefusalIsForwardedRejec
 			// want: "node" (each write gets its node's element, rejected), "unframed" (the router's
 			// NODE_REPLY_UNFRAMED element, rejected) or "unknown" (the router's OUTCOME_UNKNOWN element)
 			want      string
-			wantTwo   string // want in a part of two writes, where it differs
 			errorCode string // relay_end's
 		}{
-			{"every copy a 403 array", insufficientFunds, nil, false, "node", "", "CHAIN_INSUFFICIENT_FUNDS"},
-			{"a 403 array, B a bare 403, A back first", insufficientFunds, &writeCopyAnswer{status: http.StatusForbidden, body: "forbidden"}, false, "node", "", "CHAIN_INSUFFICIENT_FUNDS"},
-			{"a 403 array, B a bare 403, B back first", insufficientFunds, &writeCopyAnswer{status: http.StatusForbidden, body: "forbidden"}, true, "node", "", "CHAIN_INSUFFICIENT_FUNDS"},
-			{"a 403 array, B 503, A back first", insufficientFunds, &writeCopyAnswer{status: http.StatusServiceUnavailable, body: "no healthy upstream"}, false, "unknown", "", common.RouterErrorNodeServiceUnavailable.Name},
-			{"a 403 array, B 503, B back first", insufficientFunds, &writeCopyAnswer{status: http.StatusServiceUnavailable, body: "no healthy upstream"}, true, "unknown", "", common.RouterErrorNodeServiceUnavailable.Name},
+			{"every copy a 403 array", insufficientFunds, nil, false, "node", "CHAIN_INSUFFICIENT_FUNDS"},
+			{"a 403 array, B a bare 403, A back first", insufficientFunds, &writeCopyAnswer{status: http.StatusForbidden, body: "forbidden"}, false, "node", "CHAIN_INSUFFICIENT_FUNDS"},
+			{"a 403 array, B a bare 403, B back first", insufficientFunds, &writeCopyAnswer{status: http.StatusForbidden, body: "forbidden"}, true, "node", "CHAIN_INSUFFICIENT_FUNDS"},
+			{"a 403 array, B 503, A back first", insufficientFunds, &writeCopyAnswer{status: http.StatusServiceUnavailable, body: "no healthy upstream"}, false, "unknown", common.RouterErrorNodeServiceUnavailable.Name},
+			{"a 403 array, B 503, B back first", insufficientFunds, &writeCopyAnswer{status: http.StatusServiceUnavailable, body: "no healthy upstream"}, true, "unknown", common.RouterErrorNodeServiceUnavailable.Name},
 			// An error that is a string is no JSON-RPC error object, so the element is not well formed
 			// and pairs with no request ("a well-formed element matched by id", R-O): no copy returned
 			// an element that rejects the write.
-			{"every copy a 403 array, a string error", stringError, nil, false, "unframed", "", ""},
+			{"every copy a 403 array, a string error", stringError, nil, false, "unframed", ""},
 			// A result under the write's id rejects nothing: the router speaks for the write, never with
-			// a result under rejected. In a part of one write the copy is refused by its status,
-			// NODE_REPLY_UNFRAMED; in a part of two the write part itself states the write unknown, and
-			// a verdict the part states stands (unansweredWriteVerdict), as before this round.
-			{"every copy a 403 array, a result", result, nil, false, "unframed", "unknown", ""},
+			// a result under rejected. In a part of one write or of two, every copy is refused by its
+			// status, NODE_REPLY_UNFRAMED: R-L judges a non-2xx copy by its status alone, and a 403
+			// refuses (Avi, 2026-12-15).
+			{"every copy a 403 array, a result", result, nil, false, "unframed", ""},
 		} {
 			want := tc.want
-			if tc.wantTwo != "" && len(sh.writes) == 2 {
-				want = tc.wantTwo
-			}
 			t.Run(tc.name+", "+sh.name, func(t *testing.T) {
 				relayEnds := captureRelayEnds(t)
 				a := writeCopyAnswer{status: http.StatusForbidden, body: sh.array(tc.member)}
@@ -1271,7 +1286,7 @@ func TestCopyWriteVerdict_PartIS1sNullIDRefusalRefusesTheWriteWhateverTheRegistr
 // id null that is not Part I §1's -32600 / -32700 matches no request element, "2xx whose body is not
 // the protocol's shape (... an element whose id matches no request element, included: C5 at once ...)"
 // (Part I §1). So a read part answered by [{"id":null,"result":...}] reads as one answered by the same
-// object alone (Part I §1, C5): each attempt NODE_SERVER_ERROR, the read asked of the other provider as
+// object alone (Part I §1, C5): each attempt NODE_MALFORMED_REPLY, the read asked of the other provider as
 // a single read is, and the node's result still the read's answer, under its id, when no provider
 // answers otherwise (Part IV §3.7, "If any provider replied, the client gets that reply"). The write is
 // answered under its own id.
@@ -1319,7 +1334,7 @@ func TestWriteBatchSplit_AReadPartsNullIDElementIsC5AndStillTheReadsAnswer(t *te
 	require.Equal(t, `{"jsonrpc":"2.0","id":"w","result":"`+evmRawTxHash0+`"}`, string(objects[1]))
 	require.Equal(t, "-, accepted", inArray.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
 	require.Equal(t, alone.body, inArray.body, "the client gets what the same object alone gets")
-	require.Equal(t, []string{common.RouterErrorNodeServerError.Name, common.RouterErrorNodeServerError.Name}, arrayCodes,
+	require.Equal(t, []string{common.RouterErrorNodeMalformedReply.Name, common.RouterErrorNodeMalformedReply.Name}, arrayCodes,
 		"each attempt is C5, and the read is asked of the other provider")
 	require.Equal(t, aloneCodes, arrayCodes, "as for the same object alone")
 }
@@ -1475,8 +1490,10 @@ func TestWriteBatchSplit_AWriteNoElementNamesIsReadAcrossEveryCopy(t *testing.T)
 		bothOrders bool
 		runs       int
 	}{
-		{"A nonce too low, B insufficient funds", answer{status: http.StatusOK, body: nonceTooLow}, answer{status: http.StatusOK, body: insufficientFunds}, writeOutcomeUnknown, "", common.RouterErrorNodeServerError.Name, true, 10},
-		{"A already known, B insufficient funds", answer{status: http.StatusOK, body: alreadyKnown}, answer{status: http.StatusOK, body: insufficientFunds}, writeOutcomeUnknown, "", common.RouterErrorNodeServerError.Name, true, 10},
+		// One object answering two writes is a reply no row reads: NODE_UNRECOGNIZED_ERROR under a 2xx
+		// (ticket 5248's PR; a split part reads as that request sent alone).
+		{"A nonce too low, B insufficient funds", answer{status: http.StatusOK, body: nonceTooLow}, answer{status: http.StatusOK, body: insufficientFunds}, writeOutcomeUnknown, "", common.RouterErrorNodeUnrecognizedError.Name, true, 10},
+		{"A already known, B insufficient funds", answer{status: http.StatusOK, body: alreadyKnown}, answer{status: http.StatusOK, body: insufficientFunds}, writeOutcomeUnknown, "", common.RouterErrorNodeUnrecognizedError.Name, true, 10},
 		{"A 403, B insufficient funds", answer{status: http.StatusForbidden, body: forbidden}, answer{status: http.StatusOK, body: insufficientFunds}, writeOutcomeRejected, "200", common.RouterErrorChainInsufficientFunds.Name, true, 10},
 		{"A 403 array, B insufficient funds", answer{status: http.StatusForbidden, body: "[" + forbidden + "]"}, answer{status: http.StatusOK, body: insufficientFunds}, writeOutcomeRejected, "200", common.RouterErrorChainInsufficientFunds.Name, true, 10},
 		// The 503's code names why the write may have run; the 403 refused it.
@@ -1550,9 +1567,8 @@ func TestWriteBatchSplit_AWriteRejectedFromOneObjectLogsItAsALoneWriteDoes(t *te
 		{"insufficient funds", http.StatusOK, "insufficient funds for gas * price + value"},
 		{"insufficient funds that names a url with a key", http.StatusOK, "insufficient funds for gas * price + value (via https://node.example/v3/k3y0123456789abcdef)"},
 		// No literal code: a 401, 402 or 403 is decided by its status whatever the body (Part I), which
-		// ticket 5248's PR (#956) makes the refusal verdict ahead of spec rows. Main still reads this
-		// body (NODE_SERVER_ERROR); the split's code is asserted equal to a lone write's for the same
-		// reply, so the row follows the lone write at that merge.
+		// ticket 5248's PR (#956) makes the refusal verdict ahead of spec rows. The split's code is
+		// asserted equal to a lone write's for the same reply.
 		{"a JSON-RPC error under a 403", http.StatusForbidden, "forbidden"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

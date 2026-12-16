@@ -245,9 +245,10 @@ func (rpcss *RPCSmartRouterServer) splitRelayEnd(ctx context.Context, protocolMe
 // when it names a verdict, the node's error that names no write; else the code of the write part's
 // first attempt that names one, a node error or an upstream's error status with a body, an attempt
 // whose copy may have run ahead of one that refused the write (a 401, 402 or 403) or was never sent;
-// else NODE_SERVER_ERROR: the node answered and its reply holds no element for the write, the
-// batch-shape row of Part I §1 (C5). UNKNOWN_ERROR names no verdict (the registry read none, as for a
-// result under null): the node's reply to the batch is the wrong shape, which C5 names.
+// else NODE_MALFORMED_REPLY: the node answered and its reply holds no element for the write, the
+// batch-shape row of Part I §1 (C5), under the code the router files every reply not of the batch's
+// shape (MAG-5248). UNKNOWN_ERROR names no verdict (the registry read none, as for a result under
+// null): the node's reply to the batch is the wrong shape, which C5 names.
 //
 // A copy that refused the write is not why its outcome is unknown, so a 403 beside a 503 names the
 // 503's code, whichever was dispatched first (attempts are in dispatch order, which is the order the
@@ -284,7 +285,7 @@ func splitWriteUnknownCode(w *relayEnd, cause error, heldBackWriteError bool) st
 			}
 		}
 	}
-	return common.RouterErrorNodeServerError.Name
+	return common.RouterErrorNodeMalformedReply.Name
 }
 
 // splitRejectedWriteError is the error_code and error of a split batch whose writes the router told

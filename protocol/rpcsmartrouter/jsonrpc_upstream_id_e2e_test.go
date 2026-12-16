@@ -154,7 +154,7 @@ func TestUpstreamID_TheNodeSeesTheRoutersIDAndTheCallerGetsItsOwnBack(t *testing
 
 // MAG-5279 item 2, ticket test 2: a provider that answers under an id the router did not send is at
 // fault (Part I §1, C5). Its endpoint is struck, and relay_end files the attempt under
-// NODE_SERVER_ERROR, the verdict endpoint health reads (R-B). A read is asked of another provider, and
+// NODE_MALFORMED_REPLY, the verdict endpoint health reads (R-B). A read is asked of another provider, and
 // the client gets that provider's answer under its own id. A batch is never asked again (R-O; stop
 // reason BatchDisabled), so its client gets the node's reply (Part IV §3.7: "If any provider replied,
 // the client gets that reply"). An element under one of the router's ids gets its caller's id back.
@@ -222,7 +222,7 @@ func TestUpstreamID_AReplyUnderAnotherIDIsTheProvidersFault(t *testing.T) {
 					require.Equal(t, uint64(1), endpoint.Endpoint.ConnectionRefusals, "the provider's endpoint is struck")
 				}
 			}
-			require.Equal(t, common.RouterErrorNodeServerError.Name, relayEndEventAttemptErrorCode(t, relayEndOfGUID(t, relayEnds, guid), "wrong-ids"),
+			require.Equal(t, common.RouterErrorNodeMalformedReply.Name, relayEndEventAttemptErrorCode(t, relayEndOfGUID(t, relayEnds, guid), "wrong-ids"),
 				"relay_end files the attempt under the verdict endpoint health reads")
 		})
 	}
@@ -257,7 +257,7 @@ func TestUpstreamID_AReadEveryProviderAnswersUnderAnotherIDGetsANodesReply(t *te
 
 // A write's copy answered under an id the router did not send stays a failed attempt: it may have run,
 // and its reply cannot be read for the write's outcome. relay_end, the attempt's log line and
-// smartrouter_errors_total file it under NODE_SERVER_ERROR, the verdict endpoint health reads (Part I
+// smartrouter_errors_total file it under NODE_MALFORMED_REPLY, the verdict endpoint health reads (Part I
 // R-B: one opinion per reply), not under one read from the error's text.
 func TestUpstreamID_AWritesCopyUnderAnotherIDIsFiledAsEndpointHealthReadsIt(t *testing.T) {
 	if !rand.Initialized() {
@@ -274,7 +274,7 @@ func TestUpstreamID_AWritesCopyUnderAnotherIDIsFiledAsEndpointHealthReadsIt(t *t
 	const guid = 7530
 	_, err := sendRelayEnd(t, server, guid, relayEndShortWait, "", relayEndWrite)
 	require.Error(t, err, "the write's one copy did not pair")
-	require.Equal(t, common.RouterErrorNodeServerError.Name, relayEndEventAttemptErrorCode(t, relayEndOfGUID(t, relayEnds, guid), "wrong-ids"))
+	require.Equal(t, common.RouterErrorNodeMalformedReply.Name, relayEndEventAttemptErrorCode(t, relayEndOfGUID(t, relayEnds, guid), "wrong-ids"))
 	for _, endpoint := range server.sessionManager.GetAllDirectRPCEndpoints() {
 		require.Equal(t, uint64(1), endpoint.Endpoint.ConnectionRefusals, "the provider's endpoint is struck")
 	}

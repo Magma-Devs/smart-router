@@ -189,7 +189,7 @@ func TestWriteBatchSplit_APartOfOneReadAnsweredUnderAForeignIDGetsTheNodesReply(
 			continue
 		}
 		readAttempts++
-		require.Equal(t, "NODE_SERVER_ERROR", attempt.Get("error_code").String(), "the provider's fault (C5): %s", attempt.Raw)
+		require.Equal(t, "NODE_MALFORMED_REPLY", attempt.Get("error_code").String(), "the provider's fault (C5): %s", attempt.Raw)
 	}
 	require.Positive(t, readAttempts, lines[0])
 }
