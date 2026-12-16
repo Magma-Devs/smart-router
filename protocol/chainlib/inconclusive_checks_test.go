@@ -129,7 +129,8 @@ func TestDecidedNothing(t *testing.T) {
 		{"the node does not know the method", failedFor(ReasonNodeError, answeredWith(common.RouterErrorNodeMethodNotFound, cause)), false},
 		{"a gRPC node's reflection does not describe the method", failedFor(ReasonRequestFailed, fmt.Errorf("send: %w", &undescribedMethod{err: errMethodNotDescribed})), false},
 		{"the node does not hold the data", failedFor(ReasonNodeError, answeredWith(common.RouterErrorNodeDataNotHeld, cause)), false},
-		{"the node refuses the router", failedFor(ReasonRequestFailed, answeredWith(common.RouterErrorNodeAccessDenied, cause)), false},
+		{"the node refuses the router", refusedBy(&NodeRefusal{Status: http.StatusForbidden}, failedFor(ReasonRequestFailed, answeredWith(common.RouterErrorNodeAccessDenied, cause))), false},
+		{"an access-denied verdict with no refusal status (a REST 407)", failedFor(ReasonNodeError, answeredWith(common.RouterErrorNodeAccessDenied, cause)), true},
 		{"a 401 or 403", failedFor(ReasonUnauthorized, cause), false},
 		{"a check the spec cannot build", failedFor(ReasonSpec, cause), false},
 		{"a rate limit, read by its own rule", fmt.Errorf("verify: %w", common.StatusCodeError429), false},
@@ -362,4 +363,32 @@ func TestValidate_AGatewaysErrorStatusIsNoAnswerToACheckThatReadsErrorBodies(t *
 			require.Equal(t, tc.undecided, admission.URLHeld(0))
 		})
 	}
+}
+
+// A refusal of the router is read by its status alone (C6, R-0.2), as the refusal path and
+// readUnlisted read it. A REST 407, which the registry reads as access denied, carries no such
+// status: an error reply that is not method-unknown, so the check decided nothing and the url is
+// held (Q156), as a JSON-RPC 407 already was and as readUnlisted reads it. It used to refuse the url,
+// a strike, outside the refusal path.
+func TestValidate_AnAccessDeniedReplyWithNoRefusalStatusHoldsTheURL(t *testing.T) {
+	spec, err := specutils.GetSpecFromLocalDirs([]string{"../../specs/"}, "COSMOSHUB")
+	require.NoError(t, err)
+	chainParser, err := NewChainParser(spectypes.APIInterfaceRest)
+	require.NoError(t, err)
+	chainParser.SetSpec(spec)
+	cf := &ChainFetcher{
+		endpoint:    &routersession.RPCProviderEndpoint{ChainID: "COSMOSHUB", ApiInterface: spectypes.APIInterfaceRest, NodeUrls: []common.NodeUrl{{Url: "http://127.0.0.1:1"}}},
+		chainRouter: statusReplyRouter{status: http.StatusProxyAuthRequired, body: `{"message":"proxy authentication required"}`},
+		chainParser: chainParser,
+	}
+	admission, _ := cf.ValidateCollections(context.Background())
+	require.Len(t, admission.pass, 1)
+	for _, check := range admission.pass[0].checks {
+		require.Nil(t, RefusalOf(check.err), "%s: no refusal status", check.verification.Name)
+		require.Equal(t, common.RouterErrorNodeAccessDenied, answerVerdict(check.err), "%s: the registry reads access denied", check.verification.Name)
+		require.True(t, decidedNothing(check.err), "%s", check.verification.Name)
+		require.Equal(t, unlistedUndecided, readUnlisted(check.err), "%s: the same reading outside a methods list", check.verification.Name)
+	}
+	require.False(t, admission.URLRefused(0), "%v", admission.URLRefusal(0))
+	require.True(t, admission.URLHeld(0))
 }
