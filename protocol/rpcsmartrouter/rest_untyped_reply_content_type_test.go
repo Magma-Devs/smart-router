@@ -15,9 +15,12 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	"github.com/magma-Devs/smart-router/utils"
 	"github.com/magma-Devs/smart-router/utils/rand"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+	"github.com/valyala/fasthttp"
 )
 
 const (
@@ -27,13 +30,13 @@ const (
 	untypedReplyPostPath = "/cosmos/tx/v1beta1/simulate"
 )
 
-// untypedNodeReply is one answer of the test's node: a status, a body and the headers it names. A
-// header with the value "" is sent with no value; a Content-Type the reply does not list is not
-// sent at all.
+// untypedNodeReply is one answer of the test's node: a status, a body and the headers it names, each
+// on as many lines as it has values. A header with the value "" is sent with no value; a
+// Content-Type the reply does not list is not sent at all.
 type untypedNodeReply struct {
 	status  int
 	body    string
-	headers map[string]string
+	headers map[string][]string
 }
 
 // TestRESTListener_UntypedNodeReplyIsLabelledByItsBody sends requests through the real REST
@@ -44,6 +47,12 @@ type untypedNodeReply struct {
 // (MAG-6399). So it does for a node error forwarded as it came (a 400, a 429) and for a failed
 // relay's reply (a 503), on the POST route as on the others. A Content-Type with no value names no
 // type, and Content-Encoding: identity no encoding. A type the node does name goes back as it came.
+//
+// A body in a content coding is not read, on a relayed reply as on a failed relay's: it goes back in
+// the node's coding, named by its Content-Encoding, the node's lines joined (MAG-6466). A failed
+// relay's body is decoded to be masked, and one in which a secret was masked goes back decoded and
+// masked, labelled by its body. A coding the router cannot decode, or a body that does not decode as
+// its coding says, cannot be masked: the client gets the router's own 502 instead.
 func TestRESTListener_UntypedNodeReplyIsLabelledByItsBody(t *testing.T) {
 	rand.InitRandomSeed()
 	const (
@@ -51,15 +60,25 @@ func TestRESTListener_UntypedNodeReplyIsLabelledByItsBody(t *testing.T) {
 		textType   = "text/plain; charset=utf-8"
 		binaryType = "application/octet-stream"
 		binary     = "\x04\x00\x00\x28\xb5\xaa\x4f"
-		// brotli is a body under Content-Encoding: br, which the sender does not decode.
-		brotli = "\x1b\x03\x00\xf8"
+		// truncatedBrotli is not a whole brotli stream: it does not decode as br says.
+		truncatedBrotli = "\x1b\x03\x00\xf8"
+		// lzw is a body under Content-Encoding: compress, a coding the router does not decode.
+		lzw     = "\x1f\x9d\x90\x6e\x00"
+		joining = `node is joining the network`
+		// leaking is a node error that repeats the url it was called on, key and all (MAG-4863).
+		leaking = `node is joining the network: https://node.example/v2/0123456789abcdef0123456789abcdef`
 	)
-	typed := func(contentType string) map[string]string {
-		return map[string]string{"Content-Type": contentType}
+	typed := func(contentType string) map[string][]string {
+		return map[string][]string{"Content-Type": {contentType}}
 	}
-	encoded := func(coding string) map[string]string {
-		return map[string]string{"Content-Encoding": coding}
+	// encoded names the codings a body is in, one header line per argument.
+	encoded := func(lines ...string) map[string][]string {
+		return map[string][]string{"Content-Encoding": lines}
 	}
+	brotli := func(body string) string { return string(fasthttp.AppendBrotliBytes(nil, []byte(body))) }
+	gzipped := func(body string) string { return string(fasthttp.AppendGzipBytes(nil, []byte(body))) }
+	zstd := func(body string) string { return string(fasthttp.AppendZstdBytes(nil, []byte(body))) }
+	deflated := func(body string) string { return string(fasthttp.AppendDeflateBytes(nil, []byte(body))) }
 	replies := map[string]untypedNodeReply{
 		"json":         {status: http.StatusOK, body: `{"network":"arweave.N.1","height":2063190}`},
 		"number":       {status: http.StatusOK, body: `2063190`},
@@ -81,8 +100,16 @@ func TestRESTListener_UntypedNodeReplyIsLabelledByItsBody(t *testing.T) {
 		"valueless-type-empty":    {status: http.StatusAccepted, headers: typed("")},
 		"503-valueless-type-json": {status: http.StatusServiceUnavailable, body: `{"error":"not_joined"}`, headers: typed("")},
 		"identity":                {status: http.StatusOK, body: `Pending`, headers: encoded("identity")},
-		"encoded":                 {status: http.StatusOK, body: brotli, headers: encoded("br")},
-		"503-encoded":             {status: http.StatusServiceUnavailable, body: brotli, headers: encoded("br")},
+		"encoded":                 {status: http.StatusOK, body: brotli(joining), headers: encoded("br")},
+		"encoded-two-lines":       {status: http.StatusOK, body: brotli(gzipped(`{"a":1}`)), headers: encoded("gzip", "br")},
+		"503-encoded":             {status: http.StatusServiceUnavailable, body: brotli(joining), headers: encoded("br")},
+		"503-encoded-secret":      {status: http.StatusServiceUnavailable, body: brotli(leaking), headers: encoded("br")},
+		"503-stacked":             {status: http.StatusServiceUnavailable, body: brotli(gzipped(joining)), headers: encoded("gzip, br")},
+		"503-stacked-two-lines":   {status: http.StatusServiceUnavailable, body: brotli(gzipped(joining)), headers: encoded("gzip", "br")},
+		"503-zstd":                {status: http.StatusServiceUnavailable, body: zstd(joining), headers: encoded("zstd")},
+		"503-deflate":             {status: http.StatusServiceUnavailable, body: deflated(joining), headers: encoded("deflate")},
+		"503-compress":            {status: http.StatusServiceUnavailable, body: lzw, headers: encoded("compress")},
+		"503-truncated-br":        {status: http.StatusServiceUnavailable, body: truncatedBrotli, headers: encoded("br")},
 	}
 	cases := []struct {
 		reply  string
@@ -90,6 +117,10 @@ func TestRESTListener_UntypedNodeReplyIsLabelledByItsBody(t *testing.T) {
 		want   []string
 		// wantEncoding is the Content-Encoding the client reads; nil for none.
 		wantEncoding []string
+		// wantBody is the body the client reads when it is not the node's as sent; "" for the node's.
+		wantBody string
+		// routersOwn is set when the client gets the router's own 502 in place of the node's answer.
+		routersOwn bool
 	}{
 		{reply: "json", method: http.MethodGet, want: []string{jsonType}},
 		{reply: "number", method: http.MethodGet, want: []string{jsonType}},
@@ -116,9 +147,23 @@ func TestRESTListener_UntypedNodeReplyIsLabelledByItsBody(t *testing.T) {
 		{reply: "identity", method: http.MethodGet, want: []string{textType}, wantEncoding: []string{"identity"}},
 		// An encoded body is not read: it keeps the listener's type, and the client is told the encoding.
 		{reply: "encoded", method: http.MethodGet, want: []string{jsonType}, wantEncoding: []string{"br"}},
-		// A failed relay's reply carries no Content-Encoding of the node's, so its bytes are read as
-		// they are.
-		{reply: "503-encoded", method: http.MethodGet, want: []string{binaryType}},
+		// A coding sent on two lines is one list: the client reads both codings, in their order.
+		{reply: "encoded-two-lines", method: http.MethodGet, want: []string{jsonType}, wantEncoding: []string{"gzip, br"}},
+		// A failed relay's encoded body with no secret in it goes back as the node sent it, in its
+		// coding, and it is not read for a type either. A failed relay's reply labels no body as JSON on
+		// the node's behalf, so it carries the web framework's own type, as an unlabelled one did
+		// before MAG-6399.
+		{reply: "503-encoded", method: http.MethodGet, want: []string{textType}, wantEncoding: []string{"br"}},
+		{reply: "503-stacked", method: http.MethodGet, want: []string{textType}, wantEncoding: []string{"gzip, br"}},
+		{reply: "503-stacked-two-lines", method: http.MethodGet, want: []string{textType}, wantEncoding: []string{"gzip, br"}},
+		{reply: "503-zstd", method: http.MethodGet, want: []string{textType}, wantEncoding: []string{"zstd"}},
+		{reply: "503-deflate", method: http.MethodGet, want: []string{textType}, wantEncoding: []string{"deflate"}},
+		// One in which a secret was masked goes back decoded and masked, labelled by that body.
+		{reply: "503-encoded-secret", method: http.MethodGet, want: []string{textType}, wantBody: utils.RedactSecrets(leaking)},
+		{reply: "503-encoded-secret", method: http.MethodPost, want: []string{textType}, wantBody: utils.RedactSecrets(leaking)},
+		// One the router cannot decode cannot be masked, so it is not forwarded.
+		{reply: "503-compress", method: http.MethodGet, want: []string{jsonType}, routersOwn: true},
+		{reply: "503-truncated-br", method: http.MethodGet, want: []string{jsonType}, routersOwn: true},
 		{reply: "429-text", method: http.MethodGet, want: []string{textType}},
 	}
 
@@ -133,8 +178,8 @@ func TestRESTListener_UntypedNodeReplyIsLabelledByItsBody(t *testing.T) {
 			}
 			// net/http reads a type off the body it is given unless the header is set, nil included.
 			w.Header()["Content-Type"] = nil
-			for name, value := range reply.headers {
-				w.Header()[name] = []string{value}
+			for name, values := range reply.headers {
+				w.Header()[name] = values
 			}
 			w.WriteHeader(reply.status)
 			_, _ = w.Write([]byte(reply.body))
@@ -191,14 +236,26 @@ func TestRESTListener_UntypedNodeReplyIsLabelledByItsBody(t *testing.T) {
 			if requestBody != nil {
 				req.Header.Set("Content-Type", "application/json")
 			}
+			// The reply as it is on the wire: the listener compresses nothing for this client, and the
+			// client decodes nothing.
+			req.Header.Set("Accept-Encoding", "identity")
 			response, err := http.DefaultClient.Do(req)
 			require.NoError(t, err)
 			defer response.Body.Close()
 			body, err := io.ReadAll(response.Body)
 			require.NoError(t, err)
-			require.Equal(t, node.status, response.StatusCode, "body: %q", body)
-			if tc.method != http.MethodHead {
-				require.Equal(t, node.body, string(body), "the body goes back as the node sent it")
+			switch {
+			case tc.routersOwn:
+				require.Equal(t, http.StatusBadGateway, response.StatusCode, "body: %q", body)
+				require.Equal(t, "NO_PROVIDER_ANSWER", gjson.GetBytes(body, "error.code").String(), "body: %q", body)
+			case tc.wantBody != "":
+				require.Equal(t, node.status, response.StatusCode, "body: %q", body)
+				require.Equal(t, tc.wantBody, string(body), "the body goes back decoded and masked")
+			default:
+				require.Equal(t, node.status, response.StatusCode, "body: %q", body)
+				if tc.method != http.MethodHead {
+					require.Equal(t, node.body, string(body), "the body goes back as the node sent it")
+				}
 			}
 			require.Equal(t, tc.want, response.Header.Values("Content-Type"))
 			require.Equal(t, tc.wantEncoding, response.Header.Values("Content-Encoding"))

@@ -1233,10 +1233,25 @@ type HTTPStatusError struct {
 	// front, "503 Service Unavailable" from another. It is for the client reply only and is kept out
 	// of Error(), see there. Empty when the producer had no status line.
 	Status string
-	Body   []byte
+	// Body is the upstream's body as the router reads it: decoded from the content codings its
+	// Content-Encoding names (NewHTTPStatusError), so every reading of it (the classification, the
+	// error records, the masking, the log) reads what the node wrote and not its encoded bytes
+	// (rulebook Part I R-A, MAG-6466). Nil when BodyUndecodable.
+	Body []byte
 	// ContentType is the upstream's Content-Type, so its body reaches the client labelled as the
 	// upstream labelled it (MAG-4481). Empty when the upstream sent none.
 	ContentType string
+	// ContentEncoding is the upstream's Content-Encoding, its lines joined as one list, when it names
+	// a coding other than identity, and EncodedBody is then the body as the upstream sent it: a reply
+	// forwards those bytes in that coding when masking withholds nothing from Body. Both are empty for
+	// a body sent in no coding, and for a lone gzip, which the transport inflates before anything
+	// reads it (readHTTPResponseBody).
+	ContentEncoding string
+	EncodedBody     []byte
+	// BodyUndecodable is set when ContentEncoding names a coding the router does not decode, or the
+	// body does not decode as it says (decodeContentCodings): the body can be neither read nor
+	// masked, so no reply forwards it.
+	BodyUndecodable bool
 	// RetryAfter is what a rate-limiting upstream asked for, or 0 when it sent no usable
 	// Retry-After. Read it through common.RetryAfterFrom rather than the field, so a caller
 	// works the same whichever path produced the error.
@@ -1284,10 +1299,15 @@ func UpstreamAnswerLogAttrsLogged(err error, logged func(string) string) []utils
 	if len(body) > upstreamBodyLogCap {
 		body = body[:upstreamBodyLogCap]
 	}
-	return []utils.Attribute{
+	attrs := []utils.Attribute{
 		utils.LogAttr("upstream_status", status),
 		utils.LogAttr("upstream_body", utils.RedactSecrets(strings.ToValidUTF8(string(body), ""))),
 	}
+	if httpErr.ContentEncoding != "" {
+		// The body above is the decoded one; empty when it could not be decoded.
+		attrs = append(attrs, utils.LogAttr("upstream_content_encoding", httpErr.ContentEncoding))
+	}
+	return attrs
 }
 
 // Unwrap presents a 429 as the shared rate-limit error, so errors.Is(err,
@@ -1301,17 +1321,24 @@ func (e *HTTPStatusError) Unwrap() error {
 }
 
 // NewHTTPStatusError builds the error for a 4xx/5xx reply, with ContentType and RetryAfter read
-// from the reply's headers. Every producer goes through it, so the error reads the same whichever
-// path saw the status.
+// from the reply's headers, and the body decoded from its Content-Encoding (MAG-6466). Every
+// producer goes through it, so the error reads the same whichever path saw the status.
 func NewHTTPStatusError(statusCode int, status string, header map[string][]string, body []byte) *HTTPStatusError {
 	retryAfter, _ := common.ParseRetryAfter(header, time.Now())
-	return &HTTPStatusError{
+	httpErr := &HTTPStatusError{
 		StatusCode:  statusCode,
 		Status:      status,
 		Body:        body,
 		ContentType: http.Header(header).Get("Content-Type"),
 		RetryAfter:  retryAfter,
 	}
+	if codings := contentCodings(header); len(codings) > 0 {
+		httpErr.ContentEncoding = strings.Join(http.Header(header).Values("Content-Encoding"), ", ")
+		httpErr.EncodedBody = body
+		decoded, err := decodeContentCodings(body, codings)
+		httpErr.Body, httpErr.BodyUndecodable = decoded, err != nil
+	}
+	return httpErr
 }
 
 func (h *HTTPDirectRPCConnection) GetProtocol() DirectRPCProtocol {

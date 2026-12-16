@@ -1,6 +1,7 @@
 package relaycore
 
 import (
+	"bytes"
 	"errors"
 	"net/http"
 
@@ -14,6 +15,10 @@ import (
 // the transport failed before any answer (502, or 504 for a timeout; the codes are
 // common.NoAnswerFailure's). Any other
 // protocol error keeps today's reply. The classification travels as metadata only.
+//
+// An upstream's body in a content coding the router cannot decode cannot be masked, so it is
+// never forwarded (rulebook Part I R-A; MAG-6466): no upstream gave an answer the router can
+// forward, and the router answers for itself, as when none answered (502).
 func clientFacingFromProtocolError(err error, routerErr *common.RouterError) *common.ClientFacingError {
 	if err == nil {
 		return nil
@@ -25,12 +30,21 @@ func clientFacingFromProtocolError(err error, routerErr *common.RouterError) *co
 	}
 	var httpErr *routersession.HTTPStatusError
 	if errors.As(err, &httpErr) && httpErr.StatusCode >= 400 {
+		if httpErr.BodyUndecodable {
+			return cf
+		}
 		cf.UpstreamStatus = httpErr.StatusCode
 		cf.UpstreamStatusText = httpErr.Status
-		// Redacted here, once: the reply forwards this body as is (MAG-4481), so the secrets
-		// are withheld before it is kept (MAG-4863).
+		// Redacted here, once, on the body decoded from its Content-Encoding: the reply forwards this
+		// body as is (MAG-4481), so the secrets are withheld before it is kept (MAG-4863).
 		cf.UpstreamBody = utils.RedactSecretsBytes(httpErr.Body)
 		cf.UpstreamContentType = httpErr.ContentType
+		if httpErr.ContentEncoding != "" && bytes.Equal(cf.UpstreamBody, httpErr.Body) {
+			// Nothing was masked: the reply forwards the upstream's own bytes, in its own coding. A body
+			// in which a secret was masked goes out decoded, without it (R-A).
+			cf.UpstreamContentEncoding = httpErr.ContentEncoding
+			cf.UpstreamEncodedBody = httpErr.EncodedBody
+		}
 		return cf
 	}
 	if routerErr != nil {

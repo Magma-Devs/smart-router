@@ -119,10 +119,12 @@ func nodeErrorKind(nodeError RelayError) failureKind {
 
 // upstreamAnswerKind is the kind of a protocol error that carries an upstream's answer, a status
 // and a body; answered is false for any other protocol error (a transport failure, the router's
-// own error), which is no provider's answer and has no kind.
+// own error), which is no provider's answer and has no kind. An answer whose body is in a content
+// coding the router cannot decode is not one either: it is never forwarded
+// (clientFacingFromProtocolError), so it does not outrank an answer that is (MAG-6466).
 func upstreamAnswerKind(protocolError RelayError) (kind failureKind, answered bool) {
 	var httpErr *routersession.HTTPStatusError
-	if !errors.As(protocolError.Err, &httpErr) || httpErr.StatusCode < 400 {
+	if !errors.As(protocolError.Err, &httpErr) || httpErr.StatusCode < 400 || httpErr.BodyUndecodable {
 		return 0, false
 	}
 	var result common.RelayResult

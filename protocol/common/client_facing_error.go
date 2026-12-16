@@ -8,10 +8,19 @@ import "time"
 // (classification, retry, health, QoS, counters) are untouched: this is read only when the reply is
 // built.
 type ClientFacingError struct {
-	UpstreamStatus      int    // 0 when the upstream never answered
-	UpstreamStatusText  string // the status line, e.g. "503 Service Unavailable"
-	UpstreamBody        []byte // the upstream's body, with its secrets withheld (utils.RedactSecrets)
+	UpstreamStatus     int    // 0 when the upstream never answered
+	UpstreamStatusText string // the status line, e.g. "503 Service Unavailable"
+	// UpstreamBody is the upstream's body as the router reads it: decoded from its Content-Encoding,
+	// with its secrets withheld (utils.RedactSecrets). A WebSocket frame carries it as it is: a frame
+	// has no header to name a coding. An HTTP reply forwards UpstreamReply.
+	UpstreamBody        []byte
 	UpstreamContentType string // the upstream's Content-Type, empty when it sent none
+	// UpstreamContentEncoding is the upstream's Content-Encoding when an HTTP reply forwards the body
+	// as the upstream sent it, UpstreamEncodedBody: a body in a content coding, from which masking
+	// withheld nothing. Empty when the reply forwards UpstreamBody, decoded: a body in no coding, and
+	// one in which a secret was masked (rulebook Part I R-A, MAG-6466).
+	UpstreamContentEncoding string
+	UpstreamEncodedBody     []byte
 	// TimedOut marks a no-answer that is a timeout: the reply is 504 and names Timeout.
 	TimedOut bool
 	// Timeout is the request's processing timeout, filled by the router once the relay has ended.
@@ -19,6 +28,16 @@ type ClientFacingError struct {
 	Timeout         time.Duration
 	RouterErrorCode uint32 // the registry classification, as metadata
 	RouterErrorName string
+}
+
+// UpstreamReply is the body an HTTP reply forwards for the upstream, and the Content-Encoding it is
+// sent in: the upstream's own bytes in its own coding when masking withheld nothing from them, and
+// UpstreamBody, decoded, with none otherwise.
+func (cf *ClientFacingError) UpstreamReply() (body []byte, contentEncoding string) {
+	if cf.UpstreamContentEncoding != "" {
+		return cf.UpstreamEncodedBody, cf.UpstreamContentEncoding
+	}
+	return cf.UpstreamBody, ""
 }
 
 // noAnswerFailure is what one registry code that means no upstream answered says: a timeout, which

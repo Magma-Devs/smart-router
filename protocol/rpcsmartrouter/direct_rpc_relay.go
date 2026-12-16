@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/fullstorydev/grpcurl"
@@ -682,12 +683,10 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 			utils.LogAttr("status", statusCode),
 			utils.LogAttr("latency", latency),
 		)
-		httpErr := &routersession.HTTPStatusError{
-			StatusCode:  statusCode,
-			Status:      response.Status, // the upstream's own status line, for the client reply (MAG-4218)
-			Body:        responseData,
-			ContentType: http.Header(response.Headers).Get("Content-Type"),
-		}
+		// The upstream's own status line goes with it, for the client reply (MAG-4218), and its body is
+		// decoded from its Content-Encoding, so the classification below reads the node's text
+		// (MAG-6466).
+		httpErr := routersession.NewHTTPStatusError(statusCode, response.Status, response.Headers, responseData)
 		_, wrapped := classifyDirectRPCErrorWithSpecRows(httpErr, d.chainScope(),
 			specRowsRequestOf(d.chainID, apiInterfaceOfMessage(chainMessage), chainMessage))
 		return nil, wrapped
@@ -1798,16 +1797,23 @@ func looksLikeJSONOpening(data []byte) bool {
 
 // convertHTTPHeadersToMetadata turns an upstream's response headers (http.Header or gRPC
 // metadata, both map[string][]string) into reply metadata, one entry per name with the
-// first value. The set is raw: SendDirectRelay passes it through
-// common.FilterUpstreamReplyMetadata before it leaves the sender (MAG-3104).
+// first value. Content-Encoding is the exception: its lines are one list of the codings the
+// body is in, in the order they were applied (RFC 9110 5.3, 8.4), so they are joined, and a
+// body sent under two lines is not forwarded naming its first coding alone (MAG-6466). The set
+// is raw: SendDirectRelay passes it through common.FilterUpstreamReplyMetadata before it
+// leaves the sender (MAG-3104).
 func convertHTTPHeadersToMetadata(headers map[string][]string) []pairingtypes.Metadata {
 	metadata := make([]pairingtypes.Metadata, 0, len(headers))
 	for name, values := range headers {
 		if len(values) > 0 {
 			// Use first value (most headers are single-value)
+			value := values[0]
+			if len(values) > 1 && strings.EqualFold(name, "Content-Encoding") {
+				value = strings.Join(values, ", ")
+			}
 			metadata = append(metadata, pairingtypes.Metadata{
 				Name:  name,
-				Value: values[0],
+				Value: value,
 			})
 		}
 	}

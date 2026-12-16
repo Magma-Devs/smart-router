@@ -9211,12 +9211,12 @@ func isUnscoredRelayOutcome(err error, relayResult *common.RelayResult) bool {
 }
 
 // httpStatusRelayError is the error relayInnerDirect fails a relay with when the upstream
-// answered a >=500/429 status. It carries the upstream's answer (status, body, Content-Type) so
-// the client can be given it as is when the relay fails (MAG-4481); Error() is one canonical text
-// per status, so the classification is the same as for the plain "HTTP <code>" this used to be. A
-// 429 unwraps to the typed sentinel with the upstream's Retry-After attached, so
-// errors.Is(err, common.StatusCodeError429) and common.RetryAfterFrom read the same on the relay
-// path as on every other transport.
+// answered a >=500/429 status. It carries the upstream's answer (status, body, Content-Type,
+// Content-Encoding) so the client can be given it as is when the relay fails (MAG-4481, MAG-6466);
+// Error() is one canonical text per status, so the classification is the same as for the plain
+// "HTTP <code>" this used to be. A 429 unwraps to the typed sentinel with the upstream's
+// Retry-After attached, so errors.Is(err, common.StatusCodeError429) and common.RetryAfterFrom read
+// the same on the relay path as on every other transport.
 func httpStatusRelayError(statusCode int, reply *pairingtypes.RelayReply) error {
 	header := http.Header{}
 	if reply != nil {
@@ -9224,15 +9224,7 @@ func httpStatusRelayError(statusCode int, reply *pairingtypes.RelayReply) error 
 			header.Add(md.Name, md.Value)
 		}
 	}
-	httpErr := &routersession.HTTPStatusError{
-		StatusCode:  statusCode,
-		Body:        reply.GetData(),
-		ContentType: header.Get("Content-Type"),
-	}
-	if statusCode == http.StatusTooManyRequests {
-		httpErr.RetryAfter, _ = common.ParseRetryAfter(header, time.Now())
-	}
-	return httpErr
+	return routersession.NewHTTPStatusError(statusCode, "", header, reply.GetData())
 }
 
 // identifiedNodeError reports whether a reply carries router-identified-node-error: the header says

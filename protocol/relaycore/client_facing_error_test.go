@@ -16,6 +16,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
 )
 
 // upstream503Err is what the direct JSON-RPC sender hands the processor for a node's 503:
@@ -392,5 +393,106 @@ func TestProcessingResult_A503BeatsTwo429s(t *testing.T) {
 		require.Error(t, err)
 		require.Equal(t, http.StatusServiceUnavailable, result.StatusCode, "answer first: %v", answerFirst)
 		require.Equal(t, "node a down", string(result.GetClientFacing().UpstreamBody))
+	}
+}
+
+// encodedUpstream503Err is the error a sender builds for a node's 503 sent in coding
+// (routersession.NewHTTPStatusError), wrapped with its classification.
+func encodedUpstream503Err(coding string, body []byte) error {
+	httpErr := routersession.NewHTTPStatusError(http.StatusServiceUnavailable, "503 Service Unavailable",
+		http.Header{"Content-Type": {"application/json"}, "Content-Encoding": {coding}}, body)
+	return common.NewRouterErrorWrapping(common.RouterErrorNodeServiceUnavailable, httpErr)
+}
+
+// MAG-6466: a node's answer in a content coding is masked on its decoded body. With nothing masked
+// the reply forwards the node's bytes in the node's coding; with a secret masked it forwards the
+// decoded, masked body, in no coding (rulebook Part I R-A). Either way UpstreamBody is the decoded,
+// masked body that every other reading of the reply takes, a WebSocket frame's included.
+func TestClientFacingFromProtocolError_AnEncodedBodyGoesInItsCodingUnlessMasked(t *testing.T) {
+	const plain = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"node is syncing"}}`
+	wire := fasthttp.AppendBrotliBytes(nil, []byte(plain))
+	cf := clientFacingFromProtocolError(encodedUpstream503Err("br", wire), common.RouterErrorNodeServiceUnavailable)
+	require.NotNil(t, cf)
+	require.Equal(t, http.StatusServiceUnavailable, cf.UpstreamStatus)
+	require.Equal(t, "application/json", cf.UpstreamContentType)
+	require.Equal(t, plain, string(cf.UpstreamBody), "read decoded")
+	body, coding := cf.UpstreamReply()
+	require.Equal(t, wire, body, "forwarded as the node sent it")
+	require.Equal(t, "br", coding)
+
+	const leaking = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"rejected by https://node.example.com/v2/KEY123SECRET"}}`
+	stacked := fasthttp.AppendBrotliBytes(nil, fasthttp.AppendGzipBytes(nil, []byte(leaking)))
+	cf = clientFacingFromProtocolError(encodedUpstream503Err("gzip, br", stacked), common.RouterErrorNodeServiceUnavailable)
+	require.NotNil(t, cf)
+	require.NotContains(t, string(cf.UpstreamBody), "KEY123SECRET")
+	require.Contains(t, string(cf.UpstreamBody), "https://node.example.com/[redacted]", "masked on the decoded body")
+	require.True(t, json.Valid(cf.UpstreamBody))
+	body, coding = cf.UpstreamReply()
+	require.Equal(t, cf.UpstreamBody, body, "forwarded decoded and masked")
+	require.Empty(t, coding, "in no coding")
+	require.Empty(t, cf.UpstreamEncodedBody)
+}
+
+// MAG-6466: a node's answer in a coding the router cannot decode cannot be masked, so it is never
+// forwarded: it is no answer the router can forward, the router answers for itself as when no
+// upstream answered (502), and an answer it can forward wins over it.
+func TestClientFacingFromProtocolError_AnUndecodableBodyIsNotForwarded(t *testing.T) {
+	undecodable := encodedUpstream503Err("compress", []byte("\x1f\x9d\x90\x7b\x00"))
+	cf := clientFacingFromProtocolError(undecodable, common.RouterErrorNodeServiceUnavailable)
+	require.NotNil(t, cf)
+	require.Zero(t, cf.UpstreamStatus, "the node's answer is not forwarded")
+	require.Empty(t, cf.UpstreamBody)
+	require.Empty(t, cf.UpstreamEncodedBody)
+	require.False(t, cf.TimedOut)
+	require.Equal(t, http.StatusBadGateway, NoAnswerStatus(cf))
+	require.Equal(t, common.RouterErrorNodeServiceUnavailable.Code, cf.RouterErrorCode, "the classification still travels")
+
+	undecodableErr := RelayError{Err: undecodable, RouterError: common.RouterErrorNodeServiceUnavailable}
+	_, answered := upstreamAnswerKind(undecodableErr)
+	require.False(t, answered)
+	throttled := upstream429RelayError("quota")
+	require.Equal(t, throttled.Err, replyProtocolError(undecodableErr, []RelayError{undecodableErr, throttled}).Err,
+		"a 429 the router can forward beats a 503 it cannot")
+	timedOut := RelayError{Err: timeoutErr(), RouterError: common.RouterErrorContextDeadline}
+	require.Equal(t, timedOut.Err, replyProtocolError(undecodableErr, []RelayError{undecodableErr, timedOut}).Err,
+		"among the replies the router writes itself, a timeout is the 504")
+}
+
+// End to end through the processor: a 503 the router cannot decode next to a 429 it can forward is
+// the 429, whichever arrives first, and alone it is the router's 502.
+func TestProcessingResult_AnUndecodableAnswerIsNotForwarded(t *testing.T) {
+	undecodable := func() error { return encodedUpstream503Err("compress", []byte("\x1f\x9d\x90\x7b\x00")) }
+	for _, undecodableFirst := range []bool{true, false} {
+		undecodableDelay, throttleDelay := time.Millisecond, 2*time.Millisecond
+		if !undecodableFirst {
+			undecodableDelay, throttleDelay = throttleDelay, undecodableDelay
+		}
+		rp, _, closer := newTwoProviderProcessor(t)
+		go SendProtocolError(rp, "provider@a", undecodableDelay, undecodable())
+		go SendProtocolError(rp, "provider@b", throttleDelay, upstream429RelayError("quota").Err)
+		waitForBoth(t, rp)
+		result, err := rp.ProcessingResult()
+		closer()
+		require.Error(t, err)
+		require.Equal(t, http.StatusTooManyRequests, result.StatusCode, "undecodable first: %v", undecodableFirst)
+		require.Equal(t, "quota", string(result.GetClientFacing().UpstreamBody))
+	}
+
+	// Two 429s the router cannot decode are not forwarded either: the attempts were refused for rate,
+	// but no answer can be forwarded, and the router answers as when none answered.
+	undecodable429 := func() error {
+		return common.NewRouterErrorWrapping(common.RouterErrorNodeRateLimited, routersession.NewHTTPStatusError(
+			http.StatusTooManyRequests, "429 Too Many Requests", http.Header{"Content-Encoding": {"compress"}}, []byte("\x1f\x9d\x90\x7b\x00")))
+	}
+	for name, send := range map[string]func() error{"503": undecodable, "429": undecodable429} {
+		rp, _, closer := newTwoProviderProcessor(t)
+		go SendProtocolError(rp, "provider@a", time.Millisecond, send())
+		go SendProtocolError(rp, "provider@b", 2*time.Millisecond, send())
+		waitForBoth(t, rp)
+		result, err := rp.ProcessingResult()
+		closer()
+		require.Error(t, err)
+		require.Equal(t, http.StatusBadGateway, result.StatusCode, name)
+		require.Zero(t, result.GetClientFacing().UpstreamStatus, name)
 	}
 }

@@ -79,7 +79,11 @@ another registry, and tests use `NewRegistry` or the jitter-free `NewRegistryWit
   on (that stays internal). Next to another upstream's error status the answers rank by kind
   (Part I R-K, MAG-5232): a 503 beside two 429s is the 503, and a 429 beside a 401, 402 or 403
   is the 429. A refusal that carries no node status to forward (a 429 on
-  a WebSocket handshake, a gRPC RESOURCE_EXHAUSTED) is answered with a plain 429. A server's
+  a WebSocket handshake, a gRPC RESOURCE_EXHAUSTED) is answered with a plain 429. A node's 429
+  whose body is in a content coding the router cannot decode still holds the endpoint off, but it
+  is not forwarded, since the router cannot mask it (Part I R-A): it counts as no answer, so when
+  no other upstream's answer can be forwarded the client gets the router's `NO_PROVIDER_ANSWER`
+  502 (MAG-6466). A server's
   HTTP/2 ENHANCE_YOUR_CALM is not such a refusal: it carries no status and is no typed 429, so a
   read every attempt of which it cut off is answered as one no provider answered
   (`NO_PROVIDER_ANSWER`: 502 on JSON-RPC, Tendermint RPC and REST, `UNAVAILABLE` on gRPC since
