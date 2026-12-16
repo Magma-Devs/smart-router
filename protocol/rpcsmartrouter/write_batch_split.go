@@ -951,7 +951,7 @@ func splitWriteOutcomeHeaders(metadata []pairingtypes.Metadata, split *writeBatc
 				values[position] = "-"
 			}
 		}
-		return batchHeaderList(values)
+		return chainlib.BatchHeaderList(values)
 	}
 	if anyOutcome {
 		kept = append(kept, pairingtypes.Metadata{Name: common.WRITE_OUTCOME_HEADER_NAME, Value: list(outcomes)})

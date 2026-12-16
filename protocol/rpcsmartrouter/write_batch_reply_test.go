@@ -100,7 +100,7 @@ type batchRequest struct {
 func batchOutcomeList(requests []batchRequest, outcome string) string {
 	values := make([]string, 0, len(requests))
 	for i, request := range requests {
-		if i == maxWriteOutcomeValues {
+		if i == chainlib.MaxBatchHeaderValues {
 			values = append(values, "see-log")
 			break
 		}

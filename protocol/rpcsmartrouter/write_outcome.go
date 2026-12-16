@@ -737,7 +737,8 @@ const refusedWriteBatchSentence = "This batch holds a write and a request that n
 // when it holds a write; Lava-Write-Outcome then carries one value per element, not_sent for each write
 // element". So: HTTP 400, one object under id null, REQUEST_REFUSED with write_outcome not_sent and the
 // request's guid in error.data, and Router-Write-Outcome with one value per request of the batch
-// (writeOutcomeList). The batch is read from its parse (BatchElements): no request is parsed again.
+// (chainlib.WriteOutcomeList). The batch is read from its parse (BatchElements): no request is parsed
+// again.
 func refusedWriteBatchReply(ctx context.Context, protocolMessage chainlib.ProtocolMessage) *common.RelayResult {
 	data := map[string]string{
 		"router_error":  chainlib.RouterReplyRequestRefused.Name,
@@ -765,33 +766,26 @@ func refusedWriteBatchReply(ctx context.Context, protocolMessage chainlib.Protoc
 		},
 		Reply: &pairingtypes.RelayReply{},
 	}
-	ensureWriteOutcomeHeader(reply, writeOutcomeList(elements, writeOutcomeNotSent))
+	ensureWriteOutcomeHeader(reply, chainlib.WriteOutcomeList(batchWrites(elements), writeOutcomeNotSent))
 	return reply
 }
 
-// maxWriteOutcomeValues is how many values a per-request Router-Write-Outcome carries: Part I R-O,
-// "Each list holds at most 100 values; a longer batch carries the first 100 and then see-log".
-const maxWriteOutcomeValues = 100
-
-// writeOutcomeList is Router-Write-Outcome for a batch, one value per request in the batch's order,
-// notifications included (Part I R-O): writeOutcome for a write and "-" for a read, comma-separated.
-func writeOutcomeList(elements []chainlib.BatchElement, writeOutcome string) string {
-	values := make([]string, len(elements))
+// batchWrites is which requests of a batch are writes, one entry per request in the batch's order,
+// notifications included, as chainlib.WriteOutcomeList reads them.
+func batchWrites(elements []chainlib.BatchElement) []bool {
+	writes := make([]bool, len(elements))
 	for i, element := range elements {
-		if element.Write {
-			values[i] = writeOutcome
-		} else {
-			values[i] = "-"
-		}
+		writes[i] = element.Write
 	}
-	return batchHeaderList(values)
+	return writes
 }
 
 // writeOutcomeHeaderValue is Router-Write-Outcome for a write whose verdict is outcome. A batch the
 // client sent carries one value per request in the batch's order, notifications included
-// (writeOutcomeList; Part I §2, "on a batch, one value per element in the client's element order, -
-// for a read element", and R-O), and a single request carries outcome alone. So does a split batch's
-// write part: it states one verdict, which splitWriteOutcomeHeaders lays out over the client's batch.
+// (chainlib.WriteOutcomeList; Part I §2, "on a batch, one value per element in the client's element
+// order, - for a read element", and R-O), and a single request carries outcome alone. So does a split
+// batch's write part: it states one verdict, which splitWriteOutcomeHeaders lays out over the client's
+// batch.
 func writeOutcomeHeaderValue(ctx context.Context, protocolMessage chainlib.ProtocolMessage, outcome string) string {
 	if !protocolMessage.IsBatch() || isSplitPart(ctx) {
 		return outcome
@@ -800,16 +794,7 @@ func writeOutcomeHeaderValue(ctx context.Context, protocolMessage chainlib.Proto
 	if !recorded {
 		return outcome
 	}
-	return writeOutcomeList(elements, outcome)
-}
-
-// batchHeaderList is a batch's per-request header, values comma-separated in the batch's order: the
-// first maxWriteOutcomeValues, then "see-log" when there are more (Part I R-O).
-func batchHeaderList(values []string) string {
-	if len(values) > maxWriteOutcomeValues {
-		values = append(append([]string(nil), values[:maxWriteOutcomeValues]...), "see-log")
-	}
-	return strings.Join(values, ", ")
+	return chainlib.WriteOutcomeList(batchWrites(elements), outcome)
 }
 
 // noAttempt is the header builder's view of a request refused before any attempt: nothing was
