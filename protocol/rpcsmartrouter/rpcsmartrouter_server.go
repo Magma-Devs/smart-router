@@ -9204,9 +9204,10 @@ func httpStatusRelayError(statusCode int, reply *pairingtypes.RelayReply) error 
 // ruling replaces MAG-5072's, which kept the header on a node's JSON-RPC error under one of them.
 // A gRPC status is 0 to 16 and never one of these.
 func identifiedNodeError(protocolMessage chainlib.ProtocolMessage, relayResult *common.RelayResult) bool {
-	// A batch with a failed element beside a success is not a node error and is not retried (Part I
+	// A batch the sender did not file as a node error, though an element is not an answer (a success
+	// masked it, or a write batch's accepted send made the batch an answer), is not retried (Part I
 	// R-O); it still carries the header ("on a composite, when any element is not C1"), so the failed
-	// element shows wherever the header is read (MAG-5061 item 3).
+	// element shows wherever the header is read (MAG-5061 item 3; markFailedBatchElement).
 	if relayResult == nil || (!relayResult.IsNodeError && !relayResult.HasFailedBatchElement) {
 		return false
 	}

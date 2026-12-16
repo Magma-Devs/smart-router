@@ -179,10 +179,14 @@ func TestJSONRPCListener_ABatchWithAFailedElementIsFlaggedAndNotCached(t *testin
 	}
 }
 
-// The Tendermint RPC listener reads a batch the same way, element by element with the Tendermint rule
-// (CheckTendermintBatchResponse): an abci_query application error (result.response.code) beside an
+// The Tendermint RPC listener reads a batch the same way, element by element: a node's error beside an
 // answer is a failed element, so the batch is served as the node sent it, once, with the node-error
-// header, and is not written to the cache. A clean batch is written, so the harness reaches the cache.
+// header, and is not written to the cache. An abci_query application error (result.response.code not
+// 0) is the application's answer, as one abci_query is (Part I's Tendermint RPC line; Part IV Appendix
+// F row F2; answerFailedABCIQuery): beside an answer, or beside another such error, the batch is served
+// without the header, and it is never written to the cache either, since the application's state
+// moves. Both hold under either value of --batch-node-error-on-any. A clean batch is written, so the
+// harness reaches the cache.
 func TestTendermintRPCListener_ABatchWithAFailedElementIsFlaggedAndNotCached(t *testing.T) {
 	rand.InitRandomSeed()
 	height := batchFailedElementTip - 10
@@ -193,7 +197,9 @@ func TestTendermintRPCListener_ABatchWithAFailedElementIsFlaggedAndNotCached(t *
 	answered := func(id int) string {
 		return fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":{"response":{"code":0,"value":"AQ==","height":"%d"}}}`, id, height)
 	}
-	appError := fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"result":{"response":{"code":22,"log":"account not found","height":"%d"}}}`, height)
+	appError := func(id int) string {
+		return fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":{"response":{"code":22,"log":"account not found","height":"%d"}}}`, id, height)
+	}
 	parser := func(t *testing.T) chainlib.ChainParser {
 		t.Helper()
 		parser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(context.Background(), "COSMOSHUB", spectypes.APIInterfaceTendermintRPC,
@@ -204,16 +210,25 @@ func TestTendermintRPCListener_ABatchWithAFailedElementIsFlaggedAndNotCached(t *
 		}
 		return parser
 	}
-	for _, tc := range []struct {
+	type tendermintCase struct {
 		name        string
+		onAny       bool // --batch-node-error-on-any
 		reply       string
 		wantFlag    bool
 		wantWritten bool
-	}{
-		{"an application error beside an answer", "[" + answered(1) + "," + appError + "]", true, false},
-		{"every element answers", "[" + answered(1) + "," + answered(2) + "]", false, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+	}
+	var cases []tendermintCase
+	for _, onAny := range []bool{false, true} {
+		cases = append(cases,
+			tendermintCase{"a node's error beside an answer", onAny, "[" + answered(1) + "," + internalErrorElement + "]", true, false},
+			tendermintCase{"an application error beside an answer", onAny, "[" + answered(1) + "," + appError(2) + "]", false, false},
+			tendermintCase{"every element an application error", onAny, "[" + appError(1) + "," + appError(2) + "]", false, false},
+			tendermintCase{"every element answers", onAny, "[" + answered(1) + "," + answered(2) + "]", false, true},
+		)
+	}
+	for _, tc := range cases {
+		t.Run(fmt.Sprintf("%s/batch-node-error-on-any=%v", tc.name, tc.onAny), func(t *testing.T) {
+			withBatchNodeErrorOnAny(t, tc.onAny)
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 			var calls atomic.Int32
@@ -247,7 +262,7 @@ func TestTendermintRPCListener_ABatchWithAFailedElementIsFlaggedAndNotCached(t *
 				return
 			}
 			require.Never(t, func() bool { return len(backend.recorded()) > 0 }, capTestNoWriteWindow, 20*time.Millisecond,
-				"a batch with a failed element must not reach the cache")
+				"a batch with a failed element, or an application's error, must not reach the cache")
 		})
 	}
 }
