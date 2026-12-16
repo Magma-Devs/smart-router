@@ -47,8 +47,8 @@ var (
 	// a body that holds no request, an empty batch, a request with no method or a batch no request of
 	// which names one, a batch over the size limit or one the chain cannot take, a disabled method, an
 	// unknown named provider (MAG-5247), a subscription method sent over HTTP or a batch that holds one
-	// (MAG-5279), and a batch that holds a write and a request that needs an add-on no write in it
-	// needs (MAG-5953). On gRPC it names every refusal the listener makes itself (MAG-5131).
+	// (MAG-5279), and a batch that holds a write and takes an add-on a write in it does not need
+	// (MAG-5953, MAG-6398). On gRPC it names every refusal the listener makes itself (MAG-5131).
 	RouterReplyRequestRefused = RouterReplyCode{Name: "REQUEST_REFUSED", Code: -32090}
 	// RouterReplyProviderUnavailable: the provider the request named cannot be asked.
 	RouterReplyProviderUnavailable = RouterReplyCode{Name: "PROVIDER_UNAVAILABLE", Code: -32091}
