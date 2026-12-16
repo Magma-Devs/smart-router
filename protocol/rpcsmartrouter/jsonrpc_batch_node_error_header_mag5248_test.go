@@ -17,14 +17,15 @@ import (
 	"github.com/magma-Devs/smart-router/utils/rand"
 )
 
-// router-identified-node-error on a batch follows how the router filed the batch (rulebook Part I R-O
-// and the header table: "On a composite, when any element is not C1"), read by the client through a
-// real listener and router:
+// router-identified-node-error on a batch follows its elements (rulebook Part I R-O and the header
+// table: "On a composite, when any element is not C1"), read by the client through a real listener and
+// router, the same under either value of --batch-node-error-on-any:
 //
 //   - A read batch whose worst element is a provider's fault carries it.
-//   - A batch that holds a write keeps main's rule (fileBatchReplyByElements): an accepted send among
-//     refused ones makes the batch an answer, without the header; every send refused keeps it a node
-//     error, with the header.
+//   - A batch that holds a write keeps main's rule for what it is (fileBatchReplyByElements): an
+//     accepted send among refused ones makes the batch an answer, and every send refused keeps it a
+//     node error. Both carry the header: a refused send is not C1 (MAG-5061 item 3,
+//     markFailedBatchElement).
 //   - A Tendermint batch whose failed elements are all an application's no to an abci_query is an
 //     answer, without the header, as one such abci_query is (Part I's Tendermint RPC line).
 //
@@ -64,20 +65,23 @@ func TestBatch_TheNodeErrorHeaderFollowsHowTheBatchIsFiled_MAG5248(t *testing.T)
 			"a read batch with a provider's fault beside an answer", jsonrpc, readBatch,
 			`[{"jsonrpc":"2.0","id":1,"result":"0x10"},{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"internal error"}}]`, "true",
 		},
-		{"a write batch with one send accepted and one refused", jsonrpc, pair(send, send), pair(accepted, refused), ""},
+		{"a write batch with one send accepted and one refused", jsonrpc, pair(send, send), pair(accepted, refused), "true"},
 		{"a write batch with every send refused", jsonrpc, pair(send, send), pair(refused, refused), "true"},
 		{"an abci_query batch: an application's no beside an answer", tendermint, pair(abciQuery, abciQuery), pair(appNo, balance), ""},
 		{"an abci_query batch: every element an application's no", tendermint, pair(abciQuery, abciQuery), pair(appNo, appNo), ""},
 		{"one abci_query: an application's no", tendermint, fmt.Sprintf(abciQuery, 1), fmt.Sprintf(appNo, 1), ""},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			iface := tc.iface
-			iface.body = tc.request
-			read := startFailedReplyRouter(t, iface, answeringUpstream(t, http.StatusOK, tc.reply, "application/json"))()
-			require.Equal(t, http.StatusOK, read.status)
-			require.JSONEq(t, tc.reply, read.body, "the client gets the node's reply as it came")
-			require.Equal(t, tc.nodeError, read.nodeError)
-		})
+		for _, onAny := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/batch-node-error-on-any=%v", tc.name, onAny), func(t *testing.T) {
+				withBatchNodeErrorOnAny(t, onAny)
+				iface := tc.iface
+				iface.body = tc.request
+				read := startFailedReplyRouter(t, iface, answeringUpstream(t, http.StatusOK, tc.reply, "application/json"))()
+				require.Equal(t, http.StatusOK, read.status)
+				require.JSONEq(t, tc.reply, read.body, "the client gets the node's reply as it came")
+				require.Equal(t, tc.nodeError, read.nodeError)
+			})
+		}
 	}
 }
 
