@@ -59,6 +59,8 @@ func TestJSONRPCListener_AnEncodedFailedAnswerGoesBackDecoded(t *testing.T) {
 	)
 	brotli := func(body []byte) []byte { return fasthttp.AppendBrotliBytes(nil, body) }
 	gzipped := func(body []byte) []byte { return fasthttp.AppendGzipBytes(nil, body) }
+	// pastTheBound decodes to one byte more than the router decodes of a failed answer (1 MiB).
+	pastTheBound := gzipped(bytes.Repeat([]byte("a"), 1<<20+1))
 
 	var mu sync.Mutex
 	var answer encodedNodeAnswer
@@ -111,6 +113,9 @@ func TestJSONRPCListener_AnEncodedFailedAnswerGoesBackDecoded(t *testing.T) {
 		{name: "a coding the router does not know, on JSON as it came", answer: encodedNodeAnswer{body: []byte(syncing), codings: []string{"x-custom"}}, decoded: syncing},
 		{name: "a coding the router cannot decode", answer: encodedNodeAnswer{body: []byte("\x1f\x9d\x90\x7b\x00"), codings: []string{"compress"}, retryAfter: "120"}},
 		{name: "a 429 the router cannot decode", answer: encodedNodeAnswer{body: []byte("\x1f\x9d\x90\x7b\x00"), codings: []string{"compress"}, status: http.StatusTooManyRequests, retryAfter: "7"}},
+		// A lone gzip is decoded within the same bound as every other coding.
+		{name: "a gzip that decodes past the bound", answer: encodedNodeAnswer{body: pastTheBound, codings: []string{"gzip"}, retryAfter: "120"}},
+		{name: "a 429 in a gzip that decodes past the bound", answer: encodedNodeAnswer{body: pastTheBound, codings: []string{"gzip"}, status: http.StatusTooManyRequests, retryAfter: "7"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mu.Lock()

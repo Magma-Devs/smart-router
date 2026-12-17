@@ -982,7 +982,10 @@ on a body that is JSON as it came, is read as no coding. A 5xx whose body the ro
 coding it does not decode, a body that does not decode as its header says, one whose decode runs past
 1 MiB) cannot be masked, so it is not forwarded: a request that no other upstream answered gets the
 router's 502. A 429 is the exception: it goes back as the node's 429 with its `Retry-After` and no
-body. A failed answer forwarded over HTTP carries the node's `Retry-After` as it came (MAG-6466).
+body. A failed answer in a lone `gzip`, which the transport inflates before anything reads it, is
+inflated within the same 1 MiB under any status of 400 or more: one that runs past it is not
+forwarded either, but for a 429, which goes back as above. A failed answer forwarded over HTTP
+carries the node's `Retry-After` as it came (MAG-6466).
 
 A `5xx` no status row names (`505`–`599`) stays on the old path, unless a chain's own row reads its
 body as the node's error (`common.ChainClaimsServerErrorReply`). The table's contract is

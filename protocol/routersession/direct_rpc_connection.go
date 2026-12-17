@@ -1243,7 +1243,7 @@ type HTTPStatusError struct {
 	ContentType string
 	// ContentEncoding is the upstream's Content-Encoding, its lines joined as one list, when it names
 	// a coding other than identity: for the log, beside the body read decoded. Empty for a body sent in
-	// no coding, and for a lone gzip, which the transport inflates before anything reads it
+	// no coding, and for a lone gzip the transport inflated before anything read it
 	// (readHTTPResponseBody). A reply that forwards the body sends it decoded, without a
 	// Content-Encoding (MAG-6466).
 	ContentEncoding string
