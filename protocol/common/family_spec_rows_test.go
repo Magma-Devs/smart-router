@@ -25,8 +25,10 @@ import (
 // family rows on main give it. Step 1 copied six family tables (SpecRowFamilies) into their root
 // specs, and this keeps the two equal while both exist.
 //
-// Every comparison runs the router's own order (ClassifyInOrder) on the same reply twice: once with
-// the chain's effective policy and once with none, which is main's verdict. The replies cover what
+// Every comparison runs the router's own order (ClassifyInOrderIn) on the same reply twice: once with
+// the chain's effective policy and once with none, which is main's verdict. Both run in the chain's
+// scope, as the router reads its replies (ChainScopeOf): its family, and the EVM node software's
+// rows wherever its spec enables eth_sendRawTransaction, whatever its family. The replies cover what
 // a row can be narrowed by: each code a row or a family row reads (where a code can reach the
 // record), each phrase or regex sample on its own, with detail after it and after other words (so
 // an anchor shows), each code with each phrase and each pair of phrases (so a reordered row shows),
@@ -78,8 +80,9 @@ var interfaceTablesNotYetInSpecs = map[ChainFamily]map[TransportType]string{
 // that follows it, so it covers that verdict and no longer one. A row's write verdict that no family
 // row gives has no example: its key runs through "give none", with the row's verdict inside it, so
 // it covers that verdict and no other. A declaration that no longer matches a difference fails, so
-// the list can't go stale.
-var declaredDifferences = map[string]string{
+// the list can't go stale. A change that makes the same differences on many chains is declared once,
+// in declaredGroups, and joined here with a key for each chain.
+var declaredDifferences = withDeclaredGroups(map[string]string{
 	"CARDANO rest: spec row blockfrost.not_found gives class C3/not_found where the Cardano family gives NODE_DATA_NOT_HELD (for example":                            blockfrostNotFoundDifference,
 	"CARDANOT rest: spec row blockfrost.not_found gives class C3/not_found where the Cardano family gives NODE_DATA_NOT_HELD (for example":                           blockfrostNotFoundDifference,
 	"CARDANO rest: spec row cardano.all_inputs_spent gives CHAIN_DOUBLE_SPEND where the Cardano family gives USER_INVALID_REQUEST (for example":                      cardanoAllInputsSpentDifference,
@@ -326,7 +329,7 @@ var declaredDifferences = map[string]string{
 	"FVMT jsonrpc: spec row evm.value_exceeds_supply gives class C2/invalid where the EVM family gives NODE_INTERNAL_ERROR (for example":                                         lotusMpoolRefusalDifference,
 	"FVMT jsonrpc: spec row evm.value_exceeds_supply gives class C2/invalid where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                                   lotusMpoolRefusalDifference,
 	"FVMT jsonrpc: spec row evm.value_exceeds_supply gives class C2/invalid where the EVM family gives UNKNOWN_ERROR (for example":                                               lotusMpoolRefusalDifference,
-}
+}, declaredGroups...)
 
 // blockfrostNotFoundDifference is lava-specs #246's: CARDANO, and CARDANOT through its import, read
 // Blockfrost's documented not-found 404 as the data's absence, where the Cardano family reads the bare
@@ -451,6 +454,200 @@ const lotusModuleDisabledDifference = "lava-specs #241: a Lotus node with its Et
 // at stage all.
 const lotusMpoolRefusalDifference = "lava-specs #241: Lotus's message pool refusal of a pushed message gets the verdict " +
 	"its source gives it instead of the EVM family's fallback; the router acts on it from stage all on"
+
+// declaredGroup declares the same lines on each of its chains: each line, after a chain's name, is a
+// declaredDifferences key, with its reason. It is for the rows a root's section gives every chain
+// that imports it, where one lava-specs change makes the same differences on each. A chain that
+// starts to read the rows still fails until it is listed, and a listed chain that stops goes stale,
+// as with any key.
+type declaredGroup struct {
+	chains []string
+	lines  map[string]string
+}
+
+// declaredGroups are the groups declaredDifferences joins.
+var declaredGroups = []declaredGroup{
+	{chains: eth1EVMChains, lines: eth1DecisionRowLines(ChainFamilyEVM)},
+	{chains: eth1CosmosSDKChains, lines: eth1DecisionRowLines(ChainFamilyCosmosSDK)},
+	{chains: []string{"FVM", "FVMT"}, lines: lotusRowsPairedWithETH1Lines()},
+}
+
+// withDeclaredGroups adds each group's keys to declared. A key declared twice panics, so a group never
+// replaces a reason unseen.
+func withDeclaredGroups(declared map[string]string, groups ...declaredGroup) map[string]string {
+	for _, group := range groups {
+		for _, chain := range group.chains {
+			for line, reason := range group.lines {
+				key := chain + line
+				if _, twice := declared[key]; twice {
+					panic("the family check declares " + key + " twice")
+				}
+				declared[key] = reason
+			}
+		}
+	}
+	return declared
+}
+
+// eth1DecisionRows are lava-specs #309's rows for MAG-5268's decisions 2, 4, 6 and 7, in ETH1's
+// section, with the verdict each gives as the check writes it. Every chain that imports ETH1 reads
+// them. No family row reads their words, so on main a node's -32000 reply carrying them is unknown
+// under a 200 (UNKNOWN_ERROR) and takes its status's verdict under a 500 (NODE_INTERNAL_ERROR): each
+// row gives a chain two differences. The decision 2 rows also give a write verdict, refused_it, which
+// no family row gives. Decision 3's row, geth.request_timed_out, gives the verdict main's -32002 row
+// gives, so it makes no difference.
+var eth1DecisionRows = []struct{ id, verdict, write, reason string }{
+	{"geth.tx_fee_cap", "CHAIN_TX_REJECTED", "refused_it", eth1RefusedBeforePoolDifference},
+	{"geth.unprotected_transaction", "CHAIN_TX_REJECTED", "refused_it", eth1RefusedBeforePoolDifference},
+	{"geth.gas_tip_below_minimum", "CHAIN_TX_UNDERPRICED", "refused_it", eth1RefusedBeforePoolDifference},
+	{"geth.floor_data_gas_minimum_needed", "CHAIN_GAS_TOO_LOW", "", eth1OtherNodesWordsDifference},
+	{"geth.set_code_tx_without_authorization", "CHAIN_TX_REJECTED", "", eth1OtherNodesWordsDifference},
+	{"erigon.invalid_chain_id", "CHAIN_INVALID_SIGNATURE", "", eth1OtherNodesWordsDifference},
+	{"geth.transaction_type_not_supported", "class C3/version", "", eth1VersionOrForkDifference},
+	{"geth.unsupported_blob_tx_version", "class C3/version", "", eth1VersionOrForkDifference},
+	{"geth.blob_sidecar_conversion_failed", "class C3/version", "", eth1VersionOrForkDifference},
+	{"geth.unexpected_sidecar_version", "class C3/version", "", eth1VersionOrForkDifference},
+	{"erigon.blob_sidecar_conversion_failed", "class C3/version", "", eth1VersionOrForkDifference},
+	{"geth.blob_proof_count", "CHAIN_TX_REJECTED", "", eth1VersionOrForkDifference},
+	{"geth.account_limit_exceeded", "class C3/limit", "", eth1PoolOrLoadDifference},
+	{"geth.address_already_reserved", "class C3/limit", "", eth1PoolOrLoadDifference},
+	{"geth.conversion_queue_overloaded", "class C3/limit", "", eth1PoolOrLoadDifference},
+}
+
+// eth1DecisionRowLines are the lines eth1DecisionRows give a chain of family that reads them, after
+// the chain's name.
+func eth1DecisionRowLines(family ChainFamily) map[string]string {
+	lines := map[string]string{}
+	for _, row := range eth1DecisionRows {
+		for _, familyVerdict := range []string{"UNKNOWN_ERROR", "NODE_INTERNAL_ERROR"} {
+			line := fmt.Sprintf(" jsonrpc: spec row %s gives %s where the %s family gives %s (for example", row.id, row.verdict, family, familyVerdict)
+			lines[line] = row.reason
+		}
+		if row.write != "" {
+			line := fmt.Sprintf(": row %s gives a write verdict (%s); the %s family's rows give none", row.id, row.write, family)
+			lines[line] = eth1RefusedItDifference
+		}
+	}
+	return lines
+}
+
+// eth1EVMChains are the EVM family's chains that read ETH1's rows (lava-specs #309): ETH1 and the
+// chains that import it, FVM and FVMT among them.
+var eth1EVMChains = []string{
+	"0G", "0GT", "ABCORE", "ABCORET", "ALFAJORES", "ARBITRUM", "ARBITRUMN", "ARBITRUMS", "ARC",
+	"ARCT", "ASTAR", "ASTART", "AVALANCHEC", "AVALANCHECT", "AVAX", "AVAXT", "BASE", "BASES",
+	"BERA", "BERAB", "BERAT2", "BNC", "BOB", "BOBT", "BSC", "BSCT", "CELO", "CELOS", "CODEX",
+	"CODEXT", "CONFLUX", "CONFLUXT", "CRONOS", "CRONOST", "EOS", "EOST", "ETC", "ETCT", "ETH1",
+	"ETHEREUMPOW", "ETHEREUMPOWT", "ETHERLINK", "ETHERLINKT", "FLARE", "FLARET", "FLOW", "FLOWT",
+	"FTM250", "FTM4002", "FUSE", "FVM", "FVMT", "GENSYN", "GENSYNT", "GNOSIS", "GNOSIST", "HEDERA",
+	"HEDERAT", "HOD1", "HOL1", "INK", "INKT", "KAKAROTT", "KATANA", "KATANAT", "LINEA", "LINEAT",
+	"MANTAPACIFIC", "MANTAPACIFICT", "MANTLE", "MANTLET", "MEGAETH", "MEGAETHT", "MONAD", "MONADT",
+	"MOONBEAM", "MOONBEAMT", "MOONRIVER", "NEOX", "NEOXT", "OASIS", "OASIST", "OKB", "OKBT",
+	"OPTM", "OPTMS", "PEAQ", "PEAQT", "PHAROS", "PHAROST", "PLASMA", "PLASMAT", "PLUME", "PLUMET",
+	"POLYGON", "POLYGONA", "RACE", "RACET", "ROBINHOOD", "ROBINHOODT", "SCROLL", "SCROLLS", "SDN",
+	"SEP1", "SHAPE", "SHAPET", "SONGBIRD", "SONGBIRDT", "SONIC", "SONICB", "SONICT", "SPARK",
+	"STORY", "STORYT", "TEMPO", "TEMPOT", "UNICHAIN", "UNICHAINT", "WEMIX", "WEMIXT", "WORLDCHAIN",
+	"WORLDCHAINS", "XDC", "XDCT", "ZKSYNC", "ZKSYNCSP",
+}
+
+// eth1CosmosSDKChains are the Cosmos SDK family's chains that import ETH1 and serve EVM JSON-RPC.
+// Main reads their replies with the EVM node software's rows too (ChainScopeOf), so ETH1's rows give
+// them the differences they give the EVM family's chains, under their own family's name.
+var eth1CosmosSDKChains = []string{"EVMOS", "EVMOST", "INJECTIVE", "INJECTIVET", "SEI", "SEIT", "TSC", "TSCT"}
+
+// lotusRowsPairedWithETH1 are, for each of FVM's Lotus rows (lava-specs #241) with its verdict, the
+// verdicts the EVM family gives a reply the check builds by joining the row's words with an ETH1
+// row's (lava-specs #309). FVM reads its own rows ahead of the ones it imports (PRD §2.5), so its
+// Lotus row decides that reply, where the EVM family reads the ETH1 row's words.
+var lotusRowsPairedWithETH1 = map[string][]string{
+	"evm.account_not_found gives CHAIN_ACCOUNT_NOT_FOUND": {
+		"CHAIN_EXECUTION_REVERTED", "CHAIN_GAS_LIMIT_EXCEEDED", "CHAIN_GAS_TOO_LOW",
+		"CHAIN_INSUFFICIENT_FUNDS", "CHAIN_MAX_FEE_BELOW_BASE", "CHAIN_MEMPOOL_FULL",
+		"CHAIN_NONCE_TOO_HIGH", "CHAIN_TX_REPLACEMENT_UNDERPRICED", "CHAIN_TX_TOO_LARGE",
+		"CHAIN_TX_UNDERPRICED",
+	},
+	"evm.event_index_incomplete gives CHAIN_DATA_NOT_AVAILABLE": {
+		"CHAIN_EXECUTION_REVERTED", "CHAIN_GAS_LIMIT_EXCEEDED", "CHAIN_GAS_TOO_LOW",
+		"CHAIN_INSUFFICIENT_FUNDS", "CHAIN_INVALID_SIGNATURE", "CHAIN_MAX_FEE_BELOW_BASE",
+		"CHAIN_MEMPOOL_FULL", "CHAIN_NONCE_TOO_HIGH", "CHAIN_TX_REJECTED",
+		"CHAIN_TX_REPLACEMENT_UNDERPRICED", "CHAIN_TX_TOO_LARGE", "CHAIN_TX_UNDERPRICED",
+	},
+	"evm.gas_fee_cap_too_low gives CHAIN_MAX_FEE_BELOW_BASE": {
+		"CHAIN_EXECUTION_REVERTED", "CHAIN_GAS_LIMIT_EXCEEDED", "CHAIN_GAS_TOO_LOW",
+		"CHAIN_INSUFFICIENT_FUNDS", "CHAIN_INVALID_SIGNATURE", "CHAIN_MEMPOOL_FULL",
+		"CHAIN_NONCE_TOO_HIGH", "CHAIN_NONCE_TOO_LOW", "CHAIN_TX_REJECTED",
+		"CHAIN_TX_REPLACEMENT_UNDERPRICED", "CHAIN_TX_TOO_LARGE", "CHAIN_TX_UNDERPRICED",
+	},
+	"evm.insufficient_funds gives CHAIN_INSUFFICIENT_FUNDS": {
+		"CHAIN_EXECUTION_REVERTED", "CHAIN_GAS_LIMIT_EXCEEDED", "CHAIN_GAS_TOO_LOW",
+		"CHAIN_INVALID_SIGNATURE", "CHAIN_MAX_FEE_BELOW_BASE", "CHAIN_MEMPOOL_FULL",
+		"CHAIN_NONCE_TOO_HIGH", "CHAIN_NONCE_TOO_LOW", "CHAIN_TX_REJECTED",
+		"CHAIN_TX_REPLACEMENT_UNDERPRICED", "CHAIN_TX_TOO_LARGE", "CHAIN_TX_UNDERPRICED",
+	},
+	"evm.message_too_big gives CHAIN_TX_TOO_LARGE": {
+		"CHAIN_EXECUTION_REVERTED", "CHAIN_GAS_LIMIT_EXCEEDED", "CHAIN_GAS_TOO_LOW",
+		"CHAIN_INSUFFICIENT_FUNDS", "CHAIN_INVALID_SIGNATURE", "CHAIN_MAX_FEE_BELOW_BASE",
+		"CHAIN_MEMPOOL_FULL", "CHAIN_NONCE_TOO_HIGH", "CHAIN_NONCE_TOO_LOW", "CHAIN_TX_REJECTED",
+		"CHAIN_TX_REPLACEMENT_UNDERPRICED", "CHAIN_TX_UNDERPRICED",
+	},
+	"evm.module_disabled gives NODE_METHOD_NOT_SUPPORTED": {
+		"CHAIN_EXECUTION_REVERTED", "CHAIN_GAS_LIMIT_EXCEEDED", "CHAIN_GAS_TOO_LOW",
+		"CHAIN_INSUFFICIENT_FUNDS", "CHAIN_INVALID_SIGNATURE", "CHAIN_MAX_FEE_BELOW_BASE",
+		"CHAIN_MEMPOOL_FULL", "CHAIN_NONCE_TOO_HIGH", "CHAIN_TX_REJECTED",
+		"CHAIN_TX_REPLACEMENT_UNDERPRICED", "CHAIN_TX_TOO_LARGE", "CHAIN_TX_UNDERPRICED",
+	},
+	"evm.nonce_gap gives CHAIN_NONCE_TOO_HIGH": {
+		"CHAIN_EXECUTION_REVERTED", "CHAIN_GAS_LIMIT_EXCEEDED", "CHAIN_GAS_TOO_LOW",
+		"CHAIN_INSUFFICIENT_FUNDS", "CHAIN_INVALID_SIGNATURE", "CHAIN_MAX_FEE_BELOW_BASE",
+		"CHAIN_MEMPOOL_FULL", "CHAIN_NONCE_TOO_LOW", "CHAIN_TX_REJECTED",
+		"CHAIN_TX_REPLACEMENT_UNDERPRICED", "CHAIN_TX_TOO_LARGE", "CHAIN_TX_UNDERPRICED",
+	},
+	"evm.nonce_too_low gives CHAIN_NONCE_TOO_LOW": {
+		"CHAIN_EXECUTION_REVERTED",
+	},
+	"evm.null_round gives class C2/invalid": {
+		"CHAIN_EXECUTION_REVERTED", "CHAIN_GAS_LIMIT_EXCEEDED", "CHAIN_GAS_TOO_LOW",
+		"CHAIN_INSUFFICIENT_FUNDS", "CHAIN_MAX_FEE_BELOW_BASE", "CHAIN_MEMPOOL_FULL",
+		"CHAIN_NONCE_TOO_HIGH", "CHAIN_TX_REPLACEMENT_UNDERPRICED", "CHAIN_TX_TOO_LARGE",
+		"CHAIN_TX_UNDERPRICED",
+	},
+	"evm.value_exceeds_supply gives class C2/invalid": {
+		"CHAIN_EXECUTION_REVERTED", "CHAIN_GAS_LIMIT_EXCEEDED", "CHAIN_GAS_TOO_LOW",
+		"CHAIN_INSUFFICIENT_FUNDS", "CHAIN_INVALID_SIGNATURE", "CHAIN_MAX_FEE_BELOW_BASE",
+		"CHAIN_MEMPOOL_FULL", "CHAIN_NONCE_TOO_HIGH", "CHAIN_NONCE_TOO_LOW", "CHAIN_TX_REJECTED",
+		"CHAIN_TX_REPLACEMENT_UNDERPRICED", "CHAIN_TX_TOO_LARGE", "CHAIN_TX_UNDERPRICED",
+	},
+}
+
+// lotusRowsPairedWithETH1Lines are lotusRowsPairedWithETH1's lines, after the chain's name.
+func lotusRowsPairedWithETH1Lines() map[string]string {
+	lines := map[string]string{}
+	for row, familyVerdicts := range lotusRowsPairedWithETH1 {
+		for _, familyVerdict := range familyVerdicts {
+			lines[fmt.Sprintf(" jsonrpc: spec row %s where the EVM family gives %s (for example", row, familyVerdict)] = lotusPairedWithETH1Difference
+		}
+	}
+	return lines
+}
+
+// The reasons for lava-specs #309's differences. A row acts only in a router image that bundles a
+// lava-specs commit carrying it (PRD §5.4): on a read's reply from the reads stage on, and on a
+// write's only at stage all.
+const (
+	eth1RefusedBeforePoolDifference = "lava-specs #309, MAG-5268 decision 2: every EVM node refuses this send before its " +
+		"pool, on eth_sendRawTransaction, eth_sendRawTransactionSync and eth_sendTransaction alone; the router acts on it at stage all"
+	eth1RefusedItDifference = "lava-specs #309, MAG-5268 decision 2: a send every EVM node refuses before its pool never ran " +
+		"(refused_it); the router acts on it at stage all"
+	eth1OtherNodesWordsDifference = "lava-specs #309, MAG-5268 decision 4: another EVM node software's words for a refusal ETH1 " +
+		"already reads get that refusal's verdict; the router acts on them from the reads stage on, and on a write at stage all"
+	eth1VersionOrForkDifference = "lava-specs #309, MAG-5268 decision 6: this node's version or fork can't take the transaction " +
+		"(C3, version), and a malformed version-1 blob sidecar is CHAIN_TX_REJECTED; the router acts on them from the reads " +
+		"stage on, and on a write at stage all"
+	eth1PoolOrLoadDifference = "lava-specs #309, MAG-5268 decision 7: this node's pool or load turned the transaction away " +
+		"(C3, limit); the router acts on them from the reads stage on, and on a write at stage all"
+	lotusPairedWithETH1Difference = "lava-specs #241 and #309: on a reply carrying a Lotus row's words and an ETH1 row's, FVM's " +
+		"own Lotus row reads first and decides, where the EVM family reads the ETH1 row's words"
+)
 
 // applyDeclaredDifferences drops the differences a declaration covers, and returns the declarations
 // that covered none.
@@ -847,13 +1044,18 @@ func familyRowDifferences(t *testing.T, catalog map[string]spectypes.Spec) []str
 			note("%s: sets write_rows %v; the %s family has no write rows (PRD §7 Step 1)", index, resolved.writeRows, family)
 		}
 		policy := &spectypes.ErrorsSection{SchemaVersion: spectypes.ErrorsSchemaVersion, Rows: resolved.rows, Shapes: resolved.shapes, WriteRows: resolved.writeRows}
+		// The chain's scope as ChainScopeOf gives it once the router registers the expanded spec: a
+		// Cosmos SDK chain that serves EVM JSON-RPC, such as EVMOS, reads the EVM node software's rows
+		// on main, so its rows are compared with those, not with its family's alone.
+		scope := FamilyScope(family)
+		scope.ServesEVMJSONRPC = scope.ServesEVMJSONRPC || servesEVMJSONRPC(*expanded)
 		for _, apiInterface := range servedInterfaces(expanded) {
 			pairs++
-			key := comparisonKey(family, apiInterface, policy)
+			key := comparisonKey(scope, apiInterface, policy)
 			found, done := compared[key]
 			if !done {
 				var count int
-				found, count = compareInterface(t, family, apiInterface, policy)
+				found, count = compareInterface(t, scope, apiInterface, policy)
 				compared[key] = found
 				replies += count
 			}
@@ -865,13 +1067,14 @@ func familyRowDifferences(t *testing.T, catalog map[string]spectypes.Spec) []str
 	return slices.Sorted(maps.Values(differences))
 }
 
-// comparisonKey names what compareInterface reads: the family, the interface, and the policy's rows,
+// comparisonKey names what compareInterface reads: the scope, the interface, and the policy's rows,
 // shapes and write_rows. Rows and shapes count by identity. A chain reads the very rows its imports
 // decoded (spectypes.MergeErrorsSections keeps them), so the chains that read one parent's rows share
-// a key, and a chain with a row of its own, or another set of parents, has a key of its own.
-func comparisonKey(family ChainFamily, apiInterface string, policy *spectypes.ErrorsSection) string {
+// a key, and a chain with a row of its own, another set of parents, or another scope has a key of
+// its own.
+func comparisonKey(scope ChainScope, apiInterface string, policy *spectypes.ErrorsSection) string {
 	var key strings.Builder
-	fmt.Fprintf(&key, "%s|%s|%q", family, apiInterface, policy.WriteRows)
+	fmt.Fprintf(&key, "%s|evm-jsonrpc=%t|%s|%q", scope.Family, scope.ServesEVMJSONRPC, apiInterface, policy.WriteRows)
 	for _, row := range policy.Rows {
 		fmt.Fprintf(&key, "|row %p", row)
 	}
@@ -882,10 +1085,12 @@ func comparisonKey(family ChainFamily, apiInterface string, policy *spectypes.Er
 }
 
 // compareInterface compares, on apiInterface, every reply the check builds for policy's rows with
-// the verdict family's rows on main give it. It returns each difference keyed and worded without
-// the chain, whose name familyRowDifferences puts in front, and the number of replies it compared.
-func compareInterface(t *testing.T, family ChainFamily, apiInterface string, policy *spectypes.ErrorsSection) (map[string]string, int) {
+// the verdict main gives it in scope: the family's rows, and the EVM node software's rows where the
+// chain serves EVM JSON-RPC. It returns each difference keyed and worded without the chain, whose
+// name familyRowDifferences puts in front, and the number of replies it compared.
+func compareInterface(t *testing.T, scope ChainScope, apiInterface string, policy *spectypes.ErrorsSection) (map[string]string, int) {
 	t.Helper()
+	family := scope.Family
 	// One line per row, with the first reply that showed it.
 	differences := map[string]string{}
 	replies := 0
@@ -904,8 +1109,8 @@ func compareInterface(t *testing.T, family ChainFamily, apiInterface string, pol
 	codes, texts, detailTexts := probeInputs(t, family, policy.Rows, apiInterface, reaches)
 	compare := func(record ErrorRecord, context probeContext, ctx ReplyContext) {
 		replies++
-		withRows := RESTReadOnTop(ClassifyInOrder(policy, family, record, ctx), record, ctx)
-		familyOnly := RESTReadOnTop(ClassifyInOrder(nil, family, record, ctx), record, ctx)
+		withRows := RESTReadOnTop(ClassifyInOrderIn(policy, scope, record, ctx), record, ctx)
+		familyOnly := RESTReadOnTop(ClassifyInOrderIn(nil, scope, record, ctx), record, ctx)
 		if verdictKey(withRows) != verdictKey(familyOnly) {
 			decidedBy := "the router"
 			if withRows.Row != nil {
@@ -975,11 +1180,11 @@ func compareInterface(t *testing.T, family ChainFamily, apiInterface string, pol
 				if _, rowCode, rowMessage := routerRowInputs(record); !mapping.Matcher.Matches(rowCode, rowMessage) {
 					continue // a variant this family row doesn't read (an anchored row and text before it)
 				}
-				familyOnly := RESTReadOnTop(ClassifyInOrder(nil, family, record, ctx), record, ctx)
+				familyOnly := RESTReadOnTop(ClassifyInOrderIn(nil, scope, record, ctx), record, ctx)
 				if familyOnly.Classified() != mapping.RouterError {
 					continue // an earlier row decides this reply on main; not this family row's
 				}
-				withRows := RESTReadOnTop(ClassifyInOrder(policy, family, record, ctx), record, ctx)
+				withRows := RESTReadOnTop(ClassifyInOrderIn(policy, scope, record, ctx), record, ctx)
 				if withRows.Stage != StageSpecRow || withRows.TookIt != familyOnly.TookIt {
 					noteKeyed(fmt.Sprintf("%s|family row %d", apiInterface, position),
 						"%s: the %s family's row %d (%s) has no spec row (for example %s, reply %s)",
@@ -1429,6 +1634,32 @@ func TestFamilyCheck_RowsReachingAChainOfAnotherFamilyFailUntilItStopsInheriting
 	gainer.Errors = &spectypes.ErrorsSection{SchemaVersion: spectypes.ErrorsSchemaVersion, Inherit: &off}
 	catalog["EVMSTARK"] = gainer
 	assert.Empty(t, familyRowDifferences(t, catalog))
+}
+
+// A Cosmos SDK chain whose spec enables eth_sendRawTransaction reads the EVM node software's rows on
+// main (ChainScopeOf), as EVMOS does. Its spec row in geth's words gives the verdict main gives it,
+// so the check compares it in that scope and finds no difference. Without eth_sendRawTransaction,
+// main reads the same reply with the Cosmos SDK family's rows alone, and the row is a difference.
+func TestFamilyCheck_AChainThatServesEVMJSONRPCIsComparedWithTheEVMRowsMainGivesIt(t *testing.T) {
+	nonceTooLow := &spectypes.ErrorRow{
+		ID: "geth.nonce_too_low", Interface: spectypes.InterfaceList{spectypes.APIInterfaceJsonRPC},
+		Code: json.RawMessage("-32000"), Contains: "nonce too low", Error: RouterErrorChainNonceTooLow.Name,
+	}
+	catalog := func(servesEVMJSONRPC bool) map[string]spectypes.Spec {
+		// The geth row reads after the family's rows, where the router's EVM rows read on main.
+		rows := append(familyRowsAsSpecRows(t, ChainFamilyCosmosSDK, spectypes.APIInterfaceJsonRPC), nonceTooLow)
+		spec := familyCheckSpec("ETHERMINT", nil, rows)
+		spec.ApiCollections[0].Apis = []*spectypes.Api{{Name: "eth_sendRawTransaction", Enabled: servesEVMJSONRPC, Category: spectypes.SpecCategory{Stateful: 1}}}
+		return map[string]spectypes.Spec{"ETHERMINT": spec}
+	}
+
+	assert.Empty(t, familyRowDifferences(t, catalog(true)))
+
+	differences := familyRowDifferences(t, catalog(false))
+	require.NotEmpty(t, differences)
+	for _, difference := range differences {
+		assert.True(t, strings.HasPrefix(difference, "ETHERMINT jsonrpc: spec row geth.nonce_too_low gives CHAIN_NONCE_TOO_LOW where the CosmosSDK family gives "), difference)
+	}
 }
 
 // The Cosmos refusal rows are a router stage ahead of the spec rows (MAG-5606): a refused broadcast
