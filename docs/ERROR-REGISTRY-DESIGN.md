@@ -11,6 +11,20 @@ retry limit. A JSON-RPC body inside that refused HTTP response can reuse a code
 such as `-32005`; it does not make the transport rate limit permanent. A JSON-RPC
 error in an HTTP 200 response keeps its registry retry verdict.
 
+Canonical EVM block tracing has one method-specific exception: an HTTP 200,
+JSON-RPC `-32000` response beginning `tracing failed: nonce too high:` from
+`debug_traceBlockByNumber` or `debug_traceBlockByHash` is treated as a retryable
+node internal error. These methods fetch an existing block and replay its
+transactions against the node's state ([Geth tracing documentation](https://geth.ethereum.org/docs/developers/evm-tracing)).
+The inference is that another endpoint may reconstruct that block successfully;
+the router does not validate the provider's underlying state. The live and cache
+paths use the same rule (`common.BlockTraceReplayVerdict`) and preserve the
+original response bytes, and the results manager files the attempt under the same
+`NODE_INTERNAL_ERROR` verdict, a provider fault rather than the caller's mistake
+the nonce words alone would make it. Existing retry limits still apply.
+Transaction submission, trace calls, caller-supplied block bytes, other nonce
+messages, JSON-RPC batches and non-200 responses keep their existing verdicts.
+
 ### Reserved Codes
 
 | Code | Name | Description | Retryable |
@@ -440,6 +454,7 @@ starts a new sequence of consecutive failures for its endpoint.
    | `mempool is full: …`, `mempool is still rechecking …` | 3009 `CHAIN_MEMPOOL_FULL` |
    | `Tx too large. Max size is …` | 3010 `CHAIN_TX_TOO_LARGE` |
    | `tx pre check: tx size is too big: …` | 3010 `CHAIN_TX_TOO_LARGE` |
+   | `…: tx parse error`, with at most the SDK's source after it: the Cosmos SDK's `ErrTxDecode`, which celestia-app's CheckTx answers for bytes that do not decode (MAG-6471) | 3014 `CHAIN_TX_REJECTED`: not at fault under any status; no retry under a 2xx, and under CometBFT's 500 for a GET the retry follows the status (a `check_tx` read's attempt is filed `NODE_INTERNAL_ERROR` and retried); a write forwards the node's answer under a 2xx, and under that 500 keeps `OUTCOME_UNKNOWN`, as before (`WriteAnswerHeldUnderAStatus`) |
    | `height N is not available, lowest height is M` | 3204 `CHAIN_STATE_PRUNED` |
    | `height N must be less than or equal to the current blockchain height M` | 3201 `CHAIN_BLOCK_NOT_FOUND` |
    | `tx (HASH) not found` | 3202 `CHAIN_TX_NOT_FOUND` |
@@ -1300,6 +1315,38 @@ had already announced the transaction, so the node holds it and is not blamed. E
 `smartrouter_errors_total` under its code. A gRPC refusal is the node's protobuf message, so it is
 not redacted: a rewritten string would break it. It is the one node error reply that is not, read by
 its method and status; the router's JSON for a failed gRPC status is redacted like any other.
+
+celestia-app refuses bytes that do not decode outside a success: its CheckTx returns the Cosmos
+SDK's error (`ErrTxDecode`, `sdk` 2 "tx parse error") instead of a coded response (MAG-6471). Over
+gRPC, `BroadcastTx` answers `UNKNOWN` with `codespace sdk code 2: tx parse error: …`. On a chain of
+the Cosmos SDK family, the Cosmos SDK's gRPC list reads that status on `BroadcastTx`, and no other:
+`CHAIN_TX_REJECTED`, the verdict the table above gives a coded decode refusal, not `UNKNOWN_ERROR`,
+and `rejected`. The answering node refused the bytes before the SDK's CheckTx ran, so the copy did
+not run there. Whether bytes decode is the node binary's: the decoder also refuses, as
+`ErrTxDecode`, an unknown field and a message type the node's interface registry does not resolve
+(`x/auth/tx/decoder.go`). Nodes on the chain's binary decode alike; a node on another binary,
+during an upgrade for example, may decode bytes this one refused. A copy that took them makes the
+write `accepted`, and one that may have run makes it unknown: `finishGRPCWrite` takes an accepted
+copy first, then one that may have run, then a refusal. celestia-app v11.0.0 decodes a blob
+transaction's inner transaction with the same decoder (`handleBlobCheckTx` in `app/check_tx.go`,
+`ValidateBlobTxSkipCommitment` in `x/blob/types/blob_tx.go`), so an inner transaction that does not
+decode answers the same status, and the list reads it the same; that is from the source, not a
+capture. Every other status is not the list's, so the gRPC status table reads it as it did, and the
+spec rows' comparison sees it: the results manager files a status the list reads by the list first
+(`ChainRowVerdict`), which skips the comparison. That includes another code in the same form. The
+SDK's gRPC server answers `BroadcastTx` with one before its node has a block (`sdk` 26, "invalid
+height: … is not ready; please wait for first block"), which is no refusal of the transaction, and
+no node was seen to answer a write with a code the refusal rows name in that form. The blob
+module's own refusals (its codespace's codes) were not probed, and the list declines them.
+Tendermint RPC's -32603 "Internal error" with the sentence in its `data` is read by a CometBFT row
+(Matching Rules, 3). The decoder's error ahead of the sentence can quote the transaction (a
+message's type URL), so such a reply's text is not read for a connection fault, as CometBFT's
+sentences that can quote the request are not. A write takes it as the node's answer under a 2xx
+only: under the 500 CometBFT answers a GET with, the copy may have run, as it did when the row did
+not read it (`writeAnswersHeldUnderAStatus`), while the endpoint's health and the session's score
+read the row's verdict. The gateway's REST 500 for the same bytes (`{"code": 2, "message":
+"codespace sdk code 2: tx parse error…"}`) is not read here: it stays `NODE_INTERNAL_ERROR`, and
+the write's answer is left to the chain's REST write rows.
 
 A Cosmos REST `POST /cosmos/tx/v1beta1/txs` refusal was already a node error to the relay processor
 (§9). The sender now flags it too, and it is classified by its code, because the `raw_log` alone is
