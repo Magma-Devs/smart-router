@@ -1281,13 +1281,24 @@ func (e *HTTPStatusError) Error() string {
 	return fmt.Sprintf("HTTP %d", e.StatusCode)
 }
 
-// upstreamBodyLogCap bounds an upstream body logged as a field (MAG-4481).
+// upstreamBodyLogCap bounds an upstream's text logged as a field: its body (MAG-4481), and the
+// Content-Encoding it named (MAG-6466).
 const upstreamBodyLogCap = 256
+
+// upstreamLogCut is an upstream's text as a log field carries it: its first upstreamBodyLogCap
+// bytes, without a character the cut splits.
+func upstreamLogCut(text []byte) string {
+	if len(text) > upstreamBodyLogCap {
+		text = text[:upstreamBodyLogCap]
+	}
+	return strings.ToValidUTF8(string(text), "")
+}
 
 // UpstreamAnswerLogAttrs returns the upstream's own status line and body as log fields when err
 // carries an upstream answer, and nothing otherwise. Error() is canonical and carries neither
 // (see there), so a log line that wants them asks for them here. The body is cut at 256 bytes and
-// redacted, as any other log field.
+// redacted, as any other log field, and so is the Content-Encoding the upstream named: a header can
+// name any number of codings.
 func UpstreamAnswerLogAttrs(err error) []utils.Attribute {
 	return UpstreamAnswerLogAttrsLogged(err, nil)
 }
@@ -1308,16 +1319,13 @@ func UpstreamAnswerLogAttrsLogged(err error, logged func(string) string) []utils
 	if logged != nil {
 		body = []byte(logged(string(body)))
 	}
-	if len(body) > upstreamBodyLogCap {
-		body = body[:upstreamBodyLogCap]
-	}
 	attrs := []utils.Attribute{
 		utils.LogAttr("upstream_status", status),
-		utils.LogAttr("upstream_body", utils.RedactSecrets(strings.ToValidUTF8(string(body), ""))),
+		utils.LogAttr("upstream_body", utils.RedactSecrets(upstreamLogCut(body))),
 	}
 	if httpErr.ContentEncoding != "" {
 		// The body above is the decoded one; empty when it could not be decoded.
-		attrs = append(attrs, utils.LogAttr("upstream_content_encoding", httpErr.ContentEncoding))
+		attrs = append(attrs, utils.LogAttr("upstream_content_encoding", upstreamLogCut([]byte(httpErr.ContentEncoding))))
 	}
 	return attrs
 }

@@ -164,6 +164,34 @@ func TestUpstreamAnswerLogAttrs_LogTheDecodedBody(t *testing.T) {
 	require.NotContains(t, logged(plain), "upstream_content_encoding", "a body in no coding names none")
 }
 
+// The Content-Encoding a node named is logged cut as its body is: a header can name any number of
+// codings, and 16,000 stacked ones, a line each, join to 95,998 bytes. The cut keeps the start of the
+// header, and leaves out a character it splits.
+func TestUpstreamAnswerLogAttrs_CutTheContentEncodingAsTheBody(t *testing.T) {
+	logged := func(err error) map[string]string {
+		fields := map[string]string{}
+		for _, attr := range UpstreamAnswerLogAttrs(err) {
+			fields[attr.Key] = fmt.Sprint(attr.Value)
+		}
+		return fields
+	}
+	lines := make([]string, 16000)
+	for i := range lines {
+		lines[i] = "gzip"
+	}
+	stacked := NewHTTPStatusError(http.StatusServiceUnavailable, "503 Service Unavailable",
+		http.Header{"Content-Encoding": lines}, []byte(strings.Repeat("x", 1000)))
+	require.Len(t, stacked.ContentEncoding, 95998, "setup: the codings joined as one list")
+	fields := logged(stacked)
+	require.Len(t, fields["upstream_content_encoding"], upstreamBodyLogCap)
+	require.True(t, strings.HasPrefix(stacked.ContentEncoding, fields["upstream_content_encoding"]), "the start of the node's header")
+	require.LessOrEqual(t, len(fields["upstream_body"]), upstreamBodyLogCap)
+
+	// A two-byte character across the cut is left out whole.
+	split := NewHTTPStatusError(http.StatusServiceUnavailable, "", http.Header{"Content-Encoding": {strings.Repeat("a", upstreamBodyLogCap-1) + "é"}}, nil)
+	require.Equal(t, strings.Repeat("a", upstreamBodyLogCap-1), logged(split)["upstream_content_encoding"])
+}
+
 // The bound on a decoded body is a body the router reads: one that decodes to exactly that much is
 // read, and one byte more is a body the router cannot decode.
 func TestDecodeContentCodings_ABodyAtTheBoundIsRead(t *testing.T) {
