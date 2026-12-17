@@ -944,7 +944,8 @@ func (s crossValidationRouteShortfall) log(chainID, apiInterface string) {
 
 // staticProviderGroupAssignments maps configured providers onto their cross-validation groups (label ->
 // sorted provider names). It folds an empty label into common.DefaultProviderGroup the way the session
-// manager's ProviderGroupAssignments does, so the configured and verified layouts compare label for label.
+// manager's ProviderGroupAssignmentsInRotation does, so the configured and verified layouts compare label
+// for label.
 func staticProviderGroupAssignments(providers []*routersession.RPCStaticProviderEndpoint) map[string][]string {
 	assignments := make(map[string][]string)
 	for _, provider := range providers {

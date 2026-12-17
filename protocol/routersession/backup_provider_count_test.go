@@ -23,34 +23,36 @@ func TestBackupProviderCount(t *testing.T) {
 	require.Equal(t, 3, csm.BackupProviderCount())
 }
 
-// TestBackupCountForRequest pins the count the request-time capacity guard adds for max-participants:
-// all (MAG-2783): exactly the backups the backup selector could pick for the request — a backup blocked
-// this epoch, or one that does not serve the request's addon, is not a candidate.
-func TestBackupCountForRequest(t *testing.T) {
+// TestCrossValidationCountsForRequest_BackupsAreWhatTheSelectorCanPick pins the backups the request-time
+// capacity guard adds for max-participants: all (MAG-2783): exactly the backups the backup selector could
+// pick for the request — a backup blocked this epoch, or one that does not serve the request's addon, is
+// not a candidate.
+func TestCrossValidationCountsForRequest_BackupsAreWhatTheSelectorCanPick(t *testing.T) {
 	csm := createConsumerSessionManagerWithMetrics(nil)
 	backups := createNamedPairingList("backup-a", "backup-b", "backup-c")
 	backups[0].Endpoints[0].Addons = map[string]struct{}{"archive": {}}
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createNamedPairingList("primary-a"), backups))
 	ctx := context.Background()
+	guardCounts := func(addon string) int { return csm.CrossValidationCountsForRequest(addon, nil, "", ctx).Backups }
 
-	require.Equal(t, 3, csm.BackupCountForRequest("", nil, "", ctx), "every backup serves the base collection")
-	require.Equal(t, 1, csm.BackupCountForRequest("archive", nil, "", ctx), "only backup-a serves the archive addon")
+	require.Equal(t, 3, guardCounts(""), "every backup serves the base collection")
+	require.Equal(t, 1, guardCounts("archive"), "only backup-a serves the archive addon")
 
 	csm.lock.Lock()
 	csm.blockedBackupProviders["backup-b"] = struct{}{}
 	csm.lock.Unlock()
-	require.Equal(t, 2, csm.BackupCountForRequest("", nil, "", ctx), "a backup blocked this epoch is not a candidate")
+	require.Equal(t, 2, guardCounts(""), "a backup blocked this epoch is not a candidate")
 
 	ignored := &ignoredProviders{providers: make(map[string]struct{}), currentEpoch: firstEpochHeight}
 	picked, err := csm.getValidConsumerSessionsWithProviderFromBackupProviderList(ctx, 3, ignored, cuForFirstRequest, servicedBlockNumber, "", nil, nil, 0, NewUsedProviders(nil))
 	require.NoError(t, err)
-	require.Len(t, picked, csm.BackupCountForRequest("", nil, "", ctx), "the guard counts exactly what the selector picks")
+	require.Len(t, picked, guardCounts(""), "the guard counts exactly what the selector picks")
 }
 
 // TestCrossValidationCountsForRequest pins the one read the request-time capacity guard makes (MAG-6223):
-// the same primaries by group and backups the three separate counts give, for the base collection and
-// for an addon only some providers serve, and beside them every provider held for the route, in
-// rotation or not, and every primary held, whatever its route.
+// the primaries by group and the backups that can take the request, for the base collection and for an
+// addon only some providers serve, and beside them every provider held for the route, in rotation or
+// not, and every primary held, whatever its route.
 func TestCrossValidationCountsForRequest(t *testing.T) {
 	csm := createConsumerSessionManagerWithMetrics(nil)
 	primaries := createNamedPairingList("primary-a", "primary-b", "primary-c")
@@ -61,10 +63,13 @@ func TestCrossValidationCountsForRequest(t *testing.T) {
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, primaries, backups))
 	ctx := context.Background()
 
-	for _, addon := range []string{"", "archive"} {
+	for addon, want := range map[string]CrossValidationCounts{
+		"":        {PrimariesByGroup: map[string]int{"east": 2, common.DefaultProviderGroup: 1}, Backups: 2},
+		"archive": {PrimariesByGroup: map[string]int{common.DefaultProviderGroup: 1}, Backups: 1},
+	} {
 		counts := csm.CrossValidationCountsForRequest(addon, nil, "", ctx)
-		require.Equal(t, csm.GroupCountsForRequest(addon, nil, "", ctx), counts.PrimariesByGroup, "addon %q", addon)
-		require.Equal(t, csm.BackupCountForRequest(addon, nil, "", ctx), counts.Backups, "addon %q", addon)
+		require.Equal(t, want.PrimariesByGroup, counts.PrimariesByGroup, "addon %q", addon)
+		require.Equal(t, want.Backups, counts.Backups, "addon %q", addon)
 		providers, groups := csm.ProviderAndGroupCountsForRequest(addon, nil, "", ctx)
 		sum := 0
 		for _, n := range counts.PrimariesByGroup {
@@ -75,17 +80,12 @@ func TestCrossValidationCountsForRequest(t *testing.T) {
 		require.Equal(t, counts.PrimariesByGroup, counts.HeldPrimariesByGroup, "addon %q: every primary is in rotation", addon)
 		require.Equal(t, counts.Backups, counts.HeldBackups, "addon %q: no backup is blocked", addon)
 	}
-	counts := csm.CrossValidationCountsForRequest("", nil, "", ctx)
-	require.Equal(t, 2, counts.PrimariesByGroup["east"], "two primaries in east")
-	require.Len(t, counts.PrimariesByGroup, 2, "east and the default group")
-	require.Equal(t, 2, counts.Backups)
-
 	// A primary and a backup out of rotation leave the counts in rotation and stay in the held ones.
 	require.NoError(t, csm.blockProvider(ctx, "primary-a", BlockReasonExplicitSignal, false, csm.atomicReadCurrentEpoch(), 0, 0, nil))
 	csm.lock.Lock()
 	csm.blockedBackupProviders["backup-b"] = struct{}{}
 	csm.lock.Unlock()
-	counts = csm.CrossValidationCountsForRequest("", nil, "", ctx)
+	counts := csm.CrossValidationCountsForRequest("", nil, "", ctx)
 	require.Equal(t, 1, counts.PrimariesByGroup["east"], "primary-a is out of rotation")
 	require.Equal(t, 1, counts.Backups, "backup-b is blocked")
 	require.Equal(t, map[string]int{"east": 2, common.DefaultProviderGroup: 1}, counts.HeldPrimariesByGroup, "every primary held for the route")
@@ -151,7 +151,8 @@ func TestUntriedProvidersForRequest(t *testing.T) {
 // shortfalls it warns of (MAG-6424): a provider every url of which is held for a check that decided
 // nothing stays paired, a route's last url, but is in no rotation. ProviderGroupAssignmentsInRotation and
 // InRotationCountsForRequest leave it out, as the capacity guard does once a relay finds no url of it in
-// rotation and blocks it; until then ProviderGroupAssignments and the guard's own counts still hold it.
+// rotation and blocks it; until then the guard's own counts (CrossValidationCountsForRequest) still hold
+// it.
 func TestInRotationCounts_AProviderWhoseURLsAreAllHeldCountsOut(t *testing.T) {
 	csm := createConsumerSessionManagerWithMetrics(nil)
 	primaries := createNamedPairingList("primary-a", "primary-b", "primary-c")
@@ -165,14 +166,13 @@ func TestInRotationCounts_AProviderWhoseURLsAreAllHeldCountsOut(t *testing.T) {
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, primaries, backups))
 	ctx := context.Background()
 
-	require.Equal(t, map[string][]string{"east": {"primary-a", "primary-b"}, "west": {"primary-c"}}, csm.ProviderGroupAssignments(),
-		"primary-c is paired")
+	guard := csm.CrossValidationCountsForRequest("", nil, "", ctx)
+	require.Equal(t, map[string]int{"east": 2, "west": 1}, guard.PairedPrimariesByGroup, "primary-c is paired")
 	require.Equal(t, map[string][]string{"east": {"primary-a", "primary-b"}}, csm.ProviderGroupAssignmentsInRotation(),
 		"but in no rotation")
 	byGroup, inRotationBackups := csm.InRotationCountsForRequest("", nil, "", ctx)
 	require.Equal(t, map[string]int{"east": 2}, byGroup)
 	require.Equal(t, 1, inRotationBackups, "backup-b's only url is held")
-	require.Equal(t, map[string]int{"east": 2, "west": 1}, csm.GroupCountsForRequest("", nil, "", ctx),
-		"the guard counts primary-c until a relay blocks it")
-	require.Equal(t, 2, csm.BackupCountForRequest("", nil, "", ctx))
+	require.Equal(t, map[string]int{"east": 2, "west": 1}, guard.PrimariesByGroup, "the guard counts primary-c until a relay blocks it")
+	require.Equal(t, 2, guard.Backups)
 }

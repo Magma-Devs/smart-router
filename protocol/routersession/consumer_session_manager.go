@@ -387,36 +387,27 @@ func (csm *ConsumerSessionManager) countByGroup(addresses []string) map[string]i
 	return counts
 }
 
-// ProviderGroupAssignments returns a snapshot of how the currently valid providers map onto
-// cross-validation group labels (label -> sorted provider addresses), folding an empty label into
-// common.DefaultProviderGroup. It is meant for one-shot startup/diagnostic logging; it is not on any hot
-// path. It holds only the providers that passed verification, so it describes the fleet serving now, not
-// the configured one: a provider that failed its boot verification is absent until it is re-admitted.
-func (csm *ConsumerSessionManager) ProviderGroupAssignments() map[string][]string {
-	return csm.groupAssignments(false)
-}
-
-// ProviderGroupAssignmentsInRotation is ProviderGroupAssignments for the providers in rotation alone
-// (inRotation): a provider every relay-capable url of which is out of rotation, held for a check that
+// ProviderGroupAssignmentsInRotation returns a snapshot of how the providers in rotation (inRotation)
+// map onto cross-validation group labels (label -> sorted provider addresses), folding an empty label
+// into common.DefaultProviderGroup. It is meant for one-shot startup/diagnostic logging; it is not on any
+// hot path. It holds only the providers that passed verification, so it describes the fleet serving now,
+// not the configured one: a provider that failed its boot verification is absent until it is
+// re-admitted. A provider every relay-capable url of which is out of rotation, held for a check that
 // decided nothing (MAG-6424) or for want of a method definition (MAG-5134), is asked only as a route's
-// last url. The probe that follows a pairing update blocks it, and the cross-validation capacity guard,
-// which counts the providers not blocked, leaves it out; the boot layout that predicts the guard
-// leaves it out from the start.
+// last url, and is absent too. The probe that follows a pairing update blocks it, and the
+// cross-validation capacity guard, which counts the providers not blocked, leaves it out; the boot
+// layout that predicts the guard leaves it out from the start.
 func (csm *ConsumerSessionManager) ProviderGroupAssignmentsInRotation() map[string][]string {
-	return csm.groupAssignments(true)
-}
-
-func (csm *ConsumerSessionManager) groupAssignments(inRotationOnly bool) map[string][]string {
 	csm.lock.RLock()
 	defer csm.lock.RUnlock()
 	assignments := make(map[string][]string)
 	for _, addr := range csm.validAddresses {
 		cswp, ok := csm.pairing[addr]
-		if inRotationOnly && (!ok || cswp == nil || !cswp.inRotation()) {
+		if !ok || cswp == nil || !cswp.inRotation() {
 			continue
 		}
 		label := common.DefaultProviderGroup
-		if ok && cswp.GroupLabel != "" {
+		if cswp.GroupLabel != "" {
 			label = cswp.GroupLabel
 		}
 		assignments[label] = append(assignments[label], addr)
@@ -456,27 +447,18 @@ func (csm *ConsumerSessionManager) ProvidersOutsideGroups(groups []string) []str
 
 // BackupProviderCount reports how many backup providers this session manager currently holds.
 // Cross-validation's max-participants: all (MAG-2783) needs it — backups are otherwise invisible to
-// cross-validation's provider counting, which only ever looks at ProviderGroupAssignments' primaries.
+// cross-validation's provider counting, which only ever looks at ProviderGroupAssignmentsInRotation's
+// primaries.
 func (csm *ConsumerSessionManager) BackupProviderCount() int {
 	csm.lock.RLock()
 	defer csm.lock.RUnlock()
 	return len(csm.backupProviders)
 }
 
-// BackupCountForRequest returns how many backup providers the backup selector could pick for the
-// request's addon + extensions and method right now: the backups not blocked this epoch that support
-// them. The request-time cross-validation capacity guard adds it to the primaries for
-// max-participants: all (MAG-2783), the one policy whose fan-out reaches the backup tier, so the guard
-// and the selection count the same candidates. method is the api's name ("" counts every method).
-func (csm *ConsumerSessionManager) BackupCountForRequest(addon string, extensions []string, method string, ctx context.Context) int {
-	csm.lock.RLock()
-	defer csm.lock.RUnlock()
-	return len(csm.eligibleBackupAddresses(addon, extensions, newRelayRoute(nil, method), nil, ctx))
-}
-
-// InRotationCountsForRequest is GroupCountsForRequest and BackupCountForRequest for the providers in
-// rotation alone (inRotation), as ProviderGroupAssignmentsInRotation counts them: the candidates the
-// capacity guard counts once the probe has blocked every provider with no url in rotation (MAG-6424).
+// InRotationCountsForRequest is CrossValidationCountsForRequest's PrimariesByGroup and Backups for the
+// providers in rotation alone (inRotation), as ProviderGroupAssignmentsInRotation counts them: the
+// candidates the capacity guard counts once the probe has blocked every provider with no url in rotation
+// (MAG-6424).
 func (csm *ConsumerSessionManager) InRotationCountsForRequest(addon string, extensions []string, method string, ctx context.Context) (primariesByGroup map[string]int, backups int) {
 	csm.lock.RLock()
 	defer csm.lock.RUnlock()
@@ -495,7 +477,7 @@ func (csm *ConsumerSessionManager) InRotationCountsForRequest(addon string, exte
 }
 
 // ProvidersLackingURLForMethod counts the primaries, by cross-validation group (an empty label folds
-// into common.DefaultProviderGroup, as in ProviderGroupAssignments), and the backups this session
+// into common.DefaultProviderGroup, as in ProviderGroupAssignmentsInRotation), and the backups this session
 // manager holds that have no url for a request of method on addon and extensions in their config
 // (lacksURLForMethod). Cross-validation's max-participants: primary and all leave them out, so the
 // policy asks for the providers that can take the request's route, the ones the request-time guard
@@ -618,26 +600,18 @@ func (csm *ConsumerSessionManager) UntriedProvidersForRequest(addon string, exte
 	return primaries, csm.eligibleBackupAddresses(addon, extensions, newRelayRoute(nil, method), ignored, ctx), backupTried
 }
 
-// GroupCountsForRequest returns the per-group provider count among the candidate set that supports the
-// request's addon + extensions and method (group label -> count, empty label folded into
-// common.DefaultProviderGroup). Used by the per-group-quorum capacity check, which needs to know not
-// just how many distinct groups exist but how many of them have enough providers to each reach the
-// agreement threshold.
-func (csm *ConsumerSessionManager) GroupCountsForRequest(addon string, extensions []string, method string, ctx context.Context) map[string]int {
-	csm.lock.RLock()
-	defer csm.lock.RUnlock()
-	return csm.countByGroup(csm.candidateAddressesForRequestLocked(addon, extensions, method, ctx))
-}
-
 // CrossValidationCounts is everything the cross-validation capacity guard counts for one request
 // (CrossValidationCountsForRequest, MAG-6223).
 type CrossValidationCounts struct {
-	// PrimariesByGroup is the primaries in rotation that can take the request's route, by group, as
-	// GroupCountsForRequest counts them: their sum and the map's length are
-	// ProviderAndGroupCountsForRequest's two counts.
+	// PrimariesByGroup is the primaries not blocked that can take the request's route, by group (an
+	// empty label folded into common.DefaultProviderGroup): those supporting its addon and extensions
+	// with a url for its method in their config (candidateAddressesForRequestLocked). The per-group-quorum
+	// check reads how many providers each group has, not only how many groups there are. Their sum and
+	// the map's length are ProviderAndGroupCountsForRequest's two counts.
 	PrimariesByGroup map[string]int
-	// Backups is the backups the backup selector could pick for the request now, as
-	// BackupCountForRequest counts them.
+	// Backups is the backups the backup selector could pick for the request now: it picks from the same
+	// list (eligibleBackupAddresses). max-participants: all (MAG-2783) is the one policy whose fan-out
+	// reaches the backup tier.
 	Backups int
 	// HeldPrimariesByGroup and HeldBackups count the same way every provider this manager holds that
 	// can take the route, in rotation or not: a blocked primary and a blocked backup count. They are
@@ -3753,8 +3727,8 @@ func (csm *ConsumerSessionManager) tryGetConsumerSessionWithProviderFromBlockedP
 // failures, supporting the request's addon and extensions (simplified validation for emergency
 // scenarios), and with a url for relayRoute's method in its config (lacksURLForMethod), as a primary
 // must have. Assumes csm.lock is held. The backup selector picks from this list and
-// BackupCountForRequest counts it, so the cross-validation capacity guard can never count a backup
-// the selector would not pick.
+// CrossValidationCountsForRequest counts it, so the cross-validation capacity guard can never count a
+// backup the selector would not pick.
 func (csm *ConsumerSessionManager) eligibleBackupAddresses(addon string, extensions []string, relayRoute *RelayRoute, ignored map[string]struct{}, ctx context.Context) []string {
 	addresses := []string{}
 	for providerAddress, consumerSessionsWithProvider := range csm.backupProviders {

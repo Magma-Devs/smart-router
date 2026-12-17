@@ -225,16 +225,15 @@ func TestCreateSmartRouterEndpoint_GroupDownAtBoot(t *testing.T) {
 			require.Equal(t, map[string][]string{"group-a": {"sim-1", "sim-2"}}, sessionManager.ProviderGroupAssignmentsInRotation(),
 				"only group-a is in rotation")
 			boot := bytes.Join(utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 5000), []byte("\n"))
+			rpsr.mu.Lock()
+			_, paired := byName(rpsr.providerSessions[key])["sim-3"]
+			rpsr.mu.Unlock()
 			if tc.refused {
-				require.Equal(t, map[string][]string{"group-a": {"sim-1", "sim-2"}}, sessionManager.ProviderGroupAssignments(),
-					"sim-3 failed verification, so only group-a is serving")
+				require.False(t, paired, "sim-3 failed verification, so only group-a is serving")
 				require.Len(t, rpsr.failedStaticProviders[key], 1, "and sim-3 is queued for the background retry")
 				require.Equal(t, "sim-3", rpsr.failedStaticProviders[key][0].Name)
 			} else {
 				require.Empty(t, rpsr.failedStaticProviders[key], "sim-3 is admitted, its url held")
-				rpsr.mu.Lock()
-				_, paired := byName(rpsr.providerSessions[key])["sim-3"]
-				rpsr.mu.Unlock()
 				require.True(t, paired, "and paired, a route's last url")
 				require.Contains(t, string(boot), "holding this node url as a route's last url until a check passes: the check decided nothing")
 			}
@@ -301,7 +300,7 @@ func TestCrossValidationFleet_GroupDownAtBoot(t *testing.T) {
 	// the way a request's do: resolved for the server's own chain/api-interface.
 	degraded := newCapacityTestServerFor(t, "ETH1", "jsonrpc", map[string]string{"sim-1": "group-a", "sim-2": "group-a"})
 	degraded.crossValidationResolver = resolver
-	verified := degraded.sessionManager.ProviderGroupAssignments()
+	verified := degraded.sessionManager.ProviderGroupAssignmentsInRotation()
 
 	require.Error(t, validateCrossValidationStartup(resolver, parser, "ETH1", "jsonrpc", len(verified), groupSizesOf(verified)),
 		"judged by the verified primaries, the policy looks unsatisfiable: this is the error that ended the process")
@@ -329,7 +328,7 @@ func TestCrossValidationFleet_GroupDownAtBoot(t *testing.T) {
 	reason, err = recovered.validateCrossValidationCapacity(ctx, relaycore.CrossValidation, &params, "", nil, "")
 	require.NoError(t, err)
 	require.Empty(t, reason)
-	advisory, err = validateCrossValidationFleet(resolver, parser, "ETH1", "jsonrpc", configured, recovered.sessionManager.ProviderGroupAssignments())
+	advisory, err = validateCrossValidationFleet(resolver, parser, "ETH1", "jsonrpc", configured, recovered.sessionManager.ProviderGroupAssignmentsInRotation())
 	require.NoError(t, err)
 	require.Nil(t, advisory, "nothing to report once the fleet is whole")
 }
