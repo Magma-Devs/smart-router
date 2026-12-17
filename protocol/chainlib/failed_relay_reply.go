@@ -273,14 +273,19 @@ func failedRelayStatus(relayResult *common.RelayResult) int {
 	return fiber.StatusInternalServerError
 }
 
-// sendFailedRelayReply writes a reply buildFailedRelayReply built.
-func sendFailedRelayReply(fiberCtx *fiber.Ctx, reply failedRelayReply, metadata []pairingtypes.Metadata) error {
+// sendFailedRelayReply writes a failed relay's reply. untyped is the listener's reading of a node's
+// body that came with no Content-Type (httpRelaySpec.untypedReplyContentType), nil for none.
+func sendFailedRelayReply(fiberCtx *fiber.Ctx, reply failedRelayReply, metadata []pairingtypes.Metadata, untyped func(body []byte) string) error {
 	fiberCtx.Status(reply.status)
 	if reply.contentType != "" {
 		fiberCtx.Set(fiber.HeaderContentType, reply.contentType)
 	} else if reply.fromUpstream {
-		// The upstream sent no Content-Type: do not label its body as JSON on its behalf.
-		fiberCtx.Response().Header.Del(fiber.HeaderContentType)
+		var labelled bool
+		if metadata, labelled = labelUntypedReply(fiberCtx, untyped, metadata, reply.body); !labelled {
+			// The upstream sent no Content-Type and the listener reads none off the body: the body is
+			// not labelled as JSON on the upstream's behalf.
+			fiberCtx.Response().Header.Del(fiber.HeaderContentType)
+		}
 	}
 	if len(reply.headers) > 0 {
 		metadata = append(append([]pairingtypes.Metadata(nil), metadata...), reply.headers...)

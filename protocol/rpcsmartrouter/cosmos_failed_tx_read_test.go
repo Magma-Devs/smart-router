@@ -92,7 +92,7 @@ func TestCosmosFailedTxRead_IsOneAnswer_MAG5326(t *testing.T) {
 		protocolMessage, err := server.ParseRelay(context.Background(), cosmosFailedTxPath, "", http.MethodGet, relayEndNoCustomerID, "", nil)
 		require.NoError(t, err)
 		cacheReply := &pairingtypes.CacheRelayReply{Reply: &pairingtypes.RelayReply{Data: []byte(cosmosFailedTx)}, StatusCode: http.StatusOK}
-		isNodeError, resolved := classifyCachedEntry(context.Background(), protocolMessage, metrics.CacheTierPrimary, cacheReply, []byte(cosmosFailedTx))
+		isNodeError, resolved := classifyCachedEntry(context.Background(), protocolMessage, metrics.CacheTierPrimary, cacheReply, []byte(cosmosFailedTx), cachedEntryRead{})
 		require.False(t, isNodeError)
 		require.JSONEq(t, cosmosFailedTx, string(resolved))
 	})

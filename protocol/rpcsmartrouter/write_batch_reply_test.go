@@ -243,8 +243,8 @@ func TestWriteBatchReply_ABatchWithNoIDGetsNoBody(t *testing.T) {
 	}
 }
 
-// The body alone triggers the add-on refusal: a batch that holds a write and a request that needs an
-// add-on no write in it needs is refused before any provider is asked, and every request with an id
+// The body alone triggers the add-on refusal: a batch that holds a write and takes an add-on the
+// write does not need is refused before any provider is asked, and every request with an id
 // is answered under its id: the write with its full not-sent reply, each read, the ones that need the
 // add-on and the ones that do not, with a compact refusal that tells the client to send the write in
 // its own request.

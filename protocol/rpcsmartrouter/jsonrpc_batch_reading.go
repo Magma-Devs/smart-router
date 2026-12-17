@@ -27,10 +27,13 @@ import (
 // A batch that holds a write keeps main's rule, a node error only when no element succeeded, read by
 // its joined text: its copies are read by the write path's rules (R-L), which split batches are
 // ticket 5279's.
-func fileBatchReplyByElements(result *common.RelayResult, chainMessage chainlib.ChainMessage, scope common.ChainScope, rows specRowsRequest, statusCode int, requestData, body []byte) {
+//
+// It returns the reading, nil when the reply is not a 2xx batch array answering a batch, so the
+// sender marks a batch it files as an answer from the same reading (markFailedBatchElement).
+func fileBatchReplyByElements(result *common.RelayResult, chainMessage chainlib.ChainMessage, scope common.ChainScope, rows specRowsRequest, statusCode int, requestData, body []byte) *common.BatchReading {
 	reading, anyElementSucceeded := readJSONRPCBatchReply(chainMessage, scope, rows, statusCode, requestData, body)
 	if reading == nil {
-		return
+		return nil
 	}
 	switch {
 	case rows.ctx.IsWrite:
@@ -43,6 +46,7 @@ func fileBatchReplyByElements(result *common.RelayResult, chainMessage chainlib.
 		result.ApplyRouterErrorClassification(reading.Worst)
 		result.BatchReading = reading
 	}
+	return reading
 }
 
 // markBatchAnAnswer files a batch reply as an answer: no node error, and recorded as checked, so the
