@@ -10,6 +10,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
+	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
@@ -17,9 +18,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const blockTraceNonceMessage = "tracing failed: nonce too high: address 0x0000000000000000000000000000000000000001, tx: 7 state: 0"
-const blockTraceNonceReply = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"` + blockTraceNonceMessage + `"}}`
-const blockTraceRequest = `{"jsonrpc":"2.0","method":"debug_traceBlockByNumber","params":["0x10",{"tracer":"callTracer"}],"id":1}`
+const (
+	blockTraceNonceMessage = "tracing failed: nonce too high: address 0x0000000000000000000000000000000000000001, tx: 7 state: 0"
+	blockTraceNonceReply   = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"` + blockTraceNonceMessage + `"}}`
+	blockTraceRequest      = `{"jsonrpc":"2.0","method":"debug_traceBlockByNumber","params":["0x10",{"tracer":"callTracer"}],"id":1}`
+)
 
 // Exercise the real sender, session selection and relay state machine. A canonical block's
 // transactions came from the node, so this nonce rejection describes its replay state, not a
@@ -42,6 +45,20 @@ func TestBlockTraceNonceFailureTriesAnotherEndpoint(t *testing.T) {
 			defer cancel()
 			processor, err := server.ProcessRelaySend(callCtx, refusalTestProtocolMessage(t, ctx, chainParser, []byte(blockTraceRequest)), nil)
 			require.Equal(t, [2]int64{1, 1}, loadRefusalHits(hits), "each endpoint is asked once; the failing node cannot end the first attempt")
+			// The results manager files each failed attempt as its sender read it: the node's fault,
+			// not the caller's mistake the nonce words alone would make it (C2), which the success
+			// rate and the provider failure metrics read.
+			_, nodeErrors, _ := processor.GetResultsDetail()
+			wantFailed := 1
+			if bothFail {
+				wantFailed = 2
+			}
+			require.Len(t, nodeErrors, wantFailed)
+			for _, nodeError := range nodeErrors {
+				attempt := nodeError.Response.RelayResult
+				require.Equal(t, common.RouterErrorNodeInternalError, nodeError.RouterError)
+				require.Equal(t, relaycore.AnswerClassProviderFault, relaycore.ClassOfAnswer(attempt.StatusCode, nodeError.RouterError, attempt))
+			}
 			if bothFail {
 				require.ErrorContains(t, err, "No pairings available", "existing exhaustion behavior remains bounded")
 				return

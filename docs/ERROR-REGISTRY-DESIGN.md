@@ -18,10 +18,12 @@ node internal error. These methods fetch an existing block and replay its
 transactions against the node's state ([Geth tracing documentation](https://geth.ethereum.org/docs/developers/evm-tracing)).
 The inference is that another endpoint may reconstruct that block successfully;
 the router does not validate the provider's underlying state. The live and cache
-paths use the same rule and preserve the original response bytes. Existing retry
-limits still apply. Transaction submission, trace calls, caller-supplied block
-bytes, other nonce messages, JSON-RPC batches and non-200 responses keep their
-existing verdicts.
+paths use the same rule (`common.BlockTraceReplayVerdict`) and preserve the
+original response bytes, and the results manager files the attempt under the same
+`NODE_INTERNAL_ERROR` verdict, a provider fault rather than the caller's mistake
+the nonce words alone would make it. Existing retry limits still apply.
+Transaction submission, trace calls, caller-supplied block bytes, other nonce
+messages, JSON-RPC batches and non-200 responses keep their existing verdicts.
 
 ### Reserved Codes
 

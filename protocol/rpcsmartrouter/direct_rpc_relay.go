@@ -9,7 +9,6 @@ import (
 	"net/url"
 	"slices"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/fullstorydev/grpcurl"
@@ -1090,14 +1089,11 @@ func classifyJSONRPCNodeErrorWithSpecRows(result *common.RelayResult, scope comm
 	// under a 2xx is unknown, asked of another provider and not counted against this one.
 	verdict := common.ClassifyErrorIn(nil, scope, common.TransportJsonRPC, errorCode, classifierMessage)
 	result.ApplyRouterErrorClassification(common.JSONRPCReplyVerdict(verdict, statusCode))
-	// A block fetched by number/hash supplies its own transactions. This nonce rejection
-	// describes the node's replay state; retry within the existing budget. The chain's
-	// acting spec rows below keep their authority over the final verdict.
-	method := request.ctx.Method
-	if statusCode == http.StatusOK && errorCode == -32000 && scope.ServesEVMJSONRPC &&
-		(method == "debug_traceBlockByNumber" || method == "debug_traceBlockByHash") &&
-		strings.HasPrefix(errorMessage, "tracing failed: nonce too high:") {
-		result.ApplyRouterErrorClassification(common.RouterErrorNodeInternalError)
+	// A block fetched by number or hash supplies its own transactions, so a nonce rejection while
+	// replaying it is the node's state, not the request (common.BlockTraceReplayVerdict, MAG-6020).
+	// The chain's acting spec rows below keep their authority over the final verdict.
+	if replay := common.BlockTraceReplayVerdict(scope, request.ctx.Method, statusCode, errorCode, errorMessage); replay != nil {
+		result.ApplyRouterErrorClassification(replay)
 	}
 	actOnSpecRows(result, request, statusCode, responseData, errorMessage)
 	// A batch reply carries no one code: the rows above read its elements' joined messages under the
