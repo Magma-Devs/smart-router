@@ -70,6 +70,26 @@
       "expected_name": "UNKNOWN_ERROR"
     },
     {
+      "name": "tendermint_broadcast_decode_refusal",
+      "_comment": "celestia-app's CheckTx returns the SDK decoder's error (ErrTxDecode, sdk 2) for bytes that do not decode, so CometBFT answers broadcast_tx_sync with its internal error, the error's source last (MAG-6471). The CometBFT row for the SDK's sentence reads it: a refusal of the transaction, not the node failing.",
+      "interface": "tendermintrpc", "chain_family": "CosmosSDK", "method": "broadcast_tx_sync", "status": 200,
+      "body": {"jsonrpc": "2.0", "id": 1, "error": {"code": -32603, "message": "Internal error", "data": "invalid length; proto: invalid field number: tx parse error [cosmos/cosmos-sdk@v0.50.13/x/auth/tx/decoder.go:23]"}},
+      "node_software": "celestia-app", "version": "v11.0.0",
+      "expected_kind": "error",
+      "expected_records": [{"code": -32603, "text": "Internal error", "detail_text": "invalid length; proto: invalid field number: tx parse error [cosmos/cosmos-sdk@v0.50.13/x/auth/tx/decoder.go:23]"}],
+      "expected_name": "CHAIN_TX_REJECTED"
+    },
+    {
+      "name": "tendermint_broadcast_decode_refusal_get_500",
+      "_comment": "The same refusal to a GET URI request: CometBFT answers it under HTTP 500, with id -1 (MAG-6471). The row reads the record the same way.",
+      "interface": "tendermintrpc", "chain_family": "CosmosSDK", "method": "broadcast_tx_sync", "status": 500,
+      "body": {"jsonrpc": "2.0", "id": -1, "error": {"code": -32603, "message": "Internal error", "data": "invalid length; proto: invalid field number: tx parse error [cosmos/cosmos-sdk@v0.50.13/x/auth/tx/decoder.go:23]"}},
+      "node_software": "celestia-app", "version": "v11.0.0",
+      "expected_kind": "error",
+      "expected_records": [{"code": -32603, "text": "Internal error", "detail_text": "invalid length; proto: invalid field number: tx parse error [cosmos/cosmos-sdk@v0.50.13/x/auth/tx/decoder.go:23]"}],
+      "expected_name": "CHAIN_TX_REJECTED"
+    },
+    {
       "name": "cosmos_rest_account_not_found",
       "interface": "rest", "chain_family": "CosmosSDK", "method": "GET /cosmos/auth/v1beta1/accounts/cosmos1x", "status": 404,
       "body": {"code": 5, "message": "rpc error: code = NotFound desc = account cosmos1x not found: key not found", "details": []},
