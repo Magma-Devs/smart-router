@@ -234,8 +234,10 @@ func writeVerdictFor(protocolMessage chainlib.ProtocolMessage, relayProcessor *r
 				body:            result.Reply.GetData(),
 				slotAlreadyUsed: result.IsSlotAlreadyUsed,
 				// A chain row claimed the reply under its 5xx (common.ChainClaimsServerErrorReply,
-				// Aptos's 507 mempool_is_full) and the registry flags its verdict as the node's answer.
-				nodesVerdict: result.IsChainClaimedServerError && forwardsWriteAnswer(nodeError.RouterError),
+				// Aptos's 507 mempool_is_full) and the registry flags its verdict as the node's answer,
+				// unless it holds that row from a write's answer under a status (restHeldUnderAStatus).
+				nodesVerdict: result.IsChainClaimedServerError && forwardsWriteAnswer(nodeError.RouterError) &&
+					!restHeldUnderAStatus(protocolMessage, nodeError.RouterError, result.StatusCode, result.Reply.GetData()),
 				alreadyKnown: alreadyKnownVerdict(nodeError.RouterError),
 			}
 			note(readRESTWriteCopy(reading, rows))
@@ -401,6 +403,16 @@ func forwardsWriteAnswer(verdict *common.RouterError) bool {
 func heldUnderAStatus(verdict *common.RouterError, statusError *routersession.HTTPStatusError) bool {
 	errorCode, errorMessage := chainlib.ExtractNodeErrorDetails(statusError)
 	return common.WriteAnswerHeldUnderAStatus(verdict, errorCode, errorMessage)
+}
+
+// restHeldUnderAStatus reports whether verdict, the registry's reading of a REST write copy's reply
+// under status, is a row's whose verdict a write does not take as the node's answer under a status
+// (common.RESTWriteAnswerHeldUnderAStatus: the Cosmos gateway's 500 for bytes that do not decode as a
+// transaction, MAG-6471). The reply's message is read as the REST sender read it for the verdict
+// (CheckResponseError). Such a copy is read by its status, as before the row read it.
+func restHeldUnderAStatus(protocolMessage chainlib.ProtocolMessage, verdict *common.RouterError, status int, body []byte) bool {
+	_, errorMessage := protocolMessage.CheckResponseError(body, status)
+	return common.RESTWriteAnswerHeldUnderAStatus(verdict, status, errorMessage)
 }
 
 // nodeErrorEvidence reads a node error that is not the node's JSON-RPC answer (nodeErrorAnswer).

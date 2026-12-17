@@ -926,6 +926,7 @@ CANTO. That costs a list a new chain must be added to.
 | Substrate (sidecar) | the sentence "Specified block number is larger than the current largest block", at the start of the message | `CHAIN_BLOCK_NOT_FOUND` | yes | no (data-scope) |
 | Substrate (sidecar) | `500` + "unable to retrieve header and parent" | `CHAIN_BLOCK_NOT_FOUND` | yes | no (data-scope) |
 | CosmosSDK, EVM (CANTO's gateway) | the sentence "requested block height is bigger then the chain length", at the start of the message | `CHAIN_BLOCK_NOT_FOUND` | yes | no (data-scope) |
+| CosmosSDK, EVM (CANTO's gateway) | `500` + the SDK's status for bytes that do not decode as a transaction, "codespace sdk code 2: tx parse error", at the start of the message (MAG-6471); ahead of the rows below, which read their words anywhere in the message | `CHAIN_TX_REJECTED` | no | no |
 | CosmosSDK, EVM (CANTO's gateway) | `500` + "is not available, lowest height" | `CHAIN_STATE_PRUNED` | yes | no (data-scope) |
 | CosmosSDK, EVM (CANTO's gateway) | `500` + "decoding bech32 failed" | `USER_INVALID_PARAMS` | no | no |
 | CosmosSDK, EVM (CANTO's gateway) | `500` + CometBFT's "transaction indexing is disabled", "the TxIndexer.Get method is not supported" or "the TxIndexer.Search method is not supported", at the start of the message | `NODE_METHOD_NOT_SUPPORTED` | yes | no (node-capability) |
@@ -1344,9 +1345,17 @@ message's type URL), so such a reply's text is not read for a connection fault, 
 sentences that can quote the request are not. A write takes it as the node's answer under a 2xx
 only: under the 500 CometBFT answers a GET with, the copy may have run, as it did when the row did
 not read it (`writeAnswersHeldUnderAStatus`), while the endpoint's health and the session's score
-read the row's verdict. The gateway's REST 500 for the same bytes (`{"code": 2, "message":
-"codespace sdk code 2: tx parse error…"}`) is not read here: it stays `NODE_INTERNAL_ERROR`, and
-the write's answer is left to the chain's REST write rows.
+read the row's verdict. The gateway answers the same bytes on REST with HTTP 500 and the gRPC
+status's message (`{"code": 2, "message": "codespace sdk code 2: tx parse error…"}`): celestia-app's
+broadcast does, and so does every Cosmos SDK chain's decode api, `POST /cosmos/tx/v1beta1/decode`.
+A CosmosSDK REST row reads that message at its start under the 500: `CHAIN_TX_REJECTED`, the 500 is
+the node's answer (`ChainClaimsServerErrorReply`), a read is not asked of another node, and the
+endpoint takes no strike. Its text is not read for a connection fault either. A write does not
+take it as the node's answer under the 500 (`restWriteAnswersHeldUnderAStatus`): the copy may have
+run, as it did when the row did not read it, so a broadcast every copy answers with it keeps
+`OUTCOME_UNKNOWN` until the chain's REST write rows read it. The simulate api answers the same bytes
+with the SDK's error text and the gas it used (`…: tx parse error […] with gas used: 'N'`), which no
+row reads: it stays `NODE_INTERNAL_ERROR`.
 
 A Cosmos REST `POST /cosmos/tx/v1beta1/txs` refusal was already a node error to the relay processor
 (§9). The sender now flags it too, and it is classified by its code, because the `raw_log` alone is
