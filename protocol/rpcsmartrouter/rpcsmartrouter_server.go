@@ -2597,6 +2597,9 @@ func (rpcss *RPCSmartRouterServer) awaitWakeIfIdle(ctx context.Context, now time
 	if wait == nil {
 		return
 	}
+	// The hold waits on a provider, the burst's first poll, so it is the request's provider wait and
+	// not the router's own latency (smartrouter_own_latency_milliseconds).
+	defer beginProviderCall(ctx).end()
 	timer := time.NewTimer(wakeWaitCap)
 	defer timer.Stop()
 	select {

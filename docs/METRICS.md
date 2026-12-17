@@ -527,10 +527,12 @@ The sizes are the `request_bytes` and `reply_bytes` of the request's
 
 **Own latency** runs from the parsed request until the reply is handed to the listener. An attempt
 waits on its provider from its send until its reply is read, the connection's opening included, and
-attempts that overlap count once. So choosing a provider, the cache lookup, reading the reply and a
-pause between two attempts are the router's. The attempts still running when the router has its
-answer (a hedge's loser, a cross-validation straggler) change nothing after it. Reading the request
-off the client's connection and writing the reply to it are in neither part.
+attempts that overlap count once. A request idle mode holds until its chain's first poll lands (up
+to 1 s, `--chain-tracker-idle-after`) waits on that poll's provider for the hold. So choosing a
+provider, the cache lookup, reading the reply and a pause between two attempts are the router's. The
+attempts still running when the router has its answer (a hedge's loser, a cross-validation
+straggler) change nothing after it. Reading the request off the client's connection and writing the
+reply to it are in neither part.
 
 | What | Sizes | Own latency |
 | --- | --- | --- |
