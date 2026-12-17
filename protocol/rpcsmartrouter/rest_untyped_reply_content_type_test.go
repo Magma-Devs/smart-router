@@ -48,11 +48,11 @@ type untypedNodeReply struct {
 // relay's reply (a 503), on the POST route as on the others. A Content-Type with no value names no
 // type, and Content-Encoding: identity no encoding. A type the node does name goes back as it came.
 //
-// A body in a content coding is not read, on a relayed reply as on a failed relay's: it goes back in
-// the node's coding, named by its Content-Encoding, the node's lines joined (MAG-6466). A failed
-// relay's body is decoded to be masked, and one in which a part was masked goes back decoded and
-// masked, labelled by its body. A coding the router cannot decode, or a body that does not decode as
-// its coding says, cannot be masked: the client gets the router's own 502 instead.
+// A relayed reply's body in a content coding is not read: it goes back in the node's coding, named by
+// its Content-Encoding, the node's lines joined (MAG-6466). A failed relay's body is decoded to be
+// masked, and goes back decoded and masked, without a Content-Encoding, labelled by its body. A
+// coding the router cannot decode, or a body that does not decode as its coding says, cannot be
+// masked: the client gets the router's own 502 instead.
 func TestRESTListener_UntypedNodeReplyIsLabelledByItsBody(t *testing.T) {
 	rand.InitRandomSeed()
 	const (
@@ -149,16 +149,13 @@ func TestRESTListener_UntypedNodeReplyIsLabelledByItsBody(t *testing.T) {
 		{reply: "encoded", method: http.MethodGet, want: []string{jsonType}, wantEncoding: []string{"br"}},
 		// A coding sent on two lines is one list: the client reads both codings, in their order.
 		{reply: "encoded-two-lines", method: http.MethodGet, want: []string{jsonType}, wantEncoding: []string{"gzip, br"}},
-		// A failed relay's encoded body with nothing masked in it goes back as the node sent it, in its
-		// coding, and it is not read for a type either. A failed relay's reply labels no body as JSON on
-		// the node's behalf, so it carries the web framework's own type, as an unlabelled one did
-		// before MAG-6399.
-		{reply: "503-encoded", method: http.MethodGet, want: []string{textType}, wantEncoding: []string{"br"}},
-		{reply: "503-stacked", method: http.MethodGet, want: []string{textType}, wantEncoding: []string{"gzip, br"}},
-		{reply: "503-stacked-two-lines", method: http.MethodGet, want: []string{textType}, wantEncoding: []string{"gzip, br"}},
-		{reply: "503-zstd", method: http.MethodGet, want: []string{textType}, wantEncoding: []string{"zstd"}},
-		{reply: "503-deflate", method: http.MethodGet, want: []string{textType}, wantEncoding: []string{"deflate"}},
-		// One in which a part was masked goes back decoded and masked, labelled by that body.
+		// A failed relay's encoded body goes back decoded and masked, in no coding, labelled by that
+		// body, whether masking changed it or not.
+		{reply: "503-encoded", method: http.MethodGet, want: []string{textType}, wantBody: joining},
+		{reply: "503-stacked", method: http.MethodGet, want: []string{textType}, wantBody: joining},
+		{reply: "503-stacked-two-lines", method: http.MethodGet, want: []string{textType}, wantBody: joining},
+		{reply: "503-zstd", method: http.MethodGet, want: []string{textType}, wantBody: joining},
+		{reply: "503-deflate", method: http.MethodGet, want: []string{textType}, wantBody: joining},
 		{reply: "503-encoded-secret", method: http.MethodGet, want: []string{textType}, wantBody: utils.RedactSecrets(urlEcho)},
 		{reply: "503-encoded-secret", method: http.MethodPost, want: []string{textType}, wantBody: utils.RedactSecrets(urlEcho)},
 		// One the router cannot decode cannot be masked, so it is not forwarded.

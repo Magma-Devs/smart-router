@@ -1,9 +1,6 @@
 package common
 
-import (
-	"crypto/sha256"
-	"time"
-)
+import "time"
 
 // ClientFacingError carries, to the listener, what the caller should read when a relay ends in a
 // protocol error (MAG-4218, MAG-4481). The router is a proxy: when an upstream answered, its status
@@ -14,15 +11,11 @@ type ClientFacingError struct {
 	UpstreamStatus     int    // 0 when the upstream never answered
 	UpstreamStatusText string // the status line, e.g. "503 Service Unavailable"
 	// UpstreamBody is the upstream's body as the router reads it: decoded from its Content-Encoding,
-	// and masked (utils.RedactSecrets). A WebSocket frame carries it as it is: a frame
-	// has no header to name a coding. An HTTP reply sends it, or the upstream's own bytes in their
-	// coding when it is still the body they decoded to (UpstreamEncoding). Empty for an answer whose
-	// body the router could not decode, which no reply forwards: a 429's (MAG-6466).
+	// and masked (utils.RedactSecrets). Every reply sends it as it is, decoded and without a
+	// Content-Encoding, an HTTP reply as a WebSocket frame (rulebook Part I R-A). Empty for an answer
+	// whose body the router could not decode, which no reply forwards: a 429's (MAG-6466).
 	UpstreamBody        []byte
 	UpstreamContentType string // the upstream's Content-Type, empty when it sent none
-	// UpstreamEncoding is the upstream's body as it sent it, in the content coding it named, when the
-	// router decoded UpstreamBody from it. The zero value for a body in no coding.
-	UpstreamEncoding UpstreamEncoding
 	// UpstreamRetryAfter is the upstream's Retry-After as it sent it, and a reply that forwards its
 	// answer sends it as is (rulebook Part I R-A: "Retry-After is always on that list and is forwarded
 	// as is"). Empty when it sent none.
@@ -34,30 +27,6 @@ type ClientFacingError struct {
 	Timeout         time.Duration
 	RouterErrorCode uint32 // the registry classification, as metadata
 	RouterErrorName string
-}
-
-// UpstreamEncoding is an upstream's body as it sent it, in a content coding the router decoded it
-// from, kept beside the decoded body for a reply that may forward it (rulebook Part I R-A, MAG-6466).
-type UpstreamEncoding struct {
-	// ContentEncoding is the upstream's Content-Encoding, its lines joined as one list. Empty for a
-	// body the router did not decode from a coding.
-	ContentEncoding string
-	// Body is the upstream's bytes, in ContentEncoding.
-	Body []byte
-	// DecodedDigest is the SHA-256 of the body Body decoded to, taken when it was decoded.
-	DecodedDigest [sha256.Size]byte
-}
-
-// Reply is what an HTTP reply sends for body, the upstream's decoded body as the reply is about to
-// send it, and the Content-Encoding it goes in: the upstream's own bytes in their own coding when body
-// is, byte for byte, the body they decoded to, and body in no coding otherwise. Anything that changed
-// the body after it was decoded (a part masked in it, any later edit) sends the body decoded and
-// without the coding, so a reply never names a coding its bytes are not in.
-func (e UpstreamEncoding) Reply(body []byte) (sent []byte, contentEncoding string) {
-	if e.ContentEncoding != "" && sha256.Sum256(body) == e.DecodedDigest {
-		return e.Body, e.ContentEncoding
-	}
-	return body, ""
 }
 
 // noAnswerFailure is what one registry code that means no upstream answered says: a timeout, which

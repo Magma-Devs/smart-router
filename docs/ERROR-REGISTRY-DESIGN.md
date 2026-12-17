@@ -975,15 +975,14 @@ node sent in a content coding is decoded before it is classified and masked, by 
 the results manager alike; the router's decode of it is bounded at 1 MiB across its codings. A 4xx
 other than a 429, and a REST or GraphQL 501, which a relay does not fail on by its status, are
 classified from their bytes as they came, as before: their reading decides whether the reply is
-served as the node's own. The client gets the node's bytes in the node's coding while the body being
-sent is still the body they decoded to, and the decoded body, without the coding, once anything
-changed it (a masked span, for one). The readings that decide whether a 5xx is served as the node's
-own reply read the bytes as they came too. A coding the router does not know, on a body that is JSON
-as it came, is read as no coding. A 5xx whose body the router cannot decode (a coding it does not
-decode, a body that does not decode as its header says, one whose decode runs past 1 MiB) cannot be
-masked, so it is not forwarded: a request that no other upstream answered gets the router's 502. A
-429 is the exception: it goes back as the node's 429 with its `Retry-After` and no body. A failed
-answer forwarded over HTTP carries the node's `Retry-After` as it came (MAG-6466).
+served as the node's own. The client gets a failed relay's body decoded and masked, without a
+`Content-Encoding`, over HTTP as in a WebSocket frame. The readings that decide whether a 5xx is
+served as the node's own reply read the bytes as they came too. A coding the router does not know,
+on a body that is JSON as it came, is read as no coding. A 5xx whose body the router cannot decode (a
+coding it does not decode, a body that does not decode as its header says, one whose decode runs past
+1 MiB) cannot be masked, so it is not forwarded: a request that no other upstream answered gets the
+router's 502. A 429 is the exception: it goes back as the node's 429 with its `Retry-After` and no
+body. A failed answer forwarded over HTTP carries the node's `Retry-After` as it came (MAG-6466).
 
 A `5xx` no status row names (`505`–`599`) stays on the old path, unless a chain's own row reads its
 body as the node's error (`common.ChainClaimsServerErrorReply`). The table's contract is

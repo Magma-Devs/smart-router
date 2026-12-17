@@ -404,21 +404,16 @@ func encodedUpstream503Err(coding string, body []byte) error {
 	return common.NewRouterErrorWrapping(common.RouterErrorNodeServiceUnavailable, httpErr)
 }
 
-// MAG-6466: a node's answer in a content coding is masked on its decoded body. With nothing masked
-// the reply forwards the node's bytes in the node's coding; with a part masked it forwards the
-// decoded, masked body, in no coding (rulebook Part I R-A). Either way UpstreamBody is the decoded,
-// masked body that every other reading of the reply takes, a WebSocket frame's included.
-func TestClientFacingFromProtocolError_AnEncodedBodyGoesInItsCodingUnlessMasked(t *testing.T) {
+// MAG-6466: a node's answer in a content coding is masked on its decoded body, and UpstreamBody, the
+// body every reply sends, is that body: decoded and masked. No reply forwards the node's bytes in its
+// coding (rulebook Part I R-A).
+func TestClientFacingFromProtocolError_AnEncodedBodyGoesDecoded(t *testing.T) {
 	const plain = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"node is syncing"}}`
-	wire := fasthttp.AppendBrotliBytes(nil, []byte(plain))
-	cf := clientFacingFromProtocolError(encodedUpstream503Err("br", wire), common.RouterErrorNodeServiceUnavailable)
+	cf := clientFacingFromProtocolError(encodedUpstream503Err("br", fasthttp.AppendBrotliBytes(nil, []byte(plain))), common.RouterErrorNodeServiceUnavailable)
 	require.NotNil(t, cf)
 	require.Equal(t, http.StatusServiceUnavailable, cf.UpstreamStatus)
 	require.Equal(t, "application/json", cf.UpstreamContentType)
-	require.Equal(t, plain, string(cf.UpstreamBody), "read decoded")
-	body, coding := cf.UpstreamEncoding.Reply(cf.UpstreamBody)
-	require.Equal(t, wire, body, "forwarded as the node sent it")
-	require.Equal(t, "br", coding)
+	require.Equal(t, plain, string(cf.UpstreamBody), "read and sent decoded")
 
 	const urlEcho = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"rejected by https://node.example.com/v2/KEY123SECRET"}}`
 	stacked := fasthttp.AppendBrotliBytes(nil, fasthttp.AppendGzipBytes(nil, []byte(urlEcho)))
@@ -427,37 +422,6 @@ func TestClientFacingFromProtocolError_AnEncodedBodyGoesInItsCodingUnlessMasked(
 	require.NotContains(t, string(cf.UpstreamBody), "KEY123SECRET")
 	require.Contains(t, string(cf.UpstreamBody), "https://node.example.com/[redacted]", "masked on the decoded body")
 	require.True(t, json.Valid(cf.UpstreamBody))
-	body, coding = cf.UpstreamEncoding.Reply(cf.UpstreamBody)
-	require.Equal(t, cf.UpstreamBody, body, "forwarded decoded and masked")
-	require.Empty(t, coding, "in no coding")
-}
-
-// MAG-6466: the node's bytes go in its coding only while the body the reply sends is, byte for byte,
-// the body they decoded to. A change made after the body was decoded, before the client-facing
-// verdict is built or after it (a request id put back on it, say), sends the changed body decoded, in
-// no coding, so a reply never names a coding its bytes are not in.
-func TestClientFacingFromProtocolError_AnEditedBodyGoesDecoded(t *testing.T) {
-	const plain = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"node is syncing"}}`
-	const restored = `{"jsonrpc":"2.0","id":"caller-7","error":{"code":-32000,"message":"node is syncing"}}`
-	wire := fasthttp.AppendBrotliBytes(nil, []byte(plain))
-
-	// Edited on the decoded error, before the verdict is built.
-	err := encodedUpstream503Err("br", wire)
-	var httpErr *routersession.HTTPStatusError
-	require.True(t, errors.As(err, &httpErr))
-	httpErr.Body = []byte(restored)
-	cf := clientFacingFromProtocolError(err, common.RouterErrorNodeServiceUnavailable)
-	body, coding := cf.UpstreamEncoding.Reply(cf.UpstreamBody)
-	require.Equal(t, restored, string(body), "the edited body, decoded")
-	require.Empty(t, coding)
-
-	// Edited on the verdict, in place, after it was built: the same bytes are not the same body.
-	cf = clientFacingFromProtocolError(encodedUpstream503Err("br", wire), common.RouterErrorNodeServiceUnavailable)
-	copy(cf.UpstreamBody[len(`{"jsonrpc":"2.0","id":`):], "2")
-	body, coding = cf.UpstreamEncoding.Reply(cf.UpstreamBody)
-	require.Equal(t, cf.UpstreamBody, body)
-	require.Contains(t, string(body), `"id":2`)
-	require.Empty(t, coding)
 }
 
 // MAG-6466: the node's Retry-After goes back as it came on the answer the reply forwards (rulebook
@@ -494,7 +458,6 @@ func TestClientFacingFromProtocolError_AnUndecodableBodyIsNotForwarded(t *testin
 	require.NotNil(t, cf)
 	require.Zero(t, cf.UpstreamStatus, "the node's answer is not forwarded")
 	require.Empty(t, cf.UpstreamBody)
-	require.Zero(t, cf.UpstreamEncoding)
 	require.False(t, cf.TimedOut)
 	require.Equal(t, http.StatusBadGateway, NoAnswerStatus(cf))
 	require.Equal(t, common.RouterErrorNodeServiceUnavailable.Code, cf.RouterErrorCode, "the classification still travels")
@@ -531,7 +494,6 @@ func TestClientFacingFromProtocolError_AnUndecodable429IsTheNodes429WithoutItsBo
 	require.Equal(t, "7", cf.UpstreamRetryAfter)
 	require.Empty(t, cf.UpstreamBody, "the body is dropped")
 	require.Empty(t, cf.UpstreamContentType, "no body, no type")
-	require.Zero(t, cf.UpstreamEncoding, "no coding")
 
 	throttled := RelayError{Err: undecodable429Err(), RouterError: common.RouterErrorNodeRateLimited}
 	kind, answered := upstreamAnswerKind(throttled)

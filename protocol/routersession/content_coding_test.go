@@ -2,7 +2,6 @@ package routersession
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/http"
@@ -19,12 +18,10 @@ import (
 )
 
 // MAG-6466: a node's error body sent in a content coding is read decoded, so every reading of it
-// (its classification, its records, its masking, its log excerpt) reads the node's text. The bytes
-// as the node sent them and its Content-Encoding are kept for a reply that forwards them, with the
-// digest of the body they decoded to (Encoding). A coding the router does not decode, a body that
-// does not decode as its coding says, and one that decodes past the bound are bodies the router
-// cannot read; but a coding the router does not know on a body that is JSON as it came is read as
-// no coding, and its reply forwards no coding.
+// (its classification, its records, its masking, its log excerpt) reads the node's text. Its
+// Content-Encoding is kept for the log. A coding the router does not decode, a body that does not
+// decode as its coding says, and one that decodes past the bound are bodies the router cannot read;
+// but a coding the router does not know on a body that is JSON as it came is read as no coding.
 func TestNewHTTPStatusError_DecodesTheBodyFromItsContentEncoding(t *testing.T) {
 	const text = `{"error":"node is syncing"}`
 	brotli := func(body []byte) []byte { return fasthttp.AppendBrotliBytes(nil, body) }
@@ -74,21 +71,14 @@ func TestNewHTTPStatusError_DecodesTheBodyFromItsContentEncoding(t *testing.T) {
 			switch {
 			case tc.undecodable:
 				require.Nil(t, got.Body, "a body the router cannot decode is not read")
-				require.Equal(t, tc.body, got.EncodedBody, "the bytes as the node sent them")
-				require.Zero(t, got.Encoding(), "nothing to forward in a coding")
 			case tc.header == "":
 				require.Equal(t, tc.body, got.Body)
-				require.Nil(t, got.EncodedBody, "a body in no coding is kept once")
-				require.Zero(t, got.Encoding())
 			case tc.asItCame:
 				require.Equal(t, tc.body, got.Body, "read as it came")
-				require.Zero(t, got.Encoding(), "forwarded in no coding")
 			case len(tc.body) == 0:
 				require.Empty(t, got.Body)
 			default:
 				require.Equal(t, text, string(got.Body), "the body is read decoded")
-				require.Equal(t, tc.body, got.EncodedBody, "the bytes as the node sent them")
-				require.Equal(t, common.UpstreamEncoding{ContentEncoding: tc.header, Body: tc.body, DecodedDigest: sha256.Sum256([]byte(text))}, got.Encoding())
 			}
 			require.Equal(t, !tc.undecodable, got.Forwardable(), "a 503 is forwarded only when its body can be read")
 		})

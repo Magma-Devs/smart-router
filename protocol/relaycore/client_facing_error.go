@@ -40,13 +40,10 @@ func clientFacingFromProtocolError(err error, routerErr *common.RouterError) *co
 			return cf
 		}
 		// Redacted here, once, on the body decoded from its Content-Encoding: the reply forwards this
-		// body as is (MAG-4481), so it is masked before it is kept (MAG-4863).
+		// body as is (MAG-4481), decoded and without a Content-Encoding (R-A), so it is masked before
+		// it is kept (MAG-4863).
 		cf.UpstreamBody = utils.RedactSecretsBytes(httpErr.Body)
 		cf.UpstreamContentType = httpErr.ContentType
-		// The upstream's bytes in its coding: the HTTP reply forwards them only while the body it sends
-		// is still the body they decoded to. One in which a part was masked, or that anything else
-		// changed, goes out decoded, without the coding (R-A; common.UpstreamEncoding.Reply).
-		cf.UpstreamEncoding = httpErr.Encoding()
 		return cf
 	}
 	if routerErr != nil {

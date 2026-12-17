@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -40,16 +39,15 @@ type encodedNodeAnswer struct {
 	retryAfter string
 }
 
-// TestJSONRPCListener_AnEncodedFailedAnswerGoesBackInItsCodingOrDecoded sends a read through the
-// real JSON-RPC listener, the router and the direct sender to a node that answers 503 or 429 in a
-// content coding though it was asked for identity, as in MAG-6466. Over HTTP the client gets the
-// node's bytes in the node's coding when nothing in them is masked, and the body decoded and masked,
-// without the coding, when a part is; with the node's Retry-After either way. A WebSocket frame has
-// no header to name a coding, so it carries the body decoded. A body in a coding the router cannot
-// decode cannot be masked: neither transport forwards it, and the client gets the router's
-// NO_PROVIDER_ANSWER, but for a 429, which goes back over HTTP as the node's 429 with its Retry-After
-// and no body. A coding the router does not know on a body that is JSON as it came is read as none.
-func TestJSONRPCListener_AnEncodedFailedAnswerGoesBackInItsCodingOrDecoded(t *testing.T) {
+// TestJSONRPCListener_AnEncodedFailedAnswerGoesBackDecoded sends a read through the real JSON-RPC
+// listener, the router and the direct sender to a node that answers 503 or 429 in a content coding
+// though it was asked for identity, as in MAG-6466. The client gets the body decoded and masked,
+// without a Content-Encoding, over HTTP with the node's Retry-After, and in a WebSocket frame. A
+// body in a coding the router cannot decode cannot be masked: neither transport forwards it, and the
+// client gets the router's NO_PROVIDER_ANSWER, but for a 429, which goes back over HTTP as the node's
+// 429 with its Retry-After and no body. A coding the router does not know on a body that is JSON as
+// it came is read as none.
+func TestJSONRPCListener_AnEncodedFailedAnswerGoesBackDecoded(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed() // ListenToMessages draws message seeds from it
 	}
@@ -101,20 +99,16 @@ func TestJSONRPCListener_AnEncodedFailedAnswerGoesBackInItsCodingOrDecoded(t *te
 	for _, tc := range []struct {
 		name   string
 		answer encodedNodeAnswer
-		// decoded is the body decoded and masked, as a frame carries it; "" for the router's own reply.
+		// decoded is the body decoded and masked, as the client gets it; "" for the router's own reply.
 		decoded string
-		// masked is set when a part was masked: the HTTP reply goes out decoded, without the coding.
-		masked bool
-		// inNoCoding is set when the body is read as it came: the HTTP reply goes out without the coding.
-		inNoCoding bool
 	}{
 		{name: "br, nothing masked", answer: encodedNodeAnswer{body: brotli([]byte(syncing)), codings: []string{"br"}, retryAfter: "120"}, decoded: syncing},
 		{name: "gzip then br, nothing masked", answer: encodedNodeAnswer{body: brotli(gzipped([]byte(syncing))), codings: []string{"gzip, br"}}, decoded: syncing},
-		// Two lines are one list: the client is told both codings, in their order.
+		// Two lines are one list, in the order the codings were applied.
 		{name: "gzip then br on two lines, nothing masked", answer: encodedNodeAnswer{body: brotli(gzipped([]byte(syncing))), codings: []string{"gzip", "br"}}, decoded: syncing},
-		{name: "br, a secret masked", answer: encodedNodeAnswer{body: brotli([]byte(urlEcho)), codings: []string{"br"}, retryAfter: "120"}, decoded: utils.RedactSecrets(urlEcho), masked: true},
+		{name: "br, a secret masked", answer: encodedNodeAnswer{body: brotli([]byte(urlEcho)), codings: []string{"br"}, retryAfter: "120"}, decoded: utils.RedactSecrets(urlEcho)},
 		{name: "a 429 in br, nothing masked", answer: encodedNodeAnswer{body: brotli([]byte(slowDown)), codings: []string{"br"}, status: http.StatusTooManyRequests, retryAfter: "7"}, decoded: slowDown},
-		{name: "a coding the router does not know, on JSON as it came", answer: encodedNodeAnswer{body: []byte(syncing), codings: []string{"x-custom"}}, decoded: syncing, inNoCoding: true},
+		{name: "a coding the router does not know, on JSON as it came", answer: encodedNodeAnswer{body: []byte(syncing), codings: []string{"x-custom"}}, decoded: syncing},
 		{name: "a coding the router cannot decode", answer: encodedNodeAnswer{body: []byte("\x1f\x9d\x90\x7b\x00"), codings: []string{"compress"}, retryAfter: "120"}},
 		{name: "a 429 the router cannot decode", answer: encodedNodeAnswer{body: []byte("\x1f\x9d\x90\x7b\x00"), codings: []string{"compress"}, status: http.StatusTooManyRequests, retryAfter: "7"}},
 	} {
@@ -153,16 +147,11 @@ func TestJSONRPCListener_AnEncodedFailedAnswerGoesBackInItsCodingOrDecoded(t *te
 					require.Empty(t, response.Header.Values("Content-Encoding"))
 					require.Empty(t, response.Header.Values("Retry-After"), "the router's own reply carries no node's Retry-After")
 					return
-				case tc.masked, tc.inNoCoding:
+				default:
 					require.Equal(t, status, response.StatusCode, "body: %q", body)
 					require.Equal(t, tc.decoded, string(body), "the body goes back decoded and masked")
 					require.NotContains(t, string(body), "0123456789abcdef0123456789abcdef")
-					require.Empty(t, response.Header.Values("Content-Encoding"), "a body read in no coding goes in none")
-					require.Equal(t, []string{"application/json"}, response.Header.Values("Content-Type"))
-				default:
-					require.Equal(t, status, response.StatusCode, "body: %q", body)
-					require.Equal(t, tc.answer.body, body, "the body goes back as the node sent it")
-					require.Equal(t, []string{strings.Join(tc.answer.codings, ", ")}, response.Header.Values("Content-Encoding"))
+					require.Empty(t, response.Header.Values("Content-Encoding"), "the body goes back in no coding")
 					require.Equal(t, []string{"application/json"}, response.Header.Values("Content-Type"))
 				}
 				if tc.answer.retryAfter == "" {
@@ -185,7 +174,7 @@ func TestJSONRPCListener_AnEncodedFailedAnswerGoesBackInItsCodingOrDecoded(t *te
 					require.Equal(t, "NO_PROVIDER_ANSWER", gjson.GetBytes(frame, "error.data.router_error").String(), "frame: %s", frame)
 					return
 				}
-				require.Equal(t, tc.decoded, string(frame), "a frame carries the body decoded")
+				require.Equal(t, tc.decoded, string(frame), "a frame carries the same body")
 			})
 		})
 	}
@@ -216,7 +205,7 @@ func TestConvertHTTPHeadersToMetadata_JoinsTheLinesOfContentEncoding(t *testing.
 // TestRESTListener_AFailedAnswerKeepsItsRetryAfter sends reads through the real REST listener, the
 // router and the direct sender to a node whose answer fails the relay (MAG-6466). The client gets the
 // node's status and its Retry-After as it came (rulebook Part I R-A: "Retry-After is always on that
-// list and is forwarded as is"): a 429's, in the node's coding when nothing was masked, and a 503's.
+// list and is forwarded as is"): a 429's, its body decoded, without a Content-Encoding, and a 503's.
 // A 429 whose body the router cannot decode goes back as the node's 429 with its Retry-After and no
 // body: the router never stamps its own status over a node's throttle (R-K). A coding the router does
 // not know on a body that is JSON as it came is read as none, and the body goes back with no coding.
@@ -288,13 +277,12 @@ func TestRESTListener_AFailedAnswerKeepsItsRetryAfter(t *testing.T) {
 	require.Eventually(t, func() bool { return listener.GetListeningAddress() != "" }, time.Second, time.Millisecond)
 
 	for _, tc := range []struct {
-		reply      string
-		wantBody   string
-		wantCoding []string
+		reply    string
+		wantBody string
 		// wantRetryAfter is the Retry-After the client reads; nil for none.
 		wantRetryAfter []string
 	}{
-		{reply: "429-br", wantBody: replies["429-br"].body, wantCoding: []string{"br"}, wantRetryAfter: []string{"7"}},
+		{reply: "429-br", wantBody: rateLimited, wantRetryAfter: []string{"7"}},
 		{reply: "429-compress", wantBody: "", wantRetryAfter: []string{"Wed, 21 Oct 2026 07:28:00 GMT"}},
 		{reply: "503-text", wantBody: "node is busy", wantRetryAfter: []string{"120"}},
 		{reply: "502-x-custom-json", wantBody: `{"error":"upstream is down"}`},
@@ -314,7 +302,7 @@ func TestRESTListener_AFailedAnswerKeepsItsRetryAfter(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, replies[tc.reply].status, response.StatusCode, "body: %q", body)
 			require.Equal(t, tc.wantBody, string(body))
-			require.Equal(t, tc.wantCoding, response.Header.Values("Content-Encoding"))
+			require.Empty(t, response.Header.Values("Content-Encoding"), "the body goes back in no coding")
 			require.Equal(t, tc.wantRetryAfter, response.Header.Values("Retry-After"))
 		})
 	}

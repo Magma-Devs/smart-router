@@ -3,7 +3,6 @@ package routersession
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1243,11 +1242,11 @@ type HTTPStatusError struct {
 	// upstream labelled it (MAG-4481). Empty when the upstream sent none.
 	ContentType string
 	// ContentEncoding is the upstream's Content-Encoding, its lines joined as one list, when it names
-	// a coding other than identity, and EncodedBody is then the body as the upstream sent it. Both are
-	// empty for a body sent in no coding, and for a lone gzip, which the transport inflates before
-	// anything reads it (readHTTPResponseBody). A reply forwards EncodedBody only as Encoding says.
+	// a coding other than identity: for the log, beside the body read decoded. Empty for a body sent in
+	// no coding, and for a lone gzip, which the transport inflates before anything reads it
+	// (readHTTPResponseBody). A reply that forwards the body sends it decoded, without a
+	// Content-Encoding (MAG-6466).
 	ContentEncoding string
-	EncodedBody     []byte
 	// BodyUndecodable is set when the body cannot be read (readNodeBody): ContentEncoding names a
 	// coding the router does not decode on a body that is not JSON as it came, or the body does not
 	// decode as it says, or its decode runs past maxDecodedBodyBytes. It can be neither read nor masked,
@@ -1260,9 +1259,6 @@ type HTTPStatusError struct {
 	// RetryAfterHeader is the upstream's Retry-After as it sent it, for the reply that forwards its
 	// answer (rulebook Part I R-A: forwarded as is). Empty when it sent none.
 	RetryAfterHeader string
-	// encoding is the upstream's body in its coding beside the SHA-256 of Body as decoded from it, set
-	// only when Body was decoded from a coding (Encoding).
-	encoding common.UpstreamEncoding
 }
 
 // Forwardable reports whether a reply may forward the upstream's answer: its status, and its body
@@ -1272,14 +1268,6 @@ type HTTPStatusError struct {
 // throttle; MAG-6466).
 func (e *HTTPStatusError) Forwardable() bool {
 	return !e.BodyUndecodable || e.StatusCode == http.StatusTooManyRequests
-}
-
-// Encoding is the upstream's body as it sent it, in the coding Body was decoded from, with the digest
-// of Body as decoded: a reply forwards those bytes in that coding only while the body it sends is
-// still that body (common.UpstreamEncoding.Reply, MAG-6466). The zero value for a body that was not
-// decoded from a coding: one in no coding, one read as it came, and one the router cannot read.
-func (e *HTTPStatusError) Encoding() common.UpstreamEncoding {
-	return e.encoding
 }
 
 func (e *HTTPStatusError) Error() string {
@@ -1361,12 +1349,8 @@ func NewHTTPStatusError(statusCode int, status string, header map[string][]strin
 		return httpErr
 	}
 	httpErr.ContentEncoding = strings.Join(http.Header(header).Values("Content-Encoding"), ", ")
-	httpErr.EncodedBody = body
 	decoded, reading := readNodeBody(header, body)
 	httpErr.Body, httpErr.BodyUndecodable = decoded, reading == readNothing
-	if reading == readDecoded {
-		httpErr.encoding = common.UpstreamEncoding{ContentEncoding: httpErr.ContentEncoding, Body: body, DecodedDigest: sha256.Sum256(decoded)}
-	}
 	return httpErr
 }
 
