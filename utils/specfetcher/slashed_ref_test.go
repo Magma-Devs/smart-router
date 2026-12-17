@@ -150,6 +150,20 @@ func TestFetchSource_NoRefOfATreeURLExists(t *testing.T) {
 			require.Equal(t, ReasonRefNotFound, SourceFailureReason(err))
 			require.ErrorContains(t, err, "refs tried: release, release/v1, release/v1/specs;")
 		})
+		// The archive stops at the first ref when the host serves a page, and the listing goes on to the
+		// longer ones: the error names every ref either asked for.
+		t.Run(host.name+" the archive is a page", func(t *testing.T) {
+			fetcher := newTestFetcher(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Has("ref") {
+					http.NotFound(w, r)
+					return
+				}
+				_, _ = w.Write([]byte("<html>sign in</html>"))
+			}))
+			_, err := fetcher.FetchSource(context.Background(), host.treeURL+"release/v1/specs")
+			require.Equal(t, ReasonNotArchive, SourceFailureReason(err))
+			require.ErrorContains(t, err, "refs tried: release, release/v1, release/v1/specs;")
+		})
 	}
 }
 

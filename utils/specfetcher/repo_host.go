@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/magma-Devs/smart-router/utils"
@@ -52,6 +53,7 @@ func (f *Fetcher) fetchFromRepo(ctx context.Context, host repoHost, info *RepoIn
 	for i, split := range splits {
 		result, err := f.fetchTarball(ctx, host.tarballURL(split), split.Path, host.setHeaders)
 		if err == nil {
+			logReadAs(info, split)
 			return result, nil
 		}
 		refsTried = append(refsTried, refName(split))
@@ -81,7 +83,11 @@ func (f *Fetcher) fetchFromRepo(ctx context.Context, host repoHost, info *RepoIn
 	for _, split := range splits {
 		result, err := f.fetchFromRepoAPI(ctx, host, split)
 		if err == nil {
+			logReadAs(info, split)
 			return result, nil
+		}
+		if !slices.Contains(refsTried, refName(split)) {
+			refsTried = append(refsTried, refName(split))
 		}
 		if SourceFailureReason(err) != ReasonRefNotFound {
 			apiErr = err
@@ -116,6 +122,17 @@ func refSplits(info *RepoInfo) []*RepoInfo {
 		last = &next
 	}
 	return splits
+}
+
+// logReadAs names the ref and path a tree URL was read as, when it could be read more than one way.
+func logReadAs(info, split *RepoInfo) {
+	if info.Path == "" {
+		return
+	}
+	utils.FormatInfo("Read the tree url's specs at this ref and path",
+		utils.LogAttr("repo", info.ProjectPath),
+		utils.LogAttr("ref", refName(split)),
+		utils.LogAttr("path", split.Path))
 }
 
 // refName is info's ref as an error names it; an empty one is the repository's default branch.
