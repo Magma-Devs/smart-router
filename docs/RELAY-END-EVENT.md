@@ -368,19 +368,16 @@ for the other copies, as a refusal does: the copy that takes the transaction
 (code 0) is the reply when one comes, and otherwise the client gets a code-19
 copy, with status OK and `accepted`. The reply's headers name the copy it carries.
 
-On a chain of the Cosmos SDK family, the Cosmos SDK's gRPC list reads a `BroadcastTx`
-copy refused with `UNKNOWN` and the SDK's own error, `codespace <codespace> code
-<code>: <description>…` (MAG-6471). celestia-app answers bytes that do not decode
-that way, where other chains answer a coded `tx_response`. `codespace sdk code 2:
-tx parse error` is rejected: such bytes ran on no node, so when every copy says it
-the client gets the node's status, `rejected` and the hash. The list reads one other
-kind of copy, an `UNKNOWN` with a code a refusal row names (`sdk` 4, 5, 9, 11, 13,
-19, 20, 21 and 32), which may have run, as before. Each such copy is filed under the
-verdict a coded refusal with its code gets (`CHAIN_TX_REJECTED` for the decode
-refusal), not `UNKNOWN_ERROR`, so it is not scored against the endpoint. Any other
-code, of any codespace, is not the list's: the SDK answers `BroadcastTx` with `sdk`
-26 before its node has a block, which is no refusal. Every status the list does not
-read keeps the table below. The list reads some statuses only, so the attempts carry
+On a chain of the Cosmos SDK family, the Cosmos SDK's gRPC list reads a
+`BroadcastTx` copy refused with `UNKNOWN` and the SDK's own decode refusal,
+`codespace sdk code 2: tx parse error…` (MAG-6471). celestia-app answers bytes that
+do not decode that way, where other chains answer a coded `tx_response`. Such bytes
+ran on no node, so the copy is rejected: when every copy says it, the client gets
+the node's status, `rejected` and the hash. The copy is filed under
+`CHAIN_TX_REJECTED`, the verdict a coded decode refusal gets, not `UNKNOWN_ERROR`,
+so it is not scored against the endpoint. Every other status keeps the table below,
+another code in the same form included, such as `sdk` 26, which the SDK answers
+before its node has a block. The list reads one status only, so the attempts carry
 no `write_outcome`.
 
 Without a matching chain status row, `PERMISSION_DENIED` and `UNAUTHENTICATED`

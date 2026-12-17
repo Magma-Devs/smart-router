@@ -101,6 +101,7 @@ func TestGRPCWriteReplyOutcome_CosmosList(t *testing.T) {
 			"", celestiaGRPCDecodeRefusal, "tx parse error", "rate limit", "grpc: received message larger than max (5 vs. 4)",
 			"codespace sdk code 32: account sequence mismatch, expected 7, got 6: incorrect account sequence",
 			cosmosNotReady, "codespace blob code 11110: the blob module's own refusal", "codespace sdk code 2: tx parse errors",
+			"codespace sdk code 5: insufficient funds: 1utia is smaller than 2utia", "codespace sdk code 19: tx already in mempool",
 		} {
 			if code == codes.Unknown && strings.HasPrefix(message, "codespace sdk code 2: tx parse error:") {
 				continue
@@ -225,38 +226,38 @@ func TestSendGRPCRelay_CosmosDecodeRefusal(t *testing.T) {
 		require.False(t, result.IsNodeAtFault)
 		require.False(t, shouldFailSessionForResult(nil, result))
 	})
-	t.Run("a sequence mismatch the same way is CHAIN_INVALID_SEQUENCE's", func(t *testing.T) {
-		result := cosmosWriteRelay(t, common.ChainFamilyCosmosSDK, cosmosGRPCBroadcastMethod, codes.Unknown, "codespace sdk code 32: account sequence mismatch, expected 7, got 6: incorrect account sequence")
-		require.True(t, result.IsNonRetryable)
-		require.False(t, shouldFailSessionForResult(nil, result))
-	})
-	t.Run("insufficient funds the same way keeps its verdict", func(t *testing.T) {
-		result := cosmosWriteRelay(t, common.ChainFamilyCosmosSDK, cosmosGRPCBroadcastMethod, codes.Unknown, "codespace sdk code 5: insufficient funds: 1utia is smaller than 2utia")
-		require.True(t, result.IsNonRetryable)
-		require.False(t, result.IsNodeAtFault)
-		require.False(t, shouldFailSessionForResult(nil, result))
-		reading, known := cosmosBroadcastMessage(common.ChainFamilyCosmosSDK).WriteCopy(uint32(codes.Unknown), "codespace sdk code 5: insufficient funds: 1utia is smaller than 2utia")
-		require.True(t, known)
-		require.Same(t, common.RouterErrorChainInsufficientFunds, reading.Verdict)
-		require.Equal(t, rpcInterfaceMessages.GRPCWriteMayHaveRun, reading.Outcome)
-	})
-	// A code no refusal row names, of any codespace, is the status table's, as with no list: a node with
-	// no block yet is UNKNOWN_ERROR, retried, and fails its session.
-	for _, message := range []string{
-		cosmosNotReady,
-		"codespace blob code 11110: the blob module's own refusal",
-		"codespace blob code 11: a code a refusal row names, in another codespace",
-		"codespace sdk code 2: tx parse errors",
+	// Any other code in the same form, of any codespace, reads as it does on the same chain without the
+	// list, on a Cosmos read the list does not read: the status table's, with the Cosmos SDK family's
+	// rows, as on main. Where no such row reads it, that is UNKNOWN_ERROR, retried, with the session
+	// failed, as on a chain with no family. The family reads a sequence mismatch in any form.
+	for _, tc := range []struct {
+		message         string
+		readByTheFamily bool
+	}{
+		{cosmosNotReady, false},
+		{"codespace sdk code 32: account sequence mismatch, expected 7, got 6: incorrect account sequence", true},
+		{"codespace sdk code 5: insufficient funds: 1utia is smaller than 2utia", false},
+		{"codespace sdk code 19: tx already in mempool", false},
+		{"codespace blob code 11110: the blob module's own refusal", false},
+		{"codespace blob code 11: the blob module's code 11", false},
+		{"codespace sdk code 2: tx parse errors", false},
 	} {
-		t.Run("the status table's: "+message, func(t *testing.T) {
-			withList := cosmosWriteRelay(t, common.ChainFamilyCosmosSDK, cosmosGRPCBroadcastMethod, codes.Unknown, message)
-			without := cosmosWriteRelay(t, common.ChainFamilyUnknown, cosmosGRPCBroadcastMethod, codes.Unknown, message)
-			require.False(t, withList.IsNonRetryable)
-			require.True(t, shouldFailSessionForResult(nil, withList), "the status table's UNKNOWN_ERROR, as on main")
-			require.Equal(t, without.IsNonRetryable, withList.IsNonRetryable)
-			require.Equal(t, without.IsNodeAtFault, withList.IsNodeAtFault)
-			require.Equal(t, without.IsRateLimited, withList.IsRateLimited)
-			require.Equal(t, shouldFailSessionForResult(nil, without), shouldFailSessionForResult(nil, withList))
+		t.Run("the status table's: "+tc.message, func(t *testing.T) {
+			withList := cosmosWriteRelay(t, common.ChainFamilyCosmosSDK, cosmosGRPCBroadcastMethod, codes.Unknown, tc.message)
+			controls := map[string]*common.RelayResult{
+				"the same chain's read": cosmosWriteRelay(t, common.ChainFamilyCosmosSDK, "cosmos.tx.v1beta1.Service/Simulate", codes.Unknown, tc.message),
+			}
+			if !tc.readByTheFamily {
+				controls["no family"] = cosmosWriteRelay(t, common.ChainFamilyUnknown, cosmosGRPCBroadcastMethod, codes.Unknown, tc.message)
+				require.False(t, withList.IsNonRetryable)
+				require.True(t, shouldFailSessionForResult(nil, withList), "the status table's UNKNOWN_ERROR, as on main")
+			}
+			for name, control := range controls {
+				require.Equal(t, control.IsNonRetryable, withList.IsNonRetryable, name)
+				require.Equal(t, control.IsNodeAtFault, withList.IsNodeAtFault, name)
+				require.Equal(t, control.IsRateLimited, withList.IsRateLimited, name)
+				require.Equal(t, shouldFailSessionForResult(nil, control), shouldFailSessionForResult(nil, withList), name)
+			}
 		})
 	}
 	for name, relay := range map[string]func() *common.RelayResult{

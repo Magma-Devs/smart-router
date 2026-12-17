@@ -355,13 +355,14 @@ func readJSONRPCAnswer(status int, body []byte, scope common.ChainScope, slotAlr
 	if status >= http.StatusOK && status < http.StatusMultipleChoices {
 		return answerUnder2xx
 	}
-	if heldUnderAStatus(status, body, scope) {
+	statusError := &routersession.HTTPStatusError{StatusCode: status, Body: body}
+	verdict, _ := classifyDirectRPCErrorIn(statusError, scope, common.TransportJsonRPC)
+	if heldUnderAStatus(verdict, statusError) {
 		return notTheNodesAnswer
 	}
 	if slotAlreadyUsed {
 		return slotUsedUnderStatus
 	}
-	verdict, _ := classifyDirectRPCErrorIn(&routersession.HTTPStatusError{StatusCode: status, Body: body}, scope, common.TransportJsonRPC)
 	if forwardsWriteAnswer(verdict) && readByARow(body, scope) {
 		return nodesVerdictUnderStatus
 	}
@@ -394,12 +395,10 @@ func forwardsWriteAnswer(verdict *common.RouterError) bool {
 	return verdict != nil && verdict.WriteAnswerForwarded
 }
 
-// heldUnderAStatus reports whether body, a write copy's JSON-RPC reply under status, a non-2xx, is
-// read by a row whose verdict a write does not take as the node's answer under a status
-// (common.WriteAnswerHeldUnderAStatus).
-func heldUnderAStatus(status int, body []byte, scope common.ChainScope) bool {
-	statusError := &routersession.HTTPStatusError{StatusCode: status, Body: body}
-	verdict, _ := classifyDirectRPCErrorIn(statusError, scope, common.TransportJsonRPC)
+// heldUnderAStatus reports whether verdict, the registry's reading of statusError, a write copy's
+// JSON-RPC reply under a non-2xx status, is a row's whose verdict a write does not take as the node's
+// answer under a status (common.WriteAnswerHeldUnderAStatus).
+func heldUnderAStatus(verdict *common.RouterError, statusError *routersession.HTTPStatusError) bool {
 	errorCode, errorMessage := chainlib.ExtractNodeErrorDetails(statusError)
 	return common.WriteAnswerHeldUnderAStatus(verdict, errorCode, errorMessage)
 }

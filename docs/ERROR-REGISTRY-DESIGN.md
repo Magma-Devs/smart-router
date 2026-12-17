@@ -1305,21 +1305,22 @@ its method and status; the router's JSON for a failed gRPC status is redacted li
 celestia-app refuses bytes that do not decode outside a success: its CheckTx returns the Cosmos
 SDK's error (`ErrTxDecode`, `sdk` 2 "tx parse error") instead of a coded response (MAG-6471). Over
 gRPC, `BroadcastTx` answers `UNKNOWN` with `codespace sdk code 2: tx parse error: …`. On a chain of
-the Cosmos SDK family, the Cosmos SDK's gRPC list reads two kinds of `UNKNOWN` status on
-`BroadcastTx` that opens with the SDK's `codespace <codespace> code <code>: `, each with the verdict a
-coded refusal with that code gets in the table above, not `UNKNOWN_ERROR`. The decode refusal is
-`CHAIN_TX_REJECTED` and `rejected`: such bytes ran on no node. A code a refusal row names (`sdk` 4,
-5, 9, 11, 13, 19, 20, 21 and 32, `common.CosmosTxNamedRefusalVerdict`) gets that row's verdict and
-may have run, as before. Any other code, of any codespace, is not the list's: the SDK's gRPC server
-answers `BroadcastTx` with the same kind of status before its node has a block (`sdk` 26, "invalid
-height: … is not ready; please wait for first block"), which is no refusal of the transaction.
-celestia-app's blob transaction checks were not probed. The list declines every status it does not
-read, so the gRPC status table reads each as it did. Tendermint RPC's -32603 "Internal error" with the sentence in its `data` is read by
-a CometBFT row (Matching Rules, 3). A write takes it as the node's answer under a 2xx only: under
-the 500 CometBFT answers a GET with, the copy may have run, as it did when the row did not read it
-(`writeAnswersHeldUnderAStatus`), while the endpoint's health and the session's score read the
-row's verdict. The gateway's REST 500 for the same bytes (`{"code": 2, …}`) is not read here: it is
-left to the chain's REST write rows.
+the Cosmos SDK family, the Cosmos SDK's gRPC list reads that status on `BroadcastTx`, and no other:
+`CHAIN_TX_REJECTED`, the verdict the table above gives a coded decode refusal, not `UNKNOWN_ERROR`,
+and `rejected`, as such bytes ran on no node. Every other status is not the list's, so the gRPC
+status table reads it as it did, and the spec rows' comparison sees it: the results manager files a
+status the list reads by the list first (`ChainRowVerdict`), which skips the comparison. That
+includes another code in the same form. The SDK's gRPC server answers `BroadcastTx` with one before
+its node has a block (`sdk` 26, "invalid height: … is not ready; please wait for first block"),
+which is no refusal of the transaction, and no node was seen to answer a write with a code the
+refusal rows name in that form. celestia-app's blob transaction checks were not probed. Tendermint
+RPC's -32603 "Internal error" with the sentence in its `data` is read by a CometBFT row (Matching
+Rules, 3). A write takes it as the node's answer under a 2xx only: under the 500 CometBFT answers a
+GET with, the copy may have run, as it did when the row did not read it
+(`writeAnswersHeldUnderAStatus`), while the endpoint's health and the session's score read the row's
+verdict. The gateway's REST 500 for the same bytes (`{"code": 2, "message": "codespace sdk code 2:
+tx parse error…"}`) is not read here: it stays `NODE_INTERNAL_ERROR`, and the write's answer is left
+to the chain's REST write rows.
 
 A Cosmos REST `POST /cosmos/tx/v1beta1/txs` refusal was already a node error to the relay processor
 (§9). The sender now flags it too, and it is classified by its code, because the `raw_log` alone is

@@ -25,42 +25,33 @@ func cosmosGRPCMessage(path string) *GrpcMessage {
 // before its node has a block: the query context it makes first fails (baseapp CreateQueryContext).
 const notReady = "codespace sdk code 26: invalid height: simapp is not ready; please wait for first block"
 
-// TestCosmosGRPCWriteRows (MAG-6471): the Cosmos SDK's list reads BroadcastTx's UNKNOWN status when it
-// is ErrTxDecode, which is rejected, or carries a code a refusal row names, which keeps that row's
-// verdict, as a coded refusal's, and may have run, as before the list.
+// TestCosmosGRPCWriteRows (MAG-6471): the Cosmos SDK's list reads BroadcastTx's UNKNOWN status that is
+// ErrTxDecode, whatever it wraps: CHAIN_TX_REJECTED, the verdict a coded decode refusal gets, and
+// rejected.
 func TestCosmosGRPCWriteRows(t *testing.T) {
-	rejected, mayHaveRun := GRPCWriteRejected, GRPCWriteMayHaveRun
-	for _, tc := range []struct {
-		name    string
-		message string
-		outcome GRPCWriteOutcome
-		verdict *common.RouterError
-	}{
-		{"celestia-app: bytes that do not decode", celestiaDecodeRefusal, rejected, common.RouterErrorChainTxRejected},
-		{"ErrTxDecode with nothing wrapped", "codespace sdk code 2: tx parse error", rejected, common.RouterErrorChainTxRejected},
-		{"ErrTxDecode wrapped twice", "codespace sdk code 2: tx parse error: unexpected EOF: proto: bad wiretype", rejected, common.RouterErrorChainTxRejected},
-		{"a sequence mismatch may have run", "codespace sdk code 32: account sequence mismatch, expected 7, got 6: incorrect account sequence", mayHaveRun, common.RouterErrorChainInvalidSequence},
-		{"insufficient funds may have run", "codespace sdk code 5: insufficient funds: 1utia is smaller than 2utia", mayHaveRun, common.RouterErrorChainInsufficientFunds},
-		{"insufficient fee may have run", "codespace sdk code 13: insufficient fee", mayHaveRun, common.RouterErrorChainInsufficientFee},
-		{"a bad signature may have run", "codespace sdk code 4: unauthorized: signature verification failed", mayHaveRun, common.RouterErrorChainInvalidSignature},
-		{"already in the mempool may have run", "codespace sdk code 19: tx already in mempool", mayHaveRun, common.RouterErrorChainTxAlreadyKnown},
-		{"out of gas may have run", "codespace sdk code 11: out of gas: out of gas in location: txSize; gasWanted: 10, gasUsed: 2000", mayHaveRun, common.RouterErrorChainOutOfGas},
-		{"a description that is empty", "codespace sdk code 21: ", mayHaveRun, common.RouterErrorChainTxTooLarge},
+	coded := common.CosmosTxRefusalMessage("sdk", 2, "tx parse error")
+	for name, message := range map[string]string{
+		"celestia-app: bytes that do not decode": celestiaDecodeRefusal,
+		"ErrTxDecode with nothing wrapped":       "codespace sdk code 2: tx parse error",
+		"ErrTxDecode wrapped twice":              "codespace sdk code 2: tx parse error: unexpected EOF: proto: bad wiretype",
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			reading, known := cosmosGRPCMessage(CosmosGRPCBroadcastMethod).WriteCopy(uint32(codes.Unknown), tc.message)
+		t.Run(name, func(t *testing.T) {
+			reading, known := cosmosGRPCMessage(CosmosGRPCBroadcastMethod).WriteCopy(uint32(codes.Unknown), message)
 			require.True(t, known)
-			require.Equal(t, tc.outcome.String(), reading.Outcome.String())
-			require.Same(t, tc.verdict, reading.Verdict)
+			require.Equal(t, GRPCWriteRejected.String(), reading.Outcome.String())
+			require.Same(t, common.RouterErrorChainTxRejected, reading.Verdict)
 			require.False(t, reading.Verdict.EndpointAtFault(), "a refusal of the transaction is not the node failing")
+			for _, transport := range []common.TransportType{common.TransportGRPC, common.TransportJsonRPC} {
+				require.Same(t, common.ClassifyError(nil, common.ChainFamilyCosmosSDK, transport, 0, coded), reading.Verdict, "a coded decode refusal's verdict on %s", transport)
+			}
 		})
 	}
 }
 
 // The list declines every status it does not read (known false), so the status table reads each as
-// it did before the list: any status but UNKNOWN, and an UNKNOWN that is neither ErrTxDecode nor a
-// code a refusal row names, of any codespace. A list that said known for these would stand in for the
-// table.
+// it did before the list: any status but UNKNOWN, and an UNKNOWN that is not ErrTxDecode, of any code
+// and codespace, a code the refusal rows name included. A list that said known for these would stand
+// in for the table, and keep the spec rows' comparison from seeing them.
 func TestCosmosGRPCWriteRowsDeclineWhatTheyDoNotRead(t *testing.T) {
 	request := cosmosGRPCMessage(CosmosGRPCBroadcastMethod)
 	for code := codes.OK; code <= codes.Unauthenticated; code++ {
@@ -91,9 +82,16 @@ func TestCosmosGRPCWriteRowsDeclineWhatTheyDoNotRead(t *testing.T) {
 		"codespace sdk code 2: invalid request",
 		"codespace module code 2: tx parse error",
 		"codespace module code 7: the module's own refusal",
-		"codespace blob code 11: a code a refusal row names, in another codespace",
+		"codespace blob code 11: the blob module's code 11",
 		"codespace blob code 11110: the blob module's own refusal",
 		"codespace SDK code 5: insufficient funds",
+		"codespace sdk code 32: account sequence mismatch, expected 7, got 6: incorrect account sequence",
+		"codespace sdk code 5: insufficient funds: 1utia is smaller than 2utia",
+		"codespace sdk code 13: insufficient fee",
+		"codespace sdk code 4: unauthorized: signature verification failed",
+		"codespace sdk code 19: tx already in mempool",
+		"codespace sdk code 11: out of gas: out of gas in location: txSize; gasWanted: 10, gasUsed: 2000",
+		"codespace sdk code 21: ",
 	} {
 		_, known := request.WriteCopy(uint32(codes.Unknown), message)
 		require.False(t, known, "UNKNOWN %q", message)
@@ -129,6 +127,16 @@ func TestCosmosGRPCWriteRowsReadOnlyTheWrite(t *testing.T) {
 	require.True(t, known)
 	require.Equal(t, GRPCWriteRejected, reading.Outcome)
 	require.Nil(t, write.ChainRowVerdict([]byte(`{"error_message":"node is shutting down","error_code":14}`)), "another status keeps the table's verdict")
+	for _, message := range []string{
+		"codespace sdk code 32: account sequence mismatch, expected 7, got 6: incorrect account sequence",
+		"codespace sdk code 13: insufficient fee: got: 1utia required: 2utia",
+		"codespace sdk code 9: unknown address: account celestia1abc not found",
+		"codespace sdk code 5: insufficient funds: 1utia is smaller than 2utia",
+		"codespace sdk code 19: tx already in mempool",
+	} {
+		reply := []byte(fmt.Sprintf(`{"error_message":%q,"error_code":2}`, message))
+		require.Nil(t, write.ChainRowVerdict(reply), "%q keeps the table's verdict, and the spec rows' comparison sees it", message)
+	}
 	_, known = write.WriteCopyOfReply([]byte{0x0a, 0x00}, true)
 	require.False(t, known, "a coded refusal, which is not the router's JSON, is the coded readers'")
 	_, known = write.WriteCopyOfReply([]byte{0x0a, 0x00}, false)
