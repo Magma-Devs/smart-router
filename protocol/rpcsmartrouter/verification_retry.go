@@ -503,12 +503,11 @@ func heldOffUntil(registry *holdoff.Registry, p *routersession.RPCStaticProvider
 // runVerificationRetries retries one chain's failing verifications for the life of the
 // process (MAG-3950). Each check a provider is failing, in the pairing or out of it, is
 // retried on its own backoff (retrySchedule), and a retry re-runs only the provider's
-// checks that are due. While the chain has no url in rotation (servesNothing: nothing in
-// the pairing, or only providers served by urls held for checks that decided nothing,
-// MAG-6424), the whole failed list and those held-only providers are verified whole on the
-// dark cadence instead: a dark chain cannot serve but from a route's last url, if at all,
-// so every second of delay is downtime, and those passes do not push a check's own retry
-// back.
+// checks that are due. While the chain is dark (servesNothing: nothing in the pairing, or
+// only providers served by urls held for checks that decided nothing, MAG-6424), the whole
+// failed list and those held-only providers are verified whole on the dark cadence
+// instead: a dark chain cannot serve but from a route's last url, if at all, so every
+// second of delay is downtime, and those passes do not push a check's own retry back.
 //
 // Each provider's retry runs on its own and applies its own verdicts (MAG-5727): it starts
 // when its checks are due, whatever another provider's retry on the chain is doing, and a
@@ -903,8 +902,8 @@ func (rpsr *RPCSmartRouter) retryScheduleFor(chainKey string) *retrySchedule {
 	return nil
 }
 
-// nextVerificationRetry reads what the loop has to do next. dark is whether the chain has
-// no url in rotation (servesNothing) and providers out of the pairing or served only by
+// nextVerificationRetry reads what the loop has to do next. dark is whether the chain
+// serves nothing (servesNothing) and has providers out of the pairing or served only by
 // held urls (heldOnlyPaired, MAG-6424), which the loop then verifies on the dark cadence,
 // and waiting how many of those have no retry in flight. wait is how long until the
 // schedule's earliest retry is due, and pending false when nothing is. Every provider out

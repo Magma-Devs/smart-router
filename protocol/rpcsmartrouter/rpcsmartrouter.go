@@ -3195,8 +3195,8 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 	heldStatic, heldBackup := serving.heldStatic, serving.heldBackup
 
 	// chainServable drives the initial health verdict. The retry loop reads the same thing off the
-	// live pairing (servesNothing): while no url is in rotation, held urls alone included, it runs
-	// on the dark cadence (MAG-6424).
+	// live pairing (servesNothing), and runs on the dark cadence while the chain is dark, also
+	// while providers served only by held urls are paired (MAG-6424).
 	servingTier := serving.tier()
 	chainServable := servingTier > metrics.ServingTierDark
 

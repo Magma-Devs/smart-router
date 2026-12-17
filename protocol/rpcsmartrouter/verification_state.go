@@ -219,8 +219,8 @@ func (rpsr *RPCSmartRouter) verificationDebugState() map[string]any {
 			scheduled[key] = append(scheduled[key], entry)
 		}
 		// The cadence is the loop's, which it updates when it next looks at the chain. A chain
-		// that serves now, from a url in rotation, shows none, whatever the loop is doing
-		// meanwhile (servesNothing, MAG-6424).
+		// that serves now (servesNothing, MAG-6424) shows none, whatever the loop is doing
+		// meanwhile.
 		servesNothing := inputs.servesNothing(rpsr.providerSessions[chainKey], rpsr.backupProviderSessions[chainKey])
 		var dark *verificationDebugDark
 		if cadence, isDark := inputs.retries.darkState(); isDark && servesNothing {

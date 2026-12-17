@@ -1112,8 +1112,8 @@ that passed it. A url that could not be dialed is retried by its dial alone (`co
 so is a url a pass did not ask because it was held off after a rate limit (MAG-4733): once
 the hold-off ends, that url alone is dialed and verified, and its siblings keep their verdicts.
 Checks that failed in the same pass stay due together until
-their attempts part. While its chain is dark (no url in rotation), every provider out of
-the pairing, and every one in it served only by urls held for checks that decided nothing
+their attempts part. While its chain is dark (its serving tier reads 0), every provider out
+of the pairing, and every one in it served only by urls held for checks that decided nothing
 (MAG-6424), is verified whole from 2s instead, doubling to 3m, and those passes do not push
 a check's own retry back. The epoch pass counts as an attempt for every check it finds failing, so
 at the cap a check is re-run about once an epoch. A `Warning` check and an add-on name
