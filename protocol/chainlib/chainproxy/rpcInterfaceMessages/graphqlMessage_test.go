@@ -611,7 +611,7 @@ func TestParseGraphQLMsgRefusesWhatItCannotRead(t *testing.T) {
 		// for all three, were it reached): re-parsing to get a message throws the detail away.
 		{"a string the lexer cannot read", `{"query":"{ a(\"x) }"}`, GraphQLParseFailedCode, "failed parsing graphql query: Unterminated string. (line 1, column 10)"},
 		{"a bad escape the lexer cannot read", `{"query":"{ a(x: \"ab\\zcd\") }"}`, GraphQLParseFailedCode, `failed parsing graphql query: Invalid character escape sequence: \z. (line 1, column 12)`},
-		{"a bad number the lexer cannot read", `{"query":"{ a(x: 1.2.3) }"}`, GraphQLParseFailedCode, `failed parsing graphql query: Cannot parse the unexpected character ".". (line 1, column 11)`},
+		{"a bad number the lexer cannot read", `{"query":"{ a(x: 1.2.3) }"}`, GraphQLParseFailedCode, `failed parsing graphql query: Invalid number, expected digit but got: ".". (line 1, column 11)`},
 		{"an empty body", ``, GraphQLRequestRefusedCode, "graphql request body is empty"},
 		{"a body of whitespace", " \n\t", GraphQLRequestRefusedCode, "graphql request body is empty"},
 		{"a body that is not JSON", `not json at all`, GraphQLRequestRefusedCode, "graphql request body is not JSON"},
