@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"runtime"
 	"testing"
@@ -95,18 +96,23 @@ func TestReadUnsizedBody_ABodyIsNotTouchedByALaterRead(t *testing.T) {
 }
 
 // allocatedPerRead is the heap a read of body allocates, averaged over a few reads after one that
-// fills the free list.
+// fills the free list. TotalAlloc counts the whole process, so a goroutine an earlier test left
+// running can only add to a round: the least of a few rounds is the read's own.
 func allocatedPerRead(t *testing.T, read func() []byte) uint64 {
 	t.Helper()
 	read()
-	const runs = 8
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	for i := 0; i < runs; i++ {
-		read()
+	const rounds, runs = 3, 8
+	least := uint64(math.MaxUint64)
+	for round := 0; round < rounds; round++ {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		for i := 0; i < runs; i++ {
+			read()
+		}
+		runtime.ReadMemStats(&after)
+		least = min(least, (after.TotalAlloc-before.TotalAlloc)/runs)
 	}
-	runtime.ReadMemStats(&after)
-	return (after.TotalAlloc - before.TotalAlloc) / runs
+	return least
 }
 
 // A 7 MB reply with no announced length costs its own size in allocations, not the 15.6 MB
