@@ -204,7 +204,7 @@ func TestGrpcChainProxy_ResolveMethod_NoneAnywhereIsInconclusiveOnlyWhenTheLooku
 			}
 			require.NotErrorIs(t, err, routersession.ErrNoMethodDescriptor, "the node answered: a check it failed")
 			require.False(t, noMethodDefinition(err))
-			require.False(t, decidedNothing(failedFor(ReasonRequestFailed, err)), "its word that it does not know the method decides the check (Q156)")
+			require.False(t, decidedNothing(VerificationContainer{}, failedFor(ReasonRequestFailed, err)), "its word that it does not know the method decides the check (Q156)")
 		})
 	}
 }

@@ -13,12 +13,14 @@ import (
 // on an answer with another value or on the node saying it does not know the method. Every other
 // reply decided nothing about the node, and the url keeps its rotation state as it was (rulebook
 // Part I, R-Q "Checks", Q156): a 5xx, a timeout, a transport failure, a body that is not the
-// protocol's shape, an error reply that is neither method-unknown nor about the data the node holds,
-// a failed head read. Such a check holds the url at boot: it waits outside rotation, still a route's
-// last url, and is retried on the backoff. A re-verification leaves a url it had in rotation there,
-// and one it held or refused as it was (admission registry, MAG-6424). The registry logs which, as it
-// records the pass: the pass that read the verdict cannot tell (UndecidedChecks). The same reading
-// was first built for a check asked outside a url's methods list (settleUnlisted, MAG-5861).
+// protocol's shape, an error reply that is not method-unknown (a data-scope one included, unless it
+// answers a pruning check: notHeldAnswer), a failed head read. Such a check holds the url at boot: it
+// waits outside rotation, still a route's last url, and is retried on the backoff. A re-verification
+// leaves a url it had in rotation there, and one it held or refused as it was (admission registry,
+// MAG-6424). The registry logs which, as it records the pass: the pass that read the verdict cannot
+// tell (UndecidedChecks). The same reading was first built for a check asked outside a url's methods
+// list (settleUnlisted, MAG-5861). A gRPC url whose connection could not be dialed is refused at
+// boot, as before, and a re-verification keeps it as it was (URLRefusalRan).
 
 // notProtocolShape is a check's failure on a reply that is not the interface's protocol at all: no
 // body, or one the interface cannot read as its message. It decided nothing (Q156: "a body that is
@@ -57,24 +59,21 @@ func checkReason(err error) string {
 // head read. A failure read by its own rules is not: a rate limit, a check the deadline never
 // started, a check no method definition let run. Nor is a failure that is the node's answer: a wrong
 // value, the node saying it does not know the method (a method-unknown reply, or a gRPC node's
-// reflection that does not describe it), or that it does not hold the data the check asks for (a
-// pruning check's answer). Nor a check the spec cannot build, or whose head read it cannot build (no
-// head-read function for the url's collection, ReasonSpec): that is the spec's failure, and fails the
-// url as before. Nor a refusal of the router (C6): any failure that carries the refusal path's own
-// reading of one (NodeRefusal: HTTP 401, 402 or 403, gRPC 7 or 16, a gateway's 401, 402 or 403 in a
-// gRPC status), the check's or the head read it needed, so the two readings cannot drift; the path
-// counts it, and the check leaves the url out as the path expects (ticket 6269). A refusal is read by
-// its status alone (R-0.2), as the path and readUnlisted read it: an access-denied verdict the
-// registry gives a reply with no such status (a REST 407 or 451, an XRPL noPermission) is an error
-// reply that is not method-unknown, and decided nothing.
-func decidedNothing(err error) bool {
+// reflection that does not describe it), or that it does not hold the data the check asks for
+// (notHeldAnswer: a pruning check's answer). Nor a check the spec cannot build, or whose head read it
+// cannot build (no head-read function for the url's collection, ReasonSpec): that is the spec's
+// failure, and fails the url as before. Nor a refusal of the router (C6): any failure that carries the
+// refusal path's own reading of one (NodeRefusal: HTTP 401, 402 or 403, gRPC 7 or 16, a gateway's
+// 401, 402 or 403 in a gRPC status), the check's or the head read it needed, so the two readings
+// cannot drift; the path counts it, and the check leaves the url out as the path expects (ticket
+// 6269). A refusal is read by its status alone (R-0.2), as the path and readUnlisted read it: an
+// access-denied verdict the registry gives a reply with no such status (a REST 407 or 451, an XRPL
+// noPermission) is an error reply that is not method-unknown, and decided nothing.
+func decidedNothing(verification VerificationContainer, err error) bool {
 	var undescribed *undescribedMethod
 	switch {
 	case err == nil, IsRateLimitFailure(err), FailedCheck(err) == CheckNotRun, noMethodDefinition(err),
-		nodeSaysMethodUnknown(err), errors.As(err, &undescribed), RefusalOf(err) != nil:
-		return false
-	}
-	if verdict := answerVerdict(err); verdict != nil && verdict.SubCategory.IsDataScope() {
+		nodeSaysMethodUnknown(err), errors.As(err, &undescribed), RefusalOf(err) != nil, notHeldAnswer(verification, err):
 		return false
 	}
 	switch checkReason(err) {
@@ -87,11 +86,31 @@ func decidedNothing(err error) bool {
 	return false
 }
 
+// notHeldAnswer reports whether err is the node's answer that it does not hold the data the check
+// asks for: a data-scope reply (C3: pruned, not there yet, a bare REST 404) to the check's own
+// request, where the check asks for data (asksForData). The same reply to the head read a pruning
+// check needed is that read failing, and to any other check (a chain id, a gas price, a simulate) it
+// is a C3 that is not method-unknown: it decided nothing (Q156). A REST node that answers 404 to every
+// path holds no less data than another; it answers none of the check's paths (MAG-6424).
+func notHeldAnswer(verification VerificationContainer, err error) bool {
+	verdict := answerVerdict(err)
+	return verdict != nil && verdict.SubCategory.IsDataScope() && asksForData(verification) && FailedCheck(err) != CheckLatestBlock
+}
+
+// asksForData reports whether a check asks the node for data it may not hold: a pruning check, which
+// asks for a block a distance below the head (LatestDistance) or as far back as an extension reaches
+// (Extension: archive, whose rule is a depth in blocks), or a check that asks for a block by its
+// number (GET_BLOCK_BY_NUM).
+func asksForData(verification VerificationContainer) bool {
+	return verification.LatestDistance != 0 || verification.Extension != "" ||
+		verification.ParseDirective.FunctionTag == spectypes.FUNCTION_TAG_GET_BLOCK_BY_NUM
+}
+
 // inconclusiveCheck reports whether a check's verdict decided nothing and costs what an undecided
 // check costs (holdsUndecided). A Warning check switches nothing off, failed or not, and is read as
 // before.
 func inconclusiveCheck(verification VerificationContainer, err error) bool {
-	return EffectiveSeverity(verification) != spectypes.ParseValue_Warning && decidedNothing(err)
+	return EffectiveSeverity(verification) != spectypes.ParseValue_Warning && decidedNothing(verification, err)
 }
 
 // settleInconclusive reads, once every url is verified, each verdict of a check the url ran within

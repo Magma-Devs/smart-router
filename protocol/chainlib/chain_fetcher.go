@@ -419,21 +419,28 @@ func (a ProviderAdmission) URLAsked(index int) bool {
 }
 
 // URLRefusalRan reports whether this pass itself found what refuses the node url at this
-// position: the url could not be dialed or listed, or a check it ran this time, one that
+// position: the url's checks could not be listed, or a check it ran this time, one that
 // costs the url, failed. So did a check whose verdict the url took from another url of its
 // provider that ran it this time (ranAtSibling, MAG-5861): it is refused on the same grace as
 // that url. A url refused only by verdicts a retry kept from an earlier pass
 // is not: that failure was already counted, and the url grace must not count it twice.
 // Nor is one refused only by checks the deadline cut off, or a rate limit kept from
 // answering: they decided nothing, so they are no strike, and a url serving keeps its
-// place (MAG-3950).
+// place (MAG-3950). Nor is a url other than a websocket one that could not be dialed
+// (CheckConnect, a gRPC url): a refused connection, a host that does not resolve, a dial the
+// deadline cut off is a transport failure, which decided nothing about the node (Q156, C5). A
+// re-verification keeps such a url as it was, as it keeps an http url whose checks met the same
+// failure, and its provider's demote grace does not advance (RefusalRan, MAG-6424); the relays'
+// own failure handling takes a url that does not answer out of selection. Boot, which reads no
+// strikes, refuses it as before. A websocket url's failed dial is still a strike: no relay is
+// sent to one, so nothing else takes a dead socket out (ticket 4505 finding 14).
 func (a ProviderAdmission) URLRefusalRan(index int) bool {
 	if index >= len(a.pass) {
 		return true
 	}
 	outcome := a.pass[index]
 	if outcome.err != nil {
-		return true
+		return FailedCheck(outcome.err) != CheckConnect || IsWebSocketURL(outcome.served.Url)
 	}
 	for _, check := range outcome.checks {
 		if check.err == nil || keptFromEarlier(check) || inconclusive(check.err) || holdsUndecided(check) {
@@ -482,7 +489,8 @@ func (a ProviderAdmission) urlKeptNothingRan(index int) bool {
 // node urls serving nothing: a refusal of the url (URLRefusalRan), or of the last service
 // of a url that serves only its add-ons (urlKeptNothingRan). A provider refused only on
 // verdicts a retry kept has failed no check this time, so its demote grace must not
-// advance.
+// advance. Nor has one refused only on urls it could not dial, websocket ones aside: that
+// decided nothing (URLRefusalRan).
 func (a ProviderAdmission) RefusalRan() bool {
 	if a.pass == nil {
 		return true
@@ -2387,12 +2395,15 @@ func (cf *ChainFetcher) verifyVia(ctx context.Context, router ChainRouter, chain
 		return failedFor(reason, answeredWith(cf.replyVerdict(chainMessage, reply), err))
 	}
 	// mismatch is a value the check read that is not the one it wants. Read from a reply whose status
-	// says the node or a gateway in front of it failed (a 5xx, a 408: C5), the value is no answer to
-	// the check but that failure's own: a gRPC gateway's 503 carries {"code":14}, and a check that
-	// reads an error reply's code (COSMOSSDK's simulate) read it as a wrong value. It decided nothing
-	// (Q156, MAG-6424).
+	// says the node or a gateway in front of it failed (a 5xx, a 408: C5), or that what the check asked
+	// for is not here (a 404, which the REST table reads as data not held: the node does not hold it,
+	// or its gateway does not route the path), the value is no answer to the check but that reply's
+	// own: a gRPC gateway's 503 carries {"code":14} and its 404 {"code":5}, and a check that reads an
+	// error reply's code (COSMOSSDK's simulate) read it as a wrong value. The registry's reading of the
+	// reply decides it instead (decidedNothing): a C5 decided nothing, nor did a 404 to a check that
+	// asks for no data (Q156, MAG-6424).
 	mismatch := func(err error) error {
-		if reply.StatusCode >= http.StatusInternalServerError || reply.StatusCode == http.StatusRequestTimeout {
+		if reply.StatusCode >= http.StatusInternalServerError || reply.StatusCode == http.StatusRequestTimeout || reply.StatusCode == http.StatusNotFound {
 			return nodeFailure(ReasonNodeError, err)
 		}
 		return failedFor(ReasonMismatch, err)

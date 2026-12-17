@@ -110,39 +110,52 @@ func TestValidate_TheNodesAnswerStillRefusesTheURL(t *testing.T) {
 	}
 }
 
-// decidedNothing is the rulebook's reading of a failed check (Q156), one verdict at a time.
+// decidedNothing is the rulebook's reading of a failed check (Q156), one verdict at a time. A
+// data-scope reply is the node's answer only to a check that asks for data, and only to its own
+// request: to a chain-id check, or as the head read a pruning check needed, it is a C3 that is not
+// method-unknown, and decided nothing. A REST node that answers 404 to every path, which the REST
+// status table reads as data not held, used to fail every check it was asked (MAG-6424).
 func TestDecidedNothing(t *testing.T) {
 	cause := errors.New("cause")
+	notHeld := failedFor(ReasonNodeError, answeredWith(common.RouterErrorNodeDataNotHeld, cause))
+	chainID := VerificationContainer{Name: "chain-id", Value: "cosmoshub-4", ParseDirective: spectypes.ParseDirective{FunctionTag: spectypes.FUNCTION_TAG_VERIFICATION}}
+	pruning := VerificationContainer{Name: "pruning", LatestDistance: 14400, ParseDirective: spectypes.ParseDirective{FunctionTag: spectypes.FUNCTION_TAG_GET_BLOCK_BY_NUM}}
 	for _, tc := range []struct {
-		name string
-		err  error
-		want bool
+		name  string
+		check VerificationContainer
+		err   error
+		want  bool
 	}{
-		{"a 5xx with no reply the registry reads", failedFor(ReasonRequestFailed, cause), true},
-		{"a C5 row", failedFor(ReasonNodeError, answeredWith(common.RouterErrorNodeServiceUnavailable, cause)), true},
-		{"an unknown reply", failedFor(ReasonNodeError, answeredWith(common.RouterErrorUnknown, cause)), true},
-		{"a C3 other than method-unknown", failedFor(ReasonNodeError, answeredWith(common.RouterErrorNodeMethodNotSupported, cause)), true},
-		{"a check the deadline cut off once it ran", &deadlineFailure{err: failedFor(ReasonRequestFailed, cause)}, true},
-		{"a failed head read", &VerificationFailure{Check: CheckLatestBlock, Err: cause}, true},
-		{"a body that is not the protocol's", failedFor(ReasonBadReply, &notProtocolShape{err: cause}), true},
+		{"a 5xx with no reply the registry reads", VerificationContainer{}, failedFor(ReasonRequestFailed, cause), true},
+		{"a C5 row", VerificationContainer{}, failedFor(ReasonNodeError, answeredWith(common.RouterErrorNodeServiceUnavailable, cause)), true},
+		{"an unknown reply", VerificationContainer{}, failedFor(ReasonNodeError, answeredWith(common.RouterErrorUnknown, cause)), true},
+		{"a C3 other than method-unknown", VerificationContainer{}, failedFor(ReasonNodeError, answeredWith(common.RouterErrorNodeMethodNotSupported, cause)), true},
+		{"a check the deadline cut off once it ran", VerificationContainer{}, &deadlineFailure{err: failedFor(ReasonRequestFailed, cause)}, true},
+		{"a failed head read", VerificationContainer{}, &VerificationFailure{Check: CheckLatestBlock, Err: cause}, true},
+		{"a body that is not the protocol's", VerificationContainer{}, failedFor(ReasonBadReply, &notProtocolShape{err: cause}), true},
+		{"a data-scope reply to a check that asks for no data (a REST 404 to chain-id)", chainID, notHeld, true},
+		{"a data-scope reply to the head read a pruning check needed", pruning, &VerificationFailure{Check: CheckLatestBlock, Err: fmt.Errorf("latest block unavailable: %w", answeredWith(common.RouterErrorNodeDataNotHeld, cause))}, true},
 
-		{"no failure", nil, false},
-		{"another value", failedFor(ReasonMismatch, cause), false},
-		{"another value, found as the deadline passed", &deadlineFailure{err: failedFor(ReasonMismatch, cause)}, false},
-		{"a reply in the protocol's shape with no value", failedFor(ReasonBadReply, cause), false},
-		{"the node does not know the method", failedFor(ReasonNodeError, answeredWith(common.RouterErrorNodeMethodNotFound, cause)), false},
-		{"a gRPC node's reflection does not describe the method", failedFor(ReasonRequestFailed, fmt.Errorf("send: %w", &undescribedMethod{err: errMethodNotDescribed})), false},
-		{"the node does not hold the data", failedFor(ReasonNodeError, answeredWith(common.RouterErrorNodeDataNotHeld, cause)), false},
-		{"the node refuses the router", refusedBy(&NodeRefusal{Status: http.StatusForbidden}, failedFor(ReasonRequestFailed, answeredWith(common.RouterErrorNodeAccessDenied, cause))), false},
-		{"an access-denied verdict with no refusal status (a REST 407)", failedFor(ReasonNodeError, answeredWith(common.RouterErrorNodeAccessDenied, cause)), true},
-		{"a 401 or 403", failedFor(ReasonUnauthorized, cause), false},
-		{"a check the spec cannot build", failedFor(ReasonSpec, cause), false},
-		{"a rate limit, read by its own rule", fmt.Errorf("verify: %w", common.StatusCodeError429), false},
-		{"a check the deadline never started, read by its own rule", errCheckNotRun, false},
-		{"a check no method definition let run, read by its own rule", fmt.Errorf("verify: %w", routersession.ErrNoMethodDescriptor), false},
+		{"no failure", VerificationContainer{}, nil, false},
+		{"another value", VerificationContainer{}, failedFor(ReasonMismatch, cause), false},
+		{"another value, found as the deadline passed", VerificationContainer{}, &deadlineFailure{err: failedFor(ReasonMismatch, cause)}, false},
+		{"a reply in the protocol's shape with no value", VerificationContainer{}, failedFor(ReasonBadReply, cause), false},
+		{"the node does not know the method", VerificationContainer{}, failedFor(ReasonNodeError, answeredWith(common.RouterErrorNodeMethodNotFound, cause)), false},
+		{"a gRPC node's reflection does not describe the method", VerificationContainer{}, failedFor(ReasonRequestFailed, fmt.Errorf("send: %w", &undescribedMethod{err: errMethodNotDescribed})), false},
+		{"the node does not hold the block a pruning check asks for", pruning, notHeld, false},
+		{"nor the earliest block a pruning check asks for", VerificationContainer{Name: "pruning", LatestDistance: 128, ParseDirective: spectypes.ParseDirective{FunctionTag: spectypes.FUNCTION_TAG_GET_EARLIEST_BLOCK}}, notHeld, false},
+		{"nor the block an archive check asks for", VerificationContainer{Name: "pruning", Value: "0x0", VerificationKey: VerificationKey{Extension: "archive"}, ParseDirective: spectypes.ParseDirective{FunctionTag: spectypes.FUNCTION_TAG_VERIFICATION}}, notHeld, false},
+		{"nor a block a check asks for by its number", VerificationContainer{Name: "block", Value: "1", ParseDirective: spectypes.ParseDirective{FunctionTag: spectypes.FUNCTION_TAG_GET_BLOCK_BY_NUM}}, notHeld, false},
+		{"the node refuses the router", VerificationContainer{}, refusedBy(&NodeRefusal{Status: http.StatusForbidden}, failedFor(ReasonRequestFailed, answeredWith(common.RouterErrorNodeAccessDenied, cause))), false},
+		{"an access-denied verdict with no refusal status (a REST 407)", VerificationContainer{}, failedFor(ReasonNodeError, answeredWith(common.RouterErrorNodeAccessDenied, cause)), true},
+		{"a 401 or 403", VerificationContainer{}, failedFor(ReasonUnauthorized, cause), false},
+		{"a check the spec cannot build", VerificationContainer{}, failedFor(ReasonSpec, cause), false},
+		{"a rate limit, read by its own rule", VerificationContainer{}, fmt.Errorf("verify: %w", common.StatusCodeError429), false},
+		{"a check the deadline never started, read by its own rule", VerificationContainer{}, errCheckNotRun, false},
+		{"a check no method definition let run, read by its own rule", VerificationContainer{}, fmt.Errorf("verify: %w", routersession.ErrNoMethodDescriptor), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, decidedNothing(tc.err))
+			require.Equal(t, tc.want, decidedNothing(tc.check, tc.err))
 		})
 	}
 }
@@ -214,9 +227,9 @@ func TestDecidedNothing_ARefusalOfTheRouterDecides(t *testing.T) {
 			refusal := sendRefusal(tc.raw)
 			require.NotNil(t, refusal, "the refusal path reads it as a refusal of the router")
 			check := failedFor(tc.reason, refusedBy(refusal, tc.raw))
-			require.False(t, decidedNothing(check), "the check's refusal decides it")
+			require.False(t, decidedNothing(VerificationContainer{}, check), "the check's refusal decides it")
 			head := &VerificationFailure{Check: CheckLatestBlock, Err: fmt.Errorf("latest block unavailable: %w", refusedBy(refusal, tc.raw))}
-			require.False(t, decidedNothing(head), "so does the refusal of the head read the check needed")
+			require.False(t, decidedNothing(VerificationContainer{}, head), "so does the refusal of the head read the check needed")
 		})
 	}
 }
@@ -342,7 +355,7 @@ func TestFetchLatestBlock_AHeadReadTheSpecCannotBuildIsTheSpecs(t *testing.T) {
 	require.ErrorContains(t, err, "tag function not found")
 	require.Equal(t, ReasonSpec, checkReason(err))
 	head := &VerificationFailure{Check: CheckLatestBlock, Err: fmt.Errorf("latest block unavailable: %w", err)}
-	require.False(t, decidedNothing(head), "the spec's failure decides the check")
+	require.False(t, decidedNothing(VerificationContainer{}, head), "the spec's failure decides the check")
 	require.Equal(t, ReasonNoLatestBlock, FailureReason(head), "named for the head it could not read")
 	require.Equal(t, unlistedAsIs, readUnlisted(head))
 }
@@ -365,8 +378,9 @@ func (r statusReplyRouter) ExtensionsSupported(internalPath string, extensions [
 // A gRPC gateway's error reply carries the gRPC code in its body, and COSMOSSDK's simulate check reads
 // that code: it passes on the 400 {"code":3} the node gives the invalid transaction it sends. A 5xx or
 // a 408 is the node or its gateway failing (C5): the code in its body is no answer to the check, which
-// decided nothing (Q156), and the url is held. It used to read as a wrong value: a strike. Another
-// code on a 400 is still the node's answer.
+// decided nothing (Q156), and the url is held. It used to read as a wrong value: a strike. So is the
+// code in a 404's body, which says the path is not here: a C3 that is not method-unknown, to a check
+// that asks for no data. Another code on a 400 is still the node's answer.
 func TestValidate_AGatewaysErrorStatusIsNoAnswerToACheckThatReadsErrorBodies(t *testing.T) {
 	spec, err := specutils.GetSpecFromLocalDirs([]string{"../../specs/"}, "COSMOSHUB")
 	require.NoError(t, err)
@@ -379,6 +393,7 @@ func TestValidate_AGatewaysErrorStatusIsNoAnswerToACheckThatReadsErrorBodies(t *
 		{"503 UNAVAILABLE", http.StatusServiceUnavailable, `{"code":14,"message":"connection refused","details":[]}`, true},
 		{"500 INTERNAL", http.StatusInternalServerError, `{"code":13,"message":"internal","details":[]}`, true},
 		{"408", http.StatusRequestTimeout, `{"code":4,"message":"timeout","details":[]}`, true},
+		{"404 NOT_FOUND: the gateway does not route the path", http.StatusNotFound, restNotFound, true},
 		{"400 with another code: the node's answer", http.StatusBadRequest, `{"code":5,"message":"not found","details":[]}`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -396,12 +411,83 @@ func TestValidate_AGatewaysErrorStatusIsNoAnswerToACheckThatReadsErrorBodies(t *
 			require.GreaterOrEqual(t, index, 0, "COSMOSHUB runs simulate")
 			simulate := admission.pass[0].checks[index]
 			require.Error(t, simulate.err)
-			require.Equal(t, tc.undecided, decidedNothing(simulate.err), "%v", simulate.err)
+			require.Equal(t, tc.undecided, decidedNothing(simulate.verification, simulate.err), "%v", simulate.err)
 			require.Equal(t, tc.undecided, simulate.undecided)
 			require.Equal(t, !tc.undecided, admission.URLRefused(0), "%v", admission.URLRefusal(0))
 			require.Equal(t, tc.undecided, admission.URLHeld(0))
 		})
 	}
+}
+
+// headOnlyRouter answers a REST head read (GET_BLOCKNUM) with a block at height, and every other
+// request 404 with a gRPC gateway's NotFound body, which the REST status table reads as data not held.
+// With no height it answers the head read 404 too: a node behind a wrong path.
+type headOnlyRouter struct{ height string }
+
+const restNotFound = `{"code":5,"message":"Not Found","details":[]}`
+
+func (r headOnlyRouter) SendNodeMsg(ctx context.Context, chainMessage ChainMessageForSend, extensions []string) (*RelayReplyWrapper, common.NodeUrl, string, error) {
+	url := common.NodeUrl{Url: "http://127.0.0.1:1"}
+	if r.height != "" && chainMessage.GetParseDirective() != nil && chainMessage.GetParseDirective().FunctionTag == spectypes.FUNCTION_TAG_GET_BLOCKNUM {
+		return &RelayReplyWrapper{StatusCode: http.StatusOK, RelayReply: &pairingtypes.RelayReply{Data: []byte(`{"block":{"header":{"height":"` + r.height + `"}}}`)}}, url, "", nil
+	}
+	return &RelayReplyWrapper{StatusCode: http.StatusNotFound, RelayReply: &pairingtypes.RelayReply{Data: []byte(restNotFound)}}, url, "", nil
+}
+
+func (r headOnlyRouter) ExtensionsSupported(internalPath string, extensions []string) bool {
+	return true
+}
+
+// A Cosmos REST node behind a wrong path answers every request 404 with the gateway's NotFound body,
+// which the REST status table reads as data not held (a data-scope C3). The node holds no less data
+// than another: it answers none of the check's paths. Only a check that asks for data reads that reply
+// as its answer, and only to its own request (notHeldAnswer), so every check decided nothing: chain-id,
+// the gas price and simulate were answered 404, and so was the head read pruning needed. The url is
+// held, not refused (Q156). It used to be refused, and a re-verification counted it a strike. A node
+// that serves its head but answers 404 for the block 14400 below it has answered pruning: it does not
+// hold the block, and the url is refused on that check alone.
+func TestValidate_ARestNodeThatAnswers404ToEveryPathIsHeld(t *testing.T) {
+	spec, err := specutils.GetSpecFromLocalDirs([]string{"../../specs/"}, "COSMOSHUB")
+	require.NoError(t, err)
+	validate := func(t *testing.T, router headOnlyRouter) ProviderAdmission {
+		chainParser, err := NewChainParser(spectypes.APIInterfaceRest)
+		require.NoError(t, err)
+		chainParser.SetSpec(spec)
+		cf := &ChainFetcher{
+			endpoint:    &routersession.RPCProviderEndpoint{ChainID: "COSMOSHUB", ApiInterface: spectypes.APIInterfaceRest, NodeUrls: []common.NodeUrl{{Url: "http://127.0.0.1:1"}}},
+			chainRouter: router,
+			chainParser: chainParser,
+		}
+		admission, _ := cf.ValidateCollections(context.Background())
+		require.Len(t, admission.pass, 1)
+		return admission
+	}
+	t.Run("404 to every path", func(t *testing.T) {
+		admission := validate(t, headOnlyRouter{})
+		var dataScope int
+		for _, check := range admission.pass[0].checks {
+			require.Error(t, check.err, "%s", check.verification.Name)
+			if verdict := answerVerdict(check.err); verdict != nil && verdict.SubCategory.IsDataScope() {
+				dataScope++
+			}
+			if EffectiveSeverity(check.verification) != spectypes.ParseValue_Warning {
+				require.True(t, check.undecided, "%s decided nothing: %v", check.verification.Name, check.err)
+			}
+		}
+		require.NotZero(t, dataScope, "the registry reads the 404 as data not held")
+		require.False(t, admission.URLRefused(0), "%v", admission.URLRefusal(0))
+		require.True(t, admission.URLHeld(0))
+	})
+	t.Run("404 to the block pruning asks for", func(t *testing.T) {
+		admission := validate(t, headOnlyRouter{height: "20000000"})
+		index := slices.IndexFunc(admission.pass[0].checks, func(check checkOutcome) bool { return check.verification.Name == "pruning" })
+		require.GreaterOrEqual(t, index, 0, "COSMOSHUB runs pruning")
+		pruning := admission.pass[0].checks[index]
+		require.True(t, notHeldAnswer(pruning.verification, pruning.err), "the node's answer to pruning: %v", pruning.err)
+		require.False(t, pruning.undecided)
+		require.True(t, admission.URLRefused(0), "refused on pruning's answer")
+		require.True(t, admission.URLRefusalRan(0), "a strike")
+	})
 }
 
 // A refusal of the router is read by its status alone (C6, R-0.2), as the refusal path and
@@ -425,7 +511,7 @@ func TestValidate_AnAccessDeniedReplyWithNoRefusalStatusHoldsTheURL(t *testing.T
 	for _, check := range admission.pass[0].checks {
 		require.Nil(t, RefusalOf(check.err), "%s: no refusal status", check.verification.Name)
 		require.Equal(t, common.RouterErrorNodeAccessDenied, answerVerdict(check.err), "%s: the registry reads access denied", check.verification.Name)
-		require.True(t, decidedNothing(check.err), "%s", check.verification.Name)
+		require.True(t, decidedNothing(check.verification, check.err), "%s", check.verification.Name)
 		require.Equal(t, unlistedUndecided, readUnlisted(check.err), "%s: the same reading outside a methods list", check.verification.Name)
 	}
 	require.False(t, admission.URLRefused(0), "%v", admission.URLRefusal(0))
