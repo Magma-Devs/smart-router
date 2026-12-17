@@ -1670,7 +1670,9 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 				}
 				// A copy of the chain's write is read by the chain's own list (MAG-5186), which files
 				// some statuses unlike the status table: on Sui, RESOURCE_EXHAUSTED is a throttle with
-				// or without a wait, and FAILED_PRECONDITION is a lock conflict the caller caused.
+				// or without a wait, and FAILED_PRECONDITION is a lock conflict the caller caused; on a
+				// Cosmos SDK chain, an UNKNOWN that opens with the SDK's codespace and code is a refusal
+				// of the transaction (MAG-6471).
 				if copyReading, known := grpcMessage.WriteCopy(grpcErr.Code, grpcErr.Message); known && copyReading.Verdict != nil {
 					result.ApplyRouterErrorClassification(copyReading.Verdict)
 				}
