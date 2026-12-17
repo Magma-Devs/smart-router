@@ -7795,10 +7795,10 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 	// W1, W2): it is the write's answer, and failing it here would turn a transaction that ran into an
 	// unknown outcome.
 	//
-	// Each of these readings decides which way the reply goes, and reads the body as it came. A body
-	// in a content coding is no JSON so read, so its 5xx fails here, and its reply is decoded and
-	// masked before it is forwarded (clientFacingFromProtocolError). Served as the node's reply, it
-	// would go out as it came, where no masking can read it (rulebook Part I R-A, MAG-6466).
+	// Each of these readings decides which way the reply goes, and reads the body as it came, as the
+	// senders' verdict on a status that does not fail here does (routersession.ReadDecodedUnder). A
+	// body in a content coding is no JSON so read, so its 5xx fails here, and the client gets its
+	// answer from the failed-relay path (clientFacingFromProtocolError, rulebook Part I R-A, MAG-6466).
 	statusCode := result.StatusCode
 	carriesNodeReply := result.IsNodeError && (result.IsOwnVerdict || rpcInterfaceMessages.ServerErrorIsNodeReply(statusCode, result.Reply.GetData()))
 	failsByStatus := (statusCode >= 500 && statusCode != http.StatusNotImplemented && !carriesNodeReply) || statusCode == 429

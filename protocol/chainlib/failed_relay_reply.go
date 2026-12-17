@@ -198,7 +198,7 @@ func withGUIDInErrorData(body []byte, guid string) []byte {
 //     too. The body is not rewritten: no envelope, no added fields, and no GUID (that stays in
 //     the Router-Guid reply header). The router forwards the caller's own request bytes, so the id
 //     in a JSON-RPC body is already the caller's. A body in a content coding goes in that coding,
-//     or decoded when anything changed it after it was decoded, a masked secret included, and the
+//     or decoded when anything changed it after it was decoded, a masked part included, and the
 //     upstream's Retry-After goes with it as it came (upstreamFailedRelayReply, MAG-6466).
 //   - No upstream answered: on GraphQL (noAnswerGraphQL), the router's own 502 or 504 and one
 //     sentence; a shape with no no-answer reply of its own keeps the listener's reply. Masked mode

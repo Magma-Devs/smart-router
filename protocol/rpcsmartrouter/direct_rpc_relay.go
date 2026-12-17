@@ -677,8 +677,7 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	// Handle HTTP error status codes. A client's Tendermint GET that the node answered with its
 	// JSON-RPC error is the exception (uriServerErrorIsNodeReply): that 5xx is the node's reply, and
 	// it goes on below to be read by its body, as the same error over POST is. The check reads the
-	// body as it came: a body in a content coding stays on this path, where it is decoded and masked
-	// before any reply forwards it, and a node's reply is forwarded as it came (MAG-6466).
+	// body as it came, as every reading that decides which way a reply goes does (MAG-6466).
 	if statusCode >= 500 && !(uriGET && uriServerErrorIsNodeReply(statusCode, responseData)) {
 		utils.FormatDebug("direct RPC request returned server error",
 			utils.LogAttr("endpoint", endpointIdentifier),
@@ -765,9 +764,10 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	// walked once for both its verdict and whether an element failed beside a success (MAG-5810,
 	// MAG-5061 item 3); any other reply is read by CheckResponseError alone.
 	//
-	// A failed reply is read decoded from its Content-Encoding, as the 5xx above is (rulebook Part I
-	// R-A, MAG-6466), so its verdict is the node's text's. The reply itself keeps the bytes as they
-	// came.
+	// A 429 is read decoded from its Content-Encoding, as the 5xx above is (routersession.ReadableBody,
+	// rulebook Part I R-A, MAG-6466), so its verdict is the node's text's. Any other status is read as
+	// it came, as before: its verdict decides whether the reply is served as the node's own. The reply
+	// itself keeps the bytes as they came.
 	readable, _ := routersession.ReadableBody(statusCode, response.Headers, responseData)
 	hasError, errorMessage, hasFailedBatchElement, isBatch := chainlib.CheckBatchResponse(chainMessage, readable, statusCode)
 	if !isBatch {
@@ -1241,9 +1241,10 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	}
 
 	// Let the chain message parse domain-specific REST errors (e.g. Cosmos tx errors on HTTP 200)
-	// and say whether the status is a success at all. A failed reply is read decoded from its
-	// Content-Encoding (rulebook Part I R-A, MAG-6466), so the rows read the node's text; the reply
-	// keeps the bytes as they came.
+	// and say whether the status is a success at all. A 429, or a 5xx other than a 501, is read
+	// decoded from its Content-Encoding (routersession.ReadableBody, rulebook Part I R-A, MAG-6466),
+	// so the rows read the node's text. Any other status is read as it came, as before: its verdict
+	// decides whether the reply is served as the node's own. The reply keeps the bytes as they came.
 	readable, _ := routersession.ReadableBody(response.StatusCode, response.Headers, response.Body)
 	hasError, errorMessage := chainMessage.CheckResponseError(readable, response.StatusCode)
 	if hasError && errorMessage != "" {
@@ -1322,8 +1323,8 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 		// A JSON 500 whose verdict excuses the endpoint, or a 5xx no status row names whose body the
 		// chain's own row reads, is the node's answer, filed by that verdict: the relay path serves it
 		// rather than taking the status as a transport failure (common.ChainClaimsServerErrorReply).
-		// The claim reads the body as it came: a body in a content coding is no JSON so read, and it
-		// stays a failure, whose reply is decoded and masked before it is forwarded (MAG-6466).
+		// The claim reads the body as it came, as every reading that decides which way a reply goes
+		// does: a body in a content coding is no JSON so read, and it stays a failure (MAG-6466).
 		if common.ChainClaimsServerErrorReply(d.chainFamily, response.StatusCode, response.Body, errorMessage) {
 			result.IsOwnVerdict = true
 			result.IsChainClaimedServerError = true
@@ -1411,9 +1412,10 @@ func (d *DirectRPCRelaySender) sendGraphQLRelay(
 	}
 
 	// One reading of the body for both the verdict and the status the registry files it under: a
-	// read's reply can be megabytes. chainMessage.CheckResponseError is this same method. A failed
-	// reply is read decoded from its Content-Encoding (rulebook Part I R-A, MAG-6466); the reply
-	// keeps the bytes as they came.
+	// read's reply can be megabytes. chainMessage.CheckResponseError is this same method. A 429, or a
+	// 5xx other than a 501, is read decoded from its Content-Encoding (routersession.ReadableBody,
+	// rulebook Part I R-A, MAG-6466). Any other status is read as it came, as before: its verdict
+	// decides whether the reply is served as the node's own. The reply keeps the bytes as they came.
 	readable, decoded := routersession.ReadableBody(response.StatusCode, response.Headers, response.Body)
 	hasError, errorMessage, classificationStatus, ownClassification := graphqlMessage.ReplyVerdict(readable, response.StatusCode)
 	if hasError && errorMessage != "" {
@@ -1459,8 +1461,8 @@ func (d *DirectRPCRelaySender) sendGraphQLRelay(
 	case ownClassification != nil:
 		// Preserve the body verdict from GraphQL's read or chain write rows even under a 5xx. A body
 		// decoded from a content coding keeps the verdict, but not the 5xx's serving as the node's
-		// reply (IsOwnVerdict): that reply forwards the bytes as they came, which cannot be masked,
-		// so the 5xx stays a failure, whose reply is decoded and masked (MAG-6466).
+		// reply (IsOwnVerdict), which a reading of the bytes as they came decides, so the 5xx stays a
+		// failure (MAG-6466).
 		result.ApplyRouterErrorClassification(ownClassification)
 		result.IsOwnVerdict = !decoded
 	case hasError:

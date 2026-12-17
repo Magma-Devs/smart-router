@@ -50,7 +50,7 @@ type untypedNodeReply struct {
 //
 // A body in a content coding is not read, on a relayed reply as on a failed relay's: it goes back in
 // the node's coding, named by its Content-Encoding, the node's lines joined (MAG-6466). A failed
-// relay's body is decoded to be masked, and one in which a secret was masked goes back decoded and
+// relay's body is decoded to be masked, and one in which a part was masked goes back decoded and
 // masked, labelled by its body. A coding the router cannot decode, or a body that does not decode as
 // its coding says, cannot be masked: the client gets the router's own 502 instead.
 func TestRESTListener_UntypedNodeReplyIsLabelledByItsBody(t *testing.T) {
@@ -65,8 +65,8 @@ func TestRESTListener_UntypedNodeReplyIsLabelledByItsBody(t *testing.T) {
 		// lzw is a body under Content-Encoding: compress, a coding the router does not decode.
 		lzw     = "\x1f\x9d\x90\x6e\x00"
 		joining = `node is joining the network`
-		// leaking is a node error that repeats the url it was called on, key and all (MAG-4863).
-		leaking = `node is joining the network: https://node.example/v2/0123456789abcdef0123456789abcdef`
+		// urlEcho is a node error that repeats the url it was called on (MAG-4863).
+		urlEcho = `node is joining the network: https://node.example/v2/0123456789abcdef0123456789abcdef`
 	)
 	typed := func(contentType string) map[string][]string {
 		return map[string][]string{"Content-Type": {contentType}}
@@ -103,7 +103,7 @@ func TestRESTListener_UntypedNodeReplyIsLabelledByItsBody(t *testing.T) {
 		"encoded":                 {status: http.StatusOK, body: brotli(joining), headers: encoded("br")},
 		"encoded-two-lines":       {status: http.StatusOK, body: brotli(gzipped(`{"a":1}`)), headers: encoded("gzip", "br")},
 		"503-encoded":             {status: http.StatusServiceUnavailable, body: brotli(joining), headers: encoded("br")},
-		"503-encoded-secret":      {status: http.StatusServiceUnavailable, body: brotli(leaking), headers: encoded("br")},
+		"503-encoded-secret":      {status: http.StatusServiceUnavailable, body: brotli(urlEcho), headers: encoded("br")},
 		"503-stacked":             {status: http.StatusServiceUnavailable, body: brotli(gzipped(joining)), headers: encoded("gzip, br")},
 		"503-stacked-two-lines":   {status: http.StatusServiceUnavailable, body: brotli(gzipped(joining)), headers: encoded("gzip", "br")},
 		"503-zstd":                {status: http.StatusServiceUnavailable, body: zstd(joining), headers: encoded("zstd")},
@@ -149,7 +149,7 @@ func TestRESTListener_UntypedNodeReplyIsLabelledByItsBody(t *testing.T) {
 		{reply: "encoded", method: http.MethodGet, want: []string{jsonType}, wantEncoding: []string{"br"}},
 		// A coding sent on two lines is one list: the client reads both codings, in their order.
 		{reply: "encoded-two-lines", method: http.MethodGet, want: []string{jsonType}, wantEncoding: []string{"gzip, br"}},
-		// A failed relay's encoded body with no secret in it goes back as the node sent it, in its
+		// A failed relay's encoded body with nothing masked in it goes back as the node sent it, in its
 		// coding, and it is not read for a type either. A failed relay's reply labels no body as JSON on
 		// the node's behalf, so it carries the web framework's own type, as an unlabelled one did
 		// before MAG-6399.
@@ -158,9 +158,9 @@ func TestRESTListener_UntypedNodeReplyIsLabelledByItsBody(t *testing.T) {
 		{reply: "503-stacked-two-lines", method: http.MethodGet, want: []string{textType}, wantEncoding: []string{"gzip, br"}},
 		{reply: "503-zstd", method: http.MethodGet, want: []string{textType}, wantEncoding: []string{"zstd"}},
 		{reply: "503-deflate", method: http.MethodGet, want: []string{textType}, wantEncoding: []string{"deflate"}},
-		// One in which a secret was masked goes back decoded and masked, labelled by that body.
-		{reply: "503-encoded-secret", method: http.MethodGet, want: []string{textType}, wantBody: utils.RedactSecrets(leaking)},
-		{reply: "503-encoded-secret", method: http.MethodPost, want: []string{textType}, wantBody: utils.RedactSecrets(leaking)},
+		// One in which a part was masked goes back decoded and masked, labelled by that body.
+		{reply: "503-encoded-secret", method: http.MethodGet, want: []string{textType}, wantBody: utils.RedactSecrets(urlEcho)},
+		{reply: "503-encoded-secret", method: http.MethodPost, want: []string{textType}, wantBody: utils.RedactSecrets(urlEcho)},
 		// One the router cannot decode cannot be masked, so it is not forwarded.
 		{reply: "503-compress", method: http.MethodGet, want: []string{jsonType}, routersOwn: true},
 		{reply: "503-truncated-br", method: http.MethodGet, want: []string{jsonType}, routersOwn: true},

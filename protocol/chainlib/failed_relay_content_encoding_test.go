@@ -17,7 +17,7 @@ import (
 // MAG-6466: the reply that forwards an upstream's failed answer over HTTP carries, on every listener
 // that forwards one, the decoded body and the node's own bytes beside it, and the node's Retry-After as
 // it came. The node's bytes go in the node's coding while the body is the one they decoded to; a body
-// in which a secret was masked goes decoded, in no coding. A WebSocket frame has no header to name a
+// in which a part was masked goes decoded, in no coding. A WebSocket frame has no header to name a
 // coding, so it carries the decoded body either way.
 func TestFailedRelayReply_ForwardsTheUpstreamsBodyInItsCoding(t *testing.T) {
 	decoded := []byte(`{"jsonrpc":"2.0","id":7,"error":{"code":-32000,"message":"node is syncing"}}`)

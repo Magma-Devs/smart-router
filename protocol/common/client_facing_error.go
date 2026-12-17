@@ -14,7 +14,7 @@ type ClientFacingError struct {
 	UpstreamStatus     int    // 0 when the upstream never answered
 	UpstreamStatusText string // the status line, e.g. "503 Service Unavailable"
 	// UpstreamBody is the upstream's body as the router reads it: decoded from its Content-Encoding,
-	// with its secrets withheld (utils.RedactSecrets). A WebSocket frame carries it as it is: a frame
+	// and masked (utils.RedactSecrets). A WebSocket frame carries it as it is: a frame
 	// has no header to name a coding. An HTTP reply sends it, or the upstream's own bytes in their
 	// coding when it is still the body they decoded to (UpstreamEncoding). Empty for an answer whose
 	// body the router could not decode, which no reply forwards: a 429's (MAG-6466).
@@ -51,7 +51,7 @@ type UpstreamEncoding struct {
 // Reply is what an HTTP reply sends for body, the upstream's decoded body as the reply is about to
 // send it, and the Content-Encoding it goes in: the upstream's own bytes in their own coding when body
 // is, byte for byte, the body they decoded to, and body in no coding otherwise. Anything that changed
-// the body after it was decoded (a secret masked in it, any later edit) sends the body decoded and
+// the body after it was decoded (a part masked in it, any later edit) sends the body decoded and
 // without the coding, so a reply never names a coding its bytes are not in.
 func (e UpstreamEncoding) Reply(body []byte) (sent []byte, contentEncoding string) {
 	if e.ContentEncoding != "" && sha256.Sum256(body) == e.DecodedDigest {

@@ -111,8 +111,9 @@ func TestNewHTTPStatusError_AnUndecodable429IsStillARateRefusal(t *testing.T) {
 	require.Equal(t, 7*time.Second, retryAfter)
 }
 
-// ReadableBody is the body the senders classify a failed answer by: decoded as NewHTTPStatusError
-// decodes it, and the body as it came under 400 and when the router cannot decode it.
+// ReadableBody is the body the senders classify a node's answer by. Under a 429, or a 5xx other than
+// a 501, it is decoded as NewHTTPStatusError decodes it. Under any other status, a 4xx above all, and
+// when the router cannot decode it, it is the body as it came (ReadDecodedUnder).
 func TestReadableBody_IsTheBodyNewHTTPStatusErrorReads(t *testing.T) {
 	const text = `{"error":"node is syncing"}`
 	brotli := fasthttp.AppendBrotliBytes(nil, []byte(text))
@@ -125,20 +126,27 @@ func TestReadableBody_IsTheBodyNewHTTPStatusErrorReads(t *testing.T) {
 		want        []byte
 		wantDecoded bool
 	}{
-		{"a 400 in a coding", http.StatusBadRequest, coded, brotli, []byte(text), true},
 		{"a 503 in a coding", http.StatusServiceUnavailable, coded, brotli, []byte(text), true},
-		{"a 200 in a coding, forwarded as it came", http.StatusOK, coded, brotli, brotli, false},
-		{"a 400 in no coding", http.StatusBadRequest, http.Header{}, []byte(text), []byte(text), false},
-		{"a 400 in a coding the router does not know, JSON as it came", http.StatusBadRequest, http.Header{"Content-Encoding": {"x-custom"}}, []byte(text), []byte(text), false},
-		{"a 400 the router cannot decode", http.StatusBadRequest, http.Header{"Content-Encoding": {"compress"}}, []byte("\x1f\x9d"), []byte("\x1f\x9d"), false},
+		{"a 500 in a coding", http.StatusInternalServerError, coded, brotli, []byte(text), true},
+		{"a 429 in a coding", http.StatusTooManyRequests, coded, brotli, []byte(text), true},
+		{"a 400 in a coding, read as it came", http.StatusBadRequest, coded, brotli, brotli, false},
+		{"a 404 in a coding, read as it came", http.StatusNotFound, coded, brotli, brotli, false},
+		{"a 501 in a coding, read as it came", http.StatusNotImplemented, coded, brotli, brotli, false},
+		{"a 200 in a coding, read as it came", http.StatusOK, coded, brotli, brotli, false},
+		{"a 503 in no coding", http.StatusServiceUnavailable, http.Header{}, []byte(text), []byte(text), false},
+		{"a 503 in a coding the router does not know, JSON as it came", http.StatusServiceUnavailable, http.Header{"Content-Encoding": {"x-custom"}}, []byte(text), []byte(text), false},
+		{"a 503 the router cannot decode", http.StatusServiceUnavailable, http.Header{"Content-Encoding": {"compress"}}, []byte("\x1f\x9d"), []byte("\x1f\x9d"), false},
 	} {
 		got, decoded := ReadableBody(tc.status, tc.header, tc.body)
 		require.Equal(t, string(tc.want), string(got), tc.name)
 		require.Equal(t, tc.wantDecoded, decoded, tc.name)
+		if tc.wantDecoded {
+			require.Equal(t, string(NewHTTPStatusError(tc.status, "", tc.header, tc.body).Body), string(got), "%s: the body NewHTTPStatusError reads", tc.name)
+		}
 	}
 }
 
-// The log excerpt of a node's answer is its decoded text, its secrets withheld, and the line names
+// The log excerpt of a node's answer is its decoded text, masked, and the line names
 // the coding the body came in. A body the router cannot decode is logged empty, with its coding.
 func TestUpstreamAnswerLogAttrs_LogTheDecodedBody(t *testing.T) {
 	const key = "0123456789abcdef0123456789abcdef"

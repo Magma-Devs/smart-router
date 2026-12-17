@@ -3,12 +3,14 @@ package rpcsmartrouter
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -42,7 +44,7 @@ type encodedNodeAnswer struct {
 // real JSON-RPC listener, the router and the direct sender to a node that answers 503 or 429 in a
 // content coding though it was asked for identity, as in MAG-6466. Over HTTP the client gets the
 // node's bytes in the node's coding when nothing in them is masked, and the body decoded and masked,
-// without the coding, when a secret is; with the node's Retry-After either way. A WebSocket frame has
+// without the coding, when a part is; with the node's Retry-After either way. A WebSocket frame has
 // no header to name a coding, so it carries the body decoded. A body in a coding the router cannot
 // decode cannot be masked: neither transport forwards it, and the client gets the router's
 // NO_PROVIDER_ANSWER, but for a 429, which goes back over HTTP as the node's 429 with its Retry-After
@@ -54,8 +56,8 @@ func TestJSONRPCListener_AnEncodedFailedAnswerGoesBackInItsCodingOrDecoded(t *te
 	const (
 		syncing  = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"node is syncing"}}`
 		slowDown = `{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"slow down"}}`
-		// leaking repeats the url the node was called on, key and all (MAG-4863).
-		leaking = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"rejected by https://node.example/v2/0123456789abcdef0123456789abcdef"}}`
+		// urlEcho repeats the url the node was called on (MAG-4863).
+		urlEcho = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"rejected by https://node.example/v2/0123456789abcdef0123456789abcdef"}}`
 	)
 	brotli := func(body []byte) []byte { return fasthttp.AppendBrotliBytes(nil, body) }
 	gzipped := func(body []byte) []byte { return fasthttp.AppendGzipBytes(nil, body) }
@@ -101,7 +103,7 @@ func TestJSONRPCListener_AnEncodedFailedAnswerGoesBackInItsCodingOrDecoded(t *te
 		answer encodedNodeAnswer
 		// decoded is the body decoded and masked, as a frame carries it; "" for the router's own reply.
 		decoded string
-		// masked is set when a secret was masked: the HTTP reply goes out decoded, without the coding.
+		// masked is set when a part was masked: the HTTP reply goes out decoded, without the coding.
 		masked bool
 		// inNoCoding is set when the body is read as it came: the HTTP reply goes out without the coding.
 		inNoCoding bool
@@ -110,7 +112,7 @@ func TestJSONRPCListener_AnEncodedFailedAnswerGoesBackInItsCodingOrDecoded(t *te
 		{name: "gzip then br, nothing masked", answer: encodedNodeAnswer{body: brotli(gzipped([]byte(syncing))), codings: []string{"gzip, br"}}, decoded: syncing},
 		// Two lines are one list: the client is told both codings, in their order.
 		{name: "gzip then br on two lines, nothing masked", answer: encodedNodeAnswer{body: brotli(gzipped([]byte(syncing))), codings: []string{"gzip", "br"}}, decoded: syncing},
-		{name: "br, a secret masked", answer: encodedNodeAnswer{body: brotli([]byte(leaking)), codings: []string{"br"}, retryAfter: "120"}, decoded: utils.RedactSecrets(leaking), masked: true},
+		{name: "br, a secret masked", answer: encodedNodeAnswer{body: brotli([]byte(urlEcho)), codings: []string{"br"}, retryAfter: "120"}, decoded: utils.RedactSecrets(urlEcho), masked: true},
 		{name: "a 429 in br, nothing masked", answer: encodedNodeAnswer{body: brotli([]byte(slowDown)), codings: []string{"br"}, status: http.StatusTooManyRequests, retryAfter: "7"}, decoded: slowDown},
 		{name: "a coding the router does not know, on JSON as it came", answer: encodedNodeAnswer{body: []byte(syncing), codings: []string{"x-custom"}}, decoded: syncing, inNoCoding: true},
 		{name: "a coding the router cannot decode", answer: encodedNodeAnswer{body: []byte("\x1f\x9d\x90\x7b\x00"), codings: []string{"compress"}, retryAfter: "120"}},
@@ -223,7 +225,7 @@ func TestConvertHTTPHeadersToMetadata_JoinsTheLinesOfContentEncoding(t *testing.
 func TestRESTListener_AFailedAnswerKeepsItsRetryAfter(t *testing.T) {
 	rand.InitRandomSeed()
 	const rateLimited = `{"code":8,"message":"rate limited"}`
-	const leaking = `{"code":14,"message":"node is joining the network: https://node.example/v2/0123456789abcdef0123456789abcdef"}`
+	const urlEcho = `{"code":14,"message":"node is joining the network: https://node.example/v2/0123456789abcdef0123456789abcdef"}`
 	replies := map[string]untypedNodeReply{
 		"429-br": {
 			status: http.StatusTooManyRequests, body: string(fasthttp.AppendBrotliBytes(nil, []byte(rateLimited))),
@@ -242,7 +244,7 @@ func TestRESTListener_AFailedAnswerKeepsItsRetryAfter(t *testing.T) {
 			headers: map[string][]string{"Content-Type": {"application/json"}, "Content-Encoding": {"x-custom"}},
 		},
 		"503-br-json-secret": {
-			status: http.StatusServiceUnavailable, body: string(fasthttp.AppendBrotliBytes(nil, []byte(leaking))),
+			status: http.StatusServiceUnavailable, body: string(fasthttp.AppendBrotliBytes(nil, []byte(urlEcho))),
 			headers: map[string][]string{"Content-Type": {"application/json"}, "Content-Encoding": {"br"}, "Retry-After": {"120"}},
 		},
 	}
@@ -296,7 +298,7 @@ func TestRESTListener_AFailedAnswerKeepsItsRetryAfter(t *testing.T) {
 		{reply: "429-compress", wantBody: "", wantRetryAfter: []string{"Wed, 21 Oct 2026 07:28:00 GMT"}},
 		{reply: "503-text", wantBody: "node is busy", wantRetryAfter: []string{"120"}},
 		{reply: "502-x-custom-json", wantBody: `{"error":"upstream is down"}`},
-		{reply: "503-br-json-secret", wantBody: utils.RedactSecrets(leaking), wantRetryAfter: []string{"120"}},
+		{reply: "503-br-json-secret", wantBody: utils.RedactSecrets(urlEcho), wantRetryAfter: []string{"120"}},
 	} {
 		t.Run(tc.reply, func(t *testing.T) {
 			// A 429 holds the node off (docs/RATE-LIMIT-HOLDOFF.md): each case asks a node no earlier
@@ -382,11 +384,13 @@ func senderVerdictOf(result *common.RelayResult) senderVerdict {
 }
 
 // TestDirectRPCRelaySender_AFailedReplyIsClassifiedByItsDecodedBody (MAG-6466): a node's failed reply
-// in a content coding is classified by its decoded body on every HTTP interface, so it files the
-// verdict the same reply files in no coding, and the reply keeps the bytes as they came. A 5xx whose
-// own rows read the decoded body, a GraphQL one or a REST 500 the chain claims, keeps their verdict
-// but is not served as the node's reply (IsOwnVerdict): served so, the bytes would go out as they
-// came, where no masking can read them.
+// in a content coding under a 5xx or a 429 is classified by its decoded body on every HTTP interface,
+// so it files the verdict the same reply files in no coding, and the reply keeps the bytes as they
+// came. A 5xx whose own rows read the decoded body, a GraphQL one or a REST 500 the chain claims,
+// keeps their verdict but is not served as the node's reply (IsOwnVerdict), which a reading of the
+// bytes as they came decides. A 4xx other than a 429 is read as it came, as on main, since its
+// verdict decides whether the reply is served as the node's own: in br the JSON-RPC 400 is no
+// JSON-RPC reply, an unknown reply another provider is asked about, the verdict main files.
 func TestDirectRPCRelaySender_AFailedReplyIsClassifiedByItsDecodedBody(t *testing.T) {
 	ctx := context.Background()
 	eth := ethJsonRPCParser(t)
@@ -421,8 +425,20 @@ func TestDirectRPCRelaySender_AFailedReplyIsClassifiedByItsDecodedBody(t *testin
 				return message
 			},
 			family: common.ChainFamilyEVM, status: http.StatusBadRequest,
-			body: `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid argument 0: hex string without 0x prefix"}}`,
-			want: senderVerdict{nodeError: true, nonRetryable: true},
+			body:        `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid argument 0: hex string without 0x prefix"}}`,
+			want:        senderVerdict{nodeError: true, nonRetryable: true},
+			wantEncoded: &senderVerdict{nodeError: true, capability: true, unscored: common.UnscoredUnknown},
+		},
+		{
+			name: "JSON-RPC, a rate limit under a 429",
+			message: func(t *testing.T) chainlib.ChainMessage {
+				message, err := eth.ParseMsg("", []byte(relayEndRead), http.MethodPost, nil, extensionslib.ExtensionInfo{})
+				require.NoError(t, err)
+				return message
+			},
+			family: common.ChainFamilyEVM, status: http.StatusTooManyRequests,
+			body: `{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"limit exceeded"}}`,
+			want: senderVerdict{nonRetryable: true, rateLimited: true},
 		},
 		{
 			name:    "REST, a caller's mistake the chain claims under a 500",
@@ -603,6 +619,117 @@ func TestGraphQLWrite_ACodedRefusalUnderA5xxIsItsPlainTwin(t *testing.T) {
 					served = cf.UpstreamBody
 				}
 				require.JSONEq(t, refusedBcs, string(served), "the node's refusal")
+			})
+		}
+	}
+}
+
+// countedUpstreamInCoding answers every request with status and body, sent in coding when one is
+// given, and counts the requests in arrivals.
+func countedUpstreamInCoding(t *testing.T, status int, body, coding string, arrivals *atomic.Int32) string {
+	t.Helper()
+	sent := []byte(body)
+	if coding == "br" {
+		sent = fasthttp.AppendBrotliBytes(nil, sent)
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		arrivals.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if coding != "" {
+			w.Header().Set("Content-Encoding", coding)
+		}
+		w.WriteHeader(status)
+		_, _ = w.Write(sent)
+	}))
+	t.Cleanup(upstream.Close)
+	return upstream.URL
+}
+
+// malformedHashRowSection is an errors section whose REST read row reads a 404 that says "Invalid or
+// malformed" as the caller's mistake.
+const malformedHashRowSection = `{"schema_version": 1,
+	"shapes": [{"id": "blockfrost.error", "interface": "rest", "code": "/status_code", "message": "/message",
+		"source": "https://github.com/blockfrost/openapi/tree/v0.1.93/src/responses/errors"}],
+	"rows": [{"id": "test.malformed_hash", "interface": "rest", "scope": "read", "status": 404, "code": 404,
+		"contains": "Invalid or malformed", "error": "USER_INVALID_PARAMS", "source": "test"}]}`
+
+// A 4xx other than a 429, and a 501, which the relay does not fail on by its status, is read as it
+// came on every interface, as before MAG-6466: its reading decides whether the reply is served as the
+// node's own (routersession.ReadDecodedUnder). The node that sends it is the only primary, so it is
+// asked first, and a healthy node is the backup. In no coding the answer is the caller's mistake and
+// the primary's answer is served; in br it is read as it came, which no row reads as the caller's
+// mistake, so the client gets the healthy node's answer.
+func TestA4xxInACodingBesideAHealthyNode_TheHealthyNodeAnswers(t *testing.T) {
+	rand.InitRandomSeed()
+	ifaces := map[string]failedReplyInterface{}
+	for _, iface := range failedReplyInterfaces() {
+		ifaces[iface.name] = iface
+	}
+	// REST reads a bare 4xx by its status (a 400 is the caller's mistake, a 404 is asked of another
+	// provider), so its case is a 404 a chain row reads by its body, with the rows acting on reads.
+	rest := failedReplyInterface{
+		name: "rest", chainID: "CARDANO", apiInterface: spectypes.APIInterfaceRest, parser: cardanoRESTParser,
+		method: http.MethodGet, path: "/blocks/100", restShape: true,
+	}
+	restRows := func(t *testing.T) {
+		var section spectypes.ErrorsSection
+		require.NoError(t, json.Unmarshal([]byte(malformedHashRowSection), &section))
+		policy := common.NewChainErrorPolicy("CARDANO", &section, true)
+		require.NotNil(t, policy)
+		common.RegisterChainErrorPolicy("CARDANO", policy)
+		t.Cleanup(func() { common.RegisterChainErrorPolicy("CARDANO", nil) })
+		withStage(t, common.SpecRowsStageReads)
+	}
+	const graphQLMistake = `{"data":null,"errors":[{"message":"Unknown field","extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}`
+	const graphQLAnswer = `{"data":{"chainIdentifier":"35834a8a"}}`
+	for _, tc := range []struct {
+		name    string
+		iface   failedReplyInterface
+		rows    func(t *testing.T)
+		status  int
+		body    string
+		healthy string
+	}{
+		{
+			name: "jsonrpc 400", iface: ifaces["jsonrpc"], status: http.StatusBadRequest,
+			body:    `{"jsonrpc":"2.0","id":77,"error":{"code":-32602,"message":"invalid argument 0: hex string without 0x prefix"}}`,
+			healthy: `{"jsonrpc":"2.0","id":77,"result":"0x10"}`,
+		},
+		{
+			name: "tendermintrpc 400", iface: ifaces["tendermintrpc"], status: http.StatusBadRequest,
+			body:    `{"jsonrpc":"2.0","id":77,"error":{"code":-32602,"message":"Invalid params","data":"error converting json params to arguments"}}`,
+			healthy: `{"jsonrpc":"2.0","id":77,"result":{"sync_info":{"latest_block_height":"16"}}}`,
+		},
+		{
+			name: "rest 404", iface: rest, rows: restRows, status: http.StatusNotFound,
+			body:    `{"error":"Not Found","message":"Invalid or malformed block hash.","status_code":404}`,
+			healthy: `{"hash":"abc","height":100}`,
+		},
+		{name: "graphql 400", iface: ifaces["graphql"], status: http.StatusBadRequest, body: graphQLMistake, healthy: graphQLAnswer},
+		{name: "graphql 501", iface: ifaces["graphql"], status: http.StatusNotImplemented, body: graphQLMistake, healthy: graphQLAnswer},
+	} {
+		for _, coding := range []string{"", "br"} {
+			t.Run(fmt.Sprintf("%s coding=%q", tc.name, coding), func(t *testing.T) {
+				if tc.rows != nil {
+					tc.rows(t)
+				}
+				withFreshRelayHoldoff(t)
+				var primaryAsked, backupAsked atomic.Int32
+				primary := countedUpstreamInCoding(t, tc.status, tc.body, coding, &primaryAsked)
+				backup := countedUpstreamInCoding(t, http.StatusOK, tc.healthy, "", &backupAsked)
+				send, _ := startFailedReplyRouterWithTiers(t, tc.iface, []string{primary}, []string{backup})
+
+				read := send()
+				require.EqualValues(t, 1, primaryAsked.Load(), "the primary is asked first")
+				if coding == "" {
+					require.Equal(t, tc.status, read.status, "the primary's answer is served")
+					require.Zero(t, backupAsked.Load(), "the backup is not asked")
+					return
+				}
+				require.Equal(t, http.StatusOK, read.status, read.body)
+				require.JSONEq(t, tc.healthy, read.body, "the client gets the healthy node's answer")
+				require.EqualValues(t, 1, backupAsked.Load(), "the backup is asked")
 			})
 		}
 	}

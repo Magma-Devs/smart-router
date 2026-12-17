@@ -111,18 +111,27 @@ func readNodeBody(header http.Header, body []byte) (decoded []byte, reading node
 	return nil, readNothing
 }
 
-// ReadableBody is a node's answer under statusCode as the router reads it to classify it: a body
-// under a status of 400 or more decoded from the codings header's Content-Encoding names, as
-// NewHTTPStatusError reads the same answer, so the rows read the node's text and not its encoded
-// bytes (rulebook Part I R-A, MAG-6466). Below 400, and for a body the router cannot decode, it is
-// body as it came, as before. decoded is set when readable was decoded from a coding.
+// ReadDecodedUnder reports whether the router reads a node's answer under statusCode decoded from its
+// content codings: a 429, or a 5xx other than a 501. A relay fails on those by their status, and the
+// client then gets the answer from the failed-relay path, which reads it decoded (NewHTTPStatusError;
+// the JSON-RPC sender fails a 501 that way too, before any reading here). Under any other status, a
+// 4xx above all, the answer's reading decides whether the reply is served as the node's own, so it
+// reads the bytes as they came, as before MAG-6466: every reading that decides which way a reply goes
+// does.
+func ReadDecodedUnder(statusCode int) bool {
+	return statusCode == http.StatusTooManyRequests ||
+		(statusCode >= http.StatusInternalServerError && statusCode != http.StatusNotImplemented)
+}
+
+// ReadableBody is a node's answer under statusCode as the router reads it to classify it. Under a
+// status ReadDecodedUnder names, it is body decoded from the codings header's Content-Encoding names,
+// as NewHTTPStatusError reads the same answer, so the rows read the node's text and not its encoded
+// bytes (rulebook Part I R-A, MAG-6466). Under any other status, and for a body the router cannot
+// decode, it is body as it came, as before. decoded is set when readable was decoded from a coding.
 //
-// It is for the verdict alone. The reply is still forwarded as it came, and a reading that decides
-// which way a reply goes (forwarded as the node's reply, or failed and answered from the decoded
-// and masked body) reads body as it came, so a body in a coding never goes the way that cannot mask
-// it.
+// It is for the verdict alone: the reply keeps the bytes as they came.
 func ReadableBody(statusCode int, header map[string][]string, body []byte) (readable []byte, decoded bool) {
-	if statusCode < http.StatusBadRequest {
+	if !ReadDecodedUnder(statusCode) {
 		return body, false
 	}
 	switch read, reading := readNodeBody(header, body); reading {

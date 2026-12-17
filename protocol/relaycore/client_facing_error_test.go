@@ -405,7 +405,7 @@ func encodedUpstream503Err(coding string, body []byte) error {
 }
 
 // MAG-6466: a node's answer in a content coding is masked on its decoded body. With nothing masked
-// the reply forwards the node's bytes in the node's coding; with a secret masked it forwards the
+// the reply forwards the node's bytes in the node's coding; with a part masked it forwards the
 // decoded, masked body, in no coding (rulebook Part I R-A). Either way UpstreamBody is the decoded,
 // masked body that every other reading of the reply takes, a WebSocket frame's included.
 func TestClientFacingFromProtocolError_AnEncodedBodyGoesInItsCodingUnlessMasked(t *testing.T) {
@@ -420,8 +420,8 @@ func TestClientFacingFromProtocolError_AnEncodedBodyGoesInItsCodingUnlessMasked(
 	require.Equal(t, wire, body, "forwarded as the node sent it")
 	require.Equal(t, "br", coding)
 
-	const leaking = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"rejected by https://node.example.com/v2/KEY123SECRET"}}`
-	stacked := fasthttp.AppendBrotliBytes(nil, fasthttp.AppendGzipBytes(nil, []byte(leaking)))
+	const urlEcho = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"rejected by https://node.example.com/v2/KEY123SECRET"}}`
+	stacked := fasthttp.AppendBrotliBytes(nil, fasthttp.AppendGzipBytes(nil, []byte(urlEcho)))
 	cf = clientFacingFromProtocolError(encodedUpstream503Err("gzip, br", stacked), common.RouterErrorNodeServiceUnavailable)
 	require.NotNil(t, cf)
 	require.NotContains(t, string(cf.UpstreamBody), "KEY123SECRET")
