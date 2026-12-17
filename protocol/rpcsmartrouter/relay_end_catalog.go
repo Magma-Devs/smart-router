@@ -57,7 +57,7 @@ func RelayEndCatalogEvent() (telemetrycatalog.Event, error) {
 func fullRelayEnd() *relayEnd {
 	txCode := uint32(5)
 	return &relayEnd{
-		guid: "1", connection: "2", customer: "c", requestID: "r", taskID: "t", txID: "x",
+		guid: "1", connection: "2", customer: "c", upstreamID: "u", requestID: "r", taskID: "t", txID: "x",
 		chain: "ETH1", stateful: true, method: "eth_sendRawTransaction", apiInterface: "jsonrpc",
 		selection: "stateful", outcome: relayOutcomeNodeError, stopReason: "Stateful", status: 200,
 		errorCode: "E", errorText: "e", latency: time.Second,
@@ -66,7 +66,7 @@ func fullRelayEnd() *relayEnd {
 		writeOutcome: "unknown",
 		skipped:      relayEndSkips{routersession.ConsistencySkip{Provider: "p", Lag: 1, Threshold: 1, Batch: 0}},
 		attempts: relayEndAttempts{{
-			upstream: "p", outcome: attemptOutcomeNodeError, errorCode: "E", message: "m",
+			upstream: "p", upstreamID: "u", outcome: attemptOutcomeNodeError, errorCode: "E", message: "m",
 			nodeCode: -32000, grpcStatus: 3, writeOutcome: "rejected", nodeStatus: 503, nodeReason: "r", responseHash: "h", latency: time.Second,
 			sent: true, batch: 0, sentAfter: time.Millisecond, staleFallback: true,
 		}},

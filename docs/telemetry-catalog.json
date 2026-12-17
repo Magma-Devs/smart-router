@@ -2205,6 +2205,11 @@
           "always": false
         },
         {
+          "name": "upstream_request_id",
+          "type": "string",
+          "always": false
+        },
+        {
           "name": "request_id",
           "type": "string",
           "always": false
@@ -2395,6 +2400,11 @@
               "name": "message",
               "type": "string",
               "always": true
+            },
+            {
+              "name": "upstream_request_id",
+              "type": "string",
+              "always": false
             },
             {
               "name": "node_code",
