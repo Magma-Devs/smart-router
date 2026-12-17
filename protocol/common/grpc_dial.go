@@ -81,13 +81,18 @@ func (ac *AuthConfig) TLSConfig() *tls.Config {
 	return tlsConf
 }
 
-// GRPCTransportCredentials is the transport a dial uses: TLS from TLSConfig when the
-// endpoint is secure (grpcs://, or use-tls), the plaintext transport otherwise.
-func (ac *AuthConfig) GRPCTransportCredentials(secure bool) grpc.DialOption {
+// GRPCCredentials is the transport a dial uses: TLS from TLSConfig when the endpoint is secure
+// (grpcs://, or use-tls), the plaintext transport otherwise.
+func (ac *AuthConfig) GRPCCredentials(secure bool) credentials.TransportCredentials {
 	if !secure {
-		return grpc.WithTransportCredentials(insecure.NewCredentials())
+		return insecure.NewCredentials()
 	}
-	return grpc.WithTransportCredentials(credentials.NewTLS(ac.TLSConfig()))
+	return credentials.NewTLS(ac.TLSConfig())
+}
+
+// GRPCTransportCredentials is GRPCCredentials as the dial option that sets them.
+func (ac *AuthConfig) GRPCTransportCredentials(secure bool) grpc.DialOption {
+	return grpc.WithTransportCredentials(ac.GRPCCredentials(secure))
 }
 
 // GRPCDialOptions assembles the options every gRPC dial to this endpoint shares: the

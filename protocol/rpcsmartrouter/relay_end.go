@@ -403,6 +403,7 @@ type relayEndInput struct {
 	cause           error               // the error the relay's processing ended with
 	start           time.Time
 	dappID          string // the customer id of a request that has no protocol message
+	providers       *providerWait
 	// parseRefused marks a request the router refused while it parsed it (ParseRelay): what the
 	// caller sent does not read as a request of the chain's spec, refused (REQUEST_REFUSED, MAG-5250).
 	parseRefused bool
@@ -417,8 +418,34 @@ var _ chainlib.RelayRejectionReporter = (*RPCSmartRouterServer)(nil)
 // (customerOutcomeOf).
 func (rpcss *RPCSmartRouterServer) writeRelayEnd(ctx context.Context, in relayEndInput) customerOutcome {
 	end := rpcss.buildRelayEnd(ctx, in)
+	rpcss.countRequestSize(in.protocolMessage, end)
+	if in.providers != nil {
+		rpcss.countOwnLatency(end, in.providers.stop(in.start.Add(end.latency)))
+	}
 	emitRelayEnd(end)
 	return end.clientOutcome
+}
+
+// countRequestSize records how large a client's request and its reply are, as the event says, under
+// the method the other metric families name it by. A request that did not parse has no method and is
+// not counted, and a relay no reply was served for has no reply to measure.
+func (rpcss *RPCSmartRouterServer) countRequestSize(protocolMessage chainlib.ProtocolMessage, end *relayEnd) {
+	if protocolMessage == nil || protocolMessage.GetApi() == nil {
+		return
+	}
+	rpcss.smartRouterEndpointMetrics.RecordRequestSize(end.chain, end.apiInterface, protocolMessage.GetApi().GetName(), end.requestBytes, end.replyBytes)
+}
+
+// countOwnLatency records the part of a relay's time it waited on no provider.
+func (rpcss *RPCSmartRouterServer) countOwnLatency(end *relayEnd, onProviders time.Duration) {
+	servedFrom := metrics.ServedFromProvider
+	switch {
+	case !end.hasReply:
+		servedFrom = metrics.ServedFromNone
+	case end.servedBy == relayEndCachedUpstream:
+		servedFrom = metrics.ServedFromCache
+	}
+	rpcss.smartRouterEndpointMetrics.RecordOwnLatency(end.chain, end.apiInterface, servedFrom, end.latency-onProviders)
 }
 
 // ReportRejectedRelay writes the relay_end of a request a listener parsed itself and could not hand

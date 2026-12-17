@@ -2619,6 +2619,9 @@ func (rpcss *RPCSmartRouterServer) awaitWakeIfIdle(ctx context.Context, now time
 	if wait == nil {
 		return
 	}
+	// The hold waits on a provider, the burst's first poll, so it is the request's provider wait and
+	// not the router's own latency (smartrouter_own_latency_milliseconds).
+	defer beginProviderCall(ctx).end()
 	timer := time.NewTimer(wakeWaitCap)
 	defer timer.Stop()
 	select {
@@ -2665,6 +2668,9 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 	rpcss.openRelays.Add(1)
 	defer rpcss.openRelays.Add(-1)
 
+	// What the relay waits on its providers for; the rest of its time is the router's own.
+	ctx, providers := withProviderWait(ctx)
+
 	// Every return below ends the relay, so the event is written once, here, from what it returned.
 	// cause is the error the relay's processing ended with, before the unclear-write substitution.
 	var relayProcessor *relaycore.RelayProcessor
@@ -2681,6 +2687,7 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 			err:             errRet,
 			cause:           cause,
 			start:           relaySentTime,
+			providers:       providers,
 		}).stamp(analytics)
 	}()
 
@@ -2703,6 +2710,7 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 	rpcss.awaitWakeUnlessInternalProbe(ctx, protocolMessage.GetDirectiveHeaders(), relaySentTime)
 	var err error
 	relayProcessor, err = rpcss.ProcessRelaySend(ctx, protocolMessage, analytics)
+	providers.stop(time.Now())
 
 	// Both failure returns below ask the same question, and the answer cannot differ between them.
 	// Memoised so the results snapshot and its two locks are taken once.

@@ -652,9 +652,9 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	httpParams.Headers = tracing.InjectHTTP(requestCtx, httpParams.Headers)
 
 	// STEP 3: Send request using DoHTTPRequest (returns headers + body)
-	startTime := time.Now()
+	call := beginProviderCall(requestCtx)
 	response, err := httpDoer.DoHTTPRequest(requestCtx, httpParams)
-	latency := time.Since(startTime)
+	latency := call.end()
 	tracing.RecordHTTPResponse(span, response)
 
 	if err != nil {
@@ -1198,7 +1198,7 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	// unchanged (rulebook Part V row 11, MAG-5254; routersession.RedirectsSameSite and
 	// RedirectsSameSiteResend).
 	redirects := routersession.RESTRedirects(restMessage.IsRead())
-	startTime := time.Now()
+	call := beginProviderCall(requestCtx)
 	response, err := httpDoer.DoHTTPRequest(requestCtx, routersession.HTTPRequestParams{
 		Method:      httpMethod,
 		URL:         fullURL,
@@ -1207,7 +1207,7 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 		ContentType: common.JSONContentType,
 		Redirects:   redirects,
 	})
-	latency := time.Since(startTime)
+	latency := call.end()
 	tracing.RecordHTTPResponse(span, response)
 
 	// Handle transport errors
@@ -1387,9 +1387,9 @@ func (d *DirectRPCRelaySender) sendGraphQLRelay(
 	tracing.RecordHTTPRequest(span, httpParams.Method, httpParams.URL, d.logName())
 	httpParams.Headers = tracing.InjectHTTP(requestCtx, httpParams.Headers)
 
-	startTime := time.Now()
+	call := beginProviderCall(requestCtx)
 	response, err := httpDoer.DoHTTPRequest(requestCtx, httpParams)
-	latency := time.Since(startTime)
+	latency := call.end()
 	tracing.RecordHTTPResponse(span, response)
 
 	if err != nil {
@@ -1547,9 +1547,9 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 	tracing.RecordGRPCRequest(span, methodPath, d.directConnection.GetURL(), d.logName())
 	tracing.InjectGRPC(requestCtx, headers)
 
-	startTime := time.Now()
+	call := beginProviderCall(requestCtx)
 	response, err := d.directConnection.SendRequest(requestCtx, requestData, headers)
-	latency := time.Since(startTime)
+	latency := call.end()
 	tracing.RecordGRPCResponse(span, response)
 
 	if err != nil {
@@ -1771,7 +1771,10 @@ func grpcMethodIsServerStreaming(
 	if grpcRelayNeedsDescriptor(chainMessage) {
 		checkCtx, cancel := context.WithTimeout(ctx, window)
 		defer cancel()
+		// Waiting for the node's definition is waiting for the provider.
+		call := beginProviderCall(ctx)
 		methodDesc, err := resolver.ResolveMethodDescriptor(checkCtx, methodPath)
+		call.end()
 		return err == nil && methodDesc.IsServerStreaming()
 	}
 	if methodDesc := cachedGRPCMethodDescriptor(conn, methodPath); methodDesc != nil {
