@@ -26,6 +26,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/rand"
+	"github.com/valyala/fasthttp"
 )
 
 // writeUpstream is one upstream of a two-provider write broadcast: what it answers and how long it
@@ -33,7 +34,8 @@ import (
 // with instead. refuse makes it an address whose port refuses every connection, so no byte of a
 // request sent to it leaves the router. overTLS dials its plain-HTTP port over https, so the TLS
 // handshake fails. disabled switches its url off, as the router does after consecutive failures,
-// so selection ejects the provider.
+// so selection ejects the provider. encoding, when "br", sends the body in br with its
+// Content-Encoding (a lone gzip would be inflated by the transport before the router reads it).
 type writeUpstream struct {
 	name        string
 	status      int
@@ -44,6 +46,7 @@ type writeUpstream struct {
 	refuse      bool
 	overTLS     bool
 	disabled    bool
+	encoding    string
 }
 
 // writeInterfaceCase is one api interface's write: the request that is stateful on it, and the parser
@@ -203,8 +206,13 @@ func newWriteServer(t *testing.T, tc writeInterfaceCase, chainParser chainlib.Ch
 				status, body = reply.firstStatus, reply.firstBody
 			}
 			w.Header().Set("Content-Type", "application/json")
+			sent := []byte(body)
+			if reply.encoding == "br" {
+				w.Header().Set("Content-Encoding", "br")
+				sent = fasthttp.AppendBrotliBytes(nil, sent)
+			}
 			w.WriteHeader(status)
-			_, _ = w.Write([]byte(body))
+			_, _ = w.Write(sent)
 		}))
 		t.Cleanup(upstream.Close)
 		upstreamURL := upstream.URL

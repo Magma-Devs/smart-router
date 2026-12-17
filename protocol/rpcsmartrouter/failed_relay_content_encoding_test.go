@@ -3,6 +3,7 @@ package rpcsmartrouter
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -472,5 +473,137 @@ func TestDirectRPCRelaySender_AFailedReplyIsClassifiedByItsDecodedBody(t *testin
 			}
 			require.Equal(t, want, senderVerdictOf(send(t, "br", fasthttp.AppendBrotliBytes(nil, []byte(tc.body)))), "in br")
 		})
+	}
+}
+
+// twinStatusError is the status error the sender keeps for a node's failed answer: body under status,
+// sent in br when coded, else in no coding. Either way the error's Body is the node's text, which
+// every reading below reads.
+func twinStatusError(t *testing.T, status int, body string, coded bool) *routersession.HTTPStatusError {
+	t.Helper()
+	header := http.Header{"Content-Type": {"application/json"}}
+	sent := []byte(body)
+	if coded {
+		header.Set("Content-Encoding", "br")
+		sent = fasthttp.AppendBrotliBytes(nil, sent)
+	}
+	httpErr := routersession.NewHTTPStatusError(status, fmt.Sprintf("%d %s", status, http.StatusText(status)), header, sent)
+	require.Equal(t, body, string(httpErr.Body), "setup: the body every reading reads")
+	return httpErr
+}
+
+// A failed answer sent in a coding is read as the same answer sent in none, its plain twin, by every
+// reading of the sender's status error that gives a verdict or decides an endpoint's health. Each of
+// these reads the error's Body, which is the decoded text (MAG-6466). A reading that decides which
+// way a reply goes reads it as it came instead (relayInnerDirect's carriesNodeReply).
+
+// A JSON-RPC 5xx carrying a not-found row is served as the node's answer whether it came in a coding
+// or not, and the reply served is the same: the decoded text, masked, with no Content-Encoding, since
+// notFoundNodeReply builds it from the error's Body.
+func TestNotFoundAnswerInStatusError_ACodedReplyIsItsPlainTwin(t *testing.T) {
+	const notFound = `{"jsonrpc":"2.0","error":{"code":-32009,"message":"Slot 397535724 was skipped, or missing in long-term storage at https://node.example/v2/0123456789abcdef0123456789abcdef"},"id":7}`
+	read := &mockChainMessage{api: &spectypes.Api{Name: "getBlock"}}
+	var replies [2]*common.RelayResult
+	for i, coded := range []bool{false, true} {
+		err := classifyAndWrap(twinStatusError(t, http.StatusInternalServerError, notFound, coded), common.ChainFamilySolana, common.TransportJsonRPC)
+		httpErr := notFoundAnswerInStatusError(err, common.ChainFamilySolana, relaycore.Stateless, read)
+		require.NotNil(t, httpErr, "coded=%v: the node's not-found reply is the answer", coded)
+		replies[i] = notFoundNodeReply(common.RelayResult{}, httpErr, common.AsRouterError(err), nil)
+	}
+	require.Equal(t, replies[0].StatusCode, replies[1].StatusCode)
+	require.Equal(t, string(replies[0].Reply.Data), string(replies[1].Reply.Data))
+	require.NotContains(t, string(replies[1].Reply.Data), "0123456789abcdef0123456789abcdef", "masked")
+	require.Equal(t, replies[0].Reply.Metadata, replies[1].Reply.Metadata, "no Content-Encoding: the reply is the decoded text")
+}
+
+// A JSON-RPC read's 5xx carrying the node's own JSON-RPC error holds its strike whether it came in a
+// coding or not; under a 502 it counts at once either way.
+func TestReadFaultInServerErrorDocument_ACodedReplyIsItsPlainTwin(t *testing.T) {
+	read := &mockChainMessage{api: &spectypes.Api{Name: "a_read"}}
+	for _, c := range []struct {
+		status int
+		held   bool
+	}{{http.StatusInternalServerError, true}, {http.StatusServiceUnavailable, true}, {http.StatusBadGateway, false}} {
+		for _, coded := range []bool{false, true} {
+			err := fmt.Errorf("relay failed: %w", twinStatusError(t, c.status, jsonRPCInternalError, coded))
+			require.Equal(t, c.held, readFaultInServerErrorDocument(spectypes.APIInterfaceJsonRPC, read, err), "%d coded=%v", c.status, coded)
+		}
+	}
+}
+
+// A JSON-RPC write copy that failed on its status is read as the node's answer, or not, the same
+// whether its reply came in a coding or not.
+func TestProtocolErrorAnswer_ACodedReplyIsItsPlainTwin(t *testing.T) {
+	const noMethod = `{"jsonrpc":"2.0","id":77,"error":{"code":-32601,"message":"Method not found"}}`
+	scope := common.FamilyScope(common.ChainFamilyEVM)
+	for _, c := range []struct {
+		status int
+		want   jsonRPCAnswer
+	}{{http.StatusServiceUnavailable, nodesVerdictUnderStatus}, {http.StatusBadGateway, notTheNodesAnswer}} {
+		for _, coded := range []bool{false, true} {
+			statusErr := relaycore.RelayError{Err: fmt.Errorf("wrapped: %w", twinStatusError(t, c.status, noMethod, coded))}
+			require.Equal(t, c.want, protocolErrorAnswer(statusErr, scope), "%d coded=%v", c.status, coded)
+		}
+	}
+}
+
+// A REST write copy that failed on its status is read by the chain's write rows, where they act, the
+// same whether its reply came in a coding or not: the refusal row reads the node's text.
+func TestReadRESTWriteCopy_ACodedReplyIsItsPlainTwin(t *testing.T) {
+	withStage(t, common.SpecRowsStageAll)
+	const chainID = "RESTWRITECODEDTWIN"
+	common.RegisterChainFamilies(map[string]spectypes.Spec{chainID: {Index: chainID}})
+	policy := common.NewChainErrorPolicy(chainID, &spectypes.ErrorsSection{
+		SchemaVersion: spectypes.ErrorsSchemaVersion,
+		WriteRows:     []string{spectypes.APIInterfaceRest},
+		Rows: []*spectypes.ErrorRow{{
+			ID: "seq-mismatch", Interface: spectypes.InterfaceList{spectypes.APIInterfaceRest},
+			Contains: "account sequence mismatch", Class: spectypes.ErrorClassC2,
+			Write: spectypes.ErrorWriteRefusedIt, Source: "s",
+		}},
+	}, true)
+	require.NotNil(t, policy)
+	common.RegisterChainErrorPolicy(chainID, policy)
+	t.Cleanup(func() { common.RegisterChainErrorPolicy(chainID, nil) })
+	rows := &restWriteRows{policy: policy, scope: common.ChainScopeOf(chainID), method: common.ErrorRowMethod(spectypes.APIInterfaceRest, http.MethodPost, "/transactions")}
+	const seqMismatch = `{"code":32,"message":"account sequence mismatch, expected 7, got 6"}`
+	for _, coded := range []bool{false, true} {
+		// The protocol-error arm of writeVerdictFor reads the status error as this.
+		httpErr := twinStatusError(t, http.StatusInternalServerError, seqMismatch, coded)
+		answer, evidence := readRESTWriteCopy(restWriteReply{status: httpErr.StatusCode, body: httpErr.Body}, rows)
+		require.Equal(t, notTheNodesAnswer, answer, "coded=%v", coded)
+		require.Equal(t, copyRefused, evidence, "coded=%v: the refusal row reads the node's text", coded)
+	}
+}
+
+// Every copy of a Sui write refused it under a 5xx (W6): the outcome is rejected and the client gets
+// the node's refusal under its status, whether the copies answered in a coding or not. A coded copy
+// fails on its status (relayInnerDirect reads which way it goes from the bytes as they came), so it is
+// the status error's decoded Body that the write's readings read: unclearWriteOutcome reads it as a
+// refusal, not as a copy that may have run, and settledGraphQLWriteOutcome as refused.
+func TestGraphQLWrite_ACodedRefusalUnderA5xxIsItsPlainTwin(t *testing.T) {
+	rand.InitRandomSeed()
+	const refusedBcs = `{"data":null,"errors":[{"message":"Invalid BCS-encoded TransactionData: unexpected end of input","path":["executeTransaction"],"extensions":{"code":"BAD_USER_INPUT"}}]}`
+	for _, status := range []int{http.StatusInternalServerError, http.StatusBadGateway} {
+		for _, coding := range []string{"", "br"} {
+			t.Run(fmt.Sprintf("%d coding=%q", status, coding), func(t *testing.T) {
+				tc := suiWriteOf(t, suiEffectsQuery)
+				chainParser := tc.parser(t)
+				a := writeUpstream{name: "a-" + t.Name(), status: status, body: refusedBcs, encoding: coding}
+				b := writeUpstream{name: "b-" + t.Name(), status: status, body: refusedBcs, encoding: coding}
+				_, server := newTwoPrimaryWriteServer(t, tc, chainParser, [2]writeUpstream{a, b})
+
+				result, _ := sendWrite(t, tc, chainParser, server)
+				require.NotNil(t, result)
+				require.Equal(t, writeOutcomeRejected, writeOutcomeHeader(t, result), "every copy refused it")
+				require.Equal(t, status, result.StatusCode)
+				served := result.Reply.GetData()
+				if cf := result.GetClientFacing(); cf != nil {
+					// The coded copies failed on their status: the reply is the status error's.
+					served = cf.UpstreamBody
+				}
+				require.JSONEq(t, refusedBcs, string(served), "the node's refusal")
+			})
+		}
 	}
 }
