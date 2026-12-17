@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gofiber/fiber/v2"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/utils"
 	"github.com/stretchr/testify/require"
@@ -171,4 +173,38 @@ func TestDecodeContentCodings_ABodyAtTheBoundIsRead(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, decoded, maxDecodedBodyBytes)
 	require.True(t, bytes.Equal(decoded, make([]byte, maxDecodedBodyBytes)))
+}
+
+// The bound sits below what a listener decodes of a request's body (fiber.DefaultBodyLimit, the
+// bound chainlib's decodeRequestBody falls back to): one failed answer holds no more decoded text
+// than the router already holds of one request.
+func TestMaxDecodedBodyBytes_IsBelowWhatAListenerDecodesOfARequest(t *testing.T) {
+	require.Less(t, maxDecodedBodyBytes, fiber.DefaultBodyLimit)
+}
+
+// A body that decodes past the bound is stopped one byte past it, in every coding the router
+// decodes: the decode never holds the whole body. Each body here decodes to 64 times the bound, so a
+// decode that did not stop would allocate at least that much for its output alone.
+func TestDecodeContentCodings_StopsPastTheBound(t *testing.T) {
+	plain := make([]byte, 64*maxDecodedBodyBytes)
+	for _, coding := range []struct {
+		name string
+		body []byte
+	}{
+		{"gzip", fasthttp.AppendGzipBytes(nil, plain)},
+		{"deflate", fasthttp.AppendDeflateBytes(nil, plain)},
+		{"br", fasthttp.AppendBrotliBytes(nil, plain)},
+		{"zstd", fasthttp.AppendZstdBytes(nil, plain)},
+	} {
+		// The first decode fills the decoder pools, as a router that has decoded one answer has.
+		_, err := decodeContentCodings(coding.body, []string{coding.name})
+		require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge, coding.name)
+		runtime.GC()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		_, err = decodeContentCodings(coding.body, []string{coding.name})
+		runtime.ReadMemStats(&after)
+		require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge, coding.name)
+		require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(len(plain)), "%s: the decode stops at the bound", coding.name)
+	}
 }

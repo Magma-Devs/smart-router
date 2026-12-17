@@ -971,10 +971,17 @@ the old path: a gateway that failed may already have forwarded the request, so a
 stays "unclear". Blame and retry are unchanged by this step — the status rows above still decide
 them. Since MAG-4481 a read that fails on that old path still reaches the client as the node's own
 status and body; only a write whose outcome is unclear gets the router's 500. A body the node sent
-in a content coding is decoded before it is classified and masked: the client gets it in the node's
-coding when masking took nothing out, and decoded, without the coding, when it did. A body in a
-coding the router cannot decode cannot be masked, so it is not forwarded, and a request that no other
-upstream answered gets the router's 502 (MAG-6466).
+in a content coding is decoded, up to 1 MiB, before it is classified and masked, by the senders and
+by the results manager alike. The client gets the node's bytes in the node's coding while the body
+being sent is still the body they decoded to, and the decoded body, without the coding, once anything
+changed it (a masked span, for one). The readings that decide whether a 5xx is served as the node's
+own reply read the bytes as they came, so a body in a coding stays on the path that decodes and masks
+it. A coding the router does not know, on a body that is JSON as it came, is read as no coding. A
+body the router cannot decode (a coding it does not decode, a body that does not decode as its
+header says, one that decodes past 1 MiB) cannot be masked, so it is not forwarded: a request that no
+other upstream answered gets the router's 502. A 429 is the exception: it goes back as the node's
+429 with its `Retry-After` and no body. A failed answer forwarded over HTTP carries the node's
+`Retry-After` as it came (MAG-6466).
 
 A `5xx` no status row names (`505`–`599`) stays on the old path, unless a chain's own row reads its
 body as the node's error (`common.ChainClaimsServerErrorReply`). The table's contract is
