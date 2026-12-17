@@ -1089,6 +1089,12 @@ func classifyJSONRPCNodeErrorWithSpecRows(result *common.RelayResult, scope comm
 	// under a 2xx is unknown, asked of another provider and not counted against this one.
 	verdict := common.ClassifyErrorIn(nil, scope, common.TransportJsonRPC, errorCode, classifierMessage)
 	result.ApplyRouterErrorClassification(common.JSONRPCReplyVerdict(verdict, statusCode))
+	// A block fetched by number or hash supplies its own transactions, so a nonce rejection while
+	// replaying it is the node's state, not the request (common.BlockTraceReplayVerdict, MAG-6020).
+	// The chain's acting spec rows below keep their authority over the final verdict.
+	if replay := common.BlockTraceReplayVerdict(scope, request.ctx.Method, statusCode, errorCode, errorMessage); replay != nil {
+		result.ApplyRouterErrorClassification(replay)
+	}
 	actOnSpecRows(result, request, statusCode, responseData, errorMessage)
 	// A batch reply carries no one code: the rows above read its elements' joined messages under the
 	// batch's status. When every element is a rate limit by its own code and message, so is the batch
