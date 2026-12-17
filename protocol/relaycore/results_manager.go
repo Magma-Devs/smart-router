@@ -599,6 +599,13 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 				// its status, or under a 2xx is unknown and not counted against the provider.
 				if apiInterface := apiInterfaceOf(protocolMessage); apiInterface == spectypes.APIInterfaceJsonRPC || apiInterface == spectypes.APIInterfaceTendermintRPC {
 					nodeClassified = common.JSONRPCReplyVerdict(nodeClassified, response.RelayResult.StatusCode)
+					// A trace whose replay of the block's own transactions failed on a nonce is the
+					// node's state, not the caller's request, as its sender read it
+					// (common.BlockTraceReplayVerdict, MAG-6020). Filed under the transaction words'
+					// verdict instead, the retried attempt counted as the caller's mistake (C2).
+					if replay := common.BlockTraceReplayVerdict(common.ChainScopeOf(rp.chainID), replyContext.Method, response.RelayResult.StatusCode, jsonRPCErrorCode, checkerMessage); replay != nil {
+						nodeClassified = replay
+					}
 				}
 				// A REST read's reply is read in the chapter's order on top of the router's rows, as
 				// its sender read it (common.RESTReadVerdict, MAG-5254).
