@@ -42,10 +42,10 @@ type failedRelayReply struct {
 	status      int
 	body        []byte
 	contentType string // empty: keep the listener's own Content-Type
-	// contentEncoding is the Content-Encoding body is in: the upstream's own, when the reply forwards
-	// the upstream's bytes as they came (common.ClientFacingError.UpstreamReply). Empty for a body in
-	// no coding.
-	contentEncoding string
+	// encoding is the upstream's own bytes in their Content-Encoding, for a body decoded from them:
+	// sendFailedRelayReply sends them in body's place, with that coding, while body is still the body
+	// they decoded to (common.UpstreamEncoding.Reply, MAG-6466). The zero value sends body as it is.
+	encoding common.UpstreamEncoding
 	// fromUpstream is true when the body is the upstream's answer rather than the router's text.
 	fromUpstream bool
 	// guid, when set, is also sent as Router-Guid, after the relay's own reply headers, so the header
@@ -198,7 +198,8 @@ func withGUIDInErrorData(body []byte, guid string) []byte {
 //     too. The body is not rewritten: no envelope, no added fields, and no GUID (that stays in
 //     the Router-Guid reply header). The router forwards the caller's own request bytes, so the id
 //     in a JSON-RPC body is already the caller's. A body in a content coding goes in that coding,
-//     or decoded when a secret was masked in it (upstreamFailedRelayReply, MAG-6466).
+//     or decoded when anything changed it after it was decoded, a masked secret included, and the
+//     upstream's Retry-After goes with it as it came (upstreamFailedRelayReply, MAG-6466).
 //   - No upstream answered: on GraphQL (noAnswerGraphQL), the router's own 502 or 504 and one
 //     sentence; a shape with no no-answer reply of its own keeps the listener's reply. Masked mode
 //     (ReturnMaskedErrors) masks both: ok is false and the listener sends its masked reply with
@@ -231,18 +232,22 @@ func buildFailedRelayReply(relayResult *common.RelayResult, guid string, shape n
 }
 
 // upstreamFailedRelayReply is the HTTP reply that forwards cf's upstream answer as it came: its
-// status, its Content-Type, and its body in the Content-Encoding it is in, the upstream's own when
-// masking withheld nothing from it and none when the body goes out decoded (rulebook Part I R-A,
-// MAG-6466). A WebSocket frame carries cf.UpstreamBody instead: it has no header to name a coding.
+// status, its Content-Type, its Retry-After as it sent it (rulebook Part I R-A: "Retry-After is
+// always on that list and is forwarded as is"), and its body. The body goes in the upstream's own
+// coding while it is the body as decoded, and decoded otherwise (encoding, MAG-6466). A WebSocket
+// frame carries cf.UpstreamBody instead: it has no header to name a coding.
 func upstreamFailedRelayReply(cf *common.ClientFacingError) failedRelayReply {
-	body, contentEncoding := cf.UpstreamReply()
-	return failedRelayReply{
-		status:          cf.UpstreamStatus,
-		body:            body,
-		contentType:     cf.UpstreamContentType,
-		contentEncoding: contentEncoding,
-		fromUpstream:    true,
+	reply := failedRelayReply{
+		status:       cf.UpstreamStatus,
+		body:         cf.UpstreamBody,
+		contentType:  cf.UpstreamContentType,
+		encoding:     cf.UpstreamEncoding,
+		fromUpstream: true,
 	}
+	if cf.UpstreamRetryAfter != "" {
+		reply.headers = []pairingtypes.Metadata{{Name: fiber.HeaderRetryAfter, Value: cf.UpstreamRetryAfter}}
+	}
+	return reply
 }
 
 // grpcNoAnswerStatus is the router's own gRPC status when no provider answered (MAG-5130):
@@ -292,16 +297,20 @@ func failedRelayStatus(relayResult *common.RelayResult) int {
 // body that came with no Content-Type (httpRelaySpec.untypedReplyContentType), nil for none.
 func sendFailedRelayReply(fiberCtx *fiber.Ctx, reply failedRelayReply, metadata []pairingtypes.Metadata, untyped func(body []byte) string) error {
 	fiberCtx.Status(reply.status)
-	if reply.contentEncoding != "" {
-		// The upstream's bytes in the upstream's coding go with its Content-Encoding (MAG-6466), and
-		// the listener reads them as an encoded reply, as it reads a relayed one (labelUntypedReply).
-		metadata = append(append([]pairingtypes.Metadata(nil), metadata...), pairingtypes.Metadata{Name: fiber.HeaderContentEncoding, Value: reply.contentEncoding})
+	// Decided here, on the body about to be sent: the upstream's own bytes go in its coding only while
+	// the body is still the body they decoded to, so no change made to it on the way here goes out
+	// under a coding its bytes are not in (MAG-6466).
+	body, contentEncoding := reply.encoding.Reply(reply.body)
+	if contentEncoding != "" {
+		// The upstream's bytes in the upstream's coding go with its Content-Encoding, and the listener
+		// reads them as an encoded reply, as it reads a relayed one (labelUntypedReply).
+		metadata = append(append([]pairingtypes.Metadata(nil), metadata...), pairingtypes.Metadata{Name: fiber.HeaderContentEncoding, Value: contentEncoding})
 	}
 	if reply.contentType != "" {
 		fiberCtx.Set(fiber.HeaderContentType, reply.contentType)
 	} else if reply.fromUpstream {
 		var labelled bool
-		if metadata, labelled = labelUntypedReply(fiberCtx, untyped, metadata, reply.body); !labelled {
+		if metadata, labelled = labelUntypedReply(fiberCtx, untyped, metadata, body); !labelled {
 			// The upstream sent no Content-Type and the listener reads none off the body: the body is
 			// not labelled as JSON on the upstream's behalf.
 			fiberCtx.Response().Header.Del(fiber.HeaderContentType)
@@ -314,7 +323,7 @@ func sendFailedRelayReply(fiberCtx *fiber.Ctx, reply failedRelayReply, metadata 
 		// Last, so it wins over a Router-Guid among the relay's own reply headers.
 		metadata = append(append([]pairingtypes.Metadata(nil), metadata...), pairingtypes.Metadata{Name: common.GUID_HEADER_NAME, Value: reply.guid})
 	}
-	return addHeadersAndSendBytes(fiberCtx, metadata, reply.body)
+	return addHeadersAndSendBytes(fiberCtx, metadata, body)
 }
 
 // loggedReply is the reply as the request log records it: capped, and redacted, as any other

@@ -3,6 +3,7 @@ package routersession
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1242,20 +1243,43 @@ type HTTPStatusError struct {
 	// upstream labelled it (MAG-4481). Empty when the upstream sent none.
 	ContentType string
 	// ContentEncoding is the upstream's Content-Encoding, its lines joined as one list, when it names
-	// a coding other than identity, and EncodedBody is then the body as the upstream sent it: a reply
-	// forwards those bytes in that coding when masking withholds nothing from Body. Both are empty for
-	// a body sent in no coding, and for a lone gzip, which the transport inflates before anything
-	// reads it (readHTTPResponseBody).
+	// a coding other than identity, and EncodedBody is then the body as the upstream sent it. Both are
+	// empty for a body sent in no coding, and for a lone gzip, which the transport inflates before
+	// anything reads it (readHTTPResponseBody). A reply forwards EncodedBody only as Encoding says.
 	ContentEncoding string
 	EncodedBody     []byte
-	// BodyUndecodable is set when ContentEncoding names a coding the router does not decode, or the
-	// body does not decode as it says (decodeContentCodings): the body can be neither read nor
-	// masked, so no reply forwards it.
+	// BodyUndecodable is set when the body cannot be read (readNodeBody): ContentEncoding names a
+	// coding the router does not decode on a body that is not JSON as it came, or the body does not
+	// decode as it says, or it decodes past maxDecodedBodyBytes. It can be neither read nor masked,
+	// so no reply forwards it.
 	BodyUndecodable bool
 	// RetryAfter is what a rate-limiting upstream asked for, or 0 when it sent no usable
 	// Retry-After. Read it through common.RetryAfterFrom rather than the field, so a caller
 	// works the same whichever path produced the error.
 	RetryAfter time.Duration
+	// RetryAfterHeader is the upstream's Retry-After as it sent it, for the reply that forwards its
+	// answer (rulebook Part I R-A: forwarded as is). Empty when it sent none.
+	RetryAfterHeader string
+	// encoding is the upstream's body in its coding beside the SHA-256 of Body as decoded from it, set
+	// only when Body was decoded from a coding (Encoding).
+	encoding common.UpstreamEncoding
+}
+
+// Forwardable reports whether a reply may forward the upstream's answer: its status, and its body
+// when the router can read it. An answer whose body it cannot read (BodyUndecodable) is not forwarded,
+// but for a 429: the node's throttle goes back as the node's 429 with its Retry-After whatever its
+// body, the body dropped (rulebook Part I R-K: the router never stamps its own status over a node's
+// throttle; MAG-6466).
+func (e *HTTPStatusError) Forwardable() bool {
+	return !e.BodyUndecodable || e.StatusCode == http.StatusTooManyRequests
+}
+
+// Encoding is the upstream's body as it sent it, in the coding Body was decoded from, with the digest
+// of Body as decoded: a reply forwards those bytes in that coding only while the body it sends is
+// still that body (common.UpstreamEncoding.Reply, MAG-6466). The zero value for a body that was not
+// decoded from a coding: one in no coding, one read as it came, and one the router cannot read.
+func (e *HTTPStatusError) Encoding() common.UpstreamEncoding {
+	return e.encoding
 }
 
 func (e *HTTPStatusError) Error() string {
@@ -1320,23 +1344,28 @@ func (e *HTTPStatusError) Unwrap() error {
 	return &common.RateLimitedError{RetryAfter: e.RetryAfter}
 }
 
-// NewHTTPStatusError builds the error for a 4xx/5xx reply, with ContentType and RetryAfter read
-// from the reply's headers, and the body decoded from its Content-Encoding (MAG-6466). Every
+// NewHTTPStatusError builds the error for a 4xx/5xx reply, with ContentType and the Retry-After read
+// from the reply's headers, and the body read by its Content-Encoding (readNodeBody, MAG-6466). Every
 // producer goes through it, so the error reads the same whichever path saw the status.
 func NewHTTPStatusError(statusCode int, status string, header map[string][]string, body []byte) *HTTPStatusError {
 	retryAfter, _ := common.ParseRetryAfter(header, time.Now())
 	httpErr := &HTTPStatusError{
-		StatusCode:  statusCode,
-		Status:      status,
-		Body:        body,
-		ContentType: http.Header(header).Get("Content-Type"),
-		RetryAfter:  retryAfter,
+		StatusCode:       statusCode,
+		Status:           status,
+		Body:             body,
+		ContentType:      http.Header(header).Get("Content-Type"),
+		RetryAfter:       retryAfter,
+		RetryAfterHeader: http.Header(header).Get("Retry-After"),
 	}
-	if codings := contentCodings(header); len(codings) > 0 {
-		httpErr.ContentEncoding = strings.Join(http.Header(header).Values("Content-Encoding"), ", ")
-		httpErr.EncodedBody = body
-		decoded, err := decodeContentCodings(body, codings)
-		httpErr.Body, httpErr.BodyUndecodable = decoded, err != nil
+	if len(contentCodings(header)) == 0 {
+		return httpErr
+	}
+	httpErr.ContentEncoding = strings.Join(http.Header(header).Values("Content-Encoding"), ", ")
+	httpErr.EncodedBody = body
+	decoded, reading := readNodeBody(header, body)
+	httpErr.Body, httpErr.BodyUndecodable = decoded, reading == readNothing
+	if reading == readDecoded {
+		httpErr.encoding = common.UpstreamEncoding{ContentEncoding: httpErr.ContentEncoding, Body: body, DecodedDigest: sha256.Sum256(decoded)}
 	}
 	return httpErr
 }

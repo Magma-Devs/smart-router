@@ -2,6 +2,7 @@ package routersession
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/http"
@@ -17,9 +18,11 @@ import (
 
 // MAG-6466: a node's error body sent in a content coding is read decoded, so every reading of it
 // (its classification, its records, its masking, its log excerpt) reads the node's text. The bytes
-// as the node sent them and its Content-Encoding are kept for a reply that forwards them. A coding
-// the router does not decode, a body that does not decode as its coding says, and one that decodes
-// past the bound are bodies the router cannot read.
+// as the node sent them and its Content-Encoding are kept for a reply that forwards them, with the
+// digest of the body they decoded to (Encoding). A coding the router does not decode, a body that
+// does not decode as its coding says, and one that decodes past the bound are bodies the router
+// cannot read; but a coding the router does not know on a body that is JSON as it came is read as
+// no coding, and its reply forwards no coding.
 func TestNewHTTPStatusError_DecodesTheBodyFromItsContentEncoding(t *testing.T) {
 	const text = `{"error":"node is syncing"}`
 	brotli := func(body []byte) []byte { return fasthttp.AppendBrotliBytes(nil, body) }
@@ -33,6 +36,8 @@ func TestNewHTTPStatusError_DecodesTheBodyFromItsContentEncoding(t *testing.T) {
 		header string // the Content-Encoding kept; "" for none
 		// undecodable is set when the body cannot be read.
 		undecodable bool
+		// asItCame is set when the body is read as it came, whatever coding the header names.
+		asItCame bool
 	}{
 		{name: "no coding", body: []byte(text)},
 		{name: "identity", lines: []string{"identity"}, body: []byte(text)},
@@ -46,6 +51,9 @@ func TestNewHTTPStatusError_DecodesTheBodyFromItsContentEncoding(t *testing.T) {
 		{name: "names in any case, identity among them", lines: []string{"Identity, BR"}, body: brotli([]byte(text)), header: "Identity, BR"},
 		{name: "an empty body in a coding", lines: []string{"br"}, body: []byte{}, header: "br"},
 		{name: "a coding the router does not decode", lines: []string{"compress"}, body: []byte("\x1f\x9d\x90\x7b\x00"), header: "compress", undecodable: true},
+		{name: "a coding the router does not know, on JSON as it came", lines: []string{"x-custom"}, body: []byte(text), header: "x-custom", asItCame: true},
+		{name: "a coding the router does not know, on a body that is not JSON", lines: []string{"x-custom"}, body: []byte("node is syncing"), header: "x-custom", undecodable: true},
+		{name: "a coding the router decodes, on JSON it does not decode", lines: []string{"br"}, body: []byte(text), header: "br", undecodable: true},
 		{name: "one coding of a stack the router does not decode", lines: []string{"gzip, x-custom"}, body: gzipped([]byte(text)), header: "gzip, x-custom", undecodable: true},
 		{name: "a stack named in the wrong order", lines: []string{"br, gzip"}, body: brotli(gzipped([]byte(text))), header: "br, gzip", undecodable: true},
 		{name: "a body cut short", lines: []string{"br"}, body: []byte("\x1b\x03\x00\xf8"), header: "br", undecodable: true},
@@ -65,31 +73,67 @@ func TestNewHTTPStatusError_DecodesTheBodyFromItsContentEncoding(t *testing.T) {
 			case tc.undecodable:
 				require.Nil(t, got.Body, "a body the router cannot decode is not read")
 				require.Equal(t, tc.body, got.EncodedBody, "the bytes as the node sent them")
+				require.Zero(t, got.Encoding(), "nothing to forward in a coding")
 			case tc.header == "":
 				require.Equal(t, tc.body, got.Body)
 				require.Nil(t, got.EncodedBody, "a body in no coding is kept once")
+				require.Zero(t, got.Encoding())
+			case tc.asItCame:
+				require.Equal(t, tc.body, got.Body, "read as it came")
+				require.Zero(t, got.Encoding(), "forwarded in no coding")
 			case len(tc.body) == 0:
 				require.Empty(t, got.Body)
 			default:
 				require.Equal(t, text, string(got.Body), "the body is read decoded")
 				require.Equal(t, tc.body, got.EncodedBody, "the bytes as the node sent them")
+				require.Equal(t, common.UpstreamEncoding{ContentEncoding: tc.header, Body: tc.body, DecodedDigest: sha256.Sum256([]byte(text))}, got.Encoding())
 			}
+			require.Equal(t, !tc.undecodable, got.Forwardable(), "a 503 is forwarded only when its body can be read")
 		})
 	}
 }
 
 // A 429 is a rate refusal by its status, whatever its body (rulebook Part I C4): one whose body the
-// router cannot decode still holds the endpoint off for the wait it asked for, though its body is
-// never forwarded.
+// router cannot decode still holds the endpoint off for the wait it asked for, and it is forwarded as
+// the node's 429 with its Retry-After as it came, its body dropped.
 func TestNewHTTPStatusError_AnUndecodable429IsStillARateRefusal(t *testing.T) {
 	got := NewHTTPStatusError(http.StatusTooManyRequests, "429 Too Many Requests",
 		http.Header{"Content-Encoding": {"compress"}, "Retry-After": {"7"}}, []byte("\x1f\x9d\x90\x7b\x00"))
 	require.True(t, got.BodyUndecodable)
+	require.True(t, got.Forwardable())
+	require.Equal(t, "7", got.RetryAfterHeader)
 	require.True(t, errors.Is(got, common.StatusCodeError429))
 	require.True(t, common.RefusedForRate(got))
 	retryAfter, ok := common.RetryAfterFrom(got)
 	require.True(t, ok)
 	require.Equal(t, 7*time.Second, retryAfter)
+}
+
+// ReadableBody is the body the senders classify a failed answer by: decoded as NewHTTPStatusError
+// decodes it, and the body as it came under 400 and when the router cannot decode it.
+func TestReadableBody_IsTheBodyNewHTTPStatusErrorReads(t *testing.T) {
+	const text = `{"error":"node is syncing"}`
+	brotli := fasthttp.AppendBrotliBytes(nil, []byte(text))
+	coded := http.Header{"Content-Encoding": {"br"}}
+	for _, tc := range []struct {
+		name        string
+		status      int
+		header      http.Header
+		body        []byte
+		want        []byte
+		wantDecoded bool
+	}{
+		{"a 400 in a coding", http.StatusBadRequest, coded, brotli, []byte(text), true},
+		{"a 503 in a coding", http.StatusServiceUnavailable, coded, brotli, []byte(text), true},
+		{"a 200 in a coding, forwarded as it came", http.StatusOK, coded, brotli, brotli, false},
+		{"a 400 in no coding", http.StatusBadRequest, http.Header{}, []byte(text), []byte(text), false},
+		{"a 400 in a coding the router does not know, JSON as it came", http.StatusBadRequest, http.Header{"Content-Encoding": {"x-custom"}}, []byte(text), []byte(text), false},
+		{"a 400 the router cannot decode", http.StatusBadRequest, http.Header{"Content-Encoding": {"compress"}}, []byte("\x1f\x9d"), []byte("\x1f\x9d"), false},
+	} {
+		got, decoded := ReadableBody(tc.status, tc.header, tc.body)
+		require.Equal(t, string(tc.want), string(got), tc.name)
+		require.Equal(t, tc.wantDecoded, decoded, tc.name)
+	}
 }
 
 // The log excerpt of a node's answer is its decoded text, its secrets withheld, and the line names
@@ -120,8 +164,8 @@ func TestUpstreamAnswerLogAttrs_LogTheDecodedBody(t *testing.T) {
 	require.NotContains(t, logged(plain), "upstream_content_encoding", "a body in no coding names none")
 }
 
-// The bound on a decoded body is the largest reply the router reads into one buffer: a body that
-// decodes to exactly that much is read.
+// The bound on a decoded body is a body the router reads: one that decodes to exactly that much is
+// read, and one byte more is a body the router cannot decode.
 func TestDecodeContentCodings_ABodyAtTheBoundIsRead(t *testing.T) {
 	decoded, err := decodeContentCodings(fasthttp.AppendGzipBytes(nil, make([]byte, maxDecodedBodyBytes)), []string{"gzip"})
 	require.NoError(t, err)

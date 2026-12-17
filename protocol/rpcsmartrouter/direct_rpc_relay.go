@@ -676,7 +676,9 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 
 	// Handle HTTP error status codes. A client's Tendermint GET that the node answered with its
 	// JSON-RPC error is the exception (uriServerErrorIsNodeReply): that 5xx is the node's reply, and
-	// it goes on below to be read by its body, as the same error over POST is.
+	// it goes on below to be read by its body, as the same error over POST is. The check reads the
+	// body as it came: a body in a content coding stays on this path, where it is decoded and masked
+	// before any reply forwards it, and a node's reply is forwarded as it came (MAG-6466).
 	if statusCode >= 500 && !(uriGET && uriServerErrorIsNodeReply(statusCode, responseData)) {
 		utils.FormatDebug("direct RPC request returned server error",
 			utils.LogAttr("endpoint", endpointIdentifier),
@@ -762,9 +764,14 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	// STEP 4: Check response for errors using chainMessage (with actual HTTP status). A batch reply is
 	// walked once for both its verdict and whether an element failed beside a success (MAG-5810,
 	// MAG-5061 item 3); any other reply is read by CheckResponseError alone.
-	hasError, errorMessage, hasFailedBatchElement, isBatch := chainlib.CheckBatchResponse(chainMessage, responseData, statusCode)
+	//
+	// A failed reply is read decoded from its Content-Encoding, as the 5xx above is (rulebook Part I
+	// R-A, MAG-6466), so its verdict is the node's text's. The reply itself keeps the bytes as they
+	// came.
+	readable, _ := routersession.ReadableBody(statusCode, response.Headers, responseData)
+	hasError, errorMessage, hasFailedBatchElement, isBatch := chainlib.CheckBatchResponse(chainMessage, readable, statusCode)
 	if !isBatch {
-		hasError, errorMessage = chainMessage.CheckResponseError(responseData, statusCode)
+		hasError, errorMessage = chainMessage.CheckResponseError(readable, statusCode)
 	}
 	// 401, 402 and 403 are the provider refusing the router, whatever the body holds (rulebook Part
 	// IV, 3.1; MAG-5248 item 1): a node error, read below as such even when the body looks like an
@@ -832,7 +839,7 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 		markUnpairedReply(result, unpaired)
 	} else if hasError {
 		rows := specRowsRequestOf(d.chainID, apiInterfaceOfMessage(chainMessage), chainMessage)
-		classifyJSONRPCNodeErrorWithSpecRows(result, d.chainScope(), rows, statusCode, responseData, errorMessage)
+		classifyJSONRPCNodeErrorWithSpecRows(result, d.chainScope(), rows, statusCode, readable, errorMessage)
 		// A batch reply is read element by element, and its worst element is the attempt's kind
 		// (rulebook Part I R-O; MAG-5248 item 8): the rows above read only the elements' joined text.
 		if !uriGET {
@@ -1234,8 +1241,11 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	}
 
 	// Let the chain message parse domain-specific REST errors (e.g. Cosmos tx errors on HTTP 200)
-	// and say whether the status is a success at all.
-	hasError, errorMessage := chainMessage.CheckResponseError(response.Body, response.StatusCode)
+	// and say whether the status is a success at all. A failed reply is read decoded from its
+	// Content-Encoding (rulebook Part I R-A, MAG-6466), so the rows read the node's text; the reply
+	// keeps the bytes as they came.
+	readable, _ := routersession.ReadableBody(response.StatusCode, response.Headers, response.Body)
+	hasError, errorMessage := chainMessage.CheckResponseError(readable, response.StatusCode)
 	if hasError && errorMessage != "" {
 		utils.FormatDebug("REST response contains error",
 			utils.LogAttr("endpoint", d.logName()),
@@ -1267,7 +1277,7 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	// write's outcome reads the copy as one that may have run. So is a 2xx that is not the node's
 	// answer to a read: an HTML page, or a body that is not JSON where the chain's list reads only
 	// JSON (restMessage.IsNotTheNodesAnswer, MAG-5254). Another provider is asked.
-	notTheNodesAnswer := restMessage.IsNotTheNodesAnswer(response.Body, response.StatusCode)
+	notTheNodesAnswer := restMessage.IsNotTheNodesAnswer(readable, response.StatusCode)
 	var isNodeError bool
 	switch {
 	case response.StatusCode == 429:
@@ -1308,10 +1318,12 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 			rowsVerdict := common.ClassifyReply(d.chainFamily, spectypes.APIInterfaceRest, response.StatusCode, errorMessage)
 			result.ApplyRouterErrorClassification(common.RESTReadVerdict(rowsVerdict, response.StatusCode, notTheNodesAnswer))
 		}
-		actOnSpecRows(result, specRowsRequestOf(d.chainID, spectypes.APIInterfaceRest, chainMessage), response.StatusCode, response.Body, errorMessage)
+		actOnSpecRows(result, specRowsRequestOf(d.chainID, spectypes.APIInterfaceRest, chainMessage), response.StatusCode, readable, errorMessage)
 		// A JSON 500 whose verdict excuses the endpoint, or a 5xx no status row names whose body the
 		// chain's own row reads, is the node's answer, filed by that verdict: the relay path serves it
 		// rather than taking the status as a transport failure (common.ChainClaimsServerErrorReply).
+		// The claim reads the body as it came: a body in a content coding is no JSON so read, and it
+		// stays a failure, whose reply is decoded and masked before it is forwarded (MAG-6466).
 		if common.ChainClaimsServerErrorReply(d.chainFamily, response.StatusCode, response.Body, errorMessage) {
 			result.IsOwnVerdict = true
 			result.IsChainClaimedServerError = true
@@ -1399,8 +1411,11 @@ func (d *DirectRPCRelaySender) sendGraphQLRelay(
 	}
 
 	// One reading of the body for both the verdict and the status the registry files it under: a
-	// read's reply can be megabytes. chainMessage.CheckResponseError is this same method.
-	hasError, errorMessage, classificationStatus, ownClassification := graphqlMessage.ReplyVerdict(response.Body, response.StatusCode)
+	// read's reply can be megabytes. chainMessage.CheckResponseError is this same method. A failed
+	// reply is read decoded from its Content-Encoding (rulebook Part I R-A, MAG-6466); the reply
+	// keeps the bytes as they came.
+	readable, decoded := routersession.ReadableBody(response.StatusCode, response.Headers, response.Body)
+	hasError, errorMessage, classificationStatus, ownClassification := graphqlMessage.ReplyVerdict(readable, response.StatusCode)
 	if hasError && errorMessage != "" {
 		utils.FormatDebug("GraphQL response contains error",
 			utils.LogAttr("endpoint", d.logName()),
@@ -1438,18 +1453,21 @@ func (d *DirectRPCRelaySender) sendGraphQLRelay(
 		},
 		IsNodeError: isNodeError,
 		// A Sui transaction looked up by its digest and answered null (MAG-5121 P6, R23).
-		IsNotFoundAnswer: hasError && graphqlMessage.ReplyIsNotFound(response.Body, response.StatusCode),
+		IsNotFoundAnswer: hasError && graphqlMessage.ReplyIsNotFound(readable, response.StatusCode),
 	}
 	switch {
 	case ownClassification != nil:
-		// Preserve the body verdict from GraphQL's read or chain write rows even under a 5xx.
+		// Preserve the body verdict from GraphQL's read or chain write rows even under a 5xx. A body
+		// decoded from a content coding keeps the verdict, but not the 5xx's serving as the node's
+		// reply (IsOwnVerdict): that reply forwards the bytes as they came, which cannot be masked,
+		// so the 5xx stays a failure, whose reply is decoded and masked (MAG-6466).
 		result.ApplyRouterErrorClassification(ownClassification)
-		result.IsOwnVerdict = true
+		result.IsOwnVerdict = !decoded
 	case hasError:
 		// A write without chain rows is still filed by the shared rows under the status its verdict
 		// stands for (a caller's error as a 400), until the write verdicts land (MAG-5122).
 		result.ApplyNodeErrorClassificationForInterface(d.chainFamily, spectypes.APIInterfaceGraphQL, classificationStatus, errorMessage)
-		actOnSpecRows(result, specRowsRequestOf(d.chainID, spectypes.APIInterfaceGraphQL, chainMessage), response.StatusCode, response.Body, errorMessage)
+		actOnSpecRows(result, specRowsRequestOf(d.chainID, spectypes.APIInterfaceGraphQL, chainMessage), response.StatusCode, readable, errorMessage)
 	}
 
 	utils.FormatTrace("GraphQL request completed",

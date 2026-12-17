@@ -416,7 +416,7 @@ func TestClientFacingFromProtocolError_AnEncodedBodyGoesInItsCodingUnlessMasked(
 	require.Equal(t, http.StatusServiceUnavailable, cf.UpstreamStatus)
 	require.Equal(t, "application/json", cf.UpstreamContentType)
 	require.Equal(t, plain, string(cf.UpstreamBody), "read decoded")
-	body, coding := cf.UpstreamReply()
+	body, coding := cf.UpstreamEncoding.Reply(cf.UpstreamBody)
 	require.Equal(t, wire, body, "forwarded as the node sent it")
 	require.Equal(t, "br", coding)
 
@@ -427,10 +427,62 @@ func TestClientFacingFromProtocolError_AnEncodedBodyGoesInItsCodingUnlessMasked(
 	require.NotContains(t, string(cf.UpstreamBody), "KEY123SECRET")
 	require.Contains(t, string(cf.UpstreamBody), "https://node.example.com/[redacted]", "masked on the decoded body")
 	require.True(t, json.Valid(cf.UpstreamBody))
-	body, coding = cf.UpstreamReply()
+	body, coding = cf.UpstreamEncoding.Reply(cf.UpstreamBody)
 	require.Equal(t, cf.UpstreamBody, body, "forwarded decoded and masked")
 	require.Empty(t, coding, "in no coding")
-	require.Empty(t, cf.UpstreamEncodedBody)
+}
+
+// MAG-6466: the node's bytes go in its coding only while the body the reply sends is, byte for byte,
+// the body they decoded to. A change made after the body was decoded, before the client-facing
+// verdict is built or after it (a request id put back on it, say), sends the changed body decoded, in
+// no coding, so a reply never names a coding its bytes are not in.
+func TestClientFacingFromProtocolError_AnEditedBodyGoesDecoded(t *testing.T) {
+	const plain = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"node is syncing"}}`
+	const restored = `{"jsonrpc":"2.0","id":"caller-7","error":{"code":-32000,"message":"node is syncing"}}`
+	wire := fasthttp.AppendBrotliBytes(nil, []byte(plain))
+
+	// Edited on the decoded error, before the verdict is built.
+	err := encodedUpstream503Err("br", wire)
+	var httpErr *routersession.HTTPStatusError
+	require.True(t, errors.As(err, &httpErr))
+	httpErr.Body = []byte(restored)
+	cf := clientFacingFromProtocolError(err, common.RouterErrorNodeServiceUnavailable)
+	body, coding := cf.UpstreamEncoding.Reply(cf.UpstreamBody)
+	require.Equal(t, restored, string(body), "the edited body, decoded")
+	require.Empty(t, coding)
+
+	// Edited on the verdict, in place, after it was built: the same bytes are not the same body.
+	cf = clientFacingFromProtocolError(encodedUpstream503Err("br", wire), common.RouterErrorNodeServiceUnavailable)
+	copy(cf.UpstreamBody[len(`{"jsonrpc":"2.0","id":`):], "2")
+	body, coding = cf.UpstreamEncoding.Reply(cf.UpstreamBody)
+	require.Equal(t, cf.UpstreamBody, body)
+	require.Contains(t, string(body), `"id":2`)
+	require.Empty(t, coding)
+}
+
+// MAG-6466: the node's Retry-After goes back as it came on the answer the reply forwards (rulebook
+// Part I R-A: "Retry-After is always on that list and is forwarded as is"): a 429's, in either form,
+// and any other status's.
+func TestClientFacingFromProtocolError_CarriesTheRetryAfterAsItCame(t *testing.T) {
+	for _, tc := range []struct {
+		status     int
+		retryAfter string
+	}{
+		{http.StatusTooManyRequests, "7"},
+		{http.StatusTooManyRequests, "Wed, 21 Oct 2026 07:28:00 GMT"},
+		{http.StatusServiceUnavailable, "120"},
+		{http.StatusServiceUnavailable, ""},
+	} {
+		header := http.Header{}
+		if tc.retryAfter != "" {
+			header.Set("Retry-After", tc.retryAfter)
+		}
+		httpErr := routersession.NewHTTPStatusError(tc.status, "", header, []byte(`{"error":"slow down"}`))
+		cf := clientFacingFromProtocolError(common.NewRouterErrorWrapping(common.RouterErrorNodeRateLimited, httpErr), common.RouterErrorNodeRateLimited)
+		require.NotNil(t, cf)
+		require.Equal(t, tc.status, cf.UpstreamStatus)
+		require.Equal(t, tc.retryAfter, cf.UpstreamRetryAfter, "%d %q", tc.status, tc.retryAfter)
+	}
 }
 
 // MAG-6466: a node's answer in a coding the router cannot decode cannot be masked, so it is never
@@ -442,7 +494,7 @@ func TestClientFacingFromProtocolError_AnUndecodableBodyIsNotForwarded(t *testin
 	require.NotNil(t, cf)
 	require.Zero(t, cf.UpstreamStatus, "the node's answer is not forwarded")
 	require.Empty(t, cf.UpstreamBody)
-	require.Empty(t, cf.UpstreamEncodedBody)
+	require.Zero(t, cf.UpstreamEncoding)
 	require.False(t, cf.TimedOut)
 	require.Equal(t, http.StatusBadGateway, NoAnswerStatus(cf))
 	require.Equal(t, common.RouterErrorNodeServiceUnavailable.Code, cf.RouterErrorCode, "the classification still travels")
@@ -456,6 +508,44 @@ func TestClientFacingFromProtocolError_AnUndecodableBodyIsNotForwarded(t *testin
 	timedOut := RelayError{Err: timeoutErr(), RouterError: common.RouterErrorContextDeadline}
 	require.Equal(t, timedOut.Err, replyProtocolError(undecodableErr, []RelayError{undecodableErr, timedOut}).Err,
 		"among the replies the router writes itself, a timeout is the 504")
+}
+
+// undecodable429Err is the error a sender builds for a node's 429 whose body is in a coding the router
+// cannot decode, with the node's Retry-After.
+func undecodable429Err() error {
+	return common.NewRouterErrorWrapping(common.RouterErrorNodeRateLimited, routersession.NewHTTPStatusError(
+		http.StatusTooManyRequests, "429 Too Many Requests",
+		http.Header{"Content-Type": {"application/json"}, "Content-Encoding": {"compress"}, "Retry-After": {"7"}}, []byte("\x1f\x9d\x90\x7b\x00")))
+}
+
+// MAG-6466: a 429 is the node's throttle whatever its body (rulebook Part I C4), and the router never
+// stamps its own status over a node's throttle (R-K; "the best-ranked 429 goes back as is, with its
+// Retry-After"). One whose body the router cannot decode goes back as the node's 429 with its
+// Retry-After and no body, labelled as nothing, and ranks as the throttle it is: above a timeout, a
+// refused connection and an answer the router cannot forward, below an answer of a higher kind.
+func TestClientFacingFromProtocolError_AnUndecodable429IsTheNodes429WithoutItsBody(t *testing.T) {
+	cf := clientFacingFromProtocolError(undecodable429Err(), common.RouterErrorNodeRateLimited)
+	require.NotNil(t, cf)
+	require.Equal(t, http.StatusTooManyRequests, cf.UpstreamStatus)
+	require.Equal(t, "429 Too Many Requests", cf.UpstreamStatusText)
+	require.Equal(t, "7", cf.UpstreamRetryAfter)
+	require.Empty(t, cf.UpstreamBody, "the body is dropped")
+	require.Empty(t, cf.UpstreamContentType, "no body, no type")
+	require.Zero(t, cf.UpstreamEncoding, "no coding")
+
+	throttled := RelayError{Err: undecodable429Err(), RouterError: common.RouterErrorNodeRateLimited}
+	kind, answered := upstreamAnswerKind(throttled)
+	require.True(t, answered)
+	require.Equal(t, kindThrottled, kind)
+	timedOut := RelayError{Err: timeoutErr(), RouterError: common.RouterErrorContextDeadline}
+	refused := RelayError{Err: refusedErr(), RouterError: common.RouterErrorConnectionRefused}
+	undecodable503 := RelayError{Err: encodedUpstream503Err("compress", []byte("\x1f\x9d\x90\x7b\x00")), RouterError: common.RouterErrorNodeServiceUnavailable}
+	for _, other := range []RelayError{timedOut, refused, undecodable503} {
+		require.Equal(t, throttled.Err, replyProtocolError(other, []RelayError{other, throttled}).Err)
+	}
+	answeredFault := RelayError{Err: upstream503Err("node a down"), RouterError: common.RouterErrorNodeServiceUnavailable}
+	require.Equal(t, answeredFault.Err, replyProtocolError(throttled, []RelayError{throttled, answeredFault}).Err,
+		"a fault beats a throttle, as for any 429")
 }
 
 // End to end through the processor: a 503 the router cannot decode next to a 429 it can forward is
@@ -478,21 +568,45 @@ func TestProcessingResult_AnUndecodableAnswerIsNotForwarded(t *testing.T) {
 		require.Equal(t, "quota", string(result.GetClientFacing().UpstreamBody))
 	}
 
-	// Two 429s the router cannot decode are not forwarded either: the attempts were refused for rate,
-	// but no answer can be forwarded, and the router answers as when none answered.
-	undecodable429 := func() error {
-		return common.NewRouterErrorWrapping(common.RouterErrorNodeRateLimited, routersession.NewHTTPStatusError(
-			http.StatusTooManyRequests, "429 Too Many Requests", http.Header{"Content-Encoding": {"compress"}}, []byte("\x1f\x9d\x90\x7b\x00")))
-	}
-	for name, send := range map[string]func() error{"503": undecodable, "429": undecodable429} {
-		rp, _, closer := newTwoProviderProcessor(t)
-		go SendProtocolError(rp, "provider@a", time.Millisecond, send())
-		go SendProtocolError(rp, "provider@b", 2*time.Millisecond, send())
-		waitForBoth(t, rp)
-		result, err := rp.ProcessingResult()
-		closer()
-		require.Error(t, err)
-		require.Equal(t, http.StatusBadGateway, result.StatusCode, name)
-		require.Zero(t, result.GetClientFacing().UpstreamStatus, name)
+	// Two 503s the router cannot decode are not forwarded either: no answer can be forwarded, and the
+	// router answers as when none answered.
+	rp, _, closer := newTwoProviderProcessor(t)
+	go SendProtocolError(rp, "provider@a", time.Millisecond, undecodable())
+	go SendProtocolError(rp, "provider@b", 2*time.Millisecond, undecodable())
+	waitForBoth(t, rp)
+	result, err := rp.ProcessingResult()
+	closer()
+	require.Error(t, err)
+	require.Equal(t, http.StatusBadGateway, result.StatusCode)
+	require.Zero(t, result.GetClientFacing().UpstreamStatus)
+}
+
+// End to end through the processor: 429s the router cannot decode go back as the node's 429 with its
+// Retry-After and no body, and so does one next to a 503 the router cannot decode or a timeout,
+// whichever arrives first.
+func TestProcessingResult_AnUndecodable429IsTheNodes429(t *testing.T) {
+	for name, other := range map[string]func() error{
+		"another undecodable 429": undecodable429Err,
+		"an undecodable 503":      func() error { return encodedUpstream503Err("compress", []byte("\x1f\x9d\x90\x7b\x00")) },
+		"a timeout":               timeoutErr,
+	} {
+		for _, throttleFirst := range []bool{true, false} {
+			throttleDelay, otherDelay := time.Millisecond, 2*time.Millisecond
+			if !throttleFirst {
+				throttleDelay, otherDelay = otherDelay, throttleDelay
+			}
+			rp, _, closer := newTwoProviderProcessor(t)
+			go SendProtocolError(rp, "provider@a", throttleDelay, undecodable429Err())
+			go SendProtocolError(rp, "provider@b", otherDelay, other())
+			waitForBoth(t, rp)
+			result, err := rp.ProcessingResult()
+			closer()
+			require.Error(t, err)
+			require.Equal(t, http.StatusTooManyRequests, result.StatusCode, "%s, 429 first: %v", name, throttleFirst)
+			cf := result.GetClientFacing()
+			require.Equal(t, http.StatusTooManyRequests, cf.UpstreamStatus, name)
+			require.Equal(t, "7", cf.UpstreamRetryAfter, name)
+			require.Empty(t, cf.UpstreamBody, name)
+		}
 	}
 }
