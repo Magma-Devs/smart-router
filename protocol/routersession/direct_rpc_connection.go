@@ -1250,7 +1250,7 @@ type HTTPStatusError struct {
 	EncodedBody     []byte
 	// BodyUndecodable is set when the body cannot be read (readNodeBody): ContentEncoding names a
 	// coding the router does not decode on a body that is not JSON as it came, or the body does not
-	// decode as it says, or it decodes past maxDecodedBodyBytes. It can be neither read nor masked,
+	// decode as it says, or its decode runs past maxDecodedBodyBytes. It can be neither read nor masked,
 	// so no reply forwards it.
 	BodyUndecodable bool
 	// RetryAfter is what a rate-limiting upstream asked for, or 0 when it sent no usable

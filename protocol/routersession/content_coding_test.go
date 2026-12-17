@@ -208,3 +208,82 @@ func TestDecodeContentCodings_StopsPastTheBound(t *testing.T) {
 		require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(len(plain)), "%s: the decode stops at the bound", coding.name)
 	}
 }
+
+// The bound covers the whole decode, across its codings: each coding's output counts against it, and
+// the next coding gets only what is left. A genuine reply in two codings is read; so is one whose two
+// decodes together stay within the bound. One whose two decodes together pass it is not, though each
+// alone decodes to less than the bound, and neither is a coding the codings before it left nothing
+// for.
+func TestDecodeContentCodings_TheBoundCoversTheWholeDecode(t *testing.T) {
+	stored := func(body []byte) []byte {
+		return fasthttp.AppendGzipBytesLevel(nil, body, fasthttp.CompressNoCompression)
+	}
+	brotli := func(body []byte) []byte { return fasthttp.AppendBrotliBytes(nil, body) }
+	gzipThenBr := []string{"gzip", "br"}
+
+	text := []byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid argument 0: hex string has length 3, want 40 for common.Address"}}`)
+	decoded, err := decodeContentCodings(brotli(fasthttp.AppendGzipBytes(nil, text)), gzipThenBr)
+	require.NoError(t, err, "a genuine reply in gzip then br")
+	require.Equal(t, text, decoded)
+
+	for _, c := range []struct {
+		name   string
+		plain  int
+		within bool
+	}{
+		{"two decodes that together stay within the bound", maxDecodedBodyBytes/2 - 1024, true},
+		{"two decodes that together pass the bound", maxDecodedBodyBytes/2 + 1024, false},
+	} {
+		plain := make([]byte, c.plain)
+		inner := stored(plain)
+		require.Less(t, len(inner), maxDecodedBodyBytes, "%s: each coding alone decodes to less than the bound", c.name)
+		require.Equal(t, c.within, len(inner)+len(plain) <= maxDecodedBodyBytes, "%s: setup", c.name)
+		decoded, err := decodeContentCodings(brotli(inner), gzipThenBr)
+		if c.within {
+			require.NoError(t, err, c.name)
+			require.Len(t, decoded, len(plain), c.name)
+			continue
+		}
+		require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge, c.name)
+	}
+
+	// A gzip stream exactly the bound long, in br: decoding the br leaves nothing for the gzip, which
+	// is not decoded at all, as the decoders would read a limit of nothing left as no limit.
+	size := maxDecodedBodyBytes
+	exactly := stored(make([]byte, size))
+	for tries := 0; len(exactly) != maxDecodedBodyBytes; tries++ {
+		require.Less(t, tries, 8, "setup: a stored gzip stream the bound long")
+		size -= len(exactly) - maxDecodedBodyBytes
+		exactly = stored(make([]byte, size))
+	}
+	_, err = decodeContentCodings(brotli(exactly), gzipThenBr)
+	require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge, "a coding with nothing left of the bound")
+}
+
+// Thousands of codings, each decoding to less than the bound but together far past it, stop once
+// their output passes the bound: decoding every one would produce, and allocate, at least the sum of
+// their outputs, and the decode allocates a small part of that.
+func TestDecodeContentCodings_ManyCodingsStopAtTheBound(t *testing.T) {
+	const codingCount = 4000
+	body := []byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"header not found"}}`)
+	codings := make([]string, codingCount)
+	var produced uint64 // what decoding every coding would produce
+	for i := range codings {
+		codings[i] = "gzip"
+		produced += uint64(len(body))
+		body = fasthttp.AppendGzipBytesLevel(nil, body, fasthttp.CompressNoCompression)
+	}
+	require.Less(t, len(body), maxDecodedBodyBytes, "setup: each coding alone decodes to less than the bound")
+
+	// The first decode fills the decoder pools, as a router that has decoded one answer has.
+	_, err := decodeContentCodings(body, codings)
+	require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err = decodeContentCodings(body, codings)
+	runtime.ReadMemStats(&after)
+	require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
+	allocated := after.TotalAlloc - before.TotalAlloc
+	require.Less(t, allocated, produced, "the decode stops at the bound: %d bytes allocated, %d produced by every coding", allocated, produced)
+}

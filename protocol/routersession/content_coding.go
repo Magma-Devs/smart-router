@@ -13,12 +13,15 @@ import (
 // errContentCodingNotDecoded is a content coding the router does not decode.
 var errContentCodingNotDecoded = errors.New("content coding the router does not decode")
 
-// maxDecodedBodyBytes bounds a node's error body decoded from its Content-Encoding: the decoder
-// stops one byte past it, and a body that decodes past it is one the router cannot decode. The
-// decoded body is held whole, to be read and masked, so the bound sets what one failed answer can
-// cost. 1 MiB is far above the failed answers seen in production, a few KiB at most, and it holds
-// a large batch's array of errors (a thousand elements of about 120 bytes); it is below the 4 MiB
-// a listener decodes of a request's body (fiber.DefaultBodyLimit, chainlib's decodeRequestBody).
+// maxDecodedBodyBytes bounds what the router decodes of a node's error body from its
+// Content-Encoding. The bound covers the whole decode, across its codings: every coding's output
+// counts against it, each coding decodes only what the codings decoded before it left, and a body
+// whose decode runs past the bound is one the router cannot decode (the decoder stops one byte past
+// what is left). However many codings a header names, one failed answer's decode produces no more
+// than the bound. 1 MiB is far above the failed answers seen in production, a few KiB at most, and
+// it holds a large batch's array of errors (a thousand elements of about 120 bytes); it is below
+// the 4 MiB a listener decodes of a request's body (fiber.DefaultBodyLimit, chainlib's
+// decodeRequestBody).
 const maxDecodedBodyBytes = 1 << 20
 
 // contentCodings is the content codings header's Content-Encoding names, in the order the upstream
@@ -40,27 +43,35 @@ func contentCodings(header http.Header) []string {
 // 9110 8.4). The router decodes the codings it reads in a request body (decodeRequestBody in
 // chainlib), gzip (x-gzip), deflate and br (brotli), and zstd, each with the decoder the router
 // already links: the web framework's. An empty body is empty in any coding. Any other coding, a body
-// that does not decode as its coding says, and one that decodes past maxDecodedBodyBytes, is an
-// error; the decoder stops one byte past the bound.
+// that does not decode as its coding says, and one whose decode runs past maxDecodedBodyBytes, is an
+// error. The bound covers the whole decode, across its codings: each coding's output counts against
+// it, and the next coding gets only what is left, its decoder stopping one byte past that.
 func decodeContentCodings(body []byte, codings []string) ([]byte, error) {
 	decoded := body
+	// left is what the rest of the decode may still produce. The decoders read a limit of 0 as none,
+	// so a coding with nothing left to produce is past the bound before it is decoded.
+	left := maxDecodedBodyBytes
 	for i := len(codings) - 1; i >= 0 && len(decoded) > 0; i-- {
+		if left <= 0 {
+			return nil, fmt.Errorf("decoding %s: %w", codings[i], fasthttp.ErrBodyTooLarge)
+		}
 		var err error
 		switch codings[i] {
 		case "gzip", "x-gzip":
-			decoded, err = fasthttp.AppendGunzipBytesWithLimit(nil, decoded, maxDecodedBodyBytes)
+			decoded, err = fasthttp.AppendGunzipBytesWithLimit(nil, decoded, left)
 		case "deflate":
-			decoded, err = fasthttp.AppendInflateBytesWithLimit(nil, decoded, maxDecodedBodyBytes)
+			decoded, err = fasthttp.AppendInflateBytesWithLimit(nil, decoded, left)
 		case "br", "brotli":
-			decoded, err = fasthttp.AppendUnbrotliBytesWithLimit(nil, decoded, maxDecodedBodyBytes)
+			decoded, err = fasthttp.AppendUnbrotliBytesWithLimit(nil, decoded, left)
 		case "zstd":
-			decoded, err = fasthttp.AppendUnzstdBytesWithLimit(nil, decoded, maxDecodedBodyBytes)
+			decoded, err = fasthttp.AppendUnzstdBytesWithLimit(nil, decoded, left)
 		default:
 			err = errContentCodingNotDecoded
 		}
 		if err != nil {
 			return nil, fmt.Errorf("decoding %s: %w", codings[i], err)
 		}
+		left -= len(decoded)
 	}
 	return decoded, nil
 }
@@ -77,7 +88,7 @@ const (
 	// readDecoded: the body is decoded from the codings the header names.
 	readDecoded
 	// readNothing: the body cannot be read. It names a coding the router does not decode, or it does
-	// not decode as its codings say, or it decodes past maxDecodedBodyBytes.
+	// not decode as its codings say, or its decode runs past maxDecodedBodyBytes.
 	readNothing
 )
 
