@@ -215,7 +215,7 @@ func TestConvertHTTPHeadersToMetadata_JoinsTheLinesOfContentEncoding(t *testing.
 // body: the router never stamps its own status over a node's throttle (R-K). A coding the router does
 // not know on a body that is JSON as it came is read as none, and the body goes back with no coding.
 // A JSON 503 in a coding stays a failed answer, decoded and masked: the check that serves a JSON 5xx
-// as the node's own reply reads the bytes as they came, and served so it would go out unmasked.
+// as the node's own reply reads the bytes as they came.
 func TestRESTListener_AFailedAnswerKeepsItsRetryAfter(t *testing.T) {
 	rand.InitRandomSeed()
 	const rateLimited = `{"code":8,"message":"rate limited"}`
