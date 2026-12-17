@@ -217,18 +217,33 @@ func TestConvertHTTPHeadersToMetadata_JoinsTheLinesOfContentEncoding(t *testing.
 // A 429 whose body the router cannot decode goes back as the node's 429 with its Retry-After and no
 // body: the router never stamps its own status over a node's throttle (R-K). A coding the router does
 // not know on a body that is JSON as it came is read as none, and the body goes back with no coding.
+// A JSON 503 in a coding stays a failed answer, decoded and masked: the check that serves a JSON 5xx
+// as the node's own reply reads the bytes as they came, and served so it would go out unmasked.
 func TestRESTListener_AFailedAnswerKeepsItsRetryAfter(t *testing.T) {
 	rand.InitRandomSeed()
 	const rateLimited = `{"code":8,"message":"rate limited"}`
+	const leaking = `{"code":14,"message":"node is joining the network: https://node.example/v2/0123456789abcdef0123456789abcdef"}`
 	replies := map[string]untypedNodeReply{
-		"429-br": {status: http.StatusTooManyRequests, body: string(fasthttp.AppendBrotliBytes(nil, []byte(rateLimited))),
-			headers: map[string][]string{"Content-Type": {"application/json"}, "Content-Encoding": {"br"}, "Retry-After": {"7"}}},
-		"429-compress": {status: http.StatusTooManyRequests, body: "\x1f\x9d\x90\x6e\x00",
-			headers: map[string][]string{"Content-Type": {"application/json"}, "Content-Encoding": {"compress"}, "Retry-After": {"Wed, 21 Oct 2026 07:28:00 GMT"}}},
-		"503-text": {status: http.StatusServiceUnavailable, body: "node is busy",
-			headers: map[string][]string{"Content-Type": {"text/plain"}, "Retry-After": {"120"}}},
-		"502-x-custom-json": {status: http.StatusBadGateway, body: `{"error":"upstream is down"}`,
-			headers: map[string][]string{"Content-Type": {"application/json"}, "Content-Encoding": {"x-custom"}}},
+		"429-br": {
+			status: http.StatusTooManyRequests, body: string(fasthttp.AppendBrotliBytes(nil, []byte(rateLimited))),
+			headers: map[string][]string{"Content-Type": {"application/json"}, "Content-Encoding": {"br"}, "Retry-After": {"7"}},
+		},
+		"429-compress": {
+			status: http.StatusTooManyRequests, body: "\x1f\x9d\x90\x6e\x00",
+			headers: map[string][]string{"Content-Type": {"application/json"}, "Content-Encoding": {"compress"}, "Retry-After": {"Wed, 21 Oct 2026 07:28:00 GMT"}},
+		},
+		"503-text": {
+			status: http.StatusServiceUnavailable, body: "node is busy",
+			headers: map[string][]string{"Content-Type": {"text/plain"}, "Retry-After": {"120"}},
+		},
+		"502-x-custom-json": {
+			status: http.StatusBadGateway, body: `{"error":"upstream is down"}`,
+			headers: map[string][]string{"Content-Type": {"application/json"}, "Content-Encoding": {"x-custom"}},
+		},
+		"503-br-json-secret": {
+			status: http.StatusServiceUnavailable, body: string(fasthttp.AppendBrotliBytes(nil, []byte(leaking))),
+			headers: map[string][]string{"Content-Type": {"application/json"}, "Content-Encoding": {"br"}, "Retry-After": {"120"}},
+		},
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -280,6 +295,7 @@ func TestRESTListener_AFailedAnswerKeepsItsRetryAfter(t *testing.T) {
 		{reply: "429-compress", wantBody: "", wantRetryAfter: []string{"Wed, 21 Oct 2026 07:28:00 GMT"}},
 		{reply: "503-text", wantBody: "node is busy", wantRetryAfter: []string{"120"}},
 		{reply: "502-x-custom-json", wantBody: `{"error":"upstream is down"}`},
+		{reply: "503-br-json-secret", wantBody: utils.RedactSecrets(leaking), wantRetryAfter: []string{"120"}},
 	} {
 		t.Run(tc.reply, func(t *testing.T) {
 			// A 429 holds the node off (docs/RATE-LIMIT-HOLDOFF.md): each case asks a node no earlier
@@ -352,21 +368,24 @@ func TestCustomerOutcome_AnUndecodableAnswerIsCountedAsTheReplyTheClientGot(t *t
 // senderVerdict is what a sender files a reply under: the flags its verdict sets, and whether its
 // interface's own rows read the body (IsOwnVerdict).
 type senderVerdict struct {
-	nodeError, nonRetryable, rateLimited, dataScope, capability, atFault, ownVerdict bool
+	nodeError, nonRetryable, unsupported, rateLimited, dataScope, capability, atFault, ownVerdict bool
+	unscored                                                                                      common.UnscoredReply
 }
 
 func senderVerdictOf(result *common.RelayResult) senderVerdict {
 	return senderVerdict{
-		nodeError: result.IsNodeError, nonRetryable: result.IsNonRetryable, rateLimited: result.IsRateLimited,
-		dataScope: result.IsDataScope, capability: result.IsNodeCapability, atFault: result.IsNodeAtFault, ownVerdict: result.IsOwnVerdict,
+		nodeError: result.IsNodeError, nonRetryable: result.IsNonRetryable, unsupported: result.IsUnsupportedMethod,
+		rateLimited: result.IsRateLimited, dataScope: result.IsDataScope, capability: result.IsNodeCapability,
+		atFault: result.IsNodeAtFault, unscored: result.Unscored, ownVerdict: result.IsOwnVerdict,
 	}
 }
 
 // TestDirectRPCRelaySender_AFailedReplyIsClassifiedByItsDecodedBody (MAG-6466): a node's failed reply
 // in a content coding is classified by its decoded body on every HTTP interface, so it files the
-// verdict the same reply files in no coding, and the reply keeps the bytes as they came. A GraphQL
-// 5xx whose own rows read the decoded body keeps their verdict but is not served as the node's reply
-// (IsOwnVerdict): served so, the bytes would go out as they came, where no masking can read them.
+// verdict the same reply files in no coding, and the reply keeps the bytes as they came. A 5xx whose
+// own rows read the decoded body, a GraphQL one or a REST 500 the chain claims, keeps their verdict
+// but is not served as the node's reply (IsOwnVerdict): served so, the bytes would go out as they
+// came, where no masking can read them.
 func TestDirectRPCRelaySender_AFailedReplyIsClassifiedByItsDecodedBody(t *testing.T) {
 	ctx := context.Background()
 	eth := ethJsonRPCParser(t)
@@ -375,6 +394,11 @@ func TestDirectRPCRelaySender_AFailedReplyIsClassifiedByItsDecodedBody(t *testin
 	require.NoError(t, err)
 	if closeCosmos != nil {
 		t.Cleanup(closeCosmos)
+	}
+	cosmosRead := func(t *testing.T) chainlib.ChainMessage {
+		message, err := cosmos.ParseMsg(untypedReplyPath, nil, http.MethodGet, nil, extensionslib.ExtensionInfo{})
+		require.NoError(t, err)
+		return message
 	}
 	sui := outcomeSuiGraphQLReadParser(t)
 	const graphQLRead = `{"query":"{ chainIdentifier }"}`
@@ -400,15 +424,12 @@ func TestDirectRPCRelaySender_AFailedReplyIsClassifiedByItsDecodedBody(t *testin
 			want: senderVerdict{nodeError: true, nonRetryable: true},
 		},
 		{
-			name: "REST, a caller's mistake under a 400",
-			message: func(t *testing.T) chainlib.ChainMessage {
-				message, err := cosmos.ParseMsg(untypedReplyPath, nil, http.MethodGet, nil, extensionslib.ExtensionInfo{})
-				require.NoError(t, err)
-				return message
-			},
-			family: common.ChainFamilyCosmosSDK, status: http.StatusBadRequest,
-			body: `{"code":3,"message":"invalid denom: 1uatom","details":[]}`,
-			want: senderVerdict{nodeError: true, nonRetryable: true},
+			name:    "REST, a caller's mistake the chain claims under a 500",
+			message: cosmosRead,
+			family:  common.ChainFamilyCosmosSDK, status: http.StatusInternalServerError,
+			body:        `{"code":2,"message":"decoding bech32 failed: invalid checksum","details":[]}`,
+			want:        senderVerdict{nodeError: true, nonRetryable: true, ownVerdict: true},
+			wantEncoded: &senderVerdict{nodeError: true, nonRetryable: true},
 		},
 		{
 			name: "GraphQL, a caller's mistake under a 503",
