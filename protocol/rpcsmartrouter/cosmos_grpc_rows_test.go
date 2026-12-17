@@ -102,6 +102,7 @@ func TestGRPCWriteReplyOutcome_CosmosList(t *testing.T) {
 			"codespace sdk code 32: account sequence mismatch, expected 7, got 6: incorrect account sequence",
 			cosmosNotReady, "codespace blob code 11110: the blob module's own refusal", "codespace sdk code 2: tx parse errors",
 			"codespace sdk code 5: insufficient funds: 1utia is smaller than 2utia", "codespace sdk code 19: tx already in mempool",
+			"codespace sdk code 4: unauthorized: signature verification failed",
 		} {
 			if code == codes.Unknown && strings.HasPrefix(message, "codespace sdk code 2: tx parse error:") {
 				continue
@@ -238,6 +239,7 @@ func TestSendGRPCRelay_CosmosDecodeRefusal(t *testing.T) {
 		{"codespace sdk code 32: account sequence mismatch, expected 7, got 6: incorrect account sequence", true},
 		{"codespace sdk code 5: insufficient funds: 1utia is smaller than 2utia", false},
 		{"codespace sdk code 19: tx already in mempool", false},
+		{"codespace sdk code 4: unauthorized: signature verification failed", false},
 		{"codespace blob code 11110: the blob module's own refusal", false},
 		{"codespace blob code 11: the blob module's code 11", false},
 		{"codespace sdk code 2: tx parse errors", false},
