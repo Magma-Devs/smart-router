@@ -7794,6 +7794,11 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 	// A write copy the chain's write rows read as run is excluded too, whatever its status (MAG-4909
 	// W1, W2): it is the write's answer, and failing it here would turn a transaction that ran into an
 	// unknown outcome.
+	//
+	// Each of these readings decides which way the reply goes, and reads the body as it came, as the
+	// senders' verdict on a status that does not fail here does (routersession.ReadDecodedUnder). A
+	// body in a content coding is no JSON so read, so its 5xx fails here, and the client gets its
+	// answer from the failed-relay path (clientFacingFromProtocolError, rulebook Part I R-A, MAG-6466).
 	statusCode := result.StatusCode
 	carriesNodeReply := result.IsNodeError && (result.IsOwnVerdict || rpcInterfaceMessages.ServerErrorIsNodeReply(statusCode, result.Reply.GetData()))
 	failsByStatus := (statusCode >= 500 && statusCode != http.StatusNotImplemented && !carriesNodeReply) || statusCode == 429
@@ -9211,12 +9216,12 @@ func isUnscoredRelayOutcome(err error, relayResult *common.RelayResult) bool {
 }
 
 // httpStatusRelayError is the error relayInnerDirect fails a relay with when the upstream
-// answered a >=500/429 status. It carries the upstream's answer (status, body, Content-Type) so
-// the client can be given it as is when the relay fails (MAG-4481); Error() is one canonical text
-// per status, so the classification is the same as for the plain "HTTP <code>" this used to be. A
-// 429 unwraps to the typed sentinel with the upstream's Retry-After attached, so
-// errors.Is(err, common.StatusCodeError429) and common.RetryAfterFrom read the same on the relay
-// path as on every other transport.
+// answered a >=500/429 status. It carries the upstream's answer (status, body, Content-Type,
+// Content-Encoding) so the client can be given it as is when the relay fails (MAG-4481, MAG-6466);
+// Error() is one canonical text per status, so the classification is the same as for the plain
+// "HTTP <code>" this used to be. A 429 unwraps to the typed sentinel with the upstream's
+// Retry-After attached, so errors.Is(err, common.StatusCodeError429) and common.RetryAfterFrom read
+// the same on the relay path as on every other transport.
 func httpStatusRelayError(statusCode int, reply *pairingtypes.RelayReply) error {
 	header := http.Header{}
 	if reply != nil {
@@ -9224,15 +9229,7 @@ func httpStatusRelayError(statusCode int, reply *pairingtypes.RelayReply) error 
 			header.Add(md.Name, md.Value)
 		}
 	}
-	httpErr := &routersession.HTTPStatusError{
-		StatusCode:  statusCode,
-		Body:        reply.GetData(),
-		ContentType: header.Get("Content-Type"),
-	}
-	if statusCode == http.StatusTooManyRequests {
-		httpErr.RetryAfter, _ = common.ParseRetryAfter(header, time.Now())
-	}
-	return httpErr
+	return routersession.NewHTTPStatusError(statusCode, "", header, reply.GetData())
 }
 
 // identifiedNodeError reports whether a reply carries router-identified-node-error: the header says

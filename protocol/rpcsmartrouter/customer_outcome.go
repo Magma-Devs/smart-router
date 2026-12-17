@@ -305,7 +305,9 @@ func outcomeOfFailedRelay(in relayEndInput, end *relayEnd) customerOutcome {
 // Part I R-K's order (C2 > C3 > C5 and unknown > C4 > C6), which is the answer the client is shown
 // when no node answer was forwarded, and that answer's verdict; answered is false when no upstream
 // answered with one. verdictOf is what each attempt's answer is classified as
-// (upstreamAnswerVerdict).
+// (upstreamAnswerVerdict). An answer whose body the router cannot decode is not one the client is
+// shown (relayEndAttempt.unforwardable): the client got the router's own reply in its place, and it is
+// counted as that reply is (MAG-6466).
 func bestUpstreamAnswerClass(attempts relayEndAttempts, verdictOf func(*relayEndAttempt) *common.RouterError) (best relaycore.AnswerClass, verdict *common.RouterError, answered bool) {
 	rank := map[relaycore.AnswerClass]int{
 		relaycore.AnswerClassRefusesUs:      0,
@@ -317,7 +319,7 @@ func bestUpstreamAnswerClass(attempts relayEndAttempts, verdictOf func(*relayEnd
 	}
 	for i := range attempts {
 		attempt := &attempts[i]
-		if !attempt.transport || attempt.statusCode < 400 {
+		if !attempt.transport || attempt.statusCode < 400 || attempt.unforwardable {
 			continue
 		}
 		attemptVerdict := verdictOf(attempt)

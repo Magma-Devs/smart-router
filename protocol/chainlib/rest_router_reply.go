@@ -149,12 +149,7 @@ func restFailedRelayReplyOf(relayResult *common.RelayResult, err error, guid str
 		return refusal.failedRelayReply(guid)
 	}
 	if cf := relayResult.GetClientFacing(); cf != nil && cf.UpstreamStatus != 0 {
-		return failedRelayReply{
-			status:       cf.UpstreamStatus,
-			body:         cf.UpstreamBody,
-			contentType:  cf.UpstreamContentType,
-			fromUpstream: true,
-		}
+		return upstreamFailedRelayReply(cf)
 	}
 	return restRouterReplyFor(relayResult, err).failedRelayReply(guid)
 }

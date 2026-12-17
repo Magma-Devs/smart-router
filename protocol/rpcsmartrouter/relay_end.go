@@ -147,8 +147,12 @@ type relayEndAttempt struct {
 	contentHash [32]byte // the success's ResponseHash, zero when nothing was hashed
 	statusCode  int      // the reply's HTTP status, which a GraphQL write's rows read beside its body
 	statusBody  []byte   // the body of an upstream's error status on a transport attempt (a gateway's 503), read the same way
-	routerError *common.RouterError
-	transport   bool // a protocol error: no node reply came back
+	// unforwardable: the upstream's error status came with a body the router cannot decode, which no
+	// reply forwards, and the client got the router's own answer instead
+	// (routersession.HTTPStatusError.Forwardable; a 429 is forwarded whatever its body, MAG-6466).
+	unforwardable bool
+	routerError   *common.RouterError
+	transport     bool // a protocol error: no node reply came back
 	// redirectNotFollowed: the attempt ended on a redirect the REST sender did not follow
 	// (routersession.ErrRedirectNotFollowed). On a write it may have run (MAG-6236).
 	redirectNotFollowed bool
@@ -997,6 +1001,7 @@ func relayEndProtocolErrorAttempt(protocolError relaycore.RelayError, ranOutOfRo
 	if errors.As(protocolError.Err, &httpErr) {
 		attempt.statusCode = httpErr.StatusCode
 		attempt.statusBody = httpErr.Body
+		attempt.unforwardable = !httpErr.Forwardable()
 	}
 	attempt.redirectNotFollowed = errors.Is(protocolError.Err, routersession.ErrRedirectNotFollowed)
 	// The router gave up on the request before it reached the upstream (requestNeverSent): no
