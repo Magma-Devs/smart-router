@@ -23,17 +23,21 @@ import (
 //
 //	UNKNOWN  codespace sdk code 2: tx parse error: invalid length; proto: invalid field number
 //
-// The list reads that status alone: UNKNOWN, opening with the SDK's codespace and a code above 0. Its
-// verdict is the refusal rows' for that codespace and code (common.CosmosTxRefusalVerdict), the verdict
-// a coded refusal gets. Its outcome:
-//   - ErrTxDecode (sdk 2, "tx parse error") is rejected: bytes that do not decode as a transaction
-//     ran on no node.
-//   - Any other code may have run, as an UNKNOWN status did before the list. celestia-app's other
-//     answers of this kind (a blob transaction's checks, under other codespaces and codes) were not
-//     probed.
+// The list reads two kinds of that status, UNKNOWN and opening with the SDK's codespace and code:
+//   - ErrTxDecode (sdk 2, "tx parse error"): CHAIN_TX_REJECTED, the verdict a coded decode refusal
+//     gets, and rejected: bytes that do not decode as a transaction ran on no node.
+//   - A code one of the refusal rows names (common.CosmosTxNamedRefusalVerdict: sdk 4, 5, 9, 11, 13,
+//     19, 20, 21 and 32): that row's verdict, the one a coded refusal with the same code gets. It may
+//     have run, as an UNKNOWN status did before the list.
 //
-// Every other status, and an UNKNOWN in any other words, is not the list's (known false): the status
-// table reads it, as it did before.
+// Any other code, of any codespace, is not the list's. The SDK builds the same status for an error
+// that is no refusal of the transaction: its gRPC server makes a query context before BroadcastTx
+// runs, and a node with no block yet fails that with sdk 26, "invalid height: <app> is not ready;
+// please wait for first block". celestia-app's blob transaction checks, under other codespaces, were
+// not probed.
+//
+// Every status the list does not read (known false), any status but UNKNOWN included, is the status
+// table's, as it was before the list.
 var cosmosGRPCRows = grpcChainRows{
 	writeMethod: CosmosGRPCBroadcastMethod,
 	writeCopy:   cosmosGRPCWriteCopy,
@@ -50,20 +54,20 @@ func cosmosGRPCWriteCopy(code uint32, message string) (GRPCWriteCopy, bool) {
 	if codes.Code(code) != codes.Unknown {
 		return GRPCWriteCopy{}, false
 	}
+	if cosmosTxDecodeRefusal.MatchString(message) {
+		return GRPCWriteCopy{Outcome: GRPCWriteRejected, Verdict: common.RouterErrorChainTxRejected}, true
+	}
 	lead := cosmosSDKStatusLead.FindStringSubmatch(message)
 	if lead == nil {
 		return GRPCWriteCopy{}, false
 	}
 	sdkCode, err := strconv.ParseUint(lead[2], 10, 32)
-	if err != nil || sdkCode == 0 {
+	if err != nil {
 		return GRPCWriteCopy{}, false
 	}
-	reading := GRPCWriteCopy{
-		Outcome: GRPCWriteMayHaveRun,
-		Verdict: common.CosmosTxRefusalVerdict(lead[1], uint32(sdkCode), message[len(lead[0]):]),
+	verdict, named := common.CosmosTxNamedRefusalVerdict(lead[1], uint32(sdkCode), message[len(lead[0]):])
+	if !named {
+		return GRPCWriteCopy{}, false
 	}
-	if cosmosTxDecodeRefusal.MatchString(message) {
-		reading.Outcome = GRPCWriteRejected
-	}
-	return reading, true
+	return GRPCWriteCopy{Outcome: GRPCWriteMayHaveRun, Verdict: verdict}, true
 }

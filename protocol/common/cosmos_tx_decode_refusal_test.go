@@ -111,26 +111,31 @@ func TestCosmosTxDecodeRefusalHeldFromAWriteUnderAStatus(t *testing.T) {
 	require.False(t, WriteAnswerHeldUnderAStatus(nil, -32603, message))
 }
 
-// A refusal read from its parts (CosmosTxRefusalVerdict, the Cosmos SDK's gRPC list) gets the verdict
-// a coded refusal with the same codespace, code and log gets from the registry, on every chain and
-// transport the coded readers run on.
-func TestCosmosTxRefusalVerdictIsTheCodedRefusals(t *testing.T) {
-	for _, codespace := range []string{"sdk", "module", ""} {
-		for code := uint32(1); code <= 41; code++ {
-			for _, log := range []string{"", "tx parse error: invalid length", "account sequence mismatch, expected 7, got 6"} {
+// A refusal read from its parts (CosmosTxNamedRefusalVerdict, the Cosmos SDK's gRPC list) gets the
+// verdict a coded refusal with the same codespace, code and log gets from the registry, on every chain
+// and transport the coded readers run on, when a row names its code. Every other code is the
+// catch-all's there, and the function declines it.
+func TestCosmosTxNamedRefusalVerdictIsTheCodedRefusals(t *testing.T) {
+	for _, codespace := range []string{"sdk", "module", "blob", ""} {
+		for code := uint32(0); code <= 41; code++ {
+			for _, log := range []string{"", "tx parse error: invalid length", "invalid height: simapp is not ready; please wait for first block"} {
 				message := CosmosTxRefusalMessage(codespace, code, log)
-				got := CosmosTxRefusalVerdict(codespace, code, log)
-				require.NotNil(t, got)
+				got, named := CosmosTxNamedRefusalVerdict(codespace, code, log)
 				for _, family := range []ChainFamily{ChainFamilyCosmosSDK, ChainFamilyUnknown, ChainFamilyEVM} {
 					for _, transport := range []TransportType{TransportGRPC, TransportJsonRPC} {
-						require.Same(t, ClassifyError(nil, family, transport, 0, message), got, "%s on %s/%s", message, family, transport)
+						coded := ClassifyError(nil, family, transport, 0, message)
+						if !named {
+							require.Nil(t, got, message)
+							require.Same(t, RouterErrorChainTxRejected, coded, "%s on %s/%s: only the catch-all reads it", message, family, transport)
+							continue
+						}
+						require.Same(t, coded, got, "%s on %s/%s", message, family, transport)
 					}
 				}
 			}
 		}
 	}
 	for code, want := range map[uint32]*RouterError{
-		2:  RouterErrorChainTxRejected,
 		4:  RouterErrorChainInvalidSignature,
 		5:  RouterErrorChainInsufficientFunds,
 		9:  RouterErrorChainAccountNotFound,
@@ -141,7 +146,18 @@ func TestCosmosTxRefusalVerdictIsTheCodedRefusals(t *testing.T) {
 		21: RouterErrorChainTxTooLarge,
 		32: RouterErrorChainInvalidSequence,
 	} {
-		require.Same(t, want, CosmosTxRefusalVerdict("sdk", code, ""), "sdk %d", code)
-		require.Same(t, RouterErrorChainTxRejected, CosmosTxRefusalVerdict("module", code, ""), "a module's code %d is the catch-all's", code)
+		got, named := CosmosTxNamedRefusalVerdict("sdk", code, "")
+		require.True(t, named, "sdk %d", code)
+		require.Same(t, want, got, "sdk %d", code)
+		_, named = CosmosTxNamedRefusalVerdict("module", code, "")
+		require.False(t, named, "a module's code %d is the catch-all's", code)
+	}
+	for _, code := range []uint32{0, 2, 18, 26} {
+		_, named := CosmosTxNamedRefusalVerdict("sdk", code, "")
+		require.False(t, named, "sdk %d: the decode refusal, an invalid request and a node with no block are no named row's", code)
+	}
+	require.Len(t, cosmosTxRefusalRows, len(cosmosTxNamedRefusalRows)+1, "the refusal rows are the named rows and the catch-all")
+	for i, row := range cosmosTxNamedRefusalRows {
+		require.Same(t, row.RouterError, cosmosTxRefusalRows[i].RouterError, "row %d keeps its place", i)
 	}
 }

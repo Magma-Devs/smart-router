@@ -43,6 +43,11 @@ const (
 	celestiaTendermintData    = "invalid length; proto: invalid field number: tx parse error [cosmos/cosmos-sdk@v0.50.13/x/auth/tx/decoder.go:23]"
 )
 
+// cosmosNotReady is the Cosmos SDK gRPC server's answer to every call before its node has a block,
+// BroadcastTx included: the query context it makes first fails (baseapp CreateQueryContext). It is no
+// refusal of the transaction, so the list leaves it to the status table.
+const cosmosNotReady = "codespace sdk code 26: invalid height: simapp is not ready; please wait for first block"
+
 // cosmosBroadcastRequest is a BroadcastTxRequest: tx_bytes 01 02 03, BROADCAST_MODE_SYNC.
 var cosmosBroadcastRequest = []byte{10, 3, 1, 2, 3, 16, 2}
 
@@ -95,8 +100,9 @@ func TestGRPCWriteReplyOutcome_CosmosList(t *testing.T) {
 		for _, message := range []string{
 			"", celestiaGRPCDecodeRefusal, "tx parse error", "rate limit", "grpc: received message larger than max (5 vs. 4)",
 			"codespace sdk code 32: account sequence mismatch, expected 7, got 6: incorrect account sequence",
+			cosmosNotReady, "codespace blob code 11110: the blob module's own refusal", "codespace sdk code 2: tx parse errors",
 		} {
-			if code == codes.Unknown && strings.HasPrefix(message, "codespace sdk code 2: ") {
+			if code == codes.Unknown && strings.HasPrefix(message, "codespace sdk code 2: tx parse error:") {
 				continue
 			}
 			body := grpcNodeErrorJSON(t, code, message)
@@ -224,6 +230,35 @@ func TestSendGRPCRelay_CosmosDecodeRefusal(t *testing.T) {
 		require.True(t, result.IsNonRetryable)
 		require.False(t, shouldFailSessionForResult(nil, result))
 	})
+	t.Run("insufficient funds the same way keeps its verdict", func(t *testing.T) {
+		result := cosmosWriteRelay(t, common.ChainFamilyCosmosSDK, cosmosGRPCBroadcastMethod, codes.Unknown, "codespace sdk code 5: insufficient funds: 1utia is smaller than 2utia")
+		require.True(t, result.IsNonRetryable)
+		require.False(t, result.IsNodeAtFault)
+		require.False(t, shouldFailSessionForResult(nil, result))
+		reading, known := cosmosBroadcastMessage(common.ChainFamilyCosmosSDK).WriteCopy(uint32(codes.Unknown), "codespace sdk code 5: insufficient funds: 1utia is smaller than 2utia")
+		require.True(t, known)
+		require.Same(t, common.RouterErrorChainInsufficientFunds, reading.Verdict)
+		require.Equal(t, rpcInterfaceMessages.GRPCWriteMayHaveRun, reading.Outcome)
+	})
+	// A code no refusal row names, of any codespace, is the status table's, as with no list: a node with
+	// no block yet is UNKNOWN_ERROR, retried, and fails its session.
+	for _, message := range []string{
+		cosmosNotReady,
+		"codespace blob code 11110: the blob module's own refusal",
+		"codespace blob code 11: a code a refusal row names, in another codespace",
+		"codespace sdk code 2: tx parse errors",
+	} {
+		t.Run("the status table's: "+message, func(t *testing.T) {
+			withList := cosmosWriteRelay(t, common.ChainFamilyCosmosSDK, cosmosGRPCBroadcastMethod, codes.Unknown, message)
+			without := cosmosWriteRelay(t, common.ChainFamilyUnknown, cosmosGRPCBroadcastMethod, codes.Unknown, message)
+			require.False(t, withList.IsNonRetryable)
+			require.True(t, shouldFailSessionForResult(nil, withList), "the status table's UNKNOWN_ERROR, as on main")
+			require.Equal(t, without.IsNonRetryable, withList.IsNonRetryable)
+			require.Equal(t, without.IsNodeAtFault, withList.IsNodeAtFault)
+			require.Equal(t, without.IsRateLimited, withList.IsRateLimited)
+			require.Equal(t, shouldFailSessionForResult(nil, without), shouldFailSessionForResult(nil, withList))
+		})
+	}
 	for name, relay := range map[string]func() *common.RelayResult{
 		"control: a chain with no list": func() *common.RelayResult {
 			return cosmosWriteRelay(t, common.ChainFamilyUnknown, cosmosGRPCBroadcastMethod, codes.Unknown, celestiaGRPCDecodeRefusal)

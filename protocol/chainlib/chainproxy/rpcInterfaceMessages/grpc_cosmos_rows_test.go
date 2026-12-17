@@ -21,9 +21,13 @@ func cosmosGRPCMessage(path string) *GrpcMessage {
 	return message
 }
 
-// TestCosmosGRPCWriteRows (MAG-6471): the Cosmos SDK's list reads BroadcastTx's UNKNOWN status that
-// opens with the SDK's codespace and code. Its verdict is the refusal rows' for them, as a coded
-// refusal's; only ErrTxDecode is rejected, and every other code may have run, as before the list.
+// notReady is the status the Cosmos SDK's gRPC server answers every call with, BroadcastTx included,
+// before its node has a block: the query context it makes first fails (baseapp CreateQueryContext).
+const notReady = "codespace sdk code 26: invalid height: simapp is not ready; please wait for first block"
+
+// TestCosmosGRPCWriteRows (MAG-6471): the Cosmos SDK's list reads BroadcastTx's UNKNOWN status when it
+// is ErrTxDecode, which is rejected, or carries a code a refusal row names, which keeps that row's
+// verdict, as a coded refusal's, and may have run, as before the list.
 func TestCosmosGRPCWriteRows(t *testing.T) {
 	rejected, mayHaveRun := GRPCWriteRejected, GRPCWriteMayHaveRun
 	for _, tc := range []struct {
@@ -40,10 +44,7 @@ func TestCosmosGRPCWriteRows(t *testing.T) {
 		{"insufficient fee may have run", "codespace sdk code 13: insufficient fee", mayHaveRun, common.RouterErrorChainInsufficientFee},
 		{"a bad signature may have run", "codespace sdk code 4: unauthorized: signature verification failed", mayHaveRun, common.RouterErrorChainInvalidSignature},
 		{"already in the mempool may have run", "codespace sdk code 19: tx already in mempool", mayHaveRun, common.RouterErrorChainTxAlreadyKnown},
-		{"a module's own code may have run", "codespace module code 7: the module's own refusal", mayHaveRun, common.RouterErrorChainTxRejected},
-		{"the decode sentence under another code may have run", "codespace sdk code 18: tx parse error", mayHaveRun, common.RouterErrorChainTxRejected},
-		{"the decode sentence in another codespace may have run", "codespace module code 2: tx parse error", mayHaveRun, common.RouterErrorChainTxRejected},
-		{"sdk 2 in other words may have run", "codespace sdk code 2: tx parse errors", mayHaveRun, common.RouterErrorChainTxRejected},
+		{"out of gas may have run", "codespace sdk code 11: out of gas: out of gas in location: txSize; gasWanted: 10, gasUsed: 2000", mayHaveRun, common.RouterErrorChainOutOfGas},
 		{"a description that is empty", "codespace sdk code 21: ", mayHaveRun, common.RouterErrorChainTxTooLarge},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -57,8 +58,9 @@ func TestCosmosGRPCWriteRows(t *testing.T) {
 }
 
 // The list declines every status it does not read (known false), so the status table reads each as
-// it did before the list: any status but UNKNOWN, and an UNKNOWN that does not open with the SDK's
-// codespace and a code above 0. A list that said known for these would stand in for the table.
+// it did before the list: any status but UNKNOWN, and an UNKNOWN that is neither ErrTxDecode nor a
+// code a refusal row names, of any codespace. A list that said known for these would stand in for the
+// table.
 func TestCosmosGRPCWriteRowsDeclineWhatTheyDoNotRead(t *testing.T) {
 	request := cosmosGRPCMessage(CosmosGRPCBroadcastMethod)
 	for code := codes.OK; code <= codes.Unauthenticated; code++ {
@@ -82,10 +84,26 @@ func TestCosmosGRPCWriteRowsDeclineWhatTheyDoNotRead(t *testing.T) {
 		"codespace  code 2: tx parse error",
 		"codespace sdk code 2",
 		"stream reset",
+		notReady,
+		"codespace sdk code 18: invalid request: Baseapp.RegisterGRPCServer: invalid height header",
+		"codespace sdk code 18: tx parse error",
+		"codespace sdk code 2: tx parse errors",
+		"codespace sdk code 2: invalid request",
+		"codespace module code 2: tx parse error",
+		"codespace module code 7: the module's own refusal",
+		"codespace blob code 11: a code a refusal row names, in another codespace",
+		"codespace blob code 11110: the blob module's own refusal",
+		"codespace SDK code 5: insufficient funds",
 	} {
 		_, known := request.WriteCopy(uint32(codes.Unknown), message)
 		require.False(t, known, "UNKNOWN %q", message)
 	}
+
+	// The table gives a node with no block yet UNKNOWN_ERROR: retried, and the endpoint's fault, as before
+	// the list.
+	table := common.ClassifyError(nil, common.ChainFamilyCosmosSDK, common.TransportGRPC, int(codes.Unknown), notReady)
+	require.Same(t, common.RouterErrorUnknown, table)
+	require.True(t, table.Retryable)
 }
 
 // The list reads only BroadcastTx on a Cosmos SDK chain, and only a node error: BroadcastTx is not a

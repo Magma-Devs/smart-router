@@ -582,20 +582,22 @@ func CosmosTxRefusalMessage(codespace string, code uint32, log string) string {
 	return message
 }
 
-// CosmosTxRefusalVerdict is the verdict the refusal rows (cosmosTxRefusalRows) give a Cosmos node's
-// refusal of a broadcast transaction with codespace, code and log, read as CosmosTxRefusalMessage writes
-// it, on any chain. It serves a reader that has the refusal's parts from somewhere other than a coded
-// reply, so the refusal gets a coded one's verdict: the Cosmos SDK's gRPC list reads them from the
-// status an SDK error builds itself (MAG-6471).
-func CosmosTxRefusalVerdict(codespace string, code uint32, log string) *RouterError {
+// CosmosTxNamedRefusalVerdict is the verdict a refusal row that names its code
+// (cosmosTxNamedRefusalRows) gives a Cosmos node's refusal of a broadcast transaction with codespace,
+// code and log, read as CosmosTxRefusalMessage writes it, on any chain: the verdict a coded refusal
+// with the same parts gets. It reports false for any other code, of any codespace, which only the
+// rows' catch-all reads. The Cosmos SDK's gRPC list reads the parts from the status an SDK error builds
+// itself (MAG-6471), where a code is not always a refusal of the transaction: the SDK answers a
+// node with no block yet with its code 26 there, so the list takes only the codes named here.
+func CosmosTxNamedRefusalVerdict(codespace string, code uint32, log string) (*RouterError, bool) {
 	message := CosmosTxRefusalMessage(codespace, code, log)
 	lowered := strings.ToLower(message)
-	for _, refusal := range cosmosTxRefusalRows {
+	for _, refusal := range cosmosTxNamedRefusalRows {
 		if matchMapping(refusal.Matcher, 0, message, lowered) {
-			return refusal.RouterError
+			return refusal.RouterError, true
 		}
 	}
-	return RouterErrorChainTxRejected // The rows end in a catch-all for every code: never reached.
+	return nil, false
 }
 
 // cosmosTxDecodeRefusalData is ErrTxDecode's text as an error's own string writes it, the data of
@@ -655,7 +657,14 @@ func sdkTxRefused(code uint32) ErrorMatcher {
 // off the node. Some are the node's own view of the transaction: a lagging node's sequence (32),
 // its minimum gas price (13), its mempool (19, 20); the registry already answers "mempool is full"
 // with CHAIN_MEMPOOL_FULL, not at fault.
-var cosmosTxRefusalRows = []errorMapping{
+var cosmosTxRefusalRows = slices.Concat(cosmosTxNamedRefusalRows, []errorMapping{
+	// Any other code, of any codespace: a module's own refusal, a timeout height, a bad memo.
+	{MessageRegex(`^(?:HTTP \d+: )?` + regexp.QuoteMeta(cosmosTxRefusalPrefix) + `\d`), RouterErrorChainTxRejected},
+})
+
+// cosmosTxNamedRefusalRows are the refusal rows (cosmosTxRefusalRows) that name their code, the
+// catch-all aside (CosmosTxNamedRefusalVerdict).
+var cosmosTxNamedRefusalRows = []errorMapping{
 	{sdkTxRefused(32), RouterErrorChainInvalidSequence},  // ErrWrongSequence: account sequence mismatch
 	{sdkTxRefused(19), RouterErrorChainTxAlreadyKnown},   // ErrTxInMempoolCache: tx already in mempool
 	{sdkTxRefused(13), RouterErrorChainInsufficientFee},  // ErrInsufficientFee
@@ -665,8 +674,6 @@ var cosmosTxRefusalRows = []errorMapping{
 	{sdkTxRefused(11), RouterErrorChainOutOfGas},         // ErrOutOfGas, in the ante handler
 	{sdkTxRefused(20), RouterErrorChainMempoolFull},      // ErrMempoolIsFull
 	{sdkTxRefused(21), RouterErrorChainTxTooLarge},       // ErrTxTooLarge
-	// Any other code, of any codespace: a module's own refusal, a timeout height, a bad memo.
-	{MessageRegex(`^(?:HTTP \d+: )?` + regexp.QuoteMeta(cosmosTxRefusalPrefix) + `\d`), RouterErrorChainTxRejected},
 }
 
 // tronTxRefusalPrefix starts every message TronTxRefusalMessage writes.
