@@ -468,6 +468,25 @@ func TestCompareReplies(t *testing.T) {
 		require.Len(t, rel.onlyAPaths, containmentMaxPaths)
 		require.Equal(t, 20, rel.onlyA)
 	})
+	// The diagnostics a log line prints do not depend on Go's map order: the same replies name the
+	// same conflict and keep the same paths on every comparison.
+	t.Run("the paths named are the same on every run", func(t *testing.T) {
+		conflicting, other, fuller := `{"result":{`, `{"result":{`, `{"result":{"k":1`
+		for i := 0; i < 20; i++ {
+			conflicting += fmt.Sprintf(`"f%02d":"a",`, i)
+			other += fmt.Sprintf(`"f%02d":"b",`, i)
+			fuller += fmt.Sprintf(`,"x%02d":1`, i)
+		}
+		conflicting, other, fuller = conflicting+`"k":1}}`, other+`"k":1}}`, fuller+"}}"
+		for run := 0; run < 50; run++ {
+			rel := compareReplies(decode(conflicting), decode(other))
+			require.Equal(t, "result.f00", rel.conflictPath)
+			rel = compareReplies(decode(fuller), decode(`{"result":{"k":1}}`))
+			require.Equal(t, []string{"result.x00", "result.x01", "result.x02", "result.x03", "result.x04"}, rel.onlyAPaths)
+			rel = compareReplies(decode(`{"result":{"k":1}}`), decode(fuller))
+			require.Equal(t, []string{"result.x00", "result.x01", "result.x02", "result.x03", "result.x04"}, rel.onlyBPaths)
+		}
+	})
 }
 
 // TestRelayProcessor_ContainedConsensusRealPath drives a real processor: the reply both providers

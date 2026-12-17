@@ -98,20 +98,20 @@ func compareReplyValues(a, b interface{}, path string, r *replyRelation) {
 			r.shared++
 			return
 		}
-		for key, aChild := range av {
+		// Keys are walked in sorted order, so the conflict named and the paths kept within
+		// containmentMaxPaths are the same on every run for the same replies.
+		for _, key := range sortedReplyKeys(av, nil) {
 			childPath := joinReplyPath(path, key)
 			if bChild, both := bv[key]; both {
-				compareReplyValues(aChild, bChild, childPath, r)
+				compareReplyValues(av[key], bChild, childPath, r)
 				continue
 			}
-			r.onlyA += countReplyLeaves(aChild)
+			r.onlyA += countReplyLeaves(av[key])
 			r.onlyAPaths = appendReplyPath(r.onlyAPaths, childPath)
 		}
-		for key, bChild := range bv {
-			if _, both := av[key]; !both {
-				r.onlyB += countReplyLeaves(bChild)
-				r.onlyBPaths = appendReplyPath(r.onlyBPaths, joinReplyPath(path, key))
-			}
+		for _, key := range sortedReplyKeys(bv, av) {
+			r.onlyB += countReplyLeaves(bv[key])
+			r.onlyBPaths = appendReplyPath(r.onlyBPaths, joinReplyPath(path, key))
 		}
 	case []interface{}:
 		bv, ok := b.([]interface{})
@@ -134,6 +134,21 @@ func compareReplyValues(a, b interface{}, path string, r *replyRelation) {
 		}
 		r.shared++
 	}
+}
+
+// sortedReplyKeys is object's keys that skip does not hold, in sorted order. A nil skip skips none.
+func sortedReplyKeys(object, skip map[string]interface{}) []string {
+	var keys []string
+	if skip == nil {
+		keys = make([]string, 0, len(object))
+	}
+	for key := range object {
+		if _, skipped := skip[key]; !skipped {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func (r *replyRelation) setConflict(path string) {

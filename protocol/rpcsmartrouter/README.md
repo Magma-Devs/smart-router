@@ -307,8 +307,8 @@ The router compares in two steps:
    like a hash's votes.
 
 The delivered reply is one provider's bytes, unchanged, and every value in it was sent by each
-provider counted. A field only some providers send is delivered only when a hash quorum carries
-it.
+provider counted. A field only some providers send is delivered only when enough of them send it
+to reach the quorum, whether or not their replies hash alike.
 
 | Two replies | Outcome |
 | --- | --- |
