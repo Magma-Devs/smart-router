@@ -11,6 +11,7 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcclient"
 	common "github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	"github.com/magma-Devs/smart-router/utils"
 	"google.golang.org/grpc"
@@ -19,8 +20,16 @@ import (
 
 // nodeHTTPClient is the client the REST, GraphQL and Tendermint URI proxies send with. It is
 // built once for all of them: each proxy used to create its own on first send, unsynchronised,
-// so two concurrent first sends raced on the field.
-var nodeHTTPClient = sync.OnceValue(common.OptimizedHttpClient)
+// so two concurrent first sends raced on the field. Its redirect policy is the relays'
+// (routersession.CheckRedirect): the REST proxy's checks carry a REST request's policy
+// (RestChainProxy.SendNodeMsg), so a url that redirects off-site fails its checks as it fails every
+// relay, and the GraphQL and Tendermint URI proxies carry none, so they follow redirects as their
+// relays do.
+var nodeHTTPClient = sync.OnceValue(func() *http.Client {
+	client := common.OptimizedHttpClient()
+	client.CheckRedirect = routersession.CheckRedirect
+	return client
+})
 
 // nodeHTTPReply is the node's answer to doHTTP.
 type nodeHTTPReply struct {

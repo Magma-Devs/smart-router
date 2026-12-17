@@ -34,7 +34,7 @@ func TestMetricsManager_RegistryOption(t *testing.T) {
 	require.Equal(t, 1.0, testutil.ToFloat64(m.endpointTotalRelaysServiced.WithLabelValues(labels...)))
 	require.Equal(t, 0.0, testutil.ToFloat64(other.endpointTotalRelaysServiced.WithLabelValues(labels...)), "a manager on another registry shares no series")
 
-	series := `rpc_endpoint_total_relays_serviced{apiInterface="jsonrpc",endpoint_id="registry-option-endpoint",function="eth_blockNumber",spec="ETH1"} 1`
+	series := `rpc_endpoint_total_relays_serviced{apiInterface="jsonrpc",endpoint_id="registry-option-endpoint",function="eth_blockNumber",method="eth_blockNumber",spec="ETH1"} 1`
 	inRegistry, err := testutil.GatherAndCount(registry, "rpc_endpoint_total_relays_serviced")
 	require.NoError(t, err)
 	require.Equal(t, 1, inRegistry)

@@ -224,28 +224,30 @@ func TestCheckResponseErrorForJsonRpcBatch(t *testing.T) {
 		require.Contains(t, errorMsg, "Slot was skipped")
 	})
 
-	t.Run("partial_success_should_not_error", func(t *testing.T) {
-		// Some sub-requests succeeded, some failed - should NOT be considered an error
+	// By default a failed element makes the batch a node error whatever its siblings say: rulebook Part
+	// I R-O reads a batch element by element, and its worst element decides the attempt's kind (Part IV
+	// §3.6, T18; MAG-5248 item 8). --batch-node-error-on-any=false keeps main's masking
+	// (TestCheckResponseErrorForJsonRpcBatch_StrictMode).
+	t.Run("partial_success_is_an_error", func(t *testing.T) {
 		data := []byte(`[
 			{"jsonrpc":"2.0","id":1,"result":{"blockNumber":"0x123"}},
 			{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Slot was skipped"}},
 			{"jsonrpc":"2.0","id":3,"result":{"blockNumber":"0x125"}}
 		]`)
 		hasError, errorMsg := CheckResponseErrorForJsonRpcBatch(data, 200)
-		require.False(t, hasError, "Partial success should not be considered an error")
-		require.Empty(t, errorMsg)
+		require.True(t, hasError, "a failed element is not masked by its siblings' answers")
+		require.Contains(t, errorMsg, "Slot was skipped")
 	})
 
-	t.Run("single_success_among_errors_should_not_error", func(t *testing.T) {
-		// Only one success among multiple errors - should NOT be considered an error
+	t.Run("single_success_among_errors_is_an_error", func(t *testing.T) {
 		data := []byte(`[
 			{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"Slot was skipped"}},
 			{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Slot was skipped"}},
 			{"jsonrpc":"2.0","id":3,"result":{"blockNumber":"0x125"}}
 		]`)
 		hasError, errorMsg := CheckResponseErrorForJsonRpcBatch(data, 200)
-		require.False(t, hasError, "Single success should prevent error classification")
-		require.Empty(t, errorMsg)
+		require.True(t, hasError, "a single success no longer masks the failed elements")
+		require.Contains(t, errorMsg, "Slot was skipped")
 	})
 
 	t.Run("empty_batch_no_error", func(t *testing.T) {
@@ -267,15 +269,17 @@ func TestCheckResponseErrorForJsonRpcBatch(t *testing.T) {
 	})
 
 	t.Run("null_result_with_no_error_is_success", func(t *testing.T) {
-		// null result without error is still a valid response (API returned successfully)
+		// null result without error is still a valid response (API returned successfully): the
+		// element is read as an answer, and only its sibling's error makes the batch an error.
+		hasError, _ := CheckResponseErrorForJsonRpcBatch([]byte(`[{"jsonrpc":"2.0","id":1,"result":null}]`), 200)
+		require.False(t, hasError, "null result is a valid success response")
 		data := []byte(`[
 			{"jsonrpc":"2.0","id":1,"result":null},
 			{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Some error"}}
 		]`)
-		// null result is a valid JSON-RPC response - it means the method executed successfully
-		// and returned null. This counts as a success.
-		hasError, _ := CheckResponseErrorForJsonRpcBatch(data, 200)
-		require.False(t, hasError, "null result is a valid success response")
+		hasError, errorMsg := CheckResponseErrorForJsonRpcBatch(data, 200)
+		require.True(t, hasError, "the sibling's error is not masked")
+		require.Equal(t, "Some error", errorMsg, "the null result is not among the failed elements")
 	})
 
 	t.Run("real_world_solana_batch_partial_error", func(t *testing.T) {
@@ -285,9 +289,11 @@ func TestCheckResponseErrorForJsonRpcBatch(t *testing.T) {
 			{"jsonrpc":"2.0","id":2,"error":{"code":-32007,"message":"Slot 124 was skipped, or missing in long-term storage"}},
 			{"jsonrpc":"2.0","id":3,"result":{"slot":125,"blockhash":"def"}}
 		]`)
+		// The batch is a node error, read by its worst element; it is still not sent again, since a
+		// batch is never retried (R-O), and the client gets the node's batch.
 		hasError, errorMsg := CheckResponseErrorForJsonRpcBatch(data, 200)
-		require.False(t, hasError, "Solana batch with partial skipped slots should not trigger retry")
-		require.Empty(t, errorMsg)
+		require.True(t, hasError, "a skipped slot is not masked by the answered ones")
+		require.Contains(t, errorMsg, "Slot 124 was skipped")
 	})
 }
 
@@ -322,8 +328,8 @@ func TestCheckResponseErrorForJsonRpcBatch_StrictMode(t *testing.T) {
 		require.Empty(t, errorMsg)
 	})
 
-	t.Run("default_mode_partial_success_no_error", func(t *testing.T) {
-		BatchNodeErrorOnAny = false // Default mode
+	t.Run("masking_mode_partial_success_no_error", func(t *testing.T) {
+		BatchNodeErrorOnAny = false // --batch-node-error-on-any=false, main's rule
 
 		data := []byte(`[
 			{"jsonrpc":"2.0","id":1,"result":{"blockNumber":"0x123"}},
@@ -331,7 +337,7 @@ func TestCheckResponseErrorForJsonRpcBatch_StrictMode(t *testing.T) {
 			{"jsonrpc":"2.0","id":3,"result":{"blockNumber":"0x125"}}
 		]`)
 		hasError, _ := CheckResponseErrorForJsonRpcBatch(data, 200)
-		require.False(t, hasError, "Default mode: partial success should not be an error")
+		require.False(t, hasError, "masking mode: partial success should not be an error")
 	})
 }
 

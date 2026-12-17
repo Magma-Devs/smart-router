@@ -745,7 +745,9 @@ func (cs *ChainTracker) pollCadence(fetchFails uint64) time.Duration {
 // (docs/RATE-LIMIT-HOLDOFF.md, MAG-4165). Returns the hold-off applied to a rate-limited fetch,
 // 0 for any other outcome, so the start path can hand it to whoever retries the start.
 func (cs *ChainTracker) noteFetchOutcome(err error) time.Duration {
-	if errors.Is(err, common.StatusCodeError429) {
+	// A server's HTTP/2 ENHANCE_YOUR_CALM is a rate refusal too, though it carries no status and the
+	// connection rows below would read it as a connection error that clears nothing (MAG-5866).
+	if common.RefusedForRate(err) {
 		wait, _ := common.RetryAfterFrom(err)
 		if cs.rateLimitHoldoff != nil {
 			// The url-only key, never the relay path's (provider, url): relay selection holds a
@@ -871,7 +873,9 @@ func (cs *ChainTracker) retryInitFetch(ctx context.Context, step string, fetch f
 		if err == nil {
 			return nil
 		}
-		if errors.Is(err, common.StatusCodeError429) {
+		// The same question noteFetchOutcome asks: a server's HTTP/2 ENHANCE_YOUR_CALM, which carries
+		// no status, ends the burst as a 429 does, typed as one with the hold-off it applied (MAG-5866).
+		if common.RefusedForRate(err) {
 			return utils.FormatWarning("chain tracker init: upstream rate-limited the "+step+", backing off", common.RateLimited(cs.nodeError(err), heldFor), utils.Attribute{Key: "endpoint", Value: cs.logName()})
 		}
 		if attempt == initRetriesCount {
@@ -1038,7 +1042,7 @@ func newCustomChainTracker(chainFetcher ChainFetcher, config ChainTrackerConfig)
 	// with no entry there gets the default wrapper.
 	switch fetcherWrapperKindByChainID[config.ChainId] {
 	case FetcherWrapperSVM:
-		utils.FormatInfo("using SVMChainTracker", utils.Attribute{Key: "chainID", Value: config.ChainId}, utils.Attribute{Key: "headOnly", Value: config.HeadOnlyTracking})
+		utils.FormatDebug("using SVMChainTracker", utils.Attribute{Key: "chainID", Value: config.ChainId}, utils.Attribute{Key: "headOnly", Value: config.HeadOnlyTracking})
 		svm := &SVMChainTracker{
 			dataFetcher:  chainTracker,
 			chainFetcher: chainFetcher,

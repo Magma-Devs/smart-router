@@ -1,6 +1,7 @@
 package rpcsmartrouter
 
 import (
+	"fmt"
 	"net/http"
 	"testing"
 
@@ -29,7 +30,7 @@ func TestClassifyHTTPStatus_GivesTheStatusRulesAnswerForEveryStatus(t *testing.T
 	for family := common.ChainFamilyUnknown; family <= common.ChainFamilySui; family++ {
 		for _, transport := range []common.TransportType{common.TransportREST, common.TransportJsonRPC} {
 			for code := 100; code < 600; code++ {
-				classified := common.ClassifyError(nil, family, transport, code, "")
+				classified := common.ClassifyError(nil, family, transport, code, fmt.Sprintf("HTTP %d", code))
 				gotUnhealthy, gotBackoff := classifyHTTPStatus(code, classified)
 				wantUnhealthy, wantBackoff := statusRuleBeforeTheRegistry(code)
 				assert.Equal(t, wantUnhealthy, gotUnhealthy, "family %d transport %v status %d (%s)", family, transport, code, classified.Name)

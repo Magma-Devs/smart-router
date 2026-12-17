@@ -91,19 +91,34 @@ const (
 	// Actionable as a node problem: the process answers but is not following the chain.
 	EndpointDisableHeadStalled EndpointDisableReason = "head-stalled"
 
-	// EndpointDisableVerificationInconclusive — verification could not run a check on the
+	// EndpointDisableVerificationInconclusive — a verification check decided nothing about the
 	// endpoint's url: the check calls a gRPC method, and no provider of the chain has given the
-	// router a definition of it (MAG-5134). The check decided nothing, so the url is not refused,
-	// and nothing proves it serves the chain either. It is held out of rotation: asked only as a
-	// route's last url, and its replies are never cached.
+	// router a definition of it (MAG-5134), or the url was asked the check although its methods list
+	// leaves out the method, and the answer was a timeout, an HTTP error status or an error reply
+	// that is not method-unknown (MAG-5861). The url is not refused, and nothing proves it serves
+	// the chain either. It is held out of rotation: asked only as a route's last url, and its
+	// replies are never cached.
 	//
 	// Like head-stalled it is a STATE reason, and verification alone owns it: the endpoint is built
 	// with it, and a later pass that runs the check builds the endpoint without it. The operator
 	// reset leaves it in place (ClearStateReasons): it runs no check.
 	//
 	// Actionable as a lookup problem: the provider, or another provider of the chain, has to serve
-	// server reflection, or the url needs descriptor-source file.
+	// server reflection, or the url needs descriptor-source file. For a url with a methods list, as
+	// a node problem: the node has to answer the check, or another url of the provider entry run it.
 	EndpointDisableVerificationInconclusive EndpointDisableReason = "verification-inconclusive"
+
+	// EndpointDisableAccessRefused — the url refused the router itself (HTTP 401, 402 or 403; gRPC
+	// PERMISSION_DENIED or UNAUTHENTICATED), and the probe the router sent it at once was refused
+	// too (rulebook Part I R-I, "Way in 2 - refusals", MAG-6269). A refusal never counts toward
+	// --bench-after; this is the other way in.
+	//
+	// It is an event slot like node-error and comes back the same way: healthy polls, then the
+	// probation every probe re-enable starts (RecordProbeVerdict). Its polls are refused for as long
+	// as the key, plan or allowlist refuses the router, so it stays out until then.
+	//
+	// Actionable with the vendor: the key, the plan, the address it allows.
+	EndpointDisableAccessRefused EndpointDisableReason = "access-refused"
 )
 
 // allEndpointDisableReasons is the shared backing array — a package-level var rather than a fresh
@@ -114,6 +129,7 @@ var allEndpointDisableReasons = []EndpointDisableReason{
 	EndpointDisableUnspecified,
 	EndpointDisableHeadStalled,
 	EndpointDisableVerificationInconclusive,
+	EndpointDisableAccessRefused,
 }
 
 // AllEndpointDisableReasons lists every reason a disable can carry.

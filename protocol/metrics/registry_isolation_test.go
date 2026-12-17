@@ -21,6 +21,20 @@ func TestMetricsManager_EveryCollectorIsOnTheGivenRegistry(t *testing.T) {
 	m := NewSmartRouterMetricsManager(SmartRouterMetricsManagerOptions{Registry: registry})
 	require.NotNil(t, m)
 
+	// The registry's families by name: a field behind label aliases (label_alias.go) is registered
+	// as its wrapper, whose descriptor names the same family with more labels.
+	registered := map[string]bool{}
+	registeredDescs := make(chan *prometheus.Desc, 256)
+	go func() {
+		registry.Describe(registeredDescs)
+		close(registeredDescs)
+	}()
+	for desc := range registeredDescs {
+		parts, err := DescPartsOf(desc)
+		require.NoError(t, err)
+		registered[parts.Name] = true
+	}
+
 	collectorType := reflect.TypeOf((*prometheus.Collector)(nil)).Elem()
 	manager := reflect.ValueOf(m).Elem()
 	checked := 0
@@ -35,8 +49,16 @@ func TestMetricsManager_EveryCollectorIsOnTheGivenRegistry(t *testing.T) {
 		// The fields are unexported, so each is read through its address.
 		collector, isCollector := reflect.NewAt(value.Type(), unsafe.Pointer(value.UnsafeAddr())).Elem().Interface().(prometheus.Collector)
 		require.True(t, isCollector, field.Name)
-		var already prometheus.AlreadyRegisteredError
-		require.ErrorAs(t, registry.Register(collector), &already, "%s is not on the registry the manager was given", field.Name)
+		fieldDescs := make(chan *prometheus.Desc, 16)
+		go func() {
+			collector.Describe(fieldDescs)
+			close(fieldDescs)
+		}()
+		for desc := range fieldDescs {
+			parts, err := DescPartsOf(desc)
+			require.NoError(t, err)
+			require.True(t, registered[parts.Name], "%s (%s) is not on the registry the manager was given", field.Name, parts.Name)
+		}
 		checked++
 	}
 	require.Positive(t, checked, "the manager holds collectors")

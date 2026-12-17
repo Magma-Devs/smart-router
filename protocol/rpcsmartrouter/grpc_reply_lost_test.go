@@ -306,14 +306,13 @@ func callRouterWith(t *testing.T, client *grpc.ClientConn, headers ...string) (*
 	return reply, trailer, err
 }
 
-// requireRouterNoAnswer checks the client got the router's own reply for "no provider answered".
+// requireRouterNoAnswer checks the client got the router's own reply for "no provider answered":
+// UNAVAILABLE, with the router error NO_PROVIDER_ANSWER and the request id (MAG-5131).
 func requireRouterNoAnswer(t *testing.T, err error, trailer metadata.MD) {
 	t.Helper()
-	require.Error(t, err)
-	require.Equal(t, codes.Unavailable, status.Code(err), "%v", err)
+	requireGRPCRouterReply(t, err, trailer, codes.Unavailable, chainlib.RouterReplyNoProviderAnswer)
 	require.Equal(t, "no provider answered the request", status.Convert(err).Message())
 	require.NotRegexp(t, replyAddress, status.Convert(err).Message(), "no address of the router or a provider")
-	require.NotEmpty(t, trailer.Get(common.GUID_HEADER_NAME), "the reply carries the request id")
 }
 
 // Ticket tests 2, 3 and 5: one provider, cut during the call at either point. The client gets the
@@ -398,9 +397,10 @@ func TestGRPCListener_NodeSentUnavailableIsPassedOn(t *testing.T) {
 	})
 	client := startGRPCRouterOverNodes(t, replyLostAPI(common.NO_STATE), grpcReplyLostNode{"node-a", addr})
 
-	_, _, err := callRouter(t, client, "")
+	_, trailer, err := callRouter(t, client, "")
 	require.Equal(t, codes.Unavailable, status.Code(err))
 	require.Equal(t, "node is overloaded", status.Convert(err).Message(), "the node's own text")
+	requireNoGRPCRouterError(t, err, trailer)
 }
 
 // Ticket test 8: a write cut during the call may have run. The client is told so, and the write is
@@ -409,10 +409,9 @@ func TestGRPCListener_WriteCutDuringTheCallMayHaveRun(t *testing.T) {
 	addr, node := startCuttingGRPCNode(t, replyLostCut{reset: true})
 	client := startGRPCRouterOverNodes(t, replyLostAPI(common.CONSISTENCY_SELECT_ALL_PROVIDERS), grpcReplyLostNode{"node-a", addr})
 
-	_, _, err := callRouter(t, client, "")
-	require.Error(t, err)
-	require.Contains(t, status.Convert(err).Message(), errUnclearWriteAnswerLost.reason, "may have run, not \"not sent\"")
-	require.NotRegexp(t, replyAddress, status.Convert(err).Message())
+	_, trailer, err := callRouter(t, client, "")
+	requireGRPCRouterReply(t, err, trailer, codes.Unknown, chainlib.RouterReplyOutcomeUnknown)
+	require.Equal(t, errUnclearWriteAnswerLost.Error(), status.Convert(err).Message(), "may have run, not \"not sent\"")
 	time.Sleep(200 * time.Millisecond)
 	require.Equal(t, int32(1), node.calls.Load(), "the write is not sent again")
 }

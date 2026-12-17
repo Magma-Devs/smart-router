@@ -24,6 +24,7 @@ import (
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
 	"github.com/magma-Devs/smart-router/utils/rand"
+	zerolog "github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 )
 
@@ -34,6 +35,22 @@ func useRelayEndStore(t *testing.T, capacity, byteBudget int) {
 	t.Helper()
 	enableRelayEndStore(capacity, byteBudget)
 	t.Cleanup(func() { relayEndRecorder.Store(nil) })
+}
+
+// recordRelayEnd keeps end as emitRelayEnd keeps it, without writing it to a log sink.
+func recordRelayEnd(end *relayEnd) {
+	if store := relayEndStoreFor(end); store != nil {
+		store.keep(end.guid, relayEndLine(end))
+	}
+}
+
+// relayEndLine is end as a record holds it: the event's fields at INFO, the time and the event's
+// name as the message, as a JSON log sink writes it.
+func relayEndLine(end *relayEnd) []byte {
+	var line bytes.Buffer
+	logger := zerolog.New(&line).With().Timestamp().Logger()
+	logger.Info().EmbedObject(end).Msg(relayEndEvent)
+	return bytes.TrimSuffix(line.Bytes(), []byte("\n"))
 }
 
 func newRelayEndMux() http.Handler {

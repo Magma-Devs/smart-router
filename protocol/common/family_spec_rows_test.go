@@ -25,8 +25,10 @@ import (
 // family rows on main give it. Step 1 copied six family tables (SpecRowFamilies) into their root
 // specs, and this keeps the two equal while both exist.
 //
-// Every comparison runs the router's own order (ClassifyInOrder) on the same reply twice: once with
-// the chain's effective policy and once with none, which is main's verdict. The replies cover what
+// Every comparison runs the router's own order (ClassifyInOrderIn) on the same reply twice: once with
+// the chain's effective policy and once with none, which is main's verdict. Both run in the chain's
+// scope, as the router reads its replies (ChainScopeOf): its family, and the EVM node software's
+// rows wherever its spec enables eth_sendRawTransaction, whatever its family. The replies cover what
 // a row can be narrowed by: each code a row or a family row reads (where a code can reach the
 // record), each phrase or regex sample on its own, with detail after it and after other words (so
 // an anchor shows), each code with each phrase and each pair of phrases (so a reordered row shows),
@@ -45,9 +47,10 @@ import (
 // PRD §8.2 lets stand is declared in declaredDifferences.
 
 // familiesNotYetInSpecs are the family tables on main that Step 1 did not move into lava-specs:
-// they arrived after the PRD's baseline (Tron #781, Stellar #784, Aptos #829). Their tables are not
-// compared against spec rows until a step moves them; a chain of theirs is still compared wherever a
-// spec gives it rows. TestFamilyCheck_EveryFamilyTableIsComparedOrDeclared fails, in the required
+// they arrived after the PRD's baseline (Tron #781, Stellar #784, Aptos #829). They move into their
+// specs before reads (PRD §7 Step 2) and stay listed here until the tables are deleted, so the side
+// by side never compares them; a chain of theirs is still compared here wherever a spec gives it
+// rows. TestFamilyCheck_EveryFamilyTableIsComparedOrDeclared fails, in the required
 // unit tests, when main gains a family table listed in neither this nor SpecRowFamilies.
 var familiesNotYetInSpecs = []ChainFamily{ChainFamilyTron, ChainFamilyStellar, ChainFamilyAptos}
 
@@ -69,12 +72,582 @@ var interfaceTablesNotYetInSpecs = map[ChainFamily]map[TransportType]string{
 }
 
 // declaredDifferences are the differences PRD §8.2 lets stand once declared, keyed by the start of
-// the difference's line, with the reason (Appendix B's row) as the value. Appendix B's differences
-// are closed at Step 1 (STRKS imports STRK; NAMTSE, THORCHAIN and the four jsonrpc Cosmos chains
-// carry their own rows; CANTO stops inheriting), except its five disabled Cosmos roots, which no
-// router serves and the check leaves out. A declaration that no longer matches a difference fails,
-// so the list can't go stale.
-var declaredDifferences = map[string]string{}
+// the difference's line, with the reason as the value. Appendix B's differences are closed at Step 1
+// (STRKS imports STRK; NAMTSE, THORCHAIN and the four jsonrpc Cosmos chains carry their own rows;
+// CANTO stops inheriting), except its five disabled Cosmos roots, which no router serves and the
+// check leaves out. What is declared here now is a difference a lava-specs change makes on purpose,
+// with that change as its reason. A key runs through the family's verdict and the " (for example"
+// that follows it, so it covers that verdict and no longer one. A row's write verdict that no family
+// row gives has no example: its key runs through "give none", with the row's verdict inside it, so
+// it covers that verdict and no other. A declaration that no longer matches a difference fails, so
+// the list can't go stale. A change that makes the same differences on many chains is declared once,
+// in declaredGroups, and joined here with a key for each chain.
+var declaredDifferences = withDeclaredGroups(map[string]string{
+	"CARDANO rest: spec row blockfrost.not_found gives class C3/not_found where the Cardano family gives NODE_DATA_NOT_HELD (for example":                            blockfrostNotFoundDifference,
+	"CARDANOT rest: spec row blockfrost.not_found gives class C3/not_found where the Cardano family gives NODE_DATA_NOT_HELD (for example":                           blockfrostNotFoundDifference,
+	"CARDANO rest: spec row cardano.all_inputs_spent gives CHAIN_DOUBLE_SPEND where the Cardano family gives USER_INVALID_REQUEST (for example":                      cardanoAllInputsSpentDifference,
+	"CARDANOT rest: spec row cardano.all_inputs_spent gives CHAIN_DOUBLE_SPEND where the Cardano family gives USER_INVALID_REQUEST (for example":                     cardanoAllInputsSpentDifference,
+	"TEZOS rest: spec row tezos.invalid_signature gives CHAIN_INVALID_SIGNATURE where the Tezos family gives NODE_INTERNAL_ERROR (for example":                       tezosInvalidSignatureDifference,
+	"TEZOS rest: spec row tezos.invalid_signature gives CHAIN_INVALID_SIGNATURE where the Tezos family gives USER_INVALID_REQUEST (for example":                      tezosInvalidSignatureDifference,
+	"TEZOS: row tezos.invalid_signature gives a write verdict (refused_it); the Tezos family's rows give none":                                                       tezosInvalidSignatureWriteDifference,
+	"TEZOST rest: spec row tezos.invalid_signature gives CHAIN_INVALID_SIGNATURE where the Tezos family gives NODE_INTERNAL_ERROR (for example":                      tezosInvalidSignatureDifference,
+	"TEZOST rest: spec row tezos.invalid_signature gives CHAIN_INVALID_SIGNATURE where the Tezos family gives USER_INVALID_REQUEST (for example":                     tezosInvalidSignatureDifference,
+	"TEZOST: row tezos.invalid_signature gives a write verdict (refused_it); the Tezos family's rows give none":                                                      tezosInvalidSignatureWriteDifference,
+	"XLM rest: spec row stellar.not_found gives class C3/not_found where the Stellar family gives NODE_DATA_NOT_HELD (for example":                                   stellarNotFoundDifference,
+	"XLM rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives CHAIN_MEMPOOL_FULL (for example":                              stellarBadSequenceDifference,
+	"XLM rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives CHAIN_TX_REJECTED (for example":                               stellarBadSequenceDifference,
+	"XLM rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives USER_INVALID_REQUEST (for example":                            stellarBadSequenceDifference,
+	"XLMT rest: spec row stellar.not_found gives class C3/not_found where the Stellar family gives NODE_DATA_NOT_HELD (for example":                                  stellarNotFoundDifference,
+	"XLMT rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives CHAIN_MEMPOOL_FULL (for example":                             stellarBadSequenceDifference,
+	"XLMT rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives CHAIN_TX_REJECTED (for example":                              stellarBadSequenceDifference,
+	"XLMT rest: spec row stellar.tx_bad_seq gives CHAIN_INVALID_SEQUENCE where the Stellar family gives USER_INVALID_REQUEST (for example":                           stellarBadSequenceDifference,
+	"BTC rest: spec row bitcoin.rest_already_in_block_chain gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST (for example":   bitcoinRESTBroadcastDifference,
+	"BTC rest: spec row bitcoin.rest_already_in_utxo_set gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST (for example":      bitcoinRESTBroadcastDifference,
+	"BTC rest: spec row bitcoin.rest_inputs_missing_or_spent gives CHAIN_BITCOIN_VERIFY_ERROR where the Bitcoin family gives USER_INVALID_REQUEST (for example":      bitcoinRESTBroadcastDifference,
+	"BTC rest: spec row bitcoin.rest_tx_decode_failed gives CHAIN_BITCOIN_DESERIALIZATION_ERROR where the Bitcoin family gives USER_INVALID_REQUEST (for example":    bitcoinRESTBroadcastDifference,
+	"BTCT rest: spec row bitcoin.rest_already_in_block_chain gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST (for example":  bitcoinRESTBroadcastDifference,
+	"BTCT rest: spec row bitcoin.rest_already_in_utxo_set gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST (for example":     bitcoinRESTBroadcastDifference,
+	"BTCT rest: spec row bitcoin.rest_inputs_missing_or_spent gives CHAIN_BITCOIN_VERIFY_ERROR where the Bitcoin family gives USER_INVALID_REQUEST (for example":     bitcoinRESTBroadcastDifference,
+	"BTCT rest: spec row bitcoin.rest_tx_decode_failed gives CHAIN_BITCOIN_DESERIALIZATION_ERROR where the Bitcoin family gives USER_INVALID_REQUEST (for example":   bitcoinRESTBroadcastDifference,
+	"BTCT4 rest: spec row bitcoin.rest_already_in_block_chain gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST (for example": bitcoinRESTBroadcastDifference,
+	"BTCT4 rest: spec row bitcoin.rest_already_in_utxo_set gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST (for example":    bitcoinRESTBroadcastDifference,
+	"BTCT4 rest: spec row bitcoin.rest_inputs_missing_or_spent gives CHAIN_BITCOIN_VERIFY_ERROR where the Bitcoin family gives USER_INVALID_REQUEST (for example":    bitcoinRESTBroadcastDifference,
+	"BTCT4 rest: spec row bitcoin.rest_tx_decode_failed gives CHAIN_BITCOIN_DESERIALIZATION_ERROR where the Bitcoin family gives USER_INVALID_REQUEST (for example":  bitcoinRESTBroadcastDifference,
+	"BCH rest: spec row bitcoin.rest_already_in_block_chain gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST (for example":   bitcoinRESTBroadcastDifference,
+	"BCH rest: spec row bitcoin.rest_already_in_utxo_set gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST (for example":      bitcoinRESTBroadcastDifference,
+	"BCH rest: spec row bitcoin.rest_inputs_missing_or_spent gives CHAIN_BITCOIN_VERIFY_ERROR where the Bitcoin family gives USER_INVALID_REQUEST (for example":      bitcoinRESTBroadcastDifference,
+	"BCH rest: spec row bitcoin.rest_tx_decode_failed gives CHAIN_BITCOIN_DESERIALIZATION_ERROR where the Bitcoin family gives USER_INVALID_REQUEST (for example":    bitcoinRESTBroadcastDifference,
+	"BCHT rest: spec row bitcoin.rest_already_in_block_chain gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST (for example":  bitcoinRESTBroadcastDifference,
+	"BCHT rest: spec row bitcoin.rest_already_in_utxo_set gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST (for example":     bitcoinRESTBroadcastDifference,
+	"BCHT rest: spec row bitcoin.rest_inputs_missing_or_spent gives CHAIN_BITCOIN_VERIFY_ERROR where the Bitcoin family gives USER_INVALID_REQUEST (for example":     bitcoinRESTBroadcastDifference,
+	"BCHT rest: spec row bitcoin.rest_tx_decode_failed gives CHAIN_BITCOIN_DESERIALIZATION_ERROR where the Bitcoin family gives USER_INVALID_REQUEST (for example":   bitcoinRESTBroadcastDifference,
+
+	"KOII jsonrpc: spec row solana.long_term_words_under_invalid_request gives USER_INVALID_REQUEST where the Solana family gives NODE_REFUSED_REQUEST (for example":    solanaLongTermWordsUnderRequestErrorDifference,
+	"KOII jsonrpc: spec row solana.long_term_words_under_parse_error gives USER_PARSE_ERROR where the Solana family gives NODE_PARSE_ERROR (for example":                solanaLongTermWordsUnderRequestErrorDifference,
+	"KOIIT jsonrpc: spec row solana.long_term_words_under_invalid_request gives USER_INVALID_REQUEST where the Solana family gives NODE_REFUSED_REQUEST (for example":   solanaLongTermWordsUnderRequestErrorDifference,
+	"KOIIT jsonrpc: spec row solana.long_term_words_under_parse_error gives USER_PARSE_ERROR where the Solana family gives NODE_PARSE_ERROR (for example":               solanaLongTermWordsUnderRequestErrorDifference,
+	"SOLANA jsonrpc: spec row solana.long_term_words_under_invalid_request gives USER_INVALID_REQUEST where the Solana family gives NODE_REFUSED_REQUEST (for example":  solanaLongTermWordsUnderRequestErrorDifference,
+	"SOLANA jsonrpc: spec row solana.long_term_words_under_parse_error gives USER_PARSE_ERROR where the Solana family gives NODE_PARSE_ERROR (for example":              solanaLongTermWordsUnderRequestErrorDifference,
+	"SOLANAD jsonrpc: spec row solana.long_term_words_under_invalid_request gives USER_INVALID_REQUEST where the Solana family gives NODE_REFUSED_REQUEST (for example": solanaLongTermWordsUnderRequestErrorDifference,
+	"SOLANAD jsonrpc: spec row solana.long_term_words_under_parse_error gives USER_PARSE_ERROR where the Solana family gives NODE_PARSE_ERROR (for example":             solanaLongTermWordsUnderRequestErrorDifference,
+	"SOLANAT jsonrpc: spec row solana.long_term_words_under_invalid_request gives USER_INVALID_REQUEST where the Solana family gives NODE_REFUSED_REQUEST (for example": solanaLongTermWordsUnderRequestErrorDifference,
+	"SOLANAT jsonrpc: spec row solana.long_term_words_under_parse_error gives USER_PARSE_ERROR where the Solana family gives NODE_PARSE_ERROR (for example":             solanaLongTermWordsUnderRequestErrorDifference,
+
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_ancient_birth_block gives class C2/invalid where the Substrate family gives NODE_INTERNAL_ERROR (for example":               polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_ancient_birth_block gives class C2/invalid where the Substrate family gives UNKNOWN_ERROR (for example":                     polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_bad_format gives class C2/invalid where the Substrate family gives NODE_INTERNAL_ERROR (for example":                        polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_bad_format gives class C2/invalid where the Substrate family gives UNKNOWN_ERROR (for example":                              polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_bad_proof gives CHAIN_INVALID_SIGNATURE where the Substrate family gives NODE_INTERNAL_ERROR (for example":                  polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_bad_proof gives CHAIN_INVALID_SIGNATURE where the Substrate family gives UNKNOWN_ERROR (for example":                        polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_bad_signer gives class C2/invalid where the Substrate family gives NODE_INTERNAL_ERROR (for example":                        polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_bad_signer gives class C2/invalid where the Substrate family gives UNKNOWN_ERROR (for example":                              polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_call_not_expected gives class C2/invalid where the Substrate family gives NODE_INTERNAL_ERROR (for example":                 polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_call_not_expected gives class C2/invalid where the Substrate family gives UNKNOWN_ERROR (for example":                       polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_cycle_detected gives class C2/invalid where the Substrate family gives NODE_INTERNAL_ERROR (for example":                    polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_cycle_detected gives class C2/invalid where the Substrate family gives UNKNOWN_ERROR (for example":                          polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_exhausts_resources gives class C2/over_limit where the Substrate family gives NODE_INTERNAL_ERROR (for example":             polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_exhausts_resources gives class C2/over_limit where the Substrate family gives UNKNOWN_ERROR (for example":                   polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_future gives CHAIN_NONCE_TOO_HIGH where the Substrate family gives NODE_INTERNAL_ERROR (for example":                        polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_future gives CHAIN_NONCE_TOO_HIGH where the Substrate family gives UNKNOWN_ERROR (for example":                              polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_future_rejected gives class C3/limit where the Substrate family gives NODE_INTERNAL_ERROR (for example":                     polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_future_rejected gives class C3/limit where the Substrate family gives UNKNOWN_ERROR (for example":                           polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_immediately_dropped gives CHAIN_MEMPOOL_FULL where the Substrate family gives NODE_INTERNAL_ERROR (for example":             polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_immediately_dropped gives CHAIN_MEMPOOL_FULL where the Substrate family gives UNKNOWN_ERROR (for example":                   polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_invalid gives class C2/invalid where the Substrate family gives NODE_INTERNAL_ERROR (for example":                           polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_invalid gives class C2/invalid where the Substrate family gives UNKNOWN_ERROR (for example":                                 polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_invalid_block_id gives class C3/not_found where the Substrate family gives NODE_INTERNAL_ERROR (for example":                polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_invalid_block_id gives class C3/not_found where the Substrate family gives UNKNOWN_ERROR (for example":                      polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_no_tags gives class C2/invalid where the Substrate family gives NODE_INTERNAL_ERROR (for example":                           polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_no_tags gives class C2/invalid where the Substrate family gives UNKNOWN_ERROR (for example":                                 polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_payment gives CHAIN_INSUFFICIENT_FUNDS where the Substrate family gives NODE_INTERNAL_ERROR (for example":                   polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_payment gives CHAIN_INSUFFICIENT_FUNDS where the Substrate family gives UNKNOWN_ERROR (for example":                         polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_priority_too_low gives CHAIN_TX_REPLACEMENT_UNDERPRICED where the Substrate family gives NODE_INTERNAL_ERROR (for example":  polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_priority_too_low gives CHAIN_TX_REPLACEMENT_UNDERPRICED where the Substrate family gives UNKNOWN_ERROR (for example":        polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_stale gives CHAIN_NONCE_TOO_LOW where the Substrate family gives NODE_INTERNAL_ERROR (for example":                          polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_stale gives CHAIN_NONCE_TOO_LOW where the Substrate family gives UNKNOWN_ERROR (for example":                                polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_temporarily_banned gives class C3/limit where the Substrate family gives NODE_INTERNAL_ERROR (for example":                  polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_temporarily_banned gives class C3/limit where the Substrate family gives UNKNOWN_ERROR (for example":                        polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_unactionable gives class C3/method_off where the Substrate family gives NODE_INTERNAL_ERROR (for example":                   polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_unactionable gives class C3/method_off where the Substrate family gives UNKNOWN_ERROR (for example":                         polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_undecodable gives class C2/invalid where the Substrate family gives NODE_INTERNAL_ERROR (for example":                       polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_undecodable gives class C2/invalid where the Substrate family gives UNKNOWN_ERROR (for example":                             polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_unknown_validity gives class C5/ where the Substrate family gives NODE_INTERNAL_ERROR (for example":                         polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB jsonrpc: spec row substrate.tx_unknown_validity gives class C5/ where the Substrate family gives UNKNOWN_ERROR (for example":                               polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUB rest: spec row substrate.sidecar_parse_failed gives class C2/invalid where the Substrate family gives NODE_INTERNAL_ERROR (for example":                    sidecarSubmitDifference,
+	"POLKADOTASSETHUB rest: spec row substrate.sidecar_parse_failed gives class C2/invalid where the Substrate family gives USER_INVALID_REQUEST (for example":                   sidecarSubmitDifference,
+	"POLKADOTASSETHUB rest: spec row substrate.sidecar_submit_refused gives CHAIN_TX_REJECTED where the Substrate family gives NODE_INTERNAL_ERROR (for example":                 sidecarSubmitDifference,
+	"POLKADOTASSETHUB rest: spec row substrate.sidecar_submit_refused gives CHAIN_TX_REJECTED where the Substrate family gives USER_INVALID_REQUEST (for example":                sidecarSubmitDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_ancient_birth_block gives class C2/invalid where the Substrate family gives NODE_INTERNAL_ERROR (for example":              polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_ancient_birth_block gives class C2/invalid where the Substrate family gives UNKNOWN_ERROR (for example":                    polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_bad_format gives class C2/invalid where the Substrate family gives NODE_INTERNAL_ERROR (for example":                       polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_bad_format gives class C2/invalid where the Substrate family gives UNKNOWN_ERROR (for example":                             polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_bad_proof gives CHAIN_INVALID_SIGNATURE where the Substrate family gives NODE_INTERNAL_ERROR (for example":                 polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_bad_proof gives CHAIN_INVALID_SIGNATURE where the Substrate family gives UNKNOWN_ERROR (for example":                       polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_bad_signer gives class C2/invalid where the Substrate family gives NODE_INTERNAL_ERROR (for example":                       polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_bad_signer gives class C2/invalid where the Substrate family gives UNKNOWN_ERROR (for example":                             polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_call_not_expected gives class C2/invalid where the Substrate family gives NODE_INTERNAL_ERROR (for example":                polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_call_not_expected gives class C2/invalid where the Substrate family gives UNKNOWN_ERROR (for example":                      polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_cycle_detected gives class C2/invalid where the Substrate family gives NODE_INTERNAL_ERROR (for example":                   polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_cycle_detected gives class C2/invalid where the Substrate family gives UNKNOWN_ERROR (for example":                         polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_exhausts_resources gives class C2/over_limit where the Substrate family gives NODE_INTERNAL_ERROR (for example":            polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_exhausts_resources gives class C2/over_limit where the Substrate family gives UNKNOWN_ERROR (for example":                  polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_future gives CHAIN_NONCE_TOO_HIGH where the Substrate family gives NODE_INTERNAL_ERROR (for example":                       polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_future gives CHAIN_NONCE_TOO_HIGH where the Substrate family gives UNKNOWN_ERROR (for example":                             polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_future_rejected gives class C3/limit where the Substrate family gives NODE_INTERNAL_ERROR (for example":                    polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_future_rejected gives class C3/limit where the Substrate family gives UNKNOWN_ERROR (for example":                          polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_immediately_dropped gives CHAIN_MEMPOOL_FULL where the Substrate family gives NODE_INTERNAL_ERROR (for example":            polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_immediately_dropped gives CHAIN_MEMPOOL_FULL where the Substrate family gives UNKNOWN_ERROR (for example":                  polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_invalid gives class C2/invalid where the Substrate family gives NODE_INTERNAL_ERROR (for example":                          polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_invalid gives class C2/invalid where the Substrate family gives UNKNOWN_ERROR (for example":                                polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_invalid_block_id gives class C3/not_found where the Substrate family gives NODE_INTERNAL_ERROR (for example":               polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_invalid_block_id gives class C3/not_found where the Substrate family gives UNKNOWN_ERROR (for example":                     polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_no_tags gives class C2/invalid where the Substrate family gives NODE_INTERNAL_ERROR (for example":                          polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_no_tags gives class C2/invalid where the Substrate family gives UNKNOWN_ERROR (for example":                                polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_payment gives CHAIN_INSUFFICIENT_FUNDS where the Substrate family gives NODE_INTERNAL_ERROR (for example":                  polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_payment gives CHAIN_INSUFFICIENT_FUNDS where the Substrate family gives UNKNOWN_ERROR (for example":                        polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_priority_too_low gives CHAIN_TX_REPLACEMENT_UNDERPRICED where the Substrate family gives NODE_INTERNAL_ERROR (for example": polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_priority_too_low gives CHAIN_TX_REPLACEMENT_UNDERPRICED where the Substrate family gives UNKNOWN_ERROR (for example":       polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_stale gives CHAIN_NONCE_TOO_LOW where the Substrate family gives NODE_INTERNAL_ERROR (for example":                         polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_stale gives CHAIN_NONCE_TOO_LOW where the Substrate family gives UNKNOWN_ERROR (for example":                               polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_temporarily_banned gives class C3/limit where the Substrate family gives NODE_INTERNAL_ERROR (for example":                 polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_temporarily_banned gives class C3/limit where the Substrate family gives UNKNOWN_ERROR (for example":                       polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_unactionable gives class C3/method_off where the Substrate family gives NODE_INTERNAL_ERROR (for example":                  polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_unactionable gives class C3/method_off where the Substrate family gives UNKNOWN_ERROR (for example":                        polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_undecodable gives class C2/invalid where the Substrate family gives NODE_INTERNAL_ERROR (for example":                      polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_undecodable gives class C2/invalid where the Substrate family gives UNKNOWN_ERROR (for example":                            polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_unknown_validity gives class C5/ where the Substrate family gives NODE_INTERNAL_ERROR (for example":                        polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP jsonrpc: spec row substrate.tx_unknown_validity gives class C5/ where the Substrate family gives UNKNOWN_ERROR (for example":                              polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBP rest: spec row substrate.sidecar_parse_failed gives class C2/invalid where the Substrate family gives NODE_INTERNAL_ERROR (for example":                   sidecarSubmitDifference,
+	"POLKADOTASSETHUBP rest: spec row substrate.sidecar_parse_failed gives class C2/invalid where the Substrate family gives USER_INVALID_REQUEST (for example":                  sidecarSubmitDifference,
+	"POLKADOTASSETHUBP rest: spec row substrate.sidecar_submit_refused gives CHAIN_TX_REJECTED where the Substrate family gives NODE_INTERNAL_ERROR (for example":                sidecarSubmitDifference,
+	"POLKADOTASSETHUBP rest: spec row substrate.sidecar_submit_refused gives CHAIN_TX_REJECTED where the Substrate family gives USER_INVALID_REQUEST (for example":               sidecarSubmitDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_ancient_birth_block gives class C2/invalid where the Substrate family gives NODE_INTERNAL_ERROR (for example":              polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_ancient_birth_block gives class C2/invalid where the Substrate family gives UNKNOWN_ERROR (for example":                    polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_bad_format gives class C2/invalid where the Substrate family gives NODE_INTERNAL_ERROR (for example":                       polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_bad_format gives class C2/invalid where the Substrate family gives UNKNOWN_ERROR (for example":                             polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_bad_proof gives CHAIN_INVALID_SIGNATURE where the Substrate family gives NODE_INTERNAL_ERROR (for example":                 polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_bad_proof gives CHAIN_INVALID_SIGNATURE where the Substrate family gives UNKNOWN_ERROR (for example":                       polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_bad_signer gives class C2/invalid where the Substrate family gives NODE_INTERNAL_ERROR (for example":                       polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_bad_signer gives class C2/invalid where the Substrate family gives UNKNOWN_ERROR (for example":                             polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_call_not_expected gives class C2/invalid where the Substrate family gives NODE_INTERNAL_ERROR (for example":                polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_call_not_expected gives class C2/invalid where the Substrate family gives UNKNOWN_ERROR (for example":                      polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_cycle_detected gives class C2/invalid where the Substrate family gives NODE_INTERNAL_ERROR (for example":                   polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_cycle_detected gives class C2/invalid where the Substrate family gives UNKNOWN_ERROR (for example":                         polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_exhausts_resources gives class C2/over_limit where the Substrate family gives NODE_INTERNAL_ERROR (for example":            polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_exhausts_resources gives class C2/over_limit where the Substrate family gives UNKNOWN_ERROR (for example":                  polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_future gives CHAIN_NONCE_TOO_HIGH where the Substrate family gives NODE_INTERNAL_ERROR (for example":                       polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_future gives CHAIN_NONCE_TOO_HIGH where the Substrate family gives UNKNOWN_ERROR (for example":                             polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_future_rejected gives class C3/limit where the Substrate family gives NODE_INTERNAL_ERROR (for example":                    polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_future_rejected gives class C3/limit where the Substrate family gives UNKNOWN_ERROR (for example":                          polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_immediately_dropped gives CHAIN_MEMPOOL_FULL where the Substrate family gives NODE_INTERNAL_ERROR (for example":            polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_immediately_dropped gives CHAIN_MEMPOOL_FULL where the Substrate family gives UNKNOWN_ERROR (for example":                  polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_invalid gives class C2/invalid where the Substrate family gives NODE_INTERNAL_ERROR (for example":                          polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_invalid gives class C2/invalid where the Substrate family gives UNKNOWN_ERROR (for example":                                polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_invalid_block_id gives class C3/not_found where the Substrate family gives NODE_INTERNAL_ERROR (for example":               polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_invalid_block_id gives class C3/not_found where the Substrate family gives UNKNOWN_ERROR (for example":                     polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_no_tags gives class C2/invalid where the Substrate family gives NODE_INTERNAL_ERROR (for example":                          polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_no_tags gives class C2/invalid where the Substrate family gives UNKNOWN_ERROR (for example":                                polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_payment gives CHAIN_INSUFFICIENT_FUNDS where the Substrate family gives NODE_INTERNAL_ERROR (for example":                  polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_payment gives CHAIN_INSUFFICIENT_FUNDS where the Substrate family gives UNKNOWN_ERROR (for example":                        polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_priority_too_low gives CHAIN_TX_REPLACEMENT_UNDERPRICED where the Substrate family gives NODE_INTERNAL_ERROR (for example": polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_priority_too_low gives CHAIN_TX_REPLACEMENT_UNDERPRICED where the Substrate family gives UNKNOWN_ERROR (for example":       polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_stale gives CHAIN_NONCE_TOO_LOW where the Substrate family gives NODE_INTERNAL_ERROR (for example":                         polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_stale gives CHAIN_NONCE_TOO_LOW where the Substrate family gives UNKNOWN_ERROR (for example":                               polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_temporarily_banned gives class C3/limit where the Substrate family gives NODE_INTERNAL_ERROR (for example":                 polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_temporarily_banned gives class C3/limit where the Substrate family gives UNKNOWN_ERROR (for example":                       polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_unactionable gives class C3/method_off where the Substrate family gives NODE_INTERNAL_ERROR (for example":                  polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_unactionable gives class C3/method_off where the Substrate family gives UNKNOWN_ERROR (for example":                        polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_undecodable gives class C2/invalid where the Substrate family gives NODE_INTERNAL_ERROR (for example":                      polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_undecodable gives class C2/invalid where the Substrate family gives UNKNOWN_ERROR (for example":                            polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_unknown_validity gives class C5/ where the Substrate family gives NODE_INTERNAL_ERROR (for example":                        polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT jsonrpc: spec row substrate.tx_unknown_validity gives class C5/ where the Substrate family gives UNKNOWN_ERROR (for example":                              polkadotAuthorRefusalDifference,
+	"POLKADOTASSETHUBT rest: spec row substrate.sidecar_parse_failed gives class C2/invalid where the Substrate family gives NODE_INTERNAL_ERROR (for example":                   sidecarSubmitDifference,
+	"POLKADOTASSETHUBT rest: spec row substrate.sidecar_parse_failed gives class C2/invalid where the Substrate family gives USER_INVALID_REQUEST (for example":                  sidecarSubmitDifference,
+	"POLKADOTASSETHUBT rest: spec row substrate.sidecar_submit_refused gives CHAIN_TX_REJECTED where the Substrate family gives NODE_INTERNAL_ERROR (for example":                sidecarSubmitDifference,
+	"POLKADOTASSETHUBT rest: spec row substrate.sidecar_submit_refused gives CHAIN_TX_REJECTED where the Substrate family gives USER_INVALID_REQUEST (for example":               sidecarSubmitDifference,
+	"FVM jsonrpc: spec row evm.account_not_found gives CHAIN_ACCOUNT_NOT_FOUND where the EVM family gives CHAIN_NONCE_TOO_LOW (for example":                                      lotusReadErrorDifference,
+	"FVM jsonrpc: spec row evm.account_not_found gives CHAIN_ACCOUNT_NOT_FOUND where the EVM family gives NODE_INTERNAL_ERROR (for example":                                      lotusReadErrorDifference,
+	"FVM jsonrpc: spec row evm.account_not_found gives CHAIN_ACCOUNT_NOT_FOUND where the EVM family gives UNKNOWN_ERROR (for example":                                            lotusReadErrorDifference,
+	"FVM jsonrpc: spec row evm.event_index_incomplete gives CHAIN_DATA_NOT_AVAILABLE where the EVM family gives CHAIN_NONCE_TOO_LOW (for example":                                lotusReadErrorDifference,
+	"FVM jsonrpc: spec row evm.event_index_incomplete gives CHAIN_DATA_NOT_AVAILABLE where the EVM family gives NODE_INTERNAL_ERROR (for example":                                lotusReadErrorDifference,
+	"FVM jsonrpc: spec row evm.event_index_incomplete gives CHAIN_DATA_NOT_AVAILABLE where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                          lotusReadErrorDifference,
+	"FVM jsonrpc: spec row evm.event_index_incomplete gives CHAIN_DATA_NOT_AVAILABLE where the EVM family gives UNKNOWN_ERROR (for example":                                      lotusReadErrorDifference,
+	"FVM jsonrpc: spec row evm.gas_fee_cap_too_low gives CHAIN_MAX_FEE_BELOW_BASE where the EVM family gives NODE_INTERNAL_ERROR (for example":                                   lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.gas_fee_cap_too_low gives CHAIN_MAX_FEE_BELOW_BASE where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                             lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.gas_fee_cap_too_low gives CHAIN_MAX_FEE_BELOW_BASE where the EVM family gives UNKNOWN_ERROR (for example":                                         lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.height_index_cold gives NODE_SYNCING where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                                           lotusReadErrorDifference,
+	"FVM jsonrpc: spec row evm.insufficient_funds gives CHAIN_INSUFFICIENT_FUNDS where the EVM family gives NODE_INTERNAL_ERROR (for example":                                    lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.insufficient_funds gives CHAIN_INSUFFICIENT_FUNDS where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                              lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.insufficient_funds gives CHAIN_INSUFFICIENT_FUNDS where the EVM family gives UNKNOWN_ERROR (for example":                                          lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.message_too_big gives CHAIN_TX_TOO_LARGE where the EVM family gives NODE_INTERNAL_ERROR (for example":                                             lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.message_too_big gives CHAIN_TX_TOO_LARGE where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                                       lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.message_too_big gives CHAIN_TX_TOO_LARGE where the EVM family gives UNKNOWN_ERROR (for example":                                                   lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.module_disabled gives NODE_METHOD_NOT_SUPPORTED where the EVM family gives CHAIN_NONCE_TOO_LOW (for example":                                      lotusModuleDisabledDifference,
+	"FVM jsonrpc: spec row evm.module_disabled gives NODE_METHOD_NOT_SUPPORTED where the EVM family gives NODE_INTERNAL_ERROR (for example":                                      lotusModuleDisabledDifference,
+	"FVM jsonrpc: spec row evm.module_disabled gives NODE_METHOD_NOT_SUPPORTED where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                                lotusModuleDisabledDifference,
+	"FVM jsonrpc: spec row evm.module_disabled gives NODE_METHOD_NOT_SUPPORTED where the EVM family gives UNKNOWN_ERROR (for example":                                            lotusModuleDisabledDifference,
+	"FVM jsonrpc: spec row evm.nonce_gap gives CHAIN_NONCE_TOO_HIGH where the EVM family gives NODE_INTERNAL_ERROR (for example":                                                 lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.nonce_gap gives CHAIN_NONCE_TOO_HIGH where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                                           lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.nonce_gap gives CHAIN_NONCE_TOO_HIGH where the EVM family gives UNKNOWN_ERROR (for example":                                                       lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.nonce_too_low gives CHAIN_NONCE_TOO_LOW where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                                        lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.null_round gives class C2/invalid where the EVM family gives CHAIN_NONCE_TOO_LOW (for example":                                                    lotusReadErrorDifference,
+	"FVM jsonrpc: spec row evm.null_round gives class C2/invalid where the EVM family gives NODE_INTERNAL_ERROR (for example":                                                    lotusReadErrorDifference,
+	"FVM jsonrpc: spec row evm.null_round gives class C2/invalid where the EVM family gives UNKNOWN_ERROR (for example":                                                          lotusReadErrorDifference,
+	"FVM jsonrpc: spec row evm.state_fork_unavailable gives CHAIN_STATE_PRUNED where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                                lotusReadErrorDifference,
+	"FVM jsonrpc: spec row evm.value_exceeds_supply gives class C2/invalid where the EVM family gives NODE_INTERNAL_ERROR (for example":                                          lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.value_exceeds_supply gives class C2/invalid where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                                    lotusMpoolRefusalDifference,
+	"FVM jsonrpc: spec row evm.value_exceeds_supply gives class C2/invalid where the EVM family gives UNKNOWN_ERROR (for example":                                                lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.account_not_found gives CHAIN_ACCOUNT_NOT_FOUND where the EVM family gives CHAIN_NONCE_TOO_LOW (for example":                                     lotusReadErrorDifference,
+	"FVMT jsonrpc: spec row evm.account_not_found gives CHAIN_ACCOUNT_NOT_FOUND where the EVM family gives NODE_INTERNAL_ERROR (for example":                                     lotusReadErrorDifference,
+	"FVMT jsonrpc: spec row evm.account_not_found gives CHAIN_ACCOUNT_NOT_FOUND where the EVM family gives UNKNOWN_ERROR (for example":                                           lotusReadErrorDifference,
+	"FVMT jsonrpc: spec row evm.event_index_incomplete gives CHAIN_DATA_NOT_AVAILABLE where the EVM family gives CHAIN_NONCE_TOO_LOW (for example":                               lotusReadErrorDifference,
+	"FVMT jsonrpc: spec row evm.event_index_incomplete gives CHAIN_DATA_NOT_AVAILABLE where the EVM family gives NODE_INTERNAL_ERROR (for example":                               lotusReadErrorDifference,
+	"FVMT jsonrpc: spec row evm.event_index_incomplete gives CHAIN_DATA_NOT_AVAILABLE where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                         lotusReadErrorDifference,
+	"FVMT jsonrpc: spec row evm.event_index_incomplete gives CHAIN_DATA_NOT_AVAILABLE where the EVM family gives UNKNOWN_ERROR (for example":                                     lotusReadErrorDifference,
+	"FVMT jsonrpc: spec row evm.gas_fee_cap_too_low gives CHAIN_MAX_FEE_BELOW_BASE where the EVM family gives NODE_INTERNAL_ERROR (for example":                                  lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.gas_fee_cap_too_low gives CHAIN_MAX_FEE_BELOW_BASE where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                            lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.gas_fee_cap_too_low gives CHAIN_MAX_FEE_BELOW_BASE where the EVM family gives UNKNOWN_ERROR (for example":                                        lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.height_index_cold gives NODE_SYNCING where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                                          lotusReadErrorDifference,
+	"FVMT jsonrpc: spec row evm.insufficient_funds gives CHAIN_INSUFFICIENT_FUNDS where the EVM family gives NODE_INTERNAL_ERROR (for example":                                   lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.insufficient_funds gives CHAIN_INSUFFICIENT_FUNDS where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                             lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.insufficient_funds gives CHAIN_INSUFFICIENT_FUNDS where the EVM family gives UNKNOWN_ERROR (for example":                                         lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.message_too_big gives CHAIN_TX_TOO_LARGE where the EVM family gives NODE_INTERNAL_ERROR (for example":                                            lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.message_too_big gives CHAIN_TX_TOO_LARGE where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                                      lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.message_too_big gives CHAIN_TX_TOO_LARGE where the EVM family gives UNKNOWN_ERROR (for example":                                                  lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.module_disabled gives NODE_METHOD_NOT_SUPPORTED where the EVM family gives CHAIN_NONCE_TOO_LOW (for example":                                     lotusModuleDisabledDifference,
+	"FVMT jsonrpc: spec row evm.module_disabled gives NODE_METHOD_NOT_SUPPORTED where the EVM family gives NODE_INTERNAL_ERROR (for example":                                     lotusModuleDisabledDifference,
+	"FVMT jsonrpc: spec row evm.module_disabled gives NODE_METHOD_NOT_SUPPORTED where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                               lotusModuleDisabledDifference,
+	"FVMT jsonrpc: spec row evm.module_disabled gives NODE_METHOD_NOT_SUPPORTED where the EVM family gives UNKNOWN_ERROR (for example":                                           lotusModuleDisabledDifference,
+	"FVMT jsonrpc: spec row evm.nonce_gap gives CHAIN_NONCE_TOO_HIGH where the EVM family gives NODE_INTERNAL_ERROR (for example":                                                lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.nonce_gap gives CHAIN_NONCE_TOO_HIGH where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                                          lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.nonce_gap gives CHAIN_NONCE_TOO_HIGH where the EVM family gives UNKNOWN_ERROR (for example":                                                      lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.nonce_too_low gives CHAIN_NONCE_TOO_LOW where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                                       lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.null_round gives class C2/invalid where the EVM family gives CHAIN_NONCE_TOO_LOW (for example":                                                   lotusReadErrorDifference,
+	"FVMT jsonrpc: spec row evm.null_round gives class C2/invalid where the EVM family gives NODE_INTERNAL_ERROR (for example":                                                   lotusReadErrorDifference,
+	"FVMT jsonrpc: spec row evm.null_round gives class C2/invalid where the EVM family gives UNKNOWN_ERROR (for example":                                                         lotusReadErrorDifference,
+	"FVMT jsonrpc: spec row evm.state_fork_unavailable gives CHAIN_STATE_PRUNED where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                               lotusReadErrorDifference,
+	"FVMT jsonrpc: spec row evm.value_exceeds_supply gives class C2/invalid where the EVM family gives NODE_INTERNAL_ERROR (for example":                                         lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.value_exceeds_supply gives class C2/invalid where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                                   lotusMpoolRefusalDifference,
+	"FVMT jsonrpc: spec row evm.value_exceeds_supply gives class C2/invalid where the EVM family gives UNKNOWN_ERROR (for example":                                               lotusMpoolRefusalDifference,
+}, declaredGroups...)
+
+// blockfrostNotFoundDifference is lava-specs #246's: CARDANO, and CARDANOT through its import, read
+// Blockfrost's documented not-found 404 as the data's absence, where the Cardano family reads the bare
+// 404 as a node that does not hold the data. The row ships at the shadow stage, so the router's
+// verdict changes only when Cardano moves to the reads stage.
+const blockfrostNotFoundDifference = "lava-specs #246: Blockfrost's documented not-found 404 is CHAIN_CARDANO_NOT_FOUND " +
+	"(C3, not_found), not NODE_DATA_NOT_HELD; the router acts on it from the reads stage on"
+
+// cardanoAllInputsSpentDifference is lava-specs #271's: CARDANO, and CARDANOT through its import, read
+// Blockfrost's 400 from POST /tx/submit whose message carries the Conway mempool rule's "All inputs
+// are spent" as CHAIN_DOUBLE_SPEND, where the Cardano family reads the 400 as USER_INVALID_REQUEST.
+// Neither verdict is retried, and both forward the node's answer. The row is a write row, so the
+// router acts on it only at stage all.
+const cardanoAllInputsSpentDifference = "lava-specs #271: Blockfrost's 400 saying all inputs are spent is " +
+	"CHAIN_DOUBLE_SPEND instead of USER_INVALID_REQUEST; the router acts on it from stage all on"
+
+// tezosInvalidSignatureDifference is lava-specs #272's: TEZOS, and TEZOST through its import, read
+// Octez's refusal of an injected operation, "The operation signature is invalid", as
+// CHAIN_INVALID_SIGNATURE, which leaves the url blameless. The Tezos family reads the 500 Octez
+// answers with as NODE_INTERNAL_ERROR, which counts against the url (EndpointAtFault), and the same
+// text under a 400 as USER_INVALID_REQUEST: the row names no status, so the check compares both. The
+// injection is a write, sent to every provider at once and never again, so the verdicts differ in
+// blame, not in a retry. The row is a write row, so the router acts on it only at stage all.
+const tezosInvalidSignatureDifference = "lava-specs #272: Octez's injection refusal for an invalid signature is " +
+	"CHAIN_INVALID_SIGNATURE instead of NODE_INTERNAL_ERROR (its 500) or USER_INVALID_REQUEST (a 400); " +
+	"the router acts on it from stage all on"
+
+// tezosInvalidSignatureWriteDifference is lava-specs #286's: product ruled Octez's refusal of an
+// operation whose signature is invalid a refused write, so the tezos.invalid_signature row gives
+// refused_it on TEZOS, and on TEZOST through its import, where no family row gives a write verdict
+// (Step 1 moved the family tables as they are). The verdict acts only once TEZOS lists rest in
+// write_rows, from stage all on.
+const tezosInvalidSignatureWriteDifference = "lava-specs #286: product's refused_it verdict for Octez's invalid-signature refusal; " +
+	"it acts only once TEZOS lists rest in write_rows, from stage all on"
+
+// stellarBadSequenceDifference is lava-specs #273's: XLM, and XLMT through its import, read Horizon's
+// tx_bad_seq result code in a 400 from POST /transactions as CHAIN_INVALID_SEQUENCE, the verdict
+// stellar-rpc's "ERROR txBAD_SEQ" already gets, where the Stellar family reads the 400 as
+// USER_INVALID_REQUEST. The check also builds replies that pair the row's code with the family's
+// texts, which only rpcInterfaceMessages.CheckStellarResponseError writes, for a stellar-rpc
+// sendTransaction reply (TRY_AGAIN_LATER and ERROR); the row's code wins there too, and a Horizon reply
+// never carries them. POST /transactions is a write, so the router acts on the row only at stage all.
+const stellarBadSequenceDifference = "lava-specs #273: Horizon's tx_bad_seq in a 400 from POST /transactions is " +
+	"CHAIN_INVALID_SEQUENCE instead of the Stellar family's verdicts; the router acts on it from stage all on"
+
+// stellarNotFoundDifference is lava-specs #295's: XLM, and XLMT through its import, read Horizon's
+// not-found 404 ("Resource Missing") on GET /accounts/{account_id} and
+// GET /transactions/{transaction_hash} as the data's absence, where the Stellar family reads the 404
+// as a node that does not hold the data. The row is a read row, so the router acts on it only from
+// stage reads on; at stage shadow each hit is counted as a read mismatch.
+const stellarNotFoundDifference = "lava-specs #295: Horizon's not-found 404 on an account or transaction lookup is " +
+	"CHAIN_STELLAR_NOT_FOUND (C3, not_found), not NODE_DATA_NOT_HELD; the router acts on it from the reads stage on"
+
+// bitcoinRESTBroadcastDifference is lava-specs #252's: BTC, and BTCT, BTCT4, BCH and BCHT through their
+// imports, read bitcoind's words in a 400 from POST /tx/send (Blockdaemon's Universal API relays the
+// node's refusal there) as the verdict their JSON-RPC rows give, where the Bitcoin family reads the 400
+// as USER_INVALID_REQUEST. Both verdicts are C2. The rows are writes, so the router acts on them only
+// at stage all, and before then each hit counts as a write mismatch. The family check never reads the
+// stage: these declarations go stale only when the Bitcoin family table gives the same verdicts, or
+// the rows leave lava-specs.
+const bitcoinRESTBroadcastDifference = "lava-specs #252: bitcoind's refusal in a 400 from POST /tx/send gets its JSON-RPC rows' " +
+	"verdict (C2) instead of USER_INVALID_REQUEST (C2); the router acts on it from stage all on"
+
+// solanaLongTermWordsUnderRequestErrorDifference is lava-specs #329's: SOLANA, and SOLANAT, SOLANAD,
+// KOII and KOIIT through their imports, read Solana's -32009 words ("missing in long-term storage")
+// under a node's -32700 or -32600 with the verdict the generic row gives that code, as #1019 does.
+// Since #956, main names those verdicts NODE_PARSE_ERROR and NODE_REFUSED_REQUEST. lava-specs keeps
+// the names the newest release registers, USER_PARSE_ERROR and USER_INVALID_REQUEST, because its CI
+// validates rows against that release. These declarations go stale when lava-specs renames the two
+// rows, once a release carries #956's names.
+const solanaLongTermWordsUnderRequestErrorDifference = "lava-specs #329: Solana's -32009 words under a node's -32700 or -32600 " +
+	"keep the names the newest release gives the generic verdicts (USER_PARSE_ERROR, USER_INVALID_REQUEST); " +
+	"main names them NODE_PARSE_ERROR and NODE_REFUSED_REQUEST since #956"
+
+// polkadotAuthorRefusalDifference is lava-specs #258's: POLKADOTASSETHUB, and POLKADOTASSETHUBP and
+// POLKADOTASSETHUBT through their imports, read polkadot-sdk's author RPC refusals to
+// author_submitExtrinsic and author_submitAndWatchExtrinsic with the verdicts polkadot-sdk's sources
+// document. The Substrate family has no row for these replies, so it reads them as NODE_INTERNAL_ERROR
+// or UNKNOWN_ERROR. Both methods are writes, so the router acts on the rows only at stage all. The
+// family check never reads the stage: these declarations go stale only when the Substrate family table
+// gives the same verdicts, or the rows leave lava-specs.
+const polkadotAuthorRefusalDifference = "lava-specs #258: polkadot-sdk's author RPC refusal to a submitted extrinsic " +
+	"gets the verdict polkadot-sdk documents instead of the Substrate family's fallback; the router acts on it from stage all on"
+
+// sidecarSubmitDifference is lava-specs #258's, for the same three chains: Substrate API Sidecar's
+// errors from POST /transaction and POST /rc/transaction (it can't parse the extrinsic, or the node
+// refused it) get the verdicts the Sidecar's source documents, where the Substrate family reads the
+// reply as USER_INVALID_REQUEST or NODE_INTERNAL_ERROR. The routes are writes, so the router acts on
+// the rows only at stage all; the declarations go stale as polkadotAuthorRefusalDifference's do.
+const sidecarSubmitDifference = "lava-specs #258: Substrate API Sidecar's error from POST /transaction gets the verdict " +
+	"its source documents instead of the Substrate family's; the router acts on it from stage all on"
+
+// lotusReadErrorDifference is lava-specs #241's: FVM, and FVMT through its import, read five Lotus
+// v1.39.1 errors on reads with the verdicts Lotus's source gives them: a null round
+// (CHAIN_EVM_NULL_ROUND, C2/invalid, code 12), receipts whose events the chain indexer has not caught
+// up on (CHAIN_DATA_NOT_AVAILABLE), a height index still behind (NODE_SYNCING, code -32002), an
+// explicit call on a state-migration epoch (CHAIN_STATE_PRUNED, code -32002) and an actor that doesn't
+// exist (CHAIN_ACCOUNT_NOT_FOUND, code 11). The EVM family has no row for Lotus's words, so it reads
+// these replies by their status or code: UNKNOWN_ERROR, NODE_INTERNAL_ERROR at a 500, and
+// NODE_RESOURCE_UNAVAILABLE under -32002. Its CHAIN_NONCE_TOO_LOW is for a reply the check builds with
+// Lotus's "message nonce too low" after the row's words, which no Lotus reply carries. The rows act on
+// reads, from stage reads on.
+const lotusReadErrorDifference = "lava-specs #241: Lotus's read errors get the verdicts its source gives them " +
+	"instead of the EVM family's fallback; the router acts on them from the reads stage on"
+
+// lotusModuleDisabledDifference is lava-specs #241's, for the same two chains: a Lotus node with its Eth
+// RPC or its chain indexer turned off answers eth_getTransactionReceipt, eth_getLogs,
+// eth_getBlockReceipts, eth_call and eth_sendRawTransaction, under both names, with "module disabled,
+// enable with Fevm.EnableEthRPC", which the row reads as NODE_METHOD_NOT_SUPPORTED. The EVM family
+// reads the reply by its status or code, as for lotusReadErrorDifference. The row acts on the reads
+// from stage reads on, and on eth_sendRawTransaction, a write, only at stage all.
+const lotusModuleDisabledDifference = "lava-specs #241: a Lotus node with its Eth RPC turned off is NODE_METHOD_NOT_SUPPORTED " +
+	"instead of the EVM family's fallback; the router acts on it from the reads stage on, and on a write from stage all on"
+
+// lotusMpoolRefusalDifference is lava-specs #241's, for the same two chains: Lotus's message pool refuses
+// a pushed message (Filecoin.MpoolBatchPush and eth_sendRawTransaction, under both names) whose nonce is
+// too low or leaves a gap, whose funds don't cover it, whose fee cap is below the base fee, which is too
+// large, or which sends more FIL than will ever exist (CHAIN_EVM_VALUE_EXCEEDS_SUPPLY, C2/invalid), and
+// the rows give each refusal the verdict Lotus's source gives it. The EVM family reads Lotus's words by
+// status or code, as for lotusReadErrorDifference; only "message nonce too low" is one its own nonce row
+// reads, the same way, except under -32002. The pushes are writes, so the router acts on the rows only
+// at stage all.
+const lotusMpoolRefusalDifference = "lava-specs #241: Lotus's message pool refusal of a pushed message gets the verdict " +
+	"its source gives it instead of the EVM family's fallback; the router acts on it from stage all on"
+
+// declaredGroup declares the same lines on each of its chains: each line, after a chain's name, is a
+// declaredDifferences key, with its reason. It is for the rows a root's section gives every chain
+// that imports it, where one lava-specs change makes the same differences on each. A chain that
+// starts to read the rows still fails until it is listed, and a listed chain that stops goes stale,
+// as with any key.
+type declaredGroup struct {
+	chains []string
+	lines  map[string]string
+}
+
+// declaredGroups are the groups declaredDifferences joins.
+var declaredGroups = []declaredGroup{
+	{chains: eth1EVMChains, lines: eth1DecisionRowLines(ChainFamilyEVM)},
+	{chains: eth1CosmosSDKChains, lines: eth1DecisionRowLines(ChainFamilyCosmosSDK)},
+	{chains: []string{"FVM", "FVMT"}, lines: lotusRowsPairedWithETH1Lines()},
+}
+
+// withDeclaredGroups adds each group's keys to declared. A key declared twice panics, so a group never
+// replaces a reason unseen.
+func withDeclaredGroups(declared map[string]string, groups ...declaredGroup) map[string]string {
+	for _, group := range groups {
+		for _, chain := range group.chains {
+			for line, reason := range group.lines {
+				key := chain + line
+				if _, twice := declared[key]; twice {
+					panic("the family check declares " + key + " twice")
+				}
+				declared[key] = reason
+			}
+		}
+	}
+	return declared
+}
+
+// eth1DecisionRows are lava-specs #309's rows for MAG-5268's decisions 2, 4, 6 and 7, in ETH1's
+// section, with the verdict each gives as the check writes it. Every chain that imports ETH1 reads
+// them. No family row reads their words, so on main a node's -32000 reply carrying them is unknown
+// under a 200 (UNKNOWN_ERROR) and takes its status's verdict under a 500 (NODE_INTERNAL_ERROR): each
+// row gives a chain two differences. The decision 2 rows also give a write verdict, refused_it, which
+// no family row gives. Decision 3's row, geth.request_timed_out, gives the verdict main's -32002 row
+// gives, so it makes no difference.
+var eth1DecisionRows = []struct{ id, verdict, write, reason string }{
+	{"geth.tx_fee_cap", "CHAIN_TX_REJECTED", "refused_it", eth1RefusedBeforePoolDifference},
+	{"geth.unprotected_transaction", "CHAIN_TX_REJECTED", "refused_it", eth1RefusedBeforePoolDifference},
+	{"geth.gas_tip_below_minimum", "CHAIN_TX_UNDERPRICED", "refused_it", eth1RefusedBeforePoolDifference},
+	{"geth.floor_data_gas_minimum_needed", "CHAIN_GAS_TOO_LOW", "", eth1OtherNodesWordsDifference},
+	{"geth.set_code_tx_without_authorization", "CHAIN_TX_REJECTED", "", eth1OtherNodesWordsDifference},
+	{"erigon.invalid_chain_id", "CHAIN_INVALID_SIGNATURE", "", eth1OtherNodesWordsDifference},
+	{"geth.transaction_type_not_supported", "class C3/version", "", eth1VersionOrForkDifference},
+	{"geth.unsupported_blob_tx_version", "class C3/version", "", eth1VersionOrForkDifference},
+	{"geth.blob_sidecar_conversion_failed", "class C3/version", "", eth1VersionOrForkDifference},
+	{"geth.unexpected_sidecar_version", "class C3/version", "", eth1VersionOrForkDifference},
+	{"erigon.blob_sidecar_conversion_failed", "class C3/version", "", eth1VersionOrForkDifference},
+	{"geth.blob_proof_count", "CHAIN_TX_REJECTED", "", eth1VersionOrForkDifference},
+	{"geth.account_limit_exceeded", "class C3/limit", "", eth1PoolOrLoadDifference},
+	{"geth.address_already_reserved", "class C3/limit", "", eth1PoolOrLoadDifference},
+	{"geth.conversion_queue_overloaded", "class C3/limit", "", eth1PoolOrLoadDifference},
+}
+
+// eth1DecisionRowLines are the lines eth1DecisionRows give a chain of family that reads them, after
+// the chain's name.
+func eth1DecisionRowLines(family ChainFamily) map[string]string {
+	lines := map[string]string{}
+	for _, row := range eth1DecisionRows {
+		for _, familyVerdict := range []string{"UNKNOWN_ERROR", "NODE_INTERNAL_ERROR"} {
+			line := fmt.Sprintf(" jsonrpc: spec row %s gives %s where the %s family gives %s (for example", row.id, row.verdict, family, familyVerdict)
+			lines[line] = row.reason
+		}
+		if row.write != "" {
+			line := fmt.Sprintf(": row %s gives a write verdict (%s); the %s family's rows give none", row.id, row.write, family)
+			lines[line] = eth1RefusedItDifference
+		}
+	}
+	return lines
+}
+
+// eth1EVMChains are the EVM family's chains that read ETH1's rows (lava-specs #309): ETH1 and the
+// chains that import it, FVM and FVMT among them.
+var eth1EVMChains = []string{
+	"0G", "0GT", "ABCORE", "ABCORET", "ALFAJORES", "ARBITRUM", "ARBITRUMN", "ARBITRUMS", "ARC",
+	"ARCT", "ASTAR", "ASTART", "AVALANCHEC", "AVALANCHECT", "AVAX", "AVAXT", "BASE", "BASES",
+	"BERA", "BERAB", "BERAT2", "BNC", "BOB", "BOBT", "BSC", "BSCT", "CELO", "CELOS", "CODEX",
+	"CODEXT", "CONFLUX", "CONFLUXT", "CRONOS", "CRONOST", "EOS", "EOST", "ETC", "ETCT", "ETH1",
+	"ETHEREUMPOW", "ETHEREUMPOWT", "ETHERLINK", "ETHERLINKT", "FLARE", "FLARET", "FLOW", "FLOWT",
+	"FTM250", "FTM4002", "FUSE", "FVM", "FVMT", "GENSYN", "GENSYNT", "GNOSIS", "GNOSIST", "HEDERA",
+	"HEDERAT", "HOD1", "HOL1", "INK", "INKT", "KAKAROTT", "KATANA", "KATANAT", "LINEA", "LINEAT",
+	"MANTAPACIFIC", "MANTAPACIFICT", "MANTLE", "MANTLET", "MEGAETH", "MEGAETHT", "MONAD", "MONADT",
+	"MOONBEAM", "MOONBEAMT", "MOONRIVER", "NEOX", "NEOXT", "OASIS", "OASIST", "OKB", "OKBT",
+	"OPTM", "OPTMS", "PEAQ", "PEAQT", "PHAROS", "PHAROST", "PLASMA", "PLASMAT", "PLUME", "PLUMET",
+	"POLYGON", "POLYGONA", "RACE", "RACET", "ROBINHOOD", "ROBINHOODT", "SCROLL", "SCROLLS", "SDN",
+	"SEP1", "SHAPE", "SHAPET", "SONGBIRD", "SONGBIRDT", "SONIC", "SONICB", "SONICT", "SPARK",
+	"STORY", "STORYT", "TEMPO", "TEMPOT", "UNICHAIN", "UNICHAINT", "WEMIX", "WEMIXT", "WORLDCHAIN",
+	"WORLDCHAINS", "XDC", "XDCT", "ZKSYNC", "ZKSYNCSP",
+}
+
+// eth1CosmosSDKChains are the Cosmos SDK family's chains that import ETH1 and serve EVM JSON-RPC.
+// Main reads their replies with the EVM node software's rows too (ChainScopeOf), so ETH1's rows give
+// them the differences they give the EVM family's chains, under their own family's name.
+var eth1CosmosSDKChains = []string{"EVMOS", "EVMOST", "INJECTIVE", "INJECTIVET", "SEI", "SEIT", "TSC", "TSCT"}
+
+// lotusRowsPairedWithETH1 are, for each of FVM's Lotus rows (lava-specs #241) with its verdict, the
+// verdicts the EVM family gives a reply the check builds by joining the row's words with an ETH1
+// row's (lava-specs #309). FVM reads its own rows ahead of the ones it imports (PRD §2.5), so its
+// Lotus row decides that reply, where the EVM family reads the ETH1 row's words.
+var lotusRowsPairedWithETH1 = map[string][]string{
+	"evm.account_not_found gives CHAIN_ACCOUNT_NOT_FOUND": {
+		"CHAIN_EXECUTION_REVERTED", "CHAIN_GAS_LIMIT_EXCEEDED", "CHAIN_GAS_TOO_LOW",
+		"CHAIN_INSUFFICIENT_FUNDS", "CHAIN_MAX_FEE_BELOW_BASE", "CHAIN_MEMPOOL_FULL",
+		"CHAIN_NONCE_TOO_HIGH", "CHAIN_TX_REPLACEMENT_UNDERPRICED", "CHAIN_TX_TOO_LARGE",
+		"CHAIN_TX_UNDERPRICED",
+	},
+	"evm.event_index_incomplete gives CHAIN_DATA_NOT_AVAILABLE": {
+		"CHAIN_EXECUTION_REVERTED", "CHAIN_GAS_LIMIT_EXCEEDED", "CHAIN_GAS_TOO_LOW",
+		"CHAIN_INSUFFICIENT_FUNDS", "CHAIN_INVALID_SIGNATURE", "CHAIN_MAX_FEE_BELOW_BASE",
+		"CHAIN_MEMPOOL_FULL", "CHAIN_NONCE_TOO_HIGH", "CHAIN_TX_REJECTED",
+		"CHAIN_TX_REPLACEMENT_UNDERPRICED", "CHAIN_TX_TOO_LARGE", "CHAIN_TX_UNDERPRICED",
+	},
+	"evm.gas_fee_cap_too_low gives CHAIN_MAX_FEE_BELOW_BASE": {
+		"CHAIN_EXECUTION_REVERTED", "CHAIN_GAS_LIMIT_EXCEEDED", "CHAIN_GAS_TOO_LOW",
+		"CHAIN_INSUFFICIENT_FUNDS", "CHAIN_INVALID_SIGNATURE", "CHAIN_MEMPOOL_FULL",
+		"CHAIN_NONCE_TOO_HIGH", "CHAIN_NONCE_TOO_LOW", "CHAIN_TX_REJECTED",
+		"CHAIN_TX_REPLACEMENT_UNDERPRICED", "CHAIN_TX_TOO_LARGE", "CHAIN_TX_UNDERPRICED",
+	},
+	"evm.insufficient_funds gives CHAIN_INSUFFICIENT_FUNDS": {
+		"CHAIN_EXECUTION_REVERTED", "CHAIN_GAS_LIMIT_EXCEEDED", "CHAIN_GAS_TOO_LOW",
+		"CHAIN_INVALID_SIGNATURE", "CHAIN_MAX_FEE_BELOW_BASE", "CHAIN_MEMPOOL_FULL",
+		"CHAIN_NONCE_TOO_HIGH", "CHAIN_NONCE_TOO_LOW", "CHAIN_TX_REJECTED",
+		"CHAIN_TX_REPLACEMENT_UNDERPRICED", "CHAIN_TX_TOO_LARGE", "CHAIN_TX_UNDERPRICED",
+	},
+	"evm.message_too_big gives CHAIN_TX_TOO_LARGE": {
+		"CHAIN_EXECUTION_REVERTED", "CHAIN_GAS_LIMIT_EXCEEDED", "CHAIN_GAS_TOO_LOW",
+		"CHAIN_INSUFFICIENT_FUNDS", "CHAIN_INVALID_SIGNATURE", "CHAIN_MAX_FEE_BELOW_BASE",
+		"CHAIN_MEMPOOL_FULL", "CHAIN_NONCE_TOO_HIGH", "CHAIN_NONCE_TOO_LOW", "CHAIN_TX_REJECTED",
+		"CHAIN_TX_REPLACEMENT_UNDERPRICED", "CHAIN_TX_UNDERPRICED",
+	},
+	"evm.module_disabled gives NODE_METHOD_NOT_SUPPORTED": {
+		"CHAIN_EXECUTION_REVERTED", "CHAIN_GAS_LIMIT_EXCEEDED", "CHAIN_GAS_TOO_LOW",
+		"CHAIN_INSUFFICIENT_FUNDS", "CHAIN_INVALID_SIGNATURE", "CHAIN_MAX_FEE_BELOW_BASE",
+		"CHAIN_MEMPOOL_FULL", "CHAIN_NONCE_TOO_HIGH", "CHAIN_TX_REJECTED",
+		"CHAIN_TX_REPLACEMENT_UNDERPRICED", "CHAIN_TX_TOO_LARGE", "CHAIN_TX_UNDERPRICED",
+	},
+	"evm.nonce_gap gives CHAIN_NONCE_TOO_HIGH": {
+		"CHAIN_EXECUTION_REVERTED", "CHAIN_GAS_LIMIT_EXCEEDED", "CHAIN_GAS_TOO_LOW",
+		"CHAIN_INSUFFICIENT_FUNDS", "CHAIN_INVALID_SIGNATURE", "CHAIN_MAX_FEE_BELOW_BASE",
+		"CHAIN_MEMPOOL_FULL", "CHAIN_NONCE_TOO_LOW", "CHAIN_TX_REJECTED",
+		"CHAIN_TX_REPLACEMENT_UNDERPRICED", "CHAIN_TX_TOO_LARGE", "CHAIN_TX_UNDERPRICED",
+	},
+	"evm.nonce_too_low gives CHAIN_NONCE_TOO_LOW": {
+		"CHAIN_EXECUTION_REVERTED",
+	},
+	"evm.null_round gives class C2/invalid": {
+		"CHAIN_EXECUTION_REVERTED", "CHAIN_GAS_LIMIT_EXCEEDED", "CHAIN_GAS_TOO_LOW",
+		"CHAIN_INSUFFICIENT_FUNDS", "CHAIN_MAX_FEE_BELOW_BASE", "CHAIN_MEMPOOL_FULL",
+		"CHAIN_NONCE_TOO_HIGH", "CHAIN_TX_REPLACEMENT_UNDERPRICED", "CHAIN_TX_TOO_LARGE",
+		"CHAIN_TX_UNDERPRICED",
+	},
+	"evm.value_exceeds_supply gives class C2/invalid": {
+		"CHAIN_EXECUTION_REVERTED", "CHAIN_GAS_LIMIT_EXCEEDED", "CHAIN_GAS_TOO_LOW",
+		"CHAIN_INSUFFICIENT_FUNDS", "CHAIN_INVALID_SIGNATURE", "CHAIN_MAX_FEE_BELOW_BASE",
+		"CHAIN_MEMPOOL_FULL", "CHAIN_NONCE_TOO_HIGH", "CHAIN_NONCE_TOO_LOW", "CHAIN_TX_REJECTED",
+		"CHAIN_TX_REPLACEMENT_UNDERPRICED", "CHAIN_TX_TOO_LARGE", "CHAIN_TX_UNDERPRICED",
+	},
+}
+
+// lotusRowsPairedWithETH1Lines are lotusRowsPairedWithETH1's lines, after the chain's name.
+func lotusRowsPairedWithETH1Lines() map[string]string {
+	lines := map[string]string{}
+	for row, familyVerdicts := range lotusRowsPairedWithETH1 {
+		for _, familyVerdict := range familyVerdicts {
+			lines[fmt.Sprintf(" jsonrpc: spec row %s where the EVM family gives %s (for example", row, familyVerdict)] = lotusPairedWithETH1Difference
+		}
+	}
+	return lines
+}
+
+// The reasons for lava-specs #309's differences. A row acts only in a router image that bundles a
+// lava-specs commit carrying it (PRD §5.4): on a read's reply from the reads stage on, and on a
+// write's only at stage all.
+const (
+	eth1RefusedBeforePoolDifference = "lava-specs #309, MAG-5268 decision 2: every EVM node refuses this send before its " +
+		"pool, on eth_sendRawTransaction, eth_sendRawTransactionSync and eth_sendTransaction alone; the router acts on it at stage all"
+	eth1RefusedItDifference = "lava-specs #309, MAG-5268 decision 2: a send every EVM node refuses before its pool never ran " +
+		"(refused_it); the router acts on it at stage all"
+	eth1OtherNodesWordsDifference = "lava-specs #309, MAG-5268 decision 4: another EVM node software's words for a refusal ETH1 " +
+		"already reads get that refusal's verdict; the router acts on them from the reads stage on, and on a write at stage all"
+	eth1VersionOrForkDifference = "lava-specs #309, MAG-5268 decision 6: this node's version or fork can't take the transaction " +
+		"(C3, version), and a malformed version-1 blob sidecar is CHAIN_TX_REJECTED; the router acts on them from the reads " +
+		"stage on, and on a write at stage all"
+	eth1PoolOrLoadDifference = "lava-specs #309, MAG-5268 decision 7: this node's pool or load turned the transaction away " +
+		"(C3, limit); the router acts on them from the reads stage on, and on a write at stage all"
+	lotusPairedWithETH1Difference = "lava-specs #241 and #309: on a reply carrying a Lotus row's words and an ETH1 row's, FVM's " +
+		"own Lotus row reads first and decides, where the EVM family reads the ETH1 row's words"
+)
 
 // applyDeclaredDifferences drops the differences a declaration covers, and returns the declarations
 // that covered none.
@@ -370,6 +943,8 @@ func mappingInputs(t *testing.T, mapping errorMapping) (code *int, texts []strin
 		return &matcher.code, nil, nil, true
 	case codeAndMessageMatcher:
 		return &matcher.code, []string{matcher.substring}, nil, true
+	case codeAndMessageRegexMatcher:
+		return &matcher.code, regexSamples(t, matcher.re.String()), nil, true
 	case messageContainsMatcher:
 		return nil, []string{matcher.substring}, nil, true
 	case messageRegexMatcher:
@@ -406,12 +981,20 @@ func probeRecord(apiInterface string, code any, text string, context probeContex
 // per difference, sorted. Disabled specs are left out: no router serves them (Appendix B's five
 // disabled Cosmos roots). A chain whose section, or a parent's, can't be read runs on the router's
 // own rules with none of its rows compared, which is a difference itself.
+//
+// Chains that read the same rows in the same family get the same verdicts on an interface, and most
+// chains read only rows they inherit: every chain that imports ETH1 reads ETH1's. So each distinct
+// comparison runs once (comparisonKey), and every chain that makes it gets its lines under its own
+// name, the same lines as when each chain ran its own.
 func familyRowDifferences(t *testing.T, catalog map[string]spectypes.Spec) []string {
 	t.Helper()
 	// One line per chain, interface and row, with the first reply that showed it.
 	differences := map[string]string{}
 	pairs, replies := 0, 0
-	defer func() { t.Logf("family check: %d chain-interface pairs, %d replies compared", pairs, replies) }()
+	compared := map[string]map[string]string{}
+	defer func() {
+		t.Logf("family check: %d chain-interface pairs, %d distinct comparisons, %d replies compared", pairs, len(compared), replies)
+	}()
 	noteKeyed := func(key, format string, args ...any) {
 		if _, seen := differences[key]; !seen {
 			differences[key] = fmt.Sprintf(format, args...)
@@ -461,104 +1044,156 @@ func familyRowDifferences(t *testing.T, catalog map[string]spectypes.Spec) []str
 			note("%s: sets write_rows %v; the %s family has no write rows (PRD §7 Step 1)", index, resolved.writeRows, family)
 		}
 		policy := &spectypes.ErrorsSection{SchemaVersion: spectypes.ErrorsSchemaVersion, Rows: resolved.rows, Shapes: resolved.shapes, WriteRows: resolved.writeRows}
+		// The chain's scope as ChainScopeOf gives it once the router registers the expanded spec: a
+		// Cosmos SDK chain that serves EVM JSON-RPC, such as EVMOS, reads the EVM node software's rows
+		// on main, so its rows are compared with those, not with its family's alone.
+		scope := FamilyScope(family)
+		scope.ServesEVMJSONRPC = scope.ServesEVMJSONRPC || servesEVMJSONRPC(*expanded)
 		for _, apiInterface := range servedInterfaces(expanded) {
 			pairs++
-			reaches := codeReachesRecord(apiInterface, resolved.shapes)
-			contexts := probeContexts(apiInterface, resolved.rows)
-			if apiInterface == spectypes.APIInterfaceRest {
-				contexts = append(contexts, familyStatusContexts(t, family)...)
+			key := comparisonKey(scope, apiInterface, policy)
+			found, done := compared[key]
+			if !done {
+				var count int
+				found, count = compareInterface(t, scope, apiInterface, policy)
+				compared[key] = found
+				replies += count
 			}
-
-			// Every reply: the same verdict with the chain's rows as with its family's.
-			codes, texts, detailTexts := probeInputs(t, family, resolved.rows, apiInterface, reaches)
-			compare := func(record ErrorRecord, context probeContext, ctx ReplyContext) {
-				replies++
-				withRows := ClassifyInOrder(policy, family, record, ctx)
-				familyOnly := ClassifyInOrder(nil, family, record, ctx)
-				if verdictKey(withRows) != verdictKey(familyOnly) {
-					decidedBy := "the router"
-					if withRows.Row != nil {
-						decidedBy = "spec row " + withRows.Row.ID
-					}
-					noteKeyed(strings.Join([]string{index, apiInterface, decidedBy, verdictKey(withRows), verdictKey(familyOnly)}, "|"),
-						"%s %s: %s gives %s where the %s family gives %s (for example %s, reply %s)",
-						index, apiInterface, decidedBy, verdictKey(withRows), family, verdictKey(familyOnly), context, describeRecord(record))
-				}
-			}
-			for _, context := range contexts {
-				ctx := ReplyContext{Method: context.method, IsWrite: context.isWrite}
-				for _, code := range codes {
-					for _, text := range texts {
-						compare(probeRecord(apiInterface, code, text, context), context, ctx)
-					}
-					for _, detail := range detailTexts {
-						record := probeRecord(apiInterface, code, "family check probe", context)
-						encoded, err := json.Marshal(detail)
-						require.NoError(t, err)
-						record.Detail = encoded
-						compare(record, context, ctx)
-					}
-				}
-				if apiInterface == spectypes.APIInterfaceGraphQL {
-					for _, path := range rowPaths(resolved.rows) {
-						record := probeRecord(apiInterface, nil, "family check probe", context)
-						record.Path = path
-						compare(record, context, ctx)
-					}
-				}
-			}
-			if !checked {
-				continue
-			}
-
-			// Every family row: where it decides a reply on main, a spec row decides it too.
-			for position, mapping := range chainErrorMappings[family] {
-				if RouterOwnedFamilyRow(family, mapping) {
-					continue
-				}
-				code, mappingTexts, _, ok := mappingInputs(t, mapping)
-				if !ok {
-					note("%s %s: the check can't build a reply for the %s family's row %d (%T): teach mappingInputs its shape", index, apiInterface, family, position, mapping.Matcher)
-					continue
-				}
-				if code != nil && !reaches {
-					continue // ClassifyRecord reads a REST or gRPC status as the code there
-				}
-				var recordCode any
-				if code != nil {
-					recordCode = json.Number(strconv.Itoa(*code))
-				}
-				var probeTexts []string
-				for _, text := range mappingTexts {
-					probeTexts = append(probeTexts, textVariants(text)...)
-				}
-				if len(probeTexts) == 0 {
-					probeTexts = []string{"family check probe"}
-				}
-				for _, context := range contexts {
-					ctx := ReplyContext{Method: context.method, IsWrite: context.isWrite}
-					for _, text := range probeTexts {
-						record := probeRecord(apiInterface, recordCode, text, context)
-						replies++
-						if _, rowCode, rowMessage := routerRowInputs(record); !mapping.Matcher.Matches(rowCode, rowMessage) {
-							continue // a variant this family row doesn't read (an anchored row and text before it)
-						}
-						familyOnly := ClassifyInOrder(nil, family, record, ctx)
-						if familyOnly.Classified() != mapping.RouterError {
-							continue // an earlier row decides this reply on main; not this family row's
-						}
-						withRows := ClassifyInOrder(policy, family, record, ctx)
-						if withRows.Stage != StageSpecRow || withRows.TookIt != familyOnly.TookIt {
-							noteKeyed(fmt.Sprintf("%s|%s|family row %d", index, apiInterface, position),
-								"%s %s: the %s family's row %d (%s) has no spec row (for example %s, reply %s)",
-								index, apiInterface, family, position, mapping.RouterError.Name, context, describeRecord(record))
-						}
-					}
-				}
+			for suffix, line := range found {
+				noteKeyed(index+"|"+suffix, "%s %s", index, line)
 			}
 		}
 	}
 	return slices.Sorted(maps.Values(differences))
+}
+
+// comparisonKey names what compareInterface reads: the scope, the interface, and the policy's rows,
+// shapes and write_rows. Rows and shapes count by identity. A chain reads the very rows its imports
+// decoded (spectypes.MergeErrorsSections keeps them), so the chains that read one parent's rows share
+// a key, and a chain with a row of its own, another set of parents, or another scope has a key of
+// its own.
+func comparisonKey(scope ChainScope, apiInterface string, policy *spectypes.ErrorsSection) string {
+	var key strings.Builder
+	fmt.Fprintf(&key, "%s|evm-jsonrpc=%t|%s|%q", scope.Family, scope.ServesEVMJSONRPC, apiInterface, policy.WriteRows)
+	for _, row := range policy.Rows {
+		fmt.Fprintf(&key, "|row %p", row)
+	}
+	for _, shape := range policy.Shapes {
+		fmt.Fprintf(&key, "|shape %p", shape)
+	}
+	return key.String()
+}
+
+// compareInterface compares, on apiInterface, every reply the check builds for policy's rows with
+// the verdict main gives it in scope: the family's rows, and the EVM node software's rows where the
+// chain serves EVM JSON-RPC. It returns each difference keyed and worded without the chain, whose
+// name familyRowDifferences puts in front, and the number of replies it compared.
+func compareInterface(t *testing.T, scope ChainScope, apiInterface string, policy *spectypes.ErrorsSection) (map[string]string, int) {
+	t.Helper()
+	family := scope.Family
+	// One line per row, with the first reply that showed it.
+	differences := map[string]string{}
+	replies := 0
+	noteKeyed := func(key, format string, args ...any) {
+		if _, seen := differences[key]; !seen {
+			differences[key] = fmt.Sprintf(format, args...)
+		}
+	}
+	reaches := codeReachesRecord(apiInterface, policy.Shapes)
+	contexts := probeContexts(apiInterface, policy.Rows)
+	if apiInterface == spectypes.APIInterfaceRest {
+		contexts = append(contexts, familyStatusContexts(t, family)...)
+	}
+
+	// Every reply: the same verdict with the chain's rows as with its family's.
+	codes, texts, detailTexts := probeInputs(t, family, policy.Rows, apiInterface, reaches)
+	compare := func(record ErrorRecord, context probeContext, ctx ReplyContext) {
+		replies++
+		withRows := RESTReadOnTop(ClassifyInOrderIn(policy, scope, record, ctx), record, ctx)
+		familyOnly := RESTReadOnTop(ClassifyInOrderIn(nil, scope, record, ctx), record, ctx)
+		if verdictKey(withRows) != verdictKey(familyOnly) {
+			decidedBy := "the router"
+			if withRows.Row != nil {
+				decidedBy = "spec row " + withRows.Row.ID
+			}
+			noteKeyed(strings.Join([]string{apiInterface, decidedBy, verdictKey(withRows), verdictKey(familyOnly)}, "|"),
+				"%s: %s gives %s where the %s family gives %s (for example %s, reply %s)",
+				apiInterface, decidedBy, verdictKey(withRows), family, verdictKey(familyOnly), context, describeRecord(record))
+		}
+	}
+	for _, context := range contexts {
+		ctx := ReplyContext{Method: context.method, IsWrite: context.isWrite, RESTRead: IsRESTReadMethod(apiInterface, context.method, context.isWrite)}
+		for _, code := range codes {
+			for _, text := range texts {
+				compare(probeRecord(apiInterface, code, text, context), context, ctx)
+			}
+			for _, detail := range detailTexts {
+				record := probeRecord(apiInterface, code, "family check probe", context)
+				encoded, err := json.Marshal(detail)
+				require.NoError(t, err)
+				record.Detail = encoded
+				compare(record, context, ctx)
+			}
+		}
+		if apiInterface == spectypes.APIInterfaceGraphQL {
+			for _, path := range rowPaths(policy.Rows) {
+				record := probeRecord(apiInterface, nil, "family check probe", context)
+				record.Path = path
+				compare(record, context, ctx)
+			}
+		}
+	}
+	if !slices.Contains(SpecRowFamilies, family) {
+		return differences, replies
+	}
+
+	// Every family row: where it decides a reply on main, a spec row decides it too.
+	for position, mapping := range chainErrorMappings[family] {
+		if RouterOwnedFamilyRow(family, mapping) {
+			continue
+		}
+		code, mappingTexts, _, ok := mappingInputs(t, mapping)
+		if !ok {
+			line := fmt.Sprintf("%s: the check can't build a reply for the %s family's row %d (%T): teach mappingInputs its shape", apiInterface, family, position, mapping.Matcher)
+			noteKeyed(line, "%s", line)
+			continue
+		}
+		if code != nil && !reaches {
+			continue // ClassifyRecord reads a REST or gRPC status as the code there
+		}
+		var recordCode any
+		if code != nil {
+			recordCode = json.Number(strconv.Itoa(*code))
+		}
+		var probeTexts []string
+		for _, text := range mappingTexts {
+			probeTexts = append(probeTexts, textVariants(text)...)
+		}
+		if len(probeTexts) == 0 {
+			probeTexts = []string{"family check probe"}
+		}
+		for _, context := range contexts {
+			ctx := ReplyContext{Method: context.method, IsWrite: context.isWrite, RESTRead: IsRESTReadMethod(apiInterface, context.method, context.isWrite)}
+			for _, text := range probeTexts {
+				record := probeRecord(apiInterface, recordCode, text, context)
+				replies++
+				if _, rowCode, rowMessage := routerRowInputs(record); !mapping.Matcher.Matches(rowCode, rowMessage) {
+					continue // a variant this family row doesn't read (an anchored row and text before it)
+				}
+				familyOnly := RESTReadOnTop(ClassifyInOrderIn(nil, scope, record, ctx), record, ctx)
+				if familyOnly.Classified() != mapping.RouterError {
+					continue // an earlier row decides this reply on main; not this family row's
+				}
+				withRows := RESTReadOnTop(ClassifyInOrderIn(policy, scope, record, ctx), record, ctx)
+				if withRows.Stage != StageSpecRow || withRows.TookIt != familyOnly.TookIt {
+					noteKeyed(fmt.Sprintf("%s|family row %d", apiInterface, position),
+						"%s: the %s family's row %d (%s) has no spec row (for example %s, reply %s)",
+						apiInterface, family, position, mapping.RouterError.Name, context, describeRecord(record))
+				}
+			}
+		}
+	}
+	return differences, replies
 }
 
 // familyStatusContexts are the REST contexts a family's status-bound rows need (Aptos's rows read
@@ -743,12 +1378,48 @@ func TestLavaSpecRowsMatchTheRouterFamilies(t *testing.T) {
 	differences, stale := applyDeclaredDifferences(familyRowDifferences(t, catalog), declaredDifferences)
 	if len(differences) > 0 {
 		t.Errorf("%d differences between lava-specs error rows and the rows each chain's family gives it on main (PRD §8.2). "+
-			"Fix the spec rows or the family table, or declare the difference in declaredDifferences with its Appendix B reason:\n  %s",
+			"Fix the spec rows or the family table, or declare the difference in declaredDifferences with its reason (the lava-specs change that makes it):\n  %s",
 			len(differences), strings.Join(differences, "\n  "))
 	}
 	if len(stale) > 0 {
 		t.Errorf("these declared differences no longer occur; remove them from declaredDifferences:\n  %s", strings.Join(stale, "\n  "))
 	}
+
+	t.Run("row classes pending in lava-specs", func(t *testing.T) {
+		for _, stale := range staleRowClassesPending(catalog, RowClassesPendingInLavaSpecs) {
+			t.Errorf("every lava-specs row naming %s now gives its registered class, or none names it. Remove its entry from "+
+				"RowClassesPendingInLavaSpecs (protocol/common/row_classes_pending.go), and what the entry names: %s",
+				stale, RowClassesPendingInLavaSpecs[stale].Change)
+		}
+	})
+}
+
+// staleRowClassesPending are the entries of pending (RowClassesPendingInLavaSpecs) no error row in
+// catalog still covers: none names the verdict giving the class and reason the entry says.
+func staleRowClassesPending(catalog map[string]spectypes.Spec, pending map[string]RowClassPending) []string {
+	covered := map[string]bool{}
+	for index := range catalog {
+		errors := catalog[index].Errors
+		if !errors.Readable() {
+			continue
+		}
+		for _, row := range errors.Rows {
+			if row == nil || row.Answer {
+				continue
+			}
+			if entry, ok := pending[row.Error]; ok && row.Class == entry.Class && row.Reason == entry.Reason {
+				covered[row.Error] = true
+			}
+		}
+	}
+	var stale []string
+	for name := range pending {
+		if !covered[name] {
+			stale = append(stale, name)
+		}
+	}
+	slices.Sort(stale)
+	return stale
 }
 
 // familyRowsAsSpecRows are spec rows equal to family's table on main, in its order, the
@@ -770,6 +1441,8 @@ func familyRowsAsSpecRows(t *testing.T, family ChainFamily, interfaces ...string
 			row.Code = json.RawMessage(strconv.Itoa(matcher.code))
 		case codeAndMessageMatcher:
 			row.Code, row.Contains = json.RawMessage(strconv.Itoa(matcher.code)), matcher.substring
+		case codeAndMessageRegexMatcher:
+			row.Code, row.Regex = json.RawMessage(strconv.Itoa(matcher.code)), matcher.re.String()
 		case messageContainsMatcher:
 			row.Contains = matcher.substring
 		case messageRegexMatcher:
@@ -864,6 +1537,28 @@ func TestFamilyCheck_ARowWithAnotherVerdictFails(t *testing.T) {
 	requireDifferenceContaining(t, differences, "STRK jsonrpc: spec row "+changed.ID+" gives "+changed.Error)
 }
 
+// Chains that read the same rows share one comparison, and a chain with a row of its own is compared
+// on its own: STRKB's replaced row is its difference alone, and STRKC, after it, reads STRK's rows.
+func TestFamilyCheck_AChildsOwnRowIsComparedOnTheChildAlone(t *testing.T) {
+	rows := familyRowsAsSpecRows(t, ChainFamilyStarknet, spectypes.APIInterfaceJsonRPC)
+	changed := *rows[0]
+	changed.Error = RouterErrorChainTxNotFound.Name
+	if rows[0].Error == changed.Error {
+		changed.Error = RouterErrorChainBlockNotFound.Name
+	}
+	catalog := map[string]spectypes.Spec{
+		"STRK":  familyCheckSpec("STRK", nil, rows),
+		"STRKA": familyCheckSpec("STRKA", []string{"STRK"}, nil),
+		"STRKB": familyCheckSpec("STRKB", []string{"STRK"}, []*spectypes.ErrorRow{&changed}),
+		"STRKC": familyCheckSpec("STRKC", []string{"STRK"}, nil),
+	}
+	differences := familyRowDifferences(t, catalog)
+	requireDifferenceContaining(t, differences, "STRKB jsonrpc: spec row "+changed.ID+" gives "+changed.Error)
+	for _, difference := range differences {
+		assert.True(t, strings.HasPrefix(difference, "STRKB jsonrpc: "), difference)
+	}
+}
+
 // Narrowing every row so it reads only reads, only one status or only one method leaves the family
 // rows deciding the rest on main: each fails.
 func TestFamilyCheck_ANarrowedRowFails(t *testing.T) {
@@ -939,6 +1634,32 @@ func TestFamilyCheck_RowsReachingAChainOfAnotherFamilyFailUntilItStopsInheriting
 	gainer.Errors = &spectypes.ErrorsSection{SchemaVersion: spectypes.ErrorsSchemaVersion, Inherit: &off}
 	catalog["EVMSTARK"] = gainer
 	assert.Empty(t, familyRowDifferences(t, catalog))
+}
+
+// A Cosmos SDK chain whose spec enables eth_sendRawTransaction reads the EVM node software's rows on
+// main (ChainScopeOf), as EVMOS does. Its spec row in geth's words gives the verdict main gives it,
+// so the check compares it in that scope and finds no difference. Without eth_sendRawTransaction,
+// main reads the same reply with the Cosmos SDK family's rows alone, and the row is a difference.
+func TestFamilyCheck_AChainThatServesEVMJSONRPCIsComparedWithTheEVMRowsMainGivesIt(t *testing.T) {
+	nonceTooLow := &spectypes.ErrorRow{
+		ID: "geth.nonce_too_low", Interface: spectypes.InterfaceList{spectypes.APIInterfaceJsonRPC},
+		Code: json.RawMessage("-32000"), Contains: "nonce too low", Error: RouterErrorChainNonceTooLow.Name,
+	}
+	catalog := func(servesEVMJSONRPC bool) map[string]spectypes.Spec {
+		// The geth row reads after the family's rows, where the router's EVM rows read on main.
+		rows := append(familyRowsAsSpecRows(t, ChainFamilyCosmosSDK, spectypes.APIInterfaceJsonRPC), nonceTooLow)
+		spec := familyCheckSpec("ETHERMINT", nil, rows)
+		spec.ApiCollections[0].Apis = []*spectypes.Api{{Name: "eth_sendRawTransaction", Enabled: servesEVMJSONRPC, Category: spectypes.SpecCategory{Stateful: 1}}}
+		return map[string]spectypes.Spec{"ETHERMINT": spec}
+	}
+
+	assert.Empty(t, familyRowDifferences(t, catalog(true)))
+
+	differences := familyRowDifferences(t, catalog(false))
+	require.NotEmpty(t, differences)
+	for _, difference := range differences {
+		assert.True(t, strings.HasPrefix(difference, "ETHERMINT jsonrpc: spec row geth.nonce_too_low gives CHAIN_NONCE_TOO_LOW where the CosmosSDK family gives "), difference)
+	}
 }
 
 // The Cosmos refusal rows are a router stage ahead of the spec rows (MAG-5606): a refused broadcast

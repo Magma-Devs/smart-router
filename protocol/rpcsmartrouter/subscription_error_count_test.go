@@ -94,7 +94,7 @@ func TestSubscriptionErrorFrameIsCountedAsTheSubscriptions(t *testing.T) {
 	require.Equal(t, common.ErrorSourceSubscription, got.source)
 	require.Equal(t, spectypes.APIInterfaceJsonRPC, got.apiInterface)
 	require.Equal(t, "ETH1", got.chainID)
-	require.Equal(t, "NODE_SERVER_ERROR", got.name, "the verdict the order gives the frame's record: a -32000 server error")
+	require.Equal(t, "UNKNOWN_ERROR", got.name, "the verdict the order gives the frame's record: a -32000 no row reads (MAG-5248 item 2)")
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -145,7 +145,10 @@ func TestRefusedSubscribeIsCountedAsTheSubscriptions(t *testing.T) {
 			_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
 			_, reply, err := client.ReadMessage()
 			require.NoError(t, err)
-			require.Contains(t, string(reply), "upstream rejected subscribe", "the client is refused")
+			// The client is refused with the router's own sentence; the node's answer stays in the log
+			// and relay_end.
+			require.Contains(t, string(reply), "could not start subscription", "the client is refused")
+			require.NotContains(t, string(reply), "upstream rejected subscribe", "the node's answer is not handed to the client")
 
 			require.Eventually(t, func() bool { return len(counted()) == 1 }, 2*time.Second, 5*time.Millisecond)
 			require.Equal(t, []countedError{{name: tc.verdict, chainID: "ETH1", apiInterface: spectypes.APIInterfaceJsonRPC, source: common.ErrorSourceSubscription}}, counted())
@@ -187,9 +190,9 @@ func TestRefusedRestoreIsCountedAsTheSubscriptions(t *testing.T) {
 // ended the subscription is its one attempt, a node error under the counted name.
 func TestRelayEnd_SubscriptionErrorFrame(t *testing.T) {
 	server := newRelayEndServer(t, "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t))
-	nodeErr := &rpcclient.JsonError{Code: -32000, Message: "subscription ended by the node"}
+	nodeErr := &rpcclient.JsonError{Code: -32603, Message: "subscription ended by the node"}
 	routerError := subscriptionNodeErrorVerdict("ETH1", spectypes.APIInterfaceJsonRPC, "eth_subscribe", false, nodeErr)
-	require.Equal(t, "NODE_SERVER_ERROR", routerError.Name)
+	require.Equal(t, "NODE_INTERNAL_ERROR", routerError.Name)
 
 	end := server.buildSubscriptionErrorFrameRelayEnd("eth_subscribe", "node-ws", nodeErr, routerError)
 	require.Empty(t, end.guid)
@@ -199,7 +202,7 @@ func TestRelayEnd_SubscriptionErrorFrame(t *testing.T) {
 	require.Equal(t, routerError.Name, end.errorCode)
 	require.Len(t, end.attempts, 1)
 	require.Equal(t, attemptOutcomeNodeError, end.attempts[0].outcome)
-	require.Equal(t, -32000, end.attempts[0].nodeCode)
+	require.Equal(t, -32603, end.attempts[0].nodeCode)
 	require.Equal(t, routerError.Name, end.attempts[0].errorCode)
 	require.Equal(t, "subscription ended by the node", end.attempts[0].message)
 	require.Equal(t, "subscription ended by the node", end.errorText)
@@ -233,13 +236,13 @@ func TestServerWritesTheRelayEndOfASubscriptionErrorFrame(t *testing.T) {
 	reporter := manager.errorFrameReporter.Load()
 	require.NotNil(t, reporter, "the server handed the manager its reporter")
 
-	nodeErr := &rpcclient.JsonError{Code: -32000, Message: "subscription ended by the node"}
+	nodeErr := &rpcclient.JsonError{Code: -32603, Message: "subscription ended by the node"}
 	(*reporter)("eth_subscribe", "node-ws", nodeErr, subscriptionNodeErrorVerdict("ETH1", spectypes.APIInterfaceJsonRPC, "eth_subscribe", false, nodeErr))
 	var lines []string
 	require.Eventually(t, func() bool { lines = read(); return len(lines) == 1 }, 2*time.Second, 5*time.Millisecond)
 	require.Contains(t, lines[0], `"selection":"subscription"`)
 	require.Contains(t, lines[0], `"served_by":"node-ws"`)
-	require.Contains(t, lines[0], `NODE_SERVER_ERROR`)
+	require.Contains(t, lines[0], `NODE_INTERNAL_ERROR`)
 }
 
 // The boot checks' errors are counted, as they were, but with source="boot", so the SLA's
@@ -381,9 +384,10 @@ func TestSubscriptionNodeErrorIsReadInTheChainsScope(t *testing.T) {
 		chainID, message, want string
 	}{
 		{"COSMOSEVM", "already known", "CHAIN_TX_ALREADY_KNOWN"},
-		{"COSMOSEVM", "subscription ended by the node", "NODE_SERVER_ERROR"},
+		// -32000 with no row is unknown in every scope since MAG-5248 item 2.
+		{"COSMOSEVM", "subscription ended by the node", "UNKNOWN_ERROR"},
 		{"NEWEVMRPC", "already known", "CHAIN_TX_ALREADY_KNOWN"},
-		{"NEWEVMRPC", "subscription ended by the node", "NODE_SERVER_ERROR"},
+		{"NEWEVMRPC", "subscription ended by the node", "UNKNOWN_ERROR"},
 		{"COSMOSHUB", "already known", "UNKNOWN_ERROR"},
 		{"COSMOSHUB", "subscription ended by the node", "UNKNOWN_ERROR"},
 	} {
