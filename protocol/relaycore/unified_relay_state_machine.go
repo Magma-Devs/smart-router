@@ -589,14 +589,27 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 		if sm.debugRelays {
 			utils.FormatDebug("Relay initiated with the following timeout schedule", utils.LogAttr("processingTimeout", processingTimeout), utils.LogAttr("attemptWindow", relayTimeout), utils.LogAttr("GUID", sm.ctx))
 		}
-		processingCtx, processingCtxCancel := context.WithTimeout(sm.ctx, processingTimeout)
+		// The router's budget, the window ticker's schedule and every window check are measured from
+		// this one start (MAG-6428).
+		budgetStart := time.Now()
+		routerBudgetEnds := budgetStart.Add(processingTimeout)
+		processingCtx, processingCtxCancel := context.WithDeadline(sm.ctx, routerBudgetEnds)
 		defer processingCtxCancel()
-		// Carried on every instruction that sends, so the relay path sends no copy once it has passed.
+		// Carried on every instruction that sends, so the relay path sends no copy once it has passed:
+		// the router's budget's end, or a gRPC caller's own deadline when that comes first.
 		budgetEnds, _ := processingCtx.Deadline()
-		// Every copy after the first goes out only with its whole attempt window inside what is left of
-		// the budget, so none is asked for after sendBy (windowFits, MAG-6428). The first attempt always
-		// goes out: the budget is never shorter than one window (common.GetTimeoutForProcessing).
-		sendBy := LastSendWithAWindow(budgetEnds, relayTimeout)
+		// Every copy after the first goes out only with its whole attempt window inside the router's
+		// budget (MAG-6428). A retry, a repeated send and the deciding attempt are decided on the
+		// clock: none is asked for after sendBy (windowFits). A hedge is decided on the ticker's
+		// schedule: none is asked for after hedgeSendBy, the end of the last whole window inside the
+		// budget (LastHedgeOnTheSchedule). Both are measured on the router's own budget, not on a
+		// caller's earlier deadline: that deadline only ends the request, and a copy it cuts counts
+		// against no one (common.CallerDeadlinePassed). Read on it, a caller that allows no more than
+		// one window would get no retry even after a first attempt that failed at once. The first
+		// attempt always goes out: the budget is never shorter than one window
+		// (common.GetTimeoutForProcessing).
+		sendBy := LastSendWithAWindow(routerBudgetEnds, relayTimeout)
+		hedgeSendBy := LastHedgeOnTheSchedule(budgetStart, processingTimeout, relayTimeout)
 
 		readResultsFromProcessor := func() {
 			utils.FormatTrace("[StateMachine] Waiting for results", utils.LogAttr("batch", sm.usedProviders.BatchNumber()), utils.LogAttr("GUID", sm.ctx))
@@ -899,9 +912,12 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 					continue
 				}
 
-				// A hedge too goes out only with its whole attempt window inside what is left of the
-				// budget (MAG-6428). Once it no longer fits, the request waits for the copies already out.
-				if !sm.windowFits(sendBy) {
+				// A hedge too goes out only with its whole attempt window inside the router's budget,
+				// decided on the ticker's schedule rather than on the moment this tick arrived
+				// (LastHedgeOnTheSchedule, MAG-6428): the tick always arrives a moment after it was due,
+				// and that moment must not decline a copy whose window ends as the budget ends. Once no
+				// further window fits, the request waits for the copies already out.
+				if !sm.windowFits(hedgeSendBy) {
 					continue
 				}
 
@@ -915,7 +931,8 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 						sm.notFoundHedges++
 					}
 					sm.stateTransition(sm.getLatestState())
-					relayTaskChannel <- RelayStateSendInstructions{RelayState: sm.getLatestState(), NumOfProviders: 1, BudgetEnds: budgetEnds, SendBy: sendBy}
+					// The relay path holds the hedge to the same schedule where its copy would leave.
+					relayTaskChannel <- RelayStateSendInstructions{RelayState: sm.getLatestState(), NumOfProviders: 1, BudgetEnds: budgetEnds, SendBy: hedgeSendBy}
 					// Counted when the dispatch is confirmed, in the batchUpdate arm — asking for a
 					// hedge is not the same as sending one.
 					sm.hedgePending = true

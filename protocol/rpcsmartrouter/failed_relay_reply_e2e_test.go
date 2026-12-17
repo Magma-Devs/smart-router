@@ -519,11 +519,10 @@ func TestFailedRelayReply_BudgetExpiryKeepsTheRequestHeaders_MAG3980(t *testing.
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}
-	// Two and a half windows: the ticker fires once inside the budget and hedges to the other
-	// upstream, whose whole window fits in what is left of the budget (MAG-6428). Its next tick
-	// finds less than a window left and sends nothing.
+	// Two windows: the ticker fires once inside the budget and hedges to the other upstream, with a
+	// window to spare. Its next tick finds both upstreams busy and sends nothing.
 	originalTimeout := common.DefaultTimeout
-	common.DefaultTimeout = 2*failedReplyRelayTimeout + failedReplyRelayTimeout/2
+	common.DefaultTimeout = 2 * failedReplyRelayTimeout
 	t.Cleanup(func() { common.DefaultTimeout = originalTimeout })
 
 	jsonRPC := failedReplyInterfaces()[0]
@@ -540,6 +539,38 @@ func TestFailedRelayReply_BudgetExpiryKeepsTheRequestHeaders_MAG3980(t *testing.
 	require.ElementsMatch(t, []string{"upstream-1", "upstream-2"},
 		strings.Split(read.header.Get(common.PROVIDER_ADDRESS_HEADER_NAME), ","),
 		"both upstreams were asked; nothing answered, so nothing follows them")
+	require.Equal(t, "true", read.header.Get(common.HEDGE_TRIGGERED_HEADER))
+}
+
+// MAG-6428: a budget of whole attempt windows keeps its last hedge. Through the real JSON-RPC
+// listener, with a 900 ms budget and a 300 ms window, two primaries that never answer and a backup
+// that does: the first copy goes to one primary, the hedge at the first window to the other, and the
+// hedge at the second window to the backup, which answers. That hedge's window ends as the budget
+// ends, so it goes out, and the client gets 200, as on main. Its tick always arrives a moment after the
+// budget's end less one window, and read on the clock that moment declined it: the client got 504.
+func TestFailedRelayReply_ABudgetOfWholeWindowsKeepsItsLastHedge_MAG6428(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	originalTimeout := common.DefaultTimeout
+	common.DefaultTimeout = 3 * failedReplyRelayTimeout
+	t.Cleanup(func() { common.DefaultTimeout = originalTimeout })
+
+	jsonRPC := failedReplyInterfaces()[0]
+	require.Equal(t, "jsonrpc", jsonRPC.name)
+	const answer = `{"jsonrpc":"2.0","id":77,"result":"0x10"}`
+
+	var primaryArrivals atomic.Int32
+	var backupArrivals atomic.Int64
+	send, _ := startFailedReplyRouterWithTiers(t, jsonRPC,
+		[]string{hangingUpstream(t, &primaryArrivals), hangingUpstream(t, &primaryArrivals)},
+		[]string{countingReplyUpstream(t, refusalReply{http.StatusOK, answer}, &backupArrivals)})
+	read := send()
+	require.Equal(t, http.StatusOK, read.status, read.body)
+	require.JSONEq(t, answer, read.body, "the backup's answer")
+	require.EqualValues(t, 2, primaryArrivals.Load(), "both primaries were asked")
+	require.EqualValues(t, 1, backupArrivals.Load(), "the third copy, the hedge whose window ends as the budget ends, went out")
+	require.Equal(t, "2", read.header.Get(common.RETRY_COUNT_HEADER_NAME), "three copies went out")
 	require.Equal(t, "true", read.header.Get(common.HEDGE_TRIGGERED_HEADER))
 }
 

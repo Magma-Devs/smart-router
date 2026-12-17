@@ -4212,10 +4212,10 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 
 	// The copies leave here. The relay loop checked the instruction when it took it (runRelayTasks),
 	// but the cache lookup, session selection and the consistency fallback's re-selection have run
-	// since. A copy that would now leave once the request's budget has ended, or with less than one
-	// attempt window of it left, is not sent (MAG-6428). Its sessions go back unused, as on every
-	// return between GetSessions and dispatch, so no provider is asked, scored or listed as an attempt,
-	// and the state machine asks for no further copy (relaycore.ErrNoWindowLeft).
+	// since. A copy that would now leave once the request's budget has ended, or after its SendBy, with
+	// less than one attempt window of the router's budget left, is not sent (MAG-6428). Its sessions go
+	// back unused, as on every return between GetSessions and dispatch, so no provider is asked, scored
+	// or listed as an attempt, and the state machine asks for no further copy (relaycore.ErrNoWindowLeft).
 	if now := time.Now(); requestBudgetOf(ctx).noCopyLeavesAt(now) {
 		utils.FormatDebug("less than one attempt window of the request's budget is left where the copy would leave, sending none",
 			utils.LogAttr("num_sessions", len(sessions)),

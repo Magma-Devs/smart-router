@@ -44,11 +44,13 @@ const StopReasonProcessingTimeout = "ProcessingTimeout"
 const StopReasonNoWindowLeft = "NoWindowLeft"
 
 // ErrNoWindowLeft is what the relay path reports to the state machine (UpdateBatch) for an instruction
-// it sent no copy of: by the time the copy could go out, the request's budget had ended or less than
-// one attempt window of it was left (MAG-6428). The relay path checks this when it takes the
-// instruction and again where the copy would leave, after the cache lookup and session selection, so
-// a slow step between the two cannot send a copy late. The state machine then asks for no further
-// copy, as when it finds no window left itself (StopReasonNoWindowLeft).
+// it sent no copy of: by the time the copy could go out, the request's budget had ended or the
+// instruction's SendBy had passed, so less than one attempt window of the router's budget was left,
+// read on the clock for a retry and on the window ticker's schedule for a hedge (MAG-6428). The relay
+// path checks this when it takes the instruction and again where the copy would leave, after the
+// cache lookup and session selection, so a slow step between the two cannot send a copy after its
+// SendBy. The state machine then asks for no further copy, as when it finds no window left itself
+// (StopReasonNoWindowLeft).
 var ErrNoWindowLeft = errors.New("less than one attempt window of the request's budget was left, so no copy was sent")
 
 // StopReasonCallerGone marks a request whose context was cancelled from outside rather than by its

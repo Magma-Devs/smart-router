@@ -130,11 +130,7 @@ func TestAddonProviderFails_WritesNoNoProvidersForAddon(t *testing.T) {
 			server := &RPCSmartRouterServer{listenEndpoint: rpcEndpoint, chainParser: eth, consistencyConfig: relaycore.DefaultConsistencyValidationConfig(), sessionManager: csm, rpcSmartRouterLogs: logs}
 
 			guid := uint64(6074_100 + index)
-			// The request's budget is its context's deadline here, and debug_traceTransaction's
-			// attempt window is 10 s (100 compute units). A copy after the first goes out only with
-			// its whole window inside what is left of the budget (MAG-6428), so the wait leaves the
-			// retry room for one.
-			result, err := sendRelayEnd(t, server, guid, time.Minute, "", body)
+			result, err := sendRelayEnd(t, server, guid, relayEndShortWait, "", body)
 			if tc.reply != "" {
 				require.NoError(t, err)
 				require.JSONEq(t, tc.reply, string(result.Reply.Data), "the client gets the node's answer")

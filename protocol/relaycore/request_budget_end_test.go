@@ -3,6 +3,7 @@ package relaycore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 )
@@ -76,8 +78,9 @@ func TestStateMachine_AsksForNoFurtherAttemptOnceTheRequestBudgetHasEnded(t *tes
 
 // TestStateMachine_EverySendCarriesWhenTheRequestBudgetEnds: the first attempt and a hedge both carry
 // the request's processing deadline, which the relay path reads to send no copy after it. A hedge also
-// carries the last moment its whole attempt window fits in the budget (SendBy); the first attempt
-// carries none, as it always goes out (MAG-6428).
+// carries the last moment a hedge's whole attempt window fits in the budget on the window ticker's
+// schedule (SendBy): the end of the last whole window inside the budget. The first attempt carries
+// none, as it always goes out (MAG-6428).
 func TestStateMachine_EverySendCarriesWhenTheRequestBudgetEnds(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -102,7 +105,7 @@ func TestStateMachine_EverySendCarriesWhenTheRequestBudgetEnds(t *testing.T) {
 	require.Equal(t, first.BudgetEnds, hedge.BudgetEnds, "a hedge carries the same end")
 	require.False(t, BudgetSpent(hedge.BudgetEnds, time.Now()))
 	require.True(t, BudgetSpent(hedge.BudgetEnds, hedge.BudgetEnds))
-	require.Equal(t, first.BudgetEnds.Add(-20*time.Millisecond), hedge.SendBy, "one 20 ms attempt window before the budget's end")
+	require.Equal(t, first.BudgetEnds, hedge.SendBy, "5 s is 250 whole windows of 20 ms, so the last one ends as the budget ends")
 }
 
 // quietWindowSender is a RelaySenderInf with a 2 min processing budget and a 1 min attempt window, so
@@ -216,10 +219,12 @@ func nextWithin(tasks chan RelayStateSendInstructions, wait time.Duration) (Rela
 
 // TestStateMachine_SendsNoCopyWhoseWindowDoesNotFitInTheBudget: no copy after the first goes out unless
 // its whole attempt window fits in what is left of the request's budget (MAG-6428). For each send after
-// the first, the state machine asks for it when the clock reads exactly its last moment (a window that
-// ends as the budget ends fits), and not one nanosecond later. A retry it does not ask for ends the
-// request at once, as nothing is in flight, with NoWindowLeft, and carries the failed dispatch's error
-// when there was one; the deciding attempt's gate is not aimed for an attempt that is not sent.
+// the first other than a hedge, the state machine asks for it when the clock reads exactly its last
+// moment (a window that ends as the budget ends fits), and not one nanosecond later. A retry it does not
+// ask for ends the request at once, as nothing is in flight, with NoWindowLeft, and carries the failed
+// dispatch's error when there was one; the deciding attempt's gate is not aimed for an attempt that is
+// not sent. A hedge is decided on the window ticker's schedule, to the nanosecond at the end of the last
+// whole window inside the budget.
 func TestStateMachine_SendsNoCopyWhoseWindowDoesNotFitInTheBudget(t *testing.T) {
 	errNoSession := errors.New("no session")
 	for _, tc := range []struct {
@@ -284,20 +289,215 @@ func TestStateMachine_SendsNoCopyWhoseWindowDoesNotFitInTheBudget(t *testing.T) 
 		})
 	}
 
-	t.Run("a hedge goes out only while its window fits", func(t *testing.T) {
+	// A hedge is decided on the window ticker's schedule: the tick due as a window opens asks for a
+	// copy whose window is that one, and the copy fits when that window ends inside the budget. The
+	// clock reads when the tick arrived, which is always a moment after it was due, so a tick read
+	// anywhere inside a window is that window's.
+	t.Run("a hedge goes out while the window its tick opened ends inside the budget", func(t *testing.T) {
 		clock := newTestClock()
 		sm, tasks, _, first := startOnClock(t, &shortWindowSender{stubRelaySender{t: t}}, &limitPolicy{}, &countingGate{}, clock)
-		sendBy := first.BudgetEnds.Add(-20 * time.Millisecond)
-		clock.set(sendBy.Add(time.Nanosecond))
+		// 5 s is 250 whole windows of 20 ms. The tick that opens the last one arrives after the
+		// budget's end less one window, the last moment a retry's window fits on the clock.
+		clock.set(first.BudgetEnds.Add(-time.Nanosecond))
 		sm.UpdateBatch(nil) // the first attempt went out
-		_, asked := nextWithin(tasks, 300*time.Millisecond)
-		require.False(t, asked, "fifteen 20 ms windows pass and no hedge is asked for: none fits")
-		clock.set(sendBy)
 		hedge, ok := nextWithin(tasks, 10*time.Second)
 		require.True(t, ok)
-		require.False(t, hedge.IsDone(), "a window that ends as the budget ends fits: the hedge goes out")
-		require.Equal(t, sendBy, hedge.SendBy)
+		require.False(t, hedge.IsDone(), "the copy of the budget's last whole window goes out, though its tick arrived after the budget's end less one window")
+		require.Equal(t, first.BudgetEnds, hedge.SendBy, "the relay path holds it to the end of that window")
 	})
+
+	t.Run("a hedge does not go out once no whole window is left", func(t *testing.T) {
+		clock := newTestClock()
+		sm, tasks, _, first := startOnClock(t, &partWindowSender{stubRelaySender{t: t}}, &limitPolicy{}, &countingGate{}, clock)
+		// 5010 ms is 250 whole windows of 20 ms and 10 ms more: the last whole window ends 10 ms
+		// before the budget does.
+		lastWholeWindowEnds := first.BudgetEnds.Add(-10 * time.Millisecond)
+		clock.set(lastWholeWindowEnds.Add(time.Nanosecond))
+		sm.UpdateBatch(nil) // the first attempt went out
+		_, asked := nextWithin(tasks, 300*time.Millisecond)
+		require.False(t, asked, "fifteen 20 ms windows pass in the budget's last 10 ms and no hedge is asked for: a window that opens there does not fit")
+		clock.set(lastWholeWindowEnds)
+		hedge, ok := nextWithin(tasks, 10*time.Second)
+		require.True(t, ok)
+		require.False(t, hedge.IsDone(), "a tick read as the last whole window ends is that window's, and its copy goes out")
+		require.Equal(t, lastWholeWindowEnds, hedge.SendBy)
+	})
+}
+
+// partWindowSender is a RelaySenderInf with a 5010 ms processing budget and a 20 ms attempt window: 250
+// whole windows and 10 ms more.
+type partWindowSender struct{ stubRelaySender }
+
+func (partWindowSender) GetProcessingTimeout(chainlib.ChainMessage) (time.Duration, time.Duration) {
+	return 5*time.Second + 10*time.Millisecond, 20 * time.Millisecond
+}
+
+// threeWindowSender is a RelaySenderInf with a 300 ms processing budget and a 100 ms attempt window:
+// the chart's default 30 s budget and 10 s window, scaled down.
+type threeWindowSender struct{ stubRelaySender }
+
+func (threeWindowSender) GetProcessingTimeout(chainlib.ChainMessage) (time.Duration, time.Duration) {
+	return 300 * time.Millisecond, 100 * time.Millisecond
+}
+
+// TestStateMachine_HedgesOnTheTickerSchedule: on the real window ticker, a budget of three whole windows
+// sends three copies when every copy stays silent: the first attempt and a hedge at each of the two
+// ticks inside the budget (MAG-6428). The second hedge's window ends as the budget ends, so it fits.
+// Its tick always arrives a moment after the budget's end less one window, and read on the clock that
+// moment declined it in every run. Ten runs, so that no run's scheduling can decline it.
+func TestStateMachine_HedgesOnTheTickerSchedule(t *testing.T) {
+	for run := 1; run <= 10; run++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		sm, err := NewUnifiedRelayStateMachine(ctx, routersession.NewUsedProviders(nil),
+			&threeWindowSender{stubRelaySender{t: t}}, newRetryTestProtocolMessage(t, nil, nil), nil, false,
+			StateMachineConfig{MaxRetries: 10, SendRelayAttempts: 3, EnableTimeoutPriority: true}, &limitPolicy{}, nil, false)
+		require.NoError(t, err)
+		sm.SetResultsChecker(blockingChecker{results: make(chan struct{})}) // no copy ever answers
+		tasks, err := sm.GetRelayTaskChannel()
+		require.NoError(t, err)
+
+		copies := 0
+		var end RelayStateSendInstructions
+		for end.StopReason == "" {
+			next, ok := nextWithin(tasks, 10*time.Second)
+			require.True(t, ok, "run %d: the request ends", run)
+			if next.IsDone() {
+				end = next
+				continue
+			}
+			copies++
+			require.Less(t, copies, 10, "run %d: the request ends", run)
+			sm.UpdateBatch(nil) // the copy went out
+		}
+		cancel()
+		require.Equal(t, 3, copies, "run %d: the first attempt, and a hedge at each tick inside the budget", run)
+		require.Equal(t, StopReasonProcessingTimeout, end.StopReason, "run %d: every copy stayed silent", run)
+	}
+}
+
+// threeWindowsOf400msSender is a RelaySenderInf with a 1200 ms processing budget and a 400 ms attempt
+// window: three whole windows.
+type threeWindowsOf400msSender struct{ stubRelaySender }
+
+func (threeWindowsOf400msSender) GetProcessingTimeout(chainlib.ChainMessage) (time.Duration, time.Duration) {
+	return 1200 * time.Millisecond, 400 * time.Millisecond
+}
+
+// TestStateMachine_ACallerDeadlineLeavesTheHedgesTheirSchedule: the window ticker's schedule is
+// measured on the router's own budget too, not on a caller's earlier deadline (MAG-6428). With a 1200 ms
+// budget, a 400 ms window and a caller that allows 1000 ms, each of the two ticks inside the router's
+// budget sends a hedge, as on main. The second goes out before the caller's deadline, which ends the
+// request; a copy that deadline cuts counts against no one (common.CallerDeadlinePassed). Measured on
+// the caller's deadline, the second hedge's window did not fit.
+func TestStateMachine_ACallerDeadlineLeavesTheHedgesTheirSchedule(t *testing.T) {
+	// Built before the caller's clock starts: it loads the specs, which takes a while under -race, and
+	// the second tick must come well before the caller's deadline.
+	protocolMessage := newRetryTestProtocolMessage(t, nil, nil)
+	callerCtx, cancelCaller := context.WithTimeout(context.Background(), 1000*time.Millisecond)
+	defer cancelCaller()
+	callerDeadline, _ := callerCtx.Deadline()
+	ctx, cancel := context.WithCancel(common.WithCallerDeadline(callerCtx)) // as the gRPC listener records it
+	defer cancel()
+	sm, err := NewUnifiedRelayStateMachine(ctx, routersession.NewUsedProviders(nil),
+		&threeWindowsOf400msSender{stubRelaySender{t: t}}, protocolMessage, nil, false,
+		StateMachineConfig{MaxRetries: 10, SendRelayAttempts: 3, EnableTimeoutPriority: true}, &limitPolicy{}, nil, false)
+	require.NoError(t, err)
+	sm.SetResultsChecker(blockingChecker{results: make(chan struct{})}) // no copy ever answers
+	tasks, err := sm.GetRelayTaskChannel()
+	require.NoError(t, err)
+
+	var hedges []RelayStateSendInstructions
+	var end RelayStateSendInstructions
+	for copies := 0; end.StopReason == ""; copies++ {
+		next, ok := nextWithin(tasks, 10*time.Second)
+		require.True(t, ok, "the request ends")
+		require.Less(t, copies, 10, "the request ends")
+		if next.IsDone() {
+			end = next
+			continue
+		}
+		if copies > 0 {
+			hedges = append(hedges, next)
+		}
+		sm.UpdateBatch(nil) // the copy went out
+	}
+	require.Len(t, hedges, 2, "a hedge at each tick inside the router's budget")
+	for _, hedge := range hedges {
+		require.Equal(t, callerDeadline, hedge.BudgetEnds, "no copy goes out after the caller's deadline")
+		require.True(t, hedge.SendBy.After(hedge.BudgetEnds), "its schedule is the router's 1200 ms, not the caller's 1000 ms")
+	}
+	require.Equal(t, StopReasonCallerGone, end.StopReason, "the caller's deadline ended the request")
+}
+
+// chartBudgetSender is a RelaySenderInf with the chart's default 30 s processing budget and a 10 s
+// attempt window.
+type chartBudgetSender struct{ stubRelaySender }
+
+func (chartBudgetSender) GetProcessingTimeout(chainlib.ChainMessage) (time.Duration, time.Duration) {
+	return 30 * time.Second, 10 * time.Second
+}
+
+// TestStateMachine_ACallerDeadlineLeavesTheRetryItsWindow: a gRPC caller's own deadline ends the
+// request, and no copy goes out after it, but a copy's window is measured on the router's own budget
+// (MAG-6428). With a 30 s budget and a 10 s window, a caller that allows 5 s or 10 s, half a window or
+// one, still gets its retry after a first attempt that fails at once, as on main. The retry carries the
+// caller's deadline as the end of its budget and the router's budget less one window as its SendBy, so
+// the relay path sends it. Measured on the caller's deadline, no retry's window fitted. A copy the
+// caller's deadline cuts counts against no one (common.CallerDeadlinePassed).
+func TestStateMachine_ACallerDeadlineLeavesTheRetryItsWindow(t *testing.T) {
+	for _, callerTimeout := range []time.Duration{5 * time.Second, 10 * time.Second} {
+		for _, tc := range []struct {
+			name       string
+			policy     func() RelayPolicyInf
+			failAtOnce func(sm RelayStateMachine, checker blockingChecker)
+		}{
+			{
+				name:       "its first dispatch reached no provider",
+				policy:     func() RelayPolicyInf { return &retrySendPolicy{} },
+				failAtOnce: func(sm RelayStateMachine, _ blockingChecker) { sm.UpdateBatch(errors.New("no session")) },
+			},
+			{
+				name:   "its first attempt came back without an answer",
+				policy: func() RelayPolicyInf { return &limitPolicy{} },
+				failAtOnce: func(sm RelayStateMachine, checker blockingChecker) {
+					sm.UpdateBatch(nil)
+					checker.results <- struct{}{}
+				},
+			},
+		} {
+			t.Run(fmt.Sprintf("a caller deadline of %s, %s", callerTimeout, tc.name), func(t *testing.T) {
+				callerCtx, cancelCaller := context.WithTimeout(context.Background(), callerTimeout)
+				t.Cleanup(cancelCaller)
+				callerDeadline, _ := callerCtx.Deadline()
+				ctx, cancel := context.WithCancel(common.WithCallerDeadline(callerCtx)) // as the gRPC listener records it
+				t.Cleanup(cancel)
+				before := time.Now()
+				sm, err := NewUnifiedRelayStateMachine(ctx, routersession.NewUsedProviders(nil),
+					&chartBudgetSender{stubRelaySender{t: t}}, newRetryTestProtocolMessage(t, nil, nil), nil, false,
+					StateMachineConfig{MaxRetries: 10, SendRelayAttempts: 3}, tc.policy(), nil, false)
+				require.NoError(t, err)
+				checker := blockingChecker{summary: ResultsSummary{NodeErrors: 1}, results: make(chan struct{}, 1)}
+				sm.SetResultsChecker(checker)
+				tasks, err := sm.GetRelayTaskChannel()
+				require.NoError(t, err)
+				first := <-tasks
+				after := time.Now()
+				require.False(t, first.IsDone())
+				require.Equal(t, callerDeadline, first.BudgetEnds, "setup: the caller's deadline comes before the router's 30 s")
+
+				tc.failAtOnce(sm, checker)
+				retry, ok := nextWithin(tasks, 10*time.Second)
+				require.True(t, ok)
+				require.False(t, retry.IsDone(), "the request is retried, got its end with %q", retry.StopReason)
+				require.Equal(t, callerDeadline, retry.BudgetEnds, "no copy goes out after the caller's deadline")
+				require.False(t, retry.SendBy.Before(before.Add(20*time.Second)), "the router's 30 s budget less one 10 s window, got %s", retry.SendBy.Sub(before))
+				require.False(t, retry.SendBy.After(after.Add(20*time.Second)), "the router's 30 s budget less one 10 s window, got %s", retry.SendBy.Sub(before))
+				now := time.Now()
+				require.False(t, BudgetSpent(retry.BudgetEnds, now), "the relay path sends it: the caller's deadline has not passed")
+				require.True(t, WindowFits(retry.SendBy, now), "the relay path sends it: its window fits in the router's budget")
+			})
+		}
+	}
 }
 
 // shortBudgetSender is a RelaySenderInf with a 1 s processing budget and a 1 min attempt window: no
@@ -466,6 +666,35 @@ func TestWindowFits(t *testing.T) {
 	require.True(t, LastSendWithAWindow(time.Time{}, time.Second).IsZero(), "no end known")
 	require.True(t, LastSendWithAWindow(ends, 0).IsZero(), "no window known")
 	require.True(t, WindowFits(time.Time{}, ends.Add(time.Hour)), "no last moment: always fits")
+}
+
+// TestLastHedgeOnTheSchedule: the k-th tick of the window ticker, due k windows after the budget's
+// start and arriving a moment later, has its copy fit exactly when (k+1) windows fit in the budget
+// (MAG-6428). Its last moment is the end of the last whole window inside the budget.
+func TestLastHedgeOnTheSchedule(t *testing.T) {
+	start := time.Now()
+	const window = 10 * time.Second
+	for _, tc := range []struct {
+		name   string
+		budget time.Duration
+		// fits[k-1] is whether the k-th tick's copy fits: (k+1)·window ≤ budget.
+		fits []bool
+	}{
+		{name: "three whole windows, the chart's 30 s and 10 s", budget: 30 * time.Second, fits: []bool{true, true, false}},
+		{name: "two and a half windows", budget: 25 * time.Second, fits: []bool{true, false, false}},
+		{name: "one window", budget: window, fits: []bool{false, false}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			last := LastHedgeOnTheSchedule(start, tc.budget, window)
+			for k, fits := range tc.fits {
+				due := start.Add(time.Duration(k+1) * window)
+				require.Equal(t, fits, WindowFits(last, due.Add(time.Nanosecond)), "tick %d, a nanosecond late", k+1)
+				require.Equal(t, fits, WindowFits(last, due.Add(window-time.Nanosecond)), "tick %d, a nanosecond less than one window late", k+1)
+			}
+		})
+	}
+	require.True(t, LastHedgeOnTheSchedule(time.Time{}, time.Minute, window).IsZero(), "no start known")
+	require.True(t, LastHedgeOnTheSchedule(start, time.Minute, 0).IsZero(), "no window known")
 }
 
 func TestBudgetSpent(t *testing.T) {

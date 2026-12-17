@@ -10,8 +10,8 @@ import (
 type requestBudgetKey struct{}
 
 // requestBudget is what one dispatch knows of the request's budget: when it ends (BudgetEnds) and the
-// last moment a copy may go out with its whole attempt window inside it (SendBy), as the state
-// machine's instruction carries them. A zero time is not known, and limits nothing.
+// last moment a copy may go out with its whole attempt window inside the router's budget (SendBy), as
+// the state machine's instruction carries them. A zero time is not known, and limits nothing.
 type requestBudget struct {
 	ends   time.Time
 	sendBy time.Time
@@ -35,8 +35,9 @@ func requestBudgetOf(ctx context.Context) requestBudget {
 }
 
 // noCopyLeavesAt reports whether a copy of this dispatch leaving at now would leave too late: once the
-// request's budget has ended, or with less than one attempt window of it left. A copy goes out only
-// within the router timeout (rulebook Part I R-Q), and only with its whole window inside it
+// request's budget has ended, or after its SendBy, with less than one attempt window of the router's
+// budget left: on the clock for a retry, and on the window ticker's schedule for a hedge. A copy goes
+// out only within the router timeout (rulebook Part I R-Q), and only with its whole window inside it
 // (MAG-6428). The relay loop asks this when it takes an instruction (runRelayTasks), and the dispatcher
 // asks it again where the copies would leave (sendRelayToDirectEndpoints), because the cache lookup,
 // session selection and the consistency fallback's re-selection run between the two.
