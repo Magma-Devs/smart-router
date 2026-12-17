@@ -30,14 +30,14 @@ func WriteMethods() []WriteMethod {
 }
 
 // LoadsStateful reports whether the router loads api, of a collection on apiInterface with verb and
-// internalPath, stateful on spec index of catalog: the spec marks it stateful, or the write-method
-// lock's table lists it for index (PRD §5.3). The spec validator reads it to know which apis are a
-// chain's writes (PRD §4.4, MAG-5848).
+// internalPath, stateful on spec index of catalog: the spec marks it stateful or send_once, or the
+// write-method lock's table lists it for index (PRD §5.3). The spec validator reads it to know which
+// apis are a chain's writes (PRD §4.4, MAG-5848).
 func LoadsStateful(catalog map[string]types.Spec, index, apiInterface, verb, internalPath string, api *types.Api) bool {
 	if api == nil {
 		return false
 	}
-	if api.Category.Stateful == StatefulAllProviders {
+	if api.Category.Stateful == StatefulAllProviders || api.Category.SendOnce {
 		return true
 	}
 	method, listed := writeMethods()[writeMethodKey(apiInterface, verb, internalPath, api.Name)]

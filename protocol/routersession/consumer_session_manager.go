@@ -2251,6 +2251,12 @@ type GetSessionsOptions struct {
 	// unknown stays eligible. Cross-validation sets it; the blocked-provider
 	// fallback does not read it, and a cross-validated request never reaches that fallback.
 	RequiredBlock int64
+	// SendOnce marks a write its spec sends to one provider, once (chainlib.SendsOnce, MAG-5975).
+	// Selection places it as a read is, one provider in rotation, with a read's fallbacks when none
+	// is: no broadcast to every primary, no backups under --stateful-to-backup, and no broadcast past
+	// ejected primaries (rulebook R-Q step 6: "A write that sends one copy ... is placed as a read
+	// is"). Everything else about the request stays a write's, decided by the caller.
+	SendOnce bool
 }
 
 func (csm *ConsumerSessionManager) GetSessions(ctx context.Context, wantedProviderNumber int, cuNeededForSession uint64, usedProviders UsedProvidersInf, requestedBlock int64, addon string, extensions []*spectypes.Extension, stateful uint32, virtualEpoch uint64, stickiness string, selectedProvider string, opts ...GetSessionsOptions) (
@@ -2271,6 +2277,12 @@ func (csm *ConsumerSessionManager) GetSessions(ctx context.Context, wantedProvid
 		}
 		relayRoute = newRelayRoute(opts[0].InternalPath, opts[0].Method)
 		includeBackups = opts[0].IncludeBackups
+		// Selection reads stateful for one thing only, whether a write broadcasts
+		// (selectProviderAddresses, writeBroadcastsPastEjectedPrimaries), so a send-once write takes a
+		// read's value here and is placed as a read is (GetSessionsOptions.SendOnce).
+		if opts[0].SendOnce {
+			stateful = common.NO_STATE
+		}
 	}
 
 	// A group-diversity mandate outranks any caller directive, and the drop happens HERE, before

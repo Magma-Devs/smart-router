@@ -104,6 +104,12 @@ type SpecCategory struct {
 	Deterministic bool   `json:"deterministic,omitempty"`
 	Stateful      uint32 `json:"stateful,omitempty"`
 	HangingApi    bool   `json:"hanging_api,omitempty"`
+	// SendOnce marks a method whose every call does something new, such as a testnet faucet that
+	// mints on each call: the router sends it to one provider, once. It stays a write in every other
+	// respect (the router loads it stateful, keeper's write-method lock), so it is never cached,
+	// retried or hedged and its reply follows the write rules; only the broadcast to every provider
+	// is dropped, and the one copy is placed as a read is (rulebook R-Q step 6, MAG-5975).
+	SendOnce bool `json:"send_once,omitempty"`
 }
 
 // Verification pairs a ParseDirective with a set of expected values, enabling
@@ -464,14 +470,23 @@ func (m *SpecCategory) GetHangingApi() bool {
 	return false
 }
 
+func (m *SpecCategory) GetSendOnce() bool {
+	if m != nil {
+		return m.SendOnce
+	}
+	return false
+}
+
 // Combine merges two SpecCategory values following the spec inheritance rules:
 // Deterministic is AND-ed (both must agree), all boolean flags are OR-ed, and
-// Stateful takes the maximum value.
+// Stateful takes the maximum value. SendOnce is OR-ed with the rest: a batch that holds a send-once
+// method is sent once, since a broadcast would deliver that method to every provider.
 func (sc SpecCategory) Combine(other SpecCategory) SpecCategory {
 	return SpecCategory{
 		Deterministic: sc.Deterministic && other.Deterministic,
 		Stateful:      max(sc.Stateful, other.Stateful),
 		HangingApi:    sc.HangingApi || other.HangingApi,
+		SendOnce:      sc.SendOnce || other.SendOnce,
 	}
 }
 

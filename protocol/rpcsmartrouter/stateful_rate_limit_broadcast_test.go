@@ -33,7 +33,8 @@ import (
 // with instead. refuse makes it an address whose port refuses every connection, so no byte of a
 // request sent to it leaves the router. overTLS dials its plain-HTTP port over https, so the TLS
 // handshake fails. disabled switches its url off, as the router does after consecutive failures,
-// so selection ejects the provider.
+// so selection ejects the provider. hangUp makes it read the request and close the connection with
+// no reply, as a node that dies mid-call does: the request reached it, so it may have run.
 type writeUpstream struct {
 	name        string
 	status      int
@@ -44,6 +45,7 @@ type writeUpstream struct {
 	refuse      bool
 	overTLS     bool
 	disabled    bool
+	hangUp      bool
 }
 
 // writeInterfaceCase is one api interface's write: the request that is stateful on it, and the parser
@@ -191,6 +193,14 @@ func newWriteServer(t *testing.T, tc writeInterfaceCase, chainParser chainlib.Ch
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.ReadAll(r.Body)
 			first := atomic.AddInt64(counter, 1) == 1
+			if reply.hangUp {
+				if hijacker, ok := w.(http.Hijacker); ok {
+					if conn, _, err := hijacker.Hijack(); err == nil {
+						_ = conn.Close()
+					}
+				}
+				return
+			}
 			if reply.delay > 0 {
 				select {
 				case <-time.After(reply.delay):

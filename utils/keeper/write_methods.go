@@ -15,6 +15,11 @@ import (
 // loaded from a source is the operator's to edit. The lock runs on the expanded spec, before the chain
 // parser reads it, so an inherited api is covered too. A write the spec does not declare at all stays a
 // read, the rulebook's accepted risk (Part I §1, "Unknown methods").
+//
+// A method the spec marks send_once (SpecCategory.SendOnce, MAG-5975) is loaded stateful too, listed in
+// the table or not. Send-once narrows a write's broadcast to one copy; on a read the flag would do
+// nothing, and the method it marks (a faucet that mints on every call) would be retried and hedged,
+// the exact second delivery the flag exists to prevent.
 
 // StatefulAllProviders is the Stateful level the lock sets: common.CONSISTENCY_SELECT_ALL_PROVIDERS,
 // which this package cannot import (protocol/common imports it). TestStatefulAllProvidersIsCommons
@@ -101,7 +106,7 @@ func enforceWriteMethods(spec *types.Spec, catalog map[string]types.Spec) WriteL
 				continue
 			}
 			method, listed := table[writeMethodKey(collection.CollectionData.ApiInterface, collection.CollectionData.Type, collection.CollectionData.InternalPath, api.Name)]
-			if !listed || !appliesTo(method, spec.Index, catalog) {
+			if !api.Category.SendOnce && (!listed || !appliesTo(method, spec.Index, catalog)) {
 				continue
 			}
 			forced = append(forced, j)

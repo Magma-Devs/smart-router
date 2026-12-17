@@ -307,3 +307,28 @@ func TestWriteMethodsTableCoversLavaSpecs(t *testing.T) {
 	assert.Empty(t, forced, "the lock forces these apis on the catalog as it stands: either the catalog cleared a write's "+
 		"stateful (fix the spec, MAG-4413) or an entry applies to a chain that reads it (qualify it in scripts/gen-write-methods.sh)")
 }
+
+// A method the spec marks send_once loads stateful, in the table or not (MAG-5975). Send-once narrows a
+// write's broadcast; on a read it would do nothing, and a faucet left stateful 0 is retried and hedged
+// into a second mint. A send-once method the spec also marks stateful is left as declared.
+func TestWriteLock_LoadsASendOnceMethodStateful(t *testing.T) {
+	sendOnce := func(name string, stateful uint32) *types.Api {
+		a := api(name, stateful)
+		a.Category.SendOnce = true
+		return a
+	}
+	catalog := catalogOf(specWith("TEMPOX", nil, types.APIInterfaceJsonRPC, "POST", "",
+		sendOnce("tempo_fundAddress", 0), sendOnce("tempo_otherFaucet", 1), api("eth_blockNumber", 0)))
+
+	spec, report, err := ExpandSpecWithWriteLock(catalog, "TEMPOX")
+	require.NoError(t, err)
+	require.Equal(t, 1, statefulOf(spec, types.APIInterfaceJsonRPC, "tempo_fundAddress"), "a send-once method marked stateful 0 loads stateful")
+	require.Equal(t, 1, statefulOf(spec, types.APIInterfaceJsonRPC, "tempo_otherFaucet"))
+	require.Equal(t, 0, statefulOf(spec, types.APIInterfaceJsonRPC, "eth_blockNumber"), "a read is left alone")
+	require.Equal(t, map[string][]string{types.APIInterfaceJsonRPC: {"tempo_fundAddress"}}, report.Forced)
+
+	collection := catalog["TEMPOX"].ApiCollections[0]
+	require.True(t, LoadsStateful(catalog, "TEMPOX", types.APIInterfaceJsonRPC, "POST", "", collection.Apis[0]),
+		"the spec validator reads a send-once method as a write")
+	require.False(t, LoadsStateful(catalog, "TEMPOX", types.APIInterfaceJsonRPC, "POST", "", collection.Apis[2]))
+}
