@@ -253,7 +253,10 @@ type relayEndCrossValidation struct {
 	answers            int
 	nodeErrors         int
 	mostAgreeing       int
-	reason             string // why the round failed, as the failure-reason reply header says; "" when it did not
+	// contained says the client got a reply no response hash agreed on: enough providers contain it
+	// in full (relaycore's containment rule), so answers of other hashes agreed with it as well.
+	contained bool
+	reason    string // why the round failed, as the failure-reason reply header says; "" when it did not
 }
 
 func (cv *relayEndCrossValidation) MarshalZerologObject(event *zerolog.Event) {
@@ -267,8 +270,11 @@ func (cv *relayEndCrossValidation) MarshalZerologObject(event *zerolog.Event) {
 	event.Int("asked", cv.asked).
 		Int("answers", cv.answers).
 		Int("node_errors", cv.nodeErrors).
-		Int("most_agreeing", cv.mostAgreeing).
-		Str("reason", cv.reason)
+		Int("most_agreeing", cv.mostAgreeing)
+	if cv.contained {
+		event.Bool("contained", true)
+	}
+	event.Str("reason", cv.reason)
 }
 
 // relayEndCrossValidationOf reads a cross-validated relay's rule and round off its processor; nil for
@@ -303,6 +309,7 @@ func relayEndCrossValidationOf(processor *relaycore.RelayProcessor, result *comm
 		nodeErrors:         len(nodeErrors),
 		mostAgreeing:       mostAgreeing,
 	}
+	cv.contained = !failed && result != nil && result.CrossValidationContained
 	if failed {
 		if result != nil {
 			cv.reason = result.CrossValidationFailureReason

@@ -703,6 +703,21 @@
       "notes": ""
     },
     {
+      "name": "smartrouter_cross_validation_contained_agreement_total",
+      "type": "counter",
+      "help": "Successful cross-validations that no response hash reached: the delivered reply is one that enough providers contain in full, while they carry fields it does not.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
       "name": "smartrouter_cross_validation_failed_total",
       "type": "counter",
       "help": "Total number of cross-validated requests that failed to reach consensus.",
@@ -2507,6 +2522,11 @@
               "name": "most_agreeing",
               "type": "number",
               "always": true
+            },
+            {
+              "name": "contained",
+              "type": "boolean",
+              "always": false
             },
             {
               "name": "reason",
