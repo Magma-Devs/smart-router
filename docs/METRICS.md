@@ -1071,7 +1071,9 @@ Suggested alerts:
 Sizing the `for:` window: while a chain is **dark**, at boot or after periodic
 re-verification demoted its last provider, every provider out of the pairing is retried on
 an adaptive schedule starting at ~2s and doubling to a 3m ceiling, so it typically
-self-heals in seconds. Alert windows should assume the 3m ceiling.
+self-heals in seconds. So is every provider in it served only by URLs held for checks that
+decided nothing, which leave the chain dark too (MAG-6424). Alert windows should assume the
+3m ceiling.
 
 | Metric | Type | Labels | Description |
 | --- | --- | --- | --- |
@@ -1110,9 +1112,10 @@ that passed it. A url that could not be dialed is retried by its dial alone (`co
 so is a url a pass did not ask because it was held off after a rate limit (MAG-4733): once
 the hold-off ends, that url alone is dialed and verified, and its siblings keep their verdicts.
 Checks that failed in the same pass stay due together until
-their attempts part. While its chain is dark, every provider out of the pairing is
-verified whole from 2s instead, doubling to 3m, and those passes do not push a check's
-own retry back. The epoch pass counts as an attempt for every check it finds failing, so
+their attempts part. While its chain is dark (no url in rotation), every provider out of
+the pairing, and every one in it served only by urls held for checks that decided nothing
+(MAG-6424), is verified whole from 2s instead, doubling to 3m, and those passes do not push
+a check's own retry back. The epoch pass counts as an attempt for every check it finds failing, so
 at the cap a check is re-run about once an epoch. A `Warning` check and an add-on name
 the spec does not define are re-checked by the epoch alone. So a series appears and
 clears within one retry of the change: 30s at first, at most 15m into a long outage (a
