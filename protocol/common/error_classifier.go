@@ -597,6 +597,12 @@ const cosmosTxDecodeRefusalData = `(?:(?:[^,]|,[^-])*: )?tx parse error(?: \[[^,
 // node's answer under a non-2xx status (writeAnswersHeldUnderAStatus).
 var cosmosTxDecodeRefusal = cometBFTInternalError(cosmosTxDecodeRefusalData)
 
+// cosmosTxDecodeRefusalQuote reads the decode refusal where cosmosTxDecodeRefusal reads it, whatever
+// the code. The decoder's error ahead of the SDK's description can quote the transaction as it was sent
+// (a message's type URL, in "unable to resolve type URL <url>"), so a reply's text that holds the
+// refusal is not read for a connection fault (DetectConnectionErrorInReplyText).
+var cosmosTxDecodeRefusalQuote = regexp.MustCompile(cometBFTInternalErrorLead + cosmosTxDecodeRefusalData)
+
 // writeAnswersHeldUnderAStatus are the JSON-RPC rows whose verdict the registry flags as the node's
 // answer to a write (RouterError.WriteAnswerForwarded), but which a write does not take from a copy's
 // reply under a non-2xx status (WriteAnswerHeldUnderAStatus). Such a copy stays one that may have
@@ -2314,11 +2320,12 @@ func withoutHTTP2GoAwayDebugData(msg string) string {
 // a log that names a connection fault would name the endpoint's connection in relay_end and in the
 // node-error log while the sender's verdict blames nobody. Nor is CometBFT's answer to the request as
 // the caller sent it in a sentence that can quote the request (cometBFTQuotesTheRequest), as the
-// Tendermint RPC rows read it or as a Cosmos SDK node hands it on: the rows give it their verdict.
-// Either one in a batch keeps the whole batch from being read for a connection fault, its other
-// elements included.
+// Tendermint RPC rows read it or as a Cosmos SDK node hands it on, nor the Cosmos SDK's decode refusal,
+// whose decoder error can quote the transaction (cosmosTxDecodeRefusalQuote): the rows give them their
+// verdict. Any of them in a batch keeps the whole batch from being read for a connection fault, its
+// other elements included.
 func DetectConnectionErrorInReplyText(text string) *RouterError {
-	if applicationText(text) || cometBFTQuotesTheRequest(text) {
+	if applicationText(text) || cometBFTQuotesTheRequest(text) || cosmosTxDecodeRefusalQuote.MatchString(text) {
 		return nil
 	}
 	msg := strings.ToLower(text)

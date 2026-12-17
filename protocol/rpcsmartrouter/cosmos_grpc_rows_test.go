@@ -444,6 +444,9 @@ func TestCometBFTDecodeRefusalIsNotTheEndpointsFault(t *testing.T) {
 	for _, request := range []struct{ name, body, data string }{
 		{"broadcast_tx_sync", `{"jsonrpc":"2.0","id":1,"method":"broadcast_tx_sync","params":{"tx":"AAAA"}}`, celestiaTendermintData},
 		{"broadcast_tx_commit", `{"jsonrpc":"2.0","id":1,"method":"broadcast_tx_commit","params":{"tx":"AAAA"}}`, "error on broadcastTxCommit: " + celestiaTendermintData},
+		// The decoder's error can quote the transaction (a message's type URL): words in it that name a
+		// connection fault name none in relay_end either.
+		{"broadcast_tx_sync, a type URL the decoder quotes", `{"jsonrpc":"2.0","id":1,"method":"broadcast_tx_sync","params":{"tx":"AAAA"}}`, "unable to resolve type URL /connection reset by peer: tx parse error"},
 	} {
 		for _, chainID := range []string{"CELESTIA", "COSMOSHUB", "SEI", "ETH1"} {
 			t.Run(request.name+"/"+chainID, func(t *testing.T) {

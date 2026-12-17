@@ -1315,8 +1315,10 @@ its node has a block (`sdk` 26, "invalid height: … is not ready; please wait f
 which is no refusal of the transaction, and no node was seen to answer a write with a code the
 refusal rows name in that form. celestia-app's blob transaction checks were not probed. Tendermint
 RPC's -32603 "Internal error" with the sentence in its `data` is read by a CometBFT row (Matching
-Rules, 3). A write takes it as the node's answer under a 2xx only: under the 500 CometBFT answers a
-GET with, the copy may have run, as it did when the row did not read it
+Rules, 3). The decoder's error ahead of the sentence can quote the transaction (a message's type
+URL), so such a reply's text is not read for a connection fault, as CometBFT's sentences that can
+quote the request are not. A write takes it as the node's answer under a 2xx only: under the 500
+CometBFT answers a GET with, the copy may have run, as it did when the row did not read it
 (`writeAnswersHeldUnderAStatus`), while the endpoint's health and the session's score read the row's
 verdict. The gateway's REST 500 for the same bytes (`{"code": 2, "message": "codespace sdk code 2:
 tx parse error…"}`) is not read here: it stays `NODE_INTERNAL_ERROR`, and the write's answer is left

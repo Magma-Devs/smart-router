@@ -80,6 +80,31 @@ func TestCosmosTxDecodeRefusalRowReadsOnlyTheSDKsSentence(t *testing.T) {
 	require.NotSame(t, RouterErrorChainTxRejected, other)
 }
 
+// The decoder's error ahead of the sentence can quote the transaction as it was sent: the SDK's
+// "unable to resolve type URL <url>" names a message's type URL, which can hold any words. A reply's
+// text that holds the refusal where the row reads it is not read for a connection fault, as CometBFT's
+// sentences that can quote the request are not (cometBFTQuotesTheRequest): the rows give it their
+// verdict. The words still name a connection fault on their own, and with the sentence where the row
+// does not read it.
+func TestCosmosTxDecodeRefusalNamesNoConnectionFault(t *testing.T) {
+	internalError := func(data string) string { return JSONRPCErrorText(JSONRPCInternalErrorCode, "Internal error", data) }
+	for _, words := range []string{"connection reset by peer", "goaway", "context deadline exceeded", "no route to host", "connection refused"} {
+		require.NotNil(t, DetectConnectionErrorInReplyText(internalError(words)), "%q names a connection fault on its own", words)
+		data := "unable to resolve type URL /" + words + ": tx parse error"
+		for _, text := range []string{
+			internalError(data),
+			internalError(data + " [cosmos/cosmos-sdk@v0.50.13/x/auth/tx/decoder.go:23]"),
+			internalError(data + " [cosmos/cosmos-sdk@v0.50.13/[redacted]]"),
+			internalError("error on broadcastTxCommit: " + data),
+			"HTTP 500: " + internalError(data),
+			internalError("limit reached") + ",-," + internalError(data),
+		} {
+			require.Nil(t, DetectConnectionErrorInReplyText(text), "%q", text)
+		}
+		require.NotNil(t, DetectConnectionErrorInReplyText(internalError(data+" and more")), "words after the sentence: no refusal")
+	}
+}
+
 // A write does not take the decode refusal as the node's answer under a non-2xx status (MAG-6471):
 // main read CometBFT's 500 for a GET as NODE_INTERNAL_ERROR, a copy that may have run, and so it stays
 // for the write. The verdict is the same as under a 2xx, so the endpoint's health and the session's
