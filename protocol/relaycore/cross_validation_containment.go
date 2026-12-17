@@ -99,7 +99,8 @@ func compareReplyValues(a, b interface{}, path string, r *replyRelation) {
 			return
 		}
 		// Keys are walked in sorted order, so the conflict named and the paths kept within
-		// containmentMaxPaths are the same on every run for the same replies.
+		// containmentMaxPaths are the same on every run for the same replies. The walk stops at
+		// the first conflict, so a field one reply alone carries is named only if it sorts before it.
 		for _, key := range sortedReplyKeys(av, nil) {
 			childPath := joinReplyPath(path, key)
 			if bChild, both := bv[key]; both {

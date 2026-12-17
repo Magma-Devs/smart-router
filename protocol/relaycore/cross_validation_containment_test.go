@@ -487,6 +487,17 @@ func TestCompareReplies(t *testing.T) {
 			require.Equal(t, []string{"result.x00", "result.x01", "result.x02", "result.x03", "result.x04"}, rel.onlyBPaths)
 		}
 	})
+
+	t.Run("a field one reply alone carries is named only if it sorts before the conflict", func(t *testing.T) {
+		// The README's account of the "cross-validation replies differ" line: the walk stops at
+		// result.hash, so blockTimestamp, under result.transactions, is never reached.
+		rel := compareReplies(
+			decode(`{"result":{"a":1,"hash":"0x1","transactions":[{"blockTimestamp":"0x5"}]}}`),
+			decode(`{"result":{"hash":"0x2","transactions":[{}]}}`))
+		require.Equal(t, "result.hash", rel.conflictPath)
+		require.Equal(t, []string{"result.a"}, rel.onlyAPaths)
+		require.Empty(t, rel.onlyBPaths)
+	})
 }
 
 // TestRelayProcessor_ContainedConsensusRealPath drives a real processor: the reply both providers

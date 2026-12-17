@@ -337,7 +337,8 @@ providers that contain the whole delivered reply count toward the quorum.
   fuller replies carry (`result.transactions[*].blockTimestamp`), with array indices collapsed
   and no values.
 - On a `no-agreement` failure, `cross-validation replies differ` names the first conflicting
-  path of the two most common replies, and the fields only one of them carries.
+  path of the two most common replies, in key order, and the fields only one of them carries
+  up to that path: the comparison stops at the first conflict.
 
 ### Straggler behavior
 
