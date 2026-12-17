@@ -29,7 +29,7 @@ func TestNewHTTPStatusError_DecodesTheBodyFromItsContentEncoding(t *testing.T) {
 	const text = `{"error":"node is syncing"}`
 	brotli := func(body []byte) []byte { return fasthttp.AppendBrotliBytes(nil, body) }
 	gzipped := func(body []byte) []byte { return fasthttp.AppendGzipBytes(nil, body) }
-	bomb := gzipped(make([]byte, maxDecodedBodyBytes+1))
+	pastTheBound := gzipped(make([]byte, maxDecodedBodyBytes+1))
 
 	cases := []struct {
 		name   string
@@ -59,7 +59,7 @@ func TestNewHTTPStatusError_DecodesTheBodyFromItsContentEncoding(t *testing.T) {
 		{name: "one coding of a stack the router does not decode", lines: []string{"gzip, x-custom"}, body: gzipped([]byte(text)), header: "gzip, x-custom", undecodable: true},
 		{name: "a stack named in the wrong order", lines: []string{"br, gzip"}, body: brotli(gzipped([]byte(text))), header: "br, gzip", undecodable: true},
 		{name: "a body cut short", lines: []string{"br"}, body: []byte("\x1b\x03\x00\xf8"), header: "br", undecodable: true},
-		{name: "a body that decodes past the bound", lines: []string{"gzip, identity"}, body: bomb, header: "gzip, identity", undecodable: true},
+		{name: "a body that decodes past the bound", lines: []string{"gzip, identity"}, body: pastTheBound, header: "gzip, identity", undecodable: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
