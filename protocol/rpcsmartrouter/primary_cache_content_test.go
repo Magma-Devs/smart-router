@@ -54,25 +54,25 @@ func TestPrimaryEntryIsJudgedByItsContents(t *testing.T) {
 
 	t.Run("an error body with no label is served as a node error", func(t *testing.T) {
 		cacheReply := stage(t, 100, `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"execution reverted"}}`)
-		hit, unusable, outcome := primaryLookupVerdict(nil, cacheReply, spectypes.APIInterfaceJsonRPC)
+		hit, unusable, outcome, _ := primaryLookupVerdict(nil, cacheReply, spectypes.APIInterfaceJsonRPC, nil)
 		require.True(t, hit)
 		require.False(t, unusable)
 		require.Equal(t, metrics.CacheOutcomeHit, outcome)
 		require.False(t, cacheReply.GetIsNodeError(), "the writer attached no label")
 
-		isNodeError, resolved := classifyCachedEntry(context.Background(), protocolMessage, metrics.CacheTierPrimary, cacheReply, outputFormatter(cacheReply.GetReply().Data))
+		isNodeError, resolved := classifyCachedEntry(context.Background(), protocolMessage, metrics.CacheTierPrimary, cacheReply, outputFormatter(cacheReply.GetReply().Data), cachedEntryRead{})
 		require.True(t, isNodeError, "the contents decide, so the header follows")
 		require.Equal(t, `7`, gjson.GetBytes(resolved, "id").Raw, "the caller's id is restored on the error too")
 	})
 
 	t.Run("a success body is served as a success", func(t *testing.T) {
 		cacheReply := stage(t, 101, `{"jsonrpc":"2.0","id":1,"result":"0x64"}`)
-		hit, unusable, outcome := primaryLookupVerdict(nil, cacheReply, spectypes.APIInterfaceJsonRPC)
+		hit, unusable, outcome, _ := primaryLookupVerdict(nil, cacheReply, spectypes.APIInterfaceJsonRPC, nil)
 		require.True(t, hit)
 		require.False(t, unusable)
 		require.Equal(t, metrics.CacheOutcomeHit, outcome)
 
-		isNodeError, resolved := classifyCachedEntry(context.Background(), protocolMessage, metrics.CacheTierPrimary, cacheReply, outputFormatter(cacheReply.GetReply().Data))
+		isNodeError, resolved := classifyCachedEntry(context.Background(), protocolMessage, metrics.CacheTierPrimary, cacheReply, outputFormatter(cacheReply.GetReply().Data), cachedEntryRead{})
 		require.False(t, isNodeError)
 		require.Equal(t, `7`, gjson.GetBytes(resolved, "id").Raw)
 		require.Equal(t, `"0x64"`, gjson.GetBytes(resolved, "result").Raw)
@@ -84,7 +84,7 @@ func TestPrimaryEntryIsJudgedByItsContents(t *testing.T) {
 			103: `{"jsonrpc":"2.0","id":1}`,
 		} {
 			cacheReply := stage(t, block, data)
-			hit, unusable, outcome := primaryLookupVerdict(nil, cacheReply, spectypes.APIInterfaceJsonRPC)
+			hit, unusable, outcome, _ := primaryLookupVerdict(nil, cacheReply, spectypes.APIInterfaceJsonRPC, nil)
 			require.False(t, hit, "%q is not served as a reply", data)
 			require.True(t, unusable)
 			require.Equal(t, metrics.CacheOutcomeError, outcome, "the tier answered, this router refused it: an error, not a miss")
@@ -95,18 +95,18 @@ func TestPrimaryEntryIsJudgedByItsContents(t *testing.T) {
 // The verdict on the answers the primary lookup gets that do not involve an entry:
 // nothing found, and the client failing. Both are as before; only a hit is judged.
 func TestPrimaryLookupVerdictOnNonHits(t *testing.T) {
-	hit, unusable, outcome := primaryLookupVerdict(nil, &pairingtypes.CacheRelayReply{}, spectypes.APIInterfaceJsonRPC)
+	hit, unusable, outcome, _ := primaryLookupVerdict(nil, &pairingtypes.CacheRelayReply{}, spectypes.APIInterfaceJsonRPC, nil)
 	require.False(t, hit)
 	require.False(t, unusable)
 	require.Equal(t, metrics.CacheOutcomeMiss, outcome)
 
-	hit, unusable, outcome = primaryLookupVerdict(context.DeadlineExceeded, nil, spectypes.APIInterfaceJsonRPC)
+	hit, unusable, outcome, _ = primaryLookupVerdict(context.DeadlineExceeded, nil, spectypes.APIInterfaceJsonRPC, nil)
 	require.False(t, hit)
 	require.False(t, unusable)
 	require.Equal(t, metrics.CacheOutcomeTimeout, outcome)
 
 	// REST carries no envelope to judge: a body that is not JSON is still a hit there.
-	hit, unusable, outcome = primaryLookupVerdict(nil, &pairingtypes.CacheRelayReply{Reply: &pairingtypes.RelayReply{Data: []byte(`<html>`)}}, spectypes.APIInterfaceRest)
+	hit, unusable, outcome, _ = primaryLookupVerdict(nil, &pairingtypes.CacheRelayReply{Reply: &pairingtypes.RelayReply{Data: []byte(`<html>`)}}, spectypes.APIInterfaceRest, nil)
 	require.True(t, hit)
 	require.False(t, unusable)
 	require.Equal(t, metrics.CacheOutcomeHit, outcome)

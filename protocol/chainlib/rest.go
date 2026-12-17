@@ -589,6 +589,8 @@ func (apil *RestChainListener) newApp(ctx context.Context, cmdFlags common.Consu
 		logSafe:     rpcInterfaceMessages.RedactRESTSignedBytes,
 		answerError: answerMethodNotAllowed,
 		failed:      failed,
+		// A node's reply with no Content-Type is labelled by its body, not as JSON (MAG-6399).
+		untypedReplyContentType: restUntypedReplyContentType,
 	}))
 	// Catch the others
 	app.Use("/*", apil.relayHTTP(httpRelaySpec{
@@ -620,6 +622,8 @@ func (apil *RestChainListener) newApp(ctx context.Context, cmdFlags common.Consu
 		logModule:   "http in/out",
 		answerError: answerMethodNotAllowed,
 		failed:      failed,
+		// A node's reply with no Content-Type is labelled by its body, not as JSON (MAG-6399).
+		untypedReplyContentType: restUntypedReplyContentType,
 	}))
 
 	return app
