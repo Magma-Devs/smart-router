@@ -832,8 +832,9 @@ provider name instead, below), and a fault read from anything else (a page, a te
 504, a transport failure). Two more REST faults are held the same way (§9.6, MAG-5254): a read's 2xx
 that is not the node's answer, and a redirect the REST sender did not follow. A read whose failures
 are all held faults, those two included, makes one attempt past the retry budget, its deciding
-attempt, when a provider it has not asked could take it and none of its attempts is still out: to the
-backup tier when it has asked primaries only (`relaypolicy`, `DecisionReasonDecidingAttempt`). Its
+attempt, when a provider it has not asked could take it, none of its attempts is still out, and the
+attempt's whole window still fits in what is left of the read's budget (MAG-6428): to the backup tier
+when it has asked primaries only (`relaypolicy`, `DecisionReasonDecidingAttempt`). Its
 answer counts the held faults. The client waits one attempt window for it; it then runs on after the
 read to its own budget, at most one at a provider at a time. A broadcast the spec does not list (a
 POST to Cosmos SDK's broadcast path), relayed and retried as a read, is no read here

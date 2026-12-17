@@ -3,6 +3,8 @@ package rpcsmartrouter
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,6 +15,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
@@ -220,6 +223,71 @@ func TestGRPCListener_CallsEndingAtTheCallersDeadlineLeaveEveryProviderOn(t *tes
 		require.NotNil(t, report, name)
 		require.InDelta(t, availabilityBefore[i], report.Availability, 1e-9,
 			"%s: a call that ended at its caller's deadline was scored as an availability failure", name)
+	}
+}
+
+// startGRPCNodeCuttingEveryCall is a gRPC node that refuses reflection, and resets the connection as
+// soon as it has read a call's request: an attempt that fails at once, which the router retries on
+// another provider (MAG-5130). It counts the calls it cut.
+func startGRPCNodeCuttingEveryCall(t *testing.T) (addr string, calls *atomic.Int32) {
+	t.Helper()
+	raw, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	node := &cuttingNode{Listener: raw, cut: replyLostCut{reset: true}, conns: map[string]net.Conn{}}
+	srv := grpc.NewServer(grpc.ForceServerCodec(stalledReflectionCodec{}), grpc.UnknownServiceHandler(func(srv any, stream grpc.ServerStream) error {
+		if method, _ := grpc.MethodFromServerStream(stream); strings.Contains(method, "ServerReflection") {
+			return status.Error(codes.Unimplemented, "no reflection")
+		}
+		return node.handle(srv, stream)
+	}), grpc.InitialWindowSize(1<<20), grpc.InitialConnWindowSize(1<<20))
+	go func() { _ = srv.Serve(node) }()
+	t.Cleanup(srv.Stop)
+	return raw.Addr().String(), &node.calls
+}
+
+// MAG-6428: a caller whose grpc-timeout allows one attempt window or less still gets its retry after
+// a first attempt that fails at once, as on main. A copy goes out only with its whole window inside the
+// budget, and that window is measured on the router's own budget: the caller's deadline only ends the
+// request. Measured on the caller's deadline, no retry's window fitted. The budget here is three
+// windows, as the chart's 30 s budget is to its 10 s window, and the callers allow half a window or
+// one. The first attempt goes to a provider that cuts the call, and the retry to one that takes longer
+// than the caller waits. The caller's deadline cuts the retry, and that counts against no one (rulebook
+// D10): its provider stays on, uncounted and unscored.
+func TestGRPCListener_ACallerDeadlineOfOneWindowOrLessStillGetsItsRetry(t *testing.T) {
+	for _, callerTimeout := range []time.Duration{500 * time.Millisecond, time.Second} {
+		t.Run(fmt.Sprintf("a caller that allows %s", callerTimeout), func(t *testing.T) {
+			// The method's 10 compute units give it a 1 s window.
+			originalTimeout := common.DefaultTimeout
+			common.DefaultTimeout = 3 * time.Second
+			t.Cleanup(func() { common.DefaultTimeout = originalTimeout })
+
+			cutAddr, cutCalls := startGRPCNodeCuttingEveryCall(t)
+			slowAddr, slowCalls := startSlowGRPCNode(t)
+			router := startGRPCRouterOverSlowNodes(t, false, []string{cutAddr, slowAddr})
+			slowEndpoint, slowName := router.endpoints[1], router.names[1]
+			report, _ := router.optimizer.GetReputationReportForProvider(slowName)
+			require.NotNil(t, report, slowName)
+			availabilityBefore := report.Availability
+
+			callCtx, cancel := context.WithTimeout(context.Background(), callerTimeout)
+			defer cancel()
+			// The first attempt goes to the provider that cuts the call; the retry may go to another.
+			callCtx = metadata.AppendToOutgoingContext(callCtx,
+				common.SELECT_PROVIDER_HEADER_NAME, router.names[0],
+				common.SELECT_PROVIDER_ALLOW_RETRY_HEADER_NAME, "true")
+			err := router.client.Invoke(callCtx, "/"+relayEndGRPCMethod, wrapperspb.Int64(5), &wrapperspb.Int64Value{})
+			require.Error(t, err, "no provider answered before the caller's deadline")
+			require.EqualValues(t, 1, cutCalls.Load(), "setup: the first attempt went to the provider that cuts the call")
+			require.Eventually(t, func() bool { return slowCalls.Load() == 1 }, time.Second, 10*time.Millisecond,
+				"the request was retried on the other provider")
+
+			require.Never(t, func() bool { return !slowEndpoint.IsEnabled() || slowEndpoint.ConnectionRefusalCount() > 0 },
+				time.Second, 20*time.Millisecond, "the retry the caller's deadline cut was blamed on the provider that took it")
+			report, _ = router.optimizer.GetReputationReportForProvider(slowName)
+			require.NotNil(t, report, slowName)
+			require.InDelta(t, availabilityBefore, report.Availability, 1e-9,
+				"the retry the caller's deadline cut was scored as an availability failure")
+		})
 	}
 }
 

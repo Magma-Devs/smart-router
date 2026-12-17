@@ -5,7 +5,6 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/utils/rand"
@@ -38,8 +37,10 @@ func TestReplyFollowedByOtherBytes_IsNotTheNodesAnswer_MAG5819(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}
+	// Three windows: a copy after the first goes out only with its whole attempt window inside what
+	// is left of the budget (MAG-6428), so the budget leaves the next upstream's copy a window to spare.
 	originalTimeout := common.DefaultTimeout
-	common.DefaultTimeout = 300 * time.Millisecond
+	common.DefaultTimeout = 3 * failedReplyRelayTimeout
 	t.Cleanup(func() { common.DefaultTimeout = originalTimeout })
 
 	const result = `{"jsonrpc":"2.0","id":77,"result":"0x10"}`
