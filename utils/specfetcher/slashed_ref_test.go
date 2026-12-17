@@ -1,10 +1,16 @@
 package specfetcher
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
+	"sync"
 	"testing"
 
+	"github.com/magma-Devs/smart-router/utils"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 )
 
@@ -188,3 +194,80 @@ func TestFetchSource_AHostThatFailsEndsTheSearch(t *testing.T) {
 		})
 	}
 }
+
+// The fetch guesses where a tree url's ref ends, so it says which ref and path it read: a tag
+// "release" beside a branch "release/v1" is read as the tag, and this line is how a reader sees it.
+func TestFetchSource_SaysWhichRefAndPathItRead(t *testing.T) {
+	for _, host := range slashedRefHosts {
+		t.Run(host.name+" from the archive", func(t *testing.T) {
+			read := captureReadAs(t)
+			tarball := buildTarball(t, "repo-release-v1", map[string][]byte{"specs/eth.json": specProposalJSON("ETH1")})
+			fetcher := newTestFetcher(t, serveAt(host.archivePath("release/v1", "release-v1"), tarball))
+
+			_, err := fetcher.FetchSource(context.Background(), host.treeURL+"release/v1/specs")
+			require.NoError(t, err)
+			require.Equal(t, []string{"user/repo release/v1 specs"}, read())
+		})
+
+		t.Run(host.name+" from the listing", func(t *testing.T) {
+			read := captureReadAs(t)
+			fetcher := newTestFetcher(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				query := r.URL.Query()
+				switch {
+				case r.URL.Path == host.rawSpecPath:
+					_, _ = w.Write(specProposalJSON("ETH1"))
+				case r.URL.Path == host.listingPath("specs") && query.Get("ref") == "release/v1" &&
+					(host.name == "github" || query.Get("path") == "specs"):
+					_, _ = w.Write([]byte(host.listingFile))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+
+			_, err := fetcher.FetchSource(context.Background(), host.treeURL+"release/v1/specs")
+			require.NoError(t, err)
+			require.Equal(t, []string{"user/repo release/v1 specs"}, read())
+		})
+	}
+
+	t.Run("a tree url with no path says nothing", func(t *testing.T) {
+		read := captureReadAs(t)
+		host := slashedRefHosts[0]
+		tarball := buildTarball(t, "repo-main", map[string][]byte{"root.json": specProposalJSON("ROOT")})
+		fetcher := newTestFetcher(t, serveAt(host.archivePath("main", "main"), tarball))
+
+		_, err := fetcher.FetchSource(context.Background(), host.treeURL+"main")
+		require.NoError(t, err)
+		require.Empty(t, read())
+	})
+}
+
+// captureReadAs records the router's log lines until the test ends, and returns a reader of the
+// "read as" lines among them, each as "<repo> <ref> <path>".
+func captureReadAs(t *testing.T) func() []string {
+	t.Helper()
+	var mu sync.Mutex
+	var buf bytes.Buffer
+	t.Cleanup(utils.SetStdLogger(zerolog.New(writerFunc(func(p []byte) (int, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return buf.Write(p)
+	}))))
+	return func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		var lines []string
+		for _, line := range bytes.Split(bytes.TrimSpace(buf.Bytes()), []byte("\n")) {
+			var entry map[string]any
+			if json.Unmarshal(line, &entry) != nil || entry["message"] != "Read the tree url's specs at this ref and path" {
+				continue
+			}
+			lines = append(lines, fmt.Sprintf("%v %v %v", entry["repo"], entry["ref"], entry["path"]))
+		}
+		return lines
+	}
+}
+
+type writerFunc func(p []byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
