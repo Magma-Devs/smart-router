@@ -22,17 +22,26 @@ import (
 //
 //	UNKNOWN  codespace sdk code 2: tx parse error: invalid length; proto: invalid field number
 //
-// The list reads that status alone, ErrTxDecode (sdk 2, "tx parse error") under UNKNOWN, whatever it
-// wraps: CHAIN_TX_REJECTED, the verdict a coded decode refusal gets, and rejected, as bytes that do
-// not decode as a transaction ran on no node.
+// The list reads that status alone, ErrTxDecode (sdk 2, "tx parse error") under UNKNOWN, whatever
+// it wraps: CHAIN_TX_REJECTED, the verdict a coded decode refusal gets, and rejected. The answering
+// node refused the bytes before the SDK's CheckTx ran, so the copy did not run there. Whether bytes
+// decode is the node binary's: the decoder also refuses, as ErrTxDecode, an unknown field and a
+// message type the node's interface registry does not resolve (x/auth/tx/decoder.go). Nodes on the
+// chain's binary decode alike; a node on another binary, during an upgrade for example, may decode
+// bytes this one refused. A copy that took them makes the write accepted, and one that may have run
+// makes it unknown: rpcsmartrouter's finishGRPCWrite takes an accepted copy first, then one that
+// may have run, then a refusal. celestia-app v11.0.0 decodes a blob transaction's inner transaction
+// with the same decoder (handleBlobCheckTx in app/check_tx.go, ValidateBlobTxSkipCommitment in
+// x/blob/types), so one that does not decode answers this status too, and the list reads it the
+// same; that is from the source, not a capture.
 //
 // Every other status is not the list's (known false): the status table reads it as it did before the
 // list, and the spec rows' comparison sees it, which a status the list reads skips (ChainRowVerdict
 // comes first). That includes another code in the same form. It is not always a refusal of the
 // transaction: the SDK's gRPC server makes a query context before BroadcastTx runs, and a node with no
 // block yet fails that with sdk 26, "invalid height: <app> is not ready; please wait for first block".
-// And no node was seen to answer a write with a code the refusal rows name in this form.
-// celestia-app's other answers of this kind (a blob transaction's checks) were not probed.
+// And no node was seen to answer a write with a code the refusal rows name in this form. The blob
+// module's own refusals (its codespace's codes) were not probed, and the list declines them.
 var cosmosGRPCRows = grpcChainRows{
 	writeMethod: CosmosGRPCBroadcastMethod,
 	writeCopy:   cosmosGRPCWriteCopy,

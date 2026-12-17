@@ -371,14 +371,19 @@ copy, with status OK and `accepted`. The reply's headers name the copy it carrie
 On a chain of the Cosmos SDK family, the Cosmos SDK's gRPC list reads a
 `BroadcastTx` copy refused with `UNKNOWN` and the SDK's own decode refusal,
 `codespace sdk code 2: tx parse error…` (MAG-6471). celestia-app answers bytes that
-do not decode that way, where other chains answer a coded `tx_response`. Such bytes
-ran on no node, so the copy is rejected: when every copy says it, the client gets
-the node's status, `rejected` and the hash. The copy is filed under
-`CHAIN_TX_REJECTED`, the verdict a coded decode refusal gets, not `UNKNOWN_ERROR`,
-so it is not scored against the endpoint. Every other status keeps the table below,
-another code in the same form included, such as `sdk` 26, which the SDK answers
-before its node has a block. The list reads one status only, so the attempts carry
-no `write_outcome`.
+do not decode that way, where other chains answer a coded `tx_response`. The
+answering node refused the bytes before the SDK's CheckTx ran, so the copy did not
+run there, and the copy is rejected: when every copy says it, the client gets the
+node's status, `rejected` and the hash. Nodes on the chain's binary decode alike,
+but the decoder resolves each message's type in the node's own registry, so a node
+on another binary, during an upgrade for example, may decode the same bytes. A copy
+that took them makes the write accepted, and one that may have run makes it unknown
+(`finishGRPCWrite`: an accepted copy first, then one that may have run, then a
+refusal). The copy is filed under `CHAIN_TX_REJECTED`, the verdict a coded decode
+refusal gets, not `UNKNOWN_ERROR`, so it is not scored against the endpoint. Every
+other status keeps the table below, another code in the same form included, such as
+`sdk` 26, which the SDK answers before its node has a block. The list reads one
+status only, so the attempts carry no `write_outcome`.
 
 Without a matching chain status row, `PERMISSION_DENIED` and `UNAUTHENTICATED`
 are rejected, and so is `RESOURCE_EXHAUSTED` for a request over the node's own

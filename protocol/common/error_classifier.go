@@ -774,10 +774,12 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 		// as celestia-app's does (MAG-6471). CometBFT answers it as its internal error, which some
 		// builds end with the error's source:
 		//   Internal error: invalid length; proto: invalid field number: tx parse error [cosmos/cosmos-sdk@v0.50.13/x/auth/tx/decoder.go:23]
-		// Not the node failing: every node refuses the same bytes, and they ran on none. The client
-		// gets the node's answer, as before. A write under a non-2xx status keeps main's answer, that
-		// the copy may have run (writeAnswersHeldUnderAStatus). The SDK's own sentence, the same on
-		// every Cosmos SDK chain, as abciQueryHeightRefusal's are (cosmosTxDecodeRefusalData).
+		// Not the node failing: the node refused the bytes before the SDK's CheckTx ran, so they did
+		// not run there. Nodes on the chain's binary decode alike; a node on another binary may not, as
+		// the decoder resolves each message's type in the node's own registry. The client gets the
+		// node's answer, as before. A write under a non-2xx status keeps main's answer, that the copy
+		// may have run (writeAnswersHeldUnderAStatus). The SDK's own sentence, the same on every Cosmos
+		// SDK chain, as abciQueryHeightRefusal's are (cosmosTxDecodeRefusalData).
 		{cosmosTxDecodeRefusal, RouterErrorChainTxRejected},
 		{cometBFTInternalError(`height \d+ is not available, lowest height is`), RouterErrorChainStatePruned},
 		{cometBFTInternalError(`height \d+ must be less than or equal to the current blockchain height`), RouterErrorChainBlockNotFound},
