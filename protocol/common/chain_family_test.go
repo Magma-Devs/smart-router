@@ -48,6 +48,9 @@ func TestChainFamilyComesFromImports(t *testing.T) {
 		"EVMOS": {"COSMOSSDK50", "ETHERMINT", "ETH1"},
 		// celestia.json: its gRPC and Tendermint RPC rows are the Cosmos SDK's (MAG-6471).
 		"CELESTIA": {"COSMOSSDK50"}, "CELESTIATM": {"CELESTIA"}, "CELESTIATA": {"CELESTIA"},
+		// sei.json: Cosmos SDK first, then the EVM's, so its gRPC and Tendermint RPC rows are the Cosmos
+		// SDK's too (MAG-6471).
+		"SEI": {"COSMOSSDK50", "ETHERMINT", "ETH1", "COSMOSWASM"}, "SEIT": {"SEI"},
 	}))
 
 	tests := []struct {
@@ -76,6 +79,8 @@ func TestChainFamilyComesFromImports(t *testing.T) {
 		{"CELESTIA", ChainFamilyCosmosSDK}, // through COSMOSSDK50
 		{"CELESTIATM", ChainFamilyCosmosSDK},
 		{"CELESTIATA", ChainFamilyCosmosSDK},
+		{"SEI", ChainFamilyCosmosSDK}, // COSMOSSDK50 comes before ETH1
+		{"SEIT", ChainFamilyCosmosSDK},
 	}
 	for tcIndex, tc := range tests {
 		family, ok := GetChainFamily(tc.chainID)

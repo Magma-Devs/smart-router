@@ -328,6 +328,9 @@ func protocolErrorAnswer(protocolError relaycore.RelayError, scope common.ChainS
 // or not:
 //
 //   - a JSON-RPC reply under a 2xx keeps main's handling (answerUnder2xx);
+//   - one under any other status that a row the registry holds from a write's answer there reads
+//     (heldUnderAStatus: CometBFT's decode refusal under the 500 it answers a GET with, MAG-6471) is
+//     not the node's answer, and that copy may have run, as before the row read it;
 //   - one the results manager flagged as saying the transaction's slot is used (slotAlreadyUsed:
 //     rippled's tefPAST_SEQ, a nonce too low), under any other status but 401, 402, 403, 429 and the
 //     statuses the registry reads as may have reached the node: the node's word on this very
@@ -351,6 +354,9 @@ func readJSONRPCAnswer(status int, body []byte, scope common.ChainScope, slotAlr
 	}
 	if status >= http.StatusOK && status < http.StatusMultipleChoices {
 		return answerUnder2xx
+	}
+	if heldUnderAStatus(status, body, scope) {
+		return notTheNodesAnswer
 	}
 	if slotAlreadyUsed {
 		return slotUsedUnderStatus
@@ -376,7 +382,8 @@ func readByARow(body []byte, scope common.ChainScope) bool {
 // reply under a status other than a 2xx, 401, 402, 403 and 429, is the node's answer that goes back
 // as it came: only a verdict the registry flags (RouterError.WriteAnswerForwarded). Every other
 // verdict, or none, leaves the copy one that may have run, a verdict the registry adds later
-// included until it is flagged. A row added later that names a flagged verdict is forwarded at once.
+// included until it is flagged. A row added later that names a flagged verdict is forwarded at once,
+// unless the registry holds it from a write's answer under a status (heldUnderAStatus).
 //
 // The session's score reads the same body by its own rule (answerInsideStatusError), which takes
 // more of it as the node's answer: a throttle, a verdict that may have reached the node (CometBFT's
@@ -385,6 +392,16 @@ func readByARow(body []byte, scope common.ChainScope) bool {
 // A write reads each of them as a copy that may have run.
 func forwardsWriteAnswer(verdict *common.RouterError) bool {
 	return verdict != nil && verdict.WriteAnswerForwarded
+}
+
+// heldUnderAStatus reports whether body, a write copy's JSON-RPC reply under status, a non-2xx, is
+// read by a row whose verdict a write does not take as the node's answer under a status
+// (common.WriteAnswerHeldUnderAStatus).
+func heldUnderAStatus(status int, body []byte, scope common.ChainScope) bool {
+	statusError := &routersession.HTTPStatusError{StatusCode: status, Body: body}
+	verdict, _ := classifyDirectRPCErrorIn(statusError, scope, common.TransportJsonRPC)
+	errorCode, errorMessage := chainlib.ExtractNodeErrorDetails(statusError)
+	return common.WriteAnswerHeldUnderAStatus(verdict, errorCode, errorMessage)
 }
 
 // nodeErrorEvidence reads a node error that is not the node's JSON-RPC answer (nodeErrorAnswer).

@@ -13,7 +13,8 @@ import (
 const celestiaDecodeRefusalData = "invalid length; proto: invalid field number: tx parse error [cosmos/cosmos-sdk@v0.50.13/x/auth/tx/decoder.go:23]"
 
 // The SDK's decode refusal under CometBFT's internal error is CHAIN_TX_REJECTED (MAG-6471): not the
-// endpoint failing, not retried, and the node's answer to a write. Like CometBFT's own rows it applies
+// endpoint failing, not retried, and the node's answer to a write under a 2xx (under any other status
+// a write holds it: TestCosmosTxDecodeRefusalHeldFromAWriteUnderAStatus). Like CometBFT's own rows it applies
 // on every family, since the SDK's sentence is the same on every Cosmos SDK chain, CANTO's (EVM) and
 // the chains with no family included, and it is read where the readers write it: inside a 2xx, behind
 // the direct-RPC sender's "HTTP <status>: " prefix (CometBFT's 500 for a GET), and as a batch element.
@@ -77,6 +78,37 @@ func TestCosmosTxDecodeRefusalRowReadsOnlyTheSDKsSentence(t *testing.T) {
 	// Under another code the text keeps its code's verdict: the row reads -32603 and the statuses only.
 	other := ClassifyError(nil, ChainFamilyCosmosSDK, TransportJsonRPC, -32000, JSONRPCErrorText(-32603, "Internal error", celestiaDecodeRefusalData))
 	require.NotSame(t, RouterErrorChainTxRejected, other)
+}
+
+// A write does not take the decode refusal as the node's answer under a non-2xx status (MAG-6471):
+// main read CometBFT's 500 for a GET as NODE_INTERNAL_ERROR, a copy that may have run, and so it stays
+// for the write. The verdict is the same as under a 2xx, so the endpoint's health and the session's
+// score read the chain's refusal. CometBFT's rows that forwarded such a copy before this one are not
+// held, and neither is the held row's text under a verdict the row did not give.
+func TestCosmosTxDecodeRefusalHeldFromAWriteUnderAStatus(t *testing.T) {
+	for _, data := range []string{
+		celestiaDecodeRefusalData,
+		"invalid length; proto: invalid field number: tx parse error [cosmos/cosmos-sdk@v0.50.13/[redacted]]",
+		"error on broadcastTxCommit: " + celestiaDecodeRefusalData,
+	} {
+		message := "HTTP 500: " + JSONRPCErrorText(-32603, "Internal error", data)
+		verdict := ClassifyError(nil, ChainFamilyCosmosSDK, TransportJsonRPC, -32603, message)
+		require.Same(t, RouterErrorChainTxRejected, verdict, message)
+		require.True(t, WriteAnswerHeldUnderAStatus(verdict, -32603, message), message)
+	}
+	for _, data := range []string{
+		"Tx too large. Max size is 1048576, but got 2000000",
+		"tx pre check: tx size is too big",
+		"height 5 is not available, lowest height is 100",
+	} {
+		message := "HTTP 500: " + JSONRPCErrorText(-32603, "Internal error", data)
+		verdict := ClassifyError(nil, ChainFamilyCosmosSDK, TransportJsonRPC, -32603, message)
+		require.True(t, verdict.WriteAnswerForwarded, "%s: %s", message, verdict.Name)
+		require.False(t, WriteAnswerHeldUnderAStatus(verdict, -32603, message), "%s is forwarded, as on main", message)
+	}
+	message := "HTTP 500: " + JSONRPCErrorText(-32603, "Internal error", celestiaDecodeRefusalData)
+	require.False(t, WriteAnswerHeldUnderAStatus(RouterErrorNodeInternalError, -32603, message))
+	require.False(t, WriteAnswerHeldUnderAStatus(nil, -32603, message))
 }
 
 // A refusal read from its parts (CosmosTxRefusalVerdict, the Cosmos SDK's gRPC list) gets the verdict

@@ -396,9 +396,10 @@ func TestGRPCWriteCosmosCodedDecodeRefusalKeepsItsAnswer(t *testing.T) {
 // Tendermint RPC (MAG-6471): CometBFT's -32603 whose data is the SDK's decode refusal is
 // CHAIN_TX_REJECTED, not NODE_INTERNAL_ERROR, so it is no strike on the endpoint and no failure in the
 // optimizer, and the client gets the node's body unchanged. The row is the SDK's sentence, read on
-// every family as CometBFT's rows are: CELESTIA and COSMOSHUB are Cosmos SDK, SEI has no family, ETH1
-// stands in for CANTO (EVM, serving Cosmos interfaces). The control without data is
-// TestCometBFTInternalErrorIsNotTheEndpointsFault's.
+// every family as CometBFT's rows are: CELESTIA and COSMOSHUB are Cosmos SDK, SEI has no family here
+// (this repository's specs/ has no SEI spec; in the published specs SEI and SEIT import COSMOSSDK50
+// first, so they are Cosmos SDK), ETH1 stands in for CANTO (EVM, serving Cosmos interfaces). The
+// control without data is TestCometBFTInternalErrorIsNotTheEndpointsFault's.
 func TestCometBFTDecodeRefusalIsNotTheEndpointsFault(t *testing.T) {
 	rand.InitRandomSeed()
 	registerCelestia(t)
@@ -459,18 +460,16 @@ func TestCometBFTDecodeRefusalIsNotTheEndpointsFault(t *testing.T) {
 	})
 }
 
-// A Tendermint RPC write every copy answers with the decode refusal (MAG-6471). Under CometBFT's HTTP
-// 200 (a POST) the client gets the node's answer as it came, as before; cosmoshub's coded refusal of
-// the same bytes too. Under the 500 CometBFT answers a GET with, the refusal is now the node's answer
-// and goes back as it came, with no Router-Write-Outcome, where main read the unknown 500 as a copy
-// that may have run and answered OUTCOME_UNKNOWN: bytes that do not decode ran on no node.
+// A Tendermint RPC write every copy answers with the decode refusal under CometBFT's HTTP 200 (a POST;
+// MAG-6471): the client gets the node's answer as it came, as before; cosmoshub's coded refusal of the
+// same bytes too. Under the 500 CometBFT answers a GET with, the write keeps main's answer
+// (TestTendermintWrite_ADecodeRefusalUnderAStatusMayHaveRun).
 func TestTendermintWrite_ADecodeRefusalIsTheNodesAnswer(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}
 	shortWriteBudget(t)
 	postRefusal := `{"jsonrpc":"2.0","id":77,"error":{"code":-32603,"message":"Internal error","data":"` + celestiaTendermintData + `"}}`
-	getRefusal := `{"jsonrpc":"2.0","id":-1,"error":{"code":-32603,"message":"Internal error","data":"` + celestiaTendermintData + `"}}`
 	cosmoshubCoded := `{"jsonrpc":"2.0","id":77,"result":{"code":2,"data":"","log":"invalid length; proto: invalid field number: tx parse error","codespace":"sdk","hash":"5F6E1F9E1E1F0E3A0B1F5E1B5E5C1B2A3E4D5C6B7A8F9E0D1C2B3A4F5E6D7C8B"}}`
 	for _, c := range []struct {
 		name       string
@@ -481,7 +480,6 @@ func TestTendermintWrite_ADecodeRefusalIsTheNodesAnswer(t *testing.T) {
 	}{
 		{"celestia-app under a 200", tendermintPostWrite, http.StatusOK, postRefusal, http.StatusOK},
 		{"cosmoshub's coded refusal under a 200", tendermintPostWrite, http.StatusOK, cosmoshubCoded, http.StatusOK},
-		{"celestia-app under a GET's 500", tendermintGetWrite, http.StatusInternalServerError, getRefusal, http.StatusInternalServerError},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			read := startFailedReplyRouter(t, c.iface,
@@ -492,5 +490,29 @@ func TestTendermintWrite_ADecodeRefusalIsTheNodesAnswer(t *testing.T) {
 			require.JSONEq(t, string(utils.RedactSecretsBytes([]byte(c.body))), read.body)
 			require.Empty(t, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
 		})
+	}
+}
+
+// The same refusal to a GET, under the HTTP 500 CometBFT answers a GET's failure with (MAG-6471): the
+// write keeps main's answer, OUTCOME_UNKNOWN. Main read the 500 as NODE_INTERNAL_ERROR, a copy that may
+// have run; the row now reads it as the chain's refusal, which a write does not take as the node's
+// answer under a status (common.WriteAnswerHeldUnderAStatus). The endpoints read the row's verdict:
+// asked twice, neither takes a strike, where one would disable it.
+func TestTendermintWrite_ADecodeRefusalUnderAStatusMayHaveRun(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	benchAfter(t, 1)
+	getRefusal := `{"jsonrpc":"2.0","id":-1,"error":{"code":-32603,"message":"Internal error","data":"` + celestiaTendermintData + `"}}`
+	var hits [2]atomic.Int64
+	send, endpoints := startFailedReplyRouterWithEndpoints(t, tendermintGetWrite,
+		cometBFTNode(t, http.StatusInternalServerError, getRefusal, &hits[0]), cometBFTNode(t, http.StatusInternalServerError, getRefusal, &hits[1]))
+	read := send()
+	requireUnknownWrite(t, read, `-1`, "")
+	require.Positive(t, hits[0].Load()+hits[1].Load())
+	for i, endpoint := range endpoints {
+		require.Zero(t, endpoint.ConnectionRefusals, "endpoint %d's refusal counter", i)
+		require.True(t, endpoint.IsEnabled(), "endpoint %d", i)
 	}
 }

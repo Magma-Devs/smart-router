@@ -440,7 +440,7 @@ starts a new sequence of consecutive failures for its endpoint.
    | `mempool is full: …`, `mempool is still rechecking …` | 3009 `CHAIN_MEMPOOL_FULL` |
    | `Tx too large. Max size is …` | 3010 `CHAIN_TX_TOO_LARGE` |
    | `tx pre check: tx size is too big: …` | 3010 `CHAIN_TX_TOO_LARGE` |
-   | `…: tx parse error`, with at most the SDK's source after it: the Cosmos SDK's `ErrTxDecode`, which celestia-app's CheckTx answers for bytes that do not decode (MAG-6471) | 3014 `CHAIN_TX_REJECTED`: no retry, not at fault; a write forwards the node's answer |
+   | `…: tx parse error`, with at most the SDK's source after it: the Cosmos SDK's `ErrTxDecode`, which celestia-app's CheckTx answers for bytes that do not decode (MAG-6471) | 3014 `CHAIN_TX_REJECTED`: no retry, not at fault; a write forwards the node's answer under a 2xx, and under CometBFT's 500 for a GET keeps `OUTCOME_UNKNOWN`, as before (`WriteAnswerHeldUnderAStatus`) |
    | `height N is not available, lowest height is M` | 3204 `CHAIN_STATE_PRUNED` |
    | `height N must be less than or equal to the current blockchain height M` | 3201 `CHAIN_BLOCK_NOT_FOUND` |
    | `tx (HASH) not found` | 3202 `CHAIN_TX_NOT_FOUND` |
@@ -1312,8 +1312,11 @@ The decode refusal is `rejected`: such bytes ran on no node. Any other code may 
 before; celestia-app's blob transaction checks may answer that way too, and were not probed. The
 list declines every other status, and an `UNKNOWN` in other words, so the gRPC status table reads
 each as it did. Tendermint RPC's -32603 "Internal error" with the sentence in its `data` is read by
-a CometBFT row (Matching Rules, 3). The gateway's REST 500 for the same bytes (`{"code": 2, …}`) is
-not read here: it is left to the chain's REST write rows.
+a CometBFT row (Matching Rules, 3). A write takes it as the node's answer under a 2xx only: under
+the 500 CometBFT answers a GET with, the copy may have run, as it did when the row did not read it
+(`writeAnswersHeldUnderAStatus`), while the endpoint's health and the session's score read the
+row's verdict. The gateway's REST 500 for the same bytes (`{"code": 2, …}`) is not read here: it is
+left to the chain's REST write rows.
 
 A Cosmos REST `POST /cosmos/tx/v1beta1/txs` refusal was already a node error to the relay processor
 (§9). The sender now flags it too, and it is classified by its code, because the `raw_log` alone is

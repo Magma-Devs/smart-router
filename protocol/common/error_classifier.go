@@ -608,6 +608,40 @@ func CosmosTxRefusalVerdict(codespace string, code uint32, log string) *RouterEr
 // into "[cosmos/cosmos-sdk@v0.50.13/[redacted]]".
 const cosmosTxDecodeRefusalData = `(?:(?:[^,]|,[^-])*: )?tx parse error(?: \[[^,]*\])?(?:$|,-,)`
 
+// cosmosTxDecodeRefusal is CometBFT's internal error for the SDK's decode refusal
+// (cosmosTxDecodeRefusalData): a row of the JSON-RPC table, and one a write does not take as the
+// node's answer under a non-2xx status (writeAnswersHeldUnderAStatus).
+var cosmosTxDecodeRefusal = cometBFTInternalError(cosmosTxDecodeRefusalData)
+
+// writeAnswersHeldUnderAStatus are the JSON-RPC rows whose verdict the registry flags as the node's
+// answer to a write (RouterError.WriteAnswerForwarded), but which a write does not take from a copy's
+// reply under a non-2xx status (WriteAnswerHeldUnderAStatus). Such a copy stays one that may have
+// run, as a non-2xx copy other than a 401, 402, 403 or 429 is under rulebook R-L, and as it was
+// before the row read it.
+//
+// CometBFT answers a GET request's failure under HTTP 500. Read as NODE_INTERNAL_ERROR, the decode
+// refusal there gave a write OUTCOME_UNKNOWN, and it still does (MAG-6471): a row that is new to a
+// write's answer under a status does not join the rows that forwarded such a copy before it. Under a
+// 2xx the reply is forwarded as it always was. The endpoint's health and the session's score read
+// the row's verdict under every status.
+var writeAnswersHeldUnderAStatus = []errorMapping{
+	{cosmosTxDecodeRefusal, RouterErrorChainTxRejected},
+}
+
+// WriteAnswerHeldUnderAStatus reports whether verdict, the reading of a write copy's JSON-RPC error
+// with errorCode and errorMessage under a non-2xx status, is a held row's
+// (writeAnswersHeldUnderAStatus). An earlier row that reads the same text to the same verdict is held
+// with it: a held copy is unknown, which never tells a client to sign again.
+func WriteAnswerHeldUnderAStatus(verdict *RouterError, errorCode int, errorMessage string) bool {
+	loweredMessage := strings.ToLower(errorMessage)
+	for _, held := range writeAnswersHeldUnderAStatus {
+		if held.RouterError == verdict && matchMapping(held.Matcher, errorCode, errorMessage, loweredMessage) {
+			return true
+		}
+	}
+	return false
+}
+
 // sdkTxRefused matches CosmosTxRefusalMessage's message for one code of the Cosmos SDK's own
 // codespace, sdk, with or without the direct-RPC sender's "HTTP <status>: " prefix.
 func sdkTxRefused(code uint32) ErrorMatcher {
@@ -751,9 +785,10 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 		// builds end with the error's source:
 		//   Internal error: invalid length; proto: invalid field number: tx parse error [cosmos/cosmos-sdk@v0.50.13/x/auth/tx/decoder.go:23]
 		// Not the node failing: every node refuses the same bytes, and they ran on none. The client
-		// gets the node's answer, as before. The SDK's own sentence, the same on every Cosmos SDK
-		// chain, as abciQueryHeightRefusal's are (cosmosTxDecodeRefusalData).
-		{cometBFTInternalError(cosmosTxDecodeRefusalData), RouterErrorChainTxRejected},
+		// gets the node's answer, as before. A write under a non-2xx status keeps main's answer, that
+		// the copy may have run (writeAnswersHeldUnderAStatus). The SDK's own sentence, the same on
+		// every Cosmos SDK chain, as abciQueryHeightRefusal's are (cosmosTxDecodeRefusalData).
+		{cosmosTxDecodeRefusal, RouterErrorChainTxRejected},
 		{cometBFTInternalError(`height \d+ is not available, lowest height is`), RouterErrorChainStatePruned},
 		{cometBFTInternalError(`height \d+ must be less than or equal to the current blockchain height`), RouterErrorChainBlockNotFound},
 		// Cosmos SDK's answer to an abci_query for a height this node does not hold, inside an
