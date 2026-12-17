@@ -71,7 +71,8 @@ const (
 	// WRITE_ANSWER_FORWARDED_ALLOWLIST names the rule that reads a JSON-RPC or Tendermint RPC write
 	// copy's reply under a status other than a 2xx, 401, 402, 403 and 429 (MAG-5232): it is the node's
 	// answer, which goes back as it came, only when the registry flags its verdict
-	// (RouterError.WriteAnswerForwarded), and a copy that may have run makes the outcome unknown
+	// (RouterError.WriteAnswerForwarded) and does not hold it from a write's answer under a status
+	// (writeAnswersHeldUnderAStatus, MAG-6471), and a copy that may have run makes the outcome unknown
 	// before a reply that says the slot is used is read. No reply carries the value: a router source
 	// that declares it is a build that reads a write's replies so, which a test suite reading this
 	// file can tell apart from one that does not.
