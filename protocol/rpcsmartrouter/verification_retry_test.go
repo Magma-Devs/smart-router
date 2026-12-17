@@ -344,7 +344,7 @@ func TestRetryPaired_APromotedProviderLeavesTheFailedList(t *testing.T) {
 		retries:                    newRetrySchedule(),
 	}}
 
-	rpsr.retryPaired(t.Context(), chainKey, providers[1:], nil, dueChecks{reverifyTierStatic: {"flaky": {{}}}})
+	rpsr.retryPaired(t.Context(), chainKey, providers[1:], nil, dueChecks{reverifyTierStatic: {"flaky": {{}}}}, true)
 
 	rpsr.mu.Lock()
 	defer rpsr.mu.Unlock()

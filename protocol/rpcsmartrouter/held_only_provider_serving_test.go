@@ -161,7 +161,7 @@ func TestBoot_AChainServedOnlyByAHeldURLIsPublishedFailingAndStillRoutes(t *test
 			rpsr.mu.Unlock()
 			retries := inputs.admissionFor(inputs.configuredStatic[0]).Retries()
 			require.NotEmpty(t, retries, "setup: the held checks are on the retry")
-			rpsr.retryPaired(context.Background(), key, inputs.configuredStatic, nil, dueChecks{reverifyTierStatic: {name: retries}})
+			rpsr.retryPaired(context.Background(), key, inputs.configuredStatic, nil, dueChecks{reverifyTierStatic: {name: retries}}, true)
 
 			held, found = heldEndpoint(server, url)
 			require.True(t, found && !held, "the retry passed: in rotation")

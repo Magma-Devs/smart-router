@@ -215,7 +215,7 @@ func TestDecideReverification_DropsAProbeAnotherPassOvertook(t *testing.T) {
 	fresh := map[uint64]*routersession.ConsumerSessionsWithProvider{0: createTestProviderSession("flaky", 1)}
 
 	next, demoted, promoted := decideReverification(inputs, fresh, reverifyTierStatic, 1,
-		[]reverifyProbe{{provider: providers[0], err: errors.New("down"), started: time.Now().Add(-time.Second)}}, true)
+		[]reverifyProbe{{provider: providers[0], err: errors.New("down"), started: time.Now().Add(-time.Second)}}, true, true)
 	require.Len(t, next, 1)
 	require.Empty(t, demoted)
 	require.Empty(t, promoted)
@@ -447,7 +447,7 @@ func TestVerificationRetries_AProviderOutOfThePairingRetriesOnlyWhatRefusedIt(t 
 // they are due.
 func (r *pairedRetryRig) retryOnly(provider *routersession.RPCStaticProviderEndpoint, checks ...chainlib.CheckID) {
 	r.rpsr.retryPaired(context.Background(), r.chainKey, []*routersession.RPCStaticProviderEndpoint{provider}, nil,
-		dueChecks{reverifyTierStatic: {provider.Name: checks}})
+		dueChecks{reverifyTierStatic: {provider.Name: checks}}, true)
 }
 
 // A url graced for a failed check takes its second strike from the retry of that check,

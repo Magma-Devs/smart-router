@@ -491,7 +491,7 @@ func applyReverification(
 	if len(inputs.configuredFor(tier)) == 0 {
 		return fresh, nil, nil
 	}
-	return decideReverification(inputs, fresh, tier, epoch, probes, false)
+	return decideReverification(inputs, fresh, tier, epoch, probes, false, true)
 }
 
 // configuredFor is one tier's configured providers.
@@ -646,14 +646,16 @@ func failedReverification(inputs *chainReverifyInputs, tier reverifyTier, probes
 //
 // A probe that another pass overtook (chainReverifyInputs.superseded) is dropped, and
 // its provider is left as it is. With carry, so is every provider in fresh that was not
-// probed: a retry probes only the providers that are due.
+// probed: a retry probes only the providers that are due. With countAttempt false, a probe
+// that verified a provider whole does not push back the checks already waiting: a dark
+// pass's (retryPaired).
 func decideReverification(
 	inputs *chainReverifyInputs,
 	fresh map[uint64]*routersession.ConsumerSessionsWithProvider,
 	tier reverifyTier,
 	epoch uint64,
 	probes []reverifyProbe,
-	carry bool,
+	carry, countAttempt bool,
 ) (map[uint64]*routersession.ConsumerSessionsWithProvider, []*routersession.ConsumerSessionsWithProvider, []string) {
 	activeNames := byName(fresh)
 	healthyNames := make(map[string]struct{}, len(probes))
@@ -740,7 +742,7 @@ func decideReverification(
 				utils.LogAttr("active", wasActive),
 				utils.LogAttr("consecutiveFailures", inputs.demoteFailStreak[streakKey]),
 			)
-			inputs.retries.reconcile(tier, p.Name, probe.ran, inputs.retriesOf(p, probe.admission, nil), heldOffUntil(inputs.rateLimitHoldoff, p, inputs.chainParser), true)
+			inputs.retries.reconcile(tier, p.Name, probe.ran, inputs.retriesOf(p, probe.admission, nil), heldOffUntil(inputs.rateLimitHoldoff, p, inputs.chainParser), countAttempt)
 			continue
 		}
 		if err == nil {
@@ -767,10 +769,10 @@ func decideReverification(
 			}
 			delete(inputs.lastPass, streakKey)
 			delete(inputs.configOnlyRefused, streakKey)
-			inputs.retries.reconcile(tier, p.Name, probe.ran, inputs.retriesOf(p, probe.admission, nil), heldOffUntil(inputs.rateLimitHoldoff, p, inputs.chainParser), true)
+			inputs.retries.reconcile(tier, p.Name, probe.ran, inputs.retriesOf(p, probe.admission, nil), heldOffUntil(inputs.rateLimitHoldoff, p, inputs.chainParser), countAttempt)
 			continue
 		}
-		inputs.rescheduleFailed(tier, p, probe.ran, probe.admission, err, true)
+		inputs.rescheduleFailed(tier, p, probe.ran, probe.admission, err, countAttempt)
 		if isRateLimitFailure(err) {
 			// Inconclusive, not failed: the upstream refused us for asking too fast and told
 			// us nothing about whether it can serve. Leave the streak untouched — advancing it

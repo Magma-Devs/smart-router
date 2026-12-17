@@ -3194,7 +3194,9 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 	healthyStaticCount, healthyBackupCount := serving.static, serving.backup
 	heldStatic, heldBackup := serving.heldStatic, serving.heldBackup
 
-	// chainServable drives the initial health verdict and the retry cadence.
+	// chainServable drives the initial health verdict. The retry loop reads the same thing off the
+	// live pairing (servesNothing): while no url is in rotation, held urls alone included, it runs
+	// on the dark cadence (MAG-6424).
 	servingTier := serving.tier()
 	chainServable := servingTier > metrics.ServingTierDark
 
@@ -4332,8 +4334,11 @@ func freshenTier(
 // every second of delay is downtime: the whole failed list is retried from
 // retryDarkBaseInterval, backing off to retryMaxInterval, which keeps recovery
 // near-immediate for the common case (a brief all-down window at boot) without pinning
-// a chain to a 2s poll forever. Package-level vars, not consts, so tests can shorten them;
-// a chain's retry schedule reads them once, when the schedule is made (retryIntervals).
+// a chain to a 2s poll forever. A chain whose paired providers are all served only by
+// urls held for checks that decided nothing is dark too (servesNothing, MAG-6424): those
+// providers are retried whole on this cadence with the failed list. Package-level vars,
+// not consts, so tests can shorten them; a chain's retry schedule reads them once, when
+// the schedule is made (retryIntervals).
 var (
 	retryDarkBaseInterval = 2 * time.Second
 	retryMaxInterval      = 3 * time.Minute // same as SpecValidator's disabled-chain interval
@@ -4430,6 +4435,35 @@ func (inputs *chainReverifyInputs) servingSessions(tier reverifyTier, sessions m
 		}
 	}
 	return serving
+}
+
+// servesNothing reports whether no session of the chain serves from a url in rotation: there is none,
+// or each is a provider served only by held urls (servesOnlyHeld). It is the dark serving tier
+// (servingSessions), and the chain's retries run on the dark cadence then (MAG-6424). Without inputs
+// (a test's router), only no session at all serves nothing.
+func (inputs *chainReverifyInputs) servesNothing(static, backup map[uint64]*routersession.ConsumerSessionsWithProvider) bool {
+	if inputs == nil {
+		return len(static) == 0 && len(backup) == 0
+	}
+	return inputs.servingSessions(reverifyTierStatic, static) == 0 && inputs.servingSessions(reverifyTierBackup, backup) == 0
+}
+
+// heldOnlyPaired is a tier's configured providers in sessions that their admission serves only as a
+// route's last url, on urls held for checks that decided nothing (servesOnlyHeld): in the pairing,
+// but counted out of the serving tier. A dark chain's retries verify them whole with the providers
+// out of the pairing (MAG-6424). Callers hold RPCSmartRouter.mu.
+func (inputs *chainReverifyInputs) heldOnlyPaired(tier reverifyTier, sessions map[uint64]*routersession.ConsumerSessionsWithProvider) []*routersession.RPCStaticProviderEndpoint {
+	if inputs == nil || len(sessions) == 0 {
+		return nil
+	}
+	active := byName(sessions)
+	var held []*routersession.RPCStaticProviderEndpoint
+	for _, p := range inputs.configuredFor(tier) {
+		if _, paired := active[p.Name]; paired && inputs.servesOnlyHeld(p) {
+			held = append(held, p)
+		}
+	}
+	return held
 }
 
 // bootServing is what boot's verdicts leave serving, per tier: the providers it admitted, less the
