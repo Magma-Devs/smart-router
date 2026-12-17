@@ -1089,6 +1089,12 @@ func classifyJSONRPCNodeErrorWithSpecRows(result *common.RelayResult, scope comm
 	// under a 2xx is unknown, asked of another provider and not counted against this one.
 	verdict := common.ClassifyErrorIn(nil, scope, common.TransportJsonRPC, errorCode, classifierMessage)
 	result.ApplyRouterErrorClassification(common.JSONRPCReplyVerdict(verdict, statusCode))
+	// A block fetched by number or hash supplies its own transactions, so a nonce rejection while
+	// replaying it is the node's state, not the request (common.BlockTraceReplayVerdict, MAG-6020).
+	// The chain's acting spec rows below keep their authority over the final verdict.
+	if replay := common.BlockTraceReplayVerdict(scope, request.ctx.Method, statusCode, errorCode, errorMessage); replay != nil {
+		result.ApplyRouterErrorClassification(replay)
+	}
 	actOnSpecRows(result, request, statusCode, responseData, errorMessage)
 	// A batch reply carries no one code: the rows above read its elements' joined messages under the
 	// batch's status. When every element is a rate limit by its own code and message, so is the batch
@@ -1645,7 +1651,9 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 				}
 				// A copy of the chain's write is read by the chain's own list (MAG-5186), which files
 				// some statuses unlike the status table: on Sui, RESOURCE_EXHAUSTED is a throttle with
-				// or without a wait, and FAILED_PRECONDITION is a lock conflict the caller caused.
+				// or without a wait, and FAILED_PRECONDITION is a lock conflict the caller caused; on a
+				// Cosmos SDK chain, an UNKNOWN that opens with the SDK's codespace and code is a refusal
+				// of the transaction (MAG-6471).
 				if copyReading, known := grpcMessage.WriteCopy(grpcErr.Code, grpcErr.Message); known && copyReading.Verdict != nil {
 					result.ApplyRouterErrorClassification(copyReading.Verdict)
 				}
