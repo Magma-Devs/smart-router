@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -223,7 +222,7 @@ func scoreBitcoindRelay(t *testing.T, request string, selection relaycore.Select
 	providers := make([]provider, 0, len(upstreams))
 	sessions := routersession.ConsumerSessionsMap{}
 	for i, answer := range upstreams {
-		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstream := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			if answer.afterAnAcceptance {
 				waitForAnAcceptance(&processor)
 			}
@@ -416,7 +415,7 @@ func newBitcoindServerWithBackup(t *testing.T, chainParser chainlib.ChainParser,
 		if i >= providers {
 			answerStatus, answer = backup.status, backup.body
 		}
-		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstream := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			hits.Add(1)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(answerStatus)

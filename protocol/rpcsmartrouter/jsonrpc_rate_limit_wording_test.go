@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -39,7 +38,7 @@ func newScoredRefusalTestServer(t *testing.T, chainParser chainlib.ChainParser, 
 		reply refusalReply
 	}{{"refuser", refuser}, {"peer", peer}} {
 		counter, reply := &hits[i], upstreamCfg.reply
-		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstream := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			atomic.AddInt64(counter, 1)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(reply.status)

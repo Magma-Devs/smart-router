@@ -1240,8 +1240,9 @@ func classifyStragglerResponse(response *RelayResponse, consensusHash [32]byte, 
 	if reply == nil {
 		return common.CrossValidationStragglerOutcomeProtocolError, [32]byte{}
 	}
-	// A read batch reply that is not the batch's shape is the provider's fault (rulebook Part I R-O,
-	// C5), as the sender filed it (common.RelayResult.UnpairedReply): its bytes are not read again.
+	// A reply that does not pair with the ids the router sent (Part I §1), or a read batch reply that
+	// is not the batch's shape (Part I R-O), is the provider's fault (C5), as the sender filed it
+	// (common.RelayResult.UnpairedReply): its bytes are not read again.
 	if response.RelayResult.UnpairedReply != nil {
 		return common.CrossValidationStragglerOutcomeNodeError, [32]byte{}
 	}

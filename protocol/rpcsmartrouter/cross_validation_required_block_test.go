@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -224,7 +223,7 @@ func sendRequiredBlockRequestPolled(t *testing.T, method, params string, seenBlo
 		counter := &atomic.Int64{}
 		hits[upstream.name] = counter
 		reply := upstream.reply
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		server := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			counter.Add(1)
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(reply))

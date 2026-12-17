@@ -81,7 +81,7 @@ func newDirectRelayHarness(t *testing.T, status int, body string) *directRelayHa
 func newDirectRelayHarnessServing(t *testing.T, handler http.HandlerFunc) *directRelayHarness {
 	t.Helper()
 
-	upstream := httptest.NewServer(handler)
+	upstream := newIDEchoingServer(handler)
 	t.Cleanup(upstream.Close)
 
 	directConn, err := routersession.NewDirectRPCConnection(context.Background(), common.NodeUrl{Url: upstream.URL}, 5, "")

@@ -77,3 +77,33 @@ func TestCleanReplyCheck_AnEmptyReplyIsNotRecorded(t *testing.T) {
 	noReply.MarkReplyCheckedClean()
 	require.False(t, noReply.ReplyCheckedClean())
 }
+
+// An empty reply its sender took as the node's answer to a request of notifications alone, which asks
+// for none, is recorded as such (MarkEmptyReplyAnswered), so the results manager does not read it as a
+// malformed reply. The record holds while the reply stays empty under the same status code; a reply
+// that is not empty is never recorded so.
+func TestCleanReplyCheck_AnEmptyAnswerToNotifications(t *testing.T) {
+	for _, data := range [][]byte{nil, {}, []byte(" \n")} {
+		result := &RelayResult{Reply: &pairingtypes.RelayReply{Data: data}, StatusCode: 200}
+		result.MarkEmptyReplyAnswered()
+		require.True(t, result.ReplyCheckedClean(), "%q", data)
+		stored := *result
+		require.True(t, stored.ReplyCheckedClean(), "a copy carries the record")
+
+		filled := *result
+		filled.Reply = &pairingtypes.RelayReply{Data: []byte(`{"jsonrpc":"2.0","id":1,"result":"0x1"}`)}
+		require.False(t, filled.ReplyCheckedClean(), "a reply that is no longer empty is checked again")
+
+		restatused := *result
+		restatused.StatusCode = 500
+		require.False(t, restatused.ReplyCheckedClean(), "another status code")
+	}
+	answered := &RelayResult{Reply: &pairingtypes.RelayReply{Data: []byte(`{"jsonrpc":"2.0","id":1,"result":"0x1"}`)}, StatusCode: 200}
+	answered.MarkEmptyReplyAnswered()
+	require.False(t, answered.ReplyCheckedClean(), "a reply that is not empty is not recorded as an empty answer")
+	var none *RelayResult
+	none.MarkEmptyReplyAnswered() // no reply to record, and no panic
+	noReply := &RelayResult{StatusCode: 200}
+	noReply.MarkEmptyReplyAnswered()
+	require.False(t, noReply.ReplyCheckedClean())
+}

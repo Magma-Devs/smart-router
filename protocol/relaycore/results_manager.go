@@ -68,16 +68,17 @@ func isWrite(protocolMessage chainlib.ProtocolMessage) bool {
 
 // slotAlreadyUsed reports whether a write copy's reply, with the code and text the reader found, says
 // the write's slot is used (common.IsSlotAlreadyUsed, PRD §5.2, MAG-5593), read with the request it
-// answers (slotWriteOf): a blob send's "insufficient funds" is one only the request's type byte tells
+// answers (SlotWriteOf): a blob send's "insufficient funds" is one only the request's type byte tells
 // from a refusal (MAG-5268 decision 3). Both places the flag is set ask here.
 func (rp *ResultsManagerInst) slotAlreadyUsed(protocolMessage chainlib.ProtocolMessage, code int, text string) bool {
-	return common.IsSlotAlreadyUsed(common.GetChainFamilyOrDefault(rp.chainID), apiInterfaceOf(protocolMessage), slotWriteOf(protocolMessage), code, text)
+	return common.IsSlotAlreadyUsed(common.GetChainFamilyOrDefault(rp.chainID), apiInterfaceOf(protocolMessage), SlotWriteOf(protocolMessage), code, text)
 }
 
-// slotWriteOf is the write protocolMessage asks, as the slot reading needs it (common.SlotWrite): one
+// SlotWriteOf is the write protocolMessage asks, as the slot reading needs it (common.SlotWrite): one
 // request's method and its first parameter when that is a string. A batch is the zero SlotWrite: its
-// reply answers several requests, so only the signature table reads it.
-func slotWriteOf(protocolMessage chainlib.ProtocolMessage) common.SlotWrite {
+// reply answers several requests, so only the signature table reads it. A split batch's write part
+// reads its copies' objects with the same request (MAG-5279), so both readers of a copy agree.
+func SlotWriteOf(protocolMessage chainlib.ProtocolMessage) common.SlotWrite {
 	if protocolMessage == nil || protocolMessage.IsBatch() || protocolMessage.GetApi() == nil {
 		return common.SlotWrite{}
 	}
@@ -227,6 +228,11 @@ func (rp *ResultsManagerInst) setErrorResponse(response *RelayResponse, protocol
 	// the request got no answer to serve. A read's client, and a broadcast's that is not a write, gets
 	// the router's own 502 (clientFacingFromProtocolError); a write, whose copy may have run, gets the
 	// unclear-write reply instead (MAG-6236).
+	//
+	// So is a JSON-RPC write's copy whose 2xx reply does not pair with the request ids the router sent,
+	// NODE_MALFORMED_REPLY (routersession.ErrReplyIDMismatch, MAG-5279), the verdict endpoint health
+	// reads: read from its text, it was UNKNOWN_ERROR, a second opinion about the same reply (Part I
+	// R-B).
 	var classified *common.RouterError
 	neverSent := response.Err != nil && routersession.RequestNeverSent(response.Err)
 	if response.Err != nil {
@@ -313,6 +319,11 @@ func ClassifyAttemptError(err error, chainID string, protocolMessage chainlib.Pr
 	// text names no row, so the rows read it as UNKNOWN_ERROR.
 	if verdict := common.AsRouterError(err); verdict == common.RouterErrorNodeMalformedReply {
 		return verdict
+	}
+	// A write's copy whose 2xx reply does not pair with the request ids the router sent (MAG-5279):
+	// C5 (Part I §1), the same verdict.
+	if errors.Is(err, routersession.ErrReplyIDMismatch) {
+		return common.RouterErrorNodeMalformedReply
 	}
 	classified := common.ClassifyError(common.DetectConnectionError(err), common.ChainFamilyUnknown, common.TransportGRPC, 0, err.Error())
 	if status, ok := restUpstreamStatus(err, protocolMessage); ok && classified == common.RouterErrorUnknown {
@@ -439,10 +450,11 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 			errorMessage = "the provider answered null for a block named by its number"
 		}
 	}
-	// A JSON-RPC read batch's 2xx that is not the batch's shape (its element count or ids are not the
-	// batch's) is the provider's fault whatever its elements say (rulebook Part I R-O, C5), and only its
-	// sender holds the batch it sent: the verdict is the sender's (common.RelayResult.UnpairedReply,
-	// MAG-5248). A short array of results reads clean here, and it is no answer.
+	// A JSON-RPC reply that does not pair with the request ids the router sent (MAG-5279), or a read
+	// batch's 2xx that is not the batch's shape (its element count or ids are not the batch's;
+	// MAG-5248), is the provider's fault whatever its elements say (Part I §1 and R-O, C5), and only its
+	// sender holds the ids and the batch it sent: the verdict is the sender's
+	// (common.RelayResult.UnpairedReply). A short array of results reads clean here, and it is no answer.
 	unpaired := response.RelayResult.UnpairedReply
 	if unpaired != nil {
 		foundError, errorMessage = true, unpaired.Error()
@@ -541,7 +553,7 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 			nodeClassified = common.RouterErrorNodeDataNotHeld
 		}
 		if unpaired != nil {
-			// C5 (rulebook Part I R-O), as the sender filed it (markUnpairedReply).
+			// C5 (rulebook Part I §1 and R-O), as the sender filed it (markUnpairedReply).
 			nodeClassified = common.RouterErrorNodeMalformedReply
 		}
 		if rowReader, ok := protocolMessage.GetRPCMessage().(chainRowVerdictReader); ok && nodeClassified == nil {
@@ -592,8 +604,9 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 		}
 		// A read batch's reply its sender read element by element is filed under its worst element's
 		// verdict, the attempt's kind (common.RelayResult.BatchReading; rulebook Part I R-O, MAG-5248
-		// item 8): the steps above read only the elements' joined text.
-		if batch := response.RelayResult.BatchReading; batch != nil && batch.Worst != nil {
+		// item 8): the steps above read only the elements' joined text. An unpaired reply keeps the
+		// sender's verdict (MAG-5279): its elements do not answer the batch the router sent.
+		if batch := response.RelayResult.BatchReading; unpaired == nil && batch != nil && batch.Worst != nil {
 			nodeClassified = batch.Worst
 		}
 		// A write's copy whose reply says the slot is already used may be this very transaction landed

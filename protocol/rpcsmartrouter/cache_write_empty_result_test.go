@@ -47,6 +47,8 @@ func TestCacheWriteNeverKeepsAnEmptyJSONRPCResult(t *testing.T) {
 		{"a null for a block ahead of the router's tip", getBlock(fmt.Sprintf("0x%x", tip+1)), nullReply, tip, false},
 		{"a null while the router knows no tip", getBlock(fmt.Sprintf("0x%x", tip-1)), nullReply, 0, false},
 		{"a null for the latest block", getBlock("latest"), nullReply, tip, false},
+		{"an empty reply, a notification's answer", `{"jsonrpc":"2.0","method":"eth_getBlockByNumber","params":["latest",false]}`, "", tip, false},
+		{"a reply of white space, a notification's answer", `{"jsonrpc":"2.0","method":"eth_getBlockByNumber","params":["latest",false]}`, " \n", tip, false},
 		{"a null for a receipt looked up by hash", `{"jsonrpc":"2.0","id":1,"method":"eth_getTransactionReceipt","params":["0x0000000000000000000000000000000000000000000000000000000000000001"]}`, nullReply, tip, false},
 		{"an empty list of logs", getLogs, emptyList, tip, false},
 		{"a batch with one element answering null", batchRequest, `[{"jsonrpc":"2.0","id":1,"result":"0x5"},{"jsonrpc":"2.0","id":2,"result":null}]`, tip, false},

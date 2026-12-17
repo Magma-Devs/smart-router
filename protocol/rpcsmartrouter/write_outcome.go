@@ -150,6 +150,11 @@ type writeVerdict struct {
 // that is not JSON-RPC.
 var errUnclearWriteErrorAnswer = &unclearWriteError{reason: "a node answered with an error that does not prove the transaction was refused"}
 
+// errUnclearWriteNoElement: a split batch's write part was answered, and the node's reply holds no
+// element for this write (Part I R-O: "an element missing from it, or present with an id the router
+// did not send, is may have run for that copy"), or one object that does not prove it was refused.
+var errUnclearWriteNoElement = &unclearWriteError{reason: "the node's reply to the batch's writes holds no element that settles this write"}
+
 // copyEvidence is what one copy's failure proves about the write.
 type copyEvidence int
 
@@ -355,11 +360,33 @@ func readJSONRPCAnswer(status int, body []byte, scope common.ChainScope, slotAlr
 	if slotAlreadyUsed {
 		return slotUsedUnderStatus
 	}
-	verdict, _ := classifyDirectRPCErrorIn(&routersession.HTTPStatusError{StatusCode: status, Body: body}, scope, common.TransportJsonRPC)
-	if forwardsWriteAnswer(verdict) && readByARow(body, scope) {
+	if flaggedWriteAnswer(status, body, scope) {
 		return nodesVerdictUnderStatus
 	}
 	return notTheNodesAnswer
+}
+
+// flaggedWriteAnswer reports whether body, a write copy's JSON-RPC reply under status, is a verdict the
+// registry flags as the node's own answer on the write (forwardsWriteAnswer) that a row read from the
+// error itself, not from its status alone (readByARow): the caller's mistake (-32602), the node's refusal
+// of the request (-32600, -32700), the node's word on a method, or the chain's own verdict (a nonce too
+// low, "insufficient funds"). A gateway's internal error, a timeout, a throttle, EIP-1474's generic
+// -32001 and -32002, a transaction already known and what the registry cannot read are not flagged:
+// that copy may have run.
+func flaggedWriteAnswer(status int, body []byte, scope common.ChainScope) bool {
+	verdict, _ := classifyDirectRPCErrorIn(&routersession.HTTPStatusError{StatusCode: status, Body: body}, scope, common.TransportJsonRPC)
+	return forwardsWriteAnswer(verdict) && readByARow(body, scope)
+}
+
+// slotUsedAnswer reports whether body, a write copy's reply on a chain chainID listener of apiInterface,
+// says the transaction's slot is already used, read as the results manager reads a write's reply
+// (common.IsSlotAlreadyUsed, which sets common.RelayResult.IsSlotAlreadyUsed): a nonce too low,
+// tefPAST_SEQ, an account sequence mismatch, inputs already spent. Such an answer may be this very
+// transaction landed, so it is never a refusal (MAG-5593; Part I change log, 4 Nov). write is the request
+// the reply answers (relaycore.SlotWriteOf), so a blob send's "insufficient funds" reads as the results
+// manager reads it (MAG-5268).
+func slotUsedAnswer(chainID, apiInterface string, write common.SlotWrite, body []byte) bool {
+	return common.IsSlotAlreadyUsed(common.GetChainFamilyOrDefault(chainID), apiInterface, write, common.ExtractJSONRPCErrorCode(body), string(body))
 }
 
 // readByARow reports whether a row reads a JSON-RPC reply's error itself: its code, message and data,
@@ -646,9 +673,6 @@ func unknownWriteMessage(txHash string) string {
 // for a router-providers-block that excludes every provider: PROVIDER_UNAVAILABLE here, NO_PROVIDERS
 // on gRPC (routersession.ProvidersBlockedByCallerError).
 func notSentWriteReply(cause error, dispatched int) (chainlib.RouterReplyCode, string) {
-	if errors.Is(cause, errBatchHoldsAWriteAndAnAddOnRequest) {
-		return chainlib.RouterReplyRequestRefused, "This batch holds a write and a request that needs an add-on: send the transaction in its own request - this transaction was not sent."
-	}
 	if errors.Is(cause, routersession.ProvidersBlockedByCallerError) {
 		// The request's own router-providers-block excludes every provider it could be sent to: a
 		// provider that cannot be asked, not_sent (Part I R-C, R-Q). A REST write is refused before
@@ -680,8 +704,7 @@ var errBatchHoldsAWriteAndAnAddOnRequest = errors.New("a batch that holds a writ
 // refusesWriteBatchForAddOn reports whether protocolMessage is a JSON-RPC or Tendermint RPC batch that
 // holds a write and takes an add-on, one a request in it needs, that a write in it does not need. A
 // batch that holds a write takes an add-on only when every write in it needs that add-on; any other
-// is refused before anything is sent (MAG-5953, MAG-6398): each write gets the router's not-sent
-// reply, and each request in it a refusal that tells the client to send the write in its own request.
+// is refused before anything is sent (MAG-5953, MAG-6398), with refusedWriteBatchReply.
 //
 // Each request is read as the parser recorded it when it parsed the batch (BatchElements): no
 // request is parsed again.
@@ -703,6 +726,76 @@ func (rpcss *RPCSmartRouterServer) refusesWriteBatchForAddOn(protocolMessage cha
 		}
 	}
 	return false
+}
+
+// refusedWriteBatchSentence is the one sentence of refusedWriteBatchReply.
+const refusedWriteBatchSentence = "This batch holds a write and a request that needs an add-on, so nothing in it was sent: send the write in its own request."
+
+// refusedWriteBatchReply is the router's refusal of a batch refusesWriteBatchForAddOn refuses, in the
+// shape Part I R-C gives a refused batch (Avi's ruling of 12-09 on ticket 5953, which supersedes the
+// shape of 12-01: HTTP 200, an object per request). R-C: "REQUEST_REFUSED stays 400", and "A refused
+// batch gets one JSON-RPC error object (not an array), id: null, with data.write_outcome: not_sent
+// when it holds a write; Lava-Write-Outcome then carries one value per element, not_sent for each write
+// element". So: HTTP 400, one object under id null, REQUEST_REFUSED with write_outcome not_sent and the
+// request's guid in error.data, and Router-Write-Outcome with one value per request of the batch
+// (chainlib.WriteOutcomeList). The batch is read from its parse (BatchElements): no request is parsed
+// again.
+func refusedWriteBatchReply(ctx context.Context, protocolMessage chainlib.ProtocolMessage) *common.RelayResult {
+	data := map[string]string{
+		"router_error":  chainlib.RouterReplyRequestRefused.Name,
+		"write_outcome": writeOutcomeNotSent,
+	}
+	if guid := requestGUID(ctx); guid != "" {
+		data["guid"] = guid
+	}
+	body, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      nil,
+		"error":   map[string]any{"code": chainlib.RouterReplyRequestRefused.Code, "message": refusedWriteBatchSentence, "data": data},
+	})
+	if err != nil {
+		body = []byte(`{"jsonrpc":"2.0","id":null,"error":{"code":-32094,"message":"Failed to marshal error response"}}`)
+	}
+	elements, _ := chainlib.BatchElements(protocolMessage)
+	reply := &common.RelayResult{
+		StatusCode: http.StatusBadRequest,
+		Finalized:  true,
+		ClientFacing: &common.ClientFacingError{
+			UpstreamStatus:      http.StatusBadRequest,
+			UpstreamBody:        body,
+			UpstreamContentType: common.JSONContentType,
+		},
+		Reply: &pairingtypes.RelayReply{},
+	}
+	ensureWriteOutcomeHeader(reply, chainlib.WriteOutcomeList(batchWrites(elements), writeOutcomeNotSent))
+	return reply
+}
+
+// batchWrites is which requests of a batch are writes, one entry per request in the batch's order,
+// notifications included, as chainlib.WriteOutcomeList reads them.
+func batchWrites(elements []chainlib.BatchElement) []bool {
+	writes := make([]bool, len(elements))
+	for i, element := range elements {
+		writes[i] = element.Write
+	}
+	return writes
+}
+
+// writeOutcomeHeaderValue is Router-Write-Outcome for a write whose verdict is outcome. A batch the
+// client sent carries one value per request in the batch's order, notifications included
+// (chainlib.WriteOutcomeList; Part I §2, "on a batch, one value per element in the client's element
+// order, - for a read element", and R-O), and a single request carries outcome alone. So does a split
+// batch's write part: it states one verdict, which splitWriteOutcomeHeaders lays out over the client's
+// batch.
+func writeOutcomeHeaderValue(ctx context.Context, protocolMessage chainlib.ProtocolMessage, outcome string) string {
+	if !protocolMessage.IsBatch() || isSplitPart(ctx) {
+		return outcome
+	}
+	elements, recorded := chainlib.BatchElements(protocolMessage)
+	if !recorded {
+		return outcome
+	}
+	return chainlib.WriteOutcomeList(batchWrites(elements), outcome)
 }
 
 // noAttempt is the header builder's view of a request refused before any attempt: nothing was
@@ -727,13 +820,18 @@ func (noAttempt) GetDegradedExtensions() []string  { return nil }
 // no provider served the batch: the not-sent write's router error, or NO_PROVIDER_ANSWER when the
 // write's outcome is unknown, with a sentence about a request, never about a transaction.
 func readInBatchReply(verdict writeVerdict, cause error, dispatched int) (chainlib.RouterReplyCode, string) {
-	code := chainlib.RouterReplyNoProviderAnswer
-	if verdict.outcome == writeOutcomeNotSent {
-		code, _ = notSentWriteReply(cause, dispatched)
+	if verdict.outcome != writeOutcomeNotSent {
+		return notServedReadReply(nil, false)
 	}
-	switch code {
-	case chainlib.RouterReplyRequestRefused:
-		return code, "This batch holds a write and a request that needs an add-on: send the write in its own request."
+	return notServedReadReply(cause, dispatched == 0)
+}
+
+// notServedReadReply is the router's code and sentence for a read no provider served, read from the
+// error its relay ended with, cause, and whether it was sent to none, nothingSent: the code is
+// chainlib.NotServedRouterReplyCode's, the one reading a not-sent write and the gRPC listener take
+// too, and the sentence is about a request, never about a transaction.
+func notServedReadReply(cause error, nothingSent bool) (chainlib.RouterReplyCode, string) {
+	switch code := chainlib.NotServedRouterReplyCode(cause, nothingSent); code {
 	case chainlib.RouterReplyProviderUnavailable:
 		if errors.Is(cause, routersession.ProvidersBlockedByCallerError) {
 			return code, chainlib.ProvidersBlockedMessage

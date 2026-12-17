@@ -26,7 +26,7 @@
   "method": "author_submitAndWatchExtrinsic",
   "outcome": "ok",
   "request_bytes": 152,
-  "schema": 2,
+  "schema": 3,
   "selection": "subscription",
   "served_by": "node-ws",
   "stateful": true,

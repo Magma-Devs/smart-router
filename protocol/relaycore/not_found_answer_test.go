@@ -160,3 +160,15 @@ func TestResultsSummary_SuiNullIsANotFoundAnswer(t *testing.T) {
 		})
 	}
 }
+
+// A late reply the sender found unpaired (Part I §1, C5) is a node error, as the sender filed it,
+// even when its bytes hash like the consensus: two opinions about one reply would disagree.
+func TestClassifyStragglerResponse_AnUnpairedReplyIsTheSendersNodeError(t *testing.T) {
+	protocolMessage := suiLookupProtocolMessage(t)
+	consensus := responseContentHash([]byte(suiNullTransaction))
+	late := suiNullTransactionResponse()
+	late.RelayResult.UnpairedReply = routersession.ErrReplyIDMismatch
+	outcome, hash := classifyStragglerResponse(late, consensus, protocolMessage)
+	require.Equal(t, common.CrossValidationStragglerOutcomeNodeError, outcome)
+	require.Equal(t, [32]byte{}, hash)
+}

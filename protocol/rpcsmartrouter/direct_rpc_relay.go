@@ -617,6 +617,28 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 		return nil, fmt.Errorf("connection does not support HTTP requests (protocol: %s)", d.directConnection.GetProtocol())
 	}
 
+	// A split batch's part that holds one request goes as a one-element batch (Part I R-O: "each as a
+	// one-element batch"), and the request reads its node's 2xx answer out of the array below, so
+	// every rule for a single request (its verdict, its hash, the cache) reads it as before. A node
+	// answers a batch with a 200 array where it answers the request alone otherwise, such as bitcoind's
+	// JSON-RPC 1.0 error under HTTP 500. A write part's array is read per element first
+	// (oneElementWriteAnswer).
+	sent := requestData
+	oneElementBatch := false
+	if isSplitPart(ctx) {
+		sent, oneElementBatch = asOneElementBatch(requestData)
+	}
+
+	// Each request goes upstream under an id the router assigns, and the reply gets the caller's back
+	// (restoreCallerIDs, MAG-5279 item 2). requestData is the caller's own bytes, shared with the cache
+	// key and the other attempts, so it is never written to. A chain whose node software sends no reply
+	// id (the XRP Ledger's) is not held to one (repliesCarryNoID). One object answering a batch is read
+	// by the single-write rules when the batch holds a write (holdsWrite), else as a read batch's
+	// (readBatchErrorObject).
+	wire := withWireIDs(sent)
+	wire.noReplyIDs = repliesCarryNoID(d.chainScope())
+	wire.holdsWrite = chainlib.GetStateful(chainMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS
+
 	// Build HTTP request params (same as REST path for consistency)
 	// A JSON-RPC or Tendermint RPC request follows no redirect (rulebook Part IV, Appendix C row 16;
 	// MAG-5248 item 7): the url is configured to answer itself, and a POST behind a 301, 302 or 303
@@ -624,7 +646,7 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	httpParams := routersession.HTTPRequestParams{
 		Method:      "POST",
 		URL:         nodeUrl.Url,
-		Body:        requestData,
+		Body:        wire.body,
 		Headers:     chainMessage.GetRPCMessage().GetHeaders(), // Preserves duplicates, empty value = delete
 		ContentType: common.JSONContentType,
 		Redirects:   routersession.RedirectsNever,
@@ -642,6 +664,8 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 			}
 			httpParams.Method, httpParams.URL, httpParams.Body = http.MethodGet, fullURL, nil
 			uriGET = true
+			// A GET has no body, so no id went upstream and there is none to restore.
+			wire = nil
 		}
 	}
 
@@ -668,7 +692,19 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	}
 
 	statusCode := response.StatusCode
+	// A split batch's part pairs its reply with its requests on the router's ids, read here before the
+	// caller's go back on (notePairing): a request the caller sent under id null and a node's own null-id
+	// object read the same once they are.
+	var answers []int
+	if isSplitPart(ctx) {
+		answers = wire.replyAnswers(response.Body)
+	}
+	// A failed reply is already read by its status, so its ids are restored where they pair and left
+	// where they do not; a 2xx is checked below.
 	responseData := response.Body
+	if statusCode < 200 || statusCode >= 300 {
+		responseData, _ = wire.restoreCallerIDs(responseData, false)
+	}
 
 	// A redirect is never followed (RedirectsNever, MAG-5248 item 7), and it is the node's reply
 	// (rulebook R-A): read below as a node error, unknown whatever its body, never its Location.
@@ -682,6 +718,7 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 			utils.LogAttr("status", statusCode),
 			utils.LogAttr("latency", latency),
 		)
+		notePairing(ctx, responseData, answers)
 		httpErr := &routersession.HTTPStatusError{
 			StatusCode:  statusCode,
 			Status:      response.Status, // the upstream's own status line, for the client reply (MAG-4218)
@@ -719,12 +756,66 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 		)
 	}
 
+	// The caller's ids go back onto a 2xx in place of the router's. A reply that answers ids the router
+	// did not send, answers a request twice or not at all, or holds more replies than requests does not
+	// pair with this request: the provider is at fault (Part I §1, C5; Part IV row 30), filed
+	// NODE_MALFORMED_REPLY (MAG-5248's code for a reply that does not answer the request sent). A read's
+	// such reply is still the node's reply (markUnpairedReply): a single read is asked of another
+	// provider, a batch is not asked again (R-O), and the client gets the node's reply when no provider
+	// answers (Part IV §3.7). A write's copy so answered may have run and its reply cannot be read for
+	// the outcome, so it stays a failed attempt, never sent again. A batch that holds a write refused
+	// whole by an array of one error element (go-ethereum's "batch too large") pairs: it is the node's
+	// answer, read below by its code as main reads it (refusesWholeWriteBatch).
+	var unpaired error
+	// sentReply is the reply as the node sent it, under the router's ids: the batch check below
+	// compares it with the bytes that went upstream (httpParams.Body).
+	sentReply := responseData
+	if statusCode >= 200 && statusCode < 300 {
+		restored, err := wire.restoreCallerIDs(responseData, true)
+		if err != nil {
+			utils.FormatDebug("direct RPC reply does not pair with the request ids",
+				utils.LogAttr("endpoint", endpointIdentifier),
+				utils.LogAttr("error", err.Error()),
+			)
+			if chainlib.GetStateful(chainMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS {
+				// C5, the provider's fault: NODE_MALFORMED_REPLY, as a read's (markUnpairedReply).
+				return nil, common.NewRouterErrorWrapping(common.RouterErrorNodeMalformedReply, err)
+			}
+			unpaired = err
+		}
+		responseData = restored
+		if oneElementBatch && chainlib.GetStateful(chainMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS {
+			// A split batch's part of one write: the node's array is read per element (Part I R-O),
+			// so its one element answers the write only when it carries the router's id for it. §1's
+			// null-id -32600 / -32700 is that copy refusing it, which the split reads across every
+			// copy (oneElementWriteAnswer, answeredByNullIDRefusal).
+			var answersWrite bool
+			if answers, answersWrite = oneElementWriteAnswer(responseData, answers); !answersWrite {
+				return nil, common.NewRouterErrorWrapping(common.RouterErrorNodeMalformedReply,
+					fmt.Errorf("%w: a write's one-element batch answered by an element under an id the router did not send", routersession.ErrReplyIDMismatch))
+			}
+		}
+		if oneElementBatch {
+			// The node's own element: a reply under an error status stays as the node sent it, so a
+			// split batch's write keeps the element that rejects it (Part I R-O), and a reply that is
+			// not one array of one element comes back as it is.
+			responseData = answerOfOneElementBatch(responseData)
+		}
+	}
+	notePairing(ctx, responseData, answers)
+
 	// A 2xx that holds no JSON-RPC reply to a request owed one (an empty body, {}, an object with
 	// neither result nor error), or a batch reply whose element count or ids do not match the batch
 	// sent, is no answer: a provider fault, retried and blamed (rulebook Part IV, Appendix C rows 15
-	// and 41; MAG-5248 items 6 and 8). The batch check compares the bytes that went upstream
-	// (httpParams.Body) with the reply as the node sent it, never the client's bytes: see
-	// JSONRPCBatchReplyMismatch.
+	// and 41; MAG-5248 items 6 and 8). The no-reply check reads every 2xx, a read's unpaired one too:
+	// a read answered {} is no answer, whatever its id. The batch check compares the bytes that went
+	// upstream (httpParams.Body) with the reply as the node sent it (sentReply), never the client's
+	// bytes: see JSONRPCBatchReplyMismatch. It runs on every batch reply the pairing above did not
+	// already find unpaired. On a batch sent under the router's ids it finds nothing more, but on a
+	// chain whose node software sends no reply id (noReplyIDs), where the element count stays the only
+	// check. On a batch sent as the caller wrote it (an id the router does not replace, withWireIDs),
+	// which the pairing leaves alone, it is the only check, as before the router sent its own ids; it
+	// does not pair a batch whose ids a node may read otherwise (batchIDsReadOtherwise).
 	//
 	// A read batch's such reply is still the node's reply (markUnpairedReply, Avi 2026-12-15, 956-8):
 	// filed NODE_MALFORMED_REPLY, not sent again by default (R-O), and served to the client when no
@@ -737,13 +828,13 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	// error element for the whole batch, as geth refuses a batch over its limit before running any
 	// call in it, is not filed here: it is the node's error reply, read below as any failed write
 	// batch's reply is and served as main serves it (writeBatchRefusedWhole; MAG-5248, 956-13).
-	var unpaired error
 	if statusCode >= 200 && statusCode < 300 && !uriGET {
 		var noReply error
 		switch {
 		case common.JSONRPCReplyMissing(requestData, responseData):
 			noReply = errors.New(noJSONRPCReplyText)
-		case common.JSONRPCBatchReplyMismatch(httpParams.Body, responseData) && !writeBatchRefusedWhole(chainMessage, httpParams.Body, responseData):
+		case unpaired == nil && common.JSONRPCBatchReplyMismatch(httpParams.Body, sentReply) &&
+			!writeBatchRefusedWhole(chainMessage, httpParams.Body, sentReply):
 			if isReadRequest(chainMessage) {
 				unpaired = errBatchReplyNotTheBatchs
 			} else {
@@ -762,10 +853,17 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 
 	// STEP 4: Check response for errors using chainMessage (with actual HTTP status). A batch reply is
 	// walked once for both its verdict and whether an element failed beside a success (MAG-5810,
-	// MAG-5061 item 3); any other reply is read by CheckResponseError alone.
-	hasError, errorMessage, hasFailedBatchElement, isBatch := chainlib.CheckBatchResponse(chainMessage, responseData, statusCode)
-	if !isBatch {
-		hasError, errorMessage = chainMessage.CheckResponseError(responseData, statusCode)
+	// MAG-5061 item 3); any other reply is read by CheckResponseError alone. A request of
+	// notifications alone asks for no reply (wireRequest.onlyNotifications): a 2xx with an empty body is
+	// the node's answer to it, not a malformed reply, so it scores no node error and is not asked again.
+	hasError, errorMessage, hasFailedBatchElement := false, "", false
+	answeredNotifications := wire.onlyNotifications() && statusCode >= 200 && statusCode < 300 && len(bytes.TrimSpace(responseData)) == 0
+	if !answeredNotifications {
+		var isBatch bool
+		hasError, errorMessage, hasFailedBatchElement, isBatch = chainlib.CheckBatchResponse(chainMessage, responseData, statusCode)
+		if !isBatch {
+			hasError, errorMessage = chainMessage.CheckResponseError(responseData, statusCode)
+		}
 	}
 	// 401, 402 and 403 are the provider refusing the router, whatever the body holds (rulebook Part
 	// IV, 3.1; MAG-5248 item 1): a node error, read below as such even when the body looks like an
@@ -855,6 +953,8 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 		if redirect {
 			result.ApplyRouterErrorClassification(common.RouterErrorNodeUnrecognizedError)
 		}
+	} else if answeredNotifications {
+		result.MarkEmptyReplyAnswered()
 	} else {
 		// The results manager asks the same question of the same bytes, and a block reply is
 		// megabytes: it takes this answer instead of reading the reply again (MAG-5810).
@@ -907,13 +1007,15 @@ const noJSONRPCReplyText = "the node's reply holds no JSON-RPC reply to the requ
 // (writeBatchRefusedWhole) is no such reply: it is the node's error reply.
 var errBatchReplyNotTheBatchs = errors.New(noJSONRPCReplyText)
 
-// markUnpairedReply files a read's 2xx batch reply that is not the batch's shape
-// (errBatchReplyNotTheBatchs; rulebook Part I R-O, C5): the provider's fault, NODE_MALFORMED_REPLY,
-// whatever its elements say. The reply stays the node's, to serve when no provider answers (R-A,
-// R-K; Avi 2026-12-15, 956-8). Only the sender holds the batch it sent, so the results manager takes
-// this verdict instead of reading the reply's bytes (common.RelayResult.UnpairedReply). The strike is
-// the node-error arm's: held when the reply carries the node's own error object, as any read's error
-// document is (heldReadFault), and counted at once when it carries none.
+// markUnpairedReply files a read's 2xx reply that does not pair with the ids the router sent (Part I
+// §1, C5; MAG-5279), or a read batch's 2xx that is not the batch's shape (errBatchReplyNotTheBatchs;
+// rulebook Part I R-O, C5): the provider's fault, NODE_MALFORMED_REPLY, whatever its elements say. The
+// reply stays the node's, to serve when no provider answers (Part IV §3.7; R-A, R-K; Avi 2026-12-15,
+// 956-8). Only the sender holds the ids and the batch it sent, so the results manager takes this
+// verdict instead of reading the reply's bytes (common.RelayResult.UnpairedReply). The strike is the
+// node-error arm's: held when the reply carries the node's own error object, as any read's error
+// document is (heldReadFault), and counted at once when it carries none. A write's copy so answered
+// fails its attempt under the same code (routersession.ErrReplyIDMismatch, errBatchReplyNotTheBatchs).
 func markUnpairedReply(result *common.RelayResult, mismatch error) {
 	result.IsNodeError = true
 	result.UnpairedReply = mismatch

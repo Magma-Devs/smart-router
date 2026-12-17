@@ -28,7 +28,7 @@
   "method": "sui.rpc.v2.TransactionExecutionService/ExecuteTransaction",
   "outcome": "write_unknown",
   "request_bytes": 261,
-  "schema": 2,
+  "schema": 3,
   "selection": "stateful",
   "served_by": "",
   "stateful": true,

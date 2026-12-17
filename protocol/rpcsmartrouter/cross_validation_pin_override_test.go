@@ -3,7 +3,6 @@ package rpcsmartrouter
 import (
 	"context"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -141,7 +140,7 @@ func newPinOverrideServer(t *testing.T, chainParser chainlib.ChainParser, logs *
 	providers := make(map[uint64]*routersession.ConsumerSessionsWithProvider, len(pinOverrideUpstreams))
 	for i, name := range pinOverrideUpstreams {
 		counter := &hits[i]
-		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstream := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			atomic.AddInt64(counter, 1)
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x10"}`))

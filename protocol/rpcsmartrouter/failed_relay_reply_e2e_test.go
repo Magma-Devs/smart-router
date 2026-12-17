@@ -81,6 +81,9 @@ type failedReplyInterface struct {
 	// metricsManager, when set, is the router's metrics manager, so a test can read the counters the
 	// request moved.
 	metricsManager *metrics.SmartRouterMetricsManager
+	// metrics, when set, is the router's endpoint metrics (smartRouterEndpointMetrics), so a test can
+	// read what it records there, such as the end-to-end latency.
+	metrics *metrics.SmartRouterMetricsManager
 }
 
 func failedReplyInterfaces() []failedReplyInterface {
@@ -220,6 +223,9 @@ func startFailedReplyListenerWithTiers(t *testing.T, iface failedReplyInterface,
 		resolver.SetParticipantCounts(len(providers), len(upstreamURLs))
 		server.crossValidationResolver = resolver
 	}
+	if iface.metrics != nil {
+		server.smartRouterEndpointMetrics = iface.metrics
+	}
 	if iface.staleUpstreams {
 		server.chainState = seedChainTip(200)
 		for _, upstreamURL := range upstreamURLs {
@@ -285,7 +291,7 @@ func failedReplySender(t *testing.T, ctx context.Context, iface failedReplyInter
 // answeringUpstream answers every request with status, body and Content-Type.
 func answeringUpstream(t *testing.T, status int, body, contentType string) string {
 	t.Helper()
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	upstream := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		if contentType != "" {
 			w.Header().Set("Content-Type", contentType)
 		}
