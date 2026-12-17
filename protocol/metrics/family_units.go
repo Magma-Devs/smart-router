@@ -48,6 +48,7 @@ var FamilyUnits = map[string]FamilyUnit{
 	"smartrouter_consistency_failed_total":                      Unitless(UnitlessCount),
 	"smartrouter_consistency_success_total":                     Unitless(UnitlessCount),
 	"smartrouter_consistency_total":                             Unitless(UnitlessCount),
+	"smartrouter_cross_validation_contained_agreement_total":    Unitless(UnitlessCount),
 	"smartrouter_cross_validation_failed_total":                 Unitless(UnitlessCount),
 	"smartrouter_cross_validation_failures_total":               Unitless(UnitlessCount),
 	"smartrouter_cross_validation_mismatch_total":               Unitless(UnitlessCount),

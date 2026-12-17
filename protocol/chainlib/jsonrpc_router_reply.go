@@ -331,11 +331,15 @@ func jsonRPCFailedRelayReplyOf(relayResult *common.RelayResult, err error, guid 
 		return refusal.failedRelayReply(requestBody, guid, uri)
 	}
 	if cf := relayResult.GetClientFacing(); cf != nil && cf.UpstreamStatus != 0 {
-		if frame && !rpcInterfaceMessages.IsJsonrpcReply(cf.UpstreamBody) {
+		if !frame {
+			return upstreamFailedRelayReply(cf)
+		}
+		if !rpcInterfaceMessages.IsJsonrpcReply(cf.UpstreamBody) {
 			// No frame form for it (MAG-4478's known gap): no provider gave an answer the router can
 			// forward here.
 			return jsonRPCRouterReply{status: http.StatusBadGateway, code: RouterReplyNoProviderAnswer, message: restNoAnswerMessage}.failedRelayReply(requestBody, guid, uri)
 		}
+		// A frame has no header to name a content coding, so it carries the body decoded (MAG-6466).
 		return failedRelayReply{
 			status:       cf.UpstreamStatus,
 			body:         cf.UpstreamBody,
