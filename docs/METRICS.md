@@ -527,18 +527,18 @@ The sizes are the `request_bytes` and `reply_bytes` of the request's
 
 **Own latency** runs from the parsed request until the reply is handed to the listener. An attempt
 waits on its provider from its send until its reply is read, the connection's opening included, and
-attempts that overlap count once. A request idle mode holds until its chain's first poll lands (up
-to 1 s, `--chain-tracker-idle-after`) waits on that poll's provider for the hold. So choosing a
-provider, the cache lookup, reading the reply and a pause between two attempts are the router's. The
-attempts still running when the router has its answer (a hedge's loser, a cross-validation
-straggler) change nothing after it. Reading the request off the client's connection and writing the
-reply to it are in neither part.
+attempts that overlap count once. A request that ends its chain's idle period
+(`--chain-tracker-idle-after`) is held until the chain's first poll lands, at most 1 s, and waits on
+that poll's provider for the hold. So choosing a provider, the cache lookup, reading the reply and a
+pause between two attempts are the router's. The attempts still running when the router has its
+answer (a hedge's loser, a cross-validation straggler) change nothing after it. Reading the request
+off the client's connection and writing the reply to it are in neither part.
 
 | What | Sizes | Own latency |
 | --- | --- | --- |
 | A request a provider answered, with a result or a node error | Both | `provider` |
 | A retried, hedged, broadcast or cross-validated request | Once: the request, and the reply served | Once |
-| A cache hit | Both | `cache`: all of its time is the router's |
+| A cache hit | Both | `cache`: all of its time is the router's, an idle chain's wake hold aside |
 | A request that failed, or was refused before any provider was asked | The request. The router's own error body is not a reply served | `none` |
 | A batch | One request, under its `batch:` method | One observation |
 | A subscribe or unsubscribe | The request. Its reply and the pushes after it are not counted | Not observed |
