@@ -1058,14 +1058,17 @@ it out all the same, as it did when such a check refused the URL, and the provid
 failing its verification (`smartrouter_provider_verification_failed`, `scope=provider`): a chain
 served only by such a provider reads `0`, and a held primary beside a backup that passes reads
 `1`. When a held check's retry passes, the URL enters rotation, the provider counts again and
-its series clears. The gauge reads verification alone: a provider in rotation whose node starts
-answering 5xx later stays counted until a re-verification fails it.
+its series clears. The gauge reads verification alone. A provider in rotation whose node starts
+answering 5xx, or timing out, after boot stays counted: such a check decided nothing, so no
+re-verification counts it out. Only a check the node fails outright does (another chain's id, a
+method-unknown reply). The relays take the URL out of selection
+(`rpc_endpoint_url_out_of_rotation`), which this gauge does not read (MAG-6424).
 
 Suggested alerts:
 
 | Condition | Meaning |
 | --- | --- |
-| `smartrouter_endpoint_serving_tier == 0` | Endpoint is dark — all relays 5xx. Page. |
+| `smartrouter_endpoint_serving_tier == 0` | Endpoint is dark: no provider serves from a URL in rotation. Each one failed a check outright, or holds only URLs whose checks decided nothing since boot. Relays that answer 5xx after boot do not bring it here (see above). Page. |
 | `smartrouter_endpoint_serving_tier < 2` | Serving on backups only. Redundancy is gone; the next failure is an outage. |
 
 Sizing the `for:` window: while a chain is **dark**, at boot or after periodic
