@@ -461,45 +461,64 @@ var multiversXRESTRows = []errorMapping{
 // read.
 var cosmosGatewayRESTRows = slices.Concat([]errorMapping{
 	{restNodeSentence("requested block height is bigger then the chain length"), RouterErrorChainBlockNotFound}, // 400
-	// Ahead of the rows that read their words anywhere in the message: the decoder's error after the
-	// SDK's status can quote the transaction (cosmosGatewayTxDecodeRefusal).
-	{cosmosGatewayTxDecodeRefusal, RouterErrorChainTxRejected},
-	{CodeAndMessage(500, "is not available, lowest height"), RouterErrorChainStatePruned}, // pruned height
-	{CodeAndMessage(500, "decoding bech32 failed"), RouterErrorUserInvalidParams},         // malformed address
+	{CodeAndMessage(500, "is not available, lowest height"), RouterErrorChainStatePruned},                       // pruned height
+	{CodeAndMessage(500, "decoding bech32 failed"), RouterErrorUserInvalidParams},                               // malformed address
 }, cometBFTRelayedRESTRows) // CometBFT's answers about the node's own configuration, under the gateway's 500
 
-// cosmosGatewayTxDecodeRefusalPattern is the Cosmos SDK's refusal of bytes that do not decode as a
+// cosmosGatewayTxDecodeRefusalStatus is the Cosmos SDK's refusal of bytes that do not decode as a
 // transaction (ErrTxDecode, sdk 2, "tx parse error") as the gRPC-gateway writes it in its error body's
 // message: the status the SDK's error builds itself ("codespace sdk code 2: tx parse error"), then the
-// decoder's error, if any, after a colon. It is read at the start of the message, where the gateway
-// writes it (restNodeSentencePattern), as the gRPC list reads the same status (rpcInterfaceMessages,
-// cosmosGRPCRows; MAG-6471).
+// decoder's error, if any, after a colon. The submatch is the refusal's log, from "tx parse error" on.
+// It is read at the start of the message, where the gateway writes it, as the gRPC list reads the same
+// status (rpcInterfaceMessages, cosmosGRPCRows; MAG-6471).
 //
-// The gateway answers it under HTTP 500, as it answers every UNKNOWN. Two of its apis were seen to
-// (tx "AAAA", 2026-12-17): the broadcast on celestia-app, whose CheckTx returns the decoder's error
-// rather than a coded tx_response, and the decode api (POST /cosmos/tx/v1beta1/decode) on every Cosmos
-// SDK chain probed, Celestia's and cosmoshub's:
+// The gateway answers it under HTTP 500, as it answers every UNKNOWN, and not only to a broadcast
+// (tx "AAAA", 2026-12-17): celestia-app's broadcast, whose CheckTx returns the decoder's error rather
+// than a coded tx_response, and the decode api (POST /cosmos/tx/v1beta1/decode) on every Cosmos SDK
+// chain probed, Celestia's and cosmoshub's, answer
 //
 //	{"code":2, "message":"codespace sdk code 2: tx parse error: invalid length; proto: invalid field number", "details":[]}
 //
-// The simulate api answers the same bytes with another message, the SDK's error text with its source
-// and the gas it used ("...: tx parse error [...] with gas used: '1180'"), which no row reads.
-const cosmosGatewayTxDecodeRefusalPattern = `^(?:HTTP \d+: )?(?:rpc error: code = [A-Za-z]+ desc = )?codespace sdk code 2: tx parse error(?::|$)`
+// and a GET of a stored transaction the node's binary cannot decode can answer the same (x/auth/tx's
+// GetTx returns the decoder's error). The simulate api answers the same bytes with another message,
+// the SDK's error text with its source and the gas it used ("...: tx parse error [...] with gas used:
+// '1180'"), which is not read.
+var cosmosGatewayTxDecodeRefusalStatus = regexp.MustCompile(`(?s)^(?:rpc error: code = [A-Za-z]+ desc = )?codespace sdk code 2: (tx parse error(?::.*)?)$`)
 
-// cosmosGatewayTxDecodeRefusal is the gateway's 500 for the decode refusal
-// (cosmosGatewayTxDecodeRefusalPattern): CHAIN_TX_REJECTED, as the Tendermint RPC row and the gRPC
-// list read the same refusal. Not the node failing: the node refused the bytes before the SDK's CheckTx
-// ran, so the endpoint takes no strike, and nodes on the chain's binary decode alike, so the request
-// is not asked of another node. A write does not take it as the node's answer under the 500
-// (restWriteAnswersHeldUnderAStatus), so a broadcast every copy answers with it keeps OUTCOME_UNKNOWN
-// until the chain's REST write rows read it.
-var cosmosGatewayTxDecodeRefusal = codeAndMessageRegex(500, cosmosGatewayTxDecodeRefusalPattern)
+// CosmosGatewayTxDecodeRefusalMessage reads message, the message in the Cosmos SDK gRPC-gateway's
+// error body, as the SDK's decode refusal (cosmosGatewayTxDecodeRefusalStatus) and writes it as the
+// broadcast checker writes a refusal (CosmosTxRefusalMessage, code 2 of the sdk codespace):
+//
+//	cosmos tx refused: code 2, codespace sdk: tx parse error: invalid length; proto: invalid field number
+//
+// That is cosmoshub's 200 for the same bytes, a tx_response with code 2, as the checker reads it, and
+// the refusal rows read both alike: CHAIN_TX_REJECTED, the endpoint not at fault. Only the REST reader
+// of a broadcast write asks it (rpcInterfaceMessages.RestMessage.CheckResponseError): on any other
+// request the same 500 keeps the reading of the rows (NODE_INTERNAL_ERROR), so a read is asked of
+// another node, which may run another binary.
+func CosmosGatewayTxDecodeRefusalMessage(message string) (string, bool) {
+	match := cosmosGatewayTxDecodeRefusalStatus.FindStringSubmatch(message)
+	if match == nil {
+		return "", false
+	}
+	return CosmosTxRefusalMessage("sdk", 2, match[1]), true
+}
 
-// cosmosGatewayTxDecodeRefusalText reads the decode refusal where cosmosGatewayTxDecodeRefusal reads it,
-// whatever the status. The decoder's error after the SDK's status can quote the transaction as it was
-// sent (a message's type URL, in "unable to resolve type URL <url>"), so a reply's text that opens with
-// the refusal is not read for a connection fault (DetectConnectionErrorInReplyText).
-var cosmosGatewayTxDecodeRefusalText = regexp.MustCompile(cosmosGatewayTxDecodeRefusalPattern)
+// cosmosBroadcastTxDecodeRefusalPattern is the message CosmosGatewayTxDecodeRefusalMessage writes,
+// with or without the direct-RPC sender's "HTTP <status>: " prefix. REST has no batch, so it is read
+// at the start of the text only.
+var cosmosBroadcastTxDecodeRefusalPattern = `^(?:HTTP \d+: )?` + regexp.QuoteMeta(CosmosTxRefusalMessage("sdk", 2, "tx parse error")) + `(?::|$)`
+
+// cosmosBroadcastTxDecodeRefusal is a broadcast write's decode refusal under the gateway's 500, as
+// the REST reader writes it (CosmosGatewayTxDecodeRefusalMessage): a row of the REST hold list
+// (restWriteAnswersHeldUnderAStatus). The refusal rows give it its verdict (cosmosTxRefusalRows).
+var cosmosBroadcastTxDecodeRefusal = codeAndMessageRegex(500, cosmosBroadcastTxDecodeRefusalPattern)
+
+// cosmosBroadcastTxDecodeRefusalText reads the decode refusal where cosmosBroadcastTxDecodeRefusal
+// reads it, whatever the status. The decoder's error can quote the transaction as it was sent (a
+// message's type URL, in "unable to resolve type URL <url>"), so a reply's text that opens with the
+// refusal is not read for a connection fault (DetectConnectionErrorInReplyText).
+var cosmosBroadcastTxDecodeRefusalText = regexp.MustCompile(cosmosBroadcastTxDecodeRefusalPattern)
 
 // restRefusalRows are the broadcast-refusal rows the REST reader's messages can carry, Cosmos's and
 // Tron's. They open the generic REST table (init), and chainInterfaceVerdict runs them ahead of a
@@ -668,12 +687,14 @@ func WriteAnswerHeldUnderAStatus(verdict *RouterError, errorCode int, errorMessa
 //
 // A JSON 500 whose verdict excuses the endpoint is claimed as the node's answer
 // (ChainClaimsServerErrorReply), and a write forwards a claimed reply whose verdict the registry
-// flags. The gateway's decode refusal was NODE_INTERNAL_ERROR before its row (MAG-6471): a write read
-// its copy as one that may have run, and the client got OUTCOME_UNKNOWN. It still does: whether a
-// REST write's copy refused it is the chain's REST write rows' to say (rulebook R-L), and those rows
-// act only where they are on. The endpoint's health and the session's score read the row's verdict.
+// flags. The gateway's decode refusal of a broadcast was NODE_INTERNAL_ERROR before the REST reader
+// wrote it as a refusal (CosmosGatewayTxDecodeRefusalMessage, MAG-6471): a write read its copy as one
+// that may have run, and the client got OUTCOME_UNKNOWN. It still does: whether a REST write's copy
+// refused it is the chain's REST write rows' to say (rulebook R-L), and those rows act only where they
+// are on; they read the copy's body as the node wrote it. The endpoint's health and the session's
+// score read the refusal's verdict.
 var restWriteAnswersHeldUnderAStatus = []errorMapping{
-	{cosmosGatewayTxDecodeRefusal, RouterErrorChainTxRejected},
+	{cosmosBroadcastTxDecodeRefusal, RouterErrorChainTxRejected},
 }
 
 // RESTWriteAnswerHeldUnderAStatus reports whether verdict, the reading of a REST write copy's reply
@@ -2386,13 +2407,13 @@ func withoutHTTP2GoAwayDebugData(msg string) string {
 // node-error log while the sender's verdict blames nobody. Nor is CometBFT's answer to the request as
 // the caller sent it in a sentence that can quote the request (cometBFTQuotesTheRequest), as the
 // Tendermint RPC rows read it or as a Cosmos SDK node hands it on, nor the Cosmos SDK's decode refusal,
-// whose decoder error can quote the transaction, under CometBFT's internal error
-// (cosmosTxDecodeRefusalQuote) or as the gRPC-gateway writes it (cosmosGatewayTxDecodeRefusalText):
-// the rows give them their verdict. Any of them in a batch keeps the whole batch from being read for
-// a connection fault, its other elements included.
+// whose decoder error can quote the transaction (cosmosTxDecodeRefusalQuote): the rows give them their
+// verdict. Any of them in a batch keeps the whole batch from being read for a connection fault, its
+// other elements included. Nor is the same refusal of a REST broadcast as the REST reader writes it
+// (cosmosBroadcastTxDecodeRefusalText), read at the start of the text: REST has no batch.
 func DetectConnectionErrorInReplyText(text string) *RouterError {
 	if applicationText(text) || cometBFTQuotesTheRequest(text) || cosmosTxDecodeRefusalQuote.MatchString(text) ||
-		cosmosGatewayTxDecodeRefusalText.MatchString(text) {
+		cosmosBroadcastTxDecodeRefusalText.MatchString(text) {
 		return nil
 	}
 	msg := strings.ToLower(text)

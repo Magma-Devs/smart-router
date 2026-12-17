@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,11 +16,13 @@ import (
 
 // MAG-6471, REST: the Cosmos SDK gRPC-gateway answers bytes that do not decode as a transaction with
 // HTTP 500 and the SDK's own status in its body. celestia-app's broadcast does, where cosmoshub's
-// answers a coded tx_response under a 200, and every Cosmos SDK chain's decode api does. The router
-// reads that 500 as the chain refusing the transaction, CHAIN_TX_REJECTED, as it reads the same
-// refusal over gRPC and Tendermint RPC: no failure sample for the node that answered, and a read is
-// not asked of another node. A write's answer is unchanged: OUTCOME_UNKNOWN until the chain's REST
-// write rows read the 500.
+// answers a coded tx_response under a 200. The REST reader of a broadcast write writes that 500 as the
+// broadcast checker writes a refusal, and the refusal rows read it as the chain refusing the
+// transaction, CHAIN_TX_REJECTED, as they read the same refusal over gRPC and Tendermint RPC: no
+// failure sample for the node that answered. A write's answer is unchanged: OUTCOME_UNKNOWN until the
+// chain's REST write rows read the 500. The gateway answers the same 500 to reads too, the decode api's
+// bytes and a GET of a stored transaction the node's binary cannot decode, and those keep main's
+// reading: the read is asked of another node, which may run another binary.
 
 // cosmosGatewayDecodeRefusal is the gateway's 500 body for tx "AAAA", as a Celestia mainnet node
 // answered the broadcast, and Celestia and cosmoshub nodes the decode api, on 2026-12-17.
@@ -49,29 +52,29 @@ type relayEndAttemptCode struct {
 	Retryable bool   `json:"retryable"`
 }
 
-// A read whose bytes do not decode: the client gets the node's 500 as it came, from the first node
-// asked, and that node gets no failure sample. relay_end files the attempt as the chain's refusal,
-// whatever the decoder's error quotes, and not as a connection fault.
-func TestCosmosRESTDecodeRefusal_AReadIsTheNodesAnswerAndBlamesNoEndpoint(t *testing.T) {
+// A read the gateway answers with the same 500 keeps main's reading, NODE_INTERNAL_ERROR: the decode
+// api's bytes, and a GET of a stored transaction the node's binary cannot decode. Another node, which
+// may run another binary, is asked, and the node that answered gets its failure sample.
+func TestCosmosRESTDecodeRefusal_AReadIsAskedOfAnotherNode(t *testing.T) {
 	rand.InitRandomSeed()
-	for _, tc := range []struct{ name, body string }{
-		{"the gateway's refusal", cosmosGatewayDecodeRefusal},
-		{"the refusal quoting a connection fault", cosmosGatewayDecodeRefusalQuotingAConnectionFault},
+	for _, tc := range []struct{ name, method, path, request string }{
+		{"the decode api", http.MethodPost, "/cosmos/tx/v1beta1/decode", `{"tx_bytes":"AAAA"}`},
+		{"a transaction's read", http.MethodGet, "/cosmos/tx/v1beta1/txs/" + strings.Repeat("AB", 32), ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			server, spy, hits := cosmos500Nodes(t, tc.body)
+			server, spy, hits := cosmos500Nodes(t, cosmosGatewayDecodeRefusal)
 			read := captureRelayEnds(t)
-			result := sendCosmosREST(t, server, 6_471_001, http.MethodPost, "/cosmos/tx/v1beta1/decode", `{"tx_bytes":"AAAA"}`)
+			result := sendCosmosREST(t, server, 6_471_001, tc.method, tc.path, tc.request)
 
 			require.Equal(t, http.StatusInternalServerError, result.StatusCode)
-			require.JSONEq(t, tc.body, string(result.Reply.Data), "the client gets the node's reply")
-			require.EqualValues(t, 1, hits.Load(), "the refusal is the chain's: no other node is asked")
-			require.Eventually(t, func() bool { return spy.successes.Load()+spy.syncs.Load() > 0 }, 5*time.Second, 10*time.Millisecond,
-				"a release that excuses the endpoint (%d failure samples)", spy.failures.Load())
-			require.Zero(t, spy.failures.Load(), "the node refused the bytes: no failure sample")
-			errorCode, attempts := relayEndAttemptCodes(t, read, 6_471_001)
-			require.Equal(t, "CHAIN_TX_REJECTED", errorCode)
-			require.Equal(t, []relayEndAttemptCode{{ErrorCode: "CHAIN_TX_REJECTED"}}, attempts)
+			require.EqualValues(t, 2, hits.Load(), "another node is asked")
+			require.Eventually(t, func() bool { return spy.failures.Load() > 0 }, 5*time.Second, 10*time.Millisecond,
+				"the node that answered gets its failure sample")
+			_, attempts := relayEndAttemptCodes(t, read, 6_471_001)
+			require.NotEmpty(t, attempts)
+			for _, attempt := range attempts {
+				require.Equal(t, relayEndAttemptCode{ErrorCode: "NODE_INTERNAL_ERROR", Retryable: true}, attempt)
+			}
 		})
 	}
 }

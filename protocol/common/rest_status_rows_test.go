@@ -292,7 +292,6 @@ func TestRESTNodeSoftwareRowsStayWithTheirChains(t *testing.T) {
 		{"Cosmos gateway beyond head", cosmosGateway, 400, "requested block height is bigger then the chain length", RouterErrorChainBlockNotFound},
 		{"Cosmos gateway pruned height", cosmosGateway, 500, `{"code":2,"message":"height 1 is not available, lowest height is 25280088","details":[]}`, RouterErrorChainStatePruned},
 		{"Cosmos gateway malformed address", cosmosGateway, 500, `{"code":2,"message":"decoding bech32 failed: invalid character not part of charset: 111","details":[]}`, RouterErrorUserInvalidParams},
-		{"Cosmos gateway decode refusal", cosmosGateway, 500, celestiaGatewayDecodeRefusal, RouterErrorChainTxRejected},
 		{"nodeos unknown block", []ChainFamily{ChainFamilyEVM}, 400, "Unknown Block", RouterErrorChainBlockNotFound},
 		{"MultiversX tx not found", []ChainFamily{ChainFamilyMultiversX}, 500, `{"data":null,"error":"transaction not found","code":"internal_issue"}`, RouterErrorChainTxNotFound},
 	}
