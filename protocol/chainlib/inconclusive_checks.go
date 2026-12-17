@@ -7,7 +7,6 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/common"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
-	"github.com/magma-Devs/smart-router/utils"
 )
 
 // A boot check or a re-verification passes on the node's own answer with the spec's value and fails
@@ -17,8 +16,9 @@ import (
 // protocol's shape, an error reply that is neither method-unknown nor about the data the node holds,
 // a failed head read. Such a check holds the url at boot: it waits outside rotation, still a route's
 // last url, and is retried on the backoff. A re-verification leaves a url it had in rotation there,
-// and one it held or refused as it was (admission registry, MAG-6424). The same reading was first
-// built for a check asked outside a url's methods list (settleUnlisted, MAG-5861).
+// and one it held or refused as it was (admission registry, MAG-6424). The registry logs which, as it
+// records the pass: the pass that read the verdict cannot tell (UndecidedChecks). The same reading
+// was first built for a check asked outside a url's methods list (settleUnlisted, MAG-5861).
 
 // notProtocolShape is a check's failure on a reply that is not the interface's protocol at all: no
 // body, or one the interface cannot read as its message. It decided nothing (Q156: "a body that is
@@ -99,23 +99,73 @@ func inconclusiveCheck(verification VerificationContainer, err error) bool {
 // nothing (inconclusiveCheck) is undecided: it holds the url at boot, still a route's last url, and
 // refuses an add-on check's service on the url as not run; a re-verification keeps the url, and the
 // service, as they were (Q156, MAG-6424). A retry runs the check again on the backoff. The reading
-// rests on the verdict alone, so a verdict a retry keeps reads as it did when it ran; only one that
-// ran this pass is logged.
-func settleInconclusive(checks []checkOutcome, unlisted map[string]string, logName string) {
+// rests on the verdict alone, so a verdict a retry keeps reads as it did when it ran. The pass logs
+// none of it: which of the two the verdict costs is the router's to decide when it records the pass,
+// and the router says so then (UndecidedChecks).
+func settleInconclusive(checks []checkOutcome, unlisted map[string]string) {
 	for i := range checks {
 		check := &checks[i]
 		if _, outside := unlisted[verdictKey(check.verification)]; outside || check.undecided || !inconclusiveCheck(check.verification, check.err) {
 			continue
 		}
 		check.undecided = true
-		if !check.kept {
-			utils.FormatWarning("holding this node url as a route's last url until a check passes: the check decided nothing", check.err,
-				utils.LogAttr("endpoint", logName),
-				utils.LogAttr("verification", check.verification.Name),
-				utils.LogAttr("reason", FailureReason(check.err)),
-			)
+	}
+}
+
+// UndecidedCheck is one check of a node url that decided nothing about its node (Q156) in the pass
+// that ran it. What it costs is the router's to decide when it records the pass: boot holds the url,
+// or refuses the check's service on it, until a check passes, and a re-verification keeps them as
+// they were (MAG-6424). The router logs which, naming the check.
+type UndecidedCheck struct {
+	// Index is the position of the check's node url in the list the pass verified (URLAt).
+	Index int
+	// Name is the check's.
+	Name string
+	// Service is the add-on or extension whose service on the url is all the check's failure costs;
+	// "" for a check whose failure costs the url (a basic check, or an add-on check the spec made
+	// mandatory), which holds the url.
+	Service string
+	// Method is the method the url's methods list leaves out, when the url was asked the check
+	// although its list leaves the method out (settleUnlisted, MAG-5861); "" otherwise.
+	Method string
+	// Err is the check's failure.
+	Err error
+}
+
+// UndecidedChecks are the checks that decided nothing about their node and ran in this pass, by node
+// url in the order the pass verified them, and in the order each url ran them (UndecidedCheck). A
+// verdict a retry kept was told when it ran, and a Warning check costs nothing. Nor is a check named
+// whose service a failure that decided something refuses too: that failure is what refuses it.
+func (a ProviderAdmission) UndecidedChecks() []UndecidedCheck {
+	onlyUndecided := a.undecidedServices()
+	var undecided []UndecidedCheck
+	for index, outcome := range a.pass {
+		for _, check := range outcome.checks {
+			severity := EffectiveSeverity(check.verification)
+			if !check.undecided || check.kept || severity == spectypes.ParseValue_Warning {
+				continue
+			}
+			found := UndecidedCheck{Index: index, Name: check.verification.Name, Method: outcome.unlisted[verdictKey(check.verification)], Err: check.err}
+			if service := refusedServiceFor(check.verification); service != "" && severity == spectypes.ParseValue_PartialFail {
+				if _, only := onlyUndecided[serviceKey(outcome.url, service)]; !only {
+					continue
+				}
+				found.Service = service
+			}
+			undecided = append(undecided, found)
 		}
 	}
+	return undecided
+}
+
+// RefusesService reports whether the admission refuses service on the node url at index.
+func (a ProviderAdmission) RefusesService(index int, service string) bool {
+	url, ok := a.URLAt(index)
+	if !ok {
+		return false
+	}
+	_, refused := a.refused[serviceKey(url, service)]
+	return refused
 }
 
 // DecidedNothing reports whether this pass admitted the provider only on node urls it holds for

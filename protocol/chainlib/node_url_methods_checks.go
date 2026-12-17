@@ -273,9 +273,10 @@ func (e *unlistedMethodFailure) Unwrap() error { return e.err }
 //
 // A method-unknown failure costs the url what a Warning check costs: nothing, and it is published
 // (admit's warning, the health row), but on a check of the node's chain, which settleIdentity reads. A failure that decided nothing is undecided: it holds the url
-// out of rotation, still a route's last url, and a retry runs it on the backoff (holdsUndecided). A
-// wrong value fails the url as it always has. The reading rests on the verdict alone, so a verdict a
-// retry keeps reads as it did when it ran; only one that ran this pass is logged.
+// out of rotation, still a route's last url, and a retry runs it on the backoff (holdsUndecided); a
+// re-verification keeps the url as it was, and the router logs which as it records the pass
+// (UndecidedChecks). A wrong value fails the url as it always has. The reading rests on the verdict
+// alone, so a verdict a retry keeps reads as it did when it ran; only one that ran this pass is logged.
 func settleUnlisted(checks []checkOutcome, unlisted map[string]string, logName string) {
 	for i := range checks {
 		method, outside := unlisted[verdictKey(checks[i].verification)]
@@ -303,14 +304,8 @@ func settleUnlisted(checks []checkOutcome, unlisted map[string]string, logName s
 				)
 			}
 		case unlistedUndecided:
+			// The router logs what it costs as it records the pass (UndecidedChecks).
 			check.undecided = true
-			if !check.kept {
-				utils.FormatWarning("holding this node url as a route's last url until a check passes: the check, whose method its methods list leaves out, decided nothing", check.err,
-					utils.LogAttr("endpoint", logName),
-					utils.LogAttr("verification", check.verification.Name),
-					utils.LogAttr("method", method),
-				)
-			}
 		}
 	}
 }

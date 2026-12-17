@@ -1698,16 +1698,14 @@ func admit(outcomes []nodeUrlOutcome, logRefusals bool) (ProviderAdmission, erro
 				case service == "" || severity == spectypes.ParseValue_Fail:
 					held = append(held, check.verification.Name)
 				default:
-					// Refused as not run: it is no failed run of the check (R&D rule 7).
+					// Refused as not run: it is no failed run of the check (R&D rule 7). One that decided
+					// nothing is logged by the router as it records the pass, which decides what it costs:
+					// boot refuses the service, and a re-verification keeps it as it was (UndecidedChecks).
 					admission.fail(outcome.url, service, CheckNotRun)
-					if !logRefusals {
+					if !logRefusals || check.undecided {
 						break
 					}
-					why := "refusing one service for this url until its check can run: no provider of the chain has given a definition of the method it calls"
-					if check.undecided {
-						why = "refusing one service for this url until its check passes: the check decided nothing"
-					}
-					utils.FormatWarning(why, outcome.nodeError(check.err),
+					utils.FormatWarning("refusing one service for this url until its check can run: no provider of the chain has given a definition of the method it calls", outcome.nodeError(check.err),
 						utils.LogAttr("endpoint", outcome.logName()),
 						utils.LogAttr("service", service),
 						utils.LogAttr("verification", check.verification.Name),
@@ -1831,7 +1829,7 @@ func (cf *ChainFetcher) verifyNodeUrls(ctx context.Context, opts verifyOptions) 
 	inEachGroup(func(group *connectionGroup, index int) { group.askItself(ctx, &outcomes[index]) })
 	for index := range outcomes {
 		settleUnlisted(outcomes[index].checks, outcomes[index].unlisted, outcomes[index].logName())
-		settleInconclusive(outcomes[index].checks, outcomes[index].unlisted, outcomes[index].logName())
+		settleInconclusive(outcomes[index].checks, outcomes[index].unlisted)
 	}
 	return outcomes
 }
@@ -2037,8 +2035,8 @@ func (g *connectionGroup) verify(ctx context.Context, index int, url common.Node
 		}
 		outcome.checks = append(outcome.checks, checkOutcome{verification: verification, err: verifyErr})
 		// A check outside the url's methods list that settleUnlisted reads otherwise than as a
-		// failure gets its own line there, and so does one within it that decided nothing
-		// (settleInconclusive).
+		// failure gets its own line: settleUnlisted's, or, with one within the list that decided
+		// nothing (settleInconclusive), the router's as it records the pass (UndecidedChecks).
 		_, outside := unlisted[verdictKey(verification)]
 		if verifyErr != nil && (outside && readUnlisted(verifyErr) == unlistedAsIs || !outside && !inconclusiveCheck(verification, verifyErr)) {
 			utils.FormatWarning("failed verification on provider startup", outcome.nodeError(verifyErr), utils.LogAttr("verification", verification.Name), utils.LogAttr("endpoint", outcome.logName()))

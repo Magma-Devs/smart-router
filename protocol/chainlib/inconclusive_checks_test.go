@@ -159,7 +159,7 @@ func TestProviderAdmission_WithUndecidedServicesOf(t *testing.T) {
 	second.Name = "archive-second"
 	pass := func(checks ...checkOutcome) ProviderAdmission {
 		checks = append([]checkOutcome{{verification: baseCollectionOnly("chain-id")}}, checks...)
-		settleInconclusive(checks, nil, "test")
+		settleInconclusive(checks, nil)
 		admission, err := admissionFrom([]nodeUrlOutcome{{url: archiveURL, served: archiveURL, checks: checks}})
 		require.NoError(t, err)
 		return admission
