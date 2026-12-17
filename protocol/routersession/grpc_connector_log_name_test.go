@@ -52,6 +52,9 @@ func TestGRPCDirectConnection_ConnectorLinesNameTheConfiguredURL(t *testing.T) {
 			for _, line := range lines.all() {
 				var fields map[string]any
 				require.NoError(t, json.Unmarshal([]byte(line), &fields), line)
+				// The connection returns its set-up failure without a line of its own: the
+				// connector's `grpc failed to create the first connection` is the line.
+				require.NotEqual(t, "failed to create gRPC connector", fields["message"], line)
 				endpoint, ok := fields["endpoint"]
 				if !ok {
 					continue
@@ -65,7 +68,6 @@ func TestGRPCDirectConnection_ConnectorLinesNameTheConfiguredURL(t *testing.T) {
 			expected := []string{
 				"dropping illegal gRPC auth-header name",
 				"grpc failed to create the first connection",
-				"failed to create gRPC connector",
 			}
 			if strings.HasPrefix(configured, "grpc://") {
 				expected = append(expected, "sending gRPC auth headers over an insecure (plaintext) connection")

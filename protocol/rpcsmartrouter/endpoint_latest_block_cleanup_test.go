@@ -61,3 +61,29 @@ func TestCleanupStaleTrackers_DeletesTheRemovedURLsSeries(t *testing.T) {
 	require.Equal(t, map[string]float64{metrics.URLFingerprint(kept): 1200}, urlBlocks(t, provider), "and so is its series")
 	require.NotContains(t, answeredUntil(t, provider), metrics.URLFingerprint(dropped))
 }
+
+// An epoch and a recovery can finish their post-commit work in the opposite
+// order. The older snapshot must never tear down a newly serving URL's tracker.
+func TestOlderPairingCleanupKeepsRecoveredTracker(t *testing.T) {
+	rand.InitRandomSeed()
+	r := createTestRPCSmartRouter()
+	const key = "ETH1-jsonrpc"
+	m := endpointstate.NewEndpointMonitor(t.Context(), endpointstate.EndpointChainTrackerConfig{
+		ChainParser: newRealChainParserForHarvest(t, "ETH1"), ChainID: "ETH1", ApiInterface: "jsonrpc",
+		AverageBlockTime: time.Second, BlocksToSave: 1,
+	})
+	t.Cleanup(m.Stop)
+	r.rpcServers[key] = &RPCSmartRouterServer{endpointChainTrackerManager: m}
+	session := makeReverifySession("recovered", 1)
+	r.mu.Lock()
+	older, e1 := r.commitPairingLocked(key, 1, nil, nil, nil)
+	newer, e2 := r.commitPairingLocked(key, 1, map[uint64]*routersession.ConsumerSessionsWithProvider{0: session}, nil, nil)
+	r.mu.Unlock()
+	require.NoError(t, e1)
+	require.NoError(t, e2)
+	_, err := m.GetOrCreateTracker("recovered", session.Endpoints[0], nil)
+	require.NoError(t, err)
+	newer()
+	older()
+	require.Contains(t, m.GetAllEndpoints(), session.Endpoints[0].NetworkAddress)
+}

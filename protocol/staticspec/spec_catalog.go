@@ -92,10 +92,6 @@ func LoadSpecCatalog(ctx context.Context, bundledDir string, sources []string, g
 
 	fromSource := map[string]bool{}
 	for i, source := range sources {
-		utils.FormatInfo("Loading specs from source",
-			utils.LogAttr("source_index", i+1),
-			utils.LogAttr("total_sources", len(sources)),
-			utils.LogAttr("source", source))
 		loaded, err := loadSource(ctx, source, githubToken, gitlabToken)
 		if err != nil {
 			if bundle == nil {

@@ -2,6 +2,7 @@ package utils
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 
 	zerolog "github.com/rs/zerolog"
@@ -50,4 +51,18 @@ func TestSetGlobalLoggingLevel_GatesBySeverity(t *testing.T) {
 		_ = FormatInfo("info line")
 		require.Contains(t, buf.String(), "info line")
 	})
+}
+
+// IsDebugEnabled and IsInfoEnabled guard the arguments of a debug and an info line, so each must
+// report exactly what the level gate lets through: a guard stricter than the gate loses a line, and
+// a looser one builds arguments for a line that is dropped.
+func TestIsEnabled_MatchesTheLevelGate(t *testing.T) {
+	t.Cleanup(func() { SetGlobalLoggingLevel("debug") })
+	for _, level := range []string{"trace", "debug", "info", "warn", "error"} {
+		buf := captureAtLevel(t, level)
+		_ = FormatDebug("debug line")
+		require.Equal(t, strings.Contains(buf.String(), "debug line"), IsDebugEnabled(), "IsDebugEnabled at %s", level)
+		_ = FormatInfo("info line")
+		require.Equal(t, strings.Contains(buf.String(), "info line"), IsInfoEnabled(), "IsInfoEnabled at %s", level)
+	}
 }

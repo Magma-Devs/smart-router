@@ -6,6 +6,11 @@
 # one process it takes about 4 minutes while every other package finishes in under 1.5. The shards
 # are cut from `go test -list`, so a new test lands in one of them without anyone listing it.
 #
+# A check can also be split across runners with PART=i/n. Each runner then takes every n-th of
+# rpcsmartrouter's tests, starting at the i-th, and cuts its part into SHARDS processes. Part 1 also
+# runs every other package. The race leg is split this way: under the race detector the tests are
+# CPU-bound, so only more runners make rpcsmartrouter finish sooner.
+#
 # A failed test is rerun on its own, at most twice, and fails the run only if every run fails. A few
 # timing-based tests fail now and then on a busy machine, and a check that goes red on those teaches
 # people to rerun it until it passes. gotestsum writes each test that needed a rerun to
@@ -13,7 +18,9 @@
 # compile error, a panic (an expired -timeout is a panic), a data race, or more than 10 failures.
 #
 # Environment:
-#   SHARDS           rpcsmartrouter processes (default 4); 1 runs every package in one process
+#   SHARDS           rpcsmartrouter processes (default 4); 1 with PART=1/1 runs every package in one
+#                    process
+#   PART             this runner's part of rpcsmartrouter's tests, i/n (default 1/1: all of them)
 #   PACKAGE_TIMEOUT  go test -timeout, per test binary (default 15m)
 #   RACE             set to -race to run under the race detector (needs CGO_ENABLED=1)
 #   REPORT_DIR       where the rerun reports go (default $RUNNER_TEMP, else a new temp dir)
@@ -42,25 +49,36 @@ run_part() {
 }
 
 main() {
-	local shards=${SHARDS:-4}
+	local shards=${SHARDS:-4} part=${PART:-1/1}
 	report_dir=${REPORT_DIR:-${RUNNER_TEMP:-$(mktemp -d)}}
 
-	# One process for everything: what the race leg uses. Under -race the tests are CPU-bound, so
-	# more processes on the same runner only slow each other down.
-	if [ "$shards" -le 1 ]; then
+	if ! [[ $part =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] || [ "${BASH_REMATCH[1]}" -gt "${BASH_REMATCH[2]}" ]; then
+		echo "::error::PART must be i/n with 1 <= i <= n, not '$part'"
+		return 2
+	fi
+	local index=${BASH_REMATCH[1]} parts=${BASH_REMATCH[2]}
+
+	# One process for everything, when the check runs on one runner. Under -race the tests are
+	# CPU-bound, so more processes on the same runner only slow each other down.
+	if [ "$shards" -le 1 ] && [ "$parts" -eq 1 ]; then
 		run_part all ./...
 		return
 	fi
+	if [ "$shards" -lt 1 ]; then shards=1; fi
 
 	local others tests
 	others=$(go list ./... | grep -vxF "$sharded" | tr '\n' ' ')
-	# The shards are cut from this list, so a list that cannot be read (a test that does not
-	# compile, say) fails the run here instead of running nothing.
-	tests=$(go test -list '.*' "$sharded" | grep -E '^(Test|Fuzz|Example)')
+	# The parts and shards are cut from this list, so a list that cannot be read (a test that does
+	# not compile, say) fails the run here instead of running nothing. It is listed with $RACE, so the
+	# test binary it builds is the one the run below takes from the build cache.
+	tests=$(go test ${RACE:+"$RACE"} -list '.*' "$sharded" | grep -E '^(Test|Fuzz|Example)')
+	tests=$(awk -v n="$parts" -v i="$((index - 1))" 'NR % n == i' <<<"$tests")
 
 	local -a pids=() names=()
-	run_part others "$others" &
-	pids+=("$!") names+=(others)
+	if [ "$index" -eq 1 ]; then
+		run_part others "$others" &
+		pids+=("$!") names+=(others)
+	fi
 	local i regex
 	for ((i = 0; i < shards; i++)); do
 		regex="^($(awk -v n="$shards" -v i="$i" 'NR % n == i' <<<"$tests" | paste -sd '|' -))\$"

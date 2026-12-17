@@ -136,6 +136,7 @@ func TestPinnedConsistencyRejection_IsTerminalAndNamesTheLag(t *testing.T) {
 	require.ErrorIs(t, err, routersession.SelectedProviderUnavailableError)
 	require.True(t, relaycore.PinnedUpstreamUnservable(err), "the send stage must stop on it at once")
 	require.Contains(t, err.Error(), "too far behind the chain tip")
+	requireRouterSentence(t, err, "pinned provider is too far behind the chain tip; a pinned request is not served by another provider")
 }
 
 // The gate in sendRelayToDirectEndpoints returns that terminal error only for a strict pin

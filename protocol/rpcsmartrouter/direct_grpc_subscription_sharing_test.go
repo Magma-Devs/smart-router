@@ -111,7 +111,7 @@ func TestGRPCJoinExistingSubscription_RefusesSubscriptionBeingTornDown(t *testin
 		{
 			name: "last client left, cleanup still pending",
 			tearDown: func(t *testing.T, fixture grpcSubFixture) {
-				require.NoError(t, fixture.manager.removeClientFromSubscription(fixture.sub, fixture.hashedParams, testGRPCClientKey))
+				require.NoError(t, fixture.manager.removeClientFromSubscription(fixture.sub, fixture.hashedParams, testGRPCClientKey, subscriptionEndClientUnsubscribed))
 				require.True(t, fixture.isRegistered(t),
 					"the subscription must still be registered, or this is not the window a joiner sees")
 			},
@@ -251,8 +251,11 @@ func TestGRPCStartSubscription_ReplacesSubscriptionThatDiedBeforeJoin(t *testing
 	dead.cleanedUp.Store(true)
 	dead.connectedClients = nil
 
+	// Registered as a live stream is, so the lookup a joiner makes (joinableNowLocked, which reads
+	// joinableSubscriptions) finds it and the join turns it away. Planted in activeSubscriptions
+	// alone, the lookup never saw it, and the refused-join path this test is about never ran.
 	manager.lock.Lock()
-	manager.activeSubscriptions[hashedParams] = dead
+	manager.registerSubscriptionLocked(hashedParams, dead)
 	manager.lock.Unlock()
 
 	_, replies, err := manager.StartSubscription(context.Background(), message, "dapp", "1.1.1.1", "joiner-conn", nil)
@@ -441,7 +444,7 @@ func TestGRPCManagerStop_AfterLastClientLeft(t *testing.T) {
 
 	// Last client leaves. The listener has not run cleanup yet, so the subscription is
 	// still registered — exactly the state Stop must tolerate.
-	require.NoError(t, fixture.manager.removeClientFromSubscription(fixture.sub, fixture.hashedParams, testGRPCClientKey))
+	require.NoError(t, fixture.manager.removeClientFromSubscription(fixture.sub, fixture.hashedParams, testGRPCClientKey, subscriptionEndClientUnsubscribed))
 	require.True(t, fixture.isRegistered(t), "the fixture must still be registered for this to be the real window")
 
 	require.NotPanics(t, fixture.manager.Stop, "shutdown must tolerate a subscription whose last client already left")

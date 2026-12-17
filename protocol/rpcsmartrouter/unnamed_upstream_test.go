@@ -140,8 +140,8 @@ func TestDirectRPCRelaySender_WithNoNameIsItsURLFingerprint(t *testing.T) {
 }
 
 // A subscribe whose connection fails names the node in relay_end's error and in its attempt's
-// message as relay_end names the upstream, and the client's reply names it so too: by its provider
-// name, or by its url's fingerprint with none. The host is in neither.
+// message as relay_end names the upstream: by its provider name, or by its url's fingerprint with
+// none. The client's reply is the router's own sentence. The host is in neither.
 func TestRelayEnd_WebSocketSubscribeFailureNamesTheNodeByProvider(t *testing.T) {
 	host := unnamedUpstreamSecret + ".mainnet.vendor.invalid"
 	nodeURL := "ws://" + host + ":8546/ws"
@@ -219,14 +219,11 @@ func TestRelayEnd_TransportErrorNamesTheNodeByProvider(t *testing.T) {
 			seen := len(read())
 			result, err := sendRelayEnd(t, server, 9_001, relayEndShortWait, "", relayEndRead)
 			require.Error(t, err)
-			// The client's reply to a relay no node answered keeps its code and names no node.
+			// The relay no node answered keeps its code. The client's reply is the listener's own
+			// sentence, which names no node (chainlib's jsonRPCRouterReplyLeaks).
 			clientFacing := result.GetClientFacing()
 			require.NotNil(t, clientFacing, "a transport failure is answered as no answer")
 			require.Equal(t, tc.code, clientFacing.RouterErrorName)
-			reply := clientFacing.NoAnswerMessage()
-			t.Logf("client reply: %s", reply)
-			require.True(t, strings.HasPrefix(reply, "no answer from upstream: "), reply)
-			require.NotContains(t, reply, tc.named, "the reply names only the kind of failure")
 			events := newRelayEndsSince(read, seen)
 			require.Len(t, events, 1)
 			t.Logf("relay_end: %s", events[0])
@@ -241,7 +238,7 @@ func TestRelayEnd_TransportErrorNamesTheNodeByProvider(t *testing.T) {
 			require.Equal(t, "node-a", attempt["upstream"])
 			require.Equal(t, tc.code, attempt["error_code"])
 			require.Contains(t, attempt["message"], tc.named, "a host is the provider's name, an IP address [address]")
-			for _, text := range []string{events[0], err.Error(), reply} {
+			for _, text := range []string{events[0], err.Error()} {
 				require.NotContains(t, text, tc.absent)
 				require.NotContains(t, text, "vendor.invalid")
 			}

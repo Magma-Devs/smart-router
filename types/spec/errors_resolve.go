@@ -59,7 +59,10 @@ type ParentErrors struct {
 //     only; the imports' ids still count for the disabling check.
 //   - Shapes the same way, whatever "inherit" says: an opted-out chain still reads its replies as its
 //     imports do (§2.1).
-//   - plain_text: the spec's methods, then each import's new ones.
+//   - plain_text: the spec's methods, then each import's new ones. A list any of them writes, an
+//     empty one included, stays a list (DeclaresPlainText): the opt-in is inherited, as the methods
+//     are, whatever "inherit" says (§2.1, revision 15): a child that opts out of its imports' rows
+//     still reads its replies as they do (MAG-5254).
 //   - write_rows: the spec's own; never inherited (§2.1).
 //
 // It is nil when neither the spec nor any import has a section: the chain has no rows to lose. A
@@ -89,38 +92,60 @@ func MergeErrorsSections(index string, own *ErrorsSection, parents []ParentError
 	merged := &ErrorsSection{SchemaVersion: ErrorsSchemaVersion, effective: true}
 	var ownRows []*ErrorRow
 	var ownShapes []*ErrorShape
-	inherits := true
 	if own != nil {
 		ownRows, ownShapes = own.Rows, own.Shapes
 		merged.WriteRows = append([]string(nil), own.WriteRows...)
-		merged.PlainText = append([]string(nil), own.PlainText...)
-		inherits = own.Inherits()
+		merged.PlainText = declaredPlainText(nil, own.PlainText)
 		if own.Inherit != nil {
 			inherit := *own.Inherit
 			merged.Inherit = &inherit
 		}
 	}
+	// What the chain takes from its imports is own.TakesFromParents' answer for each part, nil own
+	// included, never a rule of the merge's own.
 	parentRows := make([][]*ErrorRow, 0, len(parents))
 	parentShapes := make([][]*ErrorShape, 0, len(parents))
 	for _, parent := range parents {
 		if parent.Section == nil {
 			continue
 		}
+		// The imports' rows and shapes go to mergeByID whatever is taken: their ids still count for
+		// the disabling and conflict checks.
 		parentRows = append(parentRows, parent.Section.Rows)
 		parentShapes = append(parentShapes, parent.Section.Shapes)
-		for _, method := range parent.Section.PlainText {
-			if !containsString(merged.PlainText, method) {
-				merged.PlainText = append(merged.PlainText, method)
+		if own.TakesFromParents(ErrorsPartPlainText) {
+			merged.PlainText = declaredPlainText(merged.PlainText, parent.Section.PlainText)
+			for _, method := range parent.Section.PlainText {
+				if !containsString(merged.PlainText, method) {
+					merged.PlainText = append(merged.PlainText, method)
+				}
+			}
+		}
+		if own.TakesFromParents(ErrorsPartWriteRows) {
+			for _, apiInterface := range parent.Section.WriteRows {
+				if !containsString(merged.WriteRows, apiInterface) {
+					merged.WriteRows = append(merged.WriteRows, apiInterface)
+				}
 			}
 		}
 	}
 
-	rows, rowErrors := mergeByID(index, "row", ownRows, parentRows, inherits,
+	rows, rowErrors := mergeByID(index, "row", ownRows, parentRows, own.TakesFromParents(ErrorsPartRows),
 		func(row *ErrorRow) string { return row.ID }, func(row *ErrorRow) bool { return row.Disabled })
-	shapes, shapeErrors := mergeByID(index, "shape", ownShapes, parentShapes, true,
+	shapes, shapeErrors := mergeByID(index, "shape", ownShapes, parentShapes, own.TakesFromParents(ErrorsPartShapes),
 		func(shape *ErrorShape) string { return shape.ID }, func(shape *ErrorShape) bool { return shape.Disabled })
 	merged.Rows, merged.Shapes = rows, shapes
 	merged.graphErrors = append(append(rowErrors, shapeErrors...), twoClasses(index, merged.Rows)...)
+	return merged
+}
+
+// declaredPlainText is merged, a plain_text list so far, as a list once a section declares one
+// (declared not nil, an empty one included), so the merge keeps "declared but empty" apart from "not
+// declared". It adds no method: the caller does.
+func declaredPlainText(merged, declared []string) []string {
+	if merged == nil && declared != nil {
+		return append(make([]string, 0, len(declared)), declared...)
+	}
 	return merged
 }
 

@@ -114,8 +114,11 @@ func TestMayHaveReachedNodeClassification(t *testing.T) {
 }
 
 // What the customer actually receives. The message travels to the client body verbatim — SendRelay
-// returns SendParsedRelay's error unwrapped, and the REST envelope carries err.Error() through
-// GetUniqueGuidResponseForError — so this pins the text end to end rather than trusting that chain.
+// returns SendParsedRelay's error unwrapped, and a listener that answers with the router's masked
+// error envelope carries err.Error() through GetUniqueGuidResponseForError — so this pins the text
+// end to end rather than trusting that chain. REST no longer sends this text: its OUTCOME_UNKNOWN
+// envelope carries Part I's sentence (chainlib.UnknownWriteMessage, MAG-5255), and this text stays
+// the router's own account in relay_end (TestUnclearWriteSaysWhy).
 //
 // It also guards the redaction step: that function runs every client-facing error through
 // RedactSecrets, and a message mangled there would reach the customer mangled.

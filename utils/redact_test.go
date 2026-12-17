@@ -24,6 +24,16 @@ func TestRedactURL(t *testing.T) {
 		{"userinfo only", "https://user:s3cr3t@node.example.com", "https://node.example.com"},
 		{"key in fragment", "https://node.example.com#AbC123SecretKey", "https://node.example.com/[redacted]"},
 		{"scheme-less with key", "node.example.com/v2/AbC123SecretKey", "node.example.com/[redacted]"},
+		// A "://" past the start starts no scheme.
+		{"scheme-less with a url in its query", "node.example.com/v2/AbC123SecretKey?cb=https://x.example.com", "node.example.com/[redacted]"},
+		{"scheme-less with a scheme in its path", "node.example.com/a://b/AbC123SecretKey", "node.example.com/[redacted]"},
+		{"scheme-less with a key, then a scheme in its query", "node.example.com:443?apikey=AbC123SecretKey&q=a://b", "node.example.com:443/[redacted]"},
+		{"a scheme with +, - and .", "web+a-b.c://node.example.com/AbC123SecretKey", "web+a-b.c://node.example.com/[redacted]"},
+		// Bytes that end a url in text may come before its scheme.
+		{"a quote before the scheme", `"https://node.example.com/v2/AbC123SecretKey`, `"https://node.example.com/[redacted]`},
+		{"a space before the scheme", " https://node.example.com/v2/AbC123SecretKey", " https://node.example.com/[redacted]"},
+		{"a word before the scheme", "xhttps://node.example.com/v2/AbC123SecretKey", "xhttps://node.example.com/[redacted]"},
+		{"a host before the scheme", "node.example.com/v2/AbC123SecretKey https://x.example.com", "node.example.com/[redacted]"},
 
 		// Nothing secret to remove — these must survive intact so logs stay useful.
 		{"host only", "https://node.example.com", "https://node.example.com"},
@@ -37,6 +47,16 @@ func TestRedactURL(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, tt.want, RedactURL(tt.in))
 		})
+	}
+}
+
+// A scheme is a letter, then letters, digits, "+", "-" and ".", as the url patterns read one.
+func TestIsScheme(t *testing.T) {
+	for _, s := range []string{"https", "wss", "grpc+tls", "web+a-b.c", "a", "Z9"} {
+		assert.True(t, isScheme(s), s)
+	}
+	for _, s := range []string{"", "1x", "+a", "-a", ".a", "a/b", "a:b", "a?b", "a b", "host.example.com/v2/p?cb=https"} {
+		assert.False(t, isScheme(s), s)
 	}
 }
 

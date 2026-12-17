@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"time"
 
@@ -375,9 +376,12 @@ func unmarshalEVMResponseData(responseData []byte) (interface{}, error) {
 // extractBlockHeightFromGRPCResponse extracts block height from gRPC response using spec-driven parsing.
 // This follows the same pattern as ChainFetcher.FetchLatestBlockNum() for consistency.
 // Returns 0 if parsing fails or no block height is available in the response.
+// parsing is the request's message carrying the method's descriptor (GrpcMessage.WithParsingData),
+// a copy of its own: the request's message is shared by every provider answering it.
 func extractBlockHeightFromGRPCResponse(
 	responseData []byte,
 	chainMessage chainlib.ChainMessage,
+	parsing *rpcInterfaceMessages.GrpcMessage,
 ) int64 {
 	// Guard: skip block extraction for pathologically large responses (MAG-2557).
 	// Extraction here is not a single parse but a three-step expansion — proto.Unmarshal
@@ -404,11 +408,11 @@ func extractBlockHeightFromGRPCResponse(
 		return 0
 	}
 
-	// Format response for parsing using the chainMessage's RPC type
-	parserInput, err := chainlib.FormatResponseForParsing(
-		&pairingtypes.RelayReply{Data: responseData},
-		chainMessage,
-	)
+	// Format the reply for parsing with the descriptor parsing carries.
+	if len(responseData) == 0 {
+		return 0
+	}
+	parserInput, err := parsing.NewParsableRPCInput(responseData)
 	if err != nil {
 		utils.FormatTrace("failed to format gRPC response for block parsing",
 			utils.LogAttr("error", err))
@@ -541,6 +545,11 @@ func (d *DirectRPCRelaySender) sendForInterface(
 	apiCollection *spectypes.ApiCollection,
 	attemptBudget time.Duration,
 ) (*common.RelayResult, error) {
+	// A write's HTTP sender reads an answer from a later hop of a redirect as one that may have run
+	// (routersession.WithWriteRequest, MAG-5256).
+	if chainlib.GetStateful(chainMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS {
+		ctx = routersession.WithWriteRequest(ctx)
+	}
 	switch apiCollection.CollectionData.ApiInterface {
 	case spectypes.APIInterfaceJsonRPC, spectypes.APIInterfaceTendermintRPC:
 		return d.sendJSONRPCRelay(ctx, chainMessage, attemptBudget)
@@ -576,7 +585,12 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	// For batch requests, we MUST use the original JSON because JsonrpcBatchMessage
 	// has a non-exported 'batch' field that cannot be marshaled.
 	// This approach works for both single and batch requests.
-	requestData := d.originalRequestData
+	// A UTF-8 byte order mark ahead of the request is not sent on: the router read the request
+	// without it (rpcInterfaceMessages.TrimUTF8BOM), and a node that refuses it, as geth does with
+	// -32700, would turn down bytes the router chose to read (MAG-5248, NODE_PARSE_ERROR is a node's
+	// -32700 to a request the router parsed as valid JSON). Every check below reads the same bytes
+	// the node gets.
+	requestData := rpcInterfaceMessages.TrimUTF8BOM(d.originalRequestData)
 	if len(requestData) == 0 {
 		// Fallback: marshal the RPC message (should not happen in normal flow)
 		rpcMessage := chainMessage.GetRPCMessage()
@@ -604,12 +618,16 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	}
 
 	// Build HTTP request params (same as REST path for consistency)
+	// A JSON-RPC or Tendermint RPC request follows no redirect (rulebook Part IV, Appendix C row 16;
+	// MAG-5248 item 7): the url is configured to answer itself, and a POST behind a 301, 302 or 303
+	// would reach the next hop as a GET without its body.
 	httpParams := routersession.HTTPRequestParams{
 		Method:      "POST",
 		URL:         nodeUrl.Url,
 		Body:        requestData,
 		Headers:     chainMessage.GetRPCMessage().GetHeaders(), // Preserves duplicates, empty value = delete
 		ContentType: common.JSONContentType,
+		Redirects:   routersession.RedirectsNever,
 	}
 	// A client's Tendermint GET goes to the node as that GET, with the client's own path and query
 	// and no body. It used to be rewritten into a JSON-RPC POST built from the parsed method and
@@ -651,6 +669,9 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 
 	statusCode := response.StatusCode
 	responseData := response.Body
+
+	// A redirect is never followed (RedirectsNever, MAG-5248 item 7), and it is the node's reply
+	// (rulebook R-A): read below as a node error, unknown whatever its body, never its Location.
 
 	// Handle HTTP error status codes. A client's Tendermint GET that the node answered with its
 	// JSON-RPC error is the exception (uriServerErrorIsNodeReply): that 5xx is the node's reply, and
@@ -698,8 +719,66 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 		)
 	}
 
-	// STEP 4: Check response for errors using chainMessage (with actual HTTP status)
-	hasError, errorMessage := chainMessage.CheckResponseError(responseData, statusCode)
+	// A 2xx that holds no JSON-RPC reply to a request owed one (an empty body, {}, an object with
+	// neither result nor error), or a batch reply whose element count or ids do not match the batch
+	// sent, is no answer: a provider fault, retried and blamed (rulebook Part IV, Appendix C rows 15
+	// and 41; MAG-5248 items 6 and 8). The batch check compares the bytes that went upstream
+	// (httpParams.Body) with the reply as the node sent it, never the client's bytes: see
+	// JSONRPCBatchReplyMismatch.
+	//
+	// A read batch's such reply is still the node's reply (markUnpairedReply, Avi 2026-12-15, 956-8):
+	// filed NODE_MALFORMED_REPLY, not sent again by default (R-O), and served to the client when no
+	// provider answers (R-A: the router answers in a node's place only where R-C's closed list says;
+	// R-K). Its strike goes through the node-error arm: held until another provider answers when the
+	// reply carries the node's own error object (geth's array of one -32600, an error element under an
+	// id the batch did not send), as any read's error document is (#914), and counted at once when it
+	// carries none (a short array of results). A write batch's copy so answered may have run and its
+	// reply cannot be read for the outcome, so it stays a failed attempt. A write batch answered by one
+	// error element for the whole batch, as geth refuses a batch over its limit before running any
+	// call in it, is not filed here: it is the node's error reply, read below as any failed write
+	// batch's reply is and served as main serves it (writeBatchRefusedWhole; MAG-5248, 956-13).
+	var unpaired error
+	if statusCode >= 200 && statusCode < 300 && !uriGET {
+		var noReply error
+		switch {
+		case common.JSONRPCReplyMissing(requestData, responseData):
+			noReply = errors.New(noJSONRPCReplyText)
+		case common.JSONRPCBatchReplyMismatch(httpParams.Body, responseData) && !writeBatchRefusedWhole(chainMessage, httpParams.Body, responseData):
+			if isReadRequest(chainMessage) {
+				unpaired = errBatchReplyNotTheBatchs
+			} else {
+				noReply = errBatchReplyNotTheBatchs
+			}
+		}
+		if noReply != nil {
+			utils.FormatDebug("direct RPC response holds no JSON-RPC reply to the request",
+				utils.LogAttr("endpoint", endpointIdentifier),
+				utils.LogAttr("status_code", statusCode),
+				utils.LogAttr("response_size", len(responseData)),
+			)
+			return nil, common.NewRouterErrorWrapping(common.RouterErrorNodeMalformedReply, noReply)
+		}
+	}
+
+	// STEP 4: Check response for errors using chainMessage (with actual HTTP status). A batch reply is
+	// walked once for both its verdict and whether an element failed beside a success (MAG-5810,
+	// MAG-5061 item 3); any other reply is read by CheckResponseError alone.
+	hasError, errorMessage, hasFailedBatchElement, isBatch := chainlib.CheckBatchResponse(chainMessage, responseData, statusCode)
+	if !isBatch {
+		hasError, errorMessage = chainMessage.CheckResponseError(responseData, statusCode)
+	}
+	// 401, 402 and 403 are the provider refusing the router, whatever the body holds (rulebook Part
+	// IV, 3.1; MAG-5248 item 1): a node error, read below as such even when the body looks like an
+	// answer.
+	if !hasError && common.RESTStatusRefusesRouter(statusCode) {
+		hasError, errorMessage = true, http.StatusText(statusCode)
+	}
+	// A 1xx or a 3xx is the node's reply and never an answer (rulebook R-A; MAG-5248 round 2): a node
+	// error whatever its body, read below as unknown.
+	redirect := routersession.RedirectOrInformational(statusCode)
+	if !hasError && redirect {
+		hasError, errorMessage = true, http.StatusText(statusCode)
+	}
 	if hasError {
 		utils.FormatDebug("RPC response contains error",
 			utils.LogAttr("endpoint", endpointIdentifier),
@@ -718,6 +797,13 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	// Convert response headers to metadata (same as REST path)
 	// This enables Provider-Latest-Block, router-identified-node-error, and upstream hints
 	responseMetadata := convertHTTPHeadersToMetadata(response.Headers)
+	if redirect {
+		// A redirect's Location is not passed on (rulebook R-A): the client gets the node's reply, not
+		// the place it points to.
+		responseMetadata = slices.DeleteFunc(responseMetadata, func(md pairingtypes.Metadata) bool {
+			return http.CanonicalHeaderKey(md.Name) == "Location"
+		})
+	}
 
 	// A 429 is not a node error whatever its body says, as on REST and GraphQL: the upstream refused
 	// for rate before any node answered, and relayInnerDirect fails the attempt on the status alone.
@@ -741,15 +827,136 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 		},
 		IsNodeError: isNodeError,
 	}
-	if hasError {
-		classifyJSONRPCNodeErrorWithSpecRows(result, d.chainScope(), specRowsRequestOf(d.chainID, apiInterfaceOfMessage(chainMessage), chainMessage), statusCode, responseData, errorMessage)
+	// reading is the batch reply read element by element, when the sender read it so.
+	var reading *common.BatchReading
+	if unpaired != nil {
+		markUnpairedReply(result, unpaired)
+	} else if hasError {
+		rows := specRowsRequestOf(d.chainID, apiInterfaceOfMessage(chainMessage), chainMessage)
+		classifyJSONRPCNodeErrorWithSpecRows(result, d.chainScope(), rows, statusCode, responseData, errorMessage)
+		// A batch reply is read element by element, and its worst element is the attempt's kind
+		// (rulebook Part I R-O; MAG-5248 item 8): the rows above read only the elements' joined text.
+		if !uriGET {
+			reading = fileBatchReplyByElements(result, chainMessage, d.chainScope(), rows, statusCode, requestData, responseData)
+		}
+		// CometBFT answers a client's Tendermint GET with the JSON-RPC error a POST gets inside a
+		// 200, under a 500 (uriServerErrorIsNodeReply kept it as the node's reply). Its session is
+		// scored by that verdict, as the same answer inside a 200 is, not by the status
+		// (shouldFailSessionForResult): a verdict that excuses the endpoint does not fail the session,
+		// and one that blames it, or that no row reads, still does. Another 5xx keeps its status's
+		// reading, as a REST body under one does.
+		if uriGET && statusCode == http.StatusInternalServerError {
+			result.IsChainClaimedServerError = true
+		}
+		answerFailedABCIQuery(result, chainMessage, statusCode, responseData, errorMessage)
+		// A redirect is unknown whatever a row made of its body (rulebook R-A; Part I, the unknown
+		// row): asked of another provider, never scored, and served as it came only when every
+		// provider failed (R-K). The 502 and the strike it got before were a reply no node sent.
+		if redirect {
+			result.ApplyRouterErrorClassification(common.RouterErrorNodeUnrecognizedError)
+		}
 	} else {
 		// The results manager asks the same question of the same bytes, and a block reply is
 		// megabytes: it takes this answer instead of reading the reply again (MAG-5810).
 		result.MarkReplyCheckedClean()
 	}
+	// A batch with an element that is not an answer carries router-identified-node-error and is never
+	// cached, under either value of --batch-node-error-on-any (MAG-5061 item 3; Part I R-O and the
+	// header's row: "on a composite, when any element is not C1"). Read after the reading above, which
+	// can make the batch an answer: a write batch with an accepted element, or a batch whose failed
+	// elements are all an abci_query's application error. A batch the sender files as a node error
+	// carries both through IsNodeError, and a 429 is no node's answer.
+	if hasFailedBatchElement && !result.IsNodeError && statusCode != http.StatusTooManyRequests {
+		if reading == nil {
+			// --batch-node-error-on-any=false: a success masked the failed element, so the reply was
+			// not read element by element above.
+			reading, _ = readJSONRPCBatchReply(chainMessage, d.chainScope(), specRowsRequestOf(d.chainID, apiInterfaceOfMessage(chainMessage), chainMessage), statusCode, requestData, responseData)
+		}
+		markFailedBatchElement(result, reading)
+	}
 
 	return result, nil
+}
+
+// markFailedBatchElement marks a batch reply that the sender did not file as a node error, though its
+// chain's rule found a failed element in it (chainlib.CheckBatchResponse). reading is the reply read
+// element by element, each as the sender reads one reply forwarded alone (readJSONRPCBatchReply), or
+// nil when the reply is not a 2xx batch array answering a batch: then the chain's rule decides alone.
+//
+//   - An element the reading finds is not an answer (reading.Worst) sets HasFailedBatchElement: the
+//     batch carries router-identified-node-error and is never cached (MAG-5061 item 3).
+//   - When the reading finds every element an answer, each failed element is one when read alone: a
+//     Tendermint abci_query whose result.response.code is not 0 (Part I's Tendermint RPC line; Part IV
+//     Appendix F row F2), as answerFailedABCIQuery reads one reply. The batch carries no header, as
+//     such an abci_query does not, and it is never cached, since the application's state moves.
+func markFailedBatchElement(result *common.RelayResult, reading *common.BatchReading) {
+	if reading != nil && reading.Worst == nil {
+		result.NeverCached = true
+		return
+	}
+	result.HasFailedBatchElement = true
+}
+
+// noJSONRPCReplyText is the text of the error the JSON-RPC sender files NODE_MALFORMED_REPLY.
+const noJSONRPCReplyText = "the node's reply holds no JSON-RPC reply to the request"
+
+// errBatchReplyNotTheBatchs is a 2xx batch reply whose element count or ids do not match the batch the
+// router sent (common.JSONRPCBatchReplyMismatch), which the JSON-RPC sender files
+// NODE_MALFORMED_REPLY: a read's reply is kept as the node's (markUnpairedReply), a write copy's
+// fails the attempt. A write batch answered by one error element for the whole batch
+// (writeBatchRefusedWhole) is no such reply: it is the node's error reply.
+var errBatchReplyNotTheBatchs = errors.New(noJSONRPCReplyText)
+
+// markUnpairedReply files a read's 2xx batch reply that is not the batch's shape
+// (errBatchReplyNotTheBatchs; rulebook Part I R-O, C5): the provider's fault, NODE_MALFORMED_REPLY,
+// whatever its elements say. The reply stays the node's, to serve when no provider answers (R-A,
+// R-K; Avi 2026-12-15, 956-8). Only the sender holds the batch it sent, so the results manager takes
+// this verdict instead of reading the reply's bytes (common.RelayResult.UnpairedReply). The strike is
+// the node-error arm's: held when the reply carries the node's own error object, as any read's error
+// document is (heldReadFault), and counted at once when it carries none.
+func markUnpairedReply(result *common.RelayResult, mismatch error) {
+	result.IsNodeError = true
+	result.UnpairedReply = mismatch
+	result.ApplyRouterErrorClassification(common.RouterErrorNodeMalformedReply)
+}
+
+// writeBatchRefusedWhole reports whether body, a node's 2xx reply to the batch sent, is the node
+// refusing a whole write batch (common.JSONRPCBatchRefusedWhole): one error element for the batch,
+// as geth answers a batch over its limit before running any call in it. chainMessage is a write when
+// its api is stateful, the category writes are routed by. The sender reads such a reply as the node's
+// error reply, as main does (MAG-5248, 956-13): geth runs no call in a batch it refuses so, so the
+// reply is no provider fault. It is read as any failed write batch's reply is
+// (fileBatchReplyByElements), by its text, which no row reads for geth's: unknown, counted against no
+// provider, and the client gets the node's reply. A read batch's such reply stays a mismatch
+// (markUnpairedReply): NODE_MALFORMED_REPLY, held as a read's error document is, and the client
+// gets the node's reply when no provider answers.
+func writeBatchRefusedWhole(chainMessage chainlib.ChainMessage, sent, body []byte) bool {
+	if chainMessage == nil || chainMessage.GetApi() == nil ||
+		chainMessage.GetApi().Category.Stateful != common.CONSISTENCY_SELECT_ALL_PROVIDERS {
+		return false
+	}
+	return common.JSONRPCBatchRefusedWhole(sent, body)
+}
+
+// answerFailedABCIQuery serves a Tendermint abci_query whose result.response.code is not 0 as the
+// answer it is (rulebook Part IV, Appendix F row F2; MAG-5248 item 10), after the rows have read it:
+// the application's no is an answer (C1), not the node failing, unless a chain row marks it not found
+// or behind (the data-scope verdict), which keeps it a node error that another provider is asked for.
+// The answer is never cached, since the application's state moves, and its reply is recorded as
+// checked, so the results manager takes it as the answer the sender read it as. A failure inside a
+// non-2xx, or any other error of the reply, keeps its verdict.
+func answerFailedABCIQuery(result *common.RelayResult, chainMessage chainlib.ChainMessage, statusCode int, responseData []byte, errorMessage string) {
+	tendermintMessage, ok := chainMessage.GetRPCMessage().(*rpcInterfaceMessages.TendermintrpcMessage)
+	if !ok || statusCode < 200 || statusCode >= 300 || result.IsDataScope {
+		return
+	}
+	if message, failed := rpcInterfaceMessages.ABCIQueryFailure(tendermintMessage.Method, responseData); !failed || message != errorMessage {
+		return
+	}
+	result.IsNodeError = false
+	result.ApplyRouterErrorClassification(nil)
+	result.NeverCached = true
+	result.MarkReplyCheckedClean()
 }
 
 // tendermintURIRequestURL is the URL a client's Tendermint GET goes to: the client's path under the
@@ -812,9 +1019,11 @@ func specRowsRequestOf(chainID, apiInterface string, chainMessage chainlib.Chain
 	if collection := chainMessage.GetApiCollection(); collection != nil {
 		verb = collection.CollectionData.Type
 	}
+	restMessage, isREST := chainMessage.GetRPCMessage().(*rpcInterfaceMessages.RestMessage)
 	request.ctx = common.ReplyContext{
-		Method:  common.ErrorRowMethod(apiInterface, verb, chainMessage.GetApi().Name),
-		IsWrite: chainMessage.GetApi().Category.Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS,
+		Method:   common.ErrorRowMethod(apiInterface, verb, chainMessage.GetApi().Name),
+		IsWrite:  chainMessage.GetApi().Category.Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS,
+		RESTRead: isREST && restMessage.IsRead(),
 	}
 	return request
 }
@@ -824,24 +1033,35 @@ func specRowsRequestOf(chainID, apiInterface string, chainMessage chainlib.Chain
 // calls it where its router rows decided, so a spec row takes the family rows' place in that sender's
 // order and what runs after the rows today still runs after it.
 func actOnSpecRows(result *common.RelayResult, request specRowsRequest, status int, body []byte, checkerText string) {
+	if verdict, acts := specRowsVerdict(request, status, body, checkerText); acts {
+		result.ApplyRouterErrorClassification(verdict)
+	}
+}
+
+// specRowsVerdict is the verdict the chain's spec rows give a reply, and whether they act on it
+// (actOnSpecRows).
+func specRowsVerdict(request specRowsRequest, status int, body []byte, checkerText string) (*common.RouterError, bool) {
 	policy := common.ChainErrorPolicyOf(request.chainID)
 	if !policy.ActsOn(request.ctx.IsWrite) {
-		return
+		return nil, false
 	}
 	records := chainlib.RecordsFromReply(policy.Section(), request.apiInterface, request.ctx.Method, status, body, checkerText)
 	if len(records) == 0 {
-		return
+		return nil, false
 	}
 	ctx := request.ctx
 	ctx.Body = body
-	if verdict, acts := policy.ActingVerdict(common.ChainScopeOf(request.chainID), records[0], ctx); acts {
-		result.ApplyRouterErrorClassification(verdict.Classified())
+	verdict, acts := policy.ActingVerdict(common.ChainScopeOf(request.chainID), records[0], ctx)
+	if !acts {
+		return nil, false
 	}
+	return verdict.Classified(), true
 }
 
 // classifyJSONRPCNodeErrorWithSpecRows is classifyJSONRPCNodeError with the chain's spec rows in the
 // family rows' place where the switch lets them act: the body's verdict, then the batch's rate limit,
-// then the MAG-1870 status pass, as on main.
+// then the MAG-1870 status pass, which may make a non-2xx terminal and takes nothing else from the
+// status.
 func classifyJSONRPCNodeErrorWithSpecRows(result *common.RelayResult, scope common.ChainScope, request specRowsRequest, statusCode int, responseData []byte, errorMessage string) {
 	// JSON-RPC node errors come back as HTTP 200 with the real code inside
 	// error.code. Prefer the body code over the HTTP status so registry
@@ -864,58 +1084,40 @@ func classifyJSONRPCNodeErrorWithSpecRows(result *common.RelayResult, scope comm
 	if statusCode < 200 || statusCode >= 300 {
 		classifierMessage = fmt.Sprintf("HTTP %d: %s", statusCode, errorMessage)
 	}
-	result.ApplyNodeErrorClassificationIn(scope, common.TransportJsonRPC, errorCode, classifierMessage)
+	// The rows' verdict, read in the chapter's order (common.JSONRPCReplyVerdict, MAG-5248): 401, 402
+	// and 403 refuse the router whatever the body; a reply no row reads is decided by its status, or
+	// under a 2xx is unknown, asked of another provider and not counted against this one.
+	verdict := common.ClassifyErrorIn(nil, scope, common.TransportJsonRPC, errorCode, classifierMessage)
+	result.ApplyRouterErrorClassification(common.JSONRPCReplyVerdict(verdict, statusCode))
 	actOnSpecRows(result, request, statusCode, responseData, errorMessage)
 	// A batch reply carries no one code: the rows above read its elements' joined messages under the
 	// batch's status. When every element is a rate limit by its own code and message, so is the batch
 	// (common.JSONRPCBatchRateLimit, MAG-5487): it is held off and asked of another provider.
-	if verdict := common.JSONRPCBatchRateLimit(scope.Family, spectypes.APIInterfaceJsonRPC, statusCode, responseData); verdict != nil {
+	if verdict := common.JSONRPCBatchRateLimit(scope.Family, spectypes.APIInterfaceJsonRPC, statusCode, responseData); verdict != nil && !common.RESTStatusRefusesRouter(statusCode) {
 		result.ApplyRouterErrorClassification(verdict)
 	}
 
-	// MAG-1870 — HTTP status must be authoritative for 4xx-class transport
-	// errors. The single-pass classification above iterates matchers in
-	// declaration order: code-based matchers first, message-based after.
-	// When the body carries a registered RETRYABLE code (e.g. -32603
-	// NODE_INTERNAL_ERROR, -32000 NODE_SERVER_ERROR) AND the upstream
-	// returned a non-retryable HTTP status (413), the body-code matcher
-	// fires first and HTTPStatusContains never runs — so the retryable
-	// body code masks the non-retryable HTTP verdict and the router retries
-	// pointlessly. 401, 404 and 405 were in that list until MAG-2771 made
-	// them retryable: each is this node's own refusal, which another
-	// provider may not share, so this pass leaves them alone.
+	// MAG-1870 — a second pass over a non-2xx, with the status for a code, may make the reply
+	// terminal: the pass above reads code rows before text rows, so a retryable code row (-32603
+	// NODE_INTERNAL_ERROR) hid a terminal text row in the same body. The pass only escalates, never
+	// demotes, and only IsNonRetryable: since MAG-5248 item 6 no JSON-RPC status row is terminal, so
+	// only a body's text can make it so. The statusCode != errorCode guard skips the pass for a bare
+	// body, which the pass above already read with the status for a code.
 	//
-	// A second classification pass with the raw HTTP statusCode as the
-	// errorCode resolves the conflict: when the HTTP layer says the
-	// upstream rejected the request shape itself (not a node-internal
-	// hiccup), trust that verdict. We only escalate to non-retryable —
-	// never demote — so 2xx body errors keep their existing semantics
-	// and 5xx (which already map to retryable RouterErrors) are unaffected.
-	//
-	// The statusCode != errorCode guard skips the redundant pass in the
-	// bare-body fallback case where ExtractJSONRPCErrorCode returned 0
-	// and the first pass already ran with errorCode = statusCode.
-	//
-	// Only IsNonRetryable escalates here, plus IsNodeCapability when the
-	// status is the node's own refusal. The other fault-axis flags
-	// (IsUnsupportedMethod, IsRateLimited, IsNodeAtFault) keep the first
-	// pass's verdict: the body code is the authoritative statement of
-	// *what* went wrong, and this pass exists to override *retryability*.
-	//
-	// IsNodeCapability is the exception because of what escalating used to
-	// do on the side. A 401, 404 or 405 escalated to non-retryable, and
-	// shouldFailSessionForResult excuses a non-retryable reply, so such a
-	// reply stayed out of the availability score even when its body code
-	// was a retryable one that blames the endpoint. MAG-2771 made those
-	// statuses retryable and so removed that excuse; the capability
-	// carve-out is what keeps the reply out of the score now, so the
-	// endpoint is scored exactly as it was before.
-	if !result.IsNonRetryable && (statusCode < 200 || statusCode >= 300) && statusCode != errorCode {
-		statusVerdict := common.ClassifyNodeErrorForRetryIn(scope, common.TransportJsonRPC, statusCode, classifierMessage)
-		result.IsNonRetryable = statusVerdict.IsNonRetryable
-		if statusVerdict.IsNodeCapability {
-			result.IsNodeCapability = true
-		}
+	// It takes nothing else from the status. The verdict above already carries the status where the
+	// status decides (common.JSONRPCReplyVerdict, MAG-5248): a 401, 402 or 403 whatever the body, so
+	// this pass skips them, and a reply whose body no row reads, by the status rows. A body a row reads
+	// keeps that row's flags, whatever the status (rulebook Part I, "Which decides the class": "when
+	// the body is a well-formed error of the interface, its code and message decide, through a row of
+	// the table, whatever the HTTP status"; the C3 row: "a 4xx no row recognises"). Until MAG-5248
+	// round 5 this pass also copied the status's node-capability flag on top of a row's verdict, so a
+	// 400, 409 or 422 whose body a row reads as the node's fault (-32603) was both the node's
+	// capability and its fault: it ended a method the spec does not list on the first provider, and the
+	// availability gate excused it as an answer. MAG-2771 had added the copy to keep a 401, 404 or 405
+	// with a blaming body code out of the score; a 401 stays out as a refusal, by its status, and a 404
+	// or a 405 whose body a row reads now follows the row.
+	if !result.IsNonRetryable && (statusCode < 200 || statusCode >= 300) && !common.RESTStatusRefusesRouter(statusCode) && statusCode != errorCode {
+		result.IsNonRetryable = common.ClassifyNodeErrorForRetryIn(scope, common.TransportJsonRPC, statusCode, classifierMessage).IsNonRetryable
 	}
 }
 
@@ -979,6 +1181,11 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	tracing.RecordHTTPRequest(span, httpMethod, fullURL, d.logName())
 	headers = tracing.InjectHTTP(requestCtx, headers)
 
+	// A read follows a redirect to the configured url's own site only, a read of a method other than
+	// GET or HEAD a 307 or 308 only; a write or a broadcast its own site's 307 or 308 only, sent again
+	// unchanged (rulebook Part V row 11, MAG-5254; routersession.RedirectsSameSite and
+	// RedirectsSameSiteResend).
+	redirects := routersession.RESTRedirects(restMessage.IsRead())
 	startTime := time.Now()
 	response, err := httpDoer.DoHTTPRequest(requestCtx, routersession.HTTPRequestParams{
 		Method:      httpMethod,
@@ -986,6 +1193,7 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 		Body:        restBody, // As-is for a body method; nil for every other method (above)
 		Headers:     headers,  // Use Metadata (preserves delete semantics)
 		ContentType: common.JSONContentType,
+		Redirects:   redirects,
 	})
 	latency := time.Since(startTime)
 	tracing.RecordHTTPResponse(span, response)
@@ -994,6 +1202,18 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	if err != nil {
 		tracing.RecordError(span, d.namedError(err))
 		return nil, classifyAndWrap(err, d.chainFamily, common.TransportREST)
+	}
+
+	// A redirect the policy did not follow got no answer (rulebook Part V row 11, MAG-5254): one to
+	// another site, an https to http one, one past ten hops, and a 301, 302 or 303 to a read of a
+	// method other than GET or HEAD, to a write or to a broadcast. Nothing of it, the place it points
+	// to or its body, reaches the client: when every provider answers so, the client gets the
+	// router's own 502 sentence. The fault is the url's (NODE_URL_REFUSED), and a read fault counts
+	// against a provider only once another provider answered the same request (readFaultHolder). A
+	// write's or a broadcast's strike counts at once, and a write's copy that ends so may have run
+	// (unclearWriteOutcomeFor, MAG-6236).
+	if routersession.RedirectOrInformational(response.StatusCode) {
+		return nil, common.NewRouterErrorWrapping(common.RouterErrorNodeURLRefused, routersession.ErrRedirectNotFollowed)
 	}
 
 	// Transport-level malformed detection for REST 2xx responses. Unlike
@@ -1020,7 +1240,8 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	if hasError && errorMessage != "" {
 		utils.FormatDebug("REST response contains error",
 			utils.LogAttr("endpoint", d.logName()),
-			utils.LogAttr("error", errorMessage),
+			// A node can echo a write's signed bytes (MAG-5256).
+			utils.LogAttr("error", chainlib.RedactSignedBytesForLog(chainMessage, errorMessage)),
 		)
 	}
 
@@ -1040,16 +1261,21 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	// the chain's answer about anything, on a read or a write, so the broadcast waits for a sibling
 	// and the reply never reaches the cache (tryCacheWriteResolved's node-error gate).
 	//
-	// A 2xx that is an HTML page answering a write (restMessage.IsHTMLPageInPlaceOfAWriteReply,
-	// MAG-3971) is a node error too: it is not the node's answer at all, and must not count as proof
-	// the endpoint served.
+	// A 2xx that is not the node's answer to a write (restMessage.IsNotTheNodesWriteAnswer) is a node
+	// error too: an HTML page (MAG-3971), or a body that is not JSON, an empty or plain-text one
+	// included, where the chain's list reads only JSON (MAG-6260). It is not the node's answer at all,
+	// and must not count as proof the endpoint served: the broadcast waits for a sibling, and the
+	// write's outcome reads the copy as one that may have run. So is a 2xx that is not the node's
+	// answer to a read: an HTML page, or a body that is not JSON where the chain's list reads only
+	// JSON (restMessage.IsNotTheNodesAnswer, MAG-5254). Another provider is asked.
+	notTheNodesAnswer := restMessage.IsNotTheNodesAnswer(response.Body, response.StatusCode)
 	var isNodeError bool
 	switch {
 	case response.StatusCode == 429:
 		isNodeError = false
 	case response.StatusCode == 0 || (response.StatusCode >= 200 && response.StatusCode < 300):
 		isNodeError = hasError && (restMessage.RefusesTransaction(response.Body) || restMessage.IsTronServletError(response.Body) ||
-			restMessage.IsHTMLPageInPlaceOfAWriteReply(response.Body))
+			restMessage.IsNotTheNodesWriteAnswer(response.Body, response.StatusCode) || notTheNodesAnswer)
 	default:
 		isNodeError = hasError
 	}
@@ -1074,7 +1300,15 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 		IsNodeError: isNodeError, // Correct transport-level classification
 	}
 	if hasError {
-		result.ApplyNodeErrorClassificationForInterface(d.chainFamily, spectypes.APIInterfaceRest, response.StatusCode, errorMessage)
+		if !restMessage.IsRead() {
+			result.ApplyNodeErrorClassificationForInterface(d.chainFamily, spectypes.APIInterfaceRest, response.StatusCode, errorMessage)
+		} else {
+			// A read's reply is read in the chapter's order on top of the rows (common.RESTReadVerdict,
+			// MAG-5254): the status decides a 401, 402 or 403, a bare 409 or any other bare 4xx cannot
+			// be served here, and a reply no row reads is tried elsewhere unblamed.
+			rowsVerdict := common.ClassifyReply(d.chainFamily, spectypes.APIInterfaceRest, response.StatusCode, errorMessage)
+			result.ApplyRouterErrorClassification(common.RESTReadVerdict(rowsVerdict, response.StatusCode, notTheNodesAnswer))
+		}
 		actOnSpecRows(result, specRowsRequestOf(d.chainID, spectypes.APIInterfaceRest, chainMessage), response.StatusCode, response.Body, errorMessage)
 		// A JSON 500 whose verdict excuses the endpoint, or a 5xx no status row names whose body the
 		// chain's own row reads, is the node's answer, filed by that verdict: the relay path serves it
@@ -1334,8 +1568,13 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 			// response.StatusCode is the same value the error carried (handleGRPCError
 			// builds both from one errorCode), so this loses nothing.
 			hasError, errorMessage := chainMessage.CheckResponseError(response.Data, response.StatusCode)
+			// Whether the checker wrote an application's own text, such as a failed contract query's.
+			// Read before the fallbacks below: they put the node's own status message here, and that
+			// is the node's words whatever it starts with.
+			checkerWroteApplicationText := common.IsApplicationText(errorMessage)
 			// GrpcMessage.CheckResponseError decides hasError from the status code alone
-			// and always returns an EMPTY message. Classifying on "" would reduce the
+			// and returns an EMPTY message, except for a failed contract query, whose
+			// message is the contract's text. Classifying on "" would reduce the
 			// gRPC registry to its three code matchers and silently disable every
 			// message-based row it has — "rate limit", "unimplemented", ENHANCE_YOUR_CALM
 			// — so a RESOURCE_EXHAUSTED saying "rate limit exceeded" would be scored as
@@ -1394,8 +1633,13 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 				//     endpoint was blamed and the wait never applied (MAG-5488).
 				//   - Any other typed rate limit applies only where the registry found nothing; without
 				//     it the reply was UNKNOWN_ERROR and scored against the endpoint (MAG-4278 item 5).
+				//   - None applies to an application's own text that the checker wrote
+				//     (checkerWroteApplicationText), such as a failed contract query's: the transport
+				//     typed it from the same words the registry reads, and those words are the
+				//     application's, not the node's. A status message the checker did not write is the
+				//     node's own, even when it starts like such a text, and keeps its rate limit.
 				asksForAWait := grpcErr.Code == uint32(codes.ResourceExhausted) && result.RetryAfter > 0
-				if grpcErr.RateLimited() && (asksForAWait ||
+				if grpcErr.RateLimited() && !checkerWroteApplicationText && (asksForAWait ||
 					common.ClassifyReply(d.chainFamily, spectypes.APIInterfaceGrpc, response.StatusCode, errorMessage) == common.RouterErrorUnknown) {
 					result.ApplyRouterErrorClassification(common.RouterErrorNodeRateLimited)
 				}
@@ -1430,24 +1674,26 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 		)
 	}
 
-	// Set parsing data on grpcMessage for block height extraction (QoS sync tracking)
-	// This is required because FormatResponseForParsing needs the method descriptor and formatter
-	// to properly parse the binary protobuf response into JSON for block extraction.
-	// The descriptor comes from the connection's cache. For a JSON request it is there, because
-	// the send resolved it. A binary request goes out without one (invokeRaw), and
-	// relayInnerDirect's streaming check does not wait for it either: it is cached once the
-	// warm-up sweep, a JSON request on the same service (the endpoint poller) or the background
-	// lookup an earlier relay started has resolved it. Until then, and on a node without working
-	// reflection, a binary reply's block is not extracted.
+	// Extract the reply's block height (QoS sync tracking). Parsing the binary protobuf reply into
+	// JSON needs the method's descriptor and a formatter built from it. The descriptor comes from
+	// the connection's cache. For a JSON request it is there, because the send resolved it. A
+	// binary request goes out without one (invokeRaw), and relayInnerDirect's streaming check does
+	// not wait for it either: it is cached once the warm-up sweep, a JSON request on the same
+	// service (the endpoint poller) or the background lookup an earlier relay started has resolved
+	// it. Until then, and on a node without working reflection, a binary reply's block is not
+	// extracted.
+	//
+	// The reply is parsed on a copy of the request's message that carries this connection's
+	// descriptor (WithParsingData). A request answered by several providers at once shares the
+	// message across its relay goroutines, so writing the descriptor onto it here was a data race
+	// (MAG-5680).
+	var latestBlockFromResponse int64
 	if descriptorProvider, ok := d.directConnection.(routersession.GRPCDescriptorProvider); ok {
 		if methodDesc := descriptorProvider.GetCachedMethodDescriptor(methodPath); methodDesc != nil {
-			formatter := createGRPCFormatter(methodDesc)
-			grpcMessage.SetParsingData(methodDesc, formatter)
+			parsing := grpcMessage.WithParsingData(methodDesc, createGRPCFormatter(methodDesc))
+			latestBlockFromResponse = extractBlockHeightFromGRPCResponse(response.Data, chainMessage, parsing)
 		}
 	}
-
-	// Extract block height from gRPC response using spec-driven parsing (for QoS sync tracking)
-	latestBlockFromResponse := extractBlockHeightFromGRPCResponse(response.Data, chainMessage)
 
 	// Build result with response metadata
 	providerAddress := d.upstreamName()

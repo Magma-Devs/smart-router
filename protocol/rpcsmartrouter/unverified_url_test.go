@@ -162,7 +162,9 @@ func TestUnverifiedURL_ACrossValidatedRequestIsNeverLentAHeldURL(t *testing.T) {
 
 			response := relayGetCodeAnyStatus(t, server, "latest", crossValidated)
 			if tc.hold {
-				require.Equal(t, http.StatusInternalServerError, response.StatusCode)
+				// Cross-validation that cannot be staffed is the router's 503 NO_PROVIDERS (MAG-5247, as REST
+				// since MAG-5255); the relay's own result carries 500.
+				require.Equal(t, http.StatusServiceUnavailable, response.StatusCode)
 				require.Equal(t, common.CrossValidationReasonInsufficientCapacity, response.Header.Get(common.CROSS_VALIDATION_FAILURE_REASON_HEADER))
 				require.Equal(t, before, getCodeHits(u, held+upArchive), "the held url was not asked")
 				assert.Never(t, func() bool { return cache.emptyCodeWrites() > 0 }, capTestNoWriteWindow, 20*time.Millisecond, "nothing is cached")
@@ -423,6 +425,10 @@ func TestBoot_AHeldURLLogsNoErrorWhileHeld(t *testing.T) {
 	first, _ := startChainNode(t, false)
 	second, _ := startChainNode(t, false)
 	captured := &lockedLog{}
+	// The lookups' failures are logged at debug, and the level is process-wide: another test of this
+	// binary (a command's --log-level) can leave it at info. So it is set here for the capture.
+	utils.SetGlobalLoggingLevel("trace")
+	t.Cleanup(func() { utils.SetGlobalLoggingLevel("debug") }) // utils' package default
 	t.Cleanup(utils.SetStdLogger(zerolog.New(captured).Level(zerolog.TraceLevel)))
 	server := bootEndpoint(t, "GRPCHELD", "grpc", heldSpecFile(t), []*routersession.RPCStaticProviderEndpoint{
 		{Name: "primary-1", ChainID: "GRPCHELD", ApiInterface: "grpc", NodeUrls: []common.NodeUrl{first}},

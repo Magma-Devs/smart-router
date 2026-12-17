@@ -71,7 +71,7 @@ func TestReverificationCountsItsErrorsAsReverify(t *testing.T) {
 	t.Run("the epoch pass", func(t *testing.T) {
 		rig, _ := setup(t)
 		counted := captureCountedErrors(t)
-		rig.rpsr.updateEpoch(context.Background(), rig.rpsr.epochTimer.GetCurrentEpoch())
+		rig.rpsr.verifyAndUpdateEpochForTest(context.Background(), rig.rpsr.epochTimer.GetCurrentEpoch())
 		requireCountedAs(t, counted(), common.ErrorSourceReverify)
 	})
 	t.Run("a retry of a paired provider", func(t *testing.T) {
