@@ -592,15 +592,7 @@ var (
 // spec it loads, so a chain that adds EVM JSON-RPC in lava-specs reads the EVM node software's rows
 // from then on, with no list to update.
 func RegisterEVMJSONRPCChain(spec spectypes.Spec) {
-	serves := false
-	for _, collection := range spec.ApiCollections {
-		if !collection.Enabled || collection.CollectionData.ApiInterface != spectypes.APIInterfaceJsonRPC {
-			continue
-		}
-		for _, api := range collection.Apis {
-			serves = serves || (api.Enabled && api.Name == evmJSONRPCWriteMethod)
-		}
-	}
+	serves := servesEVMJSONRPC(spec)
 
 	evmJSONRPCChainsWriteMu.Lock()
 	defer evmJSONRPCChainsWriteMu.Unlock()
@@ -610,6 +602,22 @@ func RegisterEVMJSONRPCChain(spec spectypes.Spec) {
 	}
 	chains[spec.Index] = serves
 	evmJSONRPCChains.Store(&chains)
+}
+
+// servesEVMJSONRPC is whether spec enables eth_sendRawTransaction in an enabled JSON-RPC collection:
+// what RegisterEVMJSONRPCChain records for the chain.
+func servesEVMJSONRPC(spec spectypes.Spec) bool {
+	for _, collection := range spec.ApiCollections {
+		if !collection.Enabled || collection.CollectionData.ApiInterface != spectypes.APIInterfaceJsonRPC {
+			continue
+		}
+		for _, api := range collection.Apis {
+			if api.Enabled && api.Name == evmJSONRPCWriteMethod {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ---------------------------------------------------------------------------
