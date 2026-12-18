@@ -62,10 +62,21 @@ type SmartRouterMetricsManager struct {
 	endpointInternalOperations     *prometheus.CounterVec // rpc_endpoint_internal_operations_total
 	routerGRPCRequestBlockUnread   *prometheus.CounterVec // smartrouter_grpc_request_block_unread_total
 
+	// The router's connections to its providers (EndpointConnections)
+	endpointConnectionsOpened  *prometheus.CounterVec   // rpc_endpoint_connections_opened_total {..., transport}
+	endpointConnectionFailures *prometheus.CounterVec   // rpc_endpoint_connection_failures_total {..., transport, stage}
+	endpointConnectionSetup    *prometheus.HistogramVec // rpc_endpoint_connection_setup_milliseconds {..., transport, stage}
+	endpointHTTPRequests       *prometheus.CounterVec   // rpc_endpoint_http_requests_total {..., connection}
+
 	// Router-scoped metrics (labels: spec, apiInterface, function)
 	routerTotalRelaysServiced *prometheus.CounterVec   // smartrouter_total_relays_serviced
 	routerTotalErrored        *prometheus.CounterVec   // smartrouter_total_errored
 	routerEndToEndLatency     *prometheus.HistogramVec // smartrouter_end_to_end_latency_milliseconds
+	routerOwnLatency          *prometheus.HistogramVec // smartrouter_own_latency_milliseconds {spec, apiInterface, served_from}
+	requestSize               *prometheus.HistogramVec // smartrouter_request_size_bytes {spec, apiInterface}
+	replySize                 *prometheus.HistogramVec // smartrouter_reply_size_bytes {spec, apiInterface}
+	requestBytes              *prometheus.CounterVec   // smartrouter_request_bytes_total {spec, apiInterface, method}
+	replyBytes                *prometheus.CounterVec   // smartrouter_reply_bytes_total {spec, apiInterface, method}
 
 	// Router-scoped scalar metrics (no labels)
 	routerOverallHealth          prometheus.Gauge
@@ -90,6 +101,7 @@ type SmartRouterMetricsManager struct {
 	crossValidationProviderDisagreementsTotalMetric *prometheus.CounterVec // smartrouter_cross_validation_provider_disagreements_total {spec, apiInterface, method, provider_address}
 	crossValidationMismatchTotalMetric              *prometheus.CounterVec // smartrouter_cross_validation_mismatch_total {spec, apiInterface, method, group, finality} — bounded alerting surface
 	crossValidationFailuresTotalMetric              *prometheus.CounterVec // smartrouter_cross_validation_failures_total {spec, apiInterface, method, reason} — bounded by the CrossValidationReason* enum
+	crossValidationContainedTotalMetric             *prometheus.CounterVec // smartrouter_cross_validation_contained_agreement_total {spec, apiInterface, method} — a consensus no response hash reached, formed by the providers that contain the delivered reply
 	crossValidationStragglerTotalMetric             *prometheus.CounterVec // smartrouter_cross_validation_straggler_total {spec, apiInterface, method, outcome} — bounded by the CrossValidationStragglerOutcome* enum
 	crossValidationRecordDroppedTotalMetric         *prometheus.CounterVec // smartrouter_cross_validation_record_dropped_total {spec, apiInterface} — the async compliance-record write queue was full; the same gap is independently visible as a hole in the record Seq sequence itself (MAG-2787)
 
@@ -462,6 +474,31 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 	}, endpointFunctionLabels), PanicOnRegisterFailure, AliasMethod)
 
 	// =========================================================================
+	// The router's connections to its providers (EndpointConnections)
+	// =========================================================================
+
+	endpointTransportLabels := []string{"spec", "apiInterface", "endpoint_id", "transport"}
+	endpointConnStageLabels := []string{"spec", "apiInterface", "endpoint_id", "transport", "stage"}
+
+	m.endpointConnectionsOpened = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "rpc_endpoint_connections_opened_total",
+		Help: "Connections the router opened to this RPC endpoint, by transport (http, websocket, grpc), each counted once its TCP connect is done, and its TLS handshake where the url uses TLS.",
+	}, endpointTransportLabels))
+	m.endpointConnectionFailures = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "rpc_endpoint_connection_failures_total",
+		Help: "Connections to this RPC endpoint that failed to open, by transport and the stage that failed: dial (name lookup and TCP connect), tls, or handshake (the WebSocket upgrade, or gRPC's HTTP/2 preface). A connection the router gave up on is not counted.",
+	}, endpointConnStageLabels))
+	m.endpointConnectionSetup = registerOrReuse(registerer, prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "rpc_endpoint_connection_setup_milliseconds",
+		Help:    "How long opening a connection to this RPC endpoint took in milliseconds, by transport and stage: dial (name lookup and TCP connect) or tls (the TLS handshake). Only a stage that succeeded is observed.",
+		Buckets: latencyBuckets,
+	}, endpointConnStageLabels))
+	m.endpointHTTPRequests = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "rpc_endpoint_http_requests_total",
+		Help: "HTTP requests the router sent to this RPC endpoint, relays and its own block polls alike, by the connection each was sent on: new (the request waited for it to open) or reused (it was open already).",
+	}, append(append([]string{}, endpointLabels...), "connection")))
+
+	// =========================================================================
 	// Router-scoped metrics (smartrouter_*)
 	// labels: spec, apiInterface, function  — aggregate with sum by to drop function
 	// =========================================================================
@@ -483,6 +520,33 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 		Help:    "Distribution of end-to-end relay latency across all endpoints on the smart router by function in milliseconds. Use histogram_quantile() for percentiles.",
 		Buckets: latencyBuckets,
 	}, routerFunctionLabels), PanicOnRegisterFailure, AliasMethod)
+
+	m.routerOwnLatency = registerOrReuse(registerer, prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "smartrouter_own_latency_milliseconds",
+		Help:    "The part of each client request's time that is the router's own in milliseconds: its time without the time at least one provider was being waited on. By what served the reply: provider, cache, or none when no reply was served.",
+		Buckets: ownLatencyBuckets,
+	}, []string{"spec", "apiInterface", "served_from"}))
+
+	sizeLabels := []string{"spec", "apiInterface"}
+	methodBytesLabels := []string{"spec", "apiInterface", "method"}
+	m.requestSize = registerOrReuse(registerer, prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "smartrouter_request_size_bytes",
+		Help:    "Body size in bytes of each client request the router parsed, a batch as one.",
+		Buckets: messageBytesBuckets,
+	}, sizeLabels))
+	m.replySize = registerOrReuse(registerer, prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "smartrouter_reply_size_bytes",
+		Help:    "Body size in bytes of each reply served to a client request, from a provider or the cache, before it is compressed for the client.",
+		Buckets: messageBytesBuckets,
+	}, sizeLabels))
+	m.requestBytes = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "smartrouter_request_bytes_total",
+		Help: "Bytes of client request bodies, by method: the sum of smartrouter_request_size_bytes, split by method.",
+	}, methodBytesLabels))
+	m.replyBytes = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "smartrouter_reply_bytes_total",
+		Help: "Bytes of reply bodies served to client requests, by method: the sum of smartrouter_reply_size_bytes, split by method.",
+	}, methodBytesLabels))
 
 	m.routerOverallHealth = registerOrReuse(registerer, prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "smartrouter_overall_health",
@@ -602,6 +666,13 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 		Name: "smartrouter_cross_validation_straggler_total",
 		Help: "Cross-validation straggler resolutions (responses that arrived after the quorum early-exit reply), by outcome (agreed, disagreed, node-error, protocol-error, not-received). Bounded — the outcome set is a closed enum.",
 	}, []string{"spec", "apiInterface", "method", "outcome"}))
+	// A consensus that no response hash reached: the delivered reply is one that enough providers
+	// contain in full (they carry fields it does not). A rising rate on a chain names providers whose
+	// replies differ in shape there.
+	m.crossValidationContainedTotalMetric = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "smartrouter_cross_validation_contained_agreement_total",
+		Help: "Successful cross-validations that no response hash reached: the delivered reply is one that enough providers contain in full, while they carry fields it does not.",
+	}, []string{"spec", "apiInterface", "method"}))
 	// The structured compliance record (MAG-2787) is written off an async, bounded queue so a slow or
 	// unavailable log pipeline can never fail a relay. A full queue drops the record rather than
 	// blocking; this counter makes that drop visible without needing to notice a gap in the record's
@@ -1538,6 +1609,37 @@ func (m *SmartRouterMetricsManager) RecordRouterEndToEndLatency(spec, apiInterfa
 // These are called from rpcsmartrouter_server.go during relay processing
 // =============================================================================
 
+// What served a client request's reply: the served_from label of smartrouter_own_latency_milliseconds.
+const (
+	ServedFromProvider = "provider"
+	ServedFromCache    = "cache"
+	ServedFromNone     = "none"
+)
+
+// RecordOwnLatency observes the router's own part of one client request's time.
+func (m *SmartRouterMetricsManager) RecordOwnLatency(spec, apiInterface, servedFrom string, own time.Duration) {
+	if m == nil {
+		return
+	}
+	observeHistogram(m.routerOwnLatency, milliseconds(max(own, 0)), spec, apiInterface, servedFrom)
+}
+
+// RecordRequestSize records how large one client request's body is, and its reply's. A negative
+// replyBytes is a request no reply was served for.
+func (m *SmartRouterMetricsManager) RecordRequestSize(spec, apiInterface, method string, requestBytes, replyBytes int) {
+	if m == nil {
+		return
+	}
+	method = m.normalizeMethodLabelFor(spec, apiInterface, method)
+	observeHistogram(m.requestSize, float64(requestBytes), spec, apiInterface)
+	m.requestBytes.WithLabelValues(spec, apiInterface, method).Add(float64(requestBytes))
+	if replyBytes < 0 {
+		return
+	}
+	observeHistogram(m.replySize, float64(replyBytes), spec, apiInterface)
+	m.replyBytes.WithLabelValues(spec, apiInterface, method).Add(float64(replyBytes))
+}
+
 // RecordDirectRelayStart records the start of an in-flight request
 func (m *SmartRouterMetricsManager) RecordDirectRelayStart(spec, apiInterface, endpointID, function string) {
 	if m == nil {
@@ -1970,6 +2072,15 @@ func (m *SmartRouterMetricsManager) SetCrossValidationStragglerMetric(chainId, a
 		return
 	}
 	incCounter(m.crossValidationStragglerTotalMetric, chainId, apiInterface, m.normalizeMethodLabelFor(chainId, apiInterface, method), outcome)
+}
+
+// SetCrossValidationContainedAgreementMetric records one successful cross-validation whose consensus
+// no response hash reached: the delivered reply is one that enough providers contain in full.
+func (m *SmartRouterMetricsManager) SetCrossValidationContainedAgreementMetric(chainId, apiInterface, method string) {
+	if m == nil {
+		return
+	}
+	incCounter(m.crossValidationContainedTotalMetric, chainId, apiInterface, m.normalizeMethodLabelFor(chainId, apiInterface, method))
 }
 
 // SetCrossValidationRecordDroppedMetric records one structured compliance record (MAG-2787) lost

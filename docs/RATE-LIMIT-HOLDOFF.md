@@ -60,7 +60,8 @@ another registry, and tests use `NewRegistry` or the jitter-free `NewRegistryWit
   its row in the consumer map). A probe or re-verify that got no answer (timeout, refused or
   reset connection) clears nothing either.
 - **Internal only.** The registry and the Retry-After values drive internal retry and
-  scheduling decisions. Nothing here is surfaced to the customer.
+  scheduling decisions. Nothing here is surfaced to the customer: a forwarded 429 carries the
+  node's own `Retry-After` as it came, never the hold-off the registry computed.
 - **A batch of reads refused for rate may be sent again; a write never is.** When every
   failure so far was a rate limit, the retry policy sends a batch of reads again even with
   batch retries off: the upstream refused before executing anything. The normal retry limits
@@ -75,11 +76,16 @@ another registry, and tests use `NewRegistry` or the jitter-free `NewRegistryWit
   to look it up before signing a new one. A GraphQL write's is unknown too (MAG-5122).
 - **A fully capped chain answers with the node's own 429.** When every attempt was refused
   for rate, the client gets the upstream's 429 and its body as is, as for any other answer a
-  node gave (MAG-4481; it was a router-made 503 before). The node's Retry-After is not passed
-  on (that stays internal). Next to another upstream's error status the answers rank by kind
+  node gave (MAG-4481; it was a router-made 503 before), with the node's `Retry-After` as it
+  came (Part I R-K; MAG-6466). Next to another upstream's error status the answers rank by kind
   (Part I R-K, MAG-5232): a 503 beside two 429s is the 503, and a 429 beside a 401, 402 or 403
   is the 429. A refusal that carries no node status to forward (a 429 on
-  a WebSocket handshake, a gRPC RESOURCE_EXHAUSTED) is answered with a plain 429. A server's
+  a WebSocket handshake, a gRPC RESOURCE_EXHAUSTED) is answered with a plain 429. A node's 429
+  whose body is in a content coding the router cannot decode still holds the endpoint off, and it
+  goes back as the node's 429 with its `Retry-After` and no body: the router cannot mask the body
+  (Part I R-A), and it does not answer for the node's throttle with a status of its own. A
+  WebSocket frame, which has no status, carries the router's `NO_PROVIDER_ANSWER` error in its
+  place (MAG-6466). A server's
   HTTP/2 ENHANCE_YOUR_CALM is not such a refusal: it carries no status and is no typed 429, so a
   read every attempt of which it cut off is answered as one no provider answered
   (`NO_PROVIDER_ANSWER`: 502 on JSON-RPC, Tendermint RPC and REST, `UNAVAILABLE` on gRPC since

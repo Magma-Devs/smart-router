@@ -753,8 +753,9 @@ func (noAttempt) GetCrossValidationQueriedProviders() []string { return nil }
 func (noAttempt) GetUsedProviders() *routersession.UsedProviders {
 	return routersession.NewUsedProviders(nil)
 }
-func (noAttempt) NodeErrors() []common.RelayResult { return nil }
-func (noAttempt) GetDegradedExtensions() []string  { return nil }
+func (noAttempt) NodeErrors() []common.RelayResult                        { return nil }
+func (noAttempt) GetDegradedExtensions() []string                         { return nil }
+func (noAttempt) CrossValidationAgrees([32]byte, common.RelayResult) bool { return false }
 
 // readInBatchReply is the router's code and sentence for a read in a batch that holds a write, when
 // no provider served the batch: the not-sent write's router error, or NO_PROVIDER_ANSWER when the

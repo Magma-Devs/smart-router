@@ -147,8 +147,12 @@ type relayEndAttempt struct {
 	contentHash [32]byte // the success's ResponseHash, zero when nothing was hashed
 	statusCode  int      // the reply's HTTP status, which a GraphQL write's rows read beside its body
 	statusBody  []byte   // the body of an upstream's error status on a transport attempt (a gateway's 503), read the same way
-	routerError *common.RouterError
-	transport   bool // a protocol error: no node reply came back
+	// unforwardable: the upstream's error status came with a body the router cannot decode, which no
+	// reply forwards, and the client got the router's own answer instead
+	// (routersession.HTTPStatusError.Forwardable; a 429 is forwarded whatever its body, MAG-6466).
+	unforwardable bool
+	routerError   *common.RouterError
+	transport     bool // a protocol error: no node reply came back
 	// redirectNotFollowed: the attempt ended on a redirect the REST sender did not follow
 	// (routersession.ErrRedirectNotFollowed). On a write it may have run (MAG-6236).
 	redirectNotFollowed bool
@@ -249,7 +253,10 @@ type relayEndCrossValidation struct {
 	answers            int
 	nodeErrors         int
 	mostAgreeing       int
-	reason             string // why the round failed, as the failure-reason reply header says; "" when it did not
+	// contained says the client got a reply no response hash agreed on: enough providers contain it
+	// in full (relaycore's containment rule), so answers of other hashes agreed with it as well.
+	contained bool
+	reason    string // why the round failed, as the failure-reason reply header says; "" when it did not
 }
 
 func (cv *relayEndCrossValidation) MarshalZerologObject(event *zerolog.Event) {
@@ -263,8 +270,11 @@ func (cv *relayEndCrossValidation) MarshalZerologObject(event *zerolog.Event) {
 	event.Int("asked", cv.asked).
 		Int("answers", cv.answers).
 		Int("node_errors", cv.nodeErrors).
-		Int("most_agreeing", cv.mostAgreeing).
-		Str("reason", cv.reason)
+		Int("most_agreeing", cv.mostAgreeing)
+	if cv.contained {
+		event.Bool("contained", true)
+	}
+	event.Str("reason", cv.reason)
 }
 
 // relayEndCrossValidationOf reads a cross-validated relay's rule and round off its processor; nil for
@@ -299,6 +309,7 @@ func relayEndCrossValidationOf(processor *relaycore.RelayProcessor, result *comm
 		nodeErrors:         len(nodeErrors),
 		mostAgreeing:       mostAgreeing,
 	}
+	cv.contained = !failed && result != nil && result.CrossValidationContained
 	if failed {
 		if result != nil {
 			cv.reason = result.CrossValidationFailureReason
@@ -392,6 +403,7 @@ type relayEndInput struct {
 	cause           error               // the error the relay's processing ended with
 	start           time.Time
 	dappID          string // the customer id of a request that has no protocol message
+	providers       *providerWait
 	// parseRefused marks a request the router refused while it parsed it (ParseRelay): what the
 	// caller sent does not read as a request of the chain's spec, refused (REQUEST_REFUSED, MAG-5250).
 	parseRefused bool
@@ -406,8 +418,34 @@ var _ chainlib.RelayRejectionReporter = (*RPCSmartRouterServer)(nil)
 // (customerOutcomeOf).
 func (rpcss *RPCSmartRouterServer) writeRelayEnd(ctx context.Context, in relayEndInput) customerOutcome {
 	end := rpcss.buildRelayEnd(ctx, in)
+	rpcss.countRequestSize(in.protocolMessage, end)
+	if in.providers != nil {
+		rpcss.countOwnLatency(end, in.providers.stop(in.start.Add(end.latency)))
+	}
 	emitRelayEnd(end)
 	return end.clientOutcome
+}
+
+// countRequestSize records how large a client's request and its reply are, as the event says, under
+// the method the other metric families name it by. A request that did not parse has no method and is
+// not counted, and a relay no reply was served for has no reply to measure.
+func (rpcss *RPCSmartRouterServer) countRequestSize(protocolMessage chainlib.ProtocolMessage, end *relayEnd) {
+	if protocolMessage == nil || protocolMessage.GetApi() == nil {
+		return
+	}
+	rpcss.smartRouterEndpointMetrics.RecordRequestSize(end.chain, end.apiInterface, protocolMessage.GetApi().GetName(), end.requestBytes, end.replyBytes)
+}
+
+// countOwnLatency records the part of a relay's time it waited on no provider.
+func (rpcss *RPCSmartRouterServer) countOwnLatency(end *relayEnd, onProviders time.Duration) {
+	servedFrom := metrics.ServedFromProvider
+	switch {
+	case !end.hasReply:
+		servedFrom = metrics.ServedFromNone
+	case end.servedBy == relayEndCachedUpstream:
+		servedFrom = metrics.ServedFromCache
+	}
+	rpcss.smartRouterEndpointMetrics.RecordOwnLatency(end.chain, end.apiInterface, servedFrom, end.latency-onProviders)
 }
 
 // ReportRejectedRelay writes the relay_end of a request a listener parsed itself and could not hand
@@ -997,6 +1035,7 @@ func relayEndProtocolErrorAttempt(protocolError relaycore.RelayError, ranOutOfRo
 	if errors.As(protocolError.Err, &httpErr) {
 		attempt.statusCode = httpErr.StatusCode
 		attempt.statusBody = httpErr.Body
+		attempt.unforwardable = !httpErr.Forwardable()
 	}
 	attempt.redirectNotFollowed = errors.Is(protocolError.Err, routersession.ErrRedirectNotFollowed)
 	// The router gave up on the request before it reached the upstream (requestNeverSent): no

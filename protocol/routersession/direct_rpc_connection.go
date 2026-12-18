@@ -504,6 +504,15 @@ type HTTPDirectRPCConnection struct {
 	// lastConnRetire is when a streak last armed retireConn, in Unix
 	// nanoseconds (0: never). See minConnRetireInterval.
 	lastConnRetire atomic.Int64
+
+	// observer is told about the connections this url's requests open and use; nil for none.
+	observer common.UpstreamConnObserver
+}
+
+// SetConnObserver gives the connection what is told about its upstream connections. Call it before
+// the connection is used.
+func (h *HTTPDirectRPCConnection) SetConnObserver(observer common.UpstreamConnObserver) {
+	h.observer = observer
 }
 
 // consecutive5xxBeforeConnRetire is how many 5xx replies in a row, with nothing
@@ -613,6 +622,9 @@ type WebSocketDirectRPCConnection struct {
 	// set after construction instead of threading chain identity through every constructor call.
 	xrplWebSocketFlattening bool
 
+	// observer is told about the connections this url's client opens; nil for none.
+	observer common.UpstreamConnObserver
+
 	mu     sync.Mutex
 	client *rpcclient.Client // lazily dialed on first SendRequest, then cached
 	closed bool              // set by Close(); prevents re-dialing a closed connection
@@ -649,6 +661,9 @@ type WebSocketDirectRPCConnection struct {
 // ErrGRPCConnectionClosed.
 type GRPCDirectRPCConnection struct {
 	nodeUrl common.NodeUrl
+
+	// observer is told about the connections this url's pool opens; nil for none.
+	observer common.UpstreamConnObserver
 
 	// Connection pooling
 	connector grpcConnectorInterface
@@ -785,6 +800,12 @@ func newGRPCDirectRPCConnection(nodeUrl common.NodeUrl) *GRPCDirectRPCConnection
 	return g
 }
 
+// SetConnObserver gives the connection what is told about its upstream connections. Call it before
+// the connection is used.
+func (g *GRPCDirectRPCConnection) SetConnObserver(observer common.UpstreamConnObserver) {
+	g.observer = observer
+}
+
 // borrowConn lends a pooled client to a descriptor lookup or a reflection query:
 // checked out under connMu, so Close cannot swap the connector out from under the
 // checkout, and handed back through the same connector. ErrGRPCConnectionClosed
@@ -816,9 +837,9 @@ type grpcConnectorFactory func(lifetimeCtx, dialCtx context.Context, nConns uint
 // on failure: returning the (*GRPCConnector)(nil) that NewGRPCConnectorFor hands back
 // alongside an error would produce a non-nil interface holding a nil pointer, and
 // every downstream nil check would silently pass.
-func newGRPCConnectorFor(configuredURL string) grpcConnectorFactory {
+func newGRPCConnectorFor(configuredURL string, observer common.UpstreamConnObserver) grpcConnectorFactory {
 	return func(lifetimeCtx, dialCtx context.Context, nConns uint, nodeUrl common.NodeUrl) (grpcConnectorInterface, error) {
-		connector, err := chainproxy.NewGRPCConnectorFor(lifetimeCtx, dialCtx, nConns, nodeUrl, configuredURL)
+		connector, err := chainproxy.NewGRPCConnectorFor(lifetimeCtx, dialCtx, nConns, nodeUrl, configuredURL, observer)
 		if err != nil {
 			return nil, err
 		}
@@ -1198,12 +1219,15 @@ const maxPresizedResponseBytes = 32 << 20
 // body is read into one buffer of exactly that size (MAG-3845). io.ReadAll cannot know the
 // size, so it reads into a chain of growing buffers and then copies them all into a final one:
 // for a 5.9 MB Solana block that is 14.6 MB allocated and a full extra copy, against 5.9 MB and
-// none. A body with no announced length, or one above maxPresizedResponseBytes, still goes
-// through io.ReadAll. Read errors, including a body shorter than announced, come back as they
-// did before.
+// none. A body with no announced length goes through readUnsizedBody, and one announced above
+// maxPresizedResponseBytes through io.ReadAll. Read errors, including a body shorter than
+// announced, come back as they did before.
 func readResponseBody(resp *http.Response) ([]byte, error) {
 	size := resp.ContentLength
-	if size <= 0 || size > maxPresizedResponseBytes {
+	if size <= 0 {
+		return readUnsizedBody(resp.Body)
+	}
+	if size > maxPresizedResponseBytes {
 		return io.ReadAll(resp.Body)
 	}
 	// One spare byte, so a body of exactly the announced length reaches EOF without growing
@@ -1233,14 +1257,41 @@ type HTTPStatusError struct {
 	// front, "503 Service Unavailable" from another. It is for the client reply only and is kept out
 	// of Error(), see there. Empty when the producer had no status line.
 	Status string
-	Body   []byte
+	// Body is the upstream's body as the router reads it: decoded from the content codings its
+	// Content-Encoding names (NewHTTPStatusError), so every reading of it (the classification, the
+	// error records, the masking, the log) reads what the node wrote and not its encoded bytes
+	// (rulebook Part I R-A, MAG-6466). Nil when BodyUndecodable.
+	Body []byte
 	// ContentType is the upstream's Content-Type, so its body reaches the client labelled as the
 	// upstream labelled it (MAG-4481). Empty when the upstream sent none.
 	ContentType string
+	// ContentEncoding is the upstream's Content-Encoding, its lines joined as one list, when it names
+	// a coding other than identity: for the log, beside the body read decoded. Empty for a body sent in
+	// no coding, and for a lone gzip the transport inflated before anything read it
+	// (readHTTPResponseBody). A reply that forwards the body sends it decoded, without a
+	// Content-Encoding (MAG-6466).
+	ContentEncoding string
+	// BodyUndecodable is set when the body cannot be read (readNodeBody): ContentEncoding names a
+	// coding the router does not decode on a body that is not JSON as it came, or the body does not
+	// decode as it says, or its decode runs past maxDecodedBodyBytes. It can be neither read nor masked,
+	// so no reply forwards it.
+	BodyUndecodable bool
 	// RetryAfter is what a rate-limiting upstream asked for, or 0 when it sent no usable
 	// Retry-After. Read it through common.RetryAfterFrom rather than the field, so a caller
 	// works the same whichever path produced the error.
 	RetryAfter time.Duration
+	// RetryAfterHeader is the upstream's Retry-After as it sent it, for the reply that forwards its
+	// answer (rulebook Part I R-A: forwarded as is). Empty when it sent none.
+	RetryAfterHeader string
+}
+
+// Forwardable reports whether a reply may forward the upstream's answer: its status, and its body
+// when the router can read it. An answer whose body it cannot read (BodyUndecodable) is not forwarded,
+// but for a 429: the node's throttle goes back as the node's 429 with its Retry-After whatever its
+// body, the body dropped (rulebook Part I R-K: the router never stamps its own status over a node's
+// throttle; MAG-6466).
+func (e *HTTPStatusError) Forwardable() bool {
+	return !e.BodyUndecodable || e.StatusCode == http.StatusTooManyRequests
 }
 
 func (e *HTTPStatusError) Error() string {
@@ -1254,13 +1305,24 @@ func (e *HTTPStatusError) Error() string {
 	return fmt.Sprintf("HTTP %d", e.StatusCode)
 }
 
-// upstreamBodyLogCap bounds an upstream body logged as a field (MAG-4481).
+// upstreamBodyLogCap bounds an upstream's text logged as a field: its body (MAG-4481), and the
+// Content-Encoding it named (MAG-6466).
 const upstreamBodyLogCap = 256
+
+// upstreamLogCut is an upstream's text as a log field carries it: its first upstreamBodyLogCap
+// bytes, without a character the cut splits.
+func upstreamLogCut(text []byte) string {
+	if len(text) > upstreamBodyLogCap {
+		text = text[:upstreamBodyLogCap]
+	}
+	return strings.ToValidUTF8(string(text), "")
+}
 
 // UpstreamAnswerLogAttrs returns the upstream's own status line and body as log fields when err
 // carries an upstream answer, and nothing otherwise. Error() is canonical and carries neither
 // (see there), so a log line that wants them asks for them here. The body is cut at 256 bytes and
-// redacted, as any other log field.
+// redacted, as any other log field, and so is the Content-Encoding the upstream named: a header can
+// name any number of codings.
 func UpstreamAnswerLogAttrs(err error) []utils.Attribute {
 	return UpstreamAnswerLogAttrsLogged(err, nil)
 }
@@ -1281,13 +1343,15 @@ func UpstreamAnswerLogAttrsLogged(err error, logged func(string) string) []utils
 	if logged != nil {
 		body = []byte(logged(string(body)))
 	}
-	if len(body) > upstreamBodyLogCap {
-		body = body[:upstreamBodyLogCap]
-	}
-	return []utils.Attribute{
+	attrs := []utils.Attribute{
 		utils.LogAttr("upstream_status", status),
-		utils.LogAttr("upstream_body", utils.RedactSecrets(strings.ToValidUTF8(string(body), ""))),
+		utils.LogAttr("upstream_body", utils.RedactSecrets(upstreamLogCut(body))),
 	}
+	if httpErr.ContentEncoding != "" {
+		// The body above is the decoded one; empty when it could not be decoded.
+		attrs = append(attrs, utils.LogAttr("upstream_content_encoding", upstreamLogCut([]byte(httpErr.ContentEncoding))))
+	}
+	return attrs
 }
 
 // Unwrap presents a 429 as the shared rate-limit error, so errors.Is(err,
@@ -1300,18 +1364,26 @@ func (e *HTTPStatusError) Unwrap() error {
 	return &common.RateLimitedError{RetryAfter: e.RetryAfter}
 }
 
-// NewHTTPStatusError builds the error for a 4xx/5xx reply, with ContentType and RetryAfter read
-// from the reply's headers. Every producer goes through it, so the error reads the same whichever
-// path saw the status.
+// NewHTTPStatusError builds the error for a 4xx/5xx reply, with ContentType and the Retry-After read
+// from the reply's headers, and the body read by its Content-Encoding (readNodeBody, MAG-6466). Every
+// producer goes through it, so the error reads the same whichever path saw the status.
 func NewHTTPStatusError(statusCode int, status string, header map[string][]string, body []byte) *HTTPStatusError {
 	retryAfter, _ := common.ParseRetryAfter(header, time.Now())
-	return &HTTPStatusError{
-		StatusCode:  statusCode,
-		Status:      status,
-		Body:        body,
-		ContentType: http.Header(header).Get("Content-Type"),
-		RetryAfter:  retryAfter,
+	httpErr := &HTTPStatusError{
+		StatusCode:       statusCode,
+		Status:           status,
+		Body:             body,
+		ContentType:      http.Header(header).Get("Content-Type"),
+		RetryAfter:       retryAfter,
+		RetryAfterHeader: http.Header(header).Get("Retry-After"),
 	}
+	if len(contentCodings(header)) == 0 {
+		return httpErr
+	}
+	httpErr.ContentEncoding = strings.Join(http.Header(header).Values("Content-Encoding"), ", ")
+	decoded, reading := readNodeBody(header, body)
+	httpErr.Body, httpErr.BodyUndecodable = decoded, reading == readNothing
+	return httpErr
 }
 
 func (h *HTTPDirectRPCConnection) GetProtocol() DirectRPCProtocol {
@@ -1366,6 +1438,8 @@ func (h *HTTPDirectRPCConnection) do(
 	if body != nil {
 		bodyReader = bytes.NewReader(body)
 	}
+
+	ctx = common.WithHTTPConnTrace(ctx, h.observer, h.protocol == DirectRPCProtocolHTTPS)
 
 	// Apply auth path transformation (e.g., prepend /api/v1 if configured)
 	req, err := http.NewRequestWithContext(ctx, method, h.nodeUrl.AuthConfig.AddAuthPath(url), bodyReader)
@@ -1480,6 +1554,12 @@ func (w *WebSocketDirectRPCConnection) SendRequest(
 	return &DirectRPCResponse{Data: respBytes, StatusCode: http.StatusOK}, nil
 }
 
+// SetConnObserver gives the connection what is told about its upstream connections, the client's own
+// reconnects included. Call it before the connection is used.
+func (w *WebSocketDirectRPCConnection) SetConnObserver(observer common.UpstreamConnObserver) {
+	w.observer = observer
+}
+
 // SetXRPLWebSocketFlattening marks this connection as talking to an XRP Ledger node over
 // wss://, so SendRequest flattens a request's single params object to the message's top
 // level instead of sending it nested, as rippled's WebSocket API requires (MAG-5452).
@@ -1527,7 +1607,7 @@ func (w *WebSocketDirectRPCConnection) ensureClient(ctx context.Context) (*rpccl
 	}
 	endpoint := w.nodeUrl.AuthConfig.AddAuthPath(w.nodeUrl.Url)
 
-	client, err := rpcclient.DialWebsocket(ctx, endpoint, headers)
+	client, err := rpcclient.DialWebsocket(common.WithUpstreamConnObserver(ctx, w.observer), endpoint, headers)
 	if err != nil {
 		return nil, err
 	}
@@ -1844,7 +1924,7 @@ func (g *GRPCDirectRPCConnection) initialize(ctx context.Context) error {
 
 	newConnector := g.newConnector
 	if newConnector == nil {
-		newConnector = newGRPCConnectorFor(g.nodeUrl.Url)
+		newConnector = newGRPCConnectorFor(g.nodeUrl.Url, g.observer)
 	}
 	// The two contexts are the whole point of MAG-2808's second half:
 	//

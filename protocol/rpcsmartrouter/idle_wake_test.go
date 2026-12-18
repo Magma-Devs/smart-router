@@ -105,12 +105,26 @@ func TestAwaitWakeIfIdle_CapBoundsTheWait(t *testing.T) {
 	require.NoError(t, err)
 
 	wakeAt := time.Now().Add(2 * endpointstate.MinIdleAfter)
+	reqCtx, providers := withProviderWait(ctx)
 	started := time.Now()
-	rpcss.awaitWakeIfIdle(ctx, wakeAt)
+	rpcss.awaitWakeIfIdle(reqCtx, wakeAt)
 	elapsed := time.Since(started)
 	require.GreaterOrEqual(t, elapsed, wakeWaitCap, "the request waited for the burst")
 	require.Less(t, elapsed, wakeWaitCap+500*time.Millisecond, "...but no longer than the cap")
 	require.True(t, m.IdleSnapshot(time.Now()).WakeInProgress, "the burst outlives the request's wait")
+	require.GreaterOrEqual(t, providers.stop(time.Now()), wakeWaitCap,
+		"the hold waited on the burst's first poll: provider wait, not the router's own latency")
+}
+
+// TestAwaitWakeIfIdle_NoHoldIsNoProviderWait: a relay that is not held adds nothing to its
+// provider wait, so its whole time stays the router's own.
+func TestAwaitWakeIfIdle_NoHoldIsNoProviderWait(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rpcss := &RPCSmartRouterServer{endpointChainTrackerManager: idleWakeMonitor(t, ctx, false)}
+	reqCtx, providers := withProviderWait(ctx)
+	rpcss.awaitWakeIfIdle(reqCtx, time.Now()) // an active chain: no wake
+	require.Zero(t, providers.stop(time.Now()))
 }
 
 // TestAwaitWakeIfIdle_RespectsRequestContext: a client that is gone releases the wait at once.
