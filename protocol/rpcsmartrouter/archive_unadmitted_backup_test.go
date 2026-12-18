@@ -82,6 +82,7 @@ func bootEndpointRouter(t *testing.T, chainID, apiInterface, specPath string, pr
 	rpsr.reverifyInputs = make(map[string]*chainReverifyInputs)
 	endpoint := &routersession.RPCEndpoint{ChainID: chainID, ApiInterface: apiInterface, NetworkAddress: "127.0.0.1:0"}
 	metricsManager := metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{})
+	rpsr.smartRouterMetricsManager = metricsManager // as Start sets it, before any endpoint
 	logs, err := metrics.NewRPCConsumerLogs(metricsManager, nil, nil)
 	require.NoError(t, err)
 	options := &rpcSmartRouterStartOptions{

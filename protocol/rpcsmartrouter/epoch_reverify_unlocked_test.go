@@ -287,7 +287,7 @@ func newGatedRetryRig(t *testing.T, validate func(context.Context, *routersessio
 
 func (r *gatedRetryRig) retryFlaky(ctx context.Context) {
 	r.rpsr.retryPaired(ctx, r.chainKey, []*routersession.RPCStaticProviderEndpoint{r.flaky}, nil,
-		dueChecks{reverifyTierStatic: {r.flaky.Name: {chainlib.CheckID{}}}})
+		dueChecks{reverifyTierStatic: {r.flaky.Name: {chainlib.CheckID{}}}}, true)
 }
 
 func (r *gatedRetryRig) paired(name string) bool {

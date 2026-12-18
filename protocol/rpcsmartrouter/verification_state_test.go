@@ -369,8 +369,9 @@ func getVerificationDebugState(t *testing.T, rpsr *RPCSmartRouter) verificationD
 }
 
 // A retry /debug/verification lists by the check it re-runs also names the check its failure
-// was published under, when the two differ (MAG-5729). A url whose head read fails fails the
-// checks that measure from the head as latest-block: the gauge and the failing list name
+// was published under, when the two differ (MAG-5729). A url whose head read fails on a reply
+// that decides (its node does not know the method, Q156) fails the checks that measure from
+// the head as latest-block: the gauge and the failing list name
 // latest-block, and the retry re-runs pruning. Before, the endpoint listed a pruning retry
 // next to a latest-block failure, and nothing matched the two. A failure under the check's
 // own name, the archive check on a pruned node here, gets no failedAs.
@@ -378,7 +379,7 @@ func TestDebugVerification_ARetryNamesItsFailureAsTheGaugeDoes(t *testing.T) {
 	up := newFakeUpstreams(t)
 	headless := staticProvider("ETH1",
 		commonlib.NodeUrl{Url: up.httpURL("/fa/a/" + upArchive)},
-		commonlib.NodeUrl{Url: up.httpURL("/fa/b/" + upNoHead)},
+		commonlib.NodeUrl{Url: up.httpURL("/fa/b/" + upHeadUnknown)},
 	)
 	headless.Name = "headless"
 	pruned := staticProvider("ETH1", commonlib.NodeUrl{Url: up.httpURL("/fa/c/" + upPruned), Addons: []string{"archive"}})
@@ -389,7 +390,7 @@ func TestDebugVerification_ARetryNamesItsFailureAsTheGaugeDoes(t *testing.T) {
 	}
 	// Out of the pairing, as boot leaves a provider whose only url fails the head read: its
 	// retry keeps the verdicts of the pass that refused it.
-	gone := staticProvider("ETH1", commonlib.NodeUrl{Url: up.httpURL("/fa/d/" + upNoHead)})
+	gone := staticProvider("ETH1", commonlib.NodeUrl{Url: up.httpURL("/fa/d/" + upHeadUnknown)})
 	gone.Name = "gone"
 	_, err := validateProviderCollections(t.Context(), gone, rig.inputs.chainParser, 20*time.Second)
 	require.Error(t, err, "setup: a provider whose only url fails the head read is refused")
@@ -446,7 +447,7 @@ func TestDebugVerification_AProviderUnderTheDemoteGraceNamesItsFailureFromTheFai
 	graced.Name = "graced"
 	rig := newPairedRetryRig(t, graced)
 	// Its next pass finds the head read failing: as the same provider whose node lost its head.
-	headless := staticProvider("ETH1", commonlib.NodeUrl{Url: up.httpURL("/fg/b/" + upNoHead)})
+	headless := staticProvider("ETH1", commonlib.NodeUrl{Url: up.httpURL("/fg/b/" + upHeadUnknown)})
 	headless.Name = graced.Name
 	_, err := validateProviderCollections(t.Context(), headless, rig.inputs.chainParser, 20*time.Second)
 	require.Error(t, err, "setup: the pass fails the head read")

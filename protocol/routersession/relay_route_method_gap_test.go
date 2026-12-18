@@ -109,9 +109,10 @@ func TestMethodGap_ABackupWithNoUrlForTheMethodIsNotACandidate(t *testing.T) {
 	csm.lock.RUnlock()
 	require.Equal(t, []string{"plainbackup"}, balance)
 	require.ElementsMatch(t, []string{"callbackup", "plainbackup"}, call)
-	require.Equal(t, 1, csm.BackupCountForRequest("", nil, "eth_getBalance", ctx))
-	require.Equal(t, 2, csm.BackupCountForRequest("", nil, "eth_call", ctx))
-	require.Equal(t, 2, csm.BackupCountForRequest("", nil, "", ctx), "no method counts every backup")
+	guardCounts := func(method string) int { return csm.CrossValidationCountsForRequest("", nil, method, ctx).Backups }
+	require.Equal(t, 1, guardCounts("eth_getBalance"))
+	require.Equal(t, 2, guardCounts("eth_call"))
+	require.Equal(t, 2, guardCounts(""), "no method counts every backup")
 }
 
 // The capacity guard counts the primaries selection offers a request: one with no url for its method
@@ -129,12 +130,12 @@ func TestMethodGap_TheCapacityGuardCountsOnlyPrimariesWithAUrlForTheMethod(t *te
 	providers, groups = csm.ProviderAndGroupCountsForRequest("", nil, "eth_call", ctx)
 	require.Equal(t, 2, providers)
 	require.Equal(t, 2, groups)
-	require.Len(t, csm.GroupCountsForRequest("", nil, "eth_getBalance", ctx), 1)
-	require.Len(t, csm.GroupCountsForRequest("", nil, "eth_call", ctx), 2)
+	require.Equal(t, map[string]int{common.DefaultProviderGroup: 1}, csm.CrossValidationCountsForRequest("", nil, "eth_getBalance", ctx).PrimariesByGroup)
+	require.Equal(t, map[string]int{common.DefaultProviderGroup: 1, "eu": 1}, csm.CrossValidationCountsForRequest("", nil, "eth_call", ctx).PrimariesByGroup)
 }
 
 // ProvidersLackingURLForMethod counts each primary with no url for the method under its cross-validation
-// group, and one with no group label under the default group, as ProviderGroupAssignments counts it. The
+// group, and one with no group label under the default group, as ProviderGroupAssignmentsInRotation counts it. The
 // startup prediction subtracts these counts from that layout label by label (crossValidationShortfall),
 // so an unlabelled provider counted under "" was never subtracted, and a policy that only the providers
 // with a url for the method cannot meet went unpredicted.
@@ -145,7 +146,7 @@ func TestMethodGap_ProvidersLackingAUrlForTheMethodAreCountedByGroup(t *testing.
 	labelled.GroupLabel = "eu"
 	callBackup := urlPickProvider("callbackup", methodsEndpoint(t, "http://127.0.0.1:4", "", "eth_call"))
 	csm := lcCSM(t, []*ConsumerSessionsWithProvider{catchAll, unlabelled, labelled}, []*ConsumerSessionsWithProvider{callBackup})
-	require.Equal(t, map[string][]string{common.DefaultProviderGroup: {"catchall", "unlabelled"}, "eu": {"labelled"}}, csm.ProviderGroupAssignments(),
+	require.Equal(t, map[string][]string{common.DefaultProviderGroup: {"catchall", "unlabelled"}, "eu": {"labelled"}}, csm.ProviderGroupAssignmentsInRotation(),
 		"premise: the layout counts an unlabelled provider under the default group")
 
 	byGroup, backups := csm.ProvidersLackingURLForMethod("eth_getBalance", "", nil)

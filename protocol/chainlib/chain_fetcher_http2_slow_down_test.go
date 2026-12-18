@@ -76,16 +76,20 @@ func TestValidateReport_HeadReadHTTP2SlowDownThrottlesTheURL_MAG5866(t *testing.
 		})
 	}
 
-	// Any other GOAWAY is a connection reset, as before: the url is refused, and the read keeps its
-	// retries for a node that is still booting.
-	t.Run("a GOAWAY without ENHANCE_YOUR_CALM is still a failure", func(t *testing.T) {
+	// Any other GOAWAY is a connection reset, as before, not a rate limit: the read keeps its
+	// retries for a node that is still booting. A reset decided nothing about the node (Q156), so
+	// the checks measured from the head hold the url, as a route's last url, rather than refuse it
+	// (MAG-6424).
+	t.Run("a GOAWAY without ENHANCE_YOUR_CALM is no rate limit", func(t *testing.T) {
 		headErr := testutil.RealHTTP2SlowDown(t, func(framer *http2.Framer) { _ = framer.WriteGoAway(1, http2.ErrCodeNo, nil) })
 		require.False(t, IsRateLimitFailure(headErr), "%v", headErr)
 
 		results, heads, admissionErr := validateWithHeadError(t, headErr)
-		require.False(t, IsRateLimitFailure(admissionErr), "%v", admissionErr)
+		require.NoError(t, admissionErr, "the url is held, not refused")
 		require.Len(t, results, 1)
-		require.True(t, results[0].Refused)
+		require.False(t, results[0].Refused)
+		require.Empty(t, results[0].Throttled, "no rate limit")
+		require.NotEmpty(t, results[0].Undecided, "held until the checks pass: they decided nothing")
 		require.Greater(t, heads, int32(1), "a plain failure keeps the read's retries")
 	})
 }

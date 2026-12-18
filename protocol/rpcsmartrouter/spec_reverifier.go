@@ -24,7 +24,8 @@ var SpecReVerifyConcurrency = 5
 var SpecReVerifyAttemptTimeout = 30 * time.Second
 
 // reverifyDemoteThreshold counts consecutive actual failed passes before demoting
-// an active provider. Rate limits and checks a deadline cut off are inconclusive.
+// an active provider. Rate limits, checks a deadline cut off, and checks that decided
+// nothing (a 5xx, a timeout: Q156, MAG-6424) are inconclusive.
 // Endpoint health and failing-check retries run independently; session epochs never
 // advance this streak without a new verification (MAG-2445, MAG-2887).
 var reverifyDemoteThreshold = 2
@@ -423,7 +424,13 @@ func urlPassResults(inputs *chainReverifyInputs, result reverifyProbe, urls int,
 		switch {
 		case perURL:
 			r.throttle = pass.URLRateLimit(index)
-			r.answered = r.throttle == nil && common.DetectConnectionError(pass.URLRefusal(index)) == nil
+			// A url held for a check that decided nothing is no answer when that check met a
+			// transport failure or a timeout, as a url refused for one is not (MAG-6424).
+			cause := pass.URLRefusal(index)
+			if cause == nil {
+				cause = pass.URLHold(index)
+			}
+			r.answered = r.throttle == nil && common.DetectConnectionError(cause) == nil
 		case inputs.validateFn != nil:
 			r.answered = common.DetectConnectionError(err) == nil && !isRateLimitFailure(err)
 		}
@@ -484,7 +491,7 @@ func applyReverification(
 	if len(inputs.configuredFor(tier)) == 0 {
 		return fresh, nil, nil
 	}
-	return decideReverification(inputs, fresh, tier, epoch, probes, false)
+	return decideReverification(inputs, fresh, tier, epoch, probes, false, true)
 }
 
 // configuredFor is one tier's configured providers.
@@ -639,14 +646,16 @@ func failedReverification(inputs *chainReverifyInputs, tier reverifyTier, probes
 //
 // A probe that another pass overtook (chainReverifyInputs.superseded) is dropped, and
 // its provider is left as it is. With carry, so is every provider in fresh that was not
-// probed: a retry probes only the providers that are due.
+// probed: a retry probes only the providers that are due. With countAttempt false, a probe
+// that verified a provider whole does not push back the checks already waiting: a dark
+// pass's (retryPaired).
 func decideReverification(
 	inputs *chainReverifyInputs,
 	fresh map[uint64]*routersession.ConsumerSessionsWithProvider,
 	tier reverifyTier,
 	epoch uint64,
 	probes []reverifyProbe,
-	carry bool,
+	carry, countAttempt bool,
 ) (map[uint64]*routersession.ConsumerSessionsWithProvider, []*routersession.ConsumerSessionsWithProvider, []string) {
 	activeNames := byName(fresh)
 	healthyNames := make(map[string]struct{}, len(probes))
@@ -667,6 +676,11 @@ func decideReverification(
 		inputs.appliedVerdict(tier, p.Name, probe.started, probe.err)
 		decided = append(decided, probe)
 		if probe.err != nil || !probe.validated {
+			continue
+		}
+		if _, active := activeNames[p.Name]; !active && probe.admission.DecidedNothing() {
+			// Out of the pairing, and the pass decided nothing about it (Q156): it stays out as it
+			// was, and keeps the admission it had (MAG-6424).
 			continue
 		}
 		// Recording the fresh admission on every pass is what keeps a refusal from
@@ -708,6 +722,29 @@ func decideReverification(
 		p, err := probe.provider, probe.err
 		_, wasActive := activeNames[p.Name]
 		streakKey := tier.String() + "|" + p.Name
+		if err == nil && probe.validated && probe.admission.DecidedNothing() {
+			// Inconclusive, as a rate limit is: every url the provider serves from in this pass is
+			// held for a check that decided nothing (a 5xx, a timeout, a body that is not the
+			// protocol's shape), and a check like that changes nothing (Q156). The streak is left as
+			// it is, an active provider stays paired with its urls as they were (recordReverified),
+			// and an inactive one is not promoted on it. The checks are run again on the backoff
+			// (MAG-6424).
+			_, moved := admissionMoved[p.Name]
+			switch {
+			case wasActive && moved:
+				toAdmit = append(toAdmit, p)
+			case wasActive:
+				healthyNames[p.Name] = struct{}{}
+			}
+			utils.FormatWarning("re-verify: "+tier.String()+" checks decided nothing, treating as inconclusive", nil,
+				utils.LogAttr("chain", inputs.rpcEndpoint.ChainID),
+				utils.LogAttr("provider", p.Name),
+				utils.LogAttr("active", wasActive),
+				utils.LogAttr("consecutiveFailures", inputs.demoteFailStreak[streakKey]),
+			)
+			inputs.retries.reconcile(tier, p.Name, probe.ran, inputs.retriesOf(p, probe.admission, nil), heldOffUntil(inputs.rateLimitHoldoff, p, inputs.chainParser), countAttempt)
+			continue
+		}
 		if err == nil {
 			delete(inputs.demoteFailStreak, streakKey)
 			_, moved := admissionMoved[p.Name]
@@ -732,10 +769,10 @@ func decideReverification(
 			}
 			delete(inputs.lastPass, streakKey)
 			delete(inputs.configOnlyRefused, streakKey)
-			inputs.retries.reconcile(tier, p.Name, probe.ran, inputs.retriesOf(p, probe.admission, nil), heldOffUntil(inputs.rateLimitHoldoff, p, inputs.chainParser), true)
+			inputs.retries.reconcile(tier, p.Name, probe.ran, inputs.retriesOf(p, probe.admission, nil), heldOffUntil(inputs.rateLimitHoldoff, p, inputs.chainParser), countAttempt)
 			continue
 		}
-		inputs.rescheduleFailed(tier, p, probe.ran, probe.admission, err, true)
+		inputs.rescheduleFailed(tier, p, probe.ran, probe.admission, err, countAttempt)
 		if isRateLimitFailure(err) {
 			// Inconclusive, not failed: the upstream refused us for asking too fast and told
 			// us nothing about whether it can serve. Leave the streak untouched — advancing it
@@ -773,10 +810,15 @@ func decideReverification(
 		}
 
 		// Active and failing: demote only once the failure has persisted across
-		// reverifyDemoteThreshold consecutive passes (MAG-2445).
+		// reverifyDemoteThreshold consecutive passes (MAG-2445). A provider the last admission
+		// serves only as a route's last url, on urls held for checks that decided nothing, has no
+		// rotation for the grace to keep serving: a pass it fails on what it ran demotes it at once,
+		// as a held url's refusal is (recordReverified). Under the grace a node that came back on
+		// another chain kept answering the chain's clients for the passes it lasted (MAG-6424).
+		heldOnly := inputs.admissionFor != nil && inputs.admissionFor(p).ServesOnlyUndecided()
 		inputs.demoteFailStreak[streakKey]++
 		streak := inputs.demoteFailStreak[streakKey]
-		if streak < reverifyDemoteThreshold {
+		if streak < reverifyDemoteThreshold && !heldOnly {
 			healthyNames[p.Name] = struct{}{} // grace: stays paired this pass
 			utils.FormatEvent(utils.LOG_WARN, routersession.EventProviderReverified, "re-verify: active "+tier.String()+" failed but kept — under demote threshold", err,
 				append(reverifyLifecycleAttrs(inputs.rpcEndpoint, p.Name, tier, reverifyOutcomeKept),
@@ -789,6 +831,7 @@ func decideReverification(
 		utils.FormatEvent(utils.LOG_WARN, routersession.EventProviderReverified, "re-verify: demoting active "+tier.String(), err,
 			append(reverifyLifecycleAttrs(inputs.rpcEndpoint, p.Name, tier, reverifyOutcomeDemoted),
 				utils.LogAttr("consecutiveFailures", streak),
+				utils.LogAttr("servedOnlyHeldURLs", heldOnly),
 			)...)
 	}
 

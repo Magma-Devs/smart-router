@@ -282,8 +282,9 @@ func answeringStatus(t *testing.T, status int) string {
 
 // Each reason comes from where the check failed: a node that refuses the request with a 401 or a
 // 403 is unauthorized, one that fails it with a 500 is request_failed, and one that answers a debug
-// check with a JSON-RPC error is node_error. A url the config lists twice, as a base and an
-// archive entry, is asked twice and named once.
+// check with a JSON-RPC error is node_error. A 500 decided nothing about the node, so its url is
+// held and the provider admitted on it (rulebook Q156, MAG-6424). A url the config lists twice, as a
+// base and an archive entry, is asked twice and named once.
 func TestVerificationEnd_ReasonsAndAURLListedTwice(t *testing.T) {
 	up := newFakeUpstreams(t)
 	read := captureVerificationEnd(t)
@@ -301,13 +302,19 @@ func TestVerificationEnd_ReasonsAndAURLListedTwice(t *testing.T) {
 	require.Len(t, lines, 1)
 	event := decodeVerificationEnd(t, lines[0])
 
-	for id, reason := range map[string]string{"node-401": "unauthorized", "node-403": "unauthorized", "node-500": "request_failed"} {
+	for id, reason := range map[string]string{"node-401": "unauthorized", "node-403": "unauthorized"} {
 		refused := event.providerOf(t, id)
 		require.Equal(t, "refused", refused.Verdict, id)
 		require.Equal(t, "chain-id", *refused.RefusedBy, id)
 		require.Equal(t, reason, *refused.Reason, id)
 		require.Equal(t, reason, refused.checkOf(t, "chain-id", "", "").Reason, id)
 	}
+	held := event.providerOf(t, "node-500")
+	require.Equal(t, "admitted", held.Verdict)
+	require.Nil(t, held.RefusedBy)
+	require.Equal(t, []string{metrics.URLFingerprint(failing.NodeUrls[0].Url)}, held.URLsHeld)
+	require.Empty(t, held.URLsRefused)
+	require.Equal(t, "request_failed", held.checkOf(t, "chain-id", "", "").Reason)
 
 	debug := event.providerOf(t, "node-no-debug")
 	require.Equal(t, "admitted", debug.Verdict)

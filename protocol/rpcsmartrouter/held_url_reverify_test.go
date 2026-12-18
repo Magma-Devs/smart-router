@@ -95,11 +95,22 @@ func blockFile(t *testing.T) protoreflect.FileDescriptor {
 // without, it serves no reflection, and gives no definition of anything.
 func startBlockNode(t *testing.T, reflects bool, config common.GrpcConfig) common.NodeUrl {
 	t.Helper()
+	url, _ := startBlockNodeServer(t, reflects, config, nil)
+	return url
+}
+
+// startBlockNodeServer is startBlockNode that also returns the node's server, so a test can stop it
+// and take the node down. With fail set, the block method answers every request with fail.
+func startBlockNodeServer(t *testing.T, reflects bool, config common.GrpcConfig, fail error) (common.NodeUrl, *grpc.Server) {
+	t.Helper()
 	file := blockFile(t)
 	reply := file.Messages().ByName("GetLatestBlockResponse")
 	answer := func(decode func(any) error) (any, error) {
 		if err := decode(dynamicpb.NewMessage(file.Messages().ByName("GetLatestBlockRequest"))); err != nil {
 			return nil, err
+		}
+		if fail != nil {
+			return nil, fail
 		}
 		message := dynamicpb.NewMessage(reply)
 		message.Set(reply.Fields().ByName("height"), protoreflect.ValueOfInt64(blockNodeHeight))
@@ -131,7 +142,7 @@ func startBlockNode(t *testing.T, reflects bool, config common.GrpcConfig) commo
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
 	config.AllowInsecure = true
-	return common.NodeUrl{Url: "grpc://" + listener.Addr().String(), GrpcConfig: config}
+	return common.NodeUrl{Url: "grpc://" + listener.Addr().String(), GrpcConfig: config}, server
 }
 
 // protosetWithout writes a descriptor set that describes reflectedFile's services and not the
@@ -195,6 +206,49 @@ func TestBoot_AHeldURLIsVerifiedAgainOnceASiblingGivesTheDefinition(t *testing.T
 		"the silent node's connection reads the reflecting node's definition")
 	require.Nil(t, connectionAt(t, server, protoset.Url).GetCachedMethodDescriptor(heldCheckMethod),
 		"the protoset url's connection does not")
+}
+
+// A gRPC url held at boot, for want of a definition of the method its check calls (MAG-5134) or for a
+// check its node answered with a status that decided nothing (MAG-6424), stays held when its node is
+// down at a full re-verification pass. The pass cannot dial the url. That is a transport failure, which
+// decided nothing about the node (Q156), so the url keeps its state, as a url in rotation keeps its own
+// (TestReverification_AGRPCUrlThatCannotBeDialedKeepsItsState). Before MAG-6424, the url grace put it
+// into rotation although it could not be dialed.
+func TestReverifyChain_AHeldGRPCUrlWhoseNodeIsDownStaysHeld(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		reflects bool
+		protoset bool
+		fail     error
+	}{
+		{name: "held for want of a method definition", protoset: true},
+		{name: "held for a check that decided nothing", reflects: true, fail: status.Error(codes.Internal, "the node failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Before the boot: the deadlines are restored only after the router's context is
+			// cancelled, so a retry the router runs in the background never reads them mid-write.
+			shortenVerifyDeadlines(t, 3*time.Second)
+			config := common.GrpcConfig{}
+			if tc.protoset {
+				config = common.GrpcConfig{DescriptorSource: common.GrpcDescriptorSourceFile, DescriptorSetPath: protosetWithout(t)}
+			}
+			serving := startBlockNode(t, true, common.GrpcConfig{})
+			held, node := startBlockNodeServer(t, tc.reflects, config, tc.fail)
+			rpsr, server := bootEndpointRouter(t, "GRPCHELD", "grpc", heightCheckSpecFile(t), []*routersession.RPCStaticProviderEndpoint{
+				{Name: "P", ChainID: "GRPCHELD", ApiInterface: "grpc", NodeUrls: []common.NodeUrl{serving, held}},
+			}, nil, nil)
+			isHeld, found := heldEndpoint(server, held.Url)
+			require.True(t, found && isHeld, "setup: held at boot")
+
+			node.Stop()
+			rpsr.reverifyChain(t.Context(), (&routersession.RPCEndpoint{ChainID: "GRPCHELD", ApiInterface: "grpc"}).Key())
+			isHeld, found = heldEndpoint(server, held.Url)
+			require.True(t, found, "a pass that could not dial the url decided nothing: it is not refused")
+			require.True(t, isHeld, "still held: a route's last url, not in rotation")
+			isHeld, found = heldEndpoint(server, serving.Url)
+			require.True(t, found && !isHeld, "the url that passed stays in rotation")
+		})
+	}
 }
 
 // An add-on check that cannot run for want of a method definition costs that add-on alone (MAG-5134):

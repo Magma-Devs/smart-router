@@ -259,8 +259,10 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 	if len(cvResolver.PolicyRefs(listenEndpoint.ChainID, listenEndpoint.ApiInterface)) > 0 {
 		// The session manager holds only the primaries that passed boot verification, so the configured
 		// layout comes from the caller: judging the policy by the verified ones turned one node that was
-		// down at boot into an exit (MAG-3751).
-		advisory, cvStartupErr := validateCrossValidationFleet(cvResolver, chainParser, listenEndpoint.ChainID, listenEndpoint.ApiInterface, configuredProviderGroups, sessionManager.ProviderGroupAssignments())
+		// down at boot into an exit (MAG-3751). The verified layout is the primaries in rotation, as the
+		// request-time guard counts them: a primary admitted only on urls held for checks that decided
+		// nothing is asked only as a route's last url, and the guard leaves it out (MAG-6424).
+		advisory, cvStartupErr := validateCrossValidationFleet(cvResolver, chainParser, listenEndpoint.ChainID, listenEndpoint.ApiInterface, configuredProviderGroups, sessionManager.ProviderGroupAssignmentsInRotation())
 		if cvStartupErr != nil {
 			return cvStartupErr
 		}
@@ -269,7 +271,7 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 		// route of its own, counted by the request-time guard's rule (MAG-5857).
 		for _, shortfall := range crossValidationRouteShortfalls(cvResolver, listenEndpoint.ChainID, listenEndpoint.ApiInterface, sessionManager.ServedCollections(),
 			func(method, addon string, extensions []string) (map[string]int, int) {
-				return sessionManager.GroupCountsForRequest(addon, extensions, method, ctx), sessionManager.BackupCountForRequest(addon, extensions, method, ctx)
+				return sessionManager.InRotationCountsForRequest(addon, extensions, method, ctx)
 			}) {
 			shortfall.log(listenEndpoint.ChainID, listenEndpoint.ApiInterface)
 		}
@@ -697,8 +699,8 @@ func groupsBelowThreshold(groupSizes map[string]int, threshold int) []string {
 
 // validateCrossValidationFleet runs the startup cross-validation checks for an endpoint that has per-method
 // policies. configured maps each group label to the primaries the operator configured for the endpoint;
-// verified is the same map for the primaries that passed boot verification. Both fold an empty label into
-// common.DefaultProviderGroup.
+// verified is the same map for the primaries that passed boot verification and are in rotation (not one
+// admitted only on held urls, MAG-6424). Both fold an empty label into common.DefaultProviderGroup.
 //
 // Whether a policy can EVER be met is a question about the configuration, so the guards in
 // validateCrossValidationStartup run against the configured layout, and an error from them stops the
@@ -723,7 +725,8 @@ func validateCrossValidationFleet(resolver *CrossValidationPolicyResolver, chain
 	// yields (a min-groups policy is only as good as the group spread of the fleet). distinctGroups,
 	// groupSizes and groupAssignments describe the primaries that passed verification and are serving, as
 	// they did before MAG-3751 (scripts/pre_setups/init_smartrouter_cv_demo.sh reads distinctGroups to prove
-	// its fleet verified); the configured* fields describe the layout the startup guards judged.
+	// its fleet verified): in rotation, so not a primary admitted only on urls held for checks that decided
+	// nothing (MAG-6424). The configured* fields describe the layout the startup guards judged.
 	//
 	// policies and methods count only this endpoint's own policies (PolicyRefs). Each method is named with its
 	// position in cross-validation.policies: the log redactor mistakes a gRPC method name for a url and prints
@@ -774,8 +777,8 @@ type crossValidationFleetAdvisory struct {
 	// configuredShort is true when the CONFIGURED primaries fall short as well, so re-admitting the
 	// unavailable ones cannot close the gap: the policy or the fleet has to change.
 	configuredShort bool
-	// unavailable names the configured primaries that failed boot verification, sorted; empty when every
-	// primary verified.
+	// unavailable names the configured primaries that failed boot verification, or that it admitted only
+	// on urls held out of rotation, sorted; empty when every primary verified into rotation.
 	unavailable                    []string
 	configuredSizes, verifiedSizes map[string]int
 }
@@ -941,7 +944,8 @@ func (s crossValidationRouteShortfall) log(chainID, apiInterface string) {
 
 // staticProviderGroupAssignments maps configured providers onto their cross-validation groups (label ->
 // sorted provider names). It folds an empty label into common.DefaultProviderGroup the way the session
-// manager's ProviderGroupAssignments does, so the configured and verified layouts compare label for label.
+// manager's ProviderGroupAssignmentsInRotation does, so the configured and verified layouts compare label
+// for label.
 func staticProviderGroupAssignments(providers []*routersession.RPCStaticProviderEndpoint) map[string][]string {
 	assignments := make(map[string][]string)
 	for _, provider := range providers {

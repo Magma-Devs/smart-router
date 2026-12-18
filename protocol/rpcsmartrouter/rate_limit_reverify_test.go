@@ -49,23 +49,23 @@ func TestApplyReverification_RateLimitNeverDemotes(t *testing.T) {
 	require.Empty(t, inputs.demoteFailStreak, "a rate-limited cycle must not advance the demote streak")
 }
 
-// The guard must be narrow: a provider that genuinely cannot serve still has to go. This is the
-// dwellir-on-STRK case, where the upstream could not serve `trace` at all.
+// The guard must be narrow: a provider that genuinely cannot serve still has to go. Its node,
+// verified for real, answers another chain's id, which fails the check (rulebook Q156), and the
+// provider is demoted once the failures run past the threshold. A check that decided nothing (a
+// 5xx, a timeout) demotes nothing: TestApplyReverification_ACheckThatDecidedNothingNeverDemotes.
 func TestApplyReverification_RealFailureStillDemotes(t *testing.T) {
-	rpc := &routersession.RPCEndpoint{ChainID: "TEST", ApiInterface: "jsonrpc"}
+	up := newFakeUpstreams(t)
+	const path = "/rf/a/node"
+	up.become(path, upArchive)
+	provider := staticProvider("ETH1", common.NodeUrl{Url: up.httpURL(path)})
+	provider.Name = "wrong-chain"
+	admissions := newAdmissionRegistry()
+	bootAdmitted(t, admissions, provider)
+	inputs := reverifyInputsFor(t, admissions, provider)
 
-	active := map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeSession("dwellir")}
-	inputs := &chainReverifyInputs{
-		rpcEndpoint:                rpc,
-		convertProvidersToSessions: fakeConvert,
-		configuredStatic:           []*routersession.RPCStaticProviderEndpoint{makeProvider("dwellir")},
-		validateFn: func(_ context.Context, _ *routersession.RPCStaticProviderEndpoint) error {
-			return errors.New("[-] verify failed to parse result: upstream does not serve trace")
-		},
-	}
-
-	got := runCycles(t, inputs, active, reverifyDemoteThreshold)
-	require.NotContains(t, got, "dwellir", "a genuine capability failure must still demote")
+	up.become(path, upWrongChain)
+	got := runCycles(t, inputs, map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeSession(provider.Name)}, reverifyDemoteThreshold)
+	require.NotContains(t, got, provider.Name, "a node on another chain must still demote")
 }
 
 // A rate-limited probe on an inactive provider is not evidence of health either — it must not

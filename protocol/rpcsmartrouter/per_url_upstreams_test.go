@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -49,10 +50,18 @@ const (
 	upHeadHang = "headhang"
 	// ETH1 node whose head is below the pruning check's distance: fails pruning with a wrong value
 	upLowHead = "lowhead"
+	// ETH1 node that does not know eth_blockNumber (-32601): its head read fails on a reply that
+	// decides, where upNoHead's -32000 decides nothing (Q156)
+	upHeadUnknown = "headunknown"
+	// full ETH1 node that holds every eth_chainId until the caller gives up
+	upChainHang = "chainhang"
+	// upAnswering+"NNN" answers every request with HTTP status NNN: a node its gateway reports down
+	// (500, 503), a url on a wrong path (404)
+	upAnswering = "answering-"
 )
 
 // heldMethod is the one method a personality holds until the caller gives up.
-var heldMethod = map[string]string{upDebugHang: "debug_getRawHeader", upHeadHang: "eth_blockNumber"}
+var heldMethod = map[string]string{upDebugHang: "debug_getRawHeader", upHeadHang: "eth_blockNumber", upChainHang: "eth_chainId"}
 
 const upLatest = 0x1400000
 
@@ -167,6 +176,16 @@ func (u *fakeUpstreams) methods(transport, path string) []string {
 
 func (u *fakeUpstreams) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	raw, _ := io.ReadAll(r.Body)
+	if code, answering := strings.CutPrefix(u.personalityOf(r.URL.Path), upAnswering); answering {
+		u.record("http", r.URL.Path, raw)
+		status, err := strconv.Atoi(code)
+		if err != nil {
+			status = http.StatusInternalServerError
+		}
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(`{"error":"unavailable"}`))
+		return
+	}
 	switch u.personalityOf(r.URL.Path) {
 	case upHang:
 		u.record("http", r.URL.Path, raw)
@@ -200,7 +219,7 @@ func (u *fakeUpstreams) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte(`{"error":"too many requests"}`))
 			return
 		}
-	case upDebugHang, upHeadHang:
+	case upDebugHang, upHeadHang, upChainHang:
 		var request map[string]any
 		if json.Unmarshal(raw, &request) == nil && request["method"] == heldMethod[u.personalityOf(r.URL.Path)] {
 			u.record("http", r.URL.Path, raw)
@@ -289,6 +308,9 @@ func reply(p string, request map[string]any) map[string]any {
 	case "eth_blockNumber":
 		if p == upNoHead {
 			return failure(-32000, "head unavailable")
+		}
+		if p == upHeadUnknown {
+			return failure(-32601, "the method eth_blockNumber does not exist/is not available")
 		}
 		if p == upLowHead {
 			return result("0x10")

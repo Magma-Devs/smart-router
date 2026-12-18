@@ -168,12 +168,13 @@ type verificationDebugChain struct {
 	Providers []verificationDebugProvider `json:"providers"`
 }
 
-// verificationDebugDark is the cadence a dark chain's providers out of the pairing are
-// verified on (MAG-5728): each dark pass verifies them whole, and counts as no attempt, so
-// their own retries' nextRetryAt does not move meanwhile, unless a rate limit kept a pass
-// from answering, which pushes that provider's checks past the hold-off. NextPassAt is when
-// the next pass starts, absent while one is in progress. It can be past while every one of
-// those providers has its own retry in flight: the pass starts once one of them ends.
+// verificationDebugDark is the cadence a dark chain's providers out of the pairing, and the ones
+// in it served only by held urls (MAG-6424), are verified on (MAG-5728): each dark pass verifies
+// them whole, and counts as no attempt, so their own retries' nextRetryAt does not move
+// meanwhile, unless a rate limit kept a pass from answering, which pushes that provider's checks
+// past the hold-off. NextPassAt is when the next pass starts, absent while one is in progress. It
+// can be past while every one of those providers has its own retry in flight: the pass starts
+// once one of them ends.
 type verificationDebugDark struct {
 	Since          time.Time  `json:"since"`
 	Passes         int        `json:"passes"`
@@ -218,8 +219,9 @@ func (rpsr *RPCSmartRouter) verificationDebugState() map[string]any {
 			scheduled[key] = append(scheduled[key], entry)
 		}
 		// The cadence is the loop's, which it updates when it next looks at the chain. A chain
-		// that serves now shows none, whatever the loop is doing meanwhile.
-		servesNothing := len(rpsr.providerSessions[chainKey]) == 0 && len(rpsr.backupProviderSessions[chainKey]) == 0
+		// that serves now (servesNothing, MAG-6424) shows none, whatever the loop is doing
+		// meanwhile.
+		servesNothing := inputs.servesNothing(rpsr.providerSessions[chainKey], rpsr.backupProviderSessions[chainKey])
 		var dark *verificationDebugDark
 		if cadence, isDark := inputs.retries.darkState(); isDark && servesNothing {
 			dark = &verificationDebugDark{Since: cadence.since, Passes: cadence.passes, PassInProgress: cadence.next.IsZero()}
