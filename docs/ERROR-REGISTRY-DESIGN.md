@@ -1361,9 +1361,21 @@ message's type URL), so such a reply's text is not read for a connection fault, 
 sentences that can quote the request are not. A write takes it as the node's answer under a 2xx
 only: under the 500 CometBFT answers a GET with, the copy may have run, as it did when the row did
 not read it (`writeAnswersHeldUnderAStatus`), while the endpoint's health and the session's score
-read the row's verdict. The gateway's REST 500 for the same bytes (`{"code": 2, "message":
-"codespace sdk code 2: tx parse error…"}`) is not read here: it stays `NODE_INTERNAL_ERROR`, and
-the write's answer is left to the chain's REST write rows.
+read the row's verdict. The gateway answers the same bytes on REST with HTTP 500 and the gRPC
+status's message (`{"code": 2, "message": "codespace sdk code 2: tx parse error…"}`): celestia-app's
+broadcast does, and so do every Cosmos SDK chain's decode api, `POST /cosmos/tx/v1beta1/decode`, and
+a `GET /cosmos/tx/v1beta1/txs/{hash}` of a stored transaction the node's binary cannot decode. No row
+reads that message. The REST reader of a broadcast write, a `POST /cosmos/tx/v1beta1/txs` the spec
+lists as a write, writes it as the broadcast checker writes a refusal
+(`CosmosGatewayTxDecodeRefusalMessage`: `cosmos tx refused: code 2, codespace sdk: tx parse error…`),
+which the refusal rows read as `CHAIN_TX_REJECTED`, as they read cosmoshub's 200 with a code-2
+`tx_response`: the 500 is the node's answer (`ChainClaimsServerErrorReply`), the endpoint takes no
+strike, and its text is not read for a connection fault. A write does not take it as the node's
+answer under the 500 (`restWriteAnswersHeldUnderAStatus`): the copy may have run, as it did before
+the reader wrote it so, and a broadcast every copy answers with it keeps `OUTCOME_UNKNOWN` until the
+chain's REST write rows read the copy's body. On any other request, the decode api, a transaction's
+read, simulate, and a broadcast the spec does not list, the 500 stays `NODE_INTERNAL_ERROR`, and the
+read is asked of another node, which may run another binary.
 
 A Cosmos REST `POST /cosmos/tx/v1beta1/txs` refusal was already a node error to the relay processor
 (§9). The sender now flags it too, and it is classified by its code, because the `raw_log` alone is
