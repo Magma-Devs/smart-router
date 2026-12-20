@@ -985,7 +985,24 @@ router-made 500. It now skips a 5xx whose body is JSON and whose status the regi
 the old path: a gateway that failed may already have forwarded the request, so a write's outcome
 stays "unclear". Blame and retry are unchanged by this step — the status rows above still decide
 them. Since MAG-4481 a read that fails on that old path still reaches the client as the node's own
-status and body; only a write whose outcome is unclear gets the router's 500.
+status and body; only a write whose outcome is unclear gets the router's 500. A 5xx or a 429 the
+node sent in a content coding is decoded before it is classified and masked, by the senders and by
+the results manager alike; the router's decode of it is bounded at 1 MiB across its codings. A 4xx
+other than a 429, and a REST or GraphQL 501, which a relay does not fail on by its status, are
+classified from their bytes as they came, as before, since their reading decides whether the reply
+is served as the node's own; one in a lone `gzip` is inflated first, within 1 MiB
+(below). The client gets a failed relay's body decoded and masked, without a `Content-Encoding`,
+over HTTP as in a WebSocket frame. The readings that decide whether a 5xx is served as the node's
+own reply read the bytes as they came too. A coding the router does not know, on a body that is JSON
+as it came, is read as no coding. A 5xx whose body the router cannot decode (a coding it does not
+decode, a body that does not decode as its header says, one whose decode runs past 1 MiB) cannot be
+masked, so it is not forwarded: a request that no other upstream answered gets the router's 502. A
+429 is the exception: it goes back as the node's 429 with its `Retry-After` and no body. An answer
+under any status of 400 or more in a lone `gzip`, which the transport inflates before anything reads
+it, is inflated within the same 1 MiB, a 4xx included. One that runs past it is not read: a
+request that no other upstream answered gets the router's 502, but for a 429, which goes back as
+above. A failed answer forwarded over HTTP carries the node's
+`Retry-After` as it came (MAG-6466).
 
 A `5xx` no status row names (`505`–`599`) stays on the old path, unless a chain's own row reads its
 body as the node's error (`common.ChainClaimsServerErrorReply`). The table's contract is
@@ -1344,9 +1361,21 @@ message's type URL), so such a reply's text is not read for a connection fault, 
 sentences that can quote the request are not. A write takes it as the node's answer under a 2xx
 only: under the 500 CometBFT answers a GET with, the copy may have run, as it did when the row did
 not read it (`writeAnswersHeldUnderAStatus`), while the endpoint's health and the session's score
-read the row's verdict. The gateway's REST 500 for the same bytes (`{"code": 2, "message":
-"codespace sdk code 2: tx parse error…"}`) is not read here: it stays `NODE_INTERNAL_ERROR`, and
-the write's answer is left to the chain's REST write rows.
+read the row's verdict. The gateway answers the same bytes on REST with HTTP 500 and the gRPC
+status's message (`{"code": 2, "message": "codespace sdk code 2: tx parse error…"}`): celestia-app's
+broadcast does, and so do every Cosmos SDK chain's decode api, `POST /cosmos/tx/v1beta1/decode`, and
+a `GET /cosmos/tx/v1beta1/txs/{hash}` of a stored transaction the node's binary cannot decode. No row
+reads that message. The REST reader of a broadcast write, a `POST /cosmos/tx/v1beta1/txs` the spec
+lists as a write, writes it as the broadcast checker writes a refusal
+(`CosmosGatewayTxDecodeRefusalMessage`: `cosmos tx refused: code 2, codespace sdk: tx parse error…`),
+which the refusal rows read as `CHAIN_TX_REJECTED`, as they read cosmoshub's 200 with a code-2
+`tx_response`: the 500 is the node's answer (`ChainClaimsServerErrorReply`), the endpoint takes no
+strike, and its text is not read for a connection fault. A write does not take it as the node's
+answer under the 500 (`restWriteAnswersHeldUnderAStatus`): the copy may have run, as it did before
+the reader wrote it so, and a broadcast every copy answers with it keeps `OUTCOME_UNKNOWN` until the
+chain's REST write rows read the copy's body. On any other request, the decode api, a transaction's
+read, simulate, and a broadcast the spec does not list, the 500 stays `NODE_INTERNAL_ERROR`, and the
+read is asked of another node, which may run another binary.
 
 A Cosmos REST `POST /cosmos/tx/v1beta1/txs` refusal was already a node error to the relay processor
 (§9). The sender now flags it too, and it is classified by its code, because the `raw_log` alone is

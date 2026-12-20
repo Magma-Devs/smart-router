@@ -2692,6 +2692,26 @@ func registerEndpointMetrics(mm *metrics.SmartRouterMetricsManager, rpcEndpoint 
 	mm.RegisterEndpointInternalPath(url.Url, url.InternalPath)
 }
 
+// observeConnections reports the connections conn opens as those of the provider entry named
+// providerName (rpc_endpoint_connection*).
+func observeConnections(mm *metrics.SmartRouterMetricsManager, rpcEndpoint *routersession.RPCEndpoint, providerName string, conn routersession.DirectRPCConnection) {
+	if mm == nil {
+		return
+	}
+	switch conn := conn.(type) {
+	case *routersession.HTTPDirectRPCConnection:
+		conn.SetConnObserver(mm.EndpointConnections(rpcEndpoint.ChainID, rpcEndpoint.ApiInterface, providerName,
+			metrics.ConnTransportHTTP, conn.GetProtocol() == routersession.DirectRPCProtocolHTTPS))
+	case *routersession.WebSocketDirectRPCConnection:
+		conn.SetConnObserver(mm.EndpointConnections(rpcEndpoint.ChainID, rpcEndpoint.ApiInterface, providerName,
+			metrics.ConnTransportWebSocket, conn.GetProtocol() == routersession.DirectRPCProtocolWSS))
+	case *routersession.GRPCDirectRPCConnection:
+		// The pool can find that a grpc:// url serves TLS and use it, so every gRPC url may.
+		conn.SetConnObserver(mm.EndpointConnections(rpcEndpoint.ChainID, rpcEndpoint.ApiInterface, providerName,
+			metrics.ConnTransportGRPC, true))
+	}
+}
+
 func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 	ctx context.Context,
 	rpcEndpoint *routersession.RPCEndpoint,
@@ -3036,6 +3056,8 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 					)
 					continue
 				}
+
+				observeConnections(smartRouterMetricsManager, rpcEndpoint, provider.Name, directConn)
 
 				utils.FormatDebug("created direct RPC connection",
 					utils.LogAttr("endpoint", metrics.NodeLogName(provider.Name, url.Url)),
@@ -3394,6 +3416,9 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 		)
 		// Start background cleanup goroutine
 		directWSManager.SetEndpointNames(providerNamesByURL(relevantStaticProviderList, relevantBackupProviderList))
+		directWSManager.SetConnObservers(func(providerName string, secure bool) common.UpstreamConnObserver {
+			return smartRouterMetricsManager.EndpointConnections(rpcEndpoint.ChainID, rpcEndpoint.ApiInterface, providerName, metrics.ConnTransportWebSocket, secure)
+		})
 		directWSManager.SetURLLendRank(sessionManager.URLLendRank)
 		directWSManager.Start(ctx)
 		wsSubscriptionManager = directWSManager
@@ -3446,6 +3471,9 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 		})
 		// Start background cleanup goroutine
 		grpcSubManager.SetEndpointNames(providerNamesByURL(relevantStaticProviderList, relevantBackupProviderList))
+		grpcSubManager.SetConnObservers(func(providerName string) common.UpstreamConnObserver {
+			return smartRouterMetricsManager.EndpointConnections(rpcEndpoint.ChainID, rpcEndpoint.ApiInterface, providerName, metrics.ConnTransportGRPC, true)
+		})
 		// A node's trailers on a refused stream pass the filter a single-reply call's do (MAG-5853).
 		grpcSubManager.SetReplyHeaderDirectives(rpcSmartRouterServer.replyHeaderDirectives)
 		grpcSubManager.SetURLLendRank(sessionManager.URLLendRank)

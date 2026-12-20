@@ -8,10 +8,18 @@ import "time"
 // (classification, retry, health, QoS, counters) are untouched: this is read only when the reply is
 // built.
 type ClientFacingError struct {
-	UpstreamStatus      int    // 0 when the upstream never answered
-	UpstreamStatusText  string // the status line, e.g. "503 Service Unavailable"
-	UpstreamBody        []byte // the upstream's body, with its secrets withheld (utils.RedactSecrets)
+	UpstreamStatus     int    // 0 when the upstream never answered
+	UpstreamStatusText string // the status line, e.g. "503 Service Unavailable"
+	// UpstreamBody is the upstream's body as the router reads it: decoded from its Content-Encoding,
+	// and masked (utils.RedactSecrets). Every reply sends it as it is, decoded and without a
+	// Content-Encoding, an HTTP reply as a WebSocket frame (rulebook Part I R-A). Empty for an answer
+	// whose body the router could not decode, which no reply forwards: a 429's (MAG-6466).
+	UpstreamBody        []byte
 	UpstreamContentType string // the upstream's Content-Type, empty when it sent none
+	// UpstreamRetryAfter is the upstream's Retry-After as it sent it, and a reply that forwards its
+	// answer sends it as is (rulebook Part I R-A: "Retry-After is always on that list and is forwarded
+	// as is"). Empty when it sent none.
+	UpstreamRetryAfter string
 	// TimedOut marks a no-answer that is a timeout: the reply is 504 and names Timeout.
 	TimedOut bool
 	// Timeout is the request's processing timeout, filled by the router once the relay has ended.
