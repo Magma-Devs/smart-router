@@ -89,7 +89,7 @@ A flag is withheld when it is a credential or an address or url that can carry o
 | `standalone_addons` | boolean | The url's `standalone-addons`. |
 | `skip_verifications` | array of strings | The url's `skip-verifications`. |
 | `methods` | array of strings | The url's `methods`. |
-| `accept_encoding` | string | The Accept-Encoding the router sends this url: `identity` or `gzip`. |
+| `accept_encoding` | string | The Accept-Encoding the router sends this url: `identity` or `gzip`. A reply in a lone `gzip` under a status below 400 is inflated within 512 MiB; past it, it is not read and another provider is asked. |
 | `timeout_ms` | number | The url's `timeout` in milliseconds, `0` when it sets none. |
 | `derived` | array | Each url the router derives from this one and dials, `[]` when it derives none. |
 

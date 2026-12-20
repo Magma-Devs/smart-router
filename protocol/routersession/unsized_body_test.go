@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
 )
 
 // framedReader hands a body out in frames of a fixed size, as an HTTP/2 body does, and can fail
@@ -259,4 +260,64 @@ func BenchmarkUnsizedBody(b *testing.B) {
 			}
 		}
 	})
+}
+
+// readUnsizedBodyWithin reads a body of at most limit bytes as readUnsizedBody does, and one past it
+// as no body: fasthttp.ErrBodyTooLarge, with the buffers it took given back. That holds whether the
+// read starts on a free buffer or, when none is free, on what io.ReadAll reads (MAG-6493).
+func TestReadUnsizedBodyWithin_StopsPastTheLimit(t *testing.T) {
+	held := make([]*unsizedBodyChunk, 0, unsizedBodyFreeChunks+16)
+	holdAll := func() {
+		for len(unsizedBodyChunks) > 0 {
+			held = append(held, <-unsizedBodyChunks)
+		}
+	}
+	giveBack := func() {
+		for _, chunk := range held {
+			select {
+			case unsizedBodyChunks <- chunk:
+			default:
+			}
+		}
+		held = held[:0]
+	}
+	t.Cleanup(giveBack)
+
+	for _, noneFree := range []bool{false, true} {
+		for _, limit := range []int{100, unsizedBodyChunkBytes - 1, unsizedBodyChunkBytes, 3*unsizedBodyChunkBytes + 7} {
+			for _, size := range []int{0, limit - 1, limit, limit + 1, 4 * limit} {
+				if noneFree {
+					holdAll()
+				} else {
+					giveBack()
+					select {
+					case unsizedBodyChunks <- new(unsizedBodyChunk):
+					default:
+					}
+				}
+				data := patterned(size)
+				got, err := readUnsizedBodyWithin(&framedReader{data: data, frame: 1000, failAfter: -1}, limit)
+				if size > limit {
+					require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge, "noneFree=%t limit=%d size=%d", noneFree, limit, size)
+					require.Nil(t, got)
+					continue
+				}
+				require.NoError(t, err, "noneFree=%t limit=%d size=%d", noneFree, limit, size)
+				require.True(t, bytes.Equal(data, got), "noneFree=%t limit=%d size=%d", noneFree, limit, size)
+			}
+		}
+	}
+
+	giveBack()
+	for len(unsizedBodyChunks) > 0 {
+		<-unsizedBodyChunks
+	}
+	_, err := readUnsizedBodyWithin(&framedReader{data: patterned(10 * unsizedBodyChunkBytes), frame: 1 << 14, failAfter: -1}, 5*unsizedBodyChunkBytes)
+	require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
+	require.Equal(t, 6, len(unsizedBodyChunks), "the buffers a read past the limit took go back for reuse")
+
+	data := patterned(10 * unsizedBodyChunkBytes)
+	got, err := readUnsizedBodyWithin(&framedReader{data: data, frame: 1 << 14, failAfter: -1}, 0)
+	require.NoError(t, err)
+	require.True(t, bytes.Equal(data, got), "a limit of 0 reads to the end, as readUnsizedBody does")
 }
