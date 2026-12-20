@@ -112,24 +112,22 @@ func readNodeBody(header http.Header, body []byte) (decoded []byte, reading node
 }
 
 // ReadDecodedUnder reports whether the router reads a node's answer under statusCode decoded from its
-// content codings: a 429, or a 5xx other than a 501. A relay fails on those by their status, and the
-// client then gets the answer from the failed-relay path, which reads it decoded (NewHTTPStatusError;
-// the JSON-RPC sender fails a 501 that way too, before any reading here). Under any other status, a
-// 4xx above all, the answer's reading decides whether the reply is served as the node's own, so it
-// reads the bytes as they came, as before MAG-6466: every reading that decides which way a reply goes
-// does.
+// content codings: under any HTTP status but a 2xx (0, no HTTP status, is none). The HTTP senders
+// decode such an answer before anything reads it (HTTPDirectRPCResponse.DecodeAnswer), so every
+// reading of it, the ones that decide which way the reply goes included, and the reply the client
+// gets, take the node's text (rulebook Part I R-A, MAG-6466, MAG-6492). A 2xx, a success, is read as
+// it came.
 func ReadDecodedUnder(statusCode int) bool {
-	return statusCode == http.StatusTooManyRequests ||
-		(statusCode >= http.StatusInternalServerError && statusCode != http.StatusNotImplemented)
+	return statusCode >= http.StatusMultipleChoices || (statusCode > 0 && statusCode < http.StatusOK)
 }
 
 // ReadableBody is a node's answer under statusCode as the router reads it to classify it. Under a
 // status ReadDecodedUnder names, it is body decoded from the codings header's Content-Encoding names,
 // as NewHTTPStatusError reads the same answer, so the rows read the node's text and not its encoded
-// bytes (rulebook Part I R-A, MAG-6466). Under any other status, and for a body the router cannot
-// decode, it is body as it came, as before. decoded is set when readable was decoded from a coding.
+// bytes (rulebook Part I R-A, MAG-6466). Under a 2xx, and for a body the router cannot decode, it is
+// body as it came. decoded is set when readable was decoded from a coding.
 //
-// It is for the verdict alone: the reply keeps the bytes as they came.
+// A reply whose sender decoded it (DecodeAnswer) names no coding, and reads as it is.
 func ReadableBody(statusCode int, header map[string][]string, body []byte) (readable []byte, decoded bool) {
 	if !ReadDecodedUnder(statusCode) {
 		return body, false
@@ -141,4 +139,42 @@ func ReadableBody(statusCode int, header map[string][]string, body []byte) (read
 		return read, false
 	}
 	return body, false
+}
+
+// DecodeAnswer decodes r's body from the content codings its Content-Encoding names, when r is a
+// node's answer under a status ReadDecodedUnder names, before anything reads it: the sender's
+// verdict, the readings that decide whether the reply is served as the node's own, the write rules,
+// and the reply the client gets. The body becomes the decoded one, and Content-Encoding and
+// Content-Length leave r.Headers, since they no longer describe it, so the reply goes out decoded.
+// The decode is bounded as every decode of a node's answer is (maxDecodedBodyBytes, across its
+// codings). A coding the router does not know, on a body that is valid JSON as it came, is read as
+// no coding: the body stays, and the header goes (readNodeBody). A 2xx is left as it came.
+//
+// codings is the Content-Encoding r named, its lines joined as one list, for the log; empty when it
+// named none. err is set when the body cannot be read: a coding the router does not decode on a body
+// that is not JSON, a body that does not decode as its header says, or one whose decode runs past the
+// bound. r is then left as it came, and the sender decides: an answer a relay fails on by its status
+// goes to the failed-relay path, which does not forward a body it cannot read (NewHTTPStatusError,
+// BodyUndecodable), and any other answer is not read at all, so another provider is asked.
+func (r *HTTPDirectRPCResponse) DecodeAnswer() (codings string, err error) {
+	if r == nil || !ReadDecodedUnder(r.StatusCode) {
+		return "", nil
+	}
+	header := http.Header(r.Headers)
+	names := contentCodings(header)
+	if len(names) == 0 {
+		return "", nil
+	}
+	codings = strings.Join(header.Values("Content-Encoding"), ", ")
+	decoded, err := decodeContentCodings(r.Body, names)
+	switch {
+	case err == nil:
+		r.Body = decoded
+	case errors.Is(err, errContentCodingNotDecoded) && json.Valid(r.Body):
+	default:
+		return codings, fmt.Errorf("decoding the %d answer: %w", r.StatusCode, err)
+	}
+	header.Del("Content-Encoding")
+	header.Del("Content-Length")
+	return codings, nil
 }

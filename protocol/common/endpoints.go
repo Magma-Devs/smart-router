@@ -806,6 +806,11 @@ type RelayResult struct {
 	// several providers, so there it is an answer from the start, and counts toward the quorum as
 	// any other reply does.
 	IsNotFoundAnswer bool
+	// UpstreamContentEncoding is the Content-Encoding the node's answer came in when its sender decoded
+	// it (routersession.HTTPDirectRPCResponse.DecodeAnswer), its lines joined as one list: the reply
+	// carries the decoded body and no Content-Encoding, so this is for the log of a relay that fails
+	// on the answer's status. Empty when the answer came in no coding.
+	UpstreamContentEncoding string
 	// HasFailedBatchElement — the reply is a batch with at least one element that is not an answer,
 	// each element read as the sender reads one reply forwarded alone, and the sender did not file it
 	// as a node error: with --batch-node-error-on-any off a success masks its siblings, and under
