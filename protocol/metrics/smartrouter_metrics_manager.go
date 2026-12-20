@@ -92,6 +92,10 @@ type SmartRouterMetricsManager struct {
 	routerWsSubscriptionsTotal   *prometheus.CounterVec
 	routerWsSubscriptionErrors   *prometheus.CounterVec
 	subscriptionClientsDropped   *prometheus.CounterVec
+	// smartrouter_upstream_subscriptions_active and smartrouter_upstream_subscription_notifications_total
+	// {spec, apiInterface, provider_address}, with endpoint_id beside provider_address.
+	upstreamSubscriptionsActive       *prometheus.GaugeVec
+	upstreamSubscriptionNotifications *prometheus.CounterVec
 
 	// Cross-validation group metrics
 	crossValidationRequestsTotalMetric              *prometheus.CounterVec // smartrouter_cross_validation_requests_total        {spec, apiInterface, method}
@@ -618,6 +622,18 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 		Name: "smartrouter_subscription_clients_dropped_total",
 		Help: "Clients dropped from a shared subscription (WebSocket or gRPC) because they did not keep up with its pushes.",
 	}, []string{"spec", "apiInterface"}))
+	// The upstream side of the subscriptions, per provider: what the router holds open on each, and
+	// what each delivers. The families above count the client side. A provider that holds a
+	// subscription and delivers nothing while the chain moves reads a gauge above 0 beside a flat
+	// counter, which the counter's series existing at 0 from the first subscription keeps readable.
+	m.upstreamSubscriptionsActive = registerAliased(registerer, prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "smartrouter_upstream_subscriptions_active",
+		Help: "Subscriptions the router holds open on a provider, WebSocket and gRPC: one per upstream subscription, however many clients share it. It rises when the provider acknowledges a subscribe and falls when the router ends the subscription (its last client left, the provider ended it, a restore failed, or its url stayed out of rotation for the head-stall grace). A subscription the router is restoring on its own url stays counted. Read it beside smartrouter_upstream_subscription_notifications_total: a provider that holds subscriptions and delivers no notification while the chain moves is silent.",
+	}, []string{"spec", "apiInterface", "provider_address"}), PanicOnRegisterFailure, AliasEndpointID)
+	m.upstreamSubscriptionNotifications = registerAliased(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "smartrouter_upstream_subscription_notifications_total",
+		Help: "Notifications the router received on the subscriptions it holds open on a provider, WebSocket and gRPC, each counted once however many clients it goes to. The series exists at 0 from the provider's first subscription, so a provider that acknowledges subscribes and delivers nothing reads 0, not absent.",
+	}, []string{"spec", "apiInterface", "provider_address"}), PanicOnRegisterFailure, AliasEndpointID)
 
 	crossValidationLabels := []string{"spec", "apiInterface", "method"}
 	crossValidationProviderLabels := []string{"spec", "apiInterface", "method", "provider_address"}
@@ -2616,6 +2632,32 @@ func (m *SmartRouterMetricsManager) SetSubscriptionClientDroppedMetric(chainId, 
 		return
 	}
 	incCounter(m.subscriptionClientsDropped, chainId, apiInterface)
+}
+
+// SetUpstreamSubscriptionActive counts one subscription the router opened on providerAddress
+// (add) or ended (!add). Opening one also writes the provider's notification counter at 0, so its
+// series exists before the first notification, and stays at 0 for a provider that sends none.
+func (m *SmartRouterMetricsManager) SetUpstreamSubscriptionActive(chainId, apiInterface, providerAddress string, add bool) {
+	if m == nil {
+		return
+	}
+	if !add {
+		addGauge(m.upstreamSubscriptionsActive, -1, chainId, apiInterface, providerAddress)
+		return
+	}
+	addGauge(m.upstreamSubscriptionsActive, 1, chainId, apiInterface, providerAddress)
+	if m.upstreamSubscriptionNotifications != nil {
+		m.upstreamSubscriptionNotifications.WithLabelValues(chainId, apiInterface, providerAddress).Add(0)
+	}
+}
+
+// CountUpstreamSubscriptionNotification counts one notification a subscription on providerAddress
+// delivered, once, whatever the number of clients it goes to.
+func (m *SmartRouterMetricsManager) CountUpstreamSubscriptionNotification(chainId, apiInterface, providerAddress string) {
+	if m == nil {
+		return
+	}
+	incCounter(m.upstreamSubscriptionNotifications, chainId, apiInterface, providerAddress)
 }
 
 func (m *SmartRouterMetricsManager) SetWebSocketConnectionActive(chainId, apiInterface string, add bool) {

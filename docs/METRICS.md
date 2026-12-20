@@ -127,7 +127,7 @@ canonical name beside it, with the same value on every series:
 | Old label | Canonical label | Families |
 | --- | --- | --- |
 | `function` | `method` | `rpc_endpoint_total_relays_serviced`, `rpc_endpoint_total_errored`, `rpc_endpoint_total_cancelled`, `rpc_endpoint_requests_in_flight`, `rpc_endpoint_end_to_end_latency_milliseconds`, `smartrouter_total_relays_serviced`, `smartrouter_total_errored`, `smartrouter_end_to_end_latency_milliseconds` |
-| `provider_address` | `endpoint_id` | `smartrouter_requests_*` (eight families), `smartrouter_node_errors_total`, `smartrouter_node_results_total`, `smartrouter_provider_refusals_total`, `smartrouter_cross_validation_provider_agreements_total`, `smartrouter_cross_validation_provider_disagreements_total`, `smartrouter_csm_provider_blocked` |
+| `provider_address` | `endpoint_id` | `smartrouter_requests_*` (eight families), `smartrouter_node_errors_total`, `smartrouter_node_results_total`, `smartrouter_provider_refusals_total`, `smartrouter_cross_validation_provider_agreements_total`, `smartrouter_cross_validation_provider_disagreements_total`, `smartrouter_csm_provider_blocked`, `smartrouter_upstream_subscriptions_active`, `smartrouter_upstream_subscription_notifications_total` |
 | `provider` | `endpoint_id` | `smartrouter_provider_verification_failed`, `smartrouter_provider_verification_check_failures_total`, `smartrouter_provider_access_refused_total`, `smartrouter_provider_refusal_episode` |
 | `chain_id` | `spec` | `smartrouter_errors_total`, `smartrouter_spec_errors_section_dropped_total`, `smartrouter_spec_error_rows_hits_total`, `smartrouter_spec_error_rows_mismatch_total`, and the cache's `cache_api_specifics` |
 
@@ -483,6 +483,56 @@ histogram_quantile(0.95, sum by (endpoint_id, le) (rate(rpc_endpoint_connection_
 | `smartrouter_ws_subscriptions_total` | Counter | `spec`, `apiInterface` | Total WebSocket subscription requests. |
 | `smartrouter_ws_subscription_errors_total` | Counter | `spec`, `apiInterface` | Failed WebSocket subscription requests. |
 | `smartrouter_subscription_clients_dropped_total` | Counter | `spec`, `apiInterface` | Clients dropped from a shared subscription for falling behind its pushes: the client's reply buffer stayed full for the send grace (100 pushes and 10 ms today, both code constants). Counts WebSocket and gRPC subscriptions alike; `apiInterface` tells them apart. A dropped gRPC client's stream ends with `UNAVAILABLE`; a dropped WebSocket client's socket is closed with close code 1013 (try again later), which ends its other subscriptions on that socket too. |
+
+#### Upstream subscriptions
+
+The families above count the client side. These count the subscriptions the router holds open on
+each provider, and what each delivers, for WebSocket subscriptions and gRPC streams alike
+(`apiInterface` tells them apart).
+
+| Metric | Type | Labels | Description |
+| --- | --- | --- | --- |
+| `smartrouter_upstream_subscriptions_active` | Gauge | `spec`, `apiInterface`, `provider_address`, `endpoint_id` | Subscriptions the router holds open on the provider: one per upstream subscription, however many clients share it. |
+| `smartrouter_upstream_subscription_notifications_total` | Counter | `spec`, `apiInterface`, `provider_address`, `endpoint_id` | Notifications the provider delivered on those subscriptions, each counted once however many clients it goes to. |
+
+How to read them:
+
+- **The gauge** rises when the provider acknowledges a subscribe the router sends it. A client that
+  joins a live subscription adds nothing. It falls when the router ends the subscription: its last
+  client unsubscribes or its connection closes, the provider ends it, a restore fails and the router
+  gives it up, or its url stays out of rotation for the head-stall grace and the router ends it. A
+  subscription the router is restoring on its own url after its connection dropped stays counted. A
+  gRPC stream the router moves to the next endpoint, because the provider ended it before its first
+  message, takes its count with it.
+- **The counter** counts each notification frame on a WebSocket subscription and each message on a
+  gRPC stream, as the router receives it and before it sends it to the clients. The provider's answer
+  to the subscribe is not a notification. The series is written at `0` when the provider's first
+  subscription opens, so a provider that acknowledges a subscribe and delivers nothing reads `0`, not
+  no data.
+- `provider_address` is the provider entry's name, the same value as on the other per-provider
+  families, and `endpoint_id` beside it holds the same name. No label names a subscription or its
+  params, so the series grow with the providers, never with the clients.
+- Each router process reports its own subscriptions, so read them per pod.
+- A provider can deliver nothing for a reason that is not a fault: every subscription the router
+  holds on it follows something quiet, such as the logs of an idle contract, an account that does
+  not change or a transaction already confirmed. A provider that holds a head subscription
+  (`newHeads`, `slotSubscribe`) delivers on every block or slot. Read the counter beside the chain
+  moving, as below.
+
+```promql
+# a provider that held a subscription for 10 minutes and delivered nothing while its chain moved
+(
+  min_over_time(smartrouter_upstream_subscriptions_active[10m]) > 0
+  and
+  increase(smartrouter_upstream_subscription_notifications_total[10m]) == 0
+)
+and on (spec, apiInterface)
+  (max by (spec, apiInterface) (delta(smartrouter_latest_block[10m])) > 0)
+
+# notifications per second each provider delivers, per subscription it holds
+sum by (spec, apiInterface, endpoint_id) (rate(smartrouter_upstream_subscription_notifications_total[5m]))
+  / sum by (spec, apiInterface, endpoint_id) (smartrouter_upstream_subscriptions_active)
+```
 
 #### Request breakdown
 

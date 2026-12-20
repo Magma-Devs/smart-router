@@ -39,6 +39,13 @@ type directActiveSubscription struct {
 	upstreamSubscription *rpcclient.ClientSubscription
 	upstreamID           string // ID returned by upstream node; on an XRP Ledger chain, whose nodes return none, the subscription's key (upstreamSubscriptionID)
 
+	// provider names upstreamPool's url, as the router's per-provider series do (upstreamNameOf).
+	// Fixed with the pool when the subscription is created, so the listener reads it unlocked.
+	provider string
+	// upstreamCount is the subscription's place in smartrouter_upstream_subscriptions_active,
+	// counted from registerSubscriptionLocked to retireSubscriptionLocked. Guarded by dwsm.lock.
+	upstreamCount upstreamSubscriptionCount
+
 	// Router-generated info - each client gets their own router ID
 	// that maps to the shared upstream ID. This enables proper deduplication
 	// where multiple clients can share one upstream subscription while each
@@ -2790,6 +2797,7 @@ func (dwsm *DirectWSSubscriptionManager) newActiveSubscription(
 		closeSubChan:     make(chan struct{}),
 		messagesChan:     opened.msgChan, // Use the channel from upstream subscription
 	}
+	activeSub.provider = dwsm.upstreamNameOf(activeSub)
 	activeSub.onClientEnd = func(client *subscriptionClient, reason string) {
 		dwsm.writeSubscriptionEnd(activeSub, client, reason)
 	}
@@ -3021,6 +3029,10 @@ func (dwsm *DirectWSSubscriptionManager) listenForUpstreamMessages(
 		case msg := <-messagesChan:
 			if msg == nil {
 				continue
+			}
+			// Once per notification the node sent, before the fan-out to the clients.
+			if dwsm.metricsManager != nil {
+				dwsm.metricsManager.CountUpstreamSubscriptionNotification(dwsm.chainID, dwsm.apiInterface, activeSub.provider)
 			}
 			if activeSub.isWrite && msg.Method != "" && activeSub.pushMethod.Load() == nil {
 				method := msg.Method
@@ -3646,6 +3658,7 @@ func (dwsm *DirectWSSubscriptionManager) retireSubscriptionLocked(hashedParams s
 		delete(dwsm.liveSubscriptions, activeSub.paramsHash)
 	}
 	dwsm.totalSubscriptions.Add(-1)
+	activeSub.upstreamCount.closeLocked(dwsm.metricsManager, dwsm.chainID, dwsm.apiInterface)
 }
 
 // registerSubscriptionLocked publishes a new subscription and returns the key
@@ -3670,6 +3683,7 @@ func (dwsm *DirectWSSubscriptionManager) registerSubscriptionLocked(hashedParams
 	dwsm.activeSubscriptions[key] = activeSub
 	dwsm.joinableSubscriptions[hashedParams] = activeSub
 	dwsm.liveSubscriptions[hashedParams] = append(dwsm.liveSubscriptions[hashedParams], activeSub)
+	activeSub.upstreamCount.openLocked(dwsm.metricsManager, dwsm.chainID, dwsm.apiInterface, activeSub.provider)
 	return key
 }
 
@@ -4024,6 +4038,9 @@ func (dwsm *DirectWSSubscriptionManager) Close() {
 		sub.upstreamSubscription.Unsubscribe()
 		sub.cancel()
 		sub.stopUpstreamListener()
+		// The maps are emptied below rather than each subscription retired, so it stops being
+		// counted here.
+		sub.upstreamCount.closeLocked(dwsm.metricsManager, dwsm.chainID, dwsm.apiInterface)
 	}
 	dwsm.activeSubscriptions = make(map[string]*directActiveSubscription)
 	dwsm.joinableSubscriptions = make(map[string]*directActiveSubscription)
