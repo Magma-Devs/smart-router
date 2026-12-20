@@ -327,6 +327,25 @@ func TestUpstreamSubscriptionMetrics_GRPCASharedStreamCountsEachMessageOnce(t *t
 	require.Equal(t, 3.0, u.notifications("node-a"))
 }
 
+// Stop empties the gRPC manager's maps without releasing each stream; each listener's cleanup
+// releases its own once Stop cancels it, and lowers the gauge.
+func TestUpstreamSubscriptionMetrics_GRPCStopLowersTheGauge(t *testing.T) {
+	node := startFakeStreamingUpstream(t)
+	manager, endpoints := newGRPCManagerAgainstUpstreams(t, node.addr)
+	defer manager.Stop()
+	u := newUpstreamMetrics(t)
+	manager.metricsManager = u.manager
+	manager.SetEndpointNames(map[string]string{endpoints[0].Url: "node-a"})
+
+	_, _, err := manager.StartSubscription(context.Background(), newGrpcSubscriptionMessage(t), "dapp", "1.1.1.1", "stream-1", nil)
+	require.NoError(t, err)
+	requireUpstreamStreamOpened(t, node)
+	require.Equal(t, 1.0, u.active("node-a"))
+
+	manager.Stop()
+	u.requireActive("node-a", 0, "the stopped stream's listener released it")
+}
+
 // #1008's end on gRPC: the stream whose url stayed out of rotation for the grace is ended and its
 // provider's gauge falls; the client that subscribes again is counted under the provider in
 // rotation.
