@@ -77,16 +77,10 @@ func TestClassifyRecordKeepsTheLegacyFixturesVerdicts(t *testing.T) {
 	// first, as the live REST sender does; the second shape is MAG-5254's to settle.
 	//
 	// The four NEAR fixtures carry the text the NEAR checker gives the router's rows, "Server error:
-	// UNKNOWN_BLOCK" (rpcInterfaceMessages.CheckNEARResponseError). A NEAR reply's record says
-	// "Server error", its error.message: nearcore's name reaches a record only through a shape that
-	// reads error.cause.name (PRD §2.4), and JSON-RPC records are not read through shapes yet. Read
-	// from its record, a NEAR reply is UNKNOWN_ERROR until then.
+	// UNKNOWN_BLOCK" (rpcInterfaceMessages.CheckNEARResponseError). A NEAR reply's record carries the
+	// same text: the JSON-RPC reader puts error.cause.name after the message (MAG-6509).
 	skipped := map[string]bool{
-		"rest_404_not_found":    true,
-		"near_unknown_block":    true,
-		"near_unknown_chunk":    true,
-		"near_invalid_shard_id": true,
-		"near_not_synced_yet":   true,
+		"rest_404_not_found": true,
 	}
 	for _, fixture := range file.Fixtures {
 		if skipped[fixture.Name] {
