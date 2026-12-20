@@ -459,23 +459,39 @@ func TestHealth_ARestrictedUrlNamesTheUrlItsChecksRanOn(t *testing.T) {
 }
 
 // A failed head read fails the checks measured against the head — they are not run
-// against a height that was never read — and leaves the others to answer.
+// against a height that was never read — and leaves the others to answer. What the
+// router does with the url follows the head read's reply (rulebook Q156): a -32000 decided
+// nothing about the node, and the url is held, admitted as a route's last url (MAG-6424);
+// a node that does not know the method fails, and the provider is excluded.
 func TestHealth_HeadFailureFailsTheChecksThatNeedIt(t *testing.T) {
 	up := newFakeUpstreams(t)
-	rows := healthProbe(t, "ETH1", true, 20*time.Second, commonlib.NodeUrl{Url: up.httpURL("/e/" + upNoHead)})
-	require.Len(t, rows, 1)
-	row := rows[0]
-	assert.False(t, row.Ok)
-	assert.Equal(t, int64(-1), row.LatestBlock)
-	assert.Contains(t, row.LatestBlockError, "Failed")
-	checks := map[string]healthVerification{}
-	for _, v := range row.Verifications {
-		checks[v.Name] = v
+	for _, tc := range []struct {
+		personality string
+		verdict     string
+	}{
+		{upNoHead, routerAdmitted},
+		{upHeadUnknown, routerExcluded},
+	} {
+		t.Run(tc.personality, func(t *testing.T) {
+			rows := healthProbe(t, "ETH1", true, 20*time.Second, commonlib.NodeUrl{Url: up.httpURL("/e/" + tc.personality)})
+			require.Len(t, rows, 1)
+			row := rows[0]
+			assert.False(t, row.Ok)
+			assert.Equal(t, int64(-1), row.LatestBlock)
+			assert.Contains(t, row.LatestBlockError, "Failed")
+			checks := map[string]healthVerification{}
+			for _, v := range row.Verifications {
+				checks[v.Name] = v
+			}
+			assert.True(t, checks["chain-id"].Ok)
+			assert.False(t, checks["pruning"].Ok)
+			assert.Contains(t, checks["pruning"].Error, "latest block unavailable")
+			assert.Equal(t, tc.verdict, row.Router.Verdict)
+			if tc.verdict == routerAdmitted {
+				assert.Contains(t, row.Router.Reason, "these checks decided nothing about the node (pruning)")
+			}
+		})
 	}
-	assert.True(t, checks["chain-id"].Ok)
-	assert.False(t, checks["pruning"].Ok)
-	assert.Contains(t, checks["pruning"].Error, "latest block unavailable")
-	assert.Equal(t, routerExcluded, row.Router.Verdict)
 }
 
 // A failed Warning check fails the row and carries its severity, and the router

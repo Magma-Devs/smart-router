@@ -289,9 +289,10 @@ func createNamedPairingList(names ...string) map[uint64]*ConsumerSessionsWithPro
 	return cswpList
 }
 
-// TestProviderGroupAssignments covers the group accounting over valid providers: providers sharing a
-// cross-validation label form one group, and an empty GroupLabel folds into the implicit "default" group.
-func TestProviderGroupAssignments(t *testing.T) {
+// TestProviderGroupAssignmentsInRotation covers the group accounting over valid providers in rotation:
+// providers sharing a cross-validation label form one group, and an empty GroupLabel folds into the
+// implicit "default" group.
+func TestProviderGroupAssignmentsInRotation(t *testing.T) {
 	csm := CreateConsumerSessionManager()
 	mk := func(addr, group string) *ConsumerSessionsWithProvider {
 		return &ConsumerSessionsWithProvider{
@@ -316,7 +317,7 @@ func TestProviderGroupAssignments(t *testing.T) {
 		"tier-1":                    {"provider@p0", "provider@p1"},
 		"external":                  {"provider@p2"},
 		common.DefaultProviderGroup: {"provider@p3"},
-	}, csm.ProviderGroupAssignments(), "tier-1, external, default are the 3 distinct groups")
+	}, csm.ProviderGroupAssignmentsInRotation(), "tier-1, external, default are the 3 distinct groups")
 
 	// With no addon/extension filtering the request-scoped counts match the totals.
 	providers, groups := csm.ProviderAndGroupCountsForRequest("", nil, "", context.Background())
@@ -327,7 +328,7 @@ func TestProviderGroupAssignments(t *testing.T) {
 // TestBackupProvidersExcludedFromValidationSet is the Phase 1.5 validation-set scope guard: backup
 // providers are failover-only and must never enter the cross-validation candidate set. Concretely they
 // must not (a) be returned by GetSessions — the path CV fans out over — while healthy primaries exist,
-// nor (b) appear in the group accounting (ProviderGroupAssignments / ProviderAndGroupCountsForRequest)
+// nor (b) appear in the group accounting (ProviderGroupAssignmentsInRotation / ProviderAndGroupCountsForRequest)
 // that the CV capacity checks trust, or a backup could inflate a quorum it was never meant to validate.
 func TestBackupProvidersExcludedFromValidationSet(t *testing.T) {
 	ctx := context.Background()
@@ -353,13 +354,13 @@ func TestBackupProvidersExcludedFromValidationSet(t *testing.T) {
 
 	// (b) Group accounting only sees primaries — the backup's distinct "backup-group" must not count.
 	require.Equal(t, 2, csm.GetNumberOfValidProviders(), "only primaries are valid providers")
-	require.Len(t, csm.ProviderGroupAssignments(), 2, "backup-group must not inflate the group count")
+	require.Len(t, csm.ProviderGroupAssignmentsInRotation(), 2, "backup-group must not inflate the group count")
 	// ProviderAndGroupCountsForRequest is the exact input the CV capacity gate trusts to fail-fast; a
 	// backup leaking in here would let an unsatisfiable min-groups/max-participants policy pass.
 	reqProviders, reqGroups := csm.ProviderAndGroupCountsForRequest("", nil, "", context.Background())
 	require.Equal(t, 2, reqProviders, "capacity gate must not see the backup as a candidate endpoint")
 	require.Equal(t, 2, reqGroups, "capacity gate must not see backup-group as a candidate group")
-	assignments := csm.ProviderGroupAssignments()
+	assignments := csm.ProviderGroupAssignmentsInRotation()
 	require.NotContains(t, assignments, "backup-group", "backup group must not appear in assignments")
 	for group, addrs := range assignments {
 		for _, addr := range addrs {

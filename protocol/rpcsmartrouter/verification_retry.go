@@ -503,8 +503,10 @@ func heldOffUntil(registry *holdoff.Registry, p *routersession.RPCStaticProvider
 // runVerificationRetries retries one chain's failing verifications for the life of the
 // process (MAG-3950). Each check a provider is failing, in the pairing or out of it, is
 // retried on its own backoff (retrySchedule), and a retry re-runs only the provider's
-// checks that are due. While the chain has nothing serving, the whole failed list is
-// verified whole on the dark cadence instead: a dark chain cannot serve at all, so every
+// checks that are due. While the chain is dark (servesNothing: nothing in the pairing, or
+// only providers served by urls held for checks that decided nothing, MAG-6424), the whole
+// failed list and those held-only providers are verified whole on the dark cadence
+// instead: a dark chain cannot serve but from a route's last url, if at all, so every
 // second of delay is downtime, and those passes do not push a check's own retry back.
 //
 // Each provider's retry runs on its own and applies its own verdicts (MAG-5727): it starts
@@ -516,8 +518,9 @@ func heldOffUntil(registry *holdoff.Registry, p *routersession.RPCStaticProvider
 // batches they replace, so retries whose upstreams hold the request delay the others
 // only once they hold every slot. Each still waits for a full pass in flight on the chain
 // (lockBetweenFullPasses). A dark pass starts a whole retry of each provider out of the
-// pairing the same way, but of none whose retry is in flight, and the next one starts
-// once they have all ended, as when the loop ran the pass itself.
+// pairing, and of each held-only one in it, the same way, but of none whose retry is in
+// flight, and the next one starts once they have all ended, as when the loop ran the pass
+// itself.
 //
 // It runs from boot whether or not boot had failures, so a provider the epoch demotes
 // later is retried too; the loop it replaces ran only after a boot with failures and
@@ -574,7 +577,7 @@ func (rpsr *RPCSmartRouter) runVerificationRetries(
 				rpsr.retryOutOfPairing(ctx, chainKey, chainParser, rpcEndpoint, convertProvidersToSessions, static, backup, only, countAttempt)
 			}
 			if paired {
-				rpsr.retryPaired(ctx, chainKey, static, backup, only)
+				rpsr.retryPaired(ctx, chainKey, static, backup, only, countAttempt)
 			}
 		}()
 	}
@@ -628,22 +631,29 @@ func (rpsr *RPCSmartRouter) runVerificationRetries(
 		case <-fire:
 		}
 		if dark {
-			// Each provider out of the pairing is verified whole, and the pass does not
-			// push a check's own retry back. The pass is recorded before its retries start,
-			// so /debug/verification never shows one of them probing in a pass it has not
-			// counted.
+			// Each provider out of the pairing, and each one in it served only by held urls, is
+			// verified whole, and the pass does not push a check's own retry back. The pass is
+			// recorded before its retries start, so /debug/verification never shows one of them
+			// probing in a pass it has not counted.
 			static, backup := rpsr.failedProvidersOf(chainKey, nil)
+			heldStatic, heldBackup := rpsr.heldOnlyProvidersOf(chainKey)
 			type darkRetry struct {
-				tier reverifyTier
-				p    *routersession.RPCStaticProviderEndpoint
+				tier                 reverifyTier
+				p                    *routersession.RPCStaticProviderEndpoint
+				outOfPairing, paired bool
 			}
 			var pass []darkRetry
 			for _, tier := range []struct {
-				tier reverifyTier
-				out  []*routersession.RPCStaticProviderEndpoint
-			}{{reverifyTierStatic, static}, {reverifyTierBackup, backup}} {
+				tier      reverifyTier
+				out, held []*routersession.RPCStaticProviderEndpoint
+			}{{reverifyTierStatic, static, heldStatic}, {reverifyTierBackup, backup, heldBackup}} {
 				for _, p := range schedule.notRunning(tier.tier, tier.out) {
-					pass = append(pass, darkRetry{tier: tier.tier, p: p})
+					pass = append(pass, darkRetry{tier: tier.tier, p: p, outOfPairing: true, paired: slices.ContainsFunc(tier.held, sameName(p))})
+				}
+				for _, p := range schedule.notRunning(tier.tier, tier.held) {
+					if !slices.ContainsFunc(tier.out, sameName(p)) {
+						pass = append(pass, darkRetry{tier: tier.tier, p: p, paired: true})
+					}
 				}
 			}
 			if len(pass) > 0 {
@@ -651,7 +661,7 @@ func (rpsr *RPCSmartRouter) runVerificationRetries(
 				schedule.darkPassStarted()
 			}
 			for _, r := range pass {
-				start(r.tier, r.p, true, false, nil, false)
+				start(r.tier, r.p, r.outOfPairing, r.paired, nil, false)
 				darkPass = append(darkPass, retryProvider{tier: r.tier, name: r.p.Name})
 			}
 			darkAt = time.Time{}
@@ -781,16 +791,18 @@ func (rpsr *RPCSmartRouter) pairedProvidersOf(chainKey string, due dueChecks) (s
 }
 
 // retryPaired re-verifies providers that serve with something failing — a refused
-// service or url, a url on its first strike, a failed pass under the demote grace — and
-// applies the verdicts as the full pass does, without waiting for it. Each provider
-// re-runs only its checks in due, and keeps its other verdicts. The probes run
+// service or url, a url on its first strike, a failed pass under the demote grace, urls
+// held for checks that decided nothing — and applies the verdicts as the full pass does,
+// without waiting for it. Each provider re-runs only its checks in due, and keeps its other
+// verdicts; one due names no check of is verified whole (a dark pass). The probes run
 // without the router lock, as the full pass's do: at a retry's cadence holding it
 // would stall every chain behind one provider's timeout. The verdicts are
 // applied under it (decideReverification), and the pairing is pushed only when it moved:
 // UpdateAllProviders resets the session manager's per-epoch state. A retry waits for a
 // full pass in flight on the chain, and drops its verdicts when one starts while it
-// probes (lockBetweenFullPasses).
-func (rpsr *RPCSmartRouter) retryPaired(ctx context.Context, chainKey string, static, backup []*routersession.RPCStaticProviderEndpoint, due dueChecks) {
+// probes (lockBetweenFullPasses). With countAttempt false, a whole pass does not push back
+// the checks already waiting, as a dark pass of a provider out of the pairing does not.
+func (rpsr *RPCSmartRouter) retryPaired(ctx context.Context, chainKey string, static, backup []*routersession.RPCStaticProviderEndpoint, due dueChecks, countAttempt bool) {
 	passes, ok := rpsr.lockBetweenFullPasses(ctx, chainKey)
 	if !ok {
 		return
@@ -814,8 +826,8 @@ func (rpsr *RPCSmartRouter) retryPaired(ctx context.Context, chainKey string, st
 		return
 	}
 	epoch := rpsr.servingEpochLocked(chainKey)
-	nextStatic, demotedStatic, promotedStatic := decideReverification(inputs, rpsr.providerSessions[chainKey], reverifyTierStatic, epoch, probedStatic, true)
-	nextBackup, demotedBackup, promotedBackup := decideReverification(inputs, rpsr.backupProviderSessions[chainKey], reverifyTierBackup, epoch, probedBackup, true)
+	nextStatic, demotedStatic, promotedStatic := decideReverification(inputs, rpsr.providerSessions[chainKey], reverifyTierStatic, epoch, probedStatic, true, countAttempt)
+	nextBackup, demotedBackup, promotedBackup := decideReverification(inputs, rpsr.backupProviderSessions[chainKey], reverifyTierBackup, epoch, probedBackup, true, countAttempt)
 	// A provider a full pass demoted after the loop listed it as paired is promoted here
 	// when its retry passes, and leaves the failed list as a full-pass promotion does.
 	pruneRestoredFromFailed(rpsr.failedStaticProviders, chainKey, nameSet(promotedStatic))
@@ -890,18 +902,21 @@ func (rpsr *RPCSmartRouter) retryScheduleFor(chainKey string) *retrySchedule {
 	return nil
 }
 
-// nextVerificationRetry reads what the loop has to do next. dark is whether the chain has
-// nothing serving and providers out of the pairing, which the loop then verifies on the
-// dark cadence, and waiting how many of those have no retry in flight. wait is how long
-// until the schedule's earliest retry is due, and pending false when nothing is. Every
-// provider out of the pairing is put on the schedule here, whatever left it out, but one
-// whose last pass left nothing to retry because it was refused for its configuration
-// alone (refusedForConfigOnly, MAG-5730): no retry can readmit it.
+// nextVerificationRetry reads what the loop has to do next. dark is whether the chain
+// serves nothing (servesNothing) and has providers out of the pairing or served only by
+// held urls (heldOnlyPaired, MAG-6424), which the loop then verifies on the dark cadence,
+// and waiting how many of those have no retry in flight. wait is how long until the
+// schedule's earliest retry is due, and pending false when nothing is. Every provider out
+// of the pairing is put on the schedule here, whatever left it out, but one whose last
+// pass left nothing to retry because it was refused for its configuration alone
+// (refusedForConfigOnly, MAG-5730): no retry can readmit it.
 func (rpsr *RPCSmartRouter) nextVerificationRetry(chainKey string, schedule *retrySchedule) (dark bool, waiting int, wait time.Duration, pending bool) {
 	rpsr.mu.Lock()
 	failedStatic, failedBackup := rpsr.failedStaticProviders[chainKey], rpsr.failedBackupProviders[chainKey]
-	dark = len(rpsr.providerSessions[chainKey]) == 0 && len(rpsr.backupProviderSessions[chainKey]) == 0
 	inputs := rpsr.reverifyInputs[chainKey]
+	static, backup := rpsr.providerSessions[chainKey], rpsr.backupProviderSessions[chainKey]
+	dark = inputs.servesNothing(static, backup)
+	heldStatic, heldBackup := inputs.heldOnlyPaired(reverifyTierStatic, static), inputs.heldOnlyPaired(reverifyTierBackup, backup)
 	for _, out := range []struct {
 		tier      reverifyTier
 		providers []*routersession.RPCStaticProviderEndpoint
@@ -913,12 +928,22 @@ func (rpsr *RPCSmartRouter) nextVerificationRetry(chainKey string, schedule *ret
 		}
 	}
 	rpsr.mu.Unlock()
-	dark = dark && len(failedStatic)+len(failedBackup) > 0
+	dark = dark && len(failedStatic)+len(failedBackup)+len(heldStatic)+len(heldBackup) > 0
 	if dark {
-		waiting = len(schedule.notRunning(reverifyTierStatic, failedStatic)) + len(schedule.notRunning(reverifyTierBackup, failedBackup))
+		waiting = len(schedule.notRunning(reverifyTierStatic, slices.Concat(failedStatic, heldStatic))) +
+			len(schedule.notRunning(reverifyTierBackup, slices.Concat(failedBackup, heldBackup)))
 	}
 	wait, pending = schedule.next()
 	return dark, waiting, wait, pending
+}
+
+// heldOnlyProvidersOf is, per tier, the chain's providers in the pairing that their admission
+// serves only on urls held for checks that decided nothing (heldOnlyPaired, MAG-6424).
+func (rpsr *RPCSmartRouter) heldOnlyProvidersOf(chainKey string) (static, backup []*routersession.RPCStaticProviderEndpoint) {
+	rpsr.mu.Lock()
+	defer rpsr.mu.Unlock()
+	inputs := rpsr.reverifyInputs[chainKey]
+	return inputs.heldOnlyPaired(reverifyTierStatic, rpsr.providerSessions[chainKey]), inputs.heldOnlyPaired(reverifyTierBackup, rpsr.backupProviderSessions[chainKey])
 }
 
 // failedProvidersOf copies a chain's failed lists, only the providers in due when it is

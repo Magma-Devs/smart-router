@@ -146,12 +146,18 @@ type verificationEnd struct {
 
 func newVerificationEnd(rpcEndpoint *routersession.RPCEndpoint, duration time.Duration, run *verificationRun, tiers []verificationEndTier) *verificationEnd {
 	end := &verificationEnd{chain: rpcEndpoint.ChainID, apiInterface: rpcEndpoint.ApiInterface, duration: duration}
-	admitted := map[reverifyTier]int{}
+	// serving counts the admitted providers the serving tier counts: not one admitted only on urls
+	// held for checks that decided nothing (ServesOnlyUndecided, MAG-6424).
+	admitted, serving := map[reverifyTier]int{}, map[reverifyTier]int{}
 	for _, tier := range tiers {
 		for _, p := range tier.providers {
-			provider := newVerificationEndProvider(p, tier.tier, run.of(p), tier.failed[p])
+			got := run.of(p)
+			provider := newVerificationEndProvider(p, tier.tier, got, tier.failed[p])
 			if provider.verdict == providerVerdictAdmitted {
 				admitted[tier.tier]++
+				if !got.admission.ServesOnlyUndecided() {
+					serving[tier.tier]++
+				}
 			}
 			for _, check := range provider.checks {
 				if !check.Passed {
@@ -168,7 +174,7 @@ func newVerificationEnd(rpcEndpoint *routersession.RPCEndpoint, duration time.Du
 		}
 	}
 	end.primaryAdmitted, end.backupAdmitted = admitted[reverifyTierStatic], admitted[reverifyTierBackup]
-	end.servingTier = servingTierNames[metrics.ServingTier(end.primaryAdmitted, end.backupAdmitted)]
+	end.servingTier = servingTierNames[metrics.ServingTier(serving[reverifyTierStatic], serving[reverifyTierBackup])]
 	return end
 }
 

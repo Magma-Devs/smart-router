@@ -392,6 +392,27 @@ func TestRefusalPath_EpisodeEnds_MAG6269(t *testing.T) {
 		require.Empty(t, m.series())
 	})
 
+	// A held url is still probed and lent as a route's last url, and a check holds a url for a 5xx or
+	// a timeout (MAG-6424): one whose probe was refused is out for the refusal itself, held or not,
+	// and keeps the episode open. It used to end the episode at the next cycle while the url refused.
+	t.Run("held and ejected for the refusal: stays open", func(t *testing.T) {
+		m := newFakeRefusalMetrics()
+		rp, clock := newTestRefusalPath(m, &fakeProber{answer: refused403}, nil)
+		endpoint, conn := refusalTestEndpoint(t, "https://node-a.example")
+		require.True(t, endpoint.AddStateReason(routersession.EndpointDisableVerificationInconclusive, time.Now(), 0))
+		rp.observe(clientRefusal("A", endpoint, conn, http.StatusForbidden))
+		rp.probes.Wait()
+		snapshot := endpoint.HealthSnapshot()
+		require.False(t, snapshot.Enabled)
+		require.Equal(t, routersession.EndpointDisableAccessRefused, snapshot.DisableReason)
+
+		rp.expire()
+		require.Equal(t, []string{"A/magma/escalated", "A/magma/open"}, m.series(), "the held url is out for its refusal")
+		clock.Advance(window)
+		rp.expire()
+		require.Equal(t, []string{"A/magma/escalated", "A/magma/open"}, m.series(), "it has not answered")
+	})
+
 	t.Run("gone from the configuration, at once", func(t *testing.T) {
 		m := newFakeRefusalMetrics()
 		endpoint, conn := refusalTestEndpoint(t, "https://node-a.example")
