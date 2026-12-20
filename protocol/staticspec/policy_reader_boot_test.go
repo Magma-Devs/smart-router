@@ -104,7 +104,7 @@ func TestStaticSpecLoadAnOptedOutChainStillReadsItsImportsShapes(t *testing.T) {
 
 // Only bundled rows may act (PRD §5.4): a router with a bundle registers every chain's policy as
 // bundled, from the bundled section whatever source its apis came from, so the switch can let it act.
-// A router without one (outside its image) counts its sources' rows and never uses them.
+// A router without one, as the released image runs, counts its sources' rows and never uses them.
 func TestLoadSpecFromCatalogRegistersABundledPolicyOnlyFromTheBundle(t *testing.T) {
 	t.Cleanup(func() { common.RegisterChainErrorPolicy("SOLANA", nil) })
 	load := func(bundle string, sources ...string) *common.ChainErrorPolicy {

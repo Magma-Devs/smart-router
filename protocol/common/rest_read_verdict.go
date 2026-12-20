@@ -106,8 +106,8 @@ func restBareTableAccessDenied(status int) bool {
 // the answer too: the normal success of some chains' writes (Ethereum Beacon, Algorand's async
 // submit, Esplora, Arweave). A write's HTML page is never its answer, on any chain
 // (rpcInterfaceMessages.RestWriteReplyIsHTMLPage). The opt-in does not wait on the spec rows' rollout stage, which reads node errors
-// only: these replies were answers until now. As the rows do, it acts only from the specs the
-// router's image bundles (PRD §5.4).
+// only: these replies were answers until now. As the rows do, it acts only from a bundle, the folder
+// --bundled-spec-dir names (PRD §5.4).
 
 var (
 	chainPlainTextLists        atomic.Pointer[map[string][]string]

@@ -1999,7 +1999,7 @@
     {
       "name": "smartrouter_spec_source_info",
       "type": "gauge",
-      "help": "1 for each spec source the router loaded at boot, as state since boot (PRD §6, MAG-5601). kind=bundled: the lava-specs commit the router's image bundles, which it boots on with no --use-static-spec and whose error rows it always uses. kind=url: a GitHub or GitLab repository given with --use-static-spec, loaded over the bundle for its api definitions; kind=folder: a folder or file given the same way. commit: the bundle's SPEC_COMMIT, the commit a repository archive names, or unknown (a folder without SPEC_COMMIT, a repository the listing API served). A source that failed is not named: smartrouter_spec_source_fallback says so, and the bundle is.",
+      "help": "1 for each spec source the router loaded at boot, as state since boot (PRD §6, MAG-5601). kind=bundled: the lava-specs commit of the folder --bundled-spec-dir names, which the router boots on with no --use-static-spec and whose error rows it always uses; the released image carries none. kind=url: a GitHub or GitLab repository given with --use-static-spec, loaded over the bundle for its api definitions; kind=folder: a folder or file given the same way. commit: the bundle's SPEC_COMMIT, the commit a repository archive names, or unknown (a folder without SPEC_COMMIT, a repository the listing API served). A source that failed is not named: smartrouter_spec_source_fallback says so, and the bundle is. Without a bundle a failed source stops the router.",
       "labels": [
         "kind",
         "source",
@@ -2014,7 +2014,7 @@
     {
       "name": "smartrouter_spec_write_rows",
       "type": "gauge",
-      "help": "1 where the chain's write rows have shipped and act: the spec error rows stage is all (--spec-error-rows-stage), the chain's policy comes from the specs the router's image bundles, and the chain's own write_rows names the interface (PRD §2.1, §9; MAG-5609). write_rows is never inherited, so a child of a declaring chain reads 0. The chain's unknown-write alert reads it. Written at boot for every chain and interface, 0 included.",
+      "help": "1 where the chain's write rows have shipped and act: the spec error rows stage is all (--spec-error-rows-stage), the chain's policy comes from a bundle (--bundled-spec-dir; the released image carries none), and the chain's own write_rows names the interface (PRD §2.1, §9; MAG-5609). write_rows is never inherited, so a child of a declaring chain reads 0. The chain's unknown-write alert reads it. Written at boot for every chain and interface, 0 included.",
       "labels": [
         "spec",
         "apiInterface"

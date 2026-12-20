@@ -17,8 +17,8 @@ import (
 //
 // The router registers one policy per chain at boot, before it serves (staticspec), and reads it on
 // every reply. A policy is counted beside the code rows from the first day (shadow, CompareAtFamilyStage)
-// and acts only from the stage the router setting names (MAG-5609), and only when it came from the
-// specs the router's image bundles (PRD §5.4, invariant 6).
+// and acts only from the stage the router setting names (MAG-5609), and only when it came from a
+// bundle, the folder --bundled-spec-dir names (PRD §5.4, invariant 6). The released image carries none.
 
 // ChainErrorPolicy is one chain's error policy.
 type ChainErrorPolicy struct {
@@ -29,7 +29,7 @@ type ChainErrorPolicy struct {
 }
 
 // NewChainErrorPolicy is chainID's policy from its effective section. bundled says the section came
-// from the specs the router's image bundles (MAG-5601): only such a policy may act (PRD §5.4). It is
+// from a bundle, the folder --bundled-spec-dir names (MAG-5601): only such a policy may act (PRD §5.4). It is
 // nil for a chain whose section can't be a policy (spectypes.ErrorsSection.Usable), the refused one
 // included, and for one with no rows and no shapes: such a chain runs on the router's own rules.
 func NewChainErrorPolicy(chainID string, section *spectypes.ErrorsSection, bundled bool) *ChainErrorPolicy {
@@ -68,8 +68,8 @@ func (p *ChainErrorPolicy) Section() *spectypes.ErrorsSection {
 	return p.section
 }
 
-// Bundled reports whether the policy came from the specs the router's image bundles, the only kind
-// that may act (PRD §5.4).
+// Bundled reports whether the policy came from a bundle, the folder --bundled-spec-dir names, the
+// only kind that may act (PRD §5.4).
 func (p *ChainErrorPolicy) Bundled() bool { return p != nil && p.bundled }
 
 // Shapes are the chain's effective shapes, its imports' included whatever "inherit" says (§2.1).

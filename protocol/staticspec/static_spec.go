@@ -168,7 +168,7 @@ func LoadSpecFromCatalog(chainParser chainlib.ChainParser, catalog *SpecCatalog,
 	// MAG-5606): counted beside the router's own rows on every node error, acting only where the
 	// switch lets it (MAG-5609). Only bundled rows act (PRD §5.4): with a bundle every chain's
 	// section is the bundled one (LoadSpecCatalog), whatever source its apis came from; without
-	// one, a router run outside its image, the sources' rows are counted and never used.
+	// one, as the released image runs, the sources' rows are counted and never used.
 	common.RegisterChainErrorPolicy(rpcEndpoint.ChainID, common.NewChainErrorPolicy(rpcEndpoint.ChainID, spec.Errors, catalog.Bundled))
 	// The chain's opt-in to reading its REST reads' and writes' 2xx replies as JSON only, from the same
 	// effective section, whatever stage the rows are at (MAG-5254, MAG-6260,

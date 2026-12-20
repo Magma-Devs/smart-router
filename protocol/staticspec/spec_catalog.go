@@ -40,11 +40,11 @@ type SpecSourceInfo struct {
 	Commit string
 }
 
-// SpecCatalog is the specs the router serves, loaded once per process (MAG-5601): the specs its image
-// bundles, with the api definitions of the --use-static-spec sources over them.
+// SpecCatalog is the specs the router serves, loaded once per process (MAG-5601): its bundle, if it
+// has one, with the api definitions of the --use-static-spec sources over it.
 type SpecCatalog struct {
 	Specs map[string]spectypes.Spec
-	// Bundled says whether the router has a bundle: a router run outside its image has none.
+	// Bundled says whether the router has a bundle: the released image has none.
 	Bundled bool
 	// Sources are the sources the specs came from: the bundle, then each loaded source over it.
 	Sources []SpecSourceInfo
@@ -67,7 +67,7 @@ type SpecCatalog struct {
 //     the spec they had before that source, the bundled one or an earlier source's, unless another
 //     file of the source loaded them, and carry source_file_failed until a later source loads them.
 //
-// Without a bundle, a router run outside its image, the sources load as they always have and a
+// Without a bundle, as the released image runs, the sources load as they always have and a
 // failed source stops the boot: there is nothing to fall back to. With neither, the router can't
 // start.
 func LoadSpecCatalog(ctx context.Context, bundledDir string, sources []string, githubToken, gitlabToken string) (*SpecCatalog, error) {
@@ -164,8 +164,8 @@ func LoadSpecCatalog(ctx context.Context, bundledDir string, sources []string, g
 }
 
 // loadBundle loads the bundled specs, nil when the router has none: no directory configured, or none
-// at the path (a binary run outside its image). A bundle that is there and doesn't load is an
-// error: the image is broken.
+// at the path (the released image has none). A bundle that is there and doesn't load is an
+// error: the folder mounted there is broken.
 func loadBundle(bundledDir string) (*speckeeper.SpecSource, error) {
 	if bundledDir == "" {
 		return nil, nil
