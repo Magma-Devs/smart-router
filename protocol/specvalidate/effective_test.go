@@ -73,6 +73,9 @@ func TestSourceMustBeAPinnedDefinitionOnTheAllowlist(t *testing.T) {
 		"https://github.com/aptos-labs/aptos-core/blob/aptos-node-v1.50.1/api/types/src/error.rs":         "",
 		"https://github.com/AntelopeIO/spring/blob/v1.2.2/x.hpp":                                          "", // nodeos
 		"https://github.com/multiversx/mx-chain-proxy-go/blob/v1.5.4/api/errors/errors.go":                "",
+		"https://github.com/multiversx/mx-chain-go/blob/v2.1.11/process/dataValidators/txValidator.go":    "",                              // the node behind the gateway
+		"https://github.com/ElrondNetwork/elrond-go/blob/v1.3.0/process/x.go":                             "not on the router's allowlist", // mx-chain-go's former name
+		"https://github.com/multiversx/mx-chain-go/tree/master/process":                                   "not a tag or commit",
 		"https://github.com/NethermindEth/nethermind/blob/1.37.2/src/Nethermind/x.cs":                     "", // Nethermind's tags carry no v
 		"https://github.com/NethermindEth/nethermind/tree/master/src/Nethermind":                          "not a tag or commit",
 		"https://github.com/dominant-strategies/go-quai/blob/v0.57.1/core/error.go#L95":                   "", // Quai's node, geth's words

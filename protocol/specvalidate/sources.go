@@ -46,6 +46,11 @@ import (
 // and coreth; and okx/reth and berachain/reth, the reth forks that X Layer's node
 // (okx/xlayer-reth) and Berachain's (berachain/bera-reth) pin by commit, so a row reads the fork
 // the chain runs, not upstream reth.
+//
+// mx-chain-go is MultiversX's node, the observers behind mx-chain-proxy-go. The gateway relays
+// their own words when they refuse a transaction (insufficient funds, a nonce too low or too far
+// ahead) or have no block for a lookup, so the MultiversX rows that read those cite the node
+// (MAG-6397).
 var SourceOrigins = []string{
 	"github.com/0xPolygon/bor",
 	"github.com/AntelopeIO/spring",
@@ -71,6 +76,7 @@ var SourceOrigins = []string{
 	"github.com/filecoin-project/lotus",
 	"github.com/flare-foundation/go-flare",
 	"github.com/hirosystems/stacks-blockchain-api",
+	"github.com/multiversx/mx-chain-go",
 	"github.com/multiversx/mx-chain-proxy-go",
 	"github.com/near/nearcore",
 	"github.com/okx/reth",
