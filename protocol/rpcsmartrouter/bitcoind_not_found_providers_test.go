@@ -304,7 +304,8 @@ func TestBitcoindNotFound_AWriteIsNotAnsweredWithIt(t *testing.T) {
 // Every other -5 and -8 reply keeps #748's handling: asked of every provider up to the error limit,
 // nothing held against any, and the relay ends as a failure with the node's reply forwarded. That
 // includes the -8 height past the tip, which is the behind row and not a not-found, and a -5 that
-// quotes the request's not-found words after its own (MAG-6412).
+// quotes the request's not-found words after its own (MAG-6412). Each attempt counts as served, as
+// the same reply inside a 200 does (MAG-5674).
 func TestBitcoindOtherMinus5AndMinus8_StillAskEveryProvider(t *testing.T) {
 	rand.InitRandomSeed()
 	for _, tc := range []struct {
@@ -325,7 +326,7 @@ func TestBitcoindOtherMinus5AndMinus8_StillAskEveryProvider(t *testing.T) {
 			server, hits, endpoints := threeProviderRouter(t, "BTC", spy, func(int64) upstreamReply {
 				return upstreamReply{http.StatusInternalServerError, tc.body}
 			})
-			_, failedBefore := attemptCounts(t, "BTC")
+			servedBefore, failedBefore := attemptCounts(t, "BTC")
 
 			result, analytics, err := sendThroughRouter(t, server, "BTC", tc.request)
 
@@ -335,8 +336,9 @@ func TestBitcoindOtherMinus5AndMinus8_StillAskEveryProvider(t *testing.T) {
 			require.NotNil(t, result.GetClientFacing(), "the client gets the node's reply")
 			require.Equal(t, http.StatusInternalServerError, result.GetClientFacing().UpstreamStatus)
 			require.JSONEq(t, tc.body, string(result.GetClientFacing().UpstreamBody))
-			_, failed := attemptCounts(t, "BTC")
-			require.Equal(t, float64(3), failed-failedBefore, "each attempt still counts as failed")
+			served, failed := attemptCounts(t, "BTC")
+			require.Equal(t, float64(3), served-servedBefore, "each attempt counts as served")
+			require.Zero(t, failed-failedBefore, "no attempt counts as failed")
 			requireNoProviderBlamed(t, spy, endpoints)
 		})
 	}
