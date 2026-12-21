@@ -128,6 +128,15 @@ type grpcActiveSubscription struct {
 	// subscription to.
 	walk *grpcStreamWalk
 
+	// replacementOpened is when a replacement opened in the background (replaceInBackground) opened
+	// its stream, kept until the stream delivers its first message or ends: a stream the node ends
+	// with a status before its first message, and before it has stayed up for the manager's
+	// restoreStableAfter, is the replacement's attempt failing, as a walk's stream is (walk), and its
+	// url is held off for replacements (replacementFailed). Zero once the stream answered, for a
+	// stream a restore opened, and for every stream that is not a replacement. Read and written only
+	// by the goroutine that owns the stream, as walk is.
+	replacementOpened time.Time
+
 	// endErr is the status every client of this subscription is ended with when the router
 	// gives the subscription up, rather than seeing its upstream end or its last client
 	// leave. Set before cleanup, the first reason recorded winning (giveUp), or by the call that
@@ -685,7 +694,9 @@ func (dgm *DirectGRPCSubscriptionManager) StartSubscription(
 	var walk *subscribeWalk
 	if missed != nil && !isWrite {
 		// The replacement's failed attempts count as this client's own: its walk goes on past them,
-		// or ends with the last one's error where the walk would have ended (selectPastWalk).
+		// or ends with the last one's error where the walk would have ended (selectPastWalk). Its
+		// relay record holds them as its own walk's (takeOver).
+		missed.takeOver(ctx)
 		if endpoint, walk, err = dgm.selectPastWalk(ctx, clientKey, apiName, missed); err != nil {
 			return dgm.openFailed(ctx, hashedParams, clientKey, err)
 		}
@@ -773,16 +784,20 @@ func (dgm *DirectGRPCSubscriptionManager) replaceInBackground(hashedParams, meth
 		return dgm.takesAReplacement(url, apiName) && !dgm.liveStreamIsOn(hashedParams, url)
 	}
 	go func() {
+		// The manager's context: Stop ends the open. No client's relay record is on it: its own
+		// records what its attempts sent, and no event is written from it; a client that takes its
+		// walk over takes that in (missedWalk.takeOver).
+		ctx := chainlib.WithSubscriptionUpstream(dgm.ctx)
 		opened := false
 		missed := &missedWalk{}
 		defer func() {
 			if opened || missed.lastErr == nil {
 				missed = nil
+			} else {
+				missed.sent = chainlib.SubscriptionUpstreamFrom(ctx).Record()
 			}
 			dgm.settlePendingSubscriptionMissed(hashedParams, opened, missed)
 		}()
-		// The manager's context: Stop ends the open, and no client's relay record is on it.
-		ctx := dgm.ctx
 
 		endpoint, err := dgm.selectEndpoint(ctx, "", apiName)
 		if err != nil || !goesOn(endpoint.Url) {
@@ -812,6 +827,7 @@ func (dgm *DirectGRPCSubscriptionManager) replaceInBackground(hashedParams, meth
 		}
 
 		activeSub := dgm.newActiveSubscription(endpoint, methodPath, apiName, requestData, collectionHeaders, open, dgm.idMapper.GenerateRouterID(""))
+		activeSub.replacementOpened = time.Now()
 		dgm.lock.Lock()
 		if dgm.ctx.Err() != nil {
 			dgm.lock.Unlock()
@@ -1490,6 +1506,15 @@ func (dgm *DirectGRPCSubscriptionManager) listenForUpstreamMessages(
 				// restore is for, as a restored stream's is (handleUpstreamDisconnect).
 				walk := activeSub.walk
 				activeSub.walk = nil
+				// A replacement's stream the node ended so is the replacement's attempt failing, as
+				// a refused dial or a refused WebSocket subscribe is: no replacement goes to the url
+				// again until its probe backoff ends (replacementFailed, 830-18). The stream opened
+				// without the node's answer, so the open said nothing about the url (MAG-6553).
+				replacementOpened := activeSub.replacementOpened
+				activeSub.replacementOpened = time.Time{}
+				if !replacementOpened.IsZero() && time.Since(replacementOpened) < dgm.restoreStableAfter && streamEndIsAttemptFailure(err) {
+					dgm.replacementFailed(dgm.ctx, activeSub.endpointURL, err)
+				}
 				if walk != nil && time.Since(walk.opened) < dgm.restoreStableAfter && streamEndIsAttemptFailure(err) {
 					reconnectInFlight = true
 					go dgm.moveRefusedStream(ctx, hashedParams, activeSub, walk, err)
@@ -1506,10 +1531,13 @@ func (dgm *DirectGRPCSubscriptionManager) listenForUpstreamMessages(
 
 			// The endpoint answered this stream, so a rate-limit hold-off standing for it is
 			// stale, and so is one for replacements, and the walk that placed it is over. Once
-			// per stream: a restore starts a new listener.
+			// per stream: a restore starts a new listener. The open of a stream waits on no
+			// answer from the node, so this first message, not the open, is the url answering
+			// (MAG-6553): a stream that opened and sent nothing clears nothing.
 			if !answered {
 				answered = true
 				activeSub.walk = nil
+				activeSub.replacementOpened = time.Time{}
 				dgm.rateLimitHoldoff.RecordAnswer(activeSub.endpointURL, activeSub.endpointURL)
 				dgm.replacementHoldoffs().RecordAnswer(activeSub.endpointURL, activeSub.endpointURL)
 			}

@@ -294,6 +294,13 @@ registry rates non-retryable, other than a rate limit, or a gRPC request that is
 or a binary body the method's input message does not read, or a method that is not
 server-streaming).
 
+A client that waited on a replacement the router opened in the background (MAG-5405), where the
+replacement opened nothing, goes on from where the replacement's walk ended, and its event counts
+that walk's attempts as its own, as a failover's earlier attempts are: its attempt is the walk's last
+one until an attempt of its own replaces it. A client the walk took to the relay retry limit is
+`no_answer`, with the walk's last attempt, not `rejected_before_dispatch` with none (MAG-6553). The
+replacement writes no event of its own.
+
 A gRPC stream the node ends before its first message moves to the next endpoint after the event is
 written (MAG-5849). The event its subscribe wrote stays as it is: `ok`, naming the node that ended
 the stream. The move writes no event, as a restore writes none; it is in the router's info log

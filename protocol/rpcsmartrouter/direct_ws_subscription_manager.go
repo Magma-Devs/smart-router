@@ -1417,7 +1417,9 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 	var walk *subscribeWalk
 	if missed != nil && !isWrite {
 		// The replacement's failed attempts count as this client's own: its walk goes on past them,
-		// or ends with the last one's error where the walk would have ended (selectPastWalk).
+		// or ends with the last one's error where the walk would have ended (selectPastWalk). Its
+		// relay record holds them as its own walk's (takeOver).
+		missed.takeOver(ctx)
 		selectedEndpoint, walk, err = dwsm.selectPastWalk(ctx, clientKey, subscribeMethod, missed)
 		if err != nil {
 			return dwsm.openFailed(ctx, hashedParams, clientKey, holder, safeChannelSender, repliesChannel, requestID, err)
@@ -2258,16 +2260,20 @@ func (dwsm *DirectWSSubscriptionManager) replaceInBackground(hashedParams string
 		return
 	}
 	go func() {
+		// Close ends it (replacements). No client's relay record is on it: its own records what its
+		// attempts sent, and no event is written from it; a client that takes its walk over takes
+		// that in (missedWalk.takeOver).
+		ctx := chainlib.WithSubscriptionUpstream(dwsm.replacementContext())
 		opened := false
 		missed := &missedWalk{}
 		defer func() {
 			if opened || missed.lastErr == nil {
 				missed = nil
+			} else {
+				missed.sent = chainlib.SubscriptionUpstreamFrom(ctx).Record()
 			}
 			dwsm.settlePendingSubscriptionMissed(hashedParams, opened, missed)
 		}()
-		// Close ends it (replacements), and no client's relay record is on it.
-		ctx := dwsm.replacementContext()
 
 		endpoint, err := dwsm.selectEndpoint(ctx, "", subscribeMethod)
 		if err != nil || !dwsm.replacementGoesOn(hashedParams, subscribeMethod, endpoint.Url) {
