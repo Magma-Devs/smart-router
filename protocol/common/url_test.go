@@ -219,6 +219,27 @@ func TestJoinURLPath(t *testing.T) {
 			description: "some servers split on ; as well as &",
 		},
 		{
+			name:        "a pair whose base name the base URL's query sets is left out (MAG-5699)",
+			base:        "https://gateway.example/v1?network=mainnet",
+			path:        "/x?network[]=testnet&network.id=testnet&Network%5B0%5D=testnet&height=5",
+			wantURL:     "https://gateway.example/v1/x?network=mainnet&height=5",
+			description: "a server that reads nested or array parameters reads each of them as network",
+		},
+		{
+			name:        "a dotted name whose base the base URL's query does not set stays",
+			base:        "https://gateway.example/v1?network=mainnet",
+			path:        "/cosmos/bank/v1beta1/supply?pagination.limit=10&pagination.key=AA%3D%3D&networks=2&net[]=3",
+			wantURL:     "https://gateway.example/v1/cosmos/bank/v1beta1/supply?network=mainnet&pagination.limit=10&pagination.key=AA%3D%3D&networks=2&net[]=3",
+			description: "Cosmos pagination, and names that only start like the set one, go as the caller wrote them",
+		},
+		{
+			name:        "a set name with a dot of its own is a base name too",
+			base:        "https://gateway.example/v1?api.version=2",
+			path:        "/x?api.version[]=3&api.versions=4&api.limit=5",
+			wantURL:     "https://gateway.example/v1/x?api.version=2&api.versions=4&api.limit=5",
+			description: "api.version[] is read as api.version; api is not set, so api.limit stays",
+		},
+		{
 			name:        "a path query that only repeats the base URL's pairs adds nothing",
 			base:        "https://gateway.example/v1?network=mainnet",
 			path:        "/x?network=testnet",
@@ -556,6 +577,20 @@ func TestNodeUrlRequestURL(t *testing.T) {
 			description: "no path is not the root path",
 		},
 		{
+			name:        "a pair whose base name the auth-query sets is left out (MAG-5699)",
+			path:        "/cosmos/bank/v1beta1/params?apikey[]=other&Tenant.id=other&height=5",
+			wantURL:     "https://gateway.example/v1/cosmos/bank/v1beta1/params?network=mainnet&height=5",
+			wantSent:    "https://gateway.example/v1/cosmos/bank/v1beta1/params?network=mainnet&height=5&apikey=OPERATOR;tenant=ops",
+			description: "a server that reads nested or array parameters reads each of them as the auth-query's",
+		},
+		{
+			name:        "a dotted name whose base the auth-query does not set stays",
+			path:        "/cosmos/bank/v1beta1/supply?pagination.limit=10&pagination.reverse=true",
+			wantURL:     "https://gateway.example/v1/cosmos/bank/v1beta1/supply?network=mainnet&pagination.limit=10&pagination.reverse=true",
+			wantSent:    "https://gateway.example/v1/cosmos/bank/v1beta1/supply?network=mainnet&pagination.limit=10&pagination.reverse=true&apikey=OPERATOR;tenant=ops",
+			description: "Cosmos pagination goes as the caller wrote it",
+		},
+		{
 			name:        "dot segments stay under the node url's path",
 			path:        "/../../admin?apikey=THEIRS",
 			wantURL:     "https://gateway.example/v1/admin?network=mainnet",
@@ -642,6 +677,48 @@ func TestResolveDotSegments(t *testing.T) {
 		"/./../a//": "/a//",
 	} {
 		require.Equal(t, want, ResolveDotSegments(path), path)
+	}
+}
+
+// TestAmbiguousRequestPath pins which decoded request paths, as url.URL.Path holds them, the parsers
+// refuse (MAG-5699): a segment with a backslash, or a segment that is not itself "." or ".." but holds
+// one once its ";" parameters are dropped or once it is decoded one more time. A plain dot segment,
+// which the join resolves, and every other path are read as they are.
+func TestAmbiguousRequestPath(t *testing.T) {
+	for _, path := range []string{
+		"/a\\b",
+		"/a/b\\",
+		"/a/%5Cb",
+		"/x/..;/y",
+		"/x/.;v=1/y",
+		"..;",
+		"/x/%2e%2e/y",
+		"/x/%2E/y",
+		"/x/.%2e",
+		"/x/..%2Fy",
+		"/x/%2e%2e;v=1",
+	} {
+		assert.True(t, AmbiguousRequestPath(path), "%q is refused", path)
+	}
+	for _, path := range []string{
+		"",
+		"/",
+		"/cosmos/bank/v1beta1/balances/cosmos1ax3pa3eg0k5wnmuj8v3k2yd87a4ka5g9ymwdu3",
+		"/x/../y",
+		"/x/./y",
+		"/..",
+		"..",
+		"/a.b/..c/.d./...",
+		"/cosmos/bank/v1beta1/supply/ibc/27394FB0",
+		"/cosmos/bank/v1beta1/supply/ibc%2F27394FB0",
+		"/a;v=1/b",
+		"/x/..a;/y",
+		"/x/a;../y",
+		"/100%/x",
+		"/x/%41",
+		"/v1/accounts/0x1/resource/0x1::coin::CoinStore<0x1::aptos_coin::AptosCoin>",
+	} {
+		assert.False(t, AmbiguousRequestPath(path), "%q is read as it is", path)
 	}
 }
 

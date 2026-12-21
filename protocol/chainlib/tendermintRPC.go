@@ -117,6 +117,9 @@ func (apip *TendermintChainParser) ParseMsg(urlPath string, data []byte, connect
 			// answered 502 NO_PROVIDER_ANSWER, though no provider was asked (MAG-5247).
 			return nil, fmt.Errorf("%w: %w", ErrRESTRequestPathUnreadable, err)
 		}
+		if err := requestPathRefusal(urlObj.Path); err != nil {
+			return nil, err
+		}
 		// The sender joins the client's path to the node url with its dot segments resolved, plain or
 		// percent-encoded (common.JoinURLPath), so the node is asked for the resolved path. The method,
 		// the root check below and the path the message carries are read off that same path, with no
