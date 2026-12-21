@@ -1157,9 +1157,20 @@ for 10 average block times and never less than 30 seconds (100 minutes on Bitcoi
 Ethereum, 30 seconds on Solana), the tip follows the URL that is still climbing, and the URL that
 stood still is then behind it and is marked. A URL far
 above the tip that stands still itself is not followed, nor is a block the chain could not have
-reached. A majority is not overruled: when two URLs out of three stand still on one block, the tip
-stays with them and neither is marked, `smartrouter_latest_block` stops moving, and the third URL's
-`rpc_endpoint_latest_block` climbs above it. That picture needs a person to check the nodes.
+reached.
+
+A majority is not overruled. Two URLs out of three that stand still on one block are a majority.
+When the third URL keeps answering while they freeze, the tip follows it inside the outlier limit,
+the two fall behind the tip, and both are marked like any stalled URL. When the third URL is already
+more than the outlier limit ahead of them the first time they are compared, the tip stays with the
+two, neither is marked, `smartrouter_latest_block` stops moving, and the third URL's
+`rpc_endpoint_latest_block` climbs above it. That happens in three cases: at a pod start; after the
+third URL was unreachable for longer than the limit takes (100 blocks, 20 minutes on Ethereum; 512
+slots, about 205 seconds on Solana; 32 blocks, 5 hours 20 minutes on Bitcoin); and when the chain
+wakes from an idle period longer than that with no idle heartbeat. A restart does not clear it,
+because a pod start is the same case. That picture needs a person to check the nodes and take the
+frozen ones out of the config.
+
 When every url of a provider is out, `smartrouter_csm_provider_blocked` reads 1 for it. See
 `/debug/endpoint-state` fields `StateReasons`, `SameBlockCycles`, `HighestBlockSeen`,
 `HighestBlockSince`.
