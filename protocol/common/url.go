@@ -281,13 +281,46 @@ func queryNames(rawQueries ...string) map[string]bool {
 }
 
 // queryName is a query pair's name, unescaped and lowercased, so a name a server reads the same way
-// compares equal however it is spelled.
+// compares equal however it is spelled. Each valid escape is decoded and a "+" is a space, as
+// url.QueryUnescape reads them; a "%" that starts no valid escape stays as it is, as a lenient
+// decoder keeps it, so the rest of the name is still read decoded (lenientUnescape).
 func queryName(pair string) string {
 	name, _, _ := strings.Cut(pair, "=")
-	if unescaped, err := url.QueryUnescape(name); err == nil {
-		name = unescaped
+	return strings.ToLower(lenientUnescape(strings.ReplaceAll(name, "+", " ")))
+}
+
+// lenientUnescape is s with each valid percent-escape ("%" and two hex digits) decoded, and each "%"
+// that starts no valid escape kept as it is: "%2e%2e;%" is "..;%". url.PathUnescape and
+// url.QueryUnescape refuse the whole string at such a "%"; servers that decode leniently do not.
+func lenientUnescape(s string) string {
+	if !strings.Contains(s, "%") {
+		return s
 	}
-	return strings.ToLower(name)
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) && isHexDigit(s[i+1]) && isHexDigit(s[i+2]) {
+			b.WriteByte(unhexDigit(s[i+1])<<4 | unhexDigit(s[i+2]))
+			i += 2
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func isHexDigit(c byte) bool {
+	return '0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F'
+}
+
+func unhexDigit(c byte) byte {
+	switch {
+	case c >= 'a':
+		return c - 'a' + 10
+	case c >= 'A':
+		return c - 'A' + 10
+	default:
+		return c - '0'
+	}
 }
 
 func isQuerySeparator(r rune) bool { return r == '&' || r == ';' }
@@ -311,8 +344,10 @@ func reservedQueryName(names map[string]bool, name string) bool {
 
 // AmbiguousRequestPath reports whether path, a decoded request path as url.URL.Path holds it, has a
 // segment the router refuses rather than relays (MAG-5699): one that holds a backslash, or that is
-// not itself "." or ".." but holds a "." or ".." segment once its ";" parameters are dropped ("..;x")
-// or once it is decoded one more time (".%2e", "%2E", "..%2Fx").
+// not itself "." or ".." but holds a "." or ".." segment once it is cut at its first ";" or NUL
+// ("..;x", "..\x00x"), or once it is decoded one more time (".%2e", "%2E", "..%2Fx"). The second
+// decoding is lenient, as some servers' is: each valid escape is decoded and a "%" that starts none
+// stays, so "%2e%2e;%" is "..;%" (lenientUnescape).
 //
 // A plain "." or ".." segment is not one: JoinURLPath resolves it, and the parsers read the resolved
 // path (ResolveDotSegments).
@@ -321,15 +356,15 @@ func AmbiguousRequestPath(path string) bool {
 		if segment == "." || segment == ".." {
 			continue
 		}
-		decoded := segment
-		if unescaped, err := url.PathUnescape(segment); err == nil {
-			decoded = unescaped
-		}
+		decoded := lenientUnescape(segment)
 		if strings.ContainsRune(decoded, '\\') {
 			return true
 		}
 		for _, part := range strings.Split(decoded, "/") {
-			if name, _, _ := strings.Cut(part, ";"); name == "." || name == ".." {
+			if i := strings.IndexAny(part, ";\x00"); i >= 0 {
+				part = part[:i]
+			}
+			if part == "." || part == ".." {
 				return true
 			}
 		}

@@ -226,6 +226,20 @@ func TestJoinURLPath(t *testing.T) {
 			description: "a server that reads nested or array parameters reads each of them as network",
 		},
 		{
+			name:        "a + in a name is a space, as a query decoder reads it",
+			base:        "https://gateway.example/v1?net+work=mainnet",
+			path:        "/x?net%20work=testnet&height=5",
+			wantURL:     "https://gateway.example/v1/x?net+work=mainnet&height=5",
+			description: "net+work and net%20work are one name",
+		},
+		{
+			name:        "a name with a % that starts no escape is read decoded up to it",
+			base:        "https://gateway.example/v1?network=mainnet",
+			path:        "/x?network%5B0%5D%zz=testnet&net%zz=2&height=5",
+			wantURL:     "https://gateway.example/v1/x?network=mainnet&net%zz=2&height=5",
+			description: "network%5B0%5D%zz is network[0]%zz, as a lenient decoder reads it; net%zz sets no reserved name",
+		},
+		{
 			name:        "a dotted name whose base the base URL's query does not set stays",
 			base:        "https://gateway.example/v1?network=mainnet",
 			path:        "/cosmos/bank/v1beta1/supply?pagination.limit=10&pagination.key=AA%3D%3D&networks=2&net[]=3",
@@ -697,6 +711,13 @@ func TestAmbiguousRequestPath(t *testing.T) {
 		"/x/.%2e",
 		"/x/..%2Fy",
 		"/x/%2e%2e;v=1",
+		"/x/%2e%2e;%/y",
+		"/x/..%5C%/y",
+		"/x/%5C%/y",
+		"/x/%2e%2e%3B%/y",
+		"/x/..\x00/y",
+		"/x/.\x00v/y",
+		"/x/%2e%2e%00",
 	} {
 		assert.True(t, AmbiguousRequestPath(path), "%q is refused", path)
 	}
@@ -715,10 +736,35 @@ func TestAmbiguousRequestPath(t *testing.T) {
 		"/x/..a;/y",
 		"/x/a;../y",
 		"/100%/x",
+		"/x/%2e%2e%zz/y",
+		"/x/..a\x00/y",
 		"/x/%41",
 		"/v1/accounts/0x1/resource/0x1::coin::CoinStore<0x1::aptos_coin::AptosCoin>",
 	} {
 		assert.False(t, AmbiguousRequestPath(path), "%q is read as it is", path)
+	}
+}
+
+// TestLenientUnescape pins the second decoding the path and query rules read with: each valid escape
+// decoded, and a "%" that starts none kept as it is.
+func TestLenientUnescape(t *testing.T) {
+	for in, want := range map[string]string{
+		"":              "",
+		"plain":         "plain",
+		"%2e%2e;%":      "..;%",
+		"%2E":           ".",
+		"a%41%4a%6A%7e": "aAJj~",
+		"%5C%5c":        "\\\\",
+		"%zz":           "%zz",
+		"%2":            "%2",
+		"%":             "%",
+		"100%":          "100%",
+		"%%41":          "%A",
+		"%g1%1g":        "%g1%1g",
+		"%00":           "\x00",
+		"%FF":           "\xff",
+	} {
+		assert.Equal(t, want, lenientUnescape(in), "%q", in)
 	}
 }
 
