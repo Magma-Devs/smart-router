@@ -256,8 +256,9 @@ func requestHasStopped(batchCtx context.Context, relayProcessor *relaycore.Relay
 }
 
 // answerInsideStatusError returns the answer the JSON-RPC sender's 5xx carries in its body, flagged
-// as the same answer inside a 2xx is, with the 5xx's status, when the endpoint is not at fault for
-// it; nil otherwise. The session release reads that instead of the error (MAG-5674).
+// as the same answer inside a 2xx is, with the body's verdict and the 5xx's status, when the endpoint
+// is not at fault for it; nil otherwise. The session release reads that instead of the error
+// (MAG-5674); servedAnswerInsideStatusError says which of these answers also count as served.
 //
 // The body already decides the endpoint's health (healthVerdict) and the retry (retryVerdict); this
 // makes it decide the session's score too, as the rulebook's order of checks has it (Part IV, 3.1
@@ -271,7 +272,7 @@ func requestHasStopped(batchCtx context.Context, relayProcessor *relaycore.Relay
 // error, so the retry and the client's reply do not change. Only the sender's 5xx qualifies: it is
 // the error the sender classified (classifyAndWrap), while the status errors relayInnerDirect makes
 // for a REST 5xx and for any 429 are not, and a 429 is read by its status alone.
-func answerInsideStatusError(err error, scope common.ChainScope) (answer *common.RelayResult, status int) {
+func answerInsideStatusError(err error, scope common.ChainScope) (answer *relaycore.AnswerInsideError, status int) {
 	var httpErr *routersession.HTTPStatusError
 	if common.AsRouterError(err) == nil || !errors.As(err, &httpErr) || httpErr == nil ||
 		httpErr.StatusCode < http.StatusInternalServerError || len(httpErr.Body) == 0 {
@@ -281,9 +282,28 @@ func answerInsideStatusError(err error, scope common.ChainScope) (answer *common
 	if verdict == nil || verdict == common.RouterErrorUnknown || verdict.EndpointAtFault() {
 		return nil, 0
 	}
-	answer = &common.RelayResult{StatusCode: http.StatusOK, IsNodeError: true}
-	answer.ApplyRouterErrorClassification(verdict)
+	answer = &relaycore.AnswerInsideError{Result: common.RelayResult{StatusCode: http.StatusOK, IsNodeError: true}, Verdict: verdict}
+	answer.Result.ApplyRouterErrorClassification(verdict)
 	return answer, httpErr.StatusCode
+}
+
+// servedAnswerInsideStatusError is the released answer (answerInsideStatusError) that counts as the
+// same reply inside a 2xx everywhere an attempt is counted: served in the per-endpoint attempt
+// series and the per-url count, and metered by the relay processor as a node error unless it is the
+// caller's mistake (relaycore.RelayResponse.AnswerInsideError) (MAG-5674). One value feeds both, so
+// they cannot disagree. A request or data answer counts so: the caller's mistake, a method the node
+// lacks, data it does not hold.
+//
+// nil for the node's own capacity, which counts as the attempt's failure, as before: a rate limit
+// (IsRateLimited) and a resource the node has but cannot serve now (NODE_RESOURCE_UNAVAILABLE, such
+// as a -32002 request timeout). A node that says it is unavailable or overloaded otherwise is at
+// fault (EndpointAtFault) and never released. The session release still reads every released
+// answer, as before.
+func servedAnswerInsideStatusError(released *relaycore.AnswerInsideError) *relaycore.AnswerInsideError {
+	if released == nil || released.Verdict.IsRateLimited() || released.Verdict == common.RouterErrorNodeResourceUnavailable {
+		return nil
+	}
+	return released
 }
 
 // classifyAndWrap is a convenience that calls classifyDirectRPCError and returns

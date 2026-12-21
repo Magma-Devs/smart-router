@@ -96,13 +96,15 @@ func TestAnswerInsideStatusError(t *testing.T) {
 		{"no error", btc, nil, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, status := answerInsideStatusError(tc.err, common.FamilyScope(tc.family))
+			released, status := answerInsideStatusError(tc.err, common.FamilyScope(tc.family))
 			if tc.want == nil {
-				require.Nil(t, got)
+				require.Nil(t, released)
 				require.Zero(t, status)
 				return
 			}
-			require.NotNil(t, got)
+			require.NotNil(t, released)
+			require.Same(t, healthVerdictIn(tc.err, common.FamilyScope(tc.family), common.TransportJsonRPC), released.Verdict, "the body's verdict")
+			got := released.Result
 			var httpErr *routersession.HTTPStatusError
 			require.True(t, errors.As(tc.err, &httpErr))
 			require.Equal(t, httpErr.StatusCode, status, "the 5xx's own status, for the release's reason")
@@ -366,77 +368,114 @@ func TestAStatusErrorAnswerScoresAsTheSameAnswerInsideA2xx(t *testing.T) {
 	}
 }
 
-// MAG-5674: a 5xx released as an answer counts in the per-endpoint attempt series
-// (smartrouter_requests_success_total, smartrouter_requests_failed_total) as the same reply inside a
-// 200 does: each attempt counts as served and none as failed, through the real relay loop. The same
-// providers are asked either way.
+// MAG-5674: a 5xx whose body is a request or data answer counts as the same reply inside a 200
+// does, through the real relay loop: the same providers are asked, each attempt counts as served in
+// the per-endpoint attempt series (smartrouter_requests_success_total, rpc_endpoint_total_relays_serviced)
+// and none as failed, and the node-error count (smartrouter_node_errors_total and the router's own
+// tally) moves as it does for the 200: by one per attempt, and not at all for the caller's mistake.
 func TestAStatusErrorAnswerCountsAsTheSameAnswerInsideA2xx(t *testing.T) {
 	rand.InitRandomSeed()
 	for _, tc := range []struct {
 		name    string
 		request string
-		status  int // the 5xx the reply comes inside; 500 when zero
 		reply   string
 	}{
-		{"a raw transaction that does not decode (-22)", decodeUndecodableTx, 0, txDecodeFailed},
-		{"a write that does not decode (-22)", sendUndecodableTx, 0, txDecodeFailed},
-		{"a parameter of the wrong type (-3)", getBlockHashOfText, 0, stringNotNumber},
-		{"an invalid address (-5)", verifyMessageBadKey, 0, invalidAddress},
-		{"invalid params (-32602)", getBlockHeaderBad, 0, invalidParams},
-		{"a method this node lacks (-32601)", getBlockHash, 0, bitcoindError(-32601, "Method not found")},
-		{"a rate limit inside a 503", getBlockHash, http.StatusServiceUnavailable, rateLimit},
+		{"a raw transaction that does not decode (-22)", decodeUndecodableTx, txDecodeFailed},
+		{"a write that does not decode (-22)", sendUndecodableTx, txDecodeFailed},
+		{"a parameter of the wrong type (-3)", getBlockHashOfText, stringNotNumber},
+		{"an invalid address (-5)", verifyMessageBadKey, invalidAddress},
+		{"no transaction index (-5)", bitcoindGetRawTransaction, bitcoindNoTxIndex},
+		{"a height past the tip (-8)", bitcoindGetBlockHashNegated, bitcoindHeightOutOfRange},
+		{"invalid params (-32602)", getBlockHeaderBad, invalidParams},
+		{"a method this node lacks (-32601)", getBlockHash, bitcoindError(-32601, "Method not found")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			status := tc.status
-			if status == 0 {
-				status = http.StatusInternalServerError
-			}
-			hits5xx, served5xx, failed5xx := countBitcoindAttempts(t, tc.request, status, tc.reply)
-			hits200, served200, failed200 := countBitcoindAttempts(t, tc.request, http.StatusOK, tc.reply)
+			in5xx := countBitcoindAttempts(t, tc.request, http.StatusInternalServerError, tc.reply)
+			in200 := countBitcoindAttempts(t, tc.request, http.StatusOK, tc.reply)
 
-			require.Equal(t, hits200, hits5xx, "the same providers are asked inside a 200 and a %d", status)
-			require.Equal(t, float64(hits5xx), served5xx, "inside a %d, each attempt counts as served", status)
-			require.Zero(t, failed5xx, "inside a %d, no attempt counts as failed", status)
-			require.Equal(t, served200, served5xx, "served counts the same inside a 200 and a %d", status)
-			require.Equal(t, failed200, failed5xx, "failed counts the same inside a 200 and a %d", status)
+			require.Positive(t, in5xx.hits)
+			require.Equal(t, float64(in5xx.hits), in5xx.served, "inside a 500, each attempt counts as served")
+			require.Zero(t, in5xx.failed, "inside a 500, no attempt counts as failed")
+			require.Equal(t, in200, in5xx, "every count moves the same inside a 200 and a 500")
 		})
 	}
 }
 
-// The other side: a 5xx whose body is the node's fault is not released, and each attempt still counts
-// as failed.
-func TestAStatusErrorOfTheNodesFaultCountsAsFailed(t *testing.T) {
+// The other side: a 5xx whose body is the node's fault, a rate limit, or the node unable to serve the
+// request now counts as failed, as before: each attempt counts as failed, none as served, and the
+// node-error count does not move.
+func TestAStatusErrorOfTheNodesFaultOrCapacityCountsAsFailed(t *testing.T) {
 	rand.InitRandomSeed()
 	for _, tc := range []struct {
-		name  string
-		reply string
+		name   string
+		status int
+		reply  string
 	}{
-		{"an internal error (-32603)", bitcoindInternalErr},
-		{"a node still warming up (-28)", bitcoindError(-28, "Loading block index...")},
-		{"a code no row knows", bitcoindError(-12345, "something undocumented")},
+		{"an internal error (-32603)", http.StatusInternalServerError, bitcoindInternalErr},
+		{"a node still warming up (-28)", http.StatusInternalServerError, bitcoindError(-28, "Loading block index...")},
+		{"a code no row knows", http.StatusInternalServerError, bitcoindError(-12345, "something undocumented")},
+		{"a rate limit inside a 503 (-32090)", http.StatusServiceUnavailable, rateLimit},
+		{"a limit exceeded inside a 503 (-32005)", http.StatusServiceUnavailable, bitcoindError(-32005, "limit exceeded")},
+		{"a request timeout inside a 504 (-32002)", http.StatusGatewayTimeout, bitcoindError(-32002, "request timed out")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			hits, served, failed := countBitcoindAttempts(t, getBlockHash, http.StatusInternalServerError, tc.reply)
+			got := countBitcoindAttempts(t, getBlockHash, tc.status, tc.reply)
 
-			require.Positive(t, hits)
-			require.Zero(t, served, "no attempt counts as served")
-			require.Equal(t, float64(hits), failed, "each attempt counts as failed")
+			require.Positive(t, got.hits)
+			require.Equal(t, attemptCount{hits: got.hits, failed: float64(got.hits)}, got,
+				"each attempt counts as failed, none as served, and no node error")
 		})
 	}
+}
+
+// attemptCount is what one request moved on a fresh BTC router whose three providers all answer
+// alike.
+type attemptCount struct {
+	hits       int64   // requests the providers got
+	served     float64 // smartrouter_requests_success_total
+	failed     float64 // smartrouter_requests_failed_total
+	serviced   float64 // rpc_endpoint_total_relays_serviced
+	nodeErrors float64 // smartrouter_node_errors_total
+	tallied    uint64  // node errors on the router's own tally
 }
 
 // countBitcoindAttempts sends request to a fresh BTC router whose three providers all answer with
-// status and reply, and returns the requests the providers got and how many of the router's attempts
-// counted as served and as failed.
-func countBitcoindAttempts(t *testing.T, request string, status int, reply string) (hits int64, served, failed float64) {
+// status and reply, and returns what that moved. The metrics registry is process-wide, so each count
+// is the difference of two readings.
+func countBitcoindAttempts(t *testing.T, request string, status int, reply string) attemptCount {
 	t.Helper()
 	server, providerHits, _ := threeProviderRouter(t, "BTC", newScoringSpy("BTC"), func(int64) upstreamReply {
 		return upstreamReply{status, reply}
 	})
-	servedBefore, failedBefore := attemptCounts(t, "BTC")
+	logs, err := metrics.NewRPCConsumerLogs(server.smartRouterEndpointMetrics, nil, nil)
+	require.NoError(t, err)
+	server.rpcSmartRouterLogs = logs
+	server.relayErrors = relaycore.NewRelayErrorTally()
+	spec := map[string]string{"spec": "BTC"}
+	read := func() attemptCount {
+		served, failed := attemptCounts(t, "BTC")
+		return attemptCount{
+			served:     served,
+			failed:     failed,
+			serviced:   gatherCounter(t, "rpc_endpoint_total_relays_serviced", spec),
+			nodeErrors: gatherCounter(t, "smartrouter_node_errors_total", spec),
+		}
+	}
+	before := read()
 	_, _, _ = sendThroughRouter(t, server, "BTC", request)
-	servedAfter, failedAfter := attemptCounts(t, "BTC")
-	return providerHits.Load(), servedAfter - servedBefore, failedAfter - failedBefore
+	after := read()
+	var tallied uint64
+	for _, count := range server.relayErrors.Counts() {
+		tallied += count.NodeErrors
+	}
+	return attemptCount{
+		hits:       providerHits.Load(),
+		served:     after.served - before.served,
+		failed:     after.failed - before.failed,
+		serviced:   after.serviced - before.serviced,
+		nodeErrors: after.nodeErrors - before.nodeErrors,
+		tallied:    tallied,
+	}
 }
 
 // A write that one provider accepts while another refuses: the refusal is about the transaction, not
