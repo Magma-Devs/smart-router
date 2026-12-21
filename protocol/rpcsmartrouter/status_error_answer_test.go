@@ -378,6 +378,9 @@ const (
 	cometBFTCommitTx      = `{"jsonrpc":"2.0","id":1,"method":"broadcast_tx_commit","params":{"tx":"AQID"}}`
 	cometBFTMempoolFull   = `mempool is full: number of txs 5000 (max: 5000), total txs bytes 1048576 (max: 1073741824)`
 	cometBFTCommitTimeout = `timed out waiting for tx to be included in a block`
+	// CometBFT's broadcast_tx_commit refuses with the WebSocket subscribe's words before it sends
+	// the transaction.
+	cometBFTClientSubscriptionLimit = `max_subscriptions_per_client 5 reached`
 )
 
 // MAG-5674: a 5xx whose body is a request or data answer counts as the same reply inside a 200
@@ -393,9 +396,6 @@ func TestAStatusErrorAnswerCountsAsTheSameAnswerInsideA2xx(t *testing.T) {
 		request string
 		status  int // the 5xx the reply comes inside; 500 when zero
 		reply   string
-		// retriedInside5xx: the retry of a reply that ends the relay inside a 200 follows the 5xx's
-		// status, as before, so more providers are asked inside the 5xx. Each attempt counts the same.
-		retriedInside5xx bool
 	}{
 		{name: "a raw transaction that does not decode (-22)", request: decodeUndecodableTx, reply: txDecodeFailed},
 		{name: "a write that does not decode (-22)", request: sendUndecodableTx, reply: txDecodeFailed},
@@ -405,10 +405,6 @@ func TestAStatusErrorAnswerCountsAsTheSameAnswerInsideA2xx(t *testing.T) {
 		{name: "a height past the tip (-8)", request: bitcoindGetBlockHashNegated, reply: bitcoindHeightOutOfRange},
 		{name: "invalid params (-32602)", request: getBlockHeaderBad, reply: invalidParams},
 		{name: "a method this node lacks (-32601)", request: getBlockHash, reply: bitcoindError(-32601, "Method not found")},
-		{
-			name: "an eth_getLogs range over the node's limit (-32005) inside a 503", chainID: "ETH1", request: ethGetLogsWideRange,
-			status: http.StatusServiceUnavailable, reply: ethTooManyLogs, retriedInside5xx: true,
-		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			chainID, status := tc.chainID, tc.status
@@ -424,19 +420,17 @@ func TestAStatusErrorAnswerCountsAsTheSameAnswerInsideA2xx(t *testing.T) {
 			require.Positive(t, in5xx.hits)
 			require.Equal(t, float64(in5xx.hits), in5xx.served, "inside a %d, each attempt counts as served", status)
 			require.Zero(t, in5xx.failed, "inside a %d, no attempt counts as failed", status)
-			if tc.retriedInside5xx {
-				require.Equal(t, in200.perAttempt(), in5xx.perAttempt(), "each attempt counts the same inside a 200 and a %d", status)
-				return
-			}
 			require.Equal(t, in200, in5xx, "every count moves the same inside a 200 and a %d", status)
 		})
 	}
 }
 
-// The other side: a 5xx whose body is the node's fault, or the node out of capacity or timed out,
-// counts as failed, as before: each attempt counts as failed, none as served, and none as a node
-// error.
-func TestAStatusErrorOfTheNodesFaultOrCapacityCountsAsFailed(t *testing.T) {
+// The other side: a 5xx whose body is the node's fault, or an answer that is not about the request
+// or the data it names, counts as before: each attempt counts as failed, none as served, and none
+// as a node error. That holds for the node out of capacity or timed out, for the node refusing the
+// router, for the node's own state, and for a verdict that cannot tell which it is, such as the
+// -32005 every non-Solana chain reads as NODE_LIMIT_EXCEEDED whatever its text.
+func TestAStatusErrorThatIsNotARequestOrDataAnswerCountsAsBefore(t *testing.T) {
 	rand.InitRandomSeed()
 	for _, tc := range []struct {
 		name         string
@@ -445,6 +439,9 @@ func TestAStatusErrorOfTheNodesFaultOrCapacityCountsAsFailed(t *testing.T) {
 		request      string // getblockhash when empty
 		status       int
 		reply        string
+		// servedInside200: the same reply inside a 200 counts each attempt as served and as a node
+		// error.
+		servedInside200 bool
 	}{
 		{name: "an internal error (-32603)", status: http.StatusInternalServerError, reply: bitcoindInternalErr},
 		{name: "a node still warming up (-28)", status: http.StatusInternalServerError, reply: bitcoindError(-28, "Loading block index...")},
@@ -460,6 +457,15 @@ func TestAStatusErrorOfTheNodesFaultOrCapacityCountsAsFailed(t *testing.T) {
 		{
 			name: "a CometBFT commit timeout inside a 500", chainID: "COSMOSHUB", apiInterface: spectypes.APIInterfaceTendermintRPC,
 			request: cometBFTCommitTx, status: http.StatusInternalServerError, reply: cometBFTInternalError(cometBFTCommitTimeout),
+		},
+		{
+			name: "a CometBFT client's subscription limit inside a 500", chainID: "COSMOSHUB", apiInterface: spectypes.APIInterfaceTendermintRPC,
+			request: cometBFTCommitTx, status: http.StatusInternalServerError, reply: cometBFTInternalError(cometBFTClientSubscriptionLimit),
+		},
+		{name: "the node's own wallet without the funds (-6)", status: http.StatusInternalServerError, reply: bitcoindError(-6, "Insufficient funds")},
+		{
+			name: "an eth_getLogs range over the node's limit (-32005) inside a 503", chainID: "ETH1", request: ethGetLogsWideRange,
+			status: http.StatusServiceUnavailable, reply: ethTooManyLogs, servedInside200: true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -478,6 +484,12 @@ func TestAStatusErrorOfTheNodesFaultOrCapacityCountsAsFailed(t *testing.T) {
 			require.Positive(t, got.hits)
 			require.Equal(t, attemptCount{hits: got.hits, failed: float64(got.hits)}, got,
 				"each attempt counts as failed, none as served, and no node error")
+			if tc.servedInside200 {
+				in200 := countAttempts(t, chainID, apiInterface, request, http.StatusOK, tc.reply)
+				require.Positive(t, in200.hits)
+				require.Equal(t, [5]float64{1, 0, 1, 1, 1}, in200.perAttempt(),
+					"inside a 200, each attempt counts as served and as a node error")
+			}
 		})
 	}
 }

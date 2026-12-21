@@ -167,8 +167,8 @@ type RelayResponse struct {
 	Err         error
 
 	// AnswerInsideError, on a response that failed with Err, is the node's answer that Err's JSON-RPC
-	// 5xx carries, when its sender counts that body as the same reply inside a 2xx: a request or data
-	// answer, not the node's own capacity (rpcsmartrouter's servedAnswerInsideStatusError, MAG-5674).
+	// 5xx carries, when its sender counts that body as the same reply inside a 2xx: an answer about the
+	// request or the data it names (rpcsmartrouter's servedAnswerInsideStatusError, MAG-5674).
 	// The relay reads Err, so the retry and the client's reply are the 5xx's. The node-error metric and
 	// the router's tally count the answer as they count the same reply inside a 2xx (handleResponse).
 	// nil for any other response.

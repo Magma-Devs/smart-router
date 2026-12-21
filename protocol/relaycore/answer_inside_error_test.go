@@ -72,7 +72,7 @@ func TestRelayProcessor_AnAnswerInsideA5xxIsMeteredAsInsideA2xx(t *testing.T) {
 	}{
 		{"a data answer (Bitcoin -3)", answerInside5xx(common.RouterErrorChainBitcoinTypeError), true},
 		{"a method the node lacks", answerInside5xx(common.RouterErrorNodeMethodNotFound), true},
-		{"a limit on what the request asks", answerInside5xx(common.RouterErrorNodeLimitExceeded), true},
+		{"data the node does not hold", answerInside5xx(common.RouterErrorNodeDataNotHeld), true},
 		{"the caller's mistake (Bitcoin -22)", answerInside5xx(common.RouterErrorChainBitcoinDeserializationError), false},
 		{"no answer", nil, false},
 	} {

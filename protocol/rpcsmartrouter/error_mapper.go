@@ -298,32 +298,94 @@ func answerVerdict(verdict *common.RouterError) bool {
 // same reply inside a 2xx everywhere an attempt is counted: served in the per-endpoint attempt
 // series and the per-url count, and metered by the relay processor as a node error unless it is the
 // caller's mistake (relaycore.RelayResponse.AnswerInsideError) (MAG-5674). One value feeds both, so
-// they cannot disagree. A request or data answer counts so: the caller's mistake, a limit on what
-// the request asks, a method the node lacks, data it does not hold.
+// they cannot disagree. Only an answer about the request or the data it names counts so
+// (requestOrDataAnswer).
 //
-// nil for the node's own capacity or timeout (nodesOwnCapacity), which counts as the attempt's
-// failure, as before. A node that says it is unavailable or overloaded otherwise is at fault
-// (EndpointAtFault) and never released. The session release still reads every released answer, as
-// before.
+// nil for every other released answer, which counts as the attempt's failure, as before: the
+// node's own capacity or timeout, the node refusing the router (its key or plan), the node's own
+// state, and a verdict that cannot tell which it is. A node that says it is unavailable or
+// overloaded otherwise is at fault (EndpointAtFault) and never released. The session release still
+// reads every released answer, as before.
 func servedAnswerInsideStatusError(released *relaycore.AnswerInsideError) *relaycore.AnswerInsideError {
-	if released == nil || nodesOwnCapacity(released.Verdict) {
+	if released == nil || !requestOrDataAnswer(released.Verdict) {
 		return nil
 	}
 	return released
 }
 
-// nodesOwnCapacity reports whether verdict, an answer the release reads (answerVerdict), is the node
-// out of capacity or timed out rather than an answer about the request: a rate limit, a full
-// mempool, as many subscribing clients as the node serves, a resource it cannot serve now (such as
-// a -32002 request timeout), and a transaction not committed within the node's timeout. No field of
-// the registry tells these apart: IsRateLimited also holds for NODE_LIMIT_EXCEEDED, a limit on what
-// the request asks (an eth_getLogs range), which is an answer about the request. A verdict the
-// release reads is placed on one side or the other in TestEveryReleasedVerdictHasASide.
-func nodesOwnCapacity(verdict *common.RouterError) bool {
+// requestOrDataAnswer reports whether verdict, an answer the release reads (answerVerdict), is an
+// answer about the request or the data the request names: a method or a feature the node does not
+// serve, the request as sent, data the node does not hold, a reply too large for the request, the
+// chain's answer about a transaction or a call, and the caller's mistake. No field of the registry
+// tells these apart from the rest. A verdict the release reads is placed on one side or the other
+// in TestEveryReleasedVerdictHasASide.
+//
+// Not here, so counted as before:
+//   - The node's capacity or timeout: a rate limit, a full mempool, as many subscribing clients as
+//     the node serves, a resource it cannot serve now (such as a -32002 request timeout), and a
+//     transaction not committed within the node's timeout.
+//   - The node refusing the router: NODE_UNAUTHORIZED, NODE_ACCESS_DENIED, and
+//     NODE_SUBSCRIPTION_LIMIT, the subscriptions the node allows one client.
+//   - The node's own state: an account index it does not keep (CHAIN_SOLANA_EXCLUDED_FROM_INDEX),
+//     a transaction it did not take in (CHAIN_STARKNET_FAILED_TO_RECEIVE_TX), its own wallet's
+//     balance (CHAIN_BITCOIN_WALLET_INSUFFICIENT_FUNDS).
+//   - A verdict that cannot tell which it is: NODE_LIMIT_EXCEEDED, which every non-Solana -32005
+//     reads as whatever its text, a limit on the request and the node's own rate limit alike; and
+//     NODE_UNRECOGNIZED_ERROR.
+func requestOrDataAnswer(verdict *common.RouterError) bool {
 	switch verdict {
-	case common.RouterErrorRateLimited, common.RouterErrorNodeRateLimited, common.RouterErrorNodeHTTP2RateLimited,
-		common.RouterErrorChainMempoolFull, common.RouterErrorNodeSubscriptionCapacity,
-		common.RouterErrorNodeResourceUnavailable, common.RouterErrorNodeAborted:
+	case
+		// A method or a feature the node does not serve, and the request as sent.
+		common.RouterErrorNodeMethodNotFound, common.RouterErrorNodeMethodNotSupported,
+		common.RouterErrorNodeUnimplemented, common.RouterErrorNodeEndpointNotFound,
+		common.RouterErrorNodeMethodNotAllowed, common.RouterErrorNodeRefusedRequest,
+		common.RouterErrorNodeParseError,
+		// Data the node does not hold, and a reply too large for the request.
+		common.RouterErrorNodeResourceNotFound, common.RouterErrorNodeDataNotHeld,
+		common.RouterErrorChainBlockNotFound, common.RouterErrorChainTxNotFound,
+		common.RouterErrorChainReceiptNotFound, common.RouterErrorChainStatePruned,
+		common.RouterErrorChainDataNotAvailable, common.RouterErrorChainBlockTooOld,
+		common.RouterErrorChainLogResponseTooLarge, common.RouterErrorChainResponseTooLarge,
+		// The chain's answer about a transaction or a call.
+		common.RouterErrorChainNonceTooLow, common.RouterErrorChainNonceTooHigh,
+		common.RouterErrorChainInsufficientFunds, common.RouterErrorChainGasTooLow,
+		common.RouterErrorChainGasLimitExceeded, common.RouterErrorChainTxUnderpriced,
+		common.RouterErrorChainTxAlreadyKnown, common.RouterErrorChainTxReplacementUnderpriced,
+		common.RouterErrorChainTxTooLarge, common.RouterErrorChainMaxFeeBelowBase,
+		common.RouterErrorChainInvalidSequence, common.RouterErrorChainInsufficientFee,
+		common.RouterErrorChainTxRejected, common.RouterErrorChainDoubleSpend,
+		common.RouterErrorChainInvalidSignature, common.RouterErrorChainExecutionReverted,
+		common.RouterErrorChainOutOfGas, common.RouterErrorChainStackOverflow,
+		common.RouterErrorChainInvalidOpcode, common.RouterErrorChainWriteProtection,
+		common.RouterErrorChainContractSizeExceeded, common.RouterErrorChainAccountNotFound,
+		common.RouterErrorChainZkEVMOutOfCounters,
+		// Solana's rows.
+		common.RouterErrorChainSolanaMissingLongTerm, common.RouterErrorChainSolanaLedgerJump,
+		common.RouterErrorChainSolanaBlockhashNotFound, common.RouterErrorChainSolanaSimulationFailed,
+		common.RouterErrorChainSolanaSignatureVerifyFailed, common.RouterErrorChainSolanaSignatureLengthMismatch,
+		common.RouterErrorChainSolanaBlockStatusUnavailable, common.RouterErrorChainSolanaTxVersionUnsupported,
+		common.RouterErrorChainSolanaMinContextSlotNotReached,
+		// Starknet's rows.
+		common.RouterErrorChainStarknetClassNotFound, common.RouterErrorChainStarknetCompilationFailed,
+		common.RouterErrorChainStarknetClassAlreadyDeclared, common.RouterErrorChainStarknetContractError,
+		common.RouterErrorChainStarknetTxExecError, common.RouterErrorChainStarknetInvalidNonce,
+		common.RouterErrorChainStarknetInsufficientFee, common.RouterErrorChainStarknetInsufficientBalance,
+		common.RouterErrorChainStarknetValidationFailure, common.RouterErrorChainStarknetContractNotFound,
+		common.RouterErrorChainStarknetBlockNotFound, common.RouterErrorChainStarknetTxHashNotFound,
+		common.RouterErrorChainStarknetDuplicateTx, common.RouterErrorChainStarknetTxVersionUnsupported,
+		// Bitcoin's rows.
+		common.RouterErrorChainBitcoinVerifyError, common.RouterErrorChainBitcoinVerifyRejected,
+		common.RouterErrorChainBitcoinAlreadyInChain, common.RouterErrorChainBitcoinInvalidParameter,
+		common.RouterErrorChainBitcoinInvalidAddressOrKey, common.RouterErrorChainBitcoinDeserializationError,
+		common.RouterErrorChainBitcoinTypeError,
+		// NEAR's and Tron's rows.
+		common.RouterErrorChainNEARUnknownBlock, common.RouterErrorChainNEARUnknownChunk,
+		common.RouterErrorChainNEARInvalidShardID, common.RouterErrorChainTronBlockHashNotHeld,
+		// The caller's mistake.
+		common.RouterErrorUserParseError, common.RouterErrorUserInvalidRequest,
+		common.RouterErrorUserInvalidParams, common.RouterErrorUserInvalidBlockFormat,
+		common.RouterErrorUserInvalidAddress, common.RouterErrorUserRequestTooLarge,
+		common.RouterErrorUserInvalidHex:
 		return true
 	}
 	return false
