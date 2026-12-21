@@ -25,24 +25,33 @@ import (
 // markUnpairedReply), a REST read's 2xx that is not the node's answer, and a REST read's redirect
 // the sender did not follow (MAG-5254; heldReadFault, restReadRedirectNotFollowed).
 //
-// Such a fault counts toward --bench-after only once another provider has answered the same
-// request: then this provider failed a read another one served, which is what the count is for. A
-// not-found the not-found rule treats as the answer is such an answer too, as the relay processor
-// counts it (relaycore.WithNotFoundAnswerHook, MAG-6332), unless the request itself carries a
-// not-found row's words (common.RequestCarriesNotFoundWords).
+// Such a fault counts toward --bench-after only once a different provider has answered the same
+// request: then this provider failed a read another one served, which is what the count is for. An
+// answer from another url of the same provider settles none of that provider's own faults, as for
+// gRPC (routersession.RequestEndpointHealth): a provider is the configured provider name across all
+// its urls. A not-found the not-found rule treats as the answer is such an answer too, as the relay
+// processor counts it (relaycore.WithNotFoundAnswerHook, MAG-6332), unless the request itself
+// carries a not-found row's words (common.RequestCarriesNotFoundWords).
 // When no provider answers, the request failed the same way everywhere, and no provider is
-// counted for it. A strike held when an answer arrives is applied then, once; a fault that arrives
-// after an answer (a hedge's slower attempt) is not held and counts at once. Every other part of a
-// fault is unchanged: the read is still retried on another provider, and the provider's score
-// still takes the failure.
+// counted for it. A strike held when a different provider's answer arrives is applied then, once;
+// a fault that arrives after such an answer (a hedge's slower attempt) is not held and counts at
+// once. Once two providers have answered, every later fault counts at once. A strike belongs to the
+// endpoint's run of refusals it was observed in (routersession.Endpoint.HeldStrike): one held across
+// a reset of the endpoint's health (a relay it served, a probe's re-enable, an operator's reset)
+// does nothing when applied. Every other part of a fault is unchanged: the read is still retried on
+// another provider, and the provider's score still takes the failure.
 //
 // One holder lives in the context of one client request (ProcessRelaySend), shared by its attempts,
 // retries and hedges. A context without one (the router's own relays, direct callers in tests)
 // holds nothing, so every fault there counts at once, as before.
 type readFaultHolder struct {
-	mu       sync.Mutex
-	answered bool
-	held     []func()
+	mu sync.Mutex
+	// answeredBy is the first provider that answered the request, "" while none has, and
+	// answeredByTwo whether a second, different one has too: a fault of any provider then has a
+	// different provider's answer.
+	answeredBy    string
+	answeredByTwo bool
+	held          []heldStrike
 	// heldCount is how many faults the request has had held, applied or not, and otherFailures how
 	// many of its attempts failed in any other way (noteOtherFailure). Together they open a read's
 	// deciding attempt (onlyHeldFaults).
@@ -50,18 +59,25 @@ type readFaultHolder struct {
 	otherFailures int
 }
 
-// hold keeps strike until the request is answered and reports whether it did. It returns false when
-// the request is already answered, or when there is no holder: the caller then strikes at once.
-func (h *readFaultHolder) hold(strike func()) bool {
-	if h == nil {
+// heldStrike is one held fault: the provider that gave it and the strike that counts it.
+type heldStrike struct {
+	provider string
+	strike   func()
+}
+
+// hold keeps strike, the fault provider gave, until a different provider answers the request, and
+// reports whether it did. It returns false when a different provider has already answered, when the
+// provider is not named, or when there is no holder: the caller then strikes at once.
+func (h *readFaultHolder) hold(provider string, strike func()) bool {
+	if h == nil || provider == "" {
 		return false
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.answered {
+	if h.answeredByTwo || (h.answeredBy != "" && h.answeredBy != provider) {
 		return false
 	}
-	h.held = append(h.held, strike)
+	h.held = append(h.held, heldStrike{provider: provider, strike: strike})
 	h.heldCount++
 	return true
 }
@@ -88,22 +104,38 @@ func (h *readFaultHolder) onlyHeldFaults() bool {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return !h.answered && h.heldCount > 0 && h.otherFailures == 0
+	return h.answeredBy == "" && h.heldCount > 0 && h.otherFailures == 0
 }
 
-// answer records that a provider answered the request, with data or with a not-found the not-found
-// rule treats as the answer, and applies every strike held so far, each once. Later faults of the
-// same request then count at once (hold returns false).
-func (h *readFaultHolder) answer() {
-	if h == nil {
+// answer records that provider answered the request, with data or with a not-found the not-found
+// rule treats as the answer, and applies every strike held so far for a different provider, each
+// once. The strikes of provider's own faults stay held: another of its urls answering does not
+// settle them. Later faults of other providers then count at once (hold returns false). An answer
+// with no provider named settles nothing.
+func (h *readFaultHolder) answer(provider string) {
+	if h == nil || provider == "" {
 		return
 	}
 	h.mu.Lock()
-	h.answered = true
-	held := h.held
-	h.held = nil
+	if h.answeredByTwo || h.answeredBy == provider {
+		h.mu.Unlock()
+		return
+	}
+	if h.answeredBy == "" {
+		h.answeredBy = provider
+	} else {
+		h.answeredByTwo = true
+	}
+	var settled []func()
+	h.held = slices.DeleteFunc(h.held, func(held heldStrike) bool {
+		if held.provider == provider {
+			return false
+		}
+		settled = append(settled, held.strike)
+		return true
+	})
 	h.mu.Unlock()
-	for _, strike := range held {
+	for _, strike := range settled {
 		strike()
 	}
 }
@@ -118,14 +150,15 @@ func withAttemptHeldMark(ctx context.Context, held *atomic.Bool) context.Context
 	return context.WithValue(ctx, attemptHeldKey{}, held)
 }
 
-// holdReadFault holds strike on the request's readFaultHolder and reports whether it did, as
-// readFaultHolder.hold does, and marks the attempt as held (withAttemptHeldMark) when it did.
+// holdReadFault holds strike, the fault provider gave, on the request's readFaultHolder and reports
+// whether it did, as readFaultHolder.hold does, and marks the attempt as held (withAttemptHeldMark)
+// when it did.
 //
 // The relay path holds every fault through it. A fault held by calling hold directly leaves its
 // attempt unmarked, so the relay path also records it as a failure of another kind
 // (noteOtherFailure), and the read never makes its deciding attempt.
-func holdReadFault(ctx context.Context, strike func()) bool {
-	if !readFaultHolderOf(ctx).hold(strike) {
+func holdReadFault(ctx context.Context, provider string, strike func()) bool {
+	if !readFaultHolderOf(ctx).hold(provider, strike) {
 		return false
 	}
 	if held, ok := ctx.Value(attemptHeldKey{}).(*atomic.Bool); ok {

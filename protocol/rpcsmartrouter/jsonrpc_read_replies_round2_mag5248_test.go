@@ -239,9 +239,9 @@ func TestRelayInnerDirect_AReadBatchReplyNotOfTheBatchsShapeIsHeldPerRequest_MAG
 			require.True(t, faulty.endpoint.IsEnabled(), "held: no answer yet")
 			require.Zero(t, faulty.endpoint.ConnectionRefusals)
 
-			answering := newDirectRelayHarness(t, http.StatusOK, answer)
+			answering := newDirectRelayHarness(t, http.StatusOK, answer).ofProvider("another-provider")
 			require.False(t, relay(ctx, answering, read))
-			require.False(t, faulty.endpoint.IsEnabled(), "another endpoint's answer counts the held fault")
+			require.False(t, faulty.endpoint.IsEnabled(), "a different provider's answer counts the held fault")
 			require.True(t, answering.endpoint.IsEnabled())
 		})
 

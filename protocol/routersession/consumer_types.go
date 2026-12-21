@@ -577,6 +577,20 @@ func (e *Endpoint) MarkUnhealthy(reason EndpointDisableReason) {
 	e.markUnhealthyAt(time.Now(), reason)
 }
 
+// HeldStrike returns MarkUnhealthy(reason) for a fault observed now that counts only once it is
+// confirmed later, as RequestEndpointHealth's pending faults do. The strike belongs to the current
+// run of consecutive refusals: once the endpoint's health is reset (a relay it served, a probe's
+// re-enable, a re-established connection, an operator's reset through the debug API), applying it
+// does nothing.
+func (e *Endpoint) HeldStrike(reason EndpointDisableReason) func() {
+	e.mu.RLock()
+	reset := e.healthResetGeneration
+	e.mu.RUnlock()
+	return func() {
+		e.markUnhealthySince(time.Now(), reason, &reset)
+	}
+}
+
 // disableLocked performs the Enabled→false transition and records the evidence that belongs to it:
 // the instant, the reason, and a cleared recovery streak. Caller must hold e.mu for writing and must
 // have already checked that the endpoint IS currently enabled — this is the edge, not a level.
