@@ -770,7 +770,7 @@ func (dgm *DirectGRPCSubscriptionManager) replaceInBackground(hashedParams, meth
 		return
 	}
 	goesOn := func(url string) bool {
-		return dgm.takesAReplacement(url, apiName) && !dgm.liveStreamIsOn(hashedParams, url)
+		return dgm.takesAReplacement(context.Background(), url, apiName) && !dgm.liveStreamIsOn(hashedParams, url)
 	}
 	go func() {
 		opened := false
