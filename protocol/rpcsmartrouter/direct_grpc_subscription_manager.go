@@ -67,6 +67,11 @@ type grpcActiveSubscription struct {
 	// goroutine that owns the stream.
 	endpointURL string
 
+	// upstreamCount is the subscription's place in smartrouter_upstream_subscriptions_active,
+	// counted from registerSubscriptionLocked to releaseSubscription, under the provider of
+	// endpointURL, which moveRefusedStream moves it with. Guarded by the manager's lock.
+	upstreamCount upstreamSubscriptionCount
+
 	// Router-generated unique subscription ID
 	routerSubscriptionID string
 
@@ -1439,6 +1444,9 @@ func (dgm *DirectGRPCSubscriptionManager) listenForUpstreamMessages(
 
 	msgFactory := dynamic.NewMessageFactoryWithDefaults()
 	answered := false
+	// The listener owns the stream, so it reads endpointURL unlocked; a stream moved to another
+	// endpoint or restored gets a listener of its own.
+	provider := dgm.endpointNames.name(activeSub.endpointURL)
 
 	for {
 		select {
@@ -1489,6 +1497,11 @@ func (dgm *DirectGRPCSubscriptionManager) listenForUpstreamMessages(
 				}
 				reconnectInFlight = dgm.endOrRestore(ctx, hashedParams, activeSub, err)
 				return
+			}
+
+			// Once per message the node sent, before the fan-out to the clients.
+			if dgm.metricsManager != nil {
+				dgm.metricsManager.CountUpstreamSubscriptionNotification(dgm.chainID, dgm.apiInterface, provider)
 			}
 
 			// The endpoint answered this stream, so a rate-limit hold-off standing for it is
@@ -1680,6 +1693,7 @@ func (dgm *DirectGRPCSubscriptionManager) moveRefusedStream(
 	activeSub.upstreamStream = opened.stream
 	activeSub.methodDescriptor = opened.methodDesc
 	activeSub.endpointURL = endpoint.Url
+	activeSub.upstreamCount.moveLocked(dgm.metricsManager, dgm.chainID, dgm.apiInterface, dgm.endpointNames.name(endpoint.Url))
 	walk.opened = time.Now()
 	activeSub.walk = walk
 	activeSub.lock.Unlock()
@@ -2099,6 +2113,7 @@ func (dgm *DirectGRPCSubscriptionManager) releaseSubscription(hashedParams strin
 	// matching decrement. Gating it on the identity check instead would strand the slot
 	// of any subscription that left the map by another route.
 	dgm.totalSubscriptions.Add(-1)
+	activeSub.upstreamCount.closeLocked(dgm.metricsManager, dgm.chainID, dgm.apiInterface)
 	dgm.lock.Unlock()
 
 	// Untrack per client, or checkClientSubscriptionLimit keeps counting a dead
@@ -2142,6 +2157,7 @@ func (dgm *DirectGRPCSubscriptionManager) registerSubscriptionLocked(hashedParam
 	dgm.activeSubscriptions[key] = activeSub
 	dgm.joinableSubscriptions[hashedParams] = activeSub
 	dgm.liveSubscriptions[hashedParams] = append(dgm.liveSubscriptions[hashedParams], activeSub)
+	activeSub.upstreamCount.openLocked(dgm.metricsManager, dgm.chainID, dgm.apiInterface, dgm.endpointNames.name(activeSub.endpointURL))
 	return key
 }
 

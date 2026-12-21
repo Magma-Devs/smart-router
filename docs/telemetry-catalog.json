@@ -2072,6 +2072,38 @@
       "notes": ""
     },
     {
+      "name": "smartrouter_upstream_subscription_notifications_total",
+      "type": "counter",
+      "help": "Notifications the router received on the subscriptions it holds open on a provider, WebSocket and gRPC, each counted once however many clients it goes to. The series exists at 0 from the provider's first subscription, so a provider that acknowledges subscribes and delivers nothing reads 0, not absent.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "provider_address",
+        "endpoint_id"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_upstream_subscriptions_active",
+      "type": "gauge",
+      "help": "Subscriptions the router holds open on a provider, WebSocket and gRPC: one per upstream subscription, however many clients share it. It rises when the provider acknowledges a subscribe and falls when the router ends the subscription (its last client left, the provider ended it, a restore failed, or its url stayed out of rotation for the head-stall grace). A subscription the router is restoring on its own url stays counted. Read it beside smartrouter_upstream_subscription_notifications_total: a provider that holds subscriptions and delivers no notification while the chain moves is silent.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "provider_address",
+        "endpoint_id"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
       "name": "smartrouter_ws_connections_active",
       "type": "gauge",
       "help": "Number of currently active WebSocket connections served by the smart router.",

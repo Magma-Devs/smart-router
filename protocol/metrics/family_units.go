@@ -122,6 +122,8 @@ var FamilyUnits = map[string]FamilyUnit{
 	"smartrouter_subscription_clients_dropped_total":            Unitless(UnitlessCount),
 	"smartrouter_total_errored":                                 Unitless(UnitlessCount),
 	"smartrouter_total_relays_serviced":                         Unitless(UnitlessCount),
+	"smartrouter_upstream_subscription_notifications_total":     Unitless(UnitlessCount),
+	"smartrouter_upstream_subscriptions_active":                 Unitless(UnitlessCount),
 	"smartrouter_ws_connections_active":                         Unitless(UnitlessCount),
 	"smartrouter_ws_subscription_errors_total":                  Unitless(UnitlessCount),
 	"smartrouter_ws_subscriptions_total":                        Unitless(UnitlessCount),
