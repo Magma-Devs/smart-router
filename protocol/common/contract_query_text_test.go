@@ -155,40 +155,53 @@ func TestContractQueryFailureNamesNoConnectionFault(t *testing.T) {
 // secretContractCiphertext stands for the base64 of a contract's encrypted error.
 const secretContractCiphertext = "q1R2tN0b5Jx8mA0cV1z3eW9yP7uQ+/kLm2c4ZXJyb3I="
 
-// Secret Network's error for a contract query whose contract returned an error, in each form a node
-// sends it, and the node's other errors on the same query, which are not it.
+// Secret Network's error for a contract query that the contract's run answered with an error, or
+// that named an address holding no contract, in each form a node sends it, and the node's other
+// errors on the same query, which are not it.
 func TestSecretContractQueryFailure(t *testing.T) {
 	for _, text := range []string{
 		// x/compute's keeper wraps the contract's encrypted error in ErrQueryFailed: the error's own
 		// string, which the ABCI log carries.
 		"encrypted: " + secretContractCiphertext + ": query contract failed",
-		// Cosmos SDK's ABCI query path, which rewraps a handler's error as ErrUnknownRequest, and a
-		// gateway that reaches the query service over it.
+		// Cosmos SDK's ABCI query path, which rewraps a handler's error as ErrUnknownRequest.
 		"encrypted: " + secretContractCiphertext + ": query contract failed: unknown request",
-		"codespace sdk code 6: unknown request: encrypted: " + secretContractCiphertext + ": query contract failed: unknown request",
 		// The status the wrapped error builds itself (cosmossdk.io/errors wrappedError.GRPCStatus).
 		"codespace compute code 4: query contract failed: encrypted: " + secretContractCiphertext,
+		// An address that holds no contract (contractInstance wraps "contract" in ErrNotFound), in the
+		// same three forms.
+		"contract: not found",
+		"contract: not found: unknown request",
+		"codespace compute code 9: not found: contract",
 		// A gateway that renders the status it got from a gRPC client.
 		"rpc error: code = Unknown desc = encrypted: " + secretContractCiphertext + ": query contract failed",
 		"rpc error: code = Unknown desc = codespace compute code 4: query contract failed: encrypted: " + secretContractCiphertext,
+		"rpc error: code = Unknown desc = codespace compute code 9: not found: contract",
 	} {
 		require.True(t, SecretContractQueryFailure(text), "%q", text)
 	}
 	for _, text := range []string{
 		"",
 		"query contract failed",
-		// The enclave's and the VM's own errors, which the keeper wraps the same way.
+		// The enclave's and the VM's own errors, which the keeper wraps in ErrQueryFailed too.
 		"Enclave: failed to unseal data: query contract failed",
 		"Cache error: Error opening Wasm file for reading: query contract failed",
 		"Hash doesn't match stored data: query contract failed",
 		"codespace compute code 4: query contract failed: Enclave: failed to unseal data",
-		// The keeper's errors ahead of the run, which it does not wrap so.
+		// The keeper's other not-found errors: a query with no answer, and a contract's code info or
+		// key missing from the node's store.
 		"not found",
 		"codespace compute code 9: not found",
-		// Only base64 reads as the contract's encrypted error, and only where the wrap writes it.
+		"contract info: not found",
+		"codespace compute code 9: not found: contract info",
+		"contract key: not found: unknown request",
+		"codespace compute code 9: not found: contract key",
+		// Only the whole text, as the keeper writes it.
 		"encrypted: two words: query contract failed",
 		"encrypted: " + secretContractCiphertext + ": query contract failed: other words",
-		"Enclave: encrypted: " + secretContractCiphertext + " and more: query contract failed",
+		"Enclave: encrypted: " + secretContractCiphertext + ": query contract failed",
+		"store: contract: not found",
+		"codespace wasm code 9: not found: contract",
+		"codespace sdk code 6: unknown request: contract: not found: unknown request",
 		// wasmd's error for a smart query, which is not Secret Network's.
 		"Generic error: the query is not supported: query wasm contract failed",
 	} {

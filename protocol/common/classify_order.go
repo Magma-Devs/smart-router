@@ -136,49 +136,41 @@ func ClassifyInOrderIn(policy *spectypes.ErrorsSection, scope ChainScope, record
 		return Verdict{Stage: StageCosmosRefusal, RouterError: routerError}
 	}
 	if policy != nil {
-		if row, ok := matchSpecRow(policy.Rows, record, ctx); ok {
+		if row, ok := matchSpecRow(policy, nil, record, ctx); ok {
 			return specRowVerdict(StageSpecRow, row)
 		}
 	}
 	return Verdict{Stage: StageRouterRows, RouterError: ClassifyRecordIn(scope, record)}
 }
 
-// matchSpecRow is step 4.2: the first of the chain's spec rows that reads record, a reply to the
+// matchSpecRow is step 4.2: the first of the section's spec rows that reads record, a reply to the
 // request ctx describes. An application's own text (applicationText: a failed abci_query's log, a
 // failed contract query's text) can say anything, the node's words included, so a row whose verdict
 // says something about the node (speaksForTheNode: a strike or a hold-off) is not applied to it, as
 // the router's own rows are not (ClassifyError, familyStageVerdict). A row about the request or the
-// chain still is.
-func matchSpecRow(rows []*spectypes.ErrorRow, record ErrorRecord, ctx ReplyContext) (*spectypes.ErrorRow, bool) {
+// chain still is. A row's verdict is the one the chain's policy gives it (ChainErrorPolicy.VerdictOf):
+// verdictOf is the caller's policy's, and nil asks the policy the section makes.
+func matchSpecRow(section *spectypes.ErrorsSection, verdictOf func(*spectypes.ErrorRow) *RouterError, record ErrorRecord, ctx ReplyContext) (*spectypes.ErrorRow, bool) {
+	rows := section.Rows
 	if _, _, message := routerRowInputs(record); applicationText(message) {
-		rows = rowsNotSpeakingForTheNode(rows)
+		if verdictOf == nil {
+			verdictOf = NewChainErrorPolicy("", section, false).VerdictOf
+		}
+		rows = rowsNotSpeakingForTheNode(rows, verdictOf)
 	}
 	return MatchErrorRow(rows, record, ctx.Method, ctx.IsWrite)
 }
 
-// rowsNotSpeakingForTheNode are the rows whose verdict says nothing about the node (speaksForTheNode).
-func rowsNotSpeakingForTheNode(rows []*spectypes.ErrorRow) []*spectypes.ErrorRow {
+// rowsNotSpeakingForTheNode are the rows whose verdict (verdictOf) says nothing about the node
+// (speaksForTheNode).
+func rowsNotSpeakingForTheNode(rows []*spectypes.ErrorRow, verdictOf func(*spectypes.ErrorRow) *RouterError) []*spectypes.ErrorRow {
 	kept := make([]*spectypes.ErrorRow, 0, len(rows))
 	for _, row := range rows {
-		if row != nil && !speaksForTheNode(rowVerdict(row)) {
+		if row != nil && !speaksForTheNode(verdictOf(row)) {
 			kept = append(kept, row)
 		}
 	}
 	return kept
-}
-
-// rowVerdict is the verdict a row names, for its flags, as ChainErrorPolicy.VerdictOf resolves it:
-// the registered verdict, else the chain's own verdict its class and reason make (chainOwnVerdict;
-// a chain's rows give one class per name). A row that names none, such as a success row, gives nil,
-// which says nothing about the node.
-func rowVerdict(row *spectypes.ErrorRow) *RouterError {
-	if row.Error == "" {
-		return nil
-	}
-	if routerError, registered := RouterErrorByName(row.Error); registered {
-		return routerError
-	}
-	return chainOwnVerdict(row.Error, row.Class, row.EffectiveReason())
 }
 
 // ClassifyPrefix is §3.2 steps 1 to 3 alone: ok is false when the prefix leaves the reply to the

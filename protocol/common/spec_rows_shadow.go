@@ -81,7 +81,7 @@ func (p *ChainErrorPolicy) CompareAtFamilyStage(scope ChainScope, record ErrorRe
 	if ctx.IsWrite {
 		comparison.Scope = SpecRowsScopeWrite
 	}
-	if row, ok := matchSpecRow(p.section.Rows, record, ctx); ok {
+	if row, ok := matchSpecRow(p.section, p.VerdictOf, record, ctx); ok {
 		comparison.Row = row
 		comparison.SpecError = row.Error
 	}

@@ -121,15 +121,31 @@ func TestSpecRows_ApplicationTextKeepsARequestOrChainRow(t *testing.T) {
 	}
 }
 
-// A row that names no verdict, such as a success row, says nothing about the node: it still reads
-// an application's text, as it did before.
-func TestSpecRows_ARowNamingNoVerdictStillReadsApplicationText(t *testing.T) {
-	nameless := textRow("test.nameless", "row eight words", "", spectypes.ErrorClassC5, "")
-	assert.Nil(t, rowVerdict(nameless))
-	for name, record := range applicationTextRecords(nameless.Contains) {
-		row, ok := matchSpecRow([]*spectypes.ErrorRow{nameless}, record, ReplyContext{Method: "abci_query"})
+// The skip reads a row's verdict as the policy resolves it (ChainErrorPolicy.VerdictOf): an answer
+// row that comes first defines a chain's own verdict, so an error row naming it with another class
+// gives the answer row's verdict, and that verdict decides whether the row is applied.
+func TestSpecRows_TheSkipReadsARowsVerdictAsThePolicyResolvesIt(t *testing.T) {
+	withSpecRowsStage(t, SpecRowsStageReads)
+	answerRow := &spectypes.ErrorRow{
+		ID: "test.answer_not_found", Answer: true, Interface: spectypes.InterfaceList{spectypes.APIInterfaceTendermintRPC, spectypes.APIInterfaceGrpc, spectypes.APIInterfaceRest},
+		At: "/result/found", Present: boolPtr(false), Error: "NODE_COSMOS_X", Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonNotFound, Source: "s",
+	}
+	errorRow := textRow("test.error_c5", "row nine words", "NODE_COSMOS_X", spectypes.ErrorClassC5, "")
+	policy := NewChainErrorPolicy("COSMOSHUB", &spectypes.ErrorsSection{SchemaVersion: spectypes.ErrorsSchemaVersion, Rows: []*spectypes.ErrorRow{answerRow, errorRow}}, true)
+	require.NotNil(t, policy, "setup: a usable section")
+	resolved := policy.VerdictOf(errorRow)
+	require.False(t, speaksForTheNode(resolved), "setup: the policy resolves the error row to the answer row's C3 verdict")
+	scope := FamilyScope(ChainFamilyCosmosSDK)
+	ctx := ReplyContext{Method: "abci_query"}
+
+	for name, record := range applicationTextRecords(errorRow.Contains) {
+		verdict, acts := policy.ActingVerdict(scope, record, ctx)
+		require.True(t, acts, "%s: the row's verdict says nothing about the node, so it applies", name)
+		assert.Same(t, errorRow, verdict.Row, "%s", name)
+		assert.Same(t, resolved, verdict.Classified(), "%s", name)
+		comparison, ok := policy.CompareAtFamilyStage(scope, record, ctx)
 		require.True(t, ok, "%s", name)
-		assert.Same(t, nameless, row, "%s", name)
+		assert.Same(t, errorRow, comparison.Row, "%s: the side by side reads it as the acting stage does", name)
 	}
 }
 
