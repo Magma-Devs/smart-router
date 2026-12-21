@@ -1100,8 +1100,8 @@ func familyRowDifferencesBefore(t *testing.T, catalog map[string]spectypes.Spec,
 		}
 		compared[key] = found
 	}
-	t.Logf("family check: %d chain-interface pairs, %d distinct comparisons, %d cells, %d replies compared",
-		len(chainPairs), len(keys), len(cells), replies)
+	t.Logf("family check: %d chain-interface pairs, %d distinct comparisons, %d cells, %d replies compared on %d workers",
+		len(chainPairs), len(keys), len(cells), replies, workers)
 	for _, pair := range chainPairs {
 		for suffix, line := range compared[pair.key] {
 			noteKeyed(pair.index+"|"+suffix, "%s %s", pair.index, line)
