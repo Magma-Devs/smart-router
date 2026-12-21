@@ -279,7 +279,7 @@ func answerInsideStatusError(err error, scope common.ChainScope) (answer *relayc
 		return nil, 0
 	}
 	verdict := healthVerdictIn(err, scope, common.TransportJsonRPC)
-	if verdict == nil || verdict == common.RouterErrorUnknown || verdict.EndpointAtFault() {
+	if !answerVerdict(verdict) {
 		return nil, 0
 	}
 	answer = &relaycore.AnswerInsideError{Result: common.RelayResult{StatusCode: http.StatusOK, IsNodeError: true}, Verdict: verdict}
@@ -287,23 +287,46 @@ func answerInsideStatusError(err error, scope common.ChainScope) (answer *relayc
 	return answer, httpErr.StatusCode
 }
 
+// answerVerdict reports whether verdict, read from a JSON-RPC 5xx's body, is an answer the endpoint
+// is not at fault for, which answerInsideStatusError releases: a verdict the classifier gives, not
+// UNKNOWN_ERROR and not the endpoint's fault.
+func answerVerdict(verdict *common.RouterError) bool {
+	return verdict != nil && verdict != common.RouterErrorUnknown && !verdict.EndpointAtFault()
+}
+
 // servedAnswerInsideStatusError is the released answer (answerInsideStatusError) that counts as the
 // same reply inside a 2xx everywhere an attempt is counted: served in the per-endpoint attempt
 // series and the per-url count, and metered by the relay processor as a node error unless it is the
 // caller's mistake (relaycore.RelayResponse.AnswerInsideError) (MAG-5674). One value feeds both, so
-// they cannot disagree. A request or data answer counts so: the caller's mistake, a method the node
-// lacks, data it does not hold.
+// they cannot disagree. A request or data answer counts so: the caller's mistake, a limit on what
+// the request asks, a method the node lacks, data it does not hold.
 //
-// nil for the node's own capacity, which counts as the attempt's failure, as before: a rate limit
-// (IsRateLimited) and a resource the node has but cannot serve now (NODE_RESOURCE_UNAVAILABLE, such
-// as a -32002 request timeout). A node that says it is unavailable or overloaded otherwise is at
-// fault (EndpointAtFault) and never released. The session release still reads every released
-// answer, as before.
+// nil for the node's own capacity or timeout (nodesOwnCapacity), which counts as the attempt's
+// failure, as before. A node that says it is unavailable or overloaded otherwise is at fault
+// (EndpointAtFault) and never released. The session release still reads every released answer, as
+// before.
 func servedAnswerInsideStatusError(released *relaycore.AnswerInsideError) *relaycore.AnswerInsideError {
-	if released == nil || released.Verdict.IsRateLimited() || released.Verdict == common.RouterErrorNodeResourceUnavailable {
+	if released == nil || nodesOwnCapacity(released.Verdict) {
 		return nil
 	}
 	return released
+}
+
+// nodesOwnCapacity reports whether verdict, an answer the release reads (answerVerdict), is the node
+// out of capacity or timed out rather than an answer about the request: a rate limit, a full
+// mempool, as many subscribing clients as the node serves, a resource it cannot serve now (such as
+// a -32002 request timeout), and a transaction not committed within the node's timeout. No field of
+// the registry tells these apart: IsRateLimited also holds for NODE_LIMIT_EXCEEDED, a limit on what
+// the request asks (an eth_getLogs range), which is an answer about the request. A verdict the
+// release reads is placed on one side or the other in TestEveryReleasedVerdictHasASide.
+func nodesOwnCapacity(verdict *common.RouterError) bool {
+	switch verdict {
+	case common.RouterErrorRateLimited, common.RouterErrorNodeRateLimited, common.RouterErrorNodeHTTP2RateLimited,
+		common.RouterErrorChainMempoolFull, common.RouterErrorNodeSubscriptionCapacity,
+		common.RouterErrorNodeResourceUnavailable, common.RouterErrorNodeAborted:
+		return true
+	}
+	return false
 }
 
 // classifyAndWrap is a convenience that calls classifyDirectRPCError and returns

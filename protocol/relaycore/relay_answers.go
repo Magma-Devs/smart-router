@@ -41,7 +41,7 @@ const RelayAnswerRingCapacity = 4096
 // What the router made of an answer when it read it, and the value of one it did not read.
 const (
 	RelayAnswerSuccess       = "success"        // filed as a result
-	RelayAnswerNodeError     = "node-error"     // the node answered, with an error
+	RelayAnswerNodeError     = "node-error"     // the node answered, with an error, inside a 5xx too when its body counts as the same reply inside a 2xx (RelayResponse.AnswerInsideError)
 	RelayAnswerProtocolError = "protocol-error" // the attempt failed: no answer, or a status the transport refuses (a 5xx, a 429)
 	RelayAnswerUnread        = "unread"         // handed over after the router stopped reading for the reply
 )
@@ -201,16 +201,18 @@ func (rp *RelayProcessor) recordAnswer(response *RelayResponse) {
 	})
 }
 
-// recordAnswerOutcome records what handleResponse made of a recorded answer.
+// recordAnswerOutcome records what handleResponse made of a recorded answer. A failed attempt whose
+// JSON-RPC 5xx carries an answer counted as the same reply inside a 2xx (RelayResponse.AnswerInsideError)
+// is a node error, as that reply is, and as the node-error tally counts it (meteredNodeError, MAG-5674).
 func recordAnswerOutcome(response *RelayResponse, nodeError error) {
 	if response.answerRing == nil {
 		return
 	}
 	outcome := RelayAnswerSuccess
 	switch {
-	case response.Err != nil:
+	case response.Err != nil && response.AnswerInsideError == nil:
 		outcome = RelayAnswerProtocolError
-	case nodeError != nil:
+	case nodeError != nil, response.Err != nil:
 		outcome = RelayAnswerNodeError
 	}
 	response.answerRing.setOutcome(response.answerSeq, outcome)

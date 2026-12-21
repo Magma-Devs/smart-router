@@ -67,15 +67,21 @@ const (
 // whichever provider it picks first.
 func threeProviderRouter(t *testing.T, chainID string, optimizer routersession.ProviderOptimizer, answer func(request int64) upstreamReply) (*RPCSmartRouterServer, *atomic.Int64, []*routersession.Endpoint) {
 	t.Helper()
+	return threeProviderRouterOn(t, chainID, spectypes.APIInterfaceJsonRPC, optimizer, answer)
+}
+
+// threeProviderRouterOn is threeProviderRouter for a chain's listener on apiInterface.
+func threeProviderRouterOn(t *testing.T, chainID, apiInterface string, optimizer routersession.ProviderOptimizer, answer func(request int64) upstreamReply) (*RPCSmartRouterServer, *atomic.Int64, []*routersession.Endpoint) {
+	t.Helper()
 	ctx := context.Background()
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, chainID, spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
+	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, chainID, apiInterface, noop, nil, "../../", nil)
 	if closeServer != nil {
 		t.Cleanup(closeServer)
 	}
 	require.NoError(t, err)
 
-	rpcEndpoint := &routersession.RPCEndpoint{ChainID: chainID, ApiInterface: spectypes.APIInterfaceJsonRPC}
+	rpcEndpoint := &routersession.RPCEndpoint{ChainID: chainID, ApiInterface: apiInterface}
 	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 	hits := &atomic.Int64{}
 	providers := map[uint64]*routersession.ConsumerSessionsWithProvider{}
@@ -119,14 +125,18 @@ func attemptCounts(t *testing.T, chainID string) (served, failed float64) {
 		gatherCounter(t, "smartrouter_requests_failed_total", map[string]string{"spec": chainID})
 }
 
-// sendThroughRouter sends body as the JSON-RPC listener does, and returns the result, the request's
+// sendThroughRouter sends body as the chain's listener does, and returns the result, the request's
 // analytics (Success is the request-level outcome) and the error.
 func sendThroughRouter(t *testing.T, server *RPCSmartRouterServer, chainID, body string) (*common.RelayResult, *metrics.RelayMetrics, error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(utils.WithUniqueIdentifier(context.Background(), 1), 10*time.Second)
 	defer cancel()
-	analytics := metrics.NewRelayAnalytics(relayEndNoCustomerID, chainID, spectypes.APIInterfaceJsonRPC)
-	result, err := server.SendRelay(ctx, "", body, http.MethodPost, relayEndNoCustomerID, "", analytics, nil)
+	analytics := metrics.NewRelayAnalytics(relayEndNoCustomerID, chainID, server.listenEndpoint.ApiInterface)
+	connectionType := http.MethodPost
+	if server.listenEndpoint.ApiInterface == spectypes.APIInterfaceTendermintRPC {
+		connectionType = "" // the Tendermint RPC listener's JSON-RPC requests have none
+	}
+	result, err := server.SendRelay(ctx, "", body, connectionType, relayEndNoCustomerID, "", analytics, nil)
 	return result, analytics, err
 }
 
