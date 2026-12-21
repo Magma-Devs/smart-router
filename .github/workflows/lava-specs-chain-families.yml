@@ -67,8 +67,10 @@ jobs:
       # rows on main give it (PRD §8.2 "Families", MAG-5607), apart from the rows that stay in
       # router code. A lava-specs change that adds or takes away a chain's rows fails here.
       # Each step runs whatever the one before it found: a red check never hides another.
-      # The step compares 10.2 million replies, which takes a hosted runner ten to fourteen minutes,
-      # past go test's default limit of ten, and a run that times out prints no difference at all.
+      # The step compares 84.5 million replies at lava-specs 05132af, on every core of the runner. A
+      # chain's replies are every code and text its rows read, under every method a row names, so the
+      # count grows faster than the rows. The test starts no comparison in the last two minutes before
+      # -timeout and prints the differences the comparisons it ran found, so a slow run still shows them.
       - name: Check every lava-specs chain's error rows give its family's verdicts
         if: ${{ !cancelled() }}
         run: go test ./protocol/common -run '^TestLavaSpecRowsMatchTheRouterFamilies$' -count=1 -v -timeout 25m
