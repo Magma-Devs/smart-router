@@ -115,6 +115,7 @@ var FamilyUnits = map[string]FamilyUnit{
 	"smartrouter_spec_errors_section_dropped_total":             Unitless(UnitlessCount),
 	"smartrouter_spec_lock_enforced":                            Unitless(UnitlessCount),
 	"smartrouter_spec_policy_fallback":                          Unitless(UnitlessFlag),
+	"smartrouter_spec_rows_may_act":                             Unitless(UnitlessFlag),
 	"smartrouter_spec_source_fallback":                          Unitless(UnitlessFlag),
 	"smartrouter_spec_source_fallback_total":                    Unitless(UnitlessCount),
 	"smartrouter_spec_source_info":                              Unitless(UnitlessInfo),

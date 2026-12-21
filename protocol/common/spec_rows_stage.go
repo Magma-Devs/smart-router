@@ -14,10 +14,11 @@ import (
 //	all     reads and writes: prefix, spec rows, family table, transport; and a chain's write rows
 //	        (write_rows) act on the interfaces it declares.
 //
-// reads goes on after 7 days of zero read mismatches on the bundled commit, all after 30 days of zero
-// write mismatches (smartrouter_spec_error_rows_mismatch_total); a new bundle or a mismatch restarts
-// the window. Rollback is the previous setting. Whatever the stage, only a policy from the specs the
-// router's image bundles acts (PRD §5.4, invariant 6): a loaded source's rows are counted, never used.
+// reads goes on after 7 days of zero read mismatches on the pinned commit, all after 7 more days of
+// zero write mismatches (smartrouter_spec_error_rows_mismatch_total); a new commit or a mismatch
+// restarts the window. Rollback is the previous setting. Whatever the stage, a policy acts only when
+// every spec source the router loaded is pinned (PRD §5.4, invariant 6, ChainErrorPolicy.MayAct):
+// otherwise its rows are counted, never used.
 // The family tables stay in code at every stage; they go in the release after all passes its canary.
 
 // SpecRowsStage is the switch's setting.
@@ -62,9 +63,9 @@ func CurrentSpecRowsStage() SpecRowsStage {
 }
 
 // ActsOn reports whether the policy's spec rows decide a reply to a request of this kind: only a
-// policy from the bundled specs (PRD §5.4), a read's from stage reads, a write's from stage all.
+// policy from pinned sources (PRD §5.4), a read's from stage reads, a write's from stage all.
 func (p *ChainErrorPolicy) ActsOn(isWrite bool) bool {
-	if p == nil || !p.bundled {
+	if p == nil || !p.mayAct {
 		return false
 	}
 	switch CurrentSpecRowsStage() {
@@ -77,10 +78,10 @@ func (p *ChainErrorPolicy) ActsOn(isWrite bool) bool {
 }
 
 // WriteRowsAct reports whether the chain's write rows act on apiInterface (PRD §2.1 write_rows): at
-// stage all, from the bundled specs, on an interface the chain's own write_rows names (never an
+// stage all, from pinned sources, on an interface the chain's own write_rows names (never an
 // import's). smartrouter_spec_write_rows publishes it, and the chain's unknown-write alert reads that.
 func (p *ChainErrorPolicy) WriteRowsAct(apiInterface string) bool {
-	if p == nil || !p.bundled || CurrentSpecRowsStage() != SpecRowsStageAll {
+	if p == nil || !p.mayAct || CurrentSpecRowsStage() != SpecRowsStageAll {
 		return false
 	}
 	for _, declared := range p.section.WriteRows {

@@ -2799,8 +2799,8 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 	// chain's unknown-write alert reads it.
 	chainPolicy := common.ChainErrorPolicyOf(chainID)
 	smartRouterMetricsManager.SetSpecWriteRows(chainID, rpcEndpoint.ApiInterface, chainPolicy.WriteRowsAct(rpcEndpoint.ApiInterface))
-	if stage := common.CurrentSpecRowsStage(); stage != common.SpecRowsStageShadow && chainPolicy != nil && !chainPolicy.Bundled() {
-		utils.FormatWarning("The spec error rows stage lets spec rows act, but this router has no bundled specs: the chain's rows, from --use-static-spec, are counted, never used", nil,
+	if stage := common.CurrentSpecRowsStage(); stage != common.SpecRowsStageShadow && chainPolicy != nil && !chainPolicy.MayAct() {
+		utils.FormatWarning("The spec error rows stage lets spec rows act, but not every spec source this router loaded is pinned to one lava-specs commit: the chain's rows are counted, never used", nil,
 			utils.LogAttr("chain_id", chainID), utils.LogAttr("api_interface", rpcEndpoint.ApiInterface), utils.LogAttr("stage", string(stage)))
 	}
 

@@ -146,6 +146,7 @@ type SmartRouterMetricsManager struct {
 	specErrorsSectionDropped       *prometheus.CounterVec // smartrouter_spec_errors_section_dropped_total
 	specWriteRows                  *prometheus.GaugeVec   // smartrouter_spec_write_rows
 	specSourceInfo                 *prometheus.GaugeVec   // smartrouter_spec_source_info
+	specRowsMayAct                 prometheus.Gauge       // smartrouter_spec_rows_may_act
 	specSourceFallback             *prometheus.GaugeVec   // smartrouter_spec_source_fallback
 	specSourceFallbackTotal        *prometheus.CounterVec // smartrouter_spec_source_fallback_total
 	providerVerificationFailed     *prometheus.GaugeVec   // smartrouter_provider_verification_failed
@@ -824,12 +825,16 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 	}, []string{"chain_id", "reason"}), PanicOnRegisterFailure, AliasSpec)
 	m.specWriteRows = registerOrReuse(registerer, prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "smartrouter_spec_write_rows",
-		Help: "1 where the chain's write rows have shipped and act: the spec error rows stage is all (--spec-error-rows-stage), the chain's policy comes from the specs the router's image bundles, and the chain's own write_rows names the interface (PRD §2.1, §9; MAG-5609). write_rows is never inherited, so a child of a declaring chain reads 0. The chain's unknown-write alert reads it. Written at boot for every chain and interface, 0 included.",
+		Help: "1 where the chain's write rows have shipped and act: the spec error rows stage is all (--spec-error-rows-stage), every spec source the router loaded is pinned (smartrouter_spec_rows_may_act), and the chain's own write_rows names the interface (PRD §2.1, §9; MAG-5609). write_rows is never inherited, so a child of a declaring chain reads 0. The chain's unknown-write alert reads it. Written at boot for every chain and interface, 0 included.",
 	}, []string{"spec", "apiInterface"}))
 	m.specSourceInfo = registerOrReuse(registerer, prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "smartrouter_spec_source_info",
-		Help: "1 for each spec source the router loaded at boot, as state since boot (PRD §6, MAG-5601). kind=bundled: the lava-specs commit the router's image bundles, which it boots on with no --use-static-spec and whose error rows it always uses. kind=url: a GitHub or GitLab repository given with --use-static-spec, loaded over the bundle for its api definitions; kind=folder: a folder or file given the same way. commit: the bundle's SPEC_COMMIT, the commit a repository archive names, or unknown (a folder without SPEC_COMMIT, a repository the listing API served). A source that failed is not named: smartrouter_spec_source_fallback says so, and the bundle is.",
+		Help: "1 for each spec source the router loaded at boot, as state since boot (PRD §6, MAG-5601). kind=bundled: a lava-specs folder a deployment mounts at --bundled-spec-dir (the released image carries none), which the router boots on with no --use-static-spec and whose errors sections win over a source's. kind=url: a GitHub or GitLab repository given with --use-static-spec, loaded over the bundle for its api definitions where there is one; kind=folder: a folder or file given the same way. commit: the bundle's SPEC_COMMIT, the commit a repository archive names, or unknown (a folder without SPEC_COMMIT, a repository the listing API served). A source that failed is not named: smartrouter_spec_source_fallback says so, and the bundle is.",
 	}, []string{"kind", "source", "commit"}))
+	m.specRowsMayAct = registerOrReuse(registerer, prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "smartrouter_spec_rows_may_act",
+		Help: "1 when the chains' spec error rows may act at the stage --spec-error-rows-stage names, 0 when they are counted and never used at any stage, as state since boot (PRD §5.4, MAG-5609). 1: every spec source the router loaded is pinned: a github.com/magma-devs/lava-specs URL whose ref is a full commit (tree/<40 or 64 hex>/), or a folder whose SPEC_COMMIT names a commit (a folder mounted at --bundled-spec-dir included). A branch, a tag, an abbreviated commit, another repository (a fork included) and a folder without SPEC_COMMIT are not pinned. The router reads the ref from the URL only: that lava-specs main holds the commit is checked where the deployment pins it. The log line \"Spec source loaded\" names each source with pinned. Written once, before the first scrape.",
+	}))
 	m.specSourceFallback = registerOrReuse(registerer, prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "smartrouter_spec_source_fallback",
 		Help: "1 while the --use-static-spec sources failed as a whole and the router runs on its bundled specs for every chain, 0 otherwise, per reason, as state since boot (PRD §5.6, MAG-5601). reason=host_unreachable: no answer from the host, a status other than 404, a download cut off partway, or a local path the router may not read. reason=ref_not_found: a 404, or a local path that does not exist. reason=not_archive: what the host served is no archive. reason=no_spec_parsed: nothing in the source parsed. Written at boot for every reason, 0 included, so an alert reads the value. The log line \"Spec source failed\" names the source and the cause. Non-zero means the source is wrong or down: fix it and restart.",
@@ -2294,6 +2299,19 @@ func (m *SmartRouterMetricsManager) SetSpecSourceInfo(kind, source, commit strin
 		return
 	}
 	setGauge(m.specSourceInfo, 1, kind, source, commit)
+}
+
+// SetSpecRowsMayAct publishes whether the chains' spec rows may act at the switch's stage (PRD §5.4,
+// MAG-5609): smartrouter_spec_rows_may_act = 1 when every spec source is pinned, 0 otherwise.
+func (m *SmartRouterMetricsManager) SetSpecRowsMayAct(mayAct bool) {
+	if m == nil || m.specRowsMayAct == nil {
+		return
+	}
+	value := 0.0
+	if mayAct {
+		value = 1
+	}
+	m.specRowsMayAct.Set(value)
 }
 
 // SetSpecSourceFallback publishes whether the spec sources failed as a whole (PRD §5.6, MAG-5601):

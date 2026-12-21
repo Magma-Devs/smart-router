@@ -1908,7 +1908,7 @@
     {
       "name": "smartrouter_spec_error_rows_mismatch_total",
       "type": "counter",
-      "help": "Node errors on which a chain's spec rows and the router's family rows disagree at the family stage (PRD §7 Step 1, MAG-5606), the switch's criterion (MAG-5609: reads after 7 days with none on reads, writes after 30 days with none on writes). kind=differ: both read the reply, with different verdicts (code_error, spec_error). kind=code_only: a family row read it and no spec row did, counted even when the transport rows give the same final verdict, since the table deletion would lose that coverage. kind=spec_only: a spec row read it and no family row did. row_id is the spec row, \"\" for code_only. scope: read or write.",
+      "help": "Node errors on which a chain's spec rows and the router's family rows disagree at the family stage (PRD §7 Step 1, MAG-5606), the switch's criterion (MAG-5609: reads after 7 days with none on reads, writes after 7 more days with none on writes, each window on one pinned commit). kind=differ: both read the reply, with different verdicts (code_error, spec_error). kind=code_only: a family row read it and no spec row did, counted even when the transport rows give the same final verdict, since the table deletion would lose that coverage. kind=spec_only: a spec row read it and no family row did. row_id is the spec row, \"\" for code_only. scope: read or write.",
       "labels": [
         "chain_id",
         "apiInterface",
@@ -1971,6 +1971,17 @@
       "notes": ""
     },
     {
+      "name": "smartrouter_spec_rows_may_act",
+      "type": "gauge",
+      "help": "1 when the chains' spec error rows may act at the stage --spec-error-rows-stage names, 0 when they are counted and never used at any stage, as state since boot (PRD §5.4, MAG-5609). 1: every spec source the router loaded is pinned: a github.com/magma-devs/lava-specs URL whose ref is a full commit (tree/<40 or 64 hex>/), or a folder whose SPEC_COMMIT names a commit (a folder mounted at --bundled-spec-dir included). A branch, a tag, an abbreviated commit, another repository (a fork included) and a folder without SPEC_COMMIT are not pinned. The router reads the ref from the URL only: that lava-specs main holds the commit is checked where the deployment pins it. The log line \"Spec source loaded\" names each source with pinned. Written once, before the first scrape.",
+      "labels": [],
+      "unit": "",
+      "unitless": "flag",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
       "name": "smartrouter_spec_source_fallback",
       "type": "gauge",
       "help": "1 while the --use-static-spec sources failed as a whole and the router runs on its bundled specs for every chain, 0 otherwise, per reason, as state since boot (PRD §5.6, MAG-5601). reason=host_unreachable: no answer from the host, a status other than 404, a download cut off partway, or a local path the router may not read. reason=ref_not_found: a 404, or a local path that does not exist. reason=not_archive: what the host served is no archive. reason=no_spec_parsed: nothing in the source parsed. Written at boot for every reason, 0 included, so an alert reads the value. The log line \"Spec source failed\" names the source and the cause. Non-zero means the source is wrong or down: fix it and restart.",
@@ -1999,7 +2010,7 @@
     {
       "name": "smartrouter_spec_source_info",
       "type": "gauge",
-      "help": "1 for each spec source the router loaded at boot, as state since boot (PRD §6, MAG-5601). kind=bundled: the lava-specs commit the router's image bundles, which it boots on with no --use-static-spec and whose error rows it always uses. kind=url: a GitHub or GitLab repository given with --use-static-spec, loaded over the bundle for its api definitions; kind=folder: a folder or file given the same way. commit: the bundle's SPEC_COMMIT, the commit a repository archive names, or unknown (a folder without SPEC_COMMIT, a repository the listing API served). A source that failed is not named: smartrouter_spec_source_fallback says so, and the bundle is.",
+      "help": "1 for each spec source the router loaded at boot, as state since boot (PRD §6, MAG-5601). kind=bundled: a lava-specs folder a deployment mounts at --bundled-spec-dir (the released image carries none), which the router boots on with no --use-static-spec and whose errors sections win over a source's. kind=url: a GitHub or GitLab repository given with --use-static-spec, loaded over the bundle for its api definitions where there is one; kind=folder: a folder or file given the same way. commit: the bundle's SPEC_COMMIT, the commit a repository archive names, or unknown (a folder without SPEC_COMMIT, a repository the listing API served). A source that failed is not named: smartrouter_spec_source_fallback says so, and the bundle is.",
       "labels": [
         "kind",
         "source",
@@ -2014,7 +2025,7 @@
     {
       "name": "smartrouter_spec_write_rows",
       "type": "gauge",
-      "help": "1 where the chain's write rows have shipped and act: the spec error rows stage is all (--spec-error-rows-stage), the chain's policy comes from the specs the router's image bundles, and the chain's own write_rows names the interface (PRD §2.1, §9; MAG-5609). write_rows is never inherited, so a child of a declaring chain reads 0. The chain's unknown-write alert reads it. Written at boot for every chain and interface, 0 included.",
+      "help": "1 where the chain's write rows have shipped and act: the spec error rows stage is all (--spec-error-rows-stage), every spec source the router loaded is pinned (smartrouter_spec_rows_may_act), and the chain's own write_rows names the interface (PRD §2.1, §9; MAG-5609). write_rows is never inherited, so a child of a declaring chain reads 0. The chain's unknown-write alert reads it. Written at boot for every chain and interface, 0 included.",
       "labels": [
         "spec",
         "apiInterface"

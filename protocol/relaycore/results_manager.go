@@ -245,8 +245,8 @@ func (rp *ResultsManagerInst) setErrorResponse(response *RelayResponse, protocol
 		response.RelayResult.ErrorRecords = chainlib.RecordsFromUpstreamBody(common.ChainErrorPolicyOf(rp.chainID).Section(), apiInterfaceOf(protocolMessage), rowMethodOf(protocolMessage), httpErr.StatusCode, httpErr.Body)
 		// The JSON-RPC sender's spec rows act on the node error a 5xx carries (its retry verdict,
 		// classifyDirectRPCErrorWithSpecRows), so the side by side counts it, as it counts the same
-		// error under a 2xx: bitcoind answers a JSON-RPC 1.0 request's errors under a 500, and the 7-
-		// and 30-day windows must see the replies the switch will decide (MAG-5606, MAG-5609).
+		// error under a 2xx: bitcoind answers a JSON-RPC 1.0 request's errors under a 500, and the read
+		// and write windows must see the replies the switch will decide (MAG-5606, MAG-5609).
 		if countsUpstreamBody(apiInterfaceOf(protocolMessage)) {
 			common.ObserveSpecRows(rp.chainID, response.RelayResult.ErrorRecords, common.ReplyContext{
 				Method:  rowMethodOf(protocolMessage),
