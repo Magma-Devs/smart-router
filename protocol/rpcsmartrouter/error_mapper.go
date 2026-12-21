@@ -43,13 +43,13 @@ func classifyDirectRPCErrorIn(err error, scope common.ChainScope, transport comm
 	// A type the request names that this node's lookup failed is the node's gap the same way
 	// (MAG-5676): another node may describe it.
 	if errors.Is(err, routersession.ErrNoMethodDescriptor) || errors.Is(err, routersession.ErrTypeLookupFailed) {
-		return common.RouterErrorNodeUnimplemented, common.NewRouterErrorWrapping(common.RouterErrorNodeUnimplemented, err)
+		return common.RouterErrorNodeUnimplemented, common.NewSenderRouterErrorWrapping(common.RouterErrorNodeUnimplemented, err)
 	}
 	// A JSON gRPC request that is not JSON the method's message reads was never sent either, and
 	// every node that describes the method refuses it the same way (MAG-5676). USER_INVALID_PARAMS is
 	// the caller's mistake: not retried, and not the endpoint's fault.
 	if errors.Is(err, routersession.ErrGRPCRequestNotValidJSON) {
-		return common.RouterErrorUserInvalidParams, common.NewRouterErrorWrapping(common.RouterErrorUserInvalidParams, err)
+		return common.RouterErrorUserInvalidParams, common.NewSenderRouterErrorWrapping(common.RouterErrorUserInvalidParams, err)
 	}
 
 	// The one classification pipeline every node-error path uses: connection shape first, then
@@ -59,8 +59,9 @@ func classifyDirectRPCErrorIn(err error, scope common.ChainScope, transport comm
 	// Wrap rather than flatten: the returned error must keep the original reachable so
 	// errors.Is still resolves its sentinel downstream. Flattening to err.Error() here
 	// is what severed context.Canceled and left the relay-race carve-out at the endpoint
-	// health decision permanently false (MAG-2648).
-	return classified, common.NewRouterErrorWrapping(retryVerdict(err, classified, scope, transport), err)
+	// health decision permanently false (MAG-2648). The verdict it carries is the sender's, which
+	// the attempt is recorded under (common.SenderRouterError, relaycore.ClassifyAttemptError).
+	return classified, common.NewSenderRouterErrorWrapping(retryVerdict(err, classified, scope, transport), err)
 }
 
 // classifyDirectRPCErrorWithSpecRows is classifyDirectRPCErrorIn, on the JSON-RPC table, with the
@@ -82,7 +83,7 @@ func classifyDirectRPCErrorWithSpecRows(err error, scope common.ChainScope, requ
 					if rowPendingInsideA5xx(httpErr, scope) {
 						retry = retryVerdict(err, classified, scope, transport)
 					}
-					return classified, common.NewRouterErrorWrapping(retry, err)
+					return classified, common.NewSenderRouterErrorWrapping(retry, err)
 				}
 			}
 		}

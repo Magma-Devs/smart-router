@@ -1036,6 +1036,9 @@ type RouterWrappedError struct {
 	// cancellation carve-out silently died (MAG-2648). Prefer NewRouterErrorWrapping
 	// whenever the original error is in hand.
 	cause error
+	// bySender says RouterErr is the verdict a relay's sender gave the attempt's error
+	// (NewSenderRouterErrorWrapping), which the attempt is recorded under (SenderRouterError).
+	bySender bool
 }
 
 // Every method below guards e.RouterErr. The constructors always set it today, so these are
@@ -1127,6 +1130,25 @@ func NewRouterErrorWrapping(routerErr *RouterError, cause error) error {
 		return &RouterWrappedError{RouterErr: routerErr}
 	}
 	return &RouterWrappedError{RouterErr: routerErr, Context: cause.Error(), cause: cause}
+}
+
+// NewSenderRouterErrorWrapping is NewRouterErrorWrapping for a relay's sender: routerErr is the
+// verdict the sender gave cause, the one that decides the attempt's retry, failover and client
+// reply. A failed attempt is recorded under it (SenderRouterError), not under its error's text.
+func NewSenderRouterErrorWrapping(routerErr *RouterError, cause error) error {
+	wrapped, _ := NewRouterErrorWrapping(routerErr, cause).(*RouterWrappedError)
+	wrapped.bySender = true
+	return wrapped
+}
+
+// SenderRouterError is the verdict a relay's sender gave err (NewSenderRouterErrorWrapping), read
+// from the first RouterWrappedError in err's chain, or nil when no sender gave it one.
+func SenderRouterError(err error) *RouterError {
+	var wrapped *RouterWrappedError
+	if errors.As(err, &wrapped) && wrapped.bySender {
+		return wrapped.RouterErr
+	}
+	return nil
 }
 
 // AsRouterError extracts the *RouterError from the first RouterWrappedError in err's chain, or
