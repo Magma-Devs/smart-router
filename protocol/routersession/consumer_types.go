@@ -579,9 +579,11 @@ func (e *Endpoint) MarkUnhealthy(reason EndpointDisableReason) {
 
 // HeldStrike returns MarkUnhealthy(reason) for a fault observed now that counts only once it is
 // confirmed later, as RequestEndpointHealth's pending faults do. The strike belongs to the current
-// run of consecutive refusals: once the endpoint's health is reset (a relay it served, a probe's
-// re-enable, a re-established connection, an operator's reset through the debug API), applying it
-// does nothing.
+// run of consecutive refusals, which healthResetGeneration names: once a reset moves it on (a relay
+// the endpoint served or an operator's reset through the debug API, both ResetHealth; a passed
+// verification, ResetHealthAfterVerification; a probe's re-enable, reenableFromProbeLocked; a
+// provider-relay connection re-established), applying the strike does nothing. The reconnect
+// routine's re-enable of a disabled direct-RPC endpoint does not move it on.
 func (e *Endpoint) HeldStrike(reason EndpointDisableReason) func() {
 	e.mu.RLock()
 	reset := e.healthResetGeneration

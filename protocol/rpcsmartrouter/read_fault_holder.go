@@ -26,10 +26,10 @@ import (
 // the sender did not follow (MAG-5254; heldReadFault, restReadRedirectNotFollowed).
 //
 // Such a fault counts toward --bench-after only once a different provider has answered the same
-// request: then this provider failed a read another one served, which is what the count is for. An
-// answer from another url of the same provider settles none of that provider's own faults, as for
-// gRPC (routersession.RequestEndpointHealth): a provider is the configured provider name across all
-// its urls. A not-found the not-found rule treats as the answer is such an answer too, as the relay
+// request: then this provider failed a read another provider served. An answer from another url of
+// the same provider settles none of that provider's own faults, as for gRPC
+// (routersession.RequestEndpointHealth): a provider is the configured provider name across all its
+// urls. A not-found the not-found rule treats as the answer is such an answer too, as the relay
 // processor counts it (relaycore.WithNotFoundAnswerHook, MAG-6332), unless the request itself
 // carries a not-found row's words (common.RequestCarriesNotFoundWords).
 // When no provider answers, the request failed the same way everywhere, and no provider is
