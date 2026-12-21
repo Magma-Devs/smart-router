@@ -68,7 +68,9 @@ var releasedAsBefore = []string{
 
 // MAG-5674: every verdict a JSON-RPC 5xx's body can be released as is on one side, and
 // servedAnswerInsideStatusError puts it there: a request or data answer counts as served, every
-// other verdict as before. A verdict the release starts reading fails here until it is placed.
+// other verdict as before. A verdict the release starts reading fails here until it is placed. The
+// registry's RequestOrDataAnswer flag is set on the served side only, so a chain's own verdict is
+// placed here, in a test, and not by name in the router's code.
 func TestEveryReleasedVerdictHasASide(t *testing.T) {
 	side := map[string]bool{} // true: counts as served
 	for _, name := range releasedAsBefore {
@@ -85,12 +87,14 @@ func TestEveryReleasedVerdictHasASide(t *testing.T) {
 		if !answerVerdict(verdict) {
 			_, listed := side[verdict.Name]
 			require.False(t, listed, "%s is listed, and the release does not read it", verdict.Name)
+			require.False(t, verdict.RequestOrDataAnswer, "%s is flagged RequestOrDataAnswer, and the release does not read it", verdict.Name)
 			continue
 		}
 		served, listed := side[verdict.Name]
 		require.True(t, listed, "%s can be released from a 5xx: place it with the request or data answers or with the rest", verdict.Name)
 		placed[verdict.Name] = true
 		released := &relaycore.AnswerInsideError{Verdict: verdict}
+		require.Equal(t, served, verdict.RequestOrDataAnswer, "%s: the registry's RequestOrDataAnswer flag", verdict.Name)
 		if served {
 			require.Same(t, released, servedAnswerInsideStatusError(released), "%s inside a 5xx counts as served", verdict.Name)
 		} else {
@@ -101,4 +105,5 @@ func TestEveryReleasedVerdictHasASide(t *testing.T) {
 		require.True(t, placed[name], "%s is listed and no registered verdict has the name", name)
 	}
 	require.Nil(t, servedAnswerInsideStatusError(nil), "nothing released, nothing served")
+	require.Nil(t, servedAnswerInsideStatusError(&relaycore.AnswerInsideError{}), "no verdict, nothing served")
 }
