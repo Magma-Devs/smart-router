@@ -44,16 +44,17 @@ func abciQueryHeightRefusal(codes, sentence string) ErrorMatcher {
 // contractQueryFailurePrefix starts every message ContractQueryFailureMessage writes.
 const contractQueryFailurePrefix = "contract query failed: "
 
-// ContractQueryFailureMessage is the message a failed CosmWasm smart query is classified by on gRPC
-// and REST: the node's text for the failure, behind a prefix no node writes.
+// ContractQueryFailureMessage is the message a failed contract query is classified by on gRPC and
+// REST: the node's text for the failure, behind a prefix no node writes.
 //
 //	contract query failed: Generic error: unknown request: query wasm contract failed
 //
-// That text is wasmd's error for the query's run (CosmWasmQueryFailure): the contract's own error,
-// the contract virtual machine's, no contract at the address, or the query's gas used up. It is not
-// the node's, as a failed abci_query's log is the application's: ClassifyError never lets it take a
-// verdict about the node (applicationText). The gRPC and REST readers write it, each on
-// wasmd's smart query alone.
+// That text is wasmd's error for a smart query's run (CosmWasmQueryFailure): the contract's own
+// error, the contract virtual machine's, no contract at the address, or the query's gas used up; or
+// Secret Network's error for a contract query whose contract returned an error
+// (SecretContractQueryFailure). It is not the node's, as a failed abci_query's log is the
+// application's: ClassifyError never lets it take a verdict about the node (applicationText). The
+// gRPC and REST readers write it, each on those two queries alone.
 func ContractQueryFailureMessage(nodeText string) string {
 	return contractQueryFailurePrefix + nodeText
 }
@@ -136,6 +137,26 @@ func cosmWasmVMStorageError(nodeText string) bool {
 // it of a smart query's error only.
 func CosmWasmQueryFailure(nodeText string) bool {
 	return cosmWasmQueryFailureText.MatchString(nodeText) && !cosmWasmVMStorageError(nodeText)
+}
+
+// secretContractErrorText is Secret Network's error for a contract query whose contract returned an
+// error (x/compute querySmartImpl): the contract's error, which the enclave encrypts for the querier
+// and go-cosmwasm writes as "encrypted: " and its standard base64 (GenericErr), wrapped in
+// ErrQueryFailed, "query contract failed" (codespace compute, code 4). The wrap's own string puts
+// the description after the text ("encrypted: <base64>: query contract failed", the form the enclave
+// itself reads in a contract's answer to another contract's query), Cosmos SDK's ABCI query path adds
+// ": unknown request" after it, and the gRPC status the wrap builds puts the description first
+// ("codespace compute code 4: query contract failed: encrypted: <base64>"). Base64 holds no ": ", so
+// the contract's text cannot reach past the description. The enclave's own errors, which the keeper
+// wraps the same way, start with other words and stay the node's. ErrQueryFailed registers no gRPC
+// code, so it arrives as UNKNOWN.
+var secretContractErrorText = regexp.MustCompile(`(?:^|: )(?:encrypted: [A-Za-z0-9+/]+={0,2}: query contract failed(?:: unknown request)?|query contract failed: encrypted: [A-Za-z0-9+/]+={0,2})$`)
+
+// SecretContractQueryFailure reports whether nodeText, a node's error for a Secret Network contract
+// query, is the contract's own error (secretContractErrorText), rather than an error of the node's
+// own. The readers ask it of a contract query's error only.
+func SecretContractQueryFailure(nodeText string) bool {
+	return secretContractErrorText.MatchString(grpcStatusTextLead.ReplaceAllString(nodeText, ""))
 }
 
 // applicationTextInMessage finds a message ABCIQueryFailureMessage or ContractQueryFailureMessage
