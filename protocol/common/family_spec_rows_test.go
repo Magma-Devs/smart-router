@@ -455,6 +455,34 @@ const lotusModuleDisabledDifference = "lava-specs #241: a Lotus node with its Et
 const lotusMpoolRefusalDifference = "lava-specs #241: Lotus's message pool refusal of a pushed message gets the verdict " +
 	"its source gives it instead of the EVM family's fallback; the router acts on it from stage all on"
 
+// celestiaDecodeRefusalRowLines are the differences lava-specs #347's row,
+// celestia.rest_broadcast_tx_decode_refused, makes on CELESTIA and on each chain that imports it. The
+// row reads the gRPC-gateway's 500 for a broadcast whose bytes do not decode ("codespace sdk code 2:
+// tx parse error", at the start of the message) on POST /cosmos/tx/v1beta1/txs only, as
+// CHAIN_TX_REJECTED. The family table has no row for that 500: the router reads it in the REST reader
+// for a broadcast write (CosmosGatewayTxDecodeRefusalMessage, MAG-6471), which this check doesn't
+// run. So the family gives the 500 its status's NODE_INTERNAL_ERROR, and where the check pairs the
+// row's text with a substring row's words, that row's verdict. The row comes first in CELESTIA's
+// list for that reason: the decoder's error after the anchor can quote what the caller sent.
+var celestiaDecodeRefusalRowLines = map[string]string{
+	" rest: spec row celestia.rest_broadcast_tx_decode_refused gives CHAIN_TX_REJECTED where the CosmosSDK family gives CHAIN_ACCOUNT_NOT_FOUND (for example": celestiaDecodeRefusalDifference,
+	" rest: spec row celestia.rest_broadcast_tx_decode_refused gives CHAIN_TX_REJECTED where the CosmosSDK family gives CHAIN_INSUFFICIENT_FEE (for example":  celestiaDecodeRefusalDifference,
+	" rest: spec row celestia.rest_broadcast_tx_decode_refused gives CHAIN_TX_REJECTED where the CosmosSDK family gives CHAIN_INVALID_SEQUENCE (for example":  celestiaDecodeRefusalDifference,
+	" rest: spec row celestia.rest_broadcast_tx_decode_refused gives CHAIN_TX_REJECTED where the CosmosSDK family gives NODE_INTERNAL_ERROR (for example":     celestiaDecodeRefusalDifference,
+	": row celestia.rest_broadcast_tx_decode_refused gives a write verdict (refused_it); the CosmosSDK family's rows give none":                               celestiaDecodeRefusalWriteDifference,
+}
+
+// celestiaDecodeRefusalDifference is the verdict lava-specs #347's row gives Celestia's broadcast 500.
+// The row is a write row, so the router acts on it only at stage all.
+const celestiaDecodeRefusalDifference = "lava-specs #347: the gateway's 500 for a Celestia broadcast whose bytes do not decode is " +
+	"CHAIN_TX_REJECTED, the verdict the REST reader already gives it; the router acts on it from stage all on"
+
+// celestiaDecodeRefusalWriteDifference is the write verdict lava-specs #347's row gives, refused_it,
+// where no family row gives one (Step 1 moved the family tables as they are). It acts only once
+// CELESTIA lists rest in write_rows, from stage all on.
+const celestiaDecodeRefusalWriteDifference = "lava-specs #347: refused_it for the broadcast's decode refusal; " +
+	"it acts only once CELESTIA lists rest in write_rows, from stage all on"
+
 // declaredGroup declares the same lines on each of its chains: each line, after a chain's name, is a
 // declaredDifferences key, with its reason. It is for the rows a root's section gives every chain
 // that imports it, where one lava-specs change makes the same differences on each. A chain that
@@ -470,6 +498,7 @@ var declaredGroups = []declaredGroup{
 	{chains: eth1EVMChains, lines: eth1DecisionRowLines(ChainFamilyEVM)},
 	{chains: eth1CosmosSDKChains, lines: eth1DecisionRowLines(ChainFamilyCosmosSDK)},
 	{chains: []string{"FVM", "FVMT"}, lines: lotusRowsPairedWithETH1Lines()},
+	{chains: []string{"CELESTIA", "CELESTIATA", "CELESTIATM"}, lines: celestiaDecodeRefusalRowLines},
 }
 
 // withDeclaredGroups adds each group's keys to declared. A key declared twice panics, so a group never
