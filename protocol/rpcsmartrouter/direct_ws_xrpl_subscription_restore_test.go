@@ -35,10 +35,16 @@ func TestXRPLSubscription_ANodeRestartRestoresEverySubscriptionOfAFullPool(t *te
 			config.UpstreamPoolMaxConnections = size
 			manager := newXRPLManager(t, node, &tallyOptimizer{}, config)
 
+			// Account subscriptions on every connection but the last, which they leave free, and a
+			// subscription to streams on that one.
 			logs := make([]*pushLog, 0, size)
 			for i := range size {
 				client := fmt.Sprintf("10.0.0.%d", i+1)
-				_, pushes, err := subscribeXRPLFrom(t, manager, client, "ws-"+client, `1`, accountParams(fmt.Sprintf("rA%d", i)))
+				params := accountParams(fmt.Sprintf("rA%d", i))
+				if i == size-1 {
+					params = streamsParams("ledger")
+				}
+				_, pushes, err := subscribeXRPLFrom(t, manager, client, "ws-"+client, `1`, params)
 				require.NoError(t, err, "subscribe %d", i)
 				logs = append(logs, drainPushes(pushes))
 			}
