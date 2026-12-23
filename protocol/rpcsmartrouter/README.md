@@ -455,6 +455,7 @@ smartrouter config.yml --use-static-spec specs/
 ```bash
 --cache-be "127.0.0.1:7778"          # Enable caching
 --cache-max-entry-bytes 1048576      # Largest reply written to the cache (off by default)
+--additional-cache-metrics           # Record what the cache decided per request (off by default)
 --strategy balanced                   # Provider selection strategy
 --metrics-listen-address ":7779"     # Prometheus metrics
 --log_level debug                    # Log verbosity
@@ -465,6 +466,14 @@ but not written to the cache, on either backend: encoding a multi-MB entry costs
 the cache more than its rare hits save. 1 MiB fits Solana `getBlock` replies (1.6–7 MB, hit about
 16% of the time). On ETH and Base, `eth_getBlockReceipts` replies run up to and past 1 MiB, so a
 cap that low there cuts those entries; size the cap per chain from `smartrouter_cache_entry_bytes`.
+
+`--additional-cache-metrics` adds the series that say why a lookup was skipped, what a lookup found
+by kind of key, what was written and why a reply was not, and on a RESP backend the bytes stored
+and the entry lifetimes: up to 86 series per method of a listener, and 7 per router
+([docs/METRICS.md](../../docs/METRICS.md#the-additional-cache-series)). It also adds the `cache`
+object to each request's `relay_end` event, which carries the same decisions for that request in up
+to 157 bytes ([docs/RELAY-END-EVENT.md](../../docs/RELAY-END-EVENT.md#cache)). Without it the
+router exports none of those series and writes no `cache` object.
 
 ### Per-request time budget (`router-relay-timeout`)
 

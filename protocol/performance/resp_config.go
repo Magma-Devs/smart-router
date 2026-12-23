@@ -9,6 +9,7 @@ import (
 	"github.com/go-viper/mapstructure/v2"
 	"github.com/magma-Devs/smart-router/ecosystem/cache/core"
 	"github.com/magma-Devs/smart-router/ecosystem/cache/redisstore"
+	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/utils"
 	"github.com/spf13/viper"
 )
@@ -217,7 +218,11 @@ func SelectCacheBackend(ctx context.Context, v *viper.Viper) (CacheBackend, erro
 		// section and the engine's defaults otherwise — the same table the cache
 		// sidecar builds from its flags, reachable here for the first time
 		// (MAG-3631). GET /debug/cache-state reports what is in force.
-		return NewRespCache(store, respConfig.Expiration.Policy()), nil
+		var options []RespCacheOption
+		if v.GetBool(common.AdditionalCacheMetricsFlagName) {
+			options = append(options, WithEntryMetrics())
+		}
+		return NewRespCache(store, respConfig.Expiration.Policy(), options...), nil
 	}
 
 	var cache CacheBackend = (*Cache)(nil)
