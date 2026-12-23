@@ -95,9 +95,9 @@ TTLs default to the cache engine's own table (finalized 1h, non-finalized scaled
 block time with a 500ms floor, short-lived node errors) — the same defaults the sidecar applies
 from its flags. The sidecar's flags are set by the chart; a router on a RESP backend takes the
 same values from the `expiration` block above, and `GET /debug/cache-state` reports the
-lifetimes actually in force under `lifetimes`. The same three are on the
-`smartrouter_resp_cache_entry_lifetime_seconds{entry}` gauge, which a metrics store keeps for every
-router. Without the block, a cache moved from the sidecar
+lifetimes actually in force under `lifetimes`. With `--additional-cache-metrics` the same three are
+on the `smartrouter_resp_cache_entry_lifetime_seconds{entry}` gauge, which a metrics store keeps for
+every router. Without the block, a cache moved from the sidecar
 to a RESP backend runs on the defaults, not on whatever the chart had set for the sidecar.
 
 One budget lives on the **router**, not in this block: every cache **lookup** runs inside
@@ -344,7 +344,8 @@ Alert on the dedicated series (full reference in
 - `smartrouter_resp_cache_breaker_open{role}` and `smartrouter_resp_cache_skipped_total{op}` —
   the breaker, below.
 
-Not for alerting, for sizing: `smartrouter_resp_cache_entry_body_bytes_total{store}` and
+Not for alerting, for sizing, and exported only with `--additional-cache-metrics`:
+`smartrouter_resp_cache_entry_body_bytes_total{store}` and
 `smartrouter_resp_cache_entry_stored_bytes_total{store}` add up what the router wrote and what the
 backend holds for it, and with the lifetime gauge they give the memory a lifetime needs
 ([METRICS.md](METRICS.md#resp-cache-backend--smartrouter_resp_cache_)).

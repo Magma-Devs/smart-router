@@ -225,7 +225,7 @@ func TestNotePrimaryLookup_InFlightOncePerRequest(t *testing.T) {
 	parser := ethJsonRPCParser(t)
 	server := ethDecisionServer(parser)
 	server.cacheFlights = newCacheFlights()
-	read := metricsOf(server)
+	read := additionalCacheMetricsOf(server)
 	msg := ethProtocolMessage(t, parser, ethRequest("eth_getBalance", `["`+decisionAddress+`","0x64"]`), decisionTip)
 	hash, _, err := msg.HashCacheRequest("ETH1")
 	require.NoError(t, err)
@@ -346,73 +346,121 @@ func TestCacheWriteSkip_EveryReasonIsCountedAndCarried(t *testing.T) {
 		gated bool
 		scene func(*testing.T) (*RPCSmartRouterServer, chainlib.ProtocolMessage, *common.RelayResult)
 	}{
-		{name: "a reply from a url held out of rotation", reason: common.CacheWriteSkipUnverifiedURL, gated: true,
-			scene: eth(balanceAt("0x10"), decisionTip, func(_ *RPCSmartRouterServer, result *common.RelayResult) { result.FromUnverifiedURL = true })},
-		{name: "a reply served without an extension the request asked for", reason: common.CacheWriteSkipDegradedExtension, gated: true,
-			scene: eth(balanceAt("0x10"), decisionTip, nil)},
-		{name: "a write", reason: common.CacheWriteSkipStateful,
-			scene: eth(relayEndWrite, decisionTip, nil)},
-		{name: "a method whose answer belongs to one node", reason: common.CacheWriteSkipNodeBound,
-			scene: eth(ethRequest("eth_accounts", `[]`), decisionTip, nil)},
-		{name: "a graphql field that is never cached", reason: common.CacheWriteSkipNeverCache,
-			scene: sui(`{ serviceConfig { maxQueryDepth } }`, `{"data":{"serviceConfig":{"maxQueryDepth":20}}}`)},
-		{name: "a request that asks for a fresh answer", reason: common.CacheWriteSkipForceRefresh,
+		{
+			name: "a reply from a url held out of rotation", reason: common.CacheWriteSkipUnverifiedURL, gated: true,
+			scene: eth(balanceAt("0x10"), decisionTip, func(_ *RPCSmartRouterServer, result *common.RelayResult) { result.FromUnverifiedURL = true }),
+		},
+		{
+			name: "a reply served without an extension the request asked for", reason: common.CacheWriteSkipDegradedExtension, gated: true,
+			scene: eth(balanceAt("0x10"), decisionTip, nil),
+		},
+		{
+			name: "a write", reason: common.CacheWriteSkipStateful,
+			scene: eth(relayEndWrite, decisionTip, nil),
+		},
+		{
+			name: "a method whose answer belongs to one node", reason: common.CacheWriteSkipNodeBound,
+			scene: eth(ethRequest("eth_accounts", `[]`), decisionTip, nil),
+		},
+		{
+			name: "a graphql field that is never cached", reason: common.CacheWriteSkipNeverCache,
+			scene: sui(`{ serviceConfig { maxQueryDepth } }`, `{"data":{"serviceConfig":{"maxQueryDepth":20}}}`),
+		},
+		{
+			name: "a request that asks for a fresh answer", reason: common.CacheWriteSkipForceRefresh,
 			scene: func(t *testing.T) (*RPCSmartRouterServer, chainlib.ProtocolMessage, *common.RelayResult) {
 				msg := ethProtocolMessage(t, parser, balanceAt("0x10"), decisionTip)
 				msg.SetForceCacheRefresh(true)
 				return ethDecisionServer(parser), msg, decisionReply(decisionBalance)
-			}},
-		{name: "a request pinned to a node", reason: common.CacheWriteSkipNodePin,
+			},
+		},
+		{
+			name: "a request pinned to a node", reason: common.CacheWriteSkipNodePin,
 			scene: func(t *testing.T) (*RPCSmartRouterServer, chainlib.ProtocolMessage, *common.RelayResult) {
 				msg := ethMessageWithDirectives(t, parser, balanceAt("0x10"), map[string]string{common.SELECT_PROVIDER_HEADER_NAME: "node-1"})
 				return ethDecisionServer(parser), msg, decisionReply(decisionBalance)
-			}},
-		{name: "a node error", reason: common.CacheWriteSkipNodeError,
-			scene: eth(balanceAt("0x10"), decisionTip, func(_ *RPCSmartRouterServer, result *common.RelayResult) { result.IsNodeError = true })},
-		{name: "a batch with a failed element", reason: common.CacheWriteSkipFailedBatchElement,
-			scene: eth(balanceAt("0x10"), decisionTip, func(_ *RPCSmartRouterServer, result *common.RelayResult) { result.HasFailedBatchElement = true })},
-		{name: "a record no provider held", reason: common.CacheWriteSkipNotFoundAnswer,
-			scene: eth(balanceAt("0x10"), decisionTip, func(_ *RPCSmartRouterServer, result *common.RelayResult) { result.IsNotFoundAnswer = true })},
-		{name: "an answer that is never cached", reason: common.CacheWriteSkipNeverCachedAnswer,
-			scene: eth(balanceAt("0x10"), decisionTip, func(_ *RPCSmartRouterServer, result *common.RelayResult) { result.NeverCached = true })},
-		{name: "a result without a reply", reason: common.CacheWriteSkipNoReply,
-			scene: eth(balanceAt("0x10"), decisionTip, func(_ *RPCSmartRouterServer, result *common.RelayResult) { result.Reply = nil })},
-		{name: "a method that names no block", reason: common.CacheWriteSkipNoBlock,
-			scene: eth(ethRequest("net_version", `[]`), decisionTip, nil)},
-		{name: "a rate-limited reply", reason: common.CacheWriteSkipStatus,
+			},
+		},
+		{
+			name: "a node error", reason: common.CacheWriteSkipNodeError,
+			scene: eth(balanceAt("0x10"), decisionTip, func(_ *RPCSmartRouterServer, result *common.RelayResult) { result.IsNodeError = true }),
+		},
+		{
+			name: "a batch with a failed element", reason: common.CacheWriteSkipFailedBatchElement,
+			scene: eth(balanceAt("0x10"), decisionTip, func(_ *RPCSmartRouterServer, result *common.RelayResult) { result.HasFailedBatchElement = true }),
+		},
+		{
+			name: "a record no provider held", reason: common.CacheWriteSkipNotFoundAnswer,
+			scene: eth(balanceAt("0x10"), decisionTip, func(_ *RPCSmartRouterServer, result *common.RelayResult) { result.IsNotFoundAnswer = true }),
+		},
+		{
+			name: "an answer that is never cached", reason: common.CacheWriteSkipNeverCachedAnswer,
+			scene: eth(balanceAt("0x10"), decisionTip, func(_ *RPCSmartRouterServer, result *common.RelayResult) { result.NeverCached = true }),
+		},
+		{
+			name: "a result without a reply", reason: common.CacheWriteSkipNoReply,
+			scene: eth(balanceAt("0x10"), decisionTip, func(_ *RPCSmartRouterServer, result *common.RelayResult) { result.Reply = nil }),
+		},
+		{
+			name: "a method that names no block", reason: common.CacheWriteSkipNoBlock,
+			scene: eth(ethRequest("net_version", `[]`), decisionTip, nil),
+		},
+		{
+			name: "a rate-limited reply", reason: common.CacheWriteSkipStatus,
 			scene: eth(balanceAt("0x10"), decisionTip, func(_ *RPCSmartRouterServer, result *common.RelayResult) {
 				result.StatusCode = http.StatusTooManyRequests
-			})},
-		{name: "a reply with an error status", reason: common.CacheWriteSkipStatus,
+			}),
+		},
+		{
+			name: "a reply with an error status", reason: common.CacheWriteSkipStatus,
 			scene: eth(balanceAt("0x10"), decisionTip, func(_ *RPCSmartRouterServer, result *common.RelayResult) {
 				result.StatusCode = http.StatusInternalServerError
-			})},
-		{name: "a reply over the entry size cap", reason: common.CacheWriteSkipSize,
-			scene: eth(balanceAt("0x10"), decisionTip, func(server *RPCSmartRouterServer, _ *common.RelayResult) { server.cacheMaxEntryBytes = 16 })},
-		{name: "a null result", reason: common.CacheWriteSkipEmptyResult,
+			}),
+		},
+		{
+			name: "a reply over the entry size cap", reason: common.CacheWriteSkipSize,
+			scene: eth(balanceAt("0x10"), decisionTip, func(server *RPCSmartRouterServer, _ *common.RelayResult) { server.cacheMaxEntryBytes = 16 }),
+		},
+		{
+			name: "a null result", reason: common.CacheWriteSkipEmptyResult,
 			scene: eth(balanceAt("0x10"), decisionTip, func(_ *RPCSmartRouterServer, result *common.RelayResult) {
 				result.Reply.Data = []byte(`{"jsonrpc":"2.0","id":1,"result":null}`)
-			})},
-		{name: "no answer for a block at or below the tip", reason: common.CacheWriteSkipNoAnswerForBlock,
-			scene: eth(balanceAt("0x10"), decisionTip, func(_ *RPCSmartRouterServer, result *common.RelayResult) { result.Reply.Data = []byte(`{}`) })},
-		{name: "a graphql reply with an error", reason: common.CacheWriteSkipGraphQLNotClean,
-			scene: sui(`{ epoch { epochId } }`, `{"errors":[{"message":"Request timed out"}]}`)},
-		{name: "a request without the data its key is made of", reason: common.CacheWriteSkipKeyError,
+			}),
+		},
+		{
+			name: "no answer for a block at or below the tip", reason: common.CacheWriteSkipNoAnswerForBlock,
+			scene: eth(balanceAt("0x10"), decisionTip, func(_ *RPCSmartRouterServer, result *common.RelayResult) { result.Reply.Data = []byte(`{}`) }),
+		},
+		{
+			name: "a graphql reply with an error", reason: common.CacheWriteSkipGraphQLNotClean,
+			scene: sui(`{ epoch { epochId } }`, `{"errors":[{"message":"Request timed out"}]}`),
+		},
+		{
+			name: "a request without the data its key is made of", reason: common.CacheWriteSkipKeyError,
 			scene: func(t *testing.T) (*RPCSmartRouterServer, chainlib.ProtocolMessage, *common.RelayResult) {
 				msg := messageOverride{ProtocolMessage: ethProtocolMessage(t, parser, balanceAt("0x10"), decisionTip), noRelayData: true}
 				return ethDecisionServer(parser), msg, decisionReply(decisionBalance)
-			}},
-		{name: "a request whose key cannot be hashed", reason: common.CacheWriteSkipKeyError,
+			},
+		},
+		{
+			name: "a request whose key cannot be hashed", reason: common.CacheWriteSkipKeyError,
 			scene: func(t *testing.T) (*RPCSmartRouterServer, chainlib.ProtocolMessage, *common.RelayResult) {
 				msg := messageOverride{ProtocolMessage: ethProtocolMessage(t, parser, balanceAt("0x10"), decisionTip), hashErr: errors.New("no hash")}
 				return ethDecisionServer(parser), msg, decisionReply(decisionBalance)
-			}},
-		{name: "a latest read while no tip is known", reason: common.CacheWriteSkipNoTip,
-			scene: eth(balanceAt("latest"), 0, func(server *RPCSmartRouterServer, _ *common.RelayResult) { server.chainState = nil })},
-		{name: "a latest read answered by a node behind the tip", reason: common.CacheWriteSkipOlderThanTip,
-			scene: eth(balanceAt("latest"), decisionTip, func(_ *RPCSmartRouterServer, result *common.RelayResult) { result.Reply.LatestBlock = decisionTip - 5 })},
-		{name: "a read at a block tag", reason: common.CacheWriteSkipBlockTag,
-			scene: eth(balanceAt("earliest"), decisionTip, nil)},
+			},
+		},
+		{
+			name: "a latest read while no tip is known", reason: common.CacheWriteSkipNoTip,
+			scene: eth(balanceAt("latest"), 0, func(server *RPCSmartRouterServer, _ *common.RelayResult) { server.chainState = nil }),
+		},
+		{
+			name: "a latest read answered by a node behind the tip", reason: common.CacheWriteSkipOlderThanTip,
+			scene: eth(balanceAt("latest"), decisionTip, func(_ *RPCSmartRouterServer, result *common.RelayResult) { result.Reply.LatestBlock = decisionTip - 5 }),
+		},
+		{
+			name: "a read at a block tag", reason: common.CacheWriteSkipBlockTag,
+			scene: eth(balanceAt("earliest"), decisionTip, nil),
+		},
 	}
 
 	reached := map[string]bool{}
@@ -420,7 +468,7 @@ func TestCacheWriteSkip_EveryReasonIsCountedAndCarried(t *testing.T) {
 		reached[tc.reason] = true
 		t.Run(tc.name, func(t *testing.T) {
 			server, msg, result := tc.scene(t)
-			read := metricsOf(server)
+			read := additionalCacheMetricsOf(server)
 
 			if tc.gated {
 				server.cacheWriteGated(msg, result)
@@ -469,21 +517,27 @@ func TestCacheWrite_CountedByKeyAndStore(t *testing.T) {
 		{"a block far below the tip", ethRequest("eth_getBalance", `["`+decisionAddress+`","0x64"]`), decisionBalance, common.CacheKeyFinalBlock, common.CacheStoreFinalized},
 		{"a block at the tip", ethRequest("eth_getBalance", `["`+decisionAddress+`","`+tipHex+`"]`), decisionBalance, common.CacheKeyRecentBlock, common.CacheStoreNonFinalized},
 		{"the newest block", ethRequest("eth_getBalance", `["`+decisionAddress+`","latest"]`), decisionBalance, common.CacheKeyLatest, common.CacheStoreNonFinalized},
-		{"a transaction deep below the tip", ethRequest("eth_getTransactionByHash", `["`+deepHash+`"]`),
-			`{"jsonrpc":"2.0","id":1,"result":{"hash":"` + deepHash + `","blockNumber":"0x64"}}`, common.CacheKeyIdentity, common.CacheStoreFinalized},
-		{"a transaction in the newest block", ethRequest("eth_getTransactionByHash", `["`+deepHash+`"]`),
-			`{"jsonrpc":"2.0","id":1,"result":{"hash":"` + deepHash + `","blockNumber":"` + tipHex + `"}}`, common.CacheKeyIdentity, common.CacheStoreNonFinalized},
+		{
+			"a transaction deep below the tip", ethRequest("eth_getTransactionByHash", `["`+deepHash+`"]`),
+			`{"jsonrpc":"2.0","id":1,"result":{"hash":"` + deepHash + `","blockNumber":"0x64"}}`, common.CacheKeyIdentity, common.CacheStoreFinalized,
+		},
+		{
+			"a transaction in the newest block", ethRequest("eth_getTransactionByHash", `["`+deepHash+`"]`),
+			`{"jsonrpc":"2.0","id":1,"result":{"hash":"` + deepHash + `","blockNumber":"` + tipHex + `"}}`, common.CacheKeyIdentity, common.CacheStoreNonFinalized,
+		},
 		// The block is final and the batch also asks for the network id, which names no block: the entry gets
 		// the short lifetime, and the two labels say so side by side.
-		{"a final block batched with a read that names no block",
+		{
+			"a final block batched with a read that names no block",
 			`[` + ethRequest("eth_getBalance", `["`+decisionAddress+`","0x64"]`) + `,{"jsonrpc":"2.0","id":2,"method":"net_version","params":[]}]`,
-			`[` + decisionBalance + `,{"jsonrpc":"2.0","id":2,"result":"1"}]`, common.CacheKeyFinalBlock, common.CacheStoreNonFinalized},
+			`[` + decisionBalance + `,{"jsonrpc":"2.0","id":2,"result":"1"}]`, common.CacheKeyFinalBlock, common.CacheStoreNonFinalized,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			server := ethDecisionServer(parser)
 			backend, _ := server.cache.(*recordingCacheBackend)
-			read := metricsOf(server)
+			read := additionalCacheMetricsOf(server)
 			msg := ethProtocolMessage(t, parser, tc.body, decisionTip)
 			result := decisionReply(tc.reply)
 
@@ -511,7 +565,7 @@ func TestCacheWriteDecision_NoneWithoutAnActiveCache(t *testing.T) {
 		"a backend not connected": ethCacheTestServer(parser, nil),
 	} {
 		t.Run(name, func(t *testing.T) {
-			read := metricsOf(server)
+			read := additionalCacheMetricsOf(server)
 			result := decisionReply(decisionBalance)
 			server.tryCacheWrite(context.Background(), msg, result)
 			unverified := decisionReply(decisionBalance)
@@ -549,8 +603,10 @@ func TestRelayEndCacheOf(t *testing.T) {
 	}{
 		{"no result", nil, nil},
 		{"a result the cache step left nothing on", &common.RelayResult{CacheLookup: common.CacheLookupReport{PrimaryOutcome: common.CacheOutcomeOff, SecondaryOutcome: common.CacheOutcomeOff}}, nil},
-		{"a hit", &common.RelayResult{CacheLookup: common.CacheLookupReport{PrimaryResult: common.CacheLookupHit, KeyKind: common.CacheKeyLatest, KeyFingerprint: 0xff, HasKey: true}},
-			&relayEndCache{lookup: common.CacheLookupHit, key: "00000000000000ff", keyKind: common.CacheKeyLatest}},
+		{
+			"a hit", &common.RelayResult{CacheLookup: common.CacheLookupReport{PrimaryResult: common.CacheLookupHit, KeyKind: common.CacheKeyLatest, KeyFingerprint: 0xff, HasKey: true}},
+			&relayEndCache{lookup: common.CacheLookupHit, key: "00000000000000ff", keyKind: common.CacheKeyLatest},
+		},
 		{"a miss beside another request, then written", &common.RelayResult{
 			CacheLookup: common.CacheLookupReport{PrimaryResult: common.CacheLookupNotFound, KeyKind: common.CacheKeyFinalBlock, KeyFingerprint: 1, HasKey: true, InFlight: true},
 			CacheWrite:  common.CacheWriteDecision{Store: common.CacheStoreFinalized},
@@ -559,8 +615,10 @@ func TestRelayEndCacheOf(t *testing.T) {
 			CacheLookup: common.CacheLookupReport{Bypass: common.CacheBypassStateful},
 			CacheWrite:  common.CacheWriteDecision{Skip: common.CacheWriteSkipStateful},
 		}, &relayEndCache{lookup: relayEndCacheBypassed, bypass: common.CacheBypassStateful, write: relayEndCacheWriteSkipped, writeSkip: common.CacheWriteSkipStateful}},
-		{"a write decision with no lookup recorded", &common.RelayResult{CacheWrite: common.CacheWriteDecision{Store: common.CacheStoreNonFinalized}},
-			&relayEndCache{lookup: relayEndCacheNoLookup, write: common.CacheStoreNonFinalized}},
+		{
+			"a write decision with no lookup recorded", &common.RelayResult{CacheWrite: common.CacheWriteDecision{Store: common.CacheStoreNonFinalized}},
+			&relayEndCache{lookup: relayEndCacheNoLookup, write: common.CacheStoreNonFinalized},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

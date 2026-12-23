@@ -17,11 +17,13 @@ import (
 	"github.com/magma-Devs/smart-router/ecosystem/cache/redisstore"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/endpointtip"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/performance"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
 	"github.com/magma-Devs/smart-router/utils/rand"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -83,8 +85,15 @@ func storedEntries(server *miniredis.Miniredis) int {
 	return entries
 }
 
+// additionalCacheMetricsOf is metricsOf for a router run with --additional-cache-metrics.
+func additionalCacheMetricsOf(server *RPCSmartRouterServer) seriesReader {
+	registry := prometheus.NewRegistry()
+	server.smartRouterEndpointMetrics = metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{Registry: registry, AdditionalCacheMetrics: true})
+	return readerOf(registry)
+}
+
 // newCacheDecisionRouter is a real ETH1 router over nodes, with backend as its cache, a fresh chain
-// tip and metrics of its own.
+// tip and metrics of its own, run with --additional-cache-metrics.
 func newCacheDecisionRouter(t *testing.T, backend performance.CacheBackend, primaries, backups []relayEndNode) (*RPCSmartRouterServer, seriesReader) {
 	t.Helper()
 	server, urls := newRelayEndServerWithBackups(t, "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t), primaries, backups)
@@ -97,7 +106,7 @@ func newCacheDecisionRouter(t *testing.T, backend performance.CacheBackend, prim
 	server.cache = backend
 	server.cacheFlights = newCacheFlights()
 	server.chainState = freshTip("ETH1", decisionTip)
-	return server, metricsOf(server)
+	return server, additionalCacheMetricsOf(server)
 }
 
 // cacheObjectOf is the cache object of the one relay_end written for guid, nil when it has none.
@@ -129,18 +138,36 @@ func TestCacheDecisions_ByKeyKindOnTheRespBackend(t *testing.T) {
 		want    map[string]any
 		entries int // the entries the backend holds once the request's write landed
 	}{
-		{"the newest block", balanceRequest("latest"),
-			map[string]any{"lookup": "not_found", "key_kind": "latest", "write": "non_finalized"}, 1},
-		{"the newest block again", balanceRequest("latest"),
-			map[string]any{"lookup": "hit", "key_kind": "latest"}, 1},
-		{"a block far below the tip", ethRequest("eth_getBlockByNumber", `["0x64",false]`),
-			map[string]any{"lookup": "not_found", "key_kind": "final_block", "write": "finalized"}, 2},
-		{"a block at the tip", balanceRequest(decisionTipHex),
-			map[string]any{"lookup": "not_found", "key_kind": "recent_block", "write": "non_finalized"}, 3},
-		{"a receipt, keyed by its transaction", ethRequest("eth_getTransactionReceipt", `["0x5c504ed432cb51138bcf09aa5e8a410dd4a1e204ef84bfed1be16dfba1b22060"]`),
-			map[string]any{"lookup": "not_found", "key_kind": "identity", "write": "finalized"}, 4},
-		{"a block tag", balanceRequest("earliest"),
-			map[string]any{"lookup": "not_found", "key_kind": "tag", "write": "skipped", "write_skip": "block_tag"}, 4},
+		{
+			"the newest block", balanceRequest("latest"),
+			map[string]any{"lookup": "not_found", "key_kind": "latest", "write": "non_finalized"},
+			1,
+		},
+		{
+			"the newest block again", balanceRequest("latest"),
+			map[string]any{"lookup": "hit", "key_kind": "latest"},
+			1,
+		},
+		{
+			"a block far below the tip", ethRequest("eth_getBlockByNumber", `["0x64",false]`),
+			map[string]any{"lookup": "not_found", "key_kind": "final_block", "write": "finalized"},
+			2,
+		},
+		{
+			"a block at the tip", balanceRequest(decisionTipHex),
+			map[string]any{"lookup": "not_found", "key_kind": "recent_block", "write": "non_finalized"},
+			3,
+		},
+		{
+			"a receipt, keyed by its transaction", ethRequest("eth_getTransactionReceipt", `["0x5c504ed432cb51138bcf09aa5e8a410dd4a1e204ef84bfed1be16dfba1b22060"]`),
+			map[string]any{"lookup": "not_found", "key_kind": "identity", "write": "finalized"},
+			4,
+		},
+		{
+			"a block tag", balanceRequest("earliest"),
+			map[string]any{"lookup": "not_found", "key_kind": "tag", "write": "skipped", "write_skip": "block_tag"},
+			4,
+		},
 	}
 	keys := map[string]string{}
 	for i, step := range steps {
@@ -208,6 +235,79 @@ func TestCacheDecisions_ByKeyKindOnTheRespBackend(t *testing.T) {
 	require.Equal(t, 11, series)
 }
 
+// Without --additional-cache-metrics the router decides the same and says so in relay_end, and
+// exports none of the series the flag adds: a lookup, a hit, a write, a reply not written and a
+// bypass leave nothing on the five families. The one series they keep is the reply over
+// --cache-max-entry-bytes, reason=size, and the families a router always exports count as before.
+func TestCacheDecisions_WithoutTheFlag(t *testing.T) {
+	rand.InitRandomSeed()
+	cache, valkey := valkeyCacheForTest(t)
+	taken := &atomic.Int32{}
+	server, _ := newCacheDecisionRouter(t, cache, []relayEndNode{{"node-a", ethNode(map[string]string{"eth_getBlockByNumber": decisionBlock}, 0, taken)}}, nil)
+	read := metricsOf(server)
+	events := captureRelayEnds(t)
+
+	steps := []struct {
+		name    string
+		body    string
+		capped  bool // --cache-max-entry-bytes is set below the reply
+		want    map[string]any
+		entries int
+	}{
+		{
+			"the newest block", balanceRequest("latest"), false,
+			map[string]any{"lookup": "not_found", "key_kind": "latest", "write": "non_finalized"},
+			1,
+		},
+		{
+			"the newest block again", balanceRequest("latest"), false,
+			map[string]any{"lookup": "hit", "key_kind": "latest"},
+			1,
+		},
+		{
+			"a block tag", balanceRequest("earliest"), false,
+			map[string]any{"lookup": "not_found", "key_kind": "tag", "write": "skipped", "write_skip": "block_tag"},
+			1,
+		},
+		{
+			"a method that names no block", ethRequest("net_version", `[]`), false,
+			map[string]any{"lookup": "bypassed", "bypass": "no_block", "write": "skipped", "write_skip": "no_block"},
+			1,
+		},
+		{
+			"a reply over the cap", ethRequest("eth_getBlockByNumber", `["0x64",false]`), true,
+			map[string]any{"lookup": "not_found", "key_kind": "final_block", "write": "skipped", "write_skip": "size"},
+			1,
+		},
+	}
+	for i, step := range steps {
+		guid := uint64(7460 + i)
+		server.cacheMaxEntryBytes = 0
+		if step.capped {
+			server.cacheMaxEntryBytes = 16
+		}
+		_, err := sendRelayEnd(t, server, guid, relayEndShortWait, "", step.body)
+		require.NoError(t, err, step.name)
+		require.Eventually(t, func() bool { return storedEntries(valkey) == step.entries }, 3*time.Second, 10*time.Millisecond, step.name)
+		object := cacheObjectOf(t, events(), guid)
+		delete(object, "key")
+		require.Equal(t, step.want, object, step.name)
+	}
+	require.Equal(t, int32(4), taken.Load(), "every request but the hit reached the node")
+
+	for _, family := range []string{
+		"smartrouter_cache_lookup_bypassed_total", "smartrouter_cache_lookup_results_total",
+		"smartrouter_cache_misses_in_flight_total", "smartrouter_cache_writes_total",
+	} {
+		require.Empty(t, read(t, family, nil), family)
+	}
+	skipped := read(t, "smartrouter_cache_write_skipped_total", nil)
+	require.Len(t, skipped, 1, "block_tag and no_block are not counted")
+	require.Equal(t, 1.0, counterSum(t, read, "smartrouter_cache_write_skipped_total", map[string]string{"method": "eth_getBlockByNumber", "reason": "size"}))
+	require.Equal(t, 4.0, counterSum(t, read, "smartrouter_cache_requests_total", map[string]string{"cache_tier": "primary"}))
+	require.Equal(t, 1.0, counterSum(t, read, "smartrouter_cache_success_total", map[string]string{"cache_tier": "primary"}))
+}
+
 // A cache-be backend answers a lookup that serves nothing without saying why, so its result is miss.
 func TestCacheDecisions_GrpcBackendMissSaysNoMore(t *testing.T) {
 	rand.InitRandomSeed()
@@ -256,20 +356,34 @@ func TestCacheDecisions_EveryBypassRuleIsCounted(t *testing.T) {
 		reason   string
 		want     map[string]any
 	}{
-		{"a write", relayEndWrite, nil, common.CacheBypassStateful,
-			map[string]any{"lookup": "bypassed", "bypass": "stateful", "write": "skipped", "write_skip": "stateful"}},
-		{"a method whose answer belongs to one node", ethRequest("eth_accounts", `[]`), nil, common.CacheBypassNodeBound,
-			map[string]any{"lookup": "bypassed", "bypass": "node_bound", "write": "skipped", "write_skip": "node_bound"}},
-		{"a request that asks for a fresh answer", balanceRequest("0x64"), header(common.FORCE_CACHE_REFRESH_HEADER_NAME, "true"), common.CacheBypassForceRefresh,
-			map[string]any{"lookup": "bypassed", "bypass": "force_refresh", "write": "skipped", "write_skip": "force_refresh"}},
-		{"a request that excludes a node", balanceRequest("0x64"), header(common.BLOCK_PROVIDERS_ADDRESSES_HEADER_NAME, "node-b"), common.CacheBypassNodeSteering,
-			map[string]any{"lookup": "bypassed", "bypass": "node_steering", "write": "finalized"}},
-		{"a request pinned to a node", balanceRequest("0x64"), header(common.SELECT_PROVIDER_HEADER_NAME, "node-a"), common.CacheBypassNodeSteering,
-			map[string]any{"lookup": "bypassed", "bypass": "node_steering", "write": "skipped", "write_skip": "node_pin"}},
-		{"a cross-validated request", balanceRequest("0x64"), relayEndCrossValidate(3, 2), common.CacheBypassCrossValidation,
-			map[string]any{"lookup": "bypassed", "bypass": "cross_validation", "write": "finalized"}},
-		{"a method that names no block", ethRequest("net_version", `[]`), nil, common.CacheBypassNoBlock,
-			map[string]any{"lookup": "bypassed", "bypass": "no_block", "write": "skipped", "write_skip": "no_block"}},
+		{
+			"a write", relayEndWrite, nil, common.CacheBypassStateful,
+			map[string]any{"lookup": "bypassed", "bypass": "stateful", "write": "skipped", "write_skip": "stateful"},
+		},
+		{
+			"a method whose answer belongs to one node", ethRequest("eth_accounts", `[]`), nil, common.CacheBypassNodeBound,
+			map[string]any{"lookup": "bypassed", "bypass": "node_bound", "write": "skipped", "write_skip": "node_bound"},
+		},
+		{
+			"a request that asks for a fresh answer", balanceRequest("0x64"), header(common.FORCE_CACHE_REFRESH_HEADER_NAME, "true"), common.CacheBypassForceRefresh,
+			map[string]any{"lookup": "bypassed", "bypass": "force_refresh", "write": "skipped", "write_skip": "force_refresh"},
+		},
+		{
+			"a request that excludes a node", balanceRequest("0x64"), header(common.BLOCK_PROVIDERS_ADDRESSES_HEADER_NAME, "node-b"), common.CacheBypassNodeSteering,
+			map[string]any{"lookup": "bypassed", "bypass": "node_steering", "write": "finalized"},
+		},
+		{
+			"a request pinned to a node", balanceRequest("0x64"), header(common.SELECT_PROVIDER_HEADER_NAME, "node-a"), common.CacheBypassNodeSteering,
+			map[string]any{"lookup": "bypassed", "bypass": "node_steering", "write": "skipped", "write_skip": "node_pin"},
+		},
+		{
+			"a cross-validated request", balanceRequest("0x64"), relayEndCrossValidate(3, 2), common.CacheBypassCrossValidation,
+			map[string]any{"lookup": "bypassed", "bypass": "cross_validation", "write": "finalized"},
+		},
+		{
+			"a method that names no block", ethRequest("net_version", `[]`), nil, common.CacheBypassNoBlock,
+			map[string]any{"lookup": "bypassed", "bypass": "no_block", "write": "skipped", "write_skip": "no_block"},
+		},
 	}
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -367,7 +481,9 @@ func TestCacheDecisions_MissesInFlight(t *testing.T) {
 	for i := range clients {
 		object := cacheObjectOf(t, events(), uint64(7380+i))
 		require.Equal(t, "not_found", object["lookup"])
-		fingerprints[object["key"].(string)] = true
+		key, isString := object["key"].(string)
+		require.True(t, isString, "the event carries the key's fingerprint")
+		fingerprints[key] = true
 		if flying, present := object["in_flight"]; present {
 			require.Equal(t, true, flying)
 			inFlight++

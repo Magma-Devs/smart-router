@@ -240,7 +240,9 @@ hedge is another batch and runs the cache step again: `lookup`, `bypass`, `key`,
 `in_flight` are those of the batch that produced that result, and the lookups of the batches before
 it are on the counters only ([METRICS.md](METRICS.md#cache)). `write` and `write_skip` are what the
 router decided about storing the reply that result carries. The values are the label values of the
-cache counters, so an event and a counter read the same.
+cache counters, so an event and a counter read the same. The object is written whether the router
+exports those counters or not: `--additional-cache-metrics` turns the counters on and leaves the
+event as it is.
 
 | Field | Type | Present | Value |
 | --- | --- | --- | --- |

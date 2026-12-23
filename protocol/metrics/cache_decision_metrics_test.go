@@ -11,9 +11,46 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/common"
 )
 
+// additionalCacheMetricsManager is a manager on a registry of its own, as a router run with
+// --additional-cache-metrics builds it.
+func additionalCacheMetricsManager(t *testing.T) (*SmartRouterMetricsManager, *prometheus.Registry) {
+	t.Helper()
+	registry := prometheus.NewRegistry()
+	m := NewSmartRouterMetricsManager(SmartRouterMetricsManagerOptions{Registry: registry, AdditionalCacheMetrics: true})
+	require.NotNil(t, m)
+	return m, registry
+}
+
+// recordEveryCacheDecision records, for each listener and method, every value of each cache
+// decision family's enums.
+func recordEveryCacheDecision(m *SmartRouterMetricsManager, listeners, methods int) {
+	stores := []string{common.CacheStoreFinalized, common.CacheStoreNonFinalized}
+	for l := range listeners {
+		spec := fmt.Sprintf("SPEC%d", l)
+		for i := range methods {
+			method := fmt.Sprintf("eth_method%d", i)
+			for _, key := range common.CacheKeyKinds {
+				for _, store := range stores {
+					m.RecordCacheWrite(spec, "jsonrpc", method, key, store)
+				}
+				for _, result := range common.CacheLookupResults {
+					m.RecordCacheLookupResult(spec, "jsonrpc", method, key, result)
+				}
+			}
+			for _, reason := range common.CacheBypassReasons {
+				m.RecordCacheLookupBypassed(spec, "jsonrpc", method, reason)
+			}
+			for _, reason := range common.CacheWriteSkipReasons {
+				m.RecordCacheWriteSkipped(spec, "jsonrpc", method, reason)
+			}
+			m.RecordCacheMissInFlight(spec, "jsonrpc", method)
+		}
+	}
+}
+
 // Each of the four recorders counts on its own family, under the labels it is given.
 func TestCacheDecisionRecorders_CountByTheirLabels(t *testing.T) {
-	m := newTestMetricsManager(t)
+	m, _ := additionalCacheMetricsManager(t)
 
 	m.RecordCacheWrite("ETH1", "jsonrpc", "eth_getBalance", common.CacheKeyFinalBlock, common.CacheStoreFinalized)
 	m.RecordCacheWrite("ETH1", "jsonrpc", "eth_getBalance", common.CacheKeyFinalBlock, common.CacheStoreFinalized)
@@ -37,8 +74,7 @@ func TestCacheDecisionRecorders_CountByTheirLabels(t *testing.T) {
 // The method label is the bounded one every per-method family carries: a path a client made up
 // keeps its route and loses its values.
 func TestCacheDecisionRecorders_BoundTheMethodLabel(t *testing.T) {
-	registry := prometheus.NewRegistry()
-	m := NewSmartRouterMetricsManager(SmartRouterMetricsManagerOptions{Registry: registry})
+	m, registry := additionalCacheMetricsManager(t)
 	const path = "Default-/v1/accounts/0x00000000000000000000000000000000000000a1/transactions"
 	const bounded = "Default-/v1/accounts/{}/transactions"
 
@@ -96,35 +132,14 @@ func TestCacheDecisionEnums_HoldEachValueOnce(t *testing.T) {
 	require.Contains(t, common.CacheWriteSkipReasons, CacheWriteSkipReasonSize)
 }
 
-// The most the five cache decision families can hold: for each listener and method, every value of
-// each family's enums. docs/METRICS.md states this bound and what a method reaches in practice.
+// The most the five cache decision families can hold with --additional-cache-metrics: for each
+// listener and method, every value of each family's enums. docs/METRICS.md states this bound and
+// what a method reaches in practice.
 func TestCacheDecisionSeries_AreBoundedByTheEnums(t *testing.T) {
 	const listeners, methods = 3, 20
-	stores := []string{common.CacheStoreFinalized, common.CacheStoreNonFinalized}
-	registry := prometheus.NewRegistry()
-	m := NewSmartRouterMetricsManager(SmartRouterMetricsManagerOptions{Registry: registry})
+	m, registry := additionalCacheMetricsManager(t)
 	before := countSeries(t, registry)
-	for l := range listeners {
-		spec := fmt.Sprintf("SPEC%d", l)
-		for i := range methods {
-			method := fmt.Sprintf("eth_method%d", i)
-			for _, key := range common.CacheKeyKinds {
-				for _, store := range stores {
-					m.RecordCacheWrite(spec, "jsonrpc", method, key, store)
-				}
-				for _, result := range common.CacheLookupResults {
-					m.RecordCacheLookupResult(spec, "jsonrpc", method, key, result)
-				}
-			}
-			for _, reason := range common.CacheBypassReasons {
-				m.RecordCacheLookupBypassed(spec, "jsonrpc", method, reason)
-			}
-			for _, reason := range common.CacheWriteSkipReasons {
-				m.RecordCacheWriteSkipped(spec, "jsonrpc", method, reason)
-			}
-			m.RecordCacheMissInFlight(spec, "jsonrpc", method)
-		}
-	}
+	recordEveryCacheDecision(m, listeners, methods)
 	const keys, results, bypasses, skips = 5, 9, 9, 22
 	require.Len(t, common.CacheKeyKinds, keys)
 	require.Len(t, common.CacheLookupResults, results)
@@ -133,4 +148,37 @@ func TestCacheDecisionSeries_AreBoundedByTheEnums(t *testing.T) {
 	const perMethod = keys*2 + keys*results + bypasses + skips + 1
 	require.Equal(t, 87, perMethod)
 	require.Equal(t, listeners*methods*perMethod, countSeries(t, registry)-before)
+}
+
+// Without --additional-cache-metrics the manager exports none of the four families the flag adds,
+// and the family they share a write decision with counts reason=size alone: one series for each
+// listener and method, whatever the cache decided.
+func TestCacheDecisionSeries_WithoutTheFlag(t *testing.T) {
+	const listeners, methods = 3, 20
+	registry := prometheus.NewRegistry()
+	m := NewSmartRouterMetricsManager(SmartRouterMetricsManagerOptions{Registry: registry})
+	before := countSeries(t, registry)
+	recordEveryCacheDecision(m, listeners, methods)
+	require.Equal(t, listeners*methods, countSeries(t, registry)-before)
+
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	reasons := map[string]int{}
+	for _, family := range families {
+		switch family.GetName() {
+		case "smartrouter_cache_writes_total", "smartrouter_cache_lookup_bypassed_total",
+			"smartrouter_cache_lookup_results_total", "smartrouter_cache_misses_in_flight_total":
+			require.Fail(t, "exported without the flag", family.GetName())
+		case "smartrouter_cache_write_skipped_total":
+			for _, metric := range family.GetMetric() {
+				require.Equal(t, 1.0, metric.GetCounter().GetValue())
+				for _, label := range metric.GetLabel() {
+					if label.GetName() == "reason" {
+						reasons[label.GetValue()]++
+					}
+				}
+			}
+		}
+	}
+	require.Equal(t, map[string]int{common.CacheWriteSkipSize: listeners * methods}, reasons)
 }

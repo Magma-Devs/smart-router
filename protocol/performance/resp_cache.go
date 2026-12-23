@@ -67,6 +67,9 @@ type RespCache struct {
 	engine  *core.Engine
 	store   *redisstore.Store
 	metrics *respCacheMetricsSet
+	// entryMetrics is the entry series of --additional-cache-metrics (WithEntryMetrics); nil
+	// without it, and the backend then measures nothing about what it stores.
+	entryMetrics *respCacheEntryMetricsSet
 	// name opens this store's log lines: "resp-cache" for the router's own
 	// backend, "secondary-resp-cache" for the read-only second tier (MAG-4778).
 	name string
@@ -191,12 +194,33 @@ var _ CacheBackend = (*RespCache)(nil)
 // NewRespCache assembles the backend from a connected store and a TTL policy
 // (core.DefaultPolicy() mirrors the cache server's defaults) and starts the
 // background health probe.
-func NewRespCache(store *redisstore.Store, policy core.Policy) *RespCache {
-	return newRespCacheWithHealthInterval(store, policy, respCacheHealthInterval)
+func NewRespCache(store *redisstore.Store, policy core.Policy, options ...RespCacheOption) *RespCache {
+	return newRespCacheWithHealthInterval(store, policy, respCacheHealthInterval, options...)
 }
 
-func newRespCacheWithHealthInterval(store *redisstore.Store, policy core.Policy, healthInterval time.Duration) *RespCache {
-	return startRespCache(store, policy, healthInterval, getRespCacheMetrics(), respCacheLogName, false, 0)
+func newRespCacheWithHealthInterval(store *redisstore.Store, policy core.Policy, healthInterval time.Duration, options ...RespCacheOption) *RespCache {
+	var chosen respCacheOptions
+	for _, option := range options {
+		option(&chosen)
+	}
+	var entryMetrics *respCacheEntryMetricsSet
+	if chosen.entryMetrics {
+		entryMetrics = getRespCacheEntryMetrics()
+	}
+	return startRespCache(store, policy, healthInterval, getRespCacheMetrics(), entryMetrics, respCacheLogName, false, 0)
+}
+
+// RespCacheOption is a choice NewRespCache takes beside the store and the policy.
+type RespCacheOption func(*respCacheOptions)
+
+type respCacheOptions struct {
+	entryMetrics bool
+}
+
+// WithEntryMetrics makes the backend export the bytes it stores and the lifetimes it gives its
+// entries (smartrouter_resp_cache_entry_*), which --additional-cache-metrics asks for.
+func WithEntryMetrics() RespCacheOption {
+	return func(options *respCacheOptions) { options.entryMetrics = true }
 }
 
 // respCacheLogName and secondaryRespCacheLogName open each store's log lines, and
@@ -219,13 +243,13 @@ const (
 // failure streak until the router restarts, although every lookup it skips
 // would have answered in time.
 func NewSecondaryRespCache(store *redisstore.Store, lookupBudget time.Duration) *RespCache {
-	return startRespCache(store, core.Policy{}, respCacheHealthInterval, newRespCacheMetricsSet(), secondaryRespCacheLogName, true, lookupBudget)
+	return startRespCache(store, core.Policy{}, respCacheHealthInterval, newRespCacheMetricsSet(), nil, secondaryRespCacheLogName, true, lookupBudget)
 }
 
 // startRespCache builds the cache and starts its health loop. A positive
 // readCloseBudget replaces the read breaker's close budget (the secondary's
 // lookup budget); zero keeps the relay path's, --cache-timeout.
-func startRespCache(store *redisstore.Store, policy core.Policy, healthInterval time.Duration, metrics *respCacheMetricsSet, name string, secondary bool, readCloseBudget time.Duration) *RespCache {
+func startRespCache(store *redisstore.Store, policy core.Policy, healthInterval time.Duration, metrics *respCacheMetricsSet, entryMetrics *respCacheEntryMetricsSet, name string, secondary bool, readCloseBudget time.Duration) *RespCache {
 	healthCtx, healthCancel := context.WithCancel(context.Background())
 	writeBreaker, readBreaker := newRespCacheBreakers(store)
 	if readCloseBudget > 0 {
@@ -235,6 +259,7 @@ func startRespCache(store *redisstore.Store, policy core.Policy, healthInterval 
 		engine:       &core.Engine{Store: store, Policy: policy},
 		store:        store,
 		metrics:      metrics,
+		entryMetrics: entryMetrics,
 		name:         name,
 		secondary:    secondary,
 		writeBreaker: writeBreaker,
@@ -249,7 +274,7 @@ func startRespCache(store *redisstore.Store, policy core.Policy, healthInterval 
 	// publishes both.
 	cache.setBreakerGauge(writeBreaker, 0)
 	cache.setBreakerGauge(readBreaker, 0)
-	cache.metrics.publishLifetimes(cache.lifetimes())
+	cache.entryMetrics.publishLifetimes(cache.lifetimes())
 	go cache.healthLoop(healthCtx, healthInterval)
 	return cache
 }
@@ -710,6 +735,11 @@ func (cache *RespCache) SetEntry(ctx context.Context, cacheSet *pairingtypes.Rel
 	if cache == nil {
 		return NotInitializedError
 	}
+	if cache.entryMetrics == nil {
+		return cache.write(respCacheOpSet, func() error {
+			return cache.engine.SetRelay(ctx, cacheSet)
+		})
+	}
 	// Read before the engine has the reply: it swaps the body for its gzip form (core.NewEnvelope).
 	bodyBytes := len(cacheSet.GetResponse().GetData())
 	var storedBytes int
@@ -717,7 +747,7 @@ func (cache *RespCache) SetEntry(ctx context.Context, cacheSet *pairingtypes.Rel
 		return cache.engine.SetRelay(redisstore.WithStoredSize(ctx, &storedBytes), cacheSet)
 	})
 	if err == nil && storedBytes > 0 {
-		cache.metrics.recordEntryStored(cacheSet.Finalized, bodyBytes, storedBytes)
+		cache.entryMetrics.recordEntryStored(cacheSet.Finalized, bodyBytes, storedBytes)
 	}
 	return err
 }

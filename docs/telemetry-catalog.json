@@ -674,7 +674,7 @@
       "unit": "",
       "unitless": "count",
       "component": "router",
-      "requires": "",
+      "requires": "additional-cache-metrics",
       "notes": ""
     },
     {
@@ -691,7 +691,7 @@
       "unit": "",
       "unitless": "count",
       "component": "router",
-      "requires": "",
+      "requires": "additional-cache-metrics",
       "notes": ""
     },
     {
@@ -706,7 +706,7 @@
       "unit": "",
       "unitless": "count",
       "component": "router",
-      "requires": "",
+      "requires": "additional-cache-metrics",
       "notes": ""
     },
     {
@@ -744,7 +744,7 @@
     {
       "name": "smartrouter_cache_write_skipped_total",
       "type": "counter",
-      "help": "Replies the router decided not to write to its cache, by reason (docs/METRICS.md#cache lists every value). One per write decision: each reply a provider gave without a relay error, a node error inside a normal reply included, outside cross-validation; a cross-validated request's winner; and each secondary-tier hit copied to the primary. With smartrouter_cache_writes_total it counts every decision.",
+      "help": "Replies the router decided not to write to its cache, by reason (docs/METRICS.md#cache lists every value). reason=size, a reply body over --cache-max-entry-bytes, is always counted. The other reasons are counted with --additional-cache-metrics, one per write decision: each reply a provider gave without a relay error, a node error inside a normal reply included, outside cross-validation; a cross-validated request's winner; and each secondary-tier hit copied to the primary. With smartrouter_cache_writes_total it then counts every decision.",
       "labels": [
         "spec",
         "apiInterface",
@@ -771,7 +771,7 @@
       "unit": "",
       "unitless": "count",
       "component": "router",
-      "requires": "",
+      "requires": "additional-cache-metrics",
       "notes": ""
     },
     {
@@ -1843,7 +1843,7 @@
       "unit": "bytes",
       "unitless": "",
       "component": "router",
-      "requires": "resp-cache",
+      "requires": "additional-cache-metrics",
       "notes": ""
     },
     {
@@ -1856,7 +1856,7 @@
       "unit": "seconds",
       "unitless": "",
       "component": "router",
-      "requires": "resp-cache",
+      "requires": "additional-cache-metrics",
       "notes": ""
     },
     {
@@ -1869,7 +1869,7 @@
       "unit": "bytes",
       "unitless": "",
       "component": "router",
-      "requires": "resp-cache",
+      "requires": "additional-cache-metrics",
       "notes": ""
     },
     {

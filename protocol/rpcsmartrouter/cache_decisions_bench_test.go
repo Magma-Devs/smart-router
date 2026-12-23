@@ -10,6 +10,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/relayprotocol"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
@@ -34,61 +35,85 @@ func (c *emptyCacheBackend) SetEntry(context.Context, *pairingtypes.RelayCacheSe
 func (c *emptyCacheBackend) Flush(context.Context) error { return nil }
 func (c *emptyCacheBackend) Close() error                { return nil }
 
-// BenchmarkSendRelayCacheMiss is BenchmarkSendRelay on a router with a cache: each request looks up,
-// finds nothing, goes to the upstream and has its reply written.
-//
-//	go test ./protocol/rpcsmartrouter/ -run '^$' -bench 'SendRelayCacheMiss$' -benchmem -count 10 -p 1
-func BenchmarkSendRelayCacheMiss(b *testing.B) {
-	server := newBenchRouter(b)
+// cacheBenchRouters are the two routers the cache benchmarks run on: one as it starts by default,
+// one with --additional-cache-metrics.
+var cacheBenchRouters = []struct {
+	name    string
+	options metrics.SmartRouterMetricsManagerOptions
+}{
+	{"default", metrics.SmartRouterMetricsManagerOptions{}},
+	{"additional-cache-metrics", metrics.SmartRouterMetricsManagerOptions{AdditionalCacheMetrics: true}},
+}
+
+// newCacheBenchRouter is newBenchRouterWith behind a cache that holds nothing, with a fresh chain tip.
+func newCacheBenchRouter(b *testing.B, options metrics.SmartRouterMetricsManagerOptions) (*RPCSmartRouterServer, *emptyCacheBackend) {
+	b.Helper()
+	server := newBenchRouterWith(b, options)
 	backend := &emptyCacheBackend{}
 	server.cache = backend
 	server.cacheFlights = newCacheFlights()
 	server.chainState = freshTip("ETH1", decisionTip)
-	benchmarkSendRelay(b, server)
-	b.StopTimer()
-	// The writes are issued off the request's goroutine; the last of them may still be on its way.
-	deadline := time.Now().Add(3 * time.Second)
-	for backend.sets.Load() < int64(b.N) && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	if gets, sets := backend.gets.Load(), backend.sets.Load(); gets != int64(b.N) || sets != int64(b.N) {
-		b.Fatalf("each of %d requests looks up once and is written once: %d lookups, %d writes", b.N, gets, sets)
+	return server, backend
+}
+
+// BenchmarkSendRelayCacheMiss is BenchmarkSendRelay on a router with a cache: each request looks up,
+// finds nothing, goes to the upstream and has its reply written. It runs once on each of
+// cacheBenchRouters.
+//
+//	go test ./protocol/rpcsmartrouter/ -run '^$' -bench 'SendRelayCacheMiss$' -benchmem -count 10 -p 1
+func BenchmarkSendRelayCacheMiss(b *testing.B) {
+	for _, router := range cacheBenchRouters {
+		b.Run(router.name, func(b *testing.B) {
+			server, backend := newCacheBenchRouter(b, router.options)
+			benchmarkSendRelay(b, server)
+			b.StopTimer()
+			// The writes are issued off the request's goroutine; the last of them may still be on its way.
+			deadline := time.Now().Add(3 * time.Second)
+			for backend.sets.Load() < int64(b.N) && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+			if gets, sets := backend.gets.Load(), backend.sets.Load(); gets != int64(b.N) || sets != int64(b.N) {
+				b.Fatalf("each of %d requests looks up once and is written once: %d lookups, %d writes", b.N, gets, sets)
+			}
+		})
 	}
 }
 
 // BenchmarkCacheDecisionBookkeeping is what recording the cache step costs one request that looks
 // up, finds nothing and is written, without the request around it: its place among the requests in
-// flight, the lookup's result, the write, and the relay_end object.
+// flight, the lookup's result, the write, and the relay_end object. It runs once on each of
+// cacheBenchRouters; the default router keeps the request's place and the object and counts nothing.
 //
 //	go test ./protocol/rpcsmartrouter/ -run '^$' -bench 'CacheDecisionBookkeeping$' -benchmem -count 10 -p 1
 func BenchmarkCacheDecisionBookkeeping(b *testing.B) {
-	server := newBenchRouter(b)
-	server.cache = &emptyCacheBackend{}
-	server.cacheFlights = newCacheFlights()
-	server.chainState = freshTip("ETH1", decisionTip)
-	body := []byte(ethRequest("eth_getBalance", `["`+decisionAddress+`","0x64"]`))
-	chainMsg, err := server.chainParser.ParseMsg("", body, http.MethodPost, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
-	if err != nil {
-		b.Fatal(err)
-	}
-	block, _ := chainMsg.RequestedBlock()
-	relayData := relayprotocol.NewRelayData(context.Background(), http.MethodPost, "", body, decisionTip, block, spectypes.APIInterfaceJsonRPC, chainMsg.GetRPCMessage().GetHeaders(), chainlib.GetAddon(chainMsg), common.GetExtensionNames(chainMsg.GetExtensions()))
-	msg := chainlib.NewProtocolMessage(chainMsg, nil, relayData, "bench", "127.0.0.1")
-	hash, _, err := msg.HashCacheRequest("ETH1")
-	if err != nil {
-		b.Fatal(err)
-	}
-	var result common.RelayResult
+	for _, router := range cacheBenchRouters {
+		b.Run(router.name, func(b *testing.B) {
+			server, _ := newCacheBenchRouter(b, router.options)
+			body := []byte(ethRequest("eth_getBalance", `["`+decisionAddress+`","0x64"]`))
+			chainMsg, err := server.chainParser.ParseMsg("", body, http.MethodPost, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
+			if err != nil {
+				b.Fatal(err)
+			}
+			block, _ := chainMsg.RequestedBlock()
+			relayData := relayprotocol.NewRelayData(context.Background(), http.MethodPost, "", body, decisionTip, block, spectypes.APIInterfaceJsonRPC, chainMsg.GetRPCMessage().GetHeaders(), chainlib.GetAddon(chainMsg), common.GetExtensionNames(chainMsg.GetExtensions()))
+			msg := chainlib.NewProtocolMessage(chainMsg, nil, relayData, "bench", "127.0.0.1")
+			hash, _, err := msg.HashCacheRequest("ETH1")
+			if err != nil {
+				b.Fatal(err)
+			}
+			var result common.RelayResult
 
-	b.ReportAllocs()
-	for b.Loop() {
-		ctx, flight := withCacheFlight(context.Background())
-		result.CacheLookup, result.CacheWrite = common.CacheLookupReport{}, common.CacheWriteDecision{}
-		server.notePrimaryLookup(ctx, &result.CacheLookup, msg, hash, block, block, common.CacheLookupNotFound)
-		server.cacheWritten(msg, &result, false, block, 8, true)
-		if cache := relayEndCacheOf(&result); cache == nil || cache.key == "" || cache.write != common.CacheStoreFinalized {
-			b.Fatal("the request's cache object is not the one a written miss leaves")
-		}
-		flight.leave()
+			b.ReportAllocs()
+			for b.Loop() {
+				ctx, flight := withCacheFlight(context.Background())
+				result.CacheLookup, result.CacheWrite = common.CacheLookupReport{}, common.CacheWriteDecision{}
+				server.notePrimaryLookup(ctx, &result.CacheLookup, msg, hash, block, block, common.CacheLookupNotFound)
+				server.cacheWritten(msg, &result, false, block, 8, true)
+				if cache := relayEndCacheOf(&result); cache == nil || cache.key == "" || cache.write != common.CacheStoreFinalized {
+					b.Fatal("the request's cache object is not the one a written miss leaves")
+				}
+				flight.leave()
+			}
+		})
 	}
 }

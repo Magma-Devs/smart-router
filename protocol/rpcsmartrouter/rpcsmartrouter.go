@@ -169,6 +169,9 @@ func newUsageSinkFromOptions(options *rpcSmartRouterStartOptions) metrics.UsageE
 
 type AnalyticsServerAddresses struct {
 	MetricsListenAddress string
+	// AdditionalCacheMetrics is --additional-cache-metrics: the metrics manager registers the
+	// cache decision families and counts every reason a reply was not written.
+	AdditionalCacheMetrics bool
 	// Usage telemetry (OTel). Off by default via UsageOTelEnabled=false.
 	UsageOTelEnabled       bool
 	UsageOTelEndpoint      string
@@ -180,6 +183,25 @@ type AnalyticsServerAddresses struct {
 	UsageOTelServiceName   string
 	UsageOTelInstanceID    string
 }
+
+// analyticsServerAddressesFrom reads the metrics and usage-telemetry settings the command was
+// started with.
+func analyticsServerAddressesFrom(v *viper.Viper) AnalyticsServerAddresses {
+	return AnalyticsServerAddresses{
+		MetricsListenAddress:   v.GetString(metrics.MetricsListenFlagName),
+		AdditionalCacheMetrics: v.GetBool(common.AdditionalCacheMetricsFlagName),
+		UsageOTelEnabled:       v.GetBool(metrics.UsageOTelEnabledFlagName),
+		UsageOTelEndpoint:      v.GetString(metrics.UsageOTelEndpointFlagName),
+		UsageOTelInsecure:      v.GetBool(metrics.UsageOTelInsecureFlagName),
+		UsageOTelQueueSize:     v.GetInt(metrics.UsageOTelQueueSizeFlagName),
+		UsageOTelBatchSize:     v.GetInt(metrics.UsageOTelBatchSizeFlagName),
+		UsageOTelFlushInterval: v.GetDuration(metrics.UsageOTelFlushIntervalFlagName),
+		UsageOTelExportTimeout: v.GetDuration(metrics.UsageOTelExportTimeoutFlagName),
+		UsageOTelServiceName:   v.GetString(metrics.UsageOTelServiceNameFlagName),
+		UsageOTelInstanceID:    v.GetString(metrics.UsageOTelInstanceIDFlagName),
+	}
+}
+
 type RPCSmartRouter struct {
 	// Smart router doesn't need blockchain state tracking
 	epochTimer             *common.EpochTimer
@@ -338,8 +360,9 @@ func (rpsr *RPCSmartRouter) Start(ctx context.Context, options *rpcSmartRouterSt
 	// can be passed to RPCConsumerLogs, ConsumerSessionManager, etc. — the interface
 	// decouples those consumers from the concrete metrics sink.
 	smartRouterMetricsManager := metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{
-		NetworkAddress:     options.analyticsServerAddresses.MetricsListenAddress,
-		OptimizerQoSClient: smartRouterOptimizerQoSClient,
+		NetworkAddress:         options.analyticsServerAddresses.MetricsListenAddress,
+		OptimizerQoSClient:     smartRouterOptimizerQoSClient,
+		AdditionalCacheMetrics: options.analyticsServerAddresses.AdditionalCacheMetrics,
 	})
 
 	rpsr.smartRouterMetricsManager = smartRouterMetricsManager
@@ -3932,18 +3955,7 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 				utils.FormatInfo("Working with selection strategy: " + strategyFlag.String())
 			}
 
-			analyticsServerAddresses := AnalyticsServerAddresses{
-				MetricsListenAddress:   viper.GetString(metrics.MetricsListenFlagName),
-				UsageOTelEnabled:       viper.GetBool(metrics.UsageOTelEnabledFlagName),
-				UsageOTelEndpoint:      viper.GetString(metrics.UsageOTelEndpointFlagName),
-				UsageOTelInsecure:      viper.GetBool(metrics.UsageOTelInsecureFlagName),
-				UsageOTelQueueSize:     viper.GetInt(metrics.UsageOTelQueueSizeFlagName),
-				UsageOTelBatchSize:     viper.GetInt(metrics.UsageOTelBatchSizeFlagName),
-				UsageOTelFlushInterval: viper.GetDuration(metrics.UsageOTelFlushIntervalFlagName),
-				UsageOTelExportTimeout: viper.GetDuration(metrics.UsageOTelExportTimeoutFlagName),
-				UsageOTelServiceName:   viper.GetString(metrics.UsageOTelServiceNameFlagName),
-				UsageOTelInstanceID:    viper.GetString(metrics.UsageOTelInstanceIDFlagName),
-			}
+			analyticsServerAddresses := analyticsServerAddressesFrom(viper.GetViper())
 
 			if err := scoreutils.SetProbeUpdateWeight(viper.GetFloat64(common.ProbeUpdateWeightFlagName)); err != nil {
 				return err
@@ -4206,6 +4218,7 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 	cmdRPCSmartRouter.Flags().DurationVar(&common.MaxCallerRelayTimeout, common.MaxCallerRelayTimeoutFlagName, common.MaxCallerRelayTimeout, "longest a caller's router-relay-timeout header may make the router hold one request (e.g., 2m). It only lets the header extend a request past the budget the router gives it with no header, and never shortens a budget; the default 0 allows no extension. An extended request does not hedge, not even to the backup tier: its attempt window is its whole budget")
 	cmdRPCSmartRouter.Flags().DurationVar(&common.CacheTimeout, common.CacheTimeoutFlagName, common.CacheTimeout, "per-relay cache lookup budget; must exceed the network round trip to the cache backend, so raise it for a remote (e.g. cross-region RESP) backend (e.g., 400ms)")
 	cmdRPCSmartRouter.Flags().Int64(common.CacheMaxEntryBytesFlagName, common.DefaultCacheMaxEntryBytes, "largest reply body, in bytes, written to the cache (gRPC or RESP backend); a larger reply is served but not written, since encoding a multi-MB entry costs more than its rare hits save. Off by default (0); set a value to turn it on")
+	cmdRPCSmartRouter.Flags().Bool(common.AdditionalCacheMetricsFlagName, false, "export the additional cache series: why a lookup was skipped (smartrouter_cache_lookup_bypassed_total), what a primary lookup found by kind of key (smartrouter_cache_lookup_results_total), misses that had another request for the same key in flight (smartrouter_cache_misses_in_flight_total), what was written (smartrouter_cache_writes_total), every reason a reply was not written (smartrouter_cache_write_skipped_total, which counts reason=size alone without this flag), and on the RESP backend the bytes stored and the entry lifetimes (smartrouter_resp_cache_entry_*). Off by default: up to 86 series per (chain, interface, method) a pod serves, and 7 per pod")
 	cmdRPCSmartRouter.Flags().Uint64(common.BenchAfterFlagName, routersession.DefaultBenchAfter,
 		"consecutive failed requests to one endpoint address before it is taken out of rotation; a successful relay resets the count. A read whose reply is the node's own error document (a JSON-RPC error object, a REST JSON body, a GraphQL errors list) counts once another provider answers the same request, and not when none does. Must be > 0")
 	cmdRPCSmartRouter.Flags().IntVar(&routersession.MaxSessionsAllowedPerProvider, common.MaxSessionsPerProviderFlagName, routersession.MaxSessionsAllowedPerProvider, "max number of sessions allowed per provider")

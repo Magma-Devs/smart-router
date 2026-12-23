@@ -32,6 +32,13 @@ func BenchmarkSendRelay(b *testing.B) {
 // newBenchRouter is a router with its metrics on, over one upstream on this machine.
 func newBenchRouter(b *testing.B) *RPCSmartRouterServer {
 	b.Helper()
+	return newBenchRouterWith(b, metrics.SmartRouterMetricsManagerOptions{})
+}
+
+// newBenchRouterWith is newBenchRouter with its metrics manager built from options, on a registry
+// of its own.
+func newBenchRouterWith(b *testing.B, options metrics.SmartRouterMetricsManagerOptions) *RPCSmartRouterServer {
+	b.Helper()
 	rand.InitRandomSeed()
 	upstream := httptest.NewServer(relayEndReply(http.StatusOK, relayEndBalance, 0))
 	b.Cleanup(upstream.Close)
@@ -45,7 +52,8 @@ func newBenchRouter(b *testing.B) *RPCSmartRouterServer {
 	b.Cleanup(utils.SetStdLogger(zerolog.New(io.Discard)))
 
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC}
-	manager := metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{Registry: prometheus.NewRegistry()})
+	options.Registry = prometheus.NewRegistry()
+	manager := metrics.NewSmartRouterMetricsManager(options)
 	connection, err := routersession.NewDirectRPCConnection(context.Background(), common.NodeUrl{Url: upstream.URL}, 5, "")
 	if err != nil {
 		b.Fatal(err)

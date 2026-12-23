@@ -1,15 +1,23 @@
 package rpcsmartrouter
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
+	"github.com/magma-Devs/smart-router/utils/rand"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/spf13/viper"
 	"github.com/stretchr/testify/require"
 )
 
@@ -44,11 +52,16 @@ func bootedCounter(t *testing.T, family string, want map[string]string) float64 
 	return total
 }
 
+// withAdditionalCacheMetrics boots the router as --additional-cache-metrics does.
+func withAdditionalCacheMetrics(options *rpcSmartRouterStartOptions) {
+	options.analyticsServerAddresses.AdditionalCacheMetrics = true
+}
+
 func TestCacheDecisions_AReplyServedWithoutItsExtension(t *testing.T) {
 	archive := extensionslib.ArchiveExtension
 	primaryCache, _ := startCacheServerForTest(t)
 	u := newFakeUpstreams(t)
-	server := bootArchiveBackupEndpoint(t, u.httpURL("/primary/"+upPruned), u.httpURL("/backup/"+upPruned), []string{archive}, primaryCache)
+	server := bootArchiveBackupEndpoint(t, u.httpURL("/primary/"+upPruned), u.httpURL("/backup/"+upPruned), []string{archive}, primaryCache, withAdditionalCacheMetrics)
 	require.NotNil(t, server.cacheFlights, "the router is built with its in-flight set")
 	skipped := map[string]string{"spec": "ETH1", "method": "eth_getCode", "reason": common.CacheWriteSkipDegradedExtension}
 	written := map[string]string{"spec": "ETH1", "method": "eth_getCode"}
@@ -78,7 +91,7 @@ func TestCacheDecisions_ACrossValidatedWinnerServedWithoutItsExtension(t *testin
 		primary("archive-2", "/archive-2/"+upArchive, archive),
 		primary("pruned-1", "/pruned-1/"+upPruned),
 		primary("pruned-2", "/pruned-2/"+upPruned),
-	}, nil, primaryCache)
+	}, nil, primaryCache, withAdditionalCacheMetrics)
 	headers := map[string]string{
 		common.EXTENSION_OVERRIDE_HEADER_NAME:              archive,
 		common.CROSS_VALIDATION_HEADER_MAX_PARTICIPANTS:    "2",
@@ -112,7 +125,7 @@ func TestCacheDecisions_AReplyFromAURLHeldOutOfRotation(t *testing.T) {
 	_, server := bootEndpointRouter(t, "ETH1", "jsonrpc", "../../specs/ethereum.json", []*routersession.RPCStaticProviderEndpoint{{
 		Name: "primary-1", ChainID: "ETH1", ApiInterface: "jsonrpc",
 		NodeUrls: []common.NodeUrl{{Url: u.httpURL("/primary/" + upArchive)}},
-	}}, nil, &recordingCacheBackend{})
+	}}, nil, &recordingCacheBackend{}, withAdditionalCacheMetrics)
 	endpoints := server.sessionManager.GetAllDirectRPCEndpoints()
 	require.Len(t, endpoints, 1)
 	endpoints[0].Endpoint.AddStateReason(routersession.EndpointDisableVerificationInconclusive, time.Now(), 0)
@@ -127,4 +140,98 @@ func TestCacheDecisions_AReplyFromAURLHeldOutOfRotation(t *testing.T) {
 	require.Equal(t, "primary-1", response.Header.Get(common.PROVIDER_ADDRESS_HEADER_NAME), "the route's last url serves")
 	require.Equal(t, skippedBefore+1, bootedCounter(t, "smartrouter_cache_write_skipped_total", skipped))
 	require.Equal(t, writtenBefore, bootedCounter(t, "smartrouter_cache_writes_total", written))
+}
+
+// The command reads --additional-cache-metrics into the options Start builds the metrics manager
+// from. It is off unless it is set.
+func TestAnalyticsServerAddresses_ReadAdditionalCacheMetrics(t *testing.T) {
+	command := CreateRPCSmartRouterCobraCommand()
+	flag := command.Flags().Lookup(common.AdditionalCacheMetricsFlagName)
+	require.NotNil(t, flag, "the command has the flag")
+	require.Equal(t, "false", flag.DefValue)
+
+	v := viper.New()
+	require.NoError(t, v.BindPFlags(command.Flags()))
+	require.False(t, analyticsServerAddressesFrom(v).AdditionalCacheMetrics, "off by default")
+	require.NoError(t, command.Flags().Set(common.AdditionalCacheMetricsFlagName, "true"))
+	require.True(t, analyticsServerAddressesFrom(v).AdditionalCacheMetrics, "on with the flag")
+}
+
+// configEffectiveFlag is the value config_effective wrote for flag in the log at logPath: the value
+// the command's viper holds for it.
+func configEffectiveFlag(t *testing.T, logPath, flag string) any {
+	t.Helper()
+	raw, err := os.ReadFile(logPath)
+	require.NoError(t, err)
+	for _, line := range strings.Split(string(raw), "\n") {
+		var event struct {
+			Event string         `json:"event"`
+			Flags map[string]any `json:"flags"`
+		}
+		if json.Unmarshal([]byte(line), &event) == nil && event.Event == configEffectiveEvent {
+			require.Contains(t, event.Flags, flag)
+			return event.Flags[flag]
+		}
+	}
+	require.Fail(t, "the log holds no config_effective event")
+	return nil
+}
+
+// The router command takes --additional-cache-metrics on its command line or from its config file,
+// and runs without it by default. config_effective writes the value the command's viper holds,
+// which is the one the metrics manager and the RESP backend are built from.
+func TestRouterCommand_AdditionalCacheMetrics(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		config string
+		args   []string
+		want   bool
+	}{
+		{name: "by default", want: false},
+		{name: "on the command line", args: []string{"--" + common.AdditionalCacheMetricsFlagName}, want: true},
+		{name: "in the config file", config: common.AdditionalCacheMetricsFlagName + ": true\n", want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stubSpecLoads(t, avalancheCatalog(t), nil, nil)
+			logPath := filepath.Join(t.TempDir(), "router.log")
+			err := bootRouterCommandOn(t, logPath, tc.config+bootTestConfigStoppedInStart(), tc.args...)
+			require.ErrorContains(t, err, "failed loading static spec")
+			require.Equal(t, tc.want, configEffectiveFlag(t, logPath, common.AdditionalCacheMetricsFlagName))
+		})
+	}
+}
+
+// Start builds the router's metrics manager with the flag it is started with: a cache decision is
+// counted with --additional-cache-metrics and not without it.
+func TestStart_AdditionalCacheMetricsFollowTheFlag(t *testing.T) {
+	rand.InitRandomSeed() // Start draws from it; run alone, nothing else has seeded it
+	catalog := avalancheCatalog(t)
+	for _, tc := range []struct {
+		name string
+		on   bool
+		want float64
+	}{
+		{name: "without the flag", on: false, want: 0},
+		{name: "with the flag", on: true, want: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stubSpecLoads(t, catalog, nil, nil)
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			rpsr := &RPCSmartRouter{}
+			require.NoError(t, rpsr.Start(ctx, &rpcSmartRouterStartOptions{
+				strategy:                 provideroptimizer.StrategyBalanced,
+				cmdFlags:                 common.ConsumerCmdFlags{RelaysHealthIntervalFlag: time.Minute},
+				analyticsServerAddresses: AnalyticsServerAddresses{AdditionalCacheMetrics: tc.on},
+				specCatalog:              catalog,
+			}))
+			require.NotNil(t, rpsr.smartRouterMetricsManager)
+			// A spec of this case's own: the default registry is the process's, and holds every other test's series.
+			spec := "START-FLAG-" + strings.ToUpper(strings.ReplaceAll(tc.name, " ", "-"))
+			rpsr.smartRouterMetricsManager.RecordCacheLookupBypassed(spec, "jsonrpc", "eth_call", common.CacheBypassNoBlock)
+			rpsr.smartRouterMetricsManager.RecordCacheWriteSkipped(spec, "jsonrpc", "eth_call", common.CacheWriteSkipNoBlock)
+			require.Equal(t, tc.want, bootedCounter(t, "smartrouter_cache_lookup_bypassed_total", map[string]string{"spec": spec}))
+			require.Equal(t, tc.want, bootedCounter(t, "smartrouter_cache_write_skipped_total", map[string]string{"spec": spec}))
+		})
+	}
 }
