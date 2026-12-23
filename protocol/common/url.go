@@ -27,7 +27,8 @@ const UnixSocketPrefix = "unix:"
 // for it.
 //
 // The query goes after the base URL's own query, which stays as configured: a pair whose name the
-// base URL's query already sets is left out (MAG-5699). The path goes as the caller wrote it: it is
+// base URL's query already sets is left out, and so is one whose name starts with such a name
+// followed by "[" or "." (reservedQueryName). The path goes as the caller wrote it: it is
 // not decoded and encoded again, so an encoded slash ("%2F", either case) reaches the node as "%2F",
 // inside its segment (rulebook Part V §2.2, MAG-5259). A path the join changes, one whose dot segments
 // it resolves, goes decoded and encoded afresh. So does a path Go would not send as written (a
@@ -44,9 +45,9 @@ func JoinURLPath(base, path string) (string, error) {
 
 // RequestURL is the URL a request for path, with its query, goes to on this node url: the path under
 // the node url's own path and the query after the node url's own, as JoinURLPath joins them, and
-// without the pairs whose name the auth-query sets. AddAuthPath adds the auth-query itself when the
-// request is sent, so a node url's parameters go as configured whatever the request's query repeats
-// (MAG-5699).
+// without the pairs the auth-query's names reserve (reservedQueryName). AddAuthPath adds the
+// auth-query itself when the request is sent, so a node url's parameters go as configured whatever
+// the request's query repeats.
 func (nu *NodeUrl) RequestURL(path string) (string, error) {
 	if nu == nil {
 		return "", errors.New("no node url")
@@ -280,19 +281,99 @@ func queryNames(rawQueries ...string) map[string]bool {
 }
 
 // queryName is a query pair's name, unescaped and lowercased, so a name a server reads the same way
-// compares equal however it is spelled.
+// compares equal however it is spelled. Each valid escape is decoded and a "+" is a space, as
+// url.QueryUnescape reads them; a "%" that starts no valid escape stays as it is, as a lenient
+// decoder keeps it, so the rest of the name is still read decoded (lenientUnescape).
 func queryName(pair string) string {
 	name, _, _ := strings.Cut(pair, "=")
-	if unescaped, err := url.QueryUnescape(name); err == nil {
-		name = unescaped
+	return strings.ToLower(lenientUnescape(strings.ReplaceAll(name, "+", " ")))
+}
+
+// lenientUnescape is s with each valid percent-escape ("%" and two hex digits) decoded, and each "%"
+// that starts no valid escape kept as it is: "%2e%2e;%" is "..;%". url.PathUnescape and
+// url.QueryUnescape refuse the whole string at such a "%"; servers that decode leniently do not.
+func lenientUnescape(s string) string {
+	if !strings.Contains(s, "%") {
+		return s
 	}
-	return strings.ToLower(name)
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) && isHexDigit(s[i+1]) && isHexDigit(s[i+2]) {
+			b.WriteByte(unhexDigit(s[i+1])<<4 | unhexDigit(s[i+2]))
+			i += 2
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func isHexDigit(c byte) bool {
+	return '0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F'
+}
+
+func unhexDigit(c byte) byte {
+	switch {
+	case c >= 'a':
+		return c - 'a' + 10
+	case c >= 'A':
+		return c - 'A' + 10
+	default:
+		return c - '0'
+	}
 }
 
 func isQuerySeparator(r rune) bool { return r == '&' || r == ';' }
 
-// withoutQueryNames is rawQuery without the pairs whose name is in names. The pairs it keeps, and the
-// separator before each, stay as they were.
+// reservedQueryName reports whether name, a pair's name as queryName reads it, is in names, or a base
+// of it is: the name up to one of its "[" or "." characters. Servers that read nested or array
+// parameters read "key[]", "key[0]" and "key.sub" as the parameter "key", so a pair named that way is
+// left out where "key" is. A name with no base in names stays, a dotted one included:
+// Cosmos's "pagination.limit" goes as the caller wrote it unless "pagination" is set.
+func reservedQueryName(names map[string]bool, name string) bool {
+	if names[name] {
+		return true
+	}
+	for i := 1; i < len(name); i++ {
+		if (name[i] == '[' || name[i] == '.') && names[name[:i]] {
+			return true
+		}
+	}
+	return false
+}
+
+// AmbiguousRequestPath reports whether path, a decoded request path as url.URL.Path holds it, has a
+// segment the router refuses rather than relays: one that holds a backslash, or that is
+// not itself "." or ".." but holds a "." or ".." segment once it is cut at its first ";" or NUL
+// ("..;x", "..\x00x"), or once it is decoded one more time (".%2e", "%2E", "..%2Fx"). The second
+// decoding is lenient, as some servers' is: each valid escape is decoded and a "%" that starts none
+// stays, so "%2e%2e;%" is "..;%" (lenientUnescape).
+//
+// A plain "." or ".." segment is not one: JoinURLPath resolves it, and the parsers read the resolved
+// path (ResolveDotSegments).
+func AmbiguousRequestPath(path string) bool {
+	for _, segment := range strings.Split(path, "/") {
+		if segment == "." || segment == ".." {
+			continue
+		}
+		decoded := lenientUnescape(segment)
+		if strings.ContainsRune(decoded, '\\') {
+			return true
+		}
+		for _, part := range strings.Split(decoded, "/") {
+			if i := strings.IndexAny(part, ";\x00"); i >= 0 {
+				part = part[:i]
+			}
+			if part == "." || part == ".." {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// withoutQueryNames is rawQuery without the pairs whose name is in names, as reservedQueryName reads
+// it. The pairs it keeps, and the separator before each, stay as they were.
 func withoutQueryNames(rawQuery string, names map[string]bool) string {
 	if len(names) == 0 {
 		return rawQuery
@@ -305,7 +386,7 @@ func withoutQueryNames(rawQuery string, names map[string]bool) string {
 		if i := strings.IndexFunc(rawQuery, isQuerySeparator); i >= 0 {
 			pair, after, rest, found = rawQuery[:i], rawQuery[i:i+1], rawQuery[i+1:], true
 		}
-		if pair == "" || !names[queryName(pair)] {
+		if pair == "" || !reservedQueryName(names, queryName(pair)) {
 			if wrote {
 				kept.WriteString(before)
 			}
