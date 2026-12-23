@@ -203,6 +203,46 @@ func TestANodeAnswerInACodingIsItsPlainTwin(t *testing.T) {
 	}
 }
 
+// nodeAnswerURLEcho is a node url with a key in its path, as a node may repeat the url it was called
+// on in an error's message.
+const nodeAnswerURLEcho = "https://node.example/v2/0123456789abcdef0123456789abcdef"
+
+// A node's answer that the router serves as the node's own reply goes back masked in every coding
+// the router decodes, as its plain twin does: a url's key the node repeats in its message is masked
+// in the decoded text, as it is in a failed answer's
+// (TestJSONRPCListener_AnEncodedFailedAnswerGoesBackDecoded). An answer the router asks the backup
+// about instead is not served, so only the answers it serves are read.
+func TestANodeAnswerInACodingIsMaskedAsItsPlainTwin(t *testing.T) {
+	rand.InitRandomSeed()
+	const key = "0123456789abcdef0123456789abcdef"
+	for _, tc := range nodeAnswerCases() {
+		at := strings.Index(tc.body, `"message":"`)
+		require.GreaterOrEqual(t, at, 0, "setup: %s has a message to repeat the url in", tc.name)
+		rest := tc.body[at+len(`"message":"`):]
+		end := strings.Index(rest, `"`)
+		require.GreaterOrEqual(t, end, 0, "setup: %s's message ends", tc.name)
+		message := rest[:end]
+		tc.body = tc.body[:at] + `"message":"` + nodeAnswerURLEcho + ": " + rest
+		t.Run(tc.name, func(t *testing.T) {
+			plain := readNodeAnswer(t, tc, []byte(tc.body), "")
+			if plain.backupAsked != 0 {
+				t.Skip("the backup answers: the node's answer is not served")
+			}
+			require.Contains(t, plain.read.body, message, "setup: the plain twin is the node's answer")
+			require.NotContains(t, plain.read.body, key, "setup: the plain twin is masked")
+			for _, codings := range []string{"br", "zstd", "deflate", "gzip", "gzip, br"} {
+				t.Run(codings, func(t *testing.T) {
+					coded := readNodeAnswer(t, tc, inCodings(t, []byte(tc.body), codings), codings)
+					require.Zero(t, coded.backupAsked, "served, as its plain twin is")
+					require.Empty(t, coded.read.header.Values("Content-Encoding"), "the reply names no coding")
+					require.Equal(t, plain.read.body, coded.read.body, "the node's answer, decoded and masked")
+					require.NotContains(t, coded.read.body, key)
+				})
+			}
+		})
+	}
+}
+
 // A node's answer under a 4xx, or a 501, that the router cannot decode is not read, on every
 // interface: a coding the router does not decode on a body that is not JSON, a body that does not
 // decode as its header says, and one whose decode runs past the bound (1 MiB across its codings).
