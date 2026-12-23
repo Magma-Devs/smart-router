@@ -1822,7 +1822,7 @@ func TestTronBlockHashRowHasItsOwnVerdictWithTheFlagsItHad(t *testing.T) {
 		"a servlet error whose class no row names is an error no row recognises")
 
 	// Every field but the name, the code, the description and RequestOrDataAnswer is the one the row
-	// had. RequestOrDataAnswer is how a JSON-RPC 5xx's body counts (MAG-5674): the row's reply is about
+	// had. RequestOrDataAnswer is how a JSON-RPC 5xx's body counts: the row's reply is about
 	// the id the request names, and NODE_UNRECOGNIZED_ERROR cannot tell which it is.
 	had, has := *RouterErrorNodeUnrecognizedError, *RouterErrorChainTronBlockHashNotHeld
 	require.NotEqual(t, had.Code, has.Code)

@@ -257,8 +257,8 @@ func requestHasStopped(batchCtx context.Context, relayProcessor *relaycore.Relay
 
 // answerInsideStatusError returns the answer the JSON-RPC sender's 5xx carries in its body, flagged
 // as the same answer inside a 2xx is, with the body's verdict and the 5xx's status, when the endpoint
-// is not at fault for it; nil otherwise. The session release reads that instead of the error
-// (MAG-5674); servedAnswerInsideStatusError says which of these answers also count as served.
+// is not at fault for it; nil otherwise. The session release reads that instead of the error;
+// servedAnswerInsideStatusError says which of these answers also count as served.
 //
 // The body already decides the endpoint's health (healthVerdict) and the retry (retryVerdict); this
 // makes it decide the session's score too, as the rulebook's order of checks has it (Part IV, 3.1
@@ -297,7 +297,7 @@ func answerVerdict(verdict *common.RouterError) bool {
 // servedAnswerInsideStatusError is the released answer (answerInsideStatusError) that counts as the
 // same reply inside a 2xx everywhere an attempt is counted: served in the per-endpoint attempt
 // series and the per-url count, and metered by the relay processor as a node error unless it is the
-// caller's mistake (relaycore.RelayResponse.AnswerInsideError) (MAG-5674). One value feeds both, so
+// caller's mistake (relaycore.RelayResponse.AnswerInsideError). One value feeds both, so
 // they cannot disagree. Only an answer about the request or the data it names counts so: a verdict
 // the registry flags RequestOrDataAnswer where it is registered, so that a chain's own verdict stays
 // named by its family's table alone. TestEveryReleasedVerdictHasASide places every verdict the

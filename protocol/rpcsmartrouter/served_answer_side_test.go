@@ -66,7 +66,7 @@ var releasedAsBefore = []string{
 	"NODE_UNRECOGNIZED_ERROR",
 }
 
-// MAG-5674: every verdict a JSON-RPC 5xx's body can be released as is on one side, and
+// Every verdict a JSON-RPC 5xx's body can be released as is on one side, and
 // servedAnswerInsideStatusError puts it there: a request or data answer counts as served, every
 // other verdict as before. A verdict the release starts reading fails here until it is placed. The
 // registry's RequestOrDataAnswer flag is set on the served side only, so a chain's own verdict is

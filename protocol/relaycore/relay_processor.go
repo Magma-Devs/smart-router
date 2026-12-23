@@ -957,7 +957,7 @@ func responseContentHash(data []byte) [32]byte {
 // meteredNodeError is the node error handleResponse meters for response, with the verdict and the
 // reply it is metered by: the results manager's node error, or, for an attempt that failed with a
 // JSON-RPC 5xx whose answer its sender counts as the same reply inside a 2xx
-// (RelayResponse.AnswerInsideError, MAG-5674), Err with that answer, metered as that reply is. nil
+// (RelayResponse.AnswerInsideError), Err with that answer, metered as that reply is. nil
 // for any other response.
 func meteredNodeError(response *RelayResponse, nodeError error) (*common.RouterError, common.RelayResult, error) {
 	if response == nil {
@@ -1006,7 +1006,7 @@ func (rp *RelayProcessor) handleResponse(response *RelayResponse) {
 	// A caller's mistake (C2) is the same from every provider and no provider's fault: it moves no
 	// provider failure count, the node-error metric and the debug tally included (Part I R-0.3,
 	// MAG-5250). A node's request or data answer inside a JSON-RPC 5xx is metered as the same reply
-	// inside a 2xx (meteredNodeError, MAG-5674).
+	// inside a 2xx (meteredNodeError).
 	if verdict, result, metered := meteredNodeError(response, nodeError); metered != nil && rp.selection != Stateful &&
 		ClassOfAnswer(result.StatusCode, verdict, result) != AnswerClassCallersMistake {
 		chainId, apiInterface := rp.chainIdAndApiInterfaceGetter.GetChainIdAndApiInterface()

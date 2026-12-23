@@ -383,7 +383,7 @@ const (
 	cometBFTClientSubscriptionLimit = `max_subscriptions_per_client 5 reached`
 )
 
-// MAG-5674: a 5xx whose body is a request or data answer counts as the same reply inside a 200
+// A 5xx whose body is a request or data answer counts as the same reply inside a 200
 // does, through the real relay loop: each attempt counts as served in the per-endpoint attempt
 // series (smartrouter_requests_success_total, rpc_endpoint_total_relays_serviced) and none as
 // failed, and the node-error count (smartrouter_node_errors_total and the router's own tally) moves

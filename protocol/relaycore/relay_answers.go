@@ -203,7 +203,7 @@ func (rp *RelayProcessor) recordAnswer(response *RelayResponse) {
 
 // recordAnswerOutcome records what handleResponse made of a recorded answer. A failed attempt whose
 // JSON-RPC 5xx carries an answer counted as the same reply inside a 2xx (RelayResponse.AnswerInsideError)
-// is a node error, as that reply is, and as the node-error tally counts it (meteredNodeError, MAG-5674).
+// is a node error, as that reply is, and as the node-error tally counts it (meteredNodeError).
 func recordAnswerOutcome(response *RelayResponse, nodeError error) {
 	if response.answerRing == nil {
 		return

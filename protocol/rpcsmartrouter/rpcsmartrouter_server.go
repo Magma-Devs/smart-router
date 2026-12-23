@@ -4476,7 +4476,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 			}
 
 			// A JSON-RPC 5xx whose body is an answer the endpoint is not at fault for is that answer
-			// inside a 2xx (answerInsideStatusError, MAG-5674): the session release scores it as one.
+			// inside a 2xx (answerInsideStatusError): the session release scores it as one.
 			// When it is an answer about the request or the data it names (served,
 			// servedAnswerInsideStatusError), the metric below counts it as served and the relay
 			// processor meters it as one, a node error unless it is the caller's mistake: one value

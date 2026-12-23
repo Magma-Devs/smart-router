@@ -315,7 +315,7 @@ func TestBitcoindNotFound_AWriteIsNotAnsweredWithIt(t *testing.T) {
 // nothing held against any, and the relay ends as a failure with the node's reply forwarded. That
 // includes the -8 height past the tip, which is the behind row and not a not-found, and a -5 that
 // quotes the request's not-found words after its own (MAG-6412). Each attempt counts as served, as
-// the same reply inside a 200 does (MAG-5674).
+// the same reply inside a 200 does.
 func TestBitcoindOtherMinus5AndMinus8_StillAskEveryProvider(t *testing.T) {
 	rand.InitRandomSeed()
 	for _, tc := range []struct {

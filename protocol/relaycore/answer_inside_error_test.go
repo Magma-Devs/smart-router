@@ -26,7 +26,7 @@ func answerInside5xx(verdict *common.RouterError) *AnswerInsideError {
 	return answer
 }
 
-// MAG-5674: the node error handleResponse meters for a response, and the verdict and reply it is
+// The node error handleResponse meters for a response, and the verdict and reply it is
 // metered by.
 func TestMeteredNodeError(t *testing.T) {
 	statusError := &routersession.HTTPStatusError{StatusCode: http.StatusInternalServerError, Body: []byte(`{"error":{"code":-3}}`)}
@@ -60,7 +60,7 @@ func TestMeteredNodeError(t *testing.T) {
 	}
 }
 
-// MAG-5674: an attempt that failed with a JSON-RPC 5xx whose answer its sender hands over
+// An attempt that failed with a JSON-RPC 5xx whose answer its sender hands over
 // (RelayResponse.AnswerInsideError) is metered as the same reply inside a 2xx: a node error on
 // smartrouter_node_errors_total and the router's tally, unless it is the caller's mistake (Part I
 // R-0.3). A failed attempt with no answer moves neither, as before.
@@ -120,7 +120,7 @@ func TestRelayProcessor_AnAnswerInsideA5xxIsMeteredAsInsideA2xx(t *testing.T) {
 	}
 }
 
-// MAG-5674: the debug answer record files an attempt whose 5xx carries an answer its sender hands
+// The debug answer record files an attempt whose 5xx carries an answer its sender hands
 // over as a node error, as the node-error tally counts it, and an attempt whose 5xx carries none as
 // a protocol error, as before. Both keep the 5xx's status.
 func TestRelayAnswers_AnAnswerInsideA5xxIsANodeError(t *testing.T) {

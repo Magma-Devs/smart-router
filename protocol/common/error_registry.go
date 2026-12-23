@@ -187,7 +187,7 @@ type RouterError struct {
 	// names: a method or a feature the node does not serve, the request as sent, data the node does
 	// not hold, a reply too large for the request, the chain's answer about a transaction or a call,
 	// and the caller's mistake. A JSON-RPC 5xx whose body is released as such a verdict counts as the
-	// same body inside a 2xx (rpcsmartrouter's servedAnswerInsideStatusError, MAG-5674). A verdict
+	// same body inside a 2xx (rpcsmartrouter's servedAnswerInsideStatusError). A verdict
 	// without it counts as before inside a 5xx, a verdict added later included until it is flagged:
 	// the node's capacity or timeout, the node refusing the router, the node's own state, and a
 	// verdict that cannot tell which it is. It is set where the verdict is registered, so a chain's
