@@ -276,6 +276,22 @@ func TestSwapInflatedReplyBoundForTest_RestoresTheBound(t *testing.T) {
 	require.Equal(t, maxInflatedReplyBytes, inflatedReplyBound())
 }
 
+// gunzip refuses a limit of 0 or less rather than inflate through a reader of limit+1 bytes, which
+// would cut the stream short without an error, and so does a reply read under such a bound.
+func TestGunzip_RefusesALimitOfZeroOrLess(t *testing.T) {
+	compressed := gzipBytes(t, []byte(`{"jsonrpc":"2.0","id":1,"result":"0x10"}`))
+	for _, limit := range []int{0, -1} {
+		body, err := gunzip(bytes.NewReader(compressed), limit)
+		require.ErrorIs(t, err, errNoInflateLimit, "limit %d", limit)
+		require.Nil(t, body, "limit %d", limit)
+	}
+
+	t.Cleanup(SwapInflatedReplyBoundForTest(-1))
+	body, err := readHTTPResponseBody(responseWith(compressed, http.Header{"Content-Encoding": {"gzip"}}))
+	require.ErrorIs(t, err, errNoInflateLimit)
+	require.Nil(t, body)
+}
+
 func flipByte(in []byte, at int) []byte {
 	out := append([]byte{}, in...)
 	out[at] ^= 0xff
