@@ -10,7 +10,7 @@ import (
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 )
 
-// MAG-5858: a spec row that names a node fault (a strike or a hold-off, speaksForTheNode) is not
+// A spec row that names a node fault (a strike or a hold-off, speaksForTheNode) is not
 // applied to an application's own text (applicationText), as the router's own rows are not. A row
 // about the request or the chain still is, and the node's own text still gets every row.
 
