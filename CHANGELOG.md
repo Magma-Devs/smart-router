@@ -8,6 +8,20 @@ Versions follow [Semantic Versioning](https://semver.org/). Commit hashes
 in `### Changes` link to the canonical commit on GitHub via reference-style
 links collected at the bottom of each section.
 
+## v1.8.3 — 2026-12-23
+
+### Highlights
+
+This release expands observability into the finalization-aware caching layer by introducing detailed metrics for cache decision-making. Operators can now monitor counters that track the specific reasons why the router skipped a cache lookup, recorded a cache miss, or declined to store an upstream RPC reply. Exposing these granular cache states allows SREs to better diagnose unexpected upstream traffic volumes and verify cache configurations across JSON-RPC, REST, and gRPC endpoints. These new metrics provide direct visibility into how often requests bypass the cache due to finalization constraints or uncacheable payloads, enabling integrators to accurately measure and tune the router's offload efficiency.
+
+### Changes
+
+#### New Features
+- feat(metrics,rpcsmartrouter): count why the cache skipped a lookup, missed, or did not store a reply (MAG-6631) ([#1068]) [`25def585`]
+
+[#1068]: https://github.com/magma-Devs/smart-router/pull/1068
+[`25def585`]: https://github.com/magma-Devs/smart-router/commit/25def585a2382fc53152c7c668a7c0711a92b21c
+
 ## v1.8.2 — 2026-12-22
 
 ### Highlights
