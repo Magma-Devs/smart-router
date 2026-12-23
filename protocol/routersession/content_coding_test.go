@@ -317,7 +317,7 @@ func TestDecodeContentCodings_ManyCodingsStopAtTheBound(t *testing.T) {
 	require.Less(t, allocated, produced, "the decode stops at the bound: %d bytes allocated, %d produced by every coding", allocated, produced)
 }
 
-// MAG-6492: DecodeAnswer decodes a node's answer under any status but a 2xx before anything reads it,
+// DecodeAnswer decodes a node's answer under any status but a 2xx before anything reads it,
 // and the answer then names no coding: its body is the node's text, and Content-Encoding and
 // Content-Length are gone, so a reply that forwards it sends it decoded. A coding the router does not
 // know on JSON as it came is read as none. An answer the router cannot read is left as it came, with

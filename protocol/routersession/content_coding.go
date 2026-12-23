@@ -115,7 +115,7 @@ func readNodeBody(header http.Header, body []byte) (decoded []byte, reading node
 // content codings: under any HTTP status but a 2xx (0, no HTTP status, is none). The HTTP senders
 // decode such an answer before anything reads it (HTTPDirectRPCResponse.DecodeAnswer), so every
 // reading of it, the ones that decide which way the reply goes included, and the reply the client
-// gets, take the node's text (rulebook Part I R-A, MAG-6466, MAG-6492). A 2xx, a success, is read as
+// gets, take the node's text (rulebook Part I R-A, MAG-6466). A 2xx, a success, is read as
 // it came.
 func ReadDecodedUnder(statusCode int) bool {
 	return statusCode >= http.StatusMultipleChoices || (statusCode > 0 && statusCode < http.StatusOK)

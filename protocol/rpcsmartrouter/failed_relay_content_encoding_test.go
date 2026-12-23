@@ -375,7 +375,7 @@ func senderVerdictOf(result *common.RelayResult) senderVerdict {
 	}
 }
 
-// TestDirectRPCRelaySender_AFailedReplyIsClassifiedByItsDecodedBody (MAG-6466, MAG-6492): a node's
+// TestDirectRPCRelaySender_AFailedReplyIsClassifiedByItsDecodedBody (MAG-6466): a node's
 // failed reply in a content coding, under any status, is decoded by its sender before anything reads
 // it, on every HTTP interface: it files the verdict the same reply files in no coding, its plain twin,
 // the readings that decide whether it is served as the node's own (IsOwnVerdict) included, and the

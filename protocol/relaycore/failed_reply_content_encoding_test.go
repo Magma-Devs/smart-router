@@ -29,7 +29,7 @@ func (jsonRPCReplyChainMessage) GetApi() *spectypes.Api {
 	return &spectypes.Api{Name: "eth_getBalance"}
 }
 
-// TestResultsManager_AFailedReplyIsReadDecoded (MAG-6466, MAG-6492): the results manager reads a
+// TestResultsManager_AFailedReplyIsReadDecoded (MAG-6466): the results manager reads a
 // node's reply under any status but a 2xx decoded from the Content-Encoding its headers name, as its
 // sender does, so the reply is filed under the verdict the same reply has in no coding, and the record
 // (relay_end, the error counter) names the node's own code. The reply keeps its bytes: a reply its

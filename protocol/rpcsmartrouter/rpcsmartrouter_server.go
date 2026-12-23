@@ -7874,7 +7874,7 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 	//
 	// Each of these readings decides which way the reply goes, and reads the node's text: the sender
 	// decoded a failed answer from its Content-Encoding before anything read it
-	// (routersession.HTTPDirectRPCResponse.DecodeAnswer, MAG-6492). An answer it could not decode is
+	// (routersession.HTTPDirectRPCResponse.DecodeAnswer). An answer it could not decode is
 	// still in its coding: no reading here takes it as the node's reply, so its 5xx fails here, and
 	// the client gets its answer from the failed-relay path, which does not forward a body it cannot
 	// read (clientFacingFromProtocolError, rulebook Part I R-A, MAG-6466).

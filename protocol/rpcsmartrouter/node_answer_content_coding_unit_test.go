@@ -11,7 +11,7 @@ import (
 )
 
 // The error a relay fails with on an answer its sender decoded names, for the log, the coding the
-// answer came in: the reply no longer names it (MAG-6492). An answer still in its coding, one the
+// answer came in: the reply no longer names it. An answer still in its coding, one the
 // router could not decode, names its own, and is read as one it cannot decode.
 func TestHTTPStatusRelayError_NamesTheCodingTheAnswerCameIn(t *testing.T) {
 	statusErrorOf := func(t *testing.T, err error) *routersession.HTTPStatusError {

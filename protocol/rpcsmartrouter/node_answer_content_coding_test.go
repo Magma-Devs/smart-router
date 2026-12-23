@@ -23,7 +23,7 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
-// MAG-6492: a node's answer under any status but a 2xx, sent in a content coding, is decoded by its
+// A node's answer under any status but a 2xx, sent in a content coding, is decoded by its
 // sender before anything reads it (routersession.HTTPDirectRPCResponse.DecodeAnswer). Every reading
 // of it, the ones that decide whether it is served as the node's own reply included, reads the node's
 // text, so the answer is its plain twin, the same answer sent in no coding: the same verdict, the
@@ -481,7 +481,7 @@ func TestCosmosRESTDecodeRefusal_ACodedBroadcastIsItsPlainTwin(t *testing.T) {
 	rand.InitRandomSeed()
 	for i, codings := range []string{"br", "zstd", "deflate", "gzip, br"} {
 		t.Run(codings, func(t *testing.T) {
-			guid := uint64(6_492_100 + i)
+			guid := uint64(9_301_400 + i)
 			server, spy, hits := cosmos500NodesIn(t, cosmosGatewayDecodeRefusal, codings)
 			read := captureRelayEnds(t)
 			ctx, cancel := context.WithTimeout(utils.WithUniqueIdentifier(context.Background(), guid), relayEndShortWait)

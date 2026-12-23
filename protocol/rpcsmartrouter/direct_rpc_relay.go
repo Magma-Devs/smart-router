@@ -672,7 +672,7 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	// A node's answer under any status but a 2xx is decoded from its Content-Encoding before anything
 	// reads it (routersession.HTTPDirectRPCResponse.DecodeAnswer, rulebook Part I R-A): every reading
 	// below, the ones that decide which way the reply goes included, reads the node's text, and the
-	// reply carries it decoded, without the Content-Encoding (MAG-6466, MAG-6492).
+	// reply carries it decoded, without the Content-Encoding (MAG-6466).
 	upstreamCoding, undecodable := response.DecodeAnswer()
 	responseData := response.Body
 
@@ -1240,7 +1240,7 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	// A node's answer under any status but a 2xx is decoded from its Content-Encoding before anything
 	// reads it (routersession.HTTPDirectRPCResponse.DecodeAnswer, rulebook Part I R-A): every reading
 	// below, the claim and the write rules included, reads the node's text, and the reply carries it
-	// decoded, without the Content-Encoding (MAG-6466, MAG-6492). An answer the router cannot decode
+	// decoded, without the Content-Encoding (MAG-6466). An answer the router cannot decode
 	// is not read, as one in a lone gzip that inflates past the bound is not: another provider is
 	// asked. An answer the relay fails on by its status (answerFailsOnItsStatus) is the exception: it
 	// goes on as it came, and the failed-relay path does not forward a body it cannot read.
@@ -1348,7 +1348,7 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 		// A JSON 500 whose verdict excuses the endpoint, or a 5xx no status row names whose body the
 		// chain's own row reads, is the node's answer, filed by that verdict: the relay path serves it
 		// rather than taking the status as a transport failure (common.ChainClaimsServerErrorReply).
-		// The claim reads the decoded body, as the verdict does (MAG-6492). A body the router could not
+		// The claim reads the decoded body, as the verdict does. A body the router could not
 		// decode is no JSON so read, and stays a failure.
 		if common.ChainClaimsServerErrorReply(d.chainFamily, response.StatusCode, response.Body, errorMessage) {
 			result.IsOwnVerdict = true
@@ -1418,7 +1418,7 @@ func (d *DirectRPCRelaySender) sendGraphQLRelay(
 
 	// A node's answer under any status but a 2xx is decoded from its Content-Encoding before anything
 	// reads it, and an answer the router cannot decode is not read unless the relay fails on its
-	// status, as on REST (MAG-6466, MAG-6492).
+	// status, as on REST (MAG-6466).
 	upstreamCoding, undecodable := response.DecodeAnswer()
 	if undecodable != nil && !answerFailsOnItsStatus(response.StatusCode) {
 		return nil, classifyAndWrap(fmt.Errorf("failed reading response: %w", undecodable), d.chainFamily, common.TransportREST)
@@ -1492,7 +1492,7 @@ func (d *DirectRPCRelaySender) sendGraphQLRelay(
 	case ownClassification != nil:
 		// Preserve the body verdict from GraphQL's read or chain write rows even under a 5xx, and serve
 		// the reply as the node's: a failed answer in a content coding was decoded above, so the reply
-		// carries the node's text (MAG-6492). An answer the router could not decode keeps the verdict
+		// carries the node's text. An answer the router could not decode keeps the verdict
 		// but is never served as the node's reply: it is still in its coding, so the 5xx stays a
 		// failure, which the failed-relay path does not forward (MAG-6466).
 		result.ApplyRouterErrorClassification(ownClassification)
