@@ -662,6 +662,54 @@
       "notes": ""
     },
     {
+      "name": "smartrouter_cache_lookup_bypassed_total",
+      "type": "counter",
+      "help": "Batches of a client request for which a cache tier was active and none was asked, by reason (cross_validation|stateful|node_bound|never_cache|force_refresh|node_steering|cached_error_retry|no_block|key_error). A batch is one attempt to serve the request, counted before a provider is chosen for it, so it may end in no send: the first, each retry and each hedge; a write's broadcast and a cross-validated round are one batch each. smartrouter_cache_requests_total counts none of them.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method",
+        "reason"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "additional-cache-metrics",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_cache_lookup_results_total",
+      "type": "counter",
+      "help": "Lookups on the primary cache tier, by the kind of key they used (identity|final_block|recent_block|latest|tag) and what they found (hit|not_found|stale|hash_mismatch|miss|passed_over|unusable|error|timeout). Sums to smartrouter_cache_requests_total{cache_tier=\"primary\"}.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method",
+        "key",
+        "result"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "additional-cache-metrics",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_cache_misses_in_flight_total",
+      "type": "counter",
+      "help": "Client requests that no cache tier served, the primary and then the secondary where one is active, while another such request for the same cache key had not ended on this router. Once per client request.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "additional-cache-metrics",
+      "notes": ""
+    },
+    {
       "name": "smartrouter_cache_requests_total",
       "type": "counter",
       "help": "Total number of cache lookup attempts, per cache tier (primary|secondary). Skipped/inactive tiers are not counted.",
@@ -696,7 +744,7 @@
     {
       "name": "smartrouter_cache_write_skipped_total",
       "type": "counter",
-      "help": "Replies the router served but did not write to its cache, by reason. reason=size: the reply body exceeded --cache-max-entry-bytes.",
+      "help": "Replies the router decided not to write to its cache, by reason (docs/METRICS.md#cache lists every value). reason=size, a reply body over --cache-max-entry-bytes, is always counted. The other reasons are counted with --additional-cache-metrics, one per write decision: each reply a provider gave without a relay error, a node error inside a normal reply included, outside cross-validation; a cross-validated request's winner; and each secondary-tier hit copied to the primary. With smartrouter_cache_writes_total it then counts every decision.",
       "labels": [
         "spec",
         "apiInterface",
@@ -707,6 +755,23 @@
       "unitless": "count",
       "component": "router",
       "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_cache_writes_total",
+      "type": "counter",
+      "help": "Replies the router handed to its cache backend for writing, by the kind of key (identity|final_block|recent_block|latest|tag) and the store, which decides the entry's lifetime (finalized|non_finalized). Counted when the write is issued, whatever the backend then answers.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method",
+        "key",
+        "store"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "additional-cache-metrics",
       "notes": ""
     },
     {
@@ -1769,6 +1834,45 @@
       "notes": ""
     },
     {
+      "name": "smartrouter_resp_cache_entry_body_bytes_total",
+      "type": "counter",
+      "help": "Reply body bytes of the entries the RESP backend stored, before compression, by store (finalized|non_finalized). Counted when the backend accepted the write.",
+      "labels": [
+        "store"
+      ],
+      "unit": "bytes",
+      "unitless": "",
+      "component": "router",
+      "requires": "additional-cache-metrics",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_resp_cache_entry_lifetime_seconds",
+      "type": "gauge",
+      "help": "The lifetimes the RESP backend gives its entries, with their multipliers applied. entry=finalized: a settled answer. entry=non_finalized: the floor of a recent answer, whose lifetime is the larger of this and an eighth of the chain's block time. entry=node_errors: the cap on a cached node error.",
+      "labels": [
+        "entry"
+      ],
+      "unit": "seconds",
+      "unitless": "",
+      "component": "router",
+      "requires": "additional-cache-metrics",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_resp_cache_entry_stored_bytes_total",
+      "type": "counter",
+      "help": "Bytes of the values the RESP backend stored for those entries, by store (finalized|non_finalized). A value is the body, gzipped when it is 1 KiB or more and gzip makes it smaller, in base64 inside a JSON envelope. Over smartrouter_resp_cache_entry_body_bytes_total it is how much of a reply the backend holds.",
+      "labels": [
+        "store"
+      ],
+      "unit": "bytes",
+      "unitless": "",
+      "component": "router",
+      "requires": "additional-cache-metrics",
+      "notes": ""
+    },
+    {
       "name": "smartrouter_resp_cache_failed_total",
       "type": "counter",
       "help": "RESP cache operations that failed at the backend (never clean misses), split by op (get|set|sticky_get|sticky_set|observation_get|observation_set) and kind (error|timeout).",
@@ -2703,6 +2807,48 @@
               "name": "reason",
               "type": "string",
               "always": true
+            }
+          ]
+        },
+        {
+          "name": "cache",
+          "type": "object",
+          "always": false,
+          "items": [
+            {
+              "name": "lookup",
+              "type": "string",
+              "always": true
+            },
+            {
+              "name": "bypass",
+              "type": "string",
+              "always": false
+            },
+            {
+              "name": "key",
+              "type": "string",
+              "always": false
+            },
+            {
+              "name": "key_kind",
+              "type": "string",
+              "always": false
+            },
+            {
+              "name": "in_flight",
+              "type": "boolean",
+              "always": false
+            },
+            {
+              "name": "write",
+              "type": "string",
+              "always": false
+            },
+            {
+              "name": "write_skip",
+              "type": "string",
+              "always": false
             }
           ]
         }
