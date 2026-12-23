@@ -6398,8 +6398,10 @@ func (rpcss *RPCSmartRouterServer) adoptSharedStateTip(ctx context.Context, peer
 // GraphQL adds a third: a root field whose answer differs from provider to provider because
 // each runs its own server version, such as introspection or Sui's serviceConfig
 // (graphQLNeverCacheRootFields, MAG-5123), and gRPC a method of the same kind, such as Sui's
-// SimulateTransaction (grpcNeverCacheMethods, MAG-5186). They are read on both gates too, so an
-// entry an older router wrote for such a request is not served either.
+// SimulateTransaction (grpcNeverCacheMethods, MAG-5186). REST adds a path where a provider can give
+// a wrong value that looks like a right one, such as Tron's getaccountbalance (restNeverCachePaths,
+// MAG-6551). They are read on both gates too, so an entry an older router wrote for such a request
+// is not served either.
 func cacheExclusionReason(protocolMessage chainlib.ProtocolMessage) string {
 	if chainlib.GetStateful(protocolMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS {
 		return "stateful"
@@ -6407,15 +6409,15 @@ func cacheExclusionReason(protocolMessage chainlib.ProtocolMessage) string {
 	if nodeBoundReason(protocolMessage.GetApi().Name) != "" {
 		return "node-bound"
 	}
-	if graphQLNeverCacheReason(protocolMessage) != "" || grpcNeverCacheReason(protocolMessage) != "" {
+	if graphQLNeverCacheReason(protocolMessage) != "" || grpcNeverCacheReason(protocolMessage) != "" || restNeverCacheReason(protocolMessage) != "" {
 		return "never-cache"
 	}
 	return ""
 }
 
 // cacheExclusionWhy is the detail behind cacheExclusionReason for the log: which method is
-// node-bound, or which GraphQL field or gRPC method is never cached, and why. "" for a stateful
-// request, whose reason says it all.
+// node-bound, or which GraphQL field, gRPC method or REST path is never cached, and why. "" for a
+// stateful request, whose reason says it all.
 func cacheExclusionWhy(protocolMessage chainlib.ProtocolMessage) string {
 	if why := nodeBoundReason(protocolMessage.GetApi().Name); why != "" {
 		return why
@@ -6423,7 +6425,10 @@ func cacheExclusionWhy(protocolMessage chainlib.ProtocolMessage) string {
 	if why := graphQLNeverCacheReason(protocolMessage); why != "" {
 		return why
 	}
-	return grpcNeverCacheReason(protocolMessage)
+	if why := grpcNeverCacheReason(protocolMessage); why != "" {
+		return why
+	}
+	return restNeverCacheReason(protocolMessage)
 }
 
 // cacheAnsweredEarlierAttempt reports whether the cache answered an earlier attempt of this relay.
@@ -6486,7 +6491,7 @@ func unverifiedURL(endpoint *routersession.Endpoint) bool {
 // Cache writes are skipped when:
 // - Cache is not active
 // - Quorum is enabled (quorum requires fresh endpoint validation)
-// - Request is stateful, node-bound or selects a GraphQL never-cache field (cacheExclusionReason)
+// - Request is stateful or node-bound, or its GraphQL field, gRPC method or REST path is on a never-cache list (cacheExclusionReason)
 // - Request carries router-force-cache-refresh, which neither reads nor writes the cache
 // - Request is pinned to a node by router-select-provider or router-stickiness (nodePinDirective)
 // - Response is a node error, or a batch with a failed element (HasFailedBatchElement)
@@ -7872,10 +7877,12 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 	// W1, W2): it is the write's answer, and failing it here would turn a transaction that ran into an
 	// unknown outcome.
 	//
-	// Each of these readings decides which way the reply goes, and reads the body as it came, as the
-	// senders' verdict on a status that does not fail here does (routersession.ReadDecodedUnder). A
-	// body in a content coding is no JSON so read, so its 5xx fails here, and the client gets its
-	// answer from the failed-relay path (clientFacingFromProtocolError, rulebook Part I R-A, MAG-6466).
+	// Each of these readings decides which way the reply goes, and reads the node's text: the sender
+	// decoded a failed answer from its Content-Encoding before anything read it
+	// (routersession.HTTPDirectRPCResponse.DecodeAnswer). An answer it could not decode is
+	// still in its coding: no reading here takes it as the node's reply, so its 5xx fails here, and
+	// the client gets its answer from the failed-relay path, which does not forward a body it cannot
+	// read (clientFacingFromProtocolError, rulebook Part I R-A, MAG-6466).
 	statusCode := result.StatusCode
 	carriesNodeReply := result.IsNodeError && (result.IsOwnVerdict || rpcInterfaceMessages.ServerErrorIsNodeReply(statusCode, result.Reply.GetData()))
 	failsByStatus := (statusCode >= 500 && statusCode != http.StatusNotImplemented && !carriesNodeReply) || statusCode == 429
@@ -7929,7 +7936,7 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		relayResult.Unscored = result.Unscored
 		relayResult.ProviderInfo = result.ProviderInfo
 
-		return relayLatency, httpStatusRelayError(statusCode, result.Reply)
+		return relayLatency, httpStatusRelayErrorDecodedFrom(statusCode, result.Reply, result.UpstreamContentEncoding)
 	}
 
 	// A JSON-RPC null for a block named by its number may be this provider not holding a block the
@@ -9312,13 +9319,24 @@ func isUnscoredRelayOutcome(err error, relayResult *common.RelayResult) bool {
 // Retry-After attached, so errors.Is(err, common.StatusCodeError429) and common.RetryAfterFrom read
 // the same on the relay path as on every other transport.
 func httpStatusRelayError(statusCode int, reply *pairingtypes.RelayReply) error {
+	return httpStatusRelayErrorDecodedFrom(statusCode, reply, "")
+}
+
+// httpStatusRelayErrorDecodedFrom is httpStatusRelayError for a reply its sender decoded from the
+// Content-Encoding decodedFrom names (common.RelayResult.UpstreamContentEncoding): the reply no
+// longer names it, and the error keeps it for the log.
+func httpStatusRelayErrorDecodedFrom(statusCode int, reply *pairingtypes.RelayReply, decodedFrom string) error {
 	header := http.Header{}
 	if reply != nil {
 		for _, md := range reply.Metadata {
 			header.Add(md.Name, md.Value)
 		}
 	}
-	return routersession.NewHTTPStatusError(statusCode, "", header, reply.GetData())
+	httpErr := routersession.NewHTTPStatusError(statusCode, "", header, reply.GetData())
+	if httpErr.ContentEncoding == "" {
+		httpErr.ContentEncoding = decodedFrom
+	}
+	return httpErr
 }
 
 // identifiedNodeError reports whether a reply carries router-identified-node-error: the header says

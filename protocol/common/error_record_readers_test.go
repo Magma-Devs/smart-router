@@ -27,6 +27,33 @@ func TestReadJSONRPCReply(t *testing.T) {
 		require.Equal(t, `{"nonce":5}`, record.DetailText())
 		require.False(t, record.InSuccess)
 	})
+	t.Run("a NEAR error's cause name follows its message, so a row reads the name (MAG-6509)", func(t *testing.T) {
+		// A real nearcore 2.15.1 reply (free.rpc.fastnear.com, 20 Dec 2026): the name is in
+		// error.cause.name, and error.message is "Server error" for every handler error.
+		body := `{"jsonrpc":"2.0","error":{"name":"HANDLER_ERROR","cause":{"info":{"block_hash":"HiuDm7NiXNqFyFmeJQg5ZFqTS4RUCzBxr5sktBKJFFtp","block_height":229869483,"requested_account_id":"no-such-account-mag-test.near"},"name":"UNKNOWN_ACCOUNT"},"code":-32000,"message":"Server error","data":"account no-such-account-mag-test.near does not exist while viewing"},"id":1}`
+		kind, records := ReadJSONRPCReply("jsonrpc", 200, []byte(body))
+		require.Equal(t, ReplyWellFormedError, kind)
+		require.Len(t, records, 1)
+		require.Equal(t, "Server error: UNKNOWN_ACCOUNT", records[0].Text, "the message with the name after it, as the NEAR checker writes it")
+		require.Equal(t, json.Number("-32000"), records[0].Code)
+		require.Equal(t, "account no-such-account-mag-test.near does not exist while viewing", records[0].DetailText(), "error.data stays the detail")
+	})
+	t.Run("a cause name with no message is the text", func(t *testing.T) {
+		_, records := ReadJSONRPCReply("jsonrpc", 200, []byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"cause":{"name":"UNKNOWN_BLOCK"}}}`))
+		require.Equal(t, "UNKNOWN_BLOCK", records[0].Text)
+	})
+	t.Run("a cause with no string name leaves the message", func(t *testing.T) {
+		for _, cause := range []string{`{"info":{}}`, `{"name":5}`, `{"name":"  "}`, `"UNKNOWN_BLOCK"`, `null`} {
+			_, records := ReadJSONRPCReply("jsonrpc", 200, []byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"Server error","cause":`+cause+`}}`))
+			require.Equal(t, "Server error", records[0].Text, cause)
+		}
+	})
+	t.Run("each batch element carries its own cause name", func(t *testing.T) {
+		_, records := ReadJSONRPCReply("jsonrpc", 200, []byte(`[{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"Server error","cause":{"name":"UNKNOWN_BLOCK"}}},{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Server error","cause":{"name":"UNKNOWN_CHUNK"}}}]`))
+		require.Len(t, records, 2)
+		require.Equal(t, "Server error: UNKNOWN_BLOCK", records[0].Text)
+		require.Equal(t, "Server error: UNKNOWN_CHUNK", records[1].Text)
+	})
 	t.Run("a string data is the detail as its value", func(t *testing.T) {
 		_, records := ReadJSONRPCReply("jsonrpc", 200, []byte(`{"jsonrpc":"2.0","id":1,"error":{"code":3,"message":"execution reverted","data":"0x08c379a0"}}`))
 		require.Equal(t, "0x08c379a0", records[0].DetailText())

@@ -96,10 +96,38 @@ func jsonRPCErrorRecord(apiInterface string, status int, object map[string]any) 
 	if message, ok := errObj["message"].(string); ok {
 		record.Text = message
 	}
+	if name := jsonRPCCauseName(errObj); name != "" {
+		record.Text = withCauseName(record.Text, name)
+	}
 	if data, ok := errObj["data"]; ok && data != nil {
 		record.Detail = compactJSON(data)
 	}
 	return record, true
+}
+
+// jsonRPCCauseName is the error's cause.name, "" when it has none. nearcore names its error there and
+// writes only the error's kind in error.message, "Server error" for every handler error (MAG-6509):
+//
+//	{"error":{"name":"HANDLER_ERROR","cause":{"info":{...},"name":"UNKNOWN_ACCOUNT"},"code":-32000,"message":"Server error","data":"account x does not exist while viewing"}}
+func jsonRPCCauseName(errObj map[string]any) string {
+	cause, ok := errObj["cause"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	name, _ := cause["name"].(string)
+	return strings.TrimSpace(name)
+}
+
+// withCauseName is the text of an error that names its cause: the message with the name after it,
+// "Server error: UNKNOWN_ACCOUNT", the way rpcInterfaceMessages.CheckNEARResponseError writes the
+// text the router's NEAR rows read, so a spec row's contains or regex reads the name. Every name is
+// added, not only the four that checker adds: the router's own rows that read a record (the family
+// stage of the side by side, the router rows behind the spec rows) read no other NEAR name.
+func withCauseName(message, name string) string {
+	if message == "" {
+		return name
+	}
+	return message + ": " + name
 }
 
 // ReadGraphQLReply reads a GraphQL reply body. A non-empty errors array is a well-formed error: one
