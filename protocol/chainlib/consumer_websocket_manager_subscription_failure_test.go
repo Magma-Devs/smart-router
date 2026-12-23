@@ -176,8 +176,10 @@ func TestWebSocketSubscriptionFailure_IsAnsweredWithTheRoutersSentence(t *testin
 					want = c.masked
 				}
 				require.Equal(t, want, message, raw)
+				// The GUID is a random number, whose digits can hold a port's.
+				withoutGUID := strings.ReplaceAll(raw, guid, "")
 				for _, text := range []string{"192.0.2.10", "7001", "upstream.invalid", "192.0.2.20", "not available", "broken pipe", "retry after"} {
-					require.NotContains(t, raw, text)
+					require.NotContains(t, withoutGUID, text)
 				}
 			})
 		}
