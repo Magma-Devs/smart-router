@@ -18,6 +18,14 @@ const UnixSocketPrefix = "unix:"
 //   - "." and ".." segments, plain or percent-encoded: resolved against the path's own root before
 //     the join, so "/../x" is "/x" under the base path and the node gets no dot segment (MAG-5699).
 //
+// The root path "/" is the base path with one trailing slash: ".../KEY" and ".../KEY/" with "/" are
+// both ".../KEY/", and ".../KEY?network=mainnet" with "/" is ".../KEY/?network=mainnet". A gateway
+// that serves a chain's root under its key can answer ".../KEY/" alone (MAG-6534). "//" and a path
+// whose dot segments resolve to the root ("/x/..") are the root path too. An empty path, "" or a
+// query alone ("?x=1"), adds nothing: ".../KEY/" with "" is ".../KEY", the base path without its
+// trailing literal slash. A base URL with no path of its own gets none for either: net/http sends "/"
+// for it.
+//
 // The query goes after the base URL's own query, which stays as configured: a pair whose name the
 // base URL's query already sets is left out (MAG-5699). The path goes as the caller wrote it: it is
 // not decoded and encoded again, so an encoded slash ("%2F", either case) reaches the node as "%2F",
@@ -76,7 +84,9 @@ func joinURLPath(base, path, reservedQuery string) (string, error) {
 	// the node gets none to resolve itself.
 	relPath := resolveDotSegments("/" + strings.TrimPrefix(pathURL.Path, "/"))
 	basePath, baseRawPath := configuredBasePath(baseURL)
-	if relPath == "/" {
+	// The root path goes under the base path as "/" like any other; an empty path, and the root of a
+	// base URL with no path, add nothing.
+	if relPath == "/" && (basePath == "" || namesNoPath(path)) {
 		baseURL.Path, baseURL.RawPath = basePath, baseRawPath
 	} else {
 		relRawPath, asWritten := pathAsWritten(pathURL, relPath)
@@ -98,6 +108,13 @@ func joinURLPath(base, path, reservedQuery string) (string, error) {
 		}
 	}
 	return baseURL.String(), nil
+}
+
+// namesNoPath reports whether path, a request path with its query, is empty before its query or
+// fragment: "", "?x=1". url.Parse reads "//" with an empty path too, so the text decides: "//" is
+// the root path.
+func namesNoPath(path string) bool {
+	return path == "" || path[0] == '?' || path[0] == '#'
 }
 
 // pathAsWritten is the request path as the caller wrote it, its escapes kept and one leading "/" put
