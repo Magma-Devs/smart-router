@@ -24,11 +24,6 @@ This document is an extension to [CONTRIBUTING](./CONTRIBUTING.md) and provides 
 
 ### Security
 
-* Pay proper attention to exploits involving:
-    * gas usage
-    * transaction verification and signatures
-    * malleability
-    * code must be always deterministic
 * Thread safety. If some functionality is not thread-safe, or uses something that is not thread-safe, then clearly indicate the risk on each level.
 * Upstream node-urls are credentials. Many carry the vendor api key in their path
   or query, so a raw `NodeUrl.Url` must never reach a log, an error returned to a
@@ -102,11 +97,9 @@ In other words: we define a use case input, current state and the expected outco
 
 *Reference: [writing acceptance tests](https://openclassrooms.com/en/courses/4544611-write-agile-documentation-user-stories-acceptance-tests/4810081-writing-acceptance-tests)*.
 
-### How and where to add acceptance tests
+### When to define acceptance tests
 
-Acceptance tests are written in the Markdown format, using the scenario template described above, and be part of the specification (`xx_test.md` file in *spec* directory). Example: [`eco-credits/spec/06.test.md`](https://github.com/regen-network/regen-ledger/blob/7297783577e6cd102c5093365b573163680f36a1/x/ecocredit/spec/06_tests.md).
-
-Acceptance tests should be defined during the design phase or at an early stage of development. Moreover, they should be defined before writing a module architecture - it will clarify the purpose and usage of the software.
+Acceptance tests use the scenario template described above. They should be defined during the design phase or at an early stage of development. Moreover, they should be defined before designing the architecture - it will clarify the purpose and usage of the software.
 Automated tests should cover all acceptance tests scenarios.
 
 ## Automated Tests
@@ -115,7 +108,6 @@ Make sure your code is well tested:
 
 * Provide unit tests for every unit of your code if possible. Unit tests are expected to comprise 70%-80% of your tests.
 * Describe the test scenarios you are implementing for integration tests.
-* Create integration tests for queries and msgs.
 * Use both test cases and property / fuzzy testing.
 * Do not decrease code test coverage. Explain in a PR if test coverage is decreased.
 
@@ -132,11 +124,12 @@ The idea is you should be able to see the
 error message and figure out exactly what failed.
 Here is an example check:
 
-    ```go
-        <some table>
-        for tcIndex, tc := range cases {
-        <some code>
-            resp, err := doSomething()
-            require.NoError(err)
-            require.Equal(t, tc.expected, resp, "should correctly perform X")
-    ```
+```go
+<some table>
+for tcIndex, tc := range cases {
+    <some code>
+    resp, err := doSomething()
+    require.NoError(err)
+    require.Equal(t, tc.expected, resp, "should correctly perform X")
+}
+```

@@ -29,8 +29,8 @@ type slotWriteCase struct {
 	slot5xx   string
 }
 
-// lavaSpecWriteParser is a chain parser for chainID on apiInterface, built from the bundled specs.
-func lavaSpecWriteParser(chainID, apiInterface string) func(t *testing.T) chainlib.ChainParser {
+// bundledSpecWriteParser is a chain parser for chainID on apiInterface, built from the bundled specs.
+func bundledSpecWriteParser(chainID, apiInterface string) func(t *testing.T) chainlib.ChainParser {
 	return func(t *testing.T) chainlib.ChainParser {
 		t.Helper()
 		noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -98,7 +98,7 @@ func slotWriteCases() []slotWriteCase {
 	bitcoin := func(name string, code int, message string) slotWriteCase {
 		return slotWriteCase{
 			writeInterfaceCase: writeInterfaceCase{
-				name: name, chainID: "BTC", apiInterface: spectypes.APIInterfaceJsonRPC, parser: lavaSpecWriteParser("BTC", spectypes.APIInterfaceJsonRPC),
+				name: name, chainID: "BTC", apiInterface: spectypes.APIInterfaceJsonRPC, parser: bundledSpecWriteParser("BTC", spectypes.APIInterfaceJsonRPC),
 				method: http.MethodPost, body: `{"jsonrpc":"1.0","method":"sendrawtransaction","params":["0200"],"id":1}`,
 				success: `{"result":"abcd","error":null,"id":1}`,
 			},
@@ -120,7 +120,7 @@ func slotWriteCases() []slotWriteCase {
 		{writeInterfaceCase: fuelGraphQL, slot2xx: graphQLNonce, status5xx: http.StatusServiceUnavailable, slot5xx: graphQLNonce},
 		{
 			writeInterfaceCase: writeInterfaceCase{
-				name: "tendermintrpc", chainID: "COSMOSHUB", apiInterface: spectypes.APIInterfaceTendermintRPC, parser: lavaSpecWriteParser("COSMOSHUB", spectypes.APIInterfaceTendermintRPC),
+				name: "tendermintrpc", chainID: "COSMOSHUB", apiInterface: spectypes.APIInterfaceTendermintRPC, parser: bundledSpecWriteParser("COSMOSHUB", spectypes.APIInterfaceTendermintRPC),
 				// Tendermint RPC's JSON-RPC POST has no connection type (the listener sends "").
 				method: "", body: `{"jsonrpc":"2.0","method":"broadcast_tx_sync","params":{"tx":"dHg="},"id":1}`,
 				success: `{"jsonrpc":"2.0","id":1,"result":{"code":0,"hash":"AB","log":""}}`,

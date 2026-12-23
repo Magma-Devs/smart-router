@@ -146,9 +146,8 @@ func TestSubscriptionOverHTTP_ABatchIsRefusedWhole(t *testing.T) {
 }
 
 // Through the real router and listener: a refused batch that holds a write carries Router-Write-Outcome
-// with one value per request, not_sent for each write and - for any other (rulebook Part I R-C, "Lava-
-// Write-Outcome then carries one value per element, not_sent for each write element"). A refused
-// batch of reads carries none. Before, the refused write batch had no Router-Write-Outcome.
+// with one value per request, not_sent for each write and - for any other (rulebook Part I R-C). A
+// refused batch of reads carries none. Before, the refused write batch had no Router-Write-Outcome.
 func TestSubscriptionOverHTTP_ARefusedWriteBatchCarriesItsWriteOutcomes(t *testing.T) {
 	rand.InitRandomSeed()
 	for _, tc := range []struct {
@@ -166,7 +165,7 @@ func TestSubscriptionOverHTTP_ARefusedWriteBatchCarriesItsWriteOutcomes(t *testi
 			}))
 			t.Cleanup(upstream.Close)
 			send, _ := startFailedReplyRouterWithEndpoints(t, failedReplyInterface{
-				name: tc.name, chainID: "ETH1", apiInterface: spectypes.APIInterfaceJsonRPC, parser: lavaSpecWriteParser("ETH1", spectypes.APIInterfaceJsonRPC),
+				name: tc.name, chainID: "ETH1", apiInterface: spectypes.APIInterfaceJsonRPC, parser: bundledSpecWriteParser("ETH1", spectypes.APIInterfaceJsonRPC),
 				method: http.MethodPost, path: "/", body: tc.body, jsonRpcShape: true,
 			}, upstream.URL)
 

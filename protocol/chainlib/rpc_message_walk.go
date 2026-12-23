@@ -192,9 +192,9 @@ func newRPCBatchChainMessage(serviceApi *spectypes.Api, requestedBlock, earliest
 // RequestWritesError is a request the router refused before any provider was asked (while parsing
 // it, or as a subscription over HTTP, SubscriptionOverHTTPRefusal) that holds a write: Writes says,
 // per request in the client's order, which is one (a single request has one entry). The listener's
-// refusal states the outcome every reply to a write states (Part I R-C, "A refused batch gets one
-// JSON-RPC error object ... with data.write_outcome: not_sent when it holds a write;
-// Lava-Write-Outcome then carries one value per element"): not_sent, since no byte of it left the
+// refusal states the outcome every reply to a write states (Part I R-C: a refused batch gets one
+// JSON-RPC error object, with data.write_outcome not_sent when it holds a write, and
+// Router-Write-Outcome then carries one value per element): not_sent, since no byte of it left the
 // router. It is the error it wraps.
 type RequestWritesError struct {
 	Writes []bool

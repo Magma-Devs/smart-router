@@ -124,7 +124,7 @@ func TestNotFoundRow_SolanaMinus32009IsOneInsideA500Too(t *testing.T) {
 		return server.URL
 	}
 	send, _ := startFailedReplyRouterWithEndpoints(t, failedReplyInterface{
-		name: "Solana -32009 inside a 500", chainID: "SOLANA", apiInterface: spectypes.APIInterfaceJsonRPC, parser: lavaSpecWriteParser("SOLANA", spectypes.APIInterfaceJsonRPC),
+		name: "Solana -32009 inside a 500", chainID: "SOLANA", apiInterface: spectypes.APIInterfaceJsonRPC, parser: bundledSpecWriteParser("SOLANA", spectypes.APIInterfaceJsonRPC),
 		method: http.MethodPost, path: "/", body: solanaGetBlock, jsonRpcShape: true,
 	}, upstream(), upstream(), upstream())
 
@@ -204,7 +204,7 @@ func TestNotFoundRow_ASolanaBatchOfMinus32009IsAskedOfOneMoreProvider(t *testing
 				return server.URL
 			}
 			send, endpoints := startFailedReplyRouterWithEndpoints(t, failedReplyInterface{
-				name: "a Solana batch", chainID: "SOLANA", apiInterface: spectypes.APIInterfaceJsonRPC, parser: lavaSpecWriteParser("SOLANA", spectypes.APIInterfaceJsonRPC),
+				name: "a Solana batch", chainID: "SOLANA", apiInterface: spectypes.APIInterfaceJsonRPC, parser: bundledSpecWriteParser("SOLANA", spectypes.APIInterfaceJsonRPC),
 				method: http.MethodPost, path: "/", body: tc.request, jsonRpcShape: true,
 			}, upstream(), upstream(), upstream())
 
@@ -249,7 +249,7 @@ func TestBitcoindOtherMinus5_KeepsFailingOverInsideA500Too(t *testing.T) {
 				return server.URL
 			}
 			send, _ := startFailedReplyRouterWithEndpoints(t, failedReplyInterface{
-				name: tc.name, chainID: "BTC", apiInterface: spectypes.APIInterfaceJsonRPC, parser: lavaSpecWriteParser("BTC", spectypes.APIInterfaceJsonRPC),
+				name: tc.name, chainID: "BTC", apiInterface: spectypes.APIInterfaceJsonRPC, parser: bundledSpecWriteParser("BTC", spectypes.APIInterfaceJsonRPC),
 				method: http.MethodPost, path: "/", body: tc.request, jsonRpcShape: true,
 			}, upstream(), upstream(), upstream())
 

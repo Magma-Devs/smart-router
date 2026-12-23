@@ -241,9 +241,8 @@ may give one name another class than its parent does, one `error_name` can carry
 `retryable` per `chain_id`.
 
 ### Visibility Scope
-Router error codes are **internal only** — they live within the router protocol layer:
-- **Smart Router path:** Between router and endpoint (user and node never see router codes)
-- **Decentralized path:** Between consumer and provider (user and node never see router codes)
+Router error codes are **internal only** — they live within the router, between router and endpoint:
+- The user and the node never see router codes
 - External responses always use standard protocol codes (JSON-RPC, gRPC, HTTP)
 - router codes appear in **logs and metrics only**
 
@@ -564,7 +563,7 @@ const (
 )
 
 // ErrorSubCategory — finer classification within each category.
-// Subcategories carry behavioral implications the consumer hot path branches on
+// Subcategories carry behavioral implications the relay path branches on
 // (retries, CU charging, caching, endpoint health scoring).
 type ErrorSubCategory int
 
@@ -695,7 +694,7 @@ Log output automatically includes:
 
 ### Phase 3: Migrate Existing Errors — Protocol Layer
 - [x] Map existing `protocol/relayprotocol/protocolerrors/errors.go` codes to new registry
-- [x] Map existing `protocol/routersession/errors.go` (consumer + provider) to new registry
+- [x] Map existing `protocol/routersession/errors.go` to new registry
 - [x] Map existing `protocol/chaintracker/errors.go` to new registry
 - [x] Map existing `protocol/common/errors.go` to new registry
 - [x] Map existing `protocol/chainlib/common.go` errors to new registry
@@ -716,18 +715,15 @@ Log output automatically includes:
 
 ### Phase 5: Migrate Existing Errors — Relay Path
 - [x] Add `RouterError *RouterError` field to `RelayError` struct in `protocol/relaycore/relay_errors.go`
-- [x] Call `ClassifyError` when creating `RelayError` in `results_manager.go` (`setErrorResponse` and `setValidResponse`) — decentralized path
+- [x] Call `ClassifyError` when creating `RelayError` in `results_manager.go` (`setErrorResponse` and `setValidResponse`)
 - [x] Populate `RelayError.RouterError` in the smart-router path (`direct_rpc_relay.go` → pass classification from `ClassifyDirectRPCError` into the relay response flow)
 - [x] Update `GetBestErrorMessageForUser` to prefer external errors (`CHAIN_*`, `NODE_*`) over internal (`PROTOCOL_*`) when selecting the best error for the user
 - [x] Update `protocol/relaycore/relay_processor.go` to propagate codes
-- [x] Populate `RelayResult.IsNonRetryable` from `ClassifyError` on both consumer and smart-router paths so `relay_processor.HasNonRetryableUserFacingErrors` honors `RouterError.Retryable=false` for every terminal classification — not only `SubCategoryUnsupportedMethod`. Prior to this, node errors like `CHAIN_EXECUTION_REVERTED`, `CHAIN_OUT_OF_GAS`, and `CHAIN_DOUBLE_SPEND` were retried across providers despite `Retryable=false` in the registry.
-- [x] Update consumer server (`rpcconsumer/rpcconsumer_server.go`) to log with codes
-- [x] Update provider server (`rpcprovider/rpcprovider_server.go`) to log with codes
+- [x] Populate `RelayResult.IsNonRetryable` from `ClassifyError` so `relay_processor.HasNonRetryableUserFacingErrors` honors `RouterError.Retryable=false` for every terminal classification — not only `SubCategoryUnsupportedMethod`. Prior to this, node errors like `CHAIN_EXECUTION_REVERTED`, `CHAIN_OUT_OF_GAS`, and `CHAIN_DOUBLE_SPEND` were retried across providers despite `Retryable=false` in the registry.
 
 ### Phase 6: Metrics & Observability
 - [x] Verify Prometheus counter `smartrouter_errors_total{code, name, category, retryable}` works end-to-end
-- [x] Update `protocol/metrics/consumer_metrics_manager.go` to use error codes (smartrouter_errors_total auto-fires via LogCodedError — existing incident metrics kept for backwards compat)
-- [x] Update `protocol/metrics/rpcconsumer_logs.go` to use error codes (same — LogCodedError handles it)
+- [x] Update `protocol/metrics/rpcconsumer_logs.go` to use error codes (smartrouter_errors_total auto-fires via LogCodedError)
 - [x] Verify error codes appear in existing dashboards/alerts (smartrouter_errors_total emits all labels needed for dashboards)
 
 ### Phase 7: Refactor — Replace Legacy Errors with RouterError
@@ -736,24 +732,17 @@ Log output automatically includes:
 - [x] Make `RouterError` implement `error` interface with `Error()`, `Is()`, `ABCICode()` for drop-in replacement
 - [x] Add `RouterWrappedError` + `NewRouterError()` for wrapping errors with classification that supports `errors.Is`
 
-### Phase 8: Protocol Upgrade — Full sdkerrors Removal (future PR)
-_Blocked on protocol upgrade: sdkerrors carry ABCI codes used in the gRPC wire format between consumer and provider. Changing them requires coordinated upgrade across all network participants._
-- [ ] Replace `sdkerrors.Register` error variables with `RouterError`-based equivalents
-- [ ] Update all `errors.Is(err, SomeOldError)` callsites to use `RouterError`-based checks
-- [ ] Delete old error packages / re-exports after all consumers are migrated
-- [ ] Verify no remaining imports of old error definitions
-
 ---
 
 ## 7. Decisions Made
 
 1. **User Error boundary**: `USER_*` errors include cases detected both pre-forwarding by the router AND returned by the node (e.g., `-32602 Invalid params`). Classification is by nature of error, not where it's caught.
 
-2. **Error code visibility**: Router error codes are **internal only** — visible in logs and metrics. They live within the router protocol layer (Smart Router: between router and endpoint; Decentralized: between consumer and provider). Users and nodes never see router codes. External responses use standard protocol codes (JSON-RPC, gRPC, HTTP).
+2. **Error code visibility**: Router error codes are **internal only** — visible in logs and metrics. They live within the router, between router and endpoint. Users and nodes never see router codes. External responses use standard protocol codes (JSON-RPC, gRPC, HTTP).
 
 3. **Chain-specific codes**: **Tiered approach (Option A hybrid)**. Distinct router codes exist for chain-specific errors where retryability or failover differs from the generic pattern (Solana -32009, a not-found row asked of one more provider, vs -32007, a pruned row asked of every provider, both retryable since MAG-5279; Bitcoin warmup, Starknet class errors, etc.). All other errors use generic semantic codes with chain detail in log attributes.
 
-4. **x/ module errors**: Left as-is — governed by Cosmos SDK conventions, only relevant on-chain.
+4. **x/ module errors**: Out of the registry's scope. This repository has no Cosmos SDK modules; a Cosmos chain's own errors reach the router as a node's answer and are classified like any other.
 
 5. **`RouterError` is a classification struct that also implements `error`.** It implements `Error()`, `Is()`, and `ABCICode()`. It is metadata *about* an error — used for logging, metrics, and retry decisions — but it can also participate in `errors.Is` chains. To attach classification to a real error (so both the original message and the classification travel together), use `RouterWrappedError` via `NewRouterError(classified, originalErr.Error())`. Callers use `errors.As(err, &RouterWrappedError{})` to extract the `*RouterError` from a wrapped error. _(Updated in Phase 7 — original design had RouterError as pure metadata; reversed to enable retry/health decisions via errors.Is.)_
 
@@ -763,9 +752,9 @@ _Blocked on protocol upgrade: sdkerrors carry ABCI codes used in the gRPC wire f
 
 8. **Two-level error grouping: Category + SubCategory.** Category is `Internal` (errors the router introduces — protocol layer) vs `External` (errors the user would get regardless of the router — node, chain, user input). SubCategory provides finer classification within each category (e.g., UnsupportedMethod, Connection, Session, ChainExecution, ChainState, UserInput). SubCategories to be finalized before Phase 1 implementation.
 
-9. **Transparent hop: original errors pass through unchanged.** The router/consumer is a transparent hop — the user always receives the original error from the node, unmodified. On gRPC (MAG-5129) that is the node's status code, message and details, with the router's credentials withheld, a PERMISSION_DENIED, UNAUTHENTICATED or RESOURCE_EXHAUSTED included. On those three, which are about the router's own account, the account the details name (a project number, a consumer id, an account email) is withheld the same way, and the rest of the details pass as sent (MAG-5134); a server stream the node ends with one of those three before its first message moves to the next node within the relay retry limit, as a unary call is retried (MAG-5849), and ends UNAVAILABLE, as before, when no node takes it or after its first message. `RouterError` classification is metadata for internal use only (logging, metrics, endpoint health). Unknown/unmatched errors default to `CategoryExternal` because they are node pass-throughs. _(Clarification added in Phase 7: `handleAndClassify` wraps classified errors in `RouterWrappedError` on the **Go error return path** — this is internal plumbing for retry/health decisions and never reaches the user. The actual node response body travels separately and is always returned unmodified to the user. The "transparent hop" principle applies to the response body, not the internal Go error return.)_
+9. **Transparent hop: original errors pass through unchanged.** The router is a transparent hop — the user always receives the original error from the node, unmodified. On gRPC (MAG-5129) that is the node's status code, message and details, with the router's credentials withheld, a PERMISSION_DENIED, UNAUTHENTICATED or RESOURCE_EXHAUSTED included. On those three, which are about the router's own account, the account the details name (a project number, a consumer id, an account email) is withheld the same way, and the rest of the details pass as sent (MAG-5134); a server stream the node ends with one of those three before its first message moves to the next node within the relay retry limit, as a unary call is retried (MAG-5849), and ends UNAVAILABLE, as before, when no node takes it or after its first message. `RouterError` classification is metadata for internal use only (logging, metrics, endpoint health). Unknown/unmatched errors default to `CategoryExternal` because they are node pass-throughs. _(Clarification added in Phase 7: `handleAndClassify` wraps classified errors in `RouterWrappedError` on the **Go error return path** — this is internal plumbing for retry/health decisions and never reaches the user. The actual node response body travels separately and is always returned unmodified to the user. The "transparent hop" principle applies to the response body, not the internal Go error return.)_
 
-10. **Retryable is the primary retry signal, not SubCategory.** The consumer and smart-router retry state machines short-circuit on `RouterError.Retryable=false` via `RelayResult.IsNonRetryable`, populated at classification time on both paths (consumer: `rpcconsumer_server.go`; smart-router: `direct_rpc_relay.go` / `rpcsmartrouter_server.go`). This covers every terminal classification — `CHAIN_EXECUTION_REVERTED`, `CHAIN_OUT_OF_GAS`, `CHAIN_DOUBLE_SPEND`, `CHAIN_INVALID_SIGNATURE`, all of 3000-range — not only unsupported methods. SubCategory continues to govern adjacent policy: `SubCategoryUnsupportedMethod` triggers the zero-CU carve-out and caching, and `SubCategoryRateLimit` drives backoff without marking the endpoint unhealthy. `SubCategoryDataScope` is the third such axis and the one Retryable cannot express: the errors are retryable (a pruned endpoint's miss may be another endpoint's hit; the retry no longer adds the archive extension, so it reaches an archive endpoint only if selection picks one or the caller sent `router-extension: archive`, which MAG-4142 settled as the supported route) yet must stay out of the availability signal, because the endpoint answered truthfully about its own data scope. `rpcsmartrouter.shouldFailSessionForResult` reads all three. Layer D user-input errors are non-retryable but charge normal CU — the provider does real work because responses are not cached. `relay_processor.HasNonRetryableUserFacingErrors` keys off the `IsNonRetryable` flag rather than re-classifying, so adding a new non-retryable error type requires no state-machine changes.
+10. **Retryable is the primary retry signal, not SubCategory.** The retry state machine short-circuits on `RouterError.Retryable=false` via `RelayResult.IsNonRetryable`, populated at classification time in `direct_rpc_relay.go` and carried onto the relay's result in `rpcsmartrouter_server.go`. This covers every terminal classification — `CHAIN_EXECUTION_REVERTED`, `CHAIN_OUT_OF_GAS`, `CHAIN_DOUBLE_SPEND`, `CHAIN_INVALID_SIGNATURE`, all of 3000-range — not only unsupported methods. SubCategory continues to govern adjacent policy: `SubCategoryUnsupportedMethod` triggers the zero-CU carve-out and caching, and `SubCategoryRateLimit` drives backoff without marking the endpoint unhealthy. `SubCategoryDataScope` is the third such axis and the one Retryable cannot express: the errors are retryable (a pruned endpoint's miss may be another endpoint's hit; the retry no longer adds the archive extension, so it reaches an archive endpoint only if selection picks one or the caller sent `router-extension: archive`, which MAG-4142 settled as the supported route) yet must stay out of the availability signal, because the endpoint answered truthfully about its own data scope. `rpcsmartrouter.shouldFailSessionForResult` reads all three. Layer D user-input errors are non-retryable but charge normal CU — the provider does real work because responses are not cached. `relay_processor.HasNonRetryableUserFacingErrors` keys off the `IsNonRetryable` flag rather than re-classifying, so adding a new non-retryable error type requires no state-machine changes.
 
 11. **A node's refusal of its own is retried on another provider (MAG-2771).** A refusal ends the request only if it is a fact about the chain. A `NODE_*` refusal is a claim the node makes about itself — the methods it serves, the routes its front end knows, the credentials it was given — so it is provider-local until a peer confirms it. `NODE_METHOD_NOT_FOUND` (2001), `NODE_UNIMPLEMENTED` (2008), `NODE_ENDPOINT_NOT_FOUND` (2009), `NODE_METHOD_NOT_ALLOWED` (2010) and `NODE_UNAUTHORIZED` (2016) are therefore `Retryable: true` with `SubCategoryNodeCapability`, alongside 2002 and 2018: the request goes to another provider, and the endpoint that refused is neither blamed nor scored. `NODE_LIMIT_EXCEEDED` (2011) is left out for now: a `-32005` is usually a cap on the request that every provider shares, and its `SubCategoryRateLimit` hold-off would spread to every provider a retry reached, so retrying it needs its own hold-off design. On the wire a method a provider's plan disables cannot be told apart from one that does not exist (MAG-2735: one provider answered `-32601` for `net_listening` while its peer served it). With two providers, being wrong in the retry direction costs one extra call on a request that was already failing; being wrong in the other is a customer-visible failure. `CHAIN_*` and `USER_*` codes are the same answer from every node and stay non-retryable. Writes are unchanged: a stateful relay is already delivered to every upstream at once, and `relaypolicy` never re-sends one (MAG-5232). Two rules keep the retry honest. A method the spec does not list (a `Default-` API: a typo, a scanner, another chain's method) is forwarded only because the spec cannot rule it out, so its refusal stays final (`relaypolicy`, `UnlistedMethodRefused`). And when a peer ends the request with a non-retryable answer, that answer is what the caller gets, not the refusal that came first (`relaycore.processNonCrossValidationResult`).
 

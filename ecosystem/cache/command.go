@@ -18,8 +18,8 @@ const (
 func CreateCacheCobraCommand() *cobra.Command {
 	cacheCmd := &cobra.Command{
 		Use:   "cache [address<HOST:PORT> | unix:<SOCKET_PATH.sock>]",
-		Short: "set up a ram based cache server for relays listening on address specified, can work either with rpcconsumer or rpcprovider to improve latency",
-		Long: `set up a ram based cache server for relays listening on address specified, can work either with rpcconsumer or rpcprovider to improve latency,
+		Short: "set up a RAM-based cache server for relays, listening on the address specified; routers whose --cache-be names that address share it",
+		Long: `set up a RAM-based cache server for relays, listening on the address specified; routers whose --cache-be names that address share it,
 longer DefaultExpirationForNonFinalized will reduce sync QoS for "latest" request but reduce load`,
 		Example: `cache "127.0.0.1:7777"`,
 		Args:    cobra.ExactArgs(1),
