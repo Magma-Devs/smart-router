@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/magma-Devs/smart-router/ecosystem/cache/redisstore"
+	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -71,14 +72,20 @@ func (m *respCacheMetricsSet) collectors() []prometheus.Collector {
 	return []prometheus.Collector{m.connectionErrors, m.opsFailed, m.connected, m.endpointConnected, m.endpointConnectionErrors, m.skipped, m.breakerOpen, m.poolTotalConns, m.poolIdleConns, m.poolStaleConns}
 }
 
-// RespCacheMetricCollectors returns a fresh, unregistered set of the RESP cache backend's
-// collectors, for the telemetry catalog.
+// RespCacheMetricCollectors returns a fresh, unregistered set of the collectors every RESP cache
+// backend registers, for the telemetry catalog.
 func RespCacheMetricCollectors() []prometheus.Collector {
 	return newRespCacheMetricsSet().collectors()
 }
 
-// RespCacheMetricUnits is the unit of each family RespCacheMetricCollectors builds, for the
-// telemetry catalog.
+// RespCacheEntryMetricCollectors returns a fresh, unregistered set of the collectors a RESP cache
+// backend registers with --additional-cache-metrics, for the telemetry catalog.
+func RespCacheEntryMetricCollectors() []prometheus.Collector {
+	return newRespCacheEntryMetricsSet().collectors()
+}
+
+// RespCacheMetricUnits is the unit of each family RespCacheMetricCollectors and
+// RespCacheEntryMetricCollectors build, for the telemetry catalog.
 var RespCacheMetricUnits = map[string]metrics.FamilyUnit{
 	"smartrouter_resp_cache_connection_errors_total":          metrics.Unitless(metrics.UnitlessCount),
 	"smartrouter_resp_cache_failed_total":                     metrics.Unitless(metrics.UnitlessCount),
@@ -90,6 +97,9 @@ var RespCacheMetricUnits = map[string]metrics.FamilyUnit{
 	"smartrouter_resp_cache_pool_total_conns":                 metrics.Unitless(metrics.UnitlessCount),
 	"smartrouter_resp_cache_pool_idle_conns":                  metrics.Unitless(metrics.UnitlessCount),
 	"smartrouter_resp_cache_pool_stale_conns":                 metrics.Unitless(metrics.UnitlessCount),
+	"smartrouter_resp_cache_entry_body_bytes_total":           metrics.Measured(metrics.UnitBytes),
+	"smartrouter_resp_cache_entry_stored_bytes_total":         metrics.Measured(metrics.UnitBytes),
+	"smartrouter_resp_cache_entry_lifetime_seconds":           metrics.Measured(metrics.UnitSeconds),
 }
 
 // newRespCacheMetricsSet builds the series without registering them. The
@@ -141,6 +151,80 @@ func newRespCacheMetricsSet() *respCacheMetricsSet {
 			Help: "Stale connections removed from the RESP client pool(s).",
 		}),
 	}
+}
+
+// respCacheEntryMetricsSet is what --additional-cache-metrics adds to the RESP backend's series.
+// entryBodyBytes and entryStoredBytes add up, per store, the reply bodies written and the values
+// the backend holds for them; entryLifetime is the policy those entries live by. Together they
+// size the memory a lifetime needs.
+type respCacheEntryMetricsSet struct {
+	entryBodyBytes   *prometheus.CounterVec
+	entryStoredBytes *prometheus.CounterVec
+	entryLifetime    *prometheus.GaugeVec
+}
+
+var (
+	respCacheEntryMetricsOnce sync.Once
+	respCacheEntryMetrics     *respCacheEntryMetricsSet
+)
+
+// getRespCacheEntryMetrics registers the entry series the first time a backend asks for them
+// (WithEntryMetrics), so a router without --additional-cache-metrics exports none of them.
+func getRespCacheEntryMetrics() *respCacheEntryMetricsSet {
+	respCacheEntryMetricsOnce.Do(func() {
+		m := newRespCacheEntryMetricsSet()
+		prometheus.MustRegister(m.collectors()...)
+		respCacheEntryMetrics = m
+	})
+	return respCacheEntryMetrics
+}
+
+func (m *respCacheEntryMetricsSet) collectors() []prometheus.Collector {
+	return []prometheus.Collector{m.entryBodyBytes, m.entryStoredBytes, m.entryLifetime}
+}
+
+func newRespCacheEntryMetricsSet() *respCacheEntryMetricsSet {
+	return &respCacheEntryMetricsSet{
+		entryBodyBytes: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "smartrouter_resp_cache_entry_body_bytes_total",
+			Help: "Reply body bytes of the entries the RESP backend stored, before compression, by store (finalized|non_finalized). Counted when the backend accepted the write.",
+		}, []string{"store"}),
+		entryStoredBytes: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "smartrouter_resp_cache_entry_stored_bytes_total",
+			Help: "Bytes of the values the RESP backend stored for those entries, by store (finalized|non_finalized). A value is the body, gzipped when it is 1 KiB or more and gzip makes it smaller, in base64 inside a JSON envelope. Over smartrouter_resp_cache_entry_body_bytes_total it is how much of a reply the backend holds.",
+		}, []string{"store"}),
+		entryLifetime: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "smartrouter_resp_cache_entry_lifetime_seconds",
+			Help: "The lifetimes the RESP backend gives its entries, with their multipliers applied. entry=finalized: a settled answer. entry=non_finalized: the floor of a recent answer, whose lifetime is the larger of this and an eighth of the chain's block time. entry=node_errors: the cap on a cached node error.",
+		}, []string{"entry"}),
+	}
+}
+
+// The store label of the two entry byte counters, the same two values as
+// smartrouter_cache_writes_total's.
+func respCacheStoreLabel(finalized bool) string {
+	if finalized {
+		return common.CacheStoreFinalized
+	}
+	return common.CacheStoreNonFinalized
+}
+
+// recordEntryStored adds one stored entry's body and value sizes.
+func (m *respCacheEntryMetricsSet) recordEntryStored(finalized bool, bodyBytes, storedBytes int) {
+	store := respCacheStoreLabel(finalized)
+	m.entryBodyBytes.WithLabelValues(store).Add(float64(bodyBytes))
+	m.entryStoredBytes.WithLabelValues(store).Add(float64(storedBytes))
+}
+
+// publishLifetimes sets the lifetime gauges once, from the policy the backend applies. A backend
+// without the entry series (a nil set) publishes nothing.
+func (m *respCacheEntryMetricsSet) publishLifetimes(lifetimes *CacheLifetimes) {
+	if m == nil || lifetimes == nil {
+		return
+	}
+	m.entryLifetime.WithLabelValues("finalized").Set(lifetimes.FinalizedSeconds)
+	m.entryLifetime.WithLabelValues("non_finalized").Set(lifetimes.NonFinalizedSeconds)
+	m.entryLifetime.WithLabelValues("node_errors").Set(lifetimes.NodeErrorsSeconds)
 }
 
 // recordOpFailure counts a backend-level operation failure; timeouts are
