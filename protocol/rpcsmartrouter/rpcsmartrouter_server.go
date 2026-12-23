@@ -4369,14 +4369,19 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 			// notFoundReply, when set, is handed to the relay processor in place of errResponse: the
 			// node's not-found reply that an upstream's 5xx carried (notFoundAnswerInStatusError).
 			var notFoundReply *common.RelayResult
+			// answerInsideError, when set, is handed to the relay processor beside errResponse: the
+			// node's answer that a 5xx carried and that counts as served (servedAnswerInsideStatusError),
+			// which the processor meters as the same reply inside a 2xx.
+			var answerInsideError *relaycore.AnswerInsideError
 
 			// CRITICAL: Use defer to set response (same as provider-relay pattern)
 			// This ensures all work completes before response is sent
 			defer func() {
 				// Set response for relay processor (MUST be in defer!)
 				response := &relaycore.RelayResponse{
-					RelayResult: *localRelayResult,
-					Err:         errResponse,
+					RelayResult:       *localRelayResult,
+					Err:               errResponse,
+					AnswerInsideError: answerInsideError,
 				}
 				if notFoundReply != nil {
 					response = &relaycore.RelayResponse{RelayResult: *notFoundReply}
@@ -4470,6 +4475,19 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 				attemptErrors.emit(err, rpcss.listenEndpoint.ChainID, protocolMessage)
 			}
 
+			// A JSON-RPC 5xx whose body is an answer the endpoint is not at fault for is that answer
+			// inside a 2xx (answerInsideStatusError): the session release scores it as one.
+			// When it is an answer about the request or the data it names (served,
+			// servedAnswerInsideStatusError), the metric below counts it as served and the relay
+			// processor meters it as one, a node error unless it is the caller's mistake: one value
+			// feeds both. The relay itself still fails with err. A not-found the processor is handed
+			// as the node's reply (notFoundReply) is metered there already.
+			released, releasedStatus := answerInsideStatusError(err, rpcss.directRelayChainScope())
+			served := servedAnswerInsideStatusError(released)
+			if notFound == nil {
+				answerInsideError = served
+			}
+
 			// Did the request run out of road, or did we cut this attempt short? Decides below
 			// whether a relay that produced nothing is a hang or a race loser.
 			ranOutOfRoad := requestRanOutOfRoad(relayProcessor.GetStopReason())
@@ -4506,9 +4524,10 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 					outcome = metrics.RelayOutcomeError
 				case isClientCancel, unservedCall, neverSent:
 					outcome = metrics.RelayOutcomeCancelled
-				case err != nil && notFound == nil && !callersMistakeInStatusError(err, common.ChainScopeOf(rpcss.listenEndpoint.ChainID)):
-					// A caller's mistake inside a 5xx is the node's answer, as inside a 2xx: no
-					// endpoint error (Part I R-0.3, MAG-5250).
+				case err != nil && notFound == nil && served == nil && !callersMistakeInStatusError(err, common.ChainScopeOf(rpcss.listenEndpoint.ChainID)):
+					// A caller's mistake inside an error status is the node's answer, as inside a 2xx:
+					// no endpoint error (Part I R-0.3, MAG-5250). So is a 5xx whose body is a request
+					// or data answer (served).
 					outcome = metrics.RelayOutcomeError
 				}
 				rpcss.smartRouterEndpointMetrics.RecordDirectRelayEnd(
@@ -4590,13 +4609,12 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 			// Check status code to determine if session should fail
 			// For REST 5xx/429, err == nil but we still want to fail the session for QoS/retry
 			//
-			// A JSON-RPC 5xx whose body is an answer the endpoint is not at fault for is scored as
-			// that answer inside a 2xx (answerInsideStatusError, MAG-5674): scoredErr and scored are
-			// what the release below reads. The relay itself still fails with err.
+			// A released 5xx (above) is scored as that answer inside a 2xx: scoredErr and scored are
+			// what the release below reads.
 			statusCode := localRelayResult.StatusCode
 			scoredErr, scored := err, localRelayResult
-			if answer, status := answerInsideStatusError(err, rpcss.directRelayChainScope()); answer != nil {
-				scoredErr, scored, statusCode = nil, answer, status
+			if released != nil {
+				scoredErr, scored, statusCode = nil, &released.Result, releasedStatus
 			}
 			shouldFailSession := shouldFailSessionForResult(scoredErr, scored)
 
