@@ -51,7 +51,7 @@ func newCacheBenchRouter(b *testing.B, options metrics.SmartRouterMetricsManager
 	server := newBenchRouterWith(b, options)
 	backend := &emptyCacheBackend{}
 	server.cache = backend
-	server.cacheFlights = newCacheFlights()
+	server.setAdditionalCacheMetrics(options.AdditionalCacheMetrics)
 	server.chainState = freshTip("ETH1", decisionTip)
 	return server, backend
 }
@@ -82,7 +82,7 @@ func BenchmarkSendRelayCacheMiss(b *testing.B) {
 // BenchmarkCacheDecisionBookkeeping is what recording the cache step costs one request that looks
 // up, finds nothing and is written, without the request around it: its place among the requests in
 // flight, the lookup's result, the write, and the relay_end object. It runs once on each of
-// cacheBenchRouters; the default router keeps the request's place and the object and counts nothing.
+// cacheBenchRouters; the default router records none of the four.
 //
 //	go test ./protocol/rpcsmartrouter/ -run '^$' -bench 'CacheDecisionBookkeeping$' -benchmem -count 10 -p 1
 func BenchmarkCacheDecisionBookkeeping(b *testing.B) {
@@ -105,12 +105,14 @@ func BenchmarkCacheDecisionBookkeeping(b *testing.B) {
 
 			b.ReportAllocs()
 			for b.Loop() {
-				ctx, flight := withCacheFlight(context.Background())
+				ctx, flight := server.trackCacheFlight(context.Background())
 				result.CacheLookup, result.CacheWrite = common.CacheLookupReport{}, common.CacheWriteDecision{}
-				server.notePrimaryLookup(ctx, &result.CacheLookup, msg, hash, block, block, common.CacheLookupNotFound)
+				server.notePrimaryLookup(&result.CacheLookup, msg, hash, block, common.CacheLookupNotFound)
+				server.noteNoTierServed(ctx, &result.CacheLookup, msg, block)
 				server.cacheWritten(msg, &result, false, block, 8, true)
-				if cache := relayEndCacheOf(&result); cache == nil || cache.key == "" || cache.write != common.CacheStoreFinalized {
-					b.Fatal("the request's cache object is not the one a written miss leaves")
+				cache := server.relayEndCacheFor(ctx, &result)
+				if recorded := cache != nil && cache.key != "" && cache.write == common.CacheStoreFinalized; recorded != router.options.AdditionalCacheMetrics {
+					b.Fatal("the request's cache object is the one a written miss leaves with the flag, and none without it")
 				}
 				flight.leave()
 			}

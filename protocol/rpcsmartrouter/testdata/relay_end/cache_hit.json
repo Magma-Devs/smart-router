@@ -1,11 +1,6 @@
 {
   "GUID": "7200",
   "api_interface": "jsonrpc",
-  "cache": {
-    "key": "a268ebbd8bd269ff",
-    "key_kind": "recent_block",
-    "lookup": "hit"
-  },
   "chain": "ETH1",
   "error": "",
   "error_code": "",

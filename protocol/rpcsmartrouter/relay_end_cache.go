@@ -1,6 +1,7 @@
 package rpcsmartrouter
 
 import (
+	"context"
 	"strconv"
 
 	zerolog "github.com/rs/zerolog"
@@ -60,6 +61,24 @@ func relayEndCacheOf(result *common.RelayResult) *relayEndCache {
 		cache.write = decision.Store
 	}
 	return cache
+}
+
+// relayEndCacheFor is relay_end's cache object on a router run with --additional-cache-metrics:
+// relayEndCacheOf the result the relay ended with, and, when that result carries nothing of the
+// cache step, as one the router made itself does (a relay that ran out of time, a cross-validated
+// round with no agreement), the cache step of the request's latest attempt. Without the flag
+// relay_end has no cache object, whatever the result carries.
+func (rpcss *RPCSmartRouterServer) relayEndCacheFor(ctx context.Context, result *common.RelayResult) *relayEndCache {
+	if !rpcss.additionalCacheMetrics {
+		return nil
+	}
+	if cache := relayEndCacheOf(result); cache != nil {
+		return cache
+	}
+	if report, noted := cacheFlightFrom(ctx).latestLookup(); noted {
+		return relayEndCacheOf(&common.RelayResult{CacheLookup: report})
+	}
+	return nil
 }
 
 // cacheKeyHex writes a key fingerprint as 16 hex digits, leading zeros kept, so every value has one

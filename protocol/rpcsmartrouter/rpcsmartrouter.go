@@ -170,7 +170,8 @@ func newUsageSinkFromOptions(options *rpcSmartRouterStartOptions) metrics.UsageE
 type AnalyticsServerAddresses struct {
 	MetricsListenAddress string
 	// AdditionalCacheMetrics is --additional-cache-metrics: the metrics manager registers the
-	// cache decision families and counts every reason a reply was not written.
+	// cache decision families and counts every reason a reply was not written, and each listener
+	// records the cache step of its requests for them and for relay_end's cache object.
 	AdditionalCacheMetrics bool
 	// Usage telemetry (OTel). Off by default via UsageOTelEnabled=false.
 	UsageOTelEnabled       bool
@@ -3519,7 +3520,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 	// Convert smartRouterIdentifier string to empty sdk.AccAddress for smart router
 	// The group layout goes from the CONFIGURED primaries: the session manager holds only the ones that
 	// passed verification above, and the cross-validation startup check must not judge the config by them.
-	err = rpcSmartRouterServer.ServeRPCRequests(ctx, rpcEndpoint, chainParser, sessionManager, staticProviderGroupAssignments(relevantStaticProviderList), options.cache, options.secondaryCache, options.secondaryCacheTimeout, options.cacheMaxEntryBytes, rpcSmartRouterMetrics, relaysMonitor, options.cmdFlags, options.stateShare, wsSubscriptionManager, smartRouterMetricsManager)
+	err = rpcSmartRouterServer.ServeRPCRequests(ctx, rpcEndpoint, chainParser, sessionManager, staticProviderGroupAssignments(relevantStaticProviderList), options.cache, options.secondaryCache, options.secondaryCacheTimeout, options.cacheMaxEntryBytes, options.analyticsServerAddresses.AdditionalCacheMetrics, rpcSmartRouterMetrics, relaysMonitor, options.cmdFlags, options.stateShare, wsSubscriptionManager, smartRouterMetricsManager)
 	if err != nil {
 		err = utils.FormatError("failed serving rpc requests", err, utils.Attribute{Key: "endpoint", Value: rpcEndpoint})
 		errCh <- err
@@ -4218,7 +4219,7 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 	cmdRPCSmartRouter.Flags().DurationVar(&common.MaxCallerRelayTimeout, common.MaxCallerRelayTimeoutFlagName, common.MaxCallerRelayTimeout, "longest a caller's router-relay-timeout header may make the router hold one request (e.g., 2m). It only lets the header extend a request past the budget the router gives it with no header, and never shortens a budget; the default 0 allows no extension. An extended request does not hedge, not even to the backup tier: its attempt window is its whole budget")
 	cmdRPCSmartRouter.Flags().DurationVar(&common.CacheTimeout, common.CacheTimeoutFlagName, common.CacheTimeout, "per-relay cache lookup budget; must exceed the network round trip to the cache backend, so raise it for a remote (e.g. cross-region RESP) backend (e.g., 400ms)")
 	cmdRPCSmartRouter.Flags().Int64(common.CacheMaxEntryBytesFlagName, common.DefaultCacheMaxEntryBytes, "largest reply body, in bytes, written to the cache (gRPC or RESP backend); a larger reply is served but not written, since encoding a multi-MB entry costs more than its rare hits save. Off by default (0); set a value to turn it on")
-	cmdRPCSmartRouter.Flags().Bool(common.AdditionalCacheMetricsFlagName, false, "export the additional cache series: why a lookup was skipped (smartrouter_cache_lookup_bypassed_total), what a primary lookup found by kind of key (smartrouter_cache_lookup_results_total), misses that had another request for the same key in flight (smartrouter_cache_misses_in_flight_total), what was written (smartrouter_cache_writes_total), every reason a reply was not written (smartrouter_cache_write_skipped_total, which counts reason=size alone without this flag), and on the RESP backend the bytes stored and the entry lifetimes (smartrouter_resp_cache_entry_*). Off by default: up to 86 series per (chain, interface, method) a pod serves, and 7 per pod")
+	cmdRPCSmartRouter.Flags().Bool(common.AdditionalCacheMetricsFlagName, false, "export the additional cache series: why a lookup was skipped (smartrouter_cache_lookup_bypassed_total), what a primary lookup found by kind of key (smartrouter_cache_lookup_results_total), misses that had another request for the same key in flight (smartrouter_cache_misses_in_flight_total), what was written (smartrouter_cache_writes_total), every reason a reply was not written (smartrouter_cache_write_skipped_total, which counts reason=size alone without this flag), and on the RESP backend the bytes stored and the entry lifetimes (smartrouter_resp_cache_entry_*). It also adds the cache object to each request's relay_end event. Off by default: up to 86 series per (chain, interface, method) a pod serves and 7 per pod, and up to 157 bytes on each relay_end line")
 	cmdRPCSmartRouter.Flags().Uint64(common.BenchAfterFlagName, routersession.DefaultBenchAfter,
 		"consecutive failed requests to one endpoint address before it is taken out of rotation; a successful relay resets the count. A read whose reply is the node's own error document (a JSON-RPC error object, a REST JSON body, a GraphQL errors list) counts once another provider answers the same request, and not when none does. Must be > 0")
 	cmdRPCSmartRouter.Flags().IntVar(&routersession.MaxSessionsAllowedPerProvider, common.MaxSessionsPerProviderFlagName, routersession.MaxSessionsAllowedPerProvider, "max number of sessions allowed per provider")

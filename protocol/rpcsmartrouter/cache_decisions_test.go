@@ -15,6 +15,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/relayprotocol"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	"github.com/magma-Devs/smart-router/utils"
 	"github.com/magma-Devs/smart-router/utils/rand"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
@@ -219,45 +220,66 @@ func TestCacheFlights_ConcurrentRequests(t *testing.T) {
 	require.Empty(t, flights.flying)
 }
 
-// A request that misses while another is on its way is counted once, on its first lookup, and each
-// of its lookups says so on its report. A hit is served, so it takes no place.
-func TestNotePrimaryLookup_InFlightOncePerRequest(t *testing.T) {
+// A request no tier served while another is on its way is counted once, on its first such attempt,
+// and each of its attempts says so on its report. A request the cache served takes no place: a
+// primary hit never reaches the step, and one the secondary served does not either.
+func TestNoteNoTierServed_InFlightOncePerRequest(t *testing.T) {
 	parser := ethJsonRPCParser(t)
 	server := ethDecisionServer(parser)
-	server.cacheFlights = newCacheFlights()
 	read := additionalCacheMetricsOf(server)
 	msg := ethProtocolMessage(t, parser, ethRequest("eth_getBalance", `["`+decisionAddress+`","0x64"]`), decisionTip)
 	hash, _, err := msg.HashCacheRequest("ETH1")
 	require.NoError(t, err)
-	lookup := func(ctx context.Context, result string) common.CacheLookupReport {
+	lookup := func(result string) common.CacheLookupReport {
 		var report common.CacheLookupReport
-		server.notePrimaryLookup(ctx, &report, msg, hash, 100, 100, result)
+		server.notePrimaryLookup(&report, msg, hash, 100, result)
 		require.Equal(t, result, report.PrimaryResult)
 		require.Equal(t, common.CacheKeyFinalBlock, report.KeyKind)
 		require.True(t, report.HasKey)
+		require.False(t, report.InFlight, "a lookup alone takes no place")
+		return report
+	}
+	// unserved is an attempt whose lookup found result and that no tier then served.
+	unserved := func(ctx context.Context, result string) common.CacheLookupReport {
+		report := lookup(result)
+		server.noteNoTierServed(ctx, &report, msg, 100)
+		latest, noted := cacheFlightFrom(ctx).latestLookup()
+		require.True(t, noted)
+		require.Equal(t, report, latest, "the request keeps its latest attempt's cache step")
 		return report
 	}
 	firstCtx, first := withCacheFlight(context.Background())
 	secondCtx, second := withCacheFlight(context.Background())
-	servedCtx, served := withCacheFlight(context.Background())
+	_, served := withCacheFlight(context.Background())
 
-	require.False(t, lookup(firstCtx, common.CacheLookupNotFound).InFlight, "the first request finds nobody")
-	require.True(t, lookup(secondCtx, common.CacheLookupNotFound).InFlight, "the second finds the first")
-	require.True(t, lookup(secondCtx, common.CacheLookupMiss).InFlight, "and its retry reads what its first lookup found")
-	require.False(t, lookup(firstCtx, common.CacheLookupNotFound).InFlight, "the first request's retry is not beside itself")
+	require.False(t, unserved(firstCtx, common.CacheLookupNotFound).InFlight, "the first request finds nobody")
+	require.True(t, unserved(secondCtx, common.CacheLookupNotFound).InFlight, "the second finds the first")
+	require.True(t, unserved(secondCtx, common.CacheLookupMiss).InFlight, "and its retry reads what its first attempt found")
+	require.False(t, unserved(firstCtx, common.CacheLookupNotFound).InFlight, "the first request's retry is not beside itself")
 	require.Equal(t, 1.0, counterSum(t, read, "smartrouter_cache_misses_in_flight_total", nil), "once per client request")
 
-	report := lookup(servedCtx, common.CacheLookupHit)
-	require.False(t, report.InFlight)
+	// A request a tier served: its primary lookup alone, a hit or a miss the secondary then served.
+	lookup(common.CacheLookupHit)
+	report := lookup(common.CacheLookupNotFound)
 	key := cacheFlightKey{fingerprint: report.KeyFingerprint, block: 100}
-	require.Equal(t, 2, server.cacheFlights.flying[key], "a hit takes no place")
+	require.Equal(t, 2, server.cacheFlights.flying[key], "a served request takes no place")
 	require.Equal(t, 1.0, counterSum(t, read, "smartrouter_cache_misses_in_flight_total", nil))
+	_, noted := served.latestLookup()
+	require.False(t, noted, "and keeps no report: its result carries it")
+
+	// An attempt that made no primary lookup has no key to wait under.
+	keylessCtx, keylessFlight := withCacheFlight(context.Background())
+	var keyless common.CacheLookupReport
+	server.noteNoTierServed(keylessCtx, &keyless, msg, 100)
+	require.Equal(t, common.CacheLookupReport{}, keyless)
+	require.Equal(t, map[cacheFlightKey]int{key: 2}, server.cacheFlights.flying)
 
 	first.leave()
 	second.leave()
 	served.leave()
+	keylessFlight.leave()
 	require.Empty(t, server.cacheFlights.flying)
-	require.Equal(t, 5.0, counterSum(t, read, "smartrouter_cache_lookup_results_total", nil), "every lookup is counted, whoever was on the way")
+	require.Equal(t, 6.0, counterSum(t, read, "smartrouter_cache_lookup_results_total", nil), "every lookup is counted, whoever was on the way")
 }
 
 // messageOverride is a request whose cache key cannot be computed, which no parsed request is.
@@ -593,6 +615,85 @@ func TestCacheKeyFingerprint(t *testing.T) {
 	require.False(t, ok, "a hash shorter than the fingerprint gives none")
 	_, ok = common.CacheKeyFingerprint(nil)
 	require.False(t, ok)
+}
+
+// flagged is with on a router run with --additional-cache-metrics and without on one that is not.
+func flagged[T any](on bool, with, without T) T {
+	if on {
+		return with
+	}
+	return without
+}
+
+// Each record of a cache decision follows --additional-cache-metrics on its own: the request's place
+// among those in flight, what a lookup used and found, why none was made, what was decided about the
+// write, and the object relay_end is given. A reply over the cap is counted either way.
+func TestCacheDecisions_RecordedOnlyWithTheFlag(t *testing.T) {
+	parser := ethJsonRPCParser(t)
+	msg := ethProtocolMessage(t, parser, ethRequest("eth_getBalance", `["`+decisionAddress+`","0x64"]`), decisionTip)
+	hash, _, err := msg.HashCacheRequest("ETH1")
+	require.NoError(t, err)
+	fingerprint, ok := common.CacheKeyFingerprint(hash)
+	require.True(t, ok)
+	carried := &common.RelayResult{CacheLookup: common.CacheLookupReport{PrimaryResult: common.CacheLookupHit, KeyKind: common.CacheKeyLatest}}
+	for _, on := range []bool{false, true} {
+		t.Run(flagged(on, "with the flag", "without the flag"), func(t *testing.T) {
+			server := ethDecisionServer(parser)
+			read := metricsOf(server)
+			if on {
+				read = additionalCacheMetricsOf(server)
+			}
+			require.Equal(t, on, server.cacheFlights != nil)
+
+			ctx, flight := server.trackCacheFlight(context.Background())
+			require.Equal(t, on, flight != nil)
+			require.Equal(t, on, cacheFlightFrom(ctx) != nil)
+			defer flight.leave()
+
+			var looked common.CacheLookupReport
+			server.notePrimaryLookup(&looked, msg, hash, 100, common.CacheLookupNotFound)
+			server.noteNoTierServed(ctx, &looked, msg, 100)
+			require.Equal(t, flagged(on, common.CacheLookupReport{
+				PrimaryResult: common.CacheLookupNotFound, KeyKind: common.CacheKeyFinalBlock, KeyFingerprint: fingerprint, HasKey: true,
+			}, common.CacheLookupReport{}), looked)
+			if on {
+				require.Len(t, server.cacheFlights.flying, 1, "the request no tier served waits under its key")
+			}
+			// The step is the flag's own: handed a request's place and a key, it still keeps nothing without it.
+			heldCtx, held := withCacheFlight(context.Background())
+			defer held.leave()
+			keyed := common.CacheLookupReport{PrimaryResult: common.CacheLookupNotFound, KeyFingerprint: fingerprint, HasKey: true}
+			server.noteNoTierServed(heldCtx, &keyed, msg, 100)
+			_, noted := held.latestLookup()
+			require.Equal(t, on, noted)
+			require.Equal(t, on, keyed.InFlight, "with the flag it finds the request above under the same key")
+
+			var bypassed common.CacheLookupReport
+			server.cacheLookupBypassed(ctx, &bypassed, msg, common.CacheBypassForceRefresh)
+			require.Equal(t, flagged(on, common.CacheLookupReport{Bypass: common.CacheBypassForceRefresh}, common.CacheLookupReport{}), bypassed)
+
+			skipped := decisionReply(decisionBalance)
+			server.cacheWriteSkipped(msg, skipped, common.CacheWriteSkipNodePin)
+			require.Equal(t, flagged(on, common.CacheWriteDecision{Skip: common.CacheWriteSkipNodePin}, common.CacheWriteDecision{}), skipped.CacheWrite)
+
+			overCap := decisionReply(decisionBalance)
+			server.cacheWriteSkipped(msg, overCap, common.CacheWriteSkipSize)
+			require.Equal(t, flagged(on, common.CacheWriteDecision{Skip: common.CacheWriteSkipSize}, common.CacheWriteDecision{}), overCap.CacheWrite)
+			require.Equal(t, 1.0, counterSum(t, read, "smartrouter_cache_write_skipped_total", map[string]string{"reason": common.CacheWriteSkipSize}), "counted either way")
+
+			written := decisionReply(decisionBalance)
+			server.cacheWritten(msg, written, false, 100, 8, true)
+			require.Equal(t, flagged(on, common.CacheWriteDecision{Store: common.CacheStoreFinalized}, common.CacheWriteDecision{}), written.CacheWrite)
+
+			// The object is the flag's too, whatever the result it is read off carries.
+			event := relayEndEventJSON(t, server.buildRelayEnd(utils.WithUniqueIdentifier(context.Background(), 1), relayEndInput{result: carried, start: time.Now()}))
+			if on {
+				require.Equal(t, map[string]any{"lookup": "hit"}, event["cache"])
+			} else {
+				require.NotContains(t, event, "cache")
+			}
+		})
+	}
 }
 
 func TestRelayEndCacheOf(t *testing.T) {

@@ -114,8 +114,9 @@ type relayEnd struct {
 	// crossValidation is the rule a cross-validated request was held to and how its round went;
 	// nil on every other request.
 	crossValidation *relayEndCrossValidation
-	// cache is what the cache step did on the attempt the relay ended with; nil when that attempt
-	// carries nothing of it (relayEndCacheOf).
+	// cache is what the cache step did on the attempt the relay ended with, or on the request's
+	// latest attempt when the relay ended with a result of the router's own; nil without
+	// --additional-cache-metrics and when no attempt reached the cache step (relayEndCacheFor).
 	cache *relayEndCache
 	// clientOutcome is how the request is counted on smartrouter_requests_outcome_total
 	// (customerOutcomeOf). Not written: the counter carries it.
@@ -611,7 +612,7 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 		}
 	}
 	end.hasReply = served
-	end.cache = relayEndCacheOf(in.result)
+	end.cache = rpcss.relayEndCacheFor(ctx, in.result)
 	if in.processor != nil {
 		end.crossValidation = relayEndCrossValidationOf(in.processor, in.result, successes, nodeErrors, dispatched, !served)
 	}

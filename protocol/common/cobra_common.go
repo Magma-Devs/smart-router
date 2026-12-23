@@ -187,10 +187,11 @@ const (
 	// carries a value.
 	CacheMaxEntryBytesFlagName       = "cache-max-entry-bytes"
 	DefaultCacheMaxEntryBytes  int64 = 0
-	// AdditionalCacheMetricsFlagName turns on the series that say what the cache decided for each
-	// request: why a lookup was skipped, what a lookup found by kind of key, what was written and
-	// why a reply was not, and the bytes and lifetimes of the entries a RESP backend stores. Off by
-	// default: they cost up to 86 series per (chain, interface, method) a pod serves.
+	// AdditionalCacheMetricsFlagName turns on the record of what the cache decided for each
+	// request: the series that say why a lookup was skipped, what a lookup found by kind of key,
+	// what was written and why a reply was not, the bytes and lifetimes of the entries a RESP
+	// backend stores, and relay_end's cache object. Off by default: it costs up to 86 series per
+	// (chain, interface, method) a pod serves and up to 157 bytes on each relay_end line.
 	AdditionalCacheMetricsFlagName = "additional-cache-metrics"
 
 	// ResponseCompressionFlag controls the encoding used by the fiber compress

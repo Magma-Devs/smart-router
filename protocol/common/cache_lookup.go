@@ -227,8 +227,8 @@ type CacheLookupReport struct {
 	// HasKey is true.
 	KeyFingerprint uint64
 	HasKey         bool
-	// InFlight is true when the primary lookup missed while another request for the same key
-	// was already on its way to a provider on this router.
+	// InFlight is true when no tier served the attempt while another request for the same key,
+	// which no tier served either, had not ended on this router.
 	InFlight bool
 }
 

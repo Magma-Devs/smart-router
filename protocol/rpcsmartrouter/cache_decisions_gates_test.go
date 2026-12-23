@@ -142,6 +142,52 @@ func TestCacheDecisions_AReplyFromAURLHeldOutOfRotation(t *testing.T) {
 	require.Equal(t, writtenBefore, bootedCounter(t, "smartrouter_cache_writes_total", written))
 }
 
+// A router booted the way the binary boots it records the cache step of its requests with the flag
+// it is started with: relay_end carries the cache object and the write is counted with
+// --additional-cache-metrics, and neither without it.
+func TestCacheDecisions_ABootedRouterFollowsTheFlag(t *testing.T) {
+	for _, on := range []bool{false, true} {
+		t.Run(flagged(on, "with the flag", "without the flag"), func(t *testing.T) {
+			var configure []func(*rpcSmartRouterStartOptions)
+			if on {
+				configure = append(configure, withAdditionalCacheMetrics)
+			}
+			u := newFakeUpstreams(t)
+			backend := &recordingCacheBackend{}
+			server := bootArchiveBackupEndpoint(t, u.httpURL("/primary/"+upArchive), u.httpURL("/backup/"+upArchive), nil, backend, configure...)
+			require.Equal(t, on, server.additionalCacheMetrics)
+			require.Equal(t, on, server.cacheFlights != nil)
+			written := map[string]string{"spec": "ETH1", "method": "eth_getCode"}
+			writtenBefore, setsBefore := bootedCounter(t, "smartrouter_cache_writes_total", written), len(backend.recorded())
+			events := captureRelayEnds(t)
+
+			relayGetCode(t, server, "latest", "")
+
+			var mine []string
+			require.Eventually(t, func() bool {
+				mine = mine[:0]
+				for _, line := range events() {
+					if strings.Contains(line, `"method":"eth_getCode"`) {
+						mine = append(mine, line)
+					}
+				}
+				return len(mine) == 1
+			}, 3*time.Second, 10*time.Millisecond, "one relay_end for the request")
+			var event map[string]any
+			require.NoError(t, json.Unmarshal([]byte(mine[0]), &event))
+			require.Eventually(t, func() bool { return len(backend.recorded()) == setsBefore+1 }, 3*time.Second, 10*time.Millisecond, "the reply is written either way")
+			if on {
+				object, _ := event["cache"].(map[string]any)
+				delete(object, "key")
+				require.Equal(t, map[string]any{"lookup": "error", "key_kind": "latest", "write": "non_finalized"}, object)
+			} else {
+				require.NotContains(t, event, "cache")
+			}
+			require.Equal(t, writtenBefore+flagged(on, 1.0, 0.0), bootedCounter(t, "smartrouter_cache_writes_total", written))
+		})
+	}
+}
+
 // The command reads --additional-cache-metrics into the options Start builds the metrics manager
 // from. It is off unless it is set.
 func TestAnalyticsServerAddresses_ReadAdditionalCacheMetrics(t *testing.T) {

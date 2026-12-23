@@ -12,9 +12,19 @@ import (
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 )
 
-// What the cache step decided for a request is recorded three ways from here: on the counters
-// (docs/METRICS.md#cache), on the attempt's result for relay_end's cache object, and, for a miss, in
-// cacheFlights. Nothing in this file changes what is looked up, served or written.
+// With --additional-cache-metrics, what the cache step decided for a request is recorded from here:
+// on the counters (docs/METRICS.md#cache), on the attempt's result and the request's cacheFlight
+// for relay_end's cache object, and, for a request no tier served, in cacheFlights. Without the
+// flag the only thing recorded is a reply over --cache-max-entry-bytes, on its counter. Nothing in
+// this file changes what is looked up, served or written.
+
+// setAdditionalCacheMetrics turns the recording on or off, with the in-flight set it keeps.
+func (rpcss *RPCSmartRouterServer) setAdditionalCacheMetrics(on bool) {
+	rpcss.additionalCacheMetrics, rpcss.cacheFlights = on, nil
+	if on {
+		rpcss.cacheFlights = newCacheFlights()
+	}
+}
 
 // cacheKeyKind names the kind of key a request is cached under (common.CacheKey*). identity is
 // identityKeyed's answer for the request, requestedBlock the block it names, and tip the router's
@@ -72,36 +82,58 @@ func primaryCacheGet(ctx context.Context, backend performance.CacheBackend, get 
 }
 
 // cacheLookupBypassed records that this attempt asked no cache tier, and why.
-func (rpcss *RPCSmartRouterServer) cacheLookupBypassed(report *common.CacheLookupReport, protocolMessage chainlib.ProtocolMessage, reason string) {
+func (rpcss *RPCSmartRouterServer) cacheLookupBypassed(ctx context.Context, report *common.CacheLookupReport, protocolMessage chainlib.ProtocolMessage, reason string) {
+	if !rpcss.additionalCacheMetrics {
+		return
+	}
 	report.Bypass = reason
+	cacheFlightFrom(ctx).noteLookup(*report)
 	chainId, apiInterface := rpcss.GetChainIdAndApiInterface()
 	rpcss.smartRouterEndpointMetrics.RecordCacheLookupBypassed(chainId, apiInterface, protocolMessage.GetApi().GetName(), reason)
 }
 
-// notePrimaryLookup records what a primary lookup used and found. A lookup that served nothing also
-// takes the request's place in cacheFlights, once per client request, and says whether another
-// request for the same key was already there.
-func (rpcss *RPCSmartRouterServer) notePrimaryLookup(ctx context.Context, report *common.CacheLookupReport, protocolMessage chainlib.ProtocolMessage, requestHash []byte, keyBlock, requestedBlock int64, result string) {
+// notePrimaryLookup records what a primary lookup used and found.
+func (rpcss *RPCSmartRouterServer) notePrimaryLookup(report *common.CacheLookupReport, protocolMessage chainlib.ProtocolMessage, requestHash []byte, requestedBlock int64, result string) {
+	if !rpcss.additionalCacheMetrics {
+		return
+	}
 	chainId, apiInterface := rpcss.GetChainIdAndApiInterface()
-	method := protocolMessage.GetApi().GetName()
 	_, _, finalizationDistance, _ := rpcss.chainParser.ChainBlockStats()
 	report.PrimaryResult = result
 	report.KeyKind = cacheKeyKind(identityKeyed(protocolMessage), requestedBlock, int64(rpcss.getLatestBlock()), int64(finalizationDistance))
 	report.KeyFingerprint, report.HasKey = common.CacheKeyFingerprint(requestHash)
-	rpcss.smartRouterEndpointMetrics.RecordCacheLookupResult(chainId, apiInterface, method, report.KeyKind, result)
-	if result == common.CacheLookupHit || !report.HasKey {
-		return
-	}
-	first, others := cacheFlightFrom(ctx).enter(rpcss.cacheFlights, cacheFlightKey{fingerprint: report.KeyFingerprint, block: keyBlock})
-	report.InFlight = others
-	if first && others {
-		rpcss.smartRouterEndpointMetrics.RecordCacheMissInFlight(chainId, apiInterface, method)
-	}
+	rpcss.smartRouterEndpointMetrics.RecordCacheLookupResult(chainId, apiInterface, protocolMessage.GetApi().GetName(), report.KeyKind, result)
 }
 
-// cacheWriteSkipped records that reply is not written to the cache, and why.
+// noteNoTierServed records that the tiers this attempt asked served nothing, so the attempt goes on
+// to look for a provider: under the key its primary lookup used, the request takes its place in
+// cacheFlights, once per client request, and says whether another request for the same key was
+// already there. An attempt that made no primary lookup has no key and takes no place. The
+// request keeps the attempt's report, which no result carries if the attempt sends nothing.
+func (rpcss *RPCSmartRouterServer) noteNoTierServed(ctx context.Context, report *common.CacheLookupReport, protocolMessage chainlib.ProtocolMessage, keyBlock int64) {
+	if !rpcss.additionalCacheMetrics {
+		return
+	}
+	flight := cacheFlightFrom(ctx)
+	if report.HasKey {
+		first, others := flight.enter(rpcss.cacheFlights, cacheFlightKey{fingerprint: report.KeyFingerprint, block: keyBlock})
+		report.InFlight = others
+		if first && others {
+			chainId, apiInterface := rpcss.GetChainIdAndApiInterface()
+			rpcss.smartRouterEndpointMetrics.RecordCacheMissInFlight(chainId, apiInterface, protocolMessage.GetApi().GetName())
+		}
+	}
+	flight.noteLookup(*report)
+}
+
+// cacheWriteSkipped records that reply is not written to the cache, and why. A reply over
+// --cache-max-entry-bytes is counted without --additional-cache-metrics too.
 func (rpcss *RPCSmartRouterServer) cacheWriteSkipped(protocolMessage chainlib.ProtocolMessage, relayResult *common.RelayResult, reason string) {
-	relayResult.CacheWrite = common.CacheWriteDecision{Skip: reason}
+	if rpcss.additionalCacheMetrics {
+		relayResult.CacheWrite = common.CacheWriteDecision{Skip: reason}
+	} else if reason != common.CacheWriteSkipSize {
+		return
+	}
 	chainId, apiInterface := rpcss.GetChainIdAndApiInterface()
 	rpcss.smartRouterEndpointMetrics.RecordCacheWriteSkipped(chainId, apiInterface, protocolMessage.GetApi().GetName(), reason)
 }
@@ -124,6 +156,9 @@ func (rpcss *RPCSmartRouterServer) cacheWriteGated(protocolMessage chainlib.Prot
 // cacheWritten records that reply was handed to the cache backend, under which kind of key and into
 // which store.
 func (rpcss *RPCSmartRouterServer) cacheWritten(protocolMessage chainlib.ProtocolMessage, relayResult *common.RelayResult, identity bool, requestedBlock, finalizationDistance int64, finalized bool) {
+	if !rpcss.additionalCacheMetrics {
+		return
+	}
 	store := common.CacheStoreNonFinalized
 	if finalized {
 		store = common.CacheStoreFinalized
@@ -141,8 +176,8 @@ type cacheFlightKey struct {
 	block       int64
 }
 
-// cacheFlights counts, for each cache key, the client requests on this router that missed the
-// primary cache and have not ended yet. A request that finds its key already here is one that a
+// cacheFlights counts, for each cache key, the client requests on this router that no cache tier
+// served and that have not ended yet. A request that finds its key already here is one that a
 // router joining identical requests would not have sent to a provider
 // (smartrouter_cache_misses_in_flight_total). It holds one small entry per such request and
 // nothing once they end.
@@ -174,16 +209,41 @@ func (f *cacheFlights) leave(key cacheFlightKey) {
 	f.flying[key]--
 }
 
-// cacheFlight is one client request's place in cacheFlights. Each of its attempts runs its own
-// lookup, a retry after the first and a hedge beside it, so the request enters on the first lookup
-// that serves nothing and the later ones read what that one found. A nil cacheFlight, which a relay
-// that did not come through SendParsedRelay has, tracks nothing.
+// cacheFlight is what one client request keeps of its cache step across its attempts: its place in
+// cacheFlights, and the report of its latest attempt's cache step. Each attempt runs its own
+// lookup, a retry after the first and a hedge beside it, so the request enters on the first attempt
+// no tier serves and the later ones read what that one found. A nil cacheFlight, which a relay that
+// did not come through SendParsedRelay has, tracks nothing.
 type cacheFlight struct {
 	mu      sync.Mutex
 	flights *cacheFlights
 	key     cacheFlightKey
 	entered bool
 	others  bool
+	// lookup is the cache step of the request's latest attempt, which relay_end reads when the
+	// relay ends with a result no attempt made; noted is true once an attempt has left one.
+	lookup common.CacheLookupReport
+	noted  bool
+}
+
+// noteLookup keeps report as the cache step of the request's latest attempt.
+func (c *cacheFlight) noteLookup(report common.CacheLookupReport) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.lookup, c.noted = report, true
+}
+
+// latestLookup is the report noteLookup kept last, false when no attempt ran the cache step.
+func (c *cacheFlight) latestLookup() (common.CacheLookupReport, bool) {
+	if c == nil {
+		return common.CacheLookupReport{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lookup, c.noted
 }
 
 // enter takes the request's place under key. first is true on the call that took it, and others
@@ -224,6 +284,15 @@ type cacheFlightCtxKey struct{}
 func withCacheFlight(ctx context.Context) (context.Context, *cacheFlight) {
 	flight := &cacheFlight{}
 	return context.WithValue(ctx, cacheFlightCtxKey{}, flight), flight
+}
+
+// trackCacheFlight is withCacheFlight on a router run with --additional-cache-metrics. Without the
+// flag it returns ctx as it is and a nil cacheFlight, which tracks nothing.
+func (rpcss *RPCSmartRouterServer) trackCacheFlight(ctx context.Context) (context.Context, *cacheFlight) {
+	if !rpcss.additionalCacheMetrics {
+		return ctx, nil
+	}
+	return withCacheFlight(ctx)
 }
 
 func cacheFlightFrom(ctx context.Context) *cacheFlight {

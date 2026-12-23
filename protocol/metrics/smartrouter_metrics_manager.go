@@ -994,7 +994,7 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 		}, append(append([]string{}, cacheWriteLabels...), "key", "store")))
 		m.cacheLookupBypassedTotalMetric = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "smartrouter_cache_lookup_bypassed_total",
-			Help: "Batches of a client request for which a cache tier was active and none was asked, by reason (cross_validation|stateful|node_bound|never_cache|force_refresh|node_steering|cached_error_retry|no_block|key_error). A batch is one send to providers: the first, each retry and each hedge; a write's broadcast and a cross-validated round are one batch each. smartrouter_cache_requests_total counts none of them.",
+			Help: "Batches of a client request for which a cache tier was active and none was asked, by reason (cross_validation|stateful|node_bound|never_cache|force_refresh|node_steering|cached_error_retry|no_block|key_error). A batch is one attempt to serve the request, counted before a provider is chosen for it, so it may end in no send: the first, each retry and each hedge; a write's broadcast and a cross-validated round are one batch each. smartrouter_cache_requests_total counts none of them.",
 		}, append(append([]string{}, cacheWriteLabels...), "reason")))
 		m.cacheLookupResultsTotalMetric = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "smartrouter_cache_lookup_results_total",
@@ -1002,7 +1002,7 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 		}, append(append([]string{}, cacheWriteLabels...), "key", "result")))
 		m.cacheMissesInFlightTotalMetric = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "smartrouter_cache_misses_in_flight_total",
-			Help: "Client requests that missed the primary cache while another request for the same cache key was already on its way to a provider on this router. Once per client request.",
+			Help: "Client requests that no cache tier served, the primary and then the secondary where one is active, while another such request for the same cache key had not ended on this router. Once per client request.",
 		}, cacheWriteLabels))
 	}
 	m.cacheEntryBytesHistogram = registerOrReuse(registerer, prometheus.NewHistogramVec(prometheus.HistogramOpts{
@@ -2058,8 +2058,8 @@ func (m *SmartRouterMetricsManager) RecordCacheLookupResult(chainId, apiInterfac
 	incCounter(m.cacheLookupResultsTotalMetric, chainId, apiInterface, m.normalizeMethodLabelFor(chainId, apiInterface, method), key, result)
 }
 
-// RecordCacheMissInFlight counts a client request that missed the primary cache while another
-// request for the same key was on its way to a provider.
+// RecordCacheMissInFlight counts a client request that no cache tier served while another such
+// request for the same key had not ended.
 func (m *SmartRouterMetricsManager) RecordCacheMissInFlight(chainId, apiInterface, method string) {
 	if m == nil || !m.additionalCacheMetrics {
 		return

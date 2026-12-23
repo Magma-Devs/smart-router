@@ -27,8 +27,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Whole requests through a real router: what its cache step decided is on the counters and on the
-// request's relay_end.
+// Whole requests through a real router: with --additional-cache-metrics what its cache step decided
+// is on the counters and on the request's relay_end, and without it on neither.
 
 const (
 	decisionTipHex  = "0x1312d00"
@@ -85,16 +85,26 @@ func storedEntries(server *miniredis.Miniredis) int {
 	return entries
 }
 
-// additionalCacheMetricsOf is metricsOf for a router run with --additional-cache-metrics.
+// additionalCacheMetricsOf makes server a router run with --additional-cache-metrics, the server and
+// its metrics manager both, and returns metricsOf for it.
 func additionalCacheMetricsOf(server *RPCSmartRouterServer) seriesReader {
 	registry := prometheus.NewRegistry()
+	server.setAdditionalCacheMetrics(true)
 	server.smartRouterEndpointMetrics = metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{Registry: registry, AdditionalCacheMetrics: true})
 	return readerOf(registry)
 }
 
-// newCacheDecisionRouter is a real ETH1 router over nodes, with backend as its cache, a fresh chain
-// tip and metrics of its own, run with --additional-cache-metrics.
+// newCacheDecisionRouter is newCacheRouter run with --additional-cache-metrics, with metrics of its
+// own.
 func newCacheDecisionRouter(t *testing.T, backend performance.CacheBackend, primaries, backups []relayEndNode) (*RPCSmartRouterServer, seriesReader) {
+	t.Helper()
+	server := newCacheRouter(t, backend, primaries, backups)
+	return server, additionalCacheMetricsOf(server)
+}
+
+// newCacheRouter is a real ETH1 router over nodes, with backend as its cache and a fresh chain tip,
+// run as a router starts by default.
+func newCacheRouter(t *testing.T, backend performance.CacheBackend, primaries, backups []relayEndNode) *RPCSmartRouterServer {
 	t.Helper()
 	server, urls := newRelayEndServerWithBackups(t, "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t), primaries, backups)
 	// The tip store is process-wide and keyed by URL, so a port an earlier test used is cleared.
@@ -104,9 +114,8 @@ func newCacheDecisionRouter(t *testing.T, backend performance.CacheBackend, prim
 		t.Cleanup(func() { endpointtip.Default().Remove(key) })
 	}
 	server.cache = backend
-	server.cacheFlights = newCacheFlights()
 	server.chainState = freshTip("ETH1", decisionTip)
-	return server, additionalCacheMetricsOf(server)
+	return server
 }
 
 // cacheObjectOf is the cache object of the one relay_end written for guid, nil when it has none.
@@ -235,50 +244,31 @@ func TestCacheDecisions_ByKeyKindOnTheRespBackend(t *testing.T) {
 	require.Equal(t, 11, series)
 }
 
-// Without --additional-cache-metrics the router decides the same and says so in relay_end, and
-// exports none of the series the flag adds: a lookup, a hit, a write, a reply not written and a
-// bypass leave nothing on the five families. The one series they keep is the reply over
-// --cache-max-entry-bytes, reason=size, and the families a router always exports count as before.
+// A router started without --additional-cache-metrics caches as one started with it does and
+// records none of it: no cache object on relay_end, nothing on the result, no request held as in
+// flight, none of the four families. Of the write skips it counts the reply over the cap alone.
 func TestCacheDecisions_WithoutTheFlag(t *testing.T) {
 	rand.InitRandomSeed()
 	cache, valkey := valkeyCacheForTest(t)
 	taken := &atomic.Int32{}
-	server, _ := newCacheDecisionRouter(t, cache, []relayEndNode{{"node-a", ethNode(map[string]string{"eth_getBlockByNumber": decisionBlock}, 0, taken)}}, nil)
+	server := newCacheRouter(t, cache, []relayEndNode{{"node-a", ethNode(map[string]string{"eth_getBlockByNumber": decisionBlock}, 0, taken)}}, nil)
 	read := metricsOf(server)
 	events := captureRelayEnds(t)
+	require.False(t, server.additionalCacheMetrics)
+	require.Nil(t, server.cacheFlights, "a default router keeps no in-flight set")
 
 	steps := []struct {
-		name    string
-		body    string
-		capped  bool // --cache-max-entry-bytes is set below the reply
-		want    map[string]any
-		entries int
+		name     string
+		body     string
+		capped   bool // --cache-max-entry-bytes is set below the reply
+		servedBy string
+		entries  int
 	}{
-		{
-			"the newest block", balanceRequest("latest"), false,
-			map[string]any{"lookup": "not_found", "key_kind": "latest", "write": "non_finalized"},
-			1,
-		},
-		{
-			"the newest block again", balanceRequest("latest"), false,
-			map[string]any{"lookup": "hit", "key_kind": "latest"},
-			1,
-		},
-		{
-			"a block tag", balanceRequest("earliest"), false,
-			map[string]any{"lookup": "not_found", "key_kind": "tag", "write": "skipped", "write_skip": "block_tag"},
-			1,
-		},
-		{
-			"a method that names no block", ethRequest("net_version", `[]`), false,
-			map[string]any{"lookup": "bypassed", "bypass": "no_block", "write": "skipped", "write_skip": "no_block"},
-			1,
-		},
-		{
-			"a reply over the cap", ethRequest("eth_getBlockByNumber", `["0x64",false]`), true,
-			map[string]any{"lookup": "not_found", "key_kind": "final_block", "write": "skipped", "write_skip": "size"},
-			1,
-		},
+		{"the newest block, looked up and written", balanceRequest("latest"), false, "node-a", 1},
+		{"the newest block again, a hit", balanceRequest("latest"), false, relayEndCachedUpstream, 1},
+		{"a block tag, looked up and not written", balanceRequest("earliest"), false, "node-a", 1},
+		{"a method that names no block, not looked up", ethRequest("net_version", `[]`), false, "node-a", 1},
+		{"a reply over the cap", ethRequest("eth_getBlockByNumber", `["0x64",false]`), true, "node-a", 1},
 	}
 	for i, step := range steps {
 		guid := uint64(7460 + i)
@@ -286,14 +276,23 @@ func TestCacheDecisions_WithoutTheFlag(t *testing.T) {
 		if step.capped {
 			server.cacheMaxEntryBytes = 16
 		}
-		_, err := sendRelayEnd(t, server, guid, relayEndShortWait, "", step.body)
+		result, err := sendRelayEnd(t, server, guid, relayEndShortWait, "", step.body)
 		require.NoError(t, err, step.name)
 		require.Eventually(t, func() bool { return storedEntries(valkey) == step.entries }, 3*time.Second, 10*time.Millisecond, step.name)
-		object := cacheObjectOf(t, events(), guid)
-		delete(object, "key")
-		require.Equal(t, step.want, object, step.name)
+
+		var event map[string]any
+		require.NoError(t, json.Unmarshal([]byte(onlyRelayEnd(t, events(), guid)), &event), step.name)
+		require.Equal(t, step.servedBy, event["served_by"], step.name)
+		require.NotContains(t, event, "cache", step.name)
+		report := result.CacheLookup
+		require.Empty(t, report.Bypass, step.name)
+		require.Empty(t, report.PrimaryResult, step.name)
+		require.Empty(t, report.KeyKind, step.name)
+		require.False(t, report.HasKey, step.name)
+		require.Equal(t, common.CacheWriteDecision{}, result.CacheWrite, step.name)
 	}
 	require.Equal(t, int32(4), taken.Load(), "every request but the hit reached the node")
+	require.Nil(t, server.cacheFlights)
 
 	for _, family := range []string{
 		"smartrouter_cache_lookup_bypassed_total", "smartrouter_cache_lookup_results_total",
@@ -499,6 +498,172 @@ func TestCacheDecisions_MissesInFlight(t *testing.T) {
 	require.NoError(t, err)
 	require.NotContains(t, cacheObjectOf(t, events(), 7390), "in_flight")
 	require.Equal(t, float64(clients-1), counterSum(t, read, "smartrouter_cache_misses_in_flight_total", nil))
+	require.Empty(t, server.cacheFlights.flying)
+}
+
+// heldSecondary is a secondary tier that holds each lookup until all of the lookups it is told to
+// expect wait on it, so they overlap, then answers every one of them: with reply, or with nothing
+// when reply is "".
+type heldSecondary struct {
+	reply   string
+	expect  int32
+	waiting atomic.Int32
+	release chan struct{}
+}
+
+func newHeldSecondary(reply string, expect int32) *heldSecondary {
+	return &heldSecondary{reply: reply, expect: expect, release: make(chan struct{})}
+}
+
+func (s *heldSecondary) CacheActive() bool { return true }
+
+func (s *heldSecondary) GetEntry(ctx context.Context, _ *pairingtypes.RelayCacheGet) (*pairingtypes.CacheRelayReply, error) {
+	if s.waiting.Add(1) == s.expect {
+		close(s.release)
+	}
+	select {
+	case <-s.release:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if s.reply == "" {
+		return nil, errors.New("heldSecondary holds no entry")
+	}
+	return &pairingtypes.CacheRelayReply{Reply: &pairingtypes.RelayReply{Data: []byte(s.reply)}}, nil
+}
+
+// Requests the secondary tier serves never go to a provider, so they are not in flight beside each
+// other: three at once, each missing the primary and served by the secondary, count nothing and
+// mark nothing. The same three with a secondary that holds nothing reach the node and are counted.
+func TestCacheDecisions_ServedBySecondaryIsNotInFlight(t *testing.T) {
+	rand.InitRandomSeed()
+	const clients = 3
+	for i, tc := range []struct {
+		name      string
+		reply     string
+		reachNode int32
+		inFlight  int
+	}{
+		{"the secondary serves", decisionBalance, 0, 0},
+		{"the secondary holds nothing", "", clients, clients - 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache, _ := valkeyCacheForTest(t)
+			taken := &atomic.Int32{}
+			server, read := newCacheDecisionRouter(t, cache, []relayEndNode{{"node-a", ethNode(nil, 700*time.Millisecond, taken)}}, nil)
+			secondary := newHeldSecondary(tc.reply, clients)
+			server.secondaryCache, server.secondaryCacheTimeout = secondary, 3*time.Second
+			events := captureRelayEnds(t)
+			first := uint64(7500 + 10*i)
+
+			var wait sync.WaitGroup
+			for client := range clients {
+				wait.Add(1)
+				go func() {
+					defer wait.Done()
+					_, err := sendRelayEnd(t, server, first+uint64(client), relayEndShortWait, "", balanceRequest("0x64"))
+					require.NoError(t, err)
+				}()
+			}
+			wait.Wait()
+
+			require.Equal(t, int32(clients), secondary.waiting.Load(), "every request missed the primary and asked the secondary")
+			require.Equal(t, tc.reachNode, taken.Load())
+			require.Equal(t, float64(clients), counterSum(t, read, "smartrouter_cache_lookup_results_total", map[string]string{"result": "not_found"}))
+			require.Equal(t, float64(tc.inFlight), counterSum(t, read, "smartrouter_cache_misses_in_flight_total", nil))
+			marked := 0
+			for client := range clients {
+				object := cacheObjectOf(t, events(), first+uint64(client))
+				require.Equal(t, "not_found", object["lookup"])
+				if _, present := object["in_flight"]; present {
+					marked++
+				}
+			}
+			require.Equal(t, tc.inFlight, marked, "relay_end marks the same requests")
+			require.Empty(t, server.cacheFlights.flying)
+		})
+	}
+}
+
+// A relay that ends with a result no attempt made still says what its cache step did: the object
+// is then that of the request's latest attempt, with no write decision, there being no reply to
+// decide on.
+func TestCacheDecisions_ARelayThatEndsWithoutAnAttemptsResult(t *testing.T) {
+	rand.InitRandomSeed()
+	differing := func(result string) relayEndNode {
+		return relayEndNode{"node-" + result, relayEndReply(http.StatusOK, `{"jsonrpc":"2.0","id":1,"result":"`+result+`"}`, 0)}
+	}
+	for i, tc := range []struct {
+		name     string
+		nodes    []relayEndNode
+		timeout  time.Duration
+		metadata []pairingtypes.Metadata
+		want     map[string]any
+	}{
+		{
+			name:    "the only node never answers and the relay runs out of time",
+			nodes:   []relayEndNode{{"node-a", relayEndSilent}},
+			timeout: 1500 * time.Millisecond,
+			want:    map[string]any{"lookup": "not_found", "key_kind": "final_block"},
+		},
+		{
+			name:     "a cross-validated round reaches no agreement",
+			nodes:    []relayEndNode{differing("0x10"), differing("0x11"), differing("0x12")},
+			timeout:  relayEndShortWait,
+			metadata: relayEndCrossValidate(3, 2),
+			want:     map[string]any{"lookup": "bypassed", "bypass": "cross_validation"},
+		},
+		{
+			name:    "the only node refuses the connection",
+			nodes:   []relayEndNode{{"node-a", nil}},
+			timeout: relayEndShortWait,
+			want:    map[string]any{"lookup": "not_found", "key_kind": "final_block"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache, _ := valkeyCacheForTest(t)
+			server, read := newCacheDecisionRouter(t, cache, tc.nodes, nil)
+			events := captureRelayEnds(t)
+			guid := uint64(7540 + i)
+
+			_, err := sendRelayEnd(t, server, guid, tc.timeout, "", balanceRequest("0x64"), tc.metadata...)
+			require.Error(t, err)
+
+			object := cacheObjectOf(t, events(), guid)
+			delete(object, "key")
+			require.Equal(t, tc.want, object)
+			require.Empty(t, read(t, "smartrouter_cache_writes_total", nil))
+			require.Empty(t, read(t, "smartrouter_cache_write_skipped_total", nil))
+			require.Empty(t, server.cacheFlights.flying)
+		})
+	}
+}
+
+// The cache step of a batch runs before a provider is chosen for it, so a batch that finds no
+// provider left has looked up and sent nothing: one request to one node that fails it is one send
+// and more lookups than that, each of them counted.
+func TestCacheDecisions_ABatchThatSendsNothingStillLooksUp(t *testing.T) {
+	rand.InitRandomSeed()
+	cache, _ := valkeyCacheForTest(t)
+	taken := &atomic.Int32{}
+	failing := func(w http.ResponseWriter, r *http.Request) {
+		taken.Add(1)
+		relayEndReply(http.StatusInternalServerError, relayEndNodeDown, 0)(w, r)
+	}
+	server, read := newCacheDecisionRouter(t, cache, []relayEndNode{{"node-a", failing}}, nil)
+	events := captureRelayEnds(t)
+
+	_, err := sendRelayEnd(t, server, 7560, relayEndShortWait, "", balanceRequest("0x64"))
+	require.Error(t, err)
+
+	require.Equal(t, int32(1), taken.Load(), "one send")
+	lookups := counterSum(t, read, "smartrouter_cache_lookup_results_total", nil)
+	require.Greater(t, lookups, 1.0, "the batches after it looked up and found no provider to send to")
+	require.Equal(t, lookups, counterSum(t, read, "smartrouter_cache_requests_total", map[string]string{"cache_tier": "primary"}), "the lookups the router always counts")
+	require.Empty(t, read(t, "smartrouter_cache_misses_in_flight_total", nil), "one request is never in flight beside itself")
+	object := cacheObjectOf(t, events(), 7560)
+	delete(object, "key")
+	require.Equal(t, map[string]any{"lookup": "not_found", "key_kind": "final_block"}, object)
 	require.Empty(t, server.cacheFlights.flying)
 }
 

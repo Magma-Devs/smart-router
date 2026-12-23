@@ -1055,9 +1055,9 @@ sum by (provider) (increase(smartrouter_rate_limit_holdoffs_total{event="suppres
 | `smartrouter_cache_success_total` | Counter | `spec`, `apiInterface`, `method`, `cache_tier` | Cache hits per tier. |
 | `smartrouter_cache_failed_total` | Counter | `spec`, `apiInterface`, `method`, `cache_tier`, `outcome` | Non-hit lookups, split by the closed enum `outcome` = `miss` (clean not-found) \| `error` (transport/server error, **or** the tier returned a JSON-RPC or Tendermint RPC entry this router refused as not a usable reply — empty, a web page, a truncated envelope, an envelope with neither `result` nor `error`. REST, GraphQL and gRPC entries are not judged this way: they are served as stored. On the secondary tier `error` also counts an entry the router failed to copy, on any interface. A refused entry logs `cache hit dropped` at warn with the GUID. The request then proceeds as on a miss) \| `timeout` (per-lookup budget exceeded). **`timeout` here means literally that the budget expired, which an unreachable RESP backend also does** — so for one incident this series can read `timeout` while `smartrouter_resp_cache_failed_total` reads `kind="error"`. The RESP series is the one that separates outage from saturation; prefer it when you need to know which. (MAG-3653 left these deliberately unaligned rather than widen a second enum; the decision to align them is recorded there.) |
 | `smartrouter_cache_latency_milliseconds` | Histogram | `spec`, `apiInterface`, `method`, `cache_tier` | Cache lookup latency, observed on **every attempted lookup** (hits and non-hits). |
-| `smartrouter_cache_lookup_bypassed_total` | Counter | `spec`, `apiInterface`, `method`, `reason` | With `--additional-cache-metrics`. Batches of a client request for which a cache tier was active and none was asked, by the rule that applied ([why no tier was asked](#why-no-tier-was-asked)). A batch is one send to providers: the first, each retry and each hedge; a write's broadcast and a cross-validated round go to several providers and are one batch each. `smartrouter_cache_requests_total` counts none of these. |
+| `smartrouter_cache_lookup_bypassed_total` | Counter | `spec`, `apiInterface`, `method`, `reason` | With `--additional-cache-metrics`. Batches of a client request for which a cache tier was active and none was asked, by the rule that applied ([why no tier was asked](#why-no-tier-was-asked)). A batch is one attempt to serve the request: the first, each retry and each hedge; a write's broadcast and a cross-validated round go to several providers and are one batch each. Its cache step runs before a provider is chosen for it, so a batch is counted even when it then finds no provider left and sends nothing. `smartrouter_cache_requests_total` counts none of these. |
 | `smartrouter_cache_lookup_results_total` | Counter | `spec`, `apiInterface`, `method`, `key`, `result` | With `--additional-cache-metrics`. Lookups on the primary tier, by the kind of key they used ([the kind of key](#the-kind-of-key)) and what they found ([what a lookup found](#what-a-lookup-found)). It splits the lookups `smartrouter_cache_requests_total{cache_tier="primary"}` counts and sums to it. |
-| `smartrouter_cache_misses_in_flight_total` | Counter | `spec`, `apiInterface`, `method` | With `--additional-cache-metrics`. Client requests whose primary lookup served nothing while another client request for the same cache entry was already on its way to a provider on this router. Once per client request, whatever its retries and hedges. The router sends each of them: this is what joining identical requests would not send. Counted on one router; identical requests that land on two routers of a deployment are not seen. |
+| `smartrouter_cache_misses_in_flight_total` | Counter | `spec`, `apiInterface`, `method` | With `--additional-cache-metrics`. Client requests that no cache tier served, their primary lookup and then the secondary tier where one is active, while another such request for the same cache entry had not ended on this router. A request the secondary tier served is not counted (`TestCacheDecisions_ServedBySecondaryIsNotInFlight`). Once per client request, whatever its retries and hedges. The router sends each of them: this is what joining identical requests would not send. Counted on one router; identical requests that land on two routers of a deployment are not seen. |
 | `smartrouter_cache_writes_total` | Counter | `spec`, `apiInterface`, `method`, `key`, `store` | With `--additional-cache-metrics`. Replies handed to the cache backend for writing, by the kind of key and by the store, which decides the entry's lifetime: `finalized` or `non_finalized`. Counted when the write is issued, whatever the backend then answers; the same writes `smartrouter_cache_entry_bytes` observes. A `key` of `final_block` under `store` `non_finalized` is a settled block that got the short lifetime: the batch also held a request that names no block, or the reply itself said it was not final. |
 | `smartrouter_cache_write_skipped_total` | Counter | `spec`, `apiInterface`, `method`, `reason` | Replies the router decided not to write to the cache, by reason ([why a reply was not written](#why-a-reply-was-not-written)). `reason` = `size` is always counted; every other reason is counted with `--additional-cache-metrics`. Same on the gRPC and RESP backends. With the flag, it and `smartrouter_cache_writes_total` count every write decision. |
 | `smartrouter_cache_entry_bytes` | Histogram | `spec`, `apiInterface`, `method` | Body size of every reply handed to the cache backend for writing, before the backend encodes it. Buckets 1 KiB to 64 MiB in steps of 4, so a 1 MiB cap is a bucket boundary. |
@@ -1069,16 +1069,19 @@ across `outcome`, where before `_failed_total` was a single series.
 
 ##### The additional cache series
 
-`--additional-cache-metrics` is off by default. With it the router exports the four families marked
-above, every `reason` of `smartrouter_cache_write_skipped_total`, and on the RESP backend the three
-`smartrouter_resp_cache_entry_*` families. Without it the router exports none of those series: of
-the five families it counts `smartrouter_cache_write_skipped_total{reason="size"}` alone
-(`TestCacheDecisionSeries_WithoutTheFlag`, `TestCacheDecisions_WithoutTheFlag`).
+`--additional-cache-metrics` is off by default. With it the router records what its cache step
+decided for each request: it exports the four families marked above, every `reason` of
+`smartrouter_cache_write_skipped_total`, and on the RESP backend the three
+`smartrouter_resp_cache_entry_*` families, and it writes the `cache` object on each request's
+`relay_end` ([RELAY-END-EVENT.md](RELAY-END-EVENT.md#cache)). Without it the router exports none of
+those series, writes no `cache` object and keeps no count of the requests in flight: of the five
+families it counts `smartrouter_cache_write_skipped_total{reason="size"}` alone
+(`TestCacheDecisionSeries_WithoutTheFlag`, `TestCacheDecisions_WithoutTheFlag`,
+`TestCacheDecisions_RecordedOnlyWithTheFlag`).
 
-The router decides the same either way, and `relay_end`'s `cache` object says what it decided for
-each request whether the flag is set or not ([RELAY-END-EVENT.md](RELAY-END-EVENT.md#cache)). The
-four sections below list the values of both. [How many series](#how-many-series) is what the flag
-costs.
+The router looks up, serves and writes the same either way. The four sections below list the values
+the series and the object share. The flag costs the series in [How many series](#how-many-series)
+and up to 157 bytes on each `relay_end` line.
 
 ##### Why no tier was asked
 
@@ -1176,7 +1179,10 @@ On a router run with `--additional-cache-metrics`:
   or was bypassed, so `cache_requests_total{cache_tier="primary"}` +
   `sum without (reason) (cache_lookup_bypassed_total)` counts its batches. A hit rate over that sum
   is the share of all batches the cache served; over `cache_requests_total` alone it is the share of
-  the batches that were allowed to ask.
+  the batches that were allowed to ask. A batch is counted when it reaches the cache step, which is
+  before a provider is chosen for it: one that then finds no provider left has looked up and sent
+  nothing. While a request's providers fail, its retries add lookups that find nothing with no send
+  behind them, and the hit rate falls (`TestCacheDecisions_ABatchThatSendsNothingStillLooksUp`).
 - **Write decisions.** A decision is made for each reply a provider gave without a relay error, a
   node error inside a normal reply included; for a cross-validated request, for its winner alone;
   and for each secondary-tier hit copied to the primary. A hedged request whose two providers both
@@ -1198,8 +1204,9 @@ For one method, on a router run with `--additional-cache-metrics`, in this order
 3. **Is its reply written?** `cache_write_skipped_total` by `reason` beside `cache_writes_total` by
    `key` and `store`. A method with lookups and no writes can never hit, and the reason names the
    rule to look at (`size`, `older_than_tip`, `empty_result`, `block_tag`).
-4. **Would joining identical requests help?** `cache_misses_in_flight_total` beside the primary
-   lookups that served nothing (`cache_requests_total` minus `cache_success_total`). The ratio is a
+4. **Would joining identical requests help?** `cache_misses_in_flight_total` beside the lookups
+   that no tier served: `cache_requests_total` minus `cache_success_total` on the primary tier, less
+   `cache_success_total{cache_tier="secondary"}` where a secondary tier is active. The ratio is a
    floor: a request that was retried missed more than once and is counted in flight once.
 5. **Would a longer lifetime help, and what would it cost?** `relay_end`'s `cache.key` gives the gap
    between a write and the next request for the same key
@@ -1244,8 +1251,9 @@ Without the flag a method of a listener holds at most one of the 87,
 > [SECONDARY-CACHE.md](SECONDARY-CACHE.md#reading-the-tier-per-request).
 >
 > For what the cache step decided on one request, read the `cache` object of its `relay_end`
-> event ([RELAY-END-EVENT.md](RELAY-END-EVENT.md#cache)): it is written with the request and
-> carries the label values of the decision counters above.
+> event ([RELAY-END-EVENT.md](RELAY-END-EVENT.md#cache)): a router run with
+> `--additional-cache-metrics` writes it with the request, and it carries the label values of the
+> decision counters above.
 
 #### RESP cache backend — `smartrouter_resp_cache_*`
 
