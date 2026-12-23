@@ -7877,10 +7877,12 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 	// W1, W2): it is the write's answer, and failing it here would turn a transaction that ran into an
 	// unknown outcome.
 	//
-	// Each of these readings decides which way the reply goes, and reads the body as it came, as the
-	// senders' verdict on a status that does not fail here does (routersession.ReadDecodedUnder). A
-	// body in a content coding is no JSON so read, so its 5xx fails here, and the client gets its
-	// answer from the failed-relay path (clientFacingFromProtocolError, rulebook Part I R-A, MAG-6466).
+	// Each of these readings decides which way the reply goes, and reads the node's text: the sender
+	// decoded a failed answer from its Content-Encoding before anything read it
+	// (routersession.HTTPDirectRPCResponse.DecodeAnswer). An answer it could not decode is
+	// still in its coding: no reading here takes it as the node's reply, so its 5xx fails here, and
+	// the client gets its answer from the failed-relay path, which does not forward a body it cannot
+	// read (clientFacingFromProtocolError, rulebook Part I R-A, MAG-6466).
 	statusCode := result.StatusCode
 	carriesNodeReply := result.IsNodeError && (result.IsOwnVerdict || rpcInterfaceMessages.ServerErrorIsNodeReply(statusCode, result.Reply.GetData()))
 	failsByStatus := (statusCode >= 500 && statusCode != http.StatusNotImplemented && !carriesNodeReply) || statusCode == 429
@@ -7934,7 +7936,7 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		relayResult.Unscored = result.Unscored
 		relayResult.ProviderInfo = result.ProviderInfo
 
-		return relayLatency, httpStatusRelayError(statusCode, result.Reply)
+		return relayLatency, httpStatusRelayErrorDecodedFrom(statusCode, result.Reply, result.UpstreamContentEncoding)
 	}
 
 	// A JSON-RPC null for a block named by its number may be this provider not holding a block the
@@ -9318,13 +9320,24 @@ func isUnscoredRelayOutcome(err error, relayResult *common.RelayResult) bool {
 // Retry-After attached, so errors.Is(err, common.StatusCodeError429) and common.RetryAfterFrom read
 // the same on the relay path as on every other transport.
 func httpStatusRelayError(statusCode int, reply *pairingtypes.RelayReply) error {
+	return httpStatusRelayErrorDecodedFrom(statusCode, reply, "")
+}
+
+// httpStatusRelayErrorDecodedFrom is httpStatusRelayError for a reply its sender decoded from the
+// Content-Encoding decodedFrom names (common.RelayResult.UpstreamContentEncoding): the reply no
+// longer names it, and the error keeps it for the log.
+func httpStatusRelayErrorDecodedFrom(statusCode int, reply *pairingtypes.RelayReply, decodedFrom string) error {
 	header := http.Header{}
 	if reply != nil {
 		for _, md := range reply.Metadata {
 			header.Add(md.Name, md.Value)
 		}
 	}
-	return routersession.NewHTTPStatusError(statusCode, "", header, reply.GetData())
+	httpErr := routersession.NewHTTPStatusError(statusCode, "", header, reply.GetData())
+	if httpErr.ContentEncoding == "" {
+		httpErr.ContentEncoding = decodedFrom
+	}
+	return httpErr
 }
 
 // identifiedNodeError reports whether a reply carries router-identified-node-error: the header says
