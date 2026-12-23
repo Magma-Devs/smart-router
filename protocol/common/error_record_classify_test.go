@@ -2,6 +2,7 @@ package common
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
@@ -78,7 +79,8 @@ func TestClassifyRecordKeepsTheLegacyFixturesVerdicts(t *testing.T) {
 	//
 	// The four NEAR fixtures carry the text the NEAR checker gives the router's rows, "Server error:
 	// UNKNOWN_BLOCK" (rpcInterfaceMessages.CheckNEARResponseError). A NEAR reply's record carries the
-	// same text: the JSON-RPC reader puts error.cause.name after the message (MAG-6509).
+	// same text: the JSON-RPC reader puts error.cause.name after the message (MAG-6509). So their
+	// records are read from the reply nearcore sends, through the reader (nearRecordOfLegacyFixture).
 	skipped := map[string]bool{
 		"rest_404_not_found": true,
 	}
@@ -89,11 +91,30 @@ func TestClassifyRecordKeepsTheLegacyFixturesVerdicts(t *testing.T) {
 		t.Run(fixture.Name, func(t *testing.T) {
 			family := chainFamilyFromString[fixture.ChainFamily]
 			record := recordOfLegacyFixture(fixture)
+			if family == ChainFamilyNEAR {
+				record = nearRecordOfLegacyFixture(t, fixture, record)
+			}
 			require.NotContains(t, record.Text, "HTTP "+strconv.Itoa(record.Status)+": ", "the record's text carries no status prefix")
 			got := ClassifyRecord(family, record)
 			require.Equal(t, fixture.ExpectedName, got.Name, "record %+v", record)
 		})
 	}
+}
+
+// nearRecordOfLegacyFixture is a NEAR fixture's record read from the reply nearcore sends for it,
+// through the JSON-RPC reader. nearcore names the error in error.cause.name and writes "Server error"
+// in error.message, so the record carries the fixture's text, "Server error: UNKNOWN_BLOCK", only
+// because the reader puts the name after the message (MAG-6509).
+func nearRecordOfLegacyFixture(t *testing.T, fixture errorFixture, fromText ErrorRecord) ErrorRecord {
+	t.Helper()
+	name, ok := strings.CutPrefix(fixture.ErrorMessage, "Server error: ")
+	require.True(t, ok, "a NEAR fixture carries the NEAR checker's text")
+	body := fmt.Sprintf(`{"jsonrpc":"2.0","error":{"name":"HANDLER_ERROR","cause":{"info":{},"name":%q},"code":%d,"message":"Server error"},"id":1}`, name, fixture.ErrorCode)
+	kind, records := ReadJSONRPCReply("jsonrpc", fromText.Status, []byte(body))
+	require.Equal(t, ReplyWellFormedError, kind)
+	require.Len(t, records, 1)
+	require.Equal(t, fromText.Text, records[0].Text, "the reader writes the text the NEAR checker gives the router's rows")
+	return records[0]
 }
 
 func TestClassifyRecord(t *testing.T) {
