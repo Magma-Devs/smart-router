@@ -364,8 +364,8 @@ type classifiedNodeError struct {
 
 func (e *classifiedNodeError) Unwrap() error { return e.error }
 
-// readableReply is a node's reply as the results manager reads it: under a 429, or a 5xx other than
-// a 501 (routersession.ReadDecodedUnder), decoded from the Content-Encoding its headers name
+// readableReply is a node's reply as the results manager reads it: under any status but a 2xx
+// (routersession.ReadDecodedUnder), decoded from the Content-Encoding its headers name
 // (routersession.ReadableBody, rulebook Part I R-A, MAG-6466) and masked, as the reply's own bytes
 // are when they are not in a coding (redactNodeReply in rpcsmartrouter). Under any other status its
 // bytes as they came, as before, as its sender read them.
@@ -432,9 +432,9 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 	// is not read again: the check walks the whole reply, and both ask the request's own rule about
 	// the same bytes (common.CleanReplyCheck).
 	//
-	// A reply under a 429, or a 5xx other than a 501, is read decoded from its Content-Encoding, as its
-	// sender read it (readableReply, MAG-6466): every reading of the reply below takes readable. The
-	// reply keeps its bytes.
+	// A reply under any status but a 2xx is read decoded from its Content-Encoding, as its sender read
+	// it (readableReply, MAG-6466): every reading of the reply below takes readable. The reply keeps
+	// its bytes.
 	readable := readableReply(response.RelayResult)
 	foundError, errorMessage := false, ""
 	if !response.RelayResult.ReplyCheckedClean() {

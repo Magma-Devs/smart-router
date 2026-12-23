@@ -1093,7 +1093,7 @@ tested in this order and the first that applies is the reason.
 | `cross_validation` | The request is cross-validated: it is answered by agreement between providers, never from the cache. |
 | `stateful` | The request is a write. |
 | `node_bound` | The method's answer belongs to the node that gave it: a filter id, a node's own accounts, its sync state. |
-| `never_cache` | A GraphQL root field or a gRPC method whose answer follows the server version of the provider that gave it, such as introspection or a transaction simulation. |
+| `never_cache` | A GraphQL root field or a gRPC method whose answer follows the server version of the provider that gave it, such as introspection or a transaction simulation, or a REST path whose answer a provider can get wrong in a way nothing in the reply shows, such as Tron's `/wallet/getaccountbalance`. |
 | `force_refresh` | The request carries `router-force-cache-refresh`. |
 | `node_steering` | The caller chose the node: `router-select-provider`, `router-stickiness` or `router-providers-block`. |
 | `cached_error_retry` | A retry after the cache answered an earlier batch of this request with a node error. |
@@ -1148,7 +1148,7 @@ tested in this order and the first that applies is the reason.
 | `degraded_extension` | a batch of the request went out without an extension the caller asked for. |
 | `stateful` | the request is a write. |
 | `node_bound` | the method's answer belongs to the node that gave it. |
-| `never_cache` | the GraphQL root field or gRPC method is never cached. |
+| `never_cache` | the GraphQL root field, gRPC method or REST path is never cached. |
 | `force_refresh` | the request carries `router-force-cache-refresh`. |
 | `node_pin` | the request is pinned to a node with `router-select-provider` or `router-stickiness`, and the answer is that node's view. |
 | `node_error` | it is a node error. |

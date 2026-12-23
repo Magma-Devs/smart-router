@@ -14,6 +14,10 @@ import "encoding/json"
 // synced yet was never blamed for it. The NEAR rows match the name, so the text is the message with
 // the name after it: "Server error: UNKNOWN_BLOCK". nearcore sends the same body under HTTP 200,
 // and under 422 for a height below its head; both reach this checker.
+//
+// This text is what the router's own NEAR rows (chainErrorMappings) read. The chain's spec rows read
+// the error record instead, and the JSON-RPC reader writes every cause name into it the same way
+// (common.ReadJSONRPCReply, MAG-6509), so a spec row's name needs no entry here.
 func (jm JsonrpcMessage) CheckNEARResponseError(data []byte, _ int) (bool, string) {
 	scan, err := scanJsonrpcEnvelope(data)
 	return classifyNEAREnvelope(scan, err, data, "JSON-RPC")
@@ -39,7 +43,7 @@ func classifyNEAREnvelope(scan jsonrpcScanResult, scanErr error, data []byte, ki
 		return true, message
 	}
 
-	// Only these exact cause names have NEAR rows. Other identifiers can match unrelated
+	// Only these exact cause names have router NEAR rows. Other identifiers can match unrelated
 	// text rules, including the HTTP/2 rate-limit signal ENHANCE_YOUR_CALM.
 	switch rpcError.Cause.Name {
 	case "UNKNOWN_BLOCK", "UNKNOWN_CHUNK", "INVALID_SHARD_ID", "NOT_SYNCED_YET":

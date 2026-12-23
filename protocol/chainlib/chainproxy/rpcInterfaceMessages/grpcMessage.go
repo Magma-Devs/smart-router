@@ -50,13 +50,13 @@ func (gm *GrpcMessage) GetRawRequestHash() ([]byte, error) {
 
 // CheckResponseError reports whether a gRPC reply is a node error. A status other than OK is one,
 // with no message: the sender reads the node's status message itself. The one exception is a
-// CosmWasm smart query whose contract run failed, whose message is the contract's text
-// (cosmWasmSmartQueryFailure). An OK reply is a success, unless it is a BroadcastTx reply refusing
+// contract query whose contract run failed, whose message is the contract's text
+// (contractQueryFailure). An OK reply is a success, unless it is a BroadcastTx reply refusing
 // the transaction (checkGRPCBroadcast, MAG-5323).
 func (jm GrpcMessage) CheckResponseError(data []byte, httpStatusCode int) (hasError bool, errorMessage string) {
 	// grpc status code different than OK or 0 is a node error.
 	if httpStatusCode != 0 && httpStatusCode != http.StatusOK {
-		if message, isContractQueryFailure := jm.cosmWasmSmartQueryFailure(data, httpStatusCode); isContractQueryFailure {
+		if message, isContractQueryFailure := jm.contractQueryFailure(data, httpStatusCode); isContractQueryFailure {
 			return true, message
 		}
 		return true, ""
@@ -79,20 +79,33 @@ func (jm GrpcMessage) CheckResponseError(data []byte, httpStatusCode int) (hasEr
 // cosmWasmSmartQueryMethod is wasmd's smart query on gRPC.
 const cosmWasmSmartQueryMethod = "cosmwasm.wasm.v1.Query/SmartContractState"
 
-// cosmWasmSmartQueryFailure writes a smart query's UNKNOWN status whose message is wasmd's error for
-// a contract run that failed (common.CosmWasmQueryFailure) as common.ContractQueryFailureMessage, so
-// the registry reads it as the contract's text and never as the node's. wasmd's errors register no
-// gRPC code, so they arrive as UNKNOWN. data is the router's rendering of the status
+// secretContractQueryMethod is Secret Network's contract query on gRPC.
+const secretContractQueryMethod = "secret.compute.v1beta1.Query/QuerySecretContract"
+
+// contractQueryFailure writes a contract query's UNKNOWN status whose message is the chain's error
+// for a contract run that failed as common.ContractQueryFailureMessage, so the registry reads it as
+// the contract's text and never as the node's: wasmd's on its smart query (common.CosmWasmQueryFailure)
+// and Secret Network's on its contract query (common.SecretContractQueryFailure). Neither registers a
+// gRPC code, so both arrive as UNKNOWN. data is the router's rendering of the status
 // (routersession.GRPCNodeErrorResponse). Any other method, status or message keeps the empty message,
 // and the sender reads the node's status message as before.
-func (jm GrpcMessage) cosmWasmSmartQueryFailure(data []byte, grpcCode int) (string, bool) {
-	if grpcCode != int(codes.Unknown) || strings.TrimPrefix(jm.Path, "/") != cosmWasmSmartQueryMethod {
+func (jm GrpcMessage) contractQueryFailure(data []byte, grpcCode int) (string, bool) {
+	if grpcCode != int(codes.Unknown) {
+		return "", false
+	}
+	var runFailed func(string) bool
+	switch strings.TrimPrefix(jm.Path, "/") {
+	case cosmWasmSmartQueryMethod:
+		runFailed = common.CosmWasmQueryFailure
+	case secretContractQueryMethod:
+		runFailed = common.SecretContractQueryFailure
+	default:
 		return "", false
 	}
 	var rendered struct {
 		ErrorMessage string `json:"error_message"`
 	}
-	if json.Unmarshal(data, &rendered) != nil || !common.CosmWasmQueryFailure(rendered.ErrorMessage) {
+	if json.Unmarshal(data, &rendered) != nil || !runFailed(rendered.ErrorMessage) {
 		return "", false
 	}
 	return common.ContractQueryFailureMessage(rendered.ErrorMessage), true

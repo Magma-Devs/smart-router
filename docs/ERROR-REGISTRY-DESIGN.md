@@ -831,7 +831,12 @@ wrote as its own error document (MAG-5417 for GraphQL, then the other interfaces
 list, a JSON-RPC or Tendermint RPC error object (alone or in a batch, inside a 2xx or under a 5xx
 the registry does not read as a gateway's), or a REST JSON body. Such a fault counts toward
 `--bench-after` only once another provider answers the same request, and not at all when none does
-(`readFaultHolder`); it is still retried and still lowers the provider's score. A not-found the
+(`readFaultHolder`). Another url of the same provider is not another provider: a provider is its
+configured name across all its urls, and its own answer settles none of its held faults. A fault
+held across a reset of its endpoint's health (a relay the endpoint served, an operator's reset, a
+passed verification, a probe's re-enable, a provider-relay connection re-established) does not
+count when the answer comes (`routersession.Endpoint.HeldStrike`). Such a fault is still retried
+and still lowers the provider's score. A not-found the
 not-found rule answers with (items 12 and 13 above) is such an answer, as data is: a read that ends
 on one, or goes on past one, counts the faults held for its other providers then, and any later one
 at once (MAG-6332). It is the not-found the relay processor counts, read by the verdict the read's
@@ -843,7 +848,8 @@ the request in its own error, so the rows can read the request's words in the re
 (`common.RequestCarriesNotFoundWords`). A batch is asked of
 another provider only when `--disable-batch-request-retry` is false. Counted at once, as before: a
 write, the router's own health check, a gRPC fault (an `INTERNAL` is reconciled per request by
-provider name instead, below), and a fault read from anything else (a page, a text body, a 502 or a
+provider name under the same two rules, `routersession.RequestEndpointHealth`), and a fault read
+from anything else (a page, a text body, a 502 or a
 504, a transport failure). Two more REST faults are held the same way (§9.6, MAG-5254): a read's 2xx
 that is not the node's answer, and a redirect the REST sender did not follow. A read whose failures
 are all held faults, those two included, makes one attempt past the retry budget, its deciding
@@ -985,24 +991,24 @@ router-made 500. It now skips a 5xx whose body is JSON and whose status the regi
 the old path: a gateway that failed may already have forwarded the request, so a write's outcome
 stays "unclear". Blame and retry are unchanged by this step — the status rows above still decide
 them. Since MAG-4481 a read that fails on that old path still reaches the client as the node's own
-status and body; only a write whose outcome is unclear gets the router's 500. A 5xx or a 429 the
-node sent in a content coding is decoded before it is classified and masked, by the senders and by
-the results manager alike; the router's decode of it is bounded at 1 MiB across its codings. A 4xx
-other than a 429, and a REST or GraphQL 501, which a relay does not fail on by its status, are
-classified from their bytes as they came, as before, since their reading decides whether the reply
-is served as the node's own; one in a lone `gzip` is inflated first, within 1 MiB
-(below). The client gets a failed relay's body decoded and masked, without a `Content-Encoding`,
-over HTTP as in a WebSocket frame. The readings that decide whether a 5xx is served as the node's
-own reply read the bytes as they came too. A coding the router does not know, on a body that is JSON
-as it came, is read as no coding. A 5xx whose body the router cannot decode (a coding it does not
-decode, a body that does not decode as its header says, one whose decode runs past 1 MiB) cannot be
-masked, so it is not forwarded: a request that no other upstream answered gets the router's 502. A
-429 is the exception: it goes back as the node's 429 with its `Retry-After` and no body. An answer
-under any status of 400 or more in a lone `gzip`, which the transport inflates before anything reads
-it, is inflated within the same 1 MiB, a 4xx included. One that runs past it is not read: a
-request that no other upstream answered gets the router's 502, but for a 429, which goes back as
-above. A failed answer forwarded over HTTP carries the node's
-`Retry-After` as it came (MAG-6466).
+status and body; only a write whose outcome is unclear gets the router's 500. A node's answer under
+any status but a 2xx, sent in a content coding, is decoded by its sender before anything reads it:
+the classification, the readings that decide whether the reply is served as the node's own, the
+write rules and the results manager all read the node's text, and the router's decode of it is
+bounded at 1 MiB across its codings. Every reply that forwards a node's answer sends it decoded,
+without a `Content-Encoding`: one served as the node's own reply (a 4xx, a REST or GraphQL 501, a
+5xx a chain's row claims) as one a failed relay forwards, over HTTP as in a WebSocket frame. A
+coding the router does not know, on a body that is JSON as it came, is read as no coding. An answer
+the router cannot decode (a coding it does not decode, a body that does not decode as its header
+says, one whose decode runs past 1 MiB) is never forwarded, and another upstream is asked: a request
+that no other upstream answered gets the router's 502. A write's copy so answered may have run, so a
+write no copy of which the router could read gets the router's unknown outcome. A 429 is the
+exception: it goes back as the node's 429 with its `Retry-After` and no body. An answer under any
+status of 400 or more in a lone `gzip`, which the transport inflates before anything reads it, is
+inflated within the same 1 MiB. One that runs past it is not read, with the same 502, but for a 429,
+which goes back as above. A lone `gzip` under a status below 400, a `3xx` included, is inflated by
+the transport as a success is, before its sender reads it, so the 1 MiB bound does not apply to it.
+A failed answer forwarded over HTTP carries the node's `Retry-After` as it came (MAG-6466).
 
 A `5xx` no status row names (`505`–`599`) stays on the old path, unless a chain's own row reads its
 body as the node's error (`common.ChainClaimsServerErrorReply`). The table's contract is
