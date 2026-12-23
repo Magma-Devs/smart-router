@@ -9,7 +9,6 @@ import (
 type QoSReport struct {
 	lastQoSReport           *pairingtypes.QualityOfServiceReport
 	lastReputationQoSReport *pairingtypes.QualityOfServiceReport
-	latencyScoreList        []float64
 	syncScoreSum            int64
 	totalSyncScore          int64
 	totalRelays             uint64

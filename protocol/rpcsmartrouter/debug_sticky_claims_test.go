@@ -100,7 +100,7 @@ func stickyRequest(t *testing.T, csm *routersession.ConsumerSessionManager, stic
 	sessions, err := csm.GetSessions(context.Background(), 1, 10, routersession.NewUsedProviders(nil), spectypes.LATEST_BLOCK, "", nil, common.NO_STATE, 0, stickyID, "")
 	require.NoError(t, err)
 	for _, session := range sessions {
-		require.NoError(t, csm.OnSessionDone(session.Session, spectypes.LATEST_BLOCK, 10, time.Millisecond, time.Millisecond, 1, 1, 1, false, nil))
+		require.NoError(t, csm.OnSessionDone(session.Session, spectypes.LATEST_BLOCK, 10, time.Millisecond, 1, 1, 1, false, nil))
 	}
 }
 

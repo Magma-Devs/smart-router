@@ -4733,7 +4733,6 @@ func (csm *ConsumerSessionManager) OnSessionDone(
 	latestServicedBlock int64,
 	specComputeUnits uint64,
 	currentLatency time.Duration,
-	expectedLatency time.Duration,
 	syncGap int64,
 	numOfProviders int,
 	providersCount uint64,
@@ -4787,7 +4786,7 @@ func (csm *ConsumerSessionManager) OnSessionDone(
 	consumerSession.ConsecutiveErrors = []error{}
 	consumerSession.LatestBlock = latestServicedBlock // update latest serviced block
 	// calculate QoS - syncGap is the difference between expected and actual block height (0 if not tracked)
-	csm.qosManager.CalculateQoS(csm.atomicReadCurrentEpoch(), consumerSession.SessionId, consumerSession.Parent.PublicAddress, currentLatency, expectedLatency, syncGap, numOfProviders, int64(providersCount))
+	csm.qosManager.CalculateQoS(csm.atomicReadCurrentEpoch(), consumerSession.SessionId, consumerSession.Parent.PublicAddress, syncGap, numOfProviders, int64(providersCount))
 	if !isHangingApi {
 		// Append relay data only for non-hanging apis. Two composed fixes:
 		//

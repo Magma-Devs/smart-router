@@ -59,7 +59,7 @@ func retiredSessionCapacityRecovers(t *testing.T, sessionLimit int) {
 		require.NoError(t, err, "retiring session %d", retired)
 		for _, info := range sessions {
 			require.NoError(t, csm.OnSessionDone(info.Session, servicedBlockNumber, cuForFirstRequest,
-				time.Millisecond, info.Session.CalculateExpectedLatency(2*time.Millisecond), 1, 1, 1, false, nil))
+				time.Millisecond, 1, 1, 1, false, nil))
 		}
 		endpoint.ResetHealth() // the success above, as the relay path would apply it
 
@@ -132,7 +132,7 @@ func TestRetiredSessionsNeverExhaustTheCeiling(t *testing.T) {
 		require.NoError(t, err, "retiring session %d", retired)
 		for _, info := range sessions {
 			require.NoError(t, csm.OnSessionDone(info.Session, servicedBlockNumber, cuForFirstRequest,
-				time.Millisecond, info.Session.CalculateExpectedLatency(2*time.Millisecond), 1, 1, 1, false, nil))
+				time.Millisecond, 1, 1, 1, false, nil))
 		}
 		endpoint.ResetHealth() // the success above, as the relay path would apply it
 
@@ -202,7 +202,7 @@ func TestReclaimedSessionLeavesNoQoSReportBehind(t *testing.T) {
 		require.NoError(t, err, "round %d", round)
 		for _, info := range sessions {
 			require.NoError(t, csm.OnSessionDone(info.Session, servicedBlockNumber, cuForFirstRequest,
-				time.Millisecond, info.Session.CalculateExpectedLatency(2*time.Millisecond), 1, 1, 1, false, nil))
+				time.Millisecond, 1, 1, 1, false, nil))
 		}
 		endpoint.ResetHealth()
 

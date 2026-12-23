@@ -4782,8 +4782,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 					singleConsumerSession,
 					latestBlock, // latestServicedBlock
 					chainlib.GetComputeUnits(protocolMessage), // specComputeUnits
-					relayLatency, // currentLatency
-					singleConsumerSession.CalculateExpectedLatency(relayTimeout), // expectedLatency
+					relayLatency,        // currentLatency
 					syncGap,             // Real syncGap (detect lagging endpoints)
 					numSessions,         // numOfEndpoints (int)
 					uint64(numSessions), // providersCount (uint64)
@@ -8108,17 +8107,14 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 // attemptClocks returns a direct relay's window and its attempt budget, how long one attempt may
 // live.
 //
-// The window is chainlib.GetRelayTimeout's, as it always was on the send path. The session's
-// expected latency (CalculateExpectedLatency, half the window) and the gRPC reflection pre-check in
-// relayInnerDirect read it.
+// The window is chainlib.GetRelayTimeout's. The gRPC reflection pre-check in relayInnerDirect reads it.
 //
 // The attempt budget is the processing budget from GetProcessingTimeout, the one the state machine
 // runs on, except for a copy of a write. That copy gets common.WriteCopyBudget, computed from the
 // state machine's window and that budget, so a silent node no longer holds the caller for the whole
 // processing budget (MAG-4067). The state machine's window is GetProcessingTimeout's, not the one
 // above: it pins Sui's gRPC ExecuteTransaction at 80s, so those copies keep 80s instead of the
-// floor. The pin reaches nothing else here: a Sui execute's latency is scored, and its pre-check
-// bounded, by the same window as before.
+// floor. The pin reaches nothing else here: a Sui execute's pre-check is bounded by the window.
 //
 // A copy that never answers ends at its attempt budget plus the url's own timeout
 // (LowerContextTimeoutWithDuration), counted from after any gRPC reflection pre-check.

@@ -49,7 +49,7 @@ func servedBy(t *testing.T, csm *ConsumerSessionManager, blocked []string) (stri
 	require.Len(t, css, 1)
 	for providerAddress, sessionInfo := range css {
 		// Release so the next selection starts from the same healthy pool.
-		require.NoError(t, csm.OnSessionDone(sessionInfo.Session, servicedBlockNumber, cuForFirstRequest, time.Millisecond, time.Millisecond, 1, 1, 1, false, nil))
+		require.NoError(t, csm.OnSessionDone(sessionInfo.Session, servicedBlockNumber, cuForFirstRequest, time.Millisecond, 1, 1, 1, false, nil))
 		return providerAddress, nil
 	}
 	return "", nil
