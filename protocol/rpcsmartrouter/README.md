@@ -599,8 +599,11 @@ inlinable no-op call and nothing else.
 ### Extensions no node offers
 
 A caller asks for an extension, such as `archive`, with the `router-extension` request header
-(comma-separated for several). When no node on the router offers one it asked for, the request is
-still served, from a node without it, and the reply says so. So does the reply to a request that
+(comma-separated for several, in upper or lower case). `router-extension: none` asks for none: the
+router does not add `archive` to an old-block read, any node can answer it, and its answer is cached
+apart from the answers to requests without the header. When no node on the router offers an extension
+the caller asked for, the request is still served, from a node without it, and the reply says so. So
+does the reply to a request that
 holds a write, which takes no extension, named or added by the router: extensions describe the blocks
 a request reads, and a write reads none.
 

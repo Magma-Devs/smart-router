@@ -109,7 +109,7 @@ const (
 	// these headers need to be lowercase
 	BLOCK_PROVIDERS_ADDRESSES_HEADER_NAME = "router-providers-block"
 	RELAY_TIMEOUT_HEADER_NAME             = "router-relay-timeout"
-	EXTENSION_OVERRIDE_HEADER_NAME        = "router-extension"
+	EXTENSION_OVERRIDE_HEADER_NAME        = "router-extension" // RequestedExtensionNames reads its value
 	FORCE_CACHE_REFRESH_HEADER_NAME       = "router-force-cache-refresh"
 	DEBUG_RELAY                           = "router-debug-relay"
 	LB_UNIQUE_ID_HEADER                   = "router-lb-unique-id"
