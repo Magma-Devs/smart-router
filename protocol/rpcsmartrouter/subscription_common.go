@@ -1037,6 +1037,17 @@ type missedWalk struct {
 	used    int
 	lastURL string
 	lastErr error
+	// sent is the replacement's relay record: its last attempt that reached an upstream, and how
+	// many did, as a client's walk records its own (chainlib.SubscriptionUpstream). A client that
+	// takes the walk over takes it into its own record (takeOver), so its relay_end names the
+	// attempt whose error it may be given and counts the tries its walk went on from (MAG-6553).
+	sent chainlib.SubscriptionUpstreamRecord
+}
+
+// takeOver is the client on ctx taking missed over: the replacement's attempts that reached an
+// upstream become its relay record's, as earlier tries of its own walk would be.
+func (missed *missedWalk) takeOver(ctx context.Context) {
+	chainlib.SubscriptionUpstreamFrom(ctx).TookOver(missed.sent)
 }
 
 // failed records an attempt that failed on url with err. The failed attempt before it, if any, was

@@ -329,6 +329,15 @@ var declaredDifferences = withDeclaredGroups(map[string]string{
 	"FVMT jsonrpc: spec row evm.value_exceeds_supply gives class C2/invalid where the EVM family gives NODE_INTERNAL_ERROR (for example":                                         lotusMpoolRefusalDifference,
 	"FVMT jsonrpc: spec row evm.value_exceeds_supply gives class C2/invalid where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                                   lotusMpoolRefusalDifference,
 	"FVMT jsonrpc: spec row evm.value_exceeds_supply gives class C2/invalid where the EVM family gives UNKNOWN_ERROR (for example":                                               lotusMpoolRefusalDifference,
+
+	"MULTIVERSX rest: spec row multiversx.tx_invalid_address gives USER_INVALID_ADDRESS where the MultiversX family gives USER_INVALID_REQUEST (for example":             multiversxSendRefusalDifference,
+	"MULTIVERSX rest: spec row multiversx.tx_invalid_signature_hex gives USER_INVALID_HEX where the MultiversX family gives USER_INVALID_REQUEST (for example":           multiversxSendRefusalDifference,
+	"MULTIVERSX rest: spec row multiversx.tx_malformed_body gives USER_PARSE_ERROR where the MultiversX family gives USER_INVALID_REQUEST (for example":                  multiversxSendRefusalDifference,
+	"MULTIVERSX rest: spec row multiversx.tx_missing_chain_id_or_version gives USER_INVALID_PARAMS where the MultiversX family gives USER_INVALID_REQUEST (for example":  multiversxSendRefusalDifference,
+	"MULTIVERSXT rest: spec row multiversx.tx_invalid_address gives USER_INVALID_ADDRESS where the MultiversX family gives USER_INVALID_REQUEST (for example":            multiversxSendRefusalDifference,
+	"MULTIVERSXT rest: spec row multiversx.tx_invalid_signature_hex gives USER_INVALID_HEX where the MultiversX family gives USER_INVALID_REQUEST (for example":          multiversxSendRefusalDifference,
+	"MULTIVERSXT rest: spec row multiversx.tx_malformed_body gives USER_PARSE_ERROR where the MultiversX family gives USER_INVALID_REQUEST (for example":                 multiversxSendRefusalDifference,
+	"MULTIVERSXT rest: spec row multiversx.tx_missing_chain_id_or_version gives USER_INVALID_PARAMS where the MultiversX family gives USER_INVALID_REQUEST (for example": multiversxSendRefusalDifference,
 }, declaredGroups...)
 
 // blockfrostNotFoundDifference is lava-specs #246's: CARDANO, and CARDANOT through its import, read
@@ -454,6 +463,16 @@ const lotusModuleDisabledDifference = "lava-specs #241: a Lotus node with its Et
 // at stage all.
 const lotusMpoolRefusalDifference = "lava-specs #241: Lotus's message pool refusal of a pushed message gets the verdict " +
 	"its source gives it instead of the EVM family's fallback; the router acts on it from stage all on"
+
+// multiversxSendRefusalDifference is lava-specs #343's: MULTIVERSX, and MULTIVERSXT through its import,
+// read the MultiversX gateway's 400 refusals of POST /transaction/send by what they refuse, where the
+// MultiversX family reads any 400 as USER_INVALID_REQUEST. The refusals are mx-chain-proxy-go's field
+// checks: a body that doesn't decode is USER_PARSE_ERROR, a bad sender, receiver or guardian address
+// USER_INVALID_ADDRESS, a signature that isn't hex USER_INVALID_HEX, and a missing chainID or version
+// USER_INVALID_PARAMS. Each row pins the gateway's 400, so the check builds no other status for it.
+// POST /transaction/send is a write, so the router acts on the rows only at stage all.
+const multiversxSendRefusalDifference = "lava-specs #343: the MultiversX gateway's 400 refusal of a send gets the verdict " +
+	"naming what it refused instead of USER_INVALID_REQUEST; the router acts on it from stage all on"
 
 // declaredGroup declares the same lines on each of its chains: each line, after a chain's name, is a
 // declaredDifferences key, with its reason. It is for the rows a root's section gives every chain
