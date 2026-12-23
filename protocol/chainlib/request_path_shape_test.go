@@ -40,7 +40,7 @@ var ambiguousRESTPaths = []string{
 	"/cosmos/base/tendermint/v1beta1/blocks\\latest",
 }
 
-// MAG-5699: a REST path with a segment the router does not read as one path (common.AmbiguousRequestPath)
+// A REST path with a segment the router does not read as one path (common.AmbiguousRequestPath)
 // is refused by the parser as a path it cannot read, and the listener answers 400 REQUEST_REFUSED
 // before any provider is asked. A plain dot segment is still read, resolved.
 func TestRESTParser_APathWithAnAmbiguousSegmentIsRefused(t *testing.T) {
@@ -108,7 +108,7 @@ func newCosmosHubTendermintParser(t *testing.T) ChainParser {
 	return chainParser
 }
 
-// MAG-5699: a Tendermint RPC GET is refused on the same rule, 400 REQUEST_REFUSED under id -1.
+// A Tendermint RPC GET is refused on the same rule, 400 REQUEST_REFUSED under id -1.
 func TestTendermintURI_APathWithAnAmbiguousSegmentIsRefused(t *testing.T) {
 	chainParser := newCosmosHubTendermintParser(t)
 	for _, path := range ambiguousTendermintURIPaths {
@@ -138,7 +138,7 @@ func TestTendermintURI_APathWithAnAmbiguousSegmentIsRefused(t *testing.T) {
 	}
 }
 
-// MAG-5699: a Tendermint RPC GET sent with more than one leading slash is read as a path, the first
+// A Tendermint RPC GET sent with more than one leading slash is read as a path, the first
 // segment included: its dot segments are resolved like any others, and the method the router reads is
 // the path the message carries to the sender, under the node url's own path.
 func TestTendermintURI_LeadingSlashesLeadAPath(t *testing.T) {
@@ -205,7 +205,7 @@ func TestTendermintURI_LeadingSlashesLeadAPath(t *testing.T) {
 	require.Equal(t, []string{"block block?height=5", "block block?height=5", "block block?height=5"}, carried)
 }
 
-// MAG-5699: an HTTP reply header holds the bytes of one field value. A value with a control character
+// An HTTP reply header holds the bytes of one field value. A value with a control character
 // goes with each of those bytes, and each "%", percent-encoded; any other value goes as it is.
 func TestSendableHTTPValue(t *testing.T) {
 	for value, want := range map[string]string{
@@ -226,7 +226,7 @@ func TestSendableHTTPValue(t *testing.T) {
 	}
 }
 
-// MAG-5699: the reply headers the HTTP listeners write hold no control character a relay result's
+// The reply headers the HTTP listeners write hold no control character a relay result's
 // metadata carried, on the wire: the header block's lines hold none, and the value arrives encoded.
 func TestHTTPListenerReplyHeaders_HoldNoControlCharacter(t *testing.T) {
 	if !rand.Initialized() {

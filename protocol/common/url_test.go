@@ -219,7 +219,7 @@ func TestJoinURLPath(t *testing.T) {
 			description: "some servers split on ; as well as &",
 		},
 		{
-			name:        "a pair whose base name the base URL's query sets is left out (MAG-5699)",
+			name:        "a pair whose base name the base URL's query sets is left out",
 			base:        "https://gateway.example/v1?network=mainnet",
 			path:        "/x?network[]=testnet&network.id=testnet&Network%5B0%5D=testnet&height=5",
 			wantURL:     "https://gateway.example/v1/x?network=mainnet&height=5",
@@ -591,7 +591,7 @@ func TestNodeUrlRequestURL(t *testing.T) {
 			description: "no path is not the root path",
 		},
 		{
-			name:        "a pair whose base name the auth-query sets is left out (MAG-5699)",
+			name:        "a pair whose base name the auth-query sets is left out",
 			path:        "/cosmos/bank/v1beta1/params?apikey[]=other&Tenant.id=other&height=5",
 			wantURL:     "https://gateway.example/v1/cosmos/bank/v1beta1/params?network=mainnet&height=5",
 			wantSent:    "https://gateway.example/v1/cosmos/bank/v1beta1/params?network=mainnet&height=5&apikey=OPERATOR;tenant=ops",
@@ -695,7 +695,7 @@ func TestResolveDotSegments(t *testing.T) {
 }
 
 // TestAmbiguousRequestPath pins which decoded request paths, as url.URL.Path holds them, the parsers
-// refuse (MAG-5699): a segment with a backslash, or a segment that is not itself "." or ".." but holds
+// refuse: a segment with a backslash, or a segment that is not itself "." or ".." but holds
 // one once its ";" parameters are dropped or once it is decoded one more time. A plain dot segment,
 // which the join resolves, and every other path are read as they are.
 func TestAmbiguousRequestPath(t *testing.T) {

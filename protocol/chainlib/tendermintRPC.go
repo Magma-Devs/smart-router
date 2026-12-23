@@ -111,8 +111,7 @@ func (apip *TendermintChainParser) ParseMsg(urlPath string, data []byte, connect
 		// assuming URI
 		// The path is read with one leading "/", however many the client sent, so its first segment is
 		// a path segment ("//x/..." and "x:..." read as a host and a scheme otherwise). The method, the
-		// segment check and the path the message carries to the sender are all read off that one path
-		// (MAG-5699).
+		// segment check and the path the message carries to the sender are all read off that one path.
 		urlObj, err := url.Parse(common.CollapseLeadingSlashes(urlPath))
 		if err != nil {
 			// A path the router cannot read (an invalid percent-escape) is the caller's request, refused

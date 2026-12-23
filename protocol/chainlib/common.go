@@ -345,7 +345,7 @@ func addHeadersAndSendBytes(c *fiber.Ctx, metaData []pairingtypes.Metadata, data
 // sendableHTTPValue is value as an HTTP reply header carries it: a value with a control character (a
 // C0 byte, HTAB included, or DEL) goes with each of those bytes, and each "%", percent-encoded, as
 // sendableGrpcValue sends a gRPC one, so the header holds the bytes of one field value. A value
-// without one goes as it is (MAG-5699).
+// without one goes as it is.
 func sendableHTTPValue(value string) string {
 	isControl := func(c byte) bool { return c < 0x20 || c == 0x7f }
 	for i := 0; i < len(value); i++ {

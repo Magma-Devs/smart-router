@@ -82,7 +82,7 @@ var ErrRESTRequestPathUnreadable = errors.New("the request path cannot be read")
 // the router does not read as one path (common.AmbiguousRequestPath): a backslash, or a segment that is
 // "." or ".." only once its ";" parameters are dropped or once it is decoded one more time. The parser
 // wraps it in ErrRESTRequestPathUnreadable, so the listener refuses it as it refuses any path it cannot
-// read: 400, REQUEST_REFUSED, before any provider is asked (MAG-5699).
+// read: 400, REQUEST_REFUSED, before any provider is asked.
 var ErrRequestPathAmbiguous = errors.New("the request path has a segment the router does not read as one path")
 
 // requestPathRefusal is the error a parser returns for a decoded request path the router refuses, or

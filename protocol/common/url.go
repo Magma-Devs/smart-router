@@ -28,7 +28,7 @@ const UnixSocketPrefix = "unix:"
 //
 // The query goes after the base URL's own query, which stays as configured: a pair whose name the
 // base URL's query already sets is left out, and so is one whose name starts with such a name
-// followed by "[" or "." (reservedQueryName, MAG-5699). The path goes as the caller wrote it: it is
+// followed by "[" or "." (reservedQueryName). The path goes as the caller wrote it: it is
 // not decoded and encoded again, so an encoded slash ("%2F", either case) reaches the node as "%2F",
 // inside its segment (rulebook Part V §2.2, MAG-5259). A path the join changes, one whose dot segments
 // it resolves, goes decoded and encoded afresh. So does a path Go would not send as written (a
@@ -47,7 +47,7 @@ func JoinURLPath(base, path string) (string, error) {
 // the node url's own path and the query after the node url's own, as JoinURLPath joins them, and
 // without the pairs the auth-query's names reserve (reservedQueryName). AddAuthPath adds the
 // auth-query itself when the request is sent, so a node url's parameters go as configured whatever
-// the request's query repeats (MAG-5699).
+// the request's query repeats.
 func (nu *NodeUrl) RequestURL(path string) (string, error) {
 	if nu == nil {
 		return "", errors.New("no node url")
@@ -328,7 +328,7 @@ func isQuerySeparator(r rune) bool { return r == '&' || r == ';' }
 // reservedQueryName reports whether name, a pair's name as queryName reads it, is in names, or a base
 // of it is: the name up to one of its "[" or "." characters. Servers that read nested or array
 // parameters read "key[]", "key[0]" and "key.sub" as the parameter "key", so a pair named that way is
-// left out where "key" is (MAG-5699). A name with no base in names stays, a dotted one included:
+// left out where "key" is. A name with no base in names stays, a dotted one included:
 // Cosmos's "pagination.limit" goes as the caller wrote it unless "pagination" is set.
 func reservedQueryName(names map[string]bool, name string) bool {
 	if names[name] {
@@ -343,7 +343,7 @@ func reservedQueryName(names map[string]bool, name string) bool {
 }
 
 // AmbiguousRequestPath reports whether path, a decoded request path as url.URL.Path holds it, has a
-// segment the router refuses rather than relays (MAG-5699): one that holds a backslash, or that is
+// segment the router refuses rather than relays: one that holds a backslash, or that is
 // not itself "." or ".." but holds a "." or ".." segment once it is cut at its first ";" or NUL
 // ("..;x", "..\x00x"), or once it is decoded one more time (".%2e", "%2E", "..%2Fx"). The second
 // decoding is lenient, as some servers' is: each valid escape is decoded and a "%" that starts none
