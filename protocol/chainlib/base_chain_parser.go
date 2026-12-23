@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -162,8 +163,13 @@ func (bcp *BaseChainParser) HandleHeaders(metadata []pairingtypes.Metadata, apiC
 		if headerDirective.Kind == headersDirection || headerDirective.Kind == spectypes.Header_pass_both {
 			retMetadata = append(retMetadata, header)
 			if headerDirective.FunctionTag == spectypes.FUNCTION_TAG_SET_LATEST_IN_METADATA {
-				// this header sets the latest requested block
+				// This header names the block the request asks for. A height of 0 names none: the
+				// node answers from its latest block, as it does without the header, so the request
+				// is read as one without it (MAG-6712).
 				overwriteRequestedBlock = header.Value
+				if height, err := strconv.ParseInt(header.Value, 10, 64); err == nil && height == 0 {
+					overwriteRequestedBlock = ""
+				}
 			}
 		}
 	}
