@@ -548,6 +548,30 @@ On a primary-cache hit, `Provider-Latest-Block` is read from the stored reply, s
 the writing router's bounded value rather than the node's raw claim at write time: for a
 node that was ahead of that router's tip, the header reads the tip.
 
+### One request, one key
+
+An entry is found by a hash of the request and the block it reads. The hash reads the question,
+not how the caller wrote it down:
+
+- The JSON-RPC `id` is left out.
+- On JSON-RPC and Tendermint RPC the request is read in one layout: no whitespace between
+  tokens, and each object's members in the order of their names. Two client libraries that
+  order the members of a call differently, or indent it, ask the same question and find the
+  same entry. The request a node receives is the one the caller sent.
+
+Everything else is read as written. `"0xAB"` and `"0xab"`, `1` and `1.0`, the order of an array
+and the order of the calls in a batch are different requests: whether two such spellings mean
+the same thing is the node's reading, not the router's. A request the layout cannot be applied
+to keeps the hash of its own bytes: one that is not valid JSON, one with an object that repeats
+a member name (case ignored), one with a member name written with an escape or a byte outside
+printable ASCII, and one nested deeper than 16 levels. A REST body, a gRPC message and a GraphQL
+query are hashed as their bytes.
+
+Routers that share a keyspace must build the key the same way. A router that reads the layout
+and one that does not find each other's entries only for a request already written in that
+layout; for any other request each writes and reads entries of its own. The same holds between
+a router and the store of its [secondary cache](SECONDARY-CACHE.md).
+
 ## Flush semantics
 
 The router's `/debug/reset-all` flushes the RESP backend **prefix-scoped**: `SCAN` over

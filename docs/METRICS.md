@@ -1180,8 +1180,12 @@ A lookup cannot tell an entry that expired from one that was evicted or never wr
 | `latest` | The chain tip the router knew when it parsed the request. | The entry is found only by requests parsed at the same tip: every new block starts over. |
 | `tag` | A block tag other than `latest`: `earliest`, `pending`, `safe`, `finalized`. | The router writes no entry (`reason` `block_tag`), so no lookup is served. |
 
-The hash is of the request as the client wrote it, with a JSON-RPC `id` set aside. The same call
-written with another member order, spacing or letter case has another hash and another entry.
+The hash reads the question and not how the client laid it out: a JSON-RPC `id` is set aside,
+and a JSON-RPC or Tendermint RPC request is read without the whitespace between its tokens and
+with each object's members in name order
+([One request, one key](RESP-CACHE.md#one-request-one-key)). Every token is read as written, so
+the same call with another letter case (`0X64` for `0x64`) or another number spelling has
+another hash and another entry.
 
 ##### Why a reply was not written
 
