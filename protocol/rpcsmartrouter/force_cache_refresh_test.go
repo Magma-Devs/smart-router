@@ -23,8 +23,7 @@ const cacheWriteMargin = 300 * time.Millisecond
 // carrying router-force-cache-refresh skips the cache lookup AND the write, so its answer reaches
 // the caller and nobody else. The cache here answers every lookup, so a refresh that read it would
 // get the cache's answer, and it counts writes, so a refresh that wrote would show up. The control
-// is an exclusion list, which skips the read but is written (MAG-3520; a pin is no longer written,
-// MAG-5249): same harness, opposite write outcome.
+// is a plain request that finds nothing in the cache: same harness, opposite write outcome.
 func TestForceCacheRefreshNeitherReadsNorWritesTheCache(t *testing.T) {
 	rand.InitRandomSeed()
 	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
@@ -35,34 +34,41 @@ func TestForceCacheRefreshNeitherReadsNorWritesTheCache(t *testing.T) {
 	cases := []struct {
 		name       string
 		directives map[string]string
-		wantSets   int64
+		// plain is a request that reads the cache, finds nothing, and leaves its answer there.
+		plain bool
 	}{
-		{name: "a refresh is not written", directives: map[string]string{common.FORCE_CACHE_REFRESH_HEADER_NAME: "true"}, wantSets: 0},
+		{name: "a refresh is not written", directives: map[string]string{common.FORCE_CACHE_REFRESH_HEADER_NAME: "true"}},
 		// The header's presence decides, not its value (HandleDirectiveHeadersForMessage).
-		{name: "a refresh sent as false is not written either", directives: map[string]string{common.FORCE_CACHE_REFRESH_HEADER_NAME: "false"}, wantSets: 0},
+		{name: "a refresh sent as false is not written either", directives: map[string]string{common.FORCE_CACHE_REFRESH_HEADER_NAME: "false"}},
 		{name: "a refresh next to an exclusion is not written", directives: map[string]string{
 			common.FORCE_CACHE_REFRESH_HEADER_NAME:       "true",
 			common.BLOCK_PROVIDERS_ADDRESSES_HEADER_NAME: "peer",
-		}, wantSets: 0},
-		{name: "control: an exclusion alone is written", directives: map[string]string{common.BLOCK_PROVIDERS_ADDRESSES_HEADER_NAME: "peer"}, wantSets: 1},
+		}},
+		{name: "control: a plain request is written", plain: true},
 	}
 	for _, tier := range []string{"primary", "secondary"} {
 		for _, tc := range cases {
 			t.Run(tier+"/"+tc.name, func(t *testing.T) {
 				hits, server := newRefusalTestServer(t, chainParser, logs, answer, answer)
-				primary := &hitCountingCache{}
+				primary := &hitCountingCache{empty: tc.plain}
 				var secondary *hitCountingCache
 				server.cache = primary
 				if tier == "secondary" {
 					// The primary still has to be there: a write always goes to it, and a
 					// secondary hit is backfilled into it.
-					secondary = &hitCountingCache{}
+					secondary = &hitCountingCache{empty: tc.plain}
 					server.secondaryCache = secondary
 				}
 
 				result := sendSteeredRequest(t, chainParser, server, tc.directives)
 				require.Equal(t, [2]int64{1, 0}, loadRefusalHits(hits), "requests per upstream [refuser, peer]")
 				require.Contains(t, string(result.Reply.Data), "0x5ee", "the answer is the node's, not the cache's")
+				if tc.plain {
+					require.Equal(t, int64(1), primary.gets.Load(), "a plain request reads the primary cache")
+					require.Eventually(t, func() bool { return primary.sets.Load() == 1 }, 5*time.Second, 10*time.Millisecond,
+						"the harness writes an answer the request is allowed to leave in the cache")
+					return
+				}
 				require.Zero(t, primary.gets.Load(), "the primary cache is never read")
 				require.Equal(t, common.CacheOutcomeSkipped, result.CacheLookup.PrimaryOutcome)
 				if secondary != nil {
@@ -70,11 +76,6 @@ func TestForceCacheRefreshNeitherReadsNorWritesTheCache(t *testing.T) {
 					require.Equal(t, common.CacheOutcomeSkipped, result.CacheLookup.SecondaryOutcome)
 				}
 
-				if tc.wantSets > 0 {
-					require.Eventually(t, func() bool { return primary.sets.Load() == tc.wantSets }, 5*time.Second, 10*time.Millisecond,
-						"the harness writes an answer the request is allowed to leave in the cache")
-					return
-				}
 				time.Sleep(cacheWriteMargin)
 				require.Zero(t, primary.sets.Load(), "a refresh's answer is never written to the cache")
 			})

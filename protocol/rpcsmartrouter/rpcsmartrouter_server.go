@@ -6538,7 +6538,7 @@ func unverifiedURL(endpoint *routersession.Endpoint) bool {
 // - Quorum is enabled (quorum requires fresh endpoint validation)
 // - Request is stateful or node-bound, or its GraphQL field, gRPC method or REST path is on a never-cache list (cacheExclusionReason)
 // - Request carries router-force-cache-refresh, which neither reads nor writes the cache
-// - Request is pinned to a node by router-select-provider or router-stickiness (nodePinDirective)
+// - Request chose its node with router-select-provider, router-stickiness or router-providers-block (nodeSteeringDirective)
 // - Response is a node error, or a batch with a failed element (HasFailedBatchElement)
 // - Response body is larger than cacheMaxEntryBytes (--cache-max-entry-bytes)
 // - Requested block is NOT_APPLICABLE
@@ -6598,16 +6598,16 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 		return
 	}
 
-	// A pinned request is answered by the node it is pinned to, never from the cache, and its
-	// answer stays with it: it is one node's view, which the caller asked for, not the chain's
-	// (MAG-5249; nodePinDirective). An exclusion list is not a pin and its answer is written.
-	if pin := nodePinDirective(protocolMessage); pin != "" {
-		utils.FormatDebug("cache write skipped: the request is pinned to a node",
+	// A request that chose its node is answered by a node the caller allows, never from the cache,
+	// and its answer stays with it: it is that node's view, which the caller asked for, not the
+	// chain's (MAG-5249, MAG-6688; nodeSteeringDirective).
+	if directive := nodeSteeringDirective(protocolMessage); directive != "" {
+		utils.FormatDebug("cache write skipped: the caller chose the node",
 			utils.LogAttr("api", protocolMessage.GetApi().Name),
-			utils.LogAttr("directive", pin),
+			utils.LogAttr("directive", directive),
 			utils.LogAttr("GUID", ctx),
 		)
-		rpcss.cacheWriteSkipped(protocolMessage, relayResult, common.CacheWriteSkipNodePin)
+		rpcss.cacheWriteSkipped(protocolMessage, relayResult, nodeSteeringWriteSkip(directive))
 		return
 	}
 
@@ -7243,7 +7243,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 		} else if directive := nodeSteeringDirective(protocolMessage); directive != "" {
 			rpcss.cacheLookupBypassed(ctx, &cacheReport, protocolMessage, common.CacheBypassNodeSteering)
 			// The caller chose the node that answers, and a cached answer may be any node's
-			// (MAG-3520, MAG-3864). The chosen node's answer is still written to the cache.
+			// (MAG-3520, MAG-3864). The answer is not written either (tryCacheWriteResolved).
 			utils.FormatDebug("Cache bypassed due to a node-steering directive",
 				utils.LogAttr("GUID", ctx),
 				utils.LogAttr("cacheActive", true),

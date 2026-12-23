@@ -404,6 +404,13 @@ func TestCacheWriteSkip_EveryReasonIsCountedAndCarried(t *testing.T) {
 			},
 		},
 		{
+			name: "a request that excludes a node", reason: common.CacheWriteSkipNodeExclusion,
+			scene: func(t *testing.T) (*RPCSmartRouterServer, chainlib.ProtocolMessage, *common.RelayResult) {
+				msg := ethMessageWithDirectives(t, parser, balanceAt("0x10"), map[string]string{common.BLOCK_PROVIDERS_ADDRESSES_HEADER_NAME: "node-1"})
+				return ethDecisionServer(parser), msg, decisionReply(decisionBalance)
+			},
+		},
+		{
 			name: "a node error", reason: common.CacheWriteSkipNodeError,
 			scene: eth(balanceAt("0x10"), decisionTip, func(_ *RPCSmartRouterServer, result *common.RelayResult) { result.IsNodeError = true }),
 		},
