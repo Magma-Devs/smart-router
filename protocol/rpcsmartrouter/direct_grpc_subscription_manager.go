@@ -764,8 +764,11 @@ func (dgm *DirectGRPCSubscriptionManager) joinAtOnce(ctx context.Context, hashed
 // their pending open (claimReplacement). The walk is selection's own, with no client's affinity,
 // and opens only on a url that takes a replacement and holds no live stream for the params
 // (takesAReplacement, liveStreamIsOn). A failed attempt holds its url off for replacements
-// (replacementFailed), and a client that waited on a walk that opened nothing goes on from where it
-// ended (missed). An attempt gives no score sample, as no gRPC subscribe attempt does.
+// (replacementFailed), a stream the node ends with a status before its first message, within the
+// restore's stable time, included (listenForUpstreamMessages), and a client that waited on a walk
+// that opened nothing goes on from where it ended (missed), its relay record taking in the walk's
+// (missedWalk.takeOver). An attempt gives no score sample, as no gRPC subscribe attempt does, and
+// the replacement writes no relay_end.
 //
 // Not in reject mode (TotalLimitEnforcement), as on WebSocket: the replacement would hold a place
 // of the global limit that a new request's stream is then refused, where main opens it. In warn

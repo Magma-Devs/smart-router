@@ -2243,8 +2243,10 @@ func (dwsm *DirectWSSubscriptionManager) joinAtOnce(
 // or refusing subscriptions, one held off for replacements after one failed there
 // (replacementFailed), or one that holds a live subscription for the params already. It ends at the
 // first url that is none of those. An attempt is the router's own request (sentForRouter): it holds
-// its url off as a client's does, and gives no score sample and no relay record, since no client
-// sent it. A client that waited on a walk that opened nothing goes on from where it ended (missed).
+// its url off as a client's does, and gives no score sample, since no client sent it. Its attempts
+// are recorded on a relay record of its own, from which no relay_end is written. A client that
+// waited on a walk that opened nothing goes on from where it ended (missed), and takes that record
+// in as its own walk's (missedWalk.takeOver).
 //
 // Not in reject mode (TotalLimitEnforcement): the replacement and the displaced subscription would
 // hold two places of the global limit for one feed, and a client that would only join is refused
