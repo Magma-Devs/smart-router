@@ -78,7 +78,7 @@ func gzipUpstream(t *testing.T, body string, gzipped bool, arrivals *atomic.Int3
 	return upstream.URL
 }
 
-// TestAGzipReplyBelow400_IsInflatedWithinTheBound (MAG-6493) sends each HTTP interface's request
+// TestAGzipReplyBelow400_IsInflatedWithinTheBound sends each HTTP interface's request
 // through a real listener, the router and the direct sender. A node's 200 in a lone gzip that
 // inflates within the bound is served decoded, without a Content-Encoding, and no other provider is
 // asked. One that inflates past it is not read: the relay asks the backup, and the client gets the

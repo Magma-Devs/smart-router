@@ -175,7 +175,7 @@ func TestReadHTTPResponseBody_AFailedReplyInflatesWithinTheBound(t *testing.T) {
 	})
 }
 
-// MAG-6493: a reply under a status below 400 in a lone gzip is inflated within
+// A reply under a status below 400 in a lone gzip is inflated within
 // maxInflatedReplyBytes, the size the router takes of a gRPC message. Past the bound it is not
 // read, as a stream that does not inflate is not, and the inflate stops there. The test lowers the
 // bound through SwapInflatedReplyBoundForTest, so it inflates kilobytes, not 512 MiB.

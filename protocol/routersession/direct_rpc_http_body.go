@@ -62,9 +62,9 @@ func SwapInflatedReplyBoundForTest(bound int) (restore func()) {
 // does when it decodes. The headers travel with the reply to the client, and have to
 // describe the bytes returned rather than the ones on the wire.
 //
-// A reply under a status below 400 is inflated within maxInflatedReplyBytes (512 MiB,
-// MAG-6493). One that does not inflate within it is not read, as a stream that does not
-// inflate is not: the relay ranks it as no answer, and another provider is asked.
+// A reply under a status below 400 is inflated within maxInflatedReplyBytes (512 MiB).
+// One that does not inflate within it is not read, as a stream that does not inflate is
+// not: the relay ranks it as no answer, and another provider is asked.
 //
 // A failed reply (a status of 400 or more) is inflated within maxDecodedBodyBytes, as
 // a node's failed answer in any other coding is decoded (decodeContentCodings,

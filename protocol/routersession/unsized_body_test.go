@@ -264,7 +264,7 @@ func BenchmarkUnsizedBody(b *testing.B) {
 
 // readUnsizedBodyWithin reads a body of at most limit bytes as readUnsizedBody does, and one past it
 // as no body: fasthttp.ErrBodyTooLarge, with the buffers it took given back. That holds whether the
-// read starts on a free buffer or, when none is free, on what io.ReadAll reads (MAG-6493).
+// read starts on a free buffer or, when none is free, on what io.ReadAll reads.
 func TestReadUnsizedBodyWithin_StopsPastTheLimit(t *testing.T) {
 	held := make([]*unsizedBodyChunk, 0, unsizedBodyFreeChunks+16)
 	holdAll := func() {
