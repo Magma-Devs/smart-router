@@ -218,10 +218,17 @@ func TestReadHTTPResponseBody_AReplyBelow400InflatesWithinItsBound(t *testing.T)
 	}
 
 	t.Run("far past the bound, the inflate stops at the bound", func(t *testing.T) {
-		resp, _ := reply(http.StatusOK, gzipBytes(t, bytes.Repeat([]byte("a"), 256*bound)))
+		farPast := gzipBytes(t, bytes.Repeat([]byte("a"), 256*bound))
+		// The same read once first, so the read buffers and an inflater wait for reuse, as they do
+		// on a router that has read a reply before: the count below is then the read's own, whether
+		// or not another test ran first.
+		warm, _ := reply(http.StatusOK, farPast)
+		_, err := readHTTPResponseBody(warm)
+		require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
+		resp, _ := reply(http.StatusOK, farPast)
 		var before, after runtime.MemStats
 		runtime.ReadMemStats(&before)
-		_, err := readHTTPResponseBody(resp)
+		_, err = readHTTPResponseBody(resp)
 		runtime.ReadMemStats(&after)
 		require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
 		// The read buffers hold the bound once; no body is built from them past it.
