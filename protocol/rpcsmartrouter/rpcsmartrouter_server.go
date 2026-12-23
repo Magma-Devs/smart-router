@@ -2075,6 +2075,7 @@ func unclearWriteOutcome(protocolMessage chainlib.ProtocolMessage, relayProcesso
 	cutOffMidDelivery := false
 	var cutOffs writeCutOffs
 	for _, protocolError := range protocolErrors {
+		protocolError = writeCopyReading(protocolError)
 		// A request the router gave up on before it reached the node settles that endpoint: it
 		// cannot hold the transaction (MAG-5676). Read by the error itself, since the text it is
 		// classified by below names no cause and would read UNKNOWN_ERROR.
@@ -2381,6 +2382,27 @@ func (c *writeCutOffs) add(protocolError relaycore.RelayError, ranOutOfRoad bool
 		protocolError.RouterError == common.RouterErrorNodeHTTP2RateLimited:
 		c.lost++
 	}
+}
+
+// writeCopyReading is a failed copy as the unclear-write check reads it. A copy the JSON-RPC sender
+// failed on an upstream's 5xx is filed by its sender's verdict, which reads the body where the
+// rulebook says the body decides (ClassifyAttemptError, MAG-6556): a 504 carrying the node's -32603
+// is NODE_INTERNAL_ERROR. Whether such a copy may have reached the node, and how it was cut off, is
+// its status's to say, whatever its body: a gateway's 502 or 504 may have passed the transaction on
+// before it failed, and readJSONRPCAnswer reads a copy under such a status by its status too. So the
+// check reads it by the status's own verdict (rpcInterfaceMessages.ServerStatusMayHaveReachedNode's
+// reading), the verdict it read such a copy by before the sender's was filed. Any other copy is read
+// by the verdict it was filed under.
+func writeCopyReading(protocolError relaycore.RelayError) relaycore.RelayError {
+	if sender := common.SenderRouterError(protocolError.Err); sender == nil || sender == common.RouterErrorUnknown {
+		return protocolError
+	}
+	var httpErr *routersession.HTTPStatusError
+	if !errors.As(protocolError.Err, &httpErr) || httpErr == nil || httpErr.StatusCode < http.StatusInternalServerError {
+		return protocolError
+	}
+	protocolError.RouterError = common.ClassifyError(nil, common.ChainFamilyUnknown, common.TransportREST, httpErr.StatusCode, "")
+	return protocolError
 }
 
 // unclearWriteReason names why a write's outcome is unknown. Call it only once unknownWriteOutcome
