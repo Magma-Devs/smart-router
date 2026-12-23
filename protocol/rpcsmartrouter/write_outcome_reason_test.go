@@ -120,7 +120,7 @@ func sendRESTWriteThroughListener(t *testing.T, upstreams []restWriteUpstream) r
 			release()
 		}
 	}()
-	providers := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	providers := map[uint64]*routersession.ProviderSessions{}
 	for index, upstream := range upstreams {
 		nodeURL := endpoint.NodeUrls[0]
 		if index > 0 {
@@ -147,7 +147,7 @@ func sendRESTWriteThroughListener(t *testing.T, upstreams []restWriteUpstream) r
 			NetworkAddress: nodeURL.Url, Enabled: true,
 			DirectConnections: []routersession.DirectRPCConnection{conn},
 		}
-		provider := routersession.NewConsumerSessionWithProvider(upstream.name, []*routersession.Endpoint{providerEndpoint}, 100000, 1, 1)
+		provider := routersession.NewProviderSessions(upstream.name, []*routersession.Endpoint{providerEndpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
 		providers[uint64(index)] = provider
 	}
@@ -155,7 +155,7 @@ func sendRESTWriteThroughListener(t *testing.T, upstreams []restWriteUpstream) r
 	sessionManager, rpcEndpoint := createTestSessionManager("COSMOSHUB", spectypes.APIInterfaceRest)
 	rpcEndpoint.NetworkAddress = "127.0.0.1:0"
 	require.NoError(t, sessionManager.UpdateAllProviders(1, providers, nil))
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	server := &RPCSmartRouterServer{
 		chainParser: parser, sessionManager: sessionManager, listenEndpoint: rpcEndpoint,
@@ -166,7 +166,7 @@ func sendRESTWriteThroughListener(t *testing.T, upstreams []restWriteUpstream) r
 	listenerDone := make(chan struct{})
 	go func() {
 		defer close(listenerDone)
-		listener.Serve(ctx, common.ConsumerCmdFlags{})
+		listener.Serve(ctx, common.CmdFlags{})
 	}()
 	t.Cleanup(func() {
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), time.Second)
@@ -519,7 +519,7 @@ func TestWriteCutOffs_Classification(t *testing.T) {
 // for every reason: each message reaches the client exactly as written, redaction included, reads
 // the same around its reason, and never says the write failed.
 func TestUnclearWriteErrorsReachTheClientVerbatim(t *testing.T) {
-	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logger, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	for _, unclear := range []*unclearWriteError{errUnknownWriteOutcome, errUnclearWriteNodeSilent, errUnclearWriteAnswerLost, errUnclearWriteNoAnswer, errUnclearWriteWatchStopped} {
 		t.Run(unclear.reason, func(t *testing.T) {

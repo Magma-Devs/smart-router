@@ -98,11 +98,11 @@ func TestRelayEnd_CallerIDsFromTheListener(t *testing.T) {
 	server := newRelayEndServer(t, "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t), relayEndNode{"node-a", relayEndReply(200, relayEndBalance, 0)})
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	endpoint := &routersession.RPCEndpoint{NetworkAddress: "127.0.0.1:0", ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC, HealthCheckPath: common.DEFAULT_HEALTH_PATH}
 	listener := chainlib.NewJrpcChainListener(ctx, endpoint, server, nil, logs, nil, NewNoOpWSSubscriptionManager("ETH1", spectypes.APIInterfaceJsonRPC))
-	go listener.Serve(ctx, common.ConsumerCmdFlags{})
+	go listener.Serve(ctx, common.CmdFlags{})
 	t.Cleanup(func() {
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer shutdownCancel()

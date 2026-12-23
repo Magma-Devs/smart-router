@@ -158,7 +158,7 @@ func (rpsr *RPCSmartRouter) reverifyChain(ctx context.Context, chainKey string) 
 // fresh health budget. An epoch by itself cannot resurrect a disabled, dead url. Nor
 // can a check that decided nothing: a url the pass holds on one (HeldUndecidedURLs,
 // MAG-5861) keeps its state (Q156), and a url the relay path disabled stays disabled.
-func resetReverifiedHealth(inputs *chainReverifyInputs, tier reverifyTier, sessions map[uint64]*routersession.ConsumerSessionsWithProvider, probes []reverifyProbe) {
+func resetReverifiedHealth(inputs *chainReverifyInputs, tier reverifyTier, sessions map[uint64]*routersession.ProviderSessions, probes []reverifyProbe) {
 	failed := failedReverification(inputs, tier, probes)
 	active := byName(sessions)
 	for _, probe := range probes {

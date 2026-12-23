@@ -218,7 +218,7 @@ func TestGraphQLUserRelayIsNeverHarvested(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	chainParser := newSuiGraphQLTipParser(t)
 

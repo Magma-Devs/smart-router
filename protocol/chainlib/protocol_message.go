@@ -162,12 +162,12 @@ func (bpm *BaseProtocolMessage) GetBlockedProviders() []string {
 	return blockProviders
 }
 
-func NewProtocolMessage(chainMessage ChainMessage, directiveHeaders map[string]string, relayRequestData *pairingtypes.RelayPrivateData, dappId, consumerIp string) ProtocolMessage {
+func NewProtocolMessage(chainMessage ChainMessage, directiveHeaders map[string]string, relayRequestData *pairingtypes.RelayPrivateData, dappId, clientIp string) ProtocolMessage {
 	return &BaseProtocolMessage{
 		ChainMessage:     chainMessage,
 		directiveHeaders: directiveHeaders,
 		relayRequestData: relayRequestData,
-		userData:         common.UserData{DappId: dappId, ConsumerIp: consumerIp},
+		userData:         common.UserData{DappId: dappId, ClientIp: clientIp},
 	}
 }
 

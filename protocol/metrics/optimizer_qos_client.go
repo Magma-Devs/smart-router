@@ -29,9 +29,9 @@ func sanitizeFloat(v float64) float64 {
 
 var OptimizerQosServerSamplingInterval time.Duration
 
-type ConsumerOptimizerQoSClient struct {
-	consumerHostname string
-	consumerAddress  string
+type OptimizerQoSClient struct {
+	hostname         string
+	routerIdentifier string
 	usageSink        UsageEventSink
 	optimizers       map[string]OptimizerInf // keys are chain ids
 	// keys are chain ids, values are maps with provider addresses as keys
@@ -77,8 +77,8 @@ type OptimizerQoSReportToSend struct {
 	GenericScore      float64 `json:"generic_score"`      // Old composite score (deprecated, use selection_composite)
 	// Provider metadata
 	ProviderAddress  string  `json:"provider"`
-	ConsumerHostname string  `json:"consumer_hostname"`
-	ConsumerAddress  string  `json:"consumer_pub_address"`
+	Hostname         string  `json:"consumer_hostname"`
+	RouterIdentifier string  `json:"consumer_pub_address"`
 	ChainId          string  `json:"chain_id"`
 	NodeErrorRate    float64 `json:"node_error_rate"`
 	Epoch            uint64  `json:"epoch"`
@@ -114,12 +114,12 @@ type OptimizerInf interface {
 	CalculateQoSScoresForMetrics(allAddresses []string, ignoredProviders map[string]struct{}, cu uint64, requestedBlock int64) []*OptimizerQoSReport
 }
 
-// NewConsumerOptimizerQoSClient builds the periodic optimizer-QoS sampler.
+// NewOptimizerQoSClient builds the periodic optimizer-QoS sampler.
 // usageSink receives one OptimizerQoSReportToSend per (chain, provider) on
 // every sampling tick (pass NoopUsageSink{} to disable OTel emission). The
 // in-memory reportsToSend cache is always maintained so the Prometheus
 // /metrics selection-score endpoint stays populated regardless of the sink.
-func NewConsumerOptimizerQoSClient(consumerAddress string, usageSink UsageEventSink) *ConsumerOptimizerQoSClient {
+func NewOptimizerQoSClient(routerIdentifier string, usageSink UsageEventSink) *OptimizerQoSClient {
 	hostname, err := os.Hostname()
 	if err != nil {
 		utils.FormatWarning("Error while getting hostname for ConsumerOptimizerQoSClient", err)
@@ -128,9 +128,9 @@ func NewConsumerOptimizerQoSClient(consumerAddress string, usageSink UsageEventS
 	if usageSink == nil {
 		usageSink = NoopUsageSink{}
 	}
-	return &ConsumerOptimizerQoSClient{
-		consumerHostname:                   hostname,
-		consumerAddress:                    consumerAddress,
+	return &OptimizerQoSClient{
+		hostname:                           hostname,
+		routerIdentifier:                   routerIdentifier,
 		usageSink:                          usageSink,
 		optimizers:                         map[string]OptimizerInf{},
 		chainIdToProviderToRelaysCount:     map[string]map[string]uint64{},
@@ -143,7 +143,7 @@ func NewConsumerOptimizerQoSClient(consumerAddress string, usageSink UsageEventS
 	}
 }
 
-func (coqc *ConsumerOptimizerQoSClient) getProviderChainMapCounterValue(counterStore map[string]map[string]uint64, chainId, providerAddress string) uint64 {
+func (coqc *OptimizerQoSClient) getProviderChainMapCounterValue(counterStore map[string]map[string]uint64, chainId, providerAddress string) uint64 {
 	// must be called under read lock
 	if counterProvidersMap, found := counterStore[chainId]; found {
 		return counterProvidersMap[providerAddress]
@@ -151,17 +151,17 @@ func (coqc *ConsumerOptimizerQoSClient) getProviderChainMapCounterValue(counterS
 	return 0
 }
 
-func (coqc *ConsumerOptimizerQoSClient) getProviderChainRelaysCount(chainId, providerAddress string) uint64 {
+func (coqc *OptimizerQoSClient) getProviderChainRelaysCount(chainId, providerAddress string) uint64 {
 	// must be called under read lock
 	return coqc.getProviderChainMapCounterValue(coqc.chainIdToProviderToRelaysCount, chainId, providerAddress)
 }
 
-func (coqc *ConsumerOptimizerQoSClient) getProviderChainNodeErrorsCount(chainId, providerAddress string) uint64 {
+func (coqc *OptimizerQoSClient) getProviderChainNodeErrorsCount(chainId, providerAddress string) uint64 {
 	// must be called under read lock
 	return coqc.getProviderChainMapCounterValue(coqc.chainIdToProviderToNodeErrorsCount, chainId, providerAddress)
 }
 
-func (coqc *ConsumerOptimizerQoSClient) getProviderChainStake(chainId, providerAddress string, epoch uint64) int64 {
+func (coqc *OptimizerQoSClient) getProviderChainStake(chainId, providerAddress string, epoch uint64) int64 {
 	// must be called under read lock
 	if providersMap, found := coqc.chainIdToProviderToEpochToStake[chainId]; found {
 		if epochMap, found := providersMap[providerAddress]; found {
@@ -173,7 +173,7 @@ func (coqc *ConsumerOptimizerQoSClient) getProviderChainStake(chainId, providerA
 	return 0
 }
 
-func (coqc *ConsumerOptimizerQoSClient) calculateNodeErrorRate(chainId, providerAddress string) float64 {
+func (coqc *OptimizerQoSClient) calculateNodeErrorRate(chainId, providerAddress string) float64 {
 	// must be called under read lock
 	relaysCount := coqc.getProviderChainRelaysCount(chainId, providerAddress)
 	if relaysCount > 0 {
@@ -184,12 +184,12 @@ func (coqc *ConsumerOptimizerQoSClient) calculateNodeErrorRate(chainId, provider
 	return 0
 }
 
-func (coqc *ConsumerOptimizerQoSClient) getProviderChainSelectionCount(chainId, providerAddress string) uint64 {
+func (coqc *OptimizerQoSClient) getProviderChainSelectionCount(chainId, providerAddress string) uint64 {
 	// must be called under read lock
 	return coqc.getProviderChainMapCounterValue(coqc.chainIdToProviderToSelectionCount, chainId, providerAddress)
 }
 
-func (coqc *ConsumerOptimizerQoSClient) calculateSelectionRate(chainId, providerAddress string) float64 {
+func (coqc *OptimizerQoSClient) calculateSelectionRate(chainId, providerAddress string) float64 {
 	// must be called under read lock
 	totalSelections := coqc.chainIdToTotalSelections[chainId]
 	if totalSelections > 0 {
@@ -199,7 +199,7 @@ func (coqc *ConsumerOptimizerQoSClient) calculateSelectionRate(chainId, provider
 	return 0
 }
 
-func (coqc *ConsumerOptimizerQoSClient) calculateAverageSelectionQoSScore(chainId, providerAddress string) float64 {
+func (coqc *OptimizerQoSClient) calculateAverageSelectionQoSScore(chainId, providerAddress string) float64 {
 	// must be called under read lock
 	selectionCount := coqc.getProviderChainSelectionCount(chainId, providerAddress)
 	if selectionCount > 0 {
@@ -212,7 +212,7 @@ func (coqc *ConsumerOptimizerQoSClient) calculateAverageSelectionQoSScore(chainI
 	return 0
 }
 
-func (coqc *ConsumerOptimizerQoSClient) getLastRNGValue(chainId, providerAddress string) float64 {
+func (coqc *OptimizerQoSClient) getLastRNGValue(chainId, providerAddress string) float64 {
 	// must be called under read lock
 	if providersMap, found := coqc.chainIdToProviderToLastRNGValue[chainId]; found {
 		if rngValue, found := providersMap[providerAddress]; found {
@@ -231,13 +231,13 @@ func (coqc *ConsumerOptimizerQoSClient) getLastRNGValue(chainId, providerAddress
 // marshalling a raw OptimizerQoSReport: NaN/Inf are neutralised (encoding/json ERRORS on NaN, and a
 // debug handler that has already written its status line cannot take that back), and the enrichment
 // (stake, selection counters, node-error rate) is applied identically to both paths.
-func (coqc *ConsumerOptimizerQoSClient) buildOptimizerQoSReport(report *OptimizerQoSReport, chainId string, epoch uint64) OptimizerQoSReportToSend {
+func (coqc *OptimizerQoSClient) buildOptimizerQoSReport(report *OptimizerQoSReport, chainId string, epoch uint64) OptimizerQoSReportToSend {
 	// must be called under read lock
 	// Use sanitizeFloat to prevent NaN/Inf values in JSON output
 	optimizerQoSReportToSend := OptimizerQoSReportToSend{
 		Timestamp:         time.Now(),
-		ConsumerHostname:  coqc.consumerHostname,
-		ConsumerAddress:   coqc.consumerAddress,
+		Hostname:          coqc.hostname,
+		RouterIdentifier:  coqc.routerIdentifier,
 		SyncScore:         sanitizeFloat(report.SyncScore),
 		AvailabilityScore: sanitizeFloat(report.AvailabilityScore),
 		LatencyScore:      sanitizeFloat(report.LatencyScore),
@@ -276,14 +276,14 @@ func (coqc *ConsumerOptimizerQoSClient) buildOptimizerQoSReport(report *Optimize
 // The emit is why this wrapper exists separately from buildOptimizerQoSReport: it is the periodic
 // sampler's step, and a read-only caller (SnapshotReports) must not perform it — a debug read that
 // published usage events would double-count every dashboard fed by the sink.
-func (coqc *ConsumerOptimizerQoSClient) appendOptimizerQoSReport(report *OptimizerQoSReport, chainId string, epoch uint64) OptimizerQoSReportToSend {
+func (coqc *OptimizerQoSClient) appendOptimizerQoSReport(report *OptimizerQoSReport, chainId string, epoch uint64) OptimizerQoSReportToSend {
 	// must be called under read lock
 	optimizerQoSReportToSend := coqc.buildOptimizerQoSReport(report, chainId, epoch)
 	coqc.usageSink.EmitOptimizerQoS(optimizerQoSReportToSend)
 	return optimizerQoSReportToSend
 }
 
-func (coqc *ConsumerOptimizerQoSClient) getReportsFromOptimizers() []OptimizerQoSReportToSend {
+func (coqc *OptimizerQoSClient) getReportsFromOptimizers() []OptimizerQoSReportToSend {
 	coqc.lock.RLock() // we only read from the maps here
 	defer coqc.lock.RUnlock()
 
@@ -342,7 +342,7 @@ type OptimizerScoresSnapshot struct {
 //
 // chainIDFilter (optional, case-insensitive) narrows to a single chain. Nil-receiver safe: an
 // unwired client returns the zero snapshot, which the caller reports as "unavailable".
-func (coqc *ConsumerOptimizerQoSClient) SnapshotReports(chainIDFilter string) OptimizerScoresSnapshot {
+func (coqc *OptimizerQoSClient) SnapshotReports(chainIDFilter string) OptimizerScoresSnapshot {
 	snapshot := OptimizerScoresSnapshot{
 		Reports:           []OptimizerQoSReportToSend{},
 		ChainsRegistered:  []string{},
@@ -390,19 +390,19 @@ func (coqc *ConsumerOptimizerQoSClient) SnapshotReports(chainIDFilter string) Op
 	return snapshot
 }
 
-func (coqc *ConsumerOptimizerQoSClient) SetReportsToSend(reports []OptimizerQoSReportToSend) {
+func (coqc *OptimizerQoSClient) SetReportsToSend(reports []OptimizerQoSReportToSend) {
 	coqc.lock.Lock()
 	defer coqc.lock.Unlock()
 	coqc.reportsToSend = reports
 }
 
-func (coqc *ConsumerOptimizerQoSClient) GetReportsToSend() []OptimizerQoSReportToSend {
+func (coqc *OptimizerQoSClient) GetReportsToSend() []OptimizerQoSReportToSend {
 	coqc.lock.RLock()
 	defer coqc.lock.RUnlock()
 	return coqc.reportsToSend
 }
 
-func (coqc *ConsumerOptimizerQoSClient) StartOptimizersQoSReportsCollecting(ctx context.Context, samplingInterval time.Duration) {
+func (coqc *OptimizerQoSClient) StartOptimizersQoSReportsCollecting(ctx context.Context, samplingInterval time.Duration) {
 	if coqc == nil {
 		return
 	}
@@ -422,7 +422,7 @@ func (coqc *ConsumerOptimizerQoSClient) StartOptimizersQoSReportsCollecting(ctx 
 	}()
 }
 
-func (coqc *ConsumerOptimizerQoSClient) RegisterOptimizer(optimizer OptimizerInf, chainId string) {
+func (coqc *OptimizerQoSClient) RegisterOptimizer(optimizer OptimizerInf, chainId string) {
 	if coqc == nil {
 		return
 	}
@@ -438,7 +438,7 @@ func (coqc *ConsumerOptimizerQoSClient) RegisterOptimizer(optimizer OptimizerInf
 	coqc.optimizers[chainId] = optimizer
 }
 
-func (coqc *ConsumerOptimizerQoSClient) incrementStoreCounter(store map[string]map[string]uint64, chainId, providerAddress string) {
+func (coqc *OptimizerQoSClient) incrementStoreCounter(store map[string]map[string]uint64, chainId, providerAddress string) {
 	// must be called under write lock
 	if coqc == nil {
 		return
@@ -459,7 +459,7 @@ func (coqc *ConsumerOptimizerQoSClient) incrementStoreCounter(store map[string]m
 	store[chainId][providerAddress] = count + 1
 }
 
-func (coqc *ConsumerOptimizerQoSClient) SetRelaySentToProvider(providerAddress string, chainId string) {
+func (coqc *OptimizerQoSClient) SetRelaySentToProvider(providerAddress string, chainId string) {
 	if coqc == nil {
 		return
 	}
@@ -470,7 +470,7 @@ func (coqc *ConsumerOptimizerQoSClient) SetRelaySentToProvider(providerAddress s
 	coqc.incrementStoreCounter(coqc.chainIdToProviderToRelaysCount, chainId, providerAddress)
 }
 
-func (coqc *ConsumerOptimizerQoSClient) SetNodeErrorToProvider(providerAddress string, chainId string) {
+func (coqc *OptimizerQoSClient) SetNodeErrorToProvider(providerAddress string, chainId string) {
 	if coqc == nil {
 		return
 	}
@@ -481,7 +481,7 @@ func (coqc *ConsumerOptimizerQoSClient) SetNodeErrorToProvider(providerAddress s
 	coqc.incrementStoreCounter(coqc.chainIdToProviderToNodeErrorsCount, chainId, providerAddress)
 }
 
-func (coqc *ConsumerOptimizerQoSClient) SetProviderSelected(providerAddress string, chainId string, qosScore float64, rngValue float64) {
+func (coqc *OptimizerQoSClient) SetProviderSelected(providerAddress string, chainId string, qosScore float64, rngValue float64) {
 	if coqc == nil {
 		return
 	}
@@ -505,7 +505,7 @@ func (coqc *ConsumerOptimizerQoSClient) SetProviderSelected(providerAddress stri
 	coqc.chainIdToProviderToLastRNGValue[chainId][providerAddress] = rngValue
 }
 
-func (coqc *ConsumerOptimizerQoSClient) setProviderStake(chainId, providerAddress string, epoch uint64, stake int64) {
+func (coqc *OptimizerQoSClient) setProviderStake(chainId, providerAddress string, epoch uint64, stake int64) {
 	// must be called under write lock
 	coqc.currentEpoch.Store(epoch)
 
@@ -531,7 +531,7 @@ func (coqc *ConsumerOptimizerQoSClient) setProviderStake(chainId, providerAddres
 	}
 }
 
-func (coqc *ConsumerOptimizerQoSClient) UpdatePairingListStake(stakeMap map[string]int64, chainId string, epoch uint64) {
+func (coqc *OptimizerQoSClient) UpdatePairingListStake(stakeMap map[string]int64, chainId string, epoch uint64) {
 	if coqc == nil {
 		return
 	}

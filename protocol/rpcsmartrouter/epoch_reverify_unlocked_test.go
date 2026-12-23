@@ -97,7 +97,7 @@ func TestUpdateEpoch_DebugStateRoutesAnswerWhileAProbeHangs(t *testing.T) {
 	rpsr, chainKey := rig.rpsr, rig.chainKey
 
 	const providerName = "provider@A"
-	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{
+	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ProviderSessions{
 		0: makeReverifySession(providerName, 1),
 	}
 	gate := newProbeGate()
@@ -138,7 +138,7 @@ func TestUpdateEpoch_KeepsAProviderTheRetryReadmittedWhileItProbed(t *testing.T)
 
 	const hung, readmitted = "provider@A", "provider@B"
 	readmittedProvider := makeReverifyProvider(readmitted, rig.endpoint.ChainID)
-	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{
+	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ProviderSessions{
 		0: makeReverifySession(hung, 1),
 	}
 	rpsr.failedStaticProviders = map[string][]*routersession.RPCStaticProviderEndpoint{chainKey: {readmittedProvider}}
@@ -269,7 +269,7 @@ func newGatedRetryRig(t *testing.T, validate func(context.Context, *routersessio
 	chainKey := endpoint.Key()
 	rpsr.sessionManagers[chainKey] = sm
 	providers := bootTestProviders("steady", "flaky")
-	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{
+	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ProviderSessions{
 		0: createTestProviderSession("steady", 1),
 		1: createTestProviderSession("flaky", 1),
 	}
@@ -383,7 +383,7 @@ func TestUpdateEpoch_AnOutOfPairingRetryInFlightWhenThePassStartsIsDropped(t *te
 		return retryGate.wait(ctx)
 	})()
 	t.Cleanup(retryGate.open)
-	rig.rpsr.providerSessions[rig.chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{0: createTestProviderSession("steady", 1)}
+	rig.rpsr.providerSessions[rig.chainKey] = map[uint64]*routersession.ProviderSessions{0: createTestProviderSession("steady", 1)}
 	rig.rpsr.failedStaticProviders[rig.chainKey] = []*routersession.RPCStaticProviderEndpoint{rig.flaky}
 
 	retried := make(chan struct{})

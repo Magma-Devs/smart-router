@@ -30,7 +30,7 @@ import (
 // grpcBenchHarness wires one endpoint to one gRPC node through the real relay path.
 type grpcBenchHarness struct {
 	rpcss       *RPCSmartRouterServer
-	session     *routersession.SingleConsumerSession
+	session     *routersession.SingleSession
 	endpoint    *routersession.Endpoint
 	healthCheck bool
 }
@@ -51,8 +51,8 @@ func newGRPCBenchHarness(t *testing.T, addr string) *grpcBenchHarness {
 		rpcss: &RPCSmartRouterServer{
 			listenEndpoint: &routersession.RPCEndpoint{ChainID: "COSMOSHUB", ApiInterface: "grpc"},
 		},
-		session: &routersession.SingleConsumerSession{
-			Parent: &routersession.ConsumerSessionsWithProvider{
+		session: &routersession.SingleSession{
+			Parent: &routersession.ProviderSessions{
 				PublicAddress: "grpc-node-under-test",
 				PairingEpoch:  100,
 				Endpoints:     []*routersession.Endpoint{endpoint},

@@ -37,8 +37,8 @@ func TestReconcileAndProbe_AvalancheAtomicURLIsNeitherPolledNorScored_MAG6533(t 
 			DirectConnections: []routersession.DirectRPCConnection{conn},
 		})
 	}
-	pairing := map[uint64]*routersession.ConsumerSessionsWithProvider{
-		0: routersession.NewConsumerSessionWithProvider(provider, endpoints, 999999, f.epoch, int64(1)),
+	pairing := map[uint64]*routersession.ProviderSessions{
+		0: routersession.NewProviderSessions(provider, endpoints, 999999, f.epoch, int64(1)),
 	}
 	require.NoError(t, f.csm.UpdateAllProviders(f.epoch, pairing, nil))
 

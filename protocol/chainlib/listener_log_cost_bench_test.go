@@ -73,14 +73,14 @@ func serveForBench(b *testing.B, relay RelaySender) string {
 	b.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	b.Cleanup(cancel)
-	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logger, err := metrics.NewRPCLogs(nil, nil, nil)
 	if err != nil {
 		b.Fatal(err)
 	}
 	listener := NewJrpcChainListener(ctx, &routersession.RPCEndpoint{
 		NetworkAddress: "127.0.0.1:0", ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC, HealthCheckPath: common.DEFAULT_HEALTH_PATH,
 	}, relay, alwaysHealthyReporter{}, logger, nil, nil)
-	go listener.Serve(ctx, common.ConsumerCmdFlags{})
+	go listener.Serve(ctx, common.CmdFlags{})
 	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
 		if addr := listener.GetListeningAddress(); addr != "" {
 			return addr

@@ -25,7 +25,7 @@ func TestGRPCProxy(t *testing.T) {
 		responseHeaders := make(metadata.MD)
 		responseHeaders["test-headers"] = append(responseHeaders["test-headers"], "55")
 		return respBytes, responseHeaders, nil, nil
-	}, "", common.ConsumerCmdFlags{HeadersFlag: "*", OriginFlag: "*", MethodsFlag: "GET,POST,OPTIONS", CDNCacheDuration: "86400"}, nil)
+	}, "", common.CmdFlags{HeadersFlag: "*", OriginFlag: "*", MethodsFlag: "GET,POST,OPTIONS", CDNCacheDuration: "86400"}, nil)
 	require.NoError(t, err)
 
 	client := testproto.NewTestClient(testproto.InMemoryClientConn(t, proxyGRPCSrv))
@@ -53,7 +53,7 @@ func TestGRPCProxy_MetadataOnError(t *testing.T) {
 				common.CROSS_VALIDATION_FAILURE_REASON_HEADER: []string{common.CrossValidationReasonNoAgreement},
 			}
 			return nil, md, nil, errors.New("quorum failed")
-		}, "", common.ConsumerCmdFlags{HeadersFlag: "*", OriginFlag: "*", MethodsFlag: "GET,POST,OPTIONS", CDNCacheDuration: "86400"}, nil)
+		}, "", common.CmdFlags{HeadersFlag: "*", OriginFlag: "*", MethodsFlag: "GET,POST,OPTIONS", CDNCacheDuration: "86400"}, nil)
 		require.NoError(t, err)
 
 		client := testproto.NewTestClient(testproto.InMemoryClientConn(t, proxyGRPCSrv))
@@ -69,7 +69,7 @@ func TestGRPCProxy_MetadataOnError(t *testing.T) {
 		proxyGRPCSrv, err := func() (*grpc.Server, error) {
 			s, _, e := newGRPCProxy(func(ctx context.Context, method string, reqBody []byte) ([]byte, metadata.MD, metadata.MD, error) {
 				return nil, nil, nil, errors.New("plain failure")
-			}, "", common.ConsumerCmdFlags{HeadersFlag: "*", OriginFlag: "*", MethodsFlag: "GET,POST,OPTIONS", CDNCacheDuration: "86400"}, nil)
+			}, "", common.CmdFlags{HeadersFlag: "*", OriginFlag: "*", MethodsFlag: "GET,POST,OPTIONS", CDNCacheDuration: "86400"}, nil)
 			return s, e
 		}()
 		require.NoError(t, err)
@@ -85,7 +85,7 @@ func TestGRPCProxy_MetadataOnError(t *testing.T) {
 // A reply's trailer metadata reaches the client as trailers: after the message on a success, beside
 // the header metadata on an error, whose reply is trailers-only (MAG-5129).
 func TestGRPCProxy_TrailersReachTheClientAsTrailers(t *testing.T) {
-	flags := common.ConsumerCmdFlags{HeadersFlag: "*", OriginFlag: "*", MethodsFlag: "GET,POST,OPTIONS", CDNCacheDuration: "86400"}
+	flags := common.CmdFlags{HeadersFlag: "*", OriginFlag: "*", MethodsFlag: "GET,POST,OPTIONS", CDNCacheDuration: "86400"}
 	t.Run("success", func(t *testing.T) {
 		proxyGRPCSrv, _, err := newGRPCProxy(func(ctx context.Context, method string, reqBody []byte) ([]byte, metadata.MD, metadata.MD, error) {
 			respBytes, err := (&testproto.TestResponse{Response: "ok"}).Marshal()
@@ -119,7 +119,7 @@ func TestGRPCProxy_TrailersReachTheClientAsTrailers(t *testing.T) {
 
 // newGRPCProxy is the reflection-less constructor the tests use; the listener always passes a
 // reflection source, so the binary has no caller for it.
-func newGRPCProxy(cb ProxyCallBack, healthCheckPath string, cmdFlags common.ConsumerCmdFlags, healthReporter HealthReporter) (*grpc.Server, *http.Server, error) {
+func newGRPCProxy(cb ProxyCallBack, healthCheckPath string, cmdFlags common.CmdFlags, healthReporter HealthReporter) (*grpc.Server, *http.Server, error) {
 	return NewGRPCProxyWithReflection(cb, healthCheckPath, cmdFlags, healthReporter, nil, nil)
 }
 
@@ -142,7 +142,7 @@ func TestGRPCProxy_CORSOriginList(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			_, httpServer, err := newGRPCProxy(func(ctx context.Context, method string, reqBody []byte) ([]byte, metadata.MD, metadata.MD, error) {
 				return nil, nil, nil, nil
-			}, "", common.ConsumerCmdFlags{HeadersFlag: "*", OriginFlag: tc.configured, MethodsFlag: "GET,POST,OPTIONS", CDNCacheDuration: "86400"}, nil)
+			}, "", common.CmdFlags{HeadersFlag: "*", OriginFlag: tc.configured, MethodsFlag: "GET,POST,OPTIONS", CDNCacheDuration: "86400"}, nil)
 			require.NoError(t, err)
 
 			req := httptest.NewRequest(http.MethodOptions, "/", nil)

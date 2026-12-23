@@ -13,7 +13,7 @@ import (
 // after its sibling, and config order holds.
 
 // lcTwoURLs is a provider named "primary" with urls a and b, in that config order.
-func lcTwoURLs(t *testing.T) *ConsumerSessionsWithProvider {
+func lcTwoURLs(t *testing.T) *ProviderSessions {
 	t.Helper()
 	return urlPickProvider("primary",
 		urlPickEndpoint(t, "http://127.0.0.1:1", ""),
@@ -22,7 +22,7 @@ func lcTwoURLs(t *testing.T) *ConsumerSessionsWithProvider {
 }
 
 // lcServedURL is the url the only session in sessions was sent to.
-func lcServedURL(t *testing.T, sessions ConsumerSessionsMap) string {
+func lcServedURL(t *testing.T, sessions SessionsMap) string {
 	t.Helper()
 	require.Len(t, sessions, 1)
 	for _, s := range sessions {
@@ -35,9 +35,9 @@ func lcServedURL(t *testing.T, sessions ConsumerSessionsMap) string {
 
 // lentURL is the url the last chance's walk hands out for provider p, heldOff saying which urls are
 // held off after a rate limit.
-func lentURL(t *testing.T, p *ConsumerSessionsWithProvider, heldOff func(url string) bool) string {
+func lentURL(t *testing.T, p *ProviderSessions, heldOff func(url string) bool) string {
 	t.Helper()
-	connected, endpoints, _, err := p.fetchEndpointConnectionFromConsumerSessionWithProvider(context.Background(), endpointPickLendDisabled, false, "", nil, nil, heldOff)
+	connected, endpoints, _, err := p.fetchEndpointConnection(context.Background(), endpointPickLendDisabled, false, "", nil, nil, heldOff)
 	require.NoError(t, err)
 	require.True(t, connected)
 	return endpoints[0].endpoint.NetworkAddress
@@ -49,7 +49,7 @@ func TestLastChance_LendsAStalledURLBeforeADeadOne(t *testing.T) {
 	p := lcTwoURLs(t)
 	disableAt(t, p.Endpoints[0], probeBase)
 	require.True(t, p.Endpoints[1].AddStateReason(EndpointDisableHeadStalled, probeBase, stalledBlock))
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{p}, nil)
+	csm := lcCSM(t, []*ProviderSessions{p}, nil)
 
 	sessions, err := lcGet(csm, NewUsedProviders(nil))
 	require.NoError(t, err)
@@ -64,7 +64,7 @@ func TestLastChance_StaleBlockIsServedByTheWorkingSibling(t *testing.T) {
 	p := lcTwoURLs(t)
 	disableAt(t, p.Endpoints[0], probeBase)
 	other := lcProvider(t, "other", "http://127.0.0.1:3")
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{p, other}, nil)
+	csm := lcCSM(t, []*ProviderSessions{p, other}, nil)
 	csm.removeAddressFromValidAddresses("primary", BlockRecord{Reason: BlockReasonAllEndpointsDisabled})
 	used := NewUsedProviders(nil)
 

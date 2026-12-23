@@ -152,7 +152,7 @@ func TestRelayProcessor_MetersAReadAnsweredWithAResult(t *testing.T) {
 			lockCtx, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
 			defer cancel()
 			require.Nil(t, usedProviders.TryLockSelection(lockCtx))
-			usedProviders.AddUsed(routersession.ConsumerSessionsMap{provider: &routersession.SessionInfo{}}, nil)
+			usedProviders.AddUsed(routersession.SessionsMap{provider: &routersession.SessionInfo{}}, nil)
 
 			// Responses are handled while WaitForResults runs, so the metrics are read after it returns.
 			go tc.send(relayProcessor)
@@ -220,7 +220,7 @@ func TestRelayProcessor_MetersAProviderRefusal(t *testing.T) {
 			lockCtx, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
 			defer cancel()
 			require.Nil(t, usedProviders.TryLockSelection(lockCtx))
-			usedProviders.AddUsed(routersession.ConsumerSessionsMap{provider: &routersession.SessionInfo{}}, nil)
+			usedProviders.AddUsed(routersession.SessionsMap{provider: &routersession.SessionInfo{}}, nil)
 
 			go func() {
 				time.Sleep(time.Millisecond)

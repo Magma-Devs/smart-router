@@ -133,7 +133,7 @@ func TestVerificationRetries_ADegradedChainRetriesEachProviderOnItsBackoff(t *te
 	sm, rpcEndpoint := createTestSessionManager("BSC", "jsonrpc")
 	chainKey := rpcEndpoint.Key()
 	rpsr.sessionManagers[chainKey] = sm
-	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{0: createTestProviderSession("healthy", 0)}
+	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ProviderSessions{0: createTestProviderSession("healthy", 0)}
 	failed := bootTestProviders("flaky", "held")
 	rpsr.failedStaticProviders[chainKey] = failed
 	inputs := &chainReverifyInputs{rpcEndpoint: rpcEndpoint, retries: newRetrySchedule()}
@@ -193,7 +193,7 @@ func TestUpdateEpoch_ADemotedProviderJoinsTheRetryLoop(t *testing.T) {
 	chainKey := rpcEndpoint.Key()
 	rpsr.sessionManagers[chainKey] = sm
 	providers := bootTestProviders("primary", "flaky")
-	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{
+	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ProviderSessions{
 		0: createTestProviderSession("primary", 1),
 		1: createTestProviderSession("flaky", 1),
 	}
@@ -271,10 +271,10 @@ func TestReadmitRecoveredProviders_NeverBuildsASecondSession(t *testing.T) {
 	rpsr.sessionManagers[chainKey] = sm
 	recovered := bootTestProviders("primary1")
 	rpsr.failedStaticProviders[chainKey] = recovered
-	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{0: createTestProviderSession("primary1", 1)}
+	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ProviderSessions{0: createTestProviderSession("primary1", 1)}
 
 	rpsr.readmitRecoveredProviders(chainKey, rpcEndpoint,
-		func([]*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ConsumerSessionsWithProvider {
+		func([]*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ProviderSessions {
 			t.Fatal("primary1 is in the pairing already: a second session would double its weight")
 			return nil
 		},
@@ -287,14 +287,14 @@ func TestReadmitRecoveredProviders_NeverBuildsASecondSession(t *testing.T) {
 // runRetryLoop runs a chain's retry loop for the rest of the test, and stops it before
 // the test's cleanups restore the retry delays it reads.
 func runRetryLoop(t *testing.T, rpsr *RPCSmartRouter, chainKey string, rpcEndpoint *routersession.RPCEndpoint,
-	convert func([]*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ConsumerSessionsWithProvider,
+	convert func([]*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ProviderSessions,
 ) {
 	t.Helper()
 	runRetryLoopWithParser(t, rpsr, chainKey, nil, rpcEndpoint, convert)
 }
 
 func runRetryLoopWithParser(t *testing.T, rpsr *RPCSmartRouter, chainKey string, chainParser chainlib.ChainParser, rpcEndpoint *routersession.RPCEndpoint,
-	convert func([]*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ConsumerSessionsWithProvider,
+	convert func([]*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ProviderSessions,
 ) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -334,7 +334,7 @@ func TestRetryPaired_APromotedProviderLeavesTheFailedList(t *testing.T) {
 	chainKey := rpcEndpoint.Key()
 	rpsr.sessionManagers[chainKey] = sm
 	providers := bootTestProviders("healthy", "flaky")
-	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{0: createTestProviderSession("healthy", 1)}
+	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ProviderSessions{0: createTestProviderSession("healthy", 1)}
 	rpsr.failedStaticProviders[chainKey] = providers[1:]
 	rpsr.reverifyInputs = map[string]*chainReverifyInputs{chainKey: {
 		rpcEndpoint:                rpcEndpoint,
@@ -391,7 +391,7 @@ func (rpsr *RPCSmartRouter) revalidateTier(
 	return batch.applyLocked(rpsr.reverifyInputs[rpcEndpoint.Key()], rpcEndpoint, tier, countAttempt)
 }
 
-func (rpsr *RPCSmartRouter) readmitRecoveredProviders(key string, endpoint *routersession.RPCEndpoint, convert func([]*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ConsumerSessionsWithProvider, primary, backup []*routersession.RPCStaticProviderEndpoint) {
+func (rpsr *RPCSmartRouter) readmitRecoveredProviders(key string, endpoint *routersession.RPCEndpoint, convert func([]*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ProviderSessions, primary, backup []*routersession.RPCStaticProviderEndpoint) {
 	rpsr.mu.Lock()
 	after := rpsr.readmitRecoveredProvidersLocked(key, endpoint, convert, primary, backup)
 	rpsr.mu.Unlock()

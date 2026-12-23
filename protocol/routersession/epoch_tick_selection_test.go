@@ -27,11 +27,11 @@ func selectAcrossEpochTick(t *testing.T, primaries, backups []string, usedProvid
 		currentEpoch:       csm.atomicReadCurrentEpoch(),
 	}
 
-	tier := func(addresses []string) map[uint64]*ConsumerSessionsWithProvider {
+	tier := func(addresses []string) map[uint64]*ProviderSessions {
 		if len(addresses) == 0 {
 			return nil
 		}
-		providers := map[uint64]*ConsumerSessionsWithProvider{}
+		providers := map[uint64]*ProviderSessions{}
 		for i, address := range addresses {
 			providers[uint64(i)] = mkBlockListProvider(address)
 		}

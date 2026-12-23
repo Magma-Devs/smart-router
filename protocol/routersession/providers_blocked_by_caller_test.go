@@ -18,21 +18,21 @@ func (b blockedProviders) GetBlockedProviders() []string { return b }
 // names every provider that could serve this request: its add-on and extensions decide which do, as
 // GetSessions filters them, not every provider the router has.
 func TestCallerBlockedEveryProvider_CountsTheProvidersOfTheRequestsRoute(t *testing.T) {
-	withAddon := &ConsumerSessionsWithProvider{PublicAddress: "with-debug", Endpoints: []*Endpoint{{
+	withAddon := &ProviderSessions{PublicAddress: "with-debug", Endpoints: []*Endpoint{{
 		NetworkAddress: "https://with-debug.example", Enabled: true,
 		Addons: map[string]struct{}{"debug": {}}, Extensions: map[string]struct{}{},
 	}}}
-	baseOnly := &ConsumerSessionsWithProvider{PublicAddress: "base-only", Endpoints: []*Endpoint{{
+	baseOnly := &ProviderSessions{PublicAddress: "base-only", Endpoints: []*Endpoint{{
 		NetworkAddress: "https://base-only.example", Enabled: true,
 		Addons: map[string]struct{}{}, Extensions: map[string]struct{}{},
 	}}}
-	backup := &ConsumerSessionsWithProvider{PublicAddress: "backup", Endpoints: []*Endpoint{{
+	backup := &ProviderSessions{PublicAddress: "backup", Endpoints: []*Endpoint{{
 		NetworkAddress: "https://backup.example", Enabled: true,
 		Addons: map[string]struct{}{}, Extensions: map[string]struct{}{},
 	}}}
-	csm := &ConsumerSessionManager{
-		pairing:         map[string]*ConsumerSessionsWithProvider{"with-debug": withAddon, "base-only": baseOnly},
-		backupProviders: map[string]*ConsumerSessionsWithProvider{"backup": backup},
+	csm := &SessionManager{
+		pairing:         map[string]*ProviderSessions{"with-debug": withAddon, "base-only": baseOnly},
+		backupProviders: map[string]*ProviderSessions{"backup": backup},
 	}
 	ctx := context.Background()
 	for _, tc := range []struct {
@@ -60,21 +60,21 @@ func TestCallerBlockedEveryProvider_CountsTheProvidersOfTheRequestsRoute(t *test
 // serve it (IsSupportingExtensions, lacksURLForMethod), so a block that leaves only such providers
 // out still excludes every provider that could serve the request.
 func TestCallerBlockedEveryProvider_LeavesOutProvidersWithoutTheRequestsExtensionOrMethod(t *testing.T) {
-	archive := &ConsumerSessionsWithProvider{PublicAddress: "archive", Endpoints: []*Endpoint{{
+	archive := &ProviderSessions{PublicAddress: "archive", Endpoints: []*Endpoint{{
 		NetworkAddress: "https://archive.example", Enabled: true,
 		Addons: map[string]struct{}{}, Extensions: map[string]struct{}{"archive": {}},
 	}}}
-	pruned := &ConsumerSessionsWithProvider{PublicAddress: "pruned", Endpoints: []*Endpoint{{
+	pruned := &ProviderSessions{PublicAddress: "pruned", Endpoints: []*Endpoint{{
 		NetworkAddress: "https://pruned.example", Enabled: true,
 		Addons: map[string]struct{}{}, Extensions: map[string]struct{}{},
 	}}}
-	callOnly := &ConsumerSessionsWithProvider{PublicAddress: "call-only", Endpoints: []*Endpoint{{
+	callOnly := &ProviderSessions{PublicAddress: "call-only", Endpoints: []*Endpoint{{
 		NetworkAddress: "https://call-only.example", Enabled: true,
 		Addons: map[string]struct{}{}, Extensions: map[string]struct{}{"archive": {}},
 		Methods: map[string]struct{}{"eth_call": {}},
 	}}}
-	csm := &ConsumerSessionManager{
-		pairing: map[string]*ConsumerSessionsWithProvider{"archive": archive, "pruned": pruned, "call-only": callOnly},
+	csm := &SessionManager{
+		pairing: map[string]*ProviderSessions{"archive": archive, "pruned": pruned, "call-only": callOnly},
 	}
 	ctx := context.Background()
 	for _, tc := range []struct {

@@ -468,7 +468,7 @@ func TestResetEndpointHealth_ClearsHeadStalled(t *testing.T) {
 	f.server.headStall.sync(map[string]struct{}{stuck.NetworkAddress: {}}, nil)
 
 	router := &RPCSmartRouter{
-		sessionManagers: map[string]*routersession.ConsumerSessionManager{"k": f.csm},
+		sessionManagers: map[string]*routersession.SessionManager{"k": f.csm},
 		rpcServers:      map[string]*RPCSmartRouterServer{"k": f.server},
 	}
 	resetEndpointHealth(debugMuxDeps{router: router})

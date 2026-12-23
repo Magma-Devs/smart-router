@@ -98,12 +98,12 @@ func TestCreateSmartRouterEndpoint_RefusesUnservedMethodBeforeDialing(t *testing
 	rpsr.reverifyInputs = make(map[string]*chainReverifyInputs)
 	endpoint := &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc", NetworkAddress: "127.0.0.1:0"}
 	metricsManager := metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{})
-	logs, err := metrics.NewRPCConsumerLogs(metricsManager, nil, nil)
+	logs, err := metrics.NewRPCLogs(metricsManager, nil, nil)
 	require.NoError(t, err)
 	options := &rpcSmartRouterStartOptions{
 		rpcEndpoints: []*routersession.RPCEndpoint{endpoint},
 		strategy:     provideroptimizer.StrategyBalanced,
-		cmdFlags:     common.ConsumerCmdFlags{StaticSpecPaths: []string{"../../specs/ethereum.json"}},
+		cmdFlags:     common.CmdFlags{StaticSpecPaths: []string{"../../specs/ethereum.json"}},
 		// blackhole:1 would fail loudly if dialed; the guard fires before we get there, so it never is.
 		staticProvidersList: []*routersession.RPCStaticProviderEndpoint{{
 			Name: "sim-1", ChainID: "ETH1", ApiInterface: "jsonrpc",

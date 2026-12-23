@@ -256,7 +256,7 @@ func TestRestChainListener_HealthPathNeverReachesTheRelay(t *testing.T) {
 			defer cancel()
 
 			stub := newRestHealthRelay()
-			logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+			logger, err := metrics.NewRPCLogs(nil, nil, nil)
 			require.NoError(t, err)
 			endpoint := &routersession.RPCEndpoint{
 				NetworkAddress:  "127.0.0.1:0",
@@ -265,7 +265,7 @@ func TestRestChainListener_HealthPathNeverReachesTheRelay(t *testing.T) {
 				HealthCheckPath: healthPath,
 			}
 			listener := NewRestChainListener(ctx, endpoint, stub, alwaysHealthyReporter{}, logger)
-			go listener.Serve(ctx, common.ConsumerCmdFlags{})
+			go listener.Serve(ctx, common.CmdFlags{})
 
 			var addr string
 			deadline := time.Now().Add(3 * time.Second)
@@ -320,7 +320,7 @@ func TestRestChainListener_RelaysTheBodyOfMethodsThatCarryOne(t *testing.T) {
 	defer cancel()
 
 	stub := &recordingRelaySender{send: answering(`{}`)}
-	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logger, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	endpoint := &routersession.RPCEndpoint{
 		NetworkAddress:  "127.0.0.1:0",
@@ -329,7 +329,7 @@ func TestRestChainListener_RelaysTheBodyOfMethodsThatCarryOne(t *testing.T) {
 		HealthCheckPath: common.DEFAULT_HEALTH_PATH,
 	}
 	listener := NewRestChainListener(ctx, endpoint, stub, alwaysHealthyReporter{}, logger)
-	go listener.Serve(ctx, common.ConsumerCmdFlags{})
+	go listener.Serve(ctx, common.CmdFlags{})
 
 	var addr string
 	deadline := time.Now().Add(3 * time.Second)
@@ -378,7 +378,7 @@ func TestRestListener_UndeclaredVerbIs405OnEveryHandler(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logger, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	refused := &RESTMethodNotAllowedError{Method: http.MethodPost, Allow: []string{http.MethodGet}}
 	listener := NewRestChainListener(ctx, &routersession.RPCEndpoint{
@@ -387,7 +387,7 @@ func TestRestListener_UndeclaredVerbIs405OnEveryHandler(t *testing.T) {
 		ApiInterface:    "rest",
 		HealthCheckPath: common.DEFAULT_HEALTH_PATH,
 	}, &recordingRelaySender{send: answeringWith(nil, refused)}, alwaysHealthyReporter{}, logger)
-	go listener.Serve(ctx, common.ConsumerCmdFlags{})
+	go listener.Serve(ctx, common.CmdFlags{})
 	var addr string
 	for deadline := time.Now().Add(3 * time.Second); addr == "" && time.Now().Before(deadline); {
 		if addr = listener.GetListeningAddress(); addr == "" {

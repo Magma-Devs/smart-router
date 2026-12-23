@@ -29,7 +29,7 @@ func newWriteOutcomeProcessor(t *testing.T, msg chainlib.ProtocolMessage, dispat
 	t.Helper()
 	usedProviders := routersession.NewUsedProviders(nil)
 	if dispatched > 0 {
-		sessions := routersession.ConsumerSessionsMap{}
+		sessions := routersession.SessionsMap{}
 		for i := 0; i < dispatched; i++ {
 			sessions["provider@"+string(rune('a'+i))] = &routersession.SessionInfo{}
 		}
@@ -77,7 +77,7 @@ func TestSendParsedRelay_ExpiredBeforeWriteDispatch(t *testing.T) {
 	server := &RPCSmartRouterServer{
 		listenEndpoint: &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"},
 		chainParser:    expiredWriteChainParser{},
-		sessionManager: &routersession.ConsumerSessionManager{},
+		sessionManager: &routersession.SessionManager{},
 	}
 
 	// The real state machine can report a timeout without dispatching an endpoint.
@@ -258,7 +258,7 @@ func TestWriteOutcomeIsUnknown_SecondBatchWithASilentEndpoint(t *testing.T) {
 	drain(t, processor)
 
 	// The retry lands on a third endpoint, which never answers.
-	processor.GetUsedProviders().AddUsed(routersession.ConsumerSessionsMap{"provider@c": &routersession.SessionInfo{}}, nil)
+	processor.GetUsedProviders().AddUsed(routersession.SessionsMap{"provider@c": &routersession.SessionInfo{}}, nil)
 	processor.SetStopReason(relaycore.StopReasonProcessingTimeout)
 
 	require.Equal(t, 1, processor.GetUsedProviders().SessionsLatestBatch(),

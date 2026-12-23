@@ -25,7 +25,7 @@ import (
 
 // blockedRecord reads the stored record for an address, failing the test if the provider is not
 // blocked at all — which is the more useful failure message when a trigger silently did nothing.
-func blockedRecord(t *testing.T, csm *ConsumerSessionManager, address string) BlockRecord {
+func blockedRecord(t *testing.T, csm *SessionManager, address string) BlockRecord {
 	t.Helper()
 	csm.lock.RLock()
 	defer csm.lock.RUnlock()
@@ -35,7 +35,7 @@ func blockedRecord(t *testing.T, csm *ConsumerSessionManager, address string) Bl
 }
 
 // blockedRecordCount lists the addresses that currently carry a block record.
-func blockedRecordCount(csm *ConsumerSessionManager) []string {
+func blockedRecordCount(csm *SessionManager) []string {
 	csm.lock.RLock()
 	defer csm.lock.RUnlock()
 	addresses := make([]string, 0, len(csm.blockedProviderRecords))
@@ -51,14 +51,14 @@ func blockedRecordCount(csm *ConsumerSessionManager) []string {
 // blocked list when some provider in the pairing has NOT already been tried by this request. With a
 // single provider that has been tried, the last-resort release cannot fire, so a block recorded
 // during GetSessions survives for the assertion instead of being wiped on the way out.
-func singleProviderCSM(t *testing.T, address string, endpointsEnabled bool) *ConsumerSessionManager {
+func singleProviderCSM(t *testing.T, address string, endpointsEnabled bool) *SessionManager {
 	t.Helper()
-	csm := CreateConsumerSessionManager()
-	pairing := map[uint64]*ConsumerSessionsWithProvider{
+	csm := CreateSessionManager()
+	pairing := map[uint64]*ProviderSessions{
 		0: {
 			PublicAddress:   address,
 			Endpoints:       []*Endpoint{{Connections: []*EndpointConnection{}, NetworkAddress: grpcListener, Enabled: endpointsEnabled}},
-			Sessions:        map[int64]*SingleConsumerSession{},
+			Sessions:        map[int64]*SingleSession{},
 			MaxComputeUnits: 200,
 			PairingEpoch:    firstEpochHeight,
 		},
@@ -170,7 +170,7 @@ func TestRetiredSessionDoesNotStrandTheProvider(t *testing.T) {
 	const address = "provider-dead-sessions"
 	csm := singleProviderCSM(t, address, true)
 	ctx := context.Background()
-	get := func() (ConsumerSessionsMap, error) {
+	get := func() (SessionsMap, error) {
 		return csm.GetSessions(ctx, 1, cuForFirstRequest, NewUsedProviders(nil), servicedBlockNumber, "", nil, common.NO_STATE, 0, "", "")
 	}
 
@@ -203,7 +203,7 @@ func TestRetiredSessionDoesNotStrandTheProvider(t *testing.T) {
 // keeps it blocked (see TestBlockRecord_CarriedRecordTakesTheScopeItIsReBlockedIn).
 func TestBlockReason_SurvivesTheEpochTransition(t *testing.T) {
 	const address = "provider-carried"
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, epochPairing(t, address, false), nil))
 
 	require.NoError(t, csm.blockProvider(context.Background(), address, BlockReasonExplicitSignal, true, csm.atomicReadCurrentEpoch(), 0, 0, nil))
@@ -228,7 +228,7 @@ func TestBlockReason_SurvivesTheEpochTransition(t *testing.T) {
 // come back, since a silently-withheld report would leave Reported=true promising a register entry
 // that does not exist.
 func TestBlockReason_ReportedMeansActuallyReported(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createPairingList("", true), nil))
 	address := csm.validAddresses[0]
 	epoch := csm.atomicReadCurrentEpoch()
@@ -247,7 +247,7 @@ func TestBlockReason_ReportedMeansActuallyReported(t *testing.T) {
 // A release must clear the record, or a provider back in rotation would still read as blocked on
 // /debug/provider-routing and in the per-reason gauge.
 func TestBlockRelease_ClearsTheRecord(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createPairingList("", true), nil))
 
 	address := csm.validAddresses[0]
@@ -268,13 +268,13 @@ func TestBlockRelease_ClearsTheRecord(t *testing.T) {
 func TestBlockRelease_BulkClearsEveryRecord(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
-		release func(csm *ConsumerSessionManager)
+		release func(csm *SessionManager)
 	}{
-		{"pool-empty", func(csm *ConsumerSessionManager) { csm.resetValidAddresses("", nil) }},
-		{"operator-reset", func(csm *ConsumerSessionManager) { csm.ResetBlockedProviders() }},
+		{"pool-empty", func(csm *SessionManager) { csm.resetValidAddresses("", nil) }},
+		{"operator-reset", func(csm *SessionManager) { csm.ResetBlockedProviders() }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			csm := CreateConsumerSessionManager()
+			csm := CreateSessionManager()
 			require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createPairingList("", true), nil))
 
 			// Block every provider. resetValidAddresses is a no-op while anything can still serve,
@@ -298,7 +298,7 @@ func TestBlockRelease_BulkClearsEveryRecord(t *testing.T) {
 // with its record (MAG-5078). The release used to drop it from the blocked list without readmitting
 // it, so it sat neither valid nor blocked until the next pairing rebuild.
 func TestPoolEmptyRelease_AddonReleasesOnlyWhatItReadmits(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createPairingList("", true), nil))
 	ctx := context.Background()
 
@@ -330,7 +330,7 @@ func TestPoolEmptyRelease_AddonReleasesOnlyWhatItReadmits(t *testing.T) {
 // The same holds for an extension with no add-on, such as archive, which takes the same branch of
 // the release (MAG-5078): only the blocked providers that serve the extension leave the blocked list.
 func TestPoolEmptyRelease_ExtensionReleasesOnlyWhatItReadmits(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createPairingList("", true), nil))
 	ctx := context.Background()
 
@@ -364,7 +364,7 @@ func TestPoolEmptyRelease_ExtensionReleasesOnlyWhatItReadmits(t *testing.T) {
 // reason's series stuck at 1 and a sum() over the gauge would double-count.
 func TestBlockedByReasonGauge_DoesNotDoubleCountAcrossAReasonChange(t *testing.T) {
 	rec := &stateSizeRecorder{}
-	csm := createConsumerSessionManagerWithMetrics(rec)
+	csm := createSessionManagerWithMetrics(rec)
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createPairingList("", true), nil))
 	address := csm.validAddresses[0]
 	epoch := csm.atomicReadCurrentEpoch()
@@ -401,7 +401,7 @@ func TestBlockedByReasonGauge_DoesNotDoubleCountAcrossAReasonChange(t *testing.T
 // /debug/provider-routing is the only trustworthy answer to "which providers are blocked", so the
 // reason has to reach it — and the plain address lists it already published must not change shape.
 func TestProviderRoutingSnapshot_CarriesTheReason(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createPairingList("", true), nil))
 	address := csm.validAddresses[0]
 	require.NoError(t, csm.blockProvider(context.Background(), address, BlockReasonExplicitSignal, true, csm.atomicReadCurrentEpoch(), 0, 16, nil))
@@ -427,7 +427,7 @@ func TestProviderRoutingSnapshot_CarriesTheReason(t *testing.T) {
 // left that provider looking eligible and idle at the same time, which reads as a bug that is not
 // there. The two must appear side by side and stay distinguishable.
 func TestProviderRoutingSnapshot_ReportsHeldOffSeparatelyFromBlocked(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createPairingList("", true), nil))
 
 	// A registry of our own, never the process-wide Shared one — a test that records a 429 into
@@ -458,19 +458,19 @@ func TestProviderRoutingSnapshot_ReportsHeldOffSeparatelyFromBlocked(t *testing.
 // and the record must not survive either walk.
 func TestBlockRelease_OverlapProviderReleasesOnceAndLeavesNoRecord(t *testing.T) {
 	const address = "provider-in-both-pools"
-	csm := CreateConsumerSessionManager()
-	provider := &ConsumerSessionsWithProvider{
+	csm := CreateSessionManager()
+	provider := &ProviderSessions{
 		PublicAddress:   address,
 		Endpoints:       []*Endpoint{{Connections: []*EndpointConnection{}, NetworkAddress: grpcListener, Enabled: true}},
-		Sessions:        map[int64]*SingleConsumerSession{},
+		Sessions:        map[int64]*SingleSession{},
 		MaxComputeUnits: 200,
 		PairingEpoch:    firstEpochHeight,
 	}
 	// The same address in both lists — UpdateAllProviders builds the two pools from separate inputs
 	// with no dedup, so this is a legitimate configuration rather than a contrived one.
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight,
-		map[uint64]*ConsumerSessionsWithProvider{0: provider},
-		map[uint64]*ConsumerSessionsWithProvider{0: provider}))
+		map[uint64]*ProviderSessions{0: provider},
+		map[uint64]*ProviderSessions{0: provider}))
 
 	require.NoError(t, csm.blockProvider(context.Background(), address, BlockReasonAllEndpointsDisabled, false, csm.atomicReadCurrentEpoch(), 0, 0, nil))
 	// Blocked as a regular provider; also force the backup side so both stores hold it at once.
@@ -497,7 +497,7 @@ func TestBlockRelease_OverlapProviderReleasesOnceAndLeavesNoRecord(t *testing.T)
 // An empty manager must still encode as [] rather than null, the same contract the existing
 // snapshot fields carry — a debug endpoint that returns null for "nothing blocked" reads as broken.
 func TestProviderRoutingSnapshot_EmptyManagerEncodesAsEmptyLists(t *testing.T) {
-	snapshot := CreateConsumerSessionManager().ProviderRoutingSnapshot()
+	snapshot := CreateSessionManager().ProviderRoutingSnapshot()
 	require.NotNil(t, snapshot.Blocked)
 	require.NotNil(t, snapshot.HeldOff)
 	require.Empty(t, snapshot.Blocked)
@@ -515,19 +515,19 @@ func TestProviderRoutingSnapshot_EmptyManagerEncodesAsEmptyLists(t *testing.T) {
 
 // dualPoolCSM registers the same provider in both the regular and the backup pool. UpdateAllProviders
 // builds the two from separate inputs with no dedup, so this is a legitimate configuration.
-func dualPoolCSM(t *testing.T, address string) (*ConsumerSessionManager, *ConsumerSessionsWithProvider) {
+func dualPoolCSM(t *testing.T, address string) (*SessionManager, *ProviderSessions) {
 	t.Helper()
-	provider := &ConsumerSessionsWithProvider{
+	provider := &ProviderSessions{
 		PublicAddress:   address,
 		Endpoints:       []*Endpoint{{Connections: []*EndpointConnection{}, NetworkAddress: grpcListener, Enabled: true}},
-		Sessions:        map[int64]*SingleConsumerSession{},
+		Sessions:        map[int64]*SingleSession{},
 		MaxComputeUnits: 200,
 		PairingEpoch:    firstEpochHeight,
 	}
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight,
-		map[uint64]*ConsumerSessionsWithProvider{0: provider},
-		map[uint64]*ConsumerSessionsWithProvider{0: provider}))
+		map[uint64]*ProviderSessions{0: provider},
+		map[uint64]*ProviderSessions{0: provider}))
 	return csm, provider
 }
 
@@ -539,7 +539,7 @@ func dualPoolCSM(t *testing.T, address string) (*ConsumerSessionManager, *Consum
 // same carried address. Reaching it through a full epoch would put the thing under test behind
 // several unrelated moving parts, so the fixture writes the second store directly; every release the
 // tests then exercise still goes through the product path.
-func blockInBothPools(t *testing.T, csm *ConsumerSessionManager, address string, reason BlockReason) {
+func blockInBothPools(t *testing.T, csm *SessionManager, address string, reason BlockReason) {
 	t.Helper()
 	require.NoError(t, csm.blockProvider(context.Background(), address, reason, false,
 		csm.atomicReadCurrentEpoch(), 0, 0, nil))
@@ -557,7 +557,7 @@ func TestBlockRecords_BackupDroppedFromConfigLeavesNoPhantom(t *testing.T) {
 	regular := createNamedPairingList("regular-a")
 	backup := createNamedPairingList("backup-b")
 
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, regular, backup))
 	require.NoError(t, csm.blockProvider(context.Background(), "backup-b", BlockReasonAllEndpointsDisabled,
 		false, csm.atomicReadCurrentEpoch(), 0, 0, nil))
@@ -623,7 +623,7 @@ func TestBlockRecords_BulkReleaseKeepsTheRecordOfAStillStandingBlock(t *testing.
 // re-fired the INFO on every block-triggering failure, reset Since so blocked_for never grew past a
 // few milliseconds, and overwrote the reason that actually took it out.
 func TestBlockRecords_ReBlockingABlockedBackupIsANoOp(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight,
 		createNamedPairingList("regular-a"), createNamedPairingList("backup-b")))
 	epoch := csm.atomicReadCurrentEpoch()
@@ -645,7 +645,7 @@ func TestBlockRecords_ReBlockingABlockedBackupIsANoOp(t *testing.T) {
 // The documented identity. Stated in docs/METRICS.md and in the Prometheus Help string, so it is
 // read by operators who cannot check it against the code — this test is what stops the two drifting.
 func TestBlockedByReasonGauge_SumsToBothPools(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight,
 		createNamedPairingList("regular-a"), createNamedPairingList("backup-b")))
 	epoch := csm.atomicReadCurrentEpoch()
@@ -772,7 +772,7 @@ func TestBlockRelease_EachEndingBlockIsAnnouncedWithItsOwnScope(t *testing.T) {
 // intervention is needed while the loop is already working on it.
 func TestBlockRecord_RepeatBlockRefreshesTheOutcomeButNotTheIdentity(t *testing.T) {
 	const address = "provider-reported-on-the-repeat"
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createNamedPairingList(address), nil))
 	epoch := csm.atomicReadCurrentEpoch()
 
@@ -806,7 +806,7 @@ func TestBlockRecord_RepeatBlockRefreshesTheOutcomeButNotTheIdentity(t *testing.
 // reliably.
 func TestBlockRecord_CarriedRecordTakesTheScopeItIsReBlockedIn(t *testing.T) {
 	const address = "moves-pools"
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight,
 		createNamedPairingList("other"), epochPairing(t, address, false)))
 	require.NoError(t, csm.blockProvider(context.Background(), address, BlockReasonAllEndpointsDisabled,
@@ -840,13 +840,13 @@ func TestBlockRecord_CarriedRecordTakesTheScopeItIsReBlockedIn(t *testing.T) {
 // direct RPC endpoints found" — a misconfiguration, not the gate under test. Failing on the wrong
 // branch would still make these tests pass, while proving reachability through a provider shape
 // that cannot occur in a correctly configured deployment.
-func epochPairing(t *testing.T, address string, usable bool) map[uint64]*ConsumerSessionsWithProvider {
+func epochPairing(t *testing.T, address string, usable bool) map[uint64]*ProviderSessions {
 	t.Helper()
 	// A connection object, not a live connection — NewDirectRPCConnection builds an HTTP client
 	// lazily and dials nothing, and the gate only asks whether one is present.
 	conn, err := NewDirectRPCConnection(context.Background(), common.NodeUrl{Url: "https://example.invalid:443/"}, 5, "")
 	require.NoError(t, err)
-	return map[uint64]*ConsumerSessionsWithProvider{
+	return map[uint64]*ProviderSessions{
 		0: {
 			PublicAddress: address,
 			Endpoints: []*Endpoint{{
@@ -854,7 +854,7 @@ func epochPairing(t *testing.T, address string, usable bool) map[uint64]*Consume
 				Enabled:           usable, // an endpoint that is present but disabled fails the gate
 				DirectConnections: []DirectRPCConnection{conn},
 			}},
-			Sessions:        map[int64]*SingleConsumerSession{},
+			Sessions:        map[int64]*SingleSession{},
 			MaxComputeUnits: 200,
 			PairingEpoch:    firstEpochHeight,
 			StaticProvider:  true,
@@ -864,7 +864,7 @@ func epochPairing(t *testing.T, address string, usable bool) map[uint64]*Consume
 
 // awaitEpochReleasePass waits for the release pass to have run. It is spawned from a defer that
 // sleeps up to 500ms, and its own cleanup empties previousEpochBlockedProviders last.
-func awaitEpochReleasePass(t *testing.T, csm *ConsumerSessionManager) {
+func awaitEpochReleasePass(t *testing.T, csm *SessionManager) {
 	t.Helper()
 	require.Eventually(t, func() bool {
 		csm.lock.RLock()
@@ -874,7 +874,7 @@ func awaitEpochReleasePass(t *testing.T, csm *ConsumerSessionManager) {
 }
 
 // isValidAddress reports whether the provider is back in routing.
-func isValidAddress(csm *ConsumerSessionManager, address string) bool {
+func isValidAddress(csm *SessionManager, address string) bool {
 	csm.lock.RLock()
 	defer csm.lock.RUnlock()
 	return slices.Contains(csm.validAddresses, address)
@@ -917,7 +917,7 @@ func TestEpochTransition_ProbeIsRequiredOnlyForAReportedProvider(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			csm := CreateConsumerSessionManager()
+			csm := CreateSessionManager()
 			require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, epochPairing(t, address, false), nil))
 
 			require.NoError(t, csm.blockProvider(context.Background(), address, BlockReasonAllEndpointsDisabled,
@@ -939,7 +939,7 @@ func TestEpochTransition_ProbeIsRequiredOnlyForAReportedProvider(t *testing.T) {
 // stays unfalsifiable.
 func TestEpochTransition_AReportedProviderThatPassesItsProbeIsReleased(t *testing.T) {
 	const address = "provider-healthy"
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, epochPairing(t, address, true), nil))
 
 	require.NoError(t, csm.blockProvider(context.Background(), address, BlockReasonAllEndpointsDisabled,
@@ -961,7 +961,7 @@ func TestEpochTransition_AReportedProviderThatPassesItsProbeIsReleased(t *testin
 // TestEpochTransition_AReportedProviderThatPassesItsProbeIsReleased failed now and then (MAG-4919).
 func TestEpochTransition_AnEarlierPassLeavesALaterUpdatesSetAlone(t *testing.T) {
 	const address = "provider-healthy"
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, epochPairing(t, address, true), nil))
 	require.NoError(t, csm.blockProvider(context.Background(), address, BlockReasonAllEndpointsDisabled,
 		true, csm.atomicReadCurrentEpoch(), MaxConsecutiveConnectionAttempts, 0, nil))
@@ -988,7 +988,7 @@ func TestEpochTransition_AnEarlierPassLeavesALaterUpdatesSetAlone(t *testing.T) 
 // track of why the provider is out.
 func TestEpochTransition_AMissingRecordStillFacesTheProbe(t *testing.T) {
 	const address = "provider-record-lost"
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, epochPairing(t, address, false), nil))
 
 	require.NoError(t, csm.blockProvider(context.Background(), address, BlockReasonAllEndpointsDisabled,
@@ -1013,7 +1013,7 @@ func TestEpochTransition_AMissingRecordStillFacesTheProbe(t *testing.T) {
 // faces the probe. Nothing asserted that.
 func TestEpochTransition_BackupAlwaysFacesTheProbeWhateverItsReportState(t *testing.T) {
 	const address = "backup-unreachable"
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight,
 		createNamedPairingList("regular-a"), epochPairing(t, address, false)))
 
@@ -1037,7 +1037,7 @@ func TestEpochTransition_BackupAlwaysFacesTheProbeWhateverItsReportState(t *test
 // still face the probe.
 func TestEpochTransition_AProviderReportedByARepeatBlockStillFacesTheProbe(t *testing.T) {
 	const address = "provider-blocked-twice"
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, epochPairing(t, address, false), nil))
 	epoch := csm.atomicReadCurrentEpoch()
 

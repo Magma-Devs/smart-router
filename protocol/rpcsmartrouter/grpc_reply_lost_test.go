@@ -159,8 +159,8 @@ func TestRelayInnerDirect_ProviderCutOnEveryCallIsSwitchedOff(t *testing.T) {
 	endpoint := &routersession.Endpoint{NetworkAddress: nodeUrl.Url, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{directConn}}
 	h := &directRelayHarness{
 		rpcss: &RPCSmartRouterServer{listenEndpoint: &routersession.RPCEndpoint{ChainID: "GRPCTEST", ApiInterface: "grpc"}},
-		session: &routersession.SingleConsumerSession{
-			Parent:     &routersession.ConsumerSessionsWithProvider{PublicAddress: "grpc-node-under-test", PairingEpoch: 100, Endpoints: []*routersession.Endpoint{endpoint}},
+		session: &routersession.SingleSession{
+			Parent:     &routersession.ProviderSessions{PublicAddress: "grpc-node-under-test", PairingEpoch: 100, Endpoints: []*routersession.Endpoint{endpoint}},
 			Connection: &routersession.DirectRPCSessionConnection{DirectConnection: directConn, EndpointAddress: nodeUrl.Url, Endpoint: endpoint},
 		},
 		endpoint: endpoint,
@@ -220,16 +220,16 @@ func startGRPCRouterWithReceiveLimit(t *testing.T, chainID, apis string, primari
 
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: chainID, ApiInterface: spectypes.APIInterfaceGrpc}
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, chainID)
-	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
-	providers := map[uint64]*routersession.ConsumerSessionsWithProvider{}
-	backupProviders := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	csm := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	providers := map[uint64]*routersession.ProviderSessions{}
+	backupProviders := map[uint64]*routersession.ProviderSessions{}
 	names := []string{}
 	for i, node := range append(append([]grpcReplyLostNode{}, primaries...), backups...) {
 		nodeUrl := common.NodeUrl{Url: "grpc://" + node.addr, GrpcConfig: common.GrpcConfig{AllowInsecure: true, ReflectionTimeout: time.Second, MaxReceiveMessageSize: receiveLimit}}
 		connection, err := routersession.NewDirectRPCConnection(ctx, nodeUrl, 5, "")
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = connection.Close() })
-		provider := routersession.NewConsumerSessionWithProvider(node.name, []*routersession.Endpoint{{NetworkAddress: nodeUrl.Url, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}}, 100000, 1, 1)
+		provider := routersession.NewProviderSessions(node.name, []*routersession.Endpoint{{NetworkAddress: nodeUrl.Url, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}}, 100000, 1, 1)
 		provider.StaticProvider = true
 		if i < len(primaries) {
 			providers[uint64(i)] = provider
@@ -240,7 +240,7 @@ func startGRPCRouterWithReceiveLimit(t *testing.T, chainID, apis string, primari
 	}
 	require.NoError(t, csm.UpdateAllProviders(1, providers, backupProviders))
 	csm.SetConfiguredProviderNames(names)
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	server := &RPCSmartRouterServer{
 		listenEndpoint:     rpcEndpoint,
@@ -255,7 +255,7 @@ func startGRPCRouterWithReceiveLimit(t *testing.T, chainID, apis string, primari
 	listenerDone := make(chan struct{})
 	go func() {
 		defer close(listenerDone)
-		listener.Serve(ctx, common.ConsumerCmdFlags{})
+		listener.Serve(ctx, common.CmdFlags{})
 	}()
 	t.Cleanup(func() {
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 2*time.Second)

@@ -11,12 +11,12 @@ import (
 	zerolog "github.com/rs/zerolog"
 )
 
-// BenchmarkGetValidConsumerSessionsAtLevel is one session selection, whose "Choosing providers" line
+// BenchmarkGetValidProviderSessionsAtLevel is one session selection, whose "Choosing providers" line
 // is written at debug and dropped at info.
 //
-//	go test ./protocol/routersession/ -run '^$' -bench GetValidConsumerSessionsAtLevel -benchmem -count 5 -p 1
-func BenchmarkGetValidConsumerSessionsAtLevel(b *testing.B) {
-	csm := CreateConsumerSessionManager()
+//	go test ./protocol/routersession/ -run '^$' -bench GetValidProviderSessionsAtLevel -benchmem -count 5 -p 1
+func BenchmarkGetValidProviderSessionsAtLevel(b *testing.B) {
+	csm := CreateSessionManager()
 	if err := csm.UpdateAllProviders(firstEpochHeight, createPairingList("", true), nil); err != nil {
 		b.Fatal(err)
 	}
@@ -31,7 +31,7 @@ func BenchmarkGetValidConsumerSessionsAtLevel(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
 				ignored := &ignoredProviders{providers: map[string]struct{}{}, currentEpoch: firstEpochHeight}
-				if _, err := csm.getValidConsumerSessionsWithProvider(ctx, 1, ignored, cuForFirstRequest, servicedBlockNumber, "", nil, nil, common.NO_STATE, 0, "", "", 0, 0); err != nil {
+				if _, err := csm.getValidProviderSessions(ctx, 1, ignored, cuForFirstRequest, servicedBlockNumber, "", nil, nil, common.NO_STATE, 0, "", "", 0, 0); err != nil {
 					b.Fatal(err)
 				}
 			}

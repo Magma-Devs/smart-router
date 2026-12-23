@@ -42,13 +42,13 @@ func retiredSessionCapacityRecovers(t *testing.T, sessionLimit int) {
 
 	const address = "retired-session-upstream"
 	ctx := context.Background()
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	pairing := epochPairing(t, address, true)
 	pairing[0].MaxComputeUnits = 1000000000
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, pairing, nil))
 	endpoint := csm.pairing[address].Endpoints[0]
 
-	get := func() (ConsumerSessionsMap, error) {
+	get := func() (SessionsMap, error) {
 		return csm.GetSessions(ctx, 1, cuForFirstRequest, NewUsedProviders(nil),
 			servicedBlockNumber, "", nil, common.NO_STATE, 0, "", "")
 	}
@@ -100,7 +100,7 @@ func retiredSessionCapacityRecovers(t *testing.T, sessionLimit int) {
 // own, permanently refused the provider with "No pairings available.", however healthy its node
 // was — about 16,000 failures to one provider in the reported outage, against a 1,000-session
 // ceiling. The fix reclaims a BlockListed session the next time this provider is asked for one
-// (GetConsumerSessionInstanceFromEndpoint), so the map never grows past the ceiling in the first
+// (GetSessionInstanceFromEndpoint), so the map never grows past the ceiling in the first
 // place, and a provider's node answering again is served at once, however many requests failed
 // earlier in the epoch.
 func TestRetiredSessionsNeverExhaustTheCeiling(t *testing.T) {
@@ -114,13 +114,13 @@ func TestRetiredSessionsNeverExhaustTheCeiling(t *testing.T) {
 
 	const address = "recovered-after-many-retirements"
 	ctx := context.Background()
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	pairing := epochPairing(t, address, true)
 	pairing[0].MaxComputeUnits = 1000000000
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, pairing, nil))
 	endpoint := csm.pairing[address].Endpoints[0]
 
-	get := func() (ConsumerSessionsMap, error) {
+	get := func() (SessionsMap, error) {
 		return csm.GetSessions(ctx, 1, cuForFirstRequest, NewUsedProviders(nil),
 			servicedBlockNumber, "", nil, common.NO_STATE, 0, "", "")
 	}
@@ -185,13 +185,13 @@ func TestReclaimedSessionLeavesNoQoSReportBehind(t *testing.T) {
 
 	const address = "reclaimed-session-qos"
 	ctx := context.Background()
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	pairing := epochPairing(t, address, true)
 	pairing[0].MaxComputeUnits = 1000000000
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, pairing, nil))
 	endpoint := csm.pairing[address].Endpoints[0]
 
-	get := func() (ConsumerSessionsMap, error) {
+	get := func() (SessionsMap, error) {
 		return csm.GetSessions(ctx, 1, cuForFirstRequest, NewUsedProviders(nil),
 			servicedBlockNumber, "", nil, common.NO_STATE, 0, "", "")
 	}

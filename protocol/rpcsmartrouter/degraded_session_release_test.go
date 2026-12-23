@@ -59,16 +59,16 @@ func sendToEveryEndpointStale(t *testing.T, msg archiveRequest) (*relaycore.Rela
 	staleEp2 := &routersession.Endpoint{NetworkAddress: "http://stale2:8545"}
 	seedEndpointTip("COSMOSHUB", "rest", "http://stale2:8545", 50)
 
-	mkSession := func(addr string, ep *routersession.Endpoint) *routersession.SingleConsumerSession {
-		return &routersession.SingleConsumerSession{
-			Parent:     &routersession.ConsumerSessionsWithProvider{PublicAddress: addr, Endpoints: []*routersession.Endpoint{ep}},
+	mkSession := func(addr string, ep *routersession.Endpoint) *routersession.SingleSession {
+		return &routersession.SingleSession{
+			Parent:     &routersession.ProviderSessions{PublicAddress: addr, Endpoints: []*routersession.Endpoint{ep}},
 			Connection: &routersession.DirectRPCSessionConnection{Endpoint: ep},
 			QoSManager: qos.NewQoSManager(),
 		}
 	}
 	sess1 := mkSession("provider@provider1", staleEp1)
 	sess2 := mkSession("provider@provider2", staleEp2)
-	for _, s := range []*routersession.SingleConsumerSession{sess1, sess2} {
+	for _, s := range []*routersession.SingleSession{sess1, sess2} {
 		_, ok := s.TryUseSession()
 		require.True(t, ok, "test setup: failed to lock session")
 	}
@@ -79,7 +79,7 @@ func sendToEveryEndpointStale(t *testing.T, msg archiveRequest) (*relaycore.Rela
 	plainKey := routersession.NewRouterKey(nil)
 	require.NoError(t, sess1.SetUsageForSession(0, nil, usedProviders, plainKey))
 	require.NoError(t, sess2.SetUsageForSession(0, nil, usedProviders, plainKey))
-	sessionsMap := routersession.ConsumerSessionsMap{
+	sessionsMap := routersession.SessionsMap{
 		"provider@provider1": &routersession.SessionInfo{Session: sess1},
 		"provider@provider2": &routersession.SessionInfo{Session: sess2},
 	}
@@ -98,7 +98,7 @@ func sendToEveryEndpointStale(t *testing.T, msg archiveRequest) (*relaycore.Rela
 		chainParser:       chainParser,
 		consistencyConfig: relaycore.DefaultConsistencyValidationConfig(),
 		chainState:        chainTip,
-		sessionManager: routersession.NewConsumerSessionManager(
+		sessionManager: routersession.NewSessionManager(
 			rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage()),
 	}
 
@@ -117,7 +117,7 @@ func TestSendRelayToDirectEndpoints_ReleasesADegradedSessionUnderItsOwnKey(t *te
 	relayProcessor := rejectEveryDegradedSession(t, archiveRequest{&MockProtocolMessage{
 		api:            &spectypes.Api{Name: "/cosmos/base/tendermint/v1beta1/blocks/latest"},
 		requestedBlock: spectypes.LATEST_BLOCK,
-		userData:       common.UserData{DappId: "test", ConsumerIp: "1.2.3.4"},
+		userData:       common.UserData{DappId: "test", ClientIp: "1.2.3.4"},
 	}})
 
 	usedProviders := relayProcessor.GetUsedProviders()
@@ -138,7 +138,7 @@ func TestWriteOutcomeIsUnknown_ADegradedWriteTheFilterKeptFromEveryNode(t *testi
 			Category: spectypes.SpecCategory{Stateful: common.CONSISTENCY_SELECT_ALL_PROVIDERS},
 		},
 		requestedBlock: spectypes.LATEST_BLOCK,
-		userData:       common.UserData{DappId: "test", ConsumerIp: "1.2.3.4"},
+		userData:       common.UserData{DappId: "test", ClientIp: "1.2.3.4"},
 	}}
 	relayProcessor := rejectEveryDegradedSession(t, msg)
 	relayProcessor.SetStopReason(relaycore.StopReasonProcessingTimeout)

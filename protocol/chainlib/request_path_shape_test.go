@@ -62,7 +62,7 @@ func TestRESTParser_APathWithAnAmbiguousSegmentIsRefused(t *testing.T) {
 }
 
 func TestRESTListener_APathWithAnAmbiguousSegmentIs400(t *testing.T) {
-	addr, _, calls := serveCosmosHubREST(t, common.ConsumerCmdFlags{})
+	addr, _, calls := serveCosmosHubREST(t, common.CmdFlags{})
 	for _, path := range ambiguousRESTPaths {
 		t.Run(path, func(t *testing.T) {
 			resp, body := sendRawHeaders(t, addr, fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\n\r\n", path, addr))

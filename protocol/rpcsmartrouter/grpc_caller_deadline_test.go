@@ -79,8 +79,8 @@ func newSlowGRPCNodeHarness(t *testing.T) *directRelayHarness {
 	endpoint := &routersession.Endpoint{NetworkAddress: nodeUrl.Url, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{directConn}}
 	return &directRelayHarness{
 		rpcss: &RPCSmartRouterServer{listenEndpoint: &routersession.RPCEndpoint{ChainID: "GRPCTEST", ApiInterface: spectypes.APIInterfaceGrpc}},
-		session: &routersession.SingleConsumerSession{
-			Parent:     &routersession.ConsumerSessionsWithProvider{PublicAddress: "slow-grpc-node", PairingEpoch: 100, Endpoints: []*routersession.Endpoint{endpoint}},
+		session: &routersession.SingleSession{
+			Parent:     &routersession.ProviderSessions{PublicAddress: "slow-grpc-node", PairingEpoch: 100, Endpoints: []*routersession.Endpoint{endpoint}},
 			Connection: &routersession.DirectRPCSessionConnection{DirectConnection: directConn, EndpointAddress: nodeUrl.Url, Endpoint: endpoint},
 		},
 		endpoint: endpoint,
@@ -300,8 +300,8 @@ func startGRPCRouterOverSlowNodes(t *testing.T, write bool, nodeAddrs []string) 
 
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: "GRPCTEST", ApiInterface: spectypes.APIInterfaceGrpc}
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "GRPCTEST")
-	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
-	providers := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	csm := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	providers := map[uint64]*routersession.ProviderSessions{}
 	names := make([]string, 0, len(nodeAddrs))
 	endpoints := make([]*routersession.Endpoint, 0, len(nodeAddrs))
 	for i, nodeAddr := range nodeAddrs {
@@ -316,15 +316,15 @@ func startGRPCRouterOverSlowNodes(t *testing.T, write bool, nodeAddrs []string) 
 		require.NoError(t, prewarmer.Prewarm(ctx))
 		endpoint := &routersession.Endpoint{NetworkAddress: nodeUrl.Url, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
 		name := "grpc-node-" + string(rune('a'+i))
-		provider := routersession.NewConsumerSessionWithProvider(name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+		provider := routersession.NewProviderSessions(name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
 		providers[uint64(i)] = provider
 		names = append(names, name)
 		endpoints = append(endpoints, endpoint)
 	}
-	require.NoError(t, csm.UpdateAllProviders(1, providers, map[uint64]*routersession.ConsumerSessionsWithProvider{}))
+	require.NoError(t, csm.UpdateAllProviders(1, providers, map[uint64]*routersession.ProviderSessions{}))
 	csm.SetConfiguredProviderNames(names)
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	server := &RPCSmartRouterServer{
 		listenEndpoint:     rpcEndpoint,
@@ -339,7 +339,7 @@ func startGRPCRouterOverSlowNodes(t *testing.T, write bool, nodeAddrs []string) 
 	listenerDone := make(chan struct{})
 	go func() {
 		defer close(listenerDone)
-		listener.Serve(ctx, common.ConsumerCmdFlags{})
+		listener.Serve(ctx, common.CmdFlags{})
 	}()
 	t.Cleanup(func() {
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 2*time.Second)

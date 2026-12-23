@@ -185,10 +185,10 @@ func newWriteServer(t *testing.T, tc writeInterfaceCase, chainParser chainlib.Ch
 	ctx := context.Background()
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: tc.chainID, ApiInterface: tc.apiInterface}
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, tc.chainID)
-	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	csm := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 
-	primaries := map[uint64]*routersession.ConsumerSessionsWithProvider{}
-	var backups map[uint64]*routersession.ConsumerSessionsWithProvider
+	primaries := map[uint64]*routersession.ProviderSessions{}
+	var backups map[uint64]*routersession.ProviderSessions
 	for i, upstreamCfg := range append(append([]writeUpstream{}, primaryUpstreams...), backupUpstreams...) {
 		counter, reply := &hits[i], upstreamCfg
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -230,20 +230,20 @@ func newWriteServer(t *testing.T, tc writeInterfaceCase, chainParser chainlib.Ch
 		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: url}, 5, "")
 		require.NoError(t, err)
 		endpoint := &routersession.Endpoint{NetworkAddress: url, Enabled: !upstreamCfg.disabled, DirectConnections: []routersession.DirectRPCConnection{connection}}
-		provider := routersession.NewConsumerSessionWithProvider(upstreamCfg.name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+		provider := routersession.NewProviderSessions(upstreamCfg.name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
 		if i < len(primaryUpstreams) {
 			primaries[uint64(i)] = provider
 			continue
 		}
 		if backups == nil {
-			backups = map[uint64]*routersession.ConsumerSessionsWithProvider{}
+			backups = map[uint64]*routersession.ProviderSessions{}
 		}
 		backups[uint64(i)] = provider
 	}
 	require.NoError(t, csm.UpdateAllProviders(1, primaries, backups))
 
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	return &RPCSmartRouterServer{
 		listenEndpoint:     rpcEndpoint,

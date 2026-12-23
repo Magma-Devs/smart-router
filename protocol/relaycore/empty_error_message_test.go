@@ -57,7 +57,7 @@ func TestReadWaitsThroughEmptyMessageError(t *testing.T) {
 	// Nothing else contends for the selection lock, so it is taken at once; a short deadline here
 	// would only add a way to fail on a loaded machine.
 	require.NoError(t, usedProviders.TryLockSelection(ctx))
-	usedProviders.AddUsed(routersession.ConsumerSessionsMap{"empty-error@test": &routersession.SessionInfo{}, "healthy@test": &routersession.SessionInfo{}}, nil)
+	usedProviders.AddUsed(routersession.SessionsMap{"empty-error@test": &routersession.SessionInfo{}, "healthy@test": &routersession.SessionInfo{}}, nil)
 
 	// Only the empty-message error has arrived, so nothing but that error can end a wait now. Each
 	// wait must run out its deadline instead: the error is a node error, and the healthy node has yet

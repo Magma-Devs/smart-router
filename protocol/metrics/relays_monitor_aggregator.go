@@ -24,11 +24,11 @@ type RelaysMonitorAggregator struct {
 	lock                 sync.RWMutex
 }
 
-func NewRelaysMonitorAggregator(interval time.Duration, rpcConsumerLogs HealthCheckUpdatable) *RelaysMonitorAggregator {
+func NewRelaysMonitorAggregator(interval time.Duration, rpcLogs HealthCheckUpdatable) *RelaysMonitorAggregator {
 	return &RelaysMonitorAggregator{
 		relaysMonitors:       map[string]*RelaysMonitor{},
 		ticker:               time.NewTicker(interval),
-		healthCheckUpdatable: rpcConsumerLogs,
+		healthCheckUpdatable: rpcLogs,
 		lock:                 sync.RWMutex{},
 	}
 }

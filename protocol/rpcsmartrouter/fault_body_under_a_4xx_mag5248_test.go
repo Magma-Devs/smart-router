@@ -42,7 +42,7 @@ func faultUnder(status int) refusalReply {
 func TestRead_AFaultBodyUnderA4xxIsScoredAsAFault_MAG5248(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	answer := refusalReply{http.StatusOK, refusalPeerAnswer}
 

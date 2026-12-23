@@ -374,7 +374,7 @@ func TestCheckGrpcRequestMessage_ReadsWithTheBuildTheUpstreamServesNow(t *testin
 func newParseFirstRelay() *recordingRelaySender {
 	relay := newGrpcRelay()
 	relay.send = func(call relayCall) (*common.RelayResult, error) {
-		if _, err := relay.ParseRelay(call.ctx, call.url, call.req, call.connectionType, call.dappID, call.consumerIp, call.metadata); err != nil {
+		if _, err := relay.ParseRelay(call.ctx, call.url, call.req, call.connectionType, call.dappID, call.clientIp, call.metadata); err != nil {
 			return nil, err
 		}
 		return &common.RelayResult{Reply: &pairingtypes.RelayReply{Data: []byte{}}}, nil
@@ -388,10 +388,10 @@ func newParseFirstRelay() *recordingRelaySender {
 func TestGrpcListener_RefusesAStreamCallWhoseBodyIsNotAProtobufMessage(t *testing.T) {
 	manager := newStubGRPCSubscriptionManager()
 	sender := streamingRelaySender{recordingRelaySender: newParseFirstRelay(), manager: manager}
-	newGrpc := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCConsumerLogs) ChainListener {
+	newGrpc := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCLogs) ChainListener {
 		return NewGrpcChainListener(ctx, endpoint, relay, alwaysHealthyReporter{}, logger, sender.parser)
 	}
-	addr := serveWithFlags(t, newGrpc, spectypes.APIInterfaceGrpc, sender, common.ConsumerCmdFlags{})
+	addr := serveWithFlags(t, newGrpc, spectypes.APIInterfaceGrpc, sender, common.CmdFlags{})
 	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
 	defer conn.Close()

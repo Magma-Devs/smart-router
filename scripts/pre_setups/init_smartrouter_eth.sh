@@ -86,7 +86,7 @@ export ETH_RPC_URL_2="${ETH_RPC_URL_2:-YOUR_ETH_RPC_PROVIDER_URL}"
 export ETH_RPC_URL_3="${ETH_RPC_URL_3:-https://ethereum-rpc.publicnode.com}"
 # Optional backup endpoint — emitted under `backup-direct-rpc:` only when set.
 # Backup providers are consulted by the smart router only when every primary
-# `direct-rpc` peer is exhausted (see consumer_session_manager.go backup fallback chain).
+# `direct-rpc` peer is exhausted (see session_manager.go backup fallback chain).
 export ETH_RPC_URL_4="${ETH_RPC_URL_4:-}"
 
 # WebSocket endpoints (required for subscriptions)

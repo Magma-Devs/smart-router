@@ -88,7 +88,7 @@ func onlyConnectionEnd(t *testing.T, read func() []map[string]any) map[string]an
 func connectionEndListener(t *testing.T, relaySender RelaySender, manager WSSubscriptionManager) (addr string, shutdown func()) {
 	t.Helper()
 	serveCtx, cancelServe := context.WithCancel(context.Background())
-	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logger, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	listener, addr := startTestJsonRPCListenerWithSubscriptions(t, serveCtx, common.DEFAULT_HEALTH_PATH, relaySender, logger, manager)
 	stopped := false

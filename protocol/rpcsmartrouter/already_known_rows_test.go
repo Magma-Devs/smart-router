@@ -31,7 +31,7 @@ import (
 func TestNonEVMRead_AlreadyKnownWordingGoesToThePeer_MAG5489(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -149,15 +149,15 @@ func alreadyKnownTestServer(t *testing.T, chainID string, chainParser chainlib.C
 
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: chainID, ApiInterface: spectypes.APIInterfaceJsonRPC}
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, chainID)
-	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	csm := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 	connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL}, 5, "")
 	require.NoError(t, err)
 	endpoint := &routersession.Endpoint{NetworkAddress: upstream.URL, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
-	provider := routersession.NewConsumerSessionWithProvider("upstream-a", []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+	provider := routersession.NewProviderSessions("upstream-a", []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 	provider.StaticProvider = true
-	require.NoError(t, csm.UpdateAllProviders(1, map[uint64]*routersession.ConsumerSessionsWithProvider{0: provider}, nil))
+	require.NoError(t, csm.UpdateAllProviders(1, map[uint64]*routersession.ProviderSessions{0: provider}, nil))
 
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	return &RPCSmartRouterServer{
 		listenEndpoint:     rpcEndpoint,
@@ -179,7 +179,7 @@ func TestStatusErrorDuplicate_IsNotTheEndpointsFaultWhereTheChainServesEVMJSONRP
 	rand.InitRandomSeed()
 	ctx := context.Background()
 	parsers := evmJSONRPCTestParsers(t)
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 
 	const alreadyKnown = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"already known"}}`

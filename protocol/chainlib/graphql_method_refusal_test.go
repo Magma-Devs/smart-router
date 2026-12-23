@@ -77,7 +77,7 @@ func TestGraphQLListener_AMethodOtherThanPostIsRefused(t *testing.T) {
 // The base listener no longer answers a DELETE itself: it reaches the listener's own route, which
 // every listener has (REST since MAG-5255). It used to get 204 before any route ran.
 func TestCreateAndSetupBaseAppListener_ADeleteReachesTheListenersRoute(t *testing.T) {
-	app := createAndSetupBaseAppListener(common.ConsumerCmdFlags{}, "/health", alwaysHealthyReporter{}, false)
+	app := createAndSetupBaseAppListener(common.CmdFlags{}, "/health", alwaysHealthyReporter{}, false)
 	app.Delete("/*", func(c *fiber.Ctx) error { return c.Status(http.StatusTeapot).SendString("route") })
 	response, err := app.Test(httptest.NewRequest(http.MethodDelete, "/x/y", nil))
 	require.NoError(t, err)

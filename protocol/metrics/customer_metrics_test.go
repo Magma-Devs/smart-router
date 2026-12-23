@@ -12,7 +12,7 @@ import (
 )
 
 // customerRequest builds the RelayMetrics a listener hands to SetRelayMetrics, with Success
-// already set the way RPCConsumerLogs.AddMetricFor* sets it.
+// already set the way RPCLogs.AddMetricFor* sets it.
 func customerRequest(customer, method string, success bool, latencyMs int64) *RelayMetrics {
 	rm := NewRelayAnalytics(customer, "ETH1", "jsonrpc")
 	rm.ApiMethod = method

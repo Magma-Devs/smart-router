@@ -155,8 +155,8 @@ const (
 	CROSS_VALIDATION_PLURALITY_SIZE_HEADER      = "router-cross-validation-plurality-size"
 	CROSS_VALIDATION_PLURALITY_PROVIDERS_HEADER = "router-cross-validation-plurality-providers"
 	// send http request to /router/health to see if the process is up - (ret code 200)
-	DEFAULT_HEALTH_PATH                                       = "/router/health"
-	MAXIMUM_ALLOWED_TIMEOUT_EXTEND_MULTIPLIER_BY_THE_CONSUMER = 4
+	DEFAULT_HEALTH_PATH                                     = "/router/health"
+	MAXIMUM_ALLOWED_TIMEOUT_EXTEND_MULTIPLIER_BY_THE_CLIENT = 4
 )
 
 // FORCE_CACHE_REFRESH_SKIPS names what a request carrying FORCE_CACHE_REFRESH_HEADER_NAME skips: the
@@ -233,8 +233,8 @@ var SPECIAL_DIRECTIVE_HEADERS = map[string]struct{}{
 }
 
 type UserData struct {
-	ConsumerIp string
-	DappId     string
+	ClientIp string
+	DappId   string
 }
 
 type NodeUrl struct {
@@ -398,7 +398,7 @@ func (url *NodeUrl) LowerContextTimeout(ctx context.Context, processingTimeout t
 	// allowing the consumer's context to increase the timeout by up to x2
 	// this allows the consumer to get extra timeout than the spec up to a threshold so
 	// the provider wont be attacked by infinite context timeout
-	processingTimeout *= MAXIMUM_ALLOWED_TIMEOUT_EXTEND_MULTIPLIER_BY_THE_CONSUMER
+	processingTimeout *= MAXIMUM_ALLOWED_TIMEOUT_EXTEND_MULTIPLIER_BY_THE_CLIENT
 	if url == nil || url.Timeout <= 0 {
 		return CapContextTimeout(ctx, processingTimeout)
 	}

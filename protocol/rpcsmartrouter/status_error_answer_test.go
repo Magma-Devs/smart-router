@@ -220,11 +220,11 @@ func scoreBitcoindRelay(t *testing.T, request string, selection relaycore.Select
 
 	type provider struct {
 		address  string
-		session  *routersession.SingleConsumerSession
+		session  *routersession.SingleSession
 		endpoint *routersession.Endpoint
 	}
 	providers := make([]provider, 0, len(upstreams))
-	sessions := routersession.ConsumerSessionsMap{}
+	sessions := routersession.SessionsMap{}
 	for i, answer := range upstreams {
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			if answer.afterAnAcceptance {
@@ -243,8 +243,8 @@ func scoreBitcoindRelay(t *testing.T, request string, selection relaycore.Select
 		endpoint := &routersession.Endpoint{NetworkAddress: upstream.URL}
 		directConn, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL}, 5, "")
 		require.NoError(t, err)
-		session := &routersession.SingleConsumerSession{
-			Parent: &routersession.ConsumerSessionsWithProvider{
+		session := &routersession.SingleSession{
+			Parent: &routersession.ProviderSessions{
 				PublicAddress: address,
 				Endpoints:     []*routersession.Endpoint{endpoint},
 			},
@@ -277,7 +277,7 @@ func scoreBitcoindRelay(t *testing.T, request string, selection relaycore.Select
 		listenEndpoint:    rpcEndpoint,
 		chainParser:       chainParser,
 		consistencyConfig: relaycore.DefaultConsistencyValidationConfig(),
-		sessionManager: routersession.NewConsumerSessionManager(rpcEndpoint, spy, nil, "test-router",
+		sessionManager: routersession.NewSessionManager(rpcEndpoint, spy, nil, "test-router",
 			routersession.NewActiveSubscriptionProvidersStorage()),
 	}
 
@@ -518,7 +518,7 @@ func countAttempts(t *testing.T, chainID, apiInterface, request string, status i
 	server, providerHits, _ := threeProviderRouterOn(t, chainID, apiInterface, newScoringSpy(chainID), func(int64) upstreamReply {
 		return upstreamReply{status, reply}
 	})
-	logs, err := metrics.NewRPCConsumerLogs(server.smartRouterEndpointMetrics, nil, nil)
+	logs, err := metrics.NewRPCLogs(server.smartRouterEndpointMetrics, nil, nil)
 	require.NoError(t, err)
 	server.rpcSmartRouterLogs = logs
 	server.relayErrors = relaycore.NewRelayErrorTally()
@@ -579,17 +579,17 @@ func newBitcoindBurstServer(t *testing.T, chainParser chainlib.ChainParser, prov
 func newBitcoindServerWithBackup(t *testing.T, chainParser chainlib.ChainParser, providers int, status int, reply string, backup *upstreamReply) (*RPCSmartRouterServer, []*routersession.Endpoint, *scoringSpyOptimizer, *atomic.Int64) {
 	t.Helper()
 	ctx := context.Background()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: "BTC", ApiInterface: spectypes.APIInterfaceJsonRPC}
 	spy := &scoringSpyOptimizer{
 		ProviderOptimizer: provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "BTC"),
 	}
-	csm := routersession.NewConsumerSessionManager(rpcEndpoint, spy, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	csm := routersession.NewSessionManager(rpcEndpoint, spy, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 
 	hits := &atomic.Int64{}
-	pairing := map[uint64]*routersession.ConsumerSessionsWithProvider{}
-	backups := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	pairing := map[uint64]*routersession.ProviderSessions{}
+	backups := map[uint64]*routersession.ProviderSessions{}
 	endpoints := make([]*routersession.Endpoint, 0, providers+1)
 	all := providers
 	if backup != nil {
@@ -610,7 +610,7 @@ func newBitcoindServerWithBackup(t *testing.T, chainParser chainlib.ChainParser,
 		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL}, 5, "")
 		require.NoError(t, err)
 		endpoint := &routersession.Endpoint{NetworkAddress: upstream.URL, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
-		provider := routersession.NewConsumerSessionWithProvider(fmt.Sprintf("btc-%d", i), []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+		provider := routersession.NewProviderSessions(fmt.Sprintf("btc-%d", i), []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
 		if i < providers {
 			pairing[uint64(i)] = provider

@@ -48,7 +48,7 @@ func newPairedRetryRig(t *testing.T, providers ...*routersession.RPCStaticProvid
 	}
 	inputs.retries.jitter = func() float64 { return 0 }
 	rpsr.reverifyInputs = map[string]*chainReverifyInputs{chainKey: inputs}
-	sessions := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	sessions := map[uint64]*routersession.ProviderSessions{}
 	for i, p := range providers {
 		admission, err := validateProviderCollections(t.Context(), p, parser, 20*time.Second)
 		require.NoError(t, err, p.Name)
@@ -61,7 +61,7 @@ func newPairedRetryRig(t *testing.T, providers ...*routersession.RPCStaticProvid
 	return &pairedRetryRig{rpsr: rpsr, chainKey: chainKey, endpoint: endpoint, inputs: inputs, admissions: admissions}
 }
 
-func (r *pairedRetryRig) session(t *testing.T, name string) *routersession.ConsumerSessionsWithProvider {
+func (r *pairedRetryRig) session(t *testing.T, name string) *routersession.ProviderSessions {
 	t.Helper()
 	r.rpsr.mu.Lock()
 	defer r.rpsr.mu.Unlock()
@@ -160,7 +160,7 @@ func TestVerificationRetries_ADemoteStreakAdvancesOnRetries(t *testing.T) {
 	chainKey := endpoint.Key()
 	rpsr.sessionManagers[chainKey] = sm
 	providers := bootTestProviders("primary", "flaky")
-	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{
+	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ProviderSessions{
 		0: createTestProviderSession("primary", 1),
 		1: createTestProviderSession("flaky", 1),
 	}
@@ -212,7 +212,7 @@ func TestDecideReverification_DropsAProbeAnotherPassOvertook(t *testing.T) {
 	providers := bootTestProviders("flaky")
 	inputs := &chainReverifyInputs{rpcEndpoint: bootTestEndpoint(), configuredStatic: providers}
 	inputs.appliedVerdict(reverifyTierStatic, "flaky", time.Now(), nil)
-	fresh := map[uint64]*routersession.ConsumerSessionsWithProvider{0: createTestProviderSession("flaky", 1)}
+	fresh := map[uint64]*routersession.ProviderSessions{0: createTestProviderSession("flaky", 1)}
 
 	next, demoted, promoted := decideReverification(inputs, fresh, reverifyTierStatic, 1,
 		[]reverifyProbe{{provider: providers[0], err: errors.New("down"), started: time.Now().Add(-time.Second)}}, true)
@@ -304,7 +304,7 @@ func TestVerificationRetries_AProviderReadmittedDegradedStaysScheduled(t *testin
 	// As boot does: the checks the pass that refused it failed are on the schedule.
 	inputs.noteFailure(reverifyTierStatic, provider.Name, err)
 	inputs.rescheduleFailed(reverifyTierStatic, provider, nil, chainlib.ProviderAdmission{}, err, true)
-	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeReverifySession(steady.Name, 0)}
+	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ProviderSessions{0: makeReverifySession(steady.Name, 0)}
 
 	up.become(urlA, upArchive)
 	runRetryLoopWithParser(t, rpsr, chainKey, parser, endpoint, fakeConvertSessions(0))
@@ -423,7 +423,7 @@ func TestVerificationRetries_AProviderOutOfThePairingRetriesOnlyWhatRefusedIt(t 
 	inputs.rescheduleFailed(reverifyTierStatic, provider, nil, chainlib.ProviderAdmission{}, err, true)
 	chainID := chainlib.CheckID{Name: "chain-id"}
 	require.Equal(t, []chainlib.CheckID{chainID}, inputs.retries.checksOf(reverifyTierStatic, provider.Name))
-	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeReverifySession(steady.Name, 0)}
+	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ProviderSessions{0: makeReverifySession(steady.Name, 0)}
 	booted := len(up.methods("http", path))
 
 	runRetryLoopWithParser(t, rpsr, chainKey, parser, endpoint, fakeConvertSessions(0))

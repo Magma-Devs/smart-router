@@ -549,16 +549,16 @@ func TestNodeUrlMethodsListReverifyLeavesAHeldUrlDisabled(t *testing.T) {
 	require.Equal(t, []int{0}, heldProbe.admission.HeldUndecidedURLs(), "trustless-rpc, asked outside the url's list, decided nothing")
 	require.Empty(t, passingProbe.admission.HeldUndecidedURLs())
 
-	disabled := func(name, url string) (*routersession.ConsumerSessionsWithProvider, *routersession.Endpoint) {
+	disabled := func(name, url string) (*routersession.ProviderSessions, *routersession.Endpoint) {
 		endpoint := &routersession.Endpoint{NetworkAddress: url, Enabled: false, ConnectionRefusals: routersession.MaxConsecutiveConnectionAttempts}
-		session := routersession.NewConsumerSessionWithProvider(name, []*routersession.Endpoint{endpoint}, 100, uint64(1), int64(1))
+		session := routersession.NewProviderSessions(name, []*routersession.Endpoint{endpoint}, 100, uint64(1), int64(1))
 		session.StaticProvider = true
 		return session, endpoint
 	}
 	heldSession, heldEndpoint := disabled(held.Name, heldNode.url)
 	passingSession, passingEndpoint := disabled(passing.Name, passingNode.url)
 	resetReverifiedHealth(&chainReverifyInputs{chainParser: parser}, reverifyTierStatic,
-		map[uint64]*routersession.ConsumerSessionsWithProvider{0: heldSession, 1: passingSession},
+		map[uint64]*routersession.ProviderSessions{0: heldSession, 1: passingSession},
 		[]reverifyProbe{heldProbe, passingProbe})
 	require.False(t, heldEndpoint.IsUsable(), "a check that decided nothing resurrects nothing")
 	require.Equal(t, routersession.MaxConsecutiveConnectionAttempts, heldEndpoint.ConnectionRefusals)
@@ -600,7 +600,7 @@ func reverifyListedProvider(t *testing.T, provider *routersession.RPCStaticProvi
 	var passes []func(index int) (refused, held bool)
 	for pass := 1; pass <= 3; pass++ {
 		before(pass)
-		active := map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeSession(provider.Name)}
+		active := map[uint64]*routersession.ProviderSessions{0: makeSession(provider.Name)}
 		probeAndApplyReverification(t.Context(), inputs, active, reverifyTierStatic, 100)
 		admission := admissions.admissionFor(provider)
 		passes = append(passes, func(index int) (bool, bool) { return admission.URLRefused(index), admission.URLHeld(index) })

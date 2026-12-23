@@ -6,7 +6,7 @@ package metrics
 //   - RelayUsageEvent: one per relay, fired from the chainlib transports
 //     (rest, jsonRPC, tendermintRPC, grpc, websocket).
 //   - OptimizerQoSReportToSend: periodic per-(chain, provider) score
-//     snapshots, fired from ConsumerOptimizerQoSClient on its sampling tick.
+//     snapshots, fired from OptimizerQoSClient on its sampling tick.
 //
 // Both call paths MUST be non-blocking: implementations drop events on full
 // buffers and account for them in DroppedCount via Stats. Telemetry latency

@@ -44,7 +44,7 @@ func goldenRelayCalls(relay *recordingRelaySender) []string {
 		}
 		sort.Strings(names)
 		calls = append(calls, fmt.Sprintf("url=%q req=%q connectionType=%q consumerIp=%q headers=%s %s=%q",
-			call.url, call.req, call.connectionType, call.consumerIp, strings.Join(names, ","), goldenRequestHeader, goldenHeader))
+			call.url, call.req, call.connectionType, call.clientIp, strings.Join(names, ","), goldenRequestHeader, goldenHeader))
 	}
 	return calls
 }
@@ -172,7 +172,7 @@ func TestListenerHandlers_Golden(t *testing.T) {
 
 func serveGoldenListener(t *testing.T, ctx context.Context, apiInterface string, relay RelaySender) string {
 	t.Helper()
-	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logger, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	endpoint := &routersession.RPCEndpoint{NetworkAddress: "127.0.0.1:0", ChainID: "COSMOSHUB", ApiInterface: apiInterface, HealthCheckPath: common.DEFAULT_HEALTH_PATH}
 	var listener ChainListener
@@ -186,7 +186,7 @@ func serveGoldenListener(t *testing.T, ctx context.Context, apiInterface string,
 	case spectypes.APIInterfaceGraphQL:
 		listener = NewGraphQLChainListener(ctx, endpoint, relay, alwaysHealthyReporter{}, logger)
 	}
-	go listener.Serve(ctx, common.ConsumerCmdFlags{})
+	go listener.Serve(ctx, common.CmdFlags{})
 	addr := ""
 	for deadline := time.Now().Add(3 * time.Second); addr == "" && time.Now().Before(deadline); {
 		if addr = listener.GetListeningAddress(); addr == "" {

@@ -47,7 +47,7 @@ func TestEndpointHealthSnapshot_TracksDisableAndRecovery(t *testing.T) {
 // TestProviderRoutingSnapshot_CopiesAndSortsNonNil verifies ProviderRoutingSnapshot returns non-nil
 // (JSON-array, not null) copies of the three routing slices, with backups sorted deterministically.
 func TestProviderRoutingSnapshot_CopiesAndSortsNonNil(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 
 	// Empty CSM: every slice is non-nil so /debug/provider-routing emits [] not null.
 	s := csm.ProviderRoutingSnapshot()

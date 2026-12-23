@@ -62,7 +62,7 @@ func BenchmarkGRPCServer(b *testing.B) {
 	defer srv.Stop()
 	defer lis.Close()
 
-	csp := &ConsumerSessionsWithProvider{}
+	csp := &ProviderSessions{}
 	if err := testutil.WaitForServer(func(ctx context.Context) error {
 		_, conn, err := csp.ConnectRawClientWithTimeout(ctx, address)
 		if err == nil {

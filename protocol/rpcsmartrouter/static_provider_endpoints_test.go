@@ -13,7 +13,7 @@ import (
 // TestParseStaticProviderEndpoints_BackupProvidersYAMLLoading backfills
 // MAG-1872 item 1: backup-direct-rpc enabled vs disabled through the
 // YAML-config-loading path. The previous coverage exercised backup-provider
-// selection via the direct API (consumer_session_manager_test.go), but did
+// selection via the direct API (session_manager_test.go), but did
 // not validate that the YAML key-presence and absent-key branches both work
 // — the path actually used by the cobra command.
 func TestParseStaticProviderEndpoints_BackupProvidersYAMLLoading(t *testing.T) {

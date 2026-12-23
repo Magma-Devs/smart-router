@@ -174,12 +174,12 @@ func sendToListener(t *testing.T, ctx context.Context, method, url, body string)
 // PROVIDER_UNAVAILABLE error under the caller's id, with its sentence alone and the request's guid in
 // error.data.
 func TestWebSocketFrame_APinTheRouterCannotUseIsAnsweredWithItsSentenceAlone(t *testing.T) {
-	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logger, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	const sentence = "Selected provider not available"
 	for name, shape := range map[string]failedRelayShape{"jsonrpc": jsonRPCFailedRelay, "tendermintrpc": tendermintRPCFailedRelay} {
 		t.Run(name, func(t *testing.T) {
-			cwm := NewConsumerWebsocketManager(ConsumerWebsocketManagerOptions{FailedRelay: shape})
+			cwm := NewClientWebsocketManager(ClientWebsocketManagerOptions{FailedRelay: shape})
 			reply := failedRelayReplyFor(nil, unusablePinRelayError(sentence, routersession.SelectedProviderUnavailableError), "42", []byte(wsFailedRelayRequest), cwm.failedRelay, logger)
 			var frame struct {
 				ID    json.RawMessage `json:"id"`

@@ -102,8 +102,8 @@ func TestRelayProcessorHappyFlow(t *testing.T) {
 		chainMsg, err := chainParser.ParseMsg("/cosmos/base/tendermint/v1beta1/blocks/17", nil, http.MethodGet, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
 		require.NoError(t, err)
 		dappId := "dapp"
-		consumerIp := "123.11"
-		protocolMessage := chainlib.NewProtocolMessage(chainMsg, nil, nil, dappId, consumerIp)
+		clientIp := "123.11"
+		protocolMessage := chainlib.NewProtocolMessage(chainMsg, nil, nil, dappId, clientIp)
 		usedProviders := routersession.NewUsedProviders(nil)
 		relayProcessor := NewRelayProcessor(ctx, nil, RelayProcessorMetrics, RelayProcessorMetrics, newMockRelayStateMachine(protocolMessage, usedProviders))
 
@@ -114,8 +114,8 @@ func TestRelayProcessorHappyFlow(t *testing.T) {
 		require.Nil(t, canUse)
 		require.Zero(t, usedProviders.CurrentlyUsed())
 		require.Zero(t, usedProviders.SessionsLatestBatch())
-		consumerSessionsMap := routersession.ConsumerSessionsMap{"provider@test": &routersession.SessionInfo{}, "provider@test2": &routersession.SessionInfo{}}
-		usedProviders.AddUsed(consumerSessionsMap, nil)
+		sessionsMap := routersession.SessionsMap{"provider@test": &routersession.SessionInfo{}, "provider@test2": &routersession.SessionInfo{}}
+		usedProviders.AddUsed(sessionsMap, nil)
 		// The deadline is the wait for a response that lands at 5 ms, not what is under test: at
 		// 10 ms a 5 ms stall of a loaded machine failed the test, about once in a hundred runs.
 		// WaitForResults returns when the response lands, so the wider deadline costs no time.
@@ -165,8 +165,8 @@ func TestRelayProcessorTimeout(t *testing.T) {
 		require.Nil(t, canUse)
 		require.Zero(t, usedProviders.CurrentlyUsed())
 		require.Zero(t, usedProviders.SessionsLatestBatch())
-		consumerSessionsMap := routersession.ConsumerSessionsMap{"provider@test": &routersession.SessionInfo{}, "provider@test2": &routersession.SessionInfo{}}
-		usedProviders.AddUsed(consumerSessionsMap, nil)
+		sessionsMap := routersession.SessionsMap{"provider@test": &routersession.SessionInfo{}, "provider@test2": &routersession.SessionInfo{}}
+		usedProviders.AddUsed(sessionsMap, nil)
 		go func() {
 			time.Sleep(time.Millisecond * 5)
 			ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*10)
@@ -174,8 +174,8 @@ func TestRelayProcessorTimeout(t *testing.T) {
 			canUse := usedProviders.TryLockSelection(ctx)
 			require.NoError(t, ctx.Err())
 			require.Nil(t, canUse)
-			consumerSessionsMap := routersession.ConsumerSessionsMap{"provider@test3": &routersession.SessionInfo{}, "provider@test4": &routersession.SessionInfo{}}
-			usedProviders.AddUsed(consumerSessionsMap, nil)
+			sessionsMap := routersession.SessionsMap{"provider@test3": &routersession.SessionInfo{}, "provider@test4": &routersession.SessionInfo{}}
+			usedProviders.AddUsed(sessionsMap, nil)
 		}()
 		go SendSuccessResp(relayProcessor, "provider@test", time.Millisecond*20)
 		ctx, cancel = context.WithTimeout(context.Background(), time.Millisecond*200)
@@ -218,8 +218,8 @@ func TestRelayProcessorRetry(t *testing.T) {
 		require.Nil(t, canUse)
 		require.Zero(t, usedProviders.CurrentlyUsed())
 		require.Zero(t, usedProviders.SessionsLatestBatch())
-		consumerSessionsMap := routersession.ConsumerSessionsMap{"provider@test": &routersession.SessionInfo{}, "provider@test2": &routersession.SessionInfo{}}
-		usedProviders.AddUsed(consumerSessionsMap, nil)
+		sessionsMap := routersession.SessionsMap{"provider@test": &routersession.SessionInfo{}, "provider@test2": &routersession.SessionInfo{}}
+		usedProviders.AddUsed(sessionsMap, nil)
 
 		go SendProtocolError(relayProcessor, "provider@test", time.Millisecond*5, fmt.Errorf("bad"))
 		go SendSuccessResp(relayProcessor, "provider@test2", time.Millisecond*20)
@@ -264,8 +264,8 @@ func TestRelayProcessorExhaustedTransportErrors(t *testing.T) {
 		canUse := usedProviders.TryLockSelection(ctx)
 		require.NoError(t, ctx.Err())
 		require.Nil(t, canUse)
-		consumerSessionsMap := routersession.ConsumerSessionsMap{"provider@test": &routersession.SessionInfo{}, "provider@test2": &routersession.SessionInfo{}}
-		usedProviders.AddUsed(consumerSessionsMap, nil)
+		sessionsMap := routersession.SessionsMap{"provider@test": &routersession.SessionInfo{}, "provider@test2": &routersession.SessionInfo{}}
+		usedProviders.AddUsed(sessionsMap, nil)
 
 		go SendProtocolError(relayProcessor, "provider@test", time.Millisecond*5, fmt.Errorf("bad"))
 		go SendProtocolError(relayProcessor, "provider@test2", time.Millisecond*5, fmt.Errorf("bad"))
@@ -312,8 +312,8 @@ func TestRelayProcessorRetryNodeError(t *testing.T) {
 		require.Nil(t, canUse)
 		require.Zero(t, usedProviders.CurrentlyUsed())
 		require.Zero(t, usedProviders.SessionsLatestBatch())
-		consumerSessionsMap := routersession.ConsumerSessionsMap{"provider@test": &routersession.SessionInfo{}, "provider@test2": &routersession.SessionInfo{}}
-		usedProviders.AddUsed(consumerSessionsMap, nil)
+		sessionsMap := routersession.SessionsMap{"provider@test": &routersession.SessionInfo{}, "provider@test2": &routersession.SessionInfo{}}
+		usedProviders.AddUsed(sessionsMap, nil)
 
 		go SendProtocolError(relayProcessor, "provider@test", time.Millisecond*5, fmt.Errorf("bad"))
 		go SendNodeError(relayProcessor, "provider@test2", time.Millisecond*20)
@@ -359,8 +359,8 @@ func TestRelayProcessorStatefulApi(t *testing.T) {
 		require.Nil(t, canUse)
 		require.Zero(t, usedProviders.CurrentlyUsed())
 		require.Zero(t, usedProviders.SessionsLatestBatch())
-		consumerSessionsMap := routersession.ConsumerSessionsMap{"provider4@test": &routersession.SessionInfo{}, "provider3@test": &routersession.SessionInfo{}, "provider@test": &routersession.SessionInfo{}, "provider2@test": &routersession.SessionInfo{}}
-		usedProviders.AddUsed(consumerSessionsMap, nil)
+		sessionsMap := routersession.SessionsMap{"provider4@test": &routersession.SessionInfo{}, "provider3@test": &routersession.SessionInfo{}, "provider@test": &routersession.SessionInfo{}, "provider2@test": &routersession.SessionInfo{}}
+		usedProviders.AddUsed(sessionsMap, nil)
 		go SendProtocolError(relayProcessor, "provider@test", time.Millisecond*5, fmt.Errorf("bad"))
 		go SendNodeError(relayProcessor, "provider2@test", time.Millisecond*20)
 		go SendNodeError(relayProcessor, "provider3@test", time.Millisecond*25)
@@ -414,8 +414,8 @@ func TestRelayProcessorStatefulApiErr(t *testing.T) {
 		require.Nil(t, canUse)
 		require.Zero(t, usedProviders.CurrentlyUsed())
 		require.Zero(t, usedProviders.SessionsLatestBatch())
-		consumerSessionsMap := routersession.ConsumerSessionsMap{"provider4@test": &routersession.SessionInfo{}, "provider3@test": &routersession.SessionInfo{}, "provider@test": &routersession.SessionInfo{}, "provider2@test": &routersession.SessionInfo{}}
-		usedProviders.AddUsed(consumerSessionsMap, nil)
+		sessionsMap := routersession.SessionsMap{"provider4@test": &routersession.SessionInfo{}, "provider3@test": &routersession.SessionInfo{}, "provider@test": &routersession.SessionInfo{}, "provider2@test": &routersession.SessionInfo{}}
+		usedProviders.AddUsed(sessionsMap, nil)
 		go SendProtocolError(relayProcessor, "provider@test", time.Millisecond*5, fmt.Errorf("bad"))
 		go SendNodeError(relayProcessor, "provider2@test", time.Millisecond*20)
 		go SendNodeError(relayProcessor, "provider3@test", time.Millisecond*25)
@@ -463,8 +463,8 @@ func TestRelayProcessorLatest(t *testing.T) {
 		require.Zero(t, usedProviders.CurrentlyUsed())
 		require.Zero(t, usedProviders.SessionsLatestBatch())
 
-		consumerSessionsMap := routersession.ConsumerSessionsMap{"provider@test": &routersession.SessionInfo{}, "provider@test2": &routersession.SessionInfo{}}
-		usedProviders.AddUsed(consumerSessionsMap, nil)
+		sessionsMap := routersession.SessionsMap{"provider@test": &routersession.SessionInfo{}, "provider@test2": &routersession.SessionInfo{}}
+		usedProviders.AddUsed(sessionsMap, nil)
 
 		go SendProtocolError(relayProcessor, "provider@test", time.Millisecond*5, fmt.Errorf("bad"))
 		go SendSuccessResp(relayProcessor, "provider@test2", time.Millisecond*20)
@@ -604,11 +604,11 @@ func TestHasRequiredNodeResultsCrossValidationScenarios(t *testing.T) {
 			)
 
 			// Set the batch size so WaitForResults knows how many responses to expect
-			consumerSessionsMap := routersession.ConsumerSessionsMap{}
+			sessionsMap := routersession.SessionsMap{}
 			for i := 0; i < tt.successResults+tt.nodeErrors; i++ {
-				consumerSessionsMap[fmt.Sprintf("provider%d", i)] = &routersession.SessionInfo{}
+				sessionsMap[fmt.Sprintf("provider%d", i)] = &routersession.SessionInfo{}
 			}
-			relayProcessor.GetUsedProviders().AddUsed(consumerSessionsMap, nil)
+			relayProcessor.GetUsedProviders().AddUsed(sessionsMap, nil)
 
 			// Create mock responses to populate the results
 			for i := 0; i < tt.successResults; i++ {
@@ -696,12 +696,12 @@ func TestStatelessReturnsFirstNodeError(t *testing.T) {
 		require.Nil(t, canUse)
 
 		// Add 3 providers to the session
-		consumerSessionsMap := routersession.ConsumerSessionsMap{
+		sessionsMap := routersession.SessionsMap{
 			"provider@test1": &routersession.SessionInfo{},
 			"provider@test2": &routersession.SessionInfo{},
 			"provider@test3": &routersession.SessionInfo{},
 		}
-		usedProviders.AddUsed(consumerSessionsMap, nil)
+		usedProviders.AddUsed(sessionsMap, nil)
 
 		// Send 3 node errors - using REST error format
 		nodeErrorData := []byte(`{"message":"invalid argument 0: hex string has length 3","code":400}`)
@@ -759,7 +759,7 @@ func TestStatelessReturnsTheNonRetryableNodeError_MAG2771(t *testing.T) {
 			require.Nil(t, usedProviders.TryLockSelection(lockCtx))
 
 			providers := []string{"provider@first", "provider@second", "provider@third"}
-			sessions := routersession.ConsumerSessionsMap{}
+			sessions := routersession.SessionsMap{}
 			for _, provider := range providers {
 				sessions[provider] = &routersession.SessionInfo{}
 			}
@@ -815,12 +815,12 @@ func TestNodeErrorCrossValidationNotMet(t *testing.T) {
 		require.NoError(t, ctx.Err())
 		require.Nil(t, canUse)
 
-		consumerSessionsMap := routersession.ConsumerSessionsMap{
+		sessionsMap := routersession.SessionsMap{
 			"provider@test1": &routersession.SessionInfo{},
 			"provider@test2": &routersession.SessionInfo{},
 			"provider@test3": &routersession.SessionInfo{},
 		}
-		usedProviders.AddUsed(consumerSessionsMap, nil)
+		usedProviders.AddUsed(sessionsMap, nil)
 
 		// Send 3 MATCHING node errors - but in CrossValidation mode they don't count
 		nodeErrorData := []byte(`{"message":"error type 1","code":400}`)
@@ -878,13 +878,13 @@ func TestStatelessReturnsNodeErrorOverProtocolError(t *testing.T) {
 		require.NoError(t, ctx.Err())
 		require.Nil(t, canUse)
 
-		consumerSessionsMap := routersession.ConsumerSessionsMap{
+		sessionsMap := routersession.SessionsMap{
 			"provider@test1": &routersession.SessionInfo{},
 			"provider@test2": &routersession.SessionInfo{},
 			"provider@test3": &routersession.SessionInfo{},
 			"provider@test4": &routersession.SessionInfo{},
 		}
-		usedProviders.AddUsed(consumerSessionsMap, nil)
+		usedProviders.AddUsed(sessionsMap, nil)
 
 		// Send node errors + protocol error
 		nodeErrorData := []byte(`{"message":"invalid params","code":400}`)
@@ -941,14 +941,14 @@ func TestNodeErrorPrioritizedOverProtocolErrors(t *testing.T) {
 		require.NoError(t, ctx.Err())
 		require.Nil(t, canUse)
 
-		consumerSessionsMap := routersession.ConsumerSessionsMap{
+		sessionsMap := routersession.SessionsMap{
 			"provider@test1": &routersession.SessionInfo{},
 			"provider@test2": &routersession.SessionInfo{},
 			"provider@test3": &routersession.SessionInfo{},
 			"provider@test4": &routersession.SessionInfo{},
 			"provider@test5": &routersession.SessionInfo{},
 		}
-		usedProviders.AddUsed(consumerSessionsMap, nil)
+		usedProviders.AddUsed(sessionsMap, nil)
 
 		// Send 4 protocol errors and 1 node error
 		go SendProtocolError(relayProcessor, "provider@test1", time.Millisecond*5, fmt.Errorf("protocol error 1"))
@@ -1006,14 +1006,14 @@ func TestNodeErrorPrioritizedOverProtocolErrors(t *testing.T) {
 		require.NoError(t, ctx.Err())
 		require.Nil(t, canUse)
 
-		consumerSessionsMap := routersession.ConsumerSessionsMap{
+		sessionsMap := routersession.SessionsMap{
 			"provider@test1": &routersession.SessionInfo{},
 			"provider@test2": &routersession.SessionInfo{},
 			"provider@test3": &routersession.SessionInfo{},
 			"provider@test4": &routersession.SessionInfo{},
 			"provider@test5": &routersession.SessionInfo{},
 		}
-		usedProviders.AddUsed(consumerSessionsMap, nil)
+		usedProviders.AddUsed(sessionsMap, nil)
 
 		// Send 4 protocol errors and 1 node error
 		go SendProtocolError(relayProcessor, "provider@test1", time.Millisecond*5, fmt.Errorf("protocol error 1"))
@@ -1079,7 +1079,7 @@ func TestSuccessCrossValidationTakesPriorityOverNodeError(t *testing.T) {
 		require.NoError(t, ctx.Err())
 		require.Nil(t, canUse)
 
-		consumerSessionsMap := routersession.ConsumerSessionsMap{
+		sessionsMap := routersession.SessionsMap{
 			"provider@test1": &routersession.SessionInfo{},
 			"provider@test2": &routersession.SessionInfo{},
 			"provider@test3": &routersession.SessionInfo{},
@@ -1087,7 +1087,7 @@ func TestSuccessCrossValidationTakesPriorityOverNodeError(t *testing.T) {
 			"provider@test5": &routersession.SessionInfo{},
 			"provider@test6": &routersession.SessionInfo{},
 		}
-		usedProviders.AddUsed(consumerSessionsMap, nil)
+		usedProviders.AddUsed(sessionsMap, nil)
 
 		// Send 3 matching successes
 		successData := []byte(`{"result":"success","block":100}`)
@@ -1149,14 +1149,14 @@ func TestNodeErrorCrossValidationWhenSuccessInsufficient(t *testing.T) {
 		require.NoError(t, ctx.Err())
 		require.Nil(t, canUse)
 
-		consumerSessionsMap := routersession.ConsumerSessionsMap{
+		sessionsMap := routersession.SessionsMap{
 			"provider@test1": &routersession.SessionInfo{},
 			"provider@test2": &routersession.SessionInfo{},
 			"provider@test3": &routersession.SessionInfo{},
 			"provider@test4": &routersession.SessionInfo{},
 			"provider@test5": &routersession.SessionInfo{},
 		}
-		usedProviders.AddUsed(consumerSessionsMap, nil)
+		usedProviders.AddUsed(sessionsMap, nil)
 
 		// Send 2 DIFFERENT successes (can't form cross-validation)
 		successData1 := []byte(`{"result":"success","block":100}`)
@@ -1215,7 +1215,7 @@ func TestSuccessCrossValidationIgnoresNodeErrors(t *testing.T) {
 		require.NoError(t, ctx.Err())
 		require.Nil(t, canUse)
 
-		consumerSessionsMap := routersession.ConsumerSessionsMap{
+		sessionsMap := routersession.SessionsMap{
 			"provider@test1": &routersession.SessionInfo{},
 			"provider@test2": &routersession.SessionInfo{},
 			"provider@test3": &routersession.SessionInfo{},
@@ -1225,7 +1225,7 @@ func TestSuccessCrossValidationIgnoresNodeErrors(t *testing.T) {
 			"provider@test7": &routersession.SessionInfo{},
 			"provider@test8": &routersession.SessionInfo{},
 		}
-		usedProviders.AddUsed(consumerSessionsMap, nil)
+		usedProviders.AddUsed(sessionsMap, nil)
 
 		// Send 3 matching successes
 		successData := []byte(`{"result":"success","block":100}`)
@@ -1291,11 +1291,11 @@ func TestSuccessCrossValidationFailsWhenCrossValidationDisabled(t *testing.T) {
 		require.NoError(t, ctx.Err())
 		require.Nil(t, canUse)
 
-		consumerSessionsMap := routersession.ConsumerSessionsMap{
+		sessionsMap := routersession.SessionsMap{
 			"provider@test1": &routersession.SessionInfo{},
 			"provider@test2": &routersession.SessionInfo{},
 		}
-		usedProviders.AddUsed(consumerSessionsMap, nil)
+		usedProviders.AddUsed(sessionsMap, nil)
 
 		// Send 1 success response with valid data
 		// With cross-validation disabled and Min=1, having 1 success should normally succeed
@@ -1641,7 +1641,7 @@ func TestGetResultsSummary_NonRetryableFlag(t *testing.T) {
 			lockCtx, cancel := context.WithTimeout(context.Background(), time.Millisecond*10)
 			defer cancel()
 			require.Nil(t, usedProviders.TryLockSelection(lockCtx))
-			usedProviders.AddUsed(routersession.ConsumerSessionsMap{"provider@test": &routersession.SessionInfo{}}, nil)
+			usedProviders.AddUsed(routersession.SessionsMap{"provider@test": &routersession.SessionInfo{}}, nil)
 
 			go SendNodeErrorWithRetryable(relayProcessor, "provider@test", time.Millisecond*5, tc.nonRetryable)
 
@@ -1721,7 +1721,7 @@ func TestCrossValidationEmptyArrayResponse(t *testing.T) {
 	)
 
 	// Set the batch size so WaitForResults knows how many responses to expect
-	usedProviders.AddUsed(routersession.ConsumerSessionsMap{
+	usedProviders.AddUsed(routersession.SessionsMap{
 		"provider1": &routersession.SessionInfo{},
 		"provider2": &routersession.SessionInfo{},
 		"provider3": &routersession.SessionInfo{},
@@ -1779,7 +1779,7 @@ func TestCrossValidationEmptyObjectResponse(t *testing.T) {
 	)
 
 	// Set the batch size so WaitForResults knows how many responses to expect
-	usedProviders.AddUsed(routersession.ConsumerSessionsMap{
+	usedProviders.AddUsed(routersession.SessionsMap{
 		"provider1": &routersession.SessionInfo{},
 		"provider2": &routersession.SessionInfo{},
 	}, nil)
@@ -1854,7 +1854,7 @@ func TestCrossValidationUniformBehaviorDeterministicAndNonDeterministic(t *testi
 			)
 
 			// Set the batch size so WaitForResults knows how many responses to expect
-			usedProviders.AddUsed(routersession.ConsumerSessionsMap{
+			usedProviders.AddUsed(routersession.SessionsMap{
 				"provider1": &routersession.SessionInfo{},
 				"provider2": &routersession.SessionInfo{},
 				"provider3": &routersession.SessionInfo{},
@@ -1916,7 +1916,7 @@ func TestCrossValidationUniformBehaviorDeterministicAndNonDeterministic(t *testi
 			)
 
 			// Set the batch size so WaitForResults knows how many responses to expect
-			usedProviders.AddUsed(routersession.ConsumerSessionsMap{
+			usedProviders.AddUsed(routersession.SessionsMap{
 				"provider1": &routersession.SessionInfo{},
 				"provider2": &routersession.SessionInfo{},
 				"provider3": &routersession.SessionInfo{},
@@ -2115,8 +2115,8 @@ func TestHasRequiredNodeResults_RelayRetryLimit(t *testing.T) {
 				require.NoError(t, ctx.Err())
 				require.Nil(t, canUse)
 				cancel()
-				consumerSessionsMap := routersession.ConsumerSessionsMap{provider: &routersession.SessionInfo{}}
-				usedProviders.AddUsed(consumerSessionsMap, nil)
+				sessionsMap := routersession.SessionsMap{provider: &routersession.SessionInfo{}}
+				usedProviders.AddUsed(sessionsMap, nil)
 
 				go SendNodeError(relayProcessor, provider, 0)
 				ctx, cancel = context.WithTimeout(context.Background(), time.Millisecond*100)
@@ -2197,8 +2197,8 @@ func TestHasRequiredNodeResults_RelayRetryLimitProtocolError(t *testing.T) {
 				require.NoError(t, ctx.Err())
 				require.Nil(t, canUse)
 				cancel()
-				consumerSessionsMap := routersession.ConsumerSessionsMap{provider: &routersession.SessionInfo{}}
-				usedProviders.AddUsed(consumerSessionsMap, nil)
+				sessionsMap := routersession.SessionsMap{provider: &routersession.SessionInfo{}}
+				usedProviders.AddUsed(sessionsMap, nil)
 
 				go SendProtocolError(relayProcessor, provider, 0, fmt.Errorf("protocol error %d", i))
 				ctx, cancel = context.WithTimeout(context.Background(), time.Millisecond*100)
@@ -2284,8 +2284,8 @@ func TestHasRequiredNodeResults_RelayRetryLimitMixed(t *testing.T) {
 				require.NoError(t, ctx.Err())
 				require.Nil(t, canUse)
 				cancel()
-				consumerSessionsMap := routersession.ConsumerSessionsMap{provider: &routersession.SessionInfo{}}
-				usedProviders.AddUsed(consumerSessionsMap, nil)
+				sessionsMap := routersession.SessionsMap{provider: &routersession.SessionInfo{}}
+				usedProviders.AddUsed(sessionsMap, nil)
 
 				if i < tc.nodeErrorsToSend {
 					go SendNodeError(relayProcessor, provider, 0)
@@ -2341,7 +2341,7 @@ func TestCrossValidationAgreesOnDifferentKeyOrder(t *testing.T) {
 		newMockRelayStateMachineWithSelection(protocolMessage, usedProviders, CrossValidation),
 	)
 
-	usedProviders.AddUsed(routersession.ConsumerSessionsMap{
+	usedProviders.AddUsed(routersession.SessionsMap{
 		"chainstack": &routersession.SessionInfo{},
 		"tatum1":     &routersession.SessionInfo{},
 	}, nil)

@@ -63,7 +63,7 @@ func TestReverifyHoldoff_UsesTheDialedURLs(t *testing.T) {
 		key := holdoff.ProviderKey("TONT", spectypes.APIInterfaceRest, provider.Name)
 		holdoffs := holdoff.NewRegistry()
 		inputs, admissions := tontReverifyInputs(t, provider, holdoffs)
-		active := map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeSession(provider.Name)}
+		active := map[uint64]*routersession.ProviderSessions{0: makeSession(provider.Name)}
 
 		probeAndApplyReverification(t.Context(), inputs, active, reverifyTierStatic, 100)
 		require.NotNil(t, admissions.admissionFor(provider).URLRateLimit(2), "the pass met the 429 on dialed index 2 (C/v2)")
@@ -79,7 +79,7 @@ func TestReverifyHoldoff_UsesTheDialedURLs(t *testing.T) {
 		holdoffs := holdoff.NewRegistry()
 		holdoffs.RecordRateLimit(key, c.URL+"/v2", 0) // what the relay path records for C/v2
 		inputs, _ := tontReverifyInputs(t, provider, holdoffs)
-		active := map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeSession(provider.Name)}
+		active := map[uint64]*routersession.ProviderSessions{0: makeSession(provider.Name)}
 
 		probeAndApplyReverification(t.Context(), inputs, active, reverifyTierStatic, 100)
 		require.Zero(t, hits("/v2/getMasterchainInfo"), "the held url is not asked")
@@ -95,7 +95,7 @@ func TestReverifyHoldoff_UsesTheDialedURLs(t *testing.T) {
 		holdoffs := holdoff.NewRegistry()
 		holdoffs.RecordRateLimit(key, pinned.Url, 0)
 		inputs, _ := tontReverifyInputs(t, provider, holdoffs)
-		active := map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeSession(provider.Name)}
+		active := map[uint64]*routersession.ProviderSessions{0: makeSession(provider.Name)}
 
 		probeAndApplyReverification(t.Context(), inputs, active, reverifyTierStatic, 100)
 		require.Zero(t, hits("/v2/getMasterchainInfo"), "the held url B/v2 is not asked")

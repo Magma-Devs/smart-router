@@ -289,13 +289,13 @@ func subscribeXRPL(t *testing.T, manager *DirectWSSubscriptionManager, wsUID, id
 	return subscribeXRPLFrom(t, manager, "10.0.0.1", wsUID, id, params)
 }
 
-// subscribeXRPLFrom is subscribeXRPL from the client at consumerIp: a client of its own, each
+// subscribeXRPLFrom is subscribeXRPL from the client at clientIp: a client of its own, each
 // with its own share of the per-client cap on XRP Ledger subscriptions.
-func subscribeXRPLFrom(t *testing.T, manager *DirectWSSubscriptionManager, consumerIp, wsUID, id string, params interface{}) (*pairingtypes.RelayReply, <-chan *pairingtypes.RelayReply, error) {
+func subscribeXRPLFrom(t *testing.T, manager *DirectWSSubscriptionManager, clientIp, wsUID, id string, params interface{}) (*pairingtypes.RelayReply, <-chan *pairingtypes.RelayReply, error) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	return manager.StartSubscription(ctx, xrplRequest(t, "subscribe", id, params), "dapp", consumerIp, wsUID, nil)
+	return manager.StartSubscription(ctx, xrplRequest(t, "subscribe", id, params), "dapp", clientIp, wsUID, nil)
 }
 
 func nextPushTo(t *testing.T, pushes <-chan *pairingtypes.RelayReply) []byte {

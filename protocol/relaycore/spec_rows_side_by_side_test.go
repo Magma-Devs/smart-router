@@ -53,7 +53,7 @@ func TestResultsManagerReadsANodeErrorThroughTheChainsPolicy(t *testing.T) {
 	usedProviders := routersession.NewUsedProviders(nil)
 	rp := NewRelayProcessor(ctx, nil, RelayProcessorMetrics, &RelayProcessorMetricsMock{ChainID: chainID, APIInterface: spectypes.APIInterfaceRest}, newMockRelayStateMachineWithSelection(protocolMessage, usedProviders, Stateful))
 	require.NoError(t, usedProviders.TryLockSelection(ctx))
-	usedProviders.AddUsed(routersession.ConsumerSessionsMap{"gateway@test": &routersession.SessionInfo{}, "node@test": &routersession.SessionInfo{}}, nil)
+	usedProviders.AddUsed(routersession.SessionsMap{"gateway@test": &routersession.SessionInfo{}, "node@test": &routersession.SessionInfo{}}, nil)
 
 	refused := `{"tx_response":{"height":"0","code":5,"codespace":"sdk","raw_log":"insufficient funds: 1uatom is smaller than 2uatom","txhash":"ABC"}}`
 	sendRestReply(rp, "gateway@test", 0, http.StatusOK, refused)

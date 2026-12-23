@@ -20,19 +20,19 @@ import (
 // It now publishes len(currentlyBlockedProviderAddresses), the standing block. These tests pin
 // both halves so the two can never be confused again.
 
-// createConsumerSessionManagerWithoutStateTicker is createConsumerSessionManagerWithMetrics without
+// createSessionManagerWithoutStateTicker is createSessionManagerWithMetrics without
 // the once-a-second state publisher. That publisher reads the state under the lock and publishes it
 // after, so a tick that reads before a block or a release and publishes after it puts the old state
 // back on top of that edge. The publisher starts only for a real metrics manager, so the manager is
 // built with none and given m before anything else reads the field (MAG-4919).
-func createConsumerSessionManagerWithoutStateTicker(m metrics.ConsumerMetricsManagerInf) *ConsumerSessionManager {
-	csm := createConsumerSessionManagerWithMetrics(nil)
-	csm.consumerMetricsManager = m
+func createSessionManagerWithoutStateTicker(m metrics.MetricsManagerInf) *SessionManager {
+	csm := createSessionManagerWithMetrics(nil)
+	csm.metricsManager = m
 	return csm
 }
 
 // blockOneProvider blocks a provider the way the product does, rather than by writing the field.
-func blockOneProvider(t *testing.T, csm *ConsumerSessionManager, address string) {
+func blockOneProvider(t *testing.T, csm *SessionManager, address string) {
 	t.Helper()
 	require.NoError(t, csm.blockProvider(context.Background(), address, BlockReasonExplicitSignal, false, csm.atomicReadCurrentEpoch(), 0, 0, nil))
 }
@@ -40,7 +40,7 @@ func blockOneProvider(t *testing.T, csm *ConsumerSessionManager, address string)
 // A blocked provider must be visible in the gauge. This is the test whose absence let the bug ship.
 func TestBlockedProvidersGauge_ReflectsARealBlock(t *testing.T) {
 	rec := &stateSizeRecorder{}
-	csm := createConsumerSessionManagerWithMetrics(rec)
+	csm := createSessionManagerWithMetrics(rec)
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createPairingList("", true), nil))
 
 	// Capture both up front. blockProvider removes the address from validAddresses, so reading
@@ -66,7 +66,7 @@ func TestBlockedProvidersGauge_ReflectsARealBlock(t *testing.T) {
 // drive the gauge back to zero. ResetTransientFailureState deliberately does not.
 func TestBlockedProvidersGauge_ZeroedByResetBlockedProviders(t *testing.T) {
 	rec := &stateSizeRecorder{}
-	csm := createConsumerSessionManagerWithMetrics(rec)
+	csm := createSessionManagerWithMetrics(rec)
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createPairingList("", true), nil))
 
 	blockOneProvider(t, csm, csm.validAddresses[0])
@@ -92,7 +92,7 @@ func TestBlockedProvidersGauge_ZeroedByResetBlockedProviders(t *testing.T) {
 // the aggregate count and the per-provider gauge disagreed on the dashboard.
 func TestPerProviderGauge_ClearedByThePoolEmptyRelease(t *testing.T) {
 	rec := &stateSizeRecorder{}
-	csm := createConsumerSessionManagerWithoutStateTicker(rec)
+	csm := createSessionManagerWithoutStateTicker(rec)
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createPairingList("", true), nil))
 
 	// An all-providers-down outage: block every provider in the pairing.
@@ -131,7 +131,7 @@ func TestPerProviderGauge_ClearedByThePoolEmptyRelease(t *testing.T) {
 // so which backup was out was on no series (MAG-4735). The gauge now covers both pools.
 func TestPerProviderGauge_CoversTheBackupPool(t *testing.T) {
 	rec := &stateSizeRecorder{}
-	csm := createConsumerSessionManagerWithMetrics(rec)
+	csm := createSessionManagerWithMetrics(rec)
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createNamedPairingList("regular-a"), createNamedPairingList("backup-b")))
 
 	csm.publishStateSizes()
@@ -156,7 +156,7 @@ func TestPerProviderGauge_CoversTheBackupPool(t *testing.T) {
 // read serving for as long as the stall lasted (MAG-4735). The gauge reads the urls too.
 func TestPerProviderGauge_ABackupWithNoUsableURLReadsBlockedWithoutARequest(t *testing.T) {
 	rec := &stateSizeRecorder{}
-	csm := createConsumerSessionManagerWithMetrics(rec)
+	csm := createSessionManagerWithMetrics(rec)
 	backups := createNamedPairingList("backup-b")
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createNamedPairingList("regular-a"), backups))
 	stalled := backups[0].Endpoints[0]
@@ -180,7 +180,7 @@ func TestPerProviderGauge_ABackupWithNoUsableURLReadsBlockedWithoutARequest(t *t
 // request blocks it; one url left usable keeps it serving.
 func TestPerProviderGauge_AProviderIsOutOnlyWhenNoURLIsUsable(t *testing.T) {
 	rec := &stateSizeRecorder{}
-	csm := createConsumerSessionManagerWithMetrics(rec)
+	csm := createSessionManagerWithMetrics(rec)
 	pairing := createNamedPairingList("two-urls")
 	first := pairing[0].Endpoints[0]
 	second := &Endpoint{Connections: []*EndpointConnection{}, NetworkAddress: grpcListener + "-2", Enabled: true}
@@ -200,7 +200,7 @@ func TestPerProviderGauge_AProviderIsOutOnlyWhenNoURLIsUsable(t *testing.T) {
 
 // blockedSeedRecorder keeps the provider set each epoch seeds the per-provider gauge with.
 type blockedSeedRecorder struct {
-	metrics.NoOpConsumerMetrics
+	metrics.NoOpMetrics
 	mu    sync.Mutex
 	seeds []map[string]string
 }
@@ -229,7 +229,7 @@ func (r *blockedSeedRecorder) lastSeed() (map[string]string, bool) {
 // a one-second hole per epoch on a provider that never changed.
 func TestPerProviderGauge_EpochSeedCoversTheBackupPool(t *testing.T) {
 	rec := &blockedSeedRecorder{}
-	csm := createConsumerSessionManagerWithMetrics(rec)
+	csm := createSessionManagerWithMetrics(rec)
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createNamedPairingList("regular-a"), createNamedPairingList("backup-b")))
 
 	require.Eventually(t, func() bool {
@@ -266,7 +266,7 @@ func wsOnlyEndpoint() *Endpoint {
 // lacking one, so it is judged by the urls it has: serving while one is usable, out when none is.
 func TestPerProviderGauge_AWebsocketURLCountsOnlyForAProviderWithNothingElse(t *testing.T) {
 	rec := &stateSizeRecorder{}
-	csm := createConsumerSessionManagerWithMetrics(rec)
+	csm := createSessionManagerWithMetrics(rec)
 	pairing := createNamedPairingList("https-and-ws", "ws-only")
 	https := pairing[0].Endpoints[0]
 	pairing[0].Endpoints = append(pairing[0].Endpoints, wsOnlyEndpoint())

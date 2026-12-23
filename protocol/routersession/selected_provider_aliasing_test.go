@@ -51,7 +51,7 @@ func TestResolveSelectedProviderAddress_ReturnsTheRoutersOwnString(t *testing.T)
 // TestGetSessions_PinnedSessionKeyIsTheRoutersOwnString follows the pin to the session-map key,
 // which the router records as the endpoint_id and provider_address metric labels.
 func TestGetSessions_PinnedSessionKeyIsTheRoutersOwnString(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createPairingList("", true), nil))
 	header := strings.Clone("provider1")
 

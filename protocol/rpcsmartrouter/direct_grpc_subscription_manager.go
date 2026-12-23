@@ -251,7 +251,7 @@ type DirectGRPCSubscriptionManager struct {
 	idMapper *SubscriptionIDMapper
 
 	// Dependencies
-	metricsManager metrics.ConsumerMetricsManagerInf
+	metricsManager metrics.MetricsManagerInf
 	// connObservers is what is told about the connections of each provider's pools (SetConnObservers).
 	connObservers func(providerName string) common.UpstreamConnObserver
 	chainID       string
@@ -316,7 +316,7 @@ type DirectGRPCSubscriptionManager struct {
 // grpcBackupEndpoints is the backup tier — only consulted when primary is exhausted.
 // Either slice may be nil or empty, but at least one must be non-empty for selection to succeed.
 func NewDirectGRPCSubscriptionManager(
-	metricsManager metrics.ConsumerMetricsManagerInf,
+	metricsManager metrics.MetricsManagerInf,
 	chainID string,
 	apiInterface string,
 	grpcEndpoints []*common.NodeUrl,
@@ -545,7 +545,7 @@ func (dgm *DirectGRPCSubscriptionManager) StartSubscription(
 	ctx context.Context,
 	chainMessage chainlib.ChainMessage,
 	dappID string,
-	consumerIp string,
+	clientIp string,
 	connectionUniqueId string,
 	metricsData *metrics.RelayMetrics,
 ) (firstReply *pairingtypes.RelayReply, repliesChan <-chan *pairingtypes.RelayReply, err error) {
@@ -554,7 +554,7 @@ func (dgm *DirectGRPCSubscriptionManager) StartSubscription(
 	ctx = withSubscriptionClient(ctx, newSubscriptionClient(ctx, dappID))
 
 	// Create client key for tracking
-	clientKey := dgm.createClientKey(dappID, consumerIp, connectionUniqueId)
+	clientKey := dgm.createClientKey(dappID, clientIp, connectionUniqueId)
 
 	// Rate limiting check.
 	//
@@ -2394,12 +2394,12 @@ func (dgm *DirectGRPCSubscriptionManager) removeClientFromSubscription(
 // ClientKey implements chainlib.GRPCSubscriptionManager. The listener needs the key
 // StartSubscription derived internally so that it can release the same client on
 // disconnect, without reproducing the key format on its side.
-func (dgm *DirectGRPCSubscriptionManager) ClientKey(dappID, consumerIp, connectionUniqueId string) string {
-	return dgm.createClientKey(dappID, consumerIp, connectionUniqueId)
+func (dgm *DirectGRPCSubscriptionManager) ClientKey(dappID, clientIp, connectionUniqueId string) string {
+	return dgm.createClientKey(dappID, clientIp, connectionUniqueId)
 }
 
-func (dgm *DirectGRPCSubscriptionManager) createClientKey(dappID, consumerIp, connectionUniqueId string) string {
-	return subscriptionClientKey(dappID, consumerIp, connectionUniqueId)
+func (dgm *DirectGRPCSubscriptionManager) createClientKey(dappID, clientIp, connectionUniqueId string) string {
+	return subscriptionClientKey(dappID, clientIp, connectionUniqueId)
 }
 
 func (dgm *DirectGRPCSubscriptionManager) hashSubscriptionParams(methodPath string, requestData []byte) string {

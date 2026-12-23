@@ -80,7 +80,7 @@ func newHealthRelayFleetServing(t *testing.T, policy *CrossValidationPolicy, han
 
 	// Three providers, one upstream. Each holds its own connection, so session selection has a real
 	// choice to make and the relay it picks reaches a real node.
-	pairingList := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	pairingList := map[uint64]*routersession.ProviderSessions{}
 	var endpoints []*routersession.Endpoint
 	for i, group := range []string{"group-a", "group-a", "group-b"} {
 		conn, connErr := routersession.NewDirectRPCConnection(ctx, providerEndpoint.NodeUrls[0], 5, spectypes.APIInterfaceJsonRPC)
@@ -92,7 +92,7 @@ func newHealthRelayFleetServing(t *testing.T, policy *CrossValidationPolicy, han
 			DirectConnections: []routersession.DirectRPCConnection{conn},
 		}
 		endpoints = append(endpoints, endpoint)
-		provider := routersession.NewConsumerSessionWithProvider(
+		provider := routersession.NewProviderSessions(
 			"upstream-"+string(rune('a'+i)),
 			[]*routersession.Endpoint{endpoint},
 			100000, 1, 1)
@@ -114,7 +114,7 @@ func newHealthRelayFleetServing(t *testing.T, policy *CrossValidationPolicy, han
 	resolver, err := NewCrossValidationPolicyResolver(config)
 	require.NoError(t, err)
 
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 
 	return &healthRelayFleet{

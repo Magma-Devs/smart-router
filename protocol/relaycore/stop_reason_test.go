@@ -57,7 +57,7 @@ func TestStateMachine_StopReasonOrPrefersTheRecordedReason(t *testing.T) {
 func TestStateMachine_StopReasonIsHeldWhileRelaysAreInFlight(t *testing.T) {
 	inFlight := func(addresses ...string) *routersession.UsedProviders {
 		usedProviders := routersession.NewUsedProviders(nil)
-		sessions := routersession.ConsumerSessionsMap{}
+		sessions := routersession.SessionsMap{}
 		for _, address := range addresses {
 			sessions[address] = &routersession.SessionInfo{}
 		}

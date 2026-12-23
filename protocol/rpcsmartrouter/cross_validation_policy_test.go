@@ -798,7 +798,7 @@ func TestCrossValidationPolicy_StatefulGuard_ProductionParser(t *testing.T) {
 }
 
 // TestGroupLabel_ConfigToSession_InertWithoutPolicy strengthens Phase 0.2 (Fix 5): it follows the real
-// path group-label (config) -> RPCStaticProviderEndpoint.GroupLabel -> ConsumerSessionsWithProvider.
+// path group-label (config) -> RPCStaticProviderEndpoint.GroupLabel -> ProviderSessions.
 // GroupLabel, and confirms that with no group-diversity policy configured the label is inert (no CV).
 func TestGroupLabel_ConfigToSession_InertWithoutPolicy(t *testing.T) {
 	const yamlBody = "direct-rpc:\n" +
@@ -818,8 +818,8 @@ func TestGroupLabel_ConfigToSession_InertWithoutPolicy(t *testing.T) {
 	require.Len(t, endpoints, 1)
 	require.Equal(t, "tier-1", endpoints[0].GroupLabel)
 
-	// -> ConsumerSessionsWithProvider.GroupLabel (mirrors the provider build in rpcsmartrouter.go)
-	session := routersession.NewConsumerSessionWithProvider(endpoints[0].Name,
+	// -> ProviderSessions.GroupLabel (mirrors the provider build in rpcsmartrouter.go)
+	session := routersession.NewProviderSessions(endpoints[0].Name,
 		[]*routersession.Endpoint{{NetworkAddress: "http://a", Enabled: true}}, 1, 1, 0)
 	session.GroupLabel = endpoints[0].GroupLabel
 	require.Equal(t, "tier-1", session.GroupLabel, "group label must flow config -> session record")

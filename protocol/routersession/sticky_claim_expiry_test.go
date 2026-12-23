@@ -14,7 +14,7 @@ import (
 // refused and adopted the old claim again: two round trips each, counted as lost_race or claimed.
 
 // advanceEpochs moves a pod n epochs on with an unchanged pairing, as the epoch timer does.
-func advanceEpochs(t *testing.T, csm *ConsumerSessionManager, n int) {
+func advanceEpochs(t *testing.T, csm *SessionManager, n int) {
 	t.Helper()
 	for i := 0; i < n; i++ {
 		require.NoError(t, csm.UpdateAllProviders(csm.atomicReadCurrentEpoch()+1, createPairingList("", true), nil))
@@ -22,9 +22,9 @@ func advanceEpochs(t *testing.T, csm *ConsumerSessionManager, n int) {
 }
 
 // stickyCSMWithProviders is stickyCSM over a pairing of exactly these providers.
-func stickyCSMWithProviders(t *testing.T, store SharedStickyStore, names ...string) *ConsumerSessionManager {
+func stickyCSMWithProviders(t *testing.T, store SharedStickyStore, names ...string) *SessionManager {
 	t.Helper()
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	csm.SetSharedStickyStore(store, 15*time.Minute)
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createNamedPairingList(names...), nil))
 	return csm

@@ -975,7 +975,7 @@ func (alwaysHealthyReporter) IsHealthy() bool { return true }
 // Test goes over a real TCP socket — Fiber's in-process `app.Test` bypasses the network
 // path and won't exercise ReadBufferSize.
 func TestCreateAndSetupBaseAppListener_HandlesLargeHeaders(t *testing.T) {
-	cmdFlags := common.ConsumerCmdFlags{
+	cmdFlags := common.CmdFlags{
 		HeadersFlag:      "*",
 		CredentialsFlag:  "true",
 		OriginFlag:       "*",
@@ -1477,7 +1477,7 @@ func TestCreateAndSetupBaseAppListener_CORSOriginList(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cmdFlags := common.ConsumerCmdFlags{
+			cmdFlags := common.CmdFlags{
 				HeadersFlag:      "*",
 				CredentialsFlag:  "true",
 				OriginFlag:       tc.configured,

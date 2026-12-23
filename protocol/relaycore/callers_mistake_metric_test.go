@@ -60,7 +60,7 @@ func TestRelayProcessor_ACallersMistakeIsNoProvidersNodeError(t *testing.T) {
 			lockCtx, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
 			defer cancel()
 			require.Nil(t, usedProviders.TryLockSelection(lockCtx))
-			usedProviders.AddUsed(routersession.ConsumerSessionsMap{"provider@test1": &routersession.SessionInfo{}}, nil)
+			usedProviders.AddUsed(routersession.SessionsMap{"provider@test1": &routersession.SessionInfo{}}, nil)
 
 			go sendNodeErrorWithDataAndRetryability(relayProcessor, "provider@test1", time.Millisecond,
 				[]byte(`{"message":"the node refused the request","code":400}`), tc.nonRetryable)
