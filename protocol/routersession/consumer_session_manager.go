@@ -753,8 +753,10 @@ func (csm *ConsumerSessionManager) UpdateAllProviders(epoch uint64, pairingList 
 	var generation uint64
 	defer func() {
 		// run this after done updating pairing
-		time.Sleep(time.Duration(rand.Intn(500)) * time.Millisecond) // sleep up to 500ms in order to scatter different chains probe triggers
 		go func() {
+			// Up to 500ms, to scatter the chains' probes. In the goroutine, because the caller holds
+			// the router's lock (rpcsmartrouter.pushPairingLocked, MAG-6714).
+			time.Sleep(time.Duration(rand.Intn(500)) * time.Millisecond)
 			ctx := context.Background()
 			// Check re-blocked providers from previous epoch and unblock if healthy
 			csm.checkAndUnblockHealthyReBlockedProviders(ctx, epoch, generation)

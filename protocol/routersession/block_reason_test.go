@@ -862,8 +862,8 @@ func epochPairing(t *testing.T, address string, usable bool) map[uint64]*Consume
 	}
 }
 
-// awaitEpochReleasePass waits for the release pass to have run. It is spawned from a defer that
-// sleeps up to 500ms, and its own cleanup empties previousEpochBlockedProviders last.
+// awaitEpochReleasePass waits for the release pass to have run. It is a goroutine that first pauses
+// for up to 500ms, and its own cleanup empties previousEpochBlockedProviders last.
 func awaitEpochReleasePass(t *testing.T, csm *ConsumerSessionManager) {
 	t.Helper()
 	require.Eventually(t, func() bool {
@@ -883,7 +883,7 @@ func isValidAddress(csm *ConsumerSessionManager, address string) bool {
 // The epoch re-blocks the previous epoch's blocked providers "to prevent known-bad providers from
 // getting a clean slate", then releases the ones it has no evidence against. It decided that by
 // asking csm.reportedProviders — but UpdateAllProviders empties that register in its body, while
-// this pass runs from a defer that sleeps first. Every non-backup therefore looked unreported, took
+// this pass runs in a goroutine that pauses first. Every non-backup therefore looked unreported, took
 // the immediate-unblock branch, and the comprehensive-probe branch was unreachable for regular
 // providers: a provider that failed every request for a full epoch was rehabilitated at the tick
 // with no health check at all.
