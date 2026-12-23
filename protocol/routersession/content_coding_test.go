@@ -101,9 +101,9 @@ func TestNewHTTPStatusError_AnUndecodable429IsStillARateRefusal(t *testing.T) {
 	require.Equal(t, 7*time.Second, retryAfter)
 }
 
-// ReadableBody is the body the senders classify a node's answer by. Under a 429, or a 5xx other than
-// a 501, it is decoded as NewHTTPStatusError decodes it. Under any other status, a 4xx above all, and
-// when the router cannot decode it, it is the body as it came (ReadDecodedUnder).
+// ReadableBody is the body the results manager classifies a node's answer by. Under any status but a
+// 2xx it is decoded as NewHTTPStatusError decodes it. Under a 2xx, and when the router cannot decode
+// it, it is the body as it came (ReadDecodedUnder).
 func TestReadableBody_IsTheBodyNewHTTPStatusErrorReads(t *testing.T) {
 	const text = `{"error":"node is syncing"}`
 	brotli := fasthttp.AppendBrotliBytes(nil, []byte(text))
@@ -119,10 +119,13 @@ func TestReadableBody_IsTheBodyNewHTTPStatusErrorReads(t *testing.T) {
 		{"a 503 in a coding", http.StatusServiceUnavailable, coded, brotli, []byte(text), true},
 		{"a 500 in a coding", http.StatusInternalServerError, coded, brotli, []byte(text), true},
 		{"a 429 in a coding", http.StatusTooManyRequests, coded, brotli, []byte(text), true},
-		{"a 400 in a coding, read as it came", http.StatusBadRequest, coded, brotli, brotli, false},
-		{"a 404 in a coding, read as it came", http.StatusNotFound, coded, brotli, brotli, false},
-		{"a 501 in a coding, read as it came", http.StatusNotImplemented, coded, brotli, brotli, false},
+		{"a 400 in a coding", http.StatusBadRequest, coded, brotli, []byte(text), true},
+		{"a 404 in a coding", http.StatusNotFound, coded, brotli, []byte(text), true},
+		{"a 501 in a coding", http.StatusNotImplemented, coded, brotli, []byte(text), true},
+		{"a 302 in a coding", http.StatusFound, coded, brotli, []byte(text), true},
 		{"a 200 in a coding, read as it came", http.StatusOK, coded, brotli, brotli, false},
+		{"a 204 in a coding, read as it came", http.StatusNoContent, coded, brotli, brotli, false},
+		{"no HTTP status, read as it came", 0, coded, brotli, brotli, false},
 		{"a 503 in no coding", http.StatusServiceUnavailable, http.Header{}, []byte(text), []byte(text), false},
 		{"a 503 in a coding the router does not know, JSON as it came", http.StatusServiceUnavailable, http.Header{"Content-Encoding": {"x-custom"}}, []byte(text), []byte(text), false},
 		{"a 503 the router cannot decode", http.StatusServiceUnavailable, http.Header{"Content-Encoding": {"compress"}}, []byte("\x1f\x9d"), []byte("\x1f\x9d"), false},
@@ -312,4 +315,81 @@ func TestDecodeContentCodings_ManyCodingsStopAtTheBound(t *testing.T) {
 	require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
 	allocated := after.TotalAlloc - before.TotalAlloc
 	require.Less(t, allocated, produced, "the decode stops at the bound: %d bytes allocated, %d produced by every coding", allocated, produced)
+}
+
+// DecodeAnswer decodes a node's answer under any status but a 2xx before anything reads it,
+// and the answer then names no coding: its body is the node's text, and Content-Encoding and
+// Content-Length are gone, so a reply that forwards it sends it decoded. A coding the router does not
+// know on JSON as it came is read as none. An answer the router cannot read is left as it came, with
+// an error, for the sender to decide. A 2xx is left as it came.
+func TestDecodeAnswer_DecodesAFailedAnswerInPlace(t *testing.T) {
+	const text = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"nonce too low"}}`
+	brotli := func(body []byte) []byte { return fasthttp.AppendBrotliBytes(nil, body) }
+	gzipped := func(body []byte) []byte { return fasthttp.AppendGzipBytes(nil, body) }
+	pastTheBound := brotli(bytes.Repeat([]byte("a"), maxDecodedBodyBytes+1))
+	for _, tc := range []struct {
+		name   string
+		status int
+		lines  []string // the Content-Encoding header's lines
+		body   []byte
+		// codings is the Content-Encoding DecodeAnswer reports; "" for none.
+		codings string
+		// decoded is set when the answer is the node's text afterwards, with no Content-Encoding.
+		decoded bool
+		// undecodable is set when the answer cannot be read and is left as it came.
+		undecodable bool
+	}{
+		{name: "a 400 in br", status: http.StatusBadRequest, lines: []string{"br"}, body: brotli([]byte(text)), codings: "br", decoded: true},
+		{name: "a 404 in deflate", status: http.StatusNotFound, lines: []string{"deflate"}, body: fasthttp.AppendDeflateBytes(nil, []byte(text)), codings: "deflate", decoded: true},
+		{name: "a 501 in zstd", status: http.StatusNotImplemented, lines: []string{"zstd"}, body: fasthttp.AppendZstdBytes(nil, []byte(text)), codings: "zstd", decoded: true},
+		{name: "a 400 in gzip then br, on two lines", status: http.StatusBadRequest, lines: []string{"gzip", "br"}, body: brotli(gzipped([]byte(text))), codings: "gzip, br", decoded: true},
+		{name: "a 302 in br", status: http.StatusFound, lines: []string{"br"}, body: brotli([]byte(text)), codings: "br", decoded: true},
+		{name: "a 500 in br", status: http.StatusInternalServerError, lines: []string{"br"}, body: brotli([]byte(text)), codings: "br", decoded: true},
+		{name: "a 429 in br", status: http.StatusTooManyRequests, lines: []string{"br"}, body: brotli([]byte(text)), codings: "br", decoded: true},
+		{name: "a 400 in a coding the router does not know, on JSON as it came", status: http.StatusBadRequest, lines: []string{"x-custom"}, body: []byte(text), codings: "x-custom", decoded: true},
+		{name: "a 400 in no coding", status: http.StatusBadRequest, body: []byte(text)},
+		{name: "a 200 in br, left as it came", status: http.StatusOK, lines: []string{"br"}, body: brotli([]byte(text))},
+		{name: "a 400 in a coding the router does not decode", status: http.StatusBadRequest, lines: []string{"compress"}, body: []byte("\x1f\x9d\x90\x7b\x00"), codings: "compress", undecodable: true},
+		{name: "a 400 in br cut short", status: http.StatusBadRequest, lines: []string{"br"}, body: []byte("\x1b\x03\x00\xf8"), codings: "br", undecodable: true},
+		{name: "a 501 in br past the bound", status: http.StatusNotImplemented, lines: []string{"br"}, body: pastTheBound, codings: "br", undecodable: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			header := http.Header{"Content-Type": {"application/json"}, "Content-Length": {fmt.Sprint(len(tc.body))}}
+			if tc.lines != nil {
+				header["Content-Encoding"] = tc.lines
+			}
+			sent := append([]byte(nil), tc.body...)
+			answer := &HTTPDirectRPCResponse{StatusCode: tc.status, Headers: header, Body: sent}
+			codings, err := answer.DecodeAnswer()
+			require.Equal(t, tc.codings, codings)
+			require.Equal(t, "application/json", http.Header(answer.Headers).Get("Content-Type"), "other headers stay")
+			switch {
+			case tc.undecodable:
+				require.Error(t, err)
+				require.Equal(t, tc.body, answer.Body, "left as it came")
+				require.Equal(t, tc.lines, http.Header(answer.Headers).Values("Content-Encoding"), "left as it came")
+				require.NotEmpty(t, http.Header(answer.Headers).Get("Content-Length"))
+			case tc.decoded:
+				require.NoError(t, err)
+				require.Equal(t, text, string(answer.Body))
+				require.Empty(t, http.Header(answer.Headers).Values("Content-Encoding"), "the answer names no coding")
+				require.Empty(t, http.Header(answer.Headers).Get("Content-Length"), "the length was the coded body's")
+			default:
+				require.NoError(t, err)
+				require.Equal(t, tc.body, answer.Body, "left as it came")
+				require.Equal(t, tc.lines, http.Header(answer.Headers).Values("Content-Encoding"))
+			}
+		})
+	}
+	t.Run("past the bound is the bound's error", func(t *testing.T) {
+		answer := &HTTPDirectRPCResponse{StatusCode: http.StatusBadRequest, Headers: http.Header{"Content-Encoding": {"br"}}, Body: pastTheBound}
+		_, err := answer.DecodeAnswer()
+		require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
+	})
+	t.Run("no answer", func(t *testing.T) {
+		var answer *HTTPDirectRPCResponse
+		codings, err := answer.DecodeAnswer()
+		require.Empty(t, codings)
+		require.NoError(t, err)
+	})
 }
