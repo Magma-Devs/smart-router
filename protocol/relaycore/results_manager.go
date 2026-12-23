@@ -222,6 +222,11 @@ func (rp *ResultsManagerInst) setErrorResponse(response *RelayResponse, protocol
 	// names the router's own lookup or the request, so the rows read it as UNKNOWN_ERROR, or a
 	// lookup's timeout as the attempt's, and the endpoint was asked nothing (MAG-5134).
 	//
+	// An attempt that went out with an error its sender classified (common.SenderRouterError) is filed
+	// by that verdict, before its text is read (MAG-6556): the verdict its retry, failover and client
+	// reply read. The JSON-RPC sender reads an upstream's 5xx by the node's error in its body where
+	// that decides, and its text names only the status. A sender's UNKNOWN_ERROR is read by the text.
+	//
 	// A REST request the node url answered with a redirect the router does not follow is filed by
 	// its sender's verdict too, NODE_URL_REFUSED (routersession.ErrRedirectNotFollowed, MAG-5254):
 	// the request got no answer to serve. A read's client, and a broadcast's that is not a write, gets
@@ -312,6 +317,14 @@ func ClassifyAttemptError(err error, chainID string, protocolMessage chainlib.Pr
 	// not answer the batch sent, is filed by its sender's verdict, NODE_MALFORMED_REPLY (MAG-5248): its
 	// text names no row, so the rows read it as UNKNOWN_ERROR.
 	if verdict := common.AsRouterError(err); verdict == common.RouterErrorNodeMalformedReply {
+		return verdict
+	}
+	// An attempt that went out is filed by the verdict its sender gave it (common.SenderRouterError),
+	// the one its retry, failover and client reply read, when that names a fault (MAG-6556). Its
+	// text is the router's: an upstream's status error reads "HTTP 500 Internal Server Error", so
+	// the text rows filed a 5xx whose body the sender read as the caller's mistake, or as the chain's
+	// own row, under the status. The text rows read only an error no sender classified.
+	if verdict := common.SenderRouterError(err); verdict != nil && verdict != common.RouterErrorUnknown {
 		return verdict
 	}
 	classified := common.ClassifyError(common.DetectConnectionError(err), common.ChainFamilyUnknown, common.TransportGRPC, 0, err.Error())
