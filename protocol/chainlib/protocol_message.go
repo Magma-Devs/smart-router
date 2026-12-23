@@ -2,7 +2,7 @@ package chainlib
 
 import (
 	"errors"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -56,38 +56,31 @@ func (bpm *BaseProtocolMessage) RelayPrivateData() *pairingtypes.RelayPrivateDat
 func (bpm *BaseProtocolMessage) HashCacheRequest(chainId string) ([]byte, func([]byte) []byte, error) {
 	bpm.cacheKey.once.Do(func() {
 		bpm.cacheKey.chainId = chainId
-		bpm.cacheKey.key, bpm.cacheKey.formatter, bpm.cacheKey.err = hashCacheRequest(bpm.relayRequestData, chainId, bpm.explicitExtensionDirective())
+		bpm.cacheKey.key, bpm.cacheKey.formatter, bpm.cacheKey.err = hashCacheRequest(bpm.relayRequestData, chainId, bpm.requestedExtensions())
 	})
 	if bpm.cacheKey.chainId != chainId {
 		// A message belongs to one chain. A second chain id is a caller's mistake, answered fresh
 		// rather than with another chain's key.
-		return hashCacheRequest(bpm.relayRequestData, chainId, bpm.explicitExtensionDirective())
+		return hashCacheRequest(bpm.relayRequestData, chainId, bpm.requestedExtensions())
 	}
 	return bpm.cacheKey.key, bpm.cacheKey.formatter, bpm.cacheKey.err
 }
 
-// explicitExtensionDirective returns the normalized value of the client's router-extension directive
-// header, or "" when absent. Normalization makes equivalent directives such as "Archive",
-// " archive " and "archive,debug"/"debug,archive" collapse to the same cache lane.
-func (bpm *BaseProtocolMessage) explicitExtensionDirective() string {
-	if bpm.directiveHeaders == nil {
+// requestedExtensions names, sorted and comma-separated, the extensions the client asked for with
+// router-extension that the parser kept: those the request takes and those no node here offers. It
+// is "" when the client asked for none. The cache key holds it (hashCacheRequest), so it leaves out
+// every name the parser drops (one the chain's spec does not define, or defines in another spelling):
+// such a request is sent as one without the header, and shares its entry.
+func (bpm *BaseProtocolMessage) requestedExtensions() string {
+	directive := bpm.directiveHeaders[common.EXTENSION_OVERRIDE_HEADER_NAME]
+	if directive == "" {
 		return ""
 	}
-	return normalizeExtensionDirective(bpm.directiveHeaders[common.EXTENSION_OVERRIDE_HEADER_NAME])
-}
-
-func normalizeExtensionDirective(raw string) string {
-	cleaned := make([]string, 0)
-	for _, part := range strings.Split(strings.ToLower(raw), ",") {
-		if part = strings.TrimSpace(part); part != "" {
-			cleaned = append(cleaned, part)
-		}
-	}
-	if len(cleaned) == 0 {
-		return ""
-	}
-	sort.Strings(cleaned)
-	return strings.Join(cleaned, ",")
+	asked := strings.Split(directive, ",")
+	kept := slices.Concat(common.GetExtensionNames(bpm.GetExtensions()), bpm.GetUnavailableExtensions())
+	kept = slices.DeleteFunc(kept, func(name string) bool { return !slices.Contains(asked, name) })
+	slices.Sort(kept)
+	return strings.Join(slices.Compact(kept), ",")
 }
 
 // addMissingExtensions adds any extensions from updatedProtocolExtensions that are not in currentPrivateDataExtensions
