@@ -119,6 +119,13 @@ type RPCSmartRouterServer struct {
 
 	// Largest reply body tryCacheWriteResolved writes (--cache-max-entry-bytes); 0 = no cap.
 	cacheMaxEntryBytes int64
+	// True with --additional-cache-metrics: the server records what the cache step decided for each
+	// request (cache_decisions.go). Set with cacheFlights by setAdditionalCacheMetrics.
+	additionalCacheMetrics bool
+	// The client requests that missed the primary cache and have not ended, by cache key
+	// (smartrouter_cache_misses_in_flight_total). Nil, as it is without --additional-cache-metrics,
+	// tracks nothing.
+	cacheFlights *cacheFlights
 
 	// Read-your-writes pins (MAG-4032, --read-your-writes-window). Nil — off — unless this
 	// listener is JSON-RPC and the window is positive.
@@ -204,6 +211,7 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 	secondaryCache performance.CacheReader,
 	secondaryCacheTimeout time.Duration,
 	cacheMaxEntryBytes int64,
+	additionalCacheMetrics bool,
 	rpcSmartRouterLogs *metrics.RPCConsumerLogs,
 	relaysMonitor *metrics.RelaysMonitor,
 	cmdFlags common.ConsumerCmdFlags,
@@ -218,6 +226,7 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 	rpcss.secondaryCache = secondaryCache
 	rpcss.secondaryCacheTimeout = secondaryCacheTimeout
 	rpcss.cacheMaxEntryBytes = cacheMaxEntryBytes
+	rpcss.setAdditionalCacheMetrics(additionalCacheMetrics)
 	if listenEndpoint.ApiInterface == spectypes.APIInterfaceJsonRPC {
 		rpcss.readYourWrites = newReadYourWrites(cmdFlags.ReadYourWritesWindow)
 	}
@@ -2670,6 +2679,10 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 
 	// What the relay waits on its providers for; the rest of its time is the router's own.
 	ctx, providers := withProviderWait(ctx)
+	// The request's place among those that missed the cache and are out to a provider, kept with
+	// --additional-cache-metrics.
+	ctx, flight := rpcss.trackCacheFlight(ctx)
+	defer flight.leave()
 
 	// Every return below ends the relay, so the event is written once, here, from what it returned.
 	// cause is the error the relay's processing ended with, before the unclear-write substitution.
@@ -2978,6 +2991,8 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 	if err == nil && writesCrossValidationWinner(relayProcessor.GetSelection(), returnedResult) &&
 		!skipCacheWriteAfterDegrade(ctx, relayProcessor) {
 		rpcss.tryCacheWrite(ctx, protocolMessage, returnedResult)
+	} else if err == nil && relayProcessor.GetSelection() == relaycore.CrossValidation && returnedResult != nil && returnedResult.Reply != nil {
+		rpcss.cacheWriteGated(protocolMessage, returnedResult)
 	}
 
 	pendingProviders := rpcss.appendHeadersToRelayResult(ctx, returnedResult, relayProcessor.ProtocolErrors(), relayProcessor, protocolMessage, protocolMessage.GetApi().GetName(), analytics, err == nil)
@@ -4565,6 +4580,8 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 				// to this caller alone (FromUnverifiedURL).
 				if selection != relaycore.CrossValidation && !skipCacheWriteAfterDegrade(goroutineCtx, relayProcessor) && !localRelayResult.FromUnverifiedURL {
 					rpcss.tryCacheWrite(goroutineCtx, protocolMessage, localRelayResult)
+				} else if selection != relaycore.CrossValidation {
+					rpcss.cacheWriteGated(protocolMessage, localRelayResult)
 				}
 			}
 			provSpan.End()
@@ -6521,6 +6538,7 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 			utils.LogAttr("why", cacheExclusionWhy(protocolMessage)),
 			utils.LogAttr("GUID", ctx),
 		)
+		rpcss.cacheWriteSkipped(protocolMessage, relayResult, cacheExclusionLabel(reason))
 		return
 	}
 
@@ -6531,6 +6549,7 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 		utils.FormatDebug("cache write skipped: force-cache-refresh request",
 			utils.LogAttr("GUID", ctx),
 		)
+		rpcss.cacheWriteSkipped(protocolMessage, relayResult, common.CacheWriteSkipForceRefresh)
 		return
 	}
 
@@ -6543,6 +6562,7 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 			utils.LogAttr("directive", pin),
 			utils.LogAttr("GUID", ctx),
 		)
+		rpcss.cacheWriteSkipped(protocolMessage, relayResult, common.CacheWriteSkipNodePin)
 		return
 	}
 
@@ -6551,6 +6571,7 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 		utils.FormatDebug("cache write skipped: node error response",
 			utils.LogAttr("GUID", ctx),
 		)
+		rpcss.cacheWriteSkipped(protocolMessage, relayResult, common.CacheWriteSkipNodeError)
 		return
 	}
 
@@ -6560,6 +6581,7 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 		utils.FormatDebug("cache write skipped: a batch element failed",
 			utils.LogAttr("GUID", ctx),
 		)
+		rpcss.cacheWriteSkipped(protocolMessage, relayResult, common.CacheWriteSkipFailedBatchElement)
 		return
 	}
 
@@ -6569,6 +6591,7 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 		utils.FormatDebug("cache write skipped: not-found answer",
 			utils.LogAttr("GUID", ctx),
 		)
+		rpcss.cacheWriteSkipped(protocolMessage, relayResult, common.CacheWriteSkipNotFoundAnswer)
 		return
 	}
 
@@ -6577,6 +6600,7 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 		utils.FormatDebug("cache write skipped: an answer that is never cached",
 			utils.LogAttr("GUID", ctx),
 		)
+		rpcss.cacheWriteSkipped(protocolMessage, relayResult, common.CacheWriteSkipNeverCachedAnswer)
 		return
 	}
 
@@ -6585,6 +6609,7 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 		utils.FormatDebug("cache write skipped: no reply data",
 			utils.LogAttr("GUID", ctx),
 		)
+		rpcss.cacheWriteSkipped(protocolMessage, relayResult, common.CacheWriteSkipNoReply)
 		return
 	}
 
@@ -6594,6 +6619,7 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 		utils.FormatDebug("cache write skipped: no relay data",
 			utils.LogAttr("GUID", ctx),
 		)
+		rpcss.cacheWriteSkipped(protocolMessage, relayResult, common.CacheWriteSkipKeyError)
 		return
 	}
 
@@ -6603,6 +6629,7 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 		utils.FormatDebug("cache write skipped: NOT_APPLICABLE block",
 			utils.LogAttr("GUID", ctx),
 		)
+		rpcss.cacheWriteSkipped(protocolMessage, relayResult, common.CacheWriteSkipNoBlock)
 		return
 	}
 
@@ -6614,6 +6641,7 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 			utils.LogAttr("statusCode", statusCode),
 			utils.LogAttr("GUID", ctx),
 		)
+		rpcss.cacheWriteSkipped(protocolMessage, relayResult, common.CacheWriteSkipStatus)
 		return
 	}
 	// Strict mode: only cache 2xx responses
@@ -6622,6 +6650,7 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 			utils.LogAttr("statusCode", statusCode),
 			utils.LogAttr("GUID", ctx),
 		)
+		rpcss.cacheWriteSkipped(protocolMessage, relayResult, common.CacheWriteSkipStatus)
 		return
 	}
 
@@ -6638,7 +6667,7 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 			utils.LogAttr("size", bodyBytes),
 			utils.LogAttr("GUID", ctx),
 		)
-		rpcss.smartRouterEndpointMetrics.RecordCacheWriteSkipped(chainId, apiInterface, apiName, metrics.CacheWriteSkipReasonSize)
+		rpcss.cacheWriteSkipped(protocolMessage, relayResult, common.CacheWriteSkipSize)
 		return
 	}
 
@@ -6655,6 +6684,7 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 			utils.LogAttr("why", why),
 			utils.LogAttr("GUID", ctx),
 		)
+		rpcss.cacheWriteSkipped(protocolMessage, relayResult, common.CacheWriteSkipEmptyResult)
 		return
 	}
 
@@ -6669,6 +6699,7 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 			utils.LogAttr("tip", tip),
 			utils.LogAttr("GUID", ctx),
 		)
+		rpcss.cacheWriteSkipped(protocolMessage, relayResult, common.CacheWriteSkipNoAnswerForBlock)
 		return
 	}
 
@@ -6683,6 +6714,7 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 			utils.LogAttr("why", why),
 			utils.LogAttr("GUID", ctx),
 		)
+		rpcss.cacheWriteSkipped(protocolMessage, relayResult, common.CacheWriteSkipGraphQLNotClean)
 		return
 	}
 
@@ -6694,6 +6726,7 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 			utils.LogAttr("error", hashErr),
 			utils.LogAttr("GUID", ctx),
 		)
+		rpcss.cacheWriteSkipped(protocolMessage, relayResult, common.CacheWriteSkipKeyError)
 		return
 	}
 
@@ -6762,6 +6795,7 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 			utils.FormatDebug("cache write skipped: cannot resolve LATEST_BLOCK",
 				utils.LogAttr("GUID", ctx),
 			)
+			rpcss.cacheWriteSkipped(protocolMessage, relayResult, common.CacheWriteSkipNoTip)
 			return
 		}
 		// The key says "the newest block as of tip N"; an answer about a block older
@@ -6785,6 +6819,7 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 				utils.LogAttr("api", protocolMessage.GetApi().Name),
 				utils.LogAttr("GUID", ctx),
 			)
+			rpcss.cacheWriteSkipped(protocolMessage, relayResult, common.CacheWriteSkipOlderThanTip)
 			return
 		}
 	}
@@ -6799,6 +6834,7 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 			utils.LogAttr("requestedBlock", requestedBlockForCache),
 			utils.LogAttr("GUID", ctx),
 		)
+		rpcss.cacheWriteSkipped(protocolMessage, relayResult, common.CacheWriteSkipBlockTag)
 		return
 	}
 
@@ -6847,6 +6883,7 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 	// upstream's, while the live reply keeps the block the node answered with (MAG-3755).
 	copyReply.LatestBlock = latestBlock
 	rpcss.smartRouterEndpointMetrics.RecordCacheEntryWritten(chainId, apiInterface, apiName, bodyBytes)
+	rpcss.cacheWritten(protocolMessage, relayResult, byHash, requestedBlock, int64(blockDistanceForFinalizedData), finalized)
 
 	// Write to cache in a non-blocking goroutine
 	go func() {
@@ -7102,6 +7139,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 
 	if primaryCacheActive || secondaryCacheActive {
 		if crossValidationEnabled {
+			rpcss.cacheLookupBypassed(ctx, &cacheReport, protocolMessage, common.CacheBypassCrossValidation)
 			// Cross-validation requires fresh endpoint validation - cache would defeat consensus verification
 			utils.FormatDebug("Cache bypassed due to cross-validation requirements",
 				utils.LogAttr("GUID", ctx),
@@ -7111,6 +7149,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 				utils.LogAttr("reason", "cross-validation requires fresh endpoint validation, cache would defeat consensus verification"),
 			)
 		} else if reason := cacheExclusionReason(protocolMessage); reason != "" {
+			rpcss.cacheLookupBypassed(ctx, &cacheReport, protocolMessage, cacheExclusionLabel(reason))
 			// A stateful request mutates state; a node-bound one has an answer that
 			// belongs to the node that produced it. Neither may be served from the cache.
 			utils.FormatDebug("Cache bypassed due to "+reason+" request",
@@ -7121,6 +7160,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 				utils.LogAttr("why", cacheExclusionWhy(protocolMessage)),
 			)
 		} else if protocolMessage.GetForceCacheRefresh() {
+			rpcss.cacheLookupBypassed(ctx, &cacheReport, protocolMessage, common.CacheBypassForceRefresh)
 			// The caller asked to bypass the cache. The answer is not written either
 			// (tryCacheWriteResolved, MAG-1765).
 			utils.FormatDebug("Cache bypassed due to force-cache-refresh header",
@@ -7128,6 +7168,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 				utils.LogAttr("cacheActive", true),
 			)
 		} else if directive := nodeSteeringDirective(protocolMessage); directive != "" {
+			rpcss.cacheLookupBypassed(ctx, &cacheReport, protocolMessage, common.CacheBypassNodeSteering)
 			// The caller chose the node that answers, and a cached answer may be any node's
 			// (MAG-3520, MAG-3864). The chosen node's answer is still written to the cache.
 			utils.FormatDebug("Cache bypassed due to a node-steering directive",
@@ -7136,6 +7177,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 				utils.LogAttr("directive", directive),
 			)
 		} else if cacheAnsweredEarlierAttempt(relayProcessor) {
+			rpcss.cacheLookupBypassed(ctx, &cacheReport, protocolMessage, common.CacheBypassCachedErrorRetry)
 			// This is a retry of a node error the cache answered. Asking the cache again would
 			// return the same entry, so this attempt goes to an upstream (MAG-4416).
 			utils.FormatDebug("Cache bypassed due to a retry after a cached node error",
@@ -7157,6 +7199,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 				var cacheReply *pairingtypes.CacheRelayReply
 				hashKey, outputFormatter, err := protocolMessage.HashCacheRequest(chainId)
 				if err != nil {
+					rpcss.cacheLookupBypassed(ctx, &cacheReport, protocolMessage, common.CacheBypassKeyError)
 					utils.FormatError("sendRelayToEndpoint failed getting hash for cache request", err, utils.LogAttr("GUID", ctx))
 				} else {
 					// Only the log line is gated: the rest of this branch IS the cache lookup,
@@ -7203,6 +7246,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 						// the response header all describe the same classification of the same
 						// lookup, rather than each re-deriving it from cacheError.
 						var entryRead cachedEntryRead
+						var found string // what the backend found when it served nothing, if it says
 						cacheLatencyMs, primaryOutcome, unusable, cacheHit := func() (float64, string, bool, bool) {
 							_, cacheSpan := tracing.StartInternalSpan(ctx, tracing.SpanCacheLookup)
 							defer cacheSpan.End()
@@ -7210,7 +7254,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 							// The BlocksHashesToHeights question below is always answered empty today: the
 							// router writes no mappings (MAG-3807). See
 							// newBlocksHashesToHeightsSliceFromRequestedBlockHashes.
-							cacheReply, cacheError = rpcss.cache.GetEntry(cacheCtx, &pairingtypes.RelayCacheGet{
+							cacheReply, found, cacheError = primaryCacheGet(cacheCtx, rpcss.cache, &pairingtypes.RelayCacheGet{
 								RequestHash:           hashKey,
 								RequestedBlock:        requestedBlockForCache,
 								ChainId:               chainId,
@@ -7265,6 +7309,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 							)
 						}
 						rpcss.smartRouterEndpointMetrics.RecordCacheResult(chainId, apiInterface, protocolMessage.GetApi().GetName(), metrics.CacheTierPrimary, primaryOutcome, cacheLatencyMs)
+						rpcss.notePrimaryLookup(&cacheReport, protocolMessage, hashKey, reqBlock, primaryLookupResult(primaryOutcome, unusable, entryRead.passOver != "", found))
 						if entryRead.passOver != "" && utils.IsDebugEnabled() {
 							// The entry is one this router never writes (primaryLookupVerdict): recorded
 							// as a miss, and the request proceeds to a node (MAG-5249, MAG-5061). The
@@ -7320,8 +7365,10 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 							return nil
 						}
 					}
+					rpcss.noteNoTierServed(ctx, &cacheReport, protocolMessage, requestedBlockForCache)
 				}
 			} else {
+				rpcss.cacheLookupBypassed(ctx, &cacheReport, protocolMessage, common.CacheBypassNoBlock)
 				utils.FormatDebug("skipping cache due to requested block being NOT_APPLICABLE",
 					utils.LogAttr("GUID", ctx),
 					utils.LogAttr("apiName", protocolMessage.GetApi().Name),

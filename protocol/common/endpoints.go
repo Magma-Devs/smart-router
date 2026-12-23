@@ -858,6 +858,10 @@ type RelayResult struct {
 	// headers already read (IsNodeError, StatusCode, CrossValidationFailureReason);
 	// see CacheLookupReport for why the cache_tier counter could not answer this.
 	CacheLookup CacheLookupReport
+	// CacheWrite is what the router decided about writing this reply to its cache, set by the write
+	// path before the result is handed to the relay processor and read by relay_end. The zero value
+	// means no decision was made (CacheWriteDecision).
+	CacheWrite CacheWriteDecision
 	// AttemptLatency is how long the upstream attempt behind this result took; zero when no
 	// upstream was asked (a cache hit, a result the router built itself).
 	AttemptLatency time.Duration

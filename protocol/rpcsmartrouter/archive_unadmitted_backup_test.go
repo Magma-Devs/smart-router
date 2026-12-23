@@ -33,8 +33,8 @@ import (
 
 // bootArchiveBackupEndpoint runs the real CreateSmartRouterEndpoint for ETH1 JSON-RPC with one
 // pruned primary and one backup whose url declares backupAddons, behind cache when it is not nil,
-// and returns the server once it listens.
-func bootArchiveBackupEndpoint(t *testing.T, primaryURL, backupURL string, backupAddons []string, cache performance.CacheBackend) *RPCSmartRouterServer {
+// and returns the server once it listens. configure is bootEndpointRouter's.
+func bootArchiveBackupEndpoint(t *testing.T, primaryURL, backupURL string, backupAddons []string, cache performance.CacheBackend, configure ...func(*rpcSmartRouterStartOptions)) *RPCSmartRouterServer {
 	t.Helper()
 	return bootETH1Endpoint(t,
 		[]*routersession.RPCStaticProviderEndpoint{{
@@ -45,27 +45,29 @@ func bootArchiveBackupEndpoint(t *testing.T, primaryURL, backupURL string, backu
 			Name: "backup-1", ChainID: "ETH1", ApiInterface: "jsonrpc",
 			NodeUrls: []common.NodeUrl{{Url: backupURL, Addons: backupAddons}},
 		}},
-		cache)
+		cache, configure...)
 }
 
 // bootETH1Endpoint runs the real CreateSmartRouterEndpoint for ETH1 JSON-RPC with primaries and
-// backups, behind cache when it is not nil, and returns the server once it listens.
-func bootETH1Endpoint(t *testing.T, primaries, backups []*routersession.RPCStaticProviderEndpoint, cache performance.CacheBackend) *RPCSmartRouterServer {
+// backups, behind cache when it is not nil, and returns the server once it listens. configure is
+// bootEndpointRouter's.
+func bootETH1Endpoint(t *testing.T, primaries, backups []*routersession.RPCStaticProviderEndpoint, cache performance.CacheBackend, configure ...func(*rpcSmartRouterStartOptions)) *RPCSmartRouterServer {
 	t.Helper()
-	return bootEndpoint(t, "ETH1", "jsonrpc", "../../specs/ethereum.json", primaries, backups, cache)
+	return bootEndpoint(t, "ETH1", "jsonrpc", "../../specs/ethereum.json", primaries, backups, cache, configure...)
 }
 
 // bootEndpoint runs the real CreateSmartRouterEndpoint for chainID on apiInterface, its spec read
 // from specPath, with primaries and backups, behind cache when it is not nil, and returns the
-// server once it listens.
-func bootEndpoint(t *testing.T, chainID, apiInterface, specPath string, primaries, backups []*routersession.RPCStaticProviderEndpoint, cache performance.CacheBackend) *RPCSmartRouterServer {
+// server once it listens. configure is bootEndpointRouter's.
+func bootEndpoint(t *testing.T, chainID, apiInterface, specPath string, primaries, backups []*routersession.RPCStaticProviderEndpoint, cache performance.CacheBackend, configure ...func(*rpcSmartRouterStartOptions)) *RPCSmartRouterServer {
 	t.Helper()
-	_, server := bootEndpointRouter(t, chainID, apiInterface, specPath, primaries, backups, cache)
+	_, server := bootEndpointRouter(t, chainID, apiInterface, specPath, primaries, backups, cache, configure...)
 	return server
 }
 
 // bootEndpointRouter is bootEndpoint returning the router too. configure, when given, edits the
-// start options before the endpoint is created.
+// start options before the endpoint and its metrics manager are created, so the manager reads its
+// options from them as Start's does.
 func bootEndpointRouter(t *testing.T, chainID, apiInterface, specPath string, primaries, backups []*routersession.RPCStaticProviderEndpoint, cache performance.CacheBackend, configure ...func(*rpcSmartRouterStartOptions)) (*RPCSmartRouter, *RPCSmartRouterServer) {
 	t.Helper()
 	if !rand.Initialized() {
@@ -81,9 +83,6 @@ func bootEndpointRouter(t *testing.T, chainID, apiInterface, specPath string, pr
 	rpsr := createTestRPCSmartRouter()
 	rpsr.reverifyInputs = make(map[string]*chainReverifyInputs)
 	endpoint := &routersession.RPCEndpoint{ChainID: chainID, ApiInterface: apiInterface, NetworkAddress: "127.0.0.1:0"}
-	metricsManager := metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{})
-	logs, err := metrics.NewRPCConsumerLogs(metricsManager, nil, nil)
-	require.NoError(t, err)
 	options := &rpcSmartRouterStartOptions{
 		rpcEndpoints:        []*routersession.RPCEndpoint{endpoint},
 		cache:               cache,
@@ -95,6 +94,11 @@ func bootEndpointRouter(t *testing.T, chainID, apiInterface, specPath string, pr
 	for _, edit := range configure {
 		edit(options)
 	}
+	metricsManager := metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{
+		AdditionalCacheMetrics: options.analyticsServerAddresses.AdditionalCacheMetrics,
+	})
+	logs, err := metrics.NewRPCConsumerLogs(metricsManager, nil, nil)
+	require.NoError(t, err)
 	err = rpsr.CreateSmartRouterEndpoint(ctx, endpoint, make(chan error, 1), &common.SafeSyncMap[string, *provideroptimizer.ProviderOptimizer]{},
 		map[string]*sync.Mutex{chainID: {}}, options, "test-router", logs, nil, metricsManager, nil)
 	require.NoError(t, err)
