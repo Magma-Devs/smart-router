@@ -23,6 +23,11 @@
       "upstream": "Cached"
     }
   ],
+  "cache": {
+    "key": "a268ebbd8bd269ff",
+    "key_kind": "recent_block",
+    "lookup": "hit"
+  },
   "chain": "ETH1",
   "error": "header not found",
   "error_code": "NODE_UNRECOGNIZED_ERROR",

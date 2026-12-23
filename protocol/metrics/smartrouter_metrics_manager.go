@@ -133,8 +133,13 @@ type SmartRouterMetricsManager struct {
 	cacheFailedTotalMetric   *prometheus.CounterVec   // smartrouter_cache_failed_total {…, outcome=miss|error|timeout}
 	cacheLatencyHistogram    *prometheus.HistogramVec // smartrouter_cache_latency_milliseconds — observed on EVERY attempted lookup
 	// Cache writes (labels: spec, apiInterface, method; skipped adds reason)
-	cacheWriteSkippedTotalMetric *prometheus.CounterVec   // smartrouter_cache_write_skipped_total {…, reason=size}
+	cacheWriteSkippedTotalMetric *prometheus.CounterVec   // smartrouter_cache_write_skipped_total {…, reason}
 	cacheEntryBytesHistogram     *prometheus.HistogramVec // smartrouter_cache_entry_bytes — body size of every entry handed to the backend
+	cacheWritesTotalMetric       *prometheus.CounterVec   // smartrouter_cache_writes_total {…, key, store}
+	// Cache lookups in detail (labels: spec, apiInterface, method, and the one each names)
+	cacheLookupBypassedTotalMetric *prometheus.CounterVec // smartrouter_cache_lookup_bypassed_total {…, reason}
+	cacheLookupResultsTotalMetric  *prometheus.CounterVec // smartrouter_cache_lookup_results_total {…, key, result}
+	cacheMissesInFlightTotalMetric *prometheus.CounterVec // smartrouter_cache_misses_in_flight_total
 
 	// CSM state-store size gauges (labels: spec, apiInterface). Expose otherwise
 	// black-box internal state so integration tests can verify /debug/reset-all
@@ -973,8 +978,24 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 	cacheWriteLabels := []string{"spec", "apiInterface", "method"}
 	m.cacheWriteSkippedTotalMetric = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "smartrouter_cache_write_skipped_total",
-		Help: "Replies the router served but did not write to its cache, by reason. reason=size: the reply body exceeded --cache-max-entry-bytes.",
+		Help: "Replies the router decided not to write to its cache, by reason (docs/METRICS.md#cache lists every value). One per write decision: each reply a provider gave without a relay error, a node error inside a normal reply included, outside cross-validation; a cross-validated request's winner; and each secondary-tier hit copied to the primary. With smartrouter_cache_writes_total it counts every decision.",
 	}, append(append([]string{}, cacheWriteLabels...), "reason")))
+	m.cacheWritesTotalMetric = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "smartrouter_cache_writes_total",
+		Help: "Replies the router handed to its cache backend for writing, by the kind of key (identity|final_block|recent_block|latest|tag) and the store, which decides the entry's lifetime (finalized|non_finalized). Counted when the write is issued, whatever the backend then answers.",
+	}, append(append([]string{}, cacheWriteLabels...), "key", "store")))
+	m.cacheLookupBypassedTotalMetric = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "smartrouter_cache_lookup_bypassed_total",
+		Help: "Batches of a client request for which a cache tier was active and none was asked, by reason (cross_validation|stateful|node_bound|never_cache|force_refresh|node_steering|cached_error_retry|no_block|key_error). A batch is one send to providers: the first, each retry and each hedge; a write's broadcast and a cross-validated round are one batch each. smartrouter_cache_requests_total counts none of them.",
+	}, append(append([]string{}, cacheWriteLabels...), "reason")))
+	m.cacheLookupResultsTotalMetric = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "smartrouter_cache_lookup_results_total",
+		Help: "Lookups on the primary cache tier, by the kind of key they used (identity|final_block|recent_block|latest|tag) and what they found (hit|not_found|stale|hash_mismatch|miss|passed_over|unusable|error|timeout). Sums to smartrouter_cache_requests_total{cache_tier=\"primary\"}.",
+	}, append(append([]string{}, cacheWriteLabels...), "key", "result")))
+	m.cacheMissesInFlightTotalMetric = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "smartrouter_cache_misses_in_flight_total",
+		Help: "Client requests that missed the primary cache while another request for the same cache key was already on its way to a provider on this router. Once per client request.",
+	}, cacheWriteLabels))
 	m.cacheEntryBytesHistogram = registerOrReuse(registerer, prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "smartrouter_cache_entry_bytes",
 		Help:    "Body size in bytes of every reply the router hands to its cache backend for writing, before the backend encodes it.",
@@ -1991,12 +2012,49 @@ func (m *SmartRouterMetricsManager) RecordExtensionUnavailable(chainId, apiInter
 }
 
 // RecordCacheWriteSkipped counts a reply the router served but chose not to write to its
-// cache; reason is the closed CacheWriteSkipReason* enum.
+// cache; reason is the closed common.CacheWriteSkip* enum.
 func (m *SmartRouterMetricsManager) RecordCacheWriteSkipped(chainId, apiInterface, method, reason string) {
 	if m == nil {
 		return
 	}
 	incCounter(m.cacheWriteSkippedTotalMetric, chainId, apiInterface, m.normalizeMethodLabelFor(chainId, apiInterface, method), reason)
+}
+
+// RecordCacheWrite counts a reply handed to the cache backend; key is the closed common.CacheKey*
+// enum and store the closed common.CacheStore* enum.
+func (m *SmartRouterMetricsManager) RecordCacheWrite(chainId, apiInterface, method, key, store string) {
+	if m == nil {
+		return
+	}
+	incCounter(m.cacheWritesTotalMetric, chainId, apiInterface, m.normalizeMethodLabelFor(chainId, apiInterface, method), key, store)
+}
+
+// RecordCacheLookupBypassed counts a batch of a request for which a cache tier was active and none
+// was asked; reason is the closed common.CacheBypass* enum.
+func (m *SmartRouterMetricsManager) RecordCacheLookupBypassed(chainId, apiInterface, method, reason string) {
+	if m == nil {
+		return
+	}
+	incCounter(m.cacheLookupBypassedTotalMetric, chainId, apiInterface, m.normalizeMethodLabelFor(chainId, apiInterface, method), reason)
+}
+
+// RecordCacheLookupResult counts a primary lookup by the kind of key it used and what it found, the
+// closed common.CacheKey* and common.CacheLookup* enums. It is called beside RecordCacheResult for
+// the primary tier, once each, so the two families count the same lookups.
+func (m *SmartRouterMetricsManager) RecordCacheLookupResult(chainId, apiInterface, method, key, result string) {
+	if m == nil {
+		return
+	}
+	incCounter(m.cacheLookupResultsTotalMetric, chainId, apiInterface, m.normalizeMethodLabelFor(chainId, apiInterface, method), key, result)
+}
+
+// RecordCacheMissInFlight counts a client request that missed the primary cache while another
+// request for the same key was on its way to a provider.
+func (m *SmartRouterMetricsManager) RecordCacheMissInFlight(chainId, apiInterface, method string) {
+	if m == nil {
+		return
+	}
+	incCounter(m.cacheMissesInFlightTotalMetric, chainId, apiInterface, m.normalizeMethodLabelFor(chainId, apiInterface, method))
 }
 
 // RecordCacheEntryWritten observes the body size of a reply handed to the cache backend.

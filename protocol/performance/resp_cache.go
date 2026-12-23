@@ -249,6 +249,7 @@ func startRespCache(store *redisstore.Store, policy core.Policy, healthInterval 
 	// publishes both.
 	cache.setBreakerGauge(writeBreaker, 0)
 	cache.setBreakerGauge(readBreaker, 0)
+	cache.metrics.publishLifetimes(cache.lifetimes())
 	go cache.healthLoop(healthCtx, healthInterval)
 	return cache
 }
@@ -671,29 +672,54 @@ func (cache *RespCache) lifetimes() *CacheLifetimes {
 // The failure is also counted on the resp_cache series, split error vs
 // timeout.
 func (cache *RespCache) GetEntry(ctx context.Context, relayCacheGet *pairingtypes.RelayCacheGet) (*pairingtypes.CacheRelayReply, error) {
+	reply, _, err := cache.GetEntryDetailed(ctx, relayCacheGet)
+	return reply, err
+}
+
+// GetEntryDetailed is GetEntry with what the engine found when it served nothing
+// (LookupDetailBackend): no entry under the key, an entry it refused because it was written at an
+// older chain tip than the lookup asks for, or an entry bound to another block hash. The engine
+// already tells the three apart, in the error GetEntry drops.
+func (cache *RespCache) GetEntryDetailed(ctx context.Context, relayCacheGet *pairingtypes.RelayCacheGet) (*pairingtypes.CacheRelayReply, string, error) {
 	if cache == nil {
-		return nil, NotInitializedError
+		return nil, "", NotInitializedError
 	}
 	// A miss-shaped reply, as the engine would return, stands while the breaker
 	// is open — the call site degrades either way and labels the outcome.
 	reply := &pairingtypes.CacheRelayReply{}
+	var entryFound bool
 	err := cache.read(respCacheOpGet, func() (err error) {
-		reply, _, err = cache.engine.GetRelay(ctx, relayCacheGet)
+		reply, entryFound, err = cache.engine.GetRelay(ctx, relayCacheGet)
 		return err
 	})
-	if err != nil && errors.Is(err, core.StoreError) {
-		return reply, err
+	switch {
+	case err == nil:
+		return reply, "", nil
+	case errors.Is(err, core.StoreError):
+		return reply, "", err
+	case errors.Is(err, core.HashMismatchError):
+		return reply, common.CacheLookupHashMismatch, nil
+	case entryFound:
+		return reply, common.CacheLookupStale, nil
+	default:
+		return reply, common.CacheLookupNotFound, nil
 	}
-	return reply, nil
 }
 
 func (cache *RespCache) SetEntry(ctx context.Context, cacheSet *pairingtypes.RelayCacheSet) error {
 	if cache == nil {
 		return NotInitializedError
 	}
-	return cache.write(respCacheOpSet, func() error {
-		return cache.engine.SetRelay(ctx, cacheSet)
+	// Read before the engine has the reply: it swaps the body for its gzip form (core.NewEnvelope).
+	bodyBytes := len(cacheSet.GetResponse().GetData())
+	var storedBytes int
+	err := cache.write(respCacheOpSet, func() error {
+		return cache.engine.SetRelay(redisstore.WithStoredSize(ctx, &storedBytes), cacheSet)
 	})
+	if err == nil && storedBytes > 0 {
+		cache.metrics.recordEntryStored(cacheSet.Finalized, bodyBytes, storedBytes)
+	}
+	return err
 }
 
 // Flush drops every entry under this backend's key prefix — prefix-scoped so

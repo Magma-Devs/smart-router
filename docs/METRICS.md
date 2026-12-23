@@ -1055,13 +1055,153 @@ sum by (provider) (increase(smartrouter_rate_limit_holdoffs_total{event="suppres
 | `smartrouter_cache_success_total` | Counter | `spec`, `apiInterface`, `method`, `cache_tier` | Cache hits per tier. |
 | `smartrouter_cache_failed_total` | Counter | `spec`, `apiInterface`, `method`, `cache_tier`, `outcome` | Non-hit lookups, split by the closed enum `outcome` = `miss` (clean not-found) \| `error` (transport/server error, **or** the tier returned a JSON-RPC or Tendermint RPC entry this router refused as not a usable reply — empty, a web page, a truncated envelope, an envelope with neither `result` nor `error`. REST, GraphQL and gRPC entries are not judged this way: they are served as stored. On the secondary tier `error` also counts an entry the router failed to copy, on any interface. A refused entry logs `cache hit dropped` at warn with the GUID. The request then proceeds as on a miss) \| `timeout` (per-lookup budget exceeded). **`timeout` here means literally that the budget expired, which an unreachable RESP backend also does** — so for one incident this series can read `timeout` while `smartrouter_resp_cache_failed_total` reads `kind="error"`. The RESP series is the one that separates outage from saturation; prefer it when you need to know which. (MAG-3653 left these deliberately unaligned rather than widen a second enum; the decision to align them is recorded there.) |
 | `smartrouter_cache_latency_milliseconds` | Histogram | `spec`, `apiInterface`, `method`, `cache_tier` | Cache lookup latency, observed on **every attempted lookup** (hits and non-hits). |
-| `smartrouter_cache_write_skipped_total` | Counter | `spec`, `apiInterface`, `method`, `reason` | Replies served but not written to the cache, by the closed enum `reason` = `size` (the body exceeded `--cache-max-entry-bytes`; off by default). Same on the gRPC and RESP backends, and counts secondary-tier hits too large to backfill. |
+| `smartrouter_cache_lookup_bypassed_total` | Counter | `spec`, `apiInterface`, `method`, `reason` | Batches of a client request for which a cache tier was active and none was asked, by the rule that applied ([why no tier was asked](#why-no-tier-was-asked)). A batch is one send to providers: the first, each retry and each hedge; a write's broadcast and a cross-validated round go to several providers and are one batch each. `smartrouter_cache_requests_total` counts none of these. |
+| `smartrouter_cache_lookup_results_total` | Counter | `spec`, `apiInterface`, `method`, `key`, `result` | Lookups on the primary tier, by the kind of key they used ([the kind of key](#the-kind-of-key)) and what they found ([what a lookup found](#what-a-lookup-found)). It splits the lookups `smartrouter_cache_requests_total{cache_tier="primary"}` counts and sums to it. |
+| `smartrouter_cache_misses_in_flight_total` | Counter | `spec`, `apiInterface`, `method` | Client requests whose primary lookup served nothing while another client request for the same cache entry was already on its way to a provider on this router. Once per client request, whatever its retries and hedges. The router sends each of them: this is what joining identical requests would not send. Counted on one router; identical requests that land on two routers of a deployment are not seen. |
+| `smartrouter_cache_writes_total` | Counter | `spec`, `apiInterface`, `method`, `key`, `store` | Replies handed to the cache backend for writing, by the kind of key and by the store, which decides the entry's lifetime: `finalized` or `non_finalized`. Counted when the write is issued, whatever the backend then answers; the same writes `smartrouter_cache_entry_bytes` observes. A `key` of `final_block` under `store` `non_finalized` is a settled block that got the short lifetime: the batch also held a request that names no block, or the reply itself said it was not final. |
+| `smartrouter_cache_write_skipped_total` | Counter | `spec`, `apiInterface`, `method`, `reason` | Replies the router decided not to write to the cache, by reason ([why a reply was not written](#why-a-reply-was-not-written)). Same on the gRPC and RESP backends. With `smartrouter_cache_writes_total` it counts every write decision. |
 | `smartrouter_cache_entry_bytes` | Histogram | `spec`, `apiInterface`, `method` | Body size of every reply handed to the cache backend for writing, before the backend encodes it. Buckets 1 KiB to 64 MiB in steps of 4, so a 1 MiB cap is a bucket boundary. |
 
 Per tier, `cache_requests_total` = `cache_success_total` + `sum without (outcome) (cache_failed_total)`.
 Note the `sum without` — recovering the identity now takes an explicit aggregation
 across `outcome`, where before `_failed_total` was a single series.
 (`TestSmartRouterRecordCacheResult_TotalEqualsSuccessPlusFailedPerTier`.)
+
+##### Why no tier was asked
+
+`smartrouter_cache_lookup_bypassed_total{reason}` and `relay_end`'s `cache.bypass`. The rules are
+tested in this order and the first that applies is the reason.
+
+| `reason` | The rule |
+| --- | --- |
+| `cross_validation` | The request is cross-validated: it is answered by agreement between providers, never from the cache. |
+| `stateful` | The request is a write. |
+| `node_bound` | The method's answer belongs to the node that gave it: a filter id, a node's own accounts, its sync state. |
+| `never_cache` | A GraphQL root field or a gRPC method whose answer follows the server version of the provider that gave it, such as introspection or a transaction simulation. |
+| `force_refresh` | The request carries `router-force-cache-refresh`. |
+| `node_steering` | The caller chose the node: `router-select-provider`, `router-stickiness` or `router-providers-block`. |
+| `cached_error_retry` | A retry after the cache answered an earlier batch of this request with a node error. |
+| `no_block` | The method names no block, so there is no entry to look under. |
+| `key_error` | The request's cache hash could not be computed. |
+
+##### What a lookup found
+
+`smartrouter_cache_lookup_results_total{result}` and `relay_end`'s `cache.lookup`. Each value
+belongs to one `outcome` of `smartrouter_cache_failed_total`, or to a hit.
+
+| `result` | What the primary lookup found | Counted on `cache_failed_total` as |
+| --- | --- | --- |
+| `hit` | An entry, which was served. | a hit |
+| `not_found` | No entry under the key. Said by the RESP backend, which also answers this for a block tag it could not turn into a block. | `miss` |
+| `stale` | An entry whose recorded chain tip is below both the block it is filed under and the tip this lookup carries: a router wrote it before it had seen that block. Said by the RESP backend. | `miss` |
+| `hash_mismatch` | An entry bound to another block hash. Said by the RESP backend. | `miss` |
+| `miss` | Nothing was served and the backend says no more. A `cache-be` backend answers the three above this way. | `miss` |
+| `passed_over` | An entry this router never writes, so does not serve: a null or empty result, a batch reply with a failed or missing element. | `miss` |
+| `unusable` | An entry whose bytes are not a reply the router can serve on the interface. | `error` |
+| `error` | The backend failed the lookup. | `error` |
+| `timeout` | The lookup ran past its budget. | `timeout` |
+
+A lookup cannot tell an entry that expired from one that was evicted or never written: all three are
+`not_found`. `relay_end`'s `cache.key` tells them apart for one request over time
+([RELAY-END-EVENT.md](RELAY-END-EVENT.md#cache)).
+
+##### The kind of key
+
+`key` on `smartrouter_cache_lookup_results_total` and `smartrouter_cache_writes_total`, and
+`relay_end`'s `cache.key_kind`: what an entry is filed under beside the hash of the request.
+
+| `key` | Filed under | What it means for the hit rate |
+| --- | --- | --- |
+| `identity` | Nothing more. The request names its object by hash: a transaction, a receipt, a block by hash. | The entry is found whatever the tip is. |
+| `final_block` | The numbered block the request names, which is final by the router's own tip. | The entry is found until it expires. |
+| `recent_block` | A numbered block that is not final by that tip, or any numbered block while the router knows no tip. | The entry is found for the short lifetime. |
+| `latest` | The chain tip the router knew when it parsed the request. | The entry is found only by requests parsed at the same tip: every new block starts over. |
+| `tag` | A block tag other than `latest`: `earliest`, `pending`, `safe`, `finalized`. | The router writes no entry (`reason` `block_tag`), so no lookup is served. |
+
+The hash is of the request as the client wrote it, with a JSON-RPC `id` set aside. The same call
+written with another member order, spacing or letter case has another hash and another entry.
+
+##### Why a reply was not written
+
+`smartrouter_cache_write_skipped_total{reason}` and `relay_end`'s `cache.write_skip`. The gates are
+tested in this order and the first that applies is the reason.
+
+| `reason` | The reply is not written because |
+| --- | --- |
+| `unverified_url` | it came from a url held out of rotation, which verification could not check. |
+| `degraded_extension` | a batch of the request went out without an extension the caller asked for. |
+| `stateful` | the request is a write. |
+| `node_bound` | the method's answer belongs to the node that gave it. |
+| `never_cache` | the GraphQL root field or gRPC method is never cached. |
+| `force_refresh` | the request carries `router-force-cache-refresh`. |
+| `node_pin` | the request is pinned to a node with `router-select-provider` or `router-stickiness`, and the answer is that node's view. |
+| `node_error` | it is a node error. |
+| `failed_batch_element` | it is a batch reply with a failed element beside a successful one. |
+| `not_found_answer` | it says a record was not found, which a provider that holds the record answers differently. |
+| `never_cached_answer` | it is an answer the router never caches, such as a failed `abci_query`. |
+| `no_reply` | the result carries no reply. |
+| `no_block` | the method names no block, so there is no entry to file it under. |
+| `status` | its HTTP status is `429`, `504` or outside `2xx`. |
+| `size` | its body exceeds `--cache-max-entry-bytes` (off by default). Counts secondary-tier hits too large to copy to the primary too. |
+| `empty_result` | its JSON-RPC or Tendermint RPC `result` is `null` or `[]`, in the reply or in any element of a batch, or a batch reply holds more or fewer elements than the request. |
+| `no_answer_for_block` | its body answers nothing (`null`, `{}`, an error document) for a block at or below the router's tip. |
+| `graphql_not_clean` | it is a GraphQL reply with an error, or with a root field that is `null` or an empty list. |
+| `key_error` | the request's cache hash could not be computed. |
+| `no_tip` | the request reads `latest` and the router knew no chain tip to file the entry under. |
+| `older_than_tip` | the request reads `latest` and the answer is about a block older than the tip the entry would be filed under: the node that answered is behind the router, or the answer carries its own older block, as a log query's first log does. |
+| `block_tag` | the request names a block tag other than `latest`. |
+
+##### Counting cache decisions
+
+- **Lookups.** `sum without (key, result) (smartrouter_cache_lookup_results_total)` =
+  `smartrouter_cache_requests_total{cache_tier="primary"}`, and its `result="hit"` share is
+  `smartrouter_cache_success_total{cache_tier="primary"}`
+  (`TestCacheDecisions_ByKeyKindOnTheRespBackend`).
+- **Batches.** On a router whose primary tier is active, each batch of a request either looked up
+  or was bypassed, so `cache_requests_total{cache_tier="primary"}` +
+  `sum without (reason) (cache_lookup_bypassed_total)` counts its batches. A hit rate over that sum
+  is the share of all batches the cache served; over `cache_requests_total` alone it is the share of
+  the batches that were allowed to ask.
+- **Write decisions.** A decision is made for each reply a provider gave without a relay error, a
+  node error inside a normal reply included; for a cross-validated request, for its winner alone;
+  and for each secondary-tier hit copied to the primary. A hedged request whose two providers both
+  answer is two decisions. `sum without (key, store) (cache_writes_total)` +
+  `sum without (reason) (cache_write_skipped_total)` counts them, and
+  `sum without (key, store) (cache_writes_total)` is the count of `smartrouter_cache_entry_bytes`
+  (`TestCacheWriteSkip_EveryReasonIsCountedAndCarried`, `TestCacheWrite_CountedByKeyAndStore`).
+
+##### Reading a low hit rate
+
+For one method, in this order:
+
+1. **Is it asked at all?** `cache_lookup_bypassed_total` by `reason` beside `cache_requests_total`.
+   A method that is all `node_steering` or `force_refresh` is kept out by its callers' headers, not
+   by the cache.
+2. **Under which kind of key does it miss?** `cache_lookup_results_total` by `key` and `result`.
+   Misses under `latest` are requests parsed at a tip no earlier request was parsed at. Misses under
+   `identity` or `final_block` are entries that were never written or did not live long enough.
+3. **Is its reply written?** `cache_write_skipped_total` by `reason` beside `cache_writes_total` by
+   `key` and `store`. A method with lookups and no writes can never hit, and the reason names the
+   rule to look at (`size`, `older_than_tip`, `empty_result`, `block_tag`).
+4. **Would joining identical requests help?** `cache_misses_in_flight_total` beside the primary
+   lookups that served nothing (`cache_requests_total` minus `cache_success_total`). The ratio is a
+   floor: a request that was retried missed more than once and is counted in flight once.
+5. **Would a longer lifetime help, and what would it cost?** `relay_end`'s `cache.key` gives the gap
+   between a write and the next request for the same key
+   ([RELAY-END-EVENT.md](RELAY-END-EVENT.md#cache)). On the RESP backend
+   `smartrouter_resp_cache_entry_lifetime_seconds` is the lifetime in force and
+   `smartrouter_resp_cache_entry_stored_bytes_total` the bytes a second of it holds.
+
+##### How many series
+
+The five families above hold one series per method and value seen. The most one method of one
+listener can reach is 87: 10 for writes (5 kinds of key × 2 stores), 45 for lookups (5 kinds × 9
+results), 9 bypass reasons, 22 skip reasons and 1 for in-flight misses
+(`TestCacheDecisionSeries_AreBoundedByTheEnums`). A method reaches few of them, because the kind of
+key follows from the request: a read by number moves between `final_block`, `recent_block` and
+`latest`, and a read by hash stays on `identity`. The six requests of
+`TestCacheDecisions_ByKeyKindOnTheRespBackend`, which use every kind of key on three methods, leave
+11 series. `method` is the bounded label the other cache families carry.
 
 > **Migration note (secondary-cache release).** These series previously had no
 > `cache_tier` label, `_failed_total` had no `outcome`, and the latency histogram
@@ -1083,6 +1223,10 @@ across `outcome`, where before `_failed_total` was a single series.
 > / `skipped` / `unknown` for a tier that was not consulted (those three never
 > label a metric — there was no lookup to count). See
 > [SECONDARY-CACHE.md](SECONDARY-CACHE.md#reading-the-tier-per-request).
+>
+> For what the cache step decided on one request, read the `cache` object of its `relay_end`
+> event ([RELAY-END-EVENT.md](RELAY-END-EVENT.md#cache)): it is written with the request and
+> carries the label values of the decision counters above.
 
 #### RESP cache backend — `smartrouter_resp_cache_*`
 
@@ -1110,6 +1254,16 @@ never read as the primary down: watch it through
 | `smartrouter_resp_cache_pool_total_conns` | Gauge | — | Connections currently held by the client pool(s) (write + read summed when the read/write split is configured). |
 | `smartrouter_resp_cache_pool_idle_conns` | Gauge | — | Idle pool connections. |
 | `smartrouter_resp_cache_pool_stale_conns` | Gauge | — | Stale connections removed from the pool. |
+| `smartrouter_resp_cache_entry_body_bytes_total` | Counter | `store` | Reply body bytes of the entries the backend stored, before compression, by `store` = `finalized` \| `non_finalized`. Counted when the backend took the write, so a write the breaker skipped or the backend refused adds nothing. |
+| `smartrouter_resp_cache_entry_stored_bytes_total` | Counter | `store` | Bytes of the values the backend holds for those entries. A value is the reply body, gzipped when it is 1 KiB or more and gzip makes it smaller, written in base64 inside a JSON envelope. Over `smartrouter_resp_cache_entry_body_bytes_total` it is how much of a reply the backend holds: below 1 for replies gzip shrinks, above 1 for short ones. |
+| `smartrouter_resp_cache_entry_lifetime_seconds` | Gauge | `entry` | The lifetimes the backend gives its entries, with their multipliers applied, set once at start: the values `GET /debug/cache-state` reports. `entry` = `finalized` (a settled answer) \| `non_finalized` (the floor of a recent answer, which lives for the larger of this and an eighth of the chain's block time) \| `node_errors` (the cap on a cached node error). |
+
+The bytes a store holds follow from its write rate and its lifetime:
+`rate(smartrouter_resp_cache_entry_stored_bytes_total{store="finalized"}[1h])` ×
+`smartrouter_resp_cache_entry_lifetime_seconds{entry="finalized"}` is what the settled entries
+come to once the lifetime has passed, before the backend's own overhead per key. It is a ceiling:
+a key written twice within the lifetime is held once, and an evicted entry is not held. It is the
+figure to check a longer lifetime against the backend's memory limit with.
 
 A failing backend never fails relays: lookups degrade to misses within the
 caller's budget and requests proceed to the upstreams. Alert on

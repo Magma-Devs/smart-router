@@ -26,8 +26,13 @@ import (
 //
 //	go test ./protocol/rpcsmartrouter/ -run '^$' -bench 'SendRelay$' -benchmem -count 10 -p 1
 func BenchmarkSendRelay(b *testing.B) {
+	benchmarkSendRelay(b, newBenchRouter(b))
+}
+
+// newBenchRouter is a router with its metrics on, over one upstream on this machine.
+func newBenchRouter(b *testing.B) *RPCSmartRouterServer {
+	b.Helper()
 	rand.InitRandomSeed()
-	b.Cleanup(utils.SetStdLogger(zerolog.New(io.Discard)))
 	upstream := httptest.NewServer(relayEndReply(http.StatusOK, relayEndBalance, 0))
 	b.Cleanup(upstream.Close)
 	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(context.Background(), "ETH1", spectypes.APIInterfaceJsonRPC, http.NotFoundHandler().ServeHTTP, nil, "../../", nil)
@@ -35,6 +40,9 @@ func BenchmarkSendRelay(b *testing.B) {
 		b.Fatal(err)
 	}
 	b.Cleanup(closeServer)
+	// After the chain fixture: its first run sets the stderr sink to a console writer at debug
+	// level, which would take the place of a sink set before it.
+	b.Cleanup(utils.SetStdLogger(zerolog.New(io.Discard)))
 
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC}
 	manager := metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{Registry: prometheus.NewRegistry()})
@@ -55,11 +63,14 @@ func BenchmarkSendRelay(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	server := &RPCSmartRouterServer{
+	return &RPCSmartRouterServer{
 		listenEndpoint: rpcEndpoint, chainParser: chainParser, sessionManager: sessions, rpcSmartRouterLogs: logs,
 		consistencyConfig: relaycore.DefaultConsistencyValidationConfig(), smartRouterEndpointMetrics: manager,
 	}
+}
 
+func benchmarkSendRelay(b *testing.B, server *RPCSmartRouterServer) {
+	b.Helper()
 	b.ReportAllocs()
 	for b.Loop() {
 		ctx, cancel := context.WithTimeout(utils.WithUniqueIdentifier(context.Background(), 1), relayEndShortWait)

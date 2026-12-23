@@ -105,6 +105,7 @@ the router (an HTTP 405, for one); the router's own health and probe relays.
 | `skipped` | array | when the consistency check passed an upstream over | One entry each time the consistency check passed an upstream over before sending because it was too far behind the chain tip: `upstream`, `lag` (blocks behind the tip), `threshold` (the lag allowed) and `batch` (the batch it was passed over in). A skipped upstream got no request then; it is in `attempts` only if it was sent later, as a stale fallback. |
 | `attempts` | array | when `stateful` is `true`, when `outcome` is not `ok`, when the relay took more than one attempt or its only attempt failed (a retry, a hedge, a recovery on another upstream), or when an upstream was skipped | One entry per upstream attempt; see [attempts](#attempts). `[]` when nothing was sent. A read its first attempt answered leaves it out. |
 | `cross_validation` | object | when `selection` is `cross_validation` | The rule the request was held to and how its round went; see [cross_validation](#cross_validation). |
+| `cache` | object | when the router has a cache and the relay reached the cache step | What the cache step did for the request and what the router decided about storing its reply; see [cache](#cache). |
 
 LogQL's `json` parser renders numbers and booleans as strings (`has_reply="false"`, `status="500"`)
 and skips arrays; `| json attempts="attempts"` extracts the raw array. The fleet's log collector puts
@@ -231,6 +232,47 @@ cross-validation headers.
 The `cross-validation record` line, written once per cross-validated request for compliance, carries
 the same rule beside each provider's digest, which is that provider's attempt's `response_hash`;
 `GUID` here is its `requestId`.
+
+## cache
+
+What the router's cache did for the request, read off the result the relay ended with. A retry or a
+hedge is another batch and runs the cache step again: `lookup`, `bypass`, `key`, `key_kind` and
+`in_flight` are those of the batch that produced that result, and the lookups of the batches before
+it are on the counters only ([METRICS.md](METRICS.md#cache)). `write` and `write_skip` are what the
+router decided about storing the reply that result carries. The values are the label values of the
+cache counters, so an event and a counter read the same.
+
+| Field | Type | Present | Value |
+| --- | --- | --- | --- |
+| `lookup` | string | always | What the lookup on the router's own cache, the primary tier, found: `hit`, `not_found`, `stale`, `hash_mismatch`, `miss`, `passed_over`, `unusable`, `error` or `timeout`, the `result` label of `smartrouter_cache_lookup_results_total`. `bypassed` when a rule kept the batch from asking any tier; `bypass` names the rule. `none` when the batch recorded neither a lookup nor a rule and the router still decided about the reply, as when the primary tier became active between the two. |
+| `bypass` | string | when `lookup` is `bypassed` | The rule: `cross_validation`, `stateful`, `node_bound`, `never_cache`, `force_refresh`, `node_steering`, `cached_error_retry`, `no_block` or `key_error`, the `reason` label of `smartrouter_cache_lookup_bypassed_total`. |
+| `key` | string | when the batch looked up | A fingerprint of the request's cache key: the first 8 bytes of the request hash, as 16 hex digits. Events with one `chain`, `api_interface` and `key` carry the same request, on every router of a deployment, so counting events by `key` says how often a request repeats. The hash is of the request as the client wrote it, with a JSON-RPC `id` set aside: the same call written with another member order, spacing or letter case has another hash, here and in the cache. It does not take in the chain tip: a `latest` read keeps one `key` while the tip moves, and its cache entry is filed under the tip of the moment (`key_kind` `latest`). |
+| `key_kind` | string | with `key` | What the cache entry is filed under beside the request hash. `identity`: nothing, the request names its object by hash (a transaction, a receipt, a block by hash). `final_block`: the numbered block the request names, which is final by the router's own tip. `recent_block`: a numbered block that is not final by that tip, or any numbered block while the router knows no tip. `latest`: the tip the router knew when it parsed the request. `tag`: a block tag other than `latest` (`earliest`, `pending`, `safe`, `finalized`), which the router writes no entry under. |
+| `in_flight` | boolean | when it is `true` | The lookup served nothing while another client request for the same cache entry was already on its way to a provider on this router. Present only then. A router that joined identical requests would not have sent this one. |
+| `write` | string | when the router decided about the reply | `finalized` or `non_finalized`: the reply was handed to the cache backend for the store of that name, which decides how long the entry lives. `skipped`: it was not; `write_skip` says why. Absent when no reply reached the decision: a cache hit, a relay with no reply, a cross-validated round with no winner. |
+| `write_skip` | string | when `write` is `skipped` | Why, the `reason` label of `smartrouter_cache_write_skipped_total`: `unverified_url`, `degraded_extension`, `stateful`, `node_bound`, `never_cache`, `force_refresh`, `node_pin`, `node_error`, `failed_batch_element`, `not_found_answer`, `never_cached_answer`, `no_reply`, `no_block`, `status`, `size`, `empty_result`, `no_answer_for_block`, `graphql_not_clean`, `key_error`, `no_tip`, `older_than_tip` or `block_tag`. [METRICS.md](METRICS.md#cache) says what each one means. |
+
+Absent when the router has no cache, when the relay ended before a batch reached the cache step (a
+request that did not parse, a request refused before a provider was chosen, a subscription request),
+and when only the secondary tier is active and no rule kept the request from asking it.
+
+The fingerprint joins what a counter cannot. LogQL's `json` parser names a nested field
+`cache_<name>`; the stream selector below stands for the deployment's own:
+
+```logql
+# The requests that repeat most on one chain in an hour, by how often the cache served them.
+topk(20, sum by (cache_key, method, cache_lookup) (
+  count_over_time({app="smart-router"} |= `"event":"relay_end"` | json | chain="ETH1" | cache_key!="" [1h])))
+
+# Every event of one request: when it was written, into which store, and what each later lookup found.
+{app="smart-router"} |= `"event":"relay_end"` | json | chain="ETH1" | cache_key="201a3791f0452c6f"
+```
+
+A lookup that found nothing after an event with `write` set for the same `key` is an entry that
+expired or was evicted: the lookup itself cannot tell the two apart, and
+`smartrouter_resp_cache_entry_lifetime_seconds` gives the lifetime to compare the gap with. A lookup
+that found nothing with no such event before it is a request the cache never held, and the earlier
+event's `write_skip`, if there is one, says why.
 
 ## error_code
 

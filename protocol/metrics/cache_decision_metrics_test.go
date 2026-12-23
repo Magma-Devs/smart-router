@@ -1,0 +1,136 @@
+package metrics
+
+import (
+	"fmt"
+	"testing"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/stretchr/testify/require"
+
+	"github.com/magma-Devs/smart-router/protocol/common"
+)
+
+// Each of the four recorders counts on its own family, under the labels it is given.
+func TestCacheDecisionRecorders_CountByTheirLabels(t *testing.T) {
+	m := newTestMetricsManager(t)
+
+	m.RecordCacheWrite("ETH1", "jsonrpc", "eth_getBalance", common.CacheKeyFinalBlock, common.CacheStoreFinalized)
+	m.RecordCacheWrite("ETH1", "jsonrpc", "eth_getBalance", common.CacheKeyFinalBlock, common.CacheStoreFinalized)
+	m.RecordCacheWrite("ETH1", "jsonrpc", "eth_getBalance", common.CacheKeyLatest, common.CacheStoreNonFinalized)
+	m.RecordCacheLookupBypassed("ETH1", "jsonrpc", "eth_sendRawTransaction", common.CacheBypassStateful)
+	m.RecordCacheLookupResult("ETH1", "jsonrpc", "eth_getBalance", common.CacheKeyLatest, common.CacheLookupNotFound)
+	m.RecordCacheLookupResult("ETH1", "jsonrpc", "eth_getBalance", common.CacheKeyLatest, common.CacheLookupHit)
+	m.RecordCacheMissInFlight("ETH1", "jsonrpc", "eth_getBalance")
+
+	read := func(vec *prometheus.CounterVec, labels ...string) float64 {
+		return testutil.ToFloat64(vec.WithLabelValues(labels...))
+	}
+	require.Equal(t, 2.0, read(m.cacheWritesTotalMetric, "ETH1", "jsonrpc", "eth_getBalance", common.CacheKeyFinalBlock, common.CacheStoreFinalized))
+	require.Equal(t, 1.0, read(m.cacheWritesTotalMetric, "ETH1", "jsonrpc", "eth_getBalance", common.CacheKeyLatest, common.CacheStoreNonFinalized))
+	require.Equal(t, 1.0, read(m.cacheLookupBypassedTotalMetric, "ETH1", "jsonrpc", "eth_sendRawTransaction", common.CacheBypassStateful))
+	require.Equal(t, 1.0, read(m.cacheLookupResultsTotalMetric, "ETH1", "jsonrpc", "eth_getBalance", common.CacheKeyLatest, common.CacheLookupNotFound))
+	require.Equal(t, 1.0, read(m.cacheLookupResultsTotalMetric, "ETH1", "jsonrpc", "eth_getBalance", common.CacheKeyLatest, common.CacheLookupHit))
+	require.Equal(t, 1.0, read(m.cacheMissesInFlightTotalMetric, "ETH1", "jsonrpc", "eth_getBalance"))
+}
+
+// The method label is the bounded one every per-method family carries: a path a client made up
+// keeps its route and loses its values.
+func TestCacheDecisionRecorders_BoundTheMethodLabel(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	m := NewSmartRouterMetricsManager(SmartRouterMetricsManagerOptions{Registry: registry})
+	const path = "Default-/v1/accounts/0x00000000000000000000000000000000000000a1/transactions"
+	const bounded = "Default-/v1/accounts/{}/transactions"
+
+	m.RecordCacheWrite("APT1", "rest", path, common.CacheKeyLatest, common.CacheStoreNonFinalized)
+	m.RecordCacheLookupBypassed("APT1", "rest", path, common.CacheBypassNoBlock)
+	m.RecordCacheLookupResult("APT1", "rest", path, common.CacheKeyLatest, common.CacheLookupMiss)
+	m.RecordCacheMissInFlight("APT1", "rest", path)
+	m.RecordCacheWriteSkipped("APT1", "rest", path, common.CacheWriteSkipNoBlock)
+
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	seen := map[string]string{}
+	for _, family := range families {
+		for _, metric := range family.GetMetric() {
+			for _, label := range metric.GetLabel() {
+				if label.GetName() == "method" {
+					seen[family.GetName()] = label.GetValue()
+				}
+			}
+		}
+	}
+	for _, family := range []string{
+		"smartrouter_cache_writes_total", "smartrouter_cache_lookup_bypassed_total", "smartrouter_cache_lookup_results_total",
+		"smartrouter_cache_misses_in_flight_total", "smartrouter_cache_write_skipped_total",
+	} {
+		require.Equal(t, bounded, seen[family], family)
+	}
+}
+
+func TestCacheDecisionRecorders_NilSafe(t *testing.T) {
+	var m *SmartRouterMetricsManager
+	require.NotPanics(t, func() {
+		m.RecordCacheWrite("ETH1", "jsonrpc", "eth_getBalance", common.CacheKeyLatest, common.CacheStoreNonFinalized)
+		m.RecordCacheLookupBypassed("ETH1", "jsonrpc", "eth_getBalance", common.CacheBypassForceRefresh)
+		m.RecordCacheLookupResult("ETH1", "jsonrpc", "eth_getBalance", common.CacheKeyLatest, common.CacheLookupHit)
+		m.RecordCacheMissInFlight("ETH1", "jsonrpc", "eth_getBalance")
+	})
+}
+
+// The enums are closed and hold each value once, so a family's series are bounded by its lists.
+func TestCacheDecisionEnums_HoldEachValueOnce(t *testing.T) {
+	for name, values := range map[string][]string{
+		"bypass reasons":     common.CacheBypassReasons,
+		"lookup results":     common.CacheLookupResults,
+		"key kinds":          common.CacheKeyKinds,
+		"write skip reasons": common.CacheWriteSkipReasons,
+	} {
+		seen := map[string]bool{}
+		for _, value := range values {
+			require.NotEmpty(t, value, name)
+			require.False(t, seen[value], "%s lists %q twice", name, value)
+			seen[value] = true
+		}
+	}
+	require.Contains(t, common.CacheWriteSkipReasons, CacheWriteSkipReasonSize)
+}
+
+// The most the five cache decision families can hold: for each listener and method, every value of
+// each family's enums. docs/METRICS.md states this bound and what a method reaches in practice.
+func TestCacheDecisionSeries_AreBoundedByTheEnums(t *testing.T) {
+	const listeners, methods = 3, 20
+	stores := []string{common.CacheStoreFinalized, common.CacheStoreNonFinalized}
+	registry := prometheus.NewRegistry()
+	m := NewSmartRouterMetricsManager(SmartRouterMetricsManagerOptions{Registry: registry})
+	before := countSeries(t, registry)
+	for l := range listeners {
+		spec := fmt.Sprintf("SPEC%d", l)
+		for i := range methods {
+			method := fmt.Sprintf("eth_method%d", i)
+			for _, key := range common.CacheKeyKinds {
+				for _, store := range stores {
+					m.RecordCacheWrite(spec, "jsonrpc", method, key, store)
+				}
+				for _, result := range common.CacheLookupResults {
+					m.RecordCacheLookupResult(spec, "jsonrpc", method, key, result)
+				}
+			}
+			for _, reason := range common.CacheBypassReasons {
+				m.RecordCacheLookupBypassed(spec, "jsonrpc", method, reason)
+			}
+			for _, reason := range common.CacheWriteSkipReasons {
+				m.RecordCacheWriteSkipped(spec, "jsonrpc", method, reason)
+			}
+			m.RecordCacheMissInFlight(spec, "jsonrpc", method)
+		}
+	}
+	const keys, results, bypasses, skips = 5, 9, 9, 22
+	require.Len(t, common.CacheKeyKinds, keys)
+	require.Len(t, common.CacheLookupResults, results)
+	require.Len(t, common.CacheBypassReasons, bypasses)
+	require.Len(t, common.CacheWriteSkipReasons, skips)
+	const perMethod = keys*2 + keys*results + bypasses + skips + 1
+	require.Equal(t, 87, perMethod)
+	require.Equal(t, listeners*methods*perMethod, countSeries(t, registry)-before)
+}
