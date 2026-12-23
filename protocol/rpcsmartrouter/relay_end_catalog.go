@@ -27,6 +27,9 @@ func RelayEndCatalogEvent() (telemetrycatalog.Event, error) {
 	if full.crossValidation == nil {
 		return telemetrycatalog.Event{}, fmt.Errorf("relay_end: fullRelayEnd sets no cross_validation")
 	}
+	if full.cache == nil {
+		return telemetrycatalog.Event{}, fmt.Errorf("relay_end: fullRelayEnd sets no cache")
+	}
 	skip := relayEndSkip(full.skipped[0])
 	for _, inner := range []struct {
 		field       string
@@ -35,6 +38,7 @@ func RelayEndCatalogEvent() (telemetrycatalog.Event, error) {
 		{"attempts", &full.attempts[0], &relayEndAttempt{}},
 		{"skipped", skip, skip},
 		{"cross_validation", full.crossValidation, &relayEndCrossValidation{}},
+		{"cache", full.cache, &relayEndCache{lookup: relayEndCacheNoLookup}},
 	} {
 		items, err := telemetrycatalog.MarshalledFields(inner.full, inner.least)
 		if err == nil {
@@ -71,5 +75,6 @@ func fullRelayEnd() *relayEnd {
 			sent: true, batch: 0, sentAfter: time.Millisecond, staleFallback: true,
 		}},
 		crossValidation: &relayEndCrossValidation{agreementThreshold: 2, maxParticipants: 3, minGroups: 1, groups: []string{"g"}, asked: 3, answers: 2, mostAgreeing: 1, contained: true, reason: "no-agreement"},
+		cache:           &relayEndCache{lookup: relayEndCacheBypassed, bypass: "b", key: "00000000000000ff", keyKind: "k", inFlight: true, write: relayEndCacheWriteSkipped, writeSkip: "s"},
 	}
 }

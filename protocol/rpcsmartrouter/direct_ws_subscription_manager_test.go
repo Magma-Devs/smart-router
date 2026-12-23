@@ -104,6 +104,10 @@ type mockSubscriptionServer struct {
 	// rejectWith is the error object a rejected subscribe is answered with; nil keeps the
 	// default, -32601 naming the method.
 	rejectWith atomic.Pointer[map[string]interface{}]
+
+	// silent makes the node keep every subscription it acknowledged and push nothing on any, as
+	// a gateway that acknowledges a subscribe and delivers no notification does.
+	silent atomic.Bool
 }
 
 // setRefusing turns the node's outage on or off.
@@ -358,6 +362,9 @@ func (ms *mockSubscriptionServer) sendSubscriptionMessages(conn *websocket.Conn,
 		case <-closeCh:
 			return
 		case <-ticker.C:
+			if ms.silent.Load() {
+				continue
+			}
 			counter++
 			// Send subscription notification
 			notification := map[string]interface{}{
