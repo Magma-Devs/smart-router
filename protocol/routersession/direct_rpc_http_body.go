@@ -2,6 +2,7 @@ package routersession
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,6 +14,9 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/valyala/fasthttp"
 )
+
+// errNoInflateLimit is gunzip's refusal of a limit of 0 or less: every inflate has a bound.
+var errNoInflateLimit = errors.New("inflating gzip: no limit above zero")
 
 // gzipReaders keeps inflaters for reuse. An upstream that gzips does it on every
 // reply, the tiny ones too (tatum compresses a 44-byte getSlot answer), and building
@@ -128,8 +132,13 @@ func isGzipContentEncoding(header http.Header) bool {
 // bounds the inflated body: it stops one byte past limit and returns
 // fasthttp.ErrBodyTooLarge without building the body, so a stream that inflates
 // further costs no more than its read buffers. Every caller passes one
-// (readHTTPResponseBody, readFailedGzipReply).
+// (readHTTPResponseBody, readFailedGzipReply). A limit of 0 or less is refused
+// (errNoInflateLimit): the stream is read through a reader of limit+1 bytes, which would
+// cut it short without an error.
 func gunzip(r io.Reader, limit int) ([]byte, error) {
+	if limit <= 0 {
+		return nil, errNoInflateLimit
+	}
 	zr, ok := gzipReaders.Get().(*gzip.Reader)
 	if !ok {
 		zr = new(gzip.Reader)
