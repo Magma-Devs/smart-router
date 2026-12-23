@@ -260,13 +260,25 @@ The fingerprint joins what a counter cannot. LogQL's `json` parser names a neste
 `cache_<name>`; the stream selector below stands for the deployment's own:
 
 ```logql
-# The requests that repeat most on one chain in an hour, by how often the cache served them.
+# The requests that repeat most on one chain in an hour, by how often the cache served them,
+# among the requests whose fingerprint starts with 00: one request in 256.
 topk(20, sum by (cache_key, method, cache_lookup) (
-  count_over_time({app="smart-router"} |= `"event":"relay_end"` | json | chain="ETH1" | cache_key!="" [1h])))
+  count_over_time({app="smart-router"} |= `"event":"relay_end"` |= `"chain":"ETH1"`
+    | json | cache_key=~"00[0-9a-f]{14}" [1h])))
 
 # Every event of one request: when it was written, into which store, and what each later lookup found.
-{app="smart-router"} |= `"event":"relay_end"` | json | chain="ETH1" | cache_key="201a3791f0452c6f"
+{app="smart-router"} |= `"event":"relay_end"` |= `"chain":"ETH1"` | json | cache_key="201a3791f0452c6f"
 ```
+
+A query that groups by `cache_key` makes one group for each request it reads, and a log store
+limits the groups of one query. The fingerprint is cut from a SHA-256 hash, so its leading digits
+are spread evenly, and a filter on them keeps the same requests on every router and in every
+window: `00[0-9a-f]{14}` keeps one in 256, `000[0-9a-f]{13}` one in 4,096. Multiply a count of
+requests by that number. The pattern has the whole length of the fingerprint, so it matches from the
+first digit in a log store that reads `00.*` as `00` anywhere in the value.
+
+The chain is a line filter because a deployment's streams can carry a `chain` label of their own,
+and the parser then writes the event's field as `chain_extracted`.
 
 A lookup that found nothing after an event with `write` set for the same `key` is an entry that
 expired or was evicted: the lookup itself cannot tell the two apart, and
