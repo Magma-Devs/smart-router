@@ -69,14 +69,21 @@ func (bpm *BaseProtocolMessage) HashCacheRequest(chainId string) ([]byte, func([
 // requestedExtensions names, sorted and comma-separated, the extensions the client asked for with
 // router-extension that the parser kept: those the request takes and those no node here offers. It
 // is "" when the client asked for none. The cache key holds it (hashCacheRequest), so it leaves out
-// every name the parser drops (one the chain's spec does not define, or defines in another spelling):
-// such a request is sent as one without the header, and shares its entry.
+// every name the parser drops (one the chain's spec does not define): such a request is sent as one
+// without the header, and shares its entry.
+//
+// A request that asks for no extensions has an entry of its own, "none". Without archive, a node that
+// keeps no old state can answer it, and that answer is not one for the callers who asked for nothing
+// and whom the router sends to archive (MAG-6713).
 func (bpm *BaseProtocolMessage) requestedExtensions() string {
-	directive := bpm.directiveHeaders[common.EXTENSION_OVERRIDE_HEADER_NAME]
-	if directive == "" {
+	header := bpm.directiveHeaders[common.EXTENSION_OVERRIDE_HEADER_NAME]
+	if common.AsksForNoExtensions(header) {
+		return common.NoExtensions
+	}
+	asked := common.RequestedExtensionNames(header)
+	if len(asked) == 0 {
 		return ""
 	}
-	asked := strings.Split(directive, ",")
 	kept := slices.Concat(common.GetExtensionNames(bpm.GetExtensions()), bpm.GetUnavailableExtensions())
 	kept = slices.DeleteFunc(kept, func(name string) bool { return !slices.Contains(asked, name) })
 	slices.Sort(kept)
@@ -110,8 +117,9 @@ func (bpm *BaseProtocolMessage) addMissingExtensions(updatedProtocolExtensions [
 func (bpm *BaseProtocolMessage) UpdateEarliestAndValidateExtensionRules(extensionParser *extensionslib.ExtensionParser, earliestBlockHashRequested int64, addon string, seenBlock int64) bool {
 	if earliestBlockHashRequested >= 0 {
 		success := bpm.UpdateEarliestInMessage(earliestBlockHashRequested)
-		// check if we successfully updated the earliest block in the message
-		if success {
+		// check if we successfully updated the earliest block in the message. The rules add nothing to a
+		// request that asks for no extensions.
+		if success && !common.AsksForNoExtensions(bpm.directiveHeaders[common.EXTENSION_OVERRIDE_HEADER_NAME]) {
 			// parse the extensions for the new updated earliest block
 			extensionParser.ExtensionParsing(addon, bpm, uint64(seenBlock))
 			updatedProtocolExtensions := bpm.GetExtensions()

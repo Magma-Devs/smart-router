@@ -522,7 +522,9 @@ func (bcp *BaseChainParser) ExtensionParsing(addon string, parsedMessageArg *bas
 		}
 		parsedMessageArg.OverrideExtensions(extensionInfo.AdditionalExtensions, &bcp.extensionParser)
 	}
-	if extensionInfo.RouterExtensions != nil {
+	// An override says what the request takes, so the router adds nothing to it: a request with
+	// router-extension: none keeps none (MAG-6713).
+	if extensionInfo.RouterExtensions != nil && extensionInfo.ExtensionOverride == nil {
 		parsedMessageArg.addRouterExtensions(extensionInfo.RouterExtensions, &bcp.extensionParser)
 	}
 }
