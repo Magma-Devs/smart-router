@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"sync/atomic"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,14 +20,14 @@ import (
 )
 
 // newHookedProcessor builds a processor for one request on specChain's apiInterface, asked of two
-// providers, on the chain chainID names, whose context carries a not-found answer hook that
-// counts its calls. The protocol message carries the request's body and url, as the router's
-// (relayprotocol.NewRelayData). endRequest cancels that context, as ProcessRelaySend does when it
-// returns.
-func newHookedProcessor(t *testing.T, specChain, apiInterface, chainID, url, body, method string, selection Selection) (rp *RelayProcessor, calls *atomic.Int32, endRequest func()) {
+// providers, on the chain chainID names, whose context carries a not-found answer hook that records
+// the providers it is called with. The protocol message carries the request's body and url, as the
+// router's (relayprotocol.NewRelayData). endRequest cancels that context, as ProcessRelaySend does
+// when it returns.
+func newHookedProcessor(t *testing.T, specChain, apiInterface, chainID, url, body, method string, selection Selection) (rp *RelayProcessor, calls *hookCalls, endRequest func()) {
 	t.Helper()
-	calls = &atomic.Int32{}
-	ctx, endRequest := context.WithCancel(WithNotFoundAnswerHook(context.Background(), func() { calls.Add(1) }))
+	calls = &hookCalls{}
+	ctx, endRequest := context.WithCancel(WithNotFoundAnswerHook(context.Background(), calls.hear))
 	t.Cleanup(endRequest)
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, specChain, apiInterface, noop, nil, "../../", nil)
@@ -105,7 +105,7 @@ func TestNotFoundAnswerHook_HearsTheNotFoundsTheSummaryCounts(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var rp *RelayProcessor
-			var calls *atomic.Int32
+			var calls *hookCalls
 			if tc.rest {
 				rp, calls, _ = newHookedProcessor(t, "COSMOSHUB", spectypes.APIInterfaceRest, tc.chain, restBlock, "", http.MethodGet, tc.selection)
 			} else {
@@ -121,8 +121,35 @@ func TestNotFoundAnswerHook_HearsTheNotFoundsTheSummaryCounts(t *testing.T) {
 			require.Len(t, nodeErrors, 2, "setup: both replies are node errors")
 			require.Equal(t, int(tc.want), rp.GetResultsSummary().NotFoundAnswers, "the summary counts them")
 			require.Equal(t, tc.want, calls.Load(), "the hook hears of each one the summary counts")
+			require.ElementsMatch(t, []string{"node@a", "node@b"}[:tc.want], calls.providers(),
+				"the hook is given the provider that gave each one")
 		})
 	}
+}
+
+// hookCalls records the providers a not-found answer hook is called with.
+type hookCalls struct {
+	mu    sync.Mutex
+	heard []string
+}
+
+func (c *hookCalls) hear(provider string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.heard = append(c.heard, provider)
+}
+
+// Load is how many times the hook was called.
+func (c *hookCalls) Load() int32 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return int32(len(c.heard))
+}
+
+func (c *hookCalls) providers() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.heard...)
 }
 
 // A not-found that reaches the processor once the request is over (ProcessRelaySend has returned and

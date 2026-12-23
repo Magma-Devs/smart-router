@@ -3213,15 +3213,15 @@ func (rpcss *RPCSmartRouterServer) ProcessRelaySend(ctx context.Context, protoco
 	usedProviders.SetChainID(rpcss.listenEndpoint.ChainID)
 	// A not-found the not-found rule treats as the answer answers the read, as data does: the faults
 	// held for its other providers now count, and a later one counts at once (MAG-6332). The relay
-	// processor reports each one it counts, read by the verdict the read's policy acts on, on every
-	// interface (relaycore.WithNotFoundAnswerHook), unless the request itself carries a not-found row's
-	// words, which a node may quote back. The provider that gave it is scored as before: a
-	// not-found is no proof its endpoint serves (relayProvesEndpointHealthy). Not for the router's own
-	// health check, as for an answer with data.
+	// processor reports each one it counts, with the provider that gave it, read by the verdict the
+	// read's policy acts on, on every interface (relaycore.WithNotFoundAnswerHook), unless the request
+	// itself carries a not-found row's words, which a node may quote back. The provider that gave it
+	// is scored as before: a not-found is no proof its endpoint serves (relayProvesEndpointHealthy).
+	// Not for the router's own health check, as for an answer with data.
 	holder := readFaultHolderOf(ctx)
-	ctx = relaycore.WithNotFoundAnswerHook(ctx, func() {
+	ctx = relaycore.WithNotFoundAnswerHook(ctx, func(provider string) {
 		if !usedProviders.IsRouterHealthCheck() {
-			holder.answer()
+			holder.answer(provider)
 		}
 	})
 	// A read whose attempts all met such a fault makes one more attempt past its limits, when a
@@ -7831,11 +7831,11 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		// is the node-error arm's below (markUnpairedReply). The router's own health check, and every
 		// other failure, counts at once.
 		if shouldMarkUnhealthy && targetEndpoint != nil {
-			strike := func() { targetEndpoint.MarkUnhealthy(endpointDisableReasonFor(classified)) }
+			reason := endpointDisableReasonFor(classified)
 			heldFault := readFaultInServerErrorDocument(rpcss.listenEndpoint.ApiInterface, chainMessage, err) ||
 				restReadRedirectNotFollowed(chainMessage, err)
-			if routerHealthCheck || !heldFault || !holdReadFault(ctx, strike) {
-				strike()
+			if routerHealthCheck || !heldFault || !holdReadFault(ctx, endpointName, targetEndpoint.HeldStrike(reason)) {
+				targetEndpoint.MarkUnhealthy(reason)
 			}
 		}
 
@@ -7992,16 +7992,15 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		// own health check is not a client request, and counts at once as before. A REST read's 2xx
 		// that is not the node's answer is held the same way (heldReadFault). Every fault is held
 		// through holdReadFault, which marks the attempt held for the read's deciding attempt.
-		strike := func() { targetEndpoint.MarkUnhealthy(routersession.EndpointDisableNodeError) }
 		if routerHealthCheck || !heldReadFault(rpcss.listenEndpoint.ApiInterface, chainMessage, result) ||
-			!holdReadFault(ctx, strike) {
-			strike()
+			!holdReadFault(ctx, endpointName, targetEndpoint.HeldStrike(routersession.EndpointDisableNodeError)) {
+			targetEndpoint.MarkUnhealthy(routersession.EndpointDisableNodeError)
 		}
 	} else if targetEndpoint != nil && relayProvesEndpointHealthy(result) {
 		// This answer settles the faults other providers gave the same request: each held strike
-		// now counts (readFaultHolder).
+		// now counts (readFaultHolder). Faults this provider's other urls gave stay held.
 		if !routerHealthCheck {
-			readFaultHolderOf(ctx).answer()
+			readFaultHolderOf(ctx).answer(endpointName)
 		}
 		// Reset only on POSITIVE proof the endpoint served — see relayProvesEndpointHealthy for why
 		// this is no longer the negation of the failure gate.

@@ -790,13 +790,13 @@ func (rp *RelayProcessor) notFoundAnswerReader() func(RelayError) bool {
 	}
 }
 
-// reportNotFoundAnswer calls the request's not-found answer hook (WithNotFoundAnswerHook) when
-// response, whose node error the results manager has just stored, is one notFoundAnswers counts: the
-// hook hears of the not-founds the policy acts on, read by the same verdict. It hears of none once
-// the request is over: rp.ctx is ProcessRelaySend's, cancelled when it returns, and a reply a later
-// NodeResults reads (readExistingResponses) is still stored and counted but settles nothing. Nor of
-// one to a request that itself carries the words of a not-found row (requestCarriesNotFoundWords):
-// it settles no held strike.
+// reportNotFoundAnswer calls the request's not-found answer hook (WithNotFoundAnswerHook) with the
+// provider that gave response when response, whose node error the results manager has just stored,
+// is one notFoundAnswers counts: the hook hears of the not-founds the policy acts on, read by the
+// same verdict. It hears of none once the request is over: rp.ctx is ProcessRelaySend's, cancelled
+// when it returns, and a reply a later NodeResults reads (readExistingResponses) is still stored and
+// counted but settles nothing. Nor of one to a request that itself carries the words of a not-found
+// row (requestCarriesNotFoundWords): it settles no held strike.
 func (rp *RelayProcessor) reportNotFoundAnswer(response *RelayResponse) {
 	hook := notFoundAnswerHookOf(rp.ctx)
 	if hook == nil || rp.ctx.Err() != nil {
@@ -810,7 +810,7 @@ func (rp *RelayProcessor) reportNotFoundAnswer(response *RelayResponse) {
 	for i := len(nodeErrors) - 1; i >= 0; i-- {
 		if nodeErrors[i].Response == response {
 			if isNotFoundAnswer(nodeErrors[i]) && !rp.requestCarriesNotFoundWords() {
-				hook()
+				hook(response.RelayResult.ProviderInfo.ProviderAddress)
 			}
 			return
 		}

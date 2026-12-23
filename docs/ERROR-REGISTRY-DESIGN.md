@@ -831,7 +831,12 @@ wrote as its own error document (MAG-5417 for GraphQL, then the other interfaces
 list, a JSON-RPC or Tendermint RPC error object (alone or in a batch, inside a 2xx or under a 5xx
 the registry does not read as a gateway's), or a REST JSON body. Such a fault counts toward
 `--bench-after` only once another provider answers the same request, and not at all when none does
-(`readFaultHolder`); it is still retried and still lowers the provider's score. A not-found the
+(`readFaultHolder`). Another url of the same provider is not another provider: a provider is its
+configured name across all its urls, and its own answer settles none of its held faults. A fault
+held across a reset of its endpoint's health (a relay the endpoint served, an operator's reset, a
+passed verification, a probe's re-enable, a provider-relay connection re-established) does not
+count when the answer comes (`routersession.Endpoint.HeldStrike`). Such a fault is still retried
+and still lowers the provider's score. A not-found the
 not-found rule answers with (items 12 and 13 above) is such an answer, as data is: a read that ends
 on one, or goes on past one, counts the faults held for its other providers then, and any later one
 at once (MAG-6332). It is the not-found the relay processor counts, read by the verdict the read's
@@ -843,7 +848,8 @@ the request in its own error, so the rows can read the request's words in the re
 (`common.RequestCarriesNotFoundWords`). A batch is asked of
 another provider only when `--disable-batch-request-retry` is false. Counted at once, as before: a
 write, the router's own health check, a gRPC fault (an `INTERNAL` is reconciled per request by
-provider name instead, below), and a fault read from anything else (a page, a text body, a 502 or a
+provider name under the same two rules, `routersession.RequestEndpointHealth`), and a fault read
+from anything else (a page, a text body, a 502 or a
 504, a transport failure). Two more REST faults are held the same way (§9.6, MAG-5254): a read's 2xx
 that is not the node's answer, and a redirect the REST sender did not follow. A read whose failures
 are all held faults, those two included, makes one attempt past the retry budget, its deciding
