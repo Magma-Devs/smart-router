@@ -570,7 +570,7 @@ One row per answer, oldest first:
 | `Method` | the request's api, named as `relay_end` names it: without its leading slash, capped at 256 characters, and `Default-REDACTED` for an unlisted api the request named by URL, whose name would be the caller's own path |
 | `ProviderAddress` | who answered |
 | `StatusCode` | the status the upstream answered with. A 5xx or 429 that failed the attempt keeps its status here. `0` means no status came back. On gRPC a call that succeeded reads `200`, and a node's error reads its gRPC status code, `1` to `16` |
-| `Outcome` | `success`, `node-error` or `protocol-error`: what the router made of the answer. `unread` means the answer arrived after the router had stopped reading for its reply: a write's other deliveries, or a cross-validation straggler (see `/debug/cross-validation-events` for those) |
+| `Outcome` | `success`, `node-error` or `protocol-error`: what the router made of the answer. A JSON-RPC 5xx whose body is a request or data answer, which counts as the same body inside a 200, is `node-error`, and keeps the 5xx's status. `unread` means the answer arrived after the router had stopped reading for its reply: a write's other deliveries, or a cross-validation straggler (see `/debug/cross-validation-events` for those) |
 
 A cache hit, the router's own health check and a subscription record nothing: a subscription is
 served by the subscription managers, not the relay processor. Without `request_id` the route lists

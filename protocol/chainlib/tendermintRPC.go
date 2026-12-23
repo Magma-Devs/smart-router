@@ -109,13 +109,19 @@ func (apip *TendermintChainParser) ParseMsg(urlPath string, data []byte, connect
 		}
 	} else {
 		// assuming URI
-		urlObj, err := url.Parse(urlPath)
+		// The path is read with one leading "/", however many the client sent, so its first segment is
+		// a path segment ("//x/..." and "x:..." read as a host and a scheme otherwise). The method, the
+		// segment check and the path the message carries to the sender are all read off that one path.
+		urlObj, err := url.Parse(common.CollapseLeadingSlashes(urlPath))
 		if err != nil {
 			// A path the router cannot read (an invalid percent-escape) is the caller's request, refused
 			// before any provider is asked, as REST refuses one: 400 REQUEST_REFUSED. The bare
 			// *url.Error would read as a provider's transport failure (providerTransportFailure) and be
 			// answered 502 NO_PROVIDER_ANSWER, though no provider was asked (MAG-5247).
 			return nil, fmt.Errorf("%w: %w", ErrRESTRequestPathUnreadable, err)
+		}
+		if err := requestPathRefusal(urlObj.Path); err != nil {
+			return nil, err
 		}
 		// The sender joins the client's path to the node url with its dot segments resolved, plain or
 		// percent-encoded (common.JoinURLPath), so the node is asked for the resolved path. The method,

@@ -27,29 +27,87 @@ func TestReadFaultHolder_HoldsUntilAnswered(t *testing.T) {
 	var strikes int
 	strike := func() { strikes++ }
 
-	require.True(t, holder.hold(strike), "before an answer, a fault is held")
-	require.True(t, holder.hold(strike))
+	require.True(t, holder.hold("provider-a", strike), "before an answer, a fault is held")
+	require.True(t, holder.hold("provider-a", strike))
 	require.Zero(t, strikes, "a held fault does not count")
 
-	holder.answer()
-	require.Equal(t, 2, strikes, "an answer applies every held fault")
-	holder.answer()
+	holder.answer("provider-b")
+	require.Equal(t, 2, strikes, "a different provider's answer applies every held fault")
+	holder.answer("provider-b")
 	require.Equal(t, 2, strikes, "each held fault counts once")
 
-	require.False(t, holder.hold(strike), "after an answer, a fault is not held: the caller counts it at once")
+	require.False(t, holder.hold("provider-a", strike), "after a different provider's answer, a fault is not held: the caller counts it at once")
 	require.Equal(t, 2, strikes)
+}
+
+// A held fault counts once a different provider answers the same request. An answer from another
+// url of the same provider is no such answer: that provider's faults stay held, and count only when
+// a different provider answers.
+func TestReadFaultHolder_SameProviderAnswerSettlesNothing(t *testing.T) {
+	holder := &readFaultHolder{}
+	var strikesA, strikesB int
+	strikeA := func() { strikesA++ }
+	strikeB := func() { strikesB++ }
+
+	require.True(t, holder.hold("provider-a", strikeA))
+	holder.answer("provider-a")
+	require.Zero(t, strikesA, "another url of the same provider answering settles none of its faults")
+	require.True(t, holder.hold("provider-a", strikeA), "a later fault of the provider that answered is held too")
+	require.False(t, holder.hold("provider-b", strikeB), "a different provider's fault after the answer counts at once")
+	require.False(t, holder.onlyHeldFaults(), "the request has an answer")
+
+	holder.answer("provider-a")
+	require.Zero(t, strikesA, "nor does it settle them when it answers again")
+
+	holder.answer("provider-b")
+	require.Equal(t, 2, strikesA, "a different provider's answer applies the provider's held faults, each once")
+	require.False(t, holder.hold("provider-a", strikeA), "once two providers answered, every fault counts at once")
+	require.False(t, holder.hold("provider-b", strikeB))
+	require.Zero(t, strikesB, "hold never applies a strike itself")
+
+	holder.answer("provider-c")
+	require.Equal(t, 2, strikesA, "a third answer applies nothing twice")
+}
+
+// The faults of several providers held together: each answer settles the faults of the providers
+// other than its own.
+func TestReadFaultHolder_AnswerSettlesOtherProvidersOnly(t *testing.T) {
+	holder := &readFaultHolder{}
+	struck := map[string]int{}
+	for _, provider := range []string{"provider-a", "provider-b", "provider-a"} {
+		require.True(t, holder.hold(provider, func() { struck[provider]++ }))
+	}
+
+	holder.answer("provider-b")
+	require.Equal(t, map[string]int{"provider-a": 2}, struck, "provider-b's answer settles provider-a's faults, not its own")
+
+	holder.answer("provider-c")
+	require.Equal(t, map[string]int{"provider-a": 2, "provider-b": 1}, struck, "a different provider's answer settles provider-b's")
 }
 
 func TestReadFaultHolder_NoHolderHoldsNothing(t *testing.T) {
 	var holder *readFaultHolder
-	require.False(t, holder.hold(func() { t.Fatal("hold must not apply the strike itself") }))
-	holder.answer()
+	require.False(t, holder.hold("provider-a", func() { t.Fatal("hold must not apply the strike itself") }))
+	holder.answer("provider-b")
 	require.Nil(t, readFaultHolderOf(context.Background()), "a context without a holder has none")
 	require.NotNil(t, readFaultHolderOf(withReadFaultHolder(context.Background())))
 }
 
+// A fault whose provider is not named is not held, and an answer whose provider is not named
+// settles nothing.
+func TestReadFaultHolder_UnnamedProvider(t *testing.T) {
+	holder := &readFaultHolder{}
+	require.False(t, holder.hold("", func() { t.Fatal("hold must not apply the strike itself") }), "the caller counts it at once")
+
+	var strikes int
+	require.True(t, holder.hold("provider-a", func() { strikes++ }))
+	holder.answer("")
+	require.Zero(t, strikes)
+	require.True(t, holder.onlyHeldFaults(), "the request is still unanswered")
+}
+
 // Holds and answers race between a request's attempts (hedges, retries): every fault is counted
-// exactly once if the request is answered, held or not.
+// exactly once if a different provider answers the request, held or not.
 func TestReadFaultHolder_ConcurrentAttemptsCountEachFaultOnce(t *testing.T) {
 	holder := &readFaultHolder{}
 	var strikes atomic.Int64
@@ -58,7 +116,7 @@ func TestReadFaultHolder_ConcurrentAttemptsCountEachFaultOnce(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if !holder.hold(func() { strikes.Add(1) }) {
+			if !holder.hold("provider-a", func() { strikes.Add(1) }) {
 				strikes.Add(1)
 			}
 		}()
@@ -66,7 +124,7 @@ func TestReadFaultHolder_ConcurrentAttemptsCountEachFaultOnce(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		holder.answer()
+		holder.answer("provider-b")
 	}()
 	wg.Wait()
 	require.Equal(t, int64(50), strikes.Load())
@@ -185,10 +243,11 @@ func TestGraphQLRead_AFaultOutsideAnErrorsListStillCounts(t *testing.T) {
 }
 
 // TestRelayInnerDirect_ReadFaultIsHeldPerRequest drives relayInnerDirect with a request's holder in
-// its context. A client read's fault inside a GraphQL errors list is held, and counts when the
-// request is answered, by another endpoint's answer through the relay path or after it; a fault
-// that arrives once the request is answered counts at once; and the router's own health check
-// counts at once, holder or not.
+// its context. A client read's fault inside a GraphQL errors list is held, and counts when a
+// different provider answers the request through the relay path; an answer from
+// another url of the same provider settles none of its faults; a fault held before its endpoint's
+// health is reset does not count after the reset; a fault that arrives once a different provider
+// answered counts at once; and the router's own health check counts at once, holder or not.
 func TestRelayInnerDirect_ReadFaultIsHeldPerRequest(t *testing.T) {
 	const (
 		read  = `{"query":"{ chainIdentifier }"}`
@@ -205,7 +264,7 @@ func TestRelayInnerDirect_ReadFaultIsHeldPerRequest(t *testing.T) {
 		require.NoError(t, err, "the provider's reply goes on as the relay's result")
 	}
 
-	t.Run("a client read's fault waits for the request's answer", func(t *testing.T) {
+	t.Run("a client read's fault waits for a different provider's answer", func(t *testing.T) {
 		benchAfter(t, 1)
 		ctx := withReadFaultHolder(context.Background())
 		faulty := newDirectRelayHarness(t, http.StatusOK, fault)
@@ -213,16 +272,58 @@ func TestRelayInnerDirect_ReadFaultIsHeldPerRequest(t *testing.T) {
 		require.True(t, faulty.endpoint.IsEnabled(), "held: no answer yet")
 		require.Zero(t, faulty.endpoint.ConnectionRefusals)
 
-		answering := newDirectRelayHarness(t, http.StatusOK, gatewayPeerAnswer)
+		answering := newDirectRelayHarness(t, http.StatusOK, gatewayPeerAnswer).ofProvider("another-provider")
 		relay(t, ctx, answering, false)
-		require.False(t, faulty.endpoint.IsEnabled(), "another endpoint's answer counts the held fault")
+		require.False(t, faulty.endpoint.IsEnabled(), "a different provider's answer counts the held fault")
 		require.True(t, answering.endpoint.IsEnabled())
 	})
 
-	t.Run("a fault after the request was answered counts at once", func(t *testing.T) {
+	t.Run("another url of the same provider answering settles none of its faults", func(t *testing.T) {
 		benchAfter(t, 1)
 		ctx := withReadFaultHolder(context.Background())
-		readFaultHolderOf(ctx).answer()
+		faulty := newDirectRelayHarness(t, http.StatusOK, fault)
+		relay(t, ctx, faulty, false)
+
+		sameProvider := newDirectRelayHarness(t, http.StatusOK, gatewayPeerAnswer)
+		relay(t, ctx, sameProvider, false)
+		require.True(t, faulty.endpoint.IsEnabled(), "still held: only the same provider answered")
+		require.Zero(t, faulty.endpoint.ConnectionRefusals)
+
+		relay(t, ctx, newDirectRelayHarness(t, http.StatusOK, gatewayPeerAnswer).ofProvider("another-provider"), false)
+		require.False(t, faulty.endpoint.IsEnabled(), "a different provider's answer counts it")
+		require.True(t, sameProvider.endpoint.IsEnabled())
+	})
+
+	t.Run("a fault held before its endpoint's health is reset does not count after it", func(t *testing.T) {
+		benchAfter(t, 1)
+		ctx := withReadFaultHolder(context.Background())
+		faulty := newDirectRelayHarness(t, http.StatusOK, fault)
+		relay(t, ctx, faulty, false)
+		// The reset an operator's /debug/reset-endpoint-health applies (ResetEndpointHealth).
+		faulty.endpoint.ResetHealth()
+
+		relay(t, ctx, newDirectRelayHarness(t, http.StatusOK, gatewayPeerAnswer).ofProvider("another-provider"), false)
+		require.True(t, faulty.endpoint.IsEnabled(), "the reset cleared the fault held before it")
+		require.Zero(t, faulty.endpoint.ConnectionRefusals)
+	})
+
+	t.Run("a fault held before its endpoint's probe re-enable does not count after it", func(t *testing.T) {
+		benchAfter(t, 1)
+		ctx := withReadFaultHolder(context.Background())
+		faulty := newDirectRelayHarness(t, http.StatusOK, fault)
+		relay(t, ctx, faulty, false)
+		faulty.endpoint.MarkUnhealthy(routersession.EndpointDisableUnreachable)
+		require.False(t, faulty.endpoint.IsEnabled(), "setup: disabled")
+		require.True(t, faulty.endpoint.RecordProbeVerdict(time.Now().Add(time.Second), true, 1), "setup: the probe re-enables it")
+
+		relay(t, ctx, newDirectRelayHarness(t, http.StatusOK, gatewayPeerAnswer).ofProvider("another-provider"), false)
+		require.True(t, faulty.endpoint.IsEnabled(), "the fault held before the re-enable does not disable it again")
+	})
+
+	t.Run("a fault after a different provider answered counts at once", func(t *testing.T) {
+		benchAfter(t, 1)
+		ctx := withReadFaultHolder(context.Background())
+		readFaultHolderOf(ctx).answer("another-provider")
 		faulty := newDirectRelayHarness(t, http.StatusOK, fault)
 		relay(t, ctx, faulty, false)
 		require.False(t, faulty.endpoint.IsEnabled())
@@ -246,39 +347,44 @@ func TestReadFaultHolder_OnlyHeldFaultsOpensTheDecidingAttempt(t *testing.T) {
 
 	holder := &readFaultHolder{}
 	require.False(t, holder.onlyHeldFaults(), "nothing held yet")
-	holder.hold(strike)
-	holder.hold(strike)
+	holder.hold("provider-a", strike)
+	holder.hold("provider-b", strike)
 	require.True(t, holder.onlyHeldFaults())
 	holder.noteOtherFailure()
 	require.False(t, holder.onlyHeldFaults(), "a failure of another kind closes it")
-	holder.hold(strike)
+	holder.hold("provider-a", strike)
 	require.False(t, holder.onlyHeldFaults(), "and a later held fault does not reopen it")
 
 	otherFirst := &readFaultHolder{}
 	otherFirst.noteOtherFailure()
-	otherFirst.hold(strike)
+	otherFirst.hold("provider-a", strike)
 	require.False(t, otherFirst.onlyHeldFaults(), "a failure of another kind before the held fault")
 
 	answered := &readFaultHolder{}
-	answered.hold(strike)
-	answered.answer()
+	answered.hold("provider-a", strike)
+	answered.answer("provider-b")
 	require.False(t, answered.onlyHeldFaults(), "an answered request")
+
+	answeredBySame := &readFaultHolder{}
+	answeredBySame.hold("provider-a", strike)
+	answeredBySame.answer("provider-a")
+	require.False(t, answeredBySame.onlyHeldFaults(), "a request another url of the faulty provider answered is answered too")
 }
 
 // holdReadFault marks the attempt held when the request's holder holds its fault, and only then.
 func TestHoldReadFault_MarksTheAttempt(t *testing.T) {
 	ctx := withReadFaultHolder(context.Background())
 	var held atomic.Bool
-	require.True(t, holdReadFault(withAttemptHeldMark(ctx, &held), func() {}))
+	require.True(t, holdReadFault(withAttemptHeldMark(ctx, &held), "provider-a", func() {}))
 	require.True(t, held.Load())
 
-	readFaultHolderOf(ctx).answer()
+	readFaultHolderOf(ctx).answer("provider-b")
 	var notHeld atomic.Bool
-	require.False(t, holdReadFault(withAttemptHeldMark(ctx, &notHeld), func() {}), "after an answer nothing is held")
+	require.False(t, holdReadFault(withAttemptHeldMark(ctx, &notHeld), "provider-a", func() {}), "after a different provider's answer nothing of provider-a is held")
 	require.False(t, notHeld.Load())
 
 	var noHolder atomic.Bool
-	require.False(t, holdReadFault(withAttemptHeldMark(context.Background(), &noHolder), func() {}))
+	require.False(t, holdReadFault(withAttemptHeldMark(context.Background(), &noHolder), "provider-a", func() {}))
 	require.False(t, noHolder.Load())
 }
 
