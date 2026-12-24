@@ -25,11 +25,11 @@ func TestReadmitRecoveredProviders_StoresExactlyWhatTheSessionManagerIsHanded(t 
 
 	recovered := bootTestProviders("primary1")
 	rpsr.failedStaticProviders[chainKey] = recovered
-	rpsr.backupProviderSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	rpsr.backupProviderSessions[chainKey] = map[uint64]*routersession.ProviderSessions{}
 
 	rpsr.readmitRecoveredProviders(chainKey, rpcEndpoint,
-		func(providers []*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ConsumerSessionsWithProvider {
-			out := make(map[uint64]*routersession.ConsumerSessionsWithProvider, len(providers))
+		func(providers []*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ProviderSessions {
+			out := make(map[uint64]*routersession.ProviderSessions, len(providers))
 			for i, p := range providers {
 				out[uint64(i)] = createTestProviderSession(p.Name, 0)
 			}

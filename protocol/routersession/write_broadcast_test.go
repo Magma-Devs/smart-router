@@ -17,9 +17,9 @@ import (
 
 // wbProviders makes count providers named prefix-0, prefix-1, …, each on its own url, switched off
 // (their only url disabled) when switchedOff is set.
-func wbProviders(t *testing.T, prefix string, count int, switchedOff bool) []*ConsumerSessionsWithProvider {
+func wbProviders(t *testing.T, prefix string, count int, switchedOff bool) []*ProviderSessions {
 	t.Helper()
-	providers := make([]*ConsumerSessionsWithProvider, count)
+	providers := make([]*ProviderSessions, count)
 	for i := range providers {
 		providers[i] = lcProvider(t, fmt.Sprintf("%s-%d", prefix, i), fmt.Sprintf("http://127.0.0.1:%d", 20000+i))
 		if switchedOff {
@@ -30,7 +30,7 @@ func wbProviders(t *testing.T, prefix string, count int, switchedOff bool) []*Co
 }
 
 // wbBlock ejects providers by blocking them, their url still on.
-func wbBlock(t *testing.T, csm *ConsumerSessionManager, providers []*ConsumerSessionsWithProvider) {
+func wbBlock(t *testing.T, csm *SessionManager, providers []*ProviderSessions) {
 	t.Helper()
 	for _, provider := range providers {
 		require.NoError(t, csm.removeAddressFromValidAddresses(provider.PublicAddress, BlockRecord{Reason: BlockReasonExplicitSignal}))
@@ -38,18 +38,18 @@ func wbBlock(t *testing.T, csm *ConsumerSessionManager, providers []*ConsumerSes
 }
 
 // wbWithExtension gives each provider's url the extension.
-func wbWithExtension(providers []*ConsumerSessionsWithProvider, extension string) []*ConsumerSessionsWithProvider {
+func wbWithExtension(providers []*ProviderSessions, extension string) []*ProviderSessions {
 	for _, provider := range providers {
 		provider.Endpoints[0].Extensions = map[string]struct{}{extension: {}}
 	}
 	return providers
 }
 
-func wbGet(csm *ConsumerSessionManager, stateful uint32) (ConsumerSessionsMap, error) {
+func wbGet(csm *SessionManager, stateful uint32) (SessionsMap, error) {
 	return csm.GetSessions(context.Background(), 1, 10, NewUsedProviders(nil), spectypes.LATEST_BLOCK, "", nil, stateful, 0, "", "")
 }
 
-func wbNames(sessions ConsumerSessionsMap) []string {
+func wbNames(sessions SessionsMap) []string {
 	names := make([]string, 0, len(sessions))
 	for name := range sessions {
 		names = append(names, name)
@@ -107,7 +107,7 @@ func TestWriteBroadcast_OnlyWhenEveryPrimaryIsEjected(t *testing.T) {
 // backup whose urls are all switched off gets no copy. An ejected primary is still lent its own, as
 // it may only have been switched off for a burst of failures.
 func TestWriteBroadcast_LendsNoSwitchedOffBackup(t *testing.T) {
-	backups := []*ConsumerSessionsWithProvider{
+	backups := []*ProviderSessions{
 		wbOffBesideOn(t, "backup-0", "http://127.0.0.1:20110", "http://127.0.0.1:20111"),
 		wbOffBesideOn(t, "backup-1", "http://127.0.0.1:20120", "http://127.0.0.1:20121"),
 		lcSwitchedOff(t, "off-backup", "http://127.0.0.1:20101"),
@@ -123,17 +123,17 @@ func TestWriteBroadcast_LendsNoSwitchedOffBackup(t *testing.T) {
 
 // wbOffBesideOn is a provider with a switched-off url first and a url that is on after it, so a copy
 // that went to the first url would be a switched-off url lent.
-func wbOffBesideOn(t *testing.T, name, offURL, onURL string) *ConsumerSessionsWithProvider {
+func wbOffBesideOn(t *testing.T, name, offURL, onURL string) *ProviderSessions {
 	t.Helper()
 	off := lcSwitchedOff(t, name, offURL).Endpoints[0]
 	on := lcProvider(t, name, onURL).Endpoints[0]
-	provider := NewConsumerSessionWithProvider(name, []*Endpoint{off, on}, 999999, 1, int64(1))
+	provider := NewProviderSessions(name, []*Endpoint{off, on}, 999999, 1, int64(1))
 	provider.StaticProvider = true
 	return provider
 }
 
 // wbSessionEndpoint is the endpoint the session of name's copy goes to.
-func wbSessionEndpoint(t *testing.T, sessions ConsumerSessionsMap, name string) *Endpoint {
+func wbSessionEndpoint(t *testing.T, sessions SessionsMap, name string) *Endpoint {
 	t.Helper()
 	info, ok := sessions[name]
 	require.True(t, ok, "%s got no copy", name)
@@ -147,7 +147,7 @@ func wbSessionEndpoint(t *testing.T, sessions ConsumerSessionsMap, name string) 
 // write is broadcast.
 func TestWriteBroadcast_ARouteNoPrimaryServesKeepsTheFallbackChain(t *testing.T) {
 	archive := []*spectypes.Extension{{Name: "archive"}}
-	get := func(csm *ConsumerSessionManager) (ConsumerSessionsMap, error) {
+	get := func(csm *SessionManager) (SessionsMap, error) {
 		return csm.GetSessions(context.Background(), 1, 10, NewUsedProviders(nil), spectypes.LATEST_BLOCK, "", archive, common.CONSISTENCY_SELECT_ALL_PROVIDERS, 0, "", "")
 	}
 
@@ -176,7 +176,7 @@ func TestWriteBroadcast_ABlockedBackupGetsACopyThroughAnEndpointThatIsOn(t *test
 	for _, statefulToBackup := range []bool{false, true} {
 		t.Run(fmt.Sprintf("stateful-to-backup %t", statefulToBackup), func(t *testing.T) {
 			primaries := wbProviders(t, "primary", 2, false)
-			backups := []*ConsumerSessionsWithProvider{
+			backups := []*ProviderSessions{
 				lcProvider(t, "backup-0", "http://127.0.0.1:20130"),
 				wbOffBesideOn(t, "backup-1", "http://127.0.0.1:20140", "http://127.0.0.1:20141"),
 			}
@@ -198,7 +198,7 @@ func TestWriteBroadcast_ABlockedBackupGetsACopyThroughAnEndpointThatIsOn(t *test
 }
 
 // lcSwitchedOff is a provider whose only url is switched off.
-func lcSwitchedOff(t *testing.T, name, url string) *ConsumerSessionsWithProvider {
+func lcSwitchedOff(t *testing.T, name, url string) *ProviderSessions {
 	t.Helper()
 	provider := lcProvider(t, name, url)
 	disableAt(t, provider.Endpoints[0], probeBase)

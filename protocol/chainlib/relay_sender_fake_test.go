@@ -26,7 +26,7 @@ type relayCall struct {
 	req            string
 	connectionType string
 	dappID         string
-	consumerIp     string
+	clientIp       string
 	metadata       []pairingtypes.Metadata
 	parsed         ProtocolMessage // what SendParsedRelay was handed
 	err            error
@@ -85,8 +85,8 @@ func (r *recordingRelaySender) answered(i int, err error) {
 	r.calls[i].err = err
 }
 
-func (r *recordingRelaySender) SendRelay(ctx context.Context, url, req, connectionType, dappID, consumerIp string, analytics *metrics.RelayMetrics, metadataValues []pairingtypes.Metadata) (*common.RelayResult, error) {
-	call := relayCall{method: "SendRelay", ctx: ctx, tracing: tracingIdsFromContext(ctx), url: url, req: req, connectionType: connectionType, dappID: dappID, consumerIp: consumerIp, metadata: metadataValues}
+func (r *recordingRelaySender) SendRelay(ctx context.Context, url, req, connectionType, dappID, clientIp string, analytics *metrics.RelayMetrics, metadataValues []pairingtypes.Metadata) (*common.RelayResult, error) {
+	call := relayCall{method: "SendRelay", ctx: ctx, tracing: tracingIdsFromContext(ctx), url: url, req: req, connectionType: connectionType, dappID: dappID, clientIp: clientIp, metadata: metadataValues}
 	i := r.record(call)
 	if r.send == nil {
 		r.answered(i, errRelayPathNotUsed)
@@ -97,8 +97,8 @@ func (r *recordingRelaySender) SendRelay(ctx context.Context, url, req, connecti
 	return result, err
 }
 
-func (r *recordingRelaySender) ParseRelay(ctx context.Context, url, req, connectionType, dappID, consumerIp string, metadata []pairingtypes.Metadata) (ProtocolMessage, error) {
-	call := relayCall{method: "ParseRelay", ctx: ctx, tracing: tracingIdsFromContext(ctx), url: url, req: req, connectionType: connectionType, dappID: dappID, consumerIp: consumerIp, metadata: metadata}
+func (r *recordingRelaySender) ParseRelay(ctx context.Context, url, req, connectionType, dappID, clientIp string, metadata []pairingtypes.Metadata) (ProtocolMessage, error) {
+	call := relayCall{method: "ParseRelay", ctx: ctx, tracing: tracingIdsFromContext(ctx), url: url, req: req, connectionType: connectionType, dappID: dappID, clientIp: clientIp, metadata: metadata}
 	i := r.record(call)
 	var (
 		protocolMessage ProtocolMessage
@@ -111,7 +111,7 @@ func (r *recordingRelaySender) ParseRelay(ctx context.Context, url, req, connect
 		var chainMessage ChainMessage
 		chainMessage, err = r.parser.ParseMsg(url, []byte(req), connectionType, metadata, extensionslib.ExtensionInfo{})
 		if err == nil {
-			protocolMessage = NewProtocolMessage(chainMessage, nil, nil, dappID, consumerIp)
+			protocolMessage = NewProtocolMessage(chainMessage, nil, nil, dappID, clientIp)
 		}
 	default:
 		err = errRelayPathNotUsed

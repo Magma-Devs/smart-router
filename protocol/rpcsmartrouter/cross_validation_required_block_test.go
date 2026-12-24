@@ -206,7 +206,7 @@ func sendRequiredBlockRequestPolled(t *testing.T, method, params string, seenBlo
 	t.Helper()
 	rand.InitRandomSeed()
 	ctx := context.Background()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, "ETH1", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
@@ -217,9 +217,9 @@ func sendRequiredBlockRequestPolled(t *testing.T, method, params string, seenBlo
 
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC}
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "ETH1")
-	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	csm := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 	hits := make(map[string]*atomic.Int64, len(upstreams))
-	providers := make(map[uint64]*routersession.ConsumerSessionsWithProvider, len(upstreams))
+	providers := make(map[uint64]*routersession.ProviderSessions, len(upstreams))
 	for i, upstream := range upstreams {
 		counter := &atomic.Int64{}
 		hits[upstream.name] = counter
@@ -233,7 +233,7 @@ func sendRequiredBlockRequestPolled(t *testing.T, method, params string, seenBlo
 		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: server.URL}, 5, "")
 		require.NoError(t, err)
 		endpoint := &routersession.Endpoint{NetworkAddress: server.URL, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
-		provider := routersession.NewConsumerSessionWithProvider(upstream.name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+		provider := routersession.NewProviderSessions(upstream.name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
 		providers[uint64(i)] = provider
 		if upstream.knownBlock > 0 {

@@ -174,8 +174,8 @@ func startFailedReplyListenerWithTiers(t *testing.T, iface failedReplyInterface,
 
 	parser := iface.parser(t)
 	upstreamURLs := append(append([]string(nil), primaryURLs...), backupURLs...)
-	providers := map[uint64]*routersession.ConsumerSessionsWithProvider{}
-	backups := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	providers := map[uint64]*routersession.ProviderSessions{}
+	backups := map[uint64]*routersession.ProviderSessions{}
 	endpoints := make([]*routersession.Endpoint, 0, len(upstreamURLs))
 	for i, upstreamURL := range upstreamURLs {
 		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstreamURL, Timeout: iface.upstreamTimeout}, 5, iface.apiInterface)
@@ -183,7 +183,7 @@ func startFailedReplyListenerWithTiers(t *testing.T, iface failedReplyInterface,
 		t.Cleanup(func() { _ = connection.Close() })
 		endpoint := &routersession.Endpoint{NetworkAddress: upstreamURL, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
 		endpoints = append(endpoints, endpoint)
-		provider := routersession.NewConsumerSessionWithProvider(fmt.Sprintf("upstream-%d", i+1), []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+		provider := routersession.NewProviderSessions(fmt.Sprintf("upstream-%d", i+1), []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
 		provider.KeyOwner = iface.keyOwner
 		if i < len(iface.groupLabels) {
@@ -198,16 +198,16 @@ func startFailedReplyListenerWithTiers(t *testing.T, iface failedReplyInterface,
 	}
 	sessionManager, rpcEndpoint := createTestSessionManager(iface.chainID, iface.apiInterface)
 	if iface.optimizer != nil {
-		sessionManager = routersession.NewConsumerSessionManager(rpcEndpoint, iface.optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+		sessionManager = routersession.NewSessionManager(rpcEndpoint, iface.optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 	}
 	rpcEndpoint.NetworkAddress = "127.0.0.1:0"
 	rpcEndpoint.HealthCheckPath = common.DEFAULT_HEALTH_PATH
 	require.NoError(t, sessionManager.UpdateAllProviders(1, providers, backups))
-	var metricsManager metrics.ConsumerMetricsManagerInf
+	var metricsManager metrics.MetricsManagerInf
 	if iface.metricsManager != nil {
 		metricsManager = iface.metricsManager
 	}
-	logs, err := metrics.NewRPCConsumerLogs(metricsManager, nil, nil)
+	logs, err := metrics.NewRPCLogs(metricsManager, nil, nil)
 	require.NoError(t, err)
 	server := &RPCSmartRouterServer{
 		chainParser: parser, sessionManager: sessionManager, listenEndpoint: rpcEndpoint,
@@ -233,7 +233,7 @@ func startFailedReplyListenerWithTiers(t *testing.T, iface failedReplyInterface,
 	}
 	listener, err := chainlib.NewChainListener(ctx, rpcEndpoint, server, nil, logs, parser, nil, NewNoOpWSSubscriptionManager(iface.chainID, iface.apiInterface))
 	require.NoError(t, err)
-	go listener.Serve(ctx, common.ConsumerCmdFlags{})
+	go listener.Serve(ctx, common.CmdFlags{})
 	t.Cleanup(func() {
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer shutdownCancel()
@@ -663,7 +663,7 @@ func TestSendParsedRelay_ACrossValidatedRequestThatEndsBeforeDispatchHasNoVerdic
 	}
 	records := observeCrossValidationRecords(t)
 	ctx := context.Background()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, "ETH1", spectypes.APIInterfaceJsonRPC,
 		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }), nil, "../../", nil)

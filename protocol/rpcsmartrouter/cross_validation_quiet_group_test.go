@@ -89,7 +89,7 @@ func startQuietGroupRequest(t *testing.T, budget, window time.Duration, nodeGrou
 	first := <-relayTaskChannel
 	require.False(t, first.IsDone())
 	require.Equal(t, len(nodeGroups), first.NumOfProviders)
-	sessions := routersession.ConsumerSessionsMap{}
+	sessions := routersession.SessionsMap{}
 	queried := make([]string, 0, len(nodeGroups))
 	for node := range nodeGroups {
 		sessions[node] = &routersession.SessionInfo{}
@@ -283,7 +283,7 @@ func TestSendRelayToDirectEndpoints_RecordsTheCrossValidationGroupLayout(t *test
 			protocolMsg := chainlib.NewProtocolMessage(chainMessage, nil, relayData, "test", "1.2.3.4")
 
 			usedProviders := routersession.NewUsedProviders(nil)
-			sessionsMap := routersession.ConsumerSessionsMap{}
+			sessionsMap := routersession.SessionsMap{}
 			// Each session gets its own id, as GetSessions gives every real session a random one. The
 			// session manager keys QoS reports by (epoch, session id), so with every id left at zero
 			// node-1 and node-2, answering together, would share one report, and -race flags the
@@ -299,9 +299,9 @@ func TestSendRelayToDirectEndpoints_RecordsTheCrossValidationGroupLayout(t *test
 				endpoint := &routersession.Endpoint{NetworkAddress: upstream.url}
 				directConn, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.url}, 5, "")
 				require.NoError(t, err)
-				session := &routersession.SingleConsumerSession{
+				session := &routersession.SingleSession{
 					SessionId: upstream.sessionID,
-					Parent: &routersession.ConsumerSessionsWithProvider{
+					Parent: &routersession.ProviderSessions{
 						PublicAddress: node,
 						Endpoints:     []*routersession.Endpoint{endpoint},
 						GroupLabel:    upstream.group,
@@ -336,7 +336,7 @@ func TestSendRelayToDirectEndpoints_RecordsTheCrossValidationGroupLayout(t *test
 				listenEndpoint:    rpcEndpoint,
 				chainParser:       chainParser,
 				consistencyConfig: relaycore.DefaultConsistencyValidationConfig(),
-				sessionManager: routersession.NewConsumerSessionManager(
+				sessionManager: routersession.NewSessionManager(
 					rpcEndpoint, optimizer, nil, "test-router",
 					routersession.NewActiveSubscriptionProvidersStorage()),
 				crossValidationGroupSizes: tc.groupSizes,

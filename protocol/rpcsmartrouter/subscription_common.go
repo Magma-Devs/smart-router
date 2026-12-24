@@ -186,8 +186,8 @@ func (crl *ClientRateLimiter) ClientCount() int {
 
 // subscriptionClientKey is the key a client connection is tracked under: its dApp, its
 // address and the connection's unique id.
-func subscriptionClientKey(dappID, consumerIp, connectionUniqueId string) string {
-	return dappID + ":" + consumerIp + ":" + connectionUniqueId
+func subscriptionClientKey(dappID, clientIp, connectionUniqueId string) string {
+	return dappID + ":" + clientIp + ":" + connectionUniqueId
 }
 
 // subscriptionEndpoints holds the two endpoint tiers a manager places new subscriptions on,
@@ -200,7 +200,7 @@ func subscriptionClientKey(dappID, consumerIp, connectionUniqueId string) string
 // Within the urls in rotation, and within the last chance's, a url that would refuse the
 // subscription (refusing) comes after every one that would not.
 //
-// This mirrors the HTTP backup model (ConsumerSessionManager.getSessionWithProviderOrError).
+// This mirrors the HTTP backup model (SessionManager.getSessionWithProviderOrError).
 // Sticky entries are written by the managers once the upstream answered, not here, so a
 // primary that fails to connect does not pin the client and block the cascade.
 type subscriptionEndpoints struct {
@@ -305,11 +305,11 @@ func (se *subscriptionEndpoints) holdoffs() *holdoff.Registry {
 	return relayHoldoff()
 }
 
-// inRotationRank is the rank ConsumerSessionManager.URLLendRank gives a url in rotation. A url
+// inRotationRank is the rank SessionManager.URLLendRank gives a url in rotation. A url
 // out of rotation ranks higher, the worse its state.
 const inRotationRank = 0
 
-// SetURLLendRank gives selection the router's ranking of each url (ConsumerSessionManager.
+// SetURLLendRank gives selection the router's ranking of each url (SessionManager.
 // URLLendRank). A url switched off after node errors, or held head-stalled, is out for relays;
 // without this a new subscription, a sticky client's included, could still be placed on it
 // (MAG-4161).

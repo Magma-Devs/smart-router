@@ -117,26 +117,26 @@ func TestFetchEndpointConnection_SkipsStalledEndpoint(t *testing.T) {
 	stuck := directRPCEndpoint(t, "https://stuck.example")
 	require.True(t, stuck.AddStateReason(EndpointDisableHeadStalled, probeBase, stalledBlock))
 	healthy := directRPCEndpoint(t, "https://healthy.example")
-	cswp := &ConsumerSessionsWithProvider{
-		Sessions:      map[int64]*SingleConsumerSession{},
+	cswp := &ProviderSessions{
+		Sessions:      map[int64]*SingleSession{},
 		PublicAddress: "vendor",
 		Endpoints:     []*Endpoint{stuck, healthy},
 	}
 
 	for _, mode := range []endpointPickMode{endpointPickSkipDisabled, endpointPickReconnectDisabled} {
-		connected, endpoints, _, err := cswp.fetchEndpointConnectionFromConsumerSessionWithProvider(context.Background(), mode, true, "", nil, nil, nil)
+		connected, endpoints, _, err := cswp.fetchEndpointConnection(context.Background(), mode, true, "", nil, nil, nil)
 		require.NoError(t, err)
 		require.True(t, connected)
 		require.Len(t, endpoints, 1, "mode=%v", mode)
 		require.Equal(t, "https://healthy.example", endpoints[0].endpoint.NetworkAddress)
 	}
 
-	lendOnly := &ConsumerSessionsWithProvider{
-		Sessions:      map[int64]*SingleConsumerSession{},
+	lendOnly := &ProviderSessions{
+		Sessions:      map[int64]*SingleSession{},
 		PublicAddress: "vendor",
 		Endpoints:     []*Endpoint{stuck},
 	}
-	connected, endpoints, _, err := lendOnly.fetchEndpointConnectionFromConsumerSessionWithProvider(context.Background(), endpointPickLendDisabled, false, "", nil, nil, nil)
+	connected, endpoints, _, err := lendOnly.fetchEndpointConnection(context.Background(), endpointPickLendDisabled, false, "", nil, nil, nil)
 	require.NoError(t, err)
 	require.True(t, connected, "the last chance lends a stalled endpoint")
 	require.Equal(t, "https://stuck.example", endpoints[0].endpoint.NetworkAddress)
@@ -149,12 +149,12 @@ func TestFetchEndpointConnection_SkipsStalledEndpoint(t *testing.T) {
 func TestFetchEndpointConnection_AllStalledIsAllDisabled(t *testing.T) {
 	stuck := directRPCEndpoint(t, "https://stuck.example")
 	require.True(t, stuck.AddStateReason(EndpointDisableHeadStalled, probeBase, stalledBlock))
-	cswp := &ConsumerSessionsWithProvider{
-		Sessions:      map[int64]*SingleConsumerSession{},
+	cswp := &ProviderSessions{
+		Sessions:      map[int64]*SingleSession{},
 		PublicAddress: "vendor",
 		Endpoints:     []*Endpoint{stuck},
 	}
-	connected, _, _, err := cswp.fetchEndpointConnectionFromConsumerSessionWithProvider(context.Background(), endpointPickSkipDisabled, false, "", nil, nil, nil)
+	connected, _, _, err := cswp.fetchEndpointConnection(context.Background(), endpointPickSkipDisabled, false, "", nil, nil, nil)
 	require.False(t, connected)
 	require.ErrorIs(t, err, AllProviderEndpointsDisabledError)
 }
@@ -162,9 +162,9 @@ func TestFetchEndpointConnection_AllStalledIsAllDisabled(t *testing.T) {
 func TestProbeDirectRPCEndpoints_StalledIsNotUsable(t *testing.T) {
 	stuck := directRPCEndpoint(t, "https://stuck.example")
 	require.True(t, stuck.AddStateReason(EndpointDisableHeadStalled, probeBase, stalledBlock))
-	cswp := &ConsumerSessionsWithProvider{PublicAddress: "vendor", Endpoints: []*Endpoint{stuck}, StaticProvider: true}
+	cswp := &ProviderSessions{PublicAddress: "vendor", Endpoints: []*Endpoint{stuck}, StaticProvider: true}
 
-	csm := &ConsumerSessionManager{}
+	csm := &SessionManager{}
 	_, err := csm.probeDirectRPCEndpoints(cswp, "vendor")
 	require.Error(t, err, "a provider whose only endpoint is stalled must stay blocked")
 

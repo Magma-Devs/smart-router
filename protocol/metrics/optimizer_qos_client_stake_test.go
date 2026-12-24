@@ -10,7 +10,7 @@ import (
 // kept one entry per provider per epoch for the life of the process. Reads only ever ask
 // for the epoch being scored, so the current and previous epoch are all that is kept.
 func TestUpdatePairingListStake_PrunesOldEpochs(t *testing.T) {
-	coqc := NewConsumerOptimizerQoSClient("addr", NoopUsageSink{})
+	coqc := NewOptimizerQoSClient("addr", NoopUsageSink{})
 	const chain, provider = "ETH1", "provider-a"
 
 	for epoch := uint64(1); epoch <= 10; epoch++ {

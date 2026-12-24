@@ -53,12 +53,12 @@ func bootEndpointOnSpecs(t *testing.T, bundledDir string, sources []string, prim
 	rpsr.reverifyInputs = make(map[string]*chainReverifyInputs)
 	endpoint := &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC, NetworkAddress: "127.0.0.1:0"}
 	metricsManager := metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{})
-	logs, err := metrics.NewRPCConsumerLogs(metricsManager, nil, nil)
+	logs, err := metrics.NewRPCLogs(metricsManager, nil, nil)
 	require.NoError(t, err)
 	options := &rpcSmartRouterStartOptions{
 		rpcEndpoints:        []*routersession.RPCEndpoint{endpoint},
 		strategy:            provideroptimizer.StrategyBalanced,
-		cmdFlags:            common.ConsumerCmdFlags{StaticSpecPaths: sources, BundledSpecDir: bundledDir},
+		cmdFlags:            common.CmdFlags{StaticSpecPaths: sources, BundledSpecDir: bundledDir},
 		staticProvidersList: primaries,
 	}
 	err = rpsr.CreateSmartRouterEndpoint(ctx, endpoint, make(chan error, 1), &common.SafeSyncMap[string, *provideroptimizer.ProviderOptimizer]{},
@@ -96,12 +96,12 @@ func TestBootWithNoBundleAndNoSourceRefusesToStart(t *testing.T) {
 	rpsr := createTestRPCSmartRouter()
 	endpoint := &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC, NetworkAddress: "127.0.0.1:0"}
 	metricsManager := metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{})
-	logs, err := metrics.NewRPCConsumerLogs(metricsManager, nil, nil)
+	logs, err := metrics.NewRPCLogs(metricsManager, nil, nil)
 	require.NoError(t, err)
 	options := &rpcSmartRouterStartOptions{
 		rpcEndpoints: []*routersession.RPCEndpoint{endpoint},
 		strategy:     provideroptimizer.StrategyBalanced,
-		cmdFlags:     common.ConsumerCmdFlags{BundledSpecDir: filepath.Join(t.TempDir(), "no-bundle")},
+		cmdFlags:     common.CmdFlags{BundledSpecDir: filepath.Join(t.TempDir(), "no-bundle")},
 	}
 	err = rpsr.CreateSmartRouterEndpoint(ctx, endpoint, make(chan error, 1), &common.SafeSyncMap[string, *provideroptimizer.ProviderOptimizer]{},
 		map[string]*sync.Mutex{"ETH1": {}}, options, "test-router", logs, nil, metricsManager, nil)

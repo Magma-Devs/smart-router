@@ -13,8 +13,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func makeSession(name string) *routersession.ConsumerSessionsWithProvider {
-	return routersession.NewConsumerSessionWithProvider(name, nil, 1, 1, 0)
+func makeSession(name string) *routersession.ProviderSessions {
+	return routersession.NewProviderSessions(name, nil, 1, 1, 0)
 }
 
 func makeProvider(name string) *routersession.RPCStaticProviderEndpoint {
@@ -23,15 +23,15 @@ func makeProvider(name string) *routersession.RPCStaticProviderEndpoint {
 
 // fakeConvert mimics the closure built in CreateSmartRouterEndpoint: turn a
 // list of providers into a session map. Used only by the promote path.
-func fakeConvert(p []*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ConsumerSessionsWithProvider {
-	out := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+func fakeConvert(p []*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ProviderSessions {
+	out := map[uint64]*routersession.ProviderSessions{}
 	for i, ep := range p {
 		out[uint64(i)] = makeSession(ep.Name)
 	}
 	return out
 }
 
-func collectNames(m map[uint64]*routersession.ConsumerSessionsWithProvider) map[string]struct{} {
+func collectNames(m map[uint64]*routersession.ProviderSessions) map[string]struct{} {
 	out := map[string]struct{}{}
 	for _, s := range m {
 		out[s.PublicAddress] = struct{}{}
@@ -59,10 +59,10 @@ func withImmediateDemote(t *testing.T) {
 func probeAndApplyReverification(
 	ctx context.Context,
 	inputs *chainReverifyInputs,
-	fresh map[uint64]*routersession.ConsumerSessionsWithProvider,
+	fresh map[uint64]*routersession.ProviderSessions,
 	tier reverifyTier,
 	epoch uint64,
-) (map[uint64]*routersession.ConsumerSessionsWithProvider, []*routersession.ConsumerSessionsWithProvider, []string) {
+) (map[uint64]*routersession.ProviderSessions, []*routersession.ProviderSessions, []string) {
 	return applyReverification(inputs, fresh, tier, epoch, probeReverification(ctx, inputs, inputs.configuredFor(tier), nil, nil))
 }
 
@@ -134,8 +134,8 @@ func TestApplyReverification(t *testing.T) {
 
 	for i, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			fresh := map[uint64]*routersession.ConsumerSessionsWithProvider{}
-			freshByName := map[string]*routersession.ConsumerSessionsWithProvider{}
+			fresh := map[uint64]*routersession.ProviderSessions{}
+			freshByName := map[string]*routersession.ProviderSessions{}
 			for j, n := range tt.fresh {
 				s := makeSession(n)
 				fresh[uint64(j)] = s
@@ -149,7 +149,7 @@ func TestApplyReverification(t *testing.T) {
 			// Track what convertProvidersToSessions is called with — promotions must
 			// flow through it; survivors must not.
 			var convertCalls []string
-			convert := func(p []*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ConsumerSessionsWithProvider {
+			convert := func(p []*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ProviderSessions {
 				for _, ep := range p {
 					convertCalls = append(convertCalls, ep.Name)
 				}
@@ -191,7 +191,7 @@ func TestApplyReverification(t *testing.T) {
 			for _, n := range tt.wantAdmits {
 				admits[n] = struct{}{}
 			}
-			gotByName := map[string]*routersession.ConsumerSessionsWithProvider{}
+			gotByName := map[string]*routersession.ProviderSessions{}
 			for _, s := range got {
 				gotByName[s.PublicAddress] = s
 			}
@@ -233,12 +233,12 @@ func TestApplyReverification_BackupTierReadsBackupList(t *testing.T) {
 		validateFn:                 validate,
 	}
 
-	_, _, _ = probeAndApplyReverification(context.Background(), inputs, map[uint64]*routersession.ConsumerSessionsWithProvider{}, reverifyTierBackup, 1)
+	_, _, _ = probeAndApplyReverification(context.Background(), inputs, map[uint64]*routersession.ProviderSessions{}, reverifyTierBackup, 1)
 	require.Equal(t, []string{"B"}, calls, "backup tier must validate the backup list")
 }
 
 func TestByName(t *testing.T) {
-	sessions := map[uint64]*routersession.ConsumerSessionsWithProvider{
+	sessions := map[uint64]*routersession.ProviderSessions{
 		3: makeSession("X"),
 		7: makeSession("Y"),
 	}
@@ -320,7 +320,7 @@ func TestApplyReverification_DemoteHysteresis(t *testing.T) {
 	// cycle runs one epoch tick over a pairing containing exactly `present`, and reports which
 	// providers survived and which were demoted.
 	cycle := func(epoch uint64, present ...string) (survived map[string]struct{}, demoted []string) {
-		fresh := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+		fresh := map[uint64]*routersession.ProviderSessions{}
 		for i, n := range present {
 			fresh[uint64(i)] = makeSession(n)
 		}
@@ -380,7 +380,7 @@ func TestApplyReverification_SuccessResetsDemoteStreak(t *testing.T) {
 	}
 
 	run := func(epoch uint64) map[string]struct{} {
-		fresh := map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeSession("A")}
+		fresh := map[uint64]*routersession.ProviderSessions{0: makeSession("A")}
 		got, _, _ := probeAndApplyReverification(context.Background(), inputs, fresh, reverifyTierStatic, epoch)
 		return collectNames(got)
 	}

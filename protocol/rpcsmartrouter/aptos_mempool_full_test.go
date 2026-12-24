@@ -64,21 +64,21 @@ func submitToAptosNodes(t *testing.T, optimizer routersession.ProviderOptimizer,
 	require.Equal(t, common.ChainFamilyAptos, common.GetChainFamilyOrDefault("APT1"), "setup: APT1's family")
 
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: "APT1", ApiInterface: spectypes.APIInterfaceRest}
-	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	csm := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 	endpoints := make([]*routersession.Endpoint, 0, len(nodeURLs))
-	providers := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	providers := map[uint64]*routersession.ProviderSessions{}
 	for i, nodeURL := range nodeURLs {
 		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: nodeURL}, 5, "")
 		require.NoError(t, err)
 		endpoint := &routersession.Endpoint{NetworkAddress: nodeURL, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
-		provider := routersession.NewConsumerSessionWithProvider(fmt.Sprintf("aptos-%d-%s", i, t.Name()), []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+		provider := routersession.NewProviderSessions(fmt.Sprintf("aptos-%d-%s", i, t.Name()), []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
 		providers[uint64(i)] = provider
 		endpoints = append(endpoints, endpoint)
 	}
 	require.NoError(t, csm.UpdateAllProviders(1, providers, nil))
 
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	server := &RPCSmartRouterServer{
 		listenEndpoint:     rpcEndpoint,

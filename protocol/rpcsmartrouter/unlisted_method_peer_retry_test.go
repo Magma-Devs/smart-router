@@ -33,7 +33,7 @@ import (
 func TestUnlistedMethod_OnlyTheNodeRefusingTheMethodEndsIt_MAG5248(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 
 	asksThePeer := []struct {

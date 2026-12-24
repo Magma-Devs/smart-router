@@ -44,16 +44,16 @@ func TestListeners_FailureLineCarriesTheCutBodyAtWarn(t *testing.T) {
 	atLogLevel(t, "warn")
 
 	body, cut := longBodyWithRunesAtTheCuts()
-	newJsonRPC := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCConsumerLogs) ChainListener {
+	newJsonRPC := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCLogs) ChainListener {
 		return NewJrpcChainListener(ctx, endpoint, relay, alwaysHealthyReporter{}, logger, nil, nil)
 	}
-	newRest := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCConsumerLogs) ChainListener {
+	newRest := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCLogs) ChainListener {
 		return NewRestChainListener(ctx, endpoint, relay, alwaysHealthyReporter{}, logger)
 	}
-	newTendermint := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCConsumerLogs) ChainListener {
+	newTendermint := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCLogs) ChainListener {
 		return NewTendermintRpcChainListener(ctx, endpoint, relay, alwaysHealthyReporter{}, logger, nil, nil)
 	}
-	newGraphQL := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCConsumerLogs) ChainListener {
+	newGraphQL := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCLogs) ChainListener {
 		return NewGraphQLChainListener(ctx, endpoint, relay, alwaysHealthyReporter{}, logger)
 	}
 	// failureLines are the records with message, and no record is at info but a declared event,
@@ -85,7 +85,7 @@ func TestListeners_FailureLineCarriesTheCutBodyAtWarn(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			utils.ClearDebugLogBuffer()
-			addr := serveWithFlags(t, tc.newListener, tc.apiInterface, newFailingRelay(), common.ConsumerCmdFlags{})
+			addr := serveWithFlags(t, tc.newListener, tc.apiInterface, newFailingRelay(), common.CmdFlags{})
 			req, err := http.NewRequest(tc.method, "http://"+addr+tc.path, strings.NewReader(body))
 			require.NoError(t, err)
 			req.Header.Set("Content-Type", "application/json")
@@ -112,10 +112,10 @@ func TestListeners_FailureLineCarriesTheCutBodyAtWarn(t *testing.T) {
 	} {
 		t.Run(ws.name, func(t *testing.T) {
 			utils.ClearDebugLogBuffer()
-			newListener := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCConsumerLogs) ChainListener {
+			newListener := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCLogs) ChainListener {
 				return NewJrpcChainListener(ctx, endpoint, relay, alwaysHealthyReporter{}, logger, nil, ws.subscriptions)
 			}
-			addr := serveWithFlags(t, newListener, spectypes.APIInterfaceJsonRPC, ws.relay, common.ConsumerCmdFlags{})
+			addr := serveWithFlags(t, newListener, spectypes.APIInterfaceJsonRPC, ws.relay, common.CmdFlags{})
 			client, _, err := websocket.DefaultDialer.Dial("ws://"+addr+"/ws", nil)
 			require.NoError(t, err)
 			defer client.Close()
@@ -139,10 +139,10 @@ func TestListeners_FailureLineCarriesTheCutBodyAtWarn(t *testing.T) {
 	t.Run("grpc unary", func(t *testing.T) {
 		utils.ClearDebugLogBuffer()
 		sender := newGrpcRelay()
-		newGrpc := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCConsumerLogs) ChainListener {
+		newGrpc := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCLogs) ChainListener {
 			return NewGrpcChainListener(ctx, endpoint, relay, alwaysHealthyReporter{}, logger, sender.parser)
 		}
-		addr := serveWithFlags(t, newGrpc, spectypes.APIInterfaceGrpc, sender, common.ConsumerCmdFlags{})
+		addr := serveWithFlags(t, newGrpc, spectypes.APIInterfaceGrpc, sender, common.CmdFlags{})
 		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 		require.NoError(t, err)
 		defer conn.Close()
@@ -165,10 +165,10 @@ func TestGrpcListener_SuccessLineCopiesTheBodyOnlyAtDebug(t *testing.T) {
 	invoke := func(t *testing.T, body []byte, calls int) {
 		t.Helper()
 		sender := newGrpcRelayAnswering("ok")
-		newGrpc := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCConsumerLogs) ChainListener {
+		newGrpc := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCLogs) ChainListener {
 			return NewGrpcChainListener(ctx, endpoint, relay, alwaysHealthyReporter{}, logger, sender.parser)
 		}
-		addr := serveWithFlags(t, newGrpc, spectypes.APIInterfaceGrpc, sender, common.ConsumerCmdFlags{})
+		addr := serveWithFlags(t, newGrpc, spectypes.APIInterfaceGrpc, sender, common.CmdFlags{})
 		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(4<<20)))
 		require.NoError(t, err)
 		defer conn.Close()

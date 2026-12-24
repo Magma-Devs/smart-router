@@ -136,7 +136,7 @@ type callShapeRouter struct {
 	client    *grpc.ClientConn
 	server    *RPCSmartRouterServer
 	endpoints []*routersession.Endpoint
-	providers []*routersession.ConsumerSessionsWithProvider
+	providers []*routersession.ProviderSessions
 }
 
 // startCallShapeRouter starts it. With prewarm, each connection reads its node's definitions
@@ -187,9 +187,9 @@ func startCallShapeRouterOnSpec(t *testing.T, namesASubscription bool, prewarm b
 
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: "GRPCTEST", ApiInterface: spectypes.APIInterfaceGrpc}
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "GRPCTEST")
-	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	csm := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 	router := &callShapeRouter{}
-	pairing := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	pairing := map[uint64]*routersession.ProviderSessions{}
 	names := []string{}
 	for i, addr := range nodeAddrs {
 		nodeUrl := common.NodeUrl{Url: "grpc://" + addr, GrpcConfig: common.GrpcConfig{AllowInsecure: true, ReflectionTimeout: time.Second}}
@@ -205,16 +205,16 @@ func startCallShapeRouterOnSpec(t *testing.T, namesASubscription bool, prewarm b
 		}
 		endpoint := &routersession.Endpoint{NetworkAddress: nodeUrl.Url, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
 		name := fmt.Sprintf("grpc-node-%d", i)
-		provider := routersession.NewConsumerSessionWithProvider(name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+		provider := routersession.NewProviderSessions(name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
 		pairing[uint64(i)] = provider
 		names = append(names, name)
 		router.endpoints = append(router.endpoints, endpoint)
 		router.providers = append(router.providers, provider)
 	}
-	require.NoError(t, csm.UpdateAllProviders(1, pairing, map[uint64]*routersession.ConsumerSessionsWithProvider{}))
+	require.NoError(t, csm.UpdateAllProviders(1, pairing, map[uint64]*routersession.ProviderSessions{}))
 	csm.SetConfiguredProviderNames(names)
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	router.server = &RPCSmartRouterServer{
 		listenEndpoint:     rpcEndpoint,
@@ -229,7 +229,7 @@ func startCallShapeRouterOnSpec(t *testing.T, namesASubscription bool, prewarm b
 	listenerDone := make(chan struct{})
 	go func() {
 		defer close(listenerDone)
-		listener.Serve(ctx, common.ConsumerCmdFlags{})
+		listener.Serve(ctx, common.CmdFlags{})
 	}()
 	t.Cleanup(func() {
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 2*time.Second)

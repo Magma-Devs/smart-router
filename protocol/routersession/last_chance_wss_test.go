@@ -11,7 +11,7 @@ import (
 
 // lcBesideAWebsocketURL adds a ws url after the provider's own: an https url and a wss url per
 // provider, the documented ETH1 jsonrpc shape.
-func lcBesideAWebsocketURL(t *testing.T, p *ConsumerSessionsWithProvider, wsURL string) *ConsumerSessionsWithProvider {
+func lcBesideAWebsocketURL(t *testing.T, p *ProviderSessions, wsURL string) *ProviderSessions {
 	t.Helper()
 	conn, err := NewDirectRPCConnection(context.Background(), common.NodeUrl{Url: wsURL}, 5, "jsonrpc")
 	require.NoError(t, err)
@@ -29,11 +29,11 @@ func TestLastChance_AWssURLDoesNotHideAProviderFromTheLastChance(t *testing.T) {
 	disableAt(t, p.Endpoints[0], probeBase)
 	wsConn, err := NewDirectRPCConnection(context.Background(), common.NodeUrl{Url: "ws://127.0.0.1:2"}, 5, "jsonrpc")
 	require.NoError(t, err)
-	wsOnly := NewConsumerSessionWithProvider("wsonly", []*Endpoint{{
+	wsOnly := NewProviderSessions("wsonly", []*Endpoint{{
 		NetworkAddress: "ws://127.0.0.1:2", Enabled: true, DirectConnections: []DirectRPCConnection{wsConn},
 	}}, 999999, 1, int64(1))
 	wsOnly.StaticProvider = true
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{p, wsOnly}, nil)
+	csm := lcCSM(t, []*ProviderSessions{p, wsOnly}, nil)
 	require.Empty(t, csm.ProviderRoutingSnapshot().CurrentlyBlockedProviderAddresses, "premise: nothing is on the blocked list")
 
 	csm.lock.RLock()
@@ -49,7 +49,7 @@ func TestLastChance_AWssURLDoesNotHideAProviderFromTheLastChance(t *testing.T) {
 		triedByThisRequest: map[string]struct{}{},
 		currentEpoch:       csm.atomicReadCurrentEpoch(),
 	}
-	got, err := csm.tryGetConsumerSessionWithProviderFromBlockedProviderList(context.Background(), 1, ignored, 10, spectypes.LATEST_BLOCK, "", nil, nil, common.NO_STATE, 0, NewUsedProviders(nil))
+	got, err := csm.tryGetProviderSessionsFromBlockedProviderList(context.Background(), 1, ignored, 10, spectypes.LATEST_BLOCK, "", nil, nil, common.NO_STATE, 0, NewUsedProviders(nil))
 	require.NoError(t, err, "the last chance must not end in No pairings available")
 	require.Contains(t, got, "primary")
 	require.True(t, got["primary"].lastChance)
@@ -61,7 +61,7 @@ func TestLastChance_EveryConcurrentRequestIsLentTheHttpsURLBesideAWss(t *testing
 	const rounds, concurrent = 20, 50
 	p := lcBesideAWebsocketURL(t, lcProvider(t, "primary", "http://127.0.0.1:1"), "ws://127.0.0.1:1")
 	disableAt(t, p.Endpoints[0], probeBase)
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{p}, nil)
+	csm := lcCSM(t, []*ProviderSessions{p}, nil)
 
 	type outcome struct {
 		err  error

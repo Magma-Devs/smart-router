@@ -54,7 +54,7 @@ func liarTestServer(t *testing.T, cs *chainstate.ChainState) *RPCSmartRouterServ
 func liarSession(t *testing.T, addr string, tip int64) *routersession.SessionInfo {
 	t.Helper()
 	seedEndpointTip(liarChainID, liarAPIInterface, addr, tip)
-	return &routersession.SessionInfo{Session: &routersession.SingleConsumerSession{
+	return &routersession.SessionInfo{Session: &routersession.SingleSession{
 		Connection: &routersession.DirectRPCSessionConnection{
 			Endpoint: &routersession.Endpoint{NetworkAddress: addr},
 		},
@@ -63,7 +63,7 @@ func liarSession(t *testing.T, addr string, tip int64) *routersession.SessionInf
 
 // liarUserData is the user the poisoned per-user seenBlock was keyed on, shared by the protocol
 // message and the legacy-store writes that emulate the retired write path.
-var liarUserData = common.UserData{DappId: "test", ConsumerIp: "1.2.3.4"}
+var liarUserData = common.UserData{DappId: "test", ClientIp: "1.2.3.4"}
 
 func liarProtocolMessage() *MockProtocolMessage {
 	return &MockProtocolMessage{
@@ -117,7 +117,7 @@ func TestLiar_MultiProviderHonestEndpointsKeepServing(t *testing.T) {
 	cs.SetLatestBlock(liarClaim)
 
 	rpcss := liarTestServer(t, cs)
-	sessions := routersession.ConsumerSessionsMap{
+	sessions := routersession.SessionsMap{
 		"http://honest-a:8545": liarSession(t, "http://honest-a:8545", honestBlock),
 		"http://honest-b:8545": liarSession(t, "http://honest-b:8545", honestBlock),
 		"http://liar:8545":     liarSession(t, "http://liar:8545", liarClaim),
@@ -156,7 +156,7 @@ func TestLiar_SingleProviderNoPairingsOutage(t *testing.T) {
 	cs.SetLatestBlock(honestBlock)
 
 	rpcss := liarTestServer(t, cs)
-	sessions := routersession.ConsumerSessionsMap{
+	sessions := routersession.SessionsMap{
 		"http://solo:8545": liarSession(t, "http://solo:8545", honestBlock),
 	}
 
@@ -186,7 +186,7 @@ func TestLiar_SingleProviderSelfHealsWithoutManualReset(t *testing.T) {
 	require.Equal(t, liarClaim, tip, "a cold-start lie is accepted — there is no reference to reject it against yet")
 
 	rpcss := liarTestServer(t, cs)
-	sessions := routersession.ConsumerSessionsMap{
+	sessions := routersession.SessionsMap{
 		"http://solo:8545": liarSession(t, "http://solo:8545", honestBlock),
 	}
 

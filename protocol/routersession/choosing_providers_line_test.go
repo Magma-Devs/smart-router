@@ -19,7 +19,7 @@ import (
 // providers" lines written since, each with whether csm.lock was free when it was written. A reader
 // that holds the lock for a moment (a probe) is waited out; the goroutine writing the line, if it
 // holds the lock, never lets go, and the line reads as written under it.
-func choosingProvidersLines(t *testing.T, csm *ConsumerSessionManager) func() []choosingProvidersLine {
+func choosingProvidersLines(t *testing.T, csm *SessionManager) func() []choosingProvidersLine {
 	t.Helper()
 	var (
 		mu    sync.Mutex
@@ -71,14 +71,14 @@ func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 // fields the line had when it was written under the lock: the ignored set as the selection saw it,
 // before the caller adds the provider it took.
 func TestChoosingProviders_WrittenOutsideTheLock(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createPairingList("", true), nil))
 	time.Sleep(5 * time.Millisecond) // let probes finish
 	read := choosingProvidersLines(t, csm)
 	ctx := utils.WithUniqueIdentifier(context.Background(), 4242)
 
 	ignored := &ignoredProviders{providers: map[string]struct{}{}, currentEpoch: firstEpochHeight}
-	sessions, err := csm.getValidConsumerSessionsWithProvider(ctx, 1, ignored, cuForFirstRequest, servicedBlockNumber, "", nil, nil, common.NO_STATE, 0, "", "", 0, 0)
+	sessions, err := csm.getValidProviderSessions(ctx, 1, ignored, cuForFirstRequest, servicedBlockNumber, "", nil, nil, common.NO_STATE, 0, "", "", 0, 0)
 	require.NoError(t, err)
 	require.Len(t, sessions, 1)
 	var chosen string

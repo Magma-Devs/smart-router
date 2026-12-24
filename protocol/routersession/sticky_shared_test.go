@@ -88,15 +88,15 @@ func (f *fakeSharedSticky) purge() {
 	f.claims = map[string]StickySession{}
 }
 
-func stickyCSM(t *testing.T, store SharedStickyStore) *ConsumerSessionManager {
+func stickyCSM(t *testing.T, store SharedStickyStore) *SessionManager {
 	t.Helper()
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	csm.SetSharedStickyStore(store, 15*time.Minute)
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createPairingList("", true), nil))
 	return csm
 }
 
-func resolvedProvider(t *testing.T, csm *ConsumerSessionManager, stickyID string) string {
+func resolvedProvider(t *testing.T, csm *SessionManager, stickyID string) string {
 	t.Helper()
 	sessions, err := csm.GetSessions(context.Background(), 1, cuForFirstRequest, NewUsedProviders(nil), servicedBlockNumber, "", nil, common.NO_STATE, 0, stickyID, "")
 	require.NoError(t, err)
@@ -223,7 +223,7 @@ func TestSharedSticky_UnconfirmedLocalPinIsNotTrusted(t *testing.T) {
 
 // With no registry wired the router keeps exactly the behaviour it had before this feature.
 func TestSharedSticky_NilStoreKeepsPodLocalBehaviour(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createPairingList("", true), nil))
 
 	first := resolvedProvider(t, csm, "session-1")
@@ -379,7 +379,7 @@ func TestSharedSticky_BusyClaimedUpstreamFailsRatherThanRerouting(t *testing.T) 
 // Written with an explicit deadline because the failure mode is a hang, which would otherwise
 // surface as a ten-minute package timeout with no attribution.
 func TestStickyPodLocal_ExhaustedProviderDoesNotSpinTheRefillLoop(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createPairingList("", true), nil))
 
 	pinned := resolvedProvider(t, csm, "session-1")
@@ -394,7 +394,7 @@ func TestStickyPodLocal_ExhaustedProviderDoesNotSpinTheRefillLoop(t *testing.T) 
 	cswp.Lock.Unlock()
 
 	type outcome struct {
-		sessions ConsumerSessionsMap
+		sessions SessionsMap
 		err      error
 	}
 	done := make(chan outcome, 1)
@@ -426,14 +426,14 @@ func TestStickyPodLocal_ExhaustedProviderDoesNotSpinTheRefillLoop(t *testing.T) 
 //
 // Fail closed protects a claim that exists. It must not fire where no claim could be made.
 func TestSharedSticky_NoPrimaryToClaimServesFromBackupUnpinned(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	csm.SetSharedStickyStore(newFakeSharedSticky(), 15*time.Minute)
 
-	backup := NewConsumerSessionWithProvider("backupA",
+	backup := NewProviderSessions("backupA",
 		[]*Endpoint{{NetworkAddress: grpcListener, Enabled: true, Connections: []*EndpointConnection{}}},
 		999999, firstEpochHeight, int64(0))
 	backup.StaticProvider = true
-	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, nil, map[uint64]*ConsumerSessionsWithProvider{0: backup}))
+	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, nil, map[uint64]*ProviderSessions{0: backup}))
 
 	sessions, err := csm.GetSessions(context.Background(), 1, cuForFirstRequest, NewUsedProviders(nil),
 		servicedBlockNumber, "", nil, common.NO_STATE, 0, "session-1", "")
@@ -457,10 +457,10 @@ var (
 // way production takes them down: the relay path's failure counter disables each one's endpoint, and
 // each provider is blocked by the call GetSessions makes when it finds nothing left to dial. Plain
 // traffic has to be on backup by the time this returns, or the outage was never established.
-func sharedClaimPrimaryOutage(t *testing.T) (csm *ConsumerSessionManager, store *fakeSharedSticky, claimed string) {
+func sharedClaimPrimaryOutage(t *testing.T) (csm *SessionManager, store *fakeSharedSticky, claimed string) {
 	t.Helper()
 	store = newFakeSharedSticky()
-	csm = CreateConsumerSessionManager()
+	csm = CreateSessionManager()
 	csm.SetSharedStickyStore(store, common.StandaloneEpochDuration)
 	primaries := createNamedPairingList(claimOutagePrimaries...)
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, primaries, createNamedPairingList(claimOutageBackups...)))
@@ -481,7 +481,7 @@ func sharedClaimPrimaryOutage(t *testing.T) (csm *ConsumerSessionManager, store 
 
 // disableEveryEndpoint takes a provider out of rotation the way the relay path's failure counter
 // does, and does nothing else: blocking it is left to the caller.
-func disableEveryEndpoint(t *testing.T, provider *ConsumerSessionsWithProvider) {
+func disableEveryEndpoint(t *testing.T, provider *ProviderSessions) {
 	t.Helper()
 	for _, endpoint := range provider.Endpoints {
 		for i := uint64(0); i < MaxConsecutiveConnectionAttempts; i++ {
@@ -493,10 +493,10 @@ func disableEveryEndpoint(t *testing.T, provider *ConsumerSessionsWithProvider) 
 
 // primaryOutageNotYetBlocked takes the given primaries out of rotation and leaves them unblocked:
 // their urls are disabled, but no request has picked them since, so they are still valid addresses.
-func primaryOutageNotYetBlocked(t *testing.T, dead ...string) (csm *ConsumerSessionManager, store *fakeSharedSticky) {
+func primaryOutageNotYetBlocked(t *testing.T, dead ...string) (csm *SessionManager, store *fakeSharedSticky) {
 	t.Helper()
 	store = newFakeSharedSticky()
-	csm = CreateConsumerSessionManager()
+	csm = CreateSessionManager()
 	csm.SetSharedStickyStore(store, common.StandaloneEpochDuration)
 	primaries := createNamedPairingList(claimOutagePrimaries...)
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, primaries, createNamedPairingList(claimOutageBackups...)))
@@ -543,14 +543,14 @@ func TestSharedSticky_NewSessionDuringAnUnblockedPrimaryOutageIsServedUnclaimed(
 
 // plainAndArchiveProvider is a primary with two urls: a plain one, and one that serves the archive
 // extension.
-func plainAndArchiveProvider(name string) *ConsumerSessionsWithProvider {
-	return &ConsumerSessionsWithProvider{
+func plainAndArchiveProvider(name string) *ProviderSessions {
+	return &ProviderSessions{
 		PublicAddress: name,
 		Endpoints: []*Endpoint{
 			{Connections: []*EndpointConnection{}, NetworkAddress: grpcListener, Enabled: true},
 			{Connections: []*EndpointConnection{}, NetworkAddress: grpcListener, Enabled: true, Extensions: map[string]struct{}{"archive": {}}},
 		},
-		Sessions:        map[int64]*SingleConsumerSession{},
+		Sessions:        map[int64]*SingleSession{},
 		MaxComputeUnits: 200,
 		PairingEpoch:    firstEpochHeight,
 	}
@@ -562,9 +562,9 @@ func plainAndArchiveProvider(name string) *ConsumerSessionsWithProvider {
 // because the pick between two live-looking primaries spreads them.
 func TestSharedSticky_NewExtensionSessionIsNotClaimedToAPrimaryWhoseExtensionURLIsOut(t *testing.T) {
 	store := newFakeSharedSticky()
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	csm.SetSharedStickyStore(store, common.StandaloneEpochDuration)
-	primaries := map[uint64]*ConsumerSessionsWithProvider{0: plainAndArchiveProvider("primaryA"), 1: plainAndArchiveProvider("primaryB")}
+	primaries := map[uint64]*ProviderSessions{0: plainAndArchiveProvider("primaryA"), 1: plainAndArchiveProvider("primaryB")}
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, primaries, createNamedPairingList(claimOutageBackups...)))
 	archiveURL := primaries[0].Endpoints[1]
 	for i := uint64(0); i < MaxConsecutiveConnectionAttempts; i++ {
@@ -592,7 +592,7 @@ func TestSharedSticky_NewExtensionSessionIsNotClaimedToAPrimaryWhoseExtensionURL
 // never seen, during that outage. With no primary up there is nothing to claim, so the request is
 // served by backup, unpinned, and the registry gains nothing a later request could be held to
 // (TestSharedSticky_NoPrimaryToClaimServesFromBackupUnpinned).
-func requireNewSessionServedByBackupUnclaimed(t *testing.T, csm *ConsumerSessionManager, store *fakeSharedSticky, stickyID string) {
+func requireNewSessionServedByBackupUnclaimed(t *testing.T, csm *SessionManager, store *fakeSharedSticky, stickyID string) {
 	t.Helper()
 	sessions, err := csm.GetSessions(context.Background(), 1, cuForFirstRequest, NewUsedProviders(nil), servicedBlockNumber, "", nil, common.NO_STATE, 0, stickyID, "")
 	require.NoError(t, err, "a new sticky session must ride out the primary outage on backup, as plain traffic does")

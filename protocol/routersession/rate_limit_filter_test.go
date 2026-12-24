@@ -10,21 +10,21 @@ import (
 )
 
 // filterFixture pairs providers "a", "b" and "c", each with one url "url-<name>".
-func filterFixture(t *testing.T) (*ConsumerSessionManager, *holdoff.Registry, *time.Time) {
+func filterFixture(t *testing.T) (*SessionManager, *holdoff.Registry, *time.Time) {
 	t.Helper()
 	now := time.Date(2026, 8, 20, 12, 0, 0, 0, time.UTC)
 	reg := holdoff.NewRegistryWithClock(func() time.Time { return now })
-	pairing := map[string]*ConsumerSessionsWithProvider{}
+	pairing := map[string]*ProviderSessions{}
 	for _, name := range []string{"a", "b", "c"} {
-		pairing[name] = NewConsumerSessionWithProvider(name, []*Endpoint{{NetworkAddress: "url-" + name, Enabled: true}}, 999999, 1, 1)
+		pairing[name] = NewProviderSessions(name, []*Endpoint{{NetworkAddress: "url-" + name, Enabled: true}}, 999999, 1, 1)
 	}
-	csm := &ConsumerSessionManager{rateLimitHoldoff: reg, pairing: pairing}
+	csm := &SessionManager{rateLimitHoldoff: reg, pairing: pairing}
 	return csm, reg, &now
 }
 
 // holdOffProvider records a 429 under every url of the provider at address, as the relay path
 // records one per url it dialed: a provider is held only while each of its urls is (MAG-4732).
-func holdOffProvider(csm *ConsumerSessionManager, address string, retryAfter time.Duration) {
+func holdOffProvider(csm *SessionManager, address string, retryAfter time.Duration) {
 	for _, endpoint := range csm.providerByAddress(address).Endpoints {
 		csm.rateLimitHoldoff.RecordRateLimit(csm.holdoffKey(address), endpoint.NetworkAddress, retryAfter)
 	}
@@ -37,7 +37,7 @@ func TestFilterRateLimitedProviders_NoHoldsPassesThrough(t *testing.T) {
 }
 
 func TestFilterRateLimitedProviders_NilRegistryPassesThrough(t *testing.T) {
-	csm := &ConsumerSessionManager{}
+	csm := &SessionManager{}
 	in := []string{"a", "b"}
 	require.Equal(t, in, csm.filterRateLimitedProviders(context.Background(), in, nil, "", nil, nil))
 }

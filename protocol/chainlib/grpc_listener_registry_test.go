@@ -137,7 +137,7 @@ func TestGrpcListenerParsesBlockWithoutRelaying(t *testing.T) {
 
 	t.Run("snapshot source parses the height", func(t *testing.T) {
 		apip := blockByHeightParser()
-		apip.setupForConsumer(filesSource{files})
+		apip.setupForListener(filesSource{files})
 		for range 3 {
 			require.Equal(t, int64(height), requestedBlock(t, apip))
 		}
@@ -145,7 +145,7 @@ func TestGrpcListenerParsesBlockWithoutRelaying(t *testing.T) {
 
 	t.Run("without a source the block is not parsed", func(t *testing.T) {
 		apip := blockByHeightParser()
-		apip.setupForConsumer(nil)
+		apip.setupForListener(nil)
 		for range 3 {
 			require.Equal(t, spectypes.NOT_APPLICABLE, requestedBlock(t, apip))
 		}
@@ -157,7 +157,7 @@ func TestGrpcListenerParsesBlockWithoutRelaying(t *testing.T) {
 	t.Run("a snapshot still being taken is not waited for", func(t *testing.T) {
 		source := &pendingSource{files: files}
 		apip := blockByHeightParser()
-		apip.setupForConsumer(source)
+		apip.setupForListener(source)
 
 		started := time.Now()
 		require.Equal(t, spectypes.NOT_APPLICABLE, requestedBlock(t, apip))

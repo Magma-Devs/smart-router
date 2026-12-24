@@ -139,7 +139,7 @@ func (r restRouterReply) failedRelayReply(guid string) failedRelayReply {
 // restFailedRelayReply is the REST listener's reply to a request that failed with err: a refusal of
 // the request (restRefusal), a node's answer forwarded as it came, or the router's own reply
 // (restRouterReplyFor).
-func restFailedRelayReply(relayResult *common.RelayResult, err error, guid string, _ []byte, _ bool, logger *metrics.RPCConsumerLogs) failedRelayReply {
+func restFailedRelayReply(relayResult *common.RelayResult, err error, guid string, _ []byte, _ bool, logger *metrics.RPCLogs) failedRelayReply {
 	if _, refused := restRefusal(err); !refused {
 		// The router's log line for the failure, under the request's guid: the reply names none of err.
 		logger.GetUniqueGuidResponseForError(err, guid)
@@ -438,7 +438,7 @@ func sendRESTRouterReply(fiberCtx *fiber.Ctx, guid string, reply restRouterReply
 //     status, REQUEST_REFUSED.
 //   - Anything else: ROUTER_FAULT, 500, a 5xx of the framework's included (its 502 for a network
 //     error reading the request): ROUTER_FAULT is always 500, and 502 is NO_PROVIDER_ANSWER's.
-func restFrameworkErrorHandler(cmdFlags common.ConsumerCmdFlags, chainID string) fiber.ErrorHandler {
+func restFrameworkErrorHandler(cmdFlags common.CmdFlags, chainID string) fiber.ErrorHandler {
 	return func(fiberCtx *fiber.Ctx, err error) error {
 		guid := strconv.FormatUint(utils.GenerateUniqueIdentifier(), 10)
 		reply := restFrameworkErrorReply(fiberCtx, err)
@@ -482,7 +482,7 @@ func restFrameworkErrorReply(fiberCtx *fiber.Ctx, err error) restRouterReply {
 // middleware or route runs: the refusal the parser gives the method on the path (methodRefusal), a
 // 405 with Allow, the path's 400, or the 400 of a spec that serves nothing; without the parser, 400.
 // Each carries Router-Guid and the CORS headers, and no provider is asked.
-func refuseUnknownMethods(app *fiber.App, cmdFlags common.ConsumerCmdFlags, chainID string, methodRefusal func(method, path string) error) {
+func refuseUnknownMethods(app *fiber.App, cmdFlags common.CmdFlags, chainID string, methodRefusal func(method, path string) error) {
 	known := make(map[string]struct{}, len(app.Config().RequestMethods))
 	for _, method := range app.Config().RequestMethods {
 		known[method] = struct{}{}

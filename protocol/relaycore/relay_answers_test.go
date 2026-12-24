@@ -54,7 +54,7 @@ func newRecordedWriteProcessor(t *testing.T, guid uint64, providers ...string) *
 	lockCtx, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
 	defer cancel()
 	require.Nil(t, usedProviders.TryLockSelection(lockCtx))
-	sessions := routersession.ConsumerSessionsMap{}
+	sessions := routersession.SessionsMap{}
 	for _, provider := range providers {
 		sessions[provider] = &routersession.SessionInfo{}
 	}

@@ -160,7 +160,7 @@ func TestCreateSmartRouterEndpoint_XRPLWebSocketURLPassesBootAndTracksTheHead(t 
 	rpsr.reverifyInputs = make(map[string]*chainReverifyInputs)
 	endpoint := &routersession.RPCEndpoint{ChainID: "XRPT", ApiInterface: spectypes.APIInterfaceJsonRPC, NetworkAddress: "127.0.0.1:0"}
 	metricsManager := metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{})
-	logs, err := metrics.NewRPCConsumerLogs(metricsManager, nil, nil)
+	logs, err := metrics.NewRPCLogs(metricsManager, nil, nil)
 	require.NoError(t, err)
 	httpURL := node.URL
 	wsURL := "ws" + strings.TrimPrefix(node.URL, "http")
@@ -171,7 +171,7 @@ func TestCreateSmartRouterEndpoint_XRPLWebSocketURLPassesBootAndTracksTheHead(t 
 	options := &rpcSmartRouterStartOptions{
 		rpcEndpoints:        []*routersession.RPCEndpoint{endpoint},
 		strategy:            provideroptimizer.StrategyBalanced,
-		cmdFlags:            commonlib.ConsumerCmdFlags{StaticSpecPaths: []string{specPath}},
+		cmdFlags:            commonlib.CmdFlags{StaticSpecPaths: []string{specPath}},
 		staticProvidersList: []*routersession.RPCStaticProviderEndpoint{provider},
 	}
 	require.NoError(t, rpsr.CreateSmartRouterEndpoint(ctx, endpoint, make(chan error, 1), &commonlib.SafeSyncMap[string, *provideroptimizer.ProviderOptimizer]{},

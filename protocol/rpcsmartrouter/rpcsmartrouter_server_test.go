@@ -997,7 +997,7 @@ func cvRequestCounter(t *testing.T, name, method string) float64 {
 func TestCrossValidationFailFast_EmitsRequestFailedMetrics(t *testing.T) {
 	mm := metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{})
 	require.NotNil(t, mm)
-	logs, err := metrics.NewRPCConsumerLogs(mm, nil, nil)
+	logs, err := metrics.NewRPCLogs(mm, nil, nil)
 	require.NoError(t, err)
 	srv := &RPCSmartRouterServer{
 		rpcSmartRouterLogs: logs,
@@ -2247,7 +2247,7 @@ func TestWaitForPairingContextCancellation(t *testing.T) {
 			defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 
 			rpcss := &RPCSmartRouterServer{
-				sessionManager: &routersession.ConsumerSessionManager{},
+				sessionManager: &routersession.SessionManager{},
 				listenEndpoint: &routersession.RPCEndpoint{ChainID: "test-chain", ApiInterface: "jsonrpc"},
 			}
 
@@ -2281,7 +2281,7 @@ func TestWaitForPairingRapidStartStop(t *testing.T) {
 	// Run 50 rapid start/stop cycles
 	for i := 0; i < 50; i++ {
 		rpcss := &RPCSmartRouterServer{
-			sessionManager: &routersession.ConsumerSessionManager{},
+			sessionManager: &routersession.SessionManager{},
 		}
 
 		ctx, cancel := context.WithCancel(context.Background())
@@ -2317,7 +2317,7 @@ func TestWaitForPairingLongWait(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 
 	rpcss := &RPCSmartRouterServer{
-		sessionManager: &routersession.ConsumerSessionManager{},
+		sessionManager: &routersession.SessionManager{},
 		listenEndpoint: &routersession.RPCEndpoint{ChainID: "test-chain", ApiInterface: "jsonrpc"},
 	}
 
@@ -2364,7 +2364,7 @@ func TestWaitForPairingConcurrentCalls(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			rpcss := &RPCSmartRouterServer{
-				sessionManager: &routersession.ConsumerSessionManager{},
+				sessionManager: &routersession.SessionManager{},
 			}
 			rpcss.waitForPairing(ctx)
 		}()
@@ -2778,7 +2778,7 @@ func TestFilterEndpointsByConsistency_ReturnsFailedSessions(t *testing.T) {
 	endpointtip.Default().Reset()
 
 	t.Run("all sessions valid - no failed sessions", func(t *testing.T) {
-		userData := common.UserData{DappId: "test", ConsumerIp: "1.2.3.4"}
+		userData := common.UserData{DappId: "test", ClientIp: "1.2.3.4"}
 		// Topic C C-G: the consistency reference is the chain tip, not a per-user seenBlock.
 		chainTip := seedChainTip(100)
 
@@ -2788,9 +2788,9 @@ func TestFilterEndpointsByConsistency_ReturnsFailedSessions(t *testing.T) {
 		endpoint := &routersession.Endpoint{NetworkAddress: "http://ep1:8545"}
 		seedEndpointTip("ETH1", "jsonrpc", "http://ep1:8545", 100)
 
-		sessions := routersession.ConsumerSessionsMap{
+		sessions := routersession.SessionsMap{
 			"http://ep1:8545": &routersession.SessionInfo{
-				Session: &routersession.SingleConsumerSession{
+				Session: &routersession.SingleSession{
 					Connection: &routersession.DirectRPCSessionConnection{
 						Endpoint: endpoint,
 					},
@@ -2817,7 +2817,7 @@ func TestFilterEndpointsByConsistency_ReturnsFailedSessions(t *testing.T) {
 	})
 
 	t.Run("some sessions fail - split into valid and failed", func(t *testing.T) {
-		userData := common.UserData{DappId: "test", ConsumerIp: "1.2.3.4"}
+		userData := common.UserData{DappId: "test", ClientIp: "1.2.3.4"}
 		// Topic C C-G: the consistency reference is the chain tip, not a per-user seenBlock.
 		chainTip := seedChainTip(200)
 
@@ -2832,16 +2832,16 @@ func TestFilterEndpointsByConsistency_ReturnsFailedSessions(t *testing.T) {
 		staleEndpoint := &routersession.Endpoint{NetworkAddress: "http://stale:8545"}
 		seedEndpointTip("ETH1", "jsonrpc", "http://stale:8545", 100)
 
-		sessions := routersession.ConsumerSessionsMap{
+		sessions := routersession.SessionsMap{
 			"http://synced:8545": &routersession.SessionInfo{
-				Session: &routersession.SingleConsumerSession{
+				Session: &routersession.SingleSession{
 					Connection: &routersession.DirectRPCSessionConnection{
 						Endpoint: syncedEndpoint,
 					},
 				},
 			},
 			"http://stale:8545": &routersession.SessionInfo{
-				Session: &routersession.SingleConsumerSession{
+				Session: &routersession.SingleSession{
 					Connection: &routersession.DirectRPCSessionConnection{
 						Endpoint: staleEndpoint,
 					},
@@ -2870,7 +2870,7 @@ func TestFilterEndpointsByConsistency_ReturnsFailedSessions(t *testing.T) {
 	})
 
 	t.Run("all sessions fail - returns error and all failed", func(t *testing.T) {
-		userData := common.UserData{DappId: "test", ConsumerIp: "1.2.3.4"}
+		userData := common.UserData{DappId: "test", ClientIp: "1.2.3.4"}
 		// Topic C C-G: the consistency reference is the chain tip, not a per-user seenBlock.
 		chainTip := seedChainTip(200)
 
@@ -2883,16 +2883,16 @@ func TestFilterEndpointsByConsistency_ReturnsFailedSessions(t *testing.T) {
 		staleEndpoint2 := &routersession.Endpoint{NetworkAddress: "http://stale2:8545"}
 		seedEndpointTip("ETH1", "jsonrpc", "http://stale2:8545", 50)
 
-		sessions := routersession.ConsumerSessionsMap{
+		sessions := routersession.SessionsMap{
 			"http://stale1:8545": &routersession.SessionInfo{
-				Session: &routersession.SingleConsumerSession{
+				Session: &routersession.SingleSession{
 					Connection: &routersession.DirectRPCSessionConnection{
 						Endpoint: staleEndpoint1,
 					},
 				},
 			},
 			"http://stale2:8545": &routersession.SessionInfo{
-				Session: &routersession.SingleConsumerSession{
+				Session: &routersession.SingleSession{
 					Connection: &routersession.DirectRPCSessionConnection{
 						Endpoint: staleEndpoint2,
 					},
@@ -2929,9 +2929,9 @@ func TestFilterEndpointsByConsistency_ReturnsFailedSessions(t *testing.T) {
 		endpoint := &routersession.Endpoint{NetworkAddress: "http://ep1:8545"}
 		seedEndpointTip("ETH1", "jsonrpc", "http://ep1:8545", 100)
 
-		sessions := routersession.ConsumerSessionsMap{
+		sessions := routersession.SessionsMap{
 			"http://ep1:8545": &routersession.SessionInfo{
-				Session: &routersession.SingleConsumerSession{
+				Session: &routersession.SingleSession{
 					Connection: &routersession.DirectRPCSessionConnection{
 						Endpoint: endpoint,
 					},
@@ -2947,7 +2947,7 @@ func TestFilterEndpointsByConsistency_ReturnsFailedSessions(t *testing.T) {
 		protocolMsg := &MockProtocolMessage{
 			api:            &spectypes.Api{Name: "eth_getBalance"},
 			requestedBlock: spectypes.LATEST_BLOCK,
-			userData:       common.UserData{DappId: "new-user", ConsumerIp: "5.6.7.8"},
+			userData:       common.UserData{DappId: "new-user", ClientIp: "5.6.7.8"},
 		}
 
 		valid, failed, err := rpcss.filterEndpointsByConsistency(ctx, sessions, protocolMsg)
@@ -2957,9 +2957,9 @@ func TestFilterEndpointsByConsistency_ReturnsFailedSessions(t *testing.T) {
 	})
 
 	t.Run("no config - skip validation, return all as valid", func(t *testing.T) {
-		sessions := routersession.ConsumerSessionsMap{
+		sessions := routersession.SessionsMap{
 			"http://ep1:8545": &routersession.SessionInfo{
-				Session: &routersession.SingleConsumerSession{},
+				Session: &routersession.SingleSession{},
 			},
 		}
 
@@ -2979,7 +2979,7 @@ func TestFilterEndpointsByConsistency_ReturnsFailedSessions(t *testing.T) {
 	})
 
 	t.Run("endpoint with no block data - allowed through (first relay)", func(t *testing.T) {
-		userData := common.UserData{DappId: "test", ConsumerIp: "1.2.3.4"}
+		userData := common.UserData{DappId: "test", ClientIp: "1.2.3.4"}
 		// Topic C C-G: the consistency reference is the chain tip, not a per-user seenBlock.
 		chainTip := seedChainTip(200)
 
@@ -2988,9 +2988,9 @@ func TestFilterEndpointsByConsistency_ReturnsFailedSessions(t *testing.T) {
 		// Endpoint has no block data yet (LatestBlock == 0)
 		newEndpoint := &routersession.Endpoint{NetworkAddress: "http://new:8545"}
 
-		sessions := routersession.ConsumerSessionsMap{
+		sessions := routersession.SessionsMap{
 			"http://new:8545": &routersession.SessionInfo{
-				Session: &routersession.SingleConsumerSession{
+				Session: &routersession.SingleSession{
 					Connection: &routersession.DirectRPCSessionConnection{
 						Endpoint: newEndpoint,
 					},
@@ -3018,7 +3018,7 @@ func TestFilterEndpointsByConsistency_ReturnsFailedSessions(t *testing.T) {
 	})
 
 	t.Run("historical block request - skip validation", func(t *testing.T) {
-		userData := common.UserData{DappId: "test", ConsumerIp: "1.2.3.4"}
+		userData := common.UserData{DappId: "test", ClientIp: "1.2.3.4"}
 		// Topic C C-G: the consistency reference is the chain tip, not a per-user seenBlock.
 		chainTip := seedChainTip(200)
 
@@ -3027,9 +3027,9 @@ func TestFilterEndpointsByConsistency_ReturnsFailedSessions(t *testing.T) {
 		staleEndpoint := &routersession.Endpoint{NetworkAddress: "http://stale:8545"}
 		seedEndpointTip("ETH1", "jsonrpc", "http://stale:8545", 50) // very stale
 
-		sessions := routersession.ConsumerSessionsMap{
+		sessions := routersession.SessionsMap{
 			"http://stale:8545": &routersession.SessionInfo{
-				Session: &routersession.SingleConsumerSession{
+				Session: &routersession.SingleSession{
 					Connection: &routersession.DirectRPCSessionConnection{
 						Endpoint: staleEndpoint,
 					},
@@ -3065,7 +3065,7 @@ func TestSendRelayTaskWithConsistencyFallback(t *testing.T) {
 		usedProviders.AddUnwantedAddresses("transport-failure", routerKey)
 
 		reject := func(provider string) {
-			state.recordRejected(routersession.ConsumerSessionsMap{
+			state.recordRejected(routersession.SessionsMap{
 				provider: &routersession.SessionInfo{},
 			})
 			usedProviders.AddUnwantedAddresses(provider, routerKey)
@@ -3119,7 +3119,7 @@ func TestSendRelayTaskWithConsistencyFallback(t *testing.T) {
 			func() error {
 				attempts++
 				if attempts == 1 {
-					state.recordRejected(routersession.ConsumerSessionsMap{"stale": &routersession.SessionInfo{}})
+					state.recordRejected(routersession.SessionsMap{"stale": &routersession.SessionInfo{}})
 					usedProviders.AddUnwantedAddresses("stale", routerKey)
 					return routersession.ConsistencyPreValidationError
 				}
@@ -3144,7 +3144,7 @@ func TestSendRelayTaskWithConsistencyFallback(t *testing.T) {
 			func() error {
 				attempts++
 				if attempts == 1 {
-					state.recordRejected(routersession.ConsumerSessionsMap{"stale": &routersession.SessionInfo{}})
+					state.recordRejected(routersession.SessionsMap{"stale": &routersession.SessionInfo{}})
 					usedProviders.AddUnwantedAddresses("stale", routerKey)
 					return routersession.ConsistencyPreValidationError
 				}
@@ -3177,14 +3177,14 @@ func TestSendRelayTaskWithConsistencyFallback(t *testing.T) {
 func TestPromoteConsistencyFallback(t *testing.T) {
 	state := newConsistencyFallbackState()
 	usedProviders := routersession.NewUsedProviders(nil)
-	state.recordRejected(routersession.ConsumerSessionsMap{
+	state.recordRejected(routersession.SessionsMap{
 		"previously-rejected": &routersession.SessionInfo{},
 	})
 	usedProviders.AddUnwantedAddresses("previously-rejected", routersession.NewRouterKey(nil))
 	_, activated := state.activate(usedProviders)
 	require.True(t, activated)
 
-	failed := routersession.ConsumerSessionsMap{
+	failed := routersession.SessionsMap{
 		"previously-rejected": &routersession.SessionInfo{},
 		"new-stale-provider":  &routersession.SessionInfo{},
 	}
@@ -3287,7 +3287,7 @@ func TestSendRelayToDirectEndpoints_CrossValidationGuardReleasesAllSessions(t *t
 	// Topic C C-G: the reference is the chain tip, so this test MUST wire a ChainState (below) —
 	// without one the tip is 0, consistency skips validation entirely, all 3 sessions survive, and
 	// the cross-validation guard this test exists to exercise never fires.
-	userData := common.UserData{DappId: "test", ConsumerIp: "1.2.3.4"}
+	userData := common.UserData{DappId: "test", ClientIp: "1.2.3.4"}
 	chainTip := seedChainTip(200)
 
 	// Tips live in the shared endpointtip store, keyed COSMOSHUB|rest|url (matching the rpcss
@@ -3300,13 +3300,13 @@ func TestSendRelayToDirectEndpoints_CrossValidationGuardReleasesAllSessions(t *t
 	staleEp2 := &routersession.Endpoint{NetworkAddress: "http://stale2:8545"}
 	seedEndpointTip("COSMOSHUB", "rest", "http://stale2:8545", 50)
 
-	mkSession := func(addr string, ep *routersession.Endpoint) *routersession.SingleConsumerSession {
-		return &routersession.SingleConsumerSession{
+	mkSession := func(addr string, ep *routersession.Endpoint) *routersession.SingleSession {
+		return &routersession.SingleSession{
 			// Parent.Endpoints[0] is read by the QoS metrics path inside
-			// OnSessionFailure (consumer_session_manager.go:1807); leaving the
+			// OnSessionFailure (session_manager.go:1807); leaving the
 			// slice empty panics. The endpoint identity doesn't matter here —
 			// only the indexing has to succeed.
-			Parent:     &routersession.ConsumerSessionsWithProvider{PublicAddress: addr, Endpoints: []*routersession.Endpoint{ep}},
+			Parent:     &routersession.ProviderSessions{PublicAddress: addr, Endpoints: []*routersession.Endpoint{ep}},
 			Connection: &routersession.DirectRPCSessionConnection{Endpoint: ep},
 			QoSManager: qos.NewQoSManager(),
 		}
@@ -3314,7 +3314,7 @@ func TestSendRelayToDirectEndpoints_CrossValidationGuardReleasesAllSessions(t *t
 	sess1 := mkSession("provider@provider1", syncedEp)
 	sess2 := mkSession("provider@provider2", staleEp1)
 	sess3 := mkSession("provider@provider3", staleEp2)
-	for _, s := range []*routersession.SingleConsumerSession{sess1, sess2, sess3} {
+	for _, s := range []*routersession.SingleSession{sess1, sess2, sess3} {
 		_, ok := s.TryUseSession()
 		require.True(t, ok, "test setup: failed to lock session")
 	}
@@ -3322,7 +3322,7 @@ func TestSendRelayToDirectEndpoints_CrossValidationGuardReleasesAllSessions(t *t
 	// Mimic GetSessions: AddUsed registers all 3 in UsedProviders; SetUsageForSession
 	// wires each session back to UsedProviders so Free(nil) calls RemoveUsed correctly.
 	usedProviders := routersession.NewUsedProviders(nil)
-	sessionsMap := routersession.ConsumerSessionsMap{
+	sessionsMap := routersession.SessionsMap{
 		"provider@provider1": &routersession.SessionInfo{Session: sess1},
 		"provider@provider2": &routersession.SessionInfo{Session: sess2},
 		"provider@provider3": &routersession.SessionInfo{Session: sess3},
@@ -3346,7 +3346,7 @@ func TestSendRelayToDirectEndpoints_CrossValidationGuardReleasesAllSessions(t *t
 	// Real session manager — OnSessionFailure runs against it for the 2 dropped sessions.
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: "COSMOSHUB", ApiInterface: "rest"}
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "COSMOSHUB")
-	sessionManager := routersession.NewConsumerSessionManager(
+	sessionManager := routersession.NewSessionManager(
 		rpcEndpoint, optimizer, nil, "test-router",
 		routersession.NewActiveSubscriptionProvidersStorage())
 
@@ -3491,7 +3491,7 @@ func TestFilterEndpointsByConsistency_SolanaSlotVsBlockHeightUnitMismatch(t *tes
 	)
 	require.Equal(t, expectedBlockGap, seenSlot-blockHeightTip, "guard: incident magnitudes are consistent")
 
-	userData := common.UserData{DappId: "test", ConsumerIp: "1.2.3.4"}
+	userData := common.UserData{DappId: "test", ClientIp: "1.2.3.4"}
 	config := relaycore.DefaultConsistencyValidationConfig()
 	protocolMsg := &MockProtocolMessage{
 		api:            &spectypes.Api{Name: "getLatestBlockhash"},
@@ -3517,14 +3517,14 @@ func TestFilterEndpointsByConsistency_SolanaSlotVsBlockHeightUnitMismatch(t *tes
 		// Per-endpoint tip now lives in the shared endpointtip store (keyed chain|api|url),
 		// read by filterEndpointsByConsistency in place of the removed Endpoint.LatestBlock.
 		seedEndpointTip(chainID, apiInterface, addr, latest)
-		return &routersession.SessionInfo{Session: &routersession.SingleConsumerSession{
+		return &routersession.SessionInfo{Session: &routersession.SingleSession{
 			Connection: &routersession.DirectRPCSessionConnection{Endpoint: ep},
 		}}
 	}
 
 	t.Run("slot tip (fixed) is in sync -> endpoint valid", func(t *testing.T) {
 		rpcss := newServer()
-		sessions := routersession.ConsumerSessionsMap{
+		sessions := routersession.SessionsMap{
 			"http://slot:8899": endpointSession("http://slot:8899", slotTip),
 		}
 		valid, failed, err := rpcss.filterEndpointsByConsistency(ctx, sessions, protocolMsg)
@@ -3535,7 +3535,7 @@ func TestFilterEndpointsByConsistency_SolanaSlotVsBlockHeightUnitMismatch(t *tes
 
 	t.Run("block-height tip (regression) looks ~21M behind -> filtered, no pairings", func(t *testing.T) {
 		rpcss := newServer()
-		sessions := routersession.ConsumerSessionsMap{
+		sessions := routersession.SessionsMap{
 			"http://blockheight:8899": endpointSession("http://blockheight:8899", blockHeightTip),
 		}
 		valid, failed, err := rpcss.filterEndpointsByConsistency(ctx, sessions, protocolMsg)
@@ -3546,7 +3546,7 @@ func TestFilterEndpointsByConsistency_SolanaSlotVsBlockHeightUnitMismatch(t *tes
 
 	t.Run("mixed fleet -> only the slot tip survives", func(t *testing.T) {
 		rpcss := newServer()
-		sessions := routersession.ConsumerSessionsMap{
+		sessions := routersession.SessionsMap{
 			"http://slot:8899":        endpointSession("http://slot:8899", slotTip),
 			"http://blockheight:8899": endpointSession("http://blockheight:8899", blockHeightTip),
 		}
@@ -3807,9 +3807,9 @@ func TestCacheTierHeaders(t *testing.T) {
 // filterEndpointsByConsistency is filterEndpointsByConsistencyWithLag without each failed endpoint's lag.
 func (rpcss *RPCSmartRouterServer) filterEndpointsByConsistency(
 	ctx context.Context,
-	sessions routersession.ConsumerSessionsMap,
+	sessions routersession.SessionsMap,
 	protocolMessage chainlib.ProtocolMessage,
-) (validSessions routersession.ConsumerSessionsMap, failedSessions routersession.ConsumerSessionsMap, filterErr error) {
+) (validSessions routersession.SessionsMap, failedSessions routersession.SessionsMap, filterErr error) {
 	validSessions, failedSessions, _, filterErr = rpcss.filterEndpointsByConsistencyWithLag(ctx, sessions, protocolMessage)
 	return validSessions, failedSessions, filterErr
 }

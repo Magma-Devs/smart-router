@@ -44,21 +44,21 @@ func TestListeners_KeepNoHeaderPastTheRequest(t *testing.T) {
 		rand.InitRandomSeed()
 	}
 	jsonBody := `{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}`
-	newJsonRPC := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCConsumerLogs) ChainListener {
+	newJsonRPC := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCLogs) ChainListener {
 		return NewJrpcChainListener(ctx, endpoint, relay, alwaysHealthyReporter{}, logger, nil, nil)
 	}
-	newRest := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCConsumerLogs) ChainListener {
+	newRest := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCLogs) ChainListener {
 		return NewRestChainListener(ctx, endpoint, relay, alwaysHealthyReporter{}, logger)
 	}
-	newTendermint := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCConsumerLogs) ChainListener {
+	newTendermint := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCLogs) ChainListener {
 		return NewTendermintRpcChainListener(ctx, endpoint, relay, alwaysHealthyReporter{}, logger, nil, nil)
 	}
-	newGraphQL := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCConsumerLogs) ChainListener {
+	newGraphQL := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCLogs) ChainListener {
 		return NewGraphQLChainListener(ctx, endpoint, relay, alwaysHealthyReporter{}, logger)
 	}
 	for _, tc := range []struct {
 		name, apiInterface, method, path, body string
-		newListener                            func(context.Context, *routersession.RPCEndpoint, RelaySender, *metrics.RPCConsumerLogs) ChainListener
+		newListener                            func(context.Context, *routersession.RPCEndpoint, RelaySender, *metrics.RPCLogs) ChainListener
 	}{
 		{"jsonrpc POST", spectypes.APIInterfaceJsonRPC, http.MethodPost, "/", jsonBody, newJsonRPC},
 		{"rest POST", spectypes.APIInterfaceRest, http.MethodPost, "/cosmos/tx/v1beta1/simulate", "{}", newRest},
@@ -71,7 +71,7 @@ func TestListeners_KeepNoHeaderPastTheRequest(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+			logger, err := metrics.NewRPCLogs(nil, nil, nil)
 			require.NoError(t, err)
 			relay := &recordingRelaySender{send: answering(jsonRPCResultReply)}
 			listener := tc.newListener(ctx, &routersession.RPCEndpoint{
@@ -80,7 +80,7 @@ func TestListeners_KeepNoHeaderPastTheRequest(t *testing.T) {
 				ApiInterface:    tc.apiInterface,
 				HealthCheckPath: common.DEFAULT_HEALTH_PATH,
 			}, relay, logger)
-			go listener.Serve(ctx, common.ConsumerCmdFlags{})
+			go listener.Serve(ctx, common.CmdFlags{})
 			addr := ""
 			for deadline := time.Now().Add(3 * time.Second); addr == "" && time.Now().Before(deadline); {
 				if addr = listener.GetListeningAddress(); addr == "" {

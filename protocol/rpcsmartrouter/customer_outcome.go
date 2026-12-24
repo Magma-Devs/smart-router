@@ -72,7 +72,7 @@ func outcomeOf(outcome metrics.RequestOutcome) customerOutcome {
 }
 
 // stamp sets the outcome on the request's analytics, which the listener hands to the metrics once
-// the reply is sent (RPCConsumerLogs.AddMetricFor*). The zero outcome stamps nothing.
+// the reply is sent (RPCLogs.AddMetricFor*). The zero outcome stamps nothing.
 func (o customerOutcome) stamp(analytics *metrics.RelayMetrics) {
 	if analytics == nil || o.outcome == "" {
 		return

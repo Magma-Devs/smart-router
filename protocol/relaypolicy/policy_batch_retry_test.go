@@ -60,7 +60,7 @@ func batchRelayProcessor(t *testing.T) (*relaycore.RelayProcessor, chainlib.Prot
 	lockCtx, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
 	defer cancel()
 	require.Nil(t, usedProviders.TryLockSelection(lockCtx))
-	usedProviders.AddUsed(routersession.ConsumerSessionsMap{batchTestProvider: &routersession.SessionInfo{}}, nil)
+	usedProviders.AddUsed(routersession.SessionsMap{batchTestProvider: &routersession.SessionInfo{}}, nil)
 
 	stateMachine := &batchStateMachine{protocolMessage: protocolMessage, usedProviders: usedProviders}
 	metrics := &relaycoretest.RelayProcessorMetricsMock{ChainID: "ETH1", APIInterface: spectypes.APIInterfaceJsonRPC}

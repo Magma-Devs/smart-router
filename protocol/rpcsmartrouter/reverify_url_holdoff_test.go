@@ -113,7 +113,7 @@ func TestApplyReverification_AHeldURLIsNotAskedAndItsSiblingIs(t *testing.T) {
 		admissionFor:               admissions.admissionFor,
 		rateLimitHoldoff:           holdoffs,
 	}
-	active := map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeSession(provider.Name)}
+	active := map[uint64]*routersession.ProviderSessions{0: makeSession(provider.Name)}
 
 	next, demoted, _ := probeAndApplyReverification(t.Context(), inputs, active, reverifyTierStatic, 100)
 	require.Contains(t, collectNames(next), provider.Name)
@@ -146,7 +146,7 @@ func TestApplyReverification_EveryURLHeldSkipsThePass(t *testing.T) {
 		admissionFor:               admissions.admissionFor,
 		rateLimitHoldoff:           holdoffs,
 	}
-	active := map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeSession(provider.Name)}
+	active := map[uint64]*routersession.ProviderSessions{0: makeSession(provider.Name)}
 
 	next, demoted, _ := probeAndApplyReverification(t.Context(), inputs, active, reverifyTierStatic, 100)
 	require.Contains(t, collectNames(next), provider.Name, "a skipped pass is inconclusive")
@@ -184,7 +184,7 @@ func TestApplyReverification_ARecoveredURLComesBackWhileItsSiblingIsHeld(t *test
 		admissionFor:               admissions.admissionFor,
 		rateLimitHoldoff:           holdoffs,
 	}
-	active := map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeSession(provider.Name)}
+	active := map[uint64]*routersession.ProviderSessions{0: makeSession(provider.Name)}
 
 	askedAtBoot := len(up.methods("http", "/a/"+upArchive))
 	_, _, promoted := probeAndApplyReverification(t.Context(), inputs, active, reverifyTierStatic, 100)
@@ -224,7 +224,7 @@ func TestApplyReverification_AHeldURLKeepsItsAddonRefusals(t *testing.T) {
 		admissionFor:               admissions.admissionFor,
 		rateLimitHoldoff:           holdoffs,
 	}
-	active := map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeSession(provider.Name)}
+	active := map[uint64]*routersession.ProviderSessions{0: makeSession(provider.Name)}
 
 	askedAtBoot := len(up.methods("http", "/b/"+upPruned))
 	probeAndApplyReverification(t.Context(), inputs, active, reverifyTierStatic, 100)

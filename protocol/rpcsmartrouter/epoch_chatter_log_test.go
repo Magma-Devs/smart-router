@@ -37,7 +37,7 @@ func levelsWrittenAt(t *testing.T, level string, fn func()) map[string]string {
 func TestEpoch_WritesNoProgressLinesAtInfo(t *testing.T) {
 	t.Run("updateEpoch", func(t *testing.T) {
 		rig := newReverifyTestRig(t, "SMARTROUTER_EPOCH_CHATTER", "127.0.0.1:3480")
-		rig.rpsr.providerSessions[rig.chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeReverifySession("provider@A", 1)}
+		rig.rpsr.providerSessions[rig.chainKey] = map[uint64]*routersession.ProviderSessions{0: makeReverifySession("provider@A", 1)}
 
 		written := levelsWrittenAt(t, "info", func() { rig.rpsr.updateEpoch(context.Background(), 2) })
 
@@ -64,7 +64,7 @@ func TestEpoch_WritesNoProgressLinesAtInfo(t *testing.T) {
 				listenEndpoint:              &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"},
 				endpointChainTrackerManager: monitor,
 			}
-			sessions := map[uint64]*routersession.ConsumerSessionsWithProvider{
+			sessions := map[uint64]*routersession.ProviderSessions{
 				0: {PublicAddress: "provider@A", Endpoints: []*routersession.Endpoint{keptEndpoint}},
 			}
 

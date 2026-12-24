@@ -17,7 +17,7 @@ import (
 // TestRestoreRecoveredProvider_RegularBecomesSelectable: a blocked regular provider is restored to
 // validAddresses (and out of the blocked list) by a probe recovery.
 func TestRestoreRecoveredProvider_RegularBecomesSelectable(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	pairingList := createPairingList("", true)
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, pairingList, nil))
 
@@ -49,7 +49,7 @@ func TestRestoreRecoveredProvider_RegularBecomesSelectable(t *testing.T) {
 // TestRestoreRecoveredProvider_BackupRemovedFromBlocked: a blocked BACKUP provider is removed from
 // blockedBackupProviders by a probe recovery, so it is selectable from the backup tier again.
 func TestRestoreRecoveredProvider_BackupBecomesSelectable(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	backupList := createBackupProviderList(grpcListener)
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, nil, backupList))
 
@@ -60,7 +60,7 @@ func TestRestoreRecoveredProvider_BackupBecomesSelectable(t *testing.T) {
 
 	// Before recovery: not selectable.
 	ignored := &ignoredProviders{providers: make(map[string]struct{}), currentEpoch: firstEpochHeight}
-	_, err := csm.getValidConsumerSessionsWithProviderFromBackupProviderList(
+	_, err := csm.getValidProviderSessionsFromBackupProviderList(
 		context.Background(), 1, ignored, 1, servicedBlockNumber, "", nil, nil, 0, NewUsedProviders(nil),
 	)
 	require.Error(t, err, "precondition: blocked backup is not selectable")
@@ -74,7 +74,7 @@ func TestRestoreRecoveredProvider_BackupBecomesSelectable(t *testing.T) {
 
 	// After recovery: selectable again.
 	ignored = &ignoredProviders{providers: make(map[string]struct{}), currentEpoch: firstEpochHeight}
-	_, err = csm.getValidConsumerSessionsWithProviderFromBackupProviderList(
+	_, err = csm.getValidProviderSessionsFromBackupProviderList(
 		context.Background(), 1, ignored, 1, servicedBlockNumber, "", nil, nil, 0, NewUsedProviders(nil),
 	)
 	require.NoError(t, err, "a recovered backup provider is selectable again without an epoch transition")
@@ -83,7 +83,7 @@ func TestRestoreRecoveredProvider_BackupBecomesSelectable(t *testing.T) {
 // TestRestoreRecoveredProvider_OverlapBothPools: a provider blocked as a regular AND present in the
 // backup-blocked set is restored in BOTH (UpdateAllProviders builds the two pools without dedup).
 func TestRestoreRecoveredProvider_OverlapBothPools(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	pairingList := createPairingList("", true)
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, pairingList, nil))
 
@@ -106,7 +106,7 @@ func TestRestoreRecoveredProvider_OverlapBothPools(t *testing.T) {
 // TestRestoreRecoveredProvider_Idempotent: calling it repeatedly (e.g. several endpoints of one
 // provider recover in the same cycle, or on an already-healthy provider) is a safe no-op.
 func TestRestoreRecoveredProvider_Idempotent(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	pairingList := createPairingList("", true)
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, pairingList, nil))
 

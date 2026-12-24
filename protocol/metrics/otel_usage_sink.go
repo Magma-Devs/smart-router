@@ -182,7 +182,7 @@ func (s *OTelUsageSink) Emit(event RelayUsageEvent) {
 //
 // The sampling cadence (one report per (chain, provider) per
 // OptimizerQosServerSamplingInterval) is set in
-// ConsumerOptimizerQoSClient and is independent of the per-relay flow.
+// OptimizerQoSClient and is independent of the per-relay flow.
 func (s *OTelUsageSink) EmitOptimizerQoS(r OptimizerQoSReportToSend) {
 	if s == nil {
 		return
@@ -193,8 +193,8 @@ func (s *OTelUsageSink) EmitOptimizerQoS(r OptimizerQoSReportToSend) {
 	rec.SetBody(attribute.StringValue("optimizer_qos"))
 	rec.AddAttributes(
 		attribute.String("provider", r.ProviderAddress),
-		attribute.String("consumer_hostname", r.ConsumerHostname),
-		attribute.String("consumer_pub_address", r.ConsumerAddress),
+		attribute.String("consumer_hostname", r.Hostname),
+		attribute.String("consumer_pub_address", r.RouterIdentifier),
 		attribute.String("chain_id", r.ChainId),
 		attribute.Int64("epoch", int64(r.Epoch)),
 		attribute.Int64("entry_index", int64(r.EntryIndex)),

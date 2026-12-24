@@ -58,7 +58,7 @@ func TestBitcoindNotFound_ARetryAfterTheOneMoreProviderFailsIsNotCutOff(t *testi
 		}
 	}
 	dispatch := func(provider string) {
-		usedProviders.AddUsed(routersession.ConsumerSessionsMap{provider: &routersession.SessionInfo{}}, nil)
+		usedProviders.AddUsed(routersession.SessionsMap{provider: &routersession.SessionInfo{}}, nil)
 		relayProcessor.UpdateBatch(nil)
 	}
 	// answer releases the attempt and then hands its result to the processor, in the dispatcher's order.

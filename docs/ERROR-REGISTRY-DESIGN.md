@@ -727,7 +727,7 @@ Log output automatically includes:
 ### Phase 6: Metrics & Observability
 - [x] Verify Prometheus counter `smartrouter_errors_total{code, name, category, retryable}` works end-to-end
 - [x] Update `protocol/metrics/consumer_metrics_manager.go` to use error codes (smartrouter_errors_total auto-fires via LogCodedError — existing incident metrics kept for backwards compat)
-- [x] Update `protocol/metrics/rpcconsumer_logs.go` to use error codes (same — LogCodedError handles it)
+- [x] Update `protocol/metrics/rpc_logs.go` to use error codes (same — LogCodedError handles it)
 - [x] Verify error codes appear in existing dashboards/alerts (smartrouter_errors_total emits all labels needed for dashboards)
 
 ### Phase 7: Refactor — Replace Legacy Errors with RouterError

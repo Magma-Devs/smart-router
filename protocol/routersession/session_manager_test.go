@@ -30,20 +30,20 @@ import (
 )
 
 const (
-	parallelGoRoutines                 = 40
-	numberOfProviders                  = 10
-	numberOfResetsToTest               = 1
-	numberOfAllowedSessionsPerConsumer = 10
-	firstEpochHeight                   = 20
-	secondEpochHeight                  = 40
-	cuForFirstRequest                  = uint64(10)
-	servicedBlockNumber                = int64(30)
-	relayNumberAfterFirstCall          = uint64(1)
-	relayNumberAfterFirstFail          = uint64(1)
-	latestRelayCuAfterDone             = uint64(0)
-	cuSumOnFailure                     = uint64(0)
-	virtualEpoch                       = uint64(1)
-	maxCuForVirtualEpoch               = uint64(200)
+	parallelGoRoutines        = 40
+	numberOfProviders         = 10
+	numberOfResetsToTest      = 1
+	numberOfAllowedSessions   = 10
+	firstEpochHeight          = 20
+	secondEpochHeight         = 40
+	cuForFirstRequest         = uint64(10)
+	servicedBlockNumber       = int64(30)
+	relayNumberAfterFirstCall = uint64(1)
+	relayNumberAfterFirstFail = uint64(1)
+	latestRelayCuAfterDone    = uint64(0)
+	cuSumOnFailure            = uint64(0)
+	virtualEpoch              = uint64(1)
+	maxCuForVirtualEpoch      = uint64(200)
 )
 
 // This variable will hold grpc server address
@@ -72,10 +72,10 @@ func (rpcps *testServer) RelaySubscribe(*pairingtypes.RelayRequest, pairingtypes
 	return utils.FormatError("not implemented", nil)
 }
 
-// Test the basic functionality of the consumerSessionManager
+// Test the basic functionality of the sessionManager
 func TestHappyFlow(t *testing.T) {
 	ctx := context.Background()
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	pairingList := createPairingList("", true)
 	err := csm.UpdateAllProviders(firstEpochHeight, pairingList, nil) // update the providers.
 	require.NoError(t, err)
@@ -105,18 +105,18 @@ func TestHappyFlow(t *testing.T) {
 //  3. ResetEndpointHealth re-enables the endpoints and the very next GetSessions serves again.
 func TestEndpointHealthRecovery(t *testing.T) {
 	ctx := context.Background()
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 
-	mkProvider := func(addr string) *ConsumerSessionsWithProvider {
-		return &ConsumerSessionsWithProvider{
+	mkProvider := func(addr string) *ProviderSessions {
+		return &ProviderSessions{
 			PublicAddress:   addr,
 			Endpoints:       []*Endpoint{{NetworkAddress: grpcListener, Enabled: true, Connections: []*EndpointConnection{}}},
-			Sessions:        map[int64]*SingleConsumerSession{},
+			Sessions:        map[int64]*SingleSession{},
 			MaxComputeUnits: 200,
 			PairingEpoch:    firstEpochHeight,
 		}
 	}
-	pairingList := map[uint64]*ConsumerSessionsWithProvider{
+	pairingList := map[uint64]*ProviderSessions{
 		0: mkProvider("provider@prov0"),
 		1: mkProvider("provider@prov1"),
 		2: mkProvider("provider@prov2"),
@@ -174,11 +174,11 @@ func TestEndpointHealthRecovery(t *testing.T) {
 	require.NoError(t, getSessions(), "ResetEndpointHealth alone must recover: the next GetSessions self-heals the blocked list")
 }
 
-func CreateConsumerSessionManager() *ConsumerSessionManager {
+func CreateSessionManager() *SessionManager {
 	rand.InitRandomSeed()
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, 0, 1, nil, "dontcare")
 	optimizer.SetDeterministicSeed(1234567)
-	return NewConsumerSessionManager(&RPCEndpoint{"stub", "stub", "stub", false, "/"}, optimizer, nil, "provider@test", NewActiveSubscriptionProvidersStorage())
+	return NewSessionManager(&RPCEndpoint{"stub", "stub", "stub", false, "/"}, optimizer, nil, "provider@test", NewActiveSubscriptionProvidersStorage())
 }
 
 func TestMain(m *testing.M) {
@@ -188,7 +188,7 @@ func TestMain(m *testing.M) {
 		fmt.Println("Failed create server", err)
 		os.Exit(-1)
 	}
-	csp := &ConsumerSessionsWithProvider{}
+	csp := &ProviderSessions{}
 	if err := testutil.WaitForServer(func(ctx context.Context) error {
 		_, conn, err := csp.ConnectRawClientWithTimeout(ctx, grpcListener)
 		if err == nil {
@@ -241,8 +241,8 @@ func createGRPCServer(changeListener string, probeDelay time.Duration) (string, 
 
 const providerStr = "provider"
 
-func createPairingList(providerPrefixAddress string, enabled bool) map[uint64]*ConsumerSessionsWithProvider {
-	cswpList := make(map[uint64]*ConsumerSessionsWithProvider, 0)
+func createPairingList(providerPrefixAddress string, enabled bool) map[uint64]*ProviderSessions {
+	cswpList := make(map[uint64]*ProviderSessions, 0)
 	pairingEndpoints := make([]*Endpoint, 1)
 	// we need a grpc server to connect to. so we use the public rpc endpoint for now.
 	pairingEndpoints[0] = &Endpoint{Connections: []*EndpointConnection{}, NetworkAddress: grpcListener, Enabled: enabled, ConnectionRefusals: 0}
@@ -262,10 +262,10 @@ func createPairingList(providerPrefixAddress string, enabled bool) map[uint64]*C
 			endpoints = pairingEndpoints
 		}
 
-		cswpList[uint64(p)] = &ConsumerSessionsWithProvider{
+		cswpList[uint64(p)] = &ProviderSessions{
 			PublicAddress:   providerStr + providerPrefixAddress + strconv.Itoa(p),
 			Endpoints:       endpoints,
-			Sessions:        map[int64]*SingleConsumerSession{},
+			Sessions:        map[int64]*SingleSession{},
 			MaxComputeUnits: 200,
 			PairingEpoch:    firstEpochHeight,
 		}
@@ -275,13 +275,13 @@ func createPairingList(providerPrefixAddress string, enabled bool) map[uint64]*C
 
 // createNamedPairingList builds a pairing from exact provider names, for the cases where
 // the name itself is what is under test rather than the count of providers.
-func createNamedPairingList(names ...string) map[uint64]*ConsumerSessionsWithProvider {
-	cswpList := make(map[uint64]*ConsumerSessionsWithProvider, len(names))
+func createNamedPairingList(names ...string) map[uint64]*ProviderSessions {
+	cswpList := make(map[uint64]*ProviderSessions, len(names))
 	for i, name := range names {
-		cswpList[uint64(i)] = &ConsumerSessionsWithProvider{
+		cswpList[uint64(i)] = &ProviderSessions{
 			PublicAddress:   name,
 			Endpoints:       []*Endpoint{{Connections: []*EndpointConnection{}, NetworkAddress: grpcListener, Enabled: true, ConnectionRefusals: 0}},
-			Sessions:        map[int64]*SingleConsumerSession{},
+			Sessions:        map[int64]*SingleSession{},
 			MaxComputeUnits: 200,
 			PairingEpoch:    firstEpochHeight,
 		}
@@ -292,18 +292,18 @@ func createNamedPairingList(names ...string) map[uint64]*ConsumerSessionsWithPro
 // TestProviderGroupAssignments covers the group accounting over valid providers: providers sharing a
 // cross-validation label form one group, and an empty GroupLabel folds into the implicit "default" group.
 func TestProviderGroupAssignments(t *testing.T) {
-	csm := CreateConsumerSessionManager()
-	mk := func(addr, group string) *ConsumerSessionsWithProvider {
-		return &ConsumerSessionsWithProvider{
+	csm := CreateSessionManager()
+	mk := func(addr, group string) *ProviderSessions {
+		return &ProviderSessions{
 			PublicAddress:   addr,
 			Endpoints:       []*Endpoint{{NetworkAddress: grpcListener, Enabled: true, Connections: []*EndpointConnection{}}},
-			Sessions:        map[int64]*SingleConsumerSession{},
+			Sessions:        map[int64]*SingleSession{},
 			MaxComputeUnits: 200,
 			PairingEpoch:    firstEpochHeight,
 			GroupLabel:      group,
 		}
 	}
-	pairingList := map[uint64]*ConsumerSessionsWithProvider{
+	pairingList := map[uint64]*ProviderSessions{
 		0: mk("provider@p0", "tier-1"),
 		1: mk("provider@p1", "tier-1"), // shares tier-1
 		2: mk("provider@p2", "external"),
@@ -331,22 +331,22 @@ func TestProviderGroupAssignments(t *testing.T) {
 // that the CV capacity checks trust, or a backup could inflate a quorum it was never meant to validate.
 func TestBackupProvidersExcludedFromValidationSet(t *testing.T) {
 	ctx := context.Background()
-	csm := CreateConsumerSessionManager()
-	mk := func(addr, group string) *ConsumerSessionsWithProvider {
-		return &ConsumerSessionsWithProvider{
+	csm := CreateSessionManager()
+	mk := func(addr, group string) *ProviderSessions {
+		return &ProviderSessions{
 			PublicAddress:   addr,
 			Endpoints:       []*Endpoint{{NetworkAddress: grpcListener, Enabled: true, Connections: []*EndpointConnection{}}},
-			Sessions:        map[int64]*SingleConsumerSession{},
+			Sessions:        map[int64]*SingleSession{},
 			MaxComputeUnits: 200,
 			PairingEpoch:    firstEpochHeight,
 			GroupLabel:      group,
 		}
 	}
-	primaries := map[uint64]*ConsumerSessionsWithProvider{
+	primaries := map[uint64]*ProviderSessions{
 		0: mk("provider@primary0", "g1"),
 		1: mk("provider@primary1", "g2"),
 	}
-	backups := map[uint64]*ConsumerSessionsWithProvider{
+	backups := map[uint64]*ProviderSessions{
 		0: mk("provider@backup0", "backup-group"),
 	}
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, primaries, backups))
@@ -382,8 +382,8 @@ func TestBackupProvidersExcludedFromValidationSet(t *testing.T) {
 // list spans up to minGroups distinct groups (highest-QoS per group), then the rest fills by QoS, with no
 // duplicates and best-effort when too few groups exist (the diversity gate then fails).
 func TestOrderForGroupDiversity(t *testing.T) {
-	csm := CreateConsumerSessionManager()
-	csm.pairing = map[string]*ConsumerSessionsWithProvider{
+	csm := CreateSessionManager()
+	csm.pairing = map[string]*ProviderSessions{
 		"p0": {PublicAddress: "p0", GroupLabel: "g1"},
 		"p1": {PublicAddress: "p1", GroupLabel: "g1"},
 		"p2": {PublicAddress: "p2", GroupLabel: "g2"},
@@ -439,8 +439,8 @@ func TestOrderForGroupDiversity(t *testing.T) {
 // QoS-dominant group cannot starve the smaller ones (the exact failure that made per-group quorum
 // unreachable with the 1-per-group selection).
 func TestOrderForGroupDiversity_PerGroupTarget(t *testing.T) {
-	csm := CreateConsumerSessionManager()
-	csm.pairing = map[string]*ConsumerSessionsWithProvider{
+	csm := CreateSessionManager()
+	csm.pairing = map[string]*ProviderSessions{
 		"a0": {PublicAddress: "a0", GroupLabel: "A"},
 		"a1": {PublicAddress: "a1", GroupLabel: "A"},
 		"a2": {PublicAddress: "a2", GroupLabel: "A"},
@@ -503,8 +503,8 @@ func TestOrderForGroupDiversity_PerGroupTarget(t *testing.T) {
 		// perGroupTarget=2, a QoS-first Phase 1 would open A and C (skipping B), giving 3A+1C — C can never
 		// reach threshold, so per-group quorum spuriously fails even though A+B is satisfiable. Phase 1 must
 		// instead prefer groups that can actually reach the target (A and B).
-		csm3 := CreateConsumerSessionManager()
-		csm3.pairing = map[string]*ConsumerSessionsWithProvider{
+		csm3 := CreateSessionManager()
+		csm3.pairing = map[string]*ProviderSessions{
 			"a0": {PublicAddress: "a0", GroupLabel: "A"},
 			"a1": {PublicAddress: "a1", GroupLabel: "A"},
 			"a2": {PublicAddress: "a2", GroupLabel: "A"},
@@ -536,18 +536,18 @@ func TestOrderForGroupDiversity_PerGroupTarget(t *testing.T) {
 // group B below threshold and per-group quorum was unreachable.
 func TestGetSessions_PerGroupTargetEndToEnd(t *testing.T) {
 	ctx := context.Background()
-	csm := CreateConsumerSessionManager()
-	mk := func(addr, group string) *ConsumerSessionsWithProvider {
-		return &ConsumerSessionsWithProvider{
+	csm := CreateSessionManager()
+	mk := func(addr, group string) *ProviderSessions {
+		return &ProviderSessions{
 			PublicAddress:   addr,
 			Endpoints:       []*Endpoint{{NetworkAddress: grpcListener, Enabled: true, Connections: []*EndpointConnection{}}},
-			Sessions:        map[int64]*SingleConsumerSession{},
+			Sessions:        map[int64]*SingleSession{},
 			MaxComputeUnits: 200,
 			PairingEpoch:    firstEpochHeight,
 			GroupLabel:      group,
 		}
 	}
-	pairingList := map[uint64]*ConsumerSessionsWithProvider{
+	pairingList := map[uint64]*ProviderSessions{
 		0: mk("provider@a0", "A"), 1: mk("provider@a1", "A"), 2: mk("provider@a2", "A"),
 		3: mk("provider@a3", "A"), 4: mk("provider@a4", "A"),
 		5: mk("provider@b0", "B"), 6: mk("provider@b1", "B"), 7: mk("provider@b2", "B"),
@@ -575,7 +575,7 @@ func TestGetSessions_PerGroupTargetEndToEnd(t *testing.T) {
 
 func TestNoPairingAvailableFlow(t *testing.T) {
 	ctx := context.Background()
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	pairingList := createPairingList("", true)
 	err := csm.UpdateAllProviders(firstEpochHeight, pairingList, nil) // update the providers.
 	require.NoError(t, err)
@@ -622,14 +622,14 @@ func TestNoPairingAvailableFlow(t *testing.T) {
 	_, expectedProviderAddress2 := css2[highestProviderCu]
 	require.True(t, expectedProviderAddress2)
 
-	runOnSessionDoneForConsumerSessionMap(t, css, csm)
-	runOnSessionDoneForConsumerSessionMap(t, css2, csm)
+	runOnSessionDoneForSessionMap(t, css, csm)
+	runOnSessionDoneForSessionMap(t, css2, csm)
 	time.Sleep(time.Second)
 	require.Equal(t, csm.GetNumberOfValidProviders(), 2) // synchronized count read
 
 	css3, err := csm.GetSessions(ctx, 1, cuForFirstRequest, usedProviders, servicedBlockNumber, "", nil, common.NO_STATE, 0, "", "") // get a session
 	require.NoError(t, err)
-	runOnSessionFailureForConsumerSessionMap(t, css3, csm)
+	runOnSessionFailureForSessionMap(t, css3, csm)
 	// check we still have only 2 valid addresses as this one failed. Snapshot under the lock to avoid
 	// racing the async unblock goroutines.
 	csm.lock.RLock()
@@ -652,9 +652,9 @@ func TestNoPairingAvailableFlow(t *testing.T) {
 // nothing returns a blocked provider on a timer. TestSessionDeathDoesNotBlockTheProvider (in
 // block_reason_test.go) is the one that fails pre-removal.
 func TestBlockedProviderIsReportedImmediately(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	pairingList := createPairingList("", true)
-	err := csm.UpdateAllProviders(firstEpochHeight, map[uint64]*ConsumerSessionsWithProvider{0: pairingList[0], 1: pairingList[1]}, nil)
+	err := csm.UpdateAllProviders(firstEpochHeight, map[uint64]*ProviderSessions{0: pairingList[0], 1: pairingList[1]}, nil)
 	require.NoError(t, err)
 
 	target := pairingList[0].PublicAddress
@@ -676,7 +676,7 @@ func TestBlockedProviderIsReportedImmediately(t *testing.T) {
 	require.True(t, blocked(), "no background timer may return a blocked provider on its own")
 }
 
-func runOnSessionDoneForConsumerSessionMap(t *testing.T, css ConsumerSessionsMap, csm *ConsumerSessionManager) {
+func runOnSessionDoneForSessionMap(t *testing.T, css SessionsMap, csm *SessionManager) {
 	for _, cs := range css {
 		require.NotNil(t, cs)
 		require.Equal(t, cs.Epoch, csm.currentEpoch)
@@ -690,7 +690,7 @@ func runOnSessionDoneForConsumerSessionMap(t *testing.T, css ConsumerSessionsMap
 	}
 }
 
-func runOnSessionFailureForConsumerSessionMap(t *testing.T, css ConsumerSessionsMap, csm *ConsumerSessionManager) {
+func runOnSessionFailureForSessionMap(t *testing.T, css SessionsMap, csm *SessionManager) {
 	for _, cs := range css {
 		require.NotNil(t, cs)
 		require.Equal(t, cs.Epoch, csm.currentEpoch)
@@ -701,21 +701,21 @@ func runOnSessionFailureForConsumerSessionMap(t *testing.T, css ConsumerSessions
 }
 
 func TestOnSessionDiscardedReleasesReservationWithoutProviderFailure(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	usedProviders := NewUsedProviders(nil)
-	parent := &ConsumerSessionsWithProvider{
+	parent := &ProviderSessions{
 		PublicAddress:    "provider-stale",
 		MaxComputeUnits:  100,
 		UsedComputeUnits: 10,
 	}
-	session := &SingleConsumerSession{Parent: parent}
+	session := &SingleSession{Parent: parent}
 	blocked, ok := session.TryUseSession()
 	require.False(t, blocked)
 	require.True(t, ok)
 
 	routerKey := NewRouterKey(nil)
 	require.NoError(t, session.SetUsageForSession(10, nil, usedProviders, routerKey))
-	usedProviders.AddUsed(ConsumerSessionsMap{
+	usedProviders.AddUsed(SessionsMap{
 		"provider-stale": &SessionInfo{Session: session},
 	}, nil)
 	usedProviders.ReleaseFromLatestBatch("provider-stale", routerKey, ConsistencyPreValidationError)
@@ -737,7 +737,7 @@ func TestOnSessionDiscardedReleasesReservationWithoutProviderFailure(t *testing.
 
 func TestHappyFlowVirtualEpoch(t *testing.T) {
 	ctx := context.Background()
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	pairingList := createPairingList("", true)
 	err := csm.UpdateAllProviders(firstEpochHeight, pairingList, nil) // update the providers.
 	require.NoError(t, err)
@@ -760,7 +760,7 @@ func TestHappyFlowVirtualEpoch(t *testing.T) {
 // Test exceeding maxCu
 func TestVirtualEpochWithFailure(t *testing.T) {
 	ctx := context.Background()
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	pairingList := createPairingList("", true)
 	err := csm.UpdateAllProviders(firstEpochHeight, pairingList, nil) // update the providers.
 	require.NoError(t, err)
@@ -771,7 +771,7 @@ func TestVirtualEpochWithFailure(t *testing.T) {
 
 func TestPairingReset(t *testing.T) {
 	ctx := context.Background()
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	pairingList := createPairingList("", true)
 	err := csm.UpdateAllProviders(firstEpochHeight, pairingList, nil) // update the providers.
 	require.NoError(t, err)
@@ -799,7 +799,7 @@ func TestPairingReset(t *testing.T) {
 // failing relays until the never-served-successfully rule blocked each provider; FAILOVER-TASKS
 // section 2 removed that rule, so the pool must be emptied directly. Reporting is off — the subject
 // is the reset path, not the reported-providers register.
-func drainValidAddresses(t *testing.T, csm *ConsumerSessionManager) {
+func drainValidAddresses(t *testing.T, csm *SessionManager) {
 	csm.lock.RLock()
 	addresses := append([]string(nil), csm.validAddresses...)
 	csm.lock.RUnlock()
@@ -810,7 +810,7 @@ func drainValidAddresses(t *testing.T, csm *ConsumerSessionManager) {
 
 func TestPairingResetWithFailures(t *testing.T) {
 	ctx := context.Background()
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	pairingList := createPairingList("", true)
 	err := csm.UpdateAllProviders(firstEpochHeight, pairingList, nil) // update the providers.
 	require.NoError(t, err)
@@ -830,10 +830,10 @@ func TestPairingResetWithFailures(t *testing.T) {
 
 func TestPairingResetWithMultipleFailures(t *testing.T) {
 	ctx := context.Background()
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	pairingList := createPairingList("", true)
 	// make list shorter otherwise we wont be able to ban all as it takes slightly more time now
-	pairingList = map[uint64]*ConsumerSessionsWithProvider{0: pairingList[0]}
+	pairingList = map[uint64]*ProviderSessions{0: pairingList[0]}
 	err := csm.UpdateAllProviders(firstEpochHeight, pairingList, nil) // update the providers.
 	require.NoError(t, err)
 
@@ -868,25 +868,25 @@ func TestPairingResetWithMultipleFailures(t *testing.T) {
 	}
 }
 
-// Test the basic functionality of the consumerSessionManager
+// Test the basic functionality of the sessionManager
 func TestSuccessAndFailureOfSessionWithUpdatePairingsInTheMiddle(t *testing.T) {
 	ctx := context.Background()
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	pairingList := createPairingList("", true)
 	err := csm.UpdateAllProviders(firstEpochHeight, pairingList, nil) // update the providers.
 	require.NoError(t, err)
 
 	type session struct {
-		cs    *SingleConsumerSession
+		cs    *SingleSession
 		epoch uint64
 	}
 	type SessTestData struct {
 		relayNum uint64
 		cuSum    uint64
 	}
-	sessionList := make([]session, numberOfAllowedSessionsPerConsumer)
-	sessionListData := make([]SessTestData, numberOfAllowedSessionsPerConsumer)
-	for i := 0; i < numberOfAllowedSessionsPerConsumer; i++ {
+	sessionList := make([]session, numberOfAllowedSessions)
+	sessionListData := make([]SessTestData, numberOfAllowedSessions)
+	for i := 0; i < numberOfAllowedSessions; i++ {
 		css, err := csm.GetSessions(ctx, 1, cuForFirstRequest, NewUsedProviders(nil), servicedBlockNumber, "", nil, common.NO_STATE, 0, "", "") // get a session
 		require.NoError(t, err)
 
@@ -898,7 +898,7 @@ func TestSuccessAndFailureOfSessionWithUpdatePairingsInTheMiddle(t *testing.T) {
 		}
 	}
 
-	for j := 0; j < numberOfAllowedSessionsPerConsumer/2; j++ {
+	for j := 0; j < numberOfAllowedSessions/2; j++ {
 		cs := sessionList[j].cs
 		require.NotNil(t, cs)
 		epoch := sessionList[j].epoch
@@ -922,7 +922,7 @@ func TestSuccessAndFailureOfSessionWithUpdatePairingsInTheMiddle(t *testing.T) {
 		}
 	}
 
-	for i := 0; i < numberOfAllowedSessionsPerConsumer; i++ {
+	for i := 0; i < numberOfAllowedSessions; i++ {
 		css, err := csm.GetSessions(ctx, 1, cuForFirstRequest, NewUsedProviders(nil), servicedBlockNumber, "", nil, common.NO_STATE, 0, "", "") // get a session
 		require.NoError(t, err)
 
@@ -936,7 +936,7 @@ func TestSuccessAndFailureOfSessionWithUpdatePairingsInTheMiddle(t *testing.T) {
 	err = csm.UpdateAllProviders(secondEpochHeight, createPairingList("test2", true), nil) // update the providers. with half of them
 	require.NoError(t, err)
 
-	for j := numberOfAllowedSessionsPerConsumer / 2; j < numberOfAllowedSessionsPerConsumer; j++ {
+	for j := numberOfAllowedSessions / 2; j < numberOfAllowedSessions; j++ {
 		cs := sessionList[j].cs
 		if rand.Intn(2) > 0 {
 			err = csm.OnSessionDone(cs, servicedBlockNumber, cuForFirstRequest, time.Millisecond, cs.CalculateExpectedLatency(2*time.Millisecond), (servicedBlockNumber - 1), numberOfProviders, numberOfProviders, false, nil)
@@ -955,7 +955,7 @@ func TestSuccessAndFailureOfSessionWithUpdatePairingsInTheMiddle(t *testing.T) {
 	}
 }
 
-func successfulSession(ctx context.Context, csm *ConsumerSessionManager, t *testing.T, p int, ch chan int) {
+func successfulSession(ctx context.Context, csm *SessionManager, t *testing.T, p int, ch chan int) {
 	css, err := csm.GetSessions(ctx, 1, cuForFirstRequest, NewUsedProviders(nil), servicedBlockNumber, "", nil, common.NO_STATE, 0, "", "") // get a session
 	require.NoError(t, err)
 
@@ -968,7 +968,7 @@ func successfulSession(ctx context.Context, csm *ConsumerSessionManager, t *test
 	}
 }
 
-func failedSession(ctx context.Context, csm *ConsumerSessionManager, t *testing.T, p int, ch chan int) {
+func failedSession(ctx context.Context, csm *SessionManager, t *testing.T, p int, ch chan int) {
 	css, err := csm.GetSessions(ctx, 1, cuForFirstRequest, NewUsedProviders(nil), servicedBlockNumber, "", nil, common.NO_STATE, 0, "", "") // get a session
 	require.NoError(t, err)
 
@@ -985,7 +985,7 @@ func TestHappyFlowMultiThreaded(t *testing.T) {
 	utils.FormatInfo("Parallel test:")
 
 	ctx := context.Background()
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	pairingList := createPairingList("", true)
 	err := csm.UpdateAllProviders(firstEpochHeight, pairingList, nil) // update the providers.
 	require.NoError(t, err)
@@ -1030,7 +1030,7 @@ func TestHappyFlowMultiThreadedWithUpdateSession(t *testing.T) {
 	utils.FormatInfo("Parallel test:")
 
 	ctx := context.Background()
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	pairingList := createPairingList("", true)
 	err := csm.UpdateAllProviders(firstEpochHeight, pairingList, nil) // update the providers.
 	require.NoError(t, err)
@@ -1080,10 +1080,10 @@ func TestHappyFlowMultiThreadedWithUpdateSession(t *testing.T) {
 	require.Equal(t, cuForFirstRequest*parallelGoRoutines, totalUsedCU)
 }
 
-// Test the basic functionality of the consumerSessionManager
+// Test the basic functionality of the sessionManager
 func TestSessionFailureAndGetReportedProviders(t *testing.T) {
 	ctx := context.Background()
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	pairingList := createPairingList("", true)
 	err := csm.UpdateAllProviders(firstEpochHeight, pairingList, nil) // update the providers.
 	require.NoError(t, err)
@@ -1114,10 +1114,10 @@ func TestSessionFailureAndGetReportedProviders(t *testing.T) {
 	}
 }
 
-// Test the basic functionality of the consumerSessionManager
+// Test the basic functionality of the sessionManager
 func TestSessionFailureEpochMisMatch(t *testing.T) {
 	ctx := context.Background()
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	pairingList := createPairingList("", true)
 	err := csm.UpdateAllProviders(firstEpochHeight, pairingList, nil) // update the providers.
 	require.NoError(t, err)
@@ -1138,7 +1138,7 @@ func TestSessionFailureEpochMisMatch(t *testing.T) {
 
 func TestAllProvidersEndpointsDisabled(t *testing.T) {
 	ctx := context.Background()
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	pairingList := createPairingList("", false)
 	err := csm.UpdateAllProviders(firstEpochHeight, pairingList, nil) // update the providers.
 	require.NoError(t, err)
@@ -1148,7 +1148,7 @@ func TestAllProvidersEndpointsDisabled(t *testing.T) {
 }
 
 func TestUpdateAllProviders(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	pairingList := createPairingList("", true)
 	err := csm.UpdateAllProviders(firstEpochHeight, pairingList, nil)
 	require.NoError(t, err)
@@ -1161,7 +1161,7 @@ func TestUpdateAllProviders(t *testing.T) {
 }
 
 func TestUpdateAllProvidersWithSameEpoch(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	pairingList := createPairingList("", true)
 	err := csm.UpdateAllProviders(firstEpochHeight, pairingList, nil)
 	require.NoError(t, err)
@@ -1179,7 +1179,7 @@ func TestUpdateAllProvidersWithSameEpoch(t *testing.T) {
 
 func TestGetSession(t *testing.T) {
 	ctx := context.Background()
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	pairingList := createPairingList("", true)
 	err := csm.UpdateAllProviders(firstEpochHeight, pairingList, nil)
 	require.NoError(t, err)
@@ -1219,7 +1219,7 @@ func TestPairingWithAddons(t *testing.T) {
 	ctx := context.Background()
 	for _, addon := range []string{"", "addon"} {
 		t.Run(addon, func(t *testing.T) {
-			csm := CreateConsumerSessionManager()
+			csm := CreateSessionManager()
 			pairingList := createPairingList("", true)
 			err := csm.UpdateAllProviders(firstEpochHeight, pairingList, nil) // update the providers.
 			require.NoError(t, err)
@@ -1287,7 +1287,7 @@ func TestPairingWithExtensions(t *testing.T) {
 	}
 	for _, extensionOpt := range extensionOptions {
 		t.Run(extensionOpt.name, func(t *testing.T) {
-			csm := CreateConsumerSessionManager()
+			csm := CreateSessionManager()
 			pairingList := createPairingList("", true)
 			err := csm.UpdateAllProviders(firstEpochHeight, pairingList, nil) // update the providers.
 			require.NoError(t, err)
@@ -1327,7 +1327,7 @@ func TestPairingWithExtensions(t *testing.T) {
 }
 
 func TestNoPairingsError(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	pairingList := createPairingList("", true)
 	err := csm.UpdateAllProviders(firstEpochHeight, pairingList, nil) // update the providers.
 	require.NoError(t, err)
@@ -1343,7 +1343,7 @@ func TestNoPairingsError(t *testing.T) {
 // has been added to the in-request ignored list, producing the unbounded "Provider selected
 // via header" / "direct RPC connection is unhealthy" log pair seen in the simulator's REST hangs.
 func TestSelectedProviderAlreadyFailedReturnsError(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	pairingList := createPairingList("", true)
 	err := csm.UpdateAllProviders(firstEpochHeight, pairingList, nil)
 	require.NoError(t, err)
@@ -1383,7 +1383,7 @@ func requireRouterSentence(t *testing.T, err error, sentence string) {
 // An unknown pinned name reported itself as "already failed", sending whoever
 // read the message looking for an outage that had not happened.
 func TestSelectedProviderUnknownNameIsNotReportedAsAFailure(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	pairingList := createPairingList("", true)
 	err := csm.UpdateAllProviders(firstEpochHeight, pairingList, nil)
 	require.NoError(t, err)
@@ -1402,7 +1402,7 @@ func TestSelectedProviderUnknownNameIsNotReportedAsAFailure(t *testing.T) {
 // Llama` and a registered `llama` are the same provider. A case-sensitive match
 // rejected the relay outright rather than falling back.
 func TestSelectedProviderMatchesCaseInsensitively(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	pairingList := createPairingList("", true)
 	err := csm.UpdateAllProviders(firstEpochHeight, pairingList, nil)
 	require.NoError(t, err)
@@ -1427,7 +1427,7 @@ func TestSelectedProviderMatchesCaseInsensitively(t *testing.T) {
 // The ignored list is keyed by canonical address, so a differently-cased header
 // must still be recognised — otherwise the re-selection spin comes back.
 func TestSelectedProviderAlreadyFailedIsCaseInsensitive(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	pairingList := createPairingList("", true)
 	err := csm.UpdateAllProviders(firstEpochHeight, pairingList, nil)
 	require.NoError(t, err)
@@ -1449,7 +1449,7 @@ func TestSelectedProviderAlreadyFailedIsCaseInsensitive(t *testing.T) {
 // nothing about `Llama` — they are two different upstreams — so folding here would reject a
 // provider that is healthy and was never tried.
 func TestSelectedProviderIgnoredSetDoesNotFoldOntoACaseTwin(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	err := csm.UpdateAllProviders(firstEpochHeight, createNamedPairingList("Llama", "llama"), nil)
 	require.NoError(t, err)
 	time.Sleep(5 * time.Millisecond) // let probes finish
@@ -1477,7 +1477,7 @@ func TestSelectedProviderIgnoredSetDoesNotFoldOntoACaseTwin(t *testing.T) {
 // not guessed: pinning exists so a request is never served by a provider the caller did
 // not ask for, and validAddresses has no stable order to break the tie with anyway.
 func TestSelectedProviderAmbiguousCaseIsRejected(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	err := csm.UpdateAllProviders(firstEpochHeight, createNamedPairingList("Llama", "llama"), nil)
 	require.NoError(t, err)
 	time.Sleep(5 * time.Millisecond) // let probes finish
@@ -1548,7 +1548,7 @@ func TestResolveSelectedProviderAddressRefusesAnAmbiguousFold(t *testing.T) {
 func TestPairingWithStateful(t *testing.T) {
 	ctx := context.Background()
 	t.Run("stateful", func(t *testing.T) {
-		csm := CreateConsumerSessionManager()                             // crates an optimizer returning always 1 provider
+		csm := CreateSessionManager()                                     // crates an optimizer returning always 1 provider
 		pairingList := createPairingList("", true)                        // creates 10 providers
 		err := csm.UpdateAllProviders(firstEpochHeight, pairingList, nil) // update the providers.
 		require.NoError(t, err)
@@ -1580,7 +1580,7 @@ func TestPairingWithStateful(t *testing.T) {
 // Before MAG-5063 this was driven by retiring one session per iteration: a BlockListed session
 // cost the provider its capacity for the rest of the epoch, so MaxSessionsAllowedPerProvider+1
 // retirements alone reached the total-session ceiling. That is the bug MAG-5063 fixes — a
-// retired session is reclaimed as soon as GetConsumerSessionInstanceFromEndpoint next scans past
+// retired session is reclaimed as soon as GetSessionInstanceFromEndpoint next scans past
 // it (its own lock is free, since OnSessionFailure always calls Free) — so retiring sessions no
 // longer reaches this ceiling at all. What still does: MaxSessionsAllowedPerProvider+1 sessions
 // genuinely in flight at once, none of them freed, each one a real concurrent request this
@@ -1588,13 +1588,13 @@ func TestPairingWithStateful(t *testing.T) {
 // exists to bound.
 func TestSessionCeilingErrorsInPairingListEmpty(t *testing.T) {
 	ctx := context.Background()
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	pairingList := createPairingList("", true)
 	// createPairingList's stub CU budget (200) is sized for a handful of requests, not
 	// MaxSessionsAllowedPerProvider+1 concurrent ones; none of them is ever done, so none of
 	// their compute units is ever released either.
 	pairingList[0].MaxComputeUnits = uint64(MaxSessionsAllowedPerProvider+10) * cuForFirstRequest
-	err := csm.UpdateAllProviders(firstEpochHeight, map[uint64]*ConsumerSessionsWithProvider{0: pairingList[0]}, nil) // update the providers.
+	err := csm.UpdateAllProviders(firstEpochHeight, map[uint64]*ProviderSessions{0: pairingList[0]}, nil) // update the providers.
 	require.NoError(t, err)
 	utils.FormatDebug(fmt.Sprintf("%v", len(csm.validAddresses)))
 	// One past the ceiling: every session stays locked (never freed, as a real in-flight relay
@@ -1613,7 +1613,7 @@ func TestSessionCeilingErrorsInPairingListEmpty(t *testing.T) {
 // before iterating over endpoint connections to prevent accumulation
 func TestDeadConnectionCleanup(t *testing.T) {
 	ctx := context.Background()
-	csp := &ConsumerSessionsWithProvider{}
+	csp := &ProviderSessions{}
 
 	// Create a valid connection (connected to the test grpc server)
 	validClient, validConn, err := csp.ConnectRawClientWithTimeout(ctx, grpcListener)
@@ -1670,18 +1670,18 @@ func TestDeadConnectionCleanup(t *testing.T) {
 	// Verify initial state - should have 4 connections
 	require.Equal(t, 4, len(endpoint.Connections))
 
-	// Create ConsumerSessionsWithProvider with this endpoint
-	cswp := &ConsumerSessionsWithProvider{
+	// Create ProviderSessions with this endpoint
+	cswp := &ProviderSessions{
 		PublicAddress:   "test-provider",
 		Endpoints:       []*Endpoint{endpoint},
-		Sessions:        map[int64]*SingleConsumerSession{},
+		Sessions:        map[int64]*SingleSession{},
 		MaxComputeUnits: 200,
 		PairingEpoch:    firstEpochHeight,
 	}
 
-	// Call fetchEndpointConnectionFromConsumerSessionWithProvider which will trigger cleanup
+	// Call fetchEndpointConnection which will trigger cleanup
 	// This function will iterate through endpoints and call connectEndpoint, which contains the cleanup logic
-	connected, endpointsList, providerAddress, err := cswp.fetchEndpointConnectionFromConsumerSessionWithProvider(
+	connected, endpointsList, providerAddress, err := cswp.fetchEndpointConnection(
 		ctx,
 		endpointPickSkipDisabled,
 		false, // getAllEndpoints
@@ -1727,7 +1727,7 @@ func TestConnectRawClientWithTimeoutGoroutineCleanup(t *testing.T) {
 	// Use goleak to verify no goroutines are leaked after the test
 	defer goleak.VerifyNone(t, grpcGoleakOptions()...)
 
-	csp := &ConsumerSessionsWithProvider{}
+	csp := &ProviderSessions{}
 
 	// Use a short timeout that will expire before connection is established
 	// to an unreachable address, triggering the context cancellation path
@@ -1761,7 +1761,7 @@ func TestConnectRawClientWithTimeoutReturnsOnContextCancel(t *testing.T) {
 
 	// Use an address that will never connect (non-routable IP)
 	unreachableAddr := "10.255.255.1:12345"
-	csp := &ConsumerSessionsWithProvider{}
+	csp := &ProviderSessions{}
 
 	ctx, cancel := context.WithCancel(context.Background())
 
@@ -1807,7 +1807,7 @@ func TestConnectRawClientWithTimeoutSuccessfulConnection(t *testing.T) {
 		t.Skip("grpcListener not initialized - run full test suite")
 	}
 
-	csp := &ConsumerSessionsWithProvider{}
+	csp := &ProviderSessions{}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -1834,15 +1834,15 @@ func TestConnectRawClientWithTimeoutSuccessfulConnection(t *testing.T) {
 // retries each get a different backup until the pool is exhausted.
 func TestBackupProviderOptimizerSelection(t *testing.T) {
 	ctx := context.Background()
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 
 	// Register two backup providers and zero static providers.
-	backupA := NewConsumerSessionWithProvider("backupA", []*Endpoint{{NetworkAddress: grpcListener, Enabled: true, Connections: []*EndpointConnection{}}}, 999999, firstEpochHeight, int64(0))
+	backupA := NewProviderSessions("backupA", []*Endpoint{{NetworkAddress: grpcListener, Enabled: true, Connections: []*EndpointConnection{}}}, 999999, firstEpochHeight, int64(0))
 	backupA.StaticProvider = true
-	backupB := NewConsumerSessionWithProvider("backupB", []*Endpoint{{NetworkAddress: grpcListener, Enabled: true, Connections: []*EndpointConnection{}}}, 999999, firstEpochHeight, int64(0))
+	backupB := NewProviderSessions("backupB", []*Endpoint{{NetworkAddress: grpcListener, Enabled: true, Connections: []*EndpointConnection{}}}, 999999, firstEpochHeight, int64(0))
 	backupB.StaticProvider = true
 
-	backupList := map[uint64]*ConsumerSessionsWithProvider{
+	backupList := map[uint64]*ProviderSessions{
 		0: backupA,
 		1: backupB,
 	}
@@ -1856,7 +1856,7 @@ func TestBackupProviderOptimizerSelection(t *testing.T) {
 	}
 
 	// First call: optimizer picks one backup.
-	result1, err := csm.getValidConsumerSessionsWithProviderFromBackupProviderList(ctx, 1, ignoredProv, cuForFirstRequest, servicedBlockNumber, "", []string{}, nil, 0, NewUsedProviders(nil))
+	result1, err := csm.getValidProviderSessionsFromBackupProviderList(ctx, 1, ignoredProv, cuForFirstRequest, servicedBlockNumber, "", []string{}, nil, 0, NewUsedProviders(nil))
 	require.NoError(t, err)
 	require.Len(t, result1, 1, "expected exactly one backup provider returned per call")
 	var first string
@@ -1869,7 +1869,7 @@ func TestBackupProviderOptimizerSelection(t *testing.T) {
 	require.True(t, firstIgnored, "selected backup should be in ignoredProviders after call")
 
 	// Second call: optimizer picks the other backup (first is now ignored).
-	result2, err := csm.getValidConsumerSessionsWithProviderFromBackupProviderList(ctx, 1, ignoredProv, cuForFirstRequest, servicedBlockNumber, "", []string{}, nil, 0, NewUsedProviders(nil))
+	result2, err := csm.getValidProviderSessionsFromBackupProviderList(ctx, 1, ignoredProv, cuForFirstRequest, servicedBlockNumber, "", []string{}, nil, 0, NewUsedProviders(nil))
 	require.NoError(t, err)
 	require.Len(t, result2, 1, "expected exactly one backup provider returned per call")
 	var second string
@@ -1879,7 +1879,7 @@ func TestBackupProviderOptimizerSelection(t *testing.T) {
 	require.NotEqual(t, first, second, "second call should return the other backup provider")
 
 	// Third call: both backups are now ignored — expect an error.
-	_, err = csm.getValidConsumerSessionsWithProviderFromBackupProviderList(ctx, 1, ignoredProv, cuForFirstRequest, servicedBlockNumber, "", []string{}, nil, 0, NewUsedProviders(nil))
+	_, err = csm.getValidProviderSessionsFromBackupProviderList(ctx, 1, ignoredProv, cuForFirstRequest, servicedBlockNumber, "", []string{}, nil, 0, NewUsedProviders(nil))
 	require.Error(t, err, "expected error when all backup providers are exhausted")
 }
 
@@ -1901,12 +1901,12 @@ func TestBackupProviderOptimizerSelection_EndpointCountBoundaries(t *testing.T) 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			csm := CreateConsumerSessionManager()
+			csm := CreateSessionManager()
 
-			backupList := make(map[uint64]*ConsumerSessionsWithProvider, tc.backupCount)
+			backupList := make(map[uint64]*ProviderSessions, tc.backupCount)
 			for i := 0; i < tc.backupCount; i++ {
 				addr := fmt.Sprintf("backup-%d", i)
-				backup := NewConsumerSessionWithProvider(addr, []*Endpoint{{NetworkAddress: grpcListener, Enabled: true, Connections: []*EndpointConnection{}}}, 999999, firstEpochHeight, int64(0))
+				backup := NewProviderSessions(addr, []*Endpoint{{NetworkAddress: grpcListener, Enabled: true, Connections: []*EndpointConnection{}}}, 999999, firstEpochHeight, int64(0))
 				backup.StaticProvider = true
 				backupList[uint64(i)] = backup
 			}
@@ -1922,7 +1922,7 @@ func TestBackupProviderOptimizerSelection_EndpointCountBoundaries(t *testing.T) 
 			// one distinct backup.
 			seen := make(map[string]struct{})
 			for call := 0; call < tc.backupCount; call++ {
-				result, err := csm.getValidConsumerSessionsWithProviderFromBackupProviderList(
+				result, err := csm.getValidProviderSessionsFromBackupProviderList(
 					ctx, 1, ignoredProv, cuForFirstRequest, servicedBlockNumber, "",
 					[]string{}, nil, 0, NewUsedProviders(nil))
 				require.NoError(t, err, "call #%d of %d must succeed", call+1, tc.backupCount)
@@ -1937,7 +1937,7 @@ func TestBackupProviderOptimizerSelection_EndpointCountBoundaries(t *testing.T) 
 				"every backup must be returned exactly once across %d calls", tc.backupCount)
 
 			// One more call exhausts the pool.
-			_, err := csm.getValidConsumerSessionsWithProviderFromBackupProviderList(
+			_, err := csm.getValidProviderSessionsFromBackupProviderList(
 				ctx, 1, ignoredProv, cuForFirstRequest, servicedBlockNumber, "",
 				[]string{}, nil, 0, NewUsedProviders(nil))
 			require.Error(t, err, "expected exhaustion error after %d backups served", tc.backupCount)
@@ -1963,7 +1963,7 @@ func TestBackupProviderOptimizerSelection_EndpointCountBoundaries(t *testing.T) 
 // the (now empty) reportedProviders — returning a consistent result.
 func TestGetReportedProviders_EpochTransitionRace(t *testing.T) {
 	ctx := context.Background()
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	pairingList := createPairingList("", true)
 	err := csm.UpdateAllProviders(firstEpochHeight, pairingList, nil)
 	require.NoError(t, err)
@@ -2039,7 +2039,7 @@ func TestGetReportedProviders_EpochTransitionRace(t *testing.T) {
 // processed after Reset() + pairing rebuild.
 func TestGetReportedProviders_ReconnectRace(t *testing.T) {
 	ctx := context.Background()
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	pairingList := createPairingList("", true)
 	err := csm.UpdateAllProviders(firstEpochHeight, pairingList, nil)
 	require.NoError(t, err)
@@ -2124,7 +2124,7 @@ func TestGetReportedProviders_ReconnectRace(t *testing.T) {
 // providers from being disabled due to client-side cancellations.
 func TestCanceledContextDoesNotPenalizeEndpoint(t *testing.T) {
 	// Create an endpoint with no existing connections so that
-	// fetchEndpointConnectionFromConsumerSessionWithProvider is forced into the
+	// fetchEndpointConnection is forced into the
 	// ConnectRawClientWithTimeout path.
 	endpoint := &Endpoint{
 		NetworkAddress: grpcListener,
@@ -2132,10 +2132,10 @@ func TestCanceledContextDoesNotPenalizeEndpoint(t *testing.T) {
 		Connections:    make([]*EndpointConnection, 0),
 	}
 
-	cswp := &ConsumerSessionsWithProvider{
+	cswp := &ProviderSessions{
 		PublicAddress:   "test-provider",
 		Endpoints:       []*Endpoint{endpoint},
-		Sessions:        map[int64]*SingleConsumerSession{},
+		Sessions:        map[int64]*SingleSession{},
 		MaxComputeUnits: 200,
 		PairingEpoch:    firstEpochHeight,
 	}
@@ -2144,7 +2144,7 @@ func TestCanceledContextDoesNotPenalizeEndpoint(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	connected, endpoints, _, err := cswp.fetchEndpointConnectionFromConsumerSessionWithProvider(
+	connected, endpoints, _, err := cswp.fetchEndpointConnection(
 		ctx,
 		endpointPickSkipDisabled,
 		false, // getAllEndpoints
@@ -2173,27 +2173,27 @@ func TestCanceledContextDoesNotPenalizeEndpoint(t *testing.T) {
 }
 
 // createBackupProviderList creates a single-entry backup provider list pointing at the live gRPC server.
-func createBackupProviderList(addr string) map[uint64]*ConsumerSessionsWithProvider {
+func createBackupProviderList(addr string) map[uint64]*ProviderSessions {
 	endpoints := []*Endpoint{{
 		Connections:        []*EndpointConnection{},
 		NetworkAddress:     addr,
 		Enabled:            true,
 		ConnectionRefusals: 0,
 	}}
-	cswp := NewConsumerSessionWithProvider(
+	cswp := NewProviderSessions(
 		"provider@backup1",
 		endpoints,
 		1000,
 		firstEpochHeight,
 		int64(100),
 	)
-	return map[uint64]*ConsumerSessionsWithProvider{0: cswp}
+	return map[uint64]*ProviderSessions{0: cswp}
 }
 
 // TestBlockProvider_BackupProviderIsTracked verifies that calling blockProvider for a backup provider
 // adds it to blockedBackupProviders (not silently dropped because it's not in validAddresses).
 func TestBlockProvider_BackupProviderIsTracked(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	backupList := createBackupProviderList(grpcListener)
 	err := csm.UpdateAllProviders(firstEpochHeight, nil, backupList)
 	require.NoError(t, err)
@@ -2212,9 +2212,9 @@ func TestBlockProvider_BackupProviderIsTracked(t *testing.T) {
 }
 
 // TestBlockProvider_BackupProviderFilteredFromSelection verifies that a blocked backup provider is
-// not returned by getValidConsumerSessionsWithProviderFromBackupProviderList.
+// not returned by getValidProviderSessionsFromBackupProviderList.
 func TestBlockProvider_BackupProviderFilteredFromSelection(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	backupList := createBackupProviderList(grpcListener)
 	err := csm.UpdateAllProviders(firstEpochHeight, nil, backupList)
 	require.NoError(t, err)
@@ -2228,7 +2228,7 @@ func TestBlockProvider_BackupProviderFilteredFromSelection(t *testing.T) {
 
 	// Attempting to get backup sessions should fail — no eligible backup providers
 	ignored := &ignoredProviders{providers: make(map[string]struct{}), currentEpoch: firstEpochHeight}
-	_, err = csm.getValidConsumerSessionsWithProviderFromBackupProviderList(
+	_, err = csm.getValidProviderSessionsFromBackupProviderList(
 		context.Background(), 1, ignored, 1, servicedBlockNumber, "", nil, nil, 0, NewUsedProviders(nil),
 	)
 	require.Error(t, err, "blocked backup provider should not be selectable")
@@ -2237,7 +2237,7 @@ func TestBlockProvider_BackupProviderFilteredFromSelection(t *testing.T) {
 // TestUpdateAllProviders_BlockedBackupProviderPersistedAcrossEpoch verifies that a backup provider
 // blocked in epoch N is re-blocked in epoch N+1 via previousEpochBlockedProviders.
 func TestUpdateAllProviders_BlockedBackupProviderPersistedAcrossEpoch(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	backupList := createBackupProviderList(grpcListener)
 	err := csm.UpdateAllProviders(firstEpochHeight, nil, backupList)
 	require.NoError(t, err)
@@ -2256,8 +2256,8 @@ func TestUpdateAllProviders_BlockedBackupProviderPersistedAcrossEpoch(t *testing
 	// Use a non-listening endpoint for epoch 2 so the background probe fails and
 	// the provider stays blocked (avoids a race between the assertion and the
 	// probe goroutine spawned by UpdateAllProviders).
-	backupListEpoch2 := map[uint64]*ConsumerSessionsWithProvider{
-		0: NewConsumerSessionWithProvider(
+	backupListEpoch2 := map[uint64]*ProviderSessions{
+		0: NewProviderSessions(
 			backupAddr,
 			[]*Endpoint{{Connections: []*EndpointConnection{}, NetworkAddress: "127.0.0.1:1", Enabled: true}},
 			1000,
@@ -2278,7 +2278,7 @@ func TestUpdateAllProviders_BlockedBackupProviderPersistedAcrossEpoch(t *testing
 // TestUpdateAllProviders_NormalProviderBlockedAsBackupInNextEpoch verifies that a provider blocked
 // as a normal provider in epoch N is re-blocked as a backup provider in epoch N+1 if it moves to the backup list.
 func TestUpdateAllProviders_NormalProviderBlockedAsBackupInNextEpoch(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	pairingList := createPairingList("", true)
 	err := csm.UpdateAllProviders(firstEpochHeight, pairingList, nil)
 	require.NoError(t, err)
@@ -2303,8 +2303,8 @@ func TestUpdateAllProviders_NormalProviderBlockedAsBackupInNextEpoch(t *testing.
 	// In next epoch the same provider appears only in the backup list.
 	// Use a non-listening endpoint so the background probe fails and the provider
 	// stays blocked (avoids a race with the probe goroutine spawned by UpdateAllProviders).
-	backupList := map[uint64]*ConsumerSessionsWithProvider{
-		0: NewConsumerSessionWithProvider(
+	backupList := map[uint64]*ProviderSessions{
+		0: NewProviderSessions(
 			normalAddr,
 			[]*Endpoint{{Connections: []*EndpointConnection{}, NetworkAddress: "127.0.0.1:1", Enabled: true}},
 			1000,
@@ -2331,11 +2331,11 @@ func TestUpdateAllProviders_NormalProviderBlockedAsBackupInNextEpoch(t *testing.
 // that the immediate-unblock path leaves blockedBackupProviders intact (since that path only
 // touches validAddresses).
 func TestCheckAndUnblock_BackupRoutedToComprehensiveProbe(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	// Point at an unreachable endpoint so the comprehensive probe's eventual outcome
 	// doesn't race with this assertion via the immediate-unblock code path.
-	unreachable := map[uint64]*ConsumerSessionsWithProvider{
-		0: NewConsumerSessionWithProvider(
+	unreachable := map[uint64]*ProviderSessions{
+		0: NewProviderSessions(
 			"provider@backup-routed",
 			[]*Endpoint{{Connections: []*EndpointConnection{}, NetworkAddress: "127.0.0.1:1", Enabled: true}},
 			1000,
@@ -2383,7 +2383,7 @@ func TestCheckAndUnblock_BackupRoutedToComprehensiveProbe(t *testing.T) {
 // blocked in the previous epoch gets unblocked via the comprehensive probe when its endpoint
 // is actually reachable in the new epoch.
 func TestCheckAndUnblock_BackupUnblockedWhenHealthy(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	backupList := createBackupProviderList(grpcListener)
 	err := csm.UpdateAllProviders(firstEpochHeight, nil, backupList)
 	require.NoError(t, err)
@@ -2433,7 +2433,7 @@ func TestCheckAndUnblock_BackupUnblockedWhenHealthy(t *testing.T) {
 // validateAndReturnBlockedProviderToValidAddressesList, which would be a no-op since backups
 // are not in validAddresses).
 func TestGenerateReconnectCallback_BackupProviderUnblocked(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	backupList := createBackupProviderList(grpcListener)
 	err := csm.UpdateAllProviders(firstEpochHeight, nil, backupList)
 	require.NoError(t, err)
@@ -2464,7 +2464,7 @@ func TestGenerateReconnectCallback_BackupProviderUnblocked(t *testing.T) {
 // This guards against a regression where the isBackup lookup is inverted or the lock split
 // drops the non-backup handling.
 func TestGenerateReconnectCallback_NonBackupUsesValidAddressesPath(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	pairingList := createPairingList("", true)
 	err := csm.UpdateAllProviders(firstEpochHeight, pairingList, nil)
 	require.NoError(t, err)
@@ -2517,7 +2517,7 @@ func TestGenerateReconnectCallback_NonBackupUsesValidAddressesPath(t *testing.T)
 // silently dropped the primary-side unblock — the address would never be restored
 // to validAddresses just because it also happened to exist in backupProviders.
 func TestGenerateReconnectCallback_OverlapBothPairingAndBackup(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	pairingList := createPairingList("", true)
 	err := csm.UpdateAllProviders(firstEpochHeight, pairingList, nil)
 	require.NoError(t, err)
@@ -2578,19 +2578,19 @@ func TestGetAllDirectRPCEndpoints_IncludesBackupProviders(t *testing.T) {
 		DirectConnections: []DirectRPCConnection{directConn},
 	}
 
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	csm.lock.Lock()
-	csm.pairing = map[string]*ConsumerSessionsWithProvider{
+	csm.pairing = map[string]*ProviderSessions{
 		"blockpi1": {
-			Sessions:       make(map[int64]*SingleConsumerSession),
+			Sessions:       make(map[int64]*SingleSession),
 			PublicAddress:  "blockpi1",
 			Endpoints:      []*Endpoint{primaryEndpoint},
 			StaticProvider: true,
 		},
 	}
-	csm.backupProviders = map[string]*ConsumerSessionsWithProvider{
+	csm.backupProviders = map[string]*ProviderSessions{
 		"backup1": {
-			Sessions:       make(map[int64]*SingleConsumerSession),
+			Sessions:       make(map[int64]*SingleSession),
 			PublicAddress:  "backup1",
 			Endpoints:      []*Endpoint{backupEndpoint},
 			StaticProvider: true,
@@ -2640,25 +2640,25 @@ func TestProbeDirectRPCEndpoints_RespectsDisabledEndpoint(t *testing.T) {
 		DirectConnections:  []DirectRPCConnection{directConn},
 	}
 
-	cswp := &ConsumerSessionsWithProvider{
-		Sessions:       make(map[int64]*SingleConsumerSession),
+	cswp := &ProviderSessions{
+		Sessions:       make(map[int64]*SingleSession),
 		PublicAddress:  "provider@stuck-backup",
 		Endpoints:      []*Endpoint{disabledEndpoint},
 		StaticProvider: true,
 	}
 
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	_, probeErr := csm.probeDirectRPCEndpoints(cswp, cswp.PublicAddress)
 	require.Error(t, probeErr,
 		"a disabled endpoint must cause the direct RPC probe to fail (no usable enabled endpoints)")
 }
 
-// stateSizeRecorder is a minimal ConsumerMetricsManagerInf used to observe
-// publishStateSizes() emissions under test. Embedding NoOpConsumerMetrics
+// stateSizeRecorder is a minimal MetricsManagerInf used to observe
+// publishStateSizes() emissions under test. Embedding NoOpMetrics
 // satisfies every method the interface requires without forcing us to stub
 // the ones the test doesn't care about.
 type stateSizeRecorder struct {
-	metrics.NoOpConsumerMetrics
+	metrics.NoOpMetrics
 	mu                  sync.Mutex
 	blockedProviders    int
 	prevEpochBlocked    int
@@ -2760,13 +2760,13 @@ func (r *stateSizeRecorder) snapshot() (int, int, int, int) {
 	return r.blockedProviders, r.blockedBackup, r.stickySessionsCount, r.reportedProviders
 }
 
-// createConsumerSessionManagerWithMetrics builds a CSM wired to the given
+// createSessionManagerWithMetrics builds a CSM wired to the given
 // metrics implementation so state-size emissions can be observed in tests.
-func createConsumerSessionManagerWithMetrics(m metrics.ConsumerMetricsManagerInf) *ConsumerSessionManager {
+func createSessionManagerWithMetrics(m metrics.MetricsManagerInf) *SessionManager {
 	rand.InitRandomSeed()
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, 0, 1, nil, "dontcare")
 	optimizer.SetDeterministicSeed(1234567)
-	return NewConsumerSessionManager(&RPCEndpoint{"stub", "stub", "stub", false, "/"}, optimizer, m, "provider@test", NewActiveSubscriptionProvidersStorage())
+	return NewSessionManager(&RPCEndpoint{"stub", "stub", "stub", false, "/"}, optimizer, m, "provider@test", NewActiveSubscriptionProvidersStorage())
 }
 
 // TestPublishStateSizes_PopulateThenReset verifies that publishStateSizes
@@ -2779,7 +2779,7 @@ func createConsumerSessionManagerWithMetrics(m metrics.ConsumerMetricsManagerInf
 // clears it by also calling ResetBlockedProviders. See the sibling test below.
 func TestPublishStateSizes_PopulateThenReset(t *testing.T) {
 	rec := &stateSizeRecorder{}
-	csm := createConsumerSessionManagerWithMetrics(rec)
+	csm := createSessionManagerWithMetrics(rec)
 
 	csm.lock.Lock()
 	csm.previousEpochBlockedProviders = map[string]BlockRecord{"a": {Reason: BlockReasonExplicitSignal}, "b": {Reason: BlockReasonExplicitSignal}}
@@ -2812,7 +2812,7 @@ func TestPublishStateSizes_PopulateThenReset(t *testing.T) {
 // SafeMetrics(nil)→NoOp fall-through used by tests that pass a nil metrics
 // manager — it must not panic and must do nothing observable.
 func TestPublishStateSizes_NilSafety(t *testing.T) {
-	csm := CreateConsumerSessionManager() // nil metrics → NoOp
+	csm := CreateSessionManager() // nil metrics → NoOp
 	require.NotPanics(t, func() {
 		csm.publishStateSizes()
 		csm.ResetTransientFailureState()
@@ -2845,7 +2845,7 @@ func TestStateSizeStores_LenAccessors(t *testing.T) {
 // pairing untouched (pairing, validAddresses, currentlyBlockedProviderAddresses,
 // backupProviders).
 func TestResetTransientFailureState(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 
 	// Pre-populate every transient store, plus a couple of "live pairing"
 	// entries we expect to survive the reset.
@@ -2858,10 +2858,10 @@ func TestResetTransientFailureState(t *testing.T) {
 	// destructive move out of validAddresses). Restoring it is an
 	// epoch-boundary operation, so this endpoint leaves it alone.
 	csm.currentlyBlockedProviderAddresses = []string{"now-blocked"}
-	csm.pairing = map[string]*ConsumerSessionsWithProvider{
+	csm.pairing = map[string]*ProviderSessions{
 		"good-provider": {PublicAddress: "good-provider"},
 	}
-	csm.backupProviders = map[string]*ConsumerSessionsWithProvider{
+	csm.backupProviders = map[string]*ProviderSessions{
 		"backup-1": {PublicAddress: "backup-1"},
 	}
 	csm.lock.Unlock()
@@ -2899,12 +2899,12 @@ func TestResetTransientFailureState(t *testing.T) {
 // addon cache (RemoveAddonAddresses("", nil) inside the helper), and resets
 // the per-provider redemption flag.
 func TestResetBlockedProviders(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 
 	// Seed a pairing of three providers; block two of them so validAddresses
 	// has one entry and currentlyBlockedProviderAddresses has two.
 	csm.lock.Lock()
-	csm.pairing = map[string]*ConsumerSessionsWithProvider{
+	csm.pairing = map[string]*ProviderSessions{
 		"provider-a": {PublicAddress: "provider-a", Endpoints: []*Endpoint{{NetworkAddress: "addr-a"}}},
 		"provider-b": {PublicAddress: "provider-b", Endpoints: []*Endpoint{{NetworkAddress: "addr-b"}}},
 		"provider-c": {PublicAddress: "provider-c", Endpoints: []*Endpoint{{NetworkAddress: "addr-c"}}},
@@ -2945,10 +2945,10 @@ func TestResetBlockedProviders(t *testing.T) {
 // setValidAddressesToDefaultValue path and without spawning metric
 // goroutines. validAddresses must be left exactly as it was.
 func TestResetBlockedProviders_NoBlockedIsNoOp(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 
 	csm.lock.Lock()
-	csm.pairing = map[string]*ConsumerSessionsWithProvider{
+	csm.pairing = map[string]*ProviderSessions{
 		"provider-a": {PublicAddress: "provider-a", Endpoints: []*Endpoint{{NetworkAddress: "addr-a"}}},
 	}
 	csm.pairingAddresses = map[uint64]string{0: "provider-a"}
@@ -2969,10 +2969,10 @@ func TestResetBlockedProviders_NoBlockedIsNoOp(t *testing.T) {
 // them read as a redemption attempt and never re-blocked them; the per-provider release and the
 // operator reset both clear it (MAG-4278).
 func TestResetValidAddresses_ClearsTheRedemptionFlagLikeTheOtherReleases(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 
 	csm.lock.Lock()
-	csm.pairing = map[string]*ConsumerSessionsWithProvider{
+	csm.pairing = map[string]*ProviderSessions{
 		"provider-a": {PublicAddress: "provider-a", Endpoints: []*Endpoint{{NetworkAddress: "addr-a"}}},
 		"provider-b": {PublicAddress: "provider-b", Endpoints: []*Endpoint{{NetworkAddress: "addr-b"}}},
 	}
@@ -3003,10 +3003,10 @@ func TestSameEpochRebuild_KeepsTheRedemptionFlagOfAReblockedProvider(t *testing.
 	// UpdateAllProviders instead races its deferred checkAndUnblockHealthyReBlockedProviders, which
 	// runs on a goroutine after a random sleep of up to 500 ms and may release the provider (and
 	// clear its flag, as every release does) before the assertion.
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 
 	csm.lock.Lock()
-	csm.pairing = map[string]*ConsumerSessionsWithProvider{
+	csm.pairing = map[string]*ProviderSessions{
 		"provider-a": {PublicAddress: "provider-a", Endpoints: []*Endpoint{{NetworkAddress: "addr-a"}}},
 	}
 	csm.pairingAddresses = map[uint64]string{0: "provider-a"}

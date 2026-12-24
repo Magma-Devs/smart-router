@@ -169,8 +169,8 @@ func TestRelayEndCrossValidation_AskedIsZeroWhenTheGroupGuardRefuses(t *testing.
 	read := captureRelayEnds(t)
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC}
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "ETH1")
-	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
-	providers := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	csm := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	providers := map[uint64]*routersession.ProviderSessions{}
 	for i, upstream := range []struct {
 		name, group string
 		tip         int64
@@ -192,7 +192,7 @@ func TestRelayEndCrossValidation_AskedIsZeroWhenTheGroupGuardRefuses(t *testing.
 		},
 	}}})
 	require.NoError(t, err)
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	server := &RPCSmartRouterServer{
 		listenEndpoint:          rpcEndpoint,

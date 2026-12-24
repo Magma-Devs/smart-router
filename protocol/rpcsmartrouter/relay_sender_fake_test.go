@@ -41,11 +41,11 @@ var (
 	_ chainlib.GRPCSubscriptionProvider = (*routerRelaySender)(nil)
 )
 
-func (s *routerRelaySender) SendRelay(ctx context.Context, url, req, connectionType, dappID, consumerIp string, analytics *metrics.RelayMetrics, metadataValues []pairingtypes.Metadata) (*common.RelayResult, error) {
+func (s *routerRelaySender) SendRelay(ctx context.Context, url, req, connectionType, dappID, clientIp string, analytics *metrics.RelayMetrics, metadataValues []pairingtypes.Metadata) (*common.RelayResult, error) {
 	if !s.keep {
 		return nil, errRelayPathNotUsed
 	}
-	protocolMessage, err := s.ParseRelay(ctx, url, req, connectionType, dappID, consumerIp, metadataValues)
+	protocolMessage, err := s.ParseRelay(ctx, url, req, connectionType, dappID, clientIp, metadataValues)
 	if err != nil {
 		return nil, err
 	}
@@ -55,11 +55,11 @@ func (s *routerRelaySender) SendRelay(ctx context.Context, url, req, connectionT
 	return &common.RelayResult{Reply: &pairingtypes.RelayReply{Data: []byte{}}}, nil
 }
 
-func (s *routerRelaySender) ParseRelay(ctx context.Context, url, req, connectionType, dappID, consumerIp string, metadataValues []pairingtypes.Metadata) (chainlib.ProtocolMessage, error) {
+func (s *routerRelaySender) ParseRelay(ctx context.Context, url, req, connectionType, dappID, clientIp string, metadataValues []pairingtypes.Metadata) (chainlib.ProtocolMessage, error) {
 	if s.parse != nil {
 		return s.parse(req)
 	}
-	return s.rpcss.ParseRelay(ctx, url, req, connectionType, dappID, consumerIp, metadataValues)
+	return s.rpcss.ParseRelay(ctx, url, req, connectionType, dappID, clientIp, metadataValues)
 }
 
 func (s *routerRelaySender) SendParsedRelay(context.Context, *metrics.RelayMetrics, chainlib.ProtocolMessage) (*common.RelayResult, error) {

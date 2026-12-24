@@ -226,7 +226,7 @@ type JsonRPCChainListener struct {
 // NewJrpcChainListener creates a new instance of JsonRPCChainListener
 func NewJrpcChainListener(ctx context.Context, listenEndpoint *routersession.RPCEndpoint,
 	relaySender RelaySender, healthReporter HealthReporter,
-	rpcConsumerLogs *metrics.RPCConsumerLogs,
+	rpcLogs *metrics.RPCLogs,
 	refererData *RefererData,
 	wsSubscriptionManager WSSubscriptionManager,
 ) (chainListener *JsonRPCChainListener) {
@@ -235,14 +235,14 @@ func NewJrpcChainListener(ctx context.Context, listenEndpoint *routersession.RPC
 			endpoint:       listenEndpoint,
 			relaySender:    relaySender,
 			healthReporter: healthReporter,
-			logger:         rpcConsumerLogs,
+			logger:         rpcLogs,
 		},
 		wsListenerBase: newWSListenerBase(refererData, wsSubscriptionManager),
 	}
 }
 
 // Serve http server for JsonRPCChainListener
-func (apil *JsonRPCChainListener) Serve(ctx context.Context, cmdFlags common.ConsumerCmdFlags) {
+func (apil *JsonRPCChainListener) Serve(ctx context.Context, cmdFlags common.CmdFlags) {
 	// Guard that the JsonRPCChainListener instance exists
 	if apil == nil {
 		return

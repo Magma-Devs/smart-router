@@ -51,9 +51,9 @@ func (o *staticOptimizer) CalculateQoSScoresForMetrics(allAddresses []string, ig
 	return reports
 }
 
-func newSnapshotFixture(t *testing.T, sink UsageEventSink) (*ConsumerOptimizerQoSClient, *staticOptimizer) {
+func newSnapshotFixture(t *testing.T, sink UsageEventSink) (*OptimizerQoSClient, *staticOptimizer) {
 	t.Helper()
-	coqc := NewConsumerOptimizerQoSClient("consumer", sink)
+	coqc := NewOptimizerQoSClient("consumer", sink)
 	opt := &staticOptimizer{
 		scores: map[string]float64{"provider@provider1": 0.85},
 		raw:    map[string]float64{"provider@provider1": 0.99},
@@ -109,7 +109,7 @@ func TestSnapshotReports_DoesNotEmitToUsageSink(t *testing.T) {
 // encoding/json ERRORS on NaN — which, in a debug handler that has already written its status line,
 // would surface as a truncated body under a 200. Going through the shared builder neutralises them.
 func TestSnapshotReports_SanitizesNonFiniteScores(t *testing.T) {
-	coqc := NewConsumerOptimizerQoSClient("consumer", NoopUsageSink{})
+	coqc := NewOptimizerQoSClient("consumer", NoopUsageSink{})
 	coqc.RegisterOptimizer(&staticOptimizer{
 		scores: map[string]float64{"provider@provider1": math.NaN()},
 		raw:    map[string]float64{"provider@provider1": math.Inf(1)},
@@ -126,7 +126,7 @@ func TestSnapshotReports_SanitizesNonFiniteScores(t *testing.T) {
 // silently: a registered chain whose provider set is still empty. The snapshot must NAME it, so the
 // caller can answer "unavailable" rather than returning an empty list that reads like a clean run.
 func TestSnapshotReports_ReportsChainsWithNoProviders(t *testing.T) {
-	coqc := NewConsumerOptimizerQoSClient("consumer", NoopUsageSink{})
+	coqc := NewOptimizerQoSClient("consumer", NoopUsageSink{})
 	coqc.RegisterOptimizer(&staticOptimizer{}, "ETH1") // registered, but no stake/provider data yet
 
 	snapshot := coqc.SnapshotReports("")
@@ -135,7 +135,7 @@ func TestSnapshotReports_ReportsChainsWithNoProviders(t *testing.T) {
 	require.Empty(t, snapshot.Reports)
 
 	// Same when the optimizer knows the provider but produces no scores for it.
-	coqc2 := NewConsumerOptimizerQoSClient("consumer", NoopUsageSink{})
+	coqc2 := NewOptimizerQoSClient("consumer", NoopUsageSink{})
 	coqc2.RegisterOptimizer(&staticOptimizer{unknown: true}, "ETH1")
 	coqc2.UpdatePairingListStake(map[string]int64{"provider@provider1": 1}, "ETH1", 1)
 	snapshot = coqc2.SnapshotReports("")
@@ -166,7 +166,7 @@ func TestSnapshotReports_ChainFilter(t *testing.T) {
 // TestSnapshotReports_NilClientIsSafe: a fixture with no QoS sampler wired must not panic; it
 // reports nothing registered, which the handler turns into "unavailable".
 func TestSnapshotReports_NilClientIsSafe(t *testing.T) {
-	var coqc *ConsumerOptimizerQoSClient
+	var coqc *OptimizerQoSClient
 	snapshot := coqc.SnapshotReports("")
 	require.Empty(t, snapshot.ChainsRegistered)
 	require.Empty(t, snapshot.Reports)

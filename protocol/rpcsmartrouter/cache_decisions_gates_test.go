@@ -267,7 +267,7 @@ func TestStart_AdditionalCacheMetricsFollowTheFlag(t *testing.T) {
 			rpsr := &RPCSmartRouter{}
 			require.NoError(t, rpsr.Start(ctx, &rpcSmartRouterStartOptions{
 				strategy:                 provideroptimizer.StrategyBalanced,
-				cmdFlags:                 common.ConsumerCmdFlags{RelaysHealthIntervalFlag: time.Minute},
+				cmdFlags:                 common.CmdFlags{RelaysHealthIntervalFlag: time.Minute},
 				analyticsServerAddresses: AnalyticsServerAddresses{AdditionalCacheMetrics: tc.on},
 				specCatalog:              catalog,
 			}))

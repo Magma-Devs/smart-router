@@ -61,7 +61,7 @@ func dialFailingSubscriptions(t *testing.T, manager WSSubscriptionManager) *webs
 	}
 	serveCtx, cancelServe := context.WithCancel(context.Background())
 	t.Cleanup(cancelServe)
-	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logger, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	listener, addr := startTestJsonRPCListenerWithSubscriptions(t, serveCtx, "/health", relay, logger, manager)
 	t.Cleanup(func() {

@@ -42,7 +42,7 @@ func newStatefulEVMSendProcessor(t *testing.T, method, rawTx string) *RelayProce
 	usedProviders := routersession.NewUsedProviders(nil)
 	relayProcessor := NewRelayProcessor(ctx, nil, RelayProcessorMetrics, RelayProcessorMetrics, newMockRelayStateMachineWithSelection(protocolMessage, usedProviders, Stateful))
 	require.NoError(t, usedProviders.TryLockSelection(ctx))
-	usedProviders.AddUsed(routersession.ConsumerSessionsMap{"first@test": &routersession.SessionInfo{}, "second@test": &routersession.SessionInfo{}}, nil)
+	usedProviders.AddUsed(routersession.SessionsMap{"first@test": &routersession.SessionInfo{}, "second@test": &routersession.SessionInfo{}}, nil)
 	return relayProcessor
 }
 

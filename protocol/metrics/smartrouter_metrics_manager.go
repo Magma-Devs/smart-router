@@ -22,8 +22,8 @@ func registerOrReuse[T prometheus.Collector](registerer prometheus.Registerer, c
 	return RegisterOrReuse(registerer, c, PanicOnRegisterFailure)
 }
 
-// Compile-time check: SmartRouterMetricsManager must satisfy ConsumerMetricsManagerInf.
-var _ ConsumerMetricsManagerInf = (*SmartRouterMetricsManager)(nil)
+// Compile-time check: SmartRouterMetricsManager must satisfy MetricsManagerInf.
+var _ MetricsManagerInf = (*SmartRouterMetricsManager)(nil)
 
 // SmartRouterMetricsManager manages metrics for the RPC Smart Router.
 // It follows the post-unification metric spec with:
@@ -237,7 +237,7 @@ type SmartRouterMetricsManager struct {
 	// urlFingerprints maps a registered url to its URLFingerprint, computed once at registration
 	// rather than on every relay. Guarded by lock.
 	urlFingerprints    map[string]string
-	optimizerQoSClient *ConsumerOptimizerQoSClient
+	optimizerQoSClient *OptimizerQoSClient
 }
 
 // DefaultURLAnswerTimeout is the shortest time a url counts as answering after an answer. A chain
@@ -259,7 +259,7 @@ const DefaultURLAnswerTimeout = 2 * time.Minute
 // so its series start at zero and no other test's manager shares them.
 type SmartRouterMetricsManagerOptions struct {
 	NetworkAddress     string
-	OptimizerQoSClient *ConsumerOptimizerQoSClient
+	OptimizerQoSClient *OptimizerQoSClient
 	Registry           *prometheus.Registry
 	// Registerer, when set, is where the collectors are registered instead of Registry: the
 	// telemetry catalog passes one that records each collector it is given.
@@ -1937,7 +1937,7 @@ func (m *SmartRouterMetricsManager) RecordGRPCRequestBlockUnread(spec, apiInterf
 }
 
 // =============================================================================
-// ConsumerMetricsManagerInf implementation
+// MetricsManagerInf implementation
 // =============================================================================
 
 // RecordEndToEndLatency is a no-op for SmartRouter — end-to-end latency is
@@ -2239,7 +2239,7 @@ func (m *SmartRouterMetricsManager) SetProviderSelected(chainId string, apiInter
 //     endpoint of several. If that value changes between the block and the unblock, the 0 lands
 //     on a new series and the old one is orphaned at 1 forever.
 //
-// The signature keeps the parameter because it is fixed by ConsumerMetricsManagerInf.
+// The signature keeps the parameter because it is fixed by MetricsManagerInf.
 func (m *SmartRouterMetricsManager) SetBlockedProvider(chainId, apiInterface, providerAddress, _ string, isBlocked bool) {
 	if m == nil {
 		return
@@ -2628,7 +2628,7 @@ func (m *SmartRouterMetricsManager) SetCSMReportedProvidersCount(chainId, apiInt
 }
 
 // SetRelayMetrics records the per-customer request group (MAG-4081). The listeners call it once
-// per client request, through RPCConsumerLogs.AddMetricFor*, after the reply and with the
+// per client request, through RPCLogs.AddMetricFor*, after the reply and with the
 // request's final outcome in Success. It does not touch the per-endpoint families: those are
 // per attempt and owned by RecordDirectRelayEnd, and counting them here too would double count.
 //

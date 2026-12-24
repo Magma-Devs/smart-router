@@ -52,7 +52,7 @@ func TestDirectRPCSessionConnection_InterfaceCompliance(t *testing.T) {
 	assert.Equal(t, "eth-mainnet.g.alchemy.com", drsc.GetEndpointAddress())
 }
 
-func TestSingleConsumerSession_GetDirectConnection(t *testing.T) {
+func TestSingleSession_GetDirectConnection(t *testing.T) {
 	ctx := context.Background()
 	nodeUrl := common.NodeUrl{Url: "https://test.example.com"}
 
@@ -65,7 +65,7 @@ func TestSingleConsumerSession_GetDirectConnection(t *testing.T) {
 		QoSManager:       &qos.QoSManager{},
 	}
 
-	session := &SingleConsumerSession{
+	session := &SingleSession{
 		Connection: drsc,
 	}
 
@@ -74,14 +74,14 @@ func TestSingleConsumerSession_GetDirectConnection(t *testing.T) {
 	assert.Equal(t, directConn, conn)
 }
 
-func TestSingleConsumerSession_GetProviderConnection(t *testing.T) {
+func TestSingleSession_GetProviderConnection(t *testing.T) {
 	endpointConn := &EndpointConnection{}
 	prc := &ProviderRelayConnection{
 		EndpointConnection: endpointConn,
 		QoSManager:         &qos.QoSManager{},
 	}
 
-	session := &SingleConsumerSession{
+	session := &SingleSession{
 		Connection: prc,
 	}
 
@@ -90,7 +90,7 @@ func TestSingleConsumerSession_GetProviderConnection(t *testing.T) {
 	assert.Equal(t, endpointConn, conn)
 }
 
-func TestSingleConsumerSession_IsDirectRPC(t *testing.T) {
+func TestSingleSession_IsDirectRPC(t *testing.T) {
 	ctx := context.Background()
 	nodeUrl := common.NodeUrl{Url: "https://test.example.com"}
 
@@ -122,7 +122,7 @@ func TestSingleConsumerSession_IsDirectRPC(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			session := &SingleConsumerSession{
+			session := &SingleSession{
 				Connection: tt.connection,
 			}
 			assert.Equal(t, tt.expected, session.IsDirectRPC())
@@ -130,17 +130,17 @@ func TestSingleConsumerSession_IsDirectRPC(t *testing.T) {
 	}
 }
 
-func TestSingleConsumerSession_GetSessionQoSManager(t *testing.T) {
+func TestSingleSession_GetSessionQoSManager(t *testing.T) {
 	qosManager := &qos.QoSManager{}
 
 	tests := []struct {
 		name     string
-		session  *SingleConsumerSession
+		session  *SingleSession
 		expected *qos.QoSManager
 	}{
 		{
 			name: "gets QoS from connection",
-			session: &SingleConsumerSession{
+			session: &SingleSession{
 				Connection: &DirectRPCSessionConnection{
 					QoSManager: qosManager,
 				},
@@ -149,7 +149,7 @@ func TestSingleConsumerSession_GetSessionQoSManager(t *testing.T) {
 		},
 		{
 			name: "fallback to legacy QoSManager field",
-			session: &SingleConsumerSession{
+			session: &SingleSession{
 				Connection: nil,
 				QoSManager: qosManager,
 			},
@@ -254,7 +254,7 @@ func TestSessionConnection_TypeSafety(t *testing.T) {
 	require.NoError(t, err)
 
 	// Create a session with DirectRPCSessionConnection
-	directSession := &SingleConsumerSession{
+	directSession := &SingleSession{
 		Connection: &DirectRPCSessionConnection{
 			DirectConnection: directConn,
 			QoSManager:       &qos.QoSManager{},
@@ -266,7 +266,7 @@ func TestSessionConnection_TypeSafety(t *testing.T) {
 	assert.False(t, ok, "DirectRPC session should not return provider connection")
 
 	// Create a session with ProviderRelayConnection
-	providerSession := &SingleConsumerSession{
+	providerSession := &SingleSession{
 		Connection: &ProviderRelayConnection{
 			EndpointConnection: &EndpointConnection{},
 			QoSManager:         &qos.QoSManager{},
@@ -278,16 +278,16 @@ func TestSessionConnection_TypeSafety(t *testing.T) {
 	assert.False(t, ok, "Provider relay session should not return direct connection")
 }
 
-func TestGetConsumerSessionInstanceFromEndpoint_Integration(t *testing.T) {
+func TestGetSessionInstanceFromEndpoint_Integration(t *testing.T) {
 	// This test verifies that the Connection field is properly set when creating
-	// sessions through GetConsumerSessionInstanceFromEndpoint (the actual production path)
+	// sessions through GetSessionInstanceFromEndpoint (the actual production path)
 
 	// Initialize random seed (required by session creation)
 	rand.InitRandomSeed()
 
-	// Create a ConsumerSessionsWithProvider
-	cswp := &ConsumerSessionsWithProvider{
-		Sessions:       make(map[int64]*SingleConsumerSession),
+	// Create a ProviderSessions
+	cswp := &ProviderSessions{
+		Sessions:       make(map[int64]*SingleSession),
 		PairingEpoch:   100,
 		StaticProvider: false,
 		PublicAddress:  "provider@test123",
@@ -299,7 +299,7 @@ func TestGetConsumerSessionInstanceFromEndpoint_Integration(t *testing.T) {
 	networkAddress := "provider.example.com:443"
 
 	// Get/Create a session (this is the real production path)
-	session, epoch, err := cswp.GetConsumerSessionInstanceFromEndpoint(
+	session, epoch, err := cswp.GetSessionInstanceFromEndpoint(
 		endpointConnection,
 		qosManager,
 		networkAddress,
@@ -339,9 +339,9 @@ func TestGetConsumerSessionInstanceFromEndpoint_Integration(t *testing.T) {
 	assert.Equal(t, qosManager, session.QoSManager, "Legacy QoSManager field should still be set")
 }
 
-func TestSingleConsumerSession_Free_WithNilEndpointConnection(t *testing.T) {
+func TestSingleSession_Free_WithNilEndpointConnection(t *testing.T) {
 	// Test that Free() doesn't panic when EndpointConnection is nil (direct RPC session)
-	session := &SingleConsumerSession{
+	session := &SingleSession{
 		EndpointConnection: nil, // Direct RPC session won't have this
 		Connection: &DirectRPCSessionConnection{
 			QoSManager: &qos.QoSManager{},
@@ -355,9 +355,9 @@ func TestSingleConsumerSession_Free_WithNilEndpointConnection(t *testing.T) {
 	})
 }
 
-func TestSingleConsumerSession_TryUseSession_WithNilEndpointConnection(t *testing.T) {
+func TestSingleSession_TryUseSession_WithNilEndpointConnection(t *testing.T) {
 	// Test that TryUseSession() doesn't panic when EndpointConnection is nil (direct RPC session)
-	session := &SingleConsumerSession{
+	session := &SingleSession{
 		EndpointConnection: nil, // Direct RPC session won't have this
 		Connection: &DirectRPCSessionConnection{
 			QoSManager: &qos.QoSManager{},

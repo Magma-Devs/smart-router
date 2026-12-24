@@ -142,11 +142,11 @@ func TestValidateProviderTier_RunsConcurrently(t *testing.T) {
 
 func TestChainIsDark(t *testing.T) {
 	const chainKey = "BSC-jsonrpc"
-	session := map[uint64]*routersession.ConsumerSessionsWithProvider{0: createTestProviderSession("p", 1)}
+	session := map[uint64]*routersession.ProviderSessions{0: createTestProviderSession("p", 1)}
 
 	for _, tc := range []struct {
 		name           string
-		static, backup map[uint64]*routersession.ConsumerSessionsWithProvider
+		static, backup map[uint64]*routersession.ProviderSessions
 		wantDark       bool
 	}{
 		{"primaries healthy", session, nil, false},
@@ -196,8 +196,8 @@ func TestSeedInitialHealth_NilReceiverIsSafe(t *testing.T) {
 }
 
 func TestMergeRecoveredSessions(t *testing.T) {
-	convert := func(providers []*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ConsumerSessionsWithProvider {
-		out := make(map[uint64]*routersession.ConsumerSessionsWithProvider, len(providers))
+	convert := func(providers []*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ProviderSessions {
+		out := make(map[uint64]*routersession.ProviderSessions, len(providers))
 		for i, p := range providers {
 			out[uint64(i)] = createTestProviderSession(p.Name, 0)
 		}
@@ -205,12 +205,12 @@ func TestMergeRecoveredSessions(t *testing.T) {
 	}
 
 	t.Run("no recoveries returns the original map untouched", func(t *testing.T) {
-		existing := map[uint64]*routersession.ConsumerSessionsWithProvider{0: createTestProviderSession("a", 1)}
+		existing := map[uint64]*routersession.ProviderSessions{0: createTestProviderSession("a", 1)}
 		require.Equal(t, existing, mergeRecoveredSessions(existing, nil, convert, 7))
 	})
 
 	t.Run("recovered sessions append past the highest existing index", func(t *testing.T) {
-		existing := map[uint64]*routersession.ConsumerSessionsWithProvider{
+		existing := map[uint64]*routersession.ProviderSessions{
 			0: createTestProviderSession("a", 1),
 			5: createTestProviderSession("b", 1),
 		}
@@ -277,9 +277,9 @@ func TestReadmitRecoveredProviders_RestoresBothTiers(t *testing.T) {
 	require.True(t, rpsr.chainIsDark(chainKey))
 
 	var convertCalls int32
-	convert := func(providers []*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ConsumerSessionsWithProvider {
+	convert := func(providers []*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ProviderSessions {
 		atomic.AddInt32(&convertCalls, 1)
-		out := make(map[uint64]*routersession.ConsumerSessionsWithProvider, len(providers))
+		out := make(map[uint64]*routersession.ProviderSessions, len(providers))
 		for i, p := range providers {
 			out[uint64(i)] = createTestProviderSession(p.Name, 0)
 		}
@@ -306,7 +306,7 @@ func TestReadmitRecoveredProviders_NoRecoveriesStillRecordsStillFailed(t *testin
 	rpsr.failedStaticProviders[chainKey] = stillFailing
 
 	rpsr.readmitRecoveredProviders(chainKey, rpcEndpoint,
-		func([]*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ConsumerSessionsWithProvider {
+		func([]*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ProviderSessions {
 			t.Fatal("nothing recovered — must not build sessions")
 			return nil
 		},
@@ -348,8 +348,8 @@ func TestVerificationRetries_DarkChainAdoptsProviderWhenItReturns(t *testing.T) 
 	go func() {
 		defer close(done)
 		rpsr.runVerificationRetries(ctx, chainKey, nil, rpcEndpoint,
-			func(providers []*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ConsumerSessionsWithProvider {
-				out := make(map[uint64]*routersession.ConsumerSessionsWithProvider, len(providers))
+			func(providers []*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ProviderSessions {
+				out := make(map[uint64]*routersession.ProviderSessions, len(providers))
 				for i, p := range providers {
 					out[uint64(i)] = createTestProviderSession(p.Name, 0)
 				}
@@ -392,7 +392,7 @@ func TestVerificationRetries_IdlesUntilCancelled(t *testing.T) {
 	go func() {
 		defer close(done)
 		rpsr.runVerificationRetries(ctx, chainKey, nil, rpcEndpoint,
-			func([]*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ConsumerSessionsWithProvider {
+			func([]*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ProviderSessions {
 				t.Error("no failed providers — must not build sessions")
 				return nil
 			})
@@ -424,7 +424,7 @@ func TestVerificationRetries_ChainsAreIsolated(t *testing.T) {
 
 	smHealthy, _ := createTestSessionManager("ETH1", "jsonrpc")
 	rpsr.sessionManagers[healthyKey] = smHealthy
-	rpsr.providerSessions[healthyKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{
+	rpsr.providerSessions[healthyKey] = map[uint64]*routersession.ProviderSessions{
 		0: createTestProviderSession("eth-primary", 1),
 	}
 
@@ -443,7 +443,7 @@ func TestVerificationRetries_ChainsAreIsolated(t *testing.T) {
 	go func() {
 		defer close(done)
 		rpsr.runVerificationRetries(ctx, darkKey, nil, darkEndpoint,
-			func([]*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ConsumerSessionsWithProvider {
+			func([]*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ProviderSessions {
 				return nil
 			})
 	}()
@@ -501,8 +501,8 @@ func TestUpdateEpoch_PromotedProviderLeavesTheFailedList(t *testing.T) {
 	rpsr.failedStaticProviders[chainKey] = staticProviders
 	rpsr.failedBackupProviders[chainKey] = backupProviders
 
-	convert := func(providers []*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ConsumerSessionsWithProvider {
-		out := make(map[uint64]*routersession.ConsumerSessionsWithProvider, len(providers))
+	convert := func(providers []*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ProviderSessions {
+		out := make(map[uint64]*routersession.ProviderSessions, len(providers))
 		for i, p := range providers {
 			out[uint64(i)] = createTestProviderSession(p.Name, 0)
 		}
@@ -542,8 +542,8 @@ func TestUpdateEpoch_PromotionPrunesOnlyItsOwnTier(t *testing.T) {
 	rpsr.failedStaticProviders[chainKey] = shared
 	rpsr.failedBackupProviders[chainKey] = sharedBackup
 
-	convert := func(providers []*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ConsumerSessionsWithProvider {
-		out := make(map[uint64]*routersession.ConsumerSessionsWithProvider, len(providers))
+	convert := func(providers []*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ProviderSessions {
+		out := make(map[uint64]*routersession.ProviderSessions, len(providers))
 		for i, p := range providers {
 			out[uint64(i)] = createTestProviderSession(p.Name, 0)
 		}

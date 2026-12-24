@@ -92,8 +92,8 @@ func TestRelayInnerDirect_BinaryCallDoesNotWaitOnStalledReflection(t *testing.T)
 	endpoint := &routersession.Endpoint{NetworkAddress: nodeUrl.Url, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{directConn}}
 	h := &directRelayHarness{
 		rpcss: &RPCSmartRouterServer{listenEndpoint: &routersession.RPCEndpoint{ChainID: "GRPCTEST", ApiInterface: "grpc"}},
-		session: &routersession.SingleConsumerSession{
-			Parent:     &routersession.ConsumerSessionsWithProvider{PublicAddress: "grpc-node-under-test", PairingEpoch: 100, Endpoints: []*routersession.Endpoint{endpoint}},
+		session: &routersession.SingleSession{
+			Parent:     &routersession.ProviderSessions{PublicAddress: "grpc-node-under-test", PairingEpoch: 100, Endpoints: []*routersession.Endpoint{endpoint}},
 			Connection: &routersession.DirectRPCSessionConnection{DirectConnection: directConn, EndpointAddress: nodeUrl.Url, Endpoint: endpoint},
 		},
 		endpoint: endpoint,

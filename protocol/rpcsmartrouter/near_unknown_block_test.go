@@ -83,10 +83,10 @@ func nearRouterTiers(t *testing.T, chainID string, optimizer routersession.Provi
 	chainParser.SetSpec(spec)
 
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: chainID, ApiInterface: spectypes.APIInterfaceJsonRPC}
-	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	csm := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 	hits := &atomic.Int64{}
-	providers := map[uint64]*routersession.ConsumerSessionsWithProvider{}
-	backups := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	providers := map[uint64]*routersession.ProviderSessions{}
+	backups := map[uint64]*routersession.ProviderSessions{}
 	allReplies := append(append([]upstreamReply(nil), replies...), backupReplies...)
 	endpoints := make([]*routersession.Endpoint, 0, len(allReplies))
 	for i, reply := range allReplies {
@@ -100,7 +100,7 @@ func nearRouterTiers(t *testing.T, chainID string, optimizer routersession.Provi
 		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL}, 5, "")
 		require.NoError(t, err)
 		endpoint := &routersession.Endpoint{NetworkAddress: upstream.URL, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
-		provider := routersession.NewConsumerSessionWithProvider(fmt.Sprintf("near-node-%d", i), []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+		provider := routersession.NewProviderSessions(fmt.Sprintf("near-node-%d", i), []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
 		if i < len(replies) {
 			providers[uint64(i)] = provider
@@ -111,7 +111,7 @@ func nearRouterTiers(t *testing.T, chainID string, optimizer routersession.Provi
 	}
 	require.NoError(t, csm.UpdateAllProviders(1, providers, backups))
 
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	return &RPCSmartRouterServer{
 		listenEndpoint:             rpcEndpoint,

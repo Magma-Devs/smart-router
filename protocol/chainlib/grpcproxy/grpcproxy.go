@@ -102,7 +102,7 @@ func WithCallGate(gate CallGate) ProxyOption {
 // streamCallback is optional; when non-nil the proxy offers every request to it
 // first, so server-streaming methods are served as streams instead of being forced
 // through the single-message unary path.
-func NewGRPCProxyWithReflection(cb ProxyCallBack, healthCheckPath string, cmdFlags common.ConsumerCmdFlags, healthReporter HealthReporter, reflectionSource ReflectionSource, streamCallback StreamProxyCallBack, opts ...ProxyOption) (*grpc.Server, *http.Server, error) {
+func NewGRPCProxyWithReflection(cb ProxyCallBack, healthCheckPath string, cmdFlags common.CmdFlags, healthReporter HealthReporter, reflectionSource ReflectionSource, streamCallback StreamProxyCallBack, opts ...ProxyOption) (*grpc.Server, *http.Server, error) {
 	var options proxyOptions
 	for _, opt := range opts {
 		opt(&options)

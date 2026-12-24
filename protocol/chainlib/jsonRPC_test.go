@@ -577,7 +577,7 @@ func startTestJsonRPCListener(t *testing.T, ctx context.Context, slowHandler boo
 // healthPath, so a test can put it where an operator might: on "/".
 func startTestJsonRPCListenerWithHealthPath(t *testing.T, ctx context.Context, healthPath string) (*JsonRPCChainListener, string) {
 	t.Helper()
-	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logger, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	return startTestJsonRPCListenerWithOptions(t, ctx, healthPath, nil, logger)
 }
@@ -585,14 +585,14 @@ func startTestJsonRPCListenerWithHealthPath(t *testing.T, ctx context.Context, h
 // startTestJsonRPCListenerWithOptions serves a listener with its health route on
 // healthPath, relaySender behind its relay paths (nil when a test never sends a
 // relay: the handlers dereference it) and logger as its metrics and usage sink.
-func startTestJsonRPCListenerWithOptions(t *testing.T, ctx context.Context, healthPath string, relaySender RelaySender, logger *metrics.RPCConsumerLogs) (*JsonRPCChainListener, string) {
+func startTestJsonRPCListenerWithOptions(t *testing.T, ctx context.Context, healthPath string, relaySender RelaySender, logger *metrics.RPCLogs) (*JsonRPCChainListener, string) {
 	t.Helper()
 	return startTestJsonRPCListenerWithSubscriptions(t, ctx, healthPath, relaySender, logger, nil)
 }
 
 // startTestJsonRPCListenerWithSubscriptions is startTestJsonRPCListenerWithOptions with
 // wsSubscriptionManager behind the websocket subscribe path.
-func startTestJsonRPCListenerWithSubscriptions(t *testing.T, ctx context.Context, healthPath string, relaySender RelaySender, logger *metrics.RPCConsumerLogs, wsSubscriptionManager WSSubscriptionManager) (*JsonRPCChainListener, string) {
+func startTestJsonRPCListenerWithSubscriptions(t *testing.T, ctx context.Context, healthPath string, relaySender RelaySender, logger *metrics.RPCLogs, wsSubscriptionManager WSSubscriptionManager) (*JsonRPCChainListener, string) {
 	t.Helper()
 	// ListenToMessages uses the custom rand package which requires initialization.
 	// The package-level TestMain (chain_router_test.go) does not call InitRandomSeed,
@@ -608,7 +608,7 @@ func startTestJsonRPCListenerWithSubscriptions(t *testing.T, ctx context.Context
 	}
 	listener := NewJrpcChainListener(ctx, endpoint, relaySender, alwaysHealthyReporter{}, logger, nil, wsSubscriptionManager)
 
-	cmdFlags := common.ConsumerCmdFlags{}
+	cmdFlags := common.CmdFlags{}
 	go listener.Serve(ctx, cmdFlags)
 
 	// Wait for the listener to bind and report its address.
@@ -875,7 +875,7 @@ func TestJsonRPCChainListener_WebsocketRelayUsageCarriesOrigin(t *testing.T) {
 			serveCtx, cancelServe := context.WithCancel(context.Background())
 			defer cancelServe()
 			sink := &usageCaptureSink{events: make(chan metrics.RelayUsageEvent, 8)}
-			logger, err := metrics.NewRPCConsumerLogs(nil, sink, nil)
+			logger, err := metrics.NewRPCLogs(nil, sink, nil)
 			require.NoError(t, err)
 			listener, addr := startTestJsonRPCListenerWithOptions(t, serveCtx, common.DEFAULT_HEALTH_PATH, newWSRelay(), logger)
 			t.Cleanup(func() {
@@ -959,7 +959,7 @@ func TestJsonRPCChainListener_FailedWebsocketSubscribeIsCounted(t *testing.T) {
 	serveCtx, cancelServe := context.WithCancel(context.Background())
 	defer cancelServe()
 	sink := &usageCaptureSink{events: make(chan metrics.RelayUsageEvent, 8)}
-	logger, err := metrics.NewRPCConsumerLogs(nil, sink, nil)
+	logger, err := metrics.NewRPCLogs(nil, sink, nil)
 	require.NoError(t, err)
 	listener, addr := startTestJsonRPCListenerWithSubscriptions(t, serveCtx, common.DEFAULT_HEALTH_PATH, newWSSubscribeRelay(), logger, failingSubscriptions{})
 	t.Cleanup(func() {

@@ -57,13 +57,13 @@ func TestEndpointCheckSupportForServices_StandaloneAddons(t *testing.T) {
 
 func TestIsSupportingAddon_StandaloneAddons(t *testing.T) {
 	t.Run("a provider with only standalone endpoints cannot serve base", func(t *testing.T) {
-		cswp := &ConsumerSessionsWithProvider{Endpoints: []*Endpoint{standaloneEndpoint()}}
+		cswp := &ProviderSessions{Endpoints: []*Endpoint{standaloneEndpoint()}}
 		require.True(t, cswp.IsSupportingAddon("evm"))
 		require.False(t, cswp.IsSupportingAddon(""))
 	})
 
 	t.Run("one ordinary endpoint is enough to serve base", func(t *testing.T) {
-		cswp := &ConsumerSessionsWithProvider{Endpoints: []*Endpoint{standaloneEndpoint(), baseEndpoint()}}
+		cswp := &ProviderSessions{Endpoints: []*Endpoint{standaloneEndpoint(), baseEndpoint()}}
 		require.True(t, cswp.IsSupportingAddon(""))
 		require.True(t, cswp.IsSupportingAddon("evm"))
 	})
@@ -71,13 +71,13 @@ func TestIsSupportingAddon_StandaloneAddons(t *testing.T) {
 	t.Run("the default is unchanged", func(t *testing.T) {
 		e := standaloneEndpoint()
 		e.StandaloneAddons = false
-		cswp := &ConsumerSessionsWithProvider{Endpoints: []*Endpoint{e}}
+		cswp := &ProviderSessions{Endpoints: []*Endpoint{e}}
 		require.True(t, cswp.IsSupportingAddon(""), "every existing deployment keeps serving base")
 	})
 
 	// Extensions are a separate axis and must not be affected by the addon opt-out.
 	t.Run("extension support is untouched", func(t *testing.T) {
-		cswp := &ConsumerSessionsWithProvider{Endpoints: []*Endpoint{standaloneEndpoint()}}
+		cswp := &ProviderSessions{Endpoints: []*Endpoint{standaloneEndpoint()}}
 		require.True(t, cswp.IsSupportingExtensions([]string{"evm"}, context.Background()))
 	})
 }

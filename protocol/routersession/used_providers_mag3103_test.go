@@ -111,7 +111,7 @@ func TestGetErroredProvidersIsSafeWhileFailuresAreRecorded(t *testing.T) {
 					up.RemoveUsed(provider, key, failure)
 				} else {
 					// The pre-dispatch path: a provider was dropped after AddUsed by a filter.
-					up.AddUsed(ConsumerSessionsMap{provider: &SessionInfo{}}, nil)
+					up.AddUsed(SessionsMap{provider: &SessionInfo{}}, nil)
 					up.ReleaseFromLatestBatch(provider, key, failure)
 				}
 			}

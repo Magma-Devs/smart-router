@@ -11,15 +11,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func directRPCProviderForAcquisition(t *testing.T) (*ConsumerSessionsWithProvider, *Endpoint) {
+func directRPCProviderForAcquisition(t *testing.T) (*ProviderSessions, *Endpoint) {
 	t.Helper()
 	rand.InitRandomSeed()
 	nodeUrl := common.NodeUrl{Url: "https://rpc.example/v1"}
 	directConn, err := NewDirectRPCConnection(context.Background(), nodeUrl, 5, "")
 	require.NoError(t, err)
 	endpoint := &Endpoint{NetworkAddress: nodeUrl.Url, Enabled: true, DirectConnections: []DirectRPCConnection{directConn}}
-	cswp := &ConsumerSessionsWithProvider{
-		Sessions:       make(map[int64]*SingleConsumerSession),
+	cswp := &ProviderSessions{
+		Sessions:       make(map[int64]*SingleSession),
 		PairingEpoch:   100,
 		StaticProvider: true,
 		PublicAddress:  "direct-rpc-provider",
@@ -44,7 +44,7 @@ func TestAcquisition_LeavesRecoveryEvidenceAlone(t *testing.T) {
 	before := endpoint.HealthSnapshot()
 	require.True(t, before.LastRecoveryPoll.Equal(marker))
 
-	connected, endpoints, _, err := cswp.fetchEndpointConnectionFromConsumerSessionWithProvider(context.Background(), endpointPickSkipDisabled, false, "", nil, nil, nil)
+	connected, endpoints, _, err := cswp.fetchEndpointConnection(context.Background(), endpointPickSkipDisabled, false, "", nil, nil, nil)
 	require.NoError(t, err)
 	require.True(t, connected)
 	require.Len(t, endpoints, 1)
@@ -73,7 +73,7 @@ func (c *benchMidPickConn) GetURL() string {
 // and the acquisition used to write Enabled = true over the disable — putting a just-benched
 // endpoint back into rotation with its refusals at the threshold and its episode (disabledAt,
 // reason) erased. In no pick mode may the acquisition change anything about the
-// benched endpoint. With main's consumer_types.go the skip and reconnect modes fail; lend was
+// benched endpoint. With main's session_types.go the skip and reconnect modes fail; lend was
 // already guarded by MAG-4232.
 func TestAcquisition_NeverReenablesAnEndpointBenchedMidPick(t *testing.T) {
 	for _, tc := range []struct {
@@ -96,7 +96,7 @@ func TestAcquisition_NeverReenablesAnEndpointBenchedMidPick(t *testing.T) {
 				benched = endpoint.HealthSnapshot()
 			}}
 
-			connected, endpoints, _, err := cswp.fetchEndpointConnectionFromConsumerSessionWithProvider(context.Background(), tc.mode, false, "", nil, nil, nil)
+			connected, endpoints, _, err := cswp.fetchEndpointConnection(context.Background(), tc.mode, false, "", nil, nil, nil)
 			require.NoError(t, err)
 			require.True(t, connected, "the pick still returns the endpoint it read as enabled")
 			require.Len(t, endpoints, 1)
@@ -117,7 +117,7 @@ func TestReconnectRoutine_StillReenablesADisabledEndpoint(t *testing.T) {
 	}
 	require.False(t, endpoint.HealthSnapshot().Enabled)
 
-	connected, endpoints, _, err := cswp.fetchEndpointConnectionFromConsumerSessionWithProvider(context.Background(), endpointPickReconnectDisabled, false, "", nil, nil, nil)
+	connected, endpoints, _, err := cswp.fetchEndpointConnection(context.Background(), endpointPickReconnectDisabled, false, "", nil, nil, nil)
 	require.NoError(t, err)
 	require.True(t, connected)
 	require.Len(t, endpoints, 1)

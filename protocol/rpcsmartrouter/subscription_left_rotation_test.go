@@ -756,10 +756,10 @@ func TestProbeCycle_EndsTheClientsOfAWebSocketURLWhoseHTTPSSiblingLeftRotation(t
 	}
 	// Closed ports: an http connection is built without dialing, and nothing here relays.
 	firstHTTPS := endpoint("http://127.0.0.1:1")
-	require.NoError(t, f.csm.UpdateAllProviders(f.epoch, map[uint64]*routersession.ConsumerSessionsWithProvider{
-		0: routersession.NewConsumerSessionWithProvider("provider-a",
+	require.NoError(t, f.csm.UpdateAllProviders(f.epoch, map[uint64]*routersession.ProviderSessions{
+		0: routersession.NewProviderSessions("provider-a",
 			[]*routersession.Endpoint{firstHTTPS, endpoint(first.URL())}, 999999, f.epoch, int64(1)),
-		1: routersession.NewConsumerSessionWithProvider("provider-b",
+		1: routersession.NewProviderSessions("provider-b",
 			[]*routersession.Endpoint{endpoint("http://127.0.0.1:2"), endpoint(second.URL())}, 999999, f.epoch, int64(1)),
 	}, nil))
 

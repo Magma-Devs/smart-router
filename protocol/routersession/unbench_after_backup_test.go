@@ -18,27 +18,27 @@ import (
 
 // mkProviderForBenchTest builds a provider whose single endpoint points at the package's test grpc
 // server, so a session can actually be established against it.
-func mkProviderForBenchTest(address string) *ConsumerSessionsWithProvider {
-	return &ConsumerSessionsWithProvider{
+func mkProviderForBenchTest(address string) *ProviderSessions {
+	return &ProviderSessions{
 		PublicAddress:   address,
 		Endpoints:       []*Endpoint{{NetworkAddress: grpcListener, Enabled: true, Connections: []*EndpointConnection{}}},
-		Sessions:        map[int64]*SingleConsumerSession{},
+		Sessions:        map[int64]*SingleSession{},
 		MaxComputeUnits: 200,
 		PairingEpoch:    firstEpochHeight,
 	}
 }
 
 // setupBenchTestCSM returns a manager with two primaries and, optionally, one backup.
-func setupBenchTestCSM(t *testing.T, withBackup bool) *ConsumerSessionManager {
+func setupBenchTestCSM(t *testing.T, withBackup bool) *SessionManager {
 	t.Helper()
-	csm := CreateConsumerSessionManager()
-	primaries := map[uint64]*ConsumerSessionsWithProvider{
+	csm := CreateSessionManager()
+	primaries := map[uint64]*ProviderSessions{
 		0: mkProviderForBenchTest("provider@primary0"),
 		1: mkProviderForBenchTest("provider@primary1"),
 	}
-	var backups map[uint64]*ConsumerSessionsWithProvider
+	var backups map[uint64]*ProviderSessions
 	if withBackup {
-		backups = map[uint64]*ConsumerSessionsWithProvider{0: mkProviderForBenchTest("provider@backup0")}
+		backups = map[uint64]*ProviderSessions{0: mkProviderForBenchTest("provider@backup0")}
 	}
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, primaries, backups))
 	return csm
@@ -46,7 +46,7 @@ func setupBenchTestCSM(t *testing.T, withBackup bool) *ConsumerSessionManager {
 
 // blockEveryPrimary empties the valid-address pool the way repeated failures do, and records the
 // providers as blocked so the state under test is the real one rather than just an empty slice.
-func blockEveryPrimary(csm *ConsumerSessionManager) {
+func blockEveryPrimary(csm *SessionManager) {
 	csm.lock.Lock()
 	defer csm.lock.Unlock()
 	csm.currentlyBlockedProviderAddresses = append([]string{}, csm.validAddresses...)
@@ -279,8 +279,8 @@ func TestPinnedProvider_UnservableAddonWithEmptyPoolDoesNotRelease(t *testing.T)
 	capable := mkProviderForBenchTest("provider@primary1")
 	capable.Endpoints[0].Addons = map[string]struct{}{addon: {}}
 
-	csm := CreateConsumerSessionManager()
-	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, map[uint64]*ConsumerSessionsWithProvider{0: pinned, 1: capable}, nil))
+	csm := CreateSessionManager()
+	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, map[uint64]*ProviderSessions{0: pinned, 1: capable}, nil))
 	blockEveryPrimary(csm)
 
 	_, err := csm.GetSessions(ctx, 1, cuForFirstRequest, NewUsedProviders(nil), servicedBlockNumber, addon, nil, common.NO_STATE, 0, "", "provider@primary0")
@@ -378,10 +378,10 @@ func TestPinnedProvider_CollapsesTheRequestedProviderCount(t *testing.T) {
 
 // newCaseTwinCSM pairs two providers whose names differ only in case and blocks both. Boot
 // validation compares provider names exactly, so this is a configuration the router accepts.
-func newCaseTwinCSM(t *testing.T) *ConsumerSessionManager {
+func newCaseTwinCSM(t *testing.T) *SessionManager {
 	t.Helper()
-	csm := CreateConsumerSessionManager()
-	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, map[uint64]*ConsumerSessionsWithProvider{
+	csm := CreateSessionManager()
+	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, map[uint64]*ProviderSessions{
 		0: mkProviderForBenchTest("provider@Node-A"),
 		1: mkProviderForBenchTest("provider@node-a"),
 	}, nil))

@@ -341,12 +341,12 @@ func TestSubscriptionEnd_RouterStopOnABootedEndpoint(t *testing.T) {
 	rpsr.reverifyInputs = make(map[string]*chainReverifyInputs)
 	endpoint := &routersession.RPCEndpoint{ChainID: "XRPT", ApiInterface: spectypes.APIInterfaceJsonRPC, NetworkAddress: "127.0.0.1:0"}
 	metricsManager := metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{})
-	logs, err := metrics.NewRPCConsumerLogs(metricsManager, nil, nil)
+	logs, err := metrics.NewRPCLogs(metricsManager, nil, nil)
 	require.NoError(t, err)
 	options := &rpcSmartRouterStartOptions{
 		rpcEndpoints: []*routersession.RPCEndpoint{endpoint},
 		strategy:     provideroptimizer.StrategyBalanced,
-		cmdFlags:     common.ConsumerCmdFlags{StaticSpecPaths: []string{specPath}},
+		cmdFlags:     common.CmdFlags{StaticSpecPaths: []string{specPath}},
 		staticProvidersList: []*routersession.RPCStaticProviderEndpoint{{
 			Name: "node-a", ChainID: "XRPT", ApiInterface: spectypes.APIInterfaceJsonRPC,
 			NodeUrls: []common.NodeUrl{{Url: node.URL}, {Url: "ws" + strings.TrimPrefix(node.URL, "http")}},

@@ -286,7 +286,7 @@ func TestCreateSmartRouterEndpoint_PathLostAtBootComesBackOnRetry(t *testing.T) 
 	rpsr.reverifyInputs = make(map[string]*chainReverifyInputs)
 	endpoint := &routersession.RPCEndpoint{ChainID: "TONT", ApiInterface: spectypes.APIInterfaceRest, NetworkAddress: "127.0.0.1:0"}
 	metricsManager := metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{})
-	logs, err := metrics.NewRPCConsumerLogs(metricsManager, nil, nil)
+	logs, err := metrics.NewRPCLogs(metricsManager, nil, nil)
 	require.NoError(t, err)
 	csProvider := tontProvider(commonlib.NodeUrl{Url: cs.srv.URL})
 	taProvider := tontProvider(commonlib.NodeUrl{Url: ta.srv.URL})
@@ -294,7 +294,7 @@ func TestCreateSmartRouterEndpoint_PathLostAtBootComesBackOnRetry(t *testing.T) 
 	options := &rpcSmartRouterStartOptions{
 		rpcEndpoints:        []*routersession.RPCEndpoint{endpoint},
 		strategy:            provideroptimizer.StrategyBalanced,
-		cmdFlags:            commonlib.ConsumerCmdFlags{StaticSpecPaths: []string{"../chainlib/testdata/ton_internal_paths.json"}},
+		cmdFlags:            commonlib.CmdFlags{StaticSpecPaths: []string{"../chainlib/testdata/ton_internal_paths.json"}},
 		staticProvidersList: []*routersession.RPCStaticProviderEndpoint{csProvider, taProvider},
 	}
 	require.NoError(t, rpsr.CreateSmartRouterEndpoint(ctx, endpoint, make(chan error, 1), &commonlib.SafeSyncMap[string, *provideroptimizer.ProviderOptimizer]{},

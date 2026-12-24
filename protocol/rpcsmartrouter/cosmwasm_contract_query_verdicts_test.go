@@ -74,19 +74,19 @@ func cosmWasmRouterWithBackups(t *testing.T, apiInterface string, nodeURLs, back
 
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: "COSMOSHUB", ApiInterface: apiInterface}
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "COSMOSHUB")
-	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	csm := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 	allURLs := append(append([]common.NodeUrl(nil), nodeURLs...), backupURLs...)
 	endpoints := make([]*routersession.Endpoint, 0, len(allURLs))
 	names := make([]string, 0, len(allURLs))
-	providers := map[uint64]*routersession.ConsumerSessionsWithProvider{}
-	backups := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	providers := map[uint64]*routersession.ProviderSessions{}
+	backups := map[uint64]*routersession.ProviderSessions{}
 	for i, nodeURL := range allURLs {
 		connection, err := routersession.NewDirectRPCConnection(ctx, nodeURL, 5, "")
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = connection.Close() })
 		endpoint := &routersession.Endpoint{NetworkAddress: nodeURL.Url, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
 		name := fmt.Sprintf("cosmwasm-%d-%s", i, t.Name())
-		provider := routersession.NewConsumerSessionWithProvider(name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+		provider := routersession.NewProviderSessions(name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
 		if i < len(nodeURLs) {
 			providers[uint64(i)] = provider
@@ -98,7 +98,7 @@ func cosmWasmRouterWithBackups(t *testing.T, apiInterface string, nodeURLs, back
 	}
 	require.NoError(t, csm.UpdateAllProviders(1, providers, backups))
 
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	return &RPCSmartRouterServer{
 		listenEndpoint:     rpcEndpoint,

@@ -84,11 +84,11 @@ func TestJSONRPCListener_AnEncodedFailedAnswerGoesBackDecoded(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	endpoint := &routersession.RPCEndpoint{NetworkAddress: "127.0.0.1:0", ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC, HealthCheckPath: common.DEFAULT_HEALTH_PATH}
 	listener := chainlib.NewJrpcChainListener(ctx, endpoint, server, nil, logs, nil, NewNoOpWSSubscriptionManager("ETH1", spectypes.APIInterfaceJsonRPC))
-	go listener.Serve(ctx, common.ConsumerCmdFlags{})
+	go listener.Serve(ctx, common.CmdFlags{})
 	t.Cleanup(func() {
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer shutdownCancel()
@@ -257,22 +257,22 @@ func TestRESTListener_AFailedAnswerKeepsItsRetryAfter(t *testing.T) {
 	conn, err := routersession.NewDirectRPCConnection(ctx, endpoint.NodeUrls[0], 5, spectypes.APIInterfaceRest)
 	require.NoError(t, err)
 	defer conn.Close()
-	provider := routersession.NewConsumerSessionWithProvider("rest-upstream", []*routersession.Endpoint{{
+	provider := routersession.NewProviderSessions("rest-upstream", []*routersession.Endpoint{{
 		NetworkAddress: endpoint.NodeUrls[0].Url, Enabled: true,
 		DirectConnections: []routersession.DirectRPCConnection{conn},
 	}}, 100000, 1, 1)
 	provider.StaticProvider = true
 	sessionManager, rpcEndpoint := createTestSessionManager("COSMOSHUB", spectypes.APIInterfaceRest)
 	rpcEndpoint.NetworkAddress = "127.0.0.1:0"
-	require.NoError(t, sessionManager.UpdateAllProviders(1, map[uint64]*routersession.ConsumerSessionsWithProvider{0: provider}, nil))
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	require.NoError(t, sessionManager.UpdateAllProviders(1, map[uint64]*routersession.ProviderSessions{0: provider}, nil))
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	server := &RPCSmartRouterServer{
 		chainParser: parser, sessionManager: sessionManager, listenEndpoint: rpcEndpoint,
 		rpcSmartRouterLogs: logs, consistencyConfig: relaycore.DefaultConsistencyValidationConfig(),
 	}
 	listener := chainlib.NewRestChainListener(ctx, rpcEndpoint, server, nil, logs)
-	go listener.Serve(ctx, common.ConsumerCmdFlags{})
+	go listener.Serve(ctx, common.CmdFlags{})
 	t.Cleanup(func() {
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), time.Second)
 		defer shutdownCancel()

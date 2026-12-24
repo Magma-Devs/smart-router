@@ -71,7 +71,7 @@ func TestSendRelayToEndpoint_ThresholdGuardReleasesGatheredSessions(t *testing.T
 	require.NoError(t, err)
 
 	const providerAddress = "provider@only-provider"
-	provider := &routersession.ConsumerSessionsWithProvider{
+	provider := &routersession.ProviderSessions{
 		PublicAddress: providerAddress,
 		Endpoints: []*routersession.Endpoint{{
 			NetworkAddress:    upstream.URL,
@@ -79,17 +79,17 @@ func TestSendRelayToEndpoint_ThresholdGuardReleasesGatheredSessions(t *testing.T
 			Connections:       []*routersession.EndpointConnection{},
 			DirectConnections: []routersession.DirectRPCConnection{directConn},
 		}},
-		Sessions:        map[int64]*routersession.SingleConsumerSession{},
+		Sessions:        map[int64]*routersession.SingleSession{},
 		MaxComputeUnits: 200,
 		PairingEpoch:    1,
 	}
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: "COSMOSHUB", ApiInterface: "rest"}
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "COSMOSHUB")
-	sessionManager := routersession.NewConsumerSessionManager(
+	sessionManager := routersession.NewSessionManager(
 		rpcEndpoint, optimizer, nil, "test-router",
 		routersession.NewActiveSubscriptionProvidersStorage())
 	require.NoError(t, sessionManager.UpdateAllProviders(1,
-		map[uint64]*routersession.ConsumerSessionsWithProvider{0: provider}, nil))
+		map[uint64]*routersession.ProviderSessions{0: provider}, nil))
 
 	// The caller wants a quorum of three. GetSessions fills one, returns it with a nil error, and
 	// the guard fires on 1 < 3.
@@ -166,7 +166,7 @@ func TestSendRelayToDirectEndpoints_CrossValidationGuardReleasesASessionlessEntr
 	require.NoError(t, err)
 
 	usedProviders := routersession.NewUsedProviders(nil)
-	sessions := routersession.ConsumerSessionsMap{"provider@sessionless": &routersession.SessionInfo{}}
+	sessions := routersession.SessionsMap{"provider@sessionless": &routersession.SessionInfo{}}
 	usedProviders.AddUsed(sessions, nil)
 	require.Equal(t, 1, usedProviders.CurrentlyUsed(), "setup: AddUsed must register the entry")
 
@@ -217,12 +217,12 @@ func TestSendRelayToDirectEndpoints_CrossValidationGuardReleasesADegradedSession
 	const providerAddress = "provider@degraded"
 	const reservedCu = uint64(10)
 	endpoint := &routersession.Endpoint{NetworkAddress: "http://degraded:8545"}
-	parent := &routersession.ConsumerSessionsWithProvider{
+	parent := &routersession.ProviderSessions{
 		PublicAddress:    providerAddress,
 		Endpoints:        []*routersession.Endpoint{endpoint},
 		UsedComputeUnits: reservedCu,
 	}
-	session := &routersession.SingleConsumerSession{
+	session := &routersession.SingleSession{
 		Parent:     parent,
 		Connection: &routersession.DirectRPCSessionConnection{Endpoint: endpoint},
 	}
@@ -232,7 +232,7 @@ func TestSendRelayToDirectEndpoints_CrossValidationGuardReleasesADegradedSession
 	// What GetSessions does for a degraded request: the session is keyed without the extension.
 	usedProviders := routersession.NewUsedProviders(nil)
 	require.NoError(t, session.SetUsageForSession(reservedCu, nil, usedProviders, routersession.NewRouterKey(nil)))
-	sessions := routersession.ConsumerSessionsMap{providerAddress: &routersession.SessionInfo{Session: session}}
+	sessions := routersession.SessionsMap{providerAddress: &routersession.SessionInfo{Session: session}}
 	usedProviders.AddUsed(sessions, nil)
 	require.Equal(t, 1, usedProviders.CurrentlyUsed(), "setup: AddUsed must register the session")
 

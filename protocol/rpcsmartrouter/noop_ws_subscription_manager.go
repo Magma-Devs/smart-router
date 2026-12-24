@@ -36,7 +36,7 @@ func (n *NoOpWSSubscriptionManager) StartSubscription(
 	ctx context.Context,
 	protocolMessage chainlib.ProtocolMessage,
 	dappID string,
-	consumerIp string,
+	clientIp string,
 	webSocketConnectionUniqueId string,
 	metricsData *metrics.RelayMetrics,
 ) (firstReply *pairingtypes.RelayReply, repliesChan <-chan *pairingtypes.RelayReply, err error) {
@@ -55,7 +55,7 @@ func (n *NoOpWSSubscriptionManager) Unsubscribe(
 	ctx context.Context,
 	protocolMessage chainlib.ProtocolMessage,
 	dappID string,
-	consumerIp string,
+	clientIp string,
 	webSocketConnectionUniqueId string,
 	metricsData *metrics.RelayMetrics,
 ) ([]byte, error) {
@@ -70,7 +70,7 @@ func (n *NoOpWSSubscriptionManager) Unsubscribe(
 func (n *NoOpWSSubscriptionManager) UnsubscribeAll(
 	ctx context.Context,
 	dappID string,
-	consumerIp string,
+	clientIp string,
 	webSocketConnectionUniqueId string,
 	metricsData *metrics.RelayMetrics,
 ) error {

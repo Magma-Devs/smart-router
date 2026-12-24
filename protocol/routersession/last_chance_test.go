@@ -23,27 +23,27 @@ import (
 
 var errLastChanceRelay = errors.New("upstream refused the relay")
 
-func lcProvider(t *testing.T, name, url string) *ConsumerSessionsWithProvider {
+func lcProvider(t *testing.T, name, url string) *ProviderSessions {
 	t.Helper()
 	conn, err := NewDirectRPCConnection(context.Background(), common.NodeUrl{Url: url}, 5, "jsonrpc")
 	require.NoError(t, err)
-	p := NewConsumerSessionWithProvider(name, []*Endpoint{{
+	p := NewProviderSessions(name, []*Endpoint{{
 		NetworkAddress: url, Enabled: true, DirectConnections: []DirectRPCConnection{conn},
 	}}, 999999, 1, int64(1))
 	p.StaticProvider = true
 	return p
 }
 
-func lcCSM(t *testing.T, primaries []*ConsumerSessionsWithProvider, backups []*ConsumerSessionsWithProvider) *ConsumerSessionManager {
+func lcCSM(t *testing.T, primaries []*ProviderSessions, backups []*ProviderSessions) *SessionManager {
 	t.Helper()
-	csm := CreateConsumerSessionManager()
-	pm := map[uint64]*ConsumerSessionsWithProvider{}
+	csm := CreateSessionManager()
+	pm := map[uint64]*ProviderSessions{}
 	for i, p := range primaries {
 		pm[uint64(i)] = p
 	}
-	var bm map[uint64]*ConsumerSessionsWithProvider
+	var bm map[uint64]*ProviderSessions
 	if len(backups) > 0 {
-		bm = map[uint64]*ConsumerSessionsWithProvider{}
+		bm = map[uint64]*ProviderSessions{}
 		for i, b := range backups {
 			bm[uint64(i)] = b
 		}
@@ -52,23 +52,23 @@ func lcCSM(t *testing.T, primaries []*ConsumerSessionsWithProvider, backups []*C
 	return csm
 }
 
-func lcGet(csm *ConsumerSessionManager, used *UsedProviders) (ConsumerSessionsMap, error) {
+func lcGet(csm *SessionManager, used *UsedProviders) (SessionsMap, error) {
 	return csm.GetSessions(context.Background(), 1, 10, used, spectypes.LATEST_BLOCK, "", nil, common.NO_STATE, 0, "", "")
 }
 
 // lcBackupWithDebug is a backup named "backup" whose only URL also serves the debug add-on.
-func lcBackupWithDebug(t *testing.T) *ConsumerSessionsWithProvider {
+func lcBackupWithDebug(t *testing.T) *ProviderSessions {
 	t.Helper()
 	b := lcProvider(t, "backup", "http://127.0.0.1:2")
 	b.Endpoints[0].Addons = map[string]struct{}{"debug": {}}
 	return b
 }
 
-func lcGetDebug(csm *ConsumerSessionManager, used *UsedProviders) (ConsumerSessionsMap, error) {
+func lcGetDebug(csm *SessionManager, used *UsedProviders) (SessionsMap, error) {
 	return csm.GetSessions(context.Background(), 1, 10, used, spectypes.LATEST_BLOCK, "debug", nil, common.NO_STATE, 0, "", "")
 }
 
-func lcServedBy(t *testing.T, sessions ConsumerSessionsMap) string {
+func lcServedBy(t *testing.T, sessions SessionsMap) string {
 	t.Helper()
 	require.Len(t, sessions, 1)
 	for provider := range sessions {
@@ -82,7 +82,7 @@ func lcServedBy(t *testing.T, sessions ConsumerSessionsMap) string {
 func TestLastChance_LendsTheOnlyDisabledEndpoint(t *testing.T) {
 	p := lcProvider(t, "primary", "http://127.0.0.1:1")
 	disableAt(t, p.Endpoints[0], probeBase)
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{p}, nil)
+	csm := lcCSM(t, []*ProviderSessions{p}, nil)
 
 	sessions, err := lcGet(csm, NewUsedProviders(nil))
 	require.NoError(t, err, "the last chance must serve instead of No pairings available")
@@ -98,7 +98,7 @@ func TestLastChance_OncePerRequest(t *testing.T) {
 	b := lcProvider(t, "b", "http://127.0.0.1:2")
 	disableAt(t, a.Endpoints[0], probeBase)
 	disableAt(t, b.Endpoints[0], probeBase)
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{a, b}, nil)
+	csm := lcCSM(t, []*ProviderSessions{a, b}, nil)
 
 	used := NewUsedProviders(nil)
 	sessions, err := lcGet(csm, used)
@@ -108,7 +108,7 @@ func TestLastChance_OncePerRequest(t *testing.T) {
 	}
 	_, err = lcGet(csm, used)
 	require.Error(t, err, "the retry of the same request must not lend a second endpoint")
-	for _, p := range []*ConsumerSessionsWithProvider{a, b} {
+	for _, p := range []*ProviderSessions{a, b} {
 		require.False(t, p.Endpoints[0].IsEnabled(), "the failed lend and the one never lent both stay disabled")
 	}
 }
@@ -117,7 +117,7 @@ func TestLastChance_OncePerRequest(t *testing.T) {
 func TestLastChance_SkipsAProviderAlreadyTriedByThisRequest(t *testing.T) {
 	p := lcProvider(t, "primary", "http://127.0.0.1:1")
 	disableAt(t, p.Endpoints[0], probeBase)
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{p}, nil)
+	csm := lcCSM(t, []*ProviderSessions{p}, nil)
 
 	used := NewUsedProviders(nil)
 	used.AddUnwantedAddresses("primary", NewRouterKey(nil))
@@ -130,7 +130,7 @@ func TestLastChance_SkipsAProviderAlreadyTriedByThisRequest(t *testing.T) {
 func TestLastChance_NotUsedWhileABackupCanServe(t *testing.T) {
 	p := lcProvider(t, "primary", "http://127.0.0.1:1")
 	disableAt(t, p.Endpoints[0], probeBase)
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{p}, []*ConsumerSessionsWithProvider{lcProvider(t, "backup", "http://127.0.0.1:2")})
+	csm := lcCSM(t, []*ProviderSessions{p}, []*ProviderSessions{lcProvider(t, "backup", "http://127.0.0.1:2")})
 
 	used := NewUsedProviders(nil)
 	sessions, err := lcGet(csm, used)
@@ -145,7 +145,7 @@ func TestLastChance_NotUsedWhileABackupCanServe(t *testing.T) {
 func TestLastChance_LendsAProviderBlockedBeforeTheRequestArrived(t *testing.T) {
 	p := lcProvider(t, "primary", "http://127.0.0.1:1")
 	disableAt(t, p.Endpoints[0], probeBase)
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{p}, nil)
+	csm := lcCSM(t, []*ProviderSessions{p}, nil)
 
 	sessions, err := lcGet(csm, NewUsedProviders(nil)) // first request: blocks it, then lends it
 	require.NoError(t, err)
@@ -167,7 +167,7 @@ func TestLastChance_LendsAPrimaryWhenBothTiersAreDisabled(t *testing.T) {
 	b := lcProvider(t, "backup", "http://127.0.0.1:2")
 	disableAt(t, p.Endpoints[0], probeBase)
 	disableAt(t, b.Endpoints[0], probeBase)
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{p}, []*ConsumerSessionsWithProvider{b})
+	csm := lcCSM(t, []*ProviderSessions{p}, []*ProviderSessions{b})
 
 	sessions, err := lcGet(csm, NewUsedProviders(nil))
 	require.NoError(t, err)
@@ -178,7 +178,7 @@ func TestLastChance_LendsAPrimaryWhenBothTiersAreDisabled(t *testing.T) {
 // re-enable runs before the block is lifted) — is served through that working endpoint, as on main.
 func TestLastChance_StaleBlockIsServedByTheWorkingEndpoint(t *testing.T) {
 	p := lcProvider(t, "primary", "http://127.0.0.1:1")
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{p}, nil)
+	csm := lcCSM(t, []*ProviderSessions{p}, nil)
 	csm.removeAddressFromValidAddresses("primary", BlockRecord{Reason: BlockReasonAllEndpointsDisabled})
 
 	used := NewUsedProviders(nil)
@@ -196,7 +196,7 @@ func TestLastChance_LendsABackupWhenOnlyItHasTheAddon(t *testing.T) {
 	b := lcBackupWithDebug(t)
 	disableAt(t, p.Endpoints[0], probeBase)
 	disableAt(t, b.Endpoints[0], probeBase)
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{p}, []*ConsumerSessionsWithProvider{b})
+	csm := lcCSM(t, []*ProviderSessions{p}, []*ProviderSessions{b})
 
 	sessions, err := lcGetDebug(csm, NewUsedProviders(nil))
 	require.NoError(t, err)
@@ -210,7 +210,7 @@ func TestLastChance_LendsABackupWhenThePrimaryWasAlreadyTried(t *testing.T) {
 	p := lcProvider(t, "primary", "http://127.0.0.1:1")
 	b := lcProvider(t, "backup", "http://127.0.0.1:2")
 	disableAt(t, b.Endpoints[0], probeBase)
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{p}, []*ConsumerSessionsWithProvider{b})
+	csm := lcCSM(t, []*ProviderSessions{p}, []*ProviderSessions{b})
 
 	used := NewUsedProviders(nil)
 	used.AddUnwantedAddresses("primary", NewRouterKey(nil))
@@ -225,7 +225,7 @@ func TestLastChance_BackupSuccessLiftsItsBlock(t *testing.T) {
 	p := lcProvider(t, "primary", "http://127.0.0.1:1")
 	b := lcBackupWithDebug(t)
 	disableAt(t, b.Endpoints[0], probeBase)
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{p}, []*ConsumerSessionsWithProvider{b})
+	csm := lcCSM(t, []*ProviderSessions{p}, []*ProviderSessions{b})
 
 	sessions, err := lcGetDebug(csm, NewUsedProviders(nil))
 	require.NoError(t, err)
@@ -250,7 +250,7 @@ func TestLastChance_StalledSuccessKeepsTheBlock(t *testing.T) {
 		disableAt(t, e, probeBase)
 		require.True(t, e.AddStateReason(EndpointDisableHeadStalled, probeBase, stalledBlock))
 	}
-	succeed := func(t *testing.T, csm *ConsumerSessionManager, e *Endpoint, sessions ConsumerSessionsMap) {
+	succeed := func(t *testing.T, csm *SessionManager, e *Endpoint, sessions SessionsMap) {
 		e.ResetHealth() // what the relay path does on the success, before OnSessionDone
 		require.True(t, e.IsEnabled())
 		require.False(t, e.IsUsable(), "precondition: the stall still holds the url out")
@@ -263,7 +263,7 @@ func TestLastChance_StalledSuccessKeepsTheBlock(t *testing.T) {
 		p := lcProvider(t, "primary", "http://127.0.0.1:1")
 		b := lcBackupWithDebug(t)
 		stall(t, b.Endpoints[0])
-		csm := lcCSM(t, []*ConsumerSessionsWithProvider{p}, []*ConsumerSessionsWithProvider{b})
+		csm := lcCSM(t, []*ProviderSessions{p}, []*ProviderSessions{b})
 		sessions, err := lcGetDebug(csm, NewUsedProviders(nil))
 		require.NoError(t, err)
 		require.Equal(t, "backup", lcServedBy(t, sessions))
@@ -275,7 +275,7 @@ func TestLastChance_StalledSuccessKeepsTheBlock(t *testing.T) {
 	t.Run("primary", func(t *testing.T) {
 		p := lcProvider(t, "primary", "http://127.0.0.1:1")
 		stall(t, p.Endpoints[0])
-		csm := lcCSM(t, []*ConsumerSessionsWithProvider{p}, nil)
+		csm := lcCSM(t, []*ProviderSessions{p}, nil)
 		_, _ = lcGet(csm, NewUsedProviders(nil)) // first request: provider gets blocked, then lent
 		sessions, err := lcGet(csm, NewUsedProviders(nil))
 		require.NoError(t, err)
@@ -306,7 +306,7 @@ func TestLastChance_StalledSuccessKeepsTheBlock(t *testing.T) {
 func TestPoolEmptyRelease_LendsAProviderWithNoUsableURLInsteadOfReleasingIt(t *testing.T) {
 	p := lcProvider(t, "primary", "http://127.0.0.1:1")
 	disableAt(t, p.Endpoints[0], probeBase)
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{p}, nil)
+	csm := lcCSM(t, []*ProviderSessions{p}, nil)
 	first, err := lcGet(csm, NewUsedProviders(nil)) // blocks the provider on the way, then lends it
 	require.NoError(t, err)
 	lcDone(t, csm, first) // the lent answer did not switch the url on
@@ -329,7 +329,7 @@ func TestPoolEmptyRelease_LendsAProviderWithNoUsableURLInsteadOfReleasingIt(t *t
 func TestPoolEmptyRelease_StillReleasesAProviderWhoseURLIsUsableAgain(t *testing.T) {
 	p := lcProvider(t, "primary", "http://127.0.0.1:1")
 	disableAt(t, p.Endpoints[0], probeBase)
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{p}, nil)
+	csm := lcCSM(t, []*ProviderSessions{p}, nil)
 	first, err := lcGet(csm, NewUsedProviders(nil)) // blocks the provider on the way, then lends it
 	require.NoError(t, err)
 	for _, s := range first {
@@ -353,7 +353,7 @@ func TestPoolEmptyRelease_StillReleasesAProviderWhoseURLIsUsableAgain(t *testing
 // as a lent attempt.
 func TestLastChance_SuccessOnAnUnlistedLentProviderDropsTheFlag(t *testing.T) {
 	p := lcProvider(t, "primary", "http://127.0.0.1:1")
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{p}, nil)
+	csm := lcCSM(t, []*ProviderSessions{p}, nil)
 	p.atomicWriteBlockedStatus(BlockedProviderSessionUsedStatus) // lent by the walk while on no list
 	require.Empty(t, csm.ProviderRoutingSnapshot().CurrentlyBlockedProviderAddresses)
 	sessions, err := lcGet(csm, NewUsedProviders(nil))
@@ -366,7 +366,7 @@ func TestLastChance_SuccessOnAnUnlistedLentProviderDropsTheFlag(t *testing.T) {
 }
 
 // lcDone hands every session of a lent request back as answered.
-func lcDone(t *testing.T, csm *ConsumerSessionManager, sessions ConsumerSessionsMap) {
+func lcDone(t *testing.T, csm *SessionManager, sessions SessionsMap) {
 	t.Helper()
 	for _, s := range sessions {
 		require.NoError(t, csm.OnSessionDone(s.Session, spectypes.LATEST_BLOCK, 10, time.Millisecond, time.Millisecond, 1, 1, 1, false, nil))
@@ -379,7 +379,7 @@ func lcDone(t *testing.T, csm *ConsumerSessionManager, sessions ConsumerSessions
 func TestLastChance_AnswerThatLeavesTheURLOffKeepsTheBlock(t *testing.T) {
 	p := lcProvider(t, "primary", "http://127.0.0.1:1")
 	disableAt(t, p.Endpoints[0], probeBase)
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{p}, nil)
+	csm := lcCSM(t, []*ProviderSessions{p}, nil)
 	_, _ = lcGet(csm, NewUsedProviders(nil)) // first request: provider gets blocked, then lent
 	sessions, err := lcGet(csm, NewUsedProviders(nil))
 	require.NoError(t, err)
@@ -399,7 +399,7 @@ func TestLastChance_AnswerThatLeavesTheURLOffKeepsTheBlock(t *testing.T) {
 func TestLastChance_SecondLentSuccessLiftsTheBlock(t *testing.T) {
 	p := lcProvider(t, "primary", "http://127.0.0.1:1")
 	disableAt(t, p.Endpoints[0], probeBase)
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{p}, nil)
+	csm := lcCSM(t, []*ProviderSessions{p}, nil)
 	_, _ = lcGet(csm, NewUsedProviders(nil)) // first request: provider gets blocked, then lent
 	first, err := lcGet(csm, NewUsedProviders(nil))
 	require.NoError(t, err)
@@ -427,7 +427,7 @@ func TestLastChance_BackupReleasedByAnotherRouteDropsTheLentFlag(t *testing.T) {
 	b := lcBackupWithDebug(t)
 	disableAt(t, b.Endpoints[0], probeBase)
 	require.True(t, b.Endpoints[0].AddStateReason(EndpointDisableHeadStalled, probeBase, stalledBlock))
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{p}, []*ConsumerSessionsWithProvider{b})
+	csm := lcCSM(t, []*ProviderSessions{p}, []*ProviderSessions{b})
 	sessions, err := lcGetDebug(csm, NewUsedProviders(nil))
 	require.NoError(t, err)
 	require.Equal(t, "backup", lcServedBy(t, sessions))
@@ -448,12 +448,12 @@ func TestLastChance_BackupReleasedByAnotherRouteDropsTheLentFlag(t *testing.T) {
 func TestLastChance_NeverLendsAWebsocketURL(t *testing.T) {
 	conn, err := NewDirectRPCConnection(context.Background(), common.NodeUrl{Url: "wss://only.example"}, 5, "jsonrpc")
 	require.NoError(t, err)
-	p := NewConsumerSessionWithProvider("wsonly", []*Endpoint{{
+	p := NewProviderSessions("wsonly", []*Endpoint{{
 		NetworkAddress: "wss://only.example", Enabled: true, DirectConnections: []DirectRPCConnection{conn},
 	}}, 999999, 1, int64(1))
 	p.StaticProvider = true
 	disableAt(t, p.Endpoints[0], probeBase)
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{p}, nil)
+	csm := lcCSM(t, []*ProviderSessions{p}, nil)
 
 	_, err = lcGet(csm, NewUsedProviders(nil))
 	require.Error(t, err)
@@ -465,7 +465,7 @@ func TestLastChance_LendsAHeadStalledURL(t *testing.T) {
 	p := lcProvider(t, "primary", "http://127.0.0.1:1")
 	disableAt(t, p.Endpoints[0], probeBase)
 	require.True(t, p.Endpoints[0].AddStateReason(EndpointDisableHeadStalled, probeBase, stalledBlock))
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{p}, nil)
+	csm := lcCSM(t, []*ProviderSessions{p}, nil)
 
 	used := NewUsedProviders(nil)
 	sessions, err := lcGet(csm, used)
@@ -484,12 +484,12 @@ func TestLastChance_LendsAHeadStalledURL(t *testing.T) {
 // "No Providers For Addon" until the stall cleared. Now the debug call is lent the stalled URL,
 // while a plain call still goes to the backup first.
 func TestLastChance_HeadStalledOnlyAddonProvider(t *testing.T) {
-	newCSM := func(t *testing.T) (*ConsumerSessionsWithProvider, *ConsumerSessionManager) {
+	newCSM := func(t *testing.T) (*ProviderSessions, *SessionManager) {
 		p := lcProvider(t, "primary", "http://127.0.0.1:1")
 		p.Endpoints[0].Addons = map[string]struct{}{"debug": {}}
 		require.True(t, p.Endpoints[0].AddStateReason(EndpointDisableHeadStalled, probeBase, stalledBlock))
 		backup := lcProvider(t, "backup", "http://127.0.0.1:2")
-		return p, lcCSM(t, []*ConsumerSessionsWithProvider{p}, []*ConsumerSessionsWithProvider{backup})
+		return p, lcCSM(t, []*ProviderSessions{p}, []*ProviderSessions{backup})
 	}
 
 	t.Run("debug call is lent the stalled primary", func(t *testing.T) {
@@ -517,7 +517,7 @@ func TestLastChance_SuccessLiftsTheBlockFailureKeepsItDisabled(t *testing.T) {
 	t.Run("success", func(t *testing.T) {
 		p := lcProvider(t, "primary", "http://127.0.0.1:1")
 		disableAt(t, p.Endpoints[0], probeBase)
-		csm := lcCSM(t, []*ConsumerSessionsWithProvider{p}, nil)
+		csm := lcCSM(t, []*ProviderSessions{p}, nil)
 		_, _ = lcGet(csm, NewUsedProviders(nil)) // first request: provider gets blocked, then lent
 		sessions, err := lcGet(csm, NewUsedProviders(nil))
 		require.NoError(t, err)
@@ -532,7 +532,7 @@ func TestLastChance_SuccessLiftsTheBlockFailureKeepsItDisabled(t *testing.T) {
 	t.Run("failure", func(t *testing.T) {
 		p := lcProvider(t, "primary", "http://127.0.0.1:1")
 		disableAt(t, p.Endpoints[0], probeBase)
-		csm := lcCSM(t, []*ConsumerSessionsWithProvider{p}, nil)
+		csm := lcCSM(t, []*ProviderSessions{p}, nil)
 		sessions, err := lcGet(csm, NewUsedProviders(nil))
 		require.NoError(t, err)
 		for _, s := range sessions {
@@ -551,7 +551,7 @@ func TestLastChance_SuccessLiftsTheBlockFailureKeepsItDisabled(t *testing.T) {
 func TestLastChance_LendsAProviderReleasedByAnotherRequestMidRequest(t *testing.T) {
 	p := lcProvider(t, "primary", "http://127.0.0.1:1")
 	disableAt(t, p.Endpoints[0], probeBase)
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{p}, nil)
+	csm := lcCSM(t, []*ProviderSessions{p}, nil)
 	require.Empty(t, csm.ProviderRoutingSnapshot().CurrentlyBlockedProviderAddresses, "the other request's release left the blocked list empty")
 
 	ignored := &ignoredProviders{
@@ -559,7 +559,7 @@ func TestLastChance_LendsAProviderReleasedByAnotherRequestMidRequest(t *testing.
 		triedByThisRequest: map[string]struct{}{},
 		currentEpoch:       csm.atomicReadCurrentEpoch(),
 	}
-	got, err := csm.tryGetConsumerSessionWithProviderFromBlockedProviderList(context.Background(), 1, ignored, 10, spectypes.LATEST_BLOCK, "", nil, nil, common.NO_STATE, 0, NewUsedProviders(nil))
+	got, err := csm.tryGetProviderSessionsFromBlockedProviderList(context.Background(), 1, ignored, 10, spectypes.LATEST_BLOCK, "", nil, nil, common.NO_STATE, 0, NewUsedProviders(nil))
 	require.NoError(t, err, "the last chance must not end in No pairings available")
 	require.Contains(t, got, "primary")
 	require.True(t, got["primary"].lastChance, "the provider must be handed out for a lend, not for normal selection")
@@ -572,7 +572,7 @@ func TestLastChance_EveryConcurrentRequestIsLent(t *testing.T) {
 	const rounds, concurrent = 20, 50
 	p := lcProvider(t, "primary", "http://127.0.0.1:1")
 	disableAt(t, p.Endpoints[0], probeBase)
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{p}, nil)
+	csm := lcCSM(t, []*ProviderSessions{p}, nil)
 
 	for round := 0; round < rounds; round++ {
 		errs := make(chan error, concurrent)
@@ -598,7 +598,7 @@ func TestLastChance_EveryConcurrentRequestIsLent(t *testing.T) {
 
 // lcProviderWithWS is a provider listing an https url and a wss url — the documented ETH1
 // jsonrpc shape — with the https url first, as the chart renders it.
-func lcProviderWithWS(t *testing.T, name, httpURL, wsURL string) *ConsumerSessionsWithProvider {
+func lcProviderWithWS(t *testing.T, name, httpURL, wsURL string) *ProviderSessions {
 	t.Helper()
 	p := lcProvider(t, name, httpURL)
 	conn, err := NewDirectRPCConnection(context.Background(), common.NodeUrl{Url: wsURL}, 5, "jsonrpc")
@@ -622,7 +622,7 @@ func lcLentEndpoint(t *testing.T, info *SessionInfo) *Endpoint {
 func TestLastChance_LendsTheHttpsURLOfAProviderThatAlsoListsAWss(t *testing.T) {
 	p := lcProviderWithWS(t, "primary", "http://127.0.0.1:1", "ws://127.0.0.1:1")
 	disableAt(t, p.Endpoints[0], probeBase)
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{p}, nil)
+	csm := lcCSM(t, []*ProviderSessions{p}, nil)
 
 	sessions, err := lcGet(csm, NewUsedProviders(nil))
 	require.NoError(t, err, "the last chance must serve instead of No pairings available")
@@ -640,10 +640,10 @@ func TestLastChance_ServesAMixOfHttpsOnlyAndHttpsPlusWssProviders(t *testing.T) 
 	plain := lcProvider(t, "plain", "http://127.0.0.1:1")
 	withWS1 := lcProviderWithWS(t, "ws1", "http://127.0.0.1:2", "ws://127.0.0.1:2")
 	withWS2 := lcProviderWithWS(t, "ws2", "http://127.0.0.1:3", "ws://127.0.0.1:3")
-	for _, p := range []*ConsumerSessionsWithProvider{plain, withWS1, withWS2} {
+	for _, p := range []*ProviderSessions{plain, withWS1, withWS2} {
 		disableAt(t, p.Endpoints[0], probeBase)
 	}
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{plain, withWS1, withWS2}, nil)
+	csm := lcCSM(t, []*ProviderSessions{plain, withWS1, withWS2}, nil)
 
 	used := NewUsedProviders(nil)
 	used.AddUnwantedAddresses("plain", NewRouterKey(nil))
@@ -659,7 +659,7 @@ func TestLastChance_ServesAMixOfHttpsOnlyAndHttpsPlusWssProviders(t *testing.T) 
 // A provider whose https url is back is released as before.
 func TestProbeDirectRPCEndpoints_AWssURLDoesNotReleaseAProviderWhoseHttpsIsOff(t *testing.T) {
 	p := lcProviderWithWS(t, "primary", "http://127.0.0.1:1", "ws://127.0.0.1:1")
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{p}, nil)
+	csm := lcCSM(t, []*ProviderSessions{p}, nil)
 
 	disableAt(t, p.Endpoints[0], probeBase)
 	_, err := csm.probeDirectRPCEndpoints(p, "primary")
@@ -673,7 +673,7 @@ func TestProbeDirectRPCEndpoints_AWssURLDoesNotReleaseAProviderWhoseHttpsIsOff(t
 // lcTendermintProviderWithWS is a provider on tendermintrpc listing an http url and a ws url, both
 // built with the interface the router passes for a Tendermint provider (rpcsmartrouter builds one
 // Endpoint per url, in config order).
-func lcTendermintProviderWithWS(t *testing.T, name, httpURL, wsURL string) *ConsumerSessionsWithProvider {
+func lcTendermintProviderWithWS(t *testing.T, name, httpURL, wsURL string) *ProviderSessions {
 	t.Helper()
 	var endpoints []*Endpoint
 	for _, url := range []string{httpURL, wsURL} {
@@ -684,7 +684,7 @@ func lcTendermintProviderWithWS(t *testing.T, name, httpURL, wsURL string) *Cons
 	ws, ok := endpoints[1].DirectConnections[0].(*WebSocketDirectRPCConnection)
 	require.True(t, ok, "the ws url is a websocket connection")
 	require.False(t, ws.isJsonRPC, "the ws url was built for tendermintrpc, not jsonrpc")
-	p := NewConsumerSessionWithProvider(name, endpoints, 999999, 1, int64(1))
+	p := NewProviderSessions(name, endpoints, 999999, 1, int64(1))
 	p.StaticProvider = true
 	return p
 }
@@ -694,10 +694,10 @@ func lcTendermintProviderWithWS(t *testing.T, name, httpURL, wsURL string) *Cons
 // builds its own provider, so each assertion fails on its own.
 func TestLastChance_TendermintRPCProviderWithAWsURL(t *testing.T) {
 	// The http url is off and the ws url, which no relay uses, is on.
-	setup := func(t *testing.T) (*ConsumerSessionsWithProvider, *ConsumerSessionManager) {
+	setup := func(t *testing.T) (*ProviderSessions, *SessionManager) {
 		p := lcTendermintProviderWithWS(t, "primary", "http://127.0.0.1:1", "ws://127.0.0.1:1")
 		disableAt(t, p.Endpoints[0], probeBase)
-		return p, lcCSM(t, []*ConsumerSessionsWithProvider{p}, nil)
+		return p, lcCSM(t, []*ProviderSessions{p}, nil)
 	}
 
 	t.Run("the provider is blocked and the last chance serves the request", func(t *testing.T) {

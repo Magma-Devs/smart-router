@@ -1867,7 +1867,7 @@ func (g *GRPCDirectRPCConnection) ensureInitialized(ctx context.Context) error {
 		// in initialize() leaves no connector installed — the one that dials
 		// successfully and then finds the connection closed tears its own connector
 		// down — so retrying cannot leak a pool or publish twice. Taking a genuinely
-		// dead endpoint out of rotation is consumer_session_manager's job (endpoint
+		// dead endpoint out of rotation is session_manager's job (endpoint
 		// health, connection refusals, probe re-enable), not a latch here.
 		return err
 	}

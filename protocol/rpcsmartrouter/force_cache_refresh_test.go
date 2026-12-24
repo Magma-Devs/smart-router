@@ -27,7 +27,7 @@ const cacheWriteMargin = 300 * time.Millisecond
 // MAG-5249): same harness, opposite write outcome.
 func TestForceCacheRefreshNeitherReadsNorWritesTheCache(t *testing.T) {
 	rand.InitRandomSeed()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	chainParser := ethJsonRPCParser(t)
 	answer := refusalReply{http.StatusOK, steeringNodeAnswer}

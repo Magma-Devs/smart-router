@@ -297,7 +297,7 @@ var _ relaycore.DecidingAttemptGate = (*readDecidingAttemptGate)(nil)
 // readDecidingAttemptGate is a client request's relaycore.DecidingAttemptGate.
 type readDecidingAttemptGate struct {
 	ctx             context.Context
-	sessionManager  *routersession.ConsumerSessionManager
+	sessionManager  *routersession.SessionManager
 	protocolMessage chainlib.ProtocolMessage
 	usedProviders   *routersession.UsedProviders
 	holder          *readFaultHolder
@@ -375,7 +375,7 @@ func (rpcss *RPCSmartRouterServer) newReadDecidingAttemptGate(ctx context.Contex
 
 // untried is the providers not yet asked for the request that could take it, by tier, leaving out
 // the ones running another read's deciding attempt, and whether the request has reached the backup
-// tier (ConsumerSessionManager.UntriedProvidersForRequest). busy is the providers left out.
+// tier (SessionManager.UntriedProvidersForRequest). busy is the providers left out.
 func (g *readDecidingAttemptGate) untried() (primaries, backups []string, backupTried bool, busy []string) {
 	if g.sessionManager == nil {
 		return nil, nil, false, nil

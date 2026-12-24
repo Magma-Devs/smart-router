@@ -44,7 +44,7 @@ type cacheInf interface {
 	Wait()
 }
 
-type consumerOptimizerQoSClientInf interface {
+type optimizerQoSClientInf interface {
 	UpdatePairingListStake(stakeMap map[string]int64, chainId string, epoch uint64)
 }
 
@@ -56,7 +56,7 @@ type ProviderOptimizer struct {
 	wantedNumProvidersInConcurrency uint
 	latestSyncData                  ConcurrentBlockStore
 	stakeCache                      ProviderStakeCache // provider stake amounts used in weighted selection
-	consumerOptimizerQoSClient      consumerOptimizerQoSClientInf
+	optimizerQoSClient              optimizerQoSClientInf
 	chainId                         string
 	upstreamSelector                *UpstreamSelector            // Weighted random selection based on composite QoS scores
 	globalLatencyCalculator         *score.AdaptiveMaxCalculator // Global T-Digest for all providers' latency samples
@@ -263,8 +263,8 @@ func (po *ProviderOptimizer) UpdateWeights(weights map[string]int64, epoch uint6
 	po.stakeCache.UpdateStakes(weights)
 
 	// Update the stake map for metrics
-	if po.consumerOptimizerQoSClient != nil {
-		po.consumerOptimizerQoSClient.UpdatePairingListStake(weights, po.chainId, epoch)
+	if po.optimizerQoSClient != nil {
+		po.optimizerQoSClient.UpdatePairingListStake(weights, po.chainId, epoch)
 	}
 }
 
@@ -913,7 +913,7 @@ func (po *ProviderOptimizer) getRelayStatsTimeDiff(providerAddress string, sampl
 	return time.Since(medianTime)
 }
 
-func NewProviderOptimizer(strategy Strategy, averageBlockTIme time.Duration, wantedNumProvidersInConcurrency uint, consumerOptimizerQoSClient consumerOptimizerQoSClientInf, chainId string) *ProviderOptimizer {
+func NewProviderOptimizer(strategy Strategy, averageBlockTIme time.Duration, wantedNumProvidersInConcurrency uint, optimizerQoSClient optimizerQoSClientInf, chainId string) *ProviderOptimizer {
 	cache, err := ristretto.NewCache(&ristretto.Config[string, any]{NumCounters: CacheNumCounters, MaxCost: CacheMaxCost, BufferItems: 64, IgnoreInternalCost: true})
 	if err != nil {
 		utils.FormatFatal("failed setting up cache for queries", err)
@@ -954,7 +954,7 @@ func NewProviderOptimizer(strategy Strategy, averageBlockTIme time.Duration, wan
 		providerRelayStats:              newRelayTimeWindows(),
 		wantedNumProvidersInConcurrency: wantedNumProvidersInConcurrency,
 		stakeCache:                      NewProviderStakeCache(),
-		consumerOptimizerQoSClient:      consumerOptimizerQoSClient,
+		optimizerQoSClient:              optimizerQoSClient,
 		chainId:                         chainId,
 		upstreamSelector:                upstreamSelector,
 		globalLatencyCalculator:         globalLatencyCalculator,

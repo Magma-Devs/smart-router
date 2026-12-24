@@ -16,11 +16,11 @@ import (
 
 // reconcileFixture is the minimum wiring reconcileChainTrackers touches: a real EndpointMonitor
 // (real ChainParser, so a tracker's background poll goroutine does not panic on a nil parser) and a
-// real ConsumerSessionManager whose pairing the test drives directly.
+// real SessionManager whose pairing the test drives directly.
 type reconcileFixture struct {
 	server  *RPCSmartRouterServer
 	monitor *endpointstate.EndpointMonitor
-	csm     *routersession.ConsumerSessionManager
+	csm     *routersession.SessionManager
 	epoch   uint64
 }
 
@@ -57,7 +57,7 @@ func newReconcileFixtureWith(t *testing.T, ctx context.Context, adjust func(*end
 	rpcEndpoint := &routersession.RPCEndpoint{
 		NetworkAddress: "127.0.0.1:0", ChainID: chainID, ApiInterface: apiInterface, HealthCheckPath: "/",
 	}
-	csm := routersession.NewConsumerSessionManager(
+	csm := routersession.NewSessionManager(
 		rpcEndpoint,
 		provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, chainID),
 		nil, "provider@test", routersession.NewActiveSubscriptionProvidersStorage(),
@@ -84,11 +84,11 @@ func newReconcileFixtureWith(t *testing.T, ctx context.Context, adjust func(*end
 // carries a usable connection object while the upstream itself is unreachable.
 func (f *reconcileFixture) admit(t *testing.T, ctx context.Context, urls ...string) {
 	t.Helper()
-	pairing := make(map[uint64]*routersession.ConsumerSessionsWithProvider, len(urls))
+	pairing := make(map[uint64]*routersession.ProviderSessions, len(urls))
 	for i, url := range urls {
 		conn, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: url}, 5, "jsonrpc")
 		require.NoError(t, err)
-		pairing[uint64(i)] = routersession.NewConsumerSessionWithProvider(
+		pairing[uint64(i)] = routersession.NewProviderSessions(
 			fmt.Sprintf("provider-%d", i),
 			[]*routersession.Endpoint{{
 				NetworkAddress:    url,

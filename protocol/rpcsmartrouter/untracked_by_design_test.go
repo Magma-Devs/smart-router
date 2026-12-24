@@ -89,8 +89,8 @@ func (f *reconcileFixture) admitStandaloneBundler(t *testing.T, ctx context.Cont
 	t.Helper()
 	conn, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: url}, 5, "jsonrpc")
 	require.NoError(t, err)
-	pairing := map[uint64]*routersession.ConsumerSessionsWithProvider{
-		0: routersession.NewConsumerSessionWithProvider(
+	pairing := map[uint64]*routersession.ProviderSessions{
+		0: routersession.NewProviderSessions(
 			"bundler-provider",
 			[]*routersession.Endpoint{{
 				NetworkAddress:    url,
@@ -190,7 +190,7 @@ func TestReconcileChainTrackers_URLSharedWithABaseProviderIsTracked(t *testing.T
 		StandaloneAddons: true,
 	}
 	base := &routersession.Endpoint{NetworkAddress: url, Enabled: true}
-	pairing := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	pairing := map[uint64]*routersession.ProviderSessions{}
 	for i, p := range []struct {
 		name     string
 		endpoint *routersession.Endpoint
@@ -198,7 +198,7 @@ func TestReconcileChainTrackers_URLSharedWithABaseProviderIsTracked(t *testing.T
 		conn, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: url}, 5, "jsonrpc")
 		require.NoError(t, err)
 		p.endpoint.DirectConnections = []routersession.DirectRPCConnection{conn}
-		pairing[uint64(i)] = routersession.NewConsumerSessionWithProvider(p.name, []*routersession.Endpoint{p.endpoint}, 999999, f.epoch, int64(1))
+		pairing[uint64(i)] = routersession.NewProviderSessions(p.name, []*routersession.Endpoint{p.endpoint}, 999999, f.epoch, int64(1))
 	}
 	require.NoError(t, f.csm.UpdateAllProviders(f.epoch, pairing, nil))
 
@@ -313,7 +313,7 @@ func TestBlockTrackingFlag_IsWrittenAgainAfterItsSeriesWereDeleted(t *testing.T)
 			}
 			router := &RPCSmartRouter{
 				rpcServers:      map[string]*RPCSmartRouterServer{"ETH1-jsonrpc": f.server},
-				sessionManagers: map[string]*routersession.ConsumerSessionManager{"ETH1-jsonrpc": f.csm},
+				sessionManagers: map[string]*routersession.SessionManager{"ETH1-jsonrpc": f.csm},
 			}
 
 			f.server.reconcileChainTrackers(ctx, true)

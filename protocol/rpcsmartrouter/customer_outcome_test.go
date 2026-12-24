@@ -34,7 +34,7 @@ import (
 type outcomeCounters struct {
 	registry *prometheus.Registry
 	manager  *metrics.SmartRouterMetricsManager
-	logs     *metrics.RPCConsumerLogs
+	logs     *metrics.RPCLogs
 }
 
 func newOutcomeCounters(t *testing.T) *outcomeCounters {
@@ -42,7 +42,7 @@ func newOutcomeCounters(t *testing.T) *outcomeCounters {
 	registry := prometheus.NewRegistry()
 	manager := metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{Registry: registry})
 	require.NotNil(t, manager)
-	logs, err := metrics.NewRPCConsumerLogs(manager, nil, nil)
+	logs, err := metrics.NewRPCLogs(manager, nil, nil)
 	require.NoError(t, err)
 	return &outcomeCounters{registry: registry, manager: manager, logs: logs}
 }

@@ -265,14 +265,14 @@ func TestDirectRPCRelaySender_BroadcastRefusalVerdicts(t *testing.T) {
 // the listener's address and each upstream's endpoint.
 func startBroadcastRefusalRouter(t *testing.T, ctx context.Context, path broadcastRefusalPath, upstreams map[string]common.NodeUrl) (string, map[string]*routersession.Endpoint) {
 	t.Helper()
-	providers := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	providers := map[uint64]*routersession.ProviderSessions{}
 	endpoints := map[string]*routersession.Endpoint{}
 	for name, nodeUrl := range upstreams {
 		conn, err := routersession.NewDirectRPCConnection(ctx, nodeUrl, 5, "")
 		require.NoError(t, err)
 		t.Cleanup(func() { conn.Close() })
 		endpoint := &routersession.Endpoint{NetworkAddress: nodeUrl.Url, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{conn}}
-		provider := routersession.NewConsumerSessionWithProvider(name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+		provider := routersession.NewProviderSessions(name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
 		providers[uint64(len(providers))] = provider
 		endpoints[name] = endpoint
@@ -284,7 +284,7 @@ func startBroadcastRefusalRouter(t *testing.T, ctx context.Context, path broadca
 	chainParser, err := chainlib.NewChainParser(path.apiInterface)
 	require.NoError(t, err)
 	chainParser.SetSpec(path.spec)
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	server := &RPCSmartRouterServer{
 		chainParser: chainParser, sessionManager: sessionManager, listenEndpoint: rpcEndpoint,
@@ -296,7 +296,7 @@ func startBroadcastRefusalRouter(t *testing.T, ctx context.Context, path broadca
 	listenerDone := make(chan struct{})
 	go func() {
 		defer close(listenerDone)
-		listener.Serve(ctx, common.ConsumerCmdFlags{})
+		listener.Serve(ctx, common.CmdFlags{})
 	}()
 	t.Cleanup(func() {
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 2*time.Second)

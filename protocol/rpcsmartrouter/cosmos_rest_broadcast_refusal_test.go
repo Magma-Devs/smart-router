@@ -113,16 +113,16 @@ func TestRESTListener_CosmosBroadcastRefusal(t *testing.T) {
 			refuserEndpoint.ConnectionRefusals = 3
 			laterEndpoint := newEndpoint(common.NodeUrl{Url: later.URL})
 
-			refuser := routersession.NewConsumerSessionWithProvider("refuser", []*routersession.Endpoint{refuserEndpoint}, 100000, 1, 1)
+			refuser := routersession.NewProviderSessions("refuser", []*routersession.Endpoint{refuserEndpoint}, 100000, 1, 1)
 			refuser.StaticProvider = true
-			laterProvider := routersession.NewConsumerSessionWithProvider("later", []*routersession.Endpoint{laterEndpoint}, 100000, 1, 1)
+			laterProvider := routersession.NewProviderSessions("later", []*routersession.Endpoint{laterEndpoint}, 100000, 1, 1)
 			laterProvider.StaticProvider = true
 			sessionManager, rpcEndpoint := createTestSessionManager("COSMOSHUB", spectypes.APIInterfaceRest)
 			rpcEndpoint.NetworkAddress = "127.0.0.1:0"
 			require.NoError(t, sessionManager.UpdateAllProviders(1,
-				map[uint64]*routersession.ConsumerSessionsWithProvider{0: refuser, 1: laterProvider}, nil))
+				map[uint64]*routersession.ProviderSessions{0: refuser, 1: laterProvider}, nil))
 
-			logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+			logs, err := metrics.NewRPCLogs(nil, nil, nil)
 			require.NoError(t, err)
 			server := &RPCSmartRouterServer{
 				chainParser: parser, sessionManager: sessionManager, listenEndpoint: rpcEndpoint,
@@ -133,7 +133,7 @@ func TestRESTListener_CosmosBroadcastRefusal(t *testing.T) {
 			listenerDone := make(chan struct{})
 			go func() {
 				defer close(listenerDone)
-				listener.Serve(ctx, common.ConsumerCmdFlags{})
+				listener.Serve(ctx, common.CmdFlags{})
 			}()
 			t.Cleanup(func() {
 				shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), time.Second)

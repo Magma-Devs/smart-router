@@ -95,7 +95,7 @@ func TestReverificationScheduleValidation(t *testing.T) {
 func TestEpochRotationDoesNotProbeOrReviveDisabledURLs(t *testing.T) {
 	rig := newReverifyTestRig(t, "EPOCH_NO_PROBE", "127.0.0.1:3490")
 	session, endpoint := disabledReverifySession("provider@A")
-	rig.rpsr.providerSessions[rig.chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{0: session}
+	rig.rpsr.providerSessions[rig.chainKey] = map[uint64]*routersession.ProviderSessions{0: session}
 	rig.rpsr.reverifyInputs[rig.chainKey] = &chainReverifyInputs{
 		rpcEndpoint: rig.endpoint, configuredStatic: []*routersession.RPCStaticProviderEndpoint{makeReverifyProvider("provider@A", rig.endpoint.ChainID)},
 		validateFn: func(context.Context, *routersession.RPCStaticProviderEndpoint) error {
@@ -112,7 +112,7 @@ func TestEpochRotationDoesNotCountOneFailedPassTwice(t *testing.T) {
 	rig := newReverifyTestRig(t, "EPOCH_NO_REPEAT", "127.0.0.1:3491")
 	provider := makeReverifyProvider("provider@A", rig.endpoint.ChainID)
 	session := makeReverifySession(provider.Name, 1)
-	rig.rpsr.providerSessions[rig.chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{0: session}
+	rig.rpsr.providerSessions[rig.chainKey] = map[uint64]*routersession.ProviderSessions{0: session}
 	probes := 0
 	inputs := &chainReverifyInputs{rpcEndpoint: rig.endpoint, configuredStatic: []*routersession.RPCStaticProviderEndpoint{provider}, convertProvidersToSessions: fakeConvertSessions(2),
 		validateFn: func(context.Context, *routersession.RPCStaticProviderEndpoint) error {
@@ -136,7 +136,7 @@ func TestFullReverificationDoesNotDelayEpochRotation(t *testing.T) {
 	rig := newReverifyTestRig(t, "EPOCH_WHILE_PROBING", "127.0.0.1:3492")
 	gate := newProbeGate()
 	provider := makeReverifyProvider("provider@A", rig.endpoint.ChainID)
-	rig.rpsr.providerSessions[rig.chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeReverifySession(provider.Name, 1)}
+	rig.rpsr.providerSessions[rig.chainKey] = map[uint64]*routersession.ProviderSessions{0: makeReverifySession(provider.Name, 1)}
 	rig.rpsr.reverifyInputs[rig.chainKey] = &chainReverifyInputs{rpcEndpoint: rig.endpoint, configuredStatic: []*routersession.RPCStaticProviderEndpoint{provider, makeReverifyProvider("provider@recovered", rig.endpoint.ChainID)}, convertProvidersToSessions: fakeConvertSessions(1),
 		validateFn: func(ctx context.Context, _ *routersession.RPCStaticProviderEndpoint) error { return gate.wait(ctx) },
 	}
@@ -159,7 +159,7 @@ func TestFullReverificationCancellationKeepsHealthAndReleasesRetries(t *testing.
 	rig := newReverifyTestRig(t, "FULL_PASS_CANCEL", "127.0.0.1:3493")
 	provider := makeReverifyProvider("provider@A", rig.endpoint.ChainID)
 	session, endpoint := disabledReverifySession(provider.Name)
-	rig.rpsr.providerSessions[rig.chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{0: session}
+	rig.rpsr.providerSessions[rig.chainKey] = map[uint64]*routersession.ProviderSessions{0: session}
 	gate := newProbeGate()
 	inputs := &chainReverifyInputs{rpcEndpoint: rig.endpoint, configuredStatic: []*routersession.RPCStaticProviderEndpoint{provider},
 		validateFn: func(ctx context.Context, _ *routersession.RPCStaticProviderEndpoint) error { return gate.wait(ctx) },
@@ -248,7 +248,7 @@ func TestPeriodicRecoveryUsesServingEpochUntilRotation(t *testing.T) {
 	r.epochTimer = common.NewEpochTimer(15 * time.Minute)
 	serving := makeReverifyProvider("serving", rig.endpoint.ChainID)
 	recovered := makeReverifyProvider("recovered", rig.endpoint.ChainID)
-	r.providerSessions[rig.chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeReverifySession(serving.Name, 7)}
+	r.providerSessions[rig.chainKey] = map[uint64]*routersession.ProviderSessions{0: makeReverifySession(serving.Name, 7)}
 	require.NoError(t, r.sessionManagers[rig.chainKey].UpdateAllProviders(7, r.providerSessions[rig.chainKey], nil))
 	r.reverifyInputs[rig.chainKey] = &chainReverifyInputs{rpcEndpoint: rig.endpoint, configuredStatic: []*routersession.RPCStaticProviderEndpoint{serving, recovered}, convertProvidersToSessions: fakeConvertSessions(0), validateFn: func(context.Context, *routersession.RPCStaticProviderEndpoint) error { return nil }}
 	r.reverifyChain(t.Context(), rig.chainKey)
@@ -283,7 +283,7 @@ func TestSlowFullPassCannotUndoANewerDisable(t *testing.T) {
 	rig := newReverifyTestRig(t, "DISABLED_DURING_PASS", "127.0.0.1:3496")
 	provider := makeReverifyProvider("primary", rig.endpoint.ChainID)
 	session := makeReverifySession(provider.Name, 1)
-	rig.rpsr.providerSessions[rig.chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{0: session}
+	rig.rpsr.providerSessions[rig.chainKey] = map[uint64]*routersession.ProviderSessions{0: session}
 	gate := newProbeGate()
 	rig.rpsr.reverifyInputs[rig.chainKey] = &chainReverifyInputs{rpcEndpoint: rig.endpoint, configuredStatic: []*routersession.RPCStaticProviderEndpoint{provider}, validateFn: func(ctx context.Context, _ *routersession.RPCStaticProviderEndpoint) error { return gate.wait(ctx) }}
 	done := make(chan struct{})

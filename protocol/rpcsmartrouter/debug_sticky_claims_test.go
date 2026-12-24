@@ -67,7 +67,7 @@ func (s *stickyClaimsTestRegistry) Flush(_ context.Context) error {
 
 // stickyClaimsTestCSM builds a session manager the way the router does for a direct-RPC upstream,
 // with the registry wired when one is given.
-func stickyClaimsTestCSM(t *testing.T, chainID string, registry routersession.SharedStickyStore) *routersession.ConsumerSessionManager {
+func stickyClaimsTestCSM(t *testing.T, chainID string, registry routersession.SharedStickyStore) *routersession.SessionManager {
 	t.Helper()
 	rand.InitRandomSeed()
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
@@ -77,15 +77,15 @@ func stickyClaimsTestCSM(t *testing.T, chainID string, registry routersession.Sh
 
 	endpoint := &routersession.RPCEndpoint{ChainID: chainID, ApiInterface: spectypes.APIInterfaceJsonRPC, NetworkAddress: "127.0.0.1:0"}
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, 1, nil, chainID)
-	csm := routersession.NewConsumerSessionManager(endpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	csm := routersession.NewSessionManager(endpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 	if registry != nil {
 		csm.SetSharedStickyStore(registry, 15*time.Minute)
 	}
-	provider := routersession.NewConsumerSessionWithProvider("upstream-1",
+	provider := routersession.NewProviderSessions("upstream-1",
 		[]*routersession.Endpoint{{NetworkAddress: upstream.URL, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{conn}}},
 		999999999, 1, StaticProviderDummyStake)
 	provider.StaticProvider = true
-	require.NoError(t, csm.UpdateAllProviders(1, map[uint64]*routersession.ConsumerSessionsWithProvider{0: provider}, nil))
+	require.NoError(t, csm.UpdateAllProviders(1, map[uint64]*routersession.ProviderSessions{0: provider}, nil))
 	return csm
 }
 
@@ -95,7 +95,7 @@ func stickyClaimsMux(router *RPCSmartRouter, cache cacheFlusher) http.Handler {
 }
 
 // stickyRequest sends one request carrying a sticky id through csm and completes it.
-func stickyRequest(t *testing.T, csm *routersession.ConsumerSessionManager, stickyID string) {
+func stickyRequest(t *testing.T, csm *routersession.SessionManager, stickyID string) {
 	t.Helper()
 	sessions, err := csm.GetSessions(context.Background(), 1, 10, routersession.NewUsedProviders(nil), spectypes.LATEST_BLOCK, "", nil, common.NO_STATE, 0, stickyID, "")
 	require.NoError(t, err)
@@ -154,7 +154,7 @@ func TestDebugStickyClaims_ReportsEachEndpointsOutcomes(t *testing.T) {
 	stickyRequest(t, refused, "session-1")
 
 	router := createTestRPCSmartRouter()
-	for _, csm := range []*routersession.ConsumerSessionManager{shared, podLocal, refused} {
+	for _, csm := range []*routersession.SessionManager{shared, podLocal, refused} {
 		endpoint := csm.RPCEndpoint()
 		router.sessionManagers[endpoint.Key()] = csm
 	}

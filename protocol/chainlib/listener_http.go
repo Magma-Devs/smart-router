@@ -296,7 +296,7 @@ func newWSListenerBase(refererData *RefererData, wsSubscriptionManager WSSubscri
 // that is not an upgrade is refused: a GET or HEAD the listener serves (Tendermint RPC) with 426
 // Upgrade Required and Upgrade: websocket, since only the upgrade is missing
 // (errWebSocketUpgradeMissing); any other method with 405 and that Allow (errWebSocketUpgradeRequired).
-func (wsl *wsListenerBase) websocketRoutes(ctx context.Context, app *fiber.App, base *chainListenerBase, cmdFlags common.ConsumerCmdFlags, name, connectionType string, allow []string, failed failedRelayShape) (upgrade, callback fiber.Handler) {
+func (wsl *wsListenerBase) websocketRoutes(ctx context.Context, app *fiber.App, base *chainListenerBase, cmdFlags common.CmdFlags, name, connectionType string, allow []string, failed failedRelayShape) (upgrade, callback fiber.Handler) {
 	// wsWG.Add must run synchronously inside the request handler so that
 	// app.ShutdownWithContext (which waits for in-flight handlers but stops
 	// tracking hijacked WS connections) is guaranteed to observe the Add
@@ -354,9 +354,9 @@ func (wsl *wsListenerBase) websocketRoutes(ctx context.Context, app *fiber.App, 
 		utils.FormatDebug(name+" websocket opened", utils.LogAttr("consumerIp", websocketConn.LocalAddr().String()))
 		defer utils.FormatDebug(name+" websocket closed", utils.LogAttr("consumerIp", websocketConn.LocalAddr().String()))
 
-		consumerWebsocketManager := NewConsumerWebsocketManager(ConsumerWebsocketManagerOptions{
+		clientWebsocketManager := NewClientWebsocketManager(ClientWebsocketManagerOptions{
 			WebsocketConn:          websocketConn,
-			RpcConsumerLogs:        base.logger,
+			RPCLogs:                base.logger,
 			RefererMatchString:     refererMatchString,
 			CmdFlags:               cmdFlags,
 			ChainID:                chainID,
@@ -370,7 +370,7 @@ func (wsl *wsListenerBase) websocketRoutes(ctx context.Context, app *fiber.App, 
 			FailedRelay:            failed,
 		})
 
-		consumerWebsocketManager.ListenToMessages(ctx)
+		clientWebsocketManager.ListenToMessages(ctx)
 	})
 	callback = constructFiberCallbackWithHeaderAndParameterExtraction(webSocketCallback)
 	app.Get("/ws", upgrade, callback)

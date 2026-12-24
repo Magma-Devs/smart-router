@@ -424,11 +424,11 @@ func startTestTendermintListenerWithSubscriptions(t *testing.T, ctx context.Cont
 		ApiInterface:    "tendermintrpc",
 		HealthCheckPath: healthPath,
 	}
-	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logger, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	listener := NewTendermintRpcChainListener(ctx, endpoint, relaySender, alwaysHealthyReporter{}, logger, nil, wsSubscriptionManager)
 
-	cmdFlags := common.ConsumerCmdFlags{}
+	cmdFlags := common.CmdFlags{}
 	go listener.Serve(ctx, cmdFlags)
 
 	// Wait for the listener to bind and report its address.
@@ -579,15 +579,15 @@ type unsubscribeAllRecorder struct {
 	calls int
 }
 
-func (m *unsubscribeAllRecorder) StartSubscription(ctx context.Context, protocolMessage ProtocolMessage, dappID, consumerIp, webSocketConnectionUniqueId string, metricsData *metrics.RelayMetrics) (*pairingtypes.RelayReply, <-chan *pairingtypes.RelayReply, error) {
+func (m *unsubscribeAllRecorder) StartSubscription(ctx context.Context, protocolMessage ProtocolMessage, dappID, clientIp, webSocketConnectionUniqueId string, metricsData *metrics.RelayMetrics) (*pairingtypes.RelayReply, <-chan *pairingtypes.RelayReply, error) {
 	return nil, nil, errors.New("not used")
 }
 
-func (m *unsubscribeAllRecorder) Unsubscribe(ctx context.Context, protocolMessage ProtocolMessage, dappID, consumerIp, webSocketConnectionUniqueId string, metricsData *metrics.RelayMetrics) ([]byte, error) {
+func (m *unsubscribeAllRecorder) Unsubscribe(ctx context.Context, protocolMessage ProtocolMessage, dappID, clientIp, webSocketConnectionUniqueId string, metricsData *metrics.RelayMetrics) ([]byte, error) {
 	return nil, errors.New("not used")
 }
 
-func (m *unsubscribeAllRecorder) UnsubscribeAll(ctx context.Context, dappID, consumerIp, webSocketConnectionUniqueId string, metricsData *metrics.RelayMetrics) error {
+func (m *unsubscribeAllRecorder) UnsubscribeAll(ctx context.Context, dappID, clientIp, webSocketConnectionUniqueId string, metricsData *metrics.RelayMetrics) error {
 	if metricsData == nil {
 		return nil
 	}

@@ -31,7 +31,7 @@ func TestNoOpWSSubscriptionManager_StartSubscription(t *testing.T) {
 		ctx,
 		nil,       // protocolMessage
 		"dapp-1",  // dappID
-		"1.2.3.4", // consumerIp
+		"1.2.3.4", // clientIp
 		"ws-conn-1",
 		nil, // metricsData
 	)
@@ -58,7 +58,7 @@ func TestNoOpWSSubscriptionManager_Unsubscribe(t *testing.T) {
 		ctx,
 		nil,       // protocolMessage
 		"dapp-2",  // dappID
-		"5.6.7.8", // consumerIp
+		"5.6.7.8", // clientIp
 		"ws-conn-2",
 		nil, // metricsData
 	)

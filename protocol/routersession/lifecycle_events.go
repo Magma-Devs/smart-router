@@ -28,7 +28,7 @@ var (
 
 // lifecycleAttrs are the fields every provider lifecycle event declares beside its own: the provider
 // by name, and the listener it belongs to.
-func (csm *ConsumerSessionManager) lifecycleAttrs(upstream string) []utils.Attribute {
+func (csm *SessionManager) lifecycleAttrs(upstream string) []utils.Attribute {
 	chain, apiInterface := "", ""
 	if csm.rpcEndpoint != nil {
 		chain, apiInterface = csm.rpcEndpoint.ChainID, csm.rpcEndpoint.ApiInterface

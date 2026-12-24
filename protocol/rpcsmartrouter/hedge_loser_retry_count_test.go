@@ -35,7 +35,7 @@ import (
 func dispatchedTo(providers ...string) *routersession.UsedProviders {
 	usedProviders := routersession.NewUsedProviders(nil)
 	for _, provider := range providers {
-		usedProviders.AddUsed(routersession.ConsumerSessionsMap{provider: &routersession.SessionInfo{}}, nil)
+		usedProviders.AddUsed(routersession.SessionsMap{provider: &routersession.SessionInfo{}}, nil)
 	}
 	return usedProviders
 }
@@ -43,7 +43,7 @@ func dispatchedTo(providers ...string) *routersession.UsedProviders {
 // dispatchedTogether records a single batch holding every provider, the way a stateful fan-out
 // goes out.
 func dispatchedTogether(providers ...string) *routersession.UsedProviders {
-	batch := routersession.ConsumerSessionsMap{}
+	batch := routersession.SessionsMap{}
 	for _, provider := range providers {
 		batch[provider] = &routersession.SessionInfo{}
 	}
@@ -391,11 +391,11 @@ func TestRESTListener_HedgedLoserCountsAsARetry(t *testing.T) {
 	}))
 	defer fastNode.Close()
 
-	upstream := func(name string, nodeURL common.NodeUrl) *routersession.ConsumerSessionsWithProvider {
+	upstream := func(name string, nodeURL common.NodeUrl) *routersession.ProviderSessions {
 		conn, err := routersession.NewDirectRPCConnection(ctx, nodeURL, 5, spectypes.APIInterfaceRest)
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = conn.Close() })
-		provider := routersession.NewConsumerSessionWithProvider(name, []*routersession.Endpoint{{
+		provider := routersession.NewProviderSessions(name, []*routersession.Endpoint{{
 			NetworkAddress:    nodeURL.Url,
 			Enabled:           true,
 			DirectConnections: []routersession.DirectRPCConnection{conn},
@@ -408,12 +408,12 @@ func TestRESTListener_HedgedLoserCountsAsARetry(t *testing.T) {
 		ProviderOptimizer: provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "COSMOSHUB"),
 		order:             []string{"slow-upstream", "fast-upstream"},
 	}
-	sessionManager := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
-	require.NoError(t, sessionManager.UpdateAllProviders(1, map[uint64]*routersession.ConsumerSessionsWithProvider{
+	sessionManager := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	require.NoError(t, sessionManager.UpdateAllProviders(1, map[uint64]*routersession.ProviderSessions{
 		0: upstream("slow-upstream", slowNode.NodeUrls[0]),
 		1: upstream("fast-upstream", common.NodeUrl{Url: fastNode.URL}),
 	}, nil))
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	server := &RPCSmartRouterServer{
 		chainParser: parser, sessionManager: sessionManager, listenEndpoint: rpcEndpoint,
@@ -424,7 +424,7 @@ func TestRESTListener_HedgedLoserCountsAsARetry(t *testing.T) {
 	listenerDone := make(chan struct{})
 	go func() {
 		defer close(listenerDone)
-		listener.Serve(ctx, common.ConsumerCmdFlags{})
+		listener.Serve(ctx, common.CmdFlags{})
 	}()
 	t.Cleanup(func() {
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), time.Second)

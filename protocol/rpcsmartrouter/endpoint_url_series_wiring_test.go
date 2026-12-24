@@ -121,15 +121,15 @@ func TestDirectRelay_CountsTheRelayOnTheURLItWentTo(t *testing.T) {
 	conn, err := routersession.NewDirectRPCConnection(ctx, nodeURL, 5, spectypes.APIInterfaceRest)
 	require.NoError(t, err)
 	defer conn.Close()
-	session := routersession.NewConsumerSessionWithProvider(provider, []*routersession.Endpoint{{
+	session := routersession.NewProviderSessions(provider, []*routersession.Endpoint{{
 		NetworkAddress: nodeURL.Url, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{conn},
 	}}, 100000, 1, 1)
 	session.StaticProvider = true
 	sessionManager, rpcEndpoint := createTestSessionManager("COSMOSHUB", spectypes.APIInterfaceRest)
 	rpcEndpoint.NetworkAddress = "127.0.0.1:0"
 	require.NoError(t, sessionManager.UpdateAllProviders(1,
-		map[uint64]*routersession.ConsumerSessionsWithProvider{0: session}, nil))
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+		map[uint64]*routersession.ProviderSessions{0: session}, nil))
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	mm := metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{})
 	registerEndpointMetrics(mm, rpcEndpoint, nodeURL, provider)
@@ -143,7 +143,7 @@ func TestDirectRelay_CountsTheRelayOnTheURLItWentTo(t *testing.T) {
 	listenerDone := make(chan struct{})
 	go func() {
 		defer close(listenerDone)
-		listener.Serve(ctx, common.ConsumerCmdFlags{})
+		listener.Serve(ctx, common.CmdFlags{})
 	}()
 	t.Cleanup(func() {
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), time.Second)

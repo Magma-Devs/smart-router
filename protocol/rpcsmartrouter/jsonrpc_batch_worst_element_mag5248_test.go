@@ -61,7 +61,7 @@ func batchWorstElementParser(t *testing.T, chainID string) chainlib.ChainParser 
 func TestJSONRPCReadBatch_T18_OneProviderFaultElementIsTheAttemptsKind_MAG5248(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	chainParser := batchWorstElementParser(t, "ETH1")
 
@@ -105,7 +105,7 @@ func TestJSONRPCReadBatch_T18_OneProviderFaultElementIsTheAttemptsKind_MAG5248(t
 func TestJSONRPCReadBatch_TheWorstElementInRulebookOrderIsTheKind_MAG5248(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 
 	const (
@@ -223,7 +223,7 @@ func TestJSONRPCReadBatch_TheWorstElementInRulebookOrderIsTheKind_MAG5248(t *tes
 func TestJSONRPCReadBatch_ACallersMistakeElementMovesNothingOnTheProvider_MAG5248(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	chainParser := batchWorstElementParser(t, "ETH1")
 

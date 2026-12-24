@@ -20,7 +20,7 @@ import (
 // sending pinned writes to every provider.
 
 // selectWriteAndRelease is selectAndRelease for a write that may carry a pin.
-func selectWriteAndRelease(t *testing.T, csm *ConsumerSessionManager, stickiness, selectedProvider string) []string {
+func selectWriteAndRelease(t *testing.T, csm *SessionManager, stickiness, selectedProvider string) []string {
 	t.Helper()
 	sessions, err := csm.GetSessions(context.Background(), 1, cuForFirstRequest, NewUsedProviders(nil),
 		servicedBlockNumber, "", nil, common.CONSISTENCY_SELECT_ALL_PROVIDERS, 0, stickiness, selectedProvider)

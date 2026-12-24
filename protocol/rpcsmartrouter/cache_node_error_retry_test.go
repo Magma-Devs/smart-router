@@ -48,7 +48,7 @@ func (c *nodeErrorCache) Close() error { return nil }
 func TestRetryAfterCachedNodeErrorAsksAnUpstream(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	chainParser := ethJsonRPCParser(t)
 
@@ -92,7 +92,7 @@ const cachedRevert = `{"jsonrpc":"2.0","id":1,"error":{"code":3,"message":"execu
 func TestCachedNonRetryableNodeErrorEndsTheRelay(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	chainParser := ethJsonRPCParser(t)
 

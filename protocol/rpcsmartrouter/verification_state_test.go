@@ -291,7 +291,7 @@ func TestDebugVerification_ADarkChainThatServesAndGoesDarkAgainStartsOver(t *tes
 		require.Len(t, state.Chains, 1)
 		return state.Chains[0]
 	}
-	setSessions := func(sessions map[uint64]*routersession.ConsumerSessionsWithProvider) {
+	setSessions := func(sessions map[uint64]*routersession.ProviderSessions) {
 		rig.rpsr.mu.Lock()
 		defer rig.rpsr.mu.Unlock()
 		rig.rpsr.providerSessions[rig.chainKey] = sessions
@@ -301,13 +301,13 @@ func TestDebugVerification_ADarkChainThatServesAndGoesDarkAgainStartsOver(t *tes
 	require.Eventually(t, func() bool { d := chain().Dark; return d != nil && d.Passes >= 3 }, 5*time.Second, 5*time.Millisecond,
 		"three dark passes double the backoff to its cap")
 
-	setSessions(map[uint64]*routersession.ConsumerSessionsWithProvider{0: createTestProviderSession("steady", 1)})
+	setSessions(map[uint64]*routersession.ProviderSessions{0: createTestProviderSession("steady", 1)})
 	require.Nil(t, chain().Dark, "a chain that serves shows no dark cadence, before its loop looks again")
 	rig.inputs.retries.signal()
 	require.Eventually(t, func() bool { _, dark := rig.inputs.retries.darkState(); return !dark }, 2*time.Second, 5*time.Millisecond,
 		"the loop clears the cadence")
 
-	setSessions(map[uint64]*routersession.ConsumerSessionsWithProvider{})
+	setSessions(map[uint64]*routersession.ProviderSessions{})
 	rig.inputs.retries.signal()
 	var dark *verificationDebugDark
 	require.Eventually(t, func() bool { dark = chain().Dark; return dark != nil }, 2*time.Second, 5*time.Millisecond,

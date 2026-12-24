@@ -10,7 +10,7 @@ import (
 )
 
 func TestStartSelectionStatsUpdater_WritesToOptimizerMetric(t *testing.T) {
-	coqc := NewConsumerOptimizerQoSClient("addr", NoopUsageSink{})
+	coqc := NewOptimizerQoSClient("addr", NoopUsageSink{})
 	coqc.SetReportsToSend([]OptimizerQoSReportToSend{
 		{
 			ChainId:               "ETH1",
@@ -42,7 +42,7 @@ func TestStartSelectionStatsUpdater_WritesToOptimizerMetric(t *testing.T) {
 }
 
 func TestStartSelectionStatsUpdater_DoesNotWriteToEndpointMetric(t *testing.T) {
-	coqc := NewConsumerOptimizerQoSClient("addr", NoopUsageSink{})
+	coqc := NewOptimizerQoSClient("addr", NoopUsageSink{})
 	coqc.SetReportsToSend([]OptimizerQoSReportToSend{
 		{
 			ChainId:            "ETH1",

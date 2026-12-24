@@ -32,7 +32,7 @@ func newTwoProviderProcessor(t *testing.T) (*RelayProcessor, *routersession.Used
 	lockCtx, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
 	defer cancel()
 	require.Nil(t, usedProviders.TryLockSelection(lockCtx))
-	usedProviders.AddUsed(routersession.ConsumerSessionsMap{"provider@a": &routersession.SessionInfo{}, "provider@b": &routersession.SessionInfo{}}, nil)
+	usedProviders.AddUsed(routersession.SessionsMap{"provider@a": &routersession.SessionInfo{}, "provider@b": &routersession.SessionInfo{}}, nil)
 	closer := func() {
 		if closeServer != nil {
 			closeServer()
@@ -48,7 +48,7 @@ func startBatch(t *testing.T, usedProviders *routersession.UsedProviders, provid
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 	defer cancel()
 	require.Nil(t, usedProviders.TryLockSelection(ctx))
-	sessions := routersession.ConsumerSessionsMap{}
+	sessions := routersession.SessionsMap{}
 	for _, provider := range providers {
 		sessions[provider] = &routersession.SessionInfo{}
 	}

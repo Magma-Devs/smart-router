@@ -100,8 +100,8 @@ func TestSendRelayToDirectEndpoints_PassesTheBudgetNotTheWindow(t *testing.T) {
 	directConn, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL}, 5, "")
 	require.NoError(t, err)
 
-	session := &routersession.SingleConsumerSession{
-		Parent: &routersession.ConsumerSessionsWithProvider{
+	session := &routersession.SingleSession{
+		Parent: &routersession.ProviderSessions{
 			PublicAddress: "provider@slow-but-working",
 			Endpoints:     []*routersession.Endpoint{endpoint},
 		},
@@ -116,7 +116,7 @@ func TestSendRelayToDirectEndpoints_PassesTheBudgetNotTheWindow(t *testing.T) {
 	require.True(t, ok, "setup: failed to lock session")
 
 	usedProviders := routersession.NewUsedProviders(nil)
-	sessionsMap := routersession.ConsumerSessionsMap{"provider@slow-but-working": &routersession.SessionInfo{Session: session}}
+	sessionsMap := routersession.SessionsMap{"provider@slow-but-working": &routersession.SessionInfo{Session: session}}
 	usedProviders.AddUsed(sessionsMap, nil)
 	require.NoError(t, session.SetUsageForSession(0, nil, usedProviders, routersession.NewRouterKey(nil)))
 
@@ -131,7 +131,7 @@ func TestSendRelayToDirectEndpoints_PassesTheBudgetNotTheWindow(t *testing.T) {
 		listenEndpoint:    rpcEndpoint,
 		chainParser:       chainParser,
 		consistencyConfig: relaycore.DefaultConsistencyValidationConfig(),
-		sessionManager: routersession.NewConsumerSessionManager(
+		sessionManager: routersession.NewSessionManager(
 			rpcEndpoint, optimizer, nil, "test-router",
 			routersession.NewActiveSubscriptionProvidersStorage()),
 	}

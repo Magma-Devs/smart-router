@@ -315,7 +315,7 @@ func TestStart_LoadsSpecsOnlyWhenNotGivenThem(t *testing.T) {
 			t.Cleanup(cancel)
 			options := &rpcSmartRouterStartOptions{
 				strategy:                 provideroptimizer.StrategyBalanced,
-				cmdFlags:                 common.ConsumerCmdFlags{RelaysHealthIntervalFlag: time.Minute},
+				cmdFlags:                 common.CmdFlags{RelaysHealthIntervalFlag: time.Minute},
 				analyticsServerAddresses: AnalyticsServerAddresses{MetricsListenAddress: metrics.DisabledFlagOption},
 				specCatalog:              tc.given,
 			}

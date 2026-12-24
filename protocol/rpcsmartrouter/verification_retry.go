@@ -528,7 +528,7 @@ func (rpsr *RPCSmartRouter) runVerificationRetries(
 	chainKey string,
 	chainParser chainlib.ChainParser,
 	rpcEndpoint *routersession.RPCEndpoint,
-	convertProvidersToSessions func([]*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ConsumerSessionsWithProvider,
+	convertProvidersToSessions func([]*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ProviderSessions,
 ) {
 	schedule := rpsr.retryScheduleFor(chainKey)
 	if schedule == nil {
@@ -765,7 +765,7 @@ func (rpsr *RPCSmartRouter) pairedProvidersOf(chainKey string, due dueChecks) (s
 	if inputs == nil {
 		return nil, nil
 	}
-	pick := func(tier reverifyTier, sessions map[uint64]*routersession.ConsumerSessionsWithProvider) []*routersession.RPCStaticProviderEndpoint {
+	pick := func(tier reverifyTier, sessions map[uint64]*routersession.ProviderSessions) []*routersession.RPCStaticProviderEndpoint {
 		active := byName(sessions)
 		var out []*routersession.RPCStaticProviderEndpoint
 		for _, p := range inputs.configuredFor(tier) {
@@ -965,7 +965,7 @@ func (rpsr *RPCSmartRouter) retryOutOfPairing(
 	chainKey string,
 	chainParser chainlib.ChainParser,
 	rpcEndpoint *routersession.RPCEndpoint,
-	convertProvidersToSessions func([]*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ConsumerSessionsWithProvider,
+	convertProvidersToSessions func([]*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ProviderSessions,
 	static, backup []*routersession.RPCStaticProviderEndpoint,
 	due dueChecks,
 	countAttempt bool,
@@ -1000,7 +1000,7 @@ func queueDemoted(
 	failedByChain *map[string][]*routersession.RPCStaticProviderEndpoint,
 	chainKey string,
 	configured []*routersession.RPCStaticProviderEndpoint,
-	demoted []*routersession.ConsumerSessionsWithProvider,
+	demoted []*routersession.ProviderSessions,
 	promoted []string,
 ) {
 	rebuilt := nameSet(promoted)

@@ -206,10 +206,10 @@ func analyticsServerAddressesFrom(v *viper.Viper) AnalyticsServerAddresses {
 type RPCSmartRouter struct {
 	// Smart router doesn't need blockchain state tracking
 	epochTimer             *common.EpochTimer
-	mu                     sync.Mutex                                                        // protects the maps below during parallel endpoint setup and retry
-	sessionManagers        map[string]*routersession.ConsumerSessionManager                  // key: chainID-apiInterface
-	providerSessions       map[string]map[uint64]*routersession.ConsumerSessionsWithProvider // key: chainID-apiInterface
-	backupProviderSessions map[string]map[uint64]*routersession.ConsumerSessionsWithProvider // key: chainID-apiInterface
+	mu                     sync.Mutex                                            // protects the maps below during parallel endpoint setup and retry
+	sessionManagers        map[string]*routersession.SessionManager              // key: chainID-apiInterface
+	providerSessions       map[string]map[uint64]*routersession.ProviderSessions // key: chainID-apiInterface
+	backupProviderSessions map[string]map[uint64]*routersession.ProviderSessions // key: chainID-apiInterface
 
 	// failedStaticProviders holds providers that failed verification at startup,
 	// keyed by sessionManagerKey (chainID-apiInterface). The retry loop reads this
@@ -268,7 +268,7 @@ type rpcSmartRouterStartOptions struct {
 	cacheMaxEntryBytes       int64 // largest reply body written to the cache; 0 = no cap
 	strategy                 provideroptimizer.Strategy
 	analyticsServerAddresses AnalyticsServerAddresses
-	cmdFlags                 common.ConsumerCmdFlags
+	cmdFlags                 common.CmdFlags
 	stateShare               bool
 	staticProvidersList      []*routersession.RPCStaticProviderEndpoint // define static providers as primary providers
 	backupProvidersList      []*routersession.RPCStaticProviderEndpoint // define backup providers as emergency fallback when no providers available
@@ -307,9 +307,9 @@ func (rpsr *RPCSmartRouter) Start(ctx context.Context, options *rpcSmartRouterSt
 	}
 
 	// Initialize session managers and provider sessions maps for epoch timer callbacks
-	rpsr.sessionManagers = make(map[string]*routersession.ConsumerSessionManager)
-	rpsr.providerSessions = make(map[string]map[uint64]*routersession.ConsumerSessionsWithProvider)
-	rpsr.backupProviderSessions = make(map[string]map[uint64]*routersession.ConsumerSessionsWithProvider)
+	rpsr.sessionManagers = make(map[string]*routersession.SessionManager)
+	rpsr.providerSessions = make(map[string]map[uint64]*routersession.ProviderSessions)
+	rpsr.backupProviderSessions = make(map[string]map[uint64]*routersession.ProviderSessions)
 	rpsr.failedStaticProviders = make(map[string][]*routersession.RPCStaticProviderEndpoint)
 	rpsr.failedBackupProviders = make(map[string][]*routersession.RPCStaticProviderEndpoint)
 	rpsr.rpcServers = make(map[string]*RPCSmartRouterServer)
@@ -354,11 +354,11 @@ func (rpsr *RPCSmartRouter) Start(ctx context.Context, options *rpcSmartRouterSt
 	// Always collect optimizer QoS reports so the rpc_optimizer_selection_score
 	// metric is exposed on /metrics regardless of OTel. Each sampling tick also
 	// fires the reports at usageSink (Noop when OTel is off).
-	smartRouterOptimizerQoSClient := metrics.NewConsumerOptimizerQoSClient(smartRouterIdentifier, usageSink)
+	smartRouterOptimizerQoSClient := metrics.NewOptimizerQoSClient(smartRouterIdentifier, usageSink)
 	smartRouterOptimizerQoSClient.StartOptimizersQoSReportsCollecting(ctx, metrics.OptimizerQosServerSamplingInterval)
 	// SmartRouterMetricsManager is the single metrics owner for the smart router.
-	// It serves its own HTTP endpoint and implements ConsumerMetricsManagerInf so it
-	// can be passed to RPCConsumerLogs, ConsumerSessionManager, etc. — the interface
+	// It serves its own HTTP endpoint and implements MetricsManagerInf so it
+	// can be passed to RPCLogs, SessionManager, etc. — the interface
 	// decouples those consumers from the concrete metrics sink.
 	smartRouterMetricsManager := metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{
 		NetworkAddress:         options.analyticsServerAddresses.MetricsListenAddress,
@@ -368,7 +368,7 @@ func (rpsr *RPCSmartRouter) Start(ctx context.Context, options *rpcSmartRouterSt
 
 	rpsr.smartRouterMetricsManager = smartRouterMetricsManager
 
-	rpcSmartRouterMetrics, err := metrics.NewRPCConsumerLogs(smartRouterMetricsManager, usageSink, smartRouterOptimizerQoSClient)
+	rpcSmartRouterMetrics, err := metrics.NewRPCLogs(smartRouterMetricsManager, usageSink, smartRouterOptimizerQoSClient)
 	if err != nil {
 		utils.FormatFatal("failed creating RPCSmartRouter logs", err)
 	}
@@ -571,7 +571,7 @@ type debugMuxDeps struct {
 	// GET /debug/provider-scores reads the live per-provider quality scores
 	// through it (MAG-2707). Without it that endpoint reports the scores as
 	// unavailable rather than answering with an empty list.
-	qosClient *metrics.ConsumerOptimizerQoSClient
+	qosClient *metrics.OptimizerQoSClient
 	// cache is the optional external cache-be client. When non-nil and
 	// CacheActive(), /debug/reset-all also flushes the cache-be pod via
 	// RelayerCache.FlushCache — without it the in-process Ristretto reset is a
@@ -881,7 +881,7 @@ func resetAllChainStates(deps debugMuxDeps) int {
 }
 
 // resetEndpointHealth re-enables every endpoint across all session managers
-// (ConsumerSessionManager.ResetEndpointHealth — clears ConnectionRefusals, sets
+// (SessionManager.ResetEndpointHealth — clears ConnectionRefusals, sets
 // Enabled=true), without the verification evidence the periodic full pass needs
 // before its own reset. Returns the number of endpoints actually re-enabled.
 //
@@ -2744,8 +2744,8 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 	chainMutexes map[string]*sync.Mutex,
 	options *rpcSmartRouterStartOptions,
 	smartRouterIdentifier string,
-	rpcSmartRouterMetrics *metrics.RPCConsumerLogs,
-	smartRouterOptimizerQoSClient *metrics.ConsumerOptimizerQoSClient,
+	rpcSmartRouterMetrics *metrics.RPCLogs,
+	smartRouterOptimizerQoSClient *metrics.OptimizerQoSClient,
 	smartRouterMetricsManager *metrics.SmartRouterMetricsManager,
 	relaysMonitorAggregator *metrics.RelaysMonitorAggregator,
 ) (err error) {
@@ -2947,7 +2947,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 
 	// Create active subscription provider storage for each unique chain
 	activeSubscriptionProvidersStorage := routersession.NewActiveSubscriptionProvidersStorage()
-	sessionManager := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, smartRouterMetricsManager, smartRouterIdentifier, activeSubscriptionProvidersStorage)
+	sessionManager := routersession.NewSessionManager(rpcEndpoint, optimizer, smartRouterMetricsManager, smartRouterIdentifier, activeSubscriptionProvidersStorage)
 	// Every name in the router's config, verified or not, on any chain or interface, so a
 	// router-select-provider name that a provider out of rotation carries is not answered as not
 	// configured (MAG-3800). The session manager's own lists hold the verified providers only. A
@@ -3000,8 +3000,8 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 	admissionFor, recordAdmission := admissions.admissionFor, admissions.record
 
 	// Helper function to convert provider endpoints to sessions
-	convertProvidersToSessions := func(providerList []*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ConsumerSessionsWithProvider {
-		sessions := make(map[uint64]*routersession.ConsumerSessionsWithProvider)
+	convertProvidersToSessions := func(providerList []*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ProviderSessions {
+		sessions := make(map[uint64]*routersession.ProviderSessions)
 		// Every connection built below, so the readiness step at the end of this
 		// function can run before any of them is reachable by a relay (MAG-2860).
 		createdConnections := []routersession.DirectRPCConnection{}
@@ -3173,7 +3173,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 			if stake > 0 {
 				stakeAmount = stake
 			}
-			providerEntry := routersession.NewConsumerSessionWithProvider(
+			providerEntry := routersession.NewProviderSessions(
 				provider.Name,
 				endpoints,
 				999999999, // High compute units for availability
@@ -3326,10 +3326,10 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 	healthyStaticProviders := withoutFailed(relevantStaticProviderList, failedStaticSet)
 	healthyBackupProviders := withoutFailed(relevantBackupProviderList, failedBackupSet)
 
-	// Convert only healthy providers to ConsumerSessionsWithProvider format
+	// Convert only healthy providers to ProviderSessions format
 	providerSessions := convertProvidersToSessions(healthyStaticProviders)
 
-	var backupProviderSessions map[uint64]*routersession.ConsumerSessionsWithProvider
+	var backupProviderSessions map[uint64]*routersession.ProviderSessions
 	if len(healthyBackupProviders) > 0 {
 		backupProviderSessions = convertProvidersToSessions(healthyBackupProviders)
 		utils.FormatInfo("Configured backup providers for endpoint",
@@ -3342,7 +3342,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 	currentEpoch := rpsr.epochTimer.GetCurrentEpoch()
 
 	// Update PairingEpoch for all provider sessions to current epoch
-	for _, tier := range []map[uint64]*routersession.ConsumerSessionsWithProvider{providerSessions, backupProviderSessions} {
+	for _, tier := range []map[uint64]*routersession.ProviderSessions{providerSessions, backupProviderSessions} {
 		for _, session := range tier {
 			session.Lock.Lock()
 			session.PairingEpoch = currentEpoch
@@ -4028,7 +4028,7 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 				)
 			}
 
-			consumerPropagatedFlags := common.ConsumerCmdFlags{
+			propagatedFlags := common.CmdFlags{
 				HeadersFlag:                       viper.GetString(common.CorsHeadersFlag),
 				CredentialsFlag:                   viper.GetString(common.CorsCredentialsFlag),
 				OriginFlag:                        viper.GetString(common.CorsOriginFlag),
@@ -4077,7 +4077,7 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 				cacheMaxEntryBytes:       cacheMaxEntryBytes,
 				strategy:                 strategyFlag.Strategy,
 				analyticsServerAddresses: analyticsServerAddresses,
-				cmdFlags:                 consumerPropagatedFlags,
+				cmdFlags:                 propagatedFlags,
 				stateShare:               rpcSmartRouterSharedState,
 				staticProvidersList:      directRPCEndpoints,
 				backupProvidersList:      backupDirectRPCEndpoints,
@@ -4092,7 +4092,7 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 				return err
 			}
 
-			shutdownReport.stopOnSignal(ctx, cancel, &rpcSmartRouter, consumerPropagatedFlags.ShutdownGracePeriod)
+			shutdownReport.stopOnSignal(ctx, cancel, &rpcSmartRouter, propagatedFlags.ShutdownGracePeriod)
 			return nil
 		},
 	}
@@ -4280,8 +4280,8 @@ func (rpsr *RPCSmartRouter) updateEpoch(_ context.Context, epoch uint64) {
 func (rpsr *RPCSmartRouter) commitPairingLocked(
 	chainKey string,
 	epoch uint64,
-	static, backup map[uint64]*routersession.ConsumerSessionsWithProvider,
-	demoted []*routersession.ConsumerSessionsWithProvider,
+	static, backup map[uint64]*routersession.ProviderSessions,
+	demoted []*routersession.ProviderSessions,
 ) (after func(), err error) {
 	server := rpsr.rpcServers[chainKey]
 	err = rpsr.pushPairingLocked(chainKey, rpsr.sessionManagers[chainKey], epoch, static, backup)
@@ -4327,13 +4327,13 @@ func withoutFailed(providers []*routersession.RPCStaticProviderEndpoint, failed 
 // endpoint health prober may revive a disabled url. Group labels and refused internal
 // paths survive the session rotation.
 func freshenTier(
-	old map[uint64]*routersession.ConsumerSessionsWithProvider,
+	old map[uint64]*routersession.ProviderSessions,
 	epoch uint64,
 	debugMessage, chainKey string,
-) map[uint64]*routersession.ConsumerSessionsWithProvider {
-	fresh := make(map[uint64]*routersession.ConsumerSessionsWithProvider)
+) map[uint64]*routersession.ProviderSessions {
+	fresh := make(map[uint64]*routersession.ProviderSessions)
 	for idx, oldSession := range old {
-		freshSession := routersession.NewConsumerSessionWithProvider(
+		freshSession := routersession.NewProviderSessions(
 			oldSession.PublicAddress,
 			oldSession.Endpoints,
 			oldSession.MaxComputeUnits,
@@ -4393,9 +4393,9 @@ func retryIntervalFor(dark bool) time.Duration {
 // goroutine.
 func (rpsr *RPCSmartRouter) pushPairingLocked(
 	chainKey string,
-	sessionManager *routersession.ConsumerSessionManager,
+	sessionManager *routersession.SessionManager,
 	epoch uint64,
-	static, backup map[uint64]*routersession.ConsumerSessionsWithProvider,
+	static, backup map[uint64]*routersession.ProviderSessions,
 ) error {
 	rpsr.providerSessions[chainKey] = static
 	if len(backup) > 0 {
@@ -4459,7 +4459,7 @@ func (rpsr *RPCSmartRouter) publishVerificationFailedLocked(chainKey string, inp
 	for _, tier := range []struct {
 		tier       reverifyTier
 		configured []*routersession.RPCStaticProviderEndpoint
-		active     map[uint64]*routersession.ConsumerSessionsWithProvider
+		active     map[uint64]*routersession.ProviderSessions
 	}{
 		{reverifyTierStatic, inputs.configuredStatic, rpsr.providerSessions[chainKey]},
 		{reverifyTierBackup, inputs.configuredBackup, rpsr.backupProviderSessions[chainKey]},
@@ -4608,7 +4608,7 @@ type subscriptionEndpointSetter interface {
 // handed to a subscription with no fallback, and would suppress the primary→backup
 // cascade, which only fires when the primary tier is empty or wholly out of rotation. The
 // session manager knows nothing against a url it holds no endpoint for, so such an entry
-// counts as in rotation (ConsumerSessionManager.URLLendRank).
+// counts as in rotation (SessionManager.URLLendRank).
 func (rpsr *RPCSmartRouter) republishSubscriptionEndpointsLocked(chainKey string) {
 	server := rpsr.rpcServers[chainKey]
 	if server == nil {
@@ -4653,7 +4653,7 @@ func (rpsr *RPCSmartRouter) republishSubscriptionEndpointsLocked(chainKey string
 // is live" back to the RPCStaticProviderEndpoint records that own the NodeUrls.
 func activeProviders(
 	configured []*routersession.RPCStaticProviderEndpoint,
-	sessions map[uint64]*routersession.ConsumerSessionsWithProvider,
+	sessions map[uint64]*routersession.ProviderSessions,
 ) []*routersession.RPCStaticProviderEndpoint {
 	if len(configured) == 0 || len(sessions) == 0 {
 		return nil
@@ -4796,7 +4796,7 @@ func (batch failedTierProbes) applyLocked(inputs *chainReverifyInputs, rpcEndpoi
 func (rpsr *RPCSmartRouter) readmitRecoveredProvidersLocked(
 	sessionManagerKey string,
 	rpcEndpoint *routersession.RPCEndpoint,
-	convertProvidersToSessions func([]*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ConsumerSessionsWithProvider,
+	convertProvidersToSessions func([]*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ProviderSessions,
 	recoveredStatic, recoveredBackup []*routersession.RPCStaticProviderEndpoint,
 ) func() {
 	pruneRestoredFromFailed(rpsr.failedStaticProviders, sessionManagerKey, endpointNames(recoveredStatic))
@@ -4851,7 +4851,7 @@ func endpointNames(providers []*routersession.RPCStaticProviderEndpoint) map[str
 }
 
 // notIn is the providers that have no session in sessions.
-func notIn(sessions map[uint64]*routersession.ConsumerSessionsWithProvider, providers []*routersession.RPCStaticProviderEndpoint) []*routersession.RPCStaticProviderEndpoint {
+func notIn(sessions map[uint64]*routersession.ProviderSessions, providers []*routersession.RPCStaticProviderEndpoint) []*routersession.RPCStaticProviderEndpoint {
 	active := byName(sessions)
 	var out []*routersession.RPCStaticProviderEndpoint
 	for _, p := range providers {
@@ -4901,16 +4901,16 @@ func pruneRestoredFromFailed(
 // mergeRecoveredSessions returns a new map holding `existing` plus freshly built
 // sessions for `recovered`, appended at indices past the current maximum.
 func mergeRecoveredSessions(
-	existing map[uint64]*routersession.ConsumerSessionsWithProvider,
+	existing map[uint64]*routersession.ProviderSessions,
 	recovered []*routersession.RPCStaticProviderEndpoint,
-	convertProvidersToSessions func([]*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ConsumerSessionsWithProvider,
+	convertProvidersToSessions func([]*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ProviderSessions,
 	currentEpoch uint64,
-) map[uint64]*routersession.ConsumerSessionsWithProvider {
+) map[uint64]*routersession.ProviderSessions {
 	if len(recovered) == 0 {
 		return existing
 	}
 	recoveredSessions := convertProvidersToSessions(recovered)
-	merged := make(map[uint64]*routersession.ConsumerSessionsWithProvider, len(existing)+len(recoveredSessions))
+	merged := make(map[uint64]*routersession.ProviderSessions, len(existing)+len(recoveredSessions))
 	maps.Copy(merged, existing)
 	appendSessions(merged, recoveredSessions, currentEpoch)
 	return merged
@@ -4921,7 +4921,7 @@ func mergeRecoveredSessions(
 // so its keys would collide with the pairing's; only the values are taken. pairing is
 // written in place, so callers hand it a map no lock-free reader holds (the pairing
 // maps are copy-on-write: cleanupStaleTrackers iterates the old ones without rpsr.mu).
-func appendSessions(pairing, sessions map[uint64]*routersession.ConsumerSessionsWithProvider, epoch uint64) {
+func appendSessions(pairing, sessions map[uint64]*routersession.ProviderSessions, epoch uint64) {
 	next := uint64(0)
 	for idx := range pairing {
 		if idx >= next {
@@ -5016,11 +5016,11 @@ func (rpsr *RPCSmartRouter) rebuildPairingFromConfig() map[string][]string {
 // skipped by convert and so are not reported restored. Present providers are reused
 // untouched. Returns (current, nil) when nothing is absent.
 func mergeAbsentProviders(
-	current map[uint64]*routersession.ConsumerSessionsWithProvider,
+	current map[uint64]*routersession.ProviderSessions,
 	configured []*routersession.RPCStaticProviderEndpoint,
-	convert func([]*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ConsumerSessionsWithProvider,
+	convert func([]*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ProviderSessions,
 	epoch uint64,
-) (map[uint64]*routersession.ConsumerSessionsWithProvider, []string) {
+) (map[uint64]*routersession.ProviderSessions, []string) {
 	active := make(map[string]struct{}, len(current))
 	for _, s := range current {
 		active[s.PublicAddress] = struct{}{}
@@ -5038,7 +5038,7 @@ func mergeAbsentProviders(
 
 	// Copy-on-write: cleanupStaleTrackers may iterate the old map
 	// without the lock, so never mutate it in place.
-	merged := make(map[uint64]*routersession.ConsumerSessionsWithProvider, len(current)+len(absent))
+	merged := make(map[uint64]*routersession.ProviderSessions, len(current)+len(absent))
 	maps.Copy(merged, current)
 	sessions := convert(absent)
 	appendSessions(merged, sessions, epoch)
@@ -5061,8 +5061,8 @@ func mergeAbsentProviders(
 func (rpsr *RPCSmartRouter) cleanupStaleTrackers(
 	chainKey string,
 	server *RPCSmartRouterServer,
-	providerSessions map[uint64]*routersession.ConsumerSessionsWithProvider,
-	backupSessions map[uint64]*routersession.ConsumerSessionsWithProvider,
+	providerSessions map[uint64]*routersession.ProviderSessions,
+	backupSessions map[uint64]*routersession.ProviderSessions,
 ) {
 	if server.endpointChainTrackerManager == nil {
 		return

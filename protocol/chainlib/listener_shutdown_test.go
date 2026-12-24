@@ -18,7 +18,7 @@ import (
 
 // fiberChainListener is what the shutdown tests drive on each listener that serves through fiber.
 type fiberChainListener interface {
-	Serve(ctx context.Context, cmdFlags common.ConsumerCmdFlags)
+	Serve(ctx context.Context, cmdFlags common.CmdFlags)
 	Shutdown(ctx context.Context) error
 	GetListeningAddress() string
 }
@@ -30,7 +30,7 @@ func fiberChainListeners(t *testing.T, ctx context.Context) map[string]func() fi
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}
-	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logger, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	endpoint := func(chainID, apiInterface string) *routersession.RPCEndpoint {
 		return &routersession.RPCEndpoint{
@@ -61,7 +61,7 @@ func serveInBackground(ctx context.Context, listener fiberChainListener) <-chan 
 	returned := make(chan struct{})
 	go func() {
 		defer close(returned)
-		listener.Serve(ctx, common.ConsumerCmdFlags{})
+		listener.Serve(ctx, common.CmdFlags{})
 	}()
 	return returned
 }

@@ -92,13 +92,13 @@ func cosmosHubParsingRelay(parser ChainParser) (relay *recordingRelaySender, cal
 
 // cosmosHubRESTApp is the REST listener's app in front of cosmosHubParsingRelay, built as the router
 // builds it (NewChainListener), with cmdFlags.
-func cosmosHubRESTApp(t *testing.T, parser ChainParser, cmdFlags common.ConsumerCmdFlags) (app *fiber.App, calls *upstreamCalls) {
+func cosmosHubRESTApp(t *testing.T, parser ChainParser, cmdFlags common.CmdFlags) (app *fiber.App, calls *upstreamCalls) {
 	t.Helper()
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}
 	relay, calls := cosmosHubParsingRelay(parser)
-	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logger, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	listener, err := NewChainListener(context.Background(), &routersession.RPCEndpoint{
 		NetworkAddress: "127.0.0.1:0", ChainID: "COSMOSHUB", ApiInterface: spectypes.APIInterfaceRest, HealthCheckPath: common.DEFAULT_HEALTH_PATH,
@@ -154,7 +154,7 @@ const latestBlockPath = "/cosmos/base/tendermint/v1beta1/blocks/latest"
 // of a path its GET collection lists used to get 501 (PUT, PATCH) or 204 with nothing done (DELETE).
 // A GET in the same test reaches the provider.
 func TestRESTListener_AMethodTheSpecHasNoCollectionForIs405(t *testing.T) {
-	app, calls := cosmosHubRESTApp(t, cosmosHubRESTParser(t, true), common.ConsumerCmdFlags{})
+	app, calls := cosmosHubRESTApp(t, cosmosHubRESTParser(t, true), common.CmdFlags{})
 
 	for _, method := range []string{http.MethodPut, http.MethodPatch, http.MethodDelete} {
 		t.Run(method, func(t *testing.T) {
@@ -180,7 +180,7 @@ func TestRESTListener_AMethodTheSpecHasNoCollectionForIs405(t *testing.T) {
 // the spec serves with GET is relayed as that GET, once, and answered with the GET's status and
 // headers and no body. It used to get 501 before any provider was asked.
 func TestRESTListener_AHeadIsServedAsItsGet(t *testing.T) {
-	app, calls := cosmosHubRESTApp(t, cosmosHubRESTParser(t, true), common.ConsumerCmdFlags{})
+	app, calls := cosmosHubRESTApp(t, cosmosHubRESTParser(t, true), common.CmdFlags{})
 
 	status, header, body := testApp(t, app, httptest.NewRequest(http.MethodHead, latestBlockPath, nil))
 	require.Equal(t, http.StatusOK, status)
@@ -197,7 +197,7 @@ func TestRESTListener_AHeadIsServedAsItsGet(t *testing.T) {
 // A HEAD on a chain whose REST spec has no GET collection is refused like any other method with no
 // collection: 405, with Allow naming what the path is served with.
 func TestRESTListener_AHeadWithNoGETCollectionIs405(t *testing.T) {
-	app, calls := cosmosHubRESTApp(t, cosmosHubRESTParserWith(t, withoutRESTGETCollections), common.ConsumerCmdFlags{})
+	app, calls := cosmosHubRESTApp(t, cosmosHubRESTParserWith(t, withoutRESTGETCollections), common.CmdFlags{})
 
 	status, header, body := testApp(t, app, httptest.NewRequest(http.MethodHead, "/cosmos/tx/v1beta1/txs", nil))
 	require.Equal(t, http.StatusMethodNotAllowed, status)
@@ -251,7 +251,7 @@ func TestRestParseMsg_AMethodWithNoCollectionNamesTheServedMethods(t *testing.T)
 
 // corsFlags is a listener configured with a list of origins, which it answers with the caller's own
 // when listed, and to expose Router-Guid.
-var corsFlags = common.ConsumerCmdFlags{OriginFlag: "https://app.example,https://other.example", ExposeHeadersFlag: common.GUID_HEADER_NAME}
+var corsFlags = common.CmdFlags{OriginFlag: "https://app.example,https://other.example", ExposeHeadersFlag: common.GUID_HEADER_NAME}
 
 // requireCORS asserts header is what the listener's CORS middleware sets for a listed origin.
 func requireCORS(t *testing.T, header http.Header) {
@@ -281,7 +281,7 @@ func sendRawHeaders(t *testing.T, addr, head string) (*http.Response, []byte) {
 }
 
 // serveCosmosHubREST serves the REST listener in front of cosmosHubParsingRelay on a real port.
-func serveCosmosHubREST(t *testing.T, cmdFlags common.ConsumerCmdFlags) (addr string, relay *recordingRelaySender, calls *upstreamCalls) {
+func serveCosmosHubREST(t *testing.T, cmdFlags common.CmdFlags) (addr string, relay *recordingRelaySender, calls *upstreamCalls) {
 	t.Helper()
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
@@ -290,7 +290,7 @@ func serveCosmosHubREST(t *testing.T, cmdFlags common.ConsumerCmdFlags) (addr st
 	t.Cleanup(cancel)
 	parser := cosmosHubRESTParser(t, true)
 	relay, calls = cosmosHubParsingRelay(parser)
-	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logger, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	listener, err := NewChainListener(ctx, &routersession.RPCEndpoint{
 		NetworkAddress: "127.0.0.1:0", ChainID: "COSMOSHUB", ApiInterface: spectypes.APIInterfaceRest, HealthCheckPath: common.DEFAULT_HEALTH_PATH,
@@ -318,7 +318,7 @@ func TestRESTListener_ABodyOverTheSizeLimitIs400(t *testing.T) {
 	require.Empty(t, calls.sent(), "nothing is relayed")
 	require.Empty(t, relay.sends(), "no handler ran")
 
-	app, atTheLimit := cosmosHubRESTApp(t, cosmosHubRESTParser(t, true), common.ConsumerCmdFlags{})
+	app, atTheLimit := cosmosHubRESTApp(t, cosmosHubRESTParser(t, true), common.CmdFlags{})
 	status, _, atTheLimitBody := testApp(t, app, httptest.NewRequest(http.MethodPost, "/cosmos/tx/v1beta1/txs", strings.NewReader(strings.Repeat("a", fiber.DefaultBodyLimit))))
 	require.Equal(t, http.StatusOK, status, "a body at the limit is relayed: %.200s", atTheLimitBody)
 	require.Len(t, atTheLimit.sent(), 1)
@@ -330,7 +330,7 @@ func TestRESTListener_ABodyOverTheSizeLimitIs400(t *testing.T) {
 // default --cors-origin "*" it carries Access-Control-Allow-Origin: *, and under a list of origins
 // none.
 func TestRESTListener_HeadersOverTheReadBufferAre400(t *testing.T) {
-	addr, relay, _ := serveCosmosHubREST(t, common.ConsumerCmdFlags{OriginFlag: "*"})
+	addr, relay, _ := serveCosmosHubREST(t, common.CmdFlags{OriginFlag: "*"})
 	resp, body := sendRawHeaders(t, addr, fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nOrigin: https://app.example\r\nX-Large: %s\r\n\r\n", latestBlockPath, addr, strings.Repeat("a", 129*1024)))
 
 	require.Equal(t, http.StatusBadRequest, resp.StatusCode, "body: %s", body)
@@ -356,11 +356,11 @@ func TestRESTListener_AMethodTheFrameworkDoesNotKnowIs405(t *testing.T) {
 	requireCORS(t, header)
 	require.Empty(t, calls.sent())
 
-	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logger, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	withoutParser := NewRestChainListener(context.Background(), &routersession.RPCEndpoint{
 		NetworkAddress: "127.0.0.1:0", ChainID: "COSMOSHUB", ApiInterface: spectypes.APIInterfaceRest, HealthCheckPath: common.DEFAULT_HEALTH_PATH,
-	}, &recordingRelaySender{}, alwaysHealthyReporter{}, logger).newApp(context.Background(), common.ConsumerCmdFlags{})
+	}, &recordingRelaySender{}, alwaysHealthyReporter{}, logger).newApp(context.Background(), common.CmdFlags{})
 	status, header, body = testApp(t, withoutParser, httptest.NewRequest("PROPFIND", latestBlockPath, nil))
 	require.Equal(t, http.StatusBadRequest, status, "body: %s", body)
 	require.Equal(t, "The router does not serve HTTP PROPFIND.", requireRESTRouterReply(t, body, header.Get(common.GUID_HEADER_NAME), RouterReplyRequestRefused))
@@ -394,7 +394,7 @@ func TestRESTListener_ASpecThatServesNothingRefusesEveryMethodWith400(t *testing
 			callerErrors := &metricCounter{}
 			common.SetErrorMetricsCallback(callerErrors.callback())
 			t.Cleanup(func() { common.SetErrorMetricsCallback(nil) })
-			app, calls := cosmosHubRESTApp(t, cosmosHubRESTParserWith(t, tc.edit), common.ConsumerCmdFlags{})
+			app, calls := cosmosHubRESTApp(t, cosmosHubRESTParserWith(t, tc.edit), common.CmdFlags{})
 
 			for _, req := range []struct{ method, path string }{
 				{http.MethodGet, latestBlockPath},
@@ -424,7 +424,7 @@ func TestRESTListener_ASpecThatServesNothingRefusesEveryMethodWith400(t *testing
 	callerErrors := &metricCounter{}
 	common.SetErrorMetricsCallback(callerErrors.callback())
 	t.Cleanup(func() { common.SetErrorMetricsCallback(nil) })
-	app, _ := cosmosHubRESTApp(t, cosmosHubRESTParser(t, true), common.ConsumerCmdFlags{})
+	app, _ := cosmosHubRESTApp(t, cosmosHubRESTParser(t, true), common.CmdFlags{})
 	status, _, _ := testApp(t, app, httptest.NewRequest(http.MethodPut, latestBlockPath, nil))
 	require.Equal(t, http.StatusMethodNotAllowed, status)
 	callerErrors.mu.Lock()
@@ -488,7 +488,7 @@ func TestRESTListener_AnApiTheSpecSwitchesOffIs400(t *testing.T) {
 		}
 		require.Equal(t, 1, switched)
 	})
-	app, calls := cosmosHubRESTApp(t, parser, common.ConsumerCmdFlags{})
+	app, calls := cosmosHubRESTApp(t, parser, common.CmdFlags{})
 
 	for _, method := range []string{http.MethodGet, http.MethodHead} {
 		status, header, body := testApp(t, app, httptest.NewRequest(method, latestBlockPath, nil))
@@ -508,7 +508,7 @@ func TestRESTListener_AnApiTheSpecSwitchesOffIs400(t *testing.T) {
 // A path the parser cannot read (an invalid percent-escape) is refused with 400 and REQUEST_REFUSED,
 // where it got a masked 500.
 func TestRESTListener_APathThatCannotBeReadIs400(t *testing.T) {
-	app, calls := cosmosHubRESTApp(t, cosmosHubRESTParser(t, true), common.ConsumerCmdFlags{})
+	app, calls := cosmosHubRESTApp(t, cosmosHubRESTParser(t, true), common.CmdFlags{})
 	req := httptest.NewRequest(http.MethodGet, latestBlockPath, nil)
 	req.URL.RawPath, req.URL.Path = "/cosmos/%zz", "/cosmos/%zz"
 	req.RequestURI = "/cosmos/%zz"
@@ -630,7 +630,7 @@ func restRouterReplyCases() []restRouterReplyCase {
 // transport error. Masked mode changes none of it: it never hides router_error or the guid, and
 // the sentences hold nothing to mask.
 func TestRESTFailedRelayReply_TheRoutersOwnReplies(t *testing.T) {
-	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logger, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	const guid = "5907"
 	for _, masked := range []bool{false, true} {
@@ -701,7 +701,7 @@ func TestRESTRouterReplyFor_NoKnownErrorIsARouterFault(t *testing.T) {
 
 // A node's answer is still forwarded as it came, in masked mode too: no envelope, no guid in it.
 func TestRESTFailedRelayReply_ANodesAnswerIsForwardedAsItCame(t *testing.T) {
-	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logger, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	nodeBody := []byte(`<html>503 Service Unavailable</html>`)
 	for _, masked := range []bool{false, true} {
@@ -744,7 +744,7 @@ func TestRESTFailedRelayStatus_IsWhatTheListenerSendsForAParserRefusal(t *testin
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := tc.parser.ParseMsg(tc.path, nil, tc.method, nil, extensionslib.ExtensionInfo{})
 			require.Error(t, err)
-			app, _ := cosmosHubRESTApp(t, tc.parser, common.ConsumerCmdFlags{})
+			app, _ := cosmosHubRESTApp(t, tc.parser, common.CmdFlags{})
 			status, _, body := testApp(t, app, httptest.NewRequest(tc.method, tc.path, nil))
 			require.Equal(t, tc.status, status, "body: %s", body)
 			require.Equal(t, status, RESTFailedRelayStatus(nil, err), "relay_end records the status the client gets")
@@ -761,12 +761,12 @@ func TestRESTListener_EveryRouterReplyCarriesRouterGuid(t *testing.T) {
 	}
 	for _, tc := range restRouterReplyCases() {
 		t.Run(tc.name, func(t *testing.T) {
-			logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+			logger, err := metrics.NewRPCLogs(nil, nil, nil)
 			require.NoError(t, err)
 			listener := NewRestChainListener(context.Background(), &routersession.RPCEndpoint{
 				NetworkAddress: "127.0.0.1:0", ChainID: "COSMOSHUB", ApiInterface: spectypes.APIInterfaceRest, HealthCheckPath: common.DEFAULT_HEALTH_PATH,
 			}, &recordingRelaySender{send: answeringWith(tc.result, tc.err)}, alwaysHealthyReporter{}, logger)
-			app := listener.newApp(context.Background(), common.ConsumerCmdFlags{})
+			app := listener.newApp(context.Background(), common.CmdFlags{})
 			status, header, body := testApp(t, app, httptest.NewRequest(http.MethodGet, latestBlockPath, nil))
 			require.Equal(t, tc.status, status, "body: %s", body)
 			require.Equal(t, tc.message, requireRESTRouterReply(t, body, header.Get(common.GUID_HEADER_NAME), tc.code))
@@ -799,7 +799,7 @@ func TestRESTListener_APathNoMethodIsServedOnIs400InEveryMethod(t *testing.T) {
 	callerErrors := &metricCounter{}
 	common.SetErrorMetricsCallback(callerErrors.callback())
 	t.Cleanup(func() { common.SetErrorMetricsCallback(nil) })
-	app, calls := cosmosHubRESTApp(t, tonRESTParser(t), common.ConsumerCmdFlags{})
+	app, calls := cosmosHubRESTApp(t, tonRESTParser(t), common.CmdFlags{})
 
 	refused := []struct{ method, path string }{
 		{http.MethodGet, "/notInTheSpec"},
@@ -865,7 +865,7 @@ func TestRESTListener_AnotherMethodOnTheFaviconIsTheRoutersReply(t *testing.T) {
 
 // The other listeners keep the favicon route's own answer to any method (MAG-5255 changes REST only).
 func TestCreateAndSetupBaseAppListener_TheFaviconRouteAnswersEveryMethodElsewhere(t *testing.T) {
-	app := createAndSetupBaseAppListener(common.ConsumerCmdFlags{}, "/health", alwaysHealthyReporter{}, false)
+	app := createAndSetupBaseAppListener(common.CmdFlags{}, "/health", alwaysHealthyReporter{}, false)
 	response, err := app.Test(httptest.NewRequest(http.MethodPut, "/favicon.ico", nil))
 	require.NoError(t, err)
 	defer response.Body.Close()
@@ -909,7 +909,7 @@ func TestRESTListener_AMethodADisabledCollectionDeclaresIs400(t *testing.T) {
 			Apis:           []*spectypes.Api{{Name: "/debug/vars", Enabled: true, ComputeUnits: 10}},
 		})
 	})
-	app, calls := cosmosHubRESTApp(t, parser, common.ConsumerCmdFlags{})
+	app, calls := cosmosHubRESTApp(t, parser, common.CmdFlags{})
 	status, header, body := testApp(t, app, httptest.NewRequest(http.MethodGet, "/debug/vars", nil))
 	require.Equal(t, http.StatusBadRequest, status, "body: %s", body)
 	require.Equal(t, "This API is disabled on this router.", requireRESTRouterReply(t, body, header.Get(common.GUID_HEADER_NAME), RouterReplyRequestRefused))

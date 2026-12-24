@@ -24,7 +24,7 @@ import (
 func TestGraphQLRelay_ReadVerdictsDecideThePeer(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	chainParser := newGatewayTestGraphQLParser(t)
 
@@ -103,7 +103,7 @@ func TestGraphQLRelay_ReadVerdictsDecideThePeer(t *testing.T) {
 func TestGraphQLRelay_UnknownOnEveryProviderIsServedAsIs(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	chainParser := newGatewayTestGraphQLParser(t)
 
@@ -137,7 +137,7 @@ const (
 func TestGraphQLRelay_PageInsteadOfAReply(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	chainParser := newGatewayTestGraphQLParser(t)
 
@@ -197,7 +197,7 @@ func requireFirstFailsOverToPeer(t *testing.T, ctx context.Context, chainParser 
 func TestGraphQLRelay_StatusTableDecidesThePeer(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	chainParser := newGatewayTestGraphQLParser(t)
 

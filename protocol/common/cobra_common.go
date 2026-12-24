@@ -215,7 +215,7 @@ const (
 )
 
 // helper struct to propagate flags deeper into the code in an organized manner
-type ConsumerCmdFlags struct {
+type CmdFlags struct {
 	HeadersFlag                       string        // comma separated list of headers, or * for all, default simple cors specification headers
 	CredentialsFlag                   string        // access-control-allow-credentials, defaults to "true"
 	OriginFlag                        string        // * for all (default), one origin, or a comma separated list; see CORSAllowOrigin

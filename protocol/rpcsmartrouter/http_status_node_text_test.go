@@ -67,7 +67,7 @@ func TestRelayInnerDirect_RESTBenchHarnessCountsAFault(t *testing.T) {
 // the Cosmos broadcast.
 type restBenchHarness struct {
 	rpcss        *RPCSmartRouterServer
-	session      *routersession.SingleConsumerSession
+	session      *routersession.SingleSession
 	endpoint     *routersession.Endpoint
 	chainMessage chainlib.ChainMessage
 }
@@ -102,8 +102,8 @@ func newRESTBenchHarness(t *testing.T, chainID string, status int, body string) 
 		rpcss: &RPCSmartRouterServer{
 			listenEndpoint: &routersession.RPCEndpoint{ChainID: chainID, ApiInterface: spectypes.APIInterfaceRest},
 		},
-		session: &routersession.SingleConsumerSession{
-			Parent: &routersession.ConsumerSessionsWithProvider{
+		session: &routersession.SingleSession{
+			Parent: &routersession.ProviderSessions{
 				PublicAddress: "rest-node-under-test",
 				PairingEpoch:  100,
 				Endpoints:     []*routersession.Endpoint{endpoint},

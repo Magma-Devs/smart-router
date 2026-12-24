@@ -63,7 +63,7 @@ func TestStateMachine_NonPositiveAttemptWindowDoesNotEndTheProcess(t *testing.T)
 			case <-time.After(2 * time.Second):
 				t.Fatal("the state machine never dispatched the first attempt")
 			}
-			usedProviders.AddUsed(routersession.ConsumerSessionsMap{"provider@a": &routersession.SessionInfo{}}, nil)
+			usedProviders.AddUsed(routersession.SessionsMap{"provider@a": &routersession.SessionInfo{}}, nil)
 			relayProcessor.UpdateBatch(nil)
 
 			// A window that means nothing means no hedging, not a hedge storm: nothing further is
@@ -342,7 +342,7 @@ func TestRelayTimeoutHeader_QuietNodeGivesUpAtTheRouterBudgetNotTheHeader(t *tes
 					"the request must end at the router's budget (%s), not at the caller's 10m", ownBudget)
 				return
 			}
-			usedProviders.AddUsed(routersession.ConsumerSessionsMap{fmt.Sprintf("quiet-%d", attempt): &routersession.SessionInfo{}}, nil)
+			usedProviders.AddUsed(routersession.SessionsMap{fmt.Sprintf("quiet-%d", attempt): &routersession.SessionInfo{}}, nil)
 			relayProcessor.UpdateBatch(nil)
 		case <-deadline:
 			t.Fatalf("still holding the request after %s: the caller's 10m set the budget, not the router (own budget %s)",

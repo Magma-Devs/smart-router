@@ -46,11 +46,11 @@ func capacityCallerMadeServerWithBackups(t *testing.T, backups int, labels ...st
 	if backups == 0 {
 		return srv
 	}
-	primaries := make(map[uint64]*routersession.ConsumerSessionsWithProvider, len(labels))
+	primaries := make(map[uint64]*routersession.ProviderSessions, len(labels))
 	for i, label := range labels {
 		primaries[uint64(i)] = capacityCallerMadeProvider("provider@p"+string(rune('0'+i)), label)
 	}
-	backupList := make(map[uint64]*routersession.ConsumerSessionsWithProvider, backups)
+	backupList := make(map[uint64]*routersession.ProviderSessions, backups)
 	for i := 0; i < backups; i++ {
 		backupList[uint64(i)] = capacityCallerMadeProvider("backup@b"+string(rune('0'+i)), "")
 	}
@@ -59,11 +59,11 @@ func capacityCallerMadeServerWithBackups(t *testing.T, backups int, labels ...st
 }
 
 // capacityCallerMadeProvider is one provider of the capacity-guard servers above.
-func capacityCallerMadeProvider(address, group string) *routersession.ConsumerSessionsWithProvider {
-	return &routersession.ConsumerSessionsWithProvider{
+func capacityCallerMadeProvider(address, group string) *routersession.ProviderSessions {
+	return &routersession.ProviderSessions{
 		PublicAddress:   address,
 		Endpoints:       []*routersession.Endpoint{{NetworkAddress: "127.0.0.1:0", Enabled: true, Connections: []*routersession.EndpointConnection{}}},
-		Sessions:        map[int64]*routersession.SingleConsumerSession{},
+		Sessions:        map[int64]*routersession.SingleSession{},
 		MaxComputeUnits: 200,
 		PairingEpoch:    2,
 		GroupLabel:      group,

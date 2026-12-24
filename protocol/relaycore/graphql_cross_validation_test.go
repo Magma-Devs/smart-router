@@ -154,7 +154,7 @@ func TestGraphQLCrossValidationBuckets(t *testing.T) {
 			protocolMessage := chainlib.NewProtocolMessage(chainMessage, nil, nil, "", "")
 
 			// Registering the whole batch keeps the processor reading past the first reply.
-			providers := routersession.ConsumerSessionsMap{}
+			providers := routersession.SessionsMap{}
 			for i := range test.replies {
 				providers[fmt.Sprintf("provider%d", i+1)] = &routersession.SessionInfo{}
 			}

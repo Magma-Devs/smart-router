@@ -767,7 +767,7 @@ func (rpcss *RPCSmartRouterServer) directRPCEndpoints() []*routersession.Endpoin
 // source poll. An attempt the client or a won race cancelled is nobody's refusal.
 func (rpcss *RPCSmartRouterServer) observeRelayRefusal(
 	ctx context.Context,
-	session *routersession.SingleConsumerSession,
+	session *routersession.SingleSession,
 	endpoint *routersession.Endpoint,
 	conn routersession.DirectRPCConnection,
 	chainMessage chainlib.ChainMessage,

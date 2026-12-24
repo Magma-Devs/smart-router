@@ -96,9 +96,9 @@ type RPCSmartRouterServer struct {
 
 	chainParser          chainlib.ChainParser
 	chainState           *chainstate.ChainState // MAG-2160 (Topic C): per-chain consensus tip — replaces the global ChainTracker, the estimator, and the atomic
-	sessionManager       *routersession.ConsumerSessionManager
+	sessionManager       *routersession.SessionManager
 	listenEndpoint       *routersession.RPCEndpoint
-	rpcSmartRouterLogs   *metrics.RPCConsumerLogs
+	rpcSmartRouterLogs   *metrics.RPCLogs
 	cache                performance.CacheBackend
 	consistencyConfig    *relaycore.ConsistencyValidationConfig // Configuration for consistency validation
 	sharedState          bool                                   // using the cache backend to sync the latest seen block
@@ -205,16 +205,16 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 	ctx context.Context,
 	listenEndpoint *routersession.RPCEndpoint,
 	chainParser chainlib.ChainParser,
-	sessionManager *routersession.ConsumerSessionManager,
+	sessionManager *routersession.SessionManager,
 	configuredProviderGroups map[string][]string,
 	cache performance.CacheBackend,
 	secondaryCache performance.CacheReader,
 	secondaryCacheTimeout time.Duration,
 	cacheMaxEntryBytes int64,
 	additionalCacheMetrics bool,
-	rpcSmartRouterLogs *metrics.RPCConsumerLogs,
+	rpcSmartRouterLogs *metrics.RPCLogs,
 	relaysMonitor *metrics.RelaysMonitor,
-	cmdFlags common.ConsumerCmdFlags,
+	cmdFlags common.CmdFlags,
 	sharedState bool,
 	wsSubscriptionManager chainlib.WSSubscriptionManager,
 	smartRouterEndpointMetrics *metrics.SmartRouterMetricsManager,
@@ -1717,15 +1717,15 @@ func (rpcss *RPCSmartRouterServer) SendRelay(
 	req string,
 	connectionType string,
 	dappID string,
-	consumerIp string,
+	clientIp string,
 	analytics *metrics.RelayMetrics,
 	metadata []pairingtypes.Metadata,
 ) (relayResult *common.RelayResult, errRet error) {
 	start := time.Now()
 	// Inject client IP into context so IP forwarding (X-Forwarded-For) works when using HTTP listener.
 	// GetIpFromGrpcContext reads from gRPC peer or from incoming metadata.
-	if consumerIp != "" {
-		md := grpcmetadata.Pairs(common.IP_FORWARDING_HEADER_NAME, consumerIp)
+	if clientIp != "" {
+		md := grpcmetadata.Pairs(common.IP_FORWARDING_HEADER_NAME, clientIp)
 		ctx = grpcmetadata.NewIncomingContext(ctx, md)
 	}
 
@@ -1749,7 +1749,7 @@ func (rpcss *RPCSmartRouterServer) SendRelay(
 		tracing.RecordBody(span, tracing.AttrRelayRequestBody, []byte(traceableRequestBody(apiInterface, req, metadata)))
 	}
 
-	protocolMessage, err := rpcss.ParseRelay(ctx, url, req, connectionType, dappID, consumerIp, metadata)
+	protocolMessage, err := rpcss.ParseRelay(ctx, url, req, connectionType, dappID, clientIp, metadata)
 	if err != nil {
 		tracing.RecordError(span, err)
 		// SendParsedRelay writes the event for every request that parses; this one never reaches it.
@@ -1807,7 +1807,7 @@ func (rpcss *RPCSmartRouterServer) ParseRelay(
 	req string,
 	connectionType string,
 	dappID string,
-	consumerIp string,
+	clientIp string,
 	metadata []pairingtypes.Metadata,
 ) (protocolMessage chainlib.ProtocolMessage, err error) {
 	ctx, span := tracing.StartInternalSpan(ctx, tracing.SpanParseRelay)
@@ -1866,7 +1866,7 @@ func (rpcss *RPCSmartRouterServer) ParseRelay(
 	seenBlock := int64(rpcss.getLatestBlock())
 
 	relayRequestData := relayprotocol.NewRelayData(ctx, connectionType, url, []byte(req), seenBlock, reqBlock, rpcss.listenEndpoint.ApiInterface, chainMessage.GetRPCMessage().GetHeaders(), chainlib.GetAddon(chainMessage), common.GetExtensionNames(chainMessage.GetExtensions()))
-	protocolMessage = chainlib.NewProtocolMessage(chainMessage, directiveHeaders, relayRequestData, dappID, consumerIp)
+	protocolMessage = chainlib.NewProtocolMessage(chainMessage, directiveHeaders, relayRequestData, dappID, clientIp)
 	chainlib.SetExtensionsNotTaken(protocolMessage, notTaken)
 	return protocolMessage, nil
 }
@@ -3715,7 +3715,7 @@ func newConsistencyFallbackState() *consistencyFallbackState {
 	return &consistencyFallbackState{rejectedProviders: make(map[string]struct{})}
 }
 
-func (state *consistencyFallbackState) recordRejected(sessions routersession.ConsumerSessionsMap) {
+func (state *consistencyFallbackState) recordRejected(sessions routersession.SessionsMap) {
 	if state == nil || len(sessions) == 0 {
 		return
 	}
@@ -3807,7 +3807,7 @@ func sendRelayTaskWithConsistencyFallback(
 // recordConsistencyOutcome puts what the consistency check did to a batch on the request's record:
 // each provider it still passes over is a skip, with its lag, and each provider the stale fallback
 // sent although it failed the check is flagged on its dispatch.
-func recordConsistencyOutcome(usedProviders *routersession.UsedProviders, consistent map[string]struct{}, sent, passedOver routersession.ConsumerSessionsMap, lags map[string]consistencyLag) {
+func recordConsistencyOutcome(usedProviders *routersession.UsedProviders, consistent map[string]struct{}, sent, passedOver routersession.SessionsMap, lags map[string]consistencyLag) {
 	for provider := range passedOver {
 		if lag, measured := lags[provider]; measured {
 			usedProviders.RecordConsistencySkip(provider, lag.lag, lag.threshold)
@@ -3825,17 +3825,17 @@ func recordConsistencyOutcome(usedProviders *routersession.UsedProviders, consis
 // stale providers remain failed, so activation cannot broaden eligibility past
 // the exact providers whose exclusions were reopened.
 func promoteConsistencyFallback(
-	validSessions routersession.ConsumerSessionsMap,
-	failedSessions routersession.ConsumerSessionsMap,
+	validSessions routersession.SessionsMap,
+	failedSessions routersession.SessionsMap,
 	filterErr error,
 	state *consistencyFallbackState,
-) (routersession.ConsumerSessionsMap, routersession.ConsumerSessionsMap, int, error) {
+) (routersession.SessionsMap, routersession.SessionsMap, int, error) {
 	if state == nil || !errors.Is(filterErr, routersession.ConsistencyPreValidationError) {
 		return validSessions, failedSessions, 0, filterErr
 	}
 
 	if validSessions == nil {
-		validSessions = make(routersession.ConsumerSessionsMap)
+		validSessions = make(routersession.SessionsMap)
 	}
 	promoted := 0
 	for providerAddress, sessionInfo := range failedSessions {
@@ -3905,7 +3905,7 @@ func promoteConsistencyFallback(
 //     against the whole fleet.
 //
 // Every relay through this gate also feeds ConsecutiveErrors. An endpoint with ZERO successful
-// relays is blocklisted on its 16th consecutive failure (consumer_session_manager.go), so a
+// relays is blocklisted on its 16th consecutive failure (session_manager.go), so a
 // sustained burst of scored node errors can drain the pairing pool before it resets. That is the
 // intended escalation for a genuinely dead endpoint, and the reason the carve-outs above are
 // exclusions rather than mere score adjustments.
@@ -4064,7 +4064,7 @@ func lostBroadcastRejection(selection relaycore.Selection, answeredWithNodeError
 // OnSessionDiscarded rather than a bare Session.Free: the relay was never sent, so the endpoint
 // takes no QoS hit, and the compute units GetSessions reserved go back to the provider. A nil
 // reason keeps the providers out of the errored set.
-func (rpcss *RPCSmartRouterServer) releaseUndispatchedSessions(ctx context.Context, usedProviders *routersession.UsedProviders, sessions routersession.ConsumerSessionsMap, reason error) {
+func (rpcss *RPCSmartRouterServer) releaseUndispatchedSessions(ctx context.Context, usedProviders *routersession.UsedProviders, sessions routersession.SessionsMap, reason error) {
 	// Before the discard below: it frees the sessions, which resets the router key this releases under.
 	usedProviders.ReleaseSessionsFromLatestBatch(sessions, reason)
 	for endpointAddress, sessionInfo := range sessions {
@@ -4084,7 +4084,7 @@ func (rpcss *RPCSmartRouterServer) releaseUndispatchedSessions(ctx context.Conte
 // sendRelayToDirectEndpoints handles relay for direct RPC sessions (smart router direct mode)
 func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 	ctx context.Context,
-	sessions routersession.ConsumerSessionsMap,
+	sessions routersession.SessionsMap,
 	protocolMessage chainlib.ProtocolMessage,
 	relayProcessor *relaycore.RelayProcessor,
 	consistencyFallback *consistencyFallbackState,
@@ -4375,7 +4375,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 			tracing.RecordProviderAttributes(provSpan, guid, endpointAddress)
 			tracing.RecordRelayAttempt(provSpan, relayAttempt)
 
-			singleConsumerSession := sessionInfo.Session
+			singleSession := sessionInfo.Session
 
 			localRelayResult := &common.RelayResult{
 				ProviderInfo: common.ProviderInfo{ProviderAddress: endpointAddress},
@@ -4440,7 +4440,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 			// in the success path below.
 			var targetEndpoint *routersession.Endpoint
 			var directConn routersession.DirectRPCConnection
-			if drsc, ok := singleConsumerSession.Connection.(*routersession.DirectRPCSessionConnection); ok {
+			if drsc, ok := singleSession.Connection.(*routersession.DirectRPCSessionConnection); ok {
 				targetEndpoint = drsc.Endpoint
 				directConn = drsc.DirectConnection
 			}
@@ -4449,7 +4449,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 			localRelayResult.FromUnverifiedURL = unverifiedURL(targetEndpoint)
 			var harvestGen uint64
 			if targetEndpoint != nil && directConn != nil {
-				rpcss.ensureEndpointChainTracker(singleConsumerSession.Parent.PublicAddress, targetEndpoint, directConn)
+				rpcss.ensureEndpointChainTracker(singleSession.Parent.PublicAddress, targetEndpoint, directConn)
 				harvestGen = rpcss.endpointObservationGeneration(targetEndpoint.NetworkAddress)
 			}
 
@@ -4470,7 +4470,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 			attemptCtx, attemptErrors := withAttemptErrorCount(spanCtx)
 			relayLatency, err := rpcss.relayInnerDirect(
 				withAttemptHeldMark(attemptCtx, &attemptHeld),
-				singleConsumerSession,
+				singleSession,
 				localRelayResult,
 				relayTimeout,
 				attemptBudget,
@@ -4642,7 +4642,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 
 			// Hold-off registry keys for this attempt (docs/RATE-LIMIT-HOLDOFF.md): the
 			// provider on this chain and api-interface, and the node URL actually dialed.
-			holdoffProvider := rpcss.holdoffProviderKey(singleConsumerSession.Parent.PublicAddress)
+			holdoffProvider := rpcss.holdoffProviderKey(singleSession.Parent.PublicAddress)
 			holdoffURL := endpointAddress
 			if targetEndpoint != nil {
 				holdoffURL = targetEndpoint.NetworkAddress
@@ -4659,13 +4659,13 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 					utils.LogAttr("waited", relayLatency),
 					utils.LogAttr("GUID", goroutineCtx),
 				)
-				if errSession := rpcss.sessionManager.OnSessionUnresponsive(singleConsumerSession, err); errSession != nil {
+				if errSession := rpcss.sessionManager.OnSessionUnresponsive(singleSession, err); errSession != nil {
 					utils.FormatWarning("OnSessionUnresponsive failed for direct RPC", errSession,
 						utils.LogAttr("GUID", goroutineCtx),
 					)
 				}
 			} else if unservedCall {
-				if errSession := rpcss.sessionManager.OnSessionCancelled(singleConsumerSession, err); errSession != nil {
+				if errSession := rpcss.sessionManager.OnSessionCancelled(singleSession, err); errSession != nil {
 					utils.FormatWarning("OnSessionCancelled failed for direct RPC", errSession,
 						utils.LogAttr("GUID", goroutineCtx),
 					)
@@ -4678,7 +4678,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 				// consecutive error against an endpoint that was never asked. Released like a session
 				// that was selected and not used. A cancelled relay keeps its own release: the error
 				// carries either only when the conversion ended with the relay's context still live.
-				if errSession := rpcss.sessionManager.OnSessionDiscarded(singleConsumerSession, err); errSession != nil {
+				if errSession := rpcss.sessionManager.OnSessionDiscarded(singleSession, err); errSession != nil {
 					utils.FormatWarning("OnSessionDiscarded failed for direct RPC", errSession,
 						utils.LogAttr("GUID", goroutineCtx),
 					)
@@ -4690,7 +4690,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 				//
 				// This branch precedes the shouldFailSession test on purpose — a cancelled relay
 				// always has err != nil, so it would otherwise be swallowed by the failure arm.
-				if errSession := rpcss.sessionManager.OnSessionCancelled(singleConsumerSession, err); errSession != nil {
+				if errSession := rpcss.sessionManager.OnSessionCancelled(singleSession, err); errSession != nil {
 					utils.FormatWarning("OnSessionCancelled failed for direct RPC", errSession,
 						utils.LogAttr("GUID", goroutineCtx),
 					)
@@ -4704,7 +4704,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 					utils.LogAttr("endpoint", endpointAddress),
 					utils.LogAttr("GUID", goroutineCtx),
 				)
-				if errSession := rpcss.sessionManager.OnSessionCancelled(singleConsumerSession, errLostBroadcastRejection); errSession != nil {
+				if errSession := rpcss.sessionManager.OnSessionCancelled(singleSession, errLostBroadcastRejection); errSession != nil {
 					utils.FormatWarning("OnSessionCancelled failed for direct RPC", errSession,
 						utils.LogAttr("GUID", goroutineCtx),
 					)
@@ -4733,7 +4733,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 					utils.LogAttr("holdoff", heldFor.String()),
 					utils.LogAttr("GUID", goroutineCtx),
 				)
-				if errSession := rpcss.sessionManager.OnSessionRateLimited(singleConsumerSession, releaseErr); errSession != nil {
+				if errSession := rpcss.sessionManager.OnSessionRateLimited(singleSession, releaseErr); errSession != nil {
 					utils.FormatWarning("OnSessionRateLimited failed for direct RPC", errSession,
 						utils.LogAttr("GUID", goroutineCtx),
 					)
@@ -4744,7 +4744,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 				// for data it did not serve. The request still fails over; only the endpoint's tip is scored.
 				relayHoldoff().RecordAnswer(holdoffProvider, holdoffURL)
 				releaseErr := fmt.Errorf("upstream does not hold the requested data (status %d)", statusCode)
-				if errSession := rpcss.sessionManager.OnSessionDataNotHeld(singleConsumerSession, releaseErr); errSession != nil {
+				if errSession := rpcss.sessionManager.OnSessionDataNotHeld(singleSession, releaseErr); errSession != nil {
 					utils.FormatWarning("OnSessionDataNotHeld failed for direct RPC", errSession,
 						utils.LogAttr("GUID", goroutineCtx),
 					)
@@ -4760,7 +4760,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 					relayHoldoff().RecordAnswer(holdoffProvider, holdoffURL)
 				}
 				releaseErr := fmt.Errorf("upstream reply not scored (status %d)", statusCode)
-				if errSession := rpcss.sessionManager.OnSessionNotScored(singleConsumerSession, releaseErr); errSession != nil {
+				if errSession := rpcss.sessionManager.OnSessionNotScored(singleSession, releaseErr); errSession != nil {
 					utils.FormatWarning("OnSessionNotScored failed for direct RPC", errSession,
 						utils.LogAttr("GUID", goroutineCtx),
 					)
@@ -4819,11 +4819,11 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 				// Call OnSessionDone with correct signature
 				numSessions := len(sessions)
 				errSession := rpcss.sessionManager.OnSessionDone(
-					singleConsumerSession,
+					singleSession,
 					latestBlock, // latestServicedBlock
 					chainlib.GetComputeUnits(protocolMessage), // specComputeUnits
 					relayLatency, // currentLatency
-					singleConsumerSession.CalculateExpectedLatency(relayTimeout), // expectedLatency
+					singleSession.CalculateExpectedLatency(relayTimeout), // expectedLatency
 					syncGap,             // Real syncGap (detect lagging endpoints)
 					numSessions,         // numOfEndpoints (int)
 					uint64(numSessions), // providersCount (uint64)
@@ -4847,7 +4847,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 						failureErr = fmt.Errorf("upstream returned HTTP %d", statusCode)
 					}
 				}
-				rpcss.sessionManager.OnSessionFailure(singleConsumerSession, failureErr)
+				rpcss.sessionManager.OnSessionFailure(singleSession, failureErr)
 			}
 
 			// NOTE: Don't call Free() here - OnSessionDone/OnSessionFailure already do it!
@@ -4876,9 +4876,9 @@ type consistencyLag struct{ lag, threshold int64 }
 // error (if ALL failed). Uses per-endpoint ChainTracker for accurate, continuously-polled block data.
 func (rpcss *RPCSmartRouterServer) filterEndpointsByConsistencyWithLag(
 	ctx context.Context,
-	sessions routersession.ConsumerSessionsMap,
+	sessions routersession.SessionsMap,
 	protocolMessage chainlib.ProtocolMessage,
-) (validSessions routersession.ConsumerSessionsMap, failedSessions routersession.ConsumerSessionsMap, lags map[string]consistencyLag, filterErr error) {
+) (validSessions routersession.SessionsMap, failedSessions routersession.SessionsMap, lags map[string]consistencyLag, filterErr error) {
 	_, span := tracing.StartInternalSpan(ctx, tracing.SpanFilterEndpointsByConsistency)
 	defer func() {
 		tracing.RecordConsistencyStats(span, len(sessions), len(validSessions), len(failedSessions))
@@ -4915,8 +4915,8 @@ func (rpcss *RPCSmartRouterServer) filterEndpointsByConsistencyWithLag(
 	}
 
 	// Validate each endpoint
-	validSessions = make(routersession.ConsumerSessionsMap, len(sessions))
-	failedSessions = make(routersession.ConsumerSessionsMap)
+	validSessions = make(routersession.SessionsMap, len(sessions))
+	failedSessions = make(routersession.SessionsMap)
 	lags = make(map[string]consistencyLag)
 	threshold := rpcss.consistencyConfig.EndpointLagThreshold
 	// One "<endpoint> latest=<block> lag=<blocks>" entry per rejected endpoint, for the batch line.
@@ -5252,7 +5252,7 @@ type unverifiedVoters struct {
 // node serves this chain, and a node of another one, at a higher height, would move the tip every
 // route reads. A url with another endpoint whose checks ran is that same node, proven, and votes.
 // The set is read once per pairing generation, since only an install of rebuilt endpoints changes it
-// (routersession.ConsumerSessionManager.URLsWithStateReason).
+// (routersession.SessionManager.URLsWithStateReason).
 func (rpcss *RPCSmartRouterServer) unverifiedVoter(url string) bool {
 	if rpcss.sessionManager == nil {
 		return false
@@ -7106,7 +7106,7 @@ func resolvePinDirectives(ctx context.Context, directiveHeaders map[string]strin
 // client gets an error rather than another node's answer. The session keeps its choice: a
 // lagging upstream is not a dead one, and the health machinery, not this gate, decides when a
 // stalled upstream leaves the pool and with it the pin.
-func pinnedConsistencyRejection(ctx context.Context, failed routersession.ConsumerSessionsMap, lags map[string]consistencyLag) error {
+func pinnedConsistencyRejection(ctx context.Context, failed routersession.SessionsMap, lags map[string]consistencyLag) error {
 	attrs := []utils.Attribute{utils.LogAttr("GUID", ctx)}
 	for provider := range failed {
 		attrs = append(attrs, utils.LogAttr("provider", provider))
@@ -7152,7 +7152,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 	analytics *metrics.RelayMetrics,
 ) (errRet error) {
 	// Send relay to direct RPC endpoints:
-	// - Get sessions from ConsumerSessionManager for the requested endpoints
+	// - Get sessions from SessionManager for the requested endpoints
 	// - Send the relay request directly to the RPC node
 	// - Handle QoS updates based on response latency and success
 	// - Update endpoint health status on connection failures
@@ -7570,7 +7570,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 			if addon != "" {
 				// Each selection attempt returns it; the request writes it once, when it ends on it
 				// with no reply (SendParsedRelay).
-				return outOfProviders(newNoProvidersForAddonError(err, utils.LogAttr("addon", addon), utils.LogAttr("extensions", extensions), utils.LogAttr("userIp", userData.ConsumerIp), utils.LogAttr("GUID", ctx)))
+				return outOfProviders(newNoProvidersForAddonError(err, utils.LogAttr("addon", addon), utils.LogAttr("extensions", extensions), utils.LogAttr("userIp", userData.ClientIp), utils.LogAttr("GUID", ctx)))
 			} else if len(extensions) > 0 && relayProcessor.GetAllowSessionDegradation() { // if we have no providers for that extension, use a regular provider, otherwise return the extension results
 				sessions, err = rpcss.sessionManager.GetSessions(ctx, numOfEndpoints, chainlib.GetComputeUnits(protocolMessage), usedProviders, reqBlock, addon, []*spectypes.Extension{}, chainlib.GetStateful(protocolMessage), virtualEpoch, stickiness, selectedProvider, sessionOpts)
 				if err != nil {
@@ -7682,7 +7682,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 // unhealthy. nil means "never", the right answer for a caller outside a broadcast.
 func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 	ctx context.Context,
-	singleConsumerSession *routersession.SingleConsumerSession,
+	singleSession *routersession.SingleSession,
 	relayResult *common.RelayResult,
 	relayTimeout time.Duration,
 	attemptBudget time.Duration,
@@ -7693,7 +7693,7 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 	routerHealthCheck bool,
 ) (relayLatency time.Duration, err error) {
 	// Get direct connection from session
-	directConnection, ok := singleConsumerSession.GetDirectConnection()
+	directConnection, ok := singleSession.GetDirectConnection()
 	if !ok {
 		countAttemptError(ctx, common.ErrorOriginOf(ctx, rpcss.listenEndpoint.ApiInterface))
 		return 0, fmt.Errorf("session does not have direct RPC connection")
@@ -7704,7 +7704,7 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 			utils.LogAttr("window", relayTimeout),
 			utils.LogAttr("attempt_budget", attemptBudget),
 			utils.LogAttr("method", chainMessage.GetApi().Name),
-			utils.LogAttr("endpoint", singleConsumerSession.Parent.PublicAddress),
+			utils.LogAttr("endpoint", singleSession.Parent.PublicAddress),
 			utils.LogAttr("protocol", directConnection.GetProtocol()),
 			utils.LogAttr("GUID", ctx),
 		)
@@ -7738,7 +7738,7 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		if chainlib.IsGrpcSubscription(chainMessage) {
 			utils.FormatWarning("gRPC subscription reached the unary relay path", nil,
 				utils.LogAttr("method", methodPath),
-				utils.LogAttr("endpoint", singleConsumerSession.Parent.PublicAddress),
+				utils.LogAttr("endpoint", singleSession.Parent.PublicAddress),
 				utils.LogAttr("GUID", ctx),
 			)
 			return 0, fmt.Errorf("%w: gRPC streaming method %q must be served through the streaming listener, not as a unary relay", common.UnservedGRPCCallError, methodPath)
@@ -7752,7 +7752,7 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 				utils.FormatWarning("gRPC method is server-streaming upstream but carries no SUBSCRIBE directive in the spec", nil,
 					utils.LogAttr("method", methodPath),
 					utils.LogAttr("chainID", rpcss.listenEndpoint.ChainID),
-					utils.LogAttr("endpoint", singleConsumerSession.Parent.PublicAddress),
+					utils.LogAttr("endpoint", singleSession.Parent.PublicAddress),
 					utils.LogAttr("GUID", ctx),
 				)
 				return 0, fmt.Errorf("%w: gRPC method %q is server-streaming upstream but the %s spec gives it no SUBSCRIBE parse directive; refusing to invoke it as a unary call", common.UnservedGRPCCallError, methodPath, rpcss.listenEndpoint.ChainID)
@@ -7762,7 +7762,7 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 
 	// Create direct RPC relay sender
 	// Use provider name (configured name) instead of raw URL to avoid leaking API keys
-	endpointName := singleConsumerSession.Parent.PublicAddress
+	endpointName := singleSession.Parent.PublicAddress
 	// Resolve chain family for Tier 2 error classification
 	senderChainFamily := common.ChainFamily(-1)
 	if family, ok := common.GetChainFamily(rpcss.listenEndpoint.ChainID); ok {
@@ -7774,7 +7774,7 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		originalRequestData:   originalRequestData,
 		chainID:               rpcss.listenEndpoint.ChainID,
 		chainFamily:           senderChainFamily,
-		groupLabel:            singleConsumerSession.Parent.GroupLabel,
+		groupLabel:            singleSession.Parent.GroupLabel,
 		replyHeaderDirectives: rpcss.replyHeaderDirectives(),
 	}
 
@@ -7785,18 +7785,18 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 
 	// Get endpoint for health tracking (use stored reference, not string lookup)
 	var targetEndpoint *routersession.Endpoint
-	if drsc, ok := singleConsumerSession.Connection.(*routersession.DirectRPCSessionConnection); ok {
+	if drsc, ok := singleSession.Connection.(*routersession.DirectRPCSessionConnection); ok {
 		targetEndpoint = drsc.Endpoint // Robust: use stored reference
 	}
 
 	// A url that refused the router (C6): the refusal path probes it, and takes it out of rotation
 	// when the probe is refused too (MAG-6269). The attempt itself goes on below as #956 left it:
 	// not scored, and retried elsewhere.
-	rpcss.observeRelayRefusal(ctx, singleConsumerSession, targetEndpoint, directConnection, chainMessage, originalRequestData, result, err, routerHealthCheck)
+	rpcss.observeRelayRefusal(ctx, singleSession, targetEndpoint, directConnection, chainMessage, originalRequestData, result, err, routerHealthCheck)
 
 	if err != nil {
 		utils.FormatDebug("direct RPC relay failed",
-			utils.LogAttr("endpoint", singleConsumerSession.Parent.PublicAddress),
+			utils.LogAttr("endpoint", singleSession.Parent.PublicAddress),
 			utils.LogAttr("error", err.Error()),
 			utils.LogAttr("latency", relayLatency),
 			utils.LogAttr("GUID", ctx),
@@ -7831,7 +7831,7 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		switch {
 		case isClientCancel:
 			utils.FormatDebug("direct RPC relay cancelled by client (race loser or client disconnect)",
-				utils.LogAttr("endpoint", singleConsumerSession.Parent.PublicAddress),
+				utils.LogAttr("endpoint", singleSession.Parent.PublicAddress),
 				utils.LogAttr("ctx_err", ctx.Err()),
 				utils.LogAttr("GUID", ctx),
 			)
@@ -7843,7 +7843,7 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 			countAttemptError(ctx, common.ErrorOriginOf(ctx, rpcss.listenEndpoint.ApiInterface))
 			common.LogCodedNodeAnswerLine("direct RPC relay not sent", err, classified,
 				rpcss.listenEndpoint.ChainID, 0, err.Error(),
-				utils.LogAttr("endpoint", singleConsumerSession.Parent.PublicAddress),
+				utils.LogAttr("endpoint", singleSession.Parent.PublicAddress),
 			)
 		default:
 			// The attempt counts once in smartrouter_errors_total, under the verdict relay_end gives
@@ -7856,7 +7856,7 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 				healthName = classified.Name
 			}
 			utils.FormatDebug("direct RPC relay error",
-				utils.LogAttr("endpoint", singleConsumerSession.Parent.PublicAddress),
+				utils.LogAttr("endpoint", singleSession.Parent.PublicAddress),
 				utils.LogAttr("health_verdict", healthName),
 				utils.LogAttr("error", err.Error()),
 				utils.LogAttr("GUID", ctx),
@@ -7984,12 +7984,12 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 			targetEndpoint.MarkUnhealthy(endpointDisableReasonFor(statusClassified))
 			utils.FormatDebug("endpoint returned error status",
 				utils.LogAttr("status", statusCode),
-				utils.LogAttr("endpoint", singleConsumerSession.Parent.PublicAddress),
+				utils.LogAttr("endpoint", singleSession.Parent.PublicAddress),
 			)
 		} else if statusCode == 429 {
 			utils.FormatDebug("endpoint rate limited",
 				utils.LogAttr("status", statusCode),
-				utils.LogAttr("endpoint", singleConsumerSession.Parent.PublicAddress),
+				utils.LogAttr("endpoint", singleSession.Parent.PublicAddress),
 			)
 		}
 
@@ -8169,7 +8169,7 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 	// explicit argument, so nothing here depends on this field.
 
 	utils.FormatTrace("direct RPC relay succeeded",
-		utils.LogAttr("endpoint", singleConsumerSession.Parent.PublicAddress),
+		utils.LogAttr("endpoint", singleSession.Parent.PublicAddress),
 		utils.LogAttr("latency", relayLatency),
 		utils.LogAttr("status_code", result.StatusCode),
 		utils.LogAttr("response_size", len(result.Reply.Data)),
@@ -9244,7 +9244,7 @@ func (rpcss *RPCSmartRouterServer) updateProtocolMessageIfNeededWithNewEarliestD
 		// the rebuilt message's cache key disagree with the original message's key (and silently
 		// discards the directive the client sent).
 		directiveMetadata := metadataFromDirectiveHeaders(protocolMessage.GetDirectiveHeaders())
-		newProtocolMessage, err := rpcss.ParseRelay(ctx, relayRequestData.ApiUrl, string(relayRequestData.Data), relayRequestData.ConnectionType, userData.DappId, userData.ConsumerIp, directiveMetadata)
+		newProtocolMessage, err := rpcss.ParseRelay(ctx, relayRequestData.ApiUrl, string(relayRequestData.Data), relayRequestData.ConnectionType, userData.DappId, userData.ClientIp, directiveMetadata)
 		if err != nil {
 			utils.FormatError("failed copying protocol message in sendRelayToEndpoint", err)
 			return protocolMessage

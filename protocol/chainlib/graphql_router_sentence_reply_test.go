@@ -60,7 +60,7 @@ func TestGraphQL_AFailureThatCarriesARouterSentenceIsAnsweredWithTheSentenceAlon
 			logged: []string{"candidateGroupCounts:", groupLabel},
 		},
 		{
-			// consumer_session_manager.go: no valid provider is left and none on the blocked list either.
+			// session_manager.go: no valid provider is left and none on the blocked list either.
 			name:     "empty pool",
 			sentence: routersession.PairingListEmptyError.Error(),
 			err: utils.FormatError("SUIG could not get a provider address from blocked provider list", routersession.PairingListEmptyError,
