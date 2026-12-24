@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -33,6 +34,52 @@ func TestPathIsAsSent(t *testing.T) {
 	} {
 		_, got, _ := strings.Cut(exchangeRaw(t, ln.Addr().String(), "GET "+path+" HTTP/1.1\r\nHost: router\r\n\r\n"), "\n\n")
 		require.Equal(t, want, got, path)
+	}
+}
+
+// A listener answers its health-check-path as it was configured and asked for. An escape or a dot segment
+// in it is part of the path, and the path it stands for is another one, left to the listener's own routes.
+func TestHealthCheckPath_IsMatchedAsSent(t *testing.T) {
+	for _, tc := range []struct {
+		configured    string
+		health, other []string
+	}{
+		{
+			"/router/health",
+			[]string{"GET /router/health", "HEAD /router/health", "GET /Router/HEALTH/", "GET /router/health?x=1"},
+			[]string{"POST /router/health", "GET /router/healt%68", "GET /x/../router/health", "GET //router/health"},
+		},
+		{
+			"/health%2fz",
+			[]string{"GET /health%2fz", "HEAD /health%2fz", "GET /HEALTH%2FZ", "GET /Health%2fz//", "GET /health%2fz?x=1"},
+			[]string{"POST /health%2fz", "GET /health/z", "GET /x/../health%2fz", "GET //health%2fz"},
+		},
+		{"%7Ehealth", []string{"GET /%7Ehealth", "HEAD /%7ehealth/"}, []string{"GET /~health", "PUT /%7Ehealth"}},
+		{"/health/./x", []string{"GET /health/./x", "HEAD /health/./X"}, []string{"GET /health/x", "POST /health/./x"}},
+		{"/health.txt", []string{"GET /health.txt", "HEAD /Health.txt/"}, []string{"GET /health%2Etxt", "POST /health.txt"}},
+	} {
+		app := createAndSetupBaseAppListener(common.ConsumerCmdFlags{}, tc.configured, alwaysHealthyReporter{}, false)
+		app.Use(func(c fiber.Ctx) error { return c.SendStatus(http.StatusTeapot) })
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		go func() { _ = app.Listener(ln) }()
+		t.Cleanup(func() { _ = app.ShutdownWithTimeout(time.Second) })
+
+		for want, requests := range map[int][]string{http.StatusOK: tc.health, http.StatusTeapot: tc.other} {
+			for _, request := range requests {
+				conn, err := net.Dial("tcp", ln.Addr().String())
+				require.NoError(t, err)
+				require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+				_, err = io.WriteString(conn, request+" HTTP/1.1\r\nHost: router\r\nContent-Length: 0\r\n\r\n")
+				require.NoError(t, err)
+				method, _, _ := strings.Cut(request, " ")
+				reply, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: method})
+				require.NoError(t, err)
+				require.NoError(t, reply.Body.Close())
+				require.NoError(t, conn.Close())
+				require.Equal(t, want, reply.StatusCode, "%s, configured %s", request, tc.configured)
+			}
+		}
 	}
 }
 

@@ -937,7 +937,7 @@ func createAndSetupBaseAppListener(cmdFlags common.ConsumerCmdFlags, healthCheck
 		return c.Next()
 	})
 
-	app.Get(healthCheckPath, func(fiberCtx fiber.Ctx) error {
+	getAsSent(app, healthCheckPath, func(fiberCtx fiber.Ctx) error {
 		// A GET carrying the upgrade headers is a websocket client, whatever path it
 		// guessed. Fiber matches routes in registration order and this one is
 		// registered before the listeners' upgrade catch-all, so with
@@ -951,9 +951,6 @@ func createAndSetupBaseAppListener(cmdFlags common.ConsumerCmdFlags, healthCheck
 		// into a chain request. The caller states which it is, so a new listener
 		// cannot inherit the wrong answer by default.
 		if servesWebSocketUpgrades && isWebSocketUpgrade(fiberCtx) {
-			return fiberCtx.Next()
-		}
-		if !pathIsAsSent(fiberCtx) {
 			return fiberCtx.Next()
 		}
 		if healthReporter.IsHealthy() {

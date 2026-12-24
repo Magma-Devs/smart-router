@@ -478,7 +478,7 @@ func restFrameworkErrorReply(fiberCtx fiber.Ctx, err error) restRouterReply {
 }
 
 // refuseUnknownMethods puts the router's own reply on a request in a method the web framework does not
-// know (PROPFIND, a misspelled verb), which the framework answers with a plain-text 400 before any
+// know (PROPFIND, a misspelled verb), which newFiberApp answers with a plain-text 400 before any
 // middleware or route runs: the refusal the parser gives the method on the path (methodRefusal), a
 // 405 with Allow, the path's 400, or the 400 of a spec that serves nothing; without the parser, 400.
 // Each carries Router-Guid and the CORS headers, and no provider is asked.

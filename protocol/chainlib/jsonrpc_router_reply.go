@@ -686,7 +686,7 @@ func sendJSONRPCRouterReply(fiberCtx fiber.Ctx, guid string, reply jsonRPCRouter
 }
 
 // refuseUnknownMethodsJSONRPC puts the router's 405 on a request in a method the web framework does
-// not know (PROPFIND, a misspelled verb), which the framework answers with a plain-text 400 before any
+// not know (PROPFIND, a misspelled verb), which newFiberApp answers with a plain-text 400 before any
 // middleware or route runs: Allow names the methods the listener serves, with REQUEST_REFUSED,
 // Router-Guid and the CORS headers. No provider is asked.
 func refuseUnknownMethodsJSONRPC(app *fiber.App, cmdFlags common.ConsumerCmdFlags, chainID string, allow []string) {
