@@ -1,8 +1,6 @@
 package routersession
 
 import (
-	"time"
-
 	"github.com/magma-Devs/smart-router/protocol/qos"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	"github.com/magma-Devs/smart-router/utils"
@@ -33,12 +31,6 @@ type SingleConsumerSession struct {
 	StaticProvider    bool
 	routerKey         RouterKey
 	epoch             uint64
-}
-
-// returns the expected latency to a threshold.
-func (cs *SingleConsumerSession) CalculateExpectedLatency(timeoutGivenToRelay time.Duration) time.Duration {
-	expectedLatency := (timeoutGivenToRelay / 2)
-	return expectedLatency
 }
 
 func (scs *SingleConsumerSession) SetUsageForSession(cuNeededForSession uint64, reputationReport *pairingtypes.QualityOfServiceReport, usedProviders UsedProvidersInf, routerKey RouterKey) error {

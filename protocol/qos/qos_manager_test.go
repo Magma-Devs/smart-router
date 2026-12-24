@@ -4,7 +4,6 @@ import (
 	"math"
 	"sync"
 	"testing"
-	"time"
 
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	"github.com/stretchr/testify/require"
@@ -21,8 +20,6 @@ func TestCalculateQoS(t *testing.T) {
 		epoch,
 		sessionID,
 		providerAddr,
-		100*time.Millisecond,
-		200*time.Millisecond,
 		1,
 		3,
 		2,
@@ -78,8 +75,6 @@ func TestMultipleEpochsAndSessions(t *testing.T) {
 				epoch,
 				sessionID,
 				"provider1",
-				100*time.Millisecond,
-				200*time.Millisecond,
 				1,
 				3,
 				2,
@@ -93,39 +88,6 @@ func TestMultipleEpochsAndSessions(t *testing.T) {
 			require.Equal(t, uint64(1), qosManager.GetTotalRelays(epoch, sessionID))
 			require.NotNil(t, qosManager.GetLastQoSReport(epoch, sessionID))
 		}
-	}
-}
-
-func TestEdgeCaseLatencies(t *testing.T) {
-	qosManager := NewQoSManager()
-	epoch := uint64(1)
-	sessionID := int64(1)
-
-	testCases := []struct {
-		name            string
-		latency         time.Duration
-		expectedLatency time.Duration
-	}{
-		{"Zero Latency", 0, 100 * time.Millisecond},
-		{"Extremely High Latency", 24 * time.Hour, 100 * time.Millisecond},
-		{"Negative Expected Latency", 100 * time.Millisecond, -100 * time.Millisecond},
-		{"Equal Latencies", 100 * time.Millisecond, 100 * time.Millisecond},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			qosManager.CalculateQoS(
-				epoch,
-				sessionID,
-				"provider1",
-				tc.latency,
-				tc.expectedLatency,
-				1,
-				3,
-				2,
-			)
-			require.NotNil(t, qosManager.GetLastQoSReport(epoch, sessionID))
-		})
 	}
 }
 
@@ -162,8 +124,6 @@ func TestHighConcurrencyScenario(t *testing.T) {
 					uint64(routineID),
 					int64(j),
 					"provider1",
-					100*time.Millisecond,
-					200*time.Millisecond,
 					1,
 					3,
 					2,
@@ -215,16 +175,14 @@ func TestQoSParameterBoundaries(t *testing.T) {
 
 	testCases := []struct {
 		name             string
-		latency          time.Duration
-		expectedLatency  time.Duration
 		blockHeightDiff  int64
 		numOfProviders   int
 		servicersToCount int64
 	}{
-		{"Max Values", time.Duration(math.MaxInt64), time.Duration(math.MaxInt64), math.MaxInt, math.MaxInt, math.MaxInt},
-		{"Min Values", 1, 1, 1, 1, 1},
-		{"Zero Values", 0, 0, 0, 0, 0},
-		{"Inverted Weights", 100 * time.Millisecond, 100 * time.Millisecond, 10, 5, 7},
+		{"Max Values", math.MaxInt, math.MaxInt, math.MaxInt},
+		{"Min Values", 1, 1, 1},
+		{"Zero Values", 0, 0, 0},
+		{"Inverted Weights", 10, 5, 7},
 	}
 
 	for _, tc := range testCases {
@@ -233,8 +191,6 @@ func TestQoSParameterBoundaries(t *testing.T) {
 				epoch,
 				sessionID,
 				"provider1",
-				tc.latency,
-				tc.expectedLatency,
 				tc.blockHeightDiff,
 				tc.numOfProviders,
 				tc.servicersToCount,
@@ -257,8 +213,6 @@ func TestSequentialOperations(t *testing.T) {
 			epoch,
 			sessionID,
 			"provider1",
-			100*time.Millisecond,
-			200*time.Millisecond,
 			1, 3, 2,
 		)
 		qosManager.AddFailedRelay(epoch, sessionID)
@@ -266,8 +220,6 @@ func TestSequentialOperations(t *testing.T) {
 			epoch,
 			sessionID,
 			"provider1",
-			100*time.Millisecond,
-			200*time.Millisecond,
 			1, 3, 2,
 		)
 		require.Equal(t, uint64(3), qosManager.GetTotalRelays(epoch, sessionID))
@@ -285,8 +237,6 @@ func TestSequentialOperations(t *testing.T) {
 // 			epoch,
 // 			1,
 // 			"provider1",
-// 			100*time.Millisecond,
-// 			200*time.Millisecond,
 // 			1, 3, 2,
 // 		)
 // 		<-doneChan

@@ -241,7 +241,7 @@ func TestUpdateEpoch_AStandaloneUrlThatLosesItsLastAddonStaysOut(t *testing.T) {
 		picked, err := csm.GetSessions(context.Background(), 1, 10, routersession.NewUsedProviders(nil), spectypes.LATEST_BLOCK, "", nil, commonlib.NO_STATE, 0, "", "")
 		require.NoError(t, err, "the healthy provider serves")
 		for _, one := range picked {
-			require.NoError(t, csm.OnSessionDone(one.Session, spectypes.LATEST_BLOCK, 10, time.Millisecond, time.Millisecond, 1, 1, 1, false, nil))
+			require.NoError(t, csm.OnSessionDone(one.Session, spectypes.LATEST_BLOCK, 10, time.Millisecond, 1, 1, 1, false, nil))
 		}
 	}
 	require.Equal(t, []string{provider.Name}, blocked(), "a request that picked the provider found its only url disabled, and blocked it")

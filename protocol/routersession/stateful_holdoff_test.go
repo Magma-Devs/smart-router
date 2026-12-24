@@ -41,7 +41,7 @@ func selectAndRelease(t *testing.T, csm *ConsumerSessionManager, stateful uint32
 	for address, sessionInfo := range sessions {
 		addresses = append(addresses, address)
 		require.NoError(t, csm.OnSessionDone(sessionInfo.Session, servicedBlockNumber, cuForFirstRequest, time.Millisecond,
-			sessionInfo.Session.CalculateExpectedLatency(2*time.Millisecond), 1, len(sessions), uint64(len(sessions)), false, nil))
+			1, len(sessions), uint64(len(sessions)), false, nil))
 	}
 	sort.Strings(addresses)
 	return addresses

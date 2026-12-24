@@ -233,7 +233,7 @@ func TestLastChance_BackupSuccessLiftsItsBlock(t *testing.T) {
 	require.True(t, slices.Contains(csm.ProviderRoutingSnapshot().BlockedBackupProviders, "backup"))
 	b.Endpoints[0].ResetHealth() // what the relay path does on the success, before OnSessionDone
 	for _, s := range sessions {
-		require.NoError(t, csm.OnSessionDone(s.Session, spectypes.LATEST_BLOCK, 10, time.Millisecond, time.Millisecond, 1, 1, 1, false, nil))
+		require.NoError(t, csm.OnSessionDone(s.Session, spectypes.LATEST_BLOCK, 10, time.Millisecond, 1, 1, 1, false, nil))
 	}
 	require.Eventually(t, func() bool {
 		return !slices.Contains(csm.ProviderRoutingSnapshot().BlockedBackupProviders, "backup")
@@ -255,7 +255,7 @@ func TestLastChance_StalledSuccessKeepsTheBlock(t *testing.T) {
 		require.True(t, e.IsEnabled())
 		require.False(t, e.IsUsable(), "precondition: the stall still holds the url out")
 		for _, s := range sessions {
-			require.NoError(t, csm.OnSessionDone(s.Session, spectypes.LATEST_BLOCK, 10, time.Millisecond, time.Millisecond, 1, 1, 1, false, nil))
+			require.NoError(t, csm.OnSessionDone(s.Session, spectypes.LATEST_BLOCK, 10, time.Millisecond, 1, 1, 1, false, nil))
 		}
 	}
 
@@ -369,7 +369,7 @@ func TestLastChance_SuccessOnAnUnlistedLentProviderDropsTheFlag(t *testing.T) {
 func lcDone(t *testing.T, csm *ConsumerSessionManager, sessions ConsumerSessionsMap) {
 	t.Helper()
 	for _, s := range sessions {
-		require.NoError(t, csm.OnSessionDone(s.Session, spectypes.LATEST_BLOCK, 10, time.Millisecond, time.Millisecond, 1, 1, 1, false, nil))
+		require.NoError(t, csm.OnSessionDone(s.Session, spectypes.LATEST_BLOCK, 10, time.Millisecond, 1, 1, 1, false, nil))
 	}
 }
 
@@ -473,7 +473,7 @@ func TestLastChance_LendsAHeadStalledURL(t *testing.T) {
 	require.Equal(t, "primary", lcServedBy(t, sessions))
 	require.False(t, used.TakeLastChance(), "lending takes the request's one claim")
 	for _, s := range sessions {
-		require.NoError(t, csm.OnSessionDone(s.Session, spectypes.LATEST_BLOCK, 10, time.Millisecond, time.Millisecond, 1, 1, 1, false, nil))
+		require.NoError(t, csm.OnSessionDone(s.Session, spectypes.LATEST_BLOCK, 10, time.Millisecond, 1, 1, 1, false, nil))
 	}
 	_, stalled := p.Endpoints[0].StateReason(EndpointDisableHeadStalled)
 	require.True(t, stalled, "a successful answer must not clear the stall")
@@ -523,7 +523,7 @@ func TestLastChance_SuccessLiftsTheBlockFailureKeepsItDisabled(t *testing.T) {
 		require.NoError(t, err)
 		p.Endpoints[0].ResetHealth() // what the relay path does on the success, before OnSessionDone
 		for _, s := range sessions {
-			require.NoError(t, csm.OnSessionDone(s.Session, spectypes.LATEST_BLOCK, 10, time.Millisecond, time.Millisecond, 1, 1, 1, false, nil))
+			require.NoError(t, csm.OnSessionDone(s.Session, spectypes.LATEST_BLOCK, 10, time.Millisecond, 1, 1, 1, false, nil))
 		}
 		require.Eventually(t, func() bool {
 			return !slices.Contains(csm.ProviderRoutingSnapshot().CurrentlyBlockedProviderAddresses, "primary")
