@@ -27,6 +27,9 @@ const (
 	// The node that answered is behind the router and is still building block 750000: its event names
 	// the block's number and no hash, and the token resumes inside that block.
 	starknetBuildingPage = `{"jsonrpc":"2.0","id":1,"result":{"events":[{"from_address":"0x1","keys":[],"data":[],"block_number":750000,"transaction_hash":"0x7"}],"continuation_token":"750000-1"}}`
+	// The node that answered prunes its history and started its scan at its own earliest block: the
+	// event is of a final block, and before the block the request starts at.
+	starknetEarlyPage = `{"jsonrpc":"2.0","id":1,"result":{"events":[{"from_address":"0x1","keys":[],"data":[],"block_hash":"0x5c5","block_number":699999,"transaction_hash":"0x7"}],"continuation_token":"750000-0"}}`
 )
 
 func starknetEventsRequest(filter string) string {
@@ -61,6 +64,7 @@ func TestStarknetEventsStart(t *testing.T) {
 		"pre_confirmed":            {filter(`"from_block":"pre_confirmed",`), 0, false},
 		"l1_accepted":              {filter(`"from_block":"l1_accepted",`), 0, false},
 		"a number and a hash":      {filter(`"from_block":{"block_number":5,"block_hash":"0x1"},`), 0, false},
+		"an empty block hash":      {filter(`"from_block":{"block_hash":""},`), 0, false},
 		"a negative number":        {filter(`"from_block":{"block_number":-5},`), 0, false},
 		"a fraction":               {filter(`"from_block":{"block_number":5.5},`), 0, false},
 		"a number in text":         {filter(`"from_block":{"block_number":"5"},`), 0, false},
@@ -69,15 +73,16 @@ func TestStarknetEventsStart(t *testing.T) {
 		"two params":               {ethRequest(starknetEventsMethod, `[{"chunk_size":1},{"chunk_size":1}]`), 0, false},
 		// The request's own token: a page that resumes at the start of a block starts there. Inside a
 		// block, the two node implementations count the offset differently, so the page is not kept.
-		"resumed at a block's start": {filter(`"from_block":{"block_number":700000},"continuation_token":"750000-0",`), 750000, true},
-		"resumed, no start":          {filter(`"continuation_token":"750000-0",`), 750000, true},
-		"resumed, a start by hash":   {filter(`"from_block":{"block_hash":"0x3c26"},"continuation_token":"750000-0",`), 750000, true},
-		"a null token":               {filter(`"from_block":{"block_number":700000},"continuation_token":null,`), 700000, true},
-		"resumed inside a block":     {filter(`"from_block":{"block_number":700000},"continuation_token":"750000-17",`), 0, false},
-		"resumed before the start":   {filter(`"from_block":{"block_number":700000},"continuation_token":"699999-0",`), 0, false},
-		"a token of another form":    {filter(`"from_block":{"block_number":700000},"continuation_token":"eyJibG9jayI6NzUwMDAwfQ",`), 0, false},
-		"a token that is a number":   {filter(`"from_block":{"block_number":700000},"continuation_token":750000,`), 0, false},
-		"resumed, a start at a tag":  {filter(`"from_block":"latest","continuation_token":"750000-0",`), 0, false},
+		"resumed at a block's start":       {filter(`"from_block":{"block_number":700000},"continuation_token":"750000-0",`), 750000, true},
+		"resumed, no start":                {filter(`"continuation_token":"750000-0",`), 750000, true},
+		"resumed, a start by hash":         {filter(`"from_block":{"block_hash":"0x3c26"},"continuation_token":"750000-0",`), 750000, true},
+		"a null token":                     {filter(`"from_block":{"block_number":700000},"continuation_token":null,`), 700000, true},
+		"resumed inside a block":           {filter(`"from_block":{"block_number":700000},"continuation_token":"750000-17",`), 0, false},
+		"resumed before the start":         {filter(`"from_block":{"block_number":700000},"continuation_token":"699999-0",`), 0, false},
+		"a token of another form":          {filter(`"from_block":{"block_number":700000},"continuation_token":"eyJibG9jayI6NzUwMDAwfQ",`), 0, false},
+		"a token that is a number":         {filter(`"from_block":{"block_number":700000},"continuation_token":750000,`), 0, false},
+		"resumed, a start at a tag":        {filter(`"from_block":"latest","continuation_token":"750000-0",`), 0, false},
+		"a token whose block is no number": {filter(`"continuation_token":"x-0",`), 0, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			message := starknetMessage(t, parser, "", tc.body)
@@ -174,6 +179,11 @@ func TestStarknetEventsPagesAreServedAgainOnceSettled(t *testing.T) {
 		},
 		{
 			"a page with an event of a block its node is still building", fromBlock, starknetBuildingPage, 2,
+			map[string]any{"lookup": "not_found", "key_kind": "identity", "write": "skipped", "write_skip": "unsettled_page"},
+			map[string]any{"lookup": "not_found", "key_kind": "identity", "write": "skipped", "write_skip": "unsettled_page"},
+		},
+		{
+			"a page with an event before its start", fromBlock, starknetEarlyPage, 2,
 			map[string]any{"lookup": "not_found", "key_kind": "identity", "write": "skipped", "write_skip": "unsettled_page"},
 			map[string]any{"lookup": "not_found", "key_kind": "identity", "write": "skipped", "write_skip": "unsettled_page"},
 		},
