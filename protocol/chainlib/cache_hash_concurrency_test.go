@@ -114,7 +114,7 @@ func TestHashCacheRequest_IsSafeForConcurrentCallers(t *testing.T) {
 // agree on the key, so the protocol message computes it once and hands that key to every caller,
 // however many goroutines ask. A different chain id is answered fresh, never with another chain's key.
 func TestProtocolMessage_HashCacheRequestIsComputedOnce(t *testing.T) {
-	protocolMessage := NewProtocolMessage(nil, map[string]string{common.EXTENSION_OVERRIDE_HEADER_NAME: "archive"}, cacheKeyFixture(), "dapp", "127.0.0.1")
+	protocolMessage := NewProtocolMessage(&baseChainMessageContainer{unavailableExtensions: []string{"archive"}}, map[string]string{common.EXTENSION_OVERRIDE_HEADER_NAME: "archive"}, cacheKeyFixture(), "dapp", "127.0.0.1")
 	first, _, err := protocolMessage.HashCacheRequest("ETH1")
 	require.NoError(t, err)
 	require.NotEmpty(t, first)
