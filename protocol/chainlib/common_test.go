@@ -13,8 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gofiber/fiber/v2"
-	"github.com/gofiber/websocket/v2"
+	"github.com/gofiber/fiber/v3"
 	websocket2 "github.com/gorilla/websocket"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy"
 	"github.com/magma-Devs/smart-router/protocol/common"
@@ -157,7 +156,7 @@ func TestExtractDappIDFromWebsocketConnection(t *testing.T) {
 
 	app := fiber.New()
 
-	webSocketCallback := websocket.New(func(websockConn *websocket.Conn) {
+	webSocketCallback := upgradeToWebSocket(func(websockConn *clientWebSocket) {
 		mt, _, _ := websockConn.ReadMessage()
 		dappID, ok := websockConn.Locals("customer-id").(string)
 		if !ok {
@@ -187,7 +186,7 @@ func TestExtractDappIDFromWebsocketConnection(t *testing.T) {
 			}
 			defer conn.Close()
 
-			err = conn.WriteMessage(websocket.TextMessage, []byte("test"))
+			err = conn.WriteMessage(websocket2.TextMessage, []byte("test"))
 			if err != nil {
 				t.Fatalf("Error writing message to websocket connection: %s", err)
 			}
@@ -231,7 +230,7 @@ func TestExtractDappIDFromFiberContext(t *testing.T) {
 
 	app := fiber.New()
 
-	app.Get("/", func(c *fiber.Ctx) error {
+	app.Get("/", func(c fiber.Ctx) error {
 		dappID := extractDappIDFromFiberContext(c)
 		return c.SendString(dappID)
 	})
@@ -612,7 +611,7 @@ func TestStripBrotliAcceptEncoding(t *testing.T) {
 			var seen string
 			var present bool
 			app.Use(stripBrotliAcceptEncoding)
-			app.Get("/", func(c *fiber.Ctx) error {
+			app.Get("/", func(c fiber.Ctx) error {
 				seen = c.Get(fiber.HeaderAcceptEncoding)
 				present = c.Request().Header.Peek(fiber.HeaderAcceptEncoding) != nil
 				return c.SendStatus(fiber.StatusOK)
@@ -655,7 +654,7 @@ func TestApplyResponseCompression(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			app := fiber.New()
 			applyResponseCompression(app, tc.mode)
-			app.Get("/", func(c *fiber.Ctx) error {
+			app.Get("/", func(c fiber.Ctx) error {
 				c.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
 				return c.Send(payload)
 			})
@@ -687,7 +686,7 @@ func TestAddHeadersAndSendBytes(t *testing.T) {
 		}
 
 		app := fiber.New()
-		app.Get("/", func(c *fiber.Ctx) error {
+		app.Get("/", func(c fiber.Ctx) error {
 			return addHeadersAndSendBytes(c, meta, payload)
 		})
 
@@ -706,7 +705,7 @@ func TestAddHeadersAndSendBytes(t *testing.T) {
 
 	t.Run("empty_body_is_allowed", func(t *testing.T) {
 		app := fiber.New()
-		app.Get("/", func(c *fiber.Ctx) error {
+		app.Get("/", func(c fiber.Ctx) error {
 			return addHeadersAndSendBytes(c, nil, nil)
 		})
 
@@ -731,7 +730,7 @@ func TestAddHeadersAndSendBytes(t *testing.T) {
 		}
 
 		app := fiber.New()
-		app.Get("/", func(c *fiber.Ctx) error {
+		app.Get("/", func(c fiber.Ctx) error {
 			return addHeadersAndSendBytes(c, nil, payload)
 		})
 
@@ -966,10 +965,10 @@ type alwaysHealthyReporter struct{}
 func (alwaysHealthyReporter) IsHealthy() bool { return true }
 
 // TestCreateAndSetupBaseAppListener_HandlesLargeHeaders pins fasthttp's request-buffer
-// ceiling. Fiber's default ReadBufferSize is 4 KiB, which caps the combined size of the
+// ceiling. Fiber's default ReadBufferSize is 8 KiB, which caps the combined size of the
 // HTTP request line + all headers; above that fasthttp returns 431 before any handler
 // runs. mTLS deployments forward the client cert via X-Forwarded-Client-Cert (XFCC), and
-// a PEM-encoded cert plus chain routinely exceeds 4 KiB, so the default broke every
+// a PEM-encoded cert plus chain routinely exceeds that, so the default broke every
 // mTLS-forwarded relay.
 //
 // Test goes over a real TCP socket — Fiber's in-process `app.Test` bypasses the network
@@ -984,7 +983,7 @@ func TestCreateAndSetupBaseAppListener_HandlesLargeHeaders(t *testing.T) {
 	}
 
 	app := createAndSetupBaseAppListener(cmdFlags, "/health", alwaysHealthyReporter{}, false)
-	app.Get("/", func(c *fiber.Ctx) error {
+	app.Get("/", func(c fiber.Ctx) error {
 		return c.SendString("ok")
 	})
 
@@ -1012,8 +1011,8 @@ func TestCreateAndSetupBaseAppListener_HandlesLargeHeaders(t *testing.T) {
 
 	// Build a realistic XFCC header. Real mTLS proxies emit a few fixed fields plus
 	// `Cert="<URL-encoded PEM>"`; here we just need the total header bytes to clear the
-	// 4 KiB default — 8 KiB of base64-ish padding is plenty without being slow to write.
-	const padLen = 8 * 1024
+	// default — twice it of base64-ish padding is plenty without being slow to write.
+	const padLen = 2 * fiber.DefaultReadBufferSize
 	xfccPayload := "By=spiffe://cluster.local/ns/smart-router-system/sa/default" +
 		";Hash=" + strings.Repeat("a", 64) +
 		";Subject=\"CN=fake\"" +
@@ -1050,9 +1049,9 @@ func TestCreateAndSetupBaseAppListener_HandlesLargeHeaders(t *testing.T) {
 			req.WriteString("Host: " + addr + "\r\n")
 			if tc.xfcc != "" {
 				req.WriteString("X-Forwarded-Client-Cert: " + tc.xfcc + "\r\n")
-				// Sanity-check the request actually exceeds Fiber's old 4 KiB default,
+				// Sanity-check the request actually exceeds Fiber's default,
 				// otherwise the test is silently a tautology.
-				require.Greater(t, len(tc.xfcc), 4096, "test header must exceed the old 4 KiB default")
+				require.Greater(t, len(tc.xfcc), fiber.DefaultReadBufferSize, "test header must exceed fiber's default")
 			}
 			req.WriteString("Connection: close\r\n\r\n")
 
@@ -1064,7 +1063,7 @@ func TestCreateAndSetupBaseAppListener_HandlesLargeHeaders(t *testing.T) {
 			defer resp.Body.Close()
 
 			require.Equal(t, tc.wantStatus, resp.StatusCode,
-				"expected %d, got %d (header size = %d B). 431 means fasthttp's ReadBufferSize is back at the 4 KiB default.",
+				"expected %d, got %d (header size = %d B). 431 means fasthttp's ReadBufferSize is back at fiber's default.",
 				tc.wantStatus, resp.StatusCode, len(tc.xfcc))
 		})
 	}
@@ -1485,7 +1484,7 @@ func TestCreateAndSetupBaseAppListener_CORSOriginList(t *testing.T) {
 				CDNCacheDuration: "86400",
 			}
 			app := createAndSetupBaseAppListener(cmdFlags, "/health", alwaysHealthyReporter{}, false)
-			app.Get("/", func(c *fiber.Ctx) error { return c.SendString("ok") })
+			app.Get("/", func(c fiber.Ctx) error { return c.SendString("ok") })
 
 			req := httptest.NewRequest(tc.method, "/", nil)
 			req.Header.Set(fiber.HeaderOrigin, tc.origin)

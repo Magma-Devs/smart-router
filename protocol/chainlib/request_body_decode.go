@@ -4,7 +4,7 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/gofiber/fiber/v2"
+	"github.com/gofiber/fiber/v3"
 	"github.com/valyala/fasthttp"
 )
 
@@ -35,7 +35,7 @@ var (
 //     which each listener answers in its own reply), and a body that does not decode with 400.
 //   - More than one coding, or any other: 415, with Accept-Encoding naming the codings the router
 //     decodes.
-func decodeRequestBody(c *fiber.Ctx) error {
+func decodeRequestBody(c fiber.Ctx) error {
 	request := c.Request()
 	values := request.Header.PeekAll(fiber.HeaderContentEncoding)
 	if len(values) == 0 {
@@ -88,7 +88,7 @@ func decodeRequestBody(c *fiber.Ctx) error {
 
 // refuseRequestBodyCoding refuses a request body in a coding decodeRequestBody does not decode, with
 // Accept-Encoding naming the ones it does (RFC 9110 15.5.16).
-func refuseRequestBodyCoding(c *fiber.Ctx) error {
+func refuseRequestBodyCoding(c fiber.Ctx) error {
 	c.Set(fiber.HeaderAcceptEncoding, requestBodyCodings)
 	return errRequestBodyCodingUnsupported
 }

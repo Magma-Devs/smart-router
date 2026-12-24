@@ -9,8 +9,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/fasthttp/websocket"
 	"github.com/goccy/go-json"
-	"github.com/gofiber/websocket/v2"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/cacheformat"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/common"
@@ -117,7 +117,7 @@ const (
 )
 
 type ConsumerWebsocketManager struct {
-	websocketConn          *websocket.Conn
+	websocketConn          *clientWebSocket
 	rpcConsumerLogs        *metrics.RPCConsumerLogs
 	cmdFlags               common.ConsumerCmdFlags
 	refererMatchString     string
@@ -134,7 +134,7 @@ type ConsumerWebsocketManager struct {
 }
 
 type ConsumerWebsocketManagerOptions struct {
-	WebsocketConn          *websocket.Conn
+	WebsocketConn          *clientWebSocket
 	RpcConsumerLogs        *metrics.RPCConsumerLogs
 	RefererMatchString     string
 	CmdFlags               common.ConsumerCmdFlags
@@ -412,8 +412,8 @@ func runWebsocketWriter(ctx, webSocketCtx context.Context, conn websocketFrameWr
 			// distinguish an intentional shutdown from a crash, then unblock the read loop by
 			// setting an immediate read deadline rather than Close()-ing the conn here.
 			//
-			// Close() from this goroutine raced gofiber's handler cleanup: it unblocks ReadMessage,
-			// the handler returns, and gofiber recycles the Conn (fasthttp pooling) WHILE this
+			// Close() from this goroutine raced the cleanup after the handler: it unblocks ReadMessage,
+			// the handler returns, and fasthttp recycles the connection (hijackConn pooling) WHILE this
 			// goroutine is still inside Close() — a use-after-recycle data race. SetReadDeadline
 			// returns immediately (the read loop breaks on the resulting error) and lets the handler,
 			// the conn's sole owner, do the single Close on return.
@@ -476,7 +476,7 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 
 	websocketConn := cwm.websocketConn
 	logger := cwm.rpcConsumerLogs
-	// gofiber/websocket copies the handshake headers onto the conn before the
+	// upgradeToWebSocket copies the handshake headers onto the conn before the
 	// upgrade; one value for every relay on this connection.
 	origin := websocketConn.Headers(metrics.OriginHeaderKey)
 	// The client's address as the per-client connection limit reads it, through a trusted
@@ -515,7 +515,7 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 			}
 		}
 		cancelWebSocketCtx() // In case there's a problem make sure to cancel the connection
-		// gofiber recycles the connection the moment this handler returns, so wait
+		// fasthttp recycles the connection the moment this handler returns, so wait
 		// for the writer goroutine to stop touching it — otherwise a keep-alive ping
 		// can land on a released conn. websocketWriteTimeout bounds the wait.
 		<-writerDone
@@ -559,8 +559,8 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 					idleDuration := idleFor.Load() + maxIdleTime
 					if time.Now().Unix() > idleDuration {
 						// Route the idle-close frame through the single writer goroutine (sendWS), NOT a
-						// direct WriteMessage: this goroutine is separate from the writer, and gofiber/
-						// gorilla forbids concurrent writers — a direct write here raced the writer
+						// direct WriteMessage: this goroutine is separate from the writer, and the websocket
+						// library forbids concurrent writers — a direct write here raced the writer
 						// goroutine's WriteMessage (data race).
 						//
 						// final tears the connection down once that frame is out rather than trusting

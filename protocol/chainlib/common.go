@@ -13,10 +13,8 @@ import (
 	"time"
 
 	"github.com/goccy/go-json"
-	"github.com/gofiber/fiber/v2"
-	"github.com/gofiber/fiber/v2/middleware/compress"
-	"github.com/gofiber/fiber/v2/middleware/favicon"
-	"github.com/gofiber/websocket/v2"
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/favicon"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcclient"
 	common "github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
@@ -163,7 +161,7 @@ func relayBodyForLog(body string, debugRelays bool) string {
 	return utils.FormatLongStringRedacted(body, relayMsgLogMaxChars)
 }
 
-func extractDappIDFromFiberContext(c *fiber.Ctx) (dappID string) {
+func extractDappIDFromFiberContext(c fiber.Ctx) (dappID string) {
 	// fiber.Ctx.Get returns a string aliased to fasthttp's per-request
 	// header buffer (zero-copy via unsafe). The buffer is recycled when
 	// the request completes and reused for subsequent requests on the
@@ -202,7 +200,7 @@ func generateNewDappID() string {
 
 func constructFiberCallbackWithHeaderAndParameterExtraction(callbackToBeCalled fiber.Handler) fiber.Handler {
 	webSocketCallback := callbackToBeCalled
-	handler := func(c *fiber.Ctx) error {
+	handler := func(c fiber.Ctx) error {
 		// Extract the customer id from headers and stash it in the request-scoped
 		// fiber context for the websocket handler to read after the upgrade.
 		dappID := extractDappIDFromFiberContext(c)
@@ -334,9 +332,10 @@ func convertToUTXOResponse(msg *rpcclient.JsonrpcMessage) *rpcclient.BTCResponse
 // fiber.Ctx.Send to avoid the []byte → string → []byte round-trip that fiber.Ctx.SendString
 // imposes at every call site. Hot-path response bodies (already []byte from the relay
 // pipeline) no longer pay an extra string-conversion allocation per request.
-func addHeadersAndSendBytes(c *fiber.Ctx, metaData []pairingtypes.Metadata, data []byte) error {
+func addHeadersAndSendBytes(c fiber.Ctx, metaData []pairingtypes.Metadata, data []byte) error {
 	for _, value := range metaData {
-		c.Set(value.Name, sendableHTTPValue(value.Value))
+		// Not fiber.Ctx.Set, which since fiber v3 leaves out a header whose name is not a token.
+		c.Response().Header.Set(value.Name, sendableHTTPValue(value.Value))
 	}
 
 	return c.Send(data)
@@ -556,7 +555,7 @@ func GetListenerWithRetryGrpc(protocol, addr string) net.Listener {
 //
 // That covers the tracing ids utils.ExtractWantedHeadersFromCachedMap stamps from this map on the
 // request's context, which outlives the handler.
-func detachedReqHeaders(c *fiber.Ctx) map[string][]string {
+func detachedReqHeaders(c fiber.Ctx) map[string][]string {
 	headers := make(map[string][]string)
 	c.Request().Header.VisitAll(func(name, value []byte) {
 		key := string(name)
@@ -741,7 +740,7 @@ func routerRelayTimeout(chainMessage ChainMessageForSend, averageBlockTime time.
 	return extraRelayTimeout + relayTimeAddition
 }
 
-// applyResponseCompression wires the fiber compress middleware according to
+// applyResponseCompression wires the compression middleware (compressReply) according to
 // cmdFlags.ResponseCompression. Modes:
 //
 //	"off"    — no compression middleware registered. Cheapest on CPU; clients get
@@ -761,21 +760,21 @@ func applyResponseCompression(app *fiber.App, mode string) {
 	case common.ResponseCompressionOff:
 		return
 	case common.ResponseCompressionBrotli:
-		app.Use(compress.New(compress.Config{Level: compress.LevelBestSpeed}))
+		app.Use(compressReply())
 	default: // "gzip", "", or anything else
 		if normalized != common.ResponseCompressionGzip && normalized != "" {
 			utils.FormatWarning("unknown response-compression mode, falling back to gzip",
 				nil, utils.LogAttr("mode", mode))
 		}
 		app.Use(stripBrotliAcceptEncoding)
-		app.Use(compress.New(compress.Config{Level: compress.LevelBestSpeed}))
+		app.Use(compressReply())
 	}
 }
 
 // stripBrotliAcceptEncoding removes the `br` coding from Accept-Encoding before
 // downstream middleware inspects it. Preserves q-values on remaining codings and
 // is a no-op when the header is missing. Case-insensitive per RFC 7231 §5.3.4.
-func stripBrotliAcceptEncoding(c *fiber.Ctx) error {
+func stripBrotliAcceptEncoding(c fiber.Ctx) error {
 	ae := c.Get(fiber.HeaderAcceptEncoding)
 	if ae == "" {
 		return c.Next()
@@ -891,7 +890,7 @@ func createAndSetupBaseAppListener(cmdFlags common.ConsumerCmdFlags, healthCheck
 	config := fiber.Config{
 		JSONEncoder: json.Marshal,
 		JSONDecoder: json.Unmarshal,
-		// Fiber's default is 4 KiB, which mTLS X-Forwarded-Client-Cert headers (PEM-encoded
+		// Fiber's default is 8 KiB, which mTLS X-Forwarded-Client-Cert headers (PEM-encoded
 		// certs, often with chains) routinely exceed — fasthttp then 431s before any handler runs.
 		// 128 KiB matches the Envoy Gateway ClientTrafficPolicy ceiling in deployment.
 		ReadBufferSize:  128 * 1024,
@@ -904,18 +903,16 @@ func createAndSetupBaseAppListener(cmdFlags common.ConsumerCmdFlags, healthCheck
 		}
 		faviconGetOnly = faviconGetOnly || option.faviconGetOnly
 	}
-	app := fiber.New(config)
+	app := newFiberApp(config)
 	// First, before any route reads the request body (decodeRequestBody).
 	app.Use(decodeRequestBody)
 	faviconConfig := favicon.ConfigDefault
-	if faviconGetOnly {
-		faviconConfig.Next = func(c *fiber.Ctx) bool {
-			return c.Method() != fiber.MethodGet && c.Method() != fiber.MethodHead
-		}
+	faviconConfig.Next = func(c fiber.Ctx) bool {
+		return !pathIsAsSent(c) || (faviconGetOnly && c.Method() != fiber.MethodGet && c.Method() != fiber.MethodHead)
 	}
 	app.Use(favicon.New(faviconConfig))
 	applyResponseCompression(app, cmdFlags.ResponseCompression)
-	app.Use(func(c *fiber.Ctx) error {
+	app.Use(func(c fiber.Ctx) error {
 		setCORSResponseHeaders(c, cmdFlags)
 		// Handle preflight requests directly
 		if c.Method() == "OPTIONS" {
@@ -940,7 +937,7 @@ func createAndSetupBaseAppListener(cmdFlags common.ConsumerCmdFlags, healthCheck
 		return c.Next()
 	})
 
-	app.Get(healthCheckPath, func(fiberCtx *fiber.Ctx) error {
+	app.Get(healthCheckPath, func(fiberCtx fiber.Ctx) error {
 		// A GET carrying the upgrade headers is a websocket client, whatever path it
 		// guessed. Fiber matches routes in registration order and this one is
 		// registered before the listeners' upgrade catch-all, so with
@@ -953,7 +950,10 @@ func createAndSetupBaseAppListener(cmdFlags common.ConsumerCmdFlags, healthCheck
 		// registers no GET route at all — handing on there turned a health probe
 		// into a chain request. The caller states which it is, so a new listener
 		// cannot inherit the wrong answer by default.
-		if servesWebSocketUpgrades && websocket.IsWebSocketUpgrade(fiberCtx) {
+		if servesWebSocketUpgrades && isWebSocketUpgrade(fiberCtx) {
+			return fiberCtx.Next()
+		}
+		if !pathIsAsSent(fiberCtx) {
 			return fiberCtx.Next()
 		}
 		if healthReporter.IsHealthy() {
@@ -984,7 +984,7 @@ type listenerAppOption struct {
 // caller's own origin when listed, and Vary: Origin) and Access-Control-Expose-Headers. A reply the
 // listener writes before its routes run, the REST listener's refusals of what the web framework
 // refused, sets them itself (MAG-5255).
-func setCORSResponseHeaders(c *fiber.Ctx, cmdFlags common.ConsumerCmdFlags) {
+func setCORSResponseHeaders(c fiber.Ctx, cmdFlags common.ConsumerCmdFlags) {
 	origin, send, vary := common.CORSAllowOrigin(cmdFlags.OriginFlag, c.Get(fiber.HeaderOrigin))
 	if send {
 		c.Set("Access-Control-Allow-Origin", origin)

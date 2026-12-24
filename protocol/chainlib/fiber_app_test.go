@@ -1,0 +1,93 @@
+package chainlib
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
+)
+
+// What newFiberApp keeps of fiber v2 on a request is pinned on the listeners, by TestListeners_WireGolden.
+
+func TestPathIsAsSent(t *testing.T) {
+	app := newFiberApp(fiber.Config{})
+	app.Use(func(c fiber.Ctx) error { return c.SendString(strconv.FormatBool(pathIsAsSent(c))) })
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	go func() { _ = app.Listener(ln) }()
+	t.Cleanup(func() { _ = app.ShutdownWithTimeout(time.Second) })
+	for path, want := range map[string]string{
+		"/": "true", "/ws": "true", "/WS": "true", "/ws/": "true", "/ws?x=%77": "true",
+		"//": "false", "///": "false", "/%77s": "false", "/x/../ws": "false", "/./ws": "false",
+	} {
+		_, got, _ := strings.Cut(exchangeRaw(t, ln.Addr().String(), "GET "+path+" HTTP/1.1\r\nHost: router\r\n\r\n"), "\n\n")
+		require.Equal(t, want, got, path)
+	}
+}
+
+func TestReadFailure(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want *fiber.Error
+	}{
+		{fmt.Errorf("reading: %w", &fasthttp.ErrSmallBuffer{}), fiber.ErrRequestHeaderFieldsTooLarge},
+		{&net.OpError{Op: "read", Err: os.ErrDeadlineExceeded}, fiber.ErrRequestTimeout},
+		{&net.OpError{Op: "read", Err: errors.New("connection reset by peer")}, fiber.ErrBadGateway},
+		{fasthttp.ErrBodyTooLarge, fiber.ErrRequestEntityTooLarge},
+		{errors.New("read timeout"), fiber.ErrRequestTimeout},
+		{errors.New("cannot find whitespace in the first line"), fiber.NewError(fiber.StatusBadRequest, "cannot find whitespace in the first line")},
+	} {
+		require.Equal(t, tc.want, readFailure(tc.err), "%v", tc.err)
+	}
+}
+
+// A request in flight when the listener begins to shut down gets the reply it would have got: no
+// Connection: close, which fiber v3 adds.
+func TestNewFiberApp_AReplyDuringShutdownIsNotMarkedClose(t *testing.T) {
+	app := newFiberApp(fiber.Config{})
+	arrived, answer := make(chan struct{}), make(chan struct{})
+	app.Get("/", func(c fiber.Ctx) error {
+		close(arrived)
+		<-answer
+		return c.SendString("ok")
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	go func() { _ = app.Listener(ln) }()
+
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+	_, err = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: router\r\n\r\n")
+	require.NoError(t, err)
+	<-arrived
+	stopped := make(chan error, 1)
+	go func() { stopped <- app.ShutdownWithTimeout(5 * time.Second) }()
+	require.Eventually(t, func() bool {
+		probe, err := net.Dial("tcp", ln.Addr().String())
+		if err == nil {
+			_ = probe.Close()
+		}
+		return err != nil
+	}, 3*time.Second, 5*time.Millisecond, "the shutdown never closed the listening socket")
+	close(answer)
+
+	reply, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	require.NoError(t, err)
+	require.NoError(t, reply.Body.Close())
+	require.Equal(t, http.StatusOK, reply.StatusCode)
+	require.False(t, reply.Close, "the reply says Connection: close")
+	require.NoError(t, <-stopped)
+}

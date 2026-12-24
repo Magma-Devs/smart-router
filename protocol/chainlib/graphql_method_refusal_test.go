@@ -5,7 +5,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/gofiber/fiber/v2"
+	"github.com/gofiber/fiber/v3"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/stretchr/testify/require"
@@ -78,7 +78,7 @@ func TestGraphQLListener_AMethodOtherThanPostIsRefused(t *testing.T) {
 // every listener has (REST since MAG-5255). It used to get 204 before any route ran.
 func TestCreateAndSetupBaseAppListener_ADeleteReachesTheListenersRoute(t *testing.T) {
 	app := createAndSetupBaseAppListener(common.ConsumerCmdFlags{}, "/health", alwaysHealthyReporter{}, false)
-	app.Delete("/*", func(c *fiber.Ctx) error { return c.Status(http.StatusTeapot).SendString("route") })
+	app.Delete("/*", func(c fiber.Ctx) error { return c.Status(http.StatusTeapot).SendString("route") })
 	response, err := app.Test(httptest.NewRequest(http.MethodDelete, "/x/y", nil))
 	require.NoError(t, err)
 	defer response.Body.Close()

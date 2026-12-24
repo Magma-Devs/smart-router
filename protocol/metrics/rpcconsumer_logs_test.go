@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"strconv"
@@ -16,9 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gofiber/fiber/v2"
-	"github.com/gofiber/websocket/v2"
-	websocket2 "github.com/gorilla/websocket"
+	"github.com/gorilla/websocket"
 	"github.com/magma-Devs/smart-router/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -135,9 +135,13 @@ func TestGetUniqueGuidResponseForError_NamesNoAddress(t *testing.T) {
 }
 
 func TestAnalyzeWebSocketErrorAndWriteMessage(t *testing.T) {
-	app := fiber.New()
-
-	app.Get("/", websocket.New(func(c *websocket.Conn) {
+	upgrader := websocket.Upgrader{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := upgrader.Upgrade(w, r, nil)
+		if !assert.NoError(t, err) {
+			return
+		}
+		defer c.Close()
 		mt, _, _ := c.ReadMessage()
 		plog, _ := NewRPCConsumerLogs(nil, nil, nil)
 		responseError := errors.New("response error")
@@ -145,24 +149,9 @@ func TestAnalyzeWebSocketErrorAndWriteMessage(t *testing.T) {
 		assert.NotNil(t, formatterMsg)
 		c.WriteMessage(mt, formatterMsg)
 	}))
-
-	// Bind before serving so the port is known and the bind error is not swallowed:
-	// a hardcoded port silently loses the race to anything else holding it, and the
-	// dial then fails or hangs against the wrong server.
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("Error listening: %s", err)
-	}
-	go func() {
-		if err := app.Listener(ln); err != nil {
-			utils.FormatError("can't listen in unitests", err, utils.Attribute{Key: "address", Value: ln.Addr().String()})
-		}
-	}()
-	defer func() {
-		app.Shutdown()
-	}()
-	url := "ws://" + ln.Addr().String() + "/"
-	dialer := &websocket2.Dialer{}
+	defer server.Close()
+	url := "ws://" + server.Listener.Addr().String() + "/"
+	dialer := &websocket.Dialer{}
 	conn, _, err := dialer.Dial(url, nil)
 	if err != nil {
 		t.Fatalf("Error dialing websocket connection: %s", err)

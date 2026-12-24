@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 
-	"github.com/gofiber/fiber/v2"
+	"github.com/gofiber/fiber/v3"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
@@ -289,8 +289,8 @@ func failedRelayStatus(relayResult *common.RelayResult) int {
 
 // sendFailedRelayReply writes a failed relay's reply. untyped is the listener's reading of a node's
 // body that came with no Content-Type (httpRelaySpec.untypedReplyContentType), nil for none.
-func sendFailedRelayReply(fiberCtx *fiber.Ctx, reply failedRelayReply, metadata []pairingtypes.Metadata, untyped func(body []byte) string) error {
-	fiberCtx.Status(reply.status)
+func sendFailedRelayReply(fiberCtx fiber.Ctx, reply failedRelayReply, metadata []pairingtypes.Metadata, untyped func(body []byte) string) error {
+	setReplyStatus(fiberCtx, reply.status)
 	if reply.contentType != "" {
 		fiberCtx.Set(fiber.HeaderContentType, reply.contentType)
 	} else if reply.fromUpstream {

@@ -10,7 +10,7 @@ import (
 	"strings"
 
 	gojson "github.com/goccy/go-json"
-	"github.com/gofiber/fiber/v2"
+	"github.com/gofiber/fiber/v3"
 	"github.com/valyala/fasthttp"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
@@ -578,9 +578,9 @@ func jsonRPCListenerOptions(cmdFlags common.ConsumerCmdFlags, chainID string) li
 // jsonRPCFrameworkErrorHandler, as REST refuses it (refuseOtherFaviconMethods). The favicon route used
 // to answer it with a bare 405 and an empty body. No provider is asked.
 func refuseOtherFaviconMethodsJSONRPC(app *fiber.App) {
-	app.Use(faviconPath, func(fiberCtx *fiber.Ctx) error {
+	app.Use(faviconPath, func(fiberCtx fiber.Ctx) error {
 		method := fiberCtx.Method()
-		if fiberCtx.Path() != faviconPath || method == fiber.MethodGet || method == fiber.MethodHead || method == fiber.MethodOptions {
+		if requestPath(fiberCtx) != faviconPath || method == fiber.MethodGet || method == fiber.MethodHead || method == fiber.MethodOptions {
 			return fiberCtx.Next()
 		}
 		fiberCtx.Set(fiber.HeaderAllow, strings.Join(faviconMethods, ", "))
@@ -606,14 +606,14 @@ func refuseOtherFaviconMethodsJSONRPC(app *fiber.App) {
 //     could not read the request only for a 400.
 //   - Anything else: ROUTER_FAULT, at the framework's 5xx or 500.
 func jsonRPCFrameworkErrorHandler(cmdFlags common.ConsumerCmdFlags, chainID string) fiber.ErrorHandler {
-	return func(fiberCtx *fiber.Ctx, err error) error {
+	return func(fiberCtx fiber.Ctx, err error) error {
 		guid := strconv.FormatUint(utils.GenerateUniqueIdentifier(), 10)
 		reply := jsonRPCFrameworkErrorReply(fiberCtx, err)
 		attrs := []utils.Attribute{
 			utils.LogAttr("GUID", guid),
 			utils.LogAttr("chain_id", chainID),
 			utils.LogAttr("method", fiberCtx.Method()),
-			utils.LogAttr("path", fiberCtx.Path()),
+			utils.LogAttr("path", requestPath(fiberCtx)),
 			utils.LogAttr("status", reply.status),
 			utils.LogAttr("router_error", reply.code.Name),
 			utils.LogAttr("error", err),
@@ -629,7 +629,7 @@ func jsonRPCFrameworkErrorHandler(cmdFlags common.ConsumerCmdFlags, chainID stri
 }
 
 // jsonRPCFrameworkErrorReply is jsonRPCFrameworkErrorHandler's reply to err.
-func jsonRPCFrameworkErrorReply(fiberCtx *fiber.Ctx, err error) jsonRPCRouterReply {
+func jsonRPCFrameworkErrorReply(fiberCtx fiber.Ctx, err error) jsonRPCRouterReply {
 	refused := func(status int, message string) jsonRPCRouterReply {
 		return jsonRPCRouterReply{status: status, code: RouterReplyRequestRefused, message: message, wholeRequest: true}
 	}
@@ -678,7 +678,7 @@ func jsonRPCMethodNotServedMessage(method string) string {
 
 // sendJSONRPCRouterReply writes reply, a refusal of the request as a whole, on fiberCtx with
 // Router-Guid guid. The body is not read: the id is null.
-func sendJSONRPCRouterReply(fiberCtx *fiber.Ctx, guid string, reply jsonRPCRouterReply) error {
+func sendJSONRPCRouterReply(fiberCtx fiber.Ctx, guid string, reply jsonRPCRouterReply) error {
 	fiberCtx.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSONCharsetUTF8)
 	fiberCtx.Set(common.GUID_HEADER_NAME, guid)
 	fiberCtx.Status(reply.status)

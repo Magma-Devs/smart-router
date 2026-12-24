@@ -9,7 +9,7 @@ import (
 
 	"github.com/goccy/go-json"
 
-	"github.com/gofiber/fiber/v2"
+	"github.com/gofiber/fiber/v3"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/parser"
 	"github.com/magma-Devs/smart-router/utils"
@@ -265,7 +265,7 @@ func (rpccl *RPCConsumerLogs) AddMetricForGrpc(data *RelayMetrics, err error, me
 	rpccl.emitUsage(data)
 }
 
-func (rpccl *RPCConsumerLogs) LogTestMode(fiberCtx *fiber.Ctx) {
+func (rpccl *RPCConsumerLogs) LogTestMode(fiberCtx fiber.Ctx) {
 	headers := fiberCtx.GetReqHeaders()
 	st := "Test Mode Log: new request\n"
 	st += "Full URI: " + fiberCtx.Request().URI().String() + "\n"

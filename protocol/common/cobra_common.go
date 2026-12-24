@@ -194,7 +194,7 @@ const (
 	// (chain, interface, method) a pod serves and up to 157 bytes on each relay_end line.
 	AdditionalCacheMetricsFlagName = "additional-cache-metrics"
 
-	// ResponseCompressionFlag controls the encoding used by the fiber compress
+	// ResponseCompressionFlag controls the encoding used by the compression
 	// middleware on client-facing responses. Accepted values: "gzip", "brotli", "off".
 	// Default is "gzip" because brotli in Go (andybalholm/brotli) costs ~3x more CPU
 	// than gzip for similar wire savings on typical JSON-RPC payloads.

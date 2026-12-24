@@ -10,11 +10,6 @@ import (
 // module is this repository's module path.
 const module = "github.com/magma-Devs/smart-router"
 
-// testingImportersAllowed are the packages a binary may link though they import "testing".
-var testingImportersAllowed = map[string]string{
-	"github.com/gofiber/fiber/v2/utils": "fiber keeps its AssertEqual test helper beside the helpers fiber itself calls",
-}
-
 // testOnlyPackages are packages only tests may link that do not import "testing", so the rule
 // that reads imports cannot see them. internal/testutil, utils/testcert and utils/testnet import
 // "testing", so that rule covers them. Each entry also matches its subpackages.
@@ -51,7 +46,7 @@ func TestBinaries_LinkNoTestOnlyPackage(t *testing.T) {
 			for _, line := range linked {
 				fields := strings.Fields(line)
 				pkg, imports := fields[0], fields[1:]
-				if slices.Contains(imports, "testing") && testingImportersAllowed[pkg] == "" {
+				if slices.Contains(imports, "testing") {
 					t.Errorf("%s links %s, which imports \"testing\": test code belongs in a _test.go file", binary, pkg)
 				}
 				for _, testOnly := range testOnlyPackages {

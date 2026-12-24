@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/gofiber/websocket/v2"
+	"github.com/fasthttp/websocket"
 	zerolog "github.com/rs/zerolog"
 
 	"github.com/magma-Devs/smart-router/protocol/telemetrycatalog"
