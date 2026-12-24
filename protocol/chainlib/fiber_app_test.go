@@ -57,6 +57,9 @@ func TestHealthCheckPath_IsMatchedAsSent(t *testing.T) {
 		{"%7Ehealth", []string{"GET /%7Ehealth", "HEAD /%7ehealth/"}, []string{"GET /~health", "PUT /%7Ehealth"}},
 		{"/health/./x", []string{"GET /health/./x", "HEAD /health/./X"}, []string{"GET /health/x", "POST /health/./x"}},
 		{"/health.txt", []string{"GET /health.txt", "HEAD /Health.txt/"}, []string{"GET /health%2Etxt", "POST /health.txt"}},
+		{"/AzK%2f//", []string{"GET /aZk%2f"}, []string{"GET /az\u212a%2f", "GET //azk%2f"}},
+		{"//health.x", []string{"GET //health.x"}, []string{"GET /health.x"}},
+		{`/health\%2fz`, []string{"GET /health%2fz"}, []string{`GET /health\%2fz`}},
 	} {
 		app := createAndSetupBaseAppListener(common.ConsumerCmdFlags{}, tc.configured, alwaysHealthyReporter{}, false)
 		app.Use(func(c fiber.Ctx) error { return c.SendStatus(http.StatusTeapot) })

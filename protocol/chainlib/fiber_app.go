@@ -116,7 +116,7 @@ func pathIsAsSent(c fiber.Ctx) bool {
 // getAsSent registers handler for GET and HEAD of path, compared with the path as the client sent it. As
 // with any route, neither case nor trailing slashes count. fiber v3 rewrites the escapes in a request's
 // path and removes its dot segments before it looks for a route, so it does not find a route whose own
-// path has one of them: the second handler does.
+// path has one of them: the second handler does, comparing as fiber would.
 func getAsSent(app *fiber.App, path string, handler fiber.Handler) {
 	app.Get(path, func(c fiber.Ctx) error {
 		if !pathIsAsSent(c) {
@@ -127,14 +127,27 @@ func getAsSent(app *fiber.App, path string, handler fiber.Handler) {
 	if !strings.ContainsAny(path, "%.") {
 		return
 	}
-	bare := func(path string) string { return strings.TrimRight(strings.TrimPrefix(path, "/"), "/") }
+	// A route starts with a slash, given one or not, and a backslash in it is an escape character.
+	route := lowerASCII(fiber.RemoveEscapeChar("/" + strings.TrimRight(strings.TrimPrefix(path, "/"), "/")))
 	app.Use(func(c fiber.Ctx) error {
 		reads := c.Method() == fiber.MethodGet || c.Method() == fiber.MethodHead
-		if !reads || !strings.EqualFold(bare(requestPath(c)), bare(path)) {
+		if !reads || lowerASCII(strings.TrimRight(requestPath(c), "/")) != route {
 			return c.Next()
 		}
 		return handler(c)
 	})
+}
+
+// lowerASCII lowers A to Z and no other letter, as fiber does with the paths it compares. strings.ToLower
+// and strings.EqualFold take the Kelvin sign for a k.
+func lowerASCII(path string) string {
+	lower := []byte(path)
+	for i, b := range lower {
+		if 'A' <= b && b <= 'Z' {
+			lower[i] = b + 'a' - 'A'
+		}
+	}
+	return string(lower)
 }
 
 // setReplyStatus sets the status a node, or the relay, gave the reply. fiber.Ctx.Status turns one outside
