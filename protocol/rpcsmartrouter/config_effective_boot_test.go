@@ -226,6 +226,7 @@ func TestRouterCommand_RefusedBeforeStartWritesConfigEffectiveOnce(t *testing.T)
 		err  string
 	}{
 		{name: "its cache", args: []string{"--cache-max-entry-bytes=-1"}, err: "invalid cache configuration"},
+		{name: "its hold on answers about the newest block", args: []string{"--" + common.CacheLatestBlockShareFlagName + "=2"}, err: common.CacheLatestBlockShareFlagName + " must be a share of a block"},
 		{name: "its spec error rows stage", args: []string{"--" + common.SpecErrorRowsStageFlag + "=bogus"}, err: "invalid --" + common.SpecErrorRowsStageFlag},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

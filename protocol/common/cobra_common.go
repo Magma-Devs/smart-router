@@ -193,6 +193,10 @@ const (
 	// backend stores, and relay_end's cache object. Off by default: it costs up to 86 series per
 	// (chain, interface, method) a pod serves and up to 157 bytes on each relay_end line.
 	AdditionalCacheMetricsFlagName = "additional-cache-metrics"
+	// CacheLatestBlockShareFlagName is the share of the chain's average block time an answer
+	// about the newest block is kept for, between 0 and 1. Off by default (0): such an answer
+	// has the chain's short lifetime, an eighth of a block or the non-finalized floor.
+	CacheLatestBlockShareFlagName = "cache-latest-block-share"
 
 	// ResponseCompressionFlag controls the encoding used by the fiber compress
 	// middleware on client-facing responses. Accepted values: "gzip", "brotli", "off".
@@ -237,6 +241,7 @@ type ConsumerCmdFlags struct {
 	ShutdownGracePeriod               time.Duration // graceful shutdown deadline; passed to chain listeners and upstream cleanup
 	ReadYourWritesWindow              time.Duration // how long a write's sender and hash stay pinned to the upstream that accepted it; 0 = off
 	RefusalEpisodeQuietWindow         time.Duration // how long a provider goes without refusing the router before its refusal episode can end; 0 or less = the 10m default
+	CacheLatestBlockShare             float64       // share of a block an answer about the newest block is kept for; 0 = the chain's short lifetime
 }
 
 // default rolling logs behavior (if enabled) will store 3 files each 100MB for up to 1 day every time.

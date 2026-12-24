@@ -3859,6 +3859,10 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 			if err != nil {
 				return utils.FormatError("invalid cache configuration", err)
 			}
+			cacheLatestBlockShare, err := cacheLatestBlockShareFrom(viper.GetViper())
+			if err != nil {
+				return utils.FormatError("invalid cache configuration", err)
+			}
 
 			// Optional read-only secondary cache tier (docs/SECONDARY-CACHE.md).
 			// Deliberately independent of the primary: valid with cache-be unset.
@@ -4050,6 +4054,7 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 				ShutdownGracePeriod:               viper.GetDuration(common.ShutdownGracePeriodFlag),
 				ReadYourWritesWindow:              viper.GetDuration(common.ReadYourWritesWindowFlag),
 				RefusalEpisodeQuietWindow:         viper.GetDuration(common.RefusalEpisodeQuietWindowFlag),
+				CacheLatestBlockShare:             cacheLatestBlockShare,
 			}
 
 			rpcSmartRouterSharedState := viper.GetBool(common.SharedStateFlag)
@@ -4220,6 +4225,7 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 	cmdRPCSmartRouter.Flags().DurationVar(&common.CacheTimeout, common.CacheTimeoutFlagName, common.CacheTimeout, "per-relay cache lookup budget; must exceed the network round trip to the cache backend, so raise it for a remote (e.g. cross-region RESP) backend (e.g., 400ms)")
 	cmdRPCSmartRouter.Flags().Int64(common.CacheMaxEntryBytesFlagName, common.DefaultCacheMaxEntryBytes, "largest reply body, in bytes, written to the cache (gRPC or RESP backend); a larger reply is served but not written, since encoding a multi-MB entry costs more than its rare hits save. Off by default (0); set a value to turn it on")
 	cmdRPCSmartRouter.Flags().Bool(common.AdditionalCacheMetricsFlagName, false, "export the additional cache series: why a lookup was skipped (smartrouter_cache_lookup_bypassed_total), what a primary lookup found by kind of key (smartrouter_cache_lookup_results_total), misses that had another request for the same key in flight (smartrouter_cache_misses_in_flight_total), what was written (smartrouter_cache_writes_total), every reason a reply was not written (smartrouter_cache_write_skipped_total, which counts reason=size alone without this flag), and on the RESP backend the bytes stored and the entry lifetimes (smartrouter_resp_cache_entry_*). It also adds the cache object to each request's relay_end event. Off by default: up to 86 series per (chain, interface, method) a pod serves and 7 per pod, and up to 157 bytes on each relay_end line")
+	cmdRPCSmartRouter.Flags().Float64(common.CacheLatestBlockShareFlagName, 0, "share of the chain's average block time, between 0 and 1, an answer about the newest block is kept in the cache for: 0.5 is half a block, 1 a whole block. The answer is filed under the newest block the router knows, so it is passed over as soon as the router sees a newer one; the share is the oldest such an answer can be when the router has not. Off by default (0): the answer has the chain's short lifetime, an eighth of a block or the non-finalized floor, and a share that comes to less than that changes nothing. It covers every request the router files under the newest block, a fee estimate or a node's status too. The block time is the one the chain's spec states, not the pace the chain keeps. On a cache-be server of an older release the answer keeps the short lifetime. A value outside 0 to 1 is refused at startup")
 	cmdRPCSmartRouter.Flags().Uint64(common.BenchAfterFlagName, routersession.DefaultBenchAfter,
 		"consecutive failed requests to one endpoint address before it is taken out of rotation; a successful relay resets the count. A read whose reply is the node's own error document (a JSON-RPC error object, a REST JSON body, a GraphQL errors list) counts once another provider answers the same request, and not when none does. Must be > 0")
 	cmdRPCSmartRouter.Flags().IntVar(&routersession.MaxSessionsAllowedPerProvider, common.MaxSessionsPerProviderFlagName, routersession.MaxSessionsAllowedPerProvider, "max number of sessions allowed per provider")

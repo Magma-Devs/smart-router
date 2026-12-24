@@ -119,6 +119,9 @@ type RPCSmartRouterServer struct {
 
 	// Largest reply body tryCacheWriteResolved writes (--cache-max-entry-bytes); 0 = no cap.
 	cacheMaxEntryBytes int64
+	// Share of a block an answer filed under the newest block is kept for
+	// (--cache-latest-block-share); 0 = the chain's short lifetime.
+	cacheLatestBlockShare float64
 	// True with --additional-cache-metrics: the server records what the cache step decided for each
 	// request (cache_decisions.go). Set with cacheFlights by setAdditionalCacheMetrics.
 	additionalCacheMetrics bool
@@ -226,6 +229,7 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 	rpcss.secondaryCache = secondaryCache
 	rpcss.secondaryCacheTimeout = secondaryCacheTimeout
 	rpcss.cacheMaxEntryBytes = cacheMaxEntryBytes
+	rpcss.cacheLatestBlockShare = cmdFlags.CacheLatestBlockShare
 	rpcss.setAdditionalCacheMetrics(additionalCacheMetrics)
 	if listenEndpoint.ApiInterface == spectypes.APIInterfaceJsonRPC {
 		rpcss.readYourWrites = newReadYourWrites(cmdFlags.ReadYourWritesWindow)
@@ -6839,6 +6843,8 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 	// both call latestCacheBlock: an entry is only ever found under the key it was
 	// written to.
 	requestedBlockForCache := requestedBlock
+	// How long an answer filed under the newest block is kept: zero keeps the chain's short lifetime.
+	var latestHold time.Duration
 	if byHash {
 		// An answer identified by the object it names lives under one constant key on
 		// both ends, so it survives tip advance (MAG-3462).
@@ -6883,6 +6889,10 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 			rpcss.cacheWriteSkipped(protocolMessage, relayResult, common.CacheWriteSkipOlderThanTip)
 			return
 		}
+		// Only here: this answer came from a node a moment ago and is filed under the tip the
+		// request was parsed at. A copy written back from the secondary tier has an age this
+		// router does not know, and a numbered block names a block that can still change.
+		latestHold = latestAnswerHold(rpcss.cacheLatestBlockShare, averageBlockTime)
 	}
 
 	// EARLIEST (-3), PENDING (-4), SAFE (-5) and FINALIZED (-6) are never resolved to a
@@ -6954,8 +6964,8 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 
 	// Write to cache in a non-blocking goroutine
 	go func() {
+		keepFor := latestHold
 		// Read here, off the response path: it walks a block trace, which can be megabytes.
-		var keepFor time.Duration
 		if byHash && !finalized && !copiedFromSecondary {
 			keepFor = byHashKeepFor(apiName, copyReply.Data)
 		}
