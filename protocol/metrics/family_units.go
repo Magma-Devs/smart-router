@@ -84,6 +84,7 @@ var FamilyUnits = map[string]FamilyUnit{
 	"smartrouter_hedge_failed_total":                            Unitless(UnitlessCount),
 	"smartrouter_hedge_success_total":                           Unitless(UnitlessCount),
 	"smartrouter_hedge_total":                                   Unitless(UnitlessCount),
+	"smartrouter_inflight_merge_claim_milliseconds":             Measured(UnitMilliseconds),
 	"smartrouter_inflight_merge_not_joined_total":               Unitless(UnitlessCount),
 	"smartrouter_inflight_merge_total":                          Unitless(UnitlessCount),
 	"smartrouter_inflight_merge_wait_milliseconds":              Measured(UnitMilliseconds),

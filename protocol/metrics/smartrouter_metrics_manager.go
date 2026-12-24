@@ -147,7 +147,8 @@ type SmartRouterMetricsManager struct {
 	inflightMergeTotalMetric *prometheus.CounterVec   // smartrouter_inflight_merge_total {spec, apiInterface, method, layer, ending}
 	inflightMergeWaitMetric  *prometheus.HistogramVec // smartrouter_inflight_merge_wait_milliseconds {spec, apiInterface, layer, ending}
 	// The requests that came to the merge and neither led nor waited.
-	inflightMergeNotJoinedMetric *prometheus.CounterVec // smartrouter_inflight_merge_not_joined_total {spec, apiInterface, method, layer, reason}
+	inflightMergeNotJoinedMetric *prometheus.CounterVec   // smartrouter_inflight_merge_not_joined_total {spec, apiInterface, method, layer, reason}
+	inflightMergeClaimMetric     *prometheus.HistogramVec // smartrouter_inflight_merge_claim_milliseconds {spec, apiInterface, result}
 
 	// CSM state-store size gauges (labels: spec, apiInterface). Expose otherwise
 	// black-box internal state so integration tests can verify /debug/reset-all
@@ -1035,6 +1036,11 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 		Name: "smartrouter_inflight_merge_not_joined_total",
 		Help: "Client requests that came to the in-flight merge (--inflight-merge) and neither led their cache key nor waited on it, so they went to a provider unmerged, by layer (" + strings.Join(common.CacheMergeLayers, "|") + ") and reason (" + strings.Join(common.CacheMergeNotJoinedReasons, "|") + "). Once per client request.",
 	}, append(append([]string{}, cacheWriteLabels...), "layer", "reason")))
+	m.inflightMergeClaimMetric = registerOrReuse(registerer, prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "smartrouter_inflight_merge_claim_milliseconds",
+		Help:    "How long the call took that takes the in-flight merge's claim on a cache key in the RESP store (--inflight-merge store), in milliseconds, by result (" + strings.Join(common.CacheMergeClaimResults, "|") + "). On the path of each cache miss that is the first for its key on this router. A call the backend's breaker skipped is not observed.",
+		Buckets: inflightMergeClaimBuckets,
+	}, []string{"spec", "apiInterface", "result"}))
 	m.cacheEntryBytesHistogram = registerOrReuse(registerer, prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "smartrouter_cache_entry_bytes",
 		Help:    "Body size in bytes of every reply the router hands to its cache backend for writing, before the backend encodes it.",
@@ -2125,6 +2131,14 @@ func (m *SmartRouterMetricsManager) RecordInflightMergeNotJoined(chainId, apiInt
 		return
 	}
 	incCounter(m.inflightMergeNotJoinedMetric, chainId, apiInterface, m.normalizeMethodLabelFor(chainId, apiInterface, method), layer, reason)
+}
+
+// RecordInflightMergeClaim observes one call that takes a claim in the cache store, by what it found.
+func (m *SmartRouterMetricsManager) RecordInflightMergeClaim(chainId, apiInterface, result string, took time.Duration) {
+	if m == nil {
+		return
+	}
+	observeHistogram(m.inflightMergeClaimMetric, milliseconds(max(took, 0)), chainId, apiInterface, result)
 }
 
 // RecordCacheEntryWritten observes the body size of a reply handed to the cache backend.

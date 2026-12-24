@@ -3642,6 +3642,98 @@ func (rpcss *RPCSmartRouterServer) primaryLookupOf(step *cacheStep) *pairingtype
 	}
 }
 
+// lookUpPrimary makes the primary tier's lookup for step, under its key and in both of the tier's
+// stores, and records it as every primary lookup is recorded: the span, the hit and latency series,
+// the outcome and the result on report, and the fleet's tip the answer carries. hit says the entry
+// is served, and entryRead is the lookup's one read of it. The request's first lookup runs through
+// here, and so does the one a request makes after it waited on another pod (mergeAcrossPods).
+func (rpcss *RPCSmartRouterServer) lookUpPrimary(ctx context.Context, step *cacheStep, report *common.CacheLookupReport) (cacheReply *pairingtypes.CacheRelayReply, entryRead cachedEntryRead, result string, hit bool) {
+	chainId, apiInterface := rpcss.GetChainIdAndApiInterface()
+	var cacheError error
+	cacheCtx, cancel := context.WithTimeout(ctx, common.CacheTimeout)
+
+	utils.FormatDebug("Cache lookup configuration",
+		utils.LogAttr("GUID", ctx),
+		utils.LogAttr("reqBlock", step.requestedBlock),
+		utils.LogAttr("requestedBlockForCache", step.keyBlock),
+		utils.LogAttr("seenBlock", step.relayData.SeenBlock),
+		utils.LogAttr("lookupFinalized", false), // the lookup searches both stores (primaryLookupOf)
+	)
+
+	// Returns the outcome alongside the latency so the span, the counter and
+	// the response header all describe the same classification of the same
+	// lookup, rather than each re-deriving it from cacheError.
+	var found string // what the backend found when it served nothing, if it says
+	cacheLatencyMs, primaryOutcome, unusable, hit := func() (float64, string, bool, bool) {
+		_, cacheSpan := tracing.StartInternalSpan(ctx, tracing.SpanCacheLookup)
+		defer cacheSpan.End()
+		cacheStart := time.Now()
+		// The BlocksHashesToHeights question below is always answered empty today: the
+		// router writes no mappings (MAG-3807). See
+		// newBlocksHashesToHeightsSliceFromRequestedBlockHashes.
+		cacheReply, found, cacheError = primaryCacheGet(cacheCtx, rpcss.cache, rpcss.primaryLookupOf(step)) // caching in the consumer doesn't care about hashes, and we don't have data on finalization yet
+		cancel()
+		latencyMs := float64(time.Since(cacheStart).Milliseconds())
+		// A hit whose bytes are not a reply is no hit (MAG-3597): recorded as an
+		// error, and the request proceeds as on a miss.
+		served, unusable, outcome, read := primaryLookupVerdict(cacheError, cacheReply, apiInterface, step.protocolMessage)
+		entryRead = read
+		tracing.RecordCacheResult(ctx, cacheSpan, metrics.CacheTierPrimary, outcome, served, latencyMs)
+		return latencyMs, outcome, unusable, served
+	}()
+	report.PrimaryOutcome = primaryOutcome
+
+	if utils.IsDebugEnabled() {
+		// The key the engine actually looked up: the hash plus the block it was
+		// resolved to. Built only for this line, so only when it can be emitted.
+		actualLookupCacheKey := make([]byte, len(step.hashKey), len(step.hashKey)+8)
+		copy(actualLookupCacheKey, step.hashKey)
+		actualLookupCacheKey = binary.LittleEndian.AppendUint64(actualLookupCacheKey, uint64(step.keyBlock))
+		utils.FormatDebug("Cache lookup result",
+			utils.LogAttr("GUID", ctx),
+			utils.LogAttr("hashKeyHex", hex.EncodeToString(step.hashKey)),
+			utils.LogAttr("actualLookupCacheKeyHex", hex.EncodeToString(actualLookupCacheKey)),
+			utils.LogAttr("reqBlock", step.requestedBlock),
+			utils.LogAttr("requestedBlockForCache", step.keyBlock),
+			utils.LogAttr("seenBlock", step.relayData.SeenBlock),
+			utils.LogAttr("cacheError", cacheError),
+			utils.LogAttr("replyFound", cacheReply != nil && cacheReply.GetReply() != nil),
+		)
+	}
+	reply := cacheReply.GetReply()
+
+	// Cross-pod consistency (T10): peer pods publish their guarded chain tip under
+	// the shared chain-level key; the server returns the fleet-max. Adopt it through
+	// the same anti-lie guards as a local observation.
+	rpcss.adoptSharedStateTip(ctx, cacheReply.GetSeenBlock(), step.relayData.SeenBlock)
+	// The lookup's answer carries the newest block the fleet has seen, which is
+	// what the store tested the entry against.
+	step.callerSeenBlock = max(step.callerSeenBlock, cacheReply.GetSeenBlock())
+
+	if unusable {
+		// The tier answered with bytes that are not a reply (primaryLookupVerdict);
+		// recorded as an error above, and the request proceeds as on a miss.
+		utils.FormatWarning("primary cache hit dropped: the entry is not a usable reply", nil,
+			utils.LogAttr("GUID", ctx),
+			utils.LogAttr("apiInterface", apiInterface),
+			utils.LogAttr("size", len(reply.Data)),
+		)
+	}
+	rpcss.smartRouterEndpointMetrics.RecordCacheResult(chainId, apiInterface, step.protocolMessage.GetApi().GetName(), metrics.CacheTierPrimary, primaryOutcome, cacheLatencyMs)
+	result = primaryLookupResult(primaryOutcome, unusable, entryRead.passOver != "", found)
+	rpcss.notePrimaryLookup(report, step.protocolMessage, step.hashKey, step.requestedBlock, result)
+	if entryRead.passOver != "" && utils.IsDebugEnabled() {
+		// The entry is one this router never writes (primaryLookupVerdict): recorded
+		// as a miss, and the request proceeds to a node (MAG-5249, MAG-5061). The
+		// reason is the lookup's own read, not a second one.
+		utils.FormatDebug("cache hit passed over: the router does not serve the entry from the cache",
+			utils.LogAttr("GUID", ctx),
+			utils.LogAttr("why", entryRead.passOver),
+		)
+	}
+	return cacheReply, entryRead, result, hit
+}
+
 // servePrimaryEntry answers the request with an entry of the primary tier that the lookup's verdict
 // serves (primaryLookupVerdict; read is its read of the entry). served is the attempt's report as
 // the result carries it. An entry another request's flight shared is served through here too
@@ -6656,7 +6748,8 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 	chainId, apiInterface := rpcss.GetChainIdAndApiInterface()
 	apiName := protocolMessage.GetApi().GetName()
 	// The requests waiting on this one are answered here, with the entry being written. The flight
-	// they waited on stays until the write below has returned (shareInFlight).
+	// they waited on, and the claim on its key in the store, stay until the write below has
+	// returned (shareInFlight).
 	landed := rpcss.shareInFlight(ctx, write, true)
 	rpcss.smartRouterEndpointMetrics.RecordCacheEntryWritten(chainId, apiInterface, apiName, len(relayResult.Reply.Data))
 	rpcss.cacheWritten(protocolMessage, relayResult, write.byHash, write.requestedBlock, write.finalizationDistance, write.set.Finalized)
@@ -6669,7 +6762,8 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 
 	// Write to cache in a non-blocking goroutine
 	go func() {
-		defer landed()
+		written := false
+		defer func() { landed(written) }()
 		// Read here, off the response path: it walks a block trace, which can be megabytes.
 		if write.byHash && !write.set.Finalized && !copiedFromSecondary {
 			write.set.KeepFor = int64(byHashKeepFor(apiName, write.set.Response.Data))
@@ -6685,6 +6779,7 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 				utils.LogAttr("GUID", ctx),
 			)
 		} else {
+			written = true
 			utils.FormatDebug("cache write succeeded",
 				utils.LogAttr("chainId", chainId),
 				utils.LogAttr("requestedBlock", write.set.RequestedBlock),
@@ -7268,7 +7363,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 		sharedStateId = rpcss.listenEndpoint.Key()
 	}
 
-	chainId, apiInterface := rpcss.GetChainIdAndApiInterface()
+	chainId, _ := rpcss.GetChainIdAndApiInterface()
 
 	// Get Session. we get session here so we can use the epoch in the callbacks
 	reqBlock, _ := protocolMessage.RequestedBlock()
@@ -7276,7 +7371,6 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 	// try using cache before sending relay
 	earliestBlockHashRequested := spectypes.NOT_APPLICABLE
 	latestBlockHashRequested := spectypes.NOT_APPLICABLE
-	var cacheError error
 	selection := relayProcessor.GetSelection()
 	crossValidationParams := relayProcessor.GetCrossValidationParams()
 
@@ -7392,9 +7486,6 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 						requestedBlockForCache = identityKeyBlock
 					}
 
-					// Always use finalized=false for lookups
-					// The cache will search both tempCache and finalizedCache, finding data in either
-					lookupFinalized := false
 					step := &cacheStep{
 						protocolMessage: protocolMessage, relayData: localRelayData, relayProcessor: relayProcessor, analytics: analytics,
 						hashKey: hashKey, outputFormatter: outputFormatter, requestedBlock: reqBlock, keyBlock: requestedBlockForCache,
@@ -7402,88 +7493,9 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 					}
 
 					if primaryCacheActive {
-						cacheCtx, cancel := context.WithTimeout(ctx, common.CacheTimeout)
-
-						utils.FormatDebug("Cache lookup configuration",
-							utils.LogAttr("GUID", ctx),
-							utils.LogAttr("reqBlock", reqBlock),
-							utils.LogAttr("requestedBlockForCache", requestedBlockForCache),
-							utils.LogAttr("seenBlock", localRelayData.SeenBlock),
-							utils.LogAttr("lookupFinalized", lookupFinalized),
-						)
-
-						// Returns the outcome alongside the latency so the span, the counter and
-						// the response header all describe the same classification of the same
-						// lookup, rather than each re-deriving it from cacheError.
 						var entryRead cachedEntryRead
-						var found string // what the backend found when it served nothing, if it says
-						cacheLatencyMs, primaryOutcome, unusable, cacheHit := func() (float64, string, bool, bool) {
-							_, cacheSpan := tracing.StartInternalSpan(ctx, tracing.SpanCacheLookup)
-							defer cacheSpan.End()
-							cacheStart := time.Now()
-							// The BlocksHashesToHeights question below is always answered empty today: the
-							// router writes no mappings (MAG-3807). See
-							// newBlocksHashesToHeightsSliceFromRequestedBlockHashes.
-							cacheReply, found, cacheError = primaryCacheGet(cacheCtx, rpcss.cache, rpcss.primaryLookupOf(step)) // caching in the consumer doesn't care about hashes, and we don't have data on finalization yet
-							cancel()
-							latencyMs := float64(time.Since(cacheStart).Milliseconds())
-							// A hit whose bytes are not a reply is no hit (MAG-3597): recorded as an
-							// error, and the request proceeds as on a miss.
-							cacheHit, unusable, outcome, read := primaryLookupVerdict(cacheError, cacheReply, apiInterface, protocolMessage)
-							entryRead = read
-							tracing.RecordCacheResult(ctx, cacheSpan, metrics.CacheTierPrimary, outcome, cacheHit, latencyMs)
-							return latencyMs, outcome, unusable, cacheHit
-						}()
-						cacheReport.PrimaryOutcome = primaryOutcome
-
-						if utils.IsDebugEnabled() {
-							// The key the engine actually looked up: the hash plus the block it was
-							// resolved to. Built only for this line, so only when it can be emitted.
-							actualLookupCacheKey := make([]byte, len(hashKey), len(hashKey)+8)
-							copy(actualLookupCacheKey, hashKey)
-							actualLookupCacheKey = binary.LittleEndian.AppendUint64(actualLookupCacheKey, uint64(requestedBlockForCache))
-							utils.FormatDebug("Cache lookup result",
-								utils.LogAttr("GUID", ctx),
-								utils.LogAttr("hashKeyHex", hex.EncodeToString(hashKey)),
-								utils.LogAttr("actualLookupCacheKeyHex", hex.EncodeToString(actualLookupCacheKey)),
-								utils.LogAttr("reqBlock", reqBlock),
-								utils.LogAttr("requestedBlockForCache", requestedBlockForCache),
-								utils.LogAttr("seenBlock", localRelayData.SeenBlock),
-								utils.LogAttr("cacheError", cacheError),
-								utils.LogAttr("replyFound", cacheReply != nil && cacheReply.GetReply() != nil),
-							)
-						}
-						reply := cacheReply.GetReply()
-
-						// Cross-pod consistency (T10): peer pods publish their guarded chain tip under
-						// the shared chain-level key; the server returns the fleet-max. Adopt it through
-						// the same anti-lie guards as a local observation.
-						rpcss.adoptSharedStateTip(ctx, cacheReply.GetSeenBlock(), localRelayData.SeenBlock)
-						// The lookup's answer carries the newest block the fleet has seen, which is
-						// what the store tested the entry against.
-						step.callerSeenBlock = max(step.callerSeenBlock, cacheReply.GetSeenBlock())
-
-						if unusable {
-							// The tier answered with bytes that are not a reply (primaryLookupVerdict);
-							// recorded as an error above, and the request proceeds as on a miss.
-							utils.FormatWarning("primary cache hit dropped: the entry is not a usable reply", nil,
-								utils.LogAttr("GUID", ctx),
-								utils.LogAttr("apiInterface", apiInterface),
-								utils.LogAttr("size", len(reply.Data)),
-							)
-						}
-						rpcss.smartRouterEndpointMetrics.RecordCacheResult(chainId, apiInterface, protocolMessage.GetApi().GetName(), metrics.CacheTierPrimary, primaryOutcome, cacheLatencyMs)
-						rpcss.notePrimaryLookup(&cacheReport, protocolMessage, hashKey, reqBlock, primaryLookupResult(primaryOutcome, unusable, entryRead.passOver != "", found))
-						if entryRead.passOver != "" && utils.IsDebugEnabled() {
-							// The entry is one this router never writes (primaryLookupVerdict): recorded
-							// as a miss, and the request proceeds to a node (MAG-5249, MAG-5061). The
-							// reason is the lookup's own read, not a second one.
-							utils.FormatDebug("cache hit passed over: the router does not serve the entry from the cache",
-								utils.LogAttr("GUID", ctx),
-								utils.LogAttr("why", entryRead.passOver),
-							)
-						}
-						// handle cache reply: primaryOutcome is a hit exactly on this branch
+						var cacheHit bool
+						cacheReply, entryRead, _, cacheHit = rpcss.lookUpPrimary(ctx, step, &cacheReport)
 						if cacheHit {
 							// Cache hit - return cached response
 							utils.FormatDebug("cache hit",
