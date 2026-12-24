@@ -69,6 +69,8 @@ var configFlagVisibility = map[string]flagVisibility{
 	"epoch-duration":                                 flagWritten,
 	"github-token":                                   flagWithheld,
 	"gitlab-token":                                   flagWithheld,
+	"inflight-merge":                                 flagWritten,
+	"inflight-merge-wait":                            flagWritten,
 	"limit-parallel-websocket-connections-per-ip":    flagWritten,
 	"limit-websocket-connection-idle-time":           flagWritten,
 	"log-format":                                     flagWritten,

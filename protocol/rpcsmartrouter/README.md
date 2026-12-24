@@ -456,6 +456,8 @@ smartrouter config.yml --use-static-spec specs/
 --cache-be "127.0.0.1:7778"          # Enable caching
 --cache-max-entry-bytes 1048576      # Largest reply written to the cache (off by default)
 --additional-cache-metrics           # Record what the cache decided per request (off by default)
+--inflight-merge pod                 # One provider call for identical reads in flight together (off by default)
+--inflight-merge-wait 1s             # Longest a read waits for another request's answer
 --strategy balanced                   # Provider selection strategy
 --metrics-listen-address ":7779"     # Prometheus metrics
 --log_level debug                    # Log verbosity
@@ -474,6 +476,43 @@ and the entry lifetimes: up to 86 series per method of a listener, and 7 per rou
 object to each request's `relay_end` event, which carries the same decisions for that request in up
 to 157 bytes ([docs/RELAY-END-EVENT.md](../../docs/RELAY-END-EVENT.md#cache)). Without it the
 router exports none of those series and writes no `cache` object.
+
+### In-flight merge (`--inflight-merge`)
+
+Identical reads that arrive while the first of them is still out to a provider each make their own
+provider call: the cache holds nothing for them until that first answer is written. With
+`--inflight-merge pod` the router sends one. The first read for a cache key leads; a read for the
+same key that no cache tier served waits for the leader's answer and is answered with it. Requests
+are identical when they have one cache key: the same request hash and the same block the entry is
+filed under, on one listener.
+
+| | |
+| --- | --- |
+| What can wait | A read on its first dispatch, where the cache lookup found nothing. A request the cache step skips takes no part: a write, a cross-validated request, one that carries `router-force-cache-refresh` or a node-steering directive, one whose answer is never cached. Nor does a read under a block tag the cache writes no entry for (`earliest`, `pending`, `safe`, `finalized`), a `latest` read while the router knows no tip, or a read steered to the upstream that took its caller's write (`--read-your-writes-window`). |
+| What a waiter is answered with | The entry the leader's cache write decided to store, or a reply that write refuses for its size alone (`--cache-max-entry-bytes`). The waiter gets it as a cache hit would hand it the stored entry: its own JSON-RPC `id`, the same headers, and only when the entry is not older than the block the waiter's caller has seen. Any other leader's answer (a node error, an empty result, an answer about an older block than the key's) is shared with nobody. |
+| How long it waits | Until the leader's answer, `--inflight-merge-wait` (1 s) or half the read's own attempt window, whichever comes first. Then it goes to a provider itself, and its hedge fires when it would have without the merge. A provider call older than that takes no new waiters. |
+| When a leader shares nothing | Its waiters go to a provider at once, and the key is not joined for 1 s, then 2 s, doubling to 30 s while it keeps ending with nothing; a shared answer resets it. Reads that poll for something that is not there yet lose one leader's time, not one per poll. |
+| Retries and hedges | Go to a provider. Only a request's first dispatch leads or waits. |
+
+It needs a primary cache (`--cache-be` or the `resp-cache` block), whose write decision is the rule
+for what may be shared: without one the flag merges nothing, and the router says so at startup. With
+a `cache-be` server that is down when the router starts, the flag merges nothing until the router
+has connected to it, and the startup line says that. The merge is inside one router process;
+identical reads on two replicas each lead on their own.
+
+A merged reply reads as a cache hit wherever a reply names its provider: `Router-Provider-Address:
+Cached`, `served_by` `Cached` on `relay_end`, `provider_address="Cached"` on the request counters.
+What tells it apart is `smartrouter_inflight_merge_total{ending="served"}`, the `merge` object on its
+`relay_end` ([docs/RELAY-END-EVENT.md](../../docs/RELAY-END-EVENT.md#merge)),
+`served_from="merged"` on `smartrouter_own_latency_milliseconds`, and under the `router-debug-relay`
+directive the `Router-Cache-Merge` reply header. [docs/METRICS.md](../../docs/METRICS.md#the-in-flight-merge)
+lists the endings and the queries. The saving is the provider calls the waiters did not make; the
+cost is the wait of a request the leader ends up not answering, at most `--inflight-merge-wait`.
+
+`POST /debug/reset-all` and `POST /debug/reset-cache` empty the merge's table with the cache: no key
+stays held, and the next read for any key leads. A read already waiting is still answered by the
+leader it waits on. The table is part of the cache step, so the resets' `cleared` list names no key
+for it.
 
 ### Per-request time budget (`router-relay-timeout`)
 

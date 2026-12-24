@@ -182,6 +182,13 @@ const (
 	MinRelayTimeoutFlagName          = "min-relay-timeout"          // minimum relay timeout floor (default 1s)
 	MaxCallerRelayTimeoutFlagName    = "max-caller-relay-timeout"   // how far a caller's router-relay-timeout may stretch a request's budget (default 0: not at all)
 	CacheTimeoutFlagName             = "cache-timeout"              // per-relay cache lookup budget (default 50ms)
+	// InflightMergeFlagName turns on the merge of identical reads that are in flight together: a
+	// request no cache tier served waits for the request already out to a provider for the same
+	// cache key, and is served its answer. Off by default.
+	InflightMergeFlagName = "inflight-merge"
+	// InflightMergeWaitFlagName is the longest such a request waits before it goes to a provider
+	// itself. A request never waits longer than half its own attempt window.
+	InflightMergeWaitFlagName = "inflight-merge-wait"
 	// CacheMaxEntryBytesFlagName caps the reply body the router writes to its cache: a larger
 	// reply is served but not written. Off by default (0): the cap applies only when the flag
 	// carries a value.
@@ -234,6 +241,8 @@ type ConsumerCmdFlags struct {
 	EnableSelectionStats              bool          // enables selection stats header for debugging provider selection
 	DebugAddress                      string        // address for the debug HTTP server, e.g. ":9999". Empty = disabled.
 	ResponseCompression               string        // "gzip" (default), "brotli", or "off" — controls client-facing response compression
+	InflightMerge                     string        // which identical reads in flight together share one provider call: "off" or "pod"
+	InflightMergeWait                 time.Duration // the longest a request waits for another request's answer before it goes to a provider itself
 	ShutdownGracePeriod               time.Duration // graceful shutdown deadline; passed to chain listeners and upstream cleanup
 	ReadYourWritesWindow              time.Duration // how long a write's sender and hash stay pinned to the upstream that accepted it; 0 = off
 	RefusalEpisodeQuietWindow         time.Duration // how long a provider goes without refusing the router before its refusal episode can end; 0 or less = the 10m default

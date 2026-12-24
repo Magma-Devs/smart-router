@@ -226,6 +226,8 @@ func TestRouterCommand_RefusedBeforeStartWritesConfigEffectiveOnce(t *testing.T)
 		err  string
 	}{
 		{name: "its cache", args: []string{"--cache-max-entry-bytes=-1"}, err: "invalid cache configuration"},
+		{name: "its in-flight merge", args: []string{"--" + common.InflightMergeFlagName + "=everywhere"}, err: common.InflightMergeFlagName + " must be off or pod"},
+		{name: "its in-flight merge wait", args: []string{"--" + common.InflightMergeFlagName + "=pod", "--" + common.InflightMergeWaitFlagName + "=0s"}, err: common.InflightMergeWaitFlagName + " must be a duration above 0"},
 		{name: "its spec error rows stage", args: []string{"--" + common.SpecErrorRowsStageFlag + "=bogus"}, err: "invalid --" + common.SpecErrorRowsStageFlag},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
