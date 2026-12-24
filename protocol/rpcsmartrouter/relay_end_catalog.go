@@ -65,7 +65,7 @@ func fullRelayEnd() *relayEnd {
 		chain: "ETH1", stateful: true, method: "eth_sendRawTransaction", apiInterface: "jsonrpc",
 		selection: "stateful", outcome: relayOutcomeNodeError, stopReason: "Stateful", status: 200,
 		errorCode: "E", errorText: "e", latency: time.Second,
-		requestBytes: 1, replyBytes: 1, requestedBlock: 1, seenBlock: 1,
+		requestBytes: 1, replyBytes: 1, requestedBlock: 1, seenBlock: 1, servedBlock: 1,
 		txHash: "0x1", txStatus: "failure", txError: "e", txCode: &txCode, txCodespace: "sdk", txLog: "l",
 		writeOutcome: "unknown",
 		skipped:      relayEndSkips{routersession.ConsistencySkip{Provider: "p", Lag: 1, Threshold: 1, Batch: 0}},

@@ -126,6 +126,9 @@ type relayEnd struct {
 	replyBytes     int   // -1 when the event has no reply to measure
 	requestedBlock int64 // the block the request names; a negative spec sentinel when it names none
 	seenBlock      int64 // the chain tip the router knew when it parsed the request; 0 when unknown
+	// servedBlock is the chain head the served reply reported (RelayResult.TipBlock); 0 when a
+	// cache served it, when it reports none, and on the Solana family.
+	servedBlock int64
 }
 
 type relayEndAttempt struct {
@@ -211,6 +214,9 @@ func (e *relayEnd) MarshalZerologObject(event *zerolog.Event) {
 	}
 	if e.seenBlock > 0 {
 		event.Int64("seen_block", e.seenBlock)
+	}
+	if e.servedBlock > 0 {
+		event.Int64("served_block", e.servedBlock)
 	}
 	if e.writeOutcome != "" {
 		event.Str("write_outcome", e.writeOutcome)
@@ -426,6 +432,7 @@ var _ chainlib.RelayRejectionReporter = (*RPCSmartRouterServer)(nil)
 func (rpcss *RPCSmartRouterServer) writeRelayEnd(ctx context.Context, in relayEndInput) customerOutcome {
 	end := rpcss.buildRelayEnd(ctx, in)
 	rpcss.countRequestSize(in.protocolMessage, end)
+	rpcss.countServedLag(end)
 	if in.providers != nil {
 		rpcss.countOwnLatency(end, in.providers.stop(in.start.Add(end.latency)))
 	}
@@ -441,6 +448,18 @@ func (rpcss *RPCSmartRouterServer) countRequestSize(protocolMessage chainlib.Pro
 		return
 	}
 	rpcss.smartRouterEndpointMetrics.RecordRequestSize(end.chain, end.apiInterface, protocolMessage.GetApi().GetName(), end.requestBytes, end.replyBytes)
+}
+
+// countServedLag records how far behind the router's chain head the reply a provider served to a
+// request for the chain's latest block was. The head is read after the reply's own block reached
+// it, so a provider at the head reads 0. Nothing is recorded while the router knows no fresh head.
+func (rpcss *RPCSmartRouterServer) countServedLag(end *relayEnd) {
+	if end.servedBlock <= 0 {
+		return
+	}
+	if head := int64(rpcss.getLatestBlock()); head > 0 {
+		rpcss.smartRouterEndpointMetrics.RecordServedLag(end.chain, end.apiInterface, end.servedBy, head-end.servedBlock)
+	}
 }
 
 // countOwnLatency records the part of a relay's time it waited on no provider.
@@ -609,6 +628,11 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 		end.servedBy = in.result.GetProvider()
 		if servedFromCache(in.result) {
 			end.servedBy = relayEndCachedUpstream
+		} else if !common.IsSolanaFamily(end.chain) {
+			// A Solana reply's slot is at the commitment its client asked for: a finalized read is
+			// below a confirmed one on the same healthy node, so the distance to the head would
+			// measure the request, not the provider.
+			end.servedBlock = in.result.TipBlock
 		}
 	}
 	end.hasReply = served
