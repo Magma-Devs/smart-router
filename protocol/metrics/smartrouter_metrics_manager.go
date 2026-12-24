@@ -75,6 +75,7 @@ type SmartRouterMetricsManager struct {
 	routerOwnLatency          *prometheus.HistogramVec // smartrouter_own_latency_milliseconds {spec, apiInterface, served_from}
 	requestSize               *prometheus.HistogramVec // smartrouter_request_size_bytes {spec, apiInterface}
 	replySize                 *prometheus.HistogramVec // smartrouter_reply_size_bytes {spec, apiInterface}
+	servedLag                 *prometheus.HistogramVec // smartrouter_served_lag_blocks {spec, apiInterface, endpoint_id}
 	requestBytes              *prometheus.CounterVec   // smartrouter_request_bytes_total {spec, apiInterface, method}
 	replyBytes                *prometheus.CounterVec   // smartrouter_reply_bytes_total {spec, apiInterface, method}
 
@@ -552,6 +553,11 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 		Help:    "Body size in bytes of each reply served to a client request, from a provider or the cache, before it is compressed for the client.",
 		Buckets: messageBytesBuckets,
 	}, sizeLabels))
+	m.servedLag = registerOrReuse(registerer, prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "smartrouter_served_lag_blocks",
+		Help:    "Blocks between the chain head the router knew and the block of each provider reply served to a client request for the chain's latest block. 0 is a reply at or ahead of the router's head. A cache hit, a reply about a historical block and the Solana family are not observed.",
+		Buckets: servedLagBuckets,
+	}, endpointLabels))
 	m.requestBytes = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "smartrouter_request_bytes_total",
 		Help: "Bytes of client request bodies, by method: the sum of smartrouter_request_size_bytes, split by method.",
@@ -1668,6 +1674,15 @@ func (m *SmartRouterMetricsManager) RecordOwnLatency(spec, apiInterface, servedF
 		return
 	}
 	observeHistogram(m.routerOwnLatency, milliseconds(max(own, 0)), spec, apiInterface, servedFrom)
+}
+
+// RecordServedLag observes how many blocks behind the router's chain head the reply endpointID
+// served to one client request for the chain's latest block was. A reply ahead of the head is 0.
+func (m *SmartRouterMetricsManager) RecordServedLag(spec, apiInterface, endpointID string, blocks int64) {
+	if m == nil {
+		return
+	}
+	observeHistogram(m.servedLag, float64(max(blocks, 0)), spec, apiInterface, endpointID)
 }
 
 // RecordRequestSize records how large one client request's body is, and its reply's. A negative

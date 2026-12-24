@@ -114,6 +114,7 @@ var FamilyUnits = map[string]FamilyUnit{
 	"smartrouter_retries_success_total":                         Unitless(UnitlessCount),
 	"smartrouter_retries_total":                                 Unitless(UnitlessCount),
 	"smartrouter_retry_attempts":                                Unitless(UnitlessCount),
+	"smartrouter_served_lag_blocks":                             Measured(UnitBlocks),
 	"smartrouter_spec_error_rows_hits_total":                    Unitless(UnitlessCount),
 	"smartrouter_spec_error_rows_mismatch_total":                Unitless(UnitlessCount),
 	"smartrouter_spec_errors_section_dropped_total":             Unitless(UnitlessCount),

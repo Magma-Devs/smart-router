@@ -870,6 +870,12 @@ type RelayResult struct {
 	// AttemptLatency is how long the upstream attempt behind this result took; zero when no
 	// upstream was asked (a cache hit, a result the router built itself).
 	AttemptLatency time.Duration
+	// TipBlock is the chain head this reply reported, when it answers a request for the chain's
+	// latest block (the block number, the latest block, a Solana context slot); zero when the reply
+	// reports none: a historical block, a cache hit, a result the router built itself. relay_end and
+	// smartrouter_served_lag_blocks read it for the reply that reached the client, except on the
+	// Solana family.
+	TipBlock int64
 	// FromUnverifiedURL — the result came from a url verification holds out of rotation, because a
 	// check it could not run left nothing to prove the url serves the chain (MAG-5134). Its reply is
 	// served to the caller and never cached, by whichever path writes the cache.

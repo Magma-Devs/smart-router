@@ -47,14 +47,19 @@ func cometBFTInternalError(sentence string) ErrorMatcher {
 
 // cometBFTInternalErrorLead is what comes before an internal error's sentence where the readers write
 // it (cometBFTInternalError).
-const cometBFTInternalErrorLead = `(?:^(?:HTTP \d+: )?|,-,)Internal error: (?:error on broadcastTxCommit: )?`
+const cometBFTInternalErrorLead = `(?:^(?:HTTP \d+: )?|,-,)` + cometBFTInternalErrorWords + `(?:error on broadcastTxCommit: )?`
+
+// cometBFTInternalErrorWords are the words every CometBFT internal error's text holds. The matchers
+// look for them before they run a regular expression: a lead that opens with an alternation gives
+// Go's regexp no literal prefix to look for, so it tries the pattern from every position of the text.
+const cometBFTInternalErrorWords = "Internal error: "
 
 type cometBFTInternalErrorMatcher struct {
 	re *regexp.Regexp
 }
 
 func (m cometBFTInternalErrorMatcher) Matches(errorCode int, errorMessage string) bool {
-	return cometBFTText(errorCode, errorMessage) && m.re.MatchString(errorMessage)
+	return strings.Contains(errorMessage, cometBFTInternalErrorWords) && cometBFTText(errorCode, errorMessage) && m.re.MatchString(errorMessage)
 }
 
 // cometBFTSubscribeRefusal matches CometBFT's refusal of a WebSocket subscribe: an internal error
@@ -77,7 +82,7 @@ type cometBFTSubscribeRefusalMatcher struct {
 }
 
 func (m cometBFTSubscribeRefusalMatcher) Matches(errorCode int, errorMessage string) bool {
-	return errorCode == JSONRPCInternalErrorCode && m.re.MatchString(errorMessage)
+	return errorCode == JSONRPCInternalErrorCode && strings.Contains(errorMessage, cometBFTInternalErrorWords) && m.re.MatchString(errorMessage)
 }
 
 // cometBFTText reports whether a text under errorCode can be a CometBFT internal error's, as the
@@ -115,7 +120,8 @@ type batchElementInternalErrorMatcher struct{}
 var batchElementInternalErrorText = regexp.MustCompile(`(?:^|,-,)Internal error: `)
 
 func (batchElementInternalErrorMatcher) Matches(errorCode int, errorMessage string) bool {
-	return cometBFTTextUnderAStatus(errorCode, errorMessage) && batchElementInternalErrorText.MatchString(errorMessage)
+	return strings.Contains(errorMessage, cometBFTInternalErrorWords) && cometBFTTextUnderAStatus(errorCode, errorMessage) &&
+		batchElementInternalErrorText.MatchString(errorMessage)
 }
 
 func batchElementInternalError() ErrorMatcher {

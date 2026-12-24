@@ -1993,6 +1993,21 @@
       "notes": ""
     },
     {
+      "name": "smartrouter_served_lag_blocks",
+      "type": "histogram",
+      "help": "Blocks between the chain head the router knew and the block of each provider reply served to a client request for the chain's latest block. 0 is a reply at or ahead of the router's head. A cache hit, a reply about a historical block and the Solana family are not observed.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "endpoint_id"
+      ],
+      "unit": "blocks",
+      "unitless": "",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
       "name": "smartrouter_spec_error_rows_hits_total",
       "type": "counter",
       "help": "Node errors a chain's spec row read at the family stage, per row (PRD §7 Step 1, MAG-5606): which rows matter. Counted beside the router's own rows on every node error, whatever the switch stage; a hit acts only where the stage lets spec rows act (MAG-5609). scope: read or write (a stateful api).",
@@ -2596,6 +2611,11 @@
         },
         {
           "name": "seen_block",
+          "type": "number",
+          "always": false
+        },
+        {
+          "name": "served_block",
           "type": "number",
           "always": false
         },
