@@ -6,7 +6,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/gofiber/fiber/v2"
+	"github.com/gofiber/fiber/v3"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 
@@ -29,7 +29,7 @@ func requestBodyDecodeApp(t *testing.T, options ...listenerAppOption) (*fiber.Ap
 	t.Helper()
 	app := createAndSetupBaseAppListener(common.ConsumerCmdFlags{}, "/health", alwaysHealthyReporter{}, false, options...)
 	route := &requestBodyRoute{}
-	app.Post("/", func(c *fiber.Ctx) error {
+	app.Post("/", func(c fiber.Ctx) error {
 		route.called = true
 		route.reads = []string{string(c.Body()), string(c.Body())}
 		route.encoding = string(c.Request().Header.Peek(fiber.HeaderContentEncoding))

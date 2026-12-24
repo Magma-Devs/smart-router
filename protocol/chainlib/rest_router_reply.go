@@ -12,7 +12,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/gofiber/fiber/v2"
+	"github.com/gofiber/fiber/v3"
 	"github.com/valyala/fasthttp"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
@@ -327,7 +327,7 @@ func providerWasAsked(relayResult *common.RelayResult) bool {
 // R-D4), or a HEAD whose GET is a write: 405, Allow with the methods the path is served with,
 // Router-Guid, and REQUEST_REFUSED. No provider is asked. handled is false for any other error, a
 // path no collection reaches included (restRefusal's 400).
-func answerRESTMethodNotAllowed(ctx context.Context, fiberCtx *fiber.Ctx, err error, chainID string) (handled bool, sendErr error) {
+func answerRESTMethodNotAllowed(ctx context.Context, fiberCtx fiber.Ctx, err error, chainID string) (handled bool, sendErr error) {
 	var notAllowed *RESTMethodNotAllowedError
 	if !errors.As(err, &notAllowed) {
 		return false, nil
@@ -335,13 +335,13 @@ func answerRESTMethodNotAllowed(ctx context.Context, fiberCtx *fiber.Ctx, err er
 	allow := notAllowed.Allow
 	guidValue, _ := utils.GetUniqueIdentifier(ctx)
 	guid := strconv.FormatUint(guidValue, 10)
-	logRESTRequestRefused(chainID, guid, fiberCtx.Method(), fiberCtx.Path(), restRefusedForItsMethod)
+	logRESTRequestRefused(chainID, guid, fiberCtx.Method(), requestPath(fiberCtx), restRefusedForItsMethod)
 	return true, sendRESTMethodNotAllowed(fiberCtx, guid, allow)
 }
 
 // sendRESTMethodNotAllowed writes the 405 of a request in a method the path is not served with:
 // Allow, Router-Guid, REQUEST_REFUSED.
-func sendRESTMethodNotAllowed(fiberCtx *fiber.Ctx, guid string, allow []string) error {
+func sendRESTMethodNotAllowed(fiberCtx fiber.Ctx, guid string, allow []string) error {
 	fiberCtx.Set(fiber.HeaderAllow, strings.Join(allow, ", "))
 	return sendRESTRouterReply(fiberCtx, guid, restRouterReply{
 		status: fiber.StatusMethodNotAllowed, code: RouterReplyRequestRefused, message: "This path is not served with HTTP " + fiberCtx.Method() + ".",
@@ -390,9 +390,9 @@ var faviconMethods = []string{http.MethodGet, http.MethodHead}
 // route's methods in Allow, never the methods the spec would serve the path with. No provider is
 // asked. Any other request goes on to the routes after it.
 func refuseOtherFaviconMethods(chainID string) fiber.Handler {
-	return func(fiberCtx *fiber.Ctx) error {
+	return func(fiberCtx fiber.Ctx) error {
 		method := fiberCtx.Method()
-		if fiberCtx.Path() != faviconPath || method == fiber.MethodGet || method == fiber.MethodHead || method == fiber.MethodOptions {
+		if requestPath(fiberCtx) != faviconPath || method == fiber.MethodGet || method == fiber.MethodHead || method == fiber.MethodOptions {
 			return fiberCtx.Next()
 		}
 		guid := strconv.FormatUint(utils.GenerateUniqueIdentifier(), 10)
@@ -418,7 +418,7 @@ func logRESTSpecServesNothing(chainID, guid, method, path string) {
 }
 
 // sendRESTRouterReply writes reply on fiberCtx with Router-Guid guid.
-func sendRESTRouterReply(fiberCtx *fiber.Ctx, guid string, reply restRouterReply) error {
+func sendRESTRouterReply(fiberCtx fiber.Ctx, guid string, reply restRouterReply) error {
 	fiberCtx.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSONCharsetUTF8)
 	fiberCtx.Set(common.GUID_HEADER_NAME, guid)
 	fiberCtx.Status(reply.status)
@@ -439,14 +439,14 @@ func sendRESTRouterReply(fiberCtx *fiber.Ctx, guid string, reply restRouterReply
 //   - Anything else: ROUTER_FAULT, 500, a 5xx of the framework's included (its 502 for a network
 //     error reading the request): ROUTER_FAULT is always 500, and 502 is NO_PROVIDER_ANSWER's.
 func restFrameworkErrorHandler(cmdFlags common.ConsumerCmdFlags, chainID string) fiber.ErrorHandler {
-	return func(fiberCtx *fiber.Ctx, err error) error {
+	return func(fiberCtx fiber.Ctx, err error) error {
 		guid := strconv.FormatUint(utils.GenerateUniqueIdentifier(), 10)
 		reply := restFrameworkErrorReply(fiberCtx, err)
 		utils.FormatInfo("REST request answered by the router: the web framework refused it or a route failed",
 			utils.LogAttr("GUID", guid),
 			utils.LogAttr("chain_id", chainID),
 			utils.LogAttr("method", fiberCtx.Method()),
-			utils.LogAttr("path", fiberCtx.Path()),
+			utils.LogAttr("path", requestPath(fiberCtx)),
 			utils.LogAttr("status", reply.status),
 			utils.LogAttr("router_error", reply.code.Name),
 			utils.LogAttr("error", err),
@@ -457,7 +457,7 @@ func restFrameworkErrorHandler(cmdFlags common.ConsumerCmdFlags, chainID string)
 }
 
 // restFrameworkErrorReply is restFrameworkErrorHandler's reply to err.
-func restFrameworkErrorReply(fiberCtx *fiber.Ctx, err error) restRouterReply {
+func restFrameworkErrorReply(fiberCtx fiber.Ctx, err error) restRouterReply {
 	refused := func(status int, message string) restRouterReply {
 		return restRouterReply{status: status, code: RouterReplyRequestRefused, message: message}
 	}
@@ -478,7 +478,7 @@ func restFrameworkErrorReply(fiberCtx *fiber.Ctx, err error) restRouterReply {
 }
 
 // refuseUnknownMethods puts the router's own reply on a request in a method the web framework does not
-// know (PROPFIND, a misspelled verb), which the framework answers with a plain-text 400 before any
+// know (PROPFIND, a misspelled verb), which newFiberApp answers with a plain-text 400 before any
 // middleware or route runs: the refusal the parser gives the method on the path (methodRefusal), a
 // 405 with Allow, the path's 400, or the 400 of a spec that serves nothing; without the parser, 400.
 // Each carries Router-Guid and the CORS headers, and no provider is asked.

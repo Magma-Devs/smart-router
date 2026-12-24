@@ -26,7 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-var updateListenerGolden = flag.Bool("update-listener-golden", false, "rewrite testdata/listener_handlers.golden.json")
+var updateListenerGolden = flag.Bool("update-listener-golden", false, "rewrite testdata/listener_handlers.golden.json and testdata/listener_wire.golden.json")
 
 // goldenRelayCalls renders the arguments the listener handed each relay: the url, body and
 // connection type, the consumer IP, and the names of the request headers it forwards (the values

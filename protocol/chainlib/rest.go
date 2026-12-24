@@ -22,7 +22,7 @@ import (
 
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 
-	"github.com/gofiber/fiber/v2"
+	"github.com/gofiber/fiber/v3"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
@@ -507,8 +507,8 @@ func RestMethodCarriesBody(method string) bool {
 // URL ends in "/") as host "cosmos" and path "/tx/v1beta1/txs", so a write fell to the
 // Default read API while the node received the whole path (MAG-3970, MAG-3973). Collapsing
 // the leading slashes before either side sees the path keeps the two in agreement.
-func restRequestPath(fiberCtx *fiber.Ctx) string {
-	return common.CollapseLeadingSlashes(fiberCtx.Params("*"))
+func restRequestPath(fiberCtx fiber.Ctx) string {
+	return common.CollapseLeadingSlashes(requestPathBelowRoot(fiberCtx))
 }
 
 // NewRestChainListener creates a new instance of RestChainListener
@@ -559,7 +559,7 @@ func (apil *RestChainListener) newApp(ctx context.Context, cmdFlags common.Consu
 	app.Use(faviconPath, refuseOtherFaviconMethods(chainID))
 	// A method the spec has no collection for is refused with 405 on both handlers (R-D4). A path no
 	// method is served on is restFailedRelay's 400, counted here as the caller's request.
-	answerMethodNotAllowed := func(ctx context.Context, fiberCtx *fiber.Ctx, err error, _ *pairingtypes.RelayReply) (bool, error) {
+	answerMethodNotAllowed := func(ctx context.Context, fiberCtx fiber.Ctx, err error, _ *pairingtypes.RelayReply) (bool, error) {
 		if handled, sendErr := answerRESTMethodNotAllowed(ctx, fiberCtx, err, chainID); handled {
 			return true, sendErr
 		}
@@ -573,7 +573,7 @@ func (apil *RestChainListener) newApp(ctx context.Context, cmdFlags common.Consu
 	app.Post("/*", apil.relayHTTP(httpRelaySpec{
 		testMode:    testMode,
 		debugRelays: cmdFlags.DebugRelays,
-		request: func(fiberCtx *fiber.Ctx) httpRelayRequest {
+		request: func(fiberCtx fiber.Ctx) httpRelayRequest {
 			path := restRequestPath(fiberCtx)
 			query := "?" + string(fiberCtx.Request().URI().QueryString())
 			body := fiberCtx.Body()
@@ -599,7 +599,7 @@ func (apil *RestChainListener) newApp(ctx context.Context, cmdFlags common.Consu
 	app.Use("/*", apil.relayHTTP(httpRelaySpec{
 		testMode:    testMode,
 		debugRelays: cmdFlags.DebugRelays,
-		request: func(fiberCtx *fiber.Ctx) httpRelayRequest {
+		request: func(fiberCtx fiber.Ctx) httpRelayRequest {
 			path := restRequestPath(fiberCtx)
 			query := "?" + string(fiberCtx.Request().URI().QueryString())
 			// POST has its own handler above; PUT and PATCH arrive here and carry a body too.

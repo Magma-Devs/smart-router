@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gofiber/fiber/v2"
+	"github.com/gofiber/fiber/v3"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
@@ -146,8 +146,8 @@ func TestListenWithRetry_ShutdownBetweenBindAndServe(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
-	app := fiber.New(fiber.Config{DisableStartupMessage: true})
-	app.Get(common.DEFAULT_HEALTH_PATH, func(c *fiber.Ctx) error { return c.SendString("served") })
+	app := fiber.New()
+	app.Get(common.DEFAULT_HEALTH_PATH, func(c fiber.Ctx) error { return c.SendString("served") })
 	var gate serveGate
 	shutdownErr := make(chan error, 1)
 	app.Hooks().OnListen(func(fiber.ListenData) error {

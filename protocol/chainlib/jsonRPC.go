@@ -9,8 +9,7 @@ import (
 
 	"github.com/goccy/go-json"
 
-	"github.com/gofiber/fiber/v2"
-	"github.com/gofiber/websocket/v2"
+	"github.com/gofiber/fiber/v3"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcclient"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
@@ -257,14 +256,14 @@ func (apil *JsonRPCChainListener) Serve(ctx context.Context, cmdFlags common.Con
 	refuseOtherFaviconMethodsJSONRPC(app)
 
 	// ConnectionType POST: ParseMsg needs it to find the subscription method in the spec.
-	wsUpgradeMiddleware, websocketCallbackWithDappID := apil.websocketRoutes(ctx, app, &apil.chainListenerBase, cmdFlags, "jsonrpc", fiber.MethodPost, jsonRPCServedMethods, jsonRPCFailedRelay)
+	serveWebSocket := apil.websocketRoutes(ctx, app, &apil.chainListenerBase, cmdFlags, "jsonrpc", fiber.MethodPost, jsonRPCServedMethods, jsonRPCFailedRelay)
 
 	chainID := apil.endpoint.ChainID
 	app.Post("/*", apil.relayHTTP(httpRelaySpec{
 		testMode:    common.IsTestMode(ctx),
 		debugRelays: cmdFlags.DebugRelays,
-		request: func(fiberCtx *fiber.Ctx) httpRelayRequest {
-			path := "/" + fiberCtx.Params("*")
+		request: func(fiberCtx fiber.Ctx) httpRelayRequest {
+			path := "/" + requestPathBelowRoot(fiberCtx)
 			return httpRelayRequest{
 				path: path, url: path, body: string(fiberCtx.Body()), connectionType: http.MethodPost,
 				logMethod: "POST", logPath: fiberCtx.Request().URI().String(),
@@ -289,8 +288,8 @@ func (apil *JsonRPCChainListener) Serve(ctx context.Context, cmdFlags common.Con
 	// carrying the upgrade headers — the ws/wss scheme never reaches the server,
 	// so that header is the only signal. Serve any such GET from the handler
 	// /ws and /websocket already use; a GET without it still answers 405.
-	app.Get("/*", func(fiberCtx *fiber.Ctx) error {
-		if !websocket.IsWebSocketUpgrade(fiberCtx) {
+	app.Get("/*", func(fiberCtx fiber.Ctx) error {
+		if !isWebSocketUpgrade(fiberCtx) {
 			// Registering a GET route means fiber stops reaching its own
 			// method-mismatch path, and that path is what used to attach Allow to
 			// the 405. RFC 9110 §15.5.6 requires the header on a 405, so set it
@@ -300,15 +299,15 @@ func (apil *JsonRPCChainListener) Serve(ctx context.Context, cmdFlags common.Con
 			fiberCtx.Set(fiber.HeaderAllow, fiber.MethodPost)
 			return fiber.ErrMethodNotAllowed
 		}
-		return fiberCtx.Next()
-	}, wsUpgradeMiddleware, websocketCallbackWithDappID)
+		return serveWebSocket(fiberCtx)
+	})
 	// A DELETE, a PUT, a PATCH, a TRACE and a CONNECT are refused the way a GET without an upgrade
 	// is: 405 and Allow: POST, the only method this listener serves outside the upgrade, at any path
 	// (MAG-4524; rulebook Part IV, section 1). Left to fiber, they got an Allow of every method with a
 	// route (GET, HEAD, POST), and a GET is served only as an upgrade. It is a Use handler,
 	// not routes for these methods: fiber builds a 405's Allow from the routes of the other methods,
 	// so such routes would show up in each other's Allow, and Use handlers are left out of it.
-	app.Use("/*", func(fiberCtx *fiber.Ctx) error {
+	app.Use("/*", func(fiberCtx fiber.Ctx) error {
 		switch fiberCtx.Method() {
 		case fiber.MethodDelete, fiber.MethodPut, fiber.MethodPatch, fiber.MethodTrace, fiber.MethodConnect:
 			fiberCtx.Set(fiber.HeaderAllow, fiber.MethodPost)

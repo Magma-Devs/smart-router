@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gofiber/fiber/v2"
+	"github.com/gofiber/fiber/v3"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
 	"github.com/magma-Devs/smart-router/protocol/common"
@@ -261,7 +261,7 @@ func TestHTTPListenerReplyHeaders_HoldNoControlCharacter(t *testing.T) {
 	}
 
 	app := fiber.New()
-	app.Get("/", func(c *fiber.Ctx) error {
+	app.Get("/", func(c fiber.Ctx) error {
 		return addHeadersAndSendBytes(c, []pairingtypes.Metadata{{Name: "Router-Plain", Value: "a value 100%"}}, nil)
 	})
 	resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/", nil))

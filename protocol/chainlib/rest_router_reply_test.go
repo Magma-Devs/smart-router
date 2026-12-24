@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gofiber/fiber/v2"
+	"github.com/gofiber/fiber/v3"
 	"github.com/stretchr/testify/require"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
@@ -112,7 +112,7 @@ func cosmosHubRESTApp(t *testing.T, parser ChainParser, cmdFlags common.Consumer
 // testApp sends req to app in memory and returns the status, headers and body.
 func testApp(t *testing.T, app *fiber.App, req *http.Request) (int, http.Header, []byte) {
 	t.Helper()
-	resp, err := app.Test(req, int((10 * time.Second).Milliseconds()))
+	resp, err := app.Test(req, fiber.TestConfig{Timeout: 10 * time.Second, FailOnTimeout: true})
 	require.NoError(t, err)
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
@@ -458,7 +458,7 @@ func TestRESTFrameworkErrorHandler_EveryErrorIsTheRoutersReply(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			app := fiber.New(fiber.Config{ErrorHandler: restFrameworkErrorHandler(corsFlags, "COSMOSHUB")})
-			app.Get("/*", func(*fiber.Ctx) error { return tc.err })
+			app.Get("/*", func(fiber.Ctx) error { return tc.err })
 			req := httptest.NewRequest(http.MethodGet, "/x", nil)
 			req.Header.Set(fiber.HeaderOrigin, "https://app.example")
 			status, header, body := testApp(t, app, req)
@@ -510,8 +510,7 @@ func TestRESTListener_AnApiTheSpecSwitchesOffIs400(t *testing.T) {
 func TestRESTListener_APathThatCannotBeReadIs400(t *testing.T) {
 	app, calls := cosmosHubRESTApp(t, cosmosHubRESTParser(t, true), common.ConsumerCmdFlags{})
 	req := httptest.NewRequest(http.MethodGet, latestBlockPath, nil)
-	req.URL.RawPath, req.URL.Path = "/cosmos/%zz", "/cosmos/%zz"
-	req.RequestURI = "/cosmos/%zz"
+	req.URL.Opaque = "/cosmos/%zz" // sent as it is: fiber v3's App.Test escapes a Path that is not valid
 	status, header, body := testApp(t, app, req)
 	require.Equal(t, http.StatusBadRequest, status, "body: %s", body)
 	message := requireRESTRouterReply(t, body, header.Get(common.GUID_HEADER_NAME), RouterReplyRequestRefused)

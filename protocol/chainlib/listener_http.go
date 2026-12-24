@@ -11,8 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/gofiber/fiber/v2"
-	"github.com/gofiber/websocket/v2"
+	"github.com/gofiber/fiber/v3"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
@@ -41,14 +40,14 @@ type httpRelayRequest struct {
 // detached headers, the GUID, analytics, the relay, the metric, the masked error envelope and
 // the reply.
 type httpRelaySpec struct {
-	request func(fiberCtx *fiber.Ctx) httpRelayRequest
+	request func(fiberCtx fiber.Ctx) httpRelayRequest
 	// logReceived writes the handler's "request received" line, at debug: relayHTTP calls it only
 	// when debug is enabled.
 	logReceived func(ctx context.Context, guid uint64, msgSeed, dappID string, req httpRelayRequest, headers []pairingtypes.Metadata)
 	// logModule names the in/out lines LogRequestAndResponse writes.
 	logModule string
 	// answerError may answer a relay error before the masked envelope; handled false falls through.
-	answerError func(ctx context.Context, fiberCtx *fiber.Ctx, err error, reply *pairingtypes.RelayReply) (handled bool, sendErr error)
+	answerError func(ctx context.Context, fiberCtx fiber.Ctx, err error, reply *pairingtypes.RelayReply) (handled bool, sendErr error)
 	// refusal answers a request the router declined by one of its own limits (MAG-4577): the
 	// status, the body, the reply text for the failure line, and the headers the reply carries
 	// beside Router-Guid (Router-Write-Outcome on a refused write, MAG-5120); ok false falls through.
@@ -108,7 +107,7 @@ func (spec httpRelaySpec) loggedBody(req httpRelayRequest) string {
 func (apil *chainListenerBase) relayHTTP(spec httpRelaySpec) fiber.Handler {
 	chainID := apil.endpoint.ChainID
 	apiInterface := apil.endpoint.ApiInterface
-	return func(fiberCtx *fiber.Ctx) error {
+	return func(fiberCtx fiber.Ctx) error {
 		fiberCtx.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSONCharsetUTF8)
 		startTime := time.Now()
 		req := spec.request(fiberCtx)
@@ -183,7 +182,7 @@ func (apil *chainListenerBase) relayHTTP(spec httpRelaySpec) fiber.Handler {
 		}
 		apil.logger.LogRequestAndResponse(spec.logModule, false, req.logMethod, req.logPath, loggedRequest, loggedResponse, msgSeed, time.Since(startTime), nil)
 		if relayResult.GetStatusCode() != 0 {
-			fiberCtx.Status(relayResult.StatusCode)
+			setReplyStatus(fiberCtx, relayResult.StatusCode)
 		}
 		replyHeaders, _ := labelUntypedReply(fiberCtx, spec.untypedReplyContentType, reply.GetMetadata(), response)
 		return addHeadersAndSendBytes(fiberCtx, replyHeaders, response)
@@ -287,8 +286,8 @@ func newWSListenerBase(refererData *RefererData, wsSubscriptionManager WSSubscri
 	}
 }
 
-// websocketRoutes registers /ws and /websocket on app and returns the upgrade middleware and the
-// callback, for a listener that also hands a bare-URL upgrade to them. name prefixes the
+// websocketRoutes registers /ws and /websocket on app and returns the handler that serves an upgrade,
+// for a listener that also hands a bare-URL upgrade to it. name prefixes the
 // opened/closed log lines; connectionType is what ParseMsg looks the subscription method up with;
 // failed is how the listener's HTTP handler answers a failed request, which its frames answer by too.
 //
@@ -296,7 +295,7 @@ func newWSListenerBase(refererData *RefererData, wsSubscriptionManager WSSubscri
 // that is not an upgrade is refused: a GET or HEAD the listener serves (Tendermint RPC) with 426
 // Upgrade Required and Upgrade: websocket, since only the upgrade is missing
 // (errWebSocketUpgradeMissing); any other method with 405 and that Allow (errWebSocketUpgradeRequired).
-func (wsl *wsListenerBase) websocketRoutes(ctx context.Context, app *fiber.App, base *chainListenerBase, cmdFlags common.ConsumerCmdFlags, name, connectionType string, allow []string, failed failedRelayShape) (upgrade, callback fiber.Handler) {
+func (wsl *wsListenerBase) websocketRoutes(ctx context.Context, app *fiber.App, base *chainListenerBase, cmdFlags common.ConsumerCmdFlags, name, connectionType string, allow []string, failed failedRelayShape) (serveWebSocket fiber.Handler) {
 	// wsWG.Add must run synchronously inside the request handler so that
 	// app.ShutdownWithContext (which waits for in-flight handlers but stops
 	// tracking hijacked WS connections) is guaranteed to observe the Add
@@ -304,13 +303,14 @@ func (wsl *wsListenerBase) websocketRoutes(ctx context.Context, app *fiber.App, 
 	// would race: the goroutine is scheduled after the connection is hijacked
 	// and may not have called Add by the time Wait sees counter == 0.
 	//
-	// Registered as per-route middleware (not app.Use) so /ws and /websocket
-	// are covered uniformly without depending on fiber's mount-prefix matching.
-	upgrade = func(c *fiber.Ctx) error {
+	// Registered per route (not app.Use) so /ws and /websocket are covered
+	// uniformly without depending on fiber's mount-prefix matching.
+	var callback fiber.Handler
+	serveWebSocket = func(c fiber.Ctx) error {
 		wsl.websocketConnectionLimiter.HandleFiberRateLimitFlags(c)
 		// IsWebSocketUpgrade returns true if the client
 		// requested upgrade to the WebSocket protocol.
-		if !websocket.IsWebSocketUpgrade(c) {
+		if !isWebSocketUpgrade(c) {
 			if (c.Method() == fiber.MethodGet || c.Method() == fiber.MethodHead) && slices.Contains(allow, fiber.MethodGet) {
 				// The listener serves GET, so a 405 whose Allow lists GET would contradict itself: the
 				// request lacks only the upgrade (RFC 9110 section 15.5.22: a 426 names the protocol
@@ -325,7 +325,7 @@ func (wsl *wsListenerBase) websocketRoutes(ctx context.Context, app *fiber.App, 
 		wsl.wsWG.Add(1)
 		wsl.openWebSockets.Add(1)
 		c.Locals("allowed", true)
-		err := c.Next()
+		err := callback(c)
 		// If the upgrade did not succeed (anything other than 101 Switching
 		// Protocols), the websocket goroutine will not run, so balance the Add.
 		if c.Response().StatusCode() != fiber.StatusSwitchingProtocols {
@@ -337,7 +337,7 @@ func (wsl *wsListenerBase) websocketRoutes(ctx context.Context, app *fiber.App, 
 
 	chainID := base.endpoint.ChainID
 	apiInterface := base.endpoint.ApiInterface
-	webSocketCallback := websocket.New(func(websocketConn *websocket.Conn) {
+	webSocketCallback := upgradeToWebSocket(func(websocketConn *clientWebSocket) {
 		defer wsl.wsWG.Done()
 		defer wsl.openWebSockets.Add(-1)
 		canOpenConnection, decreaseIpConnection := wsl.websocketConnectionLimiter.CanOpenConnection(websocketConn)
@@ -373,7 +373,13 @@ func (wsl *wsListenerBase) websocketRoutes(ctx context.Context, app *fiber.App, 
 		consumerWebsocketManager.ListenToMessages(ctx)
 	})
 	callback = constructFiberCallbackWithHeaderAndParameterExtraction(webSocketCallback)
-	app.Get("/ws", upgrade, callback)
-	app.Get("/websocket", upgrade, callback) // catching http://HOST:PORT/1/websocket requests.
-	return upgrade, callback
+	webSocketPath := func(c fiber.Ctx) error {
+		if !pathIsAsSent(c) {
+			return c.Next()
+		}
+		return serveWebSocket(c)
+	}
+	app.Get("/ws", webSocketPath)
+	app.Get("/websocket", webSocketPath) // catching http://HOST:PORT/1/websocket requests.
+	return serveWebSocket
 }
