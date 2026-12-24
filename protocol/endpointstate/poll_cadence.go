@@ -15,6 +15,7 @@ import (
 // Each per-endpoint ChainTracker polls its upstream for the latest block on a FIXED
 // interval of avgBlockTime/divisor (chaintracker.ChainTrackerConfig.FlatPollInterval), capped
 // at one minute (chaintracker.HealthyPollInterval): past the cap a lower divisor relieves nothing.
+// It is never shorter than MinPollInterval, whatever the block time and the divisor give.
 // The built-in divisor is DefaultPollDivisor — two polls per block time. Lowering it to 1
 // halves the tracker's request volume against every upstream, which is the point: on a
 // metered customer node the dedicated poll is pure overhead the moment served traffic is
@@ -23,7 +24,7 @@ import (
 // It is a RATIO, not an absolute interval, on purpose. One process can serve several
 // chains (config/smartrouter_examples/smartrouter_multichain.yml) and each resolves its own
 // average_block_time from its spec, so a single ratio stays chain-relative — 12s/D on
-// Ethereum and 400ms/D on Solana from the same flag. An absolute "--poll-every=6s" would be
+// Ethereum and 2s/D on Optimism from the same flag. An absolute "--poll-every=6s" would be
 // right for one chain and wrong for every other one the process serves.
 const PollDivisorFlagName = "chain-tracker-poll-divisor"
 
@@ -56,10 +57,20 @@ const (
 	MinPollDivisor = 0.25
 
 	// MaxPollDivisor caps how much FASTER than the built-in cadence an operator can poll.
-	// The cap is relative to the chain's own block time, which is the frame that matters:
-	// divisor 8 is 8 polls per block either way, but that is 8 requests per 12s on Ethereum
-	// and 8 per 400ms on Solana.
+	// The cap is relative to the chain's own block time: divisor 8 is 8 requests per 12s on
+	// Ethereum. On a fast chain MinPollInterval is reached first.
 	MaxPollDivisor = 8.0
+
+	// MinPollInterval is the shortest interval a tracker polls at. Without it the interval follows
+	// a chain's block time all the way down: a spec that declares 40ms blocks has every url asked
+	// for its head up to 50 times a second at the default divisor.
+	//
+	// The value comes from the staleness window, which never goes below 2s
+	// (chainstate.StalenessWindow). The longest the traffic gate can hold a real poll off is
+	// worstCaseGapBetweenPolls, five intervals, and at 400ms that is exactly 2s: the longest
+	// interval at which a floored cadence never outruns the window
+	// (warnIfCadenceOutrunsStaleness).
+	MinPollInterval = 400 * time.Millisecond
 )
 
 // resolvePollDivisor validates an operator-supplied divisor, reverting to the built-in
@@ -99,24 +110,17 @@ func resolvePollDivisor(divisor float64, chainID, apiInterface string) float64 {
 }
 
 // resolveFlatPollInterval turns a (already floored) average block time and a validated
-// divisor into the tracker's flat poll interval. averageBlockTime is guaranteed positive by
-// the caller (NewEndpointMonitor floors a zero spec value to DefaultAverageBlockTime), and
-// divisor is guaranteed within [MinPollDivisor, MaxPollDivisor], so the result is always
-// positive. A zero used to switch the tracker to a second, adaptive scheduler (removed in
+// divisor into the tracker's flat poll interval, never shorter than MinPollInterval.
+// averageBlockTime is guaranteed positive by the caller (NewEndpointMonitor floors a zero spec
+// value to DefaultAverageBlockTime), and divisor is guaranteed within
+// [MinPollDivisor, MaxPollDivisor]. A zero used to switch the tracker to a second, adaptive scheduler (removed in
 // MAG-4398); NewChainTracker now floors it to the average block time instead.
 //
 // The division is done in float64 and only then converted: time.Duration(divisor) would
 // truncate every fractional divisor to an integer, turning 0.25 into 0 and the whole
 // expression into a divide-by-zero panic.
 func resolveFlatPollInterval(averageBlockTime time.Duration, divisor float64) time.Duration {
-	interval := time.Duration(float64(averageBlockTime) / divisor)
-	// Defensive: a sub-nanosecond result would round to 0 and re-enable the adaptive scheduler.
-	// Unreachable with the validated bounds above (the smallest is avgBlockTime/8), but the
-	// cost of being wrong here is a silent scheduler swap, so it is not left to reasoning.
-	if interval <= 0 {
-		return averageBlockTime
-	}
-	return interval
+	return max(time.Duration(float64(averageBlockTime)/divisor), MinPollInterval)
 }
 
 // worstCaseGapBetweenPolls is the longest the traffic gate can hold off a real poll at this poll
