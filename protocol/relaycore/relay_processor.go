@@ -991,6 +991,16 @@ func comparedHash(data []byte, compareField string) [32]byte {
 	return sha256.Sum256(canonical)
 }
 
+// comparedHashOf is the hash a stored result is compared by: the one handleResponse computed, or comparedHash
+// where it computed none. ResponseHashComputed tells a hash that was not computed from one that is zero
+// because the reply does not carry the compared field, so such a reply is decoded once.
+func comparedHashOf(result common.RelayResult, compareField string) [32]byte {
+	if result.ResponseHashComputed || result.ResponseHash != ([32]byte{}) {
+		return result.ResponseHash
+	}
+	return comparedHash(result.GetReply().GetData(), compareField)
+}
+
 // meteredNodeError is the node error handleResponse meters for response, with the verdict and the
 // reply it is metered by: the results manager's node error, or, for an attempt that failed with a
 // JSON-RPC 5xx whose answer its sender counts as the same reply inside a 2xx
@@ -1021,6 +1031,7 @@ func (rp *RelayProcessor) handleResponse(response *RelayResponse) {
 		// comparedHash is the shared rule with the responsesCrossValidation
 		// fallback and the straggler classifier.
 		response.RelayResult.ResponseHash = comparedHash(response.RelayResult.GetReply().GetData(), rp.compareField())
+		response.RelayResult.ResponseHashComputed = true
 	}
 
 	nodeError := rp.ResultsManager.SetResponse(response, rp.RelayStateMachine.GetProtocolMessage())
@@ -1452,15 +1463,13 @@ func selectQuorumWinner(guid uint64, countMap map[[32]byte]*resultCount, results
 // tie names no plurality. Only real responses count; nil/empty replies are not agreement on a value, which
 // is why this matches quorumWinner.maxRealCount rather than maxCount. It is a pure function of the results
 // so the header path can describe a failed quorum without the relay processor carrying winner state out.
-// compareField is the request's (CrossValidationParams.CompareField): a reply without that field is in no set.
-func CrossValidationPlurality(results []common.RelayResult, compareField string) (size int, providers []string) {
+// It reads the hashes handleResponse computed, so on a request that compares one field a reply without that
+// field is in no set.
+func CrossValidationPlurality(results []common.RelayResult) (size int, providers []string) {
 	members := make(map[[32]byte][]string)
 	counts := make(map[[32]byte]int)
 	for _, result := range results {
-		hash := result.ResponseHash
-		if hash == [32]byte{} && result.Reply != nil {
-			hash = comparedHash(result.Reply.Data, compareField) // same rule as responsesCrossValidation
-		}
+		hash := comparedHashOf(result, "") // no field: a result that went through handleResponse has its hash
 		if hash == [32]byte{} {
 			continue
 		}
@@ -1513,7 +1522,10 @@ func (rp *RelayProcessor) responsesCrossValidation(results []common.RelayResult,
 
 	compareField := rp.compareField()
 	for idx, result := range results {
-		if compareField != "" && result.ResponseHash == ([32]byte{}) && comparedHash(result.GetReply().GetData(), compareField) == ([32]byte{}) {
+		// The hash handleResponse cached, or the same rule applied now, so the cached and recomputed
+		// hashes agree (MAG-2062).
+		hash := comparedHashOf(result, compareField)
+		if compareField != "" && hash == ([32]byte{}) {
 			// No compared field in this reply, an empty one included: it votes for nothing, not
 			// even for the empty-reply fallback below.
 			utils.FormatDebug("🔍 [Quorum] Response does not carry the compared field",
@@ -1524,16 +1536,6 @@ func (rp *RelayProcessor) responsesCrossValidation(results []common.RelayResult,
 			continue
 		}
 		if result.Reply != nil && result.Reply.Data != nil && isValidResponse(result.Reply.Data) {
-			// Use cached hash if available (set in handleResponse), otherwise compute it
-			// This eliminates redundant SHA256 computation for responses already hashed
-			hash := result.ResponseHash
-			if hash == [32]byte{} {
-				// Fallback: hash not cached (e.g., for old code paths or error cases).
-				// comparedHash is the shared rule with handleResponse, so the
-				// cached and recomputed hashes agree (MAG-2062).
-				hash = comparedHash(result.Reply.Data, compareField)
-			}
-
 			if count, exists := countMap[hash]; exists {
 				count.count++
 				count.groupCounts[quorumGroupOf(result)]++
@@ -1614,6 +1616,16 @@ func (rp *RelayProcessor) responsesCrossValidation(results []common.RelayResult,
 	}
 
 	if !winner.found {
+		if compareField != "" && len(countMap) == 0 && len(results) > 0 {
+			// Nothing was compared: no reply carries the field, so no provider disagreed with another.
+			// Most often the path is mistyped, or the requested object does not exist.
+			return nil, common.CrossValidationReasonCompareFieldMissing, utils.FormatInfo("cross-validation failed: no reply carries the compared field",
+				utils.LogAttr("GUID", rp.guid),
+				utils.LogAttr("compareField", compareField),
+				utils.LogAttr("results", len(results)),
+				utils.LogAttr("agreementThreshold", crossValidationSize),
+				utils.LogAttr("maxParticipants", rp.getMaxParticipants()))
+		}
 		if perGroup {
 			// Per-group mode: either too few groups reached their own internal quorum, or the per-group
 			// winners disagreed across groups (no single hash was corroborated by MinGroups groups). Both

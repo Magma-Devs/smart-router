@@ -561,7 +561,7 @@ func restRouterReplyCases() []restRouterReplyCase {
 		common.CROSS_VALIDATION_HEADER_GROUPS:              " , ",
 	}})
 	_, _, badFieldErr := CrossValidationCompareField(&BaseProtocolMessage{directiveHeaders: map[string]string{common.CROSS_VALIDATION_HEADER_COMPARE_FIELD: "block_id..hash"}})
-	const compareFieldRefused = "The router-cross-validation-compare-field header cannot be used: name one field of the reply by its path, such as result.hash, and send it with router-cross-validation-max-participants and router-cross-validation-agreement-threshold. A batch and a gRPC request cannot use it."
+	const compareFieldRefused = "The router-cross-validation-compare-field header cannot be used: name one field of the reply by its path, such as result.hash on JSON-RPC or block_id.hash on REST, and send it with router-cross-validation-max-participants and router-cross-validation-agreement-threshold. A batch and a gRPC request cannot use it."
 	const groupsRefused = "The router-cross-validation-groups header cannot be used: name at least one provider group, and send it with router-cross-validation-max-participants and router-cross-validation-agreement-threshold."
 	const (
 		noProviders    = "No provider can serve this request."
@@ -594,6 +594,7 @@ func restRouterReplyCases() []restRouterReplyCase {
 		{"cross-validation: too few providers", crossValidation(common.CrossValidationReasonInsufficientCapacity), fmt.Errorf("capacity: %w", routersession.PairingListEmptyError), http.StatusServiceUnavailable, RouterReplyNoProviders, "Not enough providers can serve this request to cross-validate it."},
 		{"cross-validation: too few groups", crossValidation(common.CrossValidationReasonInsufficientGroups), fmt.Errorf("groups: %w", routersession.PairingListEmptyError), http.StatusServiceUnavailable, RouterReplyNoProviders, "Not enough providers can serve this request to cross-validate it."},
 		{"cross-validation: the providers disagreed", crossValidation(common.CrossValidationReasonNoAgreement), errors.New("cross-validation failed: agreement threshold not reached"), http.StatusInternalServerError, RouterReplyNoProviderAnswer, disagreed},
+		{"cross-validation: no reply carries the compared field", crossValidation(common.CrossValidationReasonCompareFieldMissing), errors.New("cross-validation failed: no reply carries the compared field"), http.StatusInternalServerError, RouterReplyNoProviderAnswer, "No provider's reply carries the field named in router-cross-validation-compare-field."},
 		{"cross-validation: agreement without group diversity", crossValidation(common.CrossValidationReasonDiversityUnmet), errors.New("diversity unmet"), http.StatusInternalServerError, RouterReplyNoProviderAnswer, disagreed},
 		{"cross-validation: groups did not reach their quorum", crossValidation(common.CrossValidationReasonGroupQuorumUnmet), errors.New("group quorum unmet"), http.StatusInternalServerError, RouterReplyNoProviderAnswer, disagreed},
 		{"cross-validation: too few answers", crossValidation(common.CrossValidationReasonInsufficientResponses), errors.New("insufficient responses"), http.StatusInternalServerError, RouterReplyNoProviderAnswer, "Too few providers answered to cross-validate this request."},
@@ -697,6 +698,7 @@ func TestRESTRouterReplyFor_NoKnownErrorIsARouterFault(t *testing.T) {
 		common.CrossValidationReasonInsufficientCapacity, common.CrossValidationReasonInsufficientGroups,
 		common.CrossValidationReasonNoAgreement, common.CrossValidationReasonDiversityUnmet,
 		common.CrossValidationReasonGroupQuorumUnmet, common.CrossValidationReasonInsufficientResponses,
+		common.CrossValidationReasonCompareFieldMissing,
 	} {
 		reply := restRouterReplyFor(&common.RelayResult{CrossValidationFailureReason: reason}, errors.New("cross-validation failed"))
 		require.NotEqual(t, RouterReplyRouterFault, reply.code, reason)

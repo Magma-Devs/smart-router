@@ -373,7 +373,8 @@ func CrossValidationGroupsWithoutCrossValidationError() error {
 // CrossValidationCompareField returns the path of the reply field the caller named with
 // router-cross-validation-compare-field: object keys separated by dots, from the top of the reply. present
 // reports whether the header arrived at all. A path the router cannot use, and a request whose reply is not
-// one JSON document (gRPC, a batch), is an error, so the whole reply is never compared in its place unseen.
+// one JSON document (gRPC, a batch), is an error, so the whole reply is never compared in its place unseen. So is a
+// JSON-RPC path outside result, which would compare what every reply holds.
 func CrossValidationCompareField(protocolMessage ProtocolMessage) (field string, present bool, err error) {
 	value, present := protocolMessage.GetDirectiveHeaders()[common.CROSS_VALIDATION_HEADER_COMPARE_FIELD]
 	if !present {
@@ -386,8 +387,16 @@ func CrossValidationCompareField(protocolMessage ProtocolMessage) (field string,
 	if protocolMessage.IsBatch() {
 		return "", true, crossValidationCompareFieldHeaderError("invalid cross-validation compare-field: a batch has no single reply field to compare")
 	}
-	if collection := protocolMessage.GetApiCollection(); collection != nil && collection.CollectionData.ApiInterface == spectypes.APIInterfaceGrpc {
-		return "", true, crossValidationCompareFieldHeaderError("invalid cross-validation compare-field: a gRPC reply has no JSON field to compare")
+	if collection := protocolMessage.GetApiCollection(); collection != nil {
+		switch collection.CollectionData.ApiInterface {
+		case spectypes.APIInterfaceGrpc:
+			return "", true, crossValidationCompareFieldHeaderError("invalid cross-validation compare-field: a gRPC reply has no JSON field to compare")
+		case spectypes.APIInterfaceJsonRPC, spectypes.APIInterfaceTendermintRPC:
+			// The rest of the envelope (jsonrpc, id) is the same in every reply: it would prove nothing.
+			if first, _, _ := strings.Cut(field, "."); first != "result" {
+				return "", true, crossValidationCompareFieldHeaderError("invalid cross-validation compare-field: on JSON-RPC and Tendermint RPC the path starts with result, such as result.hash")
+			}
+		}
 	}
 	return field, true, nil
 }

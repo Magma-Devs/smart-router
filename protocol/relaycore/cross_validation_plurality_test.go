@@ -82,7 +82,7 @@ func TestCrossValidationPlurality(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			size, providers := CrossValidationPlurality(tt.results, "")
+			size, providers := CrossValidationPlurality(tt.results)
 			require.Equal(t, tt.wantSize, size)
 			require.Equal(t, tt.wantProviders, providers)
 		})

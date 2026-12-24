@@ -196,7 +196,7 @@ func restRefusal(err error) (reply restRouterReply, ok bool) {
 		// caller's numbers may be right.
 		return refused("The router-cross-validation-groups header cannot be used: name at least one provider group, and send it with router-cross-validation-max-participants and router-cross-validation-agreement-threshold.")
 	case errors.Is(err, ErrInvalidCrossValidationCompareField):
-		return refused("The router-cross-validation-compare-field header cannot be used: name one field of the reply by its path, such as result.hash, and send it with router-cross-validation-max-participants and router-cross-validation-agreement-threshold. A batch and a gRPC request cannot use it.")
+		return refused("The router-cross-validation-compare-field header cannot be used: name one field of the reply by its path, such as result.hash on JSON-RPC or block_id.hash on REST, and send it with router-cross-validation-max-participants and router-cross-validation-agreement-threshold. A batch and a gRPC request cannot use it.")
 	case errors.Is(err, ErrInvalidCrossValidationHeaders):
 		return refused("The cross-validation headers cannot be used: send router-cross-validation-max-participants and router-cross-validation-agreement-threshold together, as positive integers, the threshold no greater than the participants.")
 	case errors.Is(err, routersession.ProvidersBlockedByCallerError):
@@ -247,6 +247,8 @@ func restRouterReplyFor(relayResult *common.RelayResult, err error) restRouterRe
 			return restRouterReply{status: http.StatusServiceUnavailable, code: RouterReplyNoProviders, message: "Not enough providers can serve this request to cross-validate it."}
 		case common.CrossValidationReasonNoAgreement, common.CrossValidationReasonDiversityUnmet, common.CrossValidationReasonGroupQuorumUnmet:
 			return restRouterReply{status: failedRelayStatus(relayResult), code: RouterReplyNoProviderAnswer, message: "The providers did not agree on an answer."}
+		case common.CrossValidationReasonCompareFieldMissing:
+			return restRouterReply{status: failedRelayStatus(relayResult), code: RouterReplyNoProviderAnswer, message: "No provider's reply carries the field named in router-cross-validation-compare-field."}
 		case common.CrossValidationReasonInsufficientResponses:
 			return restRouterReply{status: failedRelayStatus(relayResult), code: RouterReplyNoProviderAnswer, message: "Too few providers answered to cross-validate this request."}
 		}
