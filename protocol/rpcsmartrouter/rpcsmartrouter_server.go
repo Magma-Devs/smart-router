@@ -5233,9 +5233,11 @@ func (rpcss *RPCSmartRouterServer) recomputeChainStateConsensus() {
 }
 
 // excludedFromConsensus reports whether url's block is left out of the consensus baseline: a url held
-// as head-stalled (MAG-3986), or one verification holds out of rotation (unverifiedVoter, MAG-5134).
+// as head-stalled (MAG-3986), one verification holds out of rotation (unverifiedVoter, MAG-5134), or
+// a WebSocket url polled slowly beside a voting url of its provider (MAG-6734): its reading is fresh
+// for part of each interval only, so its vote would come and go, and the provider has one already.
 func (rpcss *RPCSmartRouterServer) excludedFromConsensus(url string) bool {
-	return rpcss.headStall.isStalled(url) || rpcss.unverifiedVoter(url)
+	return rpcss.headStall.isStalled(url) || rpcss.unverifiedVoter(url) || rpcss.endpointChainTrackerManager.IsSlowPolled(url)
 }
 
 // unverifiedVoters caches the urls verification holds out of rotation, by pairing generation. Read
@@ -5500,12 +5502,15 @@ func (rpcss *RPCSmartRouterServer) runProbeCycle(appender probeQoSAppender, cfg 
 	endpoints := rpcss.sessionManager.GetAllDirectRPCEndpoints()
 	feedPaused := rpcss.qosFeedPaused(startedAt)
 	rpcss.publishChainIdle(startedAt)
+	judged := probeScoredEndpoints(endpoints, rpcss.endpointChainTrackerManager.IsUntrackedByDesign)
 	scored, reEnabled, syncOmitted := runProbeCycleCore(
-		probeScoredEndpoints(endpoints, rpcss.endpointChainTrackerManager.IsUntrackedByDesign),
+		probeScoredEndpoints(judged, rpcss.endpointChainTrackerManager.IsSlowPolled),
 		rpcss.endpointChainTrackerManager.GetObservation,
 		baseline, hasBaseline, syncRef, startedAt, cfg, probeAppenderUnlessIdle(appender, feedPaused),
 		rpcss.sessionManager.RestoreRecoveredProvider,
 	)
+	reEnabled += reEnableSlowPolled(judged, rpcss.endpointChainTrackerManager.IsSlowPolled,
+		rpcss.endpointChainTrackerManager.GetObservation, startedAt, cfg, rpcss.sessionManager.RestoreRecoveredProvider)
 	// MAG-3986: after the re-enable pass, so an endpoint the probe just returned to rotation is
 	// counted as usable by never-empty. While idle it still runs, removing only (MAG-5742).
 	stallAddPaused := rpcss.runHeadStall(endpoints, startedAt)
@@ -5519,12 +5524,37 @@ func (rpcss *RPCSmartRouterServer) runProbeCycle(appender probeQoSAppender, cfg 
 	rpcss.probeStats.recordCycle(startedAt, time.Since(startedAt), scored, reEnabled, syncOmitted, feedPaused, stallAddPaused)
 }
 
+// reEnableSlowPolled is the probe's re-enable pass for the WebSocket urls polled slowly (MAG-6734),
+// which its scored list leaves out. The evidence is the same, distinct successful polls since the
+// url was switched off, except that the block they read is not compared with the baseline: between
+// two slow polls the chain moves past it, and each such cycle would start the count again.
+func reEnableSlowPolled(
+	endpoints []*routersession.EndpointWithDirectConnection,
+	slowPolled func(url string) bool,
+	getObservation func(url string) (endpointstate.EndpointObservation, bool),
+	now time.Time,
+	cfg probing.VerdictConfig,
+	onRecover func(provider string),
+) (reEnabled int) {
+	var slow []*routersession.EndpointWithDirectConnection
+	for _, ep := range endpoints {
+		if ep != nil && ep.Endpoint != nil && slowPolled(ep.Endpoint.NetworkAddress) {
+			slow = append(slow, ep)
+		}
+	}
+	_, reEnabled, _ = runProbeCycleCore(slow, getObservation, 0, false, provideroptimizer.SyncReference{}, now, cfg, nil, onRecover)
+	return reEnabled
+}
+
 // probeScoredEndpoints is the endpoint list the probe cycle judges: all of them except the urls
-// held as not tracked by design (MAG-5349). The probe judges a url by its block polls, and such
-// a url has none, ever, so every cycle would read it as "not alive" and feed its provider
-// availability 0 (or drag a provider that also has tracked urls down by its share). Left out, it
-// counts as neither healthy nor unhealthy — the same treatment a rate-limited url gets — and a
-// provider with no other url sends no probe sample; its score then comes from its relays alone.
+// held as not tracked by design (MAG-5349), and, called again with IsSlowPolled, except the
+// WebSocket urls whose reading is too old to judge them by (MAG-6734).
+//
+// The probe judges a url by its block polls. A url not tracked by design has none, ever, so every
+// cycle would read it as "not alive" and feed its provider availability 0 (or drag a provider that
+// also has tracked urls down by its share). Left out, it counts as neither healthy nor unhealthy —
+// the same treatment a rate-limited url gets — and a provider with no other url sends no probe
+// sample; its score then comes from its relays alone.
 //
 // Nothing is lost on the re-enable side: the probe re-enables only on a successful poll, which
 // this url cannot have. A disabled one returns through the reconnect routine, as before.
@@ -6290,6 +6320,9 @@ func (rpcss *RPCSmartRouterServer) reconcileChainTrackers(ctx context.Context, f
 		created++
 		createdURLs = append(createdURLs, metrics.NodeLogName(ep.ProviderAddress, ep.Endpoint.NetworkAddress))
 	}
+
+	// After the trackers exist: a WebSocket url is polled slowly only beside a url that has one.
+	rpcss.endpointChainTrackerManager.ReviewWebSocketPolls(endpoints)
 
 	switch {
 	case firstPass:

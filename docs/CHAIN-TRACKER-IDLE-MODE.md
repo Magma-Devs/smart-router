@@ -5,6 +5,13 @@ its node for the latest block every `average_block_time / --chain-tracker-poll-d
 block time by default: 6.5 s on Ethereum, 1 s on Base, 0.2 s on Solana), so that when a client
 request arrives the router already knows which node is at the head.
 
+A `ws://` or `wss://` URL is asked every 30 s instead when its provider also lists an HTTP URL that
+has a tracker, on a chain whose own interval is shorter than that. No client request goes to a
+WebSocket URL, and the HTTP URL already reads the head, so these polls only say whether the WebSocket
+URL answers, refuses the router or limits it. The provider's score and the majority vote on the
+chain's height leave such a URL out: its last reading can be 30 s old while nothing is wrong with it.
+A WebSocket URL with no such HTTP URL beside it is polled as any other.
+
 That polling does not depend on traffic. A router that serves nothing still sends the full poll
 volume to every node — on a metered node the customer pays for answers nobody reads. The relay
 traffic gate only helps a busy endpoint (served relays refresh its tip, so its poll is skipped);
