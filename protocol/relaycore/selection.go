@@ -36,6 +36,23 @@ const (
 // scoring uses it to tell an endpoint that ran out of road from one we cut short (MAG-2648).
 const StopReasonProcessingTimeout = "ProcessingTimeout"
 
+// StopReasonNoWindowLeft marks a request that sent no further copy because less than one attempt
+// window of its budget was left. A copy goes out only with its whole attempt window inside the
+// router timeout (MAG-6428), so the retry or hedge the request would have sent next was not sent.
+// The request ends as soon as nothing is in flight, with the best reply so far. A copy still out
+// when the budget ends makes the request stop on ProcessingTimeout instead.
+const StopReasonNoWindowLeft = "NoWindowLeft"
+
+// ErrNoWindowLeft is what the relay path reports to the state machine (UpdateBatch) for an instruction
+// it sent no copy of: by the time the copy could go out, the request's budget had ended or the
+// instruction's SendBy had passed, so less than one attempt window of the router's budget was left,
+// read on the clock for a retry and on the window ticker's schedule for a hedge (MAG-6428). The relay
+// path checks this when it takes the instruction and again where the copy would leave, after the
+// cache lookup and session selection, so a slow step between the two cannot send a copy after its
+// SendBy. The state machine then asks for no further copy, as when it finds no window left itself
+// (StopReasonNoWindowLeft).
+var ErrNoWindowLeft = errors.New("less than one attempt window of the request's budget was left, so no copy was sent")
+
 // StopReasonCallerGone marks a request whose context was cancelled from outside rather than by its
 // own deadline — a websocket or gRPC client that hung up mid-request, or, on a request other than a
 // write, a gRPC client whose own grpc-timeout ran out before the router's processing timeout did

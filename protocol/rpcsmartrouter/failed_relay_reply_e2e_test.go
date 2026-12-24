@@ -542,6 +542,38 @@ func TestFailedRelayReply_BudgetExpiryKeepsTheRequestHeaders_MAG3980(t *testing.
 	require.Equal(t, "true", read.header.Get(common.HEDGE_TRIGGERED_HEADER))
 }
 
+// MAG-6428: a budget of whole attempt windows keeps its last hedge. Through the real JSON-RPC
+// listener, with a 900 ms budget and a 300 ms window, two primaries that never answer and a backup
+// that does: the first copy goes to one primary, the hedge at the first window to the other, and the
+// hedge at the second window to the backup, which answers. That hedge's window ends as the budget
+// ends, so it goes out, and the client gets 200, as on main. Its tick always arrives a moment after the
+// budget's end less one window, and read on the clock that moment declined it: the client got 504.
+func TestFailedRelayReply_ABudgetOfWholeWindowsKeepsItsLastHedge_MAG6428(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	originalTimeout := common.DefaultTimeout
+	common.DefaultTimeout = 3 * failedReplyRelayTimeout
+	t.Cleanup(func() { common.DefaultTimeout = originalTimeout })
+
+	jsonRPC := failedReplyInterfaces()[0]
+	require.Equal(t, "jsonrpc", jsonRPC.name)
+	const answer = `{"jsonrpc":"2.0","id":77,"result":"0x10"}`
+
+	var primaryArrivals atomic.Int32
+	var backupArrivals atomic.Int64
+	send, _ := startFailedReplyRouterWithTiers(t, jsonRPC,
+		[]string{hangingUpstream(t, &primaryArrivals), hangingUpstream(t, &primaryArrivals)},
+		[]string{countingReplyUpstream(t, refusalReply{http.StatusOK, answer}, &backupArrivals)})
+	read := send()
+	require.Equal(t, http.StatusOK, read.status, read.body)
+	require.JSONEq(t, answer, read.body, "the backup's answer")
+	require.EqualValues(t, 2, primaryArrivals.Load(), "both primaries were asked")
+	require.EqualValues(t, 1, backupArrivals.Load(), "the third copy, the hedge whose window ends as the budget ends, went out")
+	require.Equal(t, "2", read.header.Get(common.RETRY_COUNT_HEADER_NAME), "three copies went out")
+	require.Equal(t, "true", read.header.Get(common.HEDGE_TRIGGERED_HEADER))
+}
+
 // MAG-5076: a request the router ends before asking any provider, a pin on a provider it cannot use
 // or a router with no provider at all, still carries the request's headers: Router-Guid, the guid the
 // body names, router-user-request-type, and Router-Relay-Timeout-Applied for the router-relay-timeout

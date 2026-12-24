@@ -977,6 +977,19 @@ recorded from the same count as the `Router-Retries` header, which includes ever
 router sent (MAG-1818), a hedge's losing attempt among them. The retry and hedging families
 therefore overlap, so do not add them together.
 
+A retry or a hedge goes out only with its whole attempt window inside what is left of the request's
+budget (MAG-6428). A retry's window is read on the clock. A hedge's is read on the window schedule:
+a hedge goes out while the window it would leave in ends inside the budget, however late in that
+window its tick arrives or its copy leaves, so the hedge due k windows into the request goes out when
+k + 1 windows fit in the budget. Both are measured on the router's own budget: a gRPC caller's
+earlier deadline ends the request, and no copy goes out after it, but it does not shorten a window.
+The router checks this when it would ask for the copy, and again where the copy would leave, after
+the cache lookup and session selection. A copy it does not send is no attempt:
+these series, the hedge count and `Router-Retries` leave it out, and `relay_end` lists no attempt for
+it. The request then sends nothing more and ends with `stop_reason` `NoWindowLeft`, unless an attempt
+still out when the budget ends makes it `ProcessingTimeout`
+([RELAY-END-EVENT.md](RELAY-END-EVENT.md)).
+
 #### Rate-limit hold-off
 
 Emitted by the [hold-off registry](RATE-LIMIT-HOLDOFF.md) itself, so every consumer path

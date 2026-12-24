@@ -71,10 +71,74 @@ type RelayStateSendInstructions struct {
 	// DecidingAttempt marks the instruction that sends a read's deciding attempt
 	// (DecidingAttemptGate), so the relay path can tell that dispatch from every other one.
 	DecidingAttempt bool
+	// BudgetEnds is when the request's budget ends, the state machine's processing deadline, on
+	// every instruction that sends: the end of the router's own budget, or a gRPC caller's own
+	// deadline when that comes first. A copy goes out only within the router timeout (rulebook Part I
+	// R-Q), and none after the caller's deadline, so the relay path sends none once it has passed
+	// (MAG-6428). Zero when no end is known.
+	BudgetEnds time.Time
+	// SendBy is the last moment the copies of this instruction may go out with their whole attempt
+	// window inside the router's own budget. A copy goes out only with its whole window inside the
+	// router timeout, so the state machine asks for none after it, and the relay path sends none
+	// later: neither when the instruction reaches it late, nor when the copy reaches the point where
+	// it would leave late (ErrNoWindowLeft, MAG-6428).
+	//
+	// For a retry, a send repeated after a dispatch that reached no provider, and a read's deciding
+	// attempt, it is the end of the router's budget less one attempt window (LastSendWithAWindow).
+	// For a hedge it is the end of the last whole attempt window inside that budget, as the window
+	// ticker's schedule counts them (LastHedgeOnTheSchedule): a hedge's fit is decided on the
+	// schedule, not on the moment its tick arrives. Both are measured on the router's own budget,
+	// not on a caller's earlier deadline: that deadline only ends the request (BudgetEnds), and a
+	// copy it cuts counts against no one (common.CallerDeadlinePassed). Zero on the request's first
+	// instruction, whose copies always go out, and when no window is known.
+	SendBy time.Time
 }
 
 func (rssi *RelayStateSendInstructions) IsDone() bool {
 	return rssi.Done || rssi.Err != nil
+}
+
+// BudgetSpent reports whether a budget that ends at ends had ended by now. A zero end never has.
+func BudgetSpent(ends, now time.Time) bool {
+	return !ends.IsZero() && !now.Before(ends)
+}
+
+// WindowFits reports whether a copy sent at now has its whole attempt window inside what is left of
+// the request's budget, sendBy being the last moment it does. A window that ends exactly as the
+// budget ends fits. A zero sendBy always fits.
+func WindowFits(sendBy, now time.Time) bool {
+	return sendBy.IsZero() || !now.After(sendBy)
+}
+
+// LastSendWithAWindow is the last moment a copy can go out with its whole attempt window inside a
+// budget that ends at budgetEnds (RelayStateSendInstructions.SendBy). Zero, so any moment fits, when
+// the end or the window is not known.
+func LastSendWithAWindow(budgetEnds time.Time, window time.Duration) time.Time {
+	if budgetEnds.IsZero() || window <= 0 {
+		return time.Time{}
+	}
+	return budgetEnds.Add(-window)
+}
+
+// LastHedgeOnTheSchedule is the last moment a hedge can go out with its whole attempt window inside
+// a budget of the given length that started at budgetStart, decided on the window ticker's schedule
+// rather than on the moment a tick arrives (RelayStateSendInstructions.SendBy, MAG-6428).
+//
+// The ticker's k-th tick is due k windows after the start, and its copy's window is the (k+1)-th,
+// so that copy fits when (k+1)·window ≤ budget. A tick arrives a moment after it is due, inside the
+// (k+1)-th window, so it arrives at or before the end of the last whole window inside the budget,
+// budgetStart + ⌊budget/window⌋·window, exactly when its copy fits. Read on the clock instead, the
+// copy due as the budget's last whole window opens would never fit: its tick always arrives a moment
+// after the budget's end less one window, so a budget of whole windows lost its last hedge. A tick
+// late by less than one window cannot decline its copy here; one later than that is read as the next
+// window's.
+//
+// Zero, so any moment fits, when the start or the window is not known.
+func LastHedgeOnTheSchedule(budgetStart time.Time, budget, window time.Duration) time.Time {
+	if budgetStart.IsZero() || window <= 0 {
+		return time.Time{}
+	}
+	return budgetStart.Add(budget / window * window)
 }
 
 // RelaySenderInf is what the relay state machine needs from the router that owns it: the

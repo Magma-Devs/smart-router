@@ -3337,7 +3337,53 @@ func (rpcss *RPCSmartRouterServer) ProcessRelaySend(ctx context.Context, protoco
 		utils.LogAttr("GUID", ctx),
 	)
 
-	for task := range relayTaskChannel {
+	taskErr, done := runRelayTasks(ctx, relayTaskChannel, relayProcessor, func(taskCtx context.Context, task relaycore.RelayStateSendInstructions) error {
+		return sendRelayTaskWithConsistencyFallback(
+			taskCtx,
+			stateMachine.GetSelection(),
+			consistencyFallback,
+			relayProcessor.GetUsedProviders(),
+			func() error {
+				return rpcss.sendRelayToEndpoint(taskCtx, task.NumOfProviders, task.RelayState, relayProcessor, consistencyFallback, task.Analytics)
+			},
+		)
+	})
+	if done {
+		if taskErr != nil {
+			tracing.RecordError(span, taskErr)
+		}
+		return relayProcessor, taskErr
+	}
+
+	// shouldn't happen.
+	utils.FormatError("CHANNEL CLOSED UNEXPECTEDLY", nil,
+		utils.LogAttr("GUID", ctx),
+	)
+	return relayProcessor, routerFault{utils.FormatError("ProcessRelaySend channel closed unexpectedly", nil)}
+}
+
+// relayTaskSink is what runRelayTasks tells about the request's tasks: the relay processor.
+type relayTaskSink interface {
+	SetStopReason(reason string)
+	UpdateBatch(err error)
+}
+
+// runRelayTasks carries out the state machine's instructions until it says the request is done, and
+// returns that instruction's error with done set; done is false only if the channel closed first.
+// dispatch sends one instruction's copies, on a context that carries the request's budget
+// (withRequestBudget) and, for the deciding attempt, its mark (withDecidingDispatch); its result goes
+// back to the state machine through the sink's UpdateBatch.
+//
+// A copy goes out only within the router timeout (rulebook Part I R-Q), and only with its whole
+// attempt window inside it (MAG-6428). An instruction can wait here while an earlier dispatch runs,
+// so one that arrives after the budget has ended, or after its SendBy, sends nothing: nothing is taken
+// for it, and the loop reports relaycore.ErrNoWindowLeft for it, as the dispatcher does for a copy
+// that reaches the point where it would leave too late (sendRelayToDirectEndpoints). The state machine
+// then asks for no further copy.
+func runRelayTasks(ctx context.Context, tasks <-chan relaycore.RelayStateSendInstructions, sink relayTaskSink,
+	dispatch func(taskCtx context.Context, task relaycore.RelayStateSendInstructions) error,
+) (taskErr error, done bool) {
+	for task := range tasks {
 		utils.FormatDebug("[RPCSmartRouterServer] task received",
 			utils.LogAttr("is_done", task.IsDone()),
 			utils.LogAttr("has_error", task.Err != nil),
@@ -3347,42 +3393,36 @@ func (rpcss *RPCSmartRouterServer) ProcessRelaySend(ctx context.Context, protoco
 
 		if task.IsDone() {
 			// Hand the state machine's reason to the processor for the request's final line.
-			relayProcessor.SetStopReason(task.StopReason)
-			if task.Err != nil {
-				tracing.RecordError(span, task.Err)
-			}
-			return relayProcessor, task.Err
+			sink.SetStopReason(task.StopReason)
+			return task.Err, true
+		}
+		budget := requestBudget{ends: task.BudgetEnds, sendBy: task.SendBy}
+		if now := time.Now(); budget.noCopyLeavesAt(now) {
+			utils.FormatDebug("[RPCSmartRouterServer] less than one attempt window of the request's budget is left, sending no copy",
+				utils.LogAttr("num_providers", task.NumOfProviders),
+				utils.LogAttr("budget_spent", relaycore.BudgetSpent(budget.ends, now)),
+				utils.LogAttr("GUID", ctx),
+			)
+			sink.UpdateBatch(relaycore.ErrNoWindowLeft)
+			continue
 		}
 		utils.FormatTrace("[RPCSmartRouterServer] ProcessRelaySend - task", utils.LogAttr("GUID", ctx), utils.LogAttr("numOfEndpoints", task.NumOfProviders))
 		// The deciding attempt's dispatch carries its own mark, so no other dispatch of the request
 		// is taken for it (withDecidingDispatch).
-		taskCtx := ctx
+		taskCtx := withRequestBudget(ctx, budget)
 		if task.DecidingAttempt {
-			taskCtx = withDecidingDispatch(ctx)
+			taskCtx = withDecidingDispatch(taskCtx)
 		}
-		err := sendRelayTaskWithConsistencyFallback(
-			taskCtx,
-			stateMachine.GetSelection(),
-			consistencyFallback,
-			relayProcessor.GetUsedProviders(),
-			func() error {
-				return rpcss.sendRelayToEndpoint(taskCtx, task.NumOfProviders, task.RelayState, relayProcessor, consistencyFallback, task.Analytics)
-			},
-		)
+		err := dispatch(taskCtx, task)
 
 		utils.FormatDebug("[RPCSmartRouterServer] updating batch",
 			utils.LogAttr("error", err),
 			utils.LogAttr("GUID", ctx),
 		)
 
-		relayProcessor.UpdateBatch(err)
+		sink.UpdateBatch(err)
 	}
-
-	// shouldn't happen.
-	utils.FormatError("CHANNEL CLOSED UNEXPECTEDLY", nil,
-		utils.LogAttr("GUID", ctx),
-	)
-	return relayProcessor, routerFault{utils.FormatError("ProcessRelaySend channel closed unexpectedly", nil)}
+	return nil, false
 }
 
 // getEarliestBlockHashRequestedFromCacheReply folds the reply's BlocksHashesToHeights into
@@ -4236,6 +4276,27 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 	}
 
 	sessions = validSessions
+
+	// The copies leave here. The relay loop checked the instruction when it took it (runRelayTasks),
+	// but the cache lookup, session selection and the consistency fallback's re-selection have run
+	// since. A copy that would now leave once the request's budget has ended, or after its SendBy, with
+	// less than one attempt window of the router's budget left, is not sent (MAG-6428). Its sessions go
+	// back unused, as on every return between GetSessions and dispatch, so no provider is asked, scored
+	// or listed as an attempt, and the state machine asks for no further copy (relaycore.ErrNoWindowLeft).
+	if now := time.Now(); requestBudgetOf(ctx).noCopyLeavesAt(now) {
+		utils.FormatDebug("less than one attempt window of the request's budget is left where the copy would leave, sending none",
+			utils.LogAttr("num_sessions", len(sessions)),
+			utils.LogAttr("budget_spent", relaycore.BudgetSpent(requestBudgetOf(ctx).ends, now)),
+			utils.LogAttr("GUID", ctx),
+		)
+		rpcss.releaseUndispatchedSessions(ctx, usedProviders, sessions, nil)
+		if selection == relaycore.CrossValidation {
+			// No provider was asked: a cross-validated request sends one instruction, and repeats it
+			// only after a dispatch that reached no provider.
+			relayProcessor.SetCrossValidationQueriedProviders(nil)
+		}
+		return relaycore.ErrNoWindowLeft
+	}
 
 	// Capture the batch number synchronously before launching goroutines so each
 	// relayInnerDirect span can label itself as `relay.attempt = N`. This must happen
