@@ -533,8 +533,8 @@ func TestLayerDErrors_AreNonRetryable(t *testing.T) {
 }
 
 // TestClassifyNodeErrorForRetry_DerivesAllFlagsFromSingleLookup verifies the
-// single-pass helper the consumer hot path uses. Each row asserts all three
-// flags at once because the consumer relies on their mutual consistency —
+// single-pass helper the relay path uses. Each row asserts all three
+// flags at once because the relay path relies on their mutual consistency —
 // IsUnsupportedMethod must always imply IsNonRetryable, and unknown messages
 // must fail open (all flags false → retryable).
 func TestClassifyNodeErrorForRetry_DerivesAllFlagsFromSingleLookup(t *testing.T) {

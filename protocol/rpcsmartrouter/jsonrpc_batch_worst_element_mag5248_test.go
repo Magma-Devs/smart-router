@@ -53,8 +53,8 @@ func batchWorstElementParser(t *testing.T, chainID string) chainlib.ChainParser 
 
 // Rulebook Part IV T18: "A batch of 3; one element fails with a provider fault → The attempt counts as
 // a provider fault" (§3.6: "Each element is read on its own. The worst element decides the attempt's
-// kind"; Part I R-O's acceptance: "Given a 3-element batch with one C5 element, Then it is served as
-// the node sent it (no batch retry, as on main), with Lava-Identified-Node-Error, and never cached").
+// kind"; Part I R-O's acceptance: a 3-element batch with one C5 element is served as the node sent it
+// (no batch retry, as on main), with router-identified-node-error, and never cached).
 // MAG-5248 item 8 and Appendix C row 29, which main's rule broke: "A batch is an error only when every
 // element fails". Before, the two answers masked the fault: the attempt was a clean answer, cacheable,
 // without the node-error header, and the provider took no strike.

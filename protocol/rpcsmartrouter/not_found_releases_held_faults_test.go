@@ -207,7 +207,7 @@ func runHeldFaultOrder(t *testing.T, chainID, request string, tc heldFaultOrder)
 		return server.URL
 	}
 	send, endpoints := startFailedReplyRouterWithEndpoints(t, failedReplyInterface{
-		name: tc.name, chainID: chainID, apiInterface: spectypes.APIInterfaceJsonRPC, parser: lavaSpecWriteParser(chainID, spectypes.APIInterfaceJsonRPC),
+		name: tc.name, chainID: chainID, apiInterface: spectypes.APIInterfaceJsonRPC, parser: bundledSpecWriteParser(chainID, spectypes.APIInterfaceJsonRPC),
 		method: http.MethodPost, path: "/", body: request, jsonRpcShape: true,
 	}, upstream(0), upstream(1), upstream(2))
 

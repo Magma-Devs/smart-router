@@ -38,7 +38,7 @@ func (c ErrorCategory) String() string {
 }
 
 // ErrorSubCategory — finer classification within each category.
-// Subcategories carry behavioral implications that the consumer hot path
+// Subcategories carry behavioral implications that the relay path
 // branches on (retries, CU charging, caching).
 type ErrorSubCategory int
 

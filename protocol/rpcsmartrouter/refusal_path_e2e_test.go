@@ -128,8 +128,8 @@ func TestRefusalPath_ThroughTheRouter_MAG6269(t *testing.T) {
 	}
 }
 
-// t6Interface is the REST chapter's router for T6: reads pinned to S1 with lava-select-provider and
-// no -strict, which keeps failover (Part I change log, 11 Nov). On main that is router-select-provider
+// t6Interface is the REST chapter's router for T6: reads pinned to S1 with the rulebook's pin and no
+// -strict, which keeps failover (Part I change log, 11 Nov). On main that is router-select-provider
 // with router-select-provider-allow-retry: main's router-select-provider is strict without it (ticket
 // 5711), where the rulebook's pin fails over unless -strict; that default is older than this ticket
 // and left alone.
@@ -224,13 +224,13 @@ func TestRefusalPath_RESTT6_MAG6269(t *testing.T) {
 	require.Equal(t, []string{"401", "402", "403"}, statuses, "one event per refusal, the route-not-found body read by its status")
 }
 
-// Part I R-C: "A pinned provider cannot be asked - lava-select-provider or lava-stickiness names a
-// provider with no URL for this route that is not ejected and passed its checks (PROVIDER_UNAVAILABLE)
-// ... the one case where an ejected URL is not asked". S1 refuses everything, its probe included. Read
-// 1 is refused and, the pin not strict, retried on S2 or S3; the probe is refused, so S1 is ejected and
-// its episode escalates once. Reads 2 and 3 pin a provider with no url left in rotation: they get
-// PROVIDER_UNAVAILABLE and never reach S1. One access_refused event for S1's client refusal and one for
-// its probe.
+// Part I R-C: a pinned provider cannot be asked when router-select-provider or router-stickiness names
+// a provider with no URL for this route that is not ejected and passed its checks. The request gets
+// PROVIDER_UNAVAILABLE; it is the one case where an ejected URL is not asked. S1 refuses everything,
+// its probe included. Read 1 is refused and, the pin not strict, retried on S2 or S3; the probe is
+// refused, so S1 is ejected and its episode escalates once. Reads 2 and 3 pin a provider with no url
+// left in rotation: they get PROVIDER_UNAVAILABLE and never reach S1. One access_refused event for S1's
+// client refusal and one for its probe.
 func TestRefusalPath_PinnedToAnEjectedProvider_MAG6269(t *testing.T) {
 	rand.InitRandomSeed()
 	iface := t6Interface(t)

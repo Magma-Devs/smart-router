@@ -23,7 +23,7 @@ var ( // Consumer Side Errors
 	NegativeComputeUnitsAmountError       = errors.New("Tried to subtract to negative compute units amount")
 	ReportAndBlockProviderError           = errors.New("Report and block the provider")
 	BlockProviderError                    = errors.New("Block the provider")
-	SessionOutOfSyncError                 = errors.New("Session went out of sync with the provider") // do no change the name, before also fixing the consumerSessionManager.ts file as it relies on the error message
+	SessionOutOfSyncError                 = errors.New("Session went out of sync with the provider")
 	SendRelayError                        = errors.New("Failed To Send Relay")
 	ContextDoneNoNeedToLockSelectionError = errors.New("Context deadline exceeded while trying to lock selection")
 	BlockEndpointError                    = errors.New("Block the endpoint")

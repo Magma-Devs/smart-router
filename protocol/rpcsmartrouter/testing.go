@@ -204,7 +204,7 @@ func CreateTestRPCSmartRouterCobraCommand() *cobra.Command {
 		},
 	}
 
-	// RPCConsumer command flags (minimal set — no blockchain tx flags)
+	// Command flags
 	cmdTestRPCSmartRouter.Flags().String("chain-id", "", "network chain id")
 	cmdTestRPCSmartRouter.Flags().String("log-level", "info", "log level (debug|info|warn|error)")
 	cmdTestRPCSmartRouter.Flags().Uint(chainproxy.ParallelConnectionsFlag, chainproxy.NumberOfParallelConnections, "parallel connections")

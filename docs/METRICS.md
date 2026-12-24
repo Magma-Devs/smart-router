@@ -77,8 +77,7 @@ name and the `disabled` sentinel live in
 > unconditionally, so `rpc_optimizer_selection_score` is populated on `/metrics`
 > regardless of telemetry config. Remote shipping of these reports now flows through the
 > OTel usage pipeline (`--usage-otel-enabled`), not a dedicated push address. (There is no
-> separate `GET /provider_optimizer_metrics` endpoint; that handler was removed along with
-> the dead consumer metrics manager.)
+> separate `GET /provider_optimizer_metrics` endpoint.)
 
 ### Conventions
 
