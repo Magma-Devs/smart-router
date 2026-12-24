@@ -252,7 +252,7 @@ func TestSourceFailureReason(t *testing.T) {
 	require.Equal(t, specfetcher.ReasonNoSpecParsed, sourceFailureReason(speckeeper.ErrNoSpecParsed))
 }
 
-// Without a bundle, a binary run outside its image, the sources load as they always have: a failed
+// Without a bundle, as the released image runs, the sources load as they always have: a failed
 // one stops the boot, and no source at all can't start.
 func TestSpecCatalog_WithoutABundle(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "no-bundle")

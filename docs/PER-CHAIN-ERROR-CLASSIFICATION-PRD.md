@@ -16,8 +16,8 @@ revision of it. The full reasoning and revision history are in PR #661's commits
 
 **Must-haves 1 and 2 stay in scope** (Omer, 17 Nov 2026): MAG-2673 (Nimrod, in the epic) was to
 deliver the tags, the change log per tag, pinned loading of a tenant's own source and the dashboard
-view of the loaded version; this spec delivers the compatibility file, the bundled commit and the
-loaded-source log and gauge (§6). The router image carries no specs (Nimrod, 8 Dec 2026, MAG-6194;
+view of the loaded version; this spec delivers the compatibility file, the bundle folder (`--bundled-spec-dir`)
+and the loaded-source log and gauge (§6). The router image carries no specs (Nimrod, 8 Dec 2026, MAG-6194;
 §6). MAG-2673 closed on 13 Dec 2026 without the tags or the change log per tag: each deployment
 pins a lava-specs commit with `--use-static-spec`, `smartrouter_spec_source_info` names the commit
 a router loaded, and the pin replaces the release pair, a router release naming one tested spec
@@ -1124,8 +1124,8 @@ there lands; until then they assert main's order with spec rows in place of the 
   boot with no `--use-static-spec`, and a chain whose policy is empty on purpose (`"inherit": false`
   and no rows) while its parents pass show both fallback gauges at 0 and fire no alert, while a
   rejected bundled policy (a test build injects it) fires `sr-spec-policy-fallback` for its chain
-  and every dependant, an opted-out one included (§5.6), and a failed external source fires
-  `sr-spec-source-fallback`.
+  and every dependant, an opted-out one included (§5.6), and a failed external source sets
+  `smartrouter_spec_source_fallback` on a router with a bundle and stops one without.
 - `write_rows` acts only at `all`, only for the chain that declares it (a child doesn't inherit it),
   and `smartrouter_spec_write_rows` reads 1 for that chain and interface and 0 elsewhere; before
   it, the same chain's success row changes no copy's verdict.
@@ -1165,12 +1165,13 @@ the pin moved. A fixed spec ships as a new commit, which restarts its windows.
 Alert rules in smart-router-infrastructure `grafana/alert-rules/smart-router.yaml`, house style
 (`uid`, `title` and `summary` naming `{tenant}`, `for`, `== bool`/`> bool`, `severity` only label,
 description with the first operator action), all `warning`. On infra main (13 Dec 2026) only
-`sr-spec-policy-fallback` is published, and the other two are still to come:
+`sr-spec-policy-fallback` is published and `sr-spec-lock-enforced` is still to come.
+`smartrouter_spec_source_fallback` has no rule: the released image carries no bundle, so a failed
+source stops the router instead of falling back.
 
 | Rule | Expr | For |
 |---|---|---|
 | `sr-spec-policy-fallback` | `max by (cluster, location, router, spec, apiInterface, reason) (smartrouter_spec_policy_fallback{cluster="{tenant}"}) == bool 1` | 10m |
-| `sr-spec-source-fallback` | `max by (cluster, location, router, reason) (smartrouter_spec_source_fallback{cluster="{tenant}"}) == bool 1` | 30m |
 | `sr-spec-lock-enforced` | `max by (cluster, location, router, spec, apiInterface, rule) (smartrouter_spec_lock_enforced{cluster="{tenant}"}) > bool 0` | 0s |
 
 `sr-spec-lock-enforced` reads values, not `increase()`, so load-time enforcement that happens before

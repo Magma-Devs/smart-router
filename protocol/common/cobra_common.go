@@ -227,7 +227,7 @@ type ConsumerCmdFlags struct {
 	RelaysHealthUnhealthyIntervalFlag time.Duration // probe interval while a chain is unhealthy (recovery detection latency)
 	DebugRelays                       bool          // enables debug mode for relays
 	StaticSpecPaths                   []string      // paths to spec sources (files, directories, or remote URLs). Later entries override earlier for same chain ID.
-	BundledSpecDir                    string        // the folder of specs the image bundles (MAG-5601); none there means no bundle
+	BundledSpecDir                    string        // the folder of bundled specs (MAG-5601); none there, as in the released image, means no bundle
 	GitHubToken                       string        // GitHub personal access token for accessing private repositories
 	GitLabToken                       string        // GitLab personal access token for accessing private repositories
 	EpochDuration                     time.Duration // duration of each epoch for time-based epoch system (standalone mode)

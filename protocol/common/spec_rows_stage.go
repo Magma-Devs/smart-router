@@ -16,8 +16,9 @@ import (
 //
 // reads goes on after 7 days of zero read mismatches on the bundled commit, all after 30 days of zero
 // write mismatches (smartrouter_spec_error_rows_mismatch_total); a new bundle or a mismatch restarts
-// the window. Rollback is the previous setting. Whatever the stage, only a policy from the specs the
-// router's image bundles acts (PRD §5.4, invariant 6): a loaded source's rows are counted, never used.
+// the window. Rollback is the previous setting. Whatever the stage, only a policy from a bundle, the
+// folder --bundled-spec-dir names, acts (PRD §5.4, invariant 6): a loaded source's rows are counted,
+// never used. The released image carries no bundle.
 // The family tables stay in code at every stage; they go in the release after all passes its canary.
 
 // SpecRowsStage is the switch's setting.
