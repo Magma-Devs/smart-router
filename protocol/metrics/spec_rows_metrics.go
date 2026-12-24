@@ -52,7 +52,7 @@ func newSpecRowsHitsCounter() *prometheus.CounterVec {
 func newSpecRowsMismatchCounter() *prometheus.CounterVec {
 	return prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "smartrouter_spec_error_rows_mismatch_total",
-		Help: "Node errors on which a chain's spec rows and the router's family rows disagree at the family stage (PRD §7 Step 1, MAG-5606), the switch's criterion (MAG-5609: reads after 7 days with none on reads, writes after 30 days with none on writes). kind=differ: both read the reply, with different verdicts (code_error, spec_error). kind=code_only: a family row read it and no spec row did, counted even when the transport rows give the same final verdict, since the table deletion would lose that coverage. kind=spec_only: a spec row read it and no family row did. row_id is the spec row, \"\" for code_only. scope: read or write.",
+		Help: "Node errors on which a chain's spec rows and the router's family rows disagree at the family stage (PRD §7 Step 1, MAG-5606), the switch's criterion (MAG-5609: reads after 7 days with none on reads, writes after 7 more days with none on writes, each window on one pinned commit). kind=differ: both read the reply, with different verdicts (code_error, spec_error). kind=code_only: a family row read it and no spec row did, counted even when the transport rows give the same final verdict, since the table deletion would lose that coverage. kind=spec_only: a spec row read it and no family row did. row_id is the spec row, \"\" for code_only. scope: read or write.",
 	}, []string{"chain_id", "apiInterface", "kind", "row_id", "code_error", "spec_error", "scope"})
 }
 

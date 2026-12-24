@@ -50,3 +50,18 @@ func TestSetSpecSource_NamesTheSourcesAndEveryFallbackReason(t *testing.T) {
 	disabled.SetSpecSourceInfo("bundled", "/smart-router/specs", "unknown") // metrics off: no panic
 	disabled.SetSpecSourceFallback(testSourceReasons, "not_archive")
 }
+
+// PRD §5.4 (MAG-5609): smartrouter_spec_rows_may_act is 1 when the rows may act and 0 when they are
+// counted only.
+func TestSetSpecRowsMayAct(t *testing.T) {
+	m := &SmartRouterMetricsManager{specRowsMayAct: prometheus.NewGauge(prometheus.GaugeOpts{Name: "t_sr_spec_rows_may_act"})}
+
+	m.SetSpecRowsMayAct(true)
+	require.Equal(t, 1.0, testutil.ToFloat64(m.specRowsMayAct))
+	m.SetSpecRowsMayAct(false)
+	require.Equal(t, 0.0, testutil.ToFloat64(m.specRowsMayAct))
+
+	var unset *SmartRouterMetricsManager
+	require.NotPanics(t, func() { unset.SetSpecRowsMayAct(true) })
+	require.NotPanics(t, func() { (&SmartRouterMetricsManager{}).SetSpecRowsMayAct(true) })
+}

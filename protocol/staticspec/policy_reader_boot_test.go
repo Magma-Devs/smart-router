@@ -15,6 +15,8 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	"github.com/magma-Devs/smart-router/protocol/specvalidate"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	speckeeper "github.com/magma-Devs/smart-router/utils/keeper"
+	"github.com/magma-Devs/smart-router/utils/specfetcher"
 )
 
 func rowIDs(section *spectypes.ErrorsSection) []string {
@@ -27,8 +29,8 @@ func rowIDs(section *spectypes.ErrorsSection) []string {
 
 // The boot registers each chain's effective policy, its imports' rows included (PRD §2.5; MAG-5606).
 // A chain whose section the boot check refuses registers none and runs on the router's own rules, as
-// does a chain with no section anywhere. Load has no bundle, so the policy is counted beside the
-// router's own rows and never acts (PRD §5.4).
+// does a chain with no section anywhere. Load has no bundle and its folder no SPEC_COMMIT, so the
+// policy is counted beside the router's own rows and never acts (PRD §5.4).
 func TestStaticSpecLoadRegistersTheChainsEffectivePolicy(t *testing.T) {
 	t.Cleanup(func() {
 		for _, chainID := range []string{"POLREADCHILD", "POLREADBAD", "POLREADBARE"} {
@@ -44,7 +46,7 @@ func TestStaticSpecLoadRegistersTheChainsEffectivePolicy(t *testing.T) {
 	policy := common.ChainErrorPolicyOf("POLREADCHILD")
 	require.NotNil(t, policy)
 	require.Equal(t, []string{"solana.pol_own", "solana.node_unhealthy"}, rowIDs(policy.Section()), "its own row first, then its import's")
-	require.False(t, policy.Bundled(), "a router without a bundle never acts on its rows")
+	require.False(t, policy.MayAct(), "a source without a SPEC_COMMIT is not pinned: its rows never act")
 	require.Contains(t, policy.OwnVerdicts(), "CHAIN_SOLANA_POL_OWN")
 
 	loadPolicy(t, "POLREADBAD", policySpec("POLREADBAD", "", `{"schema_version": 1, "rows": [{"id": "pol.a", "interface": "jsonrpc", "code": 1, "error": "CHAIN_SOLANA_A", "class": "C6", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}`))
@@ -102,10 +104,11 @@ func TestStaticSpecLoadAnOptedOutChainStillReadsItsImportsShapes(t *testing.T) {
 	require.Equal(t, common.ReplyAnswer, kind)
 }
 
-// Only bundled rows may act (PRD §5.4): a router with a bundle registers every chain's policy as
-// bundled, from the bundled section whatever source its apis came from, so the switch can let it act.
-// A router without one (outside its image) counts its sources' rows and never uses them.
-func TestLoadSpecFromCatalogRegistersABundledPolicyOnlyFromTheBundle(t *testing.T) {
+// Rows may act only when every spec source the router loaded is pinned (PRD §5.4, MAG-5609), a bundle
+// mounted at --bundled-spec-dir included: it is pinned when its SPEC_COMMIT names a commit. A router
+// with a bundle still takes every chain's section from it, whatever source its apis came from.
+// Otherwise it counts the rows and never uses them.
+func TestLoadSpecFromCatalogRegistersAPolicyThatMayActOnlyFromPinnedSources(t *testing.T) {
 	t.Cleanup(func() { common.RegisterChainErrorPolicy("SOLANA", nil) })
 	load := func(bundle string, sources ...string) *common.ChainErrorPolicy {
 		t.Helper()
@@ -120,10 +123,11 @@ func TestLoadSpecFromCatalogRegistersABundledPolicyOnlyFromTheBundle(t *testing.
 
 	bundled := load(solanaBundle(t))
 	require.NotNil(t, bundled)
-	require.True(t, bundled.Bundled(), "the bundle's rows may act")
+	require.True(t, bundled.MayAct(), "a bundle whose SPEC_COMMIT names a commit is pinned")
 	require.Len(t, bundled.Section().Rows, 3)
 
-	// A source whose SOLANA has no rows: its apis load over the bundle, the bundled rows act.
+	// A source whose SOLANA has no rows: its apis load over the bundle and the bundled section is the
+	// chain's, but the source is not pinned, so no row acts.
 	var proposal struct {
 		Proposal struct {
 			Specs []map[string]json.RawMessage `json:"specs"`
@@ -136,15 +140,82 @@ func TestLoadSpecFromCatalogRegistersABundledPolicyOnlyFromTheBundle(t *testing.
 	require.NoError(t, err)
 	overBundle := load(solanaBundle(t), specFolder(t, "", map[string]string{"solana.json": string(rowless)}))
 	require.NotNil(t, overBundle)
-	require.True(t, overBundle.Bundled())
+	require.False(t, overBundle.MayAct(), "an unpinned source over the bundle keeps every row from acting")
 	require.Len(t, overBundle.Section().Rows, 3, "the bundled section, not the source's")
 
-	// No bundle: the source's own rows, counted and never used.
-	source := specFolder(t, "", map[string]string{"solana.json": fixture(t, "../specvalidate/testdata/specs/solana.json")})
-	unbundled := load(filepath.Join(t.TempDir(), "no-bundle"), source)
-	require.NotNil(t, unbundled)
-	require.False(t, unbundled.Bundled(), "a router without a bundle never acts on its rows")
-	require.Len(t, unbundled.Section().Rows, 3)
+	// No bundle and an unpinned source: the source's own rows, counted and never used.
+	noBundle := filepath.Join(t.TempDir(), "no-bundle")
+	solana := fixture(t, "../specvalidate/testdata/specs/solana.json")
+	unpinned := load(noBundle, specFolder(t, "", map[string]string{"solana.json": solana}))
+	require.NotNil(t, unpinned)
+	require.False(t, unpinned.MayAct(), "a folder without a SPEC_COMMIT is not pinned")
+	require.Len(t, unpinned.Section().Rows, 3)
+
+	// No bundle and a pinned folder: its rows may act.
+	pinnedFolder := specFolder(t, catalogTestSourceCommit, map[string]string{"solana.json": solana})
+	pinned := load(noBundle, pinnedFolder)
+	require.NotNil(t, pinned)
+	require.True(t, pinned.MayAct(), "a folder whose SPEC_COMMIT names a commit is pinned")
+	require.Len(t, pinned.Section().Rows, 3)
+
+	// One unpinned source beside a pinned one: none of the rows act.
+	mixed := load(noBundle, pinnedFolder, specFolder(t, "", map[string]string{"other.json": `{"proposal": {"specs": [{"index": "OTHER", "name": "other"}]}}`}))
+	require.NotNil(t, mixed)
+	require.False(t, mixed.MayAct(), "rows act only when every source is pinned")
+}
+
+// PRD §8.3: an unpinned source's rows never act at any stage, and the same rows from a pinned
+// source act from the stage that lets them: a lava-specs URL at a branch or a tag is counted only, the
+// same URL at a full commit acts, and a fork's URL at that commit does not.
+func TestAPinnedSourcesRowsActFromTheStageThatLetsThem(t *testing.T) {
+	t.Cleanup(func() {
+		common.RegisterChainErrorPolicy("SOLANA", nil)
+		common.SetSpecRowsStage(common.SpecRowsStageShadow)
+	})
+	// The repository serves the validator's SOLANA fixture, as the spec loader reads it.
+	served, err := speckeeper.LoadSpecSource(specFolder(t, "", map[string]string{"solana.json": fixture(t, "../specvalidate/testdata/specs/solana.json")}))
+	require.NoError(t, err)
+	replaceRemoteFetch(t, func(context.Context, string, string) (specfetcher.Result, error) {
+		return specfetcher.Result{Specs: served.Specs, Commit: catalogTestSourceCommit}, nil
+	})
+	policyFrom := func(url string) *common.ChainErrorPolicy {
+		t.Helper()
+		catalog, err := LoadSpecCatalog(context.Background(), filepath.Join(t.TempDir(), "no-bundle"), []string{url}, "", "")
+		require.NoError(t, err)
+		parser, err := chainlib.NewChainParser(spectypes.APIInterfaceJsonRPC)
+		require.NoError(t, err)
+		_, err = LoadSpecFromCatalog(parser, catalog, routersession.RPCEndpoint{ChainID: "SOLANA", ApiInterface: spectypes.APIInterfaceJsonRPC})
+		require.NoError(t, err)
+		policy := common.ChainErrorPolicyOf("SOLANA")
+		require.NotNil(t, policy)
+		require.Len(t, policy.Section().Rows, 3, "the source's rows are the chain's policy, acting or not")
+		return policy
+	}
+
+	cases := []struct {
+		url    string
+		mayAct bool
+	}{
+		{"https://github.com/magma-devs/lava-specs", false},
+		{"https://github.com/magma-devs/lava-specs/tree/main/", false},
+		{"https://github.com/magma-devs/lava-specs/tree/v1.8.0/", false},
+		{"https://github.com/someone/lava-specs/tree/" + catalogTestSourceCommit + "/", false},
+		{"https://github.com/magma-devs/lava-specs/tree/" + catalogTestSourceCommit + "/", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.url, func(t *testing.T) {
+			policy := policyFrom(tc.url)
+			require.Equal(t, tc.mayAct, policy.MayAct())
+			for _, stage := range common.SpecRowsStages {
+				common.SetSpecRowsStage(stage)
+				wantRead := tc.mayAct && stage != common.SpecRowsStageShadow
+				wantWrite := tc.mayAct && stage == common.SpecRowsStageAll
+				require.Equal(t, wantRead, policy.ActsOn(false), "a read at stage %s", stage)
+				require.Equal(t, wantWrite, policy.ActsOn(true), "a write at stage %s", stage)
+			}
+			common.SetSpecRowsStage(common.SpecRowsStageShadow)
+		})
+	}
 }
 
 // PRD §5.6 and §8.3, revision 15: a chain with "inherit": false keeps its parents' shapes, so a parent

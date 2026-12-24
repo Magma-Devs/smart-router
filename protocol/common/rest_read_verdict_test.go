@@ -90,7 +90,7 @@ func TestRESTReadVerdict_TheRESTTableIsUnchanged(t *testing.T) {
 
 // A chain opts in to reading its REST reads' 2xx answers as JSON only by declaring plain_text, an
 // empty list included, and a method the list names is exempt (rulebook Part V R-D6, MAG-5254). The
-// opt-in does not wait on the spec rows' stage; like the rows, it comes from the bundled specs only.
+// opt-in does not wait on the spec rows' stage; like the rows, it comes from pinned sources only.
 func TestReadsJSONAnswersOnly_AChainOptsInByDeclaringPlainText(t *testing.T) {
 	const declared, declaredEmpty, silent, loaded = "PLAINTEXTCHAIN", "PLAINTEXTEMPTY", "PLAINTEXTNONE", "PLAINTEXTLOADED"
 	t.Cleanup(func() {
@@ -110,7 +110,7 @@ func TestReadsJSONAnswersOnly_AChainOptsInByDeclaringPlainText(t *testing.T) {
 		require.False(t, ReadsJSONAnswersOnly(declared, "GET /blocks/tip/hash"), "%s: a method the list names", stage)
 		require.True(t, ReadsJSONAnswersOnly(declaredEmpty, "GET /blocks/{height}"), "%s: an empty list is an opt-in", stage)
 		require.False(t, ReadsJSONAnswersOnly(silent, "GET /blocks/{height}"), "%s: a section without plain_text", stage)
-		require.False(t, ReadsJSONAnswersOnly(loaded, "GET /blocks/{height}"), "%s: only the bundled specs opt in", stage)
+		require.False(t, ReadsJSONAnswersOnly(loaded, "GET /blocks/{height}"), "%s: only pinned sources opt in", stage)
 		require.False(t, ReadsJSONAnswersOnly("NOSUCHCHAIN", "GET /blocks/{height}"), "%s: a chain never registered", stage)
 	}
 

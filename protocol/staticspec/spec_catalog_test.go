@@ -68,13 +68,14 @@ func TestSpecCatalog_NoSourceIsTheBundle(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, catalog.Bundled)
 	require.Empty(t, catalog.SourceFallback)
-	require.Equal(t, []SpecSourceInfo{{Kind: SourceKindBundled, Source: bundle, Commit: catalogTestCommit}}, catalog.Sources)
+	require.Equal(t, []SpecSourceInfo{{Kind: SourceKindBundled, Source: bundle, Commit: catalogTestCommit, Pinned: true}}, catalog.Sources)
 	require.Len(t, catalog.Specs["SOLANA"].Errors.Rows, 3)
 }
 
-// A loaded source supplies api definitions only: its errors sections never act, valid or not, and
-// the bundled one does (PRD §5.4). A chain the bundle lacks gets no section of its own.
-func TestSpecCatalog_ASourceSuppliesApiDefinitionsAndTheBundledSectionActs(t *testing.T) {
+// Over a bundle, a loaded source supplies api definitions only: every chain runs on the bundled
+// section, valid or not the source's (PRD §5.4). A chain the bundle lacks gets no section of its own.
+// Whether the bundled section acts is RowsMayAct's: here the source is not pinned, so it doesn't.
+func TestSpecCatalog_ASourceSuppliesApiDefinitionsAndTheBundledSectionIsTheChains(t *testing.T) {
 	bundle := solanaBundle(t)
 	source := specFolder(t, "", map[string]string{
 		"solana.json": `{"proposal": {"specs": [{"index": "SOLANA", "name": "solana from the source", "errors": {"schema_version": 1, "rows": []}}]}}`,
@@ -89,9 +90,10 @@ func TestSpecCatalog_ASourceSuppliesApiDefinitionsAndTheBundledSectionActs(t *te
 	require.Len(t, catalog.Specs["SOLANA"].Errors.Rows, 3, "the bundled section, not the source's empty one")
 	require.Nil(t, catalog.Specs["NEWCHAIN"].Errors, "a chain the bundle lacks runs on no rows of its own")
 	require.Equal(t, []SpecSourceInfo{
-		{Kind: SourceKindBundled, Source: bundle, Commit: catalogTestCommit},
+		{Kind: SourceKindBundled, Source: bundle, Commit: catalogTestCommit, Pinned: true},
 		{Kind: SourceKindFolder, Source: source, Commit: UnknownCommit},
 	}, catalog.Sources, "a folder without SPEC_COMMIT names the commit unknown")
+	require.False(t, catalog.RowsMayAct, "the source is not pinned, so not even the bundled rows act")
 }
 
 // PRD §8.3's bad sources: each falls back to the bundle for every chain, with its reason.
@@ -126,7 +128,7 @@ func TestSpecCatalog_ASourceThatFailsAsAWholeFallsBackToTheBundle(t *testing.T) 
 			catalog, err := LoadSpecCatalog(context.Background(), bundle, []string{source}, "", "")
 			require.NoError(t, err)
 			require.Equal(t, tc.want, catalog.SourceFallback)
-			require.Equal(t, []SpecSourceInfo{{Kind: SourceKindBundled, Source: bundle, Commit: catalogTestCommit}}, catalog.Sources)
+			require.Equal(t, []SpecSourceInfo{{Kind: SourceKindBundled, Source: bundle, Commit: catalogTestCommit, Pinned: true}}, catalog.Sources)
 			require.Len(t, catalog.Specs["SOLANA"].Errors.Rows, 3)
 		})
 	}
@@ -280,4 +282,60 @@ func TestSpecCatalog_ABrokenBundleIsAnError(t *testing.T) {
 	unnamed := specFolder(t, "main", map[string]string{"solana.json": `{"proposal": {"specs": [{"index": "SOLANA"}]}}`})
 	_, err = LoadSpecCatalog(context.Background(), unnamed, nil, "", "")
 	require.ErrorContains(t, err, "names no commit", "a bundle the router can't name")
+}
+
+// PRD §5.4 (MAG-5609): a source is pinned when it is a lava-specs URL at a full commit or a folder
+// whose SPEC_COMMIT names one, a bundle included, and the chains' rows may act only when every source
+// the router loaded is pinned.
+func TestSpecCatalog_RowsMayActOnlyWhenEverySourceIsPinned(t *testing.T) {
+	const (
+		pinnedURL = "https://github.com/magma-devs/lava-specs/tree/" + catalogTestSourceCommit + "/"
+		branchURL = "https://github.com/magma-devs/lava-specs/tree/main/"
+		forkURL   = "https://github.com/someone/lava-specs/tree/" + catalogTestSourceCommit + "/"
+	)
+	replaceRemoteFetch(t, func(context.Context, string, string) (specfetcher.Result, error) {
+		return specfetcher.Result{Specs: map[string]spectypes.Spec{"SOLANA": {Index: "SOLANA"}}, Commit: catalogTestSourceCommit}, nil
+	})
+	spec := map[string]string{"solana.json": `{"proposal": {"specs": [{"index": "SOLANA", "name": "solana"}]}}`}
+	noBundle := filepath.Join(t.TempDir(), "no-bundle")
+	pinnedFolder := specFolder(t, catalogTestSourceCommit, spec)
+	unpinnedFolder := specFolder(t, "", spec)
+
+	cases := []struct {
+		name       string
+		bundle     string
+		sources    []string
+		pinned     []bool // per source, the bundle first where there is one
+		rowsMayAct bool
+	}{
+		{"a bundle whose SPEC_COMMIT names a commit", solanaBundle(t), nil, []bool{true}, true},
+		{"a bundle without one", specFolder(t, "", spec), nil, []bool{false}, false},
+		{"a bundle with an unpinned source over it", solanaBundle(t), []string{branchURL}, []bool{true, false}, false},
+		{"a bundle with a pinned source over it", solanaBundle(t), []string{pinnedURL}, []bool{true, true}, true},
+		{"a lava-specs URL at a full commit", noBundle, []string{pinnedURL}, []bool{true}, true},
+		{"a lava-specs URL at a branch", noBundle, []string{branchURL}, []bool{false}, false},
+		{"a fork's URL at the same commit", noBundle, []string{forkURL}, []bool{false}, false},
+		{"a folder with a SPEC_COMMIT", noBundle, []string{pinnedFolder}, []bool{true}, true},
+		{"a folder without one", noBundle, []string{unpinnedFolder}, []bool{false}, false},
+		{"every source pinned", noBundle, []string{pinnedURL, pinnedFolder}, []bool{true, true}, true},
+		{"one source unpinned", noBundle, []string{pinnedURL, unpinnedFolder}, []bool{true, false}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			catalog, err := LoadSpecCatalog(context.Background(), tc.bundle, tc.sources, "", "")
+			require.NoError(t, err)
+			require.Equal(t, tc.rowsMayAct, catalog.RowsMayAct)
+			var pinned []bool
+			for _, info := range catalog.Sources {
+				pinned = append(pinned, info.Pinned)
+			}
+			require.Equal(t, tc.pinned, pinned)
+		})
+	}
+
+	// Sources that fail as a whole leave the bundle, whose rows act when it names its commit.
+	fellBack, err := LoadSpecCatalog(context.Background(), solanaBundle(t), []string{filepath.Join(t.TempDir(), "nowhere")}, "", "")
+	require.NoError(t, err)
+	require.NotEmpty(t, fellBack.SourceFallback)
+	require.True(t, fellBack.RowsMayAct)
 }

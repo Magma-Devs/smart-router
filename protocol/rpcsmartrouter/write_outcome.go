@@ -623,7 +623,7 @@ func readRESTWriteCopy(reply restWriteReply, rows *restWriteRows) (jsonRPCAnswer
 }
 
 // restWriteRows is a chain's REST write rows, for one write, where they act
-// (common.ChainErrorPolicy.WriteRowsAct): at the switch's stage all, from the bundled specs, on a
+// (common.ChainErrorPolicy.WriteRowsAct): at the switch's stage all, from pinned sources, on a
 // chain whose write_rows names REST.
 type restWriteRows struct {
 	policy *common.ChainErrorPolicy
