@@ -62,12 +62,19 @@ const identityKeyBlock = int64(0)
 // object's block is within the finalization distance, the finalized store after that
 // (byHashFinalized), or the temp store for byHashHold (byHashKeepFor). The method check is load-bearing: eth_blockNumber and eth_gasPrice
 // also parse to LATEST by default, and their answers change every block.
+//
+// A starknet_getEvents request that starts at a fixed block is the one other case: only its
+// settled pages are written (starknetEventsPageSettled), so an entry under its key never changes.
 func identityKeyed(protocolMessage chainlib.ProtocolMessage) bool {
 	reqBlock, _ := protocolMessage.RequestedBlock()
 	if reqBlock != spectypes.LATEST_BLOCK || !protocolMessage.GetUsedDefaultValue() {
 		return false
 	}
 	method := protocolMessage.GetApi().Name
+	if method == starknetEventsMethod {
+		_, fixed := starknetEventsStart(protocolMessage)
+		return fixed
+	}
 	_, byHash := evmByHashMethods[method]
 	return byHash || heldByHash(method)
 }

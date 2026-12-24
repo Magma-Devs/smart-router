@@ -6794,7 +6794,11 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 	// a stale or too-high head here would falsely finalize a mutable block into the long-TTL store.
 	finalized := isFinalizedForCacheWrite(requestedBlock, latestBlock, int64(rpcss.getLatestBlock()), int64(blockDistanceForFinalizedData))
 	byHash := identityKeyed(protocolMessage)
-	if byHash {
+	eventsPage := byHash && apiName == starknetEventsMethod
+	if eventsPage {
+		start, _ := starknetEventsStart(protocolMessage)
+		finalized = starknetEventsPageSettled(relayResult.Reply.Data, start, int64(rpcss.getLatestBlock()), int64(blockDistanceForFinalizedData))
+	} else if byHash {
 		// The object's own block decides the store, re-read from the response rather than
 		// taken from Reply.LatestBlock: a reply that carried no block (a pending
 		// transaction answers null) is stamped downstream with the endpoint's observed
@@ -6816,6 +6820,18 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 	if finalized {
 		path, finalValue := rpcss.chainParser.FinalityField()
 		finalized = replyAllowsFinal(relayResult.Reply.Data, path, finalValue)
+	}
+	// Nothing at the lookup says how old an identity-keyed entry is, so a page of events that can
+	// still change is not written at all: a caller that already saw a newer block would be served
+	// a page without that block's events.
+	if eventsPage && !finalized {
+		utils.FormatDebug("cache write skipped: a page of events that can still change",
+			utils.LogAttr("chainId", chainId),
+			utils.LogAttr("api", apiName),
+			utils.LogAttr("GUID", ctx),
+		)
+		rpcss.cacheWriteSkipped(protocolMessage, relayResult, common.CacheWriteSkipUnsettledPage)
+		return
 	}
 
 	// Convert LATEST_BLOCK to the concrete block the cache key carries. This MUST be the

@@ -104,8 +104,9 @@ var CacheLookupResults = []string{
 // smartrouter_cache_lookup_results_total and smartrouter_cache_writes_total, and relay_end's
 // cache.key_kind. A closed enum.
 const (
-	// CacheKeyIdentity: the request names an object by its hash, and the entry lives under one
-	// constant key whatever the chain tip is.
+	// CacheKeyIdentity: the request names an object by its hash, or asks for a page of Starknet
+	// events from a fixed block, and the entry lives under one constant key whatever the chain tip
+	// is.
 	CacheKeyIdentity = "identity"
 	// CacheKeyFinalBlock: the request names a block number the router's tip puts past the
 	// chain's finalization distance.
@@ -153,6 +154,7 @@ const (
 	CacheWriteSkipNoAnswerForBlock   = "no_answer_for_block"
 	CacheWriteSkipGraphQLNotClean    = "graphql_not_clean"
 	CacheWriteSkipKeyError           = "key_error"
+	CacheWriteSkipUnsettledPage      = "unsettled_page"
 	CacheWriteSkipNoTip              = "no_tip"
 	CacheWriteSkipOlderThanTip       = "older_than_tip"
 	CacheWriteSkipBlockTag           = "block_tag"
@@ -165,7 +167,8 @@ var CacheWriteSkipReasons = []string{
 	CacheWriteSkipFailedBatchElement, CacheWriteSkipNotFoundAnswer, CacheWriteSkipNeverCachedAnswer,
 	CacheWriteSkipNoReply, CacheWriteSkipNoBlock, CacheWriteSkipStatus, CacheWriteSkipSize,
 	CacheWriteSkipEmptyResult, CacheWriteSkipNoAnswerForBlock, CacheWriteSkipGraphQLNotClean,
-	CacheWriteSkipKeyError, CacheWriteSkipNoTip, CacheWriteSkipOlderThanTip, CacheWriteSkipBlockTag,
+	CacheWriteSkipKeyError, CacheWriteSkipUnsettledPage, CacheWriteSkipNoTip, CacheWriteSkipOlderThanTip,
+	CacheWriteSkipBlockTag,
 }
 
 // CacheWriteDecision is what the router decided about writing one reply to its cache. The zero

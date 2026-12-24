@@ -1174,7 +1174,7 @@ A lookup cannot tell an entry that expired from one that was evicted or never wr
 
 | `key` | Filed under | What it means for the hit rate |
 | --- | --- | --- |
-| `identity` | Nothing more. The request names its object by hash: a transaction, a receipt, a block by hash, a block's trace by hash. | The entry is found whatever the tip is. |
+| `identity` | Nothing more. The request names its object by hash: a transaction, a receipt, a block by hash, a block's trace by hash. Or it asks for a page of Starknet events (`starknet_getEvents`) that starts at a fixed block: the filter starts at a block number, a block hash or the chain's first block, and the request carries no `continuation_token` or one that resumes at the start of a block (`<block>-0`). | The entry is found whatever the tip is. |
 | `final_block` | The numbered block the request names, which is final by the router's own tip. | The entry is found until it expires. |
 | `recent_block` | A numbered block that is not final by that tip, or any numbered block while the router knows no tip. | The entry is found for the short lifetime. |
 | `latest` | The chain tip the router knew when it parsed the request. | The entry is found only by requests parsed at the same tip: every new block starts over. |
@@ -1209,6 +1209,7 @@ tested in this order and the first that applies is the reason.
 | `no_answer_for_block` | its body answers nothing (`null`, `{}`, an error document) for a block at or below the router's tip. |
 | `graphql_not_clean` | it is a GraphQL reply with an error, or with a root field that is `null` or an empty list. |
 | `key_error` | the request's cache hash could not be computed. |
+| `unsettled_page` | it is a page of Starknet events (`starknet_getEvents`) that can still change: it carries no `continuation_token`, or one that names no final block, or an event that is above that block, before the page's start, or without a `block_hash`, which is how a node writes an event of a block it is still building. |
 | `no_tip` | the request reads `latest` and the router knew no chain tip to file the entry under. |
 | `older_than_tip` | the request reads `latest` and the answer is about a block older than the tip the entry would be filed under: the node that answered is behind the router, or the answer carries its own older block, as a log query's first log does. |
 | `block_tag` | the request names a block tag other than `latest`. |
@@ -1263,8 +1264,8 @@ For one method, on a router run with `--additional-cache-metrics`, in this order
 ##### How many series
 
 With `--additional-cache-metrics` the five families above hold one series per method and value
-seen. The most one method of one listener can reach is 87: 10 for writes (5 kinds of key × 2 stores), 45 for lookups (5 kinds × 9
-results), 9 bypass reasons, 22 skip reasons and 1 for in-flight misses
+seen. The most one method of one listener can reach is 88: 10 for writes (5 kinds of key × 2 stores), 45 for lookups (5 kinds × 9
+results), 9 bypass reasons, 23 skip reasons and 1 for in-flight misses
 (`TestCacheDecisionSeries_AreBoundedByTheEnums`). A method reaches few of them, because the kind of
 key follows from the request: a read by number moves between `final_block`, `recent_block` and
 `latest`, and a read by hash stays on `identity`. The six requests of
@@ -1272,7 +1273,7 @@ key follows from the request: a read by number moves between `final_block`, `rec
 11 series. `method` is the bounded label the other cache families carry. On the RESP backend the
 flag adds 7 series more per router: 2 stores on each of the two byte counters and 3 lifetimes.
 
-Without the flag a method of a listener holds at most one of the 87,
+Without the flag a method of a listener holds at most one of the 88,
 `smartrouter_cache_write_skipped_total{reason="size"}`, and the RESP backend none of the 7.
 
 > **Migration note (secondary-cache release).** These series previously had no
