@@ -308,7 +308,7 @@ func relayEndCrossValidationOf(processor *relaycore.RelayProcessor, result *comm
 	if processor.GetSelection() != relaycore.CrossValidation || params == nil {
 		return nil
 	}
-	mostAgreeing, _ := relaycore.CrossValidationPlurality(successes, params.CompareField)
+	mostAgreeing, _ := relaycore.CrossValidationPlurality(successes)
 	cv := &relayEndCrossValidation{
 		agreementThreshold: params.AgreementThreshold,
 		maxParticipants:    params.MaxParticipants,
@@ -1110,7 +1110,7 @@ func relayEndErrorCode(cause error, result *common.RelayResult, attempts relayEn
 		switch result.CrossValidationFailureReason {
 		case common.CrossValidationReasonInsufficientCapacity, common.CrossValidationReasonInsufficientGroups:
 			return common.RouterErrorInsufficientProviders.Name
-		case common.CrossValidationReasonNoAgreement, common.CrossValidationReasonDiversityUnmet, common.CrossValidationReasonGroupQuorumUnmet:
+		case common.CrossValidationReasonNoAgreement, common.CrossValidationReasonDiversityUnmet, common.CrossValidationReasonGroupQuorumUnmet, common.CrossValidationReasonCompareFieldMissing:
 			return common.RouterErrorHashConsensusError.Name
 		}
 	}

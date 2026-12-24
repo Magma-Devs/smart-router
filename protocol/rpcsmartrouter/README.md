@@ -253,6 +253,7 @@ mean responses came back but didn't agree — a retry against a different set *m
 - `insufficient-responses` — fewer successful responses than the threshold.
 - `diversity-unmet` — a quorum agreed but did not span `min-groups` groups.
 - `group-quorum-unmet` — (per-group mode) too few groups reached their own internal quorum, or the per-group winners disagreed.
+- `compare-field-missing` — the request compares one field and no reply carries it. Check the path in `router-cross-validation-compare-field` first: a retry does not help a mistyped one.
 
 **Request-time (structural)** reasons mean the candidate set could not even be assembled, so the
 client should fall back. A retry against the same router helps only once the set can be assembled:

@@ -681,7 +681,7 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 	// without touching the existing series' label sets. Covers both quorum-time and request-time fail-fast.
 	m.crossValidationFailuresTotalMetric = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "smartrouter_cross_validation_failures_total",
-		Help: "Cross-validation failures by reason (CrossValidationReason* enum: insufficient-responses, no-agreement, diversity-unmet, group-quorum-unmet, insufficient-capacity, insufficient-groups). Bounded — the reason set is a closed enum.",
+		Help: "Cross-validation failures by reason (CrossValidationReason* enum: insufficient-responses, no-agreement, diversity-unmet, group-quorum-unmet, compare-field-missing, insufficient-capacity, insufficient-groups). Bounded — the reason set is a closed enum.",
 	}, []string{"spec", "apiInterface", "method", "reason"}))
 	// Straggler outcomes (MAG-2187): providers that were still in flight at the quorum early-exit reply
 	// (surfaced in the pending-providers header) and how their late response resolved against the reached

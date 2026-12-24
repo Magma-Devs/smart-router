@@ -1003,8 +1003,18 @@ func providersMissingFrom(configured, verified map[string][]string) []string {
 // fallback keeps the zero-hash sentinel, and there is no real content consensus to diverge FROM
 // (comparing substantive responses against it would flag every real responder as an outlier when
 // the empty-reply majority is the anomaly).
+//
+// Whether one reply's dissent qualifies also depends on that reply: see crossValidationLacksComparedField.
 func crossValidationMismatchEligible(deterministic bool, consensusHash [32]byte) bool {
 	return deterministic && consensusHash != ([32]byte{})
+}
+
+// crossValidationLacksComparedField reports whether a request compared one field and this reply does not
+// carry it (a zero hash, relaycore's comparedHash). Such a reply is not among the agreeing, and it is not a
+// mismatch either: it shows no other value, and a caller may name a field some honest providers leave out
+// (MAG-6645). The reply-time outlier path and the straggler path both ask this.
+func crossValidationLacksComparedField(compareField string, responseHash [32]byte) bool {
+	return compareField != "" && responseHash == ([32]byte{})
 }
 
 // crossValidationResultAgrees holds one successful result to the consensus: by agrees when the
@@ -1033,13 +1043,16 @@ func crossValidationAgreesWith(relayProcessor interface {
 // skipped.
 //
 // agrees is the rule a result is held to against the consensus (RelayProcessor.CrossValidationAgrees);
-// nil compares the response hashes.
-func crossValidationSuccessOutliers(successResults []common.RelayResult, consensusHash [32]byte, cvSuccess, deterministic bool, agrees func(common.RelayResult) bool) []common.RelayResult {
+// nil compares the response hashes. compareField is the request's (CrossValidationParams.CompareField).
+func crossValidationSuccessOutliers(successResults []common.RelayResult, consensusHash [32]byte, compareField string, cvSuccess, deterministic bool, agrees func(common.RelayResult) bool) []common.RelayResult {
 	if !cvSuccess || !crossValidationMismatchEligible(deterministic, consensusHash) {
 		return nil
 	}
 	var outliers []common.RelayResult
 	for _, result := range successResults {
+		if crossValidationLacksComparedField(compareField, result.ResponseHash) {
+			continue
+		}
 		if result.ProviderInfo.ProviderAddress != "" && !crossValidationResultAgrees(agrees, consensusHash, result) {
 			outliers = append(outliers, result)
 		}
@@ -8405,7 +8418,7 @@ func (rpcss *RPCSmartRouterServer) watchCrossValidationStragglers(ctx context.Co
 	// and dedup across stragglers. Written on this goroutine before the watcher starts, then read
 	// only from the single watcher goroutine (record runs there) — no lock needed.
 	emittedMismatchGroups := map[string]struct{}{}
-	for _, outlier := range crossValidationSuccessOutliers(successResults, consensusHash, true, deterministic, agrees) {
+	for _, outlier := range crossValidationSuccessOutliers(successResults, consensusHash, cvParams.CompareField, true, deterministic, agrees) {
 		group := outlier.ProviderInfo.ProviderGroup
 		if group == "" {
 			group = common.DefaultProviderGroup
@@ -8431,7 +8444,8 @@ func (rpcss *RPCSmartRouterServer) watchCrossValidationStragglers(ctx context.Co
 		// reply-time outlier path — see crossValidationMismatchEligible — plus the once-per-distinct-
 		// group-per-request dedup this closure carries across stragglers.
 		mismatchCounted := false
-		if straggler.Outcome == common.CrossValidationStragglerOutcomeDisagreed && crossValidationMismatchEligible(deterministic, consensusHash) {
+		if straggler.Outcome == common.CrossValidationStragglerOutcomeDisagreed && crossValidationMismatchEligible(deterministic, consensusHash) &&
+			!crossValidationLacksComparedField(cvParams.CompareField, straggler.ResponseHash) {
 			if _, counted := emittedMismatchGroups[group]; !counted {
 				emittedMismatchGroups[group] = struct{}{}
 				// The flag means the counter MOVED, so it stays false on a fixture with no metrics
@@ -8571,7 +8585,7 @@ func (rpcss *RPCSmartRouterServer) appendHeadersToRelayResult(ctx context.Contex
 				agreeingProvidersList, disagreeingProvidersList,
 			)
 			// Bounded by-reason breakdown for a quorum-time failure (no-agreement / diversity-unmet /
-			// group-quorum-unmet / insufficient-responses). The reason rides on the minimal failure result;
+			// compare-field-missing / group-quorum-unmet / insufficient-responses). The reason rides on the minimal failure result;
 			// it is "" on success, where SetCrossValidationFailureMetric is a no-op. The request-time
 			// structural fail-fast emits its own reason via crossValidationFailFast (the two paths are
 			// mutually exclusive).
@@ -8588,6 +8602,10 @@ func (rpcss *RPCSmartRouterServer) appendHeadersToRelayResult(ctx context.Contex
 		// no-agreement, diversity-unmet and insufficient-responses are NOT content outliers (they belong to
 		// the structured failure signal), and non-deterministic methods legitimately differ.
 		deterministic := protocolMessage.GetApi() != nil && protocolMessage.GetApi().Category.Deterministic
+		var compareField string // the one field the request compares, "" for the whole reply (MAG-6645)
+		if cvParams != nil {
+			compareField = cvParams.CompareField
+		}
 		var consensusHash [32]byte
 		if relayResult != nil {
 			consensusHash = relayResult.ResponseHash
@@ -8598,7 +8616,7 @@ func (rpcss *RPCSmartRouterServer) appendHeadersToRelayResult(ctx context.Contex
 			rpcss.smartRouterEndpointMetrics.SetCrossValidationContainedAgreementMetric(rpcss.listenEndpoint.ChainID, rpcss.listenEndpoint.ApiInterface, apiName)
 		}
 		agrees := crossValidationAgreesWith(relayProcessor, consensusHash)
-		successOutliers := crossValidationSuccessOutliers(successResults, consensusHash, cvSuccess, deterministic, agrees)
+		successOutliers := crossValidationSuccessOutliers(successResults, consensusHash, compareField, cvSuccess, deterministic, agrees)
 		// listenEndpoint is still required — it is where the chain identity comes from, and both the
 		// metric labels and the self-describing debug row are meaningless without it. The metrics
 		// manager is NOT required: a router that cannot count the dissent can still record it.
@@ -8658,10 +8676,6 @@ func (rpcss *RPCSmartRouterServer) appendHeadersToRelayResult(ctx context.Contex
 		})
 
 		// Name the one field that was compared: the rest of the reply is one provider's word (MAG-6645).
-		var compareField string
-		if cvParams != nil {
-			compareField = cvParams.CompareField
-		}
 		if compareField != "" {
 			metadataReply = append(metadataReply, pairingtypes.Metadata{
 				Name:  common.CROSS_VALIDATION_COMPARED_FIELD_HEADER,
@@ -8715,7 +8729,7 @@ func (rpcss *RPCSmartRouterServer) appendHeadersToRelayResult(ctx context.Contex
 		// are where a client finds who the odd one out was. Computed from the received results, never
 		// the queried set, so a pending provider can never appear in the plurality.
 		if !cvSuccess {
-			pluralitySize, pluralityProviders := relaycore.CrossValidationPlurality(successResults, compareField)
+			pluralitySize, pluralityProviders := relaycore.CrossValidationPlurality(successResults)
 			metadataReply = append(metadataReply,
 				pairingtypes.Metadata{
 					Name:  common.CROSS_VALIDATION_PLURALITY_SIZE_HEADER,

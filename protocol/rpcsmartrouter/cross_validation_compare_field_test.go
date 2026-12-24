@@ -5,11 +5,13 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
 	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
@@ -120,6 +122,17 @@ func TestCompareField_StateMachine(t *testing.T) {
 		}
 	})
 
+	t.Run("on JSON-RPC a path outside result is refused: it would compare what every reply holds", func(t *testing.T) {
+		for _, bad := range []string{"jsonrpc", "id", "hash", "results.hash"} {
+			_, smErr := machine(read, numbers(bad), nil)
+			require.ErrorIs(t, smErr, chainlib.ErrInvalidCrossValidationCompareField, bad)
+			requireRouterSentence(t, smErr, "invalid cross-validation compare-field: on JSON-RPC and Tendermint RPC the path starts with result, such as result.hash")
+		}
+		sm, smErr := machine(read, numbers("result"), nil)
+		require.NoError(t, smErr)
+		require.Equal(t, "result", sm.GetCrossValidationParams().CompareField)
+	})
+
 	t.Run("a batch is refused", func(t *testing.T) {
 		_, smErr := machine("["+read+","+read+"]", numbers("result.hash"), nil)
 		require.ErrorIs(t, smErr, chainlib.ErrInvalidCrossValidationCompareField)
@@ -225,4 +238,101 @@ func TestCompareField_EndToEnd(t *testing.T) {
 		_, named := header(result, common.CROSS_VALIDATION_COMPARED_FIELD_HEADER)
 		require.False(t, named)
 	})
+}
+
+// TestCompareField_ThirdProviderEndToEnd sends a request to three real upstreams, two of which agree on the
+// field, and reads how the third is reported: as an answer beside the others, and as one that lands after
+// the reply. Only a reply that holds another value is a mismatch.
+func TestCompareField_ThirdProviderEndToEnd(t *testing.T) {
+	const block = `{"jsonrpc":"2.0","id":1,"result":{"hash":"0x150c","size":"0xf6d7"}}`
+	guid := uint64(6_645_100)
+	for name, tc := range map[string]struct {
+		third    string
+		outcome  string
+		mismatch float64
+	}{
+		"the same field in a different reply": {`{"jsonrpc":"2.0","id":1,"result":{"hash":"0x150c","size":"0xf6d6"}}`, common.CrossValidationStragglerOutcomeAgreed, 0},
+		"no field":                            {`{"jsonrpc":"2.0","id":1,"result":{"size":"0xf6d7"}}`, common.CrossValidationStragglerOutcomeDisagreed, 0},
+		"another value":                       {`{"jsonrpc":"2.0","id":1,"result":{"hash":"0xbad0","size":"0xf6d7"}}`, common.CrossValidationStragglerOutcomeDisagreed, 1},
+	} {
+		for _, late := range []bool{false, true} {
+			guid++
+			t.Run(name+map[bool]string{false: ", beside the others", true: ", late"}[late], func(t *testing.T) {
+				getRecords := observeCrossValidationRecords(t)
+				// The third answers last when it is late. Otherwise the agreeing two wait for it.
+				quorumDelay, thirdDelay := 300*time.Millisecond, time.Duration(0)
+				if late {
+					quorumDelay, thirdDelay = 0, 300*time.Millisecond
+				}
+				server, _ := newGroupsServer(t, map[string]http.HandlerFunc{
+					"own-1": relayEndReply(http.StatusOK, block, quorumDelay), "own-2": relayEndReply(http.StatusOK, block, quorumDelay),
+					"out-1": relayEndReply(http.StatusOK, tc.third, thirdDelay), "out-2": relayEndReply(http.StatusOK, block, quorumDelay),
+					"plain": relayEndReply(http.StatusOK, block, quorumDelay),
+				})
+				server.smartRouterEndpointMetrics = metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{})
+				mismatches := func() float64 {
+					return gatherCounter(t, "smartrouter_cross_validation_mismatch_total", map[string]string{"method": "eth_getBalance"})
+				}
+				stragglers := func() float64 {
+					return gatherCounter(t, "smartrouter_cross_validation_straggler_total", map[string]string{"method": "eth_getBalance", "outcome": tc.outcome})
+				}
+				mismatchesBefore, stragglersBefore := mismatches(), stragglers()
+
+				// All five primaries are asked, so out-1 always is. Late, any four agree; beside the
+				// others, four are needed, so the reply waits for the slow ones and out-1 is in.
+				headers := append(groupsRequest(5, 4, ""), pairingtypes.Metadata{Name: common.CROSS_VALIDATION_HEADER_COMPARE_FIELD, Value: "result.hash"})
+				result, err := sendRelayEnd(t, server, guid, relayEndShortWait, "", relayEndRead, headers...)
+				require.NoError(t, err)
+				pending, _ := replyHeader(result.Reply.Metadata, common.CROSS_VALIDATION_PENDING_PROVIDERS_HEADER)
+				if late {
+					require.Equal(t, "out-1", pending)
+				} else {
+					require.NotContains(t, pending, "out-1")
+				}
+
+				// The record is written once every provider is accounted for.
+				require.Eventually(t, func() bool { return len(getRecords()) == 1 }, 5*time.Second, 10*time.Millisecond)
+				var outcome string
+				for _, endpoint := range getRecords()[0].Endpoints {
+					if endpoint.ProviderAddress == "out-1" {
+						outcome = endpoint.Outcome
+					}
+				}
+				require.Equal(t, tc.outcome, outcome)
+				require.Equal(t, mismatchesBefore+tc.mismatch, mismatches())
+				if late {
+					require.Equal(t, stragglersBefore+1, stragglers())
+				}
+			})
+		}
+	}
+}
+
+// TestCompareField_NoReplyHasTheField: the caller, the record and relay_end all say that the field was
+// missing and that nothing agreed.
+func TestCompareField_NoReplyHasTheField(t *testing.T) {
+	const guid = 6_645_200
+	read, getRecords := captureRelayEnds(t), observeCrossValidationRecords(t)
+	reply := relayEndReply(http.StatusOK, `{"jsonrpc":"2.0","id":1,"result":{"hash":"0x150c"}}`, 0)
+	server, _ := newGroupsServer(t, map[string]http.HandlerFunc{"out-1": reply, "out-2": reply})
+	headers := append(groupsRequest(2, 2, "external"), pairingtypes.Metadata{Name: common.CROSS_VALIDATION_HEADER_COMPARE_FIELD, Value: "result.hsah"})
+	result, err := sendRelayEnd(t, server, guid, relayEndShortWait, "", relayEndRead, headers...)
+	require.Error(t, err)
+
+	reason, _ := replyHeader(result.Reply.Metadata, common.CROSS_VALIDATION_FAILURE_REASON_HEADER)
+	require.Equal(t, common.CrossValidationReasonCompareFieldMissing, reason)
+	size, _ := replyHeader(result.Reply.Metadata, common.CROSS_VALIDATION_PLURALITY_SIZE_HEADER)
+	require.Equal(t, "0", size)
+
+	line := onlyRelayEnd(t, read(), guid)
+	require.Equal(t, common.RouterErrorHashConsensusError.Name, relayEndField(t, line, "error_code"))
+	_, round := relayEndRound(t, line)
+	require.Equal(t, common.CrossValidationReasonCompareFieldMissing, round["reason"])
+	require.Equal(t, float64(0), round["most_agreeing"])
+
+	records := getRecords()
+	require.Len(t, records, 1)
+	require.Equal(t, common.CrossValidationReasonCompareFieldMissing, records[0].FailureReason)
+	require.Zero(t, records[0].PluralitySize)
+	require.Empty(t, records[0].PluralityProviders)
 }

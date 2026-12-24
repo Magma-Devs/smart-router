@@ -58,17 +58,27 @@ func TestCompareField_NoVoteWithoutTheField(t *testing.T) {
 	}
 	const without = `{"result":{"size":"0x1"}}`
 
+	// No reply has the field: nothing was compared, and the reason says so.
 	for name, results := range map[string][]common.RelayResult{
 		"the same reply twice": {result("a", without), result("b", without)},
 		"two null results":     {result("a", `{"result":null}`), result("b", `{"result":null}`)},
 		"two empty replies":    {result("a", ``), result("b", ``)},
-		"one of two has it":    {result("a", `{"result":{"hash":"0xaa"}}`), result("b", without)},
 	} {
 		got, reason := decide(2, results...)
 		require.Nil(t, got, name)
-		require.Equal(t, common.CrossValidationReasonNoAgreement, reason, name)
+		require.Equal(t, common.CrossValidationReasonCompareFieldMissing, reason, name)
 	}
-	got, _ := decide(1, result("a", without))
+	got, reason := decide(2, result("a", `{"result":{"hash":"0xaa"}}`), result("b", without))
+	require.Nil(t, got)
+	require.Equal(t, common.CrossValidationReasonNoAgreement, reason, "one of two has it")
+	perGroup := &RelayProcessor{selection: CrossValidation, crossValidationParams: &common.CrossValidationParams{
+		AgreementThreshold: 1, MaxParticipants: 2, MinGroups: 2, PerGroupQuorum: true, CompareField: "result.hash",
+	}}
+	_, reason, err := perGroup.responsesCrossValidation([]common.RelayResult{result("a", without), result("b", without)}, 1)
+	require.Error(t, err)
+	require.Equal(t, common.CrossValidationReasonCompareFieldMissing, reason, "per-group mode")
+
+	got, _ = decide(1, result("a", without))
 	require.Nil(t, got, "a threshold of one still needs the field")
 
 	// The two that carry it agree beside the one that does not, and it is not among the agreeing.
@@ -76,10 +86,13 @@ func TestCompareField_NoVoteWithoutTheField(t *testing.T) {
 	got, _ = decide(2, c, a, b)
 	require.NotNil(t, got)
 	require.Equal(t, 2, got.CrossValidation)
-	size, providers := CrossValidationPlurality([]common.RelayResult{c, a, b}, "result.hash")
+	for _, received := range []*common.RelayResult{&a, &b, &c} { // as handleResponse stores them
+		received.ResponseHash, received.ResponseHashComputed = comparedHash(received.Reply.Data, "result.hash"), true
+	}
+	size, providers := CrossValidationPlurality([]common.RelayResult{c, a, b})
 	require.Equal(t, 2, size)
 	require.Equal(t, []string{"a", "b"}, providers)
-	size, providers = CrossValidationPlurality([]common.RelayResult{c, c}, "result.hash")
+	size, providers = CrossValidationPlurality([]common.RelayResult{c, c})
 	require.Zero(t, size)
 	require.Empty(t, providers)
 }
@@ -101,6 +114,15 @@ func TestCompareField_WithoutTheFieldIsNotCountedWhileWaiting(t *testing.T) {
 	require.False(t, rp.crossValidationQuorumReached())
 	record("b", `{"result":{"hash":"0xaa"}}`)
 	require.True(t, rp.crossValidationQuorumReached())
+}
+
+// TestComparedHashOf: a zero hash marked as computed is the answer, so the reply is not decoded again.
+func TestComparedHashOf(t *testing.T) {
+	stored := containmentResult("a", "", []byte(`{"result":{"hash":"0xaa"}}`))
+	stored.ResponseHash = [32]byte{}
+	require.Equal(t, comparedHash(stored.Reply.Data, "result.hash"), comparedHashOf(stored, "result.hash"))
+	stored.ResponseHashComputed = true
+	require.Zero(t, comparedHashOf(stored, "result.hash"))
 }
 
 // TestCompareField_LateReply: a reply that arrives after the decision is held to the same field.

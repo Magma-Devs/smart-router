@@ -227,7 +227,7 @@ func buildCrossValidationRecord(in crossValidationRecordInputs) *crossValidation
 	} else {
 		rec.Status = "failed"
 		rec.FailureReason = in.FailureReason
-		rec.PluralitySize, rec.PluralityProviders = relaycore.CrossValidationPlurality(in.SuccessResults, rec.CompareField)
+		rec.PluralitySize, rec.PluralityProviders = relaycore.CrossValidationPlurality(in.SuccessResults)
 	}
 
 	accounted := make(map[string]struct{}, len(in.SuccessResults)+len(in.NodeErrorResults)+len(in.ProtocolErrorResults))

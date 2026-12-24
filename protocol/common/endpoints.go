@@ -192,6 +192,7 @@ const (
 	CrossValidationReasonInsufficientResponses = "insufficient-responses" // fewer successful responses than the agreement threshold
 	CrossValidationReasonNoAgreement           = "no-agreement"           // enough responses, but none agreed up to the threshold
 	CrossValidationReasonDiversityUnmet        = "diversity-unmet"        // a quorum agreed, but did not span the required number of groups
+	CrossValidationReasonCompareFieldMissing   = "compare-field-missing"  // enough responses, but none carries the one field the request compares (MAG-6645)
 
 	// Request-time (structural) reasons: the request was aborted before any relay completed because the
 	// candidate provider set cannot satisfy the policy. Unlike the quorum-time reasons, a retry against
@@ -767,6 +768,9 @@ type RelayResult struct {
 	IsNodeError         bool
 	ResponseHash        [32]byte // cached SHA256 hash of Reply.Data for cross-validation comparison, zero-value if not computed
 	IsUnsupportedMethod bool     // Indicates this node error is an unsupported method (zero CU, cached)
+	// ResponseHashComputed marks ResponseHash as computed. A zero hash is then a result, not an absence: a
+	// request that compares one field hashes a reply without that field to zero (MAG-6645).
+	ResponseHashComputed bool
 	// CrossValidationFailureReason distinguishes WHY cross-validation failed, surfaced to the client via
 	// the router-cross-validation-failure-reason header. One of CrossValidationReason* ("" on success).
 	CrossValidationFailureReason string
