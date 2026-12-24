@@ -222,6 +222,11 @@ func (rp *ResultsManagerInst) setErrorResponse(response *RelayResponse, protocol
 	// names the router's own lookup or the request, so the rows read it as UNKNOWN_ERROR, or a
 	// lookup's timeout as the attempt's, and the endpoint was asked nothing (MAG-5134).
 	//
+	// An attempt that went out with an error its sender classified (common.SenderRouterError) is filed
+	// by that verdict, before its text is read (MAG-6556): the verdict its retry, failover and client
+	// reply read. The JSON-RPC sender reads an upstream's 5xx by the node's error in its body where
+	// that decides, and its text names only the status. A sender's UNKNOWN_ERROR is read by the text.
+	//
 	// A REST request the node url answered with a redirect the router does not follow is filed by
 	// its sender's verdict too, NODE_URL_REFUSED (routersession.ErrRedirectNotFollowed, MAG-5254):
 	// the request got no answer to serve. A read's client, and a broadcast's that is not a write, gets
@@ -314,6 +319,14 @@ func ClassifyAttemptError(err error, chainID string, protocolMessage chainlib.Pr
 	if verdict := common.AsRouterError(err); verdict == common.RouterErrorNodeMalformedReply {
 		return verdict
 	}
+	// An attempt that went out is filed by the verdict its sender gave it (common.SenderRouterError),
+	// the one its retry, failover and client reply read, when that names a fault (MAG-6556). Its
+	// text is the router's: an upstream's status error reads "HTTP 500 Internal Server Error", so
+	// the text rows filed a 5xx whose body the sender read as the caller's mistake, or as the chain's
+	// own row, under the status. The text rows read only an error no sender classified.
+	if verdict := common.SenderRouterError(err); verdict != nil && verdict != common.RouterErrorUnknown {
+		return verdict
+	}
 	classified := common.ClassifyError(common.DetectConnectionError(err), common.ChainFamilyUnknown, common.TransportGRPC, 0, err.Error())
 	if status, ok := restUpstreamStatus(err, protocolMessage); ok && classified == common.RouterErrorUnknown {
 		classified = common.ClassifyError(nil, common.GetChainFamilyOrDefault(chainID), common.TransportREST, status, "")
@@ -364,8 +377,8 @@ type classifiedNodeError struct {
 
 func (e *classifiedNodeError) Unwrap() error { return e.error }
 
-// readableReply is a node's reply as the results manager reads it: under a 429, or a 5xx other than
-// a 501 (routersession.ReadDecodedUnder), decoded from the Content-Encoding its headers name
+// readableReply is a node's reply as the results manager reads it: under any status but a 2xx
+// (routersession.ReadDecodedUnder), decoded from the Content-Encoding its headers name
 // (routersession.ReadableBody, rulebook Part I R-A, MAG-6466) and masked, as the reply's own bytes
 // are when they are not in a coding (redactNodeReply in rpcsmartrouter). Under any other status its
 // bytes as they came, as before, as its sender read them.
@@ -432,9 +445,9 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 	// is not read again: the check walks the whole reply, and both ask the request's own rule about
 	// the same bytes (common.CleanReplyCheck).
 	//
-	// A reply under a 429, or a 5xx other than a 501, is read decoded from its Content-Encoding, as its
-	// sender read it (readableReply, MAG-6466): every reading of the reply below takes readable. The
-	// reply keeps its bytes.
+	// A reply under any status but a 2xx is read decoded from its Content-Encoding, as its sender read
+	// it (readableReply, MAG-6466): every reading of the reply below takes readable. The reply keeps
+	// its bytes.
 	readable := readableReply(response.RelayResult)
 	foundError, errorMessage := false, ""
 	if !response.RelayResult.ReplyCheckedClean() {

@@ -694,6 +694,52 @@ func TestJSONRPCWrite_AStatusThatMayHaveReachedTheNodeIsUnknown(t *testing.T) {
 	}
 }
 
+// The same copy beside a node's answer under a 2xx (MAG-5232 test 10, main's handling) makes the write
+// unknown too, whatever its body. The copy is filed by its sender's verdict, read from its body where
+// the rulebook says the body decides (MAG-6556: a 504 carrying -32603 is NODE_INTERNAL_ERROR), and
+// the unclear-write check reads it by its status (writeCopyReading). Under a 500 or a 503 the same
+// body is the node's own answer, as before: the 2xx copy's reply goes back as it came.
+func TestJSONRPCWrite_AStatusThatMayHaveReachedTheNodeIsUnknownBesideANodesAnswer(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	const (
+		insufficientFunds = `{"jsonrpc":"2.0","id":77,"error":{"code":-32000,"message":"insufficient funds for gas * price + value"}}`
+		internalError     = `{"jsonrpc":"2.0","id":77,"error":{"code":-32603,"message":"internal error"}}`
+		invalidParams     = `{"jsonrpc":"2.0","id":77,"error":{"code":-32602,"message":"invalid argument 0: hex string has odd length"}}`
+	)
+	hash := evmRawTxKeccak(t)
+	for _, c := range []struct {
+		name    string
+		status  int
+		body    string
+		unknown bool
+	}{
+		{"-32603 under a 502", http.StatusBadGateway, internalError, true},
+		{"-32603 under a 504", http.StatusGatewayTimeout, internalError, true},
+		{"-32603 under a 522", 522, internalError, true},
+		{"-32603 under a 524", 524, internalError, true},
+		{"-32603 under a 507, a 5xx no status row names", http.StatusInsufficientStorage, internalError, true},
+		{"the caller's invalid params under a 502", http.StatusBadGateway, invalidParams, true},
+		{"-32603 under a 500", http.StatusInternalServerError, internalError, false},
+		{"-32603 under a 503", http.StatusServiceUnavailable, internalError, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			read := startFailedReplyRouter(t, evmWrite,
+				answeringUpstream(t, http.StatusOK, insufficientFunds, "application/json"),
+				delayedUpstream(t, 50*time.Millisecond, c.status, c.body))()
+			if c.unknown {
+				requireUnknownWrite(t, read, `77`, hash)
+				return
+			}
+			require.Equal(t, http.StatusOK, read.status, read.body)
+			require.JSONEq(t, insufficientFunds, read.body, "the node's answer under its 2xx, as it came")
+			require.Empty(t, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+		})
+	}
+}
+
 // 955-15, rulebook Part I R-A and section 1: a batch with a member that names no method (null, or
 // an object with no method) beside a write is relayed, as main relays such a member. Such a member is an element the router
 // can see is not a valid Request object: it goes to the node as the caller wrote it, and a node's

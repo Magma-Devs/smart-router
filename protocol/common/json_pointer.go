@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // JSON pointers (RFC 6901) over a decoded reply, for the shapes and answer rows of a chain's error
@@ -82,13 +83,34 @@ func IsJSONPointer(pointer string) bool {
 // (PRD §2.2 code, §2.4 when): -32005 equals -32005 and not "-32005"; null equals null; an object
 // or array compares by its compact text.
 func JSONValueEquals(value any, raw json.RawMessage) bool {
-	var want any
+	want, ok := decodedJSONValue(raw)
+	return ok && jsonValuesEqual(value, want)
+}
+
+// decodedJSONValues holds each raw value JSONValueEquals has decoded, by its text. The raw values
+// are a spec's (a row's code, a shape's when), so the set is the loaded specs', and a decoded value
+// is only read after it is stored.
+var decodedJSONValues sync.Map
+
+type decodedJSON struct {
+	value any
+	ok    bool
+}
+
+// decodedJSONValue decodes raw with json.Number numbers, once per text; ok is false when raw is not
+// valid JSON.
+func decodedJSONValue(raw json.RawMessage) (any, bool) {
+	if cached, found := decodedJSONValues.Load(string(raw)); found {
+		if decoded, ok := cached.(decodedJSON); ok {
+			return decoded.value, decoded.ok
+		}
+	}
+	var value any
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
-	if err := decoder.Decode(&want); err != nil {
-		return false
-	}
-	return jsonValuesEqual(value, want)
+	ok := decoder.Decode(&value) == nil
+	decodedJSONValues.Store(string(raw), decodedJSON{value: value, ok: ok})
+	return value, ok
 }
 
 func jsonValuesEqual(a, b any) bool {

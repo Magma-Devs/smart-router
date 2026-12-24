@@ -82,6 +82,9 @@ func (apip *RestChainParser) ParseMsg(urlPath string, data []byte, connectionTyp
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrRESTRequestPathUnreadable, err)
 	}
+	if err := requestPathRefusal(urlObj.Path); err != nil {
+		return nil, err
+	}
 	// The sender resolves the path's dot segments before it joins the path to the node url, plain or
 	// percent-encoded (common.JoinURLPath). The spec api, the broadcast check, the requested block and
 	// the path the message carries are all read off that resolved path, so the router handles the

@@ -27,6 +27,9 @@ func RelayEndCatalogEvent() (telemetrycatalog.Event, error) {
 	if full.crossValidation == nil {
 		return telemetrycatalog.Event{}, fmt.Errorf("relay_end: fullRelayEnd sets no cross_validation")
 	}
+	if full.cache == nil {
+		return telemetrycatalog.Event{}, fmt.Errorf("relay_end: fullRelayEnd sets no cache")
+	}
 	skip := relayEndSkip(full.skipped[0])
 	for _, inner := range []struct {
 		field       string
@@ -35,6 +38,7 @@ func RelayEndCatalogEvent() (telemetrycatalog.Event, error) {
 		{"attempts", &full.attempts[0], &relayEndAttempt{}},
 		{"skipped", skip, skip},
 		{"cross_validation", full.crossValidation, &relayEndCrossValidation{}},
+		{"cache", full.cache, &relayEndCache{lookup: relayEndCacheNoLookup}},
 	} {
 		items, err := telemetrycatalog.MarshalledFields(inner.full, inner.least)
 		if err == nil {
@@ -61,7 +65,7 @@ func fullRelayEnd() *relayEnd {
 		chain: "ETH1", stateful: true, method: "eth_sendRawTransaction", apiInterface: "jsonrpc",
 		selection: "stateful", outcome: relayOutcomeNodeError, stopReason: "Stateful", status: 200,
 		errorCode: "E", errorText: "e", latency: time.Second,
-		requestBytes: 1, replyBytes: 1, requestedBlock: 1, seenBlock: 1,
+		requestBytes: 1, replyBytes: 1, requestedBlock: 1, seenBlock: 1, servedBlock: 1,
 		txHash: "0x1", txStatus: "failure", txError: "e", txCode: &txCode, txCodespace: "sdk", txLog: "l",
 		writeOutcome: "unknown",
 		skipped:      relayEndSkips{routersession.ConsistencySkip{Provider: "p", Lag: 1, Threshold: 1, Batch: 0}},
@@ -71,5 +75,6 @@ func fullRelayEnd() *relayEnd {
 			sent: true, batch: 0, sentAfter: time.Millisecond, staleFallback: true,
 		}},
 		crossValidation: &relayEndCrossValidation{agreementThreshold: 2, maxParticipants: 3, minGroups: 1, groups: []string{"g"}, asked: 3, answers: 2, mostAgreeing: 1, contained: true, reason: "no-agreement"},
+		cache:           &relayEndCache{lookup: relayEndCacheBypassed, bypass: "b", key: "00000000000000ff", keyKind: "k", inFlight: true, write: relayEndCacheWriteSkipped, writeSkip: "s"},
 	}
 }

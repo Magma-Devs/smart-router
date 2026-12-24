@@ -365,9 +365,9 @@ func chosenUpstreamReply(result *common.RelayResult, attempts relayEndAttempts) 
 // client reply: a caller's mistake in the body decides whatever the status (Part I, "Which decides the
 // class: the status or the body"; R-0.3), and so does a verdict another provider may answer, while a
 // body that would end the relay where its status alone would not keeps the status's verdict
-// (retryVerdict). The attempt's own recorded verdict cannot stand in for it: it is the status's
-// (results manager, ClassifyAttemptError). On any other interface, and for an attempt that kept no
-// body, it is the attempt's own verdict.
+// (retryVerdict). Since MAG-6556 the attempt's recorded verdict is its sender's as well (results
+// manager, ClassifyAttemptError); before, it was the status's. On any other interface, and for an
+// attempt that kept no body, it is the attempt's own verdict.
 func upstreamAnswerVerdict(in relayEndInput, chainID string, attempt *relayEndAttempt) *common.RouterError {
 	if len(attempt.statusBody) == 0 || in.protocolMessage == nil {
 		return attempt.routerError

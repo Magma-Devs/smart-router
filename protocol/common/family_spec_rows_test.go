@@ -8,10 +8,14 @@ import (
 	"path/filepath"
 	"regexp"
 	"regexp/syntax"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -329,6 +333,15 @@ var declaredDifferences = withDeclaredGroups(map[string]string{
 	"FVMT jsonrpc: spec row evm.value_exceeds_supply gives class C2/invalid where the EVM family gives NODE_INTERNAL_ERROR (for example":                                         lotusMpoolRefusalDifference,
 	"FVMT jsonrpc: spec row evm.value_exceeds_supply gives class C2/invalid where the EVM family gives NODE_RESOURCE_UNAVAILABLE (for example":                                   lotusMpoolRefusalDifference,
 	"FVMT jsonrpc: spec row evm.value_exceeds_supply gives class C2/invalid where the EVM family gives UNKNOWN_ERROR (for example":                                               lotusMpoolRefusalDifference,
+
+	"MULTIVERSX rest: spec row multiversx.tx_invalid_address gives USER_INVALID_ADDRESS where the MultiversX family gives USER_INVALID_REQUEST (for example":             multiversxSendRefusalDifference,
+	"MULTIVERSX rest: spec row multiversx.tx_invalid_signature_hex gives USER_INVALID_HEX where the MultiversX family gives USER_INVALID_REQUEST (for example":           multiversxSendRefusalDifference,
+	"MULTIVERSX rest: spec row multiversx.tx_malformed_body gives USER_PARSE_ERROR where the MultiversX family gives USER_INVALID_REQUEST (for example":                  multiversxSendRefusalDifference,
+	"MULTIVERSX rest: spec row multiversx.tx_missing_chain_id_or_version gives USER_INVALID_PARAMS where the MultiversX family gives USER_INVALID_REQUEST (for example":  multiversxSendRefusalDifference,
+	"MULTIVERSXT rest: spec row multiversx.tx_invalid_address gives USER_INVALID_ADDRESS where the MultiversX family gives USER_INVALID_REQUEST (for example":            multiversxSendRefusalDifference,
+	"MULTIVERSXT rest: spec row multiversx.tx_invalid_signature_hex gives USER_INVALID_HEX where the MultiversX family gives USER_INVALID_REQUEST (for example":          multiversxSendRefusalDifference,
+	"MULTIVERSXT rest: spec row multiversx.tx_malformed_body gives USER_PARSE_ERROR where the MultiversX family gives USER_INVALID_REQUEST (for example":                 multiversxSendRefusalDifference,
+	"MULTIVERSXT rest: spec row multiversx.tx_missing_chain_id_or_version gives USER_INVALID_PARAMS where the MultiversX family gives USER_INVALID_REQUEST (for example": multiversxSendRefusalDifference,
 }, declaredGroups...)
 
 // blockfrostNotFoundDifference is lava-specs #246's: CARDANO, and CARDANOT through its import, read
@@ -454,6 +467,16 @@ const lotusModuleDisabledDifference = "lava-specs #241: a Lotus node with its Et
 // at stage all.
 const lotusMpoolRefusalDifference = "lava-specs #241: Lotus's message pool refusal of a pushed message gets the verdict " +
 	"its source gives it instead of the EVM family's fallback; the router acts on it from stage all on"
+
+// multiversxSendRefusalDifference is lava-specs #343's: MULTIVERSX, and MULTIVERSXT through its import,
+// read the MultiversX gateway's 400 refusals of POST /transaction/send by what they refuse, where the
+// MultiversX family reads any 400 as USER_INVALID_REQUEST. The refusals are mx-chain-proxy-go's field
+// checks: a body that doesn't decode is USER_PARSE_ERROR, a bad sender, receiver or guardian address
+// USER_INVALID_ADDRESS, a signature that isn't hex USER_INVALID_HEX, and a missing chainID or version
+// USER_INVALID_PARAMS. Each row pins the gateway's 400, so the check builds no other status for it.
+// POST /transaction/send is a write, so the router acts on the rows only at stage all.
+const multiversxSendRefusalDifference = "lava-specs #343: the MultiversX gateway's 400 refusal of a send gets the verdict " +
+	"naming what it refused instead of USER_INVALID_REQUEST; the router acts on it from stage all on"
 
 // declaredGroup declares the same lines on each of its chains: each line, after a chain's name, is a
 // declaredDifferences key, with its reason. It is for the rows a root's section gives every chain
@@ -988,16 +1011,22 @@ func probeRecord(apiInterface string, code any, text string, context probeContex
 // name, the same lines as when each chain ran its own.
 func familyRowDifferences(t *testing.T, catalog map[string]spectypes.Spec) []string {
 	t.Helper()
+	differences, unfinished := familyRowDifferencesBefore(t, catalog, time.Time{}, runtime.GOMAXPROCS(0))
+	require.Zero(t, unfinished, "the family check has no time limit here, so it compares every cell")
+	return differences
+}
+
+// familyRowDifferencesBefore is familyRowDifferences with a time limit: it starts no comparison cell
+// (comparisonCell) at or after stopAt, and returns the lines the cells it ran found with the number
+// of cells it left. A zero stopAt has no limit. The cells run on workers goroutines, and each line is
+// the one a run on one goroutine writes: cells merge in the order that run builds their replies.
+func familyRowDifferencesBefore(t *testing.T, catalog map[string]spectypes.Spec, stopAt time.Time, workers int) (differences []string, unfinished int) {
+	t.Helper()
 	// One line per chain, interface and row, with the first reply that showed it.
-	differences := map[string]string{}
-	pairs, replies := 0, 0
-	compared := map[string]map[string]string{}
-	defer func() {
-		t.Logf("family check: %d chain-interface pairs, %d distinct comparisons, %d replies compared", pairs, len(compared), replies)
-	}()
+	lines := map[string]string{}
 	noteKeyed := func(key, format string, args ...any) {
-		if _, seen := differences[key]; !seen {
-			differences[key] = fmt.Sprintf(format, args...)
+		if _, seen := lines[key]; !seen {
+			lines[key] = fmt.Sprintf(format, args...)
 		}
 	}
 	note := func(format string, args ...any) {
@@ -1005,6 +1034,10 @@ func familyRowDifferences(t *testing.T, catalog map[string]spectypes.Spec) []str
 		noteKeyed(line, "%s", line)
 	}
 
+	type chainPair struct{ index, key string }
+	var chainPairs []chainPair
+	var keys []string
+	cellsByKey := map[string][]comparisonCell{}
 	for _, index := range slices.Sorted(maps.Keys(catalog)) {
 		if !catalog[index].Enabled {
 			continue
@@ -1050,24 +1083,53 @@ func familyRowDifferences(t *testing.T, catalog map[string]spectypes.Spec) []str
 		scope := FamilyScope(family)
 		scope.ServesEVMJSONRPC = scope.ServesEVMJSONRPC || servesEVMJSONRPC(*expanded)
 		for _, apiInterface := range servedInterfaces(expanded) {
-			pairs++
 			key := comparisonKey(scope, apiInterface, policy)
-			found, done := compared[key]
-			if !done {
-				var count int
-				found, count = compareInterface(t, scope, apiInterface, policy)
-				compared[key] = found
-				replies += count
+			if _, built := cellsByKey[key]; !built {
+				cellsByKey[key] = comparisonCells(t, scope, apiInterface, policy)
+				keys = append(keys, key)
 			}
-			for suffix, line := range found {
-				noteKeyed(index+"|"+suffix, "%s %s", index, line)
-			}
+			chainPairs = append(chainPairs, chainPair{index: index, key: key})
 		}
 	}
-	return slices.Sorted(maps.Values(differences))
+
+	var cells []comparisonCell
+	for _, key := range keys {
+		cells = append(cells, cellsByKey[key]...)
+	}
+	results := runComparisonCells(cells, stopAt, workers)
+
+	// Each comparison's lines, merged in its cells' order, keep the first reply that showed each.
+	compared := map[string]map[string]string{}
+	replies, next := 0, 0
+	for _, key := range keys {
+		found := map[string]string{}
+		for range cellsByKey[key] {
+			result := results[next]
+			next++
+			if !result.ran {
+				unfinished++
+				continue
+			}
+			replies += result.replies
+			for _, finding := range result.findings {
+				if _, seen := found[finding.key]; !seen {
+					found[finding.key] = finding.line
+				}
+			}
+		}
+		compared[key] = found
+	}
+	t.Logf("family check: %d chain-interface pairs, %d distinct comparisons, %d cells, %d replies compared on %d workers",
+		len(chainPairs), len(keys), len(cells), replies, workers)
+	for _, pair := range chainPairs {
+		for suffix, line := range compared[pair.key] {
+			noteKeyed(pair.index+"|"+suffix, "%s %s", pair.index, line)
+		}
+	}
+	return slices.Sorted(maps.Values(lines)), unfinished
 }
 
-// comparisonKey names what compareInterface reads: the scope, the interface, and the policy's rows,
+// comparisonKey names what comparisonCells read: the scope, the interface, and the policy's rows,
 // shapes and write_rows. Rows and shapes count by identity. A chain reads the very rows its imports
 // decoded (spectypes.MergeErrorsSections keeps them), so the chains that read one parent's rows share
 // a key, and a chain with a row of its own, another set of parents, or another scope has a key of
@@ -1084,21 +1146,51 @@ func comparisonKey(scope ChainScope, apiInterface string, policy *spectypes.Erro
 	return key.String()
 }
 
-// compareInterface compares, on apiInterface, every reply the check builds for policy's rows with
-// the verdict main gives it in scope: the family's rows, and the EVM node software's rows where the
-// chain serves EVM JSON-RPC. It returns each difference keyed and worded without the chain, whose
-// name familyRowDifferences puts in front, and the number of replies it compared.
-func compareInterface(t *testing.T, scope ChainScope, apiInterface string, policy *spectypes.ErrorsSection) (map[string]string, int) {
+// comparisonFinding is one difference a cell found: its key within the comparison, and its line
+// without the chain, whose name familyRowDifferences puts in front.
+type comparisonFinding struct{ key, line string }
+
+// comparisonCell compares a part of one comparison's replies: one context and one code, a context's
+// GraphQL paths, or one family row under every context. It touches no *testing.T, so cells run on
+// any goroutine, and it returns its findings in the order it built the replies, the first per key.
+type comparisonCell func() (findings []comparisonFinding, replies int)
+
+// comparisonCellResult is what a cell returned; ran is false for a cell the time limit left.
+type comparisonCellResult struct {
+	findings []comparisonFinding
+	replies  int
+	ran      bool
+}
+
+// runComparisonCells runs cells on workers goroutines and returns their results in their order. No
+// cell starts at or after stopAt, unless stopAt is zero.
+func runComparisonCells(cells []comparisonCell, stopAt time.Time, workers int) []comparisonCellResult {
+	results := make([]comparisonCellResult, len(cells))
+	var next atomic.Int64
+	var running sync.WaitGroup
+	for range min(workers, len(cells)) {
+		running.Go(func() {
+			for {
+				i := int(next.Add(1)) - 1
+				if i >= len(cells) || (!stopAt.IsZero() && !time.Now().Before(stopAt)) {
+					return
+				}
+				findings, replies := cells[i]()
+				results[i] = comparisonCellResult{findings: findings, replies: replies, ran: true}
+			}
+		})
+	}
+	running.Wait()
+	return results
+}
+
+// comparisonCells are the cells that compare, on apiInterface, every reply the check builds for
+// policy's rows with the verdict main gives it in scope: the family's rows, and the EVM node
+// software's rows where the chain serves EVM JSON-RPC. Run in order, their findings are the lines a
+// comparison on one goroutine writes, keyed and worded without the chain.
+func comparisonCells(t *testing.T, scope ChainScope, apiInterface string, policy *spectypes.ErrorsSection) []comparisonCell {
 	t.Helper()
 	family := scope.Family
-	// One line per row, with the first reply that showed it.
-	differences := map[string]string{}
-	replies := 0
-	noteKeyed := func(key, format string, args ...any) {
-		if _, seen := differences[key]; !seen {
-			differences[key] = fmt.Sprintf(format, args...)
-		}
-	}
 	reaches := codeReachesRecord(apiInterface, policy.Shapes)
 	contexts := probeContexts(apiInterface, policy.Rows)
 	if apiInterface == spectypes.APIInterfaceRest {
@@ -1107,44 +1199,69 @@ func compareInterface(t *testing.T, scope ChainScope, apiInterface string, polic
 
 	// Every reply: the same verdict with the chain's rows as with its family's.
 	codes, texts, detailTexts := probeInputs(t, family, policy.Rows, apiInterface, reaches)
-	compare := func(record ErrorRecord, context probeContext, ctx ReplyContext) {
-		replies++
-		withRows := RESTReadOnTop(ClassifyInOrderIn(policy, scope, record, ctx), record, ctx)
-		familyOnly := RESTReadOnTop(ClassifyInOrderIn(nil, scope, record, ctx), record, ctx)
-		if verdictKey(withRows) != verdictKey(familyOnly) {
-			decidedBy := "the router"
-			if withRows.Row != nil {
-				decidedBy = "spec row " + withRows.Row.ID
-			}
-			noteKeyed(strings.Join([]string{apiInterface, decidedBy, verdictKey(withRows), verdictKey(familyOnly)}, "|"),
-				"%s: %s gives %s where the %s family gives %s (for example %s, reply %s)",
-				apiInterface, decidedBy, verdictKey(withRows), family, verdictKey(familyOnly), context, describeRecord(record))
+	details := make([]json.RawMessage, 0, len(detailTexts))
+	for _, detail := range detailTexts {
+		encoded, err := json.Marshal(detail)
+		require.NoError(t, err)
+		details = append(details, encoded)
+	}
+	// newCell gives a cell its own first-per-key list and reply count, and compare to fill them.
+	newCell := func(body func(compare func(record ErrorRecord, context probeContext, ctx ReplyContext))) comparisonCell {
+		return func() ([]comparisonFinding, int) {
+			var findings []comparisonFinding
+			seen := map[string]bool{}
+			replies := 0
+			body(func(record ErrorRecord, context probeContext, ctx ReplyContext) {
+				replies++
+				withRows := RESTReadOnTop(ClassifyInOrderIn(policy, scope, record, ctx), record, ctx)
+				familyOnly := RESTReadOnTop(ClassifyInOrderIn(nil, scope, record, ctx), record, ctx)
+				if verdictKey(withRows) == verdictKey(familyOnly) {
+					return
+				}
+				decidedBy := "the router"
+				if withRows.Row != nil {
+					decidedBy = "spec row " + withRows.Row.ID
+				}
+				key := strings.Join([]string{apiInterface, decidedBy, verdictKey(withRows), verdictKey(familyOnly)}, "|")
+				if seen[key] {
+					return
+				}
+				seen[key] = true
+				findings = append(findings, comparisonFinding{key: key, line: fmt.Sprintf(
+					"%s: %s gives %s where the %s family gives %s (for example %s, reply %s)",
+					apiInterface, decidedBy, verdictKey(withRows), family, verdictKey(familyOnly), context, describeRecord(record))})
+			})
+			return findings, replies
 		}
 	}
+	var cells []comparisonCell
 	for _, context := range contexts {
 		ctx := ReplyContext{Method: context.method, IsWrite: context.isWrite, RESTRead: IsRESTReadMethod(apiInterface, context.method, context.isWrite)}
 		for _, code := range codes {
-			for _, text := range texts {
-				compare(probeRecord(apiInterface, code, text, context), context, ctx)
-			}
-			for _, detail := range detailTexts {
-				record := probeRecord(apiInterface, code, "family check probe", context)
-				encoded, err := json.Marshal(detail)
-				require.NoError(t, err)
-				record.Detail = encoded
-				compare(record, context, ctx)
-			}
+			cells = append(cells, newCell(func(compare func(ErrorRecord, probeContext, ReplyContext)) {
+				for _, text := range texts {
+					compare(probeRecord(apiInterface, code, text, context), context, ctx)
+				}
+				for _, encoded := range details {
+					record := probeRecord(apiInterface, code, "family check probe", context)
+					record.Detail = encoded
+					compare(record, context, ctx)
+				}
+			}))
 		}
 		if apiInterface == spectypes.APIInterfaceGraphQL {
-			for _, path := range rowPaths(policy.Rows) {
-				record := probeRecord(apiInterface, nil, "family check probe", context)
-				record.Path = path
-				compare(record, context, ctx)
-			}
+			paths := rowPaths(policy.Rows)
+			cells = append(cells, newCell(func(compare func(ErrorRecord, probeContext, ReplyContext)) {
+				for _, path := range paths {
+					record := probeRecord(apiInterface, nil, "family check probe", context)
+					record.Path = path
+					compare(record, context, ctx)
+				}
+			}))
 		}
 	}
 	if !slices.Contains(SpecRowFamilies, family) {
-		return differences, replies
+		return cells
 	}
 
 	// Every family row: where it decides a reply on main, a spec row decides it too.
@@ -1155,7 +1272,7 @@ func compareInterface(t *testing.T, scope ChainScope, apiInterface string, polic
 		code, mappingTexts, _, ok := mappingInputs(t, mapping)
 		if !ok {
 			line := fmt.Sprintf("%s: the check can't build a reply for the %s family's row %d (%T): teach mappingInputs its shape", apiInterface, family, position, mapping.Matcher)
-			noteKeyed(line, "%s", line)
+			cells = append(cells, func() ([]comparisonFinding, int) { return []comparisonFinding{{key: line, line: line}}, 0 })
 			continue
 		}
 		if code != nil && !reaches {
@@ -1172,28 +1289,35 @@ func compareInterface(t *testing.T, scope ChainScope, apiInterface string, polic
 		if len(probeTexts) == 0 {
 			probeTexts = []string{"family check probe"}
 		}
-		for _, context := range contexts {
-			ctx := ReplyContext{Method: context.method, IsWrite: context.isWrite, RESTRead: IsRESTReadMethod(apiInterface, context.method, context.isWrite)}
-			for _, text := range probeTexts {
-				record := probeRecord(apiInterface, recordCode, text, context)
-				replies++
-				if _, rowCode, rowMessage := routerRowInputs(record); !mapping.Matcher.Matches(rowCode, rowMessage) {
-					continue // a variant this family row doesn't read (an anchored row and text before it)
-				}
-				familyOnly := RESTReadOnTop(ClassifyInOrderIn(nil, scope, record, ctx), record, ctx)
-				if familyOnly.Classified() != mapping.RouterError {
-					continue // an earlier row decides this reply on main; not this family row's
-				}
-				withRows := RESTReadOnTop(ClassifyInOrderIn(policy, scope, record, ctx), record, ctx)
-				if withRows.Stage != StageSpecRow || withRows.TookIt != familyOnly.TookIt {
-					noteKeyed(fmt.Sprintf("%s|family row %d", apiInterface, position),
-						"%s: the %s family's row %d (%s) has no spec row (for example %s, reply %s)",
-						apiInterface, family, position, mapping.RouterError.Name, context, describeRecord(record))
+		cells = append(cells, func() ([]comparisonFinding, int) {
+			var findings []comparisonFinding
+			replies := 0
+			for _, context := range contexts {
+				ctx := ReplyContext{Method: context.method, IsWrite: context.isWrite, RESTRead: IsRESTReadMethod(apiInterface, context.method, context.isWrite)}
+				for _, text := range probeTexts {
+					record := probeRecord(apiInterface, recordCode, text, context)
+					replies++
+					if _, rowCode, rowMessage := routerRowInputs(record); !mapping.Matcher.Matches(rowCode, rowMessage) {
+						continue // a variant this family row doesn't read (an anchored row and text before it)
+					}
+					familyOnly := RESTReadOnTop(ClassifyInOrderIn(nil, scope, record, ctx), record, ctx)
+					if familyOnly.Classified() != mapping.RouterError {
+						continue // an earlier row decides this reply on main; not this family row's
+					}
+					withRows := RESTReadOnTop(ClassifyInOrderIn(policy, scope, record, ctx), record, ctx)
+					if findings == nil && (withRows.Stage != StageSpecRow || withRows.TookIt != familyOnly.TookIt) {
+						findings = []comparisonFinding{{
+							key: fmt.Sprintf("%s|family row %d", apiInterface, position),
+							line: fmt.Sprintf("%s: the %s family's row %d (%s) has no spec row (for example %s, reply %s)",
+								apiInterface, family, position, mapping.RouterError.Name, context, describeRecord(record)),
+						}}
+					}
 				}
 			}
-		}
+			return findings, replies
+		})
 	}
-	return differences, replies
+	return cells
 }
 
 // familyStatusContexts are the REST contexts a family's status-bound rows need (Aptos's rows read
@@ -1341,6 +1465,11 @@ func crossSamples(prefixes, suffixes []string, limit int) []string {
 	return samples
 }
 
+// familyCheckMargin is how long before go test's -timeout TestLavaSpecRowsMatchTheRouterFamilies
+// starts its last comparison cell, which leaves the cells already running time to end and the
+// differences time to print.
+const familyCheckMargin = 2 * time.Minute
+
 // TestLavaSpecRowsMatchTheRouterFamilies holds lava-specs main to PRD §8.2's family check: every
 // enabled chain's spec rows give, on every interface it serves, the verdicts its family's rows on
 // main give, apart from the rows that stay in router code (routerStageRow). It fails on a lava-specs
@@ -1375,7 +1504,19 @@ func TestLavaSpecRowsMatchTheRouterFamilies(t *testing.T) {
 	}
 	require.NotZero(t, withRows, "no lava-specs spec carries error rows: the family check would compare nothing")
 
-	differences, stale := applyDeclaredDifferences(familyRowDifferences(t, catalog), declaredDifferences)
+	// A run that reaches go test's -timeout panics and prints no line, so the check starts no cell in
+	// its last familyCheckMargin and prints what the cells it ran found.
+	var stopAt time.Time
+	if deadline, ok := t.Deadline(); ok {
+		stopAt = deadline.Add(-familyCheckMargin)
+	}
+	found, unfinished := familyRowDifferencesBefore(t, catalog, stopAt, runtime.GOMAXPROCS(0))
+	differences, stale := applyDeclaredDifferences(found, declaredDifferences)
+	if unfinished > 0 {
+		t.Errorf("the family check stopped %s before go test's -timeout with %d comparison cells not run. "+
+			"The differences below are what the cells it ran found; a declaration may be stale only once every cell runs, so none is reported", familyCheckMargin, unfinished)
+		stale = nil
+	}
 	if len(differences) > 0 {
 		t.Errorf("%d differences between lava-specs error rows and the rows each chain's family gives it on main (PRD §8.2). "+
 			"Fix the spec rows or the family table, or declare the difference in declaredDifferences with its reason (the lava-specs change that makes it):\n  %s",
@@ -1898,5 +2039,73 @@ func TestFamilyCheck_ADeclaredDifferenceIsSkippedAndAStaleOneFails(t *testing.T)
 	assert.Equal(t, []string{"CANTO jsonrpc:"}, stale)
 	for prefix, reason := range declaredDifferences {
 		assert.NotEmpty(t, reason, "declared difference %q needs its reason", prefix)
+	}
+}
+
+// A cell's result keeps its place whichever cell ends first: cell 0 ends only after cell 1 has run.
+func TestFamilyCheck_CellsReturnInTheirOrderWhateverEndsFirst(t *testing.T) {
+	secondRan := make(chan struct{})
+	cells := []comparisonCell{
+		func() ([]comparisonFinding, int) {
+			<-secondRan
+			return []comparisonFinding{{key: "k", line: "first"}}, 1
+		},
+		func() ([]comparisonFinding, int) {
+			close(secondRan)
+			return []comparisonFinding{{key: "k", line: "second"}}, 2
+		},
+	}
+	results := runComparisonCells(cells, time.Time{}, 2)
+	require.Len(t, results, 2)
+	assert.Equal(t, comparisonCellResult{findings: []comparisonFinding{{key: "k", line: "first"}}, replies: 1, ran: true}, results[0])
+	assert.Equal(t, comparisonCellResult{findings: []comparisonFinding{{key: "k", line: "second"}}, replies: 2, ran: true}, results[1])
+}
+
+// A limit already passed starts no cell: the check says how many it left and prints no line a cell
+// would have found, where without a limit the same catalog prints the row's difference.
+func TestFamilyCheck_ATimeLimitStartsNoCellAndCountsThoseItLeft(t *testing.T) {
+	rows := familyRowsAsSpecRows(t, ChainFamilyStarknet, spectypes.APIInterfaceJsonRPC)
+	catalog := map[string]spectypes.Spec{"STRK": familyCheckSpec("STRK", nil, rows[1:])}
+
+	differences, unfinished := familyRowDifferencesBefore(t, catalog, time.Time{}, 4)
+	require.Zero(t, unfinished)
+	requireDifferenceContaining(t, differences, "STRK jsonrpc: the Starknet family's row 0", "has no spec row")
+
+	differences, unfinished = familyRowDifferencesBefore(t, catalog, time.Now().Add(-time.Second), 4)
+	assert.Positive(t, unfinished)
+	assert.Empty(t, differences)
+}
+
+// The lines, and the reply each names as its example, are the same on one goroutine and on many:
+// SOLANA with every row given another verdict differs on many replies, under every context, so each
+// line's example is its first reply, the first context's, whichever cell ends first.
+func TestFamilyCheck_OneWorkerAndManyGiveTheSameLines(t *testing.T) {
+	rows := familyRowsAsSpecRows(t, ChainFamilySolana, spectypes.APIInterfaceJsonRPC)
+	require.Greater(t, len(rows), 2)
+	changed := make([]*spectypes.ErrorRow, 0, len(rows))
+	for _, row := range rows {
+		moved := *row
+		moved.Error = RouterErrorChainTxNotFound.Name
+		if row.Error == moved.Error {
+			moved.Error = RouterErrorChainBlockNotFound.Name
+		}
+		changed = append(changed, &moved)
+	}
+	catalog := map[string]spectypes.Spec{
+		"SOLANA":  familyCheckSpec("SOLANA", nil, changed),
+		"SOLANAT": familyCheckSpec("SOLANAT", []string{"SOLANA"}, rows[:1]),
+	}
+	serial, unfinished := familyRowDifferencesBefore(t, catalog, time.Time{}, 1)
+	require.Zero(t, unfinished)
+	require.Greater(t, len(serial), 4, "the catalog must differ on many lines for the order to show")
+	for _, line := range serial {
+		if strings.HasPrefix(line, "SOLANA jsonrpc: spec row") {
+			assert.Contains(t, line, "(for example read family_check_probe, status 200,", "each line names the first reply that showed it")
+		}
+	}
+	for range 5 {
+		parallel, unfinished := familyRowDifferencesBefore(t, catalog, time.Time{}, 16)
+		require.Zero(t, unfinished)
+		require.Equal(t, serial, parallel)
 	}
 }
