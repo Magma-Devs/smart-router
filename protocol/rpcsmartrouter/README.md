@@ -455,6 +455,7 @@ smartrouter config.yml --use-static-spec specs/
 ```bash
 --cache-be "127.0.0.1:7778"          # Enable caching
 --cache-max-entry-bytes 1048576      # Largest reply written to the cache (off by default)
+--additional-cache-metrics           # Record what the cache decided per request (off by default)
 --strategy balanced                   # Provider selection strategy
 --metrics-listen-address ":7779"     # Prometheus metrics
 --log_level debug                    # Log verbosity
@@ -465,6 +466,14 @@ but not written to the cache, on either backend: encoding a multi-MB entry costs
 the cache more than its rare hits save. 1 MiB fits Solana `getBlock` replies (1.6–7 MB, hit about
 16% of the time). On ETH and Base, `eth_getBlockReceipts` replies run up to and past 1 MiB, so a
 cap that low there cuts those entries; size the cap per chain from `smartrouter_cache_entry_bytes`.
+
+`--additional-cache-metrics` adds the series that say why a lookup was skipped, what a lookup found
+by kind of key, what was written and why a reply was not, and on a RESP backend the bytes stored
+and the entry lifetimes: up to 86 series per method of a listener, and 7 per router
+([docs/METRICS.md](../../docs/METRICS.md#the-additional-cache-series)). It also adds the `cache`
+object to each request's `relay_end` event, which carries the same decisions for that request in up
+to 157 bytes ([docs/RELAY-END-EVENT.md](../../docs/RELAY-END-EVENT.md#cache)). Without it the
+router exports none of those series and writes no `cache` object.
 
 ### Per-request time budget (`router-relay-timeout`)
 
@@ -561,7 +570,7 @@ One row per answer, oldest first:
 | `Method` | the request's api, named as `relay_end` names it: without its leading slash, capped at 256 characters, and `Default-REDACTED` for an unlisted api the request named by URL, whose name would be the caller's own path |
 | `ProviderAddress` | who answered |
 | `StatusCode` | the status the upstream answered with. A 5xx or 429 that failed the attempt keeps its status here. `0` means no status came back. On gRPC a call that succeeded reads `200`, and a node's error reads its gRPC status code, `1` to `16` |
-| `Outcome` | `success`, `node-error` or `protocol-error`: what the router made of the answer. `unread` means the answer arrived after the router had stopped reading for its reply: a write's other deliveries, or a cross-validation straggler (see `/debug/cross-validation-events` for those) |
+| `Outcome` | `success`, `node-error` or `protocol-error`: what the router made of the answer. A JSON-RPC 5xx whose body is a request or data answer, which counts as the same body inside a 200, is `node-error`, and keeps the 5xx's status. `unread` means the answer arrived after the router had stopped reading for its reply: a write's other deliveries, or a cross-validation straggler (see `/debug/cross-validation-events` for those) |
 
 A cache hit, the router's own health check and a subscription record nothing: a subscription is
 served by the subscription managers, not the relay processor. Without `request_id` the route lists

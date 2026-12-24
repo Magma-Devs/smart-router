@@ -227,6 +227,13 @@ func (p *UpstreamWSPool) ReserveConnectionForSubscription(ctx context.Context) (
 	return p.take(ctx, true)
 }
 
+// ReserveConnectionLeaving is ReserveConnectionForSubscription for a subscription that must leave
+// free places of an exclusive pool free once it holds its own: refused with
+// ErrUpstreamConnectionsKeptFree when no more than those are left. A shared pool ignores free.
+func (p *UpstreamWSPool) ReserveConnectionLeaving(ctx context.Context, free int) (*UpstreamWSConnection, error) {
+	return p.takeLeaving(ctx, free)
+}
+
 // ReserveReplacementConnection is ReserveConnectionForSubscription for a subscription that holds
 // a slot on this pool already and releases it once it has the new one, as a restore does. On an
 // exclusive pool the new connection takes the held slot's place, so a full pool still serves it.
