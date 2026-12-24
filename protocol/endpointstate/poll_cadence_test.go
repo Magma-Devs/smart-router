@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/magma-Devs/smart-router/protocol/chainstate"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/stretchr/testify/require"
@@ -57,13 +58,24 @@ func TestResolveFlatPollInterval(t *testing.T) {
 	}{
 		{name: "ethereum at the default divisor", avgBlockTime: 12 * time.Second, divisor: DefaultPollDivisor, want: 6 * time.Second},
 		{name: "ethereum at divisor 1 halves the request rate", avgBlockTime: 12 * time.Second, divisor: 1, want: 12 * time.Second},
-		{name: "solana at divisor 1 stays sub-second", avgBlockTime: 400 * time.Millisecond, divisor: 1, want: 400 * time.Millisecond},
-		{name: "solana at the fastest allowed divisor", avgBlockTime: 400 * time.Millisecond, divisor: MaxPollDivisor, want: 50 * time.Millisecond},
+		{name: "bsc at divisor 1 stays sub-second", avgBlockTime: 450 * time.Millisecond, divisor: 1, want: 450 * time.Millisecond},
+		{name: "solana at divisor 0.5 is exactly the floor", avgBlockTime: 200 * time.Millisecond, divisor: 0.5, want: MinPollInterval},
+		{name: "solana at divisor 0.25 is above the floor", avgBlockTime: 200 * time.Millisecond, divisor: 0.25, want: 800 * time.Millisecond},
+		{name: "solana at the default divisor is floored", avgBlockTime: 200 * time.Millisecond, divisor: DefaultPollDivisor, want: MinPollInterval},
+		{name: "a 40ms chain is floored at every divisor, the slowest included", avgBlockTime: 40 * time.Millisecond, divisor: MinPollDivisor, want: MinPollInterval},
+		{name: "the fastest allowed divisor cannot pass the floor", avgBlockTime: 2 * time.Second, divisor: MaxPollDivisor, want: MinPollInterval},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, resolveFlatPollInterval(tc.avgBlockTime, tc.divisor))
 		})
 	}
+}
+
+// TestMinPollInterval_IsTheLongestThatKeepsTheWindow ties the floor to the two values it comes
+// from: at the floor the longest gap the traffic gate allows between real polls is exactly the
+// shortest staleness window. A change to either fails here until the floor moves with it.
+func TestMinPollInterval_IsTheLongestThatKeepsTheWindow(t *testing.T) {
+	require.Equal(t, chainstate.StalenessWindow(0), worstCaseGapBetweenPolls(MinPollInterval))
 }
 
 // TestNewEndpointMonitor_ResolvesFlatPollInterval checks the resolution happens at construction,
@@ -130,6 +142,7 @@ func TestEndpointMonitor_PollDivisor_ReachesLiveTracker(t *testing.T) {
 		{name: "divisor 0.25 gives four block times", avgBlockTime: 12 * time.Second, divisor: 0.25, want: 48 * time.Second},
 		{name: "four one-minute blocks run at the one-minute cap", avgBlockTime: time.Minute, divisor: 0.25, want: time.Minute},
 		{name: "a 10-minute chain polls every minute", avgBlockTime: 10 * time.Minute, divisor: 0, want: time.Minute},
+		{name: "a 40ms chain polls at the floor", avgBlockTime: 40 * time.Millisecond, divisor: 0, want: MinPollInterval},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

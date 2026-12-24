@@ -81,7 +81,8 @@ func TestAnsweredPollBelowAFreshPeerTipStillReportsTheAnswer(t *testing.T) {
 	_, err := m.GetOrCreateTracker("straggler-provider", &routersession.Endpoint{NetworkAddress: url, Enabled: true}, conn)
 	require.NoError(t, err)
 
-	time.Sleep(3200 * time.Millisecond)
+	// The gate forces a real poll every fifth cycle: 2s apart at the shortest interval.
+	time.Sleep(6800 * time.Millisecond)
 
 	polls := conn.polls.Load()
 	reported := sink.snapshot()
