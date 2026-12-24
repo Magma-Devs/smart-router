@@ -990,7 +990,7 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 	if m.additionalCacheMetrics {
 		m.cacheWritesTotalMetric = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "smartrouter_cache_writes_total",
-			Help: "Replies the router handed to its cache backend for writing, by the kind of key (identity|final_block|recent_block|latest|tag) and the store, which decides the entry's lifetime (finalized|non_finalized). Counted when the write is issued, whatever the backend then answers.",
+			Help: "Replies the router handed to its cache backend for writing, by the kind of key (identity|final_block|recent_block|latest|tag) and the store (finalized|non_finalized), which decides the entry's lifetime, except a block trace by hash, held for two minutes in the non-finalized store. Counted when the write is issued, whatever the backend then answers.",
 		}, append(append([]string{}, cacheWriteLabels...), "key", "store")))
 		m.cacheLookupBypassedTotalMetric = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "smartrouter_cache_lookup_bypassed_total",

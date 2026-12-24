@@ -6927,6 +6927,11 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 
 	// Write to cache in a non-blocking goroutine
 	go func() {
+		// Read here, off the response path: it walks a block trace, which can be megabytes.
+		var keepFor time.Duration
+		if byHash && !finalized {
+			keepFor = byHashKeepFor(apiName, copyReply.Data)
+		}
 		cacheCtx, cancel := context.WithTimeout(context.Background(), common.CacheWriteTimeout)
 		defer cancel()
 
@@ -6947,6 +6952,7 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 			// the call and the response path keeps mutating relayResult, so reading a field
 			// off it here would be a cross-goroutine read of live state.
 			StatusCode: statusCode,
+			KeepFor:    int64(keepFor),
 		})
 
 		if err != nil {
