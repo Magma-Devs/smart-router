@@ -32,8 +32,10 @@ func substrateRowsReason(change string) string {
 		"reads -32601, -32602 and a REST 400 by the code alone; where the check joins two rows' words, " +
 		"the row read first decides. Null block, header and body lookups are answers. Sidecar's " +
 		"\"Specified block number is larger than the current largest block\" is class C3/not_found, where " +
-		"the router's Sidecar REST row gives CHAIN_BLOCK_NOT_FOUND: both are data_scope, retried, and " +
-		"leave the endpoint not at fault"
+		"the router's Sidecar REST row gives CHAIN_BLOCK_NOT_FOUND. Both are data_scope, retried, and " +
+		"leave the endpoint not at fault, but a not_found row is an answer: from the reads stage on the " +
+		"router asks one more provider and then gives the client the node's reply, where " +
+		"CHAIN_BLOCK_NOT_FOUND keeps failing over"
 }
 
 var (
