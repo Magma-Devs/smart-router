@@ -4776,7 +4776,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 				// MAG-2159 (Topic B) tip harvest + tip-state update — gated on tip-eligibility so
 				// historical responses cannot poison the endpoint tip / estimator / metric
 				// (finding 4). harvestGen was captured before dispatch (finding 5).
-				rpcss.harvestAndUpdateTipFromRelay(targetEndpoint, chainMessage, localRelayResult.Reply, harvestGen, endpointAddress)
+				localRelayResult.TipBlock = rpcss.harvestAndUpdateTipFromRelay(targetEndpoint, chainMessage, localRelayResult.Reply, harvestGen, endpointAddress)
 
 				// latestServicedBlock: the block this response actually serviced (may be
 				// historical), used for OnSessionDone and propagated to downstream consumers
@@ -5892,19 +5892,23 @@ func (rpcss *RPCSmartRouterServer) forgetURLLatestBlockIfUntracked(endpointURL s
 // serviced" (latestServicedBlock) is a separate
 // concept the caller handles ungated. No-op when targetEndpoint is nil or the response is not
 // tip-eligible. harvestGen is the generation captured before dispatch (finding 5).
+//
+// It returns the tip the response reported, zero when it is not tip-eligible, whether or not the
+// tip stores took it: a block below the endpoint's stored tip is dropped there, and is the stale
+// answer smartrouter_served_lag_blocks counts.
 func (rpcss *RPCSmartRouterServer) harvestAndUpdateTipFromRelay(
 	targetEndpoint *routersession.Endpoint,
 	chainMessage chainlib.ChainMessage,
 	reply *pairingtypes.RelayReply,
 	harvestGen uint64,
 	endpointAddress string,
-) {
-	if targetEndpoint == nil {
-		return
-	}
+) int64 {
 	tip, ok := rpcss.tipBlockFromRelay(chainMessage, reply)
 	if !ok {
-		return
+		return 0
+	}
+	if targetEndpoint == nil {
+		return tip
 	}
 	// recordRelayBlockObservation funnels through the gated RecordRelayObservation into the
 	// single-source-of-truth endpointtip store. The previous unconditional second write to
@@ -5913,7 +5917,7 @@ func (rpcss *RPCSmartRouterServer) harvestAndUpdateTipFromRelay(
 	// per-endpoint latest-block metrics) are gated on acceptance so a stale relay the store drops
 	// (replaced/removed tracker, or older-than-stored observation) cannot still poison them.
 	if !rpcss.recordRelayBlockObservation(targetEndpoint, harvestGen, tip) {
-		return
+		return tip
 	}
 	// Router-wide latest-block metric, sourced from the guarded tip (the bootstrap atomic is retired,
 	// T3). By the time recordRelayBlockObservation returns, the monitor's OnTipObservation hook has
@@ -5957,6 +5961,7 @@ func (rpcss *RPCSmartRouterServer) harvestAndUpdateTipFromRelay(
 		)
 		rpcss.forgetURLLatestBlockIfUntracked(targetEndpoint.NetworkAddress)
 	}
+	return tip
 }
 
 // endpointObservationGeneration returns the live observation generation for an endpoint
