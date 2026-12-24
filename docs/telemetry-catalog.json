@@ -695,6 +695,22 @@
       "notes": ""
     },
     {
+      "name": "smartrouter_cache_lookup_spellings_total",
+      "type": "counter",
+      "help": "Lookups on the primary cache tier whose request is written a way another client writes differently, by the spelling it holds (evm_hex_case|jsonrpc_empty_params|rest_query|evm_hex_prefix|evm_hex_leading_zero|jsonrpc_null_params|json_string_escape). A lookup is counted once under each spelling its request holds, and under none when it holds none. Counting changes no key.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method",
+        "spelling"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "additional-cache-metrics",
+      "notes": ""
+    },
+    {
       "name": "smartrouter_cache_misses_in_flight_total",
       "type": "counter",
       "help": "Client requests that no cache tier served, the primary and then the secondary where one is active, while another such request for the same cache key had not ended on this router. Once per client request.",
@@ -2863,6 +2879,11 @@
             },
             {
               "name": "key_kind",
+              "type": "string",
+              "always": false
+            },
+            {
+              "name": "spelling_key",
               "type": "string",
               "always": false
             },

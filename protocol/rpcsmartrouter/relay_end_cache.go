@@ -24,13 +24,14 @@ const (
 // relayEndCache is relay_end's cache object: what the cache step did on the attempt whose result
 // the relay ended with, and what the router decided about writing that result's reply.
 type relayEndCache struct {
-	lookup    string
-	bypass    string
-	key       string // the cache key's fingerprint, 16 hex digits; "" when no key was computed
-	keyKind   string
-	inFlight  bool
-	write     string
-	writeSkip string
+	lookup      string
+	bypass      string
+	key         string // the cache key's fingerprint, 16 hex digits; "" when no key was computed
+	keyKind     string
+	spellingKey string // the fingerprint of the key of the request written the plain way; "" when that is its own key
+	inFlight    bool
+	write       string
+	writeSkip   string
 }
 
 // relayEndCacheOf reads the object off the result the relay ended with. Nil when that result
@@ -53,6 +54,9 @@ func relayEndCacheOf(result *common.RelayResult) *relayEndCache {
 	}
 	if report.HasKey {
 		cache.key = cacheKeyHex(report.KeyFingerprint)
+		if report.HasSpellingKey {
+			cache.spellingKey = cacheKeyHex(report.SpellingKeyFingerprint)
+		}
 	}
 	switch {
 	case decision.Skip != "":
@@ -99,6 +103,9 @@ func (c *relayEndCache) MarshalZerologObject(event *zerolog.Event) {
 	}
 	if c.key != "" {
 		event.Str("key", c.key).Str("key_kind", c.keyKind)
+	}
+	if c.spellingKey != "" {
+		event.Str("spelling_key", c.spellingKey)
 	}
 	if c.inFlight {
 		event.Bool("in_flight", true)

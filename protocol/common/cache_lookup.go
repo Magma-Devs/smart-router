@@ -124,6 +124,42 @@ const (
 // CacheKeyKinds lists the enum above.
 var CacheKeyKinds = []string{CacheKeyIdentity, CacheKeyFinalBlock, CacheKeyRecentBlock, CacheKeyLatest, CacheKeyTag}
 
+// A way a request is written that gives it a cache key of its own, though the plain way of writing
+// it asks the same question: the spelling label of smartrouter_cache_lookup_spellings_total. A
+// closed enum. The protocol reads the first three as it reads the plain way, and relay_end's
+// cache.spelling_key is the key of the request written without them. The last four are counted
+// and belong to no key.
+const (
+	// CacheSpellingEVMHexCase: an eth_, debug_ or trace_ call whose params hold a string of 0x
+	// and hex digits with a digit in upper case.
+	CacheSpellingEVMHexCase = "evm_hex_case"
+	// CacheSpellingJSONRPCEmptyParams: a JSON-RPC or Tendermint RPC call written with
+	// "params":[], which it may leave out.
+	CacheSpellingJSONRPCEmptyParams = "jsonrpc_empty_params"
+	// CacheSpellingRESTQuery: a REST url whose query pairs are not in the order of their names,
+	// or whose query holds a percent-escape in lower case.
+	CacheSpellingRESTQuery = "rest_query"
+	// CacheSpellingEVMHexPrefix: an eth_, debug_ or trace_ call whose params hold a string of 0X
+	// and hex digits.
+	CacheSpellingEVMHexPrefix = "evm_hex_prefix"
+	// CacheSpellingEVMHexLeadingZero: an eth_, debug_ or trace_ call whose params hold a hex
+	// string of 2 to 16 digits that starts with a zero: a quantity written with a leading zero,
+	// or bytes that short.
+	CacheSpellingEVMHexLeadingZero = "evm_hex_leading_zero"
+	// CacheSpellingJSONRPCNullParams: a JSON-RPC or Tendermint RPC call written with
+	// "params":null.
+	CacheSpellingJSONRPCNullParams = "jsonrpc_null_params"
+	// CacheSpellingJSONStringEscape: a JSON-RPC or Tendermint RPC request with a string that
+	// holds an escape its writer had no need of, as \u0041 for A.
+	CacheSpellingJSONStringEscape = "json_string_escape"
+)
+
+// CacheSpellings lists the enum above.
+var CacheSpellings = []string{
+	CacheSpellingEVMHexCase, CacheSpellingJSONRPCEmptyParams, CacheSpellingRESTQuery, CacheSpellingEVMHexPrefix,
+	CacheSpellingEVMHexLeadingZero, CacheSpellingJSONRPCNullParams, CacheSpellingJSONStringEscape,
+}
+
 // The store a reply is written to, which decides how long it lives: CacheWriteDecision.Store, the
 // store label of smartrouter_cache_writes_total and relay_end's cache.write. A closed enum.
 const (
@@ -229,7 +265,12 @@ type CacheLookupReport struct {
 	// KeyFingerprint is CacheKeyFingerprint of the lookup's request hash; read it only when
 	// HasKey is true.
 	KeyFingerprint uint64
-	HasKey         bool
+	// SpellingKeyFingerprint is CacheKeyFingerprint of the request hash the lookup would have used
+	// had the request been written the plain way (CacheSpelling*); read it only when
+	// HasSpellingKey is true, which it is when that hash is not the lookup's own.
+	SpellingKeyFingerprint uint64
+	HasKey                 bool
+	HasSpellingKey         bool
 	// InFlight is true when no tier served the attempt while another request for the same key,
 	// which no tier served either, had not ended on this router.
 	InFlight bool

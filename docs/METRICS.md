@@ -1103,6 +1103,7 @@ histogram_quantile(0.95, sum by (spec, endpoint_id, le) (rate(smartrouter_served
 | `smartrouter_cache_latency_milliseconds` | Histogram | `spec`, `apiInterface`, `method`, `cache_tier` | Cache lookup latency, observed on **every attempted lookup** (hits and non-hits). |
 | `smartrouter_cache_lookup_bypassed_total` | Counter | `spec`, `apiInterface`, `method`, `reason` | With `--additional-cache-metrics`. Batches of a client request for which a cache tier was active and none was asked, by the rule that applied ([why no tier was asked](#why-no-tier-was-asked)). A batch is one attempt to serve the request: the first, each retry and each hedge; a write's broadcast and a cross-validated round go to several providers and are one batch each. Its cache step runs before a provider is chosen for it, so a batch is counted even when it then finds no provider left and sends nothing. `smartrouter_cache_requests_total` counts none of these. |
 | `smartrouter_cache_lookup_results_total` | Counter | `spec`, `apiInterface`, `method`, `key`, `result` | With `--additional-cache-metrics`. Lookups on the primary tier, by the kind of key they used ([the kind of key](#the-kind-of-key)) and what they found ([what a lookup found](#what-a-lookup-found)). It splits the lookups `smartrouter_cache_requests_total{cache_tier="primary"}` counts and sums to it. |
+| `smartrouter_cache_lookup_spellings_total` | Counter | `spec`, `apiInterface`, `method`, `spelling` | With `--additional-cache-metrics`. Lookups on the primary tier whose request is written a way another client writes differently, by the spelling it holds ([another spelling of the same call](#another-spelling-of-the-same-call)). A lookup is counted once under each spelling its request holds and not at all when it holds none, so the values do not sum to the lookups. Counting changes no key. |
 | `smartrouter_cache_misses_in_flight_total` | Counter | `spec`, `apiInterface`, `method` | With `--additional-cache-metrics`. Client requests that no cache tier served, their primary lookup and then the secondary tier where one is active, while another such request for the same cache entry had not ended on this router. A request the secondary tier served is not counted (`TestCacheDecisions_ServedBySecondaryIsNotInFlight`). Once per client request, whatever its retries and hedges. The router sends each of them: this is what joining identical requests would not send. Counted on one router; identical requests that land on two routers of a deployment are not seen. |
 | `smartrouter_cache_writes_total` | Counter | `spec`, `apiInterface`, `method`, `key`, `store` | With `--additional-cache-metrics`. Replies handed to the cache backend for writing, by the kind of key and by the store, which decides the entry's lifetime: `finalized` or `non_finalized`. A `debug_traceBlockByHash` reply is the exception: under `non_finalized`, a whole trace is held for two minutes. Counted when the write is issued, whatever the backend then answers; the same writes `smartrouter_cache_entry_bytes` observes. A `key` of `final_block` under `store` `non_finalized` is a settled block that got the short lifetime: the batch also held a request that names no block, or the reply itself said it was not final. |
 | `smartrouter_cache_write_skipped_total` | Counter | `spec`, `apiInterface`, `method`, `reason` | Replies the router decided not to write to the cache, by reason ([why a reply was not written](#why-a-reply-was-not-written)). `reason` = `size` is always counted; every other reason is counted with `--additional-cache-metrics`. Same on the gRPC and RESP backends. With the flag, it and `smartrouter_cache_writes_total` count every write decision. |
@@ -1116,18 +1117,19 @@ across `outcome`, where before `_failed_total` was a single series.
 ##### The additional cache series
 
 `--additional-cache-metrics` is off by default. With it the router records what its cache step
-decided for each request: it exports the four families marked above, every `reason` of
+decided for each request: it exports the five families marked above, every `reason` of
 `smartrouter_cache_write_skipped_total`, and on the RESP backend the three
 `smartrouter_resp_cache_entry_*` families, and it writes the `cache` object on each request's
 `relay_end` ([RELAY-END-EVENT.md](RELAY-END-EVENT.md#cache)). Without it the router exports none of
-those series, writes no `cache` object and keeps no count of the requests in flight: of the five
-families it counts `smartrouter_cache_write_skipped_total{reason="size"}` alone
+those series, writes no `cache` object, keeps no count of the requests in flight and reads no
+request's spelling: of the six families it counts `smartrouter_cache_write_skipped_total{reason="size"}` alone
 (`TestCacheDecisionSeries_WithoutTheFlag`, `TestCacheDecisions_WithoutTheFlag`,
-`TestCacheDecisions_RecordedOnlyWithTheFlag`).
+`TestCacheDecisions_RecordedOnlyWithTheFlag`, `TestCacheSpelling_ReadOnlyWithTheFlag`).
 
-The router looks up, serves and writes the same either way. The four sections below list the values
-the series and the object share. The flag costs the series in [How many series](#how-many-series)
-and up to 157 bytes on each `relay_end` line.
+The router looks up, serves and writes the same either way, under the same keys
+(`TestCacheSpelling_EveryKeyIsTheKeyWithoutTheCount`). The five sections below list the values the
+series and the object carry. The flag costs the series in [How many series](#how-many-series) and
+up to 191 bytes on each `relay_end` line.
 
 ##### Why no tier was asked
 
@@ -1185,7 +1187,55 @@ and a JSON-RPC or Tendermint RPC request is read without the whitespace between 
 with each object's members in name order
 ([One request, one key](RESP-CACHE.md#one-request-one-key)). Every token is read as written, so
 the same call with another letter case (`0X64` for `0x64`) or another number spelling has
-another hash and another entry.
+another hash and another entry. [Another spelling of the same call](#another-spelling-of-the-same-call)
+counts the lookups written such a way.
+
+##### Another spelling of the same call
+
+`spelling` on `smartrouter_cache_lookup_spellings_total`. Two clients that write one call two ways
+hold two entries, and each misses on what the other wrote. The router reads how each looked-up
+request is written and counts the ones that hold a spelling below. It reads the bytes the key is
+computed over and changes neither them nor the key.
+
+| `spelling` | The request holds | Read on | In `cache.spelling_key` |
+| --- | --- | --- | --- |
+| `evm_hex_case` | a string value of `0x` and hex digits, one of them in upper case, in the params of an `eth_`, `debug_` or `trace_` call: a checksummed address beside the same address in lower case | JSON-RPC | yes |
+| `jsonrpc_empty_params` | `"params":[]`, which JSON-RPC 2.0 lets a call leave out | JSON-RPC, Tendermint RPC | yes |
+| `rest_query` | a query whose pairs are not in the order of their names, or a percent-escape written with a lower-case hex digit (`%2f` for `%2F`) | REST | yes |
+| `evm_hex_prefix` | a string value of `0X` and hex digits in the params of an `eth_`, `debug_` or `trace_` call | JSON-RPC | no |
+| `evm_hex_leading_zero` | a string value of `0x` or `0X` and 2 to 16 hex digits, the first of them a zero, in the params of an `eth_`, `debug_` or `trace_` call: `0x064` beside `0x64` | JSON-RPC | no |
+| `jsonrpc_null_params` | `"params":null` | JSON-RPC, Tendermint RPC | no |
+| `json_string_escape` | a string value with an escape its writer had no need of: `\u0041` for `A`, `\/` for `/` | JSON-RPC, Tendermint RPC | no |
+
+The first three are spellings the protocol itself reads as one: hex digits decode alike in either
+case, a call with no parameters may leave `params` out, a percent-escape reads the same in either
+case, and query parameters of different names have no order. For a request that holds one of them
+`relay_end` carries `cache.spelling_key`, the fingerprint of the key the request has with all three
+written the plain way ([RELAY-END-EVENT.md](RELAY-END-EVENT.md#cache)). The other four are counted
+and nothing more: a node can refuse `0X`, a leading zero or `null` where it takes the plain way, and
+an escape is read only by decoding the string.
+
+What a count takes in:
+
+- **Once per lookup and spelling.** A request that holds two spellings is counted under both, and a
+  batch is counted once under a spelling however many of its calls hold it. Sum no two values to
+  count requests; compare each with `smartrouter_cache_lookup_results_total` of the same method.
+- **Hex strings in three method families.** `evm_hex_case`, `evm_hex_prefix` and
+  `evm_hex_leading_zero` read the params of methods named `eth_`, `debug_` or `trace_`, on the
+  JSON-RPC interface. A member name is not read, and neither is a string with an escape or with a
+  character that is no hex digit. Another method that takes hex strings is not counted.
+- **A leading zero by its shape.** `evm_hex_leading_zero` counts a quantity written with a leading
+  zero and also a byte string of up to 8 bytes whose first digit is a zero, a 4-byte selector among
+  them, where the zero is part of the value. Read it as an upper bound. A longer string, such as an
+  address or a hash, is not counted.
+- **Every REST url.** `rest_query` reads the query as written and decodes nothing. A query with a
+  `#`, a `;` or an empty pair is left alone. Pairs of one name keep their order, and so do all the
+  pairs when a name holds a `%`, a space or a byte outside printable ASCII; the escapes are still
+  read.
+- **Escapes a batch is keyed with.** The key of a batch holds the characters `<`, `>`, `&`, U+2028
+  and U+2029 as their lower-case `\u` escapes, so in a batch those five escapes are not counted.
+- **Requests in one layout only.** A JSON request that keeps the hash of its own bytes
+  ([One request, one key](RESP-CACHE.md#one-request-one-key)) is read as holding no spelling.
 
 ##### Why a reply was not written
 
@@ -1226,6 +1276,9 @@ On a router run with `--additional-cache-metrics`:
   `smartrouter_cache_requests_total{cache_tier="primary"}`, and its `result="hit"` share is
   `smartrouter_cache_success_total{cache_tier="primary"}`
   (`TestCacheDecisions_ByKeyKindOnTheRespBackend`).
+- **Spellings.** `smartrouter_cache_lookup_spellings_total` counts those same lookups, each once
+  under every spelling its request holds: a `spelling` over the lookups of its method is the share
+  of them written that way (`TestCacheSpelling_CountedAndOnRelayEnd`).
 - **Batches.** On a router whose primary tier is active, each batch of a request either looked up
   or was bypassed, so `cache_requests_total{cache_tier="primary"}` +
   `sum without (reason) (cache_lookup_bypassed_total)` counts its batches. A hit rate over that sum
@@ -1252,14 +1305,19 @@ For one method, on a router run with `--additional-cache-metrics`, in this order
 2. **Under which kind of key does it miss?** `cache_lookup_results_total` by `key` and `result`.
    Misses under `latest` are requests parsed at a tip no earlier request was parsed at. Misses under
    `identity` or `final_block` are entries that were never written or did not live long enough.
-3. **Is its reply written?** `cache_write_skipped_total` by `reason` beside `cache_writes_total` by
+3. **Is the entry there under another spelling?** `cache_lookup_spellings_total` by `spelling`
+   beside the method's lookups. A share near zero rules spelling out. A large share of
+   `evm_hex_case`, `jsonrpc_empty_params` or `rest_query` says clients write the call in more than
+   one way, and `relay_end`'s `cache.spelling_key` says which requests would share an entry
+   ([RELAY-END-EVENT.md](RELAY-END-EVENT.md#cache)).
+4. **Is its reply written?** `cache_write_skipped_total` by `reason` beside `cache_writes_total` by
    `key` and `store`. A method with lookups and no writes can never hit, and the reason names the
    rule to look at (`size`, `older_than_tip`, `empty_result`, `block_tag`).
-4. **Would joining identical requests help?** `cache_misses_in_flight_total` beside the lookups
+5. **Would joining identical requests help?** `cache_misses_in_flight_total` beside the lookups
    that no tier served: `cache_requests_total` minus `cache_success_total` on the primary tier, less
    `cache_success_total{cache_tier="secondary"}` where a secondary tier is active. The ratio is a
    floor: a request that was retried missed more than once and is counted in flight once.
-5. **Would a longer lifetime help, and what would it cost?** `relay_end`'s `cache.key` gives the gap
+6. **Would a longer lifetime help, and what would it cost?** `relay_end`'s `cache.key` gives the gap
    between a write and the next request for the same key
    ([RELAY-END-EVENT.md](RELAY-END-EVENT.md#cache)). On the RESP backend
    `smartrouter_resp_cache_entry_lifetime_seconds` is the lifetime in force and
@@ -1267,17 +1325,19 @@ For one method, on a router run with `--additional-cache-metrics`, in this order
 
 ##### How many series
 
-With `--additional-cache-metrics` the five families above hold one series per method and value
-seen. The most one method of one listener can reach is 88: 10 for writes (5 kinds of key × 2 stores), 45 for lookups (5 kinds × 9
-results), 9 bypass reasons, 23 skip reasons and 1 for in-flight misses
+With `--additional-cache-metrics` the six families above hold one series per method and value
+seen. The most one method of one listener can reach is 95: 10 for writes (5 kinds of key × 2 stores), 45 for lookups (5 kinds × 9
+results), 9 bypass reasons, 23 skip reasons, 7 spellings and 1 for in-flight misses
 (`TestCacheDecisionSeries_AreBoundedByTheEnums`). A method reaches few of them, because the kind of
 key follows from the request: a read by number moves between `final_block`, `recent_block` and
-`latest`, and a read by hash stays on `identity`. The six requests of
+`latest`, and a read by hash stays on `identity`. The spellings follow from the interface: a
+JSON-RPC method can hold six of the seven, a Tendermint RPC method three and a REST method one.
+The six requests of
 `TestCacheDecisions_ByKeyKindOnTheRespBackend`, which use every kind of key on three methods, leave
 11 series. `method` is the bounded label the other cache families carry. On the RESP backend the
 flag adds 7 series more per router: 2 stores on each of the two byte counters and 3 lifetimes.
 
-Without the flag a method of a listener holds at most one of the 88,
+Without the flag a method of a listener holds at most one of the 95,
 `smartrouter_cache_write_skipped_total{reason="size"}`, and the RESP backend none of the 7.
 
 > **Migration note (secondary-cache release).** These series previously had no

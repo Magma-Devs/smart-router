@@ -468,11 +468,12 @@ the cache more than its rare hits save. 1 MiB fits Solana `getBlock` replies (1.
 cap that low there cuts those entries; size the cap per chain from `smartrouter_cache_entry_bytes`.
 
 `--additional-cache-metrics` adds the series that say why a lookup was skipped, what a lookup found
-by kind of key, what was written and why a reply was not, and on a RESP backend the bytes stored
-and the entry lifetimes: up to 86 series per method of a listener, and 7 per router
+by kind of key, which looked-up requests another spelling of the same call would share a key with,
+what was written and why a reply was not, and on a RESP backend the bytes stored and the entry
+lifetimes: up to 93 series per method of a listener, and 7 per router
 ([docs/METRICS.md](../../docs/METRICS.md#the-additional-cache-series)). It also adds the `cache`
 object to each request's `relay_end` event, which carries the same decisions for that request in up
-to 157 bytes ([docs/RELAY-END-EVENT.md](../../docs/RELAY-END-EVENT.md#cache)). Without it the
+to 191 bytes ([docs/RELAY-END-EVENT.md](../../docs/RELAY-END-EVENT.md#cache)). Without it the
 router exports none of those series and writes no `cache` object.
 
 ### Per-request time budget (`router-relay-timeout`)
