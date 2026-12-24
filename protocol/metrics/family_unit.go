@@ -21,6 +21,8 @@ const (
 	UnitUnixSeconds Unit = "unix_seconds"
 	// UnitBlockHeight is a block number of the chain the series names.
 	UnitBlockHeight Unit = "block_height"
+	// UnitBlocks is a number of blocks of the chain the series names: a distance, not a height.
+	UnitBlocks Unit = "blocks"
 )
 
 // UnitlessReason is why a family's value has no unit.
@@ -41,7 +43,7 @@ const (
 )
 
 // Units are every Unit a family may declare.
-var Units = []Unit{UnitSeconds, UnitMilliseconds, UnitBytes, UnitUnixSeconds, UnitBlockHeight}
+var Units = []Unit{UnitSeconds, UnitMilliseconds, UnitBytes, UnitUnixSeconds, UnitBlockHeight, UnitBlocks}
 
 // UnitlessReasons are every UnitlessReason a family may declare.
 var UnitlessReasons = []UnitlessReason{UnitlessCount, UnitlessFlag, UnitlessCode, UnitlessInfo, UnitlessScore}

@@ -87,6 +87,7 @@ name and the `disabled` sentinel live in
   `1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000`. The exception is
   `smartrouter_own_latency_milliseconds`, whose buckets start at `0.05`.
 - **Attempt histograms** (`retry_attempts`, `hedge_attempts`) use integer buckets `1…10`.
+- **`smartrouter_served_lag_blocks`** counts blocks, in buckets `0, 1, 2, 5, 10, 20, 40, 80, 160, 640`.
 - **Common labels**:
   - `spec` — chain spec id (e.g. `ETH1`, `COSMOSHUB`).
   - `apiInterface` — `jsonrpc`, `tendermintrpc`, `rest`, `grpc`.
@@ -183,7 +184,7 @@ readers, read from the code by [`cmd/telemetrycatalog`](../cmd/telemetrycatalog/
   | `name`, `type`, `help` | as the family registers them; `type` is `counter`, `gauge`, `histogram` or `summary` |
   | `labels` | the variable labels, in order |
   | `const_labels` | labels with one fixed value; left out when there are none |
-  | `unit` | what the value is measured in: `seconds`, `milliseconds`, `bytes`, `unix_seconds` (a point in time, seconds since the Unix epoch, not a duration) or `block_height` (a block number of the series' chain); `""` when the value has none |
+  | `unit` | what the value is measured in: `seconds`, `milliseconds`, `bytes`, `unix_seconds` (a point in time, seconds since the Unix epoch, not a duration) `block_height` (a block number of the series' chain) or `blocks` (a number of blocks of the series' chain: a distance, not a height); `""` when the value has none |
   | `unitless` | why the value has no unit: `count` (it counts events, or things at a moment), `flag` (1 or 0), `code` (a code the help decodes), `info` (always 1; the labels carry the information) or `score` (a dimensionless score); `""` when `unit` is set |
   | `component` | the process that serves the family: `router` or `cache` |
   | `requires` | the setting without which the process does not register the family: `resp-cache` for the RESP backend's `smartrouter_resp_cache_*`, and `additional-cache-metrics` for the families that flag adds, of which `smartrouter_resp_cache_entry_*` take `resp-cache` too; `""` when the process registers it whenever it serves metrics, as it does its page's own families |
@@ -1021,6 +1022,50 @@ sum by (provider) (increase(smartrouter_rate_limit_holdoffs_total{event="suppres
 | `smartrouter_consistency_total` | Counter | `spec`, `apiInterface`, `method` | Requests enforcing consistency (seenBlock). |
 | `smartrouter_consistency_success_total` | Counter | `spec`, `apiInterface`, `method` | Consistency-enforced requests that succeeded. |
 | `smartrouter_consistency_failed_total` | Counter | `spec`, `apiInterface`, `method` | Consistency-enforced requests that failed. |
+| `smartrouter_served_lag_blocks` | Histogram | `spec`, `apiInterface`, `endpoint_id` | How many blocks behind the chain head the answer to a request for the chain's latest block was, per provider that served it. See [how fresh a served answer is](#how-fresh-a-served-answer-is). |
+
+##### How fresh a served answer is
+
+The consistency counters say how often the router passed a provider over for being too far behind.
+They move with the limit: a higher `allowed_block_lag_for_qos_sync` lowers them whether or not the
+answers got fresher. `smartrouter_served_lag_blocks` measures the answers themselves.
+
+- **What is observed.** One observation per client request for the chain's latest block that a
+  provider answered: `eth_blockNumber`, `eth_getBlockByNumber("latest")` and their equivalents on
+  other chains (the spec's `GET_BLOCKNUM` method, and its `GET_BLOCK_BY_NUM` method asked for
+  `latest`). The block is read from the reply that reached the client, so a hedge's losing reply
+  and the other replies of a cross-validated request are not observed.
+- **The value** is the router's chain head, `smartrouter_latest_block`, minus the block the reply
+  reported, read as the request ends. A reply at or ahead of the head is `0`.
+- **What is not observed:** a cache hit, a reply about a historical block, a JSON-RPC batch, a
+  REST or GraphQL reply (the router reads no block from them), a request that failed, and a
+  request served while the router knew no fresh head. The Solana family is not observed either: a
+  reply's `result.context.slot` is at the commitment its client asked for, and a `finalized` read
+  is below a `confirmed` one on the same healthy node.
+- **The head is the router's own.** It is the highest block its providers reported, in replies and
+  in polls, so it is as fresh as the freshest of them, and the value is a lower bound of the
+  distance to the chain's real head. What it leaves out is what the chain produced since that
+  freshest report. Where several providers answer requests, that is the time since the last
+  answer. Where one provider answers every request, the head is ahead of that provider only since
+  the last poll of another one: a lag below the chain's block rate times the age of that poll
+  reads `0`, which at a poll every 8 seconds on a chain of 5 blocks a second is up to 40 blocks.
+  `served_block` of [`relay_end`](RELAY-END-EVENT.md) is the block itself, to compare with a head
+  read outside the router.
+- **Blocks, not seconds.** Divide by the chain's measured block rate for seconds.
+- **Series.** 13 per provider that served such a request, per chain and interface.
+
+```promql
+# blocks behind, worst 5% of the answers each provider served
+histogram_quantile(0.95, sum by (spec, endpoint_id, le) (rate(smartrouter_served_lag_blocks_bucket[15m])))
+
+# share of answers more than 10 blocks behind
+1 - sum by (spec, endpoint_id) (rate(smartrouter_served_lag_blocks_bucket{le="10"}[15m]))
+  / sum by (spec, endpoint_id) (rate(smartrouter_served_lag_blocks_count[15m]))
+
+# the same quantile in seconds, by the rate the router's head moves at
+histogram_quantile(0.95, sum by (spec, endpoint_id, le) (rate(smartrouter_served_lag_blocks_bucket[15m])))
+  / on (spec) group_left () max by (spec) (deriv(smartrouter_latest_block[15m]))
+```
 
 #### Hedging
 
