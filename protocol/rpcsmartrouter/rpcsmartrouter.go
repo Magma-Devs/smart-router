@@ -2823,8 +2823,8 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 	// chain's unknown-write alert reads it.
 	chainPolicy := common.ChainErrorPolicyOf(chainID)
 	smartRouterMetricsManager.SetSpecWriteRows(chainID, rpcEndpoint.ApiInterface, chainPolicy.WriteRowsAct(rpcEndpoint.ApiInterface))
-	if stage := common.CurrentSpecRowsStage(); stage != common.SpecRowsStageShadow && chainPolicy != nil && !chainPolicy.Bundled() {
-		utils.FormatWarning("The spec error rows stage lets spec rows act, but this router has no bundled specs: the chain's rows, from --use-static-spec, are counted, never used", nil,
+	if stage := common.CurrentSpecRowsStage(); stage != common.SpecRowsStageShadow && chainPolicy != nil && !chainPolicy.MayAct() {
+		utils.FormatWarning("The spec error rows stage lets spec rows act, but not every spec source this router loaded is pinned to one lava-specs commit: the chain's rows are counted, never used", nil,
 			utils.LogAttr("chain_id", chainID), utils.LogAttr("api_interface", rpcEndpoint.ApiInterface), utils.LogAttr("stage", string(stage)))
 	}
 
@@ -4181,7 +4181,7 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 	cmdRPCSmartRouter.Flags().Bool(DebugProbesFlagName, false, "adding information to probes")
 	cmdRPCSmartRouter.Flags().StringArray(common.UseStaticSpecFlag, nil, "load specs from file, directory, or remote URL (GitHub/GitLab, at a branch, tag or commit). Can be specified multiple times; later sources override earlier ones for same chain ID. Required without a bundle (--bundled-spec-dir), and a source that fails then stops the boot. Over a bundle it gives api definitions only, the error rows stay the bundled ones, and a source that fails leaves the bundled specs")
 	cmdRPCSmartRouter.Flags().String(common.BundledSpecDirFlag, common.DefaultBundledSpecDir, "folder of one lava-specs commit, with its SPEC_COMMIT: the specs the router boots on with no --use-static-spec and falls back to. No folder there means no bundle; the released image has none")
-	cmdRPCSmartRouter.Flags().String(common.SpecErrorRowsStageFlag, string(common.SpecRowsStageShadow), "which replies a chain's spec error rows decide (shadow|reads|all): shadow counts them beside the router's own rows (smartrouter_spec_error_rows_*), reads lets them decide reads, all reads and writes with each chain's write_rows. Only the specs of a bundle (--bundled-spec-dir) act: a router without one counts its --use-static-spec rows, never uses them")
+	cmdRPCSmartRouter.Flags().String(common.SpecErrorRowsStageFlag, string(common.SpecRowsStageShadow), "which replies a chain's spec error rows decide (shadow|reads|all): shadow counts them beside the router's own rows (smartrouter_spec_error_rows_*), reads lets them decide reads, all reads and writes with each chain's write_rows. The rows act only when every spec source the router loaded is pinned to one lava-specs commit (smartrouter_spec_rows_may_act): otherwise they are counted, never used")
 	cmdRPCSmartRouter.Flags().String(common.GitHubTokenFlag, "", "GitHub personal access token for accessing private repositories (public repos are fetched via unmetered tarball downloads and need no token)")
 	cmdRPCSmartRouter.Flags().String(common.GitLabTokenFlag, "", "GitLab personal access token for accessing private repositories (supports gitlab.com and self-hosted instances)")
 	cmdRPCSmartRouter.Flags().Duration(common.EpochDurationFlag, 0, "duration of each epoch for time-based epoch system (e.g., 30m, 1h). Epochs always run: unset or 0 uses the standalone default of 15m, and a negative value is refused at startup")

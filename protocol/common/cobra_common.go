@@ -95,9 +95,9 @@ const (
 
 	// SpecErrorRowsStageFlag is the switch (PRD per-chain error classification §7 Step 2; MAG-5609):
 	// which replies a chain's spec rows decide. shadow (default): none, they are counted beside the
-	// router's own rows; reads: reads; all: reads and writes, and each chain's write_rows. Only the
-	// specs of a bundle (--bundled-spec-dir) act: a router without one counts the rows of its
-	// --use-static-spec sources and never uses them.
+	// router's own rows; reads: reads; all: reads and writes, and each chain's write_rows. The rows
+	// act only when every spec source the router loaded is pinned to one lava-specs commit (PRD §5.4,
+	// staticspec.SpecCatalog.RowsMayAct): otherwise they are counted and never used.
 	SpecErrorRowsStageFlag = "spec-error-rows-stage"
 
 	// GitHubTokenFlag is a GitHub personal access token for accessing private repositories.
