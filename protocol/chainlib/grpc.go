@@ -469,6 +469,13 @@ func logGrpcRelayReceived(ctx context.Context, method string, headers []pairingt
 	)
 }
 
+// grpcReplyIsServed reports whether result's Data is the method's own reply: the gRPC sender and the
+// cache write that as HTTP 200, and 0 is gRPC's OK. Any other status is the node's gRPC code, and
+// Data is then that status in JSON (GrpcNodeErrorResponse).
+func grpcReplyIsServed(result *common.RelayResult) bool {
+	return result.StatusCode == http.StatusOK || result.StatusCode == int(codes.OK)
+}
+
 // Serve http server for GrpcChainListener
 func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.ConsumerCmdFlags) {
 	// Guard that the GrpcChainListener instance exists
@@ -611,14 +618,17 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 		headersToReply := convertRelayMetaDataToMDMetaData(relayReply.Metadata)
 		trailersToReply := convertRelayMetaDataToMDMetaData(relayReply.Trailers)
 
-		// try checking for node errors.
-		nodeError := &GrpcNodeErrorResponse{}
-		unMarshalingError := json.Unmarshal(relayReply.Data, nodeError)
-		if unMarshalingError == nil {
-			// The node's status as it answered: code, message and details, the router's credentials
-			// withheld (MAG-5129). A node's refusal of the router (PermissionDenied, Unauthenticated)
-			// passes the same way: a node's reply is never rewritten.
-			return nil, headersToReply, trailersToReply, nodeError.Status().Err()
+		// The relay's status says whether Data is the method's reply or a node's error status in JSON.
+		// The bytes cannot: a protobuf reply can read as JSON too (a CosmWasm query's, whose field 1
+		// holds the contract's JSON).
+		if !grpcReplyIsServed(relayResult) {
+			nodeError := &GrpcNodeErrorResponse{}
+			if json.Unmarshal(relayReply.Data, nodeError) == nil {
+				// The node's status as it answered: code, message and details, the router's credentials
+				// withheld (MAG-5129). A node's refusal of the router (PermissionDenied, Unauthenticated)
+				// passes the same way: a node's reply is never rewritten.
+				return nil, headersToReply, trailersToReply, nodeError.Status().Err()
+			}
 		}
 		return relayReply.Data, headersToReply, trailersToReply, nil
 	}
