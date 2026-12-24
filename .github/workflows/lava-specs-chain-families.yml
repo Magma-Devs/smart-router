@@ -40,7 +40,7 @@ jobs:
   lava-specs-chain-families:
     name: lava-specs chain families
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 50
     env:
       CGO_ENABLED: "0"
       LAVA_SPECS_DIR: ${{ github.workspace }}/.lava-specs
@@ -67,11 +67,14 @@ jobs:
       # rows on main give it (PRD §8.2 "Families", MAG-5607), apart from the rows that stay in
       # router code. A lava-specs change that adds or takes away a chain's rows fails here.
       # Each step runs whatever the one before it found: a red check never hides another.
-      # The step compares 10.2 million replies, which takes a hosted runner ten to fourteen minutes,
-      # past go test's default limit of ten, and a run that times out prints no difference at all.
+      # The step compares 84.5 million replies at lava-specs 05132af, on every core of the runner, in
+      # 14 to 19 minutes. A chain's replies are every code and text its rows read, under every method a
+      # row names, so the count grows faster than the rows. The test starts no comparison in the last
+      # two minutes before -timeout and prints the differences the comparisons it ran found, so a slow
+      # run still shows them.
       - name: Check every lava-specs chain's error rows give its family's verdicts
         if: ${{ !cancelled() }}
-        run: go test ./protocol/common -run '^TestLavaSpecRowsMatchTheRouterFamilies$' -count=1 -v -timeout 25m
+        run: go test ./protocol/common -run '^TestLavaSpecRowsMatchTheRouterFamilies$' -count=1 -v -timeout 40m
 
       # The write-method lock's table (utils/keeper/write_methods_table.go, MAG-5593) covers every
       # api lava-specs marks stateful, and forces nothing on the catalog as it stands. A new write
