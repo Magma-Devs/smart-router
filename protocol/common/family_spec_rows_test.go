@@ -653,9 +653,9 @@ func lotusRowsPairedWithETH1Lines() map[string]string {
 	return lines
 }
 
-// The reasons for lava-specs #309's differences. A row acts only in a router image that bundles a
-// lava-specs commit carrying it (PRD §5.4): on a read's reply from the reads stage on, and on a
-// write's only at stage all.
+// The reasons for lava-specs #309's differences. A row acts only in a router whose spec sources are
+// all pinned to a lava-specs commit carrying it (PRD §5.4): on a read's reply from the reads stage
+// on, and on a write's only at stage all.
 const (
 	eth1RefusedBeforePoolDifference = "lava-specs #309, MAG-5268 decision 2: every EVM node refuses this send before its " +
 		"pool, on eth_sendRawTransaction, eth_sendRawTransactionSync and eth_sendTransaction alone; the router acts on it at stage all"

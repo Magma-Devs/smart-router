@@ -200,6 +200,11 @@ type RelayCacheSet struct {
 	StatusCode int `json:"status_code"`
 	// KeyPrefix scopes every key this write derives; see RelayCacheGet.KeyPrefix.
 	KeyPrefix string `json:"key_prefix"`
+	// KeepFor, in nanoseconds, is how long the writer asks the store to keep an entry that is not
+	// final, when that is longer than the chain's short lifetime (core.Policy.KeptFor). Zero asks
+	// for nothing. A cache server that does not know the field keeps the entry for the short
+	// lifetime.
+	KeepFor int64 `json:"keep_for,omitempty"`
 }
 
 func (r *RelayCacheSet) GetKeyPrefix() string {
@@ -207,6 +212,13 @@ func (r *RelayCacheSet) GetKeyPrefix() string {
 		return r.KeyPrefix
 	}
 	return ""
+}
+
+func (r *RelayCacheSet) GetKeepFor() int64 {
+	if r != nil {
+		return r.KeepFor
+	}
+	return 0
 }
 
 func (r *RelayCacheSet) GetRequestHash() []byte {

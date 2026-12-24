@@ -8,13 +8,15 @@ import (
 	"github.com/magma-Devs/smart-router/utils/specfetcher"
 )
 
-// publishSpecSource writes, once per process, the spec sources the router loaded and whether they
-// failed as a whole (PRD §5.6, §6; MAG-5601): smartrouter_spec_source_info and
-// smartrouter_spec_source_fallback, every reason written, zeros included.
+// publishSpecSource writes, once per process, the spec sources the router loaded, whether they
+// failed as a whole (PRD §5.6, §6; MAG-5601) and whether their rows may act (PRD §5.4, MAG-5609):
+// smartrouter_spec_source_info, smartrouter_spec_source_fallback, every reason written, zeros
+// included, and smartrouter_spec_rows_may_act.
 func publishSpecSource(metricsManager *metrics.SmartRouterMetricsManager, catalog *staticspec.SpecCatalog) {
 	for _, source := range catalog.Sources {
 		metricsManager.SetSpecSourceInfo(source.Kind, sourceLabel(source.Source), source.Commit)
 	}
+	metricsManager.SetSpecRowsMayAct(catalog.RowsMayAct)
 	metricsManager.SetSpecSourceFallback(specfetcher.SourceFallbackReasons, catalog.SourceFallback)
 }
 

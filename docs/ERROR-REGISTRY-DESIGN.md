@@ -1209,7 +1209,7 @@ same list (§9.5, MAG-6260). A chain that declares nothing
 keeps every 2xx body as the answer, an HTML page included: some chains serve stored documents, HTML
 among them (Arweave's transaction data), and only the chain's list can say which reads those are.
 The opt-in does not wait on the spec rows' stage, whose go/no-go reads node errors only and cannot see
-these replies; like the rows, it acts only from the bundled specs (`common.RegisterChainPlainText`).
+these replies; like the rows, it acts only when every spec source is pinned (`common.RegisterChainPlainText`, PRD §5.4).
 JSON decoding keeps `"plain_text": []` apart from a missing key, and the merge keeps it on every chain
 that imports the one that declares it (`ErrorsSection.DeclaresPlainText`): a child of an opted-in
 chain is opted in too, whatever its `inherit` says (PRD §2.1, revision 15), and can only name more
@@ -1558,10 +1558,11 @@ source: these tests don't fetch it.
 rows and acts on none; `reads` lets them decide reads, ahead of the family table, in the results
 manager and in each sender (the JSON-RPC status pass, MAG-1870, still runs after them); `all` reads
 and writes, and a chain's `write_rows` acts on the interfaces it declares
-(`smartrouter_spec_write_rows`). Only a policy from a bundle (`--bundled-spec-dir`) acts (PRD §5.4,
-MAG-5601): with a bundle every chain's section is the bundled one, whatever `--use-static-spec` source
-its apis came from; a router without a bundle, as the released image is, counts its sources' rows and
-never uses them, and its boot warns when the stage is past `shadow`. The family tables stay in code at every stage; they go in the release
+(`smartrouter_spec_write_rows`). A policy acts only when every spec source the router loaded is
+pinned to one lava-specs commit (PRD §5.4, MAG-5609; `smartrouter_spec_rows_may_act`): with a bundle
+(`--bundled-spec-dir`) every chain's section is the bundled one, whatever `--use-static-spec` source
+its apis came from; a router with an unpinned source counts the rows and never uses them, and its
+boot warns when the stage is past `shadow`. The family tables stay in code at every stage; they go in the release
 after `all` passes its canary.
 
 ## 13. JSON-RPC and Tendermint RPC replies, in the chapter's order (MAG-5248)

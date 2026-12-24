@@ -6946,8 +6946,19 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 	rpcss.smartRouterEndpointMetrics.RecordCacheEntryWritten(chainId, apiInterface, apiName, bodyBytes)
 	rpcss.cacheWritten(protocolMessage, relayResult, byHash, requestedBlock, int64(blockDistanceForFinalizedData), finalized)
 
+	// A copy of a secondary-tier hit asks for no hold. Nothing says how old the entry it was taken
+	// from is, so a hold of its own would serve the trace past byHashHold, and two zones that read
+	// each other's cache would start one on every read. The copy lives for the short lifetime and
+	// the next reader finds the first entry again, for as long as its own hold lasts.
+	copiedFromSecondary := resolvedBlock != nil
+
 	// Write to cache in a non-blocking goroutine
 	go func() {
+		// Read here, off the response path: it walks a block trace, which can be megabytes.
+		var keepFor time.Duration
+		if byHash && !finalized && !copiedFromSecondary {
+			keepFor = byHashKeepFor(apiName, copyReply.Data)
+		}
 		cacheCtx, cancel := context.WithTimeout(context.Background(), common.CacheWriteTimeout)
 		defer cancel()
 
@@ -6968,6 +6979,7 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 			// the call and the response path keeps mutating relayResult, so reading a field
 			// off it here would be a cross-goroutine read of live state.
 			StatusCode: statusCode,
+			KeepFor:    int64(keepFor),
 		})
 
 		if err != nil {
