@@ -163,11 +163,11 @@ func TestJoinURLPath(t *testing.T) {
 			description: "RFC 3986 resolution: /cosmos/bank/.. is /cosmos/",
 		},
 		{
-			name:        "dot segments to the root are the base path",
+			name:        "dot segments to the root are the root path",
 			base:        "https://node.vendor.example/gateway/KEY",
 			path:        "/cosmos/..",
-			wantURL:     "https://node.vendor.example/gateway/KEY",
-			description: "a path that resolves to / is the base path itself, as / is",
+			wantURL:     "https://node.vendor.example/gateway/KEY/",
+			description: "a path that resolves to / is the root path, the base path with one trailing slash, as / is",
 		},
 		{
 			name:        "empty segments and a trailing slash stay",
@@ -217,6 +217,41 @@ func TestJoinURLPath(t *testing.T) {
 			path:        "/x?a=1;network=testnet;b=2",
 			wantURL:     "https://gateway.example/v1/x?network=mainnet&a=1;b=2",
 			description: "some servers split on ; as well as &",
+		},
+		{
+			name:        "a pair whose base name the base URL's query sets is left out",
+			base:        "https://gateway.example/v1?network=mainnet",
+			path:        "/x?network[]=testnet&network.id=testnet&Network%5B0%5D=testnet&height=5",
+			wantURL:     "https://gateway.example/v1/x?network=mainnet&height=5",
+			description: "a server that reads nested or array parameters reads each of them as network",
+		},
+		{
+			name:        "a + in a name is a space, as a query decoder reads it",
+			base:        "https://gateway.example/v1?net+work=mainnet",
+			path:        "/x?net%20work=testnet&height=5",
+			wantURL:     "https://gateway.example/v1/x?net+work=mainnet&height=5",
+			description: "net+work and net%20work are one name",
+		},
+		{
+			name:        "a name with a % that starts no escape is read decoded up to it",
+			base:        "https://gateway.example/v1?network=mainnet",
+			path:        "/x?network%5B0%5D%zz=testnet&net%zz=2&height=5",
+			wantURL:     "https://gateway.example/v1/x?network=mainnet&net%zz=2&height=5",
+			description: "network%5B0%5D%zz is network[0]%zz, as a lenient decoder reads it; net%zz sets no reserved name",
+		},
+		{
+			name:        "a dotted name whose base the base URL's query does not set stays",
+			base:        "https://gateway.example/v1?network=mainnet",
+			path:        "/cosmos/bank/v1beta1/supply?pagination.limit=10&pagination.key=AA%3D%3D&networks=2&net[]=3",
+			wantURL:     "https://gateway.example/v1/cosmos/bank/v1beta1/supply?network=mainnet&pagination.limit=10&pagination.key=AA%3D%3D&networks=2&net[]=3",
+			description: "Cosmos pagination, and names that only start like the set one, go as the caller wrote them",
+		},
+		{
+			name:        "a set name with a dot of its own is a base name too",
+			base:        "https://gateway.example/v1?api.version=2",
+			path:        "/x?api.version[]=3&api.versions=4&api.limit=5",
+			wantURL:     "https://gateway.example/v1/x?api.version=2&api.versions=4&api.limit=5",
+			description: "api.version[] is read as api.version; api is not set, so api.limit stays",
 		},
 		{
 			name:        "a path query that only repeats the base URL's pairs adds nothing",
@@ -275,9 +310,16 @@ func TestJoinURLPath(t *testing.T) {
 			description: "the router never matches the node url's path against the spec; a key in it can hold an encoded slash",
 		},
 		{
-			name:        "the node url's own encoded slash goes as configured with no request path",
+			name:        "the node url's own encoded slash goes as configured under the root path",
 			base:        "https://node.vendor.example/gateway/K%2FEY/",
 			path:        "/",
+			wantURL:     "https://node.vendor.example/gateway/K%2FEY/",
+			description: "the base path with one trailing slash: its own literal slash is dropped and the root's put in its place",
+		},
+		{
+			name:        "the node url's own encoded slash goes as configured with no request path",
+			base:        "https://node.vendor.example/gateway/K%2FEY/",
+			path:        "",
 			wantURL:     "https://node.vendor.example/gateway/K%2FEY",
 			description: "the base path itself, its trailing literal slash dropped as for any base path",
 		},
@@ -289,9 +331,16 @@ func TestJoinURLPath(t *testing.T) {
 			description: "it is no separator, so it is not trimmed as the trailing slash is, and no escape is lost",
 		},
 		{
-			name:        "the node url's trailing encoded slash stays with no request path",
+			name:        "the node url's trailing encoded slash stays under the root path",
 			base:        "https://node.vendor.example/gateway/KEY%2F",
 			path:        "/",
+			wantURL:     "https://node.vendor.example/gateway/KEY%2F/",
+			description: "the encoded slash is part of the last segment, and the root's slash follows it",
+		},
+		{
+			name:        "the node url's trailing encoded slash stays with no request path",
+			base:        "https://node.vendor.example/gateway/KEY%2F",
+			path:        "",
 			wantURL:     "https://node.vendor.example/gateway/KEY%2F",
 			description: "the base path itself, as configured",
 		},
@@ -352,6 +401,118 @@ func TestJoinURLPath(t *testing.T) {
 			description: "net/http sends the node url itself as /gw/KEY%7C/, so it ends in a literal slash, dropped as any is",
 		},
 		{
+			name:        "the root path is the base path with a trailing slash (MAG-6534)",
+			base:        "https://gateway.example/gateway/xlm/rest/KEY",
+			path:        "/",
+			wantURL:     "https://gateway.example/gateway/xlm/rest/KEY/",
+			description: "a gateway that serves a chain's root under its key answers .../KEY/ and not .../KEY",
+		},
+		{
+			name:        "the root path under a base path with a trailing slash has one slash (MAG-6534)",
+			base:        "https://gateway.example/gateway/xlm/rest/KEY/",
+			path:        "/",
+			wantURL:     "https://gateway.example/gateway/xlm/rest/KEY/",
+			description: "the base path's trailing slash is dropped and the root's put in its place, never .../KEY//",
+		},
+		{
+			name:        "an empty path adds nothing to the base path (MAG-6534)",
+			base:        "https://gateway.example/gateway/xlm/rest/KEY",
+			path:        "",
+			wantURL:     "https://gateway.example/gateway/xlm/rest/KEY",
+			description: "no path is not the root path",
+		},
+		{
+			name:        "an empty path drops the base path's trailing slash (MAG-6534)",
+			base:        "https://gateway.example/gateway/xlm/rest/KEY/",
+			path:        "",
+			wantURL:     "https://gateway.example/gateway/xlm/rest/KEY",
+			description: "the base path without its trailing literal slash, as every request path is joined under",
+		},
+		{
+			name:        "a path under the base path is unchanged beside the root path (MAG-6534)",
+			base:        "https://gateway.example/gateway/xlm/rest/KEY",
+			path:        "/fee_stats?x=1",
+			wantURL:     "https://gateway.example/gateway/xlm/rest/KEY/fee_stats?x=1",
+			description: "only the root path gains a slash",
+		},
+		{
+			name:        "the root path goes before the base URL's query (MAG-6534)",
+			base:        "https://gateway.example/gateway/xlm/rest/KEY?network=mainnet",
+			path:        "/",
+			wantURL:     "https://gateway.example/gateway/xlm/rest/KEY/?network=mainnet",
+			description: "the slash ends the path, and the query follows the whole path",
+		},
+		{
+			name:        "the root path with a query of its own goes before both queries (MAG-6534)",
+			base:        "https://gateway.example/gateway/xlm/rest/KEY?network=mainnet",
+			path:        "/?cursor=5&network=testnet",
+			wantURL:     "https://gateway.example/gateway/xlm/rest/KEY/?network=mainnet&cursor=5",
+			description: "the base URL's query first and as configured, then the path's",
+		},
+		{
+			name:        "a query alone is an empty path (MAG-6534)",
+			base:        "https://gateway.example/gateway/xlm/rest/KEY?network=mainnet",
+			path:        "?cursor=5",
+			wantURL:     "https://gateway.example/gateway/xlm/rest/KEY?network=mainnet&cursor=5",
+			description: "no path before the query, so nothing is added to the base path",
+		},
+		{
+			name:        "a fragment alone is an empty path (MAG-6534)",
+			base:        "https://gateway.example/gateway/xlm/rest/KEY",
+			path:        "#top",
+			wantURL:     "https://gateway.example/gateway/xlm/rest/KEY",
+			description: "no path before the fragment, which no request line carries",
+		},
+		{
+			name:        "two slashes are the root path (MAG-6534)",
+			base:        "https://gateway.example/gateway/xlm/rest/KEY",
+			path:        "//",
+			wantURL:     "https://gateway.example/gateway/xlm/rest/KEY/",
+			description: "url.Parse reads an empty path in //, but the caller wrote a path",
+		},
+		{
+			name:        "an encoded dot segment to the root is the root path (MAG-6534)",
+			base:        "https://gateway.example/gateway/xlm/rest/KEY",
+			path:        "/%2e",
+			wantURL:     "https://gateway.example/gateway/xlm/rest/KEY/",
+			description: "resolved to / before the join, so it is the root path",
+		},
+		{
+			name:        "a lone dot is the root path (MAG-6534)",
+			base:        "https://gateway.example/gateway/xlm/rest/KEY",
+			path:        ".",
+			wantURL:     "https://gateway.example/gateway/xlm/rest/KEY/",
+			description: "a path, resolved to /",
+		},
+		{
+			name:        "the root path of a base URL with no path adds nothing (MAG-6534)",
+			base:        "https://horizon.example",
+			path:        "/",
+			wantURL:     "https://horizon.example",
+			description: "net/http sends / for a URL with no path, so the request line is GET / either way",
+		},
+		{
+			name:        "the root path of a base URL that is a host and a slash adds nothing (MAG-6534)",
+			base:        "https://horizon.example/",
+			path:        "/",
+			wantURL:     "https://horizon.example",
+			description: "the trailing slash is no path of its own",
+		},
+		{
+			name:        "an empty path of a base URL with no path adds nothing (MAG-6534)",
+			base:        "https://horizon.example?network=mainnet",
+			path:        "",
+			wantURL:     "https://horizon.example?network=mainnet",
+			description: "the base URL as configured",
+		},
+		{
+			name:        "the root path of a base URL with no path keeps the queries in order (MAG-6534)",
+			base:        "https://horizon.example?network=mainnet",
+			path:        "/?cursor=5",
+			wantURL:     "https://horizon.example?network=mainnet&cursor=5",
+			description: "no path added; the base URL's query, then the path's",
+		},
+		{
 			name:        "invalid base URL",
 			base:        "://invalid",
 			path:        "/path",
@@ -407,6 +568,41 @@ func TestNodeUrlRequestURL(t *testing.T) {
 			wantURL:     "https://gateway.example/v1/cosmos/bank/v1beta1/params?network=mainnet",
 			wantSent:    "https://gateway.example/v1/cosmos/bank/v1beta1/params?network=mainnet&apikey=OPERATOR;tenant=ops",
 			description: "as JoinURLPath leaves it out",
+		},
+		{
+			name:        "the root path is the node url's path with a trailing slash (MAG-6534)",
+			path:        "/",
+			wantURL:     "https://gateway.example/v1/?network=mainnet",
+			wantSent:    "https://gateway.example/v1/?network=mainnet&apikey=OPERATOR;tenant=ops",
+			description: "the slash ends the path; the node url's query and the auth-query follow it",
+		},
+		{
+			name:        "the root path with a query of its own (MAG-6534)",
+			path:        "/?apikey=THEIRS&cursor=5",
+			wantURL:     "https://gateway.example/v1/?network=mainnet&cursor=5",
+			wantSent:    "https://gateway.example/v1/?network=mainnet&cursor=5&apikey=OPERATOR;tenant=ops",
+			description: "the path's query after the node url's, without the auth-query's names",
+		},
+		{
+			name:        "an empty path is the node url's path (MAG-6534)",
+			path:        "",
+			wantURL:     "https://gateway.example/v1?network=mainnet",
+			wantSent:    "https://gateway.example/v1?network=mainnet&apikey=OPERATOR;tenant=ops",
+			description: "no path is not the root path",
+		},
+		{
+			name:        "a pair whose base name the auth-query sets is left out",
+			path:        "/cosmos/bank/v1beta1/params?apikey[]=other&Tenant.id=other&height=5",
+			wantURL:     "https://gateway.example/v1/cosmos/bank/v1beta1/params?network=mainnet&height=5",
+			wantSent:    "https://gateway.example/v1/cosmos/bank/v1beta1/params?network=mainnet&height=5&apikey=OPERATOR;tenant=ops",
+			description: "a server that reads nested or array parameters reads each of them as the auth-query's",
+		},
+		{
+			name:        "a dotted name whose base the auth-query does not set stays",
+			path:        "/cosmos/bank/v1beta1/supply?pagination.limit=10&pagination.reverse=true",
+			wantURL:     "https://gateway.example/v1/cosmos/bank/v1beta1/supply?network=mainnet&pagination.limit=10&pagination.reverse=true",
+			wantSent:    "https://gateway.example/v1/cosmos/bank/v1beta1/supply?network=mainnet&pagination.limit=10&pagination.reverse=true&apikey=OPERATOR;tenant=ops",
+			description: "Cosmos pagination goes as the caller wrote it",
 		},
 		{
 			name:        "dot segments stay under the node url's path",
@@ -495,6 +691,80 @@ func TestResolveDotSegments(t *testing.T) {
 		"/./../a//": "/a//",
 	} {
 		require.Equal(t, want, ResolveDotSegments(path), path)
+	}
+}
+
+// TestAmbiguousRequestPath pins which decoded request paths, as url.URL.Path holds them, the parsers
+// refuse: a segment with a backslash, or a segment that is not itself "." or ".." but holds
+// one once its ";" parameters are dropped or once it is decoded one more time. A plain dot segment,
+// which the join resolves, and every other path are read as they are.
+func TestAmbiguousRequestPath(t *testing.T) {
+	for _, path := range []string{
+		"/a\\b",
+		"/a/b\\",
+		"/a/%5Cb",
+		"/x/..;/y",
+		"/x/.;v=1/y",
+		"..;",
+		"/x/%2e%2e/y",
+		"/x/%2E/y",
+		"/x/.%2e",
+		"/x/..%2Fy",
+		"/x/%2e%2e;v=1",
+		"/x/%2e%2e;%/y",
+		"/x/..%5C%/y",
+		"/x/%5C%/y",
+		"/x/%2e%2e%3B%/y",
+		"/x/..\x00/y",
+		"/x/.\x00v/y",
+		"/x/%2e%2e%00",
+	} {
+		assert.True(t, AmbiguousRequestPath(path), "%q is refused", path)
+	}
+	for _, path := range []string{
+		"",
+		"/",
+		"/cosmos/bank/v1beta1/balances/cosmos1ax3pa3eg0k5wnmuj8v3k2yd87a4ka5g9ymwdu3",
+		"/x/../y",
+		"/x/./y",
+		"/..",
+		"..",
+		"/a.b/..c/.d./...",
+		"/cosmos/bank/v1beta1/supply/ibc/27394FB0",
+		"/cosmos/bank/v1beta1/supply/ibc%2F27394FB0",
+		"/a;v=1/b",
+		"/x/..a;/y",
+		"/x/a;../y",
+		"/100%/x",
+		"/x/%2e%2e%zz/y",
+		"/x/..a\x00/y",
+		"/x/%41",
+		"/v1/accounts/0x1/resource/0x1::coin::CoinStore<0x1::aptos_coin::AptosCoin>",
+	} {
+		assert.False(t, AmbiguousRequestPath(path), "%q is read as it is", path)
+	}
+}
+
+// TestLenientUnescape pins the second decoding the path and query rules read with: each valid escape
+// decoded, and a "%" that starts none kept as it is.
+func TestLenientUnescape(t *testing.T) {
+	for in, want := range map[string]string{
+		"":              "",
+		"plain":         "plain",
+		"%2e%2e;%":      "..;%",
+		"%2E":           ".",
+		"a%41%4a%6A%7e": "aAJj~",
+		"%5C%5c":        "\\\\",
+		"%zz":           "%zz",
+		"%2":            "%2",
+		"%":             "%",
+		"100%":          "100%",
+		"%%41":          "%A",
+		"%g1%1g":        "%g1%1g",
+		"%00":           "\x00",
+		"%FF":           "\xff",
+	} {
+		assert.Equal(t, want, lenientUnescape(in), "%q", in)
 	}
 }
 

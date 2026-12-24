@@ -62,8 +62,8 @@ const (
 	EndpointChainTrackerStopped       EndpointChainTrackerState = "stopped"
 	// EndpointChainTrackerNotTrackedByDesign is the state of a url that has no tracker on
 	// purpose: its add-on-only or explicit subscription-only collection has no way
-	// to read the head, or its methods list leaves out the method the head is read with.
-	// See EndpointMonitor.untracked.
+	// to read the head, its internal path's collections declare none of their own, or its
+	// methods list leaves out the method the head is read with. See EndpointMonitor.untracked.
 	EndpointChainTrackerNotTrackedByDesign EndpointChainTrackerState = "not_tracked_by_design"
 )
 
@@ -97,7 +97,9 @@ type EndpointMonitor struct {
 	// fixed unary head request is outside its subscription-only surface (MAG-5934).
 	// So is a url whose `methods` list leaves out the method the head is read with, while another
 	// url of its provider entry reads the head: the router sends such a url only the methods the
-	// list names, and the entry's head comes from that url (MAG-5861).
+	// list names, and the entry's head comes from that url (MAG-5861). And a url on an internal
+	// path whose collections declare no head while another path's do (Avalanche's /C/avax, P and
+	// X): the head request it would borrow is a method of that other path (MAG-6533).
 	// The decision (and its one log line) happens once per url instead of once per relay. Guarded by mu;
 	// a url is in at most one of trackers and untracked.
 	//
@@ -544,6 +546,7 @@ func (m *EndpointMonitor) GetOrCreateTracker(
 				utils.LogAttr("chainID", m.chainID),
 				utils.LogAttr("apiInterface", m.apiInterface),
 				utils.LogAttr("addons", sortedAddons(endpoint)),
+				utils.LogAttr("internalPath", endpoint.InternalPath),
 			)
 		}
 		return nil, nil
@@ -735,12 +738,13 @@ func (m *EndpointMonitor) GetOrCreateTracker(
 }
 
 // hasNoHeadByDesign reports whether a url must not get a tracker: it serves only its add-on
-// collections (standalone-addons) and none of them declares GET_BLOCKNUM. It asks the same
-// lookup the poller would (EndpointPoller.FetchLatestBlockNum), so the answer is exactly
+// collections (standalone-addons) and none of them declares GET_BLOCKNUM, or it is pinned to an
+// internal path whose head request would be another path's (headOnlyAtAnotherPath). It asks the
+// same lookup the poller would (EndpointPoller.FetchLatestBlockNum), so the answer is exactly
 // "this url's tracker could never start".
 //
-// Narrow on purpose. A url that serves the base collection and finds no GET_BLOCKNUM is a
-// broken spec, not a design, and keeps failing loudly through the tracker's start. A chain
+// Narrow on purpose. A url that serves the base collection and finds no GET_BLOCKNUM anywhere is
+// a broken spec, not a design, and keeps failing loudly through the tracker's start. A chain
 // with a custom wrapper (Solana) does not read the head through the directive at all, so the
 // directive's absence says nothing about an ordinary RPC url. An explicit WS-ONLY
 // connection is different: its subscription ingredient can exclude that unary request.
@@ -761,13 +765,27 @@ func (m *EndpointMonitor) hasNoHeadByDesign(endpoint *routersession.Endpoint) bo
 		}
 	}
 	if endpoint.ServesBaseCollection() {
-		return false
+		return m.headOnlyAtAnotherPath(endpoint)
 	}
 	if !chaintracker.PollsHeadBySpecDirective(m.chainID) {
 		return false
 	}
 	_, _, ok := m.chainParser.GetParsingByTagForCollection(spectypes.FUNCTION_TAG_GET_BLOCKNUM, sortedAddons(endpoint), endpoint.InternalPath, false)
 	return !ok
+}
+
+// headOnlyAtAnotherPath reports whether a url on one of the spec's internal paths would be polled
+// with another path's head request: nothing it serves at its path declares GET_BLOCKNUM, so the
+// lookup falls back to a collection elsewhere (Avalanche's /C/avax gets /C/rpc's eth_blockNumber).
+// A path the spec does not list, a spec with no head request, or a root-serving path keeps it.
+func (m *EndpointMonitor) headOnlyAtAnotherPath(endpoint *routersession.Endpoint) bool {
+	if endpoint.InternalPath == "" || !chaintracker.PollsHeadBySpecDirective(m.chainID) ||
+		!m.chainParser.IsInternalPathEnabled(endpoint.InternalPath, m.apiInterface, "") ||
+		m.chainParser.ServesRootCollection(endpoint.InternalPath) {
+		return false
+	}
+	_, collection, ok := m.chainParser.GetParsingByTagForCollection(spectypes.FUNCTION_TAG_GET_BLOCKNUM, sortedAddons(endpoint), endpoint.InternalPath, true)
+	return ok && collection != nil && collection.CollectionData.InternalPath != endpoint.InternalPath
 }
 
 // headMethodLeftOut is the method the url's tracker would read the head with, when the url's

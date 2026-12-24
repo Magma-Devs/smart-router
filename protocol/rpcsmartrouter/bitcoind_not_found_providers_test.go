@@ -67,15 +67,21 @@ const (
 // whichever provider it picks first.
 func threeProviderRouter(t *testing.T, chainID string, optimizer routersession.ProviderOptimizer, answer func(request int64) upstreamReply) (*RPCSmartRouterServer, *atomic.Int64, []*routersession.Endpoint) {
 	t.Helper()
+	return threeProviderRouterOn(t, chainID, spectypes.APIInterfaceJsonRPC, optimizer, answer)
+}
+
+// threeProviderRouterOn is threeProviderRouter for a chain's listener on apiInterface.
+func threeProviderRouterOn(t *testing.T, chainID, apiInterface string, optimizer routersession.ProviderOptimizer, answer func(request int64) upstreamReply) (*RPCSmartRouterServer, *atomic.Int64, []*routersession.Endpoint) {
+	t.Helper()
 	ctx := context.Background()
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, chainID, spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
+	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, chainID, apiInterface, noop, nil, "../../", nil)
 	if closeServer != nil {
 		t.Cleanup(closeServer)
 	}
 	require.NoError(t, err)
 
-	rpcEndpoint := &routersession.RPCEndpoint{ChainID: chainID, ApiInterface: spectypes.APIInterfaceJsonRPC}
+	rpcEndpoint := &routersession.RPCEndpoint{ChainID: chainID, ApiInterface: apiInterface}
 	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 	hits := &atomic.Int64{}
 	providers := map[uint64]*routersession.ConsumerSessionsWithProvider{}
@@ -119,14 +125,18 @@ func attemptCounts(t *testing.T, chainID string) (served, failed float64) {
 		gatherCounter(t, "smartrouter_requests_failed_total", map[string]string{"spec": chainID})
 }
 
-// sendThroughRouter sends body as the JSON-RPC listener does, and returns the result, the request's
+// sendThroughRouter sends body as the chain's listener does, and returns the result, the request's
 // analytics (Success is the request-level outcome) and the error.
 func sendThroughRouter(t *testing.T, server *RPCSmartRouterServer, chainID, body string) (*common.RelayResult, *metrics.RelayMetrics, error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(utils.WithUniqueIdentifier(context.Background(), 1), 10*time.Second)
 	defer cancel()
-	analytics := metrics.NewRelayAnalytics(relayEndNoCustomerID, chainID, spectypes.APIInterfaceJsonRPC)
-	result, err := server.SendRelay(ctx, "", body, http.MethodPost, relayEndNoCustomerID, "", analytics, nil)
+	analytics := metrics.NewRelayAnalytics(relayEndNoCustomerID, chainID, server.listenEndpoint.ApiInterface)
+	connectionType := http.MethodPost
+	if server.listenEndpoint.ApiInterface == spectypes.APIInterfaceTendermintRPC {
+		connectionType = "" // the Tendermint RPC listener's JSON-RPC requests have none
+	}
+	result, err := server.SendRelay(ctx, "", body, connectionType, relayEndNoCustomerID, "", analytics, nil)
 	return result, analytics, err
 }
 
@@ -304,7 +314,8 @@ func TestBitcoindNotFound_AWriteIsNotAnsweredWithIt(t *testing.T) {
 // Every other -5 and -8 reply keeps #748's handling: asked of every provider up to the error limit,
 // nothing held against any, and the relay ends as a failure with the node's reply forwarded. That
 // includes the -8 height past the tip, which is the behind row and not a not-found, and a -5 that
-// quotes the request's not-found words after its own (MAG-6412).
+// quotes the request's not-found words after its own (MAG-6412). Each attempt counts as served, as
+// the same reply inside a 200 does.
 func TestBitcoindOtherMinus5AndMinus8_StillAskEveryProvider(t *testing.T) {
 	rand.InitRandomSeed()
 	for _, tc := range []struct {
@@ -325,7 +336,7 @@ func TestBitcoindOtherMinus5AndMinus8_StillAskEveryProvider(t *testing.T) {
 			server, hits, endpoints := threeProviderRouter(t, "BTC", spy, func(int64) upstreamReply {
 				return upstreamReply{http.StatusInternalServerError, tc.body}
 			})
-			_, failedBefore := attemptCounts(t, "BTC")
+			servedBefore, failedBefore := attemptCounts(t, "BTC")
 
 			result, analytics, err := sendThroughRouter(t, server, "BTC", tc.request)
 
@@ -335,8 +346,9 @@ func TestBitcoindOtherMinus5AndMinus8_StillAskEveryProvider(t *testing.T) {
 			require.NotNil(t, result.GetClientFacing(), "the client gets the node's reply")
 			require.Equal(t, http.StatusInternalServerError, result.GetClientFacing().UpstreamStatus)
 			require.JSONEq(t, tc.body, string(result.GetClientFacing().UpstreamBody))
-			_, failed := attemptCounts(t, "BTC")
-			require.Equal(t, float64(3), failed-failedBefore, "each attempt still counts as failed")
+			served, failed := attemptCounts(t, "BTC")
+			require.Equal(t, float64(3), served-servedBefore, "each attempt counts as served")
+			require.Zero(t, failed-failedBefore, "no attempt counts as failed")
 			requireNoProviderBlamed(t, spy, endpoints)
 		})
 	}

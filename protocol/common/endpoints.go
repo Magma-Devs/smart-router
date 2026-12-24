@@ -806,6 +806,11 @@ type RelayResult struct {
 	// several providers, so there it is an answer from the start, and counts toward the quorum as
 	// any other reply does.
 	IsNotFoundAnswer bool
+	// UpstreamContentEncoding is the Content-Encoding the node's answer came in when its sender decoded
+	// it (routersession.HTTPDirectRPCResponse.DecodeAnswer), its lines joined as one list: the reply
+	// carries the decoded body and no Content-Encoding, so this is for the log of a relay that fails
+	// on the answer's status. Empty when the answer came in no coding.
+	UpstreamContentEncoding string
 	// HasFailedBatchElement — the reply is a batch with at least one element that is not an answer,
 	// each element read as the sender reads one reply forwarded alone, and the sender did not file it
 	// as a node error: with --batch-node-error-on-any off a success masks its siblings, and under
@@ -858,6 +863,10 @@ type RelayResult struct {
 	// headers already read (IsNodeError, StatusCode, CrossValidationFailureReason);
 	// see CacheLookupReport for why the cache_tier counter could not answer this.
 	CacheLookup CacheLookupReport
+	// CacheWrite is what the router decided about writing this reply to its cache, set by the write
+	// path before the result is handed to the relay processor and read by relay_end. The zero value
+	// means no decision was made (CacheWriteDecision).
+	CacheWrite CacheWriteDecision
 	// AttemptLatency is how long the upstream attempt behind this result took; zero when no
 	// upstream was asked (a cache hit, a result the router built itself).
 	AttemptLatency time.Duration

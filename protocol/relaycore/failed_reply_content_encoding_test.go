@@ -29,12 +29,11 @@ func (jsonRPCReplyChainMessage) GetApi() *spectypes.Api {
 	return &spectypes.Api{Name: "eth_getBalance"}
 }
 
-// TestResultsManager_AFailedReplyIsReadDecoded (MAG-6466): the results manager reads a node's reply
-// under a 5xx other than a 501 decoded from the Content-Encoding its headers name, as its sender does,
-// so the reply is filed under the verdict the same reply has in no coding, and the record (relay_end,
-// the error counter) names the node's own code. Under a 4xx other than a 429, or a 501, it reads the
-// bytes as they came, as its sender does and as before: the verdict is the one the same bytes get
-// with no coding named. The reply keeps its bytes as they came either way.
+// TestResultsManager_AFailedReplyIsReadDecoded (MAG-6466): the results manager reads a
+// node's reply under any status but a 2xx decoded from the Content-Encoding its headers name, as its
+// sender does, so the reply is filed under the verdict the same reply has in no coding, and the record
+// (relay_end, the error counter) names the node's own code. The reply keeps its bytes: a reply its
+// HTTP sender decoded names no coding by then.
 func TestResultsManager_AFailedReplyIsReadDecoded(t *testing.T) {
 	body := []byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid argument 0: hex string without 0x prefix"}}`)
 	coded := fasthttp.AppendBrotliBytes(nil, body)
@@ -51,19 +50,13 @@ func TestResultsManager_AFailedReplyIsReadDecoded(t *testing.T) {
 		require.NotNil(t, verdict)
 		return verdict
 	}
-	t.Run("a 503 is read decoded", func(t *testing.T) {
-		plain := verdictOf(t, http.StatusServiceUnavailable, body, nil)
-		require.NotEqual(t, common.RouterErrorUnknown.Name, plain.Name, "the reply in no coding names a verdict")
-		encoded := verdictOf(t, http.StatusServiceUnavailable, coded, br)
-		require.Equal(t, plain.Name, encoded.Name)
-		require.Equal(t, plain.Code, encoded.Code)
-	})
-	for _, status := range []int{http.StatusBadRequest, http.StatusNotImplemented} {
-		t.Run(fmt.Sprintf("a %d is read as it came", status), func(t *testing.T) {
-			asItCame := verdictOf(t, status, coded, nil)
+	for _, status := range []int{http.StatusServiceUnavailable, http.StatusBadRequest, http.StatusNotImplemented} {
+		t.Run(fmt.Sprintf("a %d is read decoded", status), func(t *testing.T) {
+			plain := verdictOf(t, status, body, nil)
+			require.NotEqual(t, common.RouterErrorUnknown.Name, plain.Name, "the reply in no coding names a verdict")
 			encoded := verdictOf(t, status, coded, br)
-			require.Equal(t, asItCame.Name, encoded.Name)
-			require.Equal(t, asItCame.Code, encoded.Code)
+			require.Equal(t, plain.Name, encoded.Name)
+			require.Equal(t, plain.Code, encoded.Code)
 		})
 	}
 }
