@@ -194,6 +194,20 @@ func NewUnifiedRelayStateMachine(
 				}
 				cvParams = &narrowed
 			}
+			// The caller's field is compared only where its own headers alone cross-validate the
+			// request. Under an operator's policy it is ignored: a field every reply carries alike
+			// ("jsonrpc") would make any replies agree, and the policy would check nothing (MAG-6645).
+			if cvOverride.FromCallerHeaders && cvOverride.WithoutCallerHeaders == nil {
+				field, _, err := chainlib.CrossValidationCompareField(protocolMessage)
+				if err != nil {
+					return nil, utils.FormatError("invalid cross-validation headers", err, utils.LogAttr("GUID", ctx))
+				}
+				if field != "" {
+					compared := *cvParams
+					compared.CompareField = field
+					cvParams = &compared
+				}
+			}
 		}
 		utils.FormatDebug("[StateMachine] CrossValidation mode enabled (policy-resolved)",
 			utils.LogAttr("maxParticipants", cvOverride.MaxParticipants),
@@ -259,9 +273,16 @@ func NewUnifiedRelayStateMachine(
 		// Groups on a request that is not cross-validated: refused, so the caller never takes an
 		// answer from any provider for one from the groups it named (MAG-6214).
 		return nil, utils.FormatError("invalid cross-validation headers", chainlib.CrossValidationGroupsWithoutCrossValidationError(), utils.LogAttr("GUID", ctx))
+	} else if field, fieldPresent, err := chainlib.CrossValidationCompareField(protocolMessage); fieldPresent && err != nil {
+		return nil, utils.FormatError("invalid cross-validation headers", err, utils.LogAttr("GUID", ctx))
+	} else if fieldPresent && !headersPresent {
+		// A field to compare on a request that is not cross-validated: refused, so the caller never
+		// takes one provider's answer for a compared one (MAG-6645).
+		return nil, utils.FormatError("invalid cross-validation headers", chainlib.CrossValidationCompareFieldWithoutCrossValidationError(), utils.LogAttr("GUID", ctx))
 	} else if headersPresent {
 		selection = CrossValidation
 		crossValidationParams.Groups = groups
+		crossValidationParams.CompareField = field
 		// The caller's headers alone cross-validate it: without them it would not be
 		// (WithoutCallerHeaders stays nil; MAG-6223).
 		crossValidationParams.FromCallerHeaders = true

@@ -262,6 +262,7 @@ type relayEndCrossValidation struct {
 	minGroups          int
 	perGroupQuorum     bool
 	groups             []string // the provider groups the caller named (router-cross-validation-groups); nil when it named none
+	compareField       string   // the path of the one reply field compared; "" for the whole reply
 	asked              int
 	answers            int
 	nodeErrors         int
@@ -279,6 +280,9 @@ func (cv *relayEndCrossValidation) MarshalZerologObject(event *zerolog.Event) {
 		Bool("per_group_quorum", cv.perGroupQuorum)
 	if len(cv.groups) > 0 {
 		event.Strs("groups", cv.groups)
+	}
+	if cv.compareField != "" {
+		event.Str("compare_field", cv.compareField)
 	}
 	event.Int("asked", cv.asked).
 		Int("answers", cv.answers).
@@ -317,6 +321,7 @@ func relayEndCrossValidationOf(processor *relaycore.RelayProcessor, result *comm
 		minGroups:          max(params.MinGroups, 1),
 		perGroupQuorum:     params.PerGroupQuorum,
 		groups:             params.Groups,
+		compareField:       params.CompareField,
 		asked:              asked,
 		answers:            len(successes),
 		nodeErrors:         len(nodeErrors),
@@ -1129,7 +1134,7 @@ func relayEndErrorCode(cause error, result *common.RelayResult, attempts relayEn
 		switch result.CrossValidationFailureReason {
 		case common.CrossValidationReasonInsufficientCapacity, common.CrossValidationReasonInsufficientGroups:
 			return common.RouterErrorInsufficientProviders.Name
-		case common.CrossValidationReasonNoAgreement, common.CrossValidationReasonDiversityUnmet, common.CrossValidationReasonGroupQuorumUnmet:
+		case common.CrossValidationReasonNoAgreement, common.CrossValidationReasonDiversityUnmet, common.CrossValidationReasonGroupQuorumUnmet, common.CrossValidationReasonCompareFieldMissing:
 			return common.RouterErrorHashConsensusError.Name
 		}
 	}

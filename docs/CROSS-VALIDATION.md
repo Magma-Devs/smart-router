@@ -146,6 +146,48 @@ A use for it: a deployment labels its own nodes `internal` and third-party nodes
 and one client asks "what do the third-party nodes agree on" without that question ever being
 answered by one of its own nodes. Normal traffic, which sends no such header, is not affected.
 
+### Comparing one field of the reply
+
+Two honest providers can hold the same block and still send replies that differ. Seen between two
+vendors of one chain: the same `hash`, and `size` is `0xf6d7` on one and `0xf6d6` on the other. The
+whole replies do not agree, and the request fails `no-agreement`. A caller that needs only one value
+to be proven can name it, with one more request header:
+
+```
+router-cross-validation-max-participants: 2
+router-cross-validation-agreement-threshold: 2
+router-cross-validation-compare-field: result.hash
+```
+
+The value is the path of one field: its keys separated by dots, from the top of the reply as the
+provider sends it. On JSON-RPC and Tendermint RPC the path starts with `result` (`result.hash`, or
+`result` for a plain value); `jsonrpc` and `id` are the same in every reply and are refused. On REST it starts at the document (`block_id.hash`). A path cannot go into an array, and a
+key that holds a dot cannot be named. A field that is an object or an array is compared whole.
+
+- **Only that field is proven.** The reply is one provider's, unchanged, and nothing vouches for the
+  rest of it. `router-cross-validation-compared-field` on the reply names the field that was
+  compared. When that header is absent, the whole reply was compared.
+- **A reply without the field never counts toward agreement.** That holds for a missing field, a
+  `null`, an empty reply and a reply that is not JSON. Two of them do not agree with each other.
+  Such a provider is listed in `router-cross-validation-disagreeing-providers`, and it is not counted
+  in `smartrouter_cross_validation_mismatch_total`: it showed no other value.
+- **When no reply carries the field the reason is `compare-field-missing`**, not `no-agreement`. Check
+  the path first; the requested object may also not exist.
+- **Values are compared exactly as sent.** `0xAB` and `0xab` differ. Containment
+  ([Replies that differ in shape](../protocol/rpcsmartrouter/README.md#replies-that-differ-in-shape))
+  has no part in it.
+- **An operator's policy wins.** On a method with an `enabled: true` policy the header is ignored,
+  whatever it holds, and the whole reply is compared. Otherwise a caller could name a field that is
+  the same in every reply (`jsonrpc`), and the policy would check nothing. The caller sees it by the
+  absent `router-cross-validation-compared-field`.
+- **A header the router cannot use is refused** as invalid cross-validation headers: a value that is
+  not a path (an empty key, a space, more than 128 characters), a JSON-RPC
+  path that does not start with `result`, a request without the two numbers, a JSON-RPC batch, and gRPC, whose replies are not JSON.
+- **Where the caller's cross-validation headers are ignored, this one is ignored too**, in the cases
+  listed for the groups header above.
+- **Over a WebSocket it is ignored, not refused.** The caller's cross-validation headers have no
+  effect on a WebSocket connection.
+
 ### max-participants: every configured upstream
 
 `max-participants` also accepts two string values instead of a number (MAG-2783):
@@ -601,7 +643,8 @@ reason therefore cannot mistake "your fleet is down" for "your fleet disagreed".
 
 The split in the reason enum is the client's decision procedure. A **quorum-time** reason
 (`no-agreement`, `insufficient-responses`, `diversity-unmet`, `group-quorum-unmet`) means
-responses came back and did not agree — a retry against a different set may help. A
+responses came back and did not agree — a retry against a different set may help.
+`compare-field-missing` means they came back without the field the caller named: check the path. A
 **request-time structural** reason (`insufficient-capacity`, `insufficient-groups`) means the
 candidate set could not even be assembled, so the client should fall back. Retrying this router
 helps only once the set can be assembled: a blocked provider is re-admitted, or a provider reaches

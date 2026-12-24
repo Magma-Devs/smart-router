@@ -441,6 +441,10 @@ func (c *crossValidationConsensus) agrees(consensusHash, hash [32]byte, data []b
 // carrying consensusHash. It is the single rule behind the agreeing and disagreeing provider
 // lists, the mismatch surface, the compliance record and the straggler outcomes.
 func (rp *RelayProcessor) CrossValidationAgrees(consensusHash [32]byte, result common.RelayResult) bool {
+	if rp != nil && rp.compareField() != "" {
+		// One field is compared: its hash decides alone, and zero is a reply without the field.
+		return result.ResponseHash == consensusHash && consensusHash != ([32]byte{})
+	}
 	if result.ResponseHash == consensusHash {
 		return true
 	}

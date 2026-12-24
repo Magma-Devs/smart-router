@@ -206,9 +206,9 @@ func TestClassifyStragglerResponse_AReplyNotOfTheBatchsShapeIsANodeError(t *test
 			Reply: &pairingtypes.RelayReply{Data: short}, StatusCode: http.StatusOK, IsNodeError: unpaired != nil, Finalized: true, UnpairedReply: unpaired,
 		}}
 	}
-	outcome, _ := classifyStragglerResponse(late(errors.New("not the batch's shape")), consensus, protocolMessage)
+	outcome, _ := classifyStragglerResponse(late(errors.New("not the batch's shape")), consensus, protocolMessage, "")
 	require.Equal(t, common.CrossValidationStragglerOutcomeNodeError, outcome)
-	outcome, hash := classifyStragglerResponse(late(nil), consensus, protocolMessage)
+	outcome, hash := classifyStragglerResponse(late(nil), consensus, protocolMessage, "")
 	require.Equal(t, common.CrossValidationStragglerOutcomeAgreed, outcome, "setup: the same bytes, not filed unpaired, agree")
 	require.Equal(t, consensus, hash)
 }

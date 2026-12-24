@@ -866,7 +866,7 @@
     {
       "name": "smartrouter_cross_validation_failures_total",
       "type": "counter",
-      "help": "Cross-validation failures by reason (CrossValidationReason* enum: insufficient-responses, no-agreement, diversity-unmet, group-quorum-unmet, insufficient-capacity, insufficient-groups). Bounded — the reason set is a closed enum.",
+      "help": "Cross-validation failures by reason (CrossValidationReason* enum: insufficient-responses, no-agreement, diversity-unmet, group-quorum-unmet, compare-field-missing, insufficient-capacity, insufficient-groups). Bounded — the reason set is a closed enum.",
       "labels": [
         "spec",
         "apiInterface",
@@ -2796,6 +2796,11 @@
             {
               "name": "groups",
               "type": "array",
+              "always": false
+            },
+            {
+              "name": "compare_field",
+              "type": "string",
               "always": false
             },
             {
