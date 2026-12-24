@@ -456,7 +456,7 @@ smartrouter config.yml --use-static-spec specs/
 --cache-be "127.0.0.1:7778"          # Enable caching
 --cache-max-entry-bytes 1048576      # Largest reply written to the cache (off by default)
 --additional-cache-metrics           # Record what the cache decided per request (off by default)
---inflight-merge pod                 # One provider call for identical reads in flight together (off by default)
+--inflight-merge pod                 # One provider call for identical reads in flight together: pod, or store across router processes (off by default)
 --inflight-merge-wait 1s             # Longest a read waits for another request's answer
 --strategy balanced                   # Provider selection strategy
 --metrics-listen-address ":7779"     # Prometheus metrics
@@ -497,12 +497,26 @@ filed under, on one listener.
 It needs a primary cache (`--cache-be` or the `resp-cache` block), whose write decision is the rule
 for what may be shared: without one the flag merges nothing, and the router says so at startup. With
 a `cache-be` server that is down when the router starts, the flag merges nothing until the router
-has connected to it, and the startup line says that. The merge is inside one router process;
-identical reads on two replicas each lead on their own.
+has connected to it, and the startup line says that. With `pod` the merge is inside one router
+process; identical reads on two replicas each lead on their own.
+
+`--inflight-merge store` joins the replicas too. It includes `pod`, and needs the `resp-cache`
+block as the primary cache: on any other backend it runs as `pod`, and the router says so at
+startup; `config_effective` writes the flag's value, `store`, either way. The read that leads its
+key on its process takes a claim on the key in the store, in one call, before it goes to a provider.
+A read that leads on another process finds the claim held and waits for it instead of sending,
+within the same limit. When the holder's entry is written and its claim removed, the waiting read
+looks the entry up and is served it as a primary cache hit, and so are the reads waiting on it in
+its own process. Only a stored entry crosses processes: when the holder's reply is not stored, a
+reply over `--cache-max-entry-bytes` included, the claim says so and the waiting read goes to a
+provider. Every store failure does the same.
+[docs/RESP-CACHE.md](../../docs/RESP-CACHE.md#in-flight-merge-claims) has the claim's key, lifetime
+and cost. A router with one replica has nothing to join across processes and runs `pod`.
 
 A merged reply reads as a cache hit wherever a reply names its provider: `Router-Provider-Address:
 Cached`, `served_by` `Cached` on `relay_end`, `provider_address="Cached"` on the request counters.
-What tells it apart is `smartrouter_inflight_merge_total{ending="served"}`, the `merge` object on its
+A reply served across processes is one, of the primary tier. What tells either apart is
+`smartrouter_inflight_merge_total{ending="served"}` by `layer`, the `merge` object on its
 `relay_end` ([docs/RELAY-END-EVENT.md](../../docs/RELAY-END-EVENT.md#merge)),
 `served_from="merged"` on `smartrouter_own_latency_milliseconds`, and under the `router-debug-relay`
 directive the `Router-Cache-Merge` reply header. [docs/METRICS.md](../../docs/METRICS.md#the-in-flight-merge)
@@ -512,7 +526,9 @@ cost is the wait of a request the leader ends up not answering, at most `--infli
 `POST /debug/reset-all` and `POST /debug/reset-cache` empty the merge's table with the cache: no key
 stays held, and the next read for any key leads. A read already waiting is still answered by the
 leader it waits on. The table is part of the cache step, so the resets' `cleared` list names no key
-for it.
+for it. With `store`, the flush the resets run takes the claims of every router process on the
+prefix with the entries: a read waiting on another process's claim sees it gone, finds no entry and
+goes to a provider. The other processes keep their own tables until they are reset themselves.
 
 ### Per-request time budget (`router-relay-timeout`)
 

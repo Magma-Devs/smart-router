@@ -84,6 +84,9 @@ type mergeHeld struct {
 type inflightMerge struct {
 	wait time.Duration // a flight takes waiters, and they wait, until it is this old
 	now  func() time.Time
+	// store joins this table's leaders with the other router processes on the cache store
+	// (--inflight-merge store), nil when the merge stays inside this process.
+	store *storeMerge
 
 	mu      sync.Mutex
 	flights map[mergeKey]*mergeFlight
@@ -276,13 +279,15 @@ func (m *inflightMerge) hold(key mergeKey, now time.Time) {
 }
 
 // mergeSeat is one client request's part in the merge across its attempts: whether it has been
-// through the join, which happens once, the flight it leads, and the wait it made. A nil mergeSeat,
-// which a request has while the merge is off, takes no part.
+// through the join, which happens once, the flight it leads, the claim it holds for that flight in
+// the cache store, and the wait it made. A nil mergeSeat, which a request has while the merge is
+// off, takes no part.
 type mergeSeat struct {
 	merge  *inflightMerge
 	mu     sync.Mutex
 	joined bool
 	flight *mergeFlight
+	claim  *mergeClaim
 	waited common.CacheMerge
 }
 
@@ -333,6 +338,19 @@ func (s *mergeSeat) leading(key mergeKey) *mergeFlight {
 	return flight
 }
 
+func (s *mergeSeat) hold(claim *mergeClaim) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.claim = claim
+}
+
+// held is the claim the request holds for the flight it leads, nil when it holds none.
+func (s *mergeSeat) held() *mergeClaim {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.claim
+}
+
 func (s *mergeSeat) noteWait(waited common.CacheMerge) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -349,9 +367,15 @@ func (s *mergeSeat) wait() common.CacheMerge {
 	return s.waited
 }
 
-// end is the request ending: a flight it leads and has not shared ends with nothing.
+// end is the request ending: a flight it leads and has not shared ends with nothing, and so does a
+// claim whose entry no write is carrying.
 func (s *mergeSeat) end() {
-	if flight := s.led(); flight != nil {
-		s.merge.end(flight)
+	flight := s.led()
+	if flight == nil {
+		return
+	}
+	s.merge.end(flight)
+	if claim := s.held(); claim != nil {
+		claim.requestEnded()
 	}
 }

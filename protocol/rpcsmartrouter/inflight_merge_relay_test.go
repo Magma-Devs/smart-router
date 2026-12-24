@@ -988,7 +988,7 @@ func TestInflightMerge_ALeadersRetryDoesNotWaitOnItsOwnFlight(t *testing.T) {
 // cache: the router connects to it in the background and merges from then on, so the line that says
 // the flag merges nothing is for the router with no primary cache alone.
 func TestInflightMergeWarnings(t *testing.T) {
-	const none, notYet = "it merges nothing: ", "it merges nothing until "
+	const none, notYet, asPod = "it merges nothing: ", "it merges nothing until ", "on its own process only, as with pod"
 	for name, tc := range map[string]struct {
 		mode, primary string
 		connected     bool
@@ -1000,6 +1000,11 @@ func TestInflightMergeWarnings(t *testing.T) {
 		"pod, a cache server that is down":  {inflightMergePod, performance.CacheEngineGRPC, false, []string{notYet}},
 		"pod, a cache server that is there": {inflightMergePod, performance.CacheEngineGRPC, true, nil},
 		"pod, a RESP store":                 {inflightMergePod, performance.CacheEngineRESP, true, nil},
+
+		"store, no primary cache":             {inflightMergeStore, "", false, []string{none}},
+		"store, a cache server that is down":  {inflightMergeStore, performance.CacheEngineGRPC, false, []string{notYet, asPod}},
+		"store, a cache server that is there": {inflightMergeStore, performance.CacheEngineGRPC, true, []string{asPod}},
+		"store, a RESP store":                 {inflightMergeStore, performance.CacheEngineRESP, true, nil},
 	} {
 		t.Run(name, func(t *testing.T) {
 			warnings := inflightMergeWarnings(tc.mode, tc.primary, tc.connected)
@@ -1032,12 +1037,16 @@ func TestInflightMergeFrom(t *testing.T) {
 	require.Equal(t, inflightMergePod, mode)
 	require.Equal(t, 250*time.Millisecond, wait)
 
+	mode, _, err = read(map[string]any{common.InflightMergeFlagName: "STORE"})
+	require.NoError(t, err)
+	require.Equal(t, inflightMergeStore, mode)
+
 	mode, _, err = read(map[string]any{common.InflightMergeFlagName: ""})
 	require.NoError(t, err)
 	require.Equal(t, inflightMergeOff, mode, "an empty value is off")
 
 	for _, refused := range []map[string]any{
-		{common.InflightMergeFlagName: "store"},
+		{common.InflightMergeFlagName: "stores"},
 		{common.InflightMergeFlagName: "on"},
 		{common.InflightMergeFlagName: "true"},
 		{common.InflightMergeWaitFlagName: "0s"},

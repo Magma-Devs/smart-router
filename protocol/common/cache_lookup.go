@@ -188,10 +188,13 @@ type CacheWriteDecision struct {
 const (
 	// CacheMergeLayerPod: on a request of this router process.
 	CacheMergeLayerPod = "pod"
+	// CacheMergeLayerStore: on a request of another router process, through its claim in the
+	// cache store (--inflight-merge store).
+	CacheMergeLayerStore = "store"
 )
 
 // CacheMergeLayers lists the enum above.
-var CacheMergeLayers = []string{CacheMergeLayerPod}
+var CacheMergeLayers = []string{CacheMergeLayerPod, CacheMergeLayerStore}
 
 // How such a wait ended: CacheMerge.Ending, the ending label of smartrouter_inflight_merge_total and
 // relay_end's merge.ending. A closed enum. Only served answers the request; after every other one
@@ -208,11 +211,15 @@ const (
 	CacheMergeWaitedOut = "waited_out"
 	// CacheMergeCancelled: this request's own context ended first.
 	CacheMergeCancelled = "cancelled"
+	// CacheMergeStoreError: a call to the cache store failed or ran over its budget while the
+	// request waited on another router process. The store layer alone ends this way.
+	CacheMergeStoreError = "store_error"
 )
 
 // CacheMergeEndings lists the enum above.
 var CacheMergeEndings = []string{
 	CacheMergeServed, CacheMergeNotShared, CacheMergeFailedCheck, CacheMergeWaitedOut, CacheMergeCancelled,
+	CacheMergeStoreError,
 }
 
 // CacheMergeNone is CacheMerge.HeaderValue for a request that waited on no other.

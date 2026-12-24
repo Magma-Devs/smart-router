@@ -1107,7 +1107,7 @@ histogram_quantile(0.95, sum by (spec, endpoint_id, le) (rate(smartrouter_served
 | `smartrouter_cache_writes_total` | Counter | `spec`, `apiInterface`, `method`, `key`, `store` | With `--additional-cache-metrics`. Replies handed to the cache backend for writing, by the kind of key and by the store, which decides the entry's lifetime: `finalized` or `non_finalized`. A `debug_traceBlockByHash` reply is the exception: under `non_finalized`, a whole trace is held for two minutes. Counted when the write is issued, whatever the backend then answers; the same writes `smartrouter_cache_entry_bytes` observes. A `key` of `final_block` under `store` `non_finalized` is a settled block that got the short lifetime: the batch also held a request that names no block, or the reply itself said it was not final. |
 | `smartrouter_cache_write_skipped_total` | Counter | `spec`, `apiInterface`, `method`, `reason` | Replies the router decided not to write to the cache, by reason ([why a reply was not written](#why-a-reply-was-not-written)). `reason` = `size` is always counted; every other reason is counted with `--additional-cache-metrics`. Same on the gRPC and RESP backends. With the flag, it and `smartrouter_cache_writes_total` count every write decision. |
 | `smartrouter_cache_entry_bytes` | Histogram | `spec`, `apiInterface`, `method` | Body size of every reply handed to the cache backend for writing, before the backend encodes it. Buckets 1 KiB to 64 MiB in steps of 4, so a 1 MiB cap is a bucket boundary. |
-| `smartrouter_inflight_merge_total` | Counter | `spec`, `apiInterface`, `method`, `layer`, `ending` | With `--inflight-merge`. Client requests that waited for another request's answer to the same cache key instead of going to a provider at once, by where the other request was (`layer` = `pod`, this router process) and how the wait ended ([the in-flight merge](#the-in-flight-merge)). Only `ending` = `served` made no provider call of its own. Once per client request. |
+| `smartrouter_inflight_merge_total` | Counter | `spec`, `apiInterface`, `method`, `layer`, `ending` | With `--inflight-merge`. Client requests that waited for another request's answer to the same cache key instead of going to a provider at once, by where the other request was (`layer` = `pod`, this router process, or `store`, another router process on the same RESP store) and how the wait ended ([the in-flight merge](#the-in-flight-merge)). Only `ending` = `served` made no provider call of its own. Once per client request. |
 | `smartrouter_inflight_merge_wait_milliseconds` | Histogram | `spec`, `apiInterface`, `layer`, `ending` | How long each of those requests waited. Buckets 1 ms to 5 s. |
 
 Per tier, `cache_requests_total` = `cache_success_total` + `sum without (outcome) (cache_failed_total)`.
@@ -1120,41 +1120,49 @@ across `outcome`, where before `_failed_total` was a single series.
 `--inflight-merge` is off by default
 ([the router's README](../protocol/rpcsmartrouter/README.md#in-flight-merge---inflight-merge)). With
 `pod`, a read that no cache tier served waits for the answer of another request for the same cache
-key that is out to a provider on the same router process. `smartrouter_inflight_merge_total` counts
-each request that waited, once, by how its wait ended:
+key that is out to a provider on the same router process. With `store` it also waits for one on
+another router process that shares its RESP store, through that process's claim in the store
+([RESP-CACHE.md](RESP-CACHE.md#in-flight-merge-claims)). `smartrouter_inflight_merge_total` counts
+each request that waited, once, by the `layer` it waited on and how its wait ended:
 
 | `ending` | The request |
 | --- | --- |
 | `served` | was answered with the other request's reply and made no provider call. |
-| `not_shared` | waited until the other request ended with a reply the cache does not keep, or with no reply, and then went to a provider. |
-| `failed_check` | was not handed the reply, because a lookup would not have served it the stored entry: the reply was taken at a block older than this request's caller has seen. It then went to a provider. |
+| `not_shared` | waited until the other request ended with a reply the cache does not keep, or with no reply, and then went to a provider. On `layer="store"` also when the other process's claim ended and the store holds no entry: its write failed, or the claim expired first. |
+| `failed_check` | was not handed the reply, because a lookup would not have served it the stored entry: the reply was taken at a block older than this request's caller has seen. On `layer="store"` it is the lookup itself that did not serve the entry it found. The request then went to a provider. |
 | `waited_out` | waited `--inflight-merge-wait`, or half its own attempt window when that is shorter, and then went to a provider. |
 | `cancelled` | was ended by its own caller while it waited. |
+| `store_error` | waited on another router process until a call to the store failed, ran over its budget or was skipped by the backend's breaker, and then went to a provider. `layer="store"` only. |
 
 A request that did not wait is not counted: the one that leads, one that arrives while the key is
 held after a provider call that shared nothing, one that finds the other request's call older than
-the wait.
+the wait, and on the store layer one whose own claim call failed
+(`smartrouter_resp_cache_failed_total{op="merge_claim_set"}` counts those).
 
 A reply served this way is named as a cache hit is wherever a reply names its provider:
 `provider_address="Cached"` on `smartrouter_requests_total` and its group, `Cached` in the
-`Router-Provider-Address` header and in `served_by` on `relay_end`. It is no tier's hit:
-`smartrouter_cache_success_total` does not count it, and the request's own lookup is counted as the
-miss it was. So a share of answers "from cache" read off the provider label includes the merged
-replies, and the store's own share is that minus `ending="served"`. On
-`smartrouter_own_latency_milliseconds` a merged reply is `served_from="merged"`.
+`Router-Provider-Address` header and in `served_by` on `relay_end`. On `layer="pod"` it is no
+tier's hit: `smartrouter_cache_success_total` does not count it, and the request's own lookup is
+counted as the miss it was. So a share of answers "from cache" read off the provider label includes
+those replies, and the store's own share is that minus `layer="pod",ending="served"`. On
+`layer="store"` it is a hit of the primary tier: the request read the entry the other process stored,
+with a second lookup, once that process's claim was gone. Both lookups are counted, the miss and the
+hit, and `Router-Cache-Tier` reads `primary`. On `smartrouter_own_latency_milliseconds` a reply
+served on either layer is `served_from="merged"`, with the wait counted as time on a provider.
 
 ```promql
-# Provider calls the merge saved, by method
-sum by (spec, method) (rate(smartrouter_inflight_merge_total{ending="served"}[5m]))
+# Provider calls the merge saved, by method and layer
+sum by (spec, method, layer) (rate(smartrouter_inflight_merge_total{ending="served"}[5m]))
 
 # Time the merge cost the requests it did not serve, in milliseconds per second
 sum by (spec) (rate(smartrouter_inflight_merge_wait_milliseconds_sum{ending!="served"}[5m]))
 ```
 
-The counter holds up to 5 series per method of a listener, and the histogram up to 5 label sets per
-listener; a series exists once its ending happened. One request's wait is the `merge` object
+The counter holds up to 11 series per method of a listener, 5 endings on the pod layer and 6 on the
+store layer, and the histogram up to 11 label sets per listener; a series exists once its ending
+happened. One request's wait is the `merge` object
 of its `relay_end` ([RELAY-END-EVENT.md](RELAY-END-EVENT.md#merge)), and under the
-`router-debug-relay` directive the `Router-Cache-Merge` reply header (`pod=served`, or `none` for a
+`router-debug-relay` directive the `Router-Cache-Merge` reply header (`pod=served`, `store=served`, or `none` for a
 request that did not wait), which a router run with `--inflight-merge` adds beside
 `Router-Cache-Tier`.
 
@@ -1363,13 +1371,13 @@ never read as the primary down: watch it through
 
 | Metric | Type | Labels | Description |
 | --- | --- | --- | --- |
-| `smartrouter_resp_cache_failed_total` | Counter | `op`, `kind` | Backend-level operation failures (never clean misses): `op` = `get` \| `set` \| `sticky_get` \| `sticky_set` \| `observation_get` \| `observation_set` (the fleet tracker gate's fetch and publish); `kind` = `error` (unreachable / protocol error) \| `timeout` (budget exceeded — saturation reads differently from outage). Under `topology: standalone`, `error` is also the reading when the store could not connect to the endpoint at all (refused, no route, no such host), **including when the operation's own budget expired first** — a read's budget is shorter than the backend's first dial retry, so it always does. Until MAG-3653 that made every `op="get"` outage arrive as `kind="timeout"` while `op="set"` on the same incident read `error` correctly. A dial that merely timed out stays `timeout`: a black-holed endpoint and a healthy backend too far away fail identically. **Under `sentinel` and `cluster` an unreachable endpoint still reads `kind="timeout"` on reads** — a dial there cannot be attributed to the one endpoint an operation used — so for outage detection on those topologies alert on `smartrouter_resp_cache_endpoint_connected{role}` / `smartrouter_resp_cache_connected` (the 10s PING probe, which reaches each endpoint under every topology), not on this series' `kind`. |
+| `smartrouter_resp_cache_failed_total` | Counter | `op`, `kind` | Backend-level operation failures (never clean misses): `op` = `get` \| `set` \| `sticky_get` \| `sticky_set` \| `observation_get` \| `observation_set` (the fleet tracker gate's fetch and publish) \| `merge_claim_get` \| `merge_claim_set` \| `merge_claim_end` (the in-flight merge's claim: read, taken, ended); `kind` = `error` (unreachable / protocol error) \| `timeout` (budget exceeded — saturation reads differently from outage). Under `topology: standalone`, `error` is also the reading when the store could not connect to the endpoint at all (refused, no route, no such host), **including when the operation's own budget expired first** — a read's budget is shorter than the backend's first dial retry, so it always does. Until MAG-3653 that made every `op="get"` outage arrive as `kind="timeout"` while `op="set"` on the same incident read `error` correctly. A dial that merely timed out stays `timeout`: a black-holed endpoint and a healthy backend too far away fail identically. **Under `sentinel` and `cluster` an unreachable endpoint still reads `kind="timeout"` on reads** — a dial there cannot be attributed to the one endpoint an operation used — so for outage detection on those topologies alert on `smartrouter_resp_cache_endpoint_connected{role}` / `smartrouter_resp_cache_connected` (the 10s PING probe, which reaches each endpoint under every topology), not on this series' `kind`. |
 | `smartrouter_resp_cache_connection_errors_total` | Counter | — | Failed background health probes (PING, every 10s), whole cache: one per probe in which any endpoint failed. |
 | `smartrouter_resp_cache_connected` | Gauge | — | Whole cache: 1 while the last health probe succeeded against every endpoint, 0 after any endpoint failed. Reachability *transitions* are also logged, naming the failing endpoint; steady state stays quiet. |
 | `smartrouter_resp_cache_endpoint_connected` | Gauge | `role` | Per endpoint: 1 while its last probe succeeded, 0 after a failure. `role` = `write` \| `read` (`read` exists only with the read/write split configured). This is the series that says **which half** of a split cache is down; the unlabelled gauge cannot. |
 | `smartrouter_resp_cache_endpoint_connection_errors_total` | Counter | `role` | Per endpoint: failed health probes, by `role`. A read outage never counts against the write endpoint, and vice versa. |
 | `smartrouter_resp_cache_breaker_open` | Gauge | `role` | Per side of the relay path: 1 while that side's breaker is open. `role` = `write` (writes are being skipped: three consecutive write failures or a failed probe of the write endpoint opened it) \| `read` (lookups are being skipped: the same for the read endpoint). While open, the probe runs every second, and the breaker closes on the first probe that answers within the side's budget, once at least one interval has passed. Without a read/write split one breaker stands behind both roles and the two series move together; both exist as 0 from startup. |
-| `smartrouter_resp_cache_skipped_total` | Counter | `op` | Operations an open breaker answered without I/O, `op` = `get` \| `set` \| `sticky_get` \| `sticky_set` \| `observation_get` \| `observation_set` (a skipped sticky call is an error to its caller, never a missing claim; a skipped observation call is a fetch or publish error to the fleet tracker gate, which polls locally and counts it on `rpc_endpoint_tracker_gate_errors_total`). Never counted in `smartrouter_resp_cache_failed_total`: the backend never saw them. A rising rate is what an outage costs the relay path — nothing per relay beyond this. |
+| `smartrouter_resp_cache_skipped_total` | Counter | `op` | Operations an open breaker answered without I/O, `op` = `get` \| `set` \| `sticky_get` \| `sticky_set` \| `observation_get` \| `observation_set` \| `merge_claim_get` \| `merge_claim_set` \| `merge_claim_end` (a skipped sticky call is an error to its caller, never a missing claim; a skipped observation call is a fetch or publish error to the fleet tracker gate, which polls locally and counts it on `rpc_endpoint_tracker_gate_errors_total`; a skipped merge claim call sends its request to a provider). Never counted in `smartrouter_resp_cache_failed_total`: the backend never saw them. A rising rate is what an outage costs the relay path — nothing per relay beyond this. |
 | `smartrouter_resp_cache_pool_total_conns` | Gauge | — | Connections currently held by the client pool(s) (write + read summed when the read/write split is configured). |
 | `smartrouter_resp_cache_pool_idle_conns` | Gauge | — | Idle pool connections. |
 | `smartrouter_resp_cache_pool_stale_conns` | Gauge | — | Stale connections removed from the pool. |

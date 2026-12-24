@@ -21,6 +21,11 @@ const (
 	// breaker, publish the write breaker, like sticky_get / sticky_set.
 	respCacheOpObservationGet = "observation_get"
 	respCacheOpObservationSet = "observation_set"
+	// The in-flight merge's claim (--inflight-merge store): the read rides the read breaker,
+	// taking and ending a claim the write breaker.
+	respCacheOpMergeClaimGet = "merge_claim_get"
+	respCacheOpMergeClaimSet = "merge_claim_set"
+	respCacheOpMergeClaimEnd = "merge_claim_end"
 
 	respCacheFailureKindError   = "error"
 	respCacheFailureKindTimeout = "timeout"
@@ -116,7 +121,7 @@ func newRespCacheMetricsSet() *respCacheMetricsSet {
 		}),
 		opsFailed: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "smartrouter_resp_cache_failed_total",
-			Help: "RESP cache operations that failed at the backend (never clean misses), split by op (get|set|sticky_get|sticky_set|observation_get|observation_set) and kind (error|timeout).",
+			Help: "RESP cache operations that failed at the backend (never clean misses), split by op (get|set|sticky_get|sticky_set|observation_get|observation_set|merge_claim_get|merge_claim_set|merge_claim_end) and kind (error|timeout).",
 		}, []string{"op", "kind"}),
 		connected: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "smartrouter_resp_cache_connected",
@@ -132,7 +137,7 @@ func newRespCacheMetricsSet() *respCacheMetricsSet {
 		}, []string{"role"}),
 		skipped: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "smartrouter_resp_cache_skipped_total",
-			Help: "RESP cache operations skipped without I/O while the breaker on their side was open (endpoint unreachable or slower than its budget), by op (get|set|sticky_get|sticky_set|observation_get|observation_set). Never counted as failed: the backend never saw them.",
+			Help: "RESP cache operations skipped without I/O while the breaker on their side was open (endpoint unreachable or slower than its budget), by op (get|set|sticky_get|sticky_set|observation_get|observation_set|merge_claim_get|merge_claim_set|merge_claim_end). Never counted as failed: the backend never saw them.",
 		}, []string{"op"}),
 		breakerOpen: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "smartrouter_resp_cache_breaker_open",

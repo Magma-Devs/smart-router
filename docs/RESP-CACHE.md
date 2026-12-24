@@ -548,6 +548,50 @@ On a primary-cache hit, `Provider-Latest-Block` is read from the stored reply, s
 the writing router's bounded value rather than the node's raw claim at write time: for a
 node that was ahead of that router's tip, the header reads the tip.
 
+## In-flight merge claims
+
+With `--inflight-merge store`
+([the router's README](../protocol/rpcsmartrouter/README.md#in-flight-merge---inflight-merge)) the
+routers of one keyspace send one provider call for identical reads that are in flight together on
+different router processes. The request that goes to the provider holds a claim on its cache key in
+the store while it is out. A router that finds the claim held waits for the entry instead of
+sending.
+
+| | |
+| --- | --- |
+| Key | `<key-prefix>:mrg:<chain>:<request hash>:<block>`: the relay entry's key with `mrg:` in place of `rel:f:` or `rel:t:`. Two routers agree on a claim exactly when they agree on the entry, so only routers on one `key-prefix` join. |
+| Value | The claim's name: the router process, a number, and the `GUID` of the request that took it. Or `-`, once its holder ended without storing an entry. |
+| Lifetime | The longest a request may wait on the holder: `--inflight-merge-wait`, or half the holder's attempt window when that is shorter. A claim whose router died expires by itself. The `-` mark lives 1 s. |
+| Taken | By a read that no cache tier served and that is the first for its key on its own process, in one script call before it goes to a provider. The script sets the claim when the key is free, and answers who holds it. |
+| Ended | By its holder alone, in one script call, once the entry's write has returned. The claim is removed when the entry is stored. It is turned into `-` when no entry is: a reply the cache does not keep, a reply over `--cache-max-entry-bytes`, a write that failed, a request that ended with no answer. |
+| Read | By a router that found the claim held: after 2 ms, then at doubling gaps up to 10 ms, until the claim is gone, reads `-`, or the request's own limit comes. Each read is one `GET`, where entries are read. |
+
+A router that sees the claim go makes one ordinary lookup and serves what that lookup serves, as a
+hit of the primary tier. One that reads `-` goes to a provider, and takes no claim while the mark
+stays. One whose limit comes goes to a provider and leaves the claim as it is. The requests on a
+router's own process that wait for the request that talks to the store wait in memory, and add no
+store call.
+
+**What it adds to the store.** For each cache miss that is the first for its key on its process: one
+script call before the provider call, inside the lookup's budget (`--cache-timeout`, 50 ms), and one
+after the entry's write, off the request's path. A router alone on its keyspace pays both and joins
+nothing, so it runs `--inflight-merge pod`.
+
+**When the store fails.** The three calls sit behind the backend's breakers, as lookups and writes
+do, under `op` = `merge_claim_set`, `merge_claim_get` and `merge_claim_end` on
+`smartrouter_resp_cache_failed_total` and `smartrouter_resp_cache_skipped_total`. A call that fails,
+runs over its budget or is skipped sends its request to a provider, as a miss does without the merge.
+The store may hold the claim of a take that failed, when only its answer was lost, so the request
+ends that claim as its holder would. A claim that could not be ended expires by itself.
+
+**Topologies.** Each call is one key, a `GET` or a script of `GET`, `SET` and `UNLINK`, so it runs under
+`standalone`, `sentinel` and `cluster`, and inside an ACL user restricted to `~<prefix>:*`. The claims
+use no command the backend does not already use for entries and resets. With
+`read-addresses` a claim is taken on the write endpoint and read on the read endpoint. A read
+endpoint that trails the write endpoint by more than a few milliseconds shows a waiting router no
+claim before the claim has arrived: its lookup then finds no entry, and it goes to a provider. That
+costs the provider call the merge would have saved, never a wrong answer.
+
 ## Flush semantics
 
 The router's `/debug/reset-all` flushes the RESP backend **prefix-scoped**: `SCAN` over
@@ -567,9 +611,9 @@ scores, pairing, endpoint health, chain trackers) but one: both empty the in-fli
 table ([`--inflight-merge`](../protocol/rpcsmartrouter/README.md#in-flight-merge---inflight-merge)),
 which stands in front of the cache and is cleared with it. The flush itself is the one above:
 same prefix scoping, same read/write endpoint reach, same sidecar full-keyspace caveat. That
-flush empties everything the backend holds for the router, not only replies: under
-`--shared-state` the fleet's sticky-session claims and fleet tracker gate observations go
-with them. Unlike `/debug/reset-all`, it leaves this pod's own sticky pins in place, so the
+flush empties everything the backend holds for the router, not only replies: the in-flight
+merge's claims, and under `--shared-state` the fleet's sticky-session claims and fleet tracker
+gate observations, go with them. Unlike `/debug/reset-all`, it leaves this pod's own sticky pins in place, so the
 pod keeps serving a pinned session from its local pin while the fleet's claim is gone.
 
 ## Precedence and rollback
@@ -633,10 +677,12 @@ a documented command never prints PASS for a lane that verified nothing:
 - **Sentinel failover** (Linux only: three nodes, each a Valkey store and a sentinel, reached at
   their container addresses through the production dialer and both password files. A hung
   sentinel, a stopped sentinel, a node cut off the network and a stopped primary each end with
-  a write on the current primary. CI runs it on every pull request):
+  a write on the current primary, and in-flight merge claims are taken and ended before and
+  after a failover. CI runs it on every pull request):
   `RESP_CACHE_TEST_SENTINEL_DOCKER=1 go test ./ecosystem/cache/redisstore -run TestSentinelFailover -v -timeout 5m`
 - **Cluster** (three masters joined via one configuration endpoint; cross-slot pipelined
-  lookups and prefix-scoped purge across masters):
+  lookups, in-flight merge claims taken and ended across slots, and prefix-scoped purge across
+  masters):
   `RESP_CACHE_TEST_CLUSTER_DOCKER=1 go test ./ecosystem/cache/redisstore -run TestClusterDocker -v -timeout 5m`
 - **Real-server TLS/mTLS** (Valkey with `--tls-auth-clients yes`; certificate-less clients
   rejected): `RESP_CACHE_TEST_TLS_DOCKER=1 go test ./ecosystem/cache/redisstore -run TestTLSDockerValkey -v -timeout 3m`
@@ -648,6 +694,18 @@ a documented command never prints PASS for a lane that verified nothing:
   RESP_CACHE_TEST_VALKEY_ADDR=127.0.0.1:63795 \
     go test ./ecosystem/cache/redisstore -run TestLiveRotationAgainstRealValkey -v
   docker rm -f rot-valkey
+  ```
+- **In-flight merge claims on a real server** — the claim's scripts and its expiry, then two
+  routers on one store. Without the variable both run on an in-process store. Each test keeps
+  to a key prefix of its own and removes it:
+
+  ```bash
+  docker run --rm -d --name merge-valkey -p 127.0.0.1:63796:6379 valkey/valkey:9.1.3
+  RESP_CACHE_TEST_VALKEY_ADDR=127.0.0.1:63796 \
+    go test ./ecosystem/cache/redisstore -run TestMergeClaim -v
+  RESP_CACHE_TEST_VALKEY_ADDR=127.0.0.1:63796 \
+    go test ./protocol/rpcsmartrouter -run TestStoreMerge -v
+  docker rm -f merge-valkey
   ```
 
 ## Walkthrough

@@ -9,6 +9,7 @@ import (
 	"github.com/magma-Devs/smart-router/ecosystem/cache/core"
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/performance"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/spf13/viper"
@@ -20,10 +21,11 @@ import (
 // a request is only handed a reply a cache hit could have handed it, or one the cache refuses for
 // its size alone. With the merge off, a nil inflightMerge, every function here returns at once.
 
-// The values of --inflight-merge.
+// The values of --inflight-merge. store includes pod.
 const (
-	inflightMergeOff = "off"
-	inflightMergePod = "pod"
+	inflightMergeOff   = "off"
+	inflightMergePod   = "pod"
+	inflightMergeStore = "store"
 
 	defaultInflightMergeWait = time.Second
 )
@@ -36,8 +38,8 @@ func inflightMergeFrom(v *viper.Viper) (mode string, wait time.Duration, err err
 	if mode == "" {
 		mode = inflightMergeOff
 	}
-	if mode != inflightMergeOff && mode != inflightMergePod {
-		return "", 0, fmt.Errorf("%s must be %s or %s: got %q", common.InflightMergeFlagName, inflightMergeOff, inflightMergePod, v.GetString(common.InflightMergeFlagName))
+	if mode != inflightMergeOff && mode != inflightMergePod && mode != inflightMergeStore {
+		return "", 0, fmt.Errorf("%s must be %s, %s or %s: got %q", common.InflightMergeFlagName, inflightMergeOff, inflightMergePod, inflightMergeStore, v.GetString(common.InflightMergeFlagName))
 	}
 	wait = v.GetDuration(common.InflightMergeWaitFlagName)
 	if wait <= 0 {
@@ -58,15 +60,34 @@ func inflightMergeWarnings(mode, primary string, connected bool) (warnings []str
 	case !connected:
 		warnings = append(warnings, "the in-flight merge is on and the primary cache is not connected: it merges nothing until the router has connected to it")
 	}
+	if mode == inflightMergeStore && primary != "" && primary != performance.CacheEngineRESP {
+		warnings = append(warnings, "the in-flight merge's store layer needs the resp-cache block as the primary cache: this router merges the reads on its own process only, as with pod")
+	}
 	return warnings
 }
 
-// setInflightMerge turns the merge on, with wait as the longest a request waits, or off.
+// setInflightMerge turns the merge on, with wait as the longest a request waits, or off. store
+// adds the store layer when the primary cache can hold claims (mergeClaimsOf), and is pod when it
+// cannot.
 func (rpcss *RPCSmartRouterServer) setInflightMerge(mode string, wait time.Duration) {
 	rpcss.inflightMerge = nil
-	if mode == inflightMergePod && wait > 0 {
-		rpcss.inflightMerge = newInflightMerge(wait)
+	if (mode != inflightMergePod && mode != inflightMergeStore) || wait <= 0 {
+		return
 	}
+	rpcss.inflightMerge = newInflightMerge(wait)
+	if claims := mergeClaimsOf(rpcss.cache); mode == inflightMergeStore && claims != nil {
+		rpcss.inflightMerge.store = newStoreMerge(claims)
+	}
+}
+
+// mergeClaimsOf is the primary cache as a holder of the merge's claims, nil when it is not active
+// or its backend holds none: the gRPC cache server.
+func mergeClaimsOf(cache performance.CacheBackend) performance.MergeClaimBackend {
+	if cache == nil || !cache.CacheActive() {
+		return nil
+	}
+	claims, _ := cache.(performance.MergeClaimBackend)
+	return claims
 }
 
 // withMergeSeat returns ctx carrying the request's seat, and a nil seat while the merge is off.
@@ -121,7 +142,7 @@ func (rpcss *RPCSmartRouterServer) mergeInFlight(ctx context.Context, step *cach
 		return false
 	case mergeLead:
 		seat.lead(flight)
-		return false
+		return rpcss.mergeAcrossPods(ctx, step, report, seat, flight, limit)
 	}
 
 	// The wait is time spent on a provider's answer, the leader's: it is not the router's own
@@ -173,16 +194,18 @@ func (rpcss *RPCSmartRouterServer) inflightShareWanted(ctx context.Context) bool
 
 // shareInFlight hands the entry the cache write decided on to the requests waiting on the flight
 // this request leads under the entry's key. stored says the entry is also on its way to the store:
-// the flight then stays, answering new arrivals, until the returned func is called, which the write
-// does once it has returned. A request that leads no flight under that key shares nothing, and the
-// func does nothing.
-func (rpcss *RPCSmartRouterServer) shareInFlight(ctx context.Context, write cacheWrite, stored bool) (landed func()) {
-	landed = func() {}
+// the flight then stays, answering new arrivals, and the claim the request holds for it in the
+// store stays held, until the returned func is called, which the write does once it has returned,
+// saying whether the entry was written. A request that leads no flight under that key shares
+// nothing, and the func does nothing.
+func (rpcss *RPCSmartRouterServer) shareInFlight(ctx context.Context, write cacheWrite, stored bool) (landed func(written bool)) {
+	landed = func(bool) {}
 	merge := rpcss.inflightMerge
 	if merge == nil {
 		return landed
 	}
-	flight := mergeSeatFrom(ctx).leading(mergeKey{hash: string(write.set.RequestHash), block: write.set.RequestedBlock})
+	seat := mergeSeatFrom(ctx)
+	flight := seat.leading(mergeKey{hash: string(write.set.RequestHash), block: write.set.RequestedBlock})
 	if flight == nil {
 		return landed
 	}
@@ -195,8 +218,18 @@ func (rpcss *RPCSmartRouterServer) shareInFlight(ctx context.Context, write cach
 		seenBlock:  core.EntrySeenBlock(reply.LatestBlock, write.set.SeenBlock),
 		statusCode: write.set.StatusCode,
 	}
-	if !merge.share(flight, entry, stored) || !stored {
+	shared := merge.share(flight, entry, stored)
+	if !stored {
 		return landed
 	}
-	return func() { merge.landed(flight) }
+	claim := seat.held()
+	if claim != nil {
+		claim.writeBegins()
+	}
+	return func(written bool) {
+		if shared {
+			merge.landed(flight)
+		}
+		claim.writeReturned(written)
+	}
 }

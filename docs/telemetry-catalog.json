@@ -1908,7 +1908,7 @@
     {
       "name": "smartrouter_resp_cache_failed_total",
       "type": "counter",
-      "help": "RESP cache operations that failed at the backend (never clean misses), split by op (get|set|sticky_get|sticky_set|observation_get|observation_set) and kind (error|timeout).",
+      "help": "RESP cache operations that failed at the backend (never clean misses), split by op (get|set|sticky_get|sticky_set|observation_get|observation_set|merge_claim_get|merge_claim_set|merge_claim_end) and kind (error|timeout).",
       "labels": [
         "op",
         "kind"
@@ -1955,7 +1955,7 @@
     {
       "name": "smartrouter_resp_cache_skipped_total",
       "type": "counter",
-      "help": "RESP cache operations skipped without I/O while the breaker on their side was open (endpoint unreachable or slower than its budget), by op (get|set|sticky_get|sticky_set|observation_get|observation_set). Never counted as failed: the backend never saw them.",
+      "help": "RESP cache operations skipped without I/O while the breaker on their side was open (endpoint unreachable or slower than its budget), by op (get|set|sticky_get|sticky_set|observation_get|observation_set|merge_claim_get|merge_claim_set|merge_claim_end). Never counted as failed: the backend never saw them.",
       "labels": [
         "op"
       ],
