@@ -29,6 +29,17 @@ type CacheBackend interface {
 
 var _ CacheBackend = (*Cache)(nil)
 
+// LookupDetailBackend is implemented by a backend that can say what a lookup that served nothing
+// found: common.CacheLookupNotFound, CacheLookupStale or CacheLookupHashMismatch. Optional, like
+// BackendEndpointReporter: the gRPC cache-be client gets one empty reply for all three, so it does
+// not implement it and its clean misses are counted as common.CacheLookupMiss.
+//
+// GetEntryDetailed answers exactly as GetEntry does, and found is "" on a hit and on a failure of
+// the backend itself.
+type LookupDetailBackend interface {
+	GetEntryDetailed(ctx context.Context, relayCacheGet *pairingtypes.RelayCacheGet) (reply *pairingtypes.CacheRelayReply, found string, err error)
+}
+
 // BackendEndpointReporter is implemented by backends that can name the server
 // that served a cache hit. Optional on purpose: it is a debug affordance, so it
 // stays off the CacheBackend contract and call sites type-assert for it.

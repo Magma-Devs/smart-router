@@ -1,0 +1,30 @@
+{
+  "GUID": "7401",
+  "api_interface": "jsonrpc",
+  "cache": {
+    "bypass": "node_bound",
+    "lookup": "bypassed",
+    "write": "skipped",
+    "write_skip": "node_bound"
+  },
+  "chain": "ETH1",
+  "error": "",
+  "error_code": "",
+  "event": "relay_end",
+  "has_reply": true,
+  "is_batch": false,
+  "latency_ms": "<ms>",
+  "level": "info",
+  "message": "relay_end",
+  "method": "eth_accounts",
+  "outcome": "ok",
+  "reply_bytes": 40,
+  "request_bytes": 60,
+  "schema": 2,
+  "seen_block": 20000000,
+  "selection": "stateless",
+  "served_by": "node-a",
+  "stateful": false,
+  "status": 200,
+  "stop_reason": "Success"
+}
