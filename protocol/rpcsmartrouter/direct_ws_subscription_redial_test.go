@@ -201,26 +201,26 @@ func (node *tendermintMockNode) observedRequests() []string {
 	return append([]string(nil), node.observed...)
 }
 
+// lapsedAtTheWrite is a context whose deadline passes between the client's last look at it and the
+// write: the deadline is in the past, and Err does not say so yet.
+type lapsedAtTheWrite struct{ context.Context }
+
+func (lapsedAtTheWrite) Deadline() (time.Time, bool) { return time.Now().Add(-time.Second), true }
+
 // redialUnderTheSubscriptions makes rpcclient replace a pooled connection's socket while the old
 // socket's read loop is still alive, which is what ends every subscription on it with
-// ErrClientReconnected (the MAG-4037 shape). A call whose deadline has already passed fails its
-// write, so rpcclient drops the socket for writing and its own redial fails on the same expired
-// deadline; the next call with a live deadline then redials, and the dispatch loop closes the old
-// socket's subscriptions with ErrClientReconnected. The expired call is repeated because the
-// client's send picks between the expired context and the dispatch loop at random. The live
-// call's own answer is not asserted: a router that retires the connection on the redial closes
-// this client under it, which is a legitimate outcome; the node seeing the call is the proof that
-// the redial landed.
+// ErrClientReconnected. A call whose deadline passes as it writes fails its write, so rpcclient
+// drops the socket for writing and its own redial fails on the same deadline; the next call with a
+// live deadline then redials, and the dispatch loop closes the old socket's subscriptions with
+// ErrClientReconnected. The live call's own answer is not asserted: a router that retires the
+// connection on the redial closes this client under it, which is a legitimate outcome; the node
+// seeing the call is the proof that the redial landed.
 func redialUnderTheSubscriptions(t *testing.T, conn *UpstreamWSConnection) {
 	t.Helper()
 	client := conn.GetClient()
 	require.NotNil(t, client)
-	expired, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
-	defer cancelExpired()
-	for i := 0; i < 32; i++ {
-		_, err := client.CallContext(expired, json.RawMessage(fmt.Sprintf("%d", 100+i)), "status", nil, true, false)
-		require.Error(t, err)
-	}
+	_, err := client.CallContext(lapsedAtTheWrite{context.Background()}, json.RawMessage("100"), "status", nil, true, false)
+	require.Error(t, err)
 	live, cancelLive := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancelLive()
 	_, _ = client.CallContext(live, json.RawMessage("200"), "status", nil, true, false)
