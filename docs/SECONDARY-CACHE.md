@@ -139,6 +139,9 @@ merely implemented:
   rules — so the two tiers can never drift apart in what they consider
   cacheable. The same holds for size: with
   `--cache-max-entry-bytes` set, a hit larger than it is served but not backfilled.
+  A backfilled answer about the newest block keeps the chain's short lifetime:
+  `--cache-latest-block-share` lengthens only an answer a node has just served,
+  since the router does not know how old the secondary's copy is.
 
 ## Configuration
 

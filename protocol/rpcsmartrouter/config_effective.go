@@ -47,6 +47,7 @@ var configFlagVisibility = map[string]flagVisibility{
 	"bundled-spec-dir":                               flagWritten,
 	"cache-be":                                       flagWithheld,
 	"cache-be-key-prefix":                            flagWritten,
+	"cache-latest-block-share":                       flagWritten,
 	"cache-max-entry-bytes":                          flagWritten,
 	"cache-timeout":                                  flagWritten,
 	"cdn-cache-duration":                             flagWritten,
