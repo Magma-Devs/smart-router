@@ -110,6 +110,45 @@ func TestASecondReadersBlockTraceIsServedFromTheCache(t *testing.T) {
 	}
 }
 
+// A router that misses its own cache and finds the trace in the secondary tier serves it and keeps a
+// copy. The copy starts no hold of its own: nothing says how old the entry it was taken from is, so
+// a second hold would serve the trace past the two minutes, and two zones that read each other's
+// cache would start one on every read.
+func TestABlockTraceTakenFromTheSecondaryTierStartsNoHoldOfItsOwn(t *testing.T) {
+	rand.InitRandomSeed()
+	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	require.NoError(t, err)
+	parser := ethJsonRPCParser(t)
+	request := ethRequest("debug_traceBlockByHash", `["`+txHash+`",{"tracer":"callTracer"}]`)
+	hits, server, _ := newRefusalTestServerForChain(t, "ETH1", parser, logs, refusalReply{200, wholeBlockTrace}, refusalReply{200, wholeBlockTrace}, "debug")
+	asked := func() int64 { h := loadRefusalHits(hits); return h[0] + h[1] }
+	otherZone, otherZoneStore := valkeyCacheForTest(t)
+	ownZone, ownZoneStore := valkeyCacheForTest(t)
+	server.chainState = freshTip("ETH1", decisionTip)
+
+	// A router of the other zone asks a node and holds the trace.
+	server.cache = otherZone
+	_, err = sendRelayEnd(t, server, 9110, relayEndShortWait, "", request)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), asked())
+	require.Eventually(t, func() bool { return storedEntries(otherZoneStore) == 1 }, 3*time.Second, 5*time.Millisecond)
+
+	// Five seconds before that hold ends, this router finds the trace there and keeps a copy.
+	otherZoneStore.FastForward(byHashHold - 5*time.Second)
+	server.cache, server.secondaryCache, server.secondaryCacheTimeout = ownZone, otherZone, 3*time.Second
+	_, err = sendRelayEnd(t, server, 9111, relayEndShortWait, "", request)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), asked(), "served by the secondary tier")
+	require.Eventually(t, func() bool { return storedEntries(ownZoneStore) == 1 }, 3*time.Second, 5*time.Millisecond)
+
+	// Six seconds on, the two minutes are over in both zones.
+	otherZoneStore.FastForward(6 * time.Second)
+	ownZoneStore.FastForward(6 * time.Second)
+	_, err = sendRelayEnd(t, server, 9112, relayEndShortWait, "", request)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), asked(), "the copy outlived the hold it was taken from")
+}
+
 func BenchmarkBlockTraceIsWhole(b *testing.B) {
 	element := `{"txHash":"` + txHash + `","result":{"type":"CALL","from":"0x1111111111111111111111111111111111111111","to":"0x2222222222222222222222222222222222222222","gas":"0x5208","gasUsed":"0x5208","input":"0x` + strings.Repeat("ab", 400) + `","calls":[{"type":"CALL","gas":"0x1"}]}}`
 	var reply bytes.Buffer
