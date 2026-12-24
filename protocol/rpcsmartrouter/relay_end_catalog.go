@@ -74,7 +74,7 @@ func fullRelayEnd() *relayEnd {
 			nodeCode: -32000, grpcStatus: 3, writeOutcome: "rejected", nodeStatus: 503, nodeReason: "r", responseHash: "h", latency: time.Second,
 			sent: true, batch: 0, sentAfter: time.Millisecond, staleFallback: true,
 		}},
-		crossValidation: &relayEndCrossValidation{agreementThreshold: 2, maxParticipants: 3, minGroups: 1, groups: []string{"g"}, asked: 3, answers: 2, mostAgreeing: 1, contained: true, reason: "no-agreement"},
+		crossValidation: &relayEndCrossValidation{agreementThreshold: 2, maxParticipants: 3, minGroups: 1, groups: []string{"g"}, compareField: "result.hash", asked: 3, answers: 2, mostAgreeing: 1, contained: true, reason: "no-agreement"},
 		cache:           &relayEndCache{lookup: relayEndCacheBypassed, bypass: "b", key: "00000000000000ff", keyKind: "k", inFlight: true, write: relayEndCacheWriteSkipped, writeSkip: "s"},
 	}
 }

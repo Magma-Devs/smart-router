@@ -8657,6 +8657,18 @@ func (rpcss *RPCSmartRouterServer) appendHeadersToRelayResult(ctx context.Contex
 			Value: cvStatus,
 		})
 
+		// Name the one field that was compared: the rest of the reply is one provider's word (MAG-6645).
+		var compareField string
+		if cvParams != nil {
+			compareField = cvParams.CompareField
+		}
+		if compareField != "" {
+			metadataReply = append(metadataReply, pairingtypes.Metadata{
+				Name:  common.CROSS_VALIDATION_COMPARED_FIELD_HEADER,
+				Value: compareField,
+			})
+		}
+
 		// Add all providers header (comma-separated for easy parsing)
 		metadataReply = append(metadataReply, pairingtypes.Metadata{
 			Name:  common.CROSS_VALIDATION_ALL_PROVIDERS_HEADER_NAME,
@@ -8703,7 +8715,7 @@ func (rpcss *RPCSmartRouterServer) appendHeadersToRelayResult(ctx context.Contex
 		// are where a client finds who the odd one out was. Computed from the received results, never
 		// the queried set, so a pending provider can never appear in the plurality.
 		if !cvSuccess {
-			pluralitySize, pluralityProviders := relaycore.CrossValidationPlurality(successResults)
+			pluralitySize, pluralityProviders := relaycore.CrossValidationPlurality(successResults, compareField)
 			metadataReply = append(metadataReply,
 				pairingtypes.Metadata{
 					Name:  common.CROSS_VALIDATION_PLURALITY_SIZE_HEADER,

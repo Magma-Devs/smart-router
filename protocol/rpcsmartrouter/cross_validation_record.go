@@ -116,6 +116,9 @@ type crossValidationRecord struct {
 	AgreementThreshold int `json:"agreementThreshold"`
 	MaxParticipants    int `json:"maxParticipants"`
 	MinGroups          int `json:"minGroups"`
+	// CompareField is the path of the one reply field the request compared, "" when it compared whole
+	// replies. When set, every digest in the record is that field's, not the reply's (MAG-6645).
+	CompareField string `json:"compareField,omitempty"`
 
 	Status        string `json:"status"` // success | failed
 	FailureReason string `json:"failureReason,omitempty"`
@@ -215,6 +218,7 @@ func buildCrossValidationRecord(in crossValidationRecordInputs) *crossValidation
 		rec.AgreementThreshold = in.CVParams.AgreementThreshold
 		rec.MaxParticipants = in.CVParams.MaxParticipants
 		rec.MinGroups = in.CVParams.MinGroups
+		rec.CompareField = in.CVParams.CompareField
 	}
 	if in.CVSuccess {
 		rec.Status = "success"
@@ -223,7 +227,7 @@ func buildCrossValidationRecord(in crossValidationRecordInputs) *crossValidation
 	} else {
 		rec.Status = "failed"
 		rec.FailureReason = in.FailureReason
-		rec.PluralitySize, rec.PluralityProviders = relaycore.CrossValidationPlurality(in.SuccessResults)
+		rec.PluralitySize, rec.PluralityProviders = relaycore.CrossValidationPlurality(in.SuccessResults, rec.CompareField)
 	}
 
 	accounted := make(map[string]struct{}, len(in.SuccessResults)+len(in.NodeErrorResults)+len(in.ProtocolErrorResults))

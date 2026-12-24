@@ -26,6 +26,10 @@ type CrossValidationParams struct {
 	// of the request, and the capacity guard counts the providers of these groups alone. There is
 	// no policy field for it; it is header-only.
 	Groups []string
+	// CompareField, when not empty, is the path of the one reply field this request compares, in place
+	// of the whole reply: the caller's router-cross-validation-compare-field header (MAG-6645). It is
+	// never set on a request an operator's policy cross-validates.
+	CompareField string
 	// FromCallerHeaders reports that the caller's cross-validation headers shaped this request: its
 	// max-participants and agreement-threshold, its groups, or both. False for a request the operator's
 	// policy alone cross-validates.
