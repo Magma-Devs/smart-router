@@ -68,6 +68,9 @@ Cross-validation can be turned on two ways, which compose via `clamp(caller, flo
   - `router-cross-validation-agreement-threshold: M` — require M identical responses.
   - `router-cross-validation-groups: a,b` — optional. Ask only the providers whose `group-label`
     is one of the named groups (see [Naming the groups a request may ask](../../docs/CROSS-VALIDATION.md#naming-the-groups-a-request-may-ask)).
+  - `router-cross-validation-compare-field: result.hash` — optional. Compare that one field of the
+    reply in place of the whole reply. Ignored on a method whose policy is `enabled: true`
+    (see [Comparing one field of the reply](../../docs/CROSS-VALIDATION.md#comparing-one-field-of-the-reply)).
 - **Per-method operator policy** (config-driven, below). An operator policy can *mandate*
   cross-validation even with no caller headers (`enabled: true`), set a **floor** the caller
   may exceed, a **cap** that overrides a stricter caller, or *forbid* caller-driven
@@ -216,6 +219,7 @@ without debug mode:
 | Header | Value |
 | --- | --- |
 | `router-cross-validation-status` | `success` or `failed`. |
+| `router-cross-validation-compared-field` | The path of the one field that was compared, when the caller named one. Only that field is proven. Absent when the whole reply was compared. |
 | `router-cross-validation-all-providers` | All providers queried (comma-separated). |
 | `router-cross-validation-agreeing-providers` | Providers whose response agrees with the delivered reply: the same hash, or the same values wherever both carry one (see [Replies that differ in shape](#replies-that-differ-in-shape)). |
 | `router-cross-validation-disagreeing-providers` | Providers whose **received** response dissented (node/protocol errors, and responses that conflict with the delivered reply or are a hollow version of it; on a quorum failure, every successful provider, since there is no consensus to agree with). Empty means "everyone we heard from agreed" — a provider the router did not hear from is listed as *pending*, never silently dropped (MAG-2187). |
@@ -432,6 +436,7 @@ The record carries digests and metadata only, **never** a request or response bo
 | `tenant` | the caller's customer-id/dapp-id header as sent: up to 128 bytes of valid UTF-8, else `other`; `DefaultDappID` when absent. Unlike the `customer` Prometheus label it is not capped in count, so keep it in the line body and never promote it to a Loki label |
 | `method` | the spec's api name, written as `relay_end` writes it: a REST path without its leading slash (`cosmos/bank/v1beta1/balances/{address}`), because the fleet's log collector rewrites a value that starts with `/` as `/REDACTED`. An unlisted api named by URL is the caller's own path, so it is withheld as `Default-REDACTED` |
 | `agreementThreshold`, `maxParticipants`, `minGroups` | the policy **as resolved for this request**, not whatever the config says when the record is later read |
+| `compareField` | the path of the one reply field the request compared (`router-cross-validation-compare-field`); every digest in the record is then that field's. Absent when whole replies were compared |
 | `status`, `failureReason` | `success` or `failed`; the closed failure-reason enum on failure |
 | `servedDigest` | which answer was served — empty on failure, where there was no winner |
 | `contained` | `true` when no response hash reached the quorum and the served reply is one that enough providers contain in full (see [Replies that differ in shape](#replies-that-differ-in-shape)); absent otherwise |

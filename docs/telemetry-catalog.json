@@ -2875,6 +2875,11 @@
               "always": false
             },
             {
+              "name": "compare_field",
+              "type": "string",
+              "always": false
+            },
+            {
               "name": "asked",
               "type": "number",
               "always": true

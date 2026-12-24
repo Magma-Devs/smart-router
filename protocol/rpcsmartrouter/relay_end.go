@@ -270,6 +270,7 @@ type relayEndCrossValidation struct {
 	minGroups          int
 	perGroupQuorum     bool
 	groups             []string // the provider groups the caller named (router-cross-validation-groups); nil when it named none
+	compareField       string   // the path of the one reply field compared; "" for the whole reply
 	asked              int
 	answers            int
 	nodeErrors         int
@@ -287,6 +288,9 @@ func (cv *relayEndCrossValidation) MarshalZerologObject(event *zerolog.Event) {
 		Bool("per_group_quorum", cv.perGroupQuorum)
 	if len(cv.groups) > 0 {
 		event.Strs("groups", cv.groups)
+	}
+	if cv.compareField != "" {
+		event.Str("compare_field", cv.compareField)
 	}
 	event.Int("asked", cv.asked).
 		Int("answers", cv.answers).
@@ -318,13 +322,14 @@ func relayEndCrossValidationOf(processor *relaycore.RelayProcessor, result *comm
 	if processor.GetSelection() != relaycore.CrossValidation || params == nil {
 		return nil
 	}
-	mostAgreeing, _ := relaycore.CrossValidationPlurality(successes)
+	mostAgreeing, _ := relaycore.CrossValidationPlurality(successes, params.CompareField)
 	cv := &relayEndCrossValidation{
 		agreementThreshold: params.AgreementThreshold,
 		maxParticipants:    params.MaxParticipants,
 		minGroups:          max(params.MinGroups, 1),
 		perGroupQuorum:     params.PerGroupQuorum,
 		groups:             params.Groups,
+		compareField:       params.CompareField,
 		asked:              asked,
 		answers:            len(successes),
 		nodeErrors:         len(nodeErrors),

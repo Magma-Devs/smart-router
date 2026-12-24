@@ -560,6 +560,8 @@ func restRouterReplyCases() []restRouterReplyCase {
 		common.CROSS_VALIDATION_HEADER_AGREEMENT_THRESHOLD: "2",
 		common.CROSS_VALIDATION_HEADER_GROUPS:              " , ",
 	}})
+	_, _, badFieldErr := CrossValidationCompareField(&BaseProtocolMessage{directiveHeaders: map[string]string{common.CROSS_VALIDATION_HEADER_COMPARE_FIELD: "block_id..hash"}})
+	const compareFieldRefused = "The router-cross-validation-compare-field header cannot be used: name one field of the reply by its path, such as result.hash, and send it with router-cross-validation-max-participants and router-cross-validation-agreement-threshold. A batch and a gRPC request cannot use it."
 	const groupsRefused = "The router-cross-validation-groups header cannot be used: name at least one provider group, and send it with router-cross-validation-max-participants and router-cross-validation-agreement-threshold."
 	const (
 		noProviders    = "No provider can serve this request."
@@ -576,6 +578,8 @@ func restRouterReplyCases() []restRouterReplyCase {
 		{"a path that cannot be read", nil, fmt.Errorf("%w: %w", ErrRESTRequestPathUnreadable, errors.New(`parse "/%zz": invalid URL escape "%zz"`)), http.StatusBadRequest, RouterReplyRequestRefused, "The request path cannot be read."},
 		{"a groups header that names no group, beside valid numbers", nil, fmt.Errorf("invalid cross-validation headers: %w", emptyGroupsErr), http.StatusBadRequest, RouterReplyRequestRefused, groupsRefused},
 		{"a groups header on a request that is not cross-validated", nil, fmt.Errorf("invalid cross-validation headers: %w", CrossValidationGroupsWithoutCrossValidationError()), http.StatusBadRequest, RouterReplyRequestRefused, groupsRefused},
+		{"a compare-field header that is not a path", nil, fmt.Errorf("invalid cross-validation headers: %w", badFieldErr), http.StatusBadRequest, RouterReplyRequestRefused, compareFieldRefused},
+		{"a compare-field header on a request that is not cross-validated", nil, fmt.Errorf("invalid cross-validation headers: %w", CrossValidationCompareFieldWithoutCrossValidationError()), http.StatusBadRequest, RouterReplyRequestRefused, compareFieldRefused},
 		{"one cross-validation header without the other", nil, fmt.Errorf("invalid cross-validation headers: %w", headerErr), http.StatusBadRequest, RouterReplyRequestRefused, "The cross-validation headers cannot be used: send router-cross-validation-max-participants and router-cross-validation-agreement-threshold together, as positive integers, the threshold no greater than the participants."},
 		{"a router-providers-block that excludes every provider", &common.RelayResult{}, fmt.Errorf("%w: %w", routersession.ProvidersBlockedByCallerError, routersession.PairingListEmptyError), http.StatusBadRequest, RouterReplyRequestRefused, "The request's router-providers-block excludes every provider that could serve this request."},
 		// OUTCOME_UNKNOWN: read first.
