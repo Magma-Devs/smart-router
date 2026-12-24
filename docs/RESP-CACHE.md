@@ -86,7 +86,7 @@ a word.
 | `pool-size` | client default | Connection pool size (per client; the read client has its own). |
 | `expiration.finalized` | `1h` | Lifetime of a settled (finalized) answer. The sidecar's `--expiration`. Every `expiration.*` duration needs a unit (`1h`, `3600s`, `250ms`): a bare number is read as nanoseconds, so `3600` is 3.6µs, and any lifetime that resolves below one millisecond — the precision a RESP expiry has — is refused at startup with a message saying what the number became. |
 | `expiration.finalized-multiplier` | `1` | Multiplier on `expiration.finalized`. The sidecar's `--expiration-multiplier`, which the published chart sets to `1.5` (90 minutes) — this is where a router on a RESP backend keeps that. A multiplied lifetime that resolves below one millisecond (the precision a RESP expiry has), or past what a duration can hold, is refused at startup: below that the client would round every write up to 1ms, and to the store a zero lifetime is a key that never expires, not one that expires at once. |
-| `expiration.non-finalized` | `500ms` | Floor for a recent (non-finalized) answer; the effective TTL is max(averageBlockTime/8, this). A block trace asked for by hash (`debug_traceBlockByHash`) is held for two minutes instead, or for `expiration.finalized` when that is shorter: a trace names no block, so the router cannot file it as final. A copy of a trace taken from the [secondary tier](SECONDARY-CACHE.md) is not held: it gets the lifetime above. The sidecar's `--expiration-non-finalized`. |
+| `expiration.non-finalized` | `500ms` | Floor for a recent (non-finalized) answer; the effective TTL is max(averageBlockTime/8, this). A block trace asked for by hash (`debug_traceBlockByHash`) is held for two minutes instead, or for `expiration.finalized` when that is shorter: a trace names no block, so the router cannot file it as final. A copy of a trace taken from the [secondary tier](SECONDARY-CACHE.md) is not held: it gets the lifetime above. An answer about the newest block is held for a share of a block when the router runs with `--cache-latest-block-share` ([Answers about the newest block](#answers-about-the-newest-block)). The sidecar's `--expiration-non-finalized`. |
 | `expiration.non-finalized-multiplier` | `1` | Multiplier on `expiration.non-finalized`. The sidecar's `--expiration-non-finalized-multiplier`. |
 | `expiration.node-errors` | `250ms` | Cap on a cached node error for a finalized block. The sidecar's `--expiration-finalized-node-errors`. |
 | `expiration.blocks-hashes-to-heights` | `48h` | Lifetime of a block-hash→height mapping. The sidecar's `--expiration-blocks-hashes-to-heights`. The router writes no mappings, so this governs nothing on it: see [Block-hash to height mappings](#block-hash-to-height-mappings). |
@@ -125,6 +125,56 @@ reads `kind="timeout"` on reads there; for those topologies alert on
 The router also decides what it **writes**: when `--cache-max-entry-bytes` is set (it is off
 by default), a reply body larger than it is served but never written, on this backend as on
 cache-be. Each one counts in `smartrouter_cache_write_skipped_total{reason="size"}`.
+
+### Answers about the newest block
+
+A request for the newest block (`eth_blockNumber`, a balance at `latest`, a REST path at `head`)
+is filed under the newest block the router knew when it parsed the request. A request parsed after
+the router has seen a newer block is looked up under that block and never finds the older entry.
+While the router's newest block stands still, the entry's lifetime is what ends it: an eighth of
+the chain's block time, or `expiration.non-finalized` when that is longer.
+
+`--cache-latest-block-share` sets that lifetime as a share of the chain's block time, from 0 to 1.
+It is off by default (0). With `0.5` an answer about the newest block is served for at most half a
+block, with `1` for at most one block. A share that comes to less than the lifetime above changes
+nothing, so a chain whose blocks are shorter than `expiration.non-finalized` is unaffected. A value
+outside 0 to 1 is refused at startup, on the command line and in the config file.
+
+| | Kept for |
+|---|---|
+| A fresh answer filed under the newest block | the share of a block, when the flag is set |
+| A numbered block that is not final | the short lifetime |
+| An answer keyed by the object it names, not final | the short lifetime; a whole block trace by hash two minutes |
+| A copy written back from the secondary tier | the short lifetime: the router does not know its age |
+| A final answer | `expiration.finalized` |
+
+What to weigh before setting it:
+
+- **The share is the oldest an answer about the newest block can be.** The router learns of a new
+  block from its polls and from the block-number replies its nodes serve; a reply served from the
+  cache teaches it nothing. On a chain with long blocks its newest block can stand still for more
+  than one block, which is why the share stops at one block.
+- **It covers every request filed under the newest block**: a balance or a nonce at `latest`, a fee
+  estimate, a node's status, a read of a fixed block whose request the chain's spec does not parse
+  a block from, and a transaction looked up by its hash on a chain where the router does not key
+  that lookup by the hash. Some of these change inside a block, such as a fee estimate drawn from
+  pending transactions. A caller that sends a transaction and then reads the newest state sees the
+  change up to the share of a block later.
+- **The store holds more entries that are not final**: each answer about the newest block stays up
+  to eight times as long as it does with the flag off, at a share of one block.
+- **A node that is behind.** The router does not write an answer when the node that gave it is
+  behind the tip the entry would be filed under. It knows a node's block from that node's own
+  replies and polls, so between two polls it can miss that a node fell behind, and that node's
+  answer is then served for the hold.
+- **The router's own newest block can trail.** On an interface where a block-number reply moves
+  the router's tip, a held reply is served from the cache and moves nothing, so the tip waits for
+  the next poll or the end of the hold.
+- **The block time is the one the chain's spec states** (`average_block_time`), not the pace the
+  chain keeps. Where the two differ, so does the hold.
+- **A `cache-be` server of an older release ignores the ask** and keeps the short lifetime.
+
+`smartrouter_cache_lookup_results_total{key="latest"}` (with `--additional-cache-metrics`) shows the
+effect: the share of `result="hit"` among a method's lookups.
 
 Config values are **not** environment-expanded: a `${VAR}` written here is read literally as
 the value.
