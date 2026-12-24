@@ -472,6 +472,10 @@ func TestCacheWriteSkip_EveryReasonIsCountedAndCarried(t *testing.T) {
 			},
 		},
 		{
+			name: "a page of events that can still change", reason: common.CacheWriteSkipUnsettledPage,
+			scene: starknetUnsettledScene(realSpecParser(t, "STRK", spectypes.APIInterfaceJsonRPC)),
+		},
+		{
 			name: "a latest read while no tip is known", reason: common.CacheWriteSkipNoTip,
 			scene: eth(balanceAt("latest"), 0, func(server *RPCSmartRouterServer, _ *common.RelayResult) { server.chainState = nil }),
 		},
