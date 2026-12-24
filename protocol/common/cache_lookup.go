@@ -1,6 +1,9 @@
 package common
 
-import "strings"
+import (
+	"encoding/binary"
+	"strings"
+)
 
 // Cache tier and lookup-outcome values. Defined here rather than in protocol/metrics
 // because two consumers now share them — the cache_tier/outcome metric labels and the
@@ -45,6 +48,147 @@ const (
 	CacheOutcomeUnknown = "unknown"
 )
 
+// Why no cache tier was asked on an attempt: CacheLookupReport.Bypass, the reason label of
+// smartrouter_cache_lookup_bypassed_total and relay_end's cache.bypass. A closed enum, in the
+// order sendRelayToEndpoint tests the rules.
+const (
+	CacheBypassCrossValidation  = "cross_validation"
+	CacheBypassStateful         = "stateful"
+	CacheBypassNodeBound        = "node_bound"
+	CacheBypassNeverCache       = "never_cache"
+	CacheBypassForceRefresh     = "force_refresh"
+	CacheBypassNodeSteering     = "node_steering"
+	CacheBypassCachedErrorRetry = "cached_error_retry"
+	CacheBypassNoBlock          = "no_block"
+	CacheBypassKeyError         = "key_error"
+)
+
+// CacheBypassReasons lists the enum above, for the documents and tests that must name every value.
+var CacheBypassReasons = []string{
+	CacheBypassCrossValidation, CacheBypassStateful, CacheBypassNodeBound, CacheBypassNeverCache,
+	CacheBypassForceRefresh, CacheBypassNodeSteering, CacheBypassCachedErrorRetry, CacheBypassNoBlock,
+	CacheBypassKeyError,
+}
+
+// What a primary lookup found, in more detail than the four outcomes: CacheLookupReport.PrimaryResult,
+// the result label of smartrouter_cache_lookup_results_total and relay_end's cache.lookup. A closed
+// enum. Each value belongs to one outcome: hit to hit; not_found, stale, hash_mismatch, miss and
+// passed_over to miss; unusable and error to error; timeout to timeout.
+const (
+	CacheLookupHit = "hit"
+	// CacheLookupNotFound: the backend holds no entry under the key.
+	CacheLookupNotFound = "not_found"
+	// CacheLookupStale: the backend holds an entry and refused it, because the entry was written
+	// at an older chain tip than the lookup asks for.
+	CacheLookupStale = "stale"
+	// CacheLookupHashMismatch: the backend holds an entry bound to another block hash.
+	CacheLookupHashMismatch = "hash_mismatch"
+	// CacheLookupMiss: a clean miss from a backend that does not say which of the three above it
+	// was (the gRPC cache-be).
+	CacheLookupMiss = "miss"
+	// CacheLookupPassedOver: the entry is a reply this router never writes, so it is not served.
+	CacheLookupPassedOver = "passed_over"
+	// CacheLookupUnusable: the entry's bytes are not a reply this router can serve on the interface.
+	CacheLookupUnusable = "unusable"
+	CacheLookupError    = "error"
+	CacheLookupTimeout  = "timeout"
+)
+
+// CacheLookupResults lists the enum above.
+var CacheLookupResults = []string{
+	CacheLookupHit, CacheLookupNotFound, CacheLookupStale, CacheLookupHashMismatch, CacheLookupMiss,
+	CacheLookupPassedOver, CacheLookupUnusable, CacheLookupError, CacheLookupTimeout,
+}
+
+// The kind of key a request is cached under: CacheLookupReport.KeyKind, the key label of
+// smartrouter_cache_lookup_results_total and smartrouter_cache_writes_total, and relay_end's
+// cache.key_kind. A closed enum.
+const (
+	// CacheKeyIdentity: the request names an object by its hash, and the entry lives under one
+	// constant key whatever the chain tip is.
+	CacheKeyIdentity = "identity"
+	// CacheKeyFinalBlock: the request names a block number the router's tip puts past the
+	// chain's finalization distance.
+	CacheKeyFinalBlock = "final_block"
+	// CacheKeyRecentBlock: the request names a block number that is not final yet, or the router
+	// knows no tip to judge it by.
+	CacheKeyRecentBlock = "recent_block"
+	// CacheKeyLatest: the request names the newest block, so its key holds the tip the router
+	// knew and moves with every block.
+	CacheKeyLatest = "latest"
+	// CacheKeyTag: the request names another block tag (earliest, pending, safe, finalized).
+	CacheKeyTag = "tag"
+)
+
+// CacheKeyKinds lists the enum above.
+var CacheKeyKinds = []string{CacheKeyIdentity, CacheKeyFinalBlock, CacheKeyRecentBlock, CacheKeyLatest, CacheKeyTag}
+
+// The store a reply is written to, which decides how long it lives: CacheWriteDecision.Store, the
+// store label of smartrouter_cache_writes_total and relay_end's cache.write. A closed enum.
+const (
+	CacheStoreFinalized    = "finalized"
+	CacheStoreNonFinalized = "non_finalized"
+)
+
+// Why a reply the router served is not written to its cache: CacheWriteDecision.Skip, the reason
+// label of smartrouter_cache_write_skipped_total and relay_end's cache.write_skip. A closed enum,
+// in the order the gates are tested: the two before tryCacheWriteResolved, then its own.
+const (
+	CacheWriteSkipUnverifiedURL      = "unverified_url"
+	CacheWriteSkipDegradedExtension  = "degraded_extension"
+	CacheWriteSkipStateful           = "stateful"
+	CacheWriteSkipNodeBound          = "node_bound"
+	CacheWriteSkipNeverCache         = "never_cache"
+	CacheWriteSkipForceRefresh       = "force_refresh"
+	CacheWriteSkipNodePin            = "node_pin"
+	CacheWriteSkipNodeError          = "node_error"
+	CacheWriteSkipFailedBatchElement = "failed_batch_element"
+	CacheWriteSkipNotFoundAnswer     = "not_found_answer"
+	CacheWriteSkipNeverCachedAnswer  = "never_cached_answer"
+	CacheWriteSkipNoReply            = "no_reply"
+	CacheWriteSkipNoBlock            = "no_block"
+	CacheWriteSkipStatus             = "status"
+	CacheWriteSkipSize               = "size"
+	CacheWriteSkipEmptyResult        = "empty_result"
+	CacheWriteSkipNoAnswerForBlock   = "no_answer_for_block"
+	CacheWriteSkipGraphQLNotClean    = "graphql_not_clean"
+	CacheWriteSkipKeyError           = "key_error"
+	CacheWriteSkipNoTip              = "no_tip"
+	CacheWriteSkipOlderThanTip       = "older_than_tip"
+	CacheWriteSkipBlockTag           = "block_tag"
+)
+
+// CacheWriteSkipReasons lists the enum above.
+var CacheWriteSkipReasons = []string{
+	CacheWriteSkipUnverifiedURL, CacheWriteSkipDegradedExtension, CacheWriteSkipStateful, CacheWriteSkipNodeBound,
+	CacheWriteSkipNeverCache, CacheWriteSkipForceRefresh, CacheWriteSkipNodePin, CacheWriteSkipNodeError,
+	CacheWriteSkipFailedBatchElement, CacheWriteSkipNotFoundAnswer, CacheWriteSkipNeverCachedAnswer,
+	CacheWriteSkipNoReply, CacheWriteSkipNoBlock, CacheWriteSkipStatus, CacheWriteSkipSize,
+	CacheWriteSkipEmptyResult, CacheWriteSkipNoAnswerForBlock, CacheWriteSkipGraphQLNotClean,
+	CacheWriteSkipKeyError, CacheWriteSkipNoTip, CacheWriteSkipOlderThanTip, CacheWriteSkipBlockTag,
+}
+
+// CacheWriteDecision is what the router decided about writing one reply to its cache. The zero
+// value means no decision was made: no cache is active, or the reply is one attempt of a
+// cross-validated request, whose winner alone is decided on.
+type CacheWriteDecision struct {
+	// Store is CacheStoreFinalized or CacheStoreNonFinalized when the reply was handed to the
+	// backend, "" when it was not.
+	Store string
+	// Skip is the reason the reply was not handed to the backend, "" when it was.
+	Skip string
+}
+
+// CacheKeyFingerprint is the first eight bytes of a cache key's request hash, which is what
+// relay_end writes of it: enough to tell two requests for the same thing apart from two requests
+// for different things, and not the key itself. ok is false for a hash too short to have one.
+func CacheKeyFingerprint(requestHash []byte) (fingerprint uint64, ok bool) {
+	if len(requestHash) < 8 {
+		return 0, false
+	}
+	return binary.BigEndian.Uint64(requestHash[:8]), true
+}
+
 // CacheLookupReport is what the cache tiers did on the attempt that produced a given
 // RelayResult, carried on the result so it can be read at reply time.
 //
@@ -71,6 +215,21 @@ type CacheLookupReport struct {
 	// tier was consulted, or one of the three not-consulted values when it was not.
 	PrimaryOutcome   string
 	SecondaryOutcome string
+	// Bypass is why no tier was asked on this attempt (CacheBypass*), "" when a lookup was made
+	// or no tier is active.
+	Bypass string
+	// PrimaryResult is what the primary lookup found (CacheLookup*), "" when the primary was
+	// not asked.
+	PrimaryResult string
+	// KeyKind is the kind of key the lookup used (CacheKey*), "" when no key was computed.
+	KeyKind string
+	// KeyFingerprint is CacheKeyFingerprint of the lookup's request hash; read it only when
+	// HasKey is true.
+	KeyFingerprint uint64
+	HasKey         bool
+	// InFlight is true when no tier served the attempt while another request for the same key,
+	// which no tier served either, had not ended on this router.
+	InFlight bool
 }
 
 // ServedBy returns a copy naming the tier that answered. A copy rather than a mutation

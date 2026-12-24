@@ -74,7 +74,7 @@ func TestLeftRotationURLs_EndsOnlyTheSubscriptionsAnotherURLMayTake(t *testing.T
 			ranks := map[string]int{first: 2}
 			cascade.setURLLendRank(func(url string) int { return ranks[url] })
 
-			both := map[string]map[string]struct{}{first: {"named": {}, "unnamed": {}}}
+			both := map[string]map[subscriptionFeed]struct{}{first: {{method: "named"}: {}, {method: "unnamed"}: {}}}
 			t0 := time.Unix(1_800_000_000, 0)
 			standing := cascade.endpoints.leftRotationURLs(both, t0, grace)[first]
 			require.True(t, standing.eligible, "another url may take the subscriptions to named")
@@ -82,10 +82,10 @@ func TestLeftRotationURLs_EndsOnlyTheSubscriptionsAnotherURLMayTake(t *testing.T
 
 			standing = cascade.endpoints.leftRotationURLs(both, t0.Add(grace), grace)[first]
 			require.True(t, standing.due)
-			require.True(t, standing.takes("named"), "the url in rotation names it")
-			require.False(t, standing.takes("unnamed"), "the url in rotation is restricted to named")
+			require.True(t, standing.takes(subscriptionFeed{method: "named"}), "the url in rotation names it")
+			require.False(t, standing.takes(subscriptionFeed{method: "unnamed"}), "the url in rotation is restricted to named")
 
-			unnamedOnly := map[string]map[string]struct{}{first: {"unnamed": {}}}
+			unnamedOnly := map[string]map[subscriptionFeed]struct{}{first: {{method: "unnamed"}: {}}}
 			standing = cascade.endpoints.leftRotationURLs(unnamedOnly, t0.Add(2*grace), grace)[first]
 			require.False(t, standing.eligible, "nothing on the url can go elsewhere")
 			require.False(t, standing.due)

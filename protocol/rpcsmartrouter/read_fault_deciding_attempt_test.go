@@ -674,7 +674,7 @@ func TestDecidingAttemptGate_LeavesBusyProvidersOut(t *testing.T) {
 		for _, primary := range []string{"upstream-1", "upstream-2", "upstream-3", "upstream-4"} {
 			used.AddUnwantedAddresses(primary, routersession.NewRouterKeyFromExtensions(protocolMessage.GetExtensions()))
 		}
-		readFaultHolderOf(ctx).hold(func() {})
+		readFaultHolderOf(ctx).hold("upstream-1", func() {})
 		return server.newReadDecidingAttemptGate(ctx, protocolMessage, used), used
 	}
 
@@ -715,7 +715,7 @@ func TestDecidingAttemptGate_ABlockedBackupIsNotReached(t *testing.T) {
 	for _, primary := range []string{"upstream-1", "upstream-2", "upstream-3", "upstream-4"} {
 		used.AddUnwantedAddresses(primary, routersession.NewRouterKeyFromExtensions(protocolMessage.GetExtensions()))
 	}
-	readFaultHolderOf(ctx).hold(func() {})
+	readFaultHolderOf(ctx).hold("upstream-1", func() {})
 	gate := server.newReadDecidingAttemptGate(ctx, protocolMessage, used)
 
 	require.True(t, gate.Open())
