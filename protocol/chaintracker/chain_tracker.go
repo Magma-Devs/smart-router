@@ -180,10 +180,21 @@ type pollNowRequest struct {
 	respectHoldoff bool
 }
 
-// FetchTimeout bounds one poll cycle that reaches upstream, on the timer and on PollNow alike.
+// FetchTimeout bounds one poll cycle that reaches upstream, on the timer and on PollNow alike, and
+// each upstream fetch of the first one (withFetchTimeout).
 // Callers that budget for a poll (the idle wake burst) use it rather than restating the value.
 func FetchTimeout() time.Duration {
 	return max(10*time.Second, common.MinimumTimePerRelayDelay)
+}
+
+// withFetchTimeout runs one upstream fetch under FetchTimeout. The first fetch has no other limit, and
+// over a WebSocket or gRPC connection nothing else ends a call to a node that takes the request and
+// never answers. The limit is on each fetch and not on the whole step, which reads blocksToSave
+// blocks one after another: a slow node that answers every one of them starts.
+func withFetchTimeout[T any](ctx context.Context, fetch func(context.Context) (T, error)) (T, error) {
+	ctx, cancel := context.WithTimeout(ctx, FetchTimeout())
+	defer cancel()
+	return fetch(ctx)
 }
 
 // blockQueueMu must be locked
@@ -280,7 +291,9 @@ func (cs *ChainTracker) readHashes(latestBlock int64, ctx context.Context, block
 	for idx := int64(0); idx < int64(cs.blocksToSave); idx++ {
 		// reading the blocks from the newest to oldest
 		blockNumToFetch := latestBlock - idx
-		newHashForBlock, err := cs.iChainFetcherWrapper.FetchBlockHashByNum(ctx, blockNumToFetch)
+		newHashForBlock, err := withFetchTimeout(ctx, func(ctx context.Context) (string, error) {
+			return cs.iChainFetcherWrapper.FetchBlockHashByNum(ctx, blockNumToFetch)
+		})
 		if err != nil {
 			return 0, 0, 0, utils.FormatWarning("could not get block data in Chain Tracker", cs.nodeError(err), utils.Attribute{Key: "block", Value: blockNumToFetch}, utils.Attribute{Key: "ChainID", Value: cs.endpoint.ChainID}, utils.Attribute{Key: "ApiInterface", Value: cs.endpoint.ApiInterface})
 		}
@@ -922,7 +935,7 @@ func (cs *ChainTracker) nodeError(err error) error {
 func (cs *ChainTracker) fetchInitDataWithRetry(ctx context.Context) error {
 	var newLatestBlock int64
 	err := cs.retryInitFetch(ctx, "head fetch", func(ctx context.Context) (err error) {
-		newLatestBlock, err = cs.iChainFetcherWrapper.FetchLatestBlockNum(ctx)
+		newLatestBlock, err = withFetchTimeout(ctx, cs.iChainFetcherWrapper.FetchLatestBlockNum)
 		return err
 	})
 	if err != nil {
