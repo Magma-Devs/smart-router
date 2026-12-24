@@ -23,11 +23,18 @@ import (
 // caller that scans the same range again asks for the same settled page.
 const starknetEventsMethod = "starknet_getEvents"
 
-// starknetEventsStart returns the block a starknet_getEvents filter starts at, and whether that
-// start is fixed: a block number, a block hash, or no start, which is the chain's first block. The
-// block of a hash is not known here and reads as 0. A start at a tag (latest, pre_confirmed,
-// l1_accepted) moves with the chain, so the same request asks for other pages over time. Params
-// this cannot read, a batch's included, are not fixed.
+// starknetEventsStart returns the block a page of a starknet_getEvents request starts at, and
+// whether that start is fixed. The filter starts at a block number, at a block hash, or at the
+// chain's first block when it names no start. The block of a hash is not known here and reads as 0.
+// A start at a tag (latest, pre_confirmed, l1_accepted) moves with the chain, so the same request
+// asks for other pages over time. Params this cannot read, a batch's included, are not fixed.
+//
+// A request that carries a continuation_token of its own resumes at that token's block, and is
+// fixed only when it resumes at the start of the block, "<block>-0". The two nodes count the offset
+// inside a block differently: Juno counts every event of the block it passed, Pathfinder the ones
+// that match the filter. A token one of them wrote, sent to the other, is answered with a page that
+// repeats or drops events, and a pool can hold both. Such a page keeps the tip's key and the short
+// lifetime. A token of any other form, or one before the filter's own start, is not fixed either.
 func starknetEventsStart(protocolMessage chainlib.ProtocolMessage) (block int64, fixed bool) {
 	var filter map[string]any
 	switch params := protocolMessage.GetRPCMessage().GetParams().(type) {
@@ -42,11 +49,32 @@ func starknetEventsStart(protocolMessage chainlib.ProtocolMessage) (block int64,
 	if filter == nil {
 		return 0, false
 	}
-	start := filter["from_block"]
-	if start == nil {
+	start, fixed := starknetEventsFilterStart(filter["from_block"])
+	if !fixed {
+		return 0, false
+	}
+	resumed := filter["continuation_token"]
+	if resumed == nil {
+		return start, true
+	}
+	token, isString := resumed.(string)
+	if !isString {
+		return 0, false
+	}
+	resumeBlock, offset, ok := starknetEventsToken(token)
+	if !ok || offset != 0 || resumeBlock < start {
+		return 0, false
+	}
+	return resumeBlock, true
+}
+
+// starknetEventsFilterStart reads a filter's from_block: the block it names, and whether it is one
+// block for good.
+func starknetEventsFilterStart(fromBlock any) (block int64, fixed bool) {
+	if fromBlock == nil {
 		return 0, true
 	}
-	id, isObject := start.(map[string]any)
+	id, isObject := fromBlock.(map[string]any)
 	if !isObject || len(id) != 1 {
 		return 0, false
 	}
@@ -61,9 +89,15 @@ func starknetEventsStart(protocolMessage chainlib.ProtocolMessage) (block int64,
 }
 
 // starknetEventsPageSettled reports whether reply is a page that can no longer change: its token
-// names a block that is at or after the filter's start and final by the router's gated tip, and
-// every event in it is at or below that block. An event that names no block is in one that is still
-// being built. A token of any other form, and a reply that cannot be read, settle nothing.
+// names a block that is at or after the page's start and final by the router's gated tip, and every
+// event in it is in a block from that start to the token's block that the node holds as a whole.
+//
+// An event of a block that is still being built names the block's number and no block_hash, on
+// Pathfinder and on Juno alike. Its number alone settles nothing: a node a few blocks behind the
+// router is still building a block the router's tip already calls final. So every event must carry
+// its block's hash. An event before the start is not of this page: a node that prunes its history
+// can start the scan at its own earliest block. A token of any other form, and a reply that cannot
+// be read, settle nothing.
 func starknetEventsPageSettled(reply []byte, start, trackedLatestBlock, finalizationDistance int64) bool {
 	if !gjson.ValidBytes(reply) {
 		return false
@@ -73,7 +107,7 @@ func starknetEventsPageSettled(reply []byte, start, trackedLatestBlock, finaliza
 	if token.Type != gjson.String {
 		return false
 	}
-	end, ok := starknetEventsTokenBlock(token.Str)
+	end, _, ok := starknetEventsToken(token.Str)
 	if !ok || end < start || !byHashFinalized(end, trackedLatestBlock, finalizationDistance) {
 		return false
 	}
@@ -83,25 +117,27 @@ func starknetEventsPageSettled(reply []byte, start, trackedLatestBlock, finaliza
 	}
 	settled := true
 	events.ForEach(func(_, event gjson.Result) bool {
-		block := event.Get("block_number")
-		settled = block.Type == gjson.Number && block.Int() <= end
+		block, hash := event.Get("block_number"), event.Get("block_hash")
+		settled = block.Type == gjson.Number && block.Int() >= start && block.Int() <= end &&
+			hash.Type == gjson.String && hash.Str != ""
 		return settled
 	})
 	return settled
 }
 
-// starknetEventsTokenBlock reads the block out of a "<block>-<offset>" token, both in digits.
-func starknetEventsTokenBlock(token string) (int64, bool) {
-	block, offset, found := strings.Cut(token, "-")
+// starknetEventsToken reads a "<block>-<offset>" token, both in digits.
+func starknetEventsToken(token string) (block int64, offset uint64, ok bool) {
+	blockDigits, offsetDigits, found := strings.Cut(token, "-")
 	if !found {
-		return 0, false
+		return 0, 0, false
 	}
-	number, err := strconv.ParseUint(block, 10, 63)
+	number, err := strconv.ParseUint(blockDigits, 10, 63)
 	if err != nil {
-		return 0, false
+		return 0, 0, false
 	}
-	if _, err := strconv.ParseUint(offset, 10, 64); err != nil {
-		return 0, false
+	offset, err = strconv.ParseUint(offsetDigits, 10, 64)
+	if err != nil {
+		return 0, 0, false
 	}
-	return int64(number), true
+	return int64(number), offset, true
 }

@@ -1173,7 +1173,7 @@ A lookup cannot tell an entry that expired from one that was evicted or never wr
 
 | `key` | Filed under | What it means for the hit rate |
 | --- | --- | --- |
-| `identity` | Nothing more. The request names its object by hash: a transaction, a receipt, a block by hash. Or it asks for a page of Starknet events (`starknet_getEvents`) from a fixed block. | The entry is found whatever the tip is. |
+| `identity` | Nothing more. The request names its object by hash: a transaction, a receipt, a block by hash. Or it asks for a page of Starknet events (`starknet_getEvents`) that starts at a fixed block: the filter starts at a block number, a block hash or the chain's first block, and the request carries no `continuation_token` or one that resumes at the start of a block (`<block>-0`). | The entry is found whatever the tip is. |
 | `final_block` | The numbered block the request names, which is final by the router's own tip. | The entry is found until it expires. |
 | `recent_block` | A numbered block that is not final by that tip, or any numbered block while the router knows no tip. | The entry is found for the short lifetime. |
 | `latest` | The chain tip the router knew when it parsed the request. | The entry is found only by requests parsed at the same tip: every new block starts over. |
@@ -1208,7 +1208,7 @@ tested in this order and the first that applies is the reason.
 | `no_answer_for_block` | its body answers nothing (`null`, `{}`, an error document) for a block at or below the router's tip. |
 | `graphql_not_clean` | it is a GraphQL reply with an error, or with a root field that is `null` or an empty list. |
 | `key_error` | the request's cache hash could not be computed. |
-| `unsettled_page` | it is a page of Starknet events (`starknet_getEvents`) that can still change: it carries no `continuation_token`, or one that names no final block, or an event above that block. |
+| `unsettled_page` | it is a page of Starknet events (`starknet_getEvents`) that can still change: it carries no `continuation_token`, or one that names no final block, or an event that is above that block, before the page's start, or without a `block_hash`, which is how a node writes an event of a block it is still building. |
 | `no_tip` | the request reads `latest` and the router knew no chain tip to file the entry under. |
 | `older_than_tip` | the request reads `latest` and the answer is about a block older than the tip the entry would be filed under: the node that answered is behind the router, or the answer carries its own older block, as a log query's first log does. |
 | `block_tag` | the request names a block tag other than `latest`. |

@@ -24,6 +24,9 @@ const (
 	starknetTip      = int64(1_000_000) // STRK finalizes six blocks behind it
 	starknetSettled  = `{"jsonrpc":"2.0","id":1,"result":{"events":[],"continuation_token":"750000-0"}}`
 	starknetTailPage = `{"jsonrpc":"2.0","id":1,"result":{"events":[]}}`
+	// The node that answered is behind the router and is still building block 750000: its event names
+	// the block's number and no hash, and the token resumes inside that block.
+	starknetBuildingPage = `{"jsonrpc":"2.0","id":1,"result":{"events":[{"from_address":"0x1","keys":[],"data":[],"block_number":750000,"transaction_hash":"0x7"}],"continuation_token":"750000-1"}}`
 )
 
 func starknetEventsRequest(filter string) string {
@@ -64,6 +67,17 @@ func TestStarknetEventsStart(t *testing.T) {
 		"a filter that is no such": {ethRequest(starknetEventsMethod, `["latest"]`), 0, false},
 		"named params, no filter":  {ethRequest(starknetEventsMethod, `{"from_block":{"block_number":5}}`), 0, false},
 		"two params":               {ethRequest(starknetEventsMethod, `[{"chunk_size":1},{"chunk_size":1}]`), 0, false},
+		// The request's own token: a page that resumes at the start of a block starts there. Inside a
+		// block, the two node implementations count the offset differently, so the page is not kept.
+		"resumed at a block's start": {filter(`"from_block":{"block_number":700000},"continuation_token":"750000-0",`), 750000, true},
+		"resumed, no start":          {filter(`"continuation_token":"750000-0",`), 750000, true},
+		"resumed, a start by hash":   {filter(`"from_block":{"block_hash":"0x3c26"},"continuation_token":"750000-0",`), 750000, true},
+		"a null token":               {filter(`"from_block":{"block_number":700000},"continuation_token":null,`), 700000, true},
+		"resumed inside a block":     {filter(`"from_block":{"block_number":700000},"continuation_token":"750000-17",`), 0, false},
+		"resumed before the start":   {filter(`"from_block":{"block_number":700000},"continuation_token":"699999-0",`), 0, false},
+		"a token of another form":    {filter(`"from_block":{"block_number":700000},"continuation_token":"eyJibG9jayI6NzUwMDAwfQ",`), 0, false},
+		"a token that is a number":   {filter(`"from_block":{"block_number":700000},"continuation_token":750000,`), 0, false},
+		"resumed, a start at a tag":  {filter(`"from_block":"latest","continuation_token":"750000-0",`), 0, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			message := starknetMessage(t, parser, "", tc.body)
@@ -84,7 +98,12 @@ func TestStarknetEventsPageSettled(t *testing.T) {
 		return `{"jsonrpc":"2.0","id":1,"result":{"events":[` + events + `],"continuation_token":` + token + `}}`
 	}
 	at := func(block string) string {
-		return `{"from_address":"0x1","keys":[],"data":[],"block_number":` + block + `}`
+		return `{"from_address":"0x1","keys":[],"data":[],"block_hash":"0x5c5","block_number":` + block + `,"transaction_hash":"0x7"}`
+	}
+	// An event of a block still being built, as Pathfinder and Juno write it: the block's number and
+	// no hash.
+	building := func(block string) string {
+		return `{"from_address":"0x1","keys":[],"data":[],"block_number":` + block + `,"transaction_hash":"0x7"}`
 	}
 	for name, tc := range map[string]struct {
 		reply string
@@ -101,8 +120,14 @@ func TestStarknetEventsPageSettled(t *testing.T) {
 		"a null token":                          {page("", `null`), 0, false},
 		"a token before the start":              {page("", `"699999-0"`), 700000, false},
 		"an event above the token's block":      {page(at("750001"), `"750000-0"`), 0, false},
-		"an event in a block still being built": {page(at("749999")+`,{"from_address":"0x1"}`, `"750000-0"`), 0, false},
+		"an event in a block still being built": {page(at("749999")+","+building("750000"), `"750000-3"`), 0, false},
+		"only events of such a block":           {page(building("750000"), `"750000-1"`), 0, false},
+		"an event with a null block hash":       {page(`{"from_address":"0x1","block_hash":null,"block_number":749999}`, `"750000-0"`), 0, false},
+		"an event with an empty block hash":     {page(`{"from_address":"0x1","block_hash":"","block_number":749999}`, `"750000-0"`), 0, false},
+		"an event that names no block":          {page(at("749999")+`,{"from_address":"0x1"}`, `"750000-0"`), 0, false},
 		"an event whose block is no number":     {page(at(`"5"`), `"750000-0"`), 0, false},
+		"an event before the start":             {page(at("699999")+","+at("700001"), `"750000-0"`), 700000, false},
+		"an event at the start":                 {page(at("700000"), `"750000-0"`), 700000, true},
 		"a token of another node's own form":    {page("", `"eyJibG9jayI6NzUwMDAwfQ"`), 0, false},
 		"a token with three parts":              {page("", `"750000-0-1"`), 0, false},
 		"a signed token":                        {page("", `"+750000-0"`), 0, false},
@@ -144,6 +169,21 @@ func TestStarknetEventsPagesAreServedAgainOnceSettled(t *testing.T) {
 		},
 		{
 			"a start at a tag", `{"from_block":"l1_accepted","chunk_size":100}`, starknetSettled, 2,
+			map[string]any{"lookup": "not_found", "key_kind": "latest", "write": "non_finalized"},
+			map[string]any{"lookup": "not_found", "key_kind": "latest", "write": "non_finalized"},
+		},
+		{
+			"a page with an event of a block its node is still building", fromBlock, starknetBuildingPage, 2,
+			map[string]any{"lookup": "not_found", "key_kind": "identity", "write": "skipped", "write_skip": "unsettled_page"},
+			map[string]any{"lookup": "not_found", "key_kind": "identity", "write": "skipped", "write_skip": "unsettled_page"},
+		},
+		{
+			"a page resumed at the start of a block", `{"from_block":{"block_number":700000},"continuation_token":"740000-0","chunk_size":100}`, starknetSettled, 1,
+			map[string]any{"lookup": "not_found", "key_kind": "identity", "write": "finalized"},
+			map[string]any{"lookup": "hit", "key_kind": "identity"},
+		},
+		{
+			"a page resumed inside a block", `{"from_block":{"block_number":700000},"continuation_token":"740000-17","chunk_size":100}`, starknetSettled, 2,
 			map[string]any{"lookup": "not_found", "key_kind": "latest", "write": "non_finalized"},
 			map[string]any{"lookup": "not_found", "key_kind": "latest", "write": "non_finalized"},
 		},
