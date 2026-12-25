@@ -739,6 +739,11 @@ ignored:
 Out of scope and *not* rejected at startup, because the configuration is
 perfectly valid and only its benefit is limited:
 
+- **Cross-zone hits between routers that build the key differently.** Both zones
+  hash the request the same way only when their routers agree on what the hash
+  reads ([One request, one key](RESP-CACHE.md#one-request-one-key)). A zone whose
+  router reads a JSON-RPC request in the canonical layout and one whose router
+  does not share an entry only for a request already written in that layout.
 - **Cross-zone hits for `latest`-tagged queries.** A cache key is
   `request hash ‖ block`, and for a `latest`-tagged request the router resolves
   the block against **its own** tracked tip *before* the lookup, so the cache
