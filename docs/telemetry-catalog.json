@@ -1319,6 +1319,39 @@
       "notes": ""
     },
     {
+      "name": "smartrouter_inflight_merge_total",
+      "type": "counter",
+      "help": "Client requests that waited for another request's answer to the same cache key instead of going to a provider at once (--inflight-merge), by where the other request was (layer: pod) and how the wait ended (ending: served|not_shared|failed_check|waited_out|cancelled). Only ending=served was answered without a provider call of its own. Once per client request.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method",
+        "layer",
+        "ending"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_inflight_merge_wait_milliseconds",
+      "type": "histogram",
+      "help": "How long each request counted by smartrouter_inflight_merge_total waited, in milliseconds, by the same layer and ending.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "layer",
+        "ending"
+      ],
+      "unit": "milliseconds",
+      "unitless": "",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
       "name": "smartrouter_latest_block",
       "type": "gauge",
       "help": "Latest block known by the RPC smart router for this chain/interface.",
@@ -1409,7 +1442,7 @@
     {
       "name": "smartrouter_own_latency_milliseconds",
       "type": "histogram",
-      "help": "The part of each client request's time that is the router's own in milliseconds: its time without the time at least one provider was being waited on. By what served the reply: provider, cache, or none when no reply was served.",
+      "help": "The part of each client request's time that is the router's own in milliseconds: its time without the time at least one provider was being waited on. By what served the reply: provider, cache, merged for another request's answer the request waited for, or none when no reply was served.",
       "labels": [
         "spec",
         "apiInterface",
@@ -2878,6 +2911,33 @@
             },
             {
               "name": "write_skip",
+              "type": "string",
+              "always": false
+            }
+          ]
+        },
+        {
+          "name": "merge",
+          "type": "object",
+          "always": false,
+          "items": [
+            {
+              "name": "layer",
+              "type": "string",
+              "always": true
+            },
+            {
+              "name": "ending",
+              "type": "string",
+              "always": true
+            },
+            {
+              "name": "wait_ms",
+              "type": "number",
+              "always": true
+            },
+            {
+              "name": "leader",
               "type": "string",
               "always": false
             }

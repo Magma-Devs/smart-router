@@ -106,6 +106,11 @@ const (
 	// which is what makes a client-settable directive an acceptable gate for them.
 	CACHE_TIER_HEADER_NAME    = "Router-Cache-Tier"
 	CACHE_OUTCOME_HEADER_NAME = "Router-Cache-Outcome"
+	// CACHE_MERGE_HEADER_NAME says whether the request waited for another request's answer to
+	// its cache key, and how the wait ended ("pod=served"), "none" when it did not wait
+	// (CacheMerge.HeaderValue). A router run with --inflight-merge emits it under the
+	// router-debug-relay directive, beside the two above; it names nothing internal either.
+	CACHE_MERGE_HEADER_NAME = "Router-Cache-Merge"
 	// these headers need to be lowercase
 	BLOCK_PROVIDERS_ADDRESSES_HEADER_NAME = "router-providers-block"
 	RELAY_TIMEOUT_HEADER_NAME             = "router-relay-timeout"

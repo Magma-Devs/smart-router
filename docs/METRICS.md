@@ -110,7 +110,7 @@ name and the `disabled` sentinel live in
   - `stage` — the step of opening a connection (`rpc_endpoint_connection_*` only): `dial`, `tls` or
     `handshake`.
   - `served_from` — what served the reply (`smartrouter_own_latency_milliseconds` only): `provider`,
-    `cache` or `none`.
+    `cache`, `merged` or `none`.
   - `function` — the method, on the families that carry `method` beside it.
 - **Label names**: see [Canonical label names](#canonical-label-names).
 - **Boolean gauges** encode `1 = true / healthy / present`, `0 = false / unhealthy / absent`.
@@ -571,7 +571,7 @@ These count **client requests**: one observation per request, whatever its attem
 | `smartrouter_reply_size_bytes` | Histogram | `spec`, `apiInterface` | Body size of each reply served, before it is compressed for the client. Same buckets. |
 | `smartrouter_request_bytes_total` | Counter | `spec`, `apiInterface`, `method` | Bytes of client request bodies, by method. |
 | `smartrouter_reply_bytes_total` | Counter | `spec`, `apiInterface`, `method` | Bytes of reply bodies served, by method. |
-| `smartrouter_own_latency_milliseconds` | Histogram | `spec`, `apiInterface`, `served_from` | The request's time without the time at least one provider was being waited on. `served_from`: `provider`, `cache`, or `none` when no reply was served. |
+| `smartrouter_own_latency_milliseconds` | Histogram | `spec`, `apiInterface`, `served_from` | The request's time without the time at least one provider was being waited on. `served_from`: `provider`, `cache`, `merged` for another request's answer the request waited for ([the in-flight merge](#the-in-flight-merge)), or `none` when no reply was served. The wait of a merged request is time on a provider, the other request's, and is not counted here. |
 
 The sizes are the `request_bytes` and `reply_bytes` of the request's
 [`relay_end`](RELAY-END-EVENT.md) event. `method` is normalized as on
@@ -1103,15 +1103,60 @@ histogram_quantile(0.95, sum by (spec, endpoint_id, le) (rate(smartrouter_served
 | `smartrouter_cache_latency_milliseconds` | Histogram | `spec`, `apiInterface`, `method`, `cache_tier` | Cache lookup latency, observed on **every attempted lookup** (hits and non-hits). |
 | `smartrouter_cache_lookup_bypassed_total` | Counter | `spec`, `apiInterface`, `method`, `reason` | With `--additional-cache-metrics`. Batches of a client request for which a cache tier was active and none was asked, by the rule that applied ([why no tier was asked](#why-no-tier-was-asked)). A batch is one attempt to serve the request: the first, each retry and each hedge; a write's broadcast and a cross-validated round go to several providers and are one batch each. Its cache step runs before a provider is chosen for it, so a batch is counted even when it then finds no provider left and sends nothing. `smartrouter_cache_requests_total` counts none of these. |
 | `smartrouter_cache_lookup_results_total` | Counter | `spec`, `apiInterface`, `method`, `key`, `result` | With `--additional-cache-metrics`. Lookups on the primary tier, by the kind of key they used ([the kind of key](#the-kind-of-key)) and what they found ([what a lookup found](#what-a-lookup-found)). It splits the lookups `smartrouter_cache_requests_total{cache_tier="primary"}` counts and sums to it. |
-| `smartrouter_cache_misses_in_flight_total` | Counter | `spec`, `apiInterface`, `method` | With `--additional-cache-metrics`. Client requests that no cache tier served, their primary lookup and then the secondary tier where one is active, while another such request for the same cache entry had not ended on this router. A request the secondary tier served is not counted (`TestCacheDecisions_ServedBySecondaryIsNotInFlight`). Once per client request, whatever its retries and hedges. The router sends each of them: this is what joining identical requests would not send. Counted on one router; identical requests that land on two routers of a deployment are not seen. |
+| `smartrouter_cache_misses_in_flight_total` | Counter | `spec`, `apiInterface`, `method` | With `--additional-cache-metrics`. Client requests that no cache tier served, their primary lookup and then the secondary tier where one is active, while another such request for the same cache entry had not ended on this router. A request the secondary tier served is not counted (`TestCacheDecisions_ServedBySecondaryIsNotInFlight`). Once per client request, whatever its retries and hedges. A router run without `--inflight-merge` sends each of them; with it such a request waits for the other one's answer ([the in-flight merge](#the-in-flight-merge)) and is still counted here. Counted on one router; identical requests that land on two routers of a deployment are not seen. |
 | `smartrouter_cache_writes_total` | Counter | `spec`, `apiInterface`, `method`, `key`, `store` | With `--additional-cache-metrics`. Replies handed to the cache backend for writing, by the kind of key and by the store, which decides the entry's lifetime: `finalized` or `non_finalized`. A `debug_traceBlockByHash` reply is the exception: under `non_finalized`, a whole trace is held for two minutes. Counted when the write is issued, whatever the backend then answers; the same writes `smartrouter_cache_entry_bytes` observes. A `key` of `final_block` under `store` `non_finalized` is a settled block that got the short lifetime: the batch also held a request that names no block, or the reply itself said it was not final. |
 | `smartrouter_cache_write_skipped_total` | Counter | `spec`, `apiInterface`, `method`, `reason` | Replies the router decided not to write to the cache, by reason ([why a reply was not written](#why-a-reply-was-not-written)). `reason` = `size` is always counted; every other reason is counted with `--additional-cache-metrics`. Same on the gRPC and RESP backends. With the flag, it and `smartrouter_cache_writes_total` count every write decision. |
 | `smartrouter_cache_entry_bytes` | Histogram | `spec`, `apiInterface`, `method` | Body size of every reply handed to the cache backend for writing, before the backend encodes it. Buckets 1 KiB to 64 MiB in steps of 4, so a 1 MiB cap is a bucket boundary. |
+| `smartrouter_inflight_merge_total` | Counter | `spec`, `apiInterface`, `method`, `layer`, `ending` | With `--inflight-merge`. Client requests that waited for another request's answer to the same cache key instead of going to a provider at once, by where the other request was (`layer` = `pod`, this router process) and how the wait ended ([the in-flight merge](#the-in-flight-merge)). Only `ending` = `served` made no provider call of its own. Once per client request. |
+| `smartrouter_inflight_merge_wait_milliseconds` | Histogram | `spec`, `apiInterface`, `layer`, `ending` | How long each of those requests waited. Buckets 1 ms to 5 s. |
 
 Per tier, `cache_requests_total` = `cache_success_total` + `sum without (outcome) (cache_failed_total)`.
 Note the `sum without` — recovering the identity now takes an explicit aggregation
 across `outcome`, where before `_failed_total` was a single series.
 (`TestSmartRouterRecordCacheResult_TotalEqualsSuccessPlusFailedPerTier`.)
+
+##### The in-flight merge
+
+`--inflight-merge` is off by default
+([the router's README](../protocol/rpcsmartrouter/README.md#in-flight-merge---inflight-merge)). With
+`pod`, a read that no cache tier served waits for the answer of another request for the same cache
+key that is out to a provider on the same router process. `smartrouter_inflight_merge_total` counts
+each request that waited, once, by how its wait ended:
+
+| `ending` | The request |
+| --- | --- |
+| `served` | was answered with the other request's reply and made no provider call. |
+| `not_shared` | waited until the other request ended with a reply the cache does not keep, or with no reply, and then went to a provider. |
+| `failed_check` | was not handed the reply, because a lookup would not have served it the stored entry: the reply was taken at a block older than this request's caller has seen. It then went to a provider. |
+| `waited_out` | waited `--inflight-merge-wait`, or half its own attempt window when that is shorter, and then went to a provider. |
+| `cancelled` | was ended by its own caller while it waited. |
+
+A request that did not wait is not counted: the one that leads, one that arrives while the key is
+held after a provider call that shared nothing, one that finds the other request's call older than
+the wait.
+
+A reply served this way is named as a cache hit is wherever a reply names its provider:
+`provider_address="Cached"` on `smartrouter_requests_total` and its group, `Cached` in the
+`Router-Provider-Address` header and in `served_by` on `relay_end`. It is no tier's hit:
+`smartrouter_cache_success_total` does not count it, and the request's own lookup is counted as the
+miss it was. So a share of answers "from cache" read off the provider label includes the merged
+replies, and the store's own share is that minus `ending="served"`. On
+`smartrouter_own_latency_milliseconds` a merged reply is `served_from="merged"`.
+
+```promql
+# Provider calls the merge saved, by method
+sum by (spec, method) (rate(smartrouter_inflight_merge_total{ending="served"}[5m]))
+
+# Time the merge cost the requests it did not serve, in milliseconds per second
+sum by (spec) (rate(smartrouter_inflight_merge_wait_milliseconds_sum{ending!="served"}[5m]))
+```
+
+The counter holds up to 5 series per method of a listener, and the histogram up to 5 label sets per
+listener; a series exists once its ending happened. One request's wait is the `merge` object
+of its `relay_end` ([RELAY-END-EVENT.md](RELAY-END-EVENT.md#merge)), and under the
+`router-debug-relay` directive the `Router-Cache-Merge` reply header (`pod=served`, or `none` for a
+request that did not wait), which a router run with `--inflight-merge` adds beside
+`Router-Cache-Tier`.
 
 ##### The additional cache series
 

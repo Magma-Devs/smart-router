@@ -658,6 +658,15 @@ func resetAllChainTrackers(deps debugMuxDeps) int {
 	})
 }
 
+// resetInflightMerges empties every server's in-flight merge table: its holds, and the flights a
+// new arrival could join. /debug/reset-all and /debug/reset-cache call it beside the cache flush,
+// which empties the store the table stands in front of.
+func resetInflightMerges(deps debugMuxDeps) {
+	forEachServer(deps, func(_ string, server *RPCSmartRouterServer) {
+		server.inflightMerge.reset()
+	})
+}
+
 // resetAllProbeBackoff walks every server's EndpointMonitor and clears the per-endpoint poll
 // back-off so each provider returns to its base poll cadence (MAG-2395). Without it a provider that
 // failed before a reset keeps its stretched schedule (up to BACKOFF_MAX_TIME) after it. Called by
@@ -1449,6 +1458,12 @@ func buildDebugMux(deps debugMuxDeps) *http.ServeMux {
 		//    debug handler. CacheActive() gates both the call and the
 		//    capability advertisement so deployments without --cache-be don't
 		//    advertise a key they didn't fulfill.
+		//
+		//    The in-flight merge's table goes with the cache it stands in front
+		//    of, whether or not a backend is flushed. The reply names no key for
+		//    it: the table is part of the cache step, and the keys are a
+		//    contract an out-of-repo prober reads.
+		resetInflightMerges(deps)
 		cacheBeFlushed := false
 		if deps.cache != nil && deps.cache.CacheActive() {
 			flushCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
@@ -1532,6 +1547,9 @@ func buildDebugMux(deps debugMuxDeps) *http.ServeMux {
 	// caches lives in the backend flushed below. Clearing providersStorage here
 	// would reset scores, which this endpoint's one job is to leave alone.
 	mux.HandleFunc("/debug/reset-cache", debugMethod(http.MethodPost, func(w http.ResponseWriter, r *http.Request) {
+		// The in-flight merge's table is this router's own part of the cache step, and goes with
+		// the cache: its holds would otherwise outlive the flush by up to 30 s.
+		resetInflightMerges(deps)
 		if deps.cache == nil || !deps.cache.CacheActive() {
 			writeDebugJSONf(w, `{"reset":true,"cleared":[]}`)
 			return
@@ -4028,6 +4046,22 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 				)
 			}
 
+			inflightMergeMode, inflightMergeWait, err := inflightMergeFrom(viper.GetViper())
+			if err != nil {
+				return utils.FormatError("invalid cache configuration", err)
+			}
+			if inflightMergeMode != inflightMergeOff {
+				for _, warning := range inflightMergeWarnings(inflightMergeMode, primaryForSecondary.Engine, cache.CacheActive()) {
+					utils.FormatWarning(warning, nil, utils.LogAttr(common.InflightMergeFlagName, inflightMergeMode))
+				}
+				if primaryForSecondary.Engine != "" {
+					utils.FormatInfo("In-flight merge enabled",
+						utils.LogAttr(common.InflightMergeFlagName, inflightMergeMode),
+						utils.LogAttr(common.InflightMergeWaitFlagName, inflightMergeWait),
+					)
+				}
+			}
+
 			consumerPropagatedFlags := common.ConsumerCmdFlags{
 				HeadersFlag:                       viper.GetString(common.CorsHeadersFlag),
 				CredentialsFlag:                   viper.GetString(common.CorsCredentialsFlag),
@@ -4050,6 +4084,8 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 				ShutdownGracePeriod:               viper.GetDuration(common.ShutdownGracePeriodFlag),
 				ReadYourWritesWindow:              viper.GetDuration(common.ReadYourWritesWindowFlag),
 				RefusalEpisodeQuietWindow:         viper.GetDuration(common.RefusalEpisodeQuietWindowFlag),
+				InflightMerge:                     inflightMergeMode,
+				InflightMergeWait:                 inflightMergeWait,
 			}
 
 			rpcSmartRouterSharedState := viper.GetBool(common.SharedStateFlag)
@@ -4219,6 +4255,8 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 	cmdRPCSmartRouter.Flags().DurationVar(&common.MaxCallerRelayTimeout, common.MaxCallerRelayTimeoutFlagName, common.MaxCallerRelayTimeout, "longest a caller's router-relay-timeout header may make the router hold one request (e.g., 2m). It only lets the header extend a request past the budget the router gives it with no header, and never shortens a budget; the default 0 allows no extension. An extended request does not hedge, not even to the backup tier: its attempt window is its whole budget")
 	cmdRPCSmartRouter.Flags().DurationVar(&common.CacheTimeout, common.CacheTimeoutFlagName, common.CacheTimeout, "per-relay cache lookup budget; must exceed the network round trip to the cache backend, so raise it for a remote (e.g. cross-region RESP) backend (e.g., 400ms)")
 	cmdRPCSmartRouter.Flags().Int64(common.CacheMaxEntryBytesFlagName, common.DefaultCacheMaxEntryBytes, "largest reply body, in bytes, written to the cache (gRPC or RESP backend); a larger reply is served but not written, since encoding a multi-MB entry costs more than its rare hits save. Off by default (0); set a value to turn it on")
+	cmdRPCSmartRouter.Flags().String(common.InflightMergeFlagName, inflightMergeOff, "merge identical reads that are in flight together: off, or pod for the reads on this router process. A read that no cache tier served, while another request for the same cache key is out to a provider, waits for that request's answer instead of making a provider call of its own, and is answered with it when the cache write keeps it, or refuses it for its size alone. It needs a primary cache (cache-be or the resp-cache block). Counted by smartrouter_inflight_merge_total, and written as the merge object of relay_end")
+	cmdRPCSmartRouter.Flags().Duration(common.InflightMergeWaitFlagName, defaultInflightMergeWait, "longest a read waits for another request's answer under --"+common.InflightMergeFlagName+", and the oldest a provider call may be for a new read to wait on it; a read never waits longer than half its own attempt window. It then goes to a provider itself")
 	cmdRPCSmartRouter.Flags().Bool(common.AdditionalCacheMetricsFlagName, false, "export the additional cache series: why a lookup was skipped (smartrouter_cache_lookup_bypassed_total), what a primary lookup found by kind of key (smartrouter_cache_lookup_results_total), misses that had another request for the same key in flight (smartrouter_cache_misses_in_flight_total), what was written (smartrouter_cache_writes_total), every reason a reply was not written (smartrouter_cache_write_skipped_total, which counts reason=size alone without this flag), and on the RESP backend the bytes stored and the entry lifetimes (smartrouter_resp_cache_entry_*). It also adds the cache object to each request's relay_end event. Off by default: up to 86 series per (chain, interface, method) a pod serves and 7 per pod, and up to 157 bytes on each relay_end line")
 	cmdRPCSmartRouter.Flags().Uint64(common.BenchAfterFlagName, routersession.DefaultBenchAfter,
 		"consecutive failed requests to one endpoint address before it is taken out of rotation; a successful relay resets the count. A read whose reply is the node's own error document (a JSON-RPC error object, a REST JSON body, a GraphQL errors list) counts once another provider answers the same request, and not when none does. Must be > 0")
