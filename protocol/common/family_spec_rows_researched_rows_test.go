@@ -2,8 +2,8 @@ package common
 
 import "slices"
 
-// The differences lava-specs #326, #336, #337, #340, #342, #344 and #345 make in the family check
-// (TestLavaSpecRowsMatchTheRouterFamilies). Each change gives a spec rows for its node software's
+// The differences lava-specs #326, #336, #337, #340, #342, #344, #345, #349 to #352 and #354 make in the
+// family check (TestLavaSpecRowsMatchTheRouterFamilies). Each change gives a spec rows for its node software's
 // own errors, researched at a pinned release, and the chains that import the spec read them. A row
 // differs from its family in the ways family_spec_rows_spec_updates_test.go describes: no family row
 // reads the reply, a family row reads it by its code or status alone and the spec row reads its words
@@ -42,7 +42,29 @@ var (
 	polkadotAssetHubRowsDifference = substrateRowsReason("#337: POLKADOTASSETHUB's rows, which POLKADOTASSETHUBT and POLKADOTASSETHUBP import, read")
 	polkadotRowsDifference         = substrateRowsReason("#345: POLKADOT's rows, which POLKADOTT imports, read")
 	kusamaAssetHubRowsDifference   = substrateRowsReason("#342: KUSAMAASSETHUB's rows read")
+	polymeshRowsDifference         = substrateRowsReason("#349: POLYMESH's rows, which POLYMESHT imports, read")
 )
+
+// substrateJSONRPCRowsReason is substrateRowsReason for a change whose rows read no Sidecar error.
+func substrateJSONRPCRowsReason(change string) string {
+	return "lava-specs " + change + " polkadot-sdk's JSON-RPC errors get a verdict by their code and words. " +
+		"The Substrate family has no row for most of them, and reads -32601 and -32602 by the code alone. " +
+		"Null block, header and body lookups are answers"
+}
+
+var (
+	acalaRowsDifference     = substrateJSONRPCRowsReason("#350: ACA's rows read")
+	kusamaRowsDifference    = substrateJSONRPCRowsReason("#351: KUSAMA's rows read")
+	hydrationRowsDifference = substrateJSONRPCRowsReason("#352: HYDRATION's rows, which HYDRATIONT imports, read")
+)
+
+const substrateStateAndBitswapRowsDifference = "lava-specs #354: the state module's denial of an unsafe call (4003), " +
+	"state_callRecorded's refusals (4004, 4005) and bitswap's get errors (-32810, -32812) get a verdict by " +
+	"their code and words from POLKADOT's, POLKADOTASSETHUB's and KUSAMAASSETHUB's rows. bitswap's " +
+	"\"Transaction not found\" is NODE_DATA_NOT_HELD, where the router's own row for those words gives " +
+	"CHAIN_TX_NOT_FOUND. Both are data_scope, leave the endpoint not at fault and keep failing over. The " +
+	"check puts those words under every code the chains' rows read and beside every other row's words, so " +
+	"each of the chains' other rows gives its verdict in place of CHAIN_TX_NOT_FOUND there"
 
 const avalanchePRowsDifference = "lava-specs #340: avalanchego's PlatformVM errors, every one under -32000, get a verdict by their " +
 	"words from AVALANCHEP's rows, which AVALANCHEPT imports. The AvalancheP family has no row for " +
@@ -857,6 +879,405 @@ var researchedRowUpdates = []specUpdate{
 			{"aptos.vm_error_transaction_expired", "class C2/invalid", []string{
 				"NODE_INTERNAL_ERROR", "USER_INVALID_REQUEST",
 			}},
+		},
+	},
+	{ // lava-specs #349: 174 keys
+		chains: []string{"POLYMESH", "POLYMESHT"}, apiInterface: "jsonrpc", family: "Substrate",
+		reason: polymeshRowsDifference,
+		answerRows: []string{
+			"substrate.archive_body_not_found", "substrate.archive_header_not_found",
+			"substrate.chain_block_hash_not_found", "substrate.chain_block_not_found",
+			"substrate.chain_header_not_found",
+		},
+		rows: []specUpdateRow{
+			{"substrate.beefy_endpoint_not_ready", "class C3/behind", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.chain_block_num_overflow", "class C2/over_limit", []string{
+				"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.chain_unknown_block", "class C3/not_found", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.chainhead_duplicate_hashes", "class C2/invalid", []string{
+				"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.chainhead_invalid_block", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.chainhead_invalid_continue", "class C2/invalid", []string{
+				"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.chainhead_invalid_runtime_call", "class C2/invalid", []string{
+				"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.chainhead_reached_limits", "class C3/limit", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.grandpa_block_not_finalized", "class C3/behind", []string{
+				"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.grandpa_block_not_in_authority_changes", "class C3/pruned", []string{
+				"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.grandpa_block_unknown", "class C3/not_found", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.grandpa_endpoint_not_ready", "class C3/behind", []string{
+				"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.mmr_invalid_best_known_block", "class C2/invalid", []string{
+				"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.mmr_invalid_leaf_index", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.mmr_invalid_numeric_op", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.mmr_invalid_proof", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.mmr_leaf_not_found", "class C3/pruned", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.mmr_runtime_trapped", "class C5/", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.state_pruned", "CHAIN_STATE_PRUNED", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.state_unknown_block", "class C3/not_found", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_ancient_birth_block", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_bad_format", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_bad_proof", "CHAIN_INVALID_SIGNATURE", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_bad_signer", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_call_not_expected", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_cycle_detected", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_exhausts_resources", "class C2/over_limit", []string{
+				"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.tx_future", "CHAIN_NONCE_TOO_HIGH", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_future_rejected", "class C3/limit", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_immediately_dropped", "CHAIN_MEMPOOL_FULL", []string{
+				"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.tx_invalid", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_invalid_block_id", "class C3/not_found", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_no_tags", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_payment", "CHAIN_INSUFFICIENT_FUNDS", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_priority_too_low", "CHAIN_TX_REPLACEMENT_UNDERPRICED", []string{
+				"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.tx_stale", "CHAIN_NONCE_TOO_LOW", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_stop_invalid_operation_id", "class C2/invalid", []string{"USER_INVALID_PARAMS"}},
+			{"substrate.tx_temporarily_banned", "class C3/limit", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_unactionable", "class C3/method_off", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_undecodable", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_unknown_validity", "class C5/", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.unsafe_rpc_denied", "class C3/method_off", []string{"NODE_METHOD_NOT_FOUND"}},
+		},
+	},
+	{ // lava-specs #349: 30 keys
+		chains: []string{"POLYMESH", "POLYMESHT"}, apiInterface: "rest", family: "Substrate",
+		reason: polymeshRowsDifference,
+		rows: []specUpdateRow{
+			{"substrate.sidecar_block_id_malformed", "class C2/invalid", []string{
+				"CHAIN_BLOCK_NOT_FOUND", "USER_INVALID_REQUEST",
+			}},
+			{"substrate.sidecar_block_query_error", "class C3/not_found", []string{
+				"CHAIN_BLOCK_NOT_FOUND", "NODE_INTERNAL_ERROR",
+			}},
+			{"substrate.sidecar_block_too_large", "class C3/not_found", []string{
+				"CHAIN_BLOCK_NOT_FOUND", "USER_INVALID_REQUEST",
+			}},
+			{"substrate.sidecar_extrinsic_index_not_found", "class C2/invalid", []string{"USER_INVALID_REQUEST"}},
+			{"substrate.sidecar_pallet_metadata_empty", "class C2/invalid", []string{"USER_INVALID_REQUEST"}},
+			{"substrate.sidecar_pallet_not_found", "class C2/invalid", []string{"USER_INVALID_REQUEST"}},
+			{"substrate.sidecar_parse_failed", "class C2/invalid", []string{
+				"CHAIN_BLOCK_NOT_FOUND", "NODE_INTERNAL_ERROR", "USER_INVALID_REQUEST",
+			}},
+			{"substrate.sidecar_submit_refused", "CHAIN_TX_REJECTED", []string{
+				"CHAIN_BLOCK_NOT_FOUND", "NODE_INTERNAL_ERROR", "USER_INVALID_REQUEST",
+			}},
+		},
+	},
+	{ // lava-specs #350: 52 keys
+		chains: []string{"ACA"}, apiInterface: "jsonrpc", family: "Substrate",
+		reason: acalaRowsDifference,
+		answerRows: []string{
+			"substrate.chain_block_hash_not_found", "substrate.chain_block_not_found",
+			"substrate.chain_header_not_found",
+		},
+		rows: []specUpdateRow{
+			{"substrate.chain_block_num_overflow", "class C2/over_limit", []string{
+				"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.chain_unknown_block", "class C3/not_found", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.state_pruned", "CHAIN_STATE_PRUNED", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.state_unknown_block", "class C3/not_found", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_ancient_birth_block", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_bad_format", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_bad_proof", "CHAIN_INVALID_SIGNATURE", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_bad_signer", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_call_not_expected", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_cycle_detected", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_exhausts_resources", "class C2/over_limit", []string{
+				"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.tx_future", "CHAIN_NONCE_TOO_HIGH", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_future_rejected", "class C3/limit", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_immediately_dropped", "CHAIN_MEMPOOL_FULL", []string{
+				"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.tx_invalid", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_invalid_block_id", "class C3/not_found", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_no_tags", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_payment", "CHAIN_INSUFFICIENT_FUNDS", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_priority_too_low", "CHAIN_TX_REPLACEMENT_UNDERPRICED", []string{
+				"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.tx_stale", "CHAIN_NONCE_TOO_LOW", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_temporarily_banned", "class C3/limit", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_unactionable", "class C3/method_off", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_undecodable", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_unknown_validity", "class C5/", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.unsafe_rpc_denied", "class C3/method_off", []string{"NODE_METHOD_NOT_FOUND"}},
+		},
+	},
+	{ // lava-specs #351: 89 keys
+		chains: []string{"KUSAMA"}, apiInterface: "jsonrpc", family: "Substrate",
+		reason: kusamaRowsDifference,
+		answerRows: []string{
+			"substrate.archive_body_not_found", "substrate.archive_header_not_found",
+			"substrate.chain_block_hash_not_found", "substrate.chain_block_not_found",
+			"substrate.chain_header_not_found",
+		},
+		rows: []specUpdateRow{
+			{"substrate.beefy_endpoint_not_ready", "class C3/behind", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.chain_block_num_overflow", "class C2/over_limit", []string{
+				"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.chain_unknown_block", "class C3/not_found", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.chainhead_duplicate_hashes", "class C2/invalid", []string{
+				"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.chainhead_invalid_block", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.chainhead_invalid_continue", "class C2/invalid", []string{
+				"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.chainhead_invalid_runtime_call", "class C2/invalid", []string{
+				"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.chainhead_reached_limits", "class C3/limit", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.childstate_invalid_key", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.grandpa_block_not_finalized", "class C3/behind", []string{
+				"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.grandpa_block_not_in_authority_changes", "class C3/pruned", []string{
+				"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.grandpa_block_unknown", "class C3/not_found", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.grandpa_endpoint_not_ready", "class C3/behind", []string{
+				"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.mmr_invalid_best_known_block", "class C2/invalid", []string{
+				"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.mmr_invalid_leaf_index", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.mmr_invalid_numeric_op", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.mmr_invalid_proof", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.mmr_leaf_not_found", "class C3/pruned", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.mmr_runtime_trapped", "class C5/", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.state_pruned", "CHAIN_STATE_PRUNED", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.state_unknown_block", "class C3/not_found", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_ancient_birth_block", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_bad_format", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_bad_proof", "CHAIN_INVALID_SIGNATURE", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_bad_signer", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_call_not_expected", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_cycle_detected", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_exhausts_resources", "class C2/over_limit", []string{
+				"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.tx_future", "CHAIN_NONCE_TOO_HIGH", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_future_rejected", "class C3/limit", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_immediately_dropped", "CHAIN_MEMPOOL_FULL", []string{
+				"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.tx_invalid", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_invalid_block_id", "class C3/not_found", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_no_tags", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_payment", "CHAIN_INSUFFICIENT_FUNDS", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_priority_too_low", "CHAIN_TX_REPLACEMENT_UNDERPRICED", []string{
+				"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.tx_stale", "CHAIN_NONCE_TOO_LOW", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_stop_invalid_operation_id", "class C2/invalid", []string{"USER_INVALID_PARAMS"}},
+			{"substrate.tx_temporarily_banned", "class C3/limit", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_unactionable", "class C3/method_off", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_undecodable", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_unknown_validity", "class C5/", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.unsafe_rpc_denied", "class C3/method_off", []string{"NODE_METHOD_NOT_FOUND"}},
+		},
+	},
+	{ // lava-specs #352: 130 keys
+		chains: []string{"HYDRATION", "HYDRATIONT"}, apiInterface: "jsonrpc", family: "Substrate",
+		reason: hydrationRowsDifference,
+		answerRows: []string{
+			"substrate.archive_body_not_found", "substrate.archive_header_not_found",
+			"substrate.chain_block_hash_not_found", "substrate.chain_block_not_found",
+			"substrate.chain_header_not_found",
+		},
+		rows: []specUpdateRow{
+			{"substrate.chain_block_num_overflow", "class C2/over_limit", []string{
+				"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.chain_unknown_block", "class C3/not_found", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.chainhead_duplicate_hashes", "class C2/invalid", []string{
+				"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.chainhead_invalid_block", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.chainhead_invalid_continue", "class C2/invalid", []string{
+				"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.chainhead_invalid_runtime_call", "class C2/invalid", []string{
+				"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.chainhead_reached_limits", "class C3/limit", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.state_pruned", "CHAIN_STATE_PRUNED", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.state_unknown_block", "class C3/not_found", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_ancient_birth_block", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_bad_format", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_bad_proof", "CHAIN_INVALID_SIGNATURE", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_bad_signer", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_call_not_expected", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_cycle_detected", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_exhausts_resources", "class C2/over_limit", []string{
+				"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.tx_future", "CHAIN_NONCE_TOO_HIGH", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_future_rejected", "class C3/limit", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_immediately_dropped", "CHAIN_MEMPOOL_FULL", []string{
+				"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.tx_invalid", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_invalid_block_id", "class C3/not_found", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_no_tags", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_payment", "CHAIN_INSUFFICIENT_FUNDS", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_priority_too_low", "CHAIN_TX_REPLACEMENT_UNDERPRICED", []string{
+				"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.tx_stale", "CHAIN_NONCE_TOO_LOW", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_stop_invalid_operation_id", "class C2/invalid", []string{"USER_INVALID_PARAMS"}},
+			{"substrate.tx_temporarily_banned", "class C3/limit", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_unactionable", "class C3/method_off", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_undecodable", "class C2/invalid", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.tx_unknown_validity", "class C5/", []string{"NODE_INTERNAL_ERROR", "UNKNOWN_ERROR"}},
+			{"substrate.unsafe_rpc_denied", "class C3/method_off", []string{"NODE_METHOD_NOT_FOUND"}},
+		},
+	},
+	{ // lava-specs #354: 34 keys
+		chains: []string{"KUSAMAASSETHUB"}, apiInterface: "jsonrpc", family: "Substrate",
+		reason: substrateStateAndBitswapRowsDifference,
+		rows: []specUpdateRow{
+			{"substrate.bitswap_major_syncing", "NODE_SYNCING", []string{
+				"CHAIN_TX_NOT_FOUND", "NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.bitswap_not_found", "NODE_DATA_NOT_HELD", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.chain_block_num_overflow", "class C2/over_limit", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.chain_unknown_block", "class C3/not_found", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.chainhead_duplicate_hashes", "class C2/invalid", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.chainhead_invalid_block", "class C2/invalid", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.chainhead_invalid_continue", "class C2/invalid", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.chainhead_invalid_runtime_call", "class C2/invalid", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.chainhead_reached_limits", "class C3/limit", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.state_call_recorded_denied", "class C3/method_off", []string{
+				"CHAIN_TX_NOT_FOUND", "NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.state_call_recorded_unsupported", "NODE_METHOD_NOT_SUPPORTED", []string{
+				"CHAIN_TX_NOT_FOUND", "NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.state_pruned", "CHAIN_STATE_PRUNED", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.state_unknown_block", "class C3/not_found", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.state_unsafe_rpc_denied", "class C3/method_off", []string{
+				"CHAIN_TX_NOT_FOUND", "NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.tx_bad_format", "class C2/invalid", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.tx_cycle_detected", "class C2/invalid", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.tx_future_rejected", "class C3/limit", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.tx_immediately_dropped", "CHAIN_MEMPOOL_FULL", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.tx_invalid", "class C2/invalid", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.tx_invalid_block_id", "class C3/not_found", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.tx_no_tags", "class C2/invalid", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.tx_priority_too_low", "CHAIN_TX_REPLACEMENT_UNDERPRICED", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.tx_temporarily_banned", "class C3/limit", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.tx_unactionable", "class C3/method_off", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.tx_undecodable", "class C2/invalid", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.tx_unknown_validity", "class C5/", []string{"CHAIN_TX_NOT_FOUND"}},
+		},
+	},
+	{ // lava-specs #354: 90 keys
+		chains: []string{"POLKADOT", "POLKADOTT"}, apiInterface: "jsonrpc", family: "Substrate",
+		reason: substrateStateAndBitswapRowsDifference,
+		rows: []specUpdateRow{
+			{"substrate.beefy_endpoint_not_ready", "class C3/behind", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.bitswap_major_syncing", "NODE_SYNCING", []string{
+				"CHAIN_TX_NOT_FOUND", "NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.bitswap_not_found", "NODE_DATA_NOT_HELD", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.chain_block_num_overflow", "class C2/over_limit", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.chain_unknown_block", "class C3/not_found", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.chainhead_duplicate_hashes", "class C2/invalid", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.chainhead_invalid_block", "class C2/invalid", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.chainhead_invalid_continue", "class C2/invalid", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.chainhead_invalid_runtime_call", "class C2/invalid", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.chainhead_reached_limits", "class C3/limit", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.grandpa_block_not_finalized", "class C3/behind", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.grandpa_block_not_in_authority_changes", "class C3/pruned", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.grandpa_block_unknown", "class C3/not_found", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.grandpa_endpoint_not_ready", "class C3/behind", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.mmr_invalid_best_known_block", "class C2/invalid", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.mmr_invalid_leaf_index", "class C2/invalid", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.mmr_invalid_numeric_op", "class C2/invalid", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.mmr_invalid_proof", "class C2/invalid", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.mmr_leaf_not_found", "class C3/pruned", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.mmr_runtime_trapped", "class C5/", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.state_call_recorded_denied", "class C3/method_off", []string{
+				"CHAIN_TX_NOT_FOUND", "NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.state_call_recorded_unsupported", "NODE_METHOD_NOT_SUPPORTED", []string{
+				"CHAIN_TX_NOT_FOUND", "NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.state_pruned", "CHAIN_STATE_PRUNED", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.state_unknown_block", "class C3/not_found", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.state_unsafe_rpc_denied", "class C3/method_off", []string{
+				"CHAIN_TX_NOT_FOUND", "NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.tx_bad_format", "class C2/invalid", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.tx_cycle_detected", "class C2/invalid", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.tx_future_rejected", "class C3/limit", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.tx_immediately_dropped", "CHAIN_MEMPOOL_FULL", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.tx_invalid", "class C2/invalid", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.tx_invalid_block_id", "class C3/not_found", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.tx_no_tags", "class C2/invalid", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.tx_priority_too_low", "CHAIN_TX_REPLACEMENT_UNDERPRICED", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.tx_temporarily_banned", "class C3/limit", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.tx_unactionable", "class C3/method_off", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.tx_undecodable", "class C2/invalid", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.tx_unknown_validity", "class C5/", []string{"CHAIN_TX_NOT_FOUND"}},
+		},
+	},
+	{ // lava-specs #354: 84 keys
+		chains: []string{"POLKADOTASSETHUB", "POLKADOTASSETHUBP", "POLKADOTASSETHUBT"}, apiInterface: "jsonrpc", family: "Substrate",
+		reason: substrateStateAndBitswapRowsDifference,
+		rows: []specUpdateRow{
+			{"substrate.bitswap_major_syncing", "NODE_SYNCING", []string{
+				"CHAIN_TX_NOT_FOUND", "NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.bitswap_not_found", "NODE_DATA_NOT_HELD", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.chain_block_num_overflow", "class C2/over_limit", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.chain_unknown_block", "class C3/not_found", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.chainhead_duplicate_hashes", "class C2/invalid", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.chainhead_invalid_block", "class C2/invalid", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.chainhead_invalid_continue", "class C2/invalid", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.chainhead_invalid_runtime_call", "class C2/invalid", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.chainhead_reached_limits", "class C3/limit", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.state_pruned", "CHAIN_STATE_PRUNED", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.state_unknown_block", "class C3/not_found", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.state_unsafe_rpc_denied", "class C3/method_off", []string{
+				"CHAIN_TX_NOT_FOUND", "NODE_INTERNAL_ERROR", "UNKNOWN_ERROR",
+			}},
+			{"substrate.tx_bad_format", "class C2/invalid", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.tx_cycle_detected", "class C2/invalid", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.tx_future_rejected", "class C3/limit", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.tx_immediately_dropped", "CHAIN_MEMPOOL_FULL", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.tx_invalid", "class C2/invalid", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.tx_invalid_block_id", "class C3/not_found", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.tx_no_tags", "class C2/invalid", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.tx_priority_too_low", "CHAIN_TX_REPLACEMENT_UNDERPRICED", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.tx_temporarily_banned", "class C3/limit", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.tx_unactionable", "class C3/method_off", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.tx_undecodable", "class C2/invalid", []string{"CHAIN_TX_NOT_FOUND"}},
+			{"substrate.tx_unknown_validity", "class C5/", []string{"CHAIN_TX_NOT_FOUND"}},
 		},
 	},
 }
