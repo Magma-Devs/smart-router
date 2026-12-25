@@ -44,11 +44,14 @@ func recordEveryCacheDecision(m *SmartRouterMetricsManager, listeners, methods i
 				m.RecordCacheWriteSkipped(spec, "jsonrpc", method, reason)
 			}
 			m.RecordCacheMissInFlight(spec, "jsonrpc", method)
+			for _, spelling := range common.CacheSpellings {
+				m.RecordCacheLookupSpelling(spec, "jsonrpc", method, spelling)
+			}
 		}
 	}
 }
 
-// Each of the four recorders counts on its own family, under the labels it is given.
+// Each of the five recorders counts on its own family, under the labels it is given.
 func TestCacheDecisionRecorders_CountByTheirLabels(t *testing.T) {
 	m, _ := additionalCacheMetricsManager(t)
 
@@ -59,6 +62,9 @@ func TestCacheDecisionRecorders_CountByTheirLabels(t *testing.T) {
 	m.RecordCacheLookupResult("ETH1", "jsonrpc", "eth_getBalance", common.CacheKeyLatest, common.CacheLookupNotFound)
 	m.RecordCacheLookupResult("ETH1", "jsonrpc", "eth_getBalance", common.CacheKeyLatest, common.CacheLookupHit)
 	m.RecordCacheMissInFlight("ETH1", "jsonrpc", "eth_getBalance")
+	m.RecordCacheLookupSpelling("ETH1", "jsonrpc", "eth_getBalance", common.CacheSpellingEVMHexCase)
+	m.RecordCacheLookupSpelling("ETH1", "jsonrpc", "eth_getBalance", common.CacheSpellingEVMHexCase)
+	m.RecordCacheLookupSpelling("ETH1", "jsonrpc", "eth_blockNumber", common.CacheSpellingJSONRPCEmptyParams)
 
 	read := func(vec *prometheus.CounterVec, labels ...string) float64 {
 		return testutil.ToFloat64(vec.WithLabelValues(labels...))
@@ -69,6 +75,8 @@ func TestCacheDecisionRecorders_CountByTheirLabels(t *testing.T) {
 	require.Equal(t, 1.0, read(m.cacheLookupResultsTotalMetric, "ETH1", "jsonrpc", "eth_getBalance", common.CacheKeyLatest, common.CacheLookupNotFound))
 	require.Equal(t, 1.0, read(m.cacheLookupResultsTotalMetric, "ETH1", "jsonrpc", "eth_getBalance", common.CacheKeyLatest, common.CacheLookupHit))
 	require.Equal(t, 1.0, read(m.cacheMissesInFlightTotalMetric, "ETH1", "jsonrpc", "eth_getBalance"))
+	require.Equal(t, 2.0, read(m.cacheLookupSpellingsMetric, "ETH1", "jsonrpc", "eth_getBalance", common.CacheSpellingEVMHexCase))
+	require.Equal(t, 1.0, read(m.cacheLookupSpellingsMetric, "ETH1", "jsonrpc", "eth_blockNumber", common.CacheSpellingJSONRPCEmptyParams))
 }
 
 // The method label is the bounded one every per-method family carries: a path a client made up
@@ -83,6 +91,7 @@ func TestCacheDecisionRecorders_BoundTheMethodLabel(t *testing.T) {
 	m.RecordCacheLookupResult("APT1", "rest", path, common.CacheKeyLatest, common.CacheLookupMiss)
 	m.RecordCacheMissInFlight("APT1", "rest", path)
 	m.RecordCacheWriteSkipped("APT1", "rest", path, common.CacheWriteSkipNoBlock)
+	m.RecordCacheLookupSpelling("APT1", "rest", path, common.CacheSpellingRESTQuery)
 
 	families, err := registry.Gather()
 	require.NoError(t, err)
@@ -98,7 +107,7 @@ func TestCacheDecisionRecorders_BoundTheMethodLabel(t *testing.T) {
 	}
 	for _, family := range []string{
 		"smartrouter_cache_writes_total", "smartrouter_cache_lookup_bypassed_total", "smartrouter_cache_lookup_results_total",
-		"smartrouter_cache_misses_in_flight_total", "smartrouter_cache_write_skipped_total",
+		"smartrouter_cache_misses_in_flight_total", "smartrouter_cache_write_skipped_total", "smartrouter_cache_lookup_spellings_total",
 	} {
 		require.Equal(t, bounded, seen[family], family)
 	}
@@ -111,6 +120,7 @@ func TestCacheDecisionRecorders_NilSafe(t *testing.T) {
 		m.RecordCacheLookupBypassed("ETH1", "jsonrpc", "eth_getBalance", common.CacheBypassForceRefresh)
 		m.RecordCacheLookupResult("ETH1", "jsonrpc", "eth_getBalance", common.CacheKeyLatest, common.CacheLookupHit)
 		m.RecordCacheMissInFlight("ETH1", "jsonrpc", "eth_getBalance")
+		m.RecordCacheLookupSpelling("ETH1", "jsonrpc", "eth_getBalance", common.CacheSpellingEVMHexCase)
 	})
 }
 
@@ -121,6 +131,7 @@ func TestCacheDecisionEnums_HoldEachValueOnce(t *testing.T) {
 		"lookup results":     common.CacheLookupResults,
 		"key kinds":          common.CacheKeyKinds,
 		"write skip reasons": common.CacheWriteSkipReasons,
+		"spellings":          common.CacheSpellings,
 	} {
 		seen := map[string]bool{}
 		for _, value := range values {
@@ -132,7 +143,7 @@ func TestCacheDecisionEnums_HoldEachValueOnce(t *testing.T) {
 	require.Contains(t, common.CacheWriteSkipReasons, CacheWriteSkipReasonSize)
 }
 
-// The most the five cache decision families can hold with --additional-cache-metrics: for each
+// The most the six cache decision families can hold with --additional-cache-metrics: for each
 // listener and method, every value of each family's enums. docs/METRICS.md states this bound and
 // what a method reaches in practice.
 func TestCacheDecisionSeries_AreBoundedByTheEnums(t *testing.T) {
@@ -140,17 +151,18 @@ func TestCacheDecisionSeries_AreBoundedByTheEnums(t *testing.T) {
 	m, registry := additionalCacheMetricsManager(t)
 	before := countSeries(t, registry)
 	recordEveryCacheDecision(m, listeners, methods)
-	const keys, results, bypasses, skips = 5, 9, 9, 23
+	const keys, results, bypasses, skips, spellings = 5, 9, 9, 23, 7
 	require.Len(t, common.CacheKeyKinds, keys)
 	require.Len(t, common.CacheLookupResults, results)
 	require.Len(t, common.CacheBypassReasons, bypasses)
 	require.Len(t, common.CacheWriteSkipReasons, skips)
-	const perMethod = keys*2 + keys*results + bypasses + skips + 1
-	require.Equal(t, 88, perMethod)
+	require.Len(t, common.CacheSpellings, spellings)
+	const perMethod = keys*2 + keys*results + bypasses + skips + 1 + spellings
+	require.Equal(t, 95, perMethod)
 	require.Equal(t, listeners*methods*perMethod, countSeries(t, registry)-before)
 }
 
-// Without --additional-cache-metrics the manager exports none of the four families the flag adds,
+// Without --additional-cache-metrics the manager exports none of the five families the flag adds,
 // and the family they share a write decision with counts reason=size alone: one series for each
 // listener and method, whatever the cache decided.
 func TestCacheDecisionSeries_WithoutTheFlag(t *testing.T) {
@@ -167,7 +179,8 @@ func TestCacheDecisionSeries_WithoutTheFlag(t *testing.T) {
 	for _, family := range families {
 		switch family.GetName() {
 		case "smartrouter_cache_writes_total", "smartrouter_cache_lookup_bypassed_total",
-			"smartrouter_cache_lookup_results_total", "smartrouter_cache_misses_in_flight_total":
+			"smartrouter_cache_lookup_results_total", "smartrouter_cache_misses_in_flight_total",
+			"smartrouter_cache_lookup_spellings_total":
 			require.Fail(t, "exported without the flag", family.GetName())
 		case "smartrouter_cache_write_skipped_total":
 			for _, metric := range family.GetMetric() {

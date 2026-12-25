@@ -6,7 +6,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
+	"github.com/magma-Devs/smart-router/protocol/chainlib/cacheformat"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
@@ -26,6 +28,9 @@ type BaseProtocolMessage struct {
 	// different goroutines and must agree on the key, so it is computed once, from the request as
 	// it was first asked for, and the same key is handed to both (MAG-4242).
 	cacheKey cacheKeyMemo
+	// cacheSpelling memoises CacheKeySpelling, which each attempt's lookup asks for on a router
+	// that counts spellings. It stays nil on any other router.
+	cacheSpelling atomic.Pointer[cacheSpellingMemo]
 }
 
 type cacheKeyMemo struct {
@@ -34,6 +39,12 @@ type cacheKeyMemo struct {
 	key       []byte
 	formatter func([]byte) []byte
 	err       error
+}
+
+type cacheSpellingMemo struct {
+	chainId string
+	found   cacheformat.Spelling
+	key     []byte
 }
 
 func (bpm *BaseProtocolMessage) IsDefaultApi() bool {
@@ -64,6 +75,19 @@ func (bpm *BaseProtocolMessage) HashCacheRequest(chainId string) ([]byte, func([
 		return hashCacheRequest(bpm.relayRequestData, chainId, bpm.explicitExtensionDirective())
 	}
 	return bpm.cacheKey.key, bpm.cacheKey.formatter, bpm.cacheKey.err
+}
+
+// CacheKeySpelling is CacheKeySpelling for this message, read once and kept. Two attempts that
+// ask at once may both read; they read the same, and the first to finish is kept.
+func (bpm *BaseProtocolMessage) CacheKeySpelling(chainId string) (cacheformat.Spelling, []byte) {
+	if memo := bpm.cacheSpelling.Load(); memo != nil && memo.chainId == chainId {
+		return memo.found, memo.key
+	}
+	// As in HashCacheRequest: the first chain id asked for is kept, a second is answered fresh.
+	memo := &cacheSpellingMemo{chainId: chainId}
+	memo.found, memo.key = cacheKeySpelling(bpm.relayRequestData, chainId, bpm.explicitExtensionDirective())
+	bpm.cacheSpelling.CompareAndSwap(nil, memo)
+	return memo.found, memo.key
 }
 
 // explicitExtensionDirective returns the normalized value of the client's router-extension directive
@@ -185,6 +209,23 @@ func ExtensionsNotTaken(protocolMessage ProtocolMessage) []string {
 		return bpm.extensionsNotTaken
 	}
 	return nil
+}
+
+// CacheKeySpeller is a message that reads how its own request is spelled. Every message the
+// router parses is one (BaseProtocolMessage).
+type CacheKeySpeller interface {
+	CacheKeySpelling(chainId string) (found cacheformat.Spelling, plainKey []byte)
+}
+
+// CacheKeySpelling reads how the request of a message is spelled: the spellings that give it a
+// cache key of its own, and the key HashCacheRequest would return for it written the plain way,
+// nil when that is the key it has. A router run with --additional-cache-metrics counts them; it
+// changes no key. A message that is no CacheKeySpeller reads as plain.
+func CacheKeySpelling(protocolMessage ProtocolMessage, chainId string) (found cacheformat.Spelling, plainKey []byte) {
+	if speller, ok := protocolMessage.(CacheKeySpeller); ok {
+		return speller.CacheKeySpelling(chainId)
+	}
+	return 0, nil
 }
 
 // ErrInvalidCrossValidationHeaders marks the caller's cross-validation headers the router cannot use:

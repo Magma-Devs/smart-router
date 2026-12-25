@@ -2914,6 +2914,18 @@ func metadataForCacheKey(metadata []pairingtypes.Metadata) []pairingtypes.Metada
 // in its own cache lane and cannot collide with a request that was only auto-promoted to the same
 // resolved Extensions. Passing "" reproduces the historical hash, keeping existing entries valid.
 func hashCacheRequest(relayData *pairingtypes.RelayPrivateData, chainId, explicitExtensionDirective string) ([]byte, func([]byte) []byte, error) {
+	keyData, outputFormatter := cacheKeyRequest(relayData)
+	// The layout of the JSON is the caller's own, like the id: the whitespace between tokens and
+	// the order of an object's members. Neither is part of the question, so neither is part of
+	// the key. The request itself keeps the bytes the caller sent.
+	keyData.Data = cacheformat.RequestForKey(relayData.ApiInterface, keyData.Data)
+	key, err := hashCacheKeyRequest(&keyData, chainId, explicitExtensionDirective)
+	return key, outputFormatter, err
+}
+
+// cacheKeyRequest returns the copy of a relay the cache key is computed over, with the id out of
+// its Data and its per-request fields cleared, and the formatter that puts the id back in a reply.
+func cacheKeyRequest(relayData *pairingtypes.RelayPrivateData) (pairingtypes.RelayPrivateData, func([]byte) []byte) {
 	// The key is computed on a copy with the per-request fields cleared, never on the request
 	// itself: the cache lookup runs on the state-machine goroutine and the cache write inside the
 	// attempt's goroutine, and the mutate-and-restore this used to do on the object both hand to
@@ -2928,10 +2940,6 @@ func hashCacheRequest(relayData *pairingtypes.RelayPrivateData, chainId, explici
 	keyData.RequestId = ""                        // remove request id (unique per request)
 	keyData.XTaskId = nil                         // remove task id (unique per request)
 	keyData.XTxId = nil                           // remove tx id (unique per request)
-	// The layout of the JSON is the caller's own, like the id: the whitespace between tokens and
-	// the order of an object's members. Neither is part of the question, so neither is part of
-	// the key. The request itself keeps the bytes the caller sent.
-	keyData.Data = cacheformat.RequestForKey(relayData.ApiInterface, keyData.Data)
 	// A forwarded Content-Type says how the node reads the bytes in Data. application/json is the
 	// router's own default for a REST body, so a client that names it and one that sends none make
 	// the same request and share a lane: drop it from the key. Every other value stays in the key.
@@ -2945,14 +2953,19 @@ func hashCacheRequest(relayData *pairingtypes.RelayPrivateData, chainId, explici
 	// only the cache has this information. we make sure the hashing at this stage does not include the requested block.
 	// It does include it on the cache key side.
 	keyData.RequestBlock = 0
+	return keyData, outputFormatter
+}
 
+// hashCacheKeyRequest hashes what cacheKeyRequest returned, once its Data holds the bytes the
+// key is computed over, with the chain and the explicit router-extension directive.
+func hashCacheKeyRequest(keyData *pairingtypes.RelayPrivateData, chainId, explicitExtensionDirective string) ([]byte, error) {
 	cashHash := &pairingtypes.CacheHash{
-		Request: &keyData,
+		Request: keyData,
 		ChainId: chainId,
 	}
 	cashHashBytes, err := json.Marshal(cashHash)
 	if err != nil {
-		return nil, outputFormatter, utils.FormatError("Failed marshalling cash hash in HashCacheRequest", err)
+		return nil, utils.FormatError("Failed marshalling cash hash in HashCacheRequest", err)
 	}
 
 	// Fold an explicit router-extension directive into the key so explicitly-requested extensions
@@ -2962,5 +2975,23 @@ func hashCacheRequest(relayData *pairingtypes.RelayPrivateData, chainId, explici
 	}
 
 	// return the value
-	return sigs.HashMsg(cashHashBytes), outputFormatter, nil
+	return sigs.HashMsg(cashHashBytes), nil
+}
+
+// cacheKeySpelling reads how a relay's request is spelled (cacheformat.ReadSpelling) and returns,
+// when one of cacheformat.SpellingCandidates is found, the key the request would have written
+// the plain way. That key is hashCacheRequest's own for the plain request, step for step. It is
+// read to be counted: no lookup and no write uses it.
+func cacheKeySpelling(relayData *pairingtypes.RelayPrivateData, chainId, explicitExtensionDirective string) (cacheformat.Spelling, []byte) {
+	keyData, _ := cacheKeyRequest(relayData)
+	found, plainData, plainURL := cacheformat.ReadSpelling(relayData.ApiInterface, keyData.Data, keyData.ApiUrl)
+	if found&cacheformat.SpellingCandidates == 0 {
+		return found, nil
+	}
+	keyData.Data, keyData.ApiUrl = plainData, plainURL
+	key, err := hashCacheKeyRequest(&keyData, chainId, explicitExtensionDirective)
+	if err != nil {
+		return found, nil
+	}
+	return found, key
 }

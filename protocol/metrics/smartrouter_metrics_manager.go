@@ -141,7 +141,8 @@ type SmartRouterMetricsManager struct {
 	cacheLookupBypassedTotalMetric *prometheus.CounterVec // smartrouter_cache_lookup_bypassed_total {…, reason}
 	cacheLookupResultsTotalMetric  *prometheus.CounterVec // smartrouter_cache_lookup_results_total {…, key, result}
 	cacheMissesInFlightTotalMetric *prometheus.CounterVec // smartrouter_cache_misses_in_flight_total
-	additionalCacheMetrics         bool                   // --additional-cache-metrics: the four families above are registered, and write_skipped counts every reason
+	cacheLookupSpellingsMetric     *prometheus.CounterVec // smartrouter_cache_lookup_spellings_total {…, spelling}
+	additionalCacheMetrics         bool                   // --additional-cache-metrics: the five families above are registered, and write_skipped counts every reason
 
 	// CSM state-store size gauges (labels: spec, apiInterface). Expose otherwise
 	// black-box internal state so integration tests can verify /debug/reset-all
@@ -995,7 +996,7 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 		Name: "smartrouter_cache_write_skipped_total",
 		Help: "Replies the router decided not to write to its cache, by reason (docs/METRICS.md#cache lists every value). reason=size, a reply body over --cache-max-entry-bytes, is always counted. The other reasons are counted with --additional-cache-metrics, one per write decision: each reply a provider gave without a relay error, a node error inside a normal reply included, outside cross-validation; a cross-validated request's winner; and each secondary-tier hit copied to the primary. With smartrouter_cache_writes_total it then counts every decision.",
 	}, append(append([]string{}, cacheWriteLabels...), "reason")))
-	// These four families exist only with --additional-cache-metrics: their fields stay nil
+	// These five families exist only with --additional-cache-metrics: their fields stay nil
 	// without it, and their recorders return before they read a label.
 	m.additionalCacheMetrics = options.AdditionalCacheMetrics
 	if m.additionalCacheMetrics {
@@ -1015,6 +1016,10 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 			Name: "smartrouter_cache_misses_in_flight_total",
 			Help: "Client requests that no cache tier served, the primary and then the secondary where one is active, while another such request for the same cache key had not ended on this router. Once per client request.",
 		}, cacheWriteLabels))
+		m.cacheLookupSpellingsMetric = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "smartrouter_cache_lookup_spellings_total",
+			Help: "Lookups on the primary cache tier whose request is written a way another client writes differently, by the spelling it holds (evm_hex_case|jsonrpc_empty_params|rest_query|evm_hex_prefix|evm_hex_leading_zero|jsonrpc_null_params|json_string_escape). A lookup is counted once under each spelling its request holds, and under none when it holds none. Counting changes no key.",
+		}, append(append([]string{}, cacheWriteLabels...), "spelling")))
 	}
 	m.cacheEntryBytesHistogram = registerOrReuse(registerer, prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "smartrouter_cache_entry_bytes",
@@ -2085,6 +2090,16 @@ func (m *SmartRouterMetricsManager) RecordCacheMissInFlight(chainId, apiInterfac
 		return
 	}
 	incCounter(m.cacheMissesInFlightTotalMetric, chainId, apiInterface, m.normalizeMethodLabelFor(chainId, apiInterface, method))
+}
+
+// RecordCacheLookupSpelling counts a primary lookup whose request is written in a way that gives
+// it a cache key of its own; spelling is the closed common.CacheSpelling* enum. It is called
+// after RecordCacheLookupResult for the same lookup, once for each spelling the request holds.
+func (m *SmartRouterMetricsManager) RecordCacheLookupSpelling(chainId, apiInterface, method, spelling string) {
+	if m == nil || !m.additionalCacheMetrics {
+		return
+	}
+	incCounter(m.cacheLookupSpellingsMetric, chainId, apiInterface, m.normalizeMethodLabelFor(chainId, apiInterface, method), spelling)
 }
 
 // RecordCacheEntryWritten observes the body size of a reply handed to the cache backend.
