@@ -5,8 +5,8 @@ import (
 )
 
 // latestCacheBlock resolves the concrete block a LATEST-tagged request is cached under.
-// It is the ONE resolution both the lookup (sendRelayToEndpoint) and the write
-// (tryCacheWriteResolved) use, so an entry lands on the key the next lookup computes.
+// cacheKeyOf is its one caller, for the lookup (sendRelayToEndpoint) and for the write
+// (decideCacheWrite), so an entry lands on the key the next lookup computes.
 //
 // The source is RelayPrivateData.SeenBlock, the chain tip stamped at parse time and the
 // single producer every downstream reader is documented to draw from, with the gated tip
