@@ -56,6 +56,7 @@ const (
 	HeightPrefix              = "h2h:"
 	StickyPrefix              = "sticky:"
 	EndpointObservationPrefix = "obs:"
+	MergeClaimPrefix          = "mrg:"
 )
 
 // RelayKey addresses one variant of a cached relay entry.
@@ -74,6 +75,13 @@ func RelayLookupKeys(finalized bool, chainId string, requestHash []byte, block i
 		RelayKey(finalized, chainId, requestHash, block),
 		RelayKey(!finalized, chainId, requestHash, block),
 	}
+}
+
+// MergeClaimKey addresses the in-flight merge's claim on one relay entry: the entry's own
+// identity under a kind of its own, so the claim sits beside both variants of the entry and a
+// purge of the store's prefix takes it with them.
+func MergeClaimKey(chainId string, requestHash []byte, block int64) string {
+	return MergeClaimPrefix + chainId + ":" + hex.EncodeToString(requestHash) + ":" + strconv.FormatInt(block, 10)
 }
 
 // SharedTipKey addresses a fleet's published seen-block in shared-state mode.

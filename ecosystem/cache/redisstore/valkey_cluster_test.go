@@ -142,6 +142,29 @@ func TestClusterDocker(t *testing.T) {
 	require.NotNil(t, entries[0])
 	require.NotNil(t, entries[1])
 
+	// The in-flight merge's claims across slots: each call is one key, so its script runs on the
+	// master that owns it. Twelve are taken, refused to a second taker, and ended by their
+	// holders, half removed and half left as the "nothing stored" mark.
+	for i := 0; i < 12; i++ {
+		claim := core.MergeClaimKey("ETH1", []byte{byte(i)}, 100)
+		holder, err := store.ClaimMerge(ctx, claim, "pod-a-1:7", time.Minute)
+		require.NoError(t, err)
+		require.Equal(t, "pod-a-1:7", holder)
+		holder, err = store.ClaimMerge(ctx, claim, "pod-b-1:8", time.Minute)
+		require.NoError(t, err)
+		require.Equal(t, "pod-a-1:7", holder, "a held claim names its holder on every master")
+		want := ""
+		if i%2 == 0 {
+			require.NoError(t, store.ReleaseMerge(ctx, claim, "pod-a-1:7"))
+		} else {
+			require.NoError(t, store.MarkMergeNothingStored(ctx, claim, "pod-a-1:7", time.Minute))
+			want = MergeNothingStored
+		}
+		holder, err = store.ReadMergeClaim(ctx, claim)
+		require.NoError(t, err)
+		require.Equal(t, want, holder)
+	}
+
 	// The purge safety property, against a REAL sharded keyspace: one prefix
 	// vanishes across every master, the other survives in full.
 	require.NoError(t, store.Purge(ctx))
