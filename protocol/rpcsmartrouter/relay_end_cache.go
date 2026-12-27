@@ -3,6 +3,7 @@ package rpcsmartrouter
 import (
 	"context"
 	"strconv"
+	"time"
 
 	zerolog "github.com/rs/zerolog"
 
@@ -108,5 +109,29 @@ func (c *relayEndCache) MarshalZerologObject(event *zerolog.Event) {
 	}
 	if c.writeSkip != "" {
 		event.Str("write_skip", c.writeSkip)
+	}
+}
+
+// relayEndMerge is relay_end's merge object: the wait the request made for another request's answer
+// to its cache key (--inflight-merge).
+type relayEndMerge struct {
+	layer  string
+	ending string
+	wait   time.Duration
+	leader string // the GUID of the request waited on; "" when it has none
+}
+
+// relayEndMergeOf is the object for a request's wait, nil when it made none.
+func relayEndMergeOf(waited common.CacheMerge) *relayEndMerge {
+	if !waited.Waited() {
+		return nil
+	}
+	return &relayEndMerge{layer: waited.Layer, ending: waited.Ending, wait: waited.Wait, leader: waited.Leader}
+}
+
+func (m *relayEndMerge) MarshalZerologObject(event *zerolog.Event) {
+	event.Str("layer", m.layer).Str("ending", m.ending).Int64("wait_ms", m.wait.Milliseconds())
+	if m.leader != "" {
+		event.Str("leader", m.leader)
 	}
 }

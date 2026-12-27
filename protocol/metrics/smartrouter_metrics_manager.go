@@ -143,6 +143,13 @@ type SmartRouterMetricsManager struct {
 	cacheMissesInFlightTotalMetric *prometheus.CounterVec // smartrouter_cache_misses_in_flight_total
 	additionalCacheMetrics         bool                   // --additional-cache-metrics: the four families above are registered, and write_skipped counts every reason
 
+	// The in-flight merge (--inflight-merge): the requests that waited for another request's answer
+	inflightMergeTotalMetric *prometheus.CounterVec   // smartrouter_inflight_merge_total {spec, apiInterface, method, layer, ending}
+	inflightMergeWaitMetric  *prometheus.HistogramVec // smartrouter_inflight_merge_wait_milliseconds {spec, apiInterface, layer, ending}
+	// The requests that came to the merge and neither led nor waited.
+	inflightMergeNotJoinedMetric *prometheus.CounterVec   // smartrouter_inflight_merge_not_joined_total {spec, apiInterface, method, layer, reason}
+	inflightMergeClaimMetric     *prometheus.HistogramVec // smartrouter_inflight_merge_claim_milliseconds {spec, apiInterface, result}
+
 	// CSM state-store size gauges (labels: spec, apiInterface). Expose otherwise
 	// black-box internal state so integration tests can verify /debug/reset-all
 	// emptied each store. See MAG-1762.
@@ -538,7 +545,7 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 
 	m.routerOwnLatency = registerOrReuse(registerer, prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "smartrouter_own_latency_milliseconds",
-		Help:    "The part of each client request's time that is the router's own in milliseconds: its time without the time at least one provider was being waited on. By what served the reply: provider, cache, or none when no reply was served.",
+		Help:    "The part of each client request's time that is the router's own in milliseconds: its time without the time at least one provider was being waited on. By what served the reply: provider, cache, merged for another request's answer the request waited for, or none when no reply was served.",
 		Buckets: ownLatencyBuckets,
 	}, []string{"spec", "apiInterface", "served_from"}))
 
@@ -1016,6 +1023,24 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 			Help: "Client requests that no cache tier served, the primary and then the secondary where one is active, while another such request for the same cache key had not ended on this router. Once per client request.",
 		}, cacheWriteLabels))
 	}
+	m.inflightMergeTotalMetric = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "smartrouter_inflight_merge_total",
+		Help: "Client requests that waited for another request's answer to the same cache key instead of going to a provider at once (--inflight-merge), by where the other request was (layer: " + strings.Join(common.CacheMergeLayers, "|") + ") and how the wait ended (ending: " + strings.Join(common.CacheMergeEndings, "|") + "). Only ending=served was answered without a provider call of its own. Once per client request.",
+	}, append(append([]string{}, cacheWriteLabels...), "layer", "ending")))
+	m.inflightMergeWaitMetric = registerOrReuse(registerer, prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "smartrouter_inflight_merge_wait_milliseconds",
+		Help:    "How long each request counted by smartrouter_inflight_merge_total waited, in milliseconds, by the same layer and ending.",
+		Buckets: inflightMergeWaitBuckets,
+	}, []string{"spec", "apiInterface", "layer", "ending"}))
+	m.inflightMergeNotJoinedMetric = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "smartrouter_inflight_merge_not_joined_total",
+		Help: "Client requests that came to the in-flight merge (--inflight-merge) and neither led their cache key nor waited on it, so they went to a provider unmerged, by layer (" + strings.Join(common.CacheMergeLayers, "|") + ") and reason (" + strings.Join(common.CacheMergeNotJoinedReasons, "|") + "). Once per client request.",
+	}, append(append([]string{}, cacheWriteLabels...), "layer", "reason")))
+	m.inflightMergeClaimMetric = registerOrReuse(registerer, prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "smartrouter_inflight_merge_claim_milliseconds",
+		Help:    "How long the call took that takes the in-flight merge's claim on a cache key in the RESP store (--inflight-merge store), in milliseconds, by result (" + strings.Join(common.CacheMergeClaimResults, "|") + "). On the path of each cache miss that is the first for its key on this router. A call the backend's breaker skipped is not observed.",
+		Buckets: inflightMergeClaimBuckets,
+	}, []string{"spec", "apiInterface", "result"}))
 	m.cacheEntryBytesHistogram = registerOrReuse(registerer, prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "smartrouter_cache_entry_bytes",
 		Help:    "Body size in bytes of every reply the router hands to its cache backend for writing, before the backend encodes it.",
@@ -1670,7 +1695,9 @@ func (m *SmartRouterMetricsManager) RecordRouterEndToEndLatency(spec, apiInterfa
 const (
 	ServedFromProvider = "provider"
 	ServedFromCache    = "cache"
-	ServedFromNone     = "none"
+	// Another request's answer to the same cache key, which this request waited for (--inflight-merge).
+	ServedFromMerged = "merged"
+	ServedFromNone   = "none"
 )
 
 // RecordOwnLatency observes the router's own part of one client request's time.
@@ -2085,6 +2112,33 @@ func (m *SmartRouterMetricsManager) RecordCacheMissInFlight(chainId, apiInterfac
 		return
 	}
 	incCounter(m.cacheMissesInFlightTotalMetric, chainId, apiInterface, m.normalizeMethodLabelFor(chainId, apiInterface, method))
+}
+
+// RecordInflightMerge counts a client request that waited for another request's answer to its cache
+// key, and observes the wait.
+func (m *SmartRouterMetricsManager) RecordInflightMerge(chainId, apiInterface, method, layer, ending string, wait time.Duration) {
+	if m == nil {
+		return
+	}
+	incCounter(m.inflightMergeTotalMetric, chainId, apiInterface, m.normalizeMethodLabelFor(chainId, apiInterface, method), layer, ending)
+	observeHistogram(m.inflightMergeWaitMetric, milliseconds(max(wait, 0)), chainId, apiInterface, layer, ending)
+}
+
+// RecordInflightMergeNotJoined counts a client request that came to the in-flight merge and neither
+// led its cache key nor waited on it.
+func (m *SmartRouterMetricsManager) RecordInflightMergeNotJoined(chainId, apiInterface, method, layer, reason string) {
+	if m == nil {
+		return
+	}
+	incCounter(m.inflightMergeNotJoinedMetric, chainId, apiInterface, m.normalizeMethodLabelFor(chainId, apiInterface, method), layer, reason)
+}
+
+// RecordInflightMergeClaim observes one call that takes a claim in the cache store, by what it found.
+func (m *SmartRouterMetricsManager) RecordInflightMergeClaim(chainId, apiInterface, result string, took time.Duration) {
+	if m == nil {
+		return
+	}
+	observeHistogram(m.inflightMergeClaimMetric, milliseconds(max(took, 0)), chainId, apiInterface, result)
 }
 
 // RecordCacheEntryWritten observes the body size of a reply handed to the cache backend.

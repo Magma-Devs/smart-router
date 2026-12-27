@@ -2,8 +2,8 @@
 
 The router keeps one chain tracker per upstream URL, per chain and API interface. Each tracker asks
 its node for the latest block every `average_block_time / --chain-tracker-poll-divisor` (half the
-block time by default: 6.5 s on Ethereum, 1 s on Base, 0.2 s on Solana), so that when a client
-request arrives the router already knows which node is at the head.
+block time by default: 6.5 s on Ethereum, 1 s on Base), and never more often than every 400 ms, so
+that when a client request arrives the router already knows which node is at the head.
 
 That polling does not depend on traffic. A router that serves nothing still sends the full poll
 volume to every node — on a metered node the customer pays for answers nobody reads. The relay
