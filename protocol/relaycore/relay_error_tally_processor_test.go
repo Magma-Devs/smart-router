@@ -62,7 +62,7 @@ func TestRelayProcessor_CountsEachNodeErrorInTheRoutersOwnTally(t *testing.T) {
 			lockCtx, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
 			defer cancel()
 			require.Nil(t, usedProviders.TryLockSelection(lockCtx))
-			usedProviders.AddUsed(routersession.ConsumerSessionsMap{"provider@test1": &routersession.SessionInfo{}}, nil)
+			usedProviders.AddUsed(routersession.SessionsMap{"provider@test1": &routersession.SessionInfo{}}, nil)
 
 			// Responses are handled while WaitForResults runs, so the count is read after it returns.
 			go sendNodeErrorWithData(relayProcessor, "provider@test1", time.Millisecond,

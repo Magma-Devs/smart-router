@@ -262,7 +262,7 @@ type TendermintRpcChainListener struct {
 // NewTendermintRpcChainListener creates a new instance of TendermintRpcChainListener
 func NewTendermintRpcChainListener(ctx context.Context, listenEndpoint *routersession.RPCEndpoint,
 	relaySender RelaySender, healthReporter HealthReporter,
-	rpcConsumerLogs *metrics.RPCConsumerLogs,
+	rpcLogs *metrics.RPCLogs,
 	refererData *RefererData,
 	wsSubscriptionManager WSSubscriptionManager,
 ) (chainListener *TendermintRpcChainListener) {
@@ -271,14 +271,14 @@ func NewTendermintRpcChainListener(ctx context.Context, listenEndpoint *routerse
 			endpoint:       listenEndpoint,
 			relaySender:    relaySender,
 			healthReporter: healthReporter,
-			logger:         rpcConsumerLogs,
+			logger:         rpcLogs,
 		},
 		wsListenerBase: newWSListenerBase(refererData, wsSubscriptionManager),
 	}
 }
 
 // Serve http server for TendermintRpcChainListener
-func (apil *TendermintRpcChainListener) Serve(ctx context.Context, cmdFlags common.ConsumerCmdFlags) {
+func (apil *TendermintRpcChainListener) Serve(ctx context.Context, cmdFlags common.CmdFlags) {
 	// Guard that the TendermintChainParser instance exists
 	if apil == nil {
 		return

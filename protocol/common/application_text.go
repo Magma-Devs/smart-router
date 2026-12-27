@@ -182,8 +182,14 @@ var applicationTextInMessage = regexp.MustCompile(`(?:^(?:HTTP \d+: )?|,-,)(?:` 
 // applicationText reports whether errorMessage holds an application's own text, which can say
 // anything, the node's words included. The same move as for a revert's reason: such text is
 // kept away from the rows that speak about the node.
+//
+// It looks for the two prefixes before it runs the regular expression, as the CometBFT matchers
+// look for their words (cometBFTInternalErrorWords): the pattern opens with an alternation, which
+// gives Go's regexp no literal prefix to look for, so it tries the pattern from every position of
+// the text. Every text the pattern finds holds one of the two prefixes, so the answer is the same.
 func applicationText(errorMessage string) bool {
-	return applicationTextInMessage.MatchString(errorMessage)
+	return (strings.Contains(errorMessage, abciQueryFailurePrefix) || strings.Contains(errorMessage, contractQueryFailurePrefix)) &&
+		applicationTextInMessage.MatchString(errorMessage)
 }
 
 // IsApplicationText reports whether errorMessage holds an application's own text (applicationText):

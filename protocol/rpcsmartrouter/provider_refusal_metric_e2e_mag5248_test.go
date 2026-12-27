@@ -17,7 +17,7 @@ import (
 
 // refusalMetricRecorder records every smartrouter_provider_refusals_total increment.
 type refusalMetricRecorder struct {
-	metrics.NoOpConsumerMetrics
+	metrics.NoOpMetrics
 	mu       sync.Mutex
 	refusals []string
 }
@@ -64,7 +64,7 @@ func TestJSONRPCRead_AProvidersRefusalIsCountedOnce_MAG5248(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			withFreshRelayHoldoff(t)
 			recorder := &refusalMetricRecorder{}
-			logs, err := metrics.NewRPCConsumerLogs(recorder, nil, nil)
+			logs, err := metrics.NewRPCLogs(recorder, nil, nil)
 			require.NoError(t, err)
 			hits, server, _ := newScoredRefusalTestServer(t, chainParser, logs, tc.reply, refusalReply{http.StatusOK, refusalPeerAnswer})
 

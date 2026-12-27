@@ -23,7 +23,7 @@ import (
 // heldOffStatefulCSM is setupStatefulCSM with a private hold-off registry. Never holdoff.Shared:
 // it is process-wide, so a strike recorded on it would hold the provider off for every later test
 // in this package.
-func heldOffStatefulCSM(t *testing.T, primaries, backups []string) *ConsumerSessionManager {
+func heldOffStatefulCSM(t *testing.T, primaries, backups []string) *SessionManager {
 	t.Helper()
 	csm := setupStatefulCSM(t, primaries, backups)
 	csm.rateLimitHoldoff = holdoff.NewRegistry()
@@ -32,7 +32,7 @@ func heldOffStatefulCSM(t *testing.T, primaries, backups []string) *ConsumerSess
 
 // selectAndRelease runs one GetSessions with the given stateful value, returns the providers it
 // handed sessions for, sorted, and releases them so the next selection starts from the same state.
-func selectAndRelease(t *testing.T, csm *ConsumerSessionManager, stateful uint32) []string {
+func selectAndRelease(t *testing.T, csm *SessionManager, stateful uint32) []string {
 	t.Helper()
 	sessions, err := csm.GetSessions(context.Background(), 1, cuForFirstRequest, NewUsedProviders(nil),
 		servicedBlockNumber, "", nil, stateful, 0, "", "")
@@ -41,7 +41,7 @@ func selectAndRelease(t *testing.T, csm *ConsumerSessionManager, stateful uint32
 	for address, sessionInfo := range sessions {
 		addresses = append(addresses, address)
 		require.NoError(t, csm.OnSessionDone(sessionInfo.Session, servicedBlockNumber, cuForFirstRequest, time.Millisecond,
-			sessionInfo.Session.CalculateExpectedLatency(2*time.Millisecond), 1, len(sessions), uint64(len(sessions)), false, nil))
+			1, len(sessions), uint64(len(sessions)), false, nil))
 	}
 	sort.Strings(addresses)
 	return addresses

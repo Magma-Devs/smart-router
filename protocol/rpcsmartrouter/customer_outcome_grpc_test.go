@@ -226,7 +226,7 @@ func TestCustomerOutcome_AFrameTheWebSocketManagerRefusesIsCountedRefused(t *tes
 	listener, err := chainlib.NewChainListener(ctx, server.listenEndpoint, server, nil, counters.logs, server.chainParser, nil,
 		NewNoOpWSSubscriptionManager("ETH1", spectypes.APIInterfaceJsonRPC))
 	require.NoError(t, err)
-	go listener.Serve(ctx, common.ConsumerCmdFlags{})
+	go listener.Serve(ctx, common.CmdFlags{})
 	t.Cleanup(func() {
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer shutdownCancel()

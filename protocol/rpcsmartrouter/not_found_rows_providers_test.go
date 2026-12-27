@@ -124,7 +124,7 @@ func TestNotFoundRow_SolanaMinus32009IsOneInsideA500Too(t *testing.T) {
 		return server.URL
 	}
 	send, _ := startFailedReplyRouterWithEndpoints(t, failedReplyInterface{
-		name: "Solana -32009 inside a 500", chainID: "SOLANA", apiInterface: spectypes.APIInterfaceJsonRPC, parser: lavaSpecWriteParser("SOLANA", spectypes.APIInterfaceJsonRPC),
+		name: "Solana -32009 inside a 500", chainID: "SOLANA", apiInterface: spectypes.APIInterfaceJsonRPC, parser: bundledSpecWriteParser("SOLANA", spectypes.APIInterfaceJsonRPC),
 		method: http.MethodPost, path: "/", body: solanaGetBlock, jsonRpcShape: true,
 	}, upstream(), upstream(), upstream())
 
@@ -204,7 +204,7 @@ func TestNotFoundRow_ASolanaBatchOfMinus32009IsAskedOfOneMoreProvider(t *testing
 				return server.URL
 			}
 			send, endpoints := startFailedReplyRouterWithEndpoints(t, failedReplyInterface{
-				name: "a Solana batch", chainID: "SOLANA", apiInterface: spectypes.APIInterfaceJsonRPC, parser: lavaSpecWriteParser("SOLANA", spectypes.APIInterfaceJsonRPC),
+				name: "a Solana batch", chainID: "SOLANA", apiInterface: spectypes.APIInterfaceJsonRPC, parser: bundledSpecWriteParser("SOLANA", spectypes.APIInterfaceJsonRPC),
 				method: http.MethodPost, path: "/", body: tc.request, jsonRpcShape: true,
 			}, upstream(), upstream(), upstream())
 
@@ -249,7 +249,7 @@ func TestBitcoindOtherMinus5_KeepsFailingOverInsideA500Too(t *testing.T) {
 				return server.URL
 			}
 			send, _ := startFailedReplyRouterWithEndpoints(t, failedReplyInterface{
-				name: tc.name, chainID: "BTC", apiInterface: spectypes.APIInterfaceJsonRPC, parser: lavaSpecWriteParser("BTC", spectypes.APIInterfaceJsonRPC),
+				name: tc.name, chainID: "BTC", apiInterface: spectypes.APIInterfaceJsonRPC, parser: bundledSpecWriteParser("BTC", spectypes.APIInterfaceJsonRPC),
 				method: http.MethodPost, path: "/", body: tc.request, jsonRpcShape: true,
 			}, upstream(), upstream(), upstream())
 
@@ -315,9 +315,9 @@ func testdataSpecRouter(t *testing.T, chainID string, providers int, answer func
 	chainParser.SetSpec(spec)
 
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: chainID, ApiInterface: spectypes.APIInterfaceJsonRPC}
-	csm := routersession.NewConsumerSessionManager(rpcEndpoint, newScoringSpy(chainID), nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	csm := routersession.NewSessionManager(rpcEndpoint, newScoringSpy(chainID), nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 	hits := &atomic.Int64{}
-	sessions := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	sessions := map[uint64]*routersession.ProviderSessions{}
 	for i := range providers {
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			reply := answer(hits.Add(1))
@@ -329,12 +329,12 @@ func testdataSpecRouter(t *testing.T, chainID string, providers int, answer func
 		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL}, 5, "")
 		require.NoError(t, err)
 		endpoint := &routersession.Endpoint{NetworkAddress: upstream.URL, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
-		provider := routersession.NewConsumerSessionWithProvider(fmt.Sprintf("node-%d", i), []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+		provider := routersession.NewProviderSessions(fmt.Sprintf("node-%d", i), []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
 		sessions[uint64(i)] = provider
 	}
 	require.NoError(t, csm.UpdateAllProviders(1, sessions, nil))
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	return &RPCSmartRouterServer{
 		listenEndpoint:             rpcEndpoint,
