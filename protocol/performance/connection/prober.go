@@ -23,7 +23,7 @@ func NewProber(addrss string) *Prober {
 }
 
 func createConnection(ctx context.Context, address string) (pairingtypes.RelayerClient, *grpc.ClientConn, error) {
-	cswp := routersession.ConsumerSessionsWithProvider{}
+	cswp := routersession.ProviderSessions{}
 	return cswp.ConnectRawClientWithTimeout(ctx, address)
 }
 

@@ -87,7 +87,7 @@ func TestVerificationRetries_ARetryStartsOnTimeWhileAnotherProvidersRetryHangs(t
 			require.NotEmpty(t, schedule.checksOf(reverifyTierStatic, late.Name))
 			if tc.outOfPairing {
 				rig.rpsr.mu.Lock()
-				sessions := map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeReverifySession(steady.Name, 0)}
+				sessions := map[uint64]*routersession.ProviderSessions{0: makeReverifySession(steady.Name, 0)}
 				rig.rpsr.providerSessions[rig.chainKey] = sessions
 				rig.rpsr.failedStaticProviders[rig.chainKey] = []*routersession.RPCStaticProviderEndpoint{hung, late}
 				rig.rpsr.mu.Unlock()
@@ -125,7 +125,7 @@ func TestVerificationRetries_ARetryStartsOnTimeWhileAnotherProvidersRetryHangs(t
 }
 
 // rpsrSessions is the chain's static pairing.
-func (r *pairedRetryRig) rpsrSessions() map[uint64]*routersession.ConsumerSessionsWithProvider {
+func (r *pairedRetryRig) rpsrSessions() map[uint64]*routersession.ProviderSessions {
 	r.rpsr.mu.Lock()
 	defer r.rpsr.mu.Unlock()
 	return r.rpsr.providerSessions[r.chainKey]
@@ -155,7 +155,7 @@ func newOutOfPairingRig(t *testing.T, static, backup []string, validate func(con
 	sm, endpoint := createTestSessionManager("BSC", "jsonrpc")
 	chainKey := endpoint.Key()
 	rpsr.sessionManagers[chainKey] = sm
-	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{0: createTestProviderSession("steady", 1)}
+	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ProviderSessions{0: createTestProviderSession("steady", 1)}
 	failedStatic, failedBackup := bootTestProviders(static...), bootTestProviders(backup...)
 	rpsr.failedStaticProviders[chainKey] = failedStatic
 	if len(failedBackup) > 0 {
@@ -377,7 +377,7 @@ func TestVerificationRetries_TheDarkPassLeavesARetryInFlightAlone(t *testing.T) 
 	waitFor(t, gate.entered, "hung's retry to probe")
 	// steady is demoted: the chain goes dark.
 	rig.rpsr.mu.Lock()
-	rig.rpsr.providerSessions[rig.chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	rig.rpsr.providerSessions[rig.chainKey] = map[uint64]*routersession.ProviderSessions{}
 	rig.rpsr.mu.Unlock()
 	rig.inputs.retries.signal()
 
@@ -537,7 +537,7 @@ func TestVerificationRetries_ABringForwardDuringARetryIsDoneOnceItEnds(t *testin
 func darkRig(t *testing.T, names []string, validate func(context.Context, *routersession.RPCStaticProviderEndpoint, []chainlib.CheckID) error) *outOfPairingRig {
 	t.Helper()
 	rig := newOutOfPairingRig(t, names, nil, validate)
-	rig.rpsr.providerSessions[rig.chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	rig.rpsr.providerSessions[rig.chainKey] = map[uint64]*routersession.ProviderSessions{}
 	return rig
 }
 
@@ -619,7 +619,7 @@ func TestVerificationRetries_ADarkPassKeepsToTheCap(t *testing.T) {
 	require.Eventually(t, func() bool { return started.Load() == 2 }, 2*time.Second, 5*time.Millisecond, "a and b probe")
 	// steady is demoted: the chain goes dark, and its dark pass starts c and d.
 	rig.rpsr.mu.Lock()
-	rig.rpsr.providerSessions[rig.chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	rig.rpsr.providerSessions[rig.chainKey] = map[uint64]*routersession.ProviderSessions{}
 	rig.rpsr.mu.Unlock()
 	rig.inputs.retries.signal()
 	require.Never(t, func() bool { return started.Load() > 2 }, 300*time.Millisecond, 10*time.Millisecond, "c and d wait for a slot")

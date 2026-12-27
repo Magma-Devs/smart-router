@@ -209,9 +209,9 @@ func TestGRPCListener_AStickyRequestWhoseProviderLeftTheConfigIsUnavailable(t *t
 			}
 
 			// The claimed provider leaves the config: the pairing now holds the other one only.
-			remaining := routersession.NewConsumerSessionWithProvider(router.names[kept], []*routersession.Endpoint{router.endpoints[kept]}, 100000, 1, 1)
+			remaining := routersession.NewProviderSessions(router.names[kept], []*routersession.Endpoint{router.endpoints[kept]}, 100000, 1, 1)
 			remaining.StaticProvider = true
-			require.NoError(t, csm.UpdateAllProviders(2, map[uint64]*routersession.ConsumerSessionsWithProvider{0: remaining}, map[uint64]*routersession.ConsumerSessionsWithProvider{}))
+			require.NoError(t, csm.UpdateAllProviders(2, map[uint64]*routersession.ProviderSessions{0: remaining}, map[uint64]*routersession.ProviderSessions{}))
 			csm.SetConfiguredProviderNames([]string{router.names[kept]})
 			before := callsA.Load() + callsB.Load()
 

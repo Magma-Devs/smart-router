@@ -39,7 +39,7 @@ func providerRouterOn(t *testing.T, chainID, apiInterface string) (*RPCSmartRout
 	require.NoError(t, err)
 
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: chainID, ApiInterface: apiInterface}
-	csm := routersession.NewConsumerSessionManager(rpcEndpoint, newScoringSpy(chainID), nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	csm := routersession.NewSessionManager(rpcEndpoint, newScoringSpy(chainID), nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 	hits := &atomic.Int64{}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
@@ -50,11 +50,11 @@ func providerRouterOn(t *testing.T, chainID, apiInterface string) (*RPCSmartRout
 	connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL}, 5, "")
 	require.NoError(t, err)
 	endpoint := &routersession.Endpoint{NetworkAddress: upstream.URL, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
-	provider := routersession.NewConsumerSessionWithProvider("node-a", []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+	provider := routersession.NewProviderSessions("node-a", []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 	provider.StaticProvider = true
-	require.NoError(t, csm.UpdateAllProviders(1, map[uint64]*routersession.ConsumerSessionsWithProvider{0: provider}, nil))
+	require.NoError(t, csm.UpdateAllProviders(1, map[uint64]*routersession.ProviderSessions{0: provider}, nil))
 
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	return &RPCSmartRouterServer{
 		listenEndpoint:             rpcEndpoint,

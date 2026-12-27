@@ -336,10 +336,32 @@ func convertToUTXOResponse(msg *rpcclient.JsonrpcMessage) *rpcclient.BTCResponse
 // pipeline) no longer pay an extra string-conversion allocation per request.
 func addHeadersAndSendBytes(c *fiber.Ctx, metaData []pairingtypes.Metadata, data []byte) error {
 	for _, value := range metaData {
-		c.Set(value.Name, value.Value)
+		c.Set(value.Name, sendableHTTPValue(value.Value))
 	}
 
 	return c.Send(data)
+}
+
+// sendableHTTPValue is value as an HTTP reply header carries it: a value with a control character (a
+// C0 byte, HTAB included, or DEL) goes with each of those bytes, and each "%", percent-encoded, as
+// sendableGrpcValue sends a gRPC one, so the header holds the bytes of one field value. A value
+// without one goes as it is.
+func sendableHTTPValue(value string) string {
+	isControl := func(c byte) bool { return c < 0x20 || c == 0x7f }
+	for i := 0; i < len(value); i++ {
+		if isControl(value[i]) {
+			var b strings.Builder
+			for j := 0; j < len(value); j++ {
+				if c := value[j]; isControl(c) || c == '%' {
+					fmt.Fprintf(&b, "%%%02X", c)
+				} else {
+					b.WriteByte(c)
+				}
+			}
+			return b.String()
+		}
+	}
+	return value
 }
 
 // convertToJsonError returns a JSON-encoded `{"error": errorMsg}` body as raw bytes.
@@ -793,7 +815,7 @@ type chainListenerBase struct {
 	endpoint         *routersession.RPCEndpoint
 	relaySender      RelaySender
 	healthReporter   HealthReporter
-	logger           *metrics.RPCConsumerLogs
+	logger           *metrics.RPCLogs
 	listeningAddress atomic.Pointer[string]
 	gate             serveGate
 }
@@ -865,7 +887,7 @@ func (apil *chainListenerBase) GetListeningAddress() string {
 // The setup used to answer it with 204 before any route ran.
 //
 // options adjust the setup for one listener (listenerAppOption).
-func createAndSetupBaseAppListener(cmdFlags common.ConsumerCmdFlags, healthCheckPath string, healthReporter HealthReporter, servesWebSocketUpgrades bool, options ...listenerAppOption) *fiber.App {
+func createAndSetupBaseAppListener(cmdFlags common.CmdFlags, healthCheckPath string, healthReporter HealthReporter, servesWebSocketUpgrades bool, options ...listenerAppOption) *fiber.App {
 	config := fiber.Config{
 		JSONEncoder: json.Marshal,
 		JSONDecoder: json.Unmarshal,
@@ -962,7 +984,7 @@ type listenerAppOption struct {
 // caller's own origin when listed, and Vary: Origin) and Access-Control-Expose-Headers. A reply the
 // listener writes before its routes run, the REST listener's refusals of what the web framework
 // refused, sets them itself (MAG-5255).
-func setCORSResponseHeaders(c *fiber.Ctx, cmdFlags common.ConsumerCmdFlags) {
+func setCORSResponseHeaders(c *fiber.Ctx, cmdFlags common.CmdFlags) {
 	origin, send, vary := common.CORSAllowOrigin(cmdFlags.OriginFlag, c.Get(fiber.HeaderOrigin))
 	if send {
 		c.Set("Access-Control-Allow-Origin", origin)

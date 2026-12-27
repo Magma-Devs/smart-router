@@ -26,6 +26,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/rand"
+	"github.com/valyala/fasthttp"
 )
 
 // writeUpstream is one upstream of a two-provider write broadcast: what it answers and how long it
@@ -33,7 +34,8 @@ import (
 // with instead. refuse makes it an address whose port refuses every connection, so no byte of a
 // request sent to it leaves the router. overTLS dials its plain-HTTP port over https, so the TLS
 // handshake fails. disabled switches its url off, as the router does after consecutive failures,
-// so selection ejects the provider.
+// so selection ejects the provider. encoding, when "br", sends the body in br with its
+// Content-Encoding (a lone gzip would be inflated by the transport before the router reads it).
 type writeUpstream struct {
 	name        string
 	status      int
@@ -44,6 +46,7 @@ type writeUpstream struct {
 	refuse      bool
 	overTLS     bool
 	disabled    bool
+	encoding    string
 }
 
 // writeInterfaceCase is one api interface's write: the request that is stateful on it, and the parser
@@ -182,10 +185,10 @@ func newWriteServer(t *testing.T, tc writeInterfaceCase, chainParser chainlib.Ch
 	ctx := context.Background()
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: tc.chainID, ApiInterface: tc.apiInterface}
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, tc.chainID)
-	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	csm := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 
-	primaries := map[uint64]*routersession.ConsumerSessionsWithProvider{}
-	var backups map[uint64]*routersession.ConsumerSessionsWithProvider
+	primaries := map[uint64]*routersession.ProviderSessions{}
+	var backups map[uint64]*routersession.ProviderSessions
 	for i, upstreamCfg := range append(append([]writeUpstream{}, primaryUpstreams...), backupUpstreams...) {
 		counter, reply := &hits[i], upstreamCfg
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -203,8 +206,13 @@ func newWriteServer(t *testing.T, tc writeInterfaceCase, chainParser chainlib.Ch
 				status, body = reply.firstStatus, reply.firstBody
 			}
 			w.Header().Set("Content-Type", "application/json")
+			sent := []byte(body)
+			if reply.encoding == "br" {
+				w.Header().Set("Content-Encoding", "br")
+				sent = fasthttp.AppendBrotliBytes(nil, sent)
+			}
 			w.WriteHeader(status)
-			_, _ = w.Write([]byte(body))
+			_, _ = w.Write(sent)
 		}))
 		t.Cleanup(upstream.Close)
 		upstreamURL := upstream.URL
@@ -222,20 +230,20 @@ func newWriteServer(t *testing.T, tc writeInterfaceCase, chainParser chainlib.Ch
 		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: url}, 5, "")
 		require.NoError(t, err)
 		endpoint := &routersession.Endpoint{NetworkAddress: url, Enabled: !upstreamCfg.disabled, DirectConnections: []routersession.DirectRPCConnection{connection}}
-		provider := routersession.NewConsumerSessionWithProvider(upstreamCfg.name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+		provider := routersession.NewProviderSessions(upstreamCfg.name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
 		if i < len(primaryUpstreams) {
 			primaries[uint64(i)] = provider
 			continue
 		}
 		if backups == nil {
-			backups = map[uint64]*routersession.ConsumerSessionsWithProvider{}
+			backups = map[uint64]*routersession.ProviderSessions{}
 		}
 		backups[uint64(i)] = provider
 	}
 	require.NoError(t, csm.UpdateAllProviders(1, primaries, backups))
 
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	return &RPCSmartRouterServer{
 		listenEndpoint:     rpcEndpoint,

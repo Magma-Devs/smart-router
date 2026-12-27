@@ -72,7 +72,7 @@ func outcomeOf(outcome metrics.RequestOutcome) customerOutcome {
 }
 
 // stamp sets the outcome on the request's analytics, which the listener hands to the metrics once
-// the reply is sent (RPCConsumerLogs.AddMetricFor*). The zero outcome stamps nothing.
+// the reply is sent (RPCLogs.AddMetricFor*). The zero outcome stamps nothing.
 func (o customerOutcome) stamp(analytics *metrics.RelayMetrics) {
 	if analytics == nil || o.outcome == "" {
 		return
@@ -305,7 +305,9 @@ func outcomeOfFailedRelay(in relayEndInput, end *relayEnd) customerOutcome {
 // Part I R-K's order (C2 > C3 > C5 and unknown > C4 > C6), which is the answer the client is shown
 // when no node answer was forwarded, and that answer's verdict; answered is false when no upstream
 // answered with one. verdictOf is what each attempt's answer is classified as
-// (upstreamAnswerVerdict).
+// (upstreamAnswerVerdict). An answer whose body the router cannot decode is not one the client is
+// shown (relayEndAttempt.unforwardable): the client got the router's own reply in its place, and it is
+// counted as that reply is (MAG-6466).
 func bestUpstreamAnswerClass(attempts relayEndAttempts, verdictOf func(*relayEndAttempt) *common.RouterError) (best relaycore.AnswerClass, verdict *common.RouterError, answered bool) {
 	rank := map[relaycore.AnswerClass]int{
 		relaycore.AnswerClassRefusesUs:      0,
@@ -317,7 +319,7 @@ func bestUpstreamAnswerClass(attempts relayEndAttempts, verdictOf func(*relayEnd
 	}
 	for i := range attempts {
 		attempt := &attempts[i]
-		if !attempt.transport || attempt.statusCode < 400 {
+		if !attempt.transport || attempt.statusCode < 400 || attempt.unforwardable {
 			continue
 		}
 		attemptVerdict := verdictOf(attempt)
@@ -363,9 +365,9 @@ func chosenUpstreamReply(result *common.RelayResult, attempts relayEndAttempts) 
 // client reply: a caller's mistake in the body decides whatever the status (Part I, "Which decides the
 // class: the status or the body"; R-0.3), and so does a verdict another provider may answer, while a
 // body that would end the relay where its status alone would not keeps the status's verdict
-// (retryVerdict). The attempt's own recorded verdict cannot stand in for it: it is the status's
-// (results manager, ClassifyAttemptError). On any other interface, and for an attempt that kept no
-// body, it is the attempt's own verdict.
+// (retryVerdict). Since MAG-6556 the attempt's recorded verdict is its sender's as well (results
+// manager, ClassifyAttemptError); before, it was the status's. On any other interface, and for an
+// attempt that kept no body, it is the attempt's own verdict.
 func upstreamAnswerVerdict(in relayEndInput, chainID string, attempt *relayEndAttempt) *common.RouterError {
 	if len(attempt.statusBody) == 0 || in.protocolMessage == nil {
 		return attempt.routerError

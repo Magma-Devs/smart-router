@@ -188,6 +188,11 @@ func TestRESTWrite_UnknownOutcomeIsTheRoutersReply(t *testing.T) {
 		// no row reads those words, so no row claims the 500 as the node's answer.
 		{"every copy a JSON 500 that names a missing route", []restCopy{{status: 500, body: `{"message":"route not found"}`}, {status: 500, body: `{"message":"route not found"}`}}},
 		{"every copy a JSON 500 that names a disallowed method", []restCopy{{status: 500, body: `{"message":"method not allowed"}`}, {status: 500, body: `{"message":"method not allowed"}`}}},
+		// A row reads the Cosmos gateway's 500 for bytes that do not decode as the chain's refusal
+		// (MAG-6471), but a write holds it from the node's answer under that 500
+		// (common.RESTWriteAnswerHeldUnderAStatus): read by its status, as before the row, until the
+		// chain's REST write rows read it.
+		{"every copy the Cosmos gateway's 500 for bytes that do not decode", []restCopy{{status: 500, body: cosmosGatewayDecodeRefusal}, {status: 500, body: cosmosGatewayDecodeRefusal}}},
 		{"every copy 502 with a page", []restCopy{{status: 502, body: page, contentType: "text/html"}, {status: 502, body: page, contentType: "text/html"}}},
 		{"every copy 429", []restCopy{{status: 429, body: `{"message":"slow down"}`}, {status: 429, body: `{"message":"slow down"}`}}},
 		{"every copy a bare 404", []restCopy{{status: 404, body: notFound}, {status: 404, body: notFound}}},

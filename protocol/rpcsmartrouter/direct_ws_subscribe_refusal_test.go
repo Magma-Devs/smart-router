@@ -68,6 +68,9 @@ func TestWSNoteSubscribeFailure_ANodesRefusalIsReadByTheRegistry(t *testing.T) {
 		// The router refused the slot itself, so the node is not scored, and nothing is held off:
 		// selection leaves the url out while its pool stays full (refusesSubscription).
 		{name: "every connection of the url taken", chainID: "XRP", err: fmt.Errorf("failed to get WebSocket connection: %w", ErrNoFreeUpstreamConnection)},
+		// The same for an account subscription refused the url's last free connection, which is
+		// left to subscriptions to streams (connectionsLeftFree): the url is not at fault.
+		{name: "the url's last connection kept for streams", chainID: "XRP", err: fmt.Errorf("failed to get WebSocket connection: %w", ErrUpstreamConnectionsKeptFree)},
 		{name: "no answer: the connection failed", err: errors.New("connection refused"), scored: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

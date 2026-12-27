@@ -27,7 +27,7 @@ type requestBodyRoute struct {
 // its own, whose route POST / records what it read.
 func requestBodyDecodeApp(t *testing.T, options ...listenerAppOption) (*fiber.App, *requestBodyRoute) {
 	t.Helper()
-	app := createAndSetupBaseAppListener(common.ConsumerCmdFlags{}, "/health", alwaysHealthyReporter{}, false, options...)
+	app := createAndSetupBaseAppListener(common.CmdFlags{}, "/health", alwaysHealthyReporter{}, false, options...)
 	route := &requestBodyRoute{}
 	app.Post("/", func(c *fiber.Ctx) error {
 		route.called = true

@@ -87,6 +87,21 @@ func TestRelayEndCrossValidation_AServedRelayHasNoReason(t *testing.T) {
 	require.Equal(t, common.CrossValidationReasonNoAgreement, failed.reason)
 }
 
+// contained is the served result's: a round agreed by containment says so, and a failed round
+// never does, whatever its result carries.
+func TestRelayEndCrossValidation_ContainedIsTheServedResults(t *testing.T) {
+	processor := crossValidationRound(t, crossValidationHeaders("2", "2"), nil)
+	answers := []common.RelayResult{answerOf("p1", `{"result":{"a":"0x1"}}`), answerOf("p2", `{"result":{"a":"0x1","b":"0x2"}}`)}
+	consensus := &common.RelayResult{CrossValidation: 2, CrossValidationContained: true}
+
+	served := relayEndCrossValidationOf(processor, consensus, answers, nil, 2, false)
+	require.True(t, served.contained)
+	require.Equal(t, 1, served.mostAgreeing, "most_agreeing counts one response hash")
+
+	require.False(t, relayEndCrossValidationOf(processor, consensus, answers, nil, 2, true).contained)
+	require.False(t, relayEndCrossValidationOf(processor, &common.RelayResult{CrossValidation: 2}, answers, nil, 2, false).contained)
+}
+
 // A relay that ends without its round failing, as when the client leaves while the providers are
 // still out, has no reason: neither its result nor its processor carries one.
 func TestRelayEndCrossValidation_ARoundThatDidNotFailHasNoReason(t *testing.T) {
@@ -154,8 +169,8 @@ func TestRelayEndCrossValidation_AskedIsZeroWhenTheGroupGuardRefuses(t *testing.
 	read := captureRelayEnds(t)
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC}
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "ETH1")
-	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
-	providers := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	csm := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	providers := map[uint64]*routersession.ProviderSessions{}
 	for i, upstream := range []struct {
 		name, group string
 		tip         int64
@@ -177,7 +192,7 @@ func TestRelayEndCrossValidation_AskedIsZeroWhenTheGroupGuardRefuses(t *testing.
 		},
 	}}})
 	require.NoError(t, err)
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	server := &RPCSmartRouterServer{
 		listenEndpoint:          rpcEndpoint,

@@ -632,7 +632,23 @@ func (s *Store) SetEntry(ctx context.Context, key string, env *core.Envelope, tt
 	if ttl < 0 {
 		ttl = 0
 	}
-	return s.write.Set(ctx, s.key(key), data, ttl).Err()
+	if err := s.write.Set(ctx, s.key(key), data, ttl).Err(); err != nil {
+		return err
+	}
+	if size, ok := ctx.Value(storedSizeKey{}).(*int); ok {
+		*size = len(data)
+	}
+	return nil
+}
+
+type storedSizeKey struct{}
+
+// WithStoredSize returns a context under which SetEntry writes, into size, the bytes of the value it
+// stored: the encoded envelope, which is what the backend holds for the entry. size is left as it
+// was when the write fails. It lets the caller that knows the entry's body size and store count the
+// two side by side without the store interface carrying a size.
+func WithStoredSize(ctx context.Context, size *int) context.Context {
+	return context.WithValue(ctx, storedSizeKey{}, size)
 }
 
 // ---------------------------------------------------------------------------

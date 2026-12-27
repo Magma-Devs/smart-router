@@ -843,15 +843,15 @@ func TestTipVotes_AHeldURLDoesNotVote(t *testing.T) {
 	const held, verified = "grpc://held.example:9090", "grpc://verified.example:9090"
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: "GRPCHELD", ApiInterface: "grpc"}
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "GRPCHELD")
-	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	csm := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 	install := func(epoch uint64, heldReason bool) {
 		heldEndpoint := &routersession.Endpoint{NetworkAddress: held, Enabled: true}
 		if heldReason {
 			require.True(t, heldEndpoint.AddStateReason(routersession.EndpointDisableVerificationInconclusive, time.Now(), 0))
 		}
-		providers := map[uint64]*routersession.ConsumerSessionsWithProvider{
-			0: routersession.NewConsumerSessionWithProvider("held", []*routersession.Endpoint{heldEndpoint}, 100000, epoch, 1),
-			1: routersession.NewConsumerSessionWithProvider("verified", []*routersession.Endpoint{{NetworkAddress: verified, Enabled: true}}, 100000, epoch, 1),
+		providers := map[uint64]*routersession.ProviderSessions{
+			0: routersession.NewProviderSessions("held", []*routersession.Endpoint{heldEndpoint}, 100000, epoch, 1),
+			1: routersession.NewProviderSessions("verified", []*routersession.Endpoint{{NetworkAddress: verified, Enabled: true}}, 100000, epoch, 1),
 		}
 		require.NoError(t, csm.UpdateAllProviders(epoch, providers, nil))
 	}
@@ -902,7 +902,7 @@ func TestTipVotes_AURLWithAnEntryWhoseChecksRanVotes(t *testing.T) {
 	const url = "grpc://node.example:9090"
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: "GRPCHELD", ApiInterface: "grpc"}
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "GRPCHELD")
-	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	csm := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 	install := func(epoch uint64, plainHeld bool) {
 		held := func(endpoint *routersession.Endpoint) *routersession.Endpoint {
 			require.True(t, endpoint.AddStateReason(routersession.EndpointDisableVerificationInconclusive, time.Now(), 0))
@@ -913,8 +913,8 @@ func TestTipVotes_AURLWithAnEntryWhoseChecksRanVotes(t *testing.T) {
 			plain = held(plain)
 		}
 		archive := held(&routersession.Endpoint{NetworkAddress: url, Enabled: true})
-		providers := map[uint64]*routersession.ConsumerSessionsWithProvider{
-			0: routersession.NewConsumerSessionWithProvider("only", []*routersession.Endpoint{plain, archive}, 100000, epoch, 1),
+		providers := map[uint64]*routersession.ProviderSessions{
+			0: routersession.NewProviderSessions("only", []*routersession.Endpoint{plain, archive}, 100000, epoch, 1),
 		}
 		require.NoError(t, csm.UpdateAllProviders(epoch, providers, nil))
 	}

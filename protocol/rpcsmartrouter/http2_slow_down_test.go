@@ -84,7 +84,7 @@ func (c *slowDownConnection) GetNodeUrl() *common.NodeUrl { return &c.nodeURL }
 type slowDownRouter struct {
 	server      *RPCSmartRouterServer
 	connections []*slowDownConnection
-	primaries   []*routersession.ConsumerSessionsWithProvider
+	primaries   []*routersession.ProviderSessions
 	backupHits  *atomic.Int64
 }
 
@@ -92,14 +92,14 @@ func newSlowDownRouter(t *testing.T, tc writeInterfaceCase, chainParser chainlib
 	t.Helper()
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: tc.chainID, ApiInterface: tc.apiInterface}
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, tc.chainID)
-	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	csm := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 	router := &slowDownRouter{backupHits: &atomic.Int64{}}
 
-	primaryTier := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	primaryTier := map[uint64]*routersession.ProviderSessions{}
 	for i := range primaries {
 		connection := &slowDownConnection{nodeURL: common.NodeUrl{Url: fmt.Sprintf("https://slow-down-%d.example", i)}, err: slowDown}
 		endpoint := &routersession.Endpoint{NetworkAddress: connection.nodeURL.Url, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
-		provider := routersession.NewConsumerSessionWithProvider(fmt.Sprintf("slow-down-%d", i), []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+		provider := routersession.NewProviderSessions(fmt.Sprintf("slow-down-%d", i), []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
 		primaryTier[uint64(i)] = provider
 		router.connections = append(router.connections, connection)
@@ -116,11 +116,11 @@ func newSlowDownRouter(t *testing.T, tc writeInterfaceCase, chainParser chainlib
 	connection, err := routersession.NewDirectRPCConnection(context.Background(), common.NodeUrl{Url: backup.URL + tc.nodeURLPath}, 5, "")
 	require.NoError(t, err)
 	endpoint := &routersession.Endpoint{NetworkAddress: backup.URL + tc.nodeURLPath, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
-	backupProvider := routersession.NewConsumerSessionWithProvider("backup", []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+	backupProvider := routersession.NewProviderSessions("backup", []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 	backupProvider.StaticProvider = true
-	require.NoError(t, csm.UpdateAllProviders(1, primaryTier, map[uint64]*routersession.ConsumerSessionsWithProvider{uint64(primaries): backupProvider}))
+	require.NoError(t, csm.UpdateAllProviders(1, primaryTier, map[uint64]*routersession.ProviderSessions{uint64(primaries): backupProvider}))
 
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	router.server = &RPCSmartRouterServer{
 		listenEndpoint:     rpcEndpoint,

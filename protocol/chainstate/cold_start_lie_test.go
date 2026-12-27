@@ -221,6 +221,36 @@ func TestSetLatestBlock_ProvisionalOnlyWhenNothingCheckedTheBlock(t *testing.T) 
 	require.False(t, cs.provisional, "an advance under the baseline's guard was checked")
 }
 
+// TestGetCheckedLatestBlock_NoTipWhileProvisionalOrStale (MAG-4632): the reader that takes the tip as
+// proof against a url gets none while the tip is provisional, though every other reader has it, and
+// gets it once an advance inside the guard has checked it. A stale tip is no tip for it either. The
+// debug snapshot shows which of the two it is.
+func TestGetCheckedLatestBlock_NoTipWhileProvisionalOrStale(t *testing.T) {
+	cs, clk := newTestState(t) // OutlierThreshold 100, TTL 10 s
+	_, ok := cs.GetCheckedLatestBlock()
+	require.False(t, ok, "no tip yet")
+
+	cs.SetLatestBlock(1000)
+	tip, ok := cs.GetLatestBlock()
+	require.True(t, ok)
+	require.Equal(t, int64(1000), tip)
+	_, ok = cs.GetCheckedLatestBlock()
+	require.False(t, ok, "the first observation had nothing to be checked against")
+	require.True(t, cs.DebugSnapshot().Provisional)
+
+	cs.SetLatestBlock(1050)
+	tip, ok = cs.GetCheckedLatestBlock()
+	require.True(t, ok, "an advance inside the fresh tip's guard was checked")
+	require.Equal(t, int64(1050), tip)
+	require.False(t, cs.DebugSnapshot().Provisional)
+
+	clk.advance(11 * time.Second)
+	_, ok = cs.GetCheckedLatestBlock()
+	require.False(t, ok, "a checked tip that went stale is no tip")
+	require.False(t, cs.DebugSnapshot().Provisional, "stale, not provisional: TipFresh says so")
+	require.False(t, cs.DebugSnapshot().TipFresh)
+}
+
 // TestRecompute_AMajorityEndsAProvisionalTip: a fresh majority that agrees with the tip has checked it,
 // even when it leaves the tip where it is. A url far below that tip and moving forward is a url that lags,
 // so it must not take the tip down, nor be reported as a regression.

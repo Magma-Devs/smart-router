@@ -52,7 +52,7 @@ func TestCleanupStaleTrackers_DeletesTheRemovedURLsSeries(t *testing.T) {
 		endpointChainTrackerManager: m,
 		smartRouterEndpointMetrics:  mm,
 	}
-	sessions := map[uint64]*routersession.ConsumerSessionsWithProvider{
+	sessions := map[uint64]*routersession.ProviderSessions{
 		0: {PublicAddress: provider, Endpoints: []*routersession.Endpoint{keptEp}},
 	}
 	(&RPCSmartRouter{}).cleanupStaleTrackers("ETH1-jsonrpc", rpcss, sessions, nil)
@@ -77,7 +77,7 @@ func TestOlderPairingCleanupKeepsRecoveredTracker(t *testing.T) {
 	session := makeReverifySession("recovered", 1)
 	r.mu.Lock()
 	older, e1 := r.commitPairingLocked(key, 1, nil, nil, nil)
-	newer, e2 := r.commitPairingLocked(key, 1, map[uint64]*routersession.ConsumerSessionsWithProvider{0: session}, nil, nil)
+	newer, e2 := r.commitPairingLocked(key, 1, map[uint64]*routersession.ProviderSessions{0: session}, nil, nil)
 	r.mu.Unlock()
 	require.NoError(t, e1)
 	require.NoError(t, e2)

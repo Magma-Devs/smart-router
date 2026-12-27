@@ -594,7 +594,7 @@ func TestStateMachine_SendsNoFurtherCopyWhenTheRelayPathSentNone(t *testing.T) {
 	t.Run("a deciding attempt that was not sent is not waited for", func(t *testing.T) {
 		usedProviders := routersession.NewUsedProviders(nil)
 		sm, tasks, checker := startForDeclines(t, &halfSecondWindowSender{stubRelaySender{t: t}}, &limitPolicy{atLimit: true}, usedProviders, nil)
-		usedProviders.AddUsed(routersession.ConsumerSessionsMap{"provider@still-out": &routersession.SessionInfo{}}, nil)
+		usedProviders.AddUsed(routersession.SessionsMap{"provider@still-out": &routersession.SessionInfo{}}, nil)
 		sm.UpdateBatch(nil)           // the first attempt went out, and is still out
 		checker.results <- struct{}{} // another came back at the limits: the deciding attempt
 		deciding := <-tasks
@@ -607,7 +607,7 @@ func TestStateMachine_SendsNoFurtherCopyWhenTheRelayPathSentNone(t *testing.T) {
 	t.Run("a copy still out keeps the request waiting until the budget ends", func(t *testing.T) {
 		usedProviders := routersession.NewUsedProviders(nil)
 		sm, tasks, _ := startForDeclines(t, &shortBudgetSender{stubRelaySender{t: t}}, &limitPolicy{}, usedProviders, nil)
-		usedProviders.AddUsed(routersession.ConsumerSessionsMap{"provider@still-out": &routersession.SessionInfo{}}, nil)
+		usedProviders.AddUsed(routersession.SessionsMap{"provider@still-out": &routersession.SessionInfo{}}, nil)
 		sm.UpdateBatch(nil)             // the first attempt went out, and is still out
 		sm.UpdateBatch(ErrNoWindowLeft) // a later copy was not sent
 		_, asked := nextWithin(tasks, 300*time.Millisecond)

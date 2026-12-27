@@ -32,9 +32,9 @@ func TestURLLendRank(t *testing.T) {
 	}
 	headStalled := stalled("https://stalled.example.com")
 
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	csm.lock.Lock()
-	csm.pairing = map[string]*ConsumerSessionsWithProvider{
+	csm.pairing = map[string]*ProviderSessions{
 		"primary-1": {PublicAddress: "primary-1", Endpoints: []*Endpoint{
 			endpoint("https://usable.example.com", true),
 			endpoint("https://switched-off.example.com", false),
@@ -70,7 +70,7 @@ func TestURLLendRank(t *testing.T) {
 			endpoint("wss://ws-only.example.com", true),
 		}},
 	}
-	csm.backupProviders = map[string]*ConsumerSessionsWithProvider{
+	csm.backupProviders = map[string]*ProviderSessions{
 		"backup-1": {PublicAddress: "backup-1", Endpoints: []*Endpoint{
 			endpoint("https://backup-usable.example.com", true),
 			endpoint("https://backup-switched-off.example.com", false),

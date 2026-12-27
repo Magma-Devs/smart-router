@@ -167,6 +167,8 @@ type UpstreamWSPool struct {
 	*connPool[*UpstreamWSConnection]
 	nodeUrl     *common.NodeUrl
 	dialTimeout time.Duration // bounds one dial whatever the caller's context allows
+	// observer is told about the connections the pool opens; nil for none.
+	observer common.UpstreamConnObserver
 }
 
 // wsReconnectPolicy keeps the WebSocket pool's reconnect as it was before the two pools
@@ -211,7 +213,7 @@ func NewUpstreamWSPoolWithConfig(nodeUrl *common.NodeUrl, config *WebsocketConfi
 func (p *UpstreamWSPool) dial(ctx context.Context) (*UpstreamWSConnection, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, p.dialTimeout)
 	defer cancel()
-	return newUpstreamWSConnection(dialCtx, p.nodeUrl, p.logName)
+	return newUpstreamWSConnection(common.WithUpstreamConnObserver(dialCtx, p.observer), p.nodeUrl, p.logName)
 }
 
 // ReserveConnectionForSubscription returns the best connection for a new subscription and
@@ -223,6 +225,13 @@ func (p *UpstreamWSPool) dial(ctx context.Context) (*UpstreamWSConnection, error
 // itself fails.
 func (p *UpstreamWSPool) ReserveConnectionForSubscription(ctx context.Context) (*UpstreamWSConnection, error) {
 	return p.take(ctx, true)
+}
+
+// ReserveConnectionLeaving is ReserveConnectionForSubscription for a subscription that must leave
+// free places of an exclusive pool free once it holds its own: refused with
+// ErrUpstreamConnectionsKeptFree when no more than those are left. A shared pool ignores free.
+func (p *UpstreamWSPool) ReserveConnectionLeaving(ctx context.Context, free int) (*UpstreamWSConnection, error) {
+	return p.takeLeaving(ctx, free)
 }
 
 // ReserveReplacementConnection is ReserveConnectionForSubscription for a subscription that holds

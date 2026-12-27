@@ -7,8 +7,9 @@ import (
 	types "github.com/magma-Devs/smart-router/types/spec"
 )
 
-// The reasons a spec source fails as a whole (PRD §5.6). The router then boots on the specs its
-// image bundles and counts smartrouter_spec_source_fallback_total{reason} (MAG-5601).
+// The reasons a spec source fails as a whole (PRD §5.6). A router with a bundle then boots on it and
+// counts smartrouter_spec_source_fallback_total{reason} (MAG-5601); one without, as the released
+// image runs, stops.
 const (
 	// ReasonHostUnreachable: no answer from the host (connection refused, DNS, timeout), an HTTP
 	// status other than 404, or a body the host stopped sending partway. The router also counts a

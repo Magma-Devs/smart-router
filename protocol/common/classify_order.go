@@ -136,11 +136,41 @@ func ClassifyInOrderIn(policy *spectypes.ErrorsSection, scope ChainScope, record
 		return Verdict{Stage: StageCosmosRefusal, RouterError: routerError}
 	}
 	if policy != nil {
-		if row, ok := MatchErrorRow(policy.Rows, record, ctx.Method, ctx.IsWrite); ok {
+		if row, ok := matchSpecRow(policy, nil, record, ctx); ok {
 			return specRowVerdict(StageSpecRow, row)
 		}
 	}
 	return Verdict{Stage: StageRouterRows, RouterError: ClassifyRecordIn(scope, record)}
+}
+
+// matchSpecRow is step 4.2: the first of the section's spec rows that reads record, a reply to the
+// request ctx describes. An application's own text (applicationText: a failed abci_query's log, a
+// failed contract query's text) can say anything, the node's words included, so a row whose verdict
+// says something about the node (speaksForTheNode: a strike or a hold-off) is not applied to it, as
+// the router's own rows are not (ClassifyError, familyStageVerdict). A row about the request or the
+// chain still is. A row's verdict is the one the chain's policy gives it (ChainErrorPolicy.VerdictOf):
+// verdictOf is the caller's policy's, and nil asks the policy the section makes.
+func matchSpecRow(section *spectypes.ErrorsSection, verdictOf func(*spectypes.ErrorRow) *RouterError, record ErrorRecord, ctx ReplyContext) (*spectypes.ErrorRow, bool) {
+	rows := section.Rows
+	if _, _, message := routerRowInputs(record); applicationText(message) {
+		if verdictOf == nil {
+			verdictOf = NewChainErrorPolicy("", section, false).VerdictOf
+		}
+		rows = rowsNotSpeakingForTheNode(rows, verdictOf)
+	}
+	return MatchErrorRow(rows, record, ctx.Method, ctx.IsWrite)
+}
+
+// rowsNotSpeakingForTheNode are the rows whose verdict (verdictOf) says nothing about the node
+// (speaksForTheNode).
+func rowsNotSpeakingForTheNode(rows []*spectypes.ErrorRow, verdictOf func(*spectypes.ErrorRow) *RouterError) []*spectypes.ErrorRow {
+	kept := make([]*spectypes.ErrorRow, 0, len(rows))
+	for _, row := range rows {
+		if row != nil && !speaksForTheNode(verdictOf(row)) {
+			kept = append(kept, row)
+		}
+	}
+	return kept
 }
 
 // ClassifyPrefix is §3.2 steps 1 to 3 alone: ok is false when the prefix leaves the reply to the

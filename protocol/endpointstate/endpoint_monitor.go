@@ -62,8 +62,8 @@ const (
 	EndpointChainTrackerStopped       EndpointChainTrackerState = "stopped"
 	// EndpointChainTrackerNotTrackedByDesign is the state of a url that has no tracker on
 	// purpose: its add-on-only or explicit subscription-only collection has no way
-	// to read the head, or its methods list leaves out the method the head is read with.
-	// See EndpointMonitor.untracked.
+	// to read the head, its internal path's collections declare none of their own, or its
+	// methods list leaves out the method the head is read with. See EndpointMonitor.untracked.
 	EndpointChainTrackerNotTrackedByDesign EndpointChainTrackerState = "not_tracked_by_design"
 )
 
@@ -97,7 +97,9 @@ type EndpointMonitor struct {
 	// fixed unary head request is outside its subscription-only surface (MAG-5934).
 	// So is a url whose `methods` list leaves out the method the head is read with, while another
 	// url of its provider entry reads the head: the router sends such a url only the methods the
-	// list names, and the entry's head comes from that url (MAG-5861).
+	// list names, and the entry's head comes from that url (MAG-5861). And a url on an internal
+	// path whose collections declare no head while another path's do (Avalanche's /C/avax, P and
+	// X): the head request it would borrow is a method of that other path (MAG-6533).
 	// The decision (and its one log line) happens once per url instead of once per relay. Guarded by mu;
 	// a url is in at most one of trackers and untracked.
 	//
@@ -108,6 +110,11 @@ type EndpointMonitor struct {
 	// The value is the set of endpoint shapes (headlessShape) already found to have no head on
 	// the url, so a repeated call for the same endpoint costs no spec lookup.
 	untracked map[string]map[string]struct{}
+
+	// slowPolled holds the WebSocket urls polled every WebSocketPollInterval, since another url of
+	// their provider reads the head (ws_poll.go). ReviewWebSocketPolls replaces the whole set; the
+	// trackers, the probe loop and the consensus tick read it without a lock.
+	slowPolled atomic.Pointer[map[string]struct{}]
 
 	// Per-endpoint observation records (MAG-2158 / Topic A): the side-effect-free
 	// telemetry the probing layer (Topic D) and the per-chain ChainState (Topic C)
@@ -143,12 +150,12 @@ type EndpointMonitor struct {
 	averageBlockTime time.Duration
 	// flatPollInterval is the FIXED dedicated-poll cadence handed to every tracker this
 	// monitor creates (chaintracker.ChainTrackerConfig.FlatPollInterval):
-	// averageBlockTime/divisor, resolved ONCE at construction from the operator's
-	// PollIntervalDivisor. See poll_cadence.go for the knob and the bounds on it.
+	// averageBlockTime/divisor, never under MinPollInterval, resolved ONCE at construction from
+	// the operator's PollIntervalDivisor. See poll_cadence.go for the knob and the bounds on it.
 	flatPollInterval time.Duration
 	// stallCycles is how many tracker cycles without a new highest block mark an endpoint
-	// head-stalled (MAG-3986). Computed once at construction from the same validated divisor that
-	// produced flatPollInterval (stallCyclesFor), so it is never re-derived from the rounded interval.
+	// head-stalled (MAG-3986). Computed once at construction from the same block time and validated
+	// divisor that produced flatPollInterval (stallCyclesFor), never from the rounded interval.
 	stallCycles int
 	// tipStaleAfter is the per-endpoint tip staleness horizon (T4/C-D): the shared
 	// chainstate.StalenessWindow, derived once and passed to every endpointtip.Store.Set to
@@ -200,6 +207,9 @@ type EndpointMonitor struct {
 	wakeDone chan struct{}
 	// wakeBursts counts the wake bursts started, one per idle period a relay ended.
 	wakeBursts atomic.Uint64
+
+	// park is the state of parked backups (park.go); its after is 0 when parking is off.
+	park parkState
 
 	// Callbacks for events (optional)
 	onFork       func(endpointURL string, blockNum int64)
@@ -276,6 +286,14 @@ type EndpointChainTrackerConfig struct {
 	// the normal cadence is raised to it. See IdlePollIntervalFlagName.
 	IdlePollInterval time.Duration
 
+	// ParkBackupsAfter parks a backup whose provider has gone unused this long (park.go): its urls
+	// are polled once per ParkPollInterval until a request uses it. 0 = off (the default); below
+	// MinIdleAfter reverts to off with a warning. See ParkBackupsAfterFlagName.
+	ParkBackupsAfter time.Duration
+	// ParkPollInterval is the heartbeat of a parked backup. 0 = DefaultParkPollInterval; a value
+	// below the normal cadence is raised to it.
+	ParkPollInterval time.Duration
+
 	// Optional callbacks
 	OnFork       func(endpointURL string, blockNum int64)
 	OnNewBlock   func(endpointURL string, fromBlock, toBlock int64)
@@ -311,7 +329,7 @@ type EndpointChainTrackerConfig struct {
 	PeerObservations PeerObservationStore
 
 	// OnGateSkip, if set, is invoked once per poll cycle the traffic gate suppressed, with
-	// the source ("relay" or "peer"). Backs rpc_endpoint_tracker_gate_skips_total.
+	// the source (metrics.TrackerGateSkipSource*). Backs rpc_endpoint_tracker_gate_skips_total.
 	OnGateSkip func(endpointURL, source string)
 
 	// OnGateError, if set, is invoked on every failed fleet-store call, with the operation
@@ -368,6 +386,7 @@ func NewEndpointMonitor(ctx context.Context, config EndpointChainTrackerConfig) 
 	warnIfCadenceOutrunsStaleness(chaintracker.HealthyPollInterval(flatPollInterval), avgBlockTime, config.ChainID, config.ApiInterface)
 	// Idle mode knobs (idle.go), validated once per chain like the cadence above.
 	idleAfter, idlePollInterval := resolveIdleConfig(config.IdleAfter, config.IdlePollInterval, flatPollInterval, config.ChainID, config.ApiInterface)
+	parkAfter, parkPollInterval := resolveParkConfig(config.ParkBackupsAfter, config.ParkPollInterval, flatPollInterval, config.ChainID, config.ApiInterface)
 
 	ctxWithCancel, cancel := context.WithCancel(ctx)
 
@@ -386,7 +405,7 @@ func NewEndpointMonitor(ctx context.Context, config EndpointChainTrackerConfig) 
 		apiInterface:      config.ApiInterface,
 		averageBlockTime:  avgBlockTime,
 		flatPollInterval:  flatPollInterval,
-		stallCycles:       stallCyclesFor(pollDivisor),
+		stallCycles:       stallCyclesFor(avgBlockTime, pollDivisor),
 		tipStaleAfter:     chainstate.StalenessWindow(avgBlockTime),
 		blocksToSave:      blocksToSave,
 		retryMinDelay:     defaultTrackerStartRetryMin,
@@ -414,6 +433,15 @@ func NewEndpointMonitor(ctx context.Context, config EndpointChainTrackerConfig) 
 	// A new process starts "active": it may go idle only after a full idle window with no
 	// client relay, so a rollout never boots straight into paused polls.
 	manager.lastClientRelayNanos.Store(time.Now().UnixNano())
+	manager.park.after, manager.park.pollInterval = parkAfter, parkPollInterval
+	if parkAfter > 0 {
+		utils.FormatInfo("parking of quiet backups enabled: a backup nobody uses is polled on a slow heartbeat, and polled again before the request that picks it",
+			utils.LogAttr("chainID", config.ChainID),
+			utils.LogAttr("apiInterface", config.ApiInterface),
+			utils.LogAttr("parkBackupsAfter", parkAfter),
+			utils.LogAttr("parkPollInterval", parkPollInterval),
+		)
+	}
 	if idleAfter > 0 {
 		utils.FormatInfo("chain tracker idle mode enabled: polls pause after a quiet window and resume on the next client relay",
 			utils.LogAttr("chainID", config.ChainID),
@@ -464,6 +492,8 @@ func NewEndpointMonitor(ctx context.Context, config EndpointChainTrackerConfig) 
 		utils.LogAttr("pollInterval", chaintracker.HealthyPollInterval(flatPollInterval)),
 		utils.LogAttr("flatPollInterval", flatPollInterval),
 		utils.LogAttr("overridden", pollDivisor != DefaultPollDivisor),
+		// The block time and divisor alone ask for a shorter interval than MinPollInterval.
+		utils.LogAttr("floored", float64(avgBlockTime)/pollDivisor < float64(MinPollInterval)),
 	)
 
 	return manager
@@ -544,6 +574,7 @@ func (m *EndpointMonitor) GetOrCreateTracker(
 				utils.LogAttr("chainID", m.chainID),
 				utils.LogAttr("apiInterface", m.apiInterface),
 				utils.LogAttr("addons", sortedAddons(endpoint)),
+				utils.LogAttr("internalPath", endpoint.InternalPath),
 			)
 		}
 		return nil, nil
@@ -622,6 +653,8 @@ func (m *EndpointMonitor) GetOrCreateTracker(
 		// tracker's only cadence: the global tracker that once ran an adaptive one went with
 		// MAG-2160 / Topic C, and the adaptive scheduler itself with MAG-4398.
 		FlatPollInterval: m.flatPollInterval,
+		// A WebSocket url beside a url that reads the head is polled more slowly (ws_poll.go).
+		PollIntervalFloor: func() time.Duration { return m.pollIntervalFloor(endpointURL) },
 		// Rate-limit hold-off keys: the relay path's provider name (read only) and this url,
 		// which the tracker's own 429s are recorded under (MAG-4165).
 		RateLimitProvider: holdoff.ProviderKey(m.chainID, m.apiInterface, providerName),
@@ -650,11 +683,15 @@ func (m *EndpointMonitor) GetOrCreateTracker(
 			return false
 		},
 	}
-	// Idle gate (idle.go): consulted before the traffic gate, unbounded, bypassed by PollNow.
-	// Wired only when idle mode is on so an unconfigured tracker pays nothing per tick.
-	if m.idleAfter > 0 {
+	// Idle gate (idle.go) and park gate (park.go): consulted before the traffic gate, unbounded,
+	// bypassed by PollNow. Wired only when one of them is on, so an unconfigured tracker pays
+	// nothing per tick. An idle chain is idle mode's to pace, parked backups included.
+	if m.idleAfter > 0 || m.ParkingEnabled() {
 		config.IdleGate = func(now time.Time, sinceLastRealPoll time.Duration) bool {
-			return m.idleGate(endpointURL, now, sinceLastRealPoll)
+			if m.IsIdle(now) {
+				return m.idleGate(endpointURL, now, sinceLastRealPoll)
+			}
+			return m.parkGate(endpointURL, now, sinceLastRealPoll)
 		}
 	}
 
@@ -735,12 +772,13 @@ func (m *EndpointMonitor) GetOrCreateTracker(
 }
 
 // hasNoHeadByDesign reports whether a url must not get a tracker: it serves only its add-on
-// collections (standalone-addons) and none of them declares GET_BLOCKNUM. It asks the same
-// lookup the poller would (EndpointPoller.FetchLatestBlockNum), so the answer is exactly
+// collections (standalone-addons) and none of them declares GET_BLOCKNUM, or it is pinned to an
+// internal path whose head request would be another path's (headOnlyAtAnotherPath). It asks the
+// same lookup the poller would (EndpointPoller.FetchLatestBlockNum), so the answer is exactly
 // "this url's tracker could never start".
 //
-// Narrow on purpose. A url that serves the base collection and finds no GET_BLOCKNUM is a
-// broken spec, not a design, and keeps failing loudly through the tracker's start. A chain
+// Narrow on purpose. A url that serves the base collection and finds no GET_BLOCKNUM anywhere is
+// a broken spec, not a design, and keeps failing loudly through the tracker's start. A chain
 // with a custom wrapper (Solana) does not read the head through the directive at all, so the
 // directive's absence says nothing about an ordinary RPC url. An explicit WS-ONLY
 // connection is different: its subscription ingredient can exclude that unary request.
@@ -761,13 +799,27 @@ func (m *EndpointMonitor) hasNoHeadByDesign(endpoint *routersession.Endpoint) bo
 		}
 	}
 	if endpoint.ServesBaseCollection() {
-		return false
+		return m.headOnlyAtAnotherPath(endpoint)
 	}
 	if !chaintracker.PollsHeadBySpecDirective(m.chainID) {
 		return false
 	}
 	_, _, ok := m.chainParser.GetParsingByTagForCollection(spectypes.FUNCTION_TAG_GET_BLOCKNUM, sortedAddons(endpoint), endpoint.InternalPath, false)
 	return !ok
+}
+
+// headOnlyAtAnotherPath reports whether a url on one of the spec's internal paths would be polled
+// with another path's head request: nothing it serves at its path declares GET_BLOCKNUM, so the
+// lookup falls back to a collection elsewhere (Avalanche's /C/avax gets /C/rpc's eth_blockNumber).
+// A path the spec does not list, a spec with no head request, or a root-serving path keeps it.
+func (m *EndpointMonitor) headOnlyAtAnotherPath(endpoint *routersession.Endpoint) bool {
+	if endpoint.InternalPath == "" || !chaintracker.PollsHeadBySpecDirective(m.chainID) ||
+		!m.chainParser.IsInternalPathEnabled(endpoint.InternalPath, m.apiInterface, "") ||
+		m.chainParser.ServesRootCollection(endpoint.InternalPath) {
+		return false
+	}
+	_, collection, ok := m.chainParser.GetParsingByTagForCollection(spectypes.FUNCTION_TAG_GET_BLOCKNUM, sortedAddons(endpoint), endpoint.InternalPath, true)
+	return ok && collection != nil && collection.CollectionData.InternalPath != endpoint.InternalPath
 }
 
 // headMethodLeftOut is the method the url's tracker would read the head with, when the url's

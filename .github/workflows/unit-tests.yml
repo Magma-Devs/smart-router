@@ -4,7 +4,8 @@ name: Unit Tests
 # and the wizard under tools/wizard. "Build and Test" (smartrouter.yml) only
 # builds the binaries and the image, so without this job a change that breaks
 # an existing test, or stops a test package compiling, merges green. The
-# unit-tests-race leg runs the same tests under the race detector.
+# unit-tests-race legs (three parts, one runner each) run the same tests under
+# the race detector.
 #
 # The job uploads no artifacts. The test job removed in bcaff2bc uploaded its
 # JSON stream, junit report and coverage profile on every run and filled the
@@ -32,7 +33,7 @@ jobs:
   unit-tests:
     # One leg per check. With a matrix value in the name, GitHub adds no
     # suffix, so the checks are named exactly unit-tests (required on main)
-    # and unit-tests-race.
+    # and unit-tests-race 1/3, 2/3 and 3/3.
     name: ${{ matrix.check }}
     runs-on: ubuntu-latest
     timeout-minutes: ${{ matrix.job-timeout }}
@@ -48,19 +49,41 @@ jobs:
             cgo: "0"
             race: ""
             shards: 4
+            part: 1/1
             package-timeout: 15m
             job-timeout: 30
           # The race detector needs cgo, and slows the tests down. Under it
           # they are CPU-bound, so shards on the same runner only slow each
-          # other down (measured: no faster, and timing tests failed); the
-          # leg runs every package in one process. protocol/rpcsmartrouter
-          # alone outgrew 20 minutes under it (21m44s on 2026-12-10), so each
-          # test binary gets 30. The job's 45 still covers that: the build,
-          # the reruns and the wizard module add about 5 (MAG-6261).
-          - check: unit-tests-race
+          # other down (measured: no faster, and timing tests failed). So the
+          # leg is split across runners instead: each part runs a third of
+          # protocol/rpcsmartrouter's tests in one process, and part 1 runs
+          # every other package beside it (the slowest, routersession, took
+          # 200s). rpcsmartrouter alone took 21m44s under the race detector on
+          # 2026-12-10, when each test binary got 30 minutes (MAG-6261), and
+          # 27m06s on 2026-12-16 (main c05683f9); #957's branch ran past the
+          # 30 twice. Halves of that branch would take over 15 each, past half
+          # the limit; thirds take about 10 (MAG-6488). The limits stay: 30
+          # per test binary, and 45 for the job with its build, reruns and the
+          # wizard module.
+          - check: unit-tests-race 1/3
             cgo: "1"
             race: -race
             shards: 1
+            part: 1/3
+            package-timeout: 30m
+            job-timeout: 45
+          - check: unit-tests-race 2/3
+            cgo: "1"
+            race: -race
+            shards: 1
+            part: 2/3
+            package-timeout: 30m
+            job-timeout: 45
+          - check: unit-tests-race 3/3
+            cgo: "1"
+            race: -race
+            shards: 1
+            part: 3/3
             package-timeout: 30m
             job-timeout: 45
     env:
@@ -91,17 +114,19 @@ jobs:
         run: go install gotest.tools/gotestsum@v1.13.0
 
       # The script runs every package, with protocol/rpcsmartrouter split into
-      # SHARDS concurrent processes, and says how reruns work. -timeout
-      # applies to each test binary.
+      # SHARDS concurrent processes (and, with PART, across runners), and says
+      # how reruns work. -timeout applies to each test binary.
       - name: Test the router module
         env:
           SHARDS: ${{ matrix.shards }}
+          PART: ${{ matrix.part }}
           PACKAGE_TIMEOUT: ${{ matrix.package-timeout }}
           RACE: ${{ matrix.race }}
         run: scripts/unit-tests.sh
 
+      # Once per check: in its first part.
       - name: Test the wizard module
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && startsWith(matrix.part, '1/') }}
         working-directory: tools/wizard
         run: >-
           gotestsum

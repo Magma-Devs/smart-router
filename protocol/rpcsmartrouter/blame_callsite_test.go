@@ -127,8 +127,8 @@ func TestBlameAtCallSite(t *testing.T) {
 			endpoint := &routersession.Endpoint{NetworkAddress: upstream.URL}
 			directConn, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL}, 5, "")
 			require.NoError(t, err)
-			session := &routersession.SingleConsumerSession{
-				Parent: &routersession.ConsumerSessionsWithProvider{
+			session := &routersession.SingleSession{
+				Parent: &routersession.ProviderSessions{
 					PublicAddress: "provider@silent",
 					Endpoints:     []*routersession.Endpoint{endpoint},
 				},
@@ -143,7 +143,7 @@ func TestBlameAtCallSite(t *testing.T) {
 			require.True(t, ok, "setup: failed to lock session")
 
 			usedProviders := routersession.NewUsedProviders(nil)
-			sessions := routersession.ConsumerSessionsMap{"provider@silent": &routersession.SessionInfo{Session: session}}
+			sessions := routersession.SessionsMap{"provider@silent": &routersession.SessionInfo{Session: session}}
 			usedProviders.AddUsed(sessions, nil)
 			require.NoError(t, session.SetUsageForSession(0, nil, usedProviders, routersession.NewRouterKey(nil)))
 
@@ -159,7 +159,7 @@ func TestBlameAtCallSite(t *testing.T) {
 				listenEndpoint:    rpcEndpoint,
 				chainParser:       chainParser,
 				consistencyConfig: relaycore.DefaultConsistencyValidationConfig(),
-				sessionManager: routersession.NewConsumerSessionManager(rpcEndpoint,
+				sessionManager: routersession.NewSessionManager(rpcEndpoint,
 					provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "COSMOSHUB"),
 					nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage()),
 				relayErrors: relaycore.NewRelayErrorTally(),

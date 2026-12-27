@@ -59,11 +59,11 @@ func TestSmartRouterSetRelayNodeResultMetric_NilManager(t *testing.T) {
 	})
 }
 
-// The relay processor holds RPCConsumerLogs, not the manager: the wrapper must hand a result on,
+// The relay processor holds RPCLogs, not the manager: the wrapper must hand a result on,
 // and drop one with no provider (a reply the cache served is no endpoint's answer).
-func TestRPCConsumerLogsSetRelayNodeResultMetric_ForwardsAnEndpointsResult(t *testing.T) {
+func TestRPCLogsSetRelayNodeResultMetric_ForwardsAnEndpointsResult(t *testing.T) {
 	m := newTestMetricsManager(t)
-	logs, err := NewRPCConsumerLogs(m, nil, nil)
+	logs, err := NewRPCLogs(m, nil, nil)
 	require.NoError(t, err)
 
 	logs.SetRelayNodeResultMetric("ETH1", "jsonrpc", "provider1", "eth_blockNumber")

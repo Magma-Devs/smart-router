@@ -131,6 +131,56 @@
       "notes": ""
     },
     {
+      "name": "rpc_endpoint_connection_failures_total",
+      "type": "counter",
+      "help": "Connections to this RPC endpoint that failed to open, by transport and the stage that failed: dial (name lookup and TCP connect), tls, or handshake (the WebSocket upgrade, or gRPC's HTTP/2 preface). A connection the router gave up on is not counted.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "endpoint_id",
+        "transport",
+        "stage"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "rpc_endpoint_connection_setup_milliseconds",
+      "type": "histogram",
+      "help": "How long opening a connection to this RPC endpoint took in milliseconds, by transport and stage: dial (name lookup and TCP connect) or tls (the TLS handshake). Only a stage that succeeded is observed.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "endpoint_id",
+        "transport",
+        "stage"
+      ],
+      "unit": "milliseconds",
+      "unitless": "",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "rpc_endpoint_connections_opened_total",
+      "type": "counter",
+      "help": "Connections the router opened to this RPC endpoint, by transport (http, websocket, grpc), each counted once its TCP connect is done, and its TLS handshake where the url uses TLS.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "endpoint_id",
+        "transport"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
       "name": "rpc_endpoint_end_to_end_latency_milliseconds",
       "type": "histogram",
       "help": "Distribution of end-to-end relay latency for this RPC endpoint by function in milliseconds. Use histogram_quantile() for percentiles.",
@@ -208,6 +258,22 @@
       "notes": ""
     },
     {
+      "name": "rpc_endpoint_http_requests_total",
+      "type": "counter",
+      "help": "HTTP requests the router sent to this RPC endpoint, relays and its own block polls alike, by the connection each was sent on: new (the request waited for it to open) or reused (it was open already).",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "endpoint_id",
+        "connection"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
       "name": "rpc_endpoint_internal_operations_total",
       "type": "counter",
       "help": "Total requests the per-endpoint chain tracker sent or tried to send (latest_block, block_hash), and gRPC reflection sessions the router tried on an upstream (reflection), on the router's own behalf, by operation and outcome (success, failed).",
@@ -249,6 +315,37 @@
       ],
       "unit": "",
       "unitless": "flag",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "rpc_endpoint_parked",
+      "type": "gauge",
+      "help": "Whether a backup provider is parked (1=unused within --chain-tracker-park-backups-after, polled on the slow heartbeat, its latest block up to one heartbeat old; 0=polled at the normal cadence).",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "endpoint_id"
+      ],
+      "unit": "",
+      "unitless": "flag",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "rpc_endpoint_parked_checks_total",
+      "type": "counter",
+      "help": "Total times a request picked a backup whose latest block was from before it was parked, by what its poll had given when the request was routed (answered, failed, timeout, rate_limited, not_run, not_awaited).",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "endpoint_id",
+        "result"
+      ],
+      "unit": "",
+      "unitless": "count",
       "component": "router",
       "requires": "",
       "notes": ""
@@ -356,7 +453,7 @@
     {
       "name": "rpc_endpoint_tracker_gate_skips_total",
       "type": "counter",
-      "help": "Total per-endpoint tracker poll cycles suppressed by the traffic gate, by source (relay, peer, idle).",
+      "help": "Total per-endpoint tracker poll cycles suppressed by the traffic gate, by source (relay, peer, idle, parked).",
       "labels": [
         "spec",
         "apiInterface",
@@ -405,7 +502,7 @@
     {
       "name": "rpc_endpoint_url_block_tracking",
       "type": "gauge",
-      "help": "Whether the router tracks the head of a node url: 1 = tracked, 0 = not tracked by design (the url serves only add-on collections and none of them declares a way to read the head, or its methods list leaves out the head method while another url of its provider reads the head). A url at 0 has no block polls, so its health is known only from the relays it serves.",
+      "help": "Whether the router tracks the head of a node url: 1 = tracked, 0 = not tracked by design (the url serves only add-on collections and none of them declares a way to read the head, its internal path's collections declare none while another path's do, or its methods list leaves out the head method while another url of its provider reads the head). A url at 0 has no block polls, so its health is known only from the relays it serves.",
       "labels": [
         "spec",
         "apiInterface",
@@ -439,7 +536,7 @@
     {
       "name": "rpc_endpoint_url_out_of_rotation",
       "type": "gauge",
-      "help": "1 while one node url of a provider is out of rotation, labelled with why: unreachable (requests got no answer), node-error (the node answered with its own failure), access-refused (the url refused the router, 401/402/403 or gRPC 7/16, and so did the probe sent at once), head-stalled (it answers, but its block stopped moving while another url moved on), unspecified (should not appear). A url out for two reasons has two series. The series exists only while the url is out. Written once per probe cycle. url and internal_path as rpc_endpoint_url_latest_block.",
+      "help": "1 while one node url of a provider is out of rotation, labelled with why: unreachable (requests got no answer), node-error (the node answered with its own failure), access-refused (the url refused the router, 401/402/403 or gRPC 7/16, and so did the probe sent at once), head-stalled (it answers, but its block stopped moving while the chain moved on), unspecified (should not appear). A url out for two reasons has two series. The series exists only while the url is out. Written once per probe cycle. url and internal_path as rpc_endpoint_url_latest_block.",
       "labels": [
         "spec",
         "apiInterface",
@@ -596,6 +693,70 @@
       "notes": ""
     },
     {
+      "name": "smartrouter_cache_lookup_bypassed_total",
+      "type": "counter",
+      "help": "Batches of a client request for which a cache tier was active and none was asked, by reason (cross_validation|stateful|node_bound|never_cache|force_refresh|node_steering|cached_error_retry|no_block|key_error). A batch is one attempt to serve the request, counted before a provider is chosen for it, so it may end in no send: the first, each retry and each hedge; a write's broadcast and a cross-validated round are one batch each. smartrouter_cache_requests_total counts none of them.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method",
+        "reason"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "additional-cache-metrics",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_cache_lookup_results_total",
+      "type": "counter",
+      "help": "Lookups on the primary cache tier, by the kind of key they used (identity|final_block|recent_block|latest|tag) and what they found (hit|not_found|stale|hash_mismatch|miss|passed_over|unusable|error|timeout). Sums to smartrouter_cache_requests_total{cache_tier=\"primary\"}.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method",
+        "key",
+        "result"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "additional-cache-metrics",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_cache_lookup_spellings_total",
+      "type": "counter",
+      "help": "Lookups on the primary cache tier whose request is written a way another client writes differently, by the spelling it holds (evm_hex_case|jsonrpc_empty_params|rest_query|evm_hex_prefix|evm_hex_leading_zero|jsonrpc_null_params|json_string_escape). A lookup is counted once under each spelling its request holds, and under none when it holds none. Counting changes no key.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method",
+        "spelling"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "additional-cache-metrics",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_cache_misses_in_flight_total",
+      "type": "counter",
+      "help": "Client requests that no cache tier served, the primary and then the secondary where one is active, while another such request for the same cache key had not ended on this router. Once per client request.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "additional-cache-metrics",
+      "notes": ""
+    },
+    {
       "name": "smartrouter_cache_requests_total",
       "type": "counter",
       "help": "Total number of cache lookup attempts, per cache tier (primary|secondary). Skipped/inactive tiers are not counted.",
@@ -630,7 +791,7 @@
     {
       "name": "smartrouter_cache_write_skipped_total",
       "type": "counter",
-      "help": "Replies the router served but did not write to its cache, by reason. reason=size: the reply body exceeded --cache-max-entry-bytes.",
+      "help": "Replies the router decided not to write to its cache, by reason (docs/METRICS.md#cache lists every value). reason=size, a reply body over --cache-max-entry-bytes, is always counted. The other reasons are counted with --additional-cache-metrics, one per write decision: each reply a provider gave without a relay error, a node error inside a normal reply included, outside cross-validation; a cross-validated request's winner; and each secondary-tier hit copied to the primary. With smartrouter_cache_writes_total it then counts every decision.",
       "labels": [
         "spec",
         "apiInterface",
@@ -641,6 +802,23 @@
       "unitless": "count",
       "component": "router",
       "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_cache_writes_total",
+      "type": "counter",
+      "help": "Replies the router handed to its cache backend for writing, by the kind of key (identity|final_block|recent_block|latest|tag) and the store (finalized|non_finalized), which decides the entry's lifetime, except a block trace by hash, held for two minutes in the non-finalized store. Counted when the write is issued, whatever the backend then answers.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method",
+        "key",
+        "store"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "additional-cache-metrics",
       "notes": ""
     },
     {
@@ -703,6 +881,21 @@
       "notes": ""
     },
     {
+      "name": "smartrouter_cross_validation_contained_agreement_total",
+      "type": "counter",
+      "help": "Successful cross-validations that no response hash reached: the delivered reply is one that enough providers contain in full, while they carry fields it does not.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
       "name": "smartrouter_cross_validation_failed_total",
       "type": "counter",
       "help": "Total number of cross-validated requests that failed to reach consensus.",
@@ -720,7 +913,7 @@
     {
       "name": "smartrouter_cross_validation_failures_total",
       "type": "counter",
-      "help": "Cross-validation failures by reason (CrossValidationReason* enum: insufficient-responses, no-agreement, diversity-unmet, group-quorum-unmet, insufficient-capacity, insufficient-groups). Bounded — the reason set is a closed enum.",
+      "help": "Cross-validation failures by reason (CrossValidationReason* enum: insufficient-responses, no-agreement, diversity-unmet, group-quorum-unmet, compare-field-missing, insufficient-capacity, insufficient-groups). Bounded — the reason set is a closed enum.",
       "labels": [
         "spec",
         "apiInterface",
@@ -1173,6 +1366,71 @@
       "notes": ""
     },
     {
+      "name": "smartrouter_inflight_merge_claim_milliseconds",
+      "type": "histogram",
+      "help": "How long the call took that takes the in-flight merge's claim on a cache key in the RESP store (--inflight-merge store), in milliseconds, by result (taken|held|nothing_stored|error). On the path of each cache miss that is the first for its key on this router. A call the backend's breaker skipped is not observed.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "result"
+      ],
+      "unit": "milliseconds",
+      "unitless": "",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_inflight_merge_not_joined_total",
+      "type": "counter",
+      "help": "Client requests that came to the in-flight merge (--inflight-merge) and neither led their cache key nor waited on it, so they went to a provider unmerged, by layer (pod|store) and reason (held|too_old). Once per client request.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method",
+        "layer",
+        "reason"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_inflight_merge_total",
+      "type": "counter",
+      "help": "Client requests that waited for another request's answer to the same cache key instead of going to a provider at once (--inflight-merge), by where the other request was (layer: pod|store) and how the wait ended (ending: served|not_shared|failed_check|waited_out|cancelled|store_error). Only ending=served was answered without a provider call of its own. Once per client request.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method",
+        "layer",
+        "ending"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_inflight_merge_wait_milliseconds",
+      "type": "histogram",
+      "help": "How long each request counted by smartrouter_inflight_merge_total waited, in milliseconds, by the same layer and ending.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "layer",
+        "ending"
+      ],
+      "unit": "milliseconds",
+      "unitless": "",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
       "name": "smartrouter_latest_block",
       "type": "gauge",
       "help": "Latest block known by the RPC smart router for this chain/interface.",
@@ -1256,6 +1514,21 @@
       ],
       "unit": "",
       "unitless": "flag",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_own_latency_milliseconds",
+      "type": "histogram",
+      "help": "The part of each client request's time that is the router's own in milliseconds: its time without the time at least one provider was being waited on. By what served the reply: provider, cache, merged for another request's answer the request waited for, or none when no reply was served.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "served_from"
+      ],
+      "unit": "milliseconds",
+      "unitless": "",
       "component": "router",
       "requires": "",
       "notes": ""
@@ -1392,6 +1665,64 @@
       ],
       "unit": "",
       "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_reply_bytes_total",
+      "type": "counter",
+      "help": "Bytes of reply bodies served to client requests, by method: the sum of smartrouter_reply_size_bytes, split by method.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method"
+      ],
+      "unit": "bytes",
+      "unitless": "",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_reply_size_bytes",
+      "type": "histogram",
+      "help": "Body size in bytes of each reply served to a client request, from a provider or the cache, before it is compressed for the client.",
+      "labels": [
+        "spec",
+        "apiInterface"
+      ],
+      "unit": "bytes",
+      "unitless": "",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_request_bytes_total",
+      "type": "counter",
+      "help": "Bytes of client request bodies, by method: the sum of smartrouter_request_size_bytes, split by method.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method"
+      ],
+      "unit": "bytes",
+      "unitless": "",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_request_size_bytes",
+      "type": "histogram",
+      "help": "Body size in bytes of each client request the router parsed, a batch as one.",
+      "labels": [
+        "spec",
+        "apiInterface"
+      ],
+      "unit": "bytes",
+      "unitless": "",
       "component": "router",
       "requires": "",
       "notes": ""
@@ -1615,9 +1946,48 @@
       "notes": ""
     },
     {
+      "name": "smartrouter_resp_cache_entry_body_bytes_total",
+      "type": "counter",
+      "help": "Reply body bytes of the entries the RESP backend stored, before compression, by store (finalized|non_finalized). Counted when the backend accepted the write.",
+      "labels": [
+        "store"
+      ],
+      "unit": "bytes",
+      "unitless": "",
+      "component": "router",
+      "requires": "additional-cache-metrics",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_resp_cache_entry_lifetime_seconds",
+      "type": "gauge",
+      "help": "The lifetimes the RESP backend gives its entries, with their multipliers applied. entry=finalized: a settled answer. entry=non_finalized: the floor of a recent answer, whose lifetime is the larger of this and an eighth of the chain's block time. entry=node_errors: the cap on a cached node error.",
+      "labels": [
+        "entry"
+      ],
+      "unit": "seconds",
+      "unitless": "",
+      "component": "router",
+      "requires": "additional-cache-metrics",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_resp_cache_entry_stored_bytes_total",
+      "type": "counter",
+      "help": "Bytes of the values the RESP backend stored for those entries, by store (finalized|non_finalized). A value is the body, gzipped when it is 1 KiB or more and gzip makes it smaller, in base64 inside a JSON envelope. Over smartrouter_resp_cache_entry_body_bytes_total it is how much of a reply the backend holds.",
+      "labels": [
+        "store"
+      ],
+      "unit": "bytes",
+      "unitless": "",
+      "component": "router",
+      "requires": "additional-cache-metrics",
+      "notes": ""
+    },
+    {
       "name": "smartrouter_resp_cache_failed_total",
       "type": "counter",
-      "help": "RESP cache operations that failed at the backend (never clean misses), split by op (get|set|sticky_get|sticky_set|observation_get|observation_set) and kind (error|timeout).",
+      "help": "RESP cache operations that failed at the backend (never clean misses), split by op (get|set|sticky_get|sticky_set|observation_get|observation_set|merge_claim_get|merge_claim_set|merge_claim_end) and kind (error|timeout).",
       "labels": [
         "op",
         "kind"
@@ -1664,7 +2034,7 @@
     {
       "name": "smartrouter_resp_cache_skipped_total",
       "type": "counter",
-      "help": "RESP cache operations skipped without I/O while the breaker on their side was open (endpoint unreachable or slower than its budget), by op (get|set|sticky_get|sticky_set|observation_get|observation_set). Never counted as failed: the backend never saw them.",
+      "help": "RESP cache operations skipped without I/O while the breaker on their side was open (endpoint unreachable or slower than its budget), by op (get|set|sticky_get|sticky_set|observation_get|observation_set|merge_claim_get|merge_claim_set|merge_claim_end). Never counted as failed: the backend never saw them.",
       "labels": [
         "op"
       ],
@@ -1735,6 +2105,21 @@
       "notes": ""
     },
     {
+      "name": "smartrouter_served_lag_blocks",
+      "type": "histogram",
+      "help": "Blocks between the chain head the router knew and the block of each provider reply served to a client request for the chain's latest block. 0 is a reply at or ahead of the router's head. A cache hit, a reply about a historical block and the Solana family are not observed.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "endpoint_id"
+      ],
+      "unit": "blocks",
+      "unitless": "",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
       "name": "smartrouter_spec_error_rows_hits_total",
       "type": "counter",
       "help": "Node errors a chain's spec row read at the family stage, per row (PRD §7 Step 1, MAG-5606): which rows matter. Counted beside the router's own rows on every node error, whatever the switch stage; a hit acts only where the stage lets spec rows act (MAG-5609). scope: read or write (a stateful api).",
@@ -1754,7 +2139,7 @@
     {
       "name": "smartrouter_spec_error_rows_mismatch_total",
       "type": "counter",
-      "help": "Node errors on which a chain's spec rows and the router's family rows disagree at the family stage (PRD §7 Step 1, MAG-5606), the switch's criterion (MAG-5609: reads after 7 days with none on reads, writes after 30 days with none on writes). kind=differ: both read the reply, with different verdicts (code_error, spec_error). kind=code_only: a family row read it and no spec row did, counted even when the transport rows give the same final verdict, since the table deletion would lose that coverage. kind=spec_only: a spec row read it and no family row did. row_id is the spec row, \"\" for code_only. scope: read or write.",
+      "help": "Node errors on which a chain's spec rows and the router's family rows disagree at the family stage (PRD §7 Step 1, MAG-5606), the switch's criterion (MAG-5609: reads after 7 days with none on reads, writes after 7 more days with none on writes, each window on one pinned commit). kind=differ: both read the reply, with different verdicts (code_error, spec_error). kind=code_only: a family row read it and no spec row did, counted even when the transport rows give the same final verdict, since the table deletion would lose that coverage. kind=spec_only: a spec row read it and no family row did. row_id is the spec row, \"\" for code_only. scope: read or write.",
       "labels": [
         "chain_id",
         "apiInterface",
@@ -1817,6 +2202,17 @@
       "notes": ""
     },
     {
+      "name": "smartrouter_spec_rows_may_act",
+      "type": "gauge",
+      "help": "1 when the chains' spec error rows may act at the stage --spec-error-rows-stage names, 0 when they are counted and never used at any stage, as state since boot (PRD §5.4, MAG-5609). 1: every spec source the router loaded is pinned: a github.com/magma-devs/lava-specs URL whose ref is a full commit (tree/<40 or 64 hex>/), or a folder whose SPEC_COMMIT names a commit (a folder mounted at --bundled-spec-dir included). A branch, a tag, an abbreviated commit, another repository (a fork included) and a folder without SPEC_COMMIT are not pinned. The router reads the ref from the URL only: that lava-specs main holds the commit is checked where the deployment pins it. The log line \"Spec source loaded\" names each source with pinned. Written once, before the first scrape.",
+      "labels": [],
+      "unit": "",
+      "unitless": "flag",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
       "name": "smartrouter_spec_source_fallback",
       "type": "gauge",
       "help": "1 while the --use-static-spec sources failed as a whole and the router runs on its bundled specs for every chain, 0 otherwise, per reason, as state since boot (PRD §5.6, MAG-5601). reason=host_unreachable: no answer from the host, a status other than 404, a download cut off partway, or a local path the router may not read. reason=ref_not_found: a 404, or a local path that does not exist. reason=not_archive: what the host served is no archive. reason=no_spec_parsed: nothing in the source parsed. Written at boot for every reason, 0 included, so an alert reads the value. The log line \"Spec source failed\" names the source and the cause. Non-zero means the source is wrong or down: fix it and restart.",
@@ -1845,7 +2241,7 @@
     {
       "name": "smartrouter_spec_source_info",
       "type": "gauge",
-      "help": "1 for each spec source the router loaded at boot, as state since boot (PRD §6, MAG-5601). kind=bundled: the lava-specs commit the router's image bundles, which it boots on with no --use-static-spec and whose error rows it always uses. kind=url: a GitHub or GitLab repository given with --use-static-spec, loaded over the bundle for its api definitions; kind=folder: a folder or file given the same way. commit: the bundle's SPEC_COMMIT, the commit a repository archive names, or unknown (a folder without SPEC_COMMIT, a repository the listing API served). A source that failed is not named: smartrouter_spec_source_fallback says so, and the bundle is.",
+      "help": "1 for each spec source the router loaded at boot, as state since boot (PRD §6, MAG-5601). kind=bundled: a lava-specs folder a deployment mounts at --bundled-spec-dir (the released image carries none), which the router boots on with no --use-static-spec and whose errors sections win over a source's. kind=url: a GitHub or GitLab repository given with --use-static-spec, loaded over the bundle for its api definitions where there is one; kind=folder: a folder or file given the same way. commit: the bundle's SPEC_COMMIT, the commit a repository archive names, or unknown (a folder without SPEC_COMMIT, a repository the listing API served). A source that failed is not named: smartrouter_spec_source_fallback says so, and the bundle is.",
       "labels": [
         "kind",
         "source",
@@ -1860,7 +2256,7 @@
     {
       "name": "smartrouter_spec_write_rows",
       "type": "gauge",
-      "help": "1 where the chain's write rows have shipped and act: the spec error rows stage is all (--spec-error-rows-stage), the chain's policy comes from the specs the router's image bundles, and the chain's own write_rows names the interface (PRD §2.1, §9; MAG-5609). write_rows is never inherited, so a child of a declaring chain reads 0. The chain's unknown-write alert reads it. Written at boot for every chain and interface, 0 included.",
+      "help": "1 where the chain's write rows have shipped and act: the spec error rows stage is all (--spec-error-rows-stage), every spec source the router loaded is pinned (smartrouter_spec_rows_may_act), and the chain's own write_rows names the interface (PRD §2.1, §9; MAG-5609). write_rows is never inherited, so a child of a declaring chain reads 0. The chain's unknown-write alert reads it. Written at boot for every chain and interface, 0 included.",
       "labels": [
         "spec",
         "apiInterface"
@@ -1910,6 +2306,38 @@
         "apiInterface",
         "function",
         "method"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_upstream_subscription_notifications_total",
+      "type": "counter",
+      "help": "Notifications the router received on the subscriptions it holds open on a provider, WebSocket and gRPC, each counted once however many clients it goes to. The series exists at 0 from the provider's first subscription, so a provider that acknowledges subscribes and delivers nothing reads 0, not absent.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "provider_address",
+        "endpoint_id"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_upstream_subscriptions_active",
+      "type": "gauge",
+      "help": "Subscriptions the router holds open on a provider, WebSocket and gRPC: one per upstream subscription, however many clients share it. It rises when the provider acknowledges a subscribe and falls when the router ends the subscription (its last client left, the provider ended it, a restore failed, or its url stayed out of rotation for the head-stall grace). A subscription the router is restoring on its own url stays counted. Read it beside smartrouter_upstream_subscription_notifications_total: a provider that holds subscriptions and delivers no notification while the chain moves is silent.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "provider_address",
+        "endpoint_id"
       ],
       "unit": "",
       "unitless": "count",
@@ -2310,6 +2738,11 @@
           "always": false
         },
         {
+          "name": "served_block",
+          "type": "number",
+          "always": false
+        },
+        {
           "name": "write_outcome",
           "type": "string",
           "always": false
@@ -2489,6 +2922,11 @@
               "always": false
             },
             {
+              "name": "compare_field",
+              "type": "string",
+              "always": false
+            },
+            {
               "name": "asked",
               "type": "number",
               "always": true
@@ -2509,9 +2947,88 @@
               "always": true
             },
             {
+              "name": "contained",
+              "type": "boolean",
+              "always": false
+            },
+            {
               "name": "reason",
               "type": "string",
               "always": true
+            }
+          ]
+        },
+        {
+          "name": "cache",
+          "type": "object",
+          "always": false,
+          "items": [
+            {
+              "name": "lookup",
+              "type": "string",
+              "always": true
+            },
+            {
+              "name": "bypass",
+              "type": "string",
+              "always": false
+            },
+            {
+              "name": "key",
+              "type": "string",
+              "always": false
+            },
+            {
+              "name": "key_kind",
+              "type": "string",
+              "always": false
+            },
+            {
+              "name": "spelling_key",
+              "type": "string",
+              "always": false
+            },
+            {
+              "name": "in_flight",
+              "type": "boolean",
+              "always": false
+            },
+            {
+              "name": "write",
+              "type": "string",
+              "always": false
+            },
+            {
+              "name": "write_skip",
+              "type": "string",
+              "always": false
+            }
+          ]
+        },
+        {
+          "name": "merge",
+          "type": "object",
+          "always": false,
+          "items": [
+            {
+              "name": "layer",
+              "type": "string",
+              "always": true
+            },
+            {
+              "name": "ending",
+              "type": "string",
+              "always": true
+            },
+            {
+              "name": "wait_ms",
+              "type": "number",
+              "always": true
+            },
+            {
+              "name": "leader",
+              "type": "string",
+              "always": false
             }
           ]
         }

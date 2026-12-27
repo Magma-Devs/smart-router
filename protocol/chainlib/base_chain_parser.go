@@ -206,10 +206,10 @@ func (bcp *BaseChainParser) BuildMapFromPolicyQuery(policy PolicyInf, chainId st
 	for _, addon := range addons {
 		services[addon] = struct{}{}
 	}
-	for _, consumerExtension := range extensions {
+	for _, policyExtension := range extensions {
 		// store only relevant apiInterface extensions; empty ApiInterface matches all
-		if consumerExtension.ApiInterface == "" || consumerExtension.ApiInterface == apiInterface {
-			services[consumerExtension.Extension] = struct{}{}
+		if policyExtension.ApiInterface == "" || policyExtension.ApiInterface == apiInterface {
+			services[policyExtension.Extension] = struct{}{}
 		}
 	}
 	return services, nil
