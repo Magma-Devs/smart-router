@@ -8,6 +8,80 @@ Versions follow [Semantic Versioning](https://semver.org/). Commit hashes
 in `### Changes` link to the canonical commit on GitHub via reference-style
 links collected at the bottom of each section.
 
+## v1.8.5 — 2026-12-27
+
+### Highlights
+
+This release introduces a breaking change to upstream response handling for large payloads. The router will no longer serve a node's gzip-compressed reply under an HTTP status below 400 if it inflates to more than 128 MiB; instead, it drops the payload, queries another provider, and returns its own error to the client (or an unknown outcome for writes) if all providers fail. Beyond this change, the router now coalesces identical read requests in flight to share a single provider call, operating both locally within a single instance and across multiple routers connected to the same Redis store. Caching logic now generates a single cache key for JSON-RPC requests regardless of their JSON whitespace or layout, accompanied by new metrics that count requests sharing these normalized keys. For cross-validated requests, operators can now configure the router to compare a single named field within the replies rather than the entire payload. Finally, chain tracking and endpoint state management have been adjusted to poll unused backups on a slow heartbeat, enforce a strict 400 ms polling limit on nodes regardless of the chain's block time, and accurately mark a URL as head-stalled against the global chain tip rather than the highest block that specific URL previously answered.
+
+### Changes
+
+#### ⚠ Breaking changes
+- fix(routersession)!: inflate a node's reply in a lone gzip within 128 MiB under a status below 400 (MAG-6493) ([#1054]) [`2098e28f`]
+  - a node's reply in a lone gzip under a status below 400 that inflates past 128 MiB is no longer served. Another provider is asked, and when none answers, the client gets the router's own error, or the unknown outcome on a write.
+
+#### New Features
+- feat(rpcsmartrouter,cache,metrics): identical reads in flight together on one router share one provider call (MAG-6797) ([#1099]) [`46b711ef`]
+- feat(rpcsmartrouter,cache,metrics): identical reads in flight together on two routers of one RESP store share one provider call (MAG-6798) ([#1101]) [`1f298d15`]
+- feat(chainlib): one cache key for a JSON-RPC request however its JSON is laid out (MAG-6667) ([#1071]) [`e20fc71c`]
+- feat(chainlib,metrics,rpcsmartrouter): count the requests whose cache key another spelling would share (MAG-6799) ([#1100]) [`a1941bd7`]
+- feat(rpcsmartrouter): a cross-validated request can compare one named field of the replies (MAG-6645) ([#1096]) [`2bdb09f0`]
+- feat(endpointstate,rpcsmartrouter): poll a backup nobody uses on a slow heartbeat (MAG-4275) ([#1104]) [`79774438`]
+
+#### Bug fixes
+- fix(endpointstate): the chain tracker polls a node at most every 400 ms, however short the chain's block time (MAG-6730) ([#1079]) [`474555da`]
+- refactor(rpcsmartrouter): the cache lookup and the cache write take their key from one function (MAG-6806) ([#1102]) [`5152b2d1`]
+- fix(rpcsmartrouter): mark a url head-stalled against the chain tip, not the highest block a url ever answered (MAG-4632) ([#858]) [`7a832eee`]
+- fix(endpointstate): the same-block count that marks a stuck node follows the 400 ms poll limit (MAG-6844) ([#1105]) [`9af0a641`]
+- fix(routersession): the pause after an epoch update no longer runs under the router's lock (MAG-6714) ([#1076]) [`e13e2e84`]
+- fix(routersession)!: inflate a node's reply in a lone gzip within 128 MiB under a status below 400 (MAG-6493) ([#1054]) [`2098e28f`]
+
+#### Documentation updates
+- docs(chaintracker): what the 30 s WebSocket poll does to the chain's height and its majority vote (MAG-6851) ([#1108]) [`0b68858b`]
+- docs(staticspec,metrics): the last text that says the router image bundles specs (MAG-6521) ([#1050]) [`30a52035`]
+
+#### Build process updates
+- ci: run the PR title check and the labeler on pull_request (MAG-6727) ([#1081]) [`6cce90c3`]
+
+#### Other work
+- perf(endpointstate,chaintracker,rpcsmartrouter): poll a WebSocket url every 30 s when an HTTP url of its provider reads the head (MAG-6734) ([#1088]) [`df6788c1`]
+- perf(chainlib): a batch's api name is joined once (MAG-6725) ([#1083]) [`7d7c9d19`]
+
+[#1050]: https://github.com/magma-Devs/smart-router/pull/1050
+[#1054]: https://github.com/magma-Devs/smart-router/pull/1054
+[#1071]: https://github.com/magma-Devs/smart-router/pull/1071
+[#1076]: https://github.com/magma-Devs/smart-router/pull/1076
+[#1079]: https://github.com/magma-Devs/smart-router/pull/1079
+[#1081]: https://github.com/magma-Devs/smart-router/pull/1081
+[#1083]: https://github.com/magma-Devs/smart-router/pull/1083
+[#1088]: https://github.com/magma-Devs/smart-router/pull/1088
+[#1096]: https://github.com/magma-Devs/smart-router/pull/1096
+[#1099]: https://github.com/magma-Devs/smart-router/pull/1099
+[#1100]: https://github.com/magma-Devs/smart-router/pull/1100
+[#1101]: https://github.com/magma-Devs/smart-router/pull/1101
+[#1102]: https://github.com/magma-Devs/smart-router/pull/1102
+[#1104]: https://github.com/magma-Devs/smart-router/pull/1104
+[#1105]: https://github.com/magma-Devs/smart-router/pull/1105
+[#1108]: https://github.com/magma-Devs/smart-router/pull/1108
+[#858]: https://github.com/magma-Devs/smart-router/pull/858
+[`0b68858b`]: https://github.com/magma-Devs/smart-router/commit/0b68858bf80d8b02f60bb200e9ec5ba8c0863cee
+[`1f298d15`]: https://github.com/magma-Devs/smart-router/commit/1f298d15c102901623740fbcabdf3b96a4d7f361
+[`2098e28f`]: https://github.com/magma-Devs/smart-router/commit/2098e28f88eb2cc5378e73dca88d293c57887ba1
+[`2bdb09f0`]: https://github.com/magma-Devs/smart-router/commit/2bdb09f01f2c468eea3dcb4e05ae968bbe65f959
+[`30a52035`]: https://github.com/magma-Devs/smart-router/commit/30a52035681beb5171e71f13d735a5522d9c245c
+[`46b711ef`]: https://github.com/magma-Devs/smart-router/commit/46b711efea10742006c977b6c909466dfa27b4e2
+[`474555da`]: https://github.com/magma-Devs/smart-router/commit/474555da5bae2ce60ad60b07f512a524933a75b4
+[`5152b2d1`]: https://github.com/magma-Devs/smart-router/commit/5152b2d1099ee51a424ba2335b14f56b20a592b8
+[`6cce90c3`]: https://github.com/magma-Devs/smart-router/commit/6cce90c340b23a7eede030bc96ea1d93254d4952
+[`79774438`]: https://github.com/magma-Devs/smart-router/commit/797744388851161ae7c102409f4d6834995d8ee4
+[`7a832eee`]: https://github.com/magma-Devs/smart-router/commit/7a832eee8d8b3c287100aa319c815a20b12138b8
+[`7d7c9d19`]: https://github.com/magma-Devs/smart-router/commit/7d7c9d191f28b54ffb2ff4c86095520ade12c7fe
+[`9af0a641`]: https://github.com/magma-Devs/smart-router/commit/9af0a64109ea5e70fea226384d591ebed4a4ce3a
+[`a1941bd7`]: https://github.com/magma-Devs/smart-router/commit/a1941bd7130e2b3c1a876dacdbffeb5f2a444653
+[`df6788c1`]: https://github.com/magma-Devs/smart-router/commit/df6788c10b77ceb83168172aec1a94ec4d831efe
+[`e13e2e84`]: https://github.com/magma-Devs/smart-router/commit/e13e2e84194a54ec690e2e0e208f84b98619848b
+[`e20fc71c`]: https://github.com/magma-Devs/smart-router/commit/e20fc71c6d57e3e7809863e3be37e5780eb35c06
+
 ## v1.8.4 — 2026-12-24
 
 ### Highlights
