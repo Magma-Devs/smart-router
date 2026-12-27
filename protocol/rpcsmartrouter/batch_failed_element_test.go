@@ -62,13 +62,13 @@ func startETHBatchRouter(t *testing.T, ctx context.Context, upstreams []string, 
 // parser. The router's tip is batchFailedElementTip.
 func startBatchRouter(t *testing.T, ctx context.Context, chainID, apiInterface string, parser chainlib.ChainParser, upstreams []string, cache performance.CacheBackend, configure ...func(*RPCSmartRouterServer)) string {
 	t.Helper()
-	providers := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	providers := map[uint64]*routersession.ProviderSessions{}
 	for i, url := range upstreams {
 		conn, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: url}, 5, apiInterface)
 		require.NoError(t, err)
 		t.Cleanup(func() { conn.Close() })
 		endpoint := &routersession.Endpoint{NetworkAddress: url, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{conn}}
-		provider := routersession.NewConsumerSessionWithProvider(fmt.Sprintf("node-%d", i), []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+		provider := routersession.NewProviderSessions(fmt.Sprintf("node-%d", i), []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
 		providers[uint64(i)] = provider
 	}
@@ -76,7 +76,7 @@ func startBatchRouter(t *testing.T, ctx context.Context, chainID, apiInterface s
 	rpcEndpoint.NetworkAddress = "127.0.0.1:0"
 	require.NoError(t, sessionManager.UpdateAllProviders(1, providers, nil))
 
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	withTip := chainstate.New(chainID, chainstate.DefaultConfig(12*time.Second))
 	withTip.SetLatestBlock(batchFailedElementTip)
@@ -96,7 +96,7 @@ func startBatchRouter(t *testing.T, ctx context.Context, chainID, apiInterface s
 	listenerDone := make(chan struct{})
 	go func() {
 		defer close(listenerDone)
-		listener.Serve(ctx, common.ConsumerCmdFlags{})
+		listener.Serve(ctx, common.CmdFlags{})
 	}()
 	t.Cleanup(func() {
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), time.Second)

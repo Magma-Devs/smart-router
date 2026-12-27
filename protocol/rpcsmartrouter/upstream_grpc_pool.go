@@ -218,8 +218,9 @@ func (c *UpstreamGRPCStreamConnection) lendChannel(context.Context) (*grpc.Clien
 	return conn, func() {}, nil
 }
 
-// connect establishes the gRPC connection
-func (c *UpstreamGRPCStreamConnection) connect(ctx context.Context, timeout time.Duration) error {
+// connect establishes the gRPC connection. An observer on ctx (common.WithUpstreamConnObserver) is
+// told about it and about the channel's own reconnects.
+func (c *UpstreamGRPCStreamConnection) connect(ctx context.Context, timeout time.Duration) (dialErr error) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
@@ -259,7 +260,9 @@ func (c *UpstreamGRPCStreamConnection) connect(ctx context.Context, timeout time
 	// The shared options (receive-size cap, MAG-2218 auth-headers) plus what a streaming
 	// channel adds: the MAG-3887 idle timeout and keepalive, so a flow a middlebox dropped
 	// is neither reused after an idle spell nor left silently under live streams.
-	dialOpts := c.nodeUrl.GRPCDialOptions(c.nodeUrl.AuthConfig.GRPCTransportCredentials(transportIsSecure), c.liveness.dialOptions()...)
+	trace := common.TraceGRPCDial(common.UpstreamConnObserverFrom(ctx))
+	transport := grpc.WithTransportCredentials(trace.Credentials(c.nodeUrl.AuthConfig.GRPCCredentials(transportIsSecure)))
+	dialOpts := c.nodeUrl.GRPCDialOptions(transport, c.liveness.dialOptions()...)
 
 	// grpc.NewClient is lazy — it does not establish a connection here.
 	// We force a state transition under the configured timeout so the
@@ -271,6 +274,7 @@ func (c *UpstreamGRPCStreamConnection) connect(ctx context.Context, timeout time
 		c.lastError.Store(err)
 		return fmt.Errorf("failed to construct gRPC client for %s: %w", c.sanitizedURL, err)
 	}
+	defer func() { trace.Done(dialErr) }()
 	connectCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	grpcConn.Connect()
@@ -519,6 +523,9 @@ type UpstreamGRPCPool struct {
 	// descriptors is this endpoint's one descriptor cache and resolver, handed to every
 	// channel the pool dials (MAG-4397).
 	descriptors *grpcEndpointDescriptors
+
+	// observer is told about the connections the pool's channels open; nil for none.
+	observer common.UpstreamConnObserver
 }
 
 // grpcReconnectPolicy retains per-attempt reconnect results and replacement dials even
@@ -600,7 +607,7 @@ func NewUpstreamGRPCPoolWithConfig(nodeUrl *common.NodeUrl, config *GRPCStreamin
 // dial opens one channel to the endpoint with the pool's timeout, liveness and the
 // endpoint's shared descriptor resolver.
 func (p *UpstreamGRPCPool) dial(ctx context.Context) (*UpstreamGRPCStreamConnection, error) {
-	return newUpstreamGRPCStreamConnection(ctx, p.nodeUrl, p.connectTimeout, p.liveness, p.descriptors, p.logName)
+	return newUpstreamGRPCStreamConnection(common.WithUpstreamConnObserver(ctx, p.observer), p.nodeUrl, p.connectTimeout, p.liveness, p.descriptors, p.logName)
 }
 
 // ReserveConnectionForStream returns the best connection for a new stream and counts the

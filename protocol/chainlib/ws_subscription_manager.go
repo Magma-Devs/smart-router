@@ -38,7 +38,7 @@ type WSSubscriptionManager interface {
 		ctx context.Context,
 		protocolMessage ProtocolMessage,
 		dappID string,
-		consumerIp string,
+		clientIp string,
 		webSocketConnectionUniqueId string,
 		metricsData *metrics.RelayMetrics,
 	) (firstReply *pairingtypes.RelayReply, repliesChan <-chan *pairingtypes.RelayReply, err error)
@@ -53,7 +53,7 @@ type WSSubscriptionManager interface {
 		ctx context.Context,
 		protocolMessage ProtocolMessage,
 		dappID string,
-		consumerIp string,
+		clientIp string,
 		webSocketConnectionUniqueId string,
 		metricsData *metrics.RelayMetrics,
 	) (response []byte, err error)
@@ -63,7 +63,7 @@ type WSSubscriptionManager interface {
 	UnsubscribeAll(
 		ctx context.Context,
 		dappID string,
-		consumerIp string,
+		clientIp string,
 		webSocketConnectionUniqueId string,
 		metricsData *metrics.RelayMetrics,
 	) error
@@ -102,5 +102,5 @@ type WSSubscriptionEndReporter interface {
 	// (ErrSubscriptionClientTooSlow, ErrSubscriptionUpstreamLost, ErrSubscriptionUpstreamLeftRotation),
 	// or nil for an ordinary end. The
 	// ingress reads it after a reply channel has closed; a reason is read once.
-	SubscriptionEndError(dappID string, consumerIp string, webSocketConnectionUniqueId string) error
+	SubscriptionEndError(dappID string, clientIp string, webSocketConnectionUniqueId string) error
 }

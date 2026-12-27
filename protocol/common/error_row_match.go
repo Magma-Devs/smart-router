@@ -142,23 +142,26 @@ func pathMatches(raw json.RawMessage, record ErrorRecord) bool {
 	}
 }
 
-var (
-	rowRegexMu    sync.Mutex
-	rowRegexCache = map[string]*regexp.Regexp{}
-)
+// rowRegexCache holds each row regex compiledRowRegex has compiled, by its pattern. A lookup takes
+// no lock, so the rows of replies read at once do not wait on one another.
+var rowRegexCache sync.Map
 
 // compiledRowRegex compiles a row's regex once; a row that does not compile matches nothing (the
 // validator refuses it before it ships).
 func compiledRowRegex(pattern string) (*regexp.Regexp, error) {
-	rowRegexMu.Lock()
-	defer rowRegexMu.Unlock()
-	if re, ok := rowRegexCache[pattern]; ok {
-		return re, nil
+	if cached, found := rowRegexCache.Load(pattern); found {
+		if re, ok := cached.(*regexp.Regexp); ok {
+			return re, nil
+		}
 	}
 	re, err := regexp.Compile(pattern)
 	if err != nil {
 		return nil, err
 	}
-	rowRegexCache[pattern] = re
+	if stored, loaded := rowRegexCache.LoadOrStore(pattern, re); loaded {
+		if storedRe, ok := stored.(*regexp.Regexp); ok {
+			return storedRe, nil
+		}
+	}
 	return re, nil
 }

@@ -95,12 +95,12 @@ func TestClassifyStragglerResponse_NotFoundAnswer(t *testing.T) {
 	protocolMessage := suiLookupProtocolMessage(t)
 	consensus := responseContentHash([]byte(suiNullTransaction))
 
-	outcome, hash := classifyStragglerResponse(suiNullTransactionResponse(), consensus, protocolMessage)
+	outcome, hash := classifyStragglerResponse(suiNullTransactionResponse(), consensus, protocolMessage, "")
 	require.Equal(t, common.CrossValidationStragglerOutcomeAgreed, outcome)
 	require.Equal(t, consensus, hash)
 
 	fault := graphQLNodeErrorResponse("provider-b", graphQLErrorReply("boom", "INTERNAL_SERVER_ERROR"))
-	outcome, _ = classifyStragglerResponse(fault, consensus, protocolMessage)
+	outcome, _ = classifyStragglerResponse(fault, consensus, protocolMessage, "")
 	require.Equal(t, common.CrossValidationStragglerOutcomeNodeError, outcome)
 }
 
@@ -139,7 +139,7 @@ func TestResultsSummary_SuiNullIsANotFoundAnswer(t *testing.T) {
 			rp := NewRelayProcessor(ctx, nil, RelayProcessorMetrics, &RelayProcessorMetricsMock{ChainID: "SUI", APIInterface: spectypes.APIInterfaceGraphQL},
 				newMockRelayStateMachineWithSelection(protocolMessage, usedProviders, Stateless))
 			require.NoError(t, usedProviders.TryLockSelection(ctx))
-			sessions := routersession.ConsumerSessionsMap{}
+			sessions := routersession.SessionsMap{}
 			for i := range test.responses {
 				sessions[fmt.Sprintf("provider-%d", i)] = &routersession.SessionInfo{}
 			}
@@ -168,7 +168,7 @@ func TestClassifyStragglerResponse_AnUnpairedReplyIsTheSendersNodeError(t *testi
 	consensus := responseContentHash([]byte(suiNullTransaction))
 	late := suiNullTransactionResponse()
 	late.RelayResult.UnpairedReply = routersession.ErrReplyIDMismatch
-	outcome, hash := classifyStragglerResponse(late, consensus, protocolMessage)
+	outcome, hash := classifyStragglerResponse(late, consensus, protocolMessage, "")
 	require.Equal(t, common.CrossValidationStragglerOutcomeNodeError, outcome)
 	require.Equal(t, [32]byte{}, hash)
 }

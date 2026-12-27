@@ -15,7 +15,7 @@ import (
 
 func TestSuiGraphQLRelay_InputCoercionServedByFirstProvider(t *testing.T) {
 	rand.InitRandomSeed()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	specs, err := specutils.GetAllSpecsFromPath("../chainlib/testdata/sui.json")
 	require.NoError(t, err)
@@ -42,7 +42,7 @@ func TestSuiGraphQLRelay_InputCoercionServedByFirstProvider(t *testing.T) {
 func TestSuiGraphQLRelay_ReadRowsDecideThePeer(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	chainParser := newGatewayTestGraphQLParser(t)
 

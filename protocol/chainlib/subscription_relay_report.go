@@ -71,6 +71,23 @@ func (s *SubscriptionUpstream) Sent(upstream string, sentAt time.Time, latency t
 	s.record = SubscriptionUpstreamRecord{Upstream: upstream, Sent: true, SentTo: upstream, SentAt: sentAt, Latency: latency, Err: err, Tries: s.record.Tries + 1}
 }
 
+// TookOver records the tries of walk, another request's record, as this request's own: the walk of a
+// replacement the router opened in the background, which this request waited on and goes on from
+// where it ended. Its last try that was sent stands as this request's, as an earlier try of its own
+// would, until a try of its own replaces it (Sent), and its tries are counted with this request's.
+// A walk that sent nothing records nothing.
+func (s *SubscriptionUpstream) TookOver(walk SubscriptionUpstreamRecord) {
+	if s == nil || !walk.Sent {
+		return
+	}
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	s.record = SubscriptionUpstreamRecord{
+		Upstream: walk.SentTo, Sent: true, SentTo: walk.SentTo, SentAt: walk.SentAt, Latency: walk.Latency, Err: walk.Err,
+		Tries: s.record.Tries + walk.Tries,
+	}
+}
+
 // Record returns what was recorded; the zero record when nothing was.
 func (s *SubscriptionUpstream) Record() SubscriptionUpstreamRecord {
 	if s == nil {

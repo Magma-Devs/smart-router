@@ -56,7 +56,7 @@ func TestWrite_ACopyInRotationKeepsAHeadStalledPrimaryOutOfTheWrite(t *testing.T
 // already has a copy elsewhere.
 func TestWrite_AReadWithNothingElseIsStillLentTheOutOfRotationPrimary(t *testing.T) {
 	out := lcSwitchedOff(t, "out-0", "http://127.0.0.1:20202")
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{out}, nil)
+	csm := lcCSM(t, []*ProviderSessions{out}, nil)
 
 	sessions, err := wbGet(csm, common.NO_STATE)
 	require.NoError(t, err)
@@ -68,7 +68,7 @@ func TestWrite_AReadWithNothingElseIsStillLentTheOutOfRotationPrimary(t *testing
 // the rule above does not touch. It does not end in "No pairings available".
 func TestWrite_AWriteWithNoCopyElsewhereIsStillLentItsOnlyPrimary(t *testing.T) {
 	out := lcSwitchedOff(t, "out-0", "http://127.0.0.1:20203")
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{out}, nil)
+	csm := lcCSM(t, []*ProviderSessions{out}, nil)
 
 	sessions, err := wbGet(csm, common.CONSISTENCY_SELECT_ALL_PROVIDERS)
 	require.NoError(t, err)
@@ -80,7 +80,7 @@ func TestWrite_AWriteWithNoCopyElsewhereIsStillLentItsOnlyPrimary(t *testing.T) 
 // that last chance, and is lent the primary rather than ending in "No pairings available".
 func TestWrite_AWriteWithNoCopyYetKeepsItsLastChance(t *testing.T) {
 	out := lcSwitchedOff(t, "out-0", "http://127.0.0.1:20205")
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{out}, nil)
+	csm := lcCSM(t, []*ProviderSessions{out}, nil)
 	csm.providerOptimizer = provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyCost, 0, 1, nil, "dontcare")
 
 	used := NewUsedProviders(nil)

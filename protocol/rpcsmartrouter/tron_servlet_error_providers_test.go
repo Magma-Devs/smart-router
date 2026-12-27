@@ -43,9 +43,9 @@ func tronServletErrorRouterAnswering(t *testing.T, optimizer routersession.Provi
 	chainParser.SetSpec(fixture.CreateMockTronSpec(chainID))
 
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: chainID, ApiInterface: spectypes.APIInterfaceRest}
-	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	csm := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 	hits := &atomic.Int64{}
-	providers := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	providers := map[uint64]*routersession.ProviderSessions{}
 	endpoints := make([]*routersession.Endpoint, 0, 4)
 	for i := range 4 {
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -58,14 +58,14 @@ func tronServletErrorRouterAnswering(t *testing.T, optimizer routersession.Provi
 		connection, err := routersession.NewDirectRPCConnection(context.Background(), common.NodeUrl{Url: upstream.URL}, 5, spectypes.APIInterfaceRest)
 		require.NoError(t, err)
 		endpoint := &routersession.Endpoint{NetworkAddress: upstream.URL, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
-		provider := routersession.NewConsumerSessionWithProvider("tron-"+string(rune('a'+i)), []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+		provider := routersession.NewProviderSessions("tron-"+string(rune('a'+i)), []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
 		providers[uint64(i)] = provider
 		endpoints = append(endpoints, endpoint)
 	}
 	require.NoError(t, csm.UpdateAllProviders(1, providers, nil))
 
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	return &RPCSmartRouterServer{
 		listenEndpoint:     rpcEndpoint,

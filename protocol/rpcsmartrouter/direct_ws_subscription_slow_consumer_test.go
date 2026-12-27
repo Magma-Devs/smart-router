@@ -14,7 +14,7 @@ import (
 
 // droppedClientsCounter counts the slow-consumer drops the manager reports.
 type droppedClientsCounter struct {
-	metrics.NoOpConsumerMetrics
+	metrics.NoOpMetrics
 	dropped atomic.Int32
 }
 

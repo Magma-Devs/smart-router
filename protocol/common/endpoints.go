@@ -81,7 +81,8 @@ const (
 	// WRITE_ANSWER_FORWARDED_ALLOWLIST names the rule that reads a JSON-RPC or Tendermint RPC write
 	// copy's reply under a status other than a 2xx, 401, 402, 403 and 429 (MAG-5232): it is the node's
 	// answer, which goes back as it came, only when the registry flags its verdict
-	// (RouterError.WriteAnswerForwarded), and a copy that may have run makes the outcome unknown
+	// (RouterError.WriteAnswerForwarded) and does not hold it from a write's answer under a status
+	// (writeAnswersHeldUnderAStatus, MAG-6471), and a copy that may have run makes the outcome unknown
 	// before a reply that says the slot is used is read. No reply carries the value: a router source
 	// that declares it is a build that reads a write's replies so, which a test suite reading this
 	// file can tell apart from one that does not.
@@ -115,6 +116,11 @@ const (
 	// which is what makes a client-settable directive an acceptable gate for them.
 	CACHE_TIER_HEADER_NAME    = "Router-Cache-Tier"
 	CACHE_OUTCOME_HEADER_NAME = "Router-Cache-Outcome"
+	// CACHE_MERGE_HEADER_NAME says whether the request waited for another request's answer to
+	// its cache key, and how the wait ended ("pod=served"), "none" when it did not wait
+	// (CacheMerge.HeaderValue). A router run with --inflight-merge emits it under the
+	// router-debug-relay directive, beside the two above; it names nothing internal either.
+	CACHE_MERGE_HEADER_NAME = "Router-Cache-Merge"
 	// these headers need to be lowercase
 	BLOCK_PROVIDERS_ADDRESSES_HEADER_NAME = "router-providers-block"
 	RELAY_TIMEOUT_HEADER_NAME             = "router-relay-timeout"
@@ -144,7 +150,14 @@ const (
 	// method with forbid-caller-cv and a subscription: there this header is ignored with them. The
 	// caller tells by router-cross-validation-all-providers on the reply, which lists the providers
 	// asked: it is absent, or it lists a provider outside the named groups (MAG-6214).
-	CROSS_VALIDATION_HEADER_GROUPS                = "router-cross-validation-groups"
+	CROSS_VALIDATION_HEADER_GROUPS = "router-cross-validation-groups"
+	// CROSS_VALIDATION_HEADER_COMPARE_FIELD names one field of the reply by its path ("result.hash").
+	// The router then compares that field alone, and a reply without it never counts toward agreement.
+	// An operator's policy that mandates cross-validation for the method wins: the header is ignored
+	// and the whole reply is compared. CROSS_VALIDATION_COMPARED_FIELD_HEADER on the reply names the
+	// field that was compared, and is absent when the whole reply was (MAG-6645).
+	CROSS_VALIDATION_HEADER_COMPARE_FIELD         = "router-cross-validation-compare-field"
+	CROSS_VALIDATION_COMPARED_FIELD_HEADER        = "router-cross-validation-compared-field"
 	CROSS_VALIDATION_ALL_PROVIDERS_HEADER_NAME    = "router-cross-validation-all-providers"
 	CROSS_VALIDATION_STATUS_HEADER_NAME           = "router-cross-validation-status"
 	CROSS_VALIDATION_AGREEING_PROVIDERS_HEADER    = "router-cross-validation-agreeing-providers"
@@ -164,8 +177,8 @@ const (
 	CROSS_VALIDATION_PLURALITY_SIZE_HEADER      = "router-cross-validation-plurality-size"
 	CROSS_VALIDATION_PLURALITY_PROVIDERS_HEADER = "router-cross-validation-plurality-providers"
 	// send http request to /router/health to see if the process is up - (ret code 200)
-	DEFAULT_HEALTH_PATH                                       = "/router/health"
-	MAXIMUM_ALLOWED_TIMEOUT_EXTEND_MULTIPLIER_BY_THE_CONSUMER = 4
+	DEFAULT_HEALTH_PATH                                     = "/router/health"
+	MAXIMUM_ALLOWED_TIMEOUT_EXTEND_MULTIPLIER_BY_THE_CLIENT = 4
 )
 
 // FORCE_CACHE_REFRESH_SKIPS names what a request carrying FORCE_CACHE_REFRESH_HEADER_NAME skips: the
@@ -194,6 +207,7 @@ const (
 	CrossValidationReasonInsufficientResponses = "insufficient-responses" // fewer successful responses than the agreement threshold
 	CrossValidationReasonNoAgreement           = "no-agreement"           // enough responses, but none agreed up to the threshold
 	CrossValidationReasonDiversityUnmet        = "diversity-unmet"        // a quorum agreed, but did not span the required number of groups
+	CrossValidationReasonCompareFieldMissing   = "compare-field-missing"  // enough responses, but none carries the one field the request compares (MAG-6645)
 
 	// Request-time (structural) reasons: the request was aborted before any relay completed because the
 	// candidate provider set cannot satisfy the policy. Unlike the quorum-time reasons, a retry against
@@ -239,11 +253,12 @@ var SPECIAL_DIRECTIVE_HEADERS = map[string]struct{}{
 	CROSS_VALIDATION_HEADER_MAX_PARTICIPANTS:    {},
 	CROSS_VALIDATION_HEADER_AGREEMENT_THRESHOLD: {},
 	CROSS_VALIDATION_HEADER_GROUPS:              {},
+	CROSS_VALIDATION_HEADER_COMPARE_FIELD:       {},
 }
 
 type UserData struct {
-	ConsumerIp string
-	DappId     string
+	ClientIp string
+	DappId   string
 }
 
 type NodeUrl struct {
@@ -407,7 +422,7 @@ func (url *NodeUrl) LowerContextTimeout(ctx context.Context, processingTimeout t
 	// allowing the consumer's context to increase the timeout by up to x2
 	// this allows the consumer to get extra timeout than the spec up to a threshold so
 	// the provider wont be attacked by infinite context timeout
-	processingTimeout *= MAXIMUM_ALLOWED_TIMEOUT_EXTEND_MULTIPLIER_BY_THE_CONSUMER
+	processingTimeout *= MAXIMUM_ALLOWED_TIMEOUT_EXTEND_MULTIPLIER_BY_THE_CLIENT
 	if url == nil || url.Timeout <= 0 {
 		return CapContextTimeout(ctx, processingTimeout)
 	}
@@ -768,9 +783,15 @@ type RelayResult struct {
 	IsNodeError         bool
 	ResponseHash        [32]byte // cached SHA256 hash of Reply.Data for cross-validation comparison, zero-value if not computed
 	IsUnsupportedMethod bool     // Indicates this node error is an unsupported method (zero CU, cached)
+	// ResponseHashComputed marks ResponseHash as computed. A zero hash is then a result, not an absence: a
+	// request that compares one field hashes a reply without that field to zero (MAG-6645).
+	ResponseHashComputed bool
 	// CrossValidationFailureReason distinguishes WHY cross-validation failed, surfaced to the client via
 	// the router-cross-validation-failure-reason header. One of CrossValidationReason* ("" on success).
 	CrossValidationFailureReason string
+	// CrossValidationContained is set on a cross-validation consensus that no response hash reached:
+	// the reply was chosen because enough providers contain all of it.
+	CrossValidationContained bool
 	// IsNonRetryable is the umbrella flag the retry state machine consults:
 	// it's true whenever the matched registry RouterError has Retryable=false,
 	// which covers execution reverted, out of gas, invalid signature, double
@@ -812,6 +833,11 @@ type RelayResult struct {
 	// several providers, so there it is an answer from the start, and counts toward the quorum as
 	// any other reply does.
 	IsNotFoundAnswer bool
+	// UpstreamContentEncoding is the Content-Encoding the node's answer came in when its sender decoded
+	// it (routersession.HTTPDirectRPCResponse.DecodeAnswer), its lines joined as one list: the reply
+	// carries the decoded body and no Content-Encoding, so this is for the log of a relay that fails
+	// on the answer's status. Empty when the answer came in no coding.
+	UpstreamContentEncoding string
 	// HasFailedBatchElement — the reply is a batch with at least one element that is not an answer,
 	// each element read as the sender reads one reply forwarded alone, and the sender did not file it
 	// as a node error: with --batch-node-error-on-any off a success masks its siblings, and under
@@ -864,9 +890,19 @@ type RelayResult struct {
 	// headers already read (IsNodeError, StatusCode, CrossValidationFailureReason);
 	// see CacheLookupReport for why the cache_tier counter could not answer this.
 	CacheLookup CacheLookupReport
+	// CacheWrite is what the router decided about writing this reply to its cache, set by the write
+	// path before the result is handed to the relay processor and read by relay_end. The zero value
+	// means no decision was made (CacheWriteDecision).
+	CacheWrite CacheWriteDecision
 	// AttemptLatency is how long the upstream attempt behind this result took; zero when no
 	// upstream was asked (a cache hit, a result the router built itself).
 	AttemptLatency time.Duration
+	// TipBlock is the chain head this reply reported, when it answers a request for the chain's
+	// latest block (the block number, the latest block, a Solana context slot); zero when the reply
+	// reports none: a historical block, a cache hit, a result the router built itself. relay_end and
+	// smartrouter_served_lag_blocks read it for the reply that reached the client, except on the
+	// Solana family.
+	TipBlock int64
 	// FromUnverifiedURL — the result came from a url verification holds out of rotation, because a
 	// check it could not run left nothing to prove the url serves the chain (MAG-5134). Its reply is
 	// served to the caller and never cached, by whichever path writes the cache.

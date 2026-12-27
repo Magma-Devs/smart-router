@@ -221,6 +221,8 @@ func (rpcss *RPCSmartRouterServer) sendWriteBatchSplit(ctx context.Context, anal
 	// The request is one open relay and one end-to-end latency sample, whatever its parts (isSplitPart).
 	rpcss.openRelays.Add(1)
 	defer rpcss.openRelays.Add(-1)
+	// So is its wait on its providers: the time an attempt of either part was out (providerWait).
+	ctx, providers := withProviderWait(ctx)
 	relayPart := func(part writeBatchPart) partOutcome {
 		var partAnalytics *metrics.RelayMetrics
 		if analytics != nil {
@@ -237,13 +239,15 @@ func (rpcss *RPCSmartRouterServer) sendWriteBatchSplit(ctx context.Context, anal
 	go func() { defer wg.Done(); reads = relayPart(split.reads) }()
 	go func() { defer wg.Done(); writes = relayPart(split.writes) }()
 	wg.Wait()
+	providers.stop(time.Now())
 	defer func() {
 		end := rpcss.splitRelayEnd(ctx, protocolMessage, split, start, reads, writes, relayResult, errRet)
-		emitRelayEnd(end)
 		// The request is counted once on smartrouter_requests_outcome_total, from its one event, as a
 		// request that is not split is (writeRelayEnd): its parts count nothing (Part I R-O: "one
 		// relay_end, one increment of the per-request counter").
-		in := relayEndInput{protocolMessage: protocolMessage, result: relayResult, err: errRet, cause: errRet, start: start}
+		in := relayEndInput{protocolMessage: protocolMessage, result: relayResult, err: errRet, cause: errRet, start: start, providers: providers}
+		rpcss.countRelayEnd(in, end)
+		emitRelayEnd(end)
 		if in.result == nil {
 			in.result = &common.RelayResult{}
 		}

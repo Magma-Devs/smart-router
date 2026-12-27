@@ -476,8 +476,8 @@ func (r *wireRequest) restoreCallerIDs(reply []byte, check bool) ([]byte, error)
 	return restored, nil
 }
 
-// replyID is one id member found in a reply: its value and where it sits in the whole reply.
-type replyID struct {
+// replyIDMember is one id member found in a reply: its value and where it sits in the whole reply.
+type replyIDMember struct {
 	value      gjson.Result
 	start, end int
 }
@@ -532,7 +532,7 @@ func (r *wireRequest) restore(reply []byte) ([]byte, error) {
 // A batch that holds a write is not read so: "A copy's non-array reply follows the single-write rules"
 // (R-O), so one object answering it is held to §1 as a lone write's reply is (unnamedObjectMismatch,
 // and a mismatch under an id the router did not send).
-func (r *wireRequest) readBatchErrorObject(reply []byte, id replyID, hasID bool) []byte {
+func (r *wireRequest) readBatchErrorObject(reply []byte, id replyIDMember, hasID bool) []byte {
 	if !hasID || id.value.Type == gjson.Null {
 		return reply
 	}
@@ -588,21 +588,21 @@ func wellFormedJSONRPCError(object []byte) bool {
 
 // topLevelID is the "id" member of trimmed, a JSON object that starts offset bytes into the reply. ok
 // is false when it has none.
-func topLevelID(trimmed []byte, offset int) (replyID, bool) {
+func topLevelID(trimmed []byte, offset int) (replyIDMember, bool) {
 	value := gjson.GetBytes(trimmed, "id")
 	if !value.Exists() {
-		return replyID{}, false
+		return replyIDMember{}, false
 	}
 	start, ok := located(trimmed, value)
 	if !ok {
 		// A value gjson cannot place: find it the slow way, as the whole document.
 		v, s, e, found := objectID(gjson.ParseBytes(trimmed))
 		if !found {
-			return replyID{}, false
+			return replyIDMember{}, false
 		}
-		return replyID{v, offset + s, offset + e}, true
+		return replyIDMember{v, offset + s, offset + e}, true
 	}
-	return replyID{value, offset + start, offset + start + len(value.Raw)}, true
+	return replyIDMember{value, offset + start, offset + start + len(value.Raw)}, true
 }
 
 // located is where value, found in trimmed by gjson, starts in it: gjson's Index, checked against the
@@ -628,12 +628,12 @@ func (r *wireRequest) byWire() map[string]int {
 
 // replyArrayIDs is the id members of trimmed's elements, a JSON array that starts offset bytes into the
 // reply, in order, and how many elements it holds. An element with no id member has no entry.
-func replyArrayIDs(trimmed []byte, offset int) (ids []replyID, elements int) {
+func replyArrayIDs(trimmed []byte, offset int) (ids []replyIDMember, elements int) {
 	elements = int(gjson.GetBytes(trimmed, "#").Int())
 	found := gjson.GetBytes(trimmed, "#.id")
 	values := found.Array()
 	if len(found.Indexes) == len(values) {
-		ids = make([]replyID, 0, len(values))
+		ids = make([]replyIDMember, 0, len(values))
 		placed := true
 		for _, value := range values {
 			start, ok := located(trimmed, value)
@@ -641,7 +641,7 @@ func replyArrayIDs(trimmed []byte, offset int) (ids []replyID, elements int) {
 				placed = false
 				break
 			}
-			ids = append(ids, replyID{value, offset + start, offset + start + len(value.Raw)})
+			ids = append(ids, replyIDMember{value, offset + start, offset + start + len(value.Raw)})
 		}
 		if placed {
 			return ids, elements
@@ -652,7 +652,7 @@ func replyArrayIDs(trimmed []byte, offset int) (ids []replyID, elements int) {
 	members := arrayMembers(gjson.ParseBytes(trimmed))
 	for _, member := range members {
 		if value, start, end, ok := objectID(member); ok {
-			ids = append(ids, replyID{value, offset + start, offset + end})
+			ids = append(ids, replyIDMember{value, offset + start, offset + end})
 		}
 	}
 	return ids, len(members)
@@ -740,7 +740,7 @@ func (r *wireRequest) restoreArray(reply, trimmed []byte, offset int) ([]byte, e
 // error object that is not an array. A batch of reads keeps R-O's reading: its such reply stays the
 // provider's fault (C5), held as a read's is. A short array of results, an element under an id the
 // router did not send, and an array of two elements or more still do not pair.
-func (r *wireRequest) refusesWholeWriteBatch(trimmed []byte, ids []replyID, elements int, byWire map[string]int) bool {
+func (r *wireRequest) refusesWholeWriteBatch(trimmed []byte, ids []replyIDMember, elements int, byWire map[string]int) bool {
 	if !r.batch || !r.holdsWrite || len(r.elements) < 2 || elements != 1 {
 		return false
 	}

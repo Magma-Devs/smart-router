@@ -211,6 +211,11 @@ func (rpcss *RPCSmartRouterServer) splitRelayEnd(ctx context.Context, protocolMe
 			end.replyBytes = len(result.ClientFacing.UpstreamBody)
 		}
 	}
+	// The cache keeps no write, and the write part's own cache object says only that: these are the
+	// read part's.
+	if r != nil {
+		end.cache, end.merge = r.cache, r.merge
+	}
 	for _, part := range []struct {
 		end        *relayEnd
 		name       string
@@ -221,7 +226,7 @@ func (rpcss *RPCSmartRouterServer) splitRelayEnd(ctx context.Context, protocolMe
 		}
 		end.hasReply = end.hasReply || part.end.hasReply
 		if end.servedBy == "" && part.end.hasReply {
-			end.servedBy = part.end.servedBy
+			end.servedBy, end.mergeServed = part.end.servedBy, part.end.mergeServed
 		}
 		if end.crossValidation == nil {
 			end.crossValidation = part.end.crossValidation

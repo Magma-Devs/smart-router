@@ -223,6 +223,11 @@ func (rp *ResultsManagerInst) setErrorResponse(response *RelayResponse, protocol
 	// names the router's own lookup or the request, so the rows read it as UNKNOWN_ERROR, or a
 	// lookup's timeout as the attempt's, and the endpoint was asked nothing (MAG-5134).
 	//
+	// An attempt that went out with an error its sender classified (common.SenderRouterError) is filed
+	// by that verdict, before its text is read (MAG-6556): the verdict its retry, failover and client
+	// reply read. The JSON-RPC sender reads an upstream's 5xx by the node's error in its body where
+	// that decides, and its text names only the status. A sender's UNKNOWN_ERROR is read by the text.
+	//
 	// A REST request the node url answered with a redirect the router does not follow is filed by
 	// its sender's verdict too, NODE_URL_REFUSED (routersession.ErrRedirectNotFollowed, MAG-5254):
 	// the request got no answer to serve. A read's client, and a broadcast's that is not a write, gets
@@ -251,8 +256,8 @@ func (rp *ResultsManagerInst) setErrorResponse(response *RelayResponse, protocol
 		response.RelayResult.ErrorRecords = chainlib.RecordsFromUpstreamBody(common.ChainErrorPolicyOf(rp.chainID).Section(), apiInterfaceOf(protocolMessage), rowMethodOf(protocolMessage), httpErr.StatusCode, httpErr.Body)
 		// The JSON-RPC sender's spec rows act on the node error a 5xx carries (its retry verdict,
 		// classifyDirectRPCErrorWithSpecRows), so the side by side counts it, as it counts the same
-		// error under a 2xx: bitcoind answers a JSON-RPC 1.0 request's errors under a 500, and the 7-
-		// and 30-day windows must see the replies the switch will decide (MAG-5606, MAG-5609).
+		// error under a 2xx: bitcoind answers a JSON-RPC 1.0 request's errors under a 500, and the read
+		// and write windows must see the replies the switch will decide (MAG-5606, MAG-5609).
 		if countsUpstreamBody(apiInterfaceOf(protocolMessage)) {
 			common.ObserveSpecRows(rp.chainID, response.RelayResult.ErrorRecords, common.ReplyContext{
 				Method:  rowMethodOf(protocolMessage),
@@ -325,6 +330,14 @@ func ClassifyAttemptError(err error, chainID string, protocolMessage chainlib.Pr
 	if errors.Is(err, routersession.ErrReplyIDMismatch) {
 		return common.RouterErrorNodeMalformedReply
 	}
+	// An attempt that went out is filed by the verdict its sender gave it (common.SenderRouterError),
+	// the one its retry, failover and client reply read, when that names a fault (MAG-6556). Its
+	// text is the router's: an upstream's status error reads "HTTP 500 Internal Server Error", so
+	// the text rows filed a 5xx whose body the sender read as the caller's mistake, or as the chain's
+	// own row, under the status. The text rows read only an error no sender classified.
+	if verdict := common.SenderRouterError(err); verdict != nil && verdict != common.RouterErrorUnknown {
+		return verdict
+	}
 	classified := common.ClassifyError(common.DetectConnectionError(err), common.ChainFamilyUnknown, common.TransportGRPC, 0, err.Error())
 	if status, ok := restUpstreamStatus(err, protocolMessage); ok && classified == common.RouterErrorUnknown {
 		classified = common.ClassifyError(nil, common.GetChainFamilyOrDefault(chainID), common.TransportREST, status, "")
@@ -375,6 +388,27 @@ type classifiedNodeError struct {
 
 func (e *classifiedNodeError) Unwrap() error { return e.error }
 
+// readableReply is a node's reply as the results manager reads it: under any status but a 2xx
+// (routersession.ReadDecodedUnder), decoded from the Content-Encoding its headers name
+// (routersession.ReadableBody, rulebook Part I R-A, MAG-6466) and masked, as the reply's own bytes
+// are when they are not in a coding (redactNodeReply in rpcsmartrouter). Under any other status its
+// bytes as they came, as before, as its sender read them.
+func readableReply(result common.RelayResult) []byte {
+	data := result.Reply.GetData()
+	if !routersession.ReadDecodedUnder(result.StatusCode) {
+		return data
+	}
+	header := http.Header{}
+	for _, md := range result.Reply.GetMetadata() {
+		header.Add(md.Name, md.Value)
+	}
+	readable, decoded := routersession.ReadableBody(result.StatusCode, header, data)
+	if !decoded {
+		return data
+	}
+	return utils.RedactSecretsBytes(readable)
+}
+
 // verdictOfNodeError is the verdict a node error setValidResponse returned was filed under; nil for
 // any other error.
 func verdictOfNodeError(err error) *common.RouterError {
@@ -421,9 +455,14 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 	// check response error. A reply its sender already read under this status code and found clean
 	// is not read again: the check walks the whole reply, and both ask the request's own rule about
 	// the same bytes (common.CleanReplyCheck).
+	//
+	// A reply under any status but a 2xx is read decoded from its Content-Encoding, as its sender read
+	// it (readableReply, MAG-6466): every reading of the reply below takes readable. The reply keeps
+	// its bytes.
+	readable := readableReply(response.RelayResult)
 	foundError, errorMessage := false, ""
 	if !response.RelayResult.ReplyCheckedClean() {
-		foundError, errorMessage = protocolMessage.CheckResponseError(response.RelayResult.Reply.Data, response.RelayResult.StatusCode)
+		foundError, errorMessage = protocolMessage.CheckResponseError(readable, response.RelayResult.StatusCode)
 	}
 	// A JSON-RPC or Tendermint RPC reply under 401, 402 or 403 is the provider refusing the router,
 	// whatever its body holds, as its sender read it (MAG-5248 item 1): a body that looks like an
@@ -478,7 +517,7 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 		// reply body, which is where the evidence actually is, and only then to a synthetic
 		// description so `err` is never blank.
 		if errorMessage == "" {
-			errorMessage = string(response.RelayResult.Reply.Data)
+			errorMessage = string(readable)
 		}
 		if errorMessage == "" {
 			errorMessage = fmt.Sprintf("node error with no message (status %d)", response.RelayResult.StatusCode)
@@ -504,8 +543,8 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 		// even on errors, so extract the actual JSON-RPC error code from the response body.
 		errorCode := response.RelayResult.StatusCode
 		jsonRPCErrorCode := 0
-		if transport == common.TransportJsonRPC && response.RelayResult.Reply.Data != nil {
-			if code := common.ExtractJSONRPCErrorCode(response.RelayResult.Reply.Data); code != 0 {
+		if transport == common.TransportJsonRPC && readable != nil {
+			if code := common.ExtractJSONRPCErrorCode(readable); code != 0 {
 				errorCode, jsonRPCErrorCode = code, code
 			}
 		}
@@ -524,7 +563,7 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 		// behind a 503 was an ERROR line with its own name (MAG-4375).
 		var ownClassification *common.RouterError
 		if statusClassifier, ok := protocolMessage.GetRPCMessage().(replyStatusClassifier); ok {
-			_, _, errorCode, ownClassification = statusClassifier.ReplyVerdict(response.RelayResult.Reply.Data, response.RelayResult.StatusCode)
+			_, _, errorCode, ownClassification = statusClassifier.ReplyVerdict(readable, response.RelayResult.StatusCode)
 		}
 		// Resolve chain family so Tier-2 chain-specific matchers win over
 		// Tier-1 generic ones. Without this, chain-native codes like Solana's
@@ -535,7 +574,7 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 		// The reply as the rows see it (common.ErrorRecord, PRD §3.1; MAG-5595): one record per batch
 		// element or GraphQL error, from the same body and status the verdict below is read from, through
 		// the chain's shapes (its policy's, PRD §2.4). The spec rows (MAG-5606) match these.
-		response.RelayResult.ErrorRecords = chainlib.RecordsFromReply(common.ChainErrorPolicyOf(rp.chainID).Section(), apiInterfaceOf(protocolMessage), rowMethodOf(protocolMessage), response.RelayResult.StatusCode, response.RelayResult.Reply.Data, checkerMessage)
+		response.RelayResult.ErrorRecords = chainlib.RecordsFromReply(common.ChainErrorPolicyOf(rp.chainID).Section(), apiInterfaceOf(protocolMessage), rowMethodOf(protocolMessage), response.RelayResult.StatusCode, readable, checkerMessage)
 		if request, ok := protocolMessage.GetRPCMessage().(graphQLOccurrences); ok {
 			common.ReadGraphQLPathsAsFields(response.RelayResult.ErrorRecords, request.Occurrences())
 		}
@@ -557,14 +596,14 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 			nodeClassified = common.RouterErrorNodeMalformedReply
 		}
 		if rowReader, ok := protocolMessage.GetRPCMessage().(chainRowVerdictReader); ok && nodeClassified == nil {
-			nodeClassified = rowReader.ChainRowVerdict(response.RelayResult.Reply.Data)
+			nodeClassified = rowReader.ChainRowVerdict(readable)
 		}
 		if nodeClassified == nil {
 			replyContext := common.ReplyContext{
 				Method:          rowMethodOf(protocolMessage),
 				IsWrite:         isWrite(protocolMessage),
 				RESTRead:        isRESTRead(protocolMessage),
-				Body:            response.RelayResult.Reply.Data,
+				Body:            readable,
 				ConnectionError: common.DetectConnectionErrorInReplyText(errorMessage),
 			}
 			common.ObserveSpecRows(rp.chainID, response.RelayResult.ErrorRecords, replyContext)
@@ -585,20 +624,27 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 				// its status, or under a 2xx is unknown and not counted against the provider.
 				if apiInterface := apiInterfaceOf(protocolMessage); apiInterface == spectypes.APIInterfaceJsonRPC || apiInterface == spectypes.APIInterfaceTendermintRPC {
 					nodeClassified = common.JSONRPCReplyVerdict(nodeClassified, response.RelayResult.StatusCode)
+					// A trace whose replay of the block's own transactions failed on a nonce is the
+					// node's state, not the caller's request, as its sender read it
+					// (common.BlockTraceReplayVerdict, MAG-6020). Filed under the transaction words'
+					// verdict instead, the retried attempt counted as the caller's mistake (C2).
+					if replay := common.BlockTraceReplayVerdict(common.ChainScopeOf(rp.chainID), replyContext.Method, response.RelayResult.StatusCode, jsonRPCErrorCode, checkerMessage); replay != nil {
+						nodeClassified = replay
+					}
 				}
 				// A REST read's reply is read in the chapter's order on top of the router's rows, as
 				// its sender read it (common.RESTReadVerdict, MAG-5254).
 				if replyContext.RESTRead {
 					read, _ := protocolMessage.GetRPCMessage().(restRead)
 					nodeClassified = common.RESTReadVerdict(nodeClassified, response.RelayResult.StatusCode,
-						read.IsNotTheNodesAnswer(response.RelayResult.Reply.Data, response.RelayResult.StatusCode))
+						read.IsNotTheNodesAnswer(readable, response.RelayResult.StatusCode))
 				}
 			}
 		}
 		// A batch whose every element is a rate limit by its own code and message is one, as the
 		// sender read it (common.JSONRPCBatchRateLimit, MAG-5487): its joined text keeps no code.
 		if transport == common.TransportJsonRPC && unpaired == nil && !nodeClassified.IsRateLimited() {
-			if verdict := common.JSONRPCBatchRateLimit(chainFamily, apiInterfaceOf(protocolMessage), response.RelayResult.StatusCode, response.RelayResult.Reply.Data); verdict != nil {
+			if verdict := common.JSONRPCBatchRateLimit(chainFamily, apiInterfaceOf(protocolMessage), response.RelayResult.StatusCode, readable); verdict != nil {
 				nodeClassified = verdict
 			}
 		}
@@ -631,7 +677,7 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 		// The payloads are built only for a line that is written.
 		var payload, requestPayload string
 		if utils.IsDebugEnabled() {
-			payload = parser.CapStringLen(chainlib.RedactSignedBytesForLog(protocolMessage, string(response.RelayResult.Reply.Data)))
+			payload = parser.CapStringLen(chainlib.RedactSignedBytesForLog(protocolMessage, string(readable)))
 			requestPayload = parser.CapStringLen(chainlib.RedactSignedBytesForLog(protocolMessage, reqPayload))
 		}
 		common.LogCodedNodeAnswer("received node error reply from provider", loggedErr, nodeClassified, rp.chainID, rp.origin(protocolMessage), errorCode, loggedMessage,

@@ -87,7 +87,7 @@ func newRetryTestStateMachine(t *testing.T, pm chainlib.ProtocolMessage) (*Unifi
 func dispatchBatch(t *testing.T, usedProviders *routersession.UsedProviders, provider string) {
 	t.Helper()
 	before := usedProviders.BatchNumber()
-	usedProviders.AddUsed(routersession.ConsumerSessionsMap{provider: &routersession.SessionInfo{}}, nil)
+	usedProviders.AddUsed(routersession.SessionsMap{provider: &routersession.SessionInfo{}}, nil)
 	require.Equal(t, before+1, usedProviders.BatchNumber(), "the attempt counter must advance, or this test proves nothing")
 }
 

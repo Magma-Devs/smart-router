@@ -239,8 +239,10 @@ func writeVerdictFor(protocolMessage chainlib.ProtocolMessage, relayProcessor *r
 				body:            result.Reply.GetData(),
 				slotAlreadyUsed: result.IsSlotAlreadyUsed,
 				// A chain row claimed the reply under its 5xx (common.ChainClaimsServerErrorReply,
-				// Aptos's 507 mempool_is_full) and the registry flags its verdict as the node's answer.
-				nodesVerdict: result.IsChainClaimedServerError && forwardsWriteAnswer(nodeError.RouterError),
+				// Aptos's 507 mempool_is_full) and the registry flags its verdict as the node's answer,
+				// unless it holds that row from a write's answer under a status (restHeldUnderAStatus).
+				nodesVerdict: result.IsChainClaimedServerError && forwardsWriteAnswer(nodeError.RouterError) &&
+					!restHeldUnderAStatus(protocolMessage, nodeError.RouterError, result.StatusCode, result.Reply.GetData()),
 				alreadyKnown: alreadyKnownVerdict(nodeError.RouterError),
 			}
 			note(readRESTWriteCopy(reading, rows))
@@ -333,6 +335,9 @@ func protocolErrorAnswer(protocolError relaycore.RelayError, scope common.ChainS
 // or not:
 //
 //   - a JSON-RPC reply under a 2xx keeps main's handling (answerUnder2xx);
+//   - one under any other status that a row the registry holds from a write's answer there reads
+//     (heldUnderAStatus: CometBFT's decode refusal under the 500 it answers a GET with, MAG-6471) is
+//     not the node's answer, and that copy may have run, as before the row read it;
 //   - one the results manager flagged as saying the transaction's slot is used (slotAlreadyUsed:
 //     rippled's tefPAST_SEQ, a nonce too low), under any other status but 401, 402, 403, 429 and the
 //     statuses the registry reads as may have reached the node: the node's word on this very
@@ -357,10 +362,15 @@ func readJSONRPCAnswer(status int, body []byte, scope common.ChainScope, slotAlr
 	if status >= http.StatusOK && status < http.StatusMultipleChoices {
 		return answerUnder2xx
 	}
+	statusError := &routersession.HTTPStatusError{StatusCode: status, Body: body}
+	verdict, _ := classifyDirectRPCErrorIn(statusError, scope, common.TransportJsonRPC)
+	if heldUnderAStatus(verdict, statusError) {
+		return notTheNodesAnswer
+	}
 	if slotAlreadyUsed {
 		return slotUsedUnderStatus
 	}
-	if flaggedWriteAnswer(status, body, scope) {
+	if forwardsWriteAnswer(verdict) && readByARow(body, scope) {
 		return nodesVerdictUnderStatus
 	}
 	return notTheNodesAnswer
@@ -403,7 +413,8 @@ func readByARow(body []byte, scope common.ChainScope) bool {
 // reply under a status other than a 2xx, 401, 402, 403 and 429, is the node's answer that goes back
 // as it came: only a verdict the registry flags (RouterError.WriteAnswerForwarded). Every other
 // verdict, or none, leaves the copy one that may have run, a verdict the registry adds later
-// included until it is flagged. A row added later that names a flagged verdict is forwarded at once.
+// included until it is flagged. A row added later that names a flagged verdict is forwarded at once,
+// unless the registry holds it from a write's answer under a status (heldUnderAStatus).
 //
 // The session's score reads the same body by its own rule (answerInsideStatusError), which takes
 // more of it as the node's answer: a throttle, a verdict that may have reached the node (CometBFT's
@@ -412,6 +423,25 @@ func readByARow(body []byte, scope common.ChainScope) bool {
 // A write reads each of them as a copy that may have run.
 func forwardsWriteAnswer(verdict *common.RouterError) bool {
 	return verdict != nil && verdict.WriteAnswerForwarded
+}
+
+// heldUnderAStatus reports whether verdict, the registry's reading of statusError, a write copy's
+// JSON-RPC reply under a non-2xx status, is a row's whose verdict a write does not take as the node's
+// answer under a status (common.WriteAnswerHeldUnderAStatus).
+func heldUnderAStatus(verdict *common.RouterError, statusError *routersession.HTTPStatusError) bool {
+	errorCode, errorMessage := chainlib.ExtractNodeErrorDetails(statusError)
+	return common.WriteAnswerHeldUnderAStatus(verdict, errorCode, errorMessage)
+}
+
+// restHeldUnderAStatus reports whether verdict, the registry's reading of a REST write copy's reply
+// under status, is a row's whose verdict a write does not take as the node's answer under a status
+// (common.RESTWriteAnswerHeldUnderAStatus: the Cosmos gateway's 500 for bytes that do not decode as a
+// transaction, MAG-6471). The reply's message is read as the REST sender read it for the verdict
+// (CheckResponseError), which writes that 500 as a refusal. Such a copy is read by its status, as it
+// was before the REST reader wrote it so.
+func restHeldUnderAStatus(protocolMessage chainlib.ProtocolMessage, verdict *common.RouterError, status int, body []byte) bool {
+	_, errorMessage := protocolMessage.CheckResponseError(body, status)
+	return common.RESTWriteAnswerHeldUnderAStatus(verdict, status, errorMessage)
 }
 
 // nodeErrorEvidence reads a node error that is not the node's JSON-RPC answer (nodeErrorAnswer).
@@ -529,7 +559,9 @@ type restWriteReply struct {
 	// nodesVerdict: the reply is the node's own verdict, which a chain row claimed
 	// (RelayResult.IsChainClaimedServerError: a JSON 500 whose verdict excuses the endpoint, or a 5xx no
 	// status row names that the chain's row reads, such as Aptos's 507 mempool_is_full) and whose
-	// verdict the registry flags as the node's answer (forwardsWriteAnswer).
+	// verdict the registry flags as the node's answer (forwardsWriteAnswer), unless the registry holds
+	// that verdict from a write's answer under the reply's status (restHeldUnderAStatus: the Cosmos
+	// gateway's 500 for a broadcast whose bytes do not decode, MAG-6471).
 	nodesVerdict bool
 	// alreadyKnown: the router read the reply as saying the transaction is already in a mempool or on
 	// chain (alreadyKnownVerdict), such as Cosmos's code 19 under a 200.
@@ -555,7 +587,9 @@ func alreadyKnownVerdict(verdict *common.RouterError) bool {
 //     (reply.nodesVerdict, common.ChainClaimsServerErrorReply): forwarded as it came, with no
 //     Router-Write-Outcome, when no copy may have run (nodesVerdictUnderStatus). Aptos refuses a
 //     transaction its mempool will not take with 507 mempool_is_full, which means it was not
-//     submitted (ticket 5490); beside a copy that may have run the outcome is unknown;
+//     submitted (ticket 5490); beside a copy that may have run the outcome is unknown. A verdict the
+//     registry holds from a write's answer under a status is not one (restHeldUnderAStatus): the
+//     Cosmos gateway's 500 for bytes that do not decode reads on as a 500 below;
 //   - a 429, and a status the registry reads as one that may have reached the node
 //     (rpcInterfaceMessages.ServerStatusMayHaveReachedNode: 502, 504, 522, 524 and every 5xx no status
 //     row names): may have run, whatever the body. No row overrides them;
@@ -617,7 +651,7 @@ func readRESTWriteCopy(reply restWriteReply, rows *restWriteRows) (jsonRPCAnswer
 }
 
 // restWriteRows is a chain's REST write rows, for one write, where they act
-// (common.ChainErrorPolicy.WriteRowsAct): at the switch's stage all, from the bundled specs, on a
+// (common.ChainErrorPolicy.WriteRowsAct): at the switch's stage all, from pinned sources, on a
 // chain whose write_rows names REST.
 type restWriteRows struct {
 	policy *common.ChainErrorPolicy
@@ -813,8 +847,9 @@ func (noAttempt) GetCrossValidationQueriedProviders() []string { return nil }
 func (noAttempt) GetUsedProviders() *routersession.UsedProviders {
 	return routersession.NewUsedProviders(nil)
 }
-func (noAttempt) NodeErrors() []common.RelayResult { return nil }
-func (noAttempt) GetDegradedExtensions() []string  { return nil }
+func (noAttempt) NodeErrors() []common.RelayResult                        { return nil }
+func (noAttempt) GetDegradedExtensions() []string                         { return nil }
+func (noAttempt) CrossValidationAgrees([32]byte, common.RelayResult) bool { return false }
 
 // readInBatchReply is the router's code and sentence for a read in a batch that holds a write, when
 // no provider served the batch: the not-sent write's router error, or NO_PROVIDER_ANSWER when the

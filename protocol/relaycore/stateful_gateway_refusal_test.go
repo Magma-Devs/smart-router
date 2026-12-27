@@ -59,7 +59,7 @@ func newStatefulRestProcessor(t *testing.T) *RelayProcessor {
 	// the setup when a loaded run descheduled the test for longer than it (TryLockSelection checks
 	// the context first); newStatefulBroadcastProcessor takes it the same way.
 	require.NoError(t, usedProviders.TryLockSelection(ctx))
-	usedProviders.AddUsed(routersession.ConsumerSessionsMap{"gateway@test": &routersession.SessionInfo{}, "node@test": &routersession.SessionInfo{}}, nil)
+	usedProviders.AddUsed(routersession.SessionsMap{"gateway@test": &routersession.SessionInfo{}, "node@test": &routersession.SessionInfo{}}, nil)
 	return relayProcessor
 }
 
@@ -133,7 +133,7 @@ func newStatefulGraphQLProcessor(t *testing.T) *RelayProcessor {
 	// the setup when a loaded run descheduled the test for longer than it (TryLockSelection checks
 	// the context first); newStatefulBroadcastProcessor takes it the same way.
 	require.NoError(t, usedProviders.TryLockSelection(ctx))
-	usedProviders.AddUsed(routersession.ConsumerSessionsMap{"gateway@test": &routersession.SessionInfo{}, "node@test": &routersession.SessionInfo{}}, nil)
+	usedProviders.AddUsed(routersession.SessionsMap{"gateway@test": &routersession.SessionInfo{}, "node@test": &routersession.SessionInfo{}}, nil)
 	return relayProcessor
 }
 

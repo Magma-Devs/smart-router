@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/fullstorydev/grpcurl"
@@ -675,9 +676,9 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	httpParams.Headers = tracing.InjectHTTP(requestCtx, httpParams.Headers)
 
 	// STEP 3: Send request using DoHTTPRequest (returns headers + body)
-	startTime := time.Now()
+	call := beginProviderCall(requestCtx)
 	response, err := httpDoer.DoHTTPRequest(requestCtx, httpParams)
-	latency := time.Since(startTime)
+	latency := call.end()
 	tracing.RecordHTTPResponse(span, response)
 
 	if err != nil {
@@ -692,6 +693,11 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	}
 
 	statusCode := response.StatusCode
+	// A node's answer under any status but a 2xx is decoded from its Content-Encoding before anything
+	// reads it (routersession.HTTPDirectRPCResponse.DecodeAnswer, rulebook Part I R-A): every reading
+	// below, the ones that decide which way the reply goes included, reads the node's text, and the
+	// reply carries it decoded, without the Content-Encoding (MAG-6466).
+	upstreamCoding, undecodable := response.DecodeAnswer()
 	// A split batch's part pairs its reply with its requests on the router's ids, read here before the
 	// caller's go back on (notePairing): a request the caller sent under id null and a node's own null-id
 	// object read the same once they are.
@@ -719,15 +725,22 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 			utils.LogAttr("latency", latency),
 		)
 		notePairing(ctx, responseData, answers)
-		httpErr := &routersession.HTTPStatusError{
-			StatusCode:  statusCode,
-			Status:      response.Status, // the upstream's own status line, for the client reply (MAG-4218)
-			Body:        responseData,
-			ContentType: http.Header(response.Headers).Get("Content-Type"),
-		}
+		// The upstream's own status line goes with it, for the client reply (MAG-4218). A body the
+		// router cannot decode is still in its coding here, and the error reads it so
+		// (BodyUndecodable): it is not forwarded. The log names the coding either way (MAG-6466).
+		httpErr := routersession.NewHTTPStatusError(statusCode, response.Status, response.Headers, responseData)
+		httpErr.ContentEncoding = upstreamCoding
 		_, wrapped := classifyDirectRPCErrorWithSpecRows(httpErr, d.chainScope(),
 			specRowsRequestOf(d.chainID, apiInterfaceOfMessage(chainMessage), chainMessage))
 		return nil, wrapped
+	}
+	// Any other answer the router cannot decode is not read, as an answer in a lone gzip that inflates
+	// past the bound is not (routersession.readHTTPResponseBody): another provider is asked, and the
+	// client gets the router's NO_PROVIDER_ANSWER when none answers. A 429 is the exception: it goes
+	// on as it came, and relayInnerDirect fails it on its status, so the client gets the node's 429
+	// with its Retry-After and no body (MAG-6466).
+	if undecodable != nil && statusCode != http.StatusTooManyRequests {
+		return nil, classifyAndWrapIn(fmt.Errorf("failed reading response: %w", undecodable), d.chainScope(), common.TransportJsonRPC)
 	}
 
 	utils.FormatTrace("direct RPC request succeeded",
@@ -853,7 +866,8 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 
 	// STEP 4: Check response for errors using chainMessage (with actual HTTP status). A batch reply is
 	// walked once for both its verdict and whether an element failed beside a success (MAG-5810,
-	// MAG-5061 item 3); any other reply is read by CheckResponseError alone. A request of
+	// MAG-5061 item 3); any other reply is read by CheckResponseError alone. A failed answer was
+	// decoded above, so this reads the node's text. A request of
 	// notifications alone asks for no reply (wireRequest.onlyNotifications): a 2xx with an empty body is
 	// the node's answer to it, not a malformed reply, so it scores no node error and is not asked again.
 	hasError, errorMessage, hasFailedBatchElement := false, "", false
@@ -923,7 +937,8 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 			ProviderAddress: providerAddress,
 			ProviderGroup:   d.groupLabel,
 		},
-		IsNodeError: isNodeError,
+		IsNodeError:             isNodeError,
+		UpstreamContentEncoding: upstreamCoding,
 	}
 	// reading is the batch reply read element by element, when the sender read it so.
 	var reading *common.BatchReading
@@ -1191,6 +1206,12 @@ func classifyJSONRPCNodeErrorWithSpecRows(result *common.RelayResult, scope comm
 	// under a 2xx is unknown, asked of another provider and not counted against this one.
 	verdict := common.ClassifyErrorIn(nil, scope, common.TransportJsonRPC, errorCode, classifierMessage)
 	result.ApplyRouterErrorClassification(common.JSONRPCReplyVerdict(verdict, statusCode))
+	// A block fetched by number or hash supplies its own transactions, so a nonce rejection while
+	// replaying it is the node's state, not the request (common.BlockTraceReplayVerdict, MAG-6020).
+	// The chain's acting spec rows below keep their authority over the final verdict.
+	if replay := common.BlockTraceReplayVerdict(scope, request.ctx.Method, statusCode, errorCode, errorMessage); replay != nil {
+		result.ApplyRouterErrorClassification(replay)
+	}
 	actOnSpecRows(result, request, statusCode, responseData, errorMessage)
 	// A batch reply carries no one code: the rows above read its elements' joined messages under the
 	// batch's status. When every element is a rate limit by its own code and message, so is the batch
@@ -1288,7 +1309,7 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	// unchanged (rulebook Part V row 11, MAG-5254; routersession.RedirectsSameSite and
 	// RedirectsSameSiteResend).
 	redirects := routersession.RESTRedirects(restMessage.IsRead())
-	startTime := time.Now()
+	call := beginProviderCall(requestCtx)
 	response, err := httpDoer.DoHTTPRequest(requestCtx, routersession.HTTPRequestParams{
 		Method:      httpMethod,
 		URL:         fullURL,
@@ -1297,7 +1318,7 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 		ContentType: common.JSONContentType,
 		Redirects:   redirects,
 	})
-	latency := time.Since(startTime)
+	latency := call.end()
 	tracing.RecordHTTPResponse(span, response)
 
 	// Handle transport errors
@@ -1316,6 +1337,18 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	// (unclearWriteOutcomeFor, MAG-6236).
 	if routersession.RedirectOrInformational(response.StatusCode) {
 		return nil, common.NewRouterErrorWrapping(common.RouterErrorNodeURLRefused, routersession.ErrRedirectNotFollowed)
+	}
+
+	// A node's answer under any status but a 2xx is decoded from its Content-Encoding before anything
+	// reads it (routersession.HTTPDirectRPCResponse.DecodeAnswer, rulebook Part I R-A): every reading
+	// below, the claim and the write rules included, reads the node's text, and the reply carries it
+	// decoded, without the Content-Encoding (MAG-6466). An answer the router cannot decode
+	// is not read, as one in a lone gzip that inflates past the bound is not: another provider is
+	// asked. An answer the relay fails on by its status (answerFailsOnItsStatus) is the exception: it
+	// goes on as it came, and the failed-relay path does not forward a body it cannot read.
+	upstreamCoding, undecodable := response.DecodeAnswer()
+	if undecodable != nil && !answerFailsOnItsStatus(response.StatusCode) {
+		return nil, classifyAndWrap(fmt.Errorf("failed reading response: %w", undecodable), d.chainFamily, common.TransportREST)
 	}
 
 	// Transport-level malformed detection for REST 2xx responses. Unlike
@@ -1337,7 +1370,8 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	}
 
 	// Let the chain message parse domain-specific REST errors (e.g. Cosmos tx errors on HTTP 200)
-	// and say whether the status is a success at all.
+	// and say whether the status is a success at all. A failed answer was decoded above, so the rows
+	// read the node's text.
 	hasError, errorMessage := chainMessage.CheckResponseError(response.Body, response.StatusCode)
 	if hasError && errorMessage != "" {
 		utils.FormatDebug("REST response contains error",
@@ -1399,7 +1433,8 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 			ProviderAddress: providerAddress,
 			ProviderGroup:   d.groupLabel,
 		},
-		IsNodeError: isNodeError, // Correct transport-level classification
+		IsNodeError:             isNodeError, // Correct transport-level classification
+		UpstreamContentEncoding: upstreamCoding,
 	}
 	if hasError {
 		if !restMessage.IsRead() {
@@ -1415,6 +1450,8 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 		// A JSON 500 whose verdict excuses the endpoint, or a 5xx no status row names whose body the
 		// chain's own row reads, is the node's answer, filed by that verdict: the relay path serves it
 		// rather than taking the status as a transport failure (common.ChainClaimsServerErrorReply).
+		// The claim reads the decoded body, as the verdict does. A body the router could not
+		// decode is no JSON so read, and stays a failure.
 		if common.ChainClaimsServerErrorReply(d.chainFamily, response.StatusCode, response.Body, errorMessage) {
 			result.IsOwnVerdict = true
 			result.IsChainClaimedServerError = true
@@ -1471,14 +1508,22 @@ func (d *DirectRPCRelaySender) sendGraphQLRelay(
 	tracing.RecordHTTPRequest(span, httpParams.Method, httpParams.URL, d.logName())
 	httpParams.Headers = tracing.InjectHTTP(requestCtx, httpParams.Headers)
 
-	startTime := time.Now()
+	call := beginProviderCall(requestCtx)
 	response, err := httpDoer.DoHTTPRequest(requestCtx, httpParams)
-	latency := time.Since(startTime)
+	latency := call.end()
 	tracing.RecordHTTPResponse(span, response)
 
 	if err != nil {
 		tracing.RecordError(span, d.namedError(err))
 		return nil, classifyAndWrap(err, d.chainFamily, common.TransportREST)
+	}
+
+	// A node's answer under any status but a 2xx is decoded from its Content-Encoding before anything
+	// reads it, and an answer the router cannot decode is not read unless the relay fails on its
+	// status, as on REST (MAG-6466).
+	upstreamCoding, undecodable := response.DecodeAnswer()
+	if undecodable != nil && !answerFailsOnItsStatus(response.StatusCode) {
+		return nil, classifyAndWrap(fmt.Errorf("failed reading response: %w", undecodable), d.chainFamily, common.TransportREST)
 	}
 
 	// Every GraphQL reply is a JSON document, errors included. A 2xx body that starts like one
@@ -1502,7 +1547,8 @@ func (d *DirectRPCRelaySender) sendGraphQLRelay(
 	}
 
 	// One reading of the body for both the verdict and the status the registry files it under: a
-	// read's reply can be megabytes. chainMessage.CheckResponseError is this same method.
+	// read's reply can be megabytes. chainMessage.CheckResponseError is this same method. A failed
+	// answer was decoded above, so this reads the node's text.
 	hasError, errorMessage, classificationStatus, ownClassification := graphqlMessage.ReplyVerdict(response.Body, response.StatusCode)
 	if hasError && errorMessage != "" {
 		utils.FormatDebug("GraphQL response contains error",
@@ -1539,15 +1585,20 @@ func (d *DirectRPCRelaySender) sendGraphQLRelay(
 			ProviderAddress: providerAddress,
 			ProviderGroup:   d.groupLabel,
 		},
-		IsNodeError: isNodeError,
+		IsNodeError:             isNodeError,
+		UpstreamContentEncoding: upstreamCoding,
 		// A Sui transaction looked up by its digest and answered null (MAG-5121 P6, R23).
 		IsNotFoundAnswer: hasError && graphqlMessage.ReplyIsNotFound(response.Body, response.StatusCode),
 	}
 	switch {
 	case ownClassification != nil:
-		// Preserve the body verdict from GraphQL's read or chain write rows even under a 5xx.
+		// Preserve the body verdict from GraphQL's read or chain write rows even under a 5xx, and serve
+		// the reply as the node's: a failed answer in a content coding was decoded above, so the reply
+		// carries the node's text. An answer the router could not decode keeps the verdict
+		// but is never served as the node's reply: it is still in its coding, so the 5xx stays a
+		// failure, which the failed-relay path does not forward (MAG-6466).
 		result.ApplyRouterErrorClassification(ownClassification)
-		result.IsOwnVerdict = true
+		result.IsOwnVerdict = undecodable == nil
 	case hasError:
 		// A write without chain rows is still filed by the shared rows under the status its verdict
 		// stands for (a caller's error as a 400), until the write verdicts land (MAG-5122).
@@ -1624,9 +1675,9 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 	tracing.RecordGRPCRequest(span, methodPath, d.directConnection.GetURL(), d.logName())
 	tracing.InjectGRPC(requestCtx, headers)
 
-	startTime := time.Now()
+	call := beginProviderCall(requestCtx)
 	response, err := d.directConnection.SendRequest(requestCtx, requestData, headers)
-	latency := time.Since(startTime)
+	latency := call.end()
 	tracing.RecordGRPCResponse(span, response)
 
 	if err != nil {
@@ -1747,7 +1798,9 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 				}
 				// A copy of the chain's write is read by the chain's own list (MAG-5186), which files
 				// some statuses unlike the status table: on Sui, RESOURCE_EXHAUSTED is a throttle with
-				// or without a wait, and FAILED_PRECONDITION is a lock conflict the caller caused.
+				// or without a wait, and FAILED_PRECONDITION is a lock conflict the caller caused; on a
+				// Cosmos SDK chain, an UNKNOWN that opens with the SDK's codespace and code is a refusal
+				// of the transaction (MAG-6471).
 				if copyReading, known := grpcMessage.WriteCopy(grpcErr.Code, grpcErr.Message); known && copyReading.Verdict != nil {
 					result.ApplyRouterErrorClassification(copyReading.Verdict)
 				}
@@ -1846,7 +1899,10 @@ func grpcMethodIsServerStreaming(
 	if grpcRelayNeedsDescriptor(chainMessage) {
 		checkCtx, cancel := context.WithTimeout(ctx, window)
 		defer cancel()
+		// Waiting for the node's definition is waiting for the provider.
+		call := beginProviderCall(ctx)
 		methodDesc, err := resolver.ResolveMethodDescriptor(checkCtx, methodPath)
+		call.end()
 		return err == nil && methodDesc.IsServerStreaming()
 	}
 	if methodDesc := cachedGRPCMethodDescriptor(conn, methodPath); methodDesc != nil {
@@ -1898,18 +1954,35 @@ func looksLikeJSONOpening(data []byte) bool {
 	return false
 }
 
+// answerFailsOnItsStatus reports whether relayInnerDirect fails a relay on the status of a REST or
+// GraphQL answer the router cannot decode: a 429, or a 5xx other than a 501 (failsByStatus there; an
+// answer it cannot read is never carried as the node's reply). Such an answer goes on as it came,
+// and the failed-relay path reads it as one it cannot decode (routersession.NewHTTPStatusError,
+// BodyUndecodable): it is not forwarded, but for a 429's status and Retry-After (MAG-6466).
+func answerFailsOnItsStatus(statusCode int) bool {
+	return statusCode == http.StatusTooManyRequests ||
+		(statusCode >= http.StatusInternalServerError && statusCode != http.StatusNotImplemented)
+}
+
 // convertHTTPHeadersToMetadata turns an upstream's response headers (http.Header or gRPC
 // metadata, both map[string][]string) into reply metadata, one entry per name with the
-// first value. The set is raw: SendDirectRelay passes it through
-// common.FilterUpstreamReplyMetadata before it leaves the sender (MAG-3104).
+// first value. Content-Encoding is the exception: its lines are one list of the codings the
+// body is in, in the order they were applied (RFC 9110 5.3, 8.4), so they are joined, and a
+// body sent under two lines is not forwarded naming its first coding alone (MAG-6466). The set
+// is raw: SendDirectRelay passes it through common.FilterUpstreamReplyMetadata before it
+// leaves the sender (MAG-3104).
 func convertHTTPHeadersToMetadata(headers map[string][]string) []pairingtypes.Metadata {
 	metadata := make([]pairingtypes.Metadata, 0, len(headers))
 	for name, values := range headers {
 		if len(values) > 0 {
 			// Use first value (most headers are single-value)
+			value := values[0]
+			if len(values) > 1 && strings.EqualFold(name, "Content-Encoding") {
+				value = strings.Join(values, ", ")
+			}
 			metadata = append(metadata, pairingtypes.Metadata{
 				Name:  name,
-				Value: values[0],
+				Value: value,
 			})
 		}
 	}

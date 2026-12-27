@@ -43,7 +43,7 @@ func TestLifecycleEventsCatalog_MatchesTheLinesWritten(t *testing.T) {
 	}
 	ctx := context.Background()
 	lines := captureLinesAtWarn(t, func() {
-		csm := CreateConsumerSessionManager()
+		csm := CreateSessionManager()
 		pairing := createPairingList("", true)
 		require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, pairing, nil))
 		block := func(address string) {
@@ -69,7 +69,7 @@ func TestLifecycleEventsCatalog_MatchesTheLinesWritten(t *testing.T) {
 		}, 5*time.Second, 10*time.Millisecond, "the epoch's release pass lets the carried block back in")
 		// A block that was reported carries too, and is let back in once its probe passes.
 		const probedAddress = "provider-probed"
-		probed := CreateConsumerSessionManager()
+		probed := CreateSessionManager()
 		require.NoError(t, probed.UpdateAllProviders(firstEpochHeight, epochPairing(t, probedAddress, true), nil))
 		require.NoError(t, probed.blockProvider(ctx, probedAddress, BlockReasonAllEndpointsDisabled, true,
 			probed.atomicReadCurrentEpoch(), MaxConsecutiveConnectionAttempts, 0, nil))
@@ -77,7 +77,7 @@ func TestLifecycleEventsCatalog_MatchesTheLinesWritten(t *testing.T) {
 		awaitEpochReleasePass(t, probed)
 
 		// Nothing can be selected.
-		empty := CreateConsumerSessionManager()
+		empty := CreateSessionManager()
 		empty.releaseBlockedProvidersIfPoolEmpty(ctx, 1, &ignoredProviders{providers: map[string]struct{}{}}, 10,
 			spectypes.NOT_APPLICABLE, "", nil, nil, 0, 0, "", "", 0, 0)
 	})

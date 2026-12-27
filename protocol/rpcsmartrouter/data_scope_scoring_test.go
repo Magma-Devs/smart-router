@@ -170,8 +170,8 @@ func TestDataScopeAnswerScoresSyncOnly(t *testing.T) {
 			endpoint := &routersession.Endpoint{NetworkAddress: upstream.URL}
 			directConn, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL}, 5, "")
 			require.NoError(t, err)
-			session := &routersession.SingleConsumerSession{
-				Parent: &routersession.ConsumerSessionsWithProvider{
+			session := &routersession.SingleSession{
+				Parent: &routersession.ProviderSessions{
 					PublicAddress: provider,
 					Endpoints:     []*routersession.Endpoint{endpoint},
 				},
@@ -187,7 +187,7 @@ func TestDataScopeAnswerScoresSyncOnly(t *testing.T) {
 			session.ConsecutiveErrors = []error{errors.New("an earlier failure")}
 
 			usedProviders := routersession.NewUsedProviders(nil)
-			sessions := routersession.ConsumerSessionsMap{provider: &routersession.SessionInfo{Session: session}}
+			sessions := routersession.SessionsMap{provider: &routersession.SessionInfo{Session: session}}
 			usedProviders.AddUsed(sessions, nil)
 			require.NoError(t, session.SetUsageForSession(0, nil, usedProviders, routersession.NewRouterKey(nil)))
 
@@ -199,7 +199,7 @@ func TestDataScopeAnswerScoresSyncOnly(t *testing.T) {
 				listenEndpoint:    rpcEndpoint,
 				chainParser:       chainParser,
 				consistencyConfig: relaycore.DefaultConsistencyValidationConfig(),
-				sessionManager: routersession.NewConsumerSessionManager(rpcEndpoint, spy, nil, "test-router",
+				sessionManager: routersession.NewSessionManager(rpcEndpoint, spy, nil, "test-router",
 					routersession.NewActiveSubscriptionProvidersStorage()),
 			}
 

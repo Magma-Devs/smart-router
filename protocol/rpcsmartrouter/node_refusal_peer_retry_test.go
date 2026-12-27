@@ -47,7 +47,7 @@ type refusalReply struct {
 func TestNodeRefusal_AskedOfAPeerBeforeFailingTheCaller_MAG2771(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -168,7 +168,7 @@ func TestNodeRefusal_AskedOfAPeerBeforeFailingTheCaller_MAG2771(t *testing.T) {
 func TestNodeRefusal_EveryProviderRefuses_TheCallerGetsTheRefusal_MAG2771(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -197,7 +197,7 @@ func TestNodeRefusal_EveryProviderRefuses_TheCallerGetsTheRefusal_MAG2771(t *tes
 func TestNodeRefusal_UnlistedMethodRefusalIsFinal_MAG2771(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -235,7 +235,7 @@ func TestNodeRefusal_UnlistedMethodRefusalIsFinal_MAG2771(t *testing.T) {
 func TestNodeRefusal_ThePeersTerminalAnswerReachesTheCaller_MAG2771(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -306,7 +306,7 @@ func classifyLikeTheJSONRPCSender(t *testing.T, chainParser chainlib.ChainParser
 // is asked of the refuser first and a retry has exactly one other provider to go to. Weighted
 // selection between two primaries made which one is asked first unpredictable, and a case where
 // the refuser is never asked first tests nothing.
-func newRefusalTestServer(t *testing.T, chainParser chainlib.ChainParser, logs *metrics.RPCConsumerLogs, refuser, peer refusalReply) (*[2]int64, *RPCSmartRouterServer) {
+func newRefusalTestServer(t *testing.T, chainParser chainlib.ChainParser, logs *metrics.RPCLogs, refuser, peer refusalReply) (*[2]int64, *RPCSmartRouterServer) {
 	t.Helper()
 	hits, server, _ := newRefusalTestServerForChain(t, "ETH1", chainParser, logs, refuser, peer)
 	return hits, server
@@ -314,16 +314,16 @@ func newRefusalTestServer(t *testing.T, chainParser chainlib.ChainParser, logs *
 
 // newRefusalTestServerForChain is newRefusalTestServer for another JSON-RPC chain. It also returns
 // the refuser's and the peer's endpoints, whose health a test can read.
-func newRefusalTestServerForChain(t *testing.T, chainID string, chainParser chainlib.ChainParser, logs *metrics.RPCConsumerLogs, refuser, peer refusalReply) (*[2]int64, *RPCSmartRouterServer, [2]*routersession.Endpoint) {
+func newRefusalTestServerForChain(t *testing.T, chainID string, chainParser chainlib.ChainParser, logs *metrics.RPCLogs, refuser, peer refusalReply, addons ...string) (*[2]int64, *RPCSmartRouterServer, [2]*routersession.Endpoint) {
 	t.Helper()
 	ctx := context.Background()
 	hits := &[2]int64{}
 	var endpoints [2]*routersession.Endpoint
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: chainID, ApiInterface: spectypes.APIInterfaceJsonRPC}
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, chainID)
-	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	csm := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 
-	tiers := []map[uint64]*routersession.ConsumerSessionsWithProvider{{}, {}}
+	tiers := []map[uint64]*routersession.ProviderSessions{{}, {}}
 	for i, upstreamCfg := range []struct {
 		name  string
 		reply refusalReply
@@ -336,11 +336,15 @@ func newRefusalTestServerForChain(t *testing.T, chainID string, chainParser chai
 			_, _ = w.Write([]byte(reply.body))
 		}))
 		t.Cleanup(upstream.Close)
-		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL}, 5, "")
+		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL, Addons: addons}, 5, "")
 		require.NoError(t, err)
 		endpoint := &routersession.Endpoint{NetworkAddress: upstream.URL, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
+		endpoint.Addons = make(map[string]struct{}, len(addons))
+		for _, addon := range addons {
+			endpoint.Addons[addon] = struct{}{}
+		}
 		endpoints[i] = endpoint
-		provider := routersession.NewConsumerSessionWithProvider(upstreamCfg.name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+		provider := routersession.NewProviderSessions(upstreamCfg.name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
 		tiers[i][uint64(i)] = provider
 	}
