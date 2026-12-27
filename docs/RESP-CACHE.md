@@ -565,7 +565,9 @@ the same thing is the node's reading, not the router's. A request the layout can
 to keeps the hash of its own bytes: one that is not valid JSON, one with an object that repeats
 a member name (case ignored), one with a member name written with an escape or a byte outside
 printable ASCII, and one nested deeper than 16 levels. A REST body, a gRPC message and a GraphQL
-query are hashed as their bytes.
+query are hashed as their bytes. With `--additional-cache-metrics` the router counts the lookups
+whose request is written a way another client writes differently, and changes no key for it
+([METRICS.md](METRICS.md#another-spelling-of-the-same-call)).
 
 Routers that share a keyspace must build the key the same way. A router that reads the layout
 and one that does not find each other's entries only for a request already written in that

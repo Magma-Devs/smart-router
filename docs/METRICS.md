@@ -267,7 +267,7 @@ They split into **endpoint-scoped** (`rpc_endpoint_*`) and **router-scoped**
 | `rpc_endpoint_url_answered_until_seconds` | Gauge | as `rpc_endpoint_url_latest_block` | Unix time until which the url counts as answering: its last answer, an answered poll or a harvested relay, plus max(2m, 6 x the interval the url's tracker polls at): up to 4 polls the traffic gate skips, the poll after them, and one interval for that poll's answer. The tracker caps that interval at 1 minute, so BTC polls every minute and a BTC url that dies reads as down 6 minutes after its last answer; ETH and TON keep the 2-minute floor. Past it, the url has stopped answering: it is down, not stuck, and serves no stale block. Compare with `timestamp(rpc_endpoint_url_answered_until_seconds)`, the time the sample was scraped, not `time()`: with `time()` a scrape that arrives late flips an answering url to down, where `timestamp()` only delays the verdict. |
 | `rpc_endpoint_url_relays_serviced_total` | Counter | as `rpc_endpoint_url_latest_block` | Relays one node url of a provider answered, an answer carrying a node error included: the per-url counterpart of `rpc_endpoint_total_relays_serviced`, so a page about a url can ask whether customers' requests reach it. |
 | `rpc_endpoint_url_block_tracking` | Gauge | as `rpc_endpoint_url_latest_block` | Whether the router tracks the head of the url: `1` = it has a block tracker, `0` = not tracked by design. A url is not tracked by design when it serves only its add-on collections (`standalone-addons`) and none of them declares a way to read the head, for example a service that only accepts transactions. A custom-head chain such as Solana also leaves an explicitly configured `WS-ONLY` ws/wss connection untracked when it has no declared unary head method. The spec must support subscriptions; ordinary HTTP and general-purpose WebSocket RPC connections keep their head trackers. A url whose `methods` list leaves out the method the head is read with (`eth_blockNumber` on an EVM chain, the head request of a custom-head chain) is not tracked by design either, while another url of the same provider entry reads the head: one with no list, or with a list that names that method, and the provider's head comes from that url (MAG-5861). Such a url has no block polls, no `rpc_endpoint_url_latest_block` series and no probe score; its health is known only from the relays it serves. A url whose list leaves out the head method, with no other url in its entry that reads the head, is polled as any url is, and its series is `1`. When every url of the entry leaves the head method out, the first of them in the entry's configured order is polled and reads the head for the rest, which are `0`. A url on an internal path whose collections declare no way to read the head, while another path's collections do, is not tracked by design either: the head request it would borrow is a method of that other path. Avalanche's `/C/avax`, `/P` and `/X` beside `/C/rpc`, and Starknet's `/rpc/pathfinder/v0.1`, are such paths. An internal path the spec does not list, or a spec whose collections declare no way to read the head at all, keeps its tracker, whose start fails and is retried. Use it to tell "no block height by design" from "block polls are missing". Unlike `rpc_endpoint_url_latest_block`, a ws/wss url has this series too: `0` for a subscription-only connection held untracked by design, otherwise `1`. The router writes it again for every url on each tracker reconcile pass (every 15 seconds), and deletes it when the url leaves the pairing: it is removed from the config, or periodic re-verification demotes its provider. |
-| `rpc_endpoint_url_out_of_rotation` | Gauge | as `rpc_endpoint_url_latest_block`, plus `reason` | 1 while one node url of a provider is out of rotation, labelled with why (MAG-5244). `reason` is `unreachable` (requests to it got no answer), `node-error` (the node answered with its own failure), `access-refused` (the url refused the router, HTTP 401, 402 or 403 or gRPC 7 or 16, and so did the probe sent at once: the refusal path, [REFUSAL-PATH.md](REFUSAL-PATH.md), MAG-6269), `head-stalled` (it answers, but its block stopped moving while another url moved on), `verification-inconclusive` (verification could not run a check on it, for want of a gRPC method definition no provider of the chain has given, MAG-5134, or a check asked although the url's `methods` list leaves out its method decided nothing: a timeout, an HTTP error status, an error reply that is not method-unknown, MAG-5861; it is admitted, lent only as a route's last url, and its replies are never cached) or `unspecified` (should not appear). A url out for two reasons has two series. The series exists only while the url is out, so "is anything out" is `count(rpc_endpoint_url_out_of_rotation)`. Absent does not mean the url gets traffic: a url held off after a 429 (rate-limit hold-off) is skipped by selection and has no series here. Written once per probe cycle (every 5s by default, `--probe-loop-interval`), from the same record `/debug/endpoint-state` shows, so it can be up to one cycle behind. ws/wss urls have no series: no relay is sent to one and the head-stall step skips them. The refusal path can still take one out (`access-refused`, after a refused subscription upgrade and a refused probe) and writes no series for it; on a provider with only ws/wss urls, the url's live subscriptions then end once it has stayed out for the head-stall grace. A url refused by a verification has none either; it is on `smartrouter_provider_verification_failed` with `scope="url"`. A url verification admitted held has one, `verification-inconclusive`, from its first cycle until a pass runs the check; the operator reset (`/debug/reset-all`) runs no check and leaves it. This is the cause behind a blocked provider: `smartrouter_csm_provider_blocked` says a provider has no usable url, and this says why each url is out. A provider demoted by a verification is not here; it is on `smartrouter_provider_verification_failed` with `scope="provider"`. When the chart lists one url twice (an `archive` entry), the url is out for a reason when either entry is. |
+| `rpc_endpoint_url_out_of_rotation` | Gauge | as `rpc_endpoint_url_latest_block`, plus `reason` | 1 while one node url of a provider is out of rotation, labelled with why (MAG-5244). `reason` is `unreachable` (requests to it got no answer), `node-error` (the node answered with its own failure), `access-refused` (the url refused the router, HTTP 401, 402 or 403 or gRPC 7 or 16, and so did the probe sent at once: the refusal path, [REFUSAL-PATH.md](REFUSAL-PATH.md), MAG-6269), `head-stalled` (it answers, but its block stopped moving while the chain moved on), `verification-inconclusive` (verification could not run a check on it, for want of a gRPC method definition no provider of the chain has given, MAG-5134, or a check asked although the url's `methods` list leaves out its method decided nothing: a timeout, an HTTP error status, an error reply that is not method-unknown, MAG-5861; it is admitted, lent only as a route's last url, and its replies are never cached) or `unspecified` (should not appear). A url out for two reasons has two series. The series exists only while the url is out, so "is anything out" is `count(rpc_endpoint_url_out_of_rotation)`. Absent does not mean the url gets traffic: a url held off after a 429 (rate-limit hold-off) is skipped by selection and has no series here. Written once per probe cycle (every 5s by default, `--probe-loop-interval`), from the same record `/debug/endpoint-state` shows, so it can be up to one cycle behind. ws/wss urls have no series: no relay is sent to one and the head-stall step skips them. The refusal path can still take one out (`access-refused`, after a refused subscription upgrade and a refused probe) and writes no series for it; on a provider with only ws/wss urls, the url's live subscriptions then end once it has stayed out for the head-stall grace. A url refused by a verification has none either; it is on `smartrouter_provider_verification_failed` with `scope="url"`. A url verification admitted held has one, `verification-inconclusive`, from its first cycle until a pass runs the check; the operator reset (`/debug/reset-all`) runs no check and leaves it. This is the cause behind a blocked provider: `smartrouter_csm_provider_blocked` says a provider has no usable url, and this says why each url is out. A provider demoted by a verification is not here; it is on `smartrouter_provider_verification_failed` with `scope="provider"`. When the chart lists one url twice (an `archive` entry), the url is out for a reason when either entry is. |
 | `rpc_endpoint_url_out_of_rotation_exits_total` | Counter | as `rpc_endpoint_url_out_of_rotation` | Times the url went from in rotation to out, under the reason that took it out. One outage is one exit: a url that is out and gains a second reason (a url out for `node-error` that the head-stall step also marks) adds nothing, and the gauge shows both reasons while they hold. When the url went out for several reasons within one probe cycle, the exit carries the first of them in this order: `unreachable`, `node-error`, `access-refused`, `head-stalled`, `verification-inconclusive`. So `sum by (url) (increase(rpc_endpoint_url_out_of_rotation_exits_total[6h]))` is how many times the url went out, and the `reason` label why each time. It counts a hold shorter than a scrape interval too, which the gauge cannot show. Every url that takes relays has a series at 0 for `unreachable`, `node-error`, `access-refused`, `head-stalled` and `verification-inconclusive` from the first probe cycle, in rotation or not, so `increase()` sees its first exit on a new pod as well. The exception is a url the router builds held (`verification-inconclusive`): it is out from its first cycle, so on a new pod that exit is born with its series and `increase()` cannot see it; the gauge shows it. A url a later verification pass holds after it served is counted. Not counted: a url that came back and went out again within one probe cycle (5 s by default), since it reads out at both; and an exit on an endpoint that a pairing rebuild replaced before the next cycle read it. When the chart lists the url twice (an `archive` entry), the url is out when either entry is, and the two going out are one exit. Not `rpc_endpoint_url_out_of_rotation_total`: in the OpenMetrics format that name would declare the gauge's family a second time and make the page invalid. |
 | `rpc_endpoint_fetch_latest_fails` | Counter | `spec`, `apiInterface`, `endpoint_id` | Latest-block fetch failures. An **event** counter, not a request counter — see the note below. |
 | `rpc_endpoint_fetch_block_fails` | Counter | `spec`, `apiInterface`, `endpoint_id` | Block-by-number fetches the chain tracker made that got no block hash: an error answer, a rate limit, a reply with no hash, a transport failure. Only fork detection (`--enable-fork-detection`, off by default) fetches blocks by number, so without it this series is absent. A failed fetch fails the poll cycle without counting in `rpc_endpoint_fetch_latest_fails`. One count per fetch: a Solana-family fetch that steps back over skipped slots is one fetch. |
@@ -1103,6 +1103,7 @@ histogram_quantile(0.95, sum by (spec, endpoint_id, le) (rate(smartrouter_served
 | `smartrouter_cache_latency_milliseconds` | Histogram | `spec`, `apiInterface`, `method`, `cache_tier` | Cache lookup latency, observed on **every attempted lookup** (hits and non-hits). |
 | `smartrouter_cache_lookup_bypassed_total` | Counter | `spec`, `apiInterface`, `method`, `reason` | With `--additional-cache-metrics`. Batches of a client request for which a cache tier was active and none was asked, by the rule that applied ([why no tier was asked](#why-no-tier-was-asked)). A batch is one attempt to serve the request: the first, each retry and each hedge; a write's broadcast and a cross-validated round go to several providers and are one batch each. Its cache step runs before a provider is chosen for it, so a batch is counted even when it then finds no provider left and sends nothing. `smartrouter_cache_requests_total` counts none of these. |
 | `smartrouter_cache_lookup_results_total` | Counter | `spec`, `apiInterface`, `method`, `key`, `result` | With `--additional-cache-metrics`. Lookups on the primary tier, by the kind of key they used ([the kind of key](#the-kind-of-key)) and what they found ([what a lookup found](#what-a-lookup-found)). It splits the lookups `smartrouter_cache_requests_total{cache_tier="primary"}` counts and sums to it. |
+| `smartrouter_cache_lookup_spellings_total` | Counter | `spec`, `apiInterface`, `method`, `spelling` | With `--additional-cache-metrics`. Lookups on the primary tier whose request is written a way another client writes differently, by the spelling it holds ([another spelling of the same call](#another-spelling-of-the-same-call)). A lookup is counted once under each spelling its request holds and not at all when it holds none, so the values do not sum to the lookups. Counting changes no key. |
 | `smartrouter_cache_misses_in_flight_total` | Counter | `spec`, `apiInterface`, `method` | With `--additional-cache-metrics`. Client requests that no cache tier served, their primary lookup and then the secondary tier where one is active, while another such request for the same cache entry had not ended on this router. A request the secondary tier served is not counted (`TestCacheDecisions_ServedBySecondaryIsNotInFlight`). Once per client request, whatever its retries and hedges. A router run without `--inflight-merge` sends each of them; with it such a request waits for the other one's answer ([the in-flight merge](#the-in-flight-merge)) and is still counted here. Counted on one router; identical requests that land on two routers of a deployment are not seen. |
 | `smartrouter_cache_writes_total` | Counter | `spec`, `apiInterface`, `method`, `key`, `store` | With `--additional-cache-metrics`. Replies handed to the cache backend for writing, by the kind of key and by the store, which decides the entry's lifetime: `finalized` or `non_finalized`. A `debug_traceBlockByHash` reply is the exception: under `non_finalized`, a whole trace is held for two minutes. Counted when the write is issued, whatever the backend then answers; the same writes `smartrouter_cache_entry_bytes` observes. A `key` of `final_block` under `store` `non_finalized` is a settled block that got the short lifetime: the batch also held a request that names no block, or the reply itself said it was not final. |
 | `smartrouter_cache_write_skipped_total` | Counter | `spec`, `apiInterface`, `method`, `reason` | Replies the router decided not to write to the cache, by reason ([why a reply was not written](#why-a-reply-was-not-written)). `reason` = `size` is always counted; every other reason is counted with `--additional-cache-metrics`. Same on the gRPC and RESP backends. With the flag, it and `smartrouter_cache_writes_total` count every write decision. |
@@ -1198,18 +1199,19 @@ request that did not wait), which a router run with `--inflight-merge` adds besi
 ##### The additional cache series
 
 `--additional-cache-metrics` is off by default. With it the router records what its cache step
-decided for each request: it exports the four families marked above, every `reason` of
+decided for each request: it exports the five families marked above, every `reason` of
 `smartrouter_cache_write_skipped_total`, and on the RESP backend the three
 `smartrouter_resp_cache_entry_*` families, and it writes the `cache` object on each request's
 `relay_end` ([RELAY-END-EVENT.md](RELAY-END-EVENT.md#cache)). Without it the router exports none of
-those series, writes no `cache` object and keeps no count of the requests in flight: of the five
-families it counts `smartrouter_cache_write_skipped_total{reason="size"}` alone
+those series, writes no `cache` object, keeps no count of the requests in flight and reads no
+request's spelling: of the six families it counts `smartrouter_cache_write_skipped_total{reason="size"}` alone
 (`TestCacheDecisionSeries_WithoutTheFlag`, `TestCacheDecisions_WithoutTheFlag`,
-`TestCacheDecisions_RecordedOnlyWithTheFlag`).
+`TestCacheDecisions_RecordedOnlyWithTheFlag`, `TestCacheSpelling_ReadOnlyWithTheFlag`).
 
-The router looks up, serves and writes the same either way. The four sections below list the values
-the series and the object share. The flag costs the series in [How many series](#how-many-series)
-and up to 157 bytes on each `relay_end` line.
+The router looks up, serves and writes the same either way, under the same keys
+(`TestCacheSpelling_EveryKeyIsTheKeyWithoutTheCount`). The five sections below list the values the
+series and the object carry. The flag costs the series in [How many series](#how-many-series) and
+up to 191 bytes on each `relay_end` line.
 
 ##### Why no tier was asked
 
@@ -1267,7 +1269,55 @@ and a JSON-RPC or Tendermint RPC request is read without the whitespace between 
 with each object's members in name order
 ([One request, one key](RESP-CACHE.md#one-request-one-key)). Every token is read as written, so
 the same call with another letter case (`0X64` for `0x64`) or another number spelling has
-another hash and another entry.
+another hash and another entry. [Another spelling of the same call](#another-spelling-of-the-same-call)
+counts the lookups written such a way.
+
+##### Another spelling of the same call
+
+`spelling` on `smartrouter_cache_lookup_spellings_total`. Two clients that write one call two ways
+hold two entries, and each misses on what the other wrote. The router reads how each looked-up
+request is written and counts the ones that hold a spelling below. It reads the bytes the key is
+computed over and changes neither them nor the key.
+
+| `spelling` | The request holds | Read on | In `cache.spelling_key` |
+| --- | --- | --- | --- |
+| `evm_hex_case` | a string value of `0x` and hex digits, one of them in upper case, in the params of an `eth_`, `debug_` or `trace_` call: a checksummed address beside the same address in lower case | JSON-RPC | yes |
+| `jsonrpc_empty_params` | `"params":[]`, which JSON-RPC 2.0 lets a call leave out | JSON-RPC, Tendermint RPC | yes |
+| `rest_query` | a query whose pairs are not in the order of their names, or a percent-escape written with a lower-case hex digit (`%2f` for `%2F`) | REST | yes |
+| `evm_hex_prefix` | a string value of `0X` and hex digits in the params of an `eth_`, `debug_` or `trace_` call | JSON-RPC | no |
+| `evm_hex_leading_zero` | a string value of `0x` or `0X` and 2 to 16 hex digits, the first of them a zero, in the params of an `eth_`, `debug_` or `trace_` call: `0x064` beside `0x64` | JSON-RPC | no |
+| `jsonrpc_null_params` | `"params":null` | JSON-RPC, Tendermint RPC | no |
+| `json_string_escape` | a string value with an escape its writer had no need of: `\u0041` for `A`, `\/` for `/` | JSON-RPC, Tendermint RPC | no |
+
+The first three are spellings the protocol itself reads as one: hex digits decode alike in either
+case, a call with no parameters may leave `params` out, a percent-escape reads the same in either
+case, and query parameters of different names have no order. For a request that holds one of them
+`relay_end` carries `cache.spelling_key`, the fingerprint of the key the request has with all three
+written the plain way ([RELAY-END-EVENT.md](RELAY-END-EVENT.md#cache)). The other four are counted
+and nothing more: a node can refuse `0X`, a leading zero or `null` where it takes the plain way, and
+an escape is read only by decoding the string.
+
+What a count takes in:
+
+- **Once per lookup and spelling.** A request that holds two spellings is counted under both, and a
+  batch is counted once under a spelling however many of its calls hold it. Sum no two values to
+  count requests; compare each with `smartrouter_cache_lookup_results_total` of the same method.
+- **Hex strings in three method families.** `evm_hex_case`, `evm_hex_prefix` and
+  `evm_hex_leading_zero` read the params of methods named `eth_`, `debug_` or `trace_`, on the
+  JSON-RPC interface. A member name is not read, and neither is a string with an escape or with a
+  character that is no hex digit. Another method that takes hex strings is not counted.
+- **A leading zero by its shape.** `evm_hex_leading_zero` counts a quantity written with a leading
+  zero and also a byte string of up to 8 bytes whose first digit is a zero, a 4-byte selector among
+  them, where the zero is part of the value. Read it as an upper bound. A longer string, such as an
+  address or a hash, is not counted.
+- **Every REST url.** `rest_query` reads the query as written and decodes nothing. A query with a
+  `#`, a `;` or an empty pair is left alone. Pairs of one name keep their order, and so do all the
+  pairs when a name holds a `%`, a space or a byte outside printable ASCII; the escapes are still
+  read.
+- **Escapes a batch is keyed with.** The key of a batch holds the characters `<`, `>`, `&`, U+2028
+  and U+2029 as their lower-case `\u` escapes, so in a batch those five escapes are not counted.
+- **Requests in one layout only.** A JSON request that keeps the hash of its own bytes
+  ([One request, one key](RESP-CACHE.md#one-request-one-key)) is read as holding no spelling.
 
 ##### Why a reply was not written
 
@@ -1309,6 +1359,9 @@ On a router run with `--additional-cache-metrics`:
   `smartrouter_cache_requests_total{cache_tier="primary"}`, and its `result="hit"` share is
   `smartrouter_cache_success_total{cache_tier="primary"}`
   (`TestCacheDecisions_ByKeyKindOnTheRespBackend`).
+- **Spellings.** `smartrouter_cache_lookup_spellings_total` counts those same lookups, each once
+  under every spelling its request holds: a `spelling` over the lookups of its method is the share
+  of them written that way (`TestCacheSpelling_CountedAndOnRelayEnd`).
 - **Batches.** On a router whose primary tier is active, each batch of a request either looked up
   or was bypassed, so `cache_requests_total{cache_tier="primary"}` +
   `sum without (reason) (cache_lookup_bypassed_total)` counts its batches. A hit rate over that sum
@@ -1335,14 +1388,19 @@ For one method, on a router run with `--additional-cache-metrics`, in this order
 2. **Under which kind of key does it miss?** `cache_lookup_results_total` by `key` and `result`.
    Misses under `latest` are requests parsed at a tip no earlier request was parsed at. Misses under
    `identity` or `final_block` are entries that were never written or did not live long enough.
-3. **Is its reply written?** `cache_write_skipped_total` by `reason` beside `cache_writes_total` by
+3. **Is the entry there under another spelling?** `cache_lookup_spellings_total` by `spelling`
+   beside the method's lookups. A share near zero rules spelling out. A large share of
+   `evm_hex_case`, `jsonrpc_empty_params` or `rest_query` says clients write the call in more than
+   one way, and `relay_end`'s `cache.spelling_key` says which requests would share an entry
+   ([RELAY-END-EVENT.md](RELAY-END-EVENT.md#cache)).
+4. **Is its reply written?** `cache_write_skipped_total` by `reason` beside `cache_writes_total` by
    `key` and `store`. A method with lookups and no writes can never hit, and the reason names the
    rule to look at (`size`, `older_than_tip`, `empty_result`, `block_tag`).
-4. **Would joining identical requests help?** `cache_misses_in_flight_total` beside the lookups
+5. **Would joining identical requests help?** `cache_misses_in_flight_total` beside the lookups
    that no tier served: `cache_requests_total` minus `cache_success_total` on the primary tier, less
    `cache_success_total{cache_tier="secondary"}` where a secondary tier is active. The ratio is a
    floor: a request that was retried missed more than once and is counted in flight once.
-5. **Would a longer lifetime help, and what would it cost?** `relay_end`'s `cache.key` gives the gap
+6. **Would a longer lifetime help, and what would it cost?** `relay_end`'s `cache.key` gives the gap
    between a write and the next request for the same key
    ([RELAY-END-EVENT.md](RELAY-END-EVENT.md#cache)). On the RESP backend
    `smartrouter_resp_cache_entry_lifetime_seconds` is the lifetime in force and
@@ -1350,17 +1408,19 @@ For one method, on a router run with `--additional-cache-metrics`, in this order
 
 ##### How many series
 
-With `--additional-cache-metrics` the five families above hold one series per method and value
-seen. The most one method of one listener can reach is 89: 10 for writes (5 kinds of key × 2 stores), 45 for lookups (5 kinds × 9
-results), 9 bypass reasons, 24 skip reasons and 1 for in-flight misses
+With `--additional-cache-metrics` the six families above hold one series per method and value
+seen. The most one method of one listener can reach is 96: 10 for writes (5 kinds of key × 2 stores), 45 for lookups (5 kinds × 9
+results), 9 bypass reasons, 24 skip reasons, 7 spellings and 1 for in-flight misses
 (`TestCacheDecisionSeries_AreBoundedByTheEnums`). A method reaches few of them, because the kind of
 key follows from the request: a read by number moves between `final_block`, `recent_block` and
-`latest`, and a read by hash stays on `identity`. The six requests of
+`latest`, and a read by hash stays on `identity`. The spellings follow from the interface: a
+JSON-RPC method can hold six of the seven, a Tendermint RPC method three and a REST method one.
+The six requests of
 `TestCacheDecisions_ByKeyKindOnTheRespBackend`, which use every kind of key on three methods, leave
 11 series. `method` is the bounded label the other cache families carry. On the RESP backend the
 flag adds 7 series more per router: 2 stores on each of the two byte counters and 3 lifetimes.
 
-Without the flag a method of a listener holds at most one of the 89,
+Without the flag a method of a listener holds at most one of the 96,
 `smartrouter_cache_write_skipped_total{reason="size"}`, and the RESP backend none of the 7.
 
 > **Migration note (secondary-cache release).** These series previously had no
@@ -1455,10 +1515,37 @@ went out, and which" — so read the alerting note under the table before buildi
 
 **When a url is head-stalled.** A url is marked `head-stalled`, and leaves rotation, while it keeps
 answering but its highest block has not gone up for 10 × the poll divisor tracker cycles and for at
-least 6 average block times (never less than 30 seconds), while another URL of the same chain has
-shown a higher block. Both must hold: the cycles show the URL kept answering, the time is how long
-its block stood still (30 s on Solana, 72 s on Ethereum, 60 min on Bitcoin). A quiet chain, where no
-URL moves, marks nothing. The mark clears once the URL's block goes above the one it was stuck on.
+least 6 average block times (never less than 30 seconds), while the chain tip
+(`smartrouter_latest_block`) is above it. All three must hold: the cycles show the URL kept answering,
+the time is how long its block stood still (30 s on Solana, 72 s on Ethereum, 60 min on Bitcoin), and
+the tip shows the chain moved on. A quiet chain, where the tip does not move, marks nothing. A tip
+that has been checked refuses an answer far above it (more than the outlier limit), so one such
+answer does not make the other URLs look behind. A tip that has not been checked can itself be that
+answer: the first answer of a pod, or one that arrives after the tip went stale with no majority, has
+nothing to be checked against, and a far-too-high block that comes then becomes the tip. So while
+the tip is unchecked (`Provisional` in `/debug/chain-state`), or is not fresh, no URL is marked. The
+mark clears once the URL's block goes above the one it was stuck on.
+
+A URL that stands still on the tip's own block cannot hold the tip there while another URL climbs
+far ahead of it. When no majority of the URLs has agreed on a block and the tip has not moved, both
+for 10 average block times and never less than 30 seconds (100 minutes on Bitcoin, 2 minutes on
+Ethereum, 30 seconds on Solana), the tip follows the URL that is still climbing, and the URL that
+stood still is then behind it and is marked. A URL far
+above the tip that stands still itself is not followed, nor is a block the chain could not have
+reached.
+
+A majority is not overruled. Two URLs out of three that stand still on one block are a majority.
+When the third URL keeps answering while they freeze, the tip follows it inside the outlier limit,
+the two fall behind the tip, and both are marked like any stalled URL. When the third URL is already
+more than the outlier limit ahead of them the first time they are compared, the tip stays with the
+two, neither is marked, `smartrouter_latest_block` stops moving, and the third URL's
+`rpc_endpoint_latest_block` climbs above it. That happens in three cases: at a pod start; after the
+third URL was unreachable for longer than the limit takes (100 blocks, 20 minutes on Ethereum; 512
+slots, about 205 seconds on Solana; 32 blocks, 5 hours 20 minutes on Bitcoin); and when the chain
+wakes from an idle period longer than that with no idle heartbeat. A restart does not clear it,
+because a pod start is the same case. That picture needs a person to check the nodes and take the
+frozen ones out of the config.
+
 When every url of a provider is out, `smartrouter_csm_provider_blocked` reads 1 for it. See
 `/debug/endpoint-state` fields `StateReasons`, `SameBlockCycles`, `HighestBlockSeen`,
 `HighestBlockSince`.
