@@ -2,8 +2,10 @@ package rpcsmartrouter
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,6 +18,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	"github.com/magma-Devs/smart-router/utils/rand"
 	"github.com/stretchr/testify/require"
 )
 
@@ -335,4 +338,72 @@ func TestCompareField_NoReplyHasTheField(t *testing.T) {
 	require.Equal(t, common.CrossValidationReasonCompareFieldMissing, records[0].FailureReason)
 	require.Zero(t, records[0].PluralitySize)
 	require.Empty(t, records[0].PluralityProviders)
+}
+
+// TestCompareField_TheWinnerIsNotCached: the first node to answer holds the right hash in a block no other
+// node has. A request that compares the hash alone is served that block, and the next caller, who sends no
+// header, must not be: that request goes to a node. Compared whole, the block four nodes sent wins, and
+// the next caller is served it from the cache.
+func TestCompareField_TheWinnerIsNotCached(t *testing.T) {
+	const (
+		block = `{"jsonrpc":"2.0","id":1,"result":{"number":"0x64","hash":"0x150c","transactions":["0xaa","0xbb"]}}`
+		odd   = `{"jsonrpc":"2.0","id":1,"result":{"number":"0x64","hash":"0x150c","transactions":["0xcc"]}}`
+	)
+	body := ethRequest("eth_getBlockByNumber", `["0x64",false]`)
+	for i, tc := range []struct {
+		name, field, served string
+		write               map[string]any
+		entries             int
+	}{
+		{"one field", "result.hash", odd, map[string]any{"write": "skipped", "write_skip": common.CacheWriteSkipCompareField}, 0},
+		{"the whole reply", "", block, map[string]any{"write": "finalized"}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rand.InitRandomSeed()
+			cache, valkey := valkeyCacheForTest(t)
+			taken := &atomic.Int32{}
+			node := func(reply string, delay time.Duration) http.HandlerFunc {
+				return ethNode(map[string]string{"eth_getBlockByNumber": reply}, delay, taken)
+			}
+			nodes := []relayEndNode{{"odd", node(odd, 0)}}
+			for _, name := range []string{"b", "c", "d", "e"} {
+				nodes = append(nodes, relayEndNode{name, node(block, 200*time.Millisecond)})
+			}
+			server, _ := newCacheDecisionRouter(t, cache, nodes, nil)
+			events := captureRelayEnds(t)
+
+			headers := relayEndCrossValidate(5, 4)
+			if tc.field != "" {
+				headers = append(headers, pairingtypes.Metadata{Name: common.CROSS_VALIDATION_HEADER_COMPARE_FIELD, Value: tc.field})
+			}
+			guid := uint64(6_645_300 + 10*i)
+			result, err := sendRelayEnd(t, server, guid, relayEndShortWait, "", body, headers...)
+			require.NoError(t, err)
+			require.JSONEq(t, tc.served, string(result.Reply.Data))
+			decision := cacheObjectOf(t, events(), guid)
+			for key, want := range tc.write {
+				require.Equal(t, want, decision[key], key)
+			}
+			// A write lands after the reply, so its absence is watched for a while.
+			if tc.entries == 0 {
+				require.Never(t, func() bool { return storedEntries(valkey) > 0 }, 300*time.Millisecond, 20*time.Millisecond)
+			} else {
+				require.Eventually(t, func() bool { return storedEntries(valkey) == tc.entries }, 3*time.Second, 10*time.Millisecond)
+			}
+			require.Eventually(t, func() bool { return taken.Load() == 5 }, 3*time.Second, 10*time.Millisecond)
+
+			result, err = sendRelayEnd(t, server, guid+1, relayEndShortWait, "", body)
+			require.NoError(t, err)
+			var event map[string]any
+			require.NoError(t, json.Unmarshal([]byte(onlyRelayEnd(t, events(), guid+1)), &event))
+			if tc.entries == 0 {
+				require.NotEqual(t, relayEndCachedUpstream, event["served_by"])
+				require.Greater(t, taken.Load(), int32(5), "a node was asked")
+			} else {
+				require.Equal(t, relayEndCachedUpstream, event["served_by"])
+				require.Equal(t, int32(5), taken.Load(), "no node was asked")
+				require.JSONEq(t, block, string(result.Reply.Data))
+			}
+		})
+	}
 }

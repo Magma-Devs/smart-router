@@ -3030,12 +3030,15 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 	// cacheWriteReplySnapshot) does not carry per-request CV/GUID headers that would then be
 	// replayed verbatim to unrelated stateless requests on a cache hit. A winner served after
 	// the request degraded is not written either (skipCacheWriteAfterDegrade, MAG-4729), nor one
-	// a url held out of rotation gave (writesCrossValidationWinner, MAG-5134).
-	if err == nil && writesCrossValidationWinner(relayProcessor.GetSelection(), returnedResult) &&
-		!skipCacheWriteAfterDegrade(ctx, relayProcessor) {
-		rpcss.tryCacheWrite(ctx, protocolMessage, returnedResult)
-	} else if err == nil && relayProcessor.GetSelection() == relaycore.CrossValidation && returnedResult != nil && returnedResult.Reply != nil {
-		rpcss.cacheWriteGated(protocolMessage, returnedResult)
+	// a url held out of rotation gave (MAG-5134), nor one whose agreement is on one named field
+	// alone (MAG-6645); writesCrossValidationWinner holds both rules.
+	if err == nil && relayProcessor.GetSelection() == relaycore.CrossValidation && returnedResult != nil && returnedResult.Reply != nil {
+		degraded := skipCacheWriteAfterDegrade(ctx, relayProcessor)
+		if !degraded && writesCrossValidationWinner(relayProcessor.GetCrossValidationParams(), returnedResult) {
+			rpcss.tryCacheWrite(ctx, protocolMessage, returnedResult)
+		} else {
+			rpcss.cacheWriteGated(protocolMessage, returnedResult, degraded)
+		}
 	}
 
 	pendingProviders := rpcss.appendHeadersToRelayResult(ctx, returnedResult, relayProcessor.ProtocolErrors(), relayProcessor, protocolMessage, protocolMessage.GetApi().GetName(), analytics, err == nil)
@@ -4791,7 +4794,8 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 				if selection != relaycore.CrossValidation && !skipCacheWriteAfterDegrade(goroutineCtx, relayProcessor) && !localRelayResult.FromUnverifiedURL {
 					rpcss.tryCacheWrite(goroutineCtx, protocolMessage, localRelayResult)
 				} else if selection != relaycore.CrossValidation {
-					rpcss.cacheWriteGated(protocolMessage, localRelayResult)
+					// Not cross-validated, so a reply no held url gave is here for the degrade.
+					rpcss.cacheWriteGated(protocolMessage, localRelayResult, !localRelayResult.FromUnverifiedURL)
 				}
 			}
 			provSpan.End()
@@ -6713,12 +6717,14 @@ func skipCacheWriteAfterDegrade(ctx context.Context, relayProcessor *relaycore.R
 	return true
 }
 
-// writesCrossValidationWinner reports whether returned, a cross-validated request's winner, is
-// written to the cache after the quorum. A winner a url held out of rotation gave is not
+// writesCrossValidationWinner reports whether returned, the winner of a request cross-validated
+// under params, is written to the cache after the quorum. When the request compared one field, it is
+// not: the providers agreed on that field alone, the rest of the reply is one provider's word, and a
+// caller served from the cache would not be told (MAG-6645). A winner a url held out of rotation gave is not
 // (FromUnverifiedURL, MAG-5134), as no reply of such a url is. A cross-validated request never takes
 // the last chance, so selection lends it no held url today; the rule holds should that change.
-func writesCrossValidationWinner(selection relaycore.Selection, returned *common.RelayResult) bool {
-	return selection == relaycore.CrossValidation && returned != nil && returned.Reply != nil && !returned.FromUnverifiedURL
+func writesCrossValidationWinner(params *common.CrossValidationParams, returned *common.RelayResult) bool {
+	return !returned.FromUnverifiedURL && (params == nil || params.CompareField == "")
 }
 
 // unverifiedURL reports whether endpoint is held out of rotation because verification could not run

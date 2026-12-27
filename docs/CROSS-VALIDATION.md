@@ -167,6 +167,8 @@ key that holds a dot cannot be named. A field that is an object or an array is c
 - **Only that field is proven.** The reply is one provider's, unchanged, and nothing vouches for the
   rest of it. `router-cross-validation-compared-field` on the reply names the field that was
   compared. When that header is absent, the whole reply was compared.
+- **The reply is not written to the cache**, because later callers would be served it without that
+  notice. A cross-validated reply that was compared whole is cached as before.
 - **A reply without the field never counts toward agreement.** That holds for a missing field, a
   `null`, an empty reply and a reply that is not JSON. Two of them do not agree with each other.
   Such a provider is listed in `router-cross-validation-disagreeing-providers`, and it is not counted

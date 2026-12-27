@@ -138,17 +138,21 @@ func (rpcss *RPCSmartRouterServer) cacheWriteSkipped(protocolMessage chainlib.Pr
 	rpcss.smartRouterEndpointMetrics.RecordCacheWriteSkipped(chainId, apiInterface, protocolMessage.GetApi().GetName(), reason)
 }
 
-// cacheWriteGated records a reply that one of the two gates before tryCacheWrite kept out of the
-// cache: it came from a url held out of rotation (FromUnverifiedURL), or the request was served
-// without an extension it asked for (skipCacheWriteAfterDegrade). Like tryCacheWriteResolved, it
-// records nothing while no cache is active.
-func (rpcss *RPCSmartRouterServer) cacheWriteGated(protocolMessage chainlib.ProtocolMessage, relayResult *common.RelayResult) {
+// cacheWriteGated records a reply that one of the three gates before tryCacheWrite kept out of the
+// cache: it came from a url held out of rotation (FromUnverifiedURL), the request was served
+// without an extension it asked for (skipCacheWriteAfterDegrade), or it won a cross-validation that
+// compared one field (writesCrossValidationWinner). degraded says the second holds. Like
+// tryCacheWriteResolved, it records nothing while no cache is active.
+func (rpcss *RPCSmartRouterServer) cacheWriteGated(protocolMessage chainlib.ProtocolMessage, relayResult *common.RelayResult, degraded bool) {
 	if rpcss.cache == nil || !rpcss.cache.CacheActive() {
 		return
 	}
-	reason := common.CacheWriteSkipDegradedExtension
-	if relayResult.FromUnverifiedURL {
+	reason := common.CacheWriteSkipCompareField
+	switch {
+	case relayResult.FromUnverifiedURL:
 		reason = common.CacheWriteSkipUnverifiedURL
+	case degraded:
+		reason = common.CacheWriteSkipDegradedExtension
 	}
 	rpcss.cacheWriteSkipped(protocolMessage, relayResult, reason)
 }

@@ -1278,6 +1278,7 @@ tested in this order and the first that applies is the reason.
 | --- | --- |
 | `unverified_url` | it came from a url held out of rotation, which verification could not check. |
 | `degraded_extension` | a batch of the request went out without an extension the caller asked for. |
+| `compare_field` | the request compared one field ([`router-cross-validation-compare-field`](CROSS-VALIDATION.md)): the rest of the reply is one provider's word. |
 | `stateful` | the request is a write. |
 | `node_bound` | the method's answer belongs to the node that gave it. |
 | `never_cache` | the GraphQL root field, gRPC method or REST path is never cached. |
@@ -1350,8 +1351,8 @@ For one method, on a router run with `--additional-cache-metrics`, in this order
 ##### How many series
 
 With `--additional-cache-metrics` the five families above hold one series per method and value
-seen. The most one method of one listener can reach is 88: 10 for writes (5 kinds of key × 2 stores), 45 for lookups (5 kinds × 9
-results), 9 bypass reasons, 23 skip reasons and 1 for in-flight misses
+seen. The most one method of one listener can reach is 89: 10 for writes (5 kinds of key × 2 stores), 45 for lookups (5 kinds × 9
+results), 9 bypass reasons, 24 skip reasons and 1 for in-flight misses
 (`TestCacheDecisionSeries_AreBoundedByTheEnums`). A method reaches few of them, because the kind of
 key follows from the request: a read by number moves between `final_block`, `recent_block` and
 `latest`, and a read by hash stays on `identity`. The six requests of
@@ -1359,7 +1360,7 @@ key follows from the request: a read by number moves between `final_block`, `rec
 11 series. `method` is the bounded label the other cache families carry. On the RESP backend the
 flag adds 7 series more per router: 2 stores on each of the two byte counters and 3 lifetimes.
 
-Without the flag a method of a listener holds at most one of the 88,
+Without the flag a method of a listener holds at most one of the 89,
 `smartrouter_cache_write_skipped_total{reason="size"}`, and the RESP backend none of the 7.
 
 > **Migration note (secondary-cache release).** These series previously had no
