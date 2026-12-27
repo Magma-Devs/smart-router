@@ -1,12 +1,15 @@
 package rpcsmartrouter
 
 import (
+	"cmp"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"maps"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -244,11 +247,17 @@ type subscriptionEndpoints struct {
 	heldOffForSubscriptions func(url string) bool
 
 	// replacementHoldoff holds a url off for replacements alone after a replacement's attempt failed
-	// there (replacementFailed), so no replacement is sent there again until that ends: 30 s, doubling
-	// to 30 min while it keeps failing, as a rate limit is held off (holdoff.InitialHoldoff,
-	// holdoff.MaxHoldoff). That is the error rulebook's probe backoff, on which it checks again a url
-	// that failed a check (R-Q). A subscribe the url answers clears it. Only takesAReplacement reads
-	// it: it never keeps a client off the url. Read through replacementHoldoffs.
+	// there, so no replacement is sent there again until that ends: 30 s, doubling to 30 min while it
+	// keeps failing, as a rate limit is held off (holdoff.InitialHoldoff, holdoff.MaxHoldoff). That is
+	// the error rulebook's probe backoff, on which it checks again a url that failed a check (R-Q). It
+	// holds the url off for the feeds the failure speaks for: every feed (replacementFailed), or, after
+	// a node ended a replacement it had let open, the ones that end says it serves none of
+	// (holdOffReplacements, refusedFeeds). A subscribe the url answers clears what stands against its
+	// feed (replacementAnswered). Two questions read it (heldOffForReplacements): whether a replacement
+	// goes to the url (takesAReplacement), and whether the url can take the clients of one out of
+	// rotation, which are ended only while another url can (anotherURLTakesASubscription, MAG-5868). It
+	// never keeps a client off the url. Nor is it a rate limit: an attempt the url refused for rate is
+	// held off, and counted, as a client's is. Read through replacementHoldoffs.
 	replacementHoldoff     *holdoff.Registry
 	replacementHoldoffOnce sync.Once
 
@@ -392,16 +401,16 @@ func (se *subscriptionEndpoints) usableURLBefore(url, method string) bool {
 	return false
 }
 
-// takesAReplacement reports whether a subscription opened in the background for a feed whose live
-// subscriptions are all displaced may go on url (replaceInBackground): a url in rotation that a
+// takesAReplacement reports whether a subscription opened in the background for feed, whose live
+// subscriptions are all displaced, may go on url (replaceInBackground): a url in rotation that a
 // client arriving now would be placed on (no usable url before it), not held off, not held off for
-// replacements after one failed there (replacementHoldoff), and not refusing subscriptions. Never a
-// url out of rotation: a live subscription already serves as the last chance there, and a second
-// one would only add a node's worth of load. method is the subscribe api's name (usableURLBefore),
-// and ctx the replacement's, which says what it is where that decides its room (refusing).
-func (se *subscriptionEndpoints) takesAReplacement(ctx context.Context, url, method string) bool {
-	if se.rankOf(url) != inRotationRank || se.usableURLBefore(url, method) || se.holdoffs().HeldOff(url, url) ||
-		se.replacementHoldoffs().HeldOff(url, url) {
+// replacements of the feed after one failed there (replacementHoldoff), and not refusing
+// subscriptions. Never a url out of rotation: a live subscription already serves as the last chance
+// there, and a second one would only add a node's worth of load. ctx is the replacement's, which says
+// what it is where that decides its room (refusing).
+func (se *subscriptionEndpoints) takesAReplacement(ctx context.Context, url string, feed subscriptionFeed) bool {
+	if se.rankOf(url) != inRotationRank || se.usableURLBefore(url, feed.method) || se.holdoffs().HeldOff(url, url) ||
+		se.heldOffForReplacements(url, feed) {
 		return false
 	}
 	return se.refusing == nil || !se.refusing(ctx, url)
@@ -412,28 +421,84 @@ func (se *subscriptionEndpoints) takesAReplacement(ctx context.Context, url, met
 func (se *subscriptionEndpoints) replacementHoldoffs() *holdoff.Registry {
 	se.replacementHoldoffOnce.Do(func() {
 		if se.replacementHoldoff == nil {
-			se.replacementHoldoff = holdoff.NewRegistry()
+			se.replacementHoldoff = holdoff.NewUnmeteredRegistry()
 		}
 	})
 	return se.replacementHoldoff
 }
 
-// replacementFailed holds url off for replacements after a replacement's attempt failed there with
-// err (replacementHoldoff). Without it, each client that joins a displaced subscription after an
-// attempt ended starts another one, so a busy feed whose url in rotation refuses it sends that url
-// an attempt per arriving client, where main sent it none. Clients are not held up meanwhile: they
-// join the live subscription at once. Nothing is held off when ctx ended (the manager is closing),
-// or when url's own pool had no room, which sent the node nothing and which selection reads live
-// (refusing).
+// replacementHoldoffKeys are what replacementHoldoff may hold url off by for a replacement of feed:
+// for every feed, for every feed of its method, and for it alone.
+func replacementHoldoffKeys(url string, feed subscriptionFeed) [3]string {
+	return [...]string{
+		replacementHoldoffKey(url, subscriptionFeed{}),
+		replacementHoldoffKey(url, subscriptionFeed{method: feed.method}),
+		replacementHoldoffKey(url, feed),
+	}
+}
+
+// replacementHoldoffKey is what replacementHoldoff holds url off by for the feeds of scope, whose
+// empty parts stand for any: the url itself for every feed. It is the registry's provider and its url
+// alike: were url the provider, two feeds held off there would escalate to it, and hold it off for
+// every feed. No url holds a NUL byte. The params key goes in as a digest: it holds the client's whole
+// request, and the registry keeps an entry for an hour after its last failure.
+func replacementHoldoffKey(url string, scope subscriptionFeed) string {
+	if scope == (subscriptionFeed{}) {
+		return url
+	}
+	params := sha256.Sum256([]byte(scope.params))
+	return url + "\x00" + scope.method + "\x00" + string(params[:])
+}
+
+// heldOffForReplacements reports whether url is held off for a replacement of feed, whether for every
+// feed, for its method's or for it alone.
+func (se *subscriptionEndpoints) heldOffForReplacements(url string, feed subscriptionFeed) bool {
+	for _, key := range replacementHoldoffKeys(url, feed) {
+		if se.replacementHoldoffs().HeldOff(key, key) {
+			return true
+		}
+	}
+	return false
+}
+
+// replacementFailed holds url off for replacements of every feed after a replacement's attempt failed
+// to open there with err, also when only the feed's method or its request is at fault, as when the
+// node's reflection does not describe the method (MAG-6836). Without it, each client that joins a
+// displaced subscription after an attempt ended starts another one, so a busy feed whose url in
+// rotation refuses it sends that url an attempt per arriving client, where main sent it none; and the
+// clients on the displaced subscription are ended after its grace, to subscribe again on a url that
+// refuses them (anotherURLTakesASubscription). Clients are not held up meanwhile: they join the live
+// subscription at once. Nothing is held off when ctx ended (the manager is closing), or when url's own
+// pool had no room, which sent the node nothing and which selection reads live (refusing).
 func (se *subscriptionEndpoints) replacementFailed(ctx context.Context, url string, err error) {
 	if ctx.Err() != nil || reserveRefusedForRoom(err) {
 		return
 	}
-	heldFor := se.replacementHoldoffs().RecordRateLimit(url, url, 0)
-	utils.FormatDebug(se.logPrefix+": a replacement failed on an endpoint, sending it no replacement for a while",
+	se.holdOffReplacements(url, subscriptionFeed{})
+}
+
+// holdOffReplacements holds url off for replacements of the feeds of scope, a part it leaves empty
+// standing for any, after one failed there (replacementHoldoff). Its log line is the only sign of the
+// hold-off, which no metric counts (holdoff.NewUnmeteredRegistry). There is one per failed attempt, so
+// one per hold-off, but for attempts in flight together. It writes a gRPC method with a dot, as the
+// method's descriptor does: the log's redaction would cut the name at its slash.
+func (se *subscriptionEndpoints) holdOffReplacements(url string, scope subscriptionFeed) {
+	key := replacementHoldoffKey(url, scope)
+	heldFor := se.replacementHoldoffs().RecordRateLimit(key, key, 0)
+	utils.FormatInfo(se.logPrefix+": a replacement failed on an endpoint, sending it no replacement for a while",
 		utils.LogAttr("endpoint", se.endpointNames.logName(url)),
+		utils.LogAttr("method", cmp.Or(strings.ReplaceAll(scope.method, "/", "."), "any")),
+		utils.LogAttr("hashedParams", cmp.Or(utils.ToHexString(scope.params), "any")),
 		utils.LogAttr("holdoff", heldFor.String()),
 	)
+}
+
+// replacementAnswered clears what holds url off for replacements of feed: a subscription to it
+// answered there. What holds url off for another feed, or another method, alone stands.
+func (se *subscriptionEndpoints) replacementAnswered(url string, feed subscriptionFeed) {
+	for _, key := range replacementHoldoffKeys(url, feed) {
+		se.replacementHoldoffs().RecordAnswer(key, key)
+	}
 }
 
 // takesNewClients reports whether a live subscription to method on url takes a client arriving

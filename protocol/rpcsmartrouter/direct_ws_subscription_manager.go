@@ -2420,7 +2420,7 @@ func (dwsm *DirectWSSubscriptionManager) claimReplacement(hashedParams string) b
 // one that takes a replacement (takesAReplacement) and holds no live subscription for the params
 // already.
 func (dwsm *DirectWSSubscriptionManager) replacementGoesOn(ctx context.Context, hashedParams, subscribeMethod, url string) bool {
-	return dwsm.takesAReplacement(ctx, url, subscribeMethod) && !dwsm.liveSubscriptionIsOn(hashedParams, url)
+	return dwsm.takesAReplacement(ctx, url, subscriptionFeed{method: subscribeMethod}) && !dwsm.liveSubscriptionIsOn(hashedParams, url)
 }
 
 // keepsForClientsLocked reports whether the sweep keeps activeSub although no client is on it: it
