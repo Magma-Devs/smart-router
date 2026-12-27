@@ -51,9 +51,9 @@ contract for `schema` 2.
 | --- | --- | --- |
 | HTTP: JSON-RPC, REST, Tendermint (POST and URI), GraphQL; gRPC unary | `SendRelay` → `ParseRelay` fails | `SendRelay`, then returns |
 | the same, parsed | `SendRelay` → `SendParsedRelay` | `SendParsedRelay`, from one `defer` that every return passes through |
-| WebSocket frame (JSON-RPC and Tendermint), parsed, not a subscription | `ConsumerWebsocketManager` → `SendParsedRelay` | `SendParsedRelay` |
-| WebSocket frame that does not parse | `ConsumerWebsocketManager` → `ParseRelay` fails | `ReportRejectedRelay` (`chainlib.RelayRejectionReporter`) |
-| WebSocket subscribe, unsubscribe or unsubscribe-all frame | `ConsumerWebsocketManager` → the WebSocket subscription manager | `ReportSubscriptionRelay` (`chainlib.SubscriptionRelayReporter`), once the manager returns |
+| WebSocket frame (JSON-RPC and Tendermint), parsed, not a subscription | `ClientWebsocketManager` → `SendParsedRelay` | `SendParsedRelay` |
+| WebSocket frame that does not parse | `ClientWebsocketManager` → `ParseRelay` fails | `ReportRejectedRelay` (`chainlib.RelayRejectionReporter`) |
+| WebSocket subscribe, unsubscribe or unsubscribe-all frame | `ClientWebsocketManager` → the WebSocket subscription manager | `ReportSubscriptionRelay` (`chainlib.SubscriptionRelayReporter`), once the manager returns |
 | gRPC call to a server-streaming method the spec tags as a subscription | the stream callback → the gRPC subscription manager | `ReportSubscriptionRelay`, once the stream opens or fails to |
 
 A gRPC call on a chain with server-streaming methods is parsed first by the stream callback, which
@@ -221,12 +221,13 @@ each one's outcome and the hash of each answer (`response_hash`), are in `attemp
 | `min_groups` | number | How many provider groups the agreeing answers have to span; `1` when the rule asks for no spread. |
 | `per_group_quorum` | boolean | `true` when each of `min_groups` groups has to reach `agreement_threshold` on its own. |
 | `groups` | array | The provider groups the caller named with `router-cross-validation-groups`, each name trimmed and listed once: the only groups the request could ask. Present only on a request that carried the header; a request that named no group has no `groups` field. |
+| `compare_field` | string | The path of the one reply field the request compared, from `router-cross-validation-compare-field`. The `response_hash` of its attempts is then the hash of that field, and an answer without the field has none. Present only when one field was compared. |
 | `asked` | number | The providers the request was sent to. A provider whose attempt is `not_sent` is not one of them. `0` when the request was refused before anything was sent. |
 | `answers` | number | The providers that answered with a reply that is not a node error, by the time the relay ended. A round that reaches its threshold ends without waiting for the rest, so on an `ok` this can be less than `asked`. |
 | `node_errors` | number | The providers that answered with a node error, which do not count toward agreement. |
 | `most_agreeing` | number | The size of the largest set of answers with one `response_hash`. On a failed round, how close it came to `agreement_threshold`. On a round agreed by containment (`contained`) it can be below `agreement_threshold`. |
 | `contained` | boolean | `true` when the client got a reply that no `response_hash` brought to `agreement_threshold`: enough providers sent everything in it and some of them added fields, so their answers hash differently and still agreed (see [Replies that differ in shape](../protocol/rpcsmartrouter/README.md#replies-that-differ-in-shape)). Present only then; the `cross-validation record` line says the same with its `contained`. |
-| `reason` | string | Why the round failed, the value of the `router-cross-validation-failure-reason` reply header: `insufficient-responses`, `no-agreement`, `diversity-unmet`, `group-quorum-unmet`, or, for a request refused before anything was sent, `insufficient-capacity` or `insufficient-groups`. `""` when the round did not fail: the client got an agreed answer, or it left (`stop_reason` `CallerGone`) before any attempt came back, which `has_reply` tells apart. A client that leaves after an attempt came back gets the reason the round's results give by then, as the reply header does: `insufficient-responses` while fewer than `agreement_threshold` answered. |
+| `reason` | string | Why the round failed, the value of the `router-cross-validation-failure-reason` reply header: `insufficient-responses`, `no-agreement`, `diversity-unmet`, `group-quorum-unmet`, `compare-field-missing`, or, for a request refused before anything was sent, `insufficient-capacity` or `insufficient-groups`. `""` when the round did not fail: the client got an agreed answer, or it left (`stop_reason` `CallerGone`) before any attempt came back, which `has_reply` tells apart. A client that leaves after an attempt came back gets the reason the round's results give by then, as the reply header does: `insufficient-responses` while fewer than `agreement_threshold` answered. |
 
 Absent when the relay ended before its selection was known: `selection` is `""`, as for invalid
 cross-validation headers.
@@ -241,23 +242,25 @@ What the router's cache did for the request, read off the result the relay ended
 writes it when it runs with `--additional-cache-metrics`, the flag that turns on the cache counters
 it is read beside ([METRICS.md](METRICS.md#the-additional-cache-series)); without the flag no event
 has it. A retry or a hedge is another batch and runs the cache step again: `lookup`, `bypass`,
-`key`, `key_kind` and `in_flight` are those of the batch that produced that result, and the lookups
-of the batches before it are on the counters only ([METRICS.md](METRICS.md#cache)). When the relay
-ends with a result no batch produced, as when it runs out of time with no answer back or a
-cross-validated round reaches no agreement, they are those of the request's latest batch, and the
-object has no `write`. `write` and `write_skip` are what the router decided about storing the reply
-that result carries. The values are the label values of the cache counters, so an event and a
-counter read the same. The object adds up to 157 bytes to the line.
+`key`, `key_kind`, `spelling_key` and `in_flight` are those of the batch that produced that result,
+and the lookups of the batches before it are on the counters only
+([METRICS.md](METRICS.md#cache)). When the relay ends with a result no batch produced, as when it
+runs out of time with no answer back or a cross-validated round reaches no agreement, they are
+those of the request's latest batch, and the object has no `write`. `write` and `write_skip` are
+what the router decided about storing the reply that result carries. The values are the label
+values of the cache counters, so an event and a counter read the same. The object adds up to 191
+bytes to the line (`TestRelayEndCache_TheLongestObject`).
 
 | Field | Type | Present | Value |
 | --- | --- | --- | --- |
 | `lookup` | string | always | What the lookup on the router's own cache, the primary tier, found: `hit`, `not_found`, `stale`, `hash_mismatch`, `miss`, `passed_over`, `unusable`, `error` or `timeout`, the `result` label of `smartrouter_cache_lookup_results_total`. A batch that waited on another router process and saw its claim go (`merge.layer` `store`) made a second lookup, and this is that one. `bypassed` when a rule kept the batch from asking any tier; `bypass` names the rule. `none` when the batch recorded neither a lookup nor a rule and the router still decided about the reply, as when the primary tier became active between the two. |
 | `bypass` | string | when `lookup` is `bypassed` | The rule: `cross_validation`, `stateful`, `node_bound`, `never_cache`, `force_refresh`, `node_steering`, `cached_error_retry`, `no_block` or `key_error`, the `reason` label of `smartrouter_cache_lookup_bypassed_total`. |
-| `key` | string | when the batch looked up | A fingerprint of the request's cache key: the first 8 bytes of the request hash, as 16 hex digits. Events with one `chain`, `api_interface` and `key` carry the same request, on every router of a deployment, so counting events by `key` says how often a request repeats. The hash is of the request as the client wrote it, with a JSON-RPC `id` set aside: the same call written with another member order, spacing or letter case has another hash, here and in the cache. It does not take in the chain tip: a `latest` read keeps one `key` while the tip moves, and its cache entry is filed under the tip of the moment (`key_kind` `latest`). |
+| `key` | string | when the batch looked up | A fingerprint of the request's cache key: the first 8 bytes of the request hash, as 16 hex digits. Events with one `chain`, `api_interface` and `key` carry the same request, on every router of a deployment, so counting events by `key` says how often a request repeats. The hash reads the question and not how the client laid it out: a JSON-RPC `id` is set aside, and a JSON-RPC or Tendermint RPC request is read without the whitespace between its tokens and with each object's members in name order. Every token is read as written, so the same call with another letter case or number spelling has another hash, here and in the cache; `spelling_key` joins three such spellings. It does not take in the chain tip: a `latest` read keeps one `key` while the tip moves, and its cache entry is filed under the tip of the moment (`key_kind` `latest`). |
 | `key_kind` | string | with `key` | What the cache entry is filed under beside the request hash. `identity`: nothing, the request names its object by hash (a transaction, a receipt, a block by hash, a block's trace by hash) or asks for a page of Starknet events from a fixed block. `final_block`: the numbered block the request names, which is final by the router's own tip. `recent_block`: a numbered block that is not final by that tip, or any numbered block while the router knows no tip. `latest`: the tip the router knew when it parsed the request. `tag`: a block tag other than `latest` (`earliest`, `pending`, `safe`, `finalized`), which the router writes no entry under. |
+| `spelling_key` | string | when the batch looked up and the request holds a spelling `spelling_key` reads | The fingerprint, in the form of `key`, of the cache key the request has when it is written the plain way: the hex digits of each `0x` string in the params of an `eth_`, `debug_` or `trace_` call in lower case, no `"params":[]`, and on REST the query's pairs in the order of their names with each percent-escape in upper case. It is the `key` of that plain request, so an event's `spelling_key`, or its `key` when it has none, is one value for one call in each of those spellings. The cache key itself is `key`: the entry the request reads and writes is its own, and `spelling_key` names the entry it would share. The spellings and what each takes in: [METRICS.md](METRICS.md#another-spelling-of-the-same-call). |
 | `in_flight` | boolean | when it is `true` | No cache tier served the batch, the primary lookup and then the secondary tier where one is active, while another such client request for the same cache entry had not ended on this router. Present only then. On a router run with `--inflight-merge` such a request waits for the other one's answer; [merge](#merge) says how that went. |
 | `write` | string | when the router decided about the reply | `finalized` or `non_finalized`: the reply was handed to the cache backend for the store of that name, which decides how long the entry lives. `skipped`: it was not; `write_skip` says why. Absent when no reply reached the decision: a cache hit, a relay with no reply, a cross-validated round with no winner. |
-| `write_skip` | string | when `write` is `skipped` | Why, the `reason` label of `smartrouter_cache_write_skipped_total`: `unverified_url`, `degraded_extension`, `stateful`, `node_bound`, `never_cache`, `force_refresh`, `node_pin`, `node_error`, `failed_batch_element`, `not_found_answer`, `never_cached_answer`, `no_reply`, `no_block`, `status`, `size`, `empty_result`, `no_answer_for_block`, `graphql_not_clean`, `key_error`, `unsettled_page`, `no_tip`, `older_than_tip` or `block_tag`. [METRICS.md](METRICS.md#cache) says what each one means. |
+| `write_skip` | string | when `write` is `skipped` | Why, the `reason` label of `smartrouter_cache_write_skipped_total`: `unverified_url`, `degraded_extension`, `compare_field`, `stateful`, `node_bound`, `never_cache`, `force_refresh`, `node_pin`, `node_error`, `failed_batch_element`, `not_found_answer`, `never_cached_answer`, `no_reply`, `no_block`, `status`, `size`, `empty_result`, `no_answer_for_block`, `graphql_not_clean`, `key_error`, `unsettled_page`, `no_tip`, `older_than_tip` or `block_tag`. [METRICS.md](METRICS.md#cache) says what each one means. |
 
 Absent on a router run without `--additional-cache-metrics`. With the flag, absent when the router
 has no cache, when the relay ended before a batch reached the cache step (a request that did not
@@ -275,7 +278,17 @@ topk(20, sum by (cache_key, method, cache_lookup) (
     | json | cache_key=~"00[0-9a-f]{14}" [1h])))
 
 # Every event of one request: when it was written, into which store, and what each later lookup found.
-{app="smart-router"} |= `"event":"relay_end"` |= `"chain":"ETH1"` | json | cache_key="201a3791f0452c6f"
+{app="smart-router"} |= `"event":"relay_end"` |= `"chain":"ETH1"` | json | cache_key="63831fcf8489ce6e"
+
+# The lookups of an hour whose request another spelling of the same call would share an entry with,
+# by method and by what they found.
+sum by (method, cache_lookup) (
+  count_over_time({app="smart-router"} |= `"event":"relay_end"` |= `"chain":"ETH1"` |= `"spelling_key":"`
+    | json [1h]))
+
+# Every event of one call in each of its spellings: the plain one carries the fingerprint as key,
+# the others as spelling_key.
+{app="smart-router"} |= `"event":"relay_end"` |= `"chain":"ETH1"` |~ `"(key|spelling_key)":"63831fcf8489ce6e"`
 ```
 
 A query that groups by `cache_key` makes one group for each request it reads, and a log store
@@ -287,6 +300,11 @@ first digit in a log store that reads `00.*` as `00` anywhere in the value.
 
 The chain is a line filter because a deployment's streams can carry a `chain` label of their own,
 and the parser then writes the event's field as `chain_extracted`.
+
+To count how often a call repeats whatever its spelling, group by `cache_spelling_key` where an
+event has one and by `cache_key` where it has none. A group that holds more than one `cache_key` is
+one call kept under as many keys, and the misses among its events are lookups an entry under
+another of those keys could have served.
 
 A lookup that found nothing after an event with `write` set for the same `key` is an entry that
 expired or was evicted: the lookup itself cannot tell the two apart, and
@@ -329,7 +347,7 @@ For `no_answer`, `rejected_before_dispatch` and `router_error`, the first rule t
 | --- | --- |
 | Cross-validation only the caller's own headers make impossible (`chainlib.ErrCrossValidationHeadersAskTooMuch`): they ask for more than the providers the router holds for the request, in rotation or not, could staff, and the providers in rotation could serve it without them (some provider can take it, and it passes under the operator's policy alone or with no cross-validation), so the router refuses it with 400 `REQUEST_REFUSED`, `INVALID_ARGUMENT` on gRPC (MAG-6223) | `USER_INVALID_REQUEST`, the caller's error; `cross_validation.reason` keeps `insufficient-capacity` or `insufficient-groups`, and on HTTP `status` is `400` |
 | Cross-validation its providers could not staff (`insufficient-capacity`, `insufficient-groups`), whatever the caller's headers asked: a request that fails only because providers are out of rotation now, and a request no provider can take, included | `PROTOCOL_INSUFFICIENT_PROVIDERS` |
-| Cross-validation found no quorum (`no-agreement`, `diversity-unmet`, `group-quorum-unmet`) | `PROTOCOL_HASH_CONSENSUS_ERROR` |
+| Cross-validation found no quorum (`no-agreement`, `diversity-unmet`, `group-quorum-unmet`, `compare-field-missing`) | `PROTOCOL_HASH_CONSENSUS_ERROR` |
 | A `routerFault` | `PROTOCOL_RELAY_PROCESSING_FAILED` |
 | Empty provider pool (`routersession.PairingListEmptyError`) | `PROTOCOL_NO_PROVIDERS`. When the request's own `router-providers-block` named every provider that could serve it (`routersession.ProvidersBlockedByCallerError`): on REST `USER_INVALID_REQUEST`, as the client's 400 `REQUEST_REFUSED` says (MAG-5255); on JSON-RPC and Tendermint RPC `PROTOCOL_PROVIDER_UNAVAILABLE`, the code the pinned case below names; the client's reply carries `router_error: PROVIDER_UNAVAILABLE`, a read's at `500` and a write's in the router's `200` not-sent write reply (Part I R-C, R-Q; MAG-5247). Its `outcome` is `rejected_before_dispatch`: the caller's own block counts against neither a provider nor the router |
 | Every endpoint disabled (`routersession.AllProviderEndpointsDisabledError`) | `PROTOCOL_ALL_ENDPOINTS_DISABLED` |

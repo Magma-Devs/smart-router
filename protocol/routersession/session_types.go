@@ -94,7 +94,7 @@ var (
 type UsedProvidersInf interface {
 	RemoveUsed(providerAddress string, routerKey RouterKey, err error)
 	TryLockSelection(context.Context) error
-	AddUsed(ConsumerSessionsMap, error)
+	AddUsed(SessionsMap, error)
 	GetUnwantedProvidersToSend(RouterKey) map[string]struct{}
 	AddUnwantedAddresses(address string, routerKey RouterKey)
 	CurrentlyUsed() int
@@ -102,13 +102,13 @@ type UsedProvidersInf interface {
 }
 
 type SessionInfo struct {
-	Session           *SingleConsumerSession
+	Session           *SingleSession
 	StakeSize         int64
 	Epoch             uint64
 	ReportedProviders []*pairingtypes.ReportedProvider
 }
 
-type ConsumerSessionsMap map[string]*SessionInfo
+type SessionsMap map[string]*SessionInfo
 
 type ProviderOptimizer interface {
 	AppendRelayFailure(providerAddress string)
@@ -599,7 +599,7 @@ func (e *Endpoint) HeldStrike(reason EndpointDisableReason) func() {
 //
 // It exists so "every disable transition records disabledAt AND a reason" is an invariant of the
 // type rather than a property that each disabling caller has to remember. There are two such callers
-// (markUnhealthyAt on the relay path, and the dial-failure path in fetchEndpointConnectionFromConsumerSessionWithProvider),
+// (markUnhealthyAt on the relay path, and the dial-failure path in fetchEndpointConnection),
 // and before this was extracted the second one stamped the timestamp but not the reason — producing
 // a snapshot that read {Enabled: false, DisabledAt: set, DisableReason: ""}, which the field docs
 // define as an enabled endpoint.
@@ -836,7 +836,7 @@ func (e *Endpoint) resetHealth(verificationStarted time.Time) bool {
 }
 
 type SessionWithProvider struct {
-	SessionsWithProvider *ConsumerSessionsWithProvider
+	SessionsWithProvider *ProviderSessions
 	CurrentEpoch         uint64
 	// lastChance marks a provider handed out by the blocked-list fallback because nothing else can
 	// serve this request. GetSessions then picks its endpoint with endpointPickLendDisabled, so a
@@ -851,7 +851,7 @@ type SessionWithProvider struct {
 	ejectedPrimary bool
 }
 
-// endpointPickMode says what fetchEndpointConnectionFromConsumerSessionWithProvider does with an
+// endpointPickMode says what fetchEndpointConnection does with an
 // endpoint whose Enabled flag is off (backed off after consecutive failures).
 type endpointPickMode int
 
@@ -888,11 +888,11 @@ func (rpce *RPCEndpoint) Key() string {
 	return rpce.ChainID + rpce.ApiInterface
 }
 
-type ConsumerSessionsWithProvider struct {
+type ProviderSessions struct {
 	Lock            sync.RWMutex
 	PublicAddress   string
 	Endpoints       []*Endpoint
-	Sessions        map[int64]*SingleConsumerSession
+	Sessions        map[int64]*SingleSession
 	MaxComputeUnits uint64
 	// UsedComputeUnits is written under Lock and with an atomic store (addUsedComputeUnits,
 	// decreaseUsedComputeUnits), so it may be read with the lock or with atomicReadUsedComputeUnits.
@@ -920,26 +920,26 @@ type ConsumerSessionsWithProvider struct {
 	UnservedInternalPaths map[string]struct{}
 }
 
-func NewConsumerSessionWithProvider(publicAddress string, pairingEndpoints []*Endpoint, maxCu uint64, epoch uint64, stakeSize int64) *ConsumerSessionsWithProvider {
-	return &ConsumerSessionsWithProvider{
+func NewProviderSessions(publicAddress string, pairingEndpoints []*Endpoint, maxCu uint64, epoch uint64, stakeSize int64) *ProviderSessions {
+	return &ProviderSessions{
 		PublicAddress:   publicAddress,
 		Endpoints:       pairingEndpoints,
-		Sessions:        map[int64]*SingleConsumerSession{},
+		Sessions:        map[int64]*SingleSession{},
 		MaxComputeUnits: maxCu,
 		PairingEpoch:    epoch,
 		stakeSize:       stakeSize,
 	}
 }
 
-func (cswp *ConsumerSessionsWithProvider) atomicReadBlockedStatus() uint32 {
+func (cswp *ProviderSessions) atomicReadBlockedStatus() uint32 {
 	return atomic.LoadUint32(&cswp.blockedAndUsedWithChanceForRecoveryStatus)
 }
 
-func (cswp *ConsumerSessionsWithProvider) atomicWriteBlockedStatus(status uint32) {
+func (cswp *ProviderSessions) atomicWriteBlockedStatus(status uint32) {
 	atomic.StoreUint32(&cswp.blockedAndUsedWithChanceForRecoveryStatus, status) // we can only set conflict to "reported".
 }
 
-func (cswp *ConsumerSessionsWithProvider) IsSupportingAddon(addon string) bool {
+func (cswp *ProviderSessions) IsSupportingAddon(addon string) bool {
 	cswp.Lock.RLock()
 	defer cswp.Lock.RUnlock()
 	if addon == "" {
@@ -961,7 +961,7 @@ func (cswp *ConsumerSessionsWithProvider) IsSupportingAddon(addon string) bool {
 	return false
 }
 
-func (cswp *ConsumerSessionsWithProvider) IsSupportingExtensions(extensions []string, ctx context.Context) bool {
+func (cswp *ProviderSessions) IsSupportingExtensions(extensions []string, ctx context.Context) bool {
 	cswp.Lock.RLock()
 	defer cswp.Lock.RUnlock()
 
@@ -1002,22 +1002,22 @@ endpointLoop:
 	return false
 }
 
-func (cswp *ConsumerSessionsWithProvider) atomicReadUsedComputeUnits() uint64 {
+func (cswp *ProviderSessions) atomicReadUsedComputeUnits() uint64 {
 	return atomic.LoadUint64(&cswp.UsedComputeUnits)
 }
 
-func (cswp *ConsumerSessionsWithProvider) GetPairingEpoch() uint64 {
+func (cswp *ProviderSessions) GetPairingEpoch() uint64 {
 	return atomic.LoadUint64(&cswp.PairingEpoch)
 }
 
-func (cswp *ConsumerSessionsWithProvider) getPublicAddressAndPairingEpoch() (string, uint64) {
+func (cswp *ProviderSessions) getPublicAddressAndPairingEpoch() (string, uint64) {
 	cswp.Lock.RLock()
 	defer cswp.Lock.RUnlock()
 	return cswp.PublicAddress, cswp.PairingEpoch
 }
 
 // Validate the compute units for this provider
-func (cswp *ConsumerSessionsWithProvider) validateComputeUnits(cu uint64, virtualEpoch uint64) error {
+func (cswp *ProviderSessions) validateComputeUnits(cu uint64, virtualEpoch uint64) error {
 	cswp.Lock.RLock()
 	defer cswp.Lock.RUnlock()
 	// add additional CU for virtual epochs
@@ -1032,7 +1032,7 @@ func (cswp *ConsumerSessionsWithProvider) validateComputeUnits(cu uint64, virtua
 }
 
 // Validate and add the compute units for this provider
-func (cswp *ConsumerSessionsWithProvider) addUsedComputeUnits(cu, virtualEpoch uint64) error {
+func (cswp *ProviderSessions) addUsedComputeUnits(cu, virtualEpoch uint64) error {
 	cswp.Lock.Lock()
 	defer cswp.Lock.Unlock()
 	// add additional CU for virtual epochs
@@ -1046,7 +1046,7 @@ func (cswp *ConsumerSessionsWithProvider) addUsedComputeUnits(cu, virtualEpoch u
 }
 
 // getProviderStakeSize returns the stake size for this provider.
-func (cswp *ConsumerSessionsWithProvider) getProviderStakeSize() int64 {
+func (cswp *ProviderSessions) getProviderStakeSize() int64 {
 	cswp.Lock.RLock()
 	defer cswp.Lock.RUnlock()
 	return cswp.stakeSize
@@ -1054,12 +1054,12 @@ func (cswp *ConsumerSessionsWithProvider) getProviderStakeSize() int64 {
 
 // GetProviderStakeSize returns the provider stake used for selection weighting.
 // Exported for cross-package callers (e.g., rpcsmartrouter) that need to copy sessions.
-func (cswp *ConsumerSessionsWithProvider) GetProviderStakeSize() int64 {
+func (cswp *ProviderSessions) GetProviderStakeSize() int64 {
 	return cswp.getProviderStakeSize()
 }
 
 // Validate and add the compute units for this provider
-func (cswp *ConsumerSessionsWithProvider) decreaseUsedComputeUnits(cu uint64) error {
+func (cswp *ProviderSessions) decreaseUsedComputeUnits(cu uint64) error {
 	cswp.Lock.Lock()
 	defer cswp.Lock.Unlock()
 	if cswp.UsedComputeUnits < cu {
@@ -1071,7 +1071,7 @@ func (cswp *ConsumerSessionsWithProvider) decreaseUsedComputeUnits(cu uint64) er
 	return nil
 }
 
-func (cswp *ConsumerSessionsWithProvider) ConnectRawClientWithTimeout(ctx context.Context, addr string) (pairingtypes.RelayerClient, *grpc.ClientConn, error) {
+func (cswp *ProviderSessions) ConnectRawClientWithTimeout(ctx context.Context, addr string) (pairingtypes.RelayerClient, *grpc.ClientConn, error) {
 	connectCtx, cancel := context.WithTimeout(ctx, TimeoutForEstablishingAConnection)
 	defer cancel()
 	conn, err := ConnectGRPCClient(connectCtx, addr, AllowInsecureConnectionToProviders, false)
@@ -1100,7 +1100,7 @@ func (cswp *ConsumerSessionsWithProvider) ConnectRawClientWithTimeout(ctx contex
 	return c, conn, nil
 }
 
-// GetConsumerSessionInstanceFromEndpoint returns a locked session on the endpoint selection chose.
+// GetSessionInstanceFromEndpoint returns a locked session on the endpoint selection chose.
 //
 // A provider-relay session (endpointConnection != nil) is matched on that connection. A direct RPC
 // session (endpointConnection == nil) is matched on directEndpoint itself, never on its url: the
@@ -1108,8 +1108,8 @@ func (cswp *ConsumerSessionsWithProvider) ConnectRawClientWithTimeout(ctx contex
 // back two endpoints. Matching on the url tied every session to the first of them, so once that
 // one was disabled every later failure still landed on it, the second never reached the disable
 // threshold, and a silent url kept every request (MAG-4025).
-func (cswp *ConsumerSessionsWithProvider) GetConsumerSessionInstanceFromEndpoint(endpointConnection *EndpointConnection, qosManager *qos.QoSManager, networkAddress string, directEndpoint *Endpoint) (singleConsumerSession *SingleConsumerSession, pairingEpoch uint64, err error) {
-	// TODO: validate that a provider-relay endpoint belongs to the ConsumerSessionsWithProvider and is
+func (cswp *ProviderSessions) GetSessionInstanceFromEndpoint(endpointConnection *EndpointConnection, qosManager *qos.QoSManager, networkAddress string, directEndpoint *Endpoint) (singleSession *SingleSession, pairingEpoch uint64, err error) {
+	// TODO: validate that a provider-relay endpoint belongs to the ProviderSessions and is
 	// enabled. A direct RPC endpoint is checked below for belonging, not for being enabled: selection
 	// has just skipped the disabled ones, so only a MarkUnhealthy landing in between gets through,
 	// and GetSessions treats any error from here other than the session ceiling as fatal.
@@ -1198,7 +1198,7 @@ func (cswp *ConsumerSessionsWithProvider) GetConsumerSessionInstanceFromEndpoint
 			Endpoint:         directEndpoint, // failures are recorded on this endpoint
 		}
 	}
-	consumerSession := &SingleConsumerSession{
+	session := &SingleSession{
 		SessionId:          randomSessionId,
 		Parent:             cswp,
 		Connection:         sessionConnection,  // Use composition-based connection
@@ -1209,15 +1209,15 @@ func (cswp *ConsumerSessionsWithProvider) GetConsumerSessionInstanceFromEndpoint
 		QoSManager:         qosManager, // Legacy field for backward compatibility
 	}
 
-	consumerSession.TryUseSession()                            // we must lock the session so other requests wont get it.
-	cswp.Sessions[consumerSession.SessionId] = consumerSession // applying the session to the pool of sessions.
+	session.TryUseSession()                    // we must lock the session so other requests wont get it.
+	cswp.Sessions[session.SessionId] = session // applying the session to the pool of sessions.
 	utils.FormatTrace("GetConsumerSessionInstanceFromEndpoint returning session",
 		utils.LogAttr("provider", cswp.PublicAddress),
 		utils.LogAttr("pairingEpoch", cswp.PairingEpoch),
-		utils.LogAttr("sessionId", consumerSession.SessionId),
+		utils.LogAttr("sessionId", session.SessionId),
 		utils.LogAttr("isDirectRPC", !isProviderRelay),
 	)
-	return consumerSession, cswp.PairingEpoch, nil
+	return session, cswp.PairingEpoch, nil
 }
 
 // reclaimSession drops a retired session from the pool together with the QoS reports filed for it.
@@ -1225,14 +1225,14 @@ func (cswp *ConsumerSessionsWithProvider) GetConsumerSessionInstanceFromEndpoint
 // purges the epoch after next: about 200 bytes per retired session, one session per 16 failed
 // relays, with no ceiling on how many an outage retires now that the pool no longer stops it
 // (MAG-5063). The caller holds cswp.Lock.
-func (cswp *ConsumerSessionsWithProvider) reclaimSession(sessionID int64, qosManager *qos.QoSManager) {
+func (cswp *ProviderSessions) reclaimSession(sessionID int64, qosManager *qos.QoSManager) {
 	delete(cswp.Sessions, sessionID)
 	if qosManager != nil {
 		qosManager.ForgetSession(sessionID)
 	}
 }
 
-func (cswp *ConsumerSessionsWithProvider) sortEndpointsByLatency(endpointInfos []EndpointInfo) {
+func (cswp *ProviderSessions) sortEndpointsByLatency(endpointInfos []EndpointInfo) {
 	cswp.Lock.Lock()
 	defer cswp.Lock.Unlock()
 
@@ -1280,7 +1280,7 @@ func (cswp *ConsumerSessionsWithProvider) sortEndpointsByLatency(endpointInfos [
 // add-on is.
 //
 // cswp.Lock must be held.
-func (cswp *ConsumerSessionsWithProvider) restrictsToPathLocked(internalPath *string) bool {
+func (cswp *ProviderSessions) restrictsToPathLocked(internalPath *string) bool {
 	if internalPath == nil {
 		return false
 	}
@@ -1306,7 +1306,7 @@ func (cswp *ConsumerSessionsWithProvider) restrictsToPathLocked(internalPath *st
 // A url restricted to other methods never takes it either way.
 //
 // cswp.Lock must be held; each endpoint's mu is taken after it.
-func (cswp *ConsumerSessionsWithProvider) restrictsToMethodLocked(addon string, extensions []string, restrictToPath bool, relayRoute *RelayRoute) bool {
+func (cswp *ProviderSessions) restrictsToMethodLocked(addon string, extensions []string, restrictToPath bool, relayRoute *RelayRoute) bool {
 	method := relayRoute.method()
 	if method == "" {
 		return false
@@ -1323,7 +1323,7 @@ func (cswp *ConsumerSessionsWithProvider) restrictsToMethodLocked(addon string, 
 // restrictsToMethodLocked), read once per walk.
 //
 // cswp.Lock must be held.
-func (cswp *ConsumerSessionsWithProvider) routeRestrictionLocked(addon string, extensions []string, relayRoute *RelayRoute) routeRestriction {
+func (cswp *ProviderSessions) routeRestrictionLocked(addon string, extensions []string, relayRoute *RelayRoute) routeRestriction {
 	restrictToPath := cswp.restrictsToPathLocked(relayRoute.internalPath())
 	return routeRestriction{
 		path:   restrictToPath,
@@ -1337,7 +1337,7 @@ func (cswp *ConsumerSessionsWithProvider) routeRestrictionLocked(addon string, e
 // it decides whether the whole provider is held (MAG-4732): a websocket url, a head-stalled url,
 // another path's url or a url restricted to other methods cannot take the request, so its being
 // free does not make the provider free.
-func (cswp *ConsumerSessionsWithProvider) relayURLs(addon string, extensions []string, relayRoute *RelayRoute) []string {
+func (cswp *ProviderSessions) relayURLs(addon string, extensions []string, relayRoute *RelayRoute) []string {
 	cswp.Lock.RLock()
 	defer cswp.Lock.RUnlock()
 	restriction := cswp.routeRestrictionLocked(addon, extensions, relayRoute)
@@ -1357,7 +1357,7 @@ func (cswp *ConsumerSessionsWithProvider) relayURLs(addon string, extensions []s
 // request at all, so selection does not offer it, as it does not offer one without the add-on
 // (MAG-5667). A provider with no url for the request's collection is left to the checks that judge
 // it today. Methods lists are set at construction and never written, so no endpoint lock is taken.
-func (cswp *ConsumerSessionsWithProvider) lacksURLForMethod(addon string, extensions []string, relayRoute *RelayRoute) bool {
+func (cswp *ProviderSessions) lacksURLForMethod(addon string, extensions []string, relayRoute *RelayRoute) bool {
 	method := relayRoute.method()
 	if method == "" {
 		return false
@@ -1383,7 +1383,7 @@ func (cswp *ConsumerSessionsWithProvider) lacksURLForMethod(addon string, extens
 // request it is out of rotation as a provider whose every url is out is: a last-chance candidate
 // (lastChanceCandidatesLocked), and a sticky session on it moves (MAG-5667). A provider whose urls
 // have no methods lists is judged by inRotation alone, as before.
-func (cswp *ConsumerSessionsWithProvider) methodURLsOut(addon string, extensions []string, relayRoute *RelayRoute) bool {
+func (cswp *ProviderSessions) methodURLsOut(addon string, extensions []string, relayRoute *RelayRoute) bool {
 	if relayRoute.method() == "" || cswp.lacksURLForMethod(addon, extensions, relayRoute) {
 		return false
 	}
@@ -1414,7 +1414,7 @@ func (cswp *ConsumerSessionsWithProvider) methodURLsOut(addon string, extensions
 // url's state changes between requests.
 //
 // cswp.Lock must be held; each endpoint's mu is taken after it.
-func (cswp *ConsumerSessionsWithProvider) endpointsInPickOrderLocked(mode endpointPickMode, heldOff func(url string) bool) []*Endpoint {
+func (cswp *ProviderSessions) endpointsInPickOrderLocked(mode endpointPickMode, heldOff func(url string) bool) []*Endpoint {
 	ordered := cswp.Endpoints
 	if heldOff != nil {
 		ordered = make([]*Endpoint, 0, len(cswp.Endpoints))
@@ -1442,7 +1442,7 @@ func (cswp *ConsumerSessionsWithProvider) endpointsInPickOrderLocked(mode endpoi
 	return ordered
 }
 
-// fetching an endpoint from a ConsumerSessionWithProvider and establishing a connection,
+// fetching an endpoint from a ProviderSessions and establishing a connection,
 // can fail without an error if trying to connect once to each endpoint but none of them are active.
 //
 // relayRoute is the collection and method the relay resolved to, or nil when the
@@ -1452,8 +1452,8 @@ func (cswp *ConsumerSessionsWithProvider) endpointsInPickOrderLocked(mode endpoi
 // traffic on the root url.
 //
 // mode says what happens to an endpoint whose Enabled flag is off (endpointPickMode).
-func (cswp *ConsumerSessionsWithProvider) fetchEndpointConnectionFromConsumerSessionWithProvider(ctx context.Context, mode endpointPickMode, getAllEndpoints bool, addon string, extensionNames []string, relayRoute *RelayRoute, heldOff func(url string) bool) (connected bool, endpointsList []*EndpointAndChosenConnection, providerAddress string, err error) {
-	getConnectionFromConsumerSessionsWithProvider := func(ctx context.Context) (connected bool, endpointPtr []*EndpointAndChosenConnection, allDisabled bool) {
+func (cswp *ProviderSessions) fetchEndpointConnection(ctx context.Context, mode endpointPickMode, getAllEndpoints bool, addon string, extensionNames []string, relayRoute *RelayRoute, heldOff func(url string) bool) (connected bool, endpointsList []*EndpointAndChosenConnection, providerAddress string, err error) {
+	getConnectionFromProviderSessions := func(ctx context.Context) (connected bool, endpointPtr []*EndpointAndChosenConnection, allDisabled bool) {
 		endpoints := make([]*EndpointAndChosenConnection, 0)
 		cswp.Lock.Lock()
 		defer cswp.Lock.Unlock()
@@ -1495,7 +1495,7 @@ func (cswp *ConsumerSessionsWithProvider) fetchEndpointConnectionFromConsumerSes
 			}
 			// connectEndpoint tries to get an existing connection or creates a new one.
 			// Uses explicit lock scopes to avoid holding lock during network calls.
-			connectEndpoint := func(cswp *ConsumerSessionsWithProvider, ctx context.Context, endpoint *Endpoint) (endpointConnection_ *EndpointConnection, connected_ bool) {
+			connectEndpoint := func(cswp *ProviderSessions, ctx context.Context, endpoint *Endpoint) (endpointConnection_ *EndpointConnection, connected_ bool) {
 				// Check if this is a direct RPC endpoint (smart router mode)
 				if endpoint.IsDirectRPC() {
 					// Direct RPC connections are already established in convertProvidersToSessions.
@@ -1744,7 +1744,7 @@ func (cswp *ConsumerSessionsWithProvider) fetchEndpointConnectionFromConsumerSes
 	}
 
 	var allDisabled bool
-	connected, endpointsList, allDisabled = getConnectionFromConsumerSessionsWithProvider(ctx)
+	connected, endpointsList, allDisabled = getConnectionFromProviderSessions(ctx)
 	if allDisabled {
 		utils.FormatInfo("purging provider after all endpoints are disabled",
 			utils.LogAttr("provider endpoints", cswp.Endpoints),
@@ -1758,9 +1758,9 @@ func (cswp *ConsumerSessionsWithProvider) fetchEndpointConnectionFromConsumerSes
 	return connected, endpointsList, cswp.PublicAddress, nil
 }
 
-func CalcWeightsByStake(providers map[uint64]*ConsumerSessionsWithProvider) (weights map[string]int64) {
+func CalcWeightsByStake(providers map[uint64]*ProviderSessions) (weights map[string]int64) {
 	weights = make(map[string]int64)
-	staticProvidersToBoost := make([]*ConsumerSessionsWithProvider, 0)
+	staticProvidersToBoost := make([]*ProviderSessions, 0)
 	maxWeight := int64(1)
 	for _, cswp := range providers {
 		stakeAmount := cswp.getProviderStakeSize()
@@ -1797,7 +1797,7 @@ func CalcWeightsByStake(providers map[uint64]*ConsumerSessionsWithProvider) (wei
 // websocket-only entry, there for subscriptions) is never picked for a relay and never blocked for
 // lacking one, so relay rotation says nothing about it; it is judged by the urls it has, and reads
 // out only when none of them is usable.
-func (cswp *ConsumerSessionsWithProvider) inRotation() bool {
+func (cswp *ProviderSessions) inRotation() bool {
 	cswp.Lock.RLock()
 	defer cswp.Lock.RUnlock()
 	relayCapable := false

@@ -59,7 +59,7 @@ func TestOnlyANamedBlocksEmptyListIsKept(t *testing.T) {
 // reorg can still replace. A null for the same block reaches a node both times.
 func TestASecondReadOfAnEmptyBlockIsServedFromTheCache(t *testing.T) {
 	rand.InitRandomSeed()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	parser := ethJsonRPCParser(t)
 	const finalBlock, tipBlock = `["0x1312000"]`, `["0x1312d00"]` // decisionTip-3328 and decisionTip

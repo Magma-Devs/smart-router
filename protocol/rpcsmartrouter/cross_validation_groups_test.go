@@ -269,11 +269,11 @@ func newGroupsServer(t *testing.T, faults map[string]http.HandlerFunc) (*RPCSmar
 	rand.InitRandomSeed()
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC}
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "ETH1")
-	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	csm := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 	hits := map[string]*atomic.Int64{}
 	var configured []string
-	tier := func(upstreams []groupsUpstream) map[uint64]*routersession.ConsumerSessionsWithProvider {
-		providers := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	tier := func(upstreams []groupsUpstream) map[uint64]*routersession.ProviderSessions {
+		providers := map[uint64]*routersession.ProviderSessions{}
 		for i, upstream := range upstreams {
 			counter := &atomic.Int64{}
 			hits[upstream.name] = counter
@@ -293,7 +293,7 @@ func newGroupsServer(t *testing.T, faults map[string]http.HandlerFunc) (*RPCSmar
 	}
 	require.NoError(t, csm.UpdateAllProviders(1, tier(primaries), tier(backups)))
 	csm.SetConfiguredProviderNames(configured)
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	server := &RPCSmartRouterServer{
 		listenEndpoint:     rpcEndpoint,

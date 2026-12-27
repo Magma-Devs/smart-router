@@ -59,10 +59,10 @@ func failingSeries(t *testing.T, spec string) []string {
 	return keys
 }
 
-func sessionsFor(names ...string) map[uint64]*routersession.ConsumerSessionsWithProvider {
-	out := make(map[uint64]*routersession.ConsumerSessionsWithProvider, len(names))
+func sessionsFor(names ...string) map[uint64]*routersession.ProviderSessions {
+	out := make(map[uint64]*routersession.ProviderSessions, len(names))
 	for i, n := range names {
-		out[uint64(i)] = &routersession.ConsumerSessionsWithProvider{PublicAddress: n}
+		out[uint64(i)] = &routersession.ProviderSessions{PublicAddress: n}
 	}
 	return out
 }
@@ -74,8 +74,8 @@ func newVerificationFailedRouter(t *testing.T, spec string, inputs *chainReverif
 	inputs.rpcEndpoint = &routersession.RPCEndpoint{ChainID: spec, ApiInterface: "jsonrpc"}
 	return &RPCSmartRouter{
 		smartRouterMetricsManager: mm,
-		providerSessions:          map[string]map[uint64]*routersession.ConsumerSessionsWithProvider{},
-		backupProviderSessions:    map[string]map[uint64]*routersession.ConsumerSessionsWithProvider{},
+		providerSessions:          map[string]map[uint64]*routersession.ProviderSessions{},
+		backupProviderSessions:    map[string]map[uint64]*routersession.ProviderSessions{},
 		// Keyed as the router keys a chain's inputs, so code that looks them up by
 		// RPCEndpoint.Key() (the retry loop) finds them.
 		reverifyInputs: map[string]*chainReverifyInputs{inputs.rpcEndpoint.Key(): inputs},
@@ -250,7 +250,7 @@ func TestRevalidateTier_NotesAndCountsTheFailedCheck(t *testing.T) {
 	require.Equal(t, checkRateLimited, inputs.lastFailure["backup|throttled"])
 }
 
-func applyReverificationKeep(inputs *chainReverifyInputs, fresh map[uint64]*routersession.ConsumerSessionsWithProvider) map[uint64]*routersession.ConsumerSessionsWithProvider {
+func applyReverificationKeep(inputs *chainReverifyInputs, fresh map[uint64]*routersession.ProviderSessions) map[uint64]*routersession.ProviderSessions {
 	next, _, _ := probeAndApplyReverification(context.Background(), inputs, fresh, reverifyTierStatic, 1)
 	return next
 }

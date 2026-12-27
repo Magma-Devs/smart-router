@@ -32,9 +32,11 @@ func cacheKeyFixture() *pairingtypes.RelayPrivateData {
 	}
 }
 
-// historicalCacheKey is the key as hashCacheRequest computed it before MAG-4242 item 3: mutate the
-// request in place, marshal, restore on defer. It is kept so the copy-based computation is proven
-// to yield the same bytes, which keeps every cache entry written before the change findable.
+// historicalCacheKey is the key computed the way hashCacheRequest computed it before MAG-4242
+// item 3: mutate the request in place, marshal, restore on defer. It is kept so the copy-based
+// computation is proven to yield the same bytes. It reads the request in the layout
+// hashCacheRequest reads it in (cacheformat.RequestForKey), so the two differ only in how they
+// treat the request object.
 func historicalCacheKey(t *testing.T, relayData *pairingtypes.RelayPrivateData, chainId, explicitExtensionDirective string) []byte {
 	t.Helper()
 	originalData, originalSalt, originalRequestBlock, originalSeenBlock := relayData.Data, relayData.Salt, relayData.RequestBlock, relayData.SeenBlock
@@ -44,7 +46,7 @@ func historicalCacheKey(t *testing.T, relayData *pairingtypes.RelayPrivateData, 
 		relayData.RequestId, relayData.XTaskId, relayData.XTxId, relayData.Metadata = originalRequestId, originalTaskId, originalTxId, originalMetadata
 	}()
 	inputFormatter, _ := cacheformat.FormatterForRelayRequestAndResponse(relayData.ApiInterface)
-	relayData.Data = inputFormatter(relayData.Data)
+	relayData.Data = cacheformat.RequestForKey(relayData.ApiInterface, inputFormatter(relayData.Data))
 	relayData.Salt = nil
 	relayData.SeenBlock = 0
 	relayData.RequestId = ""

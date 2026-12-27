@@ -70,7 +70,7 @@ func TestOnlyABlockTraceByHashIsHeld(t *testing.T) {
 // the node could not trace is kept for the chain's short lifetime alone.
 func TestASecondReadersBlockTraceIsServedFromTheCache(t *testing.T) {
 	rand.InitRandomSeed()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	parser := ethJsonRPCParser(t)
 	request := ethRequest("debug_traceBlockByHash", `["`+txHash+`",{"tracer":"callTracer"}]`)
@@ -119,7 +119,7 @@ func TestASecondReadersBlockTraceIsServedFromTheCache(t *testing.T) {
 // cache would start one on every read.
 func TestABlockTraceTakenFromTheSecondaryTierStartsNoHoldOfItsOwn(t *testing.T) {
 	rand.InitRandomSeed()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	parser := ethJsonRPCParser(t)
 	request := ethRequest("debug_traceBlockByHash", `["`+txHash+`",{"tracer":"callTracer"}]`)
