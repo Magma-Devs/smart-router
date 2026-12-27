@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -108,4 +109,28 @@ func TestACallLaidOutAnotherWayIsAnsweredFromTheCache(t *testing.T) {
 	require.Equal(t, common.CacheTierNone, other.CacheLookup.ServedTier)
 	require.Equal(t, []string{firstParams, anotherParams}, node.got(),
 		"another call reaches the node with its params as its caller wrote them")
+}
+
+// TestACallLaidOutAnotherWayJoinsTheOneInFlight sends one call in two layouts while neither is
+// answered, on a router run with --inflight-merge pod. The merge goes by the cache key, so the two
+// share one provider call, and each caller gets the answer under the id it sent, a number and a
+// string. A call with other data, sent with them, is another call and makes its own.
+func TestACallLaidOutAnotherWayJoinsTheOneInFlight(t *testing.T) {
+	rand.InitRandomSeed()
+	store, _ := valkeyCacheForTest(t)
+	var taken atomic.Int32
+	server, read := mergeRouter(t, store, 2*time.Second, relayEndNode{"node-a", echoNode(constantResult(`"0x10"`), 300*time.Millisecond, &taken)})
+
+	answers := sendTogether(t, server, 6_667_101, []string{
+		`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x1111111111111111111111111111111111111111","data":"0x70a08231"},"0x64"]}`,
+		`{ "method" : "eth_call", "params" : [ { "data" : "0x70a08231", "to" : "0x1111111111111111111111111111111111111111" }, "0x64" ], "id" : "abc", "jsonrpc" : "2.0" }`,
+		`{"jsonrpc":"2.0","id":3,"method":"eth_call","params":[{"to":"0x1111111111111111111111111111111111111111","data":"0x18160ddd"},"0x64"]}`,
+	})
+	for i, id := range []string{`1`, `"abc"`, `3`} {
+		require.NoError(t, answers[i].err)
+		require.Equal(t, id, replyID(t, answers[i].result), "its own id")
+		require.Equal(t, `"0x10"`, replyResult(t, answers[i].result))
+	}
+	require.Equal(t, int32(2), taken.Load(), "one provider call for the two layouts, and one for the other call")
+	require.Equal(t, float64(1), mergesCounted(t, read, common.CacheMergeServed))
 }
