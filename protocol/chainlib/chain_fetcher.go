@@ -2928,6 +2928,10 @@ func hashCacheRequest(relayData *pairingtypes.RelayPrivateData, chainId, explici
 	keyData.RequestId = ""                        // remove request id (unique per request)
 	keyData.XTaskId = nil                         // remove task id (unique per request)
 	keyData.XTxId = nil                           // remove tx id (unique per request)
+	// The layout of the JSON is the caller's own, like the id: the whitespace between tokens and
+	// the order of an object's members. Neither is part of the question, so neither is part of
+	// the key. The request itself keeps the bytes the caller sent.
+	keyData.Data = cacheformat.RequestForKey(relayData.ApiInterface, keyData.Data)
 	// A forwarded Content-Type says how the node reads the bytes in Data. application/json is the
 	// router's own default for a REST body, so a client that names it and one that sends none make
 	// the same request and share a lane: drop it from the key. Every other value stays in the key.
