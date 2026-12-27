@@ -57,10 +57,10 @@ const (
 func TestBackupTier_WritesNothingAtInfo(t *testing.T) {
 	const guid = 6046
 	ctx := utils.WithUniqueIdentifier(context.Background(), guid)
-	backupTier := func(t *testing.T, csm *ConsumerSessionManager, addon string) (SessionWithProviderMap, error) {
+	backupTier := func(t *testing.T, csm *SessionManager, addon string) (SessionWithProviderMap, error) {
 		t.Helper()
 		ignored := &ignoredProviders{providers: map[string]struct{}{}, currentEpoch: csm.atomicReadCurrentEpoch()}
-		return csm.getValidConsumerSessionsWithProviderFromBackupProviderList(ctx, 1, ignored, 10, servicedBlockNumber, addon, nil, nil, 0, NewUsedProviders(nil))
+		return csm.getValidProviderSessionsFromBackupProviderList(ctx, 1, ignored, 10, servicedBlockNumber, addon, nil, nil, 0, NewUsedProviders(nil))
 	}
 	cases := []struct {
 		name    string
@@ -79,12 +79,12 @@ func TestBackupTier_WritesNothingAtInfo(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			newCSM := func(t *testing.T) *ConsumerSessionManager {
-				var backups []*ConsumerSessionsWithProvider
+			newCSM := func(t *testing.T) *SessionManager {
+				var backups []*ProviderSessions
 				if tc.backups {
 					backups = append(backups, lcProvider(t, "backup", "http://127.0.0.1:2"))
 				}
-				return lcCSM(t, []*ConsumerSessionsWithProvider{lcProvider(t, "primary", "http://127.0.0.1:1")}, backups)
+				return lcCSM(t, []*ProviderSessions{lcProvider(t, "primary", "http://127.0.0.1:1")}, backups)
 			}
 			for _, level := range []string{"info", "debug"} {
 				csm := newCSM(t)

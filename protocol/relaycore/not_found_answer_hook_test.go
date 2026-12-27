@@ -41,7 +41,7 @@ func newHookedProcessor(t *testing.T, specChain, apiInterface, chainID, url, bod
 	rp = NewRelayProcessor(ctx, nil, RelayProcessorMetrics, &RelayProcessorMetricsMock{ChainID: chainID, APIInterface: apiInterface},
 		newMockRelayStateMachineWithSelection(chainlib.NewProtocolMessage(chainMsg, nil, &pairingtypes.RelayPrivateData{Data: []byte(body), ApiUrl: url}, "", ""), usedProviders, selection))
 	require.NoError(t, usedProviders.TryLockSelection(ctx))
-	usedProviders.AddUsed(routersession.ConsumerSessionsMap{"node@a": &routersession.SessionInfo{}, "node@b": &routersession.SessionInfo{}}, nil)
+	usedProviders.AddUsed(routersession.SessionsMap{"node@a": &routersession.SessionInfo{}, "node@b": &routersession.SessionInfo{}}, nil)
 	return rp, calls, endRequest
 }
 

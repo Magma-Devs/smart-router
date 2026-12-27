@@ -201,7 +201,7 @@ func TestStallCycleThreshold(t *testing.T) {
 	} {
 		ctx, cancel := context.WithCancel(context.Background())
 		m := NewEndpointMonitor(ctx, EndpointChainTrackerConfig{
-			ChainID: "ETH", ApiInterface: "jsonrpc", AverageBlockTime: 2 * time.Second, BlocksToSave: 10,
+			ChainID: "ETH", ApiInterface: "jsonrpc", AverageBlockTime: 12 * time.Second, BlocksToSave: 10,
 			PollIntervalDivisor: c.divisor,
 		})
 		require.Equal(t, c.want, m.StallCycleThreshold(), "divisor %v: %s", c.divisor, c.why)
@@ -210,6 +210,39 @@ func TestStallCycleThreshold(t *testing.T) {
 	}
 
 	require.Equal(t, 20, newObsMonitor(t).StallCycleThreshold(), "a monitor with no divisor uses the default")
+}
+
+// On a chain MinPollInterval holds back, the threshold counts the polls sent, so it still covers 10
+// block times (or minStallCycles polls). For blocks of 3 seconds or less that is within the
+// head-stall grace.
+func TestStallCycleThreshold_FollowsTheShortestInterval(t *testing.T) {
+	for _, c := range []struct {
+		avgBlockTime time.Duration
+		divisor      float64
+		want         int
+		why          string
+	}{
+		{2 * time.Second, 8, 50, "250ms asked for, 400ms waited: 50 polls are 10 block times, 80 would be 16"},
+		{3200 * time.Millisecond, 8, 80, "exactly the shortest interval: the divisor's own count"},
+		{200 * time.Millisecond, 0.5, 5, "exactly the shortest interval, on a fast chain"},
+		{200 * time.Millisecond, 2, 5, "the default divisor, held back"},
+		{250 * time.Millisecond, 2, 7, "10 block times are 6.25 polls: rounded up, so they are covered"},
+		{40 * time.Millisecond, 2, minStallCycles, "10 block times are one poll: the floor decides"},
+		{40 * time.Millisecond, 0.25, minStallCycles, "held back at the slowest divisor too"},
+	} {
+		got := stallCyclesFor(c.avgBlockTime, c.divisor)
+		require.Equal(t, c.want, got, "%s at divisor %v: %s", c.avgBlockTime, c.divisor, c.why)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m := NewEndpointMonitor(ctx, EndpointChainTrackerConfig{
+		ChainID: "BASE", ApiInterface: "jsonrpc", AverageBlockTime: 2 * time.Second, BlocksToSave: 10,
+		PollIntervalDivisor: MaxPollDivisor,
+	})
+	defer m.Stop()
+	require.Equal(t, 50, m.StallCycleThreshold())
+	require.LessOrEqual(t, time.Duration(m.StallCycleThreshold())*m.PollInterval(), m.StallGrace())
 }
 
 // MAG-5243 — the time a url's highest block was reached is the clock of the head-stall grace. Only

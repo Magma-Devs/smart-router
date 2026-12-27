@@ -113,6 +113,9 @@ type ChainTracker struct {
 	// positive — NewChainTracker floors a non-positive config value to the average block
 	// time. See ChainTrackerConfig.FlatPollInterval.
 	flatPollInterval time.Duration
+	// pollIntervalFloor raises the cadence while it returns more than flatPollInterval; nil for
+	// none. See ChainTrackerConfig.PollIntervalFloor.
+	pollIntervalFloor func() time.Duration
 	// relayTipFresh is the traffic gate (MAG-2159 / Topic B): when set and it reports a fresh
 	// relay-harvested tip, the poll cycle is skipped entirely. See ChainTrackerConfig.RelayTipFresh.
 	// maxRelaySkipsBeforePoll bounds consecutive skips; relaySkipsSinceRealPoll is the live
@@ -180,10 +183,21 @@ type pollNowRequest struct {
 	respectHoldoff bool
 }
 
-// FetchTimeout bounds one poll cycle that reaches upstream, on the timer and on PollNow alike.
+// FetchTimeout bounds one poll cycle that reaches upstream, on the timer and on PollNow alike, and
+// each upstream fetch of the first one (withFetchTimeout).
 // Callers that budget for a poll (the idle wake burst) use it rather than restating the value.
 func FetchTimeout() time.Duration {
 	return max(10*time.Second, common.MinimumTimePerRelayDelay)
+}
+
+// withFetchTimeout runs one upstream fetch under FetchTimeout. The first fetch has no other limit, and
+// over a WebSocket or gRPC connection nothing else ends a call to a node that takes the request and
+// never answers. The limit is on each fetch and not on the whole step, which reads blocksToSave
+// blocks one after another: a slow node that answers every one of them starts.
+func withFetchTimeout[T any](ctx context.Context, fetch func(context.Context) (T, error)) (T, error) {
+	ctx, cancel := context.WithTimeout(ctx, FetchTimeout())
+	defer cancel()
+	return fetch(ctx)
 }
 
 // blockQueueMu must be locked
@@ -280,7 +294,9 @@ func (cs *ChainTracker) readHashes(latestBlock int64, ctx context.Context, block
 	for idx := int64(0); idx < int64(cs.blocksToSave); idx++ {
 		// reading the blocks from the newest to oldest
 		blockNumToFetch := latestBlock - idx
-		newHashForBlock, err := cs.iChainFetcherWrapper.FetchBlockHashByNum(ctx, blockNumToFetch)
+		newHashForBlock, err := withFetchTimeout(ctx, func(ctx context.Context) (string, error) {
+			return cs.iChainFetcherWrapper.FetchBlockHashByNum(ctx, blockNumToFetch)
+		})
 		if err != nil {
 			return 0, 0, 0, utils.FormatWarning("could not get block data in Chain Tracker", cs.nodeError(err), utils.Attribute{Key: "block", Value: blockNumToFetch}, utils.Attribute{Key: "ChainID", Value: cs.endpoint.ChainID}, utils.Attribute{Key: "ApiInterface", Value: cs.endpoint.ApiInterface})
 		}
@@ -716,7 +732,7 @@ func HealthyPollInterval(flatPollInterval time.Duration) time.Duration {
 //
 // A flat tracker's cadence is FIXED: flatPollInterval (avgBlockTime/divisor) capped at
 // BACKOFF_MAX_TIME (HealthyPollInterval), stretched only by exponentialBackoff on consecutive
-// failures.
+// failures. A caller that needs one url asked less often raises it with PollIntervalFloor.
 //
 // The legacy adaptive tiers that used to live here are gone (MAG-4398). They scheduled from a
 // block-gap sweep and were reachable only with flatPollInterval == 0, which no caller leaves:
@@ -727,7 +743,11 @@ func HealthyPollInterval(flatPollInterval time.Duration) time.Duration {
 // updateTimer publishes this floored by a standing rate-limit hold-off, which is when the next
 // poll can happen; the timer itself runs at the cadence and re-reads the hold-off on each wake.
 func (cs *ChainTracker) pollCadence(fetchFails uint64) time.Duration {
-	return exponentialBackoff(cs.flatPollInterval, fetchFails)
+	interval := cs.flatPollInterval
+	if cs.pollIntervalFloor != nil {
+		interval = max(interval, cs.pollIntervalFloor())
+	}
+	return exponentialBackoff(interval, fetchFails)
 }
 
 // noteFetchOutcome keeps the rate-limit floor current and the shared hold-off registry
@@ -922,7 +942,7 @@ func (cs *ChainTracker) nodeError(err error) error {
 func (cs *ChainTracker) fetchInitDataWithRetry(ctx context.Context) error {
 	var newLatestBlock int64
 	err := cs.retryInitFetch(ctx, "head fetch", func(ctx context.Context) (err error) {
-		newLatestBlock, err = cs.iChainFetcherWrapper.FetchLatestBlockNum(ctx)
+		newLatestBlock, err = withFetchTimeout(ctx, cs.iChainFetcherWrapper.FetchLatestBlockNum)
 		return err
 	})
 	if err != nil {
@@ -1023,6 +1043,7 @@ func newCustomChainTracker(chainFetcher ChainFetcher, config ChainTrackerConfig)
 		serverBlockMemory:       config.ServerBlockMemory,
 		blockCheckpointDistance: config.BlocksCheckpointDistance,
 		flatPollInterval:        flatPollInterval,
+		pollIntervalFloor:       config.PollIntervalFloor,
 		headOnly:                config.HeadOnlyTracking,
 		relayTipFresh:           config.RelayTipFresh,
 		maxRelaySkipsBeforePoll: maxRelaySkips,

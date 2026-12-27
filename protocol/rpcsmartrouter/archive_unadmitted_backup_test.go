@@ -87,7 +87,7 @@ func bootEndpointRouter(t *testing.T, chainID, apiInterface, specPath string, pr
 		rpcEndpoints:        []*routersession.RPCEndpoint{endpoint},
 		cache:               cache,
 		strategy:            provideroptimizer.StrategyBalanced,
-		cmdFlags:            common.ConsumerCmdFlags{StaticSpecPaths: []string{specPath}},
+		cmdFlags:            common.CmdFlags{StaticSpecPaths: []string{specPath}},
 		staticProvidersList: primaries,
 		backupProvidersList: backups,
 	}
@@ -97,7 +97,7 @@ func bootEndpointRouter(t *testing.T, chainID, apiInterface, specPath string, pr
 	metricsManager := metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{
 		AdditionalCacheMetrics: options.analyticsServerAddresses.AdditionalCacheMetrics,
 	})
-	logs, err := metrics.NewRPCConsumerLogs(metricsManager, nil, nil)
+	logs, err := metrics.NewRPCLogs(metricsManager, nil, nil)
 	require.NoError(t, err)
 	err = rpsr.CreateSmartRouterEndpoint(ctx, endpoint, make(chan error, 1), &common.SafeSyncMap[string, *provideroptimizer.ProviderOptimizer]{},
 		map[string]*sync.Mutex{chainID: {}}, options, "test-router", logs, nil, metricsManager, nil)

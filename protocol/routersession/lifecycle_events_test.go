@@ -52,7 +52,7 @@ func requireLifecycleEvent(t *testing.T, record map[string]any, event, level, up
 // A block and its release carry their messages, their own fields and the declared ones, and are
 // written at --log-level warn, where the plain INFO lines are not.
 func TestLifecycleEvents_BlockAndReleaseAtWarn(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createPairingList("", true), nil))
 	address := csm.validAddresses[0]
 
@@ -104,7 +104,7 @@ func TestLifecycleEvents_BulkReleaseAtWarn(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		block        []string // of provider0-9; provider0-3 serve "addon" (createPairingList)
-		release      func(csm *ConsumerSessionManager)
+		release      func(csm *SessionManager)
 		route        ReleaseRoute
 		released     []string
 		stillBlocked int
@@ -112,14 +112,14 @@ func TestLifecycleEvents_BulkReleaseAtWarn(t *testing.T) {
 		{
 			name:     "pool-empty",
 			block:    []string{"provider0", "provider1", "provider2", "provider3", "provider4", "provider5", "provider6", "provider7", "provider8", "provider9"},
-			release:  func(csm *ConsumerSessionManager) { require.True(t, csm.resetValidAddresses("", nil)) },
+			release:  func(csm *SessionManager) { require.True(t, csm.resetValidAddresses("", nil)) },
 			route:    ReleasePoolEmpty,
 			released: []string{"provider0", "provider1", "provider2", "provider3", "provider4", "provider5", "provider6", "provider7", "provider8", "provider9"},
 		},
 		{
 			name:         "pool-empty for an add-on",
 			block:        []string{"provider0", "provider1", "provider2", "provider3", "provider4"},
-			release:      func(csm *ConsumerSessionManager) { require.True(t, csm.resetValidAddresses("addon", nil)) },
+			release:      func(csm *SessionManager) { require.True(t, csm.resetValidAddresses("addon", nil)) },
 			route:        ReleasePoolEmpty,
 			released:     []string{"provider0", "provider1", "provider2", "provider3"},
 			stillBlocked: 1,
@@ -127,13 +127,13 @@ func TestLifecycleEvents_BulkReleaseAtWarn(t *testing.T) {
 		{
 			name:     "operator-reset",
 			block:    []string{"provider1", "provider4", "provider7"},
-			release:  func(csm *ConsumerSessionManager) { csm.ResetBlockedProviders() },
+			release:  func(csm *SessionManager) { csm.ResetBlockedProviders() },
 			route:    ReleaseOperatorReset,
 			released: []string{"provider1", "provider4", "provider7"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			csm := CreateConsumerSessionManager()
+			csm := CreateSessionManager()
 			require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createPairingList("", true), nil))
 
 			records := captureAtWarn(t, func() {
@@ -175,7 +175,7 @@ func toAny(values []string) []any {
 // The operator reset ends backup blocks and regular blocks in two steps, as /debug/reset-all runs
 // them, and each block it ends is one provider_unblocked with the scope of that block.
 func TestLifecycleEvents_OperatorResetReleasesBackupsAtWarn(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight,
 		createNamedPairingList("regular-a", "regular-b"), createNamedPairingList("backup-c", "backup-d")))
 
@@ -204,7 +204,7 @@ func TestLifecycleEvents_OperatorResetReleasesBackupsAtWarn(t *testing.T) {
 // The epoch rebuild drains the blocked list and re-blocks what carries over, so it returns no
 // provider to selection and writes no provider_unblocked for the block records it drains.
 func TestLifecycleEvents_EpochRebuildWritesNoRelease(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createPairingList("", true), nil))
 
 	// The drain is driven directly, under the lock, the way UpdateAllProviders runs it: its release
@@ -227,7 +227,7 @@ func TestLifecycleEvents_EpochRebuildWritesNoRelease(t *testing.T) {
 // A blocked address with no block record wrote no provider_blocked, so its release writes no
 // provider_unblocked: the plain warning names it instead.
 func TestLifecycleEvents_NoBlockRecordWritesNoRelease(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createPairingList("", true), nil))
 	const withoutRecord = "provider3"
 
@@ -255,7 +255,7 @@ func TestLifecycleEvents_NoBlockRecordWritesNoRelease(t *testing.T) {
 // that were written, one provider_unblocked per provider_blocked, so the releases never outnumber
 // the blocks, and a provider's lines alternate from its block.
 func TestLifecycleEvents_EmptyingPoolWritesOneReleasePerBlock(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createPairingList("", true), nil))
 
 	// Every relay fails with a block signal while the urls stay dialable: the 10 providers are
@@ -294,7 +294,7 @@ func TestLifecycleEvents_EmptyingPoolWritesOneReleasePerBlock(t *testing.T) {
 // The first report of an empty pool is the event, at WARN; a repeat for the same pairing
 // and reason stays a debug line without it.
 func TestLifecycleEvents_PoolEmptyOncePerPairingAtWarn(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	release := func() {
 		csm.releaseBlockedProvidersIfPoolEmpty(context.Background(), 1,
 			&ignoredProviders{providers: map[string]struct{}{}}, 10, spectypes.NOT_APPLICABLE,
@@ -319,11 +319,11 @@ func TestLifecycleEvents_PoolEmptyOncePerPairingAtWarn(t *testing.T) {
 // lifecycleLines is every provider lifecycle line: its file, its message as the code writes it (with
 // * for a part built at run time, the tier), and the event it declares.
 var lifecycleLines = []struct{ file, message, event string }{
-	{"protocol/routersession/consumer_session_manager.go", "provider blocked", "EventProviderBlocked"},
-	{"protocol/routersession/consumer_session_manager.go", "provider released", "EventProviderUnblocked"},
-	{"protocol/routersession/consumer_session_manager.go", "Reconnecting provider succeeded returning provider to valid addresses list", "EventProviderReconnected"},
-	{"protocol/routersession/consumer_session_manager.go", "Re-blocked provider's probe succeeded, immediately unblocking", "EventProviderEpochRelease"},
-	{"protocol/routersession/consumer_session_manager.go", "Re-blocked provider's comprehensive probe succeeded, immediately unblocking", "EventProviderEpochRelease"},
+	{"protocol/routersession/session_manager.go", "provider blocked", "EventProviderBlocked"},
+	{"protocol/routersession/session_manager.go", "provider released", "EventProviderUnblocked"},
+	{"protocol/routersession/session_manager.go", "Reconnecting provider succeeded returning provider to valid addresses list", "EventProviderReconnected"},
+	{"protocol/routersession/session_manager.go", "Re-blocked provider's probe succeeded, immediately unblocking", "EventProviderEpochRelease"},
+	{"protocol/routersession/session_manager.go", "Re-blocked provider's comprehensive probe succeeded, immediately unblocking", "EventProviderEpochRelease"},
 	{"protocol/rpcsmartrouter/spec_reverifier.go", "re-verify: * provider recovered", "EventProviderReverified"},
 	{"protocol/rpcsmartrouter/spec_reverifier.go", "re-verify: rebuilding * provider, admitted services changed", "EventProviderReverified"},
 	{"protocol/rpcsmartrouter/spec_reverifier.go", "re-verify: active * failed but kept — under demote threshold", "EventProviderReverified"},
