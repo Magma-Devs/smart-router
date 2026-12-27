@@ -114,7 +114,7 @@ func grpcRelayFailedReply(relayResult *common.RelayResult, err error, write bool
 		case common.CrossValidationReasonInsufficientCapacity, common.CrossValidationReasonInsufficientGroups:
 			return reply(codes.Unavailable, RouterReplyNoProviders)
 		case common.CrossValidationReasonNoAgreement, common.CrossValidationReasonDiversityUnmet,
-			common.CrossValidationReasonGroupQuorumUnmet, common.CrossValidationReasonInsufficientResponses:
+			common.CrossValidationReasonGroupQuorumUnmet, common.CrossValidationReasonInsufficientResponses, common.CrossValidationReasonCompareFieldMissing:
 			return reply(codes.Unavailable, RouterReplyNoProviderAnswer)
 		}
 	}

@@ -1007,8 +1007,10 @@ exception: it goes back as the node's 429 with its `Retry-After` and no body. An
 status of 400 or more in a lone `gzip`, which the transport inflates before anything reads it, is
 inflated within the same 1 MiB. One that runs past it is not read, with the same 502, but for a 429,
 which goes back as above. A lone `gzip` under a status below 400, a `3xx` included, is inflated by
-the transport as a success is, before its sender reads it, so the 1 MiB bound does not apply to it.
-A failed answer forwarded over HTTP carries the node's `Retry-After` as it came (MAG-6466).
+the transport as a success is, before its sender reads it, so the 1 MiB bound does not apply to it:
+its bound is 128 MiB. One that runs past that is not read either, with the same 502 on a read and
+the same unknown outcome on a write. A failed answer forwarded over HTTP carries the node's
+`Retry-After` as it came (MAG-6466).
 
 A `5xx` no status row names (`505`–`599`) stays on the old path, unless a chain's own row reads its
 body as the node's error (`common.ChainClaimsServerErrorReply`). The table's contract is

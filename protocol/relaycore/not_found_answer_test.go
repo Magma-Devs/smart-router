@@ -95,12 +95,12 @@ func TestClassifyStragglerResponse_NotFoundAnswer(t *testing.T) {
 	protocolMessage := suiLookupProtocolMessage(t)
 	consensus := responseContentHash([]byte(suiNullTransaction))
 
-	outcome, hash := classifyStragglerResponse(suiNullTransactionResponse(), consensus, protocolMessage)
+	outcome, hash := classifyStragglerResponse(suiNullTransactionResponse(), consensus, protocolMessage, "")
 	require.Equal(t, common.CrossValidationStragglerOutcomeAgreed, outcome)
 	require.Equal(t, consensus, hash)
 
 	fault := graphQLNodeErrorResponse("provider-b", graphQLErrorReply("boom", "INTERNAL_SERVER_ERROR"))
-	outcome, _ = classifyStragglerResponse(fault, consensus, protocolMessage)
+	outcome, _ = classifyStragglerResponse(fault, consensus, protocolMessage, "")
 	require.Equal(t, common.CrossValidationStragglerOutcomeNodeError, outcome)
 }
 

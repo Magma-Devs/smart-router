@@ -118,6 +118,11 @@ type relayEnd struct {
 	// latest attempt when the relay ended with a result of the router's own; nil without
 	// --additional-cache-metrics and when no attempt reached the cache step (relayEndCacheFor).
 	cache *relayEndCache
+	// merge is the wait the request made for another request's answer to its cache key
+	// (--inflight-merge); nil when it made none.
+	merge *relayEndMerge
+	// mergeServed says the reply the relay ended with is that other request's answer.
+	mergeServed bool
 	// clientOutcome is how the request is counted on smartrouter_requests_outcome_total
 	// (customerOutcomeOf). Not written: the counter carries it.
 	clientOutcome customerOutcome
@@ -251,6 +256,9 @@ func (e *relayEnd) MarshalZerologObject(event *zerolog.Event) {
 	if e.cache != nil {
 		event.Object("cache", e.cache)
 	}
+	if e.merge != nil {
+		event.Object("merge", e.merge)
+	}
 }
 
 // relayEndCrossValidation is a cross-validated request's rule, as resolved for the request, and its
@@ -262,6 +270,7 @@ type relayEndCrossValidation struct {
 	minGroups          int
 	perGroupQuorum     bool
 	groups             []string // the provider groups the caller named (router-cross-validation-groups); nil when it named none
+	compareField       string   // the path of the one reply field compared; "" for the whole reply
 	asked              int
 	answers            int
 	nodeErrors         int
@@ -279,6 +288,9 @@ func (cv *relayEndCrossValidation) MarshalZerologObject(event *zerolog.Event) {
 		Bool("per_group_quorum", cv.perGroupQuorum)
 	if len(cv.groups) > 0 {
 		event.Strs("groups", cv.groups)
+	}
+	if cv.compareField != "" {
+		event.Str("compare_field", cv.compareField)
 	}
 	event.Int("asked", cv.asked).
 		Int("answers", cv.answers).
@@ -317,6 +329,7 @@ func relayEndCrossValidationOf(processor *relaycore.RelayProcessor, result *comm
 		minGroups:          max(params.MinGroups, 1),
 		perGroupQuorum:     params.PerGroupQuorum,
 		groups:             params.Groups,
+		compareField:       params.CompareField,
 		asked:              asked,
 		answers:            len(successes),
 		nodeErrors:         len(nodeErrors),
@@ -468,6 +481,8 @@ func (rpcss *RPCSmartRouterServer) countOwnLatency(end *relayEnd, onProviders ti
 	switch {
 	case !end.hasReply:
 		servedFrom = metrics.ServedFromNone
+	case end.mergeServed:
+		servedFrom = metrics.ServedFromMerged
 	case end.servedBy == relayEndCachedUpstream:
 		servedFrom = metrics.ServedFromCache
 	}
@@ -637,6 +652,8 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 	}
 	end.hasReply = served
 	end.cache = rpcss.relayEndCacheFor(ctx, in.result)
+	end.merge = relayEndMergeOf(mergeSeatFrom(ctx).wait())
+	end.mergeServed = served && in.result.CacheLookup.Merge.Served()
 	if in.processor != nil {
 		end.crossValidation = relayEndCrossValidationOf(in.processor, in.result, successes, nodeErrors, dispatched, !served)
 	}
@@ -1129,7 +1146,7 @@ func relayEndErrorCode(cause error, result *common.RelayResult, attempts relayEn
 		switch result.CrossValidationFailureReason {
 		case common.CrossValidationReasonInsufficientCapacity, common.CrossValidationReasonInsufficientGroups:
 			return common.RouterErrorInsufficientProviders.Name
-		case common.CrossValidationReasonNoAgreement, common.CrossValidationReasonDiversityUnmet, common.CrossValidationReasonGroupQuorumUnmet:
+		case common.CrossValidationReasonNoAgreement, common.CrossValidationReasonDiversityUnmet, common.CrossValidationReasonGroupQuorumUnmet, common.CrossValidationReasonCompareFieldMissing:
 			return common.RouterErrorHashConsensusError.Name
 		}
 	}
@@ -1222,9 +1239,12 @@ func relayEndUpstream(result *common.RelayResult) string {
 	return result.ProviderInfo.ProviderAddress
 }
 
+// servedFromCache reports whether the result is one the cache step served, with no provider called
+// for it: an entry of either tier, or the entry another request's cache write shared with this one
+// (--inflight-merge), which is named as a cache hit is.
 func servedFromCache(result *common.RelayResult) bool {
 	tier := result.CacheLookup.ServedTier
-	return tier == common.CacheTierPrimary || tier == common.CacheTierSecondary
+	return tier == common.CacheTierPrimary || tier == common.CacheTierSecondary || result.CacheLookup.Merge.Served()
 }
 
 // cosmosTxReply is what a Cosmos transaction submit's reply says about the transaction. Tendermint's

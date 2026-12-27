@@ -6,6 +6,7 @@ import (
 
 	zerolog "github.com/rs/zerolog"
 
+	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	"github.com/magma-Devs/smart-router/protocol/telemetrycatalog"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
@@ -30,6 +31,9 @@ func RelayEndCatalogEvent() (telemetrycatalog.Event, error) {
 	if full.cache == nil {
 		return telemetrycatalog.Event{}, fmt.Errorf("relay_end: fullRelayEnd sets no cache")
 	}
+	if full.merge == nil {
+		return telemetrycatalog.Event{}, fmt.Errorf("relay_end: fullRelayEnd sets no merge")
+	}
 	skip := relayEndSkip(full.skipped[0])
 	for _, inner := range []struct {
 		field       string
@@ -39,6 +43,7 @@ func RelayEndCatalogEvent() (telemetrycatalog.Event, error) {
 		{"skipped", skip, skip},
 		{"cross_validation", full.crossValidation, &relayEndCrossValidation{}},
 		{"cache", full.cache, &relayEndCache{lookup: relayEndCacheNoLookup}},
+		{"merge", full.merge, &relayEndMerge{}},
 	} {
 		items, err := telemetrycatalog.MarshalledFields(inner.full, inner.least)
 		if err == nil {
@@ -74,7 +79,8 @@ func fullRelayEnd() *relayEnd {
 			nodeCode: -32000, grpcStatus: 3, writeOutcome: "rejected", nodeStatus: 503, nodeReason: "r", responseHash: "h", latency: time.Second,
 			sent: true, batch: 0, sentAfter: time.Millisecond, staleFallback: true,
 		}},
-		crossValidation: &relayEndCrossValidation{agreementThreshold: 2, maxParticipants: 3, minGroups: 1, groups: []string{"g"}, asked: 3, answers: 2, mostAgreeing: 1, contained: true, reason: "no-agreement"},
-		cache:           &relayEndCache{lookup: relayEndCacheBypassed, bypass: "b", key: "00000000000000ff", keyKind: "k", inFlight: true, write: relayEndCacheWriteSkipped, writeSkip: "s"},
+		crossValidation: &relayEndCrossValidation{agreementThreshold: 2, maxParticipants: 3, minGroups: 1, groups: []string{"g"}, compareField: "result.hash", asked: 3, answers: 2, mostAgreeing: 1, contained: true, reason: "no-agreement"},
+		cache:           &relayEndCache{lookup: relayEndCacheBypassed, bypass: "b", key: "00000000000000ff", keyKind: "k", spellingKey: "00000000000000fe", inFlight: true, write: relayEndCacheWriteSkipped, writeSkip: "s"},
+		merge:           &relayEndMerge{layer: common.CacheMergeLayerPod, ending: common.CacheMergeServed, wait: time.Second, leader: "1"},
 	}
 }

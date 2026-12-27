@@ -177,6 +177,16 @@ type SessionManager struct {
 	// getter. nil means no consensus integration is wired (legacy max-across-providers reference).
 	consensusBaselineGetterLock sync.RWMutex
 	consensusBaselineGetter     func() (block uint64, at time.Time, fresh bool)
+
+	// tipNotCurrent reports whether a url's stored tip predates polls the router skipped on purpose
+	// (SetTipNotCurrent). nil: every stored tip is current.
+	tipNotCurrent atomic.Pointer[func(url string) bool]
+}
+
+// SetTipNotCurrent installs the check that keeps a parked backup's old block out of its sync score
+// (MAG-4275): endpointTipBlock reads 0, unknown, for a url it reports.
+func (csm *SessionManager) SetTipNotCurrent(notCurrent func(url string) bool) {
+	csm.tipNotCurrent.Store(&notCurrent)
 }
 
 // SetConsensusBaselineGetter installs the per-interface consensus baseline source the relay sync
@@ -753,8 +763,10 @@ func (csm *SessionManager) UpdateAllProviders(epoch uint64, pairingList map[uint
 	var generation uint64
 	defer func() {
 		// run this after done updating pairing
-		time.Sleep(time.Duration(rand.Intn(500)) * time.Millisecond) // sleep up to 500ms in order to scatter different chains probe triggers
 		go func() {
+			// Up to 500ms, to scatter the chains' probes. In the goroutine, because the caller holds
+			// the router's lock (rpcsmartrouter.pushPairingLocked, MAG-6714).
+			time.Sleep(time.Duration(rand.Intn(500)) * time.Millisecond)
 			ctx := context.Background()
 			// Check re-blocked providers from previous epoch and unblock if healthy
 			csm.checkAndUnblockHealthyReBlockedProviders(ctx, epoch, generation)
@@ -4412,6 +4424,9 @@ func (csm *SessionManager) endpointTipBlock(session *SingleSession) int64 {
 	if !ok || drsc.Endpoint == nil {
 		return 0
 	}
+	if notCurrent := csm.tipNotCurrent.Load(); notCurrent != nil && (*notCurrent)(drsc.Endpoint.NetworkAddress) {
+		return 0
+	}
 	info := csm.RPCEndpoint()
 	return endpointtip.Default().Block(endpointtip.Key(info.ChainID, info.ApiInterface, drsc.Endpoint.NetworkAddress))
 }
@@ -4999,8 +5014,8 @@ func (csm *SessionManager) checkAndUnblockHealthyReBlockedProviders(ctx context.
 		//
 		// The report state comes from the CARRIED BLOCK RECORD, not from csm.reportedProviders.
 		// The live register cannot answer this question at an epoch transition: UpdateAllProviders
-		// calls reportedProviders.Reset() in its body, while this pass runs from a defer that
-		// sleeps first — so the register is always already empty by the time we get here. Reading
+		// calls reportedProviders.Reset() in its body, before it starts the goroutine this pass
+		// runs in — so a report made before the update is gone by the time we get here. Reading
 		// it made every non-backup look unreported, sent all of them down the immediate-unblock
 		// branch, and left this else-branch unreachable for regular providers. The whole point of
 		// re-blocking them ("prevents known-bad providers from getting a clean slate") was undone
