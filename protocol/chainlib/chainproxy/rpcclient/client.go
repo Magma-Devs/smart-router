@@ -375,20 +375,16 @@ func (c *Client) unsubscribeOnNode(conn jsonWriter, method string, params interf
 		return
 	}
 	op := newRequestOp([]json.RawMessage{msg.ID})
-	select {
-	case c.reqInit <- op:
-		err = errDead
-		if c.writeConn != nil && conn != nil && jsonWriter(c.writeConn) == conn {
-			if err = c.writeConn.writeJSON(ctx, msg); err != nil {
-				c.writeConn = nil
-			}
+	err = c.inWriteTurn(ctx, op, func() error {
+		if c.writeConn == nil || conn == nil || c.writeConn != conn {
+			return errDead
 		}
-		c.reqSent <- err
-	case <-ctx.Done():
-		return
-	case <-c.closing:
-		return
-	}
+		err := c.writeConn.writeJSON(ctx, msg)
+		if err != nil {
+			c.writeConn = nil
+		}
+		return err
+	})
 	if err != nil {
 		utils.FormatTrace("rpcclient: the node was not told to end a subscription whose caller gave up",
 			utils.LogAttr("method", method),
@@ -950,9 +946,22 @@ func (c *Client) newMessage(method string, id json.RawMessage, paramsIn interfac
 // send registers op with the dispatch loop, then sends msg on the connection.
 // if sending fails, op is deregistered.
 func (c *Client) send(ctx context.Context, op *requestOp, msg interface{}) error {
+	return c.inWriteTurn(ctx, op, func() error { return c.write(ctx, msg, false) })
+}
+
+// inWriteTurn registers op with the dispatch loop, which lets one request write at a time, then runs
+// write. When write fails, op is deregistered.
+//
+// write does not run once ctx has ended. A write under a past deadline fails, and a failed write
+// breaks the connection for every call and subscription on it (MAG-4037). ctx is read again once the
+// turn is taken: the turn can come after ctx ends, and select picks at random between the two.
+func (c *Client) inWriteTurn(ctx context.Context, op *requestOp, write func() error) error {
 	select {
 	case c.reqInit <- op:
-		err := c.write(ctx, msg, false)
+		err := ctx.Err()
+		if err == nil {
+			err = write()
+		}
 		c.reqSent <- err
 		return err
 	case <-ctx.Done():
