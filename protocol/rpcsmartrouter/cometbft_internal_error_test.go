@@ -71,16 +71,16 @@ func sendToCometBFTTiers(t *testing.T, chainID, request string, optimizer router
 	chainParser.SetSpec(spec)
 
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: chainID, ApiInterface: spectypes.APIInterfaceTendermintRPC}
-	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	csm := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 	allURLs := append(append([]string(nil), nodeURLs...), backupURLs...)
 	endpoints := make([]*routersession.Endpoint, 0, len(allURLs))
-	providers := map[uint64]*routersession.ConsumerSessionsWithProvider{}
-	backups := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	providers := map[uint64]*routersession.ProviderSessions{}
+	backups := map[uint64]*routersession.ProviderSessions{}
 	for i, nodeURL := range allURLs {
 		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: nodeURL}, 5, "")
 		require.NoError(t, err)
 		endpoint := &routersession.Endpoint{NetworkAddress: nodeURL, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
-		provider := routersession.NewConsumerSessionWithProvider(fmt.Sprintf("cometbft-%d-%s", i, t.Name()), []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+		provider := routersession.NewProviderSessions(fmt.Sprintf("cometbft-%d-%s", i, t.Name()), []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
 		if i < len(nodeURLs) {
 			providers[uint64(i)] = provider
@@ -91,7 +91,7 @@ func sendToCometBFTTiers(t *testing.T, chainID, request string, optimizer router
 	}
 	require.NoError(t, csm.UpdateAllProviders(1, providers, backups))
 
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	server := &RPCSmartRouterServer{
 		listenEndpoint:     rpcEndpoint,

@@ -186,8 +186,8 @@ func (crl *ClientRateLimiter) ClientCount() int {
 
 // subscriptionClientKey is the key a client connection is tracked under: its dApp, its
 // address and the connection's unique id.
-func subscriptionClientKey(dappID, consumerIp, connectionUniqueId string) string {
-	return dappID + ":" + consumerIp + ":" + connectionUniqueId
+func subscriptionClientKey(dappID, clientIp, connectionUniqueId string) string {
+	return dappID + ":" + clientIp + ":" + connectionUniqueId
 }
 
 // subscriptionEndpoints holds the two endpoint tiers a manager places new subscriptions on,
@@ -200,7 +200,7 @@ func subscriptionClientKey(dappID, consumerIp, connectionUniqueId string) string
 // Within the urls in rotation, and within the last chance's, a url that would refuse the
 // subscription (refusing) comes after every one that would not.
 //
-// This mirrors the HTTP backup model (ConsumerSessionManager.getSessionWithProviderOrError).
+// This mirrors the HTTP backup model (SessionManager.getSessionWithProviderOrError).
 // Sticky entries are written by the managers once the upstream answered, not here, so a
 // primary that fails to connect does not pin the client and block the cascade.
 type subscriptionEndpoints struct {
@@ -231,10 +231,11 @@ type subscriptionEndpoints struct {
 	// lendRank ranks a url for selection (SetURLLendRank). Unset ranks every url in rotation.
 	lendRank atomic.Pointer[func(url string) int]
 
-	// refusing reports a url that would refuse a new subscription now, which selection tries
-	// after the urls of its rotation rank that would not (selectEndpoint). Set by a manager that
-	// can tell, before its first selection; nil reports none.
-	refusing func(url string) bool
+	// refusing reports a url that would refuse the new subscription ctx opens now, which selection
+	// tries after the urls of its rotation rank that would not (selectEndpoint). ctx says what the
+	// subscription is where that decides its room (withXRPLAccountSubscription). Set by a manager
+	// that can tell, before its first selection; nil reports none.
+	refusing func(ctx context.Context, url string) bool
 
 	// heldOffForSubscriptions reports a url held off for subscriptions alone, after its node said it
 	// serves as many subscribing clients as it allows. The join question reads it (usableURLBefore),
@@ -304,11 +305,11 @@ func (se *subscriptionEndpoints) holdoffs() *holdoff.Registry {
 	return relayHoldoff()
 }
 
-// inRotationRank is the rank ConsumerSessionManager.URLLendRank gives a url in rotation. A url
+// inRotationRank is the rank SessionManager.URLLendRank gives a url in rotation. A url
 // out of rotation ranks higher, the worse its state.
 const inRotationRank = 0
 
-// SetURLLendRank gives selection the router's ranking of each url (ConsumerSessionManager.
+// SetURLLendRank gives selection the router's ranking of each url (SessionManager.
 // URLLendRank). A url switched off after node errors, or held head-stalled, is out for relays;
 // without this a new subscription, a sticky client's included, could still be placed on it
 // (MAG-4161).
@@ -396,13 +397,14 @@ func (se *subscriptionEndpoints) usableURLBefore(url, method string) bool {
 // client arriving now would be placed on (no usable url before it), not held off, not held off for
 // replacements after one failed there (replacementHoldoff), and not refusing subscriptions. Never a
 // url out of rotation: a live subscription already serves as the last chance there, and a second
-// one would only add a node's worth of load. method is the subscribe api's name (usableURLBefore).
-func (se *subscriptionEndpoints) takesAReplacement(url, method string) bool {
+// one would only add a node's worth of load. method is the subscribe api's name (usableURLBefore),
+// and ctx the replacement's, which says what it is where that decides its room (refusing).
+func (se *subscriptionEndpoints) takesAReplacement(ctx context.Context, url, method string) bool {
 	if se.rankOf(url) != inRotationRank || se.usableURLBefore(url, method) || se.holdoffs().HeldOff(url, url) ||
 		se.replacementHoldoffs().HeldOff(url, url) {
 		return false
 	}
-	return se.refusing == nil || !se.refusing(url)
+	return se.refusing == nil || !se.refusing(ctx, url)
 }
 
 // replacementHoldoffs is the registry that holds a url off for replacements alone
@@ -750,7 +752,7 @@ func (se *subscriptionEndpoints) selectUntriedEndpoint(ctx context.Context, clie
 	}
 	candidates := candidateRanks(ranks, snapshot.byURL)
 	// And one reading of which urls would refuse the subscription (refusing): asked once a url.
-	open := se.openURLs(snapshot.byURL)
+	open := se.openURLs(ctx, snapshot.byURL)
 
 	// Tier 0: sticky session for this client (resolves across both tiers).
 	if clientKey != "" {
@@ -828,12 +830,12 @@ func (se *subscriptionEndpoints) selectUntriedEndpoint(ctx context.Context, clie
 	return nil, fmt.Errorf("%s", se.exhausted)
 }
 
-// openURLs reports, for each url of byURL, whether it would take a new subscription now: every url
-// does when the manager tells of none that would refuse one (refusing).
-func (se *subscriptionEndpoints) openURLs(byURL map[string]*common.NodeUrl) map[string]bool {
+// openURLs reports, for each url of byURL, whether it would take the new subscription ctx opens now:
+// every url does when the manager tells of none that would refuse one (refusing).
+func (se *subscriptionEndpoints) openURLs(ctx context.Context, byURL map[string]*common.NodeUrl) map[string]bool {
 	open := make(map[string]bool, len(byURL))
 	for url := range byURL {
-		open[url] = se.refusing == nil || !se.refusing(url)
+		open[url] = se.refusing == nil || !se.refusing(ctx, url)
 	}
 	return open
 }
@@ -1007,7 +1009,7 @@ func (se *subscriptionEndpoints) nextAfterFailure(ctx context.Context, clientKey
 	// A url in rotation that refused for room answers the subscription itself rather than
 	// hand it to a url out of rotation, as selection places such a url before one out of
 	// rotation (refusing): the last chance is for when no url in rotation is left.
-	if se.refusedForRoom(url, err) && se.urlInRotation(url) && !se.urlInRotation(next.Url) {
+	if se.refusedForRoom(ctx, url, err) && se.urlInRotation(url) && !se.urlInRotation(next.Url) {
 		return nil
 	}
 	if spendsRetry {
@@ -1105,11 +1107,11 @@ func reserveRefusedForRoom(err error) bool {
 	return errors.Is(err, ErrNoFreeUpstreamConnection)
 }
 
-// refusedForRoom reports whether err, url's failed subscribe attempt, was refused for room: url's
-// own pool had no connection free for it (reserveRefusedForRoom), or url would refuse a new
-// subscription now (refusing), as a node at its subscriber limit does.
-func (se *subscriptionEndpoints) refusedForRoom(url string, err error) bool {
-	return reserveRefusedForRoom(err) || (se.refusing != nil && se.refusing(url))
+// refusedForRoom reports whether err, url's failed attempt at the subscription ctx opens, was refused
+// for room: url's own pool had no connection free for it (reserveRefusedForRoom), or url would
+// refuse it now (refusing), as a node at its subscriber limit does.
+func (se *subscriptionEndpoints) refusedForRoom(ctx context.Context, url string, err error) bool {
+	return reserveRefusedForRoom(err) || (se.refusing != nil && se.refusing(ctx, url))
 }
 
 // urlInRotation reports whether url ranks in rotation now (SetURLLendRank); without a ranking every

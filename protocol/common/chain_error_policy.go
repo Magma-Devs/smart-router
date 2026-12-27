@@ -17,26 +17,27 @@ import (
 //
 // The router registers one policy per chain at boot, before it serves (staticspec), and reads it on
 // every reply. A policy is counted beside the code rows from the first day (shadow, CompareAtFamilyStage)
-// and acts only from the stage the router setting names (MAG-5609), and only when it came from the
-// specs the router's image bundles (PRD §5.4, invariant 6).
+// and acts only from the stage the router setting names (MAG-5609), and only when every spec source
+// the router loaded is pinned to one commit (PRD §5.4, invariant 6).
 
 // ChainErrorPolicy is one chain's error policy.
 type ChainErrorPolicy struct {
 	chainID string
 	section *spectypes.ErrorsSection
-	bundled bool
+	mayAct  bool
 	own     map[string]*RouterError
 }
 
-// NewChainErrorPolicy is chainID's policy from its effective section. bundled says the section came
-// from the specs the router's image bundles (MAG-5601): only such a policy may act (PRD §5.4). It is
+// NewChainErrorPolicy is chainID's policy from its effective section. mayAct says the section came
+// from spec sources that are all pinned (PRD §5.4, staticspec.SpecCatalog.RowsMayAct): only such a
+// policy may act, at the stage the router setting names. It is
 // nil for a chain whose section can't be a policy (spectypes.ErrorsSection.Usable), the refused one
 // included, and for one with no rows and no shapes: such a chain runs on the router's own rules.
-func NewChainErrorPolicy(chainID string, section *spectypes.ErrorsSection, bundled bool) *ChainErrorPolicy {
+func NewChainErrorPolicy(chainID string, section *spectypes.ErrorsSection, mayAct bool) *ChainErrorPolicy {
 	if !section.Usable() || section.Refused() || (len(section.Rows) == 0 && len(section.Shapes) == 0) {
 		return nil
 	}
-	policy := &ChainErrorPolicy{chainID: chainID, section: section, bundled: bundled, own: map[string]*RouterError{}}
+	policy := &ChainErrorPolicy{chainID: chainID, section: section, mayAct: mayAct, own: map[string]*RouterError{}}
 	for _, row := range section.Rows {
 		if row == nil || row.Disabled || row.Error == "" {
 			continue
@@ -68,9 +69,9 @@ func (p *ChainErrorPolicy) Section() *spectypes.ErrorsSection {
 	return p.section
 }
 
-// Bundled reports whether the policy came from the specs the router's image bundles, the only kind
-// that may act (PRD §5.4).
-func (p *ChainErrorPolicy) Bundled() bool { return p != nil && p.bundled }
+// MayAct reports whether the policy came from spec sources that are all pinned, the only kind that
+// may act (PRD §5.4). The stage decides whether it does (ActsOn).
+func (p *ChainErrorPolicy) MayAct() bool { return p != nil && p.mayAct }
 
 // Shapes are the chain's effective shapes, its imports' included whatever "inherit" says (§2.1).
 func (p *ChainErrorPolicy) Shapes() []*spectypes.ErrorShape {

@@ -55,10 +55,10 @@ func TestSendRelayToDirectEndpoints_ACrossValidationTheConsistencyCheckLeavesSho
 
 	usedProviders := routersession.NewUsedProviders(nil)
 	plainKey := routersession.NewRouterKey(nil)
-	sessions := routersession.ConsumerSessionsMap{}
+	sessions := routersession.SessionsMap{}
 	for address, endpoint := range map[string]*routersession.Endpoint{"provider@current": current, "provider@behind": behind} {
-		session := &routersession.SingleConsumerSession{
-			Parent:     &routersession.ConsumerSessionsWithProvider{PublicAddress: address, Endpoints: []*routersession.Endpoint{endpoint}},
+		session := &routersession.SingleSession{
+			Parent:     &routersession.ProviderSessions{PublicAddress: address, Endpoints: []*routersession.Endpoint{endpoint}},
 			Connection: &routersession.DirectRPCSessionConnection{Endpoint: endpoint},
 			QoSManager: qos.NewQoSManager(),
 		}
@@ -72,7 +72,7 @@ func TestSendRelayToDirectEndpoints_ACrossValidationTheConsistencyCheckLeavesSho
 	msg := &MockProtocolMessage{
 		api:            &spectypes.Api{Name: "/cosmos/base/tendermint/v1beta1/blocks/latest"},
 		requestedBlock: spectypes.LATEST_BLOCK,
-		userData:       common.UserData{DappId: "test", ConsumerIp: "1.2.3.4"},
+		userData:       common.UserData{DappId: "test", ClientIp: "1.2.3.4"},
 	}
 	params := &common.CrossValidationParams{AgreementThreshold: 2, MaxParticipants: 2, MinGroups: 1}
 	stateMachine := &crossValidationCallSiteStateMachine{budgetCallSiteStateMachine{usedProviders: usedProviders, protocolMessage: msg}, params}
@@ -84,7 +84,7 @@ func TestSendRelayToDirectEndpoints_ACrossValidationTheConsistencyCheckLeavesSho
 		chainParser:       chainParser,
 		consistencyConfig: relaycore.DefaultConsistencyValidationConfig(),
 		chainState:        chainTip,
-		sessionManager: routersession.NewConsumerSessionManager(
+		sessionManager: routersession.NewSessionManager(
 			rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage()),
 	}
 

@@ -452,16 +452,20 @@ var specUpdates = []specUpdate{
 	},
 }
 
-// init joins specUpdates into declaredDifferences. A key declared twice panics, so an entry never
-// replaces a reason unseen.
 func init() {
+	declareSpecUpdates(specUpdates)
+}
+
+// declareSpecUpdates joins updates into declaredDifferences. A key declared twice panics, so an entry
+// never replaces a reason unseen.
+func declareSpecUpdates(updates []specUpdate) {
 	declare := func(key, reason string) {
 		if _, twice := declaredDifferences[key]; twice {
 			panic("the family check declares " + key + " twice")
 		}
 		declaredDifferences[key] = reason
 	}
-	for _, update := range specUpdates {
+	for _, update := range updates {
 		for _, chain := range update.chains {
 			for _, id := range update.answerRows {
 				declare(fmt.Sprintf("%s: answer row %s has no counterpart in the %s family's rows on main", chain, id, update.family), update.reason)

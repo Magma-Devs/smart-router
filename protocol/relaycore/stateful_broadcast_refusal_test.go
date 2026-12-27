@@ -79,7 +79,7 @@ func newStatefulBroadcastProcessor(t *testing.T, spec spectypes.Spec, apiInterfa
 	relayProcessor := NewRelayProcessor(ctx, nil, RelayProcessorMetrics, RelayProcessorMetrics, newMockRelayStateMachineWithSelection(protocolMessage, usedProviders, Stateful))
 
 	require.NoError(t, usedProviders.TryLockSelection(ctx))
-	usedProviders.AddUsed(routersession.ConsumerSessionsMap{refusingNode: &routersession.SessionInfo{}, acceptingNode: &routersession.SessionInfo{}}, nil)
+	usedProviders.AddUsed(routersession.SessionsMap{refusingNode: &routersession.SessionInfo{}, acceptingNode: &routersession.SessionInfo{}}, nil)
 	return relayProcessor
 }
 

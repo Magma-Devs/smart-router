@@ -2,15 +2,38 @@
 
 The router keeps one chain tracker per upstream URL, per chain and API interface. Each tracker asks
 its node for the latest block every `average_block_time / --chain-tracker-poll-divisor` (half the
-block time by default: 6.5 s on Ethereum, 1 s on Base, 0.2 s on Solana), so that when a client
-request arrives the router already knows which node is at the head.
+block time by default: 6.5 s on Ethereum, 1 s on Base), and never more often than every 400 ms, so
+that when a client request arrives the router already knows which node is at the head.
 
-That polling does not depend on traffic. A router that serves nothing still sends the full poll
+A `ws://` or `wss://` URL is asked every 30 s instead when its provider also lists an HTTP URL that
+has a tracker, on a chain whose own interval is shorter than that. No client request goes to a
+WebSocket URL, and the HTTP URL already reads the head, so these polls only say whether the WebSocket
+URL answers, refuses the router or limits it. The provider's score and the majority vote on the
+chain's height leave such a URL out: its last reading can be 30 s old while nothing is wrong with it.
+A WebSocket URL with no such HTTP URL beside it is polled as any other.
+
+This has two effects on the chain's height that the router keeps:
+
+- **The height is a little older**, because fewer polls read it. On local nodes with 250 ms blocks,
+  with two providers of one HTTP and one WebSocket URL each and 20 requests a second, it trailed the
+  chain by 0.55 blocks on average and 2 at most. With every URL polled at the chain's own interval it
+  trailed by 0.32 on average and 1 at most.
+- **Fewer URLs vote on it.** A majority is at least two URLs, and more than half of those that vote,
+  within 5 blocks of each other. A single voting URL has no majority, and two have one only while they
+  are within 5 blocks of each other. Without a majority the height still follows the answers, and an
+  answer more than the outlier limit above a height that is up to date is still refused.
+
+In those runs, with one node behind or frozen, it answered about as many client requests either way.
+A router with one provider or with three, several pods, subscriptions and other chains were not
+measured.
+
+Polling does not depend on traffic. A router that serves nothing still sends the full poll
 volume to every node — on a metered node the customer pays for answers nobody reads. The relay
 traffic gate only helps a busy endpoint (served relays refresh its tip, so its poll is skipped);
 an endpoint with no traffic polls every cycle. Idle mode covers that case.
 
-Idle mode is **off by default**.
+Idle mode is **off by default**. The unused backups of a chain that does have traffic are
+[parked backups](PARKED-BACKUPS.md).
 
 **Before turning it on for a tenant:** an idle chain's `smartrouter_latest_block` stands still on
 purpose, and the `sr-tip-frozen` alert (critical, pages the phone) fires when that gauge has not

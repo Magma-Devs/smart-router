@@ -120,6 +120,20 @@ type connPool[C pooledConn] struct {
 // sent upstream.
 var ErrNoFreeUpstreamConnection = errors.New("every upstream connection the pool may open already carries a subscription")
 
+// ErrUpstreamConnectionsKeptFree is an exclusive pool's refusal of a slot that must leave places
+// free (takeLeaving) when no more than those are left. It is ErrNoFreeUpstreamConnection to
+// everything that reads one (errors.Is): the router refuses the subscription itself, before
+// anything is sent upstream, and the url is passed for want of room.
+var ErrUpstreamConnectionsKeptFree error = connectionsKeptFreeError{}
+
+type connectionsKeptFreeError struct{}
+
+func (connectionsKeptFreeError) Error() string {
+	return "the upstream connections the pool may still open are kept for subscriptions to streams"
+}
+
+func (connectionsKeptFreeError) Is(target error) bool { return target == ErrNoFreeUpstreamConnection }
+
 func newConnPool[C pooledConn](
 	vocabulary poolVocabulary,
 	url string,
@@ -180,7 +194,7 @@ func (p *connPool[C]) take(ctx context.Context, reserve bool) (C, error) {
 		if p.closed.Load() {
 			return none, fmt.Errorf("pool is closed")
 		}
-		return p.takeExclusive(ctx, false)
+		return p.takeExclusive(ctx, false, 0)
 	}
 	var dialErr error
 	for {
@@ -255,7 +269,21 @@ func (p *connPool[C]) takeReplacement(ctx context.Context) (C, error) {
 		if p.closed.Load() {
 			return none, fmt.Errorf("pool is closed")
 		}
-		return p.takeExclusive(ctx, true)
+		return p.takeExclusive(ctx, true, 0)
+	}
+	return p.take(ctx, true)
+}
+
+// takeLeaving is take, reserving, for a slot that must leave free places of an exclusive pool
+// free once it holds its own: refused when no more than free places are left (takeExclusive). A
+// shared pool never refuses a slot for room, so there it is take.
+func (p *connPool[C]) takeLeaving(ctx context.Context, free int) (C, error) {
+	if p.exclusive {
+		var none C
+		if p.closed.Load() {
+			return none, fmt.Errorf("pool is closed")
+		}
+		return p.takeExclusive(ctx, false, free)
 	}
 	return p.take(ctx, true)
 }
@@ -278,7 +306,12 @@ func (p *connPool[C]) takeReplacement(ctx context.Context) (C, error) {
 // room nor refused for it, so every subscription of a full pool restores, however many restore at
 // once, as a node restart that drops every socket has them do. Its dial is retried on the pool's
 // ladder (dialReplacement).
-func (p *connPool[C]) takeExclusive(ctx context.Context, replacing bool) (C, error) {
+//
+// free is how many places the slot must leave free once it holds its own (takeLeaving): with no
+// more than free places left, it is refused with ErrUpstreamConnectionsKeptFree, which is
+// ErrNoFreeUpstreamConnection to its readers. Those places are taken only by a slot that leaves
+// fewer. A replacement leaves none: it takes no place of its own.
+func (p *connPool[C]) takeExclusive(ctx context.Context, replacing bool, free int) (C, error) {
 	var none C
 
 	p.lock.Lock()
@@ -292,11 +325,19 @@ func (p *connPool[C]) takeExclusive(ctx context.Context, replacing bool) (C, err
 	if p.policy.pruneDeadOnPick {
 		dropped = p.dropUnhealthyLocked()
 	}
-	if !replacing && int(p.slotsHeld.Load())+p.exclusiveDials >= p.maxConnections {
+	if taken := int(p.slotsHeld.Load()) + p.exclusiveDials; !replacing && taken+max(0, free) >= p.maxConnections {
 		p.lock.Unlock()
 		closeConns(dropped)
 		// The endpoint is logged, not put in the error: the error can reach the client. At debug:
 		// the subscribe that was refused warns once, with its request's GUID.
+		if taken < p.maxConnections {
+			utils.FormatDebug(p.logPrefix()+"the connections left are kept free, refusing a subscription that may not take them",
+				utils.LogAttr("endpoint", p.logName),
+				utils.LogAttr("maxConnections", p.maxConnections),
+				utils.LogAttr("keptFree", free),
+			)
+			return none, ErrUpstreamConnectionsKeptFree
+		}
 		utils.FormatDebug(p.logPrefix()+"every connection carries a subscription, refusing another",
 			utils.LogAttr("endpoint", p.logName),
 			utils.LogAttr("maxConnections", p.maxConnections),
@@ -379,15 +420,16 @@ func (p *connPool[C]) dialReplacement(ctx context.Context) (C, error) {
 	}
 }
 
-// full reports whether an exclusive pool has no place left for another slot (takeExclusive). A
-// shared pool is never full: it puts the next slot on its least loaded connection.
-func (p *connPool[C]) full() bool {
+// fullLeaving reports whether an exclusive pool has no place left for another slot that must leave
+// free places free (takeExclusive); with free 0, whether every place is taken. A shared pool is
+// never full: it puts the next slot on its least loaded connection.
+func (p *connPool[C]) fullLeaving(free int) bool {
 	if !p.exclusive {
 		return false
 	}
 	p.lock.RLock()
 	defer p.lock.RUnlock()
-	return int(p.slotsHeld.Load())+p.exclusiveDials >= p.maxConnections
+	return int(p.slotsHeld.Load())+p.exclusiveDials+max(0, free) >= p.maxConnections
 }
 
 // pickConnectionLocked chooses the connection for a new slot, or returns the dial to wait for when

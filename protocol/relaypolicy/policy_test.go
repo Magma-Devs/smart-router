@@ -318,11 +318,11 @@ func TestDecide_RetryNeverRewritesTheRequest(t *testing.T) {
 	})
 }
 
-// TestConsumerStateMachineBatchErrorCounterResetsOnSuccess verifies that the
+// TestStateMachineBatchErrorCounterResetsOnSuccess verifies that the
 // policy's consecutive batch error counter resets when a batch succeeds. This
 // tests the OnSendRelayResult interaction that the unified state machine's
 // batchUpdate case relies on.
-func TestConsumerStateMachineBatchErrorCounterResetsOnSuccess(t *testing.T) {
+func TestStateMachineBatchErrorCounterResetsOnSuccess(t *testing.T) {
 	policy := NewPolicy(PolicyConfig{
 		MaxRetries:        10,
 		RelayRetryLimit:   5,
