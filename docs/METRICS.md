@@ -1155,8 +1155,11 @@ in one call, before it goes to a provider. That call is time the merge adds to a
 | `nothing_stored` | found the mark: the request goes to a provider, and `smartrouter_inflight_merge_not_joined_total{layer="store",reason="held"}` counts it. |
 | `error` | failed, ran over the lookup's budget (`--cache-timeout`), or was cut short by the request's own caller. The request goes to a provider. The store's own failures are also in `smartrouter_resp_cache_failed_total{op="merge_claim_set"}`. |
 
-A call the backend's breaker skipped took no time and is not in the histogram:
-`smartrouter_resp_cache_skipped_total{op="merge_claim_set"}` counts it.
+A call that was skipped took no time and is not in the histogram:
+`smartrouter_resp_cache_skipped_total{op="merge_claim_set"}` counts it. That series rising while
+`smartrouter_resp_cache_breaker_open` reads 0 says that the write endpoint is too slow for claims, or
+refuses them, and that this router merges inside its own process alone
+([RESP-CACHE.md](RESP-CACHE.md#in-flight-merge-claims)).
 
 A reply served this way is named as a cache hit is wherever a reply names its provider:
 `provider_address="Cached"` on `smartrouter_requests_total` and its group, `Cached` in the

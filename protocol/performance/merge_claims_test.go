@@ -6,11 +6,13 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
 	"github.com/magma-Devs/smart-router/ecosystem/cache/core"
 	"github.com/magma-Devs/smart-router/ecosystem/cache/redisstore"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 )
 
 // The merge's claim through the backend: taken once, read back, ended by its holder alone, under
@@ -119,4 +121,97 @@ func TestRespCacheBreakerGuardsMergeClaimCalls(t *testing.T) {
 	require.Equal(t, float64(1), skippedGets())
 	require.Equal(t, float64(1), skippedSets())
 	require.Equal(t, float64(1), skippedEnds())
+}
+
+// A write endpoint in another region answers every write inside the write budget and no claim inside
+// the lookup's. The claims stop, and every entry is still stored: on the write breaker the claims
+// kept opening it, and most entries of a router with --inflight-merge store were skipped. The store
+// is not reported down either, because it is not. Once the endpoint answers in time, claims resume.
+func TestRespCacheMergeClaimsOnADistantWriterLeaveTheWritesAlone(t *testing.T) {
+	mrWrite, mrRead := miniredis.RunT(t), miniredis.RunT(t)
+	writer := newFreezableProxy(t, mrWrite.Addr())
+	writer.delay.Store(int64(2 * common.CacheTimeout))
+	store, err := redisstore.New(redisstore.Config{
+		Addresses:     []string{writer.listener.Addr().String()},
+		ReadAddresses: []string{mrRead.Addr()},
+	})
+	require.NoError(t, err)
+	cache := newRespCacheWithHealthInterval(store, core.DefaultPolicy(), 50*time.Millisecond)
+	t.Cleanup(func() { _ = cache.Close() })
+	reachable := func() bool {
+		state := cache.DebugCacheState()
+		return state.Reachable != nil && *state.Reachable
+	}
+	require.Eventually(t, reachable, 5*time.Second, 10*time.Millisecond, "the distant writer answers its probe")
+
+	claim := func(i int, budget time.Duration) (string, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), budget)
+		defer cancel()
+		return cache.ClaimMerge(ctx, "ETH1", []byte{0xaa, byte(i)}, 100, "pod-a-1:7", time.Minute)
+	}
+	failedClaims := failedDelta(respCacheOpMergeClaimSet, respCacheFailureKindTimeout)
+	skippedClaims, skippedWrites := skippedDelta(respCacheOpMergeClaimSet), skippedDelta(respCacheOpSet)
+	// Misses come a few at a time, so several claims fail before the first of their entries is written.
+	const rounds, together = 4, respCacheBreakerThreshold
+	m := getRespCacheMetrics()
+	for round := 0; round < rounds; round++ {
+		for i := 0; i < together; i++ {
+			_, err := claim(round*together+i, common.CacheTimeout)
+			require.ErrorIs(t, err, core.StoreError)
+		}
+		// Asked as soon as the claims stop, before another probe can answer for the store.
+		require.True(t, reachable(), "a store too slow for a claim is not down")
+		require.Equal(t, float64(1), testutil.ToFloat64(m.connected))
+		require.Equal(t, float64(0), testutil.ToFloat64(m.breakerOpen.WithLabelValues(redisstore.EndpointRoleWrite)))
+		require.Equal(t, float64(0), testutil.ToFloat64(m.breakerOpen.WithLabelValues(redisstore.EndpointRoleRead)))
+		for i := 0; i < together; i++ {
+			ctx, cancel := context.WithTimeout(context.Background(), common.CacheWriteTimeout)
+			err := cache.SetEntry(ctx, &pairingtypes.RelayCacheSet{
+				RequestHash: []byte{0xaa, byte(round*together + i)}, ChainId: "ETH1", RequestedBlock: 100, SeenBlock: 100, Finalized: true,
+				AverageBlockTime: int64(12 * time.Second),
+				Response:         &pairingtypes.RelayReply{Data: []byte(`x`), LatestBlock: 100},
+			})
+			cancel()
+			require.NoError(t, err, "every miss's entry is stored")
+		}
+	}
+	require.Equal(t, float64(0), skippedWrites())
+	require.Equal(t, float64(respCacheBreakerThreshold), failedClaims(), "three misses paid the claim's budget")
+	require.Equal(t, float64((rounds-1)*together), skippedClaims(), "and the rest paid nothing")
+
+	writer.delay.Store(0)
+	require.Eventually(t, func() bool {
+		holder, err := claim(rounds*together, time.Second)
+		return err == nil && holder == "pod-a-1:7"
+	}, 10*time.Second, 20*time.Millisecond, "a probe within the lookup budget lets claims resume")
+}
+
+// Without a read split too: claims that cannot be taken or ended, as on a store whose user may not
+// run scripts, stop claims and not the lookups and writes behind the one breaker of such a store.
+func TestRespCacheFailedMergeClaimsLeaveLookupsAlone(t *testing.T) {
+	cache, _ := newMiniRespCache(t)
+	t.Cleanup(func() { _ = cache.Close() })
+	hash := []byte("merge-claim")
+	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	for i := 0; i < respCacheBreakerThreshold; i++ {
+		_, err := cache.ClaimMerge(expired, "ETH1", hash, 100, "pod-a-1:7", time.Minute)
+		require.ErrorIs(t, err, core.StoreError)
+		require.NotErrorIs(t, err, ErrCacheBreakerOpen)
+	}
+	for i := 0; i < respCacheBreakerThreshold; i++ {
+		err := cache.EndMergeClaim(expired, "ETH1", hash, 100, "pod-a-1:7", true, time.Second)
+		require.ErrorIs(t, err, core.StoreError)
+		require.NotErrorIs(t, err, ErrCacheBreakerOpen)
+	}
+	_, err := cache.ClaimMerge(context.Background(), "ETH1", hash, 100, "pod-a-1:7", time.Minute)
+	require.ErrorIs(t, err, ErrCacheBreakerOpen, "claims are skipped")
+
+	_, err = cache.ReadMergeClaim(context.Background(), "ETH1", hash, 100)
+	require.NoError(t, err, "reads go on")
+	require.NoError(t, cache.SetEntry(context.Background(), &pairingtypes.RelayCacheSet{
+		RequestHash: hash, ChainId: "ETH1", RequestedBlock: 100, SeenBlock: 100, Finalized: true,
+		AverageBlockTime: int64(12 * time.Second),
+		Response:         &pairingtypes.RelayReply{Data: []byte(`x`), LatestBlock: 100},
+	}), "writes go on")
 }

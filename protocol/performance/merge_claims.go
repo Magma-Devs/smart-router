@@ -34,17 +34,18 @@ type MergeClaimBackend interface {
 
 var _ MergeClaimBackend = (*RespCache)(nil)
 
-// The three claim calls go straight to the store, behind the same breakers as every other
-// operation of this backend: skipped with an error at once while the breaker on their side is
-// open, and a store failure counts toward opening it. The merge reads any error as "send to a
-// provider", which is what the request does without a merge.
+// The three claim calls go straight to the store, and are skipped with an error at once while the
+// breaker on their side is open. Reading a claim is a lookup and counts as one. Taking a claim
+// counts toward a breaker of its own (newMergeClaimBreaker) and ending one toward none, so claims
+// never stop the entries from being written. The merge reads any error as "send to a provider",
+// which is what the request does without a merge.
 
 func (cache *RespCache) ClaimMerge(ctx context.Context, chainId string, requestHash []byte, block int64, owner string, ttl time.Duration) (string, error) {
 	if cache == nil {
 		return "", NotInitializedError
 	}
 	var holder string
-	err := cache.write(respCacheOpMergeClaimSet, func() (err error) {
+	err := cache.takeClaim(respCacheOpMergeClaimSet, func() (err error) {
 		holder, err = cache.store.ClaimMerge(ctx, core.MergeClaimKey(chainId, requestHash, block), owner, ttl)
 		return storeFailure(err)
 	})
@@ -68,7 +69,7 @@ func (cache *RespCache) EndMergeClaim(ctx context.Context, chainId string, reque
 		return NotInitializedError
 	}
 	key := core.MergeClaimKey(chainId, requestHash, block)
-	return cache.write(respCacheOpMergeClaimEnd, func() error {
+	return cache.endClaim(respCacheOpMergeClaimEnd, func() error {
 		if stored {
 			return storeFailure(cache.store.ReleaseMerge(ctx, key, owner))
 		}
