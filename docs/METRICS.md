@@ -1347,7 +1347,7 @@ tested in this order and the first that applies is the reason.
 | `no_block` | the method names no block, so there is no entry to file it under. |
 | `status` | its HTTP status is `429`, `504` or outside `2xx`. |
 | `size` | its body exceeds `--cache-max-entry-bytes` (off by default). Counts secondary-tier hits too large to copy to the primary too. |
-| `empty_result` | its JSON-RPC or Tendermint RPC `result` is `null` or `[]`, in the reply or in any element of a batch, or a batch reply holds more or fewer elements than the request. |
+| `empty_result` | its JSON-RPC or Tendermint RPC `result` is `null` or `[]`, in the reply or in any element of a batch, or a batch reply holds more or fewer elements than the request. A `[]` is not refused when it answers a single `debug_traceBlockByNumber` that names its block by number, or a single `debug_traceBlockByHash`: that is the answer for a block with no transactions. |
 | `no_answer_for_block` | its body answers nothing (`null`, `{}`, an error document) for a block at or below the router's tip. |
 | `graphql_not_clean` | it is a GraphQL reply with an error, or with a root field that is `null` or an empty list. |
 | `key_error` | the request's cache hash could not be computed. |
