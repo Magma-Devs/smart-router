@@ -169,6 +169,10 @@ func newUsageSinkFromOptions(options *rpcSmartRouterStartOptions) metrics.UsageE
 
 type AnalyticsServerAddresses struct {
 	MetricsListenAddress string
+	// AdditionalCacheMetrics is --additional-cache-metrics: the metrics manager registers the
+	// cache decision families and counts every reason a reply was not written, and each listener
+	// records the cache step of its requests for them and for relay_end's cache object.
+	AdditionalCacheMetrics bool
 	// Usage telemetry (OTel). Off by default via UsageOTelEnabled=false.
 	UsageOTelEnabled       bool
 	UsageOTelEndpoint      string
@@ -180,6 +184,25 @@ type AnalyticsServerAddresses struct {
 	UsageOTelServiceName   string
 	UsageOTelInstanceID    string
 }
+
+// analyticsServerAddressesFrom reads the metrics and usage-telemetry settings the command was
+// started with.
+func analyticsServerAddressesFrom(v *viper.Viper) AnalyticsServerAddresses {
+	return AnalyticsServerAddresses{
+		MetricsListenAddress:   v.GetString(metrics.MetricsListenFlagName),
+		AdditionalCacheMetrics: v.GetBool(common.AdditionalCacheMetricsFlagName),
+		UsageOTelEnabled:       v.GetBool(metrics.UsageOTelEnabledFlagName),
+		UsageOTelEndpoint:      v.GetString(metrics.UsageOTelEndpointFlagName),
+		UsageOTelInsecure:      v.GetBool(metrics.UsageOTelInsecureFlagName),
+		UsageOTelQueueSize:     v.GetInt(metrics.UsageOTelQueueSizeFlagName),
+		UsageOTelBatchSize:     v.GetInt(metrics.UsageOTelBatchSizeFlagName),
+		UsageOTelFlushInterval: v.GetDuration(metrics.UsageOTelFlushIntervalFlagName),
+		UsageOTelExportTimeout: v.GetDuration(metrics.UsageOTelExportTimeoutFlagName),
+		UsageOTelServiceName:   v.GetString(metrics.UsageOTelServiceNameFlagName),
+		UsageOTelInstanceID:    v.GetString(metrics.UsageOTelInstanceIDFlagName),
+	}
+}
+
 type RPCSmartRouter struct {
 	// Smart router doesn't need blockchain state tracking
 	epochTimer             *common.EpochTimer
@@ -338,8 +361,9 @@ func (rpsr *RPCSmartRouter) Start(ctx context.Context, options *rpcSmartRouterSt
 	// can be passed to RPCConsumerLogs, ConsumerSessionManager, etc. — the interface
 	// decouples those consumers from the concrete metrics sink.
 	smartRouterMetricsManager := metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{
-		NetworkAddress:     options.analyticsServerAddresses.MetricsListenAddress,
-		OptimizerQoSClient: smartRouterOptimizerQoSClient,
+		NetworkAddress:         options.analyticsServerAddresses.MetricsListenAddress,
+		OptimizerQoSClient:     smartRouterOptimizerQoSClient,
+		AdditionalCacheMetrics: options.analyticsServerAddresses.AdditionalCacheMetrics,
 	})
 
 	rpsr.smartRouterMetricsManager = smartRouterMetricsManager
@@ -631,6 +655,15 @@ func resetAllChainTrackers(deps debugMuxDeps) int {
 			return 0
 		}
 		return server.endpointChainTrackerManager.ResetAllLatestBlocks()
+	})
+}
+
+// resetInflightMerges empties every server's in-flight merge table: its holds, and the flights a
+// new arrival could join. /debug/reset-all and /debug/reset-cache call it beside the cache flush,
+// which empties the store the table stands in front of.
+func resetInflightMerges(deps debugMuxDeps) {
+	forEachServer(deps, func(_ string, server *RPCSmartRouterServer) {
+		server.inflightMerge.reset()
 	})
 }
 
@@ -1425,6 +1458,12 @@ func buildDebugMux(deps debugMuxDeps) *http.ServeMux {
 		//    debug handler. CacheActive() gates both the call and the
 		//    capability advertisement so deployments without --cache-be don't
 		//    advertise a key they didn't fulfill.
+		//
+		//    The in-flight merge's table goes with the cache it stands in front
+		//    of, whether or not a backend is flushed. The reply names no key for
+		//    it: the table is part of the cache step, and the keys are a
+		//    contract an out-of-repo prober reads.
+		resetInflightMerges(deps)
 		cacheBeFlushed := false
 		if deps.cache != nil && deps.cache.CacheActive() {
 			flushCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
@@ -1508,6 +1547,9 @@ func buildDebugMux(deps debugMuxDeps) *http.ServeMux {
 	// caches lives in the backend flushed below. Clearing providersStorage here
 	// would reset scores, which this endpoint's one job is to leave alone.
 	mux.HandleFunc("/debug/reset-cache", debugMethod(http.MethodPost, func(w http.ResponseWriter, r *http.Request) {
+		// The in-flight merge's table is this router's own part of the cache step, and goes with
+		// the cache: its holds would otherwise outlive the flush by up to 30 s.
+		resetInflightMerges(deps)
 		if deps.cache == nil || !deps.cache.CacheActive() {
 			writeDebugJSONf(w, `{"reset":true,"cleared":[]}`)
 			return
@@ -2800,8 +2842,8 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 	// chain's unknown-write alert reads it.
 	chainPolicy := common.ChainErrorPolicyOf(chainID)
 	smartRouterMetricsManager.SetSpecWriteRows(chainID, rpcEndpoint.ApiInterface, chainPolicy.WriteRowsAct(rpcEndpoint.ApiInterface))
-	if stage := common.CurrentSpecRowsStage(); stage != common.SpecRowsStageShadow && chainPolicy != nil && !chainPolicy.Bundled() {
-		utils.FormatWarning("The spec error rows stage lets spec rows act, but this router has no bundled specs: the chain's rows, from --use-static-spec, are counted, never used", nil,
+	if stage := common.CurrentSpecRowsStage(); stage != common.SpecRowsStageShadow && chainPolicy != nil && !chainPolicy.MayAct() {
+		utils.FormatWarning("The spec error rows stage lets spec rows act, but not every spec source this router loaded is pinned to one lava-specs commit: the chain's rows are counted, never used", nil,
 			utils.LogAttr("chain_id", chainID), utils.LogAttr("api_interface", rpcEndpoint.ApiInterface), utils.LogAttr("stage", string(stage)))
 	}
 
@@ -3497,7 +3539,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 	// Convert smartRouterIdentifier string to empty sdk.AccAddress for smart router
 	// The group layout goes from the CONFIGURED primaries: the session manager holds only the ones that
 	// passed verification above, and the cross-validation startup check must not judge the config by them.
-	err = rpcSmartRouterServer.ServeRPCRequests(ctx, rpcEndpoint, chainParser, sessionManager, staticProviderGroupAssignments(relevantStaticProviderList), options.cache, options.secondaryCache, options.secondaryCacheTimeout, options.cacheMaxEntryBytes, rpcSmartRouterMetrics, relaysMonitor, options.cmdFlags, options.stateShare, wsSubscriptionManager, smartRouterMetricsManager)
+	err = rpcSmartRouterServer.ServeRPCRequests(ctx, rpcEndpoint, chainParser, sessionManager, staticProviderGroupAssignments(relevantStaticProviderList), options.cache, options.secondaryCache, options.secondaryCacheTimeout, options.cacheMaxEntryBytes, options.analyticsServerAddresses.AdditionalCacheMetrics, rpcSmartRouterMetrics, relaysMonitor, options.cmdFlags, options.stateShare, wsSubscriptionManager, smartRouterMetricsManager)
 	if err != nil {
 		err = utils.FormatError("failed serving rpc requests", err, utils.Attribute{Key: "endpoint", Value: rpcEndpoint})
 		errCh <- err
@@ -3933,18 +3975,7 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 				utils.FormatInfo("Working with selection strategy: " + strategyFlag.String())
 			}
 
-			analyticsServerAddresses := AnalyticsServerAddresses{
-				MetricsListenAddress:   viper.GetString(metrics.MetricsListenFlagName),
-				UsageOTelEnabled:       viper.GetBool(metrics.UsageOTelEnabledFlagName),
-				UsageOTelEndpoint:      viper.GetString(metrics.UsageOTelEndpointFlagName),
-				UsageOTelInsecure:      viper.GetBool(metrics.UsageOTelInsecureFlagName),
-				UsageOTelQueueSize:     viper.GetInt(metrics.UsageOTelQueueSizeFlagName),
-				UsageOTelBatchSize:     viper.GetInt(metrics.UsageOTelBatchSizeFlagName),
-				UsageOTelFlushInterval: viper.GetDuration(metrics.UsageOTelFlushIntervalFlagName),
-				UsageOTelExportTimeout: viper.GetDuration(metrics.UsageOTelExportTimeoutFlagName),
-				UsageOTelServiceName:   viper.GetString(metrics.UsageOTelServiceNameFlagName),
-				UsageOTelInstanceID:    viper.GetString(metrics.UsageOTelInstanceIDFlagName),
-			}
+			analyticsServerAddresses := analyticsServerAddressesFrom(viper.GetViper())
 
 			if err := scoreutils.SetProbeUpdateWeight(viper.GetFloat64(common.ProbeUpdateWeightFlagName)); err != nil {
 				return err
@@ -4016,6 +4047,22 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 				)
 			}
 
+			inflightMergeMode, inflightMergeWait, err := inflightMergeFrom(viper.GetViper())
+			if err != nil {
+				return utils.FormatError("invalid cache configuration", err)
+			}
+			if inflightMergeMode != inflightMergeOff {
+				for _, warning := range inflightMergeWarnings(inflightMergeMode, primaryForSecondary.Engine, cache.CacheActive()) {
+					utils.FormatWarning(warning, nil, utils.LogAttr(common.InflightMergeFlagName, inflightMergeMode))
+				}
+				if primaryForSecondary.Engine != "" {
+					utils.FormatInfo("In-flight merge enabled",
+						utils.LogAttr(common.InflightMergeFlagName, inflightMergeMode),
+						utils.LogAttr(common.InflightMergeWaitFlagName, inflightMergeWait),
+					)
+				}
+			}
+
 			consumerPropagatedFlags := common.ConsumerCmdFlags{
 				HeadersFlag:                       viper.GetString(common.CorsHeadersFlag),
 				CredentialsFlag:                   viper.GetString(common.CorsCredentialsFlag),
@@ -4038,6 +4085,8 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 				ShutdownGracePeriod:               viper.GetDuration(common.ShutdownGracePeriodFlag),
 				ReadYourWritesWindow:              viper.GetDuration(common.ReadYourWritesWindowFlag),
 				RefusalEpisodeQuietWindow:         viper.GetDuration(common.RefusalEpisodeQuietWindowFlag),
+				InflightMerge:                     inflightMergeMode,
+				InflightMergeWait:                 inflightMergeWait,
 			}
 
 			rpcSmartRouterSharedState := viper.GetBool(common.SharedStateFlag)
@@ -4118,7 +4167,7 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 	// correct across every chain this process serves (each divides its own spec block time).
 	// Validation lives in endpointstate so config.yml and embedded servers get it too.
 	// Process-wide in the same sense as the flag above.
-	cmdRPCSmartRouter.Flags().Float64(endpointstate.PollDivisorFlagName, 0, fmt.Sprintf("polling-relief: per-endpoint chain tracker polls every avgBlockTime/divisor, but at least once a minute (default %g). Below 1 polls SLOWER than the chain produces blocks — %g is one poll per four block times (or one a minute, if that is more often), the largest relief available. Allowed [%g,%g]; out-of-range reverts to default. Applies to EVERY chain this process serves.", endpointstate.DefaultPollDivisor, endpointstate.MinPollDivisor, endpointstate.MinPollDivisor, endpointstate.MaxPollDivisor))
+	cmdRPCSmartRouter.Flags().Float64(endpointstate.PollDivisorFlagName, 0, fmt.Sprintf("polling-relief: per-endpoint chain tracker polls every avgBlockTime/divisor, but at least once a minute and never more often than every %s (default %g). Below 1 polls SLOWER than the chain produces blocks — %g is one poll per four block times (or one a minute, if that is more often), the largest relief available. Allowed [%g,%g]; out-of-range reverts to default. Applies to EVERY chain this process serves.", endpointstate.MinPollInterval, endpointstate.DefaultPollDivisor, endpointstate.MinPollDivisor, endpointstate.MinPollDivisor, endpointstate.MaxPollDivisor))
 	// Idle mode (endpointstate/idle.go). Once a chain+interface has served no client relay for
 	// idle-after, its dedicated polls pause — or drop to idle-poll-interval — until the next client
 	// relay, which polls every endpoint once and waits up to one round trip before it is routed.
@@ -4169,7 +4218,7 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 	cmdRPCSmartRouter.Flags().Bool(DebugProbesFlagName, false, "adding information to probes")
 	cmdRPCSmartRouter.Flags().StringArray(common.UseStaticSpecFlag, nil, "load specs from file, directory, or remote URL (GitHub/GitLab, at a branch, tag or commit). Can be specified multiple times; later sources override earlier ones for same chain ID. Required without a bundle (--bundled-spec-dir), and a source that fails then stops the boot. Over a bundle it gives api definitions only, the error rows stay the bundled ones, and a source that fails leaves the bundled specs")
 	cmdRPCSmartRouter.Flags().String(common.BundledSpecDirFlag, common.DefaultBundledSpecDir, "folder of one lava-specs commit, with its SPEC_COMMIT: the specs the router boots on with no --use-static-spec and falls back to. No folder there means no bundle; the released image has none")
-	cmdRPCSmartRouter.Flags().String(common.SpecErrorRowsStageFlag, string(common.SpecRowsStageShadow), "which replies a chain's spec error rows decide (shadow|reads|all): shadow counts them beside the router's own rows (smartrouter_spec_error_rows_*), reads lets them decide reads, all reads and writes with each chain's write_rows. Only the specs of a bundle (--bundled-spec-dir) act: a router without one counts its --use-static-spec rows, never uses them")
+	cmdRPCSmartRouter.Flags().String(common.SpecErrorRowsStageFlag, string(common.SpecRowsStageShadow), "which replies a chain's spec error rows decide (shadow|reads|all): shadow counts them beside the router's own rows (smartrouter_spec_error_rows_*), reads lets them decide reads, all reads and writes with each chain's write_rows. The rows act only when every spec source the router loaded is pinned to one lava-specs commit (smartrouter_spec_rows_may_act): otherwise they are counted, never used")
 	cmdRPCSmartRouter.Flags().String(common.GitHubTokenFlag, "", "GitHub personal access token for accessing private repositories (public repos are fetched via unmetered tarball downloads and need no token)")
 	cmdRPCSmartRouter.Flags().String(common.GitLabTokenFlag, "", "GitLab personal access token for accessing private repositories (supports gitlab.com and self-hosted instances)")
 	cmdRPCSmartRouter.Flags().Duration(common.EpochDurationFlag, 0, "duration of each epoch for time-based epoch system (e.g., 30m, 1h). Epochs always run: unset or 0 uses the standalone default of 15m, and a negative value is refused at startup")
@@ -4185,7 +4234,7 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 	// websocket flags
 	cmdRPCSmartRouter.Flags().IntVar(&chainlib.WebSocketRateLimit, common.RateLimitWebSocketFlag, chainlib.WebSocketRateLimit, "rate limit (per second) websocket requests per user connection, default is unlimited")
 	cmdRPCSmartRouter.Flags().Int64Var(&chainlib.MaximumNumberOfParallelWebsocketConnectionsPerIp, common.LimitParallelWebsocketConnectionsPerIpFlag, chainlib.MaximumNumberOfParallelWebsocketConnectionsPerIp, "limit number of parallel connections to websocket, per client address, default is unlimited (0). The client address is the connection's own, or the one X-Forwarded-For names through "+common.WebsocketTrustedProxiesFlag)
-	cmdRPCSmartRouter.Flags().Int(common.WebsocketUpstreamConnectionsPerURLFlag, DefaultWebsocketConfig().UpstreamPoolMaxConnections, "the most WebSocket connections the router opens to one node url for its subscriptions. An XRP Ledger subscription that follows an account, a book or an account's history takes a connection of its own, so one url serves at most this many of them at once. XRP Ledger subscriptions that follow streams alone share one connection for each set of streams open. One client holds at most half as many XRP Ledger subscriptions as this, and at least one, each distinct subscribe to streams alone counting as one subscription")
+	cmdRPCSmartRouter.Flags().Int(common.WebsocketUpstreamConnectionsPerURLFlag, DefaultWebsocketConfig().UpstreamPoolMaxConnections, "the most WebSocket connections the router opens to one node url for its subscriptions. An XRP Ledger subscription that follows an account, a book or an account's history takes a connection of its own, and never the url's last free one, which is left to a subscription to streams: one url serves at most one fewer of them than this at once, or one when this is 1. XRP Ledger subscriptions that follow streams alone share one connection for each set of streams open, and may take the last one. One client holds at most half as many XRP Ledger subscriptions as this, and at least one, each distinct subscribe to streams alone counting as one subscription")
 	cmdRPCSmartRouter.Flags().String(common.WebsocketTrustedProxiesFlag, chainlib.DefaultWebSocketTrustedProxies, "the proxies trusted to name the client in X-Forwarded-For, for "+common.LimitParallelWebsocketConnectionsPerIpFlag+" and the per-client cap on XRP Ledger subscriptions: a comma-separated list of IP addresses and CIDR ranges, empty to trust none. A connection from a trusted proxy is counted against the first address, read from the right of X-Forwarded-For, that is not one; any other connection against its own address. List only proxies that append to X-Forwarded-For the address they received the request from. The default trusts loopback and the private ranges, where a gateway in the router's cluster lives. Add the ranges of a CDN in front of that gateway, or every client behind one CDN edge shares one allowance and one cap")
 	cmdRPCSmartRouter.Flags().Int64(common.LimitWebsocketIdleTimeFlag, chainlib.DefaultMaxIdleTimeInSeconds, "limit the idle time in seconds for a websocket connection, default is 20 minutes ( 20 * 60 )")
 	cmdRPCSmartRouter.Flags().DurationVar(&chainlib.WebSocketBanDuration, common.BanDurationForWebsocketRateLimitExceededFlag, chainlib.WebSocketBanDuration, "once websocket rate limit is reached, user will be banned Xfor a duration, default no ban")
@@ -4207,6 +4256,9 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 	cmdRPCSmartRouter.Flags().DurationVar(&common.MaxCallerRelayTimeout, common.MaxCallerRelayTimeoutFlagName, common.MaxCallerRelayTimeout, "longest a caller's router-relay-timeout header may make the router hold one request (e.g., 2m). It only lets the header extend a request past the budget the router gives it with no header, and never shortens a budget; the default 0 allows no extension. An extended request does not hedge, not even to the backup tier: its attempt window is its whole budget")
 	cmdRPCSmartRouter.Flags().DurationVar(&common.CacheTimeout, common.CacheTimeoutFlagName, common.CacheTimeout, "per-relay cache lookup budget; must exceed the network round trip to the cache backend, so raise it for a remote (e.g. cross-region RESP) backend (e.g., 400ms)")
 	cmdRPCSmartRouter.Flags().Int64(common.CacheMaxEntryBytesFlagName, common.DefaultCacheMaxEntryBytes, "largest reply body, in bytes, written to the cache (gRPC or RESP backend); a larger reply is served but not written, since encoding a multi-MB entry costs more than its rare hits save. Off by default (0); set a value to turn it on")
+	cmdRPCSmartRouter.Flags().String(common.InflightMergeFlagName, inflightMergeOff, "merge identical reads that are in flight together: off, pod for the reads on this router process, or store for those and the reads on the other router processes that share its resp-cache store. A read that no cache tier served, while another request for the same cache key is out to a provider, waits for that request's answer instead of making a provider call of its own, and is answered with it when the cache write keeps it, or, on its own process, refuses it for its size alone. It needs a primary cache (cache-be or the resp-cache block); store needs the resp-cache block, and is pod without it. Counted by smartrouter_inflight_merge_total, and written as the merge object of relay_end")
+	cmdRPCSmartRouter.Flags().Duration(common.InflightMergeWaitFlagName, defaultInflightMergeWait, "longest a read waits for another request's answer under --"+common.InflightMergeFlagName+", the oldest a provider call may be for a new read to wait on it, and the longest a claim in the store lives; a read never waits longer than half its own attempt window. It then goes to a provider itself")
+	cmdRPCSmartRouter.Flags().Bool(common.AdditionalCacheMetricsFlagName, false, "export the additional cache series: why a lookup was skipped (smartrouter_cache_lookup_bypassed_total), what a primary lookup found by kind of key (smartrouter_cache_lookup_results_total), the looked-up requests whose key another spelling of the same call would share (smartrouter_cache_lookup_spellings_total), misses that had another request for the same key in flight (smartrouter_cache_misses_in_flight_total), what was written (smartrouter_cache_writes_total), every reason a reply was not written (smartrouter_cache_write_skipped_total, which counts reason=size alone without this flag), and on the RESP backend the bytes stored and the entry lifetimes (smartrouter_resp_cache_entry_*). It also adds the cache object to each request's relay_end event. Off by default: up to 94 series per (chain, interface, method) a pod serves and 7 per pod, and up to 191 bytes on each relay_end line")
 	cmdRPCSmartRouter.Flags().Uint64(common.BenchAfterFlagName, routersession.DefaultBenchAfter,
 		"consecutive failed requests to one endpoint address before it is taken out of rotation; a successful relay resets the count. A read whose reply is the node's own error document (a JSON-RPC error object, a REST JSON body, a GraphQL errors list) counts once another provider answers the same request, and not when none does. Must be > 0")
 	cmdRPCSmartRouter.Flags().IntVar(&routersession.MaxSessionsAllowedPerProvider, common.MaxSessionsPerProviderFlagName, routersession.MaxSessionsAllowedPerProvider, "max number of sessions allowed per provider")

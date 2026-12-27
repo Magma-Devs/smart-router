@@ -470,7 +470,9 @@ func TestRelayEnd_ExitPaths(t *testing.T) {
 			check: func(t *testing.T, _ *common.RelayResult, err error) { require.Error(t, err) },
 		},
 		{
-			// The only node answers 503: the client gets the node's own status (MAG-4481).
+			// The only node answers 503: the client gets the node's own status (MAG-4481). The node's
+			// JSON-RPC error in the body decides the attempt's class, and the attempt is filed by it,
+			// NODE_INTERNAL_ERROR, as its sender files it (MAG-6556).
 			name: "read_upstream_error_status",
 			nodes: func(*testing.T) []relayEndNode {
 				return []relayEndNode{{"node-a", relayEndReply(503, relayEndNodeDown, 0)}}

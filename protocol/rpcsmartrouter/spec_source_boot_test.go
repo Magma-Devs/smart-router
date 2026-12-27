@@ -167,3 +167,55 @@ func TestSourceLabelDropsUserInfoAndQuery(t *testing.T) {
 	require.Equal(t, "/smart-router/specs", sourceLabel("/smart-router/specs"))
 	require.Equal(t, "./local-overrides/", sourceLabel("./local-overrides/"))
 }
+
+// specRowsMayAct reads smartrouter_spec_rows_may_act from the default registry.
+func specRowsMayAct(t *testing.T) float64 {
+	t.Helper()
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		if family.GetName() == "smartrouter_spec_rows_may_act" {
+			require.Len(t, family.GetMetric(), 1, "one series per process")
+			return family.GetMetric()[0].GetGauge().GetValue()
+		}
+	}
+	t.Fatal("smartrouter_spec_rows_may_act is not registered")
+	return 0
+}
+
+// PRD §5.4 (MAG-5609): the router says whether its spec rows may act: only when every source it loaded
+// is pinned. A folder whose SPEC_COMMIT names a commit is pinned and one without is not, a bundle
+// included.
+func TestPublishSpecSourceSaysWhetherTheRowsMayAct(t *testing.T) {
+	contents, err := os.ReadFile("../../specs/ethereum.json")
+	require.NoError(t, err)
+	folder := func(commit string) string {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "ethereum.json"), contents, 0o600))
+		if commit != "" {
+			require.NoError(t, os.WriteFile(filepath.Join(dir, speckeeper.SpecCommitFile), []byte(commit+"\n"), 0o600))
+		}
+		return dir
+	}
+	noBundle := filepath.Join(t.TempDir(), "no-bundle")
+	metricsManager := metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{})
+	cases := []struct {
+		name   string
+		bundle string
+		source string
+		want   float64
+	}{
+		{"a pinned folder", noBundle, folder(specSourceTestCommit), 1},
+		{"an unpinned folder", noBundle, folder(""), 0},
+		{"a bundle with a pinned folder over it", ethereumBundle(t), folder(specSourceTestCommit), 1},
+		{"a bundle with an unpinned folder over it", ethereumBundle(t), folder(""), 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			catalog, err := staticspec.LoadSpecCatalog(context.Background(), tc.bundle, []string{tc.source}, "", "")
+			require.NoError(t, err)
+			publishSpecSource(metricsManager, catalog)
+			require.Equal(t, tc.want, specRowsMayAct(t))
+		})
+	}
+}

@@ -33,6 +33,17 @@ func TestRecordsFromReply(t *testing.T) {
 		require.Equal(t, "JSON-RPC error with an empty message", records[0].Text)
 		require.Equal(t, json.Number("-32000"), records[0].Code)
 	})
+	t.Run("jsonrpc: a NEAR error's cause name reaches the record whatever the checker added (MAG-6509)", func(t *testing.T) {
+		// The NEAR checker adds the name only for the four names the router's own rows read; the
+		// record carries every name, and no name twice.
+		account := `{"jsonrpc":"2.0","error":{"name":"HANDLER_ERROR","cause":{"info":{},"name":"UNKNOWN_ACCOUNT"},"code":-32000,"message":"Server error","data":"account x.near does not exist while viewing"},"id":1}`
+		records := RecordsFromReply(nil, spectypes.APIInterfaceJsonRPC, "query", 200, []byte(account), "Server error")
+		require.Equal(t, "Server error: UNKNOWN_ACCOUNT", records[0].Text)
+		block := `{"jsonrpc":"2.0","error":{"name":"HANDLER_ERROR","cause":{"info":{},"name":"UNKNOWN_BLOCK"},"code":-32000,"message":"Server error","data":"DB Not Found Error: BLOCK HEIGHT: 272739140 \n Cause: Unknown"},"id":1}`
+		records = RecordsFromReply(nil, spectypes.APIInterfaceJsonRPC, "block", 422, []byte(block), "Server error: UNKNOWN_BLOCK")
+		require.Equal(t, "Server error: UNKNOWN_BLOCK", records[0].Text)
+		require.Equal(t, 422, records[0].Status)
+	})
 	t.Run("xrpl: an engine result inside a result is an error in a success, in router code", func(t *testing.T) {
 		body := `{"result":{"engine_result":"tefPAST_SEQ","engine_result_code":-190,"engine_result_message":"This sequence number has already passed.","status":"success"}}`
 		records := RecordsFromReply(nil, spectypes.APIInterfaceJsonRPC, "submit", 200, []byte(body), "tefPAST_SEQ: This sequence number has already passed.")

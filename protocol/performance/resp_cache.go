@@ -67,6 +67,9 @@ type RespCache struct {
 	engine  *core.Engine
 	store   *redisstore.Store
 	metrics *respCacheMetricsSet
+	// entryMetrics is the entry series of --additional-cache-metrics (WithEntryMetrics); nil
+	// without it, and the backend then measures nothing about what it stores.
+	entryMetrics *respCacheEntryMetricsSet
 	// name opens this store's log lines: "resp-cache" for the router's own
 	// backend, "secondary-resp-cache" for the read-only second tier (MAG-4778).
 	name string
@@ -81,6 +84,9 @@ type RespCache struct {
 	writeBreaker *respCacheBreaker
 	readBreaker  *respCacheBreaker
 	probeNow     chan struct{}
+	// claimBreaker guards the call that takes an in-flight merge claim, beside the write breaker
+	// (newMergeClaimBreaker).
+	claimBreaker *respCacheBreaker
 
 	healthStop chan struct{}
 	// healthDone is closed by the health loop as it exits; healthCancel aborts
@@ -141,7 +147,11 @@ type respCacheBreaker struct {
 	// every lookup it skips would answer in time (MAG-4872). Writes have their
 	// own budget, which exceeds the probe deadline, so a write-only breaker
 	// closes on any answered probe, as before.
-	closeBudget         time.Duration
+	closeBudget time.Duration
+	// savingOnly marks the merge claims' breaker. Open, it costs a saving and says nothing about
+	// the endpoint being down, so it reports only its own log line: no gauge, no health verdict,
+	// and no faster probing.
+	savingOnly          bool
 	open                atomic.Bool
 	consecutiveFailures atomic.Int64
 	// openedAt is when the breaker last opened, for the hold: it may not close
@@ -176,6 +186,21 @@ func newRespCacheBreakers(store *redisstore.Store) (write, read *respCacheBreake
 	return write, read
 }
 
+// newMergeClaimBreaker builds the breaker of the call that takes an in-flight merge claim. That call
+// goes to the write endpoint with a lookup's budget, because a request waits on it. A write endpoint
+// in another region answers every write inside the write budget and no claim inside the lookup's, so
+// on the write breaker the claims alone kept opening it, and the entries were not stored. Here a
+// failed claim stops claims and nothing else, on every topology. The write endpoint's probe closes
+// it once it answers within the lookup budget.
+func newMergeClaimBreaker() *respCacheBreaker {
+	return &respCacheBreaker{
+		subject:     "write endpoint",
+		skips:       "in-flight merge claims",
+		closeBudget: common.CacheTimeout,
+		savingOnly:  true,
+	}
+}
+
 // heldLongEnough reports whether the breaker opened at least a probe interval
 // before now, the hold that keeps the nudged probe from closing it inside the
 // window that opened it. openedAt is nil while closed and between the flip to
@@ -191,12 +216,33 @@ var _ CacheBackend = (*RespCache)(nil)
 // NewRespCache assembles the backend from a connected store and a TTL policy
 // (core.DefaultPolicy() mirrors the cache server's defaults) and starts the
 // background health probe.
-func NewRespCache(store *redisstore.Store, policy core.Policy) *RespCache {
-	return newRespCacheWithHealthInterval(store, policy, respCacheHealthInterval)
+func NewRespCache(store *redisstore.Store, policy core.Policy, options ...RespCacheOption) *RespCache {
+	return newRespCacheWithHealthInterval(store, policy, respCacheHealthInterval, options...)
 }
 
-func newRespCacheWithHealthInterval(store *redisstore.Store, policy core.Policy, healthInterval time.Duration) *RespCache {
-	return startRespCache(store, policy, healthInterval, getRespCacheMetrics(), respCacheLogName, false, 0)
+func newRespCacheWithHealthInterval(store *redisstore.Store, policy core.Policy, healthInterval time.Duration, options ...RespCacheOption) *RespCache {
+	var chosen respCacheOptions
+	for _, option := range options {
+		option(&chosen)
+	}
+	var entryMetrics *respCacheEntryMetricsSet
+	if chosen.entryMetrics {
+		entryMetrics = getRespCacheEntryMetrics()
+	}
+	return startRespCache(store, policy, healthInterval, getRespCacheMetrics(), entryMetrics, respCacheLogName, false, 0)
+}
+
+// RespCacheOption is a choice NewRespCache takes beside the store and the policy.
+type RespCacheOption func(*respCacheOptions)
+
+type respCacheOptions struct {
+	entryMetrics bool
+}
+
+// WithEntryMetrics makes the backend export the bytes it stores and the lifetimes it gives its
+// entries (smartrouter_resp_cache_entry_*), which --additional-cache-metrics asks for.
+func WithEntryMetrics() RespCacheOption {
+	return func(options *respCacheOptions) { options.entryMetrics = true }
 }
 
 // respCacheLogName and secondaryRespCacheLogName open each store's log lines, and
@@ -219,13 +265,13 @@ const (
 // failure streak until the router restarts, although every lookup it skips
 // would have answered in time.
 func NewSecondaryRespCache(store *redisstore.Store, lookupBudget time.Duration) *RespCache {
-	return startRespCache(store, core.Policy{}, respCacheHealthInterval, newRespCacheMetricsSet(), secondaryRespCacheLogName, true, lookupBudget)
+	return startRespCache(store, core.Policy{}, respCacheHealthInterval, newRespCacheMetricsSet(), nil, secondaryRespCacheLogName, true, lookupBudget)
 }
 
 // startRespCache builds the cache and starts its health loop. A positive
 // readCloseBudget replaces the read breaker's close budget (the secondary's
 // lookup budget); zero keeps the relay path's, --cache-timeout.
-func startRespCache(store *redisstore.Store, policy core.Policy, healthInterval time.Duration, metrics *respCacheMetricsSet, name string, secondary bool, readCloseBudget time.Duration) *RespCache {
+func startRespCache(store *redisstore.Store, policy core.Policy, healthInterval time.Duration, metrics *respCacheMetricsSet, entryMetrics *respCacheEntryMetricsSet, name string, secondary bool, readCloseBudget time.Duration) *RespCache {
 	healthCtx, healthCancel := context.WithCancel(context.Background())
 	writeBreaker, readBreaker := newRespCacheBreakers(store)
 	if readCloseBudget > 0 {
@@ -235,10 +281,12 @@ func startRespCache(store *redisstore.Store, policy core.Policy, healthInterval 
 		engine:       &core.Engine{Store: store, Policy: policy},
 		store:        store,
 		metrics:      metrics,
+		entryMetrics: entryMetrics,
 		name:         name,
 		secondary:    secondary,
 		writeBreaker: writeBreaker,
 		readBreaker:  readBreaker,
+		claimBreaker: newMergeClaimBreaker(),
 		probeNow:     make(chan struct{}, 1),
 		healthStop:   make(chan struct{}),
 		healthDone:   make(chan struct{}),
@@ -249,6 +297,7 @@ func startRespCache(store *redisstore.Store, policy core.Policy, healthInterval 
 	// publishes both.
 	cache.setBreakerGauge(writeBreaker, 0)
 	cache.setBreakerGauge(readBreaker, 0)
+	cache.entryMetrics.publishLifetimes(cache.lifetimes())
 	go cache.healthLoop(healthCtx, healthInterval)
 	return cache
 }
@@ -338,6 +387,9 @@ func (cache *RespCache) healthLoop(loopCtx context.Context, interval time.Durati
 			case result.Latency <= breaker.closeBudget:
 				cache.closeBreaker(breaker, now)
 			}
+			if result.Role == redisstore.EndpointRoleWrite && result.Err == nil && result.Latency <= cache.claimBreaker.closeBudget {
+				cache.closeBreaker(cache.claimBreaker, now)
+			}
 		}
 		if len(opened) > 0 {
 			message := cache.name + " backend became unavailable; " + strings.Join(skips, " and ") + " are skipped until a health probe succeeds"
@@ -377,7 +429,9 @@ func (cache *RespCache) healthLoop(loopCtx context.Context, interval time.Durati
 
 // probeCadence is the configured interval while both breakers are closed and
 // the faster breaker interval while either is open, so recovery is noticed
-// within about a second of the endpoint returning.
+// within about a second of the endpoint returning. The claims' breaker is not
+// asked: it stays open for good on a distant write endpoint, and nothing but a
+// saving waits for it.
 func (cache *RespCache) probeCadence(interval time.Duration) time.Duration {
 	if cache.anyBreakerOpen() && respCacheBreakerProbeInterval < interval {
 		return respCacheBreakerProbeInterval
@@ -413,6 +467,9 @@ func (cache *RespCache) openBreaker(breaker *respCacheBreaker) bool {
 	}
 	now := time.Now()
 	breaker.openedAt.Store(&now)
+	if breaker.savingOnly {
+		return true
+	}
 	cache.setBreakerGauge(breaker, 1)
 	cache.metrics.connected.Set(0)
 	select {
@@ -438,6 +495,10 @@ func (cache *RespCache) closeBreaker(breaker *respCacheBreaker, now time.Time) b
 	}
 	breaker.consecutiveFailures.Store(0)
 	cache.setBreakerGauge(breaker, 0)
+	if breaker.savingOnly {
+		utils.FormatInfo(cache.name + " " + breaker.subject + " answers within the lookup budget again; " + breaker.skips + " resume")
+		return true
+	}
 	utils.FormatInfo(cache.name + " " + breaker.subject + " reachable again; " + breaker.skips + " resume")
 	return true
 }
@@ -457,6 +518,14 @@ func (cache *RespCache) noteOperation(breaker *respCacheBreaker, err error) {
 	}
 	failures := breaker.consecutiveFailures.Add(1)
 	if failures < respCacheBreakerThreshold || !cache.openBreaker(breaker) {
+		return
+	}
+	if breaker.savingOnly {
+		utils.FormatWarning(cache.name+" "+breaker.subject+" failed consecutive "+breaker.skips+"; they are skipped, and reads merge inside each router process alone, until a health probe answers within the lookup budget", nil,
+			utils.Attribute{Key: "failures", Value: failures},
+			utils.Attribute{Key: "budget", Value: breaker.closeBudget},
+			utils.Attribute{Key: "detail", Value: safeProbeDetail(err)},
+		)
 		return
 	}
 	utils.FormatWarning(cache.name+" "+breaker.subject+" failed consecutive operations; "+breaker.skips+" are skipped until a health probe succeeds", nil,
@@ -493,13 +562,38 @@ func (cache *RespCache) write(op string, fn func() error) error {
 	return cache.guarded(cache.writeBreaker, cache.store.BeginWrite, op, fn)
 }
 
+// takeClaim runs the call that takes a merge claim: skipped while writes are, and otherwise behind
+// the claims' own breaker.
+func (cache *RespCache) takeClaim(op string, fn func() error) error {
+	if cache.writeBreaker.open.Load() {
+		return cache.skip(op)
+	}
+	return cache.guarded(cache.claimBreaker, cache.store.BeginWrite, op, fn)
+}
+
+// endClaim runs the call that ends a merge claim: skipped while writes are, and counted toward no
+// breaker. Not the writes': a store that takes entries and refuses scripts would stop storing
+// entries. Not the claims': on a distant write endpoint this call answers within its budget, and its
+// success would keep resetting the count of the takes that do not. There is at most one for each
+// take, so the claims' breaker bounds these calls too.
+func (cache *RespCache) endClaim(op string, fn func() error) error {
+	if cache.writeBreaker.open.Load() {
+		return cache.skip(op)
+	}
+	return cache.observed(cache.store.BeginWrite, op, fn)
+}
+
 func (cache *RespCache) guarded(breaker *respCacheBreaker, begin func() redisstore.OpWindow, op string, fn func() error) error {
 	if breaker.open.Load() {
 		return cache.skip(op)
 	}
-	window := begin()
-	err := window.Annotate(fn())
+	err := cache.observed(begin, op, fn)
 	cache.noteOperation(breaker, err)
+	return err
+}
+
+func (cache *RespCache) observed(begin func() redisstore.OpWindow, op string, fn func() error) error {
+	err := begin().Annotate(fn())
 	if err != nil && errors.Is(err, core.StoreError) {
 		cache.metrics.recordOpFailure(op, err)
 	}
@@ -671,29 +765,59 @@ func (cache *RespCache) lifetimes() *CacheLifetimes {
 // The failure is also counted on the resp_cache series, split error vs
 // timeout.
 func (cache *RespCache) GetEntry(ctx context.Context, relayCacheGet *pairingtypes.RelayCacheGet) (*pairingtypes.CacheRelayReply, error) {
+	reply, _, err := cache.GetEntryDetailed(ctx, relayCacheGet)
+	return reply, err
+}
+
+// GetEntryDetailed is GetEntry with what the engine found when it served nothing
+// (LookupDetailBackend): no entry under the key, an entry it refused because it was written at an
+// older chain tip than the lookup asks for, or an entry bound to another block hash. The engine
+// already tells the three apart, in the error GetEntry drops.
+func (cache *RespCache) GetEntryDetailed(ctx context.Context, relayCacheGet *pairingtypes.RelayCacheGet) (*pairingtypes.CacheRelayReply, string, error) {
 	if cache == nil {
-		return nil, NotInitializedError
+		return nil, "", NotInitializedError
 	}
 	// A miss-shaped reply, as the engine would return, stands while the breaker
 	// is open — the call site degrades either way and labels the outcome.
 	reply := &pairingtypes.CacheRelayReply{}
+	var entryFound bool
 	err := cache.read(respCacheOpGet, func() (err error) {
-		reply, _, err = cache.engine.GetRelay(ctx, relayCacheGet)
+		reply, entryFound, err = cache.engine.GetRelay(ctx, relayCacheGet)
 		return err
 	})
-	if err != nil && errors.Is(err, core.StoreError) {
-		return reply, err
+	switch {
+	case err == nil:
+		return reply, "", nil
+	case errors.Is(err, core.StoreError):
+		return reply, "", err
+	case errors.Is(err, core.HashMismatchError):
+		return reply, common.CacheLookupHashMismatch, nil
+	case entryFound:
+		return reply, common.CacheLookupStale, nil
+	default:
+		return reply, common.CacheLookupNotFound, nil
 	}
-	return reply, nil
 }
 
 func (cache *RespCache) SetEntry(ctx context.Context, cacheSet *pairingtypes.RelayCacheSet) error {
 	if cache == nil {
 		return NotInitializedError
 	}
-	return cache.write(respCacheOpSet, func() error {
-		return cache.engine.SetRelay(ctx, cacheSet)
+	if cache.entryMetrics == nil {
+		return cache.write(respCacheOpSet, func() error {
+			return cache.engine.SetRelay(ctx, cacheSet)
+		})
+	}
+	// Read before the engine has the reply: it swaps the body for its gzip form (core.NewEnvelope).
+	bodyBytes := len(cacheSet.GetResponse().GetData())
+	var storedBytes int
+	err := cache.write(respCacheOpSet, func() error {
+		return cache.engine.SetRelay(redisstore.WithStoredSize(ctx, &storedBytes), cacheSet)
 	})
+	if err == nil && storedBytes > 0 {
+		cache.entryMetrics.recordEntryStored(cacheSet.Finalized, bodyBytes, storedBytes)
+	}
+	return err
 }
 
 // Flush drops every entry under this backend's key prefix — prefix-scoped so

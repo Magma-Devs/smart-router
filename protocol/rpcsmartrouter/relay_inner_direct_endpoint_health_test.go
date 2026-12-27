@@ -67,6 +67,14 @@ func (h *directRelayHarness) relay(t *testing.T, hasNodeError bool, message stri
 	return h.endpoint.ConnectionRefusals, h.endpoint.IsEnabled()
 }
 
+// ofProvider gives the harness's endpoint to the provider name and returns the harness. A harness's
+// provider is "upstream-under-test" unless named: two harnesses are then two urls of one provider,
+// and an answer from one settles none of the other's held read faults (readFaultHolder).
+func (h *directRelayHarness) ofProvider(name string) *directRelayHarness {
+	h.session.Parent.PublicAddress = name
+	return h
+}
+
 func newDirectRelayHarness(t *testing.T, status int, body string) *directRelayHarness {
 	t.Helper()
 	return newDirectRelayHarnessServing(t, func(w http.ResponseWriter, r *http.Request) {

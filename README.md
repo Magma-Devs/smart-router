@@ -12,7 +12,7 @@
 # Smart Router
 
 [![Build and Test](https://github.com/Magma-Devs/smart-router/actions/workflows/smartrouter.yml/badge.svg?branch=main)](https://github.com/Magma-Devs/smart-router/actions/workflows/smartrouter.yml)
-[![Release](https://img.shields.io/badge/release-v1.8.1-brightgreen)](https://github.com/Magma-Devs/smart-router/releases/latest)
+[![Release](https://img.shields.io/badge/release-v1.8.3-brightgreen)](https://github.com/Magma-Devs/smart-router/releases/latest)
 [![Go](https://img.shields.io/badge/go-1.26%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![License](https://img.shields.io/badge/license-source--available-orange.svg)](LICENSE.md)
 
@@ -449,7 +449,7 @@ specs/              — Chain specification JSON files
 
 When started with `--debug-address <addr>`, the router serves a small reset HTTP API for integration tests. It is **off by default**, and every build carries it, so pass the flag only where the test harness alone reaches the address (for example `--debug-address 127.0.0.1:9999`).
 
-The reset tests rely on is **`POST /debug/reset-all`**, which drains the router's internal state stores (optimizer scores, Ristretto, seen-block caches, session-manager state) and — so a single call returns the router to a serving state after an all-providers-down stress burst — also **re-enables endpoint health and cold-rebuilds pairing**.
+The reset tests rely on is **`POST /debug/reset-all`**, which drains the router's internal state stores (optimizer scores, Ristretto, seen-block caches, session-manager state, the in-flight merge's table) and — so a single call returns the router to a serving state after an all-providers-down stress burst — also **re-enables endpoint health and cold-rebuilds pairing**.
 
 An endpoint that hits `MaxConsecutiveConnectionAttempts` consecutive connection failures is disabled (`Endpoint.Enabled=false`). Recovery follows a successful relay, the proactive health prober or a completed full verification pass; session rotation alone does not prove recovery. For an explicit test reset, `reset-all` re-enables endpoint health and re-admits demoted providers via a cold `rebuildPairingFromConfig` without re-probing.
 
@@ -461,7 +461,7 @@ For tests that only need the endpoint-health reset, **`POST /debug/reset-endpoin
 
 `/debug/reset-pairing` and `/debug/reset-scores` remain available for targeted cleanup.
 
-For tests that only need a clean response cache, **`POST /debug/reset-cache`** runs `reset-all`'s cache flush and nothing else. It answers `{"reset": true, "cleared": ["cache-be"]}` after a flush, `"cleared": []` when there was nothing it could flush (no cache backend, a disconnected `--cache-be` pod, or a pod without the flush call), and 500 when the flush fails. What a flush empties, shared-state entries included, is in [docs/RESP-CACHE.md](docs/RESP-CACHE.md#flush-semantics).
+For tests that only need a clean response cache, **`POST /debug/reset-cache`** runs `reset-all`'s cache flush, empties the in-flight merge's table, and does nothing else. It answers `{"reset": true, "cleared": ["cache-be"]}` after a flush, `"cleared": []` when there was nothing it could flush (no cache backend, a disconnected `--cache-be` pod, or a pod without the flush call), and 500 when the flush fails. What a flush empties, shared-state entries included, is in [docs/RESP-CACHE.md](docs/RESP-CACHE.md#flush-semantics).
 
 Provider capability verification runs independently of session epochs. Boot verifies
 once. With the defaults, each chain's first refresh starts 2–17 minutes later,

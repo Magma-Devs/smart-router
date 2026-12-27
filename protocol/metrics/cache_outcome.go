@@ -32,8 +32,8 @@ const (
 )
 
 // CacheWriteSkipReasonSize labels smartrouter_cache_write_skipped_total for a reply whose
-// body exceeded --cache-max-entry-bytes. The reason label is a closed enum.
-const CacheWriteSkipReasonSize = "size"
+// body exceeded --cache-max-entry-bytes. The reason label is the closed common.CacheWriteSkip* enum.
+const CacheWriteSkipReasonSize = common.CacheWriteSkipSize
 
 // ClassifyCacheLookupOutcome maps a cache GetEntry result onto the closed outcome
 // enum: hit, clean miss (no error, no reply), deadline-bounded timeout, or any

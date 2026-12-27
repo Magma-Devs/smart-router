@@ -790,13 +790,13 @@ func (rp *RelayProcessor) notFoundAnswerReader() func(RelayError) bool {
 	}
 }
 
-// reportNotFoundAnswer calls the request's not-found answer hook (WithNotFoundAnswerHook) when
-// response, whose node error the results manager has just stored, is one notFoundAnswers counts: the
-// hook hears of the not-founds the policy acts on, read by the same verdict. It hears of none once
-// the request is over: rp.ctx is ProcessRelaySend's, cancelled when it returns, and a reply a later
-// NodeResults reads (readExistingResponses) is still stored and counted but settles nothing. Nor of
-// one to a request that itself carries the words of a not-found row (requestCarriesNotFoundWords):
-// it settles no held strike.
+// reportNotFoundAnswer calls the request's not-found answer hook (WithNotFoundAnswerHook) with the
+// provider that gave response when response, whose node error the results manager has just stored,
+// is one notFoundAnswers counts: the hook hears of the not-founds the policy acts on, read by the
+// same verdict. It hears of none once the request is over: rp.ctx is ProcessRelaySend's, cancelled
+// when it returns, and a reply a later NodeResults reads (readExistingResponses) is still stored and
+// counted but settles nothing. Nor of one to a request that itself carries the words of a not-found
+// row (requestCarriesNotFoundWords): it settles no held strike.
 func (rp *RelayProcessor) reportNotFoundAnswer(response *RelayResponse) {
 	hook := notFoundAnswerHookOf(rp.ctx)
 	if hook == nil || rp.ctx.Err() != nil {
@@ -810,7 +810,7 @@ func (rp *RelayProcessor) reportNotFoundAnswer(response *RelayResponse) {
 	for i := len(nodeErrors) - 1; i >= 0; i-- {
 		if nodeErrors[i].Response == response {
 			if isNotFoundAnswer(nodeErrors[i]) && !rp.requestCarriesNotFoundWords() {
-				hook()
+				hook(response.RelayResult.ProviderInfo.ProviderAddress)
 			}
 			return
 		}
@@ -954,6 +954,21 @@ func responseContentHash(data []byte) [32]byte {
 	return canonicalResponseHash(data)
 }
 
+// meteredNodeError is the node error handleResponse meters for response, with the verdict and the
+// reply it is metered by: the results manager's node error, or, for an attempt that failed with a
+// JSON-RPC 5xx whose answer its sender counts as the same reply inside a 2xx
+// (RelayResponse.AnswerInsideError), Err with that answer, metered as that reply is. nil
+// for any other response.
+func meteredNodeError(response *RelayResponse, nodeError error) (*common.RouterError, common.RelayResult, error) {
+	if response == nil {
+		return nil, common.RelayResult{}, nil
+	}
+	if nodeError == nil && response.Err != nil && response.AnswerInsideError != nil {
+		return response.AnswerInsideError.Verdict, response.AnswerInsideError.Result, response.Err
+	}
+	return verdictOfNodeError(nodeError), response.RelayResult, nodeError
+}
+
 func (rp *RelayProcessor) handleResponse(response *RelayResponse) {
 	// Cache the SHA256 of the reply data BEFORE storing it. ResultsManager keeps RelayResult BY VALUE, so
 	// if we hashed after SetResponse the stored copy in successResults would keep the zero hash and the
@@ -990,9 +1005,10 @@ func (rp *RelayProcessor) handleResponse(response *RelayResponse) {
 	// send relay error metrics only on non stateful queries, as stateful queries always return X-1/X errors.
 	// A caller's mistake (C2) is the same from every provider and no provider's fault: it moves no
 	// provider failure count, the node-error metric and the debug tally included (Part I R-0.3,
-	// MAG-5250).
-	if nodeError != nil && rp.selection != Stateful &&
-		ClassOfAnswer(response.RelayResult.StatusCode, verdictOfNodeError(nodeError), response.RelayResult) != AnswerClassCallersMistake {
+	// MAG-5250). A node's request or data answer inside a JSON-RPC 5xx is metered as the same reply
+	// inside a 2xx (meteredNodeError).
+	if verdict, result, metered := meteredNodeError(response, nodeError); metered != nil && rp.selection != Stateful &&
+		ClassOfAnswer(result.StatusCode, verdict, result) != AnswerClassCallersMistake {
 		chainId, apiInterface := rp.chainIdAndApiInterfaceGetter.GetChainIdAndApiInterface()
 		rp.metricsInf.SetRelayNodeErrorMetric(chainId, apiInterface, response.RelayResult.ProviderInfo.ProviderAddress, rp.RelayStateMachine.GetProtocolMessage().GetApi().Name)
 		// The router's own health check is not a client request, so its attempts stay out of the
@@ -1000,7 +1016,7 @@ func (rp *RelayProcessor) handleResponse(response *RelayResponse) {
 		if recorder, ok := rp.chainIdAndApiInterfaceGetter.(NodeErrorRecorder); ok && !rp.GetUsedProviders().IsRouterHealthCheck() {
 			recorder.RecordNodeError(chainId, apiInterface, response.RelayResult.ProviderInfo.ProviderAddress, rp.RelayStateMachine.GetProtocolMessage())
 		}
-		utils.FormatDebug("Relay received a node error", utils.LogAttr("GUID", rp.guid), utils.LogAttr("Error", nodeError), utils.LogAttr("provider", response.RelayResult.ProviderInfo), utils.LogAttr("Request", rp.RelayStateMachine.GetProtocolMessage().GetApi().Name))
+		utils.FormatDebug("Relay received a node error", utils.LogAttr("GUID", rp.guid), utils.LogAttr("Error", metered), utils.LogAttr("provider", response.RelayResult.ProviderInfo), utils.LogAttr("Request", rp.RelayStateMachine.GetProtocolMessage().GetApi().Name))
 	}
 
 	// A client read the provider answered with a result. rpc_endpoint_total_relays_serviced counts

@@ -165,14 +165,24 @@ func TestErrorsTotal_EachFailedAttemptIsCountedOnce_MAG6003(t *testing.T) {
 		{"JSON-RPC, dropped connection", httpRouter("ETH1", "jsonrpc", dropConnection, 2), post(relayEndRead), common.ErrorSourceClient, "PROTOCOL_CONNECTION_CLOSED", 2, true},
 		{"JSON-RPC, refused connection", httpRouter("ETH1", "jsonrpc", nil, 2), post(relayEndRead), common.ErrorSourceClient, "PROTOCOL_CONNECTION_REFUSED", 2, true},
 		{"JSON-RPC, silent past the deadline", httpRouter("ETH1", "jsonrpc", relayEndSilent, 1), post(relayEndRead), common.ErrorSourceClient, "PROTOCOL_CONTEXT_DEADLINE", 1, false},
-		{"JSON-RPC, 507", httpRouter("ETH1", "jsonrpc", relayEndReply(507, "", 0), 2), post(relayEndRead), common.ErrorSourceClient, "UNKNOWN_ERROR", 2, true},
+		// An attempt is filed by the verdict its sender gave it, which decides its retry and the client
+		// reply, not by its text (MAG-6556): the JSON-RPC sender reads a 507 as an unlisted server error,
+		// as the REST sender does, where the text rows name no 507.
+		{"JSON-RPC, 507", httpRouter("ETH1", "jsonrpc", relayEndReply(507, "", 0), 2), post(relayEndRead), common.ErrorSourceClient, "NODE_UNLISTED_SERVER_ERROR", 2, true},
 		{"JSON-RPC, 502", httpRouter("ETH1", "jsonrpc", relayEndReply(http.StatusBadGateway, "", 0), 1), post(relayEndRead), common.ErrorSourceClient, "NODE_BAD_GATEWAY", 1, true},
 		{"JSON-RPC, 429", httpRouter("ETH1", "jsonrpc", relayEndReply(http.StatusTooManyRequests, "", 0), 2), post(relayEndRead), common.ErrorSourceClient, "NODE_RATE_LIMITED", 2, true},
 		{"JSON-RPC, node error reply", httpRouter("ETH1", "jsonrpc", relayEndReply(http.StatusOK, relayEndNodeDown, 0), 2), post(relayEndRead), common.ErrorSourceClient, "NODE_INTERNAL_ERROR", 2, false},
-		{"JSON-RPC, 503 carrying -32603", httpRouter("ETH1", "jsonrpc", relayEndReply(http.StatusServiceUnavailable, rpcErrorBody(-32603, "internal error"), 0), 2), post(relayEndRead), common.ErrorSourceClient, "NODE_SERVICE_UNAVAILABLE", 2, true},
+		// The JSON-RPC error in a 5xx's body decides its class, not the status (retryVerdict): the attempt
+		// is filed by it (MAG-6556), where its text, "HTTP 503 Service Unavailable", read as the status.
+		{"JSON-RPC, 503 carrying -32603", httpRouter("ETH1", "jsonrpc", relayEndReply(http.StatusServiceUnavailable, rpcErrorBody(-32603, "internal error"), 0), 2), post(relayEndRead), common.ErrorSourceClient, "NODE_INTERNAL_ERROR", 2, true},
 		{"JSON-RPC, 500 carrying header not found", httpRouter("ETH1", "jsonrpc", relayEndReply(http.StatusInternalServerError, rpcErrorBody(-32000, "header not found"), 0), 2), post(relayEndRead), common.ErrorSourceClient, "NODE_INTERNAL_ERROR", 2, true},
 		{"JSON-RPC, 503 carrying -32005", httpRouter("ETH1", "jsonrpc", relayEndReply(http.StatusServiceUnavailable, rpcErrorBody(-32005, "limit exceeded"), 0), 2), post(relayEndRead), common.ErrorSourceClient, "NODE_SERVICE_UNAVAILABLE", 2, true},
-		{"JSON-RPC, 500 carrying -32700", httpRouter("ETH1", "jsonrpc", relayEndReply(http.StatusInternalServerError, rpcErrorBody(-32700, "parse error"), 0), 2), post(relayEndRead), common.ErrorSourceClient, "NODE_INTERNAL_ERROR", 2, true},
+		{"JSON-RPC, 500 carrying -32700", httpRouter("ETH1", "jsonrpc", relayEndReply(http.StatusInternalServerError, rpcErrorBody(-32700, "parse error"), 0), 2), post(relayEndRead), common.ErrorSourceClient, "NODE_PARSE_ERROR", 2, true},
+		// A caller's mistake in a 5xx's body decides whatever the status (retryVerdict): the sender ends
+		// the relay on it, and the attempt is filed by it, not by its text, "HTTP 500 Internal Server
+		// Error", whose row names the node's fault (MAG-6556). The body's own words name other faults.
+		{"JSON-RPC, 500 carrying -32602", httpRouter("ETH1", "jsonrpc", relayEndReply(http.StatusInternalServerError, rpcErrorBody(-32602, "invalid argument 0: connection reset by peer"), 0), 2), post(relayEndRead), common.ErrorSourceClient, "USER_INVALID_PARAMS", 1, true},
+		{"JSON-RPC, 500 carrying a revert under code 3", httpRouter("ETH1", "jsonrpc", relayEndReply(http.StatusInternalServerError, rpcErrorBody(3, "execution reverted: rate limit exceeded"), 0), 2), post(relayEndRead), common.ErrorSourceClient, "CHAIN_EXECUTION_REVERTED", 1, true},
 		// The sender's reply check files these NODE_MALFORMED_REPLY (MAG-5248): a 2xx that holds no
 		// reply to the request, and a batch reply short of the batch sent, which is not sent again. The
 		// short batch reply is still the node's, served to the client as a node error (956-8), so the
@@ -190,7 +200,7 @@ func TestErrorsTotal_EachFailedAttemptIsCountedOnce_MAG6003(t *testing.T) {
 		{"REST, refused connection", httpRouter("COSMOSHUB", "rest", nil, 1), get, common.ErrorSourceClient, "PROTOCOL_CONNECTION_REFUSED", 1, true},
 		{"GraphQL, 429", httpRouter("SUI", "graphql", relayEndReply(http.StatusTooManyRequests, "", 0), 1), post(`{"query":"{ chainIdentifier }"}`), common.ErrorSourceClient, "NODE_RATE_LIMITED", 1, true},
 		{"Tendermint RPC, 429", httpRouter("COSMOSHUB", "tendermintrpc", relayEndReply(http.StatusTooManyRequests, "", 0), 1), tendermint(tendermintStatus), common.ErrorSourceClient, "NODE_RATE_LIMITED", 1, true},
-		{"Tendermint RPC, 507", httpRouter("COSMOSHUB", "tendermintrpc", relayEndReply(507, "", 0), 1), tendermint(tendermintStatus), common.ErrorSourceClient, "UNKNOWN_ERROR", 1, true},
+		{"Tendermint RPC, 507", httpRouter("COSMOSHUB", "tendermintrpc", relayEndReply(507, "", 0), 1), tendermint(tendermintStatus), common.ErrorSourceClient, "NODE_UNLISTED_SERVER_ERROR", 1, true},
 		{"bitcoind, not-found inside a 500", httpRouter("BTC", "jsonrpc", relayEndReply(http.StatusInternalServerError, bitcoindTxNotFound, 0), 2), post(bitcoindGetRawTransaction), common.ErrorSourceClient, "CHAIN_TX_NOT_FOUND", 2, false},
 		{"gRPC, node's UNAVAILABLE", grpcRouter(codes.Unavailable, "node down", false), grpcCall, common.ErrorSourceClient, "NODE_SERVICE_UNAVAILABLE", 1, false},
 		{"gRPC, refused connection", grpcRouter(codes.OK, "", true), grpcCall, common.ErrorSourceClient, "PROTOCOL_CONTEXT_DEADLINE", 1, false},

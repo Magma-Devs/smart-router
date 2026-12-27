@@ -455,6 +455,9 @@ smartrouter config.yml --use-static-spec specs/
 ```bash
 --cache-be "127.0.0.1:7778"          # Enable caching
 --cache-max-entry-bytes 1048576      # Largest reply written to the cache (off by default)
+--additional-cache-metrics           # Record what the cache decided per request (off by default)
+--inflight-merge pod                 # One provider call for identical reads in flight together: pod, or store across router processes (off by default)
+--inflight-merge-wait 1s             # Longest a read waits for another request's answer
 --strategy balanced                   # Provider selection strategy
 --metrics-listen-address ":7779"     # Prometheus metrics
 --log_level debug                    # Log verbosity
@@ -465,6 +468,69 @@ but not written to the cache, on either backend: encoding a multi-MB entry costs
 the cache more than its rare hits save. 1 MiB fits Solana `getBlock` replies (1.6–7 MB, hit about
 16% of the time). On ETH and Base, `eth_getBlockReceipts` replies run up to and past 1 MiB, so a
 cap that low there cuts those entries; size the cap per chain from `smartrouter_cache_entry_bytes`.
+
+`--additional-cache-metrics` adds the series that say why a lookup was skipped, what a lookup found
+by kind of key, which looked-up requests another spelling of the same call would share a key with,
+what was written and why a reply was not, and on a RESP backend the bytes stored and the entry
+lifetimes: up to 94 series per method of a listener, and 7 per router
+([docs/METRICS.md](../../docs/METRICS.md#the-additional-cache-series)). It also adds the `cache`
+object to each request's `relay_end` event, which carries the same decisions for that request in up
+to 191 bytes ([docs/RELAY-END-EVENT.md](../../docs/RELAY-END-EVENT.md#cache)). Without it the
+router exports none of those series and writes no `cache` object.
+
+### In-flight merge (`--inflight-merge`)
+
+Identical reads that arrive while the first of them is still out to a provider each make their own
+provider call: the cache holds nothing for them until that first answer is written. With
+`--inflight-merge pod` the router sends one. The first read for a cache key leads; a read for the
+same key that no cache tier served waits for the leader's answer and is answered with it. Requests
+are identical when they have one cache key: the same request hash and the same block the entry is
+filed under, on one listener.
+
+| | |
+| --- | --- |
+| What can wait | A read on its first dispatch, where the cache lookup found nothing. A request the cache step skips takes no part: a write, a cross-validated request, one that carries `router-force-cache-refresh` or a node-steering directive, one whose answer is never cached. Nor does a read under a block tag the cache writes no entry for (`earliest`, `pending`, `safe`, `finalized`), a `latest` read while the router knows no tip, or a read steered to the upstream that took its caller's write (`--read-your-writes-window`). |
+| What a waiter is answered with | The entry the leader's cache write decided to store, or a reply that write refuses for its size alone (`--cache-max-entry-bytes`). The waiter gets it as a cache hit would hand it the stored entry: its own JSON-RPC `id`, the same headers, and only when the entry is not older than the block the waiter's caller has seen. Any other leader's answer (a node error, an empty result, an answer about an older block than the key's) is shared with nobody. |
+| How long it waits | Until the leader's answer, `--inflight-merge-wait` (1 s) or half the read's own attempt window, whichever comes first. Then it goes to a provider itself, and its hedge fires when it would have without the merge. A provider call older than that takes no new waiters. |
+| When a leader shares nothing | Its waiters go to a provider at once, and the key is not joined for 1 s, then 2 s, doubling to 30 s while it keeps ending with nothing; a shared answer resets it. Reads that poll for something that is not there yet lose one leader's time, not one per poll. |
+| Retries and hedges | Go to a provider. Only a request's first dispatch leads or waits. |
+
+It needs a primary cache (`--cache-be` or the `resp-cache` block), whose write decision is the rule
+for what may be shared: without one the flag merges nothing, and the router says so at startup. With
+a `cache-be` server that is down when the router starts, the flag merges nothing until the router
+has connected to it, and the startup line says that. With `pod` the merge is inside one router
+process; identical reads on two replicas each lead on their own.
+
+`--inflight-merge store` joins the replicas too. It includes `pod`, and needs the `resp-cache`
+block as the primary cache: on any other backend it runs as `pod`, and the router says so at
+startup; `config_effective` writes the flag's value, `store`, either way. The read that leads its
+key on its process takes a claim on the key in the store, in one call, before it goes to a provider.
+A read that leads on another process finds the claim held and waits for it instead of sending,
+within the same limit. When the holder's entry is written and its claim removed, the waiting read
+looks the entry up and is served it as a primary cache hit, and so are the reads waiting on it in
+its own process. Only a stored entry crosses processes: when the holder's reply is not stored, a
+reply over `--cache-max-entry-bytes` included, the claim says so and the waiting read goes to a
+provider. Every store failure does the same.
+[docs/RESP-CACHE.md](../../docs/RESP-CACHE.md#in-flight-merge-claims) has the claim's key, lifetime
+and cost. A router with one replica has nothing to join across processes and runs `pod`.
+
+A merged reply reads as a cache hit wherever a reply names its provider: `Router-Provider-Address:
+Cached`, `served_by` `Cached` on `relay_end`, `provider_address="Cached"` on the request counters.
+A reply served across processes is one, of the primary tier. What tells either apart is
+`smartrouter_inflight_merge_total{ending="served"}` by `layer`, the `merge` object on its
+`relay_end` ([docs/RELAY-END-EVENT.md](../../docs/RELAY-END-EVENT.md#merge)),
+`served_from="merged"` on `smartrouter_own_latency_milliseconds`, and under the `router-debug-relay`
+directive the `Router-Cache-Merge` reply header. [docs/METRICS.md](../../docs/METRICS.md#the-in-flight-merge)
+lists the endings, the reads the merge turned away and why
+(`smartrouter_inflight_merge_not_joined_total`), and the queries. The saving is the provider calls the waiters did not make; the
+cost is the wait of a request the leader ends up not answering, at most `--inflight-merge-wait`.
+
+`POST /debug/reset-all` and `POST /debug/reset-cache` empty the merge's table with the cache: no key
+stays held, and the next read for any key leads. A read already waiting is still answered by the
+leader it waits on. The table is part of the cache step, so the resets' `cleared` list names no key
+for it. With `store`, the flush the resets run takes the claims of every router process on the
+prefix with the entries: a read waiting on another process's claim sees it gone, finds no entry and
+goes to a provider. The other processes keep their own tables until they are reset themselves.
 
 ### Per-request time budget (`router-relay-timeout`)
 
@@ -561,7 +627,7 @@ One row per answer, oldest first:
 | `Method` | the request's api, named as `relay_end` names it: without its leading slash, capped at 256 characters, and `Default-REDACTED` for an unlisted api the request named by URL, whose name would be the caller's own path |
 | `ProviderAddress` | who answered |
 | `StatusCode` | the status the upstream answered with. A 5xx or 429 that failed the attempt keeps its status here. `0` means no status came back. On gRPC a call that succeeded reads `200`, and a node's error reads its gRPC status code, `1` to `16` |
-| `Outcome` | `success`, `node-error` or `protocol-error`: what the router made of the answer. `unread` means the answer arrived after the router had stopped reading for its reply: a write's other deliveries, or a cross-validation straggler (see `/debug/cross-validation-events` for those) |
+| `Outcome` | `success`, `node-error` or `protocol-error`: what the router made of the answer. A JSON-RPC 5xx whose body is a request or data answer, which counts as the same body inside a 200, is `node-error`, and keeps the 5xx's status. `unread` means the answer arrived after the router had stopped reading for its reply: a write's other deliveries, or a cross-validation straggler (see `/debug/cross-validation-events` for those) |
 
 A cache hit, the router's own health check and a subscription record nothing: a subscription is
 served by the subscription managers, not the relay processor. Without `request_id` the route lists

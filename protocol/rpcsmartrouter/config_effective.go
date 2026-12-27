@@ -39,6 +39,7 @@ const (
 // configFlagVisibility classifies every flag of the rpcsmartrouter command. A flag missing here is
 // written nowhere, and TestConfigEffective_EveryFlagIsClassified fails until it is classified.
 var configFlagVisibility = map[string]flagVisibility{
+	"additional-cache-metrics":                       flagWritten,
 	"allow-insecure-provider-dialing":                flagWritten,
 	"ban-duration-for-websocket-rate-limit-exceeded": flagWritten,
 	"batch-node-error-on-any":                        flagWritten,
@@ -68,6 +69,8 @@ var configFlagVisibility = map[string]flagVisibility{
 	"epoch-duration":                                 flagWritten,
 	"github-token":                                   flagWithheld,
 	"gitlab-token":                                   flagWithheld,
+	"inflight-merge":                                 flagWritten,
+	"inflight-merge-wait":                            flagWritten,
 	"limit-parallel-websocket-connections-per-ip":    flagWritten,
 	"limit-websocket-connection-idle-time":           flagWritten,
 	"log-format":                                     flagWritten,

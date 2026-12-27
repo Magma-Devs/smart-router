@@ -111,6 +111,11 @@ type EndpointMonitor struct {
 	// the url, so a repeated call for the same endpoint costs no spec lookup.
 	untracked map[string]map[string]struct{}
 
+	// slowPolled holds the WebSocket urls polled every WebSocketPollInterval, since another url of
+	// their provider reads the head (ws_poll.go). ReviewWebSocketPolls replaces the whole set; the
+	// trackers, the probe loop and the consensus tick read it without a lock.
+	slowPolled atomic.Pointer[map[string]struct{}]
+
 	// Per-endpoint observation records (MAG-2158 / Topic A): the side-effect-free
 	// telemetry the probing layer (Topic D) and the per-chain ChainState (Topic C)
 	// read. Written by the poll path (RecordPollObservation) and the relay-harvest
@@ -466,6 +471,8 @@ func NewEndpointMonitor(ctx context.Context, config EndpointChainTrackerConfig) 
 		utils.LogAttr("pollInterval", chaintracker.HealthyPollInterval(flatPollInterval)),
 		utils.LogAttr("flatPollInterval", flatPollInterval),
 		utils.LogAttr("overridden", pollDivisor != DefaultPollDivisor),
+		// The block time and divisor alone ask for a shorter interval than MinPollInterval.
+		utils.LogAttr("floored", float64(avgBlockTime)/pollDivisor < float64(MinPollInterval)),
 	)
 
 	return manager
@@ -625,6 +632,8 @@ func (m *EndpointMonitor) GetOrCreateTracker(
 		// tracker's only cadence: the global tracker that once ran an adaptive one went with
 		// MAG-2160 / Topic C, and the adaptive scheduler itself with MAG-4398.
 		FlatPollInterval: m.flatPollInterval,
+		// A WebSocket url beside a url that reads the head is polled more slowly (ws_poll.go).
+		PollIntervalFloor: func() time.Duration { return m.pollIntervalFloor(endpointURL) },
 		// Rate-limit hold-off keys: the relay path's provider name (read only) and this url,
 		// which the tracker's own 429s are recorded under (MAG-4165).
 		RateLimitProvider: holdoff.ProviderKey(m.chainID, m.apiInterface, providerName),

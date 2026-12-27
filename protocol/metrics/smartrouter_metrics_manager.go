@@ -75,6 +75,7 @@ type SmartRouterMetricsManager struct {
 	routerOwnLatency          *prometheus.HistogramVec // smartrouter_own_latency_milliseconds {spec, apiInterface, served_from}
 	requestSize               *prometheus.HistogramVec // smartrouter_request_size_bytes {spec, apiInterface}
 	replySize                 *prometheus.HistogramVec // smartrouter_reply_size_bytes {spec, apiInterface}
+	servedLag                 *prometheus.HistogramVec // smartrouter_served_lag_blocks {spec, apiInterface, endpoint_id}
 	requestBytes              *prometheus.CounterVec   // smartrouter_request_bytes_total {spec, apiInterface, method}
 	replyBytes                *prometheus.CounterVec   // smartrouter_reply_bytes_total {spec, apiInterface, method}
 
@@ -133,8 +134,22 @@ type SmartRouterMetricsManager struct {
 	cacheFailedTotalMetric   *prometheus.CounterVec   // smartrouter_cache_failed_total {…, outcome=miss|error|timeout}
 	cacheLatencyHistogram    *prometheus.HistogramVec // smartrouter_cache_latency_milliseconds — observed on EVERY attempted lookup
 	// Cache writes (labels: spec, apiInterface, method; skipped adds reason)
-	cacheWriteSkippedTotalMetric *prometheus.CounterVec   // smartrouter_cache_write_skipped_total {…, reason=size}
+	cacheWriteSkippedTotalMetric *prometheus.CounterVec   // smartrouter_cache_write_skipped_total {…, reason}
 	cacheEntryBytesHistogram     *prometheus.HistogramVec // smartrouter_cache_entry_bytes — body size of every entry handed to the backend
+	cacheWritesTotalMetric       *prometheus.CounterVec   // smartrouter_cache_writes_total {…, key, store}
+	// Cache lookups in detail (labels: spec, apiInterface, method, and the one each names)
+	cacheLookupBypassedTotalMetric *prometheus.CounterVec // smartrouter_cache_lookup_bypassed_total {…, reason}
+	cacheLookupResultsTotalMetric  *prometheus.CounterVec // smartrouter_cache_lookup_results_total {…, key, result}
+	cacheMissesInFlightTotalMetric *prometheus.CounterVec // smartrouter_cache_misses_in_flight_total
+	cacheLookupSpellingsMetric     *prometheus.CounterVec // smartrouter_cache_lookup_spellings_total {…, spelling}
+	additionalCacheMetrics         bool                   // --additional-cache-metrics: the five families above are registered, and write_skipped counts every reason
+
+	// The in-flight merge (--inflight-merge): the requests that waited for another request's answer
+	inflightMergeTotalMetric *prometheus.CounterVec   // smartrouter_inflight_merge_total {spec, apiInterface, method, layer, ending}
+	inflightMergeWaitMetric  *prometheus.HistogramVec // smartrouter_inflight_merge_wait_milliseconds {spec, apiInterface, layer, ending}
+	// The requests that came to the merge and neither led nor waited.
+	inflightMergeNotJoinedMetric *prometheus.CounterVec   // smartrouter_inflight_merge_not_joined_total {spec, apiInterface, method, layer, reason}
+	inflightMergeClaimMetric     *prometheus.HistogramVec // smartrouter_inflight_merge_claim_milliseconds {spec, apiInterface, result}
 
 	// CSM state-store size gauges (labels: spec, apiInterface). Expose otherwise
 	// black-box internal state so integration tests can verify /debug/reset-all
@@ -150,6 +165,7 @@ type SmartRouterMetricsManager struct {
 	specErrorsSectionDropped       *prometheus.CounterVec // smartrouter_spec_errors_section_dropped_total
 	specWriteRows                  *prometheus.GaugeVec   // smartrouter_spec_write_rows
 	specSourceInfo                 *prometheus.GaugeVec   // smartrouter_spec_source_info
+	specRowsMayAct                 prometheus.Gauge       // smartrouter_spec_rows_may_act
 	specSourceFallback             *prometheus.GaugeVec   // smartrouter_spec_source_fallback
 	specSourceFallbackTotal        *prometheus.CounterVec // smartrouter_spec_source_fallback_total
 	providerVerificationFailed     *prometheus.GaugeVec   // smartrouter_provider_verification_failed
@@ -256,6 +272,9 @@ type SmartRouterMetricsManagerOptions struct {
 	// Registerer, when set, is where the collectors are registered instead of Registry: the
 	// telemetry catalog passes one that records each collector it is given.
 	Registerer prometheus.Registerer
+	// AdditionalCacheMetrics is --additional-cache-metrics. Off, the manager registers none of the
+	// families that flag adds and smartrouter_cache_write_skipped_total counts reason=size alone.
+	AdditionalCacheMetrics bool
 }
 
 // NewSmartRouterMetricsManager creates a new SmartRouterMetricsManager instance
@@ -527,7 +546,7 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 
 	m.routerOwnLatency = registerOrReuse(registerer, prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "smartrouter_own_latency_milliseconds",
-		Help:    "The part of each client request's time that is the router's own in milliseconds: its time without the time at least one provider was being waited on. By what served the reply: provider, cache, or none when no reply was served.",
+		Help:    "The part of each client request's time that is the router's own in milliseconds: its time without the time at least one provider was being waited on. By what served the reply: provider, cache, merged for another request's answer the request waited for, or none when no reply was served.",
 		Buckets: ownLatencyBuckets,
 	}, []string{"spec", "apiInterface", "served_from"}))
 
@@ -543,6 +562,11 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 		Help:    "Body size in bytes of each reply served to a client request, from a provider or the cache, before it is compressed for the client.",
 		Buckets: messageBytesBuckets,
 	}, sizeLabels))
+	m.servedLag = registerOrReuse(registerer, prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "smartrouter_served_lag_blocks",
+		Help:    "Blocks between the chain head the router knew and the block of each provider reply served to a client request for the chain's latest block. 0 is a reply at or ahead of the router's head. A cache hit, a reply about a historical block and the Solana family are not observed.",
+		Buckets: servedLagBuckets,
+	}, endpointLabels))
 	m.requestBytes = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "smartrouter_request_bytes_total",
 		Help: "Bytes of client request bodies, by method: the sum of smartrouter_request_size_bytes, split by method.",
@@ -840,12 +864,16 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 	}, []string{"chain_id", "reason"}), PanicOnRegisterFailure, AliasSpec)
 	m.specWriteRows = registerOrReuse(registerer, prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "smartrouter_spec_write_rows",
-		Help: "1 where the chain's write rows have shipped and act: the spec error rows stage is all (--spec-error-rows-stage), the chain's policy comes from the specs the router's image bundles, and the chain's own write_rows names the interface (PRD §2.1, §9; MAG-5609). write_rows is never inherited, so a child of a declaring chain reads 0. The chain's unknown-write alert reads it. Written at boot for every chain and interface, 0 included.",
+		Help: "1 where the chain's write rows have shipped and act: the spec error rows stage is all (--spec-error-rows-stage), every spec source the router loaded is pinned (smartrouter_spec_rows_may_act), and the chain's own write_rows names the interface (PRD §2.1, §9; MAG-5609). write_rows is never inherited, so a child of a declaring chain reads 0. The chain's unknown-write alert reads it. Written at boot for every chain and interface, 0 included.",
 	}, []string{"spec", "apiInterface"}))
 	m.specSourceInfo = registerOrReuse(registerer, prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "smartrouter_spec_source_info",
-		Help: "1 for each spec source the router loaded at boot, as state since boot (PRD §6, MAG-5601). kind=bundled: the lava-specs commit the router's image bundles, which it boots on with no --use-static-spec and whose error rows it always uses. kind=url: a GitHub or GitLab repository given with --use-static-spec, loaded over the bundle for its api definitions; kind=folder: a folder or file given the same way. commit: the bundle's SPEC_COMMIT, the commit a repository archive names, or unknown (a folder without SPEC_COMMIT, a repository the listing API served). A source that failed is not named: smartrouter_spec_source_fallback says so, and the bundle is.",
+		Help: "1 for each spec source the router loaded at boot, as state since boot (PRD §6, MAG-5601). kind=bundled: a lava-specs folder a deployment mounts at --bundled-spec-dir (the released image carries none), which the router boots on with no --use-static-spec and whose errors sections win over a source's. kind=url: a GitHub or GitLab repository given with --use-static-spec, loaded over the bundle for its api definitions where there is one; kind=folder: a folder or file given the same way. commit: the bundle's SPEC_COMMIT, the commit a repository archive names, or unknown (a folder without SPEC_COMMIT, a repository the listing API served). A source that failed is not named: smartrouter_spec_source_fallback says so, and the bundle is.",
 	}, []string{"kind", "source", "commit"}))
+	m.specRowsMayAct = registerOrReuse(registerer, prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "smartrouter_spec_rows_may_act",
+		Help: "1 when the chains' spec error rows may act at the stage --spec-error-rows-stage names, 0 when they are counted and never used at any stage, as state since boot (PRD §5.4, MAG-5609). 1: every spec source the router loaded is pinned: a github.com/magma-devs/lava-specs URL whose ref is a full commit (tree/<40 or 64 hex>/), or a folder whose SPEC_COMMIT names a commit (a folder mounted at --bundled-spec-dir included). A branch, a tag, an abbreviated commit, another repository (a fork included) and a folder without SPEC_COMMIT are not pinned. The router reads the ref from the URL only: that lava-specs main holds the commit is checked where the deployment pins it. The log line \"Spec source loaded\" names each source with pinned. Written once, before the first scrape.",
+	}))
 	m.specSourceFallback = registerOrReuse(registerer, prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "smartrouter_spec_source_fallback",
 		Help: "1 while the --use-static-spec sources failed as a whole and the router runs on its bundled specs for every chain, 0 otherwise, per reason, as state since boot (PRD §5.6, MAG-5601). reason=host_unreachable: no answer from the host, a status other than 404, a download cut off partway, or a local path the router may not read. reason=ref_not_found: a 404, or a local path that does not exist. reason=not_archive: what the host served is no archive. reason=no_spec_parsed: nothing in the source parsed. Written at boot for every reason, 0 included, so an alert reads the value. The log line \"Spec source failed\" names the source and the cause. Non-zero means the source is wrong or down: fix it and restart.",
@@ -973,8 +1001,51 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 	cacheWriteLabels := []string{"spec", "apiInterface", "method"}
 	m.cacheWriteSkippedTotalMetric = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "smartrouter_cache_write_skipped_total",
-		Help: "Replies the router served but did not write to its cache, by reason. reason=size: the reply body exceeded --cache-max-entry-bytes.",
+		Help: "Replies the router decided not to write to its cache, by reason (docs/METRICS.md#cache lists every value). reason=size, a reply body over --cache-max-entry-bytes, is always counted. The other reasons are counted with --additional-cache-metrics, one per write decision: each reply a provider gave without a relay error, a node error inside a normal reply included, outside cross-validation; a cross-validated request's winner; and each secondary-tier hit copied to the primary. With smartrouter_cache_writes_total it then counts every decision.",
 	}, append(append([]string{}, cacheWriteLabels...), "reason")))
+	// These five families exist only with --additional-cache-metrics: their fields stay nil
+	// without it, and their recorders return before they read a label.
+	m.additionalCacheMetrics = options.AdditionalCacheMetrics
+	if m.additionalCacheMetrics {
+		m.cacheWritesTotalMetric = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "smartrouter_cache_writes_total",
+			Help: "Replies the router handed to its cache backend for writing, by the kind of key (identity|final_block|recent_block|latest|tag) and the store (finalized|non_finalized), which decides the entry's lifetime, except a block trace by hash, held for two minutes in the non-finalized store. Counted when the write is issued, whatever the backend then answers.",
+		}, append(append([]string{}, cacheWriteLabels...), "key", "store")))
+		m.cacheLookupBypassedTotalMetric = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "smartrouter_cache_lookup_bypassed_total",
+			Help: "Batches of a client request for which a cache tier was active and none was asked, by reason (cross_validation|stateful|node_bound|never_cache|force_refresh|node_steering|cached_error_retry|no_block|key_error). A batch is one attempt to serve the request, counted before a provider is chosen for it, so it may end in no send: the first, each retry and each hedge; a write's broadcast and a cross-validated round are one batch each. smartrouter_cache_requests_total counts none of them.",
+		}, append(append([]string{}, cacheWriteLabels...), "reason")))
+		m.cacheLookupResultsTotalMetric = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "smartrouter_cache_lookup_results_total",
+			Help: "Lookups on the primary cache tier, by the kind of key they used (identity|final_block|recent_block|latest|tag) and what they found (hit|not_found|stale|hash_mismatch|miss|passed_over|unusable|error|timeout). Sums to smartrouter_cache_requests_total{cache_tier=\"primary\"}.",
+		}, append(append([]string{}, cacheWriteLabels...), "key", "result")))
+		m.cacheMissesInFlightTotalMetric = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "smartrouter_cache_misses_in_flight_total",
+			Help: "Client requests that no cache tier served, the primary and then the secondary where one is active, while another such request for the same cache key had not ended on this router. Once per client request.",
+		}, cacheWriteLabels))
+		m.cacheLookupSpellingsMetric = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "smartrouter_cache_lookup_spellings_total",
+			Help: "Lookups on the primary cache tier whose request is written a way another client writes differently, by the spelling it holds (evm_hex_case|jsonrpc_empty_params|rest_query|evm_hex_prefix|evm_hex_leading_zero|jsonrpc_null_params|json_string_escape). A lookup is counted once under each spelling its request holds, and under none when it holds none. Counting changes no key.",
+		}, append(append([]string{}, cacheWriteLabels...), "spelling")))
+	}
+	m.inflightMergeTotalMetric = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "smartrouter_inflight_merge_total",
+		Help: "Client requests that waited for another request's answer to the same cache key instead of going to a provider at once (--inflight-merge), by where the other request was (layer: " + strings.Join(common.CacheMergeLayers, "|") + ") and how the wait ended (ending: " + strings.Join(common.CacheMergeEndings, "|") + "). Only ending=served was answered without a provider call of its own. Once per client request.",
+	}, append(append([]string{}, cacheWriteLabels...), "layer", "ending")))
+	m.inflightMergeWaitMetric = registerOrReuse(registerer, prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "smartrouter_inflight_merge_wait_milliseconds",
+		Help:    "How long each request counted by smartrouter_inflight_merge_total waited, in milliseconds, by the same layer and ending.",
+		Buckets: inflightMergeWaitBuckets,
+	}, []string{"spec", "apiInterface", "layer", "ending"}))
+	m.inflightMergeNotJoinedMetric = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "smartrouter_inflight_merge_not_joined_total",
+		Help: "Client requests that came to the in-flight merge (--inflight-merge) and neither led their cache key nor waited on it, so they went to a provider unmerged, by layer (" + strings.Join(common.CacheMergeLayers, "|") + ") and reason (" + strings.Join(common.CacheMergeNotJoinedReasons, "|") + "). Once per client request.",
+	}, append(append([]string{}, cacheWriteLabels...), "layer", "reason")))
+	m.inflightMergeClaimMetric = registerOrReuse(registerer, prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "smartrouter_inflight_merge_claim_milliseconds",
+		Help:    "How long the call took that takes the in-flight merge's claim on a cache key in the RESP store (--inflight-merge store), in milliseconds, by result (" + strings.Join(common.CacheMergeClaimResults, "|") + "). On the path of each cache miss that is the first for its key on this router. A call the backend's breaker skipped is not observed.",
+		Buckets: inflightMergeClaimBuckets,
+	}, []string{"spec", "apiInterface", "result"}))
 	m.cacheEntryBytesHistogram = registerOrReuse(registerer, prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "smartrouter_cache_entry_bytes",
 		Help:    "Body size in bytes of every reply the router hands to its cache backend for writing, before the backend encodes it.",
@@ -1629,7 +1700,9 @@ func (m *SmartRouterMetricsManager) RecordRouterEndToEndLatency(spec, apiInterfa
 const (
 	ServedFromProvider = "provider"
 	ServedFromCache    = "cache"
-	ServedFromNone     = "none"
+	// Another request's answer to the same cache key, which this request waited for (--inflight-merge).
+	ServedFromMerged = "merged"
+	ServedFromNone   = "none"
 )
 
 // RecordOwnLatency observes the router's own part of one client request's time.
@@ -1638,6 +1711,15 @@ func (m *SmartRouterMetricsManager) RecordOwnLatency(spec, apiInterface, servedF
 		return
 	}
 	observeHistogram(m.routerOwnLatency, milliseconds(max(own, 0)), spec, apiInterface, servedFrom)
+}
+
+// RecordServedLag observes how many blocks behind the router's chain head the reply endpointID
+// served to one client request for the chain's latest block was. A reply ahead of the head is 0.
+func (m *SmartRouterMetricsManager) RecordServedLag(spec, apiInterface, endpointID string, blocks int64) {
+	if m == nil {
+		return
+	}
+	observeHistogram(m.servedLag, float64(max(blocks, 0)), spec, apiInterface, endpointID)
 }
 
 // RecordRequestSize records how large one client request's body is, and its reply's. A negative
@@ -1991,12 +2073,87 @@ func (m *SmartRouterMetricsManager) RecordExtensionUnavailable(chainId, apiInter
 }
 
 // RecordCacheWriteSkipped counts a reply the router served but chose not to write to its
-// cache; reason is the closed CacheWriteSkipReason* enum.
+// cache; reason is the closed common.CacheWriteSkip* enum. Without --additional-cache-metrics it
+// counts reason=size alone.
 func (m *SmartRouterMetricsManager) RecordCacheWriteSkipped(chainId, apiInterface, method, reason string) {
-	if m == nil {
+	if m == nil || (!m.additionalCacheMetrics && reason != common.CacheWriteSkipSize) {
 		return
 	}
 	incCounter(m.cacheWriteSkippedTotalMetric, chainId, apiInterface, m.normalizeMethodLabelFor(chainId, apiInterface, method), reason)
+}
+
+// RecordCacheWrite counts a reply handed to the cache backend; key is the closed common.CacheKey*
+// enum and store the closed common.CacheStore* enum.
+func (m *SmartRouterMetricsManager) RecordCacheWrite(chainId, apiInterface, method, key, store string) {
+	if m == nil || !m.additionalCacheMetrics {
+		return
+	}
+	incCounter(m.cacheWritesTotalMetric, chainId, apiInterface, m.normalizeMethodLabelFor(chainId, apiInterface, method), key, store)
+}
+
+// RecordCacheLookupBypassed counts a batch of a request for which a cache tier was active and none
+// was asked; reason is the closed common.CacheBypass* enum.
+func (m *SmartRouterMetricsManager) RecordCacheLookupBypassed(chainId, apiInterface, method, reason string) {
+	if m == nil || !m.additionalCacheMetrics {
+		return
+	}
+	incCounter(m.cacheLookupBypassedTotalMetric, chainId, apiInterface, m.normalizeMethodLabelFor(chainId, apiInterface, method), reason)
+}
+
+// RecordCacheLookupResult counts a primary lookup by the kind of key it used and what it found, the
+// closed common.CacheKey* and common.CacheLookup* enums. It is called beside RecordCacheResult for
+// the primary tier, once each, so the two families count the same lookups.
+func (m *SmartRouterMetricsManager) RecordCacheLookupResult(chainId, apiInterface, method, key, result string) {
+	if m == nil || !m.additionalCacheMetrics {
+		return
+	}
+	incCounter(m.cacheLookupResultsTotalMetric, chainId, apiInterface, m.normalizeMethodLabelFor(chainId, apiInterface, method), key, result)
+}
+
+// RecordCacheMissInFlight counts a client request that no cache tier served while another such
+// request for the same key had not ended.
+func (m *SmartRouterMetricsManager) RecordCacheMissInFlight(chainId, apiInterface, method string) {
+	if m == nil || !m.additionalCacheMetrics {
+		return
+	}
+	incCounter(m.cacheMissesInFlightTotalMetric, chainId, apiInterface, m.normalizeMethodLabelFor(chainId, apiInterface, method))
+}
+
+// RecordCacheLookupSpelling counts a primary lookup whose request is written in a way that gives
+// it a cache key of its own; spelling is the closed common.CacheSpelling* enum. It is called
+// after RecordCacheLookupResult for the same lookup, once for each spelling the request holds.
+func (m *SmartRouterMetricsManager) RecordCacheLookupSpelling(chainId, apiInterface, method, spelling string) {
+	if m == nil || !m.additionalCacheMetrics {
+		return
+	}
+	incCounter(m.cacheLookupSpellingsMetric, chainId, apiInterface, m.normalizeMethodLabelFor(chainId, apiInterface, method), spelling)
+}
+
+// RecordInflightMerge counts a client request that waited for another request's answer to its cache
+// key, and observes the wait.
+func (m *SmartRouterMetricsManager) RecordInflightMerge(chainId, apiInterface, method, layer, ending string, wait time.Duration) {
+	if m == nil {
+		return
+	}
+	incCounter(m.inflightMergeTotalMetric, chainId, apiInterface, m.normalizeMethodLabelFor(chainId, apiInterface, method), layer, ending)
+	observeHistogram(m.inflightMergeWaitMetric, milliseconds(max(wait, 0)), chainId, apiInterface, layer, ending)
+}
+
+// RecordInflightMergeNotJoined counts a client request that came to the in-flight merge and neither
+// led its cache key nor waited on it.
+func (m *SmartRouterMetricsManager) RecordInflightMergeNotJoined(chainId, apiInterface, method, layer, reason string) {
+	if m == nil {
+		return
+	}
+	incCounter(m.inflightMergeNotJoinedMetric, chainId, apiInterface, m.normalizeMethodLabelFor(chainId, apiInterface, method), layer, reason)
+}
+
+// RecordInflightMergeClaim observes one call that takes a claim in the cache store, by what it found.
+func (m *SmartRouterMetricsManager) RecordInflightMergeClaim(chainId, apiInterface, result string, took time.Duration) {
+	if m == nil {
+		return
+	}
+	observeHistogram(m.inflightMergeClaimMetric, milliseconds(max(took, 0)), chainId, apiInterface, result)
 }
 
 // RecordCacheEntryWritten observes the body size of a reply handed to the cache backend.
@@ -2310,6 +2467,19 @@ func (m *SmartRouterMetricsManager) SetSpecSourceInfo(kind, source, commit strin
 		return
 	}
 	setGauge(m.specSourceInfo, 1, kind, source, commit)
+}
+
+// SetSpecRowsMayAct publishes whether the chains' spec rows may act at the switch's stage (PRD §5.4,
+// MAG-5609): smartrouter_spec_rows_may_act = 1 when every spec source is pinned, 0 otherwise.
+func (m *SmartRouterMetricsManager) SetSpecRowsMayAct(mayAct bool) {
+	if m == nil || m.specRowsMayAct == nil {
+		return
+	}
+	value := 0.0
+	if mayAct {
+		value = 1
+	}
+	m.specRowsMayAct.Set(value)
 }
 
 // SetSpecSourceFallback publishes whether the spec sources failed as a whole (PRD §5.6, MAG-5601):

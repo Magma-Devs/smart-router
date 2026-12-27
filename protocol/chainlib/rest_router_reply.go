@@ -78,6 +78,22 @@ var restFailedRelay = failedRelayShape{routerReply: restFailedRelayReply}
 // cannot read (an invalid percent-escape). The listener refuses it with 400 and REQUEST_REFUSED.
 var ErrRESTRequestPathUnreadable = errors.New("the request path cannot be read")
 
+// ErrRequestPathAmbiguous is a REST request, or a Tendermint RPC GET, whose decoded path has a segment
+// the router does not read as one path (common.AmbiguousRequestPath): a backslash, or a segment that is
+// "." or ".." only once its ";" parameters are dropped or once it is decoded one more time. The parser
+// wraps it in ErrRESTRequestPathUnreadable, so the listener refuses it as it refuses any path it cannot
+// read: 400, REQUEST_REFUSED, before any provider is asked.
+var ErrRequestPathAmbiguous = errors.New("the request path has a segment the router does not read as one path")
+
+// requestPathRefusal is the error a parser returns for a decoded request path the router refuses, or
+// nil when the path is read as it is.
+func requestPathRefusal(path string) error {
+	if common.AmbiguousRequestPath(path) {
+		return fmt.Errorf("%w: %w", ErrRESTRequestPathUnreadable, ErrRequestPathAmbiguous)
+	}
+	return nil
+}
+
 // ErrRESTSpecServesNothing is a REST request to a router whose spec has no enabled REST collection:
 // the chain's spec, or every REST collection in it, is switched off, so no request is relayed and no
 // method could go in an Allow. That is the router's configuration, not the caller's request: the

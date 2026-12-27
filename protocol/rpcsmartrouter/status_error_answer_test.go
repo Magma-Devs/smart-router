@@ -37,6 +37,7 @@ func bitcoindError(code int, message string) string {
 // The requests MAG-5674's replies answer, and the replies, as bitcoind sends them.
 const (
 	sendUndecodableTx   = `{"jsonrpc":"1.0","id":1,"method":"sendrawtransaction","params":["00"]}`
+	decodeUndecodableTx = `{"jsonrpc":"1.0","id":1,"method":"decoderawtransaction","params":["00"]}`
 	getBlockHashOfText  = `{"jsonrpc":"1.0","id":1,"method":"getblockhash","params":["abc"]}`
 	verifyMessageBadKey = `{"jsonrpc":"1.0","id":1,"method":"verifymessage","params":["not-an-address","c2ln","msg"]}`
 	getBlockHeaderBad   = `{"jsonrpc":"1.0","id":1,"method":"getblockheader","params":["00",true]}`
@@ -95,13 +96,15 @@ func TestAnswerInsideStatusError(t *testing.T) {
 		{"no error", btc, nil, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, status := answerInsideStatusError(tc.err, common.FamilyScope(tc.family))
+			released, status := answerInsideStatusError(tc.err, common.FamilyScope(tc.family))
 			if tc.want == nil {
-				require.Nil(t, got)
+				require.Nil(t, released)
 				require.Zero(t, status)
 				return
 			}
-			require.NotNil(t, got)
+			require.NotNil(t, released)
+			require.Same(t, healthVerdictIn(tc.err, common.FamilyScope(tc.family), common.TransportJsonRPC), released.Verdict, "the body's verdict")
+			got := released.Result
 			var httpErr *routersession.HTTPStatusError
 			require.True(t, errors.As(tc.err, &httpErr))
 			require.Equal(t, httpErr.StatusCode, status, "the 5xx's own status, for the release's reason")
@@ -362,6 +365,187 @@ func TestAStatusErrorAnswerScoresAsTheSameAnswerInsideA2xx(t *testing.T) {
 			require.Equal(t, tc.want, inside5xx, "inside a %d", status)
 			require.Equal(t, inside200, inside5xx, "the same reply scores the same inside a 200 and a %d", status)
 		})
+	}
+}
+
+// Requests and replies on chains other than Bitcoin, as their nodes send them.
+const (
+	ethGetLogsWideRange   = `{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x1","toBlock":"0x989680"}]}`
+	ethTooManyLogs        = `{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"query returned more than 10000 results"}}`
+	ethSendRawTx          = `{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0x02f86c0180843b9aca00825208940000000000000000000000000000000000000001880de0b6b3a764000080c0"]}`
+	ethTxPoolFull         = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"txpool is full"}}`
+	cometBFTBroadcastTx   = `{"jsonrpc":"2.0","id":1,"method":"broadcast_tx_sync","params":{"tx":"AQID"}}`
+	cometBFTCommitTx      = `{"jsonrpc":"2.0","id":1,"method":"broadcast_tx_commit","params":{"tx":"AQID"}}`
+	cometBFTMempoolFull   = `mempool is full: number of txs 5000 (max: 5000), total txs bytes 1048576 (max: 1073741824)`
+	cometBFTCommitTimeout = `timed out waiting for tx to be included in a block`
+	// CometBFT's broadcast_tx_commit refuses with the WebSocket subscribe's words before it sends
+	// the transaction.
+	cometBFTClientSubscriptionLimit = `max_subscriptions_per_client 5 reached`
+)
+
+// A 5xx whose body is a request or data answer counts as the same reply inside a 200
+// does, through the real relay loop: each attempt counts as served in the per-endpoint attempt
+// series (smartrouter_requests_success_total, rpc_endpoint_total_relays_serviced) and none as
+// failed, and the node-error count (smartrouter_node_errors_total and the router's own tally) moves
+// as it does for the 200: by one per attempt, and not at all for the caller's mistake.
+func TestAStatusErrorAnswerCountsAsTheSameAnswerInsideA2xx(t *testing.T) {
+	rand.InitRandomSeed()
+	for _, tc := range []struct {
+		name    string
+		chainID string // BTC when empty
+		request string
+		status  int // the 5xx the reply comes inside; 500 when zero
+		reply   string
+	}{
+		{name: "a raw transaction that does not decode (-22)", request: decodeUndecodableTx, reply: txDecodeFailed},
+		{name: "a write that does not decode (-22)", request: sendUndecodableTx, reply: txDecodeFailed},
+		{name: "a parameter of the wrong type (-3)", request: getBlockHashOfText, reply: stringNotNumber},
+		{name: "an invalid address (-5)", request: verifyMessageBadKey, reply: invalidAddress},
+		{name: "no transaction index (-5)", request: bitcoindGetRawTransaction, reply: bitcoindNoTxIndex},
+		{name: "a height past the tip (-8)", request: bitcoindGetBlockHashNegated, reply: bitcoindHeightOutOfRange},
+		{name: "invalid params (-32602)", request: getBlockHeaderBad, reply: invalidParams},
+		{name: "a method this node lacks (-32601)", request: getBlockHash, reply: bitcoindError(-32601, "Method not found")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chainID, status := tc.chainID, tc.status
+			if chainID == "" {
+				chainID = "BTC"
+			}
+			if status == 0 {
+				status = http.StatusInternalServerError
+			}
+			in5xx := countAttempts(t, chainID, spectypes.APIInterfaceJsonRPC, tc.request, status, tc.reply)
+			in200 := countAttempts(t, chainID, spectypes.APIInterfaceJsonRPC, tc.request, http.StatusOK, tc.reply)
+
+			require.Positive(t, in5xx.hits)
+			require.Equal(t, float64(in5xx.hits), in5xx.served, "inside a %d, each attempt counts as served", status)
+			require.Zero(t, in5xx.failed, "inside a %d, no attempt counts as failed", status)
+			require.Equal(t, in200, in5xx, "every count moves the same inside a 200 and a %d", status)
+		})
+	}
+}
+
+// The other side: a 5xx whose body is the node's fault, or an answer that is not about the request
+// or the data it names, counts as before: each attempt counts as failed, none as served, and none
+// as a node error. That holds for the node out of capacity or timed out, for the node refusing the
+// router, for the node's own state, and for a verdict that cannot tell which it is, such as the
+// -32005 every non-Solana chain reads as NODE_LIMIT_EXCEEDED whatever its text.
+func TestAStatusErrorThatIsNotARequestOrDataAnswerCountsAsBefore(t *testing.T) {
+	rand.InitRandomSeed()
+	for _, tc := range []struct {
+		name         string
+		chainID      string // BTC when empty
+		apiInterface string // JSON-RPC when empty
+		request      string // getblockhash when empty
+		status       int
+		reply        string
+		// servedInside200: the same reply inside a 200 counts each attempt as served and as a node
+		// error.
+		servedInside200 bool
+	}{
+		{name: "an internal error (-32603)", status: http.StatusInternalServerError, reply: bitcoindInternalErr},
+		{name: "a node still warming up (-28)", status: http.StatusInternalServerError, reply: bitcoindError(-28, "Loading block index...")},
+		{name: "a code no row knows", status: http.StatusInternalServerError, reply: bitcoindError(-12345, "something undocumented")},
+		{name: "a rate limit inside a 503 (-32090)", status: http.StatusServiceUnavailable, reply: rateLimit},
+		{name: "a request limit reached inside a 503 (-32007)", status: http.StatusServiceUnavailable, reply: bitcoindError(-32007, "100/second request limit reached")},
+		{name: "a request timeout inside a 504 (-32002)", status: http.StatusGatewayTimeout, reply: bitcoindError(-32002, "request timed out")},
+		{name: "a full txpool inside a 503", chainID: "ETH1", request: ethSendRawTx, status: http.StatusServiceUnavailable, reply: ethTxPoolFull},
+		{
+			name: "a full CometBFT mempool inside a 500", chainID: "COSMOSHUB", apiInterface: spectypes.APIInterfaceTendermintRPC,
+			request: cometBFTBroadcastTx, status: http.StatusInternalServerError, reply: cometBFTInternalError(cometBFTMempoolFull),
+		},
+		{
+			name: "a CometBFT commit timeout inside a 500", chainID: "COSMOSHUB", apiInterface: spectypes.APIInterfaceTendermintRPC,
+			request: cometBFTCommitTx, status: http.StatusInternalServerError, reply: cometBFTInternalError(cometBFTCommitTimeout),
+		},
+		{
+			name: "a CometBFT client's subscription limit inside a 500", chainID: "COSMOSHUB", apiInterface: spectypes.APIInterfaceTendermintRPC,
+			request: cometBFTCommitTx, status: http.StatusInternalServerError, reply: cometBFTInternalError(cometBFTClientSubscriptionLimit),
+		},
+		{name: "the node's own wallet without the funds (-6)", status: http.StatusInternalServerError, reply: bitcoindError(-6, "Insufficient funds")},
+		{
+			name: "an eth_getLogs range over the node's limit (-32005) inside a 503", chainID: "ETH1", request: ethGetLogsWideRange,
+			status: http.StatusServiceUnavailable, reply: ethTooManyLogs, servedInside200: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chainID, apiInterface, request := tc.chainID, tc.apiInterface, tc.request
+			if chainID == "" {
+				chainID = "BTC"
+			}
+			if apiInterface == "" {
+				apiInterface = spectypes.APIInterfaceJsonRPC
+			}
+			if request == "" {
+				request = getBlockHash
+			}
+			got := countAttempts(t, chainID, apiInterface, request, tc.status, tc.reply)
+
+			require.Positive(t, got.hits)
+			require.Equal(t, attemptCount{hits: got.hits, failed: float64(got.hits)}, got,
+				"each attempt counts as failed, none as served, and no node error")
+			if tc.servedInside200 {
+				in200 := countAttempts(t, chainID, apiInterface, request, http.StatusOK, tc.reply)
+				require.Positive(t, in200.hits)
+				require.Equal(t, [5]float64{1, 0, 1, 1, 1}, in200.perAttempt(),
+					"inside a 200, each attempt counts as served and as a node error")
+			}
+		})
+	}
+}
+
+// attemptCount is what one request moved on a fresh router whose three providers all answer alike.
+type attemptCount struct {
+	hits       int64   // requests the providers got
+	served     float64 // smartrouter_requests_success_total
+	failed     float64 // smartrouter_requests_failed_total
+	serviced   float64 // rpc_endpoint_total_relays_serviced
+	nodeErrors float64 // smartrouter_node_errors_total
+	tallied    uint64  // node errors on the router's own tally
+}
+
+// perAttempt is each count divided by the attempts.
+func (c attemptCount) perAttempt() [5]float64 {
+	hits := float64(c.hits)
+	return [5]float64{c.served / hits, c.failed / hits, c.serviced / hits, c.nodeErrors / hits, float64(c.tallied) / hits}
+}
+
+// countAttempts sends request to a fresh router for chainID on apiInterface, whose three providers
+// all answer with status and reply, and returns what that moved. The metrics registry is
+// process-wide, so each count is the difference of two readings.
+func countAttempts(t *testing.T, chainID, apiInterface, request string, status int, reply string) attemptCount {
+	t.Helper()
+	server, providerHits, _ := threeProviderRouterOn(t, chainID, apiInterface, newScoringSpy(chainID), func(int64) upstreamReply {
+		return upstreamReply{status, reply}
+	})
+	logs, err := metrics.NewRPCConsumerLogs(server.smartRouterEndpointMetrics, nil, nil)
+	require.NoError(t, err)
+	server.rpcSmartRouterLogs = logs
+	server.relayErrors = relaycore.NewRelayErrorTally()
+	spec := map[string]string{"spec": chainID}
+	read := func() attemptCount {
+		served, failed := attemptCounts(t, chainID)
+		return attemptCount{
+			served:     served,
+			failed:     failed,
+			serviced:   gatherCounter(t, "rpc_endpoint_total_relays_serviced", spec),
+			nodeErrors: gatherCounter(t, "smartrouter_node_errors_total", spec),
+		}
+	}
+	before := read()
+	_, _, _ = sendThroughRouter(t, server, chainID, request)
+	after := read()
+	var tallied uint64
+	for _, count := range server.relayErrors.Counts() {
+		tallied += count.NodeErrors
+	}
+	return attemptCount{
+		hits:       providerHits.Load(),
+		served:     after.served - before.served,
+		failed:     after.failed - before.failed,
+		serviced:   after.serviced - before.serviced,
+		nodeErrors: after.nodeErrors - before.nodeErrors,
+		tallied:    tallied,
 	}
 }
 
