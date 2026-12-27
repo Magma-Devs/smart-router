@@ -209,14 +209,14 @@ func newSingleGRPCNodeRouter(t *testing.T, address string, headers ...*spectypes
 	t.Cleanup(func() { _ = connection.Close() })
 	provider = "grpc-rate-limited"
 	endpoint := &routersession.Endpoint{NetworkAddress: nodeURL.Url, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
-	providerSessions := routersession.NewConsumerSessionWithProvider(provider, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+	providerSessions := routersession.NewProviderSessions(provider, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 	providerSessions.StaticProvider = true
 
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: chainID, ApiInterface: spectypes.APIInterfaceGrpc}
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, 1, nil, chainID)
-	sessionManager := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
-	require.NoError(t, sessionManager.UpdateAllProviders(1, map[uint64]*routersession.ConsumerSessionsWithProvider{0: providerSessions}, nil))
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	sessionManager := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	require.NoError(t, sessionManager.UpdateAllProviders(1, map[uint64]*routersession.ProviderSessions{0: providerSessions}, nil))
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	return &RPCSmartRouterServer{
 		listenEndpoint:     rpcEndpoint,

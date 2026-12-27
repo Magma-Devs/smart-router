@@ -80,7 +80,7 @@ func sendToGraphQLListener(t *testing.T, relay RelaySender) func(method, path, b
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logger, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	listener := NewGraphQLChainListener(ctx, &routersession.RPCEndpoint{
 		NetworkAddress:  "127.0.0.1:0",
@@ -88,7 +88,7 @@ func sendToGraphQLListener(t *testing.T, relay RelaySender) func(method, path, b
 		ApiInterface:    spectypes.APIInterfaceGraphQL,
 		HealthCheckPath: common.DEFAULT_HEALTH_PATH,
 	}, relay, alwaysHealthyReporter{}, logger)
-	go listener.Serve(ctx, common.ConsumerCmdFlags{})
+	go listener.Serve(ctx, common.CmdFlags{})
 
 	addr := ""
 	for deadline := time.Now().Add(5 * time.Second); addr == "" && time.Now().Before(deadline); {
@@ -353,14 +353,14 @@ func TestGraphQLListener_RefusalLogsTheBodyCutUnlessDebugRelays(t *testing.T) {
 	}
 	body, err := json.Marshal(map[string]string{"query": "{ " + strings.Join(fields, " ") + " }"})
 	require.NoError(t, err)
-	newGraphQL := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCConsumerLogs) ChainListener {
+	newGraphQL := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCLogs) ChainListener {
 		return NewGraphQLChainListener(ctx, endpoint, relay, alwaysHealthyReporter{}, logger)
 	}
 
 	for _, debugRelays := range []bool{false, true} {
 		t.Run(fmt.Sprintf("debugRelays=%v", debugRelays), func(t *testing.T) {
 			utils.ClearDebugLogBuffer()
-			addr := serveWithFlags(t, newGraphQL, spectypes.APIInterfaceGraphQL, newGraphQLParsingRelay(), common.ConsumerCmdFlags{DebugRelays: debugRelays})
+			addr := serveWithFlags(t, newGraphQL, spectypes.APIInterfaceGraphQL, newGraphQLParsingRelay(), common.CmdFlags{DebugRelays: debugRelays})
 			requestID := fmt.Sprintf("req-refusal-%v", debugRelays)
 			req, err := http.NewRequest(http.MethodPost, "http://"+addr+"/", strings.NewReader(string(body)))
 			require.NoError(t, err)

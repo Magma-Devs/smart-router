@@ -399,7 +399,7 @@ func (up *UsedProviders) AddUnwantedAddresses(address string, routerKey RouterKe
 // map check guards against double-decrement).
 //
 // MUST NOT be called from the response path. The response path goes through
-// SingleConsumerSession.Free → RemoveUsed, which intentionally leaves
+// SingleSession.Free → RemoveUsed, which intentionally leaves
 // sessionsLatestBatch alone — the RelayProcessor counts via responsesCount.
 func (up *UsedProviders) ReleaseFromLatestBatch(provider string, routerKey RouterKey, err error) {
 	if up == nil {
@@ -439,7 +439,7 @@ func (up *UsedProviders) ReleaseFromLatestBatch(provider string, routerKey Route
 // extensions), and a mismatched key releases nothing.
 //
 // Call it before the sessions are freed: Free resets the session's key.
-func (up *UsedProviders) ReleaseSessionsFromLatestBatch(sessions ConsumerSessionsMap, err error) {
+func (up *UsedProviders) ReleaseSessionsFromLatestBatch(sessions SessionsMap, err error) {
 	for provider, sessionInfo := range sessions {
 		if sessionInfo == nil { // AddUsed would have dereferenced it, so it was never registered
 			continue
@@ -521,7 +521,7 @@ func (up *UsedProviders) RemoveUnwantedAddresses(addresses []string) {
 	}
 }
 
-func (up *UsedProviders) AddUsed(sessions ConsumerSessionsMap, err error) {
+func (up *UsedProviders) AddUsed(sessions SessionsMap, err error) {
 	if up == nil {
 		return
 	}
@@ -531,7 +531,7 @@ func (up *UsedProviders) AddUsed(sessions ConsumerSessionsMap, err error) {
 	if len(sessions) > 0 && err == nil {
 		up.sessionsLatestBatch = 0
 		takenAt := time.Now()
-		for provider, sessionInfo := range sessions { // the key for ConsumerSessionsMap is the provider public address
+		for provider, sessionInfo := range sessions { // the key for SessionsMap is the provider public address
 			var routerKey RouterKey
 			if sessionInfo.Session != nil {
 				routerKey = sessionInfo.Session.routerKey

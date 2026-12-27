@@ -103,6 +103,7 @@ func TestRespCacheReachabilityIsUnknownBeforeFirstProbe(t *testing.T) {
 		metrics:      getRespCacheMetrics(),
 		writeBreaker: writeBreaker,
 		readBreaker:  readBreaker,
+		claimBreaker: newMergeClaimBreaker(),
 		healthStop:   make(chan struct{}),
 	}
 

@@ -73,7 +73,7 @@ type failedRelayShape struct {
 	// shape and decides it from err itself (REST, restFailedRelayReply; JSON-RPC and Tendermint RPC,
 	// over HTTP and in a WebSocket frame, jsonRPCFailedRelayReply). noAnswer and errorBody are then
 	// not read. frame is shape.frameOnly.
-	routerReply func(relayResult *common.RelayResult, err error, guid string, requestBody []byte, frame bool, logger *metrics.RPCConsumerLogs) failedRelayReply
+	routerReply func(relayResult *common.RelayResult, err error, guid string, requestBody []byte, frame bool, logger *metrics.RPCLogs) failedRelayReply
 }
 
 // failedRelayReplyFor is the reply to a request that failed with err, on every listener and every
@@ -94,7 +94,7 @@ type failedRelayShape struct {
 // On WebSocket (shape.frameOnly) every error the router wrote itself is a JSON-RPC error object
 // under the caller's id (withCallersID), with the request's guid in error.data
 // (withGUIDInErrorData): a frame has no Router-Guid header to carry it.
-func failedRelayReplyFor(relayResult *common.RelayResult, err error, guid string, requestBody []byte, shape failedRelayShape, logger *metrics.RPCConsumerLogs) failedRelayReply {
+func failedRelayReplyFor(relayResult *common.RelayResult, err error, guid string, requestBody []byte, shape failedRelayShape, logger *metrics.RPCLogs) failedRelayReply {
 	reply := failedRelayReplyOf(relayResult, err, guid, requestBody, shape, logger)
 	if shape.frameOnly && !reply.fromUpstream {
 		reply.body = withCallersID(withGUIDInErrorData(reply.body, guid), requestBody)
@@ -102,7 +102,7 @@ func failedRelayReplyFor(relayResult *common.RelayResult, err error, guid string
 	return reply
 }
 
-func failedRelayReplyOf(relayResult *common.RelayResult, err error, guid string, requestBody []byte, shape failedRelayShape, logger *metrics.RPCConsumerLogs) failedRelayReply {
+func failedRelayReplyOf(relayResult *common.RelayResult, err error, guid string, requestBody []byte, shape failedRelayShape, logger *metrics.RPCLogs) failedRelayReply {
 	if shape.routerReply != nil {
 		return shape.routerReply(relayResult, err, guid, requestBody, shape.frameOnly, logger)
 	}

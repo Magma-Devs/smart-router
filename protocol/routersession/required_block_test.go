@@ -25,14 +25,14 @@ type knownProvider struct {
 	block   int64
 }
 
-func requiredBlockCSM(t *testing.T, primaries, backups []knownProvider) *ConsumerSessionManager {
+func requiredBlockCSM(t *testing.T, primaries, backups []knownProvider) *SessionManager {
 	t.Helper()
-	csm := CreateConsumerSessionManager()
-	pool := func(providers []knownProvider) map[uint64]*ConsumerSessionsWithProvider {
+	csm := CreateSessionManager()
+	pool := func(providers []knownProvider) map[uint64]*ProviderSessions {
 		if len(providers) == 0 {
 			return nil
 		}
-		built := make(map[uint64]*ConsumerSessionsWithProvider, len(providers))
+		built := make(map[uint64]*ProviderSessions, len(providers))
 		for i, provider := range providers {
 			built[uint64(i)] = mkBlockListProvider(provider.address)
 		}
@@ -47,7 +47,7 @@ func requiredBlockCSM(t *testing.T, primaries, backups []knownProvider) *Consume
 	return csm
 }
 
-func requiredBlockSessions(csm *ConsumerSessionManager, wanted int, opts GetSessionsOptions) (ConsumerSessionsMap, error) {
+func requiredBlockSessions(csm *SessionManager, wanted int, opts GetSessionsOptions) (SessionsMap, error) {
 	return csm.GetSessions(context.Background(), wanted, cuForFirstRequest, NewUsedProviders(nil), requiredBlock, "", nil, common.NO_STATE, 0, "", "", opts)
 }
 
@@ -97,7 +97,7 @@ func TestBackupTier_RequiredBlockSetsAsideAgainAfterItsEpochReset(t *testing.T) 
 		currentEpoch:       csm.atomicReadCurrentEpoch() - 1,
 		requiredBlock:      requiredBlock,
 	}
-	sessions, err := csm.getValidConsumerSessionsWithProviderFromBackupProviderList(context.Background(), 1, ignored, cuForFirstRequest, requiredBlock, "", nil, nil, 0, NewUsedProviders(nil))
+	sessions, err := csm.getValidProviderSessionsFromBackupProviderList(context.Background(), 1, ignored, cuForFirstRequest, requiredBlock, "", nil, nil, 0, NewUsedProviders(nil))
 	require.Error(t, err, "a backup below the block was handed out after the epoch reset")
 	require.Empty(t, sessions)
 	require.Contains(t, ignored.providers, "backup-behind")

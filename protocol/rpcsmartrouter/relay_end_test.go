@@ -230,10 +230,10 @@ func newRelayEndServerWithBackups(t *testing.T, chainID, apiInterface string, ch
 func newRelayEndServerScoredBy(t *testing.T, optimizer routersession.ProviderOptimizer, chainID, apiInterface string, chainParser chainlib.ChainParser, primaries, backups []relayEndNode) (*RPCSmartRouterServer, map[string]string) {
 	t.Helper()
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: chainID, ApiInterface: apiInterface}
-	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	csm := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 	urls := map[string]string{}
-	tier := func(nodes []relayEndNode) map[uint64]*routersession.ConsumerSessionsWithProvider {
-		providers := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	tier := func(nodes []relayEndNode) map[uint64]*routersession.ProviderSessions {
+		providers := map[uint64]*routersession.ProviderSessions{}
 		for i, node := range nodes {
 			providers[uint64(i)], urls[node.name] = relayEndProvider(t, node)
 		}
@@ -249,7 +249,7 @@ func newRelayEndServerScoredBy(t *testing.T, optimizer routersession.ProviderOpt
 		configured = append(configured, node.name)
 	}
 	csm.SetConfiguredProviderNames(configured)
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	return &RPCSmartRouterServer{
 		listenEndpoint:     rpcEndpoint,
@@ -262,7 +262,7 @@ func newRelayEndServerScoredBy(t *testing.T, optimizer routersession.ProviderOpt
 
 // relayEndProvider serves node on a local address, or reserves one that refuses connections, and
 // returns the provider with its URL.
-func relayEndProvider(t *testing.T, node relayEndNode) (*routersession.ConsumerSessionsWithProvider, string) {
+func relayEndProvider(t *testing.T, node relayEndNode) (*routersession.ProviderSessions, string) {
 	t.Helper()
 	var url string
 	if node.handler == nil {
@@ -279,7 +279,7 @@ func relayEndProvider(t *testing.T, node relayEndNode) (*routersession.ConsumerS
 	connection, err := routersession.NewDirectRPCConnection(context.Background(), common.NodeUrl{Url: url}, 5, "")
 	require.NoError(t, err)
 	endpoint := &routersession.Endpoint{NetworkAddress: url, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
-	provider := routersession.NewConsumerSessionWithProvider(node.name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+	provider := routersession.NewProviderSessions(node.name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 	provider.StaticProvider = true
 	return provider, url
 }

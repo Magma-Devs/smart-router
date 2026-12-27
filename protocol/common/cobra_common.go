@@ -95,9 +95,9 @@ const (
 
 	// SpecErrorRowsStageFlag is the switch (PRD per-chain error classification §7 Step 2; MAG-5609):
 	// which replies a chain's spec rows decide. shadow (default): none, they are counted beside the
-	// router's own rows; reads: reads; all: reads and writes, and each chain's write_rows. Only the
-	// specs of a bundle (--bundled-spec-dir) act: a router without one counts the rows of its
-	// --use-static-spec sources and never uses them.
+	// router's own rows; reads: reads; all: reads and writes, and each chain's write_rows. The rows
+	// act only when every spec source the router loaded is pinned to one lava-specs commit (PRD §5.4,
+	// staticspec.SpecCatalog.RowsMayAct): otherwise they are counted and never used.
 	SpecErrorRowsStageFlag = "spec-error-rows-stage"
 
 	// GitHubTokenFlag is a GitHub personal access token for accessing private repositories.
@@ -182,6 +182,13 @@ const (
 	MinRelayTimeoutFlagName          = "min-relay-timeout"          // minimum relay timeout floor (default 1s)
 	MaxCallerRelayTimeoutFlagName    = "max-caller-relay-timeout"   // how far a caller's router-relay-timeout may stretch a request's budget (default 0: not at all)
 	CacheTimeoutFlagName             = "cache-timeout"              // per-relay cache lookup budget (default 50ms)
+	// InflightMergeFlagName turns on the merge of identical reads that are in flight together: a
+	// request no cache tier served waits for the request already out to a provider for the same
+	// cache key, and is served its answer. Off by default.
+	InflightMergeFlagName = "inflight-merge"
+	// InflightMergeWaitFlagName is the longest such a request waits before it goes to a provider
+	// itself. A request never waits longer than half its own attempt window.
+	InflightMergeWaitFlagName = "inflight-merge-wait"
 	// CacheMaxEntryBytesFlagName caps the reply body the router writes to its cache: a larger
 	// reply is served but not written. Off by default (0): the cap applies only when the flag
 	// carries a value.
@@ -189,9 +196,10 @@ const (
 	DefaultCacheMaxEntryBytes  int64 = 0
 	// AdditionalCacheMetricsFlagName turns on the record of what the cache decided for each
 	// request: the series that say why a lookup was skipped, what a lookup found by kind of key,
-	// what was written and why a reply was not, the bytes and lifetimes of the entries a RESP
-	// backend stores, and relay_end's cache object. Off by default: it costs up to 86 series per
-	// (chain, interface, method) a pod serves and up to 157 bytes on each relay_end line.
+	// which requests another spelling of the same call would share a key with, what was written
+	// and why a reply was not, the bytes and lifetimes of the entries a RESP backend stores, and
+	// relay_end's cache object. Off by default: it costs up to 94 series per (chain, interface,
+	// method) a pod serves and up to 191 bytes on each relay_end line.
 	AdditionalCacheMetricsFlagName = "additional-cache-metrics"
 
 	// ResponseCompressionFlag controls the encoding used by the compression
@@ -215,7 +223,7 @@ const (
 )
 
 // helper struct to propagate flags deeper into the code in an organized manner
-type ConsumerCmdFlags struct {
+type CmdFlags struct {
 	HeadersFlag                       string        // comma separated list of headers, or * for all, default simple cors specification headers
 	CredentialsFlag                   string        // access-control-allow-credentials, defaults to "true"
 	OriginFlag                        string        // * for all (default), one origin, or a comma separated list; see CORSAllowOrigin
@@ -227,13 +235,15 @@ type ConsumerCmdFlags struct {
 	RelaysHealthUnhealthyIntervalFlag time.Duration // probe interval while a chain is unhealthy (recovery detection latency)
 	DebugRelays                       bool          // enables debug mode for relays
 	StaticSpecPaths                   []string      // paths to spec sources (files, directories, or remote URLs). Later entries override earlier for same chain ID.
-	BundledSpecDir                    string        // the folder of specs the image bundles (MAG-5601); none there means no bundle
+	BundledSpecDir                    string        // the folder of bundled specs (MAG-5601); none there, as in the released image, means no bundle
 	GitHubToken                       string        // GitHub personal access token for accessing private repositories
 	GitLabToken                       string        // GitLab personal access token for accessing private repositories
 	EpochDuration                     time.Duration // duration of each epoch for time-based epoch system (standalone mode)
 	EnableSelectionStats              bool          // enables selection stats header for debugging provider selection
 	DebugAddress                      string        // address for the debug HTTP server, e.g. ":9999". Empty = disabled.
 	ResponseCompression               string        // "gzip" (default), "brotli", or "off" — controls client-facing response compression
+	InflightMerge                     string        // which identical reads in flight together share one provider call: "off" or "pod"
+	InflightMergeWait                 time.Duration // the longest a request waits for another request's answer before it goes to a provider itself
 	ShutdownGracePeriod               time.Duration // graceful shutdown deadline; passed to chain listeners and upstream cleanup
 	ReadYourWritesWindow              time.Duration // how long a write's sender and hash stay pinned to the upstream that accepted it; 0 = off
 	RefusalEpisodeQuietWindow         time.Duration // how long a provider goes without refusing the router before its refusal episode can end; 0 or less = the 10m default

@@ -30,7 +30,7 @@ const (
 func TestBlockTraceNonceFailureTriesAnotherEndpoint(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	chainParser := ethJsonRPCParser(t)
 	for _, bothFail := range []bool{false, true} {

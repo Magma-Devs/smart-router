@@ -113,6 +113,9 @@ type ChainTracker struct {
 	// positive — NewChainTracker floors a non-positive config value to the average block
 	// time. See ChainTrackerConfig.FlatPollInterval.
 	flatPollInterval time.Duration
+	// pollIntervalFloor raises the cadence while it returns more than flatPollInterval; nil for
+	// none. See ChainTrackerConfig.PollIntervalFloor.
+	pollIntervalFloor func() time.Duration
 	// relayTipFresh is the traffic gate (MAG-2159 / Topic B): when set and it reports a fresh
 	// relay-harvested tip, the poll cycle is skipped entirely. See ChainTrackerConfig.RelayTipFresh.
 	// maxRelaySkipsBeforePoll bounds consecutive skips; relaySkipsSinceRealPoll is the live
@@ -716,7 +719,7 @@ func HealthyPollInterval(flatPollInterval time.Duration) time.Duration {
 //
 // A flat tracker's cadence is FIXED: flatPollInterval (avgBlockTime/divisor) capped at
 // BACKOFF_MAX_TIME (HealthyPollInterval), stretched only by exponentialBackoff on consecutive
-// failures.
+// failures. A caller that needs one url asked less often raises it with PollIntervalFloor.
 //
 // The legacy adaptive tiers that used to live here are gone (MAG-4398). They scheduled from a
 // block-gap sweep and were reachable only with flatPollInterval == 0, which no caller leaves:
@@ -727,7 +730,11 @@ func HealthyPollInterval(flatPollInterval time.Duration) time.Duration {
 // updateTimer publishes this floored by a standing rate-limit hold-off, which is when the next
 // poll can happen; the timer itself runs at the cadence and re-reads the hold-off on each wake.
 func (cs *ChainTracker) pollCadence(fetchFails uint64) time.Duration {
-	return exponentialBackoff(cs.flatPollInterval, fetchFails)
+	interval := cs.flatPollInterval
+	if cs.pollIntervalFloor != nil {
+		interval = max(interval, cs.pollIntervalFloor())
+	}
+	return exponentialBackoff(interval, fetchFails)
 }
 
 // noteFetchOutcome keeps the rate-limit floor current and the shared hold-off registry
@@ -1023,6 +1030,7 @@ func newCustomChainTracker(chainFetcher ChainFetcher, config ChainTrackerConfig)
 		serverBlockMemory:       config.ServerBlockMemory,
 		blockCheckpointDistance: config.BlocksCheckpointDistance,
 		flatPollInterval:        flatPollInterval,
+		pollIntervalFloor:       config.PollIntervalFloor,
 		headOnly:                config.HeadOnlyTracking,
 		relayTipFresh:           config.RelayTipFresh,
 		maxRelaySkipsBeforePoll: maxRelaySkips,

@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/chainlib/cacheformat"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/performance"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
@@ -92,7 +93,7 @@ func (rpcss *RPCSmartRouterServer) cacheLookupBypassed(ctx context.Context, repo
 	rpcss.smartRouterEndpointMetrics.RecordCacheLookupBypassed(chainId, apiInterface, protocolMessage.GetApi().GetName(), reason)
 }
 
-// notePrimaryLookup records what a primary lookup used and found.
+// notePrimaryLookup records what a primary lookup used and found, and how its request is spelled.
 func (rpcss *RPCSmartRouterServer) notePrimaryLookup(report *common.CacheLookupReport, protocolMessage chainlib.ProtocolMessage, requestHash []byte, requestedBlock int64, result string) {
 	if !rpcss.additionalCacheMetrics {
 		return
@@ -102,7 +103,34 @@ func (rpcss *RPCSmartRouterServer) notePrimaryLookup(report *common.CacheLookupR
 	report.PrimaryResult = result
 	report.KeyKind = cacheKeyKind(identityKeyed(protocolMessage), requestedBlock, int64(rpcss.getLatestBlock()), int64(finalizationDistance))
 	report.KeyFingerprint, report.HasKey = common.CacheKeyFingerprint(requestHash)
-	rpcss.smartRouterEndpointMetrics.RecordCacheLookupResult(chainId, apiInterface, protocolMessage.GetApi().GetName(), report.KeyKind, result)
+	method := protocolMessage.GetApi().GetName()
+	rpcss.smartRouterEndpointMetrics.RecordCacheLookupResult(chainId, apiInterface, method, report.KeyKind, result)
+	if !report.HasKey {
+		return
+	}
+	// How the request is spelled is read here, behind the flag, and nowhere else: a router run
+	// without it never reads it. The key the lookup used is the request's own either way.
+	found, plainKey := chainlib.CacheKeySpelling(protocolMessage, chainId)
+	for _, spelling := range cacheSpellings {
+		if found&spelling.found != 0 {
+			rpcss.smartRouterEndpointMetrics.RecordCacheLookupSpelling(chainId, apiInterface, method, spelling.label)
+		}
+	}
+	report.SpellingKeyFingerprint, report.HasSpellingKey = common.CacheKeyFingerprint(plainKey)
+}
+
+// cacheSpellings gives each spelling cacheformat reads the label it is counted under.
+var cacheSpellings = []struct {
+	found cacheformat.Spelling
+	label string
+}{
+	{cacheformat.SpellingEVMHexCase, common.CacheSpellingEVMHexCase},
+	{cacheformat.SpellingJSONRPCEmptyParams, common.CacheSpellingJSONRPCEmptyParams},
+	{cacheformat.SpellingRESTQuery, common.CacheSpellingRESTQuery},
+	{cacheformat.SpellingEVMHexPrefix, common.CacheSpellingEVMHexPrefix},
+	{cacheformat.SpellingEVMHexLeadingZero, common.CacheSpellingEVMHexLeadingZero},
+	{cacheformat.SpellingJSONRPCNullParams, common.CacheSpellingJSONRPCNullParams},
+	{cacheformat.SpellingJSONStringEscape, common.CacheSpellingJSONStringEscape},
 }
 
 // noteNoTierServed records that the tiers this attempt asked served nothing, so the attempt goes on
@@ -138,17 +166,21 @@ func (rpcss *RPCSmartRouterServer) cacheWriteSkipped(protocolMessage chainlib.Pr
 	rpcss.smartRouterEndpointMetrics.RecordCacheWriteSkipped(chainId, apiInterface, protocolMessage.GetApi().GetName(), reason)
 }
 
-// cacheWriteGated records a reply that one of the two gates before tryCacheWrite kept out of the
-// cache: it came from a url held out of rotation (FromUnverifiedURL), or the request was served
-// without an extension it asked for (skipCacheWriteAfterDegrade). Like tryCacheWriteResolved, it
-// records nothing while no cache is active.
-func (rpcss *RPCSmartRouterServer) cacheWriteGated(protocolMessage chainlib.ProtocolMessage, relayResult *common.RelayResult) {
+// cacheWriteGated records a reply that one of the three gates before tryCacheWrite kept out of the
+// cache: it came from a url held out of rotation (FromUnverifiedURL), the request was served
+// without an extension it asked for (skipCacheWriteAfterDegrade), or it won a cross-validation that
+// compared one field (writesCrossValidationWinner). degraded says the second holds. Like
+// tryCacheWriteResolved, it records nothing while no cache is active.
+func (rpcss *RPCSmartRouterServer) cacheWriteGated(protocolMessage chainlib.ProtocolMessage, relayResult *common.RelayResult, degraded bool) {
 	if rpcss.cache == nil || !rpcss.cache.CacheActive() {
 		return
 	}
-	reason := common.CacheWriteSkipDegradedExtension
-	if relayResult.FromUnverifiedURL {
+	reason := common.CacheWriteSkipCompareField
+	switch {
+	case relayResult.FromUnverifiedURL:
 		reason = common.CacheWriteSkipUnverifiedURL
+	case degraded:
+		reason = common.CacheWriteSkipDegradedExtension
 	}
 	rpcss.cacheWriteSkipped(protocolMessage, relayResult, reason)
 }

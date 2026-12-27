@@ -61,7 +61,7 @@ func TestHealthCheckPath_IsMatchedAsSent(t *testing.T) {
 		{"//health.x", []string{"GET //health.x"}, []string{"GET /health.x"}},
 		{`/health\%2fz`, []string{"GET /health%2fz"}, []string{`GET /health\%2fz`}},
 	} {
-		app := createAndSetupBaseAppListener(common.ConsumerCmdFlags{}, tc.configured, alwaysHealthyReporter{}, false)
+		app := createAndSetupBaseAppListener(common.CmdFlags{}, tc.configured, alwaysHealthyReporter{}, false)
 		app.Use(func(c fiber.Ctx) error { return c.SendStatus(http.StatusTeapot) })
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		require.NoError(t, err)

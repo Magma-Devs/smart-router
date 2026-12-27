@@ -118,6 +118,11 @@ type relayEnd struct {
 	// latest attempt when the relay ended with a result of the router's own; nil without
 	// --additional-cache-metrics and when no attempt reached the cache step (relayEndCacheFor).
 	cache *relayEndCache
+	// merge is the wait the request made for another request's answer to its cache key
+	// (--inflight-merge); nil when it made none.
+	merge *relayEndMerge
+	// mergeServed says the reply the relay ended with is that other request's answer.
+	mergeServed bool
 	// clientOutcome is how the request is counted on smartrouter_requests_outcome_total
 	// (customerOutcomeOf). Not written: the counter carries it.
 	clientOutcome customerOutcome
@@ -126,6 +131,9 @@ type relayEnd struct {
 	replyBytes     int   // -1 when the event has no reply to measure
 	requestedBlock int64 // the block the request names; a negative spec sentinel when it names none
 	seenBlock      int64 // the chain tip the router knew when it parsed the request; 0 when unknown
+	// servedBlock is the chain head the served reply reported (RelayResult.TipBlock); 0 when a
+	// cache served it, when it reports none, and on the Solana family.
+	servedBlock int64
 }
 
 type relayEndAttempt struct {
@@ -212,6 +220,9 @@ func (e *relayEnd) MarshalZerologObject(event *zerolog.Event) {
 	if e.seenBlock > 0 {
 		event.Int64("seen_block", e.seenBlock)
 	}
+	if e.servedBlock > 0 {
+		event.Int64("served_block", e.servedBlock)
+	}
 	if e.writeOutcome != "" {
 		event.Str("write_outcome", e.writeOutcome)
 	}
@@ -245,6 +256,9 @@ func (e *relayEnd) MarshalZerologObject(event *zerolog.Event) {
 	if e.cache != nil {
 		event.Object("cache", e.cache)
 	}
+	if e.merge != nil {
+		event.Object("merge", e.merge)
+	}
 }
 
 // relayEndCrossValidation is a cross-validated request's rule, as resolved for the request, and its
@@ -256,6 +270,7 @@ type relayEndCrossValidation struct {
 	minGroups          int
 	perGroupQuorum     bool
 	groups             []string // the provider groups the caller named (router-cross-validation-groups); nil when it named none
+	compareField       string   // the path of the one reply field compared; "" for the whole reply
 	asked              int
 	answers            int
 	nodeErrors         int
@@ -273,6 +288,9 @@ func (cv *relayEndCrossValidation) MarshalZerologObject(event *zerolog.Event) {
 		Bool("per_group_quorum", cv.perGroupQuorum)
 	if len(cv.groups) > 0 {
 		event.Strs("groups", cv.groups)
+	}
+	if cv.compareField != "" {
+		event.Str("compare_field", cv.compareField)
 	}
 	event.Int("asked", cv.asked).
 		Int("answers", cv.answers).
@@ -311,6 +329,7 @@ func relayEndCrossValidationOf(processor *relaycore.RelayProcessor, result *comm
 		minGroups:          max(params.MinGroups, 1),
 		perGroupQuorum:     params.PerGroupQuorum,
 		groups:             params.Groups,
+		compareField:       params.CompareField,
 		asked:              asked,
 		answers:            len(successes),
 		nodeErrors:         len(nodeErrors),
@@ -426,6 +445,7 @@ var _ chainlib.RelayRejectionReporter = (*RPCSmartRouterServer)(nil)
 func (rpcss *RPCSmartRouterServer) writeRelayEnd(ctx context.Context, in relayEndInput) customerOutcome {
 	end := rpcss.buildRelayEnd(ctx, in)
 	rpcss.countRequestSize(in.protocolMessage, end)
+	rpcss.countServedLag(end)
 	if in.providers != nil {
 		rpcss.countOwnLatency(end, in.providers.stop(in.start.Add(end.latency)))
 	}
@@ -443,12 +463,26 @@ func (rpcss *RPCSmartRouterServer) countRequestSize(protocolMessage chainlib.Pro
 	rpcss.smartRouterEndpointMetrics.RecordRequestSize(end.chain, end.apiInterface, protocolMessage.GetApi().GetName(), end.requestBytes, end.replyBytes)
 }
 
+// countServedLag records how far behind the router's chain head the reply a provider served to a
+// request for the chain's latest block was. The head is read after the reply's own block reached
+// it, so a provider at the head reads 0. Nothing is recorded while the router knows no fresh head.
+func (rpcss *RPCSmartRouterServer) countServedLag(end *relayEnd) {
+	if end.servedBlock <= 0 {
+		return
+	}
+	if head := int64(rpcss.getLatestBlock()); head > 0 {
+		rpcss.smartRouterEndpointMetrics.RecordServedLag(end.chain, end.apiInterface, end.servedBy, head-end.servedBlock)
+	}
+}
+
 // countOwnLatency records the part of a relay's time it waited on no provider.
 func (rpcss *RPCSmartRouterServer) countOwnLatency(end *relayEnd, onProviders time.Duration) {
 	servedFrom := metrics.ServedFromProvider
 	switch {
 	case !end.hasReply:
 		servedFrom = metrics.ServedFromNone
+	case end.mergeServed:
+		servedFrom = metrics.ServedFromMerged
 	case end.servedBy == relayEndCachedUpstream:
 		servedFrom = metrics.ServedFromCache
 	}
@@ -609,10 +643,17 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 		end.servedBy = in.result.GetProvider()
 		if servedFromCache(in.result) {
 			end.servedBy = relayEndCachedUpstream
+		} else if !common.IsSolanaFamily(end.chain) {
+			// A Solana reply's slot is at the commitment its client asked for: a finalized read is
+			// below a confirmed one on the same healthy node, so the distance to the head would
+			// measure the request, not the provider.
+			end.servedBlock = in.result.TipBlock
 		}
 	}
 	end.hasReply = served
 	end.cache = rpcss.relayEndCacheFor(ctx, in.result)
+	end.merge = relayEndMergeOf(mergeSeatFrom(ctx).wait())
+	end.mergeServed = served && in.result.CacheLookup.Merge.Served()
 	if in.processor != nil {
 		end.crossValidation = relayEndCrossValidationOf(in.processor, in.result, successes, nodeErrors, dispatched, !served)
 	}
@@ -1105,7 +1146,7 @@ func relayEndErrorCode(cause error, result *common.RelayResult, attempts relayEn
 		switch result.CrossValidationFailureReason {
 		case common.CrossValidationReasonInsufficientCapacity, common.CrossValidationReasonInsufficientGroups:
 			return common.RouterErrorInsufficientProviders.Name
-		case common.CrossValidationReasonNoAgreement, common.CrossValidationReasonDiversityUnmet, common.CrossValidationReasonGroupQuorumUnmet:
+		case common.CrossValidationReasonNoAgreement, common.CrossValidationReasonDiversityUnmet, common.CrossValidationReasonGroupQuorumUnmet, common.CrossValidationReasonCompareFieldMissing:
 			return common.RouterErrorHashConsensusError.Name
 		}
 	}
@@ -1198,9 +1239,12 @@ func relayEndUpstream(result *common.RelayResult) string {
 	return result.ProviderInfo.ProviderAddress
 }
 
+// servedFromCache reports whether the result is one the cache step served, with no provider called
+// for it: an entry of either tier, or the entry another request's cache write shared with this one
+// (--inflight-merge), which is named as a cache hit is.
 func servedFromCache(result *common.RelayResult) bool {
 	tier := result.CacheLookup.ServedTier
-	return tier == common.CacheTierPrimary || tier == common.CacheTierSecondary
+	return tier == common.CacheTierPrimary || tier == common.CacheTierSecondary || result.CacheLookup.Merge.Served()
 }
 
 // cosmosTxReply is what a Cosmos transaction submit's reply says about the transaction. Tendermint's
