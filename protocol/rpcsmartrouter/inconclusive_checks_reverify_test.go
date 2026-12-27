@@ -112,7 +112,7 @@ func TestApplyReverification_ACheckThatDecidedNothingNeverDemotes(t *testing.T) 
 
 			fail()
 			atBoot := asked()
-			got := runCycles(t, inputs, map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeSession(provider.Name)}, tc.cycles)
+			got := runCycles(t, inputs, map[uint64]*routersession.ProviderSessions{0: makeSession(provider.Name)}, tc.cycles)
 			require.GreaterOrEqual(t, asked()-atBoot, tc.cycles, "every pass asked the check")
 			require.Contains(t, got, provider.Name, "the provider stays paired")
 			require.Empty(t, inputs.demoteFailStreak, "its demote count does not move")
@@ -133,14 +133,14 @@ func TestApplyReverification_ACheckThatDecidedNothingDoesNotPromote(t *testing.T
 	admissions := newAdmissionRegistry()
 	inputs := reverifyInputsFor(t, admissions, provider)
 	var converted []string
-	inputs.convertProvidersToSessions = func(p []*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ConsumerSessionsWithProvider {
+	inputs.convertProvidersToSessions = func(p []*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ProviderSessions {
 		for _, ep := range p {
 			converted = append(converted, ep.Name)
 		}
 		return fakeConvert(p)
 	}
 
-	got := runCycles(t, inputs, map[uint64]*routersession.ConsumerSessionsWithProvider{}, 3)
+	got := runCycles(t, inputs, map[uint64]*routersession.ProviderSessions{}, 3)
 	require.GreaterOrEqual(t, node.counts()["eth_chainId"], 3, "every pass asked the check")
 	require.Empty(t, got, "a pass that decided nothing is not evidence of health")
 	require.Empty(t, converted, "the provider is not promoted on it")
@@ -187,7 +187,7 @@ func TestReverify_AnAddonCheckThatDecidedNothingKeepsTheAddon(t *testing.T) {
 	inputs.countFailedCheck = func(_ reverifyTier, _ string, failure metrics.ProviderVerificationFailure) {
 		counted = append(counted, failure.Check)
 	}
-	active := map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeSession(provider.Name)}
+	active := map[uint64]*routersession.ProviderSessions{0: makeSession(provider.Name)}
 
 	node.failWith("debug_getRawHeader", http.StatusServiceUnavailable)
 	for pass := 1; pass <= 2*reverifyDemoteThreshold; pass++ {
@@ -243,7 +243,7 @@ func TestCheckRefusals_ACheckTheNodeRefusesIsNeverHeld_MAG6424(t *testing.T) {
 
 				refusing.failWith("eth_chainId", statusCode)
 				ctx := withCheckRefusalSink(common.WithErrorSource(t.Context(), common.ErrorSourceReverify), sink)
-				active := map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeSession(provider.Name)}
+				active := map[uint64]*routersession.ProviderSessions{0: makeSession(provider.Name)}
 				// A url that newly fails keeps its place for a grace of passes (MAG-2445), refused once
 				// the grace runs out; it is held at none of them.
 				for pass := 1; pass <= reverifyDemoteThreshold; pass++ {

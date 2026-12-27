@@ -21,7 +21,7 @@ import (
 // loop runs it.
 func reverifyHeldOnce(t *testing.T, inputs *chainReverifyInputs, provider *routersession.RPCStaticProviderEndpoint, boot chainlib.ProviderAdmission, retry bool) {
 	t.Helper()
-	active := map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeSession(provider.Name)}
+	active := map[uint64]*routersession.ProviderSessions{0: makeSession(provider.Name)}
 	if !retry {
 		probeAndApplyReverification(t.Context(), inputs, active, reverifyTierStatic, 101)
 		return
@@ -128,7 +128,7 @@ func TestReverification_AHeldURLThePassCutsOffStaysHeld(t *testing.T) {
 	require.Len(t, probes, 1)
 	require.True(t, probes[0].admission.URLRefused(0), "setup: the pass refuses it on checks the deadline cut off")
 	require.False(t, probes[0].admission.URLRefusalRan(0), "setup: which is no strike")
-	applyReverification(inputs, map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeSession(provider.Name)}, reverifyTierStatic, 101, probes)
+	applyReverification(inputs, map[uint64]*routersession.ProviderSessions{0: makeSession(provider.Name)}, reverifyTierStatic, 101, probes)
 
 	after := admissions.admissionFor(provider)
 	require.True(t, after.URLHeld(0), "still held, a route's last url")
@@ -196,7 +196,7 @@ func TestApplyReverification_AProviderServedOnlyByHeldURLsThatFailsIsDemotedAtOn
 			inputs.retries = newRetrySchedule()
 
 			up.become(path, upWrongChain)
-			active := map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeSession(provider.Name)}
+			active := map[uint64]*routersession.ProviderSessions{0: makeSession(provider.Name)}
 			next, demoted, _ := probeAndApplyReverification(t.Context(), inputs, active, reverifyTierStatic, 101)
 			streak := inputs.demoteFailStreak[retryKey(reverifyTierStatic, provider.Name)]
 			if tc.heldOnly {

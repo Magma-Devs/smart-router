@@ -105,7 +105,7 @@ func TestReverification_ARestNodeThatAnswers404ToEveryPathKeepsItsState(t *testi
 
 			notFound.Store(true)
 			inputs := reverifyInputsOn(t, "rest", parser, admissions, provider)
-			got := runCycles(t, inputs, map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeSession(provider.Name)}, 2*reverifyDemoteThreshold)
+			got := runCycles(t, inputs, map[uint64]*routersession.ProviderSessions{0: makeSession(provider.Name)}, 2*reverifyDemoteThreshold)
 			require.Contains(t, got, provider.Name, "the provider stays paired")
 			require.Empty(t, inputs.demoteFailStreak, "its demote count does not move")
 			kept := admissions.admissionFor(provider)
@@ -136,7 +136,7 @@ func TestReverification_AGRPCUrlThatCannotBeDialedKeepsItsState(t *testing.T) {
 
 	admissions := newAdmissionRegistry()
 	inputs := reverifyInputsOn(t, "grpc", parser, admissions, provider)
-	got := runCycles(t, inputs, map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeSession(provider.Name)}, reverifyDemoteThreshold)
+	got := runCycles(t, inputs, map[uint64]*routersession.ProviderSessions{0: makeSession(provider.Name)}, reverifyDemoteThreshold)
 	require.Contains(t, got, provider.Name, "the provider stays paired")
 	require.Empty(t, inputs.demoteFailStreak, "its demote count does not move")
 	kept := admissions.admissionFor(provider)

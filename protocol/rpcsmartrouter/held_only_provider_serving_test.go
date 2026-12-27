@@ -216,7 +216,7 @@ func TestPublishServingTier_AProviderServedOnlyByHeldURLs(t *testing.T) {
 	rpsr := newVerificationFailedRouter(t, spec, inputs)
 	rpsr.providerSessions[chainKey] = sessionsFor(provider.Name)
 	pass := func() {
-		probeAndApplyReverification(t.Context(), inputs, map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeSession(provider.Name)}, reverifyTierStatic, 101)
+		probeAndApplyReverification(t.Context(), inputs, map[uint64]*routersession.ProviderSessions{0: makeSession(provider.Name)}, reverifyTierStatic, 101)
 		rpsr.publishServingTierLocked(chainKey)
 	}
 

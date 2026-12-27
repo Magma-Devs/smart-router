@@ -2,6 +2,7 @@ package chainlib
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
@@ -35,6 +36,9 @@ func (apip *BaseChainParser) walkRPCMessages(msgs []rpcInterfaceMessages.Jsonrpc
 	blockHashes := []string{}
 	parsedDefault := true
 	var elements []BatchElement
+	// A batch's api name is its elements' names joined by SEP, written once per element: joined onto
+	// the growing name instead, the copying grows with the square of the batch's size.
+	var batchName strings.Builder
 	if isBatch {
 		elements = make([]BatchElement, 0, len(msgs))
 	}
@@ -139,6 +143,11 @@ func (apip *BaseChainParser) walkRPCMessages(msgs []rpcInterfaceMessages.Jsonrpc
 			// 3. we need to set the requested block to be the latest of them all or not_applicable
 			// 4. we need to take the most comprehensive apiCollection (addon)
 			// 5. take the strictest category
+			if idx == 1 {
+				batchName.WriteString(api.Name)
+			}
+			batchName.WriteString(SEP)
+			batchName.WriteString(apiCont.api.Name)
 			category := api.GetCategory()
 			category = category.Combine(apiCont.api.GetCategory())
 			if apiCollectionForMessage.CollectionData.AddOn != "" && apiCollectionForMessage.CollectionData.AddOn != apiCollection.CollectionData.AddOn {
@@ -151,7 +160,6 @@ func (apip *BaseChainParser) walkRPCMessages(msgs []rpcInterfaceMessages.Jsonrpc
 			}
 			api = &spectypes.Api{
 				Enabled:      api.Enabled && apiCont.api.Enabled,
-				Name:         api.Name + SEP + apiCont.api.Name,
 				ComputeUnits: api.ComputeUnits + apiCont.api.ComputeUnits,
 				Category:     category,
 				BlockParsing: spectypes.BlockParser{
@@ -164,6 +172,9 @@ func (apip *BaseChainParser) walkRPCMessages(msgs []rpcInterfaceMessages.Jsonrpc
 		}
 	}
 	latestRequestedBlock, earliestRequestedBlock := blockFold.blocks()
+	if batchName.Len() > 0 {
+		api.Name = batchName.String() // the api built above for the batch, never the spec's own
+	}
 
 	return &rpcMessageWalk{
 		api: api, collection: apiCollection, latest: latestRequestedBlock,

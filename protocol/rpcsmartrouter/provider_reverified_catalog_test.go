@@ -37,7 +37,7 @@ func TestProviderReverifiedCatalog_MatchesTheLinesWritten(t *testing.T) {
 		},
 	}
 	cycle := func(epoch uint64, present ...string) {
-		fresh := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+		fresh := map[uint64]*routersession.ProviderSessions{}
 		for i, name := range present {
 			fresh[uint64(i)] = makeSession(name)
 		}
@@ -51,7 +51,7 @@ func TestProviderReverifiedCatalog_MatchesTheLinesWritten(t *testing.T) {
 	cycle(3, "A") // B recovered
 	// A passes a pass that admits it for other services than the last one did: rebuilt.
 	inputs.recordAdmission = func(*routersession.RPCStaticProviderEndpoint, chainlib.ProviderAdmission) bool { return true }
-	applyReverification(inputs, map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeSession("A")}, reverifyTierStatic, 4,
+	applyReverification(inputs, map[uint64]*routersession.ProviderSessions{0: makeSession("A")}, reverifyTierStatic, 4,
 		[]reverifyProbe{{provider: inputs.configuredStatic[0], validated: true, started: time.Now()}})
 
 	var outcomes []string

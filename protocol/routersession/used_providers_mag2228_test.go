@@ -28,7 +28,7 @@ func TestMigrateUnwantedProviders(t *testing.T) {
 	t.Run("in-flight (used) provider also carries", func(t *testing.T) {
 		up := NewUsedProviders(nil)
 		// nil Session => the empty routerKey; puts providerB in providers[empty]
-		up.AddUsed(ConsumerSessionsMap{"providerB": &SessionInfo{}}, nil)
+		up.AddUsed(SessionsMap{"providerB": &SessionInfo{}}, nil)
 
 		up.MigrateUnwantedProviders(emptyKey, archiveKey)
 

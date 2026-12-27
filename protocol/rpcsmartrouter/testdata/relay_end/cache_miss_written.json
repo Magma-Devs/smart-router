@@ -2,7 +2,7 @@
   "GUID": "7400",
   "api_interface": "jsonrpc",
   "cache": {
-    "key": "201a3791f0452c6f",
+    "key": "63831fcf8489ce6e",
     "key_kind": "final_block",
     "lookup": "not_found",
     "write": "finalized"

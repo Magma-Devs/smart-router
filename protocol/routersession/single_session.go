@@ -8,12 +8,12 @@ import (
 	"github.com/magma-Devs/smart-router/utils"
 )
 
-type SingleConsumerSession struct {
+type SingleSession struct {
 	CuSum         uint64
 	LatestRelayCu uint64 // set by GetSessions cuNeededForSession
 	QoSManager    *qos.QoSManager
 	SessionId     int64
-	Parent        *ConsumerSessionsWithProvider
+	Parent        *ProviderSessions
 	lock          utils.Mutex
 	RelayNum      uint64
 	LatestBlock   int64
@@ -36,12 +36,12 @@ type SingleConsumerSession struct {
 }
 
 // returns the expected latency to a threshold.
-func (cs *SingleConsumerSession) CalculateExpectedLatency(timeoutGivenToRelay time.Duration) time.Duration {
+func (cs *SingleSession) CalculateExpectedLatency(timeoutGivenToRelay time.Duration) time.Duration {
 	expectedLatency := (timeoutGivenToRelay / 2)
 	return expectedLatency
 }
 
-func (scs *SingleConsumerSession) SetUsageForSession(cuNeededForSession uint64, reputationReport *pairingtypes.QualityOfServiceReport, usedProviders UsedProvidersInf, routerKey RouterKey) error {
+func (scs *SingleSession) SetUsageForSession(cuNeededForSession uint64, reputationReport *pairingtypes.QualityOfServiceReport, usedProviders UsedProvidersInf, routerKey RouterKey) error {
 	scs.LatestRelayCu = cuNeededForSession // set latestRelayCu
 	scs.RelayNum += RelayNumberIncrement   // increase relayNum
 	if scs.RelayNum > 1 {
@@ -57,11 +57,11 @@ func (scs *SingleConsumerSession) SetUsageForSession(cuNeededForSession uint64, 
 // its provider under: AddUsed reads it from here. A release has to name the same key. The
 // request's own extensions are not always that key, because a request that degrades to a
 // regular provider takes its sessions under the plain key.
-func (scs *SingleConsumerSession) RouterKey() RouterKey {
+func (scs *SingleSession) RouterKey() RouterKey {
 	return scs.routerKey
 }
 
-func (scs *SingleConsumerSession) Free(err error) {
+func (scs *SingleSession) Free(err error) {
 	if scs.usedProviders != nil {
 		scs.usedProviders.RemoveUsed(scs.Parent.PublicAddress, scs.routerKey, err)
 		scs.usedProviders = nil
@@ -82,7 +82,7 @@ func (scs *SingleConsumerSession) Free(err error) {
 // alone — being busy right now says nothing about whether it will be blocklisted once it is
 // free — so this can run on every session a provider holds, not only the one matching the
 // connection a request needs, without disturbing one that is still doing work.
-func (session *SingleConsumerSession) isReclaimable() bool {
+func (session *SingleSession) isReclaimable() bool {
 	if !session.lock.TryLock() {
 		return false
 	}
@@ -90,7 +90,7 @@ func (session *SingleConsumerSession) isReclaimable() bool {
 	return session.BlockListed
 }
 
-func (session *SingleConsumerSession) TryUseSession() (blocked bool, ok bool) {
+func (session *SingleSession) TryUseSession() (blocked bool, ok bool) {
 	if session.lock.TryLock() {
 		if session.BlockListed { // this session cannot be used.
 			session.lock.Unlock()
@@ -113,20 +113,20 @@ func (session *SingleConsumerSession) TryUseSession() (blocked bool, ok bool) {
 	return false, false
 }
 
-// Verify the consumerSession is locked when getting to this function, if its not locked throw an error
-func (consumerSession *SingleConsumerSession) VerifyLock() error {
-	if consumerSession.lock.TryLock() { // verify.
+// Verify the session is locked when getting to this function, if its not locked throw an error
+func (session *SingleSession) VerifyLock() error {
+	if session.lock.TryLock() { // verify.
 		// if we managed to lock throw an error for misuse.
-		defer consumerSession.Free(nil)
+		defer session.Free(nil)
 		// if failed to lock we should block session as it seems like a very rare case.
-		consumerSession.BlockListed = true // block this session from future usages
-		utils.FormatError("Verify Lock failed on session Failure, blocking session", nil, utils.LogAttr("consumerSession", consumerSession))
+		session.BlockListed = true // block this session from future usages
+		utils.FormatError("Verify Lock failed on session Failure, blocking session", nil, utils.LogAttr("consumerSession", session))
 		return LockMisUseDetectedError
 	}
 	return nil
 }
 
-func (scs *SingleConsumerSession) VerifyProviderUniqueIdAndStoreIfFirstTime(providerUniqueId string) bool {
+func (scs *SingleSession) VerifyProviderUniqueIdAndStoreIfFirstTime(providerUniqueId string) bool {
 	if scs.providerUniqueId == "" {
 		utils.FormatTrace("First time getting providerUniqueId for SingleConsumerSession",
 			utils.LogAttr("sessionId", scs.SessionId),
@@ -140,13 +140,13 @@ func (scs *SingleConsumerSession) VerifyProviderUniqueIdAndStoreIfFirstTime(prov
 	return providerUniqueId == scs.providerUniqueId
 }
 
-func (scs *SingleConsumerSession) GetProviderUniqueId() string {
+func (scs *SingleSession) GetProviderUniqueId() string {
 	return scs.providerUniqueId
 }
 
 // GetDirectConnection returns the DirectRPCConnection if this is a smart router session
 // Returns (connection, true) if this is a direct RPC session, (nil, false) otherwise
-func (scs *SingleConsumerSession) GetDirectConnection() (DirectRPCConnection, bool) {
+func (scs *SingleSession) GetDirectConnection() (DirectRPCConnection, bool) {
 	if drsc, ok := scs.Connection.(*DirectRPCSessionConnection); ok {
 		return drsc.DirectConnection, true
 	}
@@ -155,7 +155,7 @@ func (scs *SingleConsumerSession) GetDirectConnection() (DirectRPCConnection, bo
 
 // GetProviderConnection returns the EndpointConnection if this is a consumer session
 // Returns (connection, true) if this is a provider-relay session, (nil, false) otherwise
-func (scs *SingleConsumerSession) GetProviderConnection() (*EndpointConnection, bool) {
+func (scs *SingleSession) GetProviderConnection() (*EndpointConnection, bool) {
 	if prc, ok := scs.Connection.(*ProviderRelayConnection); ok {
 		return prc.EndpointConnection, true
 	}
@@ -163,14 +163,14 @@ func (scs *SingleConsumerSession) GetProviderConnection() (*EndpointConnection, 
 }
 
 // IsDirectRPC returns true if this session uses direct RPC (smart router mode)
-func (scs *SingleConsumerSession) IsDirectRPC() bool {
+func (scs *SingleSession) IsDirectRPC() bool {
 	_, ok := scs.Connection.(*DirectRPCSessionConnection)
 	return ok
 }
 
 // GetSessionQoSManager returns the QoS manager from the connection
 // Falls back to the legacy QoSManager field if Connection is nil (backward compatibility)
-func (scs *SingleConsumerSession) GetSessionQoSManager() *qos.QoSManager {
+func (scs *SingleSession) GetSessionQoSManager() *qos.QoSManager {
 	if scs.Connection != nil {
 		return scs.Connection.GetQoSManager()
 	}

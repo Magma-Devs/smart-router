@@ -14,7 +14,7 @@ var benchTestConfiguredNames = []string{"provider@primary0", "provider@primary1"
 
 // configureFromPairing records every provider the session manager holds as configured, the way the
 // router records its config at boot when every configured provider passed verification.
-func configureFromPairing(csm *ConsumerSessionManager) {
+func configureFromPairing(csm *SessionManager) {
 	csm.lock.RLock()
 	names := []string{}
 	for address := range csm.pairing {
@@ -84,8 +84,8 @@ func TestSelectedProvider_AConfiguredProviderThatCannotServeIsNotMarked(t *testi
 		pinned := mkProviderForBenchTest("provider@primary0")
 		capable := mkProviderForBenchTest("provider@primary1")
 		capable.Endpoints[0].Addons = map[string]struct{}{addon: {}}
-		csm := CreateConsumerSessionManager()
-		require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, map[uint64]*ConsumerSessionsWithProvider{0: pinned, 1: capable}, nil))
+		csm := CreateSessionManager()
+		require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, map[uint64]*ProviderSessions{0: pinned, 1: capable}, nil))
 		csm.SetConfiguredProviderNames([]string{"provider@primary0", "provider@primary1"})
 
 		_, err := csm.GetSessions(context.Background(), 1, cuForFirstRequest, NewUsedProviders(nil), servicedBlockNumber, addon, nil, common.NO_STATE, 0, "", "provider@primary0")

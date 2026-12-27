@@ -364,16 +364,21 @@ func TestCacheWriteSkip_EveryReasonIsCountedAndCarried(t *testing.T) {
 	cases := []struct {
 		name   string
 		reason string
-		// gated: the decision is one of the two gates that stand before tryCacheWrite.
-		gated bool
-		scene func(*testing.T) (*RPCSmartRouterServer, chainlib.ProtocolMessage, *common.RelayResult)
+		// gated: the decision is one of the three gates that stand before tryCacheWrite.
+		// degraded is what the caller of that gate says of the request.
+		gated, degraded bool
+		scene           func(*testing.T) (*RPCSmartRouterServer, chainlib.ProtocolMessage, *common.RelayResult)
 	}{
 		{
 			name: "a reply from a url held out of rotation", reason: common.CacheWriteSkipUnverifiedURL, gated: true,
 			scene: eth(balanceAt("0x10"), decisionTip, func(_ *RPCSmartRouterServer, result *common.RelayResult) { result.FromUnverifiedURL = true }),
 		},
 		{
-			name: "a reply served without an extension the request asked for", reason: common.CacheWriteSkipDegradedExtension, gated: true,
+			name: "a reply served without an extension the request asked for", reason: common.CacheWriteSkipDegradedExtension, gated: true, degraded: true,
+			scene: eth(balanceAt("0x10"), decisionTip, nil),
+		},
+		{
+			name: "a cross-validated reply whose providers agreed on one field", reason: common.CacheWriteSkipCompareField, gated: true,
 			scene: eth(balanceAt("0x10"), decisionTip, nil),
 		},
 		{
@@ -497,7 +502,7 @@ func TestCacheWriteSkip_EveryReasonIsCountedAndCarried(t *testing.T) {
 			read := additionalCacheMetricsOf(server)
 
 			if tc.gated {
-				server.cacheWriteGated(msg, result)
+				server.cacheWriteGated(msg, result, tc.degraded)
 			} else {
 				server.tryCacheWrite(context.Background(), msg, result)
 			}
@@ -596,7 +601,7 @@ func TestCacheWriteDecision_NoneWithoutAnActiveCache(t *testing.T) {
 			server.tryCacheWrite(context.Background(), msg, result)
 			unverified := decisionReply(decisionBalance)
 			unverified.FromUnverifiedURL = true
-			server.cacheWriteGated(msg, unverified)
+			server.cacheWriteGated(msg, unverified, false)
 
 			require.Equal(t, common.CacheWriteDecision{}, result.CacheWrite)
 			require.Equal(t, common.CacheWriteDecision{}, unverified.CacheWrite)

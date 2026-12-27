@@ -140,7 +140,14 @@ const (
 	// method with forbid-caller-cv and a subscription: there this header is ignored with them. The
 	// caller tells by router-cross-validation-all-providers on the reply, which lists the providers
 	// asked: it is absent, or it lists a provider outside the named groups (MAG-6214).
-	CROSS_VALIDATION_HEADER_GROUPS                = "router-cross-validation-groups"
+	CROSS_VALIDATION_HEADER_GROUPS = "router-cross-validation-groups"
+	// CROSS_VALIDATION_HEADER_COMPARE_FIELD names one field of the reply by its path ("result.hash").
+	// The router then compares that field alone, and a reply without it never counts toward agreement.
+	// An operator's policy that mandates cross-validation for the method wins: the header is ignored
+	// and the whole reply is compared. CROSS_VALIDATION_COMPARED_FIELD_HEADER on the reply names the
+	// field that was compared, and is absent when the whole reply was (MAG-6645).
+	CROSS_VALIDATION_HEADER_COMPARE_FIELD         = "router-cross-validation-compare-field"
+	CROSS_VALIDATION_COMPARED_FIELD_HEADER        = "router-cross-validation-compared-field"
 	CROSS_VALIDATION_ALL_PROVIDERS_HEADER_NAME    = "router-cross-validation-all-providers"
 	CROSS_VALIDATION_STATUS_HEADER_NAME           = "router-cross-validation-status"
 	CROSS_VALIDATION_AGREEING_PROVIDERS_HEADER    = "router-cross-validation-agreeing-providers"
@@ -160,8 +167,8 @@ const (
 	CROSS_VALIDATION_PLURALITY_SIZE_HEADER      = "router-cross-validation-plurality-size"
 	CROSS_VALIDATION_PLURALITY_PROVIDERS_HEADER = "router-cross-validation-plurality-providers"
 	// send http request to /router/health to see if the process is up - (ret code 200)
-	DEFAULT_HEALTH_PATH                                       = "/router/health"
-	MAXIMUM_ALLOWED_TIMEOUT_EXTEND_MULTIPLIER_BY_THE_CONSUMER = 4
+	DEFAULT_HEALTH_PATH                                     = "/router/health"
+	MAXIMUM_ALLOWED_TIMEOUT_EXTEND_MULTIPLIER_BY_THE_CLIENT = 4
 )
 
 // FORCE_CACHE_REFRESH_SKIPS names what a request carrying FORCE_CACHE_REFRESH_HEADER_NAME skips: the
@@ -190,6 +197,7 @@ const (
 	CrossValidationReasonInsufficientResponses = "insufficient-responses" // fewer successful responses than the agreement threshold
 	CrossValidationReasonNoAgreement           = "no-agreement"           // enough responses, but none agreed up to the threshold
 	CrossValidationReasonDiversityUnmet        = "diversity-unmet"        // a quorum agreed, but did not span the required number of groups
+	CrossValidationReasonCompareFieldMissing   = "compare-field-missing"  // enough responses, but none carries the one field the request compares (MAG-6645)
 
 	// Request-time (structural) reasons: the request was aborted before any relay completed because the
 	// candidate provider set cannot satisfy the policy. Unlike the quorum-time reasons, a retry against
@@ -235,11 +243,12 @@ var SPECIAL_DIRECTIVE_HEADERS = map[string]struct{}{
 	CROSS_VALIDATION_HEADER_MAX_PARTICIPANTS:    {},
 	CROSS_VALIDATION_HEADER_AGREEMENT_THRESHOLD: {},
 	CROSS_VALIDATION_HEADER_GROUPS:              {},
+	CROSS_VALIDATION_HEADER_COMPARE_FIELD:       {},
 }
 
 type UserData struct {
-	ConsumerIp string
-	DappId     string
+	ClientIp string
+	DappId   string
 }
 
 type NodeUrl struct {
@@ -403,7 +412,7 @@ func (url *NodeUrl) LowerContextTimeout(ctx context.Context, processingTimeout t
 	// allowing the consumer's context to increase the timeout by up to x2
 	// this allows the consumer to get extra timeout than the spec up to a threshold so
 	// the provider wont be attacked by infinite context timeout
-	processingTimeout *= MAXIMUM_ALLOWED_TIMEOUT_EXTEND_MULTIPLIER_BY_THE_CONSUMER
+	processingTimeout *= MAXIMUM_ALLOWED_TIMEOUT_EXTEND_MULTIPLIER_BY_THE_CLIENT
 	if url == nil || url.Timeout <= 0 {
 		return CapContextTimeout(ctx, processingTimeout)
 	}
@@ -764,6 +773,9 @@ type RelayResult struct {
 	IsNodeError         bool
 	ResponseHash        [32]byte // cached SHA256 hash of Reply.Data for cross-validation comparison, zero-value if not computed
 	IsUnsupportedMethod bool     // Indicates this node error is an unsupported method (zero CU, cached)
+	// ResponseHashComputed marks ResponseHash as computed. A zero hash is then a result, not an absence: a
+	// request that compares one field hashes a reply without that field to zero (MAG-6645).
+	ResponseHashComputed bool
 	// CrossValidationFailureReason distinguishes WHY cross-validation failed, surfaced to the client via
 	// the router-cross-validation-failure-reason header. One of CrossValidationReason* ("" on success).
 	CrossValidationFailureReason string

@@ -40,10 +40,10 @@ func TestGrpcListener_AHandlerFailureIsAnsweredUnderTheRequestsID(t *testing.T) 
 	utils.EnableDebugLogBuffer(1000)
 	t.Cleanup(utils.DisableDebugLogBuffer)
 	sender := failingRelaySender()
-	newGrpc := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCConsumerLogs) ChainListener {
+	newGrpc := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCLogs) ChainListener {
 		return NewGrpcChainListener(ctx, endpoint, relay, alwaysHealthyReporter{}, logger, sender.parser)
 	}
-	addr := serveWithFlags(t, newGrpc, spectypes.APIInterfaceGrpc, sender, common.ConsumerCmdFlags{})
+	addr := serveWithFlags(t, newGrpc, spectypes.APIInterfaceGrpc, sender, common.CmdFlags{})
 	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
 	defer conn.Close()

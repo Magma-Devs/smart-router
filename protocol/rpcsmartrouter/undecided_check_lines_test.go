@@ -100,7 +100,7 @@ func TestUndecidedCheckLines_SayWhatTheRouterDidWithTheURL(t *testing.T) {
 			if tc.reverify.fail != nil {
 				tc.reverify.fail(node)
 			}
-			paired := runCycles(t, reverifyInputsFor(t, admissions, provider), map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeSession(provider.Name)}, 1)
+			paired := runCycles(t, reverifyInputsFor(t, admissions, provider), map[uint64]*routersession.ProviderSessions{0: makeSession(provider.Name)}, 1)
 			require.Contains(t, paired, provider.Name, "the provider stays paired")
 			requireLines(captured.all()[atBoot:], *tc.reverify)
 		})

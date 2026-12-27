@@ -13,7 +13,7 @@ import (
 // TestBackupProviderCount is MAG-2783: cross-validation's max-participants: all needs the backup pool
 // size, which was otherwise invisible to cross-validation entirely.
 func TestBackupProviderCount(t *testing.T) {
-	csm := createConsumerSessionManagerWithMetrics(nil)
+	csm := createSessionManagerWithMetrics(nil)
 	require.Equal(t, 0, csm.BackupProviderCount(), "no backups loaded yet")
 
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight,
@@ -28,7 +28,7 @@ func TestBackupProviderCount(t *testing.T) {
 // pick for the request — a backup blocked this epoch, or one that does not serve the request's addon, is
 // not a candidate.
 func TestCrossValidationCountsForRequest_BackupsAreWhatTheSelectorCanPick(t *testing.T) {
-	csm := createConsumerSessionManagerWithMetrics(nil)
+	csm := createSessionManagerWithMetrics(nil)
 	backups := createNamedPairingList("backup-a", "backup-b", "backup-c")
 	backups[0].Endpoints[0].Addons = map[string]struct{}{"archive": {}}
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createNamedPairingList("primary-a"), backups))
@@ -44,7 +44,7 @@ func TestCrossValidationCountsForRequest_BackupsAreWhatTheSelectorCanPick(t *tes
 	require.Equal(t, 2, guardCounts(""), "a backup blocked this epoch is not a candidate")
 
 	ignored := &ignoredProviders{providers: make(map[string]struct{}), currentEpoch: firstEpochHeight}
-	picked, err := csm.getValidConsumerSessionsWithProviderFromBackupProviderList(ctx, 3, ignored, cuForFirstRequest, servicedBlockNumber, "", nil, nil, 0, NewUsedProviders(nil))
+	picked, err := csm.getValidProviderSessionsFromBackupProviderList(ctx, 3, ignored, cuForFirstRequest, servicedBlockNumber, "", nil, nil, 0, NewUsedProviders(nil))
 	require.NoError(t, err)
 	require.Len(t, picked, guardCounts(""), "the guard counts exactly what the selector picks")
 }
@@ -54,7 +54,7 @@ func TestCrossValidationCountsForRequest_BackupsAreWhatTheSelectorCanPick(t *tes
 // addon only some providers serve, and beside them every provider held for the route, in rotation or
 // not, and every primary held, whatever its route.
 func TestCrossValidationCountsForRequest(t *testing.T) {
-	csm := createConsumerSessionManagerWithMetrics(nil)
+	csm := createSessionManagerWithMetrics(nil)
 	primaries := createNamedPairingList("primary-a", "primary-b", "primary-c")
 	primaries[0].GroupLabel, primaries[1].GroupLabel = "east", "east"
 	primaries[2].Endpoints[0].Addons = map[string]struct{}{"archive": {}}
@@ -102,7 +102,7 @@ func TestCrossValidationCountsForRequest(t *testing.T) {
 // asked could take the request (a primary in rotation, or a backup the backup selector could pick),
 // and goes to the backup tier when the request has not reached it.
 func TestUntriedProvidersForRequest(t *testing.T) {
-	csm := createConsumerSessionManagerWithMetrics(nil)
+	csm := createSessionManagerWithMetrics(nil)
 	backups := createNamedPairingList("backup-a")
 	backups[0].Endpoints[0].Addons = map[string]struct{}{"archive": {}}
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createNamedPairingList("primary-a", "primary-b"), backups))
@@ -154,11 +154,11 @@ func TestUntriedProvidersForRequest(t *testing.T) {
 // rotation and blocks it; until then the guard's own counts (CrossValidationCountsForRequest) still hold
 // it.
 func TestInRotationCounts_AProviderWhoseURLsAreAllHeldCountsOut(t *testing.T) {
-	csm := createConsumerSessionManagerWithMetrics(nil)
+	csm := createSessionManagerWithMetrics(nil)
 	primaries := createNamedPairingList("primary-a", "primary-b", "primary-c")
 	primaries[0].GroupLabel, primaries[1].GroupLabel, primaries[2].GroupLabel = "east", "east", "west"
 	backups := createNamedPairingList("backup-a", "backup-b")
-	for _, provider := range []*ConsumerSessionsWithProvider{primaries[2], backups[1]} {
+	for _, provider := range []*ProviderSessions{primaries[2], backups[1]} {
 		for _, endpoint := range provider.Endpoints {
 			require.True(t, endpoint.AddStateReason(EndpointDisableVerificationInconclusive, time.Now(), 0))
 		}

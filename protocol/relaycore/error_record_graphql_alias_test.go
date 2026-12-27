@@ -40,7 +40,7 @@ func TestGraphQLErrorRecordsReadAPathAtTheFieldsName(t *testing.T) {
 	usedProviders := routersession.NewUsedProviders(nil)
 	rp := NewRelayProcessor(ctx, nil, RelayProcessorMetrics, RelayProcessorMetrics, newMockRelayStateMachineWithSelection(protocolMessage, usedProviders, Stateless))
 	require.NoError(t, usedProviders.TryLockSelection(ctx))
-	usedProviders.AddUsed(routersession.ConsumerSessionsMap{"node@test": &routersession.SessionInfo{}}, nil)
+	usedProviders.AddUsed(routersession.SessionsMap{"node@test": &routersession.SessionInfo{}}, nil)
 
 	body := `{"data":null,"errors":[` +
 		`{"message":"Could not find the referenced transaction","path":["tx","effects"],"extensions":{"code":"NOT_FOUND"}},` +
