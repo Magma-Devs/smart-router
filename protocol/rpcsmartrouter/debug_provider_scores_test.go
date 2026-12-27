@@ -43,7 +43,7 @@ func (o *fixedScoreOptimizer) CalculateQoSScoresForMetrics(allAddresses []string
 // newScoresMux wires a debug mux over a QoS client holding one scored provider on ETH1.
 func newScoresMux(t *testing.T) http.Handler {
 	t.Helper()
-	qosClient := metrics.NewConsumerOptimizerQoSClient("consumer", metrics.NoopUsageSink{})
+	qosClient := metrics.NewOptimizerQoSClient("consumer", metrics.NoopUsageSink{})
 	qosClient.RegisterOptimizer(&fixedScoreOptimizer{composite: 0.85, availability: 0.99}, "ETH1")
 	qosClient.UpdatePairingListStake(map[string]int64{"provider@provider1": 1000}, "ETH1", 7)
 
@@ -115,7 +115,7 @@ func TestDebugProviderScores_UnavailableIsNot200(t *testing.T) {
 	require.NotEmpty(t, rr.Body.String(), "the failure says why")
 
 	// Registered chain, but no providers known yet.
-	qosClient := metrics.NewConsumerOptimizerQoSClient("consumer", metrics.NoopUsageSink{})
+	qosClient := metrics.NewOptimizerQoSClient("consumer", metrics.NoopUsageSink{})
 	qosClient.RegisterOptimizer(&fixedScoreOptimizer{}, "ETH1")
 	empty := buildDebugMux(debugMuxDeps{optimizers: newEmptyOptimizersRouter(), offsetNano: &offsetNano, qosClient: qosClient})
 	rr = getDebugRouter(empty, "/debug/provider-scores")
@@ -130,7 +130,7 @@ func TestDebugProviderScores_UnavailableIsNot200(t *testing.T) {
 // measured" — the silent pass this endpoint exists to end, narrowed from the whole router to one
 // chain. The answer must name the chain that produced nothing.
 func TestDebugProviderScores_PartlyPopulatedRouterNamesTheEmptyChain(t *testing.T) {
-	qosClient := metrics.NewConsumerOptimizerQoSClient("consumer", metrics.NoopUsageSink{})
+	qosClient := metrics.NewOptimizerQoSClient("consumer", metrics.NoopUsageSink{})
 	// ETH1 is populated; SOLANA is registered but has no providers known yet.
 	qosClient.RegisterOptimizer(&fixedScoreOptimizer{composite: 0.85, availability: 0.99}, "ETH1")
 	qosClient.UpdatePairingListStake(map[string]int64{"provider@provider1": 1000}, "ETH1", 7)
@@ -171,7 +171,7 @@ func TestDebugProviderScores_CarriesEndpointURLsForJoin(t *testing.T) {
 	// declaration order (and that the second does not overwrite the first).
 	const urlA, urlB = "http://127.0.0.1:1/a", "http://127.0.0.2:2/b"
 
-	csm := routersession.NewConsumerSessionManager(
+	csm := routersession.NewSessionManager(
 		&routersession.RPCEndpoint{NetworkAddress: "127.0.0.1:0", ChainID: chainID, ApiInterface: apiInterface, HealthCheckPath: "/"},
 		provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, chainID),
 		nil, "provider@test", routersession.NewActiveSubscriptionProvidersStorage(),
@@ -187,11 +187,11 @@ func TestDebugProviderScores_CarriesEndpointURLsForJoin(t *testing.T) {
 			DirectConnections: []routersession.DirectRPCConnection{conn},
 		})
 	}
-	require.NoError(t, csm.UpdateAllProviders(1, map[uint64]*routersession.ConsumerSessionsWithProvider{
-		0: routersession.NewConsumerSessionWithProvider(providerAddr, endpoints, 999999, 1, int64(1)),
+	require.NoError(t, csm.UpdateAllProviders(1, map[uint64]*routersession.ProviderSessions{
+		0: routersession.NewProviderSessions(providerAddr, endpoints, 999999, 1, int64(1)),
 	}, nil))
 
-	qosClient := metrics.NewConsumerOptimizerQoSClient("consumer", metrics.NoopUsageSink{})
+	qosClient := metrics.NewOptimizerQoSClient("consumer", metrics.NoopUsageSink{})
 	qosClient.RegisterOptimizer(&fixedScoreOptimizer{composite: 0.5, availability: 1}, chainID)
 	qosClient.UpdatePairingListStake(map[string]int64{providerAddr: 10}, chainID, 1)
 
@@ -200,7 +200,7 @@ func TestDebugProviderScores_CarriesEndpointURLsForJoin(t *testing.T) {
 		optimizers: newEmptyOptimizersRouter(),
 		offsetNano: &offsetNano,
 		qosClient:  qosClient,
-		router:     &RPCSmartRouter{sessionManagers: map[string]*routersession.ConsumerSessionManager{"ETH1-jsonrpc": csm}},
+		router:     &RPCSmartRouter{sessionManagers: map[string]*routersession.SessionManager{"ETH1-jsonrpc": csm}},
 	})
 
 	rr := getDebugRouter(mux, "/debug/provider-scores")

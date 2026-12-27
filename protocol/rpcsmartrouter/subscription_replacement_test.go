@@ -485,3 +485,119 @@ func TestSelectPastWalk_TheClientKeepsTheAttemptMainGivesIt(t *testing.T) {
 		})
 	}
 }
+
+// --- MAG-6553: the relay record of a client that took a replacement's walk over ---------
+
+// TestWSJoin_AClientThatTookAFailedReplacementsWalkOverRecordsItsAttempt: a client that waited on a
+// replacement whose walk opened nothing goes on from where that walk ended, its failed attempts
+// counted as the client's own. Its relay record holds them as its own walk's: the last one that was
+// sent, until an attempt of its own replaces it, and the count of tries. Before, the record held
+// nothing of them: a client whose walk ended on the replacement's error, which it was given, was
+// written as refused before dispatch, with no attempt, and a client that went on counted one try.
+func TestWSJoin_AClientThatTookAFailedReplacementsWalkOverRecordsItsAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// retryLimit overrides the flag; nil reads it.
+		retryLimit func() int
+		// served: the client's walk goes on to the node out of rotation, where its own attempt
+		// replaces the replacement's; else it ends with the replacement's error.
+		served bool
+	}{
+		{"the walk ends with the replacement's error", func() int { return 0 }, false},
+		{"the walk goes on past the replacement's url", nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nodeA := newMockSubscriptionServer()
+			nodeA.messageInterval = 20 * time.Millisecond
+			t.Cleanup(nodeA.Close)
+			hangAddr, dials := hangingListener(t)
+			hang := "ws://" + hangAddr
+			manager, ranks := lastChanceWSManager(t, nodeA.URL(), hang)
+			manager.GetOrCreatePool(&common.NodeUrl{Url: hang}).dialTimeout = 400 * time.Millisecond
+
+			first := lastChanceSubscribe(context.Background(), manager, "first")
+			require.NoError(t, first.err)
+			ranks.Store(&map[string]int{nodeA.URL(): 2})
+			joiner := lastChanceSubscribe(context.Background(), manager, "joiner")
+			require.NoError(t, joiner.err)
+			require.Eventually(t, func() bool { return dials.Load() == 1 }, 5*time.Second, 5*time.Millisecond,
+				"the replacement never dialed the url in rotation")
+			for _, uid := range []string{"first", "joiner"} {
+				require.NoError(t, manager.UnsubscribeAll(context.Background(), "dapp", "10.0.0.1", uid, nil))
+			}
+			require.Eventually(t, func() bool {
+				manager.lock.RLock()
+				defer manager.lock.RUnlock()
+				return len(manager.activeSubscriptions) == 0
+			}, 5*time.Second, 5*time.Millisecond, "the displaced subscription was never released by its clients")
+			require.False(t, wsNoOpenInFlight(manager), "premise: the replacement is still trying the url in rotation")
+			// Set once the replacement walked: it is the client's walk this limit ends.
+			manager.relayRetryLimit = tc.retryLimit
+
+			late := lastChanceSubscribe(context.Background(), manager, "late")
+			require.Equal(t, int32(1), dials.Load(), "premise: the client did not dial the url the replacement failed on")
+			if !tc.served {
+				require.Error(t, late.err, "premise: the client's walk ended with the replacement's error")
+				require.True(t, late.record.Sent, "the attempt whose error the client got is not in its record")
+				require.Equal(t, manager.endpointNames.name(hang), late.record.SentTo)
+				require.Error(t, late.record.Err)
+				require.Equal(t, 1, late.record.Tries)
+				return
+			}
+			require.NoError(t, late.err)
+			require.Equal(t, nodeA.URL(), late.servedFrom)
+			require.Equal(t, manager.endpointNames.name(nodeA.URL()), late.record.SentTo, "the client's own attempt is the record's last")
+			require.NoError(t, late.record.Err)
+			require.Equal(t, 2, late.record.Tries, "the replacement's attempt and the client's own")
+		})
+	}
+}
+
+// TestGRPCJoin_AClientThatTookAFailedReplacementsWalkOverRecordsItsAttempt is the gRPC half: the
+// url in rotation never speaks HTTP/2, and the client's walk ends with the replacement's error.
+func TestGRPCJoin_AClientThatTookAFailedReplacementsWalkOverRecordsItsAttempt(t *testing.T) {
+	nodeA := startFakeStreamingUpstream(t)
+	hang, dials := hangingListener(t)
+	cfg := DefaultGRPCStreamingConfig()
+	cfg.ConnectionTimeout = 400 * time.Millisecond
+	endpoints := []*common.NodeUrl{
+		{Url: "grpc://" + nodeA.addr, GrpcConfig: common.GrpcConfig{AllowInsecure: true}},
+		{Url: "grpc://" + hang, GrpcConfig: common.GrpcConfig{AllowInsecure: true}},
+	}
+	manager := NewDirectGRPCSubscriptionManager(nil, "SUI", spectypes.APIInterfaceGrpc, endpoints, nil, nil, cfg)
+	defer manager.Stop()
+	pool, err := manager.getOrCreatePool(endpoints[0])
+	require.NoError(t, err)
+	pool.descriptors.cache.Store("grpc.reflection.v1.ServerReflection.ServerReflectionInfo", streamingMethodDescriptor(t))
+	ctx := context.Background()
+	message := newGrpcSubscriptionMessage(t)
+
+	_, _, err = manager.StartSubscription(ctx, message, "dapp", "1.1.1.1", "stream-first", nil)
+	require.NoError(t, err)
+	requireUpstreamStreamOpened(t, nodeA)
+	ranks := map[string]int{endpoints[0].Url: 2}
+	manager.SetURLLendRank(func(url string) int { return ranks[url] })
+	_, _, err = manager.StartSubscription(ctx, message, "dapp", "2.2.2.2", "stream-joiner", nil)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return dials.Load() == 1 }, 5*time.Second, 5*time.Millisecond,
+		"the replacement never dialed the url in rotation")
+	require.NoError(t, manager.UnsubscribeAll(ctx, manager.ClientKey("dapp", "1.1.1.1", "stream-first")))
+	require.NoError(t, manager.UnsubscribeAll(ctx, manager.ClientKey("dapp", "2.2.2.2", "stream-joiner")))
+	require.Eventually(t, func() bool {
+		manager.lock.RLock()
+		defer manager.lock.RUnlock()
+		return len(manager.activeSubscriptions) == 0
+	}, 5*time.Second, 5*time.Millisecond, "the displaced stream was never released by its clients")
+	require.False(t, grpcNoOpenInFlight(manager), "premise: the replacement is still dialing the url in rotation")
+	manager.relayRetryLimit = func() int { return 0 }
+
+	lateCtx := chainlib.WithSubscriptionUpstream(ctx)
+	_, _, err = manager.StartSubscription(lateCtx, message, "dapp", "3.3.3.3", "stream-late", nil)
+	require.Error(t, err, "premise: the client's walk ended with the replacement's error")
+	require.Equal(t, int32(1), dials.Load(), "premise: the client did not dial the url the replacement failed on")
+	record := chainlib.SubscriptionUpstreamFrom(lateCtx).Record()
+	require.True(t, record.Sent, "the attempt whose error the client got is not in its record")
+	require.Equal(t, manager.endpointNames.name(endpoints[1].Url), record.SentTo)
+	require.Error(t, record.Err)
+	require.Equal(t, 1, record.Tries)
+}

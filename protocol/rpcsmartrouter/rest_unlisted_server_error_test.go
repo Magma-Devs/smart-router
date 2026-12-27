@@ -81,8 +81,9 @@ func recordedProtocolErrorNames(t *testing.T, guid uint64) []string {
 // TestRESTRelay_UnlistedServerError_IsRecordedAsAProviderFault_MAG5490: through a real router, the
 // relay's own record of an attempt that failed on such a status names the provider fault, as the
 // sender does: relay_end's attempts and its error_code, the coded log line and the error metric. All
-// four said UNKNOWN_ERROR. A status another row names, a status no row names, a 501, JSON-RPC and a
-// write keep what they had, and the write is still unclear.
+// four said UNKNOWN_ERROR. A status another row names, a status no row names, a 501 and a write keep
+// what they had, and the write is still unclear. A JSON-RPC 507 is filed by its sender's verdict, the
+// same NODE_UNLISTED_SERVER_ERROR, since MAG-6556.
 func TestRESTRelay_UnlistedServerError_IsRecordedAsAProviderFault_MAG5490(t *testing.T) {
 	rand.InitRandomSeed()
 	var metricMu sync.Mutex
@@ -132,7 +133,7 @@ func TestRESTRelay_UnlistedServerError_IsRecordedAsAProviderFault_MAG5490(t *tes
 		{"control: REST read 503", "COSMOSHUB", spectypes.APIInterfaceRest, rest, 503, "", http.MethodGet, balance, "", common.RouterErrorNodeServiceUnavailable.Name, true, relayOutcomeNoAnswer},
 		{"control: REST read 600, no row anywhere", "COSMOSHUB", spectypes.APIInterfaceRest, rest, 600, "", http.MethodGet, balance, "", common.RouterErrorUnknown.Name, true, relayOutcomeNoAnswer},
 		{"control: REST read 501, a node error", "COSMOSHUB", spectypes.APIInterfaceRest, rest, 501, "", http.MethodGet, balance, "", common.RouterErrorNodeUnimplemented.Name, false, relayOutcomeNodeError},
-		{"control: JSON-RPC read 507", "ETH1", spectypes.APIInterfaceJsonRPC, eth, 507, "", http.MethodPost, "", relayEndRead, common.RouterErrorUnknown.Name, true, relayOutcomeNoAnswer},
+		{"JSON-RPC read 507, by its sender's verdict", "ETH1", spectypes.APIInterfaceJsonRPC, eth, 507, "", http.MethodPost, "", relayEndRead, unlisted, true, relayOutcomeNoAnswer},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

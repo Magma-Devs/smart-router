@@ -81,7 +81,7 @@ func TestPinnedRequest_NodeErrorEndsTheRequestOnThePinnedUpstream(t *testing.T) 
 	for name, directives := range strictPinShapes {
 		t.Run(name, func(t *testing.T) {
 			relayProcessor, usedProviders := newPinnedHarnessWith(t, directives)
-			sessions := routersession.ConsumerSessionsMap{"provider@pinned": &routersession.SessionInfo{}}
+			sessions := routersession.SessionsMap{"provider@pinned": &routersession.SessionInfo{}}
 
 			relayTaskChannel, err := relayProcessor.GetRelayTaskChannel()
 			require.NoError(t, err)
@@ -128,7 +128,7 @@ func TestPinnedRequest_UnservableUpstreamStopsOnTheFirstRefusal(t *testing.T) {
 // (MAG-4123): it carries the sentinel the send stage stops on at once, so the resend that used to
 // drop the pin and serve the request from a fresher node never runs, and the lag is named.
 func TestPinnedConsistencyRejection_IsTerminalAndNamesTheLag(t *testing.T) {
-	failed := routersession.ConsumerSessionsMap{"chain-evm-1-erigon-active-0": &routersession.SessionInfo{}}
+	failed := routersession.SessionsMap{"chain-evm-1-erigon-active-0": &routersession.SessionInfo{}}
 	lags := map[string]consistencyLag{"chain-evm-1-erigon-active-0": {lag: 15, threshold: 10}}
 
 	err := pinnedConsistencyRejection(context.Background(), failed, lags)
@@ -160,7 +160,7 @@ func TestConsistencyGate_RejectsAStrictPinAndRetriesTheRest(t *testing.T) {
 			_, err := sendToEveryEndpointStale(t, archiveRequest{&MockProtocolMessage{
 				api:              &spectypes.Api{Name: "/cosmos/base/tendermint/v1beta1/blocks/latest"},
 				requestedBlock:   spectypes.LATEST_BLOCK,
-				userData:         common.UserData{DappId: "test", ConsumerIp: "1.2.3.4"},
+				userData:         common.UserData{DappId: "test", ClientIp: "1.2.3.4"},
 				directiveHeaders: tc.directives,
 			}})
 			if tc.strict {
@@ -196,7 +196,7 @@ func TestPinnedRequest_SelectProviderWithAllowRetryRetriesANodeError(t *testing.
 				}
 				batches++
 				provider := fmt.Sprintf("provider@%d", batches)
-				usedProviders.AddUsed(routersession.ConsumerSessionsMap{provider: &routersession.SessionInfo{}}, nil)
+				usedProviders.AddUsed(routersession.SessionsMap{provider: &routersession.SessionInfo{}}, nil)
 				relayProcessor.UpdateBatch(nil)
 				if batches == 1 {
 					relaycoretest.SendNodeError(relayProcessor, provider, time.Millisecond)

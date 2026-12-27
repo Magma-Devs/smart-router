@@ -327,20 +327,20 @@ type GraphQLChainListener struct {
 // NewGraphQLChainListener creates a new instance of GraphQLChainListener
 func NewGraphQLChainListener(ctx context.Context, listenEndpoint *routersession.RPCEndpoint,
 	relaySender RelaySender, healthReporter HealthReporter,
-	rpcConsumerLogs *metrics.RPCConsumerLogs,
+	rpcLogs *metrics.RPCLogs,
 ) (chainListener *GraphQLChainListener) {
 	return &GraphQLChainListener{
 		chainListenerBase: chainListenerBase{
 			endpoint:       listenEndpoint,
 			relaySender:    relaySender,
 			healthReporter: healthReporter,
-			logger:         rpcConsumerLogs,
+			logger:         rpcLogs,
 		},
 	}
 }
 
 // Serve http server for GraphQLChainListener
-func (apil *GraphQLChainListener) Serve(ctx context.Context, cmdFlags common.ConsumerCmdFlags) {
+func (apil *GraphQLChainListener) Serve(ctx context.Context, cmdFlags common.CmdFlags) {
 	if apil == nil {
 		return
 	}

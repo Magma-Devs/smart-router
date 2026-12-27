@@ -95,21 +95,21 @@ func (f *fixedScoreOptimizer) Strategy() provideroptimizer.Strategy {
 }
 func (f *fixedScoreOptimizer) UpdateWeights(map[string]int64, uint64) {}
 
-// newBestModeCSM wires a ConsumerSessionManager to a Best-mode optimizer and returns it
+// newBestModeCSM wires a SessionManager to a Best-mode optimizer and returns it
 // alongside the candidate list in the order the router itself sees, plus the ranking those
 // candidates should produce (fastest first).
 //
 // Latencies are assigned worst-first, so the strongest candidate is the LAST entry in the
 // pairing list. A loop that ignored the scores and simply walked the list would return the
 // exact reverse of the expectation — which is what gives these assertions teeth.
-func newBestModeCSM(t *testing.T) (csm *ConsumerSessionManager, candidates, ranked []string) {
+func newBestModeCSM(t *testing.T) (csm *SessionManager, candidates, ranked []string) {
 	t.Helper()
 	// The package-level protocol RNG panics if used uninitialised, and UpdateAllProviders
 	// reaches it while scattering probe timings. Sibling helpers do the same.
 	rand.InitRandomSeed()
 
 	opt := newFixedScoreOptimizer(provideroptimizer.SelectionModeBest)
-	csm = NewConsumerSessionManager(&RPCEndpoint{"stub", "stub", "stub", false, "/"}, opt, nil, "provider@test", NewActiveSubscriptionProvidersStorage())
+	csm = NewSessionManager(&RPCEndpoint{"stub", "stub", "stub", false, "/"}, opt, nil, "provider@test", NewActiveSubscriptionProvidersStorage())
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createPairingList("", true), nil))
 	time.Sleep(5 * time.Millisecond) // let probes finish, as the sibling tests do
 

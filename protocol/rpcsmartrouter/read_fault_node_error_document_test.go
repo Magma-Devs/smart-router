@@ -171,9 +171,10 @@ func TestRead_AFaultOutsideANodeErrorDocumentStillCounts(t *testing.T) {
 
 // TestRelayInnerDirect_NodeErrorDocumentIsHeldPerRequest drives relayInnerDirect with a request's
 // holder in its context, over JSON-RPC. A client read's error document, inside a 2xx or under a
-// 500, is held, and counts when another endpoint answers the same request; a fault that arrives
-// once the request is answered counts at once; the router's own health check and a write count at
-// once, holder or not.
+// 500, is held, and counts when a different provider answers the same request, not when another url
+// of the same provider does, and not after its endpoint's health is reset; a fault that arrives
+// once a different provider answered counts at once; the router's own health check and a write
+// count at once, holder or not.
 func TestRelayInnerDirect_NodeErrorDocumentIsHeldPerRequest(t *testing.T) {
 	read := &spectypes.Api{Name: "eth_blockNumber"}
 	write := &spectypes.Api{Name: "eth_sendRawTransaction", Category: spectypes.SpecCategory{Stateful: common.CONSISTENCY_SELECT_ALL_PROVIDERS}}
@@ -200,16 +201,40 @@ func TestRelayInnerDirect_NodeErrorDocumentIsHeldPerRequest(t *testing.T) {
 			require.True(t, faulty.endpoint.IsEnabled(), "held: no answer yet")
 			require.Zero(t, faulty.endpoint.ConnectionRefusals)
 
-			answering := newDirectRelayHarness(t, http.StatusOK, answer)
+			answering := newDirectRelayHarness(t, http.StatusOK, answer).ofProvider("another-provider")
 			relay(t, ctx, answering, read, false)
-			require.False(t, faulty.endpoint.IsEnabled(), "another endpoint's answer counts the held fault")
+			require.False(t, faulty.endpoint.IsEnabled(), "a different provider's answer counts the held fault")
 			require.True(t, answering.endpoint.IsEnabled())
 		})
 
-		t.Run(fmt.Sprintf("an error document under a %d after the request was answered counts at once", fault.status), func(t *testing.T) {
+		t.Run(fmt.Sprintf("a client read's error document under a %d is not settled by another url of the same provider", fault.status), func(t *testing.T) {
 			benchAfter(t, 1)
 			ctx := withReadFaultHolder(context.Background())
-			readFaultHolderOf(ctx).answer()
+			faulty := newDirectRelayHarness(t, fault.status, fault.body)
+			relay(t, ctx, faulty, read, false)
+			relay(t, ctx, newDirectRelayHarness(t, http.StatusOK, answer), read, false)
+			require.True(t, faulty.endpoint.IsEnabled(), "still held: only the same provider answered")
+			require.Zero(t, faulty.endpoint.ConnectionRefusals)
+
+			relay(t, ctx, newDirectRelayHarness(t, http.StatusOK, answer).ofProvider("another-provider"), read, false)
+			require.False(t, faulty.endpoint.IsEnabled(), "a different provider's answer counts it")
+		})
+
+		t.Run(fmt.Sprintf("a client read's error document under a %d held before its endpoint's health is reset does not count after it", fault.status), func(t *testing.T) {
+			benchAfter(t, 1)
+			ctx := withReadFaultHolder(context.Background())
+			faulty := newDirectRelayHarness(t, fault.status, fault.body)
+			relay(t, ctx, faulty, read, false)
+			faulty.endpoint.ResetHealth()
+			relay(t, ctx, newDirectRelayHarness(t, http.StatusOK, answer).ofProvider("another-provider"), read, false)
+			require.True(t, faulty.endpoint.IsEnabled(), "the reset cleared the fault held before it")
+			require.Zero(t, faulty.endpoint.ConnectionRefusals)
+		})
+
+		t.Run(fmt.Sprintf("an error document under a %d after a different provider answered counts at once", fault.status), func(t *testing.T) {
+			benchAfter(t, 1)
+			ctx := withReadFaultHolder(context.Background())
+			readFaultHolderOf(ctx).answer("another-provider")
 			faulty := newDirectRelayHarness(t, fault.status, fault.body)
 			relay(t, ctx, faulty, read, false)
 			require.False(t, faulty.endpoint.IsEnabled())

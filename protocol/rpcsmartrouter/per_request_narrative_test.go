@@ -62,11 +62,11 @@ func TestPerRequestNarrative_OnlyRelayEndAtInfo_MAG6012(t *testing.T) {
 		relayEndNode{"node-a", nodeErrorOnce}, relayEndNode{"node-b", nodeErrorOnce})
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	endpoint := &routersession.RPCEndpoint{NetworkAddress: "127.0.0.1:0", ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC, HealthCheckPath: common.DEFAULT_HEALTH_PATH}
 	listener := chainlib.NewJrpcChainListener(ctx, endpoint, server, nil, logs, nil, NewNoOpWSSubscriptionManager("ETH1", spectypes.APIInterfaceJsonRPC))
-	go listener.Serve(ctx, common.ConsumerCmdFlags{})
+	go listener.Serve(ctx, common.CmdFlags{})
 	t.Cleanup(func() {
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer shutdownCancel()
@@ -177,7 +177,7 @@ var narrativeLevels = []struct{ file, message, function string }{
 	{"protocol/chainlib/grpc.go", "in <<< GRPC Relay ", "FormatDebug"},
 	{"protocol/chainlib/tendermintRPC.go", "in <<<", "FormatDebug"},
 	{"protocol/chainlib/tendermintRPC.go", "urirpc in <<<", "FormatDebug"},
-	{"protocol/routersession/consumer_session_manager.go", "Choosing providers", "FormatDebug"},
+	{"protocol/routersession/session_manager.go", "Choosing providers", "FormatDebug"},
 	{"protocol/relaycore/unified_relay_state_machine.go", "[StateMachine] policy.Decide", "FormatDebug"},
 	{"protocol/relaycore/unified_relay_state_machine.go", "[StateMachine] cross-validation stopped at the attempt window: agreement reached, but the providers from the missing groups have not answered", "FormatDebug"},
 	{"protocol/relaycore/relay_processor.go", "Relay received a node error", "FormatDebug"},
@@ -189,7 +189,7 @@ var narrativeLevels = []struct{ file, message, function string }{
 
 	// Failure restatements another line of the same failure stands in for.
 	{"protocol/rpcsmartrouter/rpcsmartrouter_server.go", "endpoint produced no response before the budget ran out", "FormatDebug"},
-	{"protocol/metrics/rpcconsumer_logs.go", "UniqueGuidResponseForError", "FormatDebugErr"},
+	{"protocol/metrics/rpc_logs.go", "UniqueGuidResponseForError", "FormatDebugErr"},
 	{"protocol/chainlib/chainproxy/rpcInterfaceMessages/jsonRPCMessage.go", "failed unmarshaling JsonrpcMessage", "FormatErrorSilent"},
 
 	// Failure restatements the fleet Loki counts from relay_end: smartrouter_relay_errors by
@@ -201,7 +201,7 @@ var narrativeLevels = []struct{ file, message, function string }{
 	// Still read elsewhere, or not covered by relay_end.
 	{"protocol/rpcsmartrouter/rpcsmartrouter_server.go", "skipping endpoint due to consistency check", "FormatInfo"},
 	{"protocol/chainlib/grpc.go", "in <<< GRPC stream subscribe", "FormatInfo"},
-	{"protocol/routersession/consumer_session_manager.go", "[BackupProviders] Optimizer returned no selection from backup candidates", "FormatInfo"},
+	{"protocol/routersession/session_manager.go", "[BackupProviders] Optimizer returned no selection from backup candidates", "FormatInfo"},
 	// Their return value is the relay's error; a level that is off would drop its fields.
 	{"protocol/relaycore/relay_processor.go", "cross-validation failed: per-group quorum not reached", "FormatInfo"},
 	{"protocol/relaycore/relay_processor.go", "cross-validation failed: agreement threshold not reached", "FormatInfo"},
@@ -341,11 +341,11 @@ func TestFailedRequest_OnlyRelayEndAtInfo_MAG6012(t *testing.T) {
 		relayEndNode{"node-b", relayEndReply(http.StatusServiceUnavailable, relayEndNodeDown, 0)})
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	endpoint := &routersession.RPCEndpoint{NetworkAddress: "127.0.0.1:0", ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC, HealthCheckPath: common.DEFAULT_HEALTH_PATH}
 	listener := chainlib.NewJrpcChainListener(ctx, endpoint, server, nil, logs, nil, NewNoOpWSSubscriptionManager("ETH1", spectypes.APIInterfaceJsonRPC))
-	go listener.Serve(ctx, common.ConsumerCmdFlags{})
+	go listener.Serve(ctx, common.CmdFlags{})
 	t.Cleanup(func() {
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer shutdownCancel()
@@ -465,11 +465,11 @@ func TestNodeErrorsExhaustThePool_OnlyRelayEndAtInfo_MAG6073(t *testing.T) {
 		relayEndNode{"node-a", nodeDown}, relayEndNode{"node-b", nodeDown})
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	endpoint := &routersession.RPCEndpoint{NetworkAddress: "127.0.0.1:0", ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC, HealthCheckPath: common.DEFAULT_HEALTH_PATH}
 	listener := chainlib.NewJrpcChainListener(ctx, endpoint, server, nil, logs, nil, NewNoOpWSSubscriptionManager("ETH1", spectypes.APIInterfaceJsonRPC))
-	go listener.Serve(ctx, common.ConsumerCmdFlags{})
+	go listener.Serve(ctx, common.CmdFlags{})
 	t.Cleanup(func() {
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer shutdownCancel()

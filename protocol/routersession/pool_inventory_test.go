@@ -91,7 +91,7 @@ func TestPoolEmptyReason_NamesTheCauseNotTheSymptom(t *testing.T) {
 // The reason must be read off the REAL manager state, not only off hand-fed integers — a snapshot
 // that reads the wrong field would pass every table case above and still mislabel production.
 func TestSnapshotPoolInventory_ReadsTheRealState(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createPairingList("", true), nil))
 
 	full := csm.snapshotPoolInventory("", nil, context.Background())
@@ -116,7 +116,7 @@ func TestSnapshotPoolInventory_ReadsTheRealState(t *testing.T) {
 // never executes — so the diagnosis has to be emitted on the guard's side of that branch. Logging
 // it after the guard put the one line that explains this state behind the return that swallows it.
 func TestReleaseBlockedProvidersIfPoolEmpty_ReportsAnEmptyPairing(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, nil, nil))
 
 	_, couldServe := csm.releaseCouldServeThisRequest(map[string]struct{}{}, "", nil, "", context.Background())
@@ -143,7 +143,7 @@ func TestReleaseBlockedProvidersIfPoolEmpty_ReportsAnEmptyPairing(t *testing.T) 
 // A pool emptied by blocking is the opposite case: the release CAN rescue it, and the reset that
 // follows must be reported as the recovery it is.
 func TestReleaseBlockedProvidersIfPoolEmpty_ReportsARecoveredPool(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createPairingList("", true), nil))
 	for _, address := range append([]string{}, csm.validAddresses...) {
 		require.NoError(t, csm.blockProvider(context.Background(), address, BlockReasonExplicitSignal, false, csm.atomicReadCurrentEpoch(), 0, 0, nil))
@@ -168,7 +168,7 @@ func TestReleaseBlockedProvidersIfPoolEmpty_ReportsARecoveredPool(t *testing.T) 
 // on-chain pairing, so no empty pool can ever be caused by one — and the line sent every reader of a
 // real customer capture to look at billing.
 func TestResetValidAddresses_DoesNotBlameASubscription(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 
 	// UpdateAllProviders is inside the capture on purpose. Resetting an empty pairing logs nothing
 	// at all now, so capturing only that leaves records empty and the assertion below iterates zero
@@ -305,7 +305,7 @@ func findLogRecord(records []map[string]any, message string) map[string]any {
 // pairingSize rescued only the empty-pairing case and left this one reporting "every provider has
 // already been tried" — for a request that tried nothing at all.
 func TestReleaseBlockedProvidersIfPoolEmpty_ReportsAnAddonNothingServes(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createPairingList("", true), nil))
 
 	records := captureLogs(t, func() {
@@ -329,7 +329,7 @@ func TestReleaseBlockedProvidersIfPoolEmpty_ReportsAnAddonNothingServes(t *testi
 // on every relay — reporting it per-relay at WARN turns a permanent state into a sustained alert
 // stream, which is the log flood this work exists to reduce.
 func TestReleaseBlockedProvidersIfPoolEmpty_WarnsOncePerPairing(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, nil, nil))
 
 	callOnce := func() map[string]any {
@@ -369,7 +369,7 @@ func TestReleaseBlockedProvidersIfPoolEmpty_WarnsOncePerPairing(t *testing.T) {
 // isolation, for the same reason the pool-empty tests do: a helper test cannot tell you whether the
 // line is ever reached, and the line is the entire product of the change.
 func TestUpdateAllProviders_ReportsPairingMembershipAndChurn(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 
 	firstPush := captureLogs(t, func() {
 		require.NoError(t, csm.UpdateAllProviders(firstEpochHeight,
@@ -404,7 +404,7 @@ func TestUpdateAllProviders_ReportsPairingMembershipAndChurn(t *testing.T) {
 // backups alone, so a backup leaving the pool is the same invisible failure with the same blast
 // radius. Reported on its own fields so a backup change is not mistaken for a primary one.
 func TestUpdateAllProviders_ReportsBackupPoolChurnSeparately(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight,
 		createNamedPairingList("alpha"), createNamedPairingList("backup-one", "backup-two")))
 

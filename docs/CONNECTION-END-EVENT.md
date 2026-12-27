@@ -25,7 +25,7 @@ request it made.
 
 ## Where it is written
 
-`ConsumerWebsocketManager.ListenToMessages` (`protocol/chainlib/consumer_websocket_manager.go`)
+`ClientWebsocketManager.ListenToMessages` (`protocol/chainlib/client_websocket_manager.go`)
 serves a connection on the JSON-RPC and Tendermint RPC listeners, and writes the event from its one
 deferred way out, after the client's subscriptions are released and the connection's writer has
 stopped.

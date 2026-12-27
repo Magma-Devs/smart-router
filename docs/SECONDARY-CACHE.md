@@ -37,7 +37,11 @@ request ──► primary cache ──hit──► served ("Cached")
   re-written as successes). The next identical request hits the primary
   directly — for an explicit-block query the secondary is consulted once per
   entry, not per request. (`latest`-tagged queries are the exception; see
-  [Scope of this release](#scope-of-this-release).)
+  [Scope of this release](#scope-of-this-release).) A block trace asked for by
+  hash (`debug_traceBlockByHash`) is held for two minutes by the router that
+  asked a node for it. Its copy here starts no hold of its own and gets the
+  short lifetime: nothing says how old the entry it was taken from is, so the
+  copy outlives that entry by the short lifetime at most.
 - **Node errors are labelled the same from either tier.** A cached node error
   is served with the `router-identified-node-error` response header, exactly as a
   live node error is — so a replayed error is never mistaken for a success, and
@@ -275,7 +279,7 @@ Router-Cache-Outcome: primary=miss,secondary=hit
 ```
 
 `Router-Cache-Tier` is the tier that served — `primary`, `secondary`, or `none`
-when a provider answered. `Router-Cache-Outcome` always names both tiers, in that
+when no tier did. `Router-Cache-Outcome` always names both tiers, in that
 order, so a caller can match the whole string:
 
 | Outcome value | The tier was |
@@ -306,6 +310,31 @@ carries `Router-Cache-Backend`, naming the node that served it — the primary's
 cache-be address or the secondary's, chosen by the tier that actually answered.
 That one stays behind the flag because it exposes an internal infrastructure
 address, which no client should be able to ask for.
+
+#### `Cached` with no tier
+
+On a router run with `--inflight-merge`
+([the router's README](../protocol/rpcsmartrouter/README.md#in-flight-merge---inflight-merge)),
+a read that no tier served can wait for the answer another request is fetching
+for the same cache key. Its reply reads:
+
+```
+Router-Provider-Address: Cached
+Router-Cache-Tier: none
+Router-Cache-Outcome: primary=miss,secondary=miss
+Router-Cache-Merge: pod=served
+```
+
+It made no provider call and no tier served it, so `Router-Cache-Outcome` reports
+the lookups it made and `smartrouter_cache_success_total` does not count it.
+`Router-Cache-Merge`, which that router adds beside the two tier headers, tells
+it from a provider's answer: `none` for a request that did not wait. A count of
+`Cached` replies is therefore the tiers' hits plus the merged replies
+(`smartrouter_inflight_merge_total{ending="served"}`).
+
+With `--inflight-merge store`, a read that waited on another router process is
+served the entry that process stored. It is a hit of the primary tier, and its
+reply reads `Router-Cache-Tier: primary` with `Router-Cache-Merge: store=served`.
 
 ## Seeing it work
 
@@ -652,7 +681,10 @@ spec's own reply headers, and nothing else the writer's node happened to send,
 whichever router wrote the entry.
 
 `Router-Cache-Tier` names the tier that answered, and `Router-Cache-Outcome` says
-what each tier did on the way. Both are part of the reply, so there is nothing
+what each tier did on the way. On a router run with `--inflight-merge`, a reply
+that reads `Cached` with `Router-Cache-Tier: none` is another request's answer
+the request waited for, and no tier's hit: see [`Cached` with no
+tier](#cached-with-no-tier). Both headers are part of the reply, so there is nothing
 to wait for — see [Reading the tier per
 request](#reading-the-tier-per-request) below. The `cache_tier` counter answers
 the same question in aggregate, and is what you want for a dashboard rather
@@ -735,6 +767,11 @@ ignored:
 Out of scope and *not* rejected at startup, because the configuration is
 perfectly valid and only its benefit is limited:
 
+- **Cross-zone hits between routers that build the key differently.** Both zones
+  hash the request the same way only when their routers agree on what the hash
+  reads ([One request, one key](RESP-CACHE.md#one-request-one-key)). A zone whose
+  router reads a JSON-RPC request in the canonical layout and one whose router
+  does not share an entry only for a request already written in that layout.
 - **Cross-zone hits for `latest`-tagged queries.** A cache key is
   `request hash ‖ block`, and for a `latest`-tagged request the router resolves
   the block against **its own** tracked tip *before* the lookup, so the cache

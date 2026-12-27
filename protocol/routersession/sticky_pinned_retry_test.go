@@ -13,7 +13,7 @@ import (
 // then it must refuse the way router-select-provider does, not fall through to another provider.
 // The session keeps its choice: the provider answered, it is not unusable.
 func TestStickyPodLocal_ProviderThatFailedThisRequestIsNotReplaced(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createPairingList("", true), nil))
 
 	pinned := resolvedProvider(t, csm, "session-1")
@@ -46,7 +46,7 @@ func TestStickyPodLocal_ProviderThatFailedThisRequestIsNotReplaced(t *testing.T)
 // the epoch are spent). Before, the session was quietly re-pinned to another provider. The session
 // keeps its node, so the next request goes back to it.
 func TestStickyPodLocal_BusyProviderFailsRatherThanMoving(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createPairingList("", true), nil))
 
 	pinned := resolvedProvider(t, csm, "session-1")
@@ -86,7 +86,7 @@ func TestStickyPodLocal_BusyProviderFailsRatherThanMoving(t *testing.T) {
 // The one case a sticky session moves (MAG-4826 D1): its provider is blocked by the health
 // machinery, so it is no longer a valid address. Selection re-pins the session to another provider.
 func TestStickyPodLocal_BlockedProviderMovesTheSession(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createPairingList("", true), nil))
 
 	pinned := resolvedProvider(t, csm, "session-1")

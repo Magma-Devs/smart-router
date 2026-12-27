@@ -139,7 +139,7 @@ func TestWebsocketFailedRelay_AnswersAsThePOSTHandlerDoes(t *testing.T) {
 		start func(t *testing.T, ctx context.Context, relay RelaySender) string
 	}{
 		{"jsonrpc", func(t *testing.T, ctx context.Context, relay RelaySender) string {
-			logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+			logger, err := metrics.NewRPCLogs(nil, nil, nil)
 			require.NoError(t, err)
 			_, addr := startTestJsonRPCListenerWithOptions(t, ctx, common.DEFAULT_HEALTH_PATH, relay, logger)
 			return addr
@@ -208,7 +208,7 @@ func TestWebsocketFailedRelay_ANodeAnswerThatIsNotJSONRPCGetsTheRoutersError(t *
 				ClientFacing: &common.ClientFacingError{UpstreamStatus: http.StatusBadGateway, UpstreamBody: []byte(body), UpstreamContentType: "text/html"},
 			}
 			relay := wsFailedRelayCase{result: result, err: errors.New("all providers failed")}.relaySender()
-			logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+			logger, err := metrics.NewRPCLogs(nil, nil, nil)
 			require.NoError(t, err)
 			_, addr := startTestJsonRPCListenerWithOptions(t, ctx, common.DEFAULT_HEALTH_PATH, relay, logger)
 
@@ -290,7 +290,7 @@ func TestWebsocketFailedRelay_TheRoutersFrameIsJSONUnderTheCallersID(t *testing.
 		start func(t *testing.T, ctx context.Context, relay RelaySender) string
 	}{
 		{"jsonrpc", func(t *testing.T, ctx context.Context, relay RelaySender) string {
-			logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+			logger, err := metrics.NewRPCLogs(nil, nil, nil)
 			require.NoError(t, err)
 			_, addr := startTestJsonRPCListenerWithOptions(t, ctx, common.DEFAULT_HEALTH_PATH, relay, logger)
 			return addr
@@ -375,7 +375,7 @@ func TestWebsocketFailedRelay_ABatchNoNodeAnswered(t *testing.T) {
 			withMaskedErrors(t, masked)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+			logger, err := metrics.NewRPCLogs(nil, nil, nil)
 			require.NoError(t, err)
 			_, addr := startTestJsonRPCListenerWithOptions(t, ctx, common.DEFAULT_HEALTH_PATH, noAnswer.relaySender(), logger)
 
@@ -411,7 +411,7 @@ func TestWebsocketFailedRelay_ANodeAnswerUnderAStringID(t *testing.T) {
 				defer cancel()
 				var addr string
 				if listener == "jsonrpc" {
-					logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+					logger, err := metrics.NewRPCLogs(nil, nil, nil)
 					require.NoError(t, err)
 					_, addr = startTestJsonRPCListenerWithOptions(t, ctx, common.DEFAULT_HEALTH_PATH, fromNode.relaySender(), logger)
 				} else {
@@ -464,7 +464,7 @@ func TestWebsocketFailedRelay_ARefusedBatchWritesNoErrorLine(t *testing.T) {
 			t.Cleanup(utils.SetStdLogger(zerolog.New(lines)))
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+			logger, err := metrics.NewRPCLogs(nil, nil, nil)
 			require.NoError(t, err)
 			_, addr := startTestJsonRPCListenerWithOptions(t, ctx, common.DEFAULT_HEALTH_PATH, wsFailedRelayCase{parseErr: tc.parseErr}.relaySender(), logger)
 
@@ -477,9 +477,9 @@ func TestWebsocketFailedRelay_ARefusedBatchWritesNoErrorLine(t *testing.T) {
 
 // MAG-4478: a socket built with no FailedRelay shape answers a failed frame with the JSON-RPC error
 // under the caller's id, rather than calling a nil errorBody and taking the socket down.
-func TestNewConsumerWebsocketManager_NoFailedRelayShapeAnswersJSONRPC(t *testing.T) {
-	cwm := NewConsumerWebsocketManager(ConsumerWebsocketManagerOptions{})
-	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+func TestNewClientWebsocketManager_NoFailedRelayShapeAnswersJSONRPC(t *testing.T) {
+	cwm := NewClientWebsocketManager(ClientWebsocketManagerOptions{})
+	logger, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	var reply failedRelayReply
 	require.NotPanics(t, func() {

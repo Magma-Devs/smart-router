@@ -105,3 +105,36 @@ func TestApplicationTextNamesNoConnectionFault(t *testing.T) {
 	}
 	require.Same(t, RouterErrorConnectionRefused, DetectConnectionErrorInReplyText("upstream connect error or disconnect/reset before headers. reset reason: connection refused"))
 }
+
+// applicationText looks for the two prefixes before it runs its pattern, and gives the pattern's
+// answer on every text: where a reader writes a prefix (the start, behind "HTTP <status>: ", the
+// start of a batch element), where a prefix stands inside other text or without its code, and where
+// the text holds a prefix's words in another case or holds neither.
+func TestApplicationText_ThePrefixCheckGivesThePatternsAnswer(t *testing.T) {
+	abci := ABCIQueryFailureMessage("sdk", 6, "unknown query: unknown request")
+	contract := ContractQueryFailureMessage("Generic error: unknown request: query wasm contract failed")
+	for _, tc := range []struct {
+		name, text string
+		want       bool
+	}{
+		{"an abci_query failure at the start", abci, true},
+		{"an abci_query failure behind a status", "HTTP 500: " + abci, true},
+		{"an abci_query failure at the start of a batch element", "tx (AB) not found,-," + abci, true},
+		{"an abci_query failure under a negative code", abciQueryFailurePrefix + "-1: internal", true},
+		{"a contract query failure at the start", contract, true},
+		{"a contract query failure behind a status", "HTTP 500: " + contract, true},
+		{"a contract query failure at the start of a batch element", "tx (AB) not found,-," + contract, true},
+		{"an abci_query failure inside other text", "node is syncing for " + abci, false},
+		{"a contract query failure inside other text", "node is syncing for " + contract, false},
+		{"the abci_query prefix without a code", abciQueryFailurePrefix + "unknown", false},
+		{"the abci_query prefix in another case", "ABCI QUERY FAILED: CODE 6: unknown request", false},
+		{"the contract query prefix in another case", "Contract query failed: unknown request", false},
+		{"neither prefix", "node is syncing", false},
+		{"an empty text", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, applicationTextInMessage.MatchString(tc.text), "the pattern alone")
+			require.Equal(t, tc.want, applicationText(tc.text))
+		})
+	}
+}

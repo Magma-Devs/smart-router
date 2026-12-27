@@ -1821,11 +1821,15 @@ func TestTronBlockHashRowHasItsOwnVerdictWithTheFlagsItHad(t *testing.T) {
 	require.Same(t, RouterErrorNodeUnrecognizedError, ClassifyError(nil, ChainFamilyTron, TransportREST, 200, servletError),
 		"a servlet error whose class no row names is an error no row recognises")
 
-	// Every field but the name, the code and the description is the one the row had.
+	// Every field but the name, the code, the description and RequestOrDataAnswer is the one the row
+	// had. RequestOrDataAnswer is how a JSON-RPC 5xx's body counts: the row's reply is about
+	// the id the request names, and NODE_UNRECOGNIZED_ERROR cannot tell which it is.
 	had, has := *RouterErrorNodeUnrecognizedError, *RouterErrorChainTronBlockHashNotHeld
 	require.NotEqual(t, had.Code, has.Code)
 	require.NotEqual(t, had.Name, has.Name)
-	has.Code, has.Name, has.Description = had.Code, had.Name, had.Description
+	require.True(t, has.RequestOrDataAnswer, "the row's reply is about the id the request names")
+	require.False(t, had.RequestOrDataAnswer, "NODE_UNRECOGNIZED_ERROR cannot tell which it is")
+	has.Code, has.Name, has.Description, has.RequestOrDataAnswer = had.Code, had.Name, had.Description, had.RequestOrDataAnswer
 	require.Equal(t, had, has, "the flags NODE_UNRECOGNIZED_ERROR gave the row")
 	// So the relay reads the same flags from either reply: retried without blame, never a rate limit,
 	// never the endpoint's fault, no hold-off. These are the flags a verdict's fields give; a reading

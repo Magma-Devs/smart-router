@@ -19,7 +19,7 @@ import (
 //
 // The router names the shared tip in two places: tryCacheWriteResolved publishes it under one
 // shared-state id and sendRelayToEndpoint reads it under another. Before T10 (#228) the read used
-// the caller's dappId__consumerIp and the write the chain-level listenEndpoint.Key(), so no read
+// the caller's dappId__clientIp and the write the chain-level listenEndpoint.Key(), so no read
 // ever found a write and shared state did nothing. TestSharedStateTip_RoundTripAndKeyIsolation pins
 // the cache's round trip for an id it is handed; only a test that runs both router paths fails when
 // one of them names the tip differently from the other.
@@ -32,7 +32,7 @@ func TestSharedStateTip_PeerRouterAdoptsTheTipAnotherWrote(t *testing.T) {
 	ctx := context.Background()
 	chainParser := ethJsonRPCParser(t)
 	primary, _ := startCacheServerForTest(t)
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 
 	writer := newAdoptTestServer(t, true, writerTip)

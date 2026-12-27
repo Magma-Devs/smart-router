@@ -25,7 +25,7 @@ import (
 func TestJSONRPCRead_RepliesReadInTheChaptersOrder_MAG5248(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, "ETH1", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
@@ -90,7 +90,7 @@ func TestJSONRPCRead_RepliesReadInTheChaptersOrder_MAG5248(t *testing.T) {
 func TestJSONRPCRead_ARedirectIsNotFollowed_MAG5248(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, "ETH1", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
@@ -167,7 +167,7 @@ func TestJSONRPCRead_ARedirectIsNotFollowed_MAG5248(t *testing.T) {
 func TestJSONRPCReadBatch_AReplyForAnotherBatchIsAProviderFault_MAG5248(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, "ETH1", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
@@ -233,7 +233,7 @@ func TestABCIQueryFailureIsAnAnswer_MAG5248(t *testing.T) {
 }
 
 // newHandlerTestServer is newRefusalTestServerForChain on ETH1 with each upstream's own handler.
-func newHandlerTestServer(t *testing.T, chainParser chainlib.ChainParser, logs *metrics.RPCConsumerLogs, refuser, peer http.HandlerFunc) (*[2]int64, *RPCSmartRouterServer, [2]*routersession.Endpoint) {
+func newHandlerTestServer(t *testing.T, chainParser chainlib.ChainParser, logs *metrics.RPCLogs, refuser, peer http.HandlerFunc) (*[2]int64, *RPCSmartRouterServer, [2]*routersession.Endpoint) {
 	t.Helper()
 	hits, server, endpoints := newRefusalTestServerForChain(t, "ETH1", chainParser, logs, refusalReply{http.StatusOK, ""}, refusalReply{http.StatusOK, ""})
 	for i, handler := range []http.HandlerFunc{refuser, peer} {
