@@ -19,19 +19,19 @@ require (
 	github.com/caio/go-tdigest/v5 v5.0.0
 	github.com/dgraph-io/ristretto/v2 v2.4.2
 	github.com/fullstorydev/grpcurl v1.9.4
-	github.com/go-viper/mapstructure/v2 v2.5.0
+	github.com/go-viper/mapstructure/v2 v2.6.0
 	github.com/goccy/go-json v0.12.0
 	github.com/gogo/status v1.1.1
 	github.com/golang/mock v1.6.0
 	github.com/golang/protobuf v1.5.4
 	github.com/grafana/pyroscope-go v1.5.0
-	github.com/itchyny/gojq v0.12.20
+	github.com/itchyny/gojq v0.12.21
 	github.com/jhump/protoreflect v1.19.0
 	github.com/redis/go-redis/v9 v9.24.1
 	github.com/spf13/pflag v1.1.0
 	github.com/tidwall/gjson v1.21.3
 	github.com/tidwall/sjson v1.2.12
-	github.com/vektah/gqlparser/v2 v2.5.66
+	github.com/vektah/gqlparser/v2 v2.5.67
 	go.opentelemetry.io/contrib/exporters/autoexport v0.73.0
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp v0.24.0
@@ -127,11 +127,11 @@ require (
 	github.com/spf13/viper v1.21.0
 	github.com/subosito/gotenv v1.6.0 // indirect
 	github.com/valyala/bytebufferpool v1.0.0 // indirect
-	github.com/valyala/fasthttp v1.83.0
-	golang.org/x/net v0.64.0
+	github.com/valyala/fasthttp v1.84.0
+	golang.org/x/net v0.65.0
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect
-	golang.org/x/text v0.44.0 // indirect
+	golang.org/x/text v0.45.0 // indirect
 	gopkg.in/natefinch/npipe.v2 v2.0.0-20160621034901-c1b8fa8bdcce
 	nhooyr.io/websocket v1.8.6 // indirect
 )

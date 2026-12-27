@@ -174,8 +174,8 @@ func TestChainErrorPolicy_NoPolicyWithoutAUsableSection(t *testing.T) {
 
 	policy := NewChainErrorPolicy("LEFT", spectypes.ResolveErrors(catalog, "LEFT"), true)
 	require.NotNil(t, policy)
-	assert.True(t, policy.Bundled())
-	assert.False(t, NewChainErrorPolicy("LEFT", spectypes.ResolveErrors(catalog, "LEFT"), false).Bundled())
+	assert.True(t, policy.MayAct())
+	assert.False(t, NewChainErrorPolicy("LEFT", spectypes.ResolveErrors(catalog, "LEFT"), false).MayAct())
 }
 
 // The router's endpoints register their chain's policy as they boot, and every reader takes it

@@ -29,7 +29,7 @@ func TestParseSpecRowsStage(t *testing.T) {
 }
 
 // PRD §7 Step 2's table: shadow acts on nothing, reads on reads, all on reads and writes; and only a
-// policy from the bundled specs acts, at any stage (PRD §5.4, invariant 6).
+// policy from pinned sources acts, at any stage (PRD §5.4, invariant 6).
 func TestChainErrorPolicy_ActsOnFollowsTheStageAndTheSource(t *testing.T) {
 	rows := []*spectypes.ErrorRow{policyRow("solana.own", -40001, "CHAIN_SOLANA_OWN", spectypes.ErrorClassC2, "")}
 	bundled := NewChainErrorPolicy("SOLANA", &spectypes.ErrorsSection{SchemaVersion: spectypes.ErrorsSchemaVersion, Rows: rows}, true)
@@ -87,7 +87,7 @@ func TestChainErrorPolicy_WriteRowsActOnlyAtAllForTheDeclaringChain(t *testing.T
 
 	loaded := NewChainErrorPolicy("COSMOSSDK", spectypes.ResolveErrors(catalog, "COSMOSSDK"), false)
 	withSpecRowsStage(t, SpecRowsStageAll)
-	assert.False(t, loaded.WriteRowsAct(spectypes.APIInterfaceRest), "only bundled specs")
+	assert.False(t, loaded.WriteRowsAct(spectypes.APIInterfaceRest), "only pinned sources")
 }
 
 // ActingVerdict acts only where a spec row decided: the prefix still runs ahead of every row, and a

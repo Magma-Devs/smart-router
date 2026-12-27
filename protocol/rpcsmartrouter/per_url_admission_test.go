@@ -268,7 +268,7 @@ func TestApplyReverification_ARateLimitedUrlBacksOffAndChangesNothing(t *testing
 		admissionFor:               admissions.admissionFor,
 		rateLimitHoldoff:           holdoffs,
 	}
-	active := map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeSession(provider.Name)}
+	active := map[uint64]*routersession.ProviderSessions{0: makeSession(provider.Name)}
 
 	next, demoted, promoted := probeAndApplyReverification(t.Context(), inputs, active, reverifyTierStatic, 100)
 	require.Contains(t, collectNames(next), provider.Name)
@@ -304,7 +304,7 @@ func TestApplyReverification_ARateLimitBehindAWebsocketFirstUrlHoldsTheRelayUrl(
 		admissionFor:               admissions.admissionFor,
 		rateLimitHoldoff:           holdoffs,
 	}
-	active := map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeSession(provider.Name)}
+	active := map[uint64]*routersession.ProviderSessions{0: makeSession(provider.Name)}
 
 	next, demoted, _ := probeAndApplyReverification(t.Context(), inputs, active, reverifyTierStatic, 100)
 	require.Contains(t, collectNames(next), provider.Name)
@@ -337,7 +337,7 @@ func TestApplyReverification_AnAddonsOwnRateLimitHoldsNothing(t *testing.T) {
 		admissionFor:               admissions.admissionFor,
 		rateLimitHoldoff:           holdoffs,
 	}
-	active := map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeSession(provider.Name)}
+	active := map[uint64]*routersession.ProviderSessions{0: makeSession(provider.Name)}
 
 	next, demoted, _ := probeAndApplyReverification(t.Context(), inputs, active, reverifyTierStatic, 100)
 	require.Contains(t, collectNames(next), provider.Name)
@@ -392,7 +392,7 @@ func TestApplyReverification_TheUrlGraceIsForAPairedProvider(t *testing.T) {
 			admissionFor:               admissions.admissionFor,
 			rateLimitHoldoff:           holdoff.NewRegistry(),
 		}
-		active := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+		active := map[uint64]*routersession.ProviderSessions{}
 		if paired {
 			active[0] = makeSession(provider.Name)
 		}

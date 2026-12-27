@@ -106,8 +106,8 @@ func restBareTableAccessDenied(status int) bool {
 // the answer too: the normal success of some chains' writes (Ethereum Beacon, Algorand's async
 // submit, Esplora, Arweave). A write's HTML page is never its answer, on any chain
 // (rpcInterfaceMessages.RestWriteReplyIsHTMLPage). The opt-in does not wait on the spec rows' rollout stage, which reads node errors
-// only: these replies were answers until now. As the rows do, it acts only from the specs the
-// router's image bundles (PRD §5.4).
+// only: these replies were answers until now. As the rows do, it acts only when every spec source is
+// pinned (PRD §5.4).
 
 var (
 	chainPlainTextLists        atomic.Pointer[map[string][]string]
@@ -115,9 +115,10 @@ var (
 )
 
 // RegisterChainPlainText records chainID's opt-in from its effective errors section: the methods its
-// plain_text names, where the section declares one and came from the bundled specs. Any other
-// section, nil included, clears it. The map is copied on write, like the chains' policies.
-func RegisterChainPlainText(chainID string, section *spectypes.ErrorsSection, bundled bool) {
+// plain_text names, where the section declares one and came from pinned sources (mayAct,
+// staticspec.SpecCatalog.RowsMayAct). Any other section, nil included, clears it. The map is copied
+// on write, like the chains' policies.
+func RegisterChainPlainText(chainID string, section *spectypes.ErrorsSection, mayAct bool) {
 	chainPlainTextListsWriteMu.Lock()
 	defer chainPlainTextListsWriteMu.Unlock()
 	next := map[string][]string{}
@@ -126,7 +127,7 @@ func RegisterChainPlainText(chainID string, section *spectypes.ErrorsSection, bu
 			next[id] = methods
 		}
 	}
-	if bundled && section.DeclaresPlainText() {
+	if mayAct && section.DeclaresPlainText() {
 		next[chainID] = append(make([]string, 0, len(section.PlainText)), section.PlainText...)
 	} else {
 		delete(next, chainID)

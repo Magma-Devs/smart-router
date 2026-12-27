@@ -815,7 +815,7 @@ type chainListenerBase struct {
 	endpoint         *routersession.RPCEndpoint
 	relaySender      RelaySender
 	healthReporter   HealthReporter
-	logger           *metrics.RPCConsumerLogs
+	logger           *metrics.RPCLogs
 	listeningAddress atomic.Pointer[string]
 	gate             serveGate
 }
@@ -887,7 +887,7 @@ func (apil *chainListenerBase) GetListeningAddress() string {
 // The setup used to answer it with 204 before any route ran.
 //
 // options adjust the setup for one listener (listenerAppOption).
-func createAndSetupBaseAppListener(cmdFlags common.ConsumerCmdFlags, healthCheckPath string, healthReporter HealthReporter, servesWebSocketUpgrades bool, options ...listenerAppOption) *fiber.App {
+func createAndSetupBaseAppListener(cmdFlags common.CmdFlags, healthCheckPath string, healthReporter HealthReporter, servesWebSocketUpgrades bool, options ...listenerAppOption) *fiber.App {
 	config := fiber.Config{
 		JSONEncoder: json.Marshal,
 		JSONDecoder: json.Unmarshal,
@@ -984,7 +984,7 @@ type listenerAppOption struct {
 // caller's own origin when listed, and Vary: Origin) and Access-Control-Expose-Headers. A reply the
 // listener writes before its routes run, the REST listener's refusals of what the web framework
 // refused, sets them itself (MAG-5255).
-func setCORSResponseHeaders(c *fiber.Ctx, cmdFlags common.ConsumerCmdFlags) {
+func setCORSResponseHeaders(c *fiber.Ctx, cmdFlags common.CmdFlags) {
 	origin, send, vary := common.CORSAllowOrigin(cmdFlags.OriginFlag, c.Get(fiber.HeaderOrigin))
 	if send {
 		c.Set("Access-Control-Allow-Origin", origin)

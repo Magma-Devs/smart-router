@@ -82,7 +82,7 @@ func TestOnSessionUnresponsiveMatchesFailureAccounting(t *testing.T) {
 		inFlight, dispatched, latestBatch int
 	}
 
-	run := func(t *testing.T, address string, release func(*ConsumerSessionManager, *SingleConsumerSession) error) outcome {
+	run := func(t *testing.T, address string, release func(*SessionManager, *SingleSession) error) outcome {
 		t.Helper()
 		csm, parent, session, usedProviders, _ := newCancellableTestSession(t, address)
 
@@ -102,10 +102,10 @@ func TestOnSessionUnresponsiveMatchesFailureAccounting(t *testing.T) {
 		}
 	}
 
-	viaFailure := run(t, "provider-parity-failure", func(csm *ConsumerSessionManager, s *SingleConsumerSession) error {
+	viaFailure := run(t, "provider-parity-failure", func(csm *SessionManager, s *SingleSession) error {
 		return csm.OnSessionFailure(s, context.Canceled)
 	})
-	viaUnresponsive := run(t, "provider-parity-unresponsive", func(csm *ConsumerSessionManager, s *SingleConsumerSession) error {
+	viaUnresponsive := run(t, "provider-parity-unresponsive", func(csm *SessionManager, s *SingleSession) error {
 		return csm.OnSessionUnresponsive(s, context.Canceled)
 	})
 
