@@ -53,11 +53,11 @@ limits and ambiguous text retain failover. The body can independently determine
 endpoint health. `direct_http_status_body_test.go` covers this through the direct
 relay sender, including gateway statuses and Bitcoin JSON-RPC 1.0.
 
-Do not add a blanket short-circuit on an attached `RouterError` (formerly
-`LavaError`) to the raw node classifier. An attached verdict can be the retry
-verdict rather than the body's endpoint-health verdict. The sender and health
-path must retain those separate meanings. Consumers that explicitly read the
-typed retry verdict already use `common.AsRouterError`; `healthVerdict` deliberately
+Do not add a blanket short-circuit on an attached `RouterError` to the raw node
+classifier. An attached verdict can be the retry verdict rather than the body's
+endpoint-health verdict. The sender and health path must retain those separate
+meanings. Consumers that explicitly read the typed retry verdict already use
+`common.AsRouterError`; `healthVerdict` deliberately
 reopens the underlying HTTP status body before trusting that wrapper. The original
 error and cancellation sentinels remain reachable through wrapping.
 

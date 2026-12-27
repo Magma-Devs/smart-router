@@ -425,32 +425,39 @@ func TestXRPLSubscription_AFullURLSendsTheSubscriptionToAnotherURL(t *testing.T)
 	nodeB := newStreamingRippled(t, "ok")
 	manager := streamingManager(t, nil, nodeA.URL(), nodeB.URL())
 
-	// Two clients fill the first url, five subscriptions each, as many as one client may hold.
-	// Each client's affinity keeps its subscriptions on the url it got first.
-	for i := range 10 {
+	// Two clients fill the first url: nine account subscriptions, five and four, five being as many
+	// as one client may hold, and a subscription to streams on the last connection, which account
+	// subscriptions leave free. Each client's affinity keeps its subscriptions on the url it got
+	// first.
+	for i := range 9 {
 		client := fmt.Sprintf("10.0.0.%d", 1+i/5)
 		_, pushes, err := subscribeXRPLFrom(t, manager, client, "ws-"+client, `1`, accountParams(fmt.Sprintf("rAccount%02d", i)))
 		require.NoError(t, err, "subscribe %d", i)
 		drainPushes(pushes)
 	}
+	_, pushes, err := subscribeXRPLFrom(t, manager, "10.0.0.2", "ws-10.0.0.2", `1`, streamsParams("transactions"))
+	require.NoError(t, err)
+	drainPushes(pushes)
 	require.Equal(t, 10, nodeA.socketCount())
 	require.Zero(t, nodeB.socketCount())
 
-	// The first of them leaves one subscription and opens another (its affinity names the full
-	// url), and a third client subscribes.
-	_, err := manager.Unsubscribe(context.Background(), xrplRequest(t, "unsubscribe", `2`, accountParams("rAccount00")), "dapp", "10.0.0.1", "ws-10.0.0.1", nil)
+	// The first of them leaves one subscription, and a third client subscribes.
+	_, err = manager.Unsubscribe(context.Background(), xrplRequest(t, "unsubscribe", `2`, accountParams("rAccount00")), "dapp", "10.0.0.1", "ws-10.0.0.1", nil)
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { return poolSlotsOf(manager, nodeA.URL()) == 9 }, 5*time.Second, 10*time.Millisecond)
-	_, pushes, err := subscribeXRPLFrom(t, manager, "10.0.0.3", "ws-10.0.0.3", `1`, accountParams("rAccount10"))
+	_, pushes, err = subscribeXRPLFrom(t, manager, "10.0.0.3", "ws-10.0.0.3", `1`, streamsParams("ledger"))
 	require.NoError(t, err)
-	drainPushes(pushes)
+	require.Equal(t, "ledgerClosed", frameType(t, nextPushTo(t, pushes)))
 	require.Equal(t, 11, nodeA.socketCount(), "a url with room is chosen again: the first url had a place free")
 
-	for _, client := range []string{"10.0.0.1", "10.0.0.4"} {
-		_, pushes, err := subscribeXRPLFrom(t, manager, client, "ws-"+client, `1`, streamsParams("ledger"))
+	// The first url is full again. The third client (its affinity names the full url) and a fourth
+	// subscribe to one account, one after the other.
+	for _, client := range []string{"10.0.0.3", "10.0.0.4"} {
+		_, pushes, err := subscribeXRPLFrom(t, manager, client, "ws-"+client, `1`, accountParams("rAccount20"))
 		require.NoError(t, err, "%s: a url with room is left", client)
-		require.Equal(t, "ledgerClosed", frameType(t, nextPushTo(t, pushes)))
+		drainPushes(pushes)
 	}
+	require.Equal(t, 11, nodeA.socketCount())
 	require.Equal(t, 1, nodeB.socketCount(), "both landed on the url with room, the second by joining the first")
 	require.False(t, registry.HeldOff(nodeA.URL(), nodeA.URL()), "nothing is held against the full url")
 }
@@ -484,8 +491,10 @@ func TestXRPLSubscription_ARestoreWithEveryConnectionTakenKeepsTheSubscription(t
 	node := newStreamingRippled(t, "ok")
 	manager := streamingManager(t, nil, node.URL())
 
+	// Nine account subscriptions, and a subscription to streams on the last connection, which
+	// account subscriptions leave free.
 	var victim *pushLog
-	for i := range 10 {
+	for i := range 9 {
 		_, pushes, err := subscribeXRPLFrom(t, manager, fmt.Sprintf("10.0.0.%d", 1+i), fmt.Sprintf("ws-%d", i), `1`, accountParams(fmt.Sprintf("rAccount%02d", i)))
 		require.NoError(t, err)
 		log := drainPushes(pushes)
@@ -493,6 +502,9 @@ func TestXRPLSubscription_ARestoreWithEveryConnectionTakenKeepsTheSubscription(t
 			victim = log
 		}
 	}
+	_, pushes, err := subscribeXRPLFrom(t, manager, "10.0.0.10", "ws-9", `1`, streamsParams("ledger"))
+	require.NoError(t, err)
+	drainPushes(pushes)
 	require.Equal(t, 10, node.socketCount(), "every connection the pool may open is taken")
 	activeSub, hashedParams := subscriptionFollowing(t, manager, "rAccount00")
 	old := node.socketFollowing("account:rAccount00")

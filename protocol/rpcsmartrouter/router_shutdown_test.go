@@ -425,11 +425,11 @@ func routerShutdownListener(t *testing.T, manager chainlib.WSSubscriptionManager
 	}
 	serveCtx, cancelServe := context.WithCancel(context.Background())
 	t.Cleanup(cancelServe)
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	endpoint := &routersession.RPCEndpoint{NetworkAddress: "127.0.0.1:0", ChainID: "ETH1", ApiInterface: "jsonrpc", HealthCheckPath: common.DEFAULT_HEALTH_PATH}
 	listener := chainlib.NewJrpcChainListener(serveCtx, endpoint, &routerRelaySender{parse: parseIngressSubscribe}, nil, logs, nil, manager)
-	go listener.Serve(serveCtx, common.ConsumerCmdFlags{})
+	go listener.Serve(serveCtx, common.CmdFlags{})
 	require.Eventually(t, func() bool { return listener.GetListeningAddress() != "" }, 3*time.Second, time.Millisecond)
 	return listener, listener.GetListeningAddress()
 }
@@ -684,7 +684,7 @@ func TestRouterShutdown_CountsWebSocketConnections(t *testing.T) {
 func TestRouterShutdown_CountsOpenRelays(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, "ETH1", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
@@ -710,13 +710,13 @@ func TestRouterShutdown_CountsOpenRelays(t *testing.T) {
 
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC}
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "ETH1")
-	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	csm := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 	connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL}, 5, "")
 	require.NoError(t, err)
 	endpoint := &routersession.Endpoint{NetworkAddress: upstream.URL, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
-	provider := routersession.NewConsumerSessionWithProvider("alice", []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+	provider := routersession.NewProviderSessions("alice", []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 	provider.StaticProvider = true
-	require.NoError(t, csm.UpdateAllProviders(1, map[uint64]*routersession.ConsumerSessionsWithProvider{0: provider}, nil))
+	require.NoError(t, csm.UpdateAllProviders(1, map[uint64]*routersession.ProviderSessions{0: provider}, nil))
 	server := &RPCSmartRouterServer{
 		listenEndpoint:     rpcEndpoint,
 		chainParser:        chainParser,

@@ -35,7 +35,7 @@ import (
 func TestJSONRPCRead_AnUnscoredReplyLeavesTheScoreUntouched_MAG5248(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, "ETH1", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
@@ -106,7 +106,7 @@ func settledReport(t *testing.T, optimizer routersession.ProviderOptimizer, prov
 }
 
 // consecutiveErrors is the number of consecutive errors held across a provider's sessions.
-func consecutiveErrors(provider *routersession.ConsumerSessionsWithProvider) int {
+func consecutiveErrors(provider *routersession.ProviderSessions) int {
 	provider.Lock.RLock()
 	defer provider.Lock.RUnlock()
 	count := 0
@@ -119,7 +119,7 @@ func consecutiveErrors(provider *routersession.ConsumerSessionsWithProvider) int
 // newFaultThenReplyTestServer is newScoredRefusalTestServer whose refuser fails its first request
 // with a 500 and answers every later one with reply. It returns the server, the refuser and the
 // optimizer that scores both.
-func newFaultThenReplyTestServer(t *testing.T, chainParser chainlib.ChainParser, logs *metrics.RPCConsumerLogs, reply, peer refusalReply) (*RPCSmartRouterServer, *routersession.ConsumerSessionsWithProvider, *provideroptimizer.ProviderOptimizer) {
+func newFaultThenReplyTestServer(t *testing.T, chainParser chainlib.ChainParser, logs *metrics.RPCLogs, reply, peer refusalReply) (*RPCSmartRouterServer, *routersession.ProviderSessions, *provideroptimizer.ProviderOptimizer) {
 	t.Helper()
 	fault := refusalReply{http.StatusInternalServerError, `{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"internal error"}}`}
 	return newFirstThenReplyTestServer(t, "ETH1", spectypes.APIInterfaceJsonRPC, chainParser, logs, fault, reply, peer, nil)
@@ -128,12 +128,12 @@ func newFaultThenReplyTestServer(t *testing.T, chainParser chainlib.ChainParser,
 // newFirstThenReplyTestServer is newFaultThenReplyTestServer on chainID's apiInterface, whose
 // refuser answers its first request with first instead of a fault. beforeReply, when set, runs as
 // the refuser is about to send reply, with the refuser's URL.
-func newFirstThenReplyTestServer(t *testing.T, chainID, apiInterface string, chainParser chainlib.ChainParser, logs *metrics.RPCConsumerLogs, first, reply, peer refusalReply, beforeReply func(url string)) (*RPCSmartRouterServer, *routersession.ConsumerSessionsWithProvider, *provideroptimizer.ProviderOptimizer) {
+func newFirstThenReplyTestServer(t *testing.T, chainID, apiInterface string, chainParser chainlib.ChainParser, logs *metrics.RPCLogs, first, reply, peer refusalReply, beforeReply func(url string)) (*RPCSmartRouterServer, *routersession.ProviderSessions, *provideroptimizer.ProviderOptimizer) {
 	t.Helper()
 	ctx := context.Background()
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: chainID, ApiInterface: apiInterface}
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, chainID)
-	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	csm := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 	var refuserHits atomic.Int64
 	var refuserURL string
 	handlers := []http.HandlerFunc{
@@ -156,8 +156,8 @@ func newFirstThenReplyTestServer(t *testing.T, chainID, apiInterface string, cha
 			_, _ = w.Write([]byte(peer.body))
 		},
 	}
-	tiers := []map[uint64]*routersession.ConsumerSessionsWithProvider{{}, {}}
-	var providers [2]*routersession.ConsumerSessionsWithProvider
+	tiers := []map[uint64]*routersession.ProviderSessions{{}, {}}
+	var providers [2]*routersession.ProviderSessions
 	for i, name := range []string{"refuser", "peer"} {
 		upstream := httptest.NewServer(handlers[i])
 		t.Cleanup(upstream.Close)
@@ -167,7 +167,7 @@ func newFirstThenReplyTestServer(t *testing.T, chainID, apiInterface string, cha
 		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL}, 5, "")
 		require.NoError(t, err)
 		endpoint := &routersession.Endpoint{NetworkAddress: upstream.URL, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
-		providers[i] = routersession.NewConsumerSessionWithProvider(name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+		providers[i] = routersession.NewProviderSessions(name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		providers[i].StaticProvider = true
 		tiers[i][uint64(i)] = providers[i]
 	}

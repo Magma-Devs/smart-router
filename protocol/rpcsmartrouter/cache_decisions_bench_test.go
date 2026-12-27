@@ -82,7 +82,9 @@ func BenchmarkSendRelayCacheMiss(b *testing.B) {
 // BenchmarkCacheDecisionBookkeeping is what recording the cache step costs one request that looks
 // up, finds nothing and is written, without the request around it: its place among the requests in
 // flight, the lookup's result, the write, and the relay_end object. It runs once on each of
-// cacheBenchRouters; the default router records none of the four.
+// cacheBenchRouters; the default router records none of the four. How the request is spelled is
+// read once for a message and kept, so it is not in these figures: BenchmarkCacheKeySpelling
+// (protocol/chainlib) measures it.
 //
 //	go test ./protocol/rpcsmartrouter/ -run '^$' -bench 'CacheDecisionBookkeeping$' -benchmem -count 10 -p 1
 func BenchmarkCacheDecisionBookkeeping(b *testing.B) {

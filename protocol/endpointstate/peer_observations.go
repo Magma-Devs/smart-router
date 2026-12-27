@@ -74,9 +74,9 @@ func (m *EndpointMonitor) noteGateError(endpointURL, op string) {
 // peerFetchBudget bounds the gate's cache read against THIS monitor's cadence: never more than a
 // quarter of the poll interval. The read sits on the poll goroutine, and the next tick is scheduled
 // only after the cycle returns, so its latency is ADDED to the interval rather than overlapped with
-// it. At the flat 200ms ceiling alone, a slow-but-reachable cache backend would double the cycle
-// time of a 200ms-interval chain — the gate would then cost more than the upstream request it
-// exists to avoid. A cache that cannot answer within a quarter of the cycle is one to poll past.
+// it. At the flat 200ms ceiling alone, a slow-but-reachable cache backend would add half again to
+// the cycle of a chain polled every MinPollInterval — the gate would then cost more than the
+// upstream request it exists to avoid. A cache that cannot answer within a quarter of the cycle is one to poll past.
 func (m *EndpointMonitor) peerFetchBudget() time.Duration {
 	if m.flatPollInterval <= 0 {
 		return peerFetchTimeout
@@ -315,6 +315,7 @@ func (m *EndpointMonitor) recordPeerObservation(endpointURL string, gen uint64, 
 	if _, exists := m.observations[endpointURL]; !exists {
 		m.observations[endpointURL] = EndpointObservation{}
 	}
+	defer m.noteReading(endpointURL) // once the store below has the block
 	// A peer pod's view never touches this pod's stall evidence (MAG-3986, D14), but its vote on
 	// the tip carries the same repeat flag so the router can drop it for a stalled endpoint.
 	repeat := m.tipRepeats(endpointURL, block)

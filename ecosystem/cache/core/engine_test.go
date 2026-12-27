@@ -323,6 +323,43 @@ func TestPolicyForRelayEntry(t *testing.T) {
 		"no input may make a relay entry permanent")
 }
 
+// The writer's KeepFor lengthens a lifetime within bounds: a key can come out neither permanent nor
+// longer-lived than a settled answer, and never shorter-lived than the policy makes it.
+func TestPolicyKeptFor(t *testing.T) {
+	p := Policy{Finalized: time.Hour, NonFinalized: 500 * time.Millisecond}
+	short := p.ForRelayEntry(false, false, 2*time.Second, nil)
+
+	require.Equal(t, 2*time.Minute, p.KeptFor(short, 2*time.Minute))
+	require.Equal(t, short, p.KeptFor(short, 0), "nothing asked")
+	require.Equal(t, short, p.KeptFor(short, -time.Minute), "a negative ask is no ask, not a permanent key")
+	require.Equal(t, short, p.KeptFor(short, time.Millisecond), "an ask never shortens")
+	require.Equal(t, time.Hour, p.KeptFor(short, 1000*time.Hour), "capped at the finalized lifetime")
+	require.Equal(t, time.Hour, p.KeptFor(time.Hour, 2*time.Minute), "a settled entry keeps its own lifetime")
+}
+
+// SetRelay applies KeepFor to the lifetime it hands the store, and leaves a node error's alone: an
+// error is kept briefly so that it can be retried.
+func TestSetRelayKeepsAnEntryForTheTimeItsWriterAsks(t *testing.T) {
+	for name, tc := range map[string]struct {
+		set  relaytypes.RelayCacheSet
+		want time.Duration
+	}{
+		"not final, no ask":   {relaytypes.RelayCacheSet{}, 500 * time.Millisecond},
+		"not final, held":     {relaytypes.RelayCacheSet{KeepFor: int64(2 * time.Minute)}, 2 * time.Minute},
+		"a final node error":  {relaytypes.RelayCacheSet{Finalized: true, IsNodeError: true, KeepFor: int64(2 * time.Minute)}, 250 * time.Millisecond},
+		"final, asked for 2m": {relaytypes.RelayCacheSet{Finalized: true, KeepFor: int64(2 * time.Minute)}, time.Hour},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := newFakeStore()
+			set := tc.set
+			set.ChainId, set.RequestHash, set.AverageBlockTime = "ETH1", []byte("h"), int64(2*time.Second)
+			set.Response = &relaytypes.RelayReply{Data: []byte("x")}
+			require.NoError(t, testEngine(store).SetRelay(context.Background(), &set))
+			require.Equal(t, map[string]time.Duration{RelayKey(set.Finalized, "ETH1", []byte("h"), 0): tc.want}, store.ttls)
+		})
+	}
+}
+
 // Block-hash lookups must cost ONE store round trip, not one per hash.
 //
 // This runs inside the caller's per-relay cache budget (common.CacheTimeout,

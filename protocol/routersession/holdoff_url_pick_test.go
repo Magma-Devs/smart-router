@@ -28,28 +28,28 @@ func urlPickEndpoint(t *testing.T, url, internalPath string) *Endpoint {
 	return &Endpoint{NetworkAddress: url, Enabled: true, InternalPath: internalPath, DirectConnections: []DirectRPCConnection{conn}}
 }
 
-func urlPickProvider(name string, endpoints ...*Endpoint) *ConsumerSessionsWithProvider {
-	p := NewConsumerSessionWithProvider(name, endpoints, 999999, 1, 1)
+func urlPickProvider(name string, endpoints ...*Endpoint) *ProviderSessions {
+	p := NewProviderSessions(name, endpoints, 999999, 1, 1)
 	p.StaticProvider = true
 	return p
 }
 
 // urlPickCSM pairs the given providers on one chain and api-interface.
-func urlPickCSM(reg *holdoff.Registry, chainID, apiInterface string, providers ...*ConsumerSessionsWithProvider) *ConsumerSessionManager {
-	pairing := map[string]*ConsumerSessionsWithProvider{}
+func urlPickCSM(reg *holdoff.Registry, chainID, apiInterface string, providers ...*ProviderSessions) *SessionManager {
+	pairing := map[string]*ProviderSessions{}
 	for _, p := range providers {
 		pairing[p.PublicAddress] = p
 	}
-	return &ConsumerSessionManager{
+	return &SessionManager{
 		rateLimitHoldoff: reg,
 		rpcEndpoint:      &RPCEndpoint{ChainID: chainID, ApiInterface: apiInterface},
 		pairing:          pairing,
 	}
 }
 
-func pickedURL(t *testing.T, csm *ConsumerSessionManager, address string, internalPath *string) string {
+func pickedURL(t *testing.T, csm *SessionManager, address string, internalPath *string) string {
 	t.Helper()
-	connected, endpoints, _, err := csm.pairing[address].fetchEndpointConnectionFromConsumerSessionWithProvider(context.Background(), endpointPickSkipDisabled, false, "", nil, newRelayRoute(internalPath, ""), csm.urlHeldOff(address))
+	connected, endpoints, _, err := csm.pairing[address].fetchEndpointConnection(context.Background(), endpointPickSkipDisabled, false, "", nil, newRelayRoute(internalPath, ""), csm.urlHeldOff(address))
 	require.NoError(t, err)
 	require.True(t, connected)
 	return endpoints[0].endpoint.NetworkAddress

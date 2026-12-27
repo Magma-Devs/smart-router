@@ -3,6 +3,7 @@ package rpcsmartrouter
 import (
 	"context"
 	"strconv"
+	"time"
 
 	zerolog "github.com/rs/zerolog"
 
@@ -24,13 +25,14 @@ const (
 // relayEndCache is relay_end's cache object: what the cache step did on the attempt whose result
 // the relay ended with, and what the router decided about writing that result's reply.
 type relayEndCache struct {
-	lookup    string
-	bypass    string
-	key       string // the cache key's fingerprint, 16 hex digits; "" when no key was computed
-	keyKind   string
-	inFlight  bool
-	write     string
-	writeSkip string
+	lookup      string
+	bypass      string
+	key         string // the cache key's fingerprint, 16 hex digits; "" when no key was computed
+	keyKind     string
+	spellingKey string // the fingerprint of the key of the request written the plain way; "" when that is its own key
+	inFlight    bool
+	write       string
+	writeSkip   string
 }
 
 // relayEndCacheOf reads the object off the result the relay ended with. Nil when that result
@@ -53,6 +55,9 @@ func relayEndCacheOf(result *common.RelayResult) *relayEndCache {
 	}
 	if report.HasKey {
 		cache.key = cacheKeyHex(report.KeyFingerprint)
+		if report.HasSpellingKey {
+			cache.spellingKey = cacheKeyHex(report.SpellingKeyFingerprint)
+		}
 	}
 	switch {
 	case decision.Skip != "":
@@ -100,6 +105,9 @@ func (c *relayEndCache) MarshalZerologObject(event *zerolog.Event) {
 	if c.key != "" {
 		event.Str("key", c.key).Str("key_kind", c.keyKind)
 	}
+	if c.spellingKey != "" {
+		event.Str("spelling_key", c.spellingKey)
+	}
 	if c.inFlight {
 		event.Bool("in_flight", true)
 	}
@@ -108,5 +116,29 @@ func (c *relayEndCache) MarshalZerologObject(event *zerolog.Event) {
 	}
 	if c.writeSkip != "" {
 		event.Str("write_skip", c.writeSkip)
+	}
+}
+
+// relayEndMerge is relay_end's merge object: the wait the request made for another request's answer
+// to its cache key (--inflight-merge).
+type relayEndMerge struct {
+	layer  string
+	ending string
+	wait   time.Duration
+	leader string // the GUID of the request waited on; "" when it has none
+}
+
+// relayEndMergeOf is the object for a request's wait, nil when it made none.
+func relayEndMergeOf(waited common.CacheMerge) *relayEndMerge {
+	if !waited.Waited() {
+		return nil
+	}
+	return &relayEndMerge{layer: waited.Layer, ending: waited.Ending, wait: waited.Wait, leader: waited.Leader}
+}
+
+func (m *relayEndMerge) MarshalZerologObject(event *zerolog.Event) {
+	event.Str("layer", m.layer).Str("ending", m.ending).Int64("wait_ms", m.wait.Milliseconds())
+	if m.leader != "" {
+		event.Str("leader", m.leader)
 	}
 }

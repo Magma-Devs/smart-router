@@ -29,7 +29,7 @@ func TestRestChainListener_LeadingSlashesCollapseBeforeTheRelay(t *testing.T) {
 	defer cancel()
 
 	stub := newRestHealthRelay()
-	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logger, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	endpoint := &routersession.RPCEndpoint{
 		NetworkAddress:  "127.0.0.1:0",
@@ -38,7 +38,7 @@ func TestRestChainListener_LeadingSlashesCollapseBeforeTheRelay(t *testing.T) {
 		HealthCheckPath: common.DEFAULT_HEALTH_PATH,
 	}
 	listener := NewRestChainListener(ctx, endpoint, stub, alwaysHealthyReporter{}, logger)
-	go listener.Serve(ctx, common.ConsumerCmdFlags{})
+	go listener.Serve(ctx, common.CmdFlags{})
 	require.Eventually(t, func() bool { return listener.GetListeningAddress() != "" }, 3*time.Second, 20*time.Millisecond,
 		"listener never reported a listening address")
 	addr := listener.GetListeningAddress()

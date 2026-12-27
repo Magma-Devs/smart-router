@@ -119,13 +119,13 @@ func TestAddonProviderFails_WritesNoNoProvidersForAddon(t *testing.T) {
 
 			optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "ETH1")
 			rpcEndpoint := &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC}
-			csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+			csm := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 			tracer, _ := relayEndProvider(t, relayEndNode{"node-debug", tc.handler})
 			tracer.Endpoints[0].Addons = map[string]struct{}{"debug": {}}
 			plain, _ := relayEndProvider(t, relayEndNode{"node-plain", relayEndReply(200, relayEndBalance, 0)})
-			require.NoError(t, csm.UpdateAllProviders(1, map[uint64]*routersession.ConsumerSessionsWithProvider{0: tracer, 1: plain}, nil))
+			require.NoError(t, csm.UpdateAllProviders(1, map[uint64]*routersession.ProviderSessions{0: tracer, 1: plain}, nil))
 			csm.SetConfiguredProviderNames([]string{"node-debug", "node-plain"})
-			logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+			logs, err := metrics.NewRPCLogs(nil, nil, nil)
 			require.NoError(t, err)
 			server := &RPCSmartRouterServer{listenEndpoint: rpcEndpoint, chainParser: eth, consistencyConfig: relaycore.DefaultConsistencyValidationConfig(), sessionManager: csm, rpcSmartRouterLogs: logs}
 
