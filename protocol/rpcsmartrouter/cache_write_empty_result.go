@@ -30,7 +30,7 @@ import (
 // The cost is a null or [] that IS the answer, such as eth_getLogs over blocks with no logs: fetched
 // from a node on every request instead of from the cache. That direction costs a cache hit; the other
 // hands every caller a gap the chain does not have. One [] is kept: a single read's list of a block's
-// receipts or traces, for a block the request names (emptyBlockAnswerKept).
+// traces, for a block the request names (emptyBlockAnswerKept).
 //
 // A batch is judged element by element: the batch is one entry under one key, so one element that
 // answers with nothing would be replayed to every caller of the batch. Only the result member is
@@ -66,13 +66,16 @@ func uncachedReplyReason(chainMessage chainlib.ChainMessage, apiInterface string
 // emptyListRefusal is replyCacheRefusal's answer for a single reply whose result is [].
 const emptyListRefusal = "the result is " + emptyListResult
 
-// perTransactionBlockMethods are the EVM reads that answer with one element for each transaction of
-// one block, so a block with no transactions answers []. A node builds that list from the block it
-// holds: go-ethereum, BSC, Bor and core-geth answer null (receipts) or an error (traces) for a block
-// they do not have, never []. eth_getLogs is not one: its [] says that no log matched, which a node
-// that has not written the block's logs yet says too.
-var perTransactionBlockMethods = map[string]struct{}{
-	"eth_getBlockReceipts":     {},
+// blockTraceMethods are the EVM reads that run one block again and answer with one element for each
+// of its transactions, so a block with no transactions answers []. A node that lacks the block, or the
+// state to run it on, has nothing to run and answers an error: go-ethereum, BSC, Bor, core-geth, Erigon,
+// Nethermind and Reth.
+//
+// Two reads whose [] looks the same are not here, because a node looks their answer up in a table it
+// can lack while it holds the block. eth_getBlockReceipts: Reth before v2.5.0 answers [] for a block
+// with transactions whose receipts it pruned (paradigmxyz/reth#25186). eth_getLogs: a node that has not
+// written the block's logs yet says that no log matched.
+var blockTraceMethods = map[string]struct{}{
 	"debug_traceBlockByNumber": {},
 	"debug_traceBlockByHash":   {},
 }
@@ -81,14 +84,13 @@ var perTransactionBlockMethods = map[string]struct{}{
 // transactions, and so is kept like any other answer of its method. The request has to name its
 // block: by number, or by the hash debug_traceBlockByHash takes. For a tag it does not say which
 // block the [] is about, and the reply carries no number to tell: a node behind the router's tip
-// would have its older block's [] filed under the tip. eth_getBlockReceipts with a hash parses to the
-// same LATEST_BLOCK as "latest" and is refused with it.
+// would have its older block's [] filed under the tip.
 func emptyBlockAnswerKept(chainMessage chainlib.ChainMessage, apiInterface string) bool {
 	if chainMessage == nil || apiInterface != spectypes.APIInterfaceJsonRPC {
 		return false
 	}
 	method := chainMessage.GetApi().GetName()
-	if _, perTransaction := perTransactionBlockMethods[method]; !perTransaction {
+	if _, blockTrace := blockTraceMethods[method]; !blockTrace {
 		return false
 	}
 	if heldByHash(method) {
