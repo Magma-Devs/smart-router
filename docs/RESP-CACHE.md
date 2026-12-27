@@ -563,7 +563,9 @@ be flush-isolated from each other need separate sidecars, or the RESP backend.
 `POST /debug/reset-cache` (MAG-2454) runs the same `Flush` call, alone — the BTC-safe,
 cache-only alternative to `/debug/reset-all` for a test that only needs a clean cache. It
 skips every in-process reset `/debug/reset-all` bundles with it (session-manager state,
-scores, pairing, endpoint health, chain trackers), and the flush itself is the one above:
+scores, pairing, endpoint health, chain trackers) but one: both empty the in-flight merge's
+table ([`--inflight-merge`](../protocol/rpcsmartrouter/README.md#in-flight-merge---inflight-merge)),
+which stands in front of the cache and is cleared with it. The flush itself is the one above:
 same prefix scoping, same read/write endpoint reach, same sidecar full-keyspace caveat. That
 flush empties everything the backend holds for the router, not only replies: under
 `--shared-state` the fleet's sticky-session claims and fleet tracker gate observations go
