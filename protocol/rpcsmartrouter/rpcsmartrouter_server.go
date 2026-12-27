@@ -119,6 +119,9 @@ type RPCSmartRouterServer struct {
 
 	// Largest reply body tryCacheWriteResolved writes (--cache-max-entry-bytes); 0 = no cap.
 	cacheMaxEntryBytes int64
+	// Share of a block an answer filed under the newest block is kept for
+	// (--cache-latest-block-share); 0 = the chain's short lifetime.
+	cacheLatestBlockShare float64
 	// True with --additional-cache-metrics: the server records what the cache step decided for each
 	// request (cache_decisions.go). Set with cacheFlights by setAdditionalCacheMetrics.
 	additionalCacheMetrics bool
@@ -229,6 +232,7 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 	rpcss.secondaryCache = secondaryCache
 	rpcss.secondaryCacheTimeout = secondaryCacheTimeout
 	rpcss.cacheMaxEntryBytes = cacheMaxEntryBytes
+	rpcss.cacheLatestBlockShare = cmdFlags.CacheLatestBlockShare
 	rpcss.setAdditionalCacheMetrics(additionalCacheMetrics)
 	rpcss.setInflightMerge(cmdFlags.InflightMerge, cmdFlags.InflightMergeWait)
 	if listenEndpoint.ApiInterface == spectypes.APIInterfaceJsonRPC {
@@ -6864,7 +6868,8 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 // cacheWrite is what decideCacheWrite decided to store for one reply.
 type cacheWrite struct {
 	// set is the entry as the backend takes it. Its Response is a snapshot private to the write
-	// (cacheWriteReplySnapshot), and its KeepFor is set by the write itself.
+	// (cacheWriteReplySnapshot). Its KeepFor is the hold of an answer filed under the newest block
+	// (latestAnswerHold); a block trace's own hold (byHashKeepFor) is set by the write itself.
 	set *pairingtypes.RelayCacheSet
 	// byHash is identityKeyed's answer for the request.
 	byHash bool
@@ -7129,6 +7134,8 @@ func (rpcss *RPCSmartRouterServer) decideCacheWrite(
 	// backfill is filed under the block its entry was found at, and the newest block needs a
 	// known tip and an answer that is not older than it.
 	requestedBlockForCache := key.block
+	// How long an answer filed under the newest block is kept: zero keeps the chain's short lifetime.
+	var latestHold time.Duration
 	switch {
 	case byHash:
 		// An answer identified by the object it names lives under one constant key on
@@ -7171,6 +7178,10 @@ func (rpcss *RPCSmartRouterServer) decideCacheWrite(
 			)
 			return cacheWrite{}, common.CacheWriteSkipOlderThanTip
 		}
+		// Only here: this answer came from a node a moment ago and is filed under the tip the
+		// request was parsed at. A copy written back from the secondary tier has an age this
+		// router does not know, and a numbered block names a block that can still change.
+		latestHold = latestAnswerHold(rpcss.cacheLatestBlockShare, averageBlockTime)
 	}
 
 	// EARLIEST (-3), PENDING (-4), SAFE (-5) and FINALIZED (-6) are never resolved to a
@@ -7249,6 +7260,7 @@ func (rpcss *RPCSmartRouterServer) decideCacheWrite(
 			// and the response path keeps mutating relayResult, so reading a field off it there
 			// would be a cross-goroutine read of live state.
 			StatusCode: statusCode,
+			KeepFor:    int64(latestHold),
 		},
 		byHash:               byHash,
 		requestedBlock:       requestedBlock,
