@@ -466,6 +466,8 @@ func NewEndpointMonitor(ctx context.Context, config EndpointChainTrackerConfig) 
 		utils.LogAttr("pollInterval", chaintracker.HealthyPollInterval(flatPollInterval)),
 		utils.LogAttr("flatPollInterval", flatPollInterval),
 		utils.LogAttr("overridden", pollDivisor != DefaultPollDivisor),
+		// The block time and divisor alone ask for a shorter interval than MinPollInterval.
+		utils.LogAttr("floored", float64(avgBlockTime)/pollDivisor < float64(MinPollInterval)),
 	)
 
 	return manager

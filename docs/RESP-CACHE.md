@@ -578,12 +578,21 @@ after the entry's write, off the request's path. `smartrouter_inflight_merge_cla
 first, by what it found ([METRICS.md](METRICS.md#the-in-flight-merge)). A router alone on its keyspace pays both and joins
 nothing, so it runs `--inflight-merge pod`.
 
-**When the store fails.** The three calls sit behind the backend's breakers, as lookups and writes
-do, under `op` = `merge_claim_set`, `merge_claim_get` and `merge_claim_end` on
-`smartrouter_resp_cache_failed_total` and `smartrouter_resp_cache_skipped_total`. A call that fails,
-runs over its budget or is skipped sends its request to a provider, as a miss does without the merge.
-The store may hold the claim of a take that failed, when only its answer was lost, so the request
-ends that claim as its holder would. A claim that could not be ended expires by itself.
+**When the store fails.** The three calls are skipped while the backend's breaker on their side is
+open, as lookups and writes are, and are counted under `op` = `merge_claim_set`, `merge_claim_get`
+and `merge_claim_end` on `smartrouter_resp_cache_failed_total` and
+`smartrouter_resp_cache_skipped_total`. A call that fails, runs over its budget or is skipped sends its
+request to a provider, as a miss does without the merge. The store may hold the claim of a take that
+failed, when only its answer was lost, so the request ends that claim as its holder would. A claim
+that could not be ended expires by itself.
+
+Claims that cannot be taken or ended never stop entries from being written or read. Taking a claim has
+a breaker of its own: three failures in a row stop the taking of claims, and nothing else, until the
+write endpoint answers a health probe within the lookup's budget. Ending one counts toward no breaker.
+Reading one is a lookup and counts as one. The claims' breaker shows as
+`smartrouter_resp_cache_skipped_total{op="merge_claim_set"}` and as a warning in the log when it opens.
+It is not on `smartrouter_resp_cache_breaker_open`, and it leaves `smartrouter_resp_cache_connected`
+as it is.
 
 **Topologies.** Each call is one key, a `GET` or a script of `GET`, `SET` and `UNLINK`, so it runs under
 `standalone`, `sentinel` and `cluster`, and inside an ACL user restricted to `~<prefix>:*`. The claims
@@ -591,7 +600,11 @@ use no command the backend does not already use for entries and resets. With
 `read-addresses` a claim is taken on the write endpoint and read on the read endpoint. A read
 endpoint that trails the write endpoint by more than a few milliseconds shows a waiting router no
 claim before the claim has arrived: its lookup then finds no entry, and it goes to a provider. That
-costs the provider call the merge would have saved, never a wrong answer.
+costs the provider call the merge would have saved, never a wrong answer. A write endpoint further
+away than the lookup's budget (`--cache-timeout`, 50 ms), as one in another region can be, cannot
+answer a claim in time. The router then stops taking claims, as above, and merges inside its own
+process alone, as `--inflight-merge pod` does. Raising `--cache-timeout` lets the claims through, and
+every leading miss then waits that long for its claim, so `pod` is the better setting there.
 
 ## Flush semantics
 
