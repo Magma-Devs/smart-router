@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestGetConsumerSessionInstanceFromEndpoint_DirectRPC(t *testing.T) {
+func TestGetSessionInstanceFromEndpoint_DirectRPC(t *testing.T) {
 	// This test verifies that direct RPC sessions are created when endpointConnection is nil
 
 	// Initialize random seed
@@ -32,9 +32,9 @@ func TestGetConsumerSessionInstanceFromEndpoint_DirectRPC(t *testing.T) {
 		Connections:       nil, // No provider-relay connections
 	}
 
-	// Create ConsumerSessionsWithProvider with direct RPC endpoint
-	cswp := &ConsumerSessionsWithProvider{
-		Sessions:       make(map[int64]*SingleConsumerSession),
+	// Create ProviderSessions with direct RPC endpoint
+	cswp := &ProviderSessions{
+		Sessions:       make(map[int64]*SingleSession),
 		PairingEpoch:   100,
 		StaticProvider: true,
 		PublicAddress:  "ethereum-alchemy",
@@ -43,8 +43,8 @@ func TestGetConsumerSessionInstanceFromEndpoint_DirectRPC(t *testing.T) {
 
 	qosManager := &qos.QoSManager{}
 
-	// Call GetConsumerSessionInstanceFromEndpoint with nil endpointConnection (direct RPC mode)
-	session, epoch, err := cswp.GetConsumerSessionInstanceFromEndpoint(
+	// Call GetSessionInstanceFromEndpoint with nil endpointConnection (direct RPC mode)
+	session, epoch, err := cswp.GetSessionInstanceFromEndpoint(
 		nil,         // endpointConnection = nil triggers direct RPC mode
 		qosManager,  // qosManager
 		nodeUrl.Url, // networkAddress
@@ -76,7 +76,7 @@ func TestGetConsumerSessionInstanceFromEndpoint_DirectRPC(t *testing.T) {
 	assert.Equal(t, nodeUrl.Url, session.Connection.GetEndpointAddress())
 }
 
-func TestGetConsumerSessionInstanceFromEndpoint_ProviderRelay(t *testing.T) {
+func TestGetSessionInstanceFromEndpoint_ProviderRelay(t *testing.T) {
 	// This test verifies that provider-relay sessions still work (backward compatibility)
 
 	// Initialize random seed
@@ -94,9 +94,9 @@ func TestGetConsumerSessionInstanceFromEndpoint_ProviderRelay(t *testing.T) {
 		DirectConnections: nil, // No direct connections
 	}
 
-	// Create ConsumerSessionsWithProvider with provider-relay endpoint
-	cswp := &ConsumerSessionsWithProvider{
-		Sessions:       make(map[int64]*SingleConsumerSession),
+	// Create ProviderSessions with provider-relay endpoint
+	cswp := &ProviderSessions{
+		Sessions:       make(map[int64]*SingleSession),
 		PairingEpoch:   100,
 		StaticProvider: false,
 		PublicAddress:  "provider@provider123",
@@ -105,8 +105,8 @@ func TestGetConsumerSessionInstanceFromEndpoint_ProviderRelay(t *testing.T) {
 
 	qosManager := &qos.QoSManager{}
 
-	// Call GetConsumerSessionInstanceFromEndpoint with actual endpointConnection (provider-relay mode)
-	session, epoch, err := cswp.GetConsumerSessionInstanceFromEndpoint(
+	// Call GetSessionInstanceFromEndpoint with actual endpointConnection (provider-relay mode)
+	session, epoch, err := cswp.GetSessionInstanceFromEndpoint(
 		endpointConn,   // endpointConnection != nil triggers provider-relay mode
 		qosManager,     // qosManager
 		networkAddress, // networkAddress
@@ -136,7 +136,7 @@ func TestGetConsumerSessionInstanceFromEndpoint_ProviderRelay(t *testing.T) {
 }
 
 func TestFetchEndpointConnection_DirectRPC(t *testing.T) {
-	// This test verifies that fetchEndpointConnectionFromConsumerSessionWithProvider
+	// This test verifies that fetchEndpointConnection
 	// properly handles direct RPC endpoints
 
 	ctx := context.Background()
@@ -154,16 +154,16 @@ func TestFetchEndpointConnection_DirectRPC(t *testing.T) {
 		Connections:       nil,
 	}
 
-	// Create ConsumerSessionsWithProvider
-	cswp := &ConsumerSessionsWithProvider{
-		Sessions:      make(map[int64]*SingleConsumerSession),
+	// Create ProviderSessions
+	cswp := &ProviderSessions{
+		Sessions:      make(map[int64]*SingleSession),
 		PairingEpoch:  100,
 		PublicAddress: "test-provider",
 		Endpoints:     []*Endpoint{endpoint},
 	}
 
-	// Call fetchEndpointConnectionFromConsumerSessionWithProvider
-	connected, endpoints, providerAddr, err := cswp.fetchEndpointConnectionFromConsumerSessionWithProvider(
+	// Call fetchEndpointConnection
+	connected, endpoints, providerAddr, err := cswp.fetchEndpointConnection(
 		ctx,
 		endpointPickSkipDisabled,
 		false, // getAllEndpoints (get one endpoint)
@@ -215,8 +215,8 @@ func TestFetchEndpointConnection_DirectRPC_BackoffAndSelfHeal(t *testing.T) {
 		Enabled:           true,
 		DirectConnections: []DirectRPCConnection{directConn},
 	}
-	cswp := &ConsumerSessionsWithProvider{
-		Sessions:       make(map[int64]*SingleConsumerSession),
+	cswp := &ProviderSessions{
+		Sessions:       make(map[int64]*SingleSession),
 		PairingEpoch:   100,
 		StaticProvider: true,
 		PublicAddress:  "direct-rpc-provider",
@@ -224,7 +224,7 @@ func TestFetchEndpointConnection_DirectRPC_BackoffAndSelfHeal(t *testing.T) {
 	}
 
 	fetch := func() (bool, []*EndpointAndChosenConnection, error) {
-		connected, endpoints, _, err := cswp.fetchEndpointConnectionFromConsumerSessionWithProvider(ctx, endpointPickSkipDisabled, false, "", nil, nil, nil)
+		connected, endpoints, _, err := cswp.fetchEndpointConnection(ctx, endpointPickSkipDisabled, false, "", nil, nil, nil)
 		return connected, endpoints, err
 	}
 
@@ -278,17 +278,17 @@ func TestFetchEndpointConnection_InternalPath(t *testing.T) {
 			DirectConnections: []DirectRPCConnection{directConn},
 		}
 	}
-	newProvider := func(endpoints ...*Endpoint) *ConsumerSessionsWithProvider {
-		return &ConsumerSessionsWithProvider{
-			Sessions:       make(map[int64]*SingleConsumerSession),
+	newProvider := func(endpoints ...*Endpoint) *ProviderSessions {
+		return &ProviderSessions{
+			Sessions:       make(map[int64]*SingleSession),
 			PairingEpoch:   100,
 			StaticProvider: true,
 			PublicAddress:  "ton-provider",
 			Endpoints:      endpoints,
 		}
 	}
-	fetchAll := func(cswp *ConsumerSessionsWithProvider, internalPath *string) []*EndpointAndChosenConnection {
-		connected, endpoints, _, err := cswp.fetchEndpointConnectionFromConsumerSessionWithProvider(
+	fetchAll := func(cswp *ProviderSessions, internalPath *string) []*EndpointAndChosenConnection {
+		connected, endpoints, _, err := cswp.fetchEndpointConnection(
 			ctx, endpointPickSkipDisabled, true, "", nil, newRelayRoute(internalPath, ""), nil)
 		require.NoError(t, err)
 		require.True(t, connected)
@@ -367,7 +367,7 @@ func TestFetchEndpointConnection_InternalPath(t *testing.T) {
 		lost := newProvider(newEndpoint(t, "https://ton.example/api/v3", "/v3"))
 		lost.UnservedInternalPaths = map[string]struct{}{"/v2": {}}
 
-		connected, endpoints, _, err := lost.fetchEndpointConnectionFromConsumerSessionWithProvider(
+		connected, endpoints, _, err := lost.fetchEndpointConnection(
 			ctx, endpointPickSkipDisabled, true, "", nil, newRelayRoute(path("/v2"), ""), nil)
 		require.NoError(t, err, "passed over, not blocked: its /v3 endpoint is healthy")
 		require.False(t, connected)
@@ -395,16 +395,16 @@ func TestFetchEndpointConnection_DirectRPC_SkipsWebsocketEndpoints(t *testing.T)
 		require.NoError(t, err)
 		return &Endpoint{NetworkAddress: url, Enabled: enabled, DirectConnections: []DirectRPCConnection{conn}}
 	}
-	fetch := func(cswp *ConsumerSessionsWithProvider) (bool, []*EndpointAndChosenConnection) {
-		connected, endpoints, _, err := cswp.fetchEndpointConnectionFromConsumerSessionWithProvider(ctx, endpointPickSkipDisabled, false, "", nil, nil, nil)
+	fetch := func(cswp *ProviderSessions) (bool, []*EndpointAndChosenConnection) {
+		connected, endpoints, _, err := cswp.fetchEndpointConnection(ctx, endpointPickSkipDisabled, false, "", nil, nil, nil)
 		require.NoError(t, err)
 		return connected, endpoints
 	}
 
 	t.Run("https enabled is chosen even when wss is listed first", func(t *testing.T) {
 		https := newEndpoint("https://monad.example.com", true)
-		cswp := &ConsumerSessionsWithProvider{
-			Sessions:       make(map[int64]*SingleConsumerSession),
+		cswp := &ProviderSessions{
+			Sessions:       make(map[int64]*SingleSession),
 			StaticProvider: true,
 			PublicAddress:  "dwellir",
 			Endpoints:      []*Endpoint{newEndpoint("wss://monad.example.com", true), https},
@@ -420,13 +420,13 @@ func TestFetchEndpointConnection_DirectRPC_SkipsWebsocketEndpoints(t *testing.T)
 	// That block is what lets the last chance lend its https url (MAG-4285); it used to be passed
 	// over instead, which kept it out of the blocked list for good.
 	t.Run("https backed off leaves the provider unselectable, not on wss", func(t *testing.T) {
-		cswp := &ConsumerSessionsWithProvider{
-			Sessions:       make(map[int64]*SingleConsumerSession),
+		cswp := &ProviderSessions{
+			Sessions:       make(map[int64]*SingleSession),
 			StaticProvider: true,
 			PublicAddress:  "dwellir",
 			Endpoints:      []*Endpoint{newEndpoint("https://monad.example.com", false), newEndpoint("wss://monad.example.com", true)},
 		}
-		connected, endpoints, _, err := cswp.fetchEndpointConnectionFromConsumerSessionWithProvider(ctx, endpointPickSkipDisabled, false, "", nil, nil, nil)
+		connected, endpoints, _, err := cswp.fetchEndpointConnection(ctx, endpointPickSkipDisabled, false, "", nil, nil, nil)
 		assert.ErrorIs(t, err, AllProviderEndpointsDisabledError, "a wss url must not keep the provider out of the blocked list")
 		assert.False(t, connected, "a provider whose only enabled endpoint is wss must not be handed out for a relay")
 		assert.Empty(t, endpoints)
@@ -435,8 +435,8 @@ func TestFetchEndpointConnection_DirectRPC_SkipsWebsocketEndpoints(t *testing.T)
 	// A provider listing only a wss url has no relay-capable url that could have gone dark, so it
 	// is passed over for the request, not blocked.
 	t.Run("a wss-only provider is passed over, not blocked", func(t *testing.T) {
-		cswp := &ConsumerSessionsWithProvider{
-			Sessions:       make(map[int64]*SingleConsumerSession),
+		cswp := &ProviderSessions{
+			Sessions:       make(map[int64]*SingleSession),
 			StaticProvider: true,
 			PublicAddress:  "wsonly",
 			Endpoints:      []*Endpoint{newEndpoint("wss://monad.example.com", true)},
@@ -455,12 +455,12 @@ func TestFetchEndpointConnection_DirectRPC_SkipsWebsocketEndpoints(t *testing.T)
 	})
 }
 
-// TestGetConsumerSessionInstanceFromEndpoint_DuplicateNodeUrl is the regression guard for
+// TestGetSessionInstanceFromEndpoint_DuplicateNodeUrl is the regression guard for
 // MAG-4025. The chart writes an `archive` node-url twice — once with the extension, once
 // without — so one url backs two endpoints. Sessions used to be tied to the first endpoint
 // with the chosen url, so after that one was disabled every failure still landed on it, the
 // second never reached the threshold, and the provider's healthy url never got a request.
-func TestGetConsumerSessionInstanceFromEndpoint_DuplicateNodeUrl(t *testing.T) {
+func TestGetSessionInstanceFromEndpoint_DuplicateNodeUrl(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
 
@@ -477,8 +477,8 @@ func TestGetConsumerSessionInstanceFromEndpoint_DuplicateNodeUrl(t *testing.T) {
 	silentPlain := newEndpoint("http://127.0.0.1:18638")
 	healthyArchive := newEndpoint("http://127.0.0.1:18639", "archive")
 	healthyPlain := newEndpoint("http://127.0.0.1:18639")
-	cswp := &ConsumerSessionsWithProvider{
-		Sessions:       make(map[int64]*SingleConsumerSession),
+	cswp := &ProviderSessions{
+		Sessions:       make(map[int64]*SingleSession),
 		PairingEpoch:   100,
 		StaticProvider: true,
 		PublicAddress:  "EthFailoverTwoaddrSoloProvider1",
@@ -491,12 +491,12 @@ func TestGetConsumerSessionInstanceFromEndpoint_DuplicateNodeUrl(t *testing.T) {
 	failures := uint64(0)
 	var chosen *Endpoint
 	for failures <= 2*MaxConsecutiveConnectionAttempts {
-		connected, endpoints, _, err := cswp.fetchEndpointConnectionFromConsumerSessionWithProvider(ctx, endpointPickSkipDisabled, false, "", nil, nil, nil)
+		connected, endpoints, _, err := cswp.fetchEndpointConnection(ctx, endpointPickSkipDisabled, false, "", nil, nil, nil)
 		require.NoError(t, err)
 		require.True(t, connected)
 		chosen = endpoints[0].endpoint
 
-		session, _, err := cswp.GetConsumerSessionInstanceFromEndpoint(nil, qosManager, chosen.NetworkAddress, chosen)
+		session, _, err := cswp.GetSessionInstanceFromEndpoint(nil, qosManager, chosen.NetworkAddress, chosen)
 		require.NoError(t, err)
 		drsc, ok := session.Connection.(*DirectRPCSessionConnection)
 		require.True(t, ok)
@@ -519,30 +519,30 @@ func TestGetConsumerSessionInstanceFromEndpoint_DuplicateNodeUrl(t *testing.T) {
 	assert.True(t, healthyPlain.IsEnabled())
 }
 
-// TestGetConsumerSessionInstanceFromEndpoint_RejectsForeignEndpoint: a direct RPC session is
+// TestGetSessionInstanceFromEndpoint_RejectsForeignEndpoint: a direct RPC session is
 // only handed out for an endpoint the provider actually holds.
-func TestGetConsumerSessionInstanceFromEndpoint_RejectsForeignEndpoint(t *testing.T) {
+func TestGetSessionInstanceFromEndpoint_RejectsForeignEndpoint(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
 	conn, err := NewDirectRPCConnection(ctx, common.NodeUrl{Url: "http://127.0.0.1:18638"}, 5, "")
 	require.NoError(t, err)
 	own := &Endpoint{NetworkAddress: "http://127.0.0.1:18638", Enabled: true, DirectConnections: []DirectRPCConnection{conn}}
 	foreign := &Endpoint{NetworkAddress: "http://127.0.0.1:18638", Enabled: true, DirectConnections: []DirectRPCConnection{conn}}
-	cswp := &ConsumerSessionsWithProvider{
-		Sessions:  make(map[int64]*SingleConsumerSession),
+	cswp := &ProviderSessions{
+		Sessions:  make(map[int64]*SingleSession),
 		Endpoints: []*Endpoint{own},
 	}
 
-	_, _, err = cswp.GetConsumerSessionInstanceFromEndpoint(nil, &qos.QoSManager{}, foreign.NetworkAddress, foreign)
+	_, _, err = cswp.GetSessionInstanceFromEndpoint(nil, &qos.QoSManager{}, foreign.NetworkAddress, foreign)
 	require.Error(t, err)
-	_, _, err = cswp.GetConsumerSessionInstanceFromEndpoint(nil, &qos.QoSManager{}, own.NetworkAddress, nil)
+	_, _, err = cswp.GetSessionInstanceFromEndpoint(nil, &qos.QoSManager{}, own.NetworkAddress, nil)
 	require.Error(t, err)
-	_, _, err = cswp.GetConsumerSessionInstanceFromEndpoint(nil, &qos.QoSManager{}, own.NetworkAddress, own)
+	_, _, err = cswp.GetSessionInstanceFromEndpoint(nil, &qos.QoSManager{}, own.NetworkAddress, own)
 	require.NoError(t, err)
 }
 
 // TestGetSessions_DuplicateNodeUrlBindsTheChosenEntry guards the call site the MAG-4025 fix rests
-// on: GetSessions must hand GetConsumerSessionInstanceFromEndpoint the endpoint selection chose.
+// on: GetSessions must hand GetSessionInstanceFromEndpoint the endpoint selection chose.
 // The tests above call that function directly, so a GetSessions that passed the first endpoint with
 // the chosen url would bring the bug back without failing any of them.
 func TestGetSessions_DuplicateNodeUrlBindsTheChosenEntry(t *testing.T) {
@@ -553,12 +553,12 @@ func TestGetSessions_DuplicateNodeUrlBindsTheChosenEntry(t *testing.T) {
 	archive := &Endpoint{NetworkAddress: url, Enabled: true, Extensions: map[string]struct{}{"archive": {}}, DirectConnections: []DirectRPCConnection{conn}}
 	plain := &Endpoint{NetworkAddress: url, Enabled: true, Extensions: map[string]struct{}{}, DirectConnections: []DirectRPCConnection{conn}}
 
-	csm := CreateConsumerSessionManager()
-	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, map[uint64]*ConsumerSessionsWithProvider{
+	csm := CreateSessionManager()
+	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, map[uint64]*ProviderSessions{
 		0: {
 			PublicAddress:   "provider@mag4025",
 			Endpoints:       []*Endpoint{archive, plain}, // the chart's order: archive entry first
-			Sessions:        map[int64]*SingleConsumerSession{},
+			Sessions:        map[int64]*SingleSession{},
 			MaxComputeUnits: 200,
 			PairingEpoch:    firstEpochHeight,
 			StaticProvider:  true,

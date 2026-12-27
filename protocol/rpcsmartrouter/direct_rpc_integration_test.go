@@ -711,8 +711,8 @@ func TestDirectRPCSession_IsDirectRPC(t *testing.T) {
 	directConn, err := routersession.NewDirectRPCConnection(ctx, nodeUrl, 5, "")
 	require.NoError(t, err)
 
-	// Create parent ConsumerSessionsWithProvider with endpoint
-	cswp := &routersession.ConsumerSessionsWithProvider{
+	// Create parent ProviderSessions with endpoint
+	cswp := &routersession.ProviderSessions{
 		PublicAddress: "test-direct-endpoint",
 		PairingEpoch:  100,
 		Endpoints: []*routersession.Endpoint{
@@ -725,7 +725,7 @@ func TestDirectRPCSession_IsDirectRPC(t *testing.T) {
 	}
 
 	// Create DirectRPCSessionConnection (smart router session)
-	session := &routersession.SingleConsumerSession{
+	session := &routersession.SingleSession{
 		Parent: cswp,
 		Connection: &routersession.DirectRPCSessionConnection{
 			DirectConnection: directConn,

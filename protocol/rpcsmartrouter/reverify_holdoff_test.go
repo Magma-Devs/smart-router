@@ -32,7 +32,7 @@ func TestReverify_HoldoffSkipsProbeWhileHeld(t *testing.T) {
 		},
 	}
 
-	active := map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeSession("tatum")}
+	active := map[uint64]*routersession.ProviderSessions{0: makeSession("tatum")}
 	got := runCycles(t, inputs, active, 5)
 
 	require.Equal(t, 1, probes, "held-off cycles must not spend a probe")
@@ -61,7 +61,7 @@ func TestReverify_AnswerAfterHoldoffClears(t *testing.T) {
 			return err
 		},
 	}
-	active := map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeSession("tatum")}
+	active := map[uint64]*routersession.ProviderSessions{0: makeSession("tatum")}
 
 	// Cycle 1: 429 → held off for the initial penalty.
 	active, _, _ = probeAndApplyReverification(context.Background(), inputs, active, reverifyTierStatic, 100)
@@ -99,7 +99,7 @@ func TestReverify_RetryAfterFloorsTheHoldoff(t *testing.T) {
 		},
 	}
 
-	runCycles(t, inputs, map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeSession("tatum")}, 1)
+	runCycles(t, inputs, map[uint64]*routersession.ProviderSessions{0: makeSession("tatum")}, 1)
 	require.Equal(t, now.Add(5*time.Minute), reg.ReadyAt(holdoff.ProviderKey("TEST", "jsonrpc", "tatum"), "tatum"))
 }
 
@@ -125,7 +125,7 @@ func TestReverify_NoAnswerKeepsTheStrikes(t *testing.T) {
 			return err
 		},
 	}
-	active := map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeSession("tatum")}
+	active := map[uint64]*routersession.ProviderSessions{0: makeSession("tatum")}
 
 	active, _, _ = probeAndApplyReverification(context.Background(), inputs, active, reverifyTierStatic, 100)
 	require.True(t, reg.HeldOff(holdoff.ProviderKey("TEST", "jsonrpc", "tatum"), "tatum"))
@@ -178,7 +178,7 @@ func TestReverify_ProviderPassingOnItsOtherUrlKeepsTheDeadUrlsStrikes(t *testing
 	// Past the hold-off the provider is probed: the second url carries it, and the first fails
 	// (it keeps its place for this one pass, the grace a url gets at an epoch).
 	now = start.Add(holdoff.InitialHoldoff + time.Second)
-	next, _, _ := probeAndApplyReverification(t.Context(), inputs, map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeSession(provider.Name)}, reverifyTierStatic, 100)
+	next, _, _ := probeAndApplyReverification(t.Context(), inputs, map[uint64]*routersession.ProviderSessions{0: makeSession(provider.Name)}, reverifyTierStatic, 100)
 	require.Contains(t, collectNames(next), provider.Name, "the provider serves from its second url")
 
 	// The first url's next refusal is a second strike, not a fresh first one.

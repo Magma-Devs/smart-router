@@ -192,9 +192,9 @@ func newRelayEndServerOnURL(t *testing.T, name, url string) *RPCSmartRouterServe
 	connection, err := routersession.NewDirectRPCConnection(context.Background(), common.NodeUrl{Url: url}, 5, "")
 	require.NoError(t, err)
 	endpoint := &routersession.Endpoint{NetworkAddress: url, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
-	provider := routersession.NewConsumerSessionWithProvider(name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+	provider := routersession.NewProviderSessions(name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 	provider.StaticProvider = true
-	require.NoError(t, server.sessionManager.UpdateAllProviders(1, map[uint64]*routersession.ConsumerSessionsWithProvider{0: provider}, nil))
+	require.NoError(t, server.sessionManager.UpdateAllProviders(1, map[uint64]*routersession.ProviderSessions{0: provider}, nil))
 	server.sessionManager.SetConfiguredProviderNames([]string{name})
 	return server
 }

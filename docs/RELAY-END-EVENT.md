@@ -51,9 +51,9 @@ contract for `schema` 2.
 | --- | --- | --- |
 | HTTP: JSON-RPC, REST, Tendermint (POST and URI), GraphQL; gRPC unary | `SendRelay` → `ParseRelay` fails | `SendRelay`, then returns |
 | the same, parsed | `SendRelay` → `SendParsedRelay` | `SendParsedRelay`, from one `defer` that every return passes through |
-| WebSocket frame (JSON-RPC and Tendermint), parsed, not a subscription | `ConsumerWebsocketManager` → `SendParsedRelay` | `SendParsedRelay` |
-| WebSocket frame that does not parse | `ConsumerWebsocketManager` → `ParseRelay` fails | `ReportRejectedRelay` (`chainlib.RelayRejectionReporter`) |
-| WebSocket subscribe, unsubscribe or unsubscribe-all frame | `ConsumerWebsocketManager` → the WebSocket subscription manager | `ReportSubscriptionRelay` (`chainlib.SubscriptionRelayReporter`), once the manager returns |
+| WebSocket frame (JSON-RPC and Tendermint), parsed, not a subscription | `ClientWebsocketManager` → `SendParsedRelay` | `SendParsedRelay` |
+| WebSocket frame that does not parse | `ClientWebsocketManager` → `ParseRelay` fails | `ReportRejectedRelay` (`chainlib.RelayRejectionReporter`) |
+| WebSocket subscribe, unsubscribe or unsubscribe-all frame | `ClientWebsocketManager` → the WebSocket subscription manager | `ReportSubscriptionRelay` (`chainlib.SubscriptionRelayReporter`), once the manager returns |
 | gRPC call to a server-streaming method the spec tags as a subscription | the stream callback → the gRPC subscription manager | `ReportSubscriptionRelay`, once the stream opens or fails to |
 
 A gRPC call on a chain with server-streaming methods is parsed first by the stream callback, which

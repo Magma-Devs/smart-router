@@ -42,7 +42,7 @@ func newStatefulStellarProcessor(t *testing.T, providers ...string) *RelayProces
 	if len(providers) == 0 {
 		providers = []string{stellarLoaded, stellarQueuer}
 	}
-	sessions := routersession.ConsumerSessionsMap{}
+	sessions := routersession.SessionsMap{}
 	for _, provider := range providers {
 		sessions[provider] = &routersession.SessionInfo{}
 	}

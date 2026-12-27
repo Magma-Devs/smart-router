@@ -78,7 +78,7 @@ func reverifyLifecycleAttrs(rpcEndpoint *routersession.RPCEndpoint, provider str
 type chainReverifyInputs struct {
 	chainParser                chainlib.ChainParser
 	rpcEndpoint                *routersession.RPCEndpoint
-	convertProvidersToSessions func([]*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ConsumerSessionsWithProvider
+	convertProvidersToSessions func([]*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ProviderSessions
 	configuredStatic           []*routersession.RPCStaticProviderEndpoint
 	configuredBackup           []*routersession.RPCStaticProviderEndpoint
 	// validateFn is the per-provider validation callback probeReverification
@@ -476,11 +476,11 @@ func isRateLimitFailure(err error) bool {
 // for the retry loop produces two sessions for one provider.
 func applyReverification(
 	inputs *chainReverifyInputs,
-	fresh map[uint64]*routersession.ConsumerSessionsWithProvider,
+	fresh map[uint64]*routersession.ProviderSessions,
 	tier reverifyTier,
 	epoch uint64,
 	probes []reverifyProbe,
-) (map[uint64]*routersession.ConsumerSessionsWithProvider, []*routersession.ConsumerSessionsWithProvider, []string) {
+) (map[uint64]*routersession.ProviderSessions, []*routersession.ProviderSessions, []string) {
 	if len(inputs.configuredFor(tier)) == 0 {
 		return fresh, nil, nil
 	}
@@ -642,12 +642,12 @@ func failedReverification(inputs *chainReverifyInputs, tier reverifyTier, probes
 // probed: a retry probes only the providers that are due.
 func decideReverification(
 	inputs *chainReverifyInputs,
-	fresh map[uint64]*routersession.ConsumerSessionsWithProvider,
+	fresh map[uint64]*routersession.ProviderSessions,
 	tier reverifyTier,
 	epoch uint64,
 	probes []reverifyProbe,
 	carry bool,
-) (map[uint64]*routersession.ConsumerSessionsWithProvider, []*routersession.ConsumerSessionsWithProvider, []string) {
+) (map[uint64]*routersession.ProviderSessions, []*routersession.ProviderSessions, []string) {
 	activeNames := byName(fresh)
 	healthyNames := make(map[string]struct{}, len(probes))
 	decided := make([]reverifyProbe, 0, len(probes))
@@ -797,8 +797,8 @@ func decideReverification(
 	// freshen-loop's idx semantics. Demoted sessions are surfaced to the caller
 	// (not closed here) so connection teardown happens *after* the session
 	// manager has swung to the new pairing — see updateEpoch.
-	next := make(map[uint64]*routersession.ConsumerSessionsWithProvider, len(fresh))
-	var demoted []*routersession.ConsumerSessionsWithProvider
+	next := make(map[uint64]*routersession.ProviderSessions, len(fresh))
+	var demoted []*routersession.ProviderSessions
 	for idx, s := range fresh {
 		if _, ok := healthyNames[s.PublicAddress]; !ok {
 			demoted = append(demoted, s)
@@ -905,8 +905,8 @@ func (inputs *chainReverifyInputs) degraded(p *routersession.RPCStaticProviderEn
 
 // byName builds a name → session lookup so callers can answer
 // "is this provider currently active" in O(1).
-func byName(sessions map[uint64]*routersession.ConsumerSessionsWithProvider) map[string]*routersession.ConsumerSessionsWithProvider {
-	out := make(map[string]*routersession.ConsumerSessionsWithProvider, len(sessions))
+func byName(sessions map[uint64]*routersession.ProviderSessions) map[string]*routersession.ProviderSessions {
+	out := make(map[string]*routersession.ProviderSessions, len(sessions))
 	for _, s := range sessions {
 		out[s.PublicAddress] = s
 	}
@@ -923,7 +923,7 @@ func byName(sessions map[uint64]*routersession.ConsumerSessionsWithProvider) map
 // Intentionally fire-and-forget from a goroutine after UpdateAllProviders has
 // returned: the new pairing is already live, so any in-flight relay holds a
 // session pointer from the *new* map, and dropping the old transports is safe.
-func closeDemotedDirectConnections(demoted []*routersession.ConsumerSessionsWithProvider) {
+func closeDemotedDirectConnections(demoted []*routersession.ProviderSessions) {
 	for _, s := range demoted {
 		for _, ep := range s.Endpoints {
 			for _, dc := range ep.DirectConnections {

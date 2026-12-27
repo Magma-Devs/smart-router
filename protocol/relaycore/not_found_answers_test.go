@@ -34,7 +34,7 @@ func newBitcoinProcessor(t *testing.T, chainID string, request string, selection
 	rp := NewRelayProcessor(ctx, nil, RelayProcessorMetrics, &RelayProcessorMetricsMock{ChainID: chainID, APIInterface: spectypes.APIInterfaceJsonRPC},
 		newMockRelayStateMachineWithSelection(chainlib.NewProtocolMessage(chainMsg, nil, nil, "", ""), usedProviders, selection))
 	require.NoError(t, usedProviders.TryLockSelection(ctx))
-	usedProviders.AddUsed(routersession.ConsumerSessionsMap{"node@a": &routersession.SessionInfo{}, "node@b": &routersession.SessionInfo{}}, nil)
+	usedProviders.AddUsed(routersession.SessionsMap{"node@a": &routersession.SessionInfo{}, "node@b": &routersession.SessionInfo{}}, nil)
 	return rp
 }
 

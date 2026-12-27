@@ -13,7 +13,7 @@ type upstreamSubscriptionCount struct {
 }
 
 // openLocked counts the subscription under provider, unless it is counted already.
-func (c *upstreamSubscriptionCount) openLocked(m metrics.ConsumerMetricsManagerInf, chainID, apiInterface, provider string) {
+func (c *upstreamSubscriptionCount) openLocked(m metrics.MetricsManagerInf, chainID, apiInterface, provider string) {
 	if c.counted || m == nil {
 		return
 	}
@@ -22,7 +22,7 @@ func (c *upstreamSubscriptionCount) openLocked(m metrics.ConsumerMetricsManagerI
 }
 
 // closeLocked stops counting the subscription. One that is not counted is left alone.
-func (c *upstreamSubscriptionCount) closeLocked(m metrics.ConsumerMetricsManagerInf, chainID, apiInterface string) {
+func (c *upstreamSubscriptionCount) closeLocked(m metrics.MetricsManagerInf, chainID, apiInterface string) {
 	if !c.counted || m == nil {
 		return
 	}
@@ -33,7 +33,7 @@ func (c *upstreamSubscriptionCount) closeLocked(m metrics.ConsumerMetricsManager
 // moveLocked counts the subscription under provider in place of the provider it is counted under,
 // for a gRPC stream moved to another endpoint (moveRefusedStream). One that is not counted is left
 // alone.
-func (c *upstreamSubscriptionCount) moveLocked(m metrics.ConsumerMetricsManagerInf, chainID, apiInterface, provider string) {
+func (c *upstreamSubscriptionCount) moveLocked(m metrics.MetricsManagerInf, chainID, apiInterface, provider string) {
 	if !c.counted || m == nil || c.provider == provider {
 		return
 	}

@@ -300,17 +300,17 @@ func wholeRequestID(requestBody []byte) json.RawMessage {
 // failed with err, over POST and in a WebSocket frame (failedRelayShape.routerReply): a refusal of the
 // request (jsonRPCRefusal), a node's answer forwarded as it came, or the router's own reply
 // (jsonRPCRouterReplyFor).
-func jsonRPCFailedRelayReply(relayResult *common.RelayResult, err error, guid string, requestBody []byte, frame bool, logger *metrics.RPCConsumerLogs) failedRelayReply {
+func jsonRPCFailedRelayReply(relayResult *common.RelayResult, err error, guid string, requestBody []byte, frame bool, logger *metrics.RPCLogs) failedRelayReply {
 	return jsonRPCFailedRelayReplyOf(relayResult, err, guid, requestBody, false, frame, logger)
 }
 
 // tendermintURIFailedRelayReply is jsonRPCFailedRelayReply for a Tendermint GET, which has no body
 // and no id: each reply of the router's own carries "id": -1.
-func tendermintURIFailedRelayReply(relayResult *common.RelayResult, err error, guid string, _ []byte, _ bool, logger *metrics.RPCConsumerLogs) failedRelayReply {
+func tendermintURIFailedRelayReply(relayResult *common.RelayResult, err error, guid string, _ []byte, _ bool, logger *metrics.RPCLogs) failedRelayReply {
 	return jsonRPCFailedRelayReplyOf(relayResult, err, guid, nil, true, false, logger)
 }
 
-func jsonRPCFailedRelayReplyOf(relayResult *common.RelayResult, err error, guid string, requestBody []byte, uri, frame bool, logger *metrics.RPCConsumerLogs) failedRelayReply {
+func jsonRPCFailedRelayReplyOf(relayResult *common.RelayResult, err error, guid string, requestBody []byte, uri, frame bool, logger *metrics.RPCLogs) failedRelayReply {
 	refusal, refused := jsonRPCRefusalFor(relayResult, err)
 	if !refused && logger != nil {
 		// The router's log line for the failure, under the request's guid: the reply names none of err.
@@ -561,7 +561,7 @@ func everyProviderThrottled(relayResult *common.RelayResult) bool {
 // jsonRPCListenerOptions puts the router's own reply on what the web framework refuses before any
 // JSON-RPC or Tendermint RPC route runs, and on an error a route returns (the 405 of a method the
 // listener does not serve): jsonRPCFrameworkErrorHandler.
-func jsonRPCListenerOptions(cmdFlags common.ConsumerCmdFlags, chainID string) listenerAppOption {
+func jsonRPCListenerOptions(cmdFlags common.CmdFlags, chainID string) listenerAppOption {
 	return listenerAppOption{
 		configure: func(config *fiber.Config) {
 			config.ErrorHandler = jsonRPCFrameworkErrorHandler(cmdFlags, chainID)
@@ -605,7 +605,7 @@ func refuseOtherFaviconMethodsJSONRPC(app *fiber.App) {
 //   - Any other 4xx the framework gives: its status, REQUEST_REFUSED; the sentence says the router
 //     could not read the request only for a 400.
 //   - Anything else: ROUTER_FAULT, at the framework's 5xx or 500.
-func jsonRPCFrameworkErrorHandler(cmdFlags common.ConsumerCmdFlags, chainID string) fiber.ErrorHandler {
+func jsonRPCFrameworkErrorHandler(cmdFlags common.CmdFlags, chainID string) fiber.ErrorHandler {
 	return func(fiberCtx *fiber.Ctx, err error) error {
 		guid := strconv.FormatUint(utils.GenerateUniqueIdentifier(), 10)
 		reply := jsonRPCFrameworkErrorReply(fiberCtx, err)
@@ -689,7 +689,7 @@ func sendJSONRPCRouterReply(fiberCtx *fiber.Ctx, guid string, reply jsonRPCRoute
 // not know (PROPFIND, a misspelled verb), which the framework answers with a plain-text 400 before any
 // middleware or route runs: Allow names the methods the listener serves, with REQUEST_REFUSED,
 // Router-Guid and the CORS headers. No provider is asked.
-func refuseUnknownMethodsJSONRPC(app *fiber.App, cmdFlags common.ConsumerCmdFlags, chainID string, allow []string) {
+func refuseUnknownMethodsJSONRPC(app *fiber.App, cmdFlags common.CmdFlags, chainID string, allow []string) {
 	known := make(map[string]struct{}, len(app.Config().RequestMethods))
 	for _, method := range app.Config().RequestMethods {
 		known[method] = struct{}{}

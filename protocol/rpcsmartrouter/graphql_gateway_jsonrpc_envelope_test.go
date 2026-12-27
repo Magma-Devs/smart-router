@@ -165,7 +165,7 @@ func TestGraphQLDirectRelay_GatewayJSONRPCEnvelope(t *testing.T) {
 func TestGraphQLRelay_GatewayJSONRPCEnvelopeIsAskedOfThePeer(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	chainParser := newGatewayTestGraphQLParser(t)
 
@@ -222,15 +222,15 @@ func TestGraphQLRelay_GatewayJSONRPCEnvelopeIsAskedOfThePeer(t *testing.T) {
 
 // newGatewayTestServer is newRefusalTestServer for the graphql interface: two local upstreams, the
 // first the only primary and the second the backup, each answering every request with its reply.
-func newGatewayTestServer(t *testing.T, chainParser chainlib.ChainParser, logs *metrics.RPCConsumerLogs, refuser, peer refusalReply) (*[2]int64, *RPCSmartRouterServer) {
+func newGatewayTestServer(t *testing.T, chainParser chainlib.ChainParser, logs *metrics.RPCLogs, refuser, peer refusalReply) (*[2]int64, *RPCSmartRouterServer) {
 	t.Helper()
 	ctx := context.Background()
 	hits := &[2]int64{}
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: "SUI", ApiInterface: spectypes.APIInterfaceGraphQL}
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "SUI")
-	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	csm := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 
-	tiers := []map[uint64]*routersession.ConsumerSessionsWithProvider{{}, {}}
+	tiers := []map[uint64]*routersession.ProviderSessions{{}, {}}
 	for i, upstreamCfg := range []struct {
 		name  string
 		reply refusalReply
@@ -246,7 +246,7 @@ func newGatewayTestServer(t *testing.T, chainParser chainlib.ChainParser, logs *
 		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL + "/graphql"}, 5, "")
 		require.NoError(t, err)
 		endpoint := &routersession.Endpoint{NetworkAddress: upstream.URL, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
-		provider := routersession.NewConsumerSessionWithProvider(upstreamCfg.name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+		provider := routersession.NewProviderSessions(upstreamCfg.name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
 		tiers[i][uint64(i)] = provider
 	}

@@ -7,7 +7,7 @@ package provideroptimizer
 //
 // The optimizer itself is correct: a provider whose reported syncBlock lags the cluster
 // head IS demoted (lower sync-score => lower first-pick share). The production bug was that
-// the feed (consumer_session_manager.OnSessionDone) handed the optimizer the GLOBAL chain
+// the feed (session_manager.OnSessionDone) handed the optimizer the GLOBAL chain
 // head for every provider on methods whose response body carries no block height
 // (eth_getBalance/eth_call/…), so the lag was invisible.
 //

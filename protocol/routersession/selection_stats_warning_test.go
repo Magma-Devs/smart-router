@@ -44,7 +44,7 @@ func TestSelectProviderAddresses_WarnsOnMissingSelectionStats(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opt := &statsGapOptimizer{fixedScoreOptimizer: newFixedScoreOptimizer(provideroptimizer.SelectionModeBest), stats: tc.stats}
-			csm := NewConsumerSessionManager(&RPCEndpoint{"stub", "stub", "stub", false, "/"}, opt, nil, "provider@test", NewActiveSubscriptionProvidersStorage())
+			csm := NewSessionManager(&RPCEndpoint{"stub", "stub", "stub", false, "/"}, opt, nil, "provider@test", NewActiveSubscriptionProvidersStorage())
 			require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createPairingList("", true), nil))
 			time.Sleep(5 * time.Millisecond) // let probes finish, as the sibling tests do
 

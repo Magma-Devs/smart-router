@@ -202,8 +202,8 @@ func (f *parkFixture) awaitTip(t *testing.T, want int64) {
 }
 
 // sessionOnUpstream3 is a pick of upstream-3, the first parked backup.
-func (f *parkFixture) sessionOnUpstream3() routersession.ConsumerSessionsMap {
-	return routersession.ConsumerSessionsMap{"upstream-3": {Session: &routersession.SingleConsumerSession{
+func (f *parkFixture) sessionOnUpstream3() routersession.SessionsMap {
+	return routersession.SessionsMap{"upstream-3": {Session: &routersession.SingleSession{
 		Connection: &routersession.DirectRPCSessionConnection{Endpoint: f.endpoints[2]},
 	}}}
 }

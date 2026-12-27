@@ -11,7 +11,7 @@ import (
 // the router calls UpdateAllProviders with its own lock held (MAG-6714). Twenty updates that each
 // waited out a pause of up to 500ms would take about five seconds.
 func TestUpdateAllProviders_DoesNotWaitOutTheProbePause(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	const updates = 20
 	start := time.Now()
 	for epoch := uint64(1); epoch <= updates; epoch++ {

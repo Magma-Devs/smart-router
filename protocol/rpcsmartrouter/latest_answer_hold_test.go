@@ -137,7 +137,7 @@ func TestOnlyAFreshAnswerAboutTheNewestBlockIsHeld(t *testing.T) {
 // share of a block while the router's tip stands still, and never once the tip has moved.
 func TestAnAnswerAboutTheNewestBlockIsServedForItsShareOfABlock(t *testing.T) {
 	rand.InitRandomSeed()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	parser := ethJsonRPCParser(t)
 	_, blockTime, _, _ := parser.ChainBlockStats()
