@@ -2909,7 +2909,7 @@ func metadataForCacheKey(metadata []pairingtypes.Metadata) []pairingtypes.Metada
 }
 
 // hashCacheRequest derives the cache key for a relay. explicitExtensionDirective carries the
-// normalized value of the client's router-extension directive header (empty when absent). When
+// extensions the client asked for with router-extension (requestedExtensions; "" for none). When
 // present it is folded into the hash so an explicitly requested extension (e.g. "archive") lands
 // in its own cache lane and cannot collide with a request that was only auto-promoted to the same
 // resolved Extensions. Passing "" reproduces the historical hash, keeping existing entries valid.
