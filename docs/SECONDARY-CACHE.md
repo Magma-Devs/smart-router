@@ -332,6 +332,10 @@ it from a provider's answer: `none` for a request that did not wait. A count of
 `Cached` replies is therefore the tiers' hits plus the merged replies
 (`smartrouter_inflight_merge_total{ending="served"}`).
 
+With `--inflight-merge store`, a read that waited on another router process is
+served the entry that process stored. It is a hit of the primary tier, and its
+reply reads `Router-Cache-Tier: primary` with `Router-Cache-Merge: store=served`.
+
 ## Seeing it work
 
 ### The two-zone walkthrough

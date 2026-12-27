@@ -188,10 +188,13 @@ type CacheWriteDecision struct {
 const (
 	// CacheMergeLayerPod: on a request of this router process.
 	CacheMergeLayerPod = "pod"
+	// CacheMergeLayerStore: on a request of another router process, through its claim in the
+	// cache store (--inflight-merge store).
+	CacheMergeLayerStore = "store"
 )
 
 // CacheMergeLayers lists the enum above.
-var CacheMergeLayers = []string{CacheMergeLayerPod}
+var CacheMergeLayers = []string{CacheMergeLayerPod, CacheMergeLayerStore}
 
 // How such a wait ended: CacheMerge.Ending, the ending label of smartrouter_inflight_merge_total and
 // relay_end's merge.ending. A closed enum. Only served answers the request; after every other one
@@ -208,18 +211,23 @@ const (
 	CacheMergeWaitedOut = "waited_out"
 	// CacheMergeCancelled: this request's own context ended first.
 	CacheMergeCancelled = "cancelled"
+	// CacheMergeStoreError: a call to the cache store failed or ran over its budget while the
+	// request waited on another router process. The store layer alone ends this way.
+	CacheMergeStoreError = "store_error"
 )
 
 // CacheMergeEndings lists the enum above.
 var CacheMergeEndings = []string{
 	CacheMergeServed, CacheMergeNotShared, CacheMergeFailedCheck, CacheMergeWaitedOut, CacheMergeCancelled,
+	CacheMergeStoreError,
 }
 
 // Why a request at the merge neither led nor waited, and went to a provider: the reason label of
 // smartrouter_inflight_merge_not_joined_total. A closed enum.
 const (
 	// CacheMergeKeyHeld: the last provider call for the key ended with nothing to share, and the key
-	// is not joined for a while after that.
+	// is not joined for a while after that. On the store layer it is the mark another router process
+	// left in the store.
 	CacheMergeKeyHeld = "held"
 	// CacheMergeTooOld: another request for the key is out, for as long as this one may wait or longer.
 	CacheMergeTooOld = "too_old"
@@ -227,6 +235,22 @@ const (
 
 // CacheMergeNotJoinedReasons lists the enum above.
 var CacheMergeNotJoinedReasons = []string{CacheMergeKeyHeld, CacheMergeTooOld}
+
+// What the call that takes a claim in the cache store found: the result label of
+// smartrouter_inflight_merge_claim_milliseconds. A closed enum.
+const (
+	// CacheMergeClaimTaken: the claim was free, and the request holds it.
+	CacheMergeClaimTaken = "taken"
+	// CacheMergeClaimHeld: another router process holds it, and the request waits.
+	CacheMergeClaimHeld = "held"
+	// CacheMergeClaimNothingStored: its last holder stored no entry, and nobody takes it for a while.
+	CacheMergeClaimNothingStored = "nothing_stored"
+	// CacheMergeClaimError: the call failed, ran over its budget or was cut short.
+	CacheMergeClaimError = "error"
+)
+
+// CacheMergeClaimResults lists the enum above.
+var CacheMergeClaimResults = []string{CacheMergeClaimTaken, CacheMergeClaimHeld, CacheMergeClaimNothingStored, CacheMergeClaimError}
 
 // CacheMergeNone is CacheMerge.HeaderValue for a request that waited on no other.
 const CacheMergeNone = "none"

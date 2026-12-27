@@ -14,6 +14,10 @@ var ownLatencyBuckets = []float64{0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 25, 50, 100
 // The wait ends at --inflight-merge-wait, 1 s unless it is set.
 var inflightMergeWaitBuckets = []float64{1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000}
 
+// inflightMergeClaimBuckets times the one store call that takes a merge claim, in milliseconds. It
+// runs within --cache-timeout, 50 ms unless it is set.
+var inflightMergeClaimBuckets = []float64{0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 25, 50, 100, 250}
+
 // messageBytesBuckets sizes client requests and replies from 64 B to 64 MiB in steps of 4.
 var messageBytesBuckets = []float64{1 << 6, 1 << 8, 1 << 10, 1 << 12, 1 << 14, 1 << 16, 1 << 18, 1 << 20, 1 << 22, 1 << 24, 1 << 26}
 
