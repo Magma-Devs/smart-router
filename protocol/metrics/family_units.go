@@ -43,6 +43,7 @@ var FamilyUnits = map[string]FamilyUnit{
 	"smartrouter_cache_latency_milliseconds":                    Measured(UnitMilliseconds),
 	"smartrouter_cache_lookup_bypassed_total":                   Unitless(UnitlessCount),
 	"smartrouter_cache_lookup_results_total":                    Unitless(UnitlessCount),
+	"smartrouter_cache_lookup_spellings_total":                  Unitless(UnitlessCount),
 	"smartrouter_cache_misses_in_flight_total":                  Unitless(UnitlessCount),
 	"smartrouter_cache_requests_total":                          Unitless(UnitlessCount),
 	"smartrouter_cache_success_total":                           Unitless(UnitlessCount),
