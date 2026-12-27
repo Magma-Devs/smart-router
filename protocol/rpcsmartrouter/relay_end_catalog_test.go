@@ -73,7 +73,7 @@ func requireFieldsMatchTable(t *testing.T, where string, fields []telemetrycatal
 // The catalog's relay_end is the contract's: the same fields in the same order, of the same JSON
 // types, always present exactly where the contract says "always". A field the marshaller writes
 // that the contract does not list fails here, and so does a contract field the catalog's full event
-// does not set. The fields inside cross_validation are held to the contract's table of them.
+// does not set. The fields inside cross_validation and cache are held to the contract's tables of them.
 func TestRelayEndCatalog_MatchesTheContract(t *testing.T) {
 	event, err := RelayEndCatalogEvent()
 	require.NoError(t, err)
@@ -123,6 +123,10 @@ func TestRelayEndCatalog_MatchesTheContract(t *testing.T) {
 	crossValidation := fieldNamed(event.Fields, "cross_validation")
 	require.NotNil(t, crossValidation)
 	requireFieldsMatchTable(t, "cross_validation", crossValidation.Items, contractTable(t, document, "## cross_validation"))
+
+	cache := fieldNamed(event.Fields, "cache")
+	require.NotNil(t, cache)
+	requireFieldsMatchTable(t, "cache", cache.Items, contractTable(t, document, "## cache"))
 
 	require.NotNil(t, skipped)
 	skippedRow := contractTable(t, document, "## Fields")

@@ -315,7 +315,7 @@ func newRefusalTestServer(t *testing.T, chainParser chainlib.ChainParser, logs *
 
 // newRefusalTestServerForChain is newRefusalTestServer for another JSON-RPC chain. It also returns
 // the refuser's and the peer's endpoints, whose health a test can read.
-func newRefusalTestServerForChain(t *testing.T, chainID string, chainParser chainlib.ChainParser, logs *metrics.RPCConsumerLogs, refuser, peer refusalReply) (*[2]int64, *RPCSmartRouterServer, [2]*routersession.Endpoint) {
+func newRefusalTestServerForChain(t *testing.T, chainID string, chainParser chainlib.ChainParser, logs *metrics.RPCConsumerLogs, refuser, peer refusalReply, addons ...string) (*[2]int64, *RPCSmartRouterServer, [2]*routersession.Endpoint) {
 	t.Helper()
 	ctx := context.Background()
 	hits := &[2]int64{}
@@ -337,9 +337,13 @@ func newRefusalTestServerForChain(t *testing.T, chainID string, chainParser chai
 			_, _ = w.Write([]byte(reply.body))
 		}))
 		t.Cleanup(upstream.Close)
-		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL}, 5, "")
+		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL, Addons: addons}, 5, "")
 		require.NoError(t, err)
 		endpoint := &routersession.Endpoint{NetworkAddress: upstream.URL, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
+		endpoint.Addons = make(map[string]struct{}, len(addons))
+		for _, addon := range addons {
+			endpoint.Addons[addon] = struct{}{}
+		}
 		endpoints[i] = endpoint
 		provider := routersession.NewConsumerSessionWithProvider(upstreamCfg.name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true

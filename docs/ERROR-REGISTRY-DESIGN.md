@@ -11,6 +11,20 @@ retry limit. A JSON-RPC body inside that refused HTTP response can reuse a code
 such as `-32005`; it does not make the transport rate limit permanent. A JSON-RPC
 error in an HTTP 200 response keeps its registry retry verdict.
 
+Canonical EVM block tracing has one method-specific exception: an HTTP 200,
+JSON-RPC `-32000` response beginning `tracing failed: nonce too high:` from
+`debug_traceBlockByNumber` or `debug_traceBlockByHash` is treated as a retryable
+node internal error. These methods fetch an existing block and replay its
+transactions against the node's state ([Geth tracing documentation](https://geth.ethereum.org/docs/developers/evm-tracing)).
+The inference is that another endpoint may reconstruct that block successfully;
+the router does not validate the provider's underlying state. The live and cache
+paths use the same rule (`common.BlockTraceReplayVerdict`) and preserve the
+original response bytes, and the results manager files the attempt under the same
+`NODE_INTERNAL_ERROR` verdict, a provider fault rather than the caller's mistake
+the nonce words alone would make it. Existing retry limits still apply.
+Transaction submission, trace calls, caller-supplied block bytes, other nonce
+messages, JSON-RPC batches and non-200 responses keep their existing verdicts.
+
 ### Reserved Codes
 
 | Code | Name | Description | Retryable |
@@ -180,7 +194,7 @@ Uses a **tiered classification system** (see Section 3 for details):
 | 3344 | `CHAIN_BITCOIN_WALLET_INSUFFICIENT_FUNDS` | Wallet UTXO coin selection failed (-6 / RPC_WALLET_INSUFFICIENT_FUNDS). Distinct from EVM CHAIN_INSUFFICIENT_FUNDS (3003) which is a tx submission failure. | No | Bitcoin/UTXO |
 | 3345 | `CHAIN_BITCOIN_INVALID_PARAMETER` | Invalid parameter, or a parameter this node cannot serve (-8 / RPC_INVALID_PARAMETER) that no narrower row reads. Data scope: another provider is asked, the endpoint is not blamed. A height above the node's tip (-8 "Block height out of range", "after current tip") and Zebra's -8 "Block not found" are CHAIN_BLOCK_NOT_FOUND | Yes | Bitcoin/UTXO |
 | 3346 | `CHAIN_BITCOIN_INVALID_ADDRESS_OR_KEY` | Invalid address or key, or an object not found on this node (-5 / RPC_INVALID_ADDRESS_OR_KEY) that no narrower row reads. Data scope: another provider is asked, the endpoint is not blamed. Narrower -5 rows: block not found (CHAIN_BLOCK_NOT_FOUND), transaction not found (CHAIN_TX_NOT_FOUND), no -txindex (NODE_DATA_NOT_HELD), "invalid address" (USER_INVALID_ADDRESS) | Yes | Bitcoin/UTXO |
-| 3347 | `CHAIN_BITCOIN_DESERIALIZATION_ERROR` | Raw data in the request could not be decoded (-22 / RPC_DESERIALIZATION_ERROR): a transaction ("TX decode failed"), a PSBT, a block or a header. The request's answer: not the endpoint's fault. Not retried inside a 2xx or for a write; a read inside a 500 is still retried, as before | No | Bitcoin/UTXO |
+| 3347 | `CHAIN_BITCOIN_DESERIALIZATION_ERROR` | Raw data in the request could not be decoded (-22 / RPC_DESERIALIZATION_ERROR): a transaction ("TX decode failed"), a PSBT, a block or a header. The request's answer: not the endpoint's fault. Not retried, inside a 2xx or a 5xx, for a read or a write: a chain row's verdict decides the retry inside a 5xx too (`retryVerdict`, MAG-5248), so a read inside a 500 ends at the first reply | No | Bitcoin/UTXO |
 | 3348 | `CHAIN_BITCOIN_TYPE_ERROR` | A parameter of a JSON type the method does not take (-3 / RPC_TYPE_ERROR). Data scope, as bitcoind versions disagree on some types: another provider is asked, the endpoint is not blamed. For example, the second parameter of sendrawtransaction and testmempoolaccept was the boolean allowhighfees up to v0.18 and is the amount maxfeerate since v0.19: a newer node refuses the boolean with -3 "Amount is not a number or string" | Yes | Bitcoin/UTXO |
 | **NEAR-Specific (3360-3379) — Tier 2** |||||
 | 3360 | `CHAIN_NEAR_UNKNOWN_BLOCK` | Block not found or garbage-collected (UNKNOWN_BLOCK) | Yes | NEAR |
@@ -440,6 +454,7 @@ starts a new sequence of consecutive failures for its endpoint.
    | `mempool is full: …`, `mempool is still rechecking …` | 3009 `CHAIN_MEMPOOL_FULL` |
    | `Tx too large. Max size is …` | 3010 `CHAIN_TX_TOO_LARGE` |
    | `tx pre check: tx size is too big: …` | 3010 `CHAIN_TX_TOO_LARGE` |
+   | `…: tx parse error`, with at most the SDK's source after it: the Cosmos SDK's `ErrTxDecode`, which celestia-app's CheckTx answers for bytes that do not decode (MAG-6471) | 3014 `CHAIN_TX_REJECTED`: not at fault under any status; no retry under a 2xx, and under CometBFT's 500 for a GET the retry follows the status (a `check_tx` read's attempt is filed `NODE_INTERNAL_ERROR` and retried); a write forwards the node's answer under a 2xx, and under that 500 keeps `OUTCOME_UNKNOWN`, as before (`WriteAnswerHeldUnderAStatus`) |
    | `height N is not available, lowest height is M` | 3204 `CHAIN_STATE_PRUNED` |
    | `height N must be less than or equal to the current blockchain height M` | 3201 `CHAIN_BLOCK_NOT_FOUND` |
    | `tx (HASH) not found` | 3202 `CHAIN_TX_NOT_FOUND` |
@@ -816,7 +831,12 @@ wrote as its own error document (MAG-5417 for GraphQL, then the other interfaces
 list, a JSON-RPC or Tendermint RPC error object (alone or in a batch, inside a 2xx or under a 5xx
 the registry does not read as a gateway's), or a REST JSON body. Such a fault counts toward
 `--bench-after` only once another provider answers the same request, and not at all when none does
-(`readFaultHolder`); it is still retried and still lowers the provider's score. A not-found the
+(`readFaultHolder`). Another url of the same provider is not another provider: a provider is its
+configured name across all its urls, and its own answer settles none of its held faults. A fault
+held across a reset of its endpoint's health (a relay the endpoint served, an operator's reset, a
+passed verification, a probe's re-enable, a provider-relay connection re-established) does not
+count when the answer comes (`routersession.Endpoint.HeldStrike`). Such a fault is still retried
+and still lowers the provider's score. A not-found the
 not-found rule answers with (items 12 and 13 above) is such an answer, as data is: a read that ends
 on one, or goes on past one, counts the faults held for its other providers then, and any later one
 at once (MAG-6332). It is the not-found the relay processor counts, read by the verdict the read's
@@ -828,7 +848,8 @@ the request in its own error, so the rows can read the request's words in the re
 (`common.RequestCarriesNotFoundWords`). A batch is asked of
 another provider only when `--disable-batch-request-retry` is false. Counted at once, as before: a
 write, the router's own health check, a gRPC fault (an `INTERNAL` is reconciled per request by
-provider name instead, below), and a fault read from anything else (a page, a text body, a 502 or a
+provider name under the same two rules, `routersession.RequestEndpointHealth`), and a fault read
+from anything else (a page, a text body, a 502 or a
 504, a transport failure). Two more REST faults are held the same way (§9.6, MAG-5254): a read's 2xx
 that is not the node's answer, and a redirect the REST sender did not follow. A read whose failures
 are all held faults, those two included, makes one attempt past the retry budget, its deciding
@@ -970,7 +991,24 @@ router-made 500. It now skips a 5xx whose body is JSON and whose status the regi
 the old path: a gateway that failed may already have forwarded the request, so a write's outcome
 stays "unclear". Blame and retry are unchanged by this step — the status rows above still decide
 them. Since MAG-4481 a read that fails on that old path still reaches the client as the node's own
-status and body; only a write whose outcome is unclear gets the router's 500.
+status and body; only a write whose outcome is unclear gets the router's 500. A node's answer under
+any status but a 2xx, sent in a content coding, is decoded by its sender before anything reads it:
+the classification, the readings that decide whether the reply is served as the node's own, the
+write rules and the results manager all read the node's text, and the router's decode of it is
+bounded at 1 MiB across its codings. Every reply that forwards a node's answer sends it decoded,
+without a `Content-Encoding`: one served as the node's own reply (a 4xx, a REST or GraphQL 501, a
+5xx a chain's row claims) as one a failed relay forwards, over HTTP as in a WebSocket frame. A
+coding the router does not know, on a body that is JSON as it came, is read as no coding. An answer
+the router cannot decode (a coding it does not decode, a body that does not decode as its header
+says, one whose decode runs past 1 MiB) is never forwarded, and another upstream is asked: a request
+that no other upstream answered gets the router's 502. A write's copy so answered may have run, so a
+write no copy of which the router could read gets the router's unknown outcome. A 429 is the
+exception: it goes back as the node's 429 with its `Retry-After` and no body. An answer under any
+status of 400 or more in a lone `gzip`, which the transport inflates before anything reads it, is
+inflated within the same 1 MiB. One that runs past it is not read, with the same 502, but for a 429,
+which goes back as above. A lone `gzip` under a status below 400, a `3xx` included, is inflated by
+the transport as a success is, before its sender reads it, so the 1 MiB bound does not apply to it.
+A failed answer forwarded over HTTP carries the node's `Retry-After` as it came (MAG-6466).
 
 A `5xx` no status row names (`505`–`599`) stays on the old path, unless a chain's own row reads its
 body as the node's error (`common.ChainClaimsServerErrorReply`). The table's contract is
@@ -1171,7 +1209,7 @@ same list (§9.5, MAG-6260). A chain that declares nothing
 keeps every 2xx body as the answer, an HTML page included: some chains serve stored documents, HTML
 among them (Arweave's transaction data), and only the chain's list can say which reads those are.
 The opt-in does not wait on the spec rows' stage, whose go/no-go reads node errors only and cannot see
-these replies; like the rows, it acts only from the bundled specs (`common.RegisterChainPlainText`).
+these replies; like the rows, it acts only when every spec source is pinned (`common.RegisterChainPlainText`, PRD §5.4).
 JSON decoding keeps `"plain_text": []` apart from a missing key, and the merge keeps it on every chain
 that imports the one that declares it (`ErrorsSection.DeclaresPlainText`): a child of an opted-in
 chain is opted in too, whatever its `inherit` says (PRD §2.1, revision 15), and can only name more
@@ -1300,6 +1338,50 @@ had already announced the transaction, so the node holds it and is not blamed. E
 `smartrouter_errors_total` under its code. A gRPC refusal is the node's protobuf message, so it is
 not redacted: a rewritten string would break it. It is the one node error reply that is not, read by
 its method and status; the router's JSON for a failed gRPC status is redacted like any other.
+
+celestia-app refuses bytes that do not decode outside a success: its CheckTx returns the Cosmos
+SDK's error (`ErrTxDecode`, `sdk` 2 "tx parse error") instead of a coded response (MAG-6471). Over
+gRPC, `BroadcastTx` answers `UNKNOWN` with `codespace sdk code 2: tx parse error: …`. On a chain of
+the Cosmos SDK family, the Cosmos SDK's gRPC list reads that status on `BroadcastTx`, and no other:
+`CHAIN_TX_REJECTED`, the verdict the table above gives a coded decode refusal, not `UNKNOWN_ERROR`,
+and `rejected`. The answering node refused the bytes before the SDK's CheckTx ran, so the copy did
+not run there. Whether bytes decode is the node binary's: the decoder also refuses, as
+`ErrTxDecode`, an unknown field and a message type the node's interface registry does not resolve
+(`x/auth/tx/decoder.go`). Nodes on the chain's binary decode alike; a node on another binary,
+during an upgrade for example, may decode bytes this one refused. A copy that took them makes the
+write `accepted`, and one that may have run makes it unknown: `finishGRPCWrite` takes an accepted
+copy first, then one that may have run, then a refusal. celestia-app v11.0.0 decodes a blob
+transaction's inner transaction with the same decoder (`handleBlobCheckTx` in `app/check_tx.go`,
+`ValidateBlobTxSkipCommitment` in `x/blob/types/blob_tx.go`), so an inner transaction that does not
+decode answers the same status, and the list reads it the same; that is from the source, not a
+capture. Every other status is not the list's, so the gRPC status table reads it as it did, and the
+spec rows' comparison sees it: the results manager files a status the list reads by the list first
+(`ChainRowVerdict`), which skips the comparison. That includes another code in the same form. The
+SDK's gRPC server answers `BroadcastTx` with one before its node has a block (`sdk` 26, "invalid
+height: … is not ready; please wait for first block"), which is no refusal of the transaction, and
+no node was seen to answer a write with a code the refusal rows name in that form. The blob
+module's own refusals (its codespace's codes) were not probed, and the list declines them.
+Tendermint RPC's -32603 "Internal error" with the sentence in its `data` is read by a CometBFT row
+(Matching Rules, 3). The decoder's error ahead of the sentence can quote the transaction (a
+message's type URL), so such a reply's text is not read for a connection fault, as CometBFT's
+sentences that can quote the request are not. A write takes it as the node's answer under a 2xx
+only: under the 500 CometBFT answers a GET with, the copy may have run, as it did when the row did
+not read it (`writeAnswersHeldUnderAStatus`), while the endpoint's health and the session's score
+read the row's verdict. The gateway answers the same bytes on REST with HTTP 500 and the gRPC
+status's message (`{"code": 2, "message": "codespace sdk code 2: tx parse error…"}`): celestia-app's
+broadcast does, and so do every Cosmos SDK chain's decode api, `POST /cosmos/tx/v1beta1/decode`, and
+a `GET /cosmos/tx/v1beta1/txs/{hash}` of a stored transaction the node's binary cannot decode. No row
+reads that message. The REST reader of a broadcast write, a `POST /cosmos/tx/v1beta1/txs` the spec
+lists as a write, writes it as the broadcast checker writes a refusal
+(`CosmosGatewayTxDecodeRefusalMessage`: `cosmos tx refused: code 2, codespace sdk: tx parse error…`),
+which the refusal rows read as `CHAIN_TX_REJECTED`, as they read cosmoshub's 200 with a code-2
+`tx_response`: the 500 is the node's answer (`ChainClaimsServerErrorReply`), the endpoint takes no
+strike, and its text is not read for a connection fault. A write does not take it as the node's
+answer under the 500 (`restWriteAnswersHeldUnderAStatus`): the copy may have run, as it did before
+the reader wrote it so, and a broadcast every copy answers with it keeps `OUTCOME_UNKNOWN` until the
+chain's REST write rows read the copy's body. On any other request, the decode api, a transaction's
+read, simulate, and a broadcast the spec does not list, the 500 stays `NODE_INTERNAL_ERROR`, and the
+read is asked of another node, which may run another binary.
 
 A Cosmos REST `POST /cosmos/tx/v1beta1/txs` refusal was already a node error to the relay processor
 (§9). The sender now flags it too, and it is classified by its code, because the `raw_log` alone is
@@ -1476,10 +1558,11 @@ source: these tests don't fetch it.
 rows and acts on none; `reads` lets them decide reads, ahead of the family table, in the results
 manager and in each sender (the JSON-RPC status pass, MAG-1870, still runs after them); `all` reads
 and writes, and a chain's `write_rows` acts on the interfaces it declares
-(`smartrouter_spec_write_rows`). Only a policy from a bundle (`--bundled-spec-dir`) acts (PRD §5.4,
-MAG-5601): with a bundle every chain's section is the bundled one, whatever `--use-static-spec` source
-its apis came from; a router without a bundle, as the released image is, counts its sources' rows and
-never uses them, and its boot warns when the stage is past `shadow`. The family tables stay in code at every stage; they go in the release
+(`smartrouter_spec_write_rows`). A policy acts only when every spec source the router loaded is
+pinned to one lava-specs commit (PRD §5.4, MAG-5609; `smartrouter_spec_rows_may_act`): with a bundle
+(`--bundled-spec-dir`) every chain's section is the bundled one, whatever `--use-static-spec` source
+its apis came from; a router with an unpinned source counts the rows and never uses them, and its
+boot warns when the stage is past `shadow`. The family tables stay in code at every stage; they go in the release
 after `all` passes its canary.
 
 ## 13. JSON-RPC and Tendermint RPC replies, in the chapter's order (MAG-5248)

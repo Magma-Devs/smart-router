@@ -6,6 +6,7 @@
   "commit": "0000000000000000000000000000000000000000",
   "config_file": "",
   "flags": {
+    "additional-cache-metrics": false,
     "allow-insecure-provider-dialing": false,
     "ban-duration-for-websocket-rate-limit-exceeded": "0s",
     "batch-node-error-on-any": true,

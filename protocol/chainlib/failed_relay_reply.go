@@ -193,7 +193,9 @@ func withGUIDInErrorData(body []byte, guid string) []byte {
 //   - An upstream answered: its status and body go back as is, on every interface, in masked mode
 //     too. The body is not rewritten: no envelope, no added fields, and no GUID (that stays in
 //     the Router-Guid reply header). The router forwards the caller's own request bytes, so the id
-//     in a JSON-RPC body is already the caller's.
+//     in a JSON-RPC body is already the caller's. A body that came in a content coding goes
+//     decoded and masked, without a Content-Encoding, and the upstream's Retry-After goes with it
+//     as it came (upstreamFailedRelayReply, MAG-6466).
 //   - No upstream answered: on GraphQL (noAnswerGraphQL), the router's own 502 or 504 and one
 //     sentence; a shape with no no-answer reply of its own keeps the listener's reply. Masked mode
 //     (ReturnMaskedErrors) masks both: ok is false and the listener sends its masked reply with
@@ -206,12 +208,7 @@ func buildFailedRelayReply(relayResult *common.RelayResult, guid string, shape n
 		return failedRelayReply{}, false
 	}
 	if cf.UpstreamStatus != 0 {
-		return failedRelayReply{
-			status:       cf.UpstreamStatus,
-			body:         cf.UpstreamBody,
-			contentType:  cf.UpstreamContentType,
-			fromUpstream: true,
-		}, true
+		return upstreamFailedRelayReply(cf), true
 	}
 	if metrics.ReturnMaskedErrors != "false" {
 		return failedRelayReply{}, false
@@ -228,6 +225,23 @@ func buildFailedRelayReply(relayResult *common.RelayResult, guid string, shape n
 		contentType: fiber.MIMEApplicationJSONCharsetUTF8,
 		guid:        guid,
 	}, true
+}
+
+// upstreamFailedRelayReply is the HTTP reply that forwards cf's upstream answer as it came: its
+// status, its Content-Type, its Retry-After as it sent it (rulebook Part I R-A: "Retry-After is
+// always on that list and is forwarded as is"), and its body, decoded and masked, without a
+// Content-Encoding, as a WebSocket frame carries it (MAG-6466).
+func upstreamFailedRelayReply(cf *common.ClientFacingError) failedRelayReply {
+	reply := failedRelayReply{
+		status:       cf.UpstreamStatus,
+		body:         cf.UpstreamBody,
+		contentType:  cf.UpstreamContentType,
+		fromUpstream: true,
+	}
+	if cf.UpstreamRetryAfter != "" {
+		reply.headers = []pairingtypes.Metadata{{Name: fiber.HeaderRetryAfter, Value: cf.UpstreamRetryAfter}}
+	}
+	return reply
 }
 
 // grpcNoAnswerStatus is the router's own gRPC status when no provider answered (MAG-5130):

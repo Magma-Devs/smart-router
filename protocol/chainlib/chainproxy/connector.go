@@ -205,6 +205,9 @@ type GRPCConnector struct {
 	// may have rewritten (the direct gRPC connection takes its scheme off).
 	logURL string
 
+	// observer is told about the connections the connector's channels open; nil for none.
+	observer common.UpstreamConnObserver
+
 	// capacity is the pool size this connector was built with — the nConns its
 	// caller asked for, not whatever the last-constructed connector asked for.
 	// ReturnRpc trims idle clients against it.
@@ -247,16 +250,18 @@ var ErrGRPCConnectorClosed = errors.New("grpc connector is closed")
 // request — the direct-RPC path — must NOT: passing the request's context as
 // lifetimeCtx tears the pool down the moment that request returns.
 func NewGRPCConnector(lifetimeCtx, dialCtx context.Context, nConns uint, nodeUrl common.NodeUrl) (*GRPCConnector, error) {
-	return NewGRPCConnectorFor(lifetimeCtx, dialCtx, nConns, nodeUrl, nodeUrl.Url)
+	return NewGRPCConnectorFor(lifetimeCtx, dialCtx, nConns, nodeUrl, nodeUrl.Url, nil)
 }
 
 // NewGRPCConnectorFor is NewGRPCConnector for a nodeUrl whose Url a caller rewrote to dial it:
 // configuredURL is the url as configured, which the connector's lines name by its fingerprint.
-func NewGRPCConnectorFor(lifetimeCtx, dialCtx context.Context, nConns uint, nodeUrl common.NodeUrl, configuredURL string) (*GRPCConnector, error) {
+// observer is told about the connections the pool opens; nil for none.
+func NewGRPCConnectorFor(lifetimeCtx, dialCtx context.Context, nConns uint, nodeUrl common.NodeUrl, configuredURL string, observer common.UpstreamConnObserver) (*GRPCConnector, error) {
 	connector := &GRPCConnector{
 		freeClients: make([]*grpc.ClientConn, 0, nConns),
 		nodeUrl:     nodeUrl,
 		logURL:      configuredURL,
+		observer:    observer,
 		capacity:    nConns,
 	}
 
@@ -293,6 +298,14 @@ type GRPCConnectorInterface interface {
 // (common.GRPCStatusFrame).
 func (connector *GRPCConnector) dialOptions(transport grpc.DialOption) []grpc.DialOption {
 	return connector.namedNodeUrl().GRPCDialOptions(transport, grpc.WithBlock(), common.GRPCStatusFrameDialOption())
+}
+
+// dial opens one channel to addr over the transport creds give, and waits until it is up or ctx ends.
+func (connector *GRPCConnector) dial(ctx context.Context, addr string, creds credentials.TransportCredentials) (*grpc.ClientConn, error) {
+	trace := common.TraceGRPCDial(connector.observer)
+	conn, err := grpc.DialContext(ctx, addr, connector.dialOptions(grpc.WithTransportCredentials(trace.Credentials(creds)))...)
+	trace.Done(err)
+	return conn, err
 }
 
 // namedNodeUrl is the connector's nodeUrl with the configured url, for the NodeUrl methods that
@@ -335,12 +348,12 @@ func (connector *GRPCConnector) TransportIsSecure() bool {
 	return connector.getCredentials() != nil
 }
 
-func (connector *GRPCConnector) getTransportCredentials() grpc.DialOption {
+func (connector *GRPCConnector) getTransportCredentials() credentials.TransportCredentials {
 	creds := connector.getCredentials()
 	if creds != nil {
-		return grpc.WithTransportCredentials(creds)
+		return creds
 	}
-	return grpc.WithTransportCredentials(insecure.NewCredentials())
+	return insecure.NewCredentials()
 }
 
 // grpcDialAddress converts a configured node URL into what grpc.DialContext expects.
@@ -374,7 +387,7 @@ func (connector *GRPCConnector) increaseNumberOfClients(ctx context.Context, num
 	for connectionAttempt := 0; connectionAttempt < MaximumNumberOfParallelConnectionsAttempts; connectionAttempt++ {
 		nctx, cancel := connector.nodeUrl.LowerContextTimeoutWithDuration(ctx, common.AverageWorldLatency*2)
 		dialAddr, _ := grpcDialAddress(connector.nodeUrl.Url)
-		grpcClient, err = grpc.DialContext(nctx, dialAddr, connector.dialOptions(connector.getTransportCredentials())...)
+		grpcClient, err = connector.dial(nctx, dialAddr, connector.getTransportCredentials())
 		if err != nil {
 			utils.FormatDebug("increaseNumberOfClients, Could not connect to the node, retrying", []utils.Attribute{{Key: "err", Value: connector.nodeError(err).Error()}, {Key: "Number Of Attempts", Value: connectionAttempt}, {Key: "endpoint", Value: connector.logName()}}...)
 			cancel()
@@ -622,7 +635,7 @@ func (connector *GRPCConnector) createConnection(ctx context.Context, nodeUrl co
 			return nil, ctx.Err()
 		}
 		nctx, cancel := connector.nodeUrl.LowerContextTimeoutWithDuration(ctx, common.AverageWorldLatency*2)
-		rpcClient, err = grpc.DialContext(nctx, addr, connector.dialOptions(connector.getTransportCredentials())...)
+		rpcClient, err = connector.dial(nctx, addr, connector.getTransportCredentials())
 		cancel()
 		if err == nil {
 			return rpcClient, nil
@@ -635,7 +648,7 @@ func (connector *GRPCConnector) createConnection(ctx context.Context, nodeUrl co
 			}
 			nctx, cancel := connector.nodeUrl.LowerContextTimeoutWithDuration(ctx, common.AverageWorldLatency*2)
 			var errNew error
-			rpcClient, errNew = grpc.DialContext(nctx, addr, connector.dialOptions(grpc.WithTransportCredentials(credentialsToConnect))...)
+			rpcClient, errNew = connector.dial(nctx, addr, credentialsToConnect)
 			cancel()
 			if errNew == nil {
 				// this means our endpoint is TLS, and we support upgrading even if the config didn't explicitly say it

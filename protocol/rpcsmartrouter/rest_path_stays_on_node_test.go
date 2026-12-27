@@ -344,9 +344,9 @@ func recordingNode(t *testing.T) (nodeURL string, requestLine func(t *testing.T)
 // and so does the REST endpoint poller. A node is relayed on the path it was checked on. The JSON-RPC
 // POST of the node url itself, which health and the JSON-RPC relay send, gives the same base path.
 //
-// The root api "/" (APT1's ledger info, which its chain-id and pruning checks read) is the node url's
-// own path, its trailing literal slash dropped, as the relays sent it on main; the checks used to ask
-// for "<url>/", or "<url>//" under a node url ending in "/".
+// The root api "/" (APT1's index, which its head poll and its chain-id and pruning checks read)
+// is the node url's own path with one trailing slash, as any other api goes under it: "<url>/", for a
+// node url ending in "/" too, and "/" for a node url with no path (MAG-6534).
 func TestNodeURLPath_ChecksAndRelaysSendOneRequestLine(t *testing.T) {
 	ctx := context.Background()
 	nodeBase, requestLine := recordingNode(t)
@@ -404,13 +404,7 @@ func TestNodeURLPath_ChecksAndRelaysSendOneRequestLine(t *testing.T) {
 				require.Equal(t, relay, poller, "the REST endpoint poller sends the relay's request line")
 				postPath, _, _ := strings.Cut(post, "?")
 				relayPath, _, _ := strings.Cut(relay, "?")
-				want := strings.TrimSuffix(postPath, "/")
-				if tc.api != "/" {
-					want += tc.api
-				} else if want == "" {
-					want = "/"
-				}
-				require.Equal(t, want, relayPath, "under the path the JSON-RPC POST of the node url itself is sent on")
+				require.Equal(t, strings.TrimSuffix(postPath, "/")+tc.api, relayPath, "under the path the JSON-RPC POST of the node url itself is sent on")
 			})
 		}
 	}

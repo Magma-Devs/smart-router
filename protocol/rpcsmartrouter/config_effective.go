@@ -39,6 +39,7 @@ const (
 // configFlagVisibility classifies every flag of the rpcsmartrouter command. A flag missing here is
 // written nowhere, and TestConfigEffective_EveryFlagIsClassified fails until it is classified.
 var configFlagVisibility = map[string]flagVisibility{
+	"additional-cache-metrics":                       flagWritten,
 	"allow-insecure-provider-dialing":                flagWritten,
 	"ban-duration-for-websocket-rate-limit-exceeded": flagWritten,
 	"batch-node-error-on-any":                        flagWritten,

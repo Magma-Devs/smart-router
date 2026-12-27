@@ -1,0 +1,31 @@
+{
+  "GUID": "7400",
+  "api_interface": "jsonrpc",
+  "cache": {
+    "key": "201a3791f0452c6f",
+    "key_kind": "final_block",
+    "lookup": "not_found",
+    "write": "finalized"
+  },
+  "chain": "ETH1",
+  "error": "",
+  "error_code": "",
+  "event": "relay_end",
+  "has_reply": true,
+  "is_batch": false,
+  "latency_ms": "<ms>",
+  "level": "info",
+  "message": "relay_end",
+  "method": "eth_getBlockByNumber",
+  "outcome": "ok",
+  "reply_bytes": 127,
+  "request_bytes": 80,
+  "requested_block": 100,
+  "schema": 2,
+  "seen_block": 20000000,
+  "selection": "stateless",
+  "served_by": "node-a",
+  "stateful": false,
+  "status": 200,
+  "stop_reason": "Success"
+}

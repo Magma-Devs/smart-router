@@ -55,6 +55,8 @@ func (NoOpConsumerMetrics) SetCSMReportedProvidersCount(string, string, int)    
 func (NoOpConsumerMetrics) SetWsSubscriptionRequestMetric(string, string)                  {}
 func (NoOpConsumerMetrics) SetFailedWsSubscriptionRequestMetric(string, string)            {}
 func (NoOpConsumerMetrics) SetSubscriptionClientDroppedMetric(string, string)              {}
+func (NoOpConsumerMetrics) SetUpstreamSubscriptionActive(string, string, string, bool)     {}
+func (NoOpConsumerMetrics) CountUpstreamSubscriptionNotification(string, string, string)   {}
 func (NoOpConsumerMetrics) SetWebSocketConnectionActive(string, string, bool)              {}
 func (NoOpConsumerMetrics) SetVersion(string)                                              {}
 func (NoOpConsumerMetrics) StartSelectionStatsUpdater(context.Context, time.Duration)      {}
@@ -135,6 +137,12 @@ type ConsumerMetricsManagerInf interface {
 	// SetSubscriptionClientDroppedMetric counts a client dropped from a shared subscription
 	// (WebSocket or gRPC) because it did not keep up with the pushes.
 	SetSubscriptionClientDroppedMetric(chainId string, apiInterface string)
+	// SetUpstreamSubscriptionActive counts a subscription the router holds open on a provider
+	// (WebSocket or gRPC), once however many clients share it: add when it opens, !add when it ends.
+	SetUpstreamSubscriptionActive(chainId string, apiInterface string, providerAddress string, add bool)
+	// CountUpstreamSubscriptionNotification counts a notification a provider delivered on one of
+	// those subscriptions, once however many clients it goes to.
+	CountUpstreamSubscriptionNotification(chainId string, apiInterface string, providerAddress string)
 	SetWebSocketConnectionActive(chainId string, apiInterface string, add bool)
 
 	// --- Misc (RPCConsumerLogs / rpcsmartrouter.go) ---

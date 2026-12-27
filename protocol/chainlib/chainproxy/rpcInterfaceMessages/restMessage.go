@@ -134,10 +134,40 @@ func (jm RestMessage) CheckResponseError(data []byte, httpStatusCode int) (hasEr
 	if message, isAptosError := aptosServerErrorMessage(jm.apiPath(), data, httpStatusCode); isAptosError {
 		return true, message
 	}
-	if message, isContractQueryFailure := cosmWasmSmartQueryFailureMessage(jm.apiPath(), data, httpStatusCode); isContractQueryFailure {
+	if message, isContractQueryFailure := contractQueryFailureMessage(jm.apiPath(), data, httpStatusCode); isContractQueryFailure {
+		return true, message
+	}
+	if message, isDecodeRefusal := jm.cosmosBroadcastDecodeRefusalMessage(data, httpStatusCode); isDecodeRefusal {
 		return true, message
 	}
 	return true, extractErrorMessage(data, httpStatusCode)
+}
+
+// cosmosBroadcastDecodeRefusalMessage writes the gRPC-gateway's 500 for a broadcast write whose bytes
+// do not decode as a transaction as the broadcast checker writes a refusal
+// (common.CosmosGatewayTxDecodeRefusalMessage, MAG-6471): the registry's refusal rows then read it as
+// they read cosmoshub's 200 for the same bytes, a tx_response with code 2: CHAIN_TX_REJECTED, the
+// endpoint not at fault. celestia-app's broadcast answers so, with the body
+// {"code": 2, "message": "codespace sdk code 2: tx parse error: ...", "details": []}.
+//
+// Only a write on the broadcast path is read so: one the spec lists as a write, sent to every provider
+// (IsWrite). The gateway answers the same 500 to requests that are reads, and there it keeps
+// extractErrorMessage's reading, NODE_INTERNAL_ERROR, so the read is asked of another node, which may
+// run another binary: the decode api's bytes, a GET of a stored transaction the node's binary cannot
+// decode (x/auth/tx's GetTx returns the decoder's error), and a broadcast the spec does not list, which
+// goes to one provider as a read does.
+func (jm RestMessage) cosmosBroadcastDecodeRefusalMessage(data []byte, httpStatusCode int) (string, bool) {
+	if !jm.IsWrite || httpStatusCode != http.StatusInternalServerError || jm.apiPath() != cosmosBroadcastPath {
+		return "", false
+	}
+	var body struct {
+		Code    *int    `json:"code"`
+		Message *string `json:"message"`
+	}
+	if json.Unmarshal(data, &body) != nil || body.Code == nil || *body.Code != grpcGatewayUnknownCode || body.Message == nil {
+		return "", false
+	}
+	return common.CosmosGatewayTxDecodeRefusalMessage(*body.Message)
 }
 
 // cosmWasmSmartQueryPath is wasmd's REST smart query, the gRPC gateway's route to
@@ -148,22 +178,38 @@ const cosmWasmSmartQueryPath = "/cosmwasm/wasm/v1/contract/{address}/smart/{quer
 // built without the spec api.
 var cosmWasmSmartQueryRequestPath = regexp.MustCompile(`^/cosmwasm/wasm/v1/contract/[^/]+/smart/.+$`)
 
+// secretContractQueryPath is Secret Network's REST contract query, the gRPC gateway's route to
+// secret.compute.v1beta1.Query/QuerySecretContract, as a spec names the api. The query itself is in
+// the query string.
+const secretContractQueryPath = "/compute/v1beta1/query/{contract_address}"
+
+// secretContractQueryRequestPath is secretContractQueryPath as a client's path writes it, for a
+// message built without the spec api.
+var secretContractQueryRequestPath = regexp.MustCompile(`^/compute/v1beta1/query/[^/]+$`)
+
 // grpcGatewayUnknownCode is codes.Unknown, the code in the gRPC gateway's error body for a status
-// wasmd's errors carry: they register no gRPC code of their own.
+// wasmd's and Secret Network's contract errors carry: they register no gRPC code of their own.
 const grpcGatewayUnknownCode = 2
 
-// cosmWasmSmartQueryFailureMessage writes the gateway's 500 for a smart query whose contract run
+// contractQueryFailureMessage writes the gateway's 500 for a contract query whose contract run
 // failed as common.ContractQueryFailureMessage, so the registry reads its text as the contract's and
 // never as the node's. The gateway answers codes.Unknown with a 500 and the body
-// {"code": 2, "message": <the status message>, "details": []}; the message is wasmd's error for the
-// failed run (common.CosmWasmQueryFailure). Only that shape on the smart query is read so: any other
-// path, status or body keeps extractErrorMessage's reading, and a 500 the node writes about itself
-// stays its internal error.
-func cosmWasmSmartQueryFailureMessage(path string, data []byte, httpStatusCode int) (string, bool) {
+// {"code": 2, "message": <the status message>, "details": []}; the message is the chain's error for
+// the failed run: wasmd's on its smart query (common.CosmWasmQueryFailure), Secret Network's on its
+// contract query (common.SecretContractQueryFailure). Only that shape on those two queries is read
+// so: any other path, status or body keeps extractErrorMessage's reading, and a 500 the node writes
+// about itself stays its internal error.
+func contractQueryFailureMessage(path string, data []byte, httpStatusCode int) (string, bool) {
 	if httpStatusCode != http.StatusInternalServerError {
 		return "", false
 	}
-	if path != cosmWasmSmartQueryPath && !cosmWasmSmartQueryRequestPath.MatchString(path) {
+	var runFailed func(string) bool
+	switch {
+	case path == cosmWasmSmartQueryPath || cosmWasmSmartQueryRequestPath.MatchString(path):
+		runFailed = common.CosmWasmQueryFailure
+	case path == secretContractQueryPath || secretContractQueryRequestPath.MatchString(path):
+		runFailed = common.SecretContractQueryFailure
+	default:
 		return "", false
 	}
 	var body struct {
@@ -171,7 +217,7 @@ func cosmWasmSmartQueryFailureMessage(path string, data []byte, httpStatusCode i
 		Message *string `json:"message"`
 	}
 	if json.Unmarshal(data, &body) != nil || body.Code == nil || *body.Code != grpcGatewayUnknownCode ||
-		body.Message == nil || !common.CosmWasmQueryFailure(*body.Message) {
+		body.Message == nil || !runFailed(*body.Message) {
 		return "", false
 	}
 	return common.ContractQueryFailureMessage(*body.Message), true

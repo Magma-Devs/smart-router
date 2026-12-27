@@ -98,10 +98,10 @@ var (
 func OptimizedHttpTransport() *http.Transport {
 	return &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
-		DialContext: (&net.Dialer{
+		DialContext: ObservedDial((&net.Dialer{
 			Timeout:   DefaultDialTimeout,
 			KeepAlive: DefaultKeepAlive,
-		}).DialContext,
+		}).DialContext),
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          DefaultMaxIdleConns,
 		MaxIdleConnsPerHost:   DefaultMaxIdleConnsPerHost,

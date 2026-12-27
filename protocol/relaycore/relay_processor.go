@@ -1,14 +1,12 @@
 package relaycore
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"slices"
 	"sort"
@@ -64,6 +62,9 @@ type RelayProcessor struct {
 	crossValidationProviderGroups     map[string]string
 	crossValidationUnderstaffedGroups map[string]struct{}
 	crossValidationAnswered           map[string]struct{}
+	// crossValidationConsensus is the delivered reply, kept for the comparisons made against it
+	// after the decision. It has its own lock.
+	crossValidationConsensus crossValidationConsensus
 
 	// stopReason is why the state machine stopped this request ("Stateful", "MaxRetriesReached",
 	// "ProcessingTimeout", "Success", …), so the request's final log line can say why there was
@@ -789,13 +790,13 @@ func (rp *RelayProcessor) notFoundAnswerReader() func(RelayError) bool {
 	}
 }
 
-// reportNotFoundAnswer calls the request's not-found answer hook (WithNotFoundAnswerHook) when
-// response, whose node error the results manager has just stored, is one notFoundAnswers counts: the
-// hook hears of the not-founds the policy acts on, read by the same verdict. It hears of none once
-// the request is over: rp.ctx is ProcessRelaySend's, cancelled when it returns, and a reply a later
-// NodeResults reads (readExistingResponses) is still stored and counted but settles nothing. Nor of
-// one to a request that itself carries the words of a not-found row (requestCarriesNotFoundWords):
-// it settles no held strike.
+// reportNotFoundAnswer calls the request's not-found answer hook (WithNotFoundAnswerHook) with the
+// provider that gave response when response, whose node error the results manager has just stored,
+// is one notFoundAnswers counts: the hook hears of the not-founds the policy acts on, read by the
+// same verdict. It hears of none once the request is over: rp.ctx is ProcessRelaySend's, cancelled
+// when it returns, and a reply a later NodeResults reads (readExistingResponses) is still stored and
+// counted but settles nothing. Nor of one to a request that itself carries the words of a not-found
+// row (requestCarriesNotFoundWords): it settles no held strike.
 func (rp *RelayProcessor) reportNotFoundAnswer(response *RelayResponse) {
 	hook := notFoundAnswerHookOf(rp.ctx)
 	if hook == nil || rp.ctx.Err() != nil {
@@ -809,7 +810,7 @@ func (rp *RelayProcessor) reportNotFoundAnswer(response *RelayResponse) {
 	for i := len(nodeErrors) - 1; i >= 0; i-- {
 		if nodeErrors[i].Response == response {
 			if isNotFoundAnswer(nodeErrors[i]) && !rp.requestCarriesNotFoundWords() {
-				hook()
+				hook(response.RelayResult.ProviderInfo.ProviderAddress)
 			}
 			return
 		}
@@ -929,14 +930,9 @@ func (rp *RelayProcessor) HasRequiredNodeResults(tries int) (bool, int) {
 // (e.g. "{...}A" vs "{...}B") would collapse into one bucket — a false agreement
 // that the raw-byte hash would otherwise have caught.
 func canonicalResponseHash(data []byte) [32]byte {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.UseNumber()
-	var v interface{}
-	if err := dec.Decode(&v); err != nil {
-		return sha256.Sum256(data)
-	}
-	// Reject trailing data: a canonical response must be exactly one JSON value.
-	if _, err := dec.Token(); err != io.EOF {
+	// Not exactly one JSON value (invalid, trailing bytes, concatenated documents): hash the raw bytes.
+	v, ok := decodeSingleJSONValue(data)
+	if !ok {
 		return sha256.Sum256(data)
 	}
 	canonical, err := json.Marshal(v)
@@ -956,6 +952,21 @@ func responseContentHash(data []byte) [32]byte {
 		return [32]byte{}
 	}
 	return canonicalResponseHash(data)
+}
+
+// meteredNodeError is the node error handleResponse meters for response, with the verdict and the
+// reply it is metered by: the results manager's node error, or, for an attempt that failed with a
+// JSON-RPC 5xx whose answer its sender counts as the same reply inside a 2xx
+// (RelayResponse.AnswerInsideError), Err with that answer, metered as that reply is. nil
+// for any other response.
+func meteredNodeError(response *RelayResponse, nodeError error) (*common.RouterError, common.RelayResult, error) {
+	if response == nil {
+		return nil, common.RelayResult{}, nil
+	}
+	if nodeError == nil && response.Err != nil && response.AnswerInsideError != nil {
+		return response.AnswerInsideError.Verdict, response.AnswerInsideError.Result, response.Err
+	}
+	return verdictOfNodeError(nodeError), response.RelayResult, nodeError
 }
 
 func (rp *RelayProcessor) handleResponse(response *RelayResponse) {
@@ -994,9 +1005,10 @@ func (rp *RelayProcessor) handleResponse(response *RelayResponse) {
 	// send relay error metrics only on non stateful queries, as stateful queries always return X-1/X errors.
 	// A caller's mistake (C2) is the same from every provider and no provider's fault: it moves no
 	// provider failure count, the node-error metric and the debug tally included (Part I R-0.3,
-	// MAG-5250).
-	if nodeError != nil && rp.selection != Stateful &&
-		ClassOfAnswer(response.RelayResult.StatusCode, verdictOfNodeError(nodeError), response.RelayResult) != AnswerClassCallersMistake {
+	// MAG-5250). A node's request or data answer inside a JSON-RPC 5xx is metered as the same reply
+	// inside a 2xx (meteredNodeError).
+	if verdict, result, metered := meteredNodeError(response, nodeError); metered != nil && rp.selection != Stateful &&
+		ClassOfAnswer(result.StatusCode, verdict, result) != AnswerClassCallersMistake {
 		chainId, apiInterface := rp.chainIdAndApiInterfaceGetter.GetChainIdAndApiInterface()
 		rp.metricsInf.SetRelayNodeErrorMetric(chainId, apiInterface, response.RelayResult.ProviderInfo.ProviderAddress, rp.RelayStateMachine.GetProtocolMessage().GetApi().Name)
 		// The router's own health check is not a client request, so its attempts stay out of the
@@ -1004,7 +1016,7 @@ func (rp *RelayProcessor) handleResponse(response *RelayResponse) {
 		if recorder, ok := rp.chainIdAndApiInterfaceGetter.(NodeErrorRecorder); ok && !rp.GetUsedProviders().IsRouterHealthCheck() {
 			recorder.RecordNodeError(chainId, apiInterface, response.RelayResult.ProviderInfo.ProviderAddress, rp.RelayStateMachine.GetProtocolMessage())
 		}
-		utils.FormatDebug("Relay received a node error", utils.LogAttr("GUID", rp.guid), utils.LogAttr("Error", nodeError), utils.LogAttr("provider", response.RelayResult.ProviderInfo), utils.LogAttr("Request", rp.RelayStateMachine.GetProtocolMessage().GetApi().Name))
+		utils.FormatDebug("Relay received a node error", utils.LogAttr("GUID", rp.guid), utils.LogAttr("Error", metered), utils.LogAttr("provider", response.RelayResult.ProviderInfo), utils.LogAttr("Request", rp.RelayStateMachine.GetProtocolMessage().GetApi().Name))
 	}
 
 	// A client read the provider answered with a result. rpc_endpoint_total_relays_serviced counts
@@ -1133,6 +1145,14 @@ func (rp *RelayProcessor) WatchCrossValidationStragglers(ctx context.Context, pe
 		}
 		delete(pending, addr)
 		outcome, responseHash := classifyStragglerResponse(response, consensusHash, protocolMessage)
+		if outcome == common.CrossValidationStragglerOutcomeDisagreed {
+			// A reply read off the channel was not hashed by handleResponse; the classifier just did.
+			late := response.RelayResult
+			late.ResponseHash = responseHash
+			if rp.CrossValidationAgrees(consensusHash, late) {
+				outcome = common.CrossValidationStragglerOutcomeAgreed
+			}
+		}
 		record(CrossValidationStragglerResult{
 			ProviderAddress: addr,
 			ProviderGroup:   response.RelayResult.ProviderInfo.ProviderGroup,
@@ -1173,7 +1193,7 @@ func (rp *RelayProcessor) WatchCrossValidationStragglers(ctx context.Context, pe
 			// handleResponse cached ResponseHash via responseContentHash (zero for empty replies),
 			// so this is the same comparison classifyStragglerResponse would have made.
 			outcome := common.CrossValidationStragglerOutcomeDisagreed
-			if result.ResponseHash == consensusHash {
+			if rp.CrossValidationAgrees(consensusHash, result) {
 				outcome = common.CrossValidationStragglerOutcomeAgreed
 			}
 			resolveOne(result.ProviderInfo.ProviderAddress, result.ProviderInfo.ProviderGroup, outcome, result.ResponseHash)
@@ -1515,6 +1535,31 @@ func (rp *RelayProcessor) responsesCrossValidation(results []common.RelayResult,
 
 	winner := selectQuorumWinner(rp.guid, countMap, results, nilReplies, nilReplyIdx, nilReplyGroups, crossValidationSize, minGroups, perGroup)
 
+	// No response hash reached the quorum (the winner, if any, is the empty-reply fallback): look for
+	// a reply that enough providers contain. It ranks below an exact agreement and above the fallback.
+	var contained containedWinner
+	if !winner.found || winner.hash == ([32]byte{}) {
+		contained = selectContainedWinner(results, func(count int, groupCounts map[string]int) bool {
+			return rp.hashQuorumReached(count, groupCounts, crossValidationSize, minGroups)
+		})
+		if contained.found {
+			winner.found = true
+			winner.result = contained.result
+			winner.hash = contained.hash
+			winner.count = contained.count
+			winner.distinctGroups = len(contained.groupCounts)
+			winner.qualifyingGroups = 0
+			if perGroup {
+				winner.qualifyingGroups = QualifyingGroupCount(contained.groupCounts, crossValidationSize)
+			}
+		} else if !winner.found && (contained.conflictPath != "" || len(contained.oneSidedPaths) > 0) {
+			utils.FormatInfo("cross-validation replies differ",
+				utils.LogAttr("GUID", rp.guid),
+				utils.LogAttr("conflictPath", contained.conflictPath),
+				utils.LogAttr("oneSidedPaths", formatReplyPaths(contained.oneSidedPaths)))
+		}
+	}
+
 	if !winner.found {
 		if perGroup {
 			// Per-group mode: either too few groups reached their own internal quorum, or the per-group
@@ -1560,6 +1605,18 @@ func (rp *RelayProcessor) responsesCrossValidation(results []common.RelayResult,
 	mostCommonResult := winner.result
 	mostCommonResult.CrossValidation = winner.count
 	mostCommonResult.ResponseHash = winner.hash // ensure the returned consensus carries the winning hash
+	mostCommonResult.CrossValidationContained = contained.found
+	if mostCommonResult.Reply != nil {
+		rp.crossValidationConsensus.set(winner.hash, mostCommonResult.Reply.Data)
+	}
+	if contained.found {
+		utils.FormatInfo("cross-validation agreed on a contained reply",
+			utils.LogAttr("GUID", rp.guid),
+			utils.LogAttr("consensusProvider", mostCommonResult.ProviderInfo.ProviderAddress),
+			utils.LogAttr("agreementCount", winner.count),
+			utils.LogAttr("shareOfFullestReply", contained.share),
+			utils.LogAttr("fieldsOnlyInFullerReplies", formatReplyPaths(contained.toleratedPaths)))
+	}
 
 	// Log successful quorum consensus
 	utils.FormatDebug("✅ [Quorum] CONSENSUS REACHED",

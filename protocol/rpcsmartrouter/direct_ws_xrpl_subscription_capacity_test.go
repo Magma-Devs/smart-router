@@ -524,13 +524,13 @@ func TestXRPLSubscription_AURLThatFilledAfterSelectionSendsTheSubscriptionOn(t *
 
 // filledAfterSelection is refusing as selection saw it before a url filled: open for the first
 // looks, then as refusing reads it now.
-func filledAfterSelection(refusing func(string) bool, looks int32) func(string) bool {
+func filledAfterSelection(refusing func(context.Context, string) bool, looks int32) func(context.Context, string) bool {
 	var seen atomic.Int32
-	return func(url string) bool {
+	return func(ctx context.Context, url string) bool {
 		if seen.Add(1) <= looks {
 			return false
 		}
-		return refusing(url)
+		return refusing(ctx, url)
 	}
 }
 
@@ -816,9 +816,15 @@ func TestWebsocketUpstreamConnectionsPerURLSetsThePool(t *testing.T) {
 	node := newStreamingRippled(t, "ok")
 	manager := streamingManager(t, config, node.URL())
 	require.Equal(t, 2, manager.subscriptionsPerHolder())
+	// Account subscriptions on three connections, and a subscription to streams on the last, which
+	// account subscriptions leave free.
 	for i := range 4 {
 		client := fmt.Sprintf("10.0.0.%d", i+1)
-		_, pushes, err := subscribeXRPLFrom(t, manager, client, "ws-"+client, `1`, accountParams(fmt.Sprintf("rA%d", i)))
+		params := accountParams(fmt.Sprintf("rA%d", i))
+		if i == 3 {
+			params = streamsParams("ledger")
+		}
+		_, pushes, err := subscribeXRPLFrom(t, manager, client, "ws-"+client, `1`, params)
 		require.NoError(t, err, "subscribe %d", i)
 		drainPushes(pushes)
 	}

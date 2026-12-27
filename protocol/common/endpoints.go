@@ -71,7 +71,8 @@ const (
 	// WRITE_ANSWER_FORWARDED_ALLOWLIST names the rule that reads a JSON-RPC or Tendermint RPC write
 	// copy's reply under a status other than a 2xx, 401, 402, 403 and 429 (MAG-5232): it is the node's
 	// answer, which goes back as it came, only when the registry flags its verdict
-	// (RouterError.WriteAnswerForwarded), and a copy that may have run makes the outcome unknown
+	// (RouterError.WriteAnswerForwarded) and does not hold it from a write's answer under a status
+	// (writeAnswersHeldUnderAStatus, MAG-6471), and a copy that may have run makes the outcome unknown
 	// before a reply that says the slot is used is read. No reply carries the value: a router source
 	// that declares it is a build that reads a write's replies so, which a test suite reading this
 	// file can tell apart from one that does not.
@@ -761,6 +762,9 @@ type RelayResult struct {
 	// CrossValidationFailureReason distinguishes WHY cross-validation failed, surfaced to the client via
 	// the router-cross-validation-failure-reason header. One of CrossValidationReason* ("" on success).
 	CrossValidationFailureReason string
+	// CrossValidationContained is set on a cross-validation consensus that no response hash reached:
+	// the reply was chosen because enough providers contain all of it.
+	CrossValidationContained bool
 	// IsNonRetryable is the umbrella flag the retry state machine consults:
 	// it's true whenever the matched registry RouterError has Retryable=false,
 	// which covers execution reverted, out of gas, invalid signature, double
@@ -802,6 +806,11 @@ type RelayResult struct {
 	// several providers, so there it is an answer from the start, and counts toward the quorum as
 	// any other reply does.
 	IsNotFoundAnswer bool
+	// UpstreamContentEncoding is the Content-Encoding the node's answer came in when its sender decoded
+	// it (routersession.HTTPDirectRPCResponse.DecodeAnswer), its lines joined as one list: the reply
+	// carries the decoded body and no Content-Encoding, so this is for the log of a relay that fails
+	// on the answer's status. Empty when the answer came in no coding.
+	UpstreamContentEncoding string
 	// HasFailedBatchElement — the reply is a batch with at least one element that is not an answer,
 	// each element read as the sender reads one reply forwarded alone, and the sender did not file it
 	// as a node error: with --batch-node-error-on-any off a success masks its siblings, and under
@@ -854,9 +863,19 @@ type RelayResult struct {
 	// headers already read (IsNodeError, StatusCode, CrossValidationFailureReason);
 	// see CacheLookupReport for why the cache_tier counter could not answer this.
 	CacheLookup CacheLookupReport
+	// CacheWrite is what the router decided about writing this reply to its cache, set by the write
+	// path before the result is handed to the relay processor and read by relay_end. The zero value
+	// means no decision was made (CacheWriteDecision).
+	CacheWrite CacheWriteDecision
 	// AttemptLatency is how long the upstream attempt behind this result took; zero when no
 	// upstream was asked (a cache hit, a result the router built itself).
 	AttemptLatency time.Duration
+	// TipBlock is the chain head this reply reported, when it answers a request for the chain's
+	// latest block (the block number, the latest block, a Solana context slot); zero when the reply
+	// reports none: a historical block, a cache hit, a result the router built itself. relay_end and
+	// smartrouter_served_lag_blocks read it for the reply that reached the client, except on the
+	// Solana family.
+	TipBlock int64
 	// FromUnverifiedURL — the result came from a url verification holds out of rotation, because a
 	// check it could not run left nothing to prove the url serves the chain (MAG-5134). Its reply is
 	// served to the caller and never cached, by whichever path writes the cache.

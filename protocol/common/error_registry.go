@@ -183,6 +183,17 @@ type RouterError struct {
 	// cannot read, and the transaction already known.
 	WriteAnswerForwarded bool
 
+	// RequestOrDataAnswer reports that the verdict is an answer about the request or the data it
+	// names: a method or a feature the node does not serve, the request as sent, data the node does
+	// not hold, a reply too large for the request, the chain's answer about a transaction or a call,
+	// and the caller's mistake. A JSON-RPC 5xx whose body is released as such a verdict counts as the
+	// same body inside a 2xx (rpcsmartrouter's servedAnswerInsideStatusError). A verdict
+	// without it counts as before inside a 5xx, a verdict added later included until it is flagged:
+	// the node's capacity or timeout, the node refusing the router, the node's own state, and a
+	// verdict that cannot tell which it is. It is set where the verdict is registered, so a chain's
+	// own verdict stays named by its family's table alone (TestFamilyOnlyVerdictsDeclareTheirClass).
+	RequestOrDataAnswer bool
+
 	// Class and Reason are a chain's own verdict's rulebook class and, on C3, its reason (PRD §2.3,
 	// §4.1, §7 Step 1): set where the verdict is registered, on a verdict that one family's table
 	// names and no other router code does, and the class this verdict's flags give (C2 not
@@ -1036,6 +1047,9 @@ type RouterWrappedError struct {
 	// cancellation carve-out silently died (MAG-2648). Prefer NewRouterErrorWrapping
 	// whenever the original error is in hand.
 	cause error
+	// bySender says RouterErr is the verdict a relay's sender gave the attempt's error
+	// (NewSenderRouterErrorWrapping), which the attempt is recorded under (SenderRouterError).
+	bySender bool
 }
 
 // Every method below guards e.RouterErr. The constructors always set it today, so these are
@@ -1127,6 +1141,25 @@ func NewRouterErrorWrapping(routerErr *RouterError, cause error) error {
 		return &RouterWrappedError{RouterErr: routerErr}
 	}
 	return &RouterWrappedError{RouterErr: routerErr, Context: cause.Error(), cause: cause}
+}
+
+// NewSenderRouterErrorWrapping is NewRouterErrorWrapping for a relay's sender: routerErr is the
+// verdict the sender gave cause, the one that decides the attempt's retry, failover and client
+// reply. A failed attempt is recorded under it (SenderRouterError), not under its error's text.
+func NewSenderRouterErrorWrapping(routerErr *RouterError, cause error) error {
+	wrapped, _ := NewRouterErrorWrapping(routerErr, cause).(*RouterWrappedError)
+	wrapped.bySender = true
+	return wrapped
+}
+
+// SenderRouterError is the verdict a relay's sender gave err (NewSenderRouterErrorWrapping), read
+// from the first RouterWrappedError in err's chain, or nil when no sender gave it one.
+func SenderRouterError(err error) *RouterError {
+	var wrapped *RouterWrappedError
+	if errors.As(err, &wrapped) && wrapped.bySender {
+		return wrapped.RouterErr
+	}
+	return nil
 }
 
 // AsRouterError extracts the *RouterError from the first RouterWrappedError in err's chain, or

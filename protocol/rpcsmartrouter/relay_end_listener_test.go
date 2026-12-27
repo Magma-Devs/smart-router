@@ -123,16 +123,26 @@ func TestRelayEnd_GRPCListener(t *testing.T) {
 	// The node answers every method with the same bytes; its reflection service never answers.
 	client := startRelayEndGRPCRouter(t, `{"name": "`+relayEndGRPCMethod+`", "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": 0}}`, startStalledReflectionNode(t))
 
-	for _, tc := range []struct{ name, pin, outcome string }{
-		{"grpc_ok", "", relayOutcomeOK},
-		{"grpc_rejected_pinned_provider_unavailable", "node-z", relayOutcomeRejectedBeforeDispatch},
+	for _, tc := range []struct {
+		name    string
+		headers []string // the call's own headers, name and value pairs
+		outcome string
+		message string // the refusal's sentence, which the client gets with INVALID_ARGUMENT
+	}{
+		{"grpc_ok", nil, relayOutcomeOK, ""},
+		// A name no provider of the router carries is the caller's to fix (MAG-3800); the router
+		// returns no result, so the status is 0.
+		{"grpc_rejected_pinned_provider_unavailable", []string{common.SELECT_PROVIDER_HEADER_NAME, "node-z"}, relayOutcomeRejectedBeforeDispatch, routersession.SelectedProviderNotConfiguredError.Error() + "."},
+		// Cross-validation the caller's headers make impossible on a router of one upstream: the
+		// router's result carries 500, which relay_end keeps over gRPC (MAG-6118).
+		{"grpc_cross_validation_headers_ask_too_much", []string{common.CROSS_VALIDATION_HEADER_MAX_PARTICIPANTS, "3", common.CROSS_VALIDATION_HEADER_AGREEMENT_THRESHOLD, "2"}, relayOutcomeRejectedBeforeDispatch, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			seen := len(read())
 			callCtx, callCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer callCancel()
-			if tc.pin != "" {
-				callCtx = metadata.AppendToOutgoingContext(callCtx, common.SELECT_PROVIDER_HEADER_NAME, tc.pin)
+			if len(tc.headers) > 0 {
+				callCtx = metadata.AppendToOutgoingContext(callCtx, tc.headers...)
 			}
 			reply := &wrapperspb.Int64Value{}
 			var trailer metadata.MD
@@ -142,9 +152,10 @@ func TestRelayEnd_GRPCListener(t *testing.T) {
 				require.Equal(t, int64(1), reply.GetValue(), "the node's answer reached the client")
 			} else {
 				require.Error(t, err)
-				// A name no provider of the router carries is the caller's to fix (MAG-3800).
 				require.Equal(t, codes.InvalidArgument, status.Code(err), "%v", err)
-				require.Equal(t, routersession.SelectedProviderNotConfiguredError.Error()+".", status.Convert(err).Message())
+				if tc.message != "" {
+					require.Equal(t, tc.message, status.Convert(err).Message())
+				}
 				require.NotEmpty(t, trailer.Get(common.GUID_HEADER_NAME), "the refusal carries the request id")
 			}
 
@@ -157,6 +168,25 @@ func TestRelayEnd_GRPCListener(t *testing.T) {
 			requireRelayEndGolden(t, tc.name, event)
 		})
 	}
+}
+
+// A cross-validated gRPC read whose one provider answered NOT_FOUND ends without an agreed reply: the
+// router's result carries 500, which relay_end keeps over gRPC, while the attempt carries the node's
+// grpc_status (MAG-6118).
+func TestRelayEnd_GRPCCrossValidationWithoutAgreement(t *testing.T) {
+	read := captureRelayEnds(t)
+	client := startRelayEndGRPCRouter(t, `{"name": "`+relayEndGRPCMethod+`", "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": 0}}`, startAnsweringGRPCNode(t, status.New(codes.NotFound, "no such block"), nil, nil))
+	callCtx, callCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer callCancel()
+	callCtx = metadata.AppendToOutgoingContext(callCtx, common.CROSS_VALIDATION_HEADER_MAX_PARTICIPANTS, "1", common.CROSS_VALIDATION_HEADER_AGREEMENT_THRESHOLD, "1")
+	require.Error(t, client.Invoke(callCtx, "/"+relayEndGRPCMethod, wrapperspb.Int64(5), &wrapperspb.Int64Value{}))
+
+	events := newRelayEndsSince(read, 0)
+	require.Len(t, events, 1, "one relay_end per gRPC call")
+	t.Logf("relay_end: %s", events[0])
+	event := normalizeRelayEnd(t, events[0], false)
+	event["GUID"] = "<minted by the listener>"
+	requireRelayEndGolden(t, "grpc_cross_validation_no_answer", event)
 }
 
 // MAG-5076 on gRPC: a call pinned to a name the router does not have, or to a configured provider it

@@ -37,7 +37,11 @@ request ──► primary cache ──hit──► served ("Cached")
   re-written as successes). The next identical request hits the primary
   directly — for an explicit-block query the secondary is consulted once per
   entry, not per request. (`latest`-tagged queries are the exception; see
-  [Scope of this release](#scope-of-this-release).)
+  [Scope of this release](#scope-of-this-release).) A block trace asked for by
+  hash (`debug_traceBlockByHash`) is held for two minutes by the router that
+  asked a node for it. Its copy here starts no hold of its own and gets the
+  short lifetime: nothing says how old the entry it was taken from is, so the
+  copy outlives that entry by the short lifetime at most.
 - **Node errors are labelled the same from either tier.** A cached node error
   is served with the `router-identified-node-error` response header, exactly as a
   live node error is — so a replayed error is never mistaken for a success, and

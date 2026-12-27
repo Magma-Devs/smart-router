@@ -86,7 +86,7 @@ a word.
 | `pool-size` | client default | Connection pool size (per client; the read client has its own). |
 | `expiration.finalized` | `1h` | Lifetime of a settled (finalized) answer. The sidecar's `--expiration`. Every `expiration.*` duration needs a unit (`1h`, `3600s`, `250ms`): a bare number is read as nanoseconds, so `3600` is 3.6µs, and any lifetime that resolves below one millisecond — the precision a RESP expiry has — is refused at startup with a message saying what the number became. |
 | `expiration.finalized-multiplier` | `1` | Multiplier on `expiration.finalized`. The sidecar's `--expiration-multiplier`, which the published chart sets to `1.5` (90 minutes) — this is where a router on a RESP backend keeps that. A multiplied lifetime that resolves below one millisecond (the precision a RESP expiry has), or past what a duration can hold, is refused at startup: below that the client would round every write up to 1ms, and to the store a zero lifetime is a key that never expires, not one that expires at once. |
-| `expiration.non-finalized` | `500ms` | Floor for a recent (non-finalized) answer; the effective TTL is max(averageBlockTime/8, this). The sidecar's `--expiration-non-finalized`. |
+| `expiration.non-finalized` | `500ms` | Floor for a recent (non-finalized) answer; the effective TTL is max(averageBlockTime/8, this). A block trace asked for by hash (`debug_traceBlockByHash`) is held for two minutes instead, or for `expiration.finalized` when that is shorter: a trace names no block, so the router cannot file it as final. A copy of a trace taken from the [secondary tier](SECONDARY-CACHE.md) is not held: it gets the lifetime above. The sidecar's `--expiration-non-finalized`. |
 | `expiration.non-finalized-multiplier` | `1` | Multiplier on `expiration.non-finalized`. The sidecar's `--expiration-non-finalized-multiplier`. |
 | `expiration.node-errors` | `250ms` | Cap on a cached node error for a finalized block. The sidecar's `--expiration-finalized-node-errors`. |
 | `expiration.blocks-hashes-to-heights` | `48h` | Lifetime of a block-hash→height mapping. The sidecar's `--expiration-blocks-hashes-to-heights`. The router writes no mappings, so this governs nothing on it: see [Block-hash to height mappings](#block-hash-to-height-mappings). |
@@ -95,7 +95,9 @@ TTLs default to the cache engine's own table (finalized 1h, non-finalized scaled
 block time with a 500ms floor, short-lived node errors) — the same defaults the sidecar applies
 from its flags. The sidecar's flags are set by the chart; a router on a RESP backend takes the
 same values from the `expiration` block above, and `GET /debug/cache-state` reports the
-lifetimes actually in force under `lifetimes`. Without the block, a cache moved from the sidecar
+lifetimes actually in force under `lifetimes`. With `--additional-cache-metrics` the same three are
+on the `smartrouter_resp_cache_entry_lifetime_seconds{entry}` gauge, which a metrics store keeps for
+every router. Without the block, a cache moved from the sidecar
 to a RESP backend runs on the defaults, not on whatever the chart had set for the sidecar.
 
 One budget lives on the **router**, not in this block: every cache **lookup** runs inside
@@ -341,6 +343,12 @@ Alert on the dedicated series (full reference in
 
 - `smartrouter_resp_cache_breaker_open{role}` and `smartrouter_resp_cache_skipped_total{op}` —
   the breaker, below.
+
+Not for alerting, for sizing, and exported only with `--additional-cache-metrics`:
+`smartrouter_resp_cache_entry_body_bytes_total{store}` and
+`smartrouter_resp_cache_entry_stored_bytes_total{store}` add up what the router wrote and what the
+backend holds for it, and with the lifetime gauge they give the memory a lifetime needs
+([METRICS.md](METRICS.md#resp-cache-backend--smartrouter_resp_cache_)).
 
 **An unreachable backend trips a breaker, per side.** Writes and the write endpoint's probe
 steer one breaker; lookups (entries, the chain tip, sticky claims) and the read endpoint's probe

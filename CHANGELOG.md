@@ -8,6 +8,198 @@ Versions follow [Semantic Versioning](https://semver.org/). Commit hashes
 in `### Changes` link to the canonical commit on GitHub via reference-style
 links collected at the bottom of each section.
 
+## v1.8.4 — 2026-12-24
+
+### Highlights
+
+This release introduces two breaking changes to upstream response handling and error metric classification. First, the router now decodes and strips the `Content-Encoding` header from non-2xx upstream responses (such as 4xx, REST/GraphQL 501, and Tendermint GET 500 errors); if a response cannot be decoded, the router drops it, queries another provider, and returns a `502 NO_PROVIDER_ANSWER` if all fail. Second, SREs must update their observability dashboards because the `relay_end` log, request `error_code`, and `smartrouter_errors_total` metric now classify 5xx errors based on their JSON-RPC payload rather than HTTP status text; for example, a 500 status with `-32602` now reports as `USER_INVALID_PARAMS` instead of `NODE_INTERNAL_ERROR`, and Cloudflare 520-530 statuses report as `NODE_UNLISTED_SERVER_ERROR` while counting as `provider_fault` in `smartrouter_requests_outcome_total`. Beyond these changes, the router introduces a new metric to measure how many blocks behind the chain head a served latest-block answer is, providing direct visibility into upstream provider lag. Caching logic has also been expanded to retain block traces requested by hash for two minutes and to store pages of Starknet events once their corresponding blocks reach finality. Finally, to ensure predictable routing, spec rows now only activate when all spec sources are pinned to a single `lava-specs` commit, and the router explicitly bypasses the cache for Tron `getaccountbalance` queries to avoid serving false zero balances from nodes lacking history.
+
+### Changes
+
+#### ⚠ Breaking changes
+- fix(routersession,relaycore,common,rpcsmartrouter)!: read and forward a node's answer under any status but a 2xx decoded from its Content-Encoding, and never forward one the router cannot decode (MAG-6492) ([#1055]) [`67fe8f87`]
+  - a 4xx, a REST or GraphQL 501, a GraphQL 5xx the rows read and a Tendermint GET 500 with the node's JSON-RPC error, sent in a content coding, now reach the client decoded and without a Content-Encoding, read as the same answer in no coding is. One the router cannot decode is no answer: another provider is asked, the client gets the router's 502 NO_PROVIDER_ANSWER when none answers (the router's 500 on GraphQL, as for any answer the transport cannot read), and a write every copy of which was so answered gets OUTCOME_UNKNOWN.
+- fix(relaycore,rpcsmartrouter,common)!: file an attempt that went out under the verdict its sender gave it, not under its error's text (MAG-6556) ([#1066]) [`4765ed9e`]
+  - relay_end's attempt error_code, the request's error_code taken from it, and smartrouter_errors_total's error_name change for an upstream's JSON-RPC or Tendermint RPC 5xx: a 500 carrying -32602 is USER_INVALID_PARAMS (was NODE_INTERNAL_ERROR), a 500 carrying a code-3 revert is CHAIN_EXECUTION_REVERTED, a 500 carrying -32700 is NODE_PARSE_ERROR, a 503 carrying -32603 is NODE_INTERNAL_ERROR (was NODE_SERVICE_UNAVAILABLE), and a 507 with no body is NODE_UNLISTED_SERVER_ERROR (was UNKNOWN_ERROR), as a REST 507 already is. The body decides the same way under a 502 and a 504: a 502 or 504 carrying -32603 is NODE_INTERNAL_ERROR (was NODE_BAD_GATEWAY or NODE_GATEWAY_TIMEOUT). Where the status decides, a 5xx no JSON-RPC status row names is NODE_UNLISTED_SERVER_ERROR: Cloudflare's 520, 521, 523, 525 to 527 and 530 (was NODE_SERVER_ERROR), 522 and 524 (was NODE_GATEWAY_TIMEOUT), and any other from 505 up (was UNKNOWN_ERROR). smartrouter_requests_outcome_total counts a request answered with one of the last with no body as provider_fault (was unknown).
+
+#### Dependency updates
+- chore(deps): bump the github-actions group with 2 updates ([#1094]) [`4c2c69f3`]
+- chore(deps): bump golang.org/x/net from 0.64.0 to 0.65.0 ([#1092]) [`e8cd8fea`]
+- chore(deps): bump github.com/valyala/fasthttp from 1.83.0 to 1.84.0 ([#1093]) [`ead4b416`]
+- chore(deps): bump github.com/itchyny/gojq from 0.12.20 to 0.12.21 ([#1089]) [`d9b88ddc`]
+- chore(deps): bump github.com/go-viper/mapstructure/v2 from 2.5.0 to 2.6.0 ([#1090]) [`2fa0f0b3`]
+- chore(deps): bump github.com/vektah/gqlparser/v2 from 2.5.66 to 2.5.67 ([#1091]) [`ddfe4fea`]
+
+#### New Features
+- feat(metrics,rpcsmartrouter): measure how many blocks behind the head a served latest-block answer is (MAG-6755) ([#1097]) [`d809e98b`]
+- feat(staticspec,common,metrics,rpcsmartrouter): spec rows act only when every spec source is pinned to one lava-specs commit (MAG-5609) ([#1056]) [`4a272cc7`]
+- feat(rpcsmartrouter,cache): keep a block trace asked for by hash for two minutes (MAG-6732) ([#1086]) [`11778e6d`]
+- feat(rpcsmartrouter,common): keep a page of Starknet events once the blocks it covers are final (MAG-6733) ([#1087]) [`a2c6be9d`]
+
+#### Bug fixes
+- fix(common,chainlib): read a NEAR error's cause name into the error record, so the NEAR spec rows can match it (MAG-6509) ([#1049]) [`e293c15c`]
+- fix(rpcsmartrouter): never cache Tron's getaccountbalance, whose 0 may only mean the node keeps no balance history (MAG-6551) ([#1062]) [`e88ee19e`]
+- fix(common,chainlib): a spec row that names a node fault is not applied to an application's own text, and a Secret Network contract's query error is its own text (MAG-5858) ([#1058]) [`b988eeb8`]
+- fix(common,chainlib): refuse a request path with a segment the router does not read as one path, leave out a query pair a node url's name reserves in nested form, and encode control characters in HTTP reply headers (MAG-5699) ([#1059]) [`441099a5`]
+- fix(rpcsmartrouter,chainlib): hold a url off for replacements when the node ends a replacement's gRPC stream before its first message, and record a failed replacement's walk in the relay_end of the client that took it over (MAG-6553) ([#1065]) [`95c556a5`]
+- fix(routersession,relaycore,common,rpcsmartrouter)!: read and forward a node's answer under any status but a 2xx decoded from its Content-Encoding, and never forward one the router cannot decode (MAG-6492) ([#1055]) [`67fe8f87`]
+- fix(rpcsmartrouter,routersession,relaycore): a held read fault counts once a different provider answers, and a reset clears faults held before it (MAG-5867) ([#1060]) [`d15f5ed1`]
+- fix(common,relaycore,rpcsmartrouter): count a JSON-RPC 5xx whose body is a request or data answer as the same body inside a 200 (MAG-5674) ([#1061]) [`0c400163`]
+- fix(rpcsmartrouter): an XRP Ledger subscription to an account, a book or an account's history leaves a url's last free connection to subscriptions to streams (MAG-6557) ([#1067]) [`451464c1`]
+- fix(relaycore,rpcsmartrouter,common)!: file an attempt that went out under the verdict its sender gave it, not under its error's text (MAG-6556) ([#1066]) [`4765ed9e`]
+- fix(common,ci): the family check compares on every core and prints what it found before its time limit (MAG-6562) ([#1063]) [`f741cc81`]
+
+[#1049]: https://github.com/magma-Devs/smart-router/pull/1049
+[#1055]: https://github.com/magma-Devs/smart-router/pull/1055
+[#1056]: https://github.com/magma-Devs/smart-router/pull/1056
+[#1058]: https://github.com/magma-Devs/smart-router/pull/1058
+[#1059]: https://github.com/magma-Devs/smart-router/pull/1059
+[#1060]: https://github.com/magma-Devs/smart-router/pull/1060
+[#1061]: https://github.com/magma-Devs/smart-router/pull/1061
+[#1062]: https://github.com/magma-Devs/smart-router/pull/1062
+[#1063]: https://github.com/magma-Devs/smart-router/pull/1063
+[#1065]: https://github.com/magma-Devs/smart-router/pull/1065
+[#1066]: https://github.com/magma-Devs/smart-router/pull/1066
+[#1067]: https://github.com/magma-Devs/smart-router/pull/1067
+[#1086]: https://github.com/magma-Devs/smart-router/pull/1086
+[#1087]: https://github.com/magma-Devs/smart-router/pull/1087
+[#1089]: https://github.com/magma-Devs/smart-router/pull/1089
+[#1090]: https://github.com/magma-Devs/smart-router/pull/1090
+[#1091]: https://github.com/magma-Devs/smart-router/pull/1091
+[#1092]: https://github.com/magma-Devs/smart-router/pull/1092
+[#1093]: https://github.com/magma-Devs/smart-router/pull/1093
+[#1094]: https://github.com/magma-Devs/smart-router/pull/1094
+[#1097]: https://github.com/magma-Devs/smart-router/pull/1097
+[`0c400163`]: https://github.com/magma-Devs/smart-router/commit/0c400163b68cac9b4dbb496d01afe7988d0bb803
+[`11778e6d`]: https://github.com/magma-Devs/smart-router/commit/11778e6d9e7d961ebd6cf629dec9b40e57821796
+[`2fa0f0b3`]: https://github.com/magma-Devs/smart-router/commit/2fa0f0b39a0967c2b26d1180608354fc5e17010e
+[`441099a5`]: https://github.com/magma-Devs/smart-router/commit/441099a561294933e945009195494f11d96a3aa7
+[`451464c1`]: https://github.com/magma-Devs/smart-router/commit/451464c13585d4c9dcdd7c7c0357f59062d10ed1
+[`4765ed9e`]: https://github.com/magma-Devs/smart-router/commit/4765ed9ee3e4abd865804a74a37918ed2544ce92
+[`4a272cc7`]: https://github.com/magma-Devs/smart-router/commit/4a272cc7bea25e6f9caf2a699b7d06a6b849436d
+[`4c2c69f3`]: https://github.com/magma-Devs/smart-router/commit/4c2c69f3f8215011c317845f61ae6b4d5eb8a826
+[`67fe8f87`]: https://github.com/magma-Devs/smart-router/commit/67fe8f87b93238ff8e91766de667c4afa74d90d7
+[`95c556a5`]: https://github.com/magma-Devs/smart-router/commit/95c556a503519798b355f24e4de8a71778431325
+[`a2c6be9d`]: https://github.com/magma-Devs/smart-router/commit/a2c6be9d653bef6c26685560aa5752c9cc519b94
+[`b988eeb8`]: https://github.com/magma-Devs/smart-router/commit/b988eeb86b6b4e95ce5906dd27929b784d8b4277
+[`d15f5ed1`]: https://github.com/magma-Devs/smart-router/commit/d15f5ed16f4292c8bf90f01e86d08b8f2d79fa2f
+[`d809e98b`]: https://github.com/magma-Devs/smart-router/commit/d809e98b385d27881be913a0e76f5fb6bd8945db
+[`d9b88ddc`]: https://github.com/magma-Devs/smart-router/commit/d9b88ddc0b960831aa8c3cf0f09ada8852fab0c7
+[`ddfe4fea`]: https://github.com/magma-Devs/smart-router/commit/ddfe4feabb150138342d5052129ce2b1a9095b9e
+[`e293c15c`]: https://github.com/magma-Devs/smart-router/commit/e293c15cda3116b6904b8d3ee161d3a5bdf1b470
+[`e88ee19e`]: https://github.com/magma-Devs/smart-router/commit/e88ee19eb9081668f309e7dae1727cda7aea5038
+[`e8cd8fea`]: https://github.com/magma-Devs/smart-router/commit/e8cd8fea0a9b3d46cc2d2360930214f8de145420
+[`ead4b416`]: https://github.com/magma-Devs/smart-router/commit/ead4b416da89ffd8afc4a6649600eb150d1e08da
+[`f741cc81`]: https://github.com/magma-Devs/smart-router/commit/f741cc814249fa94ee84508e444e489c181a8196
+
+## v1.8.3 — 2026-12-23
+
+### Highlights
+
+This release expands observability into the finalization-aware caching layer by introducing detailed metrics for cache decision-making. Operators can now monitor counters that track the specific reasons why the router skipped a cache lookup, recorded a cache miss, or declined to store an upstream RPC reply. Exposing these granular cache states allows SREs to better diagnose unexpected upstream traffic volumes and verify cache configurations across JSON-RPC, REST, and gRPC endpoints. These new metrics provide direct visibility into how often requests bypass the cache due to finalization constraints or uncacheable payloads, enabling integrators to accurately measure and tune the router's offload efficiency.
+
+### Changes
+
+#### New Features
+- feat(metrics,rpcsmartrouter): count why the cache skipped a lookup, missed, or did not store a reply (MAG-6631) ([#1068]) [`25def585`]
+
+[#1068]: https://github.com/magma-Devs/smart-router/pull/1068
+[`25def585`]: https://github.com/magma-Devs/smart-router/commit/25def585a2382fc53152c7c668a7c0711a92b21c
+
+## v1.8.2 — 2026-12-22
+
+### Highlights
+
+Clients submitting Cosmos SDK gRPC `BroadcastTx` requests must now parse the node's `UNKNOWN` status alongside `Router-Write-Outcome: rejected` and a `Router-Tx-Hash` for parse errors, replacing the router's previous `OUTCOME_UNKNOWN` response. Applications will now receive failed upstream responses, such as 5xx or 429 statuses, fully decoded and stripped of their `Content-Encoding` header, while operators should expect undecodable errors or payloads exceeding 1 MiB to trigger provider failover or return a 502 `NO_PROVIDER_ANSWER` rather than forwarding the raw body. Integrators using cross-validation will see requests succeed when a quorum of providers returns the expected reply in full, marking `contained: true` in the compliance record and moving nodes that merely append extra fields into `router-cross-validation-agreeing-providers` without incrementing the `smartrouter_cross_validation_mismatch_total` metric. Additionally, operators configuring REST node URLs with base paths must account for the router now appending a trailing slash to root path requests across checks, relays, and endpoint polls. Beyond these breaking changes, this release expands observability by introducing metrics for request and reply payload sizes, internal router latency, provider connection states, and upstream subscription counts. Finally, the router automatically retries canonical block trace nonce failures, correctly interprets Cosmos REST 500 broadcast errors as transaction refusals, and optimizes memory usage by reading HTTP bodies of unknown length into reused 64 KB buffers.
+
+### Changes
+
+#### ⚠ Breaking changes
+- fix(chainlib,common,rpcsmartrouter)!: read a Cosmos SDK chain's refusal of bytes that do not decode as the chain refusing the transaction, over gRPC and Tendermint RPC (MAG-6471) ([#1037]) [`cd224b5c`]
+  - on a Cosmos SDK chain, a gRPC BroadcastTx whose every copy answers UNKNOWN "codespace sdk code 2: tx parse error..." now gets the node's UNKNOWN status with Router-Write-Outcome: rejected and Router-Tx-Hash, where it got the router's OUTCOME_UNKNOWN. A Tendermint RPC write's answer is unchanged: the node's answer under a 200, OUTCOME_UNKNOWN under a GET's 500.
+- fix(routersession,relaycore,chainlib,common,rpcsmartrouter)!: decode a node's failed answer from its Content-Encoding before it is read and masked, and forward it decoded (MAG-6466) ([#1036]) [`277fced6`]
+  - a node's failed answer in a content coding, a 5xx or a 429, is classified by its decoded body, and every reply that forwards a node's failed answer sends it decoded and masked, without a Content-Encoding, over HTTP as in a WebSocket frame. The router decodes at most 1 MiB of a failed answer, across its codings. A failed answer the router cannot decode (a coding it does not decode, a body that does not decode as its Content-Encoding says, or one whose decode runs past 1 MiB) is never forwarded: a 429 goes back as the node's 429 with its Retry-After and no body, and under a 5xx another provider is tried, and when none answers the client gets the router's NO_PROVIDER_ANSWER 502. An answer of 400 or more in a lone gzip, a 4xx included, is inflated within the same 1 MiB: past it, a 429 goes back as above, and under any other status the answer is not read, so another provider is tried, with the same 502 when none answers. A failed answer forwarded over HTTP carries the node's Retry-After as it came. A failed answer under a coding token the router does not know, on a body that is JSON as it came, is read as no coding.
+- fix(relaycore,rpcsmartrouter)!: cross-validation agrees on a reply that enough providers contain in full (MAG-5820) ([#842]) [`29fd2674`]
+  - a cross-validated request whose providers' replies differ only by a field some of them add succeeds with the reply every counted provider sent in full, where it failed with no-agreement and HTTP 500. A provider that only adds or omits a field moves from router-cross-validation-disagreeing-providers to -agreeing-providers and no longer increments smartrouter_cross_validation_mismatch_total. In the compliance record such a provider is agreed with its own digest, and the record and relay_end's cross_validation carry contained: true when no response hash reached the quorum.
+- fix(common,chainlib,rpcsmartrouter)!: send a REST request for the root path to a node url's path with its trailing slash, for checks, relays and polls alike (MAG-6534) ([#1052]) [`fa78d375`]
+  - a REST request for the root path "/" on a node url with a path goes to that path with one trailing slash (".../KEY/", and ".../KEY/?network=mainnet" for a node url with a query) from a provider's checks, its relays and the REST endpoint poller alike, where v1.8.1 sent ".../KEY" from all three. v1.8.0 sent ".../KEY/" from the checks (".../KEY//" under a node url ending in "/") and ".../KEY" from relays and the poller. A client's GET / on a REST chain whose spec serves the root (APT1, BTC, XLM, ARWEAVE) and APT1's head poll now reach such a url at its trailing slash. An empty request path and a node url with no path are unchanged.
+
+#### Dependency updates
+- chore(deps): bump marocchino/sticky-pull-request-comment from 3.0.5 to 4.0.0 in the github-actions group ([#1044]) [`2fa9e7ee`]
+- chore(deps): bump google.golang.org/grpc from 1.85.0 to 1.86.0 ([#1041]) [`3bbe987e`]
+- chore(deps): bump github.com/fasthttp/websocket from 1.5.3 to 1.5.12 ([#1042]) [`d56b22dd`]
+- chore(deps): bump github.com/klauspost/compress from 1.20.5 to 1.21.0 ([#1043]) [`4aff206c`]
+- chore(deps): bump github.com/valyala/fasthttp from 1.82.0 to 1.83.0 ([#1039]) [`2cf0e9b8`]
+- chore(deps): bump github.com/vektah/gqlparser/v2 from 2.5.64 to 2.5.66 ([#1040]) [`1b769df3`]
+
+#### New Features
+- feat(metrics,common,routersession,rpcsmartrouter): measure request and reply sizes, the router's own latency and its connections to providers (MAG-6172) ([#949]) [`1685a233`]
+- feat(specvalidate): error rows may cite mx-chain-go, the MultiversX node behind its gateway (MAG-6397) ([#1047]) [`7a4d9420`]
+- feat(metrics,rpcsmartrouter): count, per provider, the subscriptions the router holds upstream and the notifications they deliver (MAG-6535) ([#1053]) [`d4dbe933`]
+
+#### Bug fixes
+- fix(common,keeper,ci): declare the rows lava-specs #302 to #328 add in the family check, list their 9 writes, and give the check 25 minutes (MAG-6475) ([#1033]) [`80ed1322`]
+- fix(rpcsmartrouter,relaycore): retry canonical block trace nonce failures and file them as the node's fault (MAG-6020) ([#896]) [`9156ff2b`]
+- fix(chainlib,common,rpcsmartrouter)!: read a Cosmos SDK chain's refusal of bytes that do not decode as the chain refusing the transaction, over gRPC and Tendermint RPC (MAG-6471) ([#1037]) [`cd224b5c`]
+- fix(routersession,relaycore,chainlib,common,rpcsmartrouter)!: decode a node's failed answer from its Content-Encoding before it is read and masked, and forward it decoded (MAG-6466) ([#1036]) [`277fced6`]
+- fix(specfetcher): read a tree url whose branch name has a slash (MAG-6163) ([#948]) [`ddad2a17`]
+- fix(relaycore,rpcsmartrouter)!: cross-validation agrees on a reply that enough providers contain in full (MAG-5820) ([#842]) [`29fd2674`]
+- fix(chainlib,common,rpcsmartrouter): read the Cosmos gateway's REST 500 for a broadcast whose bytes do not decode as the chain refusing the transaction (MAG-6471) ([#1046]) [`decdf285`]
+- fix(endpointstate,metrics): a url on an internal path that declares no head of its own gets no tracker or probe score, as Avalanche's /C/avax (MAG-6533) ([#1051]) [`27b15c3d`]
+- fix(common,chainlib,rpcsmartrouter)!: send a REST request for the root path to a node url's path with its trailing slash, for checks, relays and polls alike (MAG-6534) ([#1052]) [`fa78d375`]
+
+#### Documentation updates
+- docs(relay-end): say what status holds over gRPC (MAG-6118) ([#941]) [`bc811078`]
+
+#### Build process updates
+- ci(unit-tests): split the race leg across three runners, as protocol/rpcsmartrouter now takes 27 of its 30 minutes under the race detector (MAG-6488) ([#1045]) [`dcca46b3`]
+
+#### Other work
+- perf(routersession): read a body of unknown length into reused 64 KB buffers (MAG-5810) ([#856]) [`097870b9`]
+
+[#1033]: https://github.com/magma-Devs/smart-router/pull/1033
+[#1036]: https://github.com/magma-Devs/smart-router/pull/1036
+[#1037]: https://github.com/magma-Devs/smart-router/pull/1037
+[#1039]: https://github.com/magma-Devs/smart-router/pull/1039
+[#1040]: https://github.com/magma-Devs/smart-router/pull/1040
+[#1041]: https://github.com/magma-Devs/smart-router/pull/1041
+[#1042]: https://github.com/magma-Devs/smart-router/pull/1042
+[#1043]: https://github.com/magma-Devs/smart-router/pull/1043
+[#1044]: https://github.com/magma-Devs/smart-router/pull/1044
+[#1045]: https://github.com/magma-Devs/smart-router/pull/1045
+[#1046]: https://github.com/magma-Devs/smart-router/pull/1046
+[#1047]: https://github.com/magma-Devs/smart-router/pull/1047
+[#1051]: https://github.com/magma-Devs/smart-router/pull/1051
+[#1052]: https://github.com/magma-Devs/smart-router/pull/1052
+[#1053]: https://github.com/magma-Devs/smart-router/pull/1053
+[#842]: https://github.com/magma-Devs/smart-router/pull/842
+[#856]: https://github.com/magma-Devs/smart-router/pull/856
+[#896]: https://github.com/magma-Devs/smart-router/pull/896
+[#941]: https://github.com/magma-Devs/smart-router/pull/941
+[#948]: https://github.com/magma-Devs/smart-router/pull/948
+[#949]: https://github.com/magma-Devs/smart-router/pull/949
+[`097870b9`]: https://github.com/magma-Devs/smart-router/commit/097870b92bd4cef7f5fbf9b81123841bba513afb
+[`1685a233`]: https://github.com/magma-Devs/smart-router/commit/1685a2332e339a8f4059108a3bd1228acb969270
+[`1b769df3`]: https://github.com/magma-Devs/smart-router/commit/1b769df3e1fc38d6a2ba4f530d567f91948b5e07
+[`277fced6`]: https://github.com/magma-Devs/smart-router/commit/277fced6a3b072fc83a9e02a82d9ef5b4285d264
+[`27b15c3d`]: https://github.com/magma-Devs/smart-router/commit/27b15c3d88915cbb58fbe63bc684a57412297f7d
+[`29fd2674`]: https://github.com/magma-Devs/smart-router/commit/29fd26745bd0b3f83011cff5d8d8196d817cd290
+[`2cf0e9b8`]: https://github.com/magma-Devs/smart-router/commit/2cf0e9b8220be0cc38d5f9b087bfcd39a8de3cca
+[`2fa9e7ee`]: https://github.com/magma-Devs/smart-router/commit/2fa9e7ee577fb044bcc4ad9746e57b62f460c372
+[`3bbe987e`]: https://github.com/magma-Devs/smart-router/commit/3bbe987eb1062bb8948fc4969830439e5554278e
+[`4aff206c`]: https://github.com/magma-Devs/smart-router/commit/4aff206c89c9cc9dee244be84eddde60c11f9e0d
+[`7a4d9420`]: https://github.com/magma-Devs/smart-router/commit/7a4d9420f119dfac73d56f1957a1632d7fe99df0
+[`80ed1322`]: https://github.com/magma-Devs/smart-router/commit/80ed132291afa303d8d30053aa700b6b1208f070
+[`9156ff2b`]: https://github.com/magma-Devs/smart-router/commit/9156ff2bbabb371e83eb7e4c9912a50c59511c93
+[`bc811078`]: https://github.com/magma-Devs/smart-router/commit/bc81107882e5b8d5b0e6e2321c789811a6e293c4
+[`cd224b5c`]: https://github.com/magma-Devs/smart-router/commit/cd224b5cb70bc5248c0feb30b83a1e42049637cd
+[`d4dbe933`]: https://github.com/magma-Devs/smart-router/commit/d4dbe933fd69671f775ccadcd7df519426c0fe10
+[`d56b22dd`]: https://github.com/magma-Devs/smart-router/commit/d56b22dd6e8591c71aa78ee5816f690f6bcbca7a
+[`dcca46b3`]: https://github.com/magma-Devs/smart-router/commit/dcca46b329cf8d1fe0440c57ba88ba82ef2600b2
+[`ddad2a17`]: https://github.com/magma-Devs/smart-router/commit/ddad2a175ecbbc55cc5cd3453044153317532e1c
+[`decdf285`]: https://github.com/magma-Devs/smart-router/commit/decdf28573f1a7134529f2f2ef6c760f0135b1f9
+[`fa78d375`]: https://github.com/magma-Devs/smart-router/commit/fa78d37527bc0d1de2c42a6ebfb9ef5046a016b3
+
 ## v1.8.1 — 2026-12-16
 
 ### Highlights

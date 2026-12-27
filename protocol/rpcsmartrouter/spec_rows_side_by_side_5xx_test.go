@@ -19,7 +19,7 @@ import (
 // The side by side (PRD §7 Step 1; MAG-5606) counts a node's JSON-RPC error under a 5xx as it counts
 // the same error under a 200, through the whole relay with two providers. The JSON-RPC sender's spec
 // rows act on that 5xx's retry verdict (classifyDirectRPCErrorWithSpecRows), and bitcoind answers a
-// JSON-RPC 1.0 request's errors under a 500, so the 7- and 30-day windows (MAG-5609) must see it. At
+// JSON-RPC 1.0 request's errors under a 500, so the read and write windows (MAG-5609) must see it. At
 // shadow the relay is the same either way: the read fails over to the peer.
 func TestSideBySideCountsANodeErrorUnderA5xxAsUnderA200(t *testing.T) {
 	rand.InitRandomSeed()

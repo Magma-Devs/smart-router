@@ -67,6 +67,8 @@ const (
 	//   - GitLab URL:      --use-static-spec https://gitlab.com/owner/repo (default branch, repo root)
 	//   - GitLab tarball:  --use-static-spec https://gitlab.com/owner/repo/-/archive/main/repo-main.tar.gz
 	//
+	// A branch or tag name in a tree URL may hold slashes (tree/release/v1/path/to/specs).
+	//
 	// Public GitHub/GitLab repositories are fetched as a single tarball download
 	// (not metered by the REST API rate limits), so no token is needed. The
 	// listing-API flow remains as an automatic fallback.
@@ -93,9 +95,9 @@ const (
 
 	// SpecErrorRowsStageFlag is the switch (PRD per-chain error classification §7 Step 2; MAG-5609):
 	// which replies a chain's spec rows decide. shadow (default): none, they are counted beside the
-	// router's own rows; reads: reads; all: reads and writes, and each chain's write_rows. Only the
-	// specs of a bundle (--bundled-spec-dir) act: a router without one counts the rows of its
-	// --use-static-spec sources and never uses them.
+	// router's own rows; reads: reads; all: reads and writes, and each chain's write_rows. The rows
+	// act only when every spec source the router loaded is pinned to one lava-specs commit (PRD §5.4,
+	// staticspec.SpecCatalog.RowsMayAct): otherwise they are counted and never used.
 	SpecErrorRowsStageFlag = "spec-error-rows-stage"
 
 	// GitHubTokenFlag is a GitHub personal access token for accessing private repositories.
@@ -185,6 +187,12 @@ const (
 	// carries a value.
 	CacheMaxEntryBytesFlagName       = "cache-max-entry-bytes"
 	DefaultCacheMaxEntryBytes  int64 = 0
+	// AdditionalCacheMetricsFlagName turns on the record of what the cache decided for each
+	// request: the series that say why a lookup was skipped, what a lookup found by kind of key,
+	// what was written and why a reply was not, the bytes and lifetimes of the entries a RESP
+	// backend stores, and relay_end's cache object. Off by default: it costs up to 86 series per
+	// (chain, interface, method) a pod serves and up to 157 bytes on each relay_end line.
+	AdditionalCacheMetricsFlagName = "additional-cache-metrics"
 
 	// ResponseCompressionFlag controls the encoding used by the fiber compress
 	// middleware on client-facing responses. Accepted values: "gzip", "brotli", "off".

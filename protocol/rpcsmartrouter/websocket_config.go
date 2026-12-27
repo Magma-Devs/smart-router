@@ -52,6 +52,8 @@ func NewClientRateLimiter(config *WebsocketConfig) *ClientRateLimiter {
 
 // websocketUpstreamConnectionsPerURL is --websocket-upstream-connections-per-url: the most WebSocket
 // connections the router opens to one node url for its subscriptions (UpstreamPoolMaxConnections).
+// An XRP Ledger account subscription leaves the last free one to subscriptions to streams
+// (connectionsLeftFree).
 var websocketUpstreamConnectionsPerURL atomic.Int64
 
 // setWebsocketUpstreamConnectionsPerURL sets websocketUpstreamConnectionsPerURL, which must be at

@@ -89,6 +89,8 @@ type componentSource struct {
 var sources = []componentSource{
 	// RPCSmartRouter.Start builds the manager and calls InitErrorMetrics and InitSpecRowsMetrics.
 	{"router", routerManagerCollectors, metrics.FamilyUnits, "", false},
+	// The manager registers these only with --additional-cache-metrics.
+	{"router", additionalCacheCollectors, metrics.FamilyUnits, common.AdditionalCacheMetricsFlagName, false},
 	{"router", func() ([]prometheus.Collector, error) { return metrics.ErrorMetricCollectors(), nil }, metrics.FamilyUnits, "", false},
 	{"router", func() ([]prometheus.Collector, error) { return metrics.SpecRowsMetricCollectors(), nil }, metrics.FamilyUnits, "", false},
 	// The manager builds its metrics page when it has a listen address, which is when the router
@@ -99,6 +101,9 @@ var sources = []componentSource{
 	// Registered by the first RESP cache the router builds, which it builds only with resp-cache
 	// configured (performance.SelectCacheBackend).
 	{"router", func() ([]prometheus.Collector, error) { return performance.RespCacheMetricCollectors(), nil }, performance.RespCacheMetricUnits, performance.RespCacheViperKey, false},
+	// Registered by the first RESP cache the router builds with --additional-cache-metrics, which
+	// takes resp-cache too.
+	{"router", func() ([]prometheus.Collector, error) { return performance.RespCacheEntryMetricCollectors(), nil }, performance.RespCacheMetricUnits, common.AdditionalCacheMetricsFlagName, false},
 	// CacheServer.InitCache registers them, and builds the metrics page that registers its own.
 	{"cache", func() ([]prometheus.Collector, error) { return cache.MetricCollectors(), nil }, cache.MetricUnits, "", false},
 	{"cache", registeredBy(cache.RegisterMetricsPage), cache.MetricUnits, "", true},
@@ -127,11 +132,55 @@ var events = []func() (telemetrycatalog.Event, error){
 	rpcsmartrouter.AccessRefusedCatalogEvent,
 }
 
-// routerManagerCollectors builds a SmartRouterMetricsManager as the router does and returns what it
-// registered.
+// routerManagerCollectors builds a SmartRouterMetricsManager as the router does without
+// --additional-cache-metrics and returns what it registered.
 func routerManagerCollectors() ([]prometheus.Collector, error) {
+	return managerCollectors(metrics.SmartRouterMetricsManagerOptions{})
+}
+
+// additionalCacheCollectors returns what the manager registers with --additional-cache-metrics and
+// not without it.
+func additionalCacheCollectors() ([]prometheus.Collector, error) {
+	without, err := routerManagerCollectors()
+	if err != nil {
+		return nil, err
+	}
+	registered := map[string]bool{}
+	for _, collector := range without {
+		described, err := telemetrycatalog.Describe(collector, "router")
+		if err != nil {
+			return nil, err
+		}
+		for _, metric := range described {
+			registered[metric.Name] = true
+		}
+	}
+	with, err := managerCollectors(metrics.SmartRouterMetricsManagerOptions{AdditionalCacheMetrics: true})
+	if err != nil {
+		return nil, err
+	}
+	var added []prometheus.Collector
+	for _, collector := range with {
+		described, err := telemetrycatalog.Describe(collector, "router")
+		if err != nil {
+			return nil, err
+		}
+		if !registered[described[0].Name] {
+			added = append(added, collector)
+		}
+	}
+	if len(added) == 0 {
+		return nil, fmt.Errorf("the metrics manager registers nothing more with --%s", common.AdditionalCacheMetricsFlagName)
+	}
+	return added, nil
+}
+
+// managerCollectors builds a SmartRouterMetricsManager from options on a registry of its own and
+// returns what it registered.
+func managerCollectors(options metrics.SmartRouterMetricsManagerOptions) ([]prometheus.Collector, error) {
 	recorder := telemetrycatalog.NewRecorder()
-	if metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{Registry: prometheus.NewRegistry(), Registerer: recorder}) == nil {
+	options.Registry, options.Registerer = prometheus.NewRegistry(), recorder
+	if metrics.NewSmartRouterMetricsManager(options) == nil {
 		return nil, fmt.Errorf("the metrics manager was not built")
 	}
 	return recorder.Collectors(), nil

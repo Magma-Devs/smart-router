@@ -333,6 +333,9 @@ func (e *Engine) SetRelay(ctx context.Context, relayCacheSet *relaytypes.RelayCa
 	)
 
 	ttl := e.Policy.ForRelayEntry(relayCacheSet.Finalized, relayCacheSet.IsNodeError, time.Duration(relayCacheSet.AverageBlockTime), relayCacheSet.BlockHash)
+	if !relayCacheSet.IsNodeError {
+		ttl = e.Policy.KeptFor(ttl, time.Duration(relayCacheSet.KeepFor))
+	}
 	var storeErr error
 	if err := e.Store.SetEntry(ctx, cacheKey, &cacheValue, ttl); err != nil {
 		utils.FormatWarning("failed storing cache entry", err, utils.LogAttr("cacheKey", cacheKey))

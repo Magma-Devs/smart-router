@@ -69,14 +69,17 @@ func (g *GRPCDirectRPCConnection) invokeTransaction(ctx context.Context, method 
 	protocols.SetHTTP2(true)
 	protocols.SetUnencryptedHTTP2(true)
 	transport := &http.Transport{
-		Protocols:          protocols,
-		Proxy:              http.ProxyFromEnvironment,
+		Protocols: protocols,
+		Proxy:     http.ProxyFromEnvironment,
+		// The dial is the transport's own, reported to the url's observer (rpc_endpoint_connection*).
+		DialContext:        common.ObservedDial((&net.Dialer{}).DialContext),
 		TLSClientConfig:    g.nodeUrl.AuthConfig.TLSConfig(),
 		DisableCompression: true,
 	}
 	// Go 1.26's ClientConn sends exactly once, while the standard transport owns
 	// dialing, proxy CONNECT and TLS/mTLS negotiation. It is never pooled/replayed.
-	client, err := transport.NewClientConn(ctx, target.Scheme, addr)
+	// The context only opens the connection, so the observer's trace is on it alone.
+	client, err := transport.NewClientConn(common.WithHTTPConnTrace(ctx, g.observer, secure), target.Scheme, addr)
 	if err != nil {
 		return nil, common.NewGRPCCallUndeliveredError(err, g.nodeUrl.Url)
 	}
