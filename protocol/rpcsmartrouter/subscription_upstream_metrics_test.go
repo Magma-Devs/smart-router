@@ -408,7 +408,7 @@ func TestUpstreamSubscriptionMetrics_GRPCARefusedStreamMovesItsCount(t *testing.
 
 // upstreamCountRecorder records each change upstreamSubscriptionCount makes to the gauge.
 type upstreamCountRecorder struct {
-	metrics.NoOpConsumerMetrics
+	metrics.NoOpMetrics
 	changes []string
 }
 

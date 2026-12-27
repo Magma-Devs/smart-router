@@ -59,8 +59,8 @@ func newGRPCRelayHarness(t *testing.T, address string) *directRelayHarness {
 		rpcss: &RPCSmartRouterServer{
 			listenEndpoint: &routersession.RPCEndpoint{ChainID: "GRPCTEST", ApiInterface: "grpc"},
 		},
-		session: &routersession.SingleConsumerSession{
-			Parent: &routersession.ConsumerSessionsWithProvider{
+		session: &routersession.SingleSession{
+			Parent: &routersession.ProviderSessions{
 				PublicAddress: "grpc-node-under-test",
 				PairingEpoch:  100,
 				Endpoints:     []*routersession.Endpoint{endpoint},

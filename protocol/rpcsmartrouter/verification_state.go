@@ -230,7 +230,7 @@ func (rpsr *RPCSmartRouter) verificationDebugState() map[string]any {
 		chain := verificationDebugChain{Chain: inputs.rpcEndpoint.ChainID, ApiInterface: inputs.rpcEndpoint.ApiInterface, Dark: dark, Providers: []verificationDebugProvider{}}
 		for _, tier := range []struct {
 			tier     reverifyTier
-			sessions map[uint64]*routersession.ConsumerSessionsWithProvider
+			sessions map[uint64]*routersession.ProviderSessions
 		}{
 			{reverifyTierStatic, rpsr.providerSessions[chainKey]},
 			{reverifyTierBackup, rpsr.backupProviderSessions[chainKey]},

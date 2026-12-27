@@ -152,10 +152,11 @@ func TestLeftRotationForAnother(t *testing.T) {
 					cascade.endpoints.heldOffForSubscriptions = named(scenario.heldOffForSubscriptions)
 				}
 				if scenario.refusing != nil {
-					cascade.endpoints.refusing = named(scenario.refusing)
+					refusing := named(scenario.refusing)
+					cascade.endpoints.refusing = func(_ context.Context, url string) bool { return refusing(url) }
 				}
 
-				assert.Equal(t, scenario.want, cascade.endpoints.leftRotationForAnother(manager.url(scenario.url), ""))
+				assert.Equal(t, scenario.want, cascade.endpoints.leftRotationForAnother(manager.url(scenario.url), subscriptionFeed{}))
 			})
 		}
 	}
@@ -180,8 +181,8 @@ func TestURLsLeftRotation(t *testing.T) {
 
 			// live is each url a live subscription with clients is on, with the subscriptions'
 			// methods: the empty method, which every url may take.
-			subscribed := map[string]struct{}{"": {}}
-			live := map[string]map[string]struct{}{first: subscribed}
+			subscribed := map[subscriptionFeed]struct{}{{}: {}}
+			live := map[string]map[subscriptionFeed]struct{}{first: subscribed}
 			// endsAt is one probe cycle at at that ends every subscription of each url due, as the
 			// managers do: an end is counted against the url's wait once one is ended.
 			endsAt := func(at time.Time) []string {
@@ -213,9 +214,9 @@ func TestURLsLeftRotation(t *testing.T) {
 
 			// No live subscription on it at one cycle: the clock pauses, and runs again once a
 			// subscription is on it again, for twice the grace: it was ended once since it left.
-			live = map[string]map[string]struct{}{}
+			live = map[string]map[subscriptionFeed]struct{}{}
 			require.Empty(t, endsAt(out.Add(grace+time.Second)))
-			live = map[string]map[string]struct{}{first: subscribed}
+			live = map[string]map[subscriptionFeed]struct{}{first: subscribed}
 			again := out.Add(2 * grace)
 			require.Empty(t, endsAt(again), "the wait starts over once a subscription is on it again")
 			require.Empty(t, endsAt(again.Add(2*grace-time.Second)), "not within twice the grace")
@@ -235,10 +236,10 @@ func TestURLsLeftRotation(t *testing.T) {
 
 			// Seen back in rotation with no live subscription on it, it is forgotten all the same:
 			// out again, the wait is the grace.
-			live = map[string]map[string]struct{}{}
+			live = map[string]map[subscriptionFeed]struct{}{}
 			rank(map[string]int{})
 			require.Empty(t, endsAt(back.Add(5*grace)))
-			live = map[string]map[string]struct{}{first: subscribed}
+			live = map[string]map[subscriptionFeed]struct{}{first: subscribed}
 			rank(map[string]int{first: 2})
 			outAgain := back.Add(6 * grace)
 			require.Empty(t, endsAt(outAgain))
@@ -755,10 +756,10 @@ func TestProbeCycle_EndsTheClientsOfAWebSocketURLWhoseHTTPSSiblingLeftRotation(t
 	}
 	// Closed ports: an http connection is built without dialing, and nothing here relays.
 	firstHTTPS := endpoint("http://127.0.0.1:1")
-	require.NoError(t, f.csm.UpdateAllProviders(f.epoch, map[uint64]*routersession.ConsumerSessionsWithProvider{
-		0: routersession.NewConsumerSessionWithProvider("provider-a",
+	require.NoError(t, f.csm.UpdateAllProviders(f.epoch, map[uint64]*routersession.ProviderSessions{
+		0: routersession.NewProviderSessions("provider-a",
 			[]*routersession.Endpoint{firstHTTPS, endpoint(first.URL())}, 999999, f.epoch, int64(1)),
-		1: routersession.NewConsumerSessionWithProvider("provider-b",
+		1: routersession.NewProviderSessions("provider-b",
 			[]*routersession.Endpoint{endpoint("http://127.0.0.1:2"), endpoint(second.URL())}, 999999, f.epoch, int64(1)),
 	}, nil))
 

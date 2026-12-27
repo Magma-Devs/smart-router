@@ -564,9 +564,9 @@ func (m *mockWSGenericMessage) GetID() json.RawMessage              { return []b
 
 // getTestMetricsManager returns a no-op metrics sink for the subscription managers.
 // The smart router's real metrics owner is SmartRouterMetricsManager; these tests only
-// need something that satisfies ConsumerMetricsManagerInf.
-func getTestMetricsManager() metrics.ConsumerMetricsManagerInf {
-	return metrics.NoOpConsumerMetrics{}
+// need something that satisfies MetricsManagerInf.
+func getTestMetricsManager() metrics.MetricsManagerInf {
+	return metrics.NoOpMetrics{}
 }
 
 // TestNewDirectWSSubscriptionManager tests the constructor

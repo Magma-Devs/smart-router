@@ -14,14 +14,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// stubStaticSessions builds canned ConsumerSessionsWithProvider for the given
+// stubStaticSessions builds canned ProviderSessions for the given
 // configured providers without opening real connections — a stand-in for the
 // per-chain convertProvidersToSessions closure (a func field on
 // chainReverifyInputs), which would otherwise dial DirectRPCConnections.
-func stubStaticSessions(list []*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ConsumerSessionsWithProvider {
-	out := make(map[uint64]*routersession.ConsumerSessionsWithProvider, len(list))
+func stubStaticSessions(list []*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ProviderSessions {
+	out := make(map[uint64]*routersession.ProviderSessions, len(list))
 	for i, p := range list {
-		s := routersession.NewConsumerSessionWithProvider(
+		s := routersession.NewProviderSessions(
 			p.Name,
 			[]*routersession.Endpoint{{NetworkAddress: p.Name + ":80", Enabled: true}},
 			999999, uint64(1), int64(1),
@@ -53,12 +53,12 @@ func TestRebuildPairingFromConfig_ReadmitsDemotedProvider(t *testing.T) {
 	p1, p2, p3 := mkProvider("simprovider1"), mkProvider("simprovider2"), mkProvider("simprovider3")
 
 	rpsr := &RPCSmartRouter{
-		sessionManagers: map[string]*routersession.ConsumerSessionManager{
-			chainKey: routersession.NewConsumerSessionManager(
+		sessionManagers: map[string]*routersession.SessionManager{
+			chainKey: routersession.NewSessionManager(
 				rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage()),
 		},
-		providerSessions:       make(map[string]map[uint64]*routersession.ConsumerSessionsWithProvider),
-		backupProviderSessions: make(map[string]map[uint64]*routersession.ConsumerSessionsWithProvider),
+		providerSessions:       make(map[string]map[uint64]*routersession.ProviderSessions),
+		backupProviderSessions: make(map[string]map[uint64]*routersession.ProviderSessions),
 		failedStaticProviders:  make(map[string][]*routersession.RPCStaticProviderEndpoint),
 		reverifyInputs:         make(map[string]*chainReverifyInputs),
 		rpcServers:             make(map[string]*RPCSmartRouterServer),

@@ -80,13 +80,12 @@ import (
 // [4] A write's own reply is built where the write is judged (rpcsmartrouter's writeOutcomeReply)
 // and forwarded as an answer; this row is the listener's fallback for one that reaches it bare.
 // [5] A block of every provider the request could be sent to is no refused request: Part I R-C and
-// R-Q read it as a provider that cannot be asked, PROVIDER_UNAVAILABLE, not_sent on a write (Part I,
-// "lava-providers-block blocks every provider the request could be sent to ... PROVIDER_UNAVAILABLE
-// (not_sent on a write)"). A write gets the router's 200 not-sent write reply, which the write path
-// builds with this code; a read gets this row's reply, at the status the pin's PROVIDER_UNAVAILABLE
-// gets, [3]: R-C names no status for it, and its list of statuses (400, 405, 429, 503, 504, 502, 500)
-// has no row for it. REST answers the block with 400 REQUEST_REFUSED instead: that is #919's merged
-// behaviour (ticket 5255), not one of the questions Avi decided on it, and it differs from R-C.
+// R-Q read it as a provider that cannot be asked, PROVIDER_UNAVAILABLE, not_sent on a write. A write
+// gets the router's 200 not-sent write reply, which the write path builds with this code; a read gets
+// this row's reply, at the status the pin's PROVIDER_UNAVAILABLE gets, [3]: R-C names no status for
+// it, and its list of statuses (400, 405, 429, 503, 504, 502, 500) has no row for it. REST answers the
+// block with 400 REQUEST_REFUSED instead: that is #919's merged behaviour (ticket 5255), not
+// one of the questions Avi decided on it, and it differs from R-C.
 //
 // Every other reply of the router's own, one that answers a request it relayed, answers each
 // request of a batch that has an id, under that id, in the batch's order (jsonRPCReplyTo). A
@@ -300,17 +299,17 @@ func wholeRequestID(requestBody []byte) json.RawMessage {
 // failed with err, over POST and in a WebSocket frame (failedRelayShape.routerReply): a refusal of the
 // request (jsonRPCRefusal), a node's answer forwarded as it came, or the router's own reply
 // (jsonRPCRouterReplyFor).
-func jsonRPCFailedRelayReply(relayResult *common.RelayResult, err error, guid string, requestBody []byte, frame bool, logger *metrics.RPCConsumerLogs) failedRelayReply {
+func jsonRPCFailedRelayReply(relayResult *common.RelayResult, err error, guid string, requestBody []byte, frame bool, logger *metrics.RPCLogs) failedRelayReply {
 	return jsonRPCFailedRelayReplyOf(relayResult, err, guid, requestBody, false, frame, logger)
 }
 
 // tendermintURIFailedRelayReply is jsonRPCFailedRelayReply for a Tendermint GET, which has no body
 // and no id: each reply of the router's own carries "id": -1.
-func tendermintURIFailedRelayReply(relayResult *common.RelayResult, err error, guid string, _ []byte, _ bool, logger *metrics.RPCConsumerLogs) failedRelayReply {
+func tendermintURIFailedRelayReply(relayResult *common.RelayResult, err error, guid string, _ []byte, _ bool, logger *metrics.RPCLogs) failedRelayReply {
 	return jsonRPCFailedRelayReplyOf(relayResult, err, guid, nil, true, false, logger)
 }
 
-func jsonRPCFailedRelayReplyOf(relayResult *common.RelayResult, err error, guid string, requestBody []byte, uri, frame bool, logger *metrics.RPCConsumerLogs) failedRelayReply {
+func jsonRPCFailedRelayReplyOf(relayResult *common.RelayResult, err error, guid string, requestBody []byte, uri, frame bool, logger *metrics.RPCLogs) failedRelayReply {
 	refusal, refused := jsonRPCRefusalFor(relayResult, err)
 	if !refused && logger != nil {
 		// The router's log line for the failure, under the request's guid: the reply names none of err.
@@ -525,8 +524,8 @@ const everyProviderThrottledMessage = "Every provider asked is rate-limiting req
 //     5), whose clients read the error object;
 //   - the relay's verdict that every provider asked refused the request for rate, when none sent back
 //     an answer to forward (RelayProcessor's buildFailureResult puts 429 on such a result: a 429 on a
-//     WebSocket handshake), keeps its 429, as a forwarded 429 does (Part I client contract, "A 429,
-//     401, 402 or 403 with Lava-Provider-Address"), with NO_PROVIDER_ANSWER beside it: the router's
+//     WebSocket handshake), keeps its 429, as a forwarded 429 does (Part I client contract: a 429,
+//     401, 402 or 403 with Router-Provider-Address), with NO_PROVIDER_ANSWER beside it: the router's
 //     own 429 code, CLIENT_RATE_LIMITED, is for its own per-client limit alone (decided 22 Oct, Q30);
 //   - a router-providers-block that excludes every provider the request could be sent to is
 //     PROVIDER_UNAVAILABLE (table note [5]), where REST refuses it.
@@ -561,7 +560,7 @@ func everyProviderThrottled(relayResult *common.RelayResult) bool {
 // jsonRPCListenerOptions puts the router's own reply on what the web framework refuses before any
 // JSON-RPC or Tendermint RPC route runs, and on an error a route returns (the 405 of a method the
 // listener does not serve): jsonRPCFrameworkErrorHandler.
-func jsonRPCListenerOptions(cmdFlags common.ConsumerCmdFlags, chainID string) listenerAppOption {
+func jsonRPCListenerOptions(cmdFlags common.CmdFlags, chainID string) listenerAppOption {
 	return listenerAppOption{
 		configure: func(config *fiber.Config) {
 			config.ErrorHandler = jsonRPCFrameworkErrorHandler(cmdFlags, chainID)
@@ -605,7 +604,7 @@ func refuseOtherFaviconMethodsJSONRPC(app *fiber.App) {
 //   - Any other 4xx the framework gives: its status, REQUEST_REFUSED; the sentence says the router
 //     could not read the request only for a 400.
 //   - Anything else: ROUTER_FAULT, at the framework's 5xx or 500.
-func jsonRPCFrameworkErrorHandler(cmdFlags common.ConsumerCmdFlags, chainID string) fiber.ErrorHandler {
+func jsonRPCFrameworkErrorHandler(cmdFlags common.CmdFlags, chainID string) fiber.ErrorHandler {
 	return func(fiberCtx *fiber.Ctx, err error) error {
 		guid := strconv.FormatUint(utils.GenerateUniqueIdentifier(), 10)
 		reply := jsonRPCFrameworkErrorReply(fiberCtx, err)
@@ -689,7 +688,7 @@ func sendJSONRPCRouterReply(fiberCtx *fiber.Ctx, guid string, reply jsonRPCRoute
 // not know (PROPFIND, a misspelled verb), which the framework answers with a plain-text 400 before any
 // middleware or route runs: Allow names the methods the listener serves, with REQUEST_REFUSED,
 // Router-Guid and the CORS headers. No provider is asked.
-func refuseUnknownMethodsJSONRPC(app *fiber.App, cmdFlags common.ConsumerCmdFlags, chainID string, allow []string) {
+func refuseUnknownMethodsJSONRPC(app *fiber.App, cmdFlags common.CmdFlags, chainID string, allow []string) {
 	known := make(map[string]struct{}, len(app.Config().RequestMethods))
 	for _, method := range app.Config().RequestMethods {
 		known[method] = struct{}{}

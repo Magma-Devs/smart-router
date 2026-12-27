@@ -166,11 +166,27 @@ type RelayResponse struct {
 	RelayResult common.RelayResult
 	Err         error
 
+	// AnswerInsideError, on a response that failed with Err, is the node's answer that Err's JSON-RPC
+	// 5xx carries, when its sender counts that body as the same reply inside a 2xx: an answer about the
+	// request or the data it names (rpcsmartrouter's servedAnswerInsideStatusError).
+	// The relay reads Err, so the retry and the client's reply are the 5xx's. The node-error metric and
+	// the router's tally count the answer as they count the same reply inside a 2xx (handleResponse).
+	// nil for any other response.
+	AnswerInsideError *AnswerInsideError
+
 	// answerRing and answerSeq name this answer's entry on the debug answer record (relay_answers.go),
 	// set by SetResponse before the answer is queued, so handleResponse can add its verdict. nil
 	// when nothing recorded it.
 	answerRing *relayAnswerRing
 	answerSeq  uint64
+}
+
+// AnswerInsideError is a node's answer inside a JSON-RPC 5xx, as the same reply inside a 2xx reads
+// (RelayResponse.AnswerInsideError): Result has the 2xx's status and the verdict's flags, and Verdict is
+// the sender's classification of the body.
+type AnswerInsideError struct {
+	Result  common.RelayResult
+	Verdict *common.RouterError
 }
 
 // TODO: there's no need to save error twice and provider info twice, this can just be a RelayResponse

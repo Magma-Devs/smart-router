@@ -85,10 +85,10 @@ func newAddonRelayTestServer(t *testing.T, chainParser chainlib.ChainParser, ups
 
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC}
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, rpcEndpoint.ChainID)
-	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	csm := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 
 	hits := make([]int64, len(upstreams))
-	primaries := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	primaries := map[uint64]*routersession.ProviderSessions{}
 	for i, upstreamCfg := range upstreams {
 		counter := &hits[i]
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -104,17 +104,17 @@ func newAddonRelayTestServer(t *testing.T, chainParser chainlib.ChainParser, ups
 			addons[addon] = struct{}{}
 		}
 		endpoint := &routersession.Endpoint{NetworkAddress: upstream.URL, Enabled: true, Addons: addons, DirectConnections: []routersession.DirectRPCConnection{connection}}
-		provider := routersession.NewConsumerSessionWithProvider(upstreamCfg.name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+		provider := routersession.NewProviderSessions(upstreamCfg.name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
 		primaries[uint64(i)] = provider
 		seedEndpointTip(rpcEndpoint.ChainID, rpcEndpoint.ApiInterface, upstream.URL, upstreamCfg.tip)
 	}
-	require.NoError(t, csm.UpdateAllProviders(1, primaries, map[uint64]*routersession.ConsumerSessionsWithProvider{}))
+	require.NoError(t, csm.UpdateAllProviders(1, primaries, map[uint64]*routersession.ProviderSessions{}))
 
 	chainState := chainstate.New(rpcEndpoint.ChainID, chainstate.DefaultConfig(12*time.Second))
 	chainState.SetLatestBlock(addonRelayChainTip)
 
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	return hits, &RPCSmartRouterServer{
 		listenEndpoint:     rpcEndpoint,

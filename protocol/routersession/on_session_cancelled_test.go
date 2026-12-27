@@ -13,12 +13,12 @@ import (
 // structural rather than correlated with node quality. OnSessionCancelled is the release
 // path that does the bookkeeping without the blame.
 
-func newCancellableTestSession(t *testing.T, address string) (*ConsumerSessionManager, *ConsumerSessionsWithProvider, *SingleConsumerSession, *UsedProviders, RouterKey) {
+func newCancellableTestSession(t *testing.T, address string) (*SessionManager, *ProviderSessions, *SingleSession, *UsedProviders, RouterKey) {
 	t.Helper()
 
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	usedProviders := NewUsedProviders(nil)
-	parent := &ConsumerSessionsWithProvider{
+	parent := &ProviderSessions{
 		PublicAddress:    address,
 		MaxComputeUnits:  100,
 		UsedComputeUnits: 10,
@@ -26,7 +26,7 @@ func newCancellableTestSession(t *testing.T, address string) (*ConsumerSessionMa
 		// reaches it, but the contrast test below exercises the failure path too.
 		Endpoints: []*Endpoint{{NetworkAddress: "http://" + address + ":8545"}},
 	}
-	session := &SingleConsumerSession{Parent: parent}
+	session := &SingleSession{Parent: parent}
 
 	blocked, ok := session.TryUseSession()
 	require.False(t, blocked)
@@ -34,7 +34,7 @@ func newCancellableTestSession(t *testing.T, address string) (*ConsumerSessionMa
 
 	routerKey := NewRouterKey(nil)
 	require.NoError(t, session.SetUsageForSession(10, nil, usedProviders, routerKey))
-	usedProviders.AddUsed(ConsumerSessionsMap{address: &SessionInfo{Session: session}}, nil)
+	usedProviders.AddUsed(SessionsMap{address: &SessionInfo{Session: session}}, nil)
 
 	return csm, parent, session, usedProviders, routerKey
 }

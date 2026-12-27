@@ -19,7 +19,7 @@ import (
 
 // methodGapGet asks GetSessions for one session of method on the root collection, with the request's
 // stickiness, selected provider and options.
-func methodGapGet(t *testing.T, csm *ConsumerSessionManager, method, stickiness, selected string, opts GetSessionsOptions) (ConsumerSessionsMap, error) {
+func methodGapGet(t *testing.T, csm *SessionManager, method, stickiness, selected string, opts GetSessionsOptions) (SessionsMap, error) {
 	t.Helper()
 	root := ""
 	opts.InternalPath = &root
@@ -34,7 +34,7 @@ func methodGapGet(t *testing.T, csm *ConsumerSessionManager, method, stickiness,
 func TestMethodGap_AStickySessionKeepsTheProviderThatHoldsItsFilter(t *testing.T) {
 	filters := urlPickProvider("filters", methodsEndpoint(t, "http://127.0.0.1:1", "", "eth_newFilter", "eth_getFilterChanges"))
 	catchAll := urlPickProvider("catchall", methodsEndpoint(t, "http://127.0.0.1:2", ""))
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{filters, catchAll}, nil)
+	csm := lcCSM(t, []*ProviderSessions{filters, catchAll}, nil)
 	csm.stickySessions.Set("session", &StickySession{Provider: "filters", Epoch: csm.atomicReadCurrentEpoch()})
 
 	sessions, err := methodGapGet(t, csm, "eth_blockNumber", "session", "", GetSessionsOptions{})
@@ -56,7 +56,7 @@ func TestMethodGap_AStickySessionKeepsTheProviderThatHoldsItsFilter(t *testing.T
 func TestMethodGap_AFleetClaimStaysWhileAMethodItsProviderLacksIsServedElsewhere(t *testing.T) {
 	catchAll := urlPickProvider("catchall", methodsEndpoint(t, "http://127.0.0.1:1", ""))
 	callOnly := urlPickProvider("callonly", methodsEndpoint(t, "http://127.0.0.1:2", "", "eth_call"))
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{catchAll, callOnly}, nil)
+	csm := lcCSM(t, []*ProviderSessions{catchAll, callOnly}, nil)
 	store := newFakeSharedSticky()
 	csm.SetSharedStickyStore(store, 15*time.Minute)
 	key := csm.rpcEndpoint.ChainID + "|" + csm.rpcEndpoint.ApiInterface + "|" + StickyServiceScope("", nil) + "|" + StickyIDDigest("session")
@@ -80,7 +80,7 @@ func TestMethodGap_AFleetClaimStaysWhileAMethodItsProviderLacksIsServedElsewhere
 func TestMethodGap_AnAllowRetrySelectionOfAProviderWithNoUrlForTheMethodFailsOver(t *testing.T) {
 	catchAll := urlPickProvider("catchall", methodsEndpoint(t, "http://127.0.0.1:1", ""))
 	callOnly := urlPickProvider("callonly", methodsEndpoint(t, "http://127.0.0.1:2", "", "eth_call"))
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{catchAll, callOnly}, nil)
+	csm := lcCSM(t, []*ProviderSessions{catchAll, callOnly}, nil)
 
 	sessions, err := methodGapGet(t, csm, "eth_getBalance", "", "callonly", GetSessionsOptions{SelectedProviderMayFailOver: true})
 	require.NoError(t, err)
@@ -100,7 +100,7 @@ func TestMethodGap_ABackupWithNoUrlForTheMethodIsNotACandidate(t *testing.T) {
 	primary := urlPickProvider("primary", methodsEndpoint(t, "http://127.0.0.1:1", ""))
 	callBackup := urlPickProvider("callbackup", methodsEndpoint(t, "http://127.0.0.1:2", "", "eth_call"))
 	plainBackup := urlPickProvider("plainbackup", methodsEndpoint(t, "http://127.0.0.1:3", ""))
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{primary}, []*ConsumerSessionsWithProvider{callBackup, plainBackup})
+	csm := lcCSM(t, []*ProviderSessions{primary}, []*ProviderSessions{callBackup, plainBackup})
 	ctx := context.Background()
 
 	csm.lock.RLock()
@@ -120,7 +120,7 @@ func TestMethodGap_TheCapacityGuardCountsOnlyPrimariesWithAUrlForTheMethod(t *te
 	catchAll := urlPickProvider("catchall", methodsEndpoint(t, "http://127.0.0.1:1", ""))
 	callOnly := urlPickProvider("callonly", methodsEndpoint(t, "http://127.0.0.1:2", "", "eth_call"))
 	callOnly.GroupLabel = "eu"
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{catchAll, callOnly}, nil)
+	csm := lcCSM(t, []*ProviderSessions{catchAll, callOnly}, nil)
 	ctx := context.Background()
 
 	providers, groups := csm.ProviderAndGroupCountsForRequest("", nil, "eth_getBalance", ctx)
@@ -144,7 +144,7 @@ func TestMethodGap_ProvidersLackingAUrlForTheMethodAreCountedByGroup(t *testing.
 	labelled := urlPickProvider("labelled", methodsEndpoint(t, "http://127.0.0.1:3", "", "eth_call"))
 	labelled.GroupLabel = "eu"
 	callBackup := urlPickProvider("callbackup", methodsEndpoint(t, "http://127.0.0.1:4", "", "eth_call"))
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{catchAll, unlabelled, labelled}, []*ConsumerSessionsWithProvider{callBackup})
+	csm := lcCSM(t, []*ProviderSessions{catchAll, unlabelled, labelled}, []*ProviderSessions{callBackup})
 	require.Equal(t, map[string][]string{common.DefaultProviderGroup: {"catchall", "unlabelled"}, "eu": {"labelled"}}, csm.ProviderGroupAssignments(),
 		"premise: the layout counts an unlabelled provider under the default group")
 
@@ -162,7 +162,7 @@ func TestMethodGap_ProvidersLackingAUrlForTheMethodAreCountedByGroup(t *testing.
 func TestMethodGap_APreferredProviderWithNoUrlForTheMethodIsNotPreferred(t *testing.T) {
 	catchAll := urlPickProvider("catchall", methodsEndpoint(t, "http://127.0.0.1:1", ""))
 	callOnly := urlPickProvider("callonly", methodsEndpoint(t, "http://127.0.0.1:2", "", "eth_call"))
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{catchAll, callOnly}, nil)
+	csm := lcCSM(t, []*ProviderSessions{catchAll, callOnly}, nil)
 	request := &ignoredProviders{providers: map[string]struct{}{}, preferredProvider: "callonly"}
 
 	csm.lock.RLock()
@@ -185,7 +185,7 @@ func TestMethodGap_AConfigWithoutListsIsJudgedAsBefore(t *testing.T) {
 	other := methodsEndpoint(t, "http://127.0.0.1:3", "")
 	other.Extensions = map[string]struct{}{"archive": {}}
 	second := urlPickProvider("second", other)
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{first, second}, nil)
+	csm := lcCSM(t, []*ProviderSessions{first, second}, nil)
 	switchOff(t, archive)
 	route := newRelayRoute(nil, "eth_getBalance")
 	require.False(t, first.methodURLsOut("", []string{"archive"}, route), "no list names the method, so no list put the archive url out")
@@ -225,7 +225,7 @@ func TestMethodGap_AWebsocketUrlDoesNotGiveItsProviderAUrlForAMethod(t *testing.
 	catchAll := urlPickProvider("catchall", methodsEndpoint(t, "http://127.0.0.1:3", ""))
 	require.True(t, callAndWS.lacksURLForMethod("", nil, newRelayRoute(nil, "eth_getBalance")))
 
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{callAndWS, catchAll}, nil)
+	csm := lcCSM(t, []*ProviderSessions{callAndWS, catchAll}, nil)
 	csm.stickySessions.Set("session", &StickySession{Provider: "callws", Epoch: csm.atomicReadCurrentEpoch()})
 	sessions, err := methodGapGet(t, csm, "eth_getBalance", "session", "", GetSessionsOptions{})
 	require.NoError(t, err)
@@ -237,9 +237,9 @@ func TestMethodGap_AWebsocketUrlDoesNotGiveItsProviderAUrlForAMethod(t *testing.
 
 // gapFleet is a pairing of a provider whose only url lists the filter methods, and three providers with
 // no list. A session pinned to "filters" has every other method served by one of the three.
-func gapFleet(t *testing.T) []*ConsumerSessionsWithProvider {
+func gapFleet(t *testing.T) []*ProviderSessions {
 	t.Helper()
-	providers := []*ConsumerSessionsWithProvider{
+	providers := []*ProviderSessions{
 		urlPickProvider("filters", methodsEndpoint(t, "http://127.0.0.1:1", "", "eth_newFilter", "eth_getFilterChanges")),
 	}
 	for i := 2; i <= 4; i++ {
@@ -249,7 +249,7 @@ func gapFleet(t *testing.T) []*ConsumerSessionsWithProvider {
 }
 
 // methodGapServedBy runs one GetSessions of method for the session and returns the provider that took it.
-func methodGapServedBy(t *testing.T, csm *ConsumerSessionManager, method, stickiness string) string {
+func methodGapServedBy(t *testing.T, csm *SessionManager, method, stickiness string) string {
 	t.Helper()
 	sessions, err := methodGapGet(t, csm, method, stickiness, "", GetSessionsOptions{})
 	require.NoError(t, err, method)
@@ -257,7 +257,7 @@ func methodGapServedBy(t *testing.T, csm *ConsumerSessionManager, method, sticki
 }
 
 // fleetClaimKey is the fake fleet store's key for the session's claim under scope.
-func fleetClaimKey(csm *ConsumerSessionManager, scope, stickiness string) string {
+func fleetClaimKey(csm *SessionManager, scope, stickiness string) string {
 	return csm.rpcEndpoint.ChainID + "|" + csm.rpcEndpoint.ApiInterface + "|" + scope + "|" + StickyIDDigest(stickiness)
 }
 
@@ -267,7 +267,7 @@ func fleetClaimKey(csm *ConsumerSessionManager, scope, stickiness string) string
 // With --shared-state the request was served as if it carried no sticky id, and the write was broadcast
 // to every provider that could take it.
 func TestMethodGap_AStickyWriteForAMethodItsProviderLacksGoesToOneNode(t *testing.T) {
-	write := func(t *testing.T, csm *ConsumerSessionManager) string {
+	write := func(t *testing.T, csm *SessionManager) string {
 		t.Helper()
 		root := ""
 		sessions, err := csm.GetSessions(context.Background(), 4, 10, NewUsedProviders(nil), spectypes.LATEST_BLOCK, "", nil, common.CONSISTENCY_SELECT_ALL_PROVIDERS, 0, "session", "",
@@ -313,7 +313,7 @@ func TestServedCollections_ListsTheRelayUrlsAddOnsAndExtensions(t *testing.T) {
 	debug.Addons = map[string]struct{}{"debug": {}, "trace": {}}
 	ws := methodsEndpoint(t, "ws://127.0.0.1:3", "")
 	ws.Addons = map[string]struct{}{"wsonly": {}}
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{urlPickProvider("p1", archive, ws), urlPickProvider("p2", debug)}, nil)
+	csm := lcCSM(t, []*ProviderSessions{urlPickProvider("p1", archive, ws), urlPickProvider("p2", debug)}, nil)
 
 	require.Equal(t, []ServedCollection{{Addon: "debug"}, {Addon: "trace"}, {Extensions: []string{"archive"}}}, csm.ServedCollections())
 }
