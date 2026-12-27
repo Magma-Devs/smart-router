@@ -309,17 +309,17 @@ func TestShouldPublish_ThrottledAcrossBothLocalPaths(t *testing.T) {
 // The cache read sits on the poll goroutine and the next tick is scheduled only after the cycle
 // returns, so its timeout is ADDED to the poll interval. Bounding it at a quarter of the interval
 // keeps a slow-but-reachable cache backend from costing more than the upstream request the gate
-// exists to avoid — on a 200ms-interval chain the flat 200ms ceiling would double the cycle time.
+// exists to avoid — at the shortest interval, 400ms, the flat 200ms ceiling is half the cycle.
 func TestPeerFetchBudget_NeverExceedsAQuarterOfTheInterval(t *testing.T) {
 	// Ethereum-ish: 12s blocks → 6s interval. The flat ceiling is already far below a quarter.
 	eth := newPeerGatedMonitor(t, 12*time.Second, &fakePeerStore{})
 	require.Equal(t, 6*time.Second, eth.flatPollInterval)
 	require.Equal(t, peerFetchTimeout, eth.peerFetchBudget(), "a slow chain keeps the flat ceiling")
 
-	// Solana-ish: 400ms blocks → 200ms interval, where the flat ceiling IS the whole interval.
+	// Solana-ish: 400ms blocks → the shortest interval, where the flat ceiling is half of it.
 	svm := newPeerGatedMonitor(t, 400*time.Millisecond, &fakePeerStore{})
-	require.Equal(t, 200*time.Millisecond, svm.flatPollInterval)
-	require.Equal(t, 50*time.Millisecond, svm.peerFetchBudget(), "a fast chain scales the budget down")
+	require.Equal(t, MinPollInterval, svm.flatPollInterval)
+	require.Equal(t, 100*time.Millisecond, svm.peerFetchBudget(), "a fast chain scales the budget down")
 	require.Less(t, svm.peerFetchBudget(), svm.flatPollInterval/2, "the gate can never dominate its own cycle")
 
 	// A monitor with no flat cadence (not a per-endpoint tracker) falls back to the ceiling.
