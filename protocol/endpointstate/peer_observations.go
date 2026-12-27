@@ -74,9 +74,9 @@ func (m *EndpointMonitor) noteGateError(endpointURL, op string) {
 // peerFetchBudget bounds the gate's cache read against THIS monitor's cadence: never more than a
 // quarter of the poll interval. The read sits on the poll goroutine, and the next tick is scheduled
 // only after the cycle returns, so its latency is ADDED to the interval rather than overlapped with
-// it. At the flat 200ms ceiling alone, a slow-but-reachable cache backend would double the cycle
-// time of a 200ms-interval chain — the gate would then cost more than the upstream request it
-// exists to avoid. A cache that cannot answer within a quarter of the cycle is one to poll past.
+// it. At the flat 200ms ceiling alone, a slow-but-reachable cache backend would add half again to
+// the cycle of a chain polled every MinPollInterval — the gate would then cost more than the
+// upstream request it exists to avoid. A cache that cannot answer within a quarter of the cycle is one to poll past.
 func (m *EndpointMonitor) peerFetchBudget() time.Duration {
 	if m.flatPollInterval <= 0 {
 		return peerFetchTimeout
