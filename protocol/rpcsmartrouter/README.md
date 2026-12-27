@@ -461,6 +461,7 @@ smartrouter config.yml --use-static-spec specs/
 ```bash
 --cache-be "127.0.0.1:7778"          # Enable caching
 --cache-max-entry-bytes 1048576      # Largest reply written to the cache (off by default)
+--cache-latest-block-share 0.5       # Keep an answer about the newest block for half a block (off by default)
 --additional-cache-metrics           # Record what the cache decided per request (off by default)
 --inflight-merge pod                 # One provider call for identical reads in flight together: pod, or store across router processes (off by default)
 --inflight-merge-wait 1s             # Longest a read waits for another request's answer
@@ -474,6 +475,15 @@ but not written to the cache, on either backend: encoding a multi-MB entry costs
 the cache more than its rare hits save. 1 MiB fits Solana `getBlock` replies (1.6–7 MB, hit about
 16% of the time). On ETH and Base, `eth_getBlockReceipts` replies run up to and past 1 MiB, so a
 cap that low there cuts those entries; size the cap per chain from `smartrouter_cache_entry_bytes`.
+
+`--cache-latest-block-share` is how long an answer about the newest block is kept, as a share of the
+chain's block time from 0 to 1. Such an answer is filed under the newest block the router knows, so
+a request that arrives after the router has seen a newer block never finds it; while the router has
+not, the share is the oldest the answer can be. Off (0), it is kept for an eighth of a block or the
+non-finalized floor, whichever is longer, and a client that polls once a second on a chain with
+six-second blocks is sent to a node nearly every time. Choose the share by how old an answer about
+the newest block the router's callers accept
+([docs/RESP-CACHE.md](../../docs/RESP-CACHE.md#answers-about-the-newest-block)).
 
 `--additional-cache-metrics` adds the series that say why a lookup was skipped, what a lookup found
 by kind of key, which looked-up requests another spelling of the same call would share a key with,
@@ -662,8 +672,11 @@ inlinable no-op call and nothing else.
 ### Extensions no node offers
 
 A caller asks for an extension, such as `archive`, with the `router-extension` request header
-(comma-separated for several). When no node on the router offers one it asked for, the request is
-still served, from a node without it, and the reply says so. So does the reply to a request that
+(comma-separated for several, in upper or lower case). `router-extension: none` asks for none: the
+router does not add `archive` to an old-block read, any node can answer it, and its answer is cached
+apart from the answers to requests without the header. When no node on the router offers an extension
+the caller asked for, the request is still served, from a node without it, and the reply says so. So
+does the reply to a request that
 holds a write, which takes no extension, named or added by the router: extensions describe the blocks
 a request reads, and a write reads none.
 

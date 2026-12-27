@@ -119,6 +119,9 @@ type RPCSmartRouterServer struct {
 
 	// Largest reply body tryCacheWriteResolved writes (--cache-max-entry-bytes); 0 = no cap.
 	cacheMaxEntryBytes int64
+	// Share of a block an answer filed under the newest block is kept for
+	// (--cache-latest-block-share); 0 = the chain's short lifetime.
+	cacheLatestBlockShare float64
 	// True with --additional-cache-metrics: the server records what the cache step decided for each
 	// request (cache_decisions.go). Set with cacheFlights by setAdditionalCacheMetrics.
 	additionalCacheMetrics bool
@@ -229,6 +232,7 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 	rpcss.secondaryCache = secondaryCache
 	rpcss.secondaryCacheTimeout = secondaryCacheTimeout
 	rpcss.cacheMaxEntryBytes = cacheMaxEntryBytes
+	rpcss.cacheLatestBlockShare = cmdFlags.CacheLatestBlockShare
 	rpcss.setAdditionalCacheMetrics(additionalCacheMetrics)
 	rpcss.setInflightMerge(cmdFlags.InflightMerge, cmdFlags.InflightMergeWait)
 	if listenEndpoint.ApiInterface == spectypes.APIInterfaceJsonRPC {
@@ -5002,8 +5006,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 					singleSession,
 					latestBlock, // latestServicedBlock
 					chainlib.GetComputeUnits(protocolMessage), // specComputeUnits
-					relayLatency, // currentLatency
-					singleSession.CalculateExpectedLatency(relayTimeout), // expectedLatency
+					relayLatency,        // currentLatency
 					syncGap,             // Real syncGap (detect lagging endpoints)
 					numSessions,         // numOfEndpoints (int)
 					uint64(numSessions), // providersCount (uint64)
@@ -6767,7 +6770,7 @@ func unverifiedURL(endpoint *routersession.Endpoint) bool {
 // - Quorum is enabled (quorum requires fresh endpoint validation)
 // - Request is stateful or node-bound, or its GraphQL field, gRPC method or REST path is on a never-cache list (cacheExclusionReason)
 // - Request carries router-force-cache-refresh, which neither reads nor writes the cache
-// - Request is pinned to a node by router-select-provider or router-stickiness (nodePinDirective)
+// - Request chose its node with router-select-provider, router-stickiness or router-providers-block (nodeSteeringDirective)
 // - Response is a node error, or a batch with a failed element (HasFailedBatchElement)
 // - Response body is larger than cacheMaxEntryBytes (--cache-max-entry-bytes)
 // - Requested block is NOT_APPLICABLE
@@ -6866,7 +6869,8 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 // cacheWrite is what decideCacheWrite decided to store for one reply.
 type cacheWrite struct {
 	// set is the entry as the backend takes it. Its Response is a snapshot private to the write
-	// (cacheWriteReplySnapshot), and its KeepFor is set by the write itself.
+	// (cacheWriteReplySnapshot). Its KeepFor is the hold of an answer filed under the newest block
+	// (latestAnswerHold); a block trace's own hold (byHashKeepFor) is set by the write itself.
 	set *pairingtypes.RelayCacheSet
 	// byHash is identityKeyed's answer for the request.
 	byHash bool
@@ -6907,16 +6911,16 @@ func (rpcss *RPCSmartRouterServer) decideCacheWrite(
 		return cacheWrite{}, common.CacheWriteSkipForceRefresh
 	}
 
-	// A pinned request is answered by the node it is pinned to, never from the cache, and its
-	// answer stays with it: it is one node's view, which the caller asked for, not the chain's
-	// (MAG-5249; nodePinDirective). An exclusion list is not a pin and its answer is written.
-	if pin := nodePinDirective(protocolMessage); pin != "" {
-		utils.FormatDebug("cache write skipped: the request is pinned to a node",
+	// A request that chose its node is answered by a node the caller allows, never from the cache,
+	// and its answer stays with it: it is that node's view, which the caller asked for, not the
+	// chain's (MAG-5249, MAG-6688; nodeSteeringDirective).
+	if directive := nodeSteeringDirective(protocolMessage); directive != "" {
+		utils.FormatDebug("cache write skipped: the caller chose the node",
 			utils.LogAttr("api", protocolMessage.GetApi().Name),
-			utils.LogAttr("directive", pin),
+			utils.LogAttr("directive", directive),
 			utils.LogAttr("GUID", ctx),
 		)
-		return cacheWrite{}, common.CacheWriteSkipNodePin
+		return cacheWrite{}, nodeSteeringWriteSkip(directive)
 	}
 
 	// Skip if this is a node error
@@ -7132,6 +7136,8 @@ func (rpcss *RPCSmartRouterServer) decideCacheWrite(
 	// backfill is filed under the block its entry was found at, and the newest block needs a
 	// known tip and an answer that is not older than it.
 	requestedBlockForCache := key.block
+	// How long an answer filed under the newest block is kept: zero keeps the chain's short lifetime.
+	var latestHold time.Duration
 	switch {
 	case byHash:
 		// An answer identified by the object it names lives under one constant key on
@@ -7174,6 +7180,10 @@ func (rpcss *RPCSmartRouterServer) decideCacheWrite(
 			)
 			return cacheWrite{}, common.CacheWriteSkipOlderThanTip
 		}
+		// Only here: this answer came from a node a moment ago and is filed under the tip the
+		// request was parsed at. A copy written back from the secondary tier has an age this
+		// router does not know, and a numbered block names a block that can still change.
+		latestHold = latestAnswerHold(rpcss.cacheLatestBlockShare, averageBlockTime)
 	}
 
 	// EARLIEST (-3), PENDING (-4), SAFE (-5) and FINALIZED (-6) are never resolved to a
@@ -7252,6 +7262,7 @@ func (rpcss *RPCSmartRouterServer) decideCacheWrite(
 			// and the response path keeps mutating relayResult, so reading a field off it there
 			// would be a cross-goroutine read of live state.
 			StatusCode: statusCode,
+			KeepFor:    int64(latestHold),
 		},
 		byHash:               byHash,
 		requestedBlock:       requestedBlock,
@@ -7502,7 +7513,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 		} else if directive := nodeSteeringDirective(protocolMessage); directive != "" {
 			rpcss.cacheLookupBypassed(ctx, &cacheReport, protocolMessage, common.CacheBypassNodeSteering)
 			// The caller chose the node that answers, and a cached answer may be any node's
-			// (MAG-3520, MAG-3864). The chosen node's answer is still written to the cache.
+			// (MAG-3520, MAG-3864). The answer is not written either (tryCacheWriteResolved).
 			utils.FormatDebug("Cache bypassed due to a node-steering directive",
 				utils.LogAttr("GUID", ctx),
 				utils.LogAttr("cacheActive", true),
@@ -8334,17 +8345,14 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 // attemptClocks returns a direct relay's window and its attempt budget, how long one attempt may
 // live.
 //
-// The window is chainlib.GetRelayTimeout's, as it always was on the send path. The session's
-// expected latency (CalculateExpectedLatency, half the window) and the gRPC reflection pre-check in
-// relayInnerDirect read it.
+// The window is chainlib.GetRelayTimeout's. The gRPC reflection pre-check in relayInnerDirect reads it.
 //
 // The attempt budget is the processing budget from GetProcessingTimeout, the one the state machine
 // runs on, except for a copy of a write. That copy gets common.WriteCopyBudget, computed from the
 // state machine's window and that budget, so a silent node no longer holds the caller for the whole
 // processing budget (MAG-4067). The state machine's window is GetProcessingTimeout's, not the one
 // above: it pins Sui's gRPC ExecuteTransaction at 80s, so those copies keep 80s instead of the
-// floor. The pin reaches nothing else here: a Sui execute's latency is scored, and its pre-check
-// bounded, by the same window as before.
+// floor. The pin reaches nothing else here: a Sui execute's pre-check is bounded by the window.
 //
 // A copy that never answers ends at its attempt budget plus the url's own timeout
 // (LowerContextTimeoutWithDuration), counted from after any gRPC reflection pre-check.
@@ -8393,18 +8401,18 @@ func (rpcss *RPCSmartRouterServer) getExtensionsFromDirectiveHeaders(directiveHe
 	extensionsStr, ok := directiveHeaders[common.EXTENSION_OVERRIDE_HEADER_NAME]
 	if ok {
 		utils.FormatTrace("[Archive Debug] Found extension override header", utils.LogAttr("extensionsStr", extensionsStr))
-		extensions := strings.Split(extensionsStr, ",")
-		var unknownErr error
-		_, extensions, unknownErr = rpcss.chainParser.SeparateAddonsExtensions(context.Background(), extensions)
+		if common.AsksForNoExtensions(extensionsStr) {
+			// The request goes out without the extensions the router would add. Read before the
+			// spec's names, which "none" is not one of (MAG-6713).
+			return extensionslib.ExtensionInfo{LatestBlock: rpcss.getLatestBlockAllowStale(), ExtensionOverride: []string{}}
+		}
+		_, extensions, unknownErr := rpcss.chainParser.SeparateAddonsExtensions(context.Background(), common.RequestedExtensionNames(extensionsStr))
 		if unknownErr != nil {
 			// The relay goes on without the name: say which one was dropped (MAG-5731).
 			utils.FormatDebugErr("ignoring an extension override name this spec does not define", unknownErr)
 		}
 		utils.FormatTrace("[Archive Debug] Processed extensions", utils.LogAttr("extensions", extensions))
-		if len(extensions) == 1 && extensions[0] == "none" {
-			// none eliminates existing extensions
-			return extensionslib.ExtensionInfo{LatestBlock: rpcss.getLatestBlockAllowStale(), ExtensionOverride: []string{}}
-		} else if len(extensions) > 0 {
+		if len(extensions) > 0 {
 			// All extensions from headers use AdditionalExtensions (consistent behavior)
 			utils.FormatTrace("[Archive Debug] Using AdditionalExtensions for all header extensions", utils.LogAttr("extensions", extensions))
 			return extensionslib.ExtensionInfo{LatestBlock: rpcss.getLatestBlockAllowStale(), AdditionalExtensions: extensions}

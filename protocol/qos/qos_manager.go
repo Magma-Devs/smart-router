@@ -2,7 +2,6 @@ package qos
 
 import (
 	"sync"
-	"time"
 
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 )
@@ -71,12 +70,10 @@ func (qm *QoSManager) DegradeAvailability(epoch uint64, sessionId int64) {
 	})
 }
 
-func (qosManager *QoSManager) CalculateQoS(epoch uint64, sessionId int64, providerAddress string, latency, expectedLatency time.Duration, blockHeightDiff int64, numOfProviders int, servicersToCount int64) {
+func (qosManager *QoSManager) CalculateQoS(epoch uint64, sessionId int64, providerAddress string, blockHeightDiff int64, numOfProviders int, servicersToCount int64) {
 	qosManager.mutate(&QoSMutatorRelaySuccess{
 		QoSMutatorBase:   qosManager.createQoSMutatorBase(epoch, sessionId),
 		providerAddress:  providerAddress,
-		latency:          latency,
-		expectedLatency:  expectedLatency,
 		blockHeightDiff:  blockHeightDiff,
 		numOfProviders:   numOfProviders,
 		servicersToCount: servicersToCount,
