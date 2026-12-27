@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -175,13 +174,11 @@ func TestReadHTTPResponseBody_AFailedReplyInflatesWithinTheBound(t *testing.T) {
 	})
 }
 
-// A reply under a status below 400 in a lone gzip is inflated within
-// maxInflatedReplyBytes, the size the router takes of a gRPC message. Past the bound it is not
-// read, as a stream that does not inflate is not, and the inflate stops there. The test lowers the
-// bound through SwapInflatedReplyBoundForTest, so it inflates kilobytes, not 512 MiB.
+// A reply under a status below 400 in a lone gzip is inflated within maxInflatedReplyBytes. Past the
+// bound it is not read, as a stream that does not inflate is not, and the inflate stops there. The
+// test lowers the bound through SwapInflatedReplyBoundForTest, so it inflates kilobytes, not 128 MiB.
 func TestReadHTTPResponseBody_AReplyBelow400InflatesWithinItsBound(t *testing.T) {
-	require.Equal(t, common.GRPCMaxCallRecvMsgSize, inflatedReplyBound(), "the bound in force is the gRPC message size")
-	require.Equal(t, 512<<20, maxInflatedReplyBytes)
+	require.Equal(t, 128<<20, inflatedReplyBound(), "the bound in force without a test's override")
 
 	const bound = 64 << 10
 	t.Cleanup(SwapInflatedReplyBoundForTest(bound))

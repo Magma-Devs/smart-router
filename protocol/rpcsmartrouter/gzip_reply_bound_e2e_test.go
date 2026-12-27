@@ -20,7 +20,7 @@ import (
 )
 
 // gzipReplyBoundForTest is the bound the tests here inflate a reply under a status below 400 within,
-// in place of the router's 512 MiB (routersession.SwapInflatedReplyBoundForTest).
+// in place of the router's 128 MiB (routersession.SwapInflatedReplyBoundForTest).
 const gzipReplyBoundForTest = 64 << 10
 
 // gzipBoundAnswer is an interface's answer to its request in failedReplyInterfaces, and the same

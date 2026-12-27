@@ -11,7 +11,6 @@ import (
 	"sync/atomic"
 
 	"github.com/klauspost/compress/gzip"
-	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/valyala/fasthttp"
 )
 
@@ -25,11 +24,10 @@ var errNoInflateLimit = errors.New("inflating gzip: no limit above zero")
 var gzipReaders sync.Pool
 
 // maxInflatedReplyBytes bounds what the router inflates of a node's reply in a lone gzip under a
-// status below 400: 512 MiB, common.GRPCMaxCallRecvMsgSize, the size the router takes of a gRPC
-// message unless the url sets its own (GrpcConfig.MaxReceiveMessageSize), so every interface has one
-// default. A reply under a status of 400 or more is inflated within maxDecodedBodyBytes instead
+// status below 400: 128 MiB, about twice the largest reply seen in production (61.4 MB, on Stellar's
+// REST). A reply under a status of 400 or more is inflated within maxDecodedBodyBytes instead
 // (readFailedGzipReply).
-const maxInflatedReplyBytes = common.GRPCMaxCallRecvMsgSize
+const maxInflatedReplyBytes = 128 << 20
 
 // inflatedReplyBoundOverride, when not zero, replaces maxInflatedReplyBytes for every read
 // (inflatedReplyBound). Only tests set it, through SwapInflatedReplyBoundForTest. A test changes it
@@ -48,7 +46,7 @@ func inflatedReplyBound() int {
 
 // SwapInflatedReplyBoundForTest makes bound the size the router inflates a reply under a status below
 // 400 in a lone gzip within, until the returned restore runs. For tests only, so a test past the bound
-// does not inflate 512 MiB. Zero clears the override.
+// does not inflate 128 MiB. Zero clears the override.
 func SwapInflatedReplyBoundForTest(bound int) (restore func()) {
 	previous := inflatedReplyBoundOverride.Swap(int64(bound))
 	return func() { inflatedReplyBoundOverride.Store(previous) }
@@ -67,7 +65,7 @@ func SwapInflatedReplyBoundForTest(bound int) (restore func()) {
 // does when it decodes. The headers travel with the reply to the client, and have to
 // describe the bytes returned rather than the ones on the wire.
 //
-// A reply under a status below 400 is inflated within maxInflatedReplyBytes (512 MiB).
+// A reply under a status below 400 is inflated within maxInflatedReplyBytes (128 MiB).
 // One that does not inflate within it is not read, as a stream that does not inflate is
 // not: the relay ranks it as no answer, and another provider is asked. A write's copy so
 // answered may have run.
