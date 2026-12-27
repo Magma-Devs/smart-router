@@ -39,7 +39,7 @@ func (c *hitCountingCache) Close() error { return nil }
 func TestCacheIsReadAtEveryLogLevel(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	chainParser := ethJsonRPCParser(t)
 	t.Cleanup(func() { utils.SetGlobalLoggingLevel("debug") }) // utils' package default

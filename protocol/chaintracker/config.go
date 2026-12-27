@@ -55,6 +55,12 @@ type ChainTrackerConfig struct {
 	// PR #522 had removed its only test.
 	FlatPollInterval time.Duration
 
+	// PollIntervalFloor, when set, is the shortest wait before the next poll. It is read each time a
+	// poll is scheduled, so a url can move between two cadences while its tracker runs; the wait
+	// already scheduled is not cut short. Failure backoff grows from the longer of the two, up to
+	// BACKOFF_MAX_TIME. The first fetch's retries (retryInitFetch) do not read it.
+	PollIntervalFloor func() time.Duration
+
 	// RelayTipFresh, when set, is the traffic gate (MAG-2159 / Topic B): it reports whether a
 	// FRESH observation already covers this endpoint — a relay-harvested tip, or a peer pod's
 	// poll borrowed through the cache backend (MAG-2981). When it returns true the dedicated

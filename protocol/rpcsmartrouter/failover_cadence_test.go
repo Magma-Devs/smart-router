@@ -58,7 +58,7 @@ func TestFailoverCadence_NextEndpointDispatchedAfterOneWindow(t *testing.T) {
 
 	// Every endpoint stays silent, so the only thing that can produce another dispatch is the
 	// ticker. Record when each one arrives.
-	sessions := routersession.ConsumerSessionsMap{"provider@a": &routersession.SessionInfo{}, "provider@b": &routersession.SessionInfo{}}
+	sessions := routersession.SessionsMap{"provider@a": &routersession.SessionInfo{}, "provider@b": &routersession.SessionInfo{}}
 	var dispatchedAt []time.Time
 
 	// Bounded, because the regression this guards against is a ticker that never fires within the

@@ -18,8 +18,8 @@ import (
 
 const testMethodPath = "/router.testproto.Test/Test"
 
-func testCmdFlags() common.ConsumerCmdFlags {
-	return common.ConsumerCmdFlags{HeadersFlag: "*", OriginFlag: "*", MethodsFlag: "GET,POST,OPTIONS", CDNCacheDuration: "86400"}
+func testCmdFlags() common.CmdFlags {
+	return common.CmdFlags{HeadersFlag: "*", OriginFlag: "*", MethodsFlag: "GET,POST,OPTIONS", CDNCacheDuration: "86400"}
 }
 
 // unaryEcho is the pre-streaming behaviour, used to prove it is untouched.

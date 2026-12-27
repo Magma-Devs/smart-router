@@ -18,7 +18,6 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
-	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	"github.com/magma-Devs/smart-router/utils"
@@ -203,11 +202,10 @@ func relayGetCodeAnyStatus(t *testing.T, server *RPCSmartRouterServer, block str
 // flag, which the relay set from the endpoint it went to.
 func TestWritesCrossValidationWinner(t *testing.T) {
 	reply := &pairingtypes.RelayReply{Data: []byte(`{"result":"0x"}`)}
-	require.True(t, writesCrossValidationWinner(relaycore.CrossValidation, &common.RelayResult{Reply: reply}))
-	require.False(t, writesCrossValidationWinner(relaycore.CrossValidation, &common.RelayResult{Reply: reply, FromUnverifiedURL: true}), "a held url's winner")
-	require.False(t, writesCrossValidationWinner(relaycore.Stateless, &common.RelayResult{Reply: reply}), "not cross-validated: the relay wrote it")
-	require.False(t, writesCrossValidationWinner(relaycore.CrossValidation, &common.RelayResult{}), "no reply")
-	require.False(t, writesCrossValidationWinner(relaycore.CrossValidation, nil))
+	whole, oneField := &common.CrossValidationParams{}, &common.CrossValidationParams{CompareField: "result.hash"}
+	require.True(t, writesCrossValidationWinner(whole, &common.RelayResult{Reply: reply}))
+	require.False(t, writesCrossValidationWinner(whole, &common.RelayResult{Reply: reply, FromUnverifiedURL: true}), "a held url's winner")
+	require.False(t, writesCrossValidationWinner(oneField, &common.RelayResult{Reply: reply}), "agreed on one field alone (MAG-6645)")
 }
 
 // heldSpecFile writes GRPCTEST's spec under the index GRPCHELD, with one check that calls a gRPC

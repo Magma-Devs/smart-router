@@ -39,7 +39,7 @@ func newTronProcessor(t *testing.T, path, body string, selection Selection) *Rel
 	relayProcessor := NewRelayProcessor(ctx, nil, RelayProcessorMetrics, RelayProcessorMetrics, newMockRelayStateMachineWithSelection(protocolMessage, usedProviders, selection))
 
 	require.NoError(t, usedProviders.TryLockSelection(ctx))
-	usedProviders.AddUsed(routersession.ConsumerSessionsMap{
+	usedProviders.AddUsed(routersession.SessionsMap{
 		tronBusyNode:      &routersession.SessionInfo{},
 		tronAnsweringNode: &routersession.SessionInfo{},
 	}, nil)

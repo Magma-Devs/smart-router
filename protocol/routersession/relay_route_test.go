@@ -37,9 +37,9 @@ func switchOff(t *testing.T, endpoint *Endpoint) {
 }
 
 // pickedURLs is every url the walk would hand out for one request of this route, in pick order.
-func pickedURLs(t *testing.T, cswp *ConsumerSessionsWithProvider, route *RelayRoute) []string {
+func pickedURLs(t *testing.T, cswp *ProviderSessions, route *RelayRoute) []string {
 	t.Helper()
-	connected, endpoints, _, err := cswp.fetchEndpointConnectionFromConsumerSessionWithProvider(context.Background(), endpointPickSkipDisabled, true, "", nil, route, nil)
+	connected, endpoints, _, err := cswp.fetchEndpointConnection(context.Background(), endpointPickSkipDisabled, true, "", nil, route, nil)
 	require.NoError(t, err)
 	if !connected {
 		return nil
@@ -128,7 +128,7 @@ func TestRelayRoute_SwitchedOffMethodUrlLeavesItsMethodToTheCatchAll(t *testing.
 
 // relayRouteGet asks GetSessions for one session of method on the root collection, as a relay does,
 // with the request's stickiness.
-func relayRouteGet(t *testing.T, csm *ConsumerSessionManager, method, stickiness string) (ConsumerSessionsMap, error) {
+func relayRouteGet(t *testing.T, csm *SessionManager, method, stickiness string) (SessionsMap, error) {
 	t.Helper()
 	root := ""
 	return csm.GetSessions(context.Background(), 1, 10, NewUsedProviders(nil), spectypes.LATEST_BLOCK, "", nil, common.NO_STATE, 0, stickiness, "",
@@ -136,7 +136,7 @@ func relayRouteGet(t *testing.T, csm *ConsumerSessionManager, method, stickiness
 }
 
 // relayRouteProvider is the provider the only session in sessions was handed.
-func relayRouteProvider(t *testing.T, sessions ConsumerSessionsMap) string {
+func relayRouteProvider(t *testing.T, sessions SessionsMap) string {
 	t.Helper()
 	require.Len(t, sessions, 1)
 	for address := range sessions {
@@ -154,7 +154,7 @@ func TestRelayRoute_LastChanceLendsAProviderWhoseUrlsForTheMethodAreOut(t *testi
 	t.Run("the catch-all is off and another url names other methods", func(t *testing.T) {
 		catchAll := methodsEndpoint(t, a, "")
 		provider := urlPickProvider("primary", catchAll, methodsEndpoint(t, b, "", "eth_call"))
-		csm := lcCSM(t, []*ConsumerSessionsWithProvider{provider}, nil)
+		csm := lcCSM(t, []*ProviderSessions{provider}, nil)
 		switchOff(t, catchAll)
 
 		sessions, err := relayRouteGet(t, csm, "eth_getBalance", "")
@@ -165,7 +165,7 @@ func TestRelayRoute_LastChanceLendsAProviderWhoseUrlsForTheMethodAreOut(t *testi
 	t.Run("the only url naming the method is off, beside a url for another method", func(t *testing.T) {
 		callB := methodsEndpoint(t, b, "", "eth_call")
 		provider := urlPickProvider("primary", callB, methodsEndpoint(t, c, "", "eth_getBalance"))
-		csm := lcCSM(t, []*ConsumerSessionsWithProvider{provider}, nil)
+		csm := lcCSM(t, []*ProviderSessions{provider}, nil)
 		switchOff(t, callB)
 
 		sessions, err := relayRouteGet(t, csm, "eth_call", "")
@@ -181,7 +181,7 @@ func TestRelayRoute_StickySessionOnAProviderWhoseUrlsForTheMethodAreOutMoves(t *
 	catchAll := methodsEndpoint(t, "http://127.0.0.1:1", "")
 	first := urlPickProvider("first", catchAll, methodsEndpoint(t, "http://127.0.0.1:2", "", "eth_call"))
 	second := urlPickProvider("second", methodsEndpoint(t, "http://127.0.0.1:3", ""))
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{first, second}, nil)
+	csm := lcCSM(t, []*ProviderSessions{first, second}, nil)
 	switchOff(t, catchAll)
 	csm.stickySessions.Set("session", &StickySession{Provider: "first", Epoch: csm.atomicReadCurrentEpoch()})
 
@@ -201,7 +201,7 @@ func TestRelayRoute_StickySessionOnAProviderWhoseUrlsForTheMethodAreOutMoves(t *
 func TestRelayRoute_StickySessionOnAProviderWithNoUrlForTheMethodKeepsItsPin(t *testing.T) {
 	catchAllOnly := urlPickProvider("catchall", methodsEndpoint(t, "http://127.0.0.1:1", ""))
 	callOnly := urlPickProvider("callonly", methodsEndpoint(t, "http://127.0.0.1:2", "", "eth_call"))
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{catchAllOnly, callOnly}, nil)
+	csm := lcCSM(t, []*ProviderSessions{catchAllOnly, callOnly}, nil)
 	csm.stickySessions.Set("session", &StickySession{Provider: "callonly", Epoch: csm.atomicReadCurrentEpoch()})
 
 	for range 3 {
@@ -245,7 +245,7 @@ func TestRelayRoute_StickyClaimSkipsAProviderThatCannotTakeTheMethod(t *testing.
 	urlsOut := urlPickProvider("urlsout", catchAll, methodsEndpoint(t, "http://127.0.0.1:2", "", "eth_call"))
 	callOnly := urlPickProvider("callonly", methodsEndpoint(t, "http://127.0.0.1:3", "", "eth_call"))
 	healthy := urlPickProvider("healthy", methodsEndpoint(t, "http://127.0.0.1:4", ""))
-	csm := lcCSM(t, []*ConsumerSessionsWithProvider{urlsOut, callOnly, healthy}, nil)
+	csm := lcCSM(t, []*ProviderSessions{urlsOut, callOnly, healthy}, nil)
 	switchOff(t, catchAll)
 	root := ""
 

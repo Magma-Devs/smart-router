@@ -315,9 +315,9 @@ func testdataSpecRouter(t *testing.T, chainID string, providers int, answer func
 	chainParser.SetSpec(spec)
 
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: chainID, ApiInterface: spectypes.APIInterfaceJsonRPC}
-	csm := routersession.NewConsumerSessionManager(rpcEndpoint, newScoringSpy(chainID), nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	csm := routersession.NewSessionManager(rpcEndpoint, newScoringSpy(chainID), nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 	hits := &atomic.Int64{}
-	sessions := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	sessions := map[uint64]*routersession.ProviderSessions{}
 	for i := range providers {
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			reply := answer(hits.Add(1))
@@ -329,12 +329,12 @@ func testdataSpecRouter(t *testing.T, chainID string, providers int, answer func
 		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL}, 5, "")
 		require.NoError(t, err)
 		endpoint := &routersession.Endpoint{NetworkAddress: upstream.URL, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
-		provider := routersession.NewConsumerSessionWithProvider(fmt.Sprintf("node-%d", i), []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+		provider := routersession.NewProviderSessions(fmt.Sprintf("node-%d", i), []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
 		sessions[uint64(i)] = provider
 	}
 	require.NoError(t, csm.UpdateAllProviders(1, sessions, nil))
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	return &RPCSmartRouterServer{
 		listenEndpoint:             rpcEndpoint,

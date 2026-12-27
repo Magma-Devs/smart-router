@@ -60,14 +60,14 @@ func newBenchRouterWith(b *testing.B, options metrics.SmartRouterMetricsManagerO
 	}
 	observeConnections(manager, rpcEndpoint, "node-a", connection)
 	endpoint := &routersession.Endpoint{NetworkAddress: upstream.URL, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
-	provider := routersession.NewConsumerSessionWithProvider("node-a", []*routersession.Endpoint{endpoint}, 1<<40, 1, 1)
+	provider := routersession.NewProviderSessions("node-a", []*routersession.Endpoint{endpoint}, 1<<40, 1, 1)
 	provider.StaticProvider = true
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "ETH1")
-	sessions := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "bench-router", routersession.NewActiveSubscriptionProvidersStorage())
-	if err := sessions.UpdateAllProviders(1, map[uint64]*routersession.ConsumerSessionsWithProvider{0: provider}, nil); err != nil {
+	sessions := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "bench-router", routersession.NewActiveSubscriptionProvidersStorage())
+	if err := sessions.UpdateAllProviders(1, map[uint64]*routersession.ProviderSessions{0: provider}, nil); err != nil {
 		b.Fatal(err)
 	}
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	if err != nil {
 		b.Fatal(err)
 	}

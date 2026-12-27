@@ -37,7 +37,7 @@ func TestGraphQLListener_NeverLogsSignedBytes(t *testing.T) {
 	body := `{"query":"mutation Submit($tx: Base64!, $sigs: [Base64!]!) { executeTransaction(transactionDataBcs: $tx, signatures: $sigs) { effects { status } } }","variables":{"tx":"` + transaction + `","sigs":["` + signature + `"]}}`
 	echo := `{"data":{"executeTransaction":{"effects":{"status":"SUCCESS"},"transaction":{"bcs":"` + transaction + `","signatures":["` + signature + `"]}}}}`
 
-	newGraphQL := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCConsumerLogs) ChainListener {
+	newGraphQL := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCLogs) ChainListener {
 		return NewGraphQLChainListener(ctx, endpoint, relay, alwaysHealthyReporter{}, logger)
 	}
 	for _, debugRelays := range []bool{false, true} {
@@ -55,7 +55,7 @@ func TestGraphQLListener_NeverLogsSignedBytes(t *testing.T) {
 			}
 			t.Run(name, func(t *testing.T) {
 				utils.ClearDebugLogBuffer()
-				addr := serveWithFlags(t, newGraphQL, spectypes.APIInterfaceGraphQL, relay.sender, common.ConsumerCmdFlags{DebugRelays: debugRelays})
+				addr := serveWithFlags(t, newGraphQL, spectypes.APIInterfaceGraphQL, relay.sender, common.CmdFlags{DebugRelays: debugRelays})
 				resp, err := http.Post("http://"+addr+"/", "application/json", strings.NewReader(body))
 				require.NoError(t, err)
 				_, _ = io.Copy(io.Discard, resp.Body)

@@ -195,7 +195,7 @@ func connectionEndCustomer(dappID string) string {
 }
 
 // emitConnectionEnd writes the connection's connection_end event.
-func (cwm *ConsumerWebsocketManager) emitConnectionEnd(guid uint64, dappID string, state *connectionEndState, reason string, code int) {
+func (cwm *ClientWebsocketManager) emitConnectionEnd(guid uint64, dappID string, state *connectionEndState, reason string, code int) {
 	utils.LogEvent(connectionEndEvent, &connectionEnd{
 		connection:    strconv.FormatUint(guid, 10),
 		customer:      connectionEndCustomer(dappID),

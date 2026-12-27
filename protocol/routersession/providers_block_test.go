@@ -14,22 +14,22 @@ import (
 
 // mkBlockListProvider is mkProviderForBenchTest with a compute-unit budget large enough for the
 // repeated selections below; at 200 CU the lone eligible provider runs dry mid-test.
-func mkBlockListProvider(address string) *ConsumerSessionsWithProvider {
+func mkBlockListProvider(address string) *ProviderSessions {
 	provider := mkProviderForBenchTest(address)
 	provider.MaxComputeUnits = 1_000_000
 	return provider
 }
 
-func setupBlockListCSM(t *testing.T, primaries, backups []string) *ConsumerSessionManager {
+func setupBlockListCSM(t *testing.T, primaries, backups []string) *SessionManager {
 	t.Helper()
-	csm := CreateConsumerSessionManager()
-	primaryMap := map[uint64]*ConsumerSessionsWithProvider{}
+	csm := CreateSessionManager()
+	primaryMap := map[uint64]*ProviderSessions{}
 	for i, address := range primaries {
 		primaryMap[uint64(i)] = mkBlockListProvider(address)
 	}
-	var backupMap map[uint64]*ConsumerSessionsWithProvider
+	var backupMap map[uint64]*ProviderSessions
 	if len(backups) > 0 {
-		backupMap = map[uint64]*ConsumerSessionsWithProvider{}
+		backupMap = map[uint64]*ProviderSessions{}
 		for i, address := range backups {
 			backupMap[uint64(i)] = mkBlockListProvider(address)
 		}
@@ -39,7 +39,7 @@ func setupBlockListCSM(t *testing.T, primaries, backups []string) *ConsumerSessi
 }
 
 // servedBy runs one selection for a fresh request carrying the given block list.
-func servedBy(t *testing.T, csm *ConsumerSessionManager, blocked []string) (string, error) {
+func servedBy(t *testing.T, csm *SessionManager, blocked []string) (string, error) {
 	t.Helper()
 	usedProviders := NewUsedProviders(mag2442BlockedProviders{addresses: blocked})
 	css, err := csm.GetSessions(context.Background(), 1, cuForFirstRequest, usedProviders, servicedBlockNumber, "", nil, common.NO_STATE, 0, "", "")

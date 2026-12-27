@@ -36,10 +36,10 @@ const (
 	decisionBlock   = `{"jsonrpc":"2.0","id":1,"result":{"number":"0x64","hash":"0x88e96d4537bea4d9c05d12549907b32561d3bf31f45aae734cdc119f13406cb6"}}`
 )
 
-// cacheDecisionFamilies are the five counters of what the cache step decided.
+// cacheDecisionFamilies are the six counters of what the cache step decided.
 var cacheDecisionFamilies = []string{
 	"smartrouter_cache_lookup_bypassed_total", "smartrouter_cache_lookup_results_total", "smartrouter_cache_misses_in_flight_total",
-	"smartrouter_cache_writes_total", "smartrouter_cache_write_skipped_total",
+	"smartrouter_cache_writes_total", "smartrouter_cache_write_skipped_total", "smartrouter_cache_lookup_spellings_total",
 }
 
 // ethNode answers each JSON-RPC method with the reply given for it, a balance otherwise, after
@@ -246,7 +246,7 @@ func TestCacheDecisions_ByKeyKindOnTheRespBackend(t *testing.T) {
 
 // A router started without --additional-cache-metrics caches as one started with it does and
 // records none of it: no cache object on relay_end, nothing on the result, no request held as in
-// flight, none of the four families. Of the write skips it counts the reply over the cap alone.
+// flight, none of the five families. Of the write skips it counts the reply over the cap alone.
 func TestCacheDecisions_WithoutTheFlag(t *testing.T) {
 	rand.InitRandomSeed()
 	cache, valkey := valkeyCacheForTest(t)
@@ -296,7 +296,7 @@ func TestCacheDecisions_WithoutTheFlag(t *testing.T) {
 
 	for _, family := range []string{
 		"smartrouter_cache_lookup_bypassed_total", "smartrouter_cache_lookup_results_total",
-		"smartrouter_cache_misses_in_flight_total", "smartrouter_cache_writes_total",
+		"smartrouter_cache_misses_in_flight_total", "smartrouter_cache_writes_total", "smartrouter_cache_lookup_spellings_total",
 	} {
 		require.Empty(t, read(t, family, nil), family)
 	}

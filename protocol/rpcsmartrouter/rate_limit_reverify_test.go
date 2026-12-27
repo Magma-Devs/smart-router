@@ -15,7 +15,7 @@ import (
 // surviving map forward exactly as updateEpoch does, and returns the final active set.
 // Each test gets its own hold-off registry so strikes cannot leak across tests through
 // the process-wide default.
-func runCycles(t *testing.T, inputs *chainReverifyInputs, active map[uint64]*routersession.ConsumerSessionsWithProvider, n int) map[string]struct{} {
+func runCycles(t *testing.T, inputs *chainReverifyInputs, active map[uint64]*routersession.ProviderSessions, n int) map[string]struct{} {
 	t.Helper()
 	if inputs.rateLimitHoldoff == nil {
 		inputs.rateLimitHoldoff = holdoff.NewRegistry()
@@ -33,7 +33,7 @@ func runCycles(t *testing.T, inputs *chainReverifyInputs, active map[uint64]*rou
 func TestApplyReverification_RateLimitNeverDemotes(t *testing.T) {
 	rpc := &routersession.RPCEndpoint{ChainID: "TEST", ApiInterface: "jsonrpc"}
 
-	active := map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeSession("tatum")}
+	active := map[uint64]*routersession.ProviderSessions{0: makeSession("tatum")}
 	inputs := &chainReverifyInputs{
 		rpcEndpoint:                rpc,
 		convertProvidersToSessions: fakeConvert,
@@ -54,7 +54,7 @@ func TestApplyReverification_RateLimitNeverDemotes(t *testing.T) {
 func TestApplyReverification_RealFailureStillDemotes(t *testing.T) {
 	rpc := &routersession.RPCEndpoint{ChainID: "TEST", ApiInterface: "jsonrpc"}
 
-	active := map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeSession("dwellir")}
+	active := map[uint64]*routersession.ProviderSessions{0: makeSession("dwellir")}
 	inputs := &chainReverifyInputs{
 		rpcEndpoint:                rpc,
 		convertProvidersToSessions: fakeConvert,
@@ -76,7 +76,7 @@ func TestApplyReverification_RateLimitDoesNotPromote(t *testing.T) {
 	var converted []string
 	inputs := &chainReverifyInputs{
 		rpcEndpoint: rpc,
-		convertProvidersToSessions: func(p []*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ConsumerSessionsWithProvider {
+		convertProvidersToSessions: func(p []*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ProviderSessions {
 			for _, ep := range p {
 				converted = append(converted, ep.Name)
 			}
@@ -88,7 +88,7 @@ func TestApplyReverification_RateLimitDoesNotPromote(t *testing.T) {
 		},
 	}
 
-	got := runCycles(t, inputs, map[uint64]*routersession.ConsumerSessionsWithProvider{}, 3)
+	got := runCycles(t, inputs, map[uint64]*routersession.ProviderSessions{}, 3)
 	require.Empty(t, got, "a rate-limited probe is not evidence of health")
 	require.Empty(t, converted, "must not promote on an inconclusive result")
 }
@@ -98,7 +98,7 @@ func TestApplyReverification_MixedRateLimitAndFailure(t *testing.T) {
 	withImmediateDemote(t)
 	rpc := &routersession.RPCEndpoint{ChainID: "TEST", ApiInterface: "jsonrpc"}
 
-	active := map[uint64]*routersession.ConsumerSessionsWithProvider{
+	active := map[uint64]*routersession.ProviderSessions{
 		0: makeSession("busy"),
 		1: makeSession("broken"),
 		2: makeSession("healthy"),

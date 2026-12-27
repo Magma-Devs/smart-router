@@ -54,8 +54,8 @@ func sendStellarTransaction(t *testing.T, first, second http.HandlerFunc) (*comm
 
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: "XLMT", ApiInterface: spectypes.APIInterfaceJsonRPC}
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "XLMT")
-	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
-	primaries := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	csm := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	primaries := map[uint64]*routersession.ProviderSessions{}
 	var urls [2]string
 	for i, handler := range []http.HandlerFunc{first, second} {
 		upstream := httptest.NewServer(handler)
@@ -64,13 +64,13 @@ func sendStellarTransaction(t *testing.T, first, second http.HandlerFunc) (*comm
 		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL}, 5, "")
 		require.NoError(t, err)
 		endpoint := &routersession.Endpoint{NetworkAddress: upstream.URL, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
-		provider := routersession.NewConsumerSessionWithProvider(stellarNodeNames[i], []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+		provider := routersession.NewProviderSessions(stellarNodeNames[i], []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
 		primaries[uint64(i)] = provider
 	}
 	require.NoError(t, csm.UpdateAllProviders(1, primaries, nil))
 
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	server := &RPCSmartRouterServer{
 		listenEndpoint:     rpcEndpoint,

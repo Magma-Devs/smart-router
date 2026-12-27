@@ -273,10 +273,55 @@ func (l *sentinelLane) newStore(t *testing.T, seeds ...*laneNode) *Store {
 	return store
 }
 
+// requireMergeClaims takes, refuses, reads and ends the in-flight merge's claims through store, and
+// finds them on the node landed looks at. Claims are scripts the client sends by their hash, and a
+// primary a Sentinel promoted has been sent none: the first call there has to load them.
+func requireMergeClaims(t *testing.T, store *Store, when string, landed func(storedKey string) bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), outageProbeTimeout)
+	defer cancel()
+	for i := range 2 {
+		claim := core.MergeClaimKey("ETH1", fmt.Appendf(nil, "%s/%d", when, i), 100)
+		holder, err := store.ClaimMerge(ctx, claim, "pod-a-1:7", time.Minute)
+		require.NoError(t, err)
+		require.Equal(t, "pod-a-1:7", holder)
+		require.True(t, landed(store.key(claim)), "the claim is on the primary the Sentinels name")
+		holder, err = store.ClaimMerge(ctx, claim, "pod-b-1:8", time.Minute)
+		require.NoError(t, err)
+		require.Equal(t, "pod-a-1:7", holder, "a held claim names its holder")
+		want := ""
+		if i == 0 {
+			require.NoError(t, store.ReleaseMerge(ctx, claim, "pod-a-1:7"))
+		} else {
+			require.NoError(t, store.MarkMergeNothingStored(ctx, claim, "pod-a-1:7", time.Minute))
+			want = MergeNothingStored
+		}
+		holder, err = store.ReadMergeClaim(ctx, claim)
+		require.NoError(t, err)
+		require.Equal(t, want, holder)
+	}
+}
+
+// scriptsHeld is how many scripts the node's store has been sent.
+func (l *sentinelLane) scriptsHeld(node *laneNode) (held string) {
+	l.t.Helper()
+	l.onStore(node, func(ctx context.Context, client *redis.Client) {
+		info, err := client.Info(ctx, "memory").Result()
+		require.NoError(l.t, err)
+		for _, line := range strings.Split(info, "\r\n") {
+			if count, found := strings.CutPrefix(line, "number_of_cached_scripts:"); found {
+				held = count
+			}
+		}
+	})
+	return held
+}
+
 // The docker-gated Sentinel lane: real Valkey stores and Sentinels, and the
 // store under test on the production path (New(), the production dialer, both
 // password files). Each scenario ends with a write landing on the primary the
-// Sentinels name, within a limit counted in failed health probes.
+// Sentinels name, within a limit counted in failed health probes. The in-flight
+// merge's claims are taken and ended before and after a failover.
 //
 //	RESP_CACHE_TEST_SENTINEL_DOCKER=1 go test ./ecosystem/cache/redisstore -run TestSentinelFailover -v -timeout 5m
 //
@@ -319,6 +364,7 @@ func TestSentinelFailover(t *testing.T) {
 	var promoted *laneNode
 	t.Run("a lost node", func(t *testing.T) {
 		store := lane.newStore(t, a)
+		requireMergeClaims(t, store, "before the failover", lane.landedOn(a))
 		mustDocker(t, "network", "disconnect", laneNetwork, a.store)
 		mustDocker(t, "network", "disconnect", laneNetwork, a.sentinel)
 		lane.eventually(60*time.Second, "the remaining Sentinels promote a replica", func() bool {
@@ -326,6 +372,8 @@ func TestSentinelFailover(t *testing.T) {
 			return promoted != nil && promoted != a && lane.primary(c) == promoted
 		})
 		report(t, recoveryTime(t, store, lane.landedOn(promoted), 3*failedOutageProbe))
+		require.Equal(t, "0", lane.scriptsHeld(promoted), "the promoted store holds no script yet")
+		requireMergeClaims(t, store, "after the failover", lane.landedOn(promoted))
 	})
 	require.NotNil(t, promoted, "the lost-node scenario promoted a replica")
 
