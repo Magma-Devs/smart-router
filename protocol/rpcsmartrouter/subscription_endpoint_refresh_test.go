@@ -149,7 +149,7 @@ func TestActiveProviders_FiltersToPairingAndKeepsConfiguredOrder(t *testing.T) {
 		wsProvider("A", "wss://a"), wsProvider("B", "wss://b"), wsProvider("C", "wss://c"),
 	}
 	// Session map keys are arbitrary — configured order is what must survive.
-	sessions := map[uint64]*routersession.ConsumerSessionsWithProvider{
+	sessions := map[uint64]*routersession.ProviderSessions{
 		7: createTestProviderSession("C", 1),
 		1: createTestProviderSession("A", 1),
 	}
@@ -192,10 +192,10 @@ func TestRepublishSubscriptionEndpoints_FillsTiersFromLivePairing(t *testing.T) 
 	require.Empty(t, manager.endpointsSnapshot().primary, "dark boot")
 
 	// The pairing recovers, as retryFailedProviders would leave it.
-	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{
+	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ProviderSessions{
 		0: createTestProviderSession("primary1", 1),
 	}
-	rpsr.backupProviderSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{
+	rpsr.backupProviderSessions[chainKey] = map[uint64]*routersession.ProviderSessions{
 		0: createTestProviderSession("backup1", 1),
 	}
 
@@ -224,7 +224,7 @@ func TestRepublishSubscriptionEndpoints_ExcludesProvidersOutsideThePairing(t *te
 		nil,
 	)
 
-	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{
+	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ProviderSessions{
 		0: createTestProviderSession("primary1", 1),
 	}
 
@@ -244,7 +244,7 @@ func TestRepublishSubscriptionEndpoints_DemotionClearsTier(t *testing.T) {
 	rpsr, manager := newRefreshTestRouter(t, chainKey,
 		[]*routersession.RPCStaticProviderEndpoint{wsProvider("primary1", "wss://primary1")}, nil)
 
-	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{
+	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ProviderSessions{
 		0: createTestProviderSession("primary1", 1),
 	}
 	rpsr.mu.Lock()
@@ -271,7 +271,7 @@ func TestRepublishSubscriptionEndpoints_ToleratesNoOpAndMissingWiring(t *testing
 	rpsr.rpcServers[chainKey] = &RPCSmartRouterServer{
 		wsSubscriptionManager: NewNoOpWSSubscriptionManager("BSC", "jsonrpc"),
 	}
-	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{
+	rpsr.providerSessions[chainKey] = map[uint64]*routersession.ProviderSessions{
 		0: createTestProviderSession("primary1", 1),
 	}
 
@@ -294,8 +294,8 @@ func TestUpdateEpoch_RepublishesSubscriptionEndpoints(t *testing.T) {
 
 	sm, _ := createTestSessionManager("BSC", "jsonrpc")
 	rpsr.sessionManagers[chainKey] = sm
-	rpsr.reverifyInputs[chainKey].convertProvidersToSessions = func(providers []*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ConsumerSessionsWithProvider {
-		out := make(map[uint64]*routersession.ConsumerSessionsWithProvider, len(providers))
+	rpsr.reverifyInputs[chainKey].convertProvidersToSessions = func(providers []*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ProviderSessions {
+		out := make(map[uint64]*routersession.ProviderSessions, len(providers))
 		for i, p := range providers {
 			out[uint64(i)] = createTestProviderSession(p.Name, 0)
 		}

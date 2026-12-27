@@ -2,11 +2,13 @@ package chainlib
 
 import (
 	"errors"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
+	"github.com/magma-Devs/smart-router/protocol/chainlib/cacheformat"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
@@ -26,6 +28,9 @@ type BaseProtocolMessage struct {
 	// different goroutines and must agree on the key, so it is computed once, from the request as
 	// it was first asked for, and the same key is handed to both (MAG-4242).
 	cacheKey cacheKeyMemo
+	// cacheSpelling memoises CacheKeySpelling, which each attempt's lookup asks for on a router
+	// that counts spellings. It stays nil on any other router.
+	cacheSpelling atomic.Pointer[cacheSpellingMemo]
 }
 
 type cacheKeyMemo struct {
@@ -34,6 +39,12 @@ type cacheKeyMemo struct {
 	key       []byte
 	formatter func([]byte) []byte
 	err       error
+}
+
+type cacheSpellingMemo struct {
+	chainId string
+	found   cacheformat.Spelling
+	key     []byte
 }
 
 func (bpm *BaseProtocolMessage) IsDefaultApi() bool {
@@ -56,38 +67,51 @@ func (bpm *BaseProtocolMessage) RelayPrivateData() *pairingtypes.RelayPrivateDat
 func (bpm *BaseProtocolMessage) HashCacheRequest(chainId string) ([]byte, func([]byte) []byte, error) {
 	bpm.cacheKey.once.Do(func() {
 		bpm.cacheKey.chainId = chainId
-		bpm.cacheKey.key, bpm.cacheKey.formatter, bpm.cacheKey.err = hashCacheRequest(bpm.relayRequestData, chainId, bpm.explicitExtensionDirective())
+		bpm.cacheKey.key, bpm.cacheKey.formatter, bpm.cacheKey.err = hashCacheRequest(bpm.relayRequestData, chainId, bpm.requestedExtensions())
 	})
 	if bpm.cacheKey.chainId != chainId {
 		// A message belongs to one chain. A second chain id is a caller's mistake, answered fresh
 		// rather than with another chain's key.
-		return hashCacheRequest(bpm.relayRequestData, chainId, bpm.explicitExtensionDirective())
+		return hashCacheRequest(bpm.relayRequestData, chainId, bpm.requestedExtensions())
 	}
 	return bpm.cacheKey.key, bpm.cacheKey.formatter, bpm.cacheKey.err
 }
 
-// explicitExtensionDirective returns the normalized value of the client's router-extension directive
-// header, or "" when absent. Normalization makes equivalent directives such as "Archive",
-// " archive " and "archive,debug"/"debug,archive" collapse to the same cache lane.
-func (bpm *BaseProtocolMessage) explicitExtensionDirective() string {
-	if bpm.directiveHeaders == nil {
-		return ""
+// CacheKeySpelling is CacheKeySpelling for this message, read once and kept. Two attempts that
+// ask at once may both read; they read the same, and the first to finish is kept.
+func (bpm *BaseProtocolMessage) CacheKeySpelling(chainId string) (cacheformat.Spelling, []byte) {
+	if memo := bpm.cacheSpelling.Load(); memo != nil && memo.chainId == chainId {
+		return memo.found, memo.key
 	}
-	return normalizeExtensionDirective(bpm.directiveHeaders[common.EXTENSION_OVERRIDE_HEADER_NAME])
+	// As in HashCacheRequest: the first chain id asked for is kept, a second is answered fresh.
+	memo := &cacheSpellingMemo{chainId: chainId}
+	memo.found, memo.key = cacheKeySpelling(bpm.relayRequestData, chainId, bpm.requestedExtensions())
+	bpm.cacheSpelling.CompareAndSwap(nil, memo)
+	return memo.found, memo.key
 }
 
-func normalizeExtensionDirective(raw string) string {
-	cleaned := make([]string, 0)
-	for _, part := range strings.Split(strings.ToLower(raw), ",") {
-		if part = strings.TrimSpace(part); part != "" {
-			cleaned = append(cleaned, part)
-		}
+// requestedExtensions names, sorted and comma-separated, the extensions the client asked for with
+// router-extension that the parser kept: those the request takes and those no node here offers. It
+// is "" when the client asked for none. The cache key holds it (hashCacheRequest), so it leaves out
+// every name the parser drops (one the chain's spec does not define): such a request is sent as one
+// without the header, and shares its entry.
+//
+// A request that asks for no extensions has an entry of its own, "none". Without archive, a node that
+// keeps no old state can answer it, and that answer is not one for the callers who asked for nothing
+// and whom the router sends to archive (MAG-6713).
+func (bpm *BaseProtocolMessage) requestedExtensions() string {
+	header := bpm.directiveHeaders[common.EXTENSION_OVERRIDE_HEADER_NAME]
+	if common.AsksForNoExtensions(header) {
+		return common.NoExtensions
 	}
-	if len(cleaned) == 0 {
+	asked := common.RequestedExtensionNames(header)
+	if len(asked) == 0 {
 		return ""
 	}
-	sort.Strings(cleaned)
-	return strings.Join(cleaned, ",")
+	kept := slices.Concat(common.GetExtensionNames(bpm.GetExtensions()), bpm.GetUnavailableExtensions())
+	kept = slices.DeleteFunc(kept, func(name string) bool { return !slices.Contains(asked, name) })
+	slices.Sort(kept)
+	return strings.Join(slices.Compact(kept), ",")
 }
 
 // addMissingExtensions adds any extensions from updatedProtocolExtensions that are not in currentPrivateDataExtensions
@@ -117,8 +141,9 @@ func (bpm *BaseProtocolMessage) addMissingExtensions(updatedProtocolExtensions [
 func (bpm *BaseProtocolMessage) UpdateEarliestAndValidateExtensionRules(extensionParser *extensionslib.ExtensionParser, earliestBlockHashRequested int64, addon string, seenBlock int64) bool {
 	if earliestBlockHashRequested >= 0 {
 		success := bpm.UpdateEarliestInMessage(earliestBlockHashRequested)
-		// check if we successfully updated the earliest block in the message
-		if success {
+		// check if we successfully updated the earliest block in the message. The rules add nothing to a
+		// request that asks for no extensions.
+		if success && !common.AsksForNoExtensions(bpm.directiveHeaders[common.EXTENSION_OVERRIDE_HEADER_NAME]) {
 			// parse the extensions for the new updated earliest block
 			extensionParser.ExtensionParsing(addon, bpm, uint64(seenBlock))
 			updatedProtocolExtensions := bpm.GetExtensions()
@@ -162,12 +187,12 @@ func (bpm *BaseProtocolMessage) GetBlockedProviders() []string {
 	return blockProviders
 }
 
-func NewProtocolMessage(chainMessage ChainMessage, directiveHeaders map[string]string, relayRequestData *pairingtypes.RelayPrivateData, dappId, consumerIp string) ProtocolMessage {
+func NewProtocolMessage(chainMessage ChainMessage, directiveHeaders map[string]string, relayRequestData *pairingtypes.RelayPrivateData, dappId, clientIp string) ProtocolMessage {
 	return &BaseProtocolMessage{
 		ChainMessage:     chainMessage,
 		directiveHeaders: directiveHeaders,
 		relayRequestData: relayRequestData,
-		userData:         common.UserData{DappId: dappId, ConsumerIp: consumerIp},
+		userData:         common.UserData{DappId: dappId, ClientIp: clientIp},
 	}
 }
 
@@ -187,6 +212,23 @@ func ExtensionsNotTaken(protocolMessage ProtocolMessage) []string {
 	return nil
 }
 
+// CacheKeySpeller is a message that reads how its own request is spelled. Every message the
+// router parses is one (BaseProtocolMessage).
+type CacheKeySpeller interface {
+	CacheKeySpelling(chainId string) (found cacheformat.Spelling, plainKey []byte)
+}
+
+// CacheKeySpelling reads how the request of a message is spelled: the spellings that give it a
+// cache key of its own, and the key HashCacheRequest would return for it written the plain way,
+// nil when that is the key it has. A router run with --additional-cache-metrics counts them; it
+// changes no key. A message that is no CacheKeySpeller reads as plain.
+func CacheKeySpelling(protocolMessage ProtocolMessage, chainId string) (found cacheformat.Spelling, plainKey []byte) {
+	if speller, ok := protocolMessage.(CacheKeySpeller); ok {
+		return speller.CacheKeySpelling(chainId)
+	}
+	return 0, nil
+}
+
 // ErrInvalidCrossValidationHeaders marks the caller's cross-validation headers the router cannot use:
 // one of the two missing, a value that is not a positive integer, or a threshold above the
 // participants. The REST listener refuses such a request with 400 and REQUEST_REFUSED (MAG-5255).
@@ -198,6 +240,16 @@ var ErrInvalidCrossValidationHeaders = errors.New("invalid cross-validation head
 // so its 400 names the groups header and does not send the caller to fix two numbers that may be
 // right.
 var ErrInvalidCrossValidationGroups = errors.New("invalid cross-validation groups header")
+
+// ErrInvalidCrossValidationCompareField marks a router-cross-validation-compare-field header the router
+// cannot use: a value that is not a field path, or one sent on a request whose reply has no such field to
+// compare (gRPC, a batch) or that is not cross-validated (MAG-6645). Like the groups error, it is an
+// ErrInvalidCrossValidationHeaders too, and the REST listener reads it first.
+var ErrInvalidCrossValidationCompareField = errors.New("invalid cross-validation compare-field header")
+
+// crossValidationCompareFieldMaxLength bounds the path: it is the caller's text, and the reply header and
+// the log lines repeat it.
+const crossValidationCompareFieldMaxLength = 128
 
 // ErrCrossValidationHeadersAskTooMuch marks a cross-validated request the router refused before asking
 // any provider because the cross-validation its caller's own headers ask for is more than the providers
@@ -246,15 +298,22 @@ func crossValidationHeaderError(text string) error {
 // crossValidationGroupsHeaderError is crossValidationHeaderError for the groups header: it is an
 // ErrInvalidCrossValidationGroups as well.
 func crossValidationGroupsHeaderError(text string) error {
-	return invalidCrossValidationHeader{refusal: common.NewCallerRefusal(text), groups: true}
+	return invalidCrossValidationHeader{refusal: common.NewCallerRefusal(text), header: ErrInvalidCrossValidationGroups}
+}
+
+// crossValidationCompareFieldHeaderError is crossValidationHeaderError for the compare-field header: it is
+// an ErrInvalidCrossValidationCompareField as well.
+func crossValidationCompareFieldHeaderError(text string) error {
+	return invalidCrossValidationHeader{refusal: common.NewCallerRefusal(text), header: ErrInvalidCrossValidationCompareField}
 }
 
 // invalidCrossValidationHeader is crossValidationHeaderError's error. It is not a
 // common.RouterSentence itself, so the sentence a listener finds is the caller refusal it wraps.
-// groups is set when the header the caller must fix is router-cross-validation-groups.
+// header is the error of the one header the caller must fix, when that is the groups or the compare-field
+// header; nil for the two numbers.
 type invalidCrossValidationHeader struct {
 	refusal error
-	groups  bool
+	header  error
 }
 
 func (e invalidCrossValidationHeader) Error() string { return e.refusal.Error() }
@@ -262,7 +321,7 @@ func (e invalidCrossValidationHeader) Error() string { return e.refusal.Error() 
 func (e invalidCrossValidationHeader) Unwrap() error { return e.refusal }
 
 func (e invalidCrossValidationHeader) Is(target error) bool {
-	return target == ErrInvalidCrossValidationHeaders || (e.groups && target == ErrInvalidCrossValidationGroups)
+	return target == ErrInvalidCrossValidationHeaders || (e.header != nil && target == e.header)
 }
 
 // GetCrossValidationParameters parses cross-validation headers from the request.
@@ -350,6 +409,57 @@ func CrossValidationGroups(protocolMessage ProtocolMessage) (groups []string, pr
 // any other request it would be a filter that filters nothing.
 func CrossValidationGroupsWithoutCrossValidationError() error {
 	return crossValidationGroupsHeaderError("cross-validation groups header requires a cross-validated request: send max-participants and agreement-threshold with it")
+}
+
+// CrossValidationCompareField returns the path of the reply field the caller named with
+// router-cross-validation-compare-field: object keys separated by dots, from the top of the reply. present
+// reports whether the header arrived at all. A path the router cannot use, and a request whose reply is not
+// one JSON document (gRPC, a batch), is an error, so the whole reply is never compared in its place unseen. So is a
+// JSON-RPC path outside result, which would compare what every reply holds.
+func CrossValidationCompareField(protocolMessage ProtocolMessage) (field string, present bool, err error) {
+	value, present := protocolMessage.GetDirectiveHeaders()[common.CROSS_VALIDATION_HEADER_COMPARE_FIELD]
+	if !present {
+		return "", false, nil
+	}
+	field = strings.TrimSpace(value)
+	if !validCompareFieldPath(field) {
+		return "", true, crossValidationCompareFieldHeaderError("invalid cross-validation compare-field: must be the path of one reply field, its keys separated by dots, such as result.hash")
+	}
+	if protocolMessage.IsBatch() {
+		return "", true, crossValidationCompareFieldHeaderError("invalid cross-validation compare-field: a batch has no single reply field to compare")
+	}
+	if collection := protocolMessage.GetApiCollection(); collection != nil {
+		switch collection.CollectionData.ApiInterface {
+		case spectypes.APIInterfaceGrpc:
+			return "", true, crossValidationCompareFieldHeaderError("invalid cross-validation compare-field: a gRPC reply has no JSON field to compare")
+		case spectypes.APIInterfaceJsonRPC, spectypes.APIInterfaceTendermintRPC:
+			// The rest of the envelope (jsonrpc, id) is the same in every reply: it would prove nothing.
+			if first, _, _ := strings.Cut(field, "."); first != "result" {
+				return "", true, crossValidationCompareFieldHeaderError("invalid cross-validation compare-field: on JSON-RPC and Tendermint RPC the path starts with result, such as result.hash")
+			}
+		}
+	}
+	return field, true, nil
+}
+
+// validCompareFieldPath reports whether path is printable ASCII without spaces, within
+// crossValidationCompareFieldMaxLength, and has no empty key.
+func validCompareFieldPath(path string) bool {
+	if len(path) > crossValidationCompareFieldMaxLength {
+		return false
+	}
+	for i := range len(path) {
+		if path[i] <= ' ' || path[i] > '~' {
+			return false
+		}
+	}
+	return !slices.Contains(strings.Split(path, "."), "")
+}
+
+// CrossValidationCompareFieldWithoutCrossValidationError is the refusal of a request that names a field to
+// compare and is not cross-validated: nothing would be compared.
+func CrossValidationCompareFieldWithoutCrossValidationError() error {
+	return crossValidationCompareFieldHeaderError("cross-validation compare-field header requires a cross-validated request: send max-participants and agreement-threshold with it")
 }
 
 type ProtocolMessage interface {

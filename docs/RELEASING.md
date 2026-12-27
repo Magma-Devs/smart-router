@@ -205,7 +205,8 @@ grep smartrouter-v1.0.0-linux-amd64 sha256sum.txt | sha256sum -c
 - `vX.Y.Z-rc1`, `vX.Y.Z-beta.2`, `vX.Y.Z-alpha`, etc. → prerelease.
   Goreleaser's `prerelease: auto` flags it. No `:latest` update.
 
-Semver bump rules for smart-router are documented in `CODING_GUIDELINES.md`.
+What makes a release MAJOR, MINOR or PATCH is in the README's
+[Tag conventions](../README.md#tag-conventions).
 
 ## Quirks worth knowing
 

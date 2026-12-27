@@ -373,7 +373,7 @@ type DirectWSSubscriptionManager struct {
 	idMapper *SubscriptionIDMapper
 
 	// Dependencies
-	metricsManager metrics.ConsumerMetricsManagerInf
+	metricsManager metrics.MetricsManagerInf
 	// connObservers is what is told about the connections of each provider's pools (SetConnObservers).
 	connObservers  func(providerName string, secure bool) common.UpstreamConnObserver
 	connectionType string
@@ -440,7 +440,7 @@ type WebSocketEndpointOptimizer interface {
 // wsBackupEndpoints is the backup tier — only consulted when primary is exhausted.
 // Either slice may be nil or empty; both must not be empty for selection to succeed.
 func NewDirectWSSubscriptionManager(
-	metricsManager metrics.ConsumerMetricsManagerInf,
+	metricsManager metrics.MetricsManagerInf,
 	connectionType string,
 	chainID string,
 	apiInterface string,
@@ -812,8 +812,8 @@ func (dwsm *DirectWSSubscriptionManager) refusesSubscription(ctx context.Context
 }
 
 // CreateWebSocketConnectionUniqueKey creates a unique key for a WebSocket connection
-func (dwsm *DirectWSSubscriptionManager) CreateWebSocketConnectionUniqueKey(dappID, consumerIp, wsUID string) string {
-	return subscriptionClientKey(dappID, consumerIp, wsUID)
+func (dwsm *DirectWSSubscriptionManager) CreateWebSocketConnectionUniqueKey(dappID, clientIp, wsUID string) string {
+	return subscriptionClientKey(dappID, clientIp, wsUID)
 }
 
 // GetOrCreatePool gets or creates an upstream WebSocket pool for the given endpoint.
@@ -1095,12 +1095,12 @@ func (dwsm *DirectWSSubscriptionManager) ownSubscriptionKey(hashedParams string)
 // An IPv6 client is its /64, the block one subscriber is given (RFC 6177), so it is one holder on
 // every address of it. The address is the one the ingress counted the connection against
 // (chainlib.SubscriptionClientAddressFrom), which a trusted gateway's X-Forwarded-For names;
-// without one, consumerIp's host.
-func subscriptionHolder(ctx context.Context, consumerIp string) string {
+// without one, clientIp's host.
+func subscriptionHolder(ctx context.Context, clientIp string) string {
 	address := chainlib.SubscriptionClientAddressFrom(ctx)
 	if address == "" {
-		address = consumerIp
-		if host, _, err := net.SplitHostPort(consumerIp); err == nil {
+		address = clientIp
+		if host, _, err := net.SplitHostPort(clientIp); err == nil {
 			address = host
 		}
 	}
@@ -1217,7 +1217,7 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 	ctx context.Context,
 	protocolMessage chainlib.ProtocolMessage,
 	dappID string,
-	consumerIp string,
+	clientIp string,
 	webSocketConnectionUniqueId string,
 	metricsData *metrics.RelayMetrics,
 ) (firstReply *pairingtypes.RelayReply, repliesChan <-chan *pairingtypes.RelayReply, err error) {
@@ -1266,8 +1266,8 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 	// The response ID must match the request ID exactly
 	requestID := extractRequestID(protocolMessage.RelayPrivateData().Data)
 
-	clientKey := dwsm.CreateWebSocketConnectionUniqueKey(dappID, consumerIp, webSocketConnectionUniqueId)
-	holder := subscriptionHolder(ctx, consumerIp)
+	clientKey := dwsm.CreateWebSocketConnectionUniqueKey(dappID, clientIp, webSocketConnectionUniqueId)
+	holder := subscriptionHolder(ctx, clientIp)
 
 	utils.FormatTrace("DirectWS: request to start subscription",
 		utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
@@ -1627,11 +1627,11 @@ func (dwsm *DirectWSSubscriptionManager) Unsubscribe(
 	ctx context.Context,
 	protocolMessage chainlib.ProtocolMessage,
 	dappID string,
-	consumerIp string,
+	clientIp string,
 	webSocketConnectionUniqueId string,
 	metricsData *metrics.RelayMetrics,
 ) ([]byte, error) {
-	clientKey := dwsm.CreateWebSocketConnectionUniqueKey(dappID, consumerIp, webSocketConnectionUniqueId)
+	clientKey := dwsm.CreateWebSocketConnectionUniqueKey(dappID, clientIp, webSocketConnectionUniqueId)
 
 	// Check unsubscribe rate limiting
 	if !dwsm.rateLimiter.AllowUnsubscribe(clientKey) {
@@ -1891,7 +1891,7 @@ func (dwsm *DirectWSSubscriptionManager) Unsubscribe(
 // It is the name the client actually invoked. The spec pairs every SUBSCRIBE
 // parse directive with an UNSUBSCRIBE one carrying its own api_name, and the
 // caller has already matched this message against those directives by name
-// (consumer_websocket_manager.go dispatches here only when the message resolved
+// (client_websocket_manager.go dispatches here only when the message resolved
 // to an UNSUBSCRIBE tag), so the api name on the message IS the spec's
 // unsubscribe method. Nothing needs deriving.
 //
@@ -1931,11 +1931,11 @@ func resolveUnsubscribeMethod(protocolMessage chainlib.ProtocolMessage, resolved
 func (dwsm *DirectWSSubscriptionManager) UnsubscribeAll(
 	ctx context.Context,
 	dappID string,
-	consumerIp string,
+	clientIp string,
 	webSocketConnectionUniqueId string,
 	metricsData *metrics.RelayMetrics,
 ) error {
-	clientKey := dwsm.CreateWebSocketConnectionUniqueKey(dappID, consumerIp, webSocketConnectionUniqueId)
+	clientKey := dwsm.CreateWebSocketConnectionUniqueKey(dappID, clientIp, webSocketConnectionUniqueId)
 
 	// Note: UnsubscribeAll is NOT rate limited because:
 	// 1. It's a cleanup/teardown operation called when a WebSocket connection closes
@@ -4073,8 +4073,8 @@ var _ chainlib.WSSubscriptionEndReporter = (*DirectWSSubscriptionManager)(nil)
 // (EndSubscriptionsOutOfRotation), nil for every other end of a subscription. Read once: the mark
 // is removed, and the ingress closes the connection, which ends the rest of its subscriptions
 // anyway.
-func (dwsm *DirectWSSubscriptionManager) SubscriptionEndError(dappID, consumerIp, webSocketConnectionUniqueId string) error {
-	clientKey := dwsm.CreateWebSocketConnectionUniqueKey(dappID, consumerIp, webSocketConnectionUniqueId)
+func (dwsm *DirectWSSubscriptionManager) SubscriptionEndError(dappID, clientIp, webSocketConnectionUniqueId string) error {
+	clientKey := dwsm.CreateWebSocketConnectionUniqueKey(dappID, clientIp, webSocketConnectionUniqueId)
 	dwsm.lock.Lock()
 	defer dwsm.lock.Unlock()
 	endErr, marked := dwsm.endErrors[clientKey]

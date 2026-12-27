@@ -369,7 +369,7 @@ func TestErrorsTotal_ASessionWithNoDirectConnectionIsCounted_MAG6003(t *testing.
 	counted := captureErrorsTotal(t)
 	h := newGRPCRelayHarness(t, startGRPCTestNode(t))
 	ctx, attempt := withAttemptErrorCount(common.WithErrorSource(context.Background(), common.ErrorSourceClient))
-	_, err := h.rpcss.relayInnerDirect(ctx, &routersession.SingleConsumerSession{Parent: h.session.Parent}, &common.RelayResult{}, 5*time.Second, 30*time.Second,
+	_, err := h.rpcss.relayInnerDirect(ctx, &routersession.SingleSession{Parent: h.session.Parent}, &common.RelayResult{}, 5*time.Second, 30*time.Second,
 		nil, nil, func() bool { return false }, nil, false)
 	require.ErrorContains(t, err, "does not have direct RPC connection", "premise")
 	attempt.emit(err, "GRPCTEST", nil)

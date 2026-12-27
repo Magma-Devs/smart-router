@@ -142,13 +142,13 @@ func TestRESTListener_WriteOutcome(t *testing.T) {
 			if tc.hang {
 				providerEndpoint.ConnectionRefusals = routersession.MaxConsecutiveConnectionAttempts - 1
 			}
-			provider := routersession.NewConsumerSessionWithProvider("rest-upstream", []*routersession.Endpoint{providerEndpoint}, 100000, 1, 1)
+			provider := routersession.NewProviderSessions("rest-upstream", []*routersession.Endpoint{providerEndpoint}, 100000, 1, 1)
 			provider.StaticProvider = true
 			sessionManager, rpcEndpoint := createTestSessionManager("COSMOSHUB", spectypes.APIInterfaceRest)
 			rpcEndpoint.NetworkAddress = "127.0.0.1:0"
 			require.NoError(t, sessionManager.UpdateAllProviders(1,
-				map[uint64]*routersession.ConsumerSessionsWithProvider{0: provider}, nil))
-			logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+				map[uint64]*routersession.ProviderSessions{0: provider}, nil))
+			logs, err := metrics.NewRPCLogs(nil, nil, nil)
 			require.NoError(t, err)
 			server := &RPCSmartRouterServer{
 				chainParser: parser, sessionManager: sessionManager, listenEndpoint: rpcEndpoint,
@@ -162,7 +162,7 @@ func TestRESTListener_WriteOutcome(t *testing.T) {
 			listenerDone := make(chan struct{})
 			go func() {
 				defer close(listenerDone)
-				listener.Serve(ctx, common.ConsumerCmdFlags{})
+				listener.Serve(ctx, common.CmdFlags{})
 			}()
 			t.Cleanup(func() {
 				shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), time.Second)

@@ -167,14 +167,14 @@ func TestXRPLSubscription_OneClientHoldsAtMostHalfOfAURL(t *testing.T) {
 	require.False(t, manager.subscriptionHoldoffs().HeldOff(node.URL(), node.URL()))
 }
 
-// subscribeXRPLVia subscribes a client the ingress named by address, from consumerIp, the address
+// subscribeXRPLVia subscribes a client the ingress named by address, from clientIp, the address
 // its connection came from: a gateway's, behind one.
-func subscribeXRPLVia(t *testing.T, manager *DirectWSSubscriptionManager, address, consumerIp, wsUID string, params interface{}) (<-chan *pairingtypes.RelayReply, error) {
+func subscribeXRPLVia(t *testing.T, manager *DirectWSSubscriptionManager, address, clientIp, wsUID string, params interface{}) (<-chan *pairingtypes.RelayReply, error) {
 	t.Helper()
 	request := xrplRequest(t, "subscribe", `1`, params)
 	ctx, cancel := context.WithCancel(chainlib.WithSubscriptionClientAddress(context.Background(), address))
 	t.Cleanup(cancel)
-	_, pushes, err := manager.StartSubscription(ctx, request, "dapp", consumerIp, wsUID, nil)
+	_, pushes, err := manager.StartSubscription(ctx, request, "dapp", clientIp, wsUID, nil)
 	if err == nil {
 		drainPushes(pushes)
 	}
@@ -308,11 +308,11 @@ func TestXRPLSubscription_SubscribesThatDifferOnlyInUnreadFieldsShareOne(t *test
 	require.Equal(t, 2, node.socketCount())
 	require.JSONEq(t, `2`, string(node.requestsFor("subscribe")[1]["api_version"]))
 
-	unsubscribe := func(consumerIp, wsUID string, params interface{}) {
+	unsubscribe := func(clientIp, wsUID string, params interface{}) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_, err := manager.Unsubscribe(ctx, xrplRequest(t, "unsubscribe", `2`, params), "dapp", consumerIp, wsUID, nil)
+		_, err := manager.Unsubscribe(ctx, xrplRequest(t, "unsubscribe", `2`, params), "dapp", clientIp, wsUID, nil)
 		require.NoError(t, err)
 	}
 	unsubscribe("10.0.0.1", "ws-a", ledgerWith(map[string]interface{}{"n": 1}))

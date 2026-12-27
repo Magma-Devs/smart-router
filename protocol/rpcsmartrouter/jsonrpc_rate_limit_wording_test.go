@@ -25,15 +25,15 @@ import (
 
 // newScoredRefusalTestServer is newRefusalTestServer that also returns the two providers, refuser
 // and peer, whose sessions a test reads for what they were scored.
-func newScoredRefusalTestServer(t *testing.T, chainParser chainlib.ChainParser, logs *metrics.RPCConsumerLogs, refuser, peer refusalReply) (*[2]int64, *RPCSmartRouterServer, [2]*routersession.ConsumerSessionsWithProvider) {
+func newScoredRefusalTestServer(t *testing.T, chainParser chainlib.ChainParser, logs *metrics.RPCLogs, refuser, peer refusalReply) (*[2]int64, *RPCSmartRouterServer, [2]*routersession.ProviderSessions) {
 	t.Helper()
 	ctx := context.Background()
 	hits := &[2]int64{}
-	var providers [2]*routersession.ConsumerSessionsWithProvider
+	var providers [2]*routersession.ProviderSessions
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC}
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "ETH1")
-	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
-	tiers := []map[uint64]*routersession.ConsumerSessionsWithProvider{{}, {}}
+	csm := routersession.NewSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	tiers := []map[uint64]*routersession.ProviderSessions{{}, {}}
 	for i, upstreamCfg := range []struct {
 		name  string
 		reply refusalReply
@@ -49,7 +49,7 @@ func newScoredRefusalTestServer(t *testing.T, chainParser chainlib.ChainParser, 
 		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL}, 5, "")
 		require.NoError(t, err)
 		endpoint := &routersession.Endpoint{NetworkAddress: upstream.URL, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
-		providers[i] = routersession.NewConsumerSessionWithProvider(upstreamCfg.name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+		providers[i] = routersession.NewProviderSessions(upstreamCfg.name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		providers[i].StaticProvider = true
 		tiers[i][uint64(i)] = providers[i]
 	}
@@ -93,7 +93,7 @@ func relayEndAttemptOutcome(t *testing.T, lines []string, upstream string) strin
 func TestJSONRPCRead_VendorRateLimitWordingIsUnknown_MAG5248(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, "ETH1", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
@@ -145,7 +145,7 @@ func TestJSONRPCRead_VendorRateLimitWordingIsUnknown_MAG5248(t *testing.T) {
 func TestJSONRPCRead_ANodesEnhanceYourCalmHoldsNoProviderOff_MAG5487(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, "ETH1", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
@@ -175,7 +175,7 @@ func TestJSONRPCRead_ANodesEnhanceYourCalmHoldsNoProviderOff_MAG5487(t *testing.
 func TestJSONRPCRead_ProviderRateLimitCodeHoldsTheProviderOff_MAG5487(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -217,7 +217,7 @@ func TestJSONRPCRead_ProviderRateLimitCodeHoldsTheProviderOff_MAG5487(t *testing
 func TestJSONRPCReadBatch_EveryElementARateLimitIsOne_MAG5487(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })

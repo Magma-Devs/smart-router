@@ -204,6 +204,20 @@ func (e *Engine) getRelayInner(ctx context.Context, relayCacheGet *relaytypes.Re
 	return nil, HashMismatchError
 }
 
+// EntrySeenBlock is the seen block an entry is stored with: the newest block its reply or its
+// writer knew.
+func EntrySeenBlock(replyLatestBlock, writerSeenBlock int64) int64 {
+	return max(replyLatestBlock, writerSeenBlock)
+}
+
+// EntryAnswersCaller reports whether an entry stored with entrySeenBlock answers a lookup for
+// requestedBlock by a caller that has seen callerSeenBlock: the entry was written knowing the
+// block asked for, or the newest block the caller has seen, whichever is lower. The one test a
+// lookup and a request served another request's reply (the router's in-flight merge) both apply.
+func EntryAnswersCaller(entrySeenBlock, callerSeenBlock, requestedBlock int64) bool {
+	return entrySeenBlock >= min(callerSeenBlock, requestedBlock)
+}
+
 // GetRelay answers a cache lookup. The returned reply is always non-nil: on a
 // miss its Reply field is nil while merged seen-block and block-hash→height
 // data still flow back. hit reports whether an entry was found BEFORE the
@@ -272,7 +286,7 @@ func (e *Engine) GetRelay(ctx context.Context, relayCacheGet *relaytypes.RelayCa
 		waitGroup.Wait()
 
 		if err == nil {
-			if cacheReply.SeenBlock < min(relayCacheGet.SeenBlock, relayCacheGet.RequestedBlock) {
+			if !EntryAnswersCaller(cacheReply.SeenBlock, relayCacheGet.SeenBlock, relayCacheGet.RequestedBlock) {
 				err = utils.FormatDebug("reply seen block is smaller than our expectations",
 					utils.LogAttr("cacheReply.SeenBlock", cacheReply.SeenBlock),
 					utils.LogAttr("seenBlock", relayCacheGet.SeenBlock),
@@ -313,7 +327,7 @@ func (e *Engine) SetRelay(ctx context.Context, relayCacheSet *relaytypes.RelayCa
 	if relayCacheSet.RequestedBlock < 0 {
 		return utils.FormatError("invalid relay cache set data, request block is negative", nil, utils.Attribute{Key: "requestBlock", Value: relayCacheSet.RequestedBlock})
 	}
-	latestKnownBlock := int64(math.Max(float64(relayCacheSet.Response.LatestBlock), float64(relayCacheSet.SeenBlock)))
+	latestKnownBlock := EntrySeenBlock(relayCacheSet.Response.LatestBlock, relayCacheSet.SeenBlock)
 	// Same scoping as GetRelay: the entry and all of its bookkeeping land in the
 	// writer's keyspace, so a router's chain tip is advanced only by its own
 	// writes and never by a co-tenant's.

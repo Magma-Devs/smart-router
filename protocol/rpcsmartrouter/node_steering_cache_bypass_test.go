@@ -61,7 +61,7 @@ func sendSteeredRequest(t *testing.T, chainParser chainlib.ChainParser, server *
 // and both answer.
 func TestNodeSteeringDirectiveIsNeverAnsweredFromTheCache(t *testing.T) {
 	rand.InitRandomSeed()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	chainParser := ethJsonRPCParser(t)
 	answer := refusalReply{http.StatusOK, steeringNodeAnswer}

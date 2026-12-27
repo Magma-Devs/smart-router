@@ -68,6 +68,9 @@ Cross-validation can be turned on two ways, which compose via `clamp(caller, flo
   - `router-cross-validation-agreement-threshold: M` — require M identical responses.
   - `router-cross-validation-groups: a,b` — optional. Ask only the providers whose `group-label`
     is one of the named groups (see [Naming the groups a request may ask](../../docs/CROSS-VALIDATION.md#naming-the-groups-a-request-may-ask)).
+  - `router-cross-validation-compare-field: result.hash` — optional. Compare that one field of the
+    reply in place of the whole reply. Ignored on a method whose policy is `enabled: true`
+    (see [Comparing one field of the reply](../../docs/CROSS-VALIDATION.md#comparing-one-field-of-the-reply)).
 - **Per-method operator policy** (config-driven, below). An operator policy can *mandate*
   cross-validation even with no caller headers (`enabled: true`), set a **floor** the caller
   may exceed, a **cap** that overrides a stricter caller, or *forbid* caller-driven
@@ -216,6 +219,7 @@ without debug mode:
 | Header | Value |
 | --- | --- |
 | `router-cross-validation-status` | `success` or `failed`. |
+| `router-cross-validation-compared-field` | The path of the one field that was compared, when the caller named one. Only that field is proven. Absent when the whole reply was compared. |
 | `router-cross-validation-all-providers` | All providers queried (comma-separated). |
 | `router-cross-validation-agreeing-providers` | Providers whose response agrees with the delivered reply: the same hash, or the same values wherever both carry one (see [Replies that differ in shape](#replies-that-differ-in-shape)). |
 | `router-cross-validation-disagreeing-providers` | Providers whose **received** response dissented (node/protocol errors, and responses that conflict with the delivered reply or are a hollow version of it; on a quorum failure, every successful provider, since there is no consensus to agree with). Empty means "everyone we heard from agreed" — a provider the router did not hear from is listed as *pending*, never silently dropped (MAG-2187). |
@@ -249,6 +253,7 @@ mean responses came back but didn't agree — a retry against a different set *m
 - `insufficient-responses` — fewer successful responses than the threshold.
 - `diversity-unmet` — a quorum agreed but did not span `min-groups` groups.
 - `group-quorum-unmet` — (per-group mode) too few groups reached their own internal quorum, or the per-group winners disagreed.
+- `compare-field-missing` — the request compares one field and no reply carries it. Check the path in `router-cross-validation-compare-field` first: a retry does not help a mistyped one.
 
 **Request-time (structural)** reasons mean the candidate set could not even be assembled, so the
 client should fall back. A retry against the same router helps only once the set can be assembled:
@@ -432,6 +437,7 @@ The record carries digests and metadata only, **never** a request or response bo
 | `tenant` | the caller's customer-id/dapp-id header as sent: up to 128 bytes of valid UTF-8, else `other`; `DefaultDappID` when absent. Unlike the `customer` Prometheus label it is not capped in count, so keep it in the line body and never promote it to a Loki label |
 | `method` | the spec's api name, written as `relay_end` writes it: a REST path without its leading slash (`cosmos/bank/v1beta1/balances/{address}`), because the fleet's log collector rewrites a value that starts with `/` as `/REDACTED`. An unlisted api named by URL is the caller's own path, so it is withheld as `Default-REDACTED` |
 | `agreementThreshold`, `maxParticipants`, `minGroups` | the policy **as resolved for this request**, not whatever the config says when the record is later read |
+| `compareField` | the path of the one reply field the request compared (`router-cross-validation-compare-field`); every digest in the record is then that field's. Absent when whole replies were compared |
 | `status`, `failureReason` | `success` or `failed`; the closed failure-reason enum on failure |
 | `servedDigest` | which answer was served — empty on failure, where there was no winner |
 | `contained` | `true` when no response hash reached the quorum and the served reply is one that enough providers contain in full (see [Replies that differ in shape](#replies-that-differ-in-shape)); absent otherwise |
@@ -455,7 +461,10 @@ smartrouter config.yml --use-static-spec specs/
 ```bash
 --cache-be "127.0.0.1:7778"          # Enable caching
 --cache-max-entry-bytes 1048576      # Largest reply written to the cache (off by default)
+--cache-latest-block-share 0.5       # Keep an answer about the newest block for half a block (off by default)
 --additional-cache-metrics           # Record what the cache decided per request (off by default)
+--inflight-merge pod                 # One provider call for identical reads in flight together: pod, or store across router processes (off by default)
+--inflight-merge-wait 1s             # Longest a read waits for another request's answer
 --strategy balanced                   # Provider selection strategy
 --metrics-listen-address ":7779"     # Prometheus metrics
 --log_level debug                    # Log verbosity
@@ -467,13 +476,77 @@ the cache more than its rare hits save. 1 MiB fits Solana `getBlock` replies (1.
 16% of the time). On ETH and Base, `eth_getBlockReceipts` replies run up to and past 1 MiB, so a
 cap that low there cuts those entries; size the cap per chain from `smartrouter_cache_entry_bytes`.
 
+`--cache-latest-block-share` is how long an answer about the newest block is kept, as a share of the
+chain's block time from 0 to 1. Such an answer is filed under the newest block the router knows, so
+a request that arrives after the router has seen a newer block never finds it; while the router has
+not, the share is the oldest the answer can be. Off (0), it is kept for an eighth of a block or the
+non-finalized floor, whichever is longer, and a client that polls once a second on a chain with
+six-second blocks is sent to a node nearly every time. Choose the share by how old an answer about
+the newest block the router's callers accept
+([docs/RESP-CACHE.md](../../docs/RESP-CACHE.md#answers-about-the-newest-block)).
+
 `--additional-cache-metrics` adds the series that say why a lookup was skipped, what a lookup found
-by kind of key, what was written and why a reply was not, and on a RESP backend the bytes stored
-and the entry lifetimes: up to 86 series per method of a listener, and 7 per router
+by kind of key, which looked-up requests another spelling of the same call would share a key with,
+what was written and why a reply was not, and on a RESP backend the bytes stored and the entry
+lifetimes: up to 94 series per method of a listener, and 7 per router
 ([docs/METRICS.md](../../docs/METRICS.md#the-additional-cache-series)). It also adds the `cache`
 object to each request's `relay_end` event, which carries the same decisions for that request in up
-to 157 bytes ([docs/RELAY-END-EVENT.md](../../docs/RELAY-END-EVENT.md#cache)). Without it the
+to 191 bytes ([docs/RELAY-END-EVENT.md](../../docs/RELAY-END-EVENT.md#cache)). Without it the
 router exports none of those series and writes no `cache` object.
+
+### In-flight merge (`--inflight-merge`)
+
+Identical reads that arrive while the first of them is still out to a provider each make their own
+provider call: the cache holds nothing for them until that first answer is written. With
+`--inflight-merge pod` the router sends one. The first read for a cache key leads; a read for the
+same key that no cache tier served waits for the leader's answer and is answered with it. Requests
+are identical when they have one cache key: the same request hash and the same block the entry is
+filed under, on one listener.
+
+| | |
+| --- | --- |
+| What can wait | A read on its first dispatch, where the cache lookup found nothing. A request the cache step skips takes no part: a write, a cross-validated request, one that carries `router-force-cache-refresh` or a node-steering directive, one whose answer is never cached. Nor does a read under a block tag the cache writes no entry for (`earliest`, `pending`, `safe`, `finalized`), a `latest` read while the router knows no tip, or a read steered to the upstream that took its caller's write (`--read-your-writes-window`). |
+| What a waiter is answered with | The entry the leader's cache write decided to store, or a reply that write refuses for its size alone (`--cache-max-entry-bytes`). The waiter gets it as a cache hit would hand it the stored entry: its own JSON-RPC `id`, the same headers, and only when the entry is not older than the block the waiter's caller has seen. Any other leader's answer (a node error, an empty result, an answer about an older block than the key's) is shared with nobody. |
+| How long it waits | Until the leader's answer, `--inflight-merge-wait` (1 s) or half the read's own attempt window, whichever comes first. Then it goes to a provider itself, and its hedge fires when it would have without the merge. A provider call older than that takes no new waiters. |
+| When a leader shares nothing | Its waiters go to a provider at once, and the key is not joined for 1 s, then 2 s, doubling to 30 s while it keeps ending with nothing; a shared answer resets it. Reads that poll for something that is not there yet lose one leader's time, not one per poll. |
+| Retries and hedges | Go to a provider. Only a request's first dispatch leads or waits. |
+
+It needs a primary cache (`--cache-be` or the `resp-cache` block), whose write decision is the rule
+for what may be shared: without one the flag merges nothing, and the router says so at startup. With
+a `cache-be` server that is down when the router starts, the flag merges nothing until the router
+has connected to it, and the startup line says that. With `pod` the merge is inside one router
+process; identical reads on two replicas each lead on their own.
+
+`--inflight-merge store` joins the replicas too. It includes `pod`, and needs the `resp-cache`
+block as the primary cache: on any other backend it runs as `pod`, and the router says so at
+startup; `config_effective` writes the flag's value, `store`, either way. The read that leads its
+key on its process takes a claim on the key in the store, in one call, before it goes to a provider.
+A read that leads on another process finds the claim held and waits for it instead of sending,
+within the same limit. When the holder's entry is written and its claim removed, the waiting read
+looks the entry up and is served it as a primary cache hit, and so are the reads waiting on it in
+its own process. Only a stored entry crosses processes: when the holder's reply is not stored, a
+reply over `--cache-max-entry-bytes` included, the claim says so and the waiting read goes to a
+provider. Every store failure does the same.
+[docs/RESP-CACHE.md](../../docs/RESP-CACHE.md#in-flight-merge-claims) has the claim's key, lifetime
+and cost. A router with one replica has nothing to join across processes and runs `pod`.
+
+A merged reply reads as a cache hit wherever a reply names its provider: `Router-Provider-Address:
+Cached`, `served_by` `Cached` on `relay_end`, `provider_address="Cached"` on the request counters.
+A reply served across processes is one, of the primary tier. What tells either apart is
+`smartrouter_inflight_merge_total{ending="served"}` by `layer`, the `merge` object on its
+`relay_end` ([docs/RELAY-END-EVENT.md](../../docs/RELAY-END-EVENT.md#merge)),
+`served_from="merged"` on `smartrouter_own_latency_milliseconds`, and under the `router-debug-relay`
+directive the `Router-Cache-Merge` reply header. [docs/METRICS.md](../../docs/METRICS.md#the-in-flight-merge)
+lists the endings, the reads the merge turned away and why
+(`smartrouter_inflight_merge_not_joined_total`), and the queries. The saving is the provider calls the waiters did not make; the
+cost is the wait of a request the leader ends up not answering, at most `--inflight-merge-wait`.
+
+`POST /debug/reset-all` and `POST /debug/reset-cache` empty the merge's table with the cache: no key
+stays held, and the next read for any key leads. A read already waiting is still answered by the
+leader it waits on. The table is part of the cache step, so the resets' `cleared` list names no key
+for it. With `store`, the flush the resets run takes the claims of every router process on the
+prefix with the entries: a read waiting on another process's claim sees it gone, finds no entry and
+goes to a provider. The other processes keep their own tables until they are reset themselves.
 
 ### Per-request time budget (`router-relay-timeout`)
 
@@ -599,8 +672,11 @@ inlinable no-op call and nothing else.
 ### Extensions no node offers
 
 A caller asks for an extension, such as `archive`, with the `router-extension` request header
-(comma-separated for several). When no node on the router offers one it asked for, the request is
-still served, from a node without it, and the reply says so. So does the reply to a request that
+(comma-separated for several, in upper or lower case). `router-extension: none` asks for none: the
+router does not add `archive` to an old-block read, any node can answer it, and its answer is cached
+apart from the answers to requests without the header. When no node on the router offers an extension
+the caller asked for, the request is still served, from a node without it, and the reply says so. So
+does the reply to a request that
 holds a write, which takes no extension, named or added by the router: extensions describe the blocks
 a request reads, and a write reads none.
 

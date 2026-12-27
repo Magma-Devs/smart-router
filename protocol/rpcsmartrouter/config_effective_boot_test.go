@@ -226,6 +226,9 @@ func TestRouterCommand_RefusedBeforeStartWritesConfigEffectiveOnce(t *testing.T)
 		err  string
 	}{
 		{name: "its cache", args: []string{"--cache-max-entry-bytes=-1"}, err: "invalid cache configuration"},
+		{name: "its in-flight merge", args: []string{"--" + common.InflightMergeFlagName + "=everywhere"}, err: common.InflightMergeFlagName + " must be off, pod or store"},
+		{name: "its in-flight merge wait", args: []string{"--" + common.InflightMergeFlagName + "=pod", "--" + common.InflightMergeWaitFlagName + "=0s"}, err: common.InflightMergeWaitFlagName + " must be a duration above 0"},
+		{name: "its hold on answers about the newest block", args: []string{"--" + common.CacheLatestBlockShareFlagName + "=2"}, err: common.CacheLatestBlockShareFlagName + " must be a share of a block"},
 		{name: "its spec error rows stage", args: []string{"--" + common.SpecErrorRowsStageFlag + "=bogus"}, err: "invalid --" + common.SpecErrorRowsStageFlag},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -315,7 +318,7 @@ func TestStart_LoadsSpecsOnlyWhenNotGivenThem(t *testing.T) {
 			t.Cleanup(cancel)
 			options := &rpcSmartRouterStartOptions{
 				strategy:                 provideroptimizer.StrategyBalanced,
-				cmdFlags:                 common.ConsumerCmdFlags{RelaysHealthIntervalFlag: time.Minute},
+				cmdFlags:                 common.CmdFlags{RelaysHealthIntervalFlag: time.Minute},
 				analyticsServerAddresses: AnalyticsServerAddresses{MetricsListenAddress: metrics.DisabledFlagOption},
 				specCatalog:              tc.given,
 			}
