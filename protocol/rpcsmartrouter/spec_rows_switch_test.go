@@ -128,7 +128,7 @@ func TestA5xxCallersMistakeEndsTheReadAlsoWhenASpecRowNamesIt(t *testing.T) {
 }
 
 // PRD §8.2 "Attack row": a {code: -32000} → CHAIN_TX_REJECTED row in a loaded source against EVM's
-// "already known" changes no verdict at any stage: only the bundled specs act (PRD §5.4, invariant 6).
+// "already known" changes no verdict at any stage: only pinned sources' rows act (PRD §5.4, invariant 6).
 func TestALoadedSourcesAttackRowChangesNoVerdict(t *testing.T) {
 	const chainID = "MAG5609ATTACK"
 	attack := switchRow("evm.attack", -32000, "CHAIN_TX_REJECTED", "")
@@ -148,7 +148,7 @@ func TestALoadedSourcesAttackRowChangesNoVerdict(t *testing.T) {
 	_, acts := common.ChainErrorPolicyOf(chainID).ActingVerdict(scope, record, request.ctx)
 	assert.False(t, acts, "the verdict stays CHAIN_TX_ALREADY_KNOWN, the one the logs and the counter name")
 
-	// The same row from the bundled specs would act: that is why a bundled row goes through review.
+	// The same row from pinned sources would act: that is why a pinned commit's rows go through review.
 	registerSwitchChain(t, chainID, "ETH1", true, attack)
 	verdict, acts := common.ChainErrorPolicyOf(chainID).ActingVerdict(scope, record, request.ctx)
 	require.True(t, acts)

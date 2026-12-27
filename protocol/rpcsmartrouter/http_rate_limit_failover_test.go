@@ -16,7 +16,7 @@ import (
 
 func TestHTTP429JSONRPCBodyReachesBackup(t *testing.T) {
 	rand.InitRandomSeed()
-	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logs, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	parser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(context.Background(), "ETH1", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)

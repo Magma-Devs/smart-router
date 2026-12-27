@@ -12,7 +12,7 @@ import (
 // provider sorts) while a relay reserves them and another gives them back. Under -race, a plain
 // store in either writer beside that atomic read is reported as a data race (MAG-6381).
 func TestUsedComputeUnits_AtomicReadBesideWrites(t *testing.T) {
-	cswp := &ConsumerSessionsWithProvider{MaxComputeUnits: 1 << 40}
+	cswp := &ProviderSessions{MaxComputeUnits: 1 << 40}
 	const rounds = 1000
 	var wg sync.WaitGroup
 	wg.Add(2)

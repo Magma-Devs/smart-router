@@ -16,27 +16,27 @@ import (
 // The flag is off by default, so the first thing every test here has to pin is that the default
 // behaviour is byte-identical to what shipped before the flag existed.
 
-func mkStatefulProvider(address string) *ConsumerSessionsWithProvider {
-	return &ConsumerSessionsWithProvider{
+func mkStatefulProvider(address string) *ProviderSessions {
+	return &ProviderSessions{
 		PublicAddress:   address,
 		Endpoints:       []*Endpoint{{NetworkAddress: grpcListener, Enabled: true, Connections: []*EndpointConnection{}}},
-		Sessions:        map[int64]*SingleConsumerSession{},
+		Sessions:        map[int64]*SingleSession{},
 		MaxComputeUnits: 200,
 		PairingEpoch:    firstEpochHeight,
 	}
 }
 
 // setupStatefulCSM returns a manager with the given primaries and backups, all healthy.
-func setupStatefulCSM(t *testing.T, primaries, backups []string) *ConsumerSessionManager {
+func setupStatefulCSM(t *testing.T, primaries, backups []string) *SessionManager {
 	t.Helper()
-	csm := CreateConsumerSessionManager()
-	primaryMap := map[uint64]*ConsumerSessionsWithProvider{}
+	csm := CreateSessionManager()
+	primaryMap := map[uint64]*ProviderSessions{}
 	for i, address := range primaries {
 		primaryMap[uint64(i)] = mkStatefulProvider(address)
 	}
-	var backupMap map[uint64]*ConsumerSessionsWithProvider
+	var backupMap map[uint64]*ProviderSessions
 	if len(backups) > 0 {
-		backupMap = map[uint64]*ConsumerSessionsWithProvider{}
+		backupMap = map[uint64]*ProviderSessions{}
 		for i, address := range backups {
 			backupMap[uint64(i)] = mkStatefulProvider(address)
 		}
@@ -47,7 +47,7 @@ func setupStatefulCSM(t *testing.T, primaries, backups []string) *ConsumerSessio
 
 // statefulSelection runs the stateful candidate selection the way getValidProviderAddresses does for
 // a broadcast, which does not apply the rate-limit hold-off.
-func statefulSelection(csm *ConsumerSessionManager, ignored map[string]struct{}) []string {
+func statefulSelection(csm *SessionManager, ignored map[string]struct{}) []string {
 	csm.lock.RLock()
 	defer csm.lock.RUnlock()
 	if ignored == nil {
@@ -182,11 +182,11 @@ func TestStatefulToBackup_SkipsBackupMissingAddon(t *testing.T) {
 // hold: the "enough providers" check then never fires and every stateful relay pays a second,
 // pointless selection pass.
 func TestStatefulToBackup_ProviderInBothTiersAppearsOnce(t *testing.T) {
-	csm := CreateConsumerSessionManager()
+	csm := CreateSessionManager()
 	dual := mkStatefulProvider("dual-provider")
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight,
-		map[uint64]*ConsumerSessionsWithProvider{0: dual, 1: mkStatefulProvider("primary-b")},
-		map[uint64]*ConsumerSessionsWithProvider{0: mkStatefulProvider("backup-1"), 1: dual}))
+		map[uint64]*ProviderSessions{0: dual, 1: mkStatefulProvider("primary-b")},
+		map[uint64]*ProviderSessions{0: mkStatefulProvider("backup-1"), 1: dual}))
 	csm.SetStatefulToBackup(true)
 
 	selected := statefulSelection(csm, nil)

@@ -96,7 +96,7 @@ func TestRelayProcessor_AnAnswerInsideA5xxIsMeteredAsInsideA2xx(t *testing.T) {
 			lockCtx, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
 			defer cancel()
 			require.Nil(t, usedProviders.TryLockSelection(lockCtx))
-			usedProviders.AddUsed(routersession.ConsumerSessionsMap{"provider@test1": &routersession.SessionInfo{}}, nil)
+			usedProviders.AddUsed(routersession.SessionsMap{"provider@test1": &routersession.SessionInfo{}}, nil)
 
 			relayProcessor.SetResponse(&RelayResponse{
 				RelayResult:       common.RelayResult{ProviderInfo: common.ProviderInfo{ProviderAddress: "provider@test1"}},

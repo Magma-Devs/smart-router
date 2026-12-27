@@ -55,12 +55,12 @@ func (s *stubGRPCSubscriptionManager) StartSubscription(
 	ctx context.Context,
 	chainMessage ChainMessage,
 	dappID string,
-	consumerIp string,
+	clientIp string,
 	connectionUniqueId string,
 	metricsData *metrics.RelayMetrics,
 ) (*pairingtypes.RelayReply, <-chan *pairingtypes.RelayReply, error) {
 	s.startCalls++
-	s.startedWith = s.ClientKey(dappID, consumerIp, connectionUniqueId)
+	s.startedWith = s.ClientKey(dappID, clientIp, connectionUniqueId)
 	s.lastChainName = chainMessage.GetApi().Name
 	s.tracing = tracingIdsFromContext(ctx)
 	if s.sentTo != "" {
@@ -77,8 +77,8 @@ func (s *stubGRPCSubscriptionManager) UnsubscribeAll(ctx context.Context, client
 	return nil
 }
 
-func (s *stubGRPCSubscriptionManager) ClientKey(dappID, consumerIp, connectionUniqueId string) string {
-	return dappID + ":" + consumerIp + ":" + connectionUniqueId
+func (s *stubGRPCSubscriptionManager) ClientKey(dappID, clientIp, connectionUniqueId string) string {
+	return dappID + ":" + clientIp + ":" + connectionUniqueId
 }
 
 // newGrpcRelay parses every call with grpcParserWithSubscription's parser. Its SendRelay is not
@@ -138,7 +138,7 @@ func grpcParserWithSubscription() *GrpcChainParser {
 
 func newStreamingListener(t *testing.T, sender *recordingRelaySender) *GrpcChainListener {
 	t.Helper()
-	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	logger, err := metrics.NewRPCLogs(nil, nil, nil)
 	require.NoError(t, err)
 	parser, ok := sender.parser.(*GrpcChainParser)
 	require.True(t, ok, "a streaming listener needs a gRPC parser, got %T", sender.parser)
